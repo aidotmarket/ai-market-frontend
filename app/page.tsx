@@ -71,8 +71,13 @@ const LANDING_JSONLD = [
 ];
 
 const FEATURED_CARDS = 4;
-// Over-fetch so exclusions and duplicate removal still leave a full row.
-const FEATURED_CANDIDATES = 12;
+// Fetch a full page so exclusions, duplicate removal and the outside-seller
+// preference still have every eligible listing to choose from.
+const FEATURED_CANDIDATES = 50;
+// Max 28 Nov: outside sellers come first (newest first); listings from the
+// house account only fill the remaining slots. The public payload names the
+// seller only by display name, so any seller shown under this name sorts last.
+const HOUSE_PUBLISHER_NAME = 'ai.market Seller';
 // Held back from the homepage until Mars clears them (T-2026-001227 duplicate pair).
 const FEATURED_EXCLUDED_LISTING_IDS = new Set([
   'a4d5cff6-fb1c-4906-8450-e719a5048b13',
@@ -236,7 +241,7 @@ export default async function LandingPage() {
       fetchDataRequests({ per_page: 3 }).catch(() => null),
     ]);
   const seenFeaturedPairs = new Set<string>();
-  const featuredListings = (listingsData?.items ?? []).filter((listing) => {
+  const featuredCandidates = (listingsData?.items ?? []).filter((listing) => {
     if (FEATURED_EXCLUDED_LISTING_IDS.has(listing.id)) return false;
     // Public-source references have no label on this card; the catalog shows them.
     if (listing.fulfillment_type === 'reference' || listing.purchase_hold_reason === 'public_source_reference') return false;
@@ -248,7 +253,14 @@ export default async function LandingPage() {
     if (seenFeaturedPairs.has(pair)) return false;
     seenFeaturedPairs.add(pair);
     return true;
-  }).slice(0, FEATURED_CARDS);
+  });
+  const isHouseListing = (listing: (typeof featuredCandidates)[number]) =>
+    listing.publisher?.display_name?.trim() === HOUSE_PUBLISHER_NAME;
+  // Response order is newest first; a stable partition keeps it within each group.
+  const featuredListings = [
+    ...featuredCandidates.filter((listing) => !isHouseListing(listing)),
+    ...featuredCandidates.filter(isHouseListing),
+  ].slice(0, FEATURED_CARDS);
   const catalogHasListings = (listingsData?.items ?? []).length > 0;
   const feedItems = featuredFeed?.items ?? [];
   const activityItems = feedItems.filter((item) => !FEATURED_EXCLUDED_LISTING_IDS.has(item.listing_id));
