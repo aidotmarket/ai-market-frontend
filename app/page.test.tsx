@@ -112,6 +112,32 @@ describe('homepage listing grid', () => {
     ]);
   });
 
+  it('shows outside sellers first, newest first, and fills the row with house listings', async () => {
+    const items = [
+      listing('house-newest', 'ai.market Seller', 'House newest'),
+      listing('outside-newer', 'VERIDYNE', 'Outside newer'),
+      listing('house-second', 'ai.market Seller', 'House second'),
+      listing('a4d5cff6-fb1c-4906-8450-e719a5048b13', 'APEX ENTERPRISE', 'APEX Enterprise'),
+      listing('house-third', 'ai.market Seller', 'House third'),
+      listing('outside-older', 'Publisher B', 'Outside older'),
+      listing('house-fourth', 'ai.market Seller', 'House fourth'),
+    ];
+
+    expect(await featuredCardLinks(items)).toEqual([
+      '/listings/outside-newer', '/listings/outside-older', '/listings/house-newest', '/listings/house-second',
+    ]);
+  });
+
+  it('shows only house listings when no outside seller is eligible', async () => {
+    const items = ['one', 'two', 'three', 'four', 'five'].map(
+      (slug) => listing(slug, 'ai.market Seller', `House ${slug}`),
+    );
+
+    expect(await featuredCardLinks(items)).toEqual([
+      '/listings/one', '/listings/two', '/listings/three', '/listings/four',
+    ]);
+  });
+
   it('keeps distinct pairs that would collide when joined with a delimiter', async () => {
     expect(await featuredCardLinks([listing('first', 'A:B', 'C'), listing('second', 'A', 'B:C')]))
       .toEqual(['/listings/first', '/listings/second']);
@@ -136,7 +162,7 @@ describe('homepage listing grid', () => {
       const { default: LandingPage } = await import('./page');
       render(await LandingPage());
       expect(fetchMock).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(
-        /\/api\/v1\/public\/listings\?per_page=12&sort=newest&fulfillment_type=ai_queryable&fulfillment_type=file_download&fulfillment_type=reference$/,
+        /\/api\/v1\/public\/listings\?per_page=50&sort=newest&fulfillment_type=ai_queryable&fulfillment_type=file_download&fulfillment_type=reference$/,
       ), { cache: 'no-store' });
       expect(screen.queryByRole('heading', { name: listing.title })).toBeNull();
     } finally {
