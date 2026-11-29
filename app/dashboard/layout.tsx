@@ -160,7 +160,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
   useEffect(() => {
     if (isLoading || !hydrated) return;
     if (!isAuthenticated) {
-      router.push(`/login?redirect=${encodeURIComponent(pathname + (typeof window !== 'undefined' ? window.location.search : ''))}`);
+      router.replace(`/login?redirect=${encodeURIComponent(pathname + (typeof window !== 'undefined' ? window.location.search : ''))}`);
     } else if (owner && !allowsSignedInUsers && capabilitiesResolved && !isSeller && (!checkOwnerListings || ownerAccess === 'denied')) {
       router.push(current?.sellerStatus === 'not_requested' ? '/dashboard' : '/dashboard/inquiries');
     }

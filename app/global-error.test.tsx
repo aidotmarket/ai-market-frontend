@@ -23,7 +23,7 @@ const defaultRefreshAdapter = axios.defaults.adapter;
 
 const {
   getCapabilities, getWorkspaceCapabilities, listWorkspaceConnections, createWorkspaceConnection,
-  listGateways, logout, push, readListingDraft, readOwnerListings, sourceGet,
+  listGateways, logout, push, replace, readListingDraft, readOwnerListings, sourceGet,
 } = vi.hoisted(() => ({
   getCapabilities: vi.fn(),
   getWorkspaceCapabilities: vi.fn<() => Promise<SellerWorkspaceCapabilities | null>>(),
@@ -32,13 +32,14 @@ const {
   listGateways: vi.fn(async () => []),
   logout: vi.fn(async () => {}),
   push: vi.fn(),
+  replace: vi.fn(),
   readListingDraft: vi.fn(),
   readOwnerListings: vi.fn(),
   sourceGet: vi.fn(),
 }));
 vi.mock('next/navigation', async importOriginal => ({
   ...await importOriginal<typeof import('next/navigation')>(),
-  useRouter: () => ({ push }),
+  useRouter: () => ({ push, replace }),
 }));
 vi.mock('@/api/capabilities', () => ({ getCapabilities }));
 vi.mock('@/api/auth', () => ({ logout }));
