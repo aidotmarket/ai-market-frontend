@@ -91,7 +91,8 @@ it.each(['buyer', 'seller'] as const)('admits a %s through the actual dashboard 
 it('retains restriction of an unrelated seller route', async () => {
   nav.pathname = '/dashboard/listings';
   render(<DashboardLayout><WalletPage /></DashboardLayout>);
-  await waitFor(() => expect(nav.push).toHaveBeenCalledWith('/dashboard/inquiries'));
+  await waitFor(() => expect(nav.replace).toHaveBeenCalledWith('/dashboard/inquiries'));
+  expect(nav.push).not.toHaveBeenCalled();
   expect(walletCalls()).toHaveLength(0);
 });
 
