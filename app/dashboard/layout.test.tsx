@@ -120,7 +120,11 @@ describe('DashboardLayout hydration guard', () => {
     window.history.replaceState(null, '', '/');
   });
 
-  it('shows the spinner and does not push login from a pristine store', async () => {
+  it.each([
+    { hydrated: false, isLoading: false },
+    { hydrated: true, isLoading: true },
+  ])('shows the spinner without navigating when hydrated=$hydrated and isLoading=$isLoading', async (auth) => {
+    useAuthStore.setState(auth);
     const { container } = render(
       <DashboardLayout>
         <div>dashboard child</div>
@@ -130,6 +134,7 @@ describe('DashboardLayout hydration guard', () => {
     expect(container.querySelector('.animate-spin')).not.toBeNull();
     expect(screen.queryByText('dashboard child')).toBeNull();
     await act(async () => {});
+    expect(navigation.replace).not.toHaveBeenCalled();
     expect(navigation.push).not.toHaveBeenCalled();
   });
 
@@ -140,7 +145,7 @@ describe('DashboardLayout hydration guard', () => {
       '/dashboard/data-verification/payment-method/return',
       '?attempt=9bd1c6b2-1472-4a6c-9d6c-e61d14023163&session_id=cs_test_a1AbCdEf',
     ],
-  ])('preserves %s%s in the login redirect after unauthenticated hydration', async (pathname, search) => {
+  ])('replaces history with the login redirect for %s%s after unauthenticated hydration', async (pathname, search) => {
     navigation.pathname = pathname;
     window.history.replaceState(null, '', pathname + search);
     render(
@@ -149,26 +154,23 @@ describe('DashboardLayout hydration guard', () => {
       </DashboardLayout>
     );
 
+    expect(navigation.replace).not.toHaveBeenCalled();
+    expect(navigation.push).not.toHaveBeenCalled();
+
     act(() => {
       useAuthStore.setState({ hydrated: true, isLoading: false, isAuthenticated: false });
     });
 
     await waitFor(() => {
-      expect(navigation.push).toHaveBeenCalledWith(
+      expect(navigation.replace).toHaveBeenCalledWith(
         `/login?redirect=${encodeURIComponent(pathname + search)}`
       );
     });
+    expect(navigation.push).not.toHaveBeenCalled();
   });
 
   it('renders children after hydrate resolves authenticated', async () => {
     navigation.pathname = '/dashboard';
-    useAuthStore.setState({
-      user,
-      token: 'access-token',
-      isAuthenticated: true,
-      isLoading: false,
-      hydrated: true,
-    });
 
     render(
       <DashboardLayout>
@@ -176,12 +178,21 @@ describe('DashboardLayout hydration guard', () => {
       </DashboardLayout>
     );
 
+    act(() => {
+      useAuthStore.setState({
+        user,
+        token: 'access-token',
+        isAuthenticated: true,
+        isLoading: false,
+        hydrated: true,
+      });
+    });
+
     await waitFor(() => {
       expect(screen.getByText('dashboard child')).not.toBeNull();
     });
-    expect(navigation.push).not.toHaveBeenCalledWith(
-      `/login?redirect=${encodeURIComponent('/dashboard')}`
-    );
+    expect(navigation.replace).not.toHaveBeenCalled();
+    expect(navigation.push).not.toHaveBeenCalled();
   });
 
   it('uses a neutral title and overview navigation for a buyer without a display name', async () => {
@@ -553,7 +564,7 @@ describe('DashboardLayout hydration guard', () => {
 
     render(<DashboardLayout><div>private requests child</div></DashboardLayout>);
 
-    await waitFor(() => expect(navigation.push).toHaveBeenCalledWith(
+    await waitFor(() => expect(navigation.replace).toHaveBeenCalledWith(
       `/login?redirect=${encodeURIComponent('/dashboard/requests?from=account')}`
     ));
     expect(screen.queryByText('private requests child')).toBeNull();
@@ -976,7 +987,7 @@ describe('DashboardLayout canonical capability ownership', () => {
         await act(async () => next.resolve(capability('provisioning')));
         expect(screen.getByText('seller private child')).toBeTruthy();
       } else {
-        expect(navigation.push).toHaveBeenCalledWith('/login?redirect=%2Fdashboard%2Flistings');
+        expect(navigation.replace).toHaveBeenCalledWith('/login?redirect=%2Fdashboard%2Flistings');
         expect(capabilitiesApi.getCapabilities).toHaveBeenCalledTimes(1);
       }
     }
