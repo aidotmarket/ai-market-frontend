@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { useAuthStore } from '@/store/auth';
@@ -14,6 +14,20 @@ const CATEGORIES = [
   'healthcare', 'finance', 'technology', 'retail',
   'real-estate', 'marketing', 'government', 'other',
 ];
+const SIGN_IN_HREF = '/login?redirect=%2Frequests%2Fnew';
+
+function SignInInvitation() {
+  return (
+    <div className="mx-auto max-w-2xl px-4 py-12 sm:px-6 lg:px-8">
+      <h1 className="text-2xl font-bold text-gray-900">Post a data request</h1>
+      <p className="mt-3 text-gray-600">Tell sellers what data you need. It's free, and sellers who have it come to you.</p>
+      <div className="mt-6 flex flex-col items-start gap-4">
+        <Link href={SIGN_IN_HREF} className="rounded-lg bg-[#3F51B5] px-4 py-2.5 text-sm font-medium text-white hover:bg-[#3545a0]">Sign in to post your request</Link>
+        <Link href="/register" className="text-sm font-medium text-[#3F51B5] underline">Create a free account</Link>
+      </div>
+    </div>
+  );
+}
 
 export default function NewDataRequestPage() {
   const { user, isAuthenticated } = useAuthStore();
@@ -62,26 +76,25 @@ function RequestForm({ accountId, retireVisit }: {
     };
   }, [accountId, retireVisit]);
 
+  useEffect(() => {
+    if (hydrated && !isLoading && !isAuthenticated) {
+      router.replace(SIGN_IN_HREF);
+    }
+  }, [hydrated, isLoading, isAuthenticated, router]);
+
   if (isLoading || !hydrated || (isAuthenticated && !accountId)) {
     return (
-      <div className="flex min-h-[60vh] items-center justify-center">
-        <div className="h-8 w-8 animate-spin rounded-full border-4 border-[#3F51B5] border-t-transparent" />
-      </div>
+      <>
+        <noscript><SignInInvitation /></noscript>
+        <div className="flex min-h-[60vh] items-center justify-center noscript:hidden">
+          <div className="h-8 w-8 animate-spin rounded-full border-4 border-[#3F51B5] border-t-transparent" />
+        </div>
+      </>
     );
   }
 
   if (!isAuthenticated) {
-    router.push(`/login?redirect=${encodeURIComponent('/requests/new')}`);
-    return (
-      <div className="mx-auto max-w-2xl px-4 py-12 sm:px-6 lg:px-8">
-        <h1 className="text-2xl font-bold text-gray-900">Post a data request</h1>
-        <p className="mt-3 text-gray-600">Tell sellers what data you need. It's free, and sellers who have it come to you.</p>
-        <div className="mt-6 flex flex-col items-start gap-4">
-          <Link href="/login?redirect=%2Frequests%2Fnew" className="rounded-lg bg-[#3F51B5] px-4 py-2.5 text-sm font-medium text-white hover:bg-[#3545a0]">Sign in to post your request</Link>
-          <Link href="/register" className="text-sm font-medium text-[#3F51B5] underline">Create a free account</Link>
-        </div>
-      </div>
-    );
+    return <SignInInvitation />;
   }
 
   async function handleSubmit(e: React.FormEvent) {
