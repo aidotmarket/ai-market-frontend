@@ -135,15 +135,15 @@ describe('public request browsing', () => {
     expect(cards.map(card => {
       const content = within(card);
       const heading = content.getByRole('heading', { level: 3 });
-      const example = content.getByText('Example');
+      expect(content.queryByText('Example')).toBeNull();
       const fulfilled = content.getByText('Fulfilled');
       const badges = fulfilled.parentElement!;
-      expect(Array.from(badges.children)).toEqual([example, fulfilled]);
+      expect(Array.from(badges.children)).toEqual([fulfilled]);
       expect(badges.parentElement).toBe(heading.parentElement);
       expect(heading.className).toBe(within(liveLinks[0]).getByRole('heading').className);
       expect(card.querySelector('a, button, form, input, select, [tabindex], [role="button"]')).toBeNull();
       expect(Array.from(card.children)).toEqual([heading.parentElement]);
-      expect(card.textContent).toBe(`${heading.textContent}ExampleFulfilled`);
+      expect(card.textContent).toBe(`${heading.textContent}Fulfilled`);
       return heading.textContent;
     })).toEqual([
       'Synthetic retail transaction records for a sales analytics dashboard',
@@ -158,7 +158,7 @@ describe('public request browsing', () => {
   ])('omits the examples outside the unfiltered first page (%j)', async params => {
     fetchDataRequests.mockResolvedValue({ items: [request('live')], total: 41 });
     await renderPage(params);
-    expect(screen.queryByText('Example')).toBeNull();
+    expect(screen.queryByRole('article')).toBeNull();
     expect(screen.getByRole('link', { name: /Request live/ })).toBeTruthy();
   });
 
