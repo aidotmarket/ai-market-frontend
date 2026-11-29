@@ -30,10 +30,26 @@ const HIDDEN_SAMPLE_SLUGS = new Set([
 ]);
 
 const FULFILLED_EXAMPLES = [
-  'Synthetic retail transaction records for a sales analytics dashboard',
-  'Synthetic retail sales for a demand-forecasting demo',
-  'Synthetic daily retail transactions for a sales analytics dashboard',
-  'Synthetic retail sales and inventory for a demand-forecasting demo',
+  {
+    title: 'Synthetic retail transaction records for a sales analytics dashboard',
+    description: 'For a sales analytics dashboard.',
+    categories: ['retail'],
+  },
+  {
+    title: 'Synthetic retail sales for a demand-forecasting demo',
+    description: 'For a demand-forecasting demo.',
+    categories: ['retail'],
+  },
+  {
+    title: 'Synthetic daily retail transactions for a sales analytics dashboard',
+    description: 'For a sales analytics dashboard.',
+    categories: ['retail'],
+  },
+  {
+    title: 'Synthetic retail sales and inventory for a demand-forecasting demo',
+    description: 'For a demand-forecasting demo.',
+    categories: ['retail'],
+  },
 ];
 
 const URGENCY_BADGE: Record<DataRequestUrgency, string> = {
@@ -54,6 +70,7 @@ export default async function BrowseRequestsPage({ searchParams }: Props) {
   const category = typeof params.category === 'string' ? params.category.trim() : '';
   const search = typeof params.search === 'string' ? params.search.trim() : '';
   const hasFilters = Boolean(category || search);
+  const showExamples = page === 1 && !hasFilters;
 
   function buildBoardQuery(targetPage?: number) {
     const query = new URLSearchParams();
@@ -186,10 +203,13 @@ export default async function BrowseRequestsPage({ searchParams }: Props) {
       )}
 
       {/* Results */}
-      {visibleRequests.length > 0 && (
+      {(visibleRequests.length > 0 || showExamples) && (
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
           {visibleRequests.map((req) => (
             <RequestCard key={req.id} request={req} boardQuery={boardQuery} />
+          ))}
+          {showExamples && FULFILLED_EXAMPLES.map((example) => (
+            <RequestCard key={example.title} request={example} example />
           ))}
         </div>
       )}
@@ -223,52 +243,47 @@ export default async function BrowseRequestsPage({ searchParams }: Props) {
           )}
         </div>
       )}
-
-      {page === 1 && !hasFilters && (
-        <section aria-labelledby="fulfilled-examples" className="mt-10 border-t border-gray-200 pt-8">
-          <h2 id="fulfilled-examples" className="text-xl font-semibold text-gray-900">Fulfilled examples</h2>
-          <p className="mt-1 text-sm text-gray-600">These fictional requests show what a fulfilled request might look like.</p>
-          <div className="mt-5 grid grid-cols-1 gap-6 md:grid-cols-2">
-            {FULFILLED_EXAMPLES.map(title => (
-              <article key={title} className="rounded-xl border border-gray-200 bg-gray-50 p-6">
-                <h3 className="font-semibold text-gray-900">{title}</h3>
-                <span className="mt-3 inline-flex rounded-full bg-[#E8EAF6] px-2.5 py-0.5 text-xs font-medium text-[#3F51B5]">
-                  Fulfilled
-                </span>
-              </article>
-            ))}
-          </div>
-        </section>
-      )}
     </div>
   );
 }
 
-function RequestCard({ request, boardQuery }: { request: DataRequestListItem; boardQuery: string }) {
-  const hasResponseCount = typeof request.response_count === 'number'
-    && Number.isFinite(request.response_count) && request.response_count >= 0;
-  const urgencyCss = URGENCY_BADGE[request.urgency] || URGENCY_BADGE.low;
+type RequestCardProps =
+  | { request: DataRequestListItem; boardQuery: string; example?: false }
+  | { request: Pick<DataRequestListItem, 'title' | 'description' | 'categories'>; example: true };
 
+function RequestCard(props: RequestCardProps) {
+  const { request } = props;
+  const liveRequest = props.example ? null : props.request;
+  const responseCount = liveRequest?.response_count;
+  const hasResponseCount = typeof responseCount === 'number'
+    && Number.isFinite(responseCount) && responseCount >= 0;
   const priceRange =
-    request.price_range_min != null || request.price_range_max != null
-      ? `${request.price_range_min != null ? `$${request.price_range_min.toLocaleString()}` : ''}${request.price_range_min != null && request.price_range_max != null ? ' – ' : ''}${request.price_range_max != null ? `$${request.price_range_max.toLocaleString()}` : ''} ${request.currency || 'USD'}`
+    liveRequest && (liveRequest.price_range_min != null || liveRequest.price_range_max != null)
+      ? `${liveRequest.price_range_min != null ? `$${liveRequest.price_range_min.toLocaleString()}` : ''}${liveRequest.price_range_min != null && liveRequest.price_range_max != null ? ' – ' : ''}${liveRequest.price_range_max != null ? `$${liveRequest.price_range_max.toLocaleString()}` : ''} ${liveRequest.currency || 'USD'}`
       : null;
+  const cardClass = 'block rounded-xl border border-gray-200 p-6';
+  const badgeClass = 'inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-medium shrink-0';
+  const badge = (
+    <span className={`${badgeClass} ${liveRequest ? URGENCY_BADGE[liveRequest.urgency] || URGENCY_BADGE.low : 'bg-[#E8EAF6] text-[#3F51B5]'}`}>
+      {liveRequest ? requestUrgencyLabel(liveRequest.urgency) : 'Fulfilled'}
+    </span>
+  );
 
-  return (
-    <Link
-      href={`/requests/${request.slug}${boardQuery ? `?${boardQuery}` : ''}`}
-      className="block rounded-xl border border-gray-200 p-6 hover:border-[#C5CAE9] hover:shadow-md transition-all"
-    >
+  const content = (
+    <>
       <div className="flex flex-wrap items-start justify-between gap-y-2 mb-3">
         <h3 className="font-semibold text-gray-900 line-clamp-2 flex-1 mr-2">{plainTextExcerpt(requestDisplayTitle(request.title, request.description)) || 'Buyer data request'}</h3>
-        {request.is_sample === true && (
+        {liveRequest?.is_sample === true && (
           <span className="inline-flex items-center rounded-full bg-amber-100 px-2.5 py-0.5 text-xs font-medium text-amber-800 shrink-0">
             (SAMPLE)
           </span>
         )}
-        <span className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-medium shrink-0 ${urgencyCss}`}>
-          {requestUrgencyLabel(request.urgency)}
-        </span>
+        {props.example ? (
+          <div className="flex items-center gap-1.5">
+            {badge}
+            <span className={`${badgeClass} bg-gray-100 text-gray-500`}>Example</span>
+          </div>
+        ) : badge}
       </div>
 
       <p className="text-sm text-gray-500 line-clamp-2 mb-4">{plainTextExcerpt(request.description)}</p>
@@ -284,15 +299,30 @@ function RequestCard({ request, boardQuery }: { request: DataRequestListItem; bo
         ))}
       </div>
 
-      <div className="flex items-center justify-between text-xs text-gray-500">
-        <span>{formatDate(request.created_at)}</span>
-        <div className="flex items-center gap-3">
-          {priceRange && <span className="font-medium text-gray-700">{priceRange}</span>}
-          {hasResponseCount && (
-            <span>{request.response_count} response{request.response_count !== 1 ? 's' : ''}</span>
-          )}
+      {liveRequest && (
+        <div className="flex items-center justify-between text-xs text-gray-500">
+          <span>{formatDate(liveRequest.created_at)}</span>
+          <div className="flex items-center gap-3">
+            {priceRange && <span className="font-medium text-gray-700">{priceRange}</span>}
+            {hasResponseCount && (
+              <span>{responseCount} response{responseCount !== 1 ? 's' : ''}</span>
+            )}
+          </div>
         </div>
-      </div>
+      )}
+    </>
+  );
+
+  if (props.example) {
+    return <article className={cardClass}>{content}</article>;
+  }
+
+  return (
+    <Link
+      href={`/requests/${props.request.slug}${props.boardQuery ? `?${props.boardQuery}` : ''}`}
+      className={`${cardClass} hover:border-[#C5CAE9] hover:shadow-md transition-all`}
+    >
+      {content}
     </Link>
   );
 }

@@ -2,6 +2,7 @@
 import React from 'react';
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { formatDate } from '@/lib/format';
 import { plainTextExcerpt } from '@/lib/plainTextExcerpt';
 import BrowseRequestsPage from './page';
 
@@ -108,7 +109,7 @@ describe('public request browsing', () => {
     'i-need-a-fully-synthetic-retail-sales-dataset-for-testing-a-demand-40b47d84',
   ];
 
-  it('replaces only the specified flagged cards with four static fictional examples below live results', async () => {
+  it('hides only the specified flagged requests and appends four example cards to the same grid', async () => {
     fetchDataRequests.mockResolvedValue({ items: [
       ...hiddenSampleSlugs.map((slug, i) => request(`hidden-${i}`, { slug, is_sample: true })),
       ...[false, undefined, 'true'].map((is_sample, i) =>
@@ -117,7 +118,9 @@ describe('public request browsing', () => {
     ], total: 12 });
     await renderPage({ page: '1' });
 
-    const section = screen.getByRole('region', { name: 'Fulfilled examples' });
+    expect(screen.queryByRole('region', { name: 'Fulfilled examples' })).toBeNull();
+    expect(screen.queryByRole('heading', { name: 'Fulfilled examples' })).toBeNull();
+    expect(screen.queryByText('These fictional requests show what a fulfilled request might look like.')).toBeNull();
     const liveLinks = screen.getAllByRole('link', { name: /Synthetic request \d|Request other-sample/ });
     expect(liveLinks).toHaveLength(4);
     expect(liveLinks.map(link => link.getAttribute('href'))).toEqual([
@@ -127,18 +130,29 @@ describe('public request browsing', () => {
     expect(screen.queryByRole('link', { name: /Request hidden-/ })).toBeNull();
     expect(screen.getAllByText('(SAMPLE)')).toHaveLength(1);
     expect(screen.queryByRole('link', { name: 'Next' })).toBeNull();
-    expect(liveLinks[3].compareDocumentPosition(section) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(within(section).getByText(/fictional requests/)).toBeTruthy();
-    const cards = within(section).getAllByRole('article');
-    expect(cards.map(card => within(card).getByRole('heading', { level: 3 }).textContent)).toEqual([
-      'Synthetic retail transaction records for a sales analytics dashboard',
-      'Synthetic retail sales for a demand-forecasting demo',
-      'Synthetic daily retail transactions for a sales analytics dashboard',
-      'Synthetic retail sales and inventory for a demand-forecasting demo',
+    const cards = screen.getAllByRole('article');
+    expect(Array.from(liveLinks[0].parentElement!.children)).toEqual([...liveLinks, ...cards]);
+    expect(cards.map(card => {
+      const content = within(card);
+      const heading = content.getByRole('heading', { level: 3 });
+      const badge = content.getByText('Fulfilled');
+      expect(badge.parentElement).toBe(content.getByText('Example').parentElement);
+      expect(badge.parentElement!.parentElement).toBe(heading.parentElement);
+      expect(heading.className).toBe(within(liveLinks[0]).getByRole('heading').className);
+      expect(content.getByText('retail').className).toBe(within(liveLinks[0]).getByText('healthcare').className);
+      expect(card.querySelector('a, button, form, input, select, [tabindex], [role="button"]')).toBeNull();
+      // The description and category are the only rows below the title and badges.
+      const [, description, categories] = Array.from(card.children);
+      expect(card.children).toHaveLength(3);
+      expect(description.className).toBe(within(liveLinks[0]).getByText('Data needed for visible-0').className);
+      expect(categories.textContent).toBe('retail');
+      return [heading.textContent, description.textContent];
+    })).toEqual([
+      ['Synthetic retail transaction records for a sales analytics dashboard', 'For a sales analytics dashboard.'],
+      ['Synthetic retail sales for a demand-forecasting demo', 'For a demand-forecasting demo.'],
+      ['Synthetic daily retail transactions for a sales analytics dashboard', 'For a sales analytics dashboard.'],
+      ['Synthetic retail sales and inventory for a demand-forecasting demo', 'For a demand-forecasting demo.'],
     ]);
-    cards.forEach(card => expect(within(card).getByText('Fulfilled')).toBeTruthy());
-    expect(section.querySelector('a, button, form, input, select, [tabindex], [role="button"]')).toBeNull();
-    expect(section.textContent).not.toMatch(/\$|response|\bbids?\b|@/i);
   });
 
   it.each([
@@ -146,7 +160,7 @@ describe('public request browsing', () => {
   ])('omits the examples outside the unfiltered first page (%j)', async params => {
     fetchDataRequests.mockResolvedValue({ items: [request('live')], total: 41 });
     await renderPage(params);
-    expect(screen.queryByRole('region', { name: 'Fulfilled examples' })).toBeNull();
+    expect(screen.queryByText('Example')).toBeNull();
     expect(screen.getByRole('link', { name: /Request live/ })).toBeTruthy();
   });
 
@@ -163,7 +177,9 @@ describe('public request browsing', () => {
 
   it('renders newest requests first with existing detail, budget and post links', async () => {
     fetchDataRequests.mockResolvedValue({ items: [
-      request('older'), request('newer', { created_at: '2026-10-02T12:00:00Z', categories: ['finance', 'Custom category'] }),
+      request('older'), request('newer', {
+        created_at: '2026-10-02T12:00:00Z', categories: ['finance', 'Custom category'], urgency: 'urgent', response_count: 2,
+      }),
     ] });
     await renderPage();
     expect(fetchDataRequests).toHaveBeenCalledExactlyOnceWith({ page: 1, per_page: 20, category: undefined, search: undefined });
@@ -173,6 +189,14 @@ describe('public request browsing', () => {
     expect(within(cards[0]).getByText('$1,000 – $2,000 USD')).toBeTruthy();
     expect(within(cards[0]).getByText('finance')).toBeTruthy();
     expect(within(cards[0]).getByText('Custom category')).toBeTruthy();
+    const urgent = within(cards[0]).getByText('Urgent');
+    expect(urgent.parentElement).toBe(within(cards[0]).getByRole('heading').parentElement);
+    expect(within(cards[0]).getByText(formatDate('2026-10-02T12:00:00Z'))).toBeTruthy();
+    expect(within(cards[0]).getByText('2 responses')).toBeTruthy();
+    for (const card of cards) {
+      expect(within(card).queryByText('Fulfilled')).toBeNull();
+      expect(within(card).queryByText('Example')).toBeNull();
+    }
     expect(within(cards[1]).getByText('healthcare')).toBeTruthy();
     expect(screen.getByRole('link', { name: 'Post a Data Request', description: 'Free account needed' }).getAttribute('href')).toBe('/requests/new');
     expect(screen.queryByText(/No data requests|Requests are unavailable/)).toBeNull();
