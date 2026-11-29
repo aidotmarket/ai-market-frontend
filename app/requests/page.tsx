@@ -30,26 +30,10 @@ const HIDDEN_SAMPLE_SLUGS = new Set([
 ]);
 
 const FULFILLED_EXAMPLES = [
-  {
-    title: 'Synthetic retail transaction records for a sales analytics dashboard',
-    description: 'For a sales analytics dashboard.',
-    categories: ['retail'],
-  },
-  {
-    title: 'Synthetic retail sales for a demand-forecasting demo',
-    description: 'For a demand-forecasting demo.',
-    categories: ['retail'],
-  },
-  {
-    title: 'Synthetic daily retail transactions for a sales analytics dashboard',
-    description: 'For a sales analytics dashboard.',
-    categories: ['retail'],
-  },
-  {
-    title: 'Synthetic retail sales and inventory for a demand-forecasting demo',
-    description: 'For a demand-forecasting demo.',
-    categories: ['retail'],
-  },
+  'Synthetic retail transaction records for a sales analytics dashboard',
+  'Synthetic retail sales for a demand-forecasting demo',
+  'Synthetic daily retail transactions for a sales analytics dashboard',
+  'Synthetic retail sales and inventory for a demand-forecasting demo',
 ];
 
 const URGENCY_BADGE: Record<DataRequestUrgency, string> = {
@@ -208,8 +192,8 @@ export default async function BrowseRequestsPage({ searchParams }: Props) {
           {visibleRequests.map((req) => (
             <RequestCard key={req.id} request={req} boardQuery={boardQuery} />
           ))}
-          {showExamples && FULFILLED_EXAMPLES.map((example) => (
-            <RequestCard key={example.title} request={example} example />
+          {showExamples && FULFILLED_EXAMPLES.map((title) => (
+            <RequestCard key={title} title={title} example />
           ))}
         </div>
       )}
@@ -249,11 +233,11 @@ export default async function BrowseRequestsPage({ searchParams }: Props) {
 
 type RequestCardProps =
   | { request: DataRequestListItem; boardQuery: string; example?: false }
-  | { request: Pick<DataRequestListItem, 'title' | 'description' | 'categories'>; example: true };
+  | { title: string; example: true };
 
 function RequestCard(props: RequestCardProps) {
-  const { request } = props;
   const liveRequest = props.example ? null : props.request;
+  const title = props.example ? props.title : requestDisplayTitle(props.request.title, props.request.description);
   const responseCount = liveRequest?.response_count;
   const hasResponseCount = typeof responseCount === 'number'
     && Number.isFinite(responseCount) && responseCount >= 0;
@@ -272,7 +256,7 @@ function RequestCard(props: RequestCardProps) {
   const content = (
     <>
       <div className="flex flex-wrap items-start justify-between gap-y-2 mb-3">
-        <h3 className="font-semibold text-gray-900 line-clamp-2 flex-1 mr-2">{plainTextExcerpt(requestDisplayTitle(request.title, request.description)) || 'Buyer data request'}</h3>
+        <h3 className="font-semibold text-gray-900 line-clamp-2 flex-1 mr-2">{plainTextExcerpt(title) || 'Buyer data request'}</h3>
         {liveRequest?.is_sample === true && (
           <span className="inline-flex items-center rounded-full bg-amber-100 px-2.5 py-0.5 text-xs font-medium text-amber-800 shrink-0">
             (SAMPLE)
@@ -280,35 +264,37 @@ function RequestCard(props: RequestCardProps) {
         )}
         {props.example ? (
           <div className="flex items-center gap-1.5">
+            <span className={`${badgeClass} bg-gray-100 text-gray-600`}>Example</span>
             {badge}
-            <span className={`${badgeClass} bg-gray-100 text-gray-500`}>Example</span>
           </div>
         ) : badge}
       </div>
 
-      <p className="text-sm text-gray-500 line-clamp-2 mb-4">{plainTextExcerpt(request.description)}</p>
-
-      <div className="flex flex-wrap gap-1.5 mb-4">
-        {request.categories.slice(0, 4).map((cat) => (
-          <span
-            key={cat}
-            className="inline-flex items-center rounded-full bg-gray-100 px-2.5 py-0.5 text-xs font-medium text-gray-700"
-          >
-            {cat}
-          </span>
-        ))}
-      </div>
-
       {liveRequest && (
-        <div className="flex items-center justify-between text-xs text-gray-500">
-          <span>{formatDate(liveRequest.created_at)}</span>
-          <div className="flex items-center gap-3">
-            {priceRange && <span className="font-medium text-gray-700">{priceRange}</span>}
-            {hasResponseCount && (
-              <span>{responseCount} response{responseCount !== 1 ? 's' : ''}</span>
-            )}
+        <>
+          <p className="text-sm text-gray-500 line-clamp-2 mb-4">{plainTextExcerpt(liveRequest.description)}</p>
+
+          <div className="flex flex-wrap gap-1.5 mb-4">
+            {liveRequest.categories.slice(0, 4).map((cat) => (
+              <span
+                key={cat}
+                className="inline-flex items-center rounded-full bg-gray-100 px-2.5 py-0.5 text-xs font-medium text-gray-700"
+              >
+                {cat}
+              </span>
+            ))}
           </div>
-        </div>
+
+          <div className="flex items-center justify-between text-xs text-gray-500">
+            <span>{formatDate(liveRequest.created_at)}</span>
+            <div className="flex items-center gap-3">
+              {priceRange && <span className="font-medium text-gray-700">{priceRange}</span>}
+              {hasResponseCount && (
+                <span>{responseCount} response{responseCount !== 1 ? 's' : ''}</span>
+              )}
+            </div>
+          </div>
+        </>
       )}
     </>
   );

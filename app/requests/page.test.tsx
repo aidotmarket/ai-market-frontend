@@ -135,23 +135,21 @@ describe('public request browsing', () => {
     expect(cards.map(card => {
       const content = within(card);
       const heading = content.getByRole('heading', { level: 3 });
-      const badge = content.getByText('Fulfilled');
-      expect(badge.parentElement).toBe(content.getByText('Example').parentElement);
-      expect(badge.parentElement!.parentElement).toBe(heading.parentElement);
+      const example = content.getByText('Example');
+      const fulfilled = content.getByText('Fulfilled');
+      const badges = fulfilled.parentElement!;
+      expect(Array.from(badges.children)).toEqual([example, fulfilled]);
+      expect(badges.parentElement).toBe(heading.parentElement);
       expect(heading.className).toBe(within(liveLinks[0]).getByRole('heading').className);
-      expect(content.getByText('retail').className).toBe(within(liveLinks[0]).getByText('healthcare').className);
       expect(card.querySelector('a, button, form, input, select, [tabindex], [role="button"]')).toBeNull();
-      // The description and category are the only rows below the title and badges.
-      const [, description, categories] = Array.from(card.children);
-      expect(card.children).toHaveLength(3);
-      expect(description.className).toBe(within(liveLinks[0]).getByText('Data needed for visible-0').className);
-      expect(categories.textContent).toBe('retail');
-      return [heading.textContent, description.textContent];
+      expect(Array.from(card.children)).toEqual([heading.parentElement]);
+      expect(card.textContent).toBe(`${heading.textContent}ExampleFulfilled`);
+      return heading.textContent;
     })).toEqual([
-      ['Synthetic retail transaction records for a sales analytics dashboard', 'For a sales analytics dashboard.'],
-      ['Synthetic retail sales for a demand-forecasting demo', 'For a demand-forecasting demo.'],
-      ['Synthetic daily retail transactions for a sales analytics dashboard', 'For a sales analytics dashboard.'],
-      ['Synthetic retail sales and inventory for a demand-forecasting demo', 'For a demand-forecasting demo.'],
+      'Synthetic retail transaction records for a sales analytics dashboard',
+      'Synthetic retail sales for a demand-forecasting demo',
+      'Synthetic daily retail transactions for a sales analytics dashboard',
+      'Synthetic retail sales and inventory for a demand-forecasting demo',
     ]);
   });
 
