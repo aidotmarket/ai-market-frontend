@@ -121,7 +121,8 @@ it('uses existing signed-out dashboard continuation including the return query',
   window.history.replaceState(null, '', '/dashboard/settings/wallet?topup=cancelled');
   useAuthStore.setState({ isAuthenticated: false, user: null, token: null });
   render(<DashboardLayout><WalletPage /></DashboardLayout>);
-  await waitFor(() => expect(nav.push).toHaveBeenCalledWith('/login?redirect=%2Fdashboard%2Fsettings%2Fwallet%3Ftopup%3Dcancelled'));
+  await waitFor(() => expect(nav.replace).toHaveBeenCalledWith('/login?redirect=%2Fdashboard%2Fsettings%2Fwallet%3Ftopup%3Dcancelled'));
+  expect(nav.push).not.toHaveBeenCalled();
   expect(net.adapter).not.toHaveBeenCalled();
 });
 

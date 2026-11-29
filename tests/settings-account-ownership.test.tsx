@@ -8,7 +8,7 @@ import type { User } from '@/types';
 const mocks = vi.hoisted(() => ({
   setup: vi.fn(), verify: vi.fn(), disable: vi.fn(), regenerate: vi.fn(), profile: vi.fn(),
   capabilities: vi.fn(), refresh: vi.fn(), notify: vi.fn(), toast: vi.fn(), push: vi.fn(),
-  copy: vi.fn(), rotate: vi.fn(),
+  copy: vi.fn(), rotate: vi.fn(), replace: vi.fn(),
 }));
 const fixture = (id: string): User => ({ id, email: `${id}@example.invalid`, first_name: `Synthetic ${id}`,
   last_name: 'Fixture', company_name: '', role: 'buyer', created_at: '2026-01-01',
@@ -25,7 +25,7 @@ useAuthStore.subscribe = (fn: (next: typeof state, previous: typeof state) => vo
   listeners.add(fn); return () => { listeners.delete(fn); };
 };
 vi.mock('@/store/auth', () => ({ useAuthStore }));
-vi.mock('next/navigation', () => ({ useRouter: () => ({ push: mocks.push }), usePathname: () => '/dashboard/settings' }));
+vi.mock('next/navigation', () => ({ useRouter: () => ({ push: mocks.push, replace: mocks.replace }), usePathname: () => '/dashboard/settings' }));
 vi.mock('next/link', () => ({ default: ({ children, href }: { children: React.ReactNode; href: string }) => <a href={href}>{children}</a> }));
 vi.mock('@/api/auth', () => ({ setup2FA: mocks.setup, verify2FASetup: mocks.verify, disable2FA: mocks.disable,
   regenerateBackupCodes: mocks.regenerate, updateProfile: mocks.profile, SSO_MANAGED_2FA_MESSAGE: 'Synthetic managed message' }));
