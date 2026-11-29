@@ -269,7 +269,7 @@ describe('DashboardLayout hydration guard', () => {
       expect(screen.getByText('Dashboard')).not.toBeNull();
       expect(screen.queryByText('Seller Dashboard')).toBeNull();
       expect(screen.queryByText('seller setup progress')).toBeNull();
-      expect(navigation.push).not.toHaveBeenCalledWith('/dashboard/inquiries');
+      expect(navigation.replace).not.toHaveBeenCalledWith('/dashboard/inquiries');
     }
   );
 
@@ -461,7 +461,7 @@ describe('DashboardLayout hydration guard', () => {
       ]);
     });
     expect(sellerWorkspaceApi.getSellerWorkspaceCapabilities).not.toHaveBeenCalled();
-    expect(navigation.push).not.toHaveBeenCalledWith('/dashboard/inquiries');
+    expect(navigation.replace).not.toHaveBeenCalledWith('/dashboard/inquiries');
   });
 
   it.each(['/dashboard/settings', '/dashboard/settings/connected-apps'])(
@@ -477,13 +477,13 @@ describe('DashboardLayout hydration guard', () => {
 
       await screen.findByText('buyer settings child');
       expect(screen.getByRole('link', { name: 'Settings' }).getAttribute('href')).toBe('/dashboard/settings');
-      expect(navigation.push).not.toHaveBeenCalled();
+      expect(navigation.replace).not.toHaveBeenCalled();
 
       await act(async () => {
         resolveCapabilities({ seller: { persisted_status: 'not_requested', effective_status: 'not_requested' } });
       });
       expect(screen.getByText('buyer settings child')).toBeTruthy();
-      expect(navigation.push).not.toHaveBeenCalled();
+      expect(navigation.replace).not.toHaveBeenCalled();
       expect(screen.queryByRole('link', { name: 'Listings' })).toBeNull();
     }
   );
@@ -510,7 +510,7 @@ describe('DashboardLayout hydration guard', () => {
 
       await act(async () => rejectCapabilities(new Error('capability unavailable')));
       expect(screen.getByRole('link', { name: 'My Requests' })).not.toBeNull();
-      expect(navigation.push).not.toHaveBeenCalledWith('/dashboard/inquiries');
+      expect(navigation.replace).not.toHaveBeenCalledWith('/dashboard/inquiries');
       const nav = screen.getByRole('navigation', { name: 'Dashboard' });
       expect(within(nav).getByRole('alert').textContent).toBe('Unable to check seller access.');
       expect(screen.getByText('requests during capability load')).toBeTruthy();
@@ -623,7 +623,7 @@ describe('DashboardLayout hydration guard', () => {
     render(<DashboardLayout><div>{childLabel} child must not render</div></DashboardLayout>);
 
     await waitFor(() => {
-      expect(navigation.push).toHaveBeenCalledWith('/dashboard');
+      expect(navigation.replace).toHaveBeenCalledWith('/dashboard');
     });
     expect(screen.queryByText(`${childLabel} child must not render`)).toBeNull();
   });
@@ -659,7 +659,7 @@ describe('DashboardLayout canonical capability ownership', () => {
     for (const pathname of ['/dashboard/listings', '/dashboard/seller-workspace']) {
       for (const status of ['active', 'provisioning']) {
         navigation.pathname = pathname;
-        navigation.push.mockClear();
+        navigation.replace.mockClear();
         // Exercise the legacy wire value even though UserRole excludes pending.
         signIn({ role: role as User['role'] });
         const read = deferred<ReturnType<typeof capability>>();
@@ -667,11 +667,11 @@ describe('DashboardLayout canonical capability ownership', () => {
         const mounted = render(<DashboardLayout><div>guarded child</div></DashboardLayout>);
         expect(screen.queryByText('guarded child')).toBeNull();
         expect(screen.queryByRole('link', { name: 'Listings' })).toBeNull();
-        expect(navigation.push).not.toHaveBeenCalled();
+        expect(navigation.replace).not.toHaveBeenCalled();
         await act(async () => read.resolve(capability(status)));
         expect(screen.getByText('guarded child')).toBeTruthy();
         expect(screen.getByRole('link', { name: 'Listings' })).toBeTruthy();
-        expect(navigation.push).not.toHaveBeenCalled();
+        expect(navigation.replace).not.toHaveBeenCalled();
         mounted.unmount();
       }
     }
@@ -798,7 +798,7 @@ describe('DashboardLayout canonical capability ownership', () => {
     navigation.pathname = '/dashboard/listings';
     view.rerender(<DashboardLayout><div>listing setup child</div></DashboardLayout>);
     expect(screen.getByText('listing setup child')).toBeTruthy();
-    expect(navigation.push).not.toHaveBeenCalled();
+    expect(navigation.replace).not.toHaveBeenCalled();
     expect(capabilitiesApi.getCapabilities).toHaveBeenCalledTimes(2);
     expect(sellerWorkspaceApi.getSellerWorkspaceCapabilities).not.toHaveBeenCalled();
     expect(gatewaysApi.listSellerGateways).toHaveBeenCalledTimes(1);
@@ -814,7 +814,7 @@ describe('DashboardLayout canonical capability ownership', () => {
     await act(async () => first.reject(new Error('offline')));
     expect(screen.getByRole('alert').textContent).toContain('Unable to check seller access');
     expect(screen.queryByText('private child')).toBeNull();
-    expect(navigation.push).not.toHaveBeenCalled();
+    expect(navigation.replace).not.toHaveBeenCalled();
     expect(capabilitiesApi.getCapabilities).toHaveBeenCalledTimes(1);
     fireEvent.click(screen.getByRole('button', { name: 'Retry seller access' }));
     expect(screen.queryByRole('button')).toBeNull();
@@ -822,7 +822,7 @@ describe('DashboardLayout canonical capability ownership', () => {
     expect(capabilitiesApi.getCapabilities).toHaveBeenCalledTimes(2);
     await act(async () => retry.resolve(capability('provisioning')));
     expect(screen.getByText('private child')).toBeTruthy();
-    expect(navigation.push).not.toHaveBeenCalled();
+    expect(navigation.replace).not.toHaveBeenCalled();
   });
 
   it.each(['not_requested', 'suspended'])('denies %s even for an admin with the admin email', async (status) => {
@@ -831,9 +831,9 @@ describe('DashboardLayout canonical capability ownership', () => {
     capabilitiesApi.getCapabilities.mockReturnValueOnce(read.promise);
     render(<DashboardLayout><div>denied child</div></DashboardLayout>);
     expect(screen.queryByText('denied child')).toBeNull();
-    expect(navigation.push).not.toHaveBeenCalled();
+    expect(navigation.replace).not.toHaveBeenCalled();
     await act(async () => read.resolve(capability(status)));
-    expect(navigation.push).toHaveBeenCalledWith(status === 'not_requested' ? '/dashboard' : '/dashboard/inquiries');
+    expect(navigation.replace).toHaveBeenCalledWith(status === 'not_requested' ? '/dashboard' : '/dashboard/inquiries');
     expect(screen.queryByText('denied child')).toBeNull();
     expect(sellerWorkspaceApi.getSellerWorkspaceCapabilities).not.toHaveBeenCalled();
     expect(gatewaysApi.listSellerGateways).not.toHaveBeenCalled();
@@ -850,7 +850,7 @@ describe('DashboardLayout canonical capability ownership', () => {
 
     expect(screen.getByText('seller licence record')).toBeTruthy();
     expect(screen.queryByRole('link', { name: 'Sales' })).toBeNull();
-    expect(navigation.push).not.toHaveBeenCalled();
+    expect(navigation.replace).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -861,16 +861,17 @@ describe('DashboardLayout canonical capability ownership', () => {
     ['/dashboard/gateways', 'suspended', '/dashboard/inquiries'],
     ['/dashboard/listings', 'suspended', '/dashboard/inquiries'],
     ['/dashboard/sales', 'suspended', '/dashboard/inquiries'],
-  ])('routes normal %s entry for %s to %s without guarded children', async (pathname, status, destination) => {
+  ])('replaces a direct visit to %s for %s with %s without mounting guarded children', async (pathname, status, destination) => {
     navigation.pathname = pathname;
     const read = deferred<ReturnType<typeof capability>>();
     capabilitiesApi.getCapabilities.mockReturnValueOnce(read.promise);
     const view = render(<DashboardLayout><div>guarded entry child</div></DashboardLayout>);
-    expect(navigation.push).not.toHaveBeenCalled();
+    expect(navigation.replace).not.toHaveBeenCalled();
     expect(screen.queryByText('guarded entry child')).toBeNull();
 
     await act(async () => read.resolve(capability(status)));
-    expect(navigation.push.mock.calls).toEqual([[destination]]);
+    expect(navigation.replace).toHaveBeenCalledExactlyOnceWith(destination);
+    expect(navigation.push).not.toHaveBeenCalled();
     expect(screen.queryByText('guarded entry child')).toBeNull();
     navigation.pathname = destination;
     view.rerender(<DashboardLayout><div>existing destination child</div></DashboardLayout>);
@@ -890,7 +891,7 @@ describe('DashboardLayout canonical capability ownership', () => {
     ownerListings.hasOwnerListings.mockResolvedValueOnce(true);
     render(<DashboardLayout><div>owner listing controls</div></DashboardLayout>);
     await screen.findByText('owner listing controls');
-    expect(navigation.push).not.toHaveBeenCalled();
+    expect(navigation.replace).not.toHaveBeenCalled();
     expect(screen.queryByRole('link', {name: 'Listings'})).toBeNull();
   });
 
@@ -904,11 +905,11 @@ describe('DashboardLayout canonical capability ownership', () => {
     render(<DashboardLayout><div>owner listing controls</div></DashboardLayout>);
     expect((await screen.findByRole('alert')).textContent).toContain('Unable to check your Workspace listings');
     expect(screen.queryByText('owner listing controls')).toBeNull();
-    expect(navigation.push).not.toHaveBeenCalled();
+    expect(navigation.replace).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', {name: 'Retry'}));
     await screen.findByText('owner listing controls');
     expect(ownerListings.hasOwnerListings).toHaveBeenCalledTimes(2);
-    expect(navigation.push).not.toHaveBeenCalled();
+    expect(navigation.replace).not.toHaveBeenCalled();
   });
 
   it('denies Workspace after a confirmed empty owner admission result', async () => {
@@ -916,7 +917,7 @@ describe('DashboardLayout canonical capability ownership', () => {
     capabilitiesApi.getCapabilities.mockResolvedValueOnce(capability('not_requested'));
     ownerListings.hasOwnerListings.mockResolvedValueOnce(false);
     render(<DashboardLayout><div>owner listing controls</div></DashboardLayout>);
-    await waitFor(() => expect(navigation.push).toHaveBeenCalledWith('/dashboard'));
+    await waitFor(() => expect(navigation.replace).toHaveBeenCalledWith('/dashboard'));
     expect(screen.queryByRole('alert')).toBeNull();
     expect(screen.queryByText('owner listing controls')).toBeNull();
   });
@@ -926,7 +927,7 @@ describe('DashboardLayout canonical capability ownership', () => {
       capabilitiesApi.getCapabilities.mockResolvedValueOnce({ seller: { persisted_status: status, effective_status: status } });
       render(<DashboardLayout><div>unknown status child</div></DashboardLayout>);
       await act(async () => {});
-      expect(navigation.push.mock.calls).toEqual([['/dashboard/inquiries']]);
+      expect(navigation.replace.mock.calls).toEqual([['/dashboard/inquiries']]);
       expect(screen.queryByText('unknown status child')).toBeNull();
       expect(screen.queryByRole('link', { name: 'Listings' })).toBeNull();
       expect(sellerWorkspaceApi.getSellerWorkspaceCapabilities).not.toHaveBeenCalled();
@@ -945,7 +946,7 @@ describe('DashboardLayout canonical capability ownership', () => {
       expect(screen.queryByRole('link', { name: 'Listings' })).toBeNull();
       await act(async () => read.reject(new Error('offline')));
       expect(screen.getByText('buyer route child')).toBeTruthy();
-      expect(navigation.push).not.toHaveBeenCalled();
+      expect(navigation.replace).not.toHaveBeenCalled();
       expect(capabilitiesApi.getCapabilities).toHaveBeenCalledTimes(1);
     }
   );
@@ -959,10 +960,10 @@ describe('DashboardLayout canonical capability ownership', () => {
     act(() => signIn({ id: 'user-2' }));
     expect(screen.queryByText('seller private child')).toBeNull();
     expect(screen.queryByRole('link', { name: 'Listings' })).toBeNull();
-    expect(navigation.push).not.toHaveBeenCalled();
+    expect(navigation.replace).not.toHaveBeenCalled();
     await act(async () => next.resolve(capability('not_requested')));
     expect(screen.queryByText('seller private child')).toBeNull();
-    expect(navigation.push).toHaveBeenCalledWith('/dashboard');
+    expect(navigation.replace).toHaveBeenCalledWith('/dashboard');
   });
 
   it.each(['account change', 'token change', 'signout', 'newer refresh'])(
@@ -983,7 +984,7 @@ describe('DashboardLayout canonical capability ownership', () => {
       expect(sellerWorkspaceApi.getSellerWorkspaceCapabilities).not.toHaveBeenCalled();
       expect(gatewaysApi.listSellerGateways).not.toHaveBeenCalled();
       if (transition !== 'signout') {
-        expect(navigation.push).not.toHaveBeenCalled();
+        expect(navigation.replace).not.toHaveBeenCalled();
         await act(async () => next.resolve(capability('provisioning')));
         expect(screen.getByText('seller private child')).toBeTruthy();
       } else {
@@ -1008,7 +1009,7 @@ describe('DashboardLayout canonical capability ownership', () => {
       middle.reject(new Error('stale error'));
     });
     expect(screen.getByText('newest child')).toBeTruthy();
-    expect(navigation.push).not.toHaveBeenCalled();
+    expect(navigation.replace).not.toHaveBeenCalled();
     expect(screen.queryByRole('alert')).toBeNull();
     expect(capabilitiesApi.getCapabilities).toHaveBeenCalledTimes(3);
   });
@@ -1046,7 +1047,7 @@ describe('DashboardLayout canonical capability ownership', () => {
       expect(screen.queryByRole('link', { name: 'Sales' })).toBeNull();
       if (transition !== 'signout') {
         expect(screen.getByText('subread child')).toBeTruthy();
-        expect(navigation.push).not.toHaveBeenCalled();
+        expect(navigation.replace).not.toHaveBeenCalled();
       } else expect(screen.queryByText('subread child')).toBeNull();
     }
   );
@@ -1081,21 +1082,21 @@ describe('DashboardLayout canonical capability ownership', () => {
       expect(screen.getByRole('textbox', { name: 'Unsaved publication' })).toBe(input);
       expect((input as HTMLInputElement).value).toBe('publish step: unsaved title');
       expect(mounts).toBe(1);
-      expect(navigation.push).not.toHaveBeenCalled();
+      expect(navigation.replace).not.toHaveBeenCalled();
       expect(capabilitiesApi.getCapabilities).toHaveBeenCalledTimes(2);
       if (result === 'failure') await act(async () => next.reject(new Error('latest read failed')));
       else await act(async () => next.resolve(capability(result)));
       if (result === 'active' || result === 'provisioning') {
         expect(screen.getByRole('textbox', { name: 'Unsaved publication' })).toBe(input);
         expect((input as HTMLInputElement).value).toBe('publish step: unsaved title');
-        expect(navigation.push).not.toHaveBeenCalled();
+        expect(navigation.replace).not.toHaveBeenCalled();
         expect(screen.queryByRole('link', { name: 'Sales' }) !== null).toBe(result === 'active');
       } else {
         expect(screen.queryByRole('textbox')).toBeNull();
         expect(screen.queryByRole('link', { name: 'Listings' })).toBeNull();
         if (result === 'failure') {
           expect(screen.getByRole('alert')).toBeTruthy();
-          expect(navigation.push).not.toHaveBeenCalled();
+          expect(navigation.replace).not.toHaveBeenCalled();
           await act(async () => {});
           expect(capabilitiesApi.getCapabilities).toHaveBeenCalledTimes(2);
           capabilitiesApi.getCapabilities.mockResolvedValueOnce(capability('provisioning'));
@@ -1105,7 +1106,7 @@ describe('DashboardLayout canonical capability ownership', () => {
           expect(mounts).toBe(2);
           return;
         }
-        expect(navigation.push).toHaveBeenCalledExactlyOnceWith(result === 'not_requested' ? '/dashboard' : '/dashboard/inquiries');
+        expect(navigation.replace).toHaveBeenCalledExactlyOnceWith(result === 'not_requested' ? '/dashboard' : '/dashboard/inquiries');
       }
       expect(mounts).toBe(1);
     } finally { error.mockRestore(); }
@@ -1130,7 +1131,7 @@ describe('DashboardLayout canonical capability ownership', () => {
       });
       expect(screen.queryByText('rotation child')).toBeNull();
       expect(screen.queryByRole('alert')).toBeNull();
-      expect(navigation.push).toHaveBeenCalledExactlyOnceWith('/dashboard/inquiries');
+      expect(navigation.replace).toHaveBeenCalledExactlyOnceWith('/dashboard/inquiries');
       expect(sellerWorkspaceApi.getSellerWorkspaceCapabilities).toHaveBeenCalledTimes(1);
       expect(gatewaysApi.listSellerGateways).toHaveBeenCalledTimes(1);
     }

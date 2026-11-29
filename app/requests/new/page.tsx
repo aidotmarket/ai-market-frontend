@@ -46,7 +46,7 @@ function RequestForm({ accountId, retireVisit }: {
   const { isAuthenticated, isLoading, hydrated } = useAuthStore();
   const router = useRouter();
   const { toast } = useToast();
-
+  const [mounted, setMounted] = useState(false);
 
   const [description, setDescription] = useState('');
   const [categories, setCategories] = useState('');
@@ -77,6 +77,10 @@ function RequestForm({ accountId, retireVisit }: {
   }, [accountId, retireVisit]);
 
   useEffect(() => {
+    setMounted(true);
+  }, []);
+
+  useEffect(() => {
     if (hydrated && !isLoading && !isAuthenticated) {
       router.replace(SIGN_IN_HREF);
     }
@@ -86,9 +90,11 @@ function RequestForm({ accountId, retireVisit }: {
     return (
       <>
         <noscript><SignInInvitation /></noscript>
-        <div className="flex min-h-[60vh] items-center justify-center noscript:hidden">
-          <div className="h-8 w-8 animate-spin rounded-full border-4 border-[#3F51B5] border-t-transparent" />
-        </div>
+        {mounted && (
+          <div className="flex min-h-[60vh] items-center justify-center">
+            <div className="h-8 w-8 animate-spin rounded-full border-4 border-[#3F51B5] border-t-transparent" />
+          </div>
+        )}
       </>
     );
   }

@@ -19,7 +19,8 @@ afterEach(cleanup);
 
 it('replaces the signed-out URL after auth resolves and the invitation is committed', () => {
   useAuthStore.setState({ hydrated: false, isLoading: true });
-  render(<NewDataRequestPage />);
+  const { container } = render(<NewDataRequestPage />);
+  expect(container.querySelector('.animate-spin')).not.toBeNull();
   expect(mocks.router.replace).not.toHaveBeenCalled();
 
   mocks.router.replace.mockImplementationOnce(() => {
@@ -30,6 +31,7 @@ it('replaces the signed-out URL after auth resolves and the invitation is commit
   act(() => useAuthStore.setState({ hydrated: true, isLoading: false }));
 
   expect(screen.getByRole('heading', { name: 'Post a data request' })).toBeTruthy();
+  expect(container.querySelector('.animate-spin')).toBeNull();
   expect(screen.getByText("Tell sellers what data you need. It's free, and sellers who have it come to you.")).toBeTruthy();
   expect(screen.getByRole('link', { name: 'Create a free account' }).getAttribute('href')).toBe('/register');
   expect(mocks.router.replace).toHaveBeenCalledExactlyOnceWith('/login?redirect=%2Frequests%2Fnew');
@@ -37,7 +39,7 @@ it('replaces the signed-out URL after auth resolves and the invitation is commit
   expect(mocks.createDataRequest).not.toHaveBeenCalled();
 });
 
-it('includes the invitation links in the server response for visitors without JavaScript', () => {
+it('includes the invitation links without a spinner in the server response for visitors without JavaScript', () => {
   const html = renderToString(<NewDataRequestPage />);
   const doc = new DOMParser().parseFromString(`<!doctype html><body>${html}</body>`, 'text/html');
   const links = Array.from(doc.querySelectorAll('noscript a'), (link) => [link.textContent, link.getAttribute('href')]);
@@ -46,6 +48,7 @@ it('includes the invitation links in the server response for visitors without Ja
     ['Sign in to post your request', '/login?redirect=%2Frequests%2Fnew'],
     ['Create a free account', '/register'],
   ]);
+  expect(doc.querySelector('.animate-spin')).toBeNull();
   expect(mocks.router.replace).not.toHaveBeenCalled();
   expect(mocks.router.push).not.toHaveBeenCalled();
 });
