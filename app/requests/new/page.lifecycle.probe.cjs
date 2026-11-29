@@ -45,11 +45,12 @@ const success = ["Saved as a draft. Review it and publish when you're ready.", '
 async function mounted(strict = false, state = initialAuth()) {
   // Actual Zustand bound hook, including getState/subscribe/setState signatures.
   const useAuthStore = create(() => state);
-  const calls = [], pushes = [], toasts = [], pending = [];
+  const calls = [], pushes = [], replacements = [], toasts = [], pending = [];
+  const router = { push: (path) => pushes.push(path), replace: (path) => replacements.push(path) };
   const dependencies = {
     'next/link': { default: ({ href, children, ...props }) => React.createElement('a', { href, ...props }, children) },
     react: React, 'react/jsx-runtime': require('react/jsx-runtime'),
-    'next/navigation': { useRouter: () => ({ push: (path) => pushes.push(path) }) },
+    'next/navigation': { useRouter: () => router },
     '@/store/auth': { useAuthStore },
     '@/components/Toast': { useToast: () => ({ toast: (...args) => toasts.push(args) }) },
     '@/lib/buyer-request-publication': {
@@ -136,7 +137,7 @@ async function mounted(strict = false, state = initialAuth()) {
     assert.equal(passiveCleanup, true);
   };
   const close = async () => { await unmount(); el.remove(); };
-  return { el, calls, pushes, toasts, button, values, fill, submit, update, settle, unmount, mount,
+  return { el, calls, pushes, replacements, toasts, button, values, fill, submit, update, settle, unmount, mount,
     departAndSettle, renderPage, close };
 }
 
@@ -214,7 +215,8 @@ for (const logout of [false, true]) test(`clears every field and pending state o
       : { user: { id: 'account-B' }, token: 'synthetic-B' });
     if (logout) {
       assert.equal(h.el.querySelector('form'), null);
-      assert.ok(h.pushes.every((path) => path === '/login?redirect=%2Frequests%2Fnew'));
+      assert.deepEqual(h.pushes, []);
+      assert.ok(h.replacements.includes('/login?redirect=%2Frequests%2Fnew'));
       await h.update(initialAuth());
     }
     assert.deepEqual(h.values(), blank);
@@ -267,9 +269,11 @@ test('loading/hydration, identity resolution and anonymous redirect remain gated
     assert.equal(h.el.querySelector('form'), null); assert.deepEqual(h.pushes, []);
     await h.update({ hydrated: true, isLoading: false, user: null });
     assert.equal(h.el.querySelector('form'), null); assert.deepEqual(h.pushes, []);
+    assert.deepEqual(h.replacements, []);
     await h.update({ isAuthenticated: false });
     assert.equal(h.el.querySelector('form'), null);
-    assert.ok(h.pushes.includes('/login?redirect=%2Frequests%2Fnew'));
+    assert.deepEqual(h.pushes, []);
+    assert.deepEqual(h.replacements, ['/login?redirect=%2Frequests%2Fnew']);
     assert.deepEqual(h.calls, []);
   } finally { await h.close(); }
 });
