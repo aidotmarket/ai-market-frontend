@@ -162,7 +162,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
     if (!isAuthenticated) {
       router.replace(`/login?redirect=${encodeURIComponent(pathname + (typeof window !== 'undefined' ? window.location.search : ''))}`);
     } else if (owner && !allowsSignedInUsers && capabilitiesResolved && !isSeller && (!checkOwnerListings || ownerAccess === 'denied')) {
-      router.push(current?.sellerStatus === 'not_requested' ? '/dashboard' : '/dashboard/inquiries');
+      router.replace(current?.sellerStatus === 'not_requested' ? '/dashboard' : '/dashboard/inquiries');
     }
   }, [allowsSignedInUsers, capabilitiesResolved, checkOwnerListings, ownerAccess, current?.sellerStatus, hydrated, isAuthenticated, isLoading, isSeller, owner, pathname, router]);
 
