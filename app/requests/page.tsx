@@ -264,7 +264,6 @@ function RequestCard(props: RequestCardProps) {
         )}
         {props.example ? (
           <div className="flex items-center gap-1.5">
-            <span className={`${badgeClass} bg-gray-100 text-gray-600`}>Example</span>
             {badge}
           </div>
         ) : badge}
