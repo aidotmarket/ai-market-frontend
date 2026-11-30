@@ -321,6 +321,47 @@ describe('DashboardOverview seller setup 2FA state', () => {
     expect(connectApi.getConnectStatus).toHaveBeenCalledTimes(2);
   });
 
+  it('retries payout status alone and distinguishes an upstream failure from an unconnected account', async () => {
+    capabilitiesApi.getCapabilities.mockResolvedValue({
+      seller: { effective_status: 'active', missing_steps: [] }, next_action: null,
+    });
+    const unconnected = {
+      data: { status: 'not_connected', account_id: null, details_submitted: false, payouts_enabled: false },
+    };
+    let resolveRetry!: (response: typeof unconnected) => void;
+    const retry = new Promise<typeof unconnected>(resolve => { resolveRetry = resolve; });
+    connectApi.getConnectStatus.mockRejectedValueOnce(new Error('fixture provider failure')).mockReturnValueOnce(retry);
+    sellerApi.getSellerStats.mockResolvedValue({ data: sellerStats });
+    listingsApi.getMyListings.mockResolvedValue({ data: [{ status: 'published' }] });
+    ordersApi.getMyOrders.mockResolvedValue([buyerOrder]);
+    render(<DashboardOverview />);
+
+    const region = await screen.findByRole('region', { name: 'Payout account' });
+    const revenue = screen.getByText('$45.50');
+    const listings = screen.getByRole('link', { name: 'View listings' });
+    const purchase = screen.getByText('Climate Dataset');
+    expect(screen.queryByText(/Finish payout setup to enable sales/)).toBeNull();
+
+    fireEvent.click(within(region).getByRole('button', { name: 'Retry' }));
+    expect(screen.getByText('$45.50')).toBe(revenue);
+    expect(screen.getByRole('link', { name: 'View listings' })).toBe(listings);
+    expect(screen.getByText('Climate Dataset')).toBe(purchase);
+    expect(within(region).getByRole('alert')).toBeTruthy();
+    const busy = within(region).getByRole<HTMLButtonElement>('button', { name: 'Retrying...' });
+    expect(busy.disabled).toBe(true);
+    fireEvent.click(busy);
+
+    await act(async () => resolveRetry(unconnected));
+    expect(screen.queryByRole('region', { name: 'Payout account' })).toBeNull();
+    expect(screen.getByText(/Finish payout setup to enable sales/)).toBeTruthy();
+    expect(connectApi.getConnectStatus).toHaveBeenCalledTimes(2);
+    expect(capabilitiesApi.getCapabilities).toHaveBeenCalledOnce();
+    expect(sellerApi.getSellerStats).toHaveBeenCalledOnce();
+    expect(listingsApi.getMyListings).toHaveBeenCalledOnce();
+    expect(ordersApi.getMyOrders).toHaveBeenCalledOnce();
+    expect(connectApi.getConnectOnboarding).not.toHaveBeenCalled();
+  });
+
   it('shows the entire listings recovery message with separate focusable actions', async () => {
     capabilitiesApi.getCapabilities.mockResolvedValue({
       seller: { effective_status: 'active', missing_steps: [] }, next_action: null,

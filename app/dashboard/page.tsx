@@ -70,7 +70,8 @@ function OverviewVisit({ identity, retireVisit }: { identity: string; retireVisi
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(false);
-  const [stripeError, setStripeError] = useState(false);
+  const [stripeFailedRequest, setStripeFailedRequest] = useState<number | null>(null);
+  const [stripeRetrying, setStripeRetrying] = useState(false);
   const [statsError, setStatsError] = useState(false);
   const [listingsError, setListingsError] = useState(false);
   const [connecting, setConnecting] = useState(false);
@@ -119,13 +120,37 @@ function OverviewVisit({ identity, retireVisit }: { identity: string; retireVisi
     }
   }, [isOwner]);
 
+  const loadPayoutStatus = useCallback(async (request: number, isCurrent: () => boolean) => {
+    try {
+      const { data } = await getConnectStatus();
+      if (!isCurrent()) return;
+      setStripeStatus(data);
+      setStripeFailedRequest(null);
+    } catch (err) {
+      if (!isCurrent()) return;
+      console.error('Payout status failed', err);
+      setStripeFailedRequest(request);
+    }
+  }, []);
+
+  const retryPayoutStatus = async () => {
+    // Retry only the failure that still belongs to the current dashboard read.
+    if (!isOwner() || stripeFailedRequest !== dataRequest.current) return;
+    const request = ++dataRequest.current;
+    const isCurrent = () => isOwner() && request === dataRequest.current;
+    setStripeRetrying(true);
+    await loadPayoutStatus(request, isCurrent);
+    if (isCurrent()) setStripeRetrying(false);
+  };
+
   const fetchData = useCallback(async () => {
     if (!isOwner()) return;
     const request = ++dataRequest.current;
     const isCurrent = () => isOwner() && request === dataRequest.current;
     setLoading(true);
     setError(false);
-    setStripeError(false); setStatsError(false); setListingsError(false);
+    setStripeRetrying(false);
+    setStripeFailedRequest(null); setStatsError(false); setListingsError(false);
     try {
       void loadPurchases();
       const capabilityRes = await getCapabilities();
@@ -139,14 +164,12 @@ function OverviewVisit({ identity, retireVisit }: { identity: string; retireVisi
       setHeldPublishedCount(0);
 
       if (sellerIsActive) {
-        const [statusRes, statsRes, listingsRes] = await Promise.allSettled([
-          getConnectStatus(),
+        const [, statsRes, listingsRes] = await Promise.allSettled([
+          loadPayoutStatus(request, isCurrent),
           getSellerStats(),
           getMyListings(),
         ]);
         if (!isCurrent()) return;
-        if (statusRes.status === 'fulfilled') setStripeStatus(statusRes.value.data);
-        else { console.error('Payout status failed', statusRes.reason); setStripeError(true); }
         if (statsRes.status === 'fulfilled') setStats(statsRes.value.data);
         else { console.error('Seller stats failed', statsRes.reason); setStatsError(true); }
         if (listingsRes.status === 'fulfilled') {
@@ -161,7 +184,7 @@ function OverviewVisit({ identity, retireVisit }: { identity: string; retireVisi
     } finally {
       if (isCurrent()) setLoading(false);
     }
-  }, [isOwner, loadPurchases]);
+  }, [isOwner, loadPayoutStatus, loadPurchases]);
 
   useEffect(() => {
     void fetchData();
@@ -336,6 +359,7 @@ function OverviewVisit({ identity, retireVisit }: { identity: string; retireVisi
   const showSetupFlow =
     isSellerProvisioning &&
     !(sellerSecurityReady && payoutsEnabled);
+  const stripeError = stripeFailedRequest !== null;
   const showHeldPublishedNotice = isSellerActive && !stripeError && heldPublishedCount > 0 && !payoutsEnabled;
   const managedSetupMessage = user?.totp_enabled ? null : setupRestriction(user) ?? (securityError === SSO_MANAGED_2FA_MESSAGE || securityError.startsWith('Sign-in security is managed by your ') ? securityError : null);
   const ssoManaged2FA = !!managedSetupMessage;
@@ -626,7 +650,9 @@ function OverviewVisit({ identity, retireVisit }: { identity: string; retireVisi
         <section aria-label="Payout account" className="rounded-xl border border-red-200 bg-red-50 p-5">
           <p role="alert">We couldn't check your payout account just now.</p>
           <p>Try again, or <Link href="/support" className="underline">contact support</Link> if it keeps happening.</p>
-          <button type="button" onClick={fetchData} className="mt-3 min-h-11 rounded-lg border px-4">Retry</button>
+          <button type="button" onClick={retryPayoutStatus} disabled={stripeRetrying} className="mt-3 min-h-11 rounded-lg border px-4">
+            {stripeRetrying ? 'Retrying...' : 'Retry'}
+          </button>
         </section>
       )}
       {isSellerActive && (statsError || listingsError) && (
