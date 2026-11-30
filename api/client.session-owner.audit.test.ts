@@ -21,7 +21,7 @@ function refusal(status: number, config = { headers: {} } as InternalAxiosReques
 beforeEach(() => {
   vi.restoreAllMocks();
   vi.resetModules();
-  vi.stubGlobal('window', { location: { pathname: '/dashboard', search: '', hash: '', href: '/dashboard' } });
+  vi.stubGlobal('window', { location: { pathname: '/listings', search: '', hash: '', href: '/listings' } });
 });
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
@@ -62,7 +62,7 @@ describe('actual auth client/store session ownership, offline audit', () => {
     old.reject(refusal(status));
     await settled;
     expect(useAuthStore.getState()).toMatchObject({ token: 'synthetic-B-current', user: { id: 'B' }, isAuthenticated: true });
-    expect(window.location.href).toBe('/dashboard');
+    expect(window.location.href).toBe('/listings');
   });
 
   it('does not replay an earlier protected action under a later account', async () => {

@@ -31,7 +31,7 @@ it('returns after password login without making a pending decision', async () =>
   fireEvent.change(screen.getByLabelText('Email'), { target: { value: 'owner@example.test' } });
   fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'password' } });
   fireEvent.click(screen.getByRole('button', { name: 'Log in' }));
-  await waitFor(() => expect(navigation.push).toHaveBeenCalledWith(path));
+  await waitFor(() => expect(navigation.replace).toHaveBeenCalledWith(path));
   expect(login).toHaveBeenCalledExactlyOnceWith('owner@example.test', 'password');
 });
 
@@ -48,11 +48,31 @@ it('completes the existing login 2FA challenge before returning to exact pending
   fireEvent.change(screen.getByLabelText('Email'), { target: { value: 'owner@example.test' } });
   fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'password' } });
   fireEvent.click(screen.getByRole('button', { name: 'Log in' }));
-  await screen.findByText('Two-factor authentication'); expect(navigation.push).not.toHaveBeenCalled();
+  await screen.findByText('Two-factor authentication'); expect(navigation.replace).not.toHaveBeenCalled();
   fireEvent.change(screen.getByLabelText('Verification code'), { target: { value: '123456' } });
   fireEvent.click(screen.getByRole('button', { name: 'Verify and continue' }));
-  await waitFor(() => expect(navigation.push).toHaveBeenCalledWith(path));
+  await waitFor(() => expect(navigation.replace).toHaveBeenCalledWith(path));
   expect(verifyTwoFactor).toHaveBeenCalledExactlyOnceWith('123456');
+});
+
+it('replaces the login history entry with the return URL after 2FA verification', async () => {
+  const redirect = '/dashboard/orders?status=open';
+  navigation.query = new URLSearchParams({ redirect });
+  const verifyTwoFactor = vi.fn().mockResolvedValue({ ok: true });
+  useAuthStore.setState({
+    isAuthenticated: false,
+    token: null,
+    pendingTwoFactor: { preAuthToken: 'challenge', expiresAt: Date.now() + 300_000 },
+    verifyTwoFactor,
+  });
+  render(<LoginForm />);
+
+  fireEvent.change(screen.getByLabelText('Verification code'), { target: { value: '123456' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Verify and continue' }));
+
+  await waitFor(() => expect(navigation.replace).toHaveBeenCalledExactlyOnceWith(redirect));
+  expect(verifyTwoFactor).toHaveBeenCalledExactlyOnceWith('123456');
+  expect(navigation.push).not.toHaveBeenCalled();
 });
 
 it('does not let an unsafe pending redirect bypass normal authenticated login handling', async () => {

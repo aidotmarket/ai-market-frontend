@@ -181,10 +181,10 @@ describe('refreshAccessToken', () => {
     expect(window.location.href).toBe('/dashboard');
   });
 
-  it.each([401, 403])('clears auth and redirects for terminal refresh %s', async (status) => {
+  it.each([401, 403])('clears auth and redirects a non-guarded route after terminal refresh %s', async (status) => {
     const terminalError = makeResponseError(status);
     vi.spyOn(axios, 'post').mockRejectedValueOnce(terminalError);
-    vi.stubGlobal('window', { location: { pathname: '/dashboard', href: '/dashboard' } });
+    vi.stubGlobal('window', { location: { pathname: '/listings', search: '', hash: '', href: '/listings' } });
     const { refreshAccessToken } = await import('./client');
 
     await expect(refreshAccessToken()).rejects.toBe(terminalError);
@@ -201,7 +201,33 @@ describe('refreshAccessToken', () => {
   });
 
 
-  it.each(['/support/mailbox-account','/support/mailbox-account/','/dashboard'])('observes actual terminal-refresh redirect assignments on %s', async pathname => {
+  describe.each([401, 403])('terminal refresh %s on guarded routes', (status) => {
+    it.each(['/dashboard', '/dashboard/orders', '/requests/new', '/requests/new/'])(
+      'clears auth and leaves the redirect to the route guard on %s',
+      async (pathname) => {
+        const terminalError = makeResponseError(status);
+        vi.spyOn(axios, 'post').mockRejectedValueOnce(terminalError);
+        const assign = vi.fn();
+        vi.stubGlobal('window', {
+          location: { pathname, search: '', hash: '', set href(value: string) { assign(value); } },
+        });
+        const { refreshAccessToken } = await import('./client');
+
+        await expect(refreshAccessToken()).rejects.toBe(terminalError);
+
+        expect(setAuthState).toHaveBeenCalledExactlyOnceWith({
+          user: null,
+          token: null,
+          isAuthenticated: false,
+          pendingTwoFactor: null,
+          isLoading: false, hydrated: true,
+        });
+        expect(assign).not.toHaveBeenCalled();
+      },
+    );
+  });
+
+  it.each(['/support/mailbox-account','/support/mailbox-account/'])('skips terminal-refresh redirect assignments on %s', async pathname => {
     const terminalError=makeResponseError(401);
     vi.spyOn(axios,'post').mockRejectedValueOnce(terminalError);
     const assign=vi.fn();
@@ -209,8 +235,7 @@ describe('refreshAccessToken', () => {
     const {refreshAccessToken}=await import('./client');
     await expect(refreshAccessToken()).rejects.toBe(terminalError);
     expect(setAuthState).toHaveBeenCalledOnce();
-    if(pathname==='/dashboard')expect(assign).toHaveBeenCalledExactlyOnceWith('/login');
-    else expect(assign).not.toHaveBeenCalled();
+    expect(assign).not.toHaveBeenCalled();
   });
   it('clears auth without redirecting an anonymous visitor after a terminal 401', async () => {
     isAuthenticated = false;
