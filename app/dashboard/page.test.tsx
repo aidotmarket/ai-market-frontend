@@ -706,6 +706,8 @@ describe('DashboardOverview seller setup 2FA state', () => {
     const salesPointer = await screen.findByRole('link', { name: 'Sales awaiting delivery' });
     expect(salesPointer.getAttribute('href')).toBe('/dashboard/sales?status=pending_delivery');
     expect(salesPointer.textContent).toContain('0');
+    const label = within(salesPointer).getByText('Sales awaiting delivery', { selector: 'dt' });
+    expect(label.classList.contains('truncate')).toBe(false);
   });
 });
 

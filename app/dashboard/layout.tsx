@@ -239,7 +239,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
             {user?.company_name || user?.first_name || (capabilitiesResolved && isSeller && !usesBuyerActivityContext ? 'Seller Dashboard' : 'Dashboard')}
           </span>
         </div>
-        <nav aria-label="Dashboard" className="flex gap-1 overflow-x-auto px-4 py-3 md:block md:flex-1 md:space-y-1 md:py-6">
+        <nav aria-label="Dashboard" className="flex flex-wrap gap-1 px-4 py-3 md:block md:flex-1 md:space-y-1 md:py-6">
           {current?.phase === 'error' && (
             <div className="shrink-0 rounded-md bg-amber-50 px-3 py-2 text-sm text-amber-900">
               <p role="alert">Unable to check seller access.</p>
@@ -256,7 +256,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
                 key={link.name}
                 href={link.href}
                 aria-current={isActive ? 'page' : undefined}
-                className={`flex shrink-0 items-center whitespace-nowrap px-3 py-2 text-sm font-medium rounded-md transition-colors ${
+                className={`flex min-h-11 items-center px-3 py-2 text-sm font-medium rounded-md transition-colors md:min-h-0 md:whitespace-nowrap ${
                   isActive
                     ? 'bg-[#E8EAF6] text-[#3F51B5]'
                     : 'text-gray-700 hover:bg-gray-100 hover:text-gray-900'

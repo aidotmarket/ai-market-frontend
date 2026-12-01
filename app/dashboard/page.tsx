@@ -700,7 +700,7 @@ function OverviewVisit({ identity, retireVisit }: { identity: string; retireVisi
                 </div>
                 <div className="ml-5 w-0 flex-1">
                   <dl>
-                    <dt className="text-sm font-medium text-gray-500 truncate">Total Views</dt>
+                    <dt className="text-sm font-medium text-gray-500 leading-snug">Total Views</dt>
                     <dd className="flex items-baseline">
                       <div className="text-2xl font-semibold text-gray-900">{stats?.total_views ?? 0}</div>
                     </dd>
@@ -720,7 +720,7 @@ function OverviewVisit({ identity, retireVisit }: { identity: string; retireVisi
                 </div>
                 <div className="ml-5 w-0 flex-1">
                   <dl>
-                    <dt className="text-sm font-medium text-gray-500 truncate">Total Sales</dt>
+                    <dt className="text-sm font-medium text-gray-500 leading-snug">Total Sales</dt>
                     <dd>
                       <div className="text-2xl font-semibold text-gray-900">{stats?.total_sales ?? 0}</div>
                       <p className="text-sm text-gray-600">Purchases on currently published listings, across all time</p>
@@ -744,7 +744,7 @@ function OverviewVisit({ identity, retireVisit }: { identity: string; retireVisi
                 </div>
                 <div className="ml-5 w-0 flex-1">
                   <dl>
-                    <dt className="text-sm font-medium text-gray-500 truncate">Revenue (30 days)</dt>
+                    <dt className="text-sm font-medium text-gray-500 leading-snug">Revenue (30 days)</dt>
                     <dd>
                       <div className="text-2xl font-semibold text-gray-900">{stats?.period_revenue_display ?? '$0.00'}</div>
                       <p className="text-sm text-gray-600">Your share of orders completed in the last 30 days</p>
@@ -769,7 +769,7 @@ function OverviewVisit({ identity, retireVisit }: { identity: string; retireVisi
                 </div>
                 <div className="ml-5 w-0 flex-1">
                   <dl>
-                    <dt className="text-sm font-medium text-gray-500 truncate">Sales awaiting delivery</dt>
+                    <dt className="text-sm font-medium text-gray-500 leading-snug">Sales awaiting delivery</dt>
                     <dd className="flex items-baseline">
                       <div className="text-2xl font-semibold text-gray-900">{stats?.pending_fulfillments ?? 0}</div>
                     </dd>
