@@ -67,8 +67,12 @@ describe('public request browsing', () => {
   it('shows a filtered empty state for a keyword with no matches', async () => {
     fetchDataRequests.mockResolvedValue({ items: [], total: 0 });
     await renderPage({ search: 'sales' });
-    expect(screen.getByText('No requests match your filters')).toBeTruthy();
-    expect(screen.getByText('Try a different keyword or category.')).toBeTruthy();
+    const heading = screen.getByText('No requests match your filters');
+    const emptyState = within(heading.parentElement!);
+    expect(heading.classList.contains('text-gray-700')).toBe(true);
+    const guidance = emptyState.getByText('Try a different keyword, clear your filters to browse all requests, or pick another category.');
+    expect(guidance.classList.contains('text-gray-600')).toBe(true);
+    expect(emptyState.getByRole('link', { name: 'Browse all requests' }).getAttribute('href')).toBe('/requests');
     expect(screen.queryByText('No data requests yet')).toBeNull();
   });
 
@@ -180,6 +184,7 @@ describe('public request browsing', () => {
     await renderPage({ category: 'retail', search: 'sales' });
     expect(screen.queryByRole('link', { name: /Request hidden-/ })).toBeNull();
     expect(screen.getByText('No requests on this page')).toBeTruthy();
+    expect(screen.queryByRole('link', { name: 'Browse all requests' })).toBeNull();
     expect(screen.getByRole('link', { name: 'Next' }).getAttribute('href'))
       .toBe('/requests?page=2&category=retail&search=sales');
   });
@@ -231,11 +236,19 @@ describe('public request browsing', () => {
     expect(screen.queryByText('Requests are unavailable')).toBeNull();
   });
 
-  it('helps a buyer recover from a valid filtered empty result', async () => {
-    fetchDataRequests.mockResolvedValue({ items: [], total: 0 });
-    const { rerender } = await renderPage({ category: 'finance' });
-    expect(screen.getByText('No requests match this category')).toBeTruthy();
-    expect(screen.getByText('Try another category.')).toBeTruthy();
+  it('helps a buyer recover when Retail has no visible requests', async () => {
+    fetchDataRequests.mockResolvedValue({ items: [
+      request('hidden', { slug: hiddenSampleSlugs[0], categories: ['retail'], is_sample: true }),
+    ], total: 1 });
+    const { rerender } = await renderPage({ category: 'retail' });
+    expect(fetchDataRequests).toHaveBeenCalledExactlyOnceWith({ page: 1, per_page: 20, category: 'retail', search: undefined });
+    const heading = screen.getByText('No requests match this category');
+    const emptyState = within(heading.parentElement!);
+    expect(heading.classList.contains('text-gray-700')).toBe(true);
+    const guidance = emptyState.getByText('Try another category, clear the filter to browse all requests, or search by keyword.');
+    expect(guidance.classList.contains('text-gray-600')).toBe(true);
+    expect(guidance.classList.contains('text-gray-400')).toBe(false);
+    expect(emptyState.getByRole('link', { name: 'Browse all requests' }).getAttribute('href')).toBe('/requests');
     expect(screen.getByRole('link', { name: 'Clear filters' }).getAttribute('href')).toBe('/requests');
     expect(screen.queryByText(/No data requests|Be the first|Requests are unavailable/)).toBeNull();
     expect(screen.getAllByRole('link', { name: 'Post a Data Request' })).toHaveLength(1);
@@ -329,6 +342,7 @@ describe('public request browsing', () => {
     expect(screen.getByRole('link', { name: 'First page' }).getAttribute('href')).toBe(`/requests?page=1${suffix}`);
     expect(screen.getByRole('link', { name: 'Previous' }).getAttribute('href')).toBe(`/requests?page=3${suffix}`);
     expect(screen.queryByRole('link', { name: 'Clear filters' })?.getAttribute('href')).toBe(category ? '/requests' : undefined);
+    expect(screen.queryByRole('link', { name: 'Browse all requests' })).toBeNull();
     expect(screen.queryByRole('link', { name: 'Next' })).toBeNull();
   });
 
