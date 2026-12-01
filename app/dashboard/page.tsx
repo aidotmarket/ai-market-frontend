@@ -33,6 +33,8 @@ import TotpQrCode from '@/components/TotpQrCode';
 
 type TwoFactorFlow = 'idle' | 'showing_qr' | 'verifying' | 'showing_backup_codes';
 
+type PayoutStatusFailure = { kind: 'test-account' } | { kind: 'retryable'; request: number };
+
 // Credentials never enter the key; ordinary token/details refresh keeps the visit.
 const overviewIdentity = (state: ReturnType<typeof useAuthStore.getState>) =>
   JSON.stringify([state.isAuthenticated && state.token ? state.user?.id ?? null : null, authSessionOwner()]);
@@ -70,7 +72,7 @@ function OverviewVisit({ identity, retireVisit }: { identity: string; retireVisi
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(false);
-  const [stripeFailedRequest, setStripeFailedRequest] = useState<number | null>(null);
+  const [payoutStatusFailure, setPayoutStatusFailure] = useState<PayoutStatusFailure | null>(null);
   const [stripeRetrying, setStripeRetrying] = useState(false);
   const [statsError, setStatsError] = useState(false);
   const [listingsError, setListingsError] = useState(false);
@@ -125,17 +127,25 @@ function OverviewVisit({ identity, retireVisit }: { identity: string; retireVisi
       const { data } = await getConnectStatus();
       if (!isCurrent()) return;
       setStripeStatus(data);
-      setStripeFailedRequest(null);
+      setPayoutStatusFailure(null);
     } catch (err) {
       if (!isCurrent()) return;
+      if (
+        err instanceof AxiosError &&
+        err.response?.status === 403 &&
+        err.response.data?.detail?.code === 'SYNTHETIC_SELLER_CONNECT_UNAVAILABLE'
+      ) {
+        setPayoutStatusFailure({ kind: 'test-account' });
+        return;
+      }
       console.error('Payout status failed', err);
-      setStripeFailedRequest(request);
+      setPayoutStatusFailure({ kind: 'retryable', request });
     }
   }, []);
 
   const retryPayoutStatus = async () => {
     // Retry only the failure that still belongs to the current dashboard read.
-    if (!isOwner() || stripeFailedRequest !== dataRequest.current) return;
+    if (!isOwner() || payoutStatusFailure?.kind !== 'retryable' || payoutStatusFailure.request !== dataRequest.current) return;
     const request = ++dataRequest.current;
     const isCurrent = () => isOwner() && request === dataRequest.current;
     setStripeRetrying(true);
@@ -150,7 +160,8 @@ function OverviewVisit({ identity, retireVisit }: { identity: string; retireVisi
     setLoading(true);
     setError(false);
     setStripeRetrying(false);
-    setStripeFailedRequest(null); setStatsError(false); setListingsError(false);
+    setPayoutStatusFailure(null);
+    setStatsError(false); setListingsError(false);
     try {
       void loadPurchases();
       const capabilityRes = await getCapabilities();
@@ -359,8 +370,7 @@ function OverviewVisit({ identity, retireVisit }: { identity: string; retireVisi
   const showSetupFlow =
     isSellerProvisioning &&
     !(sellerSecurityReady && payoutsEnabled);
-  const stripeError = stripeFailedRequest !== null;
-  const showHeldPublishedNotice = isSellerActive && !stripeError && heldPublishedCount > 0 && !payoutsEnabled;
+  const showHeldPublishedNotice = isSellerActive && !payoutStatusFailure && heldPublishedCount > 0 && !payoutsEnabled;
   const managedSetupMessage = user?.totp_enabled ? null : setupRestriction(user) ?? (securityError === SSO_MANAGED_2FA_MESSAGE || securityError.startsWith('Sign-in security is managed by your ') ? securityError : null);
   const ssoManaged2FA = !!managedSetupMessage;
 
@@ -646,7 +656,12 @@ function OverviewVisit({ identity, retireVisit }: { identity: string; retireVisi
           <Link href="/dashboard/listings" className="inline-flex min-h-11 items-center text-indigo-700 underline">View listings</Link>
         </section>
       )}
-      {isSellerActive && stripeError && (
+      {isSellerActive && payoutStatusFailure?.kind === 'test-account' && (
+        <section aria-label="Payout account" className="rounded-xl border border-gray-200 bg-white p-5">
+          <p role="status">Payouts unavailable for test accounts.</p>
+        </section>
+      )}
+      {isSellerActive && payoutStatusFailure?.kind === 'retryable' && (
         <section aria-label="Payout account" className="rounded-xl border border-red-200 bg-red-50 p-5">
           <p role="alert">We couldn't check your payout account just now.</p>
           <p>Try again, or <Link href="/support" className="underline">contact support</Link> if it keeps happening.</p>
