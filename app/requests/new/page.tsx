@@ -10,10 +10,6 @@ import { buyerRequestAnonymizationEnabled, ownerRequestHref } from '@/lib/buyer-
 import { AxiosError } from 'axios';
 import type { DataRequestUrgency } from '@/types';
 
-const CATEGORIES = [
-  'healthcare', 'finance', 'technology', 'retail',
-  'real-estate', 'marketing', 'government', 'other',
-];
 const SIGN_IN_HREF = '/login?redirect=%2Frequests%2Fnew';
 
 function SignInInvitation() {
@@ -199,11 +195,11 @@ function RequestForm({ accountId, retireVisit }: {
             type="text"
             value={categories}
             onChange={(e) => setCategories(e.target.value)}
-            placeholder="e.g., retail, marketing (comma-separated)"
+            aria-describedby="categories-hint"
             className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#3F51B5]"
           />
-          <p className="mt-1 text-xs text-gray-400">
-            Suggested: {CATEGORIES.join(', ')}
+          <p id="categories-hint" className="mt-1 text-xs text-gray-600">
+            Optional, comma-separated. Examples include Healthcare, Finance, Technology, Retail, Real estate, Marketing, Government, and Other.
           </p>
         </div>
 

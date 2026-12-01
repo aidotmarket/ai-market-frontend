@@ -41,6 +41,7 @@ describe('private request conversation', () => {
     await act(async () => pending.resolve(selector({ threads: [] })));
     expect(screen.getByRole('status').textContent)
       .toBe('No private conversations are available to you. Available conversations will appear with the corresponding response.');
+    expect(screen.getByRole('combobox', { name: 'Response for private conversation' })).toBeTruthy();
     expect(mocks.history).not.toHaveBeenCalled();
 
     view.rerender(<RequestConversation requestId="request" requestStatus="responses_received" quoteRevision={1} />);
@@ -50,8 +51,19 @@ describe('private request conversation', () => {
     expect(mocks.history).toHaveBeenCalledExactlyOnceWith('request', 'one');
   });
 
+  it.each(['closed', 'expired', 'fulfilled'])('explains unavailable private history for an empty buyer selector when the request is %s', async status => {
+    mocks.selector.mockResolvedValue(selector({ threads: [] }));
+    render(<RequestConversation requestId="request" requestStatus={status} />);
+
+    expect(await screen.findByText(`This request is ${status}. New private messages cannot be sent. No private conversation history is available to you.`)).toBeTruthy();
+    expect(screen.queryByRole('combobox', { name: 'Response for private conversation' })).toBeNull();
+    expect(screen.queryByRole('option', { name: 'Choose a response' })).toBeNull();
+    expect(screen.queryByText(/no sellers? (?:ever )?(?:replied|responded)/i)).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Send private message' })).toBeNull();
+    expect(mocks.history).not.toHaveBeenCalled();
+  });
+
   it.each([
-    ['closed', 'enabled', 'This request is closed. New messages cannot be sent.'],
     ['open', 'off', 'Private messaging is turned off for this request. You can still read any available conversations.'],
     ['open', 'unavailable', 'Sending private messages is unavailable right now. Check this page again for updates.'],
   ])('keeps empty-selector wording accurate for %s with messaging %s', async (status, availability, notice) => {
@@ -177,6 +189,21 @@ describe('private request conversation', () => {
     expect(screen.queryByText('SECRET')).toBeNull(); expect(screen.queryByText(/Message sent/)).toBeNull();
     expect(screen.getByRole('textbox')).toHaveProperty('readOnly', true);
   });
+  it.each(['closed', 'expired', 'fulfilled'])('keeps authorized history readable and blocks sends when the request is %s', async status => {
+    mocks.history.mockResolvedValue(history('one', {
+      items: [{ id: 'existing', role: 'seller', content: 'Existing private message' }],
+    }));
+    await mount(status);
+    const dropdown = screen.getByRole('combobox', { name: 'Response for private conversation' });
+    fireEvent.change(dropdown, { target: { value: 'one' } });
+
+    await screen.findByText('Existing private message');
+    expect(dropdown).toHaveProperty('value', 'one');
+    write();
+    expect(screen.getByRole('button', { name: 'Send private message' })).toHaveProperty('disabled', true);
+    expect(mocks.send).not.toHaveBeenCalled();
+  });
+
   it.each(['closed', 'expired', 'fulfilled'])('refuses new sends and uncertain retries when request becomes %s', async state => {
     mocks.send.mockRejectedValueOnce(new Error('Lost'));
     const view = await mount(); await select(); write(); await screen.findByText(/We could not confirm/);
