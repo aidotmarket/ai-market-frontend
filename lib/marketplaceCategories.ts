@@ -50,6 +50,27 @@ export const FALLBACK_MARKETPLACE_CATEGORIES: readonly MarketplaceCategoryDefini
   },
 ];
 
+const requestCategoryNames = FALLBACK_MARKETPLACE_CATEGORIES.map(({ name }) => name);
+export const REQUEST_CATEGORY_HINT = `Optional, comma-separated. Examples include ${new Intl.ListFormat('en-US').format(requestCategoryNames)}.`;
+
+export function parseRequestCategories(raw: string): string[] {
+  const categories = new Set<string>();
+
+  for (const token of raw.split(',')) {
+    const trimmed = token.trim();
+    if (!trimmed) continue;
+
+    const lower = trimmed.toLowerCase();
+    const normalizedName = lower.replace(/\s+/g, ' ');
+    const match = FALLBACK_MARKETPLACE_CATEGORIES.find(({ name, value }) =>
+      value.toLowerCase() === lower || name.toLowerCase() === normalizedName,
+    );
+    categories.add(match?.value ?? trimmed);
+  }
+
+  return [...categories];
+}
+
 // Public listing payloads carry slugs; the category-name endpoint is seller-only.
 const listingCategoryNames: Readonly<Record<string, string>> = {
   'financial-data': 'Financial data',

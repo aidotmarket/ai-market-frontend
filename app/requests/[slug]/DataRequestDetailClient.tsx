@@ -19,6 +19,7 @@ import { authSessionOwner, isAuthSessionOwner, subscribeAuthSessionOwner } from 
 import { buyerRequestAnonymizationEnabled, exactPublicationPreview, hasPrivatePublication, isRequestId, ownerRequestHref } from '@/lib/buyer-request-publication';
 import RequestConversation, { PRIVATE_CONVERSATION_HEADING_ID } from '@/components/RequestConversation';
 import { formatDate } from '@/lib/format';
+import { parseRequestCategories, REQUEST_CATEGORY_HINT } from '@/lib/marketplaceCategories';
 import { requestDisplayTitle } from '@/lib/request-display-title';
 import { requestUrgencyLabel } from '@/lib/request-urgency';
 import { AxiosError } from 'axios';
@@ -310,7 +311,7 @@ export default function DataRequestDetailClient({
       const updated = await updateDataRequest(request.id, {
         title: editTitle.trim(),
         description: editDescription.trim(),
-        categories: splitList(editCategories),
+        categories: parseRequestCategories(editCategories),
         format_preferences: splitList(editFormats),
         regulatory_requirements: splitList(editRegulatory),
         provenance_requirements: editProvenance.trim(),
@@ -743,7 +744,17 @@ export default function DataRequestDetailClient({
           </div>
           <div>
             <label htmlFor="edit-request-categories" className="block text-sm font-medium text-gray-700 mb-1">Categories</label>
-            <input id="edit-request-categories" type="text" value={editCategories} onChange={(e) => setEditCategories(e.target.value)} placeholder="e.g., retail, marketing (comma-separated)" className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#3F51B5]" />
+            <input
+              id="edit-request-categories"
+              type="text"
+              value={editCategories}
+              onChange={(e) => setEditCategories(e.target.value)}
+              aria-describedby="edit-request-categories-hint"
+              className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#3F51B5]"
+            />
+            <p id="edit-request-categories-hint" className="mt-1 text-xs text-gray-600">
+              {REQUEST_CATEGORY_HINT}
+            </p>
           </div>
           <div>
             <label htmlFor="edit-request-formats" className="block text-sm font-medium text-gray-700 mb-1">Preferred Formats</label>

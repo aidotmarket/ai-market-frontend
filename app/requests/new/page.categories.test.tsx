@@ -33,14 +33,19 @@ it('describes the optional categories input with readable comma-separated exampl
     .getAttribute('aria-describedby')).toBe(hint.id);
 });
 
-it('submits trimmed categories while preserving both multiword and hyphenated input', async () => {
+it.each([
+  ['Healthcare, Real estate, Retail', ['healthcare', 'real-estate', 'retail']],
+  ['real-estate', ['real-estate']],
+  ['Real estate, real-estate', ['real-estate']],
+  [' Maritime telemetry , , ', ['Maritime telemetry']],
+])('submits the expected categories for %j', async (input, expected) => {
   render(<NewDataRequestPage />);
   fireEvent.change(screen.getByLabelText('Description'), { target: { value: 'Licensed retail sales data' } });
-  fireEvent.change(screen.getByLabelText('Categories'), { target: { value: ' Retail, Real estate, , real-estate, ' } });
+  fireEvent.change(screen.getByLabelText('Categories'), { target: { value: input } });
   fireEvent.click(screen.getByRole('button', { name: 'Save draft' }));
 
   await waitFor(() => expect(mocks.router.push).toHaveBeenCalledExactlyOnceWith('/requests/retail-data'));
   expect(mocks.createDataRequest).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-    categories: ['Retail', 'Real estate', 'real-estate'],
+    categories: expected,
   }));
 });

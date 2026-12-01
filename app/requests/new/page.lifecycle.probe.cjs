@@ -1,5 +1,5 @@
 // Standalone actual-component regression probe: run with Node 24, no Vitest or network.
-// Only the page is transpiled/evaluated; all transport/auth/UI services are doubles.
+// Transpile the page for the VM, load the real category helper, and stub service dependencies.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
@@ -8,6 +8,7 @@ const { JSDOM } = require('jsdom');
 const ts = require('typescript');
 const { AxiosError } = require('axios');
 const { create } = require('zustand');
+const marketplaceCategories = require('../../../lib/marketplaceCategories.ts');
 
 const dom = new JSDOM('<!doctype html><html><body></body></html>', {
   url: 'https://example.invalid/requests/new',
@@ -29,7 +30,7 @@ const initialAuth = () => ({
 });
 const fields = {
   description: '  Synthetic private request for licensed retail data.  ',
-  categories: ' retail, marketing, , ', format: ' CSV, JSON, , ',
+  categories: ' Retail, Marketing, , ', format: ' CSV, JSON, , ',
   priceMin: '12.50', priceMax: '400.75', urgency: 'urgent',
   provenance: '  Synthetic licensing requirements  ',
 };
@@ -57,6 +58,7 @@ async function mounted(strict = false, state = initialAuth()) {
       buyerRequestAnonymizationEnabled: () => false,
       ownerRequestHref: ({ id, slug }) => `/requests/${encodeURIComponent(slug || id)}`,
     },
+    '@/lib/marketplaceCategories': marketplaceCategories,
     '@/api/data-requests': { createDataRequest: (data) => {
       // Normalize VM realm prototypes while preserving undefined payload fields.
       calls.push(structuredClone(data));

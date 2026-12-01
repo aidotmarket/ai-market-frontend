@@ -1035,7 +1035,9 @@ describe('DataRequestDetailClient authenticated fallback loading', () => {
     expect(screen.queryByRole('button', { name: 'Make this request public' })).toBeNull();
     fireEvent.change(screen.getByRole('textbox', { name: 'Title' }), { target: { value: corrected.title } });
     fireEvent.change(screen.getByRole('textbox', { name: 'Description' }), { target: { value: corrected.description } });
-    fireEvent.change(screen.getByRole('textbox', { name: 'Categories' }), { target: { value: 'healthcare' } });
+    const categories = screen.getByRole('textbox', { name: 'Categories', description: /Real estate/ });
+    expect(categories.getAttribute('aria-describedby')).toBe('edit-request-categories-hint');
+    fireEvent.change(categories, { target: { value: 'Healthcare, HEALTHCARE' } });
     fireEvent.change(screen.getByRole('textbox', { name: 'Preferred Formats' }), { target: { value: 'csv' } });
     fireEvent.change(screen.getByRole('textbox', { name: 'Regulatory Requirements' }), { target: { value: 'GDPR' } });
     fireEvent.change(screen.getByRole('textbox', { name: 'Where the data must come from (optional)' }), { target: { value: 'Documented sources' } });
