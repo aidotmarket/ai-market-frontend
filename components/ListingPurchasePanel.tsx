@@ -193,11 +193,14 @@ function describeVersionFiles(version: ListingVersion, groups?: FileBreakdownGro
     return { archive, delivery: `one ${archive} archive${details}`, summary: `One ${archive} archive${details}` };
   }
 
-  const formats = groups?.filter(group => group.format !== 'other')
-    .map(group => group.format === 'parquet' ? 'Parquet' : group.format.toUpperCase());
-  const formatLabel = groups?.length
-    ? [...new Set(formats)].join(', ')
-    : displayFileFormat(dataFormat);
+  let formatLabel;
+  if (groups?.length) {
+    const formats = groups.filter(group => group.format !== 'other')
+      .map(group => group.format === 'parquet' ? 'Parquet' : group.format.toUpperCase());
+    formatLabel = [...new Set(formats)].join(', ');
+  } else if (count === 1) {
+    formatLabel = displayFileFormat(dataFormat);
+  }
   const details = [formatLabel, size].filter(Boolean).join(' · ');
   const sizeAndFormats = details ? ` (${details})` : '';
   const delivery = count > 0
@@ -208,9 +211,21 @@ function describeVersionFiles(version: ListingVersion, groups?: FileBreakdownGro
 
 function displayFileFormat(dataFormat?: string | null) {
   const format = dataFormat?.trim().toLowerCase();
-  if (format === 'parquet') return 'Parquet';
-  if (format === 'json_lines') return 'JSONL';
-  return format?.toUpperCase();
+  switch (format) {
+    case 'parquet':
+      return 'Parquet';
+    case 'json_lines':
+    case 'jsonl':
+      return 'JSONL';
+    case 'csv':
+    case 'tsv':
+    case 'json':
+    case 'xlsx':
+    case 'avro':
+      return format.toUpperCase();
+    default:
+      return undefined;
+  }
 }
 
 export function selectDefaultVersion(versions: ListingVersion[], initialVersionId?: string | null) {

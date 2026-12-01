@@ -8,7 +8,7 @@ export default function FileBreakdown({ groups, totalFileCount, heading: Heading
   showUnavailable?: boolean;
 }) {
   if (!groups?.length) return showUnavailable
-    ? <p className="text-gray-600">A per-file list isn&apos;t published for this upload type.</p>
+    ? <p className="text-gray-600">A per-file list isn&apos;t available for this version.</p>
     : null;
   const listedCount = groups.reduce((total, group) => total + group.count, 0);
   return <section aria-label="File breakdown" className="text-sm text-gray-600">
