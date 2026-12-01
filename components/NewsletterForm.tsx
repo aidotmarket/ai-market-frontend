@@ -44,7 +44,7 @@ export default function NewsletterForm() {
   }
 
   return (
-    <form onSubmit={handleSubmit} noValidate aria-label="Newsletter subscription" className="w-full sm:max-w-sm">
+    <form onSubmit={handleSubmit} noValidate aria-label="Newsletter subscription" className="w-full min-w-0 sm:max-w-sm">
       <label htmlFor={`${id}-name`} className="block text-sm font-medium text-[#e2e8f0] mb-2">
         Name (optional)
       </label>
@@ -90,7 +90,7 @@ export default function NewsletterForm() {
           {pending ? 'Saving...' : 'Subscribe'}
         </button>
       </div>
-      <p id={`${id}-consent`} className="mt-2 text-xs text-[#c1c9d4]">
+      <p id={`${id}-consent`} className="mt-2 text-xs text-[#c1c9d4] whitespace-normal wrap-break-word">
         By selecting Subscribe, you subscribe to the ai.market newsletter. Read our{' '}
         <Link href="/legal/privacy" className="underline hover:text-white">Privacy Notice</Link>.
       </p>

@@ -7,7 +7,11 @@ const scratch = process.env.KD_BRIDGE_JOB_SCRATCH;
 
 export default defineConfig({
   testDir: './tests',
-  testMatch: ['sell-data-navigation.playwright.spec.ts', 'auth-back-navigation.playwright.spec.ts'],
+  testMatch: [
+    'sell-data-navigation.playwright.spec.ts',
+    'auth-back-navigation.playwright.spec.ts',
+    'seller-dashboard-navigation.playwright.spec.ts',
+  ],
   timeout: 60_000,
   workers: 1,
   outputDir: scratch ? `${scratch}/playwright-navigation` : 'test-results',

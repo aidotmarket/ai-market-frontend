@@ -191,6 +191,9 @@ describe('DashboardLayout hydration guard', () => {
     await waitFor(() => {
       expect(screen.getByText('dashboard child')).not.toBeNull();
     });
+    const nav = screen.getByRole('navigation', { name: 'Dashboard' });
+    expect(nav.classList.contains('flex-wrap')).toBe(true);
+    expect(nav.classList.contains('overflow-x-auto')).toBe(false);
     expect(navigation.replace).not.toHaveBeenCalled();
     expect(navigation.push).not.toHaveBeenCalled();
   });
