@@ -6,7 +6,7 @@ const scratch = process.env.KD_BRIDGE_JOB_SCRATCH;
 
 export default defineConfig({
   testDir: './tests',
-  testMatch: 'sell-data-navigation.playwright.spec.ts',
+  testMatch: ['sell-data-navigation.playwright.spec.ts', 'auth-back-navigation.playwright.spec.ts'],
   timeout: 60_000,
   workers: 1,
   outputDir: scratch ? `${scratch}/playwright-navigation` : 'test-results',
@@ -19,6 +19,7 @@ export default defineConfig({
   },
   webServer: {
     command: `npm run dev -- --hostname 127.0.0.1 --port ${port}`,
+    env: { NEXT_PUBLIC_API_URL: baseURL },
     url: `${baseURL}/pricing`,
     timeout: 120_000,
   },

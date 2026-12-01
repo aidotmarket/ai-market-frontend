@@ -114,7 +114,7 @@ export default function LoginForm() {
         toast('Logged in successfully', 'success');
         if (!(aimDataEnabled() && readContinuation())) await getConnectorStatus().catch(() => false);
         const redirectTo = resumeAuthContinuation(searchParams.get('redirect'), '/listings');
-        router.push(redirectTo);
+        router.replace(redirectTo);
       }
     } catch (err) {
       if (err instanceof AxiosError) {
@@ -140,7 +140,7 @@ export default function LoginForm() {
     toast('Logged in successfully', 'success');
     if (!(aimDataEnabled() && readContinuation())) await getConnectorStatus().catch(() => false);
     const redirectTo = resumeAuthContinuation(searchParams.get('redirect'), '/listings');
-    router.push(redirectTo);
+    router.replace(redirectTo);
   };
 
   const switchToMagicLink = () => {

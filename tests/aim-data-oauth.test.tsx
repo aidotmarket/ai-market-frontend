@@ -123,7 +123,7 @@ describe('password_provider_magic_link_2fa_resume', () => {
         expect(navigation.push).not.toHaveBeenCalled(); expect(navigation.replace).not.toHaveBeenCalled();
         fireEvent.click(await screen.findByRole('button', { name: 'Complete 2FA' }));
       }
-      await waitFor(() => expect(method === 'password' ? navigation.push : navigation.replace).toHaveBeenCalledWith(path));
+      await waitFor(() => expect(navigation.replace).toHaveBeenCalledWith(path));
       cleanup();
     }
   });

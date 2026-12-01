@@ -144,13 +144,17 @@ function isRefreshErrorStatus(error: unknown, statuses: readonly number[]): bool
 }
 
 function redirectToLogin(): void {
-  if (typeof window !== 'undefined' && window.location.pathname !== '/login') {
+  if (typeof window !== 'undefined') {
+    const { pathname, search, hash } = window.location;
+    if (pathname === '/login') return;
+    // These route guards handle auth loss with a history replacement and
+    // preserve the return URL. A second redirect here can push another entry.
+    if (/^\/(?:dashboard(?:\/|$)|requests\/new\/?$)/.test(pathname)) return;
     // Private mailbox consumption never starts a second sign-in flow.
-    if (window.location.pathname.replace(/\/$/, '') === '/support/mailbox-account') return;
+    if (pathname.replace(/\/$/, '') === '/support/mailbox-account') return;
     // Confirmation owns API admission: a flag-off 404 must stay inert, and an
     // enabled request offers login with its validated continuation intact.
-    const path = window.location.pathname + window.location.search + window.location.hash;
-    if (PENDING_ACTION_CONTINUATION.test(path)) return;
+    if (PENDING_ACTION_CONTINUATION.test(pathname + search + hash)) return;
     window.location.href = '/login';
   }
 }

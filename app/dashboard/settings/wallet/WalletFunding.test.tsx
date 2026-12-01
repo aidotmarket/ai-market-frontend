@@ -111,7 +111,8 @@ it.each([false, true])('resumes the wallet child through existing Login (two fac
     expect(walletCalls()).toHaveLength(0);
     fireEvent.click(screen.getByRole('button', { name: 'Verify and continue' }));
   }
-  await waitFor(() => expect(nav.push).toHaveBeenCalledWith(destination));
+  await waitFor(() => expect(nav.replace).toHaveBeenCalledWith(destination));
+  expect(nav.push).not.toHaveBeenCalled();
   login.unmount();
   render(<DashboardLayout><WalletPage /></DashboardLayout>);
   await ready();
