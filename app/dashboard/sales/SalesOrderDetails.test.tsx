@@ -17,17 +17,24 @@ const order: SellerOrder = {
 const autoConfirm = '2026-11-26T12:00:00Z';
 const confirmed = '2026-11-25T12:00:00Z';
 
-function expandDetails(summary: HTMLElement) {
-  const details = summary.closest('details')!;
-  details.open = true;
-  fireEvent(details, new Event('toggle'));
-  return within(details);
+function expandDetails(button: HTMLElement) {
+  const panelId = button.getAttribute('aria-controls')!;
+  expect(panelId).toBeTruthy();
+  expect(button.getAttribute('aria-expanded')).toBe('false');
+  expect(document.getElementById(panelId)).toBeNull();
+
+  fireEvent.click(button);
+
+  expect(button.getAttribute('aria-expanded')).toBe('true');
+  const panel = document.getElementById(panelId);
+  expect(panel).not.toBeNull();
+  return within(panel!);
 }
 
 function renderAndExpand(sale: SellerOrder = order) {
   render(<SalesOrderDetails order={sale} />);
   expect(client.get).not.toHaveBeenCalled();
-  return expandDetails(screen.getByText('Order details'));
+  return expandDetails(screen.getByRole('button', { name: 'Order details' }));
 }
 
 describe('Sales order details', () => {
@@ -45,15 +52,43 @@ describe('Sales order details', () => {
     </>);
     expect(client.get).not.toHaveBeenCalled();
 
-    const [first, second] = screen.getAllByText('Order details');
+    const [first, second] = screen.getAllByRole('button', { name: 'Order details' });
+    const secondPanelId = second.getAttribute('aria-controls')!;
+    expect(secondPanelId).toBeTruthy();
+    expect(secondPanelId).not.toBe(first.getAttribute('aria-controls'));
     const expanded = expandDetails(first);
     expect((await expanded.findByRole('time')).getAttribute('datetime')).toBe(autoConfirm);
     expect(expanded.getByText('Expected auto-confirmation')).toBeTruthy();
     expect(expanded.queryByText('Confirmed')).toBeNull();
-    expect(within(second.closest('details')!).queryByRole('time')).toBeNull();
+    expect(second.getAttribute('aria-expanded')).toBe('false');
+    expect(document.getElementById(secondPanelId)).toBeNull();
     expect(client.get).toHaveBeenCalledExactlyOnceWith('/orders/sale-1', expect.objectContaining({
       fetchOptions: { cache: 'no-store' }, signal: expect.any(AbortSignal),
     }));
+  });
+
+  it('aborts in-flight reads when the panel collapses or unmounts', () => {
+    client.get.mockReturnValue(new Promise(() => {}));
+    const { unmount } = render(<SalesOrderDetails order={order} />);
+    const button = screen.getByRole('button', { name: 'Order details' });
+    expect(client.get).not.toHaveBeenCalled();
+
+    expect(expandDetails(button).getByRole('status').textContent).toBe('Loading order details…');
+    const firstSignal: AbortSignal = client.get.mock.calls[0][1].signal;
+    expect(firstSignal.aborted).toBe(false);
+
+    fireEvent.click(button);
+
+    expect(button.getAttribute('aria-expanded')).toBe('false');
+    expect(document.getElementById(button.getAttribute('aria-controls')!)).toBeNull();
+    expect(firstSignal.aborted).toBe(true);
+
+    expect(expandDetails(button).getByRole('status').textContent).toBe('Loading order details…');
+    expect(client.get).toHaveBeenCalledTimes(2);
+    const secondSignal: AbortSignal = client.get.mock.calls[1][1].signal;
+    expect(secondSignal.aborted).toBe(false);
+    unmount();
+    expect(secondSignal.aborted).toBe(true);
   });
 
   it.each(['delivered', 'completed'] as const)('shows only the actual date when confirmed with status %s', async (status) => {
@@ -83,7 +118,7 @@ describe('Sales order details', () => {
 
   it('omits delivery instructions when the sale does not need action', () => {
     render(<SalesOrderDetails order={{ ...order, status: 'pending_delivery' }} />);
-    expect(screen.queryByText('Order details')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Order details' })).toBeNull();
     expect(client.get).not.toHaveBeenCalled();
   });
 

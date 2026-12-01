@@ -519,6 +519,40 @@ describe('SalesPage', () => {
     expect(screen.queryByText(/Mark Delivered|Deliver now|Upload/)).toBeNull();
   });
 
+  it.each([
+    ['desktop row', 'tbody tr'],
+    ['mobile card', 'article'],
+  ])('opens and closes order details in a %s', async (_presentation, selector) => {
+    setSalesSearch('status=delivered');
+    const sale = sellerOrder({ status: 'delivered' });
+    sellerApi.getSellerOrders.mockResolvedValue({ data: [sale] });
+    ordersApi.getOrder.mockResolvedValue({
+      id: sale.id, status: 'delivered', auto_confirm_at: '2026-08-21T12:00:00Z',
+    });
+    const { container } = render(<SalesPage />);
+    await screen.findAllByText(sale.order_number);
+    const presentation = container.querySelector<HTMLElement>(selector)!;
+    const button = within(presentation).getByRole('button', { name: 'Order details' });
+    const panelId = button.getAttribute('aria-controls')!;
+    expect(panelId).toBeTruthy();
+    expect(button.getAttribute('aria-expanded')).toBe('false');
+    expect(document.getElementById(panelId)).toBeNull();
+    expect(ordersApi.getOrder).not.toHaveBeenCalled();
+
+    fireEvent.click(button);
+
+    expect(button.getAttribute('aria-expanded')).toBe('true');
+    const panel = document.getElementById(panelId);
+    expect(presentation.contains(panel)).toBe(true);
+    expect(await within(panel!).findByText('Expected auto-confirmation')).toBeTruthy();
+    expect(ordersApi.getOrder).toHaveBeenCalledExactlyOnceWith(sale.id, { signal: expect.any(AbortSignal) });
+
+    fireEvent.click(button);
+
+    expect(button.getAttribute('aria-expanded')).toBe('false');
+    expect(document.getElementById(panelId)).toBeNull();
+  });
+
   it('retires expanded confirmation details when the session owner changes', async () => {
     setSalesSearch('status=delivered');
     const sale = sellerOrder({ status: 'delivered' });
@@ -528,14 +562,13 @@ describe('SalesPage', () => {
     });
     const { container } = render(<SalesPage />);
 
-    expect(await screen.findAllByText('Order details')).toHaveLength(2);
-    const details = container.querySelector('tbody details') as HTMLDetailsElement;
-    details.open = true;
-    fireEvent(details, new Event('toggle'));
-    expect(await within(details).findByText('Expected auto-confirmation')).toBeTruthy();
+    expect(await screen.findAllByRole('button', { name: 'Order details' })).toHaveLength(2);
+    const row = container.querySelector<HTMLElement>('tbody tr')!;
+    fireEvent.click(within(row).getByRole('button', { name: 'Order details' }));
+    expect(await within(row).findByText('Expected auto-confirmation')).toBeTruthy();
 
     act(() => { advanceAuthSessionOwner(false); });
-    expect(await screen.findAllByText('Order details')).toHaveLength(2);
+    expect(await screen.findAllByRole('button', { name: 'Order details', expanded: false })).toHaveLength(2);
     expect(screen.queryByText('Expected auto-confirmation')).toBeNull();
     expect(ordersApi.getOrder).toHaveBeenCalledExactlyOnceWith(sale.id, { signal: expect.any(AbortSignal) });
   });
