@@ -134,6 +134,7 @@ export default function NotificationCenter({ enabled }: { enabled: boolean }) {
   const [unreadCount, setUnreadCount] = useState<number | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [isLoadingMore, setIsLoadingMore] = useState(false);
+  const [isSavingReadStatus, setIsSavingReadStatus] = useState(false);
   const [loadMoreFailed, setLoadMoreFailed] = useState(false);
   const [hasSnapshot, setHasSnapshot] = useState(false);
   const [isUnavailable, setIsUnavailable] = useState(false);
@@ -182,6 +183,7 @@ export default function NotificationCenter({ enabled }: { enabled: boolean }) {
       readVersion.current += 1;
       lifecycle.current += 1;
       pendingWrites.current = 0;
+      setIsSavingReadStatus(false);
     };
   }, [refresh]);
 
@@ -199,6 +201,7 @@ export default function NotificationCenter({ enabled }: { enabled: boolean }) {
   const saveReadStatus = async (save: () => Promise<unknown>) => {
     const generation = lifecycle.current;
     pendingWrites.current += 1;
+    setIsSavingReadStatus(true);
     readVersion.current += 1;
     setIsLoading(false);
     setIsLoadingMore(false);
@@ -209,7 +212,10 @@ export default function NotificationCenter({ enabled }: { enabled: boolean }) {
     } finally {
       if (generation === lifecycle.current) {
         pendingWrites.current -= 1;
-        if (pendingWrites.current === 0) void refresh();
+        if (pendingWrites.current === 0) {
+          setIsSavingReadStatus(false);
+          void refresh();
+        }
       }
     }
   };
@@ -238,7 +244,7 @@ export default function NotificationCenter({ enabled }: { enabled: boolean }) {
   };
 
   const loadMore = async () => {
-    if (!enabled || isLoading || isLoadingMore || isUnavailable || !hasMore) return;
+    if (!enabled || isLoading || isLoadingMore || isUnavailable || isSavingReadStatus || pendingWrites.current > 0 || !hasMore) return;
     const version = readVersion.current;
     const offset = nextOffset;
     setIsLoadingMore(true);
@@ -350,7 +356,7 @@ export default function NotificationCenter({ enabled }: { enabled: boolean }) {
                     <button
                       type="button"
                       onClick={() => void loadMore()}
-                      disabled={isLoading || isLoadingMore}
+                      disabled={isLoading || isLoadingMore || isSavingReadStatus}
                       className="ml-auto text-xs font-medium text-blue-600 hover:text-blue-700 disabled:text-gray-300"
                     >
                       {isLoadingMore ? 'Loading more...' : 'Load more'}
