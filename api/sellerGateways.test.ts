@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { api } from './client';
-import { acknowledgeGatewayIdentity, createPairingCode, describeGatewayFile, getGatewayFile, getGatewayListingSource, getSellerGateway, listGatewayFiles, listReceivedMessages, listSellerGateways, patchSellerGateway, revokeSellerGateway, saveGatewayListingSource, startDoorCheck } from './sellerGateways';
+import { acknowledgeGatewayIdentity, createPairingAttempt, createPairingCode, getPairingCapabilities, describeGatewayFile, getGatewayFile, getGatewayListingSource, getSellerGateway, listGatewayFiles, listReceivedMessages, listSellerGateways, patchSellerGateway, revokeSellerGateway, saveGatewayListingSource, startDoorCheck } from './sellerGateways';
 
 vi.mock('./client', () => ({ api: { get: vi.fn(), post: vi.fn(), patch: vi.fn(), delete: vi.fn(), put: vi.fn() } }));
 const response = { data: {}, headers: {} };
@@ -35,6 +35,29 @@ describe('seller gateway API', () => {
     expect(api.post).toHaveBeenCalledWith('/gateways/id/files/file%2F1/describe', { confirm: true });
     expect(api.get).toHaveBeenCalledWith('/gateways/id/received', { params: { cursor: '7', limit: 200, message_type: 'receipt' } });
   });
+  it('reads authenticated capabilities and rejects unknown modes', async () => {
+    const capability = { schema_version: 1, pairing_mode: 'new', onboarding_enabled: false };
+    vi.mocked(api.get).mockResolvedValueOnce({ data: capability }).mockResolvedValueOnce({ data: { ...capability, pairing_mode: 'other' } });
+    const signal = new AbortController().signal;
+    await expect(getPairingCapabilities(signal)).resolves.toEqual(capability);
+    expect(api.get).toHaveBeenCalledWith('/gateways/pairing-capabilities', { signal });
+    await expect(getPairingCapabilities(signal)).rejects.toThrow('Unsupported pairing capabilities');
+  });
+
+  it('strips the create request body from a pairing transport error', async () => {
+    const input = { request_id: 'request', code: '0123456789AB', replace_attempt_id: null };
+    vi.mocked(api.post).mockRejectedValueOnce({
+      config: { data: input },
+      response: { status: 503, headers: { 'retry-after': '2' }, data: { error: { code: 'pairing_retry' } } },
+    });
+    const signal = new AbortController().signal;
+    const rejected = await createPairingAttempt(input, signal).catch(error => error);
+    expect(api.post).toHaveBeenLastCalledWith('/gateways/pairing-attempts', input, { signal });
+    expect(rejected).toMatchObject({ status: 503, code: 'pairing_retry', retryAfter: 2 });
+    expect(rejected).not.toHaveProperty('config');
+    expect(JSON.stringify(rejected)).not.toContain(input.code);
+  });
+
   it('reads Retry-After on accepted work', async () => {
     vi.mocked(api.post).mockResolvedValueOnce({ data: { door_check: { state: 'pending' } }, headers: { 'retry-after': '3' } });
     expect((await startDoorCheck('id')).retryAfter).toBe(3);

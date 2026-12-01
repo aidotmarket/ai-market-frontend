@@ -1,6 +1,9 @@
 import { api } from './client';
+import { gatewayErrorCode } from './gatewayDelivery';
 import type { AxiosRequestConfig, AxiosResponse } from 'axios';
 import type { DoorCheck, FilesPage, GatewayFile, GatewayMessageType, PairingCode, ReceivedPage, SellerGateway, WithRetry } from '@/types/sellerGateway';
+
+import type { GatewayOnboarding, GatewayPreparation, GatewayRelease, PairingAttempt, PairingAttemptInput, PairingCapabilities } from '@/types/sellerGateway';
 
 /** Backend #1166: absent until deployed; never infer a revision from PATCH. */
 export type AuthorityGateway = SellerGateway & {gateway_metadata_revision?:number};
@@ -9,15 +12,115 @@ export type AuthorityFilesPage = FilesPage & {gateway_metadata_revision?:number}
 const gatewayPath = (id: string) => `/gateways/${encodeURIComponent(id)}`;
 const filePath = (id: string, fileId: string) => `${gatewayPath(id)}/files/${encodeURIComponent(fileId)}`;
 
-function withRetry<T>(response: AxiosResponse<T>): WithRetry<T> {
-  const header = response.headers['retry-after'];
+function retryAfterSeconds(headers: AxiosResponse['headers'] | undefined): number | null {
+  const header = headers?.['retry-after'];
+  if (header == null) return null;
   const seconds = Number(header);
-  return { data: response.data, retryAfter: header != null && Number.isFinite(seconds) && seconds >= 0 ? seconds : null };
+  if (Number.isFinite(seconds)) return Math.max(0, seconds);
+  const retryAt = Date.parse(String(header));
+  const serverDate = Date.parse(String(headers?.date));
+  return Number.isFinite(retryAt) && Number.isFinite(serverDate)
+    ? Math.max(0, Math.ceil((retryAt - serverDate) / 1000))
+    : null;
 }
 
-export async function createPairingCode(): Promise<PairingCode> {
-  return (await api.post<PairingCode>('/gateways/pairing-codes', {})).data;
+function withRetry<T>(response: AxiosResponse<T>): WithRetry<T> {
+  return { data: response.data, retryAfter: retryAfterSeconds(response.headers) };
 }
+
+export class PairingRequestError extends Error {
+  constructor(
+    readonly status: number | undefined,
+    readonly code: string | null,
+    readonly retryAfter: number | null,
+    readonly retryAt: string | null,
+  ) {
+    super('Pairing request could not be completed');
+  }
+}
+
+const safePairingCodes = ['pairing_rate_limited', 'pairing_retry', 'pairing_creation_closed', 'gateway_disabled'];
+
+export function pairingRequestError(error: unknown): PairingRequestError {
+  if (error instanceof PairingRequestError) return error;
+  const response = (error as { response?: AxiosResponse })?.response;
+  const details = response?.data?.error?.details;
+  const retryAt = details?.retry_at;
+  const code = gatewayErrorCode(error);
+  return new PairingRequestError(
+    response?.status,
+    code && safePairingCodes.includes(code) ? code : null,
+    retryAfterSeconds(response?.headers) ??
+      (Number.isFinite(details?.retry_after_seconds) ? Math.max(0, details.retry_after_seconds) : null),
+    typeof retryAt === 'string' && Number.isFinite(Date.parse(retryAt)) ? retryAt : null,
+  );
+}
+
+export async function createPairingCode(signal?: AbortSignal): Promise<PairingCode> {
+  try {
+    const path = '/gateways/pairing-codes';
+    return (signal ? await api.post<PairingCode>(path, {}, { signal }) : await api.post<PairingCode>(path, {})).data;
+  } catch (error) {
+    throw pairingRequestError(error);
+  }
+}
+
+export async function getPairingCapabilities(signal?: AbortSignal): Promise<PairingCapabilities> {
+  const { data } = await api.get<PairingCapabilities>('/gateways/pairing-capabilities', { signal });
+  if (data.schema_version !== 1 || typeof data.onboarding_enabled !== 'boolean' ||
+      !['legacy', 'new', 'closed'].includes(data.pairing_mode)) {
+    throw new Error('Unsupported pairing capabilities');
+  }
+  return data;
+}
+
+const attemptsPath = '/gateways/pairing-attempts';
+
+export async function createPairingAttempt(input: PairingAttemptInput, signal: AbortSignal): Promise<WithRetry<PairingAttempt>> {
+  try {
+    return withRetry(await api.post<PairingAttempt>(attemptsPath, input, { signal }));
+  } catch (error) {
+    // Axios errors retain the complete request body. Keep it out of caller errors.
+    throw pairingRequestError(error);
+  }
+}
+
+export async function getPairingAttempt(id: string, signal: AbortSignal): Promise<WithRetry<PairingAttempt>> {
+  return withRetry(await api.get<PairingAttempt>(`${attemptsPath}/${encodeURIComponent(id)}`, { signal }));
+}
+
+export async function getPairingAttemptByRequest(id: string, signal: AbortSignal): Promise<WithRetry<PairingAttempt>> {
+  return withRetry(await api.get<PairingAttempt>(`${attemptsPath}/by-request/${encodeURIComponent(id)}`, { signal }));
+}
+
+export async function cancelPairingAttempt(id: string, signal: AbortSignal): Promise<WithRetry<PairingAttempt>> {
+  return withRetry(await api.delete<PairingAttempt>(`${attemptsPath}/${encodeURIComponent(id)}`, { signal }));
+}
+
+export async function getGatewayOnboarding(signal: AbortSignal): Promise<WithRetry<GatewayOnboarding>> {
+  return withRetry(await api.get<GatewayOnboarding>('/gateways/onboarding', { signal }));
+}
+
+export async function startGatewayOnboarding(requestId: string, signal: AbortSignal): Promise<{ started_at: string }> {
+  return (await api.post<{ started_at: string }>('/gateways/onboarding-start', { request_id: requestId }, { signal })).data;
+}
+
+export async function saveGatewayPreparation(input: GatewayPreparation, signal: AbortSignal): Promise<GatewayOnboarding> {
+  return (await api.patch<GatewayOnboarding>('/gateways/onboarding', input, { signal })).data;
+}
+
+export async function getGatewayRelease(signal: AbortSignal): Promise<GatewayRelease> {
+  const response = await fetch(`${api.defaults.baseURL}/gateways/release-configuration`, { signal, cache: 'no-store' });
+  if (!response.ok) throw new Error('Gateway release lookup failed');
+  const data = await response.json() as GatewayRelease;
+  if (data.schema_version !== 1 || !/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.+-]+)?$/.test(data.kit_version) ||
+      !/^ghcr\.io\/aidotmarket\/aim-gateway@sha256:[0-9a-f]{64}$/.test(data.image) ||
+      new URL(data.install_guide_url).protocol !== 'https:') {
+    throw new Error('Unsupported gateway release');
+  }
+  return data;
+}
+
 export async function listSellerGateways(): Promise<AuthorityGateway[]> {
   return (await api.get<{ gateways: AuthorityGateway[] }>('/gateways')).data.gateways;
 }

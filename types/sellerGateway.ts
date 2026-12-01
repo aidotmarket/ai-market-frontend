@@ -69,3 +69,114 @@ export interface GatewayPage<T> { next_cursor: string | null; }
 export interface FilesPage extends GatewayPage<GatewayFile> { files: GatewayFile[] }
 export interface ReceivedPage extends GatewayPage<ReceivedMessage> { messages: ReceivedMessage[] }
 export interface WithRetry<T> { data: T; retryAfter: number | null }
+
+export interface PairingCapabilities {
+  schema_version: 1;
+  pairing_mode: 'legacy' | 'new' | 'closed';
+  onboarding_enabled: boolean;
+}
+
+export interface PairingAttempt {
+  attempt_id: string;
+  request_id: string;
+  state: 'waiting' | 'paired' | 'expired' | 'replaced' | 'cancelled' | 'retry';
+  created_at: string;
+  expires_at: string;
+  paired_at: string | null;
+  gateway_id: string | null;
+  server_time: string;
+  remaining_creations: number;
+  creation_reset_at: string | null;
+  retry_after_seconds: number;
+}
+
+export interface PairingAttemptInput {
+  request_id: string;
+  code: string;
+  replace_attempt_id: string | null;
+}
+
+export interface GatewayRelease {
+  schema_version: 1;
+  kit_version: string;
+  gateway_version: string;
+  minimum_version: string;
+  image: string;
+  manifest_url: string;
+  signature_url: string;
+  install_guide_url: string;
+  onboarding_enabled: boolean;
+  synthetic_protocol: 1;
+}
+
+export type GatewayPlatform = 'linux_server' | 'linux_cloud' | 'windows_wsl2';
+export type GatewayConnection = 'own_https' | 'cloudflare_named';
+
+export interface GatewayPreparation {
+  kit_version: string;
+  platform: GatewayPlatform;
+  door_choice: GatewayConnection;
+  provider_in_front: boolean;
+  traffic_disclosure_ack: true;
+  plan_terms_ack?: true;
+  windows_availability_ack?: true;
+  docker_licence_ack?: true;
+}
+
+export interface GatewayOnboarding {
+  schema_version: 1;
+  as_of: string;
+  gateway_id: string | null;
+  attempt: PairingAttempt | null;
+  missing_steps: string[];
+  gateway_blockers: GatewayBlocker[];
+  file_blockers: GatewayBlocker[];
+  usable: boolean;
+  ready_to_list: boolean;
+  journey_acknowledged: boolean;
+  onboarding_started_at: string | null;
+  first_ready_at: string | null;
+  evidence: {
+    protocol: 1 | null;
+    door_epoch: number | null;
+    last_full_pass_at: string | null;
+    last_pass_at: string | null;
+    expires_at: string | null;
+    classification: 'pass' | 'door_failure' | 'gateway_no_answer' | 'aim_delay' | 'never';
+    stage: string | null;
+    checked_at: string | null;
+    next_attempt_at: string | null;
+  };
+  items: {
+    id: string;
+    category: 'account' | 'local' | 'gateway' | 'file';
+    state: 'needs_you' | 'checking' | 'ready' | 'failed' | 'unverified';
+    owner: 'seller' | 'it' | 'aim';
+    code: string | null;
+    evidence_at: string | null;
+    source: 'backend' | 'outside_worker' | 'seller_report' | 'acknowledgement' | 'none';
+    next_action: string | null;
+    next_check_at: string | null;
+    file_id: string | null;
+  }[];
+  retry_after_seconds: number;
+}
+
+export function isGatewayUuid(value: unknown): value is string {
+  return typeof value === 'string' && value.length === 36 &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(value);
+}
+
+const gatewayContextPage = '/dashboard/gateways';
+
+export function isGatewayContextPage(page: string): boolean {
+  return page === gatewayContextPage || page.startsWith(`${gatewayContextPage}/`);
+}
+
+export function gatewayChatContext(gatewayId?: string | null, attemptId?: string | null) {
+  return {
+    page: gatewayContextPage,
+    ...(isGatewayUuid(gatewayId) ? { gateway_id: gatewayId } : {}),
+    ...(isGatewayUuid(attemptId) ? { attempt_id: attemptId } : {}),
+  };
+}

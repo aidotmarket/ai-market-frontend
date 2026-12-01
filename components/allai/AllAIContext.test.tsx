@@ -7,6 +7,7 @@ const mocks = vi.hoisted(() => ({
   pathname: '/listings/example-listing',
   auth: {
     user: null as null | {
+      id?: string;
       role?: string;
       first_name?: string;
       company_name?: string;
@@ -20,7 +21,7 @@ vi.mock('next/navigation', () => ({
 }));
 
 vi.mock('@/store/auth', () => ({
-  useAuthStore: () => mocks.auth,
+  useAuthStore: Object.assign(() => mocks.auth, { getState: () => mocks.auth, subscribe: () => () => {} }),
 }));
 
 import { AllAIProvider, useAllAI } from './AllAIContext';
@@ -202,6 +203,39 @@ beforeEach(() => {
 });
 
 describe('signed-in message contract', () => {
+  it('forwards only gateway locators for the current authenticated visit', async () => {
+    mocks.pathname = '/dashboard/gateways';
+    mocks.auth.user = { id: 'seller-one', role: 'seller' };
+    mocks.auth.token = 'seller-one-bearer';
+    fetchMock.mockImplementation(async (input) => {
+      if (String(input) === `${SESSION_URL}/stale-session`) return response(200, { messages: [] });
+      if (String(input) === MESSAGE_URL) return sseResponse();
+      throw new Error('Unexpected request');
+    });
+    const view = renderProvider();
+    const gateway = '647e1fc6-0926-4bdf-b564-b8b5a7b3b706';
+    const attempt = '916794c2-f4b4-4bd0-94c9-e6b84dea1ded';
+    const capture = vi.fn(() => ({ code: 'private form value' }));
+    act(() => {
+      context().setFormSnapshotGetter(capture);
+      context().registerGatewayLocators?.(gateway, attempt);
+    });
+    await send();
+    expect(messagePayload(messageCalls()[0]).context).toEqual({ page: mocks.pathname, gateway_id: gateway, attempt_id: attempt });
+    expect(capture).not.toHaveBeenCalled();
+    mocks.auth.user = { id: 'seller-two', role: 'seller' };
+    mocks.auth.token = 'seller-two-bearer';
+    view.rerenderProvider();
+    expect(context().messages).toEqual([]);
+    await send();
+    expect(messagePayload(messageCalls()[1]).context).toEqual({ page: mocks.pathname });
+    mocks.auth.user = null;
+    mocks.auth.token = null;
+    view.rerenderProvider();
+    await send();
+    expect(messagePayload(messageCalls()[2]).context).toEqual({ page: mocks.pathname });
+  });
+
   it('keeps identity in authorization and sends only backend-supported page context', async () => {
     mocks.auth.user = {
       role: 'buyer',

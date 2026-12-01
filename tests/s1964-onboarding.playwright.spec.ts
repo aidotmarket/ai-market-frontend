@@ -1,0 +1,306 @@
+import { randomUUID } from 'node:crypto';
+import { expect, test, type BrowserContext } from '@playwright/test';
+
+const dashboard = '/dashboard/gateways';
+const baseURL = process.env.S1964_BASE_URL ?? `http://127.0.0.1:${process.env.KD_BRIDGE_PORT_BASE ?? '3000'}`;
+const gatewayId = '647e1fc6-0926-4bdf-b564-b8b5a7b3b706';
+const guide = 'https://guide.example.test/install';
+const image = `ghcr.io/aidotmarket/aim-gateway@sha256:${'a'.repeat(64)}`;
+const code = '0123456789AB';
+const groupedCode = '0123-4567-89AB';
+
+test.use({ baseURL, viewport: { width: 375, height: 900 }, serviceWorkers: 'block' });
+
+async function fixtures(context: BrowserContext, options: { mode?: 'legacy' | 'new' | 'closed'; preparation?: boolean } = {}) {
+  const active = { persisted_status: 'active', effective_status: 'active', missing_steps: [], reason: null };
+  const time = Date.parse('2026-03-19T13:00:00Z');
+  const attempt = {
+    attempt_id: randomUUID(), request_id: '', state: 'waiting',
+    created_at: new Date(time).toISOString(),
+    expires_at: new Date(time + 900_000).toISOString(),
+    server_time: new Date(time).toISOString(),
+    gateway_id: null as string | null, paired_at: null as string | null,
+    remaining_creations: 4, creation_reset_at: null, retry_after_seconds: 2,
+  };
+  const projection = {
+    schema_version: 1, onboarding_started_at: null as string | null,
+    journey_acknowledged: false, attempt: null, ready_to_list: false, retry_after_seconds: 1,
+  };
+  const state = {
+    mode: options.mode ?? 'new',
+    capabilityFails: false,
+    creationCloses: false,
+    retired: false,
+    loseCreateResponse: false,
+    rateLimit: false,
+    requests: [] as { request_id: string; code: string; replace_attempt_id: string | null }[],
+    legacyCreates: 0,
+    starts: [] as unknown[],
+    saves: [] as unknown[],
+    reads: [] as string[],
+    attempt,
+  };
+  await context.addInitScript(() => {
+    const realRandom = crypto.getRandomValues.bind(crypto);
+    Object.defineProperty(crypto, 'getRandomValues', {
+      value: (bytes: ArrayBufferView) => {
+        if (bytes instanceof Uint8Array && bytes.length === 12) {
+          bytes.set([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+          return bytes;
+        }
+        return realRandom(bytes);
+      },
+    });
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: async (value: string) => { (window as Window & { fixtureClipboard?: string }).fixtureClipboard = value; } },
+    });
+  });
+  await context.route('**/*', async route => {
+    const { origin, pathname } = new URL(route.request().url());
+    const method = route.request().method();
+    if (!pathname.startsWith('/api/v1/')) return origin === baseURL ? route.continue() : route.abort();
+    const path = pathname.slice('/api/v1'.length);
+    const headers = {
+      'access-control-allow-origin': baseURL,
+      'access-control-allow-credentials': 'true',
+      'access-control-allow-methods': 'GET, POST, PATCH, DELETE, OPTIONS',
+      'access-control-allow-headers': 'Authorization, Content-Type, X-CSRF-Token',
+    };
+    const respond = (json: unknown, status = 200, extra: Record<string, string> = {}) =>
+      route.fulfill({ json, status, headers: { ...headers, ...extra } });
+    if (method === 'OPTIONS') return route.fulfill({ status: 204, headers });
+    switch (`${method} ${path}`) {
+      case 'POST /auth/refresh': return respond({ access_token: randomUUID() });
+      case 'GET /auth/me': return respond({ id: gatewayId, role: 'seller', first_name: 'Seller' });
+      case 'GET /auth/capabilities': return respond({ buyer: active, seller: active, next_action: null });
+      case 'GET /gateways': return respond({ gateways: [{
+        gateway_id: gatewayId, name: 'Existing gateway', status: 'online',
+        last_seen_at: attempt.server_time, listing_count: 0, open_order_count: 0, can_publish: true,
+      }] });
+      case 'GET /gateways/pairing-capabilities':
+        state.reads.push(path);
+        return state.capabilityFails ? respond({}, 503) : respond({
+          schema_version: 1, pairing_mode: state.mode, onboarding_enabled: options.preparation ?? false,
+        });
+      case 'GET /gateways/release-configuration':
+        return respond({ schema_version: 1, kit_version: '1.2.3', image, install_guide_url: guide, onboarding_enabled: true });
+      case 'GET /gateways/onboarding': return respond(projection);
+      case 'POST /gateways/onboarding-start':
+        state.starts.push(route.request().postDataJSON());
+        projection.onboarding_started_at = attempt.server_time;
+        return respond({ started_at: projection.onboarding_started_at });
+      case 'PATCH /gateways/onboarding':
+        state.saves.push(route.request().postDataJSON());
+        projection.journey_acknowledged = true;
+        return respond(projection);
+      case 'POST /gateways/pairing-codes':
+        state.legacyCreates++;
+        return state.retired ? respond({ error: { code: 'pairing_creation_retired' } }, 410) : respond({
+          code, expires_at: new Date(Date.now() + 900_000).toISOString(), image, install_guide_url: guide,
+          compose_snippet: `services:\n  gateway:\n    image: ${image}\n    environment:\n      AIM_PAIRING_CODE: ${code}\n`,
+        }, 201);
+      case 'POST /gateways/pairing-attempts': {
+        const input = route.request().postDataJSON();
+        state.requests.push(input);
+        if (state.creationCloses) return respond({ error: { code: 'pairing_creation_closed' } }, 503);
+        if (state.rateLimit) return respond({ error: { code: 'pairing_rate_limited', details: {
+          retry_at: new Date(time + 60_000).toISOString(), remaining_creations: 0,
+        } } }, 429, { 'Retry-After': '60' });
+        if (attempt.request_id) attempt.attempt_id = randomUUID();
+        attempt.request_id = input.request_id;
+        attempt.state = 'waiting';
+        if (state.loseCreateResponse) return route.abort();
+        return respond(attempt, 201);
+      }
+    }
+    if (path === `/gateways/pairing-attempts/by-request/${attempt.request_id}`) {
+      state.reads.push(path);
+      return respond(attempt);
+    }
+    if (path === `/gateways/pairing-attempts/${attempt.attempt_id}`) {
+      state.reads.push(path);
+      if (method === 'DELETE') attempt.state = 'cancelled';
+      return respond(attempt, 200, { 'Retry-After': '2' });
+    }
+    return respond({}, 404);
+  });
+  return state;
+}
+
+test('notices come first and mobile setup requires the relevant confirmations', async ({ context, page }) => {
+  const state = await fixtures(context, { preparation: true });
+  await page.goto(dashboard);
+  const notice = page.getByLabel('Before you choose');
+  await expect(notice).toContainText('Your files stay on your own infrastructure');
+  await expect(notice).toContainText('Buyers receive copies');
+  await expect(notice).toContainText('limited approved metadata');
+  await expect(notice).toContainText('can see the data');
+  await expect(notice).toContainText('4 KB');
+  await expect(notice).toContainText('200 KB');
+  await expect(page.getByLabel('1. Choose a platform')).toHaveCount(0);
+  await page.getByRole('button', { name: 'Start setup' }).click();
+  const platform = page.getByLabel('1. Choose a platform');
+  const connection = page.getByLabel('2. Choose a connection');
+  const save = page.getByRole('button', { name: 'Save setup choices' });
+  await expect(connection).toHaveValue('own_https');
+  await expect(connection.locator('option')).toHaveCount(2);
+  expect(await notice.evaluate(element => !!(element.compareDocumentPosition(document.querySelector('select')!) & Node.DOCUMENT_POSITION_FOLLOWING))).toBe(true);
+  await platform.selectOption('windows_wsl2');
+  await page.getByLabel('A proxy or tunnel provider sits in front').check();
+  await page.getByLabel('Confirm you read how data is transferred').check();
+  await page.getByLabel('Confirm the Windows sign-in and sleep settings').check();
+  await expect(save).toBeDisabled();
+  await page.getByLabel('Confirm your Docker licence covers this use').check();
+  await expect(save).toBeDisabled();
+  await page.getByLabel('Confirm your provider plan allows data delivery').check();
+  await expect(save).toBeEnabled();
+  await connection.selectOption('cloudflare_named');
+  await expect(page.getByText('Temporary tunnels do not work', { exact: false })).toBeVisible();
+  await expect(save).toBeDisabled();
+  await page.getByLabel('Confirm you read how data is transferred').check();
+  await expect(save).toBeDisabled();
+  await page.getByLabel('Confirm your provider plan allows data delivery').check();
+  await save.click();
+  await expect(page.getByRole('link', { name: 'Read the install guide' })).toHaveAttribute('href', guide);
+  await page.getByRole('button', { name: 'Copy setup summary' }).click();
+  expect(await page.evaluate(() => (window as Window & { fixtureClipboard?: string }).fixtureClipboard)).toBe(
+    'Platform: Windows with WSL 2\nConnection: Named Cloudflare tunnel\nRelease: 1.2.3\nChecklist: Setup choices saved. Follow the install guide before pairing.',
+  );
+  expect(state.starts).toEqual([{ request_id: expect.stringMatching(/^[\da-f-]{36}$/) }]);
+  expect(state.saves).toEqual([{
+    kit_version: '1.2.3', platform: 'windows_wsl2', door_choice: 'cloudflare_named', provider_in_front: false,
+    traffic_disclosure_ack: true, plan_terms_ack: true, windows_availability_ack: true, docker_licence_ack: true,
+  }]);
+  expect(state.requests).toHaveLength(0);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(375);
+});
+
+test('pairing-secrets reveals once and keeps the code out of storage, clipboard and navigation', async ({ context, page }) => {
+  const state = await fixtures(context);
+  await page.goto(dashboard);
+  await expect(page.getByRole('heading', { name: 'Prepare your gateway' })).toHaveCount(0);
+  await page.getByRole('button', { name: 'Create pairing code' }).click();
+  const reveal = page.getByRole('region', { name: 'Pairing code' });
+  await expect(reveal).toHaveAttribute('data-replay-exclude', 'true');
+  await expect(reveal).toHaveAttribute('data-sentry-mask', 'true');
+  await expect(reveal).toHaveAttribute('data-allai-exclude', 'true');
+  await expect(reveal).toHaveClass(/\brr-block\b/);
+  await expect(page.getByText(groupedCode, { exact: true })).toHaveCount(1);
+  await expect(reveal.getByText(/Time left (?:15:00|14:5\d)/)).toBeVisible();
+  await expect(reveal.getByRole('button', { name: /copy/i })).toHaveCount(0);
+  expect(state.requests).toEqual([{ request_id: expect.stringMatching(/^[\da-f-]{36}$/), code, replace_attempt_id: null }]);
+  const captured = await page.evaluate(() => JSON.stringify({
+    local: { ...localStorage }, session: { ...sessionStorage }, cookies: document.cookie,
+    location: location.href,
+    attributes: [...document.querySelectorAll('*')].flatMap(element => [...element.attributes].map(attribute => attribute.value)),
+    clipboard: (window as Window & { fixtureClipboard?: string }).fixtureClipboard,
+  }));
+  expect(captured).not.toContain(code);
+  expect(captured).not.toContain(groupedCode);
+  await page.getByRole('link', { name: 'Overview', exact: true }).click();
+  await expect(page).toHaveURL(/\/dashboard$/);
+  await expect(page.getByText(groupedCode, { exact: true })).toHaveCount(0);
+  await page.goto(dashboard);
+  await expect(page.getByRole('button', { name: 'Replace pairing code' })).toBeEnabled();
+  expect(state.requests).toHaveLength(1);
+});
+
+test('pairing-resume uses the request lookup after a lost response and requires a click to replace', async ({ context, page }) => {
+  const state = await fixtures(context);
+  state.loseCreateResponse = true;
+  await page.goto(dashboard);
+  await page.getByRole('button', { name: 'Create pairing code' }).click();
+  await expect(page.getByRole('button', { name: 'Replace pairing code' })).toBeEnabled();
+  const first = state.attempt.attempt_id;
+  expect(state.reads).toContain(`/gateways/pairing-attempts/by-request/${state.attempt.request_id}`);
+  await page.reload();
+  await expect(page.getByRole('button', { name: 'Replace pairing code' })).toBeEnabled();
+  await expect.poll(() => state.reads).toContain(`/gateways/pairing-attempts/${first}`);
+  expect(state.requests).toHaveLength(1);
+  await expect(page.getByRole('region', { name: 'Pairing code' })).toHaveCount(0);
+  state.loseCreateResponse = false;
+  await page.getByRole('button', { name: 'Replace pairing code' }).click();
+  await expect(page.getByText(groupedCode, { exact: true })).toBeVisible();
+  expect(state.requests[1].replace_attempt_id).toBe(first);
+  state.attempt.state = 'paired';
+  state.attempt.gateway_id = gatewayId;
+  await expect(page.getByRole('link', { name: 'Open gateway', exact: true })).toBeVisible();
+  await expect(page.getByText(groupedCode, { exact: true })).toHaveCount(0);
+});
+
+test('pairing-resume disables creation until capabilities load and handles closure after an open read', async ({ context, page }) => {
+  const state = await fixtures(context);
+  state.capabilityFails = true;
+  await page.goto(dashboard);
+  const pairing = page.getByRole('region', { name: 'Connect a gateway' });
+  await expect(pairing.getByRole('alert')).toContainText('Retry before creating');
+  await expect(pairing.getByRole('button', { name: 'Create pairing code' })).toBeDisabled();
+  await expect(page.getByRole('link', { name: 'Existing gateway' })).toBeVisible();
+  state.capabilityFails = false;
+  await pairing.getByRole('button', { name: 'Retry' }).click();
+  await pairing.getByRole('button', { name: 'Create pairing code' }).click();
+  await expect(page.getByText(groupedCode, { exact: true })).toBeVisible();
+  state.creationCloses = true;
+  state.mode = 'closed';
+  await pairing.getByRole('button', { name: 'Replace pairing code' }).click();
+  await expect(pairing.getByText('New gateway connections are paused. Try again later.')).toBeVisible();
+  await expect(pairing.getByRole('button', { name: 'Create pairing code' })).toBeDisabled();
+  await expect(page.getByText(groupedCode, { exact: true })).toHaveCount(0);
+  await expect.poll(() => state.reads.filter(path => path.endsWith('pairing-capabilities'))).toHaveLength(3);
+  await expect(page.getByRole('link', { name: 'Existing gateway' })).toBeVisible();
+});
+
+test('pairing-resume keeps the exact legacy install text and refreshes after retirement', async ({ context, page }) => {
+  const state = await fixtures(context, { mode: 'legacy' });
+  await page.goto(dashboard);
+  await page.getByRole('button', { name: 'Create pairing code' }).click();
+  const reveal = page.getByRole('region', { name: 'Pairing code' });
+  await expect(reveal.locator('pre')).toBeHidden();
+  await reveal.getByText('Technical details for your IT team').click();
+  expect(await reveal.locator('pre').textContent()).toBe(
+    `services:\n  gateway:\n    image: ${image}\n    environment:\n      AIM_PAIRING_CODE: ${code}\n`,
+  );
+  state.retired = true;
+  state.mode = 'new';
+  await page.getByRole('button', { name: 'Create pairing code' }).click();
+  await page.getByRole('button', { name: 'Refresh pairing options' }).click();
+  await page.getByRole('button', { name: 'Create pairing code' }).click();
+  await expect(page.getByText(groupedCode, { exact: true })).toBeVisible();
+  expect(state.legacyCreates).toBe(2);
+  expect(state.requests).toHaveLength(1);
+  await expect(page.getByRole('heading', { name: 'Prepare your gateway' })).toHaveCount(0);
+});
+
+test('pairing-resume shows the server reset and holds retry after a rate limit', async ({ context, page }) => {
+  const state = await fixtures(context);
+  state.rateLimit = true;
+  await page.goto(dashboard);
+  await page.getByRole('button', { name: 'Create pairing code' }).click();
+  const reset = await page.evaluate(() => new Date('2026-03-19T13:01:00Z').toLocaleString(undefined, {
+    dateStyle: 'medium', timeStyle: 'short',
+  }));
+  const pairing = page.getByRole('region', { name: 'Connect a gateway' });
+  await expect(pairing.getByRole('alert')).toContainText(`Retry at ${reset}`);
+  await expect(pairing.getByRole('button', { name: 'Retry' })).toBeDisabled();
+  expect(state.requests).toHaveLength(1);
+});
+
+test('pairing-resume clears the reveal after expiry and cancellation without minting another code', async ({ context, page }) => {
+  const state = await fixtures(context);
+  const normalExpiry = state.attempt.expires_at;
+  state.attempt.expires_at = new Date(Date.parse(state.attempt.server_time) + 1_500).toISOString();
+  await page.goto(dashboard);
+  await page.getByRole('button', { name: 'Create pairing code' }).click();
+  await expect(page.getByText(groupedCode, { exact: true })).toBeVisible();
+  await expect(page.getByText(groupedCode, { exact: true })).toHaveCount(0);
+  state.attempt.state = 'expired';
+  await expect(page.getByText('This pairing code expired.', { exact: false })).toBeVisible();
+  expect(state.requests).toHaveLength(1);
+  state.attempt.expires_at = normalExpiry;
+  await page.getByRole('button', { name: 'Create pairing code' }).click();
+  await expect(page.getByText(groupedCode, { exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Cancel pairing code' }).click();
+  await expect(page.getByText(groupedCode, { exact: true })).toHaveCount(0);
+  await expect(page.getByText('You cancelled this pairing code.', { exact: false })).toBeVisible();
+  expect(state.requests).toHaveLength(2);
+});

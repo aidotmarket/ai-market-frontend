@@ -5,7 +5,7 @@ export const DESCRIPTION_CONFIRMATION = "For tables, ai.market receives column n
 export function dateLabel(value: string | null): string {
   if (!value) return 'Never';
   const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? 'Unknown' : date.toLocaleString();
+  return Number.isNaN(date.getTime()) ? 'Unknown' : date.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
 }
 
 export function statusReason(reason: string | null): string | null {
@@ -60,4 +60,13 @@ export function descriptionFailure(code: string | null): string {
 
 export function gatewaySummary(gateway: SellerGateway): string {
   return `${gateway.status}${gateway.status_reason ? `: ${statusReason(gateway.status_reason)}` : ''}`;
+}
+
+export function gatewayListSummary(gateway: SellerGateway): string {
+  if (gateway.status === 'revoked') return 'Connection removed';
+  if (gateway.status === 'online') return 'Connected';
+  if (gateway.status === 'offline') return gateway.status_reason === 'never_connected'
+    ? 'Waiting for first connection' : 'Offline. Open the gateway to check its connection.';
+  if (gateway.status_reason === 'version_below_minimum') return 'Update required. Open the gateway for details.';
+  return 'Needs attention. Open the gateway to check its setup.';
 }

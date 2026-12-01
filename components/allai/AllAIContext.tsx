@@ -13,8 +13,10 @@ import {
 import { AllAISupportBridge } from './AllAISupportBridge';
 import { usePathname } from 'next/navigation';
 import { useAuthStore } from '@/store/auth';
-import { subscribeAuthSessionOwner, installAuthSessionOwnerSignals } from '@/lib/auth-session-owner';
+import { authSessionOwner, subscribeAuthSessionOwner, installAuthSessionOwnerSignals } from '@/lib/auth-session-owner';
 import { OrderIssueSession } from '@/lib/order-issue-report';
+import { gatewayChatContext, isGatewayContextPage } from '@/types/sellerGateway';
+import { trackPairingReceiptOwner } from '@/lib/gateway-access';
 import { canonicalOrderId, isOrderDetailPath } from '@/lib/order-route';
 import { support, type OrderViewFailure } from '@/api/support';
 import {
@@ -69,6 +71,7 @@ export interface FieldProposalEvent {
 }
 
 interface AllAIContextValue {
+  registerGatewayLocators?: (gatewayId?: string | null, attemptId?: string) => () => void;
   supportSession?: OrderIssueSession | null;
   openSupportConversation?: (session: OrderIssueSession) => void;
   leaveSupportConversation?: () => void;
@@ -188,6 +191,11 @@ export function useAllAI() {
   return ctx;
 }
 
+export function useGatewayAllAILocators(gatewayId?: string | null, attemptId?: string): void {
+  const register = useContext(AllAIContext)?.registerGatewayLocators;
+  useLayoutEffect(() => register?.(gatewayId, attemptId), [register, gatewayId, attemptId]);
+}
+
 export function useAllAILocale() {
   const context = useContext(AllAIContext);
   return context?.locale ?? preferredAnonymousAllAILocale(
@@ -199,7 +207,17 @@ export function AllAIProvider({ children }: { children: ReactNode }) {
   const pathname = usePathname();
   useEffect(installAuthSessionOwnerSignals, []);
   const contextPath = pathname.startsWith('/checkout/h/') ? '/checkout/h' : pathname;
-  const { user, token } = useAuthStore();
+  const { user, token, hydrated, isAuthenticated } = useAuthStore();
+  const gatewayPath = isGatewayContextPage(pathname);
+  const gatewayLocators = useRef<{ context: AnonymousMessagePayload['context']; path: string; owner: number; userId: string } | null>(null);
+  const gatewayTurn = useRef<AbortController | null>(null);
+  const privateGatewayConversation = useRef<string | null>(null);
+  const registerGatewayLocators = useCallback((gatewayId?: string | null, attemptId?: string) => {
+    if (!gatewayPath || !user?.id || !token) return () => {};
+    const entry = { context: gatewayChatContext(gatewayId, attemptId), path: pathname, owner: authSessionOwner(), userId: user.id };
+    gatewayLocators.current = entry;
+    return () => { if (gatewayLocators.current === entry) gatewayLocators.current = null; };
+  }, [gatewayPath, pathname, token, user?.id]);
   const [isOpen, setIsOpen] = useState(false);
   const supportRef = useRef<OrderIssueSession | null>(null);
   const [supportSession, setSupportSession] = useState<OrderIssueSession | null>(null);
@@ -278,6 +296,25 @@ export function AllAIProvider({ children }: { children: ReactNode }) {
     (anonymousStatus.pathname === pathname && anonymousStatus.available);
   const sessionIdRef = useRef<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const clearPrivateGatewayConversation = useCallback((currentUserId?: string | null) => {
+    if (gatewayLocators.current?.userId !== currentUserId) gatewayLocators.current = null;
+    gatewayTurn.current?.abort();
+    if (privateGatewayConversation.current) {
+      privateGatewayConversation.current = null;
+      setMessages([]);
+      greetingSentRef.current = false;
+    }
+  }, []);
+  useLayoutEffect(() => subscribeAuthSessionOwner(clearPrivateGatewayConversation), [clearPrivateGatewayConversation]);
+  const privateOwner = user?.id && token ? user.id : null;
+  useLayoutEffect(() => {
+    if (privateOwner || (hydrated && !isAuthenticated)) trackPairingReceiptOwner(privateOwner);
+    if (gatewayLocators.current?.userId !== privateOwner) gatewayLocators.current = null;
+    if (privateGatewayConversation.current && privateGatewayConversation.current !== privateOwner) {
+      clearPrivateGatewayConversation(privateOwner);
+    }
+  }, [clearPrivateGatewayConversation, hydrated, isAuthenticated, privateOwner]);
+  useLayoutEffect(() => () => gatewayTurn.current?.abort(), [pathname]);
   const localConversationStartedRef = useRef(false);
   const returnFocusRef = useRef<HTMLElement | null>(null);
 
@@ -487,12 +524,31 @@ export function AllAIProvider({ children }: { children: ReactNode }) {
       const signedOutGatewayHelp = !user && (contextPath === '/aim-data' || contextPath === '/support');
       const sentFromSignedOutPricing = !user && !token && pathname === '/pricing';
 
+      const controller = new AbortController();
+      abortRef.current = controller;
+      const gatewayOwner = authSessionOwner();
+      if (gatewayPath) {
+        gatewayTurn.current = controller;
+        if (privateOwner) privateGatewayConversation.current = privateOwner;
+      }
+      function assertGatewayTurn() {
+        if (gatewayPath && (controller.signal.aborted || gatewayOwner !== authSessionOwner() ||
+            reportPathRef.current !== pathname ||
+            (privateOwner && useAuthStore.getState().user?.id !== privateOwner))) {
+          throw new DOMException('Gateway conversation ended', 'AbortError');
+        }
+      }
+
       try {
         const sessionId = await ensureSession();
-        const controller = new AbortController();
-        abortRef.current = controller;
-
-        const context: AnonymousMessagePayload['context'] = { page: contextPath };
+        assertGatewayTurn();
+        const locators = gatewayLocators.current;
+        const detailId = /^\/dashboard\/gateways\/([^/]+)\/?$/.exec(pathname)?.[1];
+        const context: AnonymousMessagePayload['context'] = gatewayPath
+          ? (locators && locators.owner === gatewayOwner && locators.userId === privateOwner && locators.path === pathname
+              ? locators.context
+              : gatewayChatContext(privateOwner ? detailId : undefined))
+          : { page: contextPath };
         if (listingMatch) context.listing_id = listingMatch[1];
 
         const bodyPayload: AnonymousMessagePayload = {
@@ -511,6 +567,7 @@ export function AllAIProvider({ children }: { children: ReactNode }) {
           signal: controller.signal,
         });
 
+        assertGatewayTurn();
         if (res.status === 404) {
           if (sessionIdRef.current === sessionId) {
             sessionIdRef.current = null;
@@ -520,6 +577,7 @@ export function AllAIProvider({ children }: { children: ReactNode }) {
           }
 
           const replacementSessionId = await ensureSession();
+          assertGatewayTurn();
           res = await sendAnonymousMessage({
             ...bodyPayload,
             session_id: replacementSessionId,
@@ -529,6 +587,7 @@ export function AllAIProvider({ children }: { children: ReactNode }) {
           });
         }
 
+        assertGatewayTurn();
         if (res.status === 422) {
           const validationBody = await res.json().catch(() => null);
           const messageTooLong = Array.isArray(validationBody?.detail) &&
@@ -726,10 +785,11 @@ export function AllAIProvider({ children }: { children: ReactNode }) {
         }
       } finally {
         setIsStreaming(false);
-        abortRef.current = null;
+        if (abortRef.current === controller) abortRef.current = null;
+        if (gatewayTurn.current === controller) gatewayTurn.current = null;
       }
     },
-    [anonymousAvailable, anonymousSurfaceActive, ensureSession, isStreaming, locale, pathname, contextPath, token, user, leaveReportIssue]
+    [anonymousAvailable, anonymousSurfaceActive, ensureSession, isStreaming, locale, pathname, contextPath, token, user, leaveReportIssue, gatewayPath, privateOwner]
   );
 
   const open = useCallback(() => {
@@ -755,7 +815,7 @@ export function AllAIProvider({ children }: { children: ReactNode }) {
   return (
     <AllAIContext.Provider
       value={{
-        supportSession, openSupportConversation, leaveSupportConversation,
+        registerGatewayLocators, supportSession, openSupportConversation, leaveSupportConversation,
         reportSession, openReportIssue, leaveReportIssue, separateViewReport, previousReports, selectReport,
         isOpen, open, close, toggle, messages, isStreaming, sendMessage, page: contextPath,
         isSignedIn: Boolean(user), locale, setLocale, anonymousSurfaceActive, anonymousAvailable,

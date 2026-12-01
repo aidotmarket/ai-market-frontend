@@ -558,13 +558,12 @@ it.each([
     effective_status: 'provisioning', missing_steps, reason: 'readiness_gap',
   } } } });
   render(<GatewayPage />);
-  await screen.findByText('Before you can connect a gateway, finish these steps:');
+  await screen.findByText('Finish your seller account setup before connecting a gateway.');
   expect(screen.getAllByRole('listitem')).toHaveLength(missing_steps.length);
   if (missing_steps.includes('totp_enabled')) expect(screen.getByRole('link', { name: 'Turn on two-step sign-in' }).getAttribute('href')).toBe('/dashboard/settings#security');
   if (missing_steps.includes('stripe_payouts_live')) expect(screen.getByRole('link', { name: 'Finish Stripe payouts setup' }).getAttribute('href')).toBe('/dashboard');
   if (missing_steps.includes('future_step')) {
-    expect(screen.getByText('Complete the remaining seller setup step on your dashboard.')).toBeTruthy();
-    expect(screen.queryByRole('link')).toBeNull();
+    expect(screen.getByRole('link', { name: 'Review seller setup' }).getAttribute('href')).toBe('/dashboard');
   }
   expect(screen.queryByText('Gateways are not available.')).toBeNull();
 });
