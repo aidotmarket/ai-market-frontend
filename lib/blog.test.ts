@@ -118,4 +118,16 @@ describe('blog slug filesystem boundary', () => {
       expect(existingBlog.getPostBySlug(post.slug)).toEqual(post);
     }
   });
+
+  it('keeps /blog index card copy data-only (no Models wording)', async () => {
+    vi.mocked(process.cwd).mockReturnValue(repositoryRoot);
+    vi.resetModules();
+    const existingBlog = await import('./blog');
+    const posts = existingBlog.getAllPosts();
+    expect(posts.length).toBeGreaterThan(0);
+    for (const post of posts) {
+      const cardText = [post.title, post.description, ...post.tags].join(' ');
+      expect(cardText).not.toMatch(/\bmodels\b/i);
+    }
+  });
 });
