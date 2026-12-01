@@ -1,7 +1,8 @@
 import { defineConfig } from '@playwright/test';
 
 const port = process.env.KD_BRIDGE_PORT_BASE ?? '4187';
-const baseURL = `http://127.0.0.1:${port}`;
+const externalBaseURL = process.env.AUTH_BACK_BASE_URL;
+const baseURL = externalBaseURL || `http://127.0.0.1:${port}`;
 const scratch = process.env.KD_BRIDGE_JOB_SCRATCH;
 
 export default defineConfig({
@@ -17,7 +18,7 @@ export default defineConfig({
     viewport: { width: 1440, height: 900 },
     storageState: { cookies: [], origins: [] },
   },
-  webServer: {
+  webServer: externalBaseURL ? undefined : {
     command: `npm run dev -- --hostname 127.0.0.1 --port ${port}`,
     env: { NEXT_PUBLIC_API_URL: baseURL },
     url: `${baseURL}/pricing`,

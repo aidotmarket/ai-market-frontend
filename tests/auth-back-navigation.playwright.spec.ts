@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test';
+import { chromium, expect, test, type BrowserContext, type Page } from '@playwright/test';
 
 const visits = [
   { referrer: '/requests', target: '/requests/new', signedInHeading: 'Post a data request' },
@@ -13,6 +13,7 @@ const account = {
   status: 'active',
 };
 const session = { access_token: 'synthetic-session' };
+const backDelays = [0, 1000, 3000];
 
 async function openProtectedPage(page: Page, { referrer, target }: typeof visits[number]) {
   if (referrer === '/requests') {
@@ -34,7 +35,7 @@ for (const visit of visits) {
     }));
     await page.goto(referrer);
 
-    for (const delay of [0, 1000, 3000]) {
+    for (const delay of backDelays) {
       await test.step(`Back after ${delay} ms`, async () => {
         await openProtectedPage(page, visit);
         await expect(page).toHaveURL(login);
@@ -114,5 +115,88 @@ for (const visit of visits) {
     expect(await page.evaluate(() => window.history.length)).toBe(entries);
     await page.goBack({ waitUntil: 'commit' });
     await expect(page).toHaveURL(referrer);
+  });
+}
+
+for (const browser of ['Chromium headless', 'Chrome headed'] as const) {
+  test.describe(`persistent profile in ${browser}`, () => {
+    const headedChrome = browser === 'Chrome headed';
+    test.skip(headedChrome && process.env.AUTH_BACK_HEADED_CHROME !== '1',
+      'Set AUTH_BACK_HEADED_CHROME=1 on a host that allows headed browsers');
+
+    for (const profile of ['clean', 'previously visited'] as const) {
+      for (const visit of visits) {
+        for (const delay of backDelays) {
+          test(`${profile} · ${visit.target} · one Back after ${delay} ms`, async ({ baseURL }, testInfo) => {
+            let context: BrowserContext;
+            try {
+              // An empty path gives each trial its own temporary user data directory.
+              context = await chromium.launchPersistentContext('', {
+                baseURL,
+                headless: !headedChrome,
+                ...(headedChrome ? { channel: 'chrome' } : {}),
+              });
+            } catch (error) {
+              if (headedChrome && String(error).includes("Chromium distribution 'chrome' is not found")) {
+                test.skip(true, 'Google Chrome is not installed');
+              }
+              throw error;
+            }
+
+            try {
+              if (!process.env.AUTH_BACK_BASE_URL || new URL(baseURL!).hostname === '127.0.0.1') {
+                await context.route('**/api/v1/auth/refresh', route => route.fulfill({ status: 401, json: {} }));
+              }
+              if (profile === 'previously visited') {
+                const priorVisit = await context.newPage();
+                await priorVisit.goto('/pricing');
+                await priorVisit.evaluate(user => {
+                  localStorage.setItem('token', 'expired-synthetic-token');
+                  localStorage.setItem('refresh_token', 'expired-synthetic-refresh-token');
+                  localStorage.setItem('user', JSON.stringify(user));
+                }, account);
+                await priorVisit.close();
+                expect((await context.cookies()).some(cookie => cookie.name === 'refresh_token')).toBe(false);
+              }
+
+              const page = context.pages()[0];
+              const urls: string[] = [];
+              const refreshStatuses: number[] = [];
+              page.on('framenavigated', frame => {
+                if (frame === page.mainFrame()) urls.push(frame.url());
+              });
+              page.on('response', response => {
+                if (new URL(response.url()).pathname === '/api/v1/auth/refresh') {
+                  refreshStatuses.push(response.status());
+                }
+              });
+              const devtools = await context.newCDPSession(page);
+              await page.goto(visit.referrer);
+              const before = await devtools.send('Page.getNavigationHistory');
+              try {
+                await openProtectedPage(page, visit);
+                await page.waitForURL(`/login?redirect=${encodeURIComponent(visit.target)}`, { waitUntil: 'commit' });
+                if (delay) await page.waitForTimeout(delay);
+                await page.goBack();
+
+                await expect(page).toHaveURL(visit.referrer);
+                const after = await devtools.send('Page.getNavigationHistory');
+                expect(after.currentIndex).toBe(before.currentIndex);
+                expect(after.entries).toHaveLength(before.entries.length + 1);
+              } catch (error) {
+                const after = await devtools.send('Page.getNavigationHistory').catch(() => undefined);
+                await testInfo.attach('navigation history', {
+                  body: JSON.stringify({ before, after, urls, refreshStatuses, url: page.url() }, null, 2),
+                  contentType: 'application/json',
+                });
+                throw error;
+              }
+            } finally {
+              await context.close();
+            }
+          });
+        }
+      }
+    }
   });
 }
