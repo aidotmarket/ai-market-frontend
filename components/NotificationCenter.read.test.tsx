@@ -209,7 +209,7 @@ describe('NotificationCenter customer reads', () => {
     await open();
     fireEvent.click(screen.getByRole('button', { name: 'Mark all read' }));
     await waitFor(() => expect(mocks.patch).toHaveBeenCalledWith('/notifications/read-all'));
-    expect(screen.getByLabelText('Read notification')).toBeTruthy();
+    expect(screen.getByText('Read notification')).toBeTruthy();
   });
 
   it.each(['one', 'all'])('reconciles a failed %s save after an intervening successful read', async kind => {
@@ -225,7 +225,7 @@ describe('NotificationCenter customer reads', () => {
     await act(async () => write.reject(new Error('save failed')));
     expect(mocks.get.mock.calls.length).toBe(before + 2);
     expect(bell().getAttribute('aria-label')).toBe('Notifications, 7 unread');
-    expect(screen.getByLabelText('Unread notification')).toBeTruthy();
+    expect(screen.getByText('Unread notification')).toBeTruthy();
   });
 
   it.each(['success', 'failure'])('waits for overlapping single/all saves when the single save ends in %s', async outcome => {
@@ -248,7 +248,7 @@ describe('NotificationCenter customer reads', () => {
     await act(async () => outcome === 'success' ? single.resolve({ data: {} }) : single.reject(new Error('save failed')));
     expect(mocks.get.mock.calls.length).toBe(afterOpen + 2);
     expect(bell().getAttribute('aria-label')).toBe('Notifications');
-    expect(screen.getAllByLabelText('Read notification')).toHaveLength(2);
+    expect(screen.getAllByText('Read notification')).toHaveLength(2);
   });
 
   it('recovers the successful single save when the overlapping mark-all fails last', async () => {
@@ -269,8 +269,8 @@ describe('NotificationCenter customer reads', () => {
     await act(async () => all.reject(new Error('save failed')));
     expect(mocks.get.mock.calls.length).toBe(before + 2);
     expect(bell().getAttribute('aria-label')).toBe('Notifications, 8 unread');
-    expect(screen.getAllByLabelText('Read notification')).toHaveLength(1);
-    expect(screen.getAllByLabelText('Unread notification')).toHaveLength(1);
+    expect(screen.getAllByText('Read notification')).toHaveLength(1);
+    expect(screen.getAllByText('Unread notification')).toHaveLength(1);
   });
 
   it.each(['success', 'failure'])('ignores a pre-save read completing with %s after reconciliation', async outcome => {
@@ -288,7 +288,7 @@ describe('NotificationCenter customer reads', () => {
     await act(async () => write.resolve({ data: {} }));
     await act(async () => outcome === 'success' ? old.resolve({ data: { items: [notice] } }) : old.reject(new Error('old read failed')));
     expect(bell().getAttribute('aria-label')).toBe('Notifications');
-    expect(screen.getByLabelText('Read notification')).toBeTruthy();
+    expect(screen.getByText('Read notification')).toBeTruthy();
     expect(screen.queryByRole('alert')).toBeNull();
   });
 
@@ -305,7 +305,7 @@ describe('NotificationCenter customer reads', () => {
         : outcome === 'null count' ? null : { unread_count: 0 } }));
     await act(async () => write.resolve({ data: {} }));
     expect(screen.getByText(notice.title)).toBeTruthy();
-    expect(screen.getByLabelText('Read notification')).toBeTruthy();
+    expect(screen.getByText('Read notification')).toBeTruthy();
     expect(screen.getByRole('alert').textContent).toContain('may be out of date');
     expect(bell().getAttribute('aria-label')).toContain('unread count unavailable');
     expect((screen.getByRole('button', { name: 'Mark all read' }) as HTMLButtonElement).disabled).toBe(true);
@@ -368,6 +368,151 @@ describe('NotificationCenter customer reads', () => {
     expect(bell().getAttribute('aria-label')).toContain('unread count unavailable');
     await act(async () => write.reject(new Error('save failed')));
     expect(bell().getAttribute('aria-label')).toContain('unread count unavailable');
+  });
+
+  it('loads additional pages beyond the initial 20 items cleanly', async () => {
+    const page1: NotificationItem[] = Array.from({ length: 20 }, (_, i) => ({
+      ...notice,
+      id: `n-${i + 1}`,
+      title: `Notice ${i + 1}`,
+    }));
+    const page2: NotificationItem[] = Array.from({ length: 5 }, (_, i) => ({
+      ...notice,
+      id: `n-${i + 21}`,
+      title: `Notice ${i + 21}`,
+    }));
+    mocks.get.mockImplementation((url: string, config?: { params?: { limit?: number; offset?: number } }) => {
+      if (url === '/notifications/unread-count') return Promise.resolve({ data: { unread_count: 25 } });
+      if (config?.params?.offset === 20) {
+        return Promise.resolve({ data: { items: page2, total: 25, limit: 20, offset: 20, unread_only: false } });
+      }
+      return Promise.resolve({ data: { items: page1, total: 25, limit: 20, offset: 0, unread_only: false } });
+    });
+
+    render(<NotificationCenter enabled />);
+    await open();
+    expect(screen.getByText('Showing 20 of 25')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
+    await screen.findByText('Notice 25');
+    expect(mocks.get).toHaveBeenCalledWith('/notifications', { params: { limit: 20, offset: 20 } });
+    expect(screen.getByText('Notice 21')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Load more' })).toBeNull();
+  });
+
+  it('deduplicates overlapping IDs when new notifications shift page boundaries', async () => {
+    const page1: NotificationItem[] = Array.from({ length: 20 }, (_, i) => ({
+      ...notice,
+      id: `n-${i + 1}`,
+      title: `Notice ${i + 1}`,
+    }));
+    const page2: NotificationItem[] = [
+      page1[19],
+      { ...notice, id: 'n-21', title: 'Notice 21' },
+    ];
+    mocks.get.mockImplementation((url: string, config?: { params?: { limit?: number; offset?: number } }) => {
+      if (url === '/notifications/unread-count') return Promise.resolve({ data: { unread_count: 22 } });
+      if (config?.params?.offset === 20) {
+        return Promise.resolve({ data: { items: page2, total: 22, limit: 20, offset: 20, unread_only: false } });
+      }
+      return Promise.resolve({ data: { items: page1, total: 21, limit: 20, offset: 0, unread_only: false } });
+    });
+
+    render(<NotificationCenter enabled />);
+    await open();
+    fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
+    await screen.findByText('Notice 21');
+    expect(screen.getAllByText('Notice 20')).toHaveLength(1);
+    expect(screen.queryByRole('button', { name: 'Load more' })).toBeNull();
+  });
+
+  it('disables and guards Load more while Mark all read is pending, then re-enables after reconciliation', async () => {
+    const page1: NotificationItem[] = Array.from({ length: 20 }, (_, i) => ({
+      ...notice,
+      id: `n-${i + 1}`,
+      title: `Notice ${i + 1}`,
+    }));
+    const page2: NotificationItem[] = [{ ...notice, id: 'n-21', title: 'Notice 21', read_at: '2026-10-22T10:01:00Z' }];
+    const write = deferred<{ data: object }>();
+    let saved = false;
+    mocks.patch.mockReturnValue(write.promise);
+    mocks.get.mockImplementation((url: string, config?: { params?: { limit?: number; offset?: number } }) => {
+      if (url === '/notifications/unread-count') return Promise.resolve({ data: { unread_count: saved ? 0 : 21 } });
+      if (config?.params?.offset === 20) {
+        return Promise.resolve({ data: { items: page2, total: 21, limit: 20, offset: 20, unread_only: false } });
+      }
+      const current = saved ? page1.map(item => ({ ...item, read_at: '2026-10-22T10:01:00Z' })) : page1;
+      return Promise.resolve({ data: { items: current, total: 21, limit: 20, offset: 0, unread_only: false } });
+    });
+
+    render(<NotificationCenter enabled />);
+    await open();
+    fireEvent.click(screen.getByRole('button', { name: 'Mark all read' }));
+
+    const loadMoreBtn = screen.getByRole('button', { name: 'Load more' }) as HTMLButtonElement;
+    expect(loadMoreBtn.disabled).toBe(true);
+    const getCallsDuringPending = mocks.get.mock.calls.length;
+    fireEvent.click(loadMoreBtn);
+    expect(mocks.get.mock.calls.length).toBe(getCallsDuringPending);
+
+    saved = true;
+    await act(async () => write.resolve({ data: {} }));
+    await waitFor(() => expect((screen.getByRole('button', { name: 'Load more' }) as HTMLButtonElement).disabled).toBe(false));
+
+    fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
+    await screen.findByText('Notice 21');
+    expect(mocks.get).toHaveBeenCalledWith('/notifications', { params: { limit: 20, offset: 20 } });
+    expect(screen.queryByText('Unread notification')).toBeNull();
+  });
+
+  it('recovers from a failed load-more request without losing loaded notices', async () => {
+    const firstPage = [{ ...notice, id: 'n-1', title: 'First page notice' }];
+    const secondPage = [{ ...notice, id: 'n-2', title: 'Second page notice' }];
+    let failSecondPage = true;
+    mocks.get.mockImplementation((url: string, config?: { params?: { offset?: number } }) => {
+      if (url === '/notifications/unread-count') return Promise.resolve({ data: { unread_count: 2 } });
+      if (config?.params?.offset === 1) {
+        return failSecondPage
+          ? Promise.reject(new Error('timeout'))
+          : Promise.resolve({ data: { items: secondPage, total: 2 } });
+      }
+      return Promise.resolve({ data: { items: firstPage, total: 2 } });
+    });
+
+    render(<NotificationCenter enabled />);
+    await open();
+    fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
+    await screen.findByText('Could not load more notifications.');
+    expect(screen.getByText('First page notice')).toBeTruthy();
+    failSecondPage = false;
+    fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
+    await screen.findByText('Second page notice');
+    expect(screen.queryByText('Could not load more notifications.')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Load more' })).toBeNull();
+  });
+
+  it('ignores a stale load-more response when a newer mark-all-read starts first', async () => {
+    const firstPage = [{ ...notice, id: 'n-1', title: 'First notice' }];
+    const pendingPage = deferred<{ data: { items: NotificationItem[]; total: number } }>();
+    const write = deferred<{ data: object }>();
+    mocks.patch.mockReturnValue(write.promise);
+    mocks.get.mockImplementation((url: string, config?: { params?: { offset?: number } }) => {
+      if (url === '/notifications/unread-count') return Promise.resolve({ data: { unread_count: 2 } });
+      if (config?.params?.offset === 1) return pendingPage.promise;
+      return Promise.resolve({ data: { items: firstPage, total: 2 } });
+    });
+
+    render(<NotificationCenter enabled />);
+    await open();
+    fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Mark all read' }));
+    await act(async () => pendingPage.resolve({ data: { items: [{ ...notice, id: 'stale-2', title: 'Stale page notice' }], total: 2 } }));
+    expect(screen.queryByText('Stale page notice')).toBeNull();
+    mocks.get.mockImplementation((url: string) =>
+      Promise.resolve({ data: url === '/notifications' ? { items: [{ ...firstPage[0], read_at: 'saved' }], total: 1 } : { unread_count: 0 } })
+    );
+    await act(async () => write.resolve({ data: {} }));
+    expect(screen.queryByText('Stale page notice')).toBeNull();
+    expect(screen.getByText('Read notification')).toBeTruthy();
   });
 
 });
