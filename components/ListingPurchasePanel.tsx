@@ -195,12 +195,22 @@ function describeVersionFiles(version: ListingVersion, groups?: FileBreakdownGro
 
   const formats = groups?.filter(group => group.format !== 'other')
     .map(group => group.format === 'parquet' ? 'Parquet' : group.format.toUpperCase());
-  const details = [[...new Set(formats)].join(', '), size].filter(Boolean).join(' · ');
+  const formatLabel = groups?.length
+    ? [...new Set(formats)].join(', ')
+    : displayFileFormat(dataFormat);
+  const details = [formatLabel, size].filter(Boolean).join(' · ');
   const sizeAndFormats = details ? ` (${details})` : '';
   const delivery = count > 0
     ? `${count.toLocaleString('en-US')} ${count === 1 ? 'file' : 'files'}${sizeAndFormats}`
     : details || undefined;
   return { archive, delivery, summary: delivery ?? 'Download details are unavailable for this version.' };
+}
+
+function displayFileFormat(dataFormat?: string | null) {
+  const format = dataFormat?.trim().toLowerCase();
+  if (format === 'parquet') return 'Parquet';
+  if (format === 'json_lines') return 'JSONL';
+  return format?.toUpperCase();
 }
 
 export function selectDefaultVersion(versions: ListingVersion[], initialVersionId?: string | null) {

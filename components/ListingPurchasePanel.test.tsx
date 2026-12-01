@@ -42,7 +42,25 @@ describe('VersionSelector', () => {
     expect(html).toContain('Jun 2, 2026');
     expect(html).toContain('2.05 KB');
     expect(html).toContain('20 files (2.05 KB)');
-    expect(html).toContain('published a file list for this version.');
+    expect(html).toContain('A per-file list isn&#x27;t published for this upload type.');
+  });
+
+  it.each([
+    ['csv', null, 7_885_291, 'CSV · 7.89 MB'],
+    ['csv', null, 7_520_000, 'CSV · 7.52 MB'],
+    [' parquet ', [], 7_520_000, 'Parquet · 7.52 MB'],
+    ['json', null, 7_520_000, 'JSON · 7.52 MB'],
+    ['jsonl', null, 7_520_000, 'JSONL · 7.52 MB'],
+    ['avro', null, 7_520_000, 'AVRO · 7.52 MB'],
+    ['  ', null, 7_520_000, '7.52 MB'],
+  ])('shows format %j and size for a single upload without a file list', (dataFormat, groups, bytes, details) => {
+    const version = { ...versions[1], object_count: 1, total_size_bytes: bytes };
+    const html = renderToStaticMarkup(
+      <VersionSelector versions={[version]} selectedVersionId={version.version_id} onSelectVersion={() => undefined}
+        dataFormat={dataFormat} fileBreakdown={groups} />,
+    );
+
+    expect(html).toContain(`1 file (${details})`);
   });
 
   it('names the file format when the current inventory identifies the single file', () => {
@@ -65,13 +83,17 @@ describe('VersionSelector', () => {
         ]} />,
     );
 
-    expect(render('v2-id')).toContain('CSV tables: 2 files · 1.2 KB');
-    expect(render('v2-id')).toContain('20 files (CSV, JSONL · 2.05 KB)');
-    expect(render('v2-id')).toContain('JSONL tables: 1 file · 800 B');
-    expect(render('v2-id')).toContain('Other files: 1 file · 48 B');
-    expect(render('v2-id')).toContain('This list covers 4 of 20 download files.');
-    expect(render('v1-id')).not.toContain('Files included');
-    expect(render('v1-id')).toContain('published a file list for this version.');
+    const current = render('v2-id');
+    expect(current).toContain('Files included');
+    expect(current).toContain('CSV tables: 2 files · 1.2 KB');
+    expect(current).toContain('20 files (CSV, JSONL · 2.05 KB)');
+    expect(current).toContain('JSONL tables: 1 file · 800 B');
+    expect(current).toContain('Other files: 1 file · 48 B');
+    expect(current).toContain('This list covers 4 of 20 download files.');
+
+    const superseded = render('v1-id');
+    expect(superseded).not.toContain('Files included');
+    expect(superseded).toContain('A per-file list isn&#x27;t published for this upload type.');
   });
 
   it('uses a neutral download summary and file list notice when inventory is unavailable', () => {
@@ -81,7 +103,7 @@ describe('VersionSelector', () => {
     );
 
     expect(html).toContain('1 file (2.05 KB)');
-    expect(html).toContain('The seller hasn&#x27;t published a file list for this version.');
+    expect(html).toContain('A per-file list isn&#x27;t published for this upload type.');
   });
 
   it.each([['application/zip', 'ZIP'], ['.tar.gz', 'TAR.GZ']])('describes an explicitly published %s archive and lists its contents', (dataFormat, label) => {

@@ -708,20 +708,20 @@ describe('ListingDetailPage Dataset JSON-LD', () => {
       license: 'ODC-BY-1.0',
       dataFormat: 'json_lines',
       fulfillmentType: 'file_download',
-      downloadDescription: '1 file (1.02 KB)',
+      downloadDescription: '1 file (JSONL · 1.02 KB)',
     }));
   });
 
   it.each([
-    ['csv', '1 file'],
-    ['.zip', 'one ZIP archive'],
-  ])('uses the public format %s when it identifies the download package', async (format, label) => {
-    const html = await renderPage(makeListing({data_format: format, fulfillment_type: 'file_download'}), [{
+    ['csv', '1 file (CSV · 7.52 MB)', '1 file (CSV · 7.52 MB)'],
+    ['.zip', 'One ZIP archive (7.52 MB)', 'one ZIP archive (7.52 MB)'],
+  ])('uses the public format %s when it identifies the download package', async (format, summary, downloadDescription) => {
+    const html = await renderPage(makeListing({data_format: format, fulfillment_type: 'file_download', file_breakdown: null}), [{
       version_id: 'v1', version_label: 'v1', published_at: '2026-06-01T00:00:00Z',
       object_count: 1, total_size_bytes: 7_520_000, status: 'active',
     }]);
-    expect(html).toContain(`${label[0].toUpperCase()}${label.slice(1)} (7.52 MB)`);
-    expect(buyButtonProps).toHaveBeenLastCalledWith(expect.objectContaining({downloadDescription: `${label} (7.52 MB)`}));
+    expect(html).toContain(summary);
+    expect(buyButtonProps).toHaveBeenLastCalledWith(expect.objectContaining({downloadDescription}));
   });
 
   it('uses the same file count, formats and size in the version and purchase summaries', async () => {
