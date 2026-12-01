@@ -218,7 +218,7 @@ it('renders every blocker, a file name, and unknown status and blocker fallbacks
   expect(list.textContent).toContain('file-01234567.csv needs a current description');
   expect(list.textContent).toContain('file-01234567.csv changed');
   expect(list.textContent).toContain('file-01234567.csv is missing');
-  expect(list.textContent).toContain('ai.market has not yet verified the network restriction. This usually clears within 15 minutes; if it does not, restart the gateway.');
+  expect(list.textContent).toContain('Network restriction checks are still running. If we cannot verify the restriction within 15 minutes, we will show you what to check next or how to contact support.');
   expect(list.textContent).toContain('This gateway needs attention. Check its setup');
 });
 
@@ -262,7 +262,7 @@ it('revokes directly and retries with confirmed open orders', async () => {
   expect(await screen.findByText(/3 open orders/)).toBeTruthy();
   fireEvent.click(screen.getByRole('button', { name: 'Confirm revoke' }));
   await waitFor(() => expect(api.revoke).toHaveBeenCalledWith('gateway-1', true));
-  expect(await screen.findByText(/Status: revoked/)).toBeTruthy();
+  expect(await screen.findByText('Status: Connection removed')).toBeTruthy();
 });
 
 it('revokes without open orders after one confirmation', async () => {
@@ -271,7 +271,7 @@ it('revokes without open orders after one confirmation', async () => {
   fireEvent.click(screen.getByRole('button', { name: 'Revoke gateway' }));
   fireEvent.click(screen.getByRole('button', { name: 'Confirm revoke' }));
   await waitFor(() => expect(api.revoke).toHaveBeenCalledWith('gateway-1', false));
-  expect(await screen.findByText(/Status: revoked/)).toBeTruthy();
+  expect(await screen.findByText('Status: Connection removed')).toBeTruthy();
 });
 
 it('renders authoritative status, reason, blockers and controls after revoke', async () => {
@@ -280,7 +280,7 @@ it('renders authoritative status, reason, blockers and controls after revoke', a
   await ready();
   fireEvent.click(screen.getByRole('button', { name: 'Revoke gateway' }));
   fireEvent.click(screen.getByRole('button', { name: 'Confirm revoke' }));
-  expect(await screen.findByText('Status: revoked')).toBeTruthy();
+  expect(await screen.findByText('Status: Connection removed')).toBeTruthy();
   expect(screen.getByText('This gateway has been revoked.')).toBeTruthy();
   expect(screen.getByText(/Can publish: No/)).toBeTruthy();
   expect(screen.queryByText(/network can reach more/)).toBeNull();
@@ -296,7 +296,7 @@ it('shows safe revoked state when the post-revoke refresh fails', async () => {
   await ready();
   fireEvent.click(screen.getByRole('button', { name: 'Revoke gateway' }));
   fireEvent.click(screen.getByRole('button', { name: 'Confirm revoke' }));
-  expect(await screen.findByText('Status: revoked')).toBeTruthy();
+  expect(await screen.findByText('Status: Connection removed')).toBeTruthy();
   expect(screen.getByText('This gateway has been revoked.')).toBeTruthy();
   expect(screen.getByText(/Can publish: No/)).toBeTruthy();
   expect(screen.queryByText(/network can reach more/)).toBeNull();
@@ -415,9 +415,9 @@ it.each(['dns_failed', 'address_not_public', 'tls_failed', 'redirect_refused', '
   api.get.mockResolvedValue({ ...gateway, door_check: { state: 'failed', checked_at: '2026-01-01T00:00:00Z', failure_code: code, certificate_flags: [] } } satisfies SellerGateway);
   await ready();
   const messages: Record<string, string> = {
-    dns_failed: 'could not be found in DNS', address_not_public: 'nonpublic address', tls_failed: 'TLS connection failed',
+    dns_failed: 'could not find the public download address', address_not_public: 'is not publicly reachable', tls_failed: 'could not make a secure connection',
     redirect_refused: 'redirected the check', timeout: 'did not respond in time', bad_signature: 'signature did not verify',
-    gateway_mismatch: 'different gateway', response_too_large: 'exceeded the allowed size', future_failure: 'door check failed',
+    gateway_mismatch: 'different gateway', response_too_large: 'was too large', future_failure: 'could not verify the download address',
   };
   expect(screen.getByRole('alert').textContent).toContain(messages[code]);
 });
@@ -480,7 +480,7 @@ it('polls a pending door URL PATCH and renders the failure code message', async 
   await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
   expect(api.get).toHaveBeenCalledTimes(2);
   expect(screen.getByText(/State: failed/)).toBeTruthy();
-  expect(screen.getByText(/could not be found in DNS/)).toBeTruthy();
+  expect(screen.getByText(/could not find the public download address/)).toBeTruthy();
 });
 
 it('stops a pending door check at thirty seconds', async () => {

@@ -92,6 +92,7 @@ export function LegacyPairing({ canCreate, onModeChange }: PairingControl) {
   const [notice, setNotice] = useState<Notice | null>(null);
   const [pending, setPending] = useState(false);
   const [expired, setExpired] = useState(false);
+  const [copyStatus, setCopyStatus] = useState('');
   const busy = useRef(false);
   const clearReveal = useRef(() => setPairing(null)).current;
   const visit = usePairingVisit(clearReveal);
@@ -112,6 +113,7 @@ export function LegacyPairing({ canCreate, onModeChange }: PairingControl) {
     busy.current = true;
     setPairing(null);
     setExpired(false);
+    setCopyStatus('');
     setNotice(null);
     setPending(true);
     try {
@@ -140,6 +142,15 @@ export function LegacyPairing({ canCreate, onModeChange }: PairingControl) {
       <details>
         <summary className="cursor-pointer font-medium">Technical details for your IT team</summary>
         <pre className="mt-2 whitespace-pre-wrap break-all rounded bg-gray-100 p-2 text-sm">{pairing.compose_snippet}</pre>
+        <button type="button" className="mt-2 min-h-11 rounded border px-4 py-2" onClick={async () => {
+          try {
+            await navigator.clipboard.writeText(pairing.compose_snippet);
+            setCopyStatus('Setup text copied.');
+          } catch {
+            setCopyStatus('We could not copy the setup text. Select the text above to copy it.');
+          }
+        }}>Copy</button>
+        {copyStatus && <p role="status">{copyStatus}</p>}
       </details>
     </section>}
   </>;
@@ -153,8 +164,9 @@ const terminalCopy = {
   retry: 'We could not create a pairing code. Wait a moment, then retry.',
 };
 
-export default function PairingReveal({ owner, canCreate, onModeChange, onPaired, projectedAttempt }: PairingControl & {
+export default function PairingReveal({ owner, closed, canCreate, onModeChange, onPaired, projectedAttempt }: PairingControl & {
   owner: string;
+  closed: boolean;
   onPaired: () => void;
   projectedAttempt: PairingAttempt | null;
 }) {
@@ -174,15 +186,16 @@ export default function PairingReveal({ owner, canCreate, onModeChange, onPaired
   const observedProjection = useRef<string | null>(null);
   const [clock, setClock] = useState(0);
 
+  useLayoutEffect(() => {
+    if (closed) clearReveal();
+  }, [clearReveal, closed]);
+
   const waiting = attempt?.state === 'waiting';
   const attemptId = attempt?.attempt_id;
+  const requestId = attempt?.request_id;
   useGatewayAllAILocators(attempt?.gateway_id, attemptId);
 
-  function remember(receipt: PairingReceipt | null) {
-    writePairingReceipt(owner, receipt);
-  }
-
-  function accept(result: WithRetry<PairingAttempt>, groupedCode?: string) {
+  function accept(result: WithRetry<PairingAttempt>, expectedRequestId: string, groupedCode?: string) {
     const { data, retryAfter } = result;
     const timestamp = performance.now();
     const remaining = Math.max(0, Date.parse(data.expires_at) - Date.parse(data.server_time));
@@ -190,16 +203,16 @@ export default function PairingReveal({ owner, canCreate, onModeChange, onPaired
     setResume(null);
     setNextRead(timestamp + Math.max(2, retryAfter ?? 0, data.retry_after_seconds ?? 0) * 1000);
     if (data.state === 'waiting') {
-      remember({ attempt_id: data.attempt_id, request_id: data.request_id });
+      writePairingReceipt(owner, { attempt_id: data.attempt_id, request_id: data.request_id }, expectedRequestId);
       const measuredDeadline = timestamp + remaining;
       const expires = waiting && attemptId === data.attempt_id && deadline
         ? Math.min(deadline, measuredDeadline) : measuredDeadline;
       setDeadline(expires);
       setSeconds(Math.max(0, Math.ceil((expires - timestamp) / 1000)));
       if (expires <= timestamp) clearReveal();
-      else if (groupedCode) setReveal(groupedCode);
+      else if (groupedCode && !closed) setReveal(groupedCode);
     } else {
-      remember(null);
+      writePairingReceipt(owner, null, expectedRequestId);
       clearReveal();
       if (data.state === 'paired' && acceptedPaired.current !== data.attempt_id) {
         acceptedPaired.current = data.attempt_id;
@@ -217,8 +230,10 @@ export default function PairingReveal({ owner, canCreate, onModeChange, onPaired
         observedProjection.current === projectedAttempt.attempt_id ||
         projectedAttempt.attempt_id === attemptId) return;
     observedProjection.current = projectedAttempt.attempt_id;
-    setResume({ attempt_id: projectedAttempt.attempt_id, request_id: projectedAttempt.request_id });
-  }, [attemptId, pending, projectedAttempt, resume, waiting]);
+    const receipt = { attempt_id: projectedAttempt.attempt_id, request_id: projectedAttempt.request_id };
+    writePairingReceipt(owner, receipt, null);
+    setResume(receipt);
+  }, [attemptId, owner, pending, projectedAttempt, resume, waiting]);
 
   useEffect(() => {
     if (!waiting || !deadline) return;
@@ -241,7 +256,9 @@ export default function PairingReveal({ owner, canCreate, onModeChange, onPaired
   }, [waitUntil]);
 
   useEffect(() => {
-    if (pending || (!resume && !(waiting && attemptId))) return;
+    const savedRequestId = resume?.request_id ?? requestId;
+    if (pending || !savedRequestId || (!resume && !(waiting && attemptId))) return;
+    const expectedRequestId = savedRequestId;
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
     let failures = 0;
@@ -261,12 +278,13 @@ export default function PairingReveal({ owner, canCreate, onModeChange, onPaired
         } else if (attemptId) result = await getPairingAttempt(attemptId, controller.signal);
         if (controller.signal.aborted || busy.current || !result) return;
         setNotice(current => current?.reading ? null : current);
-        acceptRef.current(result);
+        acceptRef.current(result, expectedRequestId);
       } catch (error) {
         if (controller.signal.aborted || busy.current) return;
-        if (checkMode(error, onModeChange)) return;
-        if (pairingRequestError(error).status === 404) {
-          writePairingReceipt(owner, null);
+        const failure = pairingRequestError(error);
+        if (failure.code !== 'pairing_creation_closed' && checkMode(failure, onModeChange)) return;
+        if (failure.status === 404) {
+          writePairingReceipt(owner, null, expectedRequestId);
           clearReveal();
           setAttempt(null);
           setResume(null);
@@ -282,7 +300,7 @@ export default function PairingReveal({ owner, canCreate, onModeChange, onPaired
     }
     timer = setTimeout(read, Math.max(0, nextRead - performance.now()));
     return () => { controller.abort(); clearTimeout(timer); };
-  }, [attemptId, clearReveal, nextRead, onModeChange, owner, pending, resume, tryRead, waiting]);
+  }, [attemptId, clearReveal, nextRead, onModeChange, owner, pending, requestId, resume, tryRead, waiting]);
 
   async function create() {
     const signal = visit.current?.signal;
@@ -300,21 +318,21 @@ export default function PairingReveal({ owner, canCreate, onModeChange, onPaired
     busy.current = true;
     const previous = waiting && attempt ? { attempt_id: attempt.attempt_id, request_id: attempt.request_id } : null;
     const receipt = { request_id: requestId, ...(previous ? { attempt_id: previous.attempt_id } : {}) };
-    remember(receipt);
+    writePairingReceipt(owner, receipt);
     clearReveal();
     setNotice(null);
     setPending(true);
     try {
       const result = await createPairingAttempt({ request_id: requestId, code, replace_attempt_id: previous?.attempt_id ?? null }, signal);
-      if (!signal.aborted) accept(result, groupCode(code));
+      if (!signal.aborted) acceptRef.current(result, requestId, groupCode(code));
     } catch (error) {
       if (signal.aborted) return;
       const failure = pairingRequestError(error);
-      if (checkMode(failure, onModeChange)) { remember(previous); return; }
+      if (checkMode(failure, onModeChange)) { writePairingReceipt(owner, previous, requestId); return; }
       const message = failureNotice(failure, 'We could not confirm whether the code was created. We will check the request before you try again.');
       setNotice({ ...message, reading: failure.status !== 429 && failure.status !== 403 && failure.status !== 422 });
       if (failure.status === 429 || failure.status === 403 || failure.status === 422) {
-        remember(previous);
+        writePairingReceipt(owner, previous, requestId);
       } else {
         setNextRead(message.waitUntil ?? performance.now());
         setResume(receipt);
@@ -327,16 +345,18 @@ export default function PairingReveal({ owner, canCreate, onModeChange, onPaired
 
   async function cancel() {
     const signal = visit.current?.signal;
-    if (!signal || signal.aborted || !attemptId || resume || busy.current || !waiting) return;
+    if (!signal || signal.aborted || !attemptId || !requestId || resume || busy.current || !waiting) return;
     busy.current = true;
     clearReveal();
     setPending(true);
     setNotice(null);
     try {
       const result = await cancelPairingAttempt(attemptId, signal);
-      if (!signal.aborted) accept(result);
+      if (!signal.aborted) acceptRef.current(result, requestId);
     } catch (error) {
-      if (!signal.aborted && !checkMode(error, onModeChange)) {
+      if (!signal.aborted) {
+        const failure = pairingRequestError(error);
+        if (failure.code !== 'pairing_creation_closed' && checkMode(failure, onModeChange)) return;
         const message = failureNotice(error, 'We could not confirm cancellation. We will check the code before you try again.');
         setNotice({ ...message, reading: true });
         setNextRead(message.waitUntil ?? performance.now() + 2000);
@@ -348,14 +368,14 @@ export default function PairingReveal({ owner, canCreate, onModeChange, onPaired
     }
   }
 
-  const displayReveal = waiting && seconds > 0 && reveal;
+  const displayReveal = !closed && waiting && seconds > 0 && reveal;
   const coolingDown = waitUntil > Math.max(clock, performance.now());
   const retryRead = notice?.reading && (resume || waiting);
   return <>
     {notice && <p role="alert">{notice.text}</p>}
     {resume && !notice && <p role="status">Checking your previous pairing request…</p>}
     {waiting && !displayReveal && !resume && <p>{seconds > 0
-      ? 'A pairing code is still active. If you no longer have it, replace it.'
+      ? 'A pairing code is still active.' + (closed ? '' : ' If you no longer have it, replace it.')
       : 'The code has reached its time limit. We are checking whether your gateway connected.'}</p>}
     {attempt && attempt.state !== 'waiting' && !notice && <p role="status">{terminalCopy[attempt.state]}</p>}
     {attempt?.state === 'paired' && isGatewayUuid(attempt.gateway_id) && <a className="block text-indigo-700 underline"
@@ -366,8 +386,9 @@ export default function PairingReveal({ owner, canCreate, onModeChange, onPaired
       <p>Time left {Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, '0')}</p>
     </section>}
     <div className="flex flex-wrap gap-2">
+      {closed && <button type="button" className={pairingButton} disabled>Create pairing code</button>}
       {retryRead ? <button type="button" className={pairingButton} disabled={pending || coolingDown}
-        onClick={() => setTryRead(n => n + 1)}>Retry</button> : <button type="button" className={pairingButton}
+        onClick={() => setTryRead(n => n + 1)}>Retry status check</button> : !closed && <button type="button" className={pairingButton}
         disabled={!canCreate || pending || !!resume || coolingDown || (waiting && seconds === 0)}
         onClick={create}>{waiting ? 'Replace pairing code' : notice || attempt?.state === 'retry' ? 'Retry' : 'Create pairing code'}</button>}
       {waiting && <button type="button" className="min-h-11 rounded border px-4 py-2 disabled:opacity-50"

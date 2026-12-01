@@ -5,12 +5,19 @@ import { useAuthStore } from '@/store/auth';
 import GatewaysPage from './page';
 import { gateway } from './fixtures';
 import type { User } from '@/types';
+import type { PairingAttempt } from '@/types/sellerGateway';
+import { writePairingReceipt } from '@/lib/gateway-access';
 
-const mocks = vi.hoisted(() => ({ capabilities: vi.fn(), list: vi.fn(), pair: vi.fn(), pairingCapabilities: vi.fn() }));
+const mocks = vi.hoisted(() => ({
+  capabilities: vi.fn(), list: vi.fn(), pair: vi.fn(), pairingCapabilities: vi.fn(),
+  release: vi.fn(), createAttempt: vi.fn(), byRequest: vi.fn(), readAttempt: vi.fn(), cancelAttempt: vi.fn(),
+}));
 vi.mock('@/api/capabilities', () => ({ getCapabilities: mocks.capabilities }));
 vi.mock('@/api/sellerGateways', async (importOriginal) => ({
   ...await importOriginal<typeof import('@/api/sellerGateways')>(),
   listSellerGateways: mocks.list, createPairingCode: mocks.pair, getPairingCapabilities: mocks.pairingCapabilities,
+  getGatewayRelease: mocks.release, createPairingAttempt: mocks.createAttempt, getPairingAttemptByRequest: mocks.byRequest,
+  getPairingAttempt: mocks.readAttempt, cancelPairingAttempt: mocks.cancelAttempt,
 }));
 vi.mock('@/components/seller-workspace/VectoraizImport', () => ({ default: () => null }));
 vi.mock('next/link', () => ({ default: ({ children, href }: { children: React.ReactNode; href: string }) => <a href={href}>{children}</a> }));
@@ -20,11 +27,95 @@ beforeEach(() => {
   mocks.capabilities.mockResolvedValue({ seller: { effective_status: 'active' } });
   mocks.list.mockResolvedValue([gateway]);
   mocks.pairingCapabilities.mockResolvedValue({ schema_version: 1, pairing_mode: 'legacy', onboarding_enabled: false });
+  mocks.release.mockResolvedValue({ install_guide_url: 'https://example.test/install' });
   useAuthStore.setState({
     hydrated: true, isAuthenticated: true, isLoading: false, token: 'fixture', user: { id: 'seller' } as User,
   });
 });
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  localStorage.clear();
+  sessionStorage.clear();
+});
+
+const waitingAttempt: PairingAttempt = {
+  attempt_id: '647e1fc6-0926-4bdf-b564-b8b5a7b3b706',
+  request_id: '916794c2-f4b4-4bd0-94c9-e6b84dea1ded',
+  state: 'waiting',
+  created_at: '2026-03-19T13:00:00Z',
+  server_time: '2026-03-19T13:00:00Z',
+  expires_at: '2026-03-19T13:15:00Z',
+  paired_at: null, gateway_id: null, remaining_creations: 4, creation_reset_at: null, retry_after_seconds: 2,
+};
+const paused = 'New gateway connections are paused. Try again later.';
+const button = (name: string) => screen.getByRole<HTMLButtonElement>('button', { name });
+
+it('holds Create until retry loads a complete release', async () => {
+  mocks.pairingCapabilities.mockResolvedValue({ schema_version: 1, pairing_mode: 'new', onboarding_enabled: false });
+  mocks.release.mockRejectedValueOnce(new Error('Unsupported gateway release'));
+  render(<GatewaysPage />);
+  await screen.findByRole('alert');
+  expect(button('Create pairing code').disabled).toBe(true);
+  fireEvent.click(button('Retry'));
+  await waitFor(() => expect(button('Create pairing code').disabled).toBe(false));
+  expect(mocks.release).toHaveBeenCalledTimes(2);
+});
+
+it('recovers a saved waiting attempt on first load while creation is closed and can cancel it', async () => {
+  mocks.pairingCapabilities.mockResolvedValue({ schema_version: 1, pairing_mode: 'closed', onboarding_enabled: false });
+  mocks.byRequest.mockResolvedValue({ data: waitingAttempt, retryAfter: 2 });
+  mocks.cancelAttempt.mockResolvedValue({ data: { ...waitingAttempt, state: 'cancelled' }, retryAfter: null });
+  writePairingReceipt('seller', waitingAttempt);
+  render(<GatewaysPage />);
+  await screen.findByText(paused);
+  await screen.findByText('A pairing code is still active.');
+  expect(button('Create pairing code').disabled).toBe(true);
+  expect(mocks.byRequest).toHaveBeenCalledWith(waitingAttempt.request_id, expect.any(AbortSignal));
+  fireEvent.click(button('Cancel pairing code'));
+  await screen.findByText(/You cancelled this pairing code/);
+  expect(mocks.cancelAttempt).toHaveBeenCalledWith(waitingAttempt.attempt_id, expect.any(AbortSignal));
+});
+
+it('clears the reveal when replacement closes and keeps the original attempt available to cancel', async () => {
+  mocks.pairingCapabilities
+    .mockResolvedValueOnce({ schema_version: 1, pairing_mode: 'new', onboarding_enabled: false })
+    .mockResolvedValueOnce({ schema_version: 1, pairing_mode: 'closed', onboarding_enabled: false });
+  mocks.createAttempt
+    .mockResolvedValueOnce({ data: waitingAttempt, retryAfter: 2 })
+    .mockRejectedValueOnce({ response: { status: 503, data: { error: { code: 'pairing_creation_closed' } } } });
+  mocks.cancelAttempt.mockResolvedValue({ data: { ...waitingAttempt, state: 'cancelled' }, retryAfter: null });
+  render(<GatewaysPage />);
+  await waitFor(() => expect(button('Create pairing code').disabled).toBe(false));
+  fireEvent.click(button('Create pairing code'));
+  await screen.findByRole('region', { name: 'Pairing code' });
+  fireEvent.click(button('Replace pairing code'));
+  await screen.findByText(paused);
+  expect(screen.queryByRole('region', { name: 'Pairing code' })).toBeNull();
+  expect(button('Create pairing code').disabled).toBe(true);
+  fireEvent.click(button('Cancel pairing code'));
+  await screen.findByText(/You cancelled this pairing code/);
+  expect(mocks.cancelAttempt).toHaveBeenCalledWith(waitingAttempt.attempt_id, expect.any(AbortSignal));
+});
+
+it('uses the shared receipt to replace an attempt in a new tab with preparation disabled', async () => {
+  mocks.pairingCapabilities.mockResolvedValue({ schema_version: 1, pairing_mode: 'new', onboarding_enabled: false });
+  mocks.createAttempt.mockResolvedValue({ data: waitingAttempt, retryAfter: 2 });
+  mocks.byRequest.mockResolvedValue({ data: waitingAttempt, retryAfter: 2 });
+  const firstTab = render(<GatewaysPage />);
+  await waitFor(() => expect(button('Create pairing code').disabled).toBe(false));
+  fireEvent.click(button('Create pairing code'));
+  await screen.findByRole('region', { name: 'Pairing code' });
+  firstTab.unmount();
+  sessionStorage.clear();
+  render(<GatewaysPage />);
+  await waitFor(() => expect(button('Replace pairing code').disabled).toBe(false));
+  expect(screen.queryByRole('region', { name: 'Pairing code' })).toBeNull();
+  fireEvent.click(button('Replace pairing code'));
+  expect(mocks.createAttempt).toHaveBeenLastCalledWith(
+    expect.objectContaining({ replace_attempt_id: waitingAttempt.attempt_id }), expect.any(AbortSignal),
+  );
+  await screen.findByRole('region', { name: 'Pairing code' });
+});
 
 it('lists gateway connection and counts', async () => {
   render(<GatewaysPage />);
@@ -48,9 +139,9 @@ it('keeps the original installation text in a protected disclosure and handles t
   const details = reveal.querySelector('details');
   expect(details?.open).toBe(false);
   expect(details?.querySelector('pre')?.textContent).toBe(snippet);
+  expect(details?.querySelector('button')?.textContent).toBe('Copy');
   expect(reveal.getAttribute('data-replay-exclude')).toBe('true');
   expect(screen.getByRole('link', { name: 'Read the install guide' }).getAttribute('href')).toBe('https://example.test/install');
-  expect(screen.queryByRole('button', { name: /copy/i })).toBeNull();
   fireEvent.click(create());
   expect(await screen.findByText(/there were too many/)).toBeTruthy();
   expect(screen.queryByRole('region', { name: 'Pairing code' })).toBeNull();

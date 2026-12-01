@@ -1,8 +1,12 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { api } from './client';
-import { acknowledgeGatewayIdentity, createPairingAttempt, createPairingCode, getPairingCapabilities, describeGatewayFile, getGatewayFile, getGatewayListingSource, getSellerGateway, listGatewayFiles, listReceivedMessages, listSellerGateways, patchSellerGateway, revokeSellerGateway, saveGatewayListingSource, startDoorCheck } from './sellerGateways';
+import { acknowledgeGatewayIdentity, createPairingAttempt, createPairingCode, getPairingCapabilities, describeGatewayFile, getGatewayFile, getGatewayListingSource, getGatewayRelease, getSellerGateway, listGatewayFiles, listReceivedMessages, listSellerGateways, patchSellerGateway, revokeSellerGateway, saveGatewayListingSource, saveGatewayPreparation, startDoorCheck, startGatewayOnboarding } from './sellerGateways';
+import { sessionCsrf } from '@/lib/session-csrf';
+import type { GatewayPreparation, GatewayRelease } from '@/types/sellerGateway';
 
-vi.mock('./client', () => ({ api: { get: vi.fn(), post: vi.fn(), patch: vi.fn(), delete: vi.fn(), put: vi.fn() } }));
+const auth = vi.hoisted(() => ({ token: 'seller-session' }));
+vi.mock('@/store/auth', () => ({ useAuthStore: { getState: () => auth } }));
+vi.mock('./client', () => ({ api: { defaults: { baseURL: 'https://api.example.test/api/v1' }, get: vi.fn(), post: vi.fn(), patch: vi.fn(), delete: vi.fn(), put: vi.fn() } }));
 const response = { data: {}, headers: {} };
 beforeEach(() => {
   vi.clearAllMocks();
@@ -12,8 +16,67 @@ beforeEach(() => {
   vi.mocked(api.delete).mockResolvedValue(response);
   vi.mocked(api.put).mockResolvedValue(response);
 });
+afterEach(() => vi.unstubAllGlobals());
+
+const release = {
+  schema_version: 1,
+  kit_version: '1.2.3-rc.1+build.03',
+  gateway_version: '1.2.3',
+  minimum_version: '1.0.0',
+  image: `ghcr.io/aidotmarket/aim-gateway@sha256:${'a'.repeat(64)}`,
+  manifest_url: 'https://example.test/manifest.json',
+  signature_url: 'https://example.test/manifest.sig',
+  install_guide_url: 'https://example.test/install',
+  onboarding_enabled: false,
+  synthetic_protocol: 1,
+} satisfies GatewayRelease;
+
+const invalidRelease = {
+  schema_version: '1',
+  kit_version: '',
+  gateway_version: '1.02.3',
+  minimum_version: '1.0.0-01',
+  image: release.image.toUpperCase(),
+  manifest_url: 'http://example.test/manifest.json',
+  signature_url: 'https:example.test/manifest.sig',
+  install_guide_url: 'https://',
+  onboarding_enabled: 'false',
+  synthetic_protocol: 2,
+} satisfies Record<keyof GatewayRelease, unknown>;
 
 describe('seller gateway API', () => {
+  it('sends the exact session-bound CSRF header on both onboarding mutations', async () => {
+    const signal = new AbortController().signal;
+    const input: GatewayPreparation = {
+      kit_version: '1.2.3', platform: 'linux_server', door_choice: 'own_https',
+      provider_in_front: false, traffic_disclosure_ack: true,
+    };
+    await startGatewayOnboarding('request', signal);
+    await saveGatewayPreparation(input, signal);
+    const options = { signal, headers: { 'X-CSRF-Token': sessionCsrf(auth.token) } };
+    expect(api.post).toHaveBeenCalledExactlyOnceWith('/gateways/onboarding-start', { request_id: 'request' }, options);
+    expect(api.patch).toHaveBeenCalledExactlyOnceWith('/gateways/onboarding', input, options);
+  });
+
+  it('reads a complete release configuration', async () => {
+    const fetch = vi.fn().mockResolvedValue(Response.json(release));
+    vi.stubGlobal('fetch', fetch);
+    const signal = new AbortController().signal;
+    await expect(getGatewayRelease(signal)).resolves.toEqual(release);
+    expect(fetch).toHaveBeenCalledWith('https://api.example.test/api/v1/gateways/release-configuration', { signal, cache: 'no-store' });
+  });
+
+  it.each(Object.keys(invalidRelease) as (keyof GatewayRelease)[])('rejects a missing or invalid %s release field', async field => {
+    const incomplete: Partial<GatewayRelease> = { ...release };
+    delete incomplete[field];
+    vi.stubGlobal('fetch', vi.fn()
+      .mockResolvedValueOnce(Response.json(incomplete))
+      .mockResolvedValueOnce(Response.json({ ...release, [field]: invalidRelease[field] })));
+    const signal = new AbortController().signal;
+    await expect(getGatewayRelease(signal)).rejects.toThrow('Unsupported gateway release');
+    await expect(getGatewayRelease(signal)).rejects.toThrow('Unsupported gateway release');
+  });
+
   it('uses the seller routes and request bodies', async () => {
     await createPairingCode(); await listSellerGateways(); await getSellerGateway('id');
     await patchSellerGateway('id', { name: 'A', door_url: 'https://door.example' });

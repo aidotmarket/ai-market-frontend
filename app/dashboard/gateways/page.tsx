@@ -73,6 +73,7 @@ function GatewayDashboard({ owner }: { owner: string }) {
 
   const needsRelease = capabilities?.onboarding_enabled || capabilities?.pairing_mode === 'new';
   useEffect(() => {
+    setRelease(null);
     if (!needsRelease) return;
     const controller = new AbortController();
     setReleaseError(false);
@@ -85,6 +86,8 @@ function GatewayDashboard({ owner }: { owner: string }) {
   const closed = modeChange === 'closed' || capabilities?.pairing_mode === 'closed';
   const pairingReady = !closed && !modeChange && !capabilityPending && !capabilityError && !!capabilities;
   const canCreate = access?.state === 'ready';
+  const showAttempt = closed || capabilities?.pairing_mode === 'new';
+  const releaseReady = !!release && !releaseError;
 
   return <section className="min-w-0 space-y-6">
     <header>
@@ -104,17 +107,17 @@ function GatewayDashboard({ owner }: { owner: string }) {
       {modeChange === 'changed' && !capabilityError && <p role="alert">The pairing option for your account changed. Refresh your pairing options to continue.</p>}
       {!pairingReady && <>
         {capabilityPending && !closed && <p role="status">Checking your pairing options…</p>}
-        <button type="button" className={pairingButton} disabled>Create pairing code</button>
+        {!showAttempt && <button type="button" className={pairingButton} disabled>Create pairing code</button>}
         {(closed || modeChange || capabilityError) && <button type="button" className="block min-h-11 text-indigo-700 underline disabled:opacity-50"
           disabled={capabilityPending} onClick={() => void refreshCapabilities()}>{modeChange === 'changed' && !capabilityError ? 'Refresh pairing options' : 'Retry'}</button>}
       </>}
-      {pairingReady && capabilities.pairing_mode === 'legacy' && <LegacyPairing canCreate={canCreate} onModeChange={onModeChange} />}
+      {pairingReady && capabilities.pairing_mode === 'legacy' && <LegacyPairing canCreate={canCreate && (!needsRelease || releaseReady)} onModeChange={onModeChange} />}
       {pairingReady && capabilities.pairing_mode === 'new' && <>
         {release && !capabilities.onboarding_enabled && <a className="block text-indigo-700 underline" href={release.install_guide_url}>Read the install guide</a>}
         {canCreate && <p>Create a code when your IT team is ready to enter it.</p>}
-        <PairingReveal owner={owner} canCreate={canCreate && !!release} onModeChange={onModeChange}
-          onPaired={refreshAccess} projectedAttempt={projection?.attempt ?? null} />
       </>}
+      {showAttempt && <PairingReveal owner={owner} closed={closed} canCreate={pairingReady && canCreate && releaseReady}
+        onModeChange={onModeChange} onPaired={refreshAccess} projectedAttempt={projection?.attempt ?? null} />}
       {access?.state === 'setup' && <p>Finish your seller account steps above before creating a pairing code.</p>}
     </section>
     {canCreate && <VectoraizImport mode="gateway" />}

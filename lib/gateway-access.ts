@@ -42,34 +42,52 @@ export type PairingReceipt = { request_id: string; attempt_id?: string };
 
 const receiptPrefix = 'aim-gateway-pairing:';
 
+function canonicalReceipt(value: unknown): PairingReceipt | null {
+  if (!value || typeof value !== 'object') return null;
+  const { request_id, attempt_id } = value as Record<string, unknown>;
+  if (!isGatewayUuid(request_id)) return null;
+  if (attempt_id === undefined) return { request_id };
+  if (!isGatewayUuid(attempt_id)) return null;
+  return { request_id, attempt_id };
+}
+
 export function readPairingReceipt(owner: string): PairingReceipt | null {
+  const key = receiptPrefix + owner;
   try {
-    const value = JSON.parse(sessionStorage.getItem(receiptPrefix + owner) ?? 'null');
-    if (isGatewayUuid(value?.request_id)) return {
-      request_id: value.request_id,
-      ...(isGatewayUuid(value.attempt_id) ? { attempt_id: value.attempt_id } : {}),
-    };
+    const saved = localStorage.getItem(key);
+    if (saved !== null) return canonicalReceipt(JSON.parse(saved));
+    const previous = canonicalReceipt(JSON.parse(sessionStorage.getItem(key) ?? 'null'));
+    if (previous) writePairingReceipt(owner, previous);
+    return previous;
   } catch { /* Storage can be blocked. */ }
   return null;
 }
 
-export function writePairingReceipt(owner: string, receipt: PairingReceipt | null): void {
+export function writePairingReceipt(owner: string, receipt: PairingReceipt | null, expectedRequestId?: string | null): void {
+  if (authSessionIdentity(useAuthStore.getState()) !== owner) return;
+  const key = receiptPrefix + owner;
+  const value = canonicalReceipt(receipt);
+  try { sessionStorage.removeItem(key); } catch { /* An older receipt may be inaccessible. */ }
   try {
-    const key = receiptPrefix + owner;
-    if (receipt && isGatewayUuid(receipt.request_id)) sessionStorage.setItem(key, JSON.stringify({
-      request_id: receipt.request_id,
-      ...(isGatewayUuid(receipt.attempt_id) ? { attempt_id: receipt.attempt_id } : {}),
-    }));
-    else sessionStorage.removeItem(key);
+    // A status response from another tab may still refer to the prior request.
+    if (expectedRequestId !== undefined) {
+      const current = canonicalReceipt(JSON.parse(localStorage.getItem(key) ?? 'null'));
+      if ((current?.request_id ?? null) !== expectedRequestId) return;
+    }
+    if (value) localStorage.setItem(key, JSON.stringify(value));
+    else localStorage.removeItem(key);
   } catch { /* Pairing can continue in this visit. */ }
 }
 
 function retainPairingReceipt(owner: string | null): void {
-  try {
-    for (const key of Object.keys(sessionStorage)) {
-      if (key.startsWith(receiptPrefix) && key !== receiptPrefix + owner) sessionStorage.removeItem(key);
-    }
-  } catch { /* Storage can be blocked. */ }
+  for (const storageName of ['localStorage', 'sessionStorage'] as const) {
+    try {
+      const storage = window[storageName];
+      for (const key of Object.keys(storage)) {
+        if (key.startsWith(receiptPrefix) && (!owner || key !== receiptPrefix + owner)) storage.removeItem(key);
+      }
+    } catch { /* Storage can be blocked. */ }
+  }
 }
 
 let trackingReceiptOwner = false;
@@ -81,6 +99,7 @@ export function trackPairingReceiptOwner(owner: string | null): void {
   trackingReceiptOwner = true;
   useAuthStore.subscribe((state, previous) => {
     const current = authSessionIdentity(state);
-    if (current !== authSessionIdentity(previous)) retainPairingReceipt(current);
+    const prior = authSessionIdentity(previous);
+    if (current !== prior) retainPairingReceipt(prior ? null : current);
   });
 }

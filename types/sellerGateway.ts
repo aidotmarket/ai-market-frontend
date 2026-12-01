@@ -109,6 +109,37 @@ export interface GatewayRelease {
   synthetic_protocol: 1;
 }
 
+const versionNumber = '(?:0|[1-9][0-9]*)';
+const prereleaseIdentifier = '(?:' + versionNumber + '|[0-9]*[A-Za-z-][0-9A-Za-z-]*)';
+const semver = new RegExp(
+  '^' + [versionNumber, versionNumber, versionNumber].join('\\.') +
+  '(?:-' + prereleaseIdentifier + '(?:\\.' + prereleaseIdentifier + ')*)?' +
+  '(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$',
+);
+
+function isHttpsUrl(value: unknown): boolean {
+  if (typeof value !== 'string' || !/^https:\/\/[^/\\\s]/i.test(value) || /[\\\s]/.test(value)) return false;
+  try {
+    return new URL(value).protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+export function isGatewayRelease(value: unknown): value is GatewayRelease {
+  if (!value || typeof value !== 'object') return false;
+  const data = value as Record<string, unknown>;
+  return data.schema_version === 1 &&
+    [data.kit_version, data.gateway_version, data.minimum_version].every(
+      version => typeof version === 'string' && semver.test(version) && version.trim() === version,
+    ) &&
+    typeof data.image === 'string' && /^ghcr\.io\/aidotmarket\/aim-gateway@sha256:[0-9a-f]{64}$/.test(data.image) &&
+    data.image.trim() === data.image &&
+    [data.manifest_url, data.signature_url, data.install_guide_url].every(isHttpsUrl) &&
+    typeof data.onboarding_enabled === 'boolean' &&
+    data.synthetic_protocol === 1;
+}
+
 export type GatewayPlatform = 'linux_server' | 'linux_cloud' | 'windows_wsl2';
 export type GatewayConnection = 'own_https' | 'cloudflare_named';
 

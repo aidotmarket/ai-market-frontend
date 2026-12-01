@@ -1,5 +1,6 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { expect, test, type BrowserContext } from '@playwright/test';
+import type { GatewayRelease } from '../types/sellerGateway';
 
 const dashboard = '/dashboard/gateways';
 const baseURL = process.env.S1964_BASE_URL ?? `http://127.0.0.1:${process.env.KD_BRIDGE_PORT_BASE ?? '3000'}`;
@@ -8,6 +9,13 @@ const guide = 'https://guide.example.test/install';
 const image = `ghcr.io/aidotmarket/aim-gateway@sha256:${'a'.repeat(64)}`;
 const code = '0123456789AB';
 const groupedCode = '0123-4567-89AB';
+const legacySetup = `services:\n  gateway:\n    image: ${image}\n    environment:\n      AIM_PAIRING_CODE: ${code}\n`;
+const paused = 'New gateway connections are paused. Try again later.';
+const release = {
+  schema_version: 1, kit_version: '1.2.3', gateway_version: '1.2.3', minimum_version: '1.0.0', image,
+  manifest_url: 'https://guide.example.test/manifest.json', signature_url: 'https://guide.example.test/manifest.sig',
+  install_guide_url: guide, onboarding_enabled: true, synthetic_protocol: 1,
+} satisfies GatewayRelease;
 
 test.use({ baseURL, viewport: { width: 375, height: 900 }, serviceWorkers: 'block' });
 
@@ -38,8 +46,10 @@ async function fixtures(context: BrowserContext, options: { mode?: 'legacy' | 'n
     starts: [] as unknown[],
     saves: [] as unknown[],
     reads: [] as string[],
+    missingReleaseField: null as keyof GatewayRelease | null,
     attempt,
   };
+  const issuedTokens = new Set<string>();
   await context.addInitScript(() => {
     const realRandom = crypto.getRandomValues.bind(crypto);
     Object.defineProperty(crypto, 'getRandomValues', {
@@ -69,21 +79,36 @@ async function fixtures(context: BrowserContext, options: { mode?: 'legacy' | 'n
     const respond = (json: unknown, status = 200, extra: Record<string, string> = {}) =>
       route.fulfill({ json, status, headers: { ...headers, ...extra } });
     if (method === 'OPTIONS') return route.fulfill({ status: 204, headers });
+    if ((method === 'POST' && path === '/gateways/onboarding-start') || (method === 'PATCH' && path === '/gateways/onboarding')) {
+      const { authorization, 'x-csrf-token': csrf } = route.request().headers();
+      const token = authorization?.startsWith('Bearer ') ? authorization.slice('Bearer '.length) : '';
+      if (!issuedTokens.has(token) || csrf !== createHash('sha256').update('aim.pending.csrf.v1\0' + token).digest('hex')) {
+        return respond({ error: { code: 'CSRF_REQUIRED' } }, 403);
+      }
+    }
     switch (`${method} ${path}`) {
-      case 'POST /auth/refresh': return respond({ access_token: randomUUID() });
+      case 'POST /auth/refresh': {
+        const token = randomUUID();
+        issuedTokens.add(token);
+        return respond({ access_token: token });
+      }
       case 'GET /auth/me': return respond({ id: gatewayId, role: 'seller', first_name: 'Seller' });
       case 'GET /auth/capabilities': return respond({ buyer: active, seller: active, next_action: null });
-      case 'GET /gateways': return respond({ gateways: [{
-        gateway_id: gatewayId, name: 'Existing gateway', status: 'online',
-        last_seen_at: attempt.server_time, listing_count: 0, open_order_count: 0, can_publish: true,
-      }] });
+      case 'GET /gateways':
+        return respond({ gateways: [{
+          gateway_id: gatewayId, name: attempt.state === 'paired' ? 'Connected gateway' : 'Existing gateway', status: 'online',
+          last_seen_at: attempt.server_time, listing_count: 0, open_order_count: 0, can_publish: true,
+        }] });
       case 'GET /gateways/pairing-capabilities':
         state.reads.push(path);
         return state.capabilityFails ? respond({}, 503) : respond({
           schema_version: 1, pairing_mode: state.mode, onboarding_enabled: options.preparation ?? false,
         });
-      case 'GET /gateways/release-configuration':
-        return respond({ schema_version: 1, kit_version: '1.2.3', image, install_guide_url: guide, onboarding_enabled: true });
+      case 'GET /gateways/release-configuration': {
+        const payload: Partial<GatewayRelease> = { ...release, onboarding_enabled: options.preparation ?? false };
+        if (state.missingReleaseField) delete payload[state.missingReleaseField];
+        return respond(payload);
+      }
       case 'GET /gateways/onboarding': return respond(projection);
       case 'POST /gateways/onboarding-start':
         state.starts.push(route.request().postDataJSON());
@@ -97,7 +122,7 @@ async function fixtures(context: BrowserContext, options: { mode?: 'legacy' | 'n
         state.legacyCreates++;
         return state.retired ? respond({ error: { code: 'pairing_creation_retired' } }, 410) : respond({
           code, expires_at: new Date(Date.now() + 900_000).toISOString(), image, install_guide_url: guide,
-          compose_snippet: `services:\n  gateway:\n    image: ${image}\n    environment:\n      AIM_PAIRING_CODE: ${code}\n`,
+          compose_snippet: legacySetup,
         }, 201);
       case 'POST /gateways/pairing-attempts': {
         const input = route.request().postDataJSON();
@@ -188,6 +213,7 @@ test('pairing-secrets reveals once and keeps the code out of storage, clipboard 
   await expect(page.getByText(groupedCode, { exact: true })).toHaveCount(1);
   await expect(reveal.getByText(/Time left (?:15:00|14:5\d)/)).toBeVisible();
   await expect(reveal.getByRole('button', { name: /copy/i })).toHaveCount(0);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(375);
   expect(state.requests).toEqual([{ request_id: expect.stringMatching(/^[\da-f-]{36}$/), code, replace_attempt_id: null }]);
   const captured = await page.evaluate(() => JSON.stringify({
     local: { ...localStorage }, session: { ...sessionStorage }, cookies: document.cookie,
@@ -203,6 +229,35 @@ test('pairing-secrets reveals once and keeps the code out of storage, clipboard 
   await page.goto(dashboard);
   await expect(page.getByRole('button', { name: 'Replace pairing code' })).toBeEnabled();
   expect(state.requests).toHaveLength(1);
+});
+
+for (const field of ['manifest_url', 'signature_url', 'gateway_version', 'minimum_version', 'synthetic_protocol'] as const) {
+  test(`pairing holds Create until retry supplies ${field}`, async ({ context, page }) => {
+    const state = await fixtures(context);
+    state.missingReleaseField = field;
+    await page.goto(dashboard);
+    await expect(page.getByRole('alert').filter({ hasText: 'We could not load the current installation guide.' })).toBeVisible();
+    const create = page.getByRole('button', { name: 'Create pairing code' });
+    await expect(create).toBeDisabled();
+    expect(state.requests).toHaveLength(0);
+    state.missingReleaseField = null;
+    await page.getByRole('button', { name: 'Retry', exact: true }).click();
+    await expect(create).toBeEnabled();
+  });
+}
+
+test('a new tab recovers the attempt with preparation disabled and replaces it on request', async ({ context, page }) => {
+  const state = await fixtures(context);
+  await page.goto(dashboard);
+  await page.getByRole('button', { name: 'Create pairing code' }).click();
+  await expect(page.getByText(groupedCode, { exact: true })).toBeVisible();
+  const first = state.attempt.attempt_id;
+  const secondTab = await context.newPage();
+  await secondTab.goto(dashboard);
+  await expect(secondTab.getByRole('region', { name: 'Pairing code' })).toHaveCount(0);
+  await secondTab.getByRole('button', { name: 'Replace pairing code' }).click();
+  await expect(secondTab.getByText(groupedCode, { exact: true })).toBeVisible();
+  expect(state.requests[1].replace_attempt_id).toBe(first);
 });
 
 test('pairing-resume uses the request lookup after a lost response and requires a click to replace', async ({ context, page }) => {
@@ -243,12 +298,47 @@ test('pairing-resume disables creation until capabilities load and handles closu
   state.creationCloses = true;
   state.mode = 'closed';
   await pairing.getByRole('button', { name: 'Replace pairing code' }).click();
-  await expect(pairing.getByText('New gateway connections are paused. Try again later.')).toBeVisible();
+  await expect(pairing.getByText(paused)).toBeVisible();
   await expect(pairing.getByRole('button', { name: 'Create pairing code' })).toBeDisabled();
   await expect(page.getByText(groupedCode, { exact: true })).toHaveCount(0);
   await expect.poll(() => state.reads.filter(path => path.endsWith('pairing-capabilities'))).toHaveLength(3);
   await expect(page.getByRole('link', { name: 'Existing gateway' })).toBeVisible();
+  await expect(pairing.getByText('A pairing code is still active.', { exact: true })).toBeVisible();
+  await pairing.getByRole('button', { name: 'Cancel pairing code' }).click();
+  await expect(pairing.getByText(/You cancelled this pairing code/)).toBeVisible();
+  expect(state.attempt.state).toBe('cancelled');
 });
+
+for (const outcome of ['cancel', 'connect'] as const) {
+  test(`first load during closure recovers a saved attempt and can ${outcome}`, async ({ context, page }) => {
+    const state = await fixtures(context, { mode: 'closed' });
+    state.attempt.request_id = randomUUID();
+    await page.addInitScript(({ owner, receipt }) => {
+      localStorage.setItem('aim-gateway-pairing:' + owner, JSON.stringify(receipt));
+    }, { owner: gatewayId, receipt: { request_id: state.attempt.request_id, attempt_id: state.attempt.attempt_id } });
+    await page.goto(dashboard);
+    const pairing = page.getByRole('region', { name: 'Connect a gateway' });
+    await expect(pairing.getByText(paused)).toBeVisible();
+    await expect(pairing.getByRole('button', { name: 'Create pairing code' })).toBeDisabled();
+    await expect(pairing.getByText('A pairing code is still active.', { exact: true })).toBeVisible();
+    await expect(pairing.getByRole('region', { name: 'Pairing code' })).toHaveCount(0);
+    expect(state.reads).toContain(`/gateways/pairing-attempts/by-request/${state.attempt.request_id}`);
+    const cancel = pairing.getByRole('button', { name: 'Cancel pairing code' });
+    await expect(cancel).toBeEnabled();
+    if (outcome === 'cancel') {
+      await cancel.click();
+      await expect(pairing.getByText(/You cancelled this pairing code/)).toBeVisible();
+      expect(state.attempt.state).toBe('cancelled');
+    } else {
+      state.attempt.state = 'paired';
+      state.attempt.gateway_id = gatewayId;
+      await expect(pairing.getByText(/Your gateway connected/)).toBeVisible();
+      await expect(page.getByRole('region', { name: 'Your gateways' }).getByRole('link', { name: 'Connected gateway' })).toBeVisible();
+      await expect(pairing.getByRole('link', { name: 'Open gateway' })).toBeVisible();
+    }
+    expect(state.requests).toHaveLength(0);
+  });
+}
 
 test('pairing-resume keeps the exact legacy install text and refreshes after retirement', async ({ context, page }) => {
   const state = await fixtures(context, { mode: 'legacy' });
@@ -256,10 +346,12 @@ test('pairing-resume keeps the exact legacy install text and refreshes after ret
   await page.getByRole('button', { name: 'Create pairing code' }).click();
   const reveal = page.getByRole('region', { name: 'Pairing code' });
   await expect(reveal.locator('pre')).toBeHidden();
+  const copy = reveal.getByRole('button', { name: 'Copy', exact: true });
+  await expect(copy).toBeHidden();
   await reveal.getByText('Technical details for your IT team').click();
-  expect(await reveal.locator('pre').textContent()).toBe(
-    `services:\n  gateway:\n    image: ${image}\n    environment:\n      AIM_PAIRING_CODE: ${code}\n`,
-  );
+  expect(await reveal.locator('pre').textContent()).toBe(legacySetup);
+  await copy.click();
+  expect(await page.evaluate(() => (window as Window & { fixtureClipboard?: string }).fixtureClipboard)).toBe(legacySetup);
   state.retired = true;
   state.mode = 'new';
   await page.getByRole('button', { name: 'Create pairing code' }).click();

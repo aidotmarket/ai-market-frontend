@@ -1,9 +1,11 @@
 import { api } from './client';
 import { gatewayErrorCode } from './gatewayDelivery';
+import { sessionCsrf } from '@/lib/session-csrf';
+import { useAuthStore } from '@/store/auth';
 import type { AxiosRequestConfig, AxiosResponse } from 'axios';
 import type { DoorCheck, FilesPage, GatewayFile, GatewayMessageType, PairingCode, ReceivedPage, SellerGateway, WithRetry } from '@/types/sellerGateway';
 
-import type { GatewayOnboarding, GatewayPreparation, GatewayRelease, PairingAttempt, PairingAttemptInput, PairingCapabilities } from '@/types/sellerGateway';
+import { isGatewayRelease, type GatewayOnboarding, type GatewayPreparation, type GatewayRelease, type PairingAttempt, type PairingAttemptInput, type PairingCapabilities } from '@/types/sellerGateway';
 
 /** Backend #1166: absent until deployed; never infer a revision from PATCH. */
 export type AuthorityGateway = SellerGateway & {gateway_metadata_revision?:number};
@@ -101,23 +103,25 @@ export async function getGatewayOnboarding(signal: AbortSignal): Promise<WithRet
   return withRetry(await api.get<GatewayOnboarding>('/gateways/onboarding', { signal }));
 }
 
+function onboardingMutationOptions(signal: AbortSignal) {
+  const token = useAuthStore.getState().token;
+  if (!token) throw new Error('FIRST_PARTY_SESSION_REQUIRED');
+  return { signal, headers: { 'X-CSRF-Token': sessionCsrf(token) } };
+}
+
 export async function startGatewayOnboarding(requestId: string, signal: AbortSignal): Promise<{ started_at: string }> {
-  return (await api.post<{ started_at: string }>('/gateways/onboarding-start', { request_id: requestId }, { signal })).data;
+  return (await api.post<{ started_at: string }>('/gateways/onboarding-start', { request_id: requestId }, onboardingMutationOptions(signal))).data;
 }
 
 export async function saveGatewayPreparation(input: GatewayPreparation, signal: AbortSignal): Promise<GatewayOnboarding> {
-  return (await api.patch<GatewayOnboarding>('/gateways/onboarding', input, { signal })).data;
+  return (await api.patch<GatewayOnboarding>('/gateways/onboarding', input, onboardingMutationOptions(signal))).data;
 }
 
 export async function getGatewayRelease(signal: AbortSignal): Promise<GatewayRelease> {
   const response = await fetch(`${api.defaults.baseURL}/gateways/release-configuration`, { signal, cache: 'no-store' });
   if (!response.ok) throw new Error('Gateway release lookup failed');
-  const data = await response.json() as GatewayRelease;
-  if (data.schema_version !== 1 || !/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.+-]+)?$/.test(data.kit_version) ||
-      !/^ghcr\.io\/aidotmarket\/aim-gateway@sha256:[0-9a-f]{64}$/.test(data.image) ||
-      new URL(data.install_guide_url).protocol !== 'https:') {
-    throw new Error('Unsupported gateway release');
-  }
+  const data: unknown = await response.json();
+  if (!isGatewayRelease(data)) throw new Error('Unsupported gateway release');
   return data;
 }
 

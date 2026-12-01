@@ -25,10 +25,10 @@ export function blockerMessage(blocker: GatewayBlocker, files: GatewayFile[]): s
     gateway_revoked: 'This gateway has been revoked.',
     version_below_minimum: 'Update the gateway to the minimum version.',
     egress_open: 'Restrict outbound network access to api.ai.market, then rerun the check.',
-    egress_unknown: 'ai.market has not yet verified the network restriction. This usually clears within 15 minutes; if it does not, restart the gateway.',
-    door_url_missing: 'Add a door URL.',
-    door_check_not_passed: 'Run a door check and resolve any failure.',
-    door_check_stale: 'Run the door check again. The last pass is over 10 minutes old.',
+    egress_unknown: 'Network restriction checks are still running. If we cannot verify the restriction within 15 minutes, we will show you what to check next or how to contact support.',
+    door_url_missing: 'Add a public download address.',
+    door_check_not_passed: 'Check the public download address and fix any issues shown.',
+    door_check_stale: 'Check the public download address again. The last successful check was over 10 minutes ago.',
     identity_ack_missing: 'Read and acknowledge the identity notice.',
     data_format_mismatch: "This listing's format doesn't match all of its table files. Create a new listing from this gateway and leave the format empty.",
     file_not_described: `${name} needs a current description.`,
@@ -40,15 +40,15 @@ export function blockerMessage(blocker: GatewayBlocker, files: GatewayFile[]): s
 export function doorFailure(code: string | null): string | null {
   if (!code) return null;
   return ({
-    dns_failed: 'The door hostname could not be found in DNS.',
-    address_not_public: 'The door hostname resolves to a nonpublic address.',
-    tls_failed: 'The door TLS connection failed. Check its certificate.',
-    redirect_refused: 'The door redirected the check. Use the final door URL directly.',
-    timeout: 'The door did not respond in time.',
+    dns_failed: 'We could not find the public download address. Check the address and its DNS settings.',
+    address_not_public: 'The download address is not publicly reachable.',
+    tls_failed: 'We could not make a secure connection to the download address. Check its certificate.',
+    redirect_refused: 'The download address redirected the check. Enter the final address directly.',
+    timeout: 'The download address did not respond in time.',
     bad_signature: 'The gateway response signature did not verify.',
-    gateway_mismatch: 'The door answered for a different gateway.',
-    response_too_large: 'The door response exceeded the allowed size.',
-  } as Record<string, string>)[code] ?? 'The door check failed. Check the gateway and try again.';
+    gateway_mismatch: 'The download address answered for a different gateway.',
+    response_too_large: 'The response from the download address was too large.',
+  } as Record<string, string>)[code] ?? 'We could not verify the download address. Check the gateway and try again.';
 }
 
 export function descriptionFailure(code: string | null): string {
@@ -59,7 +59,11 @@ export function descriptionFailure(code: string | null): string {
 }
 
 export function gatewaySummary(gateway: SellerGateway): string {
-  return `${gateway.status}${gateway.status_reason ? `: ${statusReason(gateway.status_reason)}` : ''}`;
+  const label = gateway.status === 'online' ? 'Connected' :
+    gateway.status === 'revoked' ? 'Connection removed' :
+    gateway.status === 'offline' ? 'Offline' : 'Needs attention';
+  const reason = statusReason(gateway.status_reason);
+  return reason ? `${label}. ${reason}` : label;
 }
 
 export function gatewayListSummary(gateway: SellerGateway): string {

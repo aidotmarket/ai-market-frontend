@@ -42,11 +42,41 @@ it('retains only canonical receipt locators and clears the previous account on s
   const receipt = { request_id: request, attempt_id: attempt, code: 'PRIVATE' };
   writePairingReceipt(first.id, receipt);
   expect(readPairingReceipt(first.id)).toEqual({ request_id: request, attempt_id: attempt });
-  expect(Object.values(sessionStorage)).toEqual([JSON.stringify({ request_id: request, attempt_id: attempt })]);
+  expect(Object.values(localStorage)).toEqual([JSON.stringify({ request_id: request, attempt_id: attempt })]);
+  expect(Object.values(sessionStorage)).toEqual([]);
+  localStorage.setItem('aim-gateway-pairing:seller-two', JSON.stringify({ request_id: request }));
   useAuthStore.setState({ user: second, token: 'other-fixture' });
   expect(readPairingReceipt(first.id)).toBeNull();
+  expect(readPairingReceipt(second.id)).toBeNull();
+  writePairingReceipt(first.id, receipt);
+  expect(readPairingReceipt(first.id)).toBeNull();
   writePairingReceipt(second.id, { request_id: request, attempt_id: 'INVALID' });
+  expect(readPairingReceipt(second.id)).toBeNull();
+  writePairingReceipt(second.id, { request_id: request });
   expect(readPairingReceipt(second.id)).toEqual({ request_id: request });
   useAuthStore.setState({ user: null, token: null });
   expect(readPairingReceipt(second.id)).toBeNull();
+});
+
+it('moves a previous visit receipt to shared storage', () => {
+  const owner = 'seller';
+  const key = 'aim-gateway-pairing:' + owner;
+  const receipt = { request_id: '916794c2-f4b4-4bd0-94c9-e6b84dea1ded' };
+  useAuthStore.setState({ user: { id: owner } as User, token: 'fixture' });
+  sessionStorage.setItem(key, JSON.stringify(receipt));
+  expect(readPairingReceipt(owner)).toEqual(receipt);
+  expect(localStorage.getItem(key)).toBe(JSON.stringify(receipt));
+  expect(sessionStorage.getItem(key)).toBeNull();
+  useAuthStore.setState({ user: null, token: null });
+});
+
+it('keeps a replacement receipt if another tab reports the previous attempt ended', () => {
+  const owner = 'seller';
+  const oldRequest = '916794c2-f4b4-4bd0-94c9-e6b84dea1ded';
+  const replacement = { request_id: '647e1fc6-0926-4bdf-b564-b8b5a7b3b706' };
+  useAuthStore.setState({ user: { id: owner } as User, token: 'fixture' });
+  writePairingReceipt(owner, replacement);
+  writePairingReceipt(owner, null, oldRequest);
+  expect(readPairingReceipt(owner)).toEqual(replacement);
+  useAuthStore.setState({ user: null, token: null });
 });
