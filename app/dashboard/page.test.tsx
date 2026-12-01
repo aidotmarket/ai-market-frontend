@@ -94,6 +94,11 @@ const sellerStats = {
   conversion_rate: 75,
 };
 
+const syntheticPayoutCode = 'SYNTHETIC_SELLER_CONNECT_UNAVAILABLE';
+const testAccountPayoutMessage = 'Payouts unavailable for test accounts.';
+const payoutStatusError = (status: number, detail: unknown) =>
+  Object.assign(new AxiosError('Payout status failed'), { response: { status, data: { detail } } });
+
 describe('DashboardOverview seller setup 2FA state', () => {
   const realRefreshAuth = useAuthStore.getState().refreshAuth;
   const refreshAuth = vi.fn();
@@ -301,16 +306,47 @@ describe('DashboardOverview seller setup 2FA state', () => {
     expect(await screen.findByRole('heading', { name: 'Backup codes' })).toBeTruthy();
   });
 
-  it('keeps stats and listing navigation visible when payout status fails, and retries', async () => {
+  it('shows the test-account payout notice alongside listing, sales, and purchase actions', async () => {
     capabilitiesApi.getCapabilities.mockResolvedValue({
       seller: { effective_status: 'active', missing_steps: [] }, next_action: null,
     });
-    connectApi.getConnectStatus.mockRejectedValueOnce(new Error('private_stripe_error'))
+    connectApi.getConnectStatus.mockRejectedValueOnce(payoutStatusError(403, { code: syntheticPayoutCode }));
+    sellerApi.getSellerStats.mockResolvedValue({ data: sellerStats });
+    listingsApi.getMyListings.mockResolvedValue({ data: [{ status: 'published' }] });
+    ordersApi.getMyOrders.mockResolvedValue([buyerOrder]);
+    render(<DashboardOverview />);
+
+    const region = await screen.findByRole('region', { name: 'Payout account' });
+    expect(within(region).getByRole('status').textContent).toBe(testAccountPayoutMessage);
+    expect(screen.getByRole('link', { name: 'View listings' }).getAttribute('href')).toBe('/dashboard/listings');
+    expect(screen.getByText('$45.50')).toBeTruthy();
+    expect(screen.getByRole('link', { name: 'View sales by status' }).getAttribute('href')).toBe('/dashboard/sales?status=all');
+    expect(screen.getByText('Climate Dataset')).toBeTruthy();
+    expect(screen.getByRole('link', { name: 'View all orders' }).getAttribute('href')).toBe('/dashboard/orders');
+    expect(screen.queryByText(/couldn't check your payout account|finish payout setup|connect stripe/i)).toBeNull();
+    expect(screen.queryByRole('button', { name: /retry|connect stripe/i })).toBeNull();
+    expect(screen.queryByRole('link', { name: 'contact support' })).toBeNull();
+    expect(connectApi.getConnectStatus).toHaveBeenCalledOnce();
+    expect(connectApi.getConnectOnboarding).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['transport failure', new Error('private_stripe_error')],
+    ['ordinary 403 with the code as text', payoutStatusError(403, syntheticPayoutCode)],
+    ['403 with a different structured code', payoutStatusError(403, { code: 'OTHER_DENIAL' })],
+    ['503 with the test-account code', payoutStatusError(503, { code: syntheticPayoutCode })],
+  ])('keeps stats, listing navigation, and retry for %s', async (_case, failure) => {
+    capabilitiesApi.getCapabilities.mockResolvedValue({
+      seller: { effective_status: 'active', missing_steps: [] }, next_action: null,
+    });
+    connectApi.getConnectStatus.mockRejectedValueOnce(failure)
       .mockResolvedValue({ data: { details_submitted: true, payouts_enabled: false } });
     sellerApi.getSellerStats.mockResolvedValue({ data: sellerStats });
     listingsApi.getMyListings.mockResolvedValue({ data: [{ status: 'published' }] });
     render(<DashboardOverview />);
     await screen.findByText("We couldn't check your payout account just now.");
+    expect(screen.getByRole('link', { name: 'contact support' }).getAttribute('href')).toBe('/support');
+    expect(screen.queryByText(testAccountPayoutMessage)).toBeNull();
     expect(screen.getByText('$45.50')).toBeTruthy();
     expect(screen.getByRole('link', { name: 'View listings' }).getAttribute('href')).toBe('/dashboard/listings');
     expect(screen.queryByText(/private_stripe_error/)).toBeNull();
@@ -360,6 +396,56 @@ describe('DashboardOverview seller setup 2FA state', () => {
     expect(listingsApi.getMyListings).toHaveBeenCalledOnce();
     expect(ordersApi.getMyOrders).toHaveBeenCalledOnce();
     expect(connectApi.getConnectOnboarding).not.toHaveBeenCalled();
+  });
+
+  it('clears the test-account notice when a dashboard restart reads unconnected payouts', async () => {
+    capabilitiesApi.getCapabilities.mockResolvedValue({
+      seller: { effective_status: 'active', missing_steps: [] }, next_action: null,
+    });
+    connectApi.getConnectStatus
+      .mockRejectedValueOnce(payoutStatusError(403, { code: syntheticPayoutCode }))
+      .mockResolvedValueOnce({ data: { details_submitted: false, payouts_enabled: false } });
+    sellerApi.getSellerStats.mockRejectedValueOnce(new Error('sales unavailable')).mockResolvedValue({ data: sellerStats });
+    listingsApi.getMyListings.mockResolvedValue({ data: [{ status: 'published' }] });
+    render(<DashboardOverview />);
+
+    await screen.findByText(testAccountPayoutMessage);
+    const region = screen.getByRole('region', { name: 'Sales summary and listings' });
+    fireEvent.click(within(region).getByRole('button', { name: 'Retry' }));
+
+    await screen.findByText(/Finish payout setup to enable sales/);
+    expect(screen.queryByText(testAccountPayoutMessage)).toBeNull();
+    expect(screen.queryByRole('region', { name: 'Payout account' })).toBeNull();
+    expect(connectApi.getConnectStatus).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['already rendered', 'still pending'])('scopes a test-account denial to its owner when %s', async (timing) => {
+    capabilitiesApi.getCapabilities.mockResolvedValue({
+      seller: { effective_status: 'active', missing_steps: [] }, next_action: null,
+    });
+    const denial = payoutStatusError(403, { code: syntheticPayoutCode });
+    let rejectOldRead!: (reason: unknown) => void;
+    if (timing === 'still pending') {
+      connectApi.getConnectStatus.mockReturnValueOnce(new Promise((_, reject) => { rejectOldRead = reject; }));
+    } else {
+      connectApi.getConnectStatus.mockRejectedValueOnce(denial);
+    }
+    connectApi.getConnectStatus.mockResolvedValueOnce({ data: { details_submitted: false, payouts_enabled: false } });
+    sellerApi.getSellerStats.mockResolvedValue({ data: sellerStats });
+    listingsApi.getMyListings.mockResolvedValue({ data: [{ status: 'published' }] });
+    render(<DashboardOverview />);
+
+    await waitFor(() => expect(connectApi.getConnectStatus).toHaveBeenCalledOnce());
+    if (timing === 'already rendered') await screen.findByText(testAccountPayoutMessage);
+
+    act(() => useAuthStore.setState({ user: { ...baseUser, id: 'user-2', first_name: 'Current seller' } }));
+    await screen.findByRole('heading', { name: 'Welcome back, Current seller' });
+    if (timing === 'still pending') await act(async () => rejectOldRead(denial));
+
+    expect(screen.queryByText(testAccountPayoutMessage)).toBeNull();
+    expect(screen.queryByRole('region', { name: 'Payout account' })).toBeNull();
+    expect(screen.getByText(/Finish payout setup to enable sales/)).toBeTruthy();
+    expect(connectApi.getConnectStatus).toHaveBeenCalledTimes(2);
   });
 
   it('shows the entire listings recovery message with separate focusable actions', async () => {
