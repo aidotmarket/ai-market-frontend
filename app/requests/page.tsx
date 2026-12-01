@@ -165,12 +165,21 @@ export default async function BrowseRequestsPage({ searchParams }: Props) {
       {/* Empty state */}
       {data !== null && visibleRequests.length === 0 && (
         <div className="text-center py-16">
-          <p className="text-gray-500 text-lg mb-2">
+          <p className="text-gray-700 text-lg mb-2">
             {page > 1 || hasNext ? 'No requests on this page' : search ? 'No requests match your filters' : category ? 'No requests match this category' : 'No data requests yet'}
           </p>
-          <p className="text-gray-400 text-sm mb-6">
-            {hasNext ? 'Try the next page.' : page > 1 ? 'Return to the first page or try the previous page.' : search ? 'Try a different keyword or category.' : category ? 'Try another category.' : 'Be the first to tell the market what you need.'}
+          <p className="text-gray-600 text-sm mb-6">
+            {hasNext ? 'Try the next page.'
+              : page > 1 ? 'Return to the first page or try the previous page.'
+              : search ? 'Try a different keyword, clear your filters to browse all requests, or pick another category.'
+              : category ? 'Try another category, clear the filter to browse all requests, or search by keyword.'
+              : 'Be the first to tell the market what you need.'}
           </p>
+          {page === 1 && hasFilters && !hasNext && (
+            <Link href="/requests" className="text-sm font-medium text-[#3F51B5] underline">
+              Browse all requests
+            </Link>
+          )}
           {page === 1 && !hasFilters && !hasNext && (
             <div>
               <Link
