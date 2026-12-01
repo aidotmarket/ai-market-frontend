@@ -260,3 +260,17 @@ it('auto-starts GitHub exactly once after server verification and continuation s
   await waitFor(() => expect(window.location.href).toBe('https://provider.example/authorize'));
   expect(oauthAuthorize).toHaveBeenCalledExactlyOnceWith('github');
 });
+
+it('explains an empty Log in submit in the page instead of doing nothing', async () => {
+  render(<LoginForm />);
+  fireEvent.click(screen.getByRole('button', { name: 'Log in' }));
+  expect((await screen.findByRole('alert')).textContent).toBe('Enter your email address.');
+  fireEvent.change(screen.getByLabelText('Email'), { target: { value: 'buyer@example.test' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Log in' }));
+  expect((await screen.findByRole('alert')).textContent).toBe('Enter your password.');
+  fireEvent.click(screen.getByRole('button', { name: 'Use an email link' }));
+  fireEvent.change(screen.getByLabelText('Email'), { target: { value: '   ' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Send email link' }));
+  expect((await screen.findByRole('alert')).textContent).toBe('Enter your email address.');
+  expect(requestMagicLink).not.toHaveBeenCalled();
+});

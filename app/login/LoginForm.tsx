@@ -97,6 +97,15 @@ export default function LoginForm() {
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
+    // Show the reason in the page: native validation bubbles are easy to miss.
+    if (!email.trim()) {
+      setError('Enter your email address.');
+      return;
+    }
+    if (loginMode === 'password' && !password) {
+      setError('Enter your password.');
+      return;
+    }
     setLoading(true);
 
     try {
@@ -191,9 +200,9 @@ export default function LoginForm() {
 
         {awaitingProviderHydration ? <p role="status">Preparing sign-in…</p> : <OAuthButtons mode="login" redirect={searchParams.get('redirect')} />}
 
-        <form onSubmit={handleSubmit} className="space-y-4">
+        <form onSubmit={handleSubmit} noValidate className="space-y-4">
           {error && (
-            <div className="rounded-lg bg-red-50 border border-red-200 px-4 py-3 text-sm text-red-700">
+            <div role="alert" className="rounded-lg bg-red-50 border border-red-200 px-4 py-3 text-sm text-red-700">
               {error}
             </div>
           )}
