@@ -48,6 +48,10 @@ for (const visit of visits) {
 
   test(`expired session keeps a single sign-in entry for ${target}`, async ({ page, baseURL }) => {
     let remainingRestores = referrer === '/' ? 2 : 1;
+    // Only the first unread-count request waits for the signed-in form. Later
+    // ones (after the session expires) must not wait on a form that never
+    // returns, or they outlive the test (main abc1fd03, run 46656317287).
+    let holdUnreadCount = referrer === '/requests';
     const headers = {
       'access-control-allow-origin': new URL(baseURL!).origin,
       'access-control-allow-credentials': 'true',
@@ -63,10 +67,14 @@ for (const visit of visits) {
       if (pathname === '/api/v1/auth/capabilities') {
         return route.fulfill({ headers, status: 401, json: {} });
       }
-      if (pathname === '/api/v1/notifications/unread-count' && referrer === '/requests') {
-        // Let the pending request fail after the signed-in form commits.
-        await page.getByRole('button', { name: 'Save draft' }).waitFor();
-        return route.fulfill({ headers, status: 401, json: {} });
+      if (pathname === '/api/v1/notifications/unread-count' && holdUnreadCount) {
+        holdUnreadCount = false;
+        // Let the pending request fail after the signed-in form commits. A
+        // teardown while waiting is not a test failure.
+        const committed = await page.getByRole('button', { name: 'Save draft' }).waitFor()
+          .then(() => true, () => false);
+        if (!committed) return;
+        return route.fulfill({ headers, status: 401, json: {} }).catch(() => undefined);
       }
       return route.fulfill({ headers, json: { items: [], total: 0, unread_count: 0, enabled: false } });
     });
@@ -81,6 +89,7 @@ for (const visit of visits) {
     expect(await page.evaluate(() => window.history.length)).toBe(entries + 1);
     await page.goBack({ waitUntil: 'commit' });
     await expect(page).toHaveURL(referrer);
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
   });
 
   test(`password sign-in returns to ${target} and Back returns to the referrer`, async ({ page, baseURL }) => {
