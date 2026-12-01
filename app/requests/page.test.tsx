@@ -3,6 +3,7 @@ import React from 'react';
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { formatDate } from '@/lib/format';
+import { FALLBACK_MARKETPLACE_CATEGORIES, parseRequestCategories } from '@/lib/marketplaceCategories';
 import { plainTextExcerpt } from '@/lib/plainTextExcerpt';
 import BrowseRequestsPage from './page';
 
@@ -28,6 +29,16 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe('public request browsing', () => {
+  it('uses the same category values that the request forms submit for the example names', async () => {
+    fetchDataRequests.mockResolvedValue({ items: [], total: 0 });
+    await renderPage();
+    const category = screen.getByRole<HTMLSelectElement>('combobox', { name: 'Category' });
+    const optionValues = Array.from(category.options, ({ value }) => value).filter(Boolean);
+    const exampleNames = FALLBACK_MARKETPLACE_CATEGORIES.map(({ name }) => name).join(', ');
+
+    expect(parseRequestCategories(exampleNames)).toEqual(optionValues);
+  });
+
   it('keeps keyword and category in the public read, card, pagination and clear links', async () => {
     fetchDataRequests.mockResolvedValue({ items: [request('retail')], total: 80 });
     await renderPage({ page: '3', category: 'retail', search: 'sales & inventory' });

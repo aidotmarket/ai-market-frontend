@@ -7,13 +7,10 @@ import { useAuthStore } from '@/store/auth';
 import { useToast } from '@/components/Toast';
 import { createDataRequest } from '@/api/data-requests';
 import { buyerRequestAnonymizationEnabled, ownerRequestHref } from '@/lib/buyer-request-publication';
+import { parseRequestCategories, REQUEST_CATEGORY_HINT } from '@/lib/marketplaceCategories';
 import { AxiosError } from 'axios';
 import type { DataRequestUrgency } from '@/types';
 
-const CATEGORIES = [
-  'healthcare', 'finance', 'technology', 'retail',
-  'real-estate', 'marketing', 'government', 'other',
-];
 const SIGN_IN_HREF = '/login?redirect=%2Frequests%2Fnew';
 
 function SignInInvitation() {
@@ -115,10 +112,7 @@ function RequestForm({ accountId, retireVisit }: {
 
     setSubmitting(true);
     try {
-      const parsedCategories = categories
-        .split(',')
-        .map((c) => c.trim())
-        .filter(Boolean);
+      const parsedCategories = parseRequestCategories(categories);
 
       const result = await createDataRequest({
         description: description.trim(),
@@ -199,11 +193,11 @@ function RequestForm({ accountId, retireVisit }: {
             type="text"
             value={categories}
             onChange={(e) => setCategories(e.target.value)}
-            placeholder="e.g., retail, marketing (comma-separated)"
+            aria-describedby="categories-hint"
             className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#3F51B5]"
           />
-          <p className="mt-1 text-xs text-gray-400">
-            Suggested: {CATEGORIES.join(', ')}
+          <p id="categories-hint" className="mt-1 text-xs text-gray-600">
+            {REQUEST_CATEGORY_HINT}
           </p>
         </div>
 

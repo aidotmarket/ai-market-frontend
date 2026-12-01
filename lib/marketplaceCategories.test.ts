@@ -1,9 +1,21 @@
-import { formatMarketplaceCategoryName } from './marketplaceCategories';
 import { describe, expect, it } from 'vitest';
 import {
   FALLBACK_MARKETPLACE_CATEGORIES,
+  formatMarketplaceCategoryName,
   getMarketplaceCategories,
+  parseRequestCategories,
 } from './marketplaceCategories';
+
+describe('parseRequestCategories', () => {
+  it('normalizes known names and values while preserving free-form spelling and first-seen order', () => {
+    expect(parseRequestCategories(' Maritime  telemetry , Real  Estate, , RETAIL, REAL-ESTATE, Maritime  telemetry, maritime  telemetry, '))
+      .toEqual(['Maritime  telemetry', 'real-estate', 'retail', 'maritime  telemetry']);
+  });
+
+  it('returns an empty list when there are no categories', () => {
+    expect(parseRequestCategories(' , , ')).toEqual([]);
+  });
+});
 
 describe('getMarketplaceCategories', () => {
   it('keeps only categories with public inventory and preserves their counts', () => {
