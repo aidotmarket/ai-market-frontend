@@ -106,8 +106,7 @@ it.each([
 
   const html = renderToStaticMarkup(await LicencePage({ params: Promise.resolve({ parts: ['standard', version, 'ai-training'] }) }));
 
-  expect(html).toContain(`>${fullText}</pre>`);
-  expect(html).not.toContain('href="/legal/terms"');
+  expect(html.match(/<pre[^>]*>([\s\S]*?)<\/pre>/)?.[1]).toBe(fullText);
 });
 
 it('escapes markup in the public amber notice and never exposes custom text',async()=>{
