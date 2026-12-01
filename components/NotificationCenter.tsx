@@ -12,6 +12,15 @@ import {
 import { useAllAI } from '@/components/allai/AllAIContext';
 
 const SUPPORT_TYPES = new Set(['support_ticket_status_changed', 'support_ticket_message']);
+const NOTIFICATION_PAGE_SIZE = 20;
+
+function extractListingTitle(notification: Pick<NotificationItem, 'type' | 'metadata'>): string | null {
+  if (notification.type !== 'inquiry_replied') return null;
+  const raw = notification.metadata?.listing_title;
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
 
 function formatNotificationType(type: NotificationItem['type']): string {
   switch (type) {
@@ -79,6 +88,7 @@ export function NotificationList({
     <ul className="max-h-96 overflow-y-auto divide-y divide-gray-100">
       {notifications.map((notification) => {
         const unread = !notification.read_at;
+        const listingTitle = extractListingTitle(notification);
         return (
           <li key={notification.id}>
             <button
@@ -88,14 +98,18 @@ export function NotificationList({
             >
               <div className="flex items-start gap-3">
                 <span
-                  className={`mt-1.5 h-2 w-2 rounded-full ${unread ? 'bg-blue-600' : 'bg-gray-300'}`}
-                  aria-label={unread ? 'Unread notification' : 'Read notification'}
+                  className={`mt-1.5 h-2 w-2 shrink-0 rounded-full ${unread ? 'bg-blue-600' : 'bg-gray-300'}`}
+                  aria-hidden="true"
                 />
+                <span className="sr-only">{unread ? 'Unread notification' : 'Read notification'}</span>
                 <span className="min-w-0 flex-1">
                   <span className="flex items-center justify-between gap-3">
                     <span className="text-sm font-semibold text-gray-900">{notification.title}</span>
                     <span className="shrink-0 text-xs text-gray-500">{formatNotificationTime(notification.created_at)}</span>
                   </span>
+                  {listingTitle && (
+                    <span className="mt-0.5 block truncate text-xs font-medium text-gray-700">{listingTitle}</span>
+                  )}
                   {notification.body && (
                     <span className="mt-1 block text-sm leading-snug text-gray-600">{notification.body}</span>
                   )}
@@ -115,8 +129,12 @@ export default function NotificationCenter({ enabled }: { enabled: boolean }) {
   const allAI = useAllAI();
   const [isOpen, setIsOpen] = useState(false);
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
+  const [totalCount, setTotalCount] = useState<number | null>(null);
+  const [nextOffset, setNextOffset] = useState(0);
   const [unreadCount, setUnreadCount] = useState<number | null>(null);
   const [isLoading, setIsLoading] = useState(false);
+  const [isLoadingMore, setIsLoadingMore] = useState(false);
+  const [loadMoreFailed, setLoadMoreFailed] = useState(false);
   const [hasSnapshot, setHasSnapshot] = useState(false);
   const [isUnavailable, setIsUnavailable] = useState(false);
   // Only the latest read may replace the snapshot; writes and lifecycle cleanup invalidate it.
@@ -126,14 +144,17 @@ export default function NotificationCenter({ enabled }: { enabled: boolean }) {
   const containerRef = useRef<HTMLDivElement>(null);
 
   const visibleUnreadCount = Math.min(unreadCount ?? 0, 99);
+  const hasMore = totalCount !== null && nextOffset < totalCount;
 
   const refresh = useCallback(async () => {
     if (!enabled) return;
     const version = ++readVersion.current;
     setIsLoading(true);
+    setIsLoadingMore(false);
+    setLoadMoreFailed(false);
     try {
       const [list, count] = await Promise.all([
-        getNotifications({ limit: 20 }),
+        getNotifications({ limit: NOTIFICATION_PAGE_SIZE }),
         getUnreadNotificationCount(),
       ]);
       if (version !== readVersion.current) return;
@@ -142,6 +163,9 @@ export default function NotificationCenter({ enabled }: { enabled: boolean }) {
       setHasSnapshot(true);
       setIsUnavailable(false);
       setNotifications(nextItems);
+      setTotalCount(typeof list.total === 'number' ? list.total : null);
+      setNextOffset(nextItems.length);
+      setLoadMoreFailed(false);
       setUnreadCount(nextCount);
     } catch {
       if (version !== readVersion.current) return;
@@ -177,6 +201,7 @@ export default function NotificationCenter({ enabled }: { enabled: boolean }) {
     pendingWrites.current += 1;
     readVersion.current += 1;
     setIsLoading(false);
+    setIsLoadingMore(false);
     try {
       await save();
     } catch {
@@ -209,6 +234,42 @@ export default function NotificationCenter({ enabled }: { enabled: boolean }) {
       await allAI.sendMessage(action.prompt);
     } else if (action.kind === 'route') {
       router.push(action.href);
+    }
+  };
+
+  const loadMore = async () => {
+    if (!enabled || isLoading || isLoadingMore || isUnavailable || !hasMore) return;
+    const version = readVersion.current;
+    const offset = nextOffset;
+    setIsLoadingMore(true);
+    setLoadMoreFailed(false);
+    try {
+      const page = await getNotifications({ limit: NOTIFICATION_PAGE_SIZE, offset });
+      if (version !== readVersion.current) return;
+      if (!Array.isArray(page?.items)) {
+        setLoadMoreFailed(true);
+        return;
+      }
+      const incoming = page.items;
+      setNotifications((prev) => {
+        const seen = new Set(prev.map((item) => item.id));
+        const appended = incoming.filter((item) => !seen.has(item.id));
+        return appended.length > 0 ? [...prev, ...appended] : prev;
+      });
+      const fetchedOffset = offset + incoming.length;
+      setNextOffset(fetchedOffset);
+      setTotalCount(
+        incoming.length === 0
+          ? fetchedOffset
+          : typeof page.total === 'number'
+            ? page.total
+            : null
+      );
+    } catch {
+      if (version !== readVersion.current) return;
+      setLoadMoreFailed(true);
+    } finally {
+      if (version === readVersion.current) setIsLoadingMore(false);
     }
   };
 
@@ -271,7 +332,33 @@ export default function NotificationCenter({ enabled }: { enabled: boolean }) {
             </div>
           )}
           {(notifications.length > 0 || (hasSnapshot && !isLoading && !isUnavailable)) && (
-            <NotificationList notifications={notifications} onNotificationClick={handleNotificationClick} />
+            <>
+              <NotificationList notifications={notifications} onNotificationClick={handleNotificationClick} />
+              {!isUnavailable && (hasMore || loadMoreFailed) && (
+                <div className="border-t border-gray-100 px-4 py-2.5">
+                  {loadMoreFailed && (
+                    <p role="alert" className="mb-1.5 text-xs text-red-600">
+                      Could not load more notifications.
+                    </p>
+                  )}
+                  <div className="flex items-center justify-between gap-2">
+                    {totalCount !== null && (
+                      <span className="text-xs text-gray-500">
+                        Showing {notifications.length} of {totalCount}
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => void loadMore()}
+                      disabled={isLoading || isLoadingMore}
+                      className="ml-auto text-xs font-medium text-blue-600 hover:text-blue-700 disabled:text-gray-300"
+                    >
+                      {isLoadingMore ? 'Loading more...' : 'Load more'}
+                    </button>
+                  </div>
+                </div>
+              )}
+            </>
           )}
         </div>
       )}

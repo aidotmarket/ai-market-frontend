@@ -44,7 +44,7 @@ describe('notification save and refresh ordering, offline source audit', () => {
     expect(bell().getAttribute('aria-label')).toBe('Notifications, 1 unread');
     await act(async () => finishWrite());
     await waitFor(() => expect(bell().getAttribute('aria-label')).toBe('Notifications'));
-    expect(screen.getByLabelText('Read notification')).toBeTruthy();
+    expect(screen.getByText('Read notification')).toBeTruthy();
   });
 
   it('control: a later explicit reopen can observe the same successfully saved record', async () => {
@@ -55,7 +55,7 @@ describe('notification save and refresh ordering, offline source audit', () => {
     fireEvent.click(bell());
     await openBell();
     expect(bell().getAttribute('aria-label')).toBe('Notifications');
-    expect(screen.getByLabelText('Read notification')).toBeTruthy();
+    expect(screen.getByText('Read notification')).toBeTruthy();
     expect(mocks.patch).toHaveBeenCalledExactlyOnceWith('/notifications/read-all');
   });
 });

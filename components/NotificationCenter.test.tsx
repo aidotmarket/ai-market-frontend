@@ -82,14 +82,14 @@ describe('NotificationList', () => {
     expect(action).toEqual({ kind: 'route', href: '/dashboard/orders/o-1' });
   });
 
-  it('shows a readable caption for an inquiry reply', () => {
+  it('shows a readable caption and listing title for an inquiry reply', () => {
     const notification: NotificationItem = {
       ...baseNotification,
       type: 'inquiry_replied',
-      title: 'A seller replied to your inquiry',
-      body: null,
-      metadata: {},
-      link_url: null,
+      title: 'Seller replied to your inquiry',
+      body: 'Open the conversation to read the reply.',
+      metadata: { listing_title: '  Global Weather Daily 2025  ' },
+      link_url: '/dashboard/inquiries/inq-1',
     };
 
     const html = renderToStaticMarkup(
@@ -97,7 +97,44 @@ describe('NotificationList', () => {
     );
 
     expect(html).toContain('>Inquiry reply</span>');
+    expect(html).toContain('>Global Weather Daily 2025</span>');
     expect(html).not.toContain('inquiry_replied');
+  });
+
+  it('omits blank listing_title on inquiry_replied and renders sr-only status instead of span aria-label', () => {
+    const notifications: NotificationItem[] = [
+      {
+        ...baseNotification,
+        id: 'inq-blank',
+        type: 'inquiry_replied',
+        title: 'Seller replied to your inquiry',
+        body: null,
+        metadata: { listing_title: '   ' },
+        link_url: null,
+        read_at: null,
+      },
+      {
+        ...baseNotification,
+        id: 'other-type',
+        type: 'order_fulfilled',
+        title: 'Order ready',
+        body: null,
+        metadata: { listing_title: 'Should not render for order_fulfilled' },
+        link_url: null,
+        read_at: '2026-06-12T10:20:00Z',
+      },
+    ];
+
+    const { container } = render(
+      <NotificationList notifications={notifications} onNotificationClick={vi.fn()} />
+    );
+
+    expect(container.querySelector('[aria-label="Unread notification"]')).toBeNull();
+    expect(container.querySelector('[aria-label="Read notification"]')).toBeNull();
+    expect(container.querySelectorAll('span[aria-hidden="true"]')).toHaveLength(2);
+    expect(screen.getByText('Unread notification').className).toContain('sr-only');
+    expect(screen.getByText('Read notification').className).toContain('sr-only');
+    expect(screen.queryByText('Should not render for order_fulfilled')).toBeNull();
   });
 
   it('labels a terminated licence and keeps its record link routable', () => {
