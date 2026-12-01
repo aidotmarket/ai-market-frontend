@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useId, useState } from 'react';
 import Link from 'next/link';
 import { getOrder } from '@/api/orders';
 import { customerLoadError } from '@/lib/customerMessages';
@@ -9,14 +9,23 @@ import type { BuyerOrderDetail, SellerOrder } from '@/types';
 
 export default function SalesOrderDetails({ order }: { order: SellerOrder }) {
   const [expanded, setExpanded] = useState(false);
+  const panelId = useId();
   const pendingDelivery = order.status === 'pending_delivery';
   if (pendingDelivery && !order.needs_action) return null;
 
   return (
-    <details className="font-sans text-sm" onToggle={(event) => setExpanded(event.currentTarget.open)}>
-      <summary className="cursor-pointer font-medium text-[#3F51B5]">Order details</summary>
+    <div className="font-sans text-sm">
+      <button
+        type="button"
+        aria-controls={panelId}
+        aria-expanded={expanded}
+        onClick={() => setExpanded((open) => !open)}
+        className="inline-flex cursor-pointer items-center font-medium text-[#3F51B5] underline hover:text-[#303F9F] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3F51B5]"
+      >
+        Order details
+      </button>
       {expanded && (
-        <div className="mt-2 min-w-48 space-y-2 text-gray-700">
+        <div id={panelId} className="mt-2 min-w-48 space-y-2 text-gray-700">
           {pendingDelivery ? (
             <p>Ask <Link href="/docs/claude" className="font-medium text-[#3F51B5] underline">Claude</Link> to mark this order as delivered.</p>
           ) : (
@@ -24,7 +33,7 @@ export default function SalesOrderDetails({ order }: { order: SellerOrder }) {
           )}
         </div>
       )}
-    </details>
+    </div>
   );
 }
 
