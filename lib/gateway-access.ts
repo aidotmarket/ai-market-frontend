@@ -38,29 +38,36 @@ export async function loadGatewayAccess(): Promise<GatewayAccess> {
   }
 }
 
-export type PairingReceipt = { request_id: string; attempt_id?: string; pending_until?: number };
+export type PairingReceipt = {
+  request_id: string;
+  attempt_id?: string;
+  pending_until?: number;
+  cancelling?: string;
+  reveal_suppressed?: true;
+};
 
 const receiptPrefix = 'aim-gateway-pairing:';
-const receiptQueues = new Map<string, Promise<void>>();
+const receiptLockPrefix = 'aim-gateway-pairing-receipt:';
 
-function withReceiptLock<T>(owner: string, operation: () => T): Promise<T> {
-  const locks = globalThis.navigator?.locks;
-  if (typeof locks?.request === 'function') {
-    return locks.request('aim-gateway-pairing-receipt:' + owner, operation);
+async function withReceiptLock<T>(owner: string, operation: (locked: boolean) => T): Promise<T> {
+  let entered = false;
+  try {
+    const locks = globalThis.navigator?.locks;
+    if (typeof locks?.request === 'function') {
+      return await locks.request(receiptLockPrefix + owner, () => {
+        entered = true;
+        return operation(true);
+      });
+    }
+  } catch (error) {
+    if (entered) throw error;
   }
-
-  const result = (receiptQueues.get(owner) ?? Promise.resolve()).then(operation);
-  const tail = result.then(() => {}, () => {});
-  receiptQueues.set(owner, tail);
-  void tail.then(() => {
-    if (receiptQueues.get(owner) === tail) receiptQueues.delete(owner);
-  });
-  return result;
+  return operation(false);
 }
 
 function canonicalReceipt(value: unknown): PairingReceipt | null {
   if (!value || typeof value !== 'object') return null;
-  const { request_id, attempt_id, pending_until } = value as Record<string, unknown>;
+  const { request_id, attempt_id, pending_until, cancelling, reveal_suppressed } = value as Record<string, unknown>;
   if (!isGatewayUuid(request_id)) return null;
   const receipt: PairingReceipt = { request_id };
   if (attempt_id !== undefined) {
@@ -70,46 +77,78 @@ function canonicalReceipt(value: unknown): PairingReceipt | null {
   if (typeof pending_until === 'number' && Number.isSafeInteger(pending_until) && pending_until > 0) {
     receipt.pending_until = pending_until;
   }
+  if (isGatewayUuid(cancelling)) receipt.cancelling = cancelling;
+  if (reveal_suppressed === true || receipt.cancelling) receipt.reveal_suppressed = true;
   return receipt;
 }
 
-function savePairingReceipt(owner: string, receipt: PairingReceipt | null): void {
-  if (authSessionIdentity(useAuthStore.getState()) !== owner) return;
+function savePairingReceipt(owner: string, receipt: PairingReceipt | null): boolean {
+  if (authSessionIdentity(useAuthStore.getState()) !== owner) return false;
   const key = receiptPrefix + owner;
   const value = canonicalReceipt(receipt);
+  if (receipt && !value) return false;
+  const serialized = value ? JSON.stringify(value) : null;
   try {
-    if (value) localStorage.setItem(key, JSON.stringify(value));
-    else localStorage.removeItem(key);
-  } catch { /* Pairing can continue in this visit. */ }
-  try { sessionStorage.removeItem(key); } catch { /* An older receipt may be inaccessible. */ }
+    if (serialized !== null) localStorage.setItem(key, serialized);
+    else {
+      sessionStorage.removeItem(key);
+      if (sessionStorage.getItem(key) !== null) return false;
+      localStorage.removeItem(key);
+    }
+    if (localStorage.getItem(key) !== serialized) return false;
+  } catch { return false; }
+  if (serialized !== null) {
+    try { sessionStorage.removeItem(key); } catch { /* An older receipt may be inaccessible. */ }
+  }
+  return true;
 }
 
-// Keep storage reads and any dependent writes together. Network requests run outside the lock.
+// Keep storage reads and any dependent writes together. Network requests run outside this lock.
+// An unreadable receipt is undefined. A missing receipt is null.
 export function withPairingReceipt<T>(owner: string,
-  operation: (current: PairingReceipt | null, save: (receipt: PairingReceipt | null) => void) => T,
+  operation: (current: PairingReceipt | null | undefined, save: (receipt: PairingReceipt | null) => boolean) => T,
 ): Promise<T> {
-  return withReceiptLock(owner, () => {
-    const save = (receipt: PairingReceipt | null) => savePairingReceipt(owner, receipt);
-    let current = null;
+  return withReceiptLock(owner, locked => {
+    let current: PairingReceipt | null = null;
+    const save = (receipt: PairingReceipt | null) => locked && savePairingReceipt(owner,
+      receipt && current?.reveal_suppressed && receipt.request_id === current.request_id
+        ? { ...receipt, reveal_suppressed: true }
+        : receipt);
     if (authSessionIdentity(useAuthStore.getState()) === owner) {
       const key = receiptPrefix + owner;
+      let saved: string | null;
       try {
-        const saved = localStorage.getItem(key);
+        saved = localStorage.getItem(key);
+      } catch {
+        return operation(undefined, () => false);
+      }
+      try {
         current = canonicalReceipt(JSON.parse(saved ?? sessionStorage.getItem(key) ?? 'null'));
-        if (saved === null && current) save(current);
-      } catch { /* Storage can be blocked or malformed. */ }
+      } catch { /* Ignore malformed or inaccessible legacy receipts. */ }
+      if (saved === null && current) save(current);
     }
     return operation(current, save);
   });
 }
 
-export function readPairingReceipt(owner: string): Promise<PairingReceipt | null> {
+export function readPairingReceipt(owner: string): Promise<PairingReceipt | null | undefined> {
   return withPairingReceipt(owner, current => current);
 }
 
-export function writePairingReceipt(owner: string, receipt: PairingReceipt | null, expectedRequestId: string): Promise<void> {
-  return withPairingReceipt(owner, (current, save) => {
-    if (current?.request_id === expectedRequestId) save(receipt);
+export function writePairingReceipt(owner: string, receipt: PairingReceipt | null, expectedRequestId: string,
+  expectedCancellation?: string,
+): Promise<boolean> {
+  return withPairingReceipt(owner, (current, save) => current?.request_id === expectedRequestId &&
+    current.cancelling === expectedCancellation && save(receipt));
+}
+
+export async function withPairingRequestLock(owner: string, requestId: string, action: 'create' | 'cancel',
+  operation: () => void | Promise<void>,
+): Promise<boolean> {
+  return navigator.locks.request(`${receiptLockPrefix}${owner}:${action}:${requestId}`, { ifAvailable: true }, async lock => {
+    if (!lock) return false;
+    await operation();
+    return true;
   });
 }
 

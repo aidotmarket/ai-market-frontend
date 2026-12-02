@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { expect, test, type BrowserContext } from '@playwright/test';
+import { expect, test, type BrowserContext, type Page } from '@playwright/test';
 import type { GatewayRelease } from '../types/sellerGateway';
 
 const dashboard = '/dashboard/gateways';
@@ -42,9 +42,13 @@ async function fixtures(context: BrowserContext, options: { mode?: 'legacy' | 'n
     loseCreateResponse: false,
     rateLimit: false,
     beforeCreate: undefined as (() => Promise<void>) | undefined,
+    afterCreate: undefined as (() => Promise<void>) | undefined,
+    cancelFails: false,
+    afterCancel: undefined as (() => Promise<void>) | undefined,
     staleAttemptRead: undefined as (() => Promise<void>) | undefined,
     requests: [] as { request_id: string; code: string; replace_attempt_id: string | null }[],
     legacyCreates: 0,
+    gatewayListReads: 0,
     starts: [] as unknown[],
     saves: [] as unknown[],
     reads: [] as string[],
@@ -98,6 +102,7 @@ async function fixtures(context: BrowserContext, options: { mode?: 'legacy' | 'n
       case 'GET /auth/me': return respond({ id: gatewayId, role: 'seller', first_name: 'Seller' });
       case 'GET /auth/capabilities': return respond({ buyer: active, seller: active, next_action: null });
       case 'GET /gateways':
+        state.gatewayListReads++;
         return respond({ gateways: [{
           gateway_id: gatewayId, name: attempt.state === 'paired' ? 'Connected gateway' : 'Existing gateway', status: 'online',
           last_seen_at: attempt.server_time, listing_count: 0, open_order_count: 0, can_publish: true,
@@ -141,7 +146,9 @@ async function fixtures(context: BrowserContext, options: { mode?: 'legacy' | 'n
         attempt.request_id = input.request_id;
         attempt.state = 'waiting';
         if (state.loseCreateResponse) return route.abort();
-        return respond(attempt, 201);
+        const created = { ...attempt };
+        await state.afterCreate?.();
+        return respond(created, 201);
       }
     }
     if (path.startsWith('/gateways/pairing-attempts/by-request/')) {
@@ -156,7 +163,11 @@ async function fixtures(context: BrowserContext, options: { mode?: 'legacy' | 'n
         await finishRead();
         return respond({}, 404);
       }
-      if (method === 'DELETE') attempt.state = 'cancelled';
+      if (method === 'DELETE') {
+        if (state.cancelFails) return respond({}, 500);
+        attempt.state = 'cancelled';
+        await state.afterCancel?.();
+      }
       return respond(attempt, 200, { 'Retry-After': '2' });
     }
     return respond({}, 404);
@@ -311,6 +322,14 @@ test('a tab opened before creation resumes the shared attempt without spending a
 
 const receiptKey = 'aim-gateway-pairing:' + gatewayId;
 
+function watchForObsoleteCode(page: Page) {
+  return page.addInitScript(code => {
+    new MutationObserver(() => {
+      if (document.body?.textContent?.includes(code)) window.name = 'obsolete code revealed';
+    }).observe(document, { childList: true, subtree: true, characterData: true });
+  }, groupedCode);
+}
+
 function deferred() {
   let resolve!: () => void;
   const promise = new Promise<void>(done => { resolve = done; });
@@ -371,6 +390,441 @@ test('overlapping Creates share one POST even when recovery gets a 404 before it
     request_id: state.attempt.request_id, attempt_id: state.attempt.attempt_id,
   });
   expect(state.requests).toHaveLength(1);
+});
+
+test('a slow Create keeps its claim beyond the original expiry through another tab’s 404', async ({ context, page }) => {
+  const state = await fixtures(context);
+  const post = deferred();
+  state.beforeCreate = () => post.promise;
+  const otherTab = await context.newPage();
+  await Promise.all([page.clock.install(), otherTab.clock.install()]);
+  await Promise.all([page.goto(dashboard), otherTab.goto(dashboard)]);
+  const saved = () => page.evaluate(key => JSON.parse(localStorage.getItem(key) ?? 'null'), receiptKey);
+  try {
+    await page.getByRole('button', { name: 'Create pairing code' }).click();
+    await expect.poll(() => state.requests.length).toBe(1);
+    const originalExpiry = (await saved()).pending_until;
+    await page.clock.runFor(31_000);
+    await expect.poll(async () => (await saved()).pending_until).toBeGreaterThan(originalExpiry + 1000);
+    await otherTab.clock.setSystemTime(new Date(originalExpiry + 1000));
+
+    const notFound = otherTab.waitForResponse(response =>
+      response.url().endsWith('/by-request/' + state.requests[0].request_id) && response.status() === 404);
+    await otherTab.getByRole('button', { name: 'Create pairing code' }).click();
+    await notFound;
+    await expect(otherTab.getByText('Checking your previous pairing request…')).toBeVisible();
+    await expect(otherTab.getByRole('button', { name: 'Create pairing code' })).toBeDisabled();
+  } finally {
+    post.resolve();
+  }
+
+  await expect(page.getByText(groupedCode, { exact: true })).toBeVisible();
+  await expect(otherTab.getByRole('button', { name: 'Replace pairing code' })).toBeEnabled();
+  const freshTab = await context.newPage();
+  await freshTab.goto(dashboard);
+  await expect(freshTab.getByRole('button', { name: 'Replace pairing code' })).toBeEnabled();
+  expect(await saved()).toEqual({ request_id: state.attempt.request_id, attempt_id: state.attempt.attempt_id });
+  expect(state.requests).toHaveLength(1);
+});
+
+test('a Create keeps its expired claim without a heartbeat until the POST finishes', async ({ context, page }) => {
+  const state = await fixtures(context);
+  const post = deferred();
+  state.beforeCreate = () => post.promise;
+  const observer = await context.newPage();
+  await Promise.all([page.goto(dashboard), observer.goto(dashboard)]);
+  const saved = () => observer.evaluate(key => JSON.parse(localStorage.getItem(key) ?? 'null'), receiptKey);
+  try {
+    await page.getByRole('button', { name: 'Create pairing code' }).click();
+    await expect.poll(() => state.requests.length).toBe(1);
+    const receipt = await saved();
+    await observer.evaluate(expiredAt => {
+      Date.now = () => expiredAt;
+    }, receipt.pending_until + 1000);
+
+    await observer.getByRole('button', { name: 'Create pairing code' }).click();
+    const lookup = '/gateways/pairing-attempts/by-request/' + receipt.request_id;
+    await expect.poll(() => state.reads.filter(path => path === lookup).length).toBeGreaterThanOrEqual(2);
+    await expect(observer.getByText('Checking your previous pairing request…')).toBeVisible();
+    await expect(observer.getByRole('button', { name: 'Create pairing code' })).toBeDisabled();
+    expect(await saved()).toEqual(receipt);
+    expect(state.requests).toHaveLength(1);
+  } finally {
+    post.resolve();
+  }
+  await expect(page.getByText(groupedCode, { exact: true })).toBeVisible();
+  await expect(observer.getByRole('button', { name: 'Replace pairing code' })).toBeEnabled();
+  await expect(observer.getByRole('region', { name: 'Pairing code' })).toHaveCount(0);
+  expect(state.requests).toHaveLength(1);
+});
+
+test('tabs stop checking an abandoned claim after another tab clears it', async ({ context, page }) => {
+  const state = await fixtures(context);
+  const receipt = { request_id: randomUUID(), pending_until: Date.now() + 30_000 };
+  await page.addInitScript(({ key, receipt }) => localStorage.setItem(key, JSON.stringify(receipt)),
+    { key: receiptKey, receipt });
+  await page.goto(dashboard);
+  await expect.poll(() => state.reads).toContain('/gateways/pairing-attempts/by-request/' + receipt.request_id);
+  await expect(page.getByText('Checking your previous pairing request…')).toBeVisible();
+
+  const otherTab = await context.newPage();
+  await otherTab.clock.setSystemTime(new Date(receipt.pending_until + 1000));
+  await otherTab.goto(dashboard);
+  for (const tab of [otherTab, page]) {
+    const pairing = tab.getByRole('region', { name: 'Connect a gateway' });
+    await expect(pairing.getByRole('alert')).toContainText('We could not find a saved pairing request.');
+    await expect(pairing.getByRole('button', { name: 'Retry', exact: true })).toBeEnabled();
+  }
+  expect(await otherTab.evaluate(key => localStorage.getItem(key), receiptKey)).toBeNull();
+  expect(state.requests).toHaveLength(0);
+});
+
+for (const lockFailure of ['unavailable', 'rejected'] as const) {
+  test(`two tabs cannot Create when the cross-tab lock is ${lockFailure}`, async ({ context, page }) => {
+    const state = await fixtures(context);
+    await context.addInitScript(failure => {
+      Object.defineProperty(navigator, 'locks', {
+        value: failure === 'unavailable' ? undefined : {
+          request: () => Promise.reject(new DOMException('Lock unavailable', 'SecurityError')),
+        },
+      });
+    }, lockFailure);
+    const otherTab = await context.newPage();
+    const tabs = [page, otherTab];
+    await Promise.all(tabs.map(tab => tab.goto(dashboard)));
+    await Promise.all(tabs.map(tab => tab.getByRole('button', { name: 'Create pairing code' }).click()));
+    for (const tab of tabs) {
+      const pairing = tab.getByRole('region', { name: 'Connect a gateway' });
+      await expect(pairing.getByRole('alert')).toContainText('could not share the pairing request across tabs');
+      await expect(pairing.getByRole('button', { name: 'Retry', exact: true })).toBeEnabled();
+    }
+    expect(state.requests).toHaveLength(0);
+  });
+}
+
+for (const failure of ['rejected lock', 'failed storage removal'] as const) {
+  test(`an expired receipt reports a ${failure} and can be cleared on retry`, async ({ context, page }) => {
+    const state = await fixtures(context);
+    const receipt = { request_id: randomUUID(), pending_until: Date.now() - 1000 };
+    await page.addInitScript(({ failure, key, lockName, receipt }) => {
+      localStorage.setItem(key, JSON.stringify(receipt));
+      const removeItem = Storage.prototype.removeItem;
+      if (failure === 'rejected lock') {
+        const locks = navigator.locks;
+        Object.defineProperty(navigator, 'locks', {
+          configurable: true,
+          value: {
+            request: (name: string, ...args: unknown[]) => name === lockName
+              ? Promise.reject(new DOMException('Lock unavailable', 'SecurityError'))
+              : Reflect.apply(locks.request, locks, [name, ...args]),
+          },
+        });
+      } else {
+        Storage.prototype.removeItem = function (name) {
+          if (this === localStorage && name === key) throw new DOMException('Storage unavailable', 'SecurityError');
+          removeItem.call(this, name);
+        };
+      }
+      window.addEventListener('restore-test-coordination', () => {
+        Reflect.deleteProperty(navigator, 'locks');
+        Storage.prototype.removeItem = removeItem;
+      }, { once: true });
+    }, { failure, key: receiptKey, lockName: 'aim-gateway-pairing-receipt:' + gatewayId, receipt });
+    await page.goto(dashboard);
+    const pairing = page.getByRole('region', { name: 'Connect a gateway' });
+    await expect(pairing.getByRole('alert')).toContainText('could not share the pairing request across tabs');
+    expect(await page.evaluate(key => localStorage.getItem(key), receiptKey)).toBe(JSON.stringify(receipt));
+    expect(state.requests).toHaveLength(0);
+
+    await page.evaluate(() => window.dispatchEvent(new Event('restore-test-coordination')));
+    await pairing.getByRole('button', { name: 'Retry status check' }).click();
+    await expect(pairing.getByRole('alert')).toContainText('We could not find a saved pairing request.');
+    expect(await page.evaluate(key => localStorage.getItem(key), receiptKey)).toBeNull();
+    await pairing.getByRole('button', { name: 'Retry', exact: true }).click();
+    await expect(page.getByText(groupedCode, { exact: true })).toBeVisible();
+    expect(state.requests).toHaveLength(1);
+  });
+}
+
+test('an unreadable recovery receipt can be cleared by retrying the status check', async ({ context, page }) => {
+  const state = await fixtures(context);
+  const receipt = { request_id: randomUUID(), pending_until: Date.now() - 1000 };
+  await page.addInitScript(({ key, receipt }) => {
+    localStorage.setItem(key, JSON.stringify(receipt));
+    const getItem = Storage.prototype.getItem;
+    let receiptReads = 0;
+    Storage.prototype.getItem = function (name) {
+      if (this === localStorage && name === key && ++receiptReads > 1) {
+        throw new DOMException('Storage unavailable', 'SecurityError');
+      }
+      return getItem.call(this, name);
+    };
+    window.addEventListener('restore-test-storage', () => { Storage.prototype.getItem = getItem; }, { once: true });
+  }, { key: receiptKey, receipt });
+  await page.goto(dashboard);
+  const pairing = page.getByRole('region', { name: 'Connect a gateway' });
+  await expect(pairing.getByRole('alert')).toContainText('could not share the pairing request across tabs');
+  expect(state.reads).not.toContain('/gateways/pairing-attempts/by-request/' + receipt.request_id);
+  expect(state.requests).toHaveLength(0);
+
+  await page.evaluate(() => window.dispatchEvent(new Event('restore-test-storage')));
+  expect(await page.evaluate(key => localStorage.getItem(key), receiptKey)).toBe(JSON.stringify(receipt));
+  await pairing.getByRole('button', { name: 'Retry status check' }).click();
+  await expect(pairing.getByRole('alert')).toContainText('We could not find a saved pairing request.');
+  expect(await page.evaluate(key => localStorage.getItem(key), receiptKey)).toBeNull();
+  expect(state.requests).toHaveLength(0);
+});
+
+for (const writeFailure of ['throws', 'drops the write'] as const) {
+  test(`Create requires storage readback when setItem ${writeFailure}`, async ({ context, page }) => {
+    const state = await fixtures(context);
+    await page.addInitScript(({ failure, key }) => {
+      const setItem = Storage.prototype.setItem;
+      Storage.prototype.setItem = function (name, value) {
+        if (this === localStorage && name === key) {
+          if (failure === 'throws') throw new DOMException('Storage unavailable', 'QuotaExceededError');
+          return;
+        }
+        return setItem.call(this, name, value);
+      };
+      window.addEventListener('restore-test-storage', () => { Storage.prototype.setItem = setItem; }, { once: true });
+    }, { failure: writeFailure, key: receiptKey });
+    await page.goto(dashboard);
+    const pairing = page.getByRole('region', { name: 'Connect a gateway' });
+    await pairing.getByRole('button', { name: 'Create pairing code' }).click();
+    await expect(pairing.getByRole('alert')).toContainText('Allow site storage and retry');
+    expect(state.requests).toHaveLength(0);
+    await page.evaluate(() => window.dispatchEvent(new Event('restore-test-storage')));
+    await pairing.getByRole('button', { name: 'Retry', exact: true }).click();
+    await expect(page.getByText(groupedCode, { exact: true })).toBeVisible();
+    expect(state.requests).toHaveLength(1);
+  });
+}
+
+test('a delayed Create response never reveals a code cancelled in another tab', async ({ context, page }) => {
+  const state = await fixtures(context);
+  const createResponse = deferred();
+  const createCommitted = deferred();
+  const cancelResponse = deferred();
+  const cancelCommitted = deferred();
+  state.afterCreate = () => {
+    createCommitted.resolve();
+    return createResponse.promise;
+  };
+  state.afterCancel = () => {
+    cancelCommitted.resolve();
+    return cancelResponse.promise;
+  };
+  await watchForObsoleteCode(page);
+  await page.goto(dashboard);
+  const otherTab = await context.newPage();
+  try {
+    await page.getByRole('button', { name: 'Create pairing code' }).click();
+    await createCommitted.promise;
+    await otherTab.goto(dashboard);
+    await otherTab.getByRole('button', { name: 'Cancel pairing code' }).click();
+    await cancelCommitted.promise;
+    expect(await otherTab.evaluate(key => JSON.parse(localStorage.getItem(key) ?? 'null'), receiptKey))
+      .toMatchObject({ request_id: state.attempt.request_id, cancelling: expect.any(String) });
+
+    createResponse.resolve();
+    await expect(page.getByText(/You cancelled this pairing code/)).toBeVisible();
+    await expect(otherTab.getByRole('button', { name: 'Cancel pairing code' })).toBeDisabled();
+    await expect(page.getByRole('region', { name: 'Pairing code' })).toHaveCount(0);
+    expect(await page.evaluate(() => window.name)).toBe('');
+  } finally {
+    createResponse.resolve();
+    cancelResponse.resolve();
+  }
+  await expect(otherTab.getByText(/You cancelled this pairing code/)).toBeVisible();
+  expect(await otherTab.evaluate(key => localStorage.getItem(key), receiptKey)).toBeNull();
+  expect(await page.evaluate(() => window.name)).toBe('');
+  expect(state.requests).toHaveLength(1);
+});
+
+test('a failed Cancel allows another attempt but suppresses a delayed Create reveal', async ({ context, page }) => {
+  const state = await fixtures(context);
+  const createResponse = deferred();
+  const createCommitted = deferred();
+  state.afterCreate = () => {
+    createCommitted.resolve();
+    return createResponse.promise;
+  };
+  await watchForObsoleteCode(page);
+  const otherTab = await context.newPage();
+  await page.goto(dashboard);
+  const pairing = otherTab.getByRole('region', { name: 'Connect a gateway' });
+  const cancel = pairing.getByRole('button', { name: 'Cancel pairing code' });
+  try {
+    await page.getByRole('button', { name: 'Create pairing code' }).click();
+    await createCommitted.promise;
+    await otherTab.goto(dashboard);
+    state.cancelFails = true;
+    await cancel.click();
+    await expect(pairing.getByRole('alert')).toContainText('We could not confirm cancellation.');
+    const receipt = () => otherTab.evaluate(key => JSON.parse(localStorage.getItem(key) ?? 'null'), receiptKey);
+    expect(await receipt()).toMatchObject({ cancelling: expect.any(String) });
+    await expect(cancel).toBeEnabled();
+    const reconciledReceipt = await receipt();
+
+    createResponse.resolve();
+    await expect(page.getByRole('button', { name: 'Replace pairing code' })).toBeEnabled();
+    await expect(page.getByRole('region', { name: 'Pairing code' })).toHaveCount(0);
+    expect(await page.evaluate(() => window.name)).toBe('');
+    expect(reconciledReceipt).toEqual({
+      request_id: state.attempt.request_id, attempt_id: state.attempt.attempt_id, reveal_suppressed: true,
+    });
+
+    state.cancelFails = false;
+    await cancel.click();
+    await expect(otherTab.getByText(/You cancelled this pairing code/)).toBeVisible();
+    expect(state.requests).toHaveLength(1);
+  } finally {
+    createResponse.resolve();
+  }
+});
+
+for (const claim of ['expired', 'locked', 'superseded'] as const) {
+  test(`pairing recovery handles the ${claim} replacement claim`, async ({ context, page }) => {
+    const state = await fixtures(context);
+    state.attempt.request_id = randomUUID();
+    const receipt = {
+      request_id: randomUUID(), attempt_id: state.attempt.attempt_id, pending_until: Date.now() - 1000,
+    };
+    const newer = { request_id: randomUUID(), pending_until: Date.now() + 30_000 };
+    await page.addInitScript(({ key, receipt }) => localStorage.setItem(key, JSON.stringify(receipt)),
+      { key: receiptKey, receipt });
+
+    const readStarted = deferred();
+    const statusReply = deferred();
+    await page.route(`**/api/v1/gateways/pairing-attempts/${receipt.attempt_id}`, async route => {
+      readStarted.resolve();
+      await statusReply.promise;
+      await route.fallback();
+    });
+
+    try {
+      await page.goto(dashboard);
+      const gatewayList = page.getByRole('region', { name: 'Your gateways' });
+      await expect(gatewayList.getByRole('link', { name: 'Existing gateway' })).toBeVisible();
+      const initialGatewayReads = state.gatewayListReads;
+      await readStarted.promise;
+      expect(state.reads).toContain('/gateways/pairing-attempts/by-request/' + receipt.request_id);
+      if (claim === 'locked') {
+        await page.evaluate(lockName => new Promise<void>(ready => {
+          void navigator.locks.request(lockName, () => new Promise<void>(release => {
+            window.addEventListener('release-test-lock', () => release(), { once: true });
+            ready();
+          }));
+        }), `aim-gateway-pairing-receipt:${gatewayId}:create:${receipt.request_id}`);
+      } else if (claim === 'superseded') {
+        await page.evaluate(({ key, newer }) => localStorage.setItem(key, JSON.stringify(newer)),
+          { key: receiptKey, newer });
+      }
+
+      state.attempt.state = 'paired';
+      state.attempt.gateway_id = gatewayId;
+      statusReply.resolve();
+      await expect(page.getByText(/Your gateway connected/)).toBeVisible();
+      await expect(gatewayList.getByRole('link', { name: 'Connected gateway' })).toBeVisible();
+      expect(state.gatewayListReads).toBe(initialGatewayReads + 1);
+      expect(state.requests).toHaveLength(0);
+
+      const saved = await page.evaluate(({ key, lockName }) =>
+        navigator.locks.request(lockName, () => localStorage.getItem(key)),
+      { key: receiptKey, lockName: 'aim-gateway-pairing-receipt:' + gatewayId });
+      if (claim === 'expired') {
+        expect(saved).toBeNull();
+        await page.getByRole('button', { name: 'Create pairing code' }).click();
+        await expect(page.getByText(groupedCode, { exact: true })).toBeVisible();
+        expect(state.requests).toHaveLength(1);
+      } else {
+        expect(saved).toBe(JSON.stringify(claim === 'locked' ? receipt : newer));
+      }
+    } finally {
+      statusReply.resolve();
+      if (claim === 'locked') await page.evaluate(() => window.dispatchEvent(new Event('release-test-lock')));
+    }
+  });
+}
+
+test('a receipt read failure hides the code while status polling can still confirm pairing', async ({ context, page }) => {
+  const state = await fixtures(context);
+  await page.clock.install();
+  await page.goto(dashboard);
+  const gatewayList = page.getByRole('region', { name: 'Your gateways' });
+  await expect(gatewayList.getByRole('link', { name: 'Existing gateway' })).toBeVisible();
+  const initialGatewayReads = state.gatewayListReads;
+  await page.getByRole('button', { name: 'Create pairing code' }).click();
+  const reveal = page.getByRole('region', { name: 'Pairing code' });
+  await expect(reveal.getByText(groupedCode, { exact: true })).toBeVisible();
+  expect(state.requests).toHaveLength(1);
+  const statusPath = `/gateways/pairing-attempts/${state.attempt.attempt_id}`;
+
+  const statusReply = deferred();
+  const waitingAttempt = { ...state.attempt };
+  await page.route(`**/api/v1${statusPath}`, async route => {
+    await statusReply.promise;
+    await route.fulfill({ json: waitingAttempt });
+  }, { times: 1 });
+  try {
+    await page.evaluate(key => {
+      const getItem = Storage.prototype.getItem;
+      Storage.prototype.getItem = function (name) {
+        if (this === localStorage && name === key) throw new DOMException('Storage unavailable', 'SecurityError');
+        return getItem.call(this, name);
+      };
+    }, receiptKey);
+    await page.clock.fastForward(2_000);
+    await expect(reveal).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Retry status check' })).toBeVisible();
+    expect(state.gatewayListReads).toBe(initialGatewayReads);
+
+    state.attempt.state = 'paired';
+    state.attempt.gateway_id = gatewayId;
+    statusReply.resolve();
+    await expect(page.getByText(/Your gateway connected/)).toBeVisible();
+    await expect(gatewayList.getByRole('link', { name: 'Connected gateway' })).toBeVisible();
+    expect(state.reads).toContain(statusPath);
+    await page.clock.fastForward(10_000);
+    expect(state.gatewayListReads).toBe(initialGatewayReads + 1);
+    expect(state.requests).toHaveLength(1);
+  } finally {
+    statusReply.resolve();
+  }
+});
+
+test('a confirmed pairing removes the visible code and refreshes gateways once if receipt cleanup fails', async ({ context, page }) => {
+  const state = await fixtures(context);
+  await page.clock.install();
+  await page.goto(dashboard);
+  const gatewayList = page.getByRole('region', { name: 'Your gateways' });
+  await expect(gatewayList.getByRole('link', { name: 'Existing gateway' })).toBeVisible();
+  const initialGatewayReads = state.gatewayListReads;
+  await page.getByRole('button', { name: 'Create pairing code' }).click();
+  const reveal = page.getByRole('region', { name: 'Pairing code' });
+  await expect(reveal.getByText(groupedCode, { exact: true })).toBeVisible();
+
+  await page.evaluate(key => {
+    const removeItem = Storage.prototype.removeItem;
+    Storage.prototype.removeItem = function (name) {
+      if (this === localStorage && name === key) {
+        sessionStorage.setItem('test-receipt-removal', 'attempted');
+        throw new DOMException('Storage unavailable', 'SecurityError');
+      }
+      removeItem.call(this, name);
+    };
+  }, receiptKey);
+  state.attempt.state = 'paired';
+  state.attempt.gateway_id = gatewayId;
+  await page.clock.fastForward(2_000);
+  await expect(page.getByText(/Your gateway connected/)).toBeVisible();
+  await expect(reveal).toHaveCount(0);
+  await expect(gatewayList.getByRole('link', { name: 'Connected gateway' })).toBeVisible();
+  await expect.poll(() => page.evaluate(() => sessionStorage.getItem('test-receipt-removal'))).toBe('attempted');
+  expect(await page.evaluate(key => localStorage.getItem(key), receiptKey)).not.toBeNull();
+  await page.clock.fastForward(10_000);
+  expect(state.gatewayListReads).toBe(initialGatewayReads + 1);
 });
 
 test('a stale lookup cannot remove a replacement receipt while its POST is pending', async ({ context, page }) => {
