@@ -1,7 +1,8 @@
+import { useAuthStore, authSessionIdentity } from '@/store/auth';
 import { getCapabilities } from '@/api/capabilities';
 import { gatewayErrorCode } from '@/api/gatewayDelivery';
 import { listSellerGateways } from '@/api/sellerGateways';
-import type { SellerGateway } from '@/types/sellerGateway';
+import { isGatewayUuid, type SellerGateway } from '@/types/sellerGateway';
 
 export type GatewayAccess =
   | { state: 'ready'; gateways: SellerGateway[] }
@@ -35,4 +36,114 @@ export async function loadGatewayAccess(): Promise<GatewayAccess> {
     const missingSteps = sellerSetupSteps(error);
     return missingSteps === null ? { state: 'error' } : { state: 'setup', missingSteps };
   }
+}
+
+export type PairingReceipt = { request_id: string; attempt_id?: string; pending_until?: number };
+
+const receiptPrefix = 'aim-gateway-pairing:';
+const receiptQueues = new Map<string, Promise<void>>();
+
+function withReceiptLock<T>(owner: string, operation: () => T): Promise<T> {
+  const locks = globalThis.navigator?.locks;
+  if (typeof locks?.request === 'function') {
+    return locks.request('aim-gateway-pairing-receipt:' + owner, operation);
+  }
+
+  const result = (receiptQueues.get(owner) ?? Promise.resolve()).then(operation);
+  const tail = result.then(() => {}, () => {});
+  receiptQueues.set(owner, tail);
+  void tail.then(() => {
+    if (receiptQueues.get(owner) === tail) receiptQueues.delete(owner);
+  });
+  return result;
+}
+
+function canonicalReceipt(value: unknown): PairingReceipt | null {
+  if (!value || typeof value !== 'object') return null;
+  const { request_id, attempt_id, pending_until } = value as Record<string, unknown>;
+  if (!isGatewayUuid(request_id)) return null;
+  const receipt: PairingReceipt = { request_id };
+  if (attempt_id !== undefined) {
+    if (!isGatewayUuid(attempt_id)) return null;
+    receipt.attempt_id = attempt_id;
+  }
+  if (typeof pending_until === 'number' && Number.isSafeInteger(pending_until) && pending_until > 0) {
+    receipt.pending_until = pending_until;
+  }
+  return receipt;
+}
+
+function savePairingReceipt(owner: string, receipt: PairingReceipt | null): void {
+  if (authSessionIdentity(useAuthStore.getState()) !== owner) return;
+  const key = receiptPrefix + owner;
+  const value = canonicalReceipt(receipt);
+  try {
+    if (value) localStorage.setItem(key, JSON.stringify(value));
+    else localStorage.removeItem(key);
+  } catch { /* Pairing can continue in this visit. */ }
+  try { sessionStorage.removeItem(key); } catch { /* An older receipt may be inaccessible. */ }
+}
+
+// Keep storage reads and any dependent writes together. Network requests run outside the lock.
+export function withPairingReceipt<T>(owner: string,
+  operation: (current: PairingReceipt | null, save: (receipt: PairingReceipt | null) => void) => T,
+): Promise<T> {
+  return withReceiptLock(owner, () => {
+    const save = (receipt: PairingReceipt | null) => savePairingReceipt(owner, receipt);
+    let current = null;
+    if (authSessionIdentity(useAuthStore.getState()) === owner) {
+      const key = receiptPrefix + owner;
+      try {
+        const saved = localStorage.getItem(key);
+        current = canonicalReceipt(JSON.parse(saved ?? sessionStorage.getItem(key) ?? 'null'));
+        if (saved === null && current) save(current);
+      } catch { /* Storage can be blocked or malformed. */ }
+    }
+    return operation(current, save);
+  });
+}
+
+export function readPairingReceipt(owner: string): Promise<PairingReceipt | null> {
+  return withPairingReceipt(owner, current => current);
+}
+
+export function writePairingReceipt(owner: string, receipt: PairingReceipt | null, expectedRequestId: string): Promise<void> {
+  return withPairingReceipt(owner, (current, save) => {
+    if (current?.request_id === expectedRequestId) save(receipt);
+  });
+}
+
+function retainPairingReceipt(owner: string | null, prior?: string | null): void {
+  const staleOwners = new Set<string>();
+  if (prior) staleOwners.add(prior);
+  for (const storageName of ['localStorage', 'sessionStorage'] as const) {
+    try {
+      for (const key of Object.keys(window[storageName])) {
+        if (key.startsWith(receiptPrefix) && (owner === null || key !== receiptPrefix + owner)) {
+          staleOwners.add(key.slice(receiptPrefix.length));
+        }
+      }
+    } catch { /* Storage can be blocked. */ }
+  }
+  for (const staleOwner of staleOwners) {
+    void withReceiptLock(staleOwner, () => {
+      for (const storageName of ['localStorage', 'sessionStorage'] as const) {
+        try { window[storageName].removeItem(receiptPrefix + staleOwner); } catch { /* Storage can be blocked. */ }
+      }
+    });
+  }
+}
+
+let trackingReceiptOwner = false;
+
+// Keep the subscription for this document, including after leaving Gateways.
+export function trackPairingReceiptOwner(owner: string | null): void {
+  retainPairingReceipt(owner);
+  if (trackingReceiptOwner) return;
+  trackingReceiptOwner = true;
+  useAuthStore.subscribe((state, previous) => {
+    const current = authSessionIdentity(state);
+    const prior = authSessionIdentity(previous);
+    if (current !== prior) retainPairingReceipt(prior ? null : current, prior);
+  });
 }

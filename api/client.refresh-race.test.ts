@@ -11,6 +11,7 @@ vi.mock('axios', async original => {
 import { api, currentSessionRefresh, refreshAccessToken, reserveRecoveryRefresh } from './client';
 import { nativeClient, nativeRead, nativeWrite, nativeSession } from './connector-seller-settings';
 import { postSessionMutation } from './session-mutation';
+import { startGatewayOnboarding } from './sellerGateways';
 import { useAuthStore } from '@/store/auth';
 import { advanceAuthSessionOwner } from '@/lib/auth-session-owner';
 import { sessionCsrf } from '@/lib/session-csrf';
@@ -36,6 +37,24 @@ beforeEach(() => {
 afterEach(() => {
   [axios.defaults.adapter, api.defaults.adapter, nativeClient.defaults.adapter] = original;
   vi.restoreAllMocks(); vi.useRealTimers();
+});
+
+it('rebinds the onboarding CSRF header and bearer together when a request waits for refresh', async () => {
+  const refresh = deferred<{ data: { access_token: string } }>();
+  const fresh = token(3600);
+  vi.spyOn(axios, 'post').mockReturnValue(refresh.promise as never);
+  const adapter = vi.fn(async (config: InternalAxiosRequestConfig) => {
+    expect(config.headers.Authorization).toBe(`Bearer ${fresh}`);
+    expect(config.headers.get('X-CSRF-Token')).toBe(sessionCsrf(fresh));
+    return ok(config, { started_at: '2026-03-19T13:00:00Z' });
+  });
+  api.defaults.adapter = adapter;
+  const flight = refreshAccessToken();
+  const start = startGatewayOnboarding('same-request', new AbortController().signal);
+  expect(adapter).not.toHaveBeenCalled();
+  refresh.resolve({ data: { access_token: fresh } });
+  await Promise.all([flight, start]);
+  expect(adapter).toHaveBeenCalledOnce();
 });
 
 it('regresses 16:14:32–33: bootstrap, store, mutation and native/API callers share one flight, including late 401s', async () => {

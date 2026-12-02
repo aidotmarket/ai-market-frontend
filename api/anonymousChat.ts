@@ -1,3 +1,4 @@
+import { gatewayChatContext, isGatewayContextPage } from '@/types/sellerGateway';
 import type { AnonymousAllAILocale } from '@/lib/i18n/anonymous-allai';
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000';
@@ -10,6 +11,8 @@ export interface AnonymousPageContext {
   page: string;
   listing_id?: string;
   referrer?: string;
+  gateway_id?: string;
+  attempt_id?: string;
 }
 
 export interface AnonymousMessagePayload {
@@ -59,10 +62,16 @@ export function sendAnonymousMessage(
   payload: AnonymousMessagePayload,
   options: { headers?: Record<string, string>; signal?: AbortSignal } = {}
 ): Promise<Response> {
+  const headers = options.headers ?? { 'Content-Type': 'application/json' };
+  const signedIn = Object.entries(headers).some(([key, value]) => key.toLowerCase() === 'authorization' && /^Bearer \S+$/.test(value));
+  const { gateway_id, attempt_id, ...otherContext } = payload.context;
+  const context = isGatewayContextPage(payload.context.page)
+    ? gatewayChatContext(signedIn ? gateway_id : undefined, signedIn ? attempt_id : undefined)
+    : otherContext;
   return fetch(ANONYMOUS_MESSAGE_URL, {
     method: 'POST',
-    headers: options.headers ?? { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
+    headers,
+    body: JSON.stringify({ ...payload, context }),
     signal: options.signal,
     cache: 'no-store',
   });

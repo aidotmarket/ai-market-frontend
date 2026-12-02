@@ -233,10 +233,15 @@ export function refreshAccessToken(previousToken?: string | null): Promise<strin
 // Replays retain their original owner and are checked again before dispatch.
 function bindToken(config: OwnedRequest, native: boolean) {
   const token = useAuthStore.getState().token;
+  const previous = config._authToken;
   config._authToken = token;
   if (token) {
     config.headers.Authorization = `Bearer ${token}`;
-    if (native) config.headers['X-CSRF-Token'] = sessionCsrf(token);
+    // Keep an explicitly session-bound header in sync when a refresh rebinds the bearer.
+    const csrf = config.headers.get('X-CSRF-Token');
+    if (native || (csrf && previous && previous !== token && csrf === sessionCsrf(previous))) {
+      config.headers.set('X-CSRF-Token', sessionCsrf(token));
+    }
   }
 }
 
