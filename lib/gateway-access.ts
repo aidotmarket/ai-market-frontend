@@ -57,26 +57,26 @@ export function readPairingReceipt(owner: string): PairingReceipt | null {
     const saved = localStorage.getItem(key);
     if (saved !== null) return canonicalReceipt(JSON.parse(saved));
     const previous = canonicalReceipt(JSON.parse(sessionStorage.getItem(key) ?? 'null'));
-    if (previous) writePairingReceipt(owner, previous);
-    return previous;
+    return previous ? writePairingReceipt(owner, previous) ?? previous : null;
   } catch { /* Storage can be blocked. */ }
   return null;
 }
 
-export function writePairingReceipt(owner: string, receipt: PairingReceipt | null, expectedRequestId?: string | null): void {
-  if (authSessionIdentity(useAuthStore.getState()) !== owner) return;
+export function writePairingReceipt(owner: string, receipt: PairingReceipt | null, expectedRequestId: string | null = null): PairingReceipt | null {
+  if (authSessionIdentity(useAuthStore.getState()) !== owner) return null;
   const key = receiptPrefix + owner;
   const value = canonicalReceipt(receipt);
   try { sessionStorage.removeItem(key); } catch { /* An older receipt may be inaccessible. */ }
   try {
-    // A status response from another tab may still refer to the prior request.
-    if (expectedRequestId !== undefined) {
-      const current = canonicalReceipt(JSON.parse(localStorage.getItem(key) ?? 'null'));
-      if ((current?.request_id ?? null) !== expectedRequestId) return;
-    }
+    // Return a competing receipt so a tab can resume it instead of creating another attempt.
+    const saved = localStorage.getItem(key);
+    let current = null;
+    try { current = canonicalReceipt(JSON.parse(saved ?? 'null')); } catch { /* An invalid receipt can be replaced. */ }
+    if ((current?.request_id ?? null) !== expectedRequestId) return current;
     if (value) localStorage.setItem(key, JSON.stringify(value));
     else localStorage.removeItem(key);
   } catch { /* Pairing can continue in this visit. */ }
+  return null;
 }
 
 function retainPairingReceipt(owner: string | null): void {

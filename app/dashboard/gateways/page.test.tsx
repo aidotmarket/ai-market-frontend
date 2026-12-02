@@ -5,7 +5,7 @@ import { useAuthStore } from '@/store/auth';
 import GatewaysPage from './page';
 import { gateway } from './fixtures';
 import type { User } from '@/types';
-import type { PairingAttempt } from '@/types/sellerGateway';
+import type { GatewayRelease, PairingAttempt } from '@/types/sellerGateway';
 import { writePairingReceipt } from '@/lib/gateway-access';
 
 const mocks = vi.hoisted(() => ({
@@ -34,6 +34,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   cleanup();
+  vi.unstubAllGlobals();
   localStorage.clear();
   sessionStorage.clear();
 });
@@ -50,15 +51,43 @@ const waitingAttempt: PairingAttempt = {
 const paused = 'New gateway connections are paused. Try again later.';
 const button = (name: string) => screen.getByRole<HTMLButtonElement>('button', { name });
 
-it('holds Create until retry loads a complete release', async () => {
+const release = {
+  schema_version: 1, kit_version: '1.2.3', gateway_version: '1.2.3', minimum_version: '1.0.0',
+  image: `ghcr.io/aidotmarket/aim-gateway@sha256:${'a'.repeat(64)}`,
+  manifest_url: 'https://example.test/manifest.json', signature_url: 'https://example.test/manifest.sig',
+  install_guide_url: 'https://example.test/install', onboarding_enabled: false, synthetic_protocol: 1,
+} satisfies GatewayRelease;
+
+it.each(['manifest_url', 'signature_url', 'install_guide_url'] as const)('holds Create until retry corrects %s', async field => {
   mocks.pairingCapabilities.mockResolvedValue({ schema_version: 1, pairing_mode: 'new', onboarding_enabled: false });
-  mocks.release.mockRejectedValueOnce(new Error('Unsupported gateway release'));
+  const { getGatewayRelease } = await vi.importActual<typeof import('@/api/sellerGateways')>('@/api/sellerGateways');
+  mocks.release.mockImplementation(getGatewayRelease);
+  vi.stubGlobal('fetch', vi.fn()
+    .mockResolvedValueOnce(Response.json({ ...release, [field]: 'https://user:dummy@example.invalid/i' }))
+    .mockResolvedValueOnce(Response.json({ ...release, [field]: 'https://example.invalid/i?token=sample' }))
+    .mockResolvedValueOnce(Response.json(release)));
   render(<GatewaysPage />);
   await screen.findByRole('alert');
   expect(button('Create pairing code').disabled).toBe(true);
   fireEvent.click(button('Retry'));
+  await screen.findByRole('alert');
+  expect(button('Create pairing code').disabled).toBe(true);
+  expect(mocks.createAttempt).not.toHaveBeenCalled();
+  fireEvent.click(button('Retry'));
   await waitFor(() => expect(button('Create pairing code').disabled).toBe(false));
-  expect(mocks.release).toHaveBeenCalledTimes(2);
+  expect(mocks.release).toHaveBeenCalledTimes(3);
+});
+
+it('allows legacy Create when preparation cannot load a release', async () => {
+  mocks.pairingCapabilities.mockResolvedValue({ schema_version: 1, pairing_mode: 'legacy', onboarding_enabled: true });
+  mocks.release.mockRejectedValueOnce(new Error('Unsupported gateway release'));
+  mocks.pair.mockResolvedValueOnce({ expires_at: new Date(Date.now() + 900_000).toISOString() });
+  render(<GatewaysPage />);
+  await screen.findByText(/We could not load the current installation guide/);
+  expect(button('Create pairing code').disabled).toBe(false);
+  fireEvent.click(button('Create pairing code'));
+  await screen.findByRole('region', { name: 'Pairing code' });
+  expect(mocks.pair).toHaveBeenCalledOnce();
 });
 
 it('recovers a saved waiting attempt on first load while creation is closed and can cancel it', async () => {
@@ -73,6 +102,7 @@ it('recovers a saved waiting attempt on first load while creation is closed and 
   expect(mocks.byRequest).toHaveBeenCalledWith(waitingAttempt.request_id, expect.any(AbortSignal));
   fireEvent.click(button('Cancel pairing code'));
   await screen.findByText(/You cancelled this pairing code/);
+  expect(screen.queryByText(/Create a new code when your IT team is ready/)).toBeNull();
   expect(mocks.cancelAttempt).toHaveBeenCalledWith(waitingAttempt.attempt_id, expect.any(AbortSignal));
 });
 

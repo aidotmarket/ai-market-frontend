@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { api } from './client';
 import { acknowledgeGatewayIdentity, createPairingAttempt, createPairingCode, getPairingCapabilities, describeGatewayFile, getGatewayFile, getGatewayListingSource, getGatewayRelease, getSellerGateway, listGatewayFiles, listReceivedMessages, listSellerGateways, patchSellerGateway, revokeSellerGateway, saveGatewayListingSource, saveGatewayPreparation, startDoorCheck, startGatewayOnboarding } from './sellerGateways';
 import { sessionCsrf } from '@/lib/session-csrf';
-import type { GatewayPreparation, GatewayRelease } from '@/types/sellerGateway';
+import { isGatewayRelease, type GatewayPreparation, type GatewayRelease } from '@/types/sellerGateway';
 
 const auth = vi.hoisted(() => ({ token: 'seller-session' }));
 vi.mock('@/store/auth', () => ({ useAuthStore: { getState: () => auth } }));
@@ -25,8 +25,8 @@ const release = {
   minimum_version: '1.0.0',
   image: `ghcr.io/aidotmarket/aim-gateway@sha256:${'a'.repeat(64)}`,
   manifest_url: 'https://example.test/manifest.json',
-  signature_url: 'https://example.test/manifest.sig',
-  install_guide_url: 'https://example.test/install',
+  signature_url: 'https://example.test/manifest%2Esig',
+  install_guide_url: 'https://example.test:8443/install',
   onboarding_enabled: false,
   synthetic_protocol: 1,
 } satisfies GatewayRelease;
@@ -75,6 +75,23 @@ describe('seller gateway API', () => {
     const signal = new AbortController().signal;
     await expect(getGatewayRelease(signal)).rejects.toThrow('Unsupported gateway release');
     await expect(getGatewayRelease(signal)).rejects.toThrow('Unsupported gateway release');
+  });
+
+  it.each([
+    'HTTPS://example.invalid/i', 'https:///example.invalid/i',
+    'https://user:dummy@example.invalid/i', 'https://@example.invalid/i',
+    'https://example.invalid/i?query=value', 'https://example.invalid/i?',
+    'https://example.invalid/i#fragment', 'https://example.invalid/i#',
+    'https://example.invalid/%ZZ', 'https://example.invalid/%2', 'https://example.invalid/i%',
+    'https://localhost/i', 'https://example.localhost/i', 'https://127.0.0.1/i', 'https://0x7f.0x1/i',
+    'https://[::1]/i', 'https://release/i', 'https://.../i', 'https://example..invalid/i', 'https://example.invalid./i',
+    'https://-example.invalid/i', 'https://example.invalid:0/i', 'https://example.invalid:99999/i',
+    'https://example.invalid:/i', 'https://example.invalid/i y', 'https://example.invalid/i\ny',
+    'https://example.invalid/i\n', 'https://example.invalid/i\\y', 'https://example.invalid/i\u0085y',
+  ])('rejects %s in every release URL field', url => {
+    for (const field of ['manifest_url', 'signature_url', 'install_guide_url'] as const) {
+      expect(isGatewayRelease({ ...release, [field]: url }), field).toBe(false);
+    }
   });
 
   it('uses the seller routes and request bodies', async () => {

@@ -111,7 +111,7 @@ function GatewayDashboard({ owner }: { owner: string }) {
         {(closed || modeChange || capabilityError) && <button type="button" className="block min-h-11 text-indigo-700 underline disabled:opacity-50"
           disabled={capabilityPending} onClick={() => void refreshCapabilities()}>{modeChange === 'changed' && !capabilityError ? 'Refresh pairing options' : 'Retry'}</button>}
       </>}
-      {pairingReady && capabilities.pairing_mode === 'legacy' && <LegacyPairing canCreate={canCreate && (!needsRelease || releaseReady)} onModeChange={onModeChange} />}
+      {pairingReady && capabilities.pairing_mode === 'legacy' && <LegacyPairing canCreate={canCreate} onModeChange={onModeChange} />}
       {pairingReady && capabilities.pairing_mode === 'new' && <>
         {release && !capabilities.onboarding_enabled && <a className="block text-indigo-700 underline" href={release.install_guide_url}>Read the install guide</a>}
         {canCreate && <p>Create a code when your IT team is ready to enter it.</p>}

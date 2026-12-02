@@ -218,7 +218,7 @@ it('renders every blocker, a file name, and unknown status and blocker fallbacks
   expect(list.textContent).toContain('file-01234567.csv needs a current description');
   expect(list.textContent).toContain('file-01234567.csv changed');
   expect(list.textContent).toContain('file-01234567.csv is missing');
-  expect(list.textContent).toContain('Network restriction checks are still running. If we cannot verify the restriction within 15 minutes, we will show you what to check next or how to contact support.');
+  expect(list.textContent).toContain("We are still checking that this gateway's outbound connection is locked down. If this stays unverified for more than 15 minutes, ask your IT team to run the preflight check or contact ai.market support.");
   expect(list.textContent).toContain('This gateway needs attention. Check its setup');
 });
 

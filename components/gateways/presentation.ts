@@ -25,7 +25,7 @@ export function blockerMessage(blocker: GatewayBlocker, files: GatewayFile[]): s
     gateway_revoked: 'This gateway has been revoked.',
     version_below_minimum: 'Update the gateway to the minimum version.',
     egress_open: 'Restrict outbound network access to api.ai.market, then rerun the check.',
-    egress_unknown: 'Network restriction checks are still running. If we cannot verify the restriction within 15 minutes, we will show you what to check next or how to contact support.',
+    egress_unknown: "We are still checking that this gateway's outbound connection is locked down. If this stays unverified for more than 15 minutes, ask your IT team to run the preflight check or contact ai.market support.",
     door_url_missing: 'Add a public download address.',
     door_check_not_passed: 'Check the public download address and fix any issues shown.',
     door_check_stale: 'Check the public download address again. The last successful check was over 10 minutes ago.',

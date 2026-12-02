@@ -158,8 +158,8 @@ export function LegacyPairing({ canCreate, onModeChange }: PairingControl) {
 
 const terminalCopy = {
   paired: 'Your gateway connected. Open it below to check its status.',
-  expired: 'This pairing code expired. Create a new code when your IT team is ready.',
-  cancelled: 'You cancelled this pairing code. Create a new code when your IT team is ready.',
+  expired: 'This pairing code expired.',
+  cancelled: 'You cancelled this pairing code.',
   replaced: 'This pairing code was replaced. Check the browser tab where you replaced it.',
   retry: 'We could not create a pairing code. Wait a moment, then retry.',
 };
@@ -231,7 +231,7 @@ export default function PairingReveal({ owner, closed, canCreate, onModeChange, 
         projectedAttempt.attempt_id === attemptId) return;
     observedProjection.current = projectedAttempt.attempt_id;
     const receipt = { attempt_id: projectedAttempt.attempt_id, request_id: projectedAttempt.request_id };
-    writePairingReceipt(owner, receipt, null);
+    writePairingReceipt(owner, receipt);
     setResume(receipt);
   }, [attemptId, owner, pending, projectedAttempt, resume, waiting]);
 
@@ -288,7 +288,8 @@ export default function PairingReveal({ owner, closed, canCreate, onModeChange, 
           clearReveal();
           setAttempt(null);
           setResume(null);
-          setNotice({ text: 'We could not find a saved pairing request. Create a code when your IT team is ready.' });
+          setNotice({ text: closed ? 'We could not find a saved pairing request.'
+            : 'We could not find a saved pairing request. Create a code when your IT team is ready.' });
           return;
         }
         const backoff = Math.min(30, 2 ** ++failures);
@@ -300,12 +301,25 @@ export default function PairingReveal({ owner, closed, canCreate, onModeChange, 
     }
     timer = setTimeout(read, Math.max(0, nextRead - performance.now()));
     return () => { controller.abort(); clearTimeout(timer); };
-  }, [attemptId, clearReveal, nextRead, onModeChange, owner, pending, requestId, resume, tryRead, waiting]);
+  }, [attemptId, clearReveal, closed, nextRead, onModeChange, owner, pending, requestId, resume, tryRead, waiting]);
+
+  function resumeSharedReceipt(receipt: PairingReceipt) {
+    clearReveal();
+    setNotice(null);
+    setNextRead(0);
+    setResume(receipt);
+  }
 
   async function create() {
     const signal = visit.current?.signal;
     if (!canCreate || !signal || signal.aborted || resume || busy.current ||
         (notice?.waitUntil ?? 0) > performance.now()) return;
+    const previous = waiting && attempt ? { attempt_id: attempt.attempt_id, request_id: attempt.request_id } : null;
+    const saved = readPairingReceipt(owner);
+    if (saved && saved.request_id !== previous?.request_id) {
+      resumeSharedReceipt(saved);
+      return;
+    }
     let code: string;
     let requestId: string;
     try {
@@ -315,10 +329,13 @@ export default function PairingReveal({ owner, closed, canCreate, onModeChange, 
       setNotice({ text: 'This browser cannot create a secure pairing code. Try another browser.' });
       return;
     }
-    busy.current = true;
-    const previous = waiting && attempt ? { attempt_id: attempt.attempt_id, request_id: attempt.request_id } : null;
     const receipt = { request_id: requestId, ...(previous ? { attempt_id: previous.attempt_id } : {}) };
-    writePairingReceipt(owner, receipt);
+    const competingReceipt = writePairingReceipt(owner, receipt, saved?.request_id ?? null);
+    if (competingReceipt) {
+      resumeSharedReceipt(competingReceipt);
+      return;
+    }
+    busy.current = true;
     clearReveal();
     setNotice(null);
     setPending(true);
@@ -371,13 +388,16 @@ export default function PairingReveal({ owner, closed, canCreate, onModeChange, 
   const displayReveal = !closed && waiting && seconds > 0 && reveal;
   const coolingDown = waitUntil > Math.max(clock, performance.now());
   const retryRead = notice?.reading && (resume || waiting);
+  const canCreateAgain = !closed && (attempt?.state === 'expired' || attempt?.state === 'cancelled');
   return <>
     {notice && <p role="alert">{notice.text}</p>}
     {resume && !notice && <p role="status">Checking your previous pairing request…</p>}
     {waiting && !displayReveal && !resume && <p>{seconds > 0
       ? 'A pairing code is still active.' + (closed ? '' : ' If you no longer have it, replace it.')
       : 'The code has reached its time limit. We are checking whether your gateway connected.'}</p>}
-    {attempt && attempt.state !== 'waiting' && !notice && <p role="status">{terminalCopy[attempt.state]}</p>}
+    {attempt && attempt.state !== 'waiting' && !notice && <p role="status">
+      {terminalCopy[attempt.state]}{canCreateAgain && ' Create a new code when your IT team is ready.'}
+    </p>}
     {attempt?.state === 'paired' && isGatewayUuid(attempt.gateway_id) && <a className="block text-indigo-700 underline"
       href={`/dashboard/gateways/${encodeURIComponent(attempt.gateway_id)}`}>Open gateway</a>}
     {displayReveal && <section aria-label="Pairing code" className="rr-block space-y-2 rounded border bg-indigo-50 p-3" {...captureExclusions}>

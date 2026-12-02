@@ -117,13 +117,18 @@ const semver = new RegExp(
   '(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$',
 );
 
-function isHttpsUrl(value: unknown): boolean {
-  if (typeof value !== 'string' || !/^https:\/\/[^/\\\s]/i.test(value) || /[\\\s]/.test(value)) return false;
-  try {
-    return new URL(value).protocol === 'https:';
-  } catch {
-    return false;
-  }
+const releaseHttpsUrl = /^https:\/\/([A-Za-z0-9.-]{1,253})(?::([0-9]{1,5}))?(?:\/(?:[A-Za-z0-9._~!$&'()*+,;=:@/-]|%[0-9A-Fa-f]{2})*)?$/;
+const dnsLabel = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/;
+
+function isReleaseHttpsUrl(value: unknown): boolean {
+  // Match the backend's release pin validation before any URL normalization.
+  const match = typeof value === 'string' ? releaseHttpsUrl.exec(value) : null;
+  if (!match) return false;
+  const [, host, port] = match;
+  const labels = host.split('.');
+  const tld = labels[labels.length - 1];
+  return (port === undefined || (Number(port) >= 1 && Number(port) <= 65535)) &&
+    labels.length >= 2 && /^[A-Za-z]/.test(tld) && tld.toLowerCase() !== 'localhost' && labels.every(label => dnsLabel.test(label));
 }
 
 export function isGatewayRelease(value: unknown): value is GatewayRelease {
@@ -135,7 +140,7 @@ export function isGatewayRelease(value: unknown): value is GatewayRelease {
     ) &&
     typeof data.image === 'string' && /^ghcr\.io\/aidotmarket\/aim-gateway@sha256:[0-9a-f]{64}$/.test(data.image) &&
     data.image.trim() === data.image &&
-    [data.manifest_url, data.signature_url, data.install_guide_url].every(isHttpsUrl) &&
+    [data.manifest_url, data.signature_url, data.install_guide_url].every(isReleaseHttpsUrl) &&
     typeof data.onboarding_enabled === 'boolean' &&
     data.synthetic_protocol === 1;
 }

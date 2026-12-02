@@ -47,6 +47,7 @@ async function fixtures(context: BrowserContext, options: { mode?: 'legacy' | 'n
     saves: [] as unknown[],
     reads: [] as string[],
     missingReleaseField: null as keyof GatewayRelease | null,
+    releaseOverride: {} as Partial<GatewayRelease>,
     attempt,
   };
   const issuedTokens = new Set<string>();
@@ -105,7 +106,9 @@ async function fixtures(context: BrowserContext, options: { mode?: 'legacy' | 'n
           schema_version: 1, pairing_mode: state.mode, onboarding_enabled: options.preparation ?? false,
         });
       case 'GET /gateways/release-configuration': {
-        const payload: Partial<GatewayRelease> = { ...release, onboarding_enabled: options.preparation ?? false };
+        const payload: Partial<GatewayRelease> = {
+          ...release, onboarding_enabled: options.preparation ?? false, ...state.releaseOverride,
+        };
         if (state.missingReleaseField) delete payload[state.missingReleaseField];
         return respond(payload);
       }
@@ -246,6 +249,57 @@ for (const field of ['manifest_url', 'signature_url', 'gateway_version', 'minimu
   });
 }
 
+for (const field of ['manifest_url', 'signature_url', 'install_guide_url'] as const) {
+  test(`pairing blocks credentials and queries in ${field} until a successful retry`, async ({ context, page }) => {
+    const state = await fixtures(context);
+    const alert = page.getByRole('alert').filter({ hasText: 'We could not load the current installation guide.' });
+    const create = page.getByRole('button', { name: 'Create pairing code' });
+    const retry = page.getByRole('button', { name: 'Retry', exact: true });
+    state.releaseOverride[field] = 'https://user:dummy@example.invalid/i';
+    await page.goto(dashboard);
+    await expect(alert).toBeVisible();
+    await expect(create).toBeDisabled();
+    state.releaseOverride[field] = 'https://example.invalid/i?token=sample';
+    await retry.click();
+    await expect(alert).toBeVisible();
+    await expect(create).toBeDisabled();
+    expect(state.requests).toHaveLength(0);
+    delete state.releaseOverride[field];
+    await retry.click();
+    await expect(create).toBeEnabled();
+  });
+}
+
+test('a tab opened before creation resumes the shared attempt without spending another creation', async ({ context, page }) => {
+  const state = await fixtures(context, { preparation: false });
+  const otherTab = await context.newPage();
+  await Promise.all([page.goto(dashboard), otherTab.goto(dashboard)]);
+  const otherCreate = otherTab.getByRole('button', { name: 'Create pairing code' });
+  await expect(otherCreate).toBeEnabled();
+  await page.getByRole('button', { name: 'Create pairing code' }).click();
+  await expect(page.getByText(groupedCode, { exact: true })).toBeVisible();
+  const key = 'aim-gateway-pairing:' + gatewayId;
+  const receipt = { request_id: state.attempt.request_id, attempt_id: state.attempt.attempt_id };
+  expect(JSON.parse((await page.evaluate(key => localStorage.getItem(key), key))!)).toEqual(receipt);
+
+  await otherCreate.click();
+  await expect(otherTab.getByRole('button', { name: 'Replace pairing code' })).toBeEnabled();
+  await expect(otherTab.getByRole('region', { name: 'Pairing code' })).toHaveCount(0);
+  expect(state.reads).toContain(`/gateways/pairing-attempts/by-request/${receipt.request_id}`);
+  expect(state.requests).toHaveLength(1);
+  expect(JSON.parse((await page.evaluate(key => localStorage.getItem(key), key))!)).toEqual(receipt);
+
+  await Promise.all([page.close(), otherTab.close()]);
+  const freshTab = await context.newPage();
+  await freshTab.goto(dashboard);
+  await expect(freshTab.getByRole('button', { name: 'Replace pairing code' })).toBeEnabled();
+  await freshTab.getByRole('button', { name: 'Cancel pairing code' }).click();
+  await expect(freshTab.getByText(/You cancelled this pairing code/)).toBeVisible();
+  expect(state.attempt.state).toBe('cancelled');
+  expect(state.requests).toHaveLength(1);
+  expect(await freshTab.evaluate(key => localStorage.getItem(key), key)).toBeNull();
+});
+
 test('a new tab recovers the attempt with preparation disabled and replaces it on request', async ({ context, page }) => {
   const state = await fixtures(context);
   await page.goto(dashboard);
@@ -306,6 +360,7 @@ test('pairing-resume disables creation until capabilities load and handles closu
   await expect(pairing.getByText('A pairing code is still active.', { exact: true })).toBeVisible();
   await pairing.getByRole('button', { name: 'Cancel pairing code' }).click();
   await expect(pairing.getByText(/You cancelled this pairing code/)).toBeVisible();
+  await expect(pairing.getByText(/Create a new code when your IT team is ready/)).toHaveCount(0);
   expect(state.attempt.state).toBe('cancelled');
 });
 
@@ -339,6 +394,16 @@ for (const outcome of ['cancel', 'connect'] as const) {
     expect(state.requests).toHaveLength(0);
   });
 }
+
+test('legacy pairing can create even when preparation cannot load a release', async ({ context, page }) => {
+  const state = await fixtures(context, { mode: 'legacy', preparation: true });
+  state.missingReleaseField = 'install_guide_url';
+  await page.goto(dashboard);
+  await expect(page.getByText(/We could not load the current installation guide/)).toBeVisible();
+  await page.getByRole('button', { name: 'Create pairing code' }).click();
+  await expect(page.getByRole('region', { name: 'Pairing code' })).toBeVisible();
+  expect(state.legacyCreates).toBe(1);
+});
 
 test('pairing-resume keeps the exact legacy install text and refreshes after retirement', async ({ context, page }) => {
   const state = await fixtures(context, { mode: 'legacy' });
