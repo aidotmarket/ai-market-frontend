@@ -41,6 +41,8 @@ async function fixtures(context: BrowserContext, options: { mode?: 'legacy' | 'n
     retired: false,
     loseCreateResponse: false,
     rateLimit: false,
+    beforeCreate: undefined as (() => Promise<void>) | undefined,
+    staleAttemptRead: undefined as (() => Promise<void>) | undefined,
     requests: [] as { request_id: string; code: string; replace_attempt_id: string | null }[],
     legacyCreates: 0,
     starts: [] as unknown[],
@@ -130,6 +132,7 @@ async function fixtures(context: BrowserContext, options: { mode?: 'legacy' | 'n
       case 'POST /gateways/pairing-attempts': {
         const input = route.request().postDataJSON();
         state.requests.push(input);
+        await state.beforeCreate?.();
         if (state.creationCloses) return respond({ error: { code: 'pairing_creation_closed' } }, 503);
         if (state.rateLimit) return respond({ error: { code: 'pairing_rate_limited', details: {
           retry_at: new Date(time + 60_000).toISOString(), remaining_creations: 0,
@@ -141,12 +144,18 @@ async function fixtures(context: BrowserContext, options: { mode?: 'legacy' | 'n
         return respond(attempt, 201);
       }
     }
-    if (path === `/gateways/pairing-attempts/by-request/${attempt.request_id}`) {
+    if (path.startsWith('/gateways/pairing-attempts/by-request/')) {
       state.reads.push(path);
-      return respond(attempt);
+      return path.endsWith('/' + attempt.request_id) ? respond(attempt) : respond({}, 404);
     }
     if (path === `/gateways/pairing-attempts/${attempt.attempt_id}`) {
       state.reads.push(path);
+      if (method === 'GET' && state.staleAttemptRead) {
+        const finishRead = state.staleAttemptRead;
+        state.staleAttemptRead = undefined;
+        await finishRead();
+        return respond({}, 404);
+      }
       if (method === 'DELETE') attempt.state = 'cancelled';
       return respond(attempt, 200, { 'Retry-After': '2' });
     }
@@ -298,6 +307,116 @@ test('a tab opened before creation resumes the shared attempt without spending a
   expect(state.attempt.state).toBe('cancelled');
   expect(state.requests).toHaveLength(1);
   expect(await freshTab.evaluate(key => localStorage.getItem(key), key)).toBeNull();
+});
+
+const receiptKey = 'aim-gateway-pairing:' + gatewayId;
+
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+test('overlapping Creates share one POST even when recovery gets a 404 before it finishes', async ({ context, page }) => {
+  const state = await fixtures(context);
+  const post = deferred();
+  state.beforeCreate = () => post.promise;
+  const otherTab = await context.newPage();
+  await Promise.all([page.goto(dashboard), otherTab.goto(dashboard)]);
+  const create = (tab: typeof page) => tab.getByRole('button', { name: 'Create pairing code' });
+  await expect(create(page)).toBeEnabled();
+  await expect(create(otherTab)).toBeEnabled();
+
+  const lockName = 'aim-gateway-pairing-receipt:' + gatewayId;
+  await page.evaluate(name => new Promise<void>(held => {
+    void navigator.locks.request(name, () => new Promise<void>(release => {
+      window.addEventListener('release-test-lock', () => release(), { once: true });
+      held();
+    }));
+  }), lockName);
+  const queuedClaims = () => page.evaluate(async name =>
+    (await navigator.locks.query()).pending?.filter(lock => lock.name === name).length, lockName);
+  const releaseLock = () => page.evaluate(() => window.dispatchEvent(new Event('release-test-lock')));
+
+  try {
+    await create(page).click();
+    await expect.poll(queuedClaims).toBe(1);
+    await create(otherTab).click();
+    await expect.poll(queuedClaims).toBe(2);
+    expect(state.requests).toHaveLength(0);
+
+    const notFound = otherTab.waitForResponse(response =>
+      new URL(response.url()).pathname.includes('/pairing-attempts/by-request/') && response.status() === 404);
+    await releaseLock();
+    const response = await notFound;
+    await expect.poll(() => state.requests.length).toBe(1);
+    const { request_id } = state.requests[0];
+    const lookup = '/gateways/pairing-attempts/by-request/' + request_id;
+    expect(new URL(response.url()).pathname).toContain(lookup);
+    await expect.poll(() => state.reads.filter(path => path === lookup).length).toBeGreaterThanOrEqual(2);
+    await expect(otherTab.getByText('Checking your previous pairing request…')).toBeVisible();
+    await expect.poll(() => otherTab.evaluate(key => JSON.parse(localStorage.getItem(key) ?? 'null'), receiptKey))
+      .toEqual({ request_id, pending_until: expect.any(Number) });
+  } finally {
+    post.resolve();
+    await releaseLock();
+  }
+
+  await expect(page.getByRole('region', { name: 'Pairing code' })).toBeVisible();
+  await expect(otherTab.getByRole('button', { name: 'Replace pairing code' })).toBeEnabled();
+  const freshTab = await context.newPage();
+  await freshTab.goto(dashboard);
+  await expect(freshTab.getByRole('button', { name: 'Replace pairing code' })).toBeEnabled();
+  expect(await freshTab.evaluate(key => JSON.parse(localStorage.getItem(key) ?? 'null'), receiptKey)).toEqual({
+    request_id: state.attempt.request_id, attempt_id: state.attempt.attempt_id,
+  });
+  expect(state.requests).toHaveLength(1);
+});
+
+test('a stale lookup cannot remove a replacement receipt while its POST is pending', async ({ context, page }) => {
+  const state = await fixtures(context);
+  state.attempt.request_id = randomUUID();
+  const previous = { request_id: state.attempt.request_id, attempt_id: state.attempt.attempt_id };
+  await context.addInitScript(({ key, receipt }) => {
+    if (!localStorage.getItem(key)) localStorage.setItem(key, JSON.stringify(receipt));
+  }, { key: receiptKey, receipt: previous });
+  const staleTab = await context.newPage();
+  await staleTab.goto(dashboard);
+  const replace = (tab: typeof page) => tab.getByRole('button', { name: 'Replace pairing code' });
+  await expect(replace(staleTab)).toBeEnabled();
+
+  const staleRead = deferred();
+  const staleReadStarted = deferred();
+  state.staleAttemptRead = () => {
+    staleReadStarted.resolve();
+    return staleRead.promise;
+  };
+  const post = deferred();
+  state.beforeCreate = () => post.promise;
+  try {
+    await staleReadStarted.promise;
+    await page.goto(dashboard);
+    await replace(page).click();
+    await expect.poll(() => state.requests.length).toBe(1);
+    const { request_id } = state.requests[0];
+
+    staleRead.resolve();
+    await expect(staleTab.getByText('Checking your previous pairing request…')).toBeVisible();
+    await expect.poll(() => state.reads).toContain('/gateways/pairing-attempts/by-request/' + request_id);
+    expect(await staleTab.evaluate(key => JSON.parse(localStorage.getItem(key) ?? 'null'), receiptKey)).toEqual({
+      request_id, attempt_id: previous.attempt_id, pending_until: expect.any(Number),
+    });
+  } finally {
+    staleRead.resolve();
+    post.resolve();
+  }
+
+  await expect(page.getByRole('region', { name: 'Pairing code' })).toBeVisible();
+  await expect(replace(staleTab)).toBeEnabled();
+  expect(await staleTab.evaluate(key => JSON.parse(localStorage.getItem(key) ?? 'null'), receiptKey)).toEqual({
+    request_id: state.attempt.request_id, attempt_id: state.attempt.attempt_id,
+  });
+  expect(state.requests).toEqual([{ request_id: state.attempt.request_id, replace_attempt_id: previous.attempt_id, code }]);
 });
 
 test('a new tab recovers the attempt with preparation disabled and replaces it on request', async ({ context, page }) => {

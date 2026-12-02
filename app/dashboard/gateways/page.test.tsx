@@ -6,7 +6,7 @@ import GatewaysPage from './page';
 import { gateway } from './fixtures';
 import type { User } from '@/types';
 import type { GatewayRelease, PairingAttempt } from '@/types/sellerGateway';
-import { writePairingReceipt } from '@/lib/gateway-access';
+import { withPairingReceipt } from '@/lib/gateway-access';
 
 const mocks = vi.hoisted(() => ({
   capabilities: vi.fn(), list: vi.fn(), pair: vi.fn(), pairingCapabilities: vi.fn(),
@@ -94,7 +94,7 @@ it('recovers a saved waiting attempt on first load while creation is closed and 
   mocks.pairingCapabilities.mockResolvedValue({ schema_version: 1, pairing_mode: 'closed', onboarding_enabled: false });
   mocks.byRequest.mockResolvedValue({ data: waitingAttempt, retryAfter: 2 });
   mocks.cancelAttempt.mockResolvedValue({ data: { ...waitingAttempt, state: 'cancelled' }, retryAfter: null });
-  writePairingReceipt('seller', waitingAttempt);
+  await withPairingReceipt('seller', (_, save) => save(waitingAttempt));
   render(<GatewaysPage />);
   await screen.findByText(paused);
   await screen.findByText('A pairing code is still active.');
@@ -141,9 +141,9 @@ it('uses the shared receipt to replace an attempt in a new tab with preparation 
   await waitFor(() => expect(button('Replace pairing code').disabled).toBe(false));
   expect(screen.queryByRole('region', { name: 'Pairing code' })).toBeNull();
   fireEvent.click(button('Replace pairing code'));
-  expect(mocks.createAttempt).toHaveBeenLastCalledWith(
+  await waitFor(() => expect(mocks.createAttempt).toHaveBeenLastCalledWith(
     expect.objectContaining({ replace_attempt_id: waitingAttempt.attempt_id }), expect.any(AbortSignal),
-  );
+  ));
   await screen.findByRole('region', { name: 'Pairing code' });
 });
 

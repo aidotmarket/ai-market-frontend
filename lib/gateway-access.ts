@@ -38,55 +38,99 @@ export async function loadGatewayAccess(): Promise<GatewayAccess> {
   }
 }
 
-export type PairingReceipt = { request_id: string; attempt_id?: string };
+export type PairingReceipt = { request_id: string; attempt_id?: string; pending_until?: number };
 
 const receiptPrefix = 'aim-gateway-pairing:';
+const receiptQueues = new Map<string, Promise<void>>();
+
+function withReceiptLock<T>(owner: string, operation: () => T): Promise<T> {
+  const locks = globalThis.navigator?.locks;
+  if (typeof locks?.request === 'function') {
+    return locks.request('aim-gateway-pairing-receipt:' + owner, operation);
+  }
+
+  const result = (receiptQueues.get(owner) ?? Promise.resolve()).then(operation);
+  const tail = result.then(() => {}, () => {});
+  receiptQueues.set(owner, tail);
+  void tail.then(() => {
+    if (receiptQueues.get(owner) === tail) receiptQueues.delete(owner);
+  });
+  return result;
+}
 
 function canonicalReceipt(value: unknown): PairingReceipt | null {
   if (!value || typeof value !== 'object') return null;
-  const { request_id, attempt_id } = value as Record<string, unknown>;
+  const { request_id, attempt_id, pending_until } = value as Record<string, unknown>;
   if (!isGatewayUuid(request_id)) return null;
-  if (attempt_id === undefined) return { request_id };
-  if (!isGatewayUuid(attempt_id)) return null;
-  return { request_id, attempt_id };
+  const receipt: PairingReceipt = { request_id };
+  if (attempt_id !== undefined) {
+    if (!isGatewayUuid(attempt_id)) return null;
+    receipt.attempt_id = attempt_id;
+  }
+  if (typeof pending_until === 'number' && Number.isSafeInteger(pending_until) && pending_until > 0) {
+    receipt.pending_until = pending_until;
+  }
+  return receipt;
 }
 
-export function readPairingReceipt(owner: string): PairingReceipt | null {
-  const key = receiptPrefix + owner;
-  try {
-    const saved = localStorage.getItem(key);
-    if (saved !== null) return canonicalReceipt(JSON.parse(saved));
-    const previous = canonicalReceipt(JSON.parse(sessionStorage.getItem(key) ?? 'null'));
-    return previous ? writePairingReceipt(owner, previous) ?? previous : null;
-  } catch { /* Storage can be blocked. */ }
-  return null;
-}
-
-export function writePairingReceipt(owner: string, receipt: PairingReceipt | null, expectedRequestId: string | null = null): PairingReceipt | null {
-  if (authSessionIdentity(useAuthStore.getState()) !== owner) return null;
+function savePairingReceipt(owner: string, receipt: PairingReceipt | null): void {
+  if (authSessionIdentity(useAuthStore.getState()) !== owner) return;
   const key = receiptPrefix + owner;
   const value = canonicalReceipt(receipt);
-  try { sessionStorage.removeItem(key); } catch { /* An older receipt may be inaccessible. */ }
   try {
-    // Return a competing receipt so a tab can resume it instead of creating another attempt.
-    const saved = localStorage.getItem(key);
-    let current = null;
-    try { current = canonicalReceipt(JSON.parse(saved ?? 'null')); } catch { /* An invalid receipt can be replaced. */ }
-    if ((current?.request_id ?? null) !== expectedRequestId) return current;
     if (value) localStorage.setItem(key, JSON.stringify(value));
     else localStorage.removeItem(key);
   } catch { /* Pairing can continue in this visit. */ }
-  return null;
+  try { sessionStorage.removeItem(key); } catch { /* An older receipt may be inaccessible. */ }
 }
 
-function retainPairingReceipt(owner: string | null): void {
+// Keep storage reads and any dependent writes together. Network requests run outside the lock.
+export function withPairingReceipt<T>(owner: string,
+  operation: (current: PairingReceipt | null, save: (receipt: PairingReceipt | null) => void) => T,
+): Promise<T> {
+  return withReceiptLock(owner, () => {
+    const save = (receipt: PairingReceipt | null) => savePairingReceipt(owner, receipt);
+    let current = null;
+    if (authSessionIdentity(useAuthStore.getState()) === owner) {
+      const key = receiptPrefix + owner;
+      try {
+        const saved = localStorage.getItem(key);
+        current = canonicalReceipt(JSON.parse(saved ?? sessionStorage.getItem(key) ?? 'null'));
+        if (saved === null && current) save(current);
+      } catch { /* Storage can be blocked or malformed. */ }
+    }
+    return operation(current, save);
+  });
+}
+
+export function readPairingReceipt(owner: string): Promise<PairingReceipt | null> {
+  return withPairingReceipt(owner, current => current);
+}
+
+export function writePairingReceipt(owner: string, receipt: PairingReceipt | null, expectedRequestId: string): Promise<void> {
+  return withPairingReceipt(owner, (current, save) => {
+    if (current?.request_id === expectedRequestId) save(receipt);
+  });
+}
+
+function retainPairingReceipt(owner: string | null, prior?: string | null): void {
+  const staleOwners = new Set<string>();
+  if (prior) staleOwners.add(prior);
   for (const storageName of ['localStorage', 'sessionStorage'] as const) {
     try {
-      const storage = window[storageName];
-      for (const key of Object.keys(storage)) {
-        if (key.startsWith(receiptPrefix) && (!owner || key !== receiptPrefix + owner)) storage.removeItem(key);
+      for (const key of Object.keys(window[storageName])) {
+        if (key.startsWith(receiptPrefix) && (owner === null || key !== receiptPrefix + owner)) {
+          staleOwners.add(key.slice(receiptPrefix.length));
+        }
       }
     } catch { /* Storage can be blocked. */ }
+  }
+  for (const staleOwner of staleOwners) {
+    void withReceiptLock(staleOwner, () => {
+      for (const storageName of ['localStorage', 'sessionStorage'] as const) {
+        try { window[storageName].removeItem(receiptPrefix + staleOwner); } catch { /* Storage can be blocked. */ }
+      }
+    });
   }
 }
 
@@ -100,6 +144,6 @@ export function trackPairingReceiptOwner(owner: string | null): void {
   useAuthStore.subscribe((state, previous) => {
     const current = authSessionIdentity(state);
     const prior = authSessionIdentity(previous);
-    if (current !== prior) retainPairingReceipt(prior ? null : current);
+    if (current !== prior) retainPairingReceipt(prior ? null : current, prior);
   });
 }
