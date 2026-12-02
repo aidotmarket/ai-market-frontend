@@ -234,11 +234,19 @@ export default function PairingReveal({ owner, closed, canCreate, onModeChange, 
   const acceptRef = useRef(accept);
   useLayoutEffect(() => { acceptRef.current = accept; });
 
-  const acceptPaired = useCallback((result: WithRetry<PairingAttempt>) => {
+  const acceptPaired = useCallback((result: WithRetry<PairingAttempt>, expectedRequestId: string, ownsCreateLock = false) => {
     setNotice(null);
     acceptRef.current(result);
     // The server confirmed pairing. Receipt cleanup is best effort.
-    void withPairingReceipt(owner, (current, save) => current?.request_id === result.data.request_id && save(null));
+    void withPairingReceipt(owner, async (current, save) => {
+      if (current?.request_id !== expectedRequestId) return;
+      if (!ownsCreateLock && current.pending_until && result.data.request_id !== expectedRequestId) {
+        // A fallback read can find the previous attempt while its replacement still owns the claim.
+        await withPairingRequestLock(owner, expectedRequestId, 'create', () => { save(null); });
+      } else {
+        save(null);
+      }
+    }).catch(() => { /* Keep the paired state even if storage coordination fails. */ });
   }, [owner]);
 
   const initialRead = resume === undefined ? tryRead : null;
@@ -320,16 +328,25 @@ export default function PairingReveal({ owner, closed, canCreate, onModeChange, 
     }
 
     function coordinationError() {
-      if (!stopped()) setNotice({ text: claimError, reading: true });
+      if (stopped()) return;
+      clearReveal();
+      setNotice({ text: claimError, reading: true });
     }
 
-    async function read() {
+    function retryKnownAttempt(result: WithRetry<PairingAttempt> | null) {
+      if (!resume && attemptId) {
+        const delay = Math.max(2, result?.retryAfter ?? 0, result?.data.retry_after_seconds ?? 0);
+        timer = setTimeout(read, delay * 1000);
+      }
+    }
+
+    const read = async () => {
       if (stopped()) return;
       const saved = await readPairingReceipt(owner);
       if (stopped()) return;
       if (saved === undefined) {
         coordinationError();
-        return;
+        if (resume || !attemptId) return;
       }
       if (saved && saved.request_id !== expectedRequestId) {
         resumeSharedReceipt(saved);
@@ -345,10 +362,15 @@ export default function PairingReveal({ owner, closed, canCreate, onModeChange, 
 
       // The POST may have completed or a replacement may have claimed storage while the GET was outstanding.
       function settle(result: WithRetry<PairingAttempt> | null) {
+        if (saved === undefined) {
+          retryKnownAttempt(result);
+          return;
+        }
         return withPairingReceipt(owner, async (current, save) => {
           if (stopped()) return;
           if (current === undefined) {
             coordinationError();
+            retryKnownAttempt(result);
             return;
           }
           if (current && current.request_id !== expectedRequestId) {
@@ -415,7 +437,7 @@ export default function PairingReveal({ owner, closed, canCreate, onModeChange, 
           }
         } else if (attemptId) result = await getPairingAttempt(attemptId, controller.signal);
         if (result && !stopped()) {
-          if (result.data.state === 'paired') acceptPaired(result);
+          if (result.data.state === 'paired') acceptPaired(result, expectedRequestId);
           else await settle(result);
         }
       } catch (error) {
@@ -432,7 +454,7 @@ export default function PairingReveal({ owner, closed, canCreate, onModeChange, 
         setNotice({ ...notice, waitUntil: retryAt, reading: true });
         timer = setTimeout(read, Math.max(0, retryAt - performance.now()));
       }
-    }
+    };
     timer = setTimeout(read, Math.max(0, nextRead - performance.now()));
     return () => { controller.abort(); clearTimeout(timer); };
   }, [acceptPaired, attemptId, clearReveal, closed, nextRead, onModeChange, owner, pending, requestId, resume, resumeSharedReceipt, tryRead, waiting]);
@@ -517,7 +539,7 @@ export default function PairingReveal({ owner, closed, canCreate, onModeChange, 
         stopRenewing();
         if (signal.aborted) return;
         if (result.data.state === 'paired') {
-          acceptPaired(result);
+          acceptPaired(result, requestId, true);
           return;
         }
         const confirmed = receiptForAttempt(result.data);
@@ -586,7 +608,7 @@ export default function PairingReveal({ owner, closed, canCreate, onModeChange, 
       const result = await cancelPairingAttempt(attemptId, signal);
       if (signal.aborted) return;
       if (result.data.state === 'paired') {
-        acceptPaired(result);
+        acceptPaired(result, requestId);
         return;
       }
       await writePairingReceipt(owner, receiptForAttempt(result.data), requestId, intent);

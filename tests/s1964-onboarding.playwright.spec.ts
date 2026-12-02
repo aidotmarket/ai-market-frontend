@@ -684,6 +684,116 @@ test('a failed Cancel allows another attempt but suppresses a delayed Create rev
   }
 });
 
+for (const claim of ['expired', 'locked', 'superseded'] as const) {
+  test(`pairing recovery handles the ${claim} replacement claim`, async ({ context, page }) => {
+    const state = await fixtures(context);
+    state.attempt.request_id = randomUUID();
+    const receipt = {
+      request_id: randomUUID(), attempt_id: state.attempt.attempt_id, pending_until: Date.now() - 1000,
+    };
+    const newer = { request_id: randomUUID(), pending_until: Date.now() + 30_000 };
+    await page.addInitScript(({ key, receipt }) => localStorage.setItem(key, JSON.stringify(receipt)),
+      { key: receiptKey, receipt });
+
+    const readStarted = deferred();
+    const statusReply = deferred();
+    await page.route(`**/api/v1/gateways/pairing-attempts/${receipt.attempt_id}`, async route => {
+      readStarted.resolve();
+      await statusReply.promise;
+      await route.fallback();
+    });
+
+    try {
+      await page.goto(dashboard);
+      const gatewayList = page.getByRole('region', { name: 'Your gateways' });
+      await expect(gatewayList.getByRole('link', { name: 'Existing gateway' })).toBeVisible();
+      const initialGatewayReads = state.gatewayListReads;
+      await readStarted.promise;
+      expect(state.reads).toContain('/gateways/pairing-attempts/by-request/' + receipt.request_id);
+      if (claim === 'locked') {
+        await page.evaluate(lockName => new Promise<void>(ready => {
+          void navigator.locks.request(lockName, () => new Promise<void>(release => {
+            window.addEventListener('release-test-lock', () => release(), { once: true });
+            ready();
+          }));
+        }), `aim-gateway-pairing-receipt:${gatewayId}:create:${receipt.request_id}`);
+      } else if (claim === 'superseded') {
+        await page.evaluate(({ key, newer }) => localStorage.setItem(key, JSON.stringify(newer)),
+          { key: receiptKey, newer });
+      }
+
+      state.attempt.state = 'paired';
+      state.attempt.gateway_id = gatewayId;
+      statusReply.resolve();
+      await expect(page.getByText(/Your gateway connected/)).toBeVisible();
+      await expect(gatewayList.getByRole('link', { name: 'Connected gateway' })).toBeVisible();
+      expect(state.gatewayListReads).toBe(initialGatewayReads + 1);
+      expect(state.requests).toHaveLength(0);
+
+      const saved = await page.evaluate(({ key, lockName }) =>
+        navigator.locks.request(lockName, () => localStorage.getItem(key)),
+      { key: receiptKey, lockName: 'aim-gateway-pairing-receipt:' + gatewayId });
+      if (claim === 'expired') {
+        expect(saved).toBeNull();
+        await page.getByRole('button', { name: 'Create pairing code' }).click();
+        await expect(page.getByText(groupedCode, { exact: true })).toBeVisible();
+        expect(state.requests).toHaveLength(1);
+      } else {
+        expect(saved).toBe(JSON.stringify(claim === 'locked' ? receipt : newer));
+      }
+    } finally {
+      statusReply.resolve();
+      if (claim === 'locked') await page.evaluate(() => window.dispatchEvent(new Event('release-test-lock')));
+    }
+  });
+}
+
+test('a receipt read failure hides the code while status polling can still confirm pairing', async ({ context, page }) => {
+  const state = await fixtures(context);
+  await page.clock.install();
+  await page.goto(dashboard);
+  const gatewayList = page.getByRole('region', { name: 'Your gateways' });
+  await expect(gatewayList.getByRole('link', { name: 'Existing gateway' })).toBeVisible();
+  const initialGatewayReads = state.gatewayListReads;
+  await page.getByRole('button', { name: 'Create pairing code' }).click();
+  const reveal = page.getByRole('region', { name: 'Pairing code' });
+  await expect(reveal.getByText(groupedCode, { exact: true })).toBeVisible();
+  expect(state.requests).toHaveLength(1);
+  const statusPath = `/gateways/pairing-attempts/${state.attempt.attempt_id}`;
+
+  const statusReply = deferred();
+  const waitingAttempt = { ...state.attempt };
+  await page.route(`**/api/v1${statusPath}`, async route => {
+    await statusReply.promise;
+    await route.fulfill({ json: waitingAttempt });
+  }, { times: 1 });
+  try {
+    await page.evaluate(key => {
+      const getItem = Storage.prototype.getItem;
+      Storage.prototype.getItem = function (name) {
+        if (this === localStorage && name === key) throw new DOMException('Storage unavailable', 'SecurityError');
+        return getItem.call(this, name);
+      };
+    }, receiptKey);
+    await page.clock.fastForward(2_000);
+    await expect(reveal).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Retry status check' })).toBeVisible();
+    expect(state.gatewayListReads).toBe(initialGatewayReads);
+
+    state.attempt.state = 'paired';
+    state.attempt.gateway_id = gatewayId;
+    statusReply.resolve();
+    await expect(page.getByText(/Your gateway connected/)).toBeVisible();
+    await expect(gatewayList.getByRole('link', { name: 'Connected gateway' })).toBeVisible();
+    expect(state.reads).toContain(statusPath);
+    await page.clock.fastForward(10_000);
+    expect(state.gatewayListReads).toBe(initialGatewayReads + 1);
+    expect(state.requests).toHaveLength(1);
+  } finally {
+    statusReply.resolve();
+  }
+});
+
 test('a confirmed pairing removes the visible code and refreshes gateways once if receipt cleanup fails', async ({ context, page }) => {
   const state = await fixtures(context);
   await page.clock.install();
