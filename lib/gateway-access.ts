@@ -38,7 +38,13 @@ export async function loadGatewayAccess(): Promise<GatewayAccess> {
   }
 }
 
-export type PairingReceipt = { request_id: string; attempt_id?: string; pending_until?: number; cancelling?: string };
+export type PairingReceipt = {
+  request_id: string;
+  attempt_id?: string;
+  pending_until?: number;
+  cancelling?: string;
+  reveal_suppressed?: true;
+};
 
 const receiptPrefix = 'aim-gateway-pairing:';
 const receiptLockPrefix = 'aim-gateway-pairing-receipt:';
@@ -61,7 +67,7 @@ async function withReceiptLock<T>(owner: string, operation: (locked: boolean) =>
 
 function canonicalReceipt(value: unknown): PairingReceipt | null {
   if (!value || typeof value !== 'object') return null;
-  const { request_id, attempt_id, pending_until, cancelling } = value as Record<string, unknown>;
+  const { request_id, attempt_id, pending_until, cancelling, reveal_suppressed } = value as Record<string, unknown>;
   if (!isGatewayUuid(request_id)) return null;
   const receipt: PairingReceipt = { request_id };
   if (attempt_id !== undefined) {
@@ -72,6 +78,7 @@ function canonicalReceipt(value: unknown): PairingReceipt | null {
     receipt.pending_until = pending_until;
   }
   if (isGatewayUuid(cancelling)) receipt.cancelling = cancelling;
+  if (reveal_suppressed === true || receipt.cancelling) receipt.reveal_suppressed = true;
   return receipt;
 }
 
@@ -97,27 +104,34 @@ function savePairingReceipt(owner: string, receipt: PairingReceipt | null): bool
 }
 
 // Keep storage reads and any dependent writes together. Network requests run outside this lock.
+// An unreadable receipt is undefined. A missing receipt is null.
 export function withPairingReceipt<T>(owner: string,
-  operation: (current: PairingReceipt | null, save: (receipt: PairingReceipt | null) => boolean) => T,
+  operation: (current: PairingReceipt | null | undefined, save: (receipt: PairingReceipt | null) => boolean) => T,
 ): Promise<T> {
   return withReceiptLock(owner, locked => {
-    let sharedReadable = false;
-    const save = (receipt: PairingReceipt | null) => locked && sharedReadable && savePairingReceipt(owner, receipt);
-    let current = null;
+    let current: PairingReceipt | null = null;
+    const save = (receipt: PairingReceipt | null) => locked && savePairingReceipt(owner,
+      receipt && current?.reveal_suppressed && receipt.request_id === current.request_id
+        ? { ...receipt, reveal_suppressed: true }
+        : receipt);
     if (authSessionIdentity(useAuthStore.getState()) === owner) {
       const key = receiptPrefix + owner;
+      let saved: string | null;
       try {
-        const saved = localStorage.getItem(key);
-        sharedReadable = true;
+        saved = localStorage.getItem(key);
+      } catch {
+        return operation(undefined, () => false);
+      }
+      try {
         current = canonicalReceipt(JSON.parse(saved ?? sessionStorage.getItem(key) ?? 'null'));
-        if (saved === null && current) save(current);
-      } catch { /* Storage can be blocked or malformed. */ }
+      } catch { /* Ignore malformed or inaccessible legacy receipts. */ }
+      if (saved === null && current) save(current);
     }
     return operation(current, save);
   });
 }
 
-export function readPairingReceipt(owner: string): Promise<PairingReceipt | null> {
+export function readPairingReceipt(owner: string): Promise<PairingReceipt | null | undefined> {
   return withPairingReceipt(owner, current => current);
 }
 
