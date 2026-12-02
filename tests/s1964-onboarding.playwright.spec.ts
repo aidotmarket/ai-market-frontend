@@ -43,6 +43,8 @@ async function fixtures(context: BrowserContext, options: { mode?: 'legacy' | 'n
     rateLimit: false,
     beforeCreate: undefined as (() => Promise<void>) | undefined,
     afterCreate: undefined as (() => Promise<void>) | undefined,
+    cancelFails: false,
+    afterCancel: undefined as (() => Promise<void>) | undefined,
     staleAttemptRead: undefined as (() => Promise<void>) | undefined,
     requests: [] as { request_id: string; code: string; replace_attempt_id: string | null }[],
     legacyCreates: 0,
@@ -159,7 +161,11 @@ async function fixtures(context: BrowserContext, options: { mode?: 'legacy' | 'n
         await finishRead();
         return respond({}, 404);
       }
-      if (method === 'DELETE') attempt.state = 'cancelled';
+      if (method === 'DELETE') {
+        if (state.cancelFails) return respond({}, 500);
+        attempt.state = 'cancelled';
+        await state.afterCancel?.();
+      }
       return respond(attempt, 200, { 'Retry-After': '2' });
     }
     return respond({}, 404);
@@ -411,6 +417,37 @@ test('a slow Create keeps its claim beyond the original expiry through another t
   expect(state.requests).toHaveLength(1);
 });
 
+test('a Create keeps its expired claim without a heartbeat until the POST finishes', async ({ context, page }) => {
+  const state = await fixtures(context);
+  const post = deferred();
+  state.beforeCreate = () => post.promise;
+  const observer = await context.newPage();
+  await Promise.all([page.goto(dashboard), observer.goto(dashboard)]);
+  const saved = () => observer.evaluate(key => JSON.parse(localStorage.getItem(key) ?? 'null'), receiptKey);
+  try {
+    await page.getByRole('button', { name: 'Create pairing code' }).click();
+    await expect.poll(() => state.requests.length).toBe(1);
+    const receipt = await saved();
+    await observer.evaluate(expiredAt => {
+      Date.now = () => expiredAt;
+    }, receipt.pending_until + 1000);
+
+    await observer.getByRole('button', { name: 'Create pairing code' }).click();
+    const lookup = '/gateways/pairing-attempts/by-request/' + receipt.request_id;
+    await expect.poll(() => state.reads.filter(path => path === lookup).length).toBeGreaterThanOrEqual(2);
+    await expect(observer.getByText('Checking your previous pairing request…')).toBeVisible();
+    await expect(observer.getByRole('button', { name: 'Create pairing code' })).toBeDisabled();
+    expect(await saved()).toEqual(receipt);
+    expect(state.requests).toHaveLength(1);
+  } finally {
+    post.resolve();
+  }
+  await expect(page.getByText(groupedCode, { exact: true })).toBeVisible();
+  await expect(observer.getByRole('button', { name: 'Replace pairing code' })).toBeEnabled();
+  await expect(observer.getByRole('region', { name: 'Pairing code' })).toHaveCount(0);
+  expect(state.requests).toHaveLength(1);
+});
+
 test('tabs stop checking an abandoned claim after another tab clears it', async ({ context, page }) => {
   const state = await fixtures(context);
   const receipt = { request_id: randomUUID(), pending_until: Date.now() + 30_000 };
@@ -455,6 +492,50 @@ for (const lockFailure of ['unavailable', 'rejected'] as const) {
   });
 }
 
+for (const failure of ['rejected lock', 'failed storage removal'] as const) {
+  test(`an expired receipt reports a ${failure} and can be cleared on retry`, async ({ context, page }) => {
+    const state = await fixtures(context);
+    const receipt = { request_id: randomUUID(), pending_until: Date.now() - 1000 };
+    await page.addInitScript(({ failure, key, lockName, receipt }) => {
+      localStorage.setItem(key, JSON.stringify(receipt));
+      const removeItem = Storage.prototype.removeItem;
+      if (failure === 'rejected lock') {
+        const locks = navigator.locks;
+        Object.defineProperty(navigator, 'locks', {
+          configurable: true,
+          value: {
+            request: (name: string, ...args: unknown[]) => name === lockName
+              ? Promise.reject(new DOMException('Lock unavailable', 'SecurityError'))
+              : Reflect.apply(locks.request, locks, [name, ...args]),
+          },
+        });
+      } else {
+        Storage.prototype.removeItem = function (name) {
+          if (this === localStorage && name === key) throw new DOMException('Storage unavailable', 'SecurityError');
+          removeItem.call(this, name);
+        };
+      }
+      window.addEventListener('restore-test-coordination', () => {
+        Reflect.deleteProperty(navigator, 'locks');
+        Storage.prototype.removeItem = removeItem;
+      }, { once: true });
+    }, { failure, key: receiptKey, lockName: 'aim-gateway-pairing-receipt:' + gatewayId, receipt });
+    await page.goto(dashboard);
+    const pairing = page.getByRole('region', { name: 'Connect a gateway' });
+    await expect(pairing.getByRole('alert')).toContainText('could not share the pairing request across tabs');
+    expect(await page.evaluate(key => localStorage.getItem(key), receiptKey)).toBe(JSON.stringify(receipt));
+    expect(state.requests).toHaveLength(0);
+
+    await page.evaluate(() => window.dispatchEvent(new Event('restore-test-coordination')));
+    await pairing.getByRole('button', { name: 'Retry status check' }).click();
+    await expect(pairing.getByRole('alert')).toContainText('We could not find a saved pairing request.');
+    expect(await page.evaluate(key => localStorage.getItem(key), receiptKey)).toBeNull();
+    await pairing.getByRole('button', { name: 'Retry', exact: true }).click();
+    await expect(page.getByText(groupedCode, { exact: true })).toBeVisible();
+    expect(state.requests).toHaveLength(1);
+  });
+}
+
 for (const writeFailure of ['throws', 'drops the write'] as const) {
   test(`Create requires storage readback when setItem ${writeFailure}`, async ({ context, page }) => {
     const state = await fixtures(context);
@@ -483,11 +564,17 @@ for (const writeFailure of ['throws', 'drops the write'] as const) {
 
 test('a delayed Create response never reveals a code cancelled in another tab', async ({ context, page }) => {
   const state = await fixtures(context);
-  const response = deferred();
-  const committed = deferred();
+  const createResponse = deferred();
+  const createCommitted = deferred();
+  const cancelResponse = deferred();
+  const cancelCommitted = deferred();
   state.afterCreate = () => {
-    committed.resolve();
-    return response.promise;
+    createCommitted.resolve();
+    return createResponse.promise;
+  };
+  state.afterCancel = () => {
+    cancelCommitted.resolve();
+    return cancelResponse.promise;
   };
   await page.addInitScript(code => {
     const record = () => {
@@ -496,21 +583,51 @@ test('a delayed Create response never reveals a code cancelled in another tab', 
     new MutationObserver(record).observe(document, { childList: true, subtree: true, characterData: true });
   }, groupedCode);
   await page.goto(dashboard);
+  const otherTab = await context.newPage();
   try {
     await page.getByRole('button', { name: 'Create pairing code' }).click();
-    await committed.promise;
-    const otherTab = await context.newPage();
+    await createCommitted.promise;
     await otherTab.goto(dashboard);
     await otherTab.getByRole('button', { name: 'Cancel pairing code' }).click();
-    await expect(otherTab.getByText(/You cancelled this pairing code/)).toBeVisible();
-    expect(await otherTab.evaluate(key => localStorage.getItem(key), receiptKey)).toBeNull();
+    await cancelCommitted.promise;
+    expect(await otherTab.evaluate(key => JSON.parse(localStorage.getItem(key) ?? 'null'), receiptKey))
+      .toMatchObject({ request_id: state.attempt.request_id, cancelling: expect.any(String) });
+
+    createResponse.resolve();
+    await expect(page.getByText(/You cancelled this pairing code/)).toBeVisible();
+    await expect(otherTab.getByRole('button', { name: 'Cancel pairing code' })).toBeDisabled();
+    await expect(page.getByRole('region', { name: 'Pairing code' })).toHaveCount(0);
+    expect(await page.evaluate(() => window.name)).toBe('');
   } finally {
-    response.resolve();
+    createResponse.resolve();
+    cancelResponse.resolve();
   }
-  await expect(page.getByRole('button', { name: 'Create pairing code' })).toBeEnabled();
-  await expect(page.getByRole('region', { name: 'Pairing code' })).toHaveCount(0);
+  await expect(otherTab.getByText(/You cancelled this pairing code/)).toBeVisible();
+  expect(await otherTab.evaluate(key => localStorage.getItem(key), receiptKey)).toBeNull();
   expect(await page.evaluate(() => window.name)).toBe('');
   expect(state.requests).toHaveLength(1);
+});
+
+test('a failed Cancel clears its intent after confirming the attempt is still waiting', async ({ context, page }) => {
+  const state = await fixtures(context);
+  const otherTab = await context.newPage();
+  await page.goto(dashboard);
+  await page.getByRole('button', { name: 'Create pairing code' }).click();
+  await expect(page.getByText(groupedCode, { exact: true })).toBeVisible();
+  await otherTab.goto(dashboard);
+  const pairing = otherTab.getByRole('region', { name: 'Connect a gateway' });
+  const cancel = pairing.getByRole('button', { name: 'Cancel pairing code' });
+  state.cancelFails = true;
+  await cancel.click();
+  await expect(pairing.getByRole('alert')).toContainText('We could not confirm cancellation.');
+  const receipt = () => otherTab.evaluate(key => JSON.parse(localStorage.getItem(key) ?? 'null'), receiptKey);
+  expect(await receipt()).toMatchObject({ cancelling: expect.any(String) });
+  await expect(cancel).toBeEnabled();
+  expect(await receipt()).toEqual({ request_id: state.attempt.request_id, attempt_id: state.attempt.attempt_id });
+
+  state.cancelFails = false;
+  await cancel.click();
+  await expect(otherTab.getByText(/You cancelled this pairing code/)).toBeVisible();
 });
 
 test('a stale lookup cannot remove a replacement receipt while its POST is pending', async ({ context, page }) => {

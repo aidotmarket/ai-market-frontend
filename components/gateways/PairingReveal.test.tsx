@@ -11,7 +11,10 @@ import PairingReveal, { generatePairingCode } from './PairingReveal';
 beforeEach(() => {
   Object.defineProperty(navigator, 'locks', {
     configurable: true,
-    value: { request: (_name: string, operation: () => unknown) => Promise.resolve().then(operation) },
+    value: {
+      request: (name: string, options: LockOptions | (() => unknown), operation?: (lock: { name: string }) => unknown) =>
+        Promise.resolve().then(() => typeof options === 'function' ? options() : operation?.({ name })),
+    },
   });
 });
 
