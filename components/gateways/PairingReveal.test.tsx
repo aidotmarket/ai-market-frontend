@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as pairingApi from '@/api/sellerGateways';
 import { readPairingReceipt, trackPairingReceiptOwner, withPairingReceipt, writePairingReceipt } from '@/lib/gateway-access';
 import { useAuthStore } from '@/store/auth';
@@ -8,11 +8,19 @@ import type { User } from '@/types';
 import type { PairingAttempt } from '@/types/sellerGateway';
 import PairingReveal, { generatePairingCode } from './PairingReveal';
 
+beforeEach(() => {
+  Object.defineProperty(navigator, 'locks', {
+    configurable: true,
+    value: { request: (_name: string, operation: () => unknown) => Promise.resolve().then(operation) },
+  });
+});
+
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   useAuthStore.setState({ user: null, token: null });
+  Reflect.deleteProperty(navigator, 'locks');
   localStorage.clear();
   sessionStorage.clear();
 });
@@ -156,9 +164,6 @@ it('preserves a newer receipt when a pending request returns a terminal retry', 
   render(pairing());
   await waitFor(() => expect((screen.getByRole('button', { name: 'Create pairing code' }) as HTMLButtonElement).disabled).toBe(false));
   fireEvent.click(screen.getByRole('button', { name: 'Create pairing code' }));
-  const retry = await screen.findByRole('button', { name: 'Retry' });
-  expect(await readPairingReceipt(owner)).toEqual(replacement);
-  fireEvent.click(retry);
   await screen.findByRole('button', { name: 'Replace pairing code' });
   expect(create).toHaveBeenCalledOnce();
   expect(recover).toHaveBeenCalledWith(replacement.request_id, expect.any(AbortSignal));

@@ -23,6 +23,10 @@ vi.mock('@/components/seller-workspace/VectoraizImport', () => ({ default: () =>
 vi.mock('next/link', () => ({ default: ({ children, href }: { children: React.ReactNode; href: string }) => <a href={href}>{children}</a> }));
 
 beforeEach(() => {
+  Object.defineProperty(navigator, 'locks', {
+    configurable: true,
+    value: { request: (_name: string, operation: () => unknown) => Promise.resolve().then(operation) },
+  });
   vi.clearAllMocks();
   mocks.capabilities.mockResolvedValue({ seller: { effective_status: 'active' } });
   mocks.list.mockResolvedValue([gateway]);
@@ -35,6 +39,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  Reflect.deleteProperty(navigator, 'locks');
   localStorage.clear();
   sessionStorage.clear();
 });
@@ -111,7 +116,7 @@ it('clears the reveal when replacement closes and keeps the original attempt ava
     .mockResolvedValueOnce({ schema_version: 1, pairing_mode: 'new', onboarding_enabled: false })
     .mockResolvedValueOnce({ schema_version: 1, pairing_mode: 'closed', onboarding_enabled: false });
   mocks.createAttempt
-    .mockResolvedValueOnce({ data: waitingAttempt, retryAfter: 2 })
+    .mockImplementationOnce(async input => ({ data: { ...waitingAttempt, request_id: input.request_id }, retryAfter: 2 }))
     .mockRejectedValueOnce({ response: { status: 503, data: { error: { code: 'pairing_creation_closed' } } } });
   mocks.cancelAttempt.mockResolvedValue({ data: { ...waitingAttempt, state: 'cancelled' }, retryAfter: null });
   render(<GatewaysPage />);
@@ -129,8 +134,8 @@ it('clears the reveal when replacement closes and keeps the original attempt ava
 
 it('uses the shared receipt to replace an attempt in a new tab with preparation disabled', async () => {
   mocks.pairingCapabilities.mockResolvedValue({ schema_version: 1, pairing_mode: 'new', onboarding_enabled: false });
-  mocks.createAttempt.mockResolvedValue({ data: waitingAttempt, retryAfter: 2 });
-  mocks.byRequest.mockResolvedValue({ data: waitingAttempt, retryAfter: 2 });
+  mocks.createAttempt.mockImplementation(async input => ({ data: { ...waitingAttempt, request_id: input.request_id }, retryAfter: 2 }));
+  mocks.byRequest.mockImplementation(async requestId => ({ data: { ...waitingAttempt, request_id: requestId }, retryAfter: 2 }));
   const firstTab = render(<GatewaysPage />);
   await waitFor(() => expect(button('Create pairing code').disabled).toBe(false));
   fireEvent.click(button('Create pairing code'));

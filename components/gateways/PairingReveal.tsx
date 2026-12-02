@@ -156,6 +156,9 @@ export function LegacyPairing({ canCreate, onModeChange }: PairingControl) {
   </>;
 }
 
+const claimWindow = 30_000;
+const claimError = 'This browser could not share the pairing request across tabs. Allow site storage and retry, or use another browser.';
+
 function isPendingReceipt(receipt: PairingReceipt | null): boolean {
   return (receipt?.pending_until ?? 0) > Date.now();
 }
@@ -273,8 +276,9 @@ export default function PairingReveal({ owner, closed, canCreate, onModeChange, 
     return () => clearTimeout(interval);
   }, [waitUntil]);
 
-  const resumeSharedReceipt = useCallback((receipt: PairingReceipt) => {
+  const resumeSharedReceipt = useCallback((receipt: PairingReceipt | null) => {
     clearReveal();
+    setAttempt(null);
     setNotice(null);
     setNextRead(0);
     setResume(receipt);
@@ -287,12 +291,24 @@ export default function PairingReveal({ owner, closed, canCreate, onModeChange, 
     const stopped = () => controller.signal.aborted || busy.current;
     let timer: ReturnType<typeof setTimeout>;
     let failures = 0;
+    function clearMissingReceipt() {
+      clearReveal();
+      setAttempt(null);
+      setResume(null);
+      setNotice({ text: closed ? 'We could not find a saved pairing request.'
+        : 'We could not find a saved pairing request. Create a code when your IT team is ready.' });
+    }
+
     async function read() {
       if (stopped()) return;
       const saved = await readPairingReceipt(owner);
       if (stopped()) return;
       if (saved && saved.request_id !== expectedRequestId) {
         resumeSharedReceipt(saved);
+        return;
+      }
+      if (!saved && resume?.pending_until) {
+        clearMissingReceipt();
         return;
       }
       const receipt = saved ?? resume ?? null;
@@ -309,7 +325,11 @@ export default function PairingReveal({ owner, closed, canCreate, onModeChange, 
           const changed = current && (current.attempt_id !== saved?.attempt_id ||
             current.pending_until !== saved?.pending_until);
           const confirmed = result?.data.state === 'waiting' && result.data.request_id === expectedRequestId;
-          if (changed || (!confirmed && (wasPending || isPendingReceipt(current)))) {
+          if (!current && (saved || resume?.pending_until) && (!result || confirmed)) {
+            clearMissingReceipt();
+            return;
+          }
+          if (changed || (current && !confirmed && (wasPending || isPendingReceipt(current)))) {
             timer = setTimeout(read, changed || !isPendingReceipt(current ?? receipt) ? 0 : 1000);
             return;
           }
@@ -319,11 +339,7 @@ export default function PairingReveal({ owner, closed, canCreate, onModeChange, 
             acceptRef.current(result);
             return;
           }
-          clearReveal();
-          setAttempt(null);
-          setResume(null);
-          setNotice({ text: closed ? 'We could not find a saved pairing request.'
-            : 'We could not find a saved pairing request. Create a code when your IT team is ready.' });
+          clearMissingReceipt();
         });
       }
 
@@ -360,6 +376,11 @@ export default function PairingReveal({ owner, closed, canCreate, onModeChange, 
     return () => { controller.abort(); clearTimeout(timer); };
   }, [attemptId, clearReveal, closed, nextRead, onModeChange, owner, pending, requestId, resume, resumeSharedReceipt, tryRead, waiting]);
 
+  async function recoverSharedReceipt(signal: AbortSignal) {
+    const current = await readPairingReceipt(owner);
+    if (!signal.aborted) resumeSharedReceipt(current);
+  }
+
   async function create() {
     const signal = visit.current?.signal;
     if (!canCreate || !signal || signal.aborted || resume !== null || busy.current ||
@@ -375,9 +396,12 @@ export default function PairingReveal({ owner, closed, canCreate, onModeChange, 
         }
         const code = generatePairingCode();
         const receipt = {
-          request_id: crypto.randomUUID(), attempt_id: previous?.attempt_id, pending_until: Date.now() + 30_000,
+          request_id: crypto.randomUUID(), attempt_id: previous?.attempt_id, pending_until: Date.now() + claimWindow,
         };
-        save(receipt);
+        if (!save(receipt)) {
+          setNotice({ text: claimError });
+          return null;
+        }
         return { receipt, code };
       }).catch(() => {
         if (!signal.aborted) setNotice({ text: 'This browser cannot create a secure pairing code. Try another browser.' });
@@ -392,16 +416,40 @@ export default function PairingReveal({ owner, closed, canCreate, onModeChange, 
       clearReveal();
       setNotice(null);
       const requestId = receipt.request_id;
+      let renewing = true;
+      // Another tab can resolve the request before the creator receives its POST response.
+      const heartbeat = setInterval(() => {
+        void withPairingReceipt(owner, (current, save) => renewing && !signal.aborted &&
+          current?.request_id === requestId && !!current.pending_until &&
+          save({ ...current, pending_until: Date.now() + claimWindow }))
+          .then(kept => { if (!kept) stopRenewing(); });
+      }, claimWindow / 3);
+      function stopRenewing() {
+        renewing = false;
+        clearInterval(heartbeat);
+      }
+      signal.addEventListener('abort', stopRenewing, { once: true });
       try {
         const result = await createPairingAttempt({ request_id: requestId, code, replace_attempt_id: previous?.attempt_id ?? null }, signal);
-        await writePairingReceipt(owner, receiptForAttempt(result.data), requestId);
-        if (!signal.aborted) acceptRef.current(result, groupCode(code));
+        stopRenewing();
+        if (signal.aborted) return;
+        const confirmed = receiptForAttempt(result.data);
+        const ownsReceipt = (!confirmed || confirmed.request_id === requestId) &&
+          await writePairingReceipt(owner, confirmed, requestId);
+        if (signal.aborted) return;
+        if (ownsReceipt) acceptRef.current(result, groupCode(code));
+        else await recoverSharedReceipt(signal);
       } catch (error) {
+        stopRenewing();
+        if (signal.aborted) return;
         const failure = pairingRequestError(error);
         const rejected = failure.status === 429 || failure.status === 403 || failure.status === 422;
         const modeChanged = failure.status === 410 || failure.code === 'gateway_disabled' ||
           (failure.status === 503 && failure.code === 'pairing_creation_closed');
-        if (rejected || modeChanged) await writePairingReceipt(owner, previous, requestId);
+        if ((rejected || modeChanged) && !await writePairingReceipt(owner, previous, requestId) && !modeChanged) {
+          await recoverSharedReceipt(signal);
+          return;
+        }
         if (signal.aborted || (modeChanged && checkMode(failure, onModeChange))) return;
         const message = failureNotice(failure, 'We could not confirm whether the code was created. We will check the request before you try again.');
         setNotice({ ...message, reading: !rejected });
@@ -409,6 +457,9 @@ export default function PairingReveal({ owner, closed, canCreate, onModeChange, 
           setNextRead(message.waitUntil ?? performance.now());
           setResume(receipt);
         }
+      } finally {
+        stopRenewing();
+        signal.removeEventListener('abort', stopRenewing);
       }
     } finally {
       busy.current = false;

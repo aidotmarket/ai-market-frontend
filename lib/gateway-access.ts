@@ -41,21 +41,21 @@ export async function loadGatewayAccess(): Promise<GatewayAccess> {
 export type PairingReceipt = { request_id: string; attempt_id?: string; pending_until?: number };
 
 const receiptPrefix = 'aim-gateway-pairing:';
-const receiptQueues = new Map<string, Promise<void>>();
 
-function withReceiptLock<T>(owner: string, operation: () => T): Promise<T> {
-  const locks = globalThis.navigator?.locks;
-  if (typeof locks?.request === 'function') {
-    return locks.request('aim-gateway-pairing-receipt:' + owner, operation);
+async function withReceiptLock<T>(owner: string, operation: (locked: boolean) => T): Promise<T> {
+  let entered = false;
+  try {
+    const locks = globalThis.navigator?.locks;
+    if (typeof locks?.request === 'function') {
+      return await locks.request('aim-gateway-pairing-receipt:' + owner, () => {
+        entered = true;
+        return operation(true);
+      });
+    }
+  } catch (error) {
+    if (entered) throw error;
   }
-
-  const result = (receiptQueues.get(owner) ?? Promise.resolve()).then(operation);
-  const tail = result.then(() => {}, () => {});
-  receiptQueues.set(owner, tail);
-  void tail.then(() => {
-    if (receiptQueues.get(owner) === tail) receiptQueues.delete(owner);
-  });
-  return result;
+  return operation(false);
 }
 
 function canonicalReceipt(value: unknown): PairingReceipt | null {
@@ -73,28 +73,34 @@ function canonicalReceipt(value: unknown): PairingReceipt | null {
   return receipt;
 }
 
-function savePairingReceipt(owner: string, receipt: PairingReceipt | null): void {
-  if (authSessionIdentity(useAuthStore.getState()) !== owner) return;
+function savePairingReceipt(owner: string, receipt: PairingReceipt | null): boolean {
+  if (authSessionIdentity(useAuthStore.getState()) !== owner) return false;
   const key = receiptPrefix + owner;
   const value = canonicalReceipt(receipt);
+  if (receipt && !value) return false;
+  const serialized = value ? JSON.stringify(value) : null;
   try {
-    if (value) localStorage.setItem(key, JSON.stringify(value));
+    if (serialized !== null) localStorage.setItem(key, serialized);
     else localStorage.removeItem(key);
-  } catch { /* Pairing can continue in this visit. */ }
+    if (localStorage.getItem(key) !== serialized) return false;
+  } catch { return false; }
   try { sessionStorage.removeItem(key); } catch { /* An older receipt may be inaccessible. */ }
+  return true;
 }
 
 // Keep storage reads and any dependent writes together. Network requests run outside the lock.
 export function withPairingReceipt<T>(owner: string,
-  operation: (current: PairingReceipt | null, save: (receipt: PairingReceipt | null) => void) => T,
+  operation: (current: PairingReceipt | null, save: (receipt: PairingReceipt | null) => boolean) => T,
 ): Promise<T> {
-  return withReceiptLock(owner, () => {
-    const save = (receipt: PairingReceipt | null) => savePairingReceipt(owner, receipt);
+  return withReceiptLock(owner, locked => {
+    let sharedReadable = false;
+    const save = (receipt: PairingReceipt | null) => locked && sharedReadable && savePairingReceipt(owner, receipt);
     let current = null;
     if (authSessionIdentity(useAuthStore.getState()) === owner) {
       const key = receiptPrefix + owner;
       try {
         const saved = localStorage.getItem(key);
+        sharedReadable = true;
         current = canonicalReceipt(JSON.parse(saved ?? sessionStorage.getItem(key) ?? 'null'));
         if (saved === null && current) save(current);
       } catch { /* Storage can be blocked or malformed. */ }
@@ -107,10 +113,8 @@ export function readPairingReceipt(owner: string): Promise<PairingReceipt | null
   return withPairingReceipt(owner, current => current);
 }
 
-export function writePairingReceipt(owner: string, receipt: PairingReceipt | null, expectedRequestId: string): Promise<void> {
-  return withPairingReceipt(owner, (current, save) => {
-    if (current?.request_id === expectedRequestId) save(receipt);
-  });
+export function writePairingReceipt(owner: string, receipt: PairingReceipt | null, expectedRequestId: string): Promise<boolean> {
+  return withPairingReceipt(owner, (current, save) => current?.request_id === expectedRequestId && save(receipt));
 }
 
 function retainPairingReceipt(owner: string | null, prior?: string | null): void {
