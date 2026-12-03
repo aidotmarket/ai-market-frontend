@@ -216,7 +216,7 @@ const howItWorks = [
     title: 'Let allAI build your listing.',
     description:
       'allAI drafts the description from your file names and your notes. You check it, set the price and license, and publish.',
-    extra: <>Prefer your own AI? <Link href="/docs/claude" className="text-[#3F51B5] hover:underline">Connect</Link> Claude or ChatGPT and list from the chat.</>,
+    extra: <>Prefer your own AI? <Link href="/docs/claude" className="text-[#3F51B5] hover:underline">Connect</Link> Claude and list from the chat.</>,
   },
   {
     title: 'Get paid.',

@@ -1,5 +1,6 @@
 'use client';
 
+import Link from 'next/link';
 import { useEffect, useState } from 'react';
 import { getConnectorGrants, getConnectorStatus, revokeConnectorGrant, type ConnectorGrant } from '@/api/connector-oauth';
 
@@ -37,7 +38,7 @@ export default function ConnectedApps() {
   return <section id="connected-apps" className="scroll-mt-6 bg-white rounded-xl border border-gray-200 shadow-sm p-6 mt-6">
     <h2 className="text-lg font-semibold text-gray-900">Connected apps</h2>
     {error && <p role="alert">{error}</p>}
-    {grants?.length === 0 && <p>To connect ai.market, choose it in Claude or ChatGPT.</p>}
+    {grants?.length === 0 && <p>To connect ai.market, choose it in <Link className="text-[#3F51B5] underline" href="/docs/claude">Claude</Link>.</p>}
     {grants?.map((grant) => <div key={grant.id} className="border-t border-gray-200 py-4">
       <h3>{grant.client.name} {grant.client.verified && <span>Verified</span>}</h3>
       <p>{grant.client.host}</p>

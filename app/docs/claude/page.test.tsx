@@ -14,7 +14,7 @@ describe('ClaudeDocsPage', () => {
     expect(sections.map((section) => section.textContent)).toEqual([
       'Use ai.market in Claude. Use ai.market from Claude in plain language. Buyers can find and inspect data. Sellers can manage their listings. Claude works with your own ai.market account and only does what you approve.' +
         'Which assistants work? Claude works today. ChatGPT support is coming.' +
-        'Does it cost anything? Connecting an AI assistant and searching ai.market is free. You pay only when you buy data.',
+        'Does it cost anything? Connecting and searching are free. As a buyer, you pay only when you buy data.',
       'Connect. In Claude, open Connectors, find ai.market and choose Connect. On the ai.market approval page, choose Buyer to find data or Seller to manage listings. Buyer is selected by default. Review the permissions for your choice before you approve. If you sell for a company, choose the company account on that screen.' +
         "If ai.market does not appear in Claude's Connectors list, contact ai.market support." +
         'If you already connected as Buyer and want to manage listings, disconnect and connect again, then choose Seller. A Buyer connection does not gain seller tools automatically. If Seller is not offered, contact support.',
