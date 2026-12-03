@@ -99,6 +99,7 @@ export default async function BrowseRequestsPage({ searchParams }: Props) {
       && (!keyword || title.toLowerCase().includes(keyword) || exampleCategory.includes(keyword));
   }) : [];
   const hasMatchingExamples = matchingExamples.length > 0;
+  const showFilterNotice = hasFilters && hasMatchingExamples && !hasNext;
   const exampleCards = matchingExamples.map(({ title }) => <RequestCard key={title} title={title} example />);
 
   return (
@@ -175,12 +176,12 @@ export default async function BrowseRequestsPage({ searchParams }: Props) {
       {data !== null && visibleRequests.length === 0 && (
         <div className="text-center py-16">
           <p className="text-gray-700 text-lg mb-2">
-            {hasMatchingExamples ? 'No open requests match these filters'
-              : page > 1 || hasNext ? 'No requests on this page'
+            {page > 1 || hasNext ? 'No requests on this page'
+              : showFilterNotice ? 'No open requests match these filters'
               : search ? 'No requests match your filters'
               : category ? 'No requests match this category' : 'No data requests yet'}
           </p>
-          {(!hasMatchingExamples || (!hasFilters && !hasNext)) && (
+          {!showFilterNotice && (
             <p className="text-gray-600 text-sm mb-6">
               {hasNext ? 'Try the next page.'
                 : page > 1 ? 'Return to the first page or try the previous page.'
@@ -189,7 +190,7 @@ export default async function BrowseRequestsPage({ searchParams }: Props) {
                 : 'Be the first to tell the market what you need.'}
             </p>
           )}
-          {(hasFilters || hasMatchingExamples) && (
+          {hasFilters && (
             <Link href="/requests" className="text-sm font-medium text-[#3F51B5] underline">
               View all requests
             </Link>

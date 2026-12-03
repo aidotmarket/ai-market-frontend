@@ -195,7 +195,8 @@ describe('public request browsing', () => {
     )), total: 21 });
     await renderPage({ category: 'retail', search: 'sales' });
     expect(screen.queryByRole('link', { name: /Request hidden-/ })).toBeNull();
-    expect(screen.getByText('No open requests match these filters')).toBeTruthy();
+    expect(screen.getByText('No requests on this page')).toBeTruthy();
+    expect(screen.getByText('Try the next page.')).toBeTruthy();
     expect(screen.getByRole('link', { name: 'View all requests' }).getAttribute('href')).toBe('/requests');
     expect(screen.getByRole('link', { name: 'Next' }).getAttribute('href'))
       .toBe('/requests?page=2&category=retail&search=sales');
@@ -242,9 +243,10 @@ describe('public request browsing', () => {
   it.each([{ items: [], total: 0 }, { items: [] }, []])('keeps the unfiltered valid-empty invitation for %j', async payload => {
     fetchDataRequests.mockResolvedValue(payload);
     await renderPage();
-    expect(screen.getByText('No open requests match these filters')).toBeTruthy();
+    expect(screen.getByText('No data requests yet')).toBeTruthy();
     expect(screen.getByText('Be the first to tell the market what you need.')).toBeTruthy();
     expect(screen.getAllByRole('link', { name: 'Post a Data Request', description: 'Free account needed' })).toHaveLength(2);
+    expect(screen.queryByRole('link', { name: 'View all requests' })).toBeNull();
     expect(screen.queryByText('Requests are unavailable')).toBeNull();
   });
 
