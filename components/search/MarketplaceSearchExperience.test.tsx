@@ -2,7 +2,7 @@
 
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { ListingListItem, SearchResultItem } from '@/types';
+import type { ListingListItem, SearchResponse, SearchResultItem } from '@/types';
 import FindDataPage from '@/app/find-data/page';
 import SearchPage from '@/app/search/page';
 import BrowseListingsPage from '@/app/listings/page';
@@ -64,6 +64,84 @@ afterEach(() => {
 });
 
 describe('MarketplaceSearchExperience', () => {
+  describe('search match states', () => {
+    const listing = { id: 'weather', price: 10, data_format: 'csv' };
+
+    function renderSearch(q: string, matchState: SearchResponse['match_state'], options = {}) {
+      mocks.pathname = '/search';
+      mocks.searchParams.set('q', q);
+      mocks.useSearchListings.mockReturnValue({
+        items: [listing], facets: null, total: 1, semanticMode: true, matchState,
+        isLoading: false, isError: false, error: null, hasNextPage: false,
+        isFetchingNextPage: false, fetchNextPage: vi.fn(), refetch: vi.fn(),
+        ...options,
+      });
+      return render(<MarketplaceSearchExperience mode="search" />);
+    }
+
+    it('offers a correction and request links above related results while preserving active filters', () => {
+      const filters = { category: 'science', min_price: '5', max_price: '30', data_type: 'csv', sort: 'price-asc' };
+      mocks.searchParams = new URLSearchParams({ ...filters, page: '2', per_page: '12', offset: '12' });
+      const view = renderSearch('climte data', 'suggestions_only', { suggestedQuery: 'climate data' });
+
+      expect(screen.getByText('No datasets matched "climte data"')).toBeTruthy();
+      expect(screen.getByRole('link', { name: 'Post a data request' }).getAttribute('href')).toBe('/requests/new');
+      expect(screen.getByRole('link', { name: 'Browse data requests' }).getAttribute('href')).toBe('/requests');
+      expect(screen.getByRole('heading', { name: 'Related datasets you might consider' })).toBeTruthy();
+      expect(mocks.replace).not.toHaveBeenCalled();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Did you mean "climate data"?' }));
+      expect(mocks.replace).toHaveBeenCalledTimes(1);
+      const url = new URL(mocks.replace.mock.calls[0][0], 'https://ai.market');
+      expect(url.pathname).toBe('/search');
+      expect(Object.fromEntries(url.searchParams)).toEqual({ ...filters, q: 'climate data' });
+
+      mocks.searchParams = url.searchParams;
+      view.rerender(<MarketplaceSearchExperience mode="search" />);
+      expect(mocks.useSearchListings).toHaveBeenLastCalledWith({ q: 'climate data', category: 'science', minPrice: 5, maxPrice: 30 });
+    });
+
+    it('puts a separate no-match banner before related cards without a query correction', () => {
+      renderSearch('historical weather', 'suggestions_only');
+
+      const banner = screen.getByText('No datasets matched "historical weather"');
+      const heading = screen.getByRole('heading', { name: 'Related datasets you might consider' });
+      const card = screen.getByTestId('listing-card');
+      expect(banner.compareDocumentPosition(heading) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(heading.compareDocumentPosition(card) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(screen.queryByRole('button', { name: /Did you mean/ })).toBeNull();
+    });
+
+    it('offers request and catalog recovery when no datasets match', () => {
+      renderSearch('precipitation', 'no_matches', { items: [], total: 0 });
+
+      expect(screen.getByText('No datasets matched "precipitation"')).toBeTruthy();
+      expect(screen.getByRole('link', { name: 'Post a data request' }).getAttribute('href')).toBe('/requests/new');
+      expect(screen.getByRole('link', { name: 'Browse data requests' }).getAttribute('href')).toBe('/requests');
+      expect(screen.getByRole('link', { name: 'Browse all marketplace listings' }).getAttribute('href')).toBe('/listings');
+      expect(screen.queryByRole('heading', { name: 'Related datasets you might consider' })).toBeNull();
+      expect(screen.queryByTestId('listing-card')).toBeNull();
+    });
+
+    it('offers a query correction even when there are no suggestion cards', () => {
+      renderSearch('climte data', 'no_matches', { items: [], total: 0, suggestedQuery: 'climate data' });
+
+      expect(screen.getByText('No datasets matched "climte data"')).toBeTruthy();
+      fireEvent.click(screen.getByRole('button', { name: 'Did you mean "climate data"?' }));
+      expect(mocks.replace).toHaveBeenCalledExactlyOnceWith('/search?category=finance&q=climate+data');
+    });
+
+    it('shows direct matches as results without a no-match banner', () => {
+      renderSearch('climate data', 'direct_matches');
+
+      expect(screen.getByText('Data results for "climate data"')).toBeTruthy();
+      expect(screen.getByText('1 result')).toBeTruthy();
+      expect(screen.getByTestId('listing-card').getAttribute('data-listing-id')).toBe('weather');
+      expect(screen.queryByText(/No datasets matched/)).toBeNull();
+      expect(screen.queryByRole('heading', { name: 'Related datasets you might consider' })).toBeNull();
+    });
+  });
+
   it.each([
     ['/find-data', FindDataPage],
     ['/search', SearchPage],
@@ -247,6 +325,7 @@ describe('MarketplaceSearchExperience', () => {
       expect(screen.getByText('Loading results...')).toBeTruthy();
       expect(screen.queryByText(/0 (results|suggestions)/)).toBeNull();
       expect(screen.queryByText('No data found')).toBeNull();
+      expect(screen.queryByText(/No datasets matched/)).toBeNull();
       expect(screen.queryByText(/Try adjusting the search text or filters/)).toBeNull();
 
       mocks.useSearchListings.mockReturnValue({
@@ -264,11 +343,29 @@ describe('MarketplaceSearchExperience', () => {
       expect(screen.getByText(`${count} ${noun}${count === 1 ? '' : 's'} filtered to JSON`)).toBeTruthy();
       expect(screen.queryAllByTestId('listing-card')).toHaveLength(count);
       if (count === 0) {
-        expect(screen.getByText('No data found')).toBeTruthy();
+        expect(screen.getByText(semanticMode ? 'No datasets matched "traffic"' : 'No data found')).toBeTruthy();
         expect(screen.getByText(/Try adjusting the search text or filters/)).toBeTruthy();
       } else {
         expect(screen.queryByText('No data found')).toBeNull();
       }
+    });
+
+    it('shows the request error and Retry without a fallback result count', () => {
+      mocks.pathname = mode === 'search' ? '/search' : '/listings';
+      mocks.searchParams = new URLSearchParams(params);
+      const refetch = vi.fn();
+      mocks.useSearchListings.mockReturnValue({
+        items: [], facets: null, total: 0, semanticMode,
+        isLoading: false, isError: true, error: new Error('Synthetic failure'), hasNextPage: false,
+        isFetchingNextPage: false, fetchNextPage: vi.fn(), refetch,
+      });
+
+      render(<MarketplaceSearchExperience mode={mode} />);
+
+      expect(screen.getByText("We couldn't load your search results just now. Try again, or contact support if it keeps happening.")).toBeTruthy();
+      fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+      expect(refetch).toHaveBeenCalledTimes(1);
+      expect(screen.queryByText(/0 (results|suggestions)/)).toBeNull();
     });
   });
 
@@ -301,6 +398,8 @@ describe('MarketplaceSearchExperience', () => {
       expect(screen.queryAllByTestId('listing-card')).toHaveLength(0);
       expect(screen.getByText('No matching data loaded yet')).toBeTruthy();
       expect(screen.queryByText('No data found')).toBeNull();
+      expect(screen.queryByText(/No datasets matched/)).toBeNull();
+      expect(screen.queryByRole('link', { name: 'Post a data request' })).toBeNull();
       expect(screen.getByText(/Load more results to look for matches/)).toBeTruthy();
       expect((screen.getByRole('combobox', { name: 'Data type' }) as HTMLSelectElement).value).toBe('json');
       expect(screen.getByRole('option', { name: 'JSON (0 loaded)' })).toBeTruthy();
@@ -336,11 +435,11 @@ describe('MarketplaceSearchExperience', () => {
       const state = setup({ hasNextPage: false });
       render(<MarketplaceSearchExperience mode={mode} />);
       expect(screen.getByText('0 results filtered to JSON')).toBeTruthy();
-      expect(screen.getByText('No data found')).toBeTruthy();
+      expect(screen.getByText(semanticMode ? 'No datasets matched "traffic"' : 'No data found')).toBeTruthy();
       expect(screen.getByText(/Try adjusting the search text or filters/)).toBeTruthy();
       expect(screen.queryByRole('button', { name: 'Load more' })).toBeNull();
       expect(state.fetchNextPage).not.toHaveBeenCalled();
-      if (semanticMode) expect(screen.getByRole('link', { name: 'Browse all marketplace listings' }).getAttribute('href')).toBe('/listings');
+      expect(screen.getByRole('link', { name: 'Browse all marketplace listings' }).getAttribute('href')).toBe('/listings');
     });
 
     it('disables continuation while the next page is pending', () => {
@@ -523,7 +622,7 @@ describe('MarketplaceSearchExperience', () => {
     expect(screen.getByRole('option', { name: 'Government' })).toBeTruthy();
   });
 
-  it('offers the full catalog when a search has no results', () => {
+  it('offers recovery when an older search response has no results', () => {
     mocks.pathname = '/search';
     mocks.searchParams = new URLSearchParams('q=traffic');
     mocks.useSearchListings.mockReturnValue({
@@ -543,12 +642,12 @@ describe('MarketplaceSearchExperience', () => {
     render(<MarketplaceSearchExperience mode="search" />);
 
     expect(screen.getByText('Describe what you need in your own words, then narrow the results with filters.')).toBeTruthy();
-    expect(screen.getByText('No data found')).toBeTruthy();
+    expect(screen.getByText('No datasets matched "traffic"')).toBeTruthy();
     const recoveryLink = screen.getByRole('link', {
       name: 'Browse all marketplace listings',
     });
     expect(recoveryLink.getAttribute('href')).toBe('/listings');
-    expect(screen.queryByRole('link', { name: 'Post a data request' })).toBeNull();
+    expect(screen.getByRole('link', { name: 'Post a data request' }).getAttribute('href')).toBe('/requests/new');
   });
 
   it.each([
