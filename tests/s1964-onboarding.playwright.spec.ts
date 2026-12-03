@@ -1,10 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { expect, test, type BrowserContext, type Page } from '@playwright/test';
-import type { GatewayRelease } from '../types/sellerGateway';
+import type { GatewayChecklistItem, GatewayOnboarding, GatewayRelease } from '../types/sellerGateway';
+import { file, gateway } from '../app/dashboard/gateways/fixtures';
 
 const dashboard = '/dashboard/gateways';
 const baseURL = process.env.S1964_BASE_URL ?? `http://127.0.0.1:${process.env.KD_BRIDGE_PORT_BASE ?? '3000'}`;
 const gatewayId = '647e1fc6-0926-4bdf-b564-b8b5a7b3b706';
+const listingId = '916794c2-f4b4-4bd0-94c9-e6b84dea1ded';
 const guide = 'https://guide.example.test/install';
 const image = `ghcr.io/aidotmarket/aim-gateway@sha256:${'a'.repeat(64)}`;
 const code = '0123456789AB';
@@ -30,9 +32,12 @@ async function fixtures(context: BrowserContext, options: { mode?: 'legacy' | 'n
     gateway_id: null as string | null, paired_at: null as string | null,
     remaining_creations: 4, creation_reset_at: null, retry_after_seconds: 2,
   };
-  const projection = {
-    schema_version: 1, onboarding_started_at: null as string | null,
+  const projection: GatewayOnboarding = {
+    schema_version: 1, as_of: attempt.server_time, gateway_id: null, onboarding_started_at: null,
     journey_acknowledged: false, attempt: null, ready_to_list: false, retry_after_seconds: 1,
+    usable: false, first_ready_at: null, missing_steps: [], gateway_blockers: [], file_blockers: [], items: [],
+    evidence: { mode: 'off', protocol: null, door_epoch: null, classification: 'never', stage: null, checked_at: null,
+      expires_at: null, last_full_pass_at: null, last_pass_at: null, next_attempt_at: null },
   };
   const state = {
     mode: options.mode ?? 'new',
@@ -55,6 +60,14 @@ async function fixtures(context: BrowserContext, options: { mode?: 'legacy' | 'n
     missingReleaseField: null as keyof GatewayRelease | null,
     releaseOverride: {} as Partial<GatewayRelease>,
     attempt,
+    projection,
+    projectionFailed: false,
+    onboardingEnabled: options.preparation ?? false,
+    selectorReads: [] as string[],
+    retryRequests: [] as unknown[],
+    descriptions: [] as unknown[],
+    chatRequests: [] as unknown[],
+    publicationRequests: [] as unknown[],
   };
   const issuedTokens = new Set<string>();
   await context.addInitScript(() => {
@@ -73,8 +86,19 @@ async function fixtures(context: BrowserContext, options: { mode?: 'legacy' | 'n
     });
   });
   await context.route('**/*', async route => {
-    const { origin, pathname } = new URL(route.request().url());
+    const { origin, pathname, searchParams } = new URL(route.request().url());
     const method = route.request().method();
+    if (method === 'POST' && pathname === '/api/allai/support/anonymous/session') {
+      return route.fulfill({ json: { session_id: randomUUID() } });
+    }
+    if (method === 'POST' && pathname === '/api/allai/support/anonymous/message') {
+      expect(issuedTokens.has(route.request().headers().authorization?.slice('Bearer '.length))).toBe(true);
+      state.chatRequests.push(route.request().postDataJSON());
+      return route.fulfill({ contentType: 'text/event-stream', body:
+        `event: gateway_onboarding\ndata: ${JSON.stringify(projection)}\n\nevent: answer\ndata: ${JSON.stringify({
+          type: 'answer', text: 'Ask your IT team to review the download address.',
+        })}\n\n` });
+    }
     if (!pathname.startsWith('/api/v1/')) return origin === baseURL ? route.continue() : route.abort();
     const path = pathname.slice('/api/v1'.length);
     const headers = {
@@ -104,13 +128,13 @@ async function fixtures(context: BrowserContext, options: { mode?: 'legacy' | 'n
       case 'GET /gateways':
         state.gatewayListReads++;
         return respond({ gateways: [{
-          gateway_id: gatewayId, name: attempt.state === 'paired' ? 'Connected gateway' : 'Existing gateway', status: 'online',
+          ...gateway, gateway_id: gatewayId, name: attempt.state === 'paired' ? 'Connected gateway' : 'Existing gateway',
           last_seen_at: attempt.server_time, listing_count: 0, open_order_count: 0, can_publish: true,
         }] });
       case 'GET /gateways/pairing-capabilities':
         state.reads.push(path);
         return state.capabilityFails ? respond({}, 503) : respond({
-          schema_version: 1, pairing_mode: state.mode, onboarding_enabled: options.preparation ?? false,
+          schema_version: 1, pairing_mode: state.mode, onboarding_enabled: state.onboardingEnabled,
         });
       case 'GET /gateways/release-configuration': {
         const payload: Partial<GatewayRelease> = {
@@ -119,7 +143,30 @@ async function fixtures(context: BrowserContext, options: { mode?: 'legacy' | 'n
         if (state.missingReleaseField) delete payload[state.missingReleaseField];
         return respond(payload);
       }
-      case 'GET /gateways/onboarding': return respond(projection);
+      case 'GET /gateways/onboarding':
+        if (searchParams.has('gateway_id')) state.selectorReads.push(searchParams.toString());
+        return state.projectionFailed ? respond({ error: { code: 'gateway_onboarding_read_failed', message: 'raw fixture error' } }, 503)
+          : respond(projection);
+      case `GET /gateways/${gatewayId}`: return respond({ ...gateway, gateway_id: gatewayId });
+      case `GET /gateways/${gatewayId}/files`: return respond({ files: [file], next_cursor: null });
+      case `GET /gateways/${gatewayId}/received`: return respond({ messages: [], next_cursor: null });
+      case 'GET /seller-workspace/capabilities': return respond({ listing_licenses: true });
+      case `GET /listings/${listingId}`: return respond({
+        id: listingId, status: 'draft', title: 'Saved gateway listing', description: 'A sample description for this test.',
+        pricing: { price: 25, pricing_type: 'one_time' },
+      });
+      case `GET /listings/${listingId}/gateway-source`: return respond({
+        source: { type: 'gateway', gateway_id: gatewayId, file_ids: [file.file_id] },
+      });
+      case `POST /listings/${listingId}/publish`:
+        state.publicationRequests.push(route.request().postDataJSON());
+        return respond({});
+      case `POST /gateways/${gatewayId}/files/${file.file_id}/describe`:
+        state.descriptions.push(route.request().postDataJSON());
+        return respond({ ...file, description: { ...file.description, state: 'requested' } });
+      case `POST /gateways/${gatewayId}/door-check`:
+        state.retryRequests.push(route.request().postDataJSON());
+        return respond({ door_check: { state: 'pending' }, next_attempt_at: projection.as_of }, 202, { 'Retry-After': '2' });
       case 'POST /gateways/onboarding-start':
         state.starts.push(route.request().postDataJSON());
         projection.onboarding_started_at = attempt.server_time;
@@ -1033,4 +1080,95 @@ test('pairing-resume clears the reveal after expiry and cancellation without min
   await expect(page.getByText(groupedCode, { exact: true })).toHaveCount(0);
   await expect(page.getByText('You cancelled this pairing code.', { exact: false })).toBeVisible();
   expect(state.requests).toHaveLength(2);
+});
+
+test('checklist resumes at 375px, separates reachability from downloads, and gates manual retry', async ({ context, page }) => {
+  const state = await fixtures(context, { preparation: true });
+  const door: GatewayChecklistItem = {
+    id: 'door', state: 'ready', category: 'gateway', owner: 'aim', code: null, source: 'outside_worker',
+    evidence_at: state.projection.as_of, next_action: null, next_check_at: null, file_id: null,
+  };
+  Object.assign(state.projection, {
+    gateway_id: gatewayId, onboarding_started_at: state.projection.as_of, ready_to_list: true,
+    items: [door, { ...door, id: 'download', state: 'failed', owner: 'it', code: 'door_failure', next_action: 'repair_door' }],
+    evidence: { ...state.projection.evidence, mode: 'observe', protocol: 1, classification: 'door_failure' },
+  });
+  await page.goto(`${dashboard}/${gatewayId}`);
+  const checklist = page.getByRole('region', { name: 'Gateway setup checklist' });
+  await expect(checklist.getByText(/Observation mode/)).toBeVisible();
+  await expect(checklist.getByText(/Setup started/)).toBeVisible();
+  const download = checklist.getByRole('listitem').filter({ hasText: 'Test download' });
+  await expect(download).toContainText('Needs repair');
+  await expect(download).toContainText('Your IT team');
+  expect(state.selectorReads).toContain(`gateway_id=${gatewayId}`);
+  expect(state.retryRequests).toEqual([]);
+  await checklist.getByRole('button', { name: 'Retry test download' }).click();
+  await expect(checklist.getByText(/Check requested for/)).toBeVisible();
+  expect(state.retryRequests).toEqual([{}]);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(375);
+
+  await page.getByTestId('allai-launcher').click();
+  const input = page.getByRole('dialog').getByRole('textbox');
+  await input.fill('Check my gateway checklist');
+  await input.press('Enter');
+  await expect(page.getByRole('dialog')).toContainText('Ask your IT team to review the download address.');
+  expect(state.chatRequests).toEqual([expect.objectContaining({ context: { page: dashboard, gateway_id: gatewayId } })]);
+
+  state.projectionFailed = true;
+  await page.reload();
+  await expect(checklist.getByRole('alert')).toContainText('We could not verify your current setup');
+  await expect(checklist.getByText('Gateway ready', { exact: false })).toHaveCount(0);
+  await expect(checklist).not.toContainText('raw fixture error');
+  await expect(checklist.getByRole('button', { name: 'Refresh checklist' })).toBeVisible();
+  state.onboardingEnabled = false;
+  await page.reload();
+  await expect(page.getByRole('heading', { name: 'Address check' })).toBeVisible();
+  await expect(checklist).toHaveCount(0);
+});
+
+test('file-consent keeps raw details collapsed and requires a separate Describe confirmation', async ({ context, page }) => {
+  const state = await fixtures(context);
+  await page.goto(`${dashboard}/${gatewayId}`);
+  const row = page.getByRole('listitem').filter({ hasText: file.display_name });
+  await expect(row).toContainText('CSV table');
+  await expect(row).toContainText('KB');
+  await expect(row).not.toContainText(file.media_type);
+  await row.getByRole('button', { name: 'Describe' }).click();
+  const confirm = page.getByRole('dialog', { name: 'Confirm description' });
+  await expect(confirm.getByText(/may be shared as column names/)).toBeVisible();
+  const preview = confirm.getByText(/aim-gateway preview/);
+  await expect(preview).toBeHidden();
+  await confirm.getByText('Technical details for your IT team').click();
+  await expect(preview).toBeVisible();
+  await expect(confirm.getByText(/SHA-256 fingerprint/)).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(375);
+  expect(state.descriptions).toEqual([]);
+  await confirm.getByRole('button', { name: 'Confirm describe' }).click();
+  await expect(row.getByText('Preparing description')).toBeVisible();
+  expect(state.descriptions).toEqual([{ confirm: true }]);
+});
+
+test('checklist checks the saved file selection inside the existing listing editor', async ({ context, page }) => {
+  const state = await fixtures(context, { preparation: true });
+  Object.assign(state.projection, {
+    gateway_id: gatewayId, items: [{
+      id: `file:${file.file_id}`, category: 'file', source: 'backend', state: 'needs_you', owner: 'seller',
+      code: 'file_stale', next_action: 'describe_file', evidence_at: state.projection.as_of, next_check_at: null, file_id: file.file_id,
+    }],
+  });
+  await page.goto(`/dashboard/listings/${listingId}/edit`);
+  const checklist = page.getByRole('region', { name: 'Gateway setup checklist' });
+  await expect(checklist.getByText('The file changed. Review it and describe it again.')).toBeVisible();
+  expect(state.selectorReads).toContain(`gateway_id=${gatewayId}&listing_id=${listingId}`);
+  await expect(page.getByText('Price (USD)')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Publish', exact: true })).toBeVisible();
+  expect(state.publicationRequests).toEqual([]);
+
+  await page.getByTestId('allai-launcher').click();
+  const input = page.getByRole('dialog').getByRole('textbox');
+  await input.fill('Check my selected gateway files');
+  await input.press('Enter');
+  await expect.poll(() => state.chatRequests).toEqual([expect.objectContaining({
+    context: { page: dashboard, gateway_id: gatewayId, listing_id: listingId },
+  })]);
 });

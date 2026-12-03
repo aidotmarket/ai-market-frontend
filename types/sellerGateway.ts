@@ -173,6 +173,8 @@ export interface GatewayOnboarding {
   onboarding_started_at: string | null;
   first_ready_at: string | null;
   evidence: {
+    /** C5 adds the worker mode to the C3 projection. */
+    mode?: 'off' | 'observe' | 'enforce';
     protocol: 1 | null;
     door_epoch: number | null;
     last_full_pass_at: string | null;
@@ -198,6 +200,14 @@ export interface GatewayOnboarding {
   retry_after_seconds: number;
 }
 
+export type GatewayChecklistItem = GatewayOnboarding['items'][number];
+
+export interface GatewayOnboardingSelectors {
+  gateway_id?: string;
+  attempt_id?: string;
+  listing_id?: string;
+}
+
 export function isGatewayUuid(value: unknown): value is string {
   return typeof value === 'string' && value.length === 36 &&
     /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(value);
@@ -209,10 +219,11 @@ export function isGatewayContextPage(page: string): boolean {
   return page === gatewayContextPage || page.startsWith(`${gatewayContextPage}/`);
 }
 
-export function gatewayChatContext(gatewayId?: string | null, attemptId?: string | null) {
+export function gatewayChatContext(gatewayId?: string | null, attemptId?: string | null, listingId?: string | null) {
   return {
     page: gatewayContextPage,
     ...(isGatewayUuid(gatewayId) ? { gateway_id: gatewayId } : {}),
     ...(isGatewayUuid(attemptId) ? { attempt_id: attemptId } : {}),
+    ...(isGatewayUuid(listingId) ? { listing_id: listingId } : {}),
   };
 }

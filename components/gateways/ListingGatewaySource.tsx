@@ -1,11 +1,12 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { gatewayErrorCode } from '@/api/gatewayDelivery';
 import { getGatewayListingSource, listGatewayFiles, listSellerGateways, saveGatewayListingSource } from '@/api/sellerGateways';
-import { blockerMessage } from './presentation';
-import { isTableMember } from './fileMetadata';
+import { useGatewayOnboardingExposure, useGatewayVisit } from '@/lib/gateway-access';
+import { blockerMessage, fileSizeLabel, fileStatusLabel, fileTypeLabel, gatewayListSummary } from './presentation';
+import OnboardingChecklist from './OnboardingChecklist';
 import type { GatewayFile, SellerGateway } from '@/types/sellerGateway';
 
 const saveErrors: Record<string, string> = {
@@ -22,11 +23,18 @@ function fileBlocker(file: GatewayFile) {
   return { code: 'file_not_described', file_id: file.file_id };
 }
 
-export default function ListingGatewaySource({ listingId, onSourceSaved, onSourceDirty }: {
+type Props = {
   listingId: string;
   onSourceSaved: (gateway: SellerGateway, files: GatewayFile[]) => void;
   onSourceDirty: () => void;
-}) {
+};
+
+export default function ListingGatewaySource(props: Props) {
+  const visit = useGatewayVisit();
+  return <ListingGatewayFiles key={`${visit}:${props.listingId}`} {...props} />;
+}
+
+function ListingGatewayFiles({ listingId, onSourceSaved, onSourceDirty }: Props) {
   const [gateways, setGateways] = useState<SellerGateway[] | null>(null);
   const [gatewayId, setGatewayId] = useState('');
   const [files, setFiles] = useState<GatewayFile[]>([]);
@@ -36,13 +44,25 @@ export default function ListingGatewaySource({ listingId, onSourceSaved, onSourc
   const [error, setError] = useState<string | null>(null);
   const [loadingFiles, setLoadingFiles] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [readState, setReadState] = useState<'loading' | 'ready' | 'failed' | 'disabled'>('loading');
+  const [readAgain, setReadAgain] = useState(0);
+  const [fileRead, setFileRead] = useState(0);
+  const [filesFailed, setFilesFailed] = useState(false);
+  const [unexposedGateway, setUnexposedGateway] = useState<string | null>(null);
+  const activeVisit = useRef(false);
+  useLayoutEffect(() => {
+    activeVisit.current = true;
+    return () => { activeVisit.current = false; };
+  }, []);
   const gateway = gateways?.find(item => item.gateway_id === gatewayId);
+  const onboardingEnabled = useGatewayOnboardingExposure(saved ? gatewayId : undefined);
+  const showChecklist = onboardingEnabled && unexposedGateway !== gatewayId;
+  const loseExposure = useCallback(() => setUnexposedGateway(gatewayId), [gatewayId]);
 
   useEffect(() => {
     let active = true;
     listSellerGateways().then(async items => {
-      let source = null;
-      try { source = await getGatewayListingSource(listingId); } catch { /* Keep the empty draft state. */ }
+      const source = await getGatewayListingSource(listingId);
       if (!active) return;
       if (source) {
         const restoredGateway = items.find(item => item.gateway_id === source.gateway_id);
@@ -54,27 +74,38 @@ export default function ListingGatewaySource({ listingId, onSourceSaved, onSourc
         }
       }
       setGateways(items);
-    }).catch(() => { if (active) setGateways(null); });
+      setReadState('ready');
+    }).catch((cause: unknown) => {
+      if (!active) return;
+      const status = (cause as { response?: { status?: number } })?.response?.status;
+      setReadState(status === 404 && gatewayErrorCode(cause) === 'gateway_disabled' ? 'disabled' : 'failed');
+    });
     return () => { active = false; };
-  }, [listingId, onSourceSaved]);
+  }, [listingId, onSourceSaved, readAgain]);
 
   useEffect(() => {
     if (!gatewayId || !gateway) return;
     let active = true;
-    setFiles([]); setCursor(null); setLoadingFiles(true); setError(null);
+    setFiles([]); setCursor(null); setLoadingFiles(true); setFilesFailed(false); setError(null);
     listGatewayFiles(gatewayId).then(page => {
       if (!active) return;
       setFiles(page.files); setCursor(page.next_cursor);
-    }).catch(() => { if (active) setError('We could not load this gateway’s files. Try again.'); })
+    }).catch(() => { if (active) setFilesFailed(true); })
       .finally(() => { if (active) setLoadingFiles(false); });
     return () => { active = false; };
-  }, [gatewayId, gateway]);
+  }, [gatewayId, gateway, fileRead]);
 
   useEffect(() => {
     if (saved && gateway) onSourceSaved(gateway, files.filter(file => selected.includes(file.file_id)));
   }, [saved, gateway, files, selected, onSourceSaved]);
 
-  if (!gateways) return null;
+  if (readState === 'disabled') return null;
+  if (!gateways || readState === 'failed') return <section className="space-y-2 rounded border p-4">
+    <h2 className="text-lg font-semibold">Deliver from a gateway</h2>
+    {readState === 'failed' ? <><p role="alert">We could not load the saved gateway source. Reload your gateways to continue.</p>
+      <button type="button" className="rounded border px-3 py-2" onClick={() => { setReadState('loading'); setReadAgain(value => value + 1); }}>Reload gateways</button>
+    </> : <p role="status">Loading your gateways…</p>}
+  </section>;
   const selectedFiles = files.filter(file => selected.includes(file.file_id));
   const unlistedCount = selected.length - selectedFiles.length;
   const gatewayLink = `/dashboard/gateways/${encodeURIComponent(gatewayId)}`;
@@ -88,6 +119,7 @@ export default function ListingGatewaySource({ listingId, onSourceSaved, onSourc
     setLoadingFiles(true); setError(null);
     try {
       const page = await listGatewayFiles(gatewayId, cursor);
+      if (!activeVisit.current) return;
       setFiles(current => [...current, ...page.files]); setCursor(page.next_cursor);
     } catch { setError('We could not load more files. Try again.'); }
     finally { setLoadingFiles(false); }
@@ -100,6 +132,7 @@ export default function ListingGatewaySource({ listingId, onSourceSaved, onSourc
     setSaving(true); setError(null);
     try {
       await saveGatewayListingSource(listingId, { type: 'gateway', gateway_id: gatewayId, file_ids: selected });
+      if (!activeVisit.current) return;
       setSaved(true);
       onSourceSaved(gateway, selectedFiles);
     } catch (cause) {
@@ -107,7 +140,7 @@ export default function ListingGatewaySource({ listingId, onSourceSaved, onSourc
     } finally { setSaving(false); }
   }
 
-  return <section className="space-y-3 rounded-xl border border-gray-200 bg-white p-6">
+  return <section className="min-w-0 space-y-3 rounded-xl border border-gray-200 bg-white p-4 [overflow-wrap:anywhere] sm:p-6">
     <h2 className="text-lg font-semibold">Deliver from a gateway</h2>
     {gateways.length === 0 && <p>You have no gateways yet. <Link className="text-indigo-700 underline" href="/dashboard/gateways">View gateways</Link></p>}
     {gateways.length > 0 && <>
@@ -120,21 +153,26 @@ export default function ListingGatewaySource({ listingId, onSourceSaved, onSourc
       </select>
     </label>
     {gateway && <>
-      <p>Gateway status: {gateway.status}. {gateway.can_publish ? 'Ready to publish.' : 'Publishing needs attention.'} <Link className="text-indigo-700 underline" href={gatewayLink}>Open gateway</Link></p>
-      {gateway.blockers.filter(blocker => !blocker.file_id).length > 0 && <ul className="list-disc pl-6">{gateway.blockers.filter(blocker => !blocker.file_id).map((blocker, index) => <li key={`${blocker.code}-${index}`}>{blockerMessage(blocker, files)}</li>)}</ul>}
+      <p>{gatewayListSummary(gateway)} <Link className="text-indigo-700 underline" href={gatewayLink}>Open gateway</Link></p>
+      {saved && showChecklist ? <OnboardingChecklist key={gatewayId} gatewayId={gatewayId} listingId={listingId} files={files}
+        onExposureLost={loseExposure} />
+        : gateway.blockers.some(blocker => !blocker.file_id) && <ul className="list-disc pl-6">{gateway.blockers.filter(blocker => !blocker.file_id).map((blocker, index) => <li key={`${blocker.code}-${index}`}>{blockerMessage(blocker, files)}</li>)}</ul>}
       <div className="space-y-2">
         <h3 className="font-medium">Files</h3>
         {files.map(file => <label key={file.file_id} className="flex gap-2 rounded border p-2">
           <input type="checkbox" checked={selected.includes(file.file_id)} disabled={saving} onChange={() => {
             setSelected(current => current.includes(file.file_id) ? current.filter(id => id !== file.file_id) : [...current, file.file_id]); markDirty();
           }} />
-          <span><strong>{file.display_name}</strong> · {file.size_bytes.toLocaleString()} bytes · {file.media_type}{file.description.state === 'described' && !isTableMember(file) && ' · File (not a table)'} · Description: {file.description.state} · Offerable: {file.offerable ? 'Yes' : 'No'}
+          <span className="min-w-0"><strong>{file.display_name}</strong> · {fileSizeLabel(file.size_bytes)} · {fileTypeLabel(file.media_type)} · {fileStatusLabel(file)}
             {selected.includes(file.file_id) && !file.offerable && <span className="block text-amber-800">{blockerMessage(fileBlocker(file), files)} <Link className="underline" href={gatewayLink}>Review gateway file</Link></span>}
           </span>
         </label>)}
         {unlistedCount > 0 && <p>{unlistedCount} selected {unlistedCount === 1 ? 'file is' : 'files are'} not in the current file list.</p>}
         {cursor && <button type="button" className="rounded border px-3 py-2" disabled={loadingFiles || saving} onClick={loadMore}>Load more files</button>}
         {loadingFiles && <p>Loading files…</p>}
+        {filesFailed ? <><p role="alert">We could not load the files. Reload the files to check your selection.</p>
+          <button type="button" className="rounded border px-3 py-2" onClick={() => setFileRead(value => value + 1)}>Reload files</button>
+        </> : !loadingFiles && !files.length && <p>No files have appeared. <Link className="underline" href={gatewayLink}>Review gateway files</Link></p>}
       </div>
       <button type="button" className="rounded border px-3 py-2" disabled={saving || selected.length === 0 || selected.length > 200} onClick={save}>Save gateway source</button>
       {saved && <p role="status">Gateway source saved.</p>}

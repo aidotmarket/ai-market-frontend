@@ -5,6 +5,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
   pathname: '/listings/example-listing',
+  getCapabilities: vi.fn(async () => ({ seller: { effective_status: 'active' } })),
+  getPairingCapabilities: vi.fn(async () => ({ onboarding_enabled: true })),
   auth: {
     user: null as null | {
       id?: string;
@@ -23,8 +25,15 @@ vi.mock('next/navigation', () => ({
 vi.mock('@/store/auth', () => ({
   useAuthStore: Object.assign(() => mocks.auth, { getState: () => mocks.auth, subscribe: () => () => {} }),
 }));
+vi.mock('@/api/capabilities', () => ({
+  getCapabilities: mocks.getCapabilities,
+}));
+vi.mock('@/api/sellerGateways', () => ({
+  getPairingCapabilities: mocks.getPairingCapabilities,
+}));
 
 import { AllAIProvider, useAllAI } from './AllAIContext';
+import { advanceAuthSessionOwner } from '@/lib/auth-session-owner';
 import AllAIPanel from './AllAIPanel';
 import AllAIMessage from './AllAIMessage';
 import { anonymousAllAIResources, ANONYMOUS_ALLAI_LOCALES } from '@/lib/i18n/anonymous-allai';
@@ -100,10 +109,10 @@ function sseResponse(text = 'answer') {
   } as unknown as Response;
 }
 
-function sseEvents(...events: Record<string, unknown>[]) {
-  const chunks = events.map((event) =>
-    new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`)
-  );
+function sseEvents(...events: (Record<string, unknown> | string)[]) {
+  const chunks = events.map((event) => new TextEncoder().encode(
+    typeof event === 'string' ? event : `data: ${JSON.stringify(event)}\n\n`
+  ));
   const reader = {
     read: vi.fn(async () =>
       chunks.length > 0
@@ -195,6 +204,8 @@ beforeEach(() => {
   vi.spyOn(Date, 'now').mockImplementation(() => ++now);
   mocks.auth.user = null;
   mocks.auth.token = null;
+  mocks.getCapabilities.mockReset();
+  mocks.getPairingCapabilities.mockReset();
   mocks.pathname = '/listings/example-listing';
   currentContext = null;
   sessionStorage.clear();
@@ -209,31 +220,237 @@ describe('signed-in message contract', () => {
     mocks.auth.token = 'seller-one-bearer';
     fetchMock.mockImplementation(async (input) => {
       if (String(input) === `${SESSION_URL}/stale-session`) return response(200, { messages: [] });
-      if (String(input) === MESSAGE_URL) return sseResponse();
+      if (String(input) === SESSION_URL) return response(200, { session_id: 'private-test-session' });
+      if (String(input) === MESSAGE_URL) return sseEvents(
+        'event: gateway_on',
+        'boarding\ndata: {"items":[]}\n\n',
+        { type: 'answer', text: 'Checklist answer' },
+        { type: 'delta', chunk: 'This data is outside the checklist answer.' },
+      );
       throw new Error('Unexpected request');
     });
     const view = renderProvider();
     const gateway = '647e1fc6-0926-4bdf-b564-b8b5a7b3b706';
     const attempt = '916794c2-f4b4-4bd0-94c9-e6b84dea1ded';
     const capture = vi.fn(() => ({ code: 'private form value' }));
+    const reveal = document.createElement('div');
+    reveal.innerHTML = '<input value="ABCD-EFGH-JKMN" /><span>hidden reveal state</span>';
+    view.container.append(reveal);
     act(() => {
       context().setFormSnapshotGetter(capture);
       context().registerGatewayLocators?.(gateway, attempt);
     });
-    await send();
+    await send('Check my gateway checklist');
     expect(messagePayload(messageCalls()[0]).context).toEqual({ page: mocks.pathname, gateway_id: gateway, attempt_id: attempt });
+    expect(messagePayload(messageCalls()[0]).session_id).toBe('private-test-session');
+    expect(context().messages.at(-1)?.content).toBe('Checklist answer');
+    expect(String(requestInit(messageCalls()[0]).body)).not.toMatch(/ABCD-EFGH-JKMN|hidden reveal state|private form value/);
+    expect(sessionStorage.getItem(SESSION_KEY)).toBe('stale-session');
     expect(capture).not.toHaveBeenCalled();
     mocks.auth.user = { id: 'seller-two', role: 'seller' };
     mocks.auth.token = 'seller-two-bearer';
     view.rerenderProvider();
     expect(context().messages).toEqual([]);
     await send();
-    expect(messagePayload(messageCalls()[1]).context).toEqual({ page: mocks.pathname });
+    expect(messagePayload(messageCalls()[1]).context).toEqual({ page: '/dashboard' });
     mocks.auth.user = null;
     mocks.auth.token = null;
     view.rerenderProvider();
     await send();
-    expect(messagePayload(messageCalls()[2]).context).toEqual({ page: mocks.pathname });
+    expect(messagePayload(messageCalls()[2]).context).toEqual({ page: '/dashboard' });
+  });
+
+  it.each([
+    'Why are my selected gateway files blocked?',
+    '¿Por qué están bloqueados mis archivos seleccionados de la puerta de enlace?',
+    '为什么我选中的网关文件被阻止了？',
+  ])('sends the saved listing selector for a gateway question from its editor: %s', async (question) => {
+    const gateway = '647e1fc6-0926-4bdf-b564-b8b5a7b3b706';
+    const listing = '916794c2-f4b4-4bd0-94c9-e6b84dea1ded';
+    mocks.pathname = `/dashboard/listings/${listing}/edit`;
+    mocks.auth.user = { id: 'seller-one', role: 'seller' };
+    mocks.auth.token = 'seller-one-bearer';
+    fetchMock.mockImplementation(async (input, init) => {
+      if (String(input) === SESSION_URL) return response(200, { session_id: 'private' });
+      if (String(input) === MESSAGE_URL) {
+        const request = JSON.parse(String(init?.body));
+        if (request.context.gateway_id) return sseEvents(
+          'event: gateway_onboarding\ndata: {"items":[]}\n\n',
+          { type: 'answer', text: 'Your selected files are blocked.' },
+        );
+        return sseResponse('General help');
+      }
+      return response(200, { messages: [] });
+    });
+    renderProvider();
+    act(() => { context().registerGatewayLocators?.(gateway, undefined, listing); });
+    await send(question);
+    expect(messagePayload(messageCalls()[0]).context).toEqual({ page: '/dashboard/gateways', gateway_id: gateway, listing_id: listing });
+    expect(context().messages.at(-1)?.content).toBe('Your selected files are blocked.');
+    await send('How do I change my payout account?');
+    expect(messagePayload(messageCalls()[1]).context).toEqual({ page: '/dashboard/listings' });
+  });
+
+  it.each([
+    {
+      locale: 'en',
+      checklist: 'Is the account step on my gateway checklist complete?',
+      billing: 'Where do I see my gateway billing history?',
+      password: 'How do I reset my gateway password?',
+    },
+    {
+      locale: 'es',
+      checklist: '¿Está completo el paso de la cuenta en la lista de verificación de mi puerta de enlace?',
+      billing: '¿Dónde veo las facturas de mi puerta de enlace?',
+      password: '¿Cómo restablezco la contraseña de mi puerta de enlace?',
+    },
+    {
+      locale: 'zh-Hans',
+      checklist: '我的网关清单中的账户步骤完成了吗？',
+      billing: '在哪里查看我的网关账单？',
+      password: '如何重置我的网关密码？',
+    },
+  ] as const)('routes gateway account checklist, billing, and password questions in $locale', async ({
+    locale, checklist, billing, password,
+  }) => {
+    const gateway = '647e1fc6-0926-4bdf-b564-b8b5a7b3b706';
+    mocks.pathname = '/dashboard/gateways';
+    mocks.auth.user = { id: 'seller-one', role: 'seller' };
+    mocks.auth.token = 'seller-one-bearer';
+    fetchMock.mockImplementation(async (input) => {
+      if (String(input) === SESSION_URL) return response(200, { session_id: 'private' });
+      if (String(input) === MESSAGE_URL) return sseResponse();
+      return response(200, { messages: [] });
+    });
+    renderProvider();
+    act(() => {
+      context().setLocale(locale);
+      context().registerGatewayLocators?.(gateway);
+    });
+
+    await send(checklist);
+    await send(billing);
+    await send(password);
+
+    expect(messageCalls().map(messagePayload)).toEqual([
+      expect.objectContaining({ locale, message: checklist, session_id: 'private',
+        context: { page: '/dashboard/gateways', gateway_id: gateway } }),
+      expect.objectContaining({ locale, message: billing, session_id: 'stale-session', context: { page: '/dashboard' } }),
+      expect.objectContaining({ locale, message: password, session_id: 'stale-session', context: { page: '/dashboard' } }),
+    ]);
+  });
+
+  it.each([
+    ['exposure withdrawn', () => mocks.getPairingCapabilities.mockResolvedValueOnce({ onboarding_enabled: false })],
+    ['exposure read failed', () => mocks.getPairingCapabilities.mockRejectedValueOnce(new Error('Network error'))],
+  ] as const)('fails closed in the draft editor when %s', async (_label, withdraw) => {
+    const listing = '916794c2-f4b4-4bd0-94c9-e6b84dea1ded';
+    mocks.pathname = `/dashboard/listings/${listing}/edit`;
+    mocks.auth.user = { id: 'seller-one', role: 'seller' };
+    mocks.auth.token = 'seller-one-bearer';
+    fetchMock.mockImplementation(async (input) => String(input) === SESSION_URL
+      ? response(200, { session_id: 'private' }) : response(200, { messages: [] }));
+    renderProvider('stale-session', true);
+    act(() => { context().registerGatewayLocators?.('647e1fc6-0926-4bdf-b564-b8b5a7b3b706', undefined, listing); });
+    withdraw();
+    await send('Why are my selected gateway files blocked?');
+    expect(screen.getByText(/We could not check your gateway/)).toBeTruthy();
+    expect(messageCalls()).toHaveLength(0);
+  });
+
+  it.each(['logout', 'switch'] as const)('clears the first failed private turn on %s', async (change) => {
+    mocks.pathname = '/dashboard/gateways';
+    mocks.auth.user = { id: 'seller-one', role: 'seller' };
+    mocks.auth.token = 'seller-one-bearer';
+    mocks.getPairingCapabilities.mockRejectedValueOnce(new Error('Network error'));
+    fetchMock.mockImplementation(async (input) => String(input) === SESSION_URL
+      ? response(200, { session_id: 'private' }) : response(200, { messages: [] }));
+    const view = renderProvider('stale-session', true);
+    act(() => { context().registerGatewayLocators?.('647e1fc6-0926-4bdf-b564-b8b5a7b3b706'); });
+    const question = 'Check my gateway checklist';
+
+    await send(question);
+    const error = await screen.findByText(/We could not check your gateway/);
+    expect(screen.getByText(question)).toBeTruthy();
+    expect(messageCalls()).toHaveLength(0);
+
+    mocks.auth.user = change === 'switch' ? { id: 'seller-two', role: 'seller' } : null;
+    mocks.auth.token = change === 'switch' ? 'seller-two-bearer' : null;
+    view.rerenderProvider();
+
+    expect(screen.queryByText(question)).toBeNull();
+    expect(error.isConnected).toBe(false);
+    expect(context().messages).toEqual([]);
+  });
+
+  it.each([
+    ['safe failure', { type: 'safe_failure', outcome: 'retrieval_unavailable', text: 'Open payout settings for help.' },
+      anonymousAllAIResources('en').safeOutcomes.retrieval_unavailable],
+    ['error', { type: 'error', message: 'Payout guidance is temporarily unavailable.' }, 'Payout guidance is temporarily unavailable.'],
+    ['delta', { type: 'delta', chunk: 'Manage payouts in account settings.' }, 'Manage payouts in account settings.'],
+    ['empty response', { type: 'done' }, GENERIC_ERROR],
+    ['ticket card', { type: 'ticket_status', cards: [{ public_ref: 'PAYOUT-42', status: 'awaiting_support',
+      priority: 'normal', issue_class: 'payout', collapsed: false, updated_at: '2026-12-03T08:12:34Z',
+      last_ticket_message_at: null }] }, 'awaiting support'],
+  ] as const)('renders normal guidance on a gateway page for a payout question receiving a %s', async (_label, event, guidance) => {
+    mocks.pathname = '/dashboard/gateways/647e1fc6-0926-4bdf-b564-b8b5a7b3b706';
+    mocks.auth.user = { id: 'seller-one', role: 'seller' };
+    mocks.auth.token = 'seller-one-bearer';
+    mocks.getCapabilities.mockRejectedValue(new Error('Capability service unavailable'));
+    mocks.getPairingCapabilities.mockRejectedValue(new Error('Pairing service unavailable'));
+    fetchMock.mockImplementation(async (input) => String(input) === MESSAGE_URL
+      ? sseEvents(event) : response(200, { messages: [] }));
+    renderProvider('stale-session', true);
+    act(() => { context().registerGatewayLocators?.('647e1fc6-0926-4bdf-b564-b8b5a7b3b706'); });
+    await send('How do I change my payout account?');
+    expect(messagePayload(messageCalls()[0]).context).toEqual({ page: '/dashboard' });
+    expect(messagePayload(messageCalls()[0]).session_id).toBe('stale-session');
+    expect(screen.getByText(guidance)).toBeTruthy();
+    expect(mocks.getCapabilities).not.toHaveBeenCalled();
+    expect(mocks.getPairingCapabilities).not.toHaveBeenCalled();
+  });
+
+  it('renders a normal failure when a gateway question gets no private event', async () => {
+    mocks.pathname = '/dashboard/gateways';
+    mocks.auth.user = { id: 'seller-one', role: 'seller' };
+    mocks.auth.token = 'seller-one-bearer';
+    fetchMock.mockImplementation(async (input) => {
+      if (String(input) === SESSION_URL) return response(200, { session_id: 'private' });
+      if (String(input) === MESSAGE_URL) return sseEvents({ type: 'safe_failure', outcome: 'answer_unverified', text: 'No verified answer.' });
+      return response(200, { messages: [] });
+    });
+    renderProvider('stale-session', true);
+    act(() => { context().registerGatewayLocators?.('647e1fc6-0926-4bdf-b564-b8b5a7b3b706'); });
+    await send('Check my gateway checklist');
+    expect(screen.getByText(anonymousAllAIResources('en').safeOutcomes.answer_unverified)).toBeTruthy();
+  });
+
+  it.each(['logout', 'switch'] as const)('fences a delayed private response across %s', async (change) => {
+    mocks.pathname = '/dashboard/gateways';
+    mocks.auth.user = { id: 'seller-one', role: 'seller' };
+    mocks.auth.token = 'seller-one-bearer';
+    let resolve!: (value: Response) => void;
+    fetchMock.mockImplementation(async (input) => {
+      if (String(input) === SESSION_URL) return response(200, { session_id: 'private' });
+      if (String(input) === MESSAGE_URL) return new Promise<Response>(done => { resolve = done; });
+      return response(200, { messages: [] });
+    });
+    const view = renderProvider();
+    act(() => { context().registerGatewayLocators?.('647e1fc6-0926-4bdf-b564-b8b5a7b3b706'); });
+    let pending!: Promise<void>;
+    await act(async () => { pending = context().sendMessage('Check my gateway checklist'); });
+    const signal = requestInit(messageCalls()[0]).signal!;
+    act(() => {
+      mocks.auth.user = change === 'switch' ? { id: 'seller-two', role: 'seller' } : null;
+      mocks.auth.token = change === 'switch' ? 'seller-two-bearer' : null;
+      advanceAuthSessionOwner(false);
+      view.rerenderProvider();
+    });
+    expect(signal.aborted).toBe(true);
+    await act(async () => { resolve(sseResponse('Previous seller private response')); await pending; });
+    expect(context().messages).toEqual([]);
+    expect(context().isStreaming).toBe(false);
+    expect(sessionStorage.getItem(SESSION_KEY)).toBe('stale-session');
   });
 
   it('keeps identity in authorization and sends only backend-supported page context', async () => {

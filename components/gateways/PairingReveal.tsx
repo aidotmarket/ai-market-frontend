@@ -175,11 +175,12 @@ const terminalCopy = {
   retry: 'We could not create a pairing code. Wait a moment, then retry.',
 };
 
-export default function PairingReveal({ owner, closed, canCreate, onModeChange, onPaired, projectedAttempt }: PairingControl & {
+export default function PairingReveal({ owner, closed, canCreate, onModeChange, onPaired, projectedAttempt, onboardingEnabled = false }: PairingControl & {
   owner: string;
   closed: boolean;
   onPaired: () => void;
   projectedAttempt: PairingAttempt | null;
+  onboardingEnabled?: boolean;
 }) {
   const [resume, setResume] = useState<PairingReceipt | null>();
   const [attempt, setAttempt] = useState<PairingAttempt | null>(null);
@@ -205,7 +206,7 @@ export default function PairingReveal({ owner, closed, canCreate, onModeChange, 
   const waiting = attempt?.state === 'waiting';
   const attemptId = attempt?.attempt_id;
   const requestId = attempt?.request_id;
-  useGatewayAllAILocators(attempt?.gateway_id, attemptId);
+  useGatewayAllAILocators(attempt?.gateway_id, attemptId, undefined, onboardingEnabled);
 
   function accept(result: WithRetry<PairingAttempt>, groupedCode?: string) {
     const { data, retryAfter } = result;

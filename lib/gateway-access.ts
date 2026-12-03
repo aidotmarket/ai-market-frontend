@@ -1,7 +1,9 @@
+import { useEffect, useState, useSyncExternalStore } from 'react';
 import { useAuthStore, authSessionIdentity } from '@/store/auth';
+import { authSessionOwner, subscribeAuthSessionOwner } from '@/lib/auth-session-owner';
 import { getCapabilities } from '@/api/capabilities';
 import { gatewayErrorCode } from '@/api/gatewayDelivery';
-import { listSellerGateways } from '@/api/sellerGateways';
+import { getPairingCapabilities, listSellerGateways } from '@/api/sellerGateways';
 import { isGatewayUuid, type SellerGateway } from '@/types/sellerGateway';
 
 export type GatewayAccess =
@@ -36,6 +38,38 @@ export async function loadGatewayAccess(): Promise<GatewayAccess> {
     const missingSteps = sellerSetupSteps(error);
     return missingSteps === null ? { state: 'error' } : { state: 'setup', missingSteps };
   }
+}
+
+export function useGatewayVisit() {
+  const owner = useAuthStore(authSessionIdentity);
+  const generation = useSyncExternalStore(subscribeAuthSessionOwner, authSessionOwner, authSessionOwner);
+  return owner ? `${owner}:${generation}` : null;
+}
+
+export function useGatewayOnboardingExposure(gatewayId?: string) {
+  const visit = useGatewayVisit();
+  const [enabledVisit, setEnabledVisit] = useState<string | null>(null);
+  useEffect(() => {
+    if (!visit || !isGatewayUuid(gatewayId)) return;
+    let request: AbortController | undefined;
+    function read() {
+      request?.abort();
+      const controller = new AbortController();
+      request = controller;
+      void getPairingCapabilities(controller.signal).then(result => {
+        if (!controller.signal.aborted) setEnabledVisit(result.onboarding_enabled ? visit : null);
+      }).catch(() => {
+        if (!controller.signal.aborted) setEnabledVisit(null);
+      });
+    }
+    read();
+    window.addEventListener('focus', read);
+    return () => {
+      request?.abort();
+      window.removeEventListener('focus', read);
+    };
+  }, [gatewayId, visit]);
+  return visit !== null && enabledVisit === visit;
 }
 
 export type PairingReceipt = {
