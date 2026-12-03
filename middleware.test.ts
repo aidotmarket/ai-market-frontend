@@ -69,6 +69,22 @@ describe('AI crawler middleware', () => {
     expect(fetchMock).toHaveBeenCalledExactlyOnceWith(fullReadUrl, expect.any(Object));
   });
 
+  it('permanently redirects a direct UUID listing request and preserves its version', async () => {
+    const uuid = 'edcae881-b66a-4d3e-abbe-1fb8984954ee';
+    fetchMock.mockResolvedValueOnce(new Response(null, {status: 204}))
+      .mockResolvedValueOnce(Response.json({slug: 'canonical-slug'}));
+
+    const response = await middleware(request(`/listings/${uuid}?version=2`, 'Chrome'), event);
+
+    expect(response.status).toBe(308);
+    expect(response.headers.get('location')).toBe('https://ai.market/listings/canonical-slug?version=2');
+    expect(response.headers.get('x-middleware-next')).toBeNull();
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+      `https://backend.example/api/v1/public/listing-disposition/${uuid}?version=2`,
+      `https://backend.example/api/v1/public/listings/resolve/${uuid}`,
+    ]);
+  });
+
   it.each(['/listings-private', '/requests-private'])('excludes %s even for GPTBot', async (path) => {
     expect(unstable_doesMiddlewareMatch({ config, nextConfig: {}, url: path })).toBe(false);
     expectNext(await middleware(request(path), event));

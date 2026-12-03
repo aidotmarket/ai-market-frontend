@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse, type NextFetchEvent } from 'next/server';
-import { LISTING_DATA_HEADER, listingHttpStatus, listingIsWithdrawn, listingUnavailableResponse } from './lib/listing-http-status';
+import { LISTING_DATA_HEADER, LISTING_UUID, listingHttpStatus, listingIsWithdrawn, listingUnavailableResponse } from './lib/listing-http-status';
 import { requestPublicListing } from './lib/public-listing-read';
 import { detectAiBot } from './lib/aiBot';
 import { isSupportPrivatePath, supportAccountCsp, SUPPORT_ACCOUNT_PATH } from './lib/support-private-policy';
@@ -83,6 +83,7 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
   const listingRef = /^\/listings\/([^/]+)\/?$/.exec(path)?.[1];
   let listingStatus = 204;
   let listingData: string | undefined;
+  let targetUrl: URL | undefined;
   if (listingRef) {
     // Both reads, their response bodies, and any retries share a worst-case wait of about 15 s.
     const deadline = performance.now() + LISTING_DEADLINE_MS;
@@ -121,7 +122,13 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
         });
         if (status === 200) {
           if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return listingUnavailableResponse(503);
-          listingData = encodeURIComponent(JSON.stringify(payload));
+          const slug = 'slug' in payload ? payload.slug : undefined;
+          if (LISTING_UUID.test(decodedRef) && typeof slug === 'string' && slug && slug !== decodedRef) {
+            targetUrl = new URL(`/listings/${encodeURIComponent(slug)}`, request.url);
+            if (version !== null) targetUrl.searchParams.set('version', version);
+          } else {
+            listingData = encodeURIComponent(JSON.stringify(payload));
+          }
         } else {
           const mappedStatus = listingHttpStatus(status);
           if (mappedStatus !== 404) {
@@ -148,7 +155,7 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
           user_agent: userAgent,
           path,
           ip: request.headers.get('x-forwarded-for')?.split(',')[0].trim() || null,
-          status_code: listingStatus === 404 ? 404 : 200,
+          status_code: targetUrl ? 308 : listingStatus === 404 ? 404 : 200,
         }),
         keepalive: true,
       }).catch(() => {}));
@@ -156,6 +163,9 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
       // Beacon failures must never affect the visitor's response.
     }
   }
+
+  // Return the HTTP redirect before the listing loading boundary can start streaming.
+  if (targetUrl) return NextResponse.redirect(targetUrl, 308);
 
   if (listingRef) {
     // The framework's unmatched-route response sets 404 before rendering,
