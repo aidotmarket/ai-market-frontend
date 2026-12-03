@@ -349,6 +349,24 @@ describe('MarketplaceSearchExperience', () => {
         expect(screen.queryByText('No data found')).toBeNull();
       }
     });
+
+    it('shows the request error and Retry without a fallback result count', () => {
+      mocks.pathname = mode === 'search' ? '/search' : '/listings';
+      mocks.searchParams = new URLSearchParams(params);
+      const refetch = vi.fn();
+      mocks.useSearchListings.mockReturnValue({
+        items: [], facets: null, total: 0, semanticMode,
+        isLoading: false, isError: true, error: new Error('Synthetic failure'), hasNextPage: false,
+        isFetchingNextPage: false, fetchNextPage: vi.fn(), refetch,
+      });
+
+      render(<MarketplaceSearchExperience mode={mode} />);
+
+      expect(screen.getByText("We couldn't load your search results just now. Try again, or contact support if it keeps happening.")).toBeTruthy();
+      fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+      expect(refetch).toHaveBeenCalledTimes(1);
+      expect(screen.queryByText(/0 (results|suggestions)/)).toBeNull();
+    });
   });
 
   describe.each([

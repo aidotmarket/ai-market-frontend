@@ -360,15 +360,17 @@ export function MarketplaceSearchExperience({
                       ? `Data results for "${q}"`
                       : 'Data results'}
                 </p>
-                <p className="mt-1 text-sm text-slate-500">
-                  {isLoading ? 'Loading results...' : (
-                    <>
-                      {!usesSemanticTotal && hasNextPage ? 'Showing ' : ''}
-                      {resultCount} {suggestionsOnly || hasLegacySuggestions ? 'suggestion' : 'result'}{resultCount === 1 ? '' : 's'}
-                      {dataType ? ` filtered to ${dataType.toUpperCase()}` : ''}
-                    </>
-                  )}
-                </p>
+                {(isLoading || resultsReady) && (
+                  <p className="mt-1 text-sm text-slate-500">
+                    {isLoading ? 'Loading results...' : (
+                      <>
+                        {!usesSemanticTotal && hasNextPage ? 'Showing ' : ''}
+                        {resultCount} {suggestionsOnly || hasLegacySuggestions ? 'suggestion' : 'result'}{resultCount === 1 ? '' : 's'}
+                        {dataType ? ` filtered to ${dataType.toUpperCase()}` : ''}
+                      </>
+                    )}
+                  </p>
+                )}
                 {showQueryHints && suggestedQuery && (
                   <button
                     type="button"
