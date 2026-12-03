@@ -9,8 +9,11 @@ export default function SupportPage() {
   return (
     <div className="mx-auto max-w-3xl px-6 py-16 lg:py-24">
       <h1 className="text-3xl font-bold text-gray-900 mb-3">Contact &amp; Support</h1>
-      <p className="text-lg text-gray-600 mb-12">
+      <p className="text-lg text-gray-600 mb-3">
         We&apos;re here to help. There are two ways to reach us.
+      </p>
+      <p className="text-gray-600 mb-12">
+        <a href="/docs/claude" className="font-medium text-[#3F51B5] underline">Claude can connect today</a>, and ChatGPT support is coming.
       </p>
 
       <div className="space-y-10">

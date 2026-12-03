@@ -49,12 +49,13 @@ it('switches 1.2 card claims to the approved seller-bears text', async () => {
   expect(screen.getByRole('link', { name: /Read Section 5/ }).getAttribute('href')).toBe('/legal/terms#fees');
 });
 
-it('adds the free-request guidance while keeping the served 1.1 fee copy', async () => {
+it('shows what is free while keeping the served 1.1 fee copy', async () => {
   const container = document.createElement('div');
   container.innerHTML = renderToStaticMarkup(await PricingPage());
   const request = container.querySelector('a[href="/requests"]')!.closest('p')!;
   expect(request.textContent).toBe('Post a Data Request for free. Free account needed.');
   request.remove();
+  within(container).getByText('Connecting an AI assistant and searching ai.market is free.').remove();
   const oneTimePayment = within(container).getByText('Listing prices are one-time payments.');
   oneTimePayment.closest('li')!.remove();
   const text = container.textContent!.replace(/\s+/gu, ' ').trim();
