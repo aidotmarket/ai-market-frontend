@@ -339,7 +339,12 @@ function SalesPageContent() {
           </div>
         </>
       )}
-      {(pageState === 'active' || pageState === 'loading' || pageState === 'error') && (
+      {pageState === 'active' && offset === 0 && !hasNextPage && rows.length > 0 && (
+        <p className="text-center text-sm text-gray-600">
+          Showing all {rows.length} {rows.length === 1 ? 'sale' : 'sales'}
+        </p>
+      )}
+      {(offset > 0 || hasNextPage) && (
         <nav aria-label="Sales pagination" className="flex flex-wrap items-center justify-center gap-3">
           <button
             type="button"

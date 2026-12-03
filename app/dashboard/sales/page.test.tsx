@@ -116,6 +116,19 @@ describe('SalesPage', () => {
     vi.restoreAllMocks();
   });
 
+  it.each([
+    [1, 'Showing all 1 sale'],
+    [99, 'Showing all 99 sales'],
+  ])('summarizes a single page of %i sales without pagination', async (total, summary) => {
+    sellerApi.getSellerOrders.mockResolvedValue({ data: pageWithLookahead().slice(0, total) });
+    render(<SalesPage />);
+
+    expect(await screen.findByText(summary)).toBeTruthy();
+    expect(screen.queryByRole('navigation', { name: 'Sales pagination' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Next' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Previous' })).toBeNull();
+  });
+
   it.each([100, 198])('pages through %i Delivered sales and disables Next on the last page', async (total) => {
     setSalesSearch('status=delivered');
     const deliveredOrders = Array.from({ length: total }, (_, index) => sellerOrder({
@@ -132,6 +145,7 @@ describe('SalesPage', () => {
     expect(screen.getByText('Page 1')).not.toBeNull();
     expect(pagingButton('Previous').disabled).toBe(true);
     expect(pagingButton('Next').disabled).toBe(false);
+    expect(screen.queryByText(/^Showing all /)).toBeNull();
     // One shared navigation outside the desktop/mobile row containers.
     expect(screen.getAllByRole('navigation', { name: 'Sales pagination' })).toHaveLength(1);
     fireEvent.click(pagingButton('Next'));
@@ -143,6 +157,7 @@ describe('SalesPage', () => {
     expect(screen.getByText('Page 2')).not.toBeNull();
     expect(pagingButton('Next').disabled).toBe(true);
     expect(pagingButton('Previous').disabled).toBe(false);
+    expect(screen.queryByText(/^Showing all /)).toBeNull();
     fireEvent.click(pagingButton('Previous'));
     await waitFor(() => expect(tableSaleNumbers(container)).toHaveLength(99));
     expect(screen.getByText('Page 1')).not.toBeNull();
@@ -253,7 +268,7 @@ describe('SalesPage', () => {
     render(<SalesPage />);
 
     await screen.findByRole('heading', { name: 'No sales match this filter' });
-    expect(screen.getByText('Page 1')).toBeTruthy();
+    expect(screen.queryByRole('navigation', { name: 'Sales pagination' })).toBeNull();
     expect(window.location.search).toBe('?status=delivered&from=dashboard');
     expect(window.history.length).toBe(historyLength);
     expect(sellerApi.getSellerOrders).toHaveBeenCalledExactlyOnceWith({ status_filter: 'delivered', limit: 100, offset: 0 });
@@ -286,11 +301,9 @@ describe('SalesPage', () => {
     expect(window.location.search).toBe('');
     expect(tableSaleNumbers(container)).toEqual([]);
     expect(screen.getByText('Loading sales...')).toBeTruthy();
-    expect(pagingButton('Next').disabled).toBe(true);
-    expect(pagingButton('Previous').disabled).toBe(true);
+    expect(screen.queryByRole('navigation', { name: 'Sales pagination' })).toBeNull();
     const all = screen.getByRole<HTMLButtonElement>('button', { name: 'All' });
     expect(all.disabled).toBe(true);
-    fireEvent.click(pagingButton('Next'));
     fireEvent.click(all);
     expect(router.push).toHaveBeenCalledExactlyOnceWith('/dashboard/sales?status=pending_delivery&offset=99', { scroll: false });
 
@@ -350,13 +363,13 @@ describe('SalesPage', () => {
       if (settle === 'resolve') retired.resolve({ data: pageWithLookahead() });
       else retired.reject(new Error('late page error'));
     });
-    expect(screen.getByText('Page 1')).not.toBeNull();
+    expect(screen.queryByRole('navigation', { name: 'Sales pagination' })).toBeNull();
     expect(screen.getByText('Loading sales...')).not.toBeNull();
     expect(tableSaleNumbers(container)).toEqual([]);
-    expect(pagingButton('Next').disabled).toBe(true);
     await act(async () => current.resolve({ data: [sellerOrder({ order_number: 'CURRENT-FILTER' })] }));
     expect(tableSaleNumbers(container)).toEqual(['CURRENT-FILTER']);
-    expect(pagingButton('Next').disabled).toBe(true);
+    expect(screen.getByText('Showing all 1 sale')).toBeTruthy();
+    expect(screen.queryByRole('navigation', { name: 'Sales pagination' })).toBeNull();
   });
 
   it('keeps old rows hidden when Back returns to the same request fields', async () => {
@@ -395,11 +408,10 @@ describe('SalesPage', () => {
       else retired.reject(new Error('late retry error'));
     });
     expect(tableSaleNumbers(container)).toEqual(['CURRENT']);
-    expect(screen.getByText('Page 1')).not.toBeNull();
+    expect(screen.getByText('Showing all 1 sale')).toBeTruthy();
     expect(screen.queryByText('Loading sales...')).toBeNull();
     expect(screen.queryByRole('heading', { name: 'Sales are unavailable' })).toBeNull();
-    expect(pagingButton('Previous').disabled).toBe(true);
-    expect(pagingButton('Next').disabled).toBe(true);
+    expect(screen.queryByRole('navigation', { name: 'Sales pagination' })).toBeNull();
   });
 
   it('does not dispatch seller orders after a retired capability check', async () => {
