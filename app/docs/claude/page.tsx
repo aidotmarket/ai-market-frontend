@@ -16,9 +16,12 @@ export default function ClaudeDocsPage() {
       <div className="prose prose-gray max-w-none prose-headings:text-gray-900 prose-p:text-gray-700 prose-a:text-[#3F51B5] [&>section]:mb-6">
         <section>
           <p><strong>Use ai.market in Claude.</strong> Use ai.market from Claude in plain language. Buyers can find and inspect data. Sellers can manage their listings. Claude works with your own ai.market account and only does what you approve.</p>
+          <p><strong>Which assistants work?</strong> Claude works today. ChatGPT support is coming.</p>
+          <p><strong>Does it cost anything?</strong> Connecting and searching are free. As a buyer, you pay only when you buy data.</p>
         </section>
         <section>
           <p><strong>Connect.</strong> In Claude, open Connectors, find ai.market and choose Connect. On the ai.market approval page, choose Buyer to find data or Seller to manage listings. Buyer is selected by default. Review the permissions for your choice before you approve. If you sell for a company, choose the company account on that screen.</p>
+          <p>If ai.market does not appear in Claude&apos;s Connectors list, <a href="/support">contact ai.market support</a>.</p>
           <p>If you already connected as Buyer and want to manage listings, disconnect and connect again, then choose Seller. A Buyer connection does not gain seller tools automatically. If Seller is not offered, <a href="/support">contact support</a>.</p>
         </section>
         <section>

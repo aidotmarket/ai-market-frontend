@@ -157,8 +157,9 @@ describe('SettingsPage capability refresh', () => {
 
     render(<SettingsPage />);
 
-    expect(await screen.findByRole('heading', { name: 'Connected apps' })).toBeTruthy();
-    await screen.findByText('To connect ai.market, choose it in Claude or ChatGPT.');
+    const connectedApps = await screen.findByRole('heading', { name: 'Connected apps' });
+    const guide = await within(connectedApps.closest('section')!).findByRole('link', { name: 'Claude' });
+    expect(guide.getAttribute('href')).toBe('/docs/claude');
     await waitFor(() => expect(capabilitiesApi.getCapabilities).toHaveBeenCalled());
     expect(screen.getByRole('heading', { name: 'Settings' })).toBeTruthy();
     expect(screen.getByLabelText('First name')).toBeTruthy();

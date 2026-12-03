@@ -47,6 +47,9 @@ export default async function PricingPage() {
           <p className="mx-auto mt-5 max-w-2xl text-lg leading-8 text-gray-600">
             <VersionedTermsCopy legacy={"Sellers list for free and pay 5% only when a transaction succeeds. Buyers pay the listing price, payment-provider costs, and any applicable tax."} terms12={CARD_PRICING_SUMMARY} />
           </p>
+          <p className="mx-auto mt-3 max-w-2xl text-lg leading-8 text-gray-600">
+            Connecting an AI assistant and searching ai.market is free.
+          </p>
         </div>
       </section>
 

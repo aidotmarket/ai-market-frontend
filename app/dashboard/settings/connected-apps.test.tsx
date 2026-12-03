@@ -73,5 +73,7 @@ it('keeps the row on revoke failure', async () => {
 it('shows the empty state', async () => {
   vi.mocked(getConnectorGrants).mockResolvedValue([]);
   render(<ConnectedApps />);
-  expect(await screen.findByText(/choose it in Claude or ChatGPT/)).toBeTruthy();
+  const guide = await screen.findByRole('link', { name: 'Claude' });
+  expect(guide.getAttribute('href')).toBe('/docs/claude');
+  expect(guide.parentElement?.textContent).toBe('To connect ai.market, choose it in Claude.');
 });
