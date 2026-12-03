@@ -29,11 +29,11 @@ const HIDDEN_SAMPLE_SLUGS = new Set([
   'i-need-a-fully-synthetic-retail-sales-dataset-for-testing-a-demand-40b47d84',
 ]);
 
-const FULFILLED_EXAMPLES = [
-  'Synthetic retail transaction records for a sales analytics dashboard',
-  'Synthetic retail sales for a demand-forecasting demo',
-  'Synthetic daily retail transactions for a sales analytics dashboard',
-  'Synthetic retail sales and inventory for a demand-forecasting demo',
+const FULFILLED_EXAMPLES: { title: string; category: string }[] = [
+  { title: 'Synthetic retail transaction records for a sales analytics dashboard', category: 'retail' },
+  { title: 'Synthetic retail sales for a demand-forecasting demo', category: 'retail' },
+  { title: 'Synthetic daily retail transactions for a sales analytics dashboard', category: 'retail' },
+  { title: 'Synthetic retail sales and inventory for a demand-forecasting demo', category: 'retail' },
 ];
 
 const URGENCY_BADGE: Record<DataRequestUrgency, string> = {
@@ -54,7 +54,6 @@ export default async function BrowseRequestsPage({ searchParams }: Props) {
   const category = typeof params.category === 'string' ? params.category.trim() : '';
   const search = typeof params.search === 'string' ? params.search.trim() : '';
   const hasFilters = Boolean(category || search);
-  const showExamples = page === 1 && !hasFilters;
 
   function buildBoardQuery(targetPage?: number) {
     const query = new URLSearchParams();
@@ -91,6 +90,16 @@ export default async function BrowseRequestsPage({ searchParams }: Props) {
   const visibleRequests = requests
     .filter(({ is_sample, slug }) => !(is_sample === true && slug !== null && HIDDEN_SAMPLE_SLUGS.has(slug)))
     .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
+
+  const categoryFilter = category.toLowerCase();
+  const keyword = search.toLowerCase();
+  const matchingExamples = page === 1 ? FULFILLED_EXAMPLES.filter(({ title, category }) => {
+    const exampleCategory = category.toLowerCase();
+    return (!categoryFilter || exampleCategory === categoryFilter)
+      && (!keyword || title.toLowerCase().includes(keyword) || exampleCategory.includes(keyword));
+  }) : [];
+  const hasMatchingExamples = matchingExamples.length > 0;
+  const exampleCards = matchingExamples.map(({ title }) => <RequestCard key={title} title={title} example />);
 
   return (
     <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8 py-8">
@@ -166,22 +175,27 @@ export default async function BrowseRequestsPage({ searchParams }: Props) {
       {data !== null && visibleRequests.length === 0 && (
         <div className="text-center py-16">
           <p className="text-gray-700 text-lg mb-2">
-            {page > 1 || hasNext ? 'No requests on this page' : search ? 'No requests match your filters' : category ? 'No requests match this category' : 'No data requests yet'}
+            {hasMatchingExamples ? 'No open requests match these filters'
+              : page > 1 || hasNext ? 'No requests on this page'
+              : search ? 'No requests match your filters'
+              : category ? 'No requests match this category' : 'No data requests yet'}
           </p>
-          <p className="text-gray-600 text-sm mb-6">
-            {hasNext ? 'Try the next page.'
-              : page > 1 ? 'Return to the first page or try the previous page.'
-              : search ? 'Try a different keyword, clear your filters to browse all requests, or pick another category.'
-              : category ? 'Try another category, clear the filter to browse all requests, or search by keyword.'
-              : 'Be the first to tell the market what you need.'}
-          </p>
-          {page === 1 && hasFilters && !hasNext && (
+          {(!hasMatchingExamples || (!hasFilters && !hasNext)) && (
+            <p className="text-gray-600 text-sm mb-6">
+              {hasNext ? 'Try the next page.'
+                : page > 1 ? 'Return to the first page or try the previous page.'
+                : search ? 'Try a different keyword, clear your filters to browse all requests, or pick another category.'
+                : category ? 'Try another category, clear the filter to browse all requests, or search by keyword.'
+                : 'Be the first to tell the market what you need.'}
+            </p>
+          )}
+          {(hasFilters || hasMatchingExamples) && (
             <Link href="/requests" className="text-sm font-medium text-[#3F51B5] underline">
-              Browse all requests
+              View all requests
             </Link>
           )}
           {page === 1 && !hasFilters && !hasNext && (
-            <div>
+            <div className={hasMatchingExamples ? 'mt-4' : undefined}>
               <Link
                 href="/requests/new"
                 aria-describedby="empty-post-request-account"
@@ -196,15 +210,20 @@ export default async function BrowseRequestsPage({ searchParams }: Props) {
       )}
 
       {/* Results */}
-      {(visibleRequests.length > 0 || showExamples) && (
+      {visibleRequests.length > 0 ? (
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
           {visibleRequests.map((req) => (
             <RequestCard key={req.id} request={req} boardQuery={boardQuery} />
           ))}
-          {showExamples && FULFILLED_EXAMPLES.map((title) => (
-            <RequestCard key={title} title={title} example />
-          ))}
+          {exampleCards}
         </div>
+      ) : hasMatchingExamples && (
+        <section aria-labelledby="fulfilled-examples-heading">
+          <h2 id="fulfilled-examples-heading" className="mb-4 text-lg font-semibold text-gray-900">Fulfilled examples (not open)</h2>
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+            {exampleCards}
+          </div>
+        </section>
       )}
 
       {/* Pagination and empty-page recovery */}
