@@ -6,17 +6,17 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useParams, useRouter } from 'next/navigation';
 import { useAuthStore } from '@/store/auth';
-import { loadGatewayAccess, sellerSetupSteps } from '@/lib/gateway-access';
+import { loadGatewayAccess, sellerSetupSteps, useGatewayOnboardingExposure, useGatewayVisit } from '@/lib/gateway-access';
 import SellerSetupPanel from '@/components/gateways/SellerSetupPanel';
+import OnboardingChecklist from '@/components/gateways/OnboardingChecklist';
 import { gatewayErrorCode } from '@/api/gatewayDelivery';
 import { createDraftListing } from '@/api/listings';
 import { acknowledgeGatewayIdentity, describeGatewayFile, gatewayErrorDetails, getGatewayFile, getSellerGateway, listGatewayFiles, listReceivedMessages, patchSellerGateway, revokeSellerGateway, saveGatewayListingSource, startDoorCheck } from '@/api/sellerGateways';
-import { blockerMessage, dateLabel, DESCRIPTION_CONFIRMATION, descriptionFailure, doorFailure, gatewaySummary } from '@/components/gateways/presentation';
+import { blockerMessage, dateLabel, DESCRIPTION_CONFIRMATION, GATEWAY_REMOVAL_EFFECT, doorFailure, fileSizeLabel, fileStatusLabel, fileTypeLabel, gatewaySummary } from '@/components/gateways/presentation';
 import { gatewayListingMetadata, isTableMember } from '@/components/gateways/fileMetadata';
 import type { GatewayFile, GatewayMessageType, ReceivedMessage, SellerGateway } from '@/types/sellerGateway';
 
 const MESSAGE_TYPES: GatewayMessageType[] = ['hello', 'inventory', 'description', 'receipt', 'canary_result', 'offer_ack', 'prepare_ack', 'revocation_ack', 'error'];
-const revokeEffect = 'Revoking stops new permissions and offers and unlists this gateway’s listings. Orders with undelivered files become blocked and a delivery problem freezes payout until support resolves or refunds them. Already bound permissions may finish before their deadline.';
 const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
 function listingFailure(cause: unknown): { message: string; terms: boolean } {
@@ -27,21 +27,29 @@ function listingFailure(cause: unknown): { message: string; terms: boolean } {
   const detail = data?.detail;
   const detailObject = record(detail);
   const error = record(data?.error);
-  const errorDetails = record(error?.details);
   const rawCode = detailObject?.code ?? detailObject?.error ?? error?.code;
-  const code = typeof rawCode === 'string' ? rawCode : null;
-  const rawSteps = detailObject?.missing_steps ?? errorDetails?.missing_steps;
-  const missingSteps = Array.isArray(rawSteps) ? rawSteps.filter((step): step is string => typeof step === 'string') : [];
-  const message = code
-    ? `${code}${missingSteps.length ? `: missing_steps: ${missingSteps.join(', ')}` : ''}`
-    : typeof detail === 'string' ? detail : 'We could not create the listing. Try again.';
-  return { message, terms: code === 'TERMS_ACCEPTANCE_REQUIRED' };
+  const terms = rawCode === 'TERMS_ACCEPTANCE_REQUIRED';
+  return { message: terms ? 'Review and accept the seller terms before creating a draft.' : 'We could not save the draft. Check your file selection and try again.', terms };
 }
 
 export default function GatewayPage() {
   const { id } = useParams<{ id: string }>();
-  const router = useRouter();
+  const visit = useGatewayVisit();
   const { hydrated, isAuthenticated } = useAuthStore();
+  if (!hydrated) return <p role="status">Checking your sign-in…</p>;
+  if (!isAuthenticated) return <p>Please sign in to continue. <Link href={`/login?redirect=${encodeURIComponent(`/dashboard/gateways/${encodeURIComponent(id)}`)}`}>Sign in</Link></p>;
+  return <GatewayDetail key={`${visit}:${id}`} id={id} />;
+}
+
+function GatewayDetail({ id }: { id: string }) {
+  const router = useRouter();
+  const onboardingEnabled = useGatewayOnboardingExposure(id);
+  const [exposureLost, setExposureLost] = useState(false);
+  const [checklistRefresh, setChecklistRefresh] = useState(0);
+  const refreshChecklist = useCallback(() => setChecklistRefresh(value => value + 1), []);
+  const loseExposure = useCallback(() => setExposureLost(true), []);
+  const showChecklist = onboardingEnabled && !exposureLost;
+  const [reload, setReload] = useState(0);
   const [state, setState] = useState<'loading' | 'ready' | 'setup' | 'unavailable' | 'error'>('loading');
   const [missingSteps, setMissingSteps] = useState<string[]>([]);
   const [gateway, setGateway] = useState<SellerGateway | null>(null);
@@ -55,6 +63,8 @@ export default function GatewayPage() {
   const [name, setName] = useState('');
   const [doorUrl, setDoorUrl] = useState('');
   const [ackChecked, setAckChecked] = useState(false);
+  const [identityActionRequired, setIdentityActionRequired] = useState(false);
+  const ackInFlight = useRef(false);
   const [confirmRevoke, setConfirmRevoke] = useState(false);
   const [openOrders, setOpenOrders] = useState<number | null>(null);
   const [confirmFile, setConfirmFile] = useState<GatewayFile | null>(null);
@@ -106,7 +116,7 @@ export default function GatewayPage() {
       owner.cursor = page.next_cursor;
       setMessageCursor(page.next_cursor);
     } catch {
-      if (ownsRead()) setMessageError(cursor ? 'We could not load more messages. Try again.' : 'We could not load messages. Try again.');
+      if (ownsRead()) setMessageError(cursor ? 'We could not load more messages. Try again.' : 'We could not load messages. Reload the support log.');
     } finally {
       if (ownsRead()) {
         owner.pending = false;
@@ -141,7 +151,7 @@ export default function GatewayPage() {
         }
         delay = 2;
       }
-      if (alive.current && currentId.current === id && doorRun.current === run) setDoorError(refreshFailed ? 'The door check could not be refreshed. Try again.' : 'The check is still pending. Refresh to see its result.');
+      if (alive.current && currentId.current === id && doorRun.current === run) setDoorError(refreshFailed ? 'The address check could not be refreshed. Try again.' : 'The check is still pending. Refresh to see its result.');
     }
     void poll();
   }, [id]);
@@ -157,7 +167,6 @@ export default function GatewayPage() {
     setAckChecked(false); setConfirmRevoke(false); setOpenOrders(null); setConfirmFile(null);
     setSelectedFileIds([]); setShowListingForm(false); setListingTitle(''); setListingDescription(''); setListingPrice(''); setListingError(null); setCreatingListing(false); setDraftListingId(null);
     fileRetryDelay.current.clear();
-    if (!hydrated || !isAuthenticated) return;
     async function load() {
       try {
         const access = await loadGatewayAccess();
@@ -182,7 +191,7 @@ export default function GatewayPage() {
     }
     void load();
     return () => { cancelled = true; messageRead.current = null; alive.current = false; doorRun.current++; if (doorWaitTimer.current) clearTimeout(doorWaitTimer.current); doorWaitTimer.current = null; fileRuns.current.clear(); };
-  }, [hydrated, isAuthenticated, id, isCurrent, loadMessages, pollDoor]);
+  }, [id, isCurrent, loadMessages, pollDoor, reload]);
 
   useEffect(() => {
     if (state !== 'ready') return;
@@ -199,7 +208,7 @@ export default function GatewayPage() {
             const response = await getGatewayFile(id, file.file_id);
             if (!alive.current || currentId.current !== id || fileRuns.current.get(file.file_id) !== run) break;
             updateFile(response.data);
-            if (response.data.description.state !== 'requested') break;
+            if (response.data.description.state !== 'requested') { refreshChecklist(); break; }
             delay = response.retryAfter ?? 10;
           } catch { if (isCurrent(id) && fileRuns.current.get(file.file_id) === run) setFileError('We could not refresh the file. Try again.'); break; }
         }
@@ -207,7 +216,7 @@ export default function GatewayPage() {
       }
       void poll();
     }
-  }, [files, id, isCurrent, state, updateFile]);
+  }, [files, id, isCurrent, refreshChecklist, state, updateFile]);
 
   async function saveName() {
     const requestId = id;
@@ -224,14 +233,16 @@ export default function GatewayPage() {
       const result = await patchSellerGateway(requestId, { door_url: doorUrl || null });
       if (!isCurrent(requestId)) return;
       setGateway(result); setDoorUrl(result.door_url ?? '');
+      refreshChecklist();
       if (result.door_check.state === 'pending') pollDoor();
       else { doorRun.current++; if (doorWaitTimer.current) clearTimeout(doorWaitTimer.current); doorWaitTimer.current = null; }
     } catch (cause) {
       if (!isCurrent(requestId)) return;
       setDoorError(({
         door_url_not_https: 'Use an https URL.',
-        door_url_invalid: 'Enter a valid public door URL.',
-      } as Record<string, string>)[gatewayErrorCode(cause) ?? ''] ?? 'We could not save the door URL. Try again.');
+        door_url_invalid: 'Enter a valid public download address.',
+        stable_door_required: 'Use a permanent HTTPS download address. Ask your IT team to replace the temporary address.',
+      } as Record<string, string>)[gatewayErrorCode(cause) ?? ''] ?? 'We could not save the download address. Try again.');
     }
   }
   async function checkDoor() {
@@ -247,16 +258,23 @@ export default function GatewayPage() {
       if (!isCurrent(requestId)) return;
       setDoorError(({
         door_check_rate_limited: 'A door check was run recently. Wait a minute and try again.',
-        door_url_missing: 'Add a door URL before running a check.',
-      } as Record<string, string>)[gatewayErrorCode(cause) ?? ''] ?? 'The door check could not start. Try again.');
+        door_url_missing: 'Add a public download address before running a check.',
+      } as Record<string, string>)[gatewayErrorCode(cause) ?? ''] ?? 'The address check could not start. Try again.');
     }
   }
   async function acknowledge() {
-    if (!ackChecked) return;
+    if (!ackChecked || ackInFlight.current) return;
     const requestId = id;
+    ackInFlight.current = true;
     setError(null);
-    try { const result = await acknowledgeGatewayIdentity(requestId); if (isCurrent(requestId)) setGateway(result); }
+    try {
+      const result = await acknowledgeGatewayIdentity(requestId);
+      if (isCurrent(requestId)) {
+        setGateway(result); setAckChecked(false); setIdentityActionRequired(false); refreshChecklist();
+      }
+    }
     catch { if (isCurrent(requestId)) setError('We could not save your acknowledgement. Try again.'); }
+    finally { ackInFlight.current = false; }
   }
   async function revoke(confirmed = false) {
     const requestId = id;
@@ -264,6 +282,7 @@ export default function GatewayPage() {
     try {
       await revokeSellerGateway(requestId, confirmed);
       if (!isCurrent(requestId)) return;
+      refreshChecklist();
       doorRun.current++;
       if (doorWaitTimer.current) clearTimeout(doorWaitTimer.current);
       doorWaitTimer.current = null;
@@ -286,13 +305,14 @@ export default function GatewayPage() {
       if (!isCurrent(requestId)) return;
       fileRetryDelay.current.set(confirmFile.file_id, response.retryAfter ?? 10);
       updateFile(response.data);
+      refreshChecklist();
       setConfirmFile(null);
     }
     catch (cause) {
       if (!isCurrent(requestId)) return;
       setFileError(({
         gateway_offline: 'The gateway is offline. Reconnect it and try again.',
-        already_described: 'This file is already described. Refresh to see it.',
+        already_described: 'A description already exists. Reload the files to see it.',
         confirmation_required: 'Confirm the description before requesting it.',
       } as Record<string, string>)[gatewayErrorCode(cause) ?? ''] ?? 'We could not request the description. Try again.');
     }
@@ -306,7 +326,7 @@ export default function GatewayPage() {
     const description = listingDescription.trim();
     const price = Number(listingPrice);
     if (selectedFiles.length < 1 || selectedFiles.length > 200 || title.length < 3 || title.length > 255 || description.length < 10 || !listingPrice.trim() || !Number.isFinite(price) || (price !== 0 && price < 25)) {
-      setListingError({ message: 'Select 1 to 200 offerable files. Enter a title of 3–255 characters, a description of at least 10 characters, and a price of 0 or at least 25.', terms: false });
+      setListingError({ message: 'Select 1 to 200 files that are ready to list. Enter a title of 3–255 characters, a description of at least 10 characters, and a price of $0 or at least $25.', terms: false });
       return;
     }
     const requestId = id;
@@ -327,48 +347,74 @@ export default function GatewayPage() {
   }
 
   if (state === 'loading') return <p>Loading…</p>;
-  if (state === 'setup') return <SellerSetupPanel missingSteps={missingSteps} />;
-  if (state === 'unavailable') return <p>Gateways are not available.</p>;
-  if (state === 'error' || !gateway) return <p role="alert">We could not load this gateway. Please refresh and try again.</p>;
+  if (state === 'setup') return showChecklist
+    ? <OnboardingChecklist gatewayId={id} files={files} onExposureLost={loseExposure} />
+    : <SellerSetupPanel missingSteps={missingSteps} />;
+  if (state === 'unavailable' || state === 'error' || !gateway) return <div className="space-y-2">
+    <p role="alert">We could not open this gateway. Retry to check the connection or return to your gateways.</p>
+    <button type="button" className="rounded border px-3 py-2" onClick={() => setReload(value => value + 1)}>Reload gateway</button>{' '}
+    <Link href="/dashboard/gateways" className="underline">View gateways</Link>
+  </div>;
   const sortedMessages = [...messages].sort((a, b) => a.seq - b.seq);
-  return <div className="space-y-8">
+  return <div className="min-w-0 space-y-8 [overflow-wrap:anywhere]">
     <VectoraizImport mode="gateway" gatewayId={id} />
     <Link href="/dashboard/gateways" className="text-indigo-700 underline">Back to gateways</Link>
-    <header><h1 className="text-2xl font-semibold">{gateway.name}</h1><p>Status: {gatewaySummary(gateway)}</p><p>Version: {gateway.version ?? 'Unknown'} / minimum {gateway.minimum_version}</p><p>Last seen: {dateLabel(gateway.last_seen_at)}</p><p>Listings: {gateway.listing_count} · Open orders: {gateway.open_order_count} · Can publish: {gateway.can_publish ? 'Yes' : 'No'}</p></header>
+    <header><h1 className="text-2xl font-semibold">{gateway.name}</h1><p>{gatewaySummary(gateway)}</p><p>Last connected {dateLabel(gateway.last_seen_at)}</p><p>{gateway.listing_count} listings · {gateway.open_order_count} open orders</p>
+      <details><summary>Gateway details for your IT team</summary><p>Installed version {gateway.version ?? 'unknown'}. Minimum supported version {gateway.minimum_version}.</p></details>
+    </header>
     {error && <p role="alert" className="text-red-700">{error}</p>}
-    <section><h2 className="text-xl font-semibold">What needs attention</h2>{gateway.blockers.length ? <ul className="list-disc pl-6">{gateway.blockers.map((blocker, index) => <li key={`${blocker.code}-${blocker.file_id ?? index}`}>{blockerMessage(blocker, files)}</li>)}</ul> : <p>No blockers.</p>}</section>
+    {showChecklist ? <OnboardingChecklist gatewayId={id} files={files} refreshVersion={checklistRefresh} canRetry={gateway.status !== 'revoked'}
+      onExposureLost={loseExposure} onIdentityActionRequired={setIdentityActionRequired} /> :
+      <section><h2 className="text-xl font-semibold">Readiness</h2>{gateway.blockers.length ? <ul className="list-disc pl-6">{gateway.blockers.map((blocker, index) => <li key={`${blocker.code}-${blocker.file_id ?? index}`}>{blockerMessage(blocker, files)}</li>)}</ul> : <p>Choose files below to create a draft.</p>}</section>}
     {gateway.status !== 'revoked' && <>
       <section className="space-y-3"><h2 className="text-xl font-semibold">Settings</h2>
         <label className="block">Gateway name <input className="block w-full rounded border p-2" maxLength={80} value={name} onChange={event => setName(event.target.value)} /></label>
         <button type="button" className="rounded border px-3 py-2" onClick={saveName}>Save name</button>
-        <label className="block">Door URL <input className="block w-full rounded border p-2" type="url" value={doorUrl} onChange={event => setDoorUrl(event.target.value)} placeholder="https://door.example.com" /></label>
-        <p>Changing the door URL resets its door check. Run a new check before publishing.</p>
-        <button type="button" className="rounded border px-3 py-2" onClick={saveDoor}>Save door URL</button>
+        <details id="download-address" open={!!doorError || undefined} className="space-y-2">
+          <summary>Show download address</summary>
+          <label className="block">Public download address <input className="block w-full rounded border p-2" type="url" value={doorUrl} onChange={event => setDoorUrl(event.target.value)} placeholder="https://downloads.example.com" /></label>
+          <p>After you change the address, wait for the new check before publishing.</p>
+          <button type="button" className="rounded border px-3 py-2" onClick={saveDoor}>Save download address</button>
+        </details>
         {doorError && <p role="alert" className="text-red-700">{doorError}</p>}
       </section>
-      <section className="space-y-2"><h2 className="text-xl font-semibold">Door check</h2>
-        <p>State: {gateway.door_check.state} · Checked: {dateLabel(gateway.door_check.checked_at)}</p>
+      {!showChecklist && <section className="space-y-2"><h2 className="text-xl font-semibold">Address check</h2>
+        <p>{{ never: 'Check the address before publishing', pending: 'Checking address', passed: 'Address reachable', failed: 'Address needs attention' }[gateway.door_check.state]} · Last checked {dateLabel(gateway.door_check.checked_at)}</p>
         {doorFailure(gateway.door_check.failure_code) && <p role="alert">{doorFailure(gateway.door_check.failure_code)}</p>}
-        <button type="button" onClick={checkDoor} className="rounded border px-3 py-2">Run door check</button>
-      </section>
-      <section className="space-y-2"><h2 className="text-xl font-semibold">Identity notice</h2>
-        <p>After purchase, the buyer learns your door hostname and its certificate. Your door sees the buyer’s network address. Use a neutral hostname and a domain-validated certificate that names nothing else.</p>
+        <button type="button" onClick={checkDoor} className="rounded border px-3 py-2">Check download address</button>
+      </section>}
+      <section id="gateway-identity" className="space-y-2"><h2 className="text-xl font-semibold">Identity notice</h2>
+        <p>After purchase, buyers see your download address and its certificate. Your gateway sees the buyer’s network address. Ask your IT team to use a neutral download address and a certificate that names only that address.</p>
         {gateway.door_check.certificate_flags.includes('organization_in_subject') && <p role="status">Certificate warning: the subject names an organization. This does not block publishing.</p>}
-        {gateway.door_check.certificate_flags.includes('extra_subject_alt_names') && <p role="status">Certificate warning: the certificate names hosts besides this door. This does not block publishing.</p>}
-        {gateway.door_check.certificate_flags.filter(flag => !['organization_in_subject', 'extra_subject_alt_names'].includes(flag)).map(flag => <p role="status" key={flag}>Certificate warning: review the door certificate.</p>)}
-        {gateway.identity_ack_at ? <p>Acknowledged: {dateLabel(gateway.identity_ack_at)}</p> : <><label className="block"><input type="checkbox" checked={ackChecked} onChange={event => setAckChecked(event.target.checked)} /> I have read the identity notice.</label><button type="button" disabled={!ackChecked} className="rounded border px-3 py-2 disabled:opacity-50" onClick={acknowledge}>Acknowledge notice</button></>}
+        {gateway.door_check.certificate_flags.includes('extra_subject_alt_names') && <p role="status">Certificate warning: the certificate names hosts besides this address. This does not block publishing.</p>}
+        {gateway.door_check.certificate_flags.filter(flag => !['organization_in_subject', 'extra_subject_alt_names'].includes(flag)).map(flag => <p role="status" key={flag}>Certificate warning: review the download address certificate.</p>)}
+        {gateway.identity_ack_at && !(showChecklist && identityActionRequired) ? <p>Acknowledged: {dateLabel(gateway.identity_ack_at)}</p> : <><label className="block"><input type="checkbox" checked={ackChecked} onChange={event => setAckChecked(event.target.checked)} /> I have read the identity notice.</label><button type="button" disabled={!ackChecked} className="rounded border px-3 py-2 disabled:opacity-50" onClick={acknowledge}>Acknowledge notice</button></>}
       </section>
       <section className="space-y-2"><h2 className="text-xl font-semibold">Revoke gateway</h2>
         <button type="button" className="rounded border border-red-700 px-3 py-2 text-red-700" onClick={() => setConfirmRevoke(true)}>Revoke gateway</button>
-        {confirmRevoke && <div role="dialog" aria-label="Confirm revocation" className="rounded border p-4"><p>{revokeEffect}</p>{openOrders !== null && <p role="alert">{openOrders} open orders have undelivered files. Confirm to revoke anyway.</p>}<button type="button" className="rounded bg-red-700 px-3 py-2 text-white" onClick={() => revoke(openOrders !== null)}>Confirm revoke</button><button type="button" className="ml-2 rounded border px-3 py-2" onClick={() => { setConfirmRevoke(false); setOpenOrders(null); }}>Cancel</button></div>}
+        {confirmRevoke && <div role="dialog" aria-label="Confirm revocation" className="rounded border p-4"><p>{GATEWAY_REMOVAL_EFFECT}</p>{openOrders !== null && <p role="alert">{openOrders} open orders have undelivered files. Confirm only if you want to remove the gateway now.</p>}<button type="button" className="rounded bg-red-700 px-3 py-2 text-white" onClick={() => revoke(openOrders !== null)}>Confirm revoke</button><button type="button" className="ml-2 rounded border px-3 py-2" onClick={() => { setConfirmRevoke(false); setOpenOrders(null); }}>Cancel</button></div>}
       </section>
     </>}
-    <section className="space-y-3"><h2 className="text-xl font-semibold">Files</h2>
+    <section id="gateway-files" className="space-y-3"><h2 className="text-xl font-semibold">Files</h2>
       {fileError && <p role="alert" className="text-red-700">{fileError}</p>}
-      <div className="overflow-x-auto"><table className="w-full text-left text-sm"><thead><tr>{['Name', 'Size', 'Media type', 'Present', 'Changed', 'Description', 'Offerable', 'Action'].map(label => <th key={label} className="p-2">{label}</th>)}</tr></thead><tbody>{files.map(file => <tr key={file.file_id} className="border-t align-top">
-        <td className="p-2">{file.display_name}</td><td className="p-2">{file.size_bytes.toLocaleString()} bytes</td><td className="p-2">{file.media_type}</td><td className="p-2">{file.present ? 'Yes' : 'No'}</td><td className="p-2">{dateLabel(file.changed_at)}</td><td className="p-2">{file.description.state}{file.description.state === 'stale' && '. Describe again.'}{file.description.state === 'failed' && `: ${descriptionFailure(file.description.failure_code)}`}</td><td className="p-2">{file.offerable ? 'Yes' : 'No'}</td><td className="p-2">{file.description.state !== 'described' && file.description.state !== 'requested' && gateway.status !== 'revoked' && <button type="button" onClick={() => setConfirmFile(file)} className="text-indigo-700 underline">{file.description.state === 'stale' ? 'Describe again' : 'Describe'}</button>}{gateway.status !== 'revoked' && <label className="ml-2 inline-flex gap-1"><input type="checkbox" aria-label={`Select ${file.display_name}`} checked={selectedFileIds.includes(file.file_id)} disabled={!file.offerable || creatingListing || !!draftListingId} onChange={event => setSelectedFileIds(current => event.target.checked ? [...current, file.file_id] : current.filter(fileId => fileId !== file.file_id))} /> Select</label>}</td>
-      </tr>)}</tbody></table></div>
-      {files.map(file => file.description.state === 'described' && <div key={`${file.file_id}-description`} className="rounded border p-3"><h3 className="font-semibold">{file.display_name} description</h3>{!isTableMember(file) && <p>File (not a table) · {file.media_type} · {file.size_bytes.toLocaleString()} bytes</p>}<p>{isTableMember(file) && <>Rows: {file.description.row_count} · </>}SHA-256: <code>{file.description.sha256}</code></p>{isTableMember(file) && <table className="text-left text-sm"><thead><tr><th className="p-2">Column</th><th className="p-2">Type</th><th className="p-2">Null rate</th><th className="p-2">Distinct count</th></tr></thead><tbody>{file.description.columns.map((column, index) => <tr key={`${column.name}-${index}`}><td className="p-2">{column.name}</td><td className="p-2">{column.type}</td><td className="p-2">{column.null_rate_pct === null ? 'Unknown' : `${column.null_rate_pct}%`}</td><td className="p-2">{column.distinct_bucket}</td></tr>)}</tbody></table>}</div>)}
+      {!files.length && <p>No files have appeared yet. Ask your IT team to check the gateway’s file folder, then <button type="button" className="underline" onClick={() => setReload(value => value + 1)}>reload the files</button>.</p>}
+      <ul className="space-y-2">{files.map(file => <li key={file.file_id} className="space-y-2 rounded border p-3">
+        <h3 className="font-medium">{file.display_name}</h3>
+        <p>{fileTypeLabel(file.media_type)} · {fileSizeLabel(file.size_bytes)} · Updated {dateLabel(file.changed_at)}</p>
+        <p>{fileStatusLabel(file)}</p>
+        {file.present && file.description.state !== 'described' && file.description.state !== 'requested' && gateway.status !== 'revoked' &&
+          <button type="button" onClick={() => setConfirmFile(file)} className="text-indigo-700 underline">{file.description.state === 'stale' ? 'Describe again' : 'Describe'}</button>}
+        {gateway.status !== 'revoked' && <label className="ml-2 inline-flex gap-1"><input type="checkbox" aria-label={`Select ${file.display_name}`} checked={selectedFileIds.includes(file.file_id)} disabled={!file.offerable || creatingListing || !!draftListingId} onChange={event => setSelectedFileIds(current => event.target.checked ? [...current, file.file_id] : current.filter(fileId => fileId !== file.file_id))} /> Select</label>}
+        {file.description.state === 'described' && <details>
+          <summary>Show file details</summary>
+          {isTableMember(file) && <><p>Rows: {file.description.row_count.toLocaleString()}</p>
+            <ul className="space-y-2">{file.description.columns.map((column, index) => <li key={`${column.name}-${index}`}>
+              <strong>{column.name}</strong> · {column.type} · Empty values {column.null_rate_pct === null ? 'unknown' : `${column.null_rate_pct}%`} · Distinct values {column.distinct_bucket}
+            </li>)}</ul>
+          </>}
+          <p>SHA-256 fingerprint <code>{file.description.sha256}</code></p>
+        </details>}
+      </li>)}</ul>
       {fileCursor && <button type="button" className="rounded border px-3 py-2" onClick={async () => { const requestId = id; try { const page = await listGatewayFiles(requestId, fileCursor); if (!isCurrent(requestId)) return; setFiles(current => [...current, ...page.files]); setFileCursor(page.next_cursor); } catch { if (isCurrent(requestId)) setFileError('We could not load more files. Try again.'); } }}>Load more files</button>}
       {gateway.status !== 'revoked' && selectedFileIds.length > 0 && !showListingForm && <button type="button" className="rounded border px-3 py-2" onClick={() => setShowListingForm(true)}>Create listing</button>}
       {gateway.status !== 'revoked' && showListingForm && <form onSubmit={createListing} className="space-y-3 rounded border p-4">
@@ -376,18 +422,24 @@ export default function GatewayPage() {
         <label className="block">Title <input className="block w-full rounded border p-2" required minLength={3} maxLength={255} disabled={!!draftListingId} value={listingTitle} onChange={event => setListingTitle(event.target.value)} /></label>
         <label className="block">Description <textarea className="block w-full rounded border p-2" required minLength={10} disabled={!!draftListingId} value={listingDescription} onChange={event => setListingDescription(event.target.value)} /></label>
         <label className="block">Price <input className="block w-full rounded border p-2" type="number" required min="0" step="any" disabled={!!draftListingId} value={listingPrice} onChange={event => setListingPrice(event.target.value)} /></label>
-        <p>Price: 0 for free, or at least 25.</p>
+        <p>Enter $0 for a free listing, or set a price of at least $25.</p>
         {listingError && <p role="alert" className="text-red-700">{listingError.message}{listingError.terms && <> <Link href={`/legal/terms/accept?context=seller&redirect=${encodeURIComponent(`/dashboard/gateways/${encodeURIComponent(id)}`)}`} className="underline">Review terms</Link></>}</p>}
         {draftListingId && <p>Draft created. <Link href={`/dashboard/listings/${encodeURIComponent(draftListingId)}/edit`} className="text-indigo-700 underline">Open draft</Link> to change its details or source.</p>}
         <button type="submit" disabled={creatingListing} className="rounded bg-indigo-700 px-3 py-2 text-white disabled:opacity-50">{creatingListing ? 'Creating…' : 'Create draft'}</button>
       </form>}
-      {confirmFile && <div role="dialog" aria-label="Confirm description" className="space-y-3 rounded border p-4"><p>{DESCRIPTION_CONFIRMATION}</p><p>Preview locally: <code>aim-gateway preview {confirmFile.file_id}</code></p><button type="button" className="rounded bg-indigo-700 px-3 py-2 text-white" onClick={describe}>Confirm describe</button><button type="button" className="ml-2 rounded border px-3 py-2" onClick={() => setConfirmFile(null)}>Cancel</button></div>}
+      {confirmFile && <div role="dialog" aria-label="Confirm description" className="space-y-3 rounded border p-4"><p>Preview the file on the machine that runs your gateway before sharing its description. Check the first line of text files. Values on that line may be shared as column names.</p>
+        <p>ai.market receives file size and a fingerprint for other files, and column names, types and counts for tables.</p>
+        <details><summary>Technical details for your IT team</summary><p>{DESCRIPTION_CONFIRMATION}</p><p>Run this command on the machine that hosts your files to preview your selection.</p>
+          <pre className="max-w-full whitespace-pre-wrap [overflow-wrap:anywhere]"><code>aim-gateway preview {confirmFile.file_id}</code></pre>
+        </details><button type="button" className="rounded bg-indigo-700 px-3 py-2 text-white" onClick={describe}>Confirm describe</button><button type="button" className="ml-2 rounded border px-3 py-2" onClick={() => setConfirmFile(null)}>Cancel</button></div>}
     </section>
-    <section className="space-y-3"><h2 className="text-xl font-semibold">What we receive</h2>
+    <details className="min-w-0 space-y-3"><summary className="font-semibold">Show support log</summary>
+      <p>Use this log with your IT team to see what the gateway sent to ai.market.</p>
       <label>Message type <select value={messageType} onChange={event => { const type = event.target.value as GatewayMessageType | ''; setMessageType(type); void loadMessages(undefined, type); }} className="ml-2 rounded border p-2"><option value="">All types</option>{MESSAGE_TYPES.map(type => <option key={type} value={type}>{type}</option>)}</select></label>
-      {messageError && <p role="alert" className="text-red-700">{messageError}</p>}
-      <ol className="space-y-3">{sortedMessages.map((message, index) => <li key={message.seq}>{index > 0 && message.seq > sortedMessages[index - 1].seq + 1 && <p className="rounded bg-amber-50 p-2">Messages {sortedMessages[index - 1].seq + 1} to {message.seq - 1} {messageType ? 'not shown by this filter or missing' : 'missing'}</p>}<article className="rounded border bg-white p-3"><p>Seq {message.seq} · {message.message_type} · {dateLabel(message.received_at)}</p><pre className="overflow-auto whitespace-pre-wrap text-xs">{JSON.stringify(message.body, null, 2)}</pre></article></li>)}</ol>
+      {messageError && <><p role="alert" className="text-red-700">{messageError}</p>
+        <button type="button" className="rounded border px-3 py-2" onClick={() => void loadMessages(undefined, messageType)}>Reload support log</button></>}
+      <ol className="space-y-3">{sortedMessages.map((message, index) => <li key={message.seq}>{index > 0 && message.seq > sortedMessages[index - 1].seq + 1 && <p className="rounded bg-amber-50 p-2">Messages {sortedMessages[index - 1].seq + 1} to {message.seq - 1} {messageType ? 'not shown by this filter or missing' : 'missing'}</p>}<article className="rounded border bg-white p-3"><p>Message {message.seq} · {message.message_type} · {dateLabel(message.received_at)}</p><pre className="max-w-full whitespace-pre-wrap text-xs [overflow-wrap:anywhere]">{JSON.stringify(message.body, null, 2)}</pre></article></li>)}</ol>
       {messageCursor && <button type="button" className="rounded border px-3 py-2" disabled={messagesPending} onClick={() => void loadMessages(messageCursor, messageType)}>Load more messages</button>}
-    </section>
+    </details>
   </div>;
 }

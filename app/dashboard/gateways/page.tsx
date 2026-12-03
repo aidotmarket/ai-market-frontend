@@ -11,6 +11,7 @@ import OnboardingPreparation from '@/components/gateways/OnboardingPreparation';
 import PairingReveal, { LegacyPairing, pairingButton } from '@/components/gateways/PairingReveal';
 import { getGatewayRelease, getPairingCapabilities } from '@/api/sellerGateways';
 import { dateLabel, gatewayListSummary } from '@/components/gateways/presentation';
+import { useGatewayAllAILocators } from '@/components/allai/AllAIContext';
 import type { GatewayOnboarding, GatewayRelease, PairingCapabilities } from '@/types/sellerGateway';
 
 export default function GatewaysPage() {
@@ -88,6 +89,8 @@ function GatewayDashboard({ owner }: { owner: string }) {
   const canCreate = access?.state === 'ready';
   const showAttempt = closed || capabilities?.pairing_mode === 'new';
   const releaseReady = !!release && !releaseError;
+  const onboardingEnabled = !!capabilities?.onboarding_enabled && !capabilityError;
+  useGatewayAllAILocators(undefined, undefined, undefined, onboardingEnabled && !showAttempt);
 
   return <section className="min-w-0 space-y-6">
     <header>
@@ -117,7 +120,8 @@ function GatewayDashboard({ owner }: { owner: string }) {
         {canCreate && <p>Create a code when your IT team is ready to enter it.</p>}
       </>}
       {showAttempt && <PairingReveal owner={owner} closed={closed} canCreate={pairingReady && canCreate && releaseReady}
-        onModeChange={onModeChange} onPaired={refreshAccess} projectedAttempt={projection?.attempt ?? null} />}
+        onModeChange={onModeChange} onPaired={refreshAccess} projectedAttempt={projection?.attempt ?? null}
+        onboardingEnabled={onboardingEnabled} />}
       {access?.state === 'setup' && <p>Finish your seller account steps above before creating a pairing code.</p>}
     </section>
     {canCreate && <VectoraizImport mode="gateway" />}

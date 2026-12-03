@@ -124,9 +124,10 @@ it('creates mixed table formats with shared columns and no single data_format', 
 it('labels other files with their type and size without an empty column table', async () => {
   api.files.mockResolvedValue({ files: [opaqueFile], next_cursor: null });
   await ready();
-  const description = screen.getByRole('heading', { name: `${opaqueFile.display_name} description` }).parentElement!;
-  expect(within(description).getByText('File (not a table) · application/octet-stream · 17 bytes')).toBeTruthy();
+  const description = screen.getByRole('heading', { name: opaqueFile.display_name }).parentElement!;
+  expect(within(description).getByText(/File · <0.1 KB/)).toBeTruthy();
   expect(within(description).queryByRole('table')).toBeNull();
+  expect(description.textContent).not.toContain('application/octet-stream');
   expect(description.textContent).not.toContain('Rows:');
 });
 
@@ -161,7 +162,7 @@ it('shows backend errors and stays on the gateway page', async () => {
   fireEvent.change(screen.getByLabelText('Description'), { target: { value: 'A useful data set' } });
   fireEvent.change(screen.getByLabelText('Price'), { target: { value: '0' } });
   fireEvent.click(screen.getByRole('button', { name: 'Create draft' }));
-  expect((await screen.findByRole('alert')).textContent).toContain('capability_required: missing_steps: totp_enabled');
+  expect((await screen.findByRole('alert')).textContent).toContain('We could not save the draft.');
   expect(api.saveSource).not.toHaveBeenCalled();
   expect(api.push).not.toHaveBeenCalled();
   api.createDraft.mockRejectedValueOnce({ response: { data: { detail: { code: 'TERMS_ACCEPTANCE_REQUIRED', terms_url: '/legal/terms', acceptance_url: '/legal/terms' } } } });
@@ -180,7 +181,7 @@ it('shows a plain-string detail without crashing', async () => {
   fireEvent.change(screen.getByLabelText('Description'), { target: { value: 'A useful data set' } });
   fireEvent.change(screen.getByLabelText('Price'), { target: { value: '0' } });
   fireEvent.click(screen.getByRole('button', { name: 'Create draft' }));
-  expect((await screen.findByRole('alert')).textContent).toContain('Invalid listing details');
+  expect((await screen.findByRole('alert')).textContent).toContain('We could not save the draft.');
   expect(screen.queryByRole('link', { name: 'Review terms' })).toBeNull();
 });
 
@@ -194,7 +195,7 @@ it('keeps the created draft for a retry when saving the source fails', async () 
   fireEvent.change(screen.getByLabelText('Description'), { target: { value: 'A useful data set' } });
   fireEvent.change(screen.getByLabelText('Price'), { target: { value: '0' } });
   fireEvent.click(screen.getByRole('button', { name: 'Create draft' }));
-  expect((await screen.findByRole('alert')).textContent).toContain('file_not_found');
+  expect((await screen.findByRole('alert')).textContent).toContain('We could not save the draft.');
   expect(api.push).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole('button', { name: 'Create draft' }));
   await waitFor(() => expect(api.push).toHaveBeenCalledWith('/dashboard/listings/listing-1/edit'));
@@ -204,7 +205,7 @@ it('keeps the created draft for a retry when saving the source fails', async () 
 it('hides gateway content when the list is unavailable', async () => {
   api.list.mockRejectedValue({ response: { data: { error: { code: 'gateway_disabled' } } } });
   render(<GatewayPage />);
-  await screen.findByText('Gateways are not available.');
+  await screen.findByRole('button', { name: 'Reload gateway' });
   expect(screen.queryByText('Files', { selector: 'h2' })).toBeNull();
 });
 
@@ -213,7 +214,7 @@ it('renders every blocker, a file name, and unknown status and blocker fallbacks
   api.get.mockResolvedValue({ ...gateway, status_reason: 'new_reason', blockers: codes.map(code => ({ code, file_id: code.startsWith('file_') ? file.file_id : undefined })) });
   await ready();
   expect(screen.getByText(/needs attention. Check its status/)).toBeTruthy();
-  const list = screen.getByRole('heading', { name: 'What needs attention' }).nextElementSibling!;
+  const list = screen.getByRole('heading', { name: 'Readiness' }).nextElementSibling!;
   expect(within(list as HTMLElement).getAllByRole('listitem')).toHaveLength(codes.length);
   expect(list.textContent).toContain('file-01234567.csv needs a current description');
   expect(list.textContent).toContain('file-01234567.csv changed');
@@ -227,25 +228,25 @@ it('edits the name and door URL with inline validation', async () => {
   fireEvent.change(screen.getByLabelText('Gateway name'), { target: { value: 'Renamed' } });
   fireEvent.click(screen.getByRole('button', { name: 'Save name' }));
   await waitFor(() => expect(api.patch).toHaveBeenCalledWith('gateway-1', { name: 'Renamed' }));
-  fireEvent.change(screen.getByLabelText('Door URL'), { target: { value: 'http://door.example' } });
-  fireEvent.click(screen.getByRole('button', { name: 'Save door URL' }));
+  fireEvent.change(screen.getByLabelText('Public download address'), { target: { value: 'http://door.example' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Save download address' }));
   expect(screen.getByText('Use an https URL.')).toBeTruthy();
   api.patch.mockRejectedValueOnce({ response: { data: { error: { code: 'door_url_invalid' } } } });
-  fireEvent.change(screen.getByLabelText('Door URL'), { target: { value: 'https://bad.example' } });
-  fireEvent.click(screen.getByRole('button', { name: 'Save door URL' }));
-  expect(await screen.findByText('Enter a valid public door URL.')).toBeTruthy();
+  fireEvent.change(screen.getByLabelText('Public download address'), { target: { value: 'https://bad.example' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Save download address' }));
+  expect(await screen.findByText('Enter a valid public download address.')).toBeTruthy();
   api.patch.mockRejectedValueOnce({ response: { data: { error: { code: 'door_url_not_https' } } } });
-  fireEvent.click(screen.getByRole('button', { name: 'Save door URL' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Save download address' }));
   expect(await screen.findByText('Use an https URL.')).toBeTruthy();
-  expect(screen.getByText(/resets its door check/)).toBeTruthy();
+  expect(screen.getByText(/wait for the new check before publishing/)).toBeTruthy();
 });
 
 it('shows the D-A notice, certificate warnings, and saves acknowledgement', async () => {
   api.get.mockResolvedValue({ ...gateway, door_check: { ...gateway.door_check, certificate_flags: ['organization_in_subject', 'extra_subject_alt_names'] } });
   await ready();
-  expect(screen.getByText(/buyer learns your door hostname/)).toBeTruthy();
+  expect(screen.getByText(/buyers see your download address/)).toBeTruthy();
   expect(screen.getByText(/subject names an organization/)).toBeTruthy();
-  expect(screen.getByText(/names hosts besides this door/)).toBeTruthy();
+  expect(screen.getByText(/names hosts besides this address/)).toBeTruthy();
   fireEvent.click(screen.getByLabelText('I have read the identity notice.'));
   fireEvent.click(screen.getByRole('button', { name: 'Acknowledge notice' }));
   await waitFor(() => expect(api.ack).toHaveBeenCalledWith('gateway-1'));
@@ -262,7 +263,7 @@ it('revokes directly and retries with confirmed open orders', async () => {
   expect(await screen.findByText(/3 open orders/)).toBeTruthy();
   fireEvent.click(screen.getByRole('button', { name: 'Confirm revoke' }));
   await waitFor(() => expect(api.revoke).toHaveBeenCalledWith('gateway-1', true));
-  expect(await screen.findByText('Status: Connection removed')).toBeTruthy();
+  expect(await screen.findByText('Connection removed')).toBeTruthy();
 });
 
 it('revokes without open orders after one confirmation', async () => {
@@ -271,7 +272,7 @@ it('revokes without open orders after one confirmation', async () => {
   fireEvent.click(screen.getByRole('button', { name: 'Revoke gateway' }));
   fireEvent.click(screen.getByRole('button', { name: 'Confirm revoke' }));
   await waitFor(() => expect(api.revoke).toHaveBeenCalledWith('gateway-1', false));
-  expect(await screen.findByText('Status: Connection removed')).toBeTruthy();
+  expect(await screen.findByText('Connection removed')).toBeTruthy();
 });
 
 it('renders authoritative status, reason, blockers and controls after revoke', async () => {
@@ -280,13 +281,12 @@ it('renders authoritative status, reason, blockers and controls after revoke', a
   await ready();
   fireEvent.click(screen.getByRole('button', { name: 'Revoke gateway' }));
   fireEvent.click(screen.getByRole('button', { name: 'Confirm revoke' }));
-  expect(await screen.findByText('Status: Connection removed')).toBeTruthy();
-  expect(screen.getByText('This gateway has been revoked.')).toBeTruthy();
-  expect(screen.getByText(/Can publish: No/)).toBeTruthy();
+  expect(await screen.findByText('Connection removed')).toBeTruthy();
+  expect(screen.getByText('This connection was removed. Connect a new gateway to deliver future purchases.')).toBeTruthy();
   expect(screen.queryByText(/network can reach more/)).toBeNull();
   expect(screen.queryByText('No blockers.')).toBeNull();
   expect(screen.queryByRole('button', { name: 'Save name' })).toBeNull();
-  expect(screen.queryByRole('button', { name: 'Run door check' })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Check download address' })).toBeNull();
   expect(api.get).toHaveBeenCalledTimes(2);
 });
 
@@ -296,9 +296,8 @@ it('shows safe revoked state when the post-revoke refresh fails', async () => {
   await ready();
   fireEvent.click(screen.getByRole('button', { name: 'Revoke gateway' }));
   fireEvent.click(screen.getByRole('button', { name: 'Confirm revoke' }));
-  expect(await screen.findByText('Status: Connection removed')).toBeTruthy();
-  expect(screen.getByText('This gateway has been revoked.')).toBeTruthy();
-  expect(screen.getByText(/Can publish: No/)).toBeTruthy();
+  expect(await screen.findByText('Connection removed')).toBeTruthy();
+  expect(screen.getByText('This connection was removed. Connect a new gateway to deliver future purchases.')).toBeTruthy();
   expect(screen.queryByText(/network can reach more/)).toBeNull();
   expect(screen.queryByRole('button', { name: 'Save name' })).toBeNull();
 });
@@ -307,7 +306,7 @@ it('confirms exact description text, polls to described, and renders columns', a
   await ready();
   fireEvent.click(screen.getByRole('button', { name: 'Describe' }));
   expect(screen.getByText(DESCRIPTION_CONFIRMATION).textContent).toBe(DESCRIPTION_CONFIRMATION);
-  expect(screen.getByText(`aim-gateway preview ${file.file_id}`)).toBeTruthy();
+  expect(screen.getByText(`aim-gateway preview ${file.file_id}`).closest('details')?.open).toBe(false);
   api.file.mockResolvedValueOnce({ data: { ...file, description: { ...file.description, state: 'described', row_count: 2, sha256: 'a'.repeat(64), columns: [{ name: 'safe', type: 'integer', null_rate_pct: 0, distinct_bucket: '2-10' }] } }, retryAfter: null });
   api.describe.mockResolvedValueOnce({ data: { ...file, description: { ...file.description, state: 'requested' } }, retryAfter: 3 });
   // Install fake timers before the response schedules its polling timeout.
@@ -319,7 +318,7 @@ it('confirms exact description text, polls to described, and renders columns', a
   expect(screen.getByText(/Rows: 2/)).toBeTruthy();
 });
 
-it.each([['gateway_offline', 'offline'], ['already_described', 'already described'], ['confirmation_required', 'Confirm the description']])('shows describe error %s', async (code, text) => {
+it.each([['gateway_offline', 'offline'], ['already_described', 'description already exists'], ['confirmation_required', 'Confirm the description']])('shows describe error %s', async (code, text) => {
   api.describe.mockRejectedValue({ response: { data: { error: { code } } } });
   await ready(); fireEvent.click(screen.getByRole('button', { name: 'Describe' }));
   fireEvent.click(screen.getByRole('button', { name: 'Confirm describe' }));
@@ -330,7 +329,7 @@ it('renders failed and stale descriptions', async () => {
   api.files.mockResolvedValue({ files: [{ ...file, description: { ...file.description, state: 'failed', failure_code: 'read_error' } }, { ...file, file_id: 'another', display_name: 'another.csv', description: { ...file.description, state: 'stale' } }], next_cursor: null });
   await ready();
   expect(screen.getByText(/gateway could not read this file/)).toBeTruthy();
-  expect(screen.getByText(/stale. Describe again/)).toBeTruthy();
+  expect(screen.getByText(/File changed. Describe it again/)).toBeTruthy();
 });
 
 it.each([['unsupported_format', 'could not be described'], ['read_error', 'could not read'], ['gateway_timeout', 'did not finish'], ['future_failure', 'could not be described']])('renders description failure %s', async (code, text) => {
@@ -405,9 +404,10 @@ it('paginates received messages, filters, shows gaps, and formats vector bodies'
 it('renders each contract vector message body as formatted JSON', async () => {
   api.received.mockResolvedValue({ messages: Object.entries(bodies).map(([message_type, body], index) => ({ seq: index + 1, received_at: '2026-01-01T00:00:00Z', message_type, body })), next_cursor: null });
   await ready();
-  const entries = screen.getAllByRole('listitem');
-  expect(entries).toHaveLength(9);
-  for (const body of Object.values(bodies)) expect(document.body.textContent).toContain(JSON.stringify(body, null, 2));
+  const log = screen.getByText('Show support log').closest('details')!;
+  expect(log.open).toBe(false);
+  expect(within(log).getAllByRole('listitem')).toHaveLength(9);
+  for (const body of Object.values(bodies)) expect(log.textContent).toContain(JSON.stringify(body, null, 2));
   expect(document.body.textContent).not.toContain('buyer_identifier');
 });
 
@@ -416,15 +416,15 @@ it.each(['dns_failed', 'address_not_public', 'tls_failed', 'redirect_refused', '
   await ready();
   const messages: Record<string, string> = {
     dns_failed: 'could not find the public download address', address_not_public: 'is not publicly reachable', tls_failed: 'could not make a secure connection',
-    redirect_refused: 'redirected the check', timeout: 'did not respond in time', bad_signature: 'signature did not verify',
+    redirect_refused: 'redirected the check', timeout: 'did not respond in time', bad_signature: 'could not confirm the response came from your gateway',
     gateway_mismatch: 'different gateway', response_too_large: 'was too large', future_failure: 'could not verify the download address',
   };
   expect(screen.getByRole('alert').textContent).toContain(messages[code]);
 });
 
-it.each([['door_check_rate_limited', 'Wait a minute'], ['door_url_missing', 'Add a door URL']])('shows door start error %s', async (code, text) => {
+it.each([['door_check_rate_limited', 'Wait a minute'], ['door_url_missing', 'Add a public download address']])('shows door start error %s', async (code, text) => {
   api.door.mockRejectedValue({ response: { data: { error: { code } } } });
-  await ready(); fireEvent.click(screen.getByRole('button', { name: 'Run door check' }));
+  await ready(); fireEvent.click(screen.getByRole('button', { name: 'Check download address' }));
   expect(await screen.findByText(new RegExp(text))).toBeTruthy();
 });
 
@@ -432,10 +432,10 @@ it.each(['passed', 'failed'])('polls door check to %s', async (state) => {
   await ready();
   api.get.mockResolvedValue({ ...gateway, door_check: { state, checked_at: '2026-01-01T00:00:00Z', failure_code: state === 'failed' ? 'dns_failed' : null, certificate_flags: [] } });
   vi.useFakeTimers();
-  fireEvent.click(screen.getByRole('button', { name: 'Run door check' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Check download address' }));
   await act(async () => { await Promise.resolve(); });
   await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
-  expect(screen.getByText(new RegExp(`State: ${state}`))).toBeTruthy();
+  expect(screen.getByText(state === 'passed' ? /Address reachable/ : /Address needs attention/)).toBeTruthy();
 });
 
 const pendingGateway = { ...gateway, door_check: { ...gateway.door_check, state: 'pending' as const } };
@@ -453,19 +453,19 @@ it('polls an initially pending door check once after two seconds and renders pas
   expect(api.get).toHaveBeenCalledTimes(1);
   await act(async () => { await vi.advanceTimersByTimeAsync(1); });
   expect(api.get).toHaveBeenCalledTimes(2);
-  expect(screen.getByText(/State: passed/)).toBeTruthy();
+  expect(screen.getByText(/Address reachable/)).toBeTruthy();
 });
 
 it('keeps polling a pending check after Run door check is rate limited', async () => {
   api.get.mockResolvedValueOnce(pendingGateway).mockResolvedValueOnce({ ...gateway, door_check: { ...gateway.door_check, state: 'passed' } });
   api.door.mockRejectedValueOnce({ response: { data: { error: { code: 'door_check_rate_limited' } } } });
   await readyWithFakeTimers();
-  fireEvent.click(screen.getByRole('button', { name: 'Run door check' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Check download address' }));
   await act(async () => { await Promise.resolve(); });
   expect(screen.getByText(/Wait a minute/)).toBeTruthy();
   await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
   expect(api.get).toHaveBeenCalledTimes(2);
-  expect(screen.getByText(/State: passed/)).toBeTruthy();
+  expect(screen.getByText(/Address reachable/)).toBeTruthy();
   expect(screen.queryByText(/Wait a minute/)).toBeNull();
   await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
   expect(api.get).toHaveBeenCalledTimes(2);
@@ -475,11 +475,11 @@ it('polls a pending door URL PATCH and renders the failure code message', async 
   api.patch.mockResolvedValueOnce(pendingGateway);
   api.get.mockResolvedValueOnce(gateway).mockResolvedValueOnce({ ...gateway, door_check: { ...gateway.door_check, state: 'failed', failure_code: 'dns_failed' } });
   await readyWithFakeTimers();
-  fireEvent.click(screen.getByRole('button', { name: 'Save door URL' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Save download address' }));
   await act(async () => { await Promise.resolve(); });
   await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
   expect(api.get).toHaveBeenCalledTimes(2);
-  expect(screen.getByText(/State: failed/)).toBeTruthy();
+  expect(screen.getByText(/Address needs attention/)).toBeTruthy();
   expect(screen.getByText(/could not find the public download address/)).toBeTruthy();
 });
 
@@ -502,7 +502,7 @@ it('continues after one failed refresh and clears the error when the check resol
   expect(screen.queryByText(/could not be refreshed/)).toBeNull();
   await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
   expect(api.get).toHaveBeenCalledTimes(3);
-  expect(screen.getByText(/State: failed/)).toBeTruthy();
+  expect(screen.getByText(/Address needs attention/)).toBeTruthy();
   expect(screen.queryByText(/could not be refreshed/)).toBeNull();
 });
 
@@ -527,7 +527,7 @@ it('cancels the existing door loop when Run door check starts a new one', async 
   api.get.mockResolvedValue(pendingGateway);
   await readyWithFakeTimers();
   await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
-  fireEvent.click(screen.getByRole('button', { name: 'Run door check' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Check download address' }));
   await act(async () => { await Promise.resolve(); });
   await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
   expect(api.get).toHaveBeenCalledTimes(1);
@@ -572,7 +572,7 @@ it('gives the platform switch precedence over missing seller steps', async () =>
   api.capabilities.mockResolvedValue({ seller: { persisted_status: 'provisioning', effective_status: 'provisioning', missing_steps: ['totp_enabled'] } });
   api.list.mockRejectedValue({ response: { status: 404, data: { error: { code: 'gateway_disabled' } } } });
   render(<GatewayPage />);
-  await screen.findByText('Gateways are not available.');
+  await screen.findByRole('button', { name: 'Reload gateway' });
   expect(screen.queryByRole('region', { name: 'Seller setup' })).toBeNull();
 });
 

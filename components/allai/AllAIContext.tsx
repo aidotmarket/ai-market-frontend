@@ -24,6 +24,7 @@ import {
   getAnonymousChatStatus,
   readAnonymousMessageStream,
   sendAnonymousMessage,
+  isGatewayListingQuestion,
   type AnonymousMessagePayload,
 } from '@/api/anonymousChat';
 import type { TicketStatusCardData } from './TicketStatusCard';
@@ -71,7 +72,7 @@ export interface FieldProposalEvent {
 }
 
 interface AllAIContextValue {
-  registerGatewayLocators?: (gatewayId?: string | null, attemptId?: string) => () => void;
+  registerGatewayLocators?: (gatewayId?: string | null, attemptId?: string, listingId?: string) => () => void;
   supportSession?: OrderIssueSession | null;
   openSupportConversation?: (session: OrderIssueSession) => void;
   leaveSupportConversation?: () => void;
@@ -191,9 +192,10 @@ export function useAllAI() {
   return ctx;
 }
 
-export function useGatewayAllAILocators(gatewayId?: string | null, attemptId?: string): void {
+export function useGatewayAllAILocators(gatewayId?: string | null, attemptId?: string, listingId?: string,
+  active = Boolean(gatewayId || attemptId || listingId)): void {
   const register = useContext(AllAIContext)?.registerGatewayLocators;
-  useLayoutEffect(() => register?.(gatewayId, attemptId), [register, gatewayId, attemptId]);
+  useLayoutEffect(() => active ? register?.(gatewayId, attemptId, listingId) : undefined, [active, register, gatewayId, attemptId, listingId]);
 }
 
 export function useAllAILocale() {
@@ -211,13 +213,18 @@ export function AllAIProvider({ children }: { children: ReactNode }) {
   const gatewayPath = isGatewayContextPage(pathname);
   const gatewayLocators = useRef<{ context: AnonymousMessagePayload['context']; path: string; owner: number; userId: string } | null>(null);
   const gatewayTurn = useRef<AbortController | null>(null);
+  const gatewaySession = useRef<string | null>(null);
   const privateGatewayConversation = useRef<string | null>(null);
-  const registerGatewayLocators = useCallback((gatewayId?: string | null, attemptId?: string) => {
-    if (!gatewayPath || !user?.id || !token) return () => {};
-    const entry = { context: gatewayChatContext(gatewayId, attemptId), path: pathname, owner: authSessionOwner(), userId: user.id };
+  const privateOwner = user?.id && token ? user.id : null;
+  const registerGatewayLocators = useCallback((gatewayId?: string | null, attemptId?: string, listingId?: string) => {
+    const auth = useAuthStore.getState();
+    const context = gatewayChatContext(gatewayId, attemptId, listingId);
+    if (!privateOwner || auth.user?.id !== privateOwner || !auth.token ||
+        (!gatewayPath && (!context.listing_id || pathname !== `/dashboard/listings/${context.listing_id}/edit`))) return () => {};
+    const entry = { context, path: pathname, owner: authSessionOwner(), userId: privateOwner };
     gatewayLocators.current = entry;
     return () => { if (gatewayLocators.current === entry) gatewayLocators.current = null; };
-  }, [gatewayPath, pathname, token, user?.id]);
+  }, [gatewayPath, pathname, privateOwner]);
   const [isOpen, setIsOpen] = useState(false);
   const supportRef = useRef<OrderIssueSession | null>(null);
   const [supportSession, setSupportSession] = useState<OrderIssueSession | null>(null);
@@ -296,9 +303,15 @@ export function AllAIProvider({ children }: { children: ReactNode }) {
     (anonymousStatus.pathname === pathname && anonymousStatus.available);
   const sessionIdRef = useRef<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
-  const clearPrivateGatewayConversation = useCallback((currentUserId?: string | null) => {
-    if (gatewayLocators.current?.userId !== currentUserId) gatewayLocators.current = null;
+  const clearPrivateGatewayConversation = useCallback(() => {
+    gatewayLocators.current = null;
+    gatewaySession.current = null;
     gatewayTurn.current?.abort();
+    if (abortRef.current === gatewayTurn.current && gatewayTurn.current) {
+      abortRef.current = null;
+      setIsStreaming(false);
+    }
+    gatewayTurn.current = null;
     if (privateGatewayConversation.current) {
       privateGatewayConversation.current = null;
       setMessages([]);
@@ -306,14 +319,18 @@ export function AllAIProvider({ children }: { children: ReactNode }) {
     }
   }, []);
   useLayoutEffect(() => subscribeAuthSessionOwner(clearPrivateGatewayConversation), [clearPrivateGatewayConversation]);
-  const privateOwner = user?.id && token ? user.id : null;
   useLayoutEffect(() => {
     if (privateOwner || (hydrated && !isAuthenticated)) trackPairingReceiptOwner(privateOwner);
-    if (gatewayLocators.current?.userId !== privateOwner) gatewayLocators.current = null;
+    if (gatewayLocators.current && gatewayLocators.current.userId !== privateOwner) gatewayLocators.current = null;
     if (privateGatewayConversation.current && privateGatewayConversation.current !== privateOwner) {
-      clearPrivateGatewayConversation(privateOwner);
+      clearPrivateGatewayConversation();
     }
   }, [clearPrivateGatewayConversation, hydrated, isAuthenticated, privateOwner]);
+  useLayoutEffect(() => useAuthStore.subscribe((current, prior) => {
+    if (current.user?.id !== prior.user?.id || current.user?.role !== prior.user?.role || (!!current.token !== !!prior.token)) {
+      clearPrivateGatewayConversation();
+    }
+  }), [clearPrivateGatewayConversation]);
   useLayoutEffect(() => () => gatewayTurn.current?.abort(), [pathname]);
   const localConversationStartedRef = useRef(false);
   const returnFocusRef = useRef<HTMLElement | null>(null);
@@ -527,28 +544,35 @@ export function AllAIProvider({ children }: { children: ReactNode }) {
       const controller = new AbortController();
       abortRef.current = controller;
       const gatewayOwner = authSessionOwner();
-      if (gatewayPath) {
+      const currentLocators = gatewayLocators.current;
+      const locators = privateOwner && currentLocators?.owner === gatewayOwner && currentLocators.userId === privateOwner &&
+        currentLocators.path === pathname && (gatewayPath || isGatewayListingQuestion(trimmed)) ? currentLocators : null;
+      if (locators) {
         gatewayTurn.current = controller;
-        if (privateOwner) privateGatewayConversation.current = privateOwner;
+        privateGatewayConversation.current = locators.userId;
       }
       function assertGatewayTurn() {
-        if (gatewayPath && (controller.signal.aborted || gatewayOwner !== authSessionOwner() ||
+        const current = useAuthStore.getState();
+        if (locators && (controller.signal.aborted || gatewayOwner !== authSessionOwner() ||
             reportPathRef.current !== pathname ||
-            (privateOwner && useAuthStore.getState().user?.id !== privateOwner))) {
+            current.user?.id !== locators.userId || !current.token)) {
           throw new DOMException('Gateway conversation ended', 'AbortError');
         }
       }
+      async function ensureTurnSession() {
+        if (!locators) return ensureSession();
+        if (gatewaySession.current) return gatewaySession.current;
+        const privateSession = await createAnonymousSession({ signal: controller.signal });
+        assertGatewayTurn();
+        gatewaySession.current = privateSession;
+        return privateSession;
+      }
 
       try {
-        const sessionId = await ensureSession();
+        const sessionId = await ensureTurnSession();
         assertGatewayTurn();
-        const locators = gatewayLocators.current;
-        const detailId = /^\/dashboard\/gateways\/([^/]+)\/?$/.exec(pathname)?.[1];
-        const context: AnonymousMessagePayload['context'] = gatewayPath
-          ? (locators && locators.owner === gatewayOwner && locators.userId === privateOwner && locators.path === pathname
-              ? locators.context
-              : gatewayChatContext(privateOwner ? detailId : undefined))
-          : { page: contextPath };
+        const context: AnonymousMessagePayload['context'] = locators?.context ??
+          (gatewayPath ? gatewayChatContext() : { page: contextPath });
         if (listingMatch) context.listing_id = listingMatch[1];
 
         const bodyPayload: AnonymousMessagePayload = {
@@ -560,15 +584,18 @@ export function AllAIProvider({ children }: { children: ReactNode }) {
         };
 
         const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-        if (token) headers['Authorization'] = `Bearer ${token}`;
+        const bearer = locators ? useAuthStore.getState().token : token;
+        if (bearer) headers['Authorization'] = `Bearer ${bearer}`;
 
         let res = await sendAnonymousMessage(bodyPayload, {
           headers,
           signal: controller.signal,
+          gatewaySellerId: locators?.userId,
         });
 
         assertGatewayTurn();
-        if (res.status === 404) {
+        if (res.status === 404 && locators) gatewaySession.current = null;
+        if (res.status === 404 && !locators) {
           if (sessionIdRef.current === sessionId) {
             sessionIdRef.current = null;
           }
@@ -641,6 +668,7 @@ export function AllAIProvider({ children }: { children: ReactNode }) {
 
         try {
           await readAnonymousMessageStream(res.body, (evt) => {
+            assertGatewayTurn();
             if (evt.type === 'answer' && typeof evt.text === 'string') {
               const step = evt.next_step;
               const nextStep = isAnonymousNextStep(step) &&
@@ -663,6 +691,7 @@ export function AllAIProvider({ children }: { children: ReactNode }) {
               );
               return;
             }
+            if (locators) return;
 
             if (evt.type === 'safe_failure' && isAnonymousSafeOutcome(evt.outcome)) {
               const outcome = evt.outcome;
@@ -775,6 +804,9 @@ export function AllAIProvider({ children }: { children: ReactNode }) {
           setMessages((prev) =>
             prev.map((m) => {
               if (m.id !== assistantId || m.safeOutcome) return m;
+              if (locators) return m.content.trim()
+                ? m
+                : { ...m, content: 'We could not check your gateway. Open the setup checklist and try again.' };
               if (listingMatch) return { ...m, listingFailure: failure };
               if (signedOutGatewayHelp && (m.factRevisionSet || m.nextStep)) return m;
               return m.content.trim()
@@ -784,8 +816,10 @@ export function AllAIProvider({ children }: { children: ReactNode }) {
           );
         }
       } finally {
-        setIsStreaming(false);
-        if (abortRef.current === controller) abortRef.current = null;
+        if (abortRef.current === controller) {
+          setIsStreaming(false);
+          abortRef.current = null;
+        }
         if (gatewayTurn.current === controller) gatewayTurn.current = null;
       }
     },

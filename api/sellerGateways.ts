@@ -5,7 +5,7 @@ import { useAuthStore } from '@/store/auth';
 import type { AxiosRequestConfig, AxiosResponse } from 'axios';
 import type { DoorCheck, FilesPage, GatewayFile, GatewayMessageType, PairingCode, ReceivedPage, SellerGateway, WithRetry } from '@/types/sellerGateway';
 
-import { isGatewayRelease, type GatewayOnboarding, type GatewayPreparation, type GatewayRelease, type PairingAttempt, type PairingAttemptInput, type PairingCapabilities } from '@/types/sellerGateway';
+import { isGatewayRelease, type GatewayOnboarding, type GatewayOnboardingSelectors, type GatewayPreparation, type GatewayRelease, type PairingAttempt, type PairingAttemptInput, type PairingCapabilities } from '@/types/sellerGateway';
 
 /** Backend #1166: absent until deployed; never infer a revision from PATCH. */
 export type AuthorityGateway = SellerGateway & {gateway_metadata_revision?:number};
@@ -99,8 +99,29 @@ export async function cancelPairingAttempt(id: string, signal: AbortSignal): Pro
   return withRetry(await api.delete<PairingAttempt>(`${attemptsPath}/${encodeURIComponent(id)}`, { signal }));
 }
 
-export async function getGatewayOnboarding(signal: AbortSignal): Promise<WithRetry<GatewayOnboarding>> {
-  return withRetry(await api.get<GatewayOnboarding>('/gateways/onboarding', { signal }));
+export async function getGatewayOnboarding(signal: AbortSignal, selectors?: GatewayOnboardingSelectors): Promise<WithRetry<GatewayOnboarding>> {
+  const result = withRetry(await api.get<GatewayOnboarding>('/gateways/onboarding', { signal, params: selectors, timeout: 15_000 }));
+  const { data } = result;
+  if (data?.schema_version !== 1 || !Number.isFinite(Date.parse(data.as_of)) ||
+      typeof data.ready_to_list !== 'boolean' || !Array.isArray(data.items) ||
+      !Array.isArray(data.missing_steps) || !data.evidence ||
+      (selectors?.gateway_id && data.gateway_id !== selectors.gateway_id) ||
+      !Number.isInteger(data.retry_after_seconds) || data.retry_after_seconds < 1 || data.retry_after_seconds > 60) {
+    throw new Error('Unsupported gateway checklist');
+  }
+  return result;
+}
+
+export function gatewayChecklistRequestError(error: unknown) {
+  const response = (error as { response?: AxiosResponse })?.response;
+  const reset = Date.parse(response?.data?.error?.details?.reset_at);
+  const now = Date.parse(String(response?.headers?.date));
+  return {
+    code: gatewayErrorCode(error),
+    retryAfter: retryAfterSeconds(response?.headers) ??
+      (Number.isFinite(reset) ? Math.max(0, Math.ceil((reset - (Number.isFinite(now) ? now : Date.now())) / 1000)) : null),
+    resetAt: Number.isFinite(reset) ? new Date(reset).toISOString() : null,
+  };
 }
 
 function onboardingMutationOptions(signal: AbortSignal) {
@@ -115,6 +136,10 @@ export async function startGatewayOnboarding(requestId: string, signal: AbortSig
 
 export async function saveGatewayPreparation(input: GatewayPreparation, signal: AbortSignal): Promise<GatewayOnboarding> {
   return (await api.patch<GatewayOnboarding>('/gateways/onboarding', input, onboardingMutationOptions(signal))).data;
+}
+
+export async function acknowledgeGatewayLocalReport(id: string, signal: AbortSignal): Promise<void> {
+  await api.patch(`${gatewayPath(id)}/onboarding`, { local_report_ack: true }, onboardingMutationOptions(signal));
 }
 
 export async function getGatewayRelease(signal: AbortSignal): Promise<GatewayRelease> {
@@ -137,8 +162,8 @@ export async function patchSellerGateway(id: string, body: { name?: string; door
 export async function revokeSellerGateway(id: string, confirmOpenOrders = false): Promise<void> {
   await api.delete(gatewayPath(id), { data: confirmOpenOrders ? { confirm_open_orders: true } : {} });
 }
-export async function startDoorCheck(id: string): Promise<WithRetry<{ door_check: DoorCheck }>> {
-  return withRetry(await api.post<{ door_check: DoorCheck }>(`${gatewayPath(id)}/door-check`, {}));
+export async function startDoorCheck(id: string, signal?: AbortSignal): Promise<WithRetry<{ door_check: DoorCheck; next_attempt_at?: string }>> {
+  return withRetry(await api.post<{ door_check: DoorCheck; next_attempt_at?: string }>(`${gatewayPath(id)}/door-check`, {}, signal ? { signal } : undefined));
 }
 export async function acknowledgeGatewayIdentity(id: string): Promise<SellerGateway> {
   return (await api.post<SellerGateway>(`${gatewayPath(id)}/identity-acknowledgement`, { acknowledged: true })).data;

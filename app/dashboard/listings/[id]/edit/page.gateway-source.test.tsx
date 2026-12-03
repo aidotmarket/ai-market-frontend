@@ -37,7 +37,7 @@ it('labels described other files with their media type and size in the source se
     description: { ...file.description, state: 'described', row_count: 0, columns: [] } }], next_cursor: null });
   await chooseGateway();
   const label = screen.getByText(file.display_name).closest('label')!;
-  expect(label.textContent).toContain('17 bytes · application/octet-stream · File (not a table)');
+  expect(label.textContent).toContain('<0.1 KB · File');
 });
 
 async function chooseGateway() {
@@ -49,12 +49,12 @@ async function chooseGateway() {
   await screen.findByText(file.display_name);
 }
 
-it.each(['gateway_disabled', 'network_error'])('hides the section when gateway list fails with %s', async code => {
+it.each(['gateway_disabled', 'network_error'])('offers to reload when the gateway list fails with %s', async code => {
   gatewayApi.listSellerGateways.mockRejectedValue(error(code));
   render(<EditListingPage />);
   await screen.findByRole('button', { name: 'Save Draft' });
   await waitFor(() => expect(gatewayApi.listSellerGateways).toHaveBeenCalled());
-  expect(screen.queryByText('Deliver from a gateway')).toBeNull();
+  expect(await screen.findByRole('button', { name: 'Reload gateways' })).toBeTruthy();
   expect(screen.queryByRole('button', { name: 'Publish' })).toBeNull();
 });
 
@@ -114,9 +114,11 @@ it('restores the saved gateway and files, then hides Publish on the first change
 it.each(['listing_not_found', 'gateway_disabled', 'network_error'])('keeps the draft empty when source load fails with %s', async code => {
   gatewayApi.getGatewayListingSource.mockRejectedValue(error(code));
   render(<EditListingPage />);
-  await screen.findByRole('combobox', { name: 'Gateway' });
+  const reload = await screen.findByRole('button', { name: 'Reload gateways' });
   expect(screen.queryByRole('button', { name: 'Publish' })).toBeNull();
-  expect(screen.queryByRole('alert')).toBeNull();
+  gatewayApi.getGatewayListingSource.mockResolvedValueOnce(null);
+  fireEvent.click(reload);
+  await screen.findByRole('combobox', { name: 'Gateway' });
 });
 
 it('keeps the existing Publish action for an unlisted listing', async () => {
@@ -151,7 +153,7 @@ it('explains both undescribed and missing selected files', async () => {
   });
   await waitFor(() => {
     expect(screen.getByText(/file-01234567.csv needs a current description/)).toBeTruthy();
-    expect(screen.getByText(/missing.csv is missing from the latest inventory/)).toBeTruthy();
+    expect(screen.getByText(/missing.csv is missing. Restore the file or remove it from the listing/)).toBeTruthy();
     expect(screen.getAllByText('Review gateway file')).toHaveLength(2);
   });
 });

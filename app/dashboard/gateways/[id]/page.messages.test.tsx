@@ -8,7 +8,7 @@ const route = vi.hoisted(() => ({ id: 'gateway-1' }));
 const api = vi.hoisted(() => ({ received: vi.fn(), get: vi.fn(), list: vi.fn(), files: vi.fn(), write: vi.fn(), push: vi.fn() }));
 vi.mock('next/navigation', () => ({ useParams: () => ({ id: route.id }), useRouter: () => ({ push: api.push }) }));
 vi.mock('next/link', () => ({ default: ({ children, href }: { children: React.ReactNode; href: string }) => <a href={href}>{children}</a> }));
-vi.mock('@/store/auth', () => ({ useAuthStore: () => ({ hydrated: true, isAuthenticated: true }) }));
+vi.mock('@/store/auth', () => ({ authSessionIdentity: () => null, useAuthStore: (select?: (state: object) => unknown) => select ? select({}) : ({ hydrated: true, isAuthenticated: true }) }));
 vi.mock('@/api/capabilities', () => ({ getCapabilities: async () => ({ seller: { effective_status: 'active' } }) }));
 vi.mock('@/api/gatewayDelivery', () => ({ gatewayErrorCode: () => null }));
 vi.mock('@/api/listings', () => ({ createDraftListing: api.write }));
@@ -117,7 +117,7 @@ it('a current filter failure remains visible', async () => {
   await ready();
   api.received.mockRejectedValueOnce(new Error('current read failed'));
   filter('inventory');
-  expect(await screen.findByRole('alert')).toHaveProperty('textContent', 'We could not load messages. Try again.');
+  expect(await screen.findByRole('alert')).toHaveProperty('textContent', 'We could not load messages. Reload the support log.');
 });
 it('a superseded initial message failure does not hide the successfully filtered gateway', async () => {
   const initial = deferred();
@@ -160,7 +160,7 @@ it('keeps a current failure when the older filter succeeds later', async () => {
   filter('inventory');
   await screen.findByRole('alert');
   await act(async () => old.resolve(page('hello', 10, 'obsolete')));
-  expect(screen.getByRole('alert').textContent).toBe('We could not load messages. Try again.');
+  expect(screen.getByRole('alert').textContent).toBe('We could not load messages. Reload the support log.');
   expect(screen.queryByText(/hello-10/)).toBeNull();
   expect(screen.queryByRole('button', { name: 'Load more messages' })).toBeNull();
 });
@@ -233,7 +233,7 @@ it('shows an initial message failure beside the otherwise available gateway and 
   api.received.mockRejectedValueOnce(new Error('initial'));
   await ready();
   expect(screen.getByRole('heading', { name: 'Synthetic gateway' })).toBeTruthy();
-  expect(screen.getByRole('alert').textContent).toBe('We could not load messages. Try again.');
+  expect(screen.getByRole('alert').textContent).toBe('We could not load messages. Reload the support log.');
   api.received.mockResolvedValueOnce(page('receipt', 7));
   filter('receipt');
   await screen.findByText(/receipt-7/);
@@ -243,15 +243,15 @@ it('message recovery preserves independent settings and door validation errors',
   await ready();
   fireEvent.change(screen.getByLabelText('Gateway name'), { target: { value: '' } });
   fireEvent.click(screen.getByRole('button', { name: 'Save name' }));
-  fireEvent.change(screen.getByLabelText('Door URL'), { target: { value: 'http://invalid.example' } });
-  fireEvent.click(screen.getByRole('button', { name: 'Save door URL' }));
+  fireEvent.change(screen.getByLabelText('Public download address'), { target: { value: 'http://invalid.example' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Save download address' }));
   api.received.mockRejectedValueOnce(new Error('messages'));
   filter('hello');
-  await screen.findByText('We could not load messages. Try again.');
+  await screen.findByText('We could not load messages. Reload the support log.');
   api.received.mockResolvedValueOnce(page('inventory', 20));
   filter('inventory');
   await screen.findByText(/inventory-20/);
-  expect(screen.queryByText('We could not load messages. Try again.')).toBeNull();
+  expect(screen.queryByText('We could not load messages. Reload the support log.')).toBeNull();
   expect(screen.getByText('Enter a name of 1 to 80 characters.')).toBeTruthy();
   expect(screen.getByText('Use an https URL.')).toBeTruthy();
 });

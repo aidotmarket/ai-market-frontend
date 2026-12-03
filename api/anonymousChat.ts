@@ -1,5 +1,9 @@
 import { gatewayChatContext, isGatewayContextPage } from '@/types/sellerGateway';
 import type { AnonymousAllAILocale } from '@/lib/i18n/anonymous-allai';
+import { useAuthStore } from '@/store/auth';
+import { authSessionOwner } from '@/lib/auth-session-owner';
+import { getCapabilities } from './capabilities';
+import { getPairingCapabilities } from './sellerGateways';
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000';
 
@@ -32,6 +36,12 @@ export interface AnonymousChatStatus {
   cache_seconds: number;
 }
 
+// C3's public fallback keeps ordinary listing context. Send the private listing
+// selector only for whole questions that C3 routes to its gateway tool.
+export function isGatewayListingQuestion(message: string): boolean {
+  return /^(?:(?:please )?(?:check|review) (?:my |the )?(?:selected gateway files|gateway checklist)|(?:are|which of) my selected gateway files ready(?: to list)?|(?:what is |show me )?(?:my |the )?gateway (?:checklist|file status))[.!?]?$/i.test(message.trim());
+}
+
 export async function getAnonymousChatStatus(): Promise<AnonymousChatStatus> {
   const response = await fetch(ANONYMOUS_STATUS_URL, { cache: 'no-store' });
   if (!response.ok) throw new Error('Anonymous allAI status is unavailable');
@@ -58,20 +68,46 @@ export async function createAnonymousSession(
   return data.session_id;
 }
 
-export function sendAnonymousMessage(
+export async function sendAnonymousMessage(
   payload: AnonymousMessagePayload,
-  options: { headers?: Record<string, string>; signal?: AbortSignal } = {}
+  options: { headers?: Record<string, string>; signal?: AbortSignal; gatewaySellerId?: string } = {}
 ): Promise<Response> {
-  const headers = options.headers ?? { 'Content-Type': 'application/json' };
-  const signedIn = Object.entries(headers).some(([key, value]) => key.toLowerCase() === 'authorization' && /^Bearer \S+$/.test(value));
-  const { gateway_id, attempt_id, ...otherContext } = payload.context;
-  const context = isGatewayContextPage(payload.context.page)
-    ? gatewayChatContext(signedIn ? gateway_id : undefined, signedIn ? attempt_id : undefined)
-    : otherContext;
+  let headers = options.headers ?? { 'Content-Type': 'application/json' };
+  const { page, gateway_id, attempt_id, listing_id } = payload.context;
+  const { user, token } = useAuthStore.getState();
+  const gatewayPage = isGatewayContextPage(page);
+  let seller = false;
+  if (options.gatewaySellerId) {
+    const owner = authSessionOwner();
+    const bearer = Object.entries(headers).find(([key]) => key.toLowerCase() === 'authorization');
+    if (!gatewayPage || user?.id !== options.gatewaySellerId || !token || bearer?.[1] !== `Bearer ${token}` || options.signal?.aborted) {
+      throw new DOMException('Gateway conversation ended', 'AbortError');
+    }
+    // Accounts can gain seller capability without changing their original role.
+    const [{ seller: capability }, pairing] = await Promise.all([
+      getCapabilities(), getPairingCapabilities(options.signal),
+    ]);
+    const current = useAuthStore.getState();
+    if (owner !== authSessionOwner() || current.user?.id !== options.gatewaySellerId || !current.token || options.signal?.aborted) {
+      throw new DOMException('Gateway conversation ended', 'AbortError');
+    }
+    if (!pairing.onboarding_enabled || (capability.effective_status !== 'active' && capability.effective_status !== 'provisioning')) {
+      throw new Error('Seller gateway access is unavailable');
+    }
+    seller = true;
+    if (current.token !== token) {
+      headers = { ...headers, [bearer[0]]: `Bearer ${current.token}` };
+    }
+  }
+  const context = gatewayPage
+    ? seller ? gatewayChatContext(gateway_id, attempt_id,
+      isGatewayListingQuestion(payload.message) ? listing_id : undefined) : { page: '/dashboard' }
+    : { page: /^\/dashboard\/listings\/[^/]+\/edit\/?$/.test(page) ? '/dashboard/listings' : page,
+      ...(page.startsWith('/listings/') && typeof listing_id === 'string' ? { listing_id } : {}) };
   return fetch(ANONYMOUS_MESSAGE_URL, {
     method: 'POST',
     headers,
-    body: JSON.stringify({ ...payload, context }),
+    body: JSON.stringify({ session_id: payload.session_id, message: payload.message, context, locale: payload.locale, stream: payload.stream }),
     signal: options.signal,
     cache: 'no-store',
   });
