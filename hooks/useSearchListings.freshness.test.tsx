@@ -12,7 +12,7 @@ it('bounds retained current search results when refresh repeatedly fails',()=>{
  query.useInfiniteQuery.mockReturnValue(state);
  const hook=renderHook(()=>useSearchListings({}));
  expect(hook.result.current.items).toHaveLength(1);
- expect(query.useInfiniteQuery.mock.calls[0][0]).toMatchObject({staleTime:0,refetchInterval:300000,refetchOnWindowFocus:true,refetchOnReconnect:true});
+ expect(query.useInfiniteQuery.mock.calls[0][0]).toMatchObject({staleTime:0,refetchInterval:300000,refetchOnWindowFocus:false,refetchOnReconnect:false});
  act(()=>vi.advanceTimersByTime(10*60_000));
  expect(hook.result.current.items).toEqual([]);
  expect(hook.result.current.isError).toBe(true);

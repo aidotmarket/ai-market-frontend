@@ -51,6 +51,8 @@ it.each([
   ['HTTP date', new Date(start + 90_000).toUTCString(), 90_000],
   ['unexposed or absent header', undefined, 60_000],
   ['invalid header', '-1', 60_000],
+  ['header that overflows in seconds', '9'.repeat(400), 60_000],
+  ['header that overflows in milliseconds', '9'.repeat(306), 60_000],
 ] as const)('holds search requests until the %s cooldown expires', async (label, header, delay) => {
   const params = { q: label, category: 'science', minPrice: 5 };
   get.mockRejectedValueOnce(failure(429, header));

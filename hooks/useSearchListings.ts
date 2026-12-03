@@ -119,8 +119,8 @@ export function useSearchListings({
     initialPageParam: 0,
     staleTime: 0,
     refetchInterval: 5 * 60_000,
-    refetchOnWindowFocus: true,
-    refetchOnReconnect: true,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
     ...(semanticMode && { retry: marketplaceRetry(client, queryKey) }),
     queryFn: async ({ pageParam }) => {
       const offset = typeof pageParam === 'number' ? pageParam : 0;

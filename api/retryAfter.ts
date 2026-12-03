@@ -20,7 +20,10 @@ export function retryAfterDelaySeconds(headers?: AxiosResponse['headers']): numb
   if (typeof raw !== 'string' && typeof raw !== 'number') return undefined;
 
   const value = String(raw).trim();
-  if (/^\d+$/.test(value)) return Number(value);
+  if (/^\d+$/.test(value)) {
+    const seconds = Number(value);
+    return Number.isFinite(seconds * 1000) ? seconds : undefined;
+  }
   if (!isHttpDate(value)) return undefined;
 
   const retryAt = Date.parse(ASCTIME_DATE_PATTERN.test(value) ? `${value} GMT` : value);

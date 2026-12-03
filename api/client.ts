@@ -5,7 +5,6 @@ import { useAuthStore } from '@/store/auth';
 import { authSessionOwner, advanceAuthSessionOwner, assertAuthSessionOwner, isAuthSessionOwner } from '@/lib/auth-session-owner';
 import { sessionCsrf } from '@/lib/session-csrf';
 import { PENDING_ACTION_CONTINUATION } from '@/lib/redirect';
-import { retryAfterDelaySeconds } from './retryAfter';
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000';
 
@@ -87,10 +86,49 @@ export function observeListingSourceDispatch(observe: (usesCurrentCredential: bo
 
 const DEFAULT_REFRESH_RETRY_SECONDS = 60;
 const MAX_REFRESH_RETRY_SECONDS = 60;
-function getRefreshRetryDelayMs(error: AxiosError): number {
-  const delaySeconds = retryAfterDelaySeconds(error.response?.headers);
+const IMF_FIXDATE_PATTERN =
+  /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4} \d{2}:\d{2}:\d{2} GMT$/i;
+const RFC850_DATE_PATTERN =
+  /^(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), \d{2}-(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)-\d{2} \d{2}:\d{2}:\d{2} GMT$/i;
+const ASCTIME_DATE_PATTERN =
+  /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (?: \d|\d{2}) \d{2}:\d{2}:\d{2} \d{4}$/i;
 
-  if (delaySeconds === undefined || !Number.isFinite(delaySeconds)) {
+function isHttpDate(value: string): boolean {
+  return (
+    IMF_FIXDATE_PATTERN.test(value) ||
+    RFC850_DATE_PATTERN.test(value) ||
+    ASCTIME_DATE_PATTERN.test(value)
+  );
+}
+
+function getRefreshRetryDelayMs(error: AxiosError): number {
+  const headers = error.response?.headers as
+    | { get?: (name: string) => unknown; [name: string]: unknown }
+    | undefined;
+  const rawRetryAfter = headers?.get?.('retry-after') ?? headers?.['retry-after'];
+
+  if (typeof rawRetryAfter !== 'string' && typeof rawRetryAfter !== 'number') {
+    return DEFAULT_REFRESH_RETRY_SECONDS * 1000;
+  }
+
+  const retryAfter = String(rawRetryAfter).trim();
+  let delaySeconds: number;
+
+  if (/^\d+$/.test(retryAfter)) {
+    delaySeconds = Number(retryAfter);
+  } else {
+    if (!isHttpDate(retryAfter)) {
+      return DEFAULT_REFRESH_RETRY_SECONDS * 1000;
+    }
+
+    const retryAt = Date.parse(retryAfter);
+    if (!Number.isFinite(retryAt)) {
+      return DEFAULT_REFRESH_RETRY_SECONDS * 1000;
+    }
+    delaySeconds = Math.ceil((retryAt - Date.now()) / 1000);
+  }
+
+  if (!Number.isFinite(delaySeconds)) {
     return DEFAULT_REFRESH_RETRY_SECONDS * 1000;
   }
 
