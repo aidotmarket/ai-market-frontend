@@ -1,6 +1,7 @@
 'use client';
 
 import { api } from './client';
+import { withMarketplaceCooldown } from './marketplaceRateLimit';
 import type { AxiosRequestConfig } from 'axios';
 import { privateReadOptions } from './privateReads';
 import type {LicenseSelection} from './listingLicenses';
@@ -108,17 +109,25 @@ export async function searchListings(
   const requestParams = params.fulfillment_type?.length === 0
     ? { ...params, fulfillment_type: undefined }
     : params;
-  const res = await api.get<SearchResponse>('/search/listings', {
+  // A refetch starts at page zero. All pages of this filtered search share its cooldown.
+  const searchKey = JSON.stringify([
+    q, requestParams.category, requestParams.min_price, requestParams.max_price,
+    requestParams.min_privacy_score, requestParams.compliance_status,
+    requestParams.fulfillment_type,
+  ]);
+  const res = await withMarketplaceCooldown(searchKey, () => api.get<SearchResponse>('/search/listings', {
     adapter:'fetch', fetchOptions:{cache:'no-store'},
     params: { q, ...requestParams },
     paramsSerializer: { indexes: null },
-  });
+  }));
   return res.data;
 }
 
 export async function getMarketplaceCategoryFacets(): Promise<Record<string, number>> {
   // Load inventory counts without performing semantic search for a dummy query.
-  const response = await api.get<{ categories: Record<string, number> }>('/search/facets');
+  const response = await withMarketplaceCooldown('facets', () =>
+    api.get<{ categories: Record<string, number> }>('/search/facets'),
+  );
   const categories = response.data?.categories;
 
   if (!categories || typeof categories !== 'object') {

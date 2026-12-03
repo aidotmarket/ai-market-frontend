@@ -2,6 +2,7 @@
 
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { MarketplaceRateLimitError } from '@/api/marketplaceRateLimit';
 import type { ListingListItem, SearchResponse, SearchResultItem } from '@/types';
 import FindDataPage from '@/app/find-data/page';
 import SearchPage from '@/app/search/page';
@@ -121,6 +122,29 @@ describe('MarketplaceSearchExperience', () => {
       expect(screen.getByRole('link', { name: 'Browse all marketplace listings' }).getAttribute('href')).toBe('/listings');
       expect(screen.queryByRole('heading', { name: 'Related datasets you might consider' })).toBeNull();
       expect(screen.queryByTestId('listing-card')).toBeNull();
+    });
+
+    it('shows calm 429 copy, hides the result count, and enables Retry when the cooldown ends', async () => {
+      vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+      const refetch = vi.fn();
+      renderSearch('climate data', undefined, {
+        items: [], total: 0, isError: true, error: new MarketplaceRateLimitError(30_000), refetch,
+      });
+
+      expect(screen.getByRole('status').textContent).toContain('Too many searches. Try again in a moment.');
+      expect(screen.queryByText('Something went wrong')).toBeNull();
+      expect(screen.queryByText('0 results')).toBeNull();
+      expect(screen.queryByText('No datasets matched "climate data"')).toBeNull();
+      const retry = screen.getByRole<HTMLButtonElement>('button', { name: 'Retry' });
+      await act(async () => { await vi.advanceTimersByTimeAsync(29_999); });
+      expect(retry.disabled).toBe(true);
+      fireEvent.click(retry);
+      expect(refetch).not.toHaveBeenCalled();
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+      expect(retry.disabled).toBe(false);
+      fireEvent.click(retry);
+      expect(refetch).toHaveBeenCalledTimes(1);
     });
 
     it('offers a query correction even when there are no suggestion cards', () => {

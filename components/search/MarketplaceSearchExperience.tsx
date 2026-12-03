@@ -4,6 +4,7 @@ import { customerLoadError } from '@/lib/customerMessages';
 import Link from 'next/link';
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { usePathname, useRouter, useSearchParams } from 'next/navigation';
+import { MarketplaceRateLimitError } from '@/api/marketplaceRateLimit';
 import { useSearchListings, type ResultItem } from '@/hooks/useSearchListings';
 import { useMarketplaceCategoryFacets } from '@/hooks/useMarketplaceCategoryFacets';
 import {
@@ -114,6 +115,17 @@ export function MarketplaceSearchExperience({
     fetchNextPage,
     refetch,
   } = useSearchListings({ q, category, minPrice, maxPrice });
+  const rateLimitError = error instanceof MarketplaceRateLimitError ? error : null;
+  const retryDelay = rateLimitError?.remainingMs() ?? 0;
+  const [, updateRetryButton] = useState(0);
+  useEffect(() => {
+    if (retryDelay <= 0 || !Number.isFinite(retryDelay)) return;
+    const timer = setTimeout(
+      () => updateRetryButton(tick => tick + 1),
+      Math.min(Math.ceil(retryDelay), 2 ** 31 - 1),
+    );
+    return () => clearTimeout(timer);
+  }, [retryDelay]);
   const {
     data: inventoryCategoryFacets,
     isError: areInventoryCategoryFacetsUnavailable,
@@ -418,7 +430,19 @@ export function MarketplaceSearchExperience({
               </div>
             )}
 
-            {!isLoading && isError && (
+            {!isLoading && isError && (rateLimitError ? (
+              <div role="status" className="mt-6 rounded-3xl border border-slate-200 bg-slate-50 px-6 py-16 text-center shadow-sm">
+                <p className="text-lg font-semibold text-slate-900">{rateLimitError.message}</p>
+                <button
+                  type="button"
+                  disabled={retryDelay > 0}
+                  onClick={() => refetch()}
+                  className="mt-4 rounded-full border border-slate-300 bg-white px-5 py-2.5 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-60"
+                >
+                  Retry
+                </button>
+              </div>
+            ) : (
               <div className="mt-6 rounded-3xl border border-red-200 bg-red-50 px-6 py-16 text-center shadow-sm">
                 <p className="text-lg font-semibold text-red-900">Something went wrong</p>
                 <p className="mt-2 text-sm text-red-600">
@@ -432,7 +456,7 @@ export function MarketplaceSearchExperience({
                   Retry
                 </button>
               </div>
-            )}
+            ))}
 
             {emptyResults && hasNextPage && (
               <div className="mt-6 rounded-3xl border border-dashed border-slate-300 bg-white px-6 py-16 text-center shadow-sm">
