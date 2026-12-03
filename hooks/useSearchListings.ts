@@ -3,6 +3,7 @@
 import {useEffect,useState,useSyncExternalStore} from 'react';
 import { useInfiniteQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { listListings, searchListings } from '@/api/listings';
+import { MarketplaceRateLimitError, marketplaceRetry } from '@/api/marketplaceRateLimit';
 import { DATA_FULFILLMENT_TYPES } from '@/lib/marketplaceListings';
 import type { ListingListItem, SearchResultItem } from '@/types';
 
@@ -110,15 +111,17 @@ export function useSearchListings({
     restorationClock.subscribe, restorationClock.getSnapshot, restorationClock.getSnapshot,
   );
   const semanticMode = q.length > 0;
+  const queryKey = ['marketplace-results', semanticMode ? 'semantic' : 'browse', q, category, minPrice, maxPrice];
 
   const query = useInfiniteQuery({
-    queryKey: ['marketplace-results', semanticMode ? 'semantic' : 'browse', q, category, minPrice, maxPrice],
+    queryKey,
     enabled: semanticMode ? q.length > 0 && enabled : enabled,
     initialPageParam: 0,
     staleTime: 0,
     refetchInterval: 5 * 60_000,
     refetchOnWindowFocus: true,
     refetchOnReconnect: true,
+    ...(semanticMode && { retry: marketplaceRetry(client, queryKey) }),
     queryFn: async ({ pageParam }) => {
       const offset = typeof pageParam === 'number' ? pageParam : 0;
       // A response started before restoration cannot certify the restored view.
@@ -201,7 +204,10 @@ export function useSearchListings({
     items: rawItems,
     isLoading: query.isLoading || refreshingExpired,
     isError: !refreshingExpired && (query.isError || expired),
-    error: refreshingExpired ? null : expired ? new Error('Refresh to load current marketplace results.') : query.error,
+    error: refreshingExpired ? null
+      : expired && !(query.error instanceof MarketplaceRateLimitError)
+        ? new Error('Refresh to load current marketplace results.')
+        : query.error,
     facets,
     total,
     matchState: searchMetadata?.match_state,
