@@ -49,10 +49,10 @@ const marketplaceTopic = topic(
 const accountTopic = topic(
   'api[- ]?keys?|api[- ]?tokens?|access tokens?|tickets?|banks?|payouts?|tax(?:es)?|' +
   'subscriptions?|two[- ]factor|2fa|passwords?|billing|invoices?|refunds?|disputes?|' +
-  'humans?|payments?|stripe|accounts?|marketplace (?:setup|status)|cuentas?|' +
+  'humans?|payments?|stripe|marketplace (?:account|setup|status)|cuenta bancaria|' +
   'entradas? de soporte|impuestos?|suscripci[oó]n|dos factores|contraseñas?|facturas?|' +
   'reembolsos?|disputas?|pagos?',
-  String.raw`API\s*(?:密钥|令牌)|访问令牌|工单|银行|打款|税表|订阅|双因素|两步验证|密码|账单|发票|退款|纠纷|人工客服|付款|账户|账号`,
+  String.raw`API\s*(?:密钥|令牌)|访问令牌|工单|银行|打款|税表|订阅|双因素|两步验证|密码|账单|发票|退款|纠纷|人工客服|付款`,
 );
 const explicitGateway = topic(
   'gateways?|puertas? de enlace|pairing codes?|pre[- ]?flight|egress|corporate network|' +

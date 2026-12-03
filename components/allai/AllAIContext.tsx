@@ -548,7 +548,10 @@ export function AllAIProvider({ children }: { children: ReactNode }) {
       const currentLocators = gatewayLocators.current;
       const locators = privateOwner && currentLocators?.owner === gatewayOwner && currentLocators.userId === privateOwner &&
         currentLocators.path === pathname && isGatewayOnboardingQuestion(trimmed) ? currentLocators : null;
-      if (locators) gatewayTurn.current = controller;
+      if (locators) {
+        privateGatewayConversation.current = locators.userId;
+        gatewayTurn.current = controller;
+      }
       let readingStream = false;
       let privateReply = false;
       const gatewayError = 'We could not check your gateway. Open the setup checklist and try again.';
@@ -673,7 +676,6 @@ export function AllAIProvider({ children }: { children: ReactNode }) {
             assertGatewayTurn();
             if (evt.type === 'gateway_onboarding') {
               privateReply = true;
-              if (locators) privateGatewayConversation.current = locators.userId;
               return;
             }
             if (evt.type === 'answer' && typeof evt.text === 'string') {

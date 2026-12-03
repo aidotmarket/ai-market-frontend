@@ -163,7 +163,12 @@ export async function revokeSellerGateway(id: string, confirmOpenOrders = false)
   await api.delete(gatewayPath(id), { data: confirmOpenOrders ? { confirm_open_orders: true } : {} });
 }
 export async function startDoorCheck(id: string, signal?: AbortSignal): Promise<WithRetry<{ door_check: DoorCheck; next_attempt_at?: string }>> {
-  return withRetry(await api.post<{ door_check: DoorCheck; next_attempt_at?: string }>(`${gatewayPath(id)}/door-check`, {}, signal ? { signal } : undefined));
+  const path = `${gatewayPath(id)}/door-check`;
+  type DoorCheckResponse = { door_check: DoorCheck; next_attempt_at?: string };
+  const response = signal
+    ? await api.post<DoorCheckResponse>(path, {}, { signal })
+    : await api.post<DoorCheckResponse>(path, {});
+  return withRetry(response);
 }
 export async function acknowledgeGatewayIdentity(id: string): Promise<SellerGateway> {
   return (await api.post<SellerGateway>(`${gatewayPath(id)}/identity-acknowledgement`, { acknowledged: true })).data;

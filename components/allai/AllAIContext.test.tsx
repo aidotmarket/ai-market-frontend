@@ -292,6 +292,55 @@ describe('signed-in message contract', () => {
   });
 
   it.each([
+    {
+      locale: 'en',
+      checklist: 'Is the account step on my gateway checklist complete?',
+      billing: 'Where do I see my gateway billing history?',
+      password: 'How do I reset my gateway password?',
+    },
+    {
+      locale: 'es',
+      checklist: '¿Está completo el paso de la cuenta en la lista de verificación de mi puerta de enlace?',
+      billing: '¿Dónde veo las facturas de mi puerta de enlace?',
+      password: '¿Cómo restablezco la contraseña de mi puerta de enlace?',
+    },
+    {
+      locale: 'zh-Hans',
+      checklist: '我的网关清单中的账户步骤完成了吗？',
+      billing: '在哪里查看我的网关账单？',
+      password: '如何重置我的网关密码？',
+    },
+  ] as const)('routes gateway account checklist, billing, and password questions in $locale', async ({
+    locale, checklist, billing, password,
+  }) => {
+    const gateway = '647e1fc6-0926-4bdf-b564-b8b5a7b3b706';
+    mocks.pathname = '/dashboard/gateways';
+    mocks.auth.user = { id: 'seller-one', role: 'seller' };
+    mocks.auth.token = 'seller-one-bearer';
+    fetchMock.mockImplementation(async (input) => {
+      if (String(input) === SESSION_URL) return response(200, { session_id: 'private' });
+      if (String(input) === MESSAGE_URL) return sseResponse();
+      return response(200, { messages: [] });
+    });
+    renderProvider();
+    act(() => {
+      context().setLocale(locale);
+      context().registerGatewayLocators?.(gateway);
+    });
+
+    await send(checklist);
+    await send(billing);
+    await send(password);
+
+    expect(messageCalls().map(messagePayload)).toEqual([
+      expect.objectContaining({ locale, message: checklist, session_id: 'private',
+        context: { page: '/dashboard/gateways', gateway_id: gateway } }),
+      expect.objectContaining({ locale, message: billing, session_id: 'stale-session', context: { page: '/dashboard' } }),
+      expect.objectContaining({ locale, message: password, session_id: 'stale-session', context: { page: '/dashboard' } }),
+    ]);
+  });
+
+  it.each([
     ['exposure withdrawn', () => mocks.getPairingCapabilities.mockResolvedValueOnce({ onboarding_enabled: false })],
     ['exposure read failed', () => mocks.getPairingCapabilities.mockRejectedValueOnce(new Error('Network error'))],
   ] as const)('fails closed in the draft editor when %s', async (_label, withdraw) => {
@@ -307,6 +356,31 @@ describe('signed-in message contract', () => {
     await send('Why are my selected gateway files blocked?');
     expect(screen.getByText(/We could not check your gateway/)).toBeTruthy();
     expect(messageCalls()).toHaveLength(0);
+  });
+
+  it.each(['logout', 'switch'] as const)('clears the first failed private turn on %s', async (change) => {
+    mocks.pathname = '/dashboard/gateways';
+    mocks.auth.user = { id: 'seller-one', role: 'seller' };
+    mocks.auth.token = 'seller-one-bearer';
+    mocks.getPairingCapabilities.mockRejectedValueOnce(new Error('Network error'));
+    fetchMock.mockImplementation(async (input) => String(input) === SESSION_URL
+      ? response(200, { session_id: 'private' }) : response(200, { messages: [] }));
+    const view = renderProvider('stale-session', true);
+    act(() => { context().registerGatewayLocators?.('647e1fc6-0926-4bdf-b564-b8b5a7b3b706'); });
+    const question = 'Check my gateway checklist';
+
+    await send(question);
+    const error = await screen.findByText(/We could not check your gateway/);
+    expect(screen.getByText(question)).toBeTruthy();
+    expect(messageCalls()).toHaveLength(0);
+
+    mocks.auth.user = change === 'switch' ? { id: 'seller-two', role: 'seller' } : null;
+    mocks.auth.token = change === 'switch' ? 'seller-two-bearer' : null;
+    view.rerenderProvider();
+
+    expect(screen.queryByText(question)).toBeNull();
+    expect(error.isConnected).toBe(false);
+    expect(context().messages).toEqual([]);
   });
 
   it.each([
