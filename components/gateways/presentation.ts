@@ -9,6 +9,11 @@ export function dateLabel(value: string | null): string {
   return Number.isNaN(date.getTime()) ? 'Unknown' : date.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
 }
 
+export function doorCheckWaitMessage(resetAt: string | null): string {
+  return resetAt ? `Please wait until ${dateLabel(resetAt)} before requesting another check.`
+    : 'Another check is running or the retry limit was reached. Wait before requesting another check.';
+}
+
 export function statusReason(reason: string | null): string | null {
   if (!reason) return null;
   return ({

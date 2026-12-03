@@ -6,7 +6,7 @@ import { acknowledgeGatewayLocalReport, gatewayChecklistRequestError, getGateway
 import { useGatewayAllAILocators } from '@/components/allai/AllAIContext';
 import type { GatewayFile, GatewayOnboarding } from '@/types/sellerGateway';
 import {
-  checklistAdvice, checklistOwner, checklistSource, checklistStatus, checklistTitle, dateLabel,
+  checklistAdvice, checklistOwner, checklistSource, checklistStatus, checklistTitle, dateLabel, doorCheckWaitMessage,
 } from './presentation';
 import SellerSetupPanel from './SellerSetupPanel';
 
@@ -134,8 +134,7 @@ export default function OnboardingChecklist({ gatewayId, listingId, files, refre
           download.source === 'outside_worker')));
   const freshDownload = data?.evidence.protocol === 1 && expiresAt > now;
   const ready = data?.ready_to_list && (mode !== 'enforce' || freshDownload);
-  const mayAcknowledgeReport = canRetry && !isRevoked && data?.items.some(item => item.id === 'install' &&
-    item.next_action === 'run_preflight' && item.source === 'none' && (reportAcknowledged || !item.evidence_at));
+  const mayAcknowledgeReport = canRetry && !isRevoked && data?.journey_acknowledged === false;
 
   async function acknowledgeReport() {
     if (!mayAcknowledgeReport || !isCurrentSnapshot || reportAcknowledged || request.current) return;
@@ -176,8 +175,7 @@ export default function OnboardingChecklist({ gatewayId, listingId, files, refre
       const { code, retryAfter, resetAt } = gatewayChecklistRequestError(cause);
       if (code === 'door_check_rate_limited' || retryAfter !== null) {
         setRetryUntil(Date.now() + (retryAfter ?? 120) * 1000);
-        setRetryError(resetAt ? `Please wait until ${dateLabel(resetAt)} before requesting another check.`
-          : 'Another check is running or the retry limit was reached. Wait before requesting another check.');
+        setRetryError(doorCheckWaitMessage(resetAt));
       } else {
         setRetryError('We could not start a check. Review the download address and try again.');
       }
@@ -233,7 +231,7 @@ export default function OnboardingChecklist({ gatewayId, listingId, files, refre
               <Link className={link} href={gatewayList}>{action === 'create_code' || action === 'replace_code' ? 'Pair a gateway' : 'Review setup guide'}</Link>}
             {item.code === 'egress_unknown' && item.owner === 'aim' && <Link className={link} href="/support">Contact support</Link>}
             {item.code === 'gateway_onboarding_read_failed' && <button type="button" className={button} onClick={() => refresh.current()}>Refresh checklist</button>}
-            {item.id === 'install' && mayAcknowledgeReport && (reportAcknowledged ? <p role="status">Review confirmed.</p> :
+            {item.id === 'install' && (mayAcknowledgeReport || reportAcknowledged) && (reportAcknowledged ? <p role="status">Review confirmed.</p> :
               <details>
                 <summary>Confirm local setup review</summary>
                 <p>Use this after you and your IT team have reviewed the local setup checks. ai.market verifies the connection separately.</p>

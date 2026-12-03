@@ -4,7 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { useAuthStore } from '@/store/auth';
 import GatewayPage from './page';
 import { bodies, file, gateway } from '../fixtures';
-import { DESCRIPTION_CONFIRMATION } from '@/components/gateways/presentation';
+import { dateLabel, DESCRIPTION_CONFIRMATION } from '@/components/gateways/presentation';
 import type { SellerGateway } from '@/types/sellerGateway';
 
 const api = vi.hoisted(() => ({
@@ -16,7 +16,8 @@ vi.mock('next/navigation', () => ({ useParams: () => ({ id: route.id }), useRout
 vi.mock('next/link', () => ({ default: ({ children, href }: { children: React.ReactNode; href: string }) => <a href={href}>{children}</a> }));
 vi.mock('@/api/capabilities', () => ({ getCapabilities: api.capabilities }));
 vi.mock('@/api/listings', () => ({ createDraftListing: api.createDraft }));
-vi.mock('@/api/sellerGateways', () => ({
+vi.mock('@/api/sellerGateways', async (original) => ({
+  ...await original<typeof import('@/api/sellerGateways')>(),
   listSellerGateways: api.list, getSellerGateway: api.get, listGatewayFiles: api.files, getGatewayFile: api.file,
   listReceivedMessages: api.received, patchSellerGateway: api.patch, startDoorCheck: api.door,
   acknowledgeGatewayIdentity: api.ack, revokeSellerGateway: api.revoke, describeGatewayFile: api.describe,
@@ -422,10 +423,15 @@ it.each(['dns_failed', 'address_not_public', 'tls_failed', 'redirect_refused', '
   expect(screen.getByRole('alert').textContent).toContain(messages[code]);
 });
 
-it.each([['door_check_rate_limited', 'Wait a minute'], ['door_url_missing', 'Add a public download address']])('shows door start error %s', async (code, text) => {
-  api.door.mockRejectedValue({ response: { data: { error: { code } } } });
+const resetAt = '2026-12-03T08:12:34Z';
+it.each([
+  ['door_check_rate_limited', undefined, 'Wait before requesting another check.'],
+  ['door_check_rate_limited', resetAt, `Please wait until ${dateLabel(resetAt)} before requesting another check.`],
+  ['door_url_missing', undefined, 'Add a public download address'],
+])('shows door start error %s with reset time %s', async (code, reset_at, text) => {
+  api.door.mockRejectedValue({ response: { data: { error: { code, details: { reset_at } } } } });
   await ready(); fireEvent.click(screen.getByRole('button', { name: 'Check download address' }));
-  expect(await screen.findByText(new RegExp(text))).toBeTruthy();
+  expect(await screen.findByText(content => content.includes(text))).toBeTruthy();
 });
 
 it.each(['passed', 'failed'])('polls door check to %s', async (state) => {
@@ -462,11 +468,11 @@ it('keeps polling a pending check after Run door check is rate limited', async (
   await readyWithFakeTimers();
   fireEvent.click(screen.getByRole('button', { name: 'Check download address' }));
   await act(async () => { await Promise.resolve(); });
-  expect(screen.getByText(/Wait a minute/)).toBeTruthy();
+  expect(screen.getByText(/Wait before requesting another check/)).toBeTruthy();
   await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
   expect(api.get).toHaveBeenCalledTimes(2);
   expect(screen.getByText(/Address reachable/)).toBeTruthy();
-  expect(screen.queryByText(/Wait a minute/)).toBeNull();
+  expect(screen.queryByText(/Wait before requesting another check/)).toBeNull();
   await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
   expect(api.get).toHaveBeenCalledTimes(2);
 });

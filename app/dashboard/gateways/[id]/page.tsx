@@ -11,8 +11,8 @@ import SellerSetupPanel from '@/components/gateways/SellerSetupPanel';
 import OnboardingChecklist from '@/components/gateways/OnboardingChecklist';
 import { gatewayErrorCode } from '@/api/gatewayDelivery';
 import { createDraftListing } from '@/api/listings';
-import { acknowledgeGatewayIdentity, describeGatewayFile, gatewayErrorDetails, getGatewayFile, getSellerGateway, listGatewayFiles, listReceivedMessages, patchSellerGateway, revokeSellerGateway, saveGatewayListingSource, startDoorCheck } from '@/api/sellerGateways';
-import { blockerMessage, dateLabel, DESCRIPTION_CONFIRMATION, GATEWAY_REMOVAL_EFFECT, doorFailure, fileSizeLabel, fileStatusLabel, fileTypeLabel, gatewaySummary } from '@/components/gateways/presentation';
+import { acknowledgeGatewayIdentity, describeGatewayFile, gatewayChecklistRequestError, gatewayErrorDetails, getGatewayFile, getSellerGateway, listGatewayFiles, listReceivedMessages, patchSellerGateway, revokeSellerGateway, saveGatewayListingSource, startDoorCheck } from '@/api/sellerGateways';
+import { blockerMessage, dateLabel, DESCRIPTION_CONFIRMATION, GATEWAY_REMOVAL_EFFECT, doorCheckWaitMessage, doorFailure, fileSizeLabel, fileStatusLabel, fileTypeLabel, gatewaySummary } from '@/components/gateways/presentation';
 import { gatewayListingMetadata, isTableMember } from '@/components/gateways/fileMetadata';
 import type { GatewayFile, GatewayMessageType, ReceivedMessage, SellerGateway } from '@/types/sellerGateway';
 
@@ -256,10 +256,10 @@ function GatewayDetail({ id }: { id: string }) {
       else { doorRun.current++; if (doorWaitTimer.current) clearTimeout(doorWaitTimer.current); doorWaitTimer.current = null; }
     } catch (cause) {
       if (!isCurrent(requestId)) return;
-      setDoorError(({
-        door_check_rate_limited: 'A door check was run recently. Wait a minute and try again.',
-        door_url_missing: 'Add a public download address before running a check.',
-      } as Record<string, string>)[gatewayErrorCode(cause) ?? ''] ?? 'The address check could not start. Try again.');
+      const { code, resetAt } = gatewayChecklistRequestError(cause);
+      setDoorError(code === 'door_check_rate_limited' ? doorCheckWaitMessage(resetAt)
+        : code === 'door_url_missing' ? 'Add a public download address before running a check.'
+          : 'The address check could not start. Try again.');
     }
   }
   async function acknowledge() {

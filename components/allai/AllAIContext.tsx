@@ -24,7 +24,7 @@ import {
   getAnonymousChatStatus,
   readAnonymousMessageStream,
   sendAnonymousMessage,
-  isGatewayListingQuestion,
+  isGatewayOnboardingQuestion,
   type AnonymousMessagePayload,
 } from '@/api/anonymousChat';
 import type { TicketStatusCardData } from './TicketStatusCard';
@@ -304,6 +304,7 @@ export function AllAIProvider({ children }: { children: ReactNode }) {
   const sessionIdRef = useRef<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const clearPrivateGatewayConversation = useCallback(() => {
+    const pendingGatewayTurn = gatewayTurn.current;
     gatewayLocators.current = null;
     gatewaySession.current = null;
     gatewayTurn.current?.abort();
@@ -312,7 +313,7 @@ export function AllAIProvider({ children }: { children: ReactNode }) {
       setIsStreaming(false);
     }
     gatewayTurn.current = null;
-    if (privateGatewayConversation.current) {
+    if (privateGatewayConversation.current || pendingGatewayTurn) {
       privateGatewayConversation.current = null;
       setMessages([]);
       greetingSentRef.current = false;
@@ -546,11 +547,11 @@ export function AllAIProvider({ children }: { children: ReactNode }) {
       const gatewayOwner = authSessionOwner();
       const currentLocators = gatewayLocators.current;
       const locators = privateOwner && currentLocators?.owner === gatewayOwner && currentLocators.userId === privateOwner &&
-        currentLocators.path === pathname && (gatewayPath || isGatewayListingQuestion(trimmed)) ? currentLocators : null;
-      if (locators) {
-        gatewayTurn.current = controller;
-        privateGatewayConversation.current = locators.userId;
-      }
+        currentLocators.path === pathname && isGatewayOnboardingQuestion(trimmed) ? currentLocators : null;
+      if (locators) gatewayTurn.current = controller;
+      let readingStream = false;
+      let privateReply = false;
+      const gatewayError = 'We could not check your gateway. Open the setup checklist and try again.';
       function assertGatewayTurn() {
         const current = useAuthStore.getState();
         if (locators && (controller.signal.aborted || gatewayOwner !== authSessionOwner() ||
@@ -667,8 +668,14 @@ export function AllAIProvider({ children }: { children: ReactNode }) {
         if (!res.ok || !res.body) throw new Error('Stream request failed');
 
         try {
+          readingStream = true;
           await readAnonymousMessageStream(res.body, (evt) => {
             assertGatewayTurn();
+            if (evt.type === 'gateway_onboarding') {
+              privateReply = true;
+              if (locators) privateGatewayConversation.current = locators.userId;
+              return;
+            }
             if (evt.type === 'answer' && typeof evt.text === 'string') {
               const step = evt.next_step;
               const nextStep = isAnonymousNextStep(step) &&
@@ -691,7 +698,7 @@ export function AllAIProvider({ children }: { children: ReactNode }) {
               );
               return;
             }
-            if (locators) return;
+            if (privateReply) return;
 
             if (evt.type === 'safe_failure' && isAnonymousSafeOutcome(evt.outcome)) {
               const outcome = evt.outcome;
@@ -783,9 +790,10 @@ export function AllAIProvider({ children }: { children: ReactNode }) {
               );
             }
           }, undefined, controller.signal);
-          if ((listingMatch || signedOutGatewayHelp) && !controller.signal.aborted) {
+          if ((listingMatch || signedOutGatewayHelp || gatewayPath || locators) && !controller.signal.aborted) {
             setMessages((prev) => prev.map((m) => {
               if (m.id !== assistantId || m.content.trim() || m.ticketStatusCards?.length || m.nextStep) return m;
+              if (privateReply) return { ...m, content: gatewayError };
               return listingMatch
                 ? { ...m, listingFailure: 'error' }
                 : { ...m, content: resources.genericError, showAimDataSetupGuide };
@@ -804,9 +812,9 @@ export function AllAIProvider({ children }: { children: ReactNode }) {
           setMessages((prev) =>
             prev.map((m) => {
               if (m.id !== assistantId || m.safeOutcome) return m;
-              if (locators) return m.content.trim()
+              if (privateReply || (locators && !readingStream)) return m.content.trim()
                 ? m
-                : { ...m, content: 'We could not check your gateway. Open the setup checklist and try again.' };
+                : { ...m, content: gatewayError };
               if (listingMatch) return { ...m, listingFailure: failure };
               if (signedOutGatewayHelp && (m.factRevisionSet || m.nextStep)) return m;
               return m.content.trim()

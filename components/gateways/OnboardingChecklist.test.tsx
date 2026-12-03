@@ -177,17 +177,24 @@ describe('gateway setup checklist', () => {
     expect((screen.getByRole('button', { name: 'Retry test download' }) as HTMLButtonElement).disabled).toBe(true);
   });
 
-  it('records a local report acknowledgement only on a seller confirmation', async () => {
-    api.read.mockResolvedValue(read({ ...failed, items: [item('install', {
-      state: 'needs_you', source: 'none', next_action: 'run_preflight', evidence_at: null,
-    })] }));
+  it.each(['none', 'seller_report'] as const)('records a local report acknowledgement only on confirmation (%s)', async (source) => {
+    const projection = { ...failed, journey_acknowledged: false, items: [...failed.items, item('install', {
+      state: 'needs_you', source, next_action: 'run_preflight', evidence_at: source === 'seller_report' ? at : null,
+    })] };
+    api.read.mockResolvedValueOnce(read(projection)).mockResolvedValue(read({ ...projection, journey_acknowledged: true }));
     api.acknowledge.mockResolvedValue(undefined);
     render(view({ canRetry: true }));
-    await screen.findByText('Confirm local setup review');
+    const summary = await screen.findByText('Confirm local setup review');
+    const download = screen.getByRole('heading', { name: 'Test download' }).closest('li')!;
+    const outsideCheck = download.textContent;
     expect(api.acknowledge).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByText('Confirm setup review'));
+    expect(api.retry).not.toHaveBeenCalled();
+    fireEvent.click(summary);
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm setup review' }));
     expect(await screen.findByText('Review confirmed.')).toBeTruthy();
     expect(api.acknowledge).toHaveBeenCalledExactlyOnceWith(gateway, expect.any(AbortSignal));
+    expect(api.retry).not.toHaveBeenCalled();
+    expect(download.textContent).toBe(outsideCheck);
   });
 
   it('hides the checklist on rollback and removes private locators', async () => {

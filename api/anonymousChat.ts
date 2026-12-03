@@ -36,10 +36,42 @@ export interface AnonymousChatStatus {
   cache_seconds: number;
 }
 
-// C3's public fallback keeps ordinary listing context. Send the private listing
-// selector only for whole questions that C3 routes to its gateway tool.
-export function isGatewayListingQuestion(message: string): boolean {
-  return /^(?:(?:please )?(?:check|review) (?:my |the )?(?:selected gateway files|gateway checklist)|(?:are|which of) my selected gateway files ready(?: to list)?|(?:what is |show me )?(?:my |the )?gateway (?:checklist|file status))[.!?]?$/i.test(message.trim());
+function topic(words: string, chinese: string): RegExp {
+  // Match Python's Unicode word boundaries. Chinese terms can be adjacent to other Han characters.
+  return new RegExp(String.raw`(?<![\p{L}\p{N}_])(?:${words})(?![\p{L}\p{N}_])|(?:${chinese})`, 'iu');
+}
+
+// Keep locator admission aligned with gateway_question in anonymous_chat_gateway.py.
+const marketplaceTopic = topic(
+  'datasets?|samples?|orders?|purchased|bought|conjuntos? de datos|muestras?',
+  '数据集|样本|订单',
+);
+const accountTopic = topic(
+  'api[- ]?keys?|api[- ]?tokens?|access tokens?|tickets?|banks?|payouts?|tax(?:es)?|' +
+  'subscriptions?|two[- ]factor|2fa|passwords?|billing|invoices?|refunds?|disputes?|' +
+  'humans?|payments?|stripe|accounts?|marketplace (?:setup|status)|cuentas?|' +
+  'entradas? de soporte|impuestos?|suscripci[oó]n|dos factores|contraseñas?|facturas?|' +
+  'reembolsos?|disputas?|pagos?',
+  String.raw`API\s*(?:密钥|令牌)|访问令牌|工单|银行|打款|税表|订阅|双因素|两步验证|密码|账单|发票|退款|纠纷|人工客服|付款|账户|账号`,
+);
+const explicitGateway = topic(
+  'gateways?|puertas? de enlace|pairing codes?|pre[- ]?flight|egress|corporate network|' +
+  'red corporativa|install(?:ation)? kits?|kit de instalaci[oó]n|cloudflare tunnels?',
+  String.raw`网关|配对码|预检|出口流量|企业网络|安装包|Cloudflare\s*隧道`,
+);
+const gatewayTopic = topic(
+  'onboarding|pair(?:ing|ed)?|doors?|public https|isolation|canar(?:y|ies)|' +
+  'docker|wsl2?|tunnels?|cloudflare|trycloudflare|checklists?|connectors?|' +
+  'selected files|file selection|files? to list|list(?:ing)? (?:my )?files|' +
+  'pinned (?:hash|format)|synthetic check|identity acknowledgement|' +
+  'puertas?|emparej(?:ar|ado|amiento)|egreso|aislamiento|t[uú]nel(?:es)?|' +
+  'https p[uú]blico|listas? de (?:comprobaci[oó]n|verificaci[oó]n)|conectores?|archivos seleccionados',
+  String.raw`配对|端口|HTTPS\s*入口|隔离|隧道|清单|连接器|已选文件|身份确认`,
+);
+
+export function isGatewayOnboardingQuestion(message: string): boolean {
+  return !accountTopic.test(message) &&
+    (explicitGateway.test(message) || (!marketplaceTopic.test(message) && gatewayTopic.test(message)));
 }
 
 export async function getAnonymousChatStatus(): Promise<AnonymousChatStatus> {
@@ -76,8 +108,8 @@ export async function sendAnonymousMessage(
   const { page, gateway_id, attempt_id, listing_id } = payload.context;
   const { user, token } = useAuthStore.getState();
   const gatewayPage = isGatewayContextPage(page);
-  let seller = false;
-  if (options.gatewaySellerId) {
+  const privateTurn = options.gatewaySellerId && isGatewayOnboardingQuestion(payload.message);
+  if (privateTurn) {
     const owner = authSessionOwner();
     const bearer = Object.entries(headers).find(([key]) => key.toLowerCase() === 'authorization');
     if (!gatewayPage || user?.id !== options.gatewaySellerId || !token || bearer?.[1] !== `Bearer ${token}` || options.signal?.aborted) {
@@ -94,14 +126,12 @@ export async function sendAnonymousMessage(
     if (!pairing.onboarding_enabled || (capability.effective_status !== 'active' && capability.effective_status !== 'provisioning')) {
       throw new Error('Seller gateway access is unavailable');
     }
-    seller = true;
     if (current.token !== token) {
       headers = { ...headers, [bearer[0]]: `Bearer ${current.token}` };
     }
   }
   const context = gatewayPage
-    ? seller ? gatewayChatContext(gateway_id, attempt_id,
-      isGatewayListingQuestion(payload.message) ? listing_id : undefined) : { page: '/dashboard' }
+    ? privateTurn ? gatewayChatContext(gateway_id, attempt_id, listing_id) : { page: '/dashboard' }
     : { page: /^\/dashboard\/listings\/[^/]+\/edit\/?$/.test(page) ? '/dashboard/listings' : page,
       ...(page.startsWith('/listings/') && typeof listing_id === 'string' ? { listing_id } : {}) };
   return fetch(ANONYMOUS_MESSAGE_URL, {
@@ -122,6 +152,7 @@ export async function readAnonymousMessageStream(
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
+  let eventName = '';
 
   try {
     while (true) {
@@ -166,9 +197,16 @@ export async function readAnonymousMessageStream(
       buffer = lines.pop() || '';
 
       for (const line of lines) {
+        if (!line.trim()) eventName = '';
+        if (line.startsWith('event:')) eventName = line.slice(6).trim();
         if (!line.startsWith('data: ')) continue;
         const raw = line.slice(6).trim();
         if (!raw) continue;
+
+        if (eventName === 'gateway_onboarding') {
+          onEvent({ type: eventName });
+          continue;
+        }
 
         try {
           onEvent(JSON.parse(raw) as AnonymousChatEvent);

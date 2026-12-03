@@ -49,13 +49,28 @@ async function chooseGateway() {
   await screen.findByText(file.display_name);
 }
 
-it.each(['gateway_disabled', 'network_error'])('offers to reload when the gateway list fails with %s', async code => {
-  gatewayApi.listSellerGateways.mockRejectedValue(error(code));
-  render(<EditListingPage />);
-  await screen.findByRole('button', { name: 'Save Draft' });
-  await waitFor(() => expect(gatewayApi.listSellerGateways).toHaveBeenCalled());
-  expect(await screen.findByRole('button', { name: 'Reload gateways' })).toBeTruthy();
+it.each(['listSellerGateways', 'getGatewayListingSource'] as const)('hides the gateway panel when %s returns 404 gateway_disabled', async endpoint => {
+  gatewayApi[endpoint].mockRejectedValue({ response: { status: 404, data: { error: { code: 'gateway_disabled' } } } });
+  await act(async () => { render(<EditListingPage />); });
+  expect(screen.getByRole('button', { name: 'Save Draft' })).toBeTruthy();
+  expect(gatewayApi[endpoint]).toHaveBeenCalledOnce();
+  expect(screen.queryByRole('heading', { name: 'Deliver from a gateway' })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Reload gateways' })).toBeNull();
   expect(screen.queryByRole('button', { name: 'Publish' })).toBeNull();
+});
+
+it.each([
+  ['HTTP 500', { response: { status: 500 } }],
+  ['network error', new Error('Failed to connect')],
+])('can reload the gateway list after %s', async (_label, failure) => {
+  gatewayApi.listSellerGateways.mockRejectedValueOnce(failure);
+  render(<EditListingPage />);
+  const reload = await screen.findByRole('button', { name: 'Reload gateways' });
+  expect(screen.getByText(/We could not load the saved gateway source/)).toBeTruthy();
+  fireEvent.click(reload);
+  await screen.findByRole('combobox', { name: 'Gateway' });
+  expect(screen.queryByText(/We could not load the saved gateway source/)).toBeNull();
+  expect(gatewayApi.listSellerGateways).toHaveBeenCalledTimes(2);
 });
 
 it('links to gateways when the seller has none', async () => {
@@ -111,7 +126,7 @@ it('restores the saved gateway and files, then hides Publish on the first change
   expect(gatewayApi.saveGatewayListingSource).toHaveBeenCalledWith('listing-1', { type: 'gateway', gateway_id: gateway.gateway_id, file_ids: ['later'] });
 });
 
-it.each(['listing_not_found', 'gateway_disabled', 'network_error'])('keeps the draft empty when source load fails with %s', async code => {
+it.each(['listing_not_found', 'network_error'])('keeps the draft empty when source load fails with %s', async code => {
   gatewayApi.getGatewayListingSource.mockRejectedValue(error(code));
   render(<EditListingPage />);
   const reload = await screen.findByRole('button', { name: 'Reload gateways' });

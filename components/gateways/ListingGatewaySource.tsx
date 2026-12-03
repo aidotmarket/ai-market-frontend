@@ -44,7 +44,7 @@ function ListingGatewayFiles({ listingId, onSourceSaved, onSourceDirty }: Props)
   const [error, setError] = useState<string | null>(null);
   const [loadingFiles, setLoadingFiles] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [readFailed, setReadFailed] = useState(false);
+  const [readState, setReadState] = useState<'loading' | 'ready' | 'failed' | 'disabled'>('loading');
   const [readAgain, setReadAgain] = useState(0);
   const [fileRead, setFileRead] = useState(0);
   const [filesFailed, setFilesFailed] = useState(false);
@@ -74,8 +74,12 @@ function ListingGatewayFiles({ listingId, onSourceSaved, onSourceDirty }: Props)
         }
       }
       setGateways(items);
-      setReadFailed(false);
-    }).catch(() => { if (active) setReadFailed(true); });
+      setReadState('ready');
+    }).catch((cause: unknown) => {
+      if (!active) return;
+      const status = (cause as { response?: { status?: number } })?.response?.status;
+      setReadState(status === 404 && gatewayErrorCode(cause) === 'gateway_disabled' ? 'disabled' : 'failed');
+    });
     return () => { active = false; };
   }, [listingId, onSourceSaved, readAgain]);
 
@@ -95,10 +99,11 @@ function ListingGatewayFiles({ listingId, onSourceSaved, onSourceDirty }: Props)
     if (saved && gateway) onSourceSaved(gateway, files.filter(file => selected.includes(file.file_id)));
   }, [saved, gateway, files, selected, onSourceSaved]);
 
-  if (!gateways) return <section className="space-y-2 rounded border p-4">
+  if (readState === 'disabled') return null;
+  if (!gateways || readState === 'failed') return <section className="space-y-2 rounded border p-4">
     <h2 className="text-lg font-semibold">Deliver from a gateway</h2>
-    {readFailed ? <><p role="alert">We could not load the saved gateway source. Reload your gateways to continue.</p>
-      <button type="button" className="rounded border px-3 py-2" onClick={() => { setReadFailed(false); setReadAgain(value => value + 1); }}>Reload gateways</button>
+    {readState === 'failed' ? <><p role="alert">We could not load the saved gateway source. Reload your gateways to continue.</p>
+      <button type="button" className="rounded border px-3 py-2" onClick={() => { setReadState('loading'); setReadAgain(value => value + 1); }}>Reload gateways</button>
     </> : <p role="status">Loading your gateways…</p>}
   </section>;
   const selectedFiles = files.filter(file => selected.includes(file.file_id));

@@ -5,6 +5,7 @@ import { getPairingCapabilities } from './sellerGateways';
 import {
   ANONYMOUS_SESSION_URL,
   createAnonymousSession,
+  isGatewayOnboardingQuestion,
   readAnonymousMessageStream,
   sendAnonymousMessage,
 } from './anonymousChat';
@@ -61,10 +62,12 @@ describe('anonymous chat API lifecycle', () => {
     expect(JSON.parse(String(fetchMock.mock.lastCall?.[1]?.body)).context).toEqual({
       page: '/dashboard/gateways', attempt_id: attempt, listing_id: attempt,
     });
+    vi.mocked(getCapabilities).mockClear();
+    vi.mocked(getPairingCapabilities).mockClear();
     await sendAnonymousMessage({ ...request, message: 'Help with my payouts' }, sellerOptions);
-    expect(JSON.parse(String(fetchMock.mock.lastCall?.[1]?.body)).context).toEqual({
-      page: '/dashboard/gateways', attempt_id: attempt,
-    });
+    expect(JSON.parse(String(fetchMock.mock.lastCall?.[1]?.body)).context).toEqual({ page: '/dashboard' });
+    expect(getCapabilities).not.toHaveBeenCalled();
+    expect(getPairingCapabilities).not.toHaveBeenCalled();
     await sendAnonymousMessage(request);
     expect(JSON.parse(String(fetchMock.mock.lastCall?.[1]?.body)).context).toEqual({ page: '/dashboard' });
     await sendAnonymousMessage({ ...request, context: { ...context, page: '/aim-data' } }, { headers: sellerOptions.headers });
@@ -82,6 +85,20 @@ describe('anonymous chat API lifecycle', () => {
     activeUser = { id: 'other-seller', role: 'seller' };
     await expect(sendAnonymousMessage(request, sellerOptions)).rejects.toMatchObject({ name: 'AbortError' });
     expect(fetchMock).toHaveBeenCalledTimes(5);
+  });
+
+  it.each([
+    'How do I update my account?',
+    'Why is my gateway payout blocked?',
+    'Help with gateway billing',
+    'Reset my gateway password',
+    'Request a gateway refund',
+    'Check my gateway support ticket',
+    '¿Cómo cambio la contraseña de mi puerta de enlace?',
+    '我的网关工单更新了吗？',
+    'Where is the checklist for my dataset order?',
+  ])('keeps public questions out of the gateway checklist: %s', (message) => {
+    expect(isGatewayOnboardingQuestion(message)).toBe(false);
   });
 
   it('cancels the reader, releases its lock, and removes the abort listener', async () => {
