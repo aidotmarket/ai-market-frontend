@@ -340,7 +340,7 @@ it.each(['1.1', '1.2'])('renders the cloud-first homepage copy under terms %s', 
   const connect = steps.getByRole('link', { name: 'Connect' });
   expect(connect.getAttribute('href')).toBe('/docs/claude');
   expect(connect.className).toBe('text-[#3F51B5] hover:underline');
-  expect(connect.parentElement?.textContent).toBe('Prefer your own AI? Connect Claude or ChatGPT and list from the chat.');
+  expect(connect.parentElement?.textContent).toBe('Prefer your own AI? Connect Claude and list from the chat.');
   expect(connect.parentElement?.className).toBe('mt-2 text-sm leading-6 text-[#666666]');
 
   expect(screen.queryByRole('heading', { name: 'Two ways to participate' })).toBeNull();
