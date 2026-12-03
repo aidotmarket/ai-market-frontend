@@ -26,7 +26,7 @@ export function MarketplaceListingCard({ listing }: { listing: CardListing }) {
     <Link
       href={`/listings/${listing.slug}`}
       prefetch={false}
-      className="flex h-full min-w-0 flex-col rounded-2xl border border-gray-200 bg-white p-6 transition-all hover:-translate-y-0.5 hover:border-[#C5CAE9] hover:shadow-md"
+      className="flex h-full min-w-0 touch-manipulation flex-col rounded-2xl border border-gray-200 bg-white p-6 transition-all hover:border-[#C5CAE9] hover:shadow-md [@media(hover:hover)]:hover:-translate-y-0.5"
     >
       <div className="flex items-start justify-between gap-3">
         <h3 className="line-clamp-2 flex-1 text-base font-semibold text-gray-900">
