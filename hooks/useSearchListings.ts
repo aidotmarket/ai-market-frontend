@@ -191,8 +191,9 @@ export function useSearchListings({
   const facets = Array.isArray(firstPage) ? null : firstSearchPage?.facets;
   const total = semanticMode ? firstSearchPage?.total || rawItems.length : rawItems.length;
 
-  const queryHints = semanticMode && enabled && query.isSuccess && !query.isFetching
+  const searchMetadata = semanticMode && enabled && query.isSuccess
     && !query.isPlaceholderData && !expired ? firstSearchPage : undefined;
+  const queryHints = query.isFetching ? undefined : searchMetadata;
 
   const refreshingExpired = expired && query.isFetching;
   return {
@@ -203,6 +204,7 @@ export function useSearchListings({
     error: refreshingExpired ? null : expired ? new Error('Refresh to load current marketplace results.') : query.error,
     facets,
     total,
+    matchState: searchMetadata?.match_state,
     suggestedQuery: queryHints?.suggested_query,
     hint: queryHints?.hint,
     semanticMode,

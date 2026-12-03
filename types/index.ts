@@ -531,6 +531,7 @@ export interface SearchResponse {
   query: string;
   facets: FacetInfo;
   fallback?: boolean;
+  match_state?: 'direct_matches' | 'suggestions_only' | 'no_matches';
   suggested_query?: string | null;
   hint?: string | null;
 }

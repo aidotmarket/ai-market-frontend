@@ -102,6 +102,7 @@ export function MarketplaceSearchExperience({
     items: rawItems,
     facets,
     total,
+    matchState,
     suggestedQuery,
     hint,
     semanticMode,
@@ -141,8 +142,13 @@ export function MarketplaceSearchExperience({
   const selectedDataTypeIsMissing = Boolean(dataType) && !dataTypeCounts.some(([value]) => value === dataType);
   const usesSemanticTotal = semanticMode && !dataType;
   const resultCount = usesSemanticTotal ? total : items.length;
-  const showQueryHints = semanticMode && Boolean(q) && !isLoading && !isError;
-  const hasSemanticSuggestions = showQueryHints && items.length > 0;
+  const resultsReady = !isLoading && !isError;
+  const showQueryHints = resultsReady && Boolean(q);
+  const hasQueryResults = showQueryHints && items.length > 0;
+  const suggestionsOnly = hasQueryResults && matchState === 'suggestions_only';
+  const hasLegacySuggestions = hasQueryResults && semanticMode && matchState === undefined;
+  const emptyResults = resultsReady && items.length === 0;
+  const noMatches = emptyResults && !hasNextPage;
 
   const updateParams = useCallback((updates: Record<string, string | number | undefined>) => {
     const next = new URLSearchParams(searchParams.toString());
@@ -348,7 +354,7 @@ export function MarketplaceSearchExperience({
             <div className="flex flex-col gap-4 rounded-3xl border border-slate-200 bg-white p-5 shadow-sm sm:flex-row sm:items-center sm:justify-between">
               <div>
                 <p className="text-sm font-semibold text-slate-900">
-                  {hasSemanticSuggestions
+                  {hasLegacySuggestions
                     ? `Marketplace suggestions for "${q}"`
                     : semanticMode && q
                       ? `Data results for "${q}"`
@@ -358,26 +364,24 @@ export function MarketplaceSearchExperience({
                   {isLoading ? 'Loading results...' : (
                     <>
                       {!usesSemanticTotal && hasNextPage ? 'Showing ' : ''}
-                      {resultCount} {hasSemanticSuggestions ? 'suggestion' : 'result'}{resultCount === 1 ? '' : 's'}
+                      {resultCount} {suggestionsOnly || hasLegacySuggestions ? 'suggestion' : 'result'}{resultCount === 1 ? '' : 's'}
                       {dataType ? ` filtered to ${dataType.toUpperCase()}` : ''}
                     </>
                   )}
                 </p>
                 {showQueryHints && suggestedQuery && (
-                  <p className="mt-2 text-sm text-slate-600">
-                    <button
-                      type="button"
-                      onClick={() => updateParams({ q: suggestedQuery })}
-                      className="text-left font-medium text-[#3F51B5] underline"
-                    >
-                      Did you mean {suggestedQuery}?
-                    </button>
-                  </p>
+                  <button
+                    type="button"
+                    onClick={() => updateParams({ q: suggestedQuery })}
+                    className="mt-3 rounded-full border border-[#3F51B5] px-4 py-2 text-left text-sm font-semibold text-[#3F51B5] hover:bg-indigo-50"
+                  >
+                    {`Did you mean "${suggestedQuery}"?`}
+                  </button>
                 )}
                 {showQueryHints && hint === 'no_results_try_other_words' && (
                   <p className="mt-2 text-sm text-slate-600">Try searching with different words.</p>
                 )}
-                {hasSemanticSuggestions && (
+                {hasLegacySuggestions && (
                   <p className="mt-2 max-w-2xl text-sm leading-6 text-slate-600">
                     Suggestions are ranked by meaning and may be related rather than exact. Refine your search text or filters if they do not fit.
                   </p>
@@ -428,20 +432,16 @@ export function MarketplaceSearchExperience({
               </div>
             )}
 
-            {!isLoading && !isError && items.length === 0 && (
+            {emptyResults && hasNextPage && (
               <div className="mt-6 rounded-3xl border border-dashed border-slate-300 bg-white px-6 py-16 text-center shadow-sm">
-                <p className="text-lg font-semibold text-slate-900">
-                  {hasNextPage ? 'No matching data loaded yet' : 'No data found'}
-                </p>
+                <p className="text-lg font-semibold text-slate-900">No matching data loaded yet</p>
                 <p className="mt-2 text-sm text-slate-500">
-                  {hasNextPage
-                    ? 'Load more results to look for matches, or adjust the search text or filters.'
-                    : 'Try adjusting the search text or filters to widen the result set.'}
+                  Load more results to look for matches, or adjust the search text or filters.
                 </p>
                 {semanticMode && q && (
                   <Link
                     href="/listings"
-                    className="mt-5 inline-flex rounded-full bg-[#3F51B5] px-5 py-2.5 text-sm font-medium text-white transition-colors hover:bg-[#3545a0]"
+                    className="mt-5 inline-flex rounded-full bg-[#3F51B5] px-5 py-2.5 text-sm font-medium text-white hover:bg-[#3545a0]"
                   >
                     Browse all marketplace listings
                   </Link>
@@ -449,14 +449,50 @@ export function MarketplaceSearchExperience({
               </div>
             )}
 
+            {(suggestionsOnly || noMatches) && (
+              <div className="mt-6 rounded-3xl border border-slate-200 bg-slate-50 p-6">
+                <p className="text-lg font-semibold text-slate-900">
+                  {q ? `No datasets matched "${q}"` : 'No data found'}
+                </p>
+                {noMatches && (
+                  <p className="mt-2 text-sm text-slate-600">Try adjusting the search text or filters.</p>
+                )}
+                <div className="mt-4 flex flex-wrap gap-3">
+                  <Link
+                    href="/requests/new"
+                    className="rounded-full bg-[#3F51B5] px-5 py-2.5 text-sm font-medium text-white hover:bg-[#3545a0]"
+                  >
+                    Post a data request
+                  </Link>
+                  <Link
+                    href="/requests"
+                    className="rounded-full border border-[#3F51B5] bg-white px-5 py-2.5 text-sm font-medium text-[#3F51B5] hover:bg-indigo-50"
+                  >
+                    Browse data requests
+                  </Link>
+                  {noMatches && (
+                    <Link
+                      href="/listings"
+                      className="rounded-full border border-[#3F51B5] bg-white px-5 py-2.5 text-sm font-medium text-[#3F51B5] hover:bg-indigo-50"
+                    >
+                      Browse all marketplace listings
+                    </Link>
+                  )}
+                </div>
+              </div>
+            )}
+
             {items.length > 0 && (
-              <>
-                <div className="mt-6 grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
+              <div className="mt-6">
+                {suggestionsOnly && (
+                  <h2 className="mb-4 text-lg font-semibold text-slate-900">Related datasets you might consider</h2>
+                )}
+                <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
                   {items.map((item) => (
                     <MarketplaceListingCard key={item.id} listing={item} />
                   ))}
                 </div>
-              </>
+              </div>
             )}
 
             {!isLoading && !isError && (hasNextPage || items.length > 0) && (
@@ -476,7 +512,7 @@ export function MarketplaceSearchExperience({
               </div>
             )}
 
-            {hasSemanticSuggestions && (
+            {hasQueryResults && semanticMode && !suggestionsOnly && (
               <p className="mt-4 text-center text-sm text-slate-600">
                 Not what you need?{' '}
                 <Link href="/requests/new" className="font-medium text-[#3F51B5] underline">

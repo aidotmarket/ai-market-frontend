@@ -9,10 +9,11 @@ import { useSearchListings } from './useSearchListings';
 const api = vi.hoisted(() => ({ listListings: vi.fn(), searchListings: vi.fn() }));
 vi.mock('@/api/listings', () => api);
 
-const correction = { suggested_query: 'climate data', hint: 'first-page hint' };
+const correction = { suggested_query: 'climate data', hint: 'first-page hint', match_state: 'suggestions_only' };
 const emptyPage = { results: [], total: 0 };
 const fullPage = { results: Array.from({ length: 12 }, (_, id) => ({ id })), total: 13 };
 const noHints = { suggestedQuery: undefined, hint: undefined };
+const noMetadata = { ...noHints, matchState: undefined };
 
 function setup() {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, placeholderData: keepPreviousData } } });
@@ -32,9 +33,11 @@ afterEach(() => {
 it.each([true, false])('uses only page one with first-page metadata present: %s', async (hasCorrection) => {
   api.searchListings
     .mockResolvedValueOnce({ ...fullPage, ...(hasCorrection ? correction : {}) })
-    .mockResolvedValueOnce({ ...emptyPage, suggested_query: 'later query', hint: 'later-page hint' });
+    .mockResolvedValueOnce({ ...emptyPage, suggested_query: 'later query', hint: 'later-page hint', match_state: 'no_matches' });
   const search = setup();
-  const expected = hasCorrection ? { suggestedQuery: 'climate data', hint: correction.hint } : noHints;
+  const expected = hasCorrection
+    ? { suggestedQuery: 'climate data', hint: correction.hint, matchState: correction.match_state }
+    : noMetadata;
 
   await waitFor(() => expect(search.result.current.hasNextPage).toBe(true));
   expect(search.result.current).toMatchObject(expected);
@@ -56,11 +59,11 @@ it('withholds metadata during a refresh and after it fails even with cached resu
 
   act(() => { void search.result.current.refetch(); });
   await waitFor(() => expect(search.result.current.isFetching).toBe(true));
-  expect(search.result.current).toMatchObject(noHints);
+  expect(search.result.current).toMatchObject({ ...noHints, matchState: correction.match_state });
 
   failRefresh(new Error('Search unavailable'));
   await waitFor(() => expect(search.result.current.isError).toBe(true));
-  expect(search.result.current).toMatchObject(noHints);
+  expect(search.result.current).toMatchObject(noMetadata);
 });
 
 it('withholds previous-query metadata during and after navigation to a different query', async () => {
@@ -73,11 +76,11 @@ it('withholds previous-query metadata during and after navigation to a different
 
   search.rerender({ q: 'traffic data' });
   expect(search.result.current.isPlaceholderData).toBe(true);
-  expect(search.result.current).toMatchObject(noHints);
+  expect(search.result.current).toMatchObject(noMetadata);
 
   finishSearch(emptyPage);
   await waitFor(() => expect(search.result.current.isFetching).toBe(false));
-  expect(search.result.current).toMatchObject(noHints);
+  expect(search.result.current).toMatchObject(noMetadata);
 });
 
 it('withholds search metadata when switching to browse without a query', async () => {
@@ -87,8 +90,8 @@ it('withholds search metadata when switching to browse without a query', async (
   await waitFor(() => expect(search.result.current.suggestedQuery).toBe('climate data'));
 
   search.rerender({ q: '' });
-  expect(search.result.current).toMatchObject(noHints);
+  expect(search.result.current).toMatchObject(noMetadata);
   await waitFor(() => expect(search.result.current.isFetching).toBe(false));
-  expect(search.result.current).toMatchObject({ semanticMode: false, ...noHints });
+  expect(search.result.current).toMatchObject({ semanticMode: false, ...noMetadata });
   expect(api.listListings).toHaveBeenCalledTimes(1);
 });
