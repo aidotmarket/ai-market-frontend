@@ -17,6 +17,18 @@ describe('MarketplaceListingCard', () => {
     data_format: 'csv', source_row_count: 10, tags: [],
   };
 
+  it('links to the dataset with touch handling and a hover-only lift', async () => {
+    const listing: ListingListItem = await Response.json({ ...browseItem, category: 'consumer-retail' }).json();
+    const html = renderToStaticMarkup(<MarketplaceListingCard listing={listing} />);
+
+    const link = html.match(/^<a\b[^>]*>/)?.[0];
+    expect(link).toContain(`href="/listings/${listing.slug}"`);
+    const linkClasses = link?.match(/\bclass="([^"]*)"/)?.[1].split(' ');
+    expect(linkClasses).toContain('touch-manipulation');
+    expect(linkClasses).toContain('[@media(hover:hover)]:hover:-translate-y-0.5');
+    expect(linkClasses).not.toContain('hover:-translate-y-0.5');
+  });
+
   describe.each([
     { endpoint: 'public browse', item: browseItem },
     { endpoint: 'public browse with extra Markdown', item: { ...browseItem, description: markdownDescription } },
@@ -80,6 +92,7 @@ describe('public sample browse and search cards', () => {
     expect(html).toContain('Not for sale');
     expect(html).toContain('href="/listings/generated-example"');
     expect(html).toContain('data-prefetch="false"');
+    expect(html).toMatch(/^<a\b[^>]*class="[^"]*\btouch-manipulation\b/);
     expect(html).not.toMatch(/RETAINED_UNSUPPORTED|2500|8400|Privacy:|\bFree\b|Offer|Download|Buy/);
   });
   it.each([null, false, {}, {version: 2, mode: 'display_only'}])('closes malformed marker %j instead of rendering an ordinary price', generated_sample => {
