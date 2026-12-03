@@ -52,12 +52,15 @@ export default function AllAIChatInput({
 
   useEffect(() => adjustHeight(), [value, adjustHeight]);
 
-  const handleSend = useCallback(() => {
-    const trimmed = value.trim();
+  const handleSend = useCallback((text: string) => {
+    const trimmed = text.trim();
     if (!trimmed || disabled) return;
     onSend(trimmed);
+    if (window.matchMedia?.('(pointer: coarse)').matches) {
+      textareaRef.current?.blur();
+    }
     setValue('');
-  }, [value, disabled, onSend]);
+  }, [disabled, onSend]);
 
   const handleKeyDown = useCallback(
     (e: KeyboardEvent) => {
@@ -65,10 +68,10 @@ export default function AllAIChatInput({
         // Let the browser confirm composition, including legacy IME key events.
         if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
         e.preventDefault();
-        handleSend();
+        handleSend(value);
       }
     },
-    [handleSend]
+    [handleSend, value]
   );
 
   const showSuggestions = locale === 'en' && messages.length === 0 && !value;
@@ -81,7 +84,7 @@ export default function AllAIChatInput({
           {suggestions.map((s) => (
             <button
               key={s}
-              onClick={() => onSend(s)}
+              onClick={() => handleSend(s)}
               disabled={disabled}
               className="text-xs px-3 py-1.5 rounded-full border border-white/[0.1] text-white/50 hover:text-white/80 hover:border-white/20 transition-colors"
             >
@@ -104,7 +107,7 @@ export default function AllAIChatInput({
           className="flex-1 resize-none rounded-sm bg-transparent text-sm text-white/90 placeholder:text-white/30 outline-none leading-snug focus-visible:ring-2 focus-visible:ring-blue-300"
         />
         <button
-          onClick={handleSend}
+          onClick={() => handleSend(value)}
           disabled={disabled || !value.trim()}
           aria-label={resources.sendMessage}
           className="flex-shrink-0 p-1.5 rounded-lg text-white/40 hover:text-white/80 disabled:opacity-30 transition-colors"
