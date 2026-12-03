@@ -92,6 +92,21 @@ describe('AllAIChatInput composition and send controls', () => {
     expect(box.value).toBe('');
   });
 
+  it.each([
+    { pointer: 'coarse', keepsFocus: false },
+    { pointer: 'fine', keepsFocus: true },
+  ])('handles focus after sending with a $pointer pointer', ({ pointer, keepsFocus }) => {
+    vi.stubGlobal('matchMedia', (query: string) => ({ matches: query === `(pointer: ${pointer})` }));
+    const { box } = prepare();
+    box.focus();
+    expect(document.activeElement).toBe(box);
+
+    enter(box);
+
+    expect(send).toHaveBeenCalledExactlyOnceWith('candidate text');
+    expect(document.activeElement).toBe(keepsFocus ? box : document.body);
+  });
+
   it('leaves Shift Enter to the browser without sending or clearing', () => {
     const { box } = prepare();
     expect(enter(box, { shiftKey: true }).defaultPrevented).toBe(false);
