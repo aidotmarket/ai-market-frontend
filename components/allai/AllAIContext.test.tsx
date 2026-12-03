@@ -295,19 +295,23 @@ describe('signed-in message contract', () => {
     {
       locale: 'en',
       checklist: 'Is the account step on my gateway checklist complete?',
-      billing: 'Where do I see my gateway billing history?',
+      billing: ['Where do I see my gateway billing history?'],
       password: 'How do I reset my gateway password?',
     },
     {
       locale: 'es',
       checklist: '¿Está completo el paso de la cuenta en la lista de verificación de mi puerta de enlace?',
-      billing: '¿Dónde veo las facturas de mi puerta de enlace?',
+      billing: [
+        '¿Dónde veo las facturas de mi puerta de enlace?',
+        '¿Dónde veo la facturación de la cuenta de mi puerta de enlace?',
+        '¿Dónde veo la facturacion de la cuenta de mi puerta de enlace?',
+      ],
       password: '¿Cómo restablezco la contraseña de mi puerta de enlace?',
     },
     {
       locale: 'zh-Hans',
       checklist: '我的网关清单中的账户步骤完成了吗？',
-      billing: '在哪里查看我的网关账单？',
+      billing: ['在哪里查看我的网关账单？'],
       password: '如何重置我的网关密码？',
     },
   ] as const)('routes gateway account checklist, billing, and password questions in $locale', async ({
@@ -329,13 +333,17 @@ describe('signed-in message contract', () => {
     });
 
     await send(checklist);
-    await send(billing);
+    for (const question of billing) {
+      await send(question);
+    }
     await send(password);
 
     expect(messageCalls().map(messagePayload)).toEqual([
       expect.objectContaining({ locale, message: checklist, session_id: 'private',
         context: { page: '/dashboard/gateways', gateway_id: gateway } }),
-      expect.objectContaining({ locale, message: billing, session_id: 'stale-session', context: { page: '/dashboard' } }),
+      ...billing.map(message => expect.objectContaining({
+        locale, message, session_id: 'stale-session', context: { page: '/dashboard' },
+      })),
       expect.objectContaining({ locale, message: password, session_id: 'stale-session', context: { page: '/dashboard' } }),
     ]);
   });
