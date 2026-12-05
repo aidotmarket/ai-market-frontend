@@ -121,10 +121,8 @@ it.each(['buyer', 'seller'] as const)('accepts 1.2 in %s context with approved b
   expect(legal.acceptTerms).toHaveBeenCalledTimes(1);
 });
 
-const canonicalTerms13Path = process.env.TERMS_1_3_CANONICAL_PATH;
-
-it.skipIf(!canonicalTerms13Path).each(['buyer', 'seller'] as const)('renders the canonical 1.3 Box 2 and submits 1.3 in %s context', async (context) => {
-  const source = readFileSync(canonicalTerms13Path!, 'utf8');
+it.each(['buyer', 'seller'] as const)('renders the canonical 1.3 Box 2 and submits 1.3 in %s context', async (context) => {
+  const source = readFileSync('app/legal/terms/terms_v1_3.test.md', 'utf8');
   const box2 = source.match(/^- (☐ Box 2 .+)$/m)![1];
   const termsHash = '71ab68c637403062ad636bd3fec57d60aac52387cdce3c77b81fac53e2c6f097';
   legal.getCurrentTerms.mockResolvedValue({

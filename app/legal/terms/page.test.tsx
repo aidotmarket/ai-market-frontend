@@ -90,8 +90,6 @@ it('shows the retry state when the current document endpoint fails', async () =>
 // ai-market-backend main ffd304083ce921155f3f8efe80ac2ae00cb903cc:app/legal/terms_v1_2.md
 const terms12Source = readFileSync('app/legal/terms/terms_v1_2.test.md', 'utf8');
 const backendDocument12 = terms12Source.replace('{{TERMS_1_2_EFFECTIVE_AT}}', effectiveAt);
-// Point this at app/legal/terms_v1_3.md in the private C1 backend checkout.
-const canonicalTerms13Path = process.env.TERMS_1_3_CANONICAL_PATH;
 
 async function expectCanonicalArticle(version: string, markdown: string, documentHash = hash(markdown)) {
   const config = { terms_version: version, terms_hash_sha256: documentHash, effective_at: effectiveAt, text_url: '/api/v1/legal/terms/document' };
@@ -144,9 +142,9 @@ it('matches the complete 1.2 article to the canonical backend document', async (
   expect(article.textContent).toContain('☐ Box 2 — Staying on the platform. I understand that if I am introduced to a counterparty through ai.market');
 });
 
-it.skipIf(!canonicalTerms13Path)('matches the complete 1.3 article to the private C1 canonical backend document', async () => {
-  const source = readFileSync(canonicalTerms13Path!, 'utf8');
-  // ai-market-backend build/terms-v1-3-c1 at 41352e89f183137a0d8ac3e8beef33a1917aabed.
+it('matches the complete 1.3 article to the canonical backend document', async () => {
+  // ai-market-backend #1340 at 1d11aaf4c8367dc2386dccbc22c86156ed5555f0:app/legal/terms_v1_3.md
+  const source = readFileSync('app/legal/terms/terms_v1_3.test.md', 'utf8');
   expect(hash(source)).toBe('b508d1cf58946ccdc55e26e2c9d8d6175fe3f54f6663d65892ee77be23c41922');
   const markdown = source.replace('{{TERMS_1_3_EFFECTIVE_AT}}', effectiveAt).replaceAll('[effective date]', effectiveAt);
   const article = await expectCanonicalArticle('1.3', markdown, '71ab68c637403062ad636bd3fec57d60aac52387cdce3c77b81fac53e2c6f097');
