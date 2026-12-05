@@ -96,9 +96,11 @@ const box2Fixture = '☐ Box 2 — Example v1.3 acknowledgement.';
 // Set this to the backend's app/legal/terms_v1_3.md to verify the approved copy privately.
 const canonicalTerms13Path = process.env.TERMS_1_3_CANONICAL_PATH;
 const backendDocument13 = canonicalTerms13Path
-  ? readFileSync(canonicalTerms13Path, 'utf8').replaceAll('{{TERMS_1_3_EFFECTIVE_AT}}', effectiveAt)
+  ? readFileSync(canonicalTerms13Path, 'utf8')
+    .replace('{{TERMS_1_3_EFFECTIVE_AT}}', effectiveAt)
+    .replaceAll('[effective date]', effectiveAt)
   : backendDocument12.replace(' · Version 1.2\n', ' · Version 1.3\n')
-    .replace(/^6\.1 .+$/m, `### ${section61Fixture}`)
+    .replace(/^6\.1 .+$/m, section61Fixture)
     .replace(/^- ☐ Box 2 .+$/m, `- ${box2Fixture}`);
 
 it.each([
