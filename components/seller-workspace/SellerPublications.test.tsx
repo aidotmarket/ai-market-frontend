@@ -8,7 +8,7 @@ import {documentsFixture} from '@/tests/listingDocumentsFixture';
 vi.mock('@/api/listingDocuments',()=>({readListingDocuments:vi.fn()}));
 import {preview} from '@/tests/summaryFixture';
 vi.mock('@/lib/api',()=>({fetchSummaryPreview:vi.fn()}));
-const api=vi.hoisted(()=>({readPublicationPage:vi.fn()}));vi.mock('@/api/sellerListingPublication',()=>api);
+const api=vi.hoisted(()=>({readPublicationPage:vi.fn(),stageSampleAmendment:vi.fn()}));vi.mock('@/api/sellerListingPublication',()=>api);
 afterEach(()=>{cleanup();vi.unstubAllEnvs();});beforeEach(()=>vi.resetAllMocks());
 it.each(['UTC','Europe/Madrid','America/Los_Angeles'])('shows UTC publication dates near midnight in %s',async(timeZone)=>{
   vi.stubEnv('TZ',timeZone);
@@ -73,4 +73,21 @@ it('fetches documents on first open and preserves unsaved edits across collapse 
   expect(screen.getByRole('textbox',{name:'Data sheet title'})).toBe(pdfTitle);
   expect(pdfTitle.value).toBe('Unsaved PDF title');
   expect(readListingDocuments).toHaveBeenCalledTimes(1);
+});
+
+
+it('opens an explicit amendment for a paused listing only when the backend capability is on', async () => {
+  const paused = {id:'one',listing_id:'listing',listing_version_id:'version',title:'Retail',
+    slug:'retail',status:'unlisted',is_listed:false,published_at:'2026-09-08T00:00:00Z'};
+  api.readPublicationPage.mockResolvedValue({page:0,has_more:false,items:[paused]});
+  api.stageSampleAmendment.mockResolvedValue({draft_id:'sample-draft'});
+  const onAmendment = vi.fn();
+  const view = render(<SellerPublications active enabled onAmendment={onAmendment} />);
+  await screen.findByText('Retail');
+  expect(screen.queryByRole('button', {name:'Change free sample'})).toBeNull();
+  view.rerender(<SellerPublications active enabled sampleAmendmentsAvailable onAmendment={onAmendment} />);
+  fireEvent.click(screen.getByRole('button', {name:'Change free sample'}));
+  await screen.findByRole('button', {name:'Change free sample'});
+  expect(api.stageSampleAmendment).toHaveBeenCalledWith(paused, expect.any(String), expect.any(AbortSignal));
+  expect(onAmendment).toHaveBeenCalledWith('sample-draft');
 });

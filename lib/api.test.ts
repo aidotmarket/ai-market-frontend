@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { fetchBuyerSummary, fetchDataRequest, fetchDataRequests, fetchPublicListing, fetchPublicListingDocuments, fetchPublicListings, fetchFeaturedFeed, fetchListingVersions, fetchShareMetadata } from './api';
+import { fetchBuyerSummary, fetchDataRequest, fetchDataRequests, fetchPublicListing, fetchPublicListingDocuments, fetchPublicListings, fetchFeaturedFeed, fetchListingVersions, fetchListingAccessWindowDays, fetchShareMetadata } from './api';
 import {documentFixture} from '@/tests/listingDocumentsFixture';
 
 describe('public listing document freshness', () => {
@@ -112,17 +112,19 @@ describe('share metadata identity freshness', () => {
 
 describe('narrow homepage mutable projection reads', () => {
   afterEach(() => vi.unstubAllGlobals());
-  it('fetches identity-bearing inputs current while retaining unrelated version caching', async () => {
+  it('fetches mutable projections without caching', async () => {
     const fetchMock = vi.fn().mockResolvedValue({ok: true, json: async () => ({items: []})});
     vi.stubGlobal('fetch', fetchMock);
     await fetchPublicListings({page: 2, per_page: 4, category: 'Business', sort: 'newest'});
     await fetchFeaturedFeed({locale: 'en', currency: 'USD', limit: 4});
     await fetchListingVersions('ordinary');
     await fetchShareMetadata('ordinary');
+    await fetchListingAccessWindowDays('ordinary');
     expect(fetchMock).toHaveBeenNthCalledWith(1, expect.stringContaining('/public/listings?page=2&per_page=4&category=Business&sort=newest'), {cache: 'no-store'});
     expect(fetchMock).toHaveBeenNthCalledWith(2, expect.stringContaining('/public/featured-listings?locale=en&currency=USD&limit=4'), {cache: 'no-store'});
-    expect(fetchMock).toHaveBeenNthCalledWith(3, expect.stringContaining('/listings/ordinary/versions'), {next: {revalidate: 10}});
+    expect(fetchMock).toHaveBeenNthCalledWith(3, expect.stringContaining('/listings/ordinary/versions'), {cache: 'no-store'});
     expect(fetchMock).toHaveBeenNthCalledWith(4, expect.stringContaining('/public/share/ordinary'), {cache: 'no-store'});
+    expect(fetchMock).toHaveBeenNthCalledWith(5, expect.stringContaining('/api/v1/listings/ordinary'), {cache: 'no-store'});
   });
 });
 

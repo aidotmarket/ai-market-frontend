@@ -1,6 +1,6 @@
 import { createHash, webcrypto } from 'node:crypto';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { readListingReview, readReviewSourcePage, approveListingReview, LISTING_CONFIRMATION_V4, type ListingReview } from './sellerListingReview';
+import { readListingReview, readReviewSourcePage, approveListingReview, reviewSampleAmendment, LISTING_CONFIRMATION_V4, SAMPLE_AMENDMENT_CONFIRMATION, type ListingReview } from './sellerListingReview';
 import {nativeClient,nativeSession} from './connector-seller-settings';
 import {useAuthStore} from '@/store/auth';
 import {id, instrument} from '@/tests/fixtures/seller-authority';
@@ -8,6 +8,7 @@ import savedWire from '@/tests/fixtures/s1922-saved-review-wire.json';
 import publicWire from '@/tests/fixtures/s1922-backend-wire.json';
 import {preparationRequest, prepareListing} from './sellerListingPreparation';
 import {readSigningInstruments, signInstruments} from './seller-batch-signing';
+import type {SampleAmendmentDraft} from './sellerListingDraft';
 import {createStandardSelection} from './listingLicenses';
 const client = vi.hoisted(() => ({get:vi.fn(),post:vi.fn()}));
 vi.mock('./client', async original => ({ ...await original<typeof import('./client')>(), api: client }));
@@ -245,4 +246,58 @@ it.each(savedWire.fixtures.filter(fixture=>!!fixture.review.license_selection))(
   client.get.mockResolvedValue({data:invalid});
   await expect(readListingReview(new AbortController().signal,value.draft_id)).rejects.toThrow('Saved review could not be verified');
  }
+});
+
+it.each([true, false])('uses the C3 native v6 review and approval shape for member files: %s', async memberFiles => {
+  useAuthStore.setState({token:'session'});
+  const selected = memberFiles ? [2] : [];
+  const decision = memberFiles ? 'member_files' as const : 'none' as const;
+  const selection = {...createStandardSelection(), seller_acceptance: {
+    signer_name: 'Sam Seller', signer_title: 'Director', authority_confirmed: true,
+  }};
+  const draft: SampleAmendmentDraft = {
+    purpose: 'sample_amendment', draft_id: id(1), listing_id: id(2), base_listing_version_id: id(3),
+    version: 5, updated_at: '2026-12-05T00:00:00Z',
+    content: {title:'Regional retail', brief:'', description:'', category:'', tags:'', price:'25', license:'',
+      sample_decision: decision, sample_object_indices: selected},
+  };
+  const ai_preview = memberFiles ? {enabled: true, consent_revision: 4, grant_ids: [id(6)], profile: 'claude' as const} :
+    {enabled: false, consent_revision: 4, grant_ids: [], profile: null};
+  const member = {index: 2, asset_id: id(7), sha256: 'b'.repeat(64)};
+  const binding = {purpose: 'sample_amendment', state_action_id: id(5), before: [], after: memberFiles ? [member] : [],
+    decision, ai_preview};
+  const exact = {
+    ...review, purpose: draft.purpose, draft_id: draft.draft_id, listing_id: draft.listing_id,
+    base_listing_version_id: draft.base_listing_version_id, draft_version: draft.version, source_version: 2,
+    review_hash: 'c'.repeat(64), approval_available: true, missing_fields: [],
+    confirmation_version: SAMPLE_AMENDMENT_CONFIRMATION, license_selection: selection,
+    confirmation_statements: {ownership_confirmed:'Ownership', privacy_confirmed:'Privacy', price_confirmed:'Price',
+      license_confirmed:'Licence', public_disclosure_confirmed:'Disclosure',
+      ...(memberFiles ? {sample_files_confirmed:'File copies', sample_size_only_confirmed:'Size-only attestation'} : {})},
+    sample_amendment: binding, sample_decision: decision, sample_object_indices: selected,
+    sample_status: memberFiles ? 'member_files' : 'not_selected',
+    sample_files: memberFiles ? [{index: 2, sha256: member.sha256, key_basename: 'retail.csv',
+      size: 23, state: 'available', binding: 'size_only'}] : [],
+    sample_changes: {retained: [], added_or_replaced: selected, removed: []},
+  };
+  const receipt = {id:id(8), review_hash:exact.review_hash, render_hash:exact.render_hash, draft_version:draft.version,
+    source_version:2, sample_decision:decision, license_selection:selection, sample_amendment:binding};
+  const post = vi.spyOn(nativeClient, 'post');
+  try {
+    post.mockResolvedValueOnce({data:exact}).mockResolvedValueOnce({data:receipt});
+    const signal = new AbortController().signal;
+    const verified = await reviewSampleAmendment(draft, ai_preview, signal);
+    const csrf = nativeSession().csrf;
+    expect(post).toHaveBeenNthCalledWith(1, '/seller-workspace/listing-review', {
+      draft_id:draft.draft_id, ai_preview, csrf,
+    }, expect.any(Object));
+    await expect(approveListingReview(verified, id(9), signal)).resolves.toMatchObject({id:receipt.id, draft_id:draft.draft_id});
+    expect(post).toHaveBeenNthCalledWith(2, '/seller-workspace/listing-approval', {
+      request_id:id(9), draft_id:draft.draft_id, review_hash:receipt.review_hash, render_hash:receipt.render_hash,
+      confirmation_version:SAMPLE_AMENDMENT_CONFIRMATION, sample_decision:decision, sample_object_indices:selected, ai_preview,
+      ownership_confirmed:true, privacy_confirmed:true, public_disclosure_confirmed:true, price_confirmed:true,
+      license_confirmed:true, license_selection:selection, csrf,
+      ...(memberFiles ? {sample_files_confirmed:true, sample_size_only_confirmed:true} : {}),
+    }, expect.any(Object));
+  } finally { post.mockRestore(); }
 });

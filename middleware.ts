@@ -176,7 +176,9 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
     // next start applies this override in-process. A network hop to the renderer
     // would subject the full listing snapshot to HTTP header size limits.
     if (listingData !== undefined) headers.set(LISTING_DATA_HEADER, listingData);
-    return NextResponse.next({request: {headers}});
+    const response = NextResponse.next({request: {headers}});
+    response.headers.set('Cache-Control', 'no-store');
+    return response;
   }
   return NextResponse.next();
 }

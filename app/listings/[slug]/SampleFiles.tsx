@@ -1,21 +1,17 @@
 import { formatBytes } from '@/lib/formatBytes';
 import type { ListingDetail } from '@/types';
 
-type SampleFile<Binding extends string> = {
+export type PublicSampleFile = {
   index: number;
   key_basename: string;
   size: number;
-  binding: Binding;
+  binding: 'manifest' | 'etag_md5' | 'size_only';
   state: 'available' | 'unavailable';
   url: string;
 };
 
-// Gate 2 §4.2a/§4.5: page-local extensions of the public API carriers.
 export type ListingWithSamples = ListingDetail & {
-  sample_files?: SampleFile<'manifest'>[] | null;
-  approved_presentation?: NonNullable<ListingDetail['approved_presentation']> & {
-    sample_files?: SampleFile<'etag_md5' | 'size_only'>[] | null;
-  };
+  sample_files?: PublicSampleFile[] | null;
 };
 
 const bindingLabels = {
@@ -25,7 +21,7 @@ const bindingLabels = {
 };
 
 export default function SampleFiles({ files }: {
-  files: SampleFile<keyof typeof bindingLabels>[] | null | undefined;
+  files: PublicSampleFile[] | null | undefined;
 }) {
   if (!files?.length) return null;
 

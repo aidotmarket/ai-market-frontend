@@ -162,7 +162,7 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
     ? {...listing.at_a_glance, sample_availability: undefined}
     : listing.at_a_glance;
   const [documents, versions] = await Promise.all([documentsPromise, fetchListingVersions(listing.id)]);
-  const sampleFiles = listing.sample_files ?? approved?.sample_files;
+  const sampleFiles = listing.sample_files;
   const {technical, pdf} = selectListingDocumentation(documents);
   const keyFields = atAGlanceSummary?.key_fields;
   const hasSummarySchema = keyFields?.provenance !== 'absent' && Array.isArray(keyFields?.value) && keyFields.value.length > 0;

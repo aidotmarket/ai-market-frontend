@@ -8,11 +8,13 @@ import { WorkspaceData } from '@/components/seller-workspace/WorkspaceData';
 import SavedWorkspaceData from '@/components/seller-workspace/SavedWorkspaceData';
 import SellerReview from '@/components/seller-workspace/SellerReview';
 import SellerListingRemoval from '@/components/seller-workspace/SellerListingRemoval';
+import {authSessionIdentity, useAuthStore} from '@/store/auth';
 import SellerPublications from '@/components/seller-workspace/SellerPublications';
 import ConnectionScopeChoice from '@/components/seller-workspace/ConnectionScopeChoice';
 import R2ConnectionForm from '@/components/seller-workspace/R2ConnectionForm';
 import { StorageProviders } from '@/components/seller-workspace/StorageProviders';
 import SellerListingEditor from '@/components/seller-workspace/SellerListingEditor';
+import SampleAmendmentEditor from '@/components/seller-workspace/SampleAmendmentEditor';
 import SavedListingEditor from '@/components/seller-workspace/SavedListingEditor';
 import VectoraizImport from '@/components/seller-workspace/VectoraizImport';
 import {SellerListingDraftProvider} from '@/components/seller-workspace/SellerListingDraftStore';
@@ -173,10 +175,53 @@ function CopyValue({
 }
 
 export default function SellerWorkspacePage() {
+  const sessionIdentity = useAuthStore(authSessionIdentity);
   const listingAssistant = useMemo(() => createListingAssistant(), []);
   const [pageState, setPageState] = useState<PageState>('loading');
   const [capabilities, setCapabilities] = useState<SellerWorkspaceCapabilities | null>(null);
   const [view, setView] = useState<WorkspaceView>('storage');
+  const [sampleDraftId, setSampleDraftId] = useState<string>();
+  const [returnListingId, setReturnListingId] = useState<string>();
+  const [sampleNotice, setSampleNotice] = useState('');
+  useEffect(() => {
+    const readLocation = () => {
+      const id = new URLSearchParams(window.location.search).get('draft_id');
+      setSampleDraftId(id && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id) ? id : undefined);
+      if (id) setView('manage');
+    };
+    readLocation();
+    window.addEventListener('popstate', readLocation);
+    return () => window.removeEventListener('popstate', readLocation);
+  }, []);
+
+  const setAmendmentLocation = (draftId?: string) => {
+    const url = new URL(window.location.href);
+    if (draftId) url.searchParams.set('draft_id', draftId);
+    else url.searchParams.delete('draft_id');
+    if (draftId) window.history.pushState(null, '', url);
+    else window.history.replaceState(null, '', url);
+    setSampleDraftId(draftId);
+  };
+
+  const returnFromAmendment = (listingId?: string, published = false) => {
+    setAmendmentLocation();
+    setView('manage');
+    setReturnListingId(listingId);
+    setPublicationsRefresh(value => value + 1);
+    setOwnerListingsRefresh(value => value + 1);
+    setSampleNotice(published ? 'Free sample updated.' : '');
+  };
+
+  const refreshSampleCapabilities = useCallback(async () => {
+    try {
+      const current = await getSellerWorkspaceCapabilities();
+      if (mountedRef.current) setCapabilities(current);
+    } catch { /* The existing capability report remains authoritative until the next successful read. */ }
+  }, []);
+  const hideSampleAmendments = () => {
+    setCapabilities(current => current ? {...current, sample_amendments: null} : current);
+    void refreshSampleCapabilities();
+  };
   const [r2Form, setR2Form] = useState<{ visit: number; connection: SellerWorkspaceConnection | null }>();
   const r2Visit = useRef(0);
   const setR2Target = (connection: SellerWorkspaceConnection | null | undefined) => {
@@ -306,6 +351,13 @@ export default function SellerWorkspacePage() {
       mutationKeysRef.current.clear();
     };
   }, [clearSensitive, gateForActiveSeller, retryKey]);
+
+  useEffect(() => {
+    if (pageState !== 'ready') return;
+    const onFocus = () => void refreshSampleCapabilities();
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
+  }, [pageState, refreshSampleCapabilities]);
 
   const trustPolicyJSON = useMemo(
     () =>
@@ -618,11 +670,19 @@ export default function SellerWorkspacePage() {
     );
   }
 
+  const sampleFilesAvailable = capabilities?.master.enabled === true &&
+    capabilities.samples?.enabled === true && capabilities.samples.status === 'available';
+  const sampleAmendmentsAvailable = sampleFilesAvailable &&
+    capabilities?.sample_amendments?.enabled === true && capabilities.sample_amendments.status === 'available';
+  const showAmendment = workspaceReady && sampleAmendmentsAvailable && !!sampleDraftId;
   const showSavedData = capabilities?.master.enabled && capabilities.sources?.enabled && capabilities.sources.status === 'available';
   const showSavedListing = capabilities?.master.enabled && capabilities.drafts?.enabled && capabilities.drafts.status === 'available';
 
   return (
     <div className="space-y-6">
+    {showAmendment && sampleDraftId && <SampleAmendmentEditor key={`${sessionIdentity}:${sampleDraftId}`} draftId={sampleDraftId}
+      connections={connections} onReturn={returnFromAmendment} onDisabled={hideSampleAmendments} />}
+    <div hidden={showAmendment} className="space-y-6">
     {workspaceFallback ?? (
     <SellerListingDraftProvider
       enabled={capabilities?.master.enabled===true&&capabilities?.drafts?.enabled===true&&capabilities.drafts.status==='available'}
@@ -635,8 +695,13 @@ export default function SellerWorkspacePage() {
       <WorkspacePanel active={view === 'license'} showReloadOnError crashPanel="SavedLicenseStep"><SavedLicenseStep /></WorkspacePanel>
       <WorkspacePanel active={view === 'publish'}><GuidedPublishStep active={view === 'publish'} /></WorkspacePanel>
       <WorkspacePanel active={view === 'listing'} showReloadOnError crashPanel={showSavedListing ? 'SavedListingEditor' : 'SellerListingEditor'}>{showSavedListing ? <SavedListingEditor active={view === 'listing'} assistant={capabilities.listing_assistant?.enabled && capabilities.listing_assistant.status === 'available' ? listingAssistant : undefined} /> : <SellerListingEditor active={view === 'listing'} assistant={capabilities?.master.enabled && capabilities.listing_assistant?.enabled && capabilities.listing_assistant.status === 'available' ? listingAssistant : undefined} />}</WorkspacePanel>
-      <WorkspacePanel active={view === 'manage'}><SellerPublications active={view === 'manage'} refresh={publicationsRefresh}
-        onRefreshOwnerListings={() => setOwnerListingsRefresh(value => value + 1)}
+      <WorkspacePanel active={view === 'manage'}>
+        {sampleNotice && <p role="status" className="mb-3 text-sm text-green-900">{sampleNotice}</p>}
+        <SellerPublications active={view === 'manage' && !showAmendment} refresh={publicationsRefresh}
+        sampleFilesAvailable={sampleFilesAvailable} sampleAmendmentsAvailable={sampleAmendmentsAvailable}
+        onAmendment={id => {setSampleNotice('');setAmendmentLocation(id);}} onSamplesDisabled={hideSampleAmendments}
+        returnListingId={returnListingId} returnAfterPublication={!!sampleNotice}
+        onRefreshOwnerListings={() => {setOwnerListingsRefresh(value => value + 1);void refreshSampleCapabilities();}}
         enabled={capabilities?.master.enabled === true && capabilities.review?.enabled === true && capabilities.review.status === 'available'} /></WorkspacePanel>
       <WorkspacePanel active={view === 'review'}><SellerReview active={view === 'review'} enabled={capabilities?.master.enabled === true && capabilities.review?.enabled === true && capabilities.review.status === 'available'} /></WorkspacePanel>
       <WorkspacePanel active={view === 'storage'}>
@@ -964,6 +1029,7 @@ export default function SellerWorkspacePage() {
         refresh={ownerListingsRefresh} onChange={() => setPublicationsRefresh(value => value + 1)}
         onOpenConfirmation={() => setView('manage')}
         onRecovery={workspaceReady ? navigate : undefined} recoveryPrerequisite={recoveryPrerequisite} />
+    </div>
     </div>
   );
 }

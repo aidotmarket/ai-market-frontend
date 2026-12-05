@@ -1,23 +1,51 @@
 import axios from 'axios';
 import {nativeRead,nativeWrite,sessionLifecycle} from './connector-seller-settings';
 import {api} from './client';
+import {requireSampleAmendment,type SavedListingDraft} from './sellerListingDraft';
+import type {LicenceCarry} from './seller-batch-signing';
 import type {ApprovalReceipt} from './sellerListingReview';
 export interface PublicationReceipt {
   id:string;approval_id:string;listing_id:string;listing_version_id:string;title:string;slug:string;
   status:string;is_listed:boolean;published_at:string;review_hash:string;render_hash:string;
+  purpose?: 'sample_amendment';
+  licence_carry?: LicenceCarry;
 }
 export interface PublicationState {publication_available:boolean;publication:PublicationReceipt|null}
 function validateReceipt(value:PublicationReceipt,approval:ApprovalReceipt):PublicationReceipt {
   if (!value || value.approval_id!==approval.id || value.review_hash!==approval.review_hash ||
-      value.render_hash!==approval.render_hash || typeof value.slug!=='string' || !value.slug ||
+      value.render_hash!==approval.render_hash || (approval.sample_amendment && value.purpose !== 'sample_amendment') || typeof value.slug!=='string' || !value.slug ||
       typeof value.title!=='string' || typeof value.status!=='string' || typeof value.is_listed!=='boolean' ||
       !Number.isFinite(Date.parse(value.published_at)) ||
       [value.id,value.listing_id,value.listing_version_id].some(id=>typeof id!=='string' || !/^[0-9a-f-]{36}$/.test(id)))
     throw new Error('Publication could not be verified');
   return value;
 }
+export async function stageSampleAmendment(publication: PublicationReceipt, requestId: string, signal: AbortSignal) {
+  const value = await nativeWrite<SavedListingDraft>(
+    `/seller-workspace/listing-publications/${encodeURIComponent(publication.listing_id)}/sample-amendment`, {
+      request_id: requestId, expected_base_version_id: publication.listing_version_id,
+    }, signal);
+  const draft = requireSampleAmendment(value);
+  if (draft.listing_id !== publication.listing_id || draft.base_listing_version_id !== publication.listing_version_id)
+    throw new Error('Sample amendment draft could not be verified');
+  return draft;
+}
+
+export async function readCurrentWorkspacePublication(listingId: string, signal: AbortSignal) {
+  for (let page = 0; page <= 500; page++) {
+    const result = await readPublicationPage(page, signal);
+    const publication = result.items.find(item => item.listing_id === listingId);
+    if (publication) return publication;
+    if (!result.has_more) break;
+  }
+  throw new Error('Workspace listing could not be found');
+}
+
 export async function readPublication(approval:ApprovalReceipt,signal:AbortSignal):Promise<PublicationState> {
-  const state:PublicationState=(await api.get('/seller-workspace/listing-publication',{params:{approval_id:approval.id},signal})).data;
+  const options = {params:{approval_id:approval.id},signal};
+  const state: PublicationState = approval.sample_amendment
+    ? await nativeRead('/seller-workspace/listing-publication', options)
+    : (await api.get('/seller-workspace/listing-publication', options)).data;
   signal.throwIfAborted();
   if (!state || typeof state.publication_available!=='boolean' || state.publication===undefined)
     throw new Error('Publication status could not be verified');

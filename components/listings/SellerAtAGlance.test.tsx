@@ -62,12 +62,13 @@ it('approves the exact preview identifiers with a new UUID and no sample permiss
   expect(payload).toEqual({summary_id: preview.summary_id, source_revision: preview.source_revision, summary_hash: preview.summary_hash, render_hash: preview.render_hash, sample_decision: 'none', request_id: expect.stringMatching(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i)});
   await waitFor(() => expect(api.fetchSummaryPreview).toHaveBeenCalledTimes(2));
 });
-it('shows approved state and withdraws using the same exact identifiers', async () => {
-  vi.mocked(api.fetchSummaryPreview).mockResolvedValueOnce({...preview, state: 'approved'}).mockResolvedValue(preview);
+it('shows approved state and withdraws using the exact approval ID', async () => {
+  const approvalId = crypto.randomUUID();
+  vi.mocked(api.fetchSummaryPreview).mockResolvedValueOnce({...preview, state: 'approved', approval_id: approvalId}).mockResolvedValue(preview);
   render(<SellerAtAGlance listingId="listing" />);
   fireEvent.click(await screen.findByRole('button', {name: 'Withdraw'}));
   await screen.findByText(/Summary withdrawn/);
-  expect(api.withdrawSummary).toHaveBeenCalledWith('listing', expect.objectContaining({summary_id: preview.summary_id, source_revision: preview.source_revision, summary_hash: preview.summary_hash, render_hash: preview.render_hash, sample_decision: 'none'}), expect.any(AbortSignal));
+  expect(api.withdrawSummary).toHaveBeenCalledWith('listing', expect.objectContaining({summary_id: preview.summary_id, source_revision: preview.source_revision, summary_hash: preview.summary_hash, render_hash: preview.render_hash, sample_decision: 'none', approval_id: approvalId}), expect.any(AbortSignal));
   expect(screen.queryByRole('button', {name: 'Withdraw'})).toBeNull();
 });
 it('removes the approved claim as soon as a changed enrichment PUT commits even when both reloads fail', async () => {
@@ -219,4 +220,50 @@ it('retains the original approved licence in seller preview with the current-dis
   expect(region.textContent).not.toContain('v1.1');
   expect(screen.getByText(/The block below retains the original summary and signed sample evidence/)).toBeTruthy();
   expect(screen.getByRole('link', {name: 'View current public licence display'}).getAttribute('href')).toBe(`/listings/${fixture.slug}`);
+});
+
+it('retries the same withdrawal and assigns a new request ID when the approval ID changes', async () => {
+  const first = {...preview, state: 'approved' as const, approval_id: crypto.randomUUID()};
+  const second = {...first, approval_id: crypto.randomUUID()};
+  vi.mocked(api.fetchSummaryPreview).mockResolvedValueOnce(first).mockResolvedValueOnce(first)
+    .mockResolvedValueOnce(second).mockResolvedValue(preview);
+  vi.mocked(api.withdrawSummary).mockRejectedValueOnce(new Error('offline')).mockRejectedValueOnce(new Error('offline'));
+  render(<SellerAtAGlance listingId="listing" />);
+  fireEvent.click(await screen.findByRole('button', {name: 'Withdraw'}));
+  fireEvent.click(await screen.findByRole('button', {name: 'Reload summary'}));
+  fireEvent.click(await screen.findByRole('button', {name: 'Withdraw'}));
+  fireEvent.click(await screen.findByRole('button', {name: 'Reload summary'}));
+  fireEvent.click(await screen.findByRole('button', {name: 'Withdraw'}));
+  await screen.findByText(/Summary withdrawn/);
+  const payloads = vi.mocked(api.withdrawSummary).mock.calls.map(call => call[1]);
+  expect(payloads[0]).toEqual(payloads[1]);
+  expect(payloads[2]).toMatchObject({approval_id: second.approval_id});
+  expect(payloads[2].request_id).not.toBe(payloads[1].request_id);
+});
+
+it('tells a seller with an ID-less preview to reload after the server refusal', async () => {
+  vi.mocked(api.fetchSummaryPreview).mockResolvedValue({...preview, state: 'approved'});
+  vi.mocked(api.withdrawSummary).mockRejectedValueOnce(new AxiosError('reload', undefined, undefined, undefined,
+    {status: 409, data: {detail: 'summary_approval_id_required'}} as never));
+  render(<SellerAtAGlance listingId="listing" />);
+  fireEvent.click(await screen.findByRole('button', {name: 'Withdraw'}));
+  expect(await screen.findByRole('alert')).toHaveProperty('textContent', 'Reload the summary before withdrawing this approval.');
+  expect(api.fetchSummaryPreview).toHaveBeenCalledTimes(1);
+});
+
+it('uses the current Workspace sample set and hides it when the switch is off', async () => {
+  vi.mocked(api.fetchSummaryPreview).mockResolvedValue({...preview, state: 'approved',
+    at_a_glance: {...preview.at_a_glance, sample_availability: field('Historical sample')}});
+  vi.mocked(api.fetchBuyerSummary).mockResolvedValueOnce({at_a_glance: null, license_display: null, sample_files: [{
+    index: 0, size: 5, key_basename: 'current.csv', state: 'available', binding: 'size_only', url: '/sample/0',
+  }]}).mockResolvedValue({at_a_glance: null, license_display: null, sample_files: []});
+  const {rerender} = render(<SellerAtAGlance listingId="listing" slug="listing" workspace />);
+  expect(await screen.findByRole('link', {name: 'current.csv'})).toBeTruthy();
+  expect(screen.queryByText('Historical sample')).toBeNull();
+  rerender(<SellerAtAGlance listingId="listing" slug="listing" workspace revision={1} />);
+  await waitFor(() => expect(api.fetchBuyerSummary).toHaveBeenCalledTimes(2));
+  expect(screen.queryByRole('link', {name: 'current.csv'})).toBeNull();
+  rerender(<SellerAtAGlance listingId="listing" slug="listing" workspace showSample={false} revision={2} />);
+  expect(api.fetchBuyerSummary).toHaveBeenCalledTimes(2);
+  expect(screen.queryByText('Historical sample')).toBeNull();
 });

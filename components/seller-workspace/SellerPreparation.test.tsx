@@ -227,3 +227,27 @@ it.each(['identity','logout','unmount'])('cancels pending signing on %s',async c
   await act(async()=>write.complete());
   expect(onChange).not.toHaveBeenCalledWith(expect.objectContaining({status:'signed'}));
 });
+
+it.each([true, false])('uses C3 licence carry when supplied and the signing panel otherwise: %s', async carries => {
+  const amendment: ApprovalReceipt = {...approval, sample_amendment: {
+    purpose: 'sample_amendment', state_action_id: id(70), decision: 'none', before: [], after: [],
+    ai_preview: {enabled: false, consent_revision: 0, grant_ids: [], profile: null},
+  }};
+  const current = carries ? {...signedRow, binding: {...row.binding, base_version_id: id(71),
+    licence_carry: {source_version_id: id(71), source_acceptance_id: signedRow.acceptance_id}}} : row;
+  mockReads(true).mockImplementation(async path => {
+    if (String(path).endsWith('connector-switches')) return {status:200,data:switches};
+    if (String(path).endsWith('listing-preparation')) return {data:current};
+    return {data:{full_text:'Complete fixture legal terms'}};
+  });
+  const changed = vi.fn();
+  render(<SellerPreparation approval={amendment} active onChange={changed} onLoaded={vi.fn()} />);
+  if (carries) {
+    await screen.findByText('Your existing licence acceptance covers this sample change.');
+    expect(screen.queryByRole('region', {name:'Workspace batch licence signing'})).toBeNull();
+  } else {
+    await screen.findByText('Sign the licence for the existing paid files before publishing the sample change.');
+    expect(await screen.findByRole('region', {name:'Workspace batch licence signing'})).toBeTruthy();
+  }
+  expect(changed).toHaveBeenLastCalledWith(current);
+});

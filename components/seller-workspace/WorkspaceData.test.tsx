@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { SAMPLE_REFUSALS, sampleUploadRefusal, WorkspaceActivity, WorkspaceData, objectFormatLabel } from './WorkspaceData';
+import { FrozenWorkspaceSampleSelection, SAMPLE_REFUSALS, sampleUploadRefusal, WorkspaceActivity, WorkspaceData, objectFormatLabel } from './WorkspaceData';
 import { SellerWorkspaceApiError, type SellerWorkspaceConnection, type WorkspaceProfileJob } from '@/api/sellerWorkspace';
 import {createStandardSelection} from '@/api/listingLicenses';
 
@@ -307,4 +307,34 @@ it('does not ask to save an equivalent licence with reordered object keys',async
  render(<WorkspaceData enabled connections={[connection]} licenseSelection={selection} licenseSelectionSaved={reordered} onLicenseSelectionChange={vi.fn()} onSaveLicenseSelection={vi.fn()}/>);
  expect(await screen.findByText('Licence choice saved to your account.')).toBeTruthy();
  expect(screen.queryByRole('button',{name:'Save licence choice'})).toBeNull();
+});
+
+it('amends only the free sample against the frozen paid order and explicit draft', async () => {
+  const onSave = vi.fn().mockResolvedValue(undefined);
+  const onUploaded = vi.fn().mockResolvedValue(undefined);
+  api.uploadWorkspaceSample.mockResolvedValue({index: 1});
+  render(<FrozenWorkspaceSampleSelection connection={connection} source={{
+    version: 3, connection_current: true, content: {
+      connection_id: connection.id, connection_version: connection.version, version_mode: 'current',
+      objects: [object, {...object, key: 'datasets/two.csv'}],
+    },
+  }} indices={[0]} onSave={onSave} onVisibleChange={vi.fn()} controls={{
+    draftId: 'amendment-draft', onBusyChange: vi.fn(), onUploaded, onDisabled: vi.fn(),
+  }} />);
+  expect(screen.getByRole('columnheader', {name: 'Free sample'})).toBeTruthy();
+  expect(api.listWorkspaceObjects).not.toHaveBeenCalled();
+  expect(screen.queryByRole('checkbox', {name: 'Select datasets/one.csv'})).toBeNull();
+  const first = screen.getByRole<HTMLInputElement>('checkbox', {name: 'Offer one.csv (file 1) as free sample'});
+  expect(first.checked).toBe(true);
+  fireEvent.click(screen.getByRole('checkbox', {name: 'Offer two.csv (file 2) as free sample'}));
+  const file = new File([new Uint8Array(1024)], 'two.csv');
+  fireEvent.change(screen.getByLabelText('Upload sample two.csv (file 2)'), {target: {files: [file]}});
+  await waitFor(() => expect(onSave).toHaveBeenLastCalledWith([0, 1]));
+  expect(onUploaded).toHaveBeenCalledTimes(1);
+  expect(api.uploadWorkspaceSample).toHaveBeenCalledWith(
+    connection.id, 3, 1, file, 'synthetic-cancel-key', expect.any(Function), 'amendment-draft');
+  fireEvent.click(first);
+  await waitFor(() => expect(onSave).toHaveBeenLastCalledWith([1]));
+  fireEvent.click(screen.getByRole('checkbox', {name: 'Offer two.csv (file 2) as free sample'}));
+  await waitFor(() => expect(onSave).toHaveBeenLastCalledWith([]));
 });

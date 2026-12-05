@@ -1,5 +1,5 @@
 import { api, observeListingSourceDispatch } from './client';
-import {nativeWrite} from './connector-seller-settings';
+import {nativeRead,nativeWrite} from './connector-seller-settings';
 import { beginSellerWorkspaceCrashSourceRead, clearSellerWorkspaceCrashDraft } from '@/lib/seller-workspace-crash-access';
 export interface SourceContent {
   connection_id: string; connection_version: number; version_mode: 'current' | 'versions';
@@ -35,4 +35,15 @@ export async function readSellerCategories(signal?: AbortSignal): Promise<Seller
   if (!Array.isArray(data) || !data.every(item => item && typeof item.slug === 'string' && typeof item.name === 'string'))
     throw new Error('The seller category list could not be read.');
   return data;
+}
+
+export async function readSampleAmendmentSource(draftId: string, signal: AbortSignal) {
+  const {source} = await nativeRead<SourceResponse>('/seller-workspace/listing-source', {params: {draft_id: draftId}, signal});
+  return source;
+}
+
+export async function rebindSampleAmendmentSource(draftId: string, signal: AbortSignal) {
+  const {source} = await nativeWrite<SourceResponse>(
+    `/seller-workspace/listing-source/${encodeURIComponent(draftId)}/rebind`, {}, signal);
+  return source;
 }

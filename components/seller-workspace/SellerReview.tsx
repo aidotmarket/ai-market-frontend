@@ -7,7 +7,10 @@ import {useListingFlow,StepNext} from './GuidedListingFlow';
 import {reviewRefusal} from './listingSteps';
 import ApprovedListingPreview from '@/components/ApprovedListingPreview';
 import SellerApproval from './SellerApproval';
-import { listingReviewErrorReason, readListingReview, readReviewSourcePage, type ListingReview, type ReviewSourcePage } from '@/api/sellerListingReview';
+import { listingReviewErrorReason, readListingReview, readReviewSourcePage, type ListingReview, type ReviewSourcePage, type SampleAmendmentReview } from '@/api/sellerListingReview';
+import type {SourceRead} from "@/api/sellerListingSource";
+import type {PublicationReceipt} from "@/api/sellerListingPublication";
+import {formatBytes} from "@/lib/formatBytes";
 import {useSellerListingDraftStatus} from './SellerListingDraftStore';
 import {CUSTOM_NOTICE,STANDARD_SELLER_SUMMARY} from './SellerLicenseSelection';
 
@@ -127,5 +130,41 @@ function ReviewFiles({review, active, onReady}:{review:ListingReview; active:boo
     {(page.next_cursor || index>0) && <div className="mt-3 flex items-center gap-3 text-sm"><button type="button" disabled={!active || busy || !!error || index===0} onClick={()=>void load(index-1)}>Previous review files</button><span>Showing {page.offset+1}–{page.offset+page.files.length} of {page.total_count.toLocaleString('en')}</span><button type="button" disabled={!active || busy || !!error || !page.next_cursor} onClick={()=>void load(index+1)}>Next review files</button></div>}
     {busy && <p role="status" className="mt-3 text-sm">Loading review files…</p>}
     {error && <p role="alert" className="mt-3 text-sm text-amber-900">{error}</p>}
+  </section>;
+}
+
+export function SampleAmendmentConfirmation({review, source, onPublished, onDisabled}: {
+  review: SampleAmendmentReview;
+  source?: SourceRead | null;
+  onPublished: (receipt: PublicationReceipt) => void;
+  onDisabled: () => void;
+}) {
+  const [rendered, setRendered] = useState(false);
+  const preview = review.sample_amendment.ai_preview;
+  return <section aria-label="Review sample change" className="space-y-5">
+    <ReviewFields review={review}/>
+    <section className="rounded-xl border border-indigo-200 bg-white p-5 space-y-3">
+      <h3 className="font-semibold text-gray-900">Resulting free sample</h3>
+      {review.sample_files.length ? <ul className="divide-y divide-gray-100 text-sm">
+        {review.sample_files.map(file => <li key={file.index} className="break-all py-2">
+          {file.key_basename} · {formatBytes(file.size)} · {review.sample_changes.retained.includes(file.index)
+            ? "Retained" : review.sample_amendment.before.some(member => member.index === file.index) ? "Replaced" : "Added"}
+          {file.binding === "size_only" && <span> · Matched by size</span>}
+        </li>)}
+      </ul> : <p className="text-sm text-gray-700">This listing will have no public sample files.</p>}
+      {review.sample_changes.removed.length > 0 && <div>
+        <h4 className="text-sm font-semibold">Removed from the free sample</h4>
+        <ul className="text-sm">{review.sample_changes.removed.map(index => <li key={index} className="break-all">
+          {source?.content.objects[index]?.key.split("/").filter(Boolean).at(-1) ?? `File ${index + 1}`}
+        </li>)}</ul>
+      </div>}
+      <p className="text-sm text-gray-700">Removed and replaced copies stop being public when you publish. They remain private for 30 days and count toward your sample storage quota until deleted.</p>
+      <p className="text-sm text-gray-700">AI preview: {preview.enabled ? "Allowed for the selected grants on Claude" : "Off for the resulting sample"}</p>
+      {preview.enabled && <ul className="break-all font-mono text-xs">{preview.grant_ids.map(id => <li key={id}>{id}</li>)}</ul>}
+    </section>
+    <ApprovedListingPreview title="Saved sample change review" html={review.rendered_html} onLoad={() => setRendered(true)} />
+    {review.approval_available && !review.missing_fields.length
+      ? <SellerApproval review={review} active rendered={rendered} onPublished={onPublished} onDisabled={onDisabled} />
+      : <p role="alert">{reviewRefusal(review)}</p>}
   </section>;
 }

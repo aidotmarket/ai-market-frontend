@@ -34,6 +34,7 @@ export interface SellerWorkspaceCapabilities {
   approval?: CapabilityStage | null;
   /** Backend ba3889064106cd2c4c815a69a25ba7b9bbb3b3d4 omits this flag-off and emits CapabilityStage flag-on. */
   samples?: CapabilityStage | null;
+  sample_amendments?: CapabilityStage | null;
   /** Present only when the backend LISTING_LICENSES_ENABLED capability is on. */
   listing_licenses?: boolean;
   providers: {
@@ -382,13 +383,18 @@ export const DEFAULT_SAMPLE_LIMITS:SampleLimits={max_files:SAMPLE_MAX_FILES,max_
 export interface SampleUploadReceipt { index:number; size:number; sha256:string; binding:'etag_md5'|'size_only' }
 
 export async function uploadWorkspaceSample(connectionId:string,sourceVersion:number,index:number,file:File,
-  idempotencyKey:string,onProgress:(loaded:number,total:number)=>void):Promise<SampleUploadReceipt> {
-  return (await api.post<SampleUploadReceipt>(
+  idempotencyKey:string,onProgress:(loaded:number,total:number)=>void,draftId?:string):Promise<SampleUploadReceipt> {
+  const native = draftId ? await import('./connector-seller-settings') : null;
+  const sameSession = native?.sessionLifecycle();
+  const sessionHeaders = native?.nativeSession().headers;
+  const {data} = await (native?.nativeClient ?? api).post<SampleUploadReceipt>(
     `${BASE_PATH}/listing-source/${encodeURIComponent(connectionId)}/${sourceVersion}/samples/${index}`,
     file,
-    {params:{size:file.size},headers:{...mutationHeaders(idempotencyKey),'Content-Type':'application/octet-stream'},
+    {params:{size:file.size,...(draftId ? {draft_id:draftId} : {})},headers:{...sessionHeaders,...mutationHeaders(idempotencyKey),'Content-Type':'application/octet-stream'},
       onUploadProgress:event=>onProgress(event.loaded,event.total ?? file.size)},
-  )).data;
+  );
+  if (sameSession && !sameSession()) throw new Error('SESSION_CHANGED');
+  return data;
 }
 
 // C2 first-party intake. Private purchaser data is never sent to approval.

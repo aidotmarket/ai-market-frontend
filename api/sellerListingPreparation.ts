@@ -20,6 +20,7 @@ function verified(value:PreparedListing, approval:ApprovalReceipt):PreparedListi
   if (!validView(value) || (value.license_selection && (!isCompleteLicenseSelection(value.license_selection) ||
       (approval.license_selection && !sameLicenseSelection(value.license_selection,approval.license_selection)))) || value.binding.draft_id!==approval.draft_id || value.binding.draft_version!==approval.draft_version ||
       value.binding.approval_id!==approval.id || value.binding.render_hash!==approval.render_hash ||
+      (approval.sample_amendment && value.binding.sample_set_hash !== approval.review_hash) ||
       (['signed','published'].includes(value.status) ? !/^[a-f0-9]{64}$/.test(value.signed_coverage_hash??'') : value.signed_coverage_hash!=null))
     throw new Error('INVALID_PREPARATION');
   return value;
@@ -29,6 +30,8 @@ export async function lookupPreparation(approval:ApprovalReceipt,signal:AbortSig
   try {
     const data=await nativeRead<PreparedListing>('/seller-workspace/listing-preparation', {signal,
       params:{draft_id:approval.draft_id,draft_version:approval.draft_version}});
+    if (approval.sample_amendment && validView(data) && data.binding.draft_id === approval.draft_id &&
+        data.binding.draft_version === approval.draft_version && data.binding.approval_id !== approval.id) return null;
     return verified(data,approval);
   } catch(error) {
     if(axios.isAxiosError(error)&&error.response?.status===404&&error.response.data?.detail==='NOT_FOUND')return null;

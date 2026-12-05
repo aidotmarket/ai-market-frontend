@@ -1,5 +1,6 @@
 'use client';
 import {useEffect,useRef,useState} from 'react';
+import {sampleAmendmentError, sampleAmendmentErrorCode} from "@/lib/listing-action-error";
 import {nativeAuthError} from '@/api/connector-seller-settings';
 import {authSessionIdentity,useAuthStore} from '@/store/auth';
 import type {ApprovalReceipt} from '@/api/sellerListingReview';
@@ -10,7 +11,7 @@ import NativeSellerAuth from '@/components/NativeSellerAuth';
 import WorkspaceBatchSigning from './WorkspaceBatchSigning';
 import CovenantConfirmationStatus from './CovenantConfirmationStatus';
 
-export default function SellerPreparation({approval,active,onChange,onLoaded,published=false,publicationBlocked=false}:{approval:ApprovalReceipt;active:boolean;published?:boolean;publicationBlocked?:boolean;onChange:(value:PreparedListing|null)=>void;onLoaded:(ready:boolean)=>void}) {
+export default function SellerPreparation({approval,active,onChange,onLoaded,published=false,publicationBlocked=false,onDisabled}:{approval:ApprovalReceipt;active:boolean;published?:boolean;publicationBlocked?:boolean;onDisabled?:()=>void;onChange:(value:PreparedListing|null)=>void;onLoaded:(ready:boolean)=>void}) {
   const sessionIdentity=useAuthStore(authSessionIdentity);
   const [value,setValue]=useState<PreparedListing|null>(null);
   const [loaded,setLoaded]=useState(false);
@@ -47,7 +48,10 @@ export default function SellerPreparation({approval,active,onChange,onLoaded,pub
       if(preparationErrorCode(e)==='PREPARATION_EXISTS') {
         try {const p=await lookupPreparation(approval,controller.signal);if(!controller.signal.aborted){setValue(p);changed.current(p);loadedChanged.current(true);if(!p)setError(e);}}
         catch(failure){if(!controller.signal.aborted)setError(failure);}
-      } else setError(e);
+      } else {
+        if (approval.sample_amendment && sampleAmendmentErrorCode(e) === "sample_amendment_disabled") onDisabled?.();
+        setError(e);
+      }
     } finally {if(action.current===controller){action.current=null;setBusy(false);}}
   }
   const authError=nativeAuthError(error);
@@ -55,9 +59,11 @@ export default function SellerPreparation({approval,active,onChange,onLoaded,pub
   return <section aria-label="Listing preparation" className="space-y-4">
     {approval.license_selection&&isSignableLicenseSelection(approval.license_selection)&&<CovenantConfirmationStatus confirmedAt={approval.covenant_confirmed_at}/>}
     <p role="status">{published?preparationStatus.published:value?preparationStatus[value.status]:loaded?'Ready to prepare your listing for publishing':'Checking listing status…'}</p>
+    {approval.sample_amendment && !published && value?.binding.licence_carry && <p className="text-sm text-gray-700">Your existing licence acceptance covers this sample change.</p>}
+    {approval.sample_amendment && !published && value?.signing_required && <p className="text-sm text-gray-700">Sign the licence for the existing paid files before publishing the sample change.</p>}
     {!published&&justSigned&&<p role="status">Licence signed. Your listing is not published yet. Select Publish this listing when you’re ready.</p>}
     {!published&&loaded&&!value&&<button disabled={!active||busy||publicationBlocked} onClick={()=>void prepare()}>{busy?'Preparing…':'Prepare for publishing'}</button>}
-    {!!error&&!authError&&<p role="alert">{preparationError(error)}</p>}
+    {!!error&&!authError&&<p role="alert">{approval.sample_amendment ? sampleAmendmentError(error, preparationError(error)) : preparationError(error)}</p>}
     {!!authError&&<NativeSellerAuth error={authError} />}
     {!busy&&<button disabled={!active} onClick={()=>setRetry(n=>n+1)}>Refresh preparation status</button>}
     {!published&&active&&value?.status==='prepared'&&value.license_selection&&<WorkspaceBatchSigning preparation={value as SigningInstrument} onSigned={rows=>{const signed=rows.find(row=>row.id===value.id);if(signed){const next={...value,...signed};setValue(next);setJustSigned(true);changed.current(next);}}}/>}

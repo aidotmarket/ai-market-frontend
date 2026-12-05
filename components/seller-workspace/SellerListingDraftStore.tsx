@@ -2,7 +2,7 @@
 
 import {authorityCode} from '@/lib/vectoraizHandoff';
 import {createContext,useCallback,useContext,useEffect,useLayoutEffect,useMemo,useRef,useState,useSyncExternalStore} from 'react';
-import {readListingDraft,saveListingDraft,createListingDraft,type ListingDraftContent,type SavedListingDraft} from '@/api/sellerListingDraft';
+import {readListingDraft,saveListingDraft,createListingDraft,readSampleAmendment,saveSampleAmendment,type SampleAmendmentDraft,type ListingDraftContent,type SavedListingDraft} from '@/api/sellerListingDraft';
 import {authSessionOwner,assertAuthSessionOwner,isAuthSessionOwner} from '@/lib/auth-session-owner';
 import {beginSellerWorkspaceDraftObservation,checkSellerWorkspaceCrashDraft,clearSellerWorkspaceCrashDraft} from '@/lib/seller-workspace-crash-access';
 import {useAuthStore} from '@/store/auth';
@@ -249,3 +249,59 @@ export function useSellerListingDraftStatus() {
 /** The gateway importer has no Workspace provider; bucket imports use the
  * provider queue so old editor callbacks cannot write into the imported draft. */
 export function useOptionalSellerListingDraft(){return useContext(DraftContext);}
+
+/** The explicit amendment never reads or moves the current-draft pointer. */
+export function useSampleAmendmentDraft(draftId: string) {
+  const [draft, setDraft] = useState<SampleAmendmentDraft | null>(null);
+  const [error, setError] = useState<unknown>(null);
+  const [retry, setRetry] = useState(0);
+  const current = useRef<SampleAmendmentDraft | null>(null);
+  const lifetime = useRef<AbortController | null>(null);
+  const request = useRef<{key: string; id: string} | null>(null);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    lifetime.current = controller;
+    current.current = null;
+    request.current = null;
+    setDraft(null);
+    setError(null);
+    readSampleAmendment(draftId, controller.signal).then(value => {
+      if (!controller.signal.aborted) {
+        current.current = value;
+        setDraft(value);
+      }
+    }).catch(failure => {
+      if (!controller.signal.aborted) setError(failure);
+    });
+    return () => controller.abort();
+  }, [draftId, retry]);
+
+  async function saveSamples(indices: number[]) {
+    const baseline = current.current;
+    const signal = lifetime.current?.signal;
+    if (!baseline || !signal || signal.aborted) throw new DraftNotLoadedError();
+    const key = JSON.stringify([baseline.version, indices]);
+    if (request.current?.key !== key) request.current = {key, id: crypto.randomUUID()};
+    const saved = await saveSampleAmendment(baseline, indices, request.current.id, signal);
+    current.current = saved;
+    setDraft(saved);
+    request.current = null;
+  }
+
+  async function refreshAfterUpload() {
+    const baseline = current.current;
+    const signal = lifetime.current?.signal;
+    if (!baseline || !signal || signal.aborted) throw new DraftNotLoadedError();
+    const saved = await readSampleAmendment(draftId, signal);
+    if (saved.version !== baseline.version + 1 ||
+        JSON.stringify(saved.content.sample_object_indices) !== JSON.stringify(baseline.content.sample_object_indices)) {
+      throw new DraftChangedError();
+    }
+    current.current = saved;
+    setDraft(saved);
+    request.current = null;
+  }
+
+  return {draft, error, retry: () => setRetry(value => value + 1), saveSamples, refreshAfterUpload};
+}

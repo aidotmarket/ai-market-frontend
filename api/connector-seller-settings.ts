@@ -23,6 +23,7 @@ export interface PreviewStatus {
   sample_set_hash: string | null; sample_available: boolean;
   consent_publication_version_id: string | null; consent_sample_set_hash: string | null;
   grant_ids: string[]; profiles: ('claude')[];
+  eligible_grant_ids?: string[];
 }
 export interface WebDecision { expected_version: number; idempotency_key: string; csrf: string; reauth_token?: string; review_hash?: string }
 export interface AuthoritySet extends WebDecision { limits: StandingLimits }
@@ -151,14 +152,15 @@ export async function readAuthority(): Promise<AuthorityStatus> {
     || !data.usage.every(u => verbs.some(v => u.action === `aim.listing.${v}`) && integer(u.reserved) && integer(u.success))) throw new Error('INVALID_RESPONSE');
   return data;
 }
-export async function readPreview(listing: string): Promise<PreviewStatus> {
+export async function readPreview(listing: string, signal?: AbortSignal): Promise<PreviewStatus> {
   if (!uuid(listing)) throw new Error('INVALID_REQUEST');
-  const data = await nativeRead<PreviewStatus>(`${base}/preview-consent/${listing}`);
+  const data = await nativeRead<PreviewStatus>(`${base}/preview-consent/${listing}`, {signal});
   if (!data || data.listing_id !== listing || !uuid(data.publication_version_id) || !integer(data.version)
     || typeof data.enabled !== 'boolean' || typeof data.sample_available !== 'boolean'
     || !(data.sample_set_hash === null || digest(data.sample_set_hash))
     || !(data.consent_sample_set_hash === null || digest(data.consent_sample_set_hash))
     || !(data.consent_publication_version_id === null || uuid(data.consent_publication_version_id))
+    || (data.eligible_grant_ids !== undefined && (!Array.isArray(data.eligible_grant_ids) || !data.eligible_grant_ids.every(uuid)))
     || !Array.isArray(data.grant_ids) || !data.grant_ids.every(uuid) || !Array.isArray(data.profiles) || !data.profiles.every(p => p === 'claude')) throw new Error('INVALID_RESPONSE');
   return data;
 }

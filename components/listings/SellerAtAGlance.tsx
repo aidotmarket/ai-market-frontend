@@ -2,10 +2,11 @@
 
 import {useCallback, useEffect, useRef, useState} from 'react';
 import axios from 'axios';
-import {approveSummary, fetchSummaryPreview, regenerateSummary, withdrawSummary, type ListingSummary, type SummaryPreview} from '@/lib/api';
+import {approveSummary, fetchBuyerSummary, fetchSummaryPreview, regenerateSummary, withdrawSummary, type ListingSummary, type SummaryPreview} from '@/lib/api';
 import type {Manifest} from '@/lib/listing-preview/types';
 import {hasSupportedSummaryFields, provenanceLabels, summaryFields} from './AtAGlance';
 import {BuyerPreviewContent} from './BuyerAtAGlance';
+import SampleFiles from '@/app/listings/[slug]/SampleFiles';
 import SellerEnrichmentControls from './SellerEnrichmentControls';
 
 function requestId(): string {
@@ -26,8 +27,8 @@ function refusal(failure: unknown): string | null {
   return null;
 }
 
-function SellerPreviewChrome({summary, selectedFields, manifestReceived}: {
-  summary: ListingSummary; selectedFields: string[]; manifestReceived: boolean;
+function SellerPreviewChrome({summary, selectedFields, manifestReceived, showSample}: {
+  summary: ListingSummary; selectedFields: string[]; manifestReceived: boolean; showSample: boolean;
 }) {
   const present = summaryFields.filter(([key]) => summary[key] && summary[key]?.provenance !== 'absent');
   const omitted = summaryFields.filter(([key]) => !summary[key] || summary[key]?.provenance === 'absent');
@@ -44,27 +45,28 @@ function SellerPreviewChrome({summary, selectedFields, manifestReceived}: {
     <div><h4 className="text-sm font-medium text-gray-900">Attribution summary</h4>
       <ul className="mt-1 space-y-1 text-sm text-gray-700">{attribution.map(group => <li key={group.key}>{provenanceLabels[group.key]}: {group.labels.join(', ')}</li>)}</ul>
     </div>
-    <div><h4 className="text-sm font-medium text-gray-900">Selected sample fields</h4>
+    {showSample && <div><h4 className="text-sm font-medium text-gray-900">Selected sample fields</h4>
       <p className="text-xs text-gray-600">Read-only here. Field selection belongs to this listing&apos;s signed sample.</p>
       {manifestReceived && selectedFields.length > 0 ? <ul className="mt-1 list-inside list-disc text-sm text-gray-700">{selectedFields.map(field => <li key={field} className="font-mono">{field}</li>)}</ul>
         : manifestReceived ? <p className="mt-1 text-sm text-gray-700">No fields are selected for a sample.</p>
           : <p className="mt-1 text-sm text-gray-700">The current selection is not shown here. Field selection belongs to this listing&apos;s signed sample.</p>}
-    </div>
+    </div>}
   </aside>;
 }
 
-export default function SellerAtAGlance({listingId, slug, active = true, revision = 0}: {listingId: string; slug?: string; active?: boolean; revision?: number}) {
+export default function SellerAtAGlance({listingId, slug, active = true, revision = 0, showSample = true, workspace = false}: {listingId: string; slug?: string; active?: boolean; revision?: number; showSample?: boolean; workspace?: boolean}) {
   const [preview, setPreview] = useState<SummaryPreview | null>(null);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
   const [retry, setRetry] = useState(0);
+  const [currentSample, setCurrentSample] = useState<Awaited<ReturnType<typeof fetchBuyerSummary>> | null>(null);
   const [selectedFields, setSelectedFields] = useState<string[]>([]);
   const [manifestReceived, setManifestReceived] = useState(false);
   const request = useRef<AbortController | null>(null);
   // Keep decision IDs across an uncertain outcome and preview reload. Approve
   // and withdraw are separate operations, each bound to the exact identifiers.
-  const decisions = useRef<{key: string; approve?: string; withdraw?: string}>({key: ''});
+  const decisions = useRef<Partial<Record<'approve' | 'withdraw', {key: string; id: string}>>>({});
   useEffect(() => {
     setPreview(null); setError(''); setMessage('');
     if (!active) return;
@@ -77,6 +79,16 @@ export default function SellerAtAGlance({listingId, slug, active = true, revisio
     return () => {controller.abort(); request.current?.abort(); request.current = null;};
   }, [listingId, active, revision, retry]);
 
+  useEffect(() => {
+    setCurrentSample(null);
+    if (!active || !workspace || !showSample || !slug) return;
+    const controller = new AbortController();
+    fetchBuyerSummary(slug, controller.signal).then(result => {
+      if (!controller.signal.aborted) setCurrentSample(result);
+    }).catch(() => {});
+    return () => controller.abort();
+  }, [active, workspace, showSample, slug, revision, retry]);
+
   async function act(action: 'regenerate' | 'approve' | 'withdraw') {
     if (!preview || !active || request.current) return;
     const controller = new AbortController(); request.current = controller;
@@ -85,16 +97,18 @@ export default function SellerAtAGlance({listingId, slug, active = true, revisio
       let next: SummaryPreview;
       if (action === 'regenerate') next = await regenerateSummary(listingId, preview.locale, controller.signal);
       else {
-        const key = JSON.stringify([listingId, preview.summary_id, preview.source_revision, preview.summary_hash, preview.render_hash]);
-        if (decisions.current.key !== key) decisions.current = {key};
-        const decisionId = decisions.current[action] ?? requestId();
-        decisions.current[action] = decisionId;
+        const approvalId = action === 'withdraw' ? preview.approval_id : undefined;
+        const key = JSON.stringify([listingId, preview.summary_id, preview.source_revision, preview.summary_hash, preview.render_hash, approvalId]);
+        const existing = decisions.current[action];
+        const decisionId = existing?.key === key ? existing.id : requestId();
+        decisions.current[action] = {key, id: decisionId};
         const payload = {
           summary_id: preview.summary_id, source_revision: preview.source_revision,
           summary_hash: preview.summary_hash, render_hash: preview.render_hash,
           request_id: decisionId, sample_decision: 'none' as const,
         };
-        await (action === 'approve' ? approveSummary : withdrawSummary)(listingId, payload, controller.signal);
+        if (action === 'approve') await approveSummary(listingId, payload, controller.signal);
+        else await withdrawSummary(listingId, {...payload, ...(approvalId ? {approval_id: approvalId} : {})}, controller.signal);
         next = await fetchSummaryPreview(listingId, controller.signal);
       }
       if (!controller.signal.aborted) {
@@ -105,7 +119,16 @@ export default function SellerAtAGlance({listingId, slug, active = true, revisio
       if (controller.signal.aborted) return;
       // Never leave actionable identifiers on screen after an uncertain decision.
       setPreview(null);
-      if (axios.isAxiosError(failure) && failure.response?.status === 409) {
+      const detail = axios.isAxiosError(failure) ? failure.response?.data?.detail : undefined;
+      const code = typeof detail === 'string' ? detail : detail?.code;
+      if (action === 'withdraw' && !preview.approval_id && (
+        (typeof code === 'string' && /approval_id.*required|approval_id_missing/.test(code.toLowerCase())) ||
+        code === 'stale_summary_approval_reload_required' ||
+        /reload/i.test(typeof detail === 'string' ? detail : detail?.message ?? '') ||
+        (axios.isAxiosError(failure) && failure.response?.status === 422)
+      )) {
+        setError('Reload the summary before withdrawing this approval.');
+      } else if (axios.isAxiosError(failure) && failure.response?.status === 409) {
         try {
           const next = await fetchSummaryPreview(listingId, controller.signal);
           if (!controller.signal.aborted) {setPreview(next); setMessage('Summary changed, reloaded. Review it before approving.');}
@@ -116,7 +139,11 @@ export default function SellerAtAGlance({listingId, slug, active = true, revisio
     }
   }
 
-  const hasBuyerFields = hasSupportedSummaryFields(preview?.at_a_glance);
+  const summary = preview?.at_a_glance && (showSample && !workspace ? preview.at_a_glance : {
+    ...preview.at_a_glance,
+    sample_availability: showSample ? currentSample?.at_a_glance?.sample_availability : undefined,
+  });
+  const hasBuyerFields = hasSupportedSummaryFields(summary);
   const receiveManifest = useCallback((manifest: Manifest | null) => {
     setManifestReceived(manifest !== null);
     setSelectedFields(manifest?.selected_fields ?? []);
@@ -130,13 +157,16 @@ export default function SellerAtAGlance({listingId, slug, active = true, revisio
     {preview && <>
       <p role="status" className="text-sm text-gray-700">{preview.state === 'approved' ? 'Approved original summary evidence. Current public licence display is separate.' : 'Review the summary and approve it to show it to buyers'}</p>
       {preview.state !== 'approved' && !hasBuyerFields && <p className="text-sm text-gray-700">Nothing to show buyers yet. Add more listing details or regenerate.</p>}
-      <SellerPreviewChrome summary={preview.at_a_glance} selectedFields={selectedFields} manifestReceived={manifestReceived} />
+      <SellerPreviewChrome summary={summary!} selectedFields={selectedFields} manifestReceived={manifestReceived} showSample={showSample && !workspace} />
       <SellerEnrichmentControls listingId={listingId} active={active} onSaved={() => setRetry(value => value + 1)} />
-      <p className="text-sm text-gray-700">The block below retains the original summary and signed sample evidence. The current public licence display is separately attributed on the listing page.</p>
+      <p className="text-sm text-gray-700">{workspace
+        ? 'The summary retains the original approval. Sample availability and files reflect the current public listing.'
+        : 'The block below retains the original summary and signed sample evidence. The current public licence display is separately attributed on the listing page.'}</p>
       <a className="text-sm text-indigo-700 underline" href={`/listings/${encodeURIComponent(slug ?? listingId)}`}>View current public licence display</a>
       <div data-testid="buyer-preview" className="space-y-4">
-        <BuyerPreviewContent summary={preview.at_a_glance} slug={slug}
-          listingId={active && preview.state === 'approved' ? listingId : undefined} onManifest={receiveManifest} />
+        <BuyerPreviewContent summary={summary!} slug={slug}
+          listingId={active && showSample && !workspace && preview.state === 'approved' ? listingId : undefined} onManifest={receiveManifest} />
+        {workspace && showSample && <SampleFiles files={currentSample?.sample_files} />}
       </div>
       <p className="text-sm text-gray-700">{preview.approval_text}</p>
       <div className="flex flex-wrap gap-3">

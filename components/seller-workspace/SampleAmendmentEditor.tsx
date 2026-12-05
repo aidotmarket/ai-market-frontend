@@ -1,0 +1,204 @@
+'use client';
+import {useEffect, useRef, useState} from 'react';
+import axios from 'axios';
+import {cancelSampleAmendment} from '@/api/sellerListingDraft';
+import {readSampleAmendmentSource, rebindSampleAmendmentSource, type SourceRead} from '@/api/sellerListingSource';
+import {readCurrentWorkspacePublication, type PublicationReceipt} from '@/api/sellerListingPublication';
+import {readPreview, nativeAuthError, type PreviewStatus} from '@/api/connector-seller-settings';
+import {readSampleAmendmentConsentRevision, reviewSampleAmendment, type SampleAmendmentReview, type SamplePreviewChoice} from '@/api/sellerListingReview';
+import {sampleAmendmentError, sampleAmendmentErrorCode} from '@/lib/listing-action-error';
+import type {SellerWorkspaceConnection} from '@/api/sellerWorkspace';
+import NativeSellerAuth from '@/components/NativeSellerAuth';
+import {useSampleAmendmentDraft} from './SellerListingDraftStore';
+import {FrozenWorkspaceSampleSelection} from './WorkspaceData';
+import {SampleAmendmentPreviewConsent} from './SellerPreviewConsent';
+import {SampleAmendmentConfirmation} from './SellerReview';
+
+const buttonClass = 'rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-50';
+
+const emptyPreviewChoice = (consentRevision: number): SamplePreviewChoice => ({
+  enabled: false, consent_revision: consentRevision, grant_ids: [], profile: null,
+});
+
+type AmendmentDetails = {
+  source: SourceRead | null;
+  publication: PublicationReceipt;
+  consent: Pick<PreviewStatus, 'version' | 'eligible_grant_ids' | 'publication_version_id'> | null;
+};
+
+async function readAmendmentConsent(draftId: string, listingId: string, baseVersionId: string, signal: AbortSignal) {
+  try {
+    return await readPreview(listingId, signal);
+  } catch (failure) {
+    // Older publication rows may have no draft join in the connector settings reader.
+    if (!axios.isAxiosError(failure) || failure.response?.status !== 404) throw failure;
+    const version = await readSampleAmendmentConsentRevision(draftId, listingId, baseVersionId, signal);
+    return {version, publication_version_id: baseVersionId, eligible_grant_ids: []};
+  }
+}
+
+export default function SampleAmendmentEditor({draftId, connections, onReturn, onDisabled}: {
+  draftId: string;
+  connections: SellerWorkspaceConnection[];
+  onReturn: (listingId?: string, published?: boolean) => void;
+  onDisabled: () => void;
+}) {
+  const {draft, error: draftError, retry, saveSamples, refreshAfterUpload} = useSampleAmendmentDraft(draftId);
+  const [detailsRevision, setDetailsRevision] = useState(0);
+  const [details, setDetails] = useState<AmendmentDetails | null>(null);
+  const [choice, setChoice] = useState<SamplePreviewChoice>(emptyPreviewChoice(0));
+  const [visibleIndices, setVisibleIndices] = useState<number[] | null>(null);
+  const [review, setReview] = useState<SampleAmendmentReview | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [sampleBusy, setSampleBusy] = useState(false);
+  const [reloadRequired, setReloadRequired] = useState(false);
+  const [error, setError] = useState<unknown>(null);
+  const lifetime = useRef<AbortController | null>(null);
+  const action = useRef(false);
+  const listingId = draft?.listing_id;
+  const baseVersionId = draft?.base_listing_version_id;
+  const disabled = useRef(onDisabled);
+  disabled.current = onDisabled;
+
+  useEffect(() => {
+    const controller = new AbortController();
+    lifetime.current = controller;
+    setDetails(null);
+    setError(null);
+    setReview(null);
+    setBusy(false);
+    setSampleBusy(false);
+    setReloadRequired(false);
+    if (!listingId || !baseVersionId) return () => controller.abort();
+    const {signal} = controller;
+    Promise.all([
+      readSampleAmendmentSource(draftId, signal),
+      readCurrentWorkspacePublication(listingId, signal),
+    ]).then(async ([source, publication]) => {
+      if (signal.aborted) return;
+      setDetails({source, publication, consent: null});
+      if (!source?.connection_current || publication.listing_version_id !== baseVersionId) return;
+      const consent = await readAmendmentConsent(draftId, listingId, baseVersionId, signal);
+      if (!signal.aborted) {
+        setDetails({source, publication, consent});
+        setChoice(emptyPreviewChoice(consent.version));
+      }
+    }).catch(failure => {
+      if (!signal.aborted) setError(failure);
+    });
+    return () => controller.abort();
+  }, [draftId, listingId, baseVersionId, detailsRevision]);
+
+  const failure = draftError ?? error;
+  useEffect(() => {
+    if (sampleAmendmentErrorCode(failure) === 'sample_amendment_disabled') disabled.current();
+  }, [failure]);
+
+  async function run(operation: (signal: AbortSignal) => Promise<void>) {
+    const signal = lifetime.current?.signal;
+    if (!signal || signal.aborted || action.current || sampleBusy) return;
+    action.current = true;
+    setBusy(true);
+    setError(null);
+    try {
+      await operation(signal);
+    } catch (failure) {
+      if (!signal.aborted) setError(failure);
+    } finally {
+      action.current = false;
+      if (!signal.aborted) setBusy(false);
+    }
+  }
+
+  const source = details?.source;
+  const connection = connections.find(item => item.id === source?.content.connection_id && item.status === 'verified');
+  const movedBase = !!details && details.publication.listing_version_id !== baseVersionId;
+  const paused = details?.publication.status === 'unlisted' && !details.publication.is_listed;
+  const eligibleState = paused || (details?.publication.status === 'published' && details.publication.is_listed);
+  const canEdit = !!draft && !!details && !!source?.connection_current && !!connection && !movedBase && eligibleState;
+  const indices = draft?.content.sample_object_indices ?? [];
+  const consent = details?.consent;
+  const reviewReady = !!consent && !busy && !sampleBusy && !reloadRequired && visibleIndices !== null &&
+    JSON.stringify(indices) === JSON.stringify(visibleIndices) && (!choice.enabled || choice.grant_ids.length > 0);
+  const authError = nativeAuthError(failure);
+
+  const refresh = () => {
+    setDetails(null);
+    setReview(null);
+    setDetailsRevision(value => value + 1);
+    retry();
+  };
+
+  function prepareReview() {
+    if (!draft || !reviewReady || !details || !consent) return;
+    void run(async signal => {
+      const proposed = indices.length ? choice : emptyPreviewChoice(consent.version);
+      try {
+        if (consent.publication_version_id !== draft.base_listing_version_id) {
+          throw new Error('STALE_BASE_VERSION');
+        }
+        const savedReview = await reviewSampleAmendment(draft, proposed, signal);
+        if (!signal.aborted) setReview(savedReview);
+      } catch (failure) {
+        if (sampleAmendmentErrorCode(failure) === 'sample_consent_changed') {
+          const consent = await readAmendmentConsent(draft.draft_id, draft.listing_id, draft.base_listing_version_id, signal);
+          if (!signal.aborted) {
+            setDetails({...details, consent});
+            setChoice(emptyPreviewChoice(consent.version));
+          }
+        }
+        throw failure;
+      }
+    });
+  }
+
+  return <section aria-label="Change free sample" className="space-y-5">
+    <h2 className="text-xl font-semibold text-gray-900">Change free sample{draft?.content.title ? ` · ${draft.content.title}` : ''}</h2>
+    {paused && <p className="text-sm text-gray-700">Your sample will appear when you resume sales.</p>}
+    {!details && !failure && <p role="status">Loading your saved sample draft…</p>}
+    {details && (movedBase || !eligibleState) && <p role="alert">This listing changed. Return to the listing to check its current status before starting a fresh sample change.</p>}
+    {!!failure && !authError && <p role="alert" className="text-sm text-red-800">
+      {sampleAmendmentError(failure, 'The sample change could not be completed. Refresh the draft or try again.')}
+    </p>}
+    {!!authError && <NativeSellerAuth error={authError} />}
+    {details && source && !movedBase && eligibleState && !canEdit && <>
+      <p className="text-sm text-gray-700">The storage connection changed. Reconnect it in Seller Workspace if needed, then verify the original paid files.</p>
+      <button type="button" className={buttonClass} disabled={busy} onClick={() => void run(async signal => {
+        await rebindSampleAmendmentSource(draftId, signal);
+        if (!signal.aborted) refresh();
+      })}>Verify original paid files</button>
+    </>}
+    {canEdit && !review && <fieldset disabled={busy || reloadRequired} className="space-y-5">
+      <legend className="sr-only">Choose the resulting free sample</legend>
+      <p className="text-sm text-gray-700">The paid file selection is fixed. Clear all free sample choices to remove the sample.</p>
+      <FrozenWorkspaceSampleSelection connection={connection} source={source} indices={indices} onSave={async next => {
+        if (!next.length) setChoice(emptyPreviewChoice(consent?.version ?? 0));
+        await saveSamples(next);
+      }} onVisibleChange={setVisibleIndices} controls={{
+        draftId, onBusyChange: setSampleBusy, onDisabled,
+        onUploaded: async () => {
+          try { await refreshAfterUpload(); }
+          catch (failure) {
+            setReloadRequired(true);
+            throw failure;
+          }
+        },
+      }} />
+      {indices.length > 0 && consent && <SampleAmendmentPreviewConsent status={consent} choice={choice} onChange={setChoice} />}
+      <button type="button" className={buttonClass} disabled={!reviewReady} onClick={prepareReview}>Review sample change</button>
+    </fieldset>}
+    {review && <SampleAmendmentConfirmation key={review.review_hash} review={review} source={source}
+      onDisabled={onDisabled} onPublished={receipt => {
+        if (receipt.listing_id === listingId) onReturn(listingId, true);
+      }} />}
+    <div className="flex flex-wrap gap-3">
+      {review && <button type="button" className={buttonClass} onClick={() => {setReview(null);setVisibleIndices(null);}}>Back to sample choices</button>}
+      {(failure || reloadRequired) && <button type="button" className={buttonClass} disabled={busy || sampleBusy} onClick={refresh}>Reload sample draft</button>}
+      {draft && <button type="button" className={buttonClass} disabled={busy || sampleBusy} onClick={() => void run(async signal => {
+        await cancelSampleAmendment(draftId, signal);
+        if (!signal.aborted) onReturn(listingId);
+      })}>Cancel sample change</button>}
+      <button type="button" className={buttonClass} disabled={busy || sampleBusy} onClick={() => onReturn(listingId)}>Back to listing</button>
+    </div>
+  </section>;
+}

@@ -1,5 +1,5 @@
 import { api } from './client';
-import {nativeWrite} from './connector-seller-settings';
+import {nativeRead,nativeWrite} from './connector-seller-settings';
 
 import type {LicenseSelection} from './listingLicenses';
 
@@ -20,6 +20,8 @@ export interface ListingDraftContent {
 }
 export interface SavedListingDraft {
   draft_id?: string | null;
+  listing_id?: string | null;
+  purpose?: 'sample_amendment';
   /** Owner-only authority reference; null for ordinary drafts. Optional during backend rollout. */
   authority_version_id?: string | null;
   base_listing_version_id?: string | null;
@@ -41,4 +43,42 @@ export async function saveListingDraft(content: ListingDraftContent, version: nu
 
 export async function createListingDraft(requestId:string):Promise<SavedListingDraft> {
   return (await nativeWrite<{draft:SavedListingDraft}>('/seller-workspace/listing-drafts', {request_id:requestId,content:EMPTY_LISTING_DRAFT})).draft;
+}
+
+export type SampleAmendmentDraft = SavedListingDraft & {
+  draft_id: string;
+  listing_id: string;
+  base_listing_version_id: string;
+  purpose: 'sample_amendment';
+};
+
+export function requireSampleAmendment(draft: SavedListingDraft | null): SampleAmendmentDraft {
+  if (draft?.purpose !== 'sample_amendment' || !draft.draft_id || !draft.listing_id || !draft.base_listing_version_id)
+    throw new Error('Sample amendment draft could not be verified');
+  return {...draft, purpose: draft.purpose, draft_id: draft.draft_id,
+    listing_id: draft.listing_id, base_listing_version_id: draft.base_listing_version_id};
+}
+
+export async function readSampleAmendment(draftId: string, signal: AbortSignal): Promise<SampleAmendmentDraft> {
+  const {draft} = await nativeRead<{draft: SavedListingDraft | null}>(path, {params: {draft_id: draftId}, signal});
+  const saved = requireSampleAmendment(draft);
+  if (saved.draft_id !== draftId) throw new Error('Sample amendment draft could not be verified');
+  return saved;
+}
+
+export async function saveSampleAmendment(draft: SampleAmendmentDraft, indices: number[], requestId: string, signal: AbortSignal) {
+  const {draft: value} = await nativeWrite<{draft: SavedListingDraft}>(path, {
+    draft_id: draft.draft_id, expected_version: draft.version, request_id: requestId,
+    content: {sample_decision: indices.length ? 'member_files' : 'none', sample_object_indices: indices},
+  }, signal, 'put');
+  const saved = requireSampleAmendment(value);
+  if (saved.draft_id !== draft.draft_id || saved.listing_id !== draft.listing_id ||
+      saved.base_listing_version_id !== draft.base_listing_version_id ||
+      JSON.stringify(saved.content.sample_object_indices) !== JSON.stringify(indices))
+    throw new Error('Sample choice could not be verified');
+  return saved;
+}
+
+export async function cancelSampleAmendment(draftId: string, signal: AbortSignal) {
+  await nativeWrite('/seller-workspace/listing-drafts/sample-amendment/cancel', {draft_id: draftId}, signal);
 }
