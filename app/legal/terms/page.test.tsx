@@ -91,12 +91,22 @@ it('refuses a mismatched 1.1 document and does not treat other failures as flag-
 
 const backendDocument12 = readFileSync('app/legal/terms/terms_v1_2.test.md', 'utf8')
   .replace('{{TERMS_1_2_EFFECTIVE_AT}}', effectiveAt);
+const section61Fixture = '6.1 Example section';
+const box2Fixture = '☐ Box 2 — Example v1.3 acknowledgement.';
+// Set this to the backend's app/legal/terms_v1_3.md to verify the approved copy privately.
+const canonicalTerms13Path = process.env.TERMS_1_3_CANONICAL_PATH;
+const backendDocument13 = canonicalTerms13Path
+  ? readFileSync(canonicalTerms13Path, 'utf8').replaceAll('{{TERMS_1_3_EFFECTIVE_AT}}', effectiveAt)
+  : backendDocument12.replace(' · Version 1.2\n', ' · Version 1.3\n')
+    .replace(/^6\.1 .+$/m, `### ${section61Fixture}`)
+    .replace(/^- ☐ Box 2 .+$/m, `- ${box2Fixture}`);
+
 it.each([
   ['1.1', backendDocument, 'app/legal/terms/terms_v1_1.test.md', '1f2c9c8c9f22bc510623d5c91c86c01e5f48ed2afbd8d96701e1417d4d1b69eb'],
   ['1.2', backendDocument12, 'app/legal/terms/terms_v1_2.test.md', '44e09f69faeee3611f47f72b16c97ded8414d2fec1dea52f13eac23a00135cdd'],
+  ['1.3', backendDocument13, null, null],
 ])('matches the complete Terms %s article to the accepted Markdown and links the licences', async (version, markdown, fixture, fixtureHash) => {
-  // Pin the original document bytes independently of the rendering change.
-  expect(hash(readFileSync(fixture, 'utf8'))).toBe(fixtureHash);
+  if (fixture) expect(hash(readFileSync(fixture, 'utf8'))).toBe(fixtureHash);
   const config = { terms_version: version, terms_hash_sha256: hash(markdown), effective_at: effectiveAt, text_url: '/api/v1/legal/terms/document' };
   const originalConfig = { ...config };
   process.env.API_URL = 'https://api.example';
@@ -109,9 +119,11 @@ it.each([
   container.innerHTML = html;
   const article = container.querySelector('article')!;
   const originalHtml = renderToStaticMarkup(<ReactMarkdown rehypePlugins={[rehypeSanitize]}>{markdown}</ReactMarkdown>);
-  expect(normalizedLegalText(article.innerHTML)).toBe(normalizedLegalText(originalHtml));
-  expectLegalLinks(article, version === '1.2' ? 'Data quality and licence disputes' : 'Disputes are yours to sort out');
-  if (version === '1.2') {
+  const originalArticle = document.createElement('article');
+  originalArticle.innerHTML = originalHtml;
+  expect(article.textContent).toBe(originalArticle.textContent);
+  expectLegalLinks(article, version === '1.1' ? 'Disputes are yours to sort out' : 'Data quality and licence disputes');
+  if (version !== '1.1') {
     const cardDisputeLink = article.querySelector('a[href="#card-proceeds"]');
     expect(cardDisputeLink?.textContent).toBe('Sections 5.3 and 5.4');
     expect(article.querySelector('#card-proceeds')?.textContent).toMatch(/^5\.3 Card proceeds/);
@@ -125,7 +137,24 @@ it.each([
   ]);
   expect(config).toEqual(originalConfig);
   expect(hash(markdown)).toBe(originalConfig.terms_hash_sha256);
-  expect(normalizedLegalText(html)).toContain(`Version ${originalConfig.terms_version}`);
+  expect(article.textContent).toContain(`Effective date: ${effectiveAt} · Version ${version}`);
+  if (version === '1.3') {
+    const section61 = [...article.querySelectorAll('h2, h3, h4, p')]
+      .find(node => node.textContent?.startsWith('6.1 '))?.textContent?.split('\n')[0].trim().replace(/\.$/, '');
+    const box2 = [...article.querySelectorAll('p, li')]
+      .map(node => node.textContent?.replace(/\s+/gu, ' ').trim())
+      .find(text => text?.startsWith('☐ Box 2 '));
+    // Hashes of the heading and Box 2 in APPROVED-WORDING.md (SHA-256 prefix 06ae0527).
+    expect(hash(section61 ?? '')).toBe(canonicalTerms13Path
+      ? '8f6a000be88b59f608414c2225fe6b746de6725c270a55d851206bf7c9bbbf3c'
+      : hash(section61Fixture));
+    expect(hash(box2 ?? '')).toBe(canonicalTerms13Path
+      ? '7a1a57c81419379bbebe10335fe9289adcff015788d6ca2aca9451259e92362f'
+      : hash(box2Fixture));
+  } else if (version === '1.2') {
+    expect(article.textContent).toContain('6.1 If you are introduced to a counterparty through ai.market, you must transact through ai.market.');
+    expect(article.textContent).toContain('☐ Box 2 — Staying on the platform. I understand that if I am introduced to a counterparty through ai.market');
+  }
 });
 
 it('shows the same approved fee example after the Terms 1.2 article and on Pricing', async () => {

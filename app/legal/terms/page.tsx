@@ -82,7 +82,7 @@ export default async function TermsAndConditionsPage() {
         },
       }}>{markdown}</ReactMarkdown>
     </article>
-    {config.terms_version === '1.2' && (
+    {(config.terms_version === '1.2' || config.terms_version === '1.3') && (
       <aside aria-labelledby="fee-explanation-heading" className="mt-8 space-y-3 rounded-xl border border-gray-200 bg-gray-50 p-6 text-gray-700">
         <h2 id="fee-explanation-heading" className="text-lg font-semibold text-gray-900">Fees explained (not part of the Terms)</h2>
         <p><a className="text-indigo-700 underline" href="https://stripe.com/pricing" target="_blank" rel="noopener noreferrer">Stripe pricing</a></p>
@@ -93,14 +93,14 @@ export default async function TermsAndConditionsPage() {
 }
 
 function isTermsConfig(value: unknown): value is {
-  terms_version: '1.1' | '1.2';
+  terms_version: '1.1' | '1.2' | '1.3';
   terms_hash_sha256: string;
   effective_at: string;
   text_url: '/api/v1/legal/terms/document';
 } {
   if (!value || typeof value !== 'object') return false;
   const config = value as Record<string, unknown>;
-  return (config.terms_version === '1.1' || config.terms_version === '1.2') &&
+  return (config.terms_version === '1.1' || config.terms_version === '1.2' || config.terms_version === '1.3') &&
     typeof config.terms_hash_sha256 === 'string' && /^[a-f0-9]{64}$/.test(config.terms_hash_sha256) &&
     typeof config.effective_at === 'string' && config.effective_at.length > 0 &&
     config.text_url === '/api/v1/legal/terms/document';
