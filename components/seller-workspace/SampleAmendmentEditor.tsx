@@ -100,7 +100,7 @@ export default function SampleAmendmentEditor({draftId, connections, onReturn, o
       setUploadedIndices(verifiedIndices);
       const consent = await readAmendmentConsent(draftId, listingId, baseVersionId, signal);
       if (!signal.aborted) {
-        setDetails({source, publication, consent});
+        setDetails(current => current && {...current, consent});
         setChoice(emptyPreviewChoice(consent.version));
       }
     }).catch(failure => {

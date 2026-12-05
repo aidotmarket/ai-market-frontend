@@ -900,6 +900,8 @@ describe('published sample amendments in Seller Workspace', () => {
   const draft = {draft_id: '2d48e8aa-d754-4407-a207-dd5fdf0be97a', purpose: 'sample_amendment', listing_id: originalListing.listing_id,
     base_listing_version_id: originalListing.listing_version_id, version: 1,
     content: {...emptyGuidedDraft, title: originalListing.title, sample_decision: 'none', sample_object_indices: []}};
+  const consent = {version: 0, publication_version_id: originalListing.listing_version_id,
+    eligible_grant_ids: [], sample_available: false, grant_ids: [], profiles: []};
   const editor = () => screen.queryByRole('region', {name: 'Change free sample'});
 
   beforeEach(() => {
@@ -916,8 +918,7 @@ describe('published sample amendments in Seller Workspace', () => {
     }});
     amendmentApi.readCurrentWorkspacePublication.mockResolvedValue(originalListing);
     amendmentApi.readSampleAmendmentReview.mockResolvedValue({sample_files: []});
-    amendmentApi.readPreview.mockResolvedValue({version: 0, publication_version_id: originalListing.listing_version_id,
-      eligible_grant_ids: [], sample_available: false, grant_ids: [], profiles: []});
+    amendmentApi.readPreview.mockResolvedValue(consent);
     amendmentApi.readPublicationPage.mockResolvedValue({items: [originalListing], page: 0, has_more: false});
   });
 
@@ -1004,16 +1005,26 @@ describe('published sample amendments in Seller Workspace', () => {
     );
   });
 
-  it('keeps the deep-linked draft and offers connection recovery when the upload source is stale', async () => {
+  it('keeps the deep-linked draft and stale-source recovery visible after a late consent response', async () => {
+    let resolveConsent!: (value: typeof consent) => void;
+    const pendingConsent = new Promise<typeof consent>(resolve => { resolveConsent = resolve; });
+    amendmentApi.readPreview.mockReturnValueOnce(pendingConsent);
     sellerWorkspaceApi.uploadWorkspaceSample.mockRejectedValue({
       isAxiosError: true, response: {status: 404, data: {detail: 'Sample source not found'}},
     });
     render(<SellerWorkspacePage />);
     fireEvent.click(await screen.findByRole('checkbox', {name: 'Offer sales.csv (file 1) as free sample'}));
+    expect(amendmentApi.readPreview).toHaveBeenCalledWith(originalListing.listing_id, expect.any(AbortSignal));
     fireEvent.change(screen.getByLabelText('Upload sample sales.csv (file 1)'), {
       target: {files: [new File(['sales'], 'sales.csv')]},
     });
-    const recover = await screen.findByRole('button', {name: 'Verify original paid files'});
+    await screen.findByRole('button', {name: 'Verify original paid files'});
+    await act(async () => resolveConsent(consent));
+
+    const recover = screen.getByRole('button', {name: 'Verify original paid files'});
+    expect(screen.queryByLabelText('Upload sample sales.csv (file 1)')).toBeNull();
+    expect(screen.queryByRole('button', {name: 'Review sample change'})).toBeNull();
+    expect(new URLSearchParams(location.search).get('draft_id')).toBe(draft.draft_id);
     await act(async () => fireEvent.click(recover));
     expect(amendmentApi.rebindSampleAmendmentSource).toHaveBeenCalledWith(draft.draft_id, expect.any(AbortSignal));
     expect(editor()).toBeTruthy();
