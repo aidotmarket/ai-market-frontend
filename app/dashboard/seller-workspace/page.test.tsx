@@ -3,6 +3,8 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SellerWorkspaceApiError } from '@/api/sellerWorkspace';
+import { emptyGuidedDraft, guidedConnection } from '@/tests/guidedListingFixture';
+import { SAMPLE_AMENDMENT_CONFIRMATION } from '@/api/sellerListingReview';
 import { nativeClient } from '@/api/connector-seller-settings';
 import { useAuthStore } from '@/store/auth';
 import type { User } from '@/types';
@@ -17,13 +19,38 @@ const sellerWorkspaceApi = vi.hoisted(() => ({
   listSellerWorkspaceConnections: vi.fn(),
   rotateSellerWorkspaceConnection: vi.fn(),
   verifySellerWorkspaceConnection: vi.fn(),
+  uploadWorkspaceSample: vi.fn(),
 }));
-const draftsApi = vi.hoisted(() => ({ readListingDraft: vi.fn(), saveListingDraft: vi.fn() }));
+const draftsApi = vi.hoisted(() => ({ readListingDraft: vi.fn(), saveListingDraft: vi.fn(), readSampleAmendment: vi.fn() }));
 vi.mock('@/api/sellerListingDraft', () => draftsApi);
 
 vi.mock('@/api/sellerWorkspace', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/api/sellerWorkspace')>()),
   ...sellerWorkspaceApi,
+}));
+
+const amendmentApi = vi.hoisted(() => ({
+  readSampleAmendmentSource: vi.fn(), readSampleAmendmentReview: vi.fn(), reviewSampleAmendment: vi.fn(),
+  approveListingReview: vi.fn(), readPreview: vi.fn(), lookupPreparation: vi.fn(),
+  readCurrentWorkspacePublication: vi.fn(), readPublicationPage: vi.fn(), readPublication: vi.fn(), publishListing: vi.fn(),
+}));
+vi.mock('@/api/sellerListingSource', async original => ({
+  ...await original<object>(), readSampleAmendmentSource: amendmentApi.readSampleAmendmentSource,
+}));
+vi.mock('@/api/sellerListingReview', async original => ({
+  ...await original<object>(), readSampleAmendmentReview: amendmentApi.readSampleAmendmentReview,
+  reviewSampleAmendment: amendmentApi.reviewSampleAmendment, approveListingReview: amendmentApi.approveListingReview,
+}));
+vi.mock('@/api/connector-seller-settings', async original => ({
+  ...await original<object>(), readPreview: amendmentApi.readPreview,
+}));
+vi.mock('@/api/sellerListingPreparation', async original => ({
+  ...await original<object>(), lookupPreparation: amendmentApi.lookupPreparation,
+}));
+vi.mock('@/api/sellerListingPublication', async original => ({
+  ...await original<object>(), readCurrentWorkspacePublication: amendmentApi.readCurrentWorkspacePublication,
+  readPublicationPage: amendmentApi.readPublicationPage, readPublication: amendmentApi.readPublication,
+  publishListing: amendmentApi.publishListing,
 }));
 
 async function openAwsSetup() {
@@ -855,5 +882,133 @@ describe('SellerWorkspacePage safety boundaries', () => {
     const firstKey = sellerWorkspaceApi.rotateSellerWorkspaceConnection.mock.calls[0][2];
     const secondKey = sellerWorkspaceApi.rotateSellerWorkspaceConnection.mock.calls[1][2];
     expect(secondKey === firstKey).toBe(reuseKey);
+  });
+});
+
+
+describe('published sample amendments in Seller Workspace', () => {
+  const available = {enabled: true, status: 'available', reason: 'enabled'} as const;
+  const capabilities = {...enabledCapabilities, review: available, samples: available, sample_amendments: available};
+  const disabledCapabilities = {...capabilities,
+    sample_amendments: {enabled: false, status: 'unavailable', reason: 'disabled'} as const};
+  const originalListing = {
+    id: 'original-publication', listing_id: 'original-listing', listing_version_id: 'base-version',
+    status: 'published', is_listed: true, title: 'Regional sales', slug: 'regional-sales',
+    published_at: '2026-12-05T00:00:00Z',
+  };
+  const draft = {draft_id: '2d48e8aa-d754-4407-a207-dd5fdf0be97a', purpose: 'sample_amendment', listing_id: originalListing.listing_id,
+    base_listing_version_id: originalListing.listing_version_id, version: 1,
+    content: {...emptyGuidedDraft, title: originalListing.title, sample_decision: 'none', sample_object_indices: []}};
+  const editor = () => screen.queryByRole('region', {name: 'Change free sample'});
+
+  beforeEach(() => {
+    vi.resetAllMocks();
+    window.history.replaceState(null, '', '/dashboard/seller-workspace?draft_id=2d48e8aa-d754-4407-a207-dd5fdf0be97a');
+    useAuthStore.setState({user: {id: 'sample-owner'} as User, token: 'sample-token'});
+    sellerWorkspaceApi.getSellerWorkspaceCapabilities.mockResolvedValue(capabilities);
+    sellerWorkspaceApi.listSellerWorkspaceConnections.mockResolvedValue([guidedConnection]);
+    vi.spyOn(nativeClient, 'get').mockResolvedValue({data: {items: [], cursor: null}});
+    draftsApi.readSampleAmendment.mockResolvedValue(draft);
+    amendmentApi.readSampleAmendmentSource.mockResolvedValue({version: 1, connection_current: true, content: {
+      connection_id: guidedConnection.id, connection_version: guidedConnection.version, version_mode: 'current',
+      objects: [{key: 'weekly/sales.csv', version_id: null, etag: 'etag', size: 32}],
+    }});
+    amendmentApi.readCurrentWorkspacePublication.mockResolvedValue(originalListing);
+    amendmentApi.readSampleAmendmentReview.mockResolvedValue({sample_files: []});
+    amendmentApi.readPreview.mockResolvedValue({version: 0, publication_version_id: originalListing.listing_version_id,
+      eligible_grant_ids: [], sample_available: false, grant_ids: [], profiles: []});
+    amendmentApi.readPublicationPage.mockResolvedValue({items: [originalListing], page: 0, has_more: false});
+  });
+
+  afterEach(() => {
+    cleanup();
+    window.history.replaceState(null, '', '/');
+    useAuthStore.setState({user: null, token: null});
+    vi.restoreAllMocks();
+  });
+
+  it('does not open a deep-linked draft when sample amendments are off', async () => {
+    sellerWorkspaceApi.getSellerWorkspaceCapabilities.mockResolvedValue(disabledCapabilities);
+    render(<SellerWorkspacePage />);
+    await screen.findByRole('heading', {name: originalListing.title});
+    expect(editor()).toBeNull();
+    expect(draftsApi.readSampleAmendment).not.toHaveBeenCalled();
+  });
+
+  it('closes the mounted editor when a focus refresh turns off sample amendments', async () => {
+    render(<SellerWorkspacePage />);
+    await screen.findByRole('heading', {name: 'Change free sample · Regional sales'});
+    sellerWorkspaceApi.getSellerWorkspaceCapabilities.mockResolvedValue(disabledCapabilities);
+    await act(async () => fireEvent(window, new Event('focus')));
+    expect(editor()).toBeNull();
+    await screen.findByRole('heading', {name: originalListing.title});
+    expect(screen.queryByRole('button', {name: 'Change free sample'})).toBeNull();
+  });
+
+  it('reopens the same URL-bound draft after a page reload', async () => {
+    const first = render(<SellerWorkspacePage />);
+    await screen.findByRole('heading', {name: 'Change free sample · Regional sales'});
+    first.unmount();
+    render(<SellerWorkspacePage />);
+    await screen.findByRole('heading', {name: 'Change free sample · Regional sales'});
+    expect(draftsApi.readSampleAmendment.mock.calls.map(([id]) => id)).toEqual([draft.draft_id, draft.draft_id]);
+    expect(new URLSearchParams(location.search).get('draft_id')).toBe(draft.draft_id);
+  });
+
+  it('closes a deep-linked editor and shows the disabled copy when the upload returns 404', async () => {
+    sellerWorkspaceApi.uploadWorkspaceSample.mockRejectedValue({
+      isAxiosError: true, response: {status: 404, data: {detail: 'Not Found'}},
+    });
+    render(<SellerWorkspacePage />);
+    fireEvent.click(await screen.findByRole('checkbox', {name: 'Offer sales.csv (file 1) as free sample'}));
+    sellerWorkspaceApi.getSellerWorkspaceCapabilities.mockResolvedValue(disabledCapabilities);
+    fireEvent.change(screen.getByLabelText('Upload sample sales.csv (file 1)'), {
+      target: {files: [new File(['sales'], 'sales.csv')]},
+    });
+    expect(await screen.findByText('Sample changes are currently unavailable.')).toBeTruthy();
+    expect(editor()).toBeNull();
+    expect(new URLSearchParams(location.search).has('draft_id')).toBe(false);
+  });
+
+  it('publishes the sample change and focuses the original listing with a success notice', async () => {
+    const binding = {purpose: 'sample_amendment', before: [], after: [], decision: 'none',
+      ai_preview: {enabled: false, consent_revision: 0, grant_ids: [], profile: null}};
+    const updated = {...originalListing, id: 'new-publication', listing_version_id: 'new-version', purpose: 'sample_amendment'};
+    amendmentApi.reviewSampleAmendment.mockResolvedValue({
+      fields: draft.content, approval_available: true, missing_fields: [],
+      rendered_html: '<h1>Review</h1>', review_hash: 'sample-review', draft_id: draft.draft_id,
+      confirmation_version: SAMPLE_AMENDMENT_CONFIRMATION, confirmation_statements: {},
+      sample_decision: 'none', sample_amendment: binding, sample_files: [],
+      sample_changes: {removed: [], retained: [], added_or_replaced: []},
+    });
+    const approval = {id: 'approval', draft_id: draft.draft_id, sample_amendment: binding};
+    amendmentApi.approveListingReview.mockResolvedValue(approval);
+    amendmentApi.readPublication.mockResolvedValue({publication_available: true, publication: null});
+    amendmentApi.lookupPreparation.mockResolvedValue({id: 'signed-preparation', status: 'signed', binding: {}, signing_required: false});
+    amendmentApi.publishListing.mockImplementation(async () => {
+      amendmentApi.readPublicationPage.mockResolvedValue({items: [
+        {...originalListing, id: 'other-publication', listing_id: 'other-listing', title: 'Other listing'}, updated,
+      ], page: 0, has_more: false});
+      return updated;
+    });
+
+    render(<SellerWorkspacePage />);
+    const review = await screen.findByRole<HTMLButtonElement>('button', {name: 'Review sample change'});
+    await waitFor(() => expect(review.disabled).toBe(false));
+    fireEvent.click(review);
+    fireEvent.load(await screen.findByTitle('Saved sample change review'));
+    fireEvent.click(screen.getByRole('checkbox', {name: 'I confirm all of the above.'}));
+    fireEvent.click(screen.getByRole('button', {name: 'Approve this review'}));
+    const publish = await screen.findByRole<HTMLButtonElement>('button', {name: 'Publish sample change'});
+    await waitFor(() => expect(publish.disabled).toBe(false));
+    fireEvent.click(publish);
+
+    expect(await screen.findByText('Free sample updated.')).toBeTruthy();
+    expect(editor()).toBeNull();
+    expect(new URLSearchParams(location.search).has('draft_id')).toBe(false);
+    const original = (await screen.findByRole('heading', {name: originalListing.title})).closest('li');
+    expect(original).toBeTruthy();
+    await waitFor(() => expect(document.activeElement).toBe(original));
+    expect(amendmentApi.publishListing).toHaveBeenCalledWith(approval, expect.any(String), expect.any(AbortSignal), 'signed-preparation');
   });
 });

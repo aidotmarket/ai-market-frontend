@@ -88,9 +88,11 @@ export function sampleAmendmentErrorCode(error: unknown): string | undefined {
   return typeof code === 'string' ? code.toLowerCase() : undefined;
 }
 
+export const SAMPLE_AMENDMENTS_DISABLED_MESSAGE = 'Sample changes are currently unavailable.';
+
 export function sampleAmendmentError(error: unknown, fallback: string): string {
   switch (sampleAmendmentErrorCode(error)) {
-    case 'sample_amendment_disabled': return 'Sample changes are currently unavailable.';
+    case 'sample_amendment_disabled': return SAMPLE_AMENDMENTS_DISABLED_MESSAGE;
     case 'sample_amendment_unavailable':
     case 'authority_confirmation_required':
     case 'authority_listing_stopped': return 'This listing is not eligible for a free sample change.';

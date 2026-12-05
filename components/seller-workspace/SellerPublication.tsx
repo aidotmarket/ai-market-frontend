@@ -15,7 +15,7 @@ import {readPublication,publishListing,type PublicationReceipt,type PublicationS
 import type {ApprovalReceipt} from '@/api/sellerListingReview';
 import {isCompleteLicenseSelection} from '@/api/listingLicenses';
 import {legalIdentityFailure,LEGAL_IDENTITY_SUPPORT_PATH} from '@/api/sellerLegalIdentity';
-export default function SellerPublication({approval,active,rendered,sampleCount=0,onPublished,onDisabled}:{approval:ApprovalReceipt;active:boolean;rendered:boolean;sampleCount?:number;onPublished?:(receipt:PublicationReceipt)=>void;onDisabled?:()=>void}) {
+export default function SellerPublication({approval,active,rendered,showSample,onPublished,onDisabled}:{approval:ApprovalReceipt;active:boolean;rendered:boolean;showSample?:boolean;onPublished?:(receipt:PublicationReceipt)=>void;onDisabled?:()=>void}) {
   const flow=useListingFlow();
   const amendment = !!approval.sample_amendment;
   const sessionIdentity=useAuthStore(authSessionIdentity);
@@ -81,10 +81,9 @@ export default function SellerPublication({approval,active,rendered,sampleCount=
     {approval.draft_id&&<SellerPreparation key={approval.id} approval={approval} active={active} onChange={setPreparation} onLoaded={setPreparationResolved} published={!!publication} onDisabled={onDisabled} publicationBlocked={!state||busy||publicationUnresolved}/>}
     {!state && !error && <p role="status" className="text-sm text-gray-600">Checking publication status…</p>}
     {publication ? <><p role="status" className="text-sm text-green-900">{publication.status==='published' && publication.is_listed?'Your listing is published and available in the marketplace.':'This review has been published, but the listing is hidden from search. Open Your listings to manage its availability.'}</p>
-      {approval.sample_decision==='member_files'&&<p className="text-sm text-gray-700">{sampleCount===0?'No free sample files':`${sampleCount} free sample ${sampleCount===1?'file is':'files are'} part of the purchased set.`}</p>}
       <a href={`/listings/${encodeURIComponent(publication.slug)}`} className="inline-block text-sm font-medium text-indigo-700 underline">View separately attributed current public display: {publication.title}</a>
       {approval.license_selection?.kind==='custom'&&<a href={`/listings/${encodeURIComponent(publication.slug)}`} className="text-sm text-indigo-700 underline">Open verified custom licence on listing</a>}
-      {publication.listing_id && <SellerAtAGlance listingId={publication.listing_id} slug={publication.slug} active={active} />}</> : state && <>
+      {publication.listing_id && <SellerAtAGlance listingId={publication.listing_id} slug={publication.slug} active={active} workspace showSample={showSample ?? amendment} showSampleCount />}</> : state && <>
       <p className="text-sm leading-6 text-gray-700">{amendment ? 'Publishing applies the approved free sample to this listing.' : 'Your approved listing is private. Publishing makes the approved description, tags, price and licence public. The files stay in your storage.'}</p>
       {approval.license_selection&&<p className="text-sm text-gray-700">{approval.license_selection.kind==='standard'?'Standard (recommended)':'My own licence'} · AI/ML training {approval.license_selection.ai_training?'allowed':'not allowed'} · covenant and authority {approval.license_selection.seller_acceptance.authority_confirmed?'confirmed':'not confirmed'}</p>}
       {state.publication_available ? <button type="button" onClick={publish} disabled={busy || !active || !rendered || stale || !licenseReady || (!!approval.draft_id && !preparationResolved) || (amendment && !preparation) || (!!preparation && preparation.status!=='signed')} className="rounded-lg bg-indigo-700 px-4 py-2.5 text-sm font-semibold text-white disabled:opacity-50">{busy?'Publishing…':amendment?'Publish sample change':'Publish this listing'}</button>:

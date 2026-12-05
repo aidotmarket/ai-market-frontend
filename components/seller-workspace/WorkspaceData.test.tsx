@@ -318,7 +318,7 @@ it('amends only the free sample against the frozen paid order and explicit draft
       connection_id: connection.id, connection_version: connection.version, version_mode: 'current',
       objects: [object, {...object, key: 'datasets/two.csv'}],
     },
-  }} indices={[0]} onSave={onSave} onVisibleChange={vi.fn()} controls={{
+  }} indices={[0]} uploadedIndices={[0]} onSave={onSave} onVisibleChange={vi.fn()} controls={{
     draftId: 'amendment-draft', onBusyChange: vi.fn(), onUploaded, onDisabled: vi.fn(),
   }} />);
   expect(screen.getByRole('columnheader', {name: 'Free sample'})).toBeTruthy();

@@ -163,9 +163,9 @@ function samePreviewChoice(left: SamplePreviewChoice, right: SamplePreviewChoice
     left.profile === right.profile && JSON.stringify(left.grant_ids) === JSON.stringify([...right.grant_ids].sort());
 }
 
-export async function readSampleAmendmentConsentRevision(
+export async function readSampleAmendmentReview(
   draftId: string, listingId: string, baseVersionId: string, signal: AbortSignal,
-): Promise<number> {
+): Promise<SampleAmendmentReview> {
   const review = await nativeRead<SampleAmendmentReview>('/seller-workspace/listing-review', {
     params: {draft_id: draftId}, signal,
   });
@@ -173,8 +173,15 @@ export async function readSampleAmendmentConsentRevision(
   if (review.purpose !== 'sample_amendment' || review.draft_id !== draftId ||
       review.listing_id !== listingId || review.base_listing_version_id !== baseVersionId ||
       typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 0)
-    throw new Error('Review consent revision could not be verified');
-  return revision;
+    throw new Error('Saved sample review could not be verified');
+  return review;
+}
+
+export async function readSampleAmendmentConsentRevision(
+  draftId: string, listingId: string, baseVersionId: string, signal: AbortSignal,
+): Promise<number> {
+  const review = await readSampleAmendmentReview(draftId, listingId, baseVersionId, signal);
+  return review.sample_amendment.ai_preview.consent_revision;
 }
 
 export async function reviewSampleAmendment(draft: SampleAmendmentDraft, choice: SamplePreviewChoice, signal: AbortSignal): Promise<SampleAmendmentReview> {

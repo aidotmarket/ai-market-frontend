@@ -114,14 +114,15 @@ export function sampleUploadRefusal(detail:unknown) {
 type AmendmentSampleControls = {
   draftId: string;
   onBusyChange: (busy: boolean) => void;
-  onUploaded: () => Promise<void>;
+  onUploaded: (index: number) => Promise<void>;
   onDisabled: () => void;
 };
 
-export function FrozenWorkspaceSampleSelection({connection, source, indices, onSave, onVisibleChange, controls}: {
+export function FrozenWorkspaceSampleSelection({connection, source, indices, uploadedIndices, onSave, onVisibleChange, controls}: {
   connection: SellerWorkspaceConnection;
   source: SourceRead;
   indices: number[];
+  uploadedIndices: number[];
   onSave: SaveSampleSelection;
   onVisibleChange: (indices: number[] | null) => void;
   controls: AmendmentSampleControls;
@@ -130,13 +131,13 @@ export function FrozenWorkspaceSampleSelection({connection, source, indices, onS
     source.content.objects.map(item => ({...item, last_modified: '', format_candidate: 'unknown'})), [source]);
   const initialIndices = useRef(indices);
   return <ObjectBrowser connection={connection} initialSelection={objects} sourceVersion={source.version}
-    sampleFilesAvailable initialSampleIndices={initialIndices.current} onSaveSampleSelection={onSave}
+    sampleFilesAvailable initialSampleIndices={initialIndices.current} initialUploadedIndices={uploadedIndices} onSaveSampleSelection={onSave}
     onVisibleSampleSelectionChange={onVisibleChange} sampleLimits={DEFAULT_LIMITS} amendment={controls} />;
 }
 
 function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVersion,sampleFilesAvailable,initialSampleIndices,
-  onSaveSampleSelection,onVisibleSampleSelectionChange,sampleLimits,amendment }: { connection: SellerWorkspaceConnection; initialSelection?: WorkspaceObject[]; onSaveSelection?: SaveSelection;
-  sourceVersion?:number;sampleFilesAvailable:boolean;initialSampleIndices:number[];onSaveSampleSelection?:SaveSampleSelection;onVisibleSampleSelectionChange?:(indices:number[]|null)=>void;sampleLimits:SampleLimits;amendment?:AmendmentSampleControls }) {
+  onSaveSampleSelection,onVisibleSampleSelectionChange,sampleLimits,amendment,initialUploadedIndices=initialSampleIndices }: { connection: SellerWorkspaceConnection; initialSelection?: WorkspaceObject[]; onSaveSelection?: SaveSelection;
+  sourceVersion?:number;sampleFilesAvailable:boolean;initialSampleIndices:number[];initialUploadedIndices?:number[];onSaveSampleSelection?:SaveSampleSelection;onVisibleSampleSelectionChange?:(indices:number[]|null)=>void;sampleLimits:SampleLimits;amendment?:AmendmentSampleControls }) {
   const flow=useListingFlow();
   const initial = useRef(initialSelection ?? []);
   const [savedSelection, setSavedSelection] = useState(JSON.stringify((initialSelection ?? []).map(objectIdentity)));
@@ -167,7 +168,7 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
   const sampleIndicesRef=useRef(sampleIndices);
   const initialSampleSignature=JSON.stringify(initialSampleIndices);
   const initialSelectionLength=initialSelection?.length??0;
-  const persistedRows=()=>Object.fromEntries(initialSampleIndices.map(index=>[index,{progress:100,uploaded:true,error:null}]));
+  const persistedRows=()=>Object.fromEntries(initialUploadedIndices.map(index=>[index,{progress:100,uploaded:true,error:null}]));
   const [sampleRows,setSampleRows]=useState<Record<number,SampleRow>>(persistedRows);
   const sampleRowsRef=useRef(sampleRows);
   const confirmedSampleIndices=useRef(initialSampleIndices);
@@ -181,8 +182,12 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
   useEffect(()=>{sampleIndicesRef.current=sampleIndices;},[sampleIndices]);
   useEffect(()=>{sampleRowsRef.current=sampleRows;},[sampleRows]);
   useEffect(()=>{saveSampleSelectionRef.current=onSaveSampleSelection;},[onSaveSampleSelection]);
-  useEffect(()=>{onVisibleSampleSelectionChange?.(sampleIndices);return()=>onVisibleSampleSelectionChange?.(null);},[sampleIndices,onVisibleSampleSelectionChange]);
-  useEffect(()=>{const next=(JSON.parse(initialSampleSignature) as number[]).filter(index=>index>=0&&index<initialSelectionLength);confirmedSampleIndices.current=next;sampleIndicesRef.current=next;setSampleIndices(next);setSampleRows(rows=>({...rows,...Object.fromEntries(next.map(index=>[index,{progress:100,uploaded:true,error:null}]))}));},[initialSampleSignature,initialSelectionLength]);
+  const selectionReady = !amendment || sampleIndices.every(index => sampleRows[index]?.uploaded);
+  useEffect(() => {
+    onVisibleSampleSelectionChange?.(selectionReady ? sampleIndices : null);
+    return () => onVisibleSampleSelectionChange?.(null);
+  }, [sampleIndices, selectionReady, onVisibleSampleSelectionChange]);
+  useEffect(()=>{const next=(JSON.parse(initialSampleSignature) as number[]).filter(index=>index>=0&&index<initialSelectionLength);confirmedSampleIndices.current=next;sampleIndicesRef.current=next;setSampleIndices(next);if (!frozen) setSampleRows(rows=>({...rows,...Object.fromEntries(next.map(index=>[index,{progress:100,uploaded:true,error:null}]))}));},[initialSampleSignature,initialSelectionLength,frozen]);
   useEffect(()=>{
     const previous=sourceVersionRef.current;sourceVersionRef.current=sourceVersion;
     if(previous===undefined||sourceVersion===undefined||previous===sourceVersion)return;
@@ -273,7 +278,7 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
       ? current.filter((item) => objectIdentity(item) !== objectIdentity(object))
       : current.length < MAX_SELECTION_FILES ? [...current, object] : current);
   };
-  const rollbackSampleIndices=()=>{const confirmed=[...confirmedSampleIndices.current];sampleIndicesRef.current=confirmed;setSampleIndices(confirmed);setSampleRows(rows=>Object.fromEntries(Object.entries(rows).filter(([index])=>confirmed.includes(Number(index)))));};
+  const rollbackSampleIndices=()=>{const confirmed=[...confirmedSampleIndices.current];sampleIndicesRef.current=confirmed;setSampleIndices(confirmed);if (!frozen) setSampleRows(rows=>Object.fromEntries(Object.entries(rows).filter(([index])=>confirmed.includes(Number(index)))));};
   const saveSampleIndices=async(indices:number[])=>{
     const save=saveSampleSelectionRef.current;if(!save)return;
     setSampleError(null);
@@ -299,15 +304,18 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
     setSampleBusy(busy);
     amendment.onBusyChange(busy);
   };
+  const saveUploadedSelection = (indices: number[]) => {
+    setAmendmentBusy(true);
+    void saveSampleIndices(indices.filter(index => sampleRowsRef.current[index]?.uploaded))
+      .catch(() => undefined).finally(() => { if (mounted.current) setAmendmentBusy(false); });
+  };
   const toggleSample=(index:number)=>{
     if (sampleBusyRef.current) return;
     const active=sampleIndicesRef.current.includes(index);
     if(active){
       const next=sampleIndicesRef.current.filter(value=>value!==index);
       sampleIndicesRef.current=next;setSampleIndices(next);
-      setAmendmentBusy(true);
-      void saveSampleIndices(next.filter(value=>sampleRowsRef.current[value]?.uploaded)).catch(()=>undefined)
-        .finally(()=>{if(mounted.current)setAmendmentBusy(false);});
+      saveUploadedSelection(next);
       return;
     }
     const item=initialSelection![index];
@@ -317,7 +325,12 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
     else if(sampleIndicesRef.current.reduce((sum,value)=>sum+initialSelection![value].size,0)+item.size>sampleLimits.max_total_bytes)refusal='SAMPLE_MAX_TOTAL_BYTES';
     if(refusal){const message=sampleUploadRefusal(refusal);setSampleError(message.copy);return;}
     const next=[...sampleIndicesRef.current,index].sort((a,b)=>a-b);sampleIndicesRef.current=next;
-    setSampleError(null);setSampleIndices(next);setSampleRows(rows=>({...rows,[index]:{progress:0,uploaded:false,error:null}}));
+    setSampleError(null);setSampleIndices(next);
+    if (amendment && sampleRowsRef.current[index]?.uploaded) {
+      saveUploadedSelection(next);
+    } else {
+      setSampleRows(rows=>({...rows,[index]:{progress:0,uploaded:false,error:null}}));
+    }
   };
   const uploadSample=async(index:number,file:File)=>{
     const uploadEpoch=sourceVersionRef.current;
@@ -325,12 +338,14 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
     const previouslySaved = !!sampleRowsRef.current[index]?.uploaded;
     setAmendmentBusy(true);
     setSampleRows(rows=>({...rows,[index]:{progress:0,uploaded:false,error:null}}));
+    let uploadConfirmed = false;
     try{
       await uploadWorkspaceSample(connection.id,uploadEpoch,index,file,createIdempotencyKey('sample-upload'),(loaded,total)=>{
         if(mounted.current&&sourceVersionRef.current===uploadEpoch)setSampleRows(rows=>({...rows,[index]:{...rows[index],progress:total?Math.min(100,Math.round(loaded/total*100)):0}}));
       }, ...(amendment ? [amendment.draftId] as const : []));
+      uploadConfirmed = true;
       if(!mounted.current||sourceVersionRef.current!==uploadEpoch)return;
-      await amendment?.onUploaded();
+      await amendment?.onUploaded(index);
       if(!mounted.current)return;
       const uploaded={progress:100,uploaded:true,error:null};sampleRowsRef.current={...sampleRowsRef.current,[index]:uploaded};setSampleRows(sampleRowsRef.current);
       const persisted=sampleIndicesRef.current.filter(value=>sampleRowsRef.current[value]?.uploaded).sort((a,b)=>a-b);
@@ -338,7 +353,11 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
     }catch(failure){
       if(!mounted.current||sourceVersionRef.current!==uploadEpoch)return;
       const detail=axios.isAxiosError(failure)?failure.response?.data?.detail:undefined;
-      if (amendment && sampleAmendmentErrorCode(failure) === 'sample_amendment_disabled') { amendment.onDisabled(); return; }
+      if (amendment && (sampleAmendmentErrorCode(failure) === 'sample_amendment_disabled' ||
+        (!uploadConfirmed && axios.isAxiosError(failure) && failure.response?.status === 404))) {
+        amendment.onDisabled();
+        return;
+      }
       if(!amendment&&axios.isAxiosError(failure)&&failure.response?.status===404&&detail!=='Sample source not found'){
         setSampleError('Sample uploads are not enabled here yet. Your selected files are saved privately. Continue preparing your listing without a sample.');return;
       }

@@ -244,11 +244,23 @@ it('retries the same withdrawal and assigns a new request ID when the approval I
 it('tells a seller with an ID-less preview to reload after the server refusal', async () => {
   vi.mocked(api.fetchSummaryPreview).mockResolvedValue({...preview, state: 'approved'});
   vi.mocked(api.withdrawSummary).mockRejectedValueOnce(new AxiosError('reload', undefined, undefined, undefined,
-    {status: 409, data: {detail: 'summary_approval_id_required'}} as never));
+    {status: 409, data: {detail: 'stale_summary_approval_reload_required'}} as never));
   render(<SellerAtAGlance listingId="listing" />);
   fireEvent.click(await screen.findByRole('button', {name: 'Withdraw'}));
   expect(await screen.findByRole('alert')).toHaveProperty('textContent', 'Reload the summary before withdrawing this approval.');
   expect(api.fetchSummaryPreview).toHaveBeenCalledTimes(1);
+});
+
+it.each([
+  {status: 422, detail: 'invalid_summary'},
+  {status: 422, detail: {message: 'Unrelated reload diagnostic'}},
+])('keeps unrelated withdrawal failures out of the missing-ID refusal (%j)', async ({status, detail}) => {
+  vi.mocked(api.fetchSummaryPreview).mockResolvedValue({...preview, state: 'approved'});
+  vi.mocked(api.withdrawSummary).mockRejectedValueOnce(new AxiosError('Request failed', undefined, undefined, undefined,
+    {status, data: {detail}} as never));
+  render(<SellerAtAGlance listingId="listing" />);
+  fireEvent.click(await screen.findByRole('button', {name: 'Withdraw'}));
+  expect((await screen.findByRole('alert')).textContent).not.toBe('Reload the summary before withdrawing this approval.');
 });
 
 it('uses the current Workspace sample set and hides it when the switch is off', async () => {

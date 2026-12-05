@@ -9,6 +9,8 @@ import {instrument,id,hash} from '@/tests/fixtures/seller-authority';
 import {createStandardSelection} from '@/api/listingLicenses';
 const api=vi.hoisted(()=>({readPublication:vi.fn(),publishListing:vi.fn()}));
 vi.mock('@/api/sellerListingPublication',()=>api);
+const summary = vi.hoisted(() => ({fetchSummaryPreview: vi.fn(), fetchBuyerSummary: vi.fn()}));
+vi.mock('@/lib/api', async original => ({...await original<object>(), ...summary}));
 const approval={id:'approval',review_hash:'a',render_hash:'b'} as ApprovalReceipt;
 const publication={title:'Retail',slug:'retail',status:'published',is_listed:true};
 afterEach(() => {
@@ -16,7 +18,7 @@ afterEach(() => {
   expect(screen.queryByPlaceholderText('Enter code')).toBeNull();
 });
 afterEach(()=>{cleanup();vi.restoreAllMocks();});
-beforeEach(()=>{vi.resetAllMocks();api.readPublication.mockResolvedValue({publication_available:true,publication:null});});
+beforeEach(()=>{vi.resetAllMocks();api.readPublication.mockResolvedValue({publication_available:true,publication:null});summary.fetchSummaryPreview.mockRejectedValue(new Error('No summary'));});
 it('requires a click and the approved render before publishing',async()=>{
   const view=render(<SellerPublication approval={approval} active rendered={false}/>);
   const button=await screen.findByRole('button',{name:'Publish this listing'});
@@ -73,16 +75,25 @@ it('maps identity 503 to retry without marking the approval stale',async()=>{
   expect((await screen.findByRole('alert')).textContent).toContain('Retry publishing');
   expect((screen.getByRole('button',{name:'Publish this listing'}) as HTMLButtonElement).disabled).toBe(false);
 });
-it('shows seller copy for the session-only approved free sample count',async()=>{
- const sampled={...approval,sample_decision:'member_files' as const};
- api.readPublication.mockResolvedValue({publication_available:false,publication});
- render(<SellerPublication approval={sampled} active rendered sampleCount={2}/>);
- expect(await screen.findByText('2 free sample files are part of the purchased set.')).toBeTruthy();
-});
-it('shows the zero-count sample branch',async()=>{
- const sampled={...approval,sample_decision:'member_files' as const};api.readPublication.mockResolvedValue({publication_available:false,publication});
- render(<SellerPublication approval={sampled} active rendered/>);
- expect(await screen.findByText('No free sample files')).toBeTruthy();
+it('uses the current Workspace sample count and preview and hides both when the switch turns off', async () => {
+  const sampled = {...approval, sample_decision: 'member_files' as const};
+  const receipt = {...publication, listing_id: 'workspace-listing'};
+  api.readPublication.mockResolvedValue({publication_available: false, publication: receipt});
+  summary.fetchSummaryPreview.mockResolvedValue({state: 'approved', at_a_glance: {}});
+  summary.fetchBuyerSummary.mockResolvedValue({at_a_glance: null, license_display: null, sample_files: [{
+    index: 0, key_basename: 'current.csv', size: 23, binding: 'size_only', state: 'available', url: '/sample/0',
+  }]});
+  const view = render(<SellerPublication approval={sampled} active rendered showSample />);
+  expect((await screen.findByRole('link', {name: 'current.csv'})).getAttribute('href')).toBe('/sample/0');
+  expect(screen.getByText('1 free sample file is part of the purchased set.')).toBeTruthy();
+  expect(screen.queryByText('Selected sample fields')).toBeNull();
+
+  view.rerender(<SellerPublication approval={sampled} active rendered showSample={false} />);
+  expect(screen.queryByRole('link', {name: 'current.csv'})).toBeNull();
+  expect(screen.queryByText('1 free sample file is part of the purchased set.')).toBeNull();
+  expect(screen.queryByText('Selected sample fields')).toBeNull();
+  expect(screen.getByText(/published and available/)).toBeTruthy();
+  expect(summary.fetchBuyerSummary).toHaveBeenCalledOnce();
 });
 it('keeps none-publication markup unchanged with the widened receipt',async()=>{
  api.readPublication.mockResolvedValue({publication_available:false,publication});

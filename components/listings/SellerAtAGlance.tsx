@@ -54,7 +54,7 @@ function SellerPreviewChrome({summary, selectedFields, manifestReceived, showSam
   </aside>;
 }
 
-export default function SellerAtAGlance({listingId, slug, active = true, revision = 0, showSample = true, workspace = false}: {listingId: string; slug?: string; active?: boolean; revision?: number; showSample?: boolean; workspace?: boolean}) {
+export default function SellerAtAGlance({listingId, slug, active = true, revision = 0, showSample = true, workspace = false, showSampleCount = false}: {listingId: string; slug?: string; active?: boolean; revision?: number; showSample?: boolean; workspace?: boolean; showSampleCount?: boolean}) {
   const [preview, setPreview] = useState<SummaryPreview | null>(null);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
@@ -121,12 +121,8 @@ export default function SellerAtAGlance({listingId, slug, active = true, revisio
       setPreview(null);
       const detail = axios.isAxiosError(failure) ? failure.response?.data?.detail : undefined;
       const code = typeof detail === 'string' ? detail : detail?.code;
-      if (action === 'withdraw' && !preview.approval_id && (
-        (typeof code === 'string' && /approval_id.*required|approval_id_missing/.test(code.toLowerCase())) ||
-        code === 'stale_summary_approval_reload_required' ||
-        /reload/i.test(typeof detail === 'string' ? detail : detail?.message ?? '') ||
-        (axios.isAxiosError(failure) && failure.response?.status === 422)
-      )) {
+      if (action === 'withdraw' && !preview.approval_id && axios.isAxiosError(failure) &&
+          failure.response?.status === 409 && code === 'stale_summary_approval_reload_required') {
         setError('Reload the summary before withdrawing this approval.');
       } else if (axios.isAxiosError(failure) && failure.response?.status === 409) {
         try {
@@ -143,6 +139,7 @@ export default function SellerAtAGlance({listingId, slug, active = true, revisio
     ...preview.at_a_glance,
     sample_availability: showSample ? currentSample?.at_a_glance?.sample_availability : undefined,
   });
+  const sampleCount = currentSample?.sample_files?.length ?? 0;
   const hasBuyerFields = hasSupportedSummaryFields(summary);
   const receiveManifest = useCallback((manifest: Manifest | null) => {
     setManifestReceived(manifest !== null);
@@ -154,6 +151,8 @@ export default function SellerAtAGlance({listingId, slug, active = true, revisio
     {busy && <p role="status">Loading summary…</p>}
     {message && <p role="status" className="text-sm text-gray-700">{message}</p>}
     {error && <p role="alert" className="text-sm text-red-800">{error}</p>}
+    {workspace && showSample && showSampleCount && currentSample &&
+      <p className="text-sm text-gray-700">{sampleCount === 0 ? 'No free sample files' : `${sampleCount} free sample ${sampleCount === 1 ? 'file is' : 'files are'} part of the purchased set.`}</p>}
     {preview && <>
       <p role="status" className="text-sm text-gray-700">{preview.state === 'approved' ? 'Approved original summary evidence. Current public licence display is separate.' : 'Review the summary and approve it to show it to buyers'}</p>
       {preview.state !== 'approved' && !hasBuyerFields && <p className="text-sm text-gray-700">Nothing to show buyers yet. Add more listing details or regenerate.</p>}

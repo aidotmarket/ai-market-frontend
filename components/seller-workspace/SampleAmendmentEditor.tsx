@@ -5,7 +5,8 @@ import {cancelSampleAmendment} from '@/api/sellerListingDraft';
 import {readSampleAmendmentSource, rebindSampleAmendmentSource, type SourceRead} from '@/api/sellerListingSource';
 import {readCurrentWorkspacePublication, type PublicationReceipt} from '@/api/sellerListingPublication';
 import {readPreview, nativeAuthError, type PreviewStatus} from '@/api/connector-seller-settings';
-import {readSampleAmendmentConsentRevision, reviewSampleAmendment, type SampleAmendmentReview, type SamplePreviewChoice} from '@/api/sellerListingReview';
+import {readSampleAmendmentConsentRevision, readSampleAmendmentReview, reviewSampleAmendment, type SampleAmendmentReview, type SamplePreviewChoice} from '@/api/sellerListingReview';
+import {fetchBuyerSummary} from '@/lib/api';
 import {sampleAmendmentError, sampleAmendmentErrorCode} from '@/lib/listing-action-error';
 import type {SellerWorkspaceConnection} from '@/api/sellerWorkspace';
 import NativeSellerAuth from '@/components/NativeSellerAuth';
@@ -37,6 +38,20 @@ async function readAmendmentConsent(draftId: string, listingId: string, baseVers
   }
 }
 
+async function readUploadedSampleIndices(draftId: string, publication: PublicationReceipt, signal: AbortSignal) {
+  try {
+    const review = await readSampleAmendmentReview(draftId, publication.listing_id, publication.listing_version_id, signal);
+    return review.sample_files.filter(file => file.state === 'available').map(file => file.index);
+  } catch (failure) {
+    // A connector proposal can contain indices without an asset. In that case the
+    // owner review cannot resolve the set, but the live listing still identifies retained assets.
+    if (sampleAmendmentErrorCode(failure) !== 'sample_selection_changed') throw failure;
+    if (!publication.is_listed) return [];
+    const current = await fetchBuyerSummary(publication.slug, signal);
+    return current.sample_files?.filter(file => file.state === 'available').map(file => file.index) ?? [];
+  }
+}
+
 export default function SampleAmendmentEditor({draftId, connections, onReturn, onDisabled}: {
   draftId: string;
   connections: SellerWorkspaceConnection[];
@@ -47,6 +62,7 @@ export default function SampleAmendmentEditor({draftId, connections, onReturn, o
   const [detailsRevision, setDetailsRevision] = useState(0);
   const [details, setDetails] = useState<AmendmentDetails | null>(null);
   const [choice, setChoice] = useState<SamplePreviewChoice>(emptyPreviewChoice(0));
+  const [uploadedIndices, setUploadedIndices] = useState<number[] | null>(null);
   const [visibleIndices, setVisibleIndices] = useState<number[] | null>(null);
   const [review, setReview] = useState<SampleAmendmentReview | null>(null);
   const [busy, setBusy] = useState(false);
@@ -64,6 +80,7 @@ export default function SampleAmendmentEditor({draftId, connections, onReturn, o
     const controller = new AbortController();
     lifetime.current = controller;
     setDetails(null);
+    setUploadedIndices(null);
     setError(null);
     setReview(null);
     setBusy(false);
@@ -78,6 +95,9 @@ export default function SampleAmendmentEditor({draftId, connections, onReturn, o
       if (signal.aborted) return;
       setDetails({source, publication, consent: null});
       if (!source?.connection_current || publication.listing_version_id !== baseVersionId) return;
+      const verifiedIndices = await readUploadedSampleIndices(draftId, publication, signal);
+      if (signal.aborted) return;
+      setUploadedIndices(verifiedIndices);
       const consent = await readAmendmentConsent(draftId, listingId, baseVersionId, signal);
       if (!signal.aborted) {
         setDetails({source, publication, consent});
@@ -155,7 +175,7 @@ export default function SampleAmendmentEditor({draftId, connections, onReturn, o
   return <section aria-label="Change free sample" className="space-y-5">
     <h2 className="text-xl font-semibold text-gray-900">Change free sample{draft?.content.title ? ` · ${draft.content.title}` : ''}</h2>
     {paused && <p className="text-sm text-gray-700">Your sample will appear when you resume sales.</p>}
-    {!details && !failure && <p role="status">Loading your saved sample draft…</p>}
+    {(!details || canEdit && uploadedIndices === null) && !failure && <p role="status">Loading your saved sample draft…</p>}
     {details && (movedBase || !eligibleState) && <p role="alert">This listing changed. Return to the listing to check its current status before starting a fresh sample change.</p>}
     {!!failure && !authError && <p role="alert" className="text-sm text-red-800">
       {sampleAmendmentError(failure, 'The sample change could not be completed. Refresh the draft or try again.')}
@@ -168,16 +188,19 @@ export default function SampleAmendmentEditor({draftId, connections, onReturn, o
         if (!signal.aborted) refresh();
       })}>Verify original paid files</button>
     </>}
-    {canEdit && !review && <fieldset disabled={busy || reloadRequired} className="space-y-5">
+    {canEdit && uploadedIndices !== null && !review && <fieldset disabled={busy || reloadRequired} className="space-y-5">
       <legend className="sr-only">Choose the resulting free sample</legend>
       <p className="text-sm text-gray-700">The paid file selection is fixed. Clear all free sample choices to remove the sample.</p>
-      <FrozenWorkspaceSampleSelection connection={connection} source={source} indices={indices} onSave={async next => {
+      <FrozenWorkspaceSampleSelection connection={connection} source={source} indices={indices} uploadedIndices={uploadedIndices} onSave={async next => {
         if (!next.length) setChoice(emptyPreviewChoice(consent?.version ?? 0));
         await saveSamples(next);
       }} onVisibleChange={setVisibleIndices} controls={{
         draftId, onBusyChange: setSampleBusy, onDisabled,
-        onUploaded: async () => {
-          try { await refreshAfterUpload(); }
+        onUploaded: async index => {
+          try {
+            await refreshAfterUpload();
+            setUploadedIndices(current => [...new Set([...(current ?? []), index])]);
+          }
           catch (failure) {
             setReloadRequired(true);
             throw failure;

@@ -22,13 +22,14 @@ import BuyButton from '@/components/BuyButton';
 import ListingPurchaseAdvisory from '@/components/ListingPurchaseAdvisory';
 import ListingPurchasePanel from '@/components/ListingPurchasePanel';
 import UsdcLargePurchaseRequest from '@/components/UsdcLargePurchaseRequest';
-import InquiryWidget from '@/components/InquiryWidget';
 import ScanFindingsBadge from '@/components/listings/ScanFindingsBadge';
 import BackendListingHtml from '@/components/BackendListingHtml';
 import ListingDocumentation from '@/components/listing/ListingDocumentation';
 import { selectListingDocumentation } from '@/lib/listingDocumentation';
 import FileBreakdown from './FileBreakdown';
-import SampleFiles, { type ListingWithSamples } from './SampleFiles';
+import type { ListingWithSamples } from './SampleFiles';
+import BuyerListingDisplay from '@/components/listings/BuyerListingDisplay';
+import {CurrentSampleFiles, ListingInquiry} from './CurrentSampleFiles';
 import ListingLicenseDisclosure from '@/components/ListingLicenseDisclosure';
 import PrePurchaseLicensor from '@/components/PrePurchaseLicensor';
 import ApprovedListingPreview from '@/components/ApprovedListingPreview';
@@ -162,14 +163,12 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
     ? {...listing.at_a_glance, sample_availability: undefined}
     : listing.at_a_glance;
   const [documents, versions] = await Promise.all([documentsPromise, fetchListingVersions(listing.id)]);
-  const sampleFiles = listing.sample_files;
   const {technical, pdf} = selectListingDocumentation(documents);
   const keyFields = atAGlanceSummary?.key_fields;
   const hasSummarySchema = keyFields?.provenance !== 'absent' && Array.isArray(keyFields?.value) && keyFields.value.length > 0;
   const schemaHref = schemaColumns.length ? '#listing-schema' : hasSummarySchema ? '#listing-key-fields' : undefined;
   const documentationHref = technical ? '#technical-documentation' : pdf ? '#listing-documentation' : undefined;
-  const hasPublicSampleFiles = !pendingSellerTerms && sampleFiles?.some((file) => file.state === 'available');
-  const emptyNotice = technical || pdf || hasPublicSampleFiles ? undefined
+  const emptyNotice = technical || pdf ? undefined
     : 'Want to check field names or whether a data dictionary is included? Use Ask a Question before you buy.';
   const hasVersionRows = versions.length > 0;
   const showVersionInventory = hasVersionRows && !pendingSellerTerms && !(approved && !listing.purchasable);
@@ -198,6 +197,8 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
         <span className="text-gray-900">{listing.title}</span>
       </nav>
 
+      <BuyerListingDisplay key={listing.id} slug={listing.slug} initialSummary={atAGlanceSummary} licenseDisplay={currentDisplay}
+        sampleFiles={pendingSellerTerms ? undefined : listing.sample_files}>
       <div className="group/listing grid grid-cols-1 lg:grid-cols-3 gap-8">
         {/* Main Content */}
         <div className="lg:col-span-2 space-y-8">
@@ -293,7 +294,7 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
           </div>}
           {listing.license_provenance && <p className="text-sm text-gray-600">seller previously indicated: {listing.license_provenance}</p>}
 
-          {!pendingSellerTerms && <SampleFiles files={sampleFiles} />}
+          {!pendingSellerTerms && <CurrentSampleFiles />}
 
           {/* Schema Info */}
           {(rowCount != null || schemaColumns.length > 0) && (
@@ -379,13 +380,13 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
           <PublisherCard publisher={listing.publisher} />
 
           {/* Inquiry Widget */}
-          <InquiryWidget
+          <ListingInquiry
             listingId={listing.id}
             listingSlug={listing.slug}
             listingTitle={listing.title}
             schemaHref={schemaHref}
             documentationHref={documentationHref}
-            sampleHref={hasPublicSampleFiles ? '#listing-sample-files' : pendingSellerTerms ? undefined : '#listing-sample-preview'}
+            showSample={!pendingSellerTerms}
           />
 
           {/* Non-custodial trust strip */}
@@ -404,6 +405,7 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
           </div>
         </div>
       </div>
+      </BuyerListingDisplay>
     </div>
     </CurrentDisplayFreshness>
   );

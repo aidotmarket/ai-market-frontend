@@ -3,7 +3,7 @@ import {CORRECTION_NOTICE, CORRECTION_NOTICE_BUYER} from '@/lib/publicPresentati
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 
 import type { ListingDetail, ListingVersion } from '@/types';
 import type {ListingDocument} from '@/types/listingDocuments';
@@ -30,12 +30,14 @@ const permanentRedirect = vi.fn(() => {
 const redirect = vi.fn();
 
 const fetchPublicListing = vi.fn();
+const fetchBuyerSummary = vi.fn();
 const fetchPublicListingDocuments = vi.fn<(listingId: string) => Promise<ListingDocument[]>>().mockResolvedValue([]);
 const fetchListingVersions = vi.fn();
 const fetchListingAccessWindowDays = vi.fn();
 const resolveListingUUID = vi.fn();
 const buyButtonProps = vi.hoisted(() => vi.fn());
 const usdcRequestProps = vi.hoisted(() => vi.fn());
+const inquiry = vi.hoisted(() => ({showLink: false}));
 const composition = vi.hoisted(() => ({
   enabled: false,
   atAGlanceProps: vi.fn(),
@@ -69,6 +71,7 @@ vi.mock('next/navigation', () => ({
 
 vi.mock('@/lib/api', () => ({
   fetchPublicListing,
+  fetchBuyerSummary,
   fetchPublicListingDocuments,
   fetchListingVersions,
   fetchListingAccessWindowDays,
@@ -83,7 +86,7 @@ vi.mock('@/components/BuyButton', () => ({
 }));
 
 vi.mock('@/components/InquiryWidget', () => ({
-  default: () => <div />,
+  default: ({sampleHref}: {sampleHref?: string}) => inquiry.showLink && sampleHref ? <a href={sampleHref}>View sample</a> : <div />,
 }));
 
 vi.mock('@/components/UsdcLargePurchaseRequest', () => ({
@@ -474,7 +477,6 @@ describe('real public listing route sample composition', () => {
 
     expect(within(document.body).getByRole('link', {name: 'sample.csv'}).getAttribute('href')).toBe('https://sample.example/sample.csv');
     expect(document.getElementById('listing-sample-files')?.querySelector('a')?.textContent).toBe('sample.csv');
-    expect(composition.sampleProps).toHaveBeenCalledWith(expect.objectContaining({emptyNotice: undefined}));
   });
 
   it('shows one availability notice when every sample file is unavailable', async () => {
@@ -970,10 +972,11 @@ describe('S1717 member_files and verification scope', () => {
     }
     const { createHash } = await import('node:crypto');
     const rendered_html = '<html><body><h1>Approved member files</h1></body></html>';
+    const sample_files = files.map((file, index) => ({ ...file, binding: index === 0 ? 'etag_md5' as const : 'size_only' as const }));
     return makeListing({
-      sample_files: files.map((file, index) => ({ ...file, binding: index === 0 ? 'etag_md5' : 'size_only' })),
+      sample_files,
       approved_presentation: {
-        presentation_version: 'seller-listing-review-v2', rendered_html,
+        presentation_version: 'seller-listing-review-v2', rendered_html, sample_files,
         render_hash: createHash('sha256').update(rendered_html).digest('hex'),
       },
     });
@@ -1095,13 +1098,69 @@ describe('S1717 member_files and verification scope', () => {
     });
   }
 
+  it('updates download labels, destinations and sample navigation on each return to the same buyer page', async () => {
+    document.body.innerHTML = '';
+    const original = await memberFilesListing('workspace');
+    const [first, removed] = original.sample_files!;
+    const replaced = {...first, key_basename: 'new-sales.csv'};
+    const listingWire = (files: ListingWithSamples['sample_files']) => ({
+      ...original, sample_files: files,
+      approved_presentation: {...original.approved_presentation, sample_files: files ?? []},
+    });
+    const actual = await vi.importActual<typeof import('@/lib/api')>('@/lib/api');
+    fetchBuyerSummary.mockImplementation(actual.fetchBuyerSummary);
+    const refresh = vi.fn().mockResolvedValueOnce(Response.json(listingWire([first])))
+      .mockResolvedValueOnce(Response.json(listingWire([replaced])))
+      .mockResolvedValueOnce(Response.json(listingWire([])));
+    vi.stubGlobal('fetch', (url: string, options: RequestInit) => url.endsWith(`/public/listings/${original.slug}`)
+      ? refresh(url, options) : Promise.resolve(new Response(null, {status: 404})));
+    fetchPublicListing.mockResolvedValue(original);
+    fetchListingVersions.mockResolvedValue([]);
+    inquiry.showLink = true;
+    const mounted = render(await ListingDetailPage({params: Promise.resolve({slug: original.slug})}));
+    const expectLink = (filename: string, url: string) => {
+      const link = screen.getByRole('link', {name: filename});
+      expect(link.textContent).toBe(filename);
+      expect(link.getAttribute('href')).toBe(url);
+    };
+    const restore = async () => {
+      await act(async () => fireEvent(window, Object.assign(new Event('pageshow'), {persisted: true})));
+    };
+    try {
+      expectLink(first.key_basename, first.url);
+      expectLink(removed.key_basename, removed.url);
+      expectLink('View sample', '#listing-sample-files');
+
+      await restore();
+      expect(screen.queryByRole('link', {name: removed.key_basename})).toBeNull();
+      expect(mounted.container.querySelector(`a[href="${removed.url}"]`)).toBeNull();
+      expectLink(first.key_basename, first.url);
+
+      await restore();
+      expect(screen.queryByRole('link', {name: first.key_basename})).toBeNull();
+      expectLink(replaced.key_basename, first.url);
+      expectLink('View sample', '#listing-sample-files');
+
+      await restore();
+      expect(screen.queryByRole('link', {name: replaced.key_basename})).toBeNull();
+      expect(mounted.container.querySelector(`a[href="${replaced.url}"]`)).toBeNull();
+      expectLink('View sample', '#listing-sample-preview');
+      expect(refresh.mock.calls.filter(([url]) => url.endsWith(`/public/listings/${original.slug}`))).toHaveLength(3);
+    } finally {
+      cleanup();
+      inquiry.showLink = false;
+      fetchBuyerSummary.mockReset();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it.each([
     ['middleware', []], ['direct', []], ['middleware', null], ['direct', undefined],
   ] as const)('shows removal on the first new %s read with current files %j', async (mode, files) => {
     const original = await memberFilesListing('workspace');
     const changed = {
       ...original, sample_files: files,
-      approved_presentation: {...original.approved_presentation, sample_files: original.sample_files},
+      approved_presentation: {...original.approved_presentation, sample_files: files === undefined ? original.sample_files : []},
     };
     vi.stubEnv('API_URL', 'https://backend.example');
     const actual = await vi.importActual<typeof import('@/lib/api')>('@/lib/api');

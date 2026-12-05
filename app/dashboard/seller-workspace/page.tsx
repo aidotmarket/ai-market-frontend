@@ -17,6 +17,7 @@ import SellerListingEditor from '@/components/seller-workspace/SellerListingEdit
 import SampleAmendmentEditor from '@/components/seller-workspace/SampleAmendmentEditor';
 import SavedListingEditor from '@/components/seller-workspace/SavedListingEditor';
 import VectoraizImport from '@/components/seller-workspace/VectoraizImport';
+import {SAMPLE_AMENDMENTS_DISABLED_MESSAGE} from '@/lib/listing-action-error';
 import {SellerListingDraftProvider} from '@/components/seller-workspace/SellerListingDraftStore';
 import { GuidedListingFlow, StepNext } from '@/components/seller-workspace/GuidedListingFlow';
 import SavedLicenseStep from '@/components/seller-workspace/SavedLicenseStep';
@@ -182,7 +183,7 @@ export default function SellerWorkspacePage() {
   const [view, setView] = useState<WorkspaceView>('storage');
   const [sampleDraftId, setSampleDraftId] = useState<string>();
   const [returnListingId, setReturnListingId] = useState<string>();
-  const [sampleNotice, setSampleNotice] = useState('');
+  const [sampleNotice, setSampleNotice] = useState<'published' | 'disabled'>();
   useEffect(() => {
     const readLocation = () => {
       const id = new URLSearchParams(window.location.search).get('draft_id');
@@ -209,7 +210,7 @@ export default function SellerWorkspacePage() {
     setReturnListingId(listingId);
     setPublicationsRefresh(value => value + 1);
     setOwnerListingsRefresh(value => value + 1);
-    setSampleNotice(published ? 'Free sample updated.' : '');
+    setSampleNotice(published ? 'published' : undefined);
   };
 
   const refreshSampleCapabilities = useCallback(async () => {
@@ -219,6 +220,10 @@ export default function SellerWorkspacePage() {
     } catch { /* The existing capability report remains authoritative until the next successful read. */ }
   }, []);
   const hideSampleAmendments = () => {
+    if (sampleDraftId) {
+      returnFromAmendment();
+      setSampleNotice('disabled');
+    }
     setCapabilities(current => current ? {...current, sample_amendments: null} : current);
     void refreshSampleCapabilities();
   };
@@ -693,14 +698,14 @@ export default function SellerWorkspacePage() {
       <WorkspaceOverview connections={currentConnections} view={view} onViewChange={navigate} />
       <WorkspacePanel active={view === 'data'} showReloadOnError crashPanel={showSavedData ? 'SavedWorkspaceData' : 'WorkspaceData'}>{showSavedData ? <SavedWorkspaceData connections={connections} enabled={isStorageDiscoveryAvailable(capabilities)} sampleLimits={DEFAULT_SAMPLE_LIMITS} /> : <WorkspaceData connections={connections} enabled={capabilities !== null && isStorageDiscoveryAvailable(capabilities)} />}</WorkspacePanel>
       <WorkspacePanel active={view === 'license'} showReloadOnError crashPanel="SavedLicenseStep"><SavedLicenseStep /></WorkspacePanel>
-      <WorkspacePanel active={view === 'publish'}><GuidedPublishStep active={view === 'publish'} /></WorkspacePanel>
+      <WorkspacePanel active={view === 'publish'}><GuidedPublishStep active={view === 'publish'} showSample={sampleFilesAvailable} /></WorkspacePanel>
       <WorkspacePanel active={view === 'listing'} showReloadOnError crashPanel={showSavedListing ? 'SavedListingEditor' : 'SellerListingEditor'}>{showSavedListing ? <SavedListingEditor active={view === 'listing'} assistant={capabilities.listing_assistant?.enabled && capabilities.listing_assistant.status === 'available' ? listingAssistant : undefined} /> : <SellerListingEditor active={view === 'listing'} assistant={capabilities?.master.enabled && capabilities.listing_assistant?.enabled && capabilities.listing_assistant.status === 'available' ? listingAssistant : undefined} />}</WorkspacePanel>
       <WorkspacePanel active={view === 'manage'}>
-        {sampleNotice && <p role="status" className="mb-3 text-sm text-green-900">{sampleNotice}</p>}
+        {sampleNotice && <p role="status" className="mb-3 text-sm text-green-900">{sampleNotice === 'published' ? 'Free sample updated.' : SAMPLE_AMENDMENTS_DISABLED_MESSAGE}</p>}
         <SellerPublications active={view === 'manage' && !showAmendment} refresh={publicationsRefresh}
         sampleFilesAvailable={sampleFilesAvailable} sampleAmendmentsAvailable={sampleAmendmentsAvailable}
-        onAmendment={id => {setSampleNotice('');setAmendmentLocation(id);}} onSamplesDisabled={hideSampleAmendments}
-        returnListingId={returnListingId} returnAfterPublication={!!sampleNotice}
+        onAmendment={id => {setSampleNotice(undefined);setAmendmentLocation(id);}} onSamplesDisabled={hideSampleAmendments}
+        returnListingId={returnListingId} returnAfterPublication={sampleNotice === 'published'}
         onRefreshOwnerListings={() => {setOwnerListingsRefresh(value => value + 1);void refreshSampleCapabilities();}}
         enabled={capabilities?.master.enabled === true && capabilities.review?.enabled === true && capabilities.review.status === 'available'} /></WorkspacePanel>
       <WorkspacePanel active={view === 'review'}><SellerReview active={view === 'review'} enabled={capabilities?.master.enabled === true && capabilities.review?.enabled === true && capabilities.review.status === 'available'} /></WorkspacePanel>
