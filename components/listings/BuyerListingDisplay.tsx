@@ -6,6 +6,7 @@ import type {PublicSampleFile} from '@/app/listings/[slug]/SampleFiles';
 
 type Display = Awaited<ReturnType<typeof fetchBuyerSummary>>;
 const cleared: Display = {at_a_glance: null, license_display: null};
+const keepSampleFiles = (previous: Display): Display => ({...cleared, sample_files: previous.sample_files});
 const Context = createContext<Display | null>(null);
 
 export function useBuyerListingDisplay() {
@@ -32,7 +33,7 @@ export default function BuyerListingDisplay({slug, initialSummary, licenseDispla
     setDisplay(initial);
     async function refresh() {
       if (document.visibilityState === 'hidden' || current) return;
-      setDisplay(cleared);
+      setDisplay(keepSampleFiles);
       const controller = new AbortController(); current = controller;
       // Clear even if the transport fails to settle when aborted.
       const requestTimeout = setTimeout(() => {
@@ -52,7 +53,7 @@ export default function BuyerListingDisplay({slug, initialSummary, licenseDispla
       }
     }
     function visibility() {
-      if (document.visibilityState === 'hidden') {current?.abort(); current = null; clearTimeout(timeout); setDisplay(cleared);}
+      if (document.visibilityState === 'hidden') {current?.abort(); current = null; clearTimeout(timeout); setDisplay(keepSampleFiles);}
       if (document.visibilityState === 'visible') void refresh();
     }
     function restore(event: PageTransitionEvent) {

@@ -113,8 +113,10 @@ export function sampleUploadRefusal(detail:unknown) {
 
 type AmendmentSampleControls = {
   draftId: string;
+  preserveUnverifiedSelections?: boolean;
   onBusyChange: (busy: boolean) => void;
   onUploaded: (index: number) => Promise<void>;
+  onSourceChanged: () => void;
   onDisabled: () => void;
 };
 
@@ -182,6 +184,14 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
   useEffect(()=>{sampleIndicesRef.current=sampleIndices;},[sampleIndices]);
   useEffect(()=>{sampleRowsRef.current=sampleRows;},[sampleRows]);
   useEffect(()=>{saveSampleSelectionRef.current=onSaveSampleSelection;},[onSaveSampleSelection]);
+  useEffect(() => {
+    if (!frozen) return;
+    setSampleRows(rows => {
+      const verified = initialUploadedIndices.filter(index => !rows[index]?.uploaded);
+      if (!verified.length) return rows;
+      return {...rows, ...Object.fromEntries(verified.map(index => [index, {progress: 100, uploaded: true, error: null}]))};
+    });
+  }, [frozen, initialUploadedIndices]);
   const selectionReady = !amendment || sampleIndices.every(index => sampleRows[index]?.uploaded);
   useEffect(() => {
     onVisibleSampleSelectionChange?.(selectionReady ? sampleIndices : null);
@@ -304,9 +314,14 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
     setSampleBusy(busy);
     amendment.onBusyChange(busy);
   };
-  const saveUploadedSelection = (indices: number[]) => {
+  // A paused listing has no public projection to identify retained assets.
+  // Keep its saved choices while their backing is unresolved.
+  const persistableSampleIndices = (indices: number[]) => indices.filter(index =>
+    sampleRowsRef.current[index]?.uploaded ||
+    (amendment?.preserveUnverifiedSelections && confirmedSampleIndices.current.includes(index)));
+  const saveAmendmentSelection = (indices: number[]) => {
     setAmendmentBusy(true);
-    void saveSampleIndices(indices.filter(index => sampleRowsRef.current[index]?.uploaded))
+    void saveSampleIndices(persistableSampleIndices(indices))
       .catch(() => undefined).finally(() => { if (mounted.current) setAmendmentBusy(false); });
   };
   const toggleSample=(index:number)=>{
@@ -315,7 +330,7 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
     if(active){
       const next=sampleIndicesRef.current.filter(value=>value!==index);
       sampleIndicesRef.current=next;setSampleIndices(next);
-      saveUploadedSelection(next);
+      saveAmendmentSelection(next);
       return;
     }
     const item=initialSelection![index];
@@ -327,7 +342,7 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
     const next=[...sampleIndicesRef.current,index].sort((a,b)=>a-b);sampleIndicesRef.current=next;
     setSampleError(null);setSampleIndices(next);
     if (amendment && sampleRowsRef.current[index]?.uploaded) {
-      saveUploadedSelection(next);
+      saveAmendmentSelection(next);
     } else {
       setSampleRows(rows=>({...rows,[index]:{progress:0,uploaded:false,error:null}}));
     }
@@ -348,13 +363,19 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
       await amendment?.onUploaded(index);
       if(!mounted.current)return;
       const uploaded={progress:100,uploaded:true,error:null};sampleRowsRef.current={...sampleRowsRef.current,[index]:uploaded};setSampleRows(sampleRowsRef.current);
-      const persisted=sampleIndicesRef.current.filter(value=>sampleRowsRef.current[value]?.uploaded).sort((a,b)=>a-b);
+      const persisted=persistableSampleIndices(sampleIndicesRef.current).sort((a,b)=>a-b);
       await saveSampleIndices(persisted);
     }catch(failure){
       if(!mounted.current||sourceVersionRef.current!==uploadEpoch)return;
       const detail=axios.isAxiosError(failure)?failure.response?.data?.detail:undefined;
+      const uploadNotFound = !uploadConfirmed && axios.isAxiosError(failure) && failure.response?.status === 404;
+      if (amendment && uploadNotFound && detail === 'Sample source not found') {
+        setAmendmentBusy(false);
+        amendment.onSourceChanged();
+        return;
+      }
       if (amendment && (sampleAmendmentErrorCode(failure) === 'sample_amendment_disabled' ||
-        (!uploadConfirmed && axios.isAxiosError(failure) && failure.response?.status === 404))) {
+        (uploadNotFound && detail === 'Not Found'))) {
         amendment.onDisabled();
         return;
       }

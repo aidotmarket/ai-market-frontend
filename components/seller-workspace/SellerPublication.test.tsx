@@ -2,7 +2,8 @@
 import {act,cleanup,fireEvent,render,screen,waitFor} from '@testing-library/react';
 import {afterEach,beforeEach,expect,it,vi} from 'vitest';
 import SellerPublication from './SellerPublication';
-import type {ApprovalReceipt} from '@/api/sellerListingReview';
+import SellerApproval from './SellerApproval';
+import type {ApprovalReceipt, ListingReview} from '@/api/sellerListingReview';
 import {nativeClient} from '@/api/connector-seller-settings';
 import {useAuthStore} from '@/store/auth';
 import {instrument,id,hash} from '@/tests/fixtures/seller-authority';
@@ -75,20 +76,21 @@ it('maps identity 503 to retry without marking the approval stale',async()=>{
   expect((await screen.findByRole('alert')).textContent).toContain('Retry publishing');
   expect((screen.getByRole('button',{name:'Publish this listing'}) as HTMLButtonElement).disabled).toBe(false);
 });
-it('uses the current Workspace sample count and preview and hides both when the switch turns off', async () => {
+it('shows the current sample count and preview on a first-publication receipt when samples are enabled', async () => {
   const sampled = {...approval, sample_decision: 'member_files' as const};
+  const review = {approval: sampled, confirmation_version: 'seller-listing-confirmation-v2'} as ListingReview;
   const receipt = {...publication, listing_id: 'workspace-listing'};
   api.readPublication.mockResolvedValue({publication_available: false, publication: receipt});
   summary.fetchSummaryPreview.mockResolvedValue({state: 'approved', at_a_glance: {}});
   summary.fetchBuyerSummary.mockResolvedValue({at_a_glance: null, license_display: null, sample_files: [{
     index: 0, key_basename: 'current.csv', size: 23, binding: 'size_only', state: 'available', url: '/sample/0',
   }]});
-  const view = render(<SellerPublication approval={sampled} active rendered showSample />);
+  const view = render(<SellerApproval review={review} active rendered showSample />);
   expect((await screen.findByRole('link', {name: 'current.csv'})).getAttribute('href')).toBe('/sample/0');
   expect(screen.getByText('1 free sample file is part of the purchased set.')).toBeTruthy();
   expect(screen.queryByText('Selected sample fields')).toBeNull();
 
-  view.rerender(<SellerPublication approval={sampled} active rendered showSample={false} />);
+  view.rerender(<SellerApproval review={review} active rendered showSample={false} />);
   expect(screen.queryByRole('link', {name: 'current.csv'})).toBeNull();
   expect(screen.queryByText('1 free sample file is part of the purchased set.')).toBeNull();
   expect(screen.queryByText('Selected sample fields')).toBeNull();

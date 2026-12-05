@@ -319,7 +319,7 @@ it('amends only the free sample against the frozen paid order and explicit draft
       objects: [object, {...object, key: 'datasets/two.csv'}],
     },
   }} indices={[0]} uploadedIndices={[0]} onSave={onSave} onVisibleChange={vi.fn()} controls={{
-    draftId: 'amendment-draft', onBusyChange: vi.fn(), onUploaded, onDisabled: vi.fn(),
+    draftId: 'amendment-draft', onBusyChange: vi.fn(), onUploaded, onSourceChanged: vi.fn(), onDisabled: vi.fn(),
   }} />);
   expect(screen.getByRole('columnheader', {name: 'Free sample'})).toBeTruthy();
   expect(api.listWorkspaceObjects).not.toHaveBeenCalled();

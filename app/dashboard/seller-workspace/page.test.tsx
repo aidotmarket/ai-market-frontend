@@ -21,7 +21,7 @@ const sellerWorkspaceApi = vi.hoisted(() => ({
   verifySellerWorkspaceConnection: vi.fn(),
   uploadWorkspaceSample: vi.fn(),
 }));
-const draftsApi = vi.hoisted(() => ({ readListingDraft: vi.fn(), saveListingDraft: vi.fn(), readSampleAmendment: vi.fn() }));
+const draftsApi = vi.hoisted(() => ({ readListingDraft: vi.fn(), saveListingDraft: vi.fn(), readSampleAmendment: vi.fn(), saveSampleAmendment: vi.fn() }));
 vi.mock('@/api/sellerListingDraft', () => draftsApi);
 
 vi.mock('@/api/sellerWorkspace', async (importOriginal) => ({
@@ -30,12 +30,13 @@ vi.mock('@/api/sellerWorkspace', async (importOriginal) => ({
 }));
 
 const amendmentApi = vi.hoisted(() => ({
-  readSampleAmendmentSource: vi.fn(), readSampleAmendmentReview: vi.fn(), reviewSampleAmendment: vi.fn(),
+  readSampleAmendmentSource: vi.fn(), rebindSampleAmendmentSource: vi.fn(), readSampleAmendmentReview: vi.fn(), reviewSampleAmendment: vi.fn(),
   approveListingReview: vi.fn(), readPreview: vi.fn(), lookupPreparation: vi.fn(),
   readCurrentWorkspacePublication: vi.fn(), readPublicationPage: vi.fn(), readPublication: vi.fn(), publishListing: vi.fn(),
 }));
 vi.mock('@/api/sellerListingSource', async original => ({
   ...await original<object>(), readSampleAmendmentSource: amendmentApi.readSampleAmendmentSource,
+  rebindSampleAmendmentSource: amendmentApi.rebindSampleAmendmentSource,
 }));
 vi.mock('@/api/sellerListingReview', async original => ({
   ...await original<object>(), readSampleAmendmentReview: amendmentApi.readSampleAmendmentReview,
@@ -955,7 +956,72 @@ describe('published sample amendments in Seller Workspace', () => {
     expect(new URLSearchParams(location.search).get('draft_id')).toBe(draft.draft_id);
   });
 
-  it('closes a deep-linked editor and shows the disabled copy when the upload returns 404', async () => {
+  it('keeps the paused proposal during upload and verifies the retained copy before and after reload', async () => {
+    amendmentApi.readCurrentWorkspacePublication.mockResolvedValue({...originalListing, status: 'unlisted', is_listed: false});
+    const source = await amendmentApi.readSampleAmendmentSource();
+    amendmentApi.readSampleAmendmentSource.mockResolvedValue({...source, content: {...source.content,
+      objects: [...source.content.objects, {key: 'weekly/new.csv', version_id: null, etag: 'new-etag', size: 32}],
+    }});
+    let savedDraft = {...draft, content: {...draft.content, sample_decision: 'member_files', sample_object_indices: [0, 1]}};
+    const revision = () => ({...savedDraft, version: savedDraft.version + 1});
+    let uploaded = false;
+    draftsApi.readSampleAmendment.mockImplementation(async () => savedDraft);
+    draftsApi.saveSampleAmendment.mockImplementation(async (_baseline, indices: number[]) => {
+      if (JSON.stringify(indices) !== JSON.stringify(savedDraft.content.sample_object_indices)) {
+        savedDraft = {...revision(), content: {...savedDraft.content, sample_object_indices: indices}};
+      }
+      return savedDraft;
+    });
+    amendmentApi.readSampleAmendmentReview.mockImplementation(async () => {
+      if (!uploaded) throw {response: {status: 409, data: {detail: {code: 'sample_selection_changed'}}}};
+      return {sample_files: savedDraft.content.sample_object_indices.map(index => ({index, state: 'available'}))};
+    });
+    sellerWorkspaceApi.createIdempotencyKey.mockReturnValue('sample-upload-key');
+    sellerWorkspaceApi.uploadWorkspaceSample.mockImplementation(async () => {
+      uploaded = true;
+      savedDraft = revision();
+    });
+
+    const first = render(<SellerWorkspacePage />);
+    const review = await screen.findByRole<HTMLButtonElement>('button', {name: 'Review sample change'});
+    expect(review.disabled).toBe(true);
+    fireEvent.change(screen.getByLabelText('Upload sample new.csv (file 2)'), {
+      target: {files: [new File(['sales'], 'new.csv')]},
+    });
+    await waitFor(() => expect(review.disabled).toBe(false));
+    expect(draftsApi.saveSampleAmendment).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({version: 2}), [0, 1], expect.any(String), expect.any(AbortSignal),
+    );
+
+    first.unmount();
+    render(<SellerWorkspacePage />);
+    const reopenedReview = await screen.findByRole<HTMLButtonElement>('button', {name: 'Review sample change'});
+    await waitFor(() => expect(reopenedReview.disabled).toBe(false));
+    expect(screen.getAllByRole<HTMLInputElement>('checkbox', {name: /as free sample/}).map(box => box.checked)).toEqual([true, true]);
+    expect(screen.queryByText('Upload local copy')).toBeNull();
+    expect(sellerWorkspaceApi.uploadWorkspaceSample).toHaveBeenCalledExactlyOnceWith(
+      guidedConnection.id, 1, 1, expect.any(File), 'sample-upload-key', expect.any(Function), draft.draft_id,
+    );
+  });
+
+  it('keeps the deep-linked draft and offers connection recovery when the upload source is stale', async () => {
+    sellerWorkspaceApi.uploadWorkspaceSample.mockRejectedValue({
+      isAxiosError: true, response: {status: 404, data: {detail: 'Sample source not found'}},
+    });
+    render(<SellerWorkspacePage />);
+    fireEvent.click(await screen.findByRole('checkbox', {name: 'Offer sales.csv (file 1) as free sample'}));
+    fireEvent.change(screen.getByLabelText('Upload sample sales.csv (file 1)'), {
+      target: {files: [new File(['sales'], 'sales.csv')]},
+    });
+    const recover = await screen.findByRole('button', {name: 'Verify original paid files'});
+    await act(async () => fireEvent.click(recover));
+    expect(amendmentApi.rebindSampleAmendmentSource).toHaveBeenCalledWith(draft.draft_id, expect.any(AbortSignal));
+    expect(editor()).toBeTruthy();
+    expect(new URLSearchParams(location.search).get('draft_id')).toBe(draft.draft_id);
+    expect(screen.queryByText('Sample changes are currently unavailable.')).toBeNull();
+  });
+
+  it('closes a deep-linked editor and shows the disabled copy when the upload switch is off', async () => {
     sellerWorkspaceApi.uploadWorkspaceSample.mockRejectedValue({
       isAxiosError: true, response: {status: 404, data: {detail: 'Not Found'}},
     });

@@ -17,7 +17,7 @@ import { useOptionalSellerListingDraft } from './SellerListingDraftStore';
 import { PolishApprovalRecovery } from './PolishApprovalRecovery';
 import { pendingPolishAccept, usePendingPolishAccept } from './pendingPolishAccept';
 
-export default function SellerApproval({review, active, rendered,disabled=false,onPublished,onDisabled}: {review: ListingReview; active: boolean; rendered: boolean;disabled?:boolean;onPublished?:(receipt:PublicationReceipt)=>void;onDisabled?:()=>void}) {
+export default function SellerApproval({review, active, rendered,disabled=false,showSample,onPublished,onDisabled}: {review: ListingReview; active: boolean; rendered: boolean;disabled?:boolean;showSample?:boolean;onPublished?:(receipt:PublicationReceipt)=>void;onDisabled?:()=>void}) {
   const flow=useListingFlow();
   const draftStore = useOptionalSellerListingDraft();
   const polishEnabled = listingPolishEnabled();
@@ -86,7 +86,7 @@ export default function SellerApproval({review, active, rendered,disabled=false,
   }
   const sampleFiles=typeof review.sample_status==='object'?review.sample_status.files:[];
   const covenantStatus=signoffAtLicence&&covenantConfirmed&&<CovenantConfirmationStatus confirmedAt={review.covenant_confirmed_at}/>;
-  if (receipt) return <><p role="status" className="rounded-xl border border-green-200 bg-green-50 p-5 text-sm text-green-900">Review approved and saved.</p>{covenantStatus}{!flow&&<SellerPublication key={receipt.id} approval={receipt} active={active} rendered={rendered} onPublished={onPublished} onDisabled={onDisabled} />}</>;
+  if (receipt) return <><p role="status" className="rounded-xl border border-green-200 bg-green-50 p-5 text-sm text-green-900">Review approved and saved.</p>{covenantStatus}{!flow&&<SellerPublication key={receipt.id} approval={receipt} active={active} rendered={rendered} showSample={showSample} onPublished={onPublished} onDisabled={onDisabled} />}</>;
   return <><form onSubmit={approve} className="space-y-5 rounded-xl border border-gray-200 bg-white p-5 sm:p-6">
     <fieldset disabled={busy || !active || stale || disabled || !!polishRefusal} className="space-y-4"><legend className="text-lg font-semibold text-gray-900">Confirm this review</legend>
       {review.source_page&&<p className="text-sm font-medium text-gray-900">Files included ({review.source_page.total_count.toLocaleString('en')})</p>}

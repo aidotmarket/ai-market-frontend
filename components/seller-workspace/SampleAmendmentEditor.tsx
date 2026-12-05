@@ -192,10 +192,20 @@ export default function SampleAmendmentEditor({draftId, connections, onReturn, o
       <legend className="sr-only">Choose the resulting free sample</legend>
       <p className="text-sm text-gray-700">The paid file selection is fixed. Clear all free sample choices to remove the sample.</p>
       <FrozenWorkspaceSampleSelection connection={connection} source={source} indices={indices} uploadedIndices={uploadedIndices} onSave={async next => {
+        const signal = lifetime.current?.signal;
         if (!next.length) setChoice(emptyPreviewChoice(consent?.version ?? 0));
         await saveSamples(next);
+        if (paused && signal && !signal.aborted && next.some(index => !uploadedIndices.includes(index))) {
+          try {
+            const verified = await readUploadedSampleIndices(draftId, details.publication, signal);
+            if (!signal.aborted) setUploadedIndices(current => [...new Set([...(current ?? []), ...verified])]);
+          } catch (failure) {
+            if (!signal.aborted) setError(failure);
+          }
+        }
       }} onVisibleChange={setVisibleIndices} controls={{
-        draftId, onBusyChange: setSampleBusy, onDisabled,
+        draftId, preserveUnverifiedSelections: paused, onBusyChange: setSampleBusy, onDisabled,
+        onSourceChanged: () => setDetails({...details, source: {...source, connection_current: false}}),
         onUploaded: async index => {
           try {
             await refreshAfterUpload();

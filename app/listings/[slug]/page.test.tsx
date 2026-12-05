@@ -1109,7 +1109,8 @@ describe('S1717 member_files and verification scope', () => {
     });
     const actual = await vi.importActual<typeof import('@/lib/api')>('@/lib/api');
     fetchBuyerSummary.mockImplementation(actual.fetchBuyerSummary);
-    const refresh = vi.fn().mockResolvedValueOnce(Response.json(listingWire([first])))
+    let completeRefresh!: (response: Response) => void;
+    const refresh = vi.fn().mockReturnValueOnce(new Promise<Response>(resolve => {completeRefresh = resolve;}))
       .mockResolvedValueOnce(Response.json(listingWire([replaced])))
       .mockResolvedValueOnce(Response.json(listingWire([])));
     vi.stubGlobal('fetch', (url: string, options: RequestInit) => url.endsWith(`/public/listings/${original.slug}`)
@@ -1132,6 +1133,9 @@ describe('S1717 member_files and verification scope', () => {
       expectLink('View sample', '#listing-sample-files');
 
       await restore();
+      expectLink(removed.key_basename, removed.url);
+      expectLink('View sample', '#listing-sample-files');
+      await act(async () => completeRefresh(Response.json(listingWire([first]))));
       expect(screen.queryByRole('link', {name: removed.key_basename})).toBeNull();
       expect(mounted.container.querySelector(`a[href="${removed.url}"]`)).toBeNull();
       expectLink(first.key_basename, first.url);
