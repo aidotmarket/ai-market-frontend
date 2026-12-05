@@ -1,9 +1,10 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { AxiosError } from 'axios';
-import { acceptTerms, getCurrentTerms, type TermsAcceptanceContext, type TermsPartyContext } from '@/api/legal';
+import { acceptTerms, getCurrentTerms, type CurrentTerms, type TermsAcceptanceContext, type TermsPartyContext } from '@/api/legal';
+import { isTermsVersion, usesCardProceedsTerms, type TermsVersion } from '@/lib/termsVersion';
 import { TERMS_1_2_BOX_1, TERMS_1_2_BOX_3 } from './terms12Copy';
 import CountrySelect from '@/components/CountrySelect';
 import { useAuthStore } from '@/store/auth';
@@ -11,6 +12,25 @@ import { useAuthStore } from '@/store/auth';
 const ACK_BOX_1 = 'I understand ai.market is non-custodial. It never touches, stores, or moves the data. It is not a party to any transaction, it does not mediate deals, and it does not guarantee that any dataset is accurate, lawful, or fit for purpose. The deal and its risks are between the buyer and the seller.';
 const ACK_BOX_2 = 'I understand that if I am introduced to a counterparty through ai.market, I must complete that transaction on ai.market. Taking it off the platform within 24 months is a breach of these Terms, and ai.market may pursue the remedies available to it under these Terms and the law.';
 const ACK_BOX_3 = 'I understand that disputes are strictly between the buyer and the seller, that ai.market does not mediate them, and that by using the marketplace I give up and waive all legal recourse and all right to bring any claim or legal action against the ai.market Parties, and I waive any right to a jury trial and to bring or join a class action, to the maximum extent permitted by law.';
+const TERMS_LOAD_ERROR = 'Could not load the current terms. Please try again.';
+
+interface SigningTerms {
+  version: TermsVersion;
+  hash: string;
+  box2: string;
+}
+
+function signingTerms(current: CurrentTerms): SigningTerms | null {
+  const { terms_version: version, terms_hash_sha256: hash } = current;
+  if (!isTermsVersion(version) || typeof hash !== 'string' || !hash) return null;
+  if (version !== '1.3') return { version, hash, box2: ACK_BOX_2 };
+
+  const snapshot = current.checkbox_snapshot?.ack_box2;
+  if (typeof snapshot !== 'string') return null;
+  // The actual checkbox replaces the glyph in the canonical Markdown line.
+  const box2 = snapshot.replace(/^☐\s*/, '').trim();
+  return box2 ? { version, hash, box2 } : null;
+}
 
 export interface TermsAcceptancePrefill {
   signerFullName?: string;
@@ -33,10 +53,7 @@ export default function TermsAcceptanceForm({ context, acceptanceContext = 'buye
   const [signerTitle, setSignerTitle] = useState(prefill?.signerTitle ?? '');
   const [businessLegalName, setBusinessLegalName] = useState(prefill?.businessLegalName ?? user?.company_name ?? '');
   const [jurisdiction, setJurisdiction] = useState(prefill?.jurisdiction ?? '');
-  const [termsVersion, setTermsVersion] = useState<string | null>(null);
-  const [termsHash, setTermsHash] = useState<string | null>(null);
-  const [requiresJurisdiction, setRequiresJurisdiction] = useState(false);
-  const [termsReady, setTermsReady] = useState(false);
+  const [terms, setTerms] = useState<SigningTerms | null>(null);
   const [authorityAck, setAuthorityAck] = useState(false);
   const [ackBox1, setAckBox1] = useState(false);
   const [ackBox2, setAckBox2] = useState(false);
@@ -48,22 +65,18 @@ export default function TermsAcceptanceForm({ context, acceptanceContext = 'buye
 
   useEffect(() => {
     let cancelled = false;
-    getCurrentTerms().then((terms) => {
-      if (!cancelled) {
-        if (!['1.0', '1.1', '1.2'].includes(terms.terms_version)) throw new Error('Unsupported terms version');
-        setTermsVersion(terms.terms_version);
-        setTermsHash(terms.terms_hash_sha256);
-        setRequiresJurisdiction(terms.terms_version === '1.1' || terms.terms_version === '1.2');
-        setTermsReady(true);
-      }
+    getCurrentTerms().then(signingTerms).then((current) => {
+      if (!current) throw new Error(TERMS_LOAD_ERROR);
+      if (!cancelled) setTerms(current);
     }).catch(() => {
-      if (!cancelled) setError('Could not load the current terms. Please try again.');
+      if (!cancelled) setError(TERMS_LOAD_ERROR);
     });
     return () => { cancelled = true; };
   }, []);
 
-  const canSubmit = useMemo(() => (
-    termsReady && !!termsHash &&
+  const requiresJurisdiction = terms !== null && terms.version !== '1.0';
+  const requiresAuthority = context.scope === 'organization' || requiresJurisdiction;
+  const canSubmit = terms !== null &&
     (!requiresJurisdiction || /^[A-Za-z]{2}$/.test(jurisdiction.trim())) &&
     ackBox1 &&
     ackBox2 &&
@@ -71,27 +84,27 @@ export default function TermsAcceptanceForm({ context, acceptanceContext = 'buye
     signerFullName.trim().length > 0 &&
     signerTitle.trim().length > 0 &&
     businessLegalName.trim().length > 0 &&
-    (context.scope === 'organization' || requiresJurisdiction ? authorityAck : true)
-  ), [termsReady, termsHash, requiresJurisdiction, jurisdiction, ackBox1, ackBox2, ackBox3, authorityAck, businessLegalName, context.scope, signerFullName, signerTitle]);
+    (!requiresAuthority || authorityAck);
 
-  const refreshTerms = async () => {
-    setRefreshing(true);
-    setTermsReady(false);
+  const resetAcknowledgements = () => {
     setAckBox1(false);
     setAckBox2(false);
     setAckBox3(false);
     setAuthorityAck(false);
-    const reviewMessage = termsVersion ? 'The terms were just updated. Please review the new version and accept again.' : '';
+  };
+
+  const refreshTerms = async () => {
+    setRefreshing(true);
+    setTerms(null);
+    resetAcknowledgements();
+    const reviewMessage = terms ? 'The terms were just updated. Please review the new version and accept again.' : '';
     setError(reviewMessage);
     try {
-      const current = await getCurrentTerms();
-      if (!['1.0', '1.1', '1.2'].includes(current.terms_version)) throw new Error('Unsupported terms version');
-      setTermsVersion(current.terms_version);
-      setTermsHash(current.terms_hash_sha256);
-      setRequiresJurisdiction(current.terms_version === '1.1' || current.terms_version === '1.2');
-      setTermsReady(true);
+      const current = signingTerms(await getCurrentTerms());
+      if (!current) throw new Error(TERMS_LOAD_ERROR);
+      setTerms(current);
     } catch {
-      setError(`${reviewMessage ? `${reviewMessage} ` : ''}Could not load the current terms. Please try again.`);
+      setError([reviewMessage, TERMS_LOAD_ERROR].filter(Boolean).join(' '));
     } finally {
       setRefreshing(false);
     }
@@ -99,35 +112,35 @@ export default function TermsAcceptanceForm({ context, acceptanceContext = 'buye
 
   const handleSubmit = async (event: React.FormEvent) => {
     event.preventDefault();
-    if (!canSubmit || submitting) return;
+    if (!terms || !canSubmit || submitting) return;
 
     setSubmitting(true);
     setError('');
     try {
-      // An open 1.1 form must not silently sign the newly published 1.2 boxes.
-      const current = await getCurrentTerms();
-      if (!['1.0', '1.1', '1.2'].includes(current.terms_version)) throw new Error('Unsupported terms version');
-      if (current.terms_version !== termsVersion || current.terms_hash_sha256 !== termsHash) {
-        setTermsVersion(current.terms_version);
-        setTermsHash(current.terms_hash_sha256);
-        setRequiresJurisdiction(current.terms_version === '1.1' || current.terms_version === '1.2');
-        setAckBox1(false);
-        setAckBox2(false);
-        setAckBox3(false);
-        setAuthorityAck(false);
+      // Recheck the version and acknowledgements before recording the signature.
+      const current = signingTerms(await getCurrentTerms());
+      if (!current) {
+        setTerms(null);
+        resetAcknowledgements();
+        setError(TERMS_LOAD_ERROR);
+        return;
+      }
+      if (current.version !== terms.version || current.hash !== terms.hash || current.box2 !== terms.box2) {
+        setTerms(current);
+        resetAcknowledgements();
         setError('The terms were just updated. Please review the new version and accept again.');
         return;
       }
       await acceptTerms({
         ...context,
         context: acceptanceContext,
-        terms_version: termsVersion!,
-        terms_hash_sha256: termsHash!,
+        terms_version: terms.version,
+        terms_hash_sha256: terms.hash,
         signer_full_name: signerFullName.trim(),
         signer_title: signerTitle.trim(),
         business_legal_name: businessLegalName.trim(),
         ...(requiresJurisdiction ? { jurisdiction: jurisdiction.trim().toUpperCase() } : {}),
-        authority_ack: context.scope === 'organization' || requiresJurisdiction ? authorityAck : false,
+        authority_ack: requiresAuthority && authorityAck,
         ack_box1: ackBox1,
         ack_box2: ackBox2,
         ack_box3: ackBox3,
@@ -174,7 +187,7 @@ export default function TermsAcceptanceForm({ context, acceptanceContext = 'buye
             : error === 'identity_required' ? <>We could not confirm your legal identity for this acceptance. Contact support from the email address on your ai.market account and include reference code: <strong>LEGAL_IDENTITY_REQUIRED</strong>. <Link href="/support" className="underline">Contact support</Link></>
             : error === 'identity_conflict' ? <>Your legal name doesn&apos;t match our records. Contact support. <Link href="/seller-workspace/support/legal-identity" className="underline">Contact support</Link></>
             : error === 'identity_invalid' ? 'Check the name and country and try again.' : error}
-          {!termsReady && (
+          {!terms && (
             <button type="button" onClick={refreshTerms} disabled={refreshing || submitting} className="ml-2 font-semibold underline underline-offset-2 disabled:opacity-50">
               {refreshing ? 'Loading terms...' : 'Try again'}
             </button>
@@ -182,12 +195,12 @@ export default function TermsAcceptanceForm({ context, acceptanceContext = 'buye
         </div>
       )}
 
-      <fieldset disabled={!termsReady} className="space-y-3">
+      {terms && <fieldset className="space-y-3">
         <legend className="text-sm font-semibold text-gray-900">Required acknowledgements</legend>
-        <RequiredCheckbox id="ack-box-1" checked={ackBox1} onChange={setAckBox1} label={termsVersion === '1.2' ? TERMS_1_2_BOX_1 : ACK_BOX_1} />
-        <RequiredCheckbox id="ack-box-2" checked={ackBox2} onChange={setAckBox2} label={ACK_BOX_2} />
-        <RequiredCheckbox id="ack-box-3" checked={ackBox3} onChange={setAckBox3} label={termsVersion === '1.2' ? TERMS_1_2_BOX_3 : ACK_BOX_3} />
-      </fieldset>
+        <RequiredCheckbox id="ack-box-1" checked={ackBox1} onChange={setAckBox1} label={usesCardProceedsTerms(terms.version) ? TERMS_1_2_BOX_1 : ACK_BOX_1} />
+        <RequiredCheckbox id="ack-box-2" checked={ackBox2} onChange={setAckBox2} label={terms.box2} />
+        <RequiredCheckbox id="ack-box-3" checked={ackBox3} onChange={setAckBox3} label={usesCardProceedsTerms(terms.version) ? TERMS_1_2_BOX_3 : ACK_BOX_3} />
+      </fieldset>}
 
       <div className="grid gap-4 sm:grid-cols-3">
         <TextField id="signer-full-name" label="Full legal name" value={signerFullName} onChange={setSignerFullName} />
@@ -199,7 +212,7 @@ export default function TermsAcceptanceForm({ context, acceptanceContext = 'buye
         </div>}
       </div>
 
-      {(context.scope === 'organization' || requiresJurisdiction) && (
+      {requiresAuthority && (
         <RequiredCheckbox
           id="authority-ack"
           checked={authorityAck}

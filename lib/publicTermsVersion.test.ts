@@ -2,7 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { getPublicTermsVersion } from './publicTermsVersion';
 const previousApiUrl = process.env.API_URL;
 afterEach(() => { process.env.API_URL = previousApiUrl; vi.unstubAllGlobals(); vi.restoreAllMocks(); });
-it.each(['1.1', '1.2'])('fetches served %s without a server cache', async (version) => {
+it.each(['1.1', '1.2', '1.3'])('fetches served %s without a server cache', async (version) => {
   process.env.API_URL = 'https://api.example/';
   const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: async () => ({ terms_version: version }) });
   vi.stubGlobal('fetch', fetchMock);

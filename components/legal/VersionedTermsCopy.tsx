@@ -2,6 +2,7 @@
 
 import { createContext, useContext, useEffect, useState, type ReactNode } from 'react';
 import { getCurrentTerms } from '@/api/legal';
+import { isTermsVersion, usesCardProceedsTerms } from '@/lib/termsVersion';
 
 const TermsVersionContext = createContext<string | null | undefined>(undefined);
 
@@ -12,7 +13,7 @@ function useFetchedTermsVersion(initialVersion: string | null, enabled: boolean)
     if (!enabled) return;
     let cancelled = false;
     Promise.resolve().then(() => getCurrentTerms()).then((terms) => {
-      if (!cancelled) setVersion(terms.terms_version);
+      if (!cancelled && isTermsVersion(terms.terms_version)) setVersion(terms.terms_version);
     }).catch(() => { /* Keep the server-selected copy when metadata is unavailable. */ });
     return () => { cancelled = true; };
   }, [enabled]);
@@ -33,5 +34,5 @@ export function useServedTermsVersion() {
 
 export default function VersionedTermsCopy({ legacy, terms12 }: { legacy: ReactNode; terms12: ReactNode }) {
   const version = useServedTermsVersion();
-  return <>{version === '1.2' ? terms12 : legacy}</>;
+  return <>{usesCardProceedsTerms(version) ? terms12 : legacy}</>;
 }

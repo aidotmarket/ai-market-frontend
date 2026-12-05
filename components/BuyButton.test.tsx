@@ -309,13 +309,13 @@ describe('BuyButton licence acceptance', () => {
     useAuthStore.setState({ isAuthenticated: false, user: null });
   });
 
-  it.each(['1.1', '1.2'])('keeps the same displayed buyer price and checkout request with served %s', async (version) => {
+  it.each(['1.1', '1.2', '1.3'])('keeps the same displayed buyer price and checkout request with served %s', async (version) => {
     legalApi.getCurrentTerms.mockResolvedValue({ terms_version: version, terms_hash_sha256: `hash-${version}` });
     legalApi.getTermsAcceptanceStatus.mockResolvedValue({ accepted: true, current_version: version, accepted_version: version });
     vi.mocked(createCheckout).mockResolvedValue({ checkout_url: 'https://invalid.example/' } as never);
     await renderBuyer(<ToastProvider><BuyButton listingId="listing-1" slug="listing" price={20} pricingType="one_time" /></ToastProvider>);
     await waitFor(() => expect((screen.getByRole('button', { name: 'Buy Now - $20.00' }) as HTMLButtonElement).disabled).toBe(false));
-    if (version === '1.2') expect(await screen.findByText('The price shown is what you pay. No added card fee.')).toBeTruthy();
+    if (version !== '1.1') expect(await screen.findByText('The price shown is what you pay. No added card fee.')).toBeTruthy();
     else expect(screen.queryByText('The price shown is what you pay. No added card fee.')).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'Buy Now - $20.00' }));
     await waitFor(() => expect(createCheckout).toHaveBeenCalledWith('listing-1', undefined, undefined));
@@ -375,11 +375,14 @@ describe('BuyButton licence acceptance', () => {
     expect((screen.getByRole('button', { name: 'Accept and continue to payment' }) as HTMLButtonElement).disabled).toBe(false);
   });
 
-  it.each(['1.1', '1.2'])('carries the listing signer title and jurisdiction into the %s re-acceptance modal', async (version) => {
+  it.each(['1.1', '1.2', '1.3'])('carries the listing signer title and jurisdiction into the %s re-acceptance modal', async (version) => {
     const priorGate = process.env.NEXT_PUBLIC_TERMS_GATE_ENFORCE;
     process.env.NEXT_PUBLIC_TERMS_GATE_ENFORCE = 'true';
     legalApi.getTermsAcceptanceStatus.mockResolvedValue({ accepted: false, current_version: version, accepted_version: '1.1' });
-    legalApi.getCurrentTerms.mockResolvedValue({ terms_version: version, terms_hash_sha256: `hash-${version}` });
+    legalApi.getCurrentTerms.mockResolvedValue({
+      terms_version: version, terms_hash_sha256: `hash-${version}`,
+      checkbox_snapshot: { ack_box2: '☐ Box 2 — Wording served by the backend.' },
+    });
     legalApi.acceptTerms.mockResolvedValue({ terms_version: version });
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => String(input).includes('marketplace-listing')
       ? documentResponse('Exact covenant text\n')
@@ -394,10 +397,11 @@ describe('BuyButton licence acceptance', () => {
 
       await screen.findByRole('heading', { name: 'Accept Terms and Conditions' });
       await waitFor(() => expect((screen.getByRole('group', { name: 'Required acknowledgements' }) as HTMLFieldSetElement).disabled).toBe(false));
-      if (version === '1.2') {
+      if (version !== '1.1') {
         expect(await screen.findByText('The price shown is what you pay. No added card fee.')).toBeTruthy();
         expect(screen.getByLabelText(/I acknowledge the risk allocation and waivers in Section 13/)).toBeTruthy();
       }
+      if (version === '1.3') expect(screen.getByLabelText('Box 2 — Wording served by the backend.')).toBeTruthy();
       expect(screen.getByRole('button', { name: 'Accept and continue to payment' })).toBeTruthy();
       expect((screen.getByLabelText(/Full legal name/) as HTMLInputElement).value).toBe('Ada Buyer');
       expect((screen.getByLabelText(/^Title/) as HTMLInputElement).value).toBe('Director');
@@ -406,7 +410,7 @@ describe('BuyButton licence acceptance', () => {
       for (const id of ['ack-box-1', 'ack-box-2', 'ack-box-3']) fireEvent.click(document.getElementById(id)!);
       fireEvent.click(screen.getByLabelText('I am authorized to bind this business'));
       fireEvent.click(screen.getByRole('button', { name: 'Accept and sign' }));
-      await waitFor(() => expect(legalApi.acceptTerms).toHaveBeenCalledWith(expect.objectContaining({ context: 'buyer' })));
+      await waitFor(() => expect(legalApi.acceptTerms).toHaveBeenCalledWith(expect.objectContaining({ context: 'buyer', terms_version: version })));
     } finally {
       if (priorGate === undefined) delete process.env.NEXT_PUBLIC_TERMS_GATE_ENFORCE;
       else process.env.NEXT_PUBLIC_TERMS_GATE_ENFORCE = priorGate;

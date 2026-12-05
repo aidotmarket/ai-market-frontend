@@ -5,6 +5,7 @@ import { renderToString } from 'react-dom/server';
 import { cleanup, render, screen } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import VersionedTermsCopy, { TermsVersionProvider } from './VersionedTermsCopy';
+import { CARD_HOME_FEES, CARD_PRICING_SUMMARY, CARD_SELL_SUMMARY } from './terms12Copy';
 
 const legal = vi.hoisted(() => ({ getCurrentTerms: vi.fn() }));
 vi.mock('@/api/legal', () => legal);
@@ -19,17 +20,23 @@ vi.mock('@/components/HeroSearch', () => ({ HeroSearch: () => <div>Search</div> 
 vi.mock('@/store/auth', () => ({ useAuthStore: () => ({ isAuthenticated: false }) }));
 afterEach(() => { cleanup(); vi.clearAllMocks(); });
 
-it.each(['1.1', '1.2'])('retains server copy %s across hydration on every marketing page', async (version) => {
+it.each(['1.1', '1.2', '1.3'])('retains server copy %s across hydration on every marketing page', async (version) => {
   const { getPublicTermsVersion } = await import('@/lib/publicTermsVersion');
   vi.mocked(getPublicTermsVersion).mockResolvedValue(version);
-  legal.getCurrentTerms.mockResolvedValue({ terms_version: version === '1.2' ? '1.1' : '1.2' });
-  const pages = [await import('@/app/page'), await import('@/app/pricing/page'), await import('@/app/sell-data/page')];
-  for (const page of pages) {
+  legal.getCurrentTerms.mockResolvedValue({ terms_version: version === '1.1' ? '1.3' : '1.1' });
+  const pages = [
+    [await import('@/app/page'), CARD_HOME_FEES],
+    [await import('@/app/pricing/page'), CARD_PRICING_SUMMARY],
+    [await import('@/app/sell-data/page'), CARD_SELL_SUMMARY],
+  ] as const;
+  for (const [page, cardCopy] of pages) {
     const element = await page.default();
     const container = document.createElement('div');
     document.body.append(container);
     container.innerHTML = renderToString(element);
     const serverText = container.textContent;
+    if (version === '1.1') expect(serverText).not.toContain(cardCopy);
+    else expect(serverText).toContain(cardCopy);
     let root: ReturnType<typeof hydrateRoot>;
     await act(async () => { root = hydrateRoot(container, element); });
     expect(container.textContent).toBe(serverText);
@@ -39,8 +46,8 @@ it.each(['1.1', '1.2'])('retains server copy %s across hydration on every market
   }
 });
 
-it('loads metadata when no server version is provided', async () => {
-  legal.getCurrentTerms.mockResolvedValue({ terms_version: '1.2' });
+it('loads 1.3 metadata when no server version is provided', async () => {
+  legal.getCurrentTerms.mockResolvedValue({ terms_version: '1.3' });
   render(<TermsVersionProvider initialVersion={null}><VersionedTermsCopy legacy="Legacy" terms12="Current" /></TermsVersionProvider>);
   expect(await screen.findByText('Current')).toBeTruthy();
   expect(legal.getCurrentTerms).toHaveBeenCalledTimes(1);

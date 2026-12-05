@@ -90,14 +90,19 @@ it('submits buyer context without a seller capability lookup on a direct visit',
   await waitFor(() => expect(legal.acceptTerms).toHaveBeenCalledWith(expect.objectContaining({ context: 'buyer' })));
 });
 
-it.each(['buyer', 'seller'] as const)('accepts served 1.2 and preserves the %s redirect/context flow', async (context) => {
+it.each([
+  ['1.2', 'buyer'], ['1.2', 'seller'], ['1.3', 'buyer'], ['1.3', 'seller'],
+] as const)('accepts served %s and preserves the %s redirect/context flow', async (version, context) => {
   navigation.search = `context=${context}&redirect=%2Fdashboard%2Flistings`;
   capabilities.getCapabilities.mockResolvedValue({ seller: { effective_status: 'active' } });
-  legal.getCurrentTerms.mockResolvedValue({ terms_version: '1.2', terms_hash_sha256: 'hash-1.2' });
-  legal.acceptTerms.mockResolvedValue({ terms_version: '1.2' });
+  legal.getCurrentTerms.mockResolvedValue({
+    terms_version: version, terms_hash_sha256: `hash-${version}`,
+    checkbox_snapshot: { ack_box2: '☐ Box 2 — Wording served by the backend.' },
+  });
+  legal.acceptTerms.mockResolvedValue({ terms_version: version });
   render(<TermsAcceptClient />);
   await submit();
-  await waitFor(() => expect(legal.acceptTerms).toHaveBeenCalledWith(expect.objectContaining({ context, jurisdiction: 'US', authority_ack: true })));
+  await waitFor(() => expect(legal.acceptTerms).toHaveBeenCalledWith(expect.objectContaining({ terms_version: version, context, jurisdiction: 'US', authority_ack: true })));
   await waitFor(() => expect(navigation.push).toHaveBeenCalledWith('/dashboard/listings'));
 });
 

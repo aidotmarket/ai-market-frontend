@@ -5,9 +5,11 @@ import rehypeSanitize from 'rehype-sanitize';
 import type { ReactNode } from 'react';
 import { MARKETPLACE_LISTING_COVENANT_PATH, STANDARD_DATA_LICENCE_PATH } from '@/lib/publicLegalDocuments';
 import { CARD_PAYOUT_EXAMPLE } from '@/components/legal/terms12Copy';
-import StaticTerms from './StaticTerms';
+import { isTermsVersion, usesCardProceedsTerms, type TermsVersion } from '@/lib/termsVersion';
 
 const privacyUrl = 'https://ai.market/legal/privacy';
+
+export const dynamic = 'force-dynamic';
 
 function linkPhrase(text: string, phrase: string, href: string): ReactNode {
   const start = text.indexOf(phrase);
@@ -22,22 +24,14 @@ export const metadata: Metadata = {
 };
 
 export default async function TermsAndConditionsPage() {
-  const apiUrl = process.env.API_URL || process.env.NEXT_PUBLIC_API_URL;
-  if (!apiUrl) throw new Error('API_URL is required for the terms page');
-  const response = await fetch(`${apiUrl.replace(/\/$/, '')}/api/v1/legal/terms/current`, { cache: 'no-store' });
-  if (response.status === 404) return <StaticTerms />;
-  if (!response.ok) throw new Error('Current terms are unavailable');
-  const config: unknown = await response.json();
-  if (!isTermsConfig(config)) throw new Error('Invalid current terms response');
-  const document = await fetch(`${apiUrl.replace(/\/$/, '')}${config.text_url}`, { cache: 'no-store' });
-  if (!document.ok) throw new Error('Current terms document is unavailable');
-  const markdown = await document.text();
-  if (createHash('sha256').update(markdown, 'utf8').digest('hex') !== config.terms_hash_sha256) {
-    throw new Error('Current terms document hash mismatch');
+  const terms = await loadVerifiedTerms();
+  if (!terms) {
+    return <main className="mx-auto max-w-3xl space-y-3 px-6 py-16 lg:py-24">
+      <h1 className="text-3xl font-semibold text-gray-900">Terms and Conditions</h1>
+      <p className="text-gray-700">Terms temporarily unavailable. Please reload this page to try again.</p>
+    </main>;
   }
-  if (!markdown.startsWith(`# ai.market — Terms and Conditions\n\nEffective date: ${config.effective_at} · Version ${config.terms_version}\n`)) {
-    throw new Error('Invalid current terms document');
-  }
+  const { markdown, version } = terms;
 
   return <main className="mx-auto max-w-3xl px-6 py-16 lg:py-24">
     <article className="prose max-w-none text-gray-700">
@@ -82,7 +76,7 @@ export default async function TermsAndConditionsPage() {
         },
       }}>{markdown}</ReactMarkdown>
     </article>
-    {(config.terms_version === '1.2' || config.terms_version === '1.3') && (
+    {usesCardProceedsTerms(version) && (
       <aside aria-labelledby="fee-explanation-heading" className="mt-8 space-y-3 rounded-xl border border-gray-200 bg-gray-50 p-6 text-gray-700">
         <h2 id="fee-explanation-heading" className="text-lg font-semibold text-gray-900">Fees explained (not part of the Terms)</h2>
         <p><a className="text-indigo-700 underline" href="https://stripe.com/pricing" target="_blank" rel="noopener noreferrer">Stripe pricing</a></p>
@@ -92,15 +86,38 @@ export default async function TermsAndConditionsPage() {
   </main>;
 }
 
+async function loadVerifiedTerms() {
+  const apiUrl = (process.env.API_URL || process.env.NEXT_PUBLIC_API_URL)?.replace(/\/$/, '');
+  if (!apiUrl) return null;
+
+  try {
+    const options = { cache: 'no-store', signal: AbortSignal.timeout(5000) } as const;
+    const response = await fetch(`${apiUrl}/api/v1/legal/terms/current`, options);
+    if (!response.ok) return null;
+    const config: unknown = await response.json();
+    if (!isTermsConfig(config)) return null;
+
+    const document = await fetch(`${apiUrl}${config.text_url}`, options);
+    if (!document.ok) return null;
+    const markdown = await document.text();
+    if (createHash('sha256').update(markdown, 'utf8').digest('hex') !== config.terms_hash_sha256) return null;
+    if (!markdown.startsWith(`# ai.market — Terms and Conditions\n\nEffective date: ${config.effective_at} · Version ${config.terms_version}\n`)) return null;
+
+    return { markdown, version: config.terms_version };
+  } catch {
+    return null;
+  }
+}
+
 function isTermsConfig(value: unknown): value is {
-  terms_version: '1.1' | '1.2' | '1.3';
+  terms_version: Exclude<TermsVersion, '1.0'>;
   terms_hash_sha256: string;
   effective_at: string;
   text_url: '/api/v1/legal/terms/document';
 } {
   if (!value || typeof value !== 'object') return false;
   const config = value as Record<string, unknown>;
-  return (config.terms_version === '1.1' || config.terms_version === '1.2' || config.terms_version === '1.3') &&
+  return isTermsVersion(config.terms_version) && config.terms_version !== '1.0' &&
     typeof config.terms_hash_sha256 === 'string' && /^[a-f0-9]{64}$/.test(config.terms_hash_sha256) &&
     typeof config.effective_at === 'string' && config.effective_at.length > 0 &&
     config.text_url === '/api/v1/legal/terms/document';

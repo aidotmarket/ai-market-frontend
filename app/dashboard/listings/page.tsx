@@ -36,6 +36,7 @@ export default function ListingsPage() {
 
 function OwnerListings({ userId }: { userId: string }) {
   const termsVersion = useServedTermsVersion();
+  const sellerTermsLabel = termsVersion ? `Terms ${termsVersion}` : 'the current Terms';
   const [listings, setListings] = useState<ListingRow[]>([]);
   const [pendingTerms, setPendingTerms] = useState({ count: 0, ids: new Set<string>() });
   const [loading, setLoading] = useState(true);
@@ -165,8 +166,8 @@ function OwnerListings({ userId }: { userId: string }) {
       </p>}
       {!loading && remainingPendingTerms > 0 && <div role="status" className="rounded-lg border border-amber-300 bg-amber-50 p-4 text-sm text-amber-950">
         <p className="font-semibold">{remainingPendingTerms} inherited {remainingPendingTerms === 1 ? 'listing needs' : 'listings need'} seller Terms.</p>
-        <p className="mt-1">Review and accept Terms {termsVersion || '1.1'} to make eligible listings available for purchase.</p>
-        <Link href={sellerTermsHref} className="mt-2 inline-block font-semibold underline">Review and accept Terms {termsVersion || '1.1'}</Link>
+        <p className="mt-1">Review and accept {sellerTermsLabel} to make eligible listings available for purchase.</p>
+        <Link href={sellerTermsHref} className="mt-2 inline-block font-semibold underline">Review and accept {sellerTermsLabel}</Link>
       </div>}
       <div className="flex items-center justify-between">
         <h1 className="text-2xl font-bold text-gray-900">Your listings</h1>

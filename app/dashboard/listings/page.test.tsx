@@ -167,22 +167,22 @@ it('prompts sellers with inherited listings to accept Terms 1.1', async () => {
   expect(screen.queryByRole('link', { name: 'Review and accept Terms 1.1' })).toBeNull();
 });
 
-it('prompts inherited sellers with the backend-served 1.2 version', async () => {
-  legal.getCurrentTerms.mockResolvedValue({ terms_version: '1.2' });
+it.each(['1.2', '1.3'])('prompts inherited sellers with the backend-served %s version', async (version) => {
+  legal.getCurrentTerms.mockResolvedValue({ terms_version: version });
   api.getPendingSellerTermsListings.mockResolvedValue({ data: { count: 1, listings: [] } });
   render(<ListingsPage />);
-  const link = await screen.findByRole('link', { name: 'Review and accept Terms 1.2' });
+  const link = await screen.findByRole('link', { name: `Review and accept Terms ${version}` });
   expect(link.getAttribute('href')).toBe('/legal/terms/accept?context=seller&redirect=%2Fdashboard%2Flistings');
   expect(screen.queryByText(/Terms 1.1/)).toBeNull();
 });
 
-it.each(['loading', 'failure'])('keeps the base Terms 1.1 prompt during metadata %s', async (state) => {
+it.each(['loading', 'failure'])('prompts for the current Terms during metadata %s', async (state) => {
   if (state === 'loading') legal.getCurrentTerms.mockReturnValue(new Promise(() => {}));
   else legal.getCurrentTerms.mockRejectedValue(new Error('Metadata unavailable'));
   api.getPendingSellerTermsListings.mockResolvedValue({ data: { count: 1, listings: [] } });
   render(<ListingsPage />);
-  expect(await screen.findByRole('link', { name: 'Review and accept Terms 1.1' })).toBeTruthy();
-  expect(screen.getByText('Review and accept Terms 1.1 to make eligible listings available for purchase.')).toBeTruthy();
+  expect(await screen.findByRole('link', { name: 'Review and accept the current Terms' })).toBeTruthy();
+  expect(screen.getByText('Review and accept the current Terms to make eligible listings available for purchase.')).toBeTruthy();
 });
 
 // Equal timestamps deliberately retain the stable backend-provided ID order.
