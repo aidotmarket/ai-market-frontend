@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import TermsAcceptanceForm from './TermsAcceptanceForm';
 import { AxiosError } from 'axios';
+import { readFileSync } from 'node:fs';
 
 const legal = vi.hoisted(() => ({ getCurrentTerms: vi.fn(), acceptTerms: vi.fn() }));
 vi.mock('@/api/legal', () => legal);
@@ -34,13 +35,13 @@ it('sends the required jurisdiction and authority for terms 1.1', async () => {
 it('shows the approved Box 2 checkbox wording', async () => {
   legal.getCurrentTerms.mockResolvedValue({ terms_version: '1.1', terms_hash_sha256: 'hash-1.1' });
   render(<TermsAcceptanceForm context={{ scope: 'individual', party_id: 'buyer-1' }} />);
-  expect(screen.getByLabelText('I understand that if I am introduced to a counterparty through ai.market, I must complete that transaction on ai.market. Taking it off the platform within 24 months is a breach of these Terms, and ai.market may pursue the remedies available to it under these Terms and the law.')).not.toBeNull();
+  expect(await screen.findByLabelText('I understand that if I am introduced to a counterparty through ai.market, I must complete that transaction on ai.market. Taking it off the platform within 24 months is a breach of these Terms, and ai.market may pursue the remedies available to it under these Terms and the law.')).not.toBeNull();
 });
 
 it('keeps flag-off terms 1.0 acceptance without jurisdiction', async () => {
   legal.getCurrentTerms.mockResolvedValue({ terms_version: '1.0', terms_hash_sha256: 'hash-1.0' });
   render(<TermsAcceptanceForm context={{ scope: 'individual', party_id: 'seller-1' }} />);
-  await waitFor(() => expect(legal.getCurrentTerms).toHaveBeenCalled());
+  await screen.findByRole('group', { name: 'Required acknowledgements' });
   fillForm();
   expect(screen.queryByLabelText(/Country/)).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: 'Accept and sign' }));
@@ -118,6 +119,46 @@ it.each(['buyer', 'seller'] as const)('accepts 1.2 in %s context with approved b
   expect(await screen.findByText('Terms accepted. You can continue using ai.market.')).toBeTruthy();
   expect(onAccepted).toHaveBeenCalledTimes(1);
   expect(legal.acceptTerms).toHaveBeenCalledTimes(1);
+});
+
+it.each(['buyer', 'seller'] as const)('renders the canonical 1.3 Box 2 and submits 1.3 in %s context', async (context) => {
+  const source = readFileSync('app/legal/terms/terms_v1_3.test.md', 'utf8');
+  const box2 = source.match(/^- (☐ Box 2 .+)$/m)![1];
+  const termsHash = '71ab68c637403062ad636bd3fec57d60aac52387cdce3c77b81fac53e2c6f097';
+  legal.getCurrentTerms.mockResolvedValue({
+    terms_version: '1.3',
+    terms_hash_sha256: termsHash,
+    checkbox_snapshot: { ack_box2: box2 },
+  });
+  render(<TermsAcceptanceForm context={{ scope: 'individual', party_id: 'user-1' }} acceptanceContext={context} />);
+
+  expect(await screen.findByLabelText(box2.slice('☐ '.length))).toBeTruthy();
+  const otherBoxes = [...source.matchAll(/^- ☐ Box [13] .+? (I understand .+)$/gm)];
+  expect(otherBoxes).toHaveLength(2);
+  for (const [, acknowledgement] of otherBoxes) {
+    expect(screen.getByLabelText(acknowledgement)).toBeTruthy();
+  }
+  fillForm();
+  fireEvent.change(screen.getByLabelText(/Country/), { target: { value: 'GB' } });
+  fireEvent.click(screen.getByLabelText('I am authorized to bind this business'));
+  fireEvent.click(screen.getByRole('button', { name: 'Accept and sign' }));
+  await waitFor(() => expect(legal.acceptTerms).toHaveBeenCalledWith(expect.objectContaining({
+    context, terms_version: '1.3', terms_hash_sha256: termsHash,
+    jurisdiction: 'GB', authority_ack: true, ack_box1: true, ack_box2: true, ack_box3: true,
+  })));
+});
+
+it('requires the 1.3 Box 2 snapshot and allows retry when it is missing', async () => {
+  const current = { terms_version: '1.3', terms_hash_sha256: 'hash-1.3' };
+  legal.getCurrentTerms.mockResolvedValueOnce(current)
+    .mockResolvedValue({ ...current, checkbox_snapshot: { ack_box2: '☐ Box 2 — Wording served by the backend.' } });
+  render(<TermsAcceptanceForm context={{ scope: 'individual' }} />);
+  const retry = await screen.findByRole('button', { name: 'Try again' });
+  expect((screen.getByRole('button', { name: 'Accept and sign' }) as HTMLButtonElement).disabled).toBe(true);
+  expect(document.getElementById('ack-box-2')).toBeNull();
+  expect(legal.acceptTerms).not.toHaveBeenCalled();
+  fireEvent.click(retry);
+  expect(await screen.findByLabelText('Box 2 — Wording served by the backend.')).toBeTruthy();
 });
 
 it.each([
@@ -201,8 +242,9 @@ async function expectSafeFailure(error: Error) {
   expect(screen.queryByText('Terms accepted. You can continue using ai.market.')).toBeNull();
 }
 
-it('resets acknowledgements when publication changes an already open 1.1 form to 1.2', async () => {
-  legal.getCurrentTerms.mockResolvedValueOnce({ terms_version: '1.1', terms_hash_sha256: 'hash-1.1' }).mockResolvedValue({ terms_version: '1.2', terms_hash_sha256: 'hash-1.2' });
+it('resets acknowledgements when publication changes an already open 1.2 form to 1.3', async () => {
+  legal.getCurrentTerms.mockResolvedValueOnce({ terms_version: '1.2', terms_hash_sha256: 'hash-1.2' })
+    .mockResolvedValue({ terms_version: '1.3', terms_hash_sha256: 'hash-1.3', checkbox_snapshot: { ack_box2: '☐ Box 2 — Updated wording.' } });
   render(<TermsAcceptanceForm context={{ scope: 'individual', party_id: 'user-1' }} />);
   await screen.findByLabelText(/Country/);
   fillForm();
@@ -211,7 +253,7 @@ it('resets acknowledgements when publication changes an already open 1.1 form to
   fireEvent.click(screen.getByRole('button', { name: 'Accept and sign' }));
   expect(await screen.findByText('The terms were just updated. Please review the new version and accept again.')).toBeTruthy();
   expect(legal.acceptTerms).not.toHaveBeenCalled();
-  expect(screen.getByLabelText(/I acknowledge the risk allocation and waivers in Section 13/)).toBeTruthy();
+  expect(screen.getByLabelText('Box 2 — Updated wording.')).toBeTruthy();
   for (const id of ['ack-box-1', 'ack-box-2', 'ack-box-3', 'authority-ack']) expect((document.getElementById(id) as HTMLInputElement).checked).toBe(false);
 });
 
@@ -264,11 +306,11 @@ it('retries a failed conflict refresh without accepting until fresh acknowledgem
   fireEvent.click(screen.getByLabelText('I am authorized to bind this business'));
   fireEvent.click(screen.getByRole('button', { name: 'Accept and sign' }));
   await screen.findByText(/Could not load the current terms/);
-  expect(document.getElementById('ack-box-1')!.closest('fieldset')!.disabled).toBe(true);
+  expect(screen.queryByRole('group', { name: 'Required acknowledgements' })).toBeNull();
   const retry = screen.getByRole('button', { name: 'Try again' });
   await waitFor(() => expect((retry as HTMLButtonElement).disabled).toBe(false));
   fireEvent.click(retry);
-  await waitFor(() => expect(document.getElementById('ack-box-1')!.closest('fieldset')!.disabled).toBe(false));
+  await screen.findByRole('group', { name: 'Required acknowledgements' });
   expect(screen.getByLabelText(/I acknowledge the risk allocation and waivers in Section 13/)).toBeTruthy();
   for (const id of ['ack-box-1', 'ack-box-2', 'ack-box-3', 'authority-ack']) expect((document.getElementById(id) as HTMLInputElement).checked).toBe(false);
   expect(legal.getCurrentTerms).toHaveBeenCalledTimes(4);

@@ -37,6 +37,7 @@ export interface CurrentTerms {
   effective_at: string | null;
   markdown?: string;
   text_url?: string;
+  checkbox_snapshot?: { ack_box1?: string; ack_box2?: string; ack_box3?: string };
 }
 
 export async function getCurrentTerms(): Promise<CurrentTerms> {
@@ -71,11 +72,15 @@ function normalizeTermsStatus(data: Record<string, unknown>): TermsAcceptanceSta
     data.has_accepted === true ||
     data.terms_accepted === true ||
     data.is_accepted === true;
+  const currentVersion = typeof data.current_version === 'string' ? data.current_version : null;
+  const acceptedVersion = typeof data.accepted_version === 'string' ? data.accepted_version : null;
+  // The platform backend explicitly honors 1.2 acceptances when 1.3 is current.
+  const acceptedUnderTransition = data.accepted === true && currentVersion === '1.3' && acceptedVersion === '1.2';
 
   return {
-    accepted: accepted && !(typeof data.current_version === 'string' && typeof data.accepted_version === 'string' && data.current_version !== data.accepted_version),
-    current_version: typeof data.current_version === 'string' ? data.current_version : null,
-    accepted_version: typeof data.accepted_version === 'string' ? data.accepted_version : null,
+    accepted: accepted && (currentVersion === null || acceptedVersion === null || currentVersion === acceptedVersion || acceptedUnderTransition),
+    current_version: currentVersion,
+    accepted_version: acceptedVersion,
     accepted_at: typeof data.accepted_at === 'string' ? data.accepted_at : null,
     terms_version: typeof data.terms_version === 'string' ? data.terms_version : null,
   };
