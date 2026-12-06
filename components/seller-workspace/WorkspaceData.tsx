@@ -38,7 +38,7 @@ export function WorkspaceNotice({ title, children }: { title: string; children: 
 }
 
 type SaveSelection = (connection: SellerWorkspaceConnection, objects: WorkspaceObject[]) => Promise<void|boolean>;
-type SaveSampleSelection=(indices:number[])=>Promise<void>;
+type SaveSampleSelection=(indices:number[],targetId?:string)=>Promise<void>;
 export function WorkspaceData({ connections, enabled, savedSource, onSaveSelection, saving = false,
   draftId,sampleFilesAvailable=false,initialSampleIndices=[],onSaveSampleSelection,onVisibleSampleSelectionChange,sampleLimits=DEFAULT_LIMITS,
   licenseSelection,onLicenseSelectionChange,onSaveLicenseSelection,licenseSaving=false,licenseSaveMessage='',licenseDraftAvailable=true,licenseDraftLoaded=true,licenseDraftError=false,onRetryLicenseDraft,licenseSelectionSaved }: { connections: SellerWorkspaceConnection[]; enabled: boolean; savedSource?: SourceRead | null; onSaveSelection?: SaveSelection; saving?: boolean;
@@ -243,10 +243,10 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
       : current.length < MAX_SELECTION_FILES ? [...current, object] : current);
   };
   const rollbackSampleIndices=()=>{const confirmed=[...confirmedSampleIndices.current];sampleIndicesRef.current=confirmed;setSampleIndices(confirmed);setSampleRows(rows=>Object.fromEntries(Object.entries(rows).filter(([index])=>confirmed.includes(Number(index)))));};
-  const saveSampleIndices=async(indices:number[])=>{
+  const saveSampleIndices=async(indices:number[],targetId?:string)=>{
     const save=saveSampleSelectionRef.current;if(!save)return;
     setSampleError(null);
-    try{await save(indices);}
+    try{await save(indices,...(targetId?[targetId]:[]));}
     catch(failure){if(mounted.current){const draftFailure=listingDraftError(failure);setSampleAlreadyPublished(draftFailure?.alreadyPublished??false);rollbackSampleIndices();setSampleError(draftFailure?.message??'Your sample choice could not be saved. Your last saved choice was restored and the uploaded copy remains private. Choose the sample again to retry.');}throw new Error('sample_selection_save_failed');}
   };
   const toggleSample=(index:number)=>{
@@ -271,13 +271,12 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
       if(!mounted.current||sourceVersionRef.current!==uploadEpoch)return;
       const uploaded={progress:100,uploaded:true,error:null};sampleRowsRef.current={...sampleRowsRef.current,[index]:uploaded};setSampleRows(sampleRowsRef.current);
       const persisted=sampleIndicesRef.current.filter(value=>sampleRowsRef.current[value]?.uploaded).sort((a,b)=>a-b);
-      await saveSampleIndices(persisted);
+      await saveSampleIndices(persisted,draftId);
     }catch(failure){
       if(!mounted.current||sourceVersionRef.current!==uploadEpoch)return;
       const response=axios.isAxiosError(failure)?failure.response:undefined;
-      const backendDetail=response?.data?.detail;
-      // The upload endpoint uses the same ownership refusal for connections and explicit drafts.
-      const detail=draftId&&response?.status===404&&backendDetail==='Connection not found'?'Sample source not found':backendDetail;
+      const detail=response?.data?.detail;
+      // The shared connection 404 also covers lineage and session scope failures.
       if(response?.status===404&&detail!=='Sample source not found'){
         setSampleError('Sample uploads are not enabled here yet. Your selected files are saved privately. Continue preparing your listing without a sample.');return;
       }

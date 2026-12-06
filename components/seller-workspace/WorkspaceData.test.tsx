@@ -180,19 +180,19 @@ describe('Seller data browser', () => {
     } finally { vi.useRealTimers(); }
   });
 
-  it('ticks and uploads a saved sample object with the pinned limits and progress',async()=>{
+  it.each([undefined,'draft-1'])('uploads a saved sample with progress and carries its target (%s) into the index save',async draftId=>{
     api.listWorkspaceObjects.mockResolvedValue({objects:[object],next_cursor:null});
     api.uploadWorkspaceSample.mockImplementation(async(_connection:string,_version:number,_index:number,_file:File,_key:string,progress:(loaded:number,total:number)=>void)=>{progress(512,1024);progress(1024,1024);return {index:0,size:1024,sha256:'a'.repeat(64),binding:'size_only'};});
     const saveSamples=vi.fn().mockResolvedValue(undefined);
-    render(<WorkspaceData enabled connections={[connection]} savedSource={savedSource} sampleFilesAvailable initialSampleIndices={[]} onSaveSampleSelection={saveSamples}/>);
+    render(<WorkspaceData enabled connections={[connection]} savedSource={savedSource} draftId={draftId} sampleFilesAvailable initialSampleIndices={[]} onSaveSampleSelection={saveSamples}/>);
     expect((await screen.findByText(/Tick up to 10 saved objects/)).textContent).toContain('64 MB');
     expect(screen.getByText(/Tick up to 10 saved objects/).textContent).toContain('256 MB');
     fireEvent.click(screen.getByRole('checkbox',{name:/Offer one.csv.*free sample/}));
     const file=new File([new Uint8Array(1024)],'one.csv');
     fireEvent.change(screen.getByLabelText(/Upload sample one.csv/),{target:{files:[file]}});
     expect(await screen.findByText('Uploaded and saved for review.')).toBeTruthy();
-    expect(api.uploadWorkspaceSample).toHaveBeenCalledWith(connection.id,3,0,file,'synthetic-cancel-key',expect.any(Function),undefined);
-    expect(saveSamples).toHaveBeenCalledWith([0]);
+    expect(api.uploadWorkspaceSample).toHaveBeenCalledWith(connection.id,3,0,file,'synthetic-cancel-key',expect.any(Function),draftId);
+    expect(saveSamples).toHaveBeenCalledExactlyOnceWith([0],...(draftId?[draftId]:[]));
     expect(screen.getByRole('progressbar').getAttribute('value')).toBe('100');
   });
 
@@ -215,14 +215,18 @@ describe('Seller data browser', () => {
 
   it.each([
     [400,'SAMPLE_MAX_FILE_BYTES: 67108864','per-file sample limit'],
-    [404,'Connection not found','The saved file selection could not be found. Save the current selection and try again.'],
-  ])('shows a sample upload refusal with status %s on the file row',async(status,detail,copy)=>{
+    [404,'Sample source not found','The saved file selection could not be found. Save the current selection and try again.'],
+    [404,'Connection not found','Sample uploads are not enabled here yet.'],
+    [404,'Not Found','Sample uploads are not enabled here yet.'],
+  ])('shows the corresponding sample upload refusal for %s %s',async(status,detail,copy)=>{
     api.listWorkspaceObjects.mockResolvedValue({objects:[object],next_cursor:null});
     api.uploadWorkspaceSample.mockRejectedValue({isAxiosError:true,response:{status,data:{detail}}});
-    render(<WorkspaceData enabled connections={[connection]} savedSource={savedSource} draftId="draft-1" sampleFilesAvailable onSaveSampleSelection={vi.fn()}/>);
+    const saveSamples=vi.fn();
+    render(<WorkspaceData enabled connections={[connection]} savedSource={savedSource} draftId="draft-1" sampleFilesAvailable onSaveSampleSelection={saveSamples}/>);
     fireEvent.click(await screen.findByRole('checkbox',{name:/Offer one.csv.*free sample/}));
     fireEvent.change(screen.getByLabelText(/Upload sample one.csv/),{target:{files:[new File([new Uint8Array(1024)],'one.csv')]}});
     const alert=await screen.findByRole('alert');expect(alert.textContent).toContain(copy);expect(alert.textContent).not.toContain(detail);
+    expect(saveSamples).not.toHaveBeenCalled();
   });
 
   it('keeps dark markup byte-identical and shows an explicit alert for a deployed-signal 404',async()=>{
