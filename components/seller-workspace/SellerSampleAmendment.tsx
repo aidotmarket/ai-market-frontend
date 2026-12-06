@@ -1,5 +1,6 @@
 'use client';
 
+import axios from 'axios';
 import { useMemo, useRef, useState } from 'react';
 import { readScopedListingDraft, saveListingDraft, type ListingDraftContent, type SavedListingDraft } from '@/api/sellerListingDraft';
 import { readListingSource, type SourceRead } from '@/api/sellerListingSource';
@@ -41,6 +42,8 @@ export default function SellerSampleAmendment({ publication, connections, active
   const [baseLanguage, setBaseLanguage] = useState<ListingLanguage>();
   const [editorRevision, setEditorRevision] = useState(0);
   const [failure, setFailure] = useState<unknown>();
+  const [restarting, setRestarting] = useState(false);
+  const [reopened, setReopened] = useState(false);
   const inFlight = useRef(false);
   const [opening, setOpening] = useState(false);
   const stageId = useRef<string>(undefined);
@@ -67,37 +70,39 @@ export default function SellerSampleAmendment({ publication, connections, active
     }
   }
 
-  function recordFailure(error: unknown) {
-    if (authorityCode(error) === 'DRAFT_SUPERSEDED') {
-      try {
-        if (sessionStorage.getItem(storageKey) === stageId.current) sessionStorage.removeItem(storageKey);
-      } catch { /* The in-memory key is also retired. */ }
-      stageId.current = undefined;
-      current.current = undefined;
-      attempt.current = undefined;
-    }
-    setFailure(error);
-  }
-
-  async function open() {
-    if (!active || inFlight.current) return;
+  async function open(fresh = false) {
+    if (!active || inFlight.current || uploading || pendingSaves > 0) return;
     const sameSession = sessionLifecycle();
     inFlight.current = true;
     setOpening(true);
     setFailure(undefined);
     try {
-      if (!stageId.current) {
-        try {
-          stageId.current = sessionStorage.getItem(storageKey) ?? crypto.randomUUID();
-          sessionStorage.setItem(storageKey,stageId.current);
-        } catch { stageId.current ??= crypto.randomUUID(); }
+      if (fresh) {
+        stageId.current = crypto.randomUUID();
+        setRestarting(true);
       }
+      if (!stageId.current) {
+        try { stageId.current = sessionStorage.getItem(storageKey) ?? undefined; } catch { /* Use an in-memory key. */ }
+      }
+      const replaying = !fresh && !restarting && !!stageId.current;
+      stageId.current ??= crypto.randomUUID();
+      // A retry, including after an uncertain fresh stage, reuses this key.
+      try { sessionStorage.setItem(storageKey, stageId.current); } catch { /* The in-memory key still works. */ }
       const staged = await stageSampleAmendment(publication,stageId.current);
       if (!sameSession()) return;
       verifyDraft(staged);
-      const savedSource = await readListingSource(staged.draft_id);
+      let savedSource;
+      try {
+        savedSource = await readListingSource(staged.draft_id);
+      } catch (error) {
+        if (axios.isAxiosError(error) && error.response?.status === 404 && authorityCode(error) === 'NOT_FOUND') {
+          throw new Error('SAMPLE_SOURCE_UNAVAILABLE');
+        }
+        throw error;
+      }
       if (!sameSession()) return;
-      if (!savedSource.source?.connection_current) throw new Error('SOURCE_CONNECTION_CHANGED');
+      if (!savedSource.source) throw new Error('SAMPLE_SOURCE_UNAVAILABLE');
+      if (!savedSource.source.connection_current) throw new Error('SOURCE_CONNECTION_CHANGED');
       const savedLanguage = parseListingLanguage(staged.content.listing_language);
       // Only a newly staged draft is known to still have the approved language.
       const approvedLanguage = current.current?.draft_id === staged.draft_id
@@ -110,9 +115,12 @@ export default function SellerSampleAmendment({ publication, connections, active
       setSource(savedSource.source);
       setVisibleIndices(null);
       setEditorRevision(value => value + 1);
+      setReviewing(false);
+      setRestarting(false);
+      setReopened(replaying);
       attempt.current = undefined;
     } catch (error) {
-      if (sameSession()) recordFailure(error);
+      if (sameSession()) setFailure(error);
     } finally {
       inFlight.current = false;
       if (sameSession()) setOpening(false);
@@ -159,7 +167,7 @@ export default function SellerSampleAmendment({ publication, connections, active
     });
     queue.current = operation;
     return operation.catch(error => {
-      if (sameSession()) recordFailure(error);
+      if (sameSession()) setFailure(error);
       throw error;
     }).finally(() => { if (sameSession()) setPendingSaves(count => count - 1); });
   }
@@ -169,43 +177,59 @@ export default function SellerSampleAmendment({ publication, connections, active
   const samplesPending = uploading || pendingSaves > 0 ||
     (visibleIndices !== null && JSON.stringify(visibleIndices) !== JSON.stringify(savedIndices));
   const code = authorityCode(failure);
-  const superseded = code === 'DRAFT_SUPERSEDED';
+  const response = axios.isAxiosError(failure) ? failure.response : undefined;
+  const unusable = code === 'DRAFT_SUPERSEDED' || (response?.status === 409 && code === 'draft_required');
+  const sourceUnavailable = (code === 'Sample source not found' && response?.status === 404) ||
+    code === 'SAMPLE_SOURCE_UNAVAILABLE' || code === 'SOURCE_CONNECTION_CHANGED';
+  const languageConflict = code === 'listing_language_conflicts_with_unchanged_copy';
+  const canStartFresh = unusable || sourceUnavailable || languageConflict;
+  const blocked = opening || restarting || unusable;
+  const recoveryBusy = !active || uploading || pendingSaves > 0 || opening;
   return <section aria-label="Change free sample files" className="mt-4 space-y-3">
-    {!draft && <button type="button" className={buttonClass} disabled={opening} onClick={() => void open()}>
+    {!draft && !failure && <button type="button" className={buttonClass} disabled={recoveryBusy} onClick={() => void open()}>
       {opening ? 'Opening sample draft…' : 'Change free sample files'}
     </button>}
     {failure != null && <>
       <p role="alert" className="text-sm text-red-800">
-        {superseded ? 'This sample draft expired. Open a new private sample draft to continue.'
+        {unusable ? 'This sample draft can no longer be used. Start a fresh private sample draft from the published listing.'
+          : sourceUnavailable ? 'The saved sample source is unavailable. Try reloading the same draft. If it still cannot be used, a fresh draft starts from the published files and sample choices.'
+          : languageConflict ? 'The published description already has an approved original listing language. Edit sample choices and save that language. If you are unsure which language was approved, a fresh draft restores the published language and sample choices.'
           : code === 'SAMPLE_DRAFT_CHANGED' ? 'The sample draft changed. Reload it to see the saved choices before continuing.'
           : code === 'SAMPLE_AMENDMENT_DISABLED' || code === 'SAMPLE_AMENDMENT_UNAVAILABLE' || code === 'UNAVAILABLE'
           ? 'Changing samples is unavailable for this listing.'
-          : code === 'SOURCE_CONNECTION_CHANGED' || code === 'STALE_BASE_VERSION'
-            ? 'The listing or storage changed. Refresh your published listings and try again.'
+          : code === 'STALE_BASE_VERSION'
+            ? 'The listing changed. Refresh your published listings and try again.'
             : listingDraftError(failure)?.message ?? 'The sample draft could not be saved or loaded. Try again.'}
       </p>
       <NativeSellerAuth error={nativeAuthError(failure)} />
-      {draft && <button type="button" className={buttonClass} disabled={uploading || pendingSaves > 0 || opening}
-        onClick={() => void open()}>{superseded ? 'Open new sample draft' : 'Reload sample draft'}</button>}
+      {(restarting || (!unusable && !languageConflict)) && <button type="button" className={buttonClass} disabled={recoveryBusy}
+        onClick={() => void open()}>{restarting ? 'Retry opening fresh sample draft' : draft ? 'Reload sample draft' : 'Retry opening sample draft'}</button>}
+      {canStartFresh && (!restarting || unusable) && <button type="button" className={buttonClass} disabled={recoveryBusy}
+        onClick={() => void open(true)}>Start fresh sample draft</button>}
     </>}
+    {reopened && !failure && !restarting && <details className="text-sm text-gray-700">
+      <summary className="cursor-pointer">Trouble using this saved sample draft?</summary>
+      <p className="my-2">A fresh draft starts from the published listing. Choices and uploads from this private draft stay with it.</p>
+      <button type="button" className={buttonClass} disabled={recoveryBusy} onClick={() => void open(true)}>Start fresh sample draft</button>
+    </details>}
     {draft?.draft_id && source && (connection ? <>
       {reviewing ? <>
-        <button type="button" className={buttonClass} onClick={() => setReviewing(false)}>Edit sample choices</button>
-        <SellerReview active={active} enabled sampleDraftId={draft.draft_id} />
+        <button type="button" className={buttonClass} disabled={blocked} onClick={() => setReviewing(false)}>Edit sample choices</button>
+        <SellerReview active={active && !blocked} enabled sampleDraftId={draft.draft_id} onSampleDraftFailure={setFailure} />
       </> : <>
-        <ListingLanguageSelect value={language} disabled={!!baseLanguage || pendingSaves > 0 || opening || superseded}
+        <ListingLanguageSelect value={language} disabled={!!baseLanguage || pendingSaves > 0 || blocked}
           allowUnknown={!savedLanguage}
           className="block rounded-lg border border-gray-300 px-3 py-2 text-sm" onChange={setLanguage} />
-        {language !== savedLanguage && <button type="button" className={buttonClass} disabled={samplesPending || opening || superseded}
+        {language !== savedLanguage && <button type="button" className={buttonClass} disabled={samplesPending || blocked}
           onClick={() => void save({ listing_language: language }).catch(() => undefined)}>Save original listing language</button>}
-        <fieldset disabled={uploading || pendingSaves > 0 || opening || superseded} className="min-w-0">
+        <fieldset disabled={uploading || pendingSaves > 0 || blocked} className="min-w-0">
           <ObjectBrowser key={editorRevision} connection={connection} initialSelection={objects} sourceVersion={source.version} draftId={draft.draft_id}
             sampleFilesAvailable initialSampleIndices={savedIndices} sampleLimits={DEFAULT_SAMPLE_LIMITS} samplesOnly
             onUploadPending={setUploading} onVisibleSampleSelectionChange={setVisibleIndices}
-            onSampleUploadFailure={recordFailure}
+            onSampleUploadFailure={setFailure}
             onSaveSampleSelection={(indices, _draftId, uploadedIndex) => save({ sample_decision: indices.length ? 'member_files' : 'none', sample_object_indices: indices }, uploadedIndex)} />
         </fieldset>
-        <button type="button" className={buttonClass} disabled={samplesPending || opening || !!failure || language !== savedLanguage}
+        <button type="button" className={buttonClass} disabled={samplesPending || blocked || !!failure || language !== savedLanguage}
           onClick={() => setReviewing(true)}>Review sample changes</button>
       </>}
     </> : <p role="alert">The storage connection changed. Refresh your published listings before editing the sample.</p>)}

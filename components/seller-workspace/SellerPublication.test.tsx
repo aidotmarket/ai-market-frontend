@@ -209,6 +209,59 @@ function namedReads() {
   useAuthStore.setState({token:'native-session'});
   return vi.spyOn(nativeClient,'get').mockRejectedValue(notFound);
 }
+const descriptionSuccessor: ApprovalReceipt = { ...namedApproval, base_listing_version_id: id(53) };
+
+it.each([notFound, { isAxiosError: true, response: { status: 404, data: { detail: 'UNAVAILABLE' } } }])(
+  'keeps an ordinary description successor private when no signed preparation is available', async unavailable => {
+    namedReads().mockRejectedValue(unavailable);
+    const post = vi.spyOn(nativeClient, 'post');
+    render(<SellerPublication approval={descriptionSuccessor} active rendered standalone/>);
+    const publish = await screen.findByRole<HTMLButtonElement>('button', { name: 'Publish this listing' });
+    await screen.findByText(/Publishing this change requires a signed licence for this approval/);
+    if (unavailable === notFound) await screen.findByText('No signed licence preparation was found for this approval.');
+    else await waitFor(() => expect(screen.queryByRole('region', { name: 'Listing preparation' })).toBeNull());
+    expect(publish.disabled).toBe(true);
+    fireEvent.click(publish);
+    expect(screen.queryByRole('button', { name: 'Prepare for publishing' })).toBeNull();
+    expect(api.publishListing).not.toHaveBeenCalled();
+    expect(post).not.toHaveBeenCalled();
+    expect(screen.queryByText(/approve it again/)).toBeNull();
+  }
+);
+
+it('allows an unsigned authority successor with a verified authority reference', async () => {
+  const successor = { ...descriptionSuccessor, authority_version_id: id(54) };
+  namedReads();
+  api.publishListing.mockResolvedValue(publication);
+  render(<SellerPublication approval={successor} active rendered standalone/>);
+  const publish = await screen.findByRole<HTMLButtonElement>('button', { name: 'Publish this listing' });
+  await waitFor(() => expect(publish.disabled).toBe(false));
+  fireEvent.click(publish);
+  await screen.findByText(/published and available/);
+  expect(api.publishListing).toHaveBeenCalledWith(successor, expect.any(String), expect.any(AbortSignal), undefined);
+});
+
+it.each(['approval', 'base', 'matching'])('checks the %s binding of a recovered signed successor preparation', async binding => {
+  const row = { ...prepared, status: 'signed', signing_required: false, acceptance_id: id(20), signed_coverage_hash: hash,
+    binding: { ...prepared.binding, approval_id: binding === 'approval' ? id(299) : descriptionSuccessor.id,
+      base_version_id: binding === 'base' ? id(55) : descriptionSuccessor.base_listing_version_id } };
+  namedReads().mockResolvedValue({ data: row });
+  api.publishListing.mockResolvedValue(publication);
+  render(<SellerPublication approval={descriptionSuccessor} active rendered standalone/>);
+  const publish = await screen.findByRole<HTMLButtonElement>('button', { name: 'Publish this listing' });
+  if (binding === 'matching') {
+    await waitFor(() => expect(publish.disabled).toBe(false));
+    fireEvent.click(publish);
+    await screen.findByText(/published and available/);
+    expect(api.publishListing).toHaveBeenCalledWith(descriptionSuccessor, expect.any(String), expect.any(AbortSignal), row.id);
+  } else {
+    await screen.findByText(/Preparation could not be confirmed/);
+    expect(publish.disabled).toBe(true);
+    fireEvent.click(publish);
+    expect(api.publishListing).not.toHaveBeenCalled();
+  }
+});
+
 function deferred<T>() {
   let resolve!:(value:T)=>void, reject!:(error:unknown)=>void;
   const promise=new Promise<T>((yes,no)=>{resolve=yes;reject=no;});

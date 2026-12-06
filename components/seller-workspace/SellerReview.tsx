@@ -13,8 +13,8 @@ import { listingReviewErrorReason, readListingReview, readReviewSourcePage, type
 import {useSellerListingDraftStatus} from './SellerListingDraftStore';
 import {CUSTOM_NOTICE,STANDARD_SELLER_SUMMARY} from './SellerLicenseSelection';
 
-export default function SellerReview({active, enabled, sampleDraftId}: {
-  active: boolean; enabled: boolean; sampleDraftId?: string;
+export default function SellerReview({active, enabled, sampleDraftId, onSampleDraftFailure}: {
+  active: boolean; enabled: boolean; sampleDraftId?: string; onSampleDraftFailure?: (error: unknown) => void;
 }) {
   const workspaceFlow=useListingFlow();
   const flow=sampleDraftId ? null : workspaceFlow;
@@ -42,8 +42,9 @@ export default function SellerReview({active, enabled, sampleDraftId}: {
       if (request.signal.aborted) return;
       const detail=axios.isAxiosError(error)?error.response?.data?.detail:undefined;
       const code=typeof detail==='string'?detail:detail?.code;
-      if (sampleDraftId && code === 'listing_language_conflicts_with_unchanged_copy') {
-        setError('This text already has an approved original listing language. Choose Edit sample choices, select the approved language, and save.');
+      if (sampleDraftId && onSampleDraftFailure && (code === 'listing_language_conflicts_with_unchanged_copy' ||
+          (code === 'draft_required' && axios.isAxiosError(error) && error.response?.status === 409))) {
+        onSampleDraftFailure(error);
         return;
       }
       if (sampleDraftId && code === 'STALE_BASE_VERSION') {
@@ -53,10 +54,10 @@ export default function SellerReview({active, enabled, sampleDraftId}: {
       setError(['source_required','draft_required','source_connection_changed','listing_language_conflicts_with_unchanged_copy','sample_set_unchanged','sample_consent_changed'].includes(code)?listingReviewErrorReason(error):"We couldn't load your saved review. Try again.");
     }).finally(() => { if (!request.signal.aborted) setLoading(false); });
     return () => request.abort();
-  }, [active, enabled, retry,selectionBlocked,draftStatus.draft_id,sampleDraftId]);
+  }, [active, enabled, retry,selectionBlocked,draftStatus.draft_id,sampleDraftId,onSampleDraftFailure]);
   if (!enabled) return <p className="rounded-xl border border-gray-200 bg-white p-6 text-sm text-gray-600">Saved reviews are not enabled here yet. Open Describe and price to keep preparing your listing with allAI. <DescribeListingAction/></p>;
   return <section aria-label="Review saved listing" className="space-y-5">
-    <div className="flex flex-wrap items-center justify-between gap-3"><div><h2 className="text-xl font-semibold text-gray-900">Review your saved listing</h2><p className="mt-2 text-sm text-gray-600">This review uses your saved file choices and listing edits. Publication status appears below your approved review.</p></div><button type="button" disabled={loading||selectionBlocked} onClick={() => flow?flow.refreshReview():setRetry(value => value + 1)} className="rounded-lg border border-gray-300 bg-white px-4 py-2 text-sm disabled:opacity-50">Refresh saved review</button></div>
+    <div className="flex flex-wrap items-center justify-between gap-3"><div><h2 className="text-xl font-semibold text-gray-900">Review your saved listing</h2><p className="mt-2 text-sm text-gray-600">This review uses your saved file choices and listing edits. Publication status appears below your approved review.</p></div><button type="button" disabled={!active||loading||selectionBlocked} onClick={() => flow?flow.refreshReview():setRetry(value => value + 1)} className="rounded-lg border border-gray-300 bg-white px-4 py-2 text-sm disabled:opacity-50">Refresh saved review</button></div>
     {descriptionBlocked&&!flow?.reviewError&&<p role="status" className="rounded-lg bg-amber-50 p-4 text-sm text-amber-900">{flow?.steps.find(s=>s.next)?.reason}</p>}
     {selectionBlocked&&<p role="alert" className="rounded-lg bg-amber-50 p-4 text-sm text-amber-900">{draftStatus.selectionSavePending?'Review is disabled while your file choice is being saved.':'Review is disabled because your last file choice was not saved. Retry that choice before reviewing.'}</p>}
     {loading && <p role="status" className="text-sm text-gray-600">Loading your saved listing and file selection…</p>}

@@ -32,7 +32,7 @@ const publication: PublicationReceipt = {
 const baseContent = { ...EMPTY_LISTING_DRAFT, title: publication.title, description: 'Approved synthetic copy.' };
 const source = {
   version: 5, connection_current: true,
-  content: { connection_id: guidedConnection.id, connection_version: guidedConnection.version, objects: guidedObjects },
+  content: { connection_id: guidedConnection.id, connection_version: guidedConnection.version, objects: [...guidedObjects, { ...guidedObjects[0], key: 'weekly/totals.csv' }] },
 };
 const sampleStage = `/seller-workspace/listing-publications/${publication.listing_id}/sample-amendment`;
 const descriptionStage = `/seller-workspace/listing-publications/${publication.listing_id}/description`;
@@ -61,6 +61,7 @@ function deferred() {
 let draft: SavedListingDraft;
 let ordinary: SavedListingDraft;
 let sourceCurrent: boolean;
+let sourceVersion: number;
 let stageSample: (request: { request_id: string }) => SavedListingDraft;
 let stageDescription: (request: { description: string }) => SavedListingDraft;
 let putDraft: (request: { draft_id: string; expected_version: number; content: ListingDraftContent }) => SavedListingDraft;
@@ -75,6 +76,7 @@ beforeEach(() => {
   draft = sampleDraft();
   ordinary = { draft_id: id(6), content: { ...baseContent, title: 'My private draft' }, version: 3, updated_at: publication.published_at };
   sourceCurrent = true;
+  sourceVersion = source.version;
   stageSample = () => draft;
   stageDescription = request => {
     ordinary = { ...sampleDraft({ description: request.description, listing_language: 'es' }),
@@ -95,13 +97,13 @@ beforeEach(() => {
     switch (path) {
       case '/seller-workspace/listing-publications': return { data: { items: [publication], page: 0, has_more: false } };
       case draftPath: return { data: { draft: ordinary } };
-      case '/seller-workspace/listing-source': return { data: { source: { ...source, connection_current: sourceCurrent } } };
+      case '/seller-workspace/listing-source': return { data: { source: { ...source, version: sourceVersion, connection_current: sourceCurrent } } };
       case `/listings/${publication.listing_id}`: return { data: { id: publication.listing_id, description: baseContent.description } };
       default: throw refusal('NOT_FOUND', 404);
     }
   });
   vi.spyOn(api, 'post').mockImplementation(async path => {
-    if (path !== uploadPath) throw Error(`Unexpected POST ${path}`);
+    if (path !== uploadPath.replace('/5/', `/${sourceVersion}/`) && path !== uploadPath) throw Error(`Unexpected POST ${path}`);
     await upload();
     return { data: { index: 0, size: guidedObjects[0].size, sha256: hash, binding: 'size_only' } };
   });
@@ -262,12 +264,12 @@ it('surfaces the approved-language refusal on a reopened draft with a private ch
   vi.mocked(readListingReview).mockRejectedValueOnce(refusal('listing_language_conflicts_with_unchanged_copy'));
   await openSample();
   await reviewSample();
-  await screen.findByText(/Choose Edit sample choices, select the approved language/);
+  await screen.findByText(/If you are unsure which language was approved/);
   fireEvent.click(button('Edit sample choices'));
   expect(language().disabled).toBe(false);
 });
 
-it.each([false, true])('replays uncertain staging and opens a new writable draft after confirmed supersession (remount %s)', async remount => {
+it('replays uncertain staging and opens a new writable draft after a save confirms supersession', async () => {
   let firstKey: string | undefined;
   stageSample = ({ request_id }) => {
     if (!firstKey) { firstKey = request_id; throw Error('lost response'); }
@@ -276,19 +278,15 @@ it.each([false, true])('replays uncertain staging and opens a new writable draft
   };
   await openSample();
   await screen.findByText(/The sample draft could not be saved or loaded/);
-  fireEvent.click(button('Change free sample files'));
+  cleanup();
+  await openSample();
   await screen.findByLabelText('Original listing language');
   expect(nativePost.mock.calls[1][1]).toMatchObject({ request_id: firstKey, expected_base_version_id: publication.listing_version_id });
   nativePut.mockRejectedValueOnce(refusal({ code: 'DRAFT_SUPERSEDED' }));
   fireEvent.change(language(), { target: { value: 'es' } });
   fireEvent.click(button('Save original listing language'));
-  await screen.findByText(/This sample draft expired/);
-  if (remount) {
-    cleanup();
-    await openSample();
-  } else {
-    fireEvent.click(button('Open new sample draft'));
-  }
+  await screen.findByText(/This sample draft can no longer be used/);
+  fireEvent.click(button('Start fresh sample draft'));
   await screen.findByLabelText('Original listing language');
   await waitFor(() => expect(language().value).toBe(''));
   expect(nativePost.mock.calls[2][1]).toMatchObject({ expected_base_version_id: publication.listing_version_id });
@@ -299,11 +297,136 @@ it.each([false, true])('replays uncertain staging and opens a new writable draft
   expect(nativePut.mock.calls[1][1]).toMatchObject({ draft_id: id(8), expected_version: 1 });
 });
 
+it('recovers from an expired upload in place and replays an uncertain fresh stage', async () => {
+  const originalDraft = sampleDraft({ sample_decision: 'member_files', sample_object_indices: [0] }, 3);
+  const freshDraft = { ...sampleDraft(), draft_id: id(8) };
+  draft = originalDraft;
+  let originalKey: string | undefined;
+  let freshKey: string | undefined;
+  stageSample = ({ request_id }) => {
+    originalKey ??= request_id;
+    if (request_id === originalKey) return originalDraft;
+    if (!freshKey) {
+      freshKey = request_id;
+      draft = freshDraft;
+      throw new Error('Fresh stage response lost');
+    }
+    expect(request_id).toBe(freshKey);
+    return draft;
+  };
+  const uploadSuccessfully = upload;
+  upload = () => { throw refusal('Sample source not found', 404); };
+  await openSample();
+  await screen.findByLabelText('Upload sample sales.csv (file 1)');
+  uploadCopy();
+  await screen.findByText(/The saved sample source is unavailable/);
+  expect(nativePost).toHaveBeenCalledOnce();
+  expect(nativePut).not.toHaveBeenCalled();
+
+  fireEvent.click(button('Start fresh sample draft'));
+  fireEvent.click(await screen.findByRole('button', { name: 'Retry opening fresh sample draft' }));
+  await waitFor(() => expect(checkbox().checked).toBe(false));
+  expect(freshKey).not.toBe(originalKey);
+  expect(nativePost.mock.calls.map(([, body]) => body)).toMatchObject([
+    { request_id: originalKey }, { request_id: freshKey }, { request_id: freshKey },
+  ]);
+  upload = uploadSuccessfully;
+  fireEvent.click(checkbox());
+  uploadCopy();
+  await reviewSample();
+  expect(api.post).toHaveBeenLastCalledWith(uploadPath, expect.any(File), expect.objectContaining({
+    params: expect.objectContaining({ draft_id: freshDraft.draft_id }),
+  }));
+  expect(nativePut).toHaveBeenLastCalledWith(draftPath, expect.objectContaining({ draft_id: freshDraft.draft_id }), expect.anything());
+});
+
+it('recovers from the scoped review draft_required response and reviews the new draft', async () => {
+  const { readListingReview: readReview } = await vi.importActual<typeof import('@/api/sellerListingReview')>('@/api/sellerListingReview');
+  const read = vi.mocked(readListingReview);
+  const get = vi.mocked(api.get);
+  const handleGet = get.getMockImplementation()!;
+  const oldDraftId = draft.draft_id;
+  get.mockImplementation((path, config) => {
+    if (path === '/seller-workspace/listing-review') {
+      expect(config?.params).toEqual({ draft_id: oldDraftId });
+      return Promise.reject(refusal('draft_required'));
+    }
+    return handleGet(path, config);
+  });
+  const firstKey = () => (nativePost.mock.calls[0][1] as {request_id: string}).request_id;
+  stageSample = ({ request_id }) => request_id === firstKey() ? draft : (draft = { ...sampleDraft(), draft_id: id(8) });
+  read.mockImplementationOnce(readReview);
+  await openSample();
+  await reviewSample();
+  await screen.findByText(/This sample draft can no longer be used/);
+  expect(nativePost).toHaveBeenCalledOnce();
+  fireEvent.click(button('Start fresh sample draft'));
+  await screen.findByLabelText('Original listing language');
+  await reviewSample();
+  expect(draft.draft_id).toBe(id(8));
+  expect(read).toHaveBeenLastCalledWith(expect.any(AbortSignal), id(8), true);
+});
+
+it('reloads a stale source on the same draft and retains concurrent sample and language choices', async () => {
+  draft = sampleDraft({ sample_decision: 'member_files', sample_object_indices: [0] }, 2);
+  const uploadSuccessfully = upload;
+  upload = () => {
+    sourceVersion = 6;
+    draft = sampleDraft({ sample_decision: 'member_files', sample_object_indices: [0, 1], listing_language: 'es' }, 3);
+    throw refusal('Sample source not found', 404);
+  };
+  await openSample();
+  await screen.findByLabelText('Upload sample sales.csv (file 1)');
+  uploadCopy();
+  await screen.findByText(/The saved sample source is unavailable/);
+  expect(nativePost).toHaveBeenCalledOnce();
+  expect(nativePut).not.toHaveBeenCalled();
+
+  fireEvent.click(button('Reload sample draft'));
+  await waitFor(() => expect(language().value).toBe('es'));
+  expect(nativePost.mock.calls[1][1]).toEqual(nativePost.mock.calls[0][1]);
+  expect(draft.content.sample_object_indices).toEqual([0, 1]);
+  const concurrentSelection = await screen.findByRole<HTMLInputElement>('checkbox', { name: 'Offer totals.csv (file 2) as free sample' });
+  expect(concurrentSelection.checked).toBe(true);
+  await screen.findByLabelText('Upload sample sales.csv (file 1)');
+  upload = uploadSuccessfully;
+  uploadCopy();
+  await reviewSample();
+  expect(api.post).toHaveBeenLastCalledWith(uploadPath.replace('/5/', '/6/'), expect.any(File), expect.objectContaining({
+    params: expect.objectContaining({ draft_id: id(5) }),
+  }));
+  expect(draft.content).toMatchObject({ sample_object_indices: [0, 1], listing_language: 'es' });
+});
+
+it('offers a fresh stage when a persisted request replays an unusable draft with a readable source', async () => {
+  const originalDraft = sampleDraft({ listing_language: 'en' }, 3);
+  draft = originalDraft;
+  let originalKey: string | undefined;
+  stageSample = ({ request_id }) => {
+    originalKey ??= request_id;
+    if (request_id === originalKey) return originalDraft;
+    draft = { ...sampleDraft({ listing_language: 'es' }), draft_id: id(8) };
+    return draft;
+  };
+  await openSample();
+  await screen.findByLabelText('Original listing language');
+  cleanup();
+  await openSample();
+  fireEvent.click(await screen.findByText('Trouble using this saved sample draft?'));
+  expect(nativePost.mock.calls[1][1]).toEqual(nativePost.mock.calls[0][1]);
+  fireEvent.click(button('Start fresh sample draft'));
+  await waitFor(() => expect(language().value).toBe('es'));
+  expect(language().disabled).toBe(true);
+  await reviewSample();
+  expect(draft.draft_id).toBe(id(8));
+  expect(nativePost.mock.calls[2][1]).not.toMatchObject({ request_id: originalKey });
+});
+
 it.each(['STALE_BASE_VERSION', 'SOURCE_CONNECTION_CHANGED'])('keeps sample review closed after %s', async code => {
   if (code === 'STALE_BASE_VERSION') stageSample = () => { throw refusal(code); };
   else sourceCurrent = false;
   await openSample();
-  await screen.findByText(/listing or storage changed/);
+  await screen.findByText(code === 'STALE_BASE_VERSION' ? /The listing changed/ : /The saved sample source is unavailable/);
   expect(screen.queryByRole('button', { name: 'Review sample changes' })).toBeNull();
   expect(nativePut).not.toHaveBeenCalled();
 });
