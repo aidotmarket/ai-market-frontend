@@ -20,6 +20,7 @@ it.each(['buyer', 'seller'] as const)('posts %s context', async (context) => {
 
 it.each([
   ['1.1', '1.1', true], ['1.2', '1.1', false], ['1.2', '1.2', true], ['1.1', '1.2', false],
+  ['1.3', '1.3', true], ['1.3', '1.2', true], ['1.3', '1.2', false], ['1.3', '1.1', false],
 ])('normalizes current %s and accepted %s to accepted=%s', async (current_version, accepted_version, accepted) => {
   client.get.mockResolvedValue({ data: { accepted, current_version, accepted_version } });
   expect(await getTermsAcceptanceStatus({ scope: 'individual' })).toEqual(expect.objectContaining({ accepted, current_version, accepted_version }));
@@ -27,6 +28,11 @@ it.each([
 
 it('refuses a stale acceptance even if the response also carries an accepted alias', async () => {
   client.get.mockResolvedValue({ data: { has_accepted: true, current_version: '1.2', accepted_version: '1.1' } });
+  expect((await getTermsAcceptanceStatus({ scope: 'individual' })).accepted).toBe(false);
+});
+
+it('requires explicit backend acceptance to honor the 1.2 to 1.3 transition', async () => {
+  client.get.mockResolvedValue({ data: { accepted: false, has_accepted: true, current_version: '1.3', accepted_version: '1.2' } });
   expect((await getTermsAcceptanceStatus({ scope: 'individual' })).accepted).toBe(false);
 });
 

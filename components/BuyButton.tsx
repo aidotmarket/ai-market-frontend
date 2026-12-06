@@ -15,6 +15,7 @@ import { useTermsGate } from '@/components/legal/TermsGate';
 import { getTermsPartyContext } from '@/components/legal/termsContext';
 import { useServedTermsVersion } from '@/components/legal/VersionedTermsCopy';
 import { CARD_BUYER_TOTAL } from '@/components/legal/terms12Copy';
+import { usesCardProceedsTerms } from '@/lib/termsVersion';
 import CountrySelect from '@/components/CountrySelect';
 import type { BuyerOrder, LicenseAcceptanceFields, ListingLicenseDetails } from '@/types';
 import { AxiosError } from 'axios';
@@ -315,7 +316,7 @@ export default function BuyButton({
     return (
       <div className="space-y-5">
         <TermsGatePrompt />
-        {termsVersion === '1.2' && <p className="text-sm text-gray-600">{CARD_BUYER_TOTAL}</p>}
+        {usesCardProceedsTerms(termsVersion) && <p className="text-sm text-gray-600">{CARD_BUYER_TOTAL}</p>}
         <ListingLicenseDisclosure license={licenseDetails} compact onVerificationChange={handleVerificationChange} />
         <div className="grid gap-4 sm:grid-cols-2">
           <label className="text-sm font-medium text-gray-900">Typed full name
@@ -365,7 +366,7 @@ export default function BuyButton({
   return (
     <div>
       <TermsGatePrompt />
-      {termsVersion === '1.2' && <p className="text-sm text-gray-600">{CARD_BUYER_TOTAL}</p>}
+      {usesCardProceedsTerms(termsVersion) && <p className="text-sm text-gray-600">{CARD_BUYER_TOTAL}</p>}
       {checkoutRefusal && <div role="alert"><p>{checkoutRefusal.message}</p>{checkoutRefusal.webPath && <Link href={checkoutRefusal.webPath} prefetch={checkoutRefusal.webPath.startsWith('/listings/') ? false : undefined}>{checkoutRefusal.linkLabel ?? 'Review listing'}</Link>}</div>}
       <button
         onClick={handleBuy}
