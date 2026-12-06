@@ -1,11 +1,12 @@
 // @vitest-environment jsdom
 import { useState } from 'react';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi, type MockInstance } from 'vitest';
 import { AxiosError } from 'axios';
 import { api } from '@/api/client';
 import { nativeClient } from '@/api/connector-seller-settings';
 import { EMPTY_LISTING_DRAFT, type ListingDraftContent, type SavedListingDraft } from '@/api/sellerListingDraft';
+import type { SellerWorkspaceCapabilities } from '@/api/sellerWorkspace';
 import type { PublicationReceipt } from '@/api/sellerListingPublication';
 import { readListingReview } from '@/api/sellerListingReview';
 import { useAuthStore } from '@/store/auth';
@@ -64,9 +65,9 @@ let stageSample: (request: { request_id: string }) => SavedListingDraft;
 let stageDescription: (request: { description: string }) => SavedListingDraft;
 let putDraft: (request: { draft_id: string; expected_version: number; content: ListingDraftContent }) => SavedListingDraft;
 let upload: () => void | Promise<void>;
-let nativePut: ReturnType<typeof vi.spyOn<typeof nativeClient, 'put'>>;
-let nativeGet: ReturnType<typeof vi.spyOn<typeof nativeClient, 'get'>>;
-let nativePost: ReturnType<typeof vi.spyOn<typeof nativeClient, 'post'>>;
+let nativePut: MockInstance<typeof nativeClient.put>;
+let nativeGet: MockInstance<typeof nativeClient.get>;
+let nativePost: MockInstance<typeof nativeClient.post>;
 
 beforeEach(() => {
   sessionStorage.clear();
@@ -307,7 +308,10 @@ it.each(['STALE_BASE_VERSION', 'SOURCE_CONNECTION_CHANGED'])('keeps sample revie
   expect(nativePut).not.toHaveBeenCalled();
 });
 
-const capabilities = { ...guidedCapabilities, sources: { ...guidedCapabilities.sources, enabled: false } };
+const capabilities: SellerWorkspaceCapabilities = {
+  ...guidedCapabilities,
+  sources: { enabled: false, status: 'unavailable', reason: 'disabled' },
+};
 function DescriptionEntry() {
   const [view, navigate] = useState<WorkspaceView>('listing');
   return <SellerListingDraftProvider enabled sampleCapability={false}>

@@ -125,14 +125,15 @@ export default function SellerSampleAmendment({ publication, connections, active
     setFailure(undefined);
     const operation = queue.current.catch(() => undefined).then(async () => {
       const previous = current.current;
-      if (!sameSession() || !previous?.draft_id) throw new Error('SESSION_CHANGED');
+      const draftId = previous?.draft_id;
+      if (!sameSession() || !previous || !draftId) throw new Error('SESSION_CHANGED');
       let staged = previous;
       if (uploadedIndex !== undefined) {
         // Upload can advance the draft without returning a version. Rebase on the
         // scoped read and require a reload if sample choices changed elsewhere.
-        const latest = await readScopedListingDraft(previous.draft_id);
+        const latest = await readScopedListingDraft(draftId);
         if (!sameSession()) throw new Error('SESSION_CHANGED');
-        verifyDraft(latest, previous.draft_id);
+        verifyDraft(latest, draftId);
         if (latest.version < previous.version || sampleIndices(latest.content) !== sampleIndices(previous.content) ||
           latest.content.sample_decision !== previous.content.sample_decision) throw new Error('SAMPLE_DRAFT_CHANGED');
         staged = latest;
@@ -142,9 +143,9 @@ export default function SellerSampleAmendment({ publication, connections, active
       if (attempt.current?.payload !== payload || attempt.current.version !== staged.version) {
         attempt.current = { payload, version: staged.version, requestId: crypto.randomUUID() };
       }
-      const saved = await saveListingDraft(content,staged.version,attempt.current.requestId,staged.draft_id);
+      const saved = await saveListingDraft(content,staged.version,attempt.current.requestId,draftId);
       if (!sameSession()) throw new Error('SESSION_CHANGED');
-      verifyDraft(saved, staged.draft_id);
+      verifyDraft(saved, draftId);
       const verifiedNoOp = saved.version === staged.version && contentSnapshot(staged.content) === payload &&
         contentSnapshot(saved.content) === payload;
       if ((!verifiedNoOp && saved.version !== staged.version + 1) || !reflectsChoice(saved.content, content)) {
