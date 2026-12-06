@@ -1,18 +1,25 @@
 'use client';
 
 import {useEffect,useState,useSyncExternalStore} from 'react';
-import { useInfiniteQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
+import { useInfiniteQuery, useQueryClient, type QueryClient, type UseInfiniteQueryOptions } from '@tanstack/react-query';
 import { listListings, searchListings } from '@/api/listings';
 import { MarketplaceRateLimitError, marketplaceRetry } from '@/api/marketplaceRateLimit';
 import { DATA_FULFILLMENT_TYPES } from '@/lib/marketplaceListings';
 import { isExactSearchZero } from '@/lib/buyer-request-handoff';
-import type { ListingListItem, SearchResultItem } from '@/types';
+import type { ListingListItem, SearchResponse, SearchResultItem } from '@/types';
 
 const PAGE_SIZE = 12;
 let searchSequence = 0;
-export const currentMarketplaceSearchSequence = () => searchSequence;
 
 export type ResultItem = ListingListItem | SearchResultItem;
+
+interface SearchPage {
+  result: ListingListItem[] | SearchResponse;
+  requestId: number;
+  observedAt: number;
+  observedAtMonotonic: number;
+  observationEpoch: symbol | undefined;
+}
 
 export interface UseSearchListingsParams {
   q?: string;
@@ -116,7 +123,7 @@ export function useSearchListings({
   const semanticMode = q.length > 0;
   const queryKey = ['marketplace-results', semanticMode ? 'semantic' : 'browse', q, category, minPrice, maxPrice];
 
-  const query = useInfiniteQuery({
+  const options = {
     queryKey,
     enabled: semanticMode ? q.length > 0 && enabled : enabled,
     initialPageParam: 0,
@@ -169,8 +176,9 @@ export function useSearchListings({
 
       return loadedCount;
     },
-  });
+  } satisfies UseInfiniteQueryOptions<SearchPage>;
 
+  const query = useInfiniteQuery(options);
   const [,setClock] = useState(0);
   useEffect(() => {
     const recheck = () => {
@@ -221,10 +229,12 @@ export function useSearchListings({
       id: query.data.pages[0].requestId,
       exactZero: isExactSearchZero(queryHints, q),
     },
-    refreshForHandoff: () => {
-      // The explicit search must supersede a first page already in flight.
+    refreshForHandoff: async () => {
+      // Start a read for this render's key, including before the observer switches
+      // keys on navigation. With staleTime zero this always fetches fresh data.
       void client.cancelQueries({ queryKey, exact: true });
-      return query.refetch();
+      const { pages } = await client.fetchInfiniteQuery({ ...options });
+      return pages[0].requestId;
     },
     semanticMode,
     pageSize: PAGE_SIZE,

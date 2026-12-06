@@ -198,11 +198,17 @@ it.each(['signed in', 'anonymous'] as const)('keeps the real website route dark 
 });
 
 it('requires a new search and explicit confirmation, then saves only editable accepted content and links to private review', async () => {
-  const fixture = mount({ ordinary: q => ({ ...qualified(q), suggested_action: { prefill_query: proof } }) });
+  const submitted = deferred<unknown>();
+  const ordinary = vi.fn<(q: string) => unknown>(q => ({ ...qualified(q), suggested_action: { prefill_query: proof } }));
+  const fixture = mount({ ordinary });
   await screen.findByRole('link', { name: 'Post a data request' });
   expect(offerButton()).toBeNull();
   expect(fixture.opted).toHaveLength(0);
+  ordinary.mockReturnValueOnce(submitted.promise);
   await search();
+  await waitFor(() => expect(fixture.ordinary).toHaveLength(2));
+  expect(fixture.opted).toHaveLength(0);
+  await act(async () => submitted.resolve({ ...qualified(), suggested_action: { prefill_query: proof } }));
   await screen.findByRole('button', { name: 'Use search text in draft' });
   expect(blankLink()).toBe('/requests/new');
   expect(fixture.posts).toHaveLength(0);
@@ -275,17 +281,66 @@ it('leaves deliberate none-fit on the existing blank link when results are posit
   expect(fixture.opted).toHaveLength(0);
 });
 
-it.each(['guest', 'category', 'data_type', 'unknown', 'duplicate', 'channel unavailable'] as const)(
+it.each(['guest', 'category', 'data_type', 'unknown', 'channel unavailable'] as const)(
   'does not request a protected offer for %s', async mode => {
     const initial = new URLSearchParams({ q: query });
     if (mode === 'guest') useAuthStore.setState({ isAuthenticated: false, user: null, token: null });
     else if (mode === 'channel unavailable') vi.stubGlobal('BroadcastChannel', undefined);
-    else if (mode === 'duplicate') initial.append('q', otherQuery);
     else initial.set(mode, 'synthetic');
     const fixture = mount({ initial });
     await screen.findByRole('link', { name: 'Post a data request' });
     await search();
     expect(blankLink()).toBe('/requests/new');
+    expect(fixture.opted).toHaveLength(0);
+    expect(fixture.posts).toHaveLength(0);
+  },
+);
+
+it('normalizes duplicate query parameters without qualifying the delayed ordinary background read', async () => {
+  const background = deferred<unknown>();
+  const ordinary = vi.fn<(q: string) => unknown>().mockImplementationOnce(zero).mockReturnValue(background.promise);
+  const initial = new URLSearchParams([['q', query], ['q', otherQuery]]);
+  const fixture = mount({ initial, ordinary });
+  await screen.findByRole('link', { name: 'Post a data request' });
+  await search();
+  expect(navigation.params.getAll('q')).toEqual([query]);
+  expect(fixture.ordinary).toHaveLength(1);
+
+  let backgroundRead!: Promise<void>;
+  act(() => { backgroundRead = fixture.client.refetchQueries({ queryKey: ['marketplace-results'], type: 'active' }); });
+  await waitFor(() => expect(fixture.ordinary).toHaveLength(2));
+  await act(async () => { background.resolve(zero()); await backgroundRead; });
+  fixture.view.rerender(fixture.element());
+  expect(blankLink()).toBe('/requests/new');
+  expect(offerButton()).toBeNull();
+  expect(fixture.opted).toHaveLength(0);
+  expect(fixture.posts).toHaveLength(0);
+});
+
+it.each(['same query', 'changed query'] as const)(
+  'requires the submitted read to succeed for a %s, even with cached and later ordinary zeros', async mode => {
+    const target = mode === 'same query' ? query : otherQuery;
+    const submitted = deferred<unknown>();
+    const ordinary = vi.fn<(q: string) => unknown>(zero);
+    const fixture = mount({ ordinary, initial: new URLSearchParams({ q: target }) });
+    await screen.findByRole('link', { name: 'Post a data request' });
+    if (mode === 'changed query') {
+      act(() => fixture.navigate(`/search?${new URLSearchParams({ q: query })}`));
+      await screen.findByRole('link', { name: 'Post a data request' });
+    }
+    ordinary.mockReturnValueOnce(submitted.promise);
+    const before = fixture.ordinary.length;
+    await search(target);
+    await waitFor(() => expect(fixture.ordinary).toHaveLength(before + 1));
+    expect(offerButton()).toBeNull();
+    expect(fixture.opted).toHaveLength(0);
+    await act(async () => submitted.resolve(new Response(null, { status: 422 })));
+    await screen.findByText('Something went wrong');
+
+    await act(async () => fixture.client.refetchQueries({ queryKey: ['marketplace-results'], type: 'active' }));
+    expect(fixture.ordinary).toHaveLength(before + 2);
+    await screen.findByRole('link', { name: 'Post a data request' });
+    expect(offerButton()).toBeNull();
     expect(fixture.opted).toHaveLength(0);
     expect(fixture.posts).toHaveLength(0);
   },
@@ -327,6 +382,7 @@ it('counts two distinct confirmations in the fixture, independent of rerenders a
     fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
   }
   expect(counts).toEqual({ eligible: 2, offered: 2, selected: 2 });
+  expect(fixture.ordinary.map(request => new URL(request.url).searchParams.get('q'))).toEqual([query, query, otherQuery]);
   expect(fixture.posts).toHaveLength(0);
   reportTransitions('explicit confirmations', { ...counts, saves: fixture.posts.length });
 });
@@ -452,6 +508,30 @@ it('navigates once on persisted restoration after pagehide with a save acknowled
   expect(fixture.opted).toHaveLength(1);
   reportTransitions('restore with in-flight save', { offerRequests: fixture.opted.length,
     saves: fixture.posts.length, listNavigations: navigate.mock.calls.length });
+});
+
+it.each(['retry', 'recovery'] as const)('retires %s after the user follows the request list link and returns', async phase => {
+  const fixture = mount({ save: () => new Response(null, { status: 503 }) });
+  const navigate = requestListNavigation();
+  await screen.findByRole('link', { name: 'Post a data request' });
+  await search();
+  await submitDraft();
+  const retry = await screen.findByRole('button', { name: 'Retry draft save' });
+  if (phase === 'recovery') {
+    fireEvent.click(retry);
+    await waitFor(() => expect(retryButton()).toBeNull());
+  }
+  const link = listLink();
+  expect(link.getAttribute('href')).toBe('/dashboard/requests');
+  expect(link.getAttribute('referrerpolicy')).toBe('no-referrer');
+  document.addEventListener('click', event => event.preventDefault(), { once: true });
+  fireEvent.click(link);
+  act(() => window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true })));
+  act(restored);
+  expect(navigate).not.toHaveBeenCalled();
+  expect(screen.queryByRole('link', { name: 'View my data requests' })).toBeNull();
+  expect(fixture.posts).toHaveLength(phase === 'recovery' ? 2 : 1);
+  expect(fixture.opted).toHaveLength(1);
 });
 
 it('fences the save while pre-dispatch refresh is pending if the auth owner changes', async () => {

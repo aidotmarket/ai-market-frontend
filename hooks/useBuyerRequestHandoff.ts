@@ -10,7 +10,6 @@ import {
   BUYER_REQUEST_LIST_PATH, BUYER_REQUEST_OFFER_MS, type BuyerRequestOffer, type BuyerRequestSave,
 } from '@/lib/buyer-request-handoff';
 import { useAuthStore } from '@/store/auth';
-import { currentMarketplaceSearchSequence } from './useSearchListings';
 
 type Screen =
   | { kind: 'idle' | 'offered' | 'saving' | 'retry' | 'recovery' | 'rejected' | 'conflict' }
@@ -36,14 +35,14 @@ interface Visit extends Owner {
   query: string;
   target: string;
   previous: string;
-  afterRequest: number;
   deadline: number;
   abort: AbortController;
   timer?: ReturnType<typeof setTimeout>;
+  resultId?: number;
   request?: number;
   offer?: BuyerRequestOffer;
   body?: BuyerRequestSave;
-  step: 'waiting' | 'offered' | 'editing' | 'saving' | 'retry' | 'done';
+  step: 'waiting' | 'reading' | 'offered' | 'editing' | 'saving' | 'retry' | 'done';
   possiblySaved: boolean;
 }
 
@@ -70,8 +69,10 @@ function discard(visit: Visit) {
 
 export function useBuyerRequestHandoff(
   profile: 'confidence_v1' | undefined, context: string, observation: { id: number; exactZero: boolean } | undefined, pageSize: number,
+  refreshForHandoff: () => Promise<number>,
 ) {
   const [screen, setScreen] = useState<Screen>({ kind: 'idle' });
+  const [submittedResultId, setSubmittedResultId] = useState<number>();
   const active = useRef<Visit | null>(null);
   const mounted = useRef(false);
   const recovery = useRef<Owner | 'retired' | null>(null);
@@ -155,6 +156,18 @@ export function useBuyerRequestHandoff(
     return null;
   }, [invalidate]);
 
+  const readSubmittedSearch = useCallback((visit: Visit, refresh: () => Promise<number>) => {
+    if (!currentSession(visit) || remaining(visit) <= 0) { invalidate(); return; }
+    visit.step = 'reading';
+    void refresh().then(id => {
+      if (active.current !== visit) return;
+      visit.resultId = id;
+      setSubmittedResultId(id);
+    }, () => {
+      if (active.current === visit) invalidate();
+    });
+  }, [invalidate]);
+
   useLayoutEffect(() => {
     currentView.current = { context, exactZeroId };
     const visit = active.current;
@@ -165,13 +178,17 @@ export function useBuyerRequestHandoff(
       return;
     }
     if (context !== visit.target) {
-      if (context !== visit.previous) invalidate();
+      if (visit.step !== 'waiting' || context !== visit.previous) invalidate();
       return;
     }
-    visit.previous = visit.target;
+    if (visit.step === 'waiting') {
+      readSubmittedSearch(visit, refreshForHandoff);
+      return;
+    }
+    if (submittedResultId === undefined || visit.resultId !== submittedResultId
+      || observedId === undefined || observedId < submittedResultId) return;
     const auth = currentSession(visit);
-    if (observedId === undefined || observedId <= visit.afterRequest) return;
-    if (!auth || exactZeroId !== observedId) { invalidate(); return; }
+    if (!auth || remaining(visit) <= 0 || exactZeroId !== submittedResultId) { invalidate(); return; }
     visit.request = exactZeroId;
     void searchBuyerRequestOffer(visit.query, pageSize, auth.token, visit.abort.signal).then(offer => {
       if (!check(visit)) return;
@@ -183,26 +200,36 @@ export function useBuyerRequestHandoff(
       visit.step = 'offered';
       setScreen({ kind: 'offered' });
     });
-  }, [allowed, check, context, exactZeroId, invalidate, observedId, pageSize]);
+  }, [allowed, check, context, exactZeroId, invalidate, observedId, pageSize, readSubmittedSearch, refreshForHandoff, submittedResultId]);
 
-  function startSearch(path: string, params: URLSearchParams) {
+  function startSearch(path: string, params: URLSearchParams, source: URLSearchParams) {
     invalidate();
     if (!mounted.current || !allowed || recovery.current || path !== '/search'
-      || !authSessionOwnerSignalAvailable() || !isForeground()) return false;
+      || !authSessionOwnerSignalAvailable() || !isForeground()) return;
+    const sourceKeys = [...source.keys()];
+    if (new Set(sourceKeys).size !== sourceKeys.length) return;
     const query = params.get('q');
     // No narrowing, duplicate keys, paging or unknown scope.
-    if (!query || query.length > 500 || [...params.keys()].length !== 1) return false;
+    if (!query || query.length > 500 || [...params.keys()].length !== 1) return;
     const auth = session();
-    if (!auth) return false;
+    if (!auth) return;
     const target = `${path}?${params}`;
-    active.current = {
+    const visit: Visit = {
       query, target, previous: context, owner: authSessionOwner(),
       id: auth.id,
-      afterRequest: currentMarketplaceSearchSequence(), deadline: performance.now() + BUYER_REQUEST_OFFER_MS,
+      deadline: performance.now() + BUYER_REQUEST_OFFER_MS,
       abort: new AbortController(), timer: setTimeout(invalidate, BUYER_REQUEST_OFFER_MS),
       step: 'waiting', possiblySaved: false,
     };
-    return target === context;
+    active.current = visit;
+    if (target === context) readSubmittedSearch(visit, refreshForHandoff);
+  }
+
+  function retireRecovery() {
+    if (!active.current?.possiblySaved && (!recovery.current || recovery.current === 'retired')) return;
+    invalidate();
+    recovery.current = 'retired';
+    setScreen({ kind: 'idle' });
   }
 
   function confirm() {
@@ -247,5 +274,5 @@ export function useBuyerRequestHandoff(
     setScreen(outcome.kind === 'saved' ? outcome : { kind: outcome.kind });
   }
 
-  return { screen: allowed ? screen : { kind: 'idle' } as const, startSearch, invalidate, confirm, submit };
+  return { screen: allowed ? screen : { kind: 'idle' } as const, startSearch, invalidate, confirm, submit, retireRecovery };
 }

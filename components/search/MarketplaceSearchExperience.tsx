@@ -125,7 +125,7 @@ export function MarketplaceSearchExperience({
   } = useSearchListings({ q, category, minPrice, maxPrice });
   const handoffEnabled = mode === 'search' && handoffProfile === 'confidence_v1';
   const handoff = useBuyerRequestHandoff(
-    handoffEnabled ? handoffProfile : undefined, `${pathname}?${searchParams}`, searchObservation, pageSize,
+    handoffEnabled ? handoffProfile : undefined, `${pathname}?${searchParams}`, searchObservation, pageSize, refreshForHandoff,
   );
   const invalidateHandoff = handoff.invalidate;
   const rateLimitError = error instanceof MarketplaceRateLimitError ? error : null;
@@ -255,7 +255,7 @@ export function MarketplaceSearchExperience({
                   onSearchEdit={handoffEnabled ? invalidateHandoff : undefined}
                   onSearchSubmit={handoffEnabled ? (path, params) => {
                     if (Object.keys(pendingPricesRef.current).length) return;
-                    if (handoff.startSearch(path, params)) void refreshForHandoff();
+                    handoff.startSearch(path, params, searchParams);
                   } : undefined}
                 />
               </div>

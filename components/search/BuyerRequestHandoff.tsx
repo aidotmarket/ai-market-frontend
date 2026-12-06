@@ -42,12 +42,16 @@ function DraftEditor({ initialDescription, save, cancel }: {
   );
 }
 
-export function BuyerRequestHandoff({ screen, confirm, invalidate, submit }: ReturnType<typeof useBuyerRequestHandoff>) {
+export function BuyerRequestHandoff({ screen, confirm, invalidate, submit, retireRecovery }: ReturnType<typeof useBuyerRequestHandoff>) {
   const signedIn = useAuthStore(state => state.isAuthenticated && Boolean(state.user?.id && state.token));
   if (screen.kind === 'idle' || !signedIn) return null;
 
   // Use document navigation so the browser applies the link's referrer policy.
-  const drafts = <a className={link} href={BUYER_REQUEST_LIST_PATH} referrerPolicy="no-referrer">View my data requests</a>;
+  const drafts = (
+    <a className={link} href={BUYER_REQUEST_LIST_PATH} referrerPolicy="no-referrer" onClick={event => {
+      if (!event.defaultPrevented && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) retireRecovery();
+    }}>View my data requests</a>
+  );
 
   return (
     <section aria-label="Private data request draft" className="mt-4 space-y-3 rounded-2xl border border-slate-200 bg-white p-5 text-sm text-slate-700">
