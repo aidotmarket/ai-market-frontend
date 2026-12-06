@@ -38,11 +38,11 @@ export function WorkspaceNotice({ title, children }: { title: string; children: 
 }
 
 type SaveSelection = (connection: SellerWorkspaceConnection, objects: WorkspaceObject[]) => Promise<void|boolean>;
-type SaveSampleSelection=(indices:number[])=>Promise<void>;
+type SaveSampleSelection=(indices:number[],targetId?:string)=>Promise<void>;
 export function WorkspaceData({ connections, enabled, savedSource, onSaveSelection, saving = false,
-  sampleFilesAvailable=false,initialSampleIndices=[],onSaveSampleSelection,onVisibleSampleSelectionChange,sampleLimits=DEFAULT_LIMITS,
+  draftId,sampleFilesAvailable=false,initialSampleIndices=[],onSaveSampleSelection,onVisibleSampleSelectionChange,sampleLimits=DEFAULT_LIMITS,
   licenseSelection,onLicenseSelectionChange,onSaveLicenseSelection,licenseSaving=false,licenseSaveMessage='',licenseDraftAvailable=true,licenseDraftLoaded=true,licenseDraftError=false,onRetryLicenseDraft,licenseSelectionSaved }: { connections: SellerWorkspaceConnection[]; enabled: boolean; savedSource?: SourceRead | null; onSaveSelection?: SaveSelection; saving?: boolean;
-  sampleFilesAvailable?:boolean;initialSampleIndices?:number[];onSaveSampleSelection?:SaveSampleSelection;onVisibleSampleSelectionChange?:(indices:number[]|null)=>void;sampleLimits?:SampleLimits;
+  draftId?:string;sampleFilesAvailable?:boolean;initialSampleIndices?:number[];onSaveSampleSelection?:SaveSampleSelection;onVisibleSampleSelectionChange?:(indices:number[]|null)=>void;sampleLimits?:SampleLimits;
   licenseSelection?:LicenseSelection;onLicenseSelectionChange?:(value:LicenseSelection)=>void;onSaveLicenseSelection?:()=>Promise<void>;licenseSaving?:boolean;licenseSaveMessage?:string;licenseDraftAvailable?:boolean;licenseDraftLoaded?:boolean;licenseDraftError?:boolean;onRetryLicenseDraft?:()=>void;licenseSelectionSaved?:LicenseSelection }) {
   const flow = useListingFlow();
   const describeAction = flow ? <button type="button" className={buttonClass} onClick={()=>flow.navigate('listing')}>Describe and price</button> : <DescribeListingAction/>;
@@ -66,7 +66,7 @@ export function WorkspaceData({ connections, enabled, savedSource, onSaveSelecti
       </div>
       {savedSource && (!savedSource.connection_current || !verified.some(item => item.id === savedSource.content.connection_id && item.version === savedSource.content.connection_version)) && <p role="alert" className="rounded-lg bg-amber-50 p-4 text-sm text-amber-900">The connection for your saved selection has changed. Choose files from a current connection and save them again.</p>}
       <ObjectBrowser key={`${selected.id}:${selected.version}`} connection={selected} onSaveSelection={onSaveSelection} initialSelection={savedSource?.connection_current && savedSource.content.connection_id === selected.id && savedSource.content.connection_version === selected.version ? savedSource.content.objects.map(item => ({...item, last_modified: '', format_candidate: 'unknown'})) : undefined}
-        sourceVersion={savedSource?.version} sampleFilesAvailable={sampleFilesAvailable} initialSampleIndices={initialSampleIndices}
+        sourceVersion={savedSource?.version} draftId={draftId} sampleFilesAvailable={sampleFilesAvailable} initialSampleIndices={initialSampleIndices}
         onSaveSampleSelection={onSaveSampleSelection} onVisibleSampleSelectionChange={onVisibleSampleSelectionChange} sampleLimits={sampleLimits} />
       {licenseSelection && onLicenseSelectionChange && <div className="space-y-3">{!licenseDraftAvailable?<p role="status" className="text-sm text-amber-900">Licence choices need a saved listing draft. Open Describe and price to save your draft, then return here. {describeAction}</p>:<>{licenseDraftLoaded&&<SellerLicenseSelection value={licenseSelection} onChange={onLicenseSelectionChange} disabled={licenseSaving} onIdentityStateChange={setLegalIdentityState} onLegalDirtyChange={setLegalIdentityDirty} legalIdentityEnabled />}
         {licenseDraftLoaded&&!identityKnown&&<p role="status" className="text-sm text-amber-900">Licence choice is not saved because your legal identity is not confirmed. Save your legal name and country or retry the check before saving or publishing.</p>}
@@ -111,9 +111,9 @@ export function sampleUploadRefusal(detail:unknown) {
   return {code,copy:SAMPLE_REFUSALS[key] ?? 'The sample upload was refused. Check the saved file and try again.'};
 }
 
-function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVersion,sampleFilesAvailable,initialSampleIndices,
+function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVersion,draftId,sampleFilesAvailable,initialSampleIndices,
   onSaveSampleSelection,onVisibleSampleSelectionChange,sampleLimits }: { connection: SellerWorkspaceConnection; initialSelection?: WorkspaceObject[]; onSaveSelection?: SaveSelection;
-  sourceVersion?:number;sampleFilesAvailable:boolean;initialSampleIndices:number[];onSaveSampleSelection?:SaveSampleSelection;onVisibleSampleSelectionChange?:(indices:number[]|null)=>void;sampleLimits:SampleLimits }) {
+  sourceVersion?:number;draftId?:string;sampleFilesAvailable:boolean;initialSampleIndices:number[];onSaveSampleSelection?:SaveSampleSelection;onVisibleSampleSelectionChange?:(indices:number[]|null)=>void;sampleLimits:SampleLimits }) {
   const flow=useListingFlow();
   const initial = useRef(initialSelection ?? []);
   const [savedSelection, setSavedSelection] = useState(JSON.stringify((initialSelection ?? []).map(objectIdentity)));
@@ -243,10 +243,10 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
       : current.length < MAX_SELECTION_FILES ? [...current, object] : current);
   };
   const rollbackSampleIndices=()=>{const confirmed=[...confirmedSampleIndices.current];sampleIndicesRef.current=confirmed;setSampleIndices(confirmed);setSampleRows(rows=>Object.fromEntries(Object.entries(rows).filter(([index])=>confirmed.includes(Number(index)))));};
-  const saveSampleIndices=async(indices:number[])=>{
+  const saveSampleIndices=async(indices:number[],targetId?:string)=>{
     const save=saveSampleSelectionRef.current;if(!save)return;
     setSampleError(null);
-    try{await save(indices);}
+    try{await save(indices,...(targetId?[targetId]:[]));}
     catch(failure){if(mounted.current){const draftFailure=listingDraftError(failure);setSampleAlreadyPublished(draftFailure?.alreadyPublished??false);rollbackSampleIndices();setSampleError(draftFailure?.message??'Your sample choice could not be saved. Your last saved choice was restored and the uploaded copy remains private. Choose the sample again to retry.');}throw new Error('sample_selection_save_failed');}
   };
   const toggleSample=(index:number)=>{
@@ -267,15 +267,17 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
     try{
       await uploadWorkspaceSample(connection.id,uploadEpoch,index,file,createIdempotencyKey('sample-upload'),(loaded,total)=>{
         if(mounted.current&&sourceVersionRef.current===uploadEpoch)setSampleRows(rows=>({...rows,[index]:{...rows[index],progress:total?Math.min(100,Math.round(loaded/total*100)):0}}));
-      });
+      },draftId);
       if(!mounted.current||sourceVersionRef.current!==uploadEpoch)return;
       const uploaded={progress:100,uploaded:true,error:null};sampleRowsRef.current={...sampleRowsRef.current,[index]:uploaded};setSampleRows(sampleRowsRef.current);
       const persisted=sampleIndicesRef.current.filter(value=>sampleRowsRef.current[value]?.uploaded).sort((a,b)=>a-b);
-      await saveSampleIndices(persisted);
+      await saveSampleIndices(persisted,draftId);
     }catch(failure){
       if(!mounted.current||sourceVersionRef.current!==uploadEpoch)return;
-      const detail=axios.isAxiosError(failure)?failure.response?.data?.detail:undefined;
-      if(axios.isAxiosError(failure)&&failure.response?.status===404&&detail!=='Sample source not found'){
+      const response=axios.isAxiosError(failure)?failure.response:undefined;
+      const detail=response?.data?.detail;
+      // The shared connection 404 also covers lineage and session scope failures.
+      if(response?.status===404&&detail!=='Sample source not found'){
         setSampleError('Sample uploads are not enabled here yet. Your selected files are saved privately. Continue preparing your listing without a sample.');return;
       }
       console.error('Sample upload failed', failure);
