@@ -132,7 +132,7 @@ export function useSearchListings({
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
     ...(semanticMode && { retry: marketplaceRetry(client, queryKey) }),
-    queryFn: async ({ pageParam }, onHttpRejection?: () => void) => {
+    queryFn: async ({ pageParam }, refuseFirstAttempt?: () => void) => {
       const offset = typeof pageParam === 'number' ? pageParam : 0;
       // A response started before restoration cannot certify the restored view.
       const observationEpoch = restorationClock.getSnapshot();
@@ -147,8 +147,8 @@ export function useSearchListings({
           limit: PAGE_SIZE,
           offset,
         };
-        const result = await (onHttpRejection
-          ? searchListings(q, params, onHttpRejection)
+        const result = await (refuseFirstAttempt
+          ? searchListings(q, params, refuseFirstAttempt)
           : searchListings(q, params));
         return {result, requestId, observedAt:Date.now(), observedAtMonotonic:performance.now(), observationEpoch};
       }
@@ -243,7 +243,7 @@ export function useSearchListings({
         ...options,
         queryFn: context => {
           if (!starting || firstPage || context.pageParam !== 0) return options.queryFn(context);
-          // A 401 can trigger an auth replay inside the ordinary API call.
+          // The ordinary API call can wait for refresh before dispatch or replay after a 401.
           firstPage = options.queryFn(context, refuse);
           return firstPage;
         },

@@ -4,7 +4,7 @@ import { QueryClient, QueryClientProvider, dehydrate, onlineManager } from '@tan
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import axios from 'axios';
-import { api } from '@/api/client';
+import { api, refreshAccessToken } from '@/api/client';
 import SearchPage from '@/app/search/page';
 import { advanceAuthSessionOwner, authSessionOwner, installAuthSessionOwnerSignals } from '@/lib/auth-session-owner';
 import { useAuthStore } from '@/store/auth';
@@ -383,6 +383,54 @@ it.each(['automatic retry', 'auth replay', 'replacement', 'cached cancellation',
     expect(fixture.posts).toHaveLength(0);
   },
 );
+
+it('retires a Search submit that waits for a same-owner refresh before ordinary dispatch', async () => {
+  const pending = deferred<Response>();
+  const refresh = vi.fn(() => pending.promise);
+  const ordinary = vi.fn<(q: string) => unknown>(zero).mockImplementationOnce(q => ({
+    ...zero(q), results: [{ id: draftId, slug: 'fixture-listing', title: 'Reviewed seagrass table',
+      category: 'environment', price: 100 }], total: 1, match_state: 'direct_matches',
+  }));
+  const fixture = mount({ ordinary, refresh, retry: 1 });
+  await screen.findByText('Reviewed seagrass table');
+  expect(fixture.ordinary).toHaveLength(1);
+  expect(screen.queryByText(`No datasets matched "${query}"`)).toBeNull();
+  const owner = authSessionOwner();
+  const rotatedToken = token(buyer, 'synthetic-successor-session');
+  const flight = refreshAccessToken();
+  await waitFor(() => expect(refresh).toHaveBeenCalledOnce());
+
+  await act(async () => search());
+  const filters = { queryKey: ['marketplace-results', 'semantic', query] };
+  expect(fixture.client.isFetching(filters)).toBe(1);
+  expect(fixture.ordinary).toHaveLength(1);
+  expect(fixture.opted).toHaveLength(0);
+
+  await act(async () => {
+    pending.resolve(Response.json({ access_token: rotatedToken }));
+    await flight;
+  });
+  await screen.findByText(`No datasets matched "${query}"`);
+  expect(authSessionOwner()).toBe(owner);
+  expect(fixture.ordinary).toHaveLength(2);
+  expect(fixture.ordinary[1].headers.get('authorization')).toBe(`Bearer ${rotatedToken}`);
+  expect(blankLink()).toBe('/requests/new');
+  expect(offerButton()).toBeNull();
+  expect(fixture.opted).toHaveLength(0);
+  expect(fixture.posts).toHaveLength(0);
+  reportTransitions('same-owner refresh before ordinary dispatch', { refreshes: refresh.mock.calls.length,
+    ordinary: fixture.ordinary.length, offerRequests: fixture.opted.length, saves: fixture.posts.length });
+
+  await search();
+  expect((await openDraft()).value).toBe(query);
+  expect(refresh).toHaveBeenCalledOnce();
+  expect(fixture.ordinary).toHaveLength(3);
+  expect(fixture.opted).toHaveLength(1);
+  expect(fixture.posts).toHaveLength(0);
+  expect(fixture.unexpected).toEqual([]);
+  reportTransitions('fresh submit after same-owner refresh', { refreshes: refresh.mock.calls.length,
+    ordinary: fixture.ordinary.length, offerRequests: fixture.opted.length, saves: fixture.posts.length });
+});
 
 it.each(['same query', 'changed query'] as const)(
   'requires the submitted read to succeed for a %s, even with cached and later ordinary zeros', async mode => {

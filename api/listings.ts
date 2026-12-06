@@ -1,6 +1,6 @@
 'use client';
 
-import { api } from './client';
+import { api, type OwnedRequest } from './client';
 import { withMarketplaceCooldown } from './marketplaceRateLimit';
 import { isAxiosError, type AxiosRequestConfig } from 'axios';
 import { privateReadOptions } from './privateReads';
@@ -114,7 +114,7 @@ export async function searchListings(
     limit?: number;
     offset?: number;
   } = {},
-  onHttpRejection?: () => void,
+  refuseFirstAttempt?: () => void,
 ): Promise<SearchResponse> {
   const requestParams = params.fulfillment_type?.length === 0
     ? { ...params, fulfillment_type: undefined }
@@ -126,13 +126,17 @@ export async function searchListings(
     requestParams.fulfillment_type,
   ]);
   try {
+    const firstAttempt: Pick<OwnedRequest, 'onAuthRefreshWait' | 'validateStatus'> | undefined = refuseFirstAttempt && {
+      onAuthRefreshWait: refuseFirstAttempt,
+      validateStatus: (status: number) => {
+        const accepted = api.defaults.validateStatus?.(status) ?? true;
+        if (!accepted) refuseFirstAttempt();
+        return accepted;
+      },
+    };
     const res = await withMarketplaceCooldown(searchKey, () => api.get<SearchResponse>('/search/listings', {
       adapter:'fetch', fetchOptions:{cache:'no-store'},
-      ...(onHttpRejection && { validateStatus: (status: number) => {
-        const accepted = api.defaults.validateStatus?.(status) ?? true;
-        if (!accepted) onHttpRejection();
-        return accepted;
-      } }),
+      ...firstAttempt,
       params: { q, ...requestParams },
       paramsSerializer: { indexes: null },
     }));
