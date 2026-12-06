@@ -113,7 +113,8 @@ export async function searchListings(
     fulfillment_type?: FulfillmentTypeParam;
     limit?: number;
     offset?: number;
-  } = {}
+  } = {},
+  onHttpRejection?: () => void,
 ): Promise<SearchResponse> {
   const requestParams = params.fulfillment_type?.length === 0
     ? { ...params, fulfillment_type: undefined }
@@ -127,6 +128,11 @@ export async function searchListings(
   try {
     const res = await withMarketplaceCooldown(searchKey, () => api.get<SearchResponse>('/search/listings', {
       adapter:'fetch', fetchOptions:{cache:'no-store'},
+      ...(onHttpRejection && { validateStatus: (status: number) => {
+        const accepted = api.defaults.validateStatus?.(status) ?? true;
+        if (!accepted) onHttpRejection();
+        return accepted;
+      } }),
       params: { q, ...requestParams },
       paramsSerializer: { indexes: null },
     }));

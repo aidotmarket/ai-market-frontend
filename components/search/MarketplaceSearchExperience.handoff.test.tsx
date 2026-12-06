@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { QueryClient, QueryClientProvider, dehydrate } from '@tanstack/react-query';
+import { QueryClient, QueryClientProvider, dehydrate, onlineManager } from '@tanstack/react-query';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import axios from 'axios';
@@ -93,8 +93,9 @@ function mount(options: {
   refresh?: () => Response | Promise<Response>;
   production?: Awaited<ReturnType<typeof SearchPage>>;
   initial?: URLSearchParams;
+  retry?: number;
 } = {}) {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const client = new QueryClient({ defaultOptions: { queries: { retry: options.retry ?? false } } });
   const ordinary: Request[] = [];
   const opted: Array<{ url: URL; init?: RequestInit }> = [];
   const posts: Array<{ request: Request; body: string }> = [];
@@ -168,6 +169,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   cleanup();
+  onlineManager.setOnline(true);
   for (const channel of FixtureChannel.open) channel.close();
   api.defaults.adapter = originalAdapter;
   axios.defaults.adapter = originalGlobalAdapter;
@@ -315,7 +317,72 @@ it('normalizes duplicate query parameters without qualifying the delayed ordinar
   expect(offerButton()).toBeNull();
   expect(fixture.opted).toHaveLength(0);
   expect(fixture.posts).toHaveLength(0);
+
+  ordinary.mockImplementation(zero);
+  await search();
+  expect((await openDraft()).value).toBe(query);
+  expect(fixture.opted).toHaveLength(1);
+  expect(fixture.posts).toHaveLength(0);
 });
+
+it.each(['automatic retry', 'auth replay', 'replacement', 'cached cancellation', 'paused before request'] as const)(
+  'retires the submitted attempt after %s and accepts a fresh explicit submit', async substitute => {
+    const submitted = deferred<unknown>();
+    const ordinary = vi.fn<(q: string) => unknown>(zero);
+    // Match Providers' ordinary retry default and use TanStack's usual retry delay.
+    const fixture = mount({ ordinary, retry: 1,
+      refresh: () => Response.json({ access_token: token(buyer, 'synthetic-successor-session') }) });
+    await screen.findByText(`No datasets matched "${query}"`);
+    const filters = { queryKey: ['marketplace-results', 'semantic', query], type: 'active' as const };
+    const cached = fixture.client.getQueriesData(filters)[0][1];
+
+    if (substitute === 'paused before request') act(() => onlineManager.setOnline(false));
+    else ordinary.mockReturnValueOnce(submitted.promise);
+    await act(async () => search());
+    expect(fixture.opted).toHaveLength(0);
+
+    if (substitute === 'paused before request') {
+      expect(fixture.client.getQueriesData(filters)[0][1]).toBe(cached);
+      expect(fixture.ordinary).toHaveLength(1);
+      await act(async () => { onlineManager.setOnline(true); });
+      await waitFor(() => expect(fixture.ordinary).toHaveLength(2));
+    } else {
+      await waitFor(() => expect(fixture.ordinary).toHaveLength(2));
+    }
+    if (substitute === 'automatic retry' || substitute === 'auth replay') {
+      const status = substitute === 'automatic retry' ? 503 : 401;
+      await act(async () => submitted.resolve(new Response(null, { status })));
+      await waitFor(() => expect(fixture.ordinary).toHaveLength(3), { timeout: 3_000 });
+    } else if (substitute === 'replacement') {
+      await act(async () => fixture.client.refetchQueries(filters));
+      await act(async () => submitted.resolve(zero()));
+      expect(fixture.ordinary).toHaveLength(3);
+    } else if (substitute === 'cached cancellation') {
+      await act(async () => fixture.client.cancelQueries(filters));
+      await act(async () => submitted.resolve(zero()));
+      expect(fixture.ordinary).toHaveLength(2);
+    }
+
+    await waitFor(() => expect(fixture.client.isFetching(filters)).toBe(0));
+    const recovered = fixture.client.getQueriesData(filters)[0][1];
+    if (substitute === 'cached cancellation') expect(recovered).toBe(cached);
+    else expect(recovered).not.toBe(cached);
+    expect(await screen.findByText(`No datasets matched "${query}"`)).toBeTruthy();
+    expect(blankLink()).toBe('/requests/new');
+    expect(offerButton()).toBeNull();
+    expect(fixture.opted).toHaveLength(0);
+    expect(fixture.posts).toHaveLength(0);
+    reportTransitions(substitute, { ordinary: fixture.ordinary.length, offerRequests: fixture.opted.length,
+      saves: fixture.posts.length });
+
+    const before = fixture.ordinary.length;
+    await search();
+    expect((await openDraft()).value).toBe(query);
+    expect(fixture.ordinary).toHaveLength(before + 1);
+    expect(fixture.opted).toHaveLength(1);
+    expect(fixture.posts).toHaveLength(0);
+  },
+);
 
 it.each(['same query', 'changed query'] as const)(
   'requires the submitted read to succeed for a %s, even with cached and later ordinary zeros', async mode => {
@@ -342,6 +409,11 @@ it.each(['same query', 'changed query'] as const)(
     await screen.findByRole('link', { name: 'Post a data request' });
     expect(offerButton()).toBeNull();
     expect(fixture.opted).toHaveLength(0);
+    expect(fixture.posts).toHaveLength(0);
+
+    await search(target);
+    expect((await openDraft()).value).toBe(target);
+    expect(fixture.opted).toHaveLength(1);
     expect(fixture.posts).toHaveLength(0);
   },
 );

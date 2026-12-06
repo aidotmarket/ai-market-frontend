@@ -21,7 +21,7 @@ type SearchMode = 'browse' | 'search';
 interface MarketplaceSearchExperienceProps {
   mode: SearchMode;
   headingLevel?: 1 | 2;
-  // Only the isolated browser fixture supplies this. Website issuance is held.
+  // Synthetic tests supply this profile. Website issuance is held.
   handoffProfile?: 'confidence_v1';
 }
 

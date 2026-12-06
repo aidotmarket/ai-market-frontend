@@ -31,6 +31,8 @@ interface Owner {
   id: string;
 }
 
+type RefreshForHandoff = () => Promise<number | undefined>;
+
 interface Visit extends Owner {
   query: string;
   target: string;
@@ -69,7 +71,7 @@ function discard(visit: Visit) {
 
 export function useBuyerRequestHandoff(
   profile: 'confidence_v1' | undefined, context: string, observation: { id: number; exactZero: boolean } | undefined, pageSize: number,
-  refreshForHandoff: () => Promise<number>,
+  refreshForHandoff: RefreshForHandoff,
 ) {
   const [screen, setScreen] = useState<Screen>({ kind: 'idle' });
   const [submittedResultId, setSubmittedResultId] = useState<number>();
@@ -156,11 +158,12 @@ export function useBuyerRequestHandoff(
     return null;
   }, [invalidate]);
 
-  const readSubmittedSearch = useCallback((visit: Visit, refresh: () => Promise<number>) => {
+  const readSubmittedSearch = useCallback((visit: Visit, refresh: RefreshForHandoff) => {
     if (!currentSession(visit) || remaining(visit) <= 0) { invalidate(); return; }
     visit.step = 'reading';
     void refresh().then(id => {
       if (active.current !== visit) return;
+      if (id === undefined) { invalidate(); return; }
       visit.resultId = id;
       setSubmittedResultId(id);
     }, () => {

@@ -1,7 +1,7 @@
 'use client';
 
 import {useEffect,useState,useSyncExternalStore} from 'react';
-import { useInfiniteQuery, useQueryClient, type QueryClient, type UseInfiniteQueryOptions } from '@tanstack/react-query';
+import { useInfiniteQuery, useQueryClient, type InfiniteData, type QueryClient, type UseInfiniteQueryOptions } from '@tanstack/react-query';
 import { listListings, searchListings } from '@/api/listings';
 import { MarketplaceRateLimitError, marketplaceRetry } from '@/api/marketplaceRateLimit';
 import { DATA_FULFILLMENT_TYPES } from '@/lib/marketplaceListings';
@@ -132,21 +132,24 @@ export function useSearchListings({
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
     ...(semanticMode && { retry: marketplaceRetry(client, queryKey) }),
-    queryFn: async ({ pageParam }) => {
+    queryFn: async ({ pageParam }, onHttpRejection?: () => void) => {
       const offset = typeof pageParam === 'number' ? pageParam : 0;
       // A response started before restoration cannot certify the restored view.
       const observationEpoch = restorationClock.getSnapshot();
       const requestId = ++searchSequence;
 
       if (semanticMode) {
-        const result = await searchListings(q, {
+        const params = {
           category: category || undefined,
           min_price: minPrice,
           max_price: maxPrice,
           fulfillment_type: DATA_FULFILLMENT_TYPES,
           limit: PAGE_SIZE,
           offset,
-        });
+        };
+        const result = await (onHttpRejection
+          ? searchListings(q, params, onHttpRejection)
+          : searchListings(q, params));
         return {result, requestId, observedAt:Date.now(), observedAtMonotonic:performance.now(), observationEpoch};
       }
 
@@ -230,11 +233,38 @@ export function useSearchListings({
       exactZero: isExactSearchZero(queryHints, q),
     },
     refreshForHandoff: async () => {
-      // Start a read for this render's key, including before the observer switches
-      // keys on navigation. With staleTime zero this always fetches fresh data.
-      void client.cancelQueries({ queryKey, exact: true });
-      const { pages } = await client.fetchInfiniteQuery({ ...options });
-      return pages[0].requestId;
+      const filter = { queryKey, exact: true };
+      void client.cancelQueries(filter);
+      let firstPage: Promise<SearchPage> | undefined;
+      let starting = true;
+      let refuse!: () => void;
+      const refused = new Promise<undefined>(resolve => { refuse = () => resolve(undefined); });
+      void client.fetchInfiniteQuery({
+        ...options,
+        queryFn: context => {
+          if (!starting || firstPage || context.pageParam !== 0) return options.queryFn(context);
+          // A 401 can trigger an auth replay inside the ordinary API call.
+          firstPage = options.queryFn(context, refuse);
+          return firstPage;
+        },
+      }).catch(() => { /* The ordinary observer handles search errors. */ });
+      starting = false;
+      // Cached, deduped and paused fetches give this submit no first request.
+      if (!firstPage) return undefined;
+
+      // The retryer's promise belongs to this fetch and rejects on cancellation,
+      // even when fetchInfiniteQuery follows a replacement or returns cached data.
+      const cache = client.getQueryCache();
+      const startedQuery = cache.find<SearchPage, Error, InfiniteData<SearchPage>>(filter);
+      const originalFetch = startedQuery?.promise;
+      if (!originalFetch) return undefined;
+      const evidence = await Promise.race([Promise.all([firstPage, originalFetch]), refused]);
+      if (!evidence) return undefined;
+      const [page, committed] = evidence;
+      if (cache.find(filter) !== startedQuery || startedQuery.promise !== originalFetch
+        || committed.pages[0]?.requestId !== page.requestId
+        || Array.isArray(page.result) || !isExactSearchZero(page.result, q)) return undefined;
+      return page.requestId;
     },
     semanticMode,
     pageSize: PAGE_SIZE,
