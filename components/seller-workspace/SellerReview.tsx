@@ -42,6 +42,14 @@ export default function SellerReview({active, enabled, sampleDraftId}: {
       if (request.signal.aborted) return;
       const detail=axios.isAxiosError(error)?error.response?.data?.detail:undefined;
       const code=typeof detail==='string'?detail:detail?.code;
+      if (sampleDraftId && code === 'listing_language_conflicts_with_unchanged_copy') {
+        setError('This text already has an approved original listing language. Choose Edit sample choices, select the approved language, and save.');
+        return;
+      }
+      if (sampleDraftId && code === 'STALE_BASE_VERSION') {
+        setError('This listing changed. Refresh your published listings before reviewing sample changes.');
+        return;
+      }
       setError(['source_required','draft_required','source_connection_changed','listing_language_conflicts_with_unchanged_copy','sample_set_unchanged','sample_consent_changed'].includes(code)?listingReviewErrorReason(error):"We couldn't load your saved review. Try again.");
     }).finally(() => { if (!request.signal.aborted) setLoading(false); });
     return () => request.abort();

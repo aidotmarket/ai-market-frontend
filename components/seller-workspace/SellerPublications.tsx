@@ -12,6 +12,7 @@ import {formatPublishedDate} from '@/lib/format';
 import {listingPolishEnabled, reviewAvailable} from '@/api/listingPolish';
 import {listingPolish as polishCopy} from '@/lib/i18n/listing-polish';
 import {useListingFlow} from './GuidedListingFlow';
+import {authSessionIdentity,useAuthStore} from '@/store/auth';
 export default function SellerPublications({active,enabled,refresh=0,onRefreshOwnerListings,sampleConnections,descriptionEdits}:{active:boolean;enabled:boolean;refresh?:number;onRefreshOwnerListings?:()=>void;
   sampleConnections?:SellerWorkspaceConnection[];descriptionEdits?:boolean}) {
   const [page,setPage]=useState(0);
@@ -21,6 +22,7 @@ export default function SellerPublications({active,enabled,refresh=0,onRefreshOw
   const [error,setError]=useState('');
   const [retry,setRetry]=useState(0);
   const flow = useListingFlow();
+  const account = useAuthStore(authSessionIdentity);
   const [polishAvailable, setPolishAvailable] = useState(false);
   const canPolish = listingPolishEnabled() && !!flow;
   useEffect(() => {
@@ -55,7 +57,7 @@ export default function SellerPublications({active,enabled,refresh=0,onRefreshOw
         {item.listing_id && <details className="mt-4" onToggle={event=>{const open=event.currentTarget.open;setOpenSummaries(current=>({...current,[item.id]:open}));}}><summary className="cursor-pointer text-sm font-medium text-indigo-700">Review At a glance</summary>{openSummaries[item.id] && <SellerAtAGlance listingId={item.listing_id} slug={item.slug} active={active} revision={retry} />}</details>}
         <details className="mt-4" onToggle={event=>{const open=event.currentTarget.open;setOpenDocuments(current=>({...current,[item.id]:current[item.id] || open}));}}><summary className="cursor-pointer text-sm font-medium text-indigo-700">Manage documents</summary>{openDocuments[item.id] && <ListingDocumentsEditor listingId={item.listing_id}/>}</details>
         <SellerPreviewConsent listingId={item.listing_id} />
-        {sampleConnections && <SellerSampleAmendment publication={item} connections={sampleConnections} active={active} />}
+        {sampleConnections && account && <SellerSampleAmendment key={`${account}:${item.listing_version_id}`} publication={item} connections={sampleConnections} active={active} account={account} />}
         <SellerListingVisibility publication={item} active={active} onChange={updated=>{setResult(current=>current?{...current,items:current.items.map(value=>value.id===updated.id?updated:value)}:current);onRefreshOwnerListings?.();}} />
       </li>)}</ul>
       <div className="flex gap-4"><button type="button" disabled={page===0} onClick={()=>setPage(value=>value-1)} className="text-sm text-indigo-700 disabled:opacity-50">Previous page</button><button type="button" disabled={!result.has_more || page>=500} onClick={()=>setPage(value=>value+1)} className="text-sm text-indigo-700 disabled:opacity-50">Next page</button></div>

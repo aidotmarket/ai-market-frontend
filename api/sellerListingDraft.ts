@@ -1,5 +1,5 @@
 import { api } from './client';
-import {nativeWrite} from './connector-seller-settings';
+import {nativeRead,nativeWrite} from './connector-seller-settings';
 
 import type { ListingLanguage } from '@/lib/i18n/listing-language';
 import type {LicenseSelection} from './listingLicenses';
@@ -35,6 +35,9 @@ export interface SavedListingDraft {
 const path = '/seller-workspace/listing-draft';
 export async function readListingDraft(signal?: AbortSignal): Promise<SavedListingDraft | null> {
   return (await api.get<{ draft: SavedListingDraft | null }>(path, { signal })).data.draft;
+}
+export async function readScopedListingDraft(draft_id: string): Promise<SavedListingDraft | null> {
+  return (await nativeRead<{ draft: SavedListingDraft | null }>(path, { params: { draft_id } })).draft;
 }
 export async function saveListingDraft(content: ListingDraftContent, version: number, requestId: string, draft_id?: string | null): Promise<SavedListingDraft> {
   if(draft_id)return (await nativeWrite<{draft:SavedListingDraft}>(path,{content,expected_version:version,request_id:requestId,draft_id},undefined,'put')).draft;

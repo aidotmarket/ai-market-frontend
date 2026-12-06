@@ -7,8 +7,13 @@ import {nativeClient} from '@/api/connector-seller-settings';
 import {useAuthStore} from '@/store/auth';
 import {instrument,id,hash} from '@/tests/fixtures/seller-authority';
 import {createStandardSelection} from '@/api/listingLicenses';
+import {signInstruments} from '@/api/seller-batch-signing';
+import {useSellerSwitches} from '@/hooks/useSellerSwitches';
+import type {User} from '@/types';
 const api=vi.hoisted(()=>({readPublication:vi.fn(),publishListing:vi.fn()}));
 vi.mock('@/api/sellerListingPublication',()=>api);
+vi.mock('@/api/seller-batch-signing',async original=>({...await original<typeof import('@/api/seller-batch-signing')>(),signInstruments:vi.fn()}));
+vi.mock('@/hooks/useSellerSwitches',async original=>({...await original<typeof import('@/hooks/useSellerSwitches')>(),useSellerSwitches:vi.fn()}));
 const approval={id:'approval',review_hash:'a',render_hash:'b'} as ApprovalReceipt;
 const publication={title:'Retail',slug:'retail',status:'published',is_listed:true};
 afterEach(() => {
@@ -134,6 +139,65 @@ it('waits for preparation recovery and forwards the signed preparation on the we
     await screen.findByText('Published');
     expect(api.publishListing).toHaveBeenCalledWith(named,expect.any(String),expect.any(AbortSignal),row.id);
   } finally {get.mockRestore();}
+});
+
+it.each([false,true])('requires a signed preparation from the seller controls for a licensed successor (sample amendment %s)',async(sampleAmendment)=>{
+  const {publishListing}=await vi.importActual<typeof import('@/api/sellerListingPublication')>('@/api/sellerListingPublication');
+  useAuthStore.setState({user:{id:id(99)} as User,token:'synthetic-session'});
+  vi.mocked(useSellerSwitches).mockReturnValue({seller:true,bulk:true,effects:true});
+  const fixture=instrument();
+  const row={...fixture,binding:{...fixture.binding,base_version_id:id(53)},
+    license_selection:{...fixture.license_selection,identity_version:2}};
+  const named: ApprovalReceipt={
+    ...approval,id:row.binding.approval_id,draft_id:row.binding.draft_id,draft_version:row.binding.draft_version,
+    render_hash:hash,review_hash:hash,base_listing_version_id:id(53),license_selection:row.license_selection,
+    ...(sampleAmendment?{sample_amendment:{purpose:'sample_amendment',ai_preview:{consent_revision:0,enabled:false,grant_ids:[],profile:null}}}:{}),
+  };
+  const signed={...row,status:'signed' as const,signing_required:false,acceptance_id:id(20),signed_coverage_hash:hash};
+  vi.mocked(signInstruments).mockResolvedValue([signed]);
+  vi.spyOn(nativeClient,'get').mockImplementation(async path=>{
+    if(path==='/seller-workspace/listing-preparation')throw notFound;
+    if(path.endsWith('?format=json'))return {data:{full_text:'Synthetic licence text'}};
+    throw notFound;
+  });
+  const post=vi.spyOn(nativeClient,'post').mockImplementation(async path=>{
+    if(path==='/seller-workspace/listing-preparation')return {data:row};
+    if(path==='/seller-workspace/listing-publication')return {data:{...publication,id:id(50),
+      approval_id:named.id,listing_id:row.binding.listing_id,listing_version_id:row.binding.version_id,
+      review_hash:named.review_hash,render_hash:named.render_hash,published_at:'2026-10-01T00:00:00Z'}};
+    throw Error(`Unexpected POST ${path}`);
+  });
+  api.publishListing.mockImplementationOnce(publishListing);
+
+  render(<SellerPublication approval={named} active rendered standalone/>);
+  const prepare=await screen.findByRole<HTMLButtonElement>('button',{name:'Prepare for publishing'});
+  const publish=screen.getByRole<HTMLButtonElement>('button',{name:'Publish this listing'});
+  await waitFor(()=>expect(prepare.disabled).toBe(false));
+  expect(publish.disabled).toBe(true);
+  fireEvent.click(publish);
+  expect(post).not.toHaveBeenCalled();
+  fireEvent.click(prepare);
+  const sign=await screen.findByRole<HTMLButtonElement>('button',{name:'Sign licence'});
+  expect(publish.disabled).toBe(true);
+  expect(sign.disabled).toBe(false);
+  fireEvent.click(sign);
+  await waitFor(()=>expect(publish.disabled).toBe(false));
+  fireEvent.click(publish);
+  await screen.findByText(/published and available/);
+  expect(post).toHaveBeenLastCalledWith('/seller-workspace/listing-publication',expect.objectContaining({
+    approval_id:named.id,preparation_id:signed.id,review_hash:named.review_hash,render_hash:named.render_hash,
+  }),expect.anything());
+});
+
+it('retains the permitted unsigned sample-amendment publish request',async()=>{
+  const named: ApprovalReceipt={...approval,draft_id:id(101),base_listing_version_id:id(53),
+    sample_amendment:{purpose:'sample_amendment',ai_preview:{consent_revision:0,enabled:false,grant_ids:[],profile:null}}};
+  api.publishListing.mockResolvedValue(publication);
+  render(<SellerPublication approval={named} active rendered standalone/>);
+  fireEvent.click(await screen.findByRole('button',{name:'Publish this listing'}));
+  await screen.findByText(/published and available/);
+  expect(api.publishListing).toHaveBeenCalledWith(named,expect.any(String),expect.any(AbortSignal),undefined);
+  expect(screen.queryByRole('button',{name:'Prepare for publishing'})).toBeNull();
 });
 
 // POST preparation omits the selection; GET recovery adds JSON null when
