@@ -6,7 +6,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import axios from 'axios';
 import { api } from '@/api/client';
 import SearchPage from '@/app/search/page';
-import { advanceAuthSessionOwner, installAuthSessionOwnerSignals } from '@/lib/auth-session-owner';
+import { advanceAuthSessionOwner, authSessionOwner, installAuthSessionOwnerSignals } from '@/lib/auth-session-owner';
 import { useAuthStore } from '@/store/auth';
 import type { User } from '@/types';
 import { MarketplaceSearchExperience } from './MarketplaceSearchExperience';
@@ -32,9 +32,9 @@ const retryButton = () => screen.queryByRole('button', { name: 'Retry draft save
 const blankLink = () => screen.getByRole('link', { name: 'Post a data request' }).getAttribute('href');
 const listLink = () => screen.getByRole('link', { name: 'View my data requests' });
 
-function token(id: string, family = 'synthetic-family', rotation = 0) {
-  const claims = { sub: id, session_id: 'synthetic-session', refresh_family: family, rotation,
-    exp: Math.floor(Date.now() / 1000) + 3600 };
+function token(id: string, sessionId = 'synthetic-session', lifetime = 3600) {
+  const claims = { sub: id, session_id: sessionId, type: 'access',
+    exp: Math.floor(Date.now() / 1000) + lifetime };
   return `fixture.${btoa(JSON.stringify(claims))}.unsigned`;
 }
 
@@ -80,6 +80,10 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
+function reportTransitions(scenario: string, counts: Record<string, number>) {
+  if (process.env.BUYER_HANDOFF_FIXTURE_EVIDENCE === '1') console.info(scenario, JSON.stringify(counts));
+}
+
 let originalAdapter: typeof api.defaults.adapter;
 let originalGlobalAdapter: typeof axios.defaults.adapter;
 function mount(options: {
@@ -100,6 +104,8 @@ function mount(options: {
     if (url.pathname === '/api/v1/search/facets') return Response.json({ categories: {} });
     if (url.pathname === '/api/v1/listings/') return Response.json([]);
     if (url.pathname === '/api/v1/auth/refresh' && options.refresh) return options.refresh();
+    if (url.pathname === '/api/v1/auth/me') return Response.json({ id: buyer });
+    if (url.pathname === '/api/v1/auth/logout') return new Response(null, { status: 204 });
     if (url.pathname === '/api/v1/search/listings') {
       const q = url.searchParams.get('q')!;
       if (url.searchParams.has('output_version')) {
@@ -170,7 +176,8 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-it('keeps the real website route dark, with its exact blank link even on an opted-shaped response', async () => {
+it.each(['signed in', 'anonymous'] as const)('keeps the real website route dark for %s visitors, with its exact blank link', async audience => {
+  if (audience === 'anonymous') useAuthStore.setState({ isAuthenticated: false, user: null, token: null });
   const uninstallSignals = installAuthSessionOwnerSignals();
   try {
     const production = await SearchPage({ searchParams: Promise.resolve({ q: query }) });
@@ -321,6 +328,7 @@ it('counts two distinct confirmations in the fixture, independent of rerenders a
   }
   expect(counts).toEqual({ eligible: 2, offered: 2, selected: 2 });
   expect(fixture.posts).toHaveLength(0);
+  reportTransitions('explicit confirmations', { ...counts, saves: fixture.posts.length });
 });
 
 it('supersedes the ordinary first page when search is submitted during the original read', async () => {
@@ -347,7 +355,7 @@ it('withholds the protected offer while an edited filter is waiting to reach the
   expect(offerButton()).toBeNull();
 });
 
-it.each(['owner ABA', 'store ABA', 'cross-tab logout', 'lost channel', 'restore', 'focus loss', 'sign-out', 'family change', 'edit filter'] as const)(
+it.each(['owner ABA', 'store ABA', 'cross-tab logout', 'lost channel', 'restore', 'focus loss', 'edit filter'] as const)(
   'retires a late offer on %s and never reissues on restoration', async boundary => {
     const late = deferred<unknown>();
     const fixture = mount({ admitted: () => late.promise });
@@ -357,8 +365,6 @@ it.each(['owner ABA', 'store ABA', 'cross-tab logout', 'lost channel', 'restore'
     act(() => {
       if (boundary === 'owner ABA') { advanceAuthSessionOwner(); signIn(otherBuyer); advanceAuthSessionOwner(); signIn(buyer); }
       if (boundary === 'store ABA') { signIn(otherBuyer); signIn(buyer); }
-      if (boundary === 'sign-out') useAuthStore.setState({ token: null, user: null, isAuthenticated: false });
-      if (boundary === 'family change') signIn(buyer, token(buyer, 'different-family'));
       if (boundary === 'restore') restored();
       if (boundary === 'focus loss') window.dispatchEvent(new Event('blur'));
       if (boundary === 'cross-tab logout') {
@@ -377,6 +383,29 @@ it.each(['owner ABA', 'store ABA', 'cross-tab logout', 'lost channel', 'restore'
   },
 );
 
+it('aborts and ignores a late offer after the actual frontend logout', async () => {
+  const late = deferred<unknown>();
+  const fixture = mount({ admitted: () => late.promise });
+  const otherTab = new FixtureChannel('ai-market-auth-owner');
+  const ownerChanged = vi.fn();
+  otherTab.onmessage = ownerChanged;
+  await screen.findByRole('link', { name: 'Post a data request' });
+  await search();
+  await waitFor(() => expect(fixture.opted).toHaveLength(1));
+  await act(async () => useAuthStore.getState().logout());
+  expect(useAuthStore.getState().isAuthenticated).toBe(false);
+  expect(ownerChanged).toHaveBeenCalledExactlyOnceWith({ data: { type: 'owner_changed' } });
+  expect(fixture.opted[0].init?.signal?.aborted).toBe(true);
+  await act(async () => late.resolve(qualified()));
+  expect(blankLink()).toBe('/requests/new');
+  expect(offerButton()).toBeNull();
+  expect(fixture.opted).toHaveLength(1);
+  expect(fixture.posts).toHaveLength(0);
+  expect(fixture.unexpected).toEqual([]);
+  reportTransitions('logout with late offer', { offerRequests: fixture.opted.length,
+    ownerChanges: ownerChanged.mock.calls.length, visibleOffers: Number(Boolean(offerButton())), saves: fixture.posts.length });
+});
+
 it('clears confirmed content when expiry fences the editor before the timer callback', async () => {
   const clock = vi.spyOn(Date, 'now');
   const fixture = mount();
@@ -390,30 +419,45 @@ it('clears confirmed content when expiry fences the editor before the timer call
   expect(fixture.posts).toHaveLength(0);
 });
 
-it('discards an accepted draft on restoration while its acknowledgement is still in flight', async () => {
+function requestListNavigation() {
+  return vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+    expect(this.getAttribute('href')).toBe('/dashboard/requests');
+    expect(this.referrerPolicy).toBe('no-referrer');
+  });
+}
+
+it('navigates once on persisted restoration after pagehide with a save acknowledgement still in flight', async () => {
   const acknowledgement = deferred<Response>();
   const fixture = mount({ save: () => acknowledgement.promise });
+  const navigate = requestListNavigation();
   await screen.findByRole('link', { name: 'Post a data request' });
   await search();
   await submitDraft();
   await waitFor(() => expect(fixture.posts).toHaveLength(1));
   expect(screen.getByText('Saving draft…')).toBeTruthy();
-  act(restored);
+  act(() => window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true })));
   expect(listLink().getAttribute('href')).toBe('/dashboard/requests');
+  act(() => window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: false })));
+  expect(navigate).not.toHaveBeenCalled();
+  act(restored);
+  act(restored);
+  expect(navigate).toHaveBeenCalledOnce();
   await act(async () => acknowledgement.resolve(saved()));
+  await search(otherQuery);
+  await waitFor(() => expect(fixture.ordinary.some(request => new URL(request.url).searchParams.get('q') === otherQuery)).toBe(true));
+  await screen.findByRole('link', { name: 'Post a data request' });
   expect(screen.queryByRole('link', { name: 'Review your draft' })).toBeNull();
   expect(retryButton()).toBeNull();
   expect(fixture.posts).toHaveLength(1);
   expect(fixture.opted).toHaveLength(1);
+  reportTransitions('restore with in-flight save', { offerRequests: fixture.opted.length,
+    saves: fixture.posts.length, listNavigations: navigate.mock.calls.length });
 });
 
 it('fences the save while pre-dispatch refresh is pending if the auth owner changes', async () => {
   const refresh = deferred<Response>();
   const refreshRequest = vi.fn(() => refresh.promise);
-  const exp = Math.floor(Date.now() / 1000) + 35;
-  const expiring = `fixture.${btoa(JSON.stringify({ sub: buyer, session_id: 'synthetic-session',
-    refresh_family: 'synthetic-family', exp }))}.unsigned`;
-  signIn(buyer, expiring);
+  signIn(buyer, token(buyer, 'synthetic-session', 35));
   const fixture = mount({ refresh: refreshRequest });
   await screen.findByRole('link', { name: 'Post a data request' });
   await search();
@@ -427,31 +471,46 @@ it('fences the save while pre-dispatch refresh is pending if the auth owner chan
   expect(offerButton()).toBeNull();
 });
 
-it('allows same-family token rotation and one explicit byte-identical retry after a lost commit response', async () => {
+it('keeps the owner across normal refresh and sends one byte-identical retry with the rotated bearer', async () => {
   let committed = 0;
   let duplicate = 0;
-  const fixture = mount({ save: attempt => {
+  const initialToken = useAuthStore.getState().token;
+  const rotatedToken = token(buyer, 'synthetic-successor-session');
+  const refresh = vi.fn(() => Response.json({ access_token: rotatedToken }));
+  const fixture = mount({ refresh, save: attempt => {
     if (attempt === 1) { committed++; return Promise.reject(new TypeError('Synthetic lost acknowledgement')); }
     duplicate++;
     return saved();
   } });
   await screen.findByRole('link', { name: 'Post a data request' });
   await search();
-  const firstRotation = token(buyer, 'synthetic-family', 1);
-  act(() => signIn(buyer, firstRotation));
   await submitDraft();
   const retry = await screen.findByRole('button', { name: 'Retry draft save' });
   expect(screen.queryByRole('textbox', { name: 'Description' })).toBeNull();
   expect(fixture.posts).toHaveLength(1);
   expect(listLink().getAttribute('href')).toBe('/dashboard/requests');
-  expect(fixture.posts[0].request.headers.get('authorization')).toBe(`Bearer ${firstRotation}`);
+  expect(fixture.posts[0].request.headers.get('authorization')).toBe(`Bearer ${initialToken}`);
+  const owner = authSessionOwner();
+  const otherTab = new FixtureChannel('ai-market-auth-owner');
+  const ownerChanged = vi.fn();
+  otherTab.onmessage = ownerChanged;
+  await act(async () => useAuthStore.getState().refreshAuth());
+  expect(refresh).toHaveBeenCalledOnce();
+  expect(authSessionOwner()).toBe(owner);
+  expect(ownerChanged).not.toHaveBeenCalled();
+  expect(useAuthStore.getState().token).toBe(rotatedToken);
   fireEvent.click(retry);
   fireEvent.click(retry);
   await screen.findByRole('link', { name: 'Review your draft' });
   expect(fixture.posts).toHaveLength(2);
+  expect(fixture.posts[1].request.headers.get('authorization')).toBe(`Bearer ${rotatedToken}`);
   expect(fixture.posts[0].body).toBe(fixture.posts[1].body);
   expect([committed, duplicate]).toEqual([1, 1]);
   expect(retryButton()).toBeNull();
+  expect(fixture.opted).toHaveLength(1);
+  expect(fixture.unexpected).toEqual([]);
+  reportTransitions('explicit retry after refresh', { offerRequests: fixture.opted.length, refreshes: refresh.mock.calls.length,
+    ownerChanges: ownerChanged.mock.calls.length, saves: fixture.posts.length });
 });
 
 it.each([401, 403, 409, 422])('classifies a %i as definitive without replay or reflecting private error data', async status => {
@@ -467,7 +526,7 @@ it.each([401, 403, 409, 422])('classifies a %i as definitive without replay or r
   expect(document.body.textContent).not.toContain(accepted);
 });
 
-it.each(['exhausted', 'restored', 'owner lost', 'expired', 'retry refused'] as const)(
+it.each(['exhausted', 'expired', 'retry refused'] as const)(
   'routes ambiguous save recovery to the owner list when %s', async boundary => {
     const fixture = mount({ save: attempt => Response.json({ detail: accepted }, {
       status: attempt === 2 && boundary === 'retry refused' ? 403 : 503,
@@ -477,8 +536,6 @@ it.each(['exhausted', 'restored', 'owner lost', 'expired', 'retry refused'] as c
     await submitDraft();
     const retry = await screen.findByRole('button', { name: 'Retry draft save' });
     expect(fixture.posts).toHaveLength(1);
-    if (boundary === 'restored') act(restored);
-    if (boundary === 'owner lost') act(() => { advanceAuthSessionOwner(); signIn(otherBuyer); });
     if (boundary === 'expired') {
       const now = Date.now();
       vi.spyOn(Date, 'now').mockReturnValue(now + 601_000);
@@ -493,3 +550,26 @@ it.each(['exhausted', 'restored', 'owner lost', 'expired', 'retry refused'] as c
     expect(document.body.textContent).not.toContain(accepted);
   },
 );
+
+it.each(['same owner', 'owner lost'] as const)('handles persisted restoration from an ambiguous retry for %s', async boundary => {
+  const fixture = mount({ save: () => new Response(null, { status: 503 }) });
+  const navigate = requestListNavigation();
+  await screen.findByRole('link', { name: 'Post a data request' });
+  await search();
+  await submitDraft();
+  const retry = await screen.findByRole('button', { name: 'Retry draft save' });
+  if (boundary === 'owner lost') {
+    await act(async () => useAuthStore.getState().logout());
+    act(() => signIn(otherBuyer));
+  }
+  act(restored);
+  act(restored);
+  fireEvent.click(retry);
+  expect(navigate).toHaveBeenCalledTimes(boundary === 'same owner' ? 1 : 0);
+  if (boundary === 'owner lost') expect(listLink().getAttribute('href')).toBe('/dashboard/requests');
+  else expect(screen.queryByRole('link', { name: 'View my data requests' })).toBeNull();
+  expect(retryButton()).toBeNull();
+  expect(document.body.textContent).not.toContain(accepted);
+  expect(fixture.posts).toHaveLength(1);
+  expect(fixture.opted).toHaveLength(1);
+});

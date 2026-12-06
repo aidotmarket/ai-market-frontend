@@ -34,7 +34,7 @@ beforeEach(() => {
   ports.adapter.mockImplementation(async config => result(config.url === '/auth/me' ? user() : { confirmed: true, conversation_url: null }));
   vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('Private page cannot persist'); });
 });
-afterEach(() => { cleanup(); vi.restoreAllMocks(); });
+afterEach(() => { cleanup(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 it('captures and clears once, never consumes on GET, and uses a valid current principal with exact bearer/CSRF and no extra auth', async () => {
   const admittedToken = useAuthStore.getState().token!;
   const replace = vi.spyOn(history, 'replaceState');
@@ -78,6 +78,20 @@ it('admits same-principal preflight rotation and derives CSRF from the refreshed
   await act(async () => restore.resolve({ data: { access_token: fresh } }));
   await screen.findByText('Mailbox confirmed. Delivery and message receipt remain separate.');
   expect(consumption()[0][0].headers['X-CSRF-Token']).toBe(createHash('sha256').update('aim.pending.csrf.v1\0' + fresh).digest('hex'));
+});
+it('publishes the shared owner change on real logout from the private mailbox page', async () => {
+  const postMessage = vi.fn();
+  vi.stubGlobal('BroadcastChannel', class {
+    constructor(name: string) { expect(name).toBe('ai-market-auth-owner'); }
+    postMessage = postMessage;
+    close() {}
+  });
+  render(<SupportMailboxAccount />);
+  await act(async () => useAuthStore.getState().logout());
+  expect(ports.adapter.mock.calls.map(([config]) => config.url)).toEqual(['/auth/logout']);
+  expect(postMessage).toHaveBeenCalledExactlyOnceWith({ type: 'owner_changed' });
+  expect((button() as HTMLButtonElement).disabled).toBe(true);
+  expect(consumption()).toHaveLength(0);
 });
 it.each(['logout', 'replacement', 'principal'] as const)('blocks consumption after %s during actual shared refresh admission', async kind => {
   useAuthStore.setState({ token: jwt(-60) });

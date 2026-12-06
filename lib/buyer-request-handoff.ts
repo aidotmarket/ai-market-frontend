@@ -2,6 +2,7 @@ import type { CreateDataRequestPayload } from '@/types';
 
 export const BUYER_REQUEST_HANDOFF_VERSION = 'buyer_request_handoff_v1';
 export const BUYER_REQUEST_OFFER_MS = 600_000;
+export const BUYER_REQUEST_LIST_PATH = '/dashboard/requests';
 
 export interface BuyerRequestOffer {
   version: typeof BUYER_REQUEST_HANDOFF_VERSION;

@@ -6,7 +6,9 @@ import {
   accessTokenSessionClaims, authSessionOwner, authSessionOwnerSignalAvailable,
   installAuthSessionOwnerSignals, subscribeAuthSessionOwner,
 } from '@/lib/auth-session-owner';
-import { BUYER_REQUEST_OFFER_MS, type BuyerRequestOffer, type BuyerRequestSave } from '@/lib/buyer-request-handoff';
+import {
+  BUYER_REQUEST_LIST_PATH, BUYER_REQUEST_OFFER_MS, type BuyerRequestOffer, type BuyerRequestSave,
+} from '@/lib/buyer-request-handoff';
 import { useAuthStore } from '@/store/auth';
 import { currentMarketplaceSearchSequence } from './useSearchListings';
 
@@ -19,21 +21,21 @@ function session() {
   const { hydrated, isLoading, isAuthenticated, user, token } = useAuthStore.getState();
   if (!hydrated || isLoading || !isAuthenticated || !user?.id || !token) return null;
   const claims = accessTokenSessionClaims(token);
-  if (claims?.sub === user.id && typeof claims.session_id === 'string' && claims.session_id
-    && typeof claims.refresh_family === 'string' && claims.refresh_family) {
-    return { id: user.id, token, sessionId: claims.session_id, family: claims.refresh_family };
+  if (claims?.sub === user.id && typeof claims.session_id === 'string' && claims.session_id) {
+    return { id: user.id, token };
   }
   return null;
 }
 
-interface Visit {
+interface Owner {
+  owner: number;
+  id: string;
+}
+
+interface Visit extends Owner {
   query: string;
   target: string;
   previous: string;
-  owner: number;
-  id: string;
-  sessionId: string;
-  family: string;
   afterRequest: number;
   deadline: number;
   abort: AbortController;
@@ -53,7 +55,8 @@ const remaining = (visit: Visit) => Math.min(
 
 function currentSession(visit: Visit) {
   const now = session();
-  return now && now.id === visit.id && now.sessionId === visit.sessionId && now.family === visit.family
+  // The backend owns session lineage. A normal refresh can rotate the session ID.
+  return now && now.id === visit.id
     && visit.owner === authSessionOwner() && authSessionOwnerSignalAvailable() && isForeground()
     ? now : null;
 }
@@ -71,7 +74,7 @@ export function useBuyerRequestHandoff(
   const [screen, setScreen] = useState<Screen>({ kind: 'idle' });
   const active = useRef<Visit | null>(null);
   const mounted = useRef(false);
-  const recovering = useRef(false);
+  const recovery = useRef<Owner | 'retired' | null>(null);
   const exactZeroId = observation?.exactZero ? observation.id : undefined;
   const observedId = observation?.id;
   const currentView = useRef({ context, exactZeroId });
@@ -81,19 +84,37 @@ export function useBuyerRequestHandoff(
     const visit = active.current;
     if (!visit) return;
     active.current = null;
-    if (visit.possiblySaved) recovering.current = true;
+    if (visit.possiblySaved) recovery.current = { owner: visit.owner, id: visit.id };
     discard(visit);
-    setScreen({ kind: recovering.current ? 'recovery' : 'idle' });
+    setScreen({ kind: visit.possiblySaved ? 'recovery' : 'idle' });
   }, []);
 
   useLayoutEffect(() => {
     if (!allowed) return;
     const uninstall = installAuthSessionOwnerSignals(invalidate);
     mounted.current = true;
-    setScreen({ kind: recovering.current ? 'recovery' : 'idle' });
-    const unsubscribeOwner = subscribeAuthSessionOwner(invalidate);
+    setScreen({ kind: 'idle' });
+    const unsubscribeOwner = subscribeAuthSessionOwner(change => {
+      invalidate();
+      const pending = recovery.current;
+      if (!pending || pending === 'retired') return;
+      recovery.current = 'retired';
+      if (change !== 'restore' || pending.owner + 1 !== authSessionOwner()
+        || !authSessionOwnerSignalAvailable() || session()?.id !== pending.id) return;
+      setScreen({ kind: 'idle' });
+      // The fixed destination uses the dashboard's normal auth gate.
+      // Document navigation keeps the search URL out of the referrer.
+      const link = document.createElement('a');
+      link.href = BUYER_REQUEST_LIST_PATH;
+      link.referrerPolicy = 'no-referrer';
+      link.click();
+    });
     const unsubscribeAuth = useAuthStore.subscribe(() => {
       if (active.current && !currentSession(active.current)) invalidate();
+      const pending = recovery.current;
+      if (pending && pending !== 'retired' && session()?.id !== pending.id) {
+        recovery.current = 'retired';
+      }
     });
     window.addEventListener('blur', invalidate);
     window.addEventListener('focus', invalidate);
@@ -117,7 +138,7 @@ export function useBuyerRequestHandoff(
       document.removeEventListener('visibilitychange', invalidate);
       document.removeEventListener('resume', invalidate);
       if (active.current) {
-        if (active.current.possiblySaved) recovering.current = true;
+        if (active.current.possiblySaved) recovery.current = 'retired';
         discard(active.current);
         active.current = null;
       }
@@ -166,7 +187,7 @@ export function useBuyerRequestHandoff(
 
   function startSearch(path: string, params: URLSearchParams) {
     invalidate();
-    if (!mounted.current || !allowed || recovering.current || path !== '/search'
+    if (!mounted.current || !allowed || recovery.current || path !== '/search'
       || !authSessionOwnerSignalAvailable() || !isForeground()) return false;
     const query = params.get('q');
     // No narrowing, duplicate keys, paging or unknown scope.
@@ -176,7 +197,7 @@ export function useBuyerRequestHandoff(
     const target = `${path}?${params}`;
     active.current = {
       query, target, previous: context, owner: authSessionOwner(),
-      id: auth.id, sessionId: auth.sessionId, family: auth.family,
+      id: auth.id,
       afterRequest: currentMarketplaceSearchSequence(), deadline: performance.now() + BUYER_REQUEST_OFFER_MS,
       abort: new AbortController(), timer: setTimeout(invalidate, BUYER_REQUEST_OFFER_MS),
       step: 'waiting', possiblySaved: false,

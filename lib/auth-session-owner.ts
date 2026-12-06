@@ -4,35 +4,37 @@ let generation = 0;
 let ownerChannel: BroadcastChannel | null = null;
 let signalAvailable = false;
 let signalUsers = 0;
-const restoredPage = (event: PageTransitionEvent) => { if (event.persisted) advanceAuthSessionOwner(false); };
-const listeners = new Set<() => void>();
+const restoredPage = (event: PageTransitionEvent) => { if (event.persisted) advanceOwner('restore', false); };
+type OwnerChange = 'session' | 'restore';
+const listeners = new Set<(change: OwnerChange) => void>();
 const signalLossListeners = new Set<() => void>();
 function loseOwnerSignal() {
   signalAvailable = false;
   signalLossListeners.forEach(listener => listener());
 }
 
-export function subscribeAuthSessionOwner(listener: () => void): () => void {
+export function subscribeAuthSessionOwner(listener: (change: OwnerChange) => void): () => void {
   listeners.add(listener);
   return () => { listeners.delete(listener); };
 }
 
 export const authSessionOwner = (): number => generation;
-export const advanceAuthSessionOwner = (broadcast = true): number => {
+function advanceOwner(change: OwnerChange, broadcast: boolean): number {
   ++generation;
   if (broadcast) {
     try { ownerChannel?.postMessage({ type: 'owner_changed' }); }
     catch { loseOwnerSignal(); }
   }
-  listeners.forEach((listener) => listener());
+  listeners.forEach(listener => listener(change));
   return generation;
-};
+}
+export const advanceAuthSessionOwner = (broadcast = true): number => advanceOwner('session', broadcast);
 export const isAuthSessionOwner = (owner: number): boolean => owner === generation;
 export const authSessionOwnerSignalAvailable = (): boolean => signalAvailable;
 
 // These claims can bind in-memory work to a credential. Admission is server-owned.
 export function accessTokenSessionClaims(token: string | null | undefined): {
-  sub?: unknown; session_id?: unknown; refresh_family?: unknown;
+  sub?: unknown; session_id?: unknown;
 } | null {
   try {
     const encoded = token?.split('.')[1];

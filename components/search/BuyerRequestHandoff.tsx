@@ -3,6 +3,7 @@
 import { useState } from 'react';
 import { useAuthStore } from '@/store/auth';
 import { ownerRequestHref } from '@/lib/buyer-request-publication';
+import { BUYER_REQUEST_LIST_PATH } from '@/lib/buyer-request-handoff';
 import type { useBuyerRequestHandoff } from '@/hooks/useBuyerRequestHandoff';
 
 const button = 'rounded-lg bg-[#3F51B5] px-4 py-2.5 text-sm font-medium text-white hover:bg-[#3545a0] disabled:opacity-50';
@@ -46,8 +47,7 @@ export function BuyerRequestHandoff({ screen, confirm, invalidate, submit }: Ret
   if (screen.kind === 'idle' || !signedIn) return null;
 
   // Use document navigation so the browser applies the link's referrer policy.
-  // eslint-disable-next-line @next/next/no-html-link-for-pages
-  const drafts = <a className={link} href="/dashboard/requests" referrerPolicy="no-referrer">View my data requests</a>;
+  const drafts = <a className={link} href={BUYER_REQUEST_LIST_PATH} referrerPolicy="no-referrer">View my data requests</a>;
 
   return (
     <section aria-label="Private data request draft" className="mt-4 space-y-3 rounded-2xl border border-slate-200 bg-white p-5 text-sm text-slate-700">

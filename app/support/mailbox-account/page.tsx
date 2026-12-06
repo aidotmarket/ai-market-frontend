@@ -2,7 +2,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useAuthStore } from '@/store/auth';
 import { postSessionMutation } from '@/api/session-mutation';
-import { authSessionOwner, assertAuthSessionOwner, subscribeAuthSessionOwner } from '@/lib/auth-session-owner';
+import { authSessionOwner, assertAuthSessionOwner, installAuthSessionOwnerSignals, subscribeAuthSessionOwner } from '@/lib/auth-session-owner';
 
 const unavailable = 'Confirmation outcome unavailable. Use normal support for recovery; no confirmation was replayed.';
 const changed = 'The account session changed. Confirmation is unavailable; use normal support for recovery.';
@@ -39,6 +39,7 @@ export default function SupportMailboxAccount() {
       retire();
     };
     window.addEventListener('hashchange', fragmentChanged);
+    const uninstallSignals = installAuthSessionOwnerSignals();
     const unsubscribeOwner = subscribeAuthSessionOwner(retire);
     const unsubscribeStore = useAuthStore.subscribe(state => {
       const expected = session.current;
@@ -52,7 +53,7 @@ export default function SupportMailboxAccount() {
       else if (phase.current !== 'hydrate' && phase.current !== 'admission' &&
         (state.token !== expected.token || (state.user?.id ?? null) !== expected.principal)) retire();
     });
-    return () => { live.current = false; unsubscribeOwner(); unsubscribeStore(); window.removeEventListener('hashchange', fragmentChanged); };
+    return () => { live.current = false; unsubscribeOwner(); unsubscribeStore(); uninstallSignals(); window.removeEventListener('hashchange', fragmentChanged); };
   }, []);
   async function confirm() {
     if (!captured.current || !live.current || retired.current || used.current || !bearer.current) return;
