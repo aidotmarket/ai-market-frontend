@@ -1,0 +1,495 @@
+// @vitest-environment jsdom
+
+import { QueryClient, QueryClientProvider, dehydrate } from '@tanstack/react-query';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import axios from 'axios';
+import { api } from '@/api/client';
+import SearchPage from '@/app/search/page';
+import { advanceAuthSessionOwner, installAuthSessionOwnerSignals } from '@/lib/auth-session-owner';
+import { useAuthStore } from '@/store/auth';
+import type { User } from '@/types';
+import { MarketplaceSearchExperience } from './MarketplaceSearchExperience';
+
+const navigation = vi.hoisted(() => ({ params: new URLSearchParams(), push: vi.fn(), replace: vi.fn() }));
+vi.mock('next/navigation', () => ({
+  usePathname: () => '/search',
+  useSearchParams: () => navigation.params,
+  useRouter: () => ({ push: navigation.push, replace: navigation.replace }),
+}));
+
+const query = 'Historical seagrass hyperspectral gauges';
+const otherQuery = 'Historical saltmarsh hyperspectral gauges';
+const accepted = 'Synthetic accepted description for two licensed observation tables.';
+const buyer = '00000000-0000-4000-8000-000000000001';
+const otherBuyer = '00000000-0000-4000-8000-000000000002';
+const draftId = '00000000-0000-4000-8000-000000000003';
+const decision = '00000000-0000-4000-8000-000000000004';
+const proof = 'synthetic_wire_proof_never_persist';
+const version = 'buyer_request_handoff_v1';
+const offerButton = () => screen.queryByRole('button', { name: 'Use search text in draft' });
+const retryButton = () => screen.queryByRole('button', { name: 'Retry draft save' });
+const blankLink = () => screen.getByRole('link', { name: 'Post a data request' }).getAttribute('href');
+const listLink = () => screen.getByRole('link', { name: 'View my data requests' });
+
+function token(id: string, family = 'synthetic-family', rotation = 0) {
+  const claims = { sub: id, session_id: 'synthetic-session', refresh_family: family, rotation,
+    exp: Math.floor(Date.now() / 1000) + 3600 };
+  return `fixture.${btoa(JSON.stringify(claims))}.unsigned`;
+}
+
+function signIn(id: string, value = token(id)) {
+  useAuthStore.setState({ user: { id } as User, token: value, hydrated: true, isLoading: false, isAuthenticated: true });
+}
+
+class FixtureChannel {
+  static open = new Set<FixtureChannel>();
+  onmessage?: (message: { data: unknown }) => void;
+  onmessageerror?: () => void;
+
+  constructor(readonly name: string) { FixtureChannel.open.add(this); }
+  postMessage(data: unknown) {
+    for (const channel of FixtureChannel.open) {
+      if (channel !== this && channel.name === this.name) channel.onmessage?.({ data });
+    }
+  }
+  close() { FixtureChannel.open.delete(this); }
+}
+
+function zero(q = query) {
+  return { query: q, results: [], total: 0, match_state: 'no_matches',
+    has_more: false, fallback: null, fallback_reason: null, hint: 'no_results_try_other_words',
+    facets: { categories: {}, price: { min: 0, max: 0, avg: 0 } } };
+}
+function qualified(q = query, expires_at = Math.floor(Date.now() / 1000) + 300) {
+  return { ...zero(q), search_assessment: { version: 'confidence_v1', status: 'evaluated', confidence: 'none',
+    reason: 'zero_results', page_state: 'empty_first', completion: 'complete', issues: [], filtered_scope: false },
+    buyer_request_handoff: { version, decision_id: decision, proof, expires_at } };
+}
+function reviewOnlyHit(q: string) {
+  return { ...zero(q), results: [{ id: draftId, slug: 'public-reviewed-dataset',
+    presentation_version: 'seller-listing-review-v3-authority-vector-v1', public_fields: {},
+    rendered_html: '<p>Synthetic reviewed listing</p>' }], total: 1, match_state: 'direct_matches' };
+}
+function saved(body = {}) {
+  return Response.json({ id: draftId, buyer_id: buyer, status: 'draft', description: accepted, ...body }, { status: 201 });
+}
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+let originalAdapter: typeof api.defaults.adapter;
+let originalGlobalAdapter: typeof axios.defaults.adapter;
+function mount(options: {
+  ordinary?: (q: string) => unknown | Promise<unknown>;
+  admitted?: (q: string) => unknown | Promise<unknown>;
+  save?: (attempt: number) => Response | Promise<Response>;
+  refresh?: () => Response | Promise<Response>;
+  production?: Awaited<ReturnType<typeof SearchPage>>;
+  initial?: URLSearchParams;
+} = {}) {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const ordinary: Request[] = [];
+  const opted: Array<{ url: URL; init?: RequestInit }> = [];
+  const posts: Array<{ request: Request; body: string }> = [];
+  const unexpected: string[] = [];
+  vi.stubGlobal('fetch', vi.fn(async (input: Request | string, init?: RequestInit) => {
+    const url = new URL(typeof input === 'string' ? input : input.url);
+    if (url.pathname === '/api/v1/search/facets') return Response.json({ categories: {} });
+    if (url.pathname === '/api/v1/listings/') return Response.json([]);
+    if (url.pathname === '/api/v1/auth/refresh' && options.refresh) return options.refresh();
+    if (url.pathname === '/api/v1/search/listings') {
+      const q = url.searchParams.get('q')!;
+      if (url.searchParams.has('output_version')) {
+        opted.push({ url, init });
+        const result = await (options.admitted?.(q) ?? qualified(q));
+        return result instanceof Response ? result : Response.json(result);
+      }
+      ordinary.push(input as Request);
+      const result = await (options.ordinary?.(q) ?? zero(q));
+      return result instanceof Response ? result : Response.json(result);
+    }
+    if (url.pathname === '/api/v1/data-requests' && typeof input !== 'string' && input.method === 'POST') {
+      posts.push({ request: input, body: await input.text() });
+      return options.save?.(posts.length) ?? saved();
+    }
+    unexpected.push(url.pathname);
+    throw new Error('Unconfigured fixture route');
+  }));
+  navigation.params = options.initial ?? new URLSearchParams({ q: query });
+  const element = () => (
+    <QueryClientProvider client={client}>
+      {options.production ?? <MarketplaceSearchExperience mode="search" handoffProfile="confidence_v1" />}
+    </QueryClientProvider>
+  );
+  const view = render(element());
+  function navigate(url: string) {
+    const params = new URL(url, 'https://fixture.invalid').searchParams;
+    if (params.toString() === navigation.params.toString()) return;
+    navigation.params = params;
+    view.rerender(element());
+  }
+  navigation.push.mockImplementation(navigate);
+  navigation.replace.mockImplementation(navigate);
+  return { client, ordinary, opted, posts, unexpected, navigate, view, element };
+}
+
+async function search(q = query) {
+  const box = screen.getByRole('searchbox');
+  if ((box as HTMLInputElement).value !== q) fireEvent.change(box, { target: { value: q } });
+  fireEvent.click(screen.getByRole('button', { name: 'Search' }));
+}
+async function openDraft() {
+  fireEvent.click(await screen.findByRole('button', { name: 'Use search text in draft' }));
+  return screen.getByRole('textbox', { name: 'Description' }) as HTMLTextAreaElement;
+}
+async function submitDraft() {
+  const editor = await openDraft();
+  fireEvent.change(editor, { target: { value: accepted } });
+  fireEvent.click(screen.getByRole('button', { name: 'Save draft' }));
+}
+const restored = () => window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+
+beforeEach(() => {
+  originalAdapter = api.defaults.adapter;
+  originalGlobalAdapter = axios.defaults.adapter;
+  api.defaults.adapter = 'fetch';
+  axios.defaults.adapter = 'fetch';
+  signIn(buyer);
+  vi.stubGlobal('BroadcastChannel', FixtureChannel);
+});
+afterEach(() => {
+  cleanup();
+  for (const channel of FixtureChannel.open) channel.close();
+  api.defaults.adapter = originalAdapter;
+  axios.defaults.adapter = originalGlobalAdapter;
+  vi.resetAllMocks();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+it('keeps the real website route dark, with its exact blank link even on an opted-shaped response', async () => {
+  const uninstallSignals = installAuthSessionOwnerSignals();
+  try {
+    const production = await SearchPage({ searchParams: Promise.resolve({ q: query }) });
+    const fixture = mount({ production, ordinary: qualified });
+    await screen.findByRole('link', { name: 'Post a data request' });
+    expect(blankLink()).toBe('/requests/new');
+    await search();
+    expect(fixture.opted).toHaveLength(0);
+    expect(fixture.posts).toHaveLength(0);
+    expect(offerButton()).toBeNull();
+    for (const request of fixture.ordinary) {
+      expect(new URL(request.url).searchParams.getAll('fulfillment_type')).toEqual(['ai_queryable', 'file_download', 'reference']);
+      expect(request.cache).toBe('no-store');
+    }
+    const cache = JSON.stringify(dehydrate(fixture.client));
+    for (const marker of ['buyer_request_handoff', 'search_assessment', proof, decision]) expect(cache).not.toContain(marker);
+  } finally { uninstallSignals(); }
+});
+
+it('requires a new search and explicit confirmation, then saves only editable accepted content and links to private review', async () => {
+  const fixture = mount({ ordinary: q => ({ ...qualified(q), suggested_action: { prefill_query: proof } }) });
+  await screen.findByRole('link', { name: 'Post a data request' });
+  expect(offerButton()).toBeNull();
+  expect(fixture.opted).toHaveLength(0);
+  await search();
+  await screen.findByRole('button', { name: 'Use search text in draft' });
+  expect(blankLink()).toBe('/requests/new');
+  expect(fixture.posts).toHaveLength(0);
+  const [{ url, init }] = fixture.opted;
+  expect(Object.fromEntries(url.searchParams)).toEqual({ q: query, limit: '12', offset: '0', output_version: 'confidence_v1' });
+  expect(init).toMatchObject({ cache: 'no-store', referrerPolicy: 'no-referrer', redirect: 'error',
+    headers: { Authorization: `Bearer ${useAuthStore.getState().token}` } });
+  const editor = await openDraft();
+  expect(editor.value).toBe(query);
+  expect(fixture.posts).toHaveLength(0);
+  fireEvent.change(editor, { target: { value: accepted } });
+  fireEvent.click(screen.getByRole('button', { name: 'Save draft' }));
+
+  const review = await screen.findByRole('link', { name: 'Review your draft' });
+  expect(review.getAttribute('href')).toBe(`/requests/${draftId}`);
+  expect(review.getAttribute('referrerpolicy')).toBe('no-referrer');
+  expect(fixture.posts).toHaveLength(1);
+  expect(JSON.parse(fixture.posts[0].body)).toEqual({ version, decision_id: decision, proof, draft: { description: accepted } });
+  expect(fixture.posts[0].request.cache).toBe('no-store');
+  expect(fixture.posts[0].request.referrerPolicy).toBe('no-referrer');
+  const sinks = [
+    dehydrate(fixture.client), fixture.client.getMutationCache().getAll(),
+    location.href, history.state, { ...localStorage }, { ...sessionStorage },
+    navigation.push.mock.calls, navigation.replace.mock.calls, fixture.unexpected,
+  ].map(value => JSON.stringify(value)).join(' ');
+  for (const marker of [proof, decision, accepted, 'search_assessment', 'suggested_action']) expect(sinks).not.toContain(marker);
+});
+
+it('strips protected metadata from an unexpected ordinary search error before React Query retains it', async () => {
+  const fixture = mount({
+    ordinary: q => Response.json({ ...qualified(q), detail: 'Synthetic refusal' }, { status: 422 }),
+  });
+  await screen.findByText('Something went wrong');
+  const failed = fixture.client.getQueryCache().findAll({ queryKey: ['marketplace-results'] })[0];
+  const error = failed.state.error;
+  if (!axios.isAxiosError(error) || !error.response) throw new Error('Expected an HTTP rejection');
+  const stored = JSON.stringify(error.response.data);
+  for (const marker of [proof, decision, 'buyer_request_handoff', 'search_assessment']) expect(stored).not.toContain(marker);
+  expect(fixture.opted).toHaveLength(0);
+});
+
+it.each([
+  ['reviewed-only hit', (q: string) => ({ ...qualified(q), ...reviewOnlyHit(q) })],
+  ['unknown assessment', (q: string) => ({ ...qualified(q), search_assessment: { version: 'unknown' } })],
+  ['ambiguous retrieval', (q: string) => ({ ...qualified(q), fallback: true })],
+  ['suggestions', (q: string) => ({ ...qualified(q), suggested_query: 'synthetic correction' })],
+  ['non-matching query', () => qualified(otherQuery)],
+  ['unproved profile', zero],
+  ['disabled endpoint', () => new Response(null, { status: 403 })],
+  ['expired offer', (q: string) => qualified(q, Math.floor(Date.now() / 1000))],
+] as const)('uses the blank link for %s and submits nothing', async (_label, admitted) => {
+  const fixture = mount({ admitted });
+  await screen.findByRole('link', { name: 'Post a data request' });
+  await search();
+  await waitFor(() => expect(fixture.opted).toHaveLength(1));
+  expect(blankLink()).toBe('/requests/new');
+  expect(offerButton()).toBeNull();
+  expect(fixture.posts).toHaveLength(0);
+});
+
+it('leaves deliberate none-fit on the existing blank link when results are positive', async () => {
+  const fixture = mount({ ordinary: q => ({ ...qualified(q), results: [{ id: draftId, slug: 'fixture-listing',
+    title: 'Reviewed seagrass table', category: 'environment', price: 100 }], total: 1, match_state: 'direct_matches' }) });
+  await screen.findByText('Reviewed seagrass table');
+  await search();
+  await waitFor(() => expect(fixture.ordinary).toHaveLength(2));
+  expect(await screen.findByText('Not what you need?', { exact: false })).toBeTruthy();
+  expect(blankLink()).toBe('/requests/new');
+  expect(offerButton()).toBeNull();
+  expect(fixture.opted).toHaveLength(0);
+});
+
+it.each(['guest', 'category', 'data_type', 'unknown', 'duplicate', 'channel unavailable'] as const)(
+  'does not request a protected offer for %s', async mode => {
+    const initial = new URLSearchParams({ q: query });
+    if (mode === 'guest') useAuthStore.setState({ isAuthenticated: false, user: null, token: null });
+    else if (mode === 'channel unavailable') vi.stubGlobal('BroadcastChannel', undefined);
+    else if (mode === 'duplicate') initial.append('q', otherQuery);
+    else initial.set(mode, 'synthetic');
+    const fixture = mount({ initial });
+    await screen.findByRole('link', { name: 'Post a data request' });
+    await search();
+    expect(blankLink()).toBe('/requests/new');
+    expect(fixture.opted).toHaveLength(0);
+    expect(fixture.posts).toHaveLength(0);
+  },
+);
+
+it('discards a late response from a superseded query and keeps the separate fresh offer bound to its own text', async () => {
+  const late = deferred<unknown>();
+  const fixture = mount({ admitted: q => q === query ? late.promise : qualified(q) });
+  await screen.findByRole('link', { name: 'Post a data request' });
+  await search();
+  await waitFor(() => expect(fixture.opted).toHaveLength(1));
+  await search(otherQuery);
+  expect((await openDraft()).value).toBe(otherQuery);
+  await act(async () => late.resolve(qualified()));
+  expect((screen.getByRole('textbox', { name: 'Description' }) as HTMLTextAreaElement).value).toBe(otherQuery);
+  expect(fixture.opted[0].init?.signal?.aborted).toBe(true);
+  expect(fixture.posts).toHaveLength(0);
+});
+
+it('counts two distinct confirmations in the fixture, independent of rerenders and repeated clicks', async () => {
+  const counts = { eligible: 0, offered: 0, selected: 0 };
+  const fixture = mount({ admitted: q => {
+    counts.eligible++;
+    const result = qualified(q);
+    if (q === otherQuery) result.buyer_request_handoff.decision_id = '00000000-0000-4000-8000-000000000005';
+    return result;
+  } });
+  await screen.findByRole('link', { name: 'Post a data request' });
+  for (const text of [query, otherQuery]) {
+    await search(text);
+    const button = await screen.findByRole('button', { name: 'Use search text in draft' });
+    counts.offered += screen.getAllByRole('button', { name: 'Use search text in draft' }).length;
+    fixture.view.rerender(fixture.element());
+    fireEvent.click(button);
+    fireEvent.click(button);
+    const editors = screen.getAllByRole('textbox', { name: 'Description' }) as HTMLTextAreaElement[];
+    counts.selected += editors.length;
+    expect(editors[0].value).toBe(text);
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+  }
+  expect(counts).toEqual({ eligible: 2, offered: 2, selected: 2 });
+  expect(fixture.posts).toHaveLength(0);
+});
+
+it('supersedes the ordinary first page when search is submitted during the original read', async () => {
+  const first = deferred<unknown>();
+  const ordinary = vi.fn<(q: string) => unknown>().mockImplementationOnce(() => first.promise).mockImplementation(zero);
+  const fixture = mount({ ordinary });
+  await waitFor(() => expect(fixture.ordinary).toHaveLength(1));
+  await search();
+  await screen.findByRole('button', { name: 'Use search text in draft' });
+  await act(async () => first.resolve(reviewOnlyHit(query)));
+  expect(fixture.ordinary).toHaveLength(2);
+  expect(fixture.opted).toHaveLength(1);
+  expect(blankLink()).toBe('/requests/new');
+  expect(offerButton()).toBeTruthy();
+});
+
+it('withholds the protected offer while an edited filter is waiting to reach the URL', async () => {
+  const fixture = mount();
+  await screen.findByRole('link', { name: 'Post a data request' });
+  fireEvent.change(screen.getByPlaceholderText('Min'), { target: { value: '55' } });
+  await search();
+  await waitFor(() => expect(navigation.params.get('min_price')).toBe('55'));
+  expect(fixture.opted).toHaveLength(0);
+  expect(offerButton()).toBeNull();
+});
+
+it.each(['owner ABA', 'store ABA', 'cross-tab logout', 'lost channel', 'restore', 'focus loss', 'sign-out', 'family change', 'edit filter'] as const)(
+  'retires a late offer on %s and never reissues on restoration', async boundary => {
+    const late = deferred<unknown>();
+    const fixture = mount({ admitted: () => late.promise });
+    await screen.findByRole('link', { name: 'Post a data request' });
+    await search();
+    await waitFor(() => expect(fixture.opted).toHaveLength(1));
+    act(() => {
+      if (boundary === 'owner ABA') { advanceAuthSessionOwner(); signIn(otherBuyer); advanceAuthSessionOwner(); signIn(buyer); }
+      if (boundary === 'store ABA') { signIn(otherBuyer); signIn(buyer); }
+      if (boundary === 'sign-out') useAuthStore.setState({ token: null, user: null, isAuthenticated: false });
+      if (boundary === 'family change') signIn(buyer, token(buyer, 'different-family'));
+      if (boundary === 'restore') restored();
+      if (boundary === 'focus loss') window.dispatchEvent(new Event('blur'));
+      if (boundary === 'cross-tab logout') {
+        const otherTab = new FixtureChannel('ai-market-auth-owner');
+        otherTab.postMessage({ type: 'owner_changed' });
+      }
+      if (boundary === 'lost channel') [...FixtureChannel.open][0].onmessageerror?.();
+      if (boundary === 'edit filter') fireEvent.change(screen.getByPlaceholderText('Min'), { target: { value: '55' } });
+    });
+    await act(async () => late.resolve(qualified()));
+    await screen.findByRole('link', { name: 'Post a data request' });
+    expect(offerButton()).toBeNull();
+    expect(fixture.opted).toHaveLength(1);
+    expect(fixture.opted[0].init?.signal?.aborted).toBe(true);
+    expect(fixture.posts).toHaveLength(0);
+  },
+);
+
+it('clears confirmed content when expiry fences the editor before the timer callback', async () => {
+  const clock = vi.spyOn(Date, 'now');
+  const fixture = mount();
+  await screen.findByRole('link', { name: 'Post a data request' });
+  await search();
+  const editor = await openDraft();
+  fireEvent.change(editor, { target: { value: accepted } });
+  clock.mockReturnValue(Date.now() + 601_000);
+  fireEvent.click(screen.getByRole('button', { name: 'Save draft' }));
+  expect(screen.queryByRole('textbox', { name: 'Description' })).toBeNull();
+  expect(fixture.posts).toHaveLength(0);
+});
+
+it('discards an accepted draft on restoration while its acknowledgement is still in flight', async () => {
+  const acknowledgement = deferred<Response>();
+  const fixture = mount({ save: () => acknowledgement.promise });
+  await screen.findByRole('link', { name: 'Post a data request' });
+  await search();
+  await submitDraft();
+  await waitFor(() => expect(fixture.posts).toHaveLength(1));
+  expect(screen.getByText('Saving draft…')).toBeTruthy();
+  act(restored);
+  expect(listLink().getAttribute('href')).toBe('/dashboard/requests');
+  await act(async () => acknowledgement.resolve(saved()));
+  expect(screen.queryByRole('link', { name: 'Review your draft' })).toBeNull();
+  expect(retryButton()).toBeNull();
+  expect(fixture.posts).toHaveLength(1);
+  expect(fixture.opted).toHaveLength(1);
+});
+
+it('fences the save while pre-dispatch refresh is pending if the auth owner changes', async () => {
+  const refresh = deferred<Response>();
+  const refreshRequest = vi.fn(() => refresh.promise);
+  const exp = Math.floor(Date.now() / 1000) + 35;
+  const expiring = `fixture.${btoa(JSON.stringify({ sub: buyer, session_id: 'synthetic-session',
+    refresh_family: 'synthetic-family', exp }))}.unsigned`;
+  signIn(buyer, expiring);
+  const fixture = mount({ refresh: refreshRequest });
+  await screen.findByRole('link', { name: 'Post a data request' });
+  await search();
+  await submitDraft();
+  await waitFor(() => expect(refreshRequest).toHaveBeenCalledOnce());
+  act(() => { advanceAuthSessionOwner(); signIn(otherBuyer); advanceAuthSessionOwner(); signIn(buyer); });
+  await act(async () => refresh.resolve(Response.json({ access_token: token(buyer) })));
+  expect(fixture.posts).toHaveLength(0);
+  expect(screen.queryByRole('textbox', { name: 'Description' })).toBeNull();
+  expect(screen.queryByRole('link', { name: 'View my data requests' })).toBeNull();
+  expect(offerButton()).toBeNull();
+});
+
+it('allows same-family token rotation and one explicit byte-identical retry after a lost commit response', async () => {
+  let committed = 0;
+  let duplicate = 0;
+  const fixture = mount({ save: attempt => {
+    if (attempt === 1) { committed++; return Promise.reject(new TypeError('Synthetic lost acknowledgement')); }
+    duplicate++;
+    return saved();
+  } });
+  await screen.findByRole('link', { name: 'Post a data request' });
+  await search();
+  const firstRotation = token(buyer, 'synthetic-family', 1);
+  act(() => signIn(buyer, firstRotation));
+  await submitDraft();
+  const retry = await screen.findByRole('button', { name: 'Retry draft save' });
+  expect(screen.queryByRole('textbox', { name: 'Description' })).toBeNull();
+  expect(fixture.posts).toHaveLength(1);
+  expect(listLink().getAttribute('href')).toBe('/dashboard/requests');
+  expect(fixture.posts[0].request.headers.get('authorization')).toBe(`Bearer ${firstRotation}`);
+  fireEvent.click(retry);
+  fireEvent.click(retry);
+  await screen.findByRole('link', { name: 'Review your draft' });
+  expect(fixture.posts).toHaveLength(2);
+  expect(fixture.posts[0].body).toBe(fixture.posts[1].body);
+  expect([committed, duplicate]).toEqual([1, 1]);
+  expect(retryButton()).toBeNull();
+});
+
+it.each([401, 403, 409, 422])('classifies a %i as definitive without replay or reflecting private error data', async status => {
+  const fixture = mount({ save: () => Response.json({ detail: accepted }, { status }) });
+  await screen.findByRole('link', { name: 'Post a data request' });
+  await search();
+  await submitDraft();
+  await screen.findByText(status === 409 ? /conflicts with an existing draft/ : /draft save was rejected/);
+  if (status === 409) expect(listLink().getAttribute('href')).toBe('/dashboard/requests');
+  expect(retryButton()).toBeNull();
+  expect(fixture.posts).toHaveLength(1);
+  expect(fixture.unexpected).toEqual([]);
+  expect(document.body.textContent).not.toContain(accepted);
+});
+
+it.each(['exhausted', 'restored', 'owner lost', 'expired', 'retry refused'] as const)(
+  'routes ambiguous save recovery to the owner list when %s', async boundary => {
+    const fixture = mount({ save: attempt => Response.json({ detail: accepted }, {
+      status: attempt === 2 && boundary === 'retry refused' ? 403 : 503,
+    }) });
+    await screen.findByRole('link', { name: 'Post a data request' });
+    await search();
+    await submitDraft();
+    const retry = await screen.findByRole('button', { name: 'Retry draft save' });
+    expect(fixture.posts).toHaveLength(1);
+    if (boundary === 'restored') act(restored);
+    if (boundary === 'owner lost') act(() => { advanceAuthSessionOwner(); signIn(otherBuyer); });
+    if (boundary === 'expired') {
+      const now = Date.now();
+      vi.spyOn(Date, 'now').mockReturnValue(now + 601_000);
+    }
+    fireEvent.click(retry);
+    await waitFor(() => expect(retryButton()).toBeNull());
+    expect(listLink().getAttribute('href')).toBe('/dashboard/requests');
+    expect(listLink().getAttribute('referrerpolicy')).toBe('no-referrer');
+    expect(fixture.posts).toHaveLength(boundary === 'exhausted' || boundary === 'retry refused' ? 2 : 1);
+    if (fixture.posts.length === 2) expect(fixture.posts[0].body).toBe(fixture.posts[1].body);
+    expect(fixture.opted).toHaveLength(1);
+    expect(document.body.textContent).not.toContain(accepted);
+  },
+);

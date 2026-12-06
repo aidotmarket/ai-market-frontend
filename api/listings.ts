@@ -2,7 +2,7 @@
 
 import { api } from './client';
 import { withMarketplaceCooldown } from './marketplaceRateLimit';
-import type { AxiosRequestConfig } from 'axios';
+import { isAxiosError, type AxiosRequestConfig } from 'axios';
 import { privateReadOptions } from './privateReads';
 import type {LicenseSelection} from './listingLicenses';
 import type { ListingAuthorityReferences } from './listingAuthority';
@@ -93,6 +93,15 @@ export async function getListingVersions(id: string): Promise<ListingVersion[]> 
   return res.data;
 }
 
+const handoffSearchFields = ['buyer_request_handoff', 'search_assessment', 'suggested_action'] as const;
+
+function publicSearchPayload<T>(payload: T): T {
+  if (!payload || typeof payload !== 'object' || !handoffSearchFields.some(key => key in payload)) return payload;
+  const publicFields = { ...payload } as Record<string, unknown>;
+  for (const key of handoffSearchFields) delete publicFields[key];
+  return publicFields as T;
+}
+
 export async function searchListings(
   q: string,
   params: {
@@ -115,12 +124,17 @@ export async function searchListings(
     requestParams.min_privacy_score, requestParams.compliance_status,
     requestParams.fulfillment_type,
   ]);
-  const res = await withMarketplaceCooldown(searchKey, () => api.get<SearchResponse>('/search/listings', {
-    adapter:'fetch', fetchOptions:{cache:'no-store'},
-    params: { q, ...requestParams },
-    paramsSerializer: { indexes: null },
-  }));
-  return res.data;
+  try {
+    const res = await withMarketplaceCooldown(searchKey, () => api.get<SearchResponse>('/search/listings', {
+      adapter:'fetch', fetchOptions:{cache:'no-store'},
+      params: { q, ...requestParams },
+      paramsSerializer: { indexes: null },
+    }));
+    return publicSearchPayload(res.data);
+  } catch (error) {
+    if (isAxiosError(error) && error.response) error.response.data = publicSearchPayload(error.response.data);
+    throw error;
+  }
 }
 
 export async function getMarketplaceCategoryFacets(): Promise<Record<string, number>> {

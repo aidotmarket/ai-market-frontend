@@ -6,6 +6,7 @@ import { useState, useEffect, useRef, useCallback } from 'react';
 import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import { MarketplaceRateLimitError } from '@/api/marketplaceRateLimit';
 import { useSearchListings, type ResultItem } from '@/hooks/useSearchListings';
+import { useBuyerRequestHandoff } from '@/hooks/useBuyerRequestHandoff';
 import { useMarketplaceCategoryFacets } from '@/hooks/useMarketplaceCategoryFacets';
 import {
   formatMarketplaceCategoryName,
@@ -13,12 +14,15 @@ import {
 } from '@/lib/marketplaceCategories';
 import { MarketplaceListingCard } from '@/components/search/MarketplaceListingCard';
 import { SearchForm } from '@/components/search/SearchForm';
+import { BuyerRequestHandoff } from '@/components/search/BuyerRequestHandoff';
 
 type SearchMode = 'browse' | 'search';
 
 interface MarketplaceSearchExperienceProps {
   mode: SearchMode;
   headingLevel?: 1 | 2;
+  // Only the isolated browser fixture supplies this. Website issuance is held.
+  handoffProfile?: 'confidence_v1';
 }
 
 function sortItems(items: ResultItem[], sort: string, semanticMode: boolean) {
@@ -74,6 +78,7 @@ const PRICE_DEBOUNCE_MS = 500;
 export function MarketplaceSearchExperience({
   mode,
   headingLevel = 1,
+  handoffProfile,
 }: MarketplaceSearchExperienceProps) {
   const Heading = headingLevel === 1 ? 'h1' : 'h2';
   const pathname = usePathname();
@@ -114,7 +119,15 @@ export function MarketplaceSearchExperience({
     isFetchingNextPage,
     fetchNextPage,
     refetch,
+    refreshForHandoff,
+    pageSize,
+    searchObservation,
   } = useSearchListings({ q, category, minPrice, maxPrice });
+  const handoffEnabled = mode === 'search' && handoffProfile === 'confidence_v1';
+  const handoff = useBuyerRequestHandoff(
+    handoffEnabled ? handoffProfile : undefined, `${pathname}?${searchParams}`, searchObservation, pageSize,
+  );
+  const invalidateHandoff = handoff.invalidate;
   const rateLimitError = error instanceof MarketplaceRateLimitError ? error : null;
   const retryDelay = rateLimitError?.remainingMs() ?? 0;
   const [, updateRetryButton] = useState(0);
@@ -163,6 +176,7 @@ export function MarketplaceSearchExperience({
   const noMatches = emptyResults && !hasNextPage;
 
   const updateParams = useCallback((updates: Record<string, string | number | undefined>) => {
+    invalidateHandoff();
     const next = new URLSearchParams(searchParams.toString());
 
     if (priceTimerRef.current) clearTimeout(priceTimerRef.current);
@@ -184,15 +198,16 @@ export function MarketplaceSearchExperience({
 
     const nextQuery = next.toString();
     router.replace(nextQuery ? `${pathname}?${nextQuery}` : pathname);
-  }, [pathname, router, searchParams]);
+  }, [invalidateHandoff, pathname, router, searchParams]);
 
   const debouncePriceUpdate = useCallback((key: string, value: string) => {
+    invalidateHandoff();
     pendingPricesRef.current[key] = value;
     if (priceTimerRef.current) clearTimeout(priceTimerRef.current);
     priceTimerRef.current = setTimeout(() => {
       updateParams({});
     }, PRICE_DEBOUNCE_MS);
-  }, [updateParams]);
+  }, [invalidateHandoff, updateParams]);
 
   useEffect(() => {
     return () => {
@@ -237,6 +252,11 @@ export function MarketplaceSearchExperience({
                 <SearchForm
                   targetPath={mode === 'search' ? '/search' : '/listings'}
                   placeholder="Search data by topic, company, geography, or format"
+                  onSearchEdit={handoffEnabled ? invalidateHandoff : undefined}
+                  onSearchSubmit={handoffEnabled ? (path, params) => {
+                    if (Object.keys(pendingPricesRef.current).length) return;
+                    if (handoff.startSearch(path, params)) void refreshForHandoff();
+                  } : undefined}
                 />
               </div>
             </div>
@@ -251,6 +271,7 @@ export function MarketplaceSearchExperience({
                 <button
                   type="button"
                   onClick={() => {
+                    invalidateHandoff();
                     if (priceTimerRef.current) clearTimeout(priceTimerRef.current);
                     priceTimerRef.current = null;
                     pendingPricesRef.current = {};
@@ -507,6 +528,8 @@ export function MarketplaceSearchExperience({
                 </div>
               </div>
             )}
+
+            {handoff.screen.kind !== 'idle' && <BuyerRequestHandoff {...handoff} />}
 
             {items.length > 0 && (
               <div className="mt-6">

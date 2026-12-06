@@ -5,9 +5,12 @@ import { useInfiniteQuery, useQueryClient, type QueryClient } from '@tanstack/re
 import { listListings, searchListings } from '@/api/listings';
 import { MarketplaceRateLimitError, marketplaceRetry } from '@/api/marketplaceRateLimit';
 import { DATA_FULFILLMENT_TYPES } from '@/lib/marketplaceListings';
+import { isExactSearchZero } from '@/lib/buyer-request-handoff';
 import type { ListingListItem, SearchResultItem } from '@/types';
 
 const PAGE_SIZE = 12;
+let searchSequence = 0;
+export const currentMarketplaceSearchSequence = () => searchSequence;
 
 export type ResultItem = ListingListItem | SearchResultItem;
 
@@ -126,6 +129,7 @@ export function useSearchListings({
       const offset = typeof pageParam === 'number' ? pageParam : 0;
       // A response started before restoration cannot certify the restored view.
       const observationEpoch = restorationClock.getSnapshot();
+      const requestId = ++searchSequence;
 
       if (semanticMode) {
         const result = await searchListings(q, {
@@ -136,7 +140,7 @@ export function useSearchListings({
           limit: PAGE_SIZE,
           offset,
         });
-        return {result, observedAt:Date.now(), observedAtMonotonic:performance.now(), observationEpoch};
+        return {result, requestId, observedAt:Date.now(), observedAtMonotonic:performance.now(), observationEpoch};
       }
 
       const result = await listListings({
@@ -147,7 +151,7 @@ export function useSearchListings({
         max_price: maxPrice,
         fulfillment_type: DATA_FULFILLMENT_TYPES,
       });
-      return {result, observedAt:Date.now(), observedAtMonotonic:performance.now(), observationEpoch};
+      return {result, requestId, observedAt:Date.now(), observedAtMonotonic:performance.now(), observationEpoch};
     },
     getNextPageParam: (lastPage, allPages) => {
       const result=lastPage.result;
@@ -213,6 +217,15 @@ export function useSearchListings({
     matchState: searchMetadata?.match_state,
     suggestedQuery: queryHints?.suggested_query,
     hint: queryHints?.hint,
+    searchObservation: queryHints && query.data && {
+      id: query.data.pages[0].requestId,
+      exactZero: isExactSearchZero(queryHints, q),
+    },
+    refreshForHandoff: () => {
+      // The explicit search must supersede a first page already in flight.
+      void client.cancelQueries({ queryKey, exact: true });
+      return query.refetch();
+    },
     semanticMode,
     pageSize: PAGE_SIZE,
   };
