@@ -111,9 +111,9 @@ export function sampleUploadRefusal(detail:unknown) {
   return {code,copy:SAMPLE_REFUSALS[key] ?? 'The sample upload was refused. Check the saved file and try again.'};
 }
 
-function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVersion,draftId,sampleFilesAvailable,initialSampleIndices,
-  onSaveSampleSelection,onVisibleSampleSelectionChange,sampleLimits }: { connection: SellerWorkspaceConnection; initialSelection?: WorkspaceObject[]; onSaveSelection?: SaveSelection;
-  sourceVersion?:number;draftId?:string;sampleFilesAvailable:boolean;initialSampleIndices:number[];onSaveSampleSelection?:SaveSampleSelection;onVisibleSampleSelectionChange?:(indices:number[]|null)=>void;sampleLimits:SampleLimits }) {
+export function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVersion,draftId,sampleFilesAvailable,initialSampleIndices,
+  onSaveSampleSelection,onVisibleSampleSelectionChange,sampleLimits,samplesOnly=false,onUploadPending }: { connection: SellerWorkspaceConnection; initialSelection?: WorkspaceObject[]; onSaveSelection?: SaveSelection;
+  sourceVersion?:number;draftId?:string;sampleFilesAvailable:boolean;initialSampleIndices:number[];onSaveSampleSelection?:SaveSampleSelection;onVisibleSampleSelectionChange?:(indices:number[]|null)=>void;sampleLimits:SampleLimits;samplesOnly?:boolean;onUploadPending?:(pending:boolean)=>void }) {
   const flow=useListingFlow();
   const initial = useRef(initialSelection ?? []);
   const [savedSelection, setSavedSelection] = useState(JSON.stringify((initialSelection ?? []).map(objectIdentity)));
@@ -134,6 +134,7 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(false);
   const [query, setQuery] = useState('');
+  const [sampleRowsLimit, setSampleRowsLimit] = useState(50);
   const [selected, setSelected] = useState<WorkspaceObject[]>(initial.current);
   const [retry, setRetry] = useState(0);
   const mounted = useRef(true);
@@ -166,6 +167,11 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
   useEffect(() => {
     let cancelled = false;
     mounted.current = true;
+    if (samplesOnly) {
+      setObjects(initial.current);
+      setLoading(false);
+      return () => { mounted.current = false; };
+    }
     setLoading(true);
     setError(false);
     setObjects([]);
@@ -175,7 +181,7 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
       .catch(() => { if (!cancelled) setError(true); })
       .finally(() => { if (!cancelled) setLoading(false); });
     return () => { cancelled = true; mounted.current = false; };
-  }, [connection.id, connection.prefix, retry]);
+  }, [connection.id, connection.prefix, retry, samplesOnly]);
 
   const loadMore = async () => {
     if (!cursor || pending.current) return;
@@ -200,7 +206,7 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
   const selectionBytes=useMemo(()=>selected.reduce((sum,item)=>sum+item.size,0),[selected]);
   useEffect(()=>setSelectionPage(0),[selected]);
   const flowRef=useRef(flow);flowRef.current=flow;
-  useEffect(()=>{flowRef.current?.setFilesDirty(selectionSnapshot!==savedSelection);},[selectionSnapshot,savedSelection]);
+  useEffect(()=>{if(!samplesOnly)flowRef.current?.setFilesDirty(selectionSnapshot!==savedSelection);},[selectionSnapshot,savedSelection,samplesOnly]);
   const saveSelection = async (movingOn = false) => {
     if (!onSaveSelection || saving.current || resolvingRef.current || selected.length === 0 || (!movingOn && confirmation !== selectionSnapshot)) return false;
     saving.current = true; setSavingSelection(true); setSelectionError(null);
@@ -235,7 +241,8 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
     }catch(failure){if(mounted.current)setSelectionError(failure instanceof FolderRequestError?`We couldn't read your storage after checking ${failure.progress.files.toLocaleString('en')} files (${formatBytes(failure.progress.bytes)}): ${failure.message}. No partial folder has been added. Try again.`:failure instanceof FolderSelectionError?failure.message:'The entire folder could not be checked. No partial folder has been added. Try again.');}
     finally{resolvingRef.current=false;if(mounted.current)setResolving(false);}
   };
-  const filtered = objects.filter((object) => object.key.toLowerCase().includes(query.toLowerCase()));
+  const matchingObjects = objects.filter((object) => object.key.toLowerCase().includes(query.toLowerCase()));
+  const filtered = samplesOnly ? matchingObjects.slice(0, sampleRowsLimit) : matchingObjects;
   const toggleSelection = (object: WorkspaceObject) => {
     setConfirmation(null);setSelectedFolders([]);
     setSelected((current) => current.some((item) => objectIdentity(item) === objectIdentity(object))
@@ -261,9 +268,12 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
     const next=[...sampleIndicesRef.current,index].sort((a,b)=>a-b);sampleIndicesRef.current=next;
     setSampleError(null);setSampleIndices(next);setSampleRows(rows=>({...rows,[index]:{progress:0,uploaded:false,error:null}}));
   };
+  const uploads = useRef(0);
   const uploadSample=async(index:number,file:File)=>{
     const uploadEpoch=sourceVersionRef.current;if(uploadEpoch===undefined)return;
     setSampleRows(rows=>({...rows,[index]:{progress:0,uploaded:false,error:null}}));
+    uploads.current += 1;
+    onUploadPending?.(true);
     try{
       await uploadWorkspaceSample(connection.id,uploadEpoch,index,file,createIdempotencyKey('sample-upload'),(loaded,total)=>{
         if(mounted.current&&sourceVersionRef.current===uploadEpoch)setSampleRows(rows=>({...rows,[index]:{...rows[index],progress:total?Math.min(100,Math.round(loaded/total*100)):0}}));
@@ -283,6 +293,9 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
       console.error('Sample upload failed', failure);
       const message=sampleUploadRefusal(detail);
       setSampleRows(rows=>({...rows,[index]:{progress:0,uploaded:false,error:message.copy}}));
+    } finally {
+      uploads.current -= 1;
+      if (mounted.current && uploads.current === 0) onUploadPending?.(false);
     }
   };
   return (
@@ -291,17 +304,20 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
         <div className="min-w-0"><p className="break-all text-sm font-semibold text-gray-900">{connection.bucket} / {connection.scope === 'whole_bucket' ? 'Whole bucket' : connection.prefix}</p><p className="mt-1 text-xs text-gray-500">{objects.length} files loaded · Files stay in your cloud account</p></div>
         <label className="text-sm text-gray-600"><span className="sr-only">Search loaded files</span><input type="search" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search loaded files" className="w-full rounded-lg border border-gray-300 px-3 py-2 sm:w-60" /></label>
       </div>
-      <div className="border-b border-gray-200 p-5 space-y-3">
+      {!samplesOnly && <div className="border-b border-gray-200 p-5 space-y-3">
         <p className="text-sm text-gray-600">Choose individual files below, or include a whole folder and its subfolders.</p>
         <button type="button" disabled={resolving || savingSelection} onClick={()=>void selectFolder(connection.prefix??'')} className={buttonClass}>{connection.scope === 'whole_bucket' ? 'Select entire bucket' : 'Select entire connected folder'}</button>
         {folderChoices.length>0 && <details><summary className="cursor-pointer text-sm font-medium text-indigo-700">Choose a subfolder</summary><ul className="mt-3 space-y-2">{folderChoices.map(prefix=><li key={prefix}><button type="button" disabled={resolving || savingSelection} onClick={()=>void selectFolder(prefix)} className={buttonClass}>Select folder {prefix}</button></li>)}</ul></details>}
         {resolving && <p role="status" className="text-sm text-gray-600">Checking the entire folder… {scanProgress.files.toLocaleString('en')} files found · {formatBytes(scanProgress.bytes)} so far. {scanWaiting?'Pausing briefly for the storage request limit; counting will continue automatically.':'Please wait for the complete count.'}</p>}
-      </div>
+      </div>}
       {sampleEnabled && <section aria-label="Workspace sample files" className="border-b border-gray-200 bg-indigo-50/40 p-5 space-y-2"><h3 className="font-semibold text-gray-900">Workspace sample files</h3><p className="text-sm text-gray-700">Tick up to {sampleLimits.max_files} saved objects, then upload a local copy of each one. Each file can be up to {formatBytes(sampleLimits.max_file_bytes)} and all sample files together can be up to {formatBytes(sampleLimits.max_total_bytes)}.</p><p className="text-xs text-gray-600">These are the documented sample limits. Only the basename, size and sample status become public.</p>{sampleError&&<p role="alert" className="text-sm text-red-800">{sampleError}{sampleAlreadyPublished&&<> <StartAnotherListingAction/></>}</p>}</section>}
       {error && <div role="alert" className="m-5 rounded-lg bg-red-50 p-4 text-sm text-red-800">Files could not be loaded. Check that the connection is still available.<button type="button" disabled={loading} onClick={() => cursor ? void loadMore() : setRetry((value) => value + 1)} className={`${buttonClass} ml-3`}>Try again</button></div>}
-      {objects.length > 0 && <div className="overflow-x-auto"><table className="w-full text-left text-sm"><caption className="sr-only">Files in the selected storage connection</caption><thead className="bg-gray-50 text-xs text-gray-500"><tr><th scope="col" className="px-5 py-3">File</th><th scope="col" className="px-5 py-3">Format</th><th scope="col" className="px-5 py-3 text-right">Size</th>{sampleEnabled&&<th scope="col" className="px-5 py-3">Free sample</th>}</tr></thead><tbody className="divide-y divide-gray-100">{filtered.map((object) => {const sampleIndex=sampleIndexByIdentity.get(objectIdentity(object));const row=sampleIndex===undefined?undefined:sampleRows[sampleIndex];const sampleName=object.key.split('/').filter(Boolean).at(-1)??`File ${(sampleIndex??0)+1}`;return <tr key={objectIdentity(object)}><th scope="row" className="max-w-md break-all px-5 py-4 font-medium text-gray-900"><label className="flex items-start gap-3"><input type="checkbox" aria-label={`Select ${object.key}`} disabled={resolving || (selected.length >= MAX_SELECTION_FILES && !selectedIdentities.has(objectIdentity(object)))} checked={selectedIdentities.has(objectIdentity(object))} onChange={() => toggleSelection(object)} className="mt-0.5 h-4 w-4 shrink-0 accent-[#3F51B5]" /><span>{object.key}</span></label></th><td className="px-5 py-4 text-xs uppercase text-gray-600">{objectFormatLabel(object)}</td><td className="whitespace-nowrap px-5 py-4 text-right text-gray-600">{formatBytes(object.size)}</td>{sampleEnabled&&<td className="px-5 py-4">{sampleIndex===undefined?<span className="text-xs text-gray-500">Save this object first</span>:<div className="space-y-2"><label className="flex gap-2"><input type="checkbox" aria-label={`Offer ${sampleName} (file ${sampleIndex+1}) as free sample`} checked={sampleIndices.includes(sampleIndex)} onChange={()=>toggleSample(sampleIndex)}/><span>Select</span></label>{sampleIndices.includes(sampleIndex)&&<><label className="block text-xs text-indigo-700">{row?.uploaded?'Replace uploaded copy':'Upload local copy'}<input type="file" aria-label={`Upload sample ${sampleName} (file ${sampleIndex+1})`} className="block max-w-56 text-xs" onChange={event=>{const file=event.target.files?.[0];if(file)void uploadSample(sampleIndex,file);}}/></label>{row&&row.progress>0&&<progress aria-label={`Upload progress ${sampleName} (file ${sampleIndex+1})`} value={row.progress} max={100}>{row.progress}%</progress>}{row?.uploaded&&<p role="status" className="text-xs text-green-800">Uploaded and saved for review.</p>}{row?.error&&<p role="alert" className="text-xs text-red-800">{row.error}</p>}</>}</div>}</td>}</tr>;})}</tbody></table></div>}
+      {objects.length > 0 && <div className="overflow-x-auto"><table className="w-full text-left text-sm"><caption className="sr-only">Files in the selected storage connection</caption><thead className="bg-gray-50 text-xs text-gray-500"><tr><th scope="col" className="px-5 py-3">File</th><th scope="col" className="px-5 py-3">Format</th><th scope="col" className="px-5 py-3 text-right">Size</th>{sampleEnabled&&<th scope="col" className="px-5 py-3">Free sample</th>}</tr></thead><tbody className="divide-y divide-gray-100">{filtered.map((object) => {const sampleIndex=sampleIndexByIdentity.get(objectIdentity(object));const row=sampleIndex===undefined?undefined:sampleRows[sampleIndex];const sampleName=object.key.split('/').filter(Boolean).at(-1)??`File ${(sampleIndex??0)+1}`;return <tr key={objectIdentity(object)}><th scope="row" className="max-w-md break-all px-5 py-4 font-medium text-gray-900">{samplesOnly ? object.key : <label className="flex items-start gap-3"><input type="checkbox" aria-label={`Select ${object.key}`} disabled={resolving || (selected.length >= MAX_SELECTION_FILES && !selectedIdentities.has(objectIdentity(object)))} checked={selectedIdentities.has(objectIdentity(object))} onChange={() => toggleSelection(object)} className="mt-0.5 h-4 w-4 shrink-0 accent-[#3F51B5]" /><span>{object.key}</span></label>}</th><td className="px-5 py-4 text-xs uppercase text-gray-600">{objectFormatLabel(object)}</td><td className="whitespace-nowrap px-5 py-4 text-right text-gray-600">{formatBytes(object.size)}</td>{sampleEnabled&&<td className="px-5 py-4">{sampleIndex===undefined?<span className="text-xs text-gray-500">Save this object first</span>:<div className="space-y-2"><label className="flex gap-2"><input type="checkbox" aria-label={`Offer ${sampleName} (file ${sampleIndex+1}) as free sample`} checked={sampleIndices.includes(sampleIndex)} onChange={()=>toggleSample(sampleIndex)}/><span>Select</span></label>{sampleIndices.includes(sampleIndex)&&<><label className="block text-xs text-indigo-700">{row?.uploaded?'Replace uploaded copy':'Upload local copy'}<input type="file" aria-label={`Upload sample ${sampleName} (file ${sampleIndex+1})`} className="block max-w-56 text-xs" onChange={event=>{const file=event.target.files?.[0];if(file)void uploadSample(sampleIndex,file);}}/></label>{row&&row.progress>0&&<progress aria-label={`Upload progress ${sampleName} (file ${sampleIndex+1})`} value={row.progress} max={100}>{row.progress}%</progress>}{row?.uploaded&&<p role="status" className="text-xs text-green-800">Uploaded and saved for review.</p>}{row?.error&&<p role="alert" className="text-xs text-red-800">{row.error}</p>}</>}</div>}</td>}</tr>;})}</tbody></table></div>}
       {!loading && !error && filtered.length === 0 && <p className="p-8 text-center text-sm text-gray-500">{query ? 'No loaded files match your search.' : 'No files found in this connected folder.'}</p>}
       {loading && <p role="status" className="p-5 text-sm text-gray-600">Loading files…</p>}
+      {samplesOnly && matchingObjects.length > sampleRowsLimit && <div className="border-t border-gray-200 p-4 text-center">
+        <button type="button" className={buttonClass} onClick={() => setSampleRowsLimit(limit => limit + 50)}>Show more saved files</button>
+      </div>}
       {cursor && !error && <div className="border-t border-gray-200 p-4 text-center"><button type="button" disabled={loading} onClick={loadMore} className={buttonClass}>Load more files</button></div>}
       {confirmation===selectionSnapshot && selected.length>0 && <section aria-label="Confirm file selection" className="m-5 rounded-xl border border-indigo-200 bg-indigo-50 p-5 space-y-3">
         <h3 className="font-semibold text-gray-900">Is this the data you want to sell?</h3>
@@ -310,10 +326,10 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
         <p className="text-sm text-gray-600">This confirms all selected files, including those on other preview pages. We checked file names and sizes; we did not read or analyze their contents.</p>
         <div className="flex gap-3"><button type="button" disabled={savingSelection} onClick={()=>void saveSelection()} className={buttonClass}>{savingSelection?'Saving selection…':'Confirm selection'}</button><button type="button" disabled={savingSelection} onClick={()=>setConfirmation(null)} className={buttonClass}>Change selection</button></div>
       </section>}
-      <div className="border-t border-gray-200 bg-gray-50 px-5 py-4">
+      {!samplesOnly && <div className="border-t border-gray-200 bg-gray-50 px-5 py-4">
         <div className="flex flex-wrap items-center justify-between gap-3"><p role="status" className="text-sm font-medium text-gray-900">{selected.length} {selected.length === 1 ? 'file' : 'files'} selected · {formatBytes(selectionBytes)}</p>{selected.length > 0 && <button type="button" disabled={resolving} onClick={() => {setSelected([]);setSelectedFolders([]);setConfirmation(null);}} className={buttonClass}>Clear selection</button>}</div>
         {onSaveSelection ? <div className="mt-3 space-y-3">{selectionSnapshot !== savedSelection && <button type="button" disabled={resolving || savingSelection || selected.length === 0 || selectionSnapshot === savedSelection} onClick={() => setConfirmation(selectionSnapshot)} className={buttonClass}>{savingSelection ? 'Saving selection…' : 'Save selected files'}</button>}<p role="status" className="text-sm text-gray-600">{selectionSnapshot === savedSelection && selected.length > 0 ? 'File selection saved to your account.' : selected.length===0 ? savedSelection!=='[]' ? 'Your saved file selection remains in your account. Choose files to replace it.' : 'Choose at least one file before saving a selection.' : 'Your file choices have not been saved.'} Saving does not publish or analyze your data.</p>{selected.length > 0 && <ul aria-label="Selected files" className="space-y-1 text-xs text-gray-600">{selected.slice(selectionPage*50,(selectionPage+1)*50).map(item => <li key={objectIdentity(item)} className="break-all">{item.key}</li>)}</ul>}{selected.length>50 && <div className="flex items-center gap-3 text-xs text-gray-600" aria-label="Selected file preview pages"><button type="button" className={buttonClass} disabled={selectionPage===0} onClick={()=>setSelectionPage(page=>page-1)}>Previous selected files</button><span>Showing {selectionPage*50+1}–{Math.min((selectionPage+1)*50,selected.length)} of {selected.length.toLocaleString('en')}</span><button type="button" className={buttonClass} disabled={(selectionPage+1)*50>=selected.length} onClick={()=>setSelectionPage(page=>page+1)}>Next selected files</button></div>}{selectionError && <p role="alert" className="text-sm text-red-800">{selectionError}{reloadRequired&&<> <button type="button" className="underline" onClick={()=>window.location.reload()}>Reload current draft</button></>}{alreadyPublished&&<> <StartAnotherListingAction/></>}</p>}<p className="text-xs text-gray-600">Choose files, folders, or both, up to 50,000 files per selection. Folder choices include subfolders. Files added later require a new selection and confirmation. Your file choices are saved privately; the files stay in your cloud account.</p></div> : <p className="mt-2 text-xs leading-5 text-gray-600">Choosing files does not read or analyze their contents. Your selection stays when you switch Workspace sections. Changing the storage connection, reloading, or leaving the Workspace clears it. To save files to a listing, open Describe and price.</p>}
-      </div>
+      </div>}
       {flow&&onSaveSelection&&<div className="p-5"><button type="button" disabled={resolving||savingSelection||selected.length===0||(selectionSnapshot===savedSelection&&flow.samplesBlocked)} onClick={async()=>{
         if(selectionSnapshot!==savedSelection){if(!await saveSelection(true))return;}
         flow.navigate(flow.licensesEnabled?'license':'listing');

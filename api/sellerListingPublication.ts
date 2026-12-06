@@ -1,11 +1,25 @@
 import axios from 'axios';
 import {nativeRead,nativeWrite,sessionLifecycle} from './connector-seller-settings';
 import {api} from './client';
+import type { SavedListingDraft } from './sellerListingDraft';
 import type {ApprovalReceipt} from './sellerListingReview';
 export interface PublicationReceipt {
   id:string;approval_id:string;listing_id:string;listing_version_id:string;title:string;slug:string;
+  purpose?: 'sample_amendment';
   status:string;is_listed:boolean;published_at:string;review_hash:string;render_hash:string;
 }
+export function stageDescriptionSuccessor(publication: PublicationReceipt, description: string, request_id: string) {
+  return nativeWrite<SavedListingDraft>(`/seller-workspace/listing-publications/${encodeURIComponent(publication.listing_id)}/description`, {
+    expected_base_version_id: publication.listing_version_id, description, request_id,
+  });
+}
+
+export function stageSampleAmendment(publication: PublicationReceipt, request_id: string) {
+  return nativeWrite<SavedListingDraft>(`/seller-workspace/listing-publications/${encodeURIComponent(publication.listing_id)}/sample-amendment`, {
+    expected_base_version_id: publication.listing_version_id, request_id,
+  });
+}
+
 export interface PublicationState {publication_available:boolean;publication:PublicationReceipt|null}
 function validateReceipt(value:PublicationReceipt,approval:ApprovalReceipt):PublicationReceipt {
   if (!value || value.approval_id!==approval.id || value.review_hash!==approval.review_hash ||
@@ -28,7 +42,7 @@ export async function publishListing(approval:ApprovalReceipt,request_id:string,
     request_id,approval_id:approval.id,...(preparation_id?{preparation_id}:{}),review_hash:approval.review_hash,render_hash:approval.render_hash,
     ...(approval.license_selection ? {license_selection:approval.license_selection} : {}),
   };
-  const receipt=preparation_id ? await nativeWrite<PublicationReceipt>('/seller-workspace/listing-publication',body,signal) : (await api.post('/seller-workspace/listing-publication',body,{signal})).data;
+  const receipt=preparation_id || approval.base_listing_version_id || approval.sample_amendment ? await nativeWrite<PublicationReceipt>('/seller-workspace/listing-publication',body,signal) : (await api.post('/seller-workspace/listing-publication',body,{signal})).data;
   signal.throwIfAborted();return validateReceipt(receipt,approval);
 }
 

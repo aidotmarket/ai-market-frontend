@@ -5,12 +5,15 @@ import {useEffect,useState} from 'react';
 import {readPublicationPage,type PublicationPage} from '@/api/sellerListingPublication';
 import SellerAtAGlance from '@/components/listings/SellerAtAGlance';
 import SellerListingVisibility from './SellerListingVisibility';
+import type { SellerWorkspaceConnection } from '@/api/sellerWorkspace';
+import SellerSampleAmendment from './SellerSampleAmendment';
 import SellerPreviewConsent from './SellerPreviewConsent';
 import {formatPublishedDate} from '@/lib/format';
 import {listingPolishEnabled, reviewAvailable} from '@/api/listingPolish';
 import {listingPolish as polishCopy} from '@/lib/i18n/listing-polish';
 import {useListingFlow} from './GuidedListingFlow';
-export default function SellerPublications({active,enabled,refresh=0,onRefreshOwnerListings}:{active:boolean;enabled:boolean;refresh?:number;onRefreshOwnerListings?:()=>void}) {
+export default function SellerPublications({active,enabled,refresh=0,onRefreshOwnerListings,sampleConnections,descriptionEdits}:{active:boolean;enabled:boolean;refresh?:number;onRefreshOwnerListings?:()=>void;
+  sampleConnections?:SellerWorkspaceConnection[];descriptionEdits?:boolean}) {
   const [page,setPage]=useState(0);
   const [openDocuments,setOpenDocuments]=useState<Record<string,boolean>>({});
   const [openSummaries,setOpenSummaries]=useState<Record<string,boolean>>({});
@@ -45,11 +48,14 @@ export default function SellerPublications({active,enabled,refresh=0,onRefreshOw
         <div className="flex flex-wrap items-center justify-between gap-3"><h3 className="font-semibold text-gray-900">{item.title}</h3><span className="rounded-full bg-gray-100 px-3 py-1 text-xs text-gray-700">{item.status==='published' && item.is_listed?'Published':'Not listed'}</span></div>
         <p className="mt-2 text-xs text-gray-500">Published {formatPublishedDate(item.published_at)}</p>
         <a href={`/listings/${encodeURIComponent(item.slug)}`} className="mt-4 inline-block text-sm font-medium text-indigo-700 underline">View listing</a>
+        {descriptionEdits && flow && <button type="button" className="ml-4 text-sm font-medium text-indigo-700 underline disabled:opacity-50"
+          disabled={flow.polishBusy} onClick={() => flow.openPublicationPolish(item,true)}>Edit published description</button>}
         {polishAvailable && flow && <button type="button" className="ml-4 text-sm font-medium text-indigo-700 underline disabled:opacity-50"
           disabled={flow.polishBusy} onClick={() => flow.openPublicationPolish(item)}>{polishCopy.title}</button>}
         {item.listing_id && <details className="mt-4" onToggle={event=>{const open=event.currentTarget.open;setOpenSummaries(current=>({...current,[item.id]:open}));}}><summary className="cursor-pointer text-sm font-medium text-indigo-700">Review At a glance</summary>{openSummaries[item.id] && <SellerAtAGlance listingId={item.listing_id} slug={item.slug} active={active} revision={retry} />}</details>}
         <details className="mt-4" onToggle={event=>{const open=event.currentTarget.open;setOpenDocuments(current=>({...current,[item.id]:current[item.id] || open}));}}><summary className="cursor-pointer text-sm font-medium text-indigo-700">Manage documents</summary>{openDocuments[item.id] && <ListingDocumentsEditor listingId={item.listing_id}/>}</details>
         <SellerPreviewConsent listingId={item.listing_id} />
+        {sampleConnections && <SellerSampleAmendment publication={item} connections={sampleConnections} active={active} />}
         <SellerListingVisibility publication={item} active={active} onChange={updated=>{setResult(current=>current?{...current,items:current.items.map(value=>value.id===updated.id?updated:value)}:current);onRefreshOwnerListings?.();}} />
       </li>)}</ul>
       <div className="flex gap-4"><button type="button" disabled={page===0} onClick={()=>setPage(value=>value-1)} className="text-sm text-indigo-700 disabled:opacity-50">Previous page</button><button type="button" disabled={!result.has_more || page>=500} onClick={()=>setPage(value=>value+1)} className="text-sm text-indigo-700 disabled:opacity-50">Next page</button></div>

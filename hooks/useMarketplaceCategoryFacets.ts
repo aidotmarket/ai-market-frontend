@@ -1,16 +1,21 @@
 'use client';
 
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { getMarketplaceCategoryFacets } from '@/api/listings';
+import { getMarketplaceFacets } from '@/api/listings';
 import { marketplaceRetry } from '@/api/marketplaceRateLimit';
 
-const queryKey = ['marketplace-category-facets'];
+import { authSessionIdentity, useAuthStore } from '@/store/auth';
+import type { ListingLanguage } from '@/lib/i18n/listing-language';
 
-export function useMarketplaceCategoryFacets() {
+export function useMarketplaceCategoryFacets(listingLanguage?: ListingLanguage) {
   const client = useQueryClient();
-  return useQuery({
+  const audience = useAuthStore(authSessionIdentity);
+  const queryKey = ['marketplace-category-facets', listingLanguage, audience];
+  const query = useQuery({
     queryKey,
-    queryFn: getMarketplaceCategoryFacets,
+    queryFn: () => getMarketplaceFacets(listingLanguage),
     retry: marketplaceRetry(client, queryKey),
   });
+  const facets = query.isPlaceholderData ? undefined : query.data;
+  return { ...query, data: facets?.categories, price: facets?.price };
 }

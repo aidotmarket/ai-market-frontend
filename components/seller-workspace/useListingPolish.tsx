@@ -14,6 +14,7 @@ export type ListingPolishOptions = {
   draft: SavedListingDraft | null;
   published?: { listing_id: string; expected_base_version_id: string };
   publishedTitle?: string;
+  allowPolish?: boolean;
   onPublishedDraft?: (draftId: string) => void;
   reload: ReloadDraft;
   lock: RefObject<boolean>;
@@ -44,7 +45,7 @@ export function useListingPolish(options: ListingPolishOptions | undefined, acti
   useLayoutEffect(() => {
     if (settledAccept) finishPolishAccept(settledAccept);
   }, [settledAccept]);
-  const enabled = !!options;
+  const enabled = !!options && options.allowPolish !== false;
   const draftId = options?.draft?.draft_id;
   const target: ReviewTarget | undefined = options?.published ?? (draftId ? { draft_id: draftId } : undefined);
   const targetKey = target && ("draft_id" in target ? target.draft_id :

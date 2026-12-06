@@ -1,6 +1,7 @@
 import { api } from './client';
 import {nativeWrite} from './connector-seller-settings';
 
+import type { ListingLanguage } from '@/lib/i18n/listing-language';
 import type {LicenseSelection} from './listingLicenses';
 
 export const EMPTY_LISTING_DRAFT:ListingDraftContent={brief:'',title:'',description:'',category:'',tags:'',price:'',license:''};
@@ -9,6 +10,7 @@ export interface ListingDraftContent {
   brief: string;
   title: string;
   description: string;
+  listing_language?: ListingLanguage;
   description_source_version?: number | null;
   category: string;
   tags: string;
@@ -20,6 +22,8 @@ export interface ListingDraftContent {
 }
 export interface SavedListingDraft {
   draft_id?: string | null;
+  purpose?: 'sample_amendment' | null;
+  listing_id?: string | null;
   /** Owner-only authority reference; null for ordinary drafts. Optional during backend rollout. */
   authority_version_id?: string | null;
   base_listing_version_id?: string | null;

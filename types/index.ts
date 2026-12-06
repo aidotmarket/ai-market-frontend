@@ -526,6 +526,8 @@ export interface FacetInfo {
 }
 
 export interface SearchResponse {
+  has_more?: boolean;
+  next_cursor?: string | null;
   results: SearchResultItem[];
   total: number;
   query: string;
