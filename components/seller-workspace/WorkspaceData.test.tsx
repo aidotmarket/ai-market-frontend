@@ -191,7 +191,7 @@ describe('Seller data browser', () => {
     const file=new File([new Uint8Array(1024)],'one.csv');
     fireEvent.change(screen.getByLabelText(/Upload sample one.csv/),{target:{files:[file]}});
     expect(await screen.findByText('Uploaded and saved for review.')).toBeTruthy();
-    expect(api.uploadWorkspaceSample).toHaveBeenCalledWith(connection.id,3,0,file,'synthetic-cancel-key',expect.any(Function));
+    expect(api.uploadWorkspaceSample).toHaveBeenCalledWith(connection.id,3,0,file,'synthetic-cancel-key',expect.any(Function),undefined);
     expect(saveSamples).toHaveBeenCalledWith([0]);
     expect(screen.getByRole('progressbar').getAttribute('value')).toBe('100');
   });
@@ -213,13 +213,16 @@ describe('Seller data browser', () => {
     expect(Object.keys(SAMPLE_REFUSALS)).toEqual(['Sample source not found','invalid sample basename','out of range','sample size mismatch','SAMPLE_MAX_FILE_BYTES','sample is immutable','upload already in progress','sample upload already in progress','SAMPLE_MAX_FILES','SAMPLE_MAX_TOTAL_BYTES','SAMPLE_SELLER_QUOTA_BYTES','sample upload generation expired','SAMPLE_UPLOAD_TIMEOUT_S','sample_store_unavailable','sample_upload_refused','sample_index_out_of_range','sample_size_out_of_range','SAMPLE_UPLOAD_RATE']);
   });
 
-  it('shows an over-limit refusal by name',async()=>{
+  it.each([
+    [400,'SAMPLE_MAX_FILE_BYTES: 67108864','per-file sample limit'],
+    [404,'Connection not found','The saved file selection could not be found. Save the current selection and try again.'],
+  ])('shows a sample upload refusal with status %s on the file row',async(status,detail,copy)=>{
     api.listWorkspaceObjects.mockResolvedValue({objects:[object],next_cursor:null});
-    api.uploadWorkspaceSample.mockRejectedValue({isAxiosError:true,response:{status:400,data:{detail:'SAMPLE_MAX_FILE_BYTES: 67108864'}}});
-    render(<WorkspaceData enabled connections={[connection]} savedSource={savedSource} sampleFilesAvailable onSaveSampleSelection={vi.fn()}/>);
+    api.uploadWorkspaceSample.mockRejectedValue({isAxiosError:true,response:{status,data:{detail}}});
+    render(<WorkspaceData enabled connections={[connection]} savedSource={savedSource} draftId="draft-1" sampleFilesAvailable onSaveSampleSelection={vi.fn()}/>);
     fireEvent.click(await screen.findByRole('checkbox',{name:/Offer one.csv.*free sample/}));
     fireEvent.change(screen.getByLabelText(/Upload sample one.csv/),{target:{files:[new File([new Uint8Array(1024)],'one.csv')]}});
-    const alert=await screen.findByRole('alert');expect(alert.textContent).toContain('per-file sample limit');expect(alert.textContent).not.toContain('SAMPLE_MAX_FILE_BYTES');
+    const alert=await screen.findByRole('alert');expect(alert.textContent).toContain(copy);expect(alert.textContent).not.toContain(detail);
   });
 
   it('keeps dark markup byte-identical and shows an explicit alert for a deployed-signal 404',async()=>{

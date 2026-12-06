@@ -1,4 +1,6 @@
 import axios from 'axios';
+import { sessionCsrf } from '@/lib/session-csrf';
+import { useAuthStore } from '@/store/auth';
 import { api } from './client';
 import type { ListingAuthorityReferences } from './listingAuthority';
 
@@ -382,11 +384,14 @@ export const DEFAULT_SAMPLE_LIMITS:SampleLimits={max_files:SAMPLE_MAX_FILES,max_
 export interface SampleUploadReceipt { index:number; size:number; sha256:string; binding:'etag_md5'|'size_only' }
 
 export async function uploadWorkspaceSample(connectionId:string,sourceVersion:number,index:number,file:File,
-  idempotencyKey:string,onProgress:(loaded:number,total:number)=>void):Promise<SampleUploadReceipt> {
+  idempotencyKey:string,onProgress:(loaded:number,total:number)=>void,draftId?:string):Promise<SampleUploadReceipt> {
+  const token = draftId ? useAuthStore.getState().token : null;
   return (await api.post<SampleUploadReceipt>(
     `${BASE_PATH}/listing-source/${encodeURIComponent(connectionId)}/${sourceVersion}/samples/${index}`,
     file,
-    {params:{size:file.size},headers:{...mutationHeaders(idempotencyKey),'Content-Type':'application/octet-stream'},
+    {params:{size:file.size,...(draftId ? {draft_id:draftId} : {})},
+      headers:{...mutationHeaders(idempotencyKey),'Content-Type':'application/octet-stream',
+        ...(token ? {'X-CSRF-Token':sessionCsrf(token)} : {})},
       onUploadProgress:event=>onProgress(event.loaded,event.total ?? file.size)},
   )).data;
 }

@@ -271,14 +271,16 @@ it('reloads on a 409 without discarding the unsaved licence choice',async()=>{
  expect(api.saveListingDraft.mock.calls[1][1]).toBe(5);
 });
 it('round-trips the uploaded sample selection inside draft content',async()=>{
-  const draft={version:4,content:{brief:'brief',title:'Offer',description:'Description',category:'Retail',tags:'retail',price:'25',license:'Research',sample_decision:'none',sample_object_indices:[]},updated_at:'2026-09-18T12:00:00Z'};
+  const draft={draft_id:'draft-1',version:4,content:{brief:'brief',title:'Offer',description:'Description',category:'Retail',tags:'retail',price:'25',license:'Research',sample_decision:'none',sample_object_indices:[]},updated_at:'2026-09-18T12:00:00Z'};
   api.readListingSource.mockResolvedValue({version:2,content,connection_current:true});api.readListingDraft.mockResolvedValue(draft);
   api.uploadWorkspaceSample.mockResolvedValue({index:0,size:42,sha256:'a'.repeat(64),binding:'size_only'});
-  api.saveListingDraft.mockImplementation(async(saved)=>({version:5,content:saved,updated_at:draft.updated_at}));
+  api.saveListingDraft.mockImplementation(async(saved)=>({...draft,version:5,content:saved}));
   renderData([connection],true);
   fireEvent.click(await screen.findByRole('checkbox',{name:/Offer example.csv.*free sample/}));
-  fireEvent.change(screen.getByLabelText(/Upload sample example.csv/),{target:{files:[new File([new Uint8Array(42)],'example.csv')]}});
+  const file=new File([new Uint8Array(42)],'example.csv');
+  fireEvent.change(screen.getByLabelText(/Upload sample example.csv/),{target:{files:[file]}});
   await screen.findByText('Uploaded and saved for review.');
+  expect(api.uploadWorkspaceSample).toHaveBeenCalledWith(connection.id,2,0,file,'sample-key',expect.any(Function),draft.draft_id);
   expect(api.saveListingDraft).toHaveBeenCalledWith({...draft.content,sample_decision:'member_files',sample_object_indices:[0]},4,expect.any(String));
 });
 it('rolls a tick back with the named alert when the draft PUT fails',async()=>{
