@@ -270,16 +270,35 @@ it('reloads on a 409 without discarding the unsaved licence choice',async()=>{
  await waitFor(()=>expect(api.saveListingDraft).toHaveBeenCalledTimes(2));
  expect(api.saveListingDraft.mock.calls[1][1]).toBe(5);
 });
-it('round-trips the uploaded sample selection inside draft content',async()=>{
-  const draft={version:4,content:{brief:'brief',title:'Offer',description:'Description',category:'Retail',tags:'retail',price:'25',license:'Research',sample_decision:'none',sample_object_indices:[]},updated_at:'2026-09-18T12:00:00Z'};
+it.each([{}, {base_listing_version_id:'published-version'}])('uses the editor draft lineage to bind the sample POST and PUT (%j)',async lineage=>{
+  const draft={draft_id:'draft-1',version:4,content:{brief:'brief',title:'Offer',description:'Description',category:'Retail',tags:'retail',price:'25',license:'Research',sample_decision:'none',sample_object_indices:[]},updated_at:'2026-09-18T12:00:00Z',...lineage};
+  const other={...draft,draft_id:'draft-2',content:{...draft.content,title:'Other listing'}};
+  const rows=new Map([[draft.draft_id,draft],[other.draft_id,other]]);
+  const pinned=Object.keys(lineage).length>0;
+  let current=draft.draft_id;
   api.readListingSource.mockResolvedValue({version:2,content,connection_current:true});api.readListingDraft.mockResolvedValue(draft);
-  api.uploadWorkspaceSample.mockResolvedValue({index:0,size:42,sha256:'a'.repeat(64),binding:'size_only'});
-  api.saveListingDraft.mockImplementation(async(saved)=>({version:5,content:saved,updated_at:draft.updated_at}));
+  api.uploadWorkspaceSample.mockImplementation(async()=>{
+    if(pinned)current=other.draft_id; // The pointer moves in another tab before the PUT, at the same version.
+    return {index:0,size:42,sha256:'a'.repeat(64),binding:'size_only'};
+  });
+  api.saveListingDraft.mockImplementation(async(saved,version,_requestId,targetId)=>{
+    const id=targetId??current;
+    const row=rows.get(id)!;
+    expect(version).toBe(row.version);
+    const result={...row,version:version+1,content:saved};
+    rows.set(id,result);
+    return result;
+  });
   renderData([connection],true);
   fireEvent.click(await screen.findByRole('checkbox',{name:/Offer example.csv.*free sample/}));
-  fireEvent.change(screen.getByLabelText(/Upload sample example.csv/),{target:{files:[new File([new Uint8Array(42)],'example.csv')]}});
+  const file=new File([new Uint8Array(42)],'example.csv');
+  fireEvent.change(screen.getByLabelText(/Upload sample example.csv/),{target:{files:[file]}});
   await screen.findByText('Uploaded and saved for review.');
-  expect(api.saveListingDraft).toHaveBeenCalledWith({...draft.content,sample_decision:'member_files',sample_object_indices:[0]},4,expect.any(String));
+  const savedContent={...draft.content,sample_decision:'member_files',sample_object_indices:[0]};
+  expect(api.uploadWorkspaceSample).toHaveBeenCalledExactlyOnceWith(connection.id,2,0,file,'sample-key',expect.any(Function),pinned?draft.draft_id:undefined);
+  expect(api.saveListingDraft).toHaveBeenCalledExactlyOnceWith(savedContent,4,expect.any(String),...(pinned?[draft.draft_id]:[]));
+  expect(rows.get(draft.draft_id)).toMatchObject({version:5,content:savedContent});
+  expect(rows.get(other.draft_id)).toEqual(other);
 });
 it('rolls a tick back with the named alert when the draft PUT fails',async()=>{
   const draft={version:4,content:{brief:'brief',title:'Offer',description:'Description',category:'Retail',tags:'retail',price:'25',license:'Research'},updated_at:'2026-09-18T12:00:00Z'};

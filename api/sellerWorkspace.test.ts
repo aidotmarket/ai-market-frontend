@@ -1,5 +1,7 @@
-import { AxiosError, type InternalAxiosRequestConfig } from 'axios';
+import axios, { AxiosError, type InternalAxiosRequestConfig } from 'axios';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { sessionCsrf } from '@/lib/session-csrf';
+import { useAuthStore } from '@/store/auth';
 
 const client = vi.hoisted(() => ({
   get: vi.fn(),
@@ -23,6 +25,7 @@ import {
   isAWSDiscoveryAvailable,
   listWorkspaceObjects,
   cancelWorkspaceProfileJob,
+  uploadWorkspaceSample,
   DEFAULT_SAMPLE_LIMITS,
   type WorkspaceProfileJob,
 } from './sellerWorkspace';
@@ -110,6 +113,28 @@ describe('Seller Workspace capability truth', () => {
 });
 
 describe('Seller Workspace frozen routes', () => {
+  it.each(['d64ef7e7-62cf-4325-ac4e-b7ce003912c8', undefined])('builds the sample upload URL with draft ID %s', async (draftId) => {
+    const file = new File(['abc'], 'sample.csv');
+    const token = 'seller-session';
+    const auth = vi.spyOn(useAuthStore, 'getState').mockReturnValue({ ...useAuthStore.getState(), token });
+    client.post.mockResolvedValueOnce({ data: {} });
+
+    try {
+      await uploadWorkspaceSample('connection-1', 2, 0, file, 'sample-key', vi.fn(), draftId);
+      const [url, body, config] = client.post.mock.lastCall!;
+      const uri = axios.getUri({ url, params: config.params });
+      expect(uri).toBe(`/seller-workspace/listing-source/connection-1/2/samples/0?size=3${draftId ? `&draft_id=${draftId}` : ''}`);
+      expect(body).toBe(file);
+      expect(config.headers).toEqual({
+        'Idempotency-Key': 'sample-key',
+        'Content-Type': 'application/octet-stream',
+        ...(draftId ? { 'X-CSRF-Token': sessionCsrf(token) } : {}),
+      });
+    } finally {
+      auth.mockRestore();
+    }
+  });
+
   it('passes object scope and opaque cursor as query parameters', async () => {
     client.get.mockResolvedValue({ data: { objects: [], next_cursor: null } });
     await listWorkspaceObjects('connection-1', 'datasets/a&b/', 'opaque+/=');

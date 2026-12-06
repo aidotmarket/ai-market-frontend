@@ -15,8 +15,12 @@ export class DraftChangedError extends Error { constructor(){super('Your saved d
 type DraftStore={importDraft:(request:AuthorityImportRequest)=>Promise<AuthorityImportReceipt>;draft:SavedListingDraft|null;available:boolean;loaded:boolean;error:boolean;sampleCapability:boolean;sampleIndices:number[];
   selectionSavePending:boolean;selectionSaveFailed:boolean;requestLoad:()=>void;reload:ReloadListingDraft;retry:()=>void;startNewDraft:(requestId:string)=>Promise<SavedListingDraft>;
   beginSelectionSave:()=>void;finishSelectionSave:(succeeded:boolean)=>void;setVisibleSampleIndices:(indices:number[]|null)=>void;
-  saveListingFields:(fields:ListingDraftContent,baselineVersion?:number,descriptionOnly?:boolean)=>Promise<number>;saveLicenseSelection:(selection:LicenseSelection)=>Promise<void>;saveSamples:(indices:number[])=>Promise<void>};
+  saveListingFields:(fields:ListingDraftContent,baselineVersion?:number,descriptionOnly?:boolean)=>Promise<number>;saveLicenseSelection:(selection:LicenseSelection)=>Promise<void>;saveSamples:(indices:number[],targetId?:string)=>Promise<void>};
 const DraftContext=createContext<DraftStore|null>(null);
+// Imports and publication successors already use explicit targets and native session proof.
+export function nativeListingDraftTarget(draft:SavedListingDraft|null):string|undefined {
+  return draft?.authority_version_id||draft?.base_listing_version_id?draft.draft_id??undefined:undefined;
+}
 export type ReloadListingDraft = (
   signal?: AbortSignal, onLoaded?: () => void, verify?: (draft: SavedListingDraft | null) => void
 ) => Promise<SavedListingDraft | null>;
@@ -26,7 +30,7 @@ const createOwner=(session:number)=>({
   session,recoveryRevision:0,
   draft:null as SavedListingDraft|null,draftGeneration:0,version:0,saveRevision:0,saveAttempt:0,reconciliationRevision:0,loaded:false,queue:Promise.resolve() as Promise<unknown>,
   readSequence:0,latestAppliedRead:0,
-  pending:null as {serialized:string;version:number;id:string}|null,
+  pending:null as {serialized:string;version:number;id:string;targetId?:string}|null,
   selectionSaveCount:0,selectionSaveFailed:false,listeners:new Set<(snapshot:OwnerSnapshot)=>void>(),
 });
 let currentOwner=createOwner(authSessionOwner());
@@ -35,7 +39,7 @@ const snapshot=(owner:Owner):OwnerSnapshot=>({recoveryRevision:owner.recoveryRev
 const publish=(owner:Owner)=>{if(!isAuthSessionOwner(owner.session))return;const value=snapshot(owner);owner.listeners.forEach(listener=>listener(value));};
 const beginOwnerSelectionSave=(owner:Owner)=>{if(!isAuthSessionOwner(owner.session))return;if(owner.selectionSaveCount===0)owner.selectionSaveFailed=false;owner.selectionSaveCount+=1;publish(owner);};
 const finishOwnerSelectionSave=(owner:Owner,succeeded:boolean)=>{if(!isAuthSessionOwner(owner.session))return;owner.selectionSaveCount=Math.max(0,owner.selectionSaveCount-1);if(!succeeded)owner.selectionSaveFailed=true;else if(owner.selectionSaveCount===0)owner.selectionSaveFailed=false;publish(owner);};
-type DraftBinding={draftGeneration:number;baselineVersion?:number};
+type DraftBinding={draftGeneration:number;baselineVersion?:number;targetId?:string};
 const matchesDraft=(owner:Owner,draftId:string|null)=>(owner.draft?.draft_id??null)===draftId;
 type BeginDraftRead=()=> (draft:SavedListingDraft|null)=>void;
 const persist=(owner:Owner,binding:DraftBinding,beginDraftRead:BeginDraftRead,build:(base:ListingDraftContent)=>ListingDraftContent)=>{
@@ -44,19 +48,18 @@ const persist=(owner:Owner,binding:DraftBinding,beginDraftRead:BeginDraftRead,bu
     if(!owner.loaded)throw new DraftNotLoadedError();
     // Bind before enqueueing: a real draft transition retires old callbacks,
     // while this store's first save assigning an ID keeps the same generation.
-    if(owner.draftGeneration!==binding.draftGeneration)throw new DraftChangedError();
+    if(owner.draftGeneration!==binding.draftGeneration||
+      (binding.targetId&&!matchesDraft(owner,binding.targetId)))throw new DraftChangedError();
     const content=build(owner.draft?.content??EMPTY_DRAFT);
     const serialized=JSON.stringify(content);
     // Same-draft saves merge over the preceding commit. Explicit editor
     // baselines still reach the backend unchanged for conflict handling.
     const version=binding.baselineVersion??owner.version;
-    if(!owner.pending||owner.pending.serialized!==serialized||owner.pending.version!==version)
-      owner.pending={serialized,version,id:crypto.randomUUID()};
+    const targetId=binding.targetId??nativeListingDraftTarget(owner.draft);
+    if(!owner.pending||owner.pending.serialized!==serialized||owner.pending.version!==version||owner.pending.targetId!==targetId)
+      owner.pending={serialized,version,id:crypto.randomUUID(),targetId};
     // Count every attempt, including identical retries that reuse pending.
     owner.saveAttempt+=1;
-    // Imports and publication successors require an explicit target and native session proof.
-    const draft=owner.draft;
-    const targetId=draft?.authority_version_id||draft?.base_listing_version_id?draft.draft_id:null;
     const checkCrashDraft=checkSellerWorkspaceCrashDraft();
     let result:SavedListingDraft;
     try{result=await saveListingDraft(content,owner.pending.version,owner.pending.id,...(targetId?[targetId]:[]));}
@@ -226,7 +229,7 @@ function OwnedSellerListingDraftProvider({owner,enabled,sampleCapability,childre
       tags:fields.tags,price:fields.price,license:fields.license,description_source_version:fields.description_source_version??null,
     }));return result.version;},
     saveLicenseSelection:async(selection)=>{if(!loaded)throw new DraftNotLoadedError();await persist(owner,{draftGeneration},beginDraftRead,base=>({...base,license_selection:selection}));},
-    saveSamples:async(indices)=>{if(!loaded)throw new DraftNotLoadedError();beginSelectionSave();try{await persist(owner,{draftGeneration},beginDraftRead,base=>sampleCapability
+    saveSamples:async(indices,targetId)=>{if(!loaded)throw new DraftNotLoadedError();beginSelectionSave();try{await persist(owner,{draftGeneration,targetId},beginDraftRead,base=>sampleCapability
       ?{...base,sample_decision:indices.length?'member_files':'none',sample_object_indices:[...indices]}
       :base);finishSelectionSave(true);}
       catch(failure){finishSelectionSave(false);throw failure;}},
