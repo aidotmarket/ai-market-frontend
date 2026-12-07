@@ -1,3 +1,6 @@
+'use client';
+
+import {useState} from 'react';
 import { formatBytes } from '@/lib/formatBytes';
 import type { ListingDetail } from '@/types';
 
@@ -56,4 +59,33 @@ export default function SampleFiles({ files }: {
       </ul>
     </section>
   );
+}
+
+export function EstateSampleLink({listingId, name}: {listingId: string; name: 'sample.txt' | 'sample.csv'}) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(false);
+  async function download() {
+    if (busy) return;
+    setBusy(true);
+    setError(false);
+    try {
+      const base = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000';
+      const response = await fetch(`${base}/api/v1/public/listings/${encodeURIComponent(listingId)}/sample/0`, {cache: 'no-store'});
+      const mediaType = name === 'sample.csv' ? 'text/csv' : 'text/plain';
+      if (!response.ok || response.headers.get('content-type')?.split(';')[0] !== mediaType) throw new Error();
+      const url = URL.createObjectURL(await response.blob());
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = name;
+      anchor.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch {setError(true);}
+    finally {setBusy(false);}
+  }
+  return <section aria-label="Free sample">
+    {error && <p role="alert">We could not download the sample. The listing may have changed. Try again or refresh the listing.</p>}
+    <button className="underline" type="button" disabled={busy} onClick={() => void download()}>
+      {busy ? 'Downloading sample…' : error ? 'Try downloading again' : `Download ${name}`}
+    </button>
+  </section>;
 }

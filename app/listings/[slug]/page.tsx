@@ -1,3 +1,6 @@
+import {readEstatePresentation, type EstatePublicPresentation} from '@/api/listingAuthority';
+import {EstateCardView} from '@/components/seller-workspace/EstateAuthorityReview';
+import {EstateSampleLink} from './SampleFiles';
 import {LISTING_DATA_HEADER, LISTING_UUID, ListingUnavailable} from '@/lib/listing-http-status';
 import CurrentDisplayFreshness from '@/components/listings/CurrentDisplayFreshness';
 import { formatMarketplaceCategoryName } from '@/lib/marketplaceCategories';
@@ -68,6 +71,13 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
     return { title: 'Not Found' };
   }
 
+  const estate = readEstatePresentation(listing);
+  if (estate) return {
+    title: estate.public_fields.title,
+    description: estate.public_fields.description.slice(0, 200),
+    alternates: {canonical: `https://ai.market/listings/${estate.slug}`},
+  };
+
   const sample = generatedSampleState(listing) !== 'ordinary' ? samplePresentation(listing) : null;
   const title = sample?.title ?? listing.title;
   const description = sample ? sample.description
@@ -129,6 +139,8 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
     notFound();
   }
 
+  const estate = readEstatePresentation(listing);
+  if (estate) return <EstatePublicListing projection={estate} />;
   if (generatedSampleState(listing) !== 'ordinary') {
     return <GeneratedSamplePage listing={listing} emitJsonLd={DATASET_JSONLD_ENABLED} />;
   }
@@ -421,4 +433,25 @@ function shouldEmitDatasetJsonLd(listing: ListingDetail): listing is ListingDeta
     !listing.noindex &&
     listing.jsonld?.['@type'] === 'Dataset'
   );
+}
+
+function EstatePublicListing({projection}: {projection: EstatePublicPresentation}) {
+  const {id, slug, public_fields: fields} = projection;
+  const sample = fields.sample_decision === 'standalone' && (fields.sample_name === 'sample.txt' || fields.sample_name === 'sample.csv')
+    ? fields.sample_name : null;
+  const price = Number(fields.price);
+  return <main className="mx-auto max-w-5xl space-y-6 p-6">
+    <Link href="/listings" className="underline">Listings</Link>
+    <h1 className="text-3xl font-semibold">{fields.title}</h1>
+    <BackendListingHtml description={fields.description}/>
+    <EstateCardView fields={fields} />
+    {sample && <EstateSampleLink listingId={id} name={sample}/>}
+    <section aria-label="Purchase this listing" className="space-y-3 rounded border p-4">
+      <p>{formatPrice(price)}</p>
+      {fields.buyer_approval_required === true && <p>The seller reviews purchase requests.</p>}
+      <BuyButton listingId={id} slug={slug} price={price} pricingType="one_time"
+        license={typeof fields.license === 'string' ? fields.license : null} dataFormat="zip"
+        fulfillmentType="data" downloadDescription="estate.zip" />
+    </section>
+  </main>;
 }
