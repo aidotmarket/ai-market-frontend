@@ -4,19 +4,16 @@ import GeneratedSampleCard from '@/components/listings/GeneratedSampleCard';
 import { generatedSampleState } from '@/lib/generatedSample';
 import Link from 'next/link';
 import { formatPrice, privacyScoreColor } from '@/lib/format';
-import { readEstatePresentation } from '@/api/listingAuthority';
 import type { ListingListItem, SearchResultItem } from '@/types';
+import { readMarketplaceListingPresentation } from './marketplaceListingPresentation';
 
 type CardListing = ListingListItem | SearchResultItem;
 
 export function MarketplaceListingCard({ listing }: { listing: CardListing }) {
   if (generatedSampleState(listing) !== 'ordinary') return <GeneratedSampleCard listing={listing} />;
-  let estateFields;
-  try {
-    estateFields = readEstatePresentation(listing)?.public_fields;
-  } catch {
-    return null;
-  }
+  const presentation = readMarketplaceListingPresentation(listing);
+  if (!presentation) return null;
+  const { estateFields, price } = presentation;
   let display;
   try {
     display = readPublicLicenseDisplay('license_display' in listing ? listing.license_display : null);
@@ -41,7 +38,7 @@ export function MarketplaceListingCard({ listing }: { listing: CardListing }) {
           {(estateFields?.title ?? listing.title) || 'Untitled dataset'}
         </h3>
         <span className="whitespace-nowrap text-lg font-bold text-gray-900">
-          {formatPrice(estateFields ? Number(estateFields.price) : listing.price)}
+          {formatPrice(price)}
         </span>
       </div>
 

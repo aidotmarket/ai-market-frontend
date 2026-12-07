@@ -13,6 +13,7 @@ import MarkdownTextField,{descriptionTooLong} from '@/components/listing/Markdow
 
 import { useState, useEffect, useCallback } from 'react';
 import { useRouter, useParams } from 'next/navigation';
+import { isAxiosError } from 'axios';
 import { getListingAccessWindow, getListing, updateListing, unpublishListing, publishListing } from '@/api/listings';
 import { notifyCapabilitiesChanged } from '@/components/onboarding/SellerSetupProgressBar';
 import { useToast } from '@/components/Toast';
@@ -298,12 +299,17 @@ export default function EditListingPage() {
     try {
       if (estateRoute === 'bucket') await setEstateWorkspaceVisibility(id, version, resume, key);
       else if (resume) await publishEstateGateway(id, review.authority_version_id, review.binding_hash, key);
-      else await unpublishListing(id);
+      else await unpublishListing(id, { expected_version: version });
       if (same()) {
         setData(previous => ({...previous,status:resume ? 'published' : 'unlisted'}));
         setVisibilityKey(null);
       }
-    } catch (failure) {if (same()) setEstateVisibilityError(estateMessage(failure));}
+    } catch (failure) {
+      if (same()) {
+        const stalePause = estateRoute === 'gateway' && !resume && isAxiosError(failure) && failure.response?.status === 409;
+        setEstateVisibilityError(estateMessage(stalePause ? new Error('AUTHORITY_REVIEW_STALE') : failure));
+      }
+    }
     finally {if (same()) setSaving(false);}
   }
 

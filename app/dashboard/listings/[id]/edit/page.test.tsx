@@ -2,6 +2,7 @@
 
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { AxiosError } from 'axios';
 import EditListingPage from './page';
 import { ToastProvider, useToast } from '@/components/Toast';
 import { ACTION_AUTH_REFRESH } from '@/lib/action-auth-error';
@@ -78,7 +79,8 @@ describe('EditListingPage', () => {
     vi.clearAllMocks();
   });
 
-  it.each(['existing successor', 'reconfirmation receipt'])('keeps the published mandate and pause action with %s', async mode => {
+  it.each(['existing successor', 'reconfirmation receipt', 'stale publication'])(
+    'keeps the published mandate and binds the pause action with %s', async mode => {
     const listingId = 'listing-1';
     const publishedAuthority = 'published-authority';
     const publishedVersion = 'published-listing-version';
@@ -102,7 +104,7 @@ describe('EditListingPage', () => {
       public_review: {...estateInventory, public_fields: {...estateInventory.public_fields, title: 'Successor estate draft'}},
     });
     gatewayApi.getGatewayListingSource.mockResolvedValue({type: 'gateway'});
-    draftApi.readListingDraft.mockResolvedValueOnce(mode === 'existing successor' ? successor : null);
+    draftApi.readListingDraft.mockResolvedValueOnce(mode === 'reconfirmation receipt' ? null : successor);
     const post = vi.spyOn(nativeClient, 'post');
     try {
       render(<EditListingPage/>);
@@ -121,8 +123,23 @@ describe('EditListingPage', () => {
       expect(screen.getAllByRole('region', {name: 'Estate mandate'})).toEqual([mandate]);
       expect(within(mandate).getByText(/Current until/)).toBeTruthy();
       expect(within(mandate).getByText('Show details').closest('details')?.open).toBe(false);
+      if (mode === 'stale publication') {
+        const conflict = new AxiosError('stale version');
+        conflict.response = {status: 409} as NonNullable<AxiosError['response']>;
+        listingsApi.unpublishListing.mockRejectedValueOnce(conflict);
+      }
       fireEvent.click(await screen.findByRole('button', {name: 'Pause sales'}));
-      await waitFor(() => expect(listingsApi.unpublishListing).toHaveBeenCalledExactlyOnceWith(listingId));
+      await waitFor(() => expect(listingsApi.unpublishListing).toHaveBeenCalledExactlyOnceWith(
+        listingId, {expected_version: publishedVersion}));
+      if (mode === 'stale publication') {
+        const alert = await screen.findByRole('alert');
+        expect(within(alert).getByText('The saved review changed. Refresh the review before continuing.')).toBeTruthy();
+        expect(within(alert).getByRole('link', {name: 'Refresh review'}).getAttribute('href')).toBe('/dashboard/listings/listing-1/edit');
+        expect(screen.getByRole<HTMLButtonElement>('button', {name: 'Pause sales'}).disabled).toBe(false);
+        expect(screen.queryByRole('button', {name: 'Resume sales'})).toBeNull();
+        return;
+      }
+      await screen.findByRole('button', {name: 'Resume sales'});
       post.mockResolvedValueOnce({data: {receipt: 'withdrawal', cutoff_at: '2026-12-08T00:00:00Z', authority_version_id: publishedAuthority}});
       fireEvent.click(within(mandate).getByRole('button', {name: 'Withdraw mandate'}));
       fireEvent.click(within(mandate).getByRole('button', {name: 'Withdraw mandate'}));
