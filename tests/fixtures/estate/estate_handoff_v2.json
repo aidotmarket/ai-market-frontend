@@ -145,4 +145,47 @@
     },
     {
       "name": "gateway_identity_terms",
-... (+44 lines) [see remaining: rtk proxy git -C /Volumes/KDScratch/var-tmp-koskadeux/review-be1363-b988df56 show b988df56d4585033e5264bb8aea1615fa15efc27:tests/fixtures/estate_handoff_v2.json | tail -n +148]
+      "encoded": "tVRNa-MwEP0rwee62M6XnVt2twu9LEsoC7slCFkaJ6KyZCQ5bVr633dGTp20sKeywgdpPvTezDz5JTmA88qaZFVcJQ_KyGSVgA88QHKVdFw8MEWmvJjO5otlmfJayJRO5x3ZqywvMEE63oRk9ZIEFTRg3gYOCh5BThwI66THmNopaND1c3P7a313w75sbm--s6_rH-vNb7oCvHCqC5HTOV-ZA5hg3fEaYwTS2-EeA4Q1vm_BpQ4CVxqdge88Os6AHrQGxzSvQaNj7cReHWAymAlR-U7zIwvwFC4h-RCYvBKgk1TW2Kz8I9Fv4DAWk4zpuZ4I25vgiau3vRPA_lFW4LWGGCetwDpMYDE1IkTn27kgxIjB6mMALHExQxN2gjXOtnhpkRWzNMvxS04OTFR69BRpUaGnsa7lAfPvE-EPNGXZJFskKrhhtg_CtjQ5Y1mDclBmRz08bdmp84rw77ejHU_ZFbZcckEVDkd4Err34xEHhOWNR8RmwXHjiQ9zfZQL7XvNU95ZH5zt9pAeqJr3waeO0J02pnHZKqMwg6NCMJz3YY8kw5FFJVNbafCXURPbTMIeUJcfpn2ZPc7E73kxX5DcPrlITC03NJ2oJ66VfD8_mtJdlq3i9wfpDDGnUZpeaxqV7YAN1M_c5CcXcXtWHfEyPGpg-BFckxFB1TPayiW2fYSsP7kI0vO207EbrZWEiqDYIG0NDePEZAi6HgQ7MMmrCyJFXuawrJYlFMVcVkU5b5aNmNZ1A9O8mcocZLXIqkVZLUSWVfW8yGaL5bKUAqApIT5yh-InrB3W_MiP49slao3SUfIv_6kNW8RXkt5HoB-Ra-P77PC9k1K2r38B"
+    }
+  ],
+  "gateway_browser_cases": [
+    {
+      "terms": [],
+      "door_host": "neutral.invalid",
+      "delivery_name": "estate.zip",
+      "accepted": false
+    },
+    {
+      "terms": [
+        "   "
+      ],
+      "door_host": "neutral.invalid",
+      "delivery_name": "estate.zip",
+      "accepted": false
+    },
+    {
+      "terms": [
+        "private"
+      ],
+      "door_host": "private.invalid",
+      "delivery_name": "estate.zip",
+      "accepted": false
+    },
+    {
+      "terms": [
+        "estate.zip"
+      ],
+      "door_host": "neutral.invalid",
+      "delivery_name": "estate.zip",
+      "accepted": false
+    },
+    {
+      "terms": [
+        "private"
+      ],
+      "door_host": "neutral.invalid",
+      "delivery_name": "estate.zip",
+      "accepted": true
+    }
+  ]
+}
