@@ -228,15 +228,17 @@ export function estateSellerConfirmation(input: {
   reviewHash: string;
   renderHash: string;
   bindingHash: string;
+  authorityConfirmed: boolean;
   variants: Partial<Record<AuthorityStatementVariant, string>>;
   license?: LicenseSelection;
 }): CoveredApproval {
-  const {draftId, requestId, reviewHash, renderHash, bindingHash, variants, license} = input;
+  const {draftId, requestId, reviewHash, renderHash, bindingHash, authorityConfirmed, variants, license} = input;
   const variant = variants.estate_mandate_authorised === 'I am authorised under the reviewed mandate to sell the data covered by this listing.'
     && !variants.organisation_authorised ? 'estate_mandate_authorised'
     : variants.organisation_authorised === 'I am authorised to sell this for my organisation'
       && !variants.estate_mandate_authorised ? 'organisation_authorised' : null;
-  if (!variant || variants.own_data || license && license.kind !== 'standard') throw new Error('AUTHORITY_REVIEW_REQUIRED');
+  if (authorityConfirmed !== true || !variant || variants.own_data || license && license.kind !== 'standard')
+    throw new Error('AUTHORITY_REVIEW_REQUIRED');
   const common = {
     draft_id: draftId, request_id: requestId, review_hash: reviewHash, render_hash: renderHash, authority_binding_hash: bindingHash,
     authority_statement_variant: variant, organisation_authority_confirmed: true, ownership_confirmed: true,

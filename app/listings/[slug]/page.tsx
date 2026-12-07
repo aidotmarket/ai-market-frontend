@@ -36,7 +36,7 @@ import SampleFiles, { type ListingWithSamples } from './SampleFiles';
 import ListingLicenseDisclosure from '@/components/ListingLicenseDisclosure';
 import PrePurchaseLicensor from '@/components/PrePurchaseLicensor';
 import ApprovedListingPreview from '@/components/ApprovedListingPreview';
-import { isListingLicenseDetails } from '@/lib/listingLicense';
+import { isListingLicenseDetails, readEstateLicenseDetails } from '@/lib/listingLicense';
 
 export const dynamic = 'force-dynamic';
 
@@ -441,7 +441,7 @@ function EstatePublicListing({projection}: {projection: EstatePublicPresentation
   const sample = fields.sample_decision === 'standalone' && (fields.sample_name === 'sample.txt' || fields.sample_name === 'sample.csv')
     ? fields.sample_name : null;
   const price = Number(fields.price);
-  const licenseDetails = isListingLicenseDetails(fields.license) ? fields.license : undefined;
+  const licenseDetails = readEstateLicenseDetails(fields.license_terms);
   const licenseUnverified = fields.license_terms != null && !licenseDetails;
   return <main className="mx-auto max-w-5xl space-y-6 p-6">
     <Link href="/listings" className="underline">Listings</Link>
@@ -455,7 +455,7 @@ function EstatePublicListing({projection}: {projection: EstatePublicPresentation
       <BuyButton listingId={id} slug={slug} price={price} pricingType="one_time"
         license={typeof fields.license === 'string' ? fields.license : null} licenseDetails={licenseDetails} dataFormat="zip"
         disabledReason={licenseUnverified ? 'We could not verify the licence terms for this purchase. Refresh the listing to try again.' : undefined}
-        fulfillmentType="data" downloadDescription="estate.zip" />
+        fulfillmentType="data" downloadDescription="estate.zip" collapseLicenseDetails />
       {licenseUnverified && <a className="underline" href={`/listings/${encodeURIComponent(slug)}`}>Refresh listing</a>}
     </section>
   </main>;

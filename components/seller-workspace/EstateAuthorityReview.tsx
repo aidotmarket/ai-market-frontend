@@ -38,12 +38,16 @@ export function EstateCardView({fields}: {fields: Record<string, unknown>}) {
   const lines: [string, ReactNode][] = [
     ['Source', <ReactMarkdown disallowedElements={['img']} key="source">{card.source_description}</ReactMarkdown>],
     ['Documents', card.document_count], ['Tables', card.table_count], ['Derived bytes', card.derived_bytes],
-    ['Reviewed dates', [card.date_from, card.date_until].filter(Boolean).join(' – ')],
+    ['Reviewed start date', card.date_from ?? ''],
+    ['Reviewed end date', card.date_until ?? ''],
+    ...(!card.date_from && !card.date_until ? [['Reviewed dates', 'No dates provided'] as [string, string]] : []),
     ['Source formats', card.formats.join(', ')],
     ['Personal data scan', card.scan_outcome === 'no_findings' ? 'No findings in scanned content' : 'Findings reviewed'],
     ['Finding categories', card.finding_categories.map(category => categoryLabels[category]).join(', ')],
     ['Findings', card.findings], ['Redactions', card.redactions], ['Exclusions', card.exclusions],
-    ['Retained in the package', card.retentions], ['CSV cells protected', card.csv_transform_count],
+    ['Retained in the package', card.retentions],
+    ['CSV formula protection', 'Values that could be read as formulas get an apostrophe at the start so spreadsheets treat them as text.'],
+    ['CSV cells protected', card.csv_transform_count],
     ['Role', card.role], ['Authority statement', <ReactMarkdown disallowedElements={['img']} key="authority">{card.authority_statement}</ReactMarkdown>],
     ['Public sample', fields.sample_decision === 'standalone' && (fields.sample_name === 'sample.csv' || fields.sample_name === 'sample.txt')
       ? fields.sample_name : 'None'],
@@ -194,7 +198,7 @@ export function EstateSampleReview({sample, importId, onVerified}: {sample: Stan
   </section>;
 }
 
-export function EstateMandateReview({review, onReconfirmed}: {review: AuthorityReview; onReconfirmed: (receipt: EstateReconfirmationReceipt) => void}) {
+export function EstateMandateReview({review, onReconfirmed}: {review: AuthorityReview; onReconfirmed: (receipt: EstateReconfirmationReceipt) => void | Promise<void>}) {
   const published = review.published;
   const mandate = published?.estate;
   const [choice, setChoice] = useState<'withdraw' | 'reconfirm' | null>(null);
@@ -217,7 +221,7 @@ export function EstateMandateReview({review, onReconfirmed}: {review: AuthorityR
     try {
       const receipt = await changeEstateMandate(review.authority_version_id, published.listing_version_id, key.current.value, choice);
       if (!same() || !active.current) return;
-      if ('draft_id' in receipt && choice === 'reconfirm') onReconfirmed(receipt);
+      if ('draft_id' in receipt && choice === 'reconfirm') await onReconfirmed(receipt);
       else if ('cutoff_at' in receipt && choice === 'withdraw') setWithdrawn(true);
       else throw new Error('AUTHORITY_ENFORCEMENT_UNAVAILABLE');
       setChoice(null);
@@ -258,8 +262,12 @@ export default function EstateAuthorityReview({fields, sample, importId, onVerif
     {sample?.mode === 'standalone' && importId && <EstateSampleReview key={importId} sample={sample} importId={importId} onVerified={onVerified} />}
   </>;
 }
-export function EstateTermsEditor({draft, onSaved}: {draft: SavedListingDraft; onSaved: (draft: SavedListingDraft) => void}) {
-  const [price, setPrice] = useState(draft.content.price);
+export function EstateTermsEditor({draft, onSaved, reviewStale = false}: {
+  draft: SavedListingDraft;
+  onSaved: (draft: SavedListingDraft) => void;
+  reviewStale?: boolean;
+}) {
+  const [price, setPrice] = useState(draft.content.price ?? '');
   const [category, setCategory] = useState(draft.content.category);
   const [buyerApproval, setBuyerApproval] = useState(draft.content.buyer_approval_required === true);
   const [categories, setCategories] = useState<SellerCategory[] | null>(null);
@@ -330,7 +338,15 @@ export function EstateTermsEditor({draft, onSaved}: {draft: SavedListingDraft; o
       if (!controller.signal.aborted) setBusy(false);
     }
   }
-  return <details>
+  const missingTerms = [
+    !draft.content.price?.trim() ? 'a price' : '',
+    licenses === true && !draft.content.license_selection ? 'a standard licence' : '',
+  ].filter(Boolean);
+  return <>
+    {reviewStale && (missingTerms.length > 0
+      ? <p role="status">This draft needs {missingTerms.join(' and ')}. Open Edit listing terms to add {missingTerms.length === 1 ? 'it' : 'them'}.</p>
+      : licenses !== null && <p role="status">{estateMessage(new Error('AUTHORITY_REVIEW_STALE'))}</p>)}
+    <details>
     <summary className="cursor-pointer">Edit listing terms</summary>
     <EstateEditLink />
     <form className="space-y-3" onSubmit={save}>
@@ -361,7 +377,8 @@ export function EstateTermsEditor({draft, onSaved}: {draft: SavedListingDraft; o
       </fieldset>
       {error && <p role="alert">{error} <button type="button" className="underline" onClick={() => {setError('');setRetry(value => value + 1);}}>Reload choices</button></p>}
     </form>
-  </details>;
+    </details>
+  </>;
 }
 
 function EstateLegalDetails({disabled, onSave}: {disabled: boolean; onSave: (name: string, country: string) => Promise<void>}) {

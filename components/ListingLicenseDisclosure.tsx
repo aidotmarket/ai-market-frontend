@@ -144,10 +144,12 @@ function referencesFor(license: ListingLicenseDetails): DocumentReference[] {
 export default function ListingLicenseDisclosure({
   license,
   compact = false,
+  collapseDetails = false,
   onVerificationChange,
 }: {
   license: ListingLicenseDetails;
   compact?: boolean;
+  collapseDetails?: boolean;
   onVerificationChange?: (verified: boolean) => void;
 }) {
   const references = useMemo(() => referencesFor(license), [license]);
@@ -236,20 +238,22 @@ export default function ListingLicenseDisclosure({
           const customDocument = document.kind === 'license' && document.code === 'custom';
           const canonicalHref = customDocument ? document.objectUrl : documentLocation(document.canonicalUrl).href;
           const downloadHref = customDocument ? document.objectUrl : documentLocation(document.downloadUrl).href;
+          const canonicalLink = canonicalHref
+            ? <a href={canonicalHref} target="_blank" rel="noreferrer" className="break-all text-xs text-indigo-700 underline">{document.canonicalUrl}</a>
+            : <span className="break-all text-xs text-gray-600">{document.canonicalUrl}</span>;
+          const digest = <p className="mt-2 break-all font-mono text-[11px] text-gray-600">SHA-256: {document.sha256}</p>;
           return (
           <div key={document.kind} className="rounded-lg border border-gray-200 p-4">
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div className="min-w-0">
                 <h3 className="text-sm font-semibold text-gray-900">{document.label}</h3>
-                {canonicalHref
-                  ? <a href={canonicalHref} target="_blank" rel="noreferrer" className="break-all text-xs text-indigo-700 underline">{document.canonicalUrl}</a>
-                  : <span className="break-all text-xs text-gray-600">{document.canonicalUrl}</span>}
+                {!collapseDetails && canonicalLink}
               </div>
               <span role="status" className={`text-xs font-medium ${document.state === 'matched' ? 'text-green-800' : document.state === 'sign_in' ? 'text-gray-700' : document.state === 'loading' ? 'text-gray-500' : 'text-red-800'}`}>
                 {document.state === 'matched' ? 'Fetched bytes match the server hash' : document.state === 'sign_in' ? "Sign in to read and verify the seller's licence" : document.state === 'loading' ? 'Verifying fetched bytes…' : document.state === 'mismatch' ? 'Hash mismatch — do not accept' : 'Could not verify — do not accept'}
               </span>
             </div>
-            <p className="mt-2 break-all font-mono text-[11px] text-gray-600">SHA-256: {document.sha256}</p>
+            {collapseDetails ? <details><summary className="cursor-pointer">Show details</summary>{canonicalLink}{digest}</details> : digest}
             <div className="mt-3 flex flex-wrap gap-4 text-sm">
               {document.state === 'sign_in' && <a
                 href={`/login?redirect=${encodeURIComponent(window.location.pathname + window.location.search + window.location.hash)}`}

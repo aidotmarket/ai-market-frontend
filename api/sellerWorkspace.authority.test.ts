@@ -1,7 +1,10 @@
 import {beforeEach,expect,it,vi} from 'vitest';
-import {authorityAvailable,confirmAuthorityReview,importAuthorityDraft,type AuthorityImportRequest,type AuthorityReview} from './sellerWorkspace';
+import {AxiosError} from 'axios';
+import {authorityAvailable,confirmAuthorityReview,importAuthorityDraft,setEstateWorkspaceVisibility,type AuthorityImportRequest,type AuthorityReview} from './sellerWorkspace';
+import {api} from './client';
 import {nativeClient,nativeSession} from './connector-seller-settings';
 import {useAuthStore} from '@/store/auth';
+import {estateMessage} from '@/lib/vectoraizHandoff';
 const id='00000000-0000-4000-8000-000000000001';
 beforeEach(()=>{vi.restoreAllMocks();useAuthStore.setState({token:'token',user:{id} as never});});
 it('requires enabled, known contract and native version',()=>{
@@ -26,4 +29,20 @@ it('sends only the server binding/hash/revision for purchaser confirmation, neve
  const view={authority_version_id:id,binding_hash:'binding',gateway_metadata_revision:9,purchaser_view_hash:'hash',purchaser_view:{files:[{delivery_name:'private'}]},identity_terms:['secret']} as unknown as AuthorityReview;
  await confirmAuthorityReview(view,'purchaser',id);
  expect(post.mock.calls[0][1]).toEqual({contract_version:'listing-authority-v1',authority_version_id:id,expected_binding_hash:'binding',idempotency_key:id,confirmed:true,gateway_metadata_revision:9,view_hash:'hash',csrf:nativeSession().csrf});
+});
+
+it.each([false, true])('binds Bucket visibility to the reviewed version with listed=%s and maps a server conflict', async listed => {
+ const version = '00000000-0000-4000-8000-000000000002';
+ const expected = listed ? 'unlisted' : 'published';
+ const post = vi.spyOn(api, 'post').mockResolvedValueOnce({data: {listing_id: id, listing_version_id: version,
+   status: listed ? 'published' : 'unlisted'}});
+ await expect(setEstateWorkspaceVisibility(id, version, listed, id)).resolves.toBeUndefined();
+ expect(post).toHaveBeenCalledExactlyOnceWith(`/seller-workspace/listing-publications/${id}/visibility`, {
+   request_id: id, expected_version: version, expected_status: expected, listed,
+ });
+ const conflict = new AxiosError('stale version');
+ conflict.response = {status: 409} as NonNullable<AxiosError['response']>;
+ post.mockRejectedValueOnce(conflict);
+ await expect(setEstateWorkspaceVisibility(id, version, listed, id).catch(estateMessage))
+   .resolves.toBe('The saved review changed. Refresh the review before continuing.');
 });

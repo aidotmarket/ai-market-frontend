@@ -19,6 +19,7 @@ const gatewayHost = (url?: string | null) => {
   try {return new URL(url ?? '').hostname;} catch {return null;}
 };
 const routeFor=(mode:'bucket'|'gateway')=>mode==='bucket'?'/dashboard/seller-workspace':'/dashboard/gateways';
+const estateUnavailable = 'Estate listings cannot be imported on this account right now.';
 export default function VectoraizImport({mode='bucket',gatewayId,onEstate}:{mode?:'bucket'|'gateway';gatewayId?:string;onEstate?:(value:boolean)=>void}){
   const account=useAuthStore(state=>state.user?.id);
   const email=useAuthStore(state=>state.user?.email);
@@ -44,7 +45,7 @@ export default function VectoraizImport({mode='bucket',gatewayId,onEstate}:{mode
   const [receipt,setReceipt]=useState<AuthorityImportReceipt|null>(null);
   const request=useRef<AuthorityImportRequest|null>(null);
   const restoreAllowed=useRef(false);
-  const bootstrap=useRef<{account:string;generation:number;promise:Promise<PendingHandoff|null>}|null>(null);
+  const bootstrap=useRef<{account:string;generation:number;promise:Promise<PendingHandoff|'estate-unavailable'|null>}|null>(null);
   const run=useRef(0);
   const importing=useRef<number|null>(null);
   const abort=useRef<AbortController|null>(null);
@@ -67,23 +68,26 @@ export default function VectoraizImport({mode='bucket',gatewayId,onEstate}:{mode
     if(!account)return;
     // One consumption per mounted entry, including React Strict Mode's replay.
     if(bootstrap.current?.account!==account){
-      const entry={account,generation,promise:Promise.resolve<PendingHandoff|null>(null)};
+      const entry={account,generation,promise:Promise.resolve<PendingHandoff|'estate-unavailable'|null>(null)};
       bootstrap.current=entry;
       const ownsEntry=()=>same()&&bootstrap.current===entry&&entry.generation===run.current;
       entry.promise=(async()=>{
         const caps=await getAuthorityCapabilities();
         if(!ownsEntry())return null;
         restoreAllowed.current=authorityAvailable(caps);
-        if(!restoreAllowed.current){clearHandoff();return null;}
         const item = await consumeHandoff(account,routeFor(mode),ownsEntry);
-        return item && isEstate(item.handoff) && !estateAvailable(caps) ? null : item;
+        if (!ownsEntry()) return null;
+        if (!restoreAllowed.current) clearHandoff();
+        if (item && isEstate(item.handoff) && (!restoreAllowed.current || !estateAvailable(caps))) return 'estate-unavailable';
+        return restoreAllowed.current ? item : null;
       })();
     }
     bootstrap.current.generation=generation;
     void bootstrap.current.promise.then(async item=>{
       if(!same()||generation!==run.current)return;
-      if(!item){
-        if (restoreAllowed.current && takeHandoffFailure(account, routeFor(mode))) setError(new HandoffError().message);
+      if(!item || item === 'estate-unavailable'){
+        if (item === 'estate-unavailable') setError(estateUnavailable);
+        else if (restoreAllowed.current && takeHandoffFailure(account, routeFor(mode))) setError(new HandoffError().message);
         if(mode==='bucket'&&restoreAllowed.current&&store&&!store.loaded)store.requestLoad();
         if(mode==='gateway'&&restoreAllowed.current){const draft=await readListingDraft();if(!same()||generation!==run.current)return;setGatewayDraft(draft);}
         setCanRestore(true);return;
@@ -244,6 +248,7 @@ export default function VectoraizImport({mode='bucket',gatewayId,onEstate}:{mode
   const draftVersion=store?.loaded?store.draft?.authority_version_id:gatewayDraft===null?null:gatewayDraft?.authority_version_id;
   const currentDraft=store?.loaded?store.draft:gatewayDraft;
   const matchingReceipt=receipt&&(currentDraft?.draft_id===receipt.draft_id)?receipt:null;
+  const matchingSample = matchingReceipt?.import_id && matchingReceipt.import_id === sample?.importId ? sample : null;
   const reviewVersion=restoreAllowed.current?(draftVersion!==undefined?draftVersion:matchingReceipt?.authority_version_id):null;
   useEffect(() => {
     if (!pending && !importReadPending && !reviewVersion) onEstate?.(false);
@@ -255,15 +260,16 @@ export default function VectoraizImport({mode='bucket',gatewayId,onEstate}:{mode
     <button type="button" disabled={busy} onClick={()=>void loadImportedDraft()} className="rounded border px-3 py-2">{busy?'Loading saved draft…':'Try loading draft again'}</button>
   </section>;
   if(reviewVersion&&!pending)return <section className="space-y-3 rounded border bg-white p-4"><h2>Imported from vectorAIz</h2>
+    {error === estateUnavailable && <p role="alert">{estateUnavailable} <Link className="underline" href="/support">Contact support</Link></p>}
     <p>Your private draft is saved. Review it before publishing.</p>
     {matchingReceipt?.listing_id&&<Link className="underline" href={'/dashboard/listings/'+encodeURIComponent(matchingReceipt.listing_id)+'/edit'}>Continue editing the listing</Link>}
     <PurchaserReview key={currentDraft?.draft_id} versionId={reviewVersion} identityTerms={matchingReceipt ? terms.split('\n').filter(Boolean) : []} draft={currentDraft}
       listingId={currentDraft?.listing_id ?? matchingReceipt?.listing_id} onEstate={onEstate}
-      sample={matchingReceipt?.import_id === sample?.importId ? sample : readEstateSampleLocator(account, routeFor(mode), currentDraft?.draft_id)}/>
+      sample={matchingSample ?? readEstateSampleLocator(account, routeFor(mode), currentDraft?.draft_id)}/>
 
   </section>;
   if(!pending||pending.account!==account)return error ? <section aria-label="From vectorAIz" className="space-y-2">
-    <p role="alert">{error}</p><Link className="underline" href="/support">Get help opening a listing from vectorAIz</Link>
+    <p role="alert">{error}</p><Link className="underline" href="/support">{error === estateUnavailable ? 'Contact support' : 'Get help opening a listing from vectorAIz'}</Link>
   </section> : null;
   const h=pending.handoff,bucket=isBucket(h);
   const estate = isEstate(h);

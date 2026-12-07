@@ -17,14 +17,14 @@ import {VECTOR_ATTESTATION,authorityCode,authorityMessage,estateIdentityIssue,es
 /** Owner-only review. Nothing from this component is passed to company approval. */
 const publicLabels:Record<string,string>={title:'Title',description:'Description',category:'Category',tags:'Tags',price:'Price (USD)',license:'Licence',buyer_approval_required:'Buyer approval required',seller_attestation:'Seller attestation',object_count:'Files',file_size_bytes:'Download size (bytes)',formats_available:'Formats'};
 const publicValue=(value:unknown):string=>typeof value==='boolean'?(value?'Yes':'No'):Array.isArray(value)?value.map(publicValue).join(', '):value===null?'Unknown':typeof value==='object'?JSON.stringify(value):String(value);
-export default function PurchaserReview({versionId, identityTerms = [], draft, listingId, onEstate, onReconfirmed, sample}: {
+export default function PurchaserReview({versionId, identityTerms = [], draft, listingId, onEstate, onPublished, sample}: {
   versionId?: string | null;
   identityTerms?: string[];
   draft?: SavedListingDraft | null;
   listingId?: string | null;
   onEstate?: (value: boolean) => void;
   sample?: EstateSampleLocator | null;
-  onReconfirmed?: (receipt: EstateReconfirmationReceipt) => void;
+  onPublished?: (review: AuthorityReview) => void;
 }) {
   const store=useOptionalSellerListingDraft();
   const [superseded,setSuperseded]=useState(false);
@@ -58,7 +58,7 @@ export default function PurchaserReview({versionId, identityTerms = [], draft, l
       setEstateEnabled(isEstateCapability(caps));
       const value=await readAuthorityReview(locator);
       if(run===generation.current&&same()){
-        acceptReview(value);
+        acceptReview(value, isEstateCapability(caps));
         if (successorReceipt) {
           const saved = await readListingDraft();
           if (run===generation.current && same() && saved?.draft_id === successorReceipt.draft_id) setEditedDraft(saved);
@@ -68,11 +68,12 @@ export default function PurchaserReview({versionId, identityTerms = [], draft, l
     return()=>{++generation.current;};
     // Terms are deliberately local; a caller's array identity is not a new review.
   },[locator,account]);
-  function acceptReview(value: AuthorityReview) {
+  function acceptReview(value: AuthorityReview, canUseEstate = estateEnabled) {
     setReview(value);
     const estate = value.public_review?.presentation_version === ESTATE_PRESENTATION || !!value.published?.estate;
     if (estate) setKnownEstate(true);
     onEstate?.(estate);
+    if (canUseEstate && value.published?.estate) onPublished?.(value);
   }
   async function refusal(cause:unknown){
     setReview(null);setError((isEstate || knownEstate) ? estateMessage(cause) : authorityMessage(cause));
@@ -110,12 +111,11 @@ export default function PurchaserReview({versionId, identityTerms = [], draft, l
   const localTerms=terms.split(/\n/).map(t=>t.trim()).filter(Boolean);
   const view=review?.purchaser_view;
   if (isEstate && !estateEnabled) return null;
-  if (review?.published) return review.published.estate && estateEnabled ?
+  if (review?.published) return review.published.estate && estateEnabled && !onPublished ?
     <EstateMandateReview key={review.authority_version_id} review={review} onReconfirmed={receipt => {
       if (listingId && receipt.listing_id !== listingId) return;
       setSuccessor({account,entry:versionId,receipt});
       setTerms('');
-      onReconfirmed?.(receipt);
       if (store) void store.reload().catch(() => undefined);
     }} /> : null;
   const estateDraft = editedDraft ?? draft;
@@ -124,6 +124,8 @@ export default function PurchaserReview({versionId, identityTerms = [], draft, l
     const fields = review.seller_review?.public_preview?.public_fields ?? review.public_review.public_fields;
     const needsNative = !review.native_confirmed;
     const needsPurchaser = !!view && !review.purchaser_confirmed;
+    const blocked = review.seller_review?.blocked;
+    const reviewStale = blocked === 'AUTHORITY_REVIEW_STALE' && !!estateDraft;
     return <section aria-label="Estate listing review" className="space-y-3 rounded border bg-white p-4">
       <h2 className="text-lg font-semibold">Review your estate listing</h2>
       {typeof fields.title === 'string' && <h3 className="font-semibold">{fields.title}</h3>}
@@ -152,19 +154,18 @@ export default function PurchaserReview({versionId, identityTerms = [], draft, l
         <button type="button" className="rounded border px-3 py-2" disabled={busy || !purchaser || !!privacyIssue}
           onClick={() => void confirm('purchaser')}>Confirm buyer names</button>
       </> : !privacyIssue && <>
-        {estateDraft && <EstateTermsEditor key={estateDraft.draft_id} draft={estateDraft} onSaved={value => {
+        {estateDraft && <EstateTermsEditor key={estateDraft.draft_id} draft={estateDraft} reviewStale={reviewStale} onSaved={value => {
           setEditedDraft(value);
           if (store) void store.reload().catch(() => undefined);
           void refresh();
         }}/>}
-        {review.seller_review?.blocked === 'AUTHORITY_SAMPLE_MISMATCH' && sample ? <EstateAuthorityReview sample={sample.commitment}
+        {blocked === 'AUTHORITY_SAMPLE_MISMATCH' && sample ? <EstateAuthorityReview sample={sample.commitment}
           importId={sample.importId} onVerified={() => {forgetEstateSampleLocator();void refresh();}}/> :
-          review.seller_review?.blocked && <p role="status">{review.seller_review.blocked === 'AUTHORITY_SAMPLE_MISMATCH'
+          blocked && !reviewStale && <p role="status">{blocked === 'AUTHORITY_SAMPLE_MISMATCH'
             ? 'The reviewed sample still needs to be uploaded. Open the listing link again in vectorAIz to choose it.'
-            : estateMessage(new Error(review.seller_review.blocked))}</p>}
-        {review.seller_review?.blocked === 'AUTHORITY_REVIEW_REQUIRED' && <EstateEditLink />}
-        {estateDraft && <EstateSellerApproval key={JSON.stringify([review.binding_hash, review.seller_review?.authority_binding_hash,
-          review.seller_review?.frozen_confirmation?.authority_version_id])} review={review} draft={estateDraft}
+            : estateMessage(new Error(blocked))}</p>}
+        {blocked === 'AUTHORITY_REVIEW_REQUIRED' && <EstateEditLink />}
+        {estateDraft && <EstateSellerApproval review={review} draft={estateDraft}
           listingId={successorReceipt?.listing_id ?? listingId ?? estateDraft.listing_id} onRefresh={() => void refresh()}/>}
       </>}
       <button type="button" disabled={busy} onClick={() => void refresh()} className="underline">Refresh review</button>

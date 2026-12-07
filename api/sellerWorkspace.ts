@@ -485,7 +485,10 @@ export async function confirmAuthorityReview(review:AuthorityReview,kind:'native
 export async function setEstateWorkspaceVisibility(listingId: string, versionId: string, listed: boolean, key: string) {
   const {data: result} = await api.post<{listing_id: string; listing_version_id: string; status: string}>(
     `/seller-workspace/listing-publications/${encodeURIComponent(listingId)}/visibility`, {
-      request_id: key, expected_status: listed ? 'unlisted' : 'published', listed,
+      request_id: key, expected_version: versionId, expected_status: listed ? 'unlisted' : 'published', listed,
+    }).catch((failure: unknown) => {
+      if (axios.isAxiosError(failure) && failure.response?.status === 409) throw new Error('AUTHORITY_REVIEW_STALE');
+      throw failure;
     });
   if (result.listing_id !== listingId || result.listing_version_id !== versionId ||
       result.status !== (listed ? 'published' : 'unlisted')) throw new Error('AUTHORITY_REVIEW_STALE');

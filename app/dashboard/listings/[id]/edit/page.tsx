@@ -4,7 +4,7 @@ import {ESTATE_PRESENTATION} from '@/api/listingAuthority';
 import {readListingDraft, stageEstateTerms, type SavedListingDraft} from '@/api/sellerListingDraft';
 import {getGatewayListingSource, publishEstateGateway} from '@/api/sellerGateways';
 import {estateMessage} from '@/lib/vectoraizHandoff';
-import {EstateEditLink} from '@/components/seller-workspace/EstateAuthorityReview';
+import {EstateEditLink, EstateMandateReview} from '@/components/seller-workspace/EstateAuthorityReview';
 import PurchaserReview from '@/components/gateways/PurchaserReview';
 import { customerLoadError } from '@/lib/customerMessages';
 import ListingDocumentsEditor from '@/components/listing/ListingDocumentsEditor';
@@ -21,7 +21,7 @@ import SellerAtAGlance from '@/components/listings/SellerAtAGlance';
 import SellerShareControls from '@/components/listings/SellerShareControls';
 import SellerLicenseSelection from '@/components/seller-workspace/SellerLicenseSelection';
 import {createStandardSelection,isCompleteLicenseSelection,type LicenseSelection} from '@/api/listingLicenses';
-import {authorityAvailable,estateAvailable,getAuthorityCapabilities,readAuthorityReview,setEstateWorkspaceVisibility,type AuthorityReview,getSellerWorkspaceCapabilities} from '@/api/sellerWorkspace';
+import {authorityAvailable,estateAvailable,getAuthorityCapabilities,readAuthorityReview,setEstateWorkspaceVisibility,type AuthorityReview,type EstateReconfirmationReceipt,getSellerWorkspaceCapabilities} from '@/api/sellerWorkspace';
 import {getSellerLegalIdentity,refreshSellerLegalIdentity,legalIdentityFailure,LEGAL_IDENTITY_SUPPORT_PATH} from '@/api/sellerLegalIdentity';
 import { gatewayErrorCode } from '@/api/gatewayDelivery';
 import { blockerMessage } from '@/components/gateways/presentation';
@@ -65,6 +65,7 @@ export default function EditListingPage() {
   const [estateRoute,setEstateRoute]=useState<'gateway'|'bucket'|null>(null);
   const [estateVisibilityError,setEstateVisibilityError]=useState('');
   const authorityVersion=authorityReference?.id===id&&authorityReference.account===account?authorityReference.version:null;
+  const publishedVersion = estateListing?.review.published?.listing_version_id;
   useEffect(()=>{
     let active=true;const same=sessionLifecycle();setAuthorityReference(null);setEstate(null);setTermsError('');setTermsKey(null);setVisibilityKey(null);setEstateRoute(null);setEstateVisibilityError('');
     void (async()=>{
@@ -81,18 +82,24 @@ export default function EditListingPage() {
         const review = await readAuthorityReview(version);
         if (!active || !same() || (!review.published?.estate && review.public_review?.presentation_version !== ESTATE_PRESENTATION)) return;
         setEstate({account,id,review,draft:null});
-        if (review.published) void getGatewayListingSource(id).then(source => {
-          if (active && same()) setEstateRoute(source?.type === 'gateway' ? 'gateway' : source === null ? 'bucket' : null);
-        }).catch(() => undefined);
         const draft = await readListingDraft();
         if (active && same() && draft?.listing_id === id && draft.authority_version_id &&
             (!review.published || draft.base_listing_version_id === review.published.listing_version_id))
-          setEstate({account,id,review,draft});
+          setEstate(current => current?.review === review && !current.draft ? {...current, draft} : current);
 
       }catch{/* Owner recovery stays dark when unavailable. */}
     })();
     return()=>{active=false;};
   },[id,account]);
+  useEffect(() => {
+    if (!publishedVersion) return;
+    let active = true;
+    const same = sessionLifecycle();
+    void getGatewayListingSource(id).then(source => {
+      if (active && same()) setEstateRoute(source?.type === 'gateway' ? 'gateway' : source === null ? 'bucket' : null);
+    }).catch(() => undefined);
+    return () => {active = false;};
+  }, [id, account, publishedVersion]);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [summaryRevision, setSummaryRevision] = useState(0);
@@ -316,6 +323,17 @@ export default function EditListingPage() {
     finally {if (same()) setSaving(false);}
   }
 
+  async function loadReconfirmedDraft(receipt: EstateReconfirmationReceipt) {
+    if (!estateListing || receipt.listing_id !== id) throw new Error('AUTHORITY_REVIEW_STALE');
+    const same = sessionLifecycle();
+    const draft = await readListingDraft();
+    if (!same()) return;
+    if (!draft || draft.draft_id !== receipt.draft_id || draft.listing_id !== id ||
+        draft.authority_version_id !== receipt.authority_version_id ||
+        draft.base_listing_version_id !== publishedVersion) throw new Error('AUTHORITY_REVIEW_STALE');
+    setEstate(current => current?.review === estateListing.review ? {...current, draft} : current);
+  }
+
   if (loading) {
     return (
       <div className="flex justify-center py-12">
@@ -328,7 +346,7 @@ export default function EditListingPage() {
     const published = estateListing.review.published;
     const draft = estateListing.draft;
     const version = draft?.authority_version_id ?? estateListing.review.authority_version_id;
-    const canChangeVisibility = !draft && !!estateRoute && !!published && (data.status === 'published' ||
+    const canChangeVisibility = !!estateRoute && !!published && (data.status === 'published' ||
       data.status === 'unlisted' && published.state === 'current' && published.stop_sequence === 0 && !published.estate?.expired);
     const canEditTerms = !draft && published?.state === 'current' && published.stop_sequence === 0 && !published.estate?.expired;
     return <main className="mx-auto max-w-3xl space-y-4">
@@ -342,8 +360,17 @@ export default function EditListingPage() {
       {canChangeVisibility && <button type="button" className="underline" disabled={saving} onClick={() => void changeEstateVisibility()}>
         {data.status === 'unlisted' ? 'Resume sales' : 'Pause sales'}
       </button>}
-      {estateVisibilityError && <p role="alert">{estateVisibilityError}</p>}
-      <PurchaserReview key={version} versionId={version} draft={draft} listingId={id}/>
+      {estateVisibilityError && <p role="alert">{estateVisibilityError}{' '}
+        <a className="underline" href={`/dashboard/listings/${encodeURIComponent(id)}/edit`}>Refresh review</a>
+      </p>}
+      {published && <EstateMandateReview key={estateListing.review.authority_version_id} review={estateListing.review}
+        onReconfirmed={loadReconfirmedDraft}/>}
+      {(!published || draft) && <PurchaserReview key={version} versionId={version} draft={draft} listingId={id}
+        onPublished={review => {
+          if (review.published?.state === 'historical') return;
+          setEstate({...estateListing, review, draft: null});
+          void fetchListing();
+        }}/>}
     </main>;
   }
 

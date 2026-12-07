@@ -4,12 +4,19 @@ import GeneratedSampleCard from '@/components/listings/GeneratedSampleCard';
 import { generatedSampleState } from '@/lib/generatedSample';
 import Link from 'next/link';
 import { formatPrice, privacyScoreColor } from '@/lib/format';
+import { readEstatePresentation } from '@/api/listingAuthority';
 import type { ListingListItem, SearchResultItem } from '@/types';
 
 type CardListing = ListingListItem | SearchResultItem;
 
 export function MarketplaceListingCard({ listing }: { listing: CardListing }) {
   if (generatedSampleState(listing) !== 'ordinary') return <GeneratedSampleCard listing={listing} />;
+  let estateFields;
+  try {
+    estateFields = readEstatePresentation(listing)?.public_fields;
+  } catch {
+    return null;
+  }
   let display;
   try {
     display = readPublicLicenseDisplay('license_display' in listing ? listing.license_display : null);
@@ -22,6 +29,7 @@ export function MarketplaceListingCard({ listing }: { listing: CardListing }) {
   const description = 'summary' in listing
     ? listing.summary ?? ''
     : listing.short_description || ('description' in listing ? listing.description : null);
+  const category = estateFields ? estateFields.category : listing.category;
   return (
     <Link
       href={`/listings/${listing.slug}`}
@@ -30,10 +38,10 @@ export function MarketplaceListingCard({ listing }: { listing: CardListing }) {
     >
       <div className="flex items-start justify-between gap-3">
         <h3 className="line-clamp-2 flex-1 text-base font-semibold text-gray-900">
-          {listing.title || 'Untitled dataset'}
+          {(estateFields?.title ?? listing.title) || 'Untitled dataset'}
         </h3>
         <span className="whitespace-nowrap text-lg font-bold text-gray-900">
-          {formatPrice(listing.price)}
+          {formatPrice(estateFields ? Number(estateFields.price) : listing.price)}
         </span>
       </div>
 
@@ -46,7 +54,7 @@ export function MarketplaceListingCard({ listing }: { listing: CardListing }) {
       {display && <p className="mt-3 whitespace-normal wrap-normal text-xs text-gray-600">{display.license_label}. {CORRECTION_NOTICE_BUYER}</p>}
       <div className="mt-4 flex flex-wrap gap-1.5">
         <span className="inline-flex items-center rounded-full bg-gray-100 px-2.5 py-1 text-xs font-medium text-gray-700">
-          {formatMarketplaceCategoryName(listing.category)}
+          {formatMarketplaceCategoryName(typeof category === 'string' ? category : undefined)}
         </span>
         {'data_format' in listing && listing.data_format && (
           <span className="inline-flex items-center rounded-full bg-emerald-50 px-2.5 py-1 text-xs font-medium uppercase tracking-wide text-emerald-700">

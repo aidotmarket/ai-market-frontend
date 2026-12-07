@@ -91,11 +91,12 @@ function normalizeCategory(value: string) {
   return value.trim().toLowerCase().replace(/[\s_]+/g, '-');
 }
 
-export function formatMarketplaceCategoryName(value: string) {
+export function formatMarketplaceCategoryName(value: string | null | undefined) {
+  if (!value?.trim()) return 'Uncategorized';
   const normalized = normalizeCategory(value);
   if (Object.hasOwn(listingCategoryNames, normalized)) return listingCategoryNames[normalized];
   const fallbackMatch = FALLBACK_MARKETPLACE_CATEGORIES.find(
-    (category) => normalizeCategory(category.value) === normalizeCategory(value),
+    (category) => normalizeCategory(category.value) === normalized,
   );
   if (fallbackMatch) return fallbackMatch.name;
 

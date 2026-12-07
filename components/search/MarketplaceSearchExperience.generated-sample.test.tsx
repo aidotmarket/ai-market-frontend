@@ -3,6 +3,7 @@ import React from 'react';
 import { cleanup, render, screen, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { SearchResultItem } from '@/types';
+import estateInventory from '@/tests/fixtures/estate/public-surface-inventory-estate-v1.json';
 const state = vi.hoisted(() => ({mode: 'browse', items: [] as SearchResultItem[]}));
 vi.mock('next/navigation', () => ({usePathname: () => state.mode === 'browse' ? '/listings' : '/search', useRouter: () => ({replace: vi.fn(), push: vi.fn()}), useSearchParams: () => new URLSearchParams(state.mode === 'browse' ? '' : 'q=example')}));
 vi.mock('@/hooks/useSearchListings', () => ({useSearchListings: () => ({items: state.items, total: state.items.length, semanticMode: state.mode === 'search', facets: null, isLoading: false, isError: false, hasNextPage: false, isFetchingNextPage: false, fetchNextPage: vi.fn(), refetch: vi.fn()})}));
@@ -23,4 +24,23 @@ it.each(['browse', 'search'])('renders actual %s cards without public retained s
   const ordinary = screen.getByRole('heading', {name: 'Ordinary peer'}).closest('a')!;
   expect(ordinary.textContent).toContain('$12');
   expect(ordinary.textContent).toContain('Ordinary description');
+});
+
+it.each(['browse', 'search'] as const)('renders ordinary and backend-shaped estate results together on %s', async mode => {
+  state.mode = mode;
+  const ordinary = {id: 'ordinary', slug: 'ordinary', title: 'Ordinary dataset',
+    price: 12, category: 'financial-data', short_description: 'Ordinary description'};
+  const estate = {...estateInventory, id: '00000000-0000-4000-8000-000000000003', slug: 'estate',
+    public_fields: {...estateInventory.public_fields, title: 'Reviewed estate',
+      description: 'Estate description', price: '25.50', category: 'real-estate-property'}};
+  state.items = await Response.json([ordinary, estate]).json();
+  render(<MarketplaceSearchExperience mode={mode}/>);
+  for (const [title, price, category] of [
+    ['Ordinary dataset', '$12.00', 'Financial data'],
+    ['Reviewed estate', '$25.50', 'Real estate & property'],
+  ]) {
+    const card = screen.getByRole('heading', {name: title}).closest('a')!;
+    expect(within(card).getByText(price)).toBeTruthy();
+    expect(within(card).getByText(category)).toBeTruthy();
+  }
 });

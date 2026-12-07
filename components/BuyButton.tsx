@@ -35,6 +35,7 @@ interface BuyButtonProps {
   accessWindowDays?: number | null;
   license?: string | null;
   licenseDetails?: ListingLicenseDetails;
+  collapseLicenseDetails?: boolean;
   dataFormat?: string | null;
   fulfillmentType?: string | null;
   downloadDescription?: string;
@@ -55,6 +56,7 @@ export default function BuyButton({
   accessWindowDays,
   license,
   licenseDetails,
+  collapseLicenseDetails,
   dataFormat,
   fulfillmentType,
   downloadDescription,
@@ -153,12 +155,12 @@ export default function BuyButton({
   // Unauthenticated: redirect to login
   if (!isAuthenticated) {
     if (disabledReason) {
-      return <>{licenseDetails && <ListingLicenseDisclosure license={licenseDetails} />}<DisabledBuyButton price={price} reason={disabledReason} /></>;
+      return <>{licenseDetails && <ListingLicenseDisclosure license={licenseDetails} collapseDetails={collapseLicenseDetails} />}<DisabledBuyButton price={price} reason={disabledReason} /></>;
     }
 
     return (
       <>
-      {licenseDetails && <ListingLicenseDisclosure license={licenseDetails} />}
+      {licenseDetails && <ListingLicenseDisclosure license={licenseDetails} collapseDetails={collapseLicenseDetails} />}
       <SignedOutPurchase
         slug={slug}
         price={price}
@@ -299,7 +301,7 @@ export default function BuyButton({
   if (purchasedOrder) {
     return (
       <>
-      {licenseDetails && <ListingLicenseDisclosure license={licenseDetails} />}
+      {licenseDetails && <ListingLicenseDisclosure license={licenseDetails} collapseDetails={collapseLicenseDetails} />}
       <Link
         href={`/dashboard/orders/${purchasedOrder.id}`}
         className="block w-full rounded-lg bg-green-600 px-4 py-2.5 text-sm font-medium text-white text-center hover:bg-green-700"
@@ -317,7 +319,7 @@ export default function BuyButton({
       <div className="space-y-5">
         <TermsGatePrompt />
         {usesCardProceedsTerms(termsVersion) && <p className="text-sm text-gray-600">{CARD_BUYER_TOTAL}</p>}
-        <ListingLicenseDisclosure license={licenseDetails} compact onVerificationChange={handleVerificationChange} />
+        <ListingLicenseDisclosure license={licenseDetails} compact collapseDetails={collapseLicenseDetails} onVerificationChange={handleVerificationChange} />
         <div className="grid gap-4 sm:grid-cols-2">
           <label className="text-sm font-medium text-gray-900">Typed full name
             <input value={typedName} onChange={(event) => { setTypedName(event.target.value); setAuthorityConfirmed(false); }} maxLength={255} autoComplete="name" className="mt-2 block w-full rounded-lg border border-gray-300 px-3 py-2" />

@@ -110,13 +110,24 @@ export default function SellerApproval({review, active, rendered,disabled=false}
   </>;
 }
 
-export function EstateSellerApproval({review, draft, listingId, onRefresh}: {
+type EstateSellerApprovalProps = {
   review: AuthorityReview;
   draft: SavedListingDraft;
   listingId?: string | null;
   onRefresh: () => void;
-}) {
+};
+
+export function EstateSellerApproval(props: EstateSellerApprovalProps) {
+  const {review, draft} = props;
+  const saved = review.seller_review;
+  const binding = JSON.stringify([draft.draft_id, draft.version, review.binding_hash, saved?.authority_binding_hash,
+    saved?.frozen_confirmation?.authority_version_id]);
+  return <EstateSellerConfirmation key={binding} {...props} />;
+}
+
+function EstateSellerConfirmation({review, draft, listingId, onRefresh}: EstateSellerApprovalProps) {
   const [checked, setChecked] = useState(false);
+  const [mandateConfirmed, setMandateConfirmed] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [approval, setApproval] = useState<ApprovalReceipt | null>(null);
@@ -128,9 +139,11 @@ export function EstateSellerApproval({review, draft, listingId, onRefresh}: {
   const licensed = saved?.public_preview?.public_fields.license_terms != null ||
     (saved?.public_preview === undefined && !!draft.content.license_selection);
   const license = licensed ? draft.content.license_selection : undefined;
+  const mandateStatement = saved?.statement_variants?.estate_mandate_authorised;
+  const authorityConfirmed = mandateStatement ? mandateConfirmed : checked;
   useEffect(() => () => {action.current?.abort();}, []);
   async function act() {
-    if (action.current || (!checked && frozen?.state !== 'current')) return;
+    if (action.current || ((!checked || !authorityConfirmed) && frozen?.state !== 'current')) return;
     const controller = new AbortController();
     const same = sessionLifecycle();
     action.current = controller;
@@ -144,7 +157,7 @@ export function EstateSellerApproval({review, draft, listingId, onRefresh}: {
         if (licensed && !license || !draft.draft_id || !saved?.review_hash || !saved.render_hash || !saved.authority_binding_hash || !saved.statement_variants) return;
         const body = estateSellerConfirmation({draftId: draft.draft_id, requestId: key.current,
           reviewHash: saved.review_hash, renderHash: saved.render_hash, bindingHash: saved.authority_binding_hash,
-          variants: saved.statement_variants, license});
+          variants: saved.statement_variants, authorityConfirmed, license});
         const receipt = await confirmEstateSeller(review.authority_version_id, purchaser, body, controller.signal);
         if (!same() || controller.signal.aborted) return;
         if (receipt.approval) {setApproval(receipt.approval);return;}
@@ -169,8 +182,8 @@ export function EstateSellerApproval({review, draft, listingId, onRefresh}: {
   </> : <p>Open the listing in Your listings to continue publishing. <Link className="underline" href="/dashboard/listings">Your listings</Link></p>;
   if (frozen?.state === 'current' && frozen.approval_id && draft.draft_id && saved?.review_hash && saved.render_hash)
     return <RecoveredEstateApproval review={review} draft={draft} onPublished={onRefresh} />;
-  const statement = saved?.statement_variants?.estate_mandate_authorised ?? saved?.statement_variants?.organisation_authorised;
-  if (!statement || !saved?.review_hash) return null;
+  const organisationStatement = saved?.statement_variants?.organisation_authorised;
+  if ((!mandateStatement && !organisationStatement) || !saved?.review_hash) return null;
   return <section className="space-y-3" aria-label="Confirm your authority to sell">
     <ul className="list-disc pl-5">
       <li>I have the rights needed to sell the selected data.</li>
@@ -181,10 +194,12 @@ export function EstateSellerApproval({review, draft, listingId, onRefresh}: {
         <li>I accept the ai.market Marketplace Listing Covenant shown in this review and confirm my authority to do so.</li>
       </> : <li>I confirm the price and license shown in this review.</li>}
       <li>When I publish, the listing fields and my sample choice become public on ai.market. They may be shared with search engines, AI assistants, HuggingFace and other AI discovery systems, and may be used by AI-training crawlers.</li>
-      <li>{statement}</li>
+      {organisationStatement && <li>{organisationStatement}</li>}
     </ul>
     <label className="block"><input type="checkbox" checked={checked} disabled={busy} onChange={event => setChecked(event.target.checked)} /> I confirm all of the above.</label>
-    <button type="button" className="rounded bg-indigo-700 px-3 py-2 text-white disabled:opacity-50" disabled={!checked || busy || licensed && !license} onClick={() => void act()}>
+    {mandateStatement && <label className="block"><input type="checkbox" checked={mandateConfirmed} disabled={busy}
+      onChange={event => setMandateConfirmed(event.target.checked)} /> {mandateStatement}</label>}
+    <button type="button" className="rounded bg-indigo-700 px-3 py-2 text-white disabled:opacity-50" disabled={!checked || !authorityConfirmed || busy || licensed && !license} onClick={() => void act()}>
       {busy ? 'Saving review…' : error ? 'Try again' : 'Confirm seller review'}
     </button>
     {error && <p role="alert">{error}</p>}

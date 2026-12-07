@@ -141,9 +141,10 @@ describe('estate wire and consent', () => {
 
   it.each(['bucket', 'gateway'])('builds exact strict on/off seller confirmations for %s', () => {
     const shared = {draftId: receipt.draft_id, requestId: receipt.import_id, reviewHash: 'a'.repeat(64),
-      renderHash: 'b'.repeat(64), bindingHash: 'c'.repeat(64)};
+      renderHash: 'b'.repeat(64), bindingHash: 'c'.repeat(64), authorityConfirmed: true};
     const solo = {estate_mandate_authorised: 'I am authorised under the reviewed mandate to sell the data covered by this listing.'};
     const company = {organisation_authorised: 'I am authorised to sell this for my organisation'};
+    expect(() => estateSellerConfirmation({...shared, variants: solo, authorityConfirmed: false})).toThrow();
     for (const [variant, variants] of [['estate_mandate_authorised', solo], ['organisation_authorised', company]] as const) {
       const legacy = estateSellerConfirmation({...shared, variants});
       const licensed = estateSellerConfirmation({...shared, variants, license: createStandardSelection(false)});

@@ -19,7 +19,7 @@ export default function PurchaseEvidence({ order, isBuyerOfRecord = false }: { o
       <h2 className="font-semibold">Delivery unavailable</h2>
       {order.listing_notice !== deliveryNotice(order.delivery_access_state) && <p>{deliveryNotice(order.delivery_access_state)}</p>}
     </div>}
-    {(presentation?.state === 'approved' || presentation?.state === 'redacted') && <h2 className="font-semibold">Listing description at purchase</h2>}
+    {!estateZip && (presentation?.state === 'approved' || presentation?.state === 'redacted') && <h2 className="font-semibold">Listing description at purchase</h2>}
     {estateZip && <EstateHashDetails zip={estateZip}/>}
     {presentation?.state === 'redacted' ? <p>{presentation.notice ?? REDACTED_NOTICE}</p>
       : html !== null ? <>

@@ -6,6 +6,11 @@ import EditListingPage from './page';
 import { ToastProvider, useToast } from '@/components/Toast';
 import { ACTION_AUTH_REFRESH } from '@/lib/action-auth-error';
 import { LISTING_ACTION_FALLBACK } from '@/lib/listing-action-error';
+import { nativeClient } from '@/api/connector-seller-settings';
+import { ESTATE_INVENTORY, ESTATE_PRESENTATION } from '@/api/listingAuthority';
+import { EMPTY_LISTING_DRAFT } from '@/api/sellerListingDraft';
+import { useAuthStore } from '@/store/auth';
+import estateInventory from '@/tests/fixtures/estate/public-surface-inventory-estate-v1.json';
 
 const routerPush = vi.hoisted(() => vi.fn());
 const router = vi.hoisted(() => ({ push: routerPush }));
@@ -15,10 +20,15 @@ const listingsApi = vi.hoisted(() => ({
   updateListing: vi.fn(),
   unpublishListing: vi.fn(),
   publishListing: vi.fn(),
+  getListingAccessWindow: vi.fn(),
 }));
-const capabilitiesApi = vi.hoisted(() => ({getSellerWorkspaceCapabilities:vi.fn()}));
+const capabilitiesApi = vi.hoisted(() => ({getSellerWorkspaceCapabilities:vi.fn(), getAuthorityCapabilities: vi.fn(), readAuthorityReview: vi.fn()}));
+const draftApi = vi.hoisted(() => ({readListingDraft: vi.fn()}));
+const gatewayApi = vi.hoisted(() => ({getGatewayListingSource: vi.fn()}));
 vi.mock('@/components/listing/ListingDocumentsEditor', () => ({default: () => null}));
-vi.mock('@/api/sellerWorkspace',()=>capabilitiesApi);
+vi.mock('@/api/sellerWorkspace', async original => ({...await original<typeof import('@/api/sellerWorkspace')>(), ...capabilitiesApi}));
+vi.mock('@/api/sellerListingDraft', async original => ({...await original<typeof import('@/api/sellerListingDraft')>(), ...draftApi}));
+vi.mock('@/api/sellerGateways', async original => ({...await original<typeof import('@/api/sellerGateways')>(), ...gatewayApi}));
 const identityApi = vi.hoisted(() => ({getSellerLegalIdentity:vi.fn(),refreshSellerLegalIdentity:vi.fn(),saveSellerLegalIdentity:vi.fn()}));
 vi.mock('@/api/sellerLegalIdentity',async(importOriginal)=>({...(await importOriginal<typeof import('@/api/sellerLegalIdentity')>()),...identityApi}));
 const knownIdentity={status:'known',source:'stripe_connect',legal_name:'Sam Seller Ltd',jurisdiction:'US',version:4,seller_editable:false};
@@ -66,6 +76,69 @@ describe('EditListingPage', () => {
     cleanup();
     vi.mocked(useToast).mockReset();
     vi.clearAllMocks();
+  });
+
+  it.each(['existing successor', 'reconfirmation receipt'])('keeps the published mandate and pause action with %s', async mode => {
+    const listingId = 'listing-1';
+    const publishedAuthority = 'published-authority';
+    const publishedVersion = 'published-listing-version';
+    const successor = {draft_id: 'successor-draft', authority_version_id: 'successor-authority',
+      listing_id: listingId, base_listing_version_id: publishedVersion, version: 1,
+      content: EMPTY_LISTING_DRAFT, updated_at: '2026-01-01'};
+    const {estate_zip_sha256, authority_document_sha256} = estateInventory.public_fields;
+    const published = {authority_version_id: publishedAuthority, binding_hash: 'published-binding',
+      published: {listing_version_id: publishedVersion, state: 'current', stop_sequence: 0,
+        estate: {effective_deadline: '2027-01-01T00:00:00Z', expired: false, open_ended: true,
+          estate_zip_sha256, authority_document_sha256}}};
+    const previousAuth = useAuthStore.getState();
+    useAuthStore.setState({user: {id: 'estate-seller'} as never, token: 'test-token'});
+    listingsApi.getListing.mockResolvedValue(baseListing);
+    listingsApi.getListingAccessWindow.mockResolvedValue({authority_version_id: publishedAuthority});
+    capabilitiesApi.getAuthorityCapabilities.mockResolvedValue({import_enabled: true, contract_version: 'listing-authority-v1',
+      handoff_versions: [1, 2], estate_import_enabled: true, estate_presentation_version: ESTATE_PRESENTATION,
+      estate_inventory_version: ESTATE_INVENTORY});
+    capabilitiesApi.readAuthorityReview.mockImplementation(async version => version === publishedAuthority ? published : {
+      authority_version_id: successor.authority_version_id, binding_hash: 'successor-binding',
+      public_review: {...estateInventory, public_fields: {...estateInventory.public_fields, title: 'Successor estate draft'}},
+    });
+    gatewayApi.getGatewayListingSource.mockResolvedValue({type: 'gateway'});
+    draftApi.readListingDraft.mockResolvedValueOnce(mode === 'existing successor' ? successor : null);
+    const post = vi.spyOn(nativeClient, 'post');
+    try {
+      render(<EditListingPage/>);
+      const mandate = await screen.findByRole('region', {name: 'Estate mandate'});
+      if (mode === 'reconfirmation receipt') {
+        draftApi.readListingDraft.mockResolvedValueOnce(successor);
+        post.mockResolvedValueOnce({data: {draft_id: successor.draft_id, listing_id: listingId,
+          authority_version_id: successor.authority_version_id}});
+        fireEvent.click(within(mandate).getByRole('button', {name: 'Confirm mandate again'}));
+        fireEvent.click(within(mandate).getByRole('button', {name: 'Confirm mandate again'}));
+        await waitFor(() => expect(post).toHaveBeenCalledWith(
+          `/listing-authority/versions/${publishedAuthority}/estate-reconfirm`,
+          expect.objectContaining({expected_current_version: publishedVersion, confirmed: true}), expect.any(Object)));
+      }
+      await screen.findByRole('heading', {name: 'Successor estate draft'});
+      expect(screen.getAllByRole('region', {name: 'Estate mandate'})).toEqual([mandate]);
+      expect(within(mandate).getByText(/Current until/)).toBeTruthy();
+      expect(within(mandate).getByText('Show details').closest('details')?.open).toBe(false);
+      fireEvent.click(await screen.findByRole('button', {name: 'Pause sales'}));
+      await waitFor(() => expect(listingsApi.unpublishListing).toHaveBeenCalledExactlyOnceWith(listingId));
+      post.mockResolvedValueOnce({data: {receipt: 'withdrawal', cutoff_at: '2026-12-08T00:00:00Z', authority_version_id: publishedAuthority}});
+      fireEvent.click(within(mandate).getByRole('button', {name: 'Withdraw mandate'}));
+      fireEvent.click(within(mandate).getByRole('button', {name: 'Withdraw mandate'}));
+      expect(await within(mandate).findByRole('status')).toBeTruthy();
+      expect(post).toHaveBeenLastCalledWith(
+        `/listing-authority/versions/${publishedAuthority}/estate-withdraw`,
+        expect.objectContaining({expected_current_version: publishedVersion, reason: 'mandate_withdrawn'}), expect.any(Object));
+    } finally {
+      cleanup();
+      useAuthStore.setState(previousAuth);
+      post.mockRestore();
+      capabilitiesApi.getAuthorityCapabilities.mockReset();
+      capabilitiesApi.readAuthorityReview.mockReset();
+      gatewayApi.getGatewayListingSource.mockReset();
+      draftApi.readListingDraft.mockReset();
+    }
   });
 
   it('shows the unchanged DRAFT_IN_PROGRESS sentence when updating a published description is refused',async()=>{
