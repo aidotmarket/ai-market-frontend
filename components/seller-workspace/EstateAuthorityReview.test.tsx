@@ -3,6 +3,8 @@ import {File as NodeFile} from 'node:buffer';
 import {createHash, webcrypto} from 'node:crypto';
 import {act, cleanup, fireEvent, render, screen, waitFor, within} from '@testing-library/react';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
+import PublicListingPage from '@/app/listings/[slug]/page';
+import {ListingUnavailable} from '@/lib/listing-http-status';
 import {EstateSampleLink} from '@/app/listings/[slug]/SampleFiles';
 import {nativeClient} from '@/api/connector-seller-settings';
 import {ESTATE_INVENTORY, ESTATE_PRESENTATION, type EstateSample} from '@/api/listingAuthority';
@@ -21,7 +23,14 @@ import PurchaseEvidence from '@/components/orders/PurchaseEvidence';
 import type {BuyerOrderDetail} from '@/types';
 
 const wire = vi.hoisted(() => ({
-  capabilities: vi.fn(), consume: vi.fn(), gateways: vi.fn(), gateway: vi.fn(), files: vi.fn(), draft: vi.fn(), import: vi.fn(),
+  publicListing: vi.fn(), capabilities: vi.fn(), consume: vi.fn(), gateways: vi.fn(), gateway: vi.fn(), files: vi.fn(), draft: vi.fn(), import: vi.fn(),
+}));
+vi.mock('next/headers', () => ({headers: async () => new Headers()}));
+vi.mock('@/lib/api', async original => ({
+  ...await original<typeof import('@/lib/api')>(), fetchPublicListing: wire.publicListing,
+}));
+vi.mock('@/components/BuyButton', () => ({
+  default: ({disabledReason}: {disabledReason?: string}) => <p>{disabledReason ?? 'Purchase available'}</p>,
 }));
 vi.mock('@/api/sellerWorkspace', async original => ({
   ...await original<typeof import('@/api/sellerWorkspace')>(),
@@ -247,6 +256,23 @@ describe('estate publication and expiry', () => {
     fireEvent.click(within(details).getByRole('button', {name: 'Copy Estate ZIP SHA-256'}));
     expect(copy.mock.calls).toEqual([[fields.authority_document_sha256], [fields.estate_zip_sha256]]);
     await screen.findByRole('status', {name: ''});
+  });
+
+  it('uses the exact covered presentation on the public listing and follows a withdrawn read to 404', async () => {
+    const {date_from: start, ...card} = fields.estate_card;
+    wire.publicListing.mockResolvedValueOnce({...inventory, id: listingId, slug: 'reviewed-estate',
+      public_fields: {...fields, estate_card: card, title: 'Reviewed estate', description: 'The reviewed public description.',
+        price: '10.00', license: 'Standard licence'}});
+    render(await PublicListingPage({params: Promise.resolve({slug: 'reviewed-estate'})}));
+    expect(screen.getByRole('heading', {name: 'Reviewed estate'})).toBeTruthy();
+    expect(screen.getByText('The reviewed public description.')).toBeTruthy();
+    expect(screen.getByText(card.date_until)).toBeTruthy();
+    expect(screen.queryByText(start)).toBeNull();
+    expect(screen.getByRole('button', {name: 'Download sample.csv'})).toBeTruthy();
+    expect(screen.getByText('Show details').closest('details')?.open).toBe(false);
+
+    wire.publicListing.mockRejectedValueOnce(new ListingUnavailable(404));
+    await expect(PublicListingPage({params: Promise.resolve({slug: 'reviewed-estate'})})).rejects.toThrow('404');
   });
 
   it('does not send reconfirmation until the seller explicitly confirms and uses the committed listing version', async () => {

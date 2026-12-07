@@ -77,8 +77,9 @@ export function EstateSampleLink({listingId, name}: {listingId: string; name: 's
       const anchor = document.createElement('a');
       anchor.href = url;
       anchor.download = name;
-      anchor.click();
-      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      document.body.append(anchor);
+      try {anchor.click();}
+      finally {anchor.remove();window.setTimeout(() => URL.revokeObjectURL(url), 1000);}
     } catch {setError(true);}
     finally {setBusy(false);}
   }

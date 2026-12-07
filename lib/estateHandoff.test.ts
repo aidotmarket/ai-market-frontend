@@ -6,7 +6,8 @@ import {deflateRawSync} from 'node:zlib';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import {ESTATE_INVENTORY, ESTATE_PRESENTATION, estateSellerConfirmation, readEstatePresentation} from '@/api/listingAuthority';
 import {createStandardSelection} from '@/api/listingLicenses';
-import {estateAvailable} from '@/api/sellerWorkspace';
+import {nativeClient} from '@/api/connector-seller-settings';
+import {estateAvailable, importAuthorityDraft, type AuthorityImportRequest} from '@/api/sellerWorkspace';
 import {useAuthStore} from '@/store/auth';
 import handoffs from '@/tests/fixtures/estate/estate_handoff_v2.json';
 import mandate from '@/tests/fixtures/estate/estate_mandate_utc_v1.json';
@@ -76,6 +77,16 @@ describe('estate wire and consent', () => {
       gateway.encoded + 'AAAA', gateway.encoded.slice(0, -4)]) {
       await expect(decodeHandoff(fragment)).rejects.toBeInstanceOf(HandoffError);
     }
+  });
+
+  it('accepts native-sized uncompressed blocks at the exact encoded ceiling', async () => {
+    const raw = JSON.stringify(gateway.handoff);
+    const encoded = (size: number) => deflateRawSync(raw.padEnd(size), {level: 0}).toString('base64url');
+    const exact = MAX_ENCODED * 3 / 4 - 5; // a single raw DEFLATE stored-block header
+    expect(encoded(exact - 1)).toHaveLength(MAX_ENCODED - 1);
+    expect(encoded(exact)).toHaveLength(MAX_ENCODED);
+    for (const size of [exact - 1, exact]) await expect(decodeHandoff(encoded(size))).resolves.toEqual(gateway.handoff);
+    await expect(decodeHandoff(encoded(exact + 1))).rejects.toBeInstanceOf(HandoffError);
   });
 
   it('clears a clipped link before asynchronous decoding and keeps only a plain retry signal', async () => {
@@ -169,6 +180,21 @@ describe('estate custody and publication projection', () => {
     }
     vi.setSystemTime(expires);
     expect(readEstateSampleLocator('seller', '/dashboard/seller-workspace', receipt.draft_id)).toBeNull();
+  });
+
+  it('measures the JSON import body independently of the raw sample upload ceiling', async () => {
+    const body: AuthorityImportRequest = {contract_version: 'listing-authority-v1', handoff: gateway.encoded,
+      idempotency_key: receipt.import_id, account_id: receipt.draft_id, account_confirmed: true, target_confirmed: true,
+      target: {type: 'gateway', gateway_id: receipt.draft_id, file_ids: [''], expected_metadata_revision: 23, delivery_name: 'estate.zip'}};
+    const base = new TextEncoder().encode(JSON.stringify({...body, csrf: '0'.repeat(64)})).length;
+    const post = vi.spyOn(nativeClient, 'post').mockResolvedValue({data: receipt});
+    useAuthStore.setState({user: {id: receipt.draft_id} as never, token: 'test-token'});
+    if (body.target.type !== 'gateway') throw new Error('Expected Gateway target');
+    body.target.file_ids = ['x'.repeat(MAX_EXPANDED - base)];
+    await expect(importAuthorityDraft(body)).resolves.toEqual(receipt);
+    body.target.file_ids = ['x'.repeat(MAX_EXPANDED - base + 1)];
+    await expect(importAuthorityDraft(body)).rejects.toThrow('AUTHORITY_REQUEST_TOO_LARGE');
+    expect(post).toHaveBeenCalledOnce();
   });
 
   it('accepts exclusive midnight UTC, rejects an inclusive or invalid mandate boundary', () => {

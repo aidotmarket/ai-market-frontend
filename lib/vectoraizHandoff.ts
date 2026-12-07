@@ -388,6 +388,7 @@ export function estateMessage(error: unknown): string {
     AUTHORITY_SAMPLE_MISMATCH: 'The selected file differs from the reviewed sample.',
     AUTHORITY_SAMPLE_FORMAT: 'This file could not be read as reviewed text or comma-separated values. Choose the file exported by vectorAIz.',
     AUTHORITY_SAMPLE_REQUIRED: 'Choose the reviewed sample before continuing.',
+    AUTHORITY_REQUEST_TOO_LARGE: 'The listing link is too large to open. Review a shorter description in vectorAIz and open a fresh link.',
     AUTHORITY_SAMPLE_TOO_LARGE: 'The reviewed sample is too large to upload. Choose a smaller sample in vectorAIz and review the listing again.',
     AUTHORITY_MANDATE_NOT_CURRENT: 'The mandate is no longer current.',
     AUTHORITY_LISTING_STOPPED: 'The mandate has been withdrawn. Renew it in vectorAIz before publishing again.',

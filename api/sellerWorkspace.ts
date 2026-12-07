@@ -464,7 +464,14 @@ export async function changeEstateMandate(versionId: string, listingVersion: str
   );
 }
 
-export async function importAuthorityDraft(body:AuthorityImportRequest){const {nativeWrite}=await import('./connector-seller-settings');return nativeWrite<AuthorityImportReceipt>('/listing-authority/imports',body);}
+export async function importAuthorityDraft(body: AuthorityImportRequest) {
+  // The import router has a separate JSON body limit. Include the 64-character
+  // CSRF field added by nativeWrite when measuring the wire request.
+  const bytes = new TextEncoder().encode(JSON.stringify({...body, csrf: '0'.repeat(64)})).length;
+  if (bytes > 64 * 1024) throw new Error('AUTHORITY_REQUEST_TOO_LARGE');
+  const {nativeWrite} = await import('./connector-seller-settings');
+  return nativeWrite<AuthorityImportReceipt>('/listing-authority/imports', body);
+}
 export async function readAuthorityReview(id:string){const {nativeRead}=await import('./connector-seller-settings');return nativeRead<AuthorityReview>('/listing-authority/versions/'+encodeURIComponent(id)+'/review');}
 export async function confirmAuthorityReview(review:AuthorityReview,kind:'native'|'purchaser',key:string){
   const {nativeWrite}=await import('./connector-seller-settings');
@@ -476,8 +483,7 @@ export async function confirmAuthorityReview(review:AuthorityReview,kind:'native
 }
 
 export async function setEstateWorkspaceVisibility(listingId: string, versionId: string, listed: boolean, key: string) {
-  const {nativeWrite} = await import('./connector-seller-settings');
-  const result = await nativeWrite<{listing_id: string; listing_version_id: string; status: string}>(
+  const {data: result} = await api.post<{listing_id: string; listing_version_id: string; status: string}>(
     `/seller-workspace/listing-publications/${encodeURIComponent(listingId)}/visibility`, {
       request_id: key, expected_status: listed ? 'unlisted' : 'published', listed,
     });

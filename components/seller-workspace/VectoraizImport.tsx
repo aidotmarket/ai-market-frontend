@@ -2,6 +2,7 @@
 
 import {useEffect,useRef,useState} from 'react';
 import Link from 'next/link';
+import ReactMarkdown from 'react-markdown';
 import {useAuthStore} from '@/store/auth';
 import {sessionLifecycle} from '@/api/connector-seller-settings';
 import {authorityAvailable,estateAvailable,getAuthorityCapabilities,importAuthorityDraft,listSellerWorkspaceConnections,listWorkspaceObjects,type AuthorityImportRequest,type AuthorityImportReceipt,type AuthorityTarget,type SellerWorkspaceConnection} from '@/api/sellerWorkspace';
@@ -100,7 +101,7 @@ export default function VectoraizImport({mode='bucket',gatewayId,onEstate}:{mode
         setGateways(list);setChoice(list.length===1?list[0].gateway_id:'');
       }
       } catch (failure) {
-        if (same() && generation === run.current) setError(isEstate(item.handoff) ? estateMessage(failure) : authorityMessage(failure));
+        if (same() && generation === run.current) setError(isEstate(item.handoff) ? estateMessage(failure) : authorityMessage(failure) + ' Open the link from vectorAIz again to retry.');
       }
     }).catch(cause=>{if(same()&&generation===run.current)setError(authorityMessage(cause)+' Open the link from vectorAIz again to retry.');});
     return()=>{++run.current;abort.current?.abort();};
@@ -239,12 +240,15 @@ export default function VectoraizImport({mode='bucket',gatewayId,onEstate}:{mode
       }
     }
   }
-  if(!account||bootstrap.current?.account!==account)return null;
   // A durable draft reference takes precedence once the backend supplies it.
   const draftVersion=store?.loaded?store.draft?.authority_version_id:gatewayDraft===null?null:gatewayDraft?.authority_version_id;
   const currentDraft=store?.loaded?store.draft:gatewayDraft;
   const matchingReceipt=receipt&&(currentDraft?.draft_id===receipt.draft_id)?receipt:null;
   const reviewVersion=restoreAllowed.current?(draftVersion!==undefined?draftVersion:matchingReceipt?.authority_version_id):null;
+  useEffect(() => {
+    if (!pending && !importReadPending && !reviewVersion) onEstate?.(false);
+  }, [pending, importReadPending, reviewVersion, onEstate]);
+  if(!account||bootstrap.current?.account!==account)return null;
   if(receipt&&!pending&&importReadPending)return <section className="space-y-3 rounded border bg-white p-4"><h2>Imported from vectorAIz</h2>
     <p>Your import succeeded. Load your saved draft to review it before publishing.</p>
     {error&&<p role="alert">{error}</p>}
@@ -253,7 +257,7 @@ export default function VectoraizImport({mode='bucket',gatewayId,onEstate}:{mode
   if(reviewVersion&&!pending)return <section className="space-y-3 rounded border bg-white p-4"><h2>Imported from vectorAIz</h2>
     <p>Your private draft is saved. Review it before publishing.</p>
     {matchingReceipt?.listing_id&&<Link className="underline" href={'/dashboard/listings/'+encodeURIComponent(matchingReceipt.listing_id)+'/edit'}>Continue editing the listing</Link>}
-    <PurchaserReview versionId={reviewVersion} identityTerms={terms.split('\n').filter(Boolean)} draft={currentDraft}
+    <PurchaserReview key={currentDraft?.draft_id} versionId={reviewVersion} identityTerms={matchingReceipt ? terms.split('\n').filter(Boolean) : []} draft={currentDraft}
       listingId={currentDraft?.listing_id ?? matchingReceipt?.listing_id} onEstate={onEstate}
       sample={matchingReceipt?.import_id === sample?.importId ? sample : readEstateSampleLocator(account, routeFor(mode), currentDraft?.draft_id)}/>
 
@@ -273,7 +277,13 @@ export default function VectoraizImport({mode='bucket',gatewayId,onEstate}:{mode
       seller_label:h.draft.seller_label, display_text:h.draft.display_text,
       sample_decision:h.sample.mode, sample_name:h.sample.mode==='standalone' ? h.sample.name : undefined}} /> : <p>{VECTOR_ATTESTATION}</p>}
     <p>This link is a draft to review. It does not prove who created the pack.</p>
-    <dl>{Object.entries(h.draft).map(([key,value])=><div key={key}><dt>{key}</dt><dd className="whitespace-pre-wrap break-words">{value||'Empty'}</dd></div>)}</dl>
+    {estate ? <dl>
+      <div><dt>Title</dt><dd>{h.draft.title}</dd></div>
+      <div><dt>Description</dt><dd><ReactMarkdown disallowedElements={['img']}>{h.draft.description}</ReactMarkdown></dd></div>
+      <div><dt>Category</dt><dd>{h.draft.category}</dd></div>
+      <div><dt>Tags</dt><dd>{h.draft.tags}</dd></div>
+      {h.draft.brief && <div><dt>Private brief</dt><dd><ReactMarkdown disallowedElements={['img']}>{h.draft.brief}</ReactMarkdown></dd></div>}
+    </dl> : <dl>{Object.entries(h.draft).map(([key,value])=><div key={key}><dt>{key}</dt><dd className="whitespace-pre-wrap break-words">{value||'Empty'}</dd></div>)}</dl>}
     {store?.draft&&<details><summary>Your existing draft</summary><dl>{Object.entries(store.draft.content).filter(([,v])=>typeof v==='string').map(([key,v])=><div key={key}><dt>{key}</dt><dd>{String(v)}</dd></div>)}</dl></details>}
     <p>{estate && h.successor ? 'This review creates a new private draft for your existing listing.' :
       'A new private draft will be created. An unpublished vectorAIz import can be replaced. Finish any ordinary website listing in progress in Seller Workspace before importing.'}</p>
