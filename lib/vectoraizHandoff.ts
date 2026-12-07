@@ -17,6 +17,8 @@ export const VECTOR_ATTESTATION = 'The seller attests: chunks, embeddings and me
 export const DRAFT_IN_PROGRESS = 'You already have a listing in progress. Open Seller Workspace and finish it before importing again.';
 const STASH = 'aim.vectoraiz.handoff.v1';
 const RECEIPT = 'aim.vectoraiz.receipt.v1';
+const ESTATE_SAMPLE_STASH = 'aim.vectoraiz.estate-sample.v1';
+let captureFailure: {account: string | null; route: string; expires: number} | null = null;
 const UUID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
 const SHA = /^[0-9a-f]{64}$/;
 export class HandoffError extends Error { constructor(){super('Export the listing again from vectorAIz, then open the new link.');} }
@@ -205,7 +207,20 @@ let capturing:Promise<void>=Promise.resolve();
 let captureGeneration=0;
 export const HANDOFF_CAPTURED='vectoraiz-handoff-captured';
 declare global { interface Window { __vectoraizEntry?: {fragment:string;route:string}; } }
-export function clearHandoff(){++captureGeneration;try{sessionStorage.removeItem(STASH);}catch{/* Storage may be unavailable. */}}
+export function clearHandoff() {
+  ++captureGeneration;
+  captureFailure = null;
+  try {
+    sessionStorage.removeItem(STASH);
+    sessionStorage.removeItem(ESTATE_SAMPLE_STASH);
+  } catch {/* Storage may be unavailable. */}
+}
+export function takeHandoffFailure(account: string, route: string) {
+  const prior = captureFailure;
+  if (!prior || prior.route !== route) return false;
+  captureFailure = null;
+  return (prior.account === null || prior.account === account) && prior.expires > Date.now();
+}
 export function captureHandoff():Promise<void>{
   if(typeof window==='undefined')return capturing;
   const entry=window.__vectoraizEntry;delete window.__vectoraizEntry;
@@ -218,11 +233,14 @@ export function captureHandoff():Promise<void>{
   const route=entry?.route??window.location.pathname;
   capturing=(async()=>{try{
     if(!['/dashboard/seller-workspace','/dashboard/gateways'].includes(route))return;
-    if(fragment.length>MAX_ENCODED+4||!fragment.startsWith('#vz='))return;
+    if(fragment.length>MAX_ENCODED+4||!fragment.startsWith('#vz='))fail();
     const encoded=fragment.slice(4), handoff=await decodeHandoff(encoded);
-    if((isBucket(handoff)?'/dashboard/seller-workspace':'/dashboard/gateways')!==route||generation!==captureGeneration)return;
+    if(generation!==captureGeneration)return;
+    if((isBucket(handoff)?'/dashboard/seller-workspace':'/dashboard/gateways')!==route)fail();
     sessionStorage.setItem(STASH,JSON.stringify({encoded,expires:Date.now()+HANDOFF_TTL,account,route,key:crypto.randomUUID()}));
-  }catch{/* Never retain or report an invalid payload. */}})();
+  }catch{
+    if (generation === captureGeneration) captureFailure = {account, route, expires: Date.now() + HANDOFF_TTL};
+  }})();
   window.dispatchEvent(new Event(HANDOFF_CAPTURED));
   return capturing;
 }
@@ -251,6 +269,40 @@ export function readAuthorityReceipt(account:string):AuthorityImportReceipt|null
       (receipt.listing_id===null||UUID.test(receipt.listing_id))?receipt:null;
   }catch{return null;}
 }
+type StandaloneSample = Extract<EstateSample, {mode: 'standalone'}>;
+export type EstateSampleLocator = {importId: string; commitment: StandaloneSample};
+
+// Keep only the reviewed sample commitment, never its bytes, the ZIP, a name
+// typed by the seller, or the full handoff after import.
+export function saveEstateSampleLocator(pending: PendingHandoff, receipt: AuthorityImportReceipt) {
+  if (!isEstate(pending.handoff) || pending.handoff.sample.mode !== 'standalone' || pending.expires <= Date.now()) return;
+  try {
+    sessionStorage.setItem(ESTATE_SAMPLE_STASH, JSON.stringify({
+      account: pending.account, expires: pending.expires, route: pending.route,
+      importId: receipt.import_id, draftId: receipt.draft_id, sample: pending.handoff.sample,
+    }));
+  } catch {/* The current review still has the commitment. */}
+}
+
+export function readEstateSampleLocator(account: string, route: string, draftId?: string | null): EstateSampleLocator | null {
+  if (!draftId) return null;
+  try {
+    const raw = sessionStorage.getItem(ESTATE_SAMPLE_STASH);
+    if (!raw || raw.length > 1024) return null;
+    const value = JSON.parse(raw);
+    if (value.account !== account || value.route !== route || !integer(value.expires) || value.expires <= Date.now() ||
+        value.expires > Date.now() + HANDOFF_TTL || value.draftId !== draftId || !uuid(value.importId)) return null;
+    const sample = record(value.sample);
+    exact(sample, ['mode', 'name', 'size', 'sha256']);
+    if (sample.mode !== 'standalone' || !oneOf(sample.name, ['sample.txt', 'sample.csv']) || !artifact(sample)) return null;
+    return {importId: value.importId, commitment: sample as StandaloneSample};
+  } catch {return null;}
+}
+
+export function forgetEstateSampleLocator() {
+  try {sessionStorage.removeItem(ESTATE_SAMPLE_STASH);} catch {/* There is no retained locator. */}
+}
+
 export function useHandoffBoundary(){
   // This security boundary intentionally sanitizes the external URL during
   // render, before the layout can render an error or schedule a redirect.

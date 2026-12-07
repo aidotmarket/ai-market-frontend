@@ -1,28 +1,29 @@
 'use client';
 
 import {useEffect,useRef,useState} from 'react';
+import ReactMarkdown from 'react-markdown';
 import Link from 'next/link';
 import {useOptionalSellerListingDraft} from '@/components/seller-workspace/SellerListingDraftStore';
 import {useAuthStore} from '@/store/auth';
 import {sessionLifecycle} from '@/api/connector-seller-settings';
-import {authorityAvailable,estateAvailable,getAuthorityCapabilities,readAuthorityReview,confirmAuthorityReview,type AuthorityReview} from '@/api/sellerWorkspace';
-import {ESTATE_PRESENTATION} from '@/api/listingAuthority';
+import {authorityAvailable,getAuthorityCapabilities,readAuthorityReview,confirmAuthorityReview,type AuthorityReview} from '@/api/sellerWorkspace';
+import {ESTATE_PRESENTATION,isEstateCapability} from '@/api/listingAuthority';
 import {readListingDraft, type SavedListingDraft} from '@/api/sellerListingDraft';
 import type {EstateReconfirmationReceipt} from '@/api/sellerWorkspace';
-import EstateAuthorityReview, {EstateMandateReview, EstatePrivateNames, EstateEditLink} from '@/components/seller-workspace/EstateAuthorityReview';
+import EstateAuthorityReview, {EstateMandateReview, EstatePrivateNames, EstateEditLink, EstateTermsEditor} from '@/components/seller-workspace/EstateAuthorityReview';
 import {EstateSellerApproval} from '@/components/seller-workspace/SellerApproval';
-import {EstateTermsEditor} from '@/components/seller-workspace/SavedListingEditor';
-import {VECTOR_ATTESTATION,authorityCode,authorityMessage,estateIdentityIssue,estateMessage,identityMatches} from '@/lib/vectoraizHandoff';
+import {VECTOR_ATTESTATION,authorityCode,authorityMessage,estateIdentityIssue,estateMessage,forgetEstateSampleLocator,identityMatches,type EstateSampleLocator} from '@/lib/vectoraizHandoff';
 
 /** Owner-only review. Nothing from this component is passed to company approval. */
 const publicLabels:Record<string,string>={title:'Title',description:'Description',category:'Category',tags:'Tags',price:'Price (USD)',license:'Licence',buyer_approval_required:'Buyer approval required',seller_attestation:'Seller attestation',object_count:'Files',file_size_bytes:'Download size (bytes)',formats_available:'Formats'};
 const publicValue=(value:unknown):string=>typeof value==='boolean'?(value?'Yes':'No'):Array.isArray(value)?value.map(publicValue).join(', '):value===null?'Unknown':typeof value==='object'?JSON.stringify(value):String(value);
-export default function PurchaserReview({versionId, identityTerms = [], draft, listingId, onEstate, onReconfirmed}: {
+export default function PurchaserReview({versionId, identityTerms = [], draft, listingId, onEstate, onReconfirmed, sample}: {
   versionId?: string | null;
   identityTerms?: string[];
   draft?: SavedListingDraft | null;
   listingId?: string | null;
   onEstate?: (value: boolean) => void;
+  sample?: EstateSampleLocator | null;
   onReconfirmed?: (receipt: EstateReconfirmationReceipt) => void;
 }) {
   const store=useOptionalSellerListingDraft();
@@ -36,9 +37,10 @@ export default function PurchaserReview({versionId, identityTerms = [], draft, l
   const [estateEnabled,setEstateEnabled]=useState(false);
   const [knownEstate,setKnownEstate]=useState(false);
   const [editedDraft,setEditedDraft]=useState<SavedListingDraft|null>(null);
-  const [successor,setSuccessor]=useState<EstateReconfirmationReceipt|null>(null);
+  const [successor,setSuccessor]=useState<{account:string|undefined; entry:string|null|undefined; receipt:EstateReconfirmationReceipt}|null>(null);
   const isEstate = review?.public_review?.presentation_version === ESTATE_PRESENTATION || !!review?.published?.estate;
-  const locator = successor?.authority_version_id ?? versionId;
+  const successorReceipt = successor?.account === account && successor?.entry === versionId ? successor?.receipt : undefined;
+  const locator = successorReceipt?.authority_version_id ?? versionId;
   const [native,setNative]=useState(false),[purchaser,setPurchaser]=useState(false);
   const [terms,setTerms]=useState(identityTerms.join('\n'));
   const [warningsAccepted,setWarningsAccepted]=useState(false);
@@ -53,13 +55,13 @@ export default function PurchaserReview({versionId, identityTerms = [], draft, l
     void (async()=>{try{
       const caps=await getAuthorityCapabilities();if(run!==generation.current||!same()||!authorityAvailable(caps))return;
       setEnabled(true);
-      setEstateEnabled(estateAvailable(caps));
+      setEstateEnabled(isEstateCapability(caps));
       const value=await readAuthorityReview(locator);
       if(run===generation.current&&same()){
         acceptReview(value);
-        if (successor) {
+        if (successorReceipt) {
           const saved = await readListingDraft();
-          if (run===generation.current && same() && saved?.draft_id === successor.draft_id) setEditedDraft(saved);
+          if (run===generation.current && same() && saved?.draft_id === successorReceipt.draft_id) setEditedDraft(saved);
         }
       }
     }catch(cause){if(run===generation.current&&same())void refusal(cause);}})();
@@ -111,25 +113,33 @@ export default function PurchaserReview({versionId, identityTerms = [], draft, l
   if (review?.published) return review.published.estate && estateEnabled ?
     <EstateMandateReview key={review.authority_version_id} review={review} onReconfirmed={receipt => {
       if (listingId && receipt.listing_id !== listingId) return;
-      setSuccessor(receipt);
+      setSuccessor({account,entry:versionId,receipt});
       setTerms('');
       onReconfirmed?.(receipt);
       if (store) void store.reload().catch(() => undefined);
     }} /> : null;
   const estateDraft = editedDraft ?? draft;
   const privacyIssue = isEstate && view ? estateIdentityIssue(localTerms, view.door_host, view.files.map(file => file.delivery_name)) : null;
-  if (isEstate && review) {
-    const fields = review.public_review.public_fields;
+  if (isEstate && review?.public_review) {
+    const fields = review.seller_review?.public_preview?.public_fields ?? review.public_review.public_fields;
     const needsNative = !review.native_confirmed;
     const needsPurchaser = !!view && !review.purchaser_confirmed;
     return <section aria-label="Estate listing review" className="space-y-3 rounded border bg-white p-4">
       <h2 className="text-lg font-semibold">Review your estate listing</h2>
+      {typeof fields.title === 'string' && <h3 className="font-semibold">{fields.title}</h3>}
+      {typeof fields.description === 'string' && <ReactMarkdown disallowedElements={['img']}>{fields.description}</ReactMarkdown>}
+      <dl>
+        {(typeof fields.price === 'string' || typeof fields.price === 'number') && <div><dt>Price (USD)</dt><dd>{fields.price || 'Set a price in Edit listing terms.'}</dd></div>}
+        {typeof fields.category === 'string' && <div><dt>Category</dt><dd>{fields.category}</dd></div>}
+        {typeof fields.license === 'string' && fields.license && <div><dt>Licence</dt><dd>{fields.license}</dd></div>}
+        {fields.buyer_approval_required === true && <div><dt>Purchase requests</dt><dd>You review requests before buyers can purchase.</dd></div>}
+      </dl>
       <EstateAuthorityReview fields={fields} />
       {view && <div className="space-y-2">
         <h3 className="font-semibold">Names your buyer will see</h3>
         <p>Gateway address {view.door_host ?? 'could not be verified'}</p>
         <ul>{view.files.map(file => <li key={file.file_id}>{file.delivery_name} · {file.size_bytes} bytes</li>)}</ul>
-        <EstatePrivateNames value={terms} onChange={setTerms}/>
+        <EstatePrivateNames value={terms} disabled={busy} onChange={setTerms}/>
         {privacyIssue && <p role="status">{privacyIssue}</p>}
       </div>}
       {error && <p role="alert">{error}</p>}
@@ -147,12 +157,15 @@ export default function PurchaserReview({versionId, identityTerms = [], draft, l
           if (store) void store.reload().catch(() => undefined);
           void refresh();
         }}/>}
-        {review.seller_review?.blocked && <p role="status">{estateMessage(new Error(review.seller_review.blocked))}</p>}
-        {review.seller_review?.blocked === 'AUTHORITY_SAMPLE_MISMATCH' && <p>Open the listing link again in vectorAIz to choose the reviewed sample.</p>}
+        {review.seller_review?.blocked === 'AUTHORITY_SAMPLE_MISMATCH' && sample ? <EstateAuthorityReview sample={sample.commitment}
+          importId={sample.importId} onVerified={() => {forgetEstateSampleLocator();void refresh();}}/> :
+          review.seller_review?.blocked && <p role="status">{review.seller_review.blocked === 'AUTHORITY_SAMPLE_MISMATCH'
+            ? 'The reviewed sample still needs to be uploaded. Open the listing link again in vectorAIz to choose it.'
+            : estateMessage(new Error(review.seller_review.blocked))}</p>}
         {review.seller_review?.blocked === 'AUTHORITY_REVIEW_REQUIRED' && <EstateEditLink />}
         {estateDraft && <EstateSellerApproval key={JSON.stringify([review.binding_hash, review.seller_review?.authority_binding_hash,
           review.seller_review?.frozen_confirmation?.authority_version_id])} review={review} draft={estateDraft}
-          listingId={successor?.listing_id ?? listingId} onRefresh={() => void refresh()}/>}
+          listingId={successorReceipt?.listing_id ?? listingId ?? estateDraft.listing_id} onRefresh={() => void refresh()}/>}
       </>}
       <button type="button" disabled={busy} onClick={() => void refresh()} className="underline">Refresh review</button>
     </section>;
@@ -161,7 +174,7 @@ export default function PurchaserReview({versionId, identityTerms = [], draft, l
     {error && <p role="alert">{error}</p>}
     <button type="button" disabled={busy} onClick={() => void refresh()} className="underline">{error ? 'Try again' : 'Refresh review'}</button>
   </section> : null;
-  const publicStrings=Object.values(review?.public_review.public_fields??{}).filter((v):v is string=>typeof v==='string');
+  const publicStrings=Object.values(review?.public_review?.public_fields??{}).filter((v):v is string=>typeof v==='string');
   const blocked=identityMatches(localTerms,[...publicStrings,...(view?[view.door_host??'',...view.files.map(f=>f.delivery_name)]:[])]);
   const warnings=view?.files.flatMap(f=>f.columns.map(c=>c.name)).filter((name):name is string=>typeof name==='string').filter(name=>identityMatches(localTerms,[name]).length||/confidential|client|project/i.test(name))??[];
   return <section aria-label="vectorAIz review" className="space-y-3 rounded border bg-white p-4">
@@ -170,7 +183,7 @@ export default function PurchaserReview({versionId, identityTerms = [], draft, l
     {error&&<p role="alert">{error}</p>}
     {superseded&&<Link href="/dashboard/seller-workspace" className="underline">Open current draft</Link>}
     <button type="button" disabled={busy||superseded} onClick={()=>void refresh()} className="rounded border px-3 py-2">Refresh review</button>
-    {review&&<>
+    {review?.public_review&&<>
       <h3 className="font-semibold">What everyone can see</h3>
       <dl>{Object.entries(review.public_review.public_fields).map(([key,value])=><div key={key}><dt>{publicLabels[key]??key.replaceAll('_',' ')}</dt><dd className="whitespace-pre-wrap break-words">{publicValue(value)}</dd></div>)}</dl>
       <label className="block">Names to keep private (one per line)

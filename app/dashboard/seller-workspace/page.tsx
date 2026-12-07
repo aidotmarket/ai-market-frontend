@@ -619,7 +619,7 @@ export default function SellerWorkspacePage() {
   }
 
   const [estateReview, setEstateReview] = useState(false);
-  const estatePanel = estateReview && ['listing', 'data', 'review', 'publish'].includes(view);
+  const estatePanel = estateReview && ['listing', 'data', 'license', 'review', 'publish'].includes(view);
   const showSavedData = capabilities?.master.enabled && capabilities.sources?.enabled && capabilities.sources.status === 'available';
   const showSavedListing = capabilities?.master.enabled && capabilities.drafts?.enabled && capabilities.drafts.status === 'available';
 
@@ -634,7 +634,7 @@ export default function SellerWorkspacePage() {
     <div className="space-y-6">
       <WorkspaceOverview connections={currentConnections} view={view} onViewChange={navigate} />
       <WorkspacePanel active={!estatePanel && view === 'data'} showReloadOnError crashPanel={showSavedData ? 'SavedWorkspaceData' : 'WorkspaceData'}>{showSavedData ? <SavedWorkspaceData connections={connections} enabled={isStorageDiscoveryAvailable(capabilities)} sampleLimits={DEFAULT_SAMPLE_LIMITS} /> : <WorkspaceData connections={connections} enabled={capabilities !== null && isStorageDiscoveryAvailable(capabilities)} />}</WorkspacePanel>
-      <WorkspacePanel active={view === 'license'} showReloadOnError crashPanel="SavedLicenseStep"><SavedLicenseStep /></WorkspacePanel>
+      <WorkspacePanel active={!estatePanel && view === 'license'} showReloadOnError crashPanel="SavedLicenseStep"><SavedLicenseStep /></WorkspacePanel>
       <WorkspacePanel active={!estatePanel && view === 'publish'}><GuidedPublishStep active={!estatePanel && view === 'publish'} /></WorkspacePanel>
       <WorkspacePanel active={!estatePanel && view === 'listing'} showReloadOnError crashPanel={showSavedListing ? 'SavedListingEditor' : 'SellerListingEditor'}>{showSavedListing ? <SavedListingEditor active={!estatePanel && view === 'listing'} assistant={capabilities.listing_assistant?.enabled && capabilities.listing_assistant.status === 'available' ? listingAssistant : undefined} /> : <SellerListingEditor active={!estatePanel && view === 'listing'} assistant={capabilities?.master.enabled && capabilities.listing_assistant?.enabled && capabilities.listing_assistant.status === 'available' ? listingAssistant : undefined} />}</WorkspacePanel>
       <WorkspacePanel active={view === 'manage'}><SellerPublications active={view === 'manage'} refresh={publicationsRefresh}

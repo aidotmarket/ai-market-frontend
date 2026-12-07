@@ -1,6 +1,6 @@
 'use client';
 
-import {EstateHashDetails} from '@/components/seller-workspace/EstateAuthorityReview';
+import {useState} from 'react';
 import ApprovedListingPreview from '@/components/ApprovedListingPreview';
 import { deliveryNotice, deliveryPermitted, REDACTED_NOTICE, UNAVAILABLE_NOTICE, verifiedPurchasedHtml, WITHDRAWN_NOTICE } from '@/lib/order-purchase-evidence';
 import type { BuyerOrderDetail } from '@/types';
@@ -28,4 +28,24 @@ export default function PurchaseEvidence({ order, isBuyerOfRecord = false }: { o
         <p className="break-all text-xs">Render hash: {presentation?.render_hash}</p>
       </> : !estateZip && presentationNotice !== notice && <p role="status">{presentationNotice}</p>}
   </section>;
+}
+
+export function EstateHashDetails({document, zip}: {document?: unknown; zip?: unknown}) {
+  const values = [['Authority document SHA-256', document], ['Estate ZIP SHA-256', zip]] as const;
+  const [feedback, setFeedback] = useState('');
+  const hashes = values.filter((entry): entry is readonly [typeof values[number][0], string] =>
+    typeof entry[1] === 'string' && /^[a-f0-9]{64}$/.test(entry[1]));
+  if (!hashes.length) return null;
+  return <details>
+    <summary className="cursor-pointer">Show details</summary>
+    <dl>{hashes.map(([label, hash]) => <div key={label}>
+      <dt>{label}</dt>
+      <dd className="break-all"><code>{hash}</code> <button type="button" className="underline" aria-label={`Copy ${label}`}
+        onClick={async () => {
+          try { await navigator.clipboard.writeText(hash); setFeedback('Copied.'); }
+          catch { setFeedback('Copy did not work. Select the value and copy it manually.'); }
+        }}>Copy</button></dd>
+    </div>)}</dl>
+    {feedback && <p role="status">{feedback}</p>}
+  </details>;
 }

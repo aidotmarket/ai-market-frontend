@@ -2,7 +2,7 @@ import axios from 'axios';
 import { sessionCsrf } from '@/lib/session-csrf';
 import { useAuthStore } from '@/store/auth';
 import { api } from './client';
-import {ESTATE_PRESENTATION, ESTATE_INVENTORY, type EstatePublishedMandate, type ListingAuthorityReferences} from './listingAuthority';
+import {isEstateCapability, type EstatePublishedMandate, type ListingAuthorityReferences} from './listingAuthority';
 
 const BASE_PATH = '/seller-workspace';
 const SAFE_IDEMPOTENCY_KEY = /^[a-z0-9][a-z0-9_.:-]{0,127}$/;
@@ -427,6 +427,7 @@ export interface AuthorityReview {
     review_hash?: string;
     render_hash?: string;
     authority_binding_hash?: string;
+    public_preview?: {public_fields: Record<string, unknown>};
     statement_variants?: Partial<Record<import('./listingAuthority').AuthorityStatementVariant, string>>;
     frozen_confirmation?: {authority_version_id: string; approval_id?: string; authority_binding_hash?: string; binding_hash?: string; state: string};
   };
@@ -434,10 +435,8 @@ export interface AuthorityReview {
 }
 
 export async function getAuthorityCapabilities(){const {nativeRead}=await import('./connector-seller-settings');return nativeRead<AuthorityCapabilities>('/listing-authority/capabilities');}
-export const authorityAvailable=(c:AuthorityCapabilities)=>c.import_enabled===true&&c.contract_version==='listing-authority-v1'&&c.handoff_versions.includes(1);
-export const estateAvailable = (c: AuthorityCapabilities) => authorityAvailable(c) &&
-  c.estate_import_enabled === true && c.handoff_versions.includes(2) &&
-  c.estate_presentation_version === ESTATE_PRESENTATION && c.estate_inventory_version === ESTATE_INVENTORY;
+export const authorityAvailable=(c:AuthorityCapabilities)=>c.import_enabled===true&&c.contract_version==='listing-authority-v1'&&Array.isArray(c.handoff_versions)&&c.handoff_versions.includes(1);
+export const estateAvailable = isEstateCapability;
 
 export interface EstateSampleReceipt {receipt:string;size:number;sha256:string}
 export async function uploadEstateSample(importId: string, file: File, mediaType: 'text/plain' | 'text/csv', key: string, signal?: AbortSignal) {
@@ -474,4 +473,14 @@ export async function confirmAuthorityReview(review:AuthorityReview,kind:'native
     expected_binding_hash:review.binding_hash,idempotency_key:key,confirmed:true,
     ...(kind==='purchaser'?{gateway_metadata_revision:review.gateway_metadata_revision,view_hash:review.purchaser_view_hash}:{}),
   });
+}
+
+export async function setEstateWorkspaceVisibility(listingId: string, versionId: string, listed: boolean, key: string) {
+  const {nativeWrite} = await import('./connector-seller-settings');
+  const result = await nativeWrite<{listing_id: string; listing_version_id: string; status: string}>(
+    `/seller-workspace/listing-publications/${encodeURIComponent(listingId)}/visibility`, {
+      request_id: key, expected_status: listed ? 'unlisted' : 'published', listed,
+    });
+  if (result.listing_id !== listingId || result.listing_version_id !== versionId ||
+      result.status !== (listed ? 'published' : 'unlisted')) throw new Error('AUTHORITY_REVIEW_STALE');
 }

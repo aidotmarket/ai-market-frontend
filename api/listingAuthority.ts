@@ -171,6 +171,20 @@ export const ESTATE_PRESENTATION = 'seller-listing-review-v3-authority-estate-v1
 export const ESTATE_INVENTORY = 'public-surface-inventory-estate-v1';
 export const ESTATE_ATTESTATION = 'The seller attests: this estate ZIP contains reviewed derived text, table values, a data card and a member index. It contains no original source files or vectors.';
 
+export function isEstateCapability(value: {
+  import_enabled?: boolean;
+  contract_version?: string;
+  handoff_versions?: number[];
+  estate_import_enabled?: boolean;
+  estate_presentation_version?: string;
+  estate_inventory_version?: string;
+}) {
+  return value.import_enabled === true && value.contract_version === LISTING_AUTHORITY_CONTRACT_VERSION &&
+    value.estate_import_enabled === true && Array.isArray(value.handoff_versions) &&
+    value.handoff_versions.includes(1) && value.handoff_versions.includes(2) &&
+    value.estate_presentation_version === ESTATE_PRESENTATION && value.estate_inventory_version === ESTATE_INVENTORY;
+}
+
 export const ESTATE_FORMATS = ['txt', 'md', 'markdown', 'html', 'htm', 'docx', 'pptx', 'xlsx', 'csv', 'eml', 'mbox', 'pdf', 'png', 'jpg', 'jpeg', 'tif', 'tiff'] as const;
 export const ESTATE_FINDINGS = ['person', 'email', 'phone', 'national_id', 'iban', 'address'] as const;
 export const ESTATE_ROLES = ['administrator', 'liquidator', 'trustee', 'broker'] as const;
@@ -206,11 +220,6 @@ export interface EstatePublishedMandate {
   effective_deadline: string;
   open_ended: boolean;
   expired: boolean;
-}
-
-export function sellerAuthorityVariant(estate: boolean, organisationBound: boolean): AuthorityStatementVariant {
-  if (organisationBound) return 'organisation_authorised';
-  return estate ? 'estate_mandate_authorised' : 'own_data';
 }
 
 export function estateSellerConfirmation(input: {

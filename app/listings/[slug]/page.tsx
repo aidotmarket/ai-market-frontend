@@ -1,6 +1,7 @@
 import {readEstatePresentation, type EstatePublicPresentation} from '@/api/listingAuthority';
 import {EstateCardView} from '@/components/seller-workspace/EstateAuthorityReview';
 import {EstateSampleLink} from './SampleFiles';
+import ReactMarkdown from 'react-markdown';
 import {LISTING_DATA_HEADER, LISTING_UUID, ListingUnavailable} from '@/lib/listing-http-status';
 import CurrentDisplayFreshness from '@/components/listings/CurrentDisplayFreshness';
 import { formatMarketplaceCategoryName } from '@/lib/marketplaceCategories';
@@ -440,18 +441,22 @@ function EstatePublicListing({projection}: {projection: EstatePublicPresentation
   const sample = fields.sample_decision === 'standalone' && (fields.sample_name === 'sample.txt' || fields.sample_name === 'sample.csv')
     ? fields.sample_name : null;
   const price = Number(fields.price);
+  const licenseDetails = isListingLicenseDetails(fields.license) ? fields.license : undefined;
+  const licenseUnverified = fields.license_terms != null && !licenseDetails;
   return <main className="mx-auto max-w-5xl space-y-6 p-6">
     <Link href="/listings" className="underline">Listings</Link>
     <h1 className="text-3xl font-semibold">{fields.title}</h1>
-    <BackendListingHtml description={fields.description}/>
+    <ReactMarkdown disallowedElements={['img']}>{fields.description}</ReactMarkdown>
     <EstateCardView fields={fields} />
     {sample && <EstateSampleLink listingId={id} name={sample}/>}
     <section aria-label="Purchase this listing" className="space-y-3 rounded border p-4">
       <p>{formatPrice(price)}</p>
       {fields.buyer_approval_required === true && <p>The seller reviews purchase requests.</p>}
       <BuyButton listingId={id} slug={slug} price={price} pricingType="one_time"
-        license={typeof fields.license === 'string' ? fields.license : null} dataFormat="zip"
+        license={typeof fields.license === 'string' ? fields.license : null} licenseDetails={licenseDetails} dataFormat="zip"
+        disabledReason={licenseUnverified ? 'We could not verify the licence terms for this purchase. Refresh the listing to try again.' : undefined}
         fulfillmentType="data" downloadDescription="estate.zip" />
+      {licenseUnverified && <a className="underline" href={`/listings/${encodeURIComponent(slug)}`}>Refresh listing</a>}
     </section>
   </main>;
 }

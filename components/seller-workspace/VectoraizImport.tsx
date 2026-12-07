@@ -10,9 +10,8 @@ import {resolveFolder} from './folderSelection';
 import {useOptionalSellerListingDraft} from './SellerListingDraftStore';
 import EstateAuthorityReview, {EstatePrivateNames} from './EstateAuthorityReview';
 import PurchaserReview from '@/components/gateways/PurchaserReview';
-import {HANDOFF_CAPTURED,authorityCode,authorityMessage,bucketSource,bucketTarget,clearHandoff,consumeHandoff,estateIdentityIssue,estateMessage,gatewayPairs,HandoffError,identityMatches,isBucket,isEstate,matchGateway,matchingConnections,saveAuthorityReceipt,readAuthorityReceipt,VECTOR_ATTESTATION,type PendingHandoff} from '@/lib/vectoraizHandoff';
+import {HANDOFF_CAPTURED,authorityCode,authorityMessage,bucketSource,bucketTarget,clearHandoff,consumeHandoff,estateIdentityIssue,estateMessage,gatewayPairs,HandoffError,identityMatches,isBucket,isEstate,matchGateway,matchingConnections,saveAuthorityReceipt,readAuthorityReceipt,saveEstateSampleLocator,readEstateSampleLocator,takeHandoffFailure,VECTOR_ATTESTATION,type EstateSampleLocator,type PendingHandoff} from '@/lib/vectoraizHandoff';
 import {readListingDraft,type SavedListingDraft} from '@/api/sellerListingDraft';
-import type {EstateSample} from '@/api/listingAuthority';
 import type {GatewayFile} from '@/types/sellerGateway';
 
 const gatewayHost = (url?: string | null) => {
@@ -36,8 +35,7 @@ export default function VectoraizImport({mode='bucket',gatewayId,onEstate}:{mode
   const [candidates,setCandidates]=useState<GatewayFile[]>([]);
   const [terms,setTerms]=useState('');
   const [checkedHost,setCheckedHost]=useState<string|null>(null);
-  const [sample,setSample]=useState<{importId:string;commitment:EstateSample}|null>(null);
-  const [sampleVerified,setSampleVerified]=useState(false);
+  const [sample,setSample]=useState<EstateSampleLocator|null>(null);
   const [accountConfirmed,setAccountConfirmed]=useState(false),[targetConfirmed,setTargetConfirmed]=useState(false);
   const [busy,setBusy]=useState(false),[error,setError]=useState<string|null>(null);
   const [progress,setProgress]=useState<string[]>([]);
@@ -50,7 +48,7 @@ export default function VectoraizImport({mode='bucket',gatewayId,onEstate}:{mode
   const importing=useRef<number|null>(null);
   const abort=useRef<AbortController|null>(null);
   useEffect(()=>{
-    const captured=()=>{++run.current;abort.current?.abort();bootstrap.current=null;request.current=null;setPending(null);setReceipt(null);setSample(null);setSampleVerified(false);setCheckedHost(null);setImportReadPending(false);setTarget(null);setFiles([]);setCandidates([]);setConnections([]);setGateways([]);setChoice('');setTerms('');setAccountConfirmed(false);setTargetConfirmed(false);setBusy(false);setProgress([]);setIntake(v=>v+1);};
+    const captured=()=>{++run.current;abort.current?.abort();bootstrap.current=null;request.current=null;setPending(null);setReceipt(null);setSample(null);setCheckedHost(null);setImportReadPending(false);setTarget(null);setFiles([]);setCandidates([]);setConnections([]);setGateways([]);setChoice('');setTerms('');setAccountConfirmed(false);setTargetConfirmed(false);setBusy(false);setProgress([]);setIntake(v=>v+1);};
     window.addEventListener(HANDOFF_CAPTURED,captured);
     return()=>window.removeEventListener(HANDOFF_CAPTURED,captured);
   },[]);
@@ -63,7 +61,7 @@ export default function VectoraizImport({mode='bucket',gatewayId,onEstate}:{mode
   },[pending]);
   useEffect(()=>{
     const generation=++run.current;const same=sessionLifecycle();
-    restoreAllowed.current=false;setCanRestore(false);setPending(null);setReceipt(null);setSample(null);setSampleVerified(false);setCheckedHost(null);setImportReadPending(false);setGatewayDraft(undefined);setTarget(null);setError(null);setTerms('');request.current=null;
+    restoreAllowed.current=false;setCanRestore(false);setPending(null);setReceipt(null);setSample(null);setCheckedHost(null);setImportReadPending(false);setGatewayDraft(undefined);setTarget(null);setError(null);setTerms('');request.current=null;
     onEstate?.(false);
     if(!account)return;
     // One consumption per mounted entry, including React Strict Mode's replay.
@@ -84,12 +82,14 @@ export default function VectoraizImport({mode='bucket',gatewayId,onEstate}:{mode
     void bootstrap.current.promise.then(async item=>{
       if(!same()||generation!==run.current)return;
       if(!item){
+        if (restoreAllowed.current && takeHandoffFailure(account, routeFor(mode))) setError(new HandoffError().message);
         if(mode==='bucket'&&restoreAllowed.current&&store&&!store.loaded)store.requestLoad();
         if(mode==='gateway'&&restoreAllowed.current){const draft=await readListingDraft();if(!same()||generation!==run.current)return;setGatewayDraft(draft);}
         setCanRestore(true);return;
       }
       setPending(item);
       onEstate?.(isEstate(item.handoff));
+      try {
       if(isBucket(item.handoff)){
         const list=matchingConnections(item.handoff,await listSellerWorkspaceConnections());
         if(!same()||generation!==run.current)return;
@@ -98,6 +98,9 @@ export default function VectoraizImport({mode='bucket',gatewayId,onEstate}:{mode
         const list=(await listSellerGateways()).filter(g=>g.gateway_metadata_revision!==undefined&&(!gatewayId||g.gateway_id===gatewayId));
         if(!same()||generation!==run.current)return;
         setGateways(list);setChoice(list.length===1?list[0].gateway_id:'');
+      }
+      } catch (failure) {
+        if (same() && generation === run.current) setError(isEstate(item.handoff) ? estateMessage(failure) : authorityMessage(failure));
       }
     }).catch(cause=>{if(same()&&generation===run.current)setError(authorityMessage(cause)+' Open the link from vectorAIz again to retry.');});
     return()=>{++run.current;abort.current?.abort();};
@@ -213,6 +216,7 @@ export default function VectoraizImport({mode='bucket',gatewayId,onEstate}:{mode
       completed=true;
       if (isEstate(pending.handoff) && pending.handoff.sample.mode === 'standalone') {
         setSample({importId: result.import_id, commitment: pending.handoff.sample});
+        saveEstateSampleLocator(pending, result);
       }
       saveAuthorityReceipt(account!,result);setReceipt(result);setPending(null);request.current=null;
       // Retain POST completion before either provider or gateway reads current.
@@ -249,12 +253,14 @@ export default function VectoraizImport({mode='bucket',gatewayId,onEstate}:{mode
   if(reviewVersion&&!pending)return <section className="space-y-3 rounded border bg-white p-4"><h2>Imported from vectorAIz</h2>
     <p>Your private draft is saved. Review it before publishing.</p>
     {matchingReceipt?.listing_id&&<Link className="underline" href={'/dashboard/listings/'+encodeURIComponent(matchingReceipt.listing_id)+'/edit'}>Continue editing the listing</Link>}
-    {sample && matchingReceipt?.import_id === sample.importId && <EstateAuthorityReview sample={sample.commitment} importId={sample.importId} onVerified={() => setSampleVerified(true)} />}
-    {(!sample || sampleVerified || matchingReceipt?.import_id !== sample.importId) &&
-      <PurchaserReview versionId={reviewVersion} identityTerms={terms.split('\n').filter(Boolean)} draft={currentDraft} listingId={currentDraft?.listing_id ?? matchingReceipt?.listing_id} onEstate={onEstate}/>}
+    <PurchaserReview versionId={reviewVersion} identityTerms={terms.split('\n').filter(Boolean)} draft={currentDraft}
+      listingId={currentDraft?.listing_id ?? matchingReceipt?.listing_id} onEstate={onEstate}
+      sample={matchingReceipt?.import_id === sample?.importId ? sample : readEstateSampleLocator(account, routeFor(mode), currentDraft?.draft_id)}/>
 
   </section>;
-  if(!pending||pending.account!==account)return null;
+  if(!pending||pending.account!==account)return error ? <section aria-label="From vectorAIz" className="space-y-2">
+    <p role="alert">{error}</p><Link className="underline" href="/support">Get help opening a listing from vectorAIz</Link>
+  </section> : null;
   const h=pending.handoff,bucket=isBucket(h);
   const estate = isEstate(h);
   const host = gatewayHost(gateways.find(g=>g.gateway_id===choice)?.door_url);
@@ -279,7 +285,7 @@ export default function VectoraizImport({mode='bucket',gatewayId,onEstate}:{mode
     </label>
     {bucket&&connections.length===0&&<p>No matching storage connection. <Link href="/dashboard/seller-workspace?view=storage" className="underline">Connect your storage</Link>, then open the link from vectorAIz again.</p>}
     {!bucket&&gateways.length===0&&<p>No compatible gateway is available. {gatewayId?<><Link className="underline" href="/dashboard/gateways">Open the gateway list</Link> and use “Add a gateway”</>:<>Use “Add a gateway” below to set up a gateway</>}, then open the link from vectorAIz again.</p>}
-    {(!estate || !bucket) && <EstatePrivateNames value={terms} onChange={value => {setTerms(value);setTargetConfirmed(false);}} />}
+    {(!estate || !bucket) && <EstatePrivateNames value={terms} disabled={busy} onChange={value => {setTerms(value);setTargetConfirmed(false);}} />}
     {estatePrivacy && <p role="status">{estatePrivacy}</p>}
     <button type="button" disabled={busy||expired||!choice} onClick={()=>void checkFiles()} className="rounded border px-3 py-2">Check uploaded files</button>
     {candidates.length>0&&<div><p>These files need a fresh description before they can be checked:</p><ul>{candidates.map(f=><li key={f.file_id}>{f.display_name}{!estate && ': '+f.description.state}</li>)}</ul>
@@ -287,8 +293,8 @@ export default function VectoraizImport({mode='bucket',gatewayId,onEstate}:{mode
     {progress.map((message,index)=><p role="status" key={index}>{message}</p>)}
     {files.length>0&&<ul>{files.map(f=><li key={f.file_id}>{estate?'estate.zip':f.display_name} · {f.size_bytes} bytes</li>)}</ul>}
     {blocked.length>0&&<p role="alert">A private name appears in public text, a delivery name or the gateway address: {blocked.join(', ')}. Change it and export again before importing.</p>}
-    {target&&<><label className="block"><input type="checkbox" checked={accountConfirmed} onChange={e=>setAccountConfirmed(e.target.checked)}/> Import for my signed-in account: {email??account}</label>
-      <label className="block"><input type="checkbox" checked={targetConfirmed} onChange={e=>setTargetConfirmed(e.target.checked)}/> I reviewed this draft and the selected {bucket?'storage connection':'gateway'} and files.</label>
+    {target&&<><label className="block"><input type="checkbox" checked={accountConfirmed} disabled={busy} onChange={e=>setAccountConfirmed(e.target.checked)}/> Import for my signed-in account: {email??account}</label>
+      <label className="block"><input type="checkbox" checked={targetConfirmed} disabled={busy} onChange={e=>setTargetConfirmed(e.target.checked)}/> I reviewed this draft and the selected {bucket?'storage connection':'gateway'} and files.</label>
       <button type="button" disabled={busy||expired||!accountConfirmed||!targetConfirmed||blocked.length>0||!!estatePrivacy} onClick={()=>void save()} className="rounded bg-indigo-700 px-3 py-2 text-white">Import private draft</button></>}
     {error&&<p role="alert">{error}</p>}
     <button type="button" disabled={busy} onClick={()=>{setPending(null);setTerms('');onEstate?.(false);clearHandoff();}} className="rounded border px-3 py-2">Discard import</button>
