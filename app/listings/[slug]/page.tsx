@@ -6,7 +6,7 @@ import { generatedSampleState, samplePresentation } from '@/lib/generatedSample'
 import PublicSourceReferencePage, { isPublicSourceReference } from './PublicSourceReferencePage';
 import SchemaTable from '@/components/listings/SchemaTable';
 import PublisherCard from '@/components/listings/PublisherCard';
-import {verifyCurrentListing, readPublicLicenseDisplay, CORRECTION_KIND, CORRECTION_TITLE, CORRECTION_NOTICE} from '@/lib/publicPresentation';
+import {verifyCurrentListing, readPublicLicenseDisplay, CORRECTION_NOTICE} from '@/lib/publicPresentation';
 import { notFound, permanentRedirect } from 'next/navigation';
 import { headers } from 'next/headers';
 import Link from 'next/link';
@@ -31,7 +31,6 @@ import FileBreakdown from './FileBreakdown';
 import SampleFiles, { type ListingWithSamples } from './SampleFiles';
 import ListingLicenseDisclosure from '@/components/ListingLicenseDisclosure';
 import PrePurchaseLicensor from '@/components/PrePurchaseLicensor';
-import ApprovedListingPreview from '@/components/ApprovedListingPreview';
 import { isListingLicenseDetails } from '@/lib/listingLicense';
 
 export const dynamic = 'force-dynamic';
@@ -142,7 +141,6 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
   const hasActiveScanFindings = listing.scan_findings?.publication_state === 'PUBLISHED';
   const approved = listing.approved_presentation;
   await verifyCurrentListing(listing as unknown as Record<string, unknown>);
-  const corrected = approved?.presentation_kind === CORRECTION_KIND;
   const currentDisplay = readPublicLicenseDisplay(listing.license_display);
   const schemaSummary = listing.schema_summary;
   const schemaColumns = Array.isArray(schemaSummary?.columns) ? schemaSummary.columns : [];
@@ -223,18 +221,11 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
           <BuyerAtAGlance licenseDisplay={currentDisplay} slug={listing.slug} listingId={listing.id} initialSummary={atAGlanceSummary} includeSample={false} hideSampleAvailability={pendingSellerTerms} />
 
           {approved ? <>
-            {approved.approved_display_html != null ? <>
+            {approved.approved_display_html != null && (
               <div className="prose prose-sm max-w-none">
                 <BackendListingHtml description={listing.description} descriptionHtml={approved.approved_display_html} />
               </div>
-              <details>
-                <summary className="cursor-pointer text-sm text-gray-700">Original seller-approved version</summary>
-                <ApprovedListingPreview title={corrected ? CORRECTION_TITLE : 'Seller-approved listing'} html={approved.rendered_html} />
-              </details>
-            </> : <>
-              {!corrected && <p className="text-sm text-gray-700">Original seller-approved listing evidence</p>}
-              <ApprovedListingPreview title={corrected ? CORRECTION_TITLE : 'Seller-approved listing'} html={approved.rendered_html} />
-            </>}
+            )}
           </> : <>
           {/* Description uses the validated backend render. */}
           <div className="prose prose-sm max-w-none">
