@@ -111,12 +111,12 @@ describe('corrected backend 1ad9300 real composed detail wire',()=>{
     await expect(verifyCurrentListing(wire)).resolves.toBeUndefined();
     const params=Promise.resolve({slug:wire.slug});
     document.body.innerHTML=renderToStaticMarkup(await ListingDetailPage({params}));
-    const frame=within(document.body).getByTitle('Listing with platform-corrected licence display');
-    expect(frame.getAttribute('srcdoc')).toBe(wire.approved_presentation.rendered_html);
-    expect(frame.getAttribute('sandbox')).toBe('');
     const docs=within(document.body).getByRole('region',{name:'Documentation'});
-    expect(frame.compareDocumentPosition(docs)&Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(frame.getAttribute('srcdoc')).not.toContain('Technical guide');
+    expect(docs.textContent).toContain('Technical guide');
+    expect(document.body.querySelector('iframe')).toBeNull();
+    if ('approved_display_html' in wire.approved_presentation) {
+      expect(docs.previousElementSibling?.querySelector('h2')?.textContent).toBe('Approved coverage');
+    }
     expect(document.body.textContent).toContain(CORRECTION_NOTICE_BUYER);
     expect(await generateMetadata({params})).toMatchObject({title:wire.title,description:projectedSummary});
     for(const [,options] of fetch.mock.calls)expect(options).toEqual({cache:'no-store'});
@@ -547,7 +547,7 @@ describe('real public listing route sample composition', () => {
       expect(within(report).getByText('Published scan attestation.')).toBeTruthy();
       expect(page.queryByText('The seller can request a verified scan of this data.', { exact: true })).toBeNull();
       if (route === 'approved Workspace') {
-        expect(page.getByTitle('Seller-approved listing')).toBeTruthy();
+        expect(page.queryByTitle('Seller-approved listing')).toBeNull();
       }
     },
   );
@@ -594,7 +594,7 @@ describe('real public listing route sample composition', () => {
       expect(schemaBlock.contains(samples[0])).toBe(false);
       expect(schemaBlock.compareDocumentPosition(samples[0]) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
       if (route === 'approved Workspace') {
-        expect(page.getByTitle('Seller-approved listing')).toBeTruthy();
+        expect(page.queryByTitle('Seller-approved listing')).toBeNull();
       }
     },
   );
@@ -791,15 +791,19 @@ describe('ListingDetailPage Dataset JSON-LD', () => {
 
 describe('approved Workspace presentation',()=>{
   beforeEach(()=>{fetchPublicListing.mockReset();fetchListingVersions.mockReset();buyButtonProps.mockClear();});
-  it.each(['seller-listing-review-v2','seller-listing-review-v3','seller-listing-review-v4'] as const)('uses the exact %s approved document in an inert frame',async(presentation_version)=>{
+  it.each(['seller-listing-review-v2','seller-listing-review-v3','seller-listing-review-v4'] as const)('keeps the public page free of %s evidence when display HTML is missing',async(presentation_version)=>{
     const {createHash}=await import('node:crypto');
     const rendered_html='<!doctype html><html><body><h1>Approved title</h1><p>**literal text**</p></body></html>';
     const listing=makeListing({approved_presentation:{presentation_version,rendered_html,
       render_hash:createHash('sha256').update(rendered_html).digest('hex')}});
-    const html=await renderPage(listing);
-    expect(html).toContain('title="Seller-approved listing"');
-    expect(html).toContain('sandbox=""');expect(html).toContain('referrerPolicy="no-referrer"');
-    expect(html).toContain('**literal text**');expect(html).not.toContain('class="prose prose-sm');
+    const container = document.createElement('div');
+    container.innerHTML = await renderPage(listing);
+    const page = within(container);
+    expect(within(page.getByRole('navigation')).getByText(listing.title)).toBeTruthy();
+    expect(page.queryByText('Original seller-approved version')).toBeNull();
+    expect(page.queryByText('Original seller-approved listing evidence')).toBeNull();
+    expect(container.querySelector('iframe')).toBeNull();
+    expect(container.innerHTML).not.toContain('**literal text**');
   });
   it('rejects an unknown presentation version even with a valid digest',async()=>{
     const {createHash}=await import('node:crypto');
@@ -1243,21 +1247,19 @@ describe('USDC request placement on the public listing', () => {
 });
 
 describe('S1922 actual current public rendering',()=>{
-  it.each([0,1,2])('renders backend correction template %s with platform title, original evidence and current label',async index=>{
+  it.each([0,1,2])('renders the current label for backend correction template %s without an evidence preview',async index=>{
     const {default:wire}=await import('@/tests/fixtures/s1922-backend-wire.json');
     const c=wire.public[index].corrected;
     const html=await renderPage(makeListing({id:c.listing_id,approved_presentation:c as ListingDetail['approved_presentation'],license:c.license_label,
       license_display:{license_label:c.license_label,provenance:c.provenance,correction_id:c.correction_id,correction_digest:c.correction_digest}} as Partial<ListingWithSamples>));
     const container=document.createElement('div');container.innerHTML=html;
-    const frame=container.querySelector('iframe[title="Listing with platform-corrected licence display"]');
-    expect(frame?.getAttribute('srcdoc')).toBe(c.rendered_html);
-    expect(frame?.getAttribute('sandbox')).toBe('');
     expect(container.textContent).toContain(CORRECTION_NOTICE_BUYER);
     expect(container.querySelector('details')).toBeNull();
     expect(container.textContent?.split(CORRECTION_NOTICE_BUYER)).toHaveLength(2);
-    expect(container.querySelector('iframe[title="Seller-approved listing"]')).toBeNull();
+    expect(container.querySelector('iframe')).toBeNull();
+    expect(within(container).queryByText('Original seller-approved listing evidence')).toBeNull();
   });
-  it('refuses partial or foreign correction HTML before producing an iframe',async()=>{
+  it('refuses partial or foreign corrections before rendering the page',async()=>{
     const {default:wire}=await import('@/tests/fixtures/s1922-backend-wire.json');
     const c=wire.public[2].corrected;
     for(const approved of [{...c,correction_digest:undefined},{...c,listing_id:'ffffffff-ffff-ffff-ffff-ffffffffffff'},{...c,rendered_html:'unsafe'}]){
@@ -1296,17 +1298,16 @@ describe('C4 Documentation page integration', () => {
     expect(docs.querySelector('strong')?.textContent).toBe('RENDER');
     expect(fetchPublicListingDocuments).toHaveBeenLastCalledWith('listing-1');
   });
-  it.each(['seller-listing-review-v2', 'seller-listing-review-v3'] as const)('keeps documents outside approved %s HTML', async presentation_version => {
+  it.each(['seller-listing-review-v2', 'seller-listing-review-v3'] as const)('places documentation after the approved %s description', async presentation_version => {
     const {createHash} = await import('node:crypto');
     const rendered_html = '<html><body><h1>Approved presentation</h1></body></html>';
     fetchPublicListingDocuments.mockResolvedValue([documentFixture()]);
     document.body.innerHTML = await renderPage(makeListing({approved_presentation: {
       presentation_version, rendered_html, render_hash: createHash('sha256').update(rendered_html).digest('hex'),
+      approved_display_html: '<p>Approved description</p>', presentation_display_version: 'approved-display-v1',
     }}));
     const docs = within(document.body).getByRole('region', {name: 'Documentation'});
-    const iframe = document.querySelector('iframe')!;
-    expect(iframe.getAttribute('srcdoc')).not.toContain('Technical guide');
-    expect(iframe.compareDocumentPosition(docs) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(docs.previousElementSibling?.textContent).toBe('Approved description');
     expect(docs.querySelector('iframe')).toBeNull();
   });
   it('keeps the legacy no-documents page unchanged', async () => {
@@ -1373,7 +1374,7 @@ describe('S1950 approved description display', () => {
       }
     });
 
-  it.each([false, true])('renders formatted description through the normal path with collapsed immutable evidence (corrected: %s)', async corrected => {
+  it.each([false, true])('renders the formatted listing without seller-approved evidence (corrected: %s)', async corrected => {
     const {default: wire} = await import('@/tests/fixtures/s1922-backend-wire.json');
     const fixture = wire.public[2];
     const presentation = corrected ? fixture.corrected : fixture.original;
@@ -1390,16 +1391,15 @@ describe('S1950 approved description display', () => {
     expect(description?.querySelectorAll('ul li')).toHaveLength(2);
     expect(description?.querySelector('ol li')?.textContent).toBe('First step');
     expect(description?.firstElementChild?.className).not.toContain('whitespace-pre-wrap');
-    const details = container.querySelector('details');
-    const heading = within(container).getByRole('heading', {level: 1, name: listing.title});
+    const page = within(container);
+    const heading = page.getByRole('heading', {level: 1, name: listing.title});
     expect(container.querySelectorAll('h1')).toHaveLength(1);
     expect(heading.closest('details')).toBeNull();
-    expect(within(container).getByText('Business').closest('details')).toBeNull();
-    expect(within(container).getByText('test').closest('details')).toBeNull();
-    expect(details?.querySelector('summary')?.textContent).toBe('Original seller-approved version');
-    expect(details?.hasAttribute('open')).toBe(false);
-    expect(details?.querySelector('iframe')?.getAttribute('srcdoc')).toBe(presentation.rendered_html);
-    expect(details?.querySelector('iframe')?.getAttribute('sandbox')).toBe('');
+    expect(page.getByText('Business').closest('details')).toBeNull();
+    expect(page.getByText('test').closest('details')).toBeNull();
+    expect(page.queryByText('Original seller-approved version')).toBeNull();
+    expect(page.queryByText('Original seller-approved listing evidence')).toBeNull();
+    expect(container.querySelector('iframe')).toBeNull();
     expect(container.textContent?.split(CORRECTION_NOTICE_BUYER)).toHaveLength(corrected ? 2 : 1);
   });
 
