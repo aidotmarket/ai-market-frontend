@@ -93,7 +93,7 @@ export async function fetchPublicListings(params?: {
   category?: string;
   sort?: string;
   signal?: AbortSignal;
-}) {
+}): Promise<PaginatedListings | null> {
   const searchParams = new URLSearchParams();
   if (params?.page) searchParams.set('page', String(params.page));
   if (params?.per_page) searchParams.set('per_page', String(params.per_page));

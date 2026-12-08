@@ -12,7 +12,8 @@ function plainText(element: Element) {
 function labelMarketplaceLinks() {
   return (tree: Root) => {
     function visit(parent: Root | Element, listingTitle = '') {
-      const elements = parent.children.filter((child) => child.type === 'element');
+      const children: Root['children'] = parent.children;
+      const elements = children.filter((child): child is Element => child.type === 'element');
       elements.forEach((element, index) => {
         const previous = elements[index - 1];
         const previousTitle = elements[index - 2];
