@@ -1,13 +1,15 @@
 'use client';
 
+import { authSessionIdentity, useAuthStore } from '@/store/auth';
 import { api, type OwnedRequest } from './client';
 import { withMarketplaceCooldown } from './marketplaceRateLimit';
+import type { ListingLanguage } from '@/lib/i18n/listing-language';
 import { isAxiosError, type AxiosRequestConfig } from 'axios';
 import { privateReadOptions } from './privateReads';
 import type {LicenseSelection} from './listingLicenses';
 import type { ListingAuthorityReferences } from './listingAuthority';
 
-import type { FulfillmentType, ListingListItem, ListingDetail, ListingVersion, SearchResponse, SellerListingItem } from '@/types';
+import type { FacetInfo, FulfillmentType, ListingListItem, ListingDetail, ListingVersion, SearchResponse, SellerListingItem } from '@/types';
 import type { TableFormat } from '@/components/gateways/fileMetadata';
 
 export type SellerListingSummary = Pick<SellerListingItem, 'id' | 'title'> & ListingAuthorityReferences & {
@@ -35,6 +37,8 @@ type FulfillmentTypeParam = FulfillmentType | FulfillmentType[];
 
 export interface ListListingsParams {
   skip?: number;
+  cursor?: string;
+  listing_language?: ListingLanguage;
   limit?: number;
   category?: string;
   search?: string;
@@ -46,15 +50,21 @@ export interface ListListingsParams {
 }
 
 export async function listListings(params: ListListingsParams = {}): Promise<ListingListItem[]> {
+  return (await listListingsPage(params)).items;
+}
+
+export async function listListingsPage(params: ListListingsParams) {
   const requestParams = params.fulfillment_type?.length === 0
     ? { ...params, fulfillment_type: undefined }
     : params;
-  const res = await api.get<ListingListItem[]>('/listings/', {
+  const browseKey = JSON.stringify(['browse', authSessionIdentity(useAuthStore.getState()), { ...requestParams, skip: undefined, cursor: undefined }]);
+  const res = await withMarketplaceCooldown(browseKey, () => api.get<ListingListItem[]>('/listings/', {
     adapter:'fetch', fetchOptions:{cache:'no-store'},
     params: requestParams,
     paramsSerializer: { indexes: null },
-  });
-  return res.data;
+  }));
+  const cursor = res.headers?.['x-listing-continuation'];
+  return { items: res.data, cursor: typeof cursor === 'string' && cursor ? cursor : undefined };
 }
 
 export async function getListing(id: string): Promise<ListingWithAuthority> {
@@ -113,6 +123,8 @@ export async function searchListings(
     fulfillment_type?: FulfillmentTypeParam;
     limit?: number;
     offset?: number;
+    cursor?: string;
+    listing_language?: ListingLanguage;
   } = {},
   refuseFirstAttempt?: () => void,
 ): Promise<SearchResponse> {
@@ -123,7 +135,7 @@ export async function searchListings(
   const searchKey = JSON.stringify([
     q, requestParams.category, requestParams.min_price, requestParams.max_price,
     requestParams.min_privacy_score, requestParams.compliance_status,
-    requestParams.fulfillment_type,
+    requestParams.fulfillment_type, requestParams.listing_language, authSessionIdentity(useAuthStore.getState()),
   ]);
   try {
     const firstAttempt: Pick<OwnedRequest, 'onAuthRefreshWait' | 'validateStatus'> | undefined = refuseFirstAttempt && {
@@ -147,18 +159,20 @@ export async function searchListings(
   }
 }
 
-export async function getMarketplaceCategoryFacets(): Promise<Record<string, number>> {
-  // Load inventory counts without performing semantic search for a dummy query.
-  const response = await withMarketplaceCooldown('facets', () =>
-    api.get<{ categories: Record<string, number> }>('/search/facets'),
+export async function getMarketplaceFacets(listing_language?: ListingLanguage): Promise<FacetInfo> {
+  const response = await withMarketplaceCooldown(JSON.stringify(['facets', listing_language, authSessionIdentity(useAuthStore.getState())]), () =>
+    listing_language
+      ? api.get<FacetInfo>('/search/facets', { params: { listing_language } })
+      : api.get<FacetInfo>('/search/facets'),
   );
-  const categories = response.data?.categories;
-
-  if (!categories || typeof categories !== 'object') {
+  if (!response.data?.categories || typeof response.data.categories !== 'object') {
     throw new Error('Category facets are unavailable');
   }
+  return response.data;
+}
 
-  return categories;
+export async function getMarketplaceCategoryFacets(): Promise<Record<string, number>> {
+  return (await getMarketplaceFacets()).categories;
 }
 
 export const getListings = () => api.get('/listings/');

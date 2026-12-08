@@ -99,7 +99,7 @@ describe('MarketplaceSearchExperience', () => {
 
       mocks.searchParams = url.searchParams;
       view.rerender(<MarketplaceSearchExperience mode="search" />);
-      expect(mocks.useSearchListings).toHaveBeenLastCalledWith({ q: 'climate data', category: 'science', minPrice: 5, maxPrice: 30 });
+      expect(mocks.useSearchListings).toHaveBeenLastCalledWith({ q: 'climate data', category: 'science', minPrice: 5, maxPrice: 30, dataType: 'csv' });
     });
 
     it('puts a separate no-match banner before related cards without a query correction', () => {

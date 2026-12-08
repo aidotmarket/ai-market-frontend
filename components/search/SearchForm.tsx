@@ -63,6 +63,7 @@ export function SearchForm({
     nextParams.delete('page');
     nextParams.delete('per_page');
     nextParams.delete('offset');
+    nextParams.delete('cursor');
 
     onSearchSubmit?.(nextPath, nextParams);
     router.push(`${nextPath}${nextParams.toString() ? `?${nextParams.toString()}` : ''}`);

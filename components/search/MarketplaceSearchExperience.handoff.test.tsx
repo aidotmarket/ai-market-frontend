@@ -178,12 +178,17 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-it.each(['signed in', 'anonymous'] as const)('keeps the real website route dark for %s visitors, with its exact blank link', async audience => {
+it.each([
+  ['signed in', undefined],
+  ['anonymous', undefined],
+  ['signed in with F08', 'es'],
+] as const)('keeps the real website route dark for %s visitors, with its exact blank link', async (audience, language) => {
   if (audience === 'anonymous') useAuthStore.setState({ isAuthenticated: false, user: null, token: null });
   const uninstallSignals = installAuthSessionOwnerSignals();
   try {
-    const production = await SearchPage({ searchParams: Promise.resolve({ q: query }) });
-    const fixture = mount({ production, ordinary: qualified });
+    const params = { q: query, ...(language && { listing_language: language }) };
+    const production = await SearchPage({ searchParams: Promise.resolve(params) });
+    const fixture = mount({ production, ordinary: qualified, initial: new URLSearchParams(params) });
     await screen.findByRole('link', { name: 'Post a data request' });
     expect(blankLink()).toBe('/requests/new');
     await search();
@@ -191,7 +196,9 @@ it.each(['signed in', 'anonymous'] as const)('keeps the real website route dark 
     expect(fixture.posts).toHaveLength(0);
     expect(offerButton()).toBeNull();
     for (const request of fixture.ordinary) {
-      expect(new URL(request.url).searchParams.getAll('fulfillment_type')).toEqual(['ai_queryable', 'file_download', 'reference']);
+      const requestParams = new URL(request.url).searchParams;
+      expect(requestParams.getAll('fulfillment_type')).toEqual(['ai_queryable', 'file_download', 'reference']);
+      expect(requestParams.get('listing_language')).toBe(language ?? null);
       expect(request.cache).toBe('no-store');
     }
     const cache = JSON.stringify(dehydrate(fixture.client));
@@ -283,12 +290,12 @@ it('leaves deliberate none-fit on the existing blank link when results are posit
   expect(fixture.opted).toHaveLength(0);
 });
 
-it.each(['guest', 'category', 'data_type', 'unknown', 'channel unavailable'] as const)(
+it.each(['guest', 'category', 'data_type', 'listing_language', 'unknown', 'channel unavailable'] as const)(
   'does not request a protected offer for %s', async mode => {
     const initial = new URLSearchParams({ q: query });
     if (mode === 'guest') useAuthStore.setState({ isAuthenticated: false, user: null, token: null });
     else if (mode === 'channel unavailable') vi.stubGlobal('BroadcastChannel', undefined);
-    else initial.set(mode, 'synthetic');
+    else initial.set(mode, mode === 'listing_language' ? 'es' : 'synthetic');
     const fixture = mount({ initial });
     await screen.findByRole('link', { name: 'Post a data request' });
     await search();
@@ -531,6 +538,34 @@ it('withholds the protected offer while an edited filter is waiting to reach the
   expect(offerButton()).toBeNull();
 });
 
+it('retires the protected editor on F08 navigation and leaves restored results blank', async () => {
+  const fixture = mount();
+  await screen.findByRole('link', { name: 'Post a data request' });
+  await search();
+  expect((await openDraft()).value).toBe(query);
+
+  const unfiltered = `/search?${new URLSearchParams({ q: query })}`;
+  const filtered = `${unfiltered}&listing_language=es`;
+  const language = screen.getByLabelText('Original listing language') as HTMLSelectElement;
+  fireEvent.change(language, { target: { value: 'es' } });
+  expect(navigation.push).toHaveBeenLastCalledWith(filtered);
+
+  for (const [url, value] of [[unfiltered, ''], [filtered, 'es']]) {
+    act(() => {
+      window.dispatchEvent(new PopStateEvent('popstate'));
+      fixture.navigate(url);
+    });
+    await screen.findByRole('link', { name: 'Post a data request' });
+    expect(language.value).toBe(value);
+    expect(blankLink()).toBe('/requests/new');
+    expect(screen.queryByRole('textbox', { name: 'Description' })).toBeNull();
+    expect(offerButton()).toBeNull();
+  }
+  expect(fixture.opted).toHaveLength(1);
+  expect(fixture.opted[0].init?.signal?.aborted).toBe(true);
+  expect(fixture.posts).toHaveLength(0);
+});
+
 it.each(['owner ABA', 'store ABA', 'cross-tab logout', 'lost channel', 'restore', 'focus loss', 'edit filter'] as const)(
   'retires a late offer on %s and never reissues on restoration', async boundary => {
     const late = deferred<unknown>();
@@ -573,6 +608,7 @@ it('aborts and ignores a late offer after the actual frontend logout', async () 
   expect(ownerChanged).toHaveBeenCalledExactlyOnceWith({ data: { type: 'owner_changed' } });
   expect(fixture.opted[0].init?.signal?.aborted).toBe(true);
   await act(async () => late.resolve(qualified()));
+  await screen.findByRole('link', { name: 'Post a data request' });
   expect(blankLink()).toBe('/requests/new');
   expect(offerButton()).toBeNull();
   expect(fixture.opted).toHaveLength(1);
