@@ -385,7 +385,8 @@ export interface SampleUploadReceipt { index:number; size:number; sha256:string;
 
 export async function uploadWorkspaceSample(connectionId:string,sourceVersion:number,index:number,file:File,
   idempotencyKey:string,onProgress:(loaded:number,total:number)=>void,draftId?:string):Promise<SampleUploadReceipt> {
-  const token = draftId ? useAuthStore.getState().token : null;
+  // An upload resolved through the current-draft pointer can still be organization-bound.
+  const token = useAuthStore.getState().token;
   return (await api.post<SampleUploadReceipt>(
     `${BASE_PATH}/listing-source/${encodeURIComponent(connectionId)}/${sourceVersion}/samples/${index}`,
     file,
