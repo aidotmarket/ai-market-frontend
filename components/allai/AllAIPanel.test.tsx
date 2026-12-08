@@ -35,11 +35,12 @@ describe('AllAIPanel accessibility and locale boundary', () => {
 
   afterEach(cleanup);
 
-  it('uses listing titles from chat results and labels URLs without a title', () => {
+  it('uses explicit Markdown link titles and preserves descriptive links', () => {
     const listing = 'https://ai.market/listings/seller-8be0c6c7-fc0b-46aa-b643-297190e07dd9';
     const untitled = 'https://ai.market/listings/other-listing';
     const titledLink = 'https://ai.market/listings/listing-with-link-title';
     const labelled = 'https://ai.market/listings/already-labelled';
+    const differentListing = 'https://ai.market/listings/different-listing';
     const external = 'https://example.org/listings/retail';
     mocks.context.messages = [{
       id: 'listings', role: 'assistant', timestamp: 1,
@@ -48,6 +49,7 @@ describe('AllAIPanel accessibility and locale boundary', () => {
         `<${untitled}>`,
         `[${titledLink}](${titledLink} "Consumer transactions")`,
         `[Explore inventory](${labelled})`,
+        `[${differentListing}](${labelled} "Inventory")`,
         `<${external}>`,
       ].join('\n\n'),
     }] as never[];
@@ -55,9 +57,9 @@ describe('AllAIPanel accessibility and locale boundary', () => {
     render(<AllAIPanel />);
 
     const history = within(screen.getByRole('log', { name: 'Conversation history' }));
+    expect(history.getAllByRole('link', { name: 'View listing' }).map((link) => link.getAttribute('href')))
+      .toEqual([listing, untitled, labelled]);
     for (const [name, href] of [
-      ['Seasonal retail sales', listing],
-      ['View listing', untitled],
       ['Consumer transactions', titledLink],
       ['Explore inventory', labelled],
       [external, external],
@@ -85,15 +87,30 @@ describe('AllAIPanel accessibility and locale boundary', () => {
     render(<AllAIPanel />);
 
     const history = within(screen.getByRole('log', { name: 'Conversation history' }));
-    const primary = history.getByRole('link', { name: 'View listing' });
+    const [primary, secondary] = history.getAllByRole('link', { name: 'View listing' });
     expect(primary.getAttribute('href')).toBe(standalone);
     expect(primary.closest('p')?.textContent).toBe('View listing');
-    const secondary = history.getByRole('link', { name: 'Weekly retail' });
     expect(secondary.getAttribute('href')).toBe(inline);
     expect(secondary.nextSibling?.textContent).toBe('), then compare results.');
     expect(history.getByText(inCode).tagName).toBe('CODE');
     expect(history.getByText(`External links stay as text: ${external} and ${externalRedirect}.`)).toBeTruthy();
     expect(history.getAllByRole('link')).toEqual([primary, secondary]);
+  });
+
+  it.each(['plain-text URL', 'Markdown autolink'])('uses a neutral label for a %s near another listing title', (format) => {
+    const listing = 'https://ai.market/listings/weekly-retail';
+    const url = format === 'Markdown autolink' ? `<${listing}>` : listing;
+    mocks.context.messages = [{
+      id: 'alternate-listing', role: 'assistant', timestamp: 1,
+      content: `**Monthly sales** is unavailable. Try ${url} instead.`,
+    }] as never[];
+
+    render(<AllAIPanel />);
+
+    const history = within(screen.getByRole('log', { name: 'Conversation history' }));
+    const link = history.getByRole('link', { name: 'View listing' });
+    expect(link.getAttribute('href')).toBe(listing);
+    expect(link.closest('p')?.textContent).toBe('Monthly sales is unavailable. Try View listing instead.');
   });
 
   it('names allAI in the seller workspace introduction', () => {

@@ -3,7 +3,7 @@ import type { Element, Root, Text } from 'hast';
 
 const listingUrl = /^https?:\/\/(?:www\.)?ai\.market\/(?:listings|l)\/[^/?#\\\s]+\/?(?:[?#]\S*)?$/i;
 const textUrl = /\bhttps?:\/\/[^\s<>"`“”‘’]+/gi;
-const listingPrice = /^\d[\d.,]* [A-Z]{3}$/;
+const defaultListingLabel = 'View listing';
 
 function plainText(element: Element) {
   const [child] = element.children;
@@ -19,7 +19,7 @@ function autolinkMarketplaceText(node: Text): Array<Text | Element> {
 
     if (match.index > end) children.push({ type: 'text', value: node.value.slice(end, match.index) });
     children.push({
-      type: 'element', tagName: 'a', properties: { href }, children: [{ type: 'text', value: href }],
+      type: 'element', tagName: 'a', properties: { href }, children: [{ type: 'text', value: defaultListingLabel }],
     });
     end = match.index + href.length;
   }
@@ -30,35 +30,27 @@ function autolinkMarketplaceText(node: Text): Array<Text | Element> {
 
 function labelMarketplaceLinks() {
   return (tree: Root) => {
-    function visit(parent: Root | Element, listingTitle = '') {
+    function visit(parent: Root | Element) {
       const children: Root['children'] = parent.children;
       for (let index = children.length - 1; index >= 0; index--) {
         const child = children[index];
-        if (child.type === 'text') children.splice(index, 1, ...autolinkMarketplaceText(child));
-      }
-      const elements = children.filter((child): child is Element => child.type === 'element');
-      elements.forEach((element, index) => {
-        const previous = elements[index - 1];
-        const previousTitle = elements[index - 2];
-        if (element.tagName !== 'a') {
-          if (element.tagName === 'code' || element.tagName === 'pre') return;
-          // allAI can send a dataset's title, price and URL as three paragraphs.
-          const title = element.tagName === 'p' && element.children.length === 1 && previous?.tagName === 'p' &&
-            listingPrice.test(plainText(previous)) && previousTitle?.tagName === 'p'
-            ? plainText(previousTitle) : '';
-          visit(element, title);
-          return;
+        if (child.type === 'text') {
+          children.splice(index, 1, ...autolinkMarketplaceText(child));
+          continue;
+        }
+        if (child.type !== 'element' || child.tagName === 'code' || child.tagName === 'pre') continue;
+        if (child.tagName !== 'a') {
+          visit(child);
+          continue;
         }
 
-        const { href, title } = element.properties;
-        const label = plainText(element);
-        if (typeof href !== 'string' || !listingUrl.test(href) || !listingUrl.test(label) ||
-            new URL(href).href !== new URL(label).href) return;
+        const { href, title } = child.properties;
+        const label = plainText(child);
+        if (typeof href !== 'string' || !listingUrl.test(href) || !listingUrl.test(label)) continue;
 
-        const inlineTitle = previous?.tagName === 'strong' ? plainText(previous) : '';
-        const linkTitle = typeof title === 'string' ? title.trim() : '';
-        element.children = [{ type: 'text', value: linkTitle || inlineTitle || listingTitle || 'View listing' }];
-      });
+        const linkTitle = typeof title === 'string' && new URL(href).href === new URL(label).href ? title.trim() : '';
+        child.children = [{ type: 'text', value: linkTitle || defaultListingLabel }];
+      }
     }
 
     visit(tree);
