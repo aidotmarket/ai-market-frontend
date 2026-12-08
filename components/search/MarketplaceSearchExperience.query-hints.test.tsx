@@ -21,7 +21,7 @@ vi.mock('next/navigation', () => ({
 vi.mock('@/api/listings', () => ({
   listListings: mocks.listListings,
   searchListings: mocks.searchListings,
-  getMarketplaceCategoryFacets: async () => ({ finance: 4 }),
+  getMarketplaceFacets: async () => ({ categories: { finance: 4 } }),
 }));
 const emptyPage = { results: [], total: 0 };
 const correction = { suggested_query: 'climate data' };

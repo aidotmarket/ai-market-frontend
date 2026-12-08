@@ -59,6 +59,7 @@ export function SearchForm({
     nextParams.delete('page');
     nextParams.delete('per_page');
     nextParams.delete('offset');
+    nextParams.delete('cursor');
 
     router.push(`${nextPath}${nextParams.toString() ? `?${nextParams.toString()}` : ''}`);
   }

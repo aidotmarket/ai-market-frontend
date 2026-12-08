@@ -2,9 +2,12 @@
 
 import {useEffect,useState,useSyncExternalStore} from 'react';
 import { useInfiniteQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
-import { listListings, searchListings } from '@/api/listings';
+import { listListings, listListingsPage, searchListings } from '@/api/listings';
 import { MarketplaceRateLimitError, marketplaceRetry } from '@/api/marketplaceRateLimit';
 import { DATA_FULFILLMENT_TYPES } from '@/lib/marketplaceListings';
+import { authSessionIdentity, useAuthStore } from '@/store/auth';
+import { isAxiosError } from 'axios';
+import type { ListingLanguage } from '@/lib/i18n/listing-language';
 import type { ListingListItem, SearchResultItem } from '@/types';
 
 const PAGE_SIZE = 12;
@@ -16,7 +19,39 @@ export interface UseSearchListingsParams {
   category?: string;
   minPrice?: number;
   maxPrice?: number;
+  listingLanguage?: ListingLanguage;
+  dataType?: string;
   enabled?: boolean;
+}
+
+const continuationMessages = {
+  listing_continuation_did_not_advance: 'Results stopped advancing. Restart to load a fresh set of results.',
+  invalid_or_expired_listing_continuation: 'This results page expired. Restart to load current results.',
+  listing_continuation_unavailable: 'More results are temporarily unavailable. Try again.',
+} as const;
+
+type ContinuationCode = keyof typeof continuationMessages;
+class ListingContinuationError extends Error {
+  constructor(readonly code: ContinuationCode) {
+    super(continuationMessages[code]);
+  }
+}
+
+function continuationError(error: unknown) {
+  const code = isAxiosError(error) ? error.response?.data?.detail : undefined;
+  return typeof code === 'string' && Object.hasOwn(continuationMessages, code)
+    ? new ListingContinuationError(code as ContinuationCode)
+    : error;
+}
+
+type PageParam = string | number;
+type ResultPage = { result: ListingListItem[] | Awaited<ReturnType<typeof searchListings>>; cursor?: string };
+
+function invalidContinuation(page: ResultPage, pageParams: unknown[], listingLanguage?: ListingLanguage) {
+  return page.cursor
+    ? pageParams.includes(page.cursor)
+    : (!!listingLanguage || pageParams.some(param => typeof param === 'string')) &&
+      !Array.isArray(page.result) && page.result.has_more === true;
 }
 
 // Restoration invalidation must outlive route observers, just like the cache.
@@ -98,9 +133,12 @@ export function useSearchListings({
   category,
   minPrice,
   maxPrice,
+  listingLanguage,
+  dataType,
   enabled = true,
 }: UseSearchListingsParams) {
   const client = useQueryClient();
+  const audience = useAuthStore(authSessionIdentity);
   let restorationClock = restorationClocks.get(client);
   if (!restorationClock) {
     restorationClock = createRestorationClock(client);
@@ -111,58 +149,62 @@ export function useSearchListings({
     restorationClock.subscribe, restorationClock.getSnapshot, restorationClock.getSnapshot,
   );
   const semanticMode = q.length > 0;
-  const queryKey = ['marketplace-results', semanticMode ? 'semantic' : 'browse', q, category, minPrice, maxPrice];
+  const queryKey = ['marketplace-results', semanticMode ? 'semantic' : 'browse', q, category, minPrice, maxPrice, listingLanguage, dataType, audience];
 
+  const retry = marketplaceRetry(client, queryKey);
   const query = useInfiniteQuery({
     queryKey,
     enabled: semanticMode ? q.length > 0 && enabled : enabled,
-    initialPageParam: 0,
+    initialPageParam: 0 as PageParam,
     staleTime: 0,
     refetchInterval: 5 * 60_000,
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
-    ...(semanticMode && { retry: marketplaceRetry(client, queryKey) }),
+    retry: (count, error) => !(error instanceof ListingContinuationError) && retry(count, error),
     queryFn: async ({ pageParam }) => {
-      const offset = typeof pageParam === 'number' ? pageParam : 0;
       // A response started before restoration cannot certify the restored view.
       const observationEpoch = restorationClock.getSnapshot();
-
-      if (semanticMode) {
-        const result = await searchListings(q, {
-          category: category || undefined,
-          min_price: minPrice,
-          max_price: maxPrice,
-          fulfillment_type: DATA_FULFILLMENT_TYPES,
-          limit: PAGE_SIZE,
-          offset,
-        });
-        return {result, observedAt:Date.now(), observedAtMonotonic:performance.now(), observationEpoch};
-      }
-
-      const result = await listListings({
-        skip: offset,
-        limit: PAGE_SIZE,
+      const filters = {
         category: category || undefined,
         min_price: minPrice,
         max_price: maxPrice,
         fulfillment_type: DATA_FULFILLMENT_TYPES,
-      });
-      return {result, observedAt:Date.now(), observedAtMonotonic:performance.now(), observationEpoch};
+        limit: PAGE_SIZE,
+        ...(listingLanguage && { listing_language: listingLanguage }),
+      };
+      const offset = typeof pageParam === 'number' ? pageParam : 0;
+      const cursor = typeof pageParam === 'string' ? pageParam : undefined;
+      try {
+        let page: ResultPage;
+        if (semanticMode) {
+          const result = await searchListings(q, { ...filters, ...(cursor ? { cursor } : { offset }) });
+          page = { result, cursor: result.next_cursor || undefined };
+        } else if (listingLanguage || cursor) {
+          const result = await listListingsPage({ ...filters, ...(cursor ? { cursor } : { skip: offset }) });
+          page = { result: result.items, cursor: result.cursor };
+        } else {
+          page = { result: await listListings({ ...filters, skip: offset }) };
+        }
+        return { ...page, observedAt: Date.now(), observedAtMonotonic: performance.now(), observationEpoch };
+      } catch (error) {
+        throw continuationError(error);
+      }
     },
-    getNextPageParam: (lastPage, allPages) => {
-      const result=lastPage.result;
+    getNextPageParam: (lastPage, allPages, lastPageParam, pageParams) => {
+      if (invalidContinuation(lastPage, pageParams, listingLanguage)) return undefined;
+      if (lastPage.cursor) return lastPage.cursor;
+      if (listingLanguage || typeof lastPageParam === 'string') return undefined;
+
+      const result = lastPage.result;
+      // The unfiltered GET remains on offsets. Older servers lack has_more.
+      if (!Array.isArray(result) && result.has_more !== undefined) {
+        return result.has_more ? lastPageParam + PAGE_SIZE : undefined;
+      }
       const pageItems = Array.isArray(result) ? result : result.results;
       if (pageItems.length < PAGE_SIZE) return undefined;
-
-      const loadedCount = allPages.reduce((sum, page) => {
-        return sum + (Array.isArray(page.result) ? page.result.length : page.result.results.length);
-      }, 0);
-
-      // Use backend total when available to avoid fetching an empty final page
-      if (!Array.isArray(result) && result.total > 0 && loadedCount >= result.total) {
-        return undefined;
-      }
-
+      const loadedCount = allPages.reduce((sum, page) =>
+        sum + (Array.isArray(page.result) ? page.result.length : page.result.results.length), 0);
+      if (!Array.isArray(result) && result.total > 0 && loadedCount >= result.total) return undefined;
       return loadedCount;
     },
   });
@@ -185,14 +227,20 @@ export function useSearchListings({
     performance.now() - page.observedAtMonotonic,
     Date.now() - page.observedAt
   ) >= 10 * 60_000) ?? false;
-  const rawItems: ResultItem[] = expired ? [] : filterDiscoverableItems(query.data?.pages.flatMap((page): ResultItem[] =>
+  const rawItems: ResultItem[] = expired || query.isPlaceholderData ? [] : filterDiscoverableItems(query.data?.pages.flatMap((page): ResultItem[] =>
     Array.isArray(page.result) ? page.result : page.result.results
   ) || []);
 
-  const firstPage = query.data?.pages[0]?.result;
+  const firstPage = query.isPlaceholderData ? undefined : query.data?.pages[0]?.result;
   const firstSearchPage = Array.isArray(firstPage) ? undefined : firstPage;
   const facets = Array.isArray(firstPage) ? null : firstSearchPage?.facets;
-  const total = semanticMode ? firstSearchPage?.total || rawItems.length : rawItems.length;
+  const lastPage = query.data?.pages.at(-1);
+  const lastResult = query.isPlaceholderData ? undefined : lastPage?.result;
+  const total = semanticMode && lastResult && !Array.isArray(lastResult) ? lastResult.total : rawItems.length;
+  const stalled = !query.isPlaceholderData && lastPage && invalidContinuation(lastPage, query.data?.pageParams ?? [], listingLanguage);
+  const pagingError = query.error instanceof ListingContinuationError ? query.error
+    : stalled && !query.error ? new ListingContinuationError('listing_continuation_did_not_advance') : null;
+  const restartRequired = !!pagingError && pagingError.code !== 'listing_continuation_unavailable';
 
   const searchMetadata = semanticMode && enabled && query.isSuccess
     && !query.isPlaceholderData && !expired ? firstSearchPage : undefined;
@@ -202,12 +250,20 @@ export function useSearchListings({
   return {
     ...query,
     items: rawItems,
-    isLoading: query.isLoading || refreshingExpired,
-    isError: !refreshingExpired && (query.isError || expired),
+    isLoading: query.isLoading || query.isPlaceholderData || refreshingExpired,
+    hasNextPage: !query.isPlaceholderData && query.hasNextPage,
+    isError: !refreshingExpired && (query.isError || expired || !!pagingError),
     error: refreshingExpired ? null
       : expired && !(query.error instanceof MarketplaceRateLimitError)
         ? new Error('Refresh to load current marketplace results.')
-        : query.error,
+        : pagingError ?? query.error,
+    pagingError: pagingError?.message,
+    restartRequired,
+    retryResults: () => {
+      if (restartRequired) return client.resetQueries({ queryKey, exact: true });
+      if (query.isFetchNextPageError && !expired) return query.fetchNextPage();
+      return query.refetch();
+    },
     facets,
     total,
     matchState: searchMetadata?.match_state,

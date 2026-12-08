@@ -19,6 +19,8 @@ export function reviewRefusal(review: ListingReview): string {
   if (review.missing_fields.includes('price')) return PRICE_REASON;
   if (review.missing_fields.includes('category')) return 'Choose a category from the list in Describe and price, then save.';
   if (review.missing_fields.includes('tags')) return 'Add at least one tag in Describe and price, then save.';
+  if (review.missing_fields.includes('sample_set_unchanged')) return 'Change the free sample files before reviewing.';
+  if (review.missing_fields.includes('listing_language')) return 'Choose the original listing language for the edited description in Describe and price, then save.';
   return review.missing_fields.length ? `Complete and save these listing fields: ${review.missing_fields.join(', ')}.` : '';
 }
 export function listingSteps({connections, source, draft, categories, licensesEnabled, review, publication, reviewReason = '', pending = false, licenceDirty = false}: {
@@ -30,13 +32,14 @@ export function listingSteps({connections, source, draft, categories, licensesEn
   const files = !!source?.connection_current && connections.some(c=>c.id===source.content.connection_id&&c.version===source.content.connection_version&&c.status==='verified') && !pending;
   const licence = !licensesEnabled || !licenceDirty && !!content?.license_selection && isCompleteLicenseSelection(content.license_selection);
   const currentReview = !!review && review.draft_version === draft?.version && review.source_version === source?.version;
+  const successor = !!draft?.base_listing_version_id;
   const legacyApproved = currentReview && !!review?.approval && content?.description_source_version == null;
   let describeReason = !content?.title.trim() ? 'Add a title in Describe and price, then save.'
     : !content.description.trim() ? 'Add a description in Describe and price, then save.'
-    : !categories.some(c => c.slug === content.category) ? 'Choose a category from the list in Describe and price, then save.'
+    : !successor && !categories.some(c => c.slug === content.category) ? 'Choose a category from the list in Describe and price, then save.'
     : !content.tags.split(',').some(t => t.trim()) ? 'Add at least one tag in Describe and price, then save.'
     : !admissiblePrice(content.price) ? PRICE_REASON
-    : !source || content.description_source_version !== source.version ? 'Your files changed after this description was written. Update it with allAI or confirm it matches your files, then save.' : '';
+    : !source || !successor && content.description_source_version !== source.version ? 'Your files changed after this description was written. Update it with allAI or confirm it matches your files, then save.' : '';
   // Never let a local field check overrule the current server review.
   if (currentReview && reviewRefusal(review!)) describeReason = reviewRefusal(review!);
   if (review && !currentReview) describeReason = 'The saved review changed elsewhere. Refresh Review to reload your saved files and draft before continuing.';

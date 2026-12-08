@@ -168,7 +168,7 @@ it.each(savedWire.fixtures)('reads actual backend saved-review $name and preserv
  const signal=new AbortController().signal;
  client.get.mockResolvedValueOnce({data:value});
  const saved=await readListingReview(signal,value.draft_id);
- expect(saved).toEqual({...original,approval:{...original.approval,draft_id:value.draft_id}});
+ expect(saved).toEqual({...original,approval:{...original.approval,draft_id:value.draft_id, ...(value.base_listing_version_id ? {base_listing_version_id:value.base_listing_version_id} : {})}});
  expect(saved.listing_id).toBe(fixture.review.listing_id);
  expect(saved.base_listing_version_id).toBe(fixture.review.base_listing_version_id);
  expect(saved.source_page?.files).toHaveLength(2);
@@ -245,4 +245,75 @@ it.each(savedWire.fixtures.filter(fixture=>!!fixture.review.license_selection))(
   client.get.mockResolvedValue({data:invalid});
   await expect(readListingReview(new AbortController().signal,value.draft_id)).rejects.toThrow('Saved review could not be verified');
  }
+});
+
+it('renders an approved original language from the verification response without rebuilding the HTML or hashes', async () => {
+  const rendered_html = '<!doctype html><p>Original listing language: Español</p>';
+  const approved = {
+    id:'existing',review_hash:complete.review_hash,render_hash:createHash('sha256').update(rendered_html).digest('hex'),
+    draft_version:1,source_version:complete.source_version,sample_decision:'none' as const,approved_at:'2026-12-06T00:00:00Z',
+  };
+  const wire = {
+    ...complete, rendered_html, render_hash:approved.render_hash, draft_version:1, approval:approved,
+    fields:{title:'Datos',description:'Descripción',listing_language:'es',listing_language_provenance:{kind:'seller_confirmed',text_hash:'d'.repeat(64)}},
+  };
+  client.get.mockResolvedValueOnce({data:wire});
+  const result = await readListingReview(new AbortController().signal);
+  expect(result).toMatchObject({fields:{listing_language:'es'},rendered_html,approval:approved});
+  expect(client.post).not.toHaveBeenCalled();
+});
+
+it('confirms exact Workspace sample indices and preserves the original language and render', async () => {
+  const value = {
+    ...complete, draft_version:1, confirmation_version:'seller-listing-confirmation-v5', missing_fields:[],
+    fields:{title:'Data',description:'Original text',listing_language:'en'},
+    sample_decision:'member_files', sample_status:'member_files', sample_object_indices:[2],
+    sample_files:[{index:2,key_basename:'sample.csv',size:1,sha256:'c'.repeat(64),state:'available'}],
+    confirmation_statements:{...complete.confirmation_statements,sample_files_confirmed:'Confirm standard samples'},
+  };
+  client.get.mockResolvedValueOnce({data:value});
+  const signal = new AbortController().signal;
+  const reviewed = await readListingReview(signal);
+  expect(reviewed.sample_status).toMatchObject({state:'selected',files:[{index:2}]});
+  client.post.mockResolvedValueOnce({data:{
+    id:'approval',review_hash:reviewed.review_hash,render_hash:reviewed.render_hash,
+    draft_version:1,source_version:reviewed.source_version,sample_decision:'member_files',
+  }});
+  await approveListingReview(reviewed,'sample-request',signal);
+  expect(client.post.mock.calls[0][1]).toMatchObject({
+    review_hash:reviewed.review_hash,render_hash:reviewed.render_hash,sample_object_indices:[2],sample_files_confirmed:true,
+  });
+  expect(client.post.mock.calls[0][1]).not.toHaveProperty('listing_language');
+});
+
+it('uses the existing sample amendment POST and approves the exact prepared render', async () => {
+  useAuthStore.setState({token:'synthetic-sample-session'});
+  const value = {
+    ...complete, draft_id:id(105), base_listing_version_id:id(106), draft_version:7,
+    confirmation_version:'seller-listing-confirmation-v6', missing_fields:[],
+    fields:{title:'Datos',description:'Texto original',listing_language:'es'},
+    sample_decision:'none', sample_status:'not_selected', sample_object_indices:[],
+    sample_amendment:{purpose:'sample_amendment',ai_preview:{consent_revision:4,enabled:false,grant_ids:[],profile:null}},
+  };
+  const receipt = {
+    id:id(107),review_hash:value.review_hash,render_hash:value.render_hash,draft_version:7,
+    source_version:value.source_version,sample_decision:'none',sample_amendment:value.sample_amendment,
+  };
+  client.get.mockResolvedValueOnce({data:value});
+  const post = vi.spyOn(nativeClient,'post')
+    .mockResolvedValueOnce({data:{...value,source_page:undefined}})
+    .mockResolvedValueOnce({data:receipt});
+  try {
+    const signal = new AbortController().signal;
+    const result = await readListingReview(signal,value.draft_id,true);
+    expect(result).toMatchObject({fields:{listing_language:'es'},rendered_html:value.rendered_html,source_page:page});
+    expect(post).toHaveBeenNthCalledWith(1,'/seller-workspace/listing-review',{
+      draft_id:value.draft_id,ai_preview:value.sample_amendment.ai_preview,csrf:nativeSession().csrf,
+    },{signal,headers:nativeSession().headers});
+    expect(await approveListingReview(result,id(108),signal)).toMatchObject(receipt);
+    expect(post).toHaveBeenNthCalledWith(2,'/seller-workspace/listing-approval',expect.objectContaining({
+      draft_id:value.draft_id,review_hash:value.review_hash,render_hash:value.render_hash,
+      sample_object_indices:[],ai_preview:value.sample_amendment.ai_preview,
+    }),{signal,headers:nativeSession().headers});
+  } finally { post.mockRestore(); }
 });
