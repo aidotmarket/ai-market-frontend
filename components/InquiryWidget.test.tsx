@@ -370,7 +370,7 @@ describe('InquiryWidget', () => {
     }
   });
 
-  it('targets the question heading so the guidance and sign-in link precede the input', () => {
+  it('scrolls and focuses the signed-out question heading on every advisory click', () => {
     render(<ListingPurchaseAdvisory price={10} scanFindings={null} />);
     renderWidget();
 
@@ -381,9 +381,24 @@ describe('InquiryWidget', () => {
 
     expect(advisory.contains(link)).toBe(true);
     expect(fragment).toBe('#ask-a-question');
-    expect(document.querySelector(fragment!)).toBe(heading);
-    heading.focus();
-    expect(document.activeElement).toBe(heading);
+    expect(screen.getByRole('textbox', { name: 'Your question' })).toBeTruthy();
+
+    const scrollIntoView = vi.fn();
+    heading.scrollIntoView = scrollIntoView;
+    const { pathname, search, hash } = window.location;
+    try {
+      fireEvent.click(link);
+      expect(window.location.hash).toBe(fragment);
+      expect(document.activeElement).toBe(heading);
+      expect(scrollIntoView).toHaveBeenLastCalledWith({ block: 'start' });
+
+      link.focus();
+      fireEvent.click(link);
+      expect(document.activeElement).toBe(heading);
+      expect(scrollIntoView).toHaveBeenCalledTimes(2);
+    } finally {
+      window.history.replaceState(window.history.state, '', pathname + search + hash);
+    }
   });
 
   it('sends the selected language and shows actionable Spanish guidance on a network failure', async () => {
@@ -1132,10 +1147,16 @@ describe('InquiryWidget', () => {
     expect(reply.disabled).toBe(true);
 
     const link = screen.getByRole('link', { name: 'Ask a question about this listing' });
-    expect(document.querySelector(link.getAttribute('href')!)).toBe(heading);
-    expect(heading.getAttribute('tabindex')).toBe('-1');
-    heading.focus();
-    expect(document.activeElement).toBe(heading);
+    const scrollIntoView = vi.fn();
+    heading.scrollIntoView = scrollIntoView;
+    const { pathname, search, hash } = window.location;
+    try {
+      fireEvent.click(link);
+      expect(document.activeElement).toBe(heading);
+      expect(scrollIntoView).toHaveBeenCalledWith({ block: 'start' });
+    } finally {
+      window.history.replaceState(window.history.state, '', pathname + search + hash);
+    }
   });
 
   it('keeps an authenticated mediation rejection visible after submission ends', async () => {
