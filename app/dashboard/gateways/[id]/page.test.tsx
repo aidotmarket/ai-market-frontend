@@ -211,7 +211,7 @@ it('hides gateway content when the list is unavailable', async () => {
 });
 
 it('renders every blocker, a file name, and unknown status and blocker fallbacks', async () => {
-  const codes = ['gateway_offline', 'gateway_revoked', 'version_below_minimum', 'egress_open', 'egress_unknown', 'door_url_missing', 'door_check_not_passed', 'door_check_stale', 'identity_ack_missing', 'file_not_described', 'file_stale', 'file_missing', 'new_blocker'];
+  const codes = ['gateway_offline', 'version_below_minimum', 'egress_open', 'egress_unknown', 'door_url_missing', 'door_check_not_passed', 'door_check_stale', 'identity_ack_missing', 'file_not_described', 'file_stale', 'file_missing', 'new_blocker'];
   api.get.mockResolvedValue({ ...gateway, status_reason: 'new_reason', blockers: codes.map(code => ({ code, file_id: code.startsWith('file_') ? file.file_id : undefined })) });
   await ready();
   expect(screen.getByText(/needs attention. Check its status/)).toBeTruthy();
@@ -222,6 +222,15 @@ it('renders every blocker, a file name, and unknown status and blocker fallbacks
   expect(list.textContent).toContain('file-01234567.csv is missing');
   expect(list.textContent).toContain("We are still checking that this gateway's outbound connection is locked down. If this stays unverified for more than 15 minutes, ask your IT team to run the preflight check or contact ai.market support.");
   expect(list.textContent).toContain('This gateway needs attention. Check its setup');
+});
+
+it('shows only the removed message when a revoked gateway still has readiness checks', async () => {
+  api.get.mockResolvedValue({ ...gateway, status: 'revoked', blockers: [
+    { code: 'gateway_revoked' }, { code: 'egress_unknown' }, { code: 'door_url_missing' },
+  ] });
+  render(<GatewayPage />);
+  const readiness = (await screen.findByRole('heading', { name: 'Readiness' })).parentElement!;
+  expect(readiness.textContent).toBe('ReadinessThis connection was removed. Connect a new gateway to deliver future purchases.');
 });
 
 it('edits the name and door URL with inline validation', async () => {

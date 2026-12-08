@@ -29,6 +29,17 @@ describe('MarketplaceListingCard', () => {
     expect(linkClasses).not.toContain('hover:-translate-y-0.5');
   });
 
+  it('shows views without treating seller-wide counts as listing activity', async () => {
+    const listing: ListingListItem = await Response.json({
+      ...browseItem, view_count: 7,
+      publisher: { kind: 'marketplace', completed_order_count: 0, seller_rating_count: 0 },
+    }).json();
+    const html = renderToStaticMarkup(<MarketplaceListingCard listing={listing} />);
+    expect(html).toContain('7 views');
+    expect(html).toContain('Listing ratings and sales counts aren&#x27;t shown here.');
+    expect(html).not.toContain('No ratings or sales yet');
+  });
+
   describe.each([
     { endpoint: 'public browse', item: browseItem },
     { endpoint: 'public browse with extra Markdown', item: { ...browseItem, description: markdownDescription } },

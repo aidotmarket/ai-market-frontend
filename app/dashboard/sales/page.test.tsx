@@ -8,7 +8,7 @@ import { advanceAuthSessionOwner } from '@/lib/auth-session-owner';
 
 const capabilitiesApi = vi.hoisted(() => ({ getCapabilities: vi.fn() }));
 const sellerApi = vi.hoisted(() => ({ getSellerOrders: vi.fn() }));
-const ordersApi = vi.hoisted(() => ({ getMyOrders: vi.fn(), getOrder: vi.fn() }));
+const ordersApi = vi.hoisted(() => ({ getMyOrders: vi.fn(), getOrder: vi.fn(), getSellerMoneyStatement: vi.fn() }));
 const transactionsApi = vi.hoisted(() => ({ getMyTransactions: vi.fn() }));
 const router = vi.hoisted(() => ({ push: vi.fn(), replace: vi.fn() }));
 
@@ -103,6 +103,7 @@ describe('SalesPage', () => {
     sellerApi.getSellerOrders.mockReset();
     ordersApi.getMyOrders.mockReset();
     ordersApi.getOrder.mockReset();
+    ordersApi.getSellerMoneyStatement.mockReset().mockResolvedValue(null);
     transactionsApi.getMyTransactions.mockReset();
     capabilitiesApi.getCapabilities.mockResolvedValue(activeCapabilities);
     sellerApi.getSellerOrders.mockResolvedValue({ data: [] });

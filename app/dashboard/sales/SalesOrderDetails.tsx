@@ -2,9 +2,9 @@
 
 import { useEffect, useId, useState } from 'react';
 import Link from 'next/link';
-import { getOrder } from '@/api/orders';
+import { getOrder, getSellerMoneyStatement, type SellerMoneyStatement } from '@/api/orders';
 import { customerLoadError } from '@/lib/customerMessages';
-import { formatDate } from '@/lib/format';
+import { formatDate, formatPrice } from '@/lib/format';
 import type { BuyerOrderDetail, SellerOrder } from '@/types';
 
 export default function SalesOrderDetails({ order }: { order: SellerOrder }) {
@@ -29,7 +29,10 @@ export default function SalesOrderDetails({ order }: { order: SellerOrder }) {
           {pendingDelivery ? (
             <p>Ask <Link href="/docs/claude" className="font-medium text-[#3F51B5] underline">Claude</Link> to mark this order as delivered.</p>
           ) : (
-            <ConfirmationDate key={order.id} orderId={order.id} />
+            <>
+              <ConfirmationDate key={order.id} orderId={order.id} />
+              {order.paid_at && order.amount_cents > 0 && <CardFeeDetails key={`${order.id}-fee`} orderId={order.id} />}
+            </>
           )}
         </div>
       )}
@@ -69,6 +72,9 @@ function ConfirmationDate({ orderId }: { orderId: string }) {
 
   const { status, auto_confirm_at, confirmed_at } = result.detail;
   const date = confirmed_at || (status === 'delivered' ? auto_confirm_at : null);
+  if (!date && status === 'delivered') {
+    return <p>Automatic confirmation runs after the confirmation window closes if any required delivery receipts are recorded and there’s no unresolved dispute.</p>;
+  }
   if (!date) return <p>No confirmation date available.</p>;
 
   return (
@@ -76,5 +82,39 @@ function ConfirmationDate({ orderId }: { orderId: string }) {
       <dt className="font-medium">{confirmed_at ? 'Confirmed' : 'Expected auto-confirmation'}</dt>
       <dd><time dateTime={date}>{formatDate(date)}</time></dd>
     </dl>
+  );
+}
+
+function CardFeeDetails({ orderId }: { orderId: string }) {
+  const [statement, setStatement] = useState<SellerMoneyStatement | null>();
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    void getSellerMoneyStatement(orderId, signal).then((value) => {
+      if (!signal.aborted) setStatement(value ?? null);
+    }).catch(() => {
+      if (!signal.aborted) setStatement(null);
+    });
+    return () => controller.abort();
+  }, [orderId]);
+
+  if (statement === undefined) return <p role="status">Loading payout details…</p>;
+
+  const recovery = statement?.fee_snapshot_state === 'frozen' ? statement.R : null;
+  // The statement also returns zero before a transfer is posted.
+  const postedPayout = statement?.provider_ids.transfer_id ? statement.net_transfer_cents : null;
+  return (
+    <div>
+      <p>{recovery == null
+        ? 'Any applicable card processing fee is deducted at payout.'
+        : recovery > 0 ? 'A card processing fee applies to this sale’s payout.' : 'No card processing fee applies to this sale’s payout.'}</p>
+      {postedPayout == null ? <p>Net payout amount unavailable.</p> : (
+        <dl>
+          <dt className="font-medium">Net payout transferred</dt>
+          <dd>{formatPrice(postedPayout / 100)}</dd>
+        </dl>
+      )}
+    </div>
   );
 }
