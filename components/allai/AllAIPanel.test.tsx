@@ -44,7 +44,7 @@ describe('AllAIPanel accessibility and locale boundary', () => {
     mocks.context.messages = [{
       id: 'listings', role: 'assistant', timestamp: 1,
       content: [
-        'Seasonal retail sales', '1.234,50 EUR', `<${listing}>`,
+        'Seasonal retail sales', '1.234,50 EUR', listing,
         `<${untitled}>`,
         `[${titledLink}](${titledLink} "Consumer transactions")`,
         `[Explore inventory](${labelled})`,
@@ -64,6 +64,36 @@ describe('AllAIPanel accessibility and locale boundary', () => {
     ]) {
       expect(history.getByRole('link', { name }).getAttribute('href')).toBe(href);
     }
+  });
+
+  it('autolinks unbracketed listing URLs on their own line and inline', () => {
+    const standalone = 'https://ai.market/listings/retail';
+    const inline = 'https://ai.market/l/weekly?version=v2';
+    const inCode = 'https://ai.market/listings/example';
+    const external = 'https://example.org/listings/retail';
+    const externalRedirect = `https://example.org/redirect?next=${standalone}`;
+    mocks.context.messages = [{
+      id: 'bare-listings', role: 'assistant', timestamp: 1,
+      content: [
+        standalone,
+        `See **Weekly retail** (${inline}), then compare results.`,
+        `Use \`${inCode}\` as an example URL.`,
+        `External links stay as text: ${external} and ${externalRedirect}.`,
+      ].join('\n\n'),
+    }] as never[];
+
+    render(<AllAIPanel />);
+
+    const history = within(screen.getByRole('log', { name: 'Conversation history' }));
+    const primary = history.getByRole('link', { name: 'View listing' });
+    expect(primary.getAttribute('href')).toBe(standalone);
+    expect(primary.closest('p')?.textContent).toBe('View listing');
+    const secondary = history.getByRole('link', { name: 'Weekly retail' });
+    expect(secondary.getAttribute('href')).toBe(inline);
+    expect(secondary.nextSibling?.textContent).toBe('), then compare results.');
+    expect(history.getByText(inCode).tagName).toBe('CODE');
+    expect(history.getByText(`External links stay as text: ${external} and ${externalRedirect}.`)).toBeTruthy();
+    expect(history.getAllByRole('link')).toEqual([primary, secondary]);
   });
 
   it('names allAI in the seller workspace introduction', () => {

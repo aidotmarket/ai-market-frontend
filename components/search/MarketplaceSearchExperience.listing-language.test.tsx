@@ -72,16 +72,64 @@ it('hides the price range when the language filter returns zero listings', async
   expect(screen.getByRole('group', { name: 'Price range' })).toBeTruthy();
 });
 
-it('shares public catalogue pages and distinguishes free from unavailable on legacy zero-price cards', async () => {
+const publicReference = {
+  label: 'Access data', publisher: 'Public agency', url: 'https://data.example.org/data',
+  license_url: 'https://data.example.org/license', metadata_url: 'https://data.example.org/metadata',
+};
+const referenceProjection = { fulfillment_type: 'reference', purchase_hold_reason: 'public_source_reference', purchasable: false };
+
+it.each(['/listings?category=consumer-retail', '/search?q=retail'])('uses publication and verified reference availability at %s', async path => {
   const rows = [
-    { id: 'held', slug: 'held', title: 'Held retail dataset', category: 'consumer-retail', price: 0 },
-    { id: 'free', slug: 'free', title: 'Free retail dataset', category: 'consumer-retail', price: 0 },
-  ];
+    { id: 'held', title: 'Held retail dataset', purchasable: true, purchase_hold_reason: 'listing_publication_unavailable' },
+    { id: 'missing-reference', title: 'Retail source with missing details', ...referenceProjection },
+    { id: 'malformed-reference', title: 'Retail source with malformed details', ...referenceProjection, public_reference: { ...publicReference, url: 'http://data.example.org/data' } },
+    { id: 'conflicting-hold', title: 'Held retail source', ...referenceProjection, public_reference: publicReference, purchase_hold_reason: 'listing_publication_unavailable' },
+    { id: 'free-reference', title: 'Verified retail source', ...referenceProjection, public_reference: publicReference },
+  ].map(row => ({ ...row, slug: row.id, category: 'consumer-retail', price: 0 }));
+  mock.get.mockImplementation((url, options) => {
+    if (url === '/listings/') return { data: rows };
+    if (url === '/search/listings') {
+      const results = rows.map(row => ({ ...row, fulfillment_type: undefined }));
+      return { data: { results, total: results.length, has_more: false } };
+    }
+    return fixtureResponse(url, options);
+  });
+  const fetchCatalogue = vi.fn();
+  vi.stubGlobal('fetch', fetchCatalogue);
+
+  await setup(path);
+
+  expect(await screen.findByRole('link', { name: /Held retail dataset Unavailable for purchase/ })).toBeTruthy();
+  for (const title of ['Retail source with missing details', 'Retail source with malformed details', 'Held retail source']) {
+    expect(screen.getByRole('link', { name: `${title} See listing for availability Consumer & retail` })).toBeTruthy();
+  }
+  const verifiedLabel = path.startsWith('/search') ? 'See listing for availability' : 'Free';
+  expect(screen.getByRole('link', { name: `Verified retail source ${verifiedLabel} Consumer & retail` })).toBeTruthy();
+  expect(screen.queryByText('$0.00')).toBeNull();
+  expect(fetchCatalogue).not.toHaveBeenCalled();
+});
+
+it('shares bounded catalogue pages and uses confirmed availability and pricing for legacy zero-price cards', async () => {
+  const rows = [
+    { id: 'held', title: 'Held retail dataset' },
+    { id: 'missing-reference', title: 'Retail source with missing details' },
+    { id: 'free-reference', title: 'Verified retail source' },
+    { id: 'paid', title: 'Paid retail dataset' },
+    { id: 'free', title: 'Free retail dataset' },
+    { id: 'unmatched', title: 'Unmatched retail dataset' },
+  ].map(row => ({ ...row, slug: row.id, category: 'consumer-retail', price: 0 }));
   mock.get.mockImplementation((url, options) => url === '/listings/' ? { data: rows } : fixtureResponse(url, options));
   const fetchCatalogue = vi.fn(async (url: string) => {
     const secondPage = new URL(url, 'http://localhost').searchParams.get('page') === '2';
-    const item = secondPage ? { ...rows[1], purchasable: true } : { ...rows[0], purchasable: false };
-    return Response.json({ items: [item], pagination: { has_next: !secondPage } });
+    const items = secondPage ? [
+      { ...rows[3], purchasable: true, pricing: { price: 25 } },
+      { ...rows[4], purchasable: true, pricing: { price: 0 } },
+    ] : [
+      { ...rows[0], purchasable: true, purchase_hold_reason: 'listing_publication_unavailable', pricing: { price: 0 } },
+      { ...rows[1], ...referenceProjection, pricing: { price: 0 } },
+      { ...rows[2], ...referenceProjection, pricing: { price: 0 }, public_reference: publicReference },
+    ];
+    return Response.json({ items, pagination: { has_next: true } });
   });
   vi.stubGlobal('fetch', fetchCatalogue);
 
@@ -89,8 +137,13 @@ it('shares public catalogue pages and distinguishes free from unavailable on leg
 
   const held = await screen.findByRole('link', { name: /Held retail dataset Unavailable for purchase/ });
   expect(held.textContent).not.toContain('$0.00');
+  expect(screen.getByRole('link', { name: /Retail source with missing details See listing for availability/ })).toBeTruthy();
+  expect(screen.getByRole('link', { name: /Verified retail source Free/ })).toBeTruthy();
+  const paid = await screen.findByRole('link', { name: /Paid retail dataset \$25\.00/ });
+  expect(paid.textContent).not.toContain('$0.00');
   const free = await screen.findByRole('link', { name: /Free retail dataset \$0\.00/ });
   expect(free.getAttribute('href')).toBe('/listings/free');
+  expect(screen.getByRole('link', { name: /Unmatched retail dataset See listing for availability/ })).toBeTruthy();
   expect(fetchCatalogue).toHaveBeenCalledTimes(2);
   for (const page of [1, 2]) {
     expect(fetchCatalogue).toHaveBeenNthCalledWith(page,

@@ -1,6 +1,6 @@
 /**
  * Offline source/fake check: rtk proxy node tests/isolated/public-purchase-availability.mjs
- * Executable closure: this file and Node fs/assert/vm only. Reads the five named
+ * Executable closure: this file and Node fs/assert/vm only. Reads the named
  * frontend source/config files; no product imports, dependency loader, backend,
  * network, providers, credentials, browser or subprocesses. JSX wiring and render
  * precedence are source assertions, not mounted React/SSR acceptance.
@@ -12,6 +12,7 @@ import { runInNewContext } from 'node:vm';
 const root = new URL('../../', import.meta.url);
 const read = path => readFileSync(new URL(path, root), 'utf8');
 const page = read('app/listings/[slug]/page.tsx');
+const listingAvailability = read('lib/listingAvailability.ts');
 const panel = read('components/ListingPurchasePanel.tsx');
 const buy = read('components/BuyButton.tsx');
 const legacyTest = read('app/listings/[slug]/public-reference.test.tsx');
@@ -33,7 +34,11 @@ function evaluate(expression, fakes) {
   });
 }
 const reasonExpression = capture(page, /const purchaseDisabledReason = ([\s\S]*?);/);
-const reasonFor = listing => evaluate(reasonExpression, { listing });
+const resolveAvailability = capture(listingAvailability, /\): ListingAvailability \{([\s\S]*?)\n\}/);
+const reasonFor = listing => evaluate(`(() => {
+  const availability = (() => { ${resolveAvailability} })();
+  return ${reasonExpression};
+})()`, { listing, verifiedReference: () => null });
 const hold = 'listing_publication_unavailable';
 const message = 'This listing is currently unavailable for new purchases.';
 const panelReason = capture(panel, /const disabledReason = ([\s\S]*?);/);
@@ -128,8 +133,9 @@ check('owner, existing buyer and signed-out unavailable presentation remain', ()
 check('special markers, workspace and pending Terms retain earlier branches', () => {
   const decision = page.indexOf('const purchaseDisabledReason');
   assert.ok(page.indexOf("if (generatedSampleState(listing) !== 'ordinary')") < decision);
-  assert.ok(page.indexOf('if (isPublicSourceReference(listing))') < decision);
-  assert.match(page, /pendingSellerTerms \? null : approved && !listing.purchasable \?[\s\S]*?workspace_sales_paused[\s\S]*?: hasVersionRows \?/);
+  assert.ok(page.indexOf('const availability = getListingAvailability(listing)') < decision);
+  assert.ok(page.indexOf("if (availability.kind === 'public-source-reference')") < decision);
+  assert.match(page, /pendingSellerTerms \? null : hidePurchasePanel \?[\s\S]*?workspace_sales_paused[\s\S]*?: hasVersionRows \?/);
   assert.match(page, /Not yet available to buy\. The seller needs to accept the current terms\./);
   assert.match(legacyTest, /retains the existing path for ordinary/);
   assert.match(legacyTest, /purchase_hold_reason: null, purchasable/);

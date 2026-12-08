@@ -279,6 +279,8 @@ export interface GeneratedSampleFields {
 
 export interface ListingListItem extends GeneratedSampleFields {
   license_display?: import('@/lib/publicPresentation').LicenseDisplay | null;
+  license_status?: ListingDetail['license_status'] | null;
+  public_reference?: PublicSourceReference | null;
   purchasable?: boolean;
   purchase_hold_reason?: string | null;
   id: string;
@@ -305,6 +307,7 @@ export interface ListingListItem extends GeneratedSampleFields {
 
 export interface ListingPublicListItem extends GeneratedSampleFields {
   publisher?: PublisherPublicInfo | null;
+  public_reference?: PublicSourceReference | null;
   id: string;
   slug: string;
   title: string;
@@ -497,6 +500,8 @@ export interface SearchRequest {
 
 export interface SearchResultItem extends GeneratedSampleFields {
   license_display?: import('@/lib/publicPresentation').LicenseDisplay | null;
+  license_status?: ListingDetail['license_status'] | null;
+  public_reference?: PublicSourceReference | null;
   purchasable?: boolean;
   purchase_hold_reason?: string | null;
   id: string;

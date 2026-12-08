@@ -3,6 +3,7 @@ import { useQuery } from '@tanstack/react-query';
 import { formatMarketplaceCategoryName } from '@/lib/marketplaceCategories';
 import GeneratedSampleCard from '@/components/listings/GeneratedSampleCard';
 import { generatedSampleState } from '@/lib/generatedSample';
+import { getListingAvailability } from '@/lib/listingAvailability';
 import Link from 'next/link';
 import { fetchPublicListings } from '@/lib/api';
 import { formatPrice, privacyScoreColor } from '@/lib/format';
@@ -10,9 +11,13 @@ import type { ListingListItem, SearchResultItem } from '@/types';
 
 type CardListing = ListingListItem | SearchResultItem;
 
-function purchaseLabel(listing: Pick<CardListing, 'purchasable' | 'purchase_hold_reason'>) {
-  if (listing.purchase_hold_reason === 'public_source_reference') return 'Free';
-  return listing.purchasable === false ? 'Unavailable for purchase' : null;
+const UNKNOWN_AVAILABILITY = 'See listing for availability';
+const LEGACY_CATALOGUE_PAGE_LIMIT = 2;
+
+function purchaseLabel(availability: ReturnType<typeof getListingAvailability>) {
+  if (availability.kind === 'public-source-reference') return availability.reference ? 'Free' : UNKNOWN_AVAILABILITY;
+  if (availability.kind === 'unavailable' || availability.kind === 'pending-seller-terms') return 'Unavailable for purchase';
+  return null;
 }
 
 function LegacyZeroPrice({ listing, page = 1 }: { listing: CardListing; page?: number }) {
@@ -23,14 +28,18 @@ function LegacyZeroPrice({ listing, page = 1 }: { listing: CardListing; page?: n
     queryFn: ({ signal }) => fetchPublicListings({ category: listing.category, page, per_page: 50, signal }),
   });
   const publicListing = data?.items.find(({ id }) => id === listing.id);
-  const label = publicListing && purchaseLabel(publicListing);
-
-  if (label) return <span className="text-right text-xs font-medium text-gray-600">{label}</span>;
-  if (publicListing?.purchasable === true) {
-    return <span className="whitespace-nowrap text-lg font-bold text-gray-900">{formatPrice(listing.price)}</span>;
+  if (publicListing) {
+    const availability = getListingAvailability(publicListing);
+    const price = publicListing.pricing?.price;
+    if (availability.kind === 'purchasable' && Number.isFinite(price)) {
+      return <span className="whitespace-nowrap text-lg font-bold text-gray-900">{formatPrice(price)}</span>;
+    }
+    return <span className="text-right text-xs font-medium text-gray-600">{purchaseLabel(availability) ?? UNKNOWN_AVAILABILITY}</span>;
   }
-  if (!publicListing && data?.pagination?.has_next) return <LegacyZeroPrice listing={listing} page={page + 1} />;
-  return <span className="text-right text-xs font-medium text-gray-600">See listing for availability</span>;
+  if (page < LEGACY_CATALOGUE_PAGE_LIMIT && data?.pagination?.has_next) {
+    return <LegacyZeroPrice listing={listing} page={page + 1} />;
+  }
+  return <span className="text-right text-xs font-medium text-gray-600">{UNKNOWN_AVAILABILITY}</span>;
 }
 
 export function MarketplaceListingCard({ listing }: { listing: CardListing }) {
@@ -47,7 +56,8 @@ export function MarketplaceListingCard({ listing }: { listing: CardListing }) {
   const description = 'summary' in listing
     ? listing.summary ?? ''
     : listing.short_description || ('description' in listing ? listing.description : null);
-  const availability = purchaseLabel(listing);
+  const availability = getListingAvailability(listing);
+  const label = purchaseLabel(availability);
   return (
     <Link
       href={`/listings/${listing.slug}`}
@@ -58,8 +68,8 @@ export function MarketplaceListingCard({ listing }: { listing: CardListing }) {
         <h3 className="line-clamp-2 flex-1 text-base font-semibold text-gray-900">
           {listing.title || 'Untitled dataset'}
         </h3>
-        {availability ? <span className="text-right text-xs font-medium text-gray-600">{availability}</span>
-          : listing.price === 0 && listing.purchasable !== true ? <LegacyZeroPrice listing={listing} />
+        {label ? <span className="text-right text-xs font-medium text-gray-600">{label}</span>
+          : listing.price === 0 && availability.kind === 'unknown' ? <LegacyZeroPrice listing={listing} />
           : <span className="whitespace-nowrap text-lg font-bold text-gray-900">{formatPrice(listing.price)}</span>}
       </div>
 
