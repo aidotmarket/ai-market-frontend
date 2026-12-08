@@ -113,7 +113,7 @@ describe('Seller Workspace capability truth', () => {
 });
 
 describe('Seller Workspace frozen routes', () => {
-  it.each(['d64ef7e7-62cf-4325-ac4e-b7ce003912c8', undefined])('builds the sample upload URL with draft ID %s', async (draftId) => {
+  it.each(['d64ef7e7-62cf-4325-ac4e-b7ce003912c8', undefined])('sends CSRF proof for a sample upload with draft ID %s', async (draftId) => {
     const file = new File(['abc'], 'sample.csv');
     const token = 'seller-session';
     const auth = vi.spyOn(useAuthStore, 'getState').mockReturnValue({ ...useAuthStore.getState(), token });
@@ -128,7 +128,7 @@ describe('Seller Workspace frozen routes', () => {
       expect(config.headers).toEqual({
         'Idempotency-Key': 'sample-key',
         'Content-Type': 'application/octet-stream',
-        ...(draftId ? { 'X-CSRF-Token': sessionCsrf(token) } : {}),
+        'X-CSRF-Token': sessionCsrf(token),
       });
     } finally {
       auth.mockRestore();

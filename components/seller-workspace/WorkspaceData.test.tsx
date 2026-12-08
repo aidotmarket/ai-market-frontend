@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { AxiosError, AxiosHeaders } from 'axios';
 import { SAMPLE_REFUSALS, sampleUploadRefusal, WorkspaceActivity, WorkspaceData, objectFormatLabel } from './WorkspaceData';
 import { SellerWorkspaceApiError, type SellerWorkspaceConnection, type WorkspaceProfileJob } from '@/api/sellerWorkspace';
 import {createStandardSelection} from '@/api/listingLicenses';
@@ -227,6 +228,40 @@ describe('Seller data browser', () => {
     fireEvent.change(screen.getByLabelText(/Upload sample one.csv/),{target:{files:[new File([new Uint8Array(1024)],'one.csv')]}});
     const alert=await screen.findByRole('alert');expect(alert.textContent).toContain(copy);expect(alert.textContent).not.toContain(detail);
     expect(saveSamples).not.toHaveBeenCalled();
+  });
+
+  it.each([undefined, 'draft-1'])('logs only safe diagnostics for a failed authenticated sample upload (%s)', async draftId => {
+    const bearer = 'synthetic-seller-credential';
+    const csrf = 'synthetic-session-proof';
+    const config = {
+      url: `/seller-workspace/listing-source/${connection.id}/3/samples/0`,
+      params: { size: 1024, draft_id: draftId },
+      headers: new AxiosHeaders({ Authorization: `Bearer ${bearer}`, 'X-CSRF-Token': csrf }),
+    };
+    const detail = draftId ? `Unexpected response echoed ${bearer} and ${csrf}` : 'CSRF_REQUIRED';
+    const failure = new AxiosError('Request failed with status code 403', 'ERR_BAD_REQUEST', config, undefined, {
+      status: 403, statusText: 'Forbidden', data: { detail }, headers: {}, config,
+    });
+    api.listWorkspaceObjects.mockResolvedValue({ objects: [object], next_cursor: null });
+    api.uploadWorkspaceSample.mockRejectedValue(failure);
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      render(<WorkspaceData enabled connections={[connection]} savedSource={savedSource} draftId={draftId}
+        sampleFilesAvailable onSaveSampleSelection={vi.fn()} />);
+      fireEvent.click(await screen.findByRole('checkbox', { name: /Offer one.csv.*free sample/ }));
+      fireEvent.change(screen.getByLabelText(/Upload sample one.csv/), {
+        target: { files: [new File([new Uint8Array(1024)], 'one.csv')] },
+      });
+      await screen.findByRole('alert');
+
+      expect(log.mock.calls).toEqual([['Sample upload failed', {
+        status: 403,
+        code: draftId ? 'sample_upload_refused' : 'CSRF_REQUIRED',
+        route: '/seller-workspace/listing-source/{connection_id}/{source_version}/samples/{index}',
+      }]]);
+    } finally {
+      log.mockRestore();
+    }
   });
 
   it('keeps dark markup byte-identical and shows an explicit alert for a deployed-signal 404',async()=>{

@@ -1,4 +1,61 @@
 import Markdown from 'react-markdown';
+import type { Element, Root, Text } from 'hast';
+
+const listingUrl = /^https?:\/\/(?:www\.)?ai\.market\/(?:listings|l)\/[^/?#\\\s]+\/?(?:[?#]\S*)?$/i;
+const textUrl = /\bhttps?:\/\/[^\s<>"`“”‘’]+/gi;
+const defaultListingLabel = 'View listing';
+
+function plainText(element: Element) {
+  const [child] = element.children;
+  return element.children.length === 1 && child?.type === 'text' ? child.value.trim() : '';
+}
+
+function autolinkMarketplaceText(node: Text): Array<Text | Element> {
+  const children: Array<Text | Element> = [];
+  let end = 0;
+  for (const match of node.value.matchAll(textUrl)) {
+    const href = match[0].replace(/[.,!?;:')\]}]+$/, '');
+    if (!listingUrl.test(href)) continue;
+
+    if (match.index > end) children.push({ type: 'text', value: node.value.slice(end, match.index) });
+    children.push({
+      type: 'element', tagName: 'a', properties: { href }, children: [{ type: 'text', value: defaultListingLabel }],
+    });
+    end = match.index + href.length;
+  }
+  if (end === 0) return [node];
+  if (end < node.value.length) children.push({ type: 'text', value: node.value.slice(end) });
+  return children;
+}
+
+function labelMarketplaceLinks() {
+  return (tree: Root) => {
+    function visit(parent: Root | Element) {
+      const children: Root['children'] = parent.children;
+      for (let index = children.length - 1; index >= 0; index--) {
+        const child = children[index];
+        if (child.type === 'text') {
+          children.splice(index, 1, ...autolinkMarketplaceText(child));
+          continue;
+        }
+        if (child.type !== 'element' || child.tagName === 'code' || child.tagName === 'pre') continue;
+        if (child.tagName !== 'a') {
+          visit(child);
+          continue;
+        }
+
+        const { href, title } = child.properties;
+        const label = plainText(child);
+        if (typeof href !== 'string' || !listingUrl.test(href) || !listingUrl.test(label)) continue;
+
+        const linkTitle = typeof title === 'string' && new URL(href).href === new URL(label).href ? title.trim() : '';
+        child.children = [{ type: 'text', value: linkTitle || defaultListingLabel }];
+      }
+    }
+
+    visit(tree);
+  };
+}
 
 export default function AllAIMarkdown({ children, theme = 'dark' }: {
   children: string;
@@ -7,6 +64,7 @@ export default function AllAIMarkdown({ children, theme = 'dark' }: {
   const isDark = theme === 'dark';
   return (
     <Markdown
+      rehypePlugins={[labelMarketplaceLinks]}
       components={{
         p: ({ children }) => <p className="mb-2 last:mb-0">{children}</p>,
         strong: ({ children }) => (

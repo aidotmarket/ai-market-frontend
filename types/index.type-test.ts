@@ -31,6 +31,8 @@ type SearchResultItemFields = Expect<Equal<
   | 'fulfillment_method'
   | 'purchasable'
   | 'purchase_hold_reason'
+  | 'public_reference'
+  | 'license_status'
   | 'license_display'
 >>;
 
@@ -57,6 +59,8 @@ type SearchResultItemOptionalFields = Expect<Equal<
   | 'fulfillment_method'
   | 'purchasable'
   | 'purchase_hold_reason'
+  | 'public_reference'
+  | 'license_status'
   | 'license_display'
 >>;
 

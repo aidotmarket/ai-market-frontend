@@ -339,7 +339,7 @@ it.each(['automatic retry', 'auth replay', 'replacement', 'cached cancellation',
     // Match Providers' ordinary retry default and use TanStack's usual retry delay.
     const fixture = mount({ ordinary, retry: 1,
       refresh: () => Response.json({ access_token: token(buyer, 'synthetic-successor-session') }) });
-    await screen.findByText(`No datasets matched "${query}"`);
+    await screen.findByText(`No exact matches for "${query}"`);
     const filters = { queryKey: ['marketplace-results', 'semantic', query], type: 'active' as const };
     const cached = fixture.client.getQueriesData(filters)[0][1];
 
@@ -374,7 +374,7 @@ it.each(['automatic retry', 'auth replay', 'replacement', 'cached cancellation',
     const recovered = fixture.client.getQueriesData(filters)[0][1];
     if (substitute === 'cached cancellation') expect(recovered).toBe(cached);
     else expect(recovered).not.toBe(cached);
-    expect(await screen.findByText(`No datasets matched "${query}"`)).toBeTruthy();
+    expect(await screen.findByText(`No exact matches for "${query}"`)).toBeTruthy();
     expect(blankLink()).toBe('/requests/new');
     expect(offerButton()).toBeNull();
     expect(fixture.opted).toHaveLength(0);
@@ -401,7 +401,7 @@ it('retires a Search submit that waits for a same-owner refresh before ordinary 
   const fixture = mount({ ordinary, refresh, retry: 1 });
   await screen.findByText('Reviewed seagrass table');
   expect(fixture.ordinary).toHaveLength(1);
-  expect(screen.queryByText(`No datasets matched "${query}"`)).toBeNull();
+  expect(screen.queryByText(`No exact matches for "${query}"`)).toBeNull();
   const owner = authSessionOwner();
   const rotatedToken = token(buyer, 'synthetic-successor-session');
   const flight = refreshAccessToken();
@@ -417,7 +417,7 @@ it('retires a Search submit that waits for a same-owner refresh before ordinary 
     pending.resolve(Response.json({ access_token: rotatedToken }));
     await flight;
   });
-  await screen.findByText(`No datasets matched "${query}"`);
+  await screen.findByText(`No exact matches for "${query}"`);
   expect(authSessionOwner()).toBe(owner);
   expect(fixture.ordinary).toHaveLength(2);
   expect(fixture.ordinary[1].headers.get('authorization')).toBe(`Bearer ${rotatedToken}`);

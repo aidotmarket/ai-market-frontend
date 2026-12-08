@@ -10,9 +10,7 @@ export default function PublisherCard({ publisher }: { publisher?: PublisherPubl
     ? publisher : null;
   const name = seller ? publisher.display_name?.trim() || 'ai.market Seller' : publisher.display_name;
   if (!name) return null;
-  const stripeChip = seller?.stripe_connected === true ? <span tabIndex={0}
-    title="Seller connected a Stripe payout account. This does not certify company affiliation or data quality."
-    aria-label="Stripe connected. Seller connected a Stripe payout account. This does not certify company affiliation or data quality."
+  const stripeChip = seller?.stripe_connected === true ? <span
     className="inline-flex rounded-full bg-gray-100 px-2.5 py-1 text-xs font-medium text-gray-700">
     Stripe connected
   </span> : null;
@@ -22,11 +20,13 @@ export default function PublisherCard({ publisher }: { publisher?: PublisherPubl
       <p className={seller ? 'text-sm text-gray-600 break-words' : 'text-sm text-gray-600'}>{name}</p>
       {seller?.name_source === 'seller_supplied' && <p className="mt-1 text-xs text-gray-500">Business name supplied by the seller.</p>}
       {seller && <div className="mt-3 space-y-2 border-t border-gray-100 pt-3">
+        <p className="text-sm text-gray-600">ai.market mediates sales and shows the seller&apos;s available verification signals here.</p>
         {seller.seller_domain_verified === true ? <div className="flex flex-wrap gap-2">
           {stripeChip}
           <span tabIndex={0} title={VERIFIED_DOMAIN_EXPLANATION} aria-label={verifiedDomainAriaLabel()}
             className="inline-flex rounded-full bg-gray-100 px-2.5 py-1 text-xs font-medium text-gray-700">{VERIFIED_DOMAIN_CHIP}</span>
         </div> : stripeChip}
+        {stripeChip && <p className="text-xs text-gray-600">Stripe connected means the seller has connected a Stripe payout account.</p>}
         {seller.completed_order_count != null && <div>
           <p className="text-sm text-gray-600">
             {seller.completed_order_count > 0

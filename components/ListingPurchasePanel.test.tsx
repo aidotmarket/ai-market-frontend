@@ -31,6 +31,7 @@ const versions: ListingVersion[] = [
     status: 'quarantined',
   },
 ];
+const filePreviewCopy = 'File-level documentation and previews appear here only when the seller publishes public documentation or a sample.';
 
 describe('VersionSelector', () => {
   it('renders a single active version with metadata', () => {
@@ -42,7 +43,7 @@ describe('VersionSelector', () => {
     expect(html).toContain('Jun 2, 2026');
     expect(html).toContain('2.05 KB');
     expect(html).toContain('20 files (2.05 KB)');
-    expect(html).toContain('A per-file list isn&#x27;t available for this version.');
+    expect(html).toContain(filePreviewCopy);
   });
 
   it.each([
@@ -71,14 +72,16 @@ describe('VersionSelector', () => {
     expect(html).not.toContain('OTHER');
   });
 
-  it('shows only count and size for multiple files without a file list', () => {
-    const version = versions[1];
+  it('shows count, size and the file preview policy for multiple files without inventory', () => {
+    const version = { ...versions[1], object_count: 4 };
     const html = renderToStaticMarkup(
       <VersionSelector versions={[version]} selectedVersionId={version.version_id} onSelectVersion={() => undefined}
         dataFormat="csv" fileBreakdown={null} />,
     );
 
-    expect(html).toContain('20 files (2.05 KB)');
+    expect(html).toContain('4 files (2.05 KB)');
+    expect(html).toContain(filePreviewCopy);
+    expect(html).not.toContain('per-file list');
     expect(html).not.toContain('CSV');
   });
 
@@ -109,20 +112,21 @@ describe('VersionSelector', () => {
     expect(current).toContain('JSONL tables: 1 file · 800 B');
     expect(current).toContain('Other files: 1 file · 48 B');
     expect(current).toContain('This list covers 4 of 20 download files.');
+    expect(current).toContain(filePreviewCopy);
 
     const superseded = render('v1-id');
     expect(superseded).not.toContain('Files included');
-    expect(superseded).toContain('A per-file list isn&#x27;t available for this version.');
+    expect(superseded).toContain(filePreviewCopy);
   });
 
-  it('uses a neutral download summary and file list notice when inventory is unavailable', () => {
+  it('uses a neutral download summary and file preview policy when inventory is unavailable', () => {
     const version = { ...versions[1], object_count: 1 };
     const html = renderToStaticMarkup(
       <VersionSelector versions={[version]} selectedVersionId={version.version_id} onSelectVersion={() => undefined} />,
     );
 
     expect(html).toContain('1 file (2.05 KB)');
-    expect(html).toContain('A per-file list isn&#x27;t available for this version.');
+    expect(html).toContain(filePreviewCopy);
   });
 
   it.each([['application/zip', 'ZIP'], ['.tar.gz', 'TAR.GZ']])('describes an explicitly published %s archive and lists its contents', (dataFormat, label) => {

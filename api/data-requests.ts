@@ -38,6 +38,11 @@ export async function publishDataRequest(requestId: string): Promise<DataRequest
   return res.data;
 }
 
+export async function renewDataRequest(requestId: string): Promise<DataRequestDetail> {
+  const res = await api.post<DataRequestDetail>(`/data-requests/${encodeURIComponent(requestId)}/renew`);
+  return res.data;
+}
+
 export async function confirmDataRequestPublication(
   requestId: string,
   publicContentHash: string,

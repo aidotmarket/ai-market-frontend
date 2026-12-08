@@ -108,6 +108,57 @@ describe('Sales order details', () => {
     expect(expanded.queryByText('Confirmed')).toBeNull();
   });
 
+  it('reports that no automatic confirmation date is scheduled for a delivered order', async () => {
+    client.get.mockResolvedValue({ data: { id: order.id, status: 'delivered', auto_confirm_at: null } });
+    const expanded = renderAndExpand();
+    await expanded.findByText('No automatic confirmation date is scheduled for this order');
+    expect(expanded.queryByRole('time')).toBeNull();
+  });
+
+  const paidOrder = {
+    ...order, amount_cents: 2500, seller_amount_cents: 2375, paid_at: '2026-11-18T12:00:00Z',
+  };
+
+  it.each([
+    [109, 'A card processing fee applies to this sale’s payout.'],
+    [0, 'No card processing fee applies to this sale’s payout.'],
+  ])('shows frozen card fee recovery of %s cents and the posted net payout', async (recovery, copy) => {
+    client.get.mockResolvedValueOnce({ data: { id: order.id, status: 'completed', confirmed_at: confirmed } })
+      .mockResolvedValueOnce({ data: { seller_statement: {
+        R: recovery, fee_snapshot_state: 'frozen', net_transfer_cents: 2266,
+        provider_ids: { transfer_id: 'transfer-private' },
+      } } });
+    const expanded = renderAndExpand({ ...paidOrder, status: 'completed' });
+    expect(await expanded.findByText(copy)).toBeTruthy();
+    expect(expanded.getByText('Net payout transferred')).toBeTruthy();
+    expect(expanded.getByText('$22.66')).toBeTruthy();
+    expect(expanded.queryByText('transfer-private')).toBeNull();
+    expect(client.get).toHaveBeenCalledWith('/orders/sale-1/money-statement', expect.objectContaining({
+      fetchOptions: { cache: 'no-store' }, signal: expect.any(AbortSignal),
+    }));
+  });
+
+  it('shows a known fee without treating an unposted transfer as a zero payout', async () => {
+    client.get.mockResolvedValueOnce({ data: { id: order.id, status: 'delivered', auto_confirm_at: autoConfirm } })
+      .mockResolvedValueOnce({ data: { seller_statement: {
+        R: 109, fee_snapshot_state: 'frozen', net_transfer_cents: 0, provider_ids: { transfer_id: null },
+      } } });
+    const expanded = renderAndExpand(paidOrder);
+    expect(await expanded.findByText('A card processing fee applies to this sale’s payout.')).toBeTruthy();
+    expect(expanded.getByText('Net payout amount unavailable.')).toBeTruthy();
+    expect(expanded.queryByText('$0.00')).toBeNull();
+    expect(expanded.getByText('Expected auto-confirmation')).toBeTruthy();
+  });
+
+  it('explains the deduction when the order has no money statement', async () => {
+    client.get.mockResolvedValueOnce({ data: { id: order.id, status: 'delivered', auto_confirm_at: null } })
+      .mockRejectedValueOnce({ response: { status: 404 } });
+    const expanded = renderAndExpand(paidOrder);
+    expect(await expanded.findByText('Any applicable card processing fee is deducted at payout.')).toBeTruthy();
+    expect(expanded.getByText('Net payout amount unavailable.')).toBeTruthy();
+    expect(expanded.queryByText('$23.75')).toBeNull();
+  });
+
   it('shows the pending delivery instruction without fetching order or transaction data', () => {
     const expanded = renderAndExpand({ ...order, status: 'pending_delivery', needs_action: true });
     expect(expanded.getByRole('link', { name: 'Claude' }).getAttribute('href')).toBe('/docs/claude');
