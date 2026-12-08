@@ -3,7 +3,7 @@ import "@/tests/support-network-trap";
 import "@/tests/fixtures/request-thread-network-guard";
 import React from 'react';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { beforeEach, afterEach, expect, it, vi } from 'vitest';
+import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 import DataRequestDetailClient from './DataRequestDetailClient';
 import { useAuthStore } from '@/store/auth';
 import { advanceAuthSessionOwner } from '@/lib/auth-session-owner';
@@ -274,6 +274,55 @@ it('keeps quote-card hrefs current across same-page history and native modified 
   fireEvent.click(link);
   await screen.findByText('No messages in this conversation.');
   expect(window.location.search).toBe('?view=fifth&view=sixth&response_id=response');
+});
+
+describe('closed buyer requests without readable private threads', () => {
+  const closed = { ...request, status: 'closed', response_count: 0 } as const;
+
+  beforeEach(() => {
+    mocks.get.mockResolvedValue(closed);
+    mocks.selector.mockResolvedValue({ contract: 'request-thread-v1', request_id: 'request', side: 'buyer', availability: 'off', threads: [] });
+  });
+
+  it('confirms no supplier replied only after the response list returns empty', async () => {
+    let resolveResponses!: (items: typeof response[]) => void;
+    mocks.responses.mockReturnValue(new Promise<typeof response[]>(resolve => { resolveResponses = resolve; }));
+
+    render(<DataRequestDetailClient slug="example" initialRequest={closed} />);
+
+    const conversation = within(screen.getByRole('region', { name: 'Private conversation' }));
+    await conversation.findByText('No private messages are available here.');
+    expect(conversation.queryByText('No suppliers replied.')).toBeNull();
+
+    await act(async () => resolveResponses([]));
+
+    expect(await conversation.findByText('No suppliers replied.')).toBeTruthy();
+    expect(mocks.history).not.toHaveBeenCalled();
+  });
+
+  it('points to the supplier reply below when its private thread is unavailable', async () => {
+    mocks.responses.mockResolvedValue([{ ...response, status: 'withdrawn' }]);
+
+    render(<DataRequestDetailClient slug="example" initialRequest={closed} />);
+
+    const conversation = within(await screen.findByRole('region', { name: 'Private conversation' }));
+    expect(await conversation.findByText('Read supplier replies in the response list below. No private messages are available here.')).toBeTruthy();
+    expect(screen.getByRole('heading', { name: '1 response' })).toBeTruthy();
+    expect(screen.getByText(response.proposal)).toBeTruthy();
+    expect(conversation.queryByRole('combobox')).toBeNull();
+    expect(mocks.history).not.toHaveBeenCalled();
+  });
+
+  it('stays neutral about replies if the response list fails to load', async () => {
+    mocks.responses.mockRejectedValue(new Error('Response list unavailable'));
+
+    render(<DataRequestDetailClient slug="example" initialRequest={closed} />);
+
+    const conversation = within(await screen.findByRole('region', { name: 'Private conversation' }));
+    const notice = await conversation.findByText('No private messages are available here.');
+    expect(notice).toBe(conversation.getByRole('status'));
+    expect(mocks.responses).toHaveBeenCalledExactlyOnceWith('request');
+  });
 });
 
 it('brings the buyer to readable private history on a closed request while preserving native modified clicks', async () => {

@@ -183,7 +183,8 @@ export default function DataRequestDetailClient({
     if (heading) focusConversationHeading(heading);
   }
   const [quoteRevision, setQuoteRevision] = useState(0);
-  const [responses, setResponses] = useState<DataRequestResponse[]>([]);
+  const [loadedResponses, setResponses] = useState<DataRequestResponse[] | null>(null);
+  const responses = loadedResponses ?? [];
   const [loading, setLoading] = useState(initialRequest === null);
   const [readError, setReadError] = useState<'unavailable' | 'gone' | null>(null);
   const retryPending = useRef(false);
@@ -227,7 +228,7 @@ export default function DataRequestDetailClient({
     mutationPending.current = false;
     responsePending.current = false;
     setRequest(null);
-    setResponses([]);
+    setResponses(null);
     setLoading(true);
     setReadError(null);
     retryPending.current = false;
@@ -367,7 +368,7 @@ export default function DataRequestDetailClient({
           if (isCurrent()) {
             setResponses((existing) => userId === data.buyer_id ? resps : [
               ...resps,
-              ...existing.filter((item) => !resps.some((saved) => saved.id === item.id)),
+              ...(existing ?? []).filter((item) => !resps.some((saved) => saved.id === item.id)),
             ]);
             if (resps.length > 0) {
               setResponseError('');
@@ -590,7 +591,7 @@ export default function DataRequestDetailClient({
         proposed_timeline: timeline.trim() || undefined,
       });
       if (!isCurrentMutation(epoch)) return;
-      setResponses((existing) => [...existing.filter((item) => item.id !== response.id), response]);
+      setResponses((existing) => [...(existing ?? []).filter((item) => item.id !== response.id), response]);
       setQuoteRevision(revision => revision + 1);
       if (hasResponseCount) {
         setRequest({ ...request, response_count: responseCount + 1 });
@@ -967,7 +968,14 @@ export default function DataRequestDetailClient({
           Still need data? <Link href="/requests/new" className="text-[#3F51B5] underline">Post a new request</Link>.
         </p>
       )}
-      <RequestConversation requestId={request.id} requestStatus={request.status} quoteRevision={quoteRevision} navigationRevision={conversationNavigation} onSelectionSettled={onConversationSelectionSettled} />
+      <RequestConversation
+        requestId={request.id}
+        requestStatus={request.status}
+        buyerReplyCount={isOwner ? loadedResponses?.length : undefined}
+        quoteRevision={quoteRevision}
+        navigationRevision={conversationNavigation}
+        onSelectionSettled={onConversationSelectionSettled}
+      />
 
       {/* Owner: Responses list */}
       {showOwnerResponseList && (

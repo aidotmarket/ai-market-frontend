@@ -51,14 +51,18 @@ describe('private request conversation', () => {
     expect(mocks.history).toHaveBeenCalledExactlyOnceWith('request', 'one');
   });
 
-  it.each(['closed', 'expired', 'fulfilled'])('explains unavailable private history for an empty buyer selector when the request is %s', async status => {
+  it.each([
+    ['closed', 'No private messages are available here.'],
+    ['expired', 'This request is expired. New private messages cannot be sent. No private conversation history is available to you.'],
+    ['fulfilled', 'This request is fulfilled. New private messages cannot be sent. No private conversation history is available to you.'],
+  ])('explains unavailable private history for an empty buyer selector when the request is %s', async (status, notice) => {
     mocks.selector.mockResolvedValue(selector({ threads: [] }));
     render(<RequestConversation requestId="request" requestStatus={status} />);
 
-    expect(await screen.findByText(`This request is ${status}. New private messages cannot be sent. No private conversation history is available to you.`)).toBeTruthy();
+    expect(await screen.findByText(notice)).toBeTruthy();
     expect(screen.queryByRole('combobox', { name: 'Response for private conversation' })).toBeNull();
     expect(screen.queryByRole('option', { name: 'Choose a response' })).toBeNull();
-    expect(screen.queryByText(/no sellers? (?:ever )?(?:replied|responded)/i)).toBeNull();
+    expect(screen.queryByText('No suppliers replied.')).toBeNull();
     expect(screen.queryByRole('button', { name: 'Send private message' })).toBeNull();
     expect(mocks.history).not.toHaveBeenCalled();
   });
