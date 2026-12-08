@@ -540,7 +540,7 @@ describe('InquiryWidget', () => {
     expect(screen.getByText('[x](https://evil.example)')).toBeTruthy();
     expect(screen.getByText('![i](https://evil.example/p.png)')).toBeTruthy();
     expect(container.querySelector('a[href*="evil.example"], img[src*="evil.example"]')).toBeNull();
-    const link = screen.getByRole('link', { name: listingUrl });
+    const link = screen.getByRole('link', { name: 'View listing' });
     expect(link.getAttribute('href')).toBe(listingUrl);
     expect(link.getAttribute('target')).toBe('_blank');
     expect(link.getAttribute('rel')).toBe('noopener noreferrer');

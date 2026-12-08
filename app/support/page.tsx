@@ -13,12 +13,13 @@ export default function SupportPage() {
         We&apos;re here to help. There are two ways to reach us.
       </p>
       <p className="text-gray-600 mb-12">
-        <a href="/docs/claude" className="font-medium text-[#3F51B5] underline">Claude can connect today</a>, and ChatGPT support is coming.
+        <a href="/docs/claude" className="font-medium text-[#3F51B5] underline">Claude can connect today</a>.
+        {' '}ChatGPT can’t connect to ai.market yet. <a href="#email-support" className="font-medium text-[#3F51B5] underline">Email support</a> to ask about availability.
       </p>
 
       <div className="space-y-10">
         {/* Email */}
-        <div className="rounded-xl border border-gray-200 p-6 sm:p-8">
+        <div id="email-support" className="scroll-mt-24 rounded-xl border border-gray-200 p-6 sm:p-8">
           <div className="flex items-start gap-4">
             <div className="rounded-lg bg-[#E8EAF6] p-3 shrink-0">
               <svg className="h-6 w-6 text-[#3F51B5]" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="1.8">

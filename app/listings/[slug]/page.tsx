@@ -3,7 +3,8 @@ import CurrentDisplayFreshness from '@/components/listings/CurrentDisplayFreshne
 import { formatMarketplaceCategoryName } from '@/lib/marketplaceCategories';
 import GeneratedSamplePage from './GeneratedSamplePage';
 import { generatedSampleState, samplePresentation } from '@/lib/generatedSample';
-import PublicSourceReferencePage, { isPublicSourceReference } from './PublicSourceReferencePage';
+import PublicSourceReferencePage from './PublicSourceReferencePage';
+import { getListingAvailability } from '@/lib/listingAvailability';
 import SchemaTable from '@/components/listings/SchemaTable';
 import PublisherCard from '@/components/listings/PublisherCard';
 import {verifyCurrentListing, readPublicLicenseDisplay, CORRECTION_NOTICE} from '@/lib/publicPresentation';
@@ -71,7 +72,7 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
   const title = sample?.title ?? listing.title;
   const description = sample ? sample.description
     : 'summary' in listing ? listing.summary ?? undefined
-    : isPublicSourceReference(listing) ? listing.description?.slice(0, 200) || ''
+    : getListingAvailability(listing).kind === 'public-source-reference' ? listing.description?.slice(0, 200) || ''
     : listing.short_description || listing.description?.slice(0, 200) || '';
   const descriptionMetadata = description === undefined ? {} : { description };
 
@@ -134,8 +135,9 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
 
   const documentsPromise = fetchPublicListingDocuments(listing.id);
 
-  if (isPublicSourceReference(listing)) {
-    return <PublicSourceReferencePage listing={listing} documents={await documentsPromise} emitJsonLd={DATASET_JSONLD_ENABLED} />;
+  const availability = getListingAvailability(listing);
+  if (availability.kind === 'public-source-reference') {
+    return <PublicSourceReferencePage listing={listing} reference={availability.reference} documents={await documentsPromise} emitJsonLd={DATASET_JSONLD_ENABLED} />;
   }
 
   const hasActiveScanFindings = listing.scan_findings?.publication_state === 'PUBLISHED';
@@ -151,11 +153,9 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
     listing.jsonld.license.startsWith('https://ai.market/licenses/')
     ? listing.jsonld.license : null;
   const legacyLicense = typeof listing.license === 'string' ? listing.license : null;
-  const pendingSellerTerms = listing.license_status === 'pending_seller_terms';
-  // This explicit hold applies only to new purchases, not existing orders or checkout recovery.
-  const purchaseDisabledReason = listing.purchase_hold_reason === 'listing_publication_unavailable'
-    ? 'This listing is currently unavailable for new purchases.'
-    : undefined;
+  const pendingSellerTerms = availability.kind === 'pending-seller-terms';
+  const hidePurchasePanel = availability.kind === 'unavailable' && availability.hidePurchasePanel;
+  const purchaseDisabledReason = availability.kind === 'unavailable' ? availability.disabledReason : undefined;
   const atAGlanceSummary = pendingSellerTerms && listing.at_a_glance
     ? {...listing.at_a_glance, sample_availability: undefined}
     : listing.at_a_glance;
@@ -170,7 +170,7 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
   const emptyNotice = technical || pdf || hasPublicSampleFiles ? undefined
     : 'Want to check field names or whether a data dictionary is included? Use Ask a Question before you buy.';
   const hasVersionRows = versions.length > 0;
-  const showVersionInventory = hasVersionRows && !pendingSellerTerms && !(approved && !listing.purchasable);
+  const showVersionInventory = hasVersionRows && !pendingSellerTerms && !hidePurchasePanel;
   // S1097: legacy listings omit the pre-purchase download-window line pending
   // Max's R5.1h-vs-parity adjudication.
   const accessWindowDays = hasVersionRows
@@ -198,7 +198,7 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
 
       <div className="group/listing grid grid-cols-1 lg:grid-cols-3 gap-8">
         {/* Main Content */}
-        <div className="lg:col-span-2 space-y-8">
+        <div className="min-w-0 lg:col-span-2 space-y-8">
           <div>
             {(!approved || approved.approved_display_html != null) && <h1 className="text-3xl font-bold text-gray-900 mb-2">{listing.title}</h1>}
             <div className="flex flex-wrap items-center gap-3 text-sm text-gray-500">
@@ -278,7 +278,7 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
             {licenseDetails?.code === 'standard' ? 'ai.market standard terms' : "Seller's own licence"}
           </Link>}
           {licenseDetails && !pendingSellerTerms && <PrePurchaseLicensor />}
-          {licenseDetails && (pendingSellerTerms || approved && !listing.purchasable) && <ListingLicenseDisclosure license={licenseDetails} />}
+          {licenseDetails && (pendingSellerTerms || hidePurchasePanel) && <ListingLicenseDisclosure license={licenseDetails} />}
           {pendingSellerTerms && <div role="status" className="rounded-lg border border-amber-200 bg-amber-50 p-4 text-sm text-amber-950">
             <p className="font-medium">Not yet available to buy. The seller needs to accept the current terms.</p>
           </div>}
@@ -305,7 +305,7 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
         </div>
 
         {/* Sidebar */}
-        <div className="space-y-6">
+        <div className="min-w-0 space-y-6">
           {/* Price card */}
           <div className="rounded-xl border border-gray-200 p-6">
             <p className="text-3xl font-bold text-gray-900 mb-1">{formatPrice(listing.pricing.price)}</p>
@@ -313,8 +313,8 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
               price={listing.pricing.price}
               scanFindings={listing.scan_findings ?? null}
             />
-            {/* Ownership replaces active purchase controls only; terms/hold states mount no BuyButton. */}
-            {pendingSellerTerms ? null : approved && !listing.purchasable ? <p role="status" className="rounded-lg bg-gray-50 p-4 text-sm text-gray-700">
+            {/* Retained purchase controls can show ownership and recover an accepted checkout. */}
+            {pendingSellerTerms ? null : hidePurchasePanel ? <p role="status" className="rounded-lg bg-gray-50 p-4 text-sm text-gray-700">
               {listing.purchase_hold_reason === 'workspace_sales_paused' ? 'The seller has paused new sales. Existing buyers can access their purchase from their orders.' : 'This listing is temporarily unavailable for new purchases. Please try again later.'}
             </p> : hasVersionRows ? (
               <ListingPurchasePanel
@@ -345,7 +345,7 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
                 disabledReason={purchaseDisabledReason}
               />
             )}
-            {!pendingSellerTerms && !(approved && !listing.purchasable) && !listing.purchase_hold_reason && (
+            {!pendingSellerTerms && !hidePurchasePanel && !listing.purchase_hold_reason && (
               <UsdcLargePurchaseRequest
                 listingId={listing.id}
                 slug={listing.slug}

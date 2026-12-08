@@ -92,7 +92,8 @@ export async function fetchPublicListings(params?: {
   per_page?: number;
   category?: string;
   sort?: string;
-}) {
+  signal?: AbortSignal;
+}): Promise<PaginatedListings | null> {
   const searchParams = new URLSearchParams();
   if (params?.page) searchParams.set('page', String(params.page));
   if (params?.per_page) searchParams.set('per_page', String(params.per_page));
@@ -101,8 +102,9 @@ export async function fetchPublicListings(params?: {
   for (const type of DATA_FULFILLMENT_TYPES) searchParams.append('fulfillment_type', type);
 
   const qs = searchParams.toString();
-  const res = await fetch(`${API_URL}/api/v1/public/listings${qs ? `?${qs}` : ''}`, {
+  const res = await fetch(`${API_URL || 'http://localhost:8000'}/api/v1/public/listings${qs ? `?${qs}` : ''}`, {
     cache: 'no-store',
+    ...(params?.signal && { signal: params.signal }),
   });
   if (!res.ok) return null;
   return res.json();

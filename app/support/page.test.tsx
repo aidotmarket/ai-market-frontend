@@ -14,10 +14,13 @@ it('offers a mailto link with a selectable, non-draggable support address', () =
   expect(email.getAttribute('draggable')).toBe('false');
 });
 
-it('links to the Claude guide and says ChatGPT support is coming', () => {
+it('links to the Claude guide and directs ChatGPT users to the support address', () => {
   render(<SupportPage />);
 
   const claude = screen.getByRole('link', { name: 'Claude can connect today' });
   expect(claude.getAttribute('href')).toBe('/docs/claude');
-  expect(claude.closest('p')?.textContent).toBe('Claude can connect today, and ChatGPT support is coming.');
+  expect(claude.closest('p')?.textContent).toContain('ChatGPT can’t connect to ai.market yet.');
+  const supportLink = screen.getByRole('link', { name: 'Email support' });
+  expect(supportLink.getAttribute('href')).toBe('#email-support');
+  expect(document.getElementById('email-support')?.contains(screen.getByRole('link', { name: 'support@ai.market' }))).toBe(true);
 });

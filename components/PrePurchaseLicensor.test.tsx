@@ -20,7 +20,7 @@ it('lets the licensor note wrap on narrow screens', () => {
   const { container } = render(<PrePurchaseLicensor />);
 
   expect(container.firstElementChild?.className.split(' ')).toEqual(
-    expect.arrayContaining(['min-w-0', 'whitespace-normal', 'wrap-break-word']),
+    expect.arrayContaining(['min-w-0', 'max-w-full', 'whitespace-normal', 'wrap-anywhere']),
   );
   expect(container.querySelector('.truncate, .whitespace-nowrap')).toBeNull();
 });

@@ -1228,6 +1228,14 @@ describe('USDC request placement on the public listing', () => {
     expect(usdcRequestProps).not.toHaveBeenCalled();
   });
 
+  it.each([false, true])('disables new purchases despite a stale purchasable flag with version panel=%s', async versioned => {
+    const listing = makeListing({ purchasable: true, purchase_hold_reason: 'listing_publication_unavailable' });
+    const versions: ListingVersion[] = versioned ? [{ version_id: 'v1', version_label: 'v1', published_at: '2026-06-01T00:00:00Z', object_count: 1, total_size_bytes: 100, status: 'active' }] : [];
+    await renderPage(listing, versions);
+    expect(buyButtonProps).toHaveBeenCalledOnce();
+    expect(buyButtonProps.mock.calls[0][0].disabledReason).toBe('This listing is currently unavailable for new purchases.');
+  });
+
   it('omits the request while seller terms are pending', async () => {
     await renderPage(makeListing({ license_status: 'pending_seller_terms', pricing: { price: 10000, pricing_type: 'one_time', subscription_price_monthly: null } }));
     expect(usdcRequestProps).not.toHaveBeenCalled();

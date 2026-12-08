@@ -74,7 +74,7 @@ describe('public request browsing', () => {
     expect(guidance.classList.contains('text-gray-600')).toBe(true);
     expect(emptyState.getByRole('link', { name: 'View all requests' }).getAttribute('href')).toBe('/requests');
     expect(screen.queryAllByRole('article')).toHaveLength(0);
-    expect(screen.queryByText('No data requests yet')).toBeNull();
+    expect(screen.queryByText('No open data requests right now')).toBeNull();
   });
 
   it.each(['retail', 'ReTaIl'])('shows four fulfilled examples for keyword %s when there are no open matches', async search => {
@@ -226,7 +226,7 @@ describe('public request browsing', () => {
     }
     expect(within(cards[1]).getByText('healthcare')).toBeTruthy();
     expect(screen.getByRole('link', { name: 'Post a Data Request', description: 'Free account needed' }).getAttribute('href')).toBe('/requests/new');
-    expect(screen.queryByText(/No data requests|Requests are unavailable/)).toBeNull();
+    expect(screen.queryByText(/No open data requests|Requests are unavailable/)).toBeNull();
   });
 
   it.each([undefined, 'finance'])('shows null failure separately from empty results (category=%s)', async category => {
@@ -234,17 +234,18 @@ describe('public request browsing', () => {
     await renderPage({ category });
     expect(screen.getByText('Requests are unavailable')).toBeTruthy();
     expect(screen.getByText('Please try again later.')).toBeTruthy();
-    expect(screen.queryByText(/No data requests|No requests match|Be the first/)).toBeNull();
+    expect(screen.queryByText(/No open data requests|No requests match/)).toBeNull();
     expect(screen.getAllByRole('link', { name: 'Post a Data Request' })).toHaveLength(1);
     expect((screen.getByRole('combobox', { name: 'Category' }) as HTMLSelectElement).disabled).toBe(false);
     expect((screen.getByRole('button', { name: 'Apply filter' }) as HTMLButtonElement).disabled).toBe(false);
   });
 
-  it.each([{ items: [], total: 0 }, { items: [] }, []])('keeps the unfiltered valid-empty invitation for %j', async payload => {
+  it.each([{ items: [], total: 0 }, { items: [] }, []])('labels the empty open board above fulfilled examples for %j', async payload => {
     fetchDataRequests.mockResolvedValue(payload);
     await renderPage();
-    expect(screen.getByText('No data requests yet')).toBeTruthy();
-    expect(screen.getByText('Be the first to tell the market what you need.')).toBeTruthy();
+    expect(screen.getByText('No open data requests right now')).toBeTruthy();
+    expect(screen.getByRole('region', { name: 'Fulfilled examples (not open)' })).toBeTruthy();
+    expect(screen.queryByText(/Be the first|No data requests yet/)).toBeNull();
     expect(screen.getAllByRole('link', { name: 'Post a Data Request', description: 'Free account needed' })).toHaveLength(2);
     expect(screen.queryByRole('link', { name: 'View all requests' })).toBeNull();
     expect(screen.queryByText('Requests are unavailable')).toBeNull();
@@ -347,7 +348,7 @@ describe('public request browsing', () => {
     fetchDataRequests.mockResolvedValue(payload);
     await renderPage({ page: '4', category });
     expect(screen.getByText('No requests on this page')).toBeTruthy();
-    expect(screen.queryByText(/No data requests yet|No requests match this category|Be the first/)).toBeNull();
+    expect(screen.queryByText(/No open data requests|No requests match this category/)).toBeNull();
     expect(screen.getAllByRole('link', { name: 'Post a Data Request' })).toHaveLength(1);
     const suffix = category ? '&category=finance' : '';
     expect(screen.getByRole('link', { name: 'First page' }).getAttribute('href')).toBe(`/requests?page=1${suffix}`);
