@@ -303,8 +303,14 @@ export function ObjectBrowser({ connection, initialSelection, onSaveSelection,so
       if(response?.status===404&&detail!=='Sample source not found'){
         setSampleError('Sample uploads are not enabled here yet. Your selected files are saved privately. Continue preparing your listing without a sample.');return;
       }
-      console.error('Sample upload failed', failure);
       const message=sampleUploadRefusal(detail);
+      const code = typeof detail === 'string' && ['FIRST_PARTY_SESSION_REQUIRED', 'BAD_ORIGIN', 'CSRF_REQUIRED'].includes(detail)
+        ? detail : message.code;
+      console.error('Sample upload failed', {
+        status: response?.status,
+        code,
+        route: '/seller-workspace/listing-source/{connection_id}/{source_version}/samples/{index}',
+      });
       setSampleRows(rows=>({...rows,[index]:{progress:0,uploaded:false,error:message.copy}}));
     } finally {
       uploads.current -= 1;
