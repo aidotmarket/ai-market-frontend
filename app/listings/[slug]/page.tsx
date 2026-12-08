@@ -104,6 +104,14 @@ function failClosed(error: unknown): never {
   throw error;
 }
 
+function listingsBreadcrumbHref(referrer: string | null): string {
+  const url = referrer ? URL.parse(referrer) : null;
+  if (url?.origin === 'https://ai.market' && ['/listings', '/search', '/find-data'].includes(url.pathname)) {
+    return `${url.pathname}${url.search}`;
+  }
+  return '/listings';
+}
+
 export default async function ListingDetailPage({ params, searchParams }: Props) {
   const { slug } = await params;
   const version = (await searchParams)?.version;
@@ -189,7 +197,7 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
       <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8 py-8">
       {/* Breadcrumb */}
       <nav className="text-sm text-gray-500 mb-6">
-        <Link href="/listings" className="hover:text-gray-700">
+        <Link href={listingsBreadcrumbHref(requestHeaders.get('referer'))} className="hover:text-gray-700">
           Listings
         </Link>
         <span className="mx-2">/</span>

@@ -80,6 +80,12 @@ describe('MarketplaceSearchExperience', () => {
       return render(<MarketplaceSearchExperience mode="search" />);
     }
 
+    it('shows marketplace price bounds in listing card currency format', () => {
+      renderSearch('weather', 'direct_matches', { facets: { price: { min: 0, max: 60000 } } });
+
+      expect(screen.getByText('Marketplace range: $0.00 to $60,000.00')).toBeTruthy();
+    });
+
     it('offers a correction and request links above other marketplace datasets while preserving active filters', () => {
       const filters = { category: 'science', min_price: '5', max_price: '30', data_type: 'csv', sort: 'price-asc' };
       mocks.searchParams = new URLSearchParams({ ...filters, page: '2', per_page: '12', offset: '12' });

@@ -299,6 +299,24 @@ async function renderPage(listing: ListingDetail | null, versions: ListingVersio
   return renderToStaticMarkup(element);
 }
 
+describe('Listings breadcrumb', () => {
+  it.each([
+    ['https://ai.market/listings?category=science&min_price=5&sort=price-asc', '/listings?category=science&min_price=5&sort=price-asc'],
+    ['https://ai.market/search?q=rain%20%26%20wind&data_type=csv', '/search?q=rain%20%26%20wind&data_type=csv'],
+    ['https://ai.market/find-data?category=science', '/find-data?category=science'],
+    ['https://ai.market.example/listings?category=science', '/listings'],
+    ['http://ai.market/search?q=rain', '/listings'],
+    ['https://ai.market/listings/other?category=science', '/listings'],
+    ['not a URL', '/listings'],
+    [null, '/listings'],
+  ])('links from referrer %s to %s', async (referrer, href) => {
+    vi.mocked(headers).mockResolvedValueOnce(new Headers(referrer ? { referer: referrer } : undefined));
+    document.body.innerHTML = await renderPage(makeListing());
+
+    expect(within(document.body).getByRole('link', { name: 'Listings' }).getAttribute('href')).toBe(href);
+  });
+});
+
 describe('listing UUID canonical redirect', () => {
   beforeEach(() => {
     permanentRedirect.mockClear();

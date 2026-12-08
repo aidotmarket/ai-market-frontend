@@ -20,7 +20,7 @@ export default function ClaudeDocsPage() {
           <p><strong>Does it cost anything?</strong> Connecting and searching are free. As a buyer, you pay only when you buy data.</p>
         </section>
         <section>
-          <p><strong>Connect.</strong> In Claude, open Connectors, find ai.market and choose Connect. On the ai.market approval page, choose Buyer to find data or Seller to manage listings. Buyer is selected by default. Review the permissions for your choice before you approve. If you sell for a company, choose the company account on that screen.</p>
+          <p><strong>Connect.</strong> You need an ai.market account. In Claude, open Connectors, find ai.market and choose Connect. If you aren&apos;t signed in, the ai.market approval page will ask you to sign in or create an account. On the approval page, choose Buyer to find data or Seller to manage listings. Buyer is selected by default. Review the permissions for your choice before you approve. If you sell for a company, choose the company account on that screen.</p>
           <p>If ai.market does not appear in Claude&apos;s Connectors list, <a href="/support">contact ai.market support</a>.</p>
           <p>If you already connected as Buyer and want to manage listings, disconnect and connect again, then choose Seller. A Buyer connection does not gain seller tools automatically. If Seller is not offered, <a href="/support">contact support</a>.</p>
         </section>
