@@ -74,7 +74,10 @@ export function MarketplaceListingCard({ listing }: { listing: CardListing }) {
           </span>
         )}
         {typeof views === 'number' && (
-          <span className="ml-auto text-gray-400">{views} views</span>
+          <>
+            <span className="text-gray-600">Listing ratings and sales counts aren&apos;t shown here.</span>
+            <span className="ml-auto text-gray-400">{views} views</span>
+          </>
         )}
       </div>
     </Link>

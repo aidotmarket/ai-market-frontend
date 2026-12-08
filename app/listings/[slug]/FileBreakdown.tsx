@@ -1,15 +1,12 @@
 import { formatBytes } from '@/lib/formatBytes';
 import type { FileBreakdownGroup } from '@/types';
 
-export default function FileBreakdown({ groups, totalFileCount, heading: Heading = 'h2', showUnavailable = false }: {
+export default function FileBreakdown({ groups, totalFileCount, heading: Heading = 'h2' }: {
   groups?: FileBreakdownGroup[] | null;
   totalFileCount?: number;
   heading?: 'h2' | 'h3';
-  showUnavailable?: boolean;
 }) {
-  if (!groups?.length) return showUnavailable
-    ? <p className="text-gray-600">A per-file list isn&apos;t available for this version.</p>
-    : null;
+  if (!groups?.length) return null;
   const listedCount = groups.reduce((total, group) => total + group.count, 0);
   return <section aria-label="File breakdown" className="text-sm text-gray-600">
     <Heading className="font-semibold">Files included</Heading>
