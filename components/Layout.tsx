@@ -104,7 +104,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
       <header className="border-b border-gray-200 bg-white sticky top-0 z-40">
         <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8">
           <div className="flex h-16 items-center justify-between">
-            <Link href="/">
+            <Link href="/" aria-label="ai.market home">
               <img src="/logo.svg" alt="ai.market" className="h-8" />
             </Link>
 
@@ -199,7 +199,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
       <footer className="bg-[#1b2332] text-[#c1c9d4]">
         <div className="mx-auto max-w-7xl px-6 lg:px-8 pt-12 pb-10">
           <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-6">
-            <Link href="/" className="shrink-0">
+            <Link href="/" aria-label="ai.market home" className="shrink-0">
               <img src="/logo.svg" alt="ai.market" className="h-7 brightness-0 invert" />
             </Link>
             <p className="text-sm text-[#96a0af] flex-1 sm:mx-8">

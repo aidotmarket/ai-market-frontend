@@ -179,15 +179,14 @@ export default async function BrowseRequestsPage({ searchParams }: Props) {
             {page > 1 || hasNext ? 'No requests on this page'
               : showFilterNotice ? 'No open requests match these filters'
               : search ? 'No requests match your filters'
-              : category ? 'No requests match this category' : 'No data requests yet'}
+              : category ? 'No requests match this category' : 'No open data requests right now'}
           </p>
-          {!showFilterNotice && (
+          {!showFilterNotice && (page > 1 || hasNext || hasFilters) && (
             <p className="text-gray-600 text-sm mb-6">
               {hasNext ? 'Try the next page.'
                 : page > 1 ? 'Return to the first page or try the previous page.'
                 : search ? 'Try a different keyword, clear your filters to browse all requests, or pick another category.'
-                : category ? 'Try another category, clear the filter to browse all requests, or search by keyword.'
-                : 'Be the first to tell the market what you need.'}
+                : 'Try another category, clear the filter to browse all requests, or search by keyword.'}
             </p>
           )}
           {hasFilters && (

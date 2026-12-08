@@ -35,6 +35,37 @@ describe('AllAIPanel accessibility and locale boundary', () => {
 
   afterEach(cleanup);
 
+  it('uses listing titles from chat results and labels URLs without a title', () => {
+    const listing = 'https://ai.market/listings/seller-8be0c6c7-fc0b-46aa-b643-297190e07dd9';
+    const untitled = 'https://ai.market/listings/other-listing';
+    const titledLink = 'https://ai.market/listings/listing-with-link-title';
+    const labelled = 'https://ai.market/listings/already-labelled';
+    const external = 'https://example.org/listings/retail';
+    mocks.context.messages = [{
+      id: 'listings', role: 'assistant', timestamp: 1,
+      content: [
+        'Seasonal retail sales', '1.234,50 EUR', `<${listing}>`,
+        `<${untitled}>`,
+        `[${titledLink}](${titledLink} "Consumer transactions")`,
+        `[Explore inventory](${labelled})`,
+        `<${external}>`,
+      ].join('\n\n'),
+    }] as never[];
+
+    render(<AllAIPanel />);
+
+    const history = within(screen.getByRole('log', { name: 'Conversation history' }));
+    for (const [name, href] of [
+      ['Seasonal retail sales', listing],
+      ['View listing', untitled],
+      ['Consumer transactions', titledLink],
+      ['Explore inventory', labelled],
+      [external, external],
+    ]) {
+      expect(history.getByRole('link', { name }).getAttribute('href')).toBe(href);
+    }
+  });
+
   it('names allAI in the seller workspace introduction', () => {
     mocks.context.anonymousSurfaceActive = false;
     mocks.context.page = '/dashboard/seller-workspace';

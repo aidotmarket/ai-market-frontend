@@ -38,7 +38,7 @@ const listings = [
 function fixtureResponse(path: string, options?: {params?: {listing_language?: string}}) {
   const language = options?.params?.listing_language;
   const items = listings.filter(item => !language || item.listing_language === language);
-  const facets = { categories: { finance: items.length }, price: { min: items[0].price, max: items[0].price } };
+  const facets = { categories: { finance: items.length }, price: { min: items[0]?.price ?? 0, max: items[0]?.price ?? 0 } };
   if (path === '/search/facets') return { data: facets };
   if (path === '/listings/') return { data: items };
   return { data: { results: items, total: items.length, has_more: false, facets: { categories: {}, price: { min: 0, max: 0 } } } };
@@ -58,7 +58,47 @@ beforeEach(() => {
   mock.locale = 'en';
   mock.get.mockReset().mockImplementation(fixtureResponse);
 });
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
+
+it('hides the price range when the language filter returns zero listings', async () => {
+  await setup('/listings?listing_language=zh-Hans');
+
+  expect(await screen.findByText('0 results')).toBeTruthy();
+  await waitFor(() => expect(mock.get).toHaveBeenCalledWith('/search/facets', { params: { listing_language: 'zh-Hans' } }));
+  expect(screen.queryByText(/Marketplace range/)).toBeNull();
+  expect(screen.getByRole('group', { name: 'Price range' })).toBeTruthy();
+});
+
+it('shares public catalogue pages and distinguishes free from unavailable on legacy zero-price cards', async () => {
+  const rows = [
+    { id: 'held', slug: 'held', title: 'Held retail dataset', category: 'consumer-retail', price: 0 },
+    { id: 'free', slug: 'free', title: 'Free retail dataset', category: 'consumer-retail', price: 0 },
+  ];
+  mock.get.mockImplementation((url, options) => url === '/listings/' ? { data: rows } : fixtureResponse(url, options));
+  const fetchCatalogue = vi.fn(async (url: string) => {
+    const secondPage = new URL(url, 'http://localhost').searchParams.get('page') === '2';
+    const item = secondPage ? { ...rows[1], purchasable: true } : { ...rows[0], purchasable: false };
+    return Response.json({ items: [item], pagination: { has_next: !secondPage } });
+  });
+  vi.stubGlobal('fetch', fetchCatalogue);
+
+  await setup('/listings?category=consumer-retail');
+
+  const held = await screen.findByRole('link', { name: /Held retail dataset Unavailable for purchase/ });
+  expect(held.textContent).not.toContain('$0.00');
+  const free = await screen.findByRole('link', { name: /Free retail dataset \$0\.00/ });
+  expect(free.getAttribute('href')).toBe('/listings/free');
+  expect(fetchCatalogue).toHaveBeenCalledTimes(2);
+  for (const page of [1, 2]) {
+    expect(fetchCatalogue).toHaveBeenNthCalledWith(page,
+      expect.stringContaining(`/api/v1/public/listings?page=${page}&per_page=50&category=consumer-retail`),
+      expect.objectContaining({ cache: 'no-store' }),
+    );
+  }
+});
 
 it('restores listing-language URLs, translates the label, and keeps copy and dataset language separate', async () => {
   const view = await setup('/listings');

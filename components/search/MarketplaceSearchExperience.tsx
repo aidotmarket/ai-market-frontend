@@ -369,7 +369,7 @@ export function MarketplaceSearchExperience({
                   />
                 </div>
               </div>
-              {priceStats && (
+              {priceStats && items.length > 0 && (
                 <p className="text-xs text-slate-500">
                   Marketplace range: ${priceStats.min.toLocaleString()} to ${priceStats.max.toLocaleString()}
                 </p>
@@ -381,18 +381,20 @@ export function MarketplaceSearchExperience({
             <div className="flex flex-col gap-4 rounded-3xl border border-slate-200 bg-white p-5 shadow-sm sm:flex-row sm:items-center sm:justify-between">
               <div>
                 <p className="text-sm font-semibold text-slate-900">
-                  {hasLegacySuggestions
-                    ? `Marketplace suggestions for "${q}"`
-                    : semanticMode && q
-                      ? `Data results for "${q}"`
-                      : 'Data results'}
+                  {suggestionsOnly
+                    ? `No exact matches for "${q}"`
+                    : hasLegacySuggestions
+                      ? `Marketplace suggestions for "${q}"`
+                      : semanticMode && q
+                        ? `Data results for "${q}"`
+                        : 'Data results'}
                 </p>
-                {(isLoading || resultsReady) && (
+                {(isLoading || (resultsReady && !suggestionsOnly)) && (
                   <p className="mt-1 text-sm text-slate-500">
                     {isLoading ? 'Loading results...' : (
                       <>
                         {!usesSemanticTotal && hasNextPage ? 'Showing ' : ''}
-                        {resultCount} {suggestionsOnly || hasLegacySuggestions ? 'suggestion' : 'result'}{resultCount === 1 ? '' : 's'}
+                        {resultCount} {hasLegacySuggestions ? 'suggestion' : 'result'}{resultCount === 1 ? '' : 's'}
                         {dataType ? ` filtered to ${dataType.toUpperCase()}` : ''}
                       </>
                     )}
@@ -492,13 +494,15 @@ export function MarketplaceSearchExperience({
 
             {(suggestionsOnly || noMatches) && (
               <div className="mt-6 rounded-3xl border border-slate-200 bg-slate-50 p-6">
-                <p className="text-lg font-semibold text-slate-900">
-                  {q ? `No datasets matched "${q}"` : 'No data found'}
-                </p>
                 {noMatches && (
-                  <p className="mt-2 text-sm text-slate-600">Try adjusting the search text or filters.</p>
+                  <>
+                    <p className="text-lg font-semibold text-slate-900">
+                      {q ? `No exact matches for "${q}"` : 'No data found'}
+                    </p>
+                    <p className="mt-2 text-sm text-slate-600">Try adjusting the search text or filters.</p>
+                  </>
                 )}
-                <div className="mt-4 flex flex-wrap gap-3">
+                <div className={`flex flex-wrap gap-3${noMatches ? ' mt-4' : ''}`}>
                   <Link
                     href="/requests/new"
                     className="rounded-full bg-[#3F51B5] px-5 py-2.5 text-sm font-medium text-white hover:bg-[#3545a0]"
@@ -526,7 +530,7 @@ export function MarketplaceSearchExperience({
             {items.length > 0 && (
               <div className="mt-6">
                 {suggestionsOnly && (
-                  <h2 className="mb-4 text-lg font-semibold text-slate-900">Related datasets you might consider</h2>
+                  <h2 className="mb-4 text-lg font-semibold text-slate-900">Other datasets in the marketplace</h2>
                 )}
                 <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
                   {items.map((item) => (

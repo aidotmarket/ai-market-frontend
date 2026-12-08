@@ -1,12 +1,37 @@
 import {readPublicLicenseDisplay, CORRECTION_NOTICE_BUYER} from '@/lib/publicPresentation';
+import { useQuery } from '@tanstack/react-query';
 import { formatMarketplaceCategoryName } from '@/lib/marketplaceCategories';
 import GeneratedSampleCard from '@/components/listings/GeneratedSampleCard';
 import { generatedSampleState } from '@/lib/generatedSample';
 import Link from 'next/link';
+import { fetchPublicListings } from '@/lib/api';
 import { formatPrice, privacyScoreColor } from '@/lib/format';
 import type { ListingListItem, SearchResultItem } from '@/types';
 
 type CardListing = ListingListItem | SearchResultItem;
+
+function purchaseLabel(listing: Pick<CardListing, 'purchasable' | 'purchase_hold_reason'>) {
+  if (listing.purchase_hold_reason === 'public_source_reference') return 'Free';
+  return listing.purchasable === false ? 'Unavailable for purchase' : null;
+}
+
+function LegacyZeroPrice({ listing, page = 1 }: { listing: CardListing; page?: number }) {
+  // The legacy discovery feeds can omit purchasable. The public catalogue
+  // includes it and can be shared across cards without recording detail views.
+  const { data } = useQuery({
+    queryKey: ['marketplace-purchase-availability', listing.category, page],
+    queryFn: ({ signal }) => fetchPublicListings({ category: listing.category, page, per_page: 50, signal }),
+  });
+  const publicListing = data?.items.find(({ id }) => id === listing.id);
+  const label = publicListing && purchaseLabel(publicListing);
+
+  if (label) return <span className="text-right text-xs font-medium text-gray-600">{label}</span>;
+  if (publicListing?.purchasable === true) {
+    return <span className="whitespace-nowrap text-lg font-bold text-gray-900">{formatPrice(listing.price)}</span>;
+  }
+  if (!publicListing && data?.pagination?.has_next) return <LegacyZeroPrice listing={listing} page={page + 1} />;
+  return <span className="text-right text-xs font-medium text-gray-600">See listing for availability</span>;
+}
 
 export function MarketplaceListingCard({ listing }: { listing: CardListing }) {
   if (generatedSampleState(listing) !== 'ordinary') return <GeneratedSampleCard listing={listing} />;
@@ -22,6 +47,7 @@ export function MarketplaceListingCard({ listing }: { listing: CardListing }) {
   const description = 'summary' in listing
     ? listing.summary ?? ''
     : listing.short_description || ('description' in listing ? listing.description : null);
+  const availability = purchaseLabel(listing);
   return (
     <Link
       href={`/listings/${listing.slug}`}
@@ -32,9 +58,9 @@ export function MarketplaceListingCard({ listing }: { listing: CardListing }) {
         <h3 className="line-clamp-2 flex-1 text-base font-semibold text-gray-900">
           {listing.title || 'Untitled dataset'}
         </h3>
-        <span className="whitespace-nowrap text-lg font-bold text-gray-900">
-          {formatPrice(listing.price)}
-        </span>
+        {availability ? <span className="text-right text-xs font-medium text-gray-600">{availability}</span>
+          : listing.price === 0 && listing.purchasable !== true ? <LegacyZeroPrice listing={listing} />
+          : <span className="whitespace-nowrap text-lg font-bold text-gray-900">{formatPrice(listing.price)}</span>}
       </div>
 
       {description && (
