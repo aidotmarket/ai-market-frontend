@@ -8,9 +8,9 @@ import DataRequestDetailClient from './DataRequestDetailClient';
 import { useAuthStore } from '@/store/auth';
 import { advanceAuthSessionOwner } from '@/lib/auth-session-owner';
 import type { DataRequestDetail, User } from '@/types';
-const mocks = vi.hoisted(() => ({ get: vi.fn(), responses: vi.fn(), selector: vi.fn(), history: vi.fn(), send: vi.fn(), quote: vi.fn(), suppressOwnerNotification: false }));
+const mocks = vi.hoisted(() => ({ get: vi.fn(), responses: vi.fn(), selector: vi.fn(), history: vi.fn(), send: vi.fn(), quote: vi.fn(), renew: vi.fn(), suppressOwnerNotification: false }));
 vi.mock('@/api/data-requests', async () => ({
-  ...await vi.importActual<typeof import('@/api/data-requests')>('@/api/data-requests'), getDataRequest: mocks.get, getDataRequestResponses: mocks.responses, getRequestThreadSelector: mocks.selector, getRequestThreadMessages: mocks.history, sendRequestThreadMessage: mocks.send, reconcileRequestThreadMessage: vi.fn(), submitDataRequestResponse: mocks.quote, updateDataRequest: vi.fn(), publishDataRequest: vi.fn(), deleteDataRequest: vi.fn(), confirmDataRequestPublication: vi.fn(), withdrawDataRequestPublication: vi.fn() }));
+  ...await vi.importActual<typeof import('@/api/data-requests')>('@/api/data-requests'), getDataRequest: mocks.get, getDataRequestResponses: mocks.responses, getRequestThreadSelector: mocks.selector, getRequestThreadMessages: mocks.history, sendRequestThreadMessage: mocks.send, reconcileRequestThreadMessage: vi.fn(), submitDataRequestResponse: mocks.quote, renewDataRequest: mocks.renew, updateDataRequest: vi.fn(), publishDataRequest: vi.fn(), deleteDataRequest: vi.fn(), confirmDataRequestPublication: vi.fn(), withdrawDataRequestPublication: vi.fn() }));
 vi.mock('@/lib/auth-session-owner', async original => {
   const actual = await original<typeof import('@/lib/auth-session-owner')>();
   return { ...actual, subscribeAuthSessionOwner: (listener: () => void) => actual.subscribeAuthSessionOwner(() => { if (!mocks.suppressOwnerNotification) listener(); }) };
@@ -38,6 +38,49 @@ beforeEach(() => {
   mocks.history.mockResolvedValue(history); mocks.send.mockImplementation((_r, c) => Promise.resolve({ contract: 'request-thread-v1', request_id: 'request', response_id: c.response_id, client_message_nonce: c.client_message_nonce, command_digest: 'a'.repeat(64), event_id: 'event', state: 'sent', message: { request_id: 'request', response_id: c.response_id, id: 'safe', role: 'seller', content: 'Approved private message' } }));
 });
 afterEach(cleanup);
+
+it('renews an expired request and reloads the permissions for its existing conversation', async () => {
+  const expired = { ...request, status: 'expired' } satisfies DataRequestDetail;
+  mocks.get.mockResolvedValue(expired);
+  const selector = { contract: 'request-thread-v1', request_id: 'request', side: 'buyer', availability: 'enabled' };
+  mocks.selector.mockResolvedValueOnce({ ...selector, threads: [{ response_id: 'response', can_send: false }] });
+  mocks.history.mockResolvedValueOnce({ ...history, can_send: false });
+  window.history.replaceState({}, '', '/requests/example?response_id=response');
+  let resolveRenewal!: (value: DataRequestDetail) => void;
+  mocks.renew.mockReturnValueOnce(new Promise<DataRequestDetail>(resolve => { resolveRenewal = resolve; }));
+
+  render(<DataRequestDetailClient slug="example" initialRequest={expired} />);
+  await screen.findByText(/This request is expired\. New messages cannot be sent/);
+  await screen.findByText('No messages in this conversation.');
+  expect(screen.getByRole('button', { name: 'Send private message' })).toHaveProperty('disabled', true);
+  const renew = screen.getByRole('button', { name: 'Renew request' });
+  fireEvent.click(renew);
+  expect(renew).toHaveProperty('disabled', true);
+  fireEvent.click(renew);
+  expect(mocks.renew).toHaveBeenCalledExactlyOnceWith('request');
+  await act(async () => { resolveRenewal({ ...request, status: 'responses_received' }); });
+
+  fireEvent.change(await screen.findByLabelText('Private message for selected response'), { target: { value: 'New message' } });
+  await waitFor(() => expect(screen.getByRole('button', { name: 'Send private message' })).toHaveProperty('disabled', false));
+  expect(mocks.selector).toHaveBeenCalledTimes(2);
+  expect(screen.queryByRole('button', { name: 'Renew request' })).toBeNull();
+  expect(screen.getByText(response.proposal)).toBeTruthy();
+});
+
+it.each([
+  ['closed', 'buyer', true],
+  ['fulfilled', 'buyer', false],
+  ['expired', 'seller', false],
+] as const)('shows only the available next step for a %s request viewed by the %s', async (status, viewer, canPostNew) => {
+  const ended = { ...request, status };
+  mocks.get.mockResolvedValue(ended);
+  useAuthStore.setState({ user: { id: viewer, role: viewer } as User });
+  await act(async () => { render(<DataRequestDetailClient slug="example" initialRequest={ended} />); });
+  expect(screen.queryByRole('button', { name: 'Renew request' })).toBeNull();
+  const link = screen.queryByRole('link', { name: 'Post a new request' });
+  expect(link?.getAttribute('href') ?? null).toBe(canPostNew ? '/requests/new' : null);
+});
+
 it('makes the bilateral conversation reachable from the real page while preserving the buyer quote list', async () => {
   render(<DataRequestDetailClient slug="example" initialRequest={request} />);
   expect(await screen.findByText(response.proposal)).not.toBeNull();
