@@ -9,6 +9,7 @@ import {
   getDataRequest,
   updateDataRequest,
   publishDataRequest,
+  renewDataRequest,
   deleteDataRequest,
   submitDataRequestResponse,
   getDataRequestResponses,
@@ -187,6 +188,7 @@ export default function DataRequestDetailClient({
   const [readError, setReadError] = useState<'unavailable' | 'gone' | null>(null);
   const retryPending = useRef(false);
   const [publishing, setPublishing] = useState(false);
+  const [renewing, setRenewing] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [updatingPublication, setUpdatingPublication] = useState(false);
   const [previewInvalidated, setPreviewInvalidated] = useState(false);
@@ -230,6 +232,7 @@ export default function DataRequestDetailClient({
     setReadError(null);
     retryPending.current = false;
     setPublishing(false);
+    setRenewing(false);
     setDeleting(false);
     setUpdatingPublication(false);
     setPreviewInvalidated(false);
@@ -298,7 +301,7 @@ export default function DataRequestDetailClient({
 
   async function handleSaveEdit(e: React.FormEvent) {
     e.preventDefault();
-    if (!isOwner || !request || !['draft', 'open'].includes(request.status) || !editing || savingEdit || publishing || deleting || updatingPublication) return;
+    if (!isOwner || !request || !['draft', 'open'].includes(request.status) || !editing || mutationPending.current || savingEdit || publishing || deleting || updatingPublication) return;
     const splitList = (value: string) => value.split(',').map((item) => item.trim()).filter(Boolean);
     setSavingEdit(true);
     setEditError('');
@@ -450,7 +453,7 @@ export default function DataRequestDetailClient({
   }
 
   async function handleDelete() {
-    if (!request || editing || savingEdit || publishing || deleting || updatingPublication) return;
+    if (!request || mutationPending.current || editing || savingEdit || publishing || deleting || updatingPublication) return;
     const epoch = beginMutation();
     setDeleting(true);
     try {
@@ -471,6 +474,26 @@ export default function DataRequestDetailClient({
       if (isCurrentMutation(epoch)) {
         mutationPending.current = false;
         setDeleting(false);
+      }
+    }
+  }
+
+  async function handleRenew() {
+    if (!isOwner || !request || request.status !== 'expired' || mutationPending.current || retryPending.current || !isAuthSessionOwner(owner)) return;
+    const epoch = beginMutation();
+    setRenewing(true);
+    try {
+      const renewed = await renewDataRequest(request.id);
+      if (!isCurrentMutation(epoch)) return;
+      setRequest(renewed);
+      setQuoteRevision(revision => revision + 1);
+      toast('Request renewed.', 'success');
+    } catch {
+      if (isCurrentMutation(epoch)) toast('Could not confirm renewal. Reload this page to check the request status.', 'error');
+    } finally {
+      if (isCurrentMutation(epoch)) {
+        mutationPending.current = false;
+        setRenewing(false);
       }
     }
   }
@@ -525,7 +548,7 @@ export default function DataRequestDetailClient({
   }
 
   async function handleWithdrawPublication() {
-    if (!request || editing || savingEdit || publishing || deleting || updatingPublication) return;
+    if (!request || mutationPending.current || editing || savingEdit || publishing || deleting || updatingPublication) return;
     const epoch = beginMutation();
     setUpdatingPublication(true);
     try {
@@ -554,7 +577,7 @@ export default function DataRequestDetailClient({
 
   async function handleSubmitResponse(e: React.FormEvent) {
     e.preventDefault();
-    if (!request || responseRefusal || !proposal.trim() || responsePending.current || ownResponses.length > 0) return;
+    if (!request || responseRefusal || !proposal.trim() || mutationPending.current || responsePending.current || ownResponses.length > 0) return;
 
     const epoch = beginMutation();
     responsePending.current = true;
@@ -710,7 +733,7 @@ export default function DataRequestDetailClient({
             </button>
           )}
           {privatePublication ? (
-            <button type="button" onClick={retryRead} disabled={publishing || updatingPublication || savingEdit || editing || deleting}
+            <button type="button" onClick={retryRead} disabled={publishing || updatingPublication || savingEdit || editing || deleting || renewing}
               className="rounded-lg border border-gray-300 px-4 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50">
               Refresh
             </button>
@@ -722,7 +745,7 @@ export default function DataRequestDetailClient({
           {!editing && (
             <button
               onClick={handleDelete}
-              disabled={deleting || publishing || updatingPublication}
+              disabled={deleting || publishing || updatingPublication || renewing}
               className="rounded-lg border border-red-300 px-4 py-2 text-sm font-medium text-red-700 hover:bg-red-50 disabled:opacity-50"
             >
               {deleting ? 'Deleting...' : 'Delete'}
@@ -830,9 +853,11 @@ export default function DataRequestDetailClient({
               <h2 id="publication-status-heading" className="font-semibold text-gray-900">
                 Public visibility: {request.publication_decision === 'eligible' ? 'Public' : 'Private'}
               </h2>
-              <p className="mt-1 text-sm text-gray-700">
-                {!privatePublication && (request.publication_next_action || 'No public action is available.')}
-              </p>
+              {!privatePublication && request.status !== 'closed' && (
+                <p className="mt-1 text-sm text-gray-700">
+                  {request.publication_next_action || 'No public action is available.'}
+                </p>
+              )}
               {!privatePublication && request.publication_reason && request.publication_reason !== 'eligible' && (
                 <p className="mt-1 text-xs text-gray-500">
                   Reason: {request.publication_reason.replaceAll('_', ' ')}
@@ -881,7 +906,7 @@ export default function DataRequestDetailClient({
               <button
                 type="button"
                 onClick={handleWithdrawPublication}
-                disabled={updatingPublication}
+                disabled={updatingPublication || publishing || savingEdit || deleting || renewing}
                 className="rounded-lg border border-gray-300 bg-white px-4 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-50"
               >
                 {updatingPublication ? 'Updating...' : 'Make this request private'}
@@ -931,6 +956,17 @@ export default function DataRequestDetailClient({
         )}
       </div>
 
+      {isOwner && request.status === 'expired' && (
+        <button type="button" onClick={handleRenew} disabled={renewing || deleting || updatingPublication}
+          className="mb-4 rounded-lg bg-[#3F51B5] px-4 py-2 text-sm font-medium text-white hover:bg-[#3545a0] disabled:opacity-50">
+          {renewing ? 'Renewing…' : 'Renew request'}
+        </button>
+      )}
+      {isOwner && request.status === 'closed' && (
+        <p className="mb-4 text-sm text-gray-700">
+          Still need data? <Link href="/requests/new" className="text-[#3F51B5] underline">Post a new request</Link>.
+        </p>
+      )}
       <RequestConversation requestId={request.id} requestStatus={request.status} quoteRevision={quoteRevision} navigationRevision={conversationNavigation} onSelectionSettled={onConversationSelectionSettled} />
 
       {/* Owner: Responses list */}
