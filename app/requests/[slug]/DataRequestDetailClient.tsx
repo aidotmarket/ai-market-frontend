@@ -301,7 +301,7 @@ export default function DataRequestDetailClient({
 
   async function handleSaveEdit(e: React.FormEvent) {
     e.preventDefault();
-    if (!isOwner || !request || !['draft', 'open'].includes(request.status) || !editing || savingEdit || publishing || deleting || updatingPublication) return;
+    if (!isOwner || !request || !['draft', 'open'].includes(request.status) || !editing || mutationPending.current || savingEdit || publishing || deleting || updatingPublication) return;
     const splitList = (value: string) => value.split(',').map((item) => item.trim()).filter(Boolean);
     setSavingEdit(true);
     setEditError('');
@@ -548,7 +548,7 @@ export default function DataRequestDetailClient({
   }
 
   async function handleWithdrawPublication() {
-    if (!request || editing || savingEdit || publishing || deleting || updatingPublication) return;
+    if (!request || mutationPending.current || editing || savingEdit || publishing || deleting || updatingPublication) return;
     const epoch = beginMutation();
     setUpdatingPublication(true);
     try {
@@ -577,7 +577,7 @@ export default function DataRequestDetailClient({
 
   async function handleSubmitResponse(e: React.FormEvent) {
     e.preventDefault();
-    if (!request || responseRefusal || !proposal.trim() || responsePending.current || ownResponses.length > 0) return;
+    if (!request || responseRefusal || !proposal.trim() || mutationPending.current || responsePending.current || ownResponses.length > 0) return;
 
     const epoch = beginMutation();
     responsePending.current = true;
@@ -853,9 +853,11 @@ export default function DataRequestDetailClient({
               <h2 id="publication-status-heading" className="font-semibold text-gray-900">
                 Public visibility: {request.publication_decision === 'eligible' ? 'Public' : 'Private'}
               </h2>
-              <p className="mt-1 text-sm text-gray-700">
-                {!privatePublication && (request.publication_next_action || 'No public action is available.')}
-              </p>
+              {!privatePublication && request.status !== 'closed' && (
+                <p className="mt-1 text-sm text-gray-700">
+                  {request.publication_next_action || 'No public action is available.'}
+                </p>
+              )}
               {!privatePublication && request.publication_reason && request.publication_reason !== 'eligible' && (
                 <p className="mt-1 text-xs text-gray-500">
                   Reason: {request.publication_reason.replaceAll('_', ' ')}
@@ -904,7 +906,7 @@ export default function DataRequestDetailClient({
               <button
                 type="button"
                 onClick={handleWithdrawPublication}
-                disabled={updatingPublication}
+                disabled={updatingPublication || publishing || savingEdit || deleting || renewing}
                 className="rounded-lg border border-gray-300 bg-white px-4 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-50"
               >
                 {updatingPublication ? 'Updating...' : 'Make this request private'}

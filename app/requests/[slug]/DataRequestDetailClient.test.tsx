@@ -24,6 +24,7 @@ const mocks = vi.hoisted(() => ({
   updateDataRequest: vi.fn(),
   publishDataRequest: vi.fn(),
   deleteDataRequest: vi.fn(),
+  renewDataRequest: vi.fn(),
   submitDataRequestResponse: vi.fn(),
   getDataRequestResponses: vi.fn(),
   confirmDataRequestPublication: vi.fn(),
@@ -66,6 +67,7 @@ vi.mock('@/api/data-requests', async () => ({
   updateDataRequest: mocks.updateDataRequest,
   publishDataRequest: mocks.publishDataRequest,
   deleteDataRequest: mocks.deleteDataRequest,
+  renewDataRequest: mocks.renewDataRequest,
   submitDataRequestResponse: mocks.submitDataRequestResponse,
   getDataRequestResponses: mocks.getDataRequestResponses,
   confirmDataRequestPublication: mocks.confirmDataRequestPublication,
@@ -1161,10 +1163,10 @@ describe('DataRequestDetailClient authenticated fallback loading', () => {
     }
   }
 
-  for (const action of ['Open request', 'Make this request public', 'Make this request private', 'Delete'] as const) {
+  for (const action of ['Open request', 'Make this request public', 'Make this request private', 'Delete', 'Renew request'] as const) {
     it(`ignores an old ${action} completion after navigating to another request`, async () => {
       const old = makeOwnerRequest({
-        status: action === 'Open request' ? 'draft' : 'open',
+        status: action === 'Open request' ? 'draft' : action === 'Renew request' ? 'expired' : 'open',
         public_consent_status: action === 'Make this request private' ? 'consented' : 'required',
         publication_decision: action === 'Make this request private' ? 'eligible' : 'action_required',
       });
@@ -1176,6 +1178,7 @@ describe('DataRequestDetailClient authenticated fallback loading', () => {
       if (action === 'Make this request public') mocks.confirmDataRequestPublication.mockReturnValue(mutation.promise);
       if (action === 'Make this request private') mocks.withdrawDataRequestPublication.mockReturnValue(mutation.promise);
       if (action === 'Delete') mocks.deleteDataRequest.mockReturnValue(mutation.promise);
+      if (action === 'Renew request') mocks.renewDataRequest.mockReturnValue(mutation.promise);
       const view = render(<DataRequestDetailClient slug={old.slug} initialRequest={old} />);
       fireEvent.click(screen.getByRole('button', { name: action }));
       view.rerender(<DataRequestDetailClient slug={next.slug} initialRequest={next} />);
@@ -1503,6 +1506,65 @@ describe('DataRequestDetailClient authenticated fallback loading', () => {
     });
     expect(await screen.findByText('Automatic check pending')).not.toBeNull();
     expect(screen.queryByText('Public visibility: Public')).toBeNull();
+  });
+
+  it('offers the owner a new request link instead of renewal guidance on a closed request', async () => {
+    const nextAction = 'Open or renew the request when allowed.';
+    const request = makeOwnerRequest({
+      status: 'closed',
+      publication_decision: 'ineligible',
+      publication_reason: 'request_not_open',
+      publication_next_action: nextAction,
+    });
+    mocks.getDataRequest.mockResolvedValue(request);
+    render(<DataRequestDetailClient slug={request.slug} initialRequest={request} />);
+
+    expect(await screen.findByText('Reason: request not open')).not.toBeNull();
+    expect(screen.queryByText(nextAction)).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Renew request' })).toBeNull();
+    expect(screen.getByRole('link', { name: 'Post a new request' }).getAttribute('href')).toBe('/requests/new');
+  });
+
+  it('blocks publication withdrawal until a pending renewal finishes', async () => {
+    const request = makeOwnerRequest({
+      status: 'expired',
+      public_consent_status: 'consented',
+      publication_decision: 'ineligible',
+      publication_reason: 'request_not_open',
+      publication_next_action: 'Open or renew the request when allowed.',
+    });
+    const renewed = makeOwnerRequest({
+      public_consent_status: 'consented',
+      publication_decision: 'eligible',
+      publication_reason: 'eligible',
+    });
+    const renewal = deferred<DataRequestDetail>();
+    mocks.getDataRequest.mockResolvedValue(request);
+    mocks.renewDataRequest.mockReturnValue(renewal.promise);
+    mocks.withdrawDataRequestPublication.mockResolvedValue({
+      ...renewed,
+      public_consent_status: 'withdrawn',
+      publication_decision: 'ineligible',
+      publication_reason: 'consent_withdrawn',
+    });
+    render(<DataRequestDetailClient slug={request.slug} initialRequest={request} />);
+
+    expect(await screen.findByText('Open or renew the request when allowed.')).not.toBeNull();
+    const withdraw = screen.getByRole('button', { name: 'Make this request private' });
+    act(() => {
+      fireEvent.click(screen.getByRole('button', { name: 'Renew request' }));
+      expect(withdraw).toHaveProperty('disabled', false);
+      fireEvent.click(withdraw);
+    });
+    expect(mocks.renewDataRequest).toHaveBeenCalledExactlyOnceWith(request.id);
+    expect(withdraw).toHaveProperty('disabled', true);
+    expect(mocks.withdrawDataRequestPublication).not.toHaveBeenCalled();
+
+    await act(async () => { renewal.resolve(renewed); });
+    expect(withdraw).toHaveProperty('disabled', false);
+    fireEvent.click(withdraw);
+    expect(await screen.findByText('Reason: consent withdrawn')).not.toBeNull();
+    expect(mocks.withdrawDataRequestPublication).toHaveBeenCalledExactlyOnceWith(request.id);
   });
 
   it('withdraws public consent without deleting the request', async () => {
