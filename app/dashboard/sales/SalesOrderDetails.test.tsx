@@ -108,10 +108,10 @@ describe('Sales order details', () => {
     expect(expanded.queryByText('Confirmed')).toBeNull();
   });
 
-  it('explains automatic confirmation when delivery has no scheduled date', async () => {
+  it('reports that no automatic confirmation date is scheduled for a delivered order', async () => {
     client.get.mockResolvedValue({ data: { id: order.id, status: 'delivered', auto_confirm_at: null } });
     const expanded = renderAndExpand();
-    await expanded.findByText('Automatic confirmation runs after the confirmation window closes if any required delivery receipts are recorded and there’s no unresolved dispute.');
+    await expanded.findByText('No automatic confirmation date is scheduled for this order');
     expect(expanded.queryByRole('time')).toBeNull();
   });
 

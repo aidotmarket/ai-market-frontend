@@ -26,7 +26,7 @@ export default function PublisherCard({ publisher }: { publisher?: PublisherPubl
           <span tabIndex={0} title={VERIFIED_DOMAIN_EXPLANATION} aria-label={verifiedDomainAriaLabel()}
             className="inline-flex rounded-full bg-gray-100 px-2.5 py-1 text-xs font-medium text-gray-700">{VERIFIED_DOMAIN_CHIP}</span>
         </div> : stripeChip}
-        {stripeChip && <p className="text-xs text-gray-600">This badge only indicates a connected Stripe payout account.</p>}
+        {stripeChip && <p className="text-xs text-gray-600">Stripe connected means the seller has connected a Stripe payout account.</p>}
         {seller.completed_order_count != null && <div>
           <p className="text-sm text-gray-600">
             {seller.completed_order_count > 0

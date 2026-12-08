@@ -73,7 +73,7 @@ function ConfirmationDate({ orderId }: { orderId: string }) {
   const { status, auto_confirm_at, confirmed_at } = result.detail;
   const date = confirmed_at || (status === 'delivered' ? auto_confirm_at : null);
   if (!date && status === 'delivered') {
-    return <p>Automatic confirmation runs after the confirmation window closes if any required delivery receipts are recorded and there’s no unresolved dispute.</p>;
+    return <p>No automatic confirmation date is scheduled for this order</p>;
   }
   if (!date) return <p>No confirmation date available.</p>;
 

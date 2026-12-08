@@ -1127,13 +1127,16 @@ it.each([
   expect(html.includes('The licensor&#x27;s legal identity is recorded in the signed licence held by ai.market.')).toBe(showLicensor);
 });
 
-it('shows the licensor attribution for a seller listing with a custom licence', async () => {
+it.each([
+  { description: 'no summary', summary: [] },
+  { description: 'a summary that names the seller', summary: ['Synthetic Data Co. grants internal use of this dataset.'] },
+])('shows field-specific licensor attribution for a custom licence with $description', async ({ summary }) => {
   const sha256 = 'a'.repeat(64);
   const license = {
     code: 'custom' as const,
     version: '1.0',
     params: { ai_training: true },
-    summary: [],
+    summary,
     full_text_url: `/licenses/custom/${sha256}`,
     download_url: `/licenses/custom/${sha256}?download=1`,
     sha256,
@@ -1143,6 +1146,7 @@ it('shows the licensor attribution for a seller listing with a custom licence', 
   const html = await renderPage(makeListing({ license }));
   expect(html).toContain('Licensor: verified seller via ai.market');
   expect(html).toContain('The licensor&#x27;s legal identity is recorded in the signed licence held by ai.market.');
+  expect(html).toContain('In your licence record, the seller field refers to the seller by order number.');
 });
 
 it('uses the same UTC Published date in the header and version card near midnight',async()=>{
