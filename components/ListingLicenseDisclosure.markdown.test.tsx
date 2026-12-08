@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import {cleanup,fireEvent,render,screen,waitFor} from '@testing-library/react';
+import {cleanup,fireEvent,render,screen,waitFor,within} from '@testing-library/react';
 import {afterEach,expect,it,vi} from 'vitest';
 import {webcrypto} from 'node:crypto';
 import {AxiosError} from 'axios';
@@ -37,6 +37,10 @@ it.each([[false,false],[true,false],[false,true],[true,true]])('buyer renders ve
   await waitFor(()=>expect(verified).toHaveBeenLastCalledWith(true));
   fireEvent.click(screen.getByRole('button',{name:'Read full licence'}));
   const dialog=screen.getByRole('dialog');
+  const content=within(dialog).getByRole('region',{name:'Read full licence'});
+  expect(content.classList.contains('overflow-auto')).toBe(true);
+  expect(content.classList.contains('max-h-[75dvh]')).toBe(true);
+  expect(document.activeElement).toBe(content);
   if(plain){
    expect(dialog.querySelector('.whitespace-pre-wrap')?.textContent).toBe(source);
    expect(dialog.querySelector('h1,strong,em')).toBeNull();
@@ -55,9 +59,25 @@ it.each([[false,false],[true,false],[false,true],[true,true]])('buyer renders ve
   expect(dialog.querySelectorAll('a')).toHaveLength(1); // existing exact-document link only
   fireEvent.keyDown(document,{key:'Escape'});
  }
- fireEvent.click(screen.getByRole('button',{name:'Read Marketplace Listing Covenant'}));
- expect(screen.getByRole('dialog').querySelector('strong')).toBeNull();
+ const covenantTrigger=screen.getByRole('button',{name:'Read Marketplace Listing Covenant'});
+ covenantTrigger.focus();
+ fireEvent.click(covenantTrigger);
+ const covenantDialog=screen.getByRole('dialog');
+ const covenantContent=within(covenantDialog).getByRole('region',{name:'Read Marketplace Listing Covenant'});
+ expect(covenantContent.tabIndex).toBe(0);
+ expect(document.activeElement).toBe(covenantContent);
+ const close=within(covenantDialog).getByRole('button',{name:'Close'});
+ const openInTab=within(covenantDialog).getByRole('link',{name:'Open in new tab'});
+ close.focus();
+ fireEvent.keyDown(close,{key:'Tab',shiftKey:true});
+ expect(document.activeElement).toBe(openInTab);
+ fireEvent.keyDown(openInTab,{key:'Tab'});
+ expect(document.activeElement).toBe(close);
+ expect(covenantDialog.querySelector('strong')).toBeNull();
  expect(screen.getByText('Plain **stock** covenant')).toBeTruthy();
+ fireEvent.keyDown(close,{key:'Escape'});
+ expect(screen.queryByRole('dialog')).toBeNull();
+ expect(document.activeElement).toBe(covenantTrigger);
  expect(licence.sha256).toBe(hash);
 });
 

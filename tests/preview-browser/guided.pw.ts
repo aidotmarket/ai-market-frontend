@@ -83,6 +83,8 @@ for(const width of [1280,390])test(`${width}px ${presentation_version} synthetic
  await licencePage.close();
  await page.getByText('Read the summary and full terms', {exact:true}).click();
  await page.getByRole('button',{name:'Read full licence',exact:true}).click();await expect(page.getByRole('dialog',{name:'Read full licence'})).toBeVisible();
+ await expect(page.getByRole('region',{name:'Read full licence'})).toBeFocused();
+ await page.keyboard.press('Shift+Tab');await expect(page.getByRole('button',{name:'Close',exact:true})).toBeFocused();
  await page.keyboard.press('Shift+Tab');await expect(page.getByRole('link',{name:'Open in new tab'})).toBeFocused();await page.keyboard.press('Tab');await expect(page.getByRole('button',{name:'Close',exact:true})).toBeFocused();
  await page.keyboard.press('Escape');await expect(page.getByRole('button',{name:'Read full licence',exact:true})).toBeFocused();
  await page.getByRole('button',{name:'Read Marketplace Listing Covenant',exact:true}).click();await page.keyboard.press('Escape');
