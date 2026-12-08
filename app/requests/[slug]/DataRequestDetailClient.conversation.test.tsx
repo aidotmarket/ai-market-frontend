@@ -323,6 +323,30 @@ describe('closed buyer requests without readable private threads', () => {
     expect(notice).toBe(conversation.getByRole('status'));
     expect(mocks.responses).toHaveBeenCalledExactlyOnceWith('request');
   });
+
+  it('stays neutral about replies while a same-buyer reload is pending and after it fails', async () => {
+    let rejectReload!: (error: Error) => void;
+    mocks.responses.mockResolvedValueOnce([]).mockReturnValueOnce(new Promise<never>((_, reject) => {
+      rejectReload = reject;
+    }));
+
+    render(<DataRequestDetailClient slug="example" initialRequest={closed} />);
+
+    const conversation = within(screen.getByRole('region', { name: 'Private conversation' }));
+    await conversation.findByText('No suppliers replied.');
+
+    await act(async () => {
+      const { user } = useAuthStore.getState();
+      useAuthStore.setState({ user: { ...user!, first_name: 'Refreshed name' } });
+    });
+
+    expect(mocks.responses).toHaveBeenCalledTimes(2);
+    expect(conversation.getByRole('status').textContent).toBe('No private messages are available here.');
+
+    await act(async () => rejectReload(new Error('Response list unavailable')));
+
+    expect(conversation.getByRole('status').textContent).toBe('No private messages are available here.');
+  });
 });
 
 it('brings the buyer to readable private history on a closed request while preserving native modified clicks', async () => {

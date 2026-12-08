@@ -184,6 +184,7 @@ export default function DataRequestDetailClient({
   }
   const [quoteRevision, setQuoteRevision] = useState(0);
   const [loadedResponses, setResponses] = useState<DataRequestResponse[] | null>(null);
+  const [buyerResponsesLoaded, setBuyerResponsesLoaded] = useState(false);
   const responses = loadedResponses ?? [];
   const [loading, setLoading] = useState(initialRequest === null);
   const [readError, setReadError] = useState<'unavailable' | 'gone' | null>(null);
@@ -229,6 +230,7 @@ export default function DataRequestDetailClient({
     responsePending.current = false;
     setRequest(null);
     setResponses(null);
+    setBuyerResponsesLoaded(false);
     setLoading(true);
     setReadError(null);
     retryPending.current = false;
@@ -352,6 +354,7 @@ export default function DataRequestDetailClient({
     const epoch = contextEpoch.current;
     const startedDuringMutation = mutationPending.current;
     const isCurrent = () => isAuthSessionOwner(owner) && visitActive.current && !startedDuringMutation && epoch === contextEpoch.current && currentContext.current === context && generation === loadGeneration.current;
+    if (isCurrent()) setBuyerResponsesLoaded(false);
     try {
       const result = await getDataRequest(slug);
       if (!isCurrent()) return;
@@ -370,6 +373,7 @@ export default function DataRequestDetailClient({
               ...resps,
               ...(existing ?? []).filter((item) => !resps.some((saved) => saved.id === item.id)),
             ]);
+            if (userId === data.buyer_id) setBuyerResponsesLoaded(true);
             if (resps.length > 0) {
               setResponseError('');
               if (recoverSavedQuote && userId !== data.buyer_id) {
@@ -971,7 +975,7 @@ export default function DataRequestDetailClient({
       <RequestConversation
         requestId={request.id}
         requestStatus={request.status}
-        buyerReplyCount={isOwner ? loadedResponses?.length : undefined}
+        buyerReplyCount={isOwner && buyerResponsesLoaded ? responses.length : undefined}
         quoteRevision={quoteRevision}
         navigationRevision={conversationNavigation}
         onSelectionSettled={onConversationSelectionSettled}
