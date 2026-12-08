@@ -1,10 +1,10 @@
 'use client';
 
 import { authSessionIdentity, useAuthStore } from '@/store/auth';
-import { api } from './client';
+import { api, type OwnedRequest } from './client';
 import { withMarketplaceCooldown } from './marketplaceRateLimit';
 import type { ListingLanguage } from '@/lib/i18n/listing-language';
-import type { AxiosRequestConfig } from 'axios';
+import { isAxiosError, type AxiosRequestConfig } from 'axios';
 import { privateReadOptions } from './privateReads';
 import type {LicenseSelection} from './listingLicenses';
 import type { ListingAuthorityReferences } from './listingAuthority';
@@ -103,6 +103,15 @@ export async function getListingVersions(id: string): Promise<ListingVersion[]> 
   return res.data;
 }
 
+const handoffSearchFields = ['buyer_request_handoff', 'search_assessment', 'suggested_action'] as const;
+
+function publicSearchPayload<T>(payload: T): T {
+  if (!payload || typeof payload !== 'object' || !handoffSearchFields.some(key => key in payload)) return payload;
+  const publicFields = { ...payload } as Record<string, unknown>;
+  for (const key of handoffSearchFields) delete publicFields[key];
+  return publicFields as T;
+}
+
 export async function searchListings(
   q: string,
   params: {
@@ -116,7 +125,8 @@ export async function searchListings(
     offset?: number;
     cursor?: string;
     listing_language?: ListingLanguage;
-  } = {}
+  } = {},
+  refuseFirstAttempt?: () => void,
 ): Promise<SearchResponse> {
   const requestParams = params.fulfillment_type?.length === 0
     ? { ...params, fulfillment_type: undefined }
@@ -127,12 +137,26 @@ export async function searchListings(
     requestParams.min_privacy_score, requestParams.compliance_status,
     requestParams.fulfillment_type, requestParams.listing_language, authSessionIdentity(useAuthStore.getState()),
   ]);
-  const res = await withMarketplaceCooldown(searchKey, () => api.get<SearchResponse>('/search/listings', {
-    adapter:'fetch', fetchOptions:{cache:'no-store'},
-    params: { q, ...requestParams },
-    paramsSerializer: { indexes: null },
-  }));
-  return res.data;
+  try {
+    const firstAttempt: Pick<OwnedRequest, 'onAuthRefreshWait' | 'validateStatus'> | undefined = refuseFirstAttempt && {
+      onAuthRefreshWait: refuseFirstAttempt,
+      validateStatus: (status: number) => {
+        const accepted = api.defaults.validateStatus?.(status) ?? true;
+        if (!accepted) refuseFirstAttempt();
+        return accepted;
+      },
+    };
+    const res = await withMarketplaceCooldown(searchKey, () => api.get<SearchResponse>('/search/listings', {
+      adapter:'fetch', fetchOptions:{cache:'no-store'},
+      ...firstAttempt,
+      params: { q, ...requestParams },
+      paramsSerializer: { indexes: null },
+    }));
+    return publicSearchPayload(res.data);
+  } catch (error) {
+    if (isAxiosError(error) && error.response) error.response.data = publicSearchPayload(error.response.data);
+    throw error;
+  }
 }
 
 export async function getMarketplaceFacets(listing_language?: ListingLanguage): Promise<FacetInfo> {

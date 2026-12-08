@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import fixture from '@/tests/fixtures/buyer-request-anonymization-chunk1.json';
 import type { DataRequestUrgency } from '@/types';
 import { confirmDataRequestPublication, createDataRequest, getDataRequestResponses, getMyDataRequests, getMyDataRequestsPage, renewDataRequest, submitDataRequestResponse } from './data-requests';
+import { privateReadOptions } from './privateReads';
 
 const mocks = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn(), put: vi.fn() }));
 vi.mock('./client', () => ({ api: mocks }));
@@ -70,6 +71,7 @@ describe('owned request API contracts', () => {
     mocks.get.mockResolvedValueOnce({ data });
     expect(await getMyDataRequestsPage(3)).toEqual(data);
     expect(mocks.get).toHaveBeenCalledExactlyOnceWith('/data-requests', {
+      ...privateReadOptions,
       params: { mine: true, page: 3, per_page: 20 },
     });
     expect(mocks.post).not.toHaveBeenCalled();

@@ -11,6 +11,8 @@ interface SearchFormProps {
   targetPath?: string;
   className?: string;
   buttonLabel?: string;
+  onSearchEdit?: () => void;
+  onSearchSubmit?: (path: string, params: URLSearchParams) => void;
 }
 
 function cn(...classes: Array<string | false | null | undefined>) {
@@ -23,6 +25,8 @@ export function SearchForm({
   targetPath,
   className,
   buttonLabel = 'Search',
+  onSearchEdit,
+  onSearchSubmit,
 }: SearchFormProps) {
   const pathname = usePathname();
   const router = useRouter();
@@ -61,6 +65,7 @@ export function SearchForm({
     nextParams.delete('offset');
     nextParams.delete('cursor');
 
+    onSearchSubmit?.(nextPath, nextParams);
     router.push(`${nextPath}${nextParams.toString() ? `?${nextParams.toString()}` : ''}`);
   }
 
@@ -94,7 +99,10 @@ export function SearchForm({
             id={`search-input-${size}`}
             type="search"
             value={value}
-            onChange={(event) => setValue(event.target.value)}
+            onChange={(event) => {
+              onSearchEdit?.();
+              setValue(event.target.value);
+            }}
             placeholder={placeholder}
             className={cn(
               'w-full min-w-0 bg-transparent text-gray-900 placeholder:text-gray-400 focus:outline-none',

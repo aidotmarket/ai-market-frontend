@@ -1,16 +1,18 @@
 'use client';
 
 import {useEffect,useState,useSyncExternalStore} from 'react';
-import { useInfiniteQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
+import { useInfiniteQuery, useQueryClient, type InfiniteData, type QueryClient, type UseInfiniteQueryOptions } from '@tanstack/react-query';
 import { listListings, listListingsPage, searchListings } from '@/api/listings';
 import { MarketplaceRateLimitError, marketplaceRetry } from '@/api/marketplaceRateLimit';
 import { DATA_FULFILLMENT_TYPES } from '@/lib/marketplaceListings';
+import { isExactSearchZero } from '@/lib/buyer-request-handoff';
 import { authSessionIdentity, useAuthStore } from '@/store/auth';
 import { isAxiosError } from 'axios';
 import type { ListingLanguage } from '@/lib/i18n/listing-language';
 import type { ListingListItem, SearchResultItem } from '@/types';
 
 const PAGE_SIZE = 12;
+let searchSequence = 0;
 
 export type ResultItem = ListingListItem | SearchResultItem;
 
@@ -46,6 +48,12 @@ function continuationError(error: unknown) {
 
 type PageParam = string | number;
 type ResultPage = { result: ListingListItem[] | Awaited<ReturnType<typeof searchListings>>; cursor?: string };
+type SearchPage = ResultPage & {
+  requestId: number;
+  observedAt: number;
+  observedAtMonotonic: number;
+  observationEpoch: symbol | undefined;
+};
 
 function invalidContinuation(page: ResultPage, pageParams: unknown[], listingLanguage?: ListingLanguage) {
   return page.cursor
@@ -152,7 +160,7 @@ export function useSearchListings({
   const queryKey = ['marketplace-results', semanticMode ? 'semantic' : 'browse', q, category, minPrice, maxPrice, listingLanguage, dataType, audience];
 
   const retry = marketplaceRetry(client, queryKey);
-  const query = useInfiniteQuery({
+  const options = {
     queryKey,
     enabled: semanticMode ? q.length > 0 && enabled : enabled,
     initialPageParam: 0 as PageParam,
@@ -161,9 +169,10 @@ export function useSearchListings({
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
     retry: (count, error) => !(error instanceof ListingContinuationError) && retry(count, error),
-    queryFn: async ({ pageParam }) => {
+    queryFn: async ({ pageParam }, refuseFirstAttempt?: () => void) => {
       // A response started before restoration cannot certify the restored view.
       const observationEpoch = restorationClock.getSnapshot();
+      const requestId = ++searchSequence;
       const filters = {
         category: category || undefined,
         min_price: minPrice,
@@ -177,7 +186,10 @@ export function useSearchListings({
       try {
         let page: ResultPage;
         if (semanticMode) {
-          const result = await searchListings(q, { ...filters, ...(cursor ? { cursor } : { offset }) });
+          const params = { ...filters, ...(cursor ? { cursor } : { offset }) };
+          const result = await (refuseFirstAttempt
+            ? searchListings(q, params, refuseFirstAttempt)
+            : searchListings(q, params));
           page = { result, cursor: result.next_cursor || undefined };
         } else if (listingLanguage || cursor) {
           const result = await listListingsPage({ ...filters, ...(cursor ? { cursor } : { skip: offset }) });
@@ -185,7 +197,7 @@ export function useSearchListings({
         } else {
           page = { result: await listListings({ ...filters, skip: offset }) };
         }
-        return { ...page, observedAt: Date.now(), observedAtMonotonic: performance.now(), observationEpoch };
+        return { ...page, requestId, observedAt: Date.now(), observedAtMonotonic: performance.now(), observationEpoch };
       } catch (error) {
         throw continuationError(error);
       }
@@ -207,8 +219,9 @@ export function useSearchListings({
       if (!Array.isArray(result) && result.total > 0 && loadedCount >= result.total) return undefined;
       return loadedCount;
     },
-  });
+  } satisfies UseInfiniteQueryOptions<SearchPage, Error, InfiniteData<SearchPage>, readonly unknown[], PageParam>;
 
+  const query = useInfiniteQuery(options);
   const [,setClock] = useState(0);
   useEffect(() => {
     const recheck = () => {
@@ -269,6 +282,44 @@ export function useSearchListings({
     matchState: searchMetadata?.match_state,
     suggestedQuery: queryHints?.suggested_query,
     hint: queryHints?.hint,
+    searchObservation: queryHints && query.data && {
+      id: query.data.pages[0].requestId,
+      exactZero: isExactSearchZero(queryHints, q),
+    },
+    refreshForHandoff: async () => {
+      const filter = { queryKey, exact: true };
+      void client.cancelQueries(filter);
+      let firstPage: Promise<SearchPage> | undefined;
+      let starting = true;
+      let refuse!: () => void;
+      const refused = new Promise<undefined>(resolve => { refuse = () => resolve(undefined); });
+      void client.fetchInfiniteQuery({
+        ...options,
+        queryFn: context => {
+          if (!starting || firstPage || context.pageParam !== 0) return options.queryFn(context);
+          // The ordinary API call can wait for refresh before dispatch or replay after a 401.
+          firstPage = options.queryFn(context, refuse);
+          return firstPage;
+        },
+      }).catch(() => { /* The ordinary observer handles search errors. */ });
+      starting = false;
+      // Cached, deduped and paused fetches give this submit no first request.
+      if (!firstPage) return undefined;
+
+      // The retryer's promise belongs to this fetch and rejects on cancellation,
+      // even when fetchInfiniteQuery follows a replacement or returns cached data.
+      const cache = client.getQueryCache();
+      const startedQuery = cache.find<SearchPage, Error, InfiniteData<SearchPage>>(filter);
+      const originalFetch = startedQuery?.promise;
+      if (!originalFetch) return undefined;
+      const evidence = await Promise.race([Promise.all([firstPage, originalFetch]), refused]);
+      if (!evidence) return undefined;
+      const [page, committed] = evidence;
+      if (cache.find(filter) !== startedQuery || startedQuery.promise !== originalFetch
+        || committed.pages[0]?.requestId !== page.requestId
+        || Array.isArray(page.result) || !isExactSearchZero(page.result, q)) return undefined;
+      return page.requestId;
+    },
     semanticMode,
     pageSize: PAGE_SIZE,
   };

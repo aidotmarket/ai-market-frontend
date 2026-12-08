@@ -63,7 +63,12 @@ export function reserveRecoveryRefresh(assertCurrent: () => void) {
   };
 }
 
-export type OwnedRequest = InternalAxiosRequestConfig & { _authOwner?: number; _authToken?: string | null; _retry?: boolean };
+export type OwnedRequest = InternalAxiosRequestConfig & {
+  _authOwner?: number;
+  _authToken?: string | null;
+  _retry?: boolean;
+  onAuthRefreshWait?: () => void;
+};
 
 export function observeListingSourceDispatch(observe: (usesCurrentCredential: boolean) => void): AxiosAdapter {
   const adapter = api.defaults.adapter;
@@ -256,6 +261,7 @@ export function admitSessionRequest(config: OwnedRequest, native = false, retain
     const adapter = config.adapter;
     config.adapter = async (request: OwnedRequest) => {
       let pending: Promise<string> | null = flight;
+      request.onAuthRefreshWait?.();
       while (pending) {
         await pending;
         assertAuthSessionOwner(request._authOwner!);
