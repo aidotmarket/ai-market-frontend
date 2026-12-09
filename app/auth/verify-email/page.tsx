@@ -29,7 +29,7 @@ function VerifyEmailInner() {
         const redirect = saved ? connectorRequestPath(saved.request) : '';
         if (redirect) initiateConnectorContinuation(redirect);
         setContinuation(redirect);
-        if (!redirect) setIntent(verifiedRegistrationIntent(token));
+        if (!redirect) setIntent(await verifiedRegistrationIntent(token));
         setState('success');
         setMessage(r?.message || 'Your email is verified.');
       })

@@ -63,7 +63,7 @@ export default function RegisterForm() {
 
     try {
       const account = await register(email, password, firstName || undefined, lastName || undefined, 'buyer', undefined);
-      if (account) prepareRequestIntent(intent, 'register', { email, accountId: account.id });
+      if (account) await prepareRequestIntent(intent, 'register', { email, accountId: account.id });
       toast('Account created. Check your email to verify your account.', 'success');
       setVerifySentTo(email);
     } catch (err) {

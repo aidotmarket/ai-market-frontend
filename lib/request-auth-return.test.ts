@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import {
-  beginRequestIntent, consumeRequestAuthReturn, discardRequestIntent, finishRequestIntent,
+  beginRequestIntent, clearRequestPrefill, consumeRequestAuthReturn, discardRequestIntent, finishMagicRequestIntent, finishRequestIntent,
   oauthRequestIntent, prepareRequestIntent, requestAuthHref, requestIntentRef,
   saveRequestAuthReturn, takeRequestPrefill,
 } from './request-auth-return';
@@ -9,8 +9,20 @@ import { readRequestPrefillTarget, requestPrefillHref } from './request-prefill'
 import { validateRedirect } from './redirect';
 
 const path = '/requests/i-need-an-entirely-synthetic-retail-sales-dataset-to-test-a-sales-292929f3?reply=1#respond';
-beforeEach(() => { sessionStorage.clear(); localStorage.clear(); });
-afterEach(() => vi.unstubAllGlobals());
+beforeEach(() => {
+  sessionStorage.clear();
+  localStorage.clear();
+  let queue = Promise.resolve();
+  vi.stubGlobal('navigator', { locks: { request: vi.fn((_name: string, callback: () => unknown) => {
+    const operation = queue.then(callback);
+    queue = operation.then(() => undefined, () => undefined);
+    return operation;
+  }) } });
+});
+afterEach(() => {
+  clearRequestPrefill();
+  vi.unstubAllGlobals();
+});
 
 it.each(['oauth', 'email'] as const)('preserves and consumes the customer request for %s', (method) => {
   saveRequestAuthReturn(method, path);
@@ -93,6 +105,7 @@ it('carries only a validated opaque reference and consumes password prefill once
   expect(requestIntentRef(form + '#q=lidar', ref)).toBeUndefined();
   expect(requestIntentRef(form, text)).toBeUndefined();
   expect(validateRedirect(target)).toBe(form);
+  await prepareRequestIntent(ref, 'password', { email: account.email });
   expect(await finishRequestIntent(ref, 'password', account, form, ' BUYER@example.test ')).toBe(form);
   expect(takeRequestPrefill(account.id)).toBe(text);
   await finishRequestIntent(ref, 'password', account, form, account.email);
@@ -101,6 +114,7 @@ it('carries only a validated opaque reference and consumes password prefill once
 
 it('never returns ready text to a different authenticated account', async () => {
   const ref = beginRequestIntent(target);
+  await prepareRequestIntent(ref, 'password', { email: account.email });
   await finishRequestIntent(ref, 'password', account, form, account.email);
   expect(takeRequestPrefill('buyer-2')).toBe('');
   expect(takeRequestPrefill(account.id)).toBe('');
@@ -108,21 +122,94 @@ it('never returns ready text to a different authenticated account', async () => 
 
 it('requires the OAuth attempt nonce and a matching entered email', async () => {
   const ref = beginRequestIntent(target);
-  prepareRequestIntent(ref, 'oauth', { email: account.email, nonce: 'issued-nonce' });
+  await prepareRequestIntent(ref, 'oauth', { email: account.email, nonce: 'issued-nonce' });
   expect(oauthRequestIntent('other-nonce')).toBeUndefined();
   expect(oauthRequestIntent('issued-nonce')).toBe(ref);
   await finishRequestIntent(ref, 'oauth', account, form, 'other-nonce');
   expect(takeRequestPrefill(account.id)).toBe('');
   await finishRequestIntent(ref, 'oauth', { ...account, email: 'other@example.test' }, form, 'issued-nonce');
-  await finishRequestIntent(ref, 'oauth', account, form, 'issued-nonce');
   expect(takeRequestPrefill(account.id)).toBe('');
+  await finishRequestIntent(ref, 'oauth', account, form, 'issued-nonce');
+  expect(takeRequestPrefill(account.id)).toBe(text);
+});
+
+it('preserves the magic-link account when OAuth starts with an empty email after reload', async () => {
+  const ref = beginRequestIntent(target);
+  await prepareRequestIntent(ref, 'magic', { email: account.email, issuedAt: Date.now() });
+  await prepareRequestIntent(ref, 'oauth', { email: '', nonce: 'provider-nonce' });
+  const other = { id: 'buyer-2', email: 'other@example.test' };
+  await finishRequestIntent(ref, 'oauth', other, form, 'provider-nonce');
+  expect(takeRequestPrefill(other.id)).toBe('');
+  await finishRequestIntent(ref, 'oauth', account, form, 'provider-nonce');
+  expect(takeRequestPrefill(account.id)).toBe(text);
+  await finishRequestIntent(ref, 'oauth', account, form, 'provider-nonce');
+  expect(takeRequestPrefill(account.id)).toBe('');
+});
+
+it.each(['restores', 'cancels'])('opens a blank form in a duplicated login tab after the original %s', async (action) => {
+  const ref = beginRequestIntent(target);
+  const copiedSession = Object.entries(sessionStorage);
+  expect(copiedSession.map(([, value]) => value)).toEqual([ref]);
+  await prepareRequestIntent(ref, 'password', { email: account.email });
+  if (action === 'restores') {
+    await finishRequestIntent(ref, 'password', account, form, account.email);
+    expect(takeRequestPrefill(account.id)).toBe(text);
+  } else {
+    await discardRequestIntent(ref);
+  }
+
+  sessionStorage.clear();
+  for (const [key, value] of copiedSession) sessionStorage.setItem(key, value);
+  const other = { id: 'buyer-2', email: 'other@example.test' };
+  for (const buyer of [other, account]) {
+    await prepareRequestIntent(ref, 'password', { email: buyer.email });
+    await finishRequestIntent(ref, 'password', buyer, form, buyer.email);
+    expect(takeRequestPrefill(buyer.id)).toBe('');
+  }
+});
+
+it('lets only one concurrent callback restore a matching magic-link intent', async () => {
+  const ref = beginRequestIntent(target);
+  const issuedAt = Date.now();
+  await prepareRequestIntent(ref, 'magic', { email: account.email, issuedAt });
+  sessionStorage.clear();
+  expect(await Promise.all([
+    finishMagicRequestIntent(account, issuedAt),
+    finishMagicRequestIntent(account, issuedAt),
+  ])).toEqual([true, false]);
+  expect(takeRequestPrefill(account.id)).toBe(text);
+  expect(takeRequestPrefill(account.id)).toBe('');
+});
+
+it('allows a matching password sign-in after OAuth was abandoned', async () => {
+  const ref = beginRequestIntent(target);
+  await prepareRequestIntent(ref, 'oauth', { email: account.email, nonce: 'abandoned-nonce' });
+  await prepareRequestIntent(ref, 'password', { email: account.email });
+  await finishRequestIntent(ref, 'password', account, form, account.email);
+  expect(takeRequestPrefill(account.id)).toBe(text);
+});
+
+it('removes corrupt intent records and falls back without restoring', async () => {
+  const ref = beginRequestIntent(target);
+  await prepareRequestIntent(ref, 'password', { email: account.email });
+  const key = 'request_prefill_intent:' + ref;
+  localStorage.setItem(key, '{');
+  await finishRequestIntent(ref, 'password', account, form, account.email);
+  expect(takeRequestPrefill(account.id)).toBe('');
+  expect(localStorage.getItem(key)).toBeNull();
+});
+
+it('keeps auth available with no cross-tab lock', () => {
+  vi.stubGlobal('navigator', {});
+  expect(beginRequestIntent(target)).toBeUndefined();
 });
 
 it.each(['expired', 'abandoned', 'connector took precedence'])('falls back after %s', async (reason) => {
   const ref = beginRequestIntent(target);
+  await prepareRequestIntent(ref, 'password', { email: account.email });
   let redirect = form;
   if (reason === 'expired') vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 30 * 60_000);
-  if (reason === 'abandoned') discardRequestIntent(ref);
+  if (reason === 'abandoned') await discardRequestIntent(ref);
   if (reason === 'connector took precedence') redirect = '/oauth/connect?request=fixture';
   try {
     expect(await finishRequestIntent(ref, 'password', account, redirect, account.email)).toBe(redirect);

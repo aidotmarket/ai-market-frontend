@@ -4,7 +4,7 @@ import { Suspense, useEffect, useRef } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { resumeAuthContinuation } from '@/lib/aim-data-continuation';
 import { REQUEST_FORM_PATH } from '@/lib/request-prefill';
-import { consumeRequestAuthReturn, discardRequestIntent, finishRequestIntent, magicRequestIntent } from '@/lib/request-auth-return';
+import { consumeRequestAuthReturn, finishMagicRequestIntent } from '@/lib/request-auth-return';
 import TwoFactorChallenge from '@/components/TwoFactorChallenge';
 import { useAuthStore } from '@/store/auth';
 
@@ -14,16 +14,17 @@ function MagicLinkVerifyContent() {
   const magicLinkVerify = useAuthStore((s) => s.magicLinkVerify);
   const pendingTwoFactor = useAuthStore((s) => s.pendingTwoFactor);
   const calledRef = useRef(false);
-  const intent = useRef<string | undefined>(undefined);
+  const landedAt = useRef(0);
   const finish = async () => {
-    const ref = intent.current;
-    const returnPath = consumeRequestAuthReturn('email', resumeAuthContinuation(ref ? REQUEST_FORM_PATH : null));
-    if (!ref) {
-      router.replace(returnPath);
+    if (!landedAt.current) return;
+    const continuation = consumeRequestAuthReturn('email', resumeAuthContinuation(null, ''));
+    if (continuation || !navigator.locks) {
+      router.replace(continuation || '/listings');
       return;
     }
     const { user, isAuthenticated } = useAuthStore.getState();
-    router.replace(await finishRequestIntent(ref, 'magic', isAuthenticated ? user : null, returnPath));
+    const restored = isAuthenticated && user && await finishMagicRequestIntent(user, landedAt.current);
+    router.replace(restored ? REQUEST_FORM_PATH : '/listings');
   };
 
   useEffect(() => {
@@ -36,7 +37,7 @@ function MagicLinkVerifyContent() {
       return;
     }
 
-    intent.current = magicRequestIntent();
+    landedAt.current = Date.now();
     magicLinkVerify(token)
       .then((result) => {
         if (!result.requiresTwoFactor) {
@@ -51,7 +52,11 @@ function MagicLinkVerifyContent() {
   if (pendingTwoFactor) {
     return (
       <div className="flex min-h-[calc(100vh-10rem)] items-center justify-center px-4">
-        <TwoFactorChallenge onVerified={finish} onAbandoned={intent.current ? () => discardRequestIntent(intent.current) : undefined} />
+        <TwoFactorChallenge onVerified={finish} cancelLabel="Cancel sign-in" onAbandoned={() => {
+          // A pre-auth challenge does not disclose the account. Abandon this
+          // callback without invalidating another account's pending intent.
+          landedAt.current = 0;
+        }} />
       </div>
     );
   }

@@ -30,8 +30,8 @@ export function startProviderOAuth(provider: Provider, redirect?: string | null,
   // Install the shared flight before invoking the API or notifying subscribers.
   providerStart = Promise.resolve().then(async () => {
     const data = await authApi.oauthAuthorize(provider);
+    await prepareRequestIntent(intent, 'oauth', { email, nonce: data.nonce });
     sessionStorage.setItem('oauth_nonce', data.nonce);
-    prepareRequestIntent(intent, 'oauth', { email, nonce: data.nonce });
     saveRequestAuthReturn('oauth', intent ? REQUEST_FORM_PATH : redirect);
     window.location.href = data.authorization_url;
   }).catch((error) => {

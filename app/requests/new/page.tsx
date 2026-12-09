@@ -26,6 +26,14 @@ function SignInInvitation({ intent }: { intent?: string }) {
   );
 }
 
+function takeRequestFragment(): string {
+  const { pathname, search, hash } = window.location;
+  if (pathname !== REQUEST_FORM_PATH || !hash.startsWith('#q=')) return '';
+  const prefill = readRequestPrefill(pathname, hash);
+  window.history.replaceState(window.history.state, '', pathname + search);
+  return prefill;
+}
+
 export default function NewDataRequestPage() {
   const { user, isAuthenticated } = useAuthStore();
   const [visit, setVisit] = useState(0);
@@ -48,6 +56,7 @@ function RequestForm({ accountId, retireVisit }: {
   const [description, setDescription] = useState('');
   const [intent, setIntent] = useState<string | null>();
   const tookPrefill = useRef(false);
+  const editedDescription = useRef(false);
   const canSave = Array.from(description.trim()).length >= 20;
   const [categories, setCategories] = useState('');
   const [formatPreferences, setFormatPreferences] = useState('');
@@ -84,10 +93,8 @@ function RequestForm({ accountId, retireVisit }: {
   useLayoutEffect(() => {
     if (tookPrefill.current || !hydrated || isLoading || (isAuthenticated && !accountId)) return;
     tookPrefill.current = true;
-    const { pathname, search, hash } = window.location;
-    if (pathname !== REQUEST_FORM_PATH) return;
-    const prefill = readRequestPrefill(pathname, hash);
-    if (hash.startsWith('#q=')) window.history.replaceState(window.history.state, '', pathname + search);
+    if (window.location.pathname !== REQUEST_FORM_PATH) return;
+    const prefill = takeRequestFragment();
     if (accountId) {
       const restored = takeRequestPrefill(accountId);
       setDescription(prefill || restored);
@@ -95,6 +102,16 @@ function RequestForm({ accountId, retireVisit }: {
       setIntent((prefill && beginRequestIntent(requestPrefillHref(prefill))) || null);
     }
   }, [hydrated, isLoading, isAuthenticated, accountId]);
+
+  useLayoutEffect(() => {
+    if (!accountId || !tookPrefill.current) return;
+    const onHashChange = () => {
+      const prefill = takeRequestFragment();
+      if (prefill && !editedDescription.current) setDescription(prefill);
+    };
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, [accountId, hydrated, isLoading]);
 
   useEffect(() => {
     if (hydrated && !isLoading && !isAuthenticated && intent !== undefined) {
@@ -198,7 +215,10 @@ function RequestForm({ accountId, retireVisit }: {
             required
             rows={5}
             value={description}
-            onChange={(e) => setDescription(e.target.value)}
+            onChange={(e) => {
+            editedDescription.current = true;
+            setDescription(e.target.value);
+          }}
             placeholder="Describe the data you need, how you will use it, and any requirements."
             className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#3F51B5]"
           />

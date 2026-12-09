@@ -12,7 +12,7 @@ import TwoFactorChallenge from '@/components/TwoFactorChallenge';
 import { requestMagicLink, resendVerification } from '@/api/auth';
 import { getConnectorStatus } from '@/api/connector-oauth';
 import {
-  discardRequestIntent, finishRequestIntent, magicRequestIntent, prepareRequestIntent, requestAuthHref,
+  discardRequestIntent, finishRequestIntent, prepareRequestIntent, requestAuthHref,
   requestIntentRef, saveRequestAuthReturn,
 } from '@/lib/request-auth-return';
 import { authSessionOwner, isAuthSessionOwner } from '@/lib/auth-session-owner';
@@ -122,14 +122,15 @@ export default function LoginForm() {
     try {
       if (loginMode === 'magic-link') {
         setMagicLinkRequestedFor('');
-        if (!intent) discardRequestIntent(magicRequestIntent());
-        saveRequestAuthReturn('email', intent ? REQUEST_FORM_PATH : rawRedirect);
+        const issuedAt = Date.now();
+        if (!intent) saveRequestAuthReturn('email', rawRedirect);
         await requestMagicLink(email, 'register');
-        prepareRequestIntent(intent, 'magic', { email });
+        await prepareRequestIntent(intent, 'magic', { email, issuedAt });
         setMagicLinkRequestedFor(email);
         toast('Email link requested', 'success');
       } else {
         passwordAttempt.current = intent ? { ref: intent, email } : null;
+        await prepareRequestIntent(intent, 'password', { email });
         const result = await login(email, password);
         if (result.requiresTwoFactor) {
           return;
@@ -138,7 +139,6 @@ export default function LoginForm() {
       }
     } catch (err) {
       passwordAttempt.current = null;
-      if (loginMode === 'magic-link') discardRequestIntent(intent);
       if (err instanceof AxiosError) {
         if (loginMode === 'magic-link') {
           setError(err.response?.status === 429 ? 'Too many requests. Try again in a minute.' : 'Could not request an email link. Please try again.');
@@ -190,7 +190,10 @@ export default function LoginForm() {
     <div className="flex min-h-[calc(100vh-10rem)] items-center justify-center px-4">
       <div className="w-full max-w-md">
         {pendingTwoFactor ? (
-          <TwoFactorChallenge onVerified={finishPasswordLogin} onAbandoned={intent ? () => discardRequestIntent(intent) : undefined} />
+          <TwoFactorChallenge onVerified={finishPasswordLogin} onAbandoned={intent ? () => {
+            passwordAttempt.current = null;
+            void discardRequestIntent(intent);
+          } : undefined} />
         ) : (
           <>
         <h1 className="text-2xl font-bold text-center mb-8">Log in to ai.market</h1>

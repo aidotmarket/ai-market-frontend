@@ -20,9 +20,10 @@ export function formatTwoFactorRemaining(ms: number): string {
 interface TwoFactorChallengeProps {
   onVerified?: () => void;
   onAbandoned?: () => void;
+  cancelLabel?: string;
 }
 
-export default function TwoFactorChallenge({ onVerified, onAbandoned }: TwoFactorChallengeProps) {
+export default function TwoFactorChallenge({ onVerified, onAbandoned, cancelLabel = 'Cancel data request' }: TwoFactorChallengeProps) {
   const router = useRouter();
   const pendingTwoFactor = useAuthStore((s) => s.pendingTwoFactor);
   const verifyTwoFactor = useAuthStore((s) => s.verifyTwoFactor);
@@ -167,7 +168,7 @@ export default function TwoFactorChallenge({ onVerified, onAbandoned }: TwoFacto
           clearPendingTwoFactor();
           router.replace('/listings');
         }}>
-          Cancel data request
+          {cancelLabel}
         </button>
       )}
     </div>

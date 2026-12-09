@@ -112,6 +112,27 @@ it('consumes lidar once, explains the minimum, and only saves after explicit edi
   expect(mocks.publishDataRequest).not.toHaveBeenCalled();
 });
 
+it('scrubs same-document request fragments and preserves any manual description edits', () => {
+  useAuthStore.setState({ user: { id: 'buyer-1' } as User, isAuthenticated: true });
+  render(<NewDataRequestPage />);
+  const description = screen.getByLabelText('Description');
+  const hashChange = (hash: string) => act(() => {
+    window.history.replaceState({ visit: 2 }, '', '/requests/new' + hash);
+    window.dispatchEvent(new HashChangeEvent('hashchange'));
+  });
+
+  hashChange('#q=lidar');
+  expect(description).toHaveProperty('value', 'lidar');
+  expect(window.location.hash).toBe('');
+  expect(window.history.state).toEqual({ visit: 2 });
+
+  fireEvent.change(description, { target: { value: 'My edited request' } });
+  hashChange('#q=another-query');
+  expect(description).toHaveProperty('value', 'My edited request');
+  expect(window.location.hash).toBe('');
+  expect(mocks.createDataRequest).not.toHaveBeenCalled();
+});
+
 it.each([
   ['#q=%3Cimg%20src%3Dx%3E%20%252F%26%3D%23', '<img src=x> %2F&=#'],
   ['#q=LiDAR%00%09%20for%7FMaps', 'LiDAR for Maps'],

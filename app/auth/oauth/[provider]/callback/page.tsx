@@ -40,7 +40,7 @@ export default function OAuthCallbackPage() {
 
     const ref = nonce ? oauthRequestIntent(nonce) : undefined;
     if (!code || !state || !nonce) {
-      discardRequestIntent(ref);
+      void discardRequestIntent(ref, nonce ?? undefined);
       router.replace('/login?error=oauth_failed');
       return;
     }
@@ -53,7 +53,7 @@ export default function OAuthCallbackPage() {
         }
       })
       .catch(() => {
-        discardRequestIntent(ref);
+        void discardRequestIntent(ref, nonce ?? undefined);
         router.replace('/login?error=oauth_failed');
       });
   }, [params.provider, searchParams, router, oauthLogin]);
@@ -72,7 +72,10 @@ export default function OAuthCallbackPage() {
   if (pendingTwoFactor) {
     return (
       <div className="flex min-h-[calc(100vh-10rem)] items-center justify-center px-4">
-        <TwoFactorChallenge onVerified={finish} onAbandoned={attempt.current?.ref ? () => discardRequestIntent(attempt.current?.ref) : undefined} />
+        <TwoFactorChallenge onVerified={finish} onAbandoned={attempt.current?.ref ? () => {
+          const current = attempt.current;
+          if (current) void discardRequestIntent(current.ref, current.nonce);
+        } : undefined} />
       </div>
     );
   }

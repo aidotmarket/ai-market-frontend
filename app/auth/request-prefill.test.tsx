@@ -1,10 +1,11 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import type { InternalAxiosRequestConfig } from 'axios';
+import { AxiosError, type InternalAxiosRequestConfig } from 'axios';
 import { api } from '@/api/client';
 import { useAuthStore } from '@/store/auth';
 import { prepareRequestIntent } from '@/lib/request-auth-return';
+import { connectorRequestPath, initiateConnectorContinuation, saveConnectorContinuation, setConnectorStatus } from '@/lib/aim-data-continuation';
 import { requestPrefillHref } from '@/lib/request-prefill';
 import NewDataRequestPage from '@/app/requests/new/page';
 import LoginForm from '@/app/login/LoginForm';
@@ -25,6 +26,7 @@ vi.mock('@/components/legal/VersionedTermsCopy', () => ({ default: () => null })
 const form = '/requests/new';
 const text = 'LiDAR & PRIVATE-PREFILL-MARKER %2F';
 const marker = 'PRIVATE-PREFILL-MARKER';
+const secondText = 'Different query & ANOTHER-PREFILL-MARKER';
 const registeredAccount = { id: '50aacef5-a9ea-4fd8-86c1-019d71751a80', email: 'new@example.test' };
 const otherAccount = { id: 'another-buyer', email: 'other@example.test' };
 const tokenResponse = { access_token: crypto.randomUUID(), token_type: 'bearer' };
@@ -32,6 +34,7 @@ const originalAdapter = api.defaults.adapter;
 const requests: InternalAxiosRequestConfig[] = [];
 let account = registeredAccount;
 let challenge = false;
+let magicRequestFails = false;
 
 function navigate(path: string) {
   window.history.replaceState(null, '', path);
@@ -55,12 +58,12 @@ function latestDestination(): string {
   return navigation.replace.mock.lastCall?.[0];
 }
 
-async function startFromSearch() {
-  mount(requestPrefillHref(text), <NewDataRequestPage />);
+async function startFromSearch(query = text) {
+  mount(requestPrefillHref(query), <NewDataRequestPage />);
   await waitFor(() => expect(navigation.replace).toHaveBeenCalledOnce());
   const login = latestDestination();
   expect(new URL(login, location.origin).searchParams.get('redirect')).toBe(form);
-  expect(login).not.toContain(marker);
+  expect(login).not.toContain(encodeURIComponent(query));
   expect(window.location.hash).toBe('');
   return login;
 }
@@ -70,6 +73,17 @@ function credentials(email: string, password = 'password123') {
   if (screen.queryByLabelText('Password', { exact: true })) {
     fireEvent.change(screen.getByLabelText('Password', { exact: true }), { target: { value: password } });
   }
+}
+
+async function sendMagicLink(email: string) {
+  fireEvent.click(screen.getByRole('button', { name: 'Use an email link' }));
+  credentials(email);
+  fireEvent.click(screen.getByRole('button', { name: 'Send email link' }));
+  await screen.findByText(/Email link requested for/);
+}
+
+function resetAuth() {
+  useAuthStore.setState({ user: null, token: null, isAuthenticated: false, hydrated: true, isLoading: false, pendingTwoFactor: null });
 }
 
 async function expectFormDescription(expected: string) {
@@ -86,14 +100,23 @@ beforeEach(() => {
   requests.length = 0;
   account = registeredAccount;
   challenge = false;
-  useAuthStore.setState({ user: null, token: null, isAuthenticated: false, hydrated: true, isLoading: false, pendingTwoFactor: null });
+  magicRequestFails = false;
+  resetAuth();
+  vi.stubGlobal('navigator', Object.create(navigator, {
+    locks: { value: { request: async (_name: string, callback: () => unknown) => callback() } },
+  }));
   api.defaults.adapter = async (config) => {
     requests.push(config);
     let data: unknown;
     switch (config.url?.split('?')[0]) {
       case '/auth/register': data = registeredAccount; break;
       case '/auth/verify-email': data = { message: 'Email verified successfully' }; break;
-      case '/auth/magic-link/request': data = { message: 'If an account exists, a magic link has been sent' }; break;
+      case '/auth/magic-link/request':
+        if (magicRequestFails) throw new AxiosError('Rate limited', undefined, config, undefined, {
+          data: null, status: 429, statusText: 'Too Many Requests', headers: {}, config,
+        });
+        data = { message: 'If an account exists, a magic link has been sent' };
+        break;
       case '/auth/oauth/google/authorize':
       case '/auth/oauth/github/authorize':
         data = { nonce: 'browser-nonce', authorization_url: '#provider-redirect' }; break;
@@ -114,10 +137,13 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  vi.unstubAllGlobals();
   api.defaults.adapter = originalAdapter;
   for (const { url, headers, data, params } of requests) {
     expect(url).not.toMatch(/\/requests(?:$|\/)/);
-    expect(JSON.stringify({ url, headers, data, params })).not.toContain(marker);
+    const request = JSON.stringify({ url, headers, data, params });
+    expect(request).not.toContain(marker);
+    expect(request).not.toContain('ANOTHER-PREFILL-MARKER');
   }
 });
 
@@ -134,14 +160,16 @@ it.each(['google', 'github'] as const)('uses the existing %s nonce and leaves pr
   navigation.provider = provider;
   if (provider === 'google') {
     mount(login, <LoginForm />);
-    credentials(account.email);
+    await sendMagicLink(account.email);
+    mount(login, <LoginForm />);
+    expect(screen.getByLabelText('Email', { exact: true })).toHaveProperty('value', '');
     fireEvent.click(screen.getByRole('button', { name: 'Continue with Google' }));
     await waitFor(() => expect(sessionStorage.getItem('oauth_nonce')).toBe('browser-nonce'));
   } else {
     // Successful provider starts stay locked until the document unloads.
     const ref = new URL(login, location.origin).searchParams.get('request_intent')!;
     sessionStorage.setItem('oauth_nonce', 'browser-nonce');
-    prepareRequestIntent(ref, 'oauth', { email: account.email, nonce: 'browser-nonce' });
+    await prepareRequestIntent(ref, 'oauth', { email: account.email, nonce: 'browser-nonce' });
     challenge = true;
   }
   mount(`/auth/oauth/${provider}/callback?code=provider-code&state=provider-state`, <OAuthCallbackPage />);
@@ -159,10 +187,7 @@ it.each(['google', 'github'] as const)('uses the existing %s nonce and leaves pr
 
 it.each(['matching', 'different', 'two-factor'] as const)('resumes a magic link in a new tab for %s sign-in', async (scenario) => {
   mount(await startFromSearch(), <LoginForm />);
-  fireEvent.click(screen.getByRole('button', { name: 'Use an email link' }));
-  credentials(registeredAccount.email);
-  fireEvent.click(screen.getByRole('button', { name: 'Send email link' }));
-  await screen.findByText(/Email link requested for/);
+  await sendMagicLink(registeredAccount.email);
   expect(requests.find(({ url }) => url === '/auth/magic-link/request')?.data).toBe(JSON.stringify({
     email: registeredAccount.email, purpose: 'register',
   }));
@@ -175,7 +200,90 @@ it.each(['matching', 'different', 'two-factor'] as const)('resumes a magic link 
     fireEvent.change(code, { target: { value: '123456' } });
     fireEvent.click(screen.getByRole('button', { name: 'Verify and continue' }));
   }
-  await expectFormDescription(scenario === 'different' ? '' : text);
+  if (scenario === 'different') {
+    await waitFor(() => expect(navigation.replace).toHaveBeenCalledExactlyOnceWith('/listings'));
+    mount(form, <NewDataRequestPage />);
+    expect(screen.getByLabelText('Description')).toHaveProperty('value', '');
+  } else {
+    await expectFormDescription(text);
+  }
+});
+
+it.each(['A then B', 'B then A'])('restores overlapping magic links for two accounts in callback order %s', async (order) => {
+  mount(await startFromSearch(), <LoginForm />);
+  await sendMagicLink(registeredAccount.email);
+  if (order === 'B then A') sessionStorage.clear();
+  mount(await startFromSearch(secondText), <LoginForm />);
+  await sendMagicLink(otherAccount.email);
+
+  const attempts = [
+    { user: registeredAccount, token: 'link-a', query: text },
+    { user: otherAccount, token: 'link-b', query: secondText },
+  ];
+  if (order === 'B then A') attempts.reverse();
+  for (const { user, token, query } of attempts) {
+    cleanup();
+    resetAuth();
+    account = user;
+    newTab(`/auth/verify?token=${token}&purpose=login`, <VerifyMagicLinkPage />);
+    await expectFormDescription(query);
+  }
+});
+
+it('preserves an initiated connector when an unrelated magic link lands during a pending prefill', async () => {
+  mount(await startFromSearch(), <LoginForm />);
+  await sendMagicLink(registeredAccount.email);
+  const connector = connectorRequestPath('a'.repeat(43));
+  setConnectorStatus(true);
+  saveConnectorContinuation(connector);
+  expect(initiateConnectorContinuation(connector)).toBe(true);
+  account = otherAccount;
+  newTab('/auth/verify?token=unrelated-link&purpose=login', <VerifyMagicLinkPage />);
+  await waitFor(() => expect(navigation.replace).toHaveBeenCalledExactlyOnceWith(connector));
+});
+
+it('preserves another account’s magic intent when a callback abandons two-factor verification', async () => {
+  mount(await startFromSearch(), <LoginForm />);
+  await sendMagicLink(registeredAccount.email);
+  challenge = true;
+  account = otherAccount;
+  newTab('/auth/verify?token=unrelated-link&purpose=login', <VerifyMagicLinkPage />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Cancel sign-in' }));
+  expect(navigation.replace).toHaveBeenCalledExactlyOnceWith('/listings');
+  challenge = false;
+  account = registeredAccount;
+  newTab('/auth/verify?token=matching-link&purpose=login', <VerifyMagicLinkPage />);
+  await expectFormDescription(text);
+});
+
+it('keeps the original prefill when a rate-limited magic-link request is retried', async () => {
+  mount(await startFromSearch(), <LoginForm />);
+  magicRequestFails = true;
+  fireEvent.click(screen.getByRole('button', { name: 'Use an email link' }));
+  credentials(account.email);
+  fireEvent.click(screen.getByRole('button', { name: 'Send email link' }));
+  await screen.findByText('Too many requests. Try again in a minute.');
+  magicRequestFails = false;
+  fireEvent.click(screen.getByRole('button', { name: 'Send email link' }));
+  await screen.findByText(/Email link requested for/);
+  newTab('/auth/verify?token=retry-link&purpose=login', <VerifyMagicLinkPage />);
+  await expectFormDescription(text);
+});
+
+it('allows an authenticated redirect after the password challenge expires', async () => {
+  mount(await startFromSearch(), <LoginForm />);
+  challenge = true;
+  credentials(account.email);
+  fireEvent.click(screen.getByRole('button', { name: 'Log in' }));
+  await screen.findByLabelText('Verification code');
+  act(() => {
+    const pending = useAuthStore.getState().pendingTwoFactor!;
+    useAuthStore.setState({ pendingTwoFactor: { ...pending, expiresAt: 0 } });
+  });
+  await waitFor(() => expect(navigation.replace).toHaveBeenCalledWith('/login?error=two_factor_expired'));
+  navigation.replace.mockClear();
+  act(() => useAuthStore.setState({ isAuthenticated: true, user: account as ReturnType<typeof useAuthStore.getState>['user'] }));
+  await waitFor(() => expect(navigation.replace).toHaveBeenCalledExactlyOnceWith(form));
 });
 
 it.each(['matching', 'different', 'abandoned'] as const)('carries a password registration email into %s sign-in', async (scenario) => {

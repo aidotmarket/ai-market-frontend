@@ -47,24 +47,50 @@ type Intent = {
   ref: string;
   target: string;
   deadline: number;
+  method?: 'password' | 'oauth' | 'magic' | 'register';
   email?: string;
   accountId?: string;
   nonce?: string;
+  issuedAt?: number;
 };
 
 const INTENT_KEY = 'request_prefill_intent';
+const INTENT_PREFIX = INTENT_KEY + ':';
 const TAB_REF_KEY = 'request_prefill_tab_ref';
-const MAGIC_KEY = 'request_prefill_magic';
-const REGISTRATION_KEY = 'request_prefill_registration';
-const READY_KEY = 'request_prefill_ready';
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}(?![\s\S])/i;
+// The editor is reached by client navigation. Keeping the handoff in memory
+// also prevents tab duplication between auth completion and the editor mount.
+let ready: { accountId: string; target: string; deadline: number; owner: number } | undefined;
 
-function readIntent(store: Storage, key: string): Intent | undefined {
-  const value = JSON.parse(store.getItem(key) || 'null') as Intent | null;
-  if (value && UUID.test(value.ref) && Number.isFinite(value.deadline)
-    && value.deadline > Date.now() && value.deadline <= Date.now() + TTL
-    && typeof value.target === 'string' && readRequestPrefillTarget(value.target)) return value;
-  store.removeItem(key);
+function readIntent(ref: string): Intent | undefined {
+  if (!UUID.test(ref)) return;
+  const key = INTENT_PREFIX + ref;
+  const raw = localStorage.getItem(key);
+  if (!raw) return;
+  try {
+    const value = JSON.parse(raw) as Intent | null;
+    const now = Date.now();
+    if (value?.ref === ref && Number.isFinite(value.deadline)
+      && value.deadline > now && value.deadline <= now + TTL
+      && typeof value.target === 'string' && readRequestPrefillTarget(value.target)
+      && (value.email === undefined || typeof value.email === 'string')) return value;
+  } catch { /* Discard malformed records. */ }
+  localStorage.removeItem(key);
+}
+
+function activeIntents(): Intent[] {
+  // Snapshot keys before validation removes expired or malformed records.
+  const refs = Object.keys(localStorage)
+    .filter(key => key.startsWith(INTENT_PREFIX))
+    .map(key => key.slice(INTENT_PREFIX.length));
+  return refs.map(readIntent).filter(intent => intent !== undefined);
+}
+
+async function withIntentLock<T>(action: () => T): Promise<T | undefined> {
+  try {
+    // Without a cross-tab lock, leave the ordinary auth flow available.
+    return await navigator.locks?.request(INTENT_KEY, action);
+  } catch { /* Storage and locking are optional for sign-in. */ }
 }
 
 export function requestIntentRef(redirect?: string | null, ref?: string | null): string | undefined {
@@ -79,10 +105,24 @@ export function requestAuthHref(page: '/login' | '/register', ref?: string): str
 
 export function beginRequestIntent(target: string): string | undefined {
   try {
-    discardRequestIntent(sessionStorage.getItem(TAB_REF_KEY) ?? undefined);
+    if (!navigator.locks || !readRequestPrefillTarget(target)) return;
+    const previousRef = sessionStorage.getItem(TAB_REF_KEY);
     const ref = crypto.randomUUID();
     sessionStorage.setItem(TAB_REF_KEY, ref);
-    sessionStorage.setItem(INTENT_KEY, JSON.stringify({ ref, target, deadline: Date.now() + TTL }));
+    // Each new UUID has a single writer. All updates to existing records use the lock.
+    localStorage.setItem(INTENT_PREFIX + ref, JSON.stringify({ ref, target, deadline: Date.now() + TTL }));
+    void withIntentLock(() => {
+      // Retire old slots from the previous storage format without restoring them.
+      sessionStorage.removeItem(INTENT_KEY);
+      sessionStorage.removeItem('request_prefill_ready');
+      localStorage.removeItem('request_prefill_magic');
+      localStorage.removeItem('request_prefill_registration');
+      for (const intent of activeIntents()) {
+        if (intent.ref === previousRef && intent.method !== 'magic' && intent.method !== 'register') {
+          localStorage.removeItem(INTENT_PREFIX + intent.ref);
+        }
+      }
+    });
     return ref;
   } catch { /* Continue to sign-in without prefill. */ }
 }
@@ -91,117 +131,128 @@ function normalizeEmail(email: string): string {
   return email.trim().toLowerCase();
 }
 
-function findIntent(ref: string): { intent: Intent; store: Storage; key: string } | undefined {
-  const tabIntent = readIntent(sessionStorage, INTENT_KEY);
-  if (tabIntent?.ref === ref) return { intent: tabIntent, store: sessionStorage, key: INTENT_KEY };
-  for (const key of [REGISTRATION_KEY, MAGIC_KEY]) {
-    const shared = readIntent(localStorage, key);
-    if (shared?.ref === ref) return { intent: shared, store: localStorage, key };
-  }
+function tabCanUse(intent: Intent): boolean {
+  return intent.ref === sessionStorage.getItem(TAB_REF_KEY) || intent.method === 'register';
 }
 
-export function discardRequestIntent(ref?: string): void {
-  if (!ref) return;
-  try {
-    const found = findIntent(ref);
-    if (found) found.store.removeItem(found.key);
-  } catch { /* Storage is optional. */ }
+export async function discardRequestIntent(ref?: string, nonce?: string): Promise<void> {
+  if (!ref || !UUID.test(ref)) return;
+  await withIntentLock(() => {
+    if (nonce && readIntent(ref)?.nonce !== nonce) return;
+    localStorage.removeItem(INTENT_PREFIX + ref);
+  });
 }
 
-export function prepareRequestIntent(
+export async function prepareRequestIntent(
   ref: string | undefined,
-  method: 'oauth' | 'magic' | 'register',
-  details: { email?: string; accountId?: string; nonce?: string },
-): void {
+  method: 'password' | 'oauth' | 'magic' | 'register',
+  details: { email?: string; accountId?: string; nonce?: string; issuedAt?: number },
+): Promise<void> {
   if (!ref) return;
-  try {
-    const found = findIntent(ref);
-    if (!found) return;
-    const { intent, store, key } = found;
-    if (intent.accountId && details.accountId && intent.accountId !== details.accountId) {
-      store.removeItem(key);
-      return;
-    }
+  await withIntentLock(() => {
+    const intent = readIntent(ref);
+    if (!intent || !tabCanUse(intent)) return;
+    const email = details.email && normalizeEmail(details.email);
+    if ((email && intent.email && email !== intent.email)
+      || (intent.accountId && details.accountId && intent.accountId !== details.accountId)) return;
+    const issuedAt = method === 'magic' ? details.issuedAt : undefined;
+    if (method === 'magic' && (!email || issuedAt === undefined)) return;
+    if (method === 'password' && intent.method === 'register') return;
+    const previousMagic = issuedAt === undefined ? [] : activeIntents().filter(pending =>
+      pending.method === 'magic' && pending.email === email);
+    if (issuedAt !== undefined && previousMagic.some(pending => (pending.issuedAt ?? 0) > issuedAt)) return;
     const updated: Intent = {
       ...intent,
-      email: intent.email && intent.accountId ? intent.email
-        : details.email ? normalizeEmail(details.email) : undefined,
-      accountId: details.accountId ?? intent.accountId,
+      method,
+      email: intent.email || email || undefined,
+      accountId: intent.accountId ?? details.accountId,
       nonce: details.nonce,
+      issuedAt,
     };
-    const destination = method === 'oauth' ? sessionStorage : localStorage;
-    const destinationKey = method === 'oauth' ? INTENT_KEY : method === 'magic' ? MAGIC_KEY : REGISTRATION_KEY;
-    if (store !== destination || key !== destinationKey) store.removeItem(key);
-    destination.setItem(destinationKey, JSON.stringify(updated));
-  } catch { /* Sign-in is independent of request prefill. */ }
+    localStorage.setItem(INTENT_PREFIX + ref, JSON.stringify(updated));
+    if (method === 'oauth') sessionStorage.setItem(TAB_REF_KEY, ref);
+    // The server replaces unused magic links for the same email.
+    for (const pending of previousMagic) {
+      if (pending.ref !== ref) localStorage.removeItem(INTENT_PREFIX + pending.ref);
+    }
+  });
 }
 
 export function oauthRequestIntent(nonce: string): string | undefined {
   try {
-    const intent = readIntent(sessionStorage, INTENT_KEY);
-    if (intent?.nonce === nonce) return intent.ref;
+    const ref = sessionStorage.getItem(TAB_REF_KEY);
+    if (ref) {
+      // This lookup is read-only. The callback rechecks the nonce under the lock.
+      const saved = JSON.parse(localStorage.getItem(INTENT_PREFIX + ref) || 'null') as Intent | null;
+      if (saved?.method === 'oauth' && saved.nonce === nonce) return ref;
+    }
   } catch { /* Storage is optional. */ }
 }
 
-export function magicRequestIntent(): string | undefined {
-  try {
-    return readIntent(localStorage, MAGIC_KEY)?.ref;
-  } catch { /* Storage is optional. */ }
-}
-
-export function verifiedRegistrationIntent(token: string): string | undefined {
+export async function verifiedRegistrationIntent(token: string): Promise<string | undefined> {
   // Call only after /auth/verify-email accepts the signed account token.
   const accountId = token.split(':', 1)[0];
-  try {
-    const intent = readIntent(localStorage, REGISTRATION_KEY);
-    if (intent?.accountId && intent.accountId === accountId) return intent.ref;
-  } catch { /* Storage is optional. */ }
+  return withIntentLock(() => activeIntents().find(intent =>
+    intent.method === 'register' && intent.accountId === accountId)?.ref);
+}
+
+function matchesAccount(intent: Intent, account: Account): boolean {
+  return (!intent.email || intent.email === normalizeEmail(account.email))
+    && (!intent.accountId || intent.accountId === account.id);
+}
+
+function restoreIntent(intent: Intent, account: Account, owner: number): void {
+  // Deletion retires the UUID for all copies. No operation can recreate that UUID.
+  localStorage.removeItem(INTENT_PREFIX + intent.ref);
+  ready = { accountId: account.id, target: intent.target, deadline: intent.deadline, owner };
 }
 
 export async function finishRequestIntent(
   ref: string | undefined,
-  method: 'password' | 'oauth' | 'magic',
+  method: 'password' | 'oauth',
   account: Account | null,
   returnPath: string,
   attempt?: string,
 ): Promise<string> {
-  if (!ref) return returnPath;
+  if (!ref || !account || !attempt || returnPath !== REQUEST_FORM_PATH) return returnPath;
   const owner = authSessionOwner();
-  const consume = () => {
-    const found = findIntent(ref);
-    if (!found) return;
-    const { intent, store, key } = found;
-    if (method === 'oauth' ? !attempt || intent.nonce !== attempt
-      : method === 'magic' ? key !== MAGIC_KEY
-        : Boolean(intent.nonce)) return;
-    store.removeItem(key);
-    if (returnPath !== REQUEST_FORM_PATH || !isAuthSessionOwner(owner) || !account
-      || (intent.email && intent.email !== normalizeEmail(account.email))
-      || (intent.accountId && intent.accountId !== account.id)
-      || (method === 'password' && (!attempt || normalizeEmail(attempt) !== normalizeEmail(account.email)))) return;
-    sessionStorage.setItem(READY_KEY, JSON.stringify({ ...intent, accountId: account.id }));
-  };
-  try {
-    // Shared email continuations can be opened in more than one tab.
-    if (navigator.locks) await navigator.locks.request(INTENT_KEY, consume);
-    else consume();
-  } catch { /* Land on the ordinary form if storage is unavailable. */ }
+  await withIntentLock(() => {
+    const intent = readIntent(ref);
+    if (!intent || !tabCanUse(intent) || !isAuthSessionOwner(owner) || !matchesAccount(intent, account)) return;
+    if (method === 'oauth' ? intent.method !== 'oauth' || intent.nonce !== attempt
+      : (intent.method !== 'password' && intent.method !== 'register')
+        || normalizeEmail(attempt) !== normalizeEmail(account.email)) return;
+    restoreIntent(intent, account, owner);
+  });
   return returnPath;
 }
 
+export async function finishMagicRequestIntent(account: Account, landedAt: number): Promise<boolean> {
+  const owner = authSessionOwner();
+  return (await withIntentLock(() => {
+    if (!isAuthSessionOwner(owner)) return false;
+    // The backend exposes the account only after verification, including any 2FA.
+    // The email token itself is opaque. Ignore requests made after this link landed.
+    const intent = activeIntents().find(intent => intent.method === 'magic' && intent.email
+      && intent.issuedAt !== undefined && intent.issuedAt <= landedAt && matchesAccount(intent, account));
+    if (!intent) return false;
+    restoreIntent(intent, account, owner);
+    return true;
+  })) ?? false;
+}
+
 export function takeRequestPrefill(accountId: string): string {
-  try {
-    const intent = readIntent(sessionStorage, READY_KEY);
-    sessionStorage.removeItem(READY_KEY);
-    if (intent?.accountId === accountId) return readRequestPrefillTarget(intent.target);
-  } catch { /* A missing prefill starts a blank form. */ }
-  return '';
+  const intent = ready;
+  ready = undefined;
+  if (!intent || intent.accountId !== accountId || intent.deadline <= Date.now() || !isAuthSessionOwner(intent.owner)) return '';
+  return readRequestPrefillTarget(intent.target);
 }
 
 export function clearRequestPrefill(): void {
+  ready = undefined;
   try {
-    discardRequestIntent(sessionStorage.getItem(TAB_REF_KEY) ?? undefined);
+    const ref = sessionStorage.getItem(TAB_REF_KEY);
     sessionStorage.removeItem(TAB_REF_KEY);
-    sessionStorage.removeItem(READY_KEY);
+    void discardRequestIntent(ref ?? undefined);
   } catch { /* Storage is optional. */ }
 }
