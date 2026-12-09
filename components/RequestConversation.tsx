@@ -226,7 +226,7 @@ function OwnedConversation({ requestId, requestStatus, buyerReplyCount, quoteRev
     {selectorError ? <><p role="alert">Private conversations are currently unavailable.</p><button className={button} onClick={refresh}>Reload conversations</button></> : !selector ? <p role="status">Loading conversations…</p> : closedWithoutBuyerThreads ? (
       requestStatus === 'closed' ? (
         <p role="status">
-          {buyerReplyCount === 0 ? 'No suppliers replied.' : <>
+          {buyerReplyCount === 0 ? 'No suppliers replied before this request closed.' : <>
             {buyerReplyCount !== undefined && 'Read supplier replies in the response list below. '}
             No private messages are available here.
           </>}

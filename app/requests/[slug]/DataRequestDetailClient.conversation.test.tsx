@@ -292,11 +292,11 @@ describe('closed buyer requests without readable private threads', () => {
 
     const conversation = within(screen.getByRole('region', { name: 'Private conversation' }));
     await conversation.findByText('No private messages are available here.');
-    expect(conversation.queryByText('No suppliers replied.')).toBeNull();
+    expect(conversation.queryByText('No suppliers replied before this request closed.')).toBeNull();
 
     await act(async () => resolveResponses([]));
 
-    expect(await conversation.findByText('No suppliers replied.')).toBeTruthy();
+    expect(await conversation.findByText('No suppliers replied before this request closed.')).toBeTruthy();
     expect(mocks.history).not.toHaveBeenCalled();
   });
 
@@ -333,7 +333,7 @@ describe('closed buyer requests without readable private threads', () => {
     render(<DataRequestDetailClient slug="example" initialRequest={closed} />);
 
     const conversation = within(screen.getByRole('region', { name: 'Private conversation' }));
-    await conversation.findByText('No suppliers replied.');
+    await conversation.findByText('No suppliers replied before this request closed.');
 
     await act(async () => {
       const { user } = useAuthStore.getState();
