@@ -60,12 +60,6 @@ async function mounted(strict = false, state = initialAuth()) {
     },
     '@/lib/marketplaceCategories': marketplaceCategories,
     '@/lib/request-prefill': require('../../../lib/request-prefill.ts'),
-    '@/lib/request-auth-return': {
-      beginRequestIntent: () => undefined,
-      clearRequestPrefill: () => {},
-      takeRequestPrefill: () => '',
-      requestAuthHref: (page) => page + '?redirect=%2Frequests%2Fnew',
-    },
     '@/api/data-requests': { createDataRequest: (data) => {
       // Normalize VM realm prototypes while preserving undefined payload fields.
       calls.push(structuredClone(data));

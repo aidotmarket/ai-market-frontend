@@ -3,7 +3,7 @@
 import { Suspense, useEffect, useState } from 'react';
 import Link from 'next/link';
 import { useSearchParams } from 'next/navigation';
-import { discardRequestIntent, requestAuthHref, verifiedRegistrationIntent } from '@/lib/request-auth-return';
+import { isRequestPrefillRegistration, REQUEST_FORM_PATH } from '@/lib/request-prefill';
 import { verifyEmail } from '@/api/auth';
 import { getConnectorStatus } from '@/api/connector-oauth';
 import { connectorRequestPath, initiateConnectorContinuation, readConnectorContinuation } from '@/lib/aim-data-continuation';
@@ -14,7 +14,6 @@ function VerifyEmailInner() {
   const [state, setState] = useState<'loading' | 'success' | 'error'>('loading');
   const [message, setMessage] = useState('');
   const [continuation, setContinuation] = useState('');
-  const [intent, setIntent] = useState<string>();
 
   useEffect(() => {
     if (!token) {
@@ -28,8 +27,7 @@ function VerifyEmailInner() {
         const saved = readConnectorContinuation();
         const redirect = saved ? connectorRequestPath(saved.request) : '';
         if (redirect) initiateConnectorContinuation(redirect);
-        setContinuation(redirect);
-        if (!redirect) setIntent(await verifiedRegistrationIntent(token));
+        setContinuation(redirect || (isRequestPrefillRegistration() ? REQUEST_FORM_PATH : ''));
         setState('success');
         setMessage(r?.message || 'Your email is verified.');
       })
@@ -48,13 +46,8 @@ function VerifyEmailInner() {
           <div className="rounded-lg bg-green-50 border border-green-200 px-4 py-6 text-sm text-green-700">
             <p className="font-medium mb-2">You&apos;re verified</p>
             <p>{message}</p>
-            {!continuation && !intent && <p>Return to the app you were connecting and start again.</p>}
-            <Link href={intent ? requestAuthHref('/login', intent) : continuation ? `/login?redirect=${encodeURIComponent(continuation)}` : '/login'} className="mt-4 inline-block font-medium underline">Sign in</Link>
-            {intent && (
-              <Link href="/listings" onClick={() => discardRequestIntent(intent)} className="mt-4 block underline">
-                Cancel data request
-              </Link>
-            )}
+            {!continuation && <p>Return to the app you were connecting and start again.</p>}
+            <Link href={continuation ? `/login?redirect=${encodeURIComponent(continuation)}` : '/login'} className="mt-4 inline-block font-medium underline">Sign in</Link>
           </div>
         )}
         {state === 'error' && (

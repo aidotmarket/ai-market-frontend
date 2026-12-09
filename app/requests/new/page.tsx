@@ -8,19 +8,21 @@ import { useToast } from '@/components/Toast';
 import { createDataRequest } from '@/api/data-requests';
 import { buyerRequestAnonymizationEnabled, ownerRequestHref } from '@/lib/buyer-request-publication';
 import { parseRequestCategories, REQUEST_CATEGORY_HINT } from '@/lib/marketplaceCategories';
-import { REQUEST_FORM_PATH, readRequestPrefill, requestPrefillHref } from '@/lib/request-prefill';
-import { beginRequestIntent, clearRequestPrefill, requestAuthHref, takeRequestPrefill } from '@/lib/request-auth-return';
+import {
+  REQUEST_FORM_PATH, REQUEST_SIGN_IN, readRequestPrefill,
+  storeRequestPrefill, takeRequestPrefill,
+} from '@/lib/request-prefill';
 import { AxiosError } from 'axios';
 import type { DataRequestUrgency } from '@/types';
 
-function SignInInvitation({ intent }: { intent?: string }) {
+function SignInInvitation({ withPrefill = false }: { withPrefill?: boolean }) {
   return (
     <div className="mx-auto max-w-2xl px-4 py-12 sm:px-6 lg:px-8">
       <h1 className="text-2xl font-bold text-gray-900">Post a data request</h1>
       <p className="mt-3 text-gray-600">Tell sellers what data you need. It's free, and sellers who have it come to you.</p>
       <div className="mt-6 flex flex-col items-start gap-4">
-        <Link href={requestAuthHref('/login', intent)} className="rounded-lg bg-[#3F51B5] px-4 py-2.5 text-sm font-medium text-white hover:bg-[#3545a0]">Sign in to post your request</Link>
-        <Link href={intent ? requestAuthHref('/register', intent) : '/register'} className="text-sm font-medium text-[#3F51B5] underline">Create a free account</Link>
+        <Link href={REQUEST_SIGN_IN} className="rounded-lg bg-[#3F51B5] px-4 py-2.5 text-sm font-medium text-white hover:bg-[#3545a0]">Sign in to post your request</Link>
+        <Link href={withPrefill ? '/register?redirect=%2Frequests%2Fnew' : '/register'} className="text-sm font-medium text-[#3F51B5] underline">Create a free account</Link>
       </div>
     </div>
   );
@@ -54,7 +56,7 @@ function RequestForm({ accountId, retireVisit }: {
   const [mounted, setMounted] = useState(false);
 
   const [description, setDescription] = useState('');
-  const [intent, setIntent] = useState<string | null>();
+  const [guestPrefill, setGuestPrefill] = useState<boolean>();
   const tookPrefill = useRef(false);
   const editedDescription = useRef(false);
   const canSave = Array.from(description.trim()).length >= 20;
@@ -75,7 +77,6 @@ function RequestForm({ accountId, retireVisit }: {
       const identity = state.isAuthenticated ? state.user?.id ?? null : null;
       if (owner.active && identity !== accountId) {
         owner.active = false;
-        clearRequestPrefill();
         // Also retire a batched A -> B -> A visit whose final React key is A.
         retireVisit();
       }
@@ -99,7 +100,8 @@ function RequestForm({ accountId, retireVisit }: {
       const restored = takeRequestPrefill(accountId);
       setDescription(prefill || restored);
     } else {
-      setIntent((prefill && beginRequestIntent(requestPrefillHref(prefill))) || null);
+      storeRequestPrefill(prefill);
+      setGuestPrefill(Boolean(prefill));
     }
   }, [hydrated, isLoading, isAuthenticated, accountId]);
 
@@ -114,10 +116,10 @@ function RequestForm({ accountId, retireVisit }: {
   }, [accountId, hydrated, isLoading]);
 
   useEffect(() => {
-    if (hydrated && !isLoading && !isAuthenticated && intent !== undefined) {
-      router.replace(requestAuthHref('/login', intent ?? undefined));
+    if (hydrated && !isLoading && !isAuthenticated && guestPrefill !== undefined) {
+      router.replace(REQUEST_SIGN_IN);
     }
-  }, [hydrated, isLoading, isAuthenticated, intent, router]);
+  }, [hydrated, isLoading, isAuthenticated, guestPrefill, router]);
 
   if (isLoading || !hydrated || (isAuthenticated && !accountId)) {
     return (
@@ -133,7 +135,7 @@ function RequestForm({ accountId, retireVisit }: {
   }
 
   if (!isAuthenticated) {
-    return <SignInInvitation intent={intent ?? undefined} />;
+    return <SignInInvitation withPrefill={guestPrefill} />;
   }
 
   async function handleSubmit(e: React.FormEvent) {
@@ -164,7 +166,6 @@ function RequestForm({ accountId, retireVisit }: {
       });
 
       if (!isCurrent()) return;
-      clearRequestPrefill();
       toast('Saved as a draft. Review it and publish when you\'re ready.', 'success');
       router.push(ownerRequestHref(result));
     } catch (err) {
@@ -216,9 +217,9 @@ function RequestForm({ accountId, retireVisit }: {
             rows={5}
             value={description}
             onChange={(e) => {
-            editedDescription.current = true;
-            setDescription(e.target.value);
-          }}
+              editedDescription.current = true;
+              setDescription(e.target.value);
+            }}
             placeholder="Describe the data you need, how you will use it, and any requirements."
             className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#3F51B5]"
           />

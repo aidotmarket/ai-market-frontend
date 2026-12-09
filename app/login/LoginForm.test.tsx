@@ -89,7 +89,7 @@ it('offers email sign-in/sign-up without promising delivery on a generic 200', a
   expect(await screen.findByText(/Email link requested for new-customer@example.test/)).toBeTruthy();
   expect(screen.getByText(/If it does not arrive, try again or continue with Google/)).toBeTruthy();
   expect(screen.queryByText(/we sent/i)).toBeNull();
-  expect(consumeRequestAuthReturn('email', '/listings', 'new-customer@example.test')).toBe(request);
+  expect(consumeRequestAuthReturn('email', '/listings')).toBe(request);
   fireEvent.click(screen.getByRole('button', { name: 'Use password instead' }));
   expect(screen.getByLabelText('Password')).toBeTruthy();
 });

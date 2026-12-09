@@ -22,7 +22,7 @@ export function validateRedirect(
   if (CONNECTOR_CONTINUATION.test(redirect)) return redirect;
   if (PENDING_ACTION_CONTINUATION.test(redirect)) return redirect;
   // Request prefill travels through the editor, outside auth redirects.
-  const requestPrefill = /^\/requests\/new\/?#q=/;
+  const requestPrefill = /^\/requests\/new\/?(?:\?[^#]*)?#q=/;
 
   // Decode iteratively to handle double-encoding
   let decoded = redirect;
@@ -62,4 +62,9 @@ export function validateListingRedirect(
   } catch {
     return '';
   }
+}
+
+/** Preserve opaque continuations while stripping request prefill from auth links. */
+export function withoutRequestPrefillRedirect(path: string | null): string | null {
+  return path && validateRedirect(path, '') === '/requests/new' ? '/requests/new' : path;
 }

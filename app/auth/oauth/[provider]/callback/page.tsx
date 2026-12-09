@@ -1,10 +1,10 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useParams, useSearchParams, useRouter } from 'next/navigation';
 import { resumeAuthContinuation } from '@/lib/aim-data-continuation';
-import { REQUEST_FORM_PATH } from '@/lib/request-prefill';
-import { consumeRequestAuthReturn, discardRequestIntent, finishRequestIntent, oauthRequestIntent } from '@/lib/request-auth-return';
+import { clearRequestPrefill, isRequestPrefillOAuth, REQUEST_FORM_PATH } from '@/lib/request-prefill';
+import { consumeRequestAuthReturn } from '@/lib/request-auth-return';
 import TwoFactorChallenge from '@/components/TwoFactorChallenge';
 import { useAuthStore } from '@/store/auth';
 
@@ -16,21 +16,18 @@ export default function OAuthCallbackPage() {
   const pendingTwoFactor = useAuthStore((s) => s.pendingTwoFactor);
   const [error] = useState('');
   const calledRef = useRef(false);
-  const attempt = useRef<{ ref: string; nonce: string } | null>(null);
-  const finish = async () => {
-    const current = attempt.current;
-    const returnPath = consumeRequestAuthReturn('oauth', resumeAuthContinuation(current ? REQUEST_FORM_PATH : null));
-    if (!current) {
-      router.replace(returnPath);
-      return;
-    }
-    const { user, isAuthenticated } = useAuthStore.getState();
-    router.replace(await finishRequestIntent(current.ref, 'oauth', isAuthenticated ? user : null, returnPath, current.nonce));
-  };
+  const requestPrefill = useRef(false);
+
+  const finish = useCallback(() => {
+    router.replace(requestPrefill.current
+      ? REQUEST_FORM_PATH
+      : consumeRequestAuthReturn('oauth', resumeAuthContinuation()));
+  }, [router]);
 
   useEffect(() => {
     if (calledRef.current) return;
     calledRef.current = true;
+    requestPrefill.current = isRequestPrefillOAuth();
 
     const provider = params.provider as string;
     const code = searchParams.get('code');
@@ -38,25 +35,23 @@ export default function OAuthCallbackPage() {
     const nonce = sessionStorage.getItem('oauth_nonce');
     sessionStorage.removeItem('oauth_nonce');
 
-    const ref = nonce ? oauthRequestIntent(nonce) : undefined;
     if (!code || !state || !nonce) {
-      void discardRequestIntent(ref, nonce ?? undefined);
+      if (requestPrefill.current) clearRequestPrefill();
       router.replace('/login?error=oauth_failed');
       return;
     }
 
-    if (ref) attempt.current = { ref, nonce };
     oauthLogin(provider, code, state, nonce)
       .then((result) => {
         if (!result.requiresTwoFactor) {
-          void finish();
+          finish();
         }
       })
       .catch(() => {
-        void discardRequestIntent(ref, nonce ?? undefined);
+        if (requestPrefill.current) clearRequestPrefill();
         router.replace('/login?error=oauth_failed');
       });
-  }, [params.provider, searchParams, router, oauthLogin]);
+  }, [params.provider, searchParams, router, oauthLogin, finish]);
 
   if (error) {
     return (
@@ -72,10 +67,7 @@ export default function OAuthCallbackPage() {
   if (pendingTwoFactor) {
     return (
       <div className="flex min-h-[calc(100vh-10rem)] items-center justify-center px-4">
-        <TwoFactorChallenge onVerified={finish} onAbandoned={attempt.current?.ref ? () => {
-          const current = attempt.current;
-          if (current) void discardRequestIntent(current.ref, current.nonce);
-        } : undefined} />
+        <TwoFactorChallenge onVerified={finish} />
       </div>
     );
   }

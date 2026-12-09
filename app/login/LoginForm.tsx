@@ -11,13 +11,9 @@ import OAuthButtons, { startProviderOAuth } from '@/components/OAuthButtons';
 import TwoFactorChallenge from '@/components/TwoFactorChallenge';
 import { requestMagicLink, resendVerification } from '@/api/auth';
 import { getConnectorStatus } from '@/api/connector-oauth';
-import {
-  discardRequestIntent, finishRequestIntent, prepareRequestIntent, requestAuthHref,
-  requestIntentRef, saveRequestAuthReturn,
-} from '@/lib/request-auth-return';
-import { authSessionOwner, isAuthSessionOwner } from '@/lib/auth-session-owner';
-import { REQUEST_FORM_PATH } from '@/lib/request-prefill';
-import { PENDING_ACTION_CONTINUATION, validateRedirect } from '@/lib/redirect';
+import { clearRequestPrefill, hasRequestPrefill } from '@/lib/request-prefill';
+import { saveRequestAuthReturn } from '@/lib/request-auth-return';
+import { PENDING_ACTION_CONTINUATION, withoutRequestPrefillRedirect } from '@/lib/redirect';
 
 export default function LoginForm() {
   const router = useRouter();
@@ -39,12 +35,9 @@ export default function LoginForm() {
   const [connectorStatusLoaded, setConnectorStatusLoaded] = useState(false);
 
   const autoStarted = useRef(false);
-  const passwordAttempt = useRef<{ ref: string; email: string } | null>(null);
-  const rawRedirect = searchParams.get('redirect');
-  const validatedRedirect = validateRedirect(rawRedirect, '');
-  const redirect = validatedRedirect === REQUEST_FORM_PATH ? REQUEST_FORM_PATH : validatedRedirect && rawRedirect;
-  const intent = requestIntentRef(rawRedirect, searchParams.get('request_intent'));
+  const abandonedPrefill = useRef(false);
   const providerHint = searchParams.get('provider');
+  const redirect = withoutRequestPrefillRedirect(searchParams.get('redirect'));
   const awaitingProviderHydration = !hydrated && (providerHint === 'google' || providerHint === 'github');
 
   useEffect(() => {
@@ -63,21 +56,20 @@ export default function LoginForm() {
       || (provider !== 'google' && provider !== 'github')
       ) return;
     autoStarted.current = true;
-    startProviderOAuth(provider, searchParams.get('redirect')).catch(() => {
+    startProviderOAuth(provider, redirect).catch(() => {
       setError(`Failed to connect to ${provider === 'google' ? 'Google' : 'GitHub'}. Please try again.`);
     });
-  }, [connectorStatusLoaded, hydrated, isAuthenticated, searchParams]);
+  }, [connectorStatusLoaded, hydrated, isAuthenticated, searchParams, redirect]);
 
   useEffect(() => {
-    if (passwordAttempt.current || !hydrated || !isAuthenticated || (!connectorStatusLoaded && !(aimDataEnabled() && readContinuation()))) return;
+    if (!hydrated || !isAuthenticated || (!connectorStatusLoaded && !(aimDataEnabled() && readContinuation()))) return;
     if (searchParams.get('reauth') === 'aim-data' && readContinuation()) return;
     if (searchParams.get('reauth') === 'connector' && readConnectorContinuation()) return;
     if (searchParams.get('reauth') === 'pending-action' && PENDING_ACTION_CONTINUATION.test(searchParams.get('redirect') || '')) return;
 
-    discardRequestIntent(intent);
     const redirectTo = resumeAuthContinuation(searchParams.get('redirect'), '/dashboard');
     router.replace(redirectTo);
-  }, [connectorStatusLoaded, hydrated, isAuthenticated, router, searchParams, intent]);
+  }, [connectorStatusLoaded, hydrated, isAuthenticated, router, searchParams]);
 
   useEffect(() => {
     const visible = async () => {
@@ -122,22 +114,25 @@ export default function LoginForm() {
     try {
       if (loginMode === 'magic-link') {
         setMagicLinkRequestedFor('');
-        const issuedAt = Date.now();
-        if (intent) await prepareRequestIntent(intent, 'magic', { email, issuedAt });
-        else saveRequestAuthReturn('email', rawRedirect, email);
+        if (hasRequestPrefill()) {
+          abandonedPrefill.current = true;
+          clearRequestPrefill();
+        }
+        if (!abandonedPrefill.current) saveRequestAuthReturn('email', redirect);
         await requestMagicLink(email, 'register');
         setMagicLinkRequestedFor(email);
         toast('Email link requested', 'success');
       } else {
-        passwordAttempt.current = intent ? { ref: intent, email } : null;
         const result = await login(email, password);
         if (result.requiresTwoFactor) {
           return;
         }
-        await finishPasswordLogin();
+        toast('Logged in successfully', 'success');
+        if (!(aimDataEnabled() && readContinuation())) await getConnectorStatus().catch(() => false);
+        const redirectTo = resumeAuthContinuation(searchParams.get('redirect'), '/listings');
+        router.replace(redirectTo);
       }
     } catch (err) {
-      passwordAttempt.current = null;
       if (err instanceof AxiosError) {
         if (loginMode === 'magic-link') {
           setError(err.response?.status === 429 ? 'Too many requests. Try again in a minute.' : 'Could not request an email link. Please try again.');
@@ -157,19 +152,11 @@ export default function LoginForm() {
     }
   };
 
-  const finishPasswordLogin = async () => {
+  const handleTwoFactorVerified = async () => {
     toast('Logged in successfully', 'success');
-    const owner = authSessionOwner();
-    const attempt = passwordAttempt.current;
     if (!(aimDataEnabled() && readContinuation())) await getConnectorStatus().catch(() => false);
-    const redirectTo = resumeAuthContinuation(rawRedirect, '/listings');
-    if (!attempt) {
-      router.replace(redirectTo);
-      return;
-    }
-    const { user, isAuthenticated } = useAuthStore.getState();
-    router.replace(await finishRequestIntent(attempt.ref, 'password',
-      isAuthenticated && isAuthSessionOwner(owner) ? user : null, redirectTo, attempt.email));
+    const redirectTo = resumeAuthContinuation(searchParams.get('redirect'), '/listings');
+    router.replace(redirectTo);
   };
 
   const switchToMagicLink = () => {
@@ -189,9 +176,7 @@ export default function LoginForm() {
     <div className="flex min-h-[calc(100vh-10rem)] items-center justify-center px-4">
       <div className="w-full max-w-md">
         {pendingTwoFactor ? (
-          <TwoFactorChallenge onVerified={finishPasswordLogin} onAbandoned={intent ? () => {
-            passwordAttempt.current = null;
-          } : undefined} />
+          <TwoFactorChallenge onVerified={handleTwoFactorVerified} />
         ) : (
           <>
         <h1 className="text-2xl font-bold text-center mb-8">Log in to ai.market</h1>
@@ -220,7 +205,7 @@ export default function LoginForm() {
           </div>
         )}
 
-        {awaitingProviderHydration ? <p role="status">Preparing sign-in…</p> : <OAuthButtons mode="login" redirect={rawRedirect} intent={intent} email={email} />}
+        {awaitingProviderHydration ? <p role="status">Preparing sign-in…</p> : <OAuthButtons mode="login" redirect={redirect} />}
 
         <form onSubmit={handleSubmit} noValidate className="space-y-4">
           {error && (
@@ -314,15 +299,10 @@ export default function LoginForm() {
 
         <p className="mt-6 text-center text-sm text-gray-500">
           Don&apos;t have an account?{' '}
-          <Link href={intent ? requestAuthHref('/register', intent) : redirect ? `/register?redirect=${encodeURIComponent(redirect)}` : '/register'} className="text-[#3F51B5] hover:underline">
+          <Link href={redirect ? `/register?redirect=${encodeURIComponent(redirect)}` : '/register'} className="text-[#3F51B5] hover:underline">
             Sign up
           </Link>
         </p>
-        {intent && (
-          <Link href="/listings" onClick={() => discardRequestIntent(intent)} className="mt-4 block text-center text-sm text-[#3F51B5] underline">
-            Cancel data request
-          </Link>
-        )}
           </>
         )}
       </div>

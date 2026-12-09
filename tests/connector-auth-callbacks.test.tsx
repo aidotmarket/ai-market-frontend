@@ -9,7 +9,6 @@ import { verifyEmail } from '@/api/auth';
 import { connectorRequestPath, initiateConnectorContinuation, readConnectorContinuation, saveConnectorContinuation, setConnectorStatus } from '@/lib/aim-data-continuation';
 import { consumeRequestAuthReturn, saveRequestAuthReturn } from '@/lib/request-auth-return';
 
-const email = 'buyer@example.test';
 const navigation = vi.hoisted(() => ({ replace: vi.fn(), provider: 'google', query: new URLSearchParams() }));
 const auth = vi.hoisted(() => ({
   oauthLogin: vi.fn(), magicLinkVerify: vi.fn(), pendingTwoFactor: null as null | { preAuthToken: string; expiresAt: number },
@@ -19,11 +18,7 @@ vi.mock('next/navigation', () => ({
   useParams: () => ({ provider: navigation.provider }),
   useSearchParams: () => navigation.query,
 }));
-vi.mock('@/store/auth', () => ({
-  useAuthStore: Object.assign(<T,>(selector: (state: typeof auth) => T) => selector(auth), {
-    getState: () => ({ isAuthenticated: true, user: { id: 'buyer', email } }),
-  }),
-}));
+vi.mock('@/store/auth', () => ({ useAuthStore: <T,>(selector: (state: typeof auth) => T) => selector(auth) }));
 vi.mock('@/components/TwoFactorChallenge', () => ({
   default: ({ onVerified }: { onVerified: () => void }) => <button onClick={onVerified}>Finish 2FA</button>,
 }));
@@ -50,14 +45,14 @@ afterEach(() => cleanup());
 
 const customerRequest = '/requests/i-need-an-entirely-synthetic-retail-sales-dataset-to-test-a-sales-292929f3?reply=1';
 it.each(['oauth', 'email'] as const)('returns to the customer request after %s verification', async (method) => {
-  saveRequestAuthReturn(method, customerRequest, email);
+  saveRequestAuthReturn(method, customerRequest);
   if (method === 'oauth') render(<OAuthCallbackPage />);
   else { sessionStorage.clear(); render(<MagicLinkVerifyPage />); }
   await waitFor(() => expect(navigation.replace).toHaveBeenCalledWith(customerRequest));
 });
 
 it.each(['oauth', 'email'] as const)('retains the customer request until %s MFA completes', async (method) => {
-  saveRequestAuthReturn(method, customerRequest, email);
+  saveRequestAuthReturn(method, customerRequest);
   auth.pendingTwoFactor = { preAuthToken: 'pre-auth', expiresAt: Date.now() + 60_000 };
   const verify = method === 'oauth' ? auth.oauthLogin : auth.magicLinkVerify;
   verify.mockResolvedValue({ requiresTwoFactor: true });
@@ -66,7 +61,7 @@ it.each(['oauth', 'email'] as const)('retains the customer request until %s MFA 
   await waitFor(() => expect(verify).toHaveBeenCalled());
   expect(navigation.replace).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole('button', { name: 'Finish 2FA' }));
-  await waitFor(() => expect(navigation.replace).toHaveBeenCalledWith(customerRequest));
+  expect(navigation.replace).toHaveBeenCalledWith(customerRequest);
 });
 
 it('still refuses OAuth without the origin-local nonce', async () => {
@@ -105,7 +100,7 @@ it.each(['oauth', 'magic'])('resumes an initiated connector after %s two-factor 
   if (method === 'oauth') render(<OAuthCallbackPage />);
   else render(<MagicLinkVerifyPage />);
   fireEvent.click(screen.getByRole('button', { name: 'Finish 2FA' }));
-  await waitFor(() => expect(navigation.replace).toHaveBeenCalledWith(path));
+  expect(navigation.replace).toHaveBeenCalledWith(path);
 });
 
 it('marks the connector request when email verification hands off to login', async () => {
@@ -117,14 +112,14 @@ it('marks the connector request when email verification hands off to login', asy
 
 const handoff = `/checkout/h/${'a'.repeat(42)}A`;
 it.each(['oauth', 'email'] as const)('returns to the handoff once after %s verification', async method => {
-  saveRequestAuthReturn(method, handoff, email);
+  saveRequestAuthReturn(method, handoff);
   if (method === 'oauth') render(<OAuthCallbackPage />);
   else { sessionStorage.clear(); render(<MagicLinkVerifyPage />); }
   await waitFor(() => expect(navigation.replace).toHaveBeenCalledExactlyOnceWith(handoff));
-  expect(consumeRequestAuthReturn(method, '/listings', email)).toBe('/listings');
+  expect(consumeRequestAuthReturn(method, '/listings')).toBe('/listings');
 });
 it.each(['oauth', 'email'] as const)('keeps the handoff local until %s 2FA finishes', async method => {
-  saveRequestAuthReturn(method, handoff, email);
+  saveRequestAuthReturn(method, handoff);
   auth.pendingTwoFactor = { preAuthToken: 'pre-auth', expiresAt: Date.now() + 60_000 };
   const verify = method === 'oauth' ? auth.oauthLogin : auth.magicLinkVerify;
   verify.mockResolvedValue({ requiresTwoFactor: true });
@@ -133,6 +128,6 @@ it.each(['oauth', 'email'] as const)('keeps the handoff local until %s 2FA finis
   expect(navigation.replace).not.toHaveBeenCalled();
   expect(JSON.stringify(verify.mock.calls)).not.toContain(handoff);
   fireEvent.click(screen.getByRole('button', { name: 'Finish 2FA' }));
-  await waitFor(() => expect(navigation.replace).toHaveBeenCalledExactlyOnceWith(handoff));
-  expect(consumeRequestAuthReturn(method, '/listings', email)).toBe('/listings');
+  expect(navigation.replace).toHaveBeenCalledExactlyOnceWith(handoff);
+  expect(consumeRequestAuthReturn(method, '/listings')).toBe('/listings');
 });

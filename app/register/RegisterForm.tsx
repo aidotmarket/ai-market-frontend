@@ -5,10 +5,10 @@ import Link from 'next/link';
 import { useSearchParams } from 'next/navigation';
 import { useAuthStore } from '@/store/auth';
 import { useToast } from '@/components/Toast';
-import { validateListingRedirect, validateRedirect } from '@/lib/redirect';
+import { validateListingRedirect, validateRedirect, withoutRequestPrefillRedirect } from '@/lib/redirect';
 import { connectorRequestPath, initiateConnectorContinuation, readConnectorContinuation } from '@/lib/aim-data-continuation';
+import { startRequestPrefillStep } from '@/lib/request-prefill';
 import { AxiosError } from 'axios';
-import { discardRequestIntent, prepareRequestIntent, requestAuthHref, requestIntentRef } from '@/lib/request-auth-return';
 import OAuthButtons from '@/components/OAuthButtons';
 import VersionedTermsCopy from '@/components/legal/VersionedTermsCopy';
 import { CARD_REGISTER_CHECKOUT } from '@/components/legal/terms12Copy';
@@ -18,8 +18,7 @@ export default function RegisterForm() {
   const register = useAuthStore((s) => s.register);
   const { toast } = useToast();
 
-  const rawRedirect = searchParams.get('redirect');
-  const intent = requestIntentRef(rawRedirect, searchParams.get('request_intent'));
+  const rawRedirect = withoutRequestPrefillRedirect(searchParams.get('redirect'));
   let validatedRedirect = '';
   try {
     validatedRedirect = validateRedirect(rawRedirect, '');
@@ -37,7 +36,7 @@ export default function RegisterForm() {
   useEffect(() => {
     initiateConnectorContinuation(continuationRedirect);
   }, [continuationRedirect]);
-  const loginHref = intent ? requestAuthHref('/login', intent) : continuationRedirect
+  const loginHref = continuationRedirect
     ? `/login?redirect=${encodeURIComponent(continuationRedirect)}`
     : '/login';
 
@@ -62,8 +61,8 @@ export default function RegisterForm() {
     }
 
     try {
-      const account = await register(email, password, firstName || undefined, lastName || undefined, 'buyer', undefined);
-      if (account) await prepareRequestIntent(intent, 'register', { email, accountId: account.id });
+      await register(email, password, firstName || undefined, lastName || undefined, 'buyer', undefined);
+      startRequestPrefillStep('registration');
       toast('Account created. Check your email to verify your account.', 'success');
       setVerifySentTo(email);
     } catch (err) {
@@ -84,7 +83,7 @@ export default function RegisterForm() {
 
         {searchParams.get('redirect')?.includes('/requests/new') && (
           <div className="rounded-lg bg-[#E8EAF6] border border-[#C5CAE9] px-4 py-3 text-sm text-[#3F51B5] mb-4">
-            We need an account so we can reach out to you with offers that match your requirements. After you verify your email and sign in, you can review and save your draft.
+            We need an account so we can reach out to you with offers that match your requirements. After sign-up, allAI will walk you through submitting a data request to the marketplace.
           </div>
         )}
 
@@ -101,7 +100,7 @@ export default function RegisterForm() {
           </div>
         )}
 
-        <OAuthButtons mode="register" redirect={rawRedirect} intent={intent} email={email} />
+        <OAuthButtons mode="register" redirect={rawRedirect} />
 
         <form onSubmit={handleSubmit} className="space-y-4">
           {error && (
@@ -220,11 +219,6 @@ export default function RegisterForm() {
             Sign in
           </Link>
         </p>
-        {intent && (
-          <Link href="/listings" onClick={() => discardRequestIntent(intent)} className="mt-4 block text-center text-sm text-[#3F51B5] underline">
-            Cancel data request
-          </Link>
-        )}
       </div>
     </div>
   );

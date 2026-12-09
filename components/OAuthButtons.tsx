@@ -3,14 +3,12 @@
 import { customerActionError } from '@/lib/customerMessages';
 import { useState, useSyncExternalStore } from 'react';
 import * as authApi from '@/api/auth';
-import { REQUEST_FORM_PATH } from '@/lib/request-prefill';
-import { oauthRequestEmail, prepareRequestIntent, saveRequestAuthReturn } from '@/lib/request-auth-return';
+import { REQUEST_FORM_PATH, startRequestPrefillStep } from '@/lib/request-prefill';
+import { saveRequestAuthReturn } from '@/lib/request-auth-return';
 
 interface OAuthButtonsProps {
   mode: 'login' | 'register';
   redirect?: string | null;
-  intent?: string;
-  email?: string;
 }
 
 type Provider = 'google' | 'github';
@@ -24,16 +22,16 @@ const subscribe = (listener: () => void) => {
 const getSnapshot = () => loadingProvider;
 const getServerSnapshot = () => null;
 
-export function startProviderOAuth(provider: Provider, redirect?: string | null, intent?: string, email?: string): Promise<void> {
+export function startProviderOAuth(provider: Provider, redirect?: string | null): Promise<void> {
   if (providerStart) return providerStart;
   loadingProvider = provider;
   // Install the shared flight before invoking the API or notifying subscribers.
   providerStart = Promise.resolve().then(async () => {
-    const expectedEmail = intent && await oauthRequestEmail(intent, email);
     const data = await authApi.oauthAuthorize(provider);
-    await prepareRequestIntent(intent, 'oauth', { email: expectedEmail, nonce: data.nonce });
     sessionStorage.setItem('oauth_nonce', data.nonce);
-    saveRequestAuthReturn('oauth', intent ? REQUEST_FORM_PATH : redirect);
+    if (redirect !== REQUEST_FORM_PATH || !startRequestPrefillStep('oauth')) {
+      saveRequestAuthReturn('oauth', redirect);
+    }
     window.location.href = data.authorization_url;
   }).catch((error) => {
     providerStart = null;
@@ -46,14 +44,14 @@ export function startProviderOAuth(provider: Provider, redirect?: string | null,
   return providerStart;
 }
 
-export default function OAuthButtons({ mode, redirect, intent, email }: OAuthButtonsProps) {
+export default function OAuthButtons({ mode, redirect }: OAuthButtonsProps) {
   const loadingProvider = useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
   const [error, setError] = useState('');
 
   const handleOAuth = async (provider: 'google' | 'github') => {
     setError('');
     try {
-      await startProviderOAuth(provider, redirect, intent, email);
+      await startProviderOAuth(provider, redirect);
     } catch {
       setError(customerActionError(`sign in with ${provider === 'google' ? 'Google' : 'GitHub'}`));
     }
