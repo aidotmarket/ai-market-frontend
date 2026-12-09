@@ -36,7 +36,7 @@ describe('MarketplaceListingCard', () => {
     }).json();
     const html = renderToStaticMarkup(<MarketplaceListingCard listing={listing} />);
     expect(html).toContain('7 views');
-    expect(html).toContain('Listing ratings and sales counts aren&#x27;t shown here.');
+    expect(html).not.toContain('Listing ratings and sales counts aren&#x27;t shown here.');
     expect(html).not.toContain('No ratings or sales yet');
   });
 
