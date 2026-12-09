@@ -5,10 +5,11 @@ import type {ListingDocument} from '@/types/listingDocuments';
 import { formatPublishedDate } from '@/lib/format';
 import type { ListingDetail, PublicSourceReference } from '@/types';
 
-export default function PublicSourceReferencePage({ listing, reference, emitJsonLd, documents = [] }: {
+export default function PublicSourceReferencePage({ listing, reference, emitJsonLd, breadcrumbHref, documents = [] }: {
   listing: ListingDetail;
   reference: PublicSourceReference | null;
   emitJsonLd: boolean;
+  breadcrumbHref: string;
   documents?: ListingDocument[];
 }) {
   const description = 'summary' in listing ? listing.summary ?? undefined : listing.description;
@@ -25,7 +26,7 @@ export default function PublicSourceReferencePage({ listing, reference, emitJson
     {jsonld && <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: JSON.stringify(jsonld).replace(/</g, '\\u003c') }} />}
     <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8 py-8">
       <nav className="text-sm text-gray-500 mb-6">
-        <Link href="/listings" className="hover:text-gray-700">Listings</Link>
+        <Link href={breadcrumbHref} className="hover:text-gray-700">Listings</Link>
         <span className="mx-2">/</span><span className="text-gray-900">{listing.title}</span>
       </nav>
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">

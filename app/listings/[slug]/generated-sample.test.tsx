@@ -3,6 +3,7 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { within } from '@testing-library/react';
+import { headers } from 'next/headers';
 
 vi.mock('next/headers', () => ({ headers: vi.fn(async () => new Headers()) }));
 
@@ -46,6 +47,15 @@ function assertNoCommercialMounts() {
   }
 }
 describe('actual public sample detail SSR and metadata', () => {
+  it.each([
+    ['https://ai.market/search?q=rain%20%26%20wind&data_type=csv', '/search?q=rain%20%26%20wind&data_type=csv'],
+    ['https://ai.market.example/search?q=rain&data_type=csv', '/listings'],
+  ])('sets the Listings breadcrumb from referrer %s to %s', async (referrer, href) => {
+    vi.mocked(headers).mockResolvedValueOnce(new Headers({ referer: referrer }));
+    const page = await render();
+    expect(page.getByRole('link', { name: 'Listings' }).getAttribute('href')).toBe(href);
+  });
+
   it('omits all seller copy even with a retained seller presentation', async () => {
     await render(sampleFixture({ publisher: {
       schema_version: 'seller-presentation-v1', kind: 'marketplace', display_name: 'Synthetic seller business',
