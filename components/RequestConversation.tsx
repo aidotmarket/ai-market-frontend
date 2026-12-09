@@ -1,5 +1,6 @@
 'use client';
 
+import Link from 'next/link';
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { useAuthStore } from '@/store/auth';
 import { authSessionOwner, isAuthSessionOwner, subscribeAuthSessionOwner } from '@/lib/auth-session-owner';
@@ -226,7 +227,11 @@ function OwnedConversation({ requestId, requestStatus, buyerReplyCount, quoteRev
     {selectorError ? <><p role="alert">Private conversations are currently unavailable.</p><button className={button} onClick={refresh}>Reload conversations</button></> : !selector ? <p role="status">Loading conversations…</p> : closedWithoutBuyerThreads ? (
       requestStatus === 'closed' ? (
         <p role="status">
-          {buyerReplyCount === 0 ? 'No suppliers replied.' : <>
+          {buyerReplyCount === 0 ? <>
+            <span>No suppliers replied.</span>{' '}
+            This request is closed, so no new replies can arrive. To ask again,{' '}
+            <Link href="/requests/new" className="text-[#3F51B5] underline">post a new data request</Link>.
+          </> : <>
             {buyerReplyCount !== undefined && 'Read supplier replies in the response list below. '}
             No private messages are available here.
           </>}

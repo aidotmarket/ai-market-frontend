@@ -278,6 +278,8 @@ it('keeps quote-card hrefs current across same-page history and native modified 
 
 describe('closed buyer requests without readable private threads', () => {
   const closed = { ...request, status: 'closed', response_count: 0 } as const;
+  const noNewReplies = 'This request is closed, so no new replies can arrive.';
+  const postNewRequest = { name: 'post a new data request' };
 
   beforeEach(() => {
     mocks.get.mockResolvedValue(closed);
@@ -292,12 +294,27 @@ describe('closed buyer requests without readable private threads', () => {
 
     const conversation = within(screen.getByRole('region', { name: 'Private conversation' }));
     await conversation.findByText('No private messages are available here.');
-    expect(conversation.queryByText('No suppliers replied.')).toBeNull();
+    expect(conversation.queryByText(noNewReplies, { exact: false })).toBeNull();
 
     await act(async () => resolveResponses([]));
 
-    expect(await conversation.findByText('No suppliers replied.')).toBeTruthy();
+    const link = await conversation.findByRole('link', postNewRequest);
+    expect(link.getAttribute('href')).toBe('/requests/new');
+    expect(conversation.getByRole('status').textContent).toBe(`No suppliers replied. ${noNewReplies} To ask again, post a new data request.`);
     expect(mocks.history).not.toHaveBeenCalled();
+  });
+
+  it('omits the closed notice for an open request with no supplier replies', async () => {
+    const open = { ...request, response_count: 0 };
+    mocks.get.mockResolvedValue(open);
+    mocks.responses.mockResolvedValue([]);
+
+    await act(async () => { render(<DataRequestDetailClient slug="example" initialRequest={open} />); });
+
+    const conversation = within(screen.getByRole('region', { name: 'Private conversation' }));
+    expect(conversation.getByText('No private conversations are available to you.')).toBeTruthy();
+    expect(conversation.queryByText(noNewReplies, { exact: false })).toBeNull();
+    expect(conversation.queryByRole('link', postNewRequest)).toBeNull();
   });
 
   it('points to the supplier reply below when its private thread is unavailable', async () => {
@@ -307,6 +324,8 @@ describe('closed buyer requests without readable private threads', () => {
 
     const conversation = within(await screen.findByRole('region', { name: 'Private conversation' }));
     expect(await conversation.findByText('Read supplier replies in the response list below. No private messages are available here.')).toBeTruthy();
+    expect(conversation.queryByText(noNewReplies, { exact: false })).toBeNull();
+    expect(conversation.queryByRole('link', postNewRequest)).toBeNull();
     expect(screen.getByRole('heading', { name: '1 response' })).toBeTruthy();
     expect(screen.getByText(response.proposal)).toBeTruthy();
     expect(conversation.queryByRole('combobox')).toBeNull();
@@ -333,7 +352,7 @@ describe('closed buyer requests without readable private threads', () => {
     render(<DataRequestDetailClient slug="example" initialRequest={closed} />);
 
     const conversation = within(screen.getByRole('region', { name: 'Private conversation' }));
-    await conversation.findByText('No suppliers replied.');
+    await conversation.findByRole('link', postNewRequest);
 
     await act(async () => {
       const { user } = useAuthStore.getState();
