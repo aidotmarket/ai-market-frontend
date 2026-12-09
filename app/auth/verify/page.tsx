@@ -5,6 +5,7 @@ import { useRouter, useSearchParams } from 'next/navigation';
 import { resumeAuthContinuation } from '@/lib/aim-data-continuation';
 import { REQUEST_FORM_PATH } from '@/lib/request-prefill';
 import { consumeRequestAuthReturn, finishMagicRequestIntent } from '@/lib/request-auth-return';
+import { authSessionOwner, isAuthSessionOwner } from '@/lib/auth-session-owner';
 import TwoFactorChallenge from '@/components/TwoFactorChallenge';
 import { useAuthStore } from '@/store/auth';
 
@@ -17,14 +18,19 @@ function MagicLinkVerifyContent() {
   const landedAt = useRef(0);
   const finish = async () => {
     if (!landedAt.current) return;
-    const continuation = consumeRequestAuthReturn('email', resumeAuthContinuation(null, ''));
-    if (continuation || !navigator.locks) {
-      router.replace(continuation || '/listings');
+    const owner = authSessionOwner();
+    const { user, isAuthenticated } = useAuthStore.getState();
+    const continuation = resumeAuthContinuation(null, '');
+    if (isAuthenticated && user) {
+      if (!continuation && await finishMagicRequestIntent(user, landedAt.current)) {
+        router.replace(REQUEST_FORM_PATH);
+        return;
+      }
+      if (!isAuthSessionOwner(owner) || !landedAt.current) return;
+      router.replace(consumeRequestAuthReturn('email', continuation || '/listings', user.email));
       return;
     }
-    const { user, isAuthenticated } = useAuthStore.getState();
-    const restored = isAuthenticated && user && await finishMagicRequestIntent(user, landedAt.current);
-    router.replace(restored ? REQUEST_FORM_PATH : '/listings');
+    router.replace(continuation || '/listings');
   };
 
   useEffect(() => {

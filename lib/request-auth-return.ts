@@ -24,18 +24,28 @@ function safeRequestPath(path?: string | null): string {
 // Email links may open in a new tab. Confirmation tokens still require the owner session.
 const storage = (method: Method) => method === 'email' ? localStorage : sessionStorage;
 
-export function saveRequestAuthReturn(method: Method, path?: string | null): void {
+function returnKey(method: Method, email?: string): string | undefined {
+  if (method === 'oauth') return KEY;
+  const account = email && normalizeEmail(email);
+  return account ? `${KEY}:${account}` : undefined;
+}
+
+export function saveRequestAuthReturn(method: Method, path?: string | null, email?: string): void {
   try {
+    const key = returnKey(method, email);
+    if (!key) return;
     const target = safeRequestPath(path);
-    if (target) storage(method).setItem(KEY, JSON.stringify({ path: target, deadline: Date.now() + TTL }));
-    else storage(method).removeItem(KEY);
+    if (target) storage(method).setItem(key, JSON.stringify({ path: target, deadline: Date.now() + TTL }));
+    else storage(method).removeItem(key);
   } catch { /* Unavailable browser storage must not block sign-in. */ }
 }
 
-export function consumeRequestAuthReturn(method: Method, fallback: string): string {
+export function consumeRequestAuthReturn(method: Method, fallback: string, email?: string): string {
   try {
-    const saved = JSON.parse(storage(method).getItem(KEY) || 'null');
-    storage(method).removeItem(KEY);
+    const key = returnKey(method, email);
+    if (!key) return fallback;
+    const saved = JSON.parse(storage(method).getItem(key) || 'null');
+    storage(method).removeItem(key);
     if (saved && Number.isFinite(saved.deadline) && saved.deadline > Date.now()
       && saved.deadline <= Date.now() + TTL) return safeRequestPath(saved.path) || fallback;
   } catch { /* Invalid or unavailable storage uses the existing continuation. */ }
@@ -47,7 +57,7 @@ type Intent = {
   ref: string;
   target: string;
   deadline: number;
-  method?: 'password' | 'oauth' | 'magic' | 'register';
+  method?: 'oauth' | 'magic' | 'register';
   email?: string;
   accountId?: string;
   nonce?: string;
@@ -138,14 +148,17 @@ function tabCanUse(intent: Intent): boolean {
 export async function discardRequestIntent(ref?: string, nonce?: string): Promise<void> {
   if (!ref || !UUID.test(ref)) return;
   await withIntentLock(() => {
-    if (nonce && readIntent(ref)?.nonce !== nonce) return;
+    if (nonce) {
+      const intent = readIntent(ref);
+      if (intent?.method !== 'oauth' || intent.nonce !== nonce) return;
+    }
     localStorage.removeItem(INTENT_PREFIX + ref);
   });
 }
 
 export async function prepareRequestIntent(
   ref: string | undefined,
-  method: 'password' | 'oauth' | 'magic' | 'register',
+  method: 'oauth' | 'magic' | 'register',
   details: { email?: string; accountId?: string; nonce?: string; issuedAt?: number },
 ): Promise<void> {
   if (!ref) return;
@@ -157,17 +170,18 @@ export async function prepareRequestIntent(
       || (intent.accountId && details.accountId && intent.accountId !== details.accountId)) return;
     const issuedAt = method === 'magic' ? details.issuedAt : undefined;
     if (method === 'magic' && (!email || issuedAt === undefined)) return;
-    if (method === 'password' && intent.method === 'register') return;
+    if (method === 'oauth' && !email) return;
     const previousMagic = issuedAt === undefined ? [] : activeIntents().filter(pending =>
       pending.method === 'magic' && pending.email === email);
     if (issuedAt !== undefined && previousMagic.some(pending => (pending.issuedAt ?? 0) > issuedAt)) return;
     const updated: Intent = {
       ...intent,
-      method,
+      method: method === 'oauth' && (intent.method === 'magic' || intent.method === 'register')
+        ? intent.method : method,
       email: intent.email || email || undefined,
       accountId: intent.accountId ?? details.accountId,
       nonce: details.nonce,
-      issuedAt,
+      issuedAt: method === 'oauth' ? intent.issuedAt : issuedAt,
     };
     localStorage.setItem(INTENT_PREFIX + ref, JSON.stringify(updated));
     if (method === 'oauth') sessionStorage.setItem(TAB_REF_KEY, ref);
@@ -178,13 +192,22 @@ export async function prepareRequestIntent(
   });
 }
 
+export async function oauthRequestEmail(ref: string, email?: string): Promise<string | undefined> {
+  const enteredEmail = email && normalizeEmail(email);
+  if (enteredEmail) return enteredEmail;
+  return withIntentLock(() => {
+    const intent = readIntent(ref);
+    if (intent && tabCanUse(intent)) return intent.email;
+  });
+}
+
 export function oauthRequestIntent(nonce: string): string | undefined {
   try {
     const ref = sessionStorage.getItem(TAB_REF_KEY);
     if (ref) {
       // This lookup is read-only. The callback rechecks the nonce under the lock.
       const saved = JSON.parse(localStorage.getItem(INTENT_PREFIX + ref) || 'null') as Intent | null;
-      if (saved?.method === 'oauth' && saved.nonce === nonce) return ref;
+      if (saved?.email && saved.nonce === nonce) return ref;
     }
   } catch { /* Storage is optional. */ }
 }
@@ -219,9 +242,8 @@ export async function finishRequestIntent(
   await withIntentLock(() => {
     const intent = readIntent(ref);
     if (!intent || !tabCanUse(intent) || !isAuthSessionOwner(owner) || !matchesAccount(intent, account)) return;
-    if (method === 'oauth' ? intent.method !== 'oauth' || intent.nonce !== attempt
-      : (intent.method !== 'password' && intent.method !== 'register')
-        || normalizeEmail(attempt) !== normalizeEmail(account.email)) return;
+    if (method === 'oauth' ? !intent.email || intent.nonce !== attempt
+      : normalizeEmail(attempt) !== normalizeEmail(account.email)) return;
     restoreIntent(intent, account, owner);
   });
   return returnPath;

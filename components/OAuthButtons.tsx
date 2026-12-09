@@ -4,7 +4,7 @@ import { customerActionError } from '@/lib/customerMessages';
 import { useState, useSyncExternalStore } from 'react';
 import * as authApi from '@/api/auth';
 import { REQUEST_FORM_PATH } from '@/lib/request-prefill';
-import { prepareRequestIntent, saveRequestAuthReturn } from '@/lib/request-auth-return';
+import { oauthRequestEmail, prepareRequestIntent, saveRequestAuthReturn } from '@/lib/request-auth-return';
 
 interface OAuthButtonsProps {
   mode: 'login' | 'register';
@@ -29,8 +29,9 @@ export function startProviderOAuth(provider: Provider, redirect?: string | null,
   loadingProvider = provider;
   // Install the shared flight before invoking the API or notifying subscribers.
   providerStart = Promise.resolve().then(async () => {
+    const expectedEmail = intent && await oauthRequestEmail(intent, email);
     const data = await authApi.oauthAuthorize(provider);
-    await prepareRequestIntent(intent, 'oauth', { email, nonce: data.nonce });
+    await prepareRequestIntent(intent, 'oauth', { email: expectedEmail, nonce: data.nonce });
     sessionStorage.setItem('oauth_nonce', data.nonce);
     saveRequestAuthReturn('oauth', intent ? REQUEST_FORM_PATH : redirect);
     window.location.href = data.authorization_url;

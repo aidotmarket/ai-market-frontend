@@ -123,14 +123,13 @@ export default function LoginForm() {
       if (loginMode === 'magic-link') {
         setMagicLinkRequestedFor('');
         const issuedAt = Date.now();
-        if (!intent) saveRequestAuthReturn('email', rawRedirect);
+        if (intent) await prepareRequestIntent(intent, 'magic', { email, issuedAt });
+        else saveRequestAuthReturn('email', rawRedirect, email);
         await requestMagicLink(email, 'register');
-        await prepareRequestIntent(intent, 'magic', { email, issuedAt });
         setMagicLinkRequestedFor(email);
         toast('Email link requested', 'success');
       } else {
         passwordAttempt.current = intent ? { ref: intent, email } : null;
-        await prepareRequestIntent(intent, 'password', { email });
         const result = await login(email, password);
         if (result.requiresTwoFactor) {
           return;
@@ -192,7 +191,6 @@ export default function LoginForm() {
         {pendingTwoFactor ? (
           <TwoFactorChallenge onVerified={finishPasswordLogin} onAbandoned={intent ? () => {
             passwordAttempt.current = null;
-            void discardRequestIntent(intent);
           } : undefined} />
         ) : (
           <>

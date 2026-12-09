@@ -90,7 +90,7 @@ it('keeps a handoff continuation local when requesting the email sign-in link', 
   fireEvent.change(screen.getByLabelText('Email'), { target: { value: 'buyer@example.test' } });
   fireEvent.click(screen.getByRole('button', { name: 'Send email link' }));
   await waitFor(() => expect(requestMagicLink).toHaveBeenCalledExactlyOnceWith('buyer@example.test', 'register'));
-  expect(consumeRequestAuthReturn('email', '/listings')).toBe(handoff);
+  expect(consumeRequestAuthReturn('email', '/listings', 'buyer@example.test')).toBe(handoff);
 });
 it('keeps the handoff token out of provider authorization and stores the return only locally', async () => {
   const handoff = `/checkout/h/${'a'.repeat(42)}A`;
