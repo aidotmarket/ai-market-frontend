@@ -2,6 +2,7 @@
 
 import { customerLoadError } from '@/lib/customerMessages';
 import Link from 'next/link';
+import { requestPrefillHref } from '@/lib/request-prefill';
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import { MarketplaceRateLimitError } from '@/api/marketplaceRateLimit';
@@ -181,7 +182,15 @@ export function MarketplaceSearchExperience({
   const suggestionsOnly = hasQueryResults && matchState === 'suggestions_only';
   const hasLegacySuggestions = hasQueryResults && semanticMode && matchState === undefined;
   const emptyResults = resultsReady && items.length === 0;
-  const noMatches = emptyResults && !hasNextPage;
+  const exhaustedEmptyResults = emptyResults && !hasNextPage;
+  const showRequestAction = suggestionsOnly || exhaustedEmptyResults || (emptyResults && Boolean(dataType));
+  const laterPage = ['offset', 'page'].some((key) =>
+    Number(searchParams.get(key)) > (key === 'page' ? 1 : 0)) || Boolean(searchParams.get('cursor'));
+  const emptyLabel = laterPage ? 'No data on this page'
+    : !q ? 'No data found'
+    : total > 0 ? 'No data matches these filters'
+    : `No exact matches for "${q}"`;
+  const requestHref = requestPrefillHref(q);
 
   const updateParams = useCallback((updates: Record<string, string | number | undefined>) => {
     invalidateHandoff();
@@ -514,30 +523,31 @@ export function MarketplaceSearchExperience({
               </div>
             )}
 
-            {(suggestionsOnly || noMatches) && (
+            {showRequestAction && (
               <div className="mt-6 rounded-3xl border border-slate-200 bg-slate-50 p-6">
-                {noMatches && (
+                {exhaustedEmptyResults && (
                   <>
                     <p className="text-lg font-semibold text-slate-900">
-                      {q ? `No exact matches for "${q}"` : 'No data found'}
+                      {emptyLabel}
                     </p>
                     <p className="mt-2 text-sm text-slate-600">Try adjusting the search text or filters.</p>
                   </>
                 )}
-                <div className={`flex flex-wrap gap-3${noMatches ? ' mt-4' : ''}`}>
-                  <Link
-                    href="/requests/new"
+                <div className={`flex flex-wrap gap-3${exhaustedEmptyResults ? ' mt-4' : ''}`}>
+                  <a
+                    referrerPolicy="no-referrer"
+                    href={requestHref}
                     className="rounded-full bg-[#3F51B5] px-5 py-2.5 text-sm font-medium text-white hover:bg-[#3545a0]"
                   >
                     Post a data request
-                  </Link>
+                  </a>
                   <Link
                     href="/requests"
                     className="rounded-full border border-[#3F51B5] bg-white px-5 py-2.5 text-sm font-medium text-[#3F51B5] hover:bg-indigo-50"
                   >
                     Browse data requests
                   </Link>
-                  {noMatches && (
+                  {exhaustedEmptyResults && (
                     <Link
                       href="/listings"
                       className="rounded-full border border-[#3F51B5] bg-white px-5 py-2.5 text-sm font-medium text-[#3F51B5] hover:bg-indigo-50"
@@ -584,9 +594,9 @@ export function MarketplaceSearchExperience({
             {hasQueryResults && semanticMode && !suggestionsOnly && (
               <p className="mt-4 text-center text-sm text-slate-600">
                 Not what you need?{' '}
-                <Link href="/requests/new" className="font-medium text-[#3F51B5] underline">
+                <a href={requestHref} referrerPolicy="no-referrer" className="font-medium text-[#3F51B5] underline">
                   Post a data request
-                </Link>.
+                </a>.
               </p>
             )}
           </section>

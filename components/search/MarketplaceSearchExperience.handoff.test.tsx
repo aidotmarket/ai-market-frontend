@@ -29,7 +29,7 @@ const proof = 'synthetic_wire_proof_never_persist';
 const version = 'buyer_request_handoff_v1';
 const offerButton = () => screen.queryByRole('button', { name: 'Use search text in draft' });
 const retryButton = () => screen.queryByRole('button', { name: 'Retry draft save' });
-const blankLink = () => screen.getByRole('link', { name: 'Post a data request' }).getAttribute('href');
+const requestFormLink = () => screen.getByRole('link', { name: 'Post a data request' }).getAttribute('href');
 const listLink = () => screen.getByRole('link', { name: 'View my data requests' });
 
 function token(id: string, sessionId = 'synthetic-session', lifetime = 3600) {
@@ -182,7 +182,7 @@ it.each([
   ['signed in', undefined],
   ['anonymous', undefined],
   ['signed in with F08', 'es'],
-] as const)('keeps the real website route dark for %s visitors, with its exact blank link', async (audience, language) => {
+] as const)('keeps the real website route dark for %s visitors, with its exact fragment link', async (audience, language) => {
   if (audience === 'anonymous') useAuthStore.setState({ isAuthenticated: false, user: null, token: null });
   const uninstallSignals = installAuthSessionOwnerSignals();
   try {
@@ -190,7 +190,7 @@ it.each([
     const production = await SearchPage({ searchParams: Promise.resolve(params) });
     const fixture = mount({ production, ordinary: qualified, initial: new URLSearchParams(params) });
     await screen.findByRole('link', { name: 'Post a data request' });
-    expect(blankLink()).toBe('/requests/new');
+    expect(requestFormLink()).toBe(`/requests/new#q=${encodeURIComponent(query)}`);
     await search();
     expect(fixture.opted).toHaveLength(0);
     expect(fixture.posts).toHaveLength(0);
@@ -219,7 +219,7 @@ it('requires a new search and explicit confirmation, then saves only editable ac
   expect(fixture.opted).toHaveLength(0);
   await act(async () => submitted.resolve({ ...qualified(), suggested_action: { prefill_query: proof } }));
   await screen.findByRole('button', { name: 'Use search text in draft' });
-  expect(blankLink()).toBe('/requests/new');
+  expect(requestFormLink()).toBe(`/requests/new#q=${encodeURIComponent(query)}`);
   expect(fixture.posts).toHaveLength(0);
   const [{ url, init }] = fixture.opted;
   expect(Object.fromEntries(url.searchParams)).toEqual({ q: query, limit: '12', offset: '0', output_version: 'confidence_v1' });
@@ -268,24 +268,24 @@ it.each([
   ['unproved profile', zero],
   ['disabled endpoint', () => new Response(null, { status: 403 })],
   ['expired offer', (q: string) => qualified(q, Math.floor(Date.now() / 1000))],
-] as const)('uses the blank link for %s and submits nothing', async (_label, admitted) => {
+] as const)('uses the fragment link for %s and submits nothing', async (_label, admitted) => {
   const fixture = mount({ admitted });
   await screen.findByRole('link', { name: 'Post a data request' });
   await search();
   await waitFor(() => expect(fixture.opted).toHaveLength(1));
-  expect(blankLink()).toBe('/requests/new');
+  expect(requestFormLink()).toBe(`/requests/new#q=${encodeURIComponent(query)}`);
   expect(offerButton()).toBeNull();
   expect(fixture.posts).toHaveLength(0);
 });
 
-it('leaves deliberate none-fit on the existing blank link when results are positive', async () => {
+it('leaves deliberate none-fit on the fragment link when results are positive', async () => {
   const fixture = mount({ ordinary: q => ({ ...qualified(q), results: [{ id: draftId, slug: 'fixture-listing',
     title: 'Reviewed seagrass table', category: 'environment', price: 100 }], total: 1, match_state: 'direct_matches' }) });
   await screen.findByText('Reviewed seagrass table');
   await search();
   await waitFor(() => expect(fixture.ordinary).toHaveLength(2));
   expect(await screen.findByText('Not what you need?', { exact: false })).toBeTruthy();
-  expect(blankLink()).toBe('/requests/new');
+  expect(requestFormLink()).toBe(`/requests/new#q=${encodeURIComponent(query)}`);
   expect(offerButton()).toBeNull();
   expect(fixture.opted).toHaveLength(0);
 });
@@ -299,7 +299,7 @@ it.each(['guest', 'category', 'data_type', 'listing_language', 'unknown', 'chann
     const fixture = mount({ initial });
     await screen.findByRole('link', { name: 'Post a data request' });
     await search();
-    expect(blankLink()).toBe('/requests/new');
+    expect(requestFormLink()).toBe(`/requests/new#q=${encodeURIComponent(query)}`);
     expect(fixture.opted).toHaveLength(0);
     expect(fixture.posts).toHaveLength(0);
   },
@@ -320,7 +320,7 @@ it('normalizes duplicate query parameters without qualifying the delayed ordinar
   await waitFor(() => expect(fixture.ordinary).toHaveLength(2));
   await act(async () => { background.resolve(zero()); await backgroundRead; });
   fixture.view.rerender(fixture.element());
-  expect(blankLink()).toBe('/requests/new');
+  expect(requestFormLink()).toBe(`/requests/new#q=${encodeURIComponent(query)}`);
   expect(offerButton()).toBeNull();
   expect(fixture.opted).toHaveLength(0);
   expect(fixture.posts).toHaveLength(0);
@@ -375,7 +375,7 @@ it.each(['automatic retry', 'auth replay', 'replacement', 'cached cancellation',
     if (substitute === 'cached cancellation') expect(recovered).toBe(cached);
     else expect(recovered).not.toBe(cached);
     expect(await screen.findByText(`No exact matches for "${query}"`)).toBeTruthy();
-    expect(blankLink()).toBe('/requests/new');
+    expect(requestFormLink()).toBe(`/requests/new#q=${encodeURIComponent(query)}`);
     expect(offerButton()).toBeNull();
     expect(fixture.opted).toHaveLength(0);
     expect(fixture.posts).toHaveLength(0);
@@ -421,7 +421,7 @@ it('retires a Search submit that waits for a same-owner refresh before ordinary 
   expect(authSessionOwner()).toBe(owner);
   expect(fixture.ordinary).toHaveLength(2);
   expect(fixture.ordinary[1].headers.get('authorization')).toBe(`Bearer ${rotatedToken}`);
-  expect(blankLink()).toBe('/requests/new');
+  expect(requestFormLink()).toBe(`/requests/new#q=${encodeURIComponent(query)}`);
   expect(offerButton()).toBeNull();
   expect(fixture.opted).toHaveLength(0);
   expect(fixture.posts).toHaveLength(0);
@@ -524,7 +524,7 @@ it('supersedes the ordinary first page when search is submitted during the origi
   await act(async () => first.resolve(reviewOnlyHit(query)));
   expect(fixture.ordinary).toHaveLength(2);
   expect(fixture.opted).toHaveLength(1);
-  expect(blankLink()).toBe('/requests/new');
+  expect(requestFormLink()).toBe(`/requests/new#q=${encodeURIComponent(query)}`);
   expect(offerButton()).toBeTruthy();
 });
 
@@ -557,7 +557,7 @@ it('retires the protected editor on F08 navigation and leaves restored results b
     });
     await screen.findByRole('link', { name: 'Post a data request' });
     expect(language.value).toBe(value);
-    expect(blankLink()).toBe('/requests/new');
+    expect(requestFormLink()).toBe(`/requests/new#q=${encodeURIComponent(query)}`);
     expect(screen.queryByRole('textbox', { name: 'Description' })).toBeNull();
     expect(offerButton()).toBeNull();
   }
@@ -609,7 +609,7 @@ it('aborts and ignores a late offer after the actual frontend logout', async () 
   expect(fixture.opted[0].init?.signal?.aborted).toBe(true);
   await act(async () => late.resolve(qualified()));
   await screen.findByRole('link', { name: 'Post a data request' });
-  expect(blankLink()).toBe('/requests/new');
+  expect(requestFormLink()).toBe(`/requests/new#q=${encodeURIComponent(query)}`);
   expect(offerButton()).toBeNull();
   expect(fixture.opted).toHaveLength(1);
   expect(fixture.posts).toHaveLength(0);
