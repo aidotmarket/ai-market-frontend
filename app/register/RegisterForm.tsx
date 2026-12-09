@@ -5,9 +5,8 @@ import Link from 'next/link';
 import { useSearchParams } from 'next/navigation';
 import { useAuthStore } from '@/store/auth';
 import { useToast } from '@/components/Toast';
-import { validateListingRedirect, validateRedirect, withoutRequestPrefillRedirect } from '@/lib/redirect';
+import { validateListingRedirect, validateRedirect } from '@/lib/redirect';
 import { connectorRequestPath, initiateConnectorContinuation, readConnectorContinuation } from '@/lib/aim-data-continuation';
-import { startRequestPrefillStep } from '@/lib/request-prefill';
 import { AxiosError } from 'axios';
 import OAuthButtons from '@/components/OAuthButtons';
 import VersionedTermsCopy from '@/components/legal/VersionedTermsCopy';
@@ -18,7 +17,7 @@ export default function RegisterForm() {
   const register = useAuthStore((s) => s.register);
   const { toast } = useToast();
 
-  const rawRedirect = withoutRequestPrefillRedirect(searchParams.get('redirect'));
+  const rawRedirect = searchParams.get('redirect');
   let validatedRedirect = '';
   try {
     validatedRedirect = validateRedirect(rawRedirect, '');
@@ -62,7 +61,6 @@ export default function RegisterForm() {
 
     try {
       await register(email, password, firstName || undefined, lastName || undefined, 'buyer', undefined);
-      startRequestPrefillStep('registration');
       toast('Account created. Check your email to verify your account.', 'success');
       setVerifySentTo(email);
     } catch (err) {

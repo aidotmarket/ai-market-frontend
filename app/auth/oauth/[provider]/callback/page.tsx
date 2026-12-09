@@ -1,9 +1,8 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useParams, useSearchParams, useRouter } from 'next/navigation';
 import { resumeAuthContinuation } from '@/lib/aim-data-continuation';
-import { clearRequestPrefill, isRequestPrefillOAuth, REQUEST_FORM_PATH } from '@/lib/request-prefill';
 import { consumeRequestAuthReturn } from '@/lib/request-auth-return';
 import TwoFactorChallenge from '@/components/TwoFactorChallenge';
 import { useAuthStore } from '@/store/auth';
@@ -16,18 +15,10 @@ export default function OAuthCallbackPage() {
   const pendingTwoFactor = useAuthStore((s) => s.pendingTwoFactor);
   const [error] = useState('');
   const calledRef = useRef(false);
-  const requestPrefill = useRef(false);
-
-  const finish = useCallback(() => {
-    router.replace(requestPrefill.current
-      ? REQUEST_FORM_PATH
-      : consumeRequestAuthReturn('oauth', resumeAuthContinuation()));
-  }, [router]);
 
   useEffect(() => {
     if (calledRef.current) return;
     calledRef.current = true;
-    requestPrefill.current = isRequestPrefillOAuth();
 
     const provider = params.provider as string;
     const code = searchParams.get('code');
@@ -36,7 +27,6 @@ export default function OAuthCallbackPage() {
     sessionStorage.removeItem('oauth_nonce');
 
     if (!code || !state || !nonce) {
-      if (requestPrefill.current) clearRequestPrefill();
       router.replace('/login?error=oauth_failed');
       return;
     }
@@ -44,14 +34,13 @@ export default function OAuthCallbackPage() {
     oauthLogin(provider, code, state, nonce)
       .then((result) => {
         if (!result.requiresTwoFactor) {
-          finish();
+          router.replace(consumeRequestAuthReturn('oauth', resumeAuthContinuation()));
         }
       })
       .catch(() => {
-        if (requestPrefill.current) clearRequestPrefill();
         router.replace('/login?error=oauth_failed');
       });
-  }, [params.provider, searchParams, router, oauthLogin, finish]);
+  }, [params.provider, searchParams, router, oauthLogin]);
 
   if (error) {
     return (
@@ -67,7 +56,7 @@ export default function OAuthCallbackPage() {
   if (pendingTwoFactor) {
     return (
       <div className="flex min-h-[calc(100vh-10rem)] items-center justify-center px-4">
-        <TwoFactorChallenge onVerified={finish} />
+        <TwoFactorChallenge onVerified={() => router.replace(consumeRequestAuthReturn('oauth', resumeAuthContinuation()))} />
       </div>
     );
   }

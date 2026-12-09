@@ -3,7 +3,6 @@
 import { Suspense, useEffect, useState } from 'react';
 import Link from 'next/link';
 import { useSearchParams } from 'next/navigation';
-import { isRequestPrefillRegistration, REQUEST_FORM_PATH } from '@/lib/request-prefill';
 import { verifyEmail } from '@/api/auth';
 import { getConnectorStatus } from '@/api/connector-oauth';
 import { connectorRequestPath, initiateConnectorContinuation, readConnectorContinuation } from '@/lib/aim-data-continuation';
@@ -27,7 +26,7 @@ function VerifyEmailInner() {
         const saved = readConnectorContinuation();
         const redirect = saved ? connectorRequestPath(saved.request) : '';
         if (redirect) initiateConnectorContinuation(redirect);
-        setContinuation(redirect || (isRequestPrefillRegistration() ? REQUEST_FORM_PATH : ''));
+        setContinuation(redirect);
         setState('success');
         setMessage(r?.message || 'Your email is verified.');
       })

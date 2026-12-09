@@ -3,7 +3,6 @@
 import { customerActionError } from '@/lib/customerMessages';
 import { useState, useSyncExternalStore } from 'react';
 import * as authApi from '@/api/auth';
-import { REQUEST_FORM_PATH, startRequestPrefillStep } from '@/lib/request-prefill';
 import { saveRequestAuthReturn } from '@/lib/request-auth-return';
 
 interface OAuthButtonsProps {
@@ -29,9 +28,7 @@ export function startProviderOAuth(provider: Provider, redirect?: string | null)
   providerStart = Promise.resolve().then(async () => {
     const data = await authApi.oauthAuthorize(provider);
     sessionStorage.setItem('oauth_nonce', data.nonce);
-    if (redirect !== REQUEST_FORM_PATH || !startRequestPrefillStep('oauth')) {
-      saveRequestAuthReturn('oauth', redirect);
-    }
+    saveRequestAuthReturn('oauth', redirect);
     window.location.href = data.authorization_url;
   }).catch((error) => {
     providerStart = null;

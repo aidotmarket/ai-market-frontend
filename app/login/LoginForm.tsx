@@ -11,9 +11,8 @@ import OAuthButtons, { startProviderOAuth } from '@/components/OAuthButtons';
 import TwoFactorChallenge from '@/components/TwoFactorChallenge';
 import { requestMagicLink, resendVerification } from '@/api/auth';
 import { getConnectorStatus } from '@/api/connector-oauth';
-import { clearRequestPrefill, hasRequestPrefill } from '@/lib/request-prefill';
 import { saveRequestAuthReturn } from '@/lib/request-auth-return';
-import { PENDING_ACTION_CONTINUATION, withoutRequestPrefillRedirect } from '@/lib/redirect';
+import { PENDING_ACTION_CONTINUATION } from '@/lib/redirect';
 
 export default function LoginForm() {
   const router = useRouter();
@@ -35,9 +34,7 @@ export default function LoginForm() {
   const [connectorStatusLoaded, setConnectorStatusLoaded] = useState(false);
 
   const autoStarted = useRef(false);
-  const abandonedPrefill = useRef(false);
   const providerHint = searchParams.get('provider');
-  const redirect = withoutRequestPrefillRedirect(searchParams.get('redirect'));
   const awaitingProviderHydration = !hydrated && (providerHint === 'google' || providerHint === 'github');
 
   useEffect(() => {
@@ -56,10 +53,10 @@ export default function LoginForm() {
       || (provider !== 'google' && provider !== 'github')
       ) return;
     autoStarted.current = true;
-    startProviderOAuth(provider, redirect).catch(() => {
+    startProviderOAuth(provider, searchParams.get('redirect')).catch(() => {
       setError(`Failed to connect to ${provider === 'google' ? 'Google' : 'GitHub'}. Please try again.`);
     });
-  }, [connectorStatusLoaded, hydrated, isAuthenticated, searchParams, redirect]);
+  }, [connectorStatusLoaded, hydrated, isAuthenticated, searchParams]);
 
   useEffect(() => {
     if (!hydrated || !isAuthenticated || (!connectorStatusLoaded && !(aimDataEnabled() && readContinuation()))) return;
@@ -114,11 +111,7 @@ export default function LoginForm() {
     try {
       if (loginMode === 'magic-link') {
         setMagicLinkRequestedFor('');
-        if (hasRequestPrefill()) {
-          abandonedPrefill.current = true;
-          clearRequestPrefill();
-        }
-        if (!abandonedPrefill.current) saveRequestAuthReturn('email', redirect);
+        saveRequestAuthReturn('email', searchParams.get('redirect'));
         await requestMagicLink(email, 'register');
         setMagicLinkRequestedFor(email);
         toast('Email link requested', 'success');
@@ -205,7 +198,7 @@ export default function LoginForm() {
           </div>
         )}
 
-        {awaitingProviderHydration ? <p role="status">Preparing sign-in…</p> : <OAuthButtons mode="login" redirect={redirect} />}
+        {awaitingProviderHydration ? <p role="status">Preparing sign-in…</p> : <OAuthButtons mode="login" redirect={searchParams.get('redirect')} />}
 
         <form onSubmit={handleSubmit} noValidate className="space-y-4">
           {error && (
@@ -299,7 +292,7 @@ export default function LoginForm() {
 
         <p className="mt-6 text-center text-sm text-gray-500">
           Don&apos;t have an account?{' '}
-          <Link href={redirect ? `/register?redirect=${encodeURIComponent(redirect)}` : '/register'} className="text-[#3F51B5] hover:underline">
+          <Link href={searchParams.get('redirect') ? `/register?redirect=${encodeURIComponent(searchParams.get('redirect')!)}` : '/register'} className="text-[#3F51B5] hover:underline">
             Sign up
           </Link>
         </p>

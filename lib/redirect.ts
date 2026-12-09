@@ -21,19 +21,13 @@ export function validateRedirect(
   if (AIM_DATA_CONTINUATION.test(redirect)) return redirect;
   if (CONNECTOR_CONTINUATION.test(redirect)) return redirect;
   if (PENDING_ACTION_CONTINUATION.test(redirect)) return redirect;
-  // Request prefill travels through the editor, outside auth redirects.
-  const requestPrefill = /^\/requests\/new\/?(?:\?[^#]*)?#q=/;
-
   // Decode iteratively to handle double-encoding
   let decoded = redirect;
   let prev = '';
   for (let i = 0; i < 5 && decoded !== prev; i++) {
-    if (requestPrefill.test(decoded)) return '/requests/new';
     prev = decoded;
     try { decoded = decodeURIComponent(decoded); } catch { return fallback; }
   }
-
-  if (requestPrefill.test(decoded)) return '/requests/new';
 
   // Block protocol-relative URLs, backslashes, and protocol schemes
   if (decoded.includes('://') || decoded.startsWith('//') || decoded.includes('\\')) {
@@ -62,9 +56,4 @@ export function validateListingRedirect(
   } catch {
     return '';
   }
-}
-
-/** Preserve opaque continuations while stripping request prefill from auth links. */
-export function withoutRequestPrefillRedirect(path: string | null): string | null {
-  return path && validateRedirect(path, '') === '/requests/new' ? '/requests/new' : path;
 }

@@ -4,7 +4,6 @@ import { create } from 'zustand';
 import { authSessionOwner, advanceAuthSessionOwner, assertAuthSessionOwner, isAuthSessionOwner } from '@/lib/auth-session-owner';
 import type { LoginResult, TokenResponse, User } from '@/types';
 import * as authApi from '@/api/auth';
-import { clearRequestPrefill, requestPrefillCompletion } from '@/lib/request-prefill';
 import { clearConnectorContinuation, setConnectorStatus } from '@/lib/aim-data-continuation';
 
 export interface PendingTwoFactor {
@@ -68,10 +67,7 @@ export const useAuthStore = create<AuthState>((set, get) => {
   let pendingLogin: { owner: number } | null = null;
   const hasPendingLogin = () => pendingLogin !== null && isAuthSessionOwner(pendingLogin.owner);
 
-  type PrefillCompletion = ReturnType<typeof requestPrefillCompletion>;
-  let twoFactorPrefill: PrefillCompletion;
-
-  async function completeOwnedSession(tokenRes: TokenResponse, owner: number, completePrefill?: PrefillCompletion) {
+  async function completeOwnedSession(tokenRes: TokenResponse, owner: number) {
     assertAuthSessionOwner(owner);
     const session = advanceAuthSessionOwner();
     if (pendingLogin?.owner === owner) pendingLogin.owner = session;
@@ -79,14 +75,12 @@ export const useAuthStore = create<AuthState>((set, get) => {
       pendingTwoFactor: null, isLoading: false, hydrated: true });
     const user = await authApi.getMe();
     assertAuthSessionOwner(session);
-    completePrefill?.(user.id);
     set({ user });
   }
 
-  async function acceptLogin(res: LoginResult, owner: number, completePrefill?: PrefillCompletion): Promise<AuthFlowResult> {
+  async function acceptLogin(res: LoginResult, owner: number): Promise<AuthFlowResult> {
     assertAuthSessionOwner(owner);
     if (authApi.isTwoFactorChallenge(res)) {
-      twoFactorPrefill = completePrefill;
       advanceAuthSessionOwner();
       set({
         isLoading: false, hydrated: true,
@@ -98,7 +92,7 @@ export const useAuthStore = create<AuthState>((set, get) => {
       });
       return { requiresTwoFactor: true };
     }
-    await completeOwnedSession(res, owner, completePrefill);
+    await completeOwnedSession(res, owner);
     return { requiresTwoFactor: false };
   }
 
@@ -109,14 +103,11 @@ export const useAuthStore = create<AuthState>((set, get) => {
     return owner;
   }
 
-  async function runLogin(request: () => Promise<LoginResult>, method?: 'password' | 'oauth'): Promise<AuthFlowResult> {
-    twoFactorPrefill = undefined;
-    if (!method || get().isAuthenticated) clearRequestPrefill();
-    const completePrefill = method && requestPrefillCompletion(method);
+  async function runLogin(request: () => Promise<LoginResult>): Promise<AuthFlowResult> {
     const owner = beginLogin();
     const admitted = pendingLogin;
     try {
-      return await acceptLogin(await request(), owner, completePrefill);
+      return await acceptLogin(await request(), owner);
     } finally {
       if (pendingLogin === admitted) pendingLogin = null;
     }
@@ -144,7 +135,7 @@ export const useAuthStore = create<AuthState>((set, get) => {
     },
 
     login: async (email, password) => {
-      return runLogin(() => authApi.login({ email, password }), 'password');
+      return runLogin(() => authApi.login({ email, password }));
     },
 
     register: async (email, password, firstName, lastName, role = "buyer" as "buyer" | "seller" | "model_provider" | "admin", companyName) => {
@@ -167,7 +158,7 @@ export const useAuthStore = create<AuthState>((set, get) => {
     },
 
     oauthLogin: async (provider, code, state, nonce) => {
-      return runLogin(() => authApi.oauthCallback(provider, code, state, nonce), 'oauth');
+      return runLogin(() => authApi.oauthCallback(provider, code, state, nonce));
     },
 
     magicLinkVerify: async (token) => {
@@ -201,24 +192,18 @@ export const useAuthStore = create<AuthState>((set, get) => {
 
         throw error;
       }
-      const completePrefill = twoFactorPrefill;
-      twoFactorPrefill = undefined;
-      await completeOwnedSession(tokenRes, owner, completePrefill);
+      await completeOwnedSession(tokenRes, owner);
       return { ok: true };
     },
 
     clearPendingTwoFactor: () => {
       if (get().pendingTwoFactor) {
-        twoFactorPrefill = undefined;
-        clearRequestPrefill();
         advanceAuthSessionOwner();
         set({ pendingTwoFactor: null });
       }
     },
 
     logout: async () => {
-      twoFactorPrefill = undefined;
-      clearRequestPrefill();
       const owner = advanceAuthSessionOwner();
       const clear = () => {
         clearConnectorContinuation();
@@ -277,14 +262,4 @@ export const useAuthStore = create<AuthState>((set, get) => {
       }
     },
   };
-});
-
-// The auth store can briefly publish a loading identity between two accounts.
-let lastPrefillAccount: string | undefined;
-useAuthStore.subscribe(({ user, isAuthenticated }) => {
-  if (lastPrefillAccount && (!isAuthenticated || (user && user.id !== lastPrefillAccount))) {
-    clearRequestPrefill();
-  }
-  if (user && isAuthenticated) lastPrefillAccount = user.id;
-  else if (!isAuthenticated) lastPrefillAccount = undefined;
 });

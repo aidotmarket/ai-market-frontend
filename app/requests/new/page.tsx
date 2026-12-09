@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { useAuthStore } from '@/store/auth';
@@ -8,47 +8,56 @@ import { useToast } from '@/components/Toast';
 import { createDataRequest } from '@/api/data-requests';
 import { buyerRequestAnonymizationEnabled, ownerRequestHref } from '@/lib/buyer-request-publication';
 import { parseRequestCategories, REQUEST_CATEGORY_HINT } from '@/lib/marketplaceCategories';
-import {
-  REQUEST_FORM_PATH, REQUEST_SIGN_IN, readRequestPrefill,
-  storeRequestPrefill, takeRequestPrefill,
-} from '@/lib/request-prefill';
+import { REQUEST_FORM_PATH, readRequestPrefill } from '@/lib/request-prefill';
 import { AxiosError } from 'axios';
 import type { DataRequestUrgency } from '@/types';
 
-function SignInInvitation({ withPrefill = false }: { withPrefill?: boolean }) {
+const SIGN_IN_HREF = '/login?redirect=%2Frequests%2Fnew';
+
+function SignInInvitation({ query }: { query?: string }) {
   return (
     <div className="mx-auto max-w-2xl px-4 py-12 sm:px-6 lg:px-8">
       <h1 className="text-2xl font-bold text-gray-900">Post a data request</h1>
       <p className="mt-3 text-gray-600">Tell sellers what data you need. It's free, and sellers who have it come to you.</p>
+      {query && (
+        <>
+          <p className="mt-3 text-gray-600">After signing in, you can paste or retype what you were looking for.</p>
+          <p className="mt-2 break-words text-gray-900">{query}</p>
+        </>
+      )}
       <div className="mt-6 flex flex-col items-start gap-4">
-        <Link href={REQUEST_SIGN_IN} className="rounded-lg bg-[#3F51B5] px-4 py-2.5 text-sm font-medium text-white hover:bg-[#3545a0]">Sign in to post your request</Link>
-        <Link href={withPrefill ? '/register?redirect=%2Frequests%2Fnew' : '/register'} className="text-sm font-medium text-[#3F51B5] underline">Create a free account</Link>
+        <Link href={SIGN_IN_HREF} className="rounded-lg bg-[#3F51B5] px-4 py-2.5 text-sm font-medium text-white hover:bg-[#3545a0]">Sign in to post your request</Link>
+        <Link href={query ? '/register?redirect=%2Frequests%2Fnew' : '/register'} className="text-sm font-medium text-[#3F51B5] underline">Create a free account</Link>
       </div>
     </div>
   );
 }
 
-function takeRequestFragment(): string {
+function takeRequestFragment(): string | undefined {
   const { pathname, search, hash } = window.location;
-  if (pathname !== REQUEST_FORM_PATH || !hash.startsWith('#q=')) return '';
-  const prefill = readRequestPrefill(pathname, hash);
+  if (pathname !== REQUEST_FORM_PATH || !hash.startsWith('#q=')) return;
   window.history.replaceState(window.history.state, '', pathname + search);
-  return prefill;
+  return readRequestPrefill(pathname, hash);
 }
+
+type PendingFragment = { text: string; accountId: string | null };
 
 export default function NewDataRequestPage() {
   const { user, isAuthenticated } = useAuthStore();
   const [visit, setVisit] = useState(0);
   const retireVisit = useCallback(() => setVisit((value) => value + 1), []);
   const accountId = isAuthenticated ? user?.id ?? null : null;
+  // Keep the fragment in memory while auth hydrates and the keyed form remounts.
+  const pendingFragment = useRef<PendingFragment | null>(null);
 
   return <RequestForm key={JSON.stringify([accountId, visit])} accountId={accountId}
-    retireVisit={retireVisit} />;
+    retireVisit={retireVisit} pendingFragment={pendingFragment} />;
 }
 
-function RequestForm({ accountId, retireVisit }: {
+function RequestForm({ accountId, retireVisit, pendingFragment }: {
   accountId: string | null;
   retireVisit: () => void;
+  pendingFragment: RefObject<PendingFragment | null>;
 }) {
   const { isAuthenticated, isLoading, hydrated } = useAuthStore();
   const router = useRouter();
@@ -56,9 +65,9 @@ function RequestForm({ accountId, retireVisit }: {
   const [mounted, setMounted] = useState(false);
 
   const [description, setDescription] = useState('');
-  const [guestPrefill, setGuestPrefill] = useState<boolean>();
-  const tookPrefill = useRef(false);
+  const [guestQuery, setGuestQuery] = useState<string>();
   const editedDescription = useRef(false);
+  const authReady = hydrated && !isLoading && (!isAuthenticated || Boolean(accountId));
   const canSave = Array.from(description.trim()).length >= 20;
   const [categories, setCategories] = useState('');
   const [formatPreferences, setFormatPreferences] = useState('');
@@ -92,36 +101,34 @@ function RequestForm({ accountId, retireVisit }: {
   }, []);
 
   useLayoutEffect(() => {
-    if (tookPrefill.current || !hydrated || isLoading || (isAuthenticated && !accountId)) return;
-    tookPrefill.current = true;
-    if (window.location.pathname !== REQUEST_FORM_PATH) return;
-    const prefill = takeRequestFragment();
-    if (accountId) {
-      const restored = takeRequestPrefill(accountId);
-      setDescription(prefill || restored);
-    } else {
-      storeRequestPrefill(prefill);
-      setGuestPrefill(Boolean(prefill));
-    }
-  }, [hydrated, isLoading, isAuthenticated, accountId]);
+    const readFragment = () => {
+      const text = takeRequestFragment();
+      if (text !== undefined) pendingFragment.current = { text, accountId };
+      if (!authReady) return;
 
-  useLayoutEffect(() => {
-    if (!accountId || !tookPrefill.current) return;
-    const onHashChange = () => {
-      const prefill = takeRequestFragment();
-      if (prefill && !editedDescription.current) setDescription(prefill);
+      const pending = pendingFragment.current;
+      pendingFragment.current = null;
+      const query = pending && (pending.accountId === null || pending.accountId === accountId)
+        ? pending.text
+        : undefined;
+      if (!accountId) {
+        setGuestQuery((current) => query ?? current ?? '');
+      } else if (query && !editedDescription.current) {
+        setDescription(query);
+      }
     };
-    window.addEventListener('hashchange', onHashChange);
-    return () => window.removeEventListener('hashchange', onHashChange);
-  }, [accountId, hydrated, isLoading]);
+    readFragment();
+    window.addEventListener('hashchange', readFragment);
+    return () => window.removeEventListener('hashchange', readFragment);
+  }, [accountId, authReady, pendingFragment]);
 
   useEffect(() => {
-    if (hydrated && !isLoading && !isAuthenticated && guestPrefill !== undefined) {
-      router.replace(REQUEST_SIGN_IN);
+    if (authReady && !isAuthenticated && guestQuery === '') {
+      router.replace(SIGN_IN_HREF);
     }
-  }, [hydrated, isLoading, isAuthenticated, guestPrefill, router]);
+  }, [authReady, isAuthenticated, guestQuery, router]);
 
-  if (isLoading || !hydrated || (isAuthenticated && !accountId)) {
+  if (!authReady) {
     return (
       <>
         <noscript><SignInInvitation /></noscript>
@@ -135,7 +142,7 @@ function RequestForm({ accountId, retireVisit }: {
   }
 
   if (!isAuthenticated) {
-    return <SignInInvitation withPrefill={guestPrefill} />;
+    return <SignInInvitation query={guestQuery} />;
   }
 
   async function handleSubmit(e: React.FormEvent) {

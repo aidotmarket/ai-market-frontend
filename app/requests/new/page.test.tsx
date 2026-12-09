@@ -83,9 +83,12 @@ it('continues the shared gated draft by ID while its serving slug is null', asyn
 
 it('consumes lidar once, explains the minimum, and only saves after explicit editing and submission', async () => {
   window.history.replaceState({ visit: 1 }, '', '/requests/new#q=lidar');
-  useAuthStore.setState({ user: { id: 'buyer-1' } as User, isAuthenticated: true, isLoading: true });
+  useAuthStore.setState({ hydrated: false, isLoading: true });
   const view = render(<NewDataRequestPage />);
-  act(() => useAuthStore.setState({ isLoading: false }));
+  expect(window.location.hash).toBe('');
+  act(() => useAuthStore.setState({
+    user: { id: 'buyer-1' } as User, isAuthenticated: true, hydrated: true, isLoading: false,
+  }));
   const description = screen.getByRole('textbox', { name: 'Description', description: /at least 20 characters/ });
   const save = screen.getByRole('button', { name: 'Save draft' });
   expect(description).toHaveProperty('value', 'lidar');
