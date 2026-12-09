@@ -18,10 +18,12 @@ function MagicLinkVerifyContent() {
   const finish = async () => {
     const ref = intent.current;
     const returnPath = consumeRequestAuthReturn('email', resumeAuthContinuation(ref ? REQUEST_FORM_PATH : null));
+    if (!ref) {
+      router.replace(returnPath);
+      return;
+    }
     const { user, isAuthenticated } = useAuthStore.getState();
-    router.replace(ref
-      ? await finishRequestIntent(ref, 'magic', isAuthenticated ? user : null, returnPath)
-      : returnPath);
+    router.replace(await finishRequestIntent(ref, 'magic', isAuthenticated ? user : null, returnPath));
   };
 
   useEffect(() => {

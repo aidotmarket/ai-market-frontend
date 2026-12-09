@@ -20,10 +20,12 @@ export default function OAuthCallbackPage() {
   const finish = async () => {
     const current = attempt.current;
     const returnPath = consumeRequestAuthReturn('oauth', resumeAuthContinuation(current ? REQUEST_FORM_PATH : null));
+    if (!current) {
+      router.replace(returnPath);
+      return;
+    }
     const { user, isAuthenticated } = useAuthStore.getState();
-    router.replace(current
-      ? await finishRequestIntent(current.ref, 'oauth', isAuthenticated ? user : null, returnPath, current.nonce)
-      : returnPath);
+    router.replace(await finishRequestIntent(current.ref, 'oauth', isAuthenticated ? user : null, returnPath, current.nonce));
   };
 
   useEffect(() => {

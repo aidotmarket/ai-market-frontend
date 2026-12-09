@@ -164,9 +164,13 @@ export default function LoginForm() {
     const attempt = passwordAttempt.current;
     if (!(aimDataEnabled() && readContinuation())) await getConnectorStatus().catch(() => false);
     const redirectTo = resumeAuthContinuation(rawRedirect, '/listings');
+    if (!attempt) {
+      router.replace(redirectTo);
+      return;
+    }
     const { user, isAuthenticated } = useAuthStore.getState();
-    router.replace(await finishRequestIntent(attempt?.ref, 'password',
-      isAuthenticated && isAuthSessionOwner(owner) ? user : null, redirectTo, attempt?.email));
+    router.replace(await finishRequestIntent(attempt.ref, 'password',
+      isAuthenticated && isAuthSessionOwner(owner) ? user : null, redirectTo, attempt.email));
   };
 
   const switchToMagicLink = () => {
