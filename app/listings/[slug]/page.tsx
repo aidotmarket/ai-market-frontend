@@ -12,6 +12,7 @@ import { notFound, permanentRedirect } from 'next/navigation';
 import { headers } from 'next/headers';
 import Link from 'next/link';
 import type { Metadata } from 'next';
+import { cache } from 'react';
 import { fetchListingAccessWindowDays, fetchListingVersions, fetchPublicListingDocuments, fetchPublicListing, resolveListingUUID } from '@/lib/api';
 import {
   formatPrice,
@@ -37,6 +38,7 @@ import { isListingLicenseDetails } from '@/lib/listingLicense';
 export const dynamic = 'force-dynamic';
 
 const DATASET_JSONLD_ENABLED = process.env.NEXT_PUBLIC_ENABLE_DATASET_JSONLD !== 'false';
+const fetchListingForRequest = cache(fetchPublicListing);
 
 interface Props {
   params: Promise<{ slug: string }>;
@@ -60,7 +62,7 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
   const userAgent = requestHeaders.get('user-agent');
   const snapshot = forwardedListing(requestHeaders);
   if (snapshot) await verifyCurrentListing(snapshot);
-  const listing: ListingDetail | null = snapshot ?? await fetchPublicListing(slug, userAgent).catch(error => {
+  const listing: ListingDetail | null = snapshot ?? await fetchListingForRequest(slug, userAgent).catch(error => {
     if (error instanceof ListingUnavailable) return null;
     throw error;
   });
@@ -132,7 +134,7 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
 
   const userAgent = requestHeaders.get('user-agent');
   if (snapshot) await verifyCurrentListing(snapshot);
-  const listing: ListingWithSamples | null = snapshot ?? await fetchPublicListing(slug, userAgent).catch(failClosed);
+  const listing: ListingWithSamples | null = snapshot ?? await fetchListingForRequest(slug, userAgent).catch(failClosed);
   if (!listing) {
     notFound();
   }
@@ -168,7 +170,14 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
   const atAGlanceSummary = pendingSellerTerms && listing.at_a_glance
     ? {...listing.at_a_glance, sample_availability: undefined}
     : listing.at_a_glance;
-  const [documents, versions] = await Promise.all([documentsPromise, fetchListingVersions(listing.id)]);
+  const [documents, { versions, accessWindowDays }] = await Promise.all([
+    documentsPromise,
+    fetchListingVersions(listing.id).then(async versions => ({
+      versions,
+      // Only versioned listings show the download window (S1097).
+      accessWindowDays: versions.length > 0 ? await fetchListingAccessWindowDays(listing.id, userAgent) : null,
+    })),
+  ]);
   const sampleFiles = listing.sample_files ?? approved?.sample_files;
   const {technical, pdf} = selectListingDocumentation(documents);
   const keyFields = atAGlanceSummary?.key_fields;
@@ -180,11 +189,6 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
     : 'Want to check field names or whether a data dictionary is included? Use Ask a Question before you buy.';
   const hasVersionRows = versions.length > 0;
   const showVersionInventory = hasVersionRows && !pendingSellerTerms && !hidePurchasePanel;
-  // S1097: legacy listings omit the pre-purchase download-window line pending
-  // Max's R5.1h-vs-parity adjudication.
-  const accessWindowDays = hasVersionRows
-    ? await fetchListingAccessWindowDays(listing.id, userAgent)
-    : null;
 
   return (
     <CurrentDisplayFreshness observedAt={Date.now()}>

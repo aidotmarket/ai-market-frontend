@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { AsyncLocalStorage } from 'node:async_hooks';
 import {CORRECTION_NOTICE, CORRECTION_NOTICE_BUYER} from '@/lib/publicPresentation';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -13,6 +14,7 @@ import { conflictingShortDescription, listingSummaryCases, markdownDescription, 
 import type { ListingWithSamples } from './SampleFiles';
 import composed from '@/tests/fixtures/s1922-composed-detail.json';
 import {verifyCurrentListing} from '@/lib/publicPresentation';
+import { ListingUnavailable } from '@/lib/listing-http-status';
 import { headers } from 'next/headers';
 
 vi.mock('next/headers', () => ({ headers: vi.fn(async () => new Headers()) }));
@@ -31,6 +33,7 @@ const fetchPublicListingDocuments = vi.fn<(listingId: string) => Promise<Listing
 const fetchListingVersions = vi.fn();
 const fetchListingAccessWindowDays = vi.fn();
 const resolveListingUUID = vi.fn();
+const renderRequestCache = new AsyncLocalStorage<Map<() => unknown, unknown>>();
 const buyButtonProps = vi.hoisted(() => vi.fn());
 const usdcRequestProps = vi.hoisted(() => vi.fn());
 const composition = vi.hoisted(() => ({
@@ -72,6 +75,23 @@ vi.mock('@/lib/api', () => ({
   resolveListingUUID,
 }));
 
+vi.mock('react', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('react')>();
+  const { createRequire } = await import('node:module');
+  const require = createRequire(import.meta.url);
+  // Use the server cache with a request dispatcher while keeping client React for jsdom.
+  const serverReact = require('next/dist/compiled/react/cjs/react.react-server.production.js');
+  serverReact.__SERVER_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE.A = {
+    getCacheForType(createCache: () => unknown) {
+      const request = renderRequestCache.getStore();
+      if (!request) return createCache();
+      if (!request.has(createCache)) request.set(createCache, createCache());
+      return request.get(createCache);
+    },
+  };
+  return { ...actual, cache: serverReact.cache };
+});
+
 vi.mock('@/components/BuyButton', () => ({
   default: (props: Record<string, unknown>) => {
     buyButtonProps(props);
@@ -93,6 +113,12 @@ vi.mock('@/components/UsdcLargePurchaseRequest', () => ({
 const { default: ListingDetailPage } = await import('./page');
 const {generateMetadata} = await import('./page');
 const documentationGuidance = 'Want to check field names or whether a data dictionary is included? Use Ask a Question before you buy.';
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(done => { resolve = done; });
+  return { promise, resolve };
+}
 
 describe('corrected backend 1ad9300 real composed detail wire',()=>{
   afterEach(()=>{vi.unstubAllGlobals();fetchPublicListing.mockReset();fetchListingVersions.mockReset();fetchPublicListingDocuments.mockReset().mockResolvedValue([]);});
@@ -259,21 +285,80 @@ describe('SSR listing harness User-Agent forwarding', () => {
     vi.stubGlobal('fetch', backendFetch);
     const params = Promise.resolve({ slug: listing.slug });
 
-    expect((await generateMetadata({ params })).title).toBe(listing.title);
-    await ListingDetailPage({ params });
+    await renderRequestCache.run(new Map(), async () => {
+      const [metadata] = await Promise.all([generateMetadata({ params }), ListingDetailPage({ params })]);
+      expect(metadata.title).toBe(listing.title);
+    });
 
-    expect(backendFetch).toHaveBeenCalledTimes(3);
+    expect(fetchPublicListing).toHaveBeenCalledExactlyOnceWith(listing.slug, userAgent);
+    expect(backendFetch).toHaveBeenCalledTimes(2);
     const publicOptions = harness
       ? { cache: 'no-store', headers: { 'User-Agent': 'ai-market-e2e-harness' } }
       : { cache: 'no-store' };
     expect(backendFetch).toHaveBeenNthCalledWith(1, expect.stringContaining(`/public/listings/${listing.slug}`), publicOptions);
-    expect(backendFetch).toHaveBeenNthCalledWith(2, expect.stringContaining(`/public/listings/${listing.slug}`), publicOptions);
-    expect(backendFetch).toHaveBeenNthCalledWith(3, expect.stringContaining(`/api/v1/listings/${listing.id}`),
+    expect(backendFetch).toHaveBeenNthCalledWith(2, expect.stringContaining(`/api/v1/listings/${listing.id}`),
       harness ? publicOptions : { next: { revalidate: 10 } });
     // Exact outgoing header equality also excludes cookies, auth and custom headers.
     for (const [, options] of backendFetch.mock.calls) {
       expect(options.headers).toEqual(harness ? { 'User-Agent': 'ai-market-e2e-harness' } : undefined);
     }
+  });
+
+  it('fetches the listing again on a new render request', async () => {
+    const listing = makeListing();
+    fetchPublicListing.mockResolvedValueOnce(listing).mockResolvedValueOnce({ ...listing, title: 'Updated listing' });
+    fetchListingVersions.mockResolvedValue([]);
+    const params = Promise.resolve({ slug: listing.slug });
+
+    for (const title of [listing.title, 'Updated listing']) {
+      const [metadata, page] = await renderRequestCache.run(new Map(), () =>
+        Promise.all([generateMetadata({ params }), ListingDetailPage({ params })]));
+      expect(metadata.title).toBe(title);
+      expect(renderToStaticMarkup(page)).toContain(title);
+    }
+    expect(fetchPublicListing).toHaveBeenCalledTimes(2);
+  });
+
+  it('handles the shared failed fetch separately for metadata and the page', async () => {
+    fetchPublicListing.mockRejectedValue(new ListingUnavailable(410));
+    const params = Promise.resolve({ slug: 'test-dataset' });
+
+    await renderRequestCache.run(new Map(), () => Promise.all([
+      expect(generateMetadata({ params })).resolves.toEqual({ title: 'Not Found' }),
+      expect(ListingDetailPage({ params })).rejects.toThrow('NEXT_NOT_FOUND'),
+    ]));
+    expect(fetchPublicListing).toHaveBeenCalledExactlyOnceWith('test-dataset', null);
+  });
+
+  it.each([
+    { versions: [] },
+    { versions: [{ id: 'version-1' }] },
+  ])('starts the gated access-window read without waiting for documents (versions: $versions)', async ({ versions }) => {
+    const listing = makeListing();
+    const documents = deferred<ListingDocument[]>();
+    const versionRows = deferred<typeof versions>();
+    fetchPublicListing.mockResolvedValue(listing);
+    fetchPublicListingDocuments.mockReturnValue(documents.promise);
+    fetchListingVersions.mockReturnValue(versionRows.promise);
+    fetchListingAccessWindowDays.mockResolvedValue(30);
+
+    const page = ListingDetailPage({ params: Promise.resolve({ slug: listing.slug }) });
+    try {
+      await vi.waitFor(() => {
+        expect(fetchPublicListingDocuments).toHaveBeenCalledWith(listing.id);
+        expect(fetchListingVersions).toHaveBeenCalledWith(listing.id);
+      });
+      expect(fetchListingAccessWindowDays).not.toHaveBeenCalled();
+      versionRows.resolve(versions);
+      if (versions.length) {
+        await vi.waitFor(() => expect(fetchListingAccessWindowDays).toHaveBeenCalledExactlyOnceWith(listing.id, null));
+      }
+    } finally {
+      versionRows.resolve([]);
+      documents.resolve([]);
+      await page;
+    }
+    expect(fetchListingAccessWindowDays).toHaveBeenCalledTimes(versions.length);
   });
 
   it('uses the same successful full read for the page and metadata without reading the listing again', async () => {
