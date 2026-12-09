@@ -211,7 +211,7 @@ it.each(['/listings', '/search?q=retail'])('follows opaque tokens through empty 
   expect(mock.get.mock.calls.filter(([url]) => url === '/search/facets')).toEqual([
     ['/search/facets', {params: {listing_language:'es'}}],
   ]);
-  expect(screen.getByText('Marketplace range: $600 to $600')).toBeTruthy();
+  expect(screen.getByText('Marketplace range: $600.00 to $600.00')).toBeTruthy();
 });
 
 const refusal = (status: number, detail: string, headers = {}) => ({ isAxiosError: true, response: { status, data: { detail }, headers } });

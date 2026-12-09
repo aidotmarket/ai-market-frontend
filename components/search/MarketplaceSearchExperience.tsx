@@ -8,6 +8,7 @@ import { MarketplaceRateLimitError } from '@/api/marketplaceRateLimit';
 import { useSearchListings, type ResultItem } from '@/hooks/useSearchListings';
 import { useBuyerRequestHandoff } from '@/hooks/useBuyerRequestHandoff';
 import { useMarketplaceCategoryFacets } from '@/hooks/useMarketplaceCategoryFacets';
+import { formatPrice } from '@/lib/format';
 import {
   formatMarketplaceCategoryName,
   getMarketplaceCategories,
@@ -392,7 +393,7 @@ export function MarketplaceSearchExperience({
               </div>
               {priceStats && items.length > 0 && (
                 <p className="text-xs text-slate-500">
-                  Marketplace range: ${priceStats.min.toLocaleString()} to ${priceStats.max.toLocaleString()}
+                  Marketplace range: {formatPrice(priceStats.min)} to {formatPrice(priceStats.max)}
                 </p>
               )}
             </div>

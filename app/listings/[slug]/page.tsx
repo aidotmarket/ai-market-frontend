@@ -104,6 +104,14 @@ function failClosed(error: unknown): never {
   throw error;
 }
 
+function listingsBreadcrumbHref(referrer: string | null): string {
+  const url = referrer ? URL.parse(referrer) : null;
+  if (url?.origin === 'https://ai.market' && ['/listings', '/search', '/find-data'].includes(url.pathname)) {
+    return `${url.pathname}${url.search}`;
+  }
+  return '/listings';
+}
+
 export default async function ListingDetailPage({ params, searchParams }: Props) {
   const { slug } = await params;
   const version = (await searchParams)?.version;
@@ -129,15 +137,16 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
     notFound();
   }
 
+  const breadcrumbHref = listingsBreadcrumbHref(requestHeaders.get('referer'));
   if (generatedSampleState(listing) !== 'ordinary') {
-    return <GeneratedSamplePage listing={listing} emitJsonLd={DATASET_JSONLD_ENABLED} />;
+    return <GeneratedSamplePage listing={listing} emitJsonLd={DATASET_JSONLD_ENABLED} breadcrumbHref={breadcrumbHref} />;
   }
 
   const documentsPromise = fetchPublicListingDocuments(listing.id);
 
   const availability = getListingAvailability(listing);
   if (availability.kind === 'public-source-reference') {
-    return <PublicSourceReferencePage listing={listing} reference={availability.reference} documents={await documentsPromise} emitJsonLd={DATASET_JSONLD_ENABLED} />;
+    return <PublicSourceReferencePage listing={listing} reference={availability.reference} documents={await documentsPromise} emitJsonLd={DATASET_JSONLD_ENABLED} breadcrumbHref={breadcrumbHref} />;
   }
 
   const hasActiveScanFindings = listing.scan_findings?.publication_state === 'PUBLISHED';
@@ -189,7 +198,7 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
       <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8 py-8">
       {/* Breadcrumb */}
       <nav className="text-sm text-gray-500 mb-6">
-        <Link href="/listings" className="hover:text-gray-700">
+        <Link href={breadcrumbHref} className="hover:text-gray-700">
           Listings
         </Link>
         <span className="mx-2">/</span>
