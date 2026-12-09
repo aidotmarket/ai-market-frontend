@@ -8,19 +8,19 @@ import { useToast } from '@/components/Toast';
 import { createDataRequest } from '@/api/data-requests';
 import { buyerRequestAnonymizationEnabled, ownerRequestHref } from '@/lib/buyer-request-publication';
 import { parseRequestCategories, REQUEST_CATEGORY_HINT } from '@/lib/marketplaceCategories';
+import { REQUEST_FORM_PATH, readRequestPrefill, requestPrefillHref } from '@/lib/request-prefill';
+import { beginRequestIntent, clearRequestPrefill, requestAuthHref, takeRequestPrefill } from '@/lib/request-auth-return';
 import { AxiosError } from 'axios';
 import type { DataRequestUrgency } from '@/types';
 
-const SIGN_IN_HREF = '/login?redirect=%2Frequests%2Fnew';
-
-function SignInInvitation() {
+function SignInInvitation({ intent }: { intent?: string }) {
   return (
     <div className="mx-auto max-w-2xl px-4 py-12 sm:px-6 lg:px-8">
       <h1 className="text-2xl font-bold text-gray-900">Post a data request</h1>
       <p className="mt-3 text-gray-600">Tell sellers what data you need. It's free, and sellers who have it come to you.</p>
       <div className="mt-6 flex flex-col items-start gap-4">
-        <Link href={SIGN_IN_HREF} className="rounded-lg bg-[#3F51B5] px-4 py-2.5 text-sm font-medium text-white hover:bg-[#3545a0]">Sign in to post your request</Link>
-        <Link href="/register" className="text-sm font-medium text-[#3F51B5] underline">Create a free account</Link>
+        <Link href={requestAuthHref('/login', intent)} className="rounded-lg bg-[#3F51B5] px-4 py-2.5 text-sm font-medium text-white hover:bg-[#3545a0]">Sign in to post your request</Link>
+        <Link href={intent ? requestAuthHref('/register', intent) : '/register'} className="text-sm font-medium text-[#3F51B5] underline">Create a free account</Link>
       </div>
     </div>
   );
@@ -46,6 +46,9 @@ function RequestForm({ accountId, retireVisit }: {
   const [mounted, setMounted] = useState(false);
 
   const [description, setDescription] = useState('');
+  const [intent, setIntent] = useState<string | null>();
+  const tookPrefill = useRef(false);
+  const canSave = Array.from(description.trim()).length >= 20;
   const [categories, setCategories] = useState('');
   const [formatPreferences, setFormatPreferences] = useState('');
   const [priceMin, setPriceMin] = useState('');
@@ -63,6 +66,7 @@ function RequestForm({ accountId, retireVisit }: {
       const identity = state.isAuthenticated ? state.user?.id ?? null : null;
       if (owner.active && identity !== accountId) {
         owner.active = false;
+        clearRequestPrefill();
         // Also retire a batched A -> B -> A visit whose final React key is A.
         retireVisit();
       }
@@ -77,11 +81,26 @@ function RequestForm({ accountId, retireVisit }: {
     setMounted(true);
   }, []);
 
-  useEffect(() => {
-    if (hydrated && !isLoading && !isAuthenticated) {
-      router.replace(SIGN_IN_HREF);
+  useLayoutEffect(() => {
+    if (tookPrefill.current || !hydrated || isLoading || (isAuthenticated && !accountId)) return;
+    tookPrefill.current = true;
+    const { pathname, search, hash } = window.location;
+    if (pathname !== REQUEST_FORM_PATH) return;
+    const prefill = readRequestPrefill(pathname, hash);
+    if (hash.startsWith('#q=')) window.history.replaceState(window.history.state, '', pathname + search);
+    if (accountId) {
+      const restored = takeRequestPrefill(accountId);
+      setDescription(prefill || restored);
+    } else {
+      setIntent((prefill && beginRequestIntent(requestPrefillHref(prefill))) || null);
     }
-  }, [hydrated, isLoading, isAuthenticated, router]);
+  }, [hydrated, isLoading, isAuthenticated, accountId]);
+
+  useEffect(() => {
+    if (hydrated && !isLoading && !isAuthenticated && intent !== undefined) {
+      router.replace(requestAuthHref('/login', intent ?? undefined));
+    }
+  }, [hydrated, isLoading, isAuthenticated, intent, router]);
 
   if (isLoading || !hydrated || (isAuthenticated && !accountId)) {
     return (
@@ -97,7 +116,7 @@ function RequestForm({ accountId, retireVisit }: {
   }
 
   if (!isAuthenticated) {
-    return <SignInInvitation />;
+    return <SignInInvitation intent={intent ?? undefined} />;
   }
 
   async function handleSubmit(e: React.FormEvent) {
@@ -108,7 +127,7 @@ function RequestForm({ accountId, retireVisit }: {
       return owner?.active && lifetime.current === owner && state.isAuthenticated
         && state.user?.id === accountId;
     };
-    if (!description.trim() || submitting || !isCurrent()) return;
+    if (!canSave || submitting || !isCurrent()) return;
 
     setSubmitting(true);
     try {
@@ -128,6 +147,7 @@ function RequestForm({ accountId, retireVisit }: {
       });
 
       if (!isCurrent()) return;
+      clearRequestPrefill();
       toast('Saved as a draft. Review it and publish when you\'re ready.', 'success');
       router.push(ownerRequestHref(result));
     } catch (err) {
@@ -174,6 +194,7 @@ function RequestForm({ accountId, retireVisit }: {
           </label>
           <textarea
             id="description"
+            aria-describedby="description-hint"
             required
             rows={5}
             value={description}
@@ -181,6 +202,9 @@ function RequestForm({ accountId, retireVisit }: {
             placeholder="Describe the data you need, how you will use it, and any requirements."
             className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#3F51B5]"
           />
+          <p id="description-hint" className="mt-1 text-xs text-gray-600">
+            Add a short sentence describing what you need. Use at least 20 characters.
+          </p>
         </div>
 
         {/* Categories */}
@@ -285,7 +309,7 @@ function RequestForm({ accountId, retireVisit }: {
 
         <button
           type="submit"
-          disabled={submitting || !description.trim()}
+          disabled={submitting || !canSave}
           className="w-full rounded-lg bg-[#3F51B5] px-4 py-2.5 text-sm font-medium text-white transition-colors enabled:hover:bg-[#3545a0] disabled:cursor-not-allowed disabled:bg-gray-300 disabled:text-gray-700"
         >
           {submitting ? 'Saving draft' : 'Save draft'}

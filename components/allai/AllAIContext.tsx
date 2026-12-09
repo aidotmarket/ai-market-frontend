@@ -1,5 +1,7 @@
 'use client';
 
+import { REQUEST_FORM_PATH, readRequestPrefillTarget } from '@/lib/request-prefill';
+
 import {
   createContext,
   useContext,
@@ -158,6 +160,11 @@ function isAnonymousNextStep(value: unknown): value is AnonymousNextStep {
     typeof candidate.requires_account !== 'boolean'
   ) return false;
 
+  if (candidate.action === 'post_request') {
+    return candidate.requires_account &&
+      (candidate.url === REQUEST_FORM_PATH || Boolean(readRequestPrefillTarget(candidate.url)));
+  }
+
   const path = candidate.url.split('?', 1)[0].split('#', 1)[0].replace(/\/$/, '') || '/';
   const publicRoutes: Record<string, string> = {
     browse_listings: '/listings',
@@ -169,7 +176,6 @@ function isAnonymousNextStep(value: unknown): value is AnonymousNextStep {
     view_aim_data: '/aim-data',
   };
   const accountRoutes: Record<string, string> = {
-    post_request: '/requests/new',
     publish_listing: '/partner',
     buy_listing: '/listings',
     save_listing: '/listings',
@@ -705,15 +711,20 @@ export function AllAIProvider({ children }: { children: ReactNode }) {
             if (evt.type === 'safe_failure' && isAnonymousSafeOutcome(evt.outcome)) {
               const outcome = evt.outcome;
               const fallback = resources.safeOutcomes[outcome];
+              const step = evt.next_step;
+              const nextStep = outcome === 'no_matches' && anonymousSurfaceActive
+                && isAnonymousNextStep(step) && step.action === 'post_request' && readRequestPrefillTarget(step.url)
+                ? step : undefined;
               const surface = listingMatch ? 'listing' : contextPath === '/' ? 'homepage' : undefined;
-              const fallbackDestinations = surface && anonymousFallbackDestinations(evt, surface);
+              const fallbackDestinations = !nextStep && surface ? anonymousFallbackDestinations(evt, surface) : undefined;
               setMessages((prev) =>
                 prev.map((m) =>
                   m.id === assistantId
                     ? {
                         ...m,
-                        content: !signedOutGatewayHelp && !fallbackDestinations && typeof evt.text === 'string' && evt.text ? evt.text : fallback,
+                        content: !nextStep && !signedOutGatewayHelp && !fallbackDestinations && typeof evt.text === 'string' && evt.text ? evt.text : fallback,
                         safeOutcome: outcome,
+                        nextStep,
                         pricingRecoveryEligible: sentFromSignedOutPricing &&
                           (outcome === 'answer_unverified' || outcome === 'retrieval_unavailable'),
                         fallbackDestinations,

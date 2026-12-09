@@ -19,9 +19,10 @@ export function formatTwoFactorRemaining(ms: number): string {
 
 interface TwoFactorChallengeProps {
   onVerified?: () => void;
+  onAbandoned?: () => void;
 }
 
-export default function TwoFactorChallenge({ onVerified }: TwoFactorChallengeProps) {
+export default function TwoFactorChallenge({ onVerified, onAbandoned }: TwoFactorChallengeProps) {
   const router = useRouter();
   const pendingTwoFactor = useAuthStore((s) => s.pendingTwoFactor);
   const verifyTwoFactor = useAuthStore((s) => s.verifyTwoFactor);
@@ -70,10 +71,11 @@ export default function TwoFactorChallenge({ onVerified }: TwoFactorChallengePro
     }
 
     if (isExpired) {
+      onAbandoned?.();
       clearPendingTwoFactor();
       router.replace('/login?error=two_factor_expired');
     }
-  }, [clearPendingTwoFactor, isExpired, pendingTwoFactor, router]);
+  }, [clearPendingTwoFactor, isExpired, onAbandoned, pendingTwoFactor, router]);
 
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -96,6 +98,7 @@ export default function TwoFactorChallenge({ onVerified }: TwoFactorChallengePro
       if (result.reason === 'invalid_code') {
         setError('Invalid verification code');
       } else {
+        onAbandoned?.();
         router.replace('/login?error=two_factor_expired');
       }
     } finally {
@@ -158,6 +161,15 @@ export default function TwoFactorChallenge({ onVerified }: TwoFactorChallengePro
           {isSubmitting ? 'Verifying...' : 'Verify and continue'}
         </button>
       </form>
+      {onAbandoned && (
+        <button type="button" className="mt-4 text-sm text-[#3F51B5] underline" onClick={() => {
+          onAbandoned();
+          clearPendingTwoFactor();
+          router.replace('/listings');
+        }}>
+          Cancel data request
+        </button>
+      )}
     </div>
   );
 }

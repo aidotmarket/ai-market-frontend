@@ -3,7 +3,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { useParams, useSearchParams, useRouter } from 'next/navigation';
 import { resumeAuthContinuation } from '@/lib/aim-data-continuation';
-import { consumeRequestAuthReturn } from '@/lib/request-auth-return';
+import { REQUEST_FORM_PATH } from '@/lib/request-prefill';
+import { consumeRequestAuthReturn, discardRequestIntent, finishRequestIntent, oauthRequestIntent } from '@/lib/request-auth-return';
 import TwoFactorChallenge from '@/components/TwoFactorChallenge';
 import { useAuthStore } from '@/store/auth';
 
@@ -15,6 +16,15 @@ export default function OAuthCallbackPage() {
   const pendingTwoFactor = useAuthStore((s) => s.pendingTwoFactor);
   const [error] = useState('');
   const calledRef = useRef(false);
+  const attempt = useRef<{ ref: string; nonce: string } | null>(null);
+  const finish = async () => {
+    const current = attempt.current;
+    const returnPath = consumeRequestAuthReturn('oauth', resumeAuthContinuation(current ? REQUEST_FORM_PATH : null));
+    const { user, isAuthenticated } = useAuthStore.getState();
+    router.replace(current
+      ? await finishRequestIntent(current.ref, 'oauth', isAuthenticated ? user : null, returnPath, current.nonce)
+      : returnPath);
+  };
 
   useEffect(() => {
     if (calledRef.current) return;
@@ -26,18 +36,22 @@ export default function OAuthCallbackPage() {
     const nonce = sessionStorage.getItem('oauth_nonce');
     sessionStorage.removeItem('oauth_nonce');
 
+    const ref = nonce ? oauthRequestIntent(nonce) : undefined;
     if (!code || !state || !nonce) {
+      discardRequestIntent(ref);
       router.replace('/login?error=oauth_failed');
       return;
     }
 
+    if (ref) attempt.current = { ref, nonce };
     oauthLogin(provider, code, state, nonce)
       .then((result) => {
         if (!result.requiresTwoFactor) {
-          router.replace(consumeRequestAuthReturn('oauth', resumeAuthContinuation()));
+          void finish();
         }
       })
       .catch(() => {
+        discardRequestIntent(ref);
         router.replace('/login?error=oauth_failed');
       });
   }, [params.provider, searchParams, router, oauthLogin]);
@@ -56,7 +70,7 @@ export default function OAuthCallbackPage() {
   if (pendingTwoFactor) {
     return (
       <div className="flex min-h-[calc(100vh-10rem)] items-center justify-center px-4">
-        <TwoFactorChallenge onVerified={() => router.replace(consumeRequestAuthReturn('oauth', resumeAuthContinuation()))} />
+        <TwoFactorChallenge onVerified={finish} onAbandoned={attempt.current?.ref ? () => discardRequestIntent(attempt.current?.ref) : undefined} />
       </div>
     );
   }

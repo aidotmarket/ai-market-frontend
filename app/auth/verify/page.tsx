@@ -3,7 +3,8 @@
 import { Suspense, useEffect, useRef } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { resumeAuthContinuation } from '@/lib/aim-data-continuation';
-import { consumeRequestAuthReturn } from '@/lib/request-auth-return';
+import { REQUEST_FORM_PATH } from '@/lib/request-prefill';
+import { consumeRequestAuthReturn, discardRequestIntent, finishRequestIntent, magicRequestIntent } from '@/lib/request-auth-return';
 import TwoFactorChallenge from '@/components/TwoFactorChallenge';
 import { useAuthStore } from '@/store/auth';
 
@@ -13,25 +14,31 @@ function MagicLinkVerifyContent() {
   const magicLinkVerify = useAuthStore((s) => s.magicLinkVerify);
   const pendingTwoFactor = useAuthStore((s) => s.pendingTwoFactor);
   const calledRef = useRef(false);
+  const intent = useRef<string | undefined>(undefined);
+  const finish = async () => {
+    const ref = intent.current;
+    const returnPath = consumeRequestAuthReturn('email', resumeAuthContinuation(ref ? REQUEST_FORM_PATH : null));
+    const { user, isAuthenticated } = useAuthStore.getState();
+    router.replace(ref
+      ? await finishRequestIntent(ref, 'magic', isAuthenticated ? user : null, returnPath)
+      : returnPath);
+  };
 
   useEffect(() => {
     if (calledRef.current) return;
     calledRef.current = true;
 
     const token = searchParams.get('token');
-    const purpose = searchParams.get('purpose');
-
-    void purpose;
-
     if (!token) {
       router.replace('/login?error=invalid_link');
       return;
     }
 
+    intent.current = magicRequestIntent();
     magicLinkVerify(token)
       .then((result) => {
         if (!result.requiresTwoFactor) {
-          router.replace(consumeRequestAuthReturn('email', resumeAuthContinuation()));
+          void finish();
         }
       })
       .catch(() => {
@@ -42,7 +49,7 @@ function MagicLinkVerifyContent() {
   if (pendingTwoFactor) {
     return (
       <div className="flex min-h-[calc(100vh-10rem)] items-center justify-center px-4">
-        <TwoFactorChallenge onVerified={() => router.replace(consumeRequestAuthReturn('email', resumeAuthContinuation()))} />
+        <TwoFactorChallenge onVerified={finish} onAbandoned={intent.current ? () => discardRequestIntent(intent.current) : undefined} />
       </div>
     );
   }

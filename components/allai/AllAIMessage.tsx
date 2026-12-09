@@ -50,7 +50,7 @@ export default function AllAIMessage({
   }
 
   // assistant
-  const hasRecoveryLinks = !message.fallbackDestinations && (message.safeOutcome === 'answer_unverified' ||
+  const hasRecoveryLinks = !message.nextStep && !message.fallbackDestinations && (message.safeOutcome === 'answer_unverified' ||
     message.safeOutcome === 'retrieval_unavailable' ||
     message.safeOutcome === 'no_matches' || message.safeOutcome === 'rate_limited');
   const showPricingRecovery = message.pricingRecoveryEligible && hasRecoveryLinks && !user && !token && page === '/pricing';
@@ -116,7 +116,7 @@ export default function AllAIMessage({
         {ticketStatusCards.map((card) => (
           <TicketStatusCard key={`${message.id}-${card.public_ref}-${card.updated_at}`} card={card} />
         ))}
-        {message.nextStep && !message.safeOutcome && (
+        {message.nextStep && (
           <AllAINextStep nextStep={message.nextStep} />
         )}
       </div>

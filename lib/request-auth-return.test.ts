@@ -1,6 +1,12 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { consumeRequestAuthReturn, saveRequestAuthReturn } from './request-auth-return';
+import {
+  beginRequestIntent, consumeRequestAuthReturn, discardRequestIntent, finishRequestIntent,
+  oauthRequestIntent, prepareRequestIntent, requestAuthHref, requestIntentRef,
+  saveRequestAuthReturn, takeRequestPrefill,
+} from './request-auth-return';
+import { readRequestPrefillTarget, requestPrefillHref } from './request-prefill';
+import { validateRedirect } from './redirect';
 
 const path = '/requests/i-need-an-entirely-synthetic-retail-sales-dataset-to-test-a-sales-292929f3?reply=1#respond';
 beforeEach(() => { sessionStorage.clear(); localStorage.clear(); });
@@ -58,4 +64,79 @@ it.each([`${handoff}?x=1`, `${handoff}#fragment`, `${handoff}/`, `${handoff}\n`,
   handoff.replace('A', '%41'), '/checkout/h/../listings'])('rejects malformed handoff %s', target => {
   saveRequestAuthReturn('email', target);
   expect(consumeRequestAuthReturn('email', '/listings')).toBe('/listings');
+});
+
+const form = '/requests/new';
+const account = { id: 'buyer-1', email: 'buyer@example.test' };
+const text = 'LiDAR & Terrain? %2F';
+const target = requestPrefillHref(text);
+
+it('matches backend whitespace and UTF-8 truncation on a complete code-point boundary', () => {
+  const clean = 'LiDAR Maps café';
+  expect(readRequestPrefillTarget(requestPrefillHref('  LiDAR\u0000\u007f\tMaps\u0085café '))).toBe(clean);
+  const fitting = '界'.repeat(64);
+  expect(readRequestPrefillTarget(requestPrefillHref(fitting))).toBe(fitting);
+  const over = 'x' + '🚀'.repeat(60);
+  const bounded = 'x' + '🚀'.repeat(47) + '…';
+  expect(readRequestPrefillTarget(requestPrefillHref(over))).toBe(bounded);
+  expect(new TextEncoder().encode(bounded).length).toBe(192);
+  expect(readRequestPrefillTarget(form + '#q=' + encodeURIComponent('界'.repeat(65)))).toBe('');
+  expect(readRequestPrefillTarget(target)).toBe(text);
+});
+
+it('carries only a validated opaque reference and consumes password prefill once for its owner', async () => {
+  const ref = beginRequestIntent(target)!;
+  const href = requestAuthHref('/login', ref);
+  expect(href).not.toContain('LiDAR');
+  expect(new URL(href, location.origin).searchParams.get('request_intent')).toBe(ref);
+  expect(requestIntentRef('//other.test/requests/new', ref)).toBeUndefined();
+  expect(requestIntentRef(form + '#q=lidar', ref)).toBeUndefined();
+  expect(requestIntentRef(form, text)).toBeUndefined();
+  expect(validateRedirect(target)).toBe(form);
+  expect(await finishRequestIntent(ref, 'password', account, form, ' BUYER@example.test ')).toBe(form);
+  expect(takeRequestPrefill(account.id)).toBe(text);
+  await finishRequestIntent(ref, 'password', account, form, account.email);
+  expect(takeRequestPrefill(account.id)).toBe('');
+});
+
+it('never returns ready text to a different authenticated account', async () => {
+  const ref = beginRequestIntent(target);
+  await finishRequestIntent(ref, 'password', account, form, account.email);
+  expect(takeRequestPrefill('buyer-2')).toBe('');
+  expect(takeRequestPrefill(account.id)).toBe('');
+});
+
+it('requires the OAuth attempt nonce and a matching entered email', async () => {
+  const ref = beginRequestIntent(target);
+  prepareRequestIntent(ref, 'oauth', { email: account.email, nonce: 'issued-nonce' });
+  expect(oauthRequestIntent('other-nonce')).toBeUndefined();
+  expect(oauthRequestIntent('issued-nonce')).toBe(ref);
+  await finishRequestIntent(ref, 'oauth', account, form, 'other-nonce');
+  expect(takeRequestPrefill(account.id)).toBe('');
+  await finishRequestIntent(ref, 'oauth', { ...account, email: 'other@example.test' }, form, 'issued-nonce');
+  await finishRequestIntent(ref, 'oauth', account, form, 'issued-nonce');
+  expect(takeRequestPrefill(account.id)).toBe('');
+});
+
+it.each(['expired', 'abandoned', 'connector took precedence'])('falls back after %s', async (reason) => {
+  const ref = beginRequestIntent(target);
+  let redirect = form;
+  if (reason === 'expired') vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 30 * 60_000);
+  if (reason === 'abandoned') discardRequestIntent(ref);
+  if (reason === 'connector took precedence') redirect = '/oauth/connect?request=fixture';
+  try {
+    expect(await finishRequestIntent(ref, 'password', account, redirect, account.email)).toBe(redirect);
+    expect(takeRequestPrefill(account.id)).toBe('');
+  } finally { vi.restoreAllMocks(); }
+});
+
+it('falls back with blocked storage', async () => {
+  vi.stubGlobal('sessionStorage', {
+    getItem: () => { throw new Error('disabled'); },
+    setItem: () => { throw new Error('disabled'); },
+  });
+  const ref = beginRequestIntent(target);
+  expect(ref).toBeUndefined();
+  expect(await finishRequestIntent(ref, 'password', account, form, account.email)).toBe(form);
+  expect(takeRequestPrefill(account.id)).toBe('');
 });

@@ -1575,7 +1575,7 @@ describe('static Pricing recovery', () => {
 });
 
 describe('mounted anonymous next-step navigation', () => {
-  async function mountAnswer(nextStep: Record<string, unknown>, safeFailure = false) {
+  async function mountAnswer(nextStep: Record<string, unknown>, safeFailure: boolean | 'no_matches' = false) {
     mocks.pathname = '/';
     fetchMock.mockImplementation(async (input) => {
       const url = String(input);
@@ -1589,7 +1589,7 @@ describe('mounted anonymous next-step navigation', () => {
           source_revision_set: 'f'.repeat(64), next_step: nextStep,
         };
         return safeFailure
-          ? sseEvents(answer, { type: 'safe_failure', outcome: 'answer_unverified', text: 'Unable to verify this answer.', next_step: nextStep })
+          ? sseEvents(answer, { type: 'safe_failure', outcome: safeFailure === 'no_matches' ? safeFailure : 'answer_unverified', text: 'Unable to verify this answer.', next_step: nextStep })
           : sseEvents(answer);
       }
       throw new Error(`Unexpected request: ${url}`);
@@ -1618,6 +1618,26 @@ describe('mounted anonymous next-step navigation', () => {
       `/register?redirect=${encodeURIComponent(step.url)}`
     );
     expect(screen.getByText(anonymousAllAIResources(context().locale).accountRequired)).not.toBeNull();
+  });
+
+  it.each([false, 'no_matches'] as const)('opens the exact prefilling form from a typed allAI action (%s)', async (event) => {
+    const url = '/requests/new#q=LiDAR%20%26%20Maps%20%252F';
+    await mountAnswer({ ...accountNextSteps[0], url }, event);
+    await send();
+    const link = screen.getByRole('link', { name: 'post_request' });
+    expect(link.getAttribute('href')).toBe(url);
+    expect(link.getAttribute('referrerpolicy')).toBe('no-referrer');
+    expect(screen.getAllByRole('link')).toHaveLength(1);
+  });
+
+  it.each([
+    '//example.test/requests/new#q=lidar', '/requests/new/elsewhere#q=lidar',
+    '/requests/new?other=1#q=lidar', '/requests/new#q=one&q=two',
+    '/requests/new#q=' + 'x'.repeat(193), '/requests/new#q=%E0%A4%A',
+  ])('rejects an invalid post-request destination %s', async (url) => {
+    await mountAnswer({ ...accountNextSteps[0], url });
+    await send();
+    expect(screen.queryByTestId('allai-next-step')).toBeNull();
   });
 
   it.each([...publicNextSteps, ...accountNextSteps])('rejects the wrong account flag for $action', async (step) => {

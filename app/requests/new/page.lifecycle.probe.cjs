@@ -59,6 +59,13 @@ async function mounted(strict = false, state = initialAuth()) {
       ownerRequestHref: ({ id, slug }) => `/requests/${encodeURIComponent(slug || id)}`,
     },
     '@/lib/marketplaceCategories': marketplaceCategories,
+    '@/lib/request-prefill': require('../../../lib/request-prefill.ts'),
+    '@/lib/request-auth-return': {
+      beginRequestIntent: () => undefined,
+      clearRequestPrefill: () => {},
+      takeRequestPrefill: () => '',
+      requestAuthHref: (page) => page + '?redirect=%2Frequests%2Fnew',
+    },
     '@/api/data-requests': { createDataRequest: (data) => {
       // Normalize VM realm prototypes while preserving undefined payload fields.
       calls.push(structuredClone(data));
@@ -67,7 +74,7 @@ async function mounted(strict = false, state = initialAuth()) {
     axios: { AxiosError },
   };
   const vmModule = { exports: {} };
-  vm.runInNewContext(js, { module: vmModule, exports: vmModule.exports, require: (name) => {
+  vm.runInNewContext(js, { module: vmModule, exports: vmModule.exports, window: dom.window, require: (name) => {
     assert.ok(name in dependencies, `Unexpected import: ${name}`);
     return dependencies[name];
   } }, { filename: 'actual-new-request-page.js' });
@@ -222,12 +229,12 @@ for (const logout of [false, true]) test(`clears every field and pending state o
       await h.update(initialAuth());
     }
     assert.deepEqual(h.values(), blank);
-    await h.fill({ description: 'New account draft' });
+    await h.fill({ description: 'New account draft description' });
     assert.equal(h.button().disabled, false);
     h.pushes.length = 0;
     await h.settle(0, validationError('Old account failure'));
     assert.deepEqual(h.toasts, []); assert.deepEqual(h.pushes, []);
-    assert.equal(h.values().description, 'New account draft');
+    assert.equal(h.values().description, 'New account draft description');
     assert.equal(h.calls.length, 1);
   } finally { await h.close(); }
 });

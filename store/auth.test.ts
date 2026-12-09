@@ -170,7 +170,7 @@ describe('auth store login-time 2FA', () => {
 
     await expect(
       useAuthStore.getState().register('new@example.com', 'password123', 'New', 'Buyer')
-    ).resolves.toBeUndefined();
+    ).resolves.toEqual({ ...user, email_verified_at: null });
 
     expect(authApi.register).toHaveBeenCalledWith({
       email: 'new@example.com',

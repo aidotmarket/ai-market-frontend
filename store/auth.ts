@@ -1,6 +1,7 @@
 'use client';
 
 import { create } from 'zustand';
+import { clearRequestPrefill } from '@/lib/request-auth-return';
 import { authSessionOwner, advanceAuthSessionOwner, assertAuthSessionOwner, isAuthSessionOwner } from '@/lib/auth-session-owner';
 import type { LoginResult, TokenResponse, User } from '@/types';
 import * as authApi from '@/api/auth';
@@ -24,7 +25,7 @@ interface AuthState {
   rotateSession: (tokenRes: TokenResponse) => Promise<void>;
   completeSession: (tokenRes: TokenResponse) => Promise<void>;
   login: (email: string, password: string) => Promise<AuthFlowResult>;
-  register: (email: string, password: string, firstName?: string, lastName?: string, role?: "buyer" | "seller" | "model_provider" | "admin", companyName?: string) => Promise<void>;
+  register: (email: string, password: string, firstName?: string, lastName?: string, role?: "buyer" | "seller" | "model_provider" | "admin", companyName?: string) => Promise<User | undefined>;
   oauthLogin: (provider: string, code: string, state: string, nonce: string) => Promise<AuthFlowResult>;
   magicLinkVerify: (token: string) => Promise<AuthFlowResult>;
   verifyTwoFactor: (code: string) => Promise<TwoFactorVerifyResult>;
@@ -140,7 +141,7 @@ export const useAuthStore = create<AuthState>((set, get) => {
 
     register: async (email, password, firstName, lastName, role = "buyer" as "buyer" | "seller" | "model_provider" | "admin", companyName) => {
       try {
-        await authApi.register({
+        return await authApi.register({
           email,
           password,
           first_name: firstName,
@@ -206,6 +207,7 @@ export const useAuthStore = create<AuthState>((set, get) => {
     logout: async () => {
       const owner = advanceAuthSessionOwner();
       const clear = () => {
+        clearRequestPrefill();
         clearConnectorContinuation();
         setConnectorStatus(false);
         set({ user: null, token: null, isAuthenticated: false, pendingTwoFactor: null,
