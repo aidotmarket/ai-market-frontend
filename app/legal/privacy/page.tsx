@@ -49,10 +49,10 @@ export default function PrivacyNoticePage() {
           You can connect your ai.market account to an AI assistant such as Claude. You sign in on ai.market and approve what the assistant may access. You can revoke that access at any time under Connected apps in your account settings, or in the assistant.
         </p>
         <p>
-          When the assistant uses ai.market on your behalf, we process your account details, organization membership, marketplace listings, your activity notices and your data requests, only to answer that request. We do not receive your conversation with the assistant.
+          When the assistant uses ai.market on your behalf, we process your account details, organization membership, marketplace listings, your activity notices and your data requests, to answer that request. We do not receive your conversation with the assistant.
         </p>
         <p>
-          For security and abuse prevention we keep a record of each request: the time, which tool was used, whether it succeeded, the app and approval it came through, your account and organization, and one-way fingerprints of the request contents, the response and your browser details. We do not store the request text or the response, except the <a href="#search-words">search words</a> described above. If a connection attempt fails authentication, we also record the IP address it came from. We keep these records for 12 months, then delete them.
+          For security and abuse prevention we keep a record of each request: the time, which tool was used, whether it succeeded, the app and approval it came through, your account and organization, and one-way fingerprints of the request contents, the response and your browser details. We do not store the request text or the response, except the <a href="#search-words">search words</a> described above. If a connection attempt fails authentication, we also record the IP address it came from. We keep these security records for 12 months, then delete them.
         </p>
         <p>
           The assistant provider handles your conversation under its own privacy terms. Questions: <a href="mailto:privacy@ai.market">privacy@ai.market</a>.
