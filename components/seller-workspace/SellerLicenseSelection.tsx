@@ -1,6 +1,6 @@
 'use client';
 
-import {useEffect,useRef,useState} from 'react';
+import {useEffect,useId,useRef,useState} from 'react';
 import {
   LICENSE_HASHES, licenseHashesFor, isCurrentLicenseSelection, CURRENT_COVENANT_VERSION, COVENANT_CONFIRMATION, createStandardSelection, submitCustomLicenseText, licenseDocumentPath,
   type LicenseSelection,
@@ -174,6 +174,8 @@ export default function SellerLicenseSelection({value, onChange, disabled = fals
   },[customPreview]);
   const knownLegal=legalState.kind==='known'&&legalState.value.status==='known'?legalState.value:null;
   const known=!legalIdentityEnabled||knownLegal!==null;
+  const legalIdentityHintId=useId();
+  const showLegalIdentityHint=legalIdentityEnabled&&legalState.kind==='required'&&!disabled&&!submitting;
   const legalChanged=legalState.kind==='required'?Boolean(legalName.trim()||country):Boolean(knownLegal&&(legalName.trim()!==knownLegal.legal_name||country!==knownLegal.jurisdiction));
   const legalDirty=Boolean(knownLegal&&editingLegal&&legalChanged);
   useEffect(()=>{onLegalDirtyChange?.(legalDirty);},[legalDirty,onLegalDirtyChange]);
@@ -192,8 +194,9 @@ export default function SellerLicenseSelection({value, onChange, disabled = fals
       {legalState.kind==='unavailable'&&<p role="alert">We could not check your legal details right now. <button type="button" className="underline" onClick={()=>void checkIdentity()}>Retry</button></p>}
       {legalError&&<p role="alert" className="text-sm text-red-800">{legalError}</p>}
     </section>}
-  <fieldset disabled={disabled || submitting || !known} className="space-y-5 rounded-xl border border-gray-200 bg-white p-5">
+  <fieldset disabled={disabled || submitting || !known} aria-describedby={showLegalIdentityHint ? legalIdentityHintId : undefined} className="space-y-5 rounded-xl border border-gray-200 bg-white p-5 disabled:[&_:is(input,select,textarea,button):disabled]:cursor-not-allowed disabled:[&_:is(input,select,textarea,button):disabled]:opacity-50">
     <legend className="px-1 text-lg font-semibold text-gray-900">How can buyers use this data?</legend>
+    {showLegalIdentityHint&&<p id={legalIdentityHintId} className="text-sm text-amber-900">Save your legal name and country first to sign a licence</p>}
     {stale && <p role="alert">This saved licence selection is out of date. Re-select the licence and covenant at the current version, then sign again. <button type="button" onClick={() => chooseKind(value.kind)}>Re-select at current version</button></p>}
     <div className="grid gap-4 sm:grid-cols-2">
       <label className={`rounded-xl border p-4 ${value.kind === 'standard' ? 'border-indigo-500 bg-indigo-50' : 'border-gray-200'}`}>
