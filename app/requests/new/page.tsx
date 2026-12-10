@@ -27,7 +27,7 @@ function SignInInvitation({ query }: { query?: string }) {
       )}
       <div className="mt-6 flex flex-col items-start gap-4">
         <Link href={SIGN_IN_HREF} className="rounded-lg bg-[#3F51B5] px-4 py-2.5 text-sm font-medium text-white hover:bg-[#3545a0]">Sign in to post your request</Link>
-        <Link href={query ? '/register?redirect=%2Frequests%2Fnew' : '/register'} className="text-sm font-medium text-[#3F51B5] underline">Create a free account</Link>
+        <Link href="/register?redirect=%2Frequests%2Fnew" className="text-sm font-medium text-[#3F51B5] underline">Create a free account</Link>
       </div>
     </div>
   );

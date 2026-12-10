@@ -35,7 +35,7 @@ it('replaces the signed-out URL after auth resolves and the invitation is commit
   expect(screen.getByRole('heading', { name: 'Post a data request' })).toBeTruthy();
   expect(container.querySelector('.animate-spin')).toBeNull();
   expect(screen.getByText("Tell sellers what data you need. It's free, and sellers who have it come to you.")).toBeTruthy();
-  expect(screen.getByRole('link', { name: 'Create a free account' }).getAttribute('href')).toBe('/register');
+  expect(screen.getByRole('link', { name: 'Create a free account' }).getAttribute('href')).toBe('/register?redirect=%2Frequests%2Fnew');
   expect(mocks.router.replace).toHaveBeenCalledExactlyOnceWith('/login?redirect=%2Frequests%2Fnew');
   expect(mocks.router.push).not.toHaveBeenCalled();
   expect(mocks.createDataRequest).not.toHaveBeenCalled();
@@ -48,7 +48,7 @@ it('includes the invitation links without a spinner in the server response for v
 
   expect(links).toEqual([
     ['Sign in to post your request', '/login?redirect=%2Frequests%2Fnew'],
-    ['Create a free account', '/register'],
+    ['Create a free account', '/register?redirect=%2Frequests%2Fnew'],
   ]);
   expect(doc.querySelector('.animate-spin')).toBeNull();
   expect(mocks.router.replace).not.toHaveBeenCalled();

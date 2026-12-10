@@ -155,23 +155,36 @@ it('returns to a blank request after OAuth sign-in using the existing return slo
   }));
 });
 
-it('returns to a blank request after registering, verifying email, and signing in from the registration page', async () => {
-  const { registerHref } = startFromSearch();
-  expect(registerHref).toBe(register);
-  mount(registerHref, <RegisterForm />);
-  credentials();
-  fireEvent.change(screen.getByLabelText('Confirm password'), { target: { value: 'password123' } });
-  fireEvent.click(screen.getByRole('button', { name: 'Create account' }));
-  const confirmation = await screen.findByText(/We sent a verification link/);
-  const loginHref = confirmation.querySelector('a')?.getAttribute('href');
-  expect(loginHref).toBe(signIn);
+it.each(['registration confirmation', 'email verification'])(
+  'returns to a blank request after signing in from the %s page',
+  async (source) => {
+    const { registerHref } = startFromSearch();
+    expect(registerHref).toBe(register);
+    mount(registerHref, <RegisterForm />);
+    credentials();
+    fireEvent.change(screen.getByLabelText('Confirm password'), { target: { value: 'password123' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Create account' }));
+    const confirmation = await screen.findByText(/We sent a verification link/);
+    const confirmationHref = confirmation.querySelector('a')?.getAttribute('href');
+    expect(confirmationHref).toBe(signIn);
 
-  mount('/auth/verify-email?token=verified-token', <VerifyEmailPage />);
-  expect((await screen.findByRole('link', { name: 'Sign in' })).getAttribute('href')).toBe('/login');
-  mount(loginHref!, <LoginForm />);
-  submitPassword();
-  await expectBlankRequest();
-});
+    let loginHref = confirmationHref;
+    if (source === 'email verification') {
+      sessionStorage.clear();
+      localStorage.clear();
+      mount('/auth/verify-email?token=verified-token', <VerifyEmailPage />);
+      const requestSignIn = await screen.findByRole('link', { name: 'Sign in to post a data request' });
+      expect(screen.getByRole('link', { name: 'Sign in' }).getAttribute('href')).toBe('/login');
+      expect(sessionStorage.length).toBe(0);
+      expect(localStorage.length).toBe(0);
+      loginHref = requestSignIn.getAttribute('href');
+    }
+    expect(loginHref).toBe(signIn);
+    mount(loginHref!, <LoginForm />);
+    submitPassword();
+    await expectBlankRequest();
+  },
+);
 
 it.each([false, true])('returns to a blank request by magic link with prior return slot = %s', async (hasPriorReturn) => {
   const { loginHref } = startFromSearch();
