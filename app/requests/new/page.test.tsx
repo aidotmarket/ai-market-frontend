@@ -13,6 +13,8 @@ vi.mock('@/components/Toast', () => ({ useToast: () => ({ toast: mocks.toast }) 
 vi.mock('@/api/data-requests', () => ({ createDataRequest: mocks.createDataRequest, publishDataRequest: mocks.publishDataRequest }));
 beforeEach(() => {
   vi.clearAllMocks();
+  sessionStorage.clear();
+  window.history.replaceState(null, '', '/requests/new');
   useAuthStore.setState({ user: null, isAuthenticated: false, isLoading: false, hydrated: true });
 });
 afterEach(cleanup);
@@ -33,7 +35,7 @@ it('replaces the signed-out URL after auth resolves and the invitation is commit
   expect(screen.getByRole('heading', { name: 'Post a data request' })).toBeTruthy();
   expect(container.querySelector('.animate-spin')).toBeNull();
   expect(screen.getByText("Tell sellers what data you need. It's free, and sellers who have it come to you.")).toBeTruthy();
-  expect(screen.getByRole('link', { name: 'Create a free account' }).getAttribute('href')).toBe('/register');
+  expect(screen.getByRole('link', { name: 'Create a free account' }).getAttribute('href')).toBe('/register?redirect=%2Frequests%2Fnew');
   expect(mocks.router.replace).toHaveBeenCalledExactlyOnceWith('/login?redirect=%2Frequests%2Fnew');
   expect(mocks.router.push).not.toHaveBeenCalled();
   expect(mocks.createDataRequest).not.toHaveBeenCalled();
@@ -46,7 +48,7 @@ it('includes the invitation links without a spinner in the server response for v
 
   expect(links).toEqual([
     ['Sign in to post your request', '/login?redirect=%2Frequests%2Fnew'],
-    ['Create a free account', '/register'],
+    ['Create a free account', '/register?redirect=%2Frequests%2Fnew'],
   ]);
   expect(doc.querySelector('.animate-spin')).toBeNull();
   expect(mocks.router.replace).not.toHaveBeenCalled();
@@ -77,4 +79,79 @@ it('continues the shared gated draft by ID while its serving slug is null', asyn
   fireEvent.change(screen.getByLabelText('Description'), { target: { value: fixture.create.description } });
   fireEvent.click(screen.getByRole('button', { name: 'Save draft' }));
   await waitFor(() => expect(mocks.router.push).toHaveBeenCalledExactlyOnceWith(`/requests/${id}`));
+});
+
+it('consumes lidar once, explains the minimum, and only saves after explicit editing and submission', async () => {
+  window.history.replaceState({ visit: 1 }, '', '/requests/new#q=lidar');
+  useAuthStore.setState({ hydrated: false, isLoading: true });
+  const view = render(<NewDataRequestPage />);
+  expect(window.location.hash).toBe('');
+  act(() => useAuthStore.setState({
+    user: { id: 'buyer-1' } as User, isAuthenticated: true, hydrated: true, isLoading: false,
+  }));
+  const description = screen.getByRole('textbox', { name: 'Description', description: /at least 20 characters/ });
+  const save = screen.getByRole('button', { name: 'Save draft' });
+  expect(description).toHaveProperty('value', 'lidar');
+  expect(screen.queryByLabelText('Title')).toBeNull();
+  expect(screen.getByLabelText('Categories')).toHaveProperty('value', '');
+  expect(window.location.hash).toBe('');
+  expect(window.history.state).toEqual({ visit: 1 });
+  expect(save).toHaveProperty('disabled', true);
+  fireEvent.submit(description.closest('form')!);
+  fireEvent.change(description, { target: { value: '  ' + '🚀'.repeat(19) + '  ' } });
+  expect(save).toHaveProperty('disabled', true);
+  expect(mocks.createDataRequest).not.toHaveBeenCalled();
+  fireEvent.change(description, { target: { value: '  LiDAR scans for coastal erosion  ' } });
+  act(() => useAuthStore.setState({ user: { id: 'buyer-1' } as User }));
+  view.rerender(<NewDataRequestPage />);
+  expect(description).toHaveProperty('value', '  LiDAR scans for coastal erosion  ');
+  mocks.createDataRequest.mockResolvedValue({ slug: 'private' });
+  fireEvent.click(save);
+  await waitFor(() => expect(mocks.router.push).toHaveBeenCalledWith('/requests/private'));
+  expect(mocks.createDataRequest).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    description: 'LiDAR scans for coastal erosion',
+  }));
+  expect(mocks.createDataRequest.mock.calls[0][0]).not.toHaveProperty('title');
+  expect(mocks.publishDataRequest).not.toHaveBeenCalled();
+});
+
+it('scrubs same-document request fragments and preserves any manual description edits', () => {
+  useAuthStore.setState({ user: { id: 'buyer-1' } as User, isAuthenticated: true });
+  render(<NewDataRequestPage />);
+  const description = screen.getByLabelText('Description');
+  const hashChange = (hash: string) => act(() => {
+    window.history.replaceState({ visit: 2 }, '', '/requests/new' + hash);
+    window.dispatchEvent(new HashChangeEvent('hashchange'));
+  });
+
+  hashChange('#q=lidar');
+  expect(description).toHaveProperty('value', 'lidar');
+  expect(window.location.hash).toBe('');
+  expect(window.history.state).toEqual({ visit: 2 });
+
+  fireEvent.change(description, { target: { value: 'My edited request' } });
+  hashChange('#q=another-query');
+  expect(description).toHaveProperty('value', 'My edited request');
+  expect(window.location.hash).toBe('');
+  expect(mocks.createDataRequest).not.toHaveBeenCalled();
+});
+
+it.each([
+  ['#q=%3Cimg%20src%3Dx%3E%20%252F%26%3D%23', '<img src=x> %2F&=#'],
+  ['#q=LiDAR%00%09%20for%7FMaps', 'LiDAR for Maps'],
+  ['#q=%E0%A4%A', ''],
+  ['#q=one&q=two', ''],
+  ['#q=' + 'x'.repeat(193), ''],
+  ['#q=%00%20', ''],
+])('treats the fragment %s as bounded text and clears it', (hash, value) => {
+  window.history.replaceState({}, '', '/requests/new' + hash);
+  useAuthStore.setState({ user: { id: 'buyer-1' } as User, isAuthenticated: true });
+  const view = render(<NewDataRequestPage />);
+  expect(screen.getByLabelText('Description')).toHaveProperty('value', value);
+  expect(view.container.querySelector('img')).toBeNull();
+  expect(window.location.hash).toBe('');
+  expect(mocks.createDataRequest).not.toHaveBeenCalled();
+  expect(mocks.publishDataRequest).not.toHaveBeenCalled();
+  act(() => useAuthStore.setState({ user: { id: 'buyer-2' } as User }));
+  expect(screen.getByLabelText('Description')).toHaveProperty('value', '');
 });
