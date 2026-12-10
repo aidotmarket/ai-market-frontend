@@ -11,7 +11,7 @@ export default function PrivacyNoticePage() {
   return (
     <div className="mx-auto max-w-3xl px-6 py-16 lg:py-24">
       <h1 className="text-3xl font-bold text-gray-900 mb-2">ai.market Privacy Notice</h1>
-      <p className="text-sm text-gray-500 mb-10">Last Updated: October 1, 2026</p>
+      <p className="text-sm text-gray-500 mb-10">Last Updated: December 10, 2026</p>
 
       <div className="prose prose-gray max-w-none prose-headings:text-gray-900 prose-p:text-gray-700 prose-a:text-[#3F51B5] [&>h2]:mb-4 [&>h2]:mt-10 [&>p]:mb-6">
         <p>
@@ -35,6 +35,9 @@ export default function PrivacyNoticePage() {
         </p>
         <p>
           We may use your information to monitor and analyze trends, usage, and activities in connection with the Services, to detect, investigate, and prevent fraudulent transactions and other illegal activities, to protect the rights and property of ai.market and others, and to personalize and improve the Services and provide content and features that match your profile or interests.
+        </p>
+        <p id="search-words">
+          We keep the words you search for (with emails, phone numbers, and keys removed) for 30 days to understand what data buyers want; we never show them publicly or to sellers.
         </p>
 
         {buyerRequestAnonymizationEnabled() && (
