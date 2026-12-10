@@ -44,7 +44,12 @@ describe('PrivacyNoticePage', () => {
     expect(screen.getByText('Last Updated: December 10, 2026')).toBeTruthy();
     expect(heading.nextElementSibling?.textContent?.trim()).toBe('You can connect your ai.market account to an AI assistant such as Claude. You sign in on ai.market and approve what the assistant may access. You can revoke that access at any time under Connected apps in your account settings, or in the assistant.');
     expect(heading.nextElementSibling?.nextElementSibling?.textContent?.trim()).toBe('When the assistant uses ai.market on your behalf, we process your account details, organization membership, marketplace listings, your activity notices and your data requests, only to answer that request. We do not receive your conversation with the assistant.');
-    expect(screen.getByText(/We keep these records for 12 months, then delete them\./).textContent?.trim()).toBe('For security and abuse prevention we keep a record of each request: the time, which tool was used, whether it succeeded, the app and approval it came through, your account and organization, and one-way fingerprints of the request contents, the response and your browser details. We do not store the request text or the response. If a connection attempt fails authentication, we also record the IP address it came from. We keep these records for 12 months, then delete them.');
+    const recordsParagraph = screen.getByText(/We keep these records for 12 months, then delete them\./);
+    expect(recordsParagraph.textContent?.trim()).toBe('For security and abuse prevention we keep a record of each request: the time, which tool was used, whether it succeeded, the app and approval it came through, your account and organization, and one-way fingerprints of the request contents, the response and your browser details. We do not store the request text or the response, except the search words described above. If a connection attempt fails authentication, we also record the IP address it came from. We keep these records for 12 months, then delete them.');
+    const searchWordsLink = screen.getByRole('link', { name: 'search words' });
+    expect(recordsParagraph.contains(searchWordsLink)).toBe(true);
+    expect(searchWordsLink.getAttribute('href')).toBe('#search-words');
+    expect(container.querySelector('p#search-words')).toBeTruthy();
     expect(container.textContent).not.toContain('sample, license');
     expect(container.textContent).not.toContain('your IP address, and one-way');
     const providerParagraph = headings[index + 1].previousElementSibling;
