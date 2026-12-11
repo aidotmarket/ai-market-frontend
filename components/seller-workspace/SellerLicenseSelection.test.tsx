@@ -13,6 +13,7 @@ const transport = vi.hoisted(()=>({post:vi.fn(),get:vi.fn().mockResolvedValue({d
 vi.mock('@/api/client',()=>({api:transport}));
 const legal=vi.hoisted(()=>({getSellerLegalIdentity:vi.fn(),refreshSellerLegalIdentity:vi.fn(),saveSellerLegalIdentity:vi.fn()}));
 vi.mock('@/api/sellerLegalIdentity',async(importOriginal)=>({...await importOriginal<typeof import('@/api/sellerLegalIdentity')>(),...legal}));
+const legalIdentityHint='Save your legal name and country first to sign a licence';
 afterEach(()=>{cleanup();useAuthStore.setState({user:null,token:null});vi.unstubAllGlobals();vi.clearAllMocks();});
 beforeEach(()=>{vi.stubGlobal('URL',Object.assign(URL,{createObjectURL:vi.fn(()=> 'blob:licence'),revokeObjectURL:vi.fn()}));legal.refreshSellerLegalIdentity.mockResolvedValue({status:'known',source:'stripe_connect',legal_name:'Seller Ltd',jurisdiction:'GB',version:1});legal.getSellerLegalIdentity.mockResolvedValue({status:'known',source:'stripe_connect',legal_name:'Seller Ltd',jurisdiction:'GB',version:1});});
 
@@ -100,7 +101,13 @@ describe('Seller licence selection',()=>{
     legal.getSellerLegalIdentity.mockImplementation(async()=>{order.push('get');return {status:'known',source:'stripe_connect',legal_name:'Seller Ltd',jurisdiction:'GB',version:4};});
     render(<Harness/>);
     expect(screen.getByText('Checking your legal details…')).toBeTruthy();
+    expect(screen.queryByText(legalIdentityHint)).toBeNull();
     await screen.findByText('Legal name on the licence: Seller Ltd (GB)');
+    const fieldset=screen.getByRole('group',{name:'How can buyers use this data?'});
+    expect(fieldset.hasAttribute('aria-describedby')).toBe(false);
+    expect(screen.queryByText(legalIdentityHint)).toBeNull();
+    expect(screen.getByRole('textbox',{name:'Signer full name'}).matches(':disabled')).toBe(false);
+    expect(screen.getByRole('textbox',{name:'Signer title'}).matches(':disabled')).toBe(false);
     expect(order).toEqual(['refresh','get']);
     expect(screen.getByText('from your Stripe account')).toBeTruthy();
     expect(screen.queryByRole('button',{name:'Save legal details'})).toBeNull();
@@ -122,7 +129,12 @@ describe('Seller licence selection',()=>{
     legal.getSellerLegalIdentity.mockResolvedValueOnce(required).mockResolvedValueOnce(typed);
     legal.saveSellerLegalIdentity.mockResolvedValue(typed);
     render(<Harness/>);
-    await screen.findByText(/Your legal name and country are not saved/);
+    const hint=await screen.findByText(legalIdentityHint);
+    const fieldset=screen.getByRole('group',{name:'How can buyers use this data?',description:legalIdentityHint});
+    expect(fieldset.contains(hint)).toBe(true);
+    expect(fieldset.getAttribute('aria-describedby')).toBe(hint.id);
+    expect(screen.getByRole('textbox',{name:'Signer full name'}).matches(':disabled')).toBe(true);
+    expect(screen.getByRole('textbox',{name:'Signer title'}).matches(':disabled')).toBe(true);
     fireEvent.change(screen.getByLabelText('Legal name'),{target:{value:'Taylor Seller'}});
     fireEvent.change(screen.getByLabelText('Country'),{target:{value:'US'}});
     fireEvent.click(screen.getByRole('button',{name:'Save legal details'}));
@@ -185,6 +197,7 @@ describe('Seller licence selection',()=>{
     legal.getSellerLegalIdentity.mockRejectedValueOnce({response:{status:503,data:{detail:{code:'IDENTITY_SERVICE_UNAVAILABLE'}}}});
     render(<Harness/>);
     await screen.findByText(/We could not check your legal details right now/);
+    expect(screen.queryByText(legalIdentityHint)).toBeNull();
     fireEvent.click(screen.getByRole('button',{name:'Retry'}));
     await screen.findByText('Legal name on the licence: Seller Ltd (GB)');
   });
