@@ -37,6 +37,17 @@ describe('ForDataProvidersPage', () => {
     expect(screen.getByRole('region', { name: 'How to get started' }).id).toBe('how-it-works');
   });
 
+  it('shows the Databricks export example and instructions for using a new folder', () => {
+    render(<ForDataProvidersPage />);
+
+    const exports = within(screen.getByRole('region', { name: 'Already in Snowflake or Databricks?' }));
+    expect(exports.getByLabelText('Databricks').textContent).toBe([
+      'spark.table("your_catalog.your_schema.your_table") \\',
+      '  .write.parquet("s3://your-bucket/your-new-dataset-folder/")',
+    ].join('\n'));
+    expect(exports.getByText('Commands are examples; adjust names, credentials and paths for your account, and export to a new, empty folder.')).toBeTruthy();
+  });
+
   it('keeps the route out of the shared desktop menu, mobile menu, and footer', () => {
     render(<Layout><ForDataProvidersPage /></Layout>);
     fireEvent.click(screen.getByRole('button', { name: 'Toggle menu' }));

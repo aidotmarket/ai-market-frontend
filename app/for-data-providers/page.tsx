@@ -65,8 +65,7 @@ const examples = [
     name: 'Databricks',
     code: [
       'spark.table("your_catalog.your_schema.your_table") \\',
-      '  .write.mode("overwrite") \\',
-      '  .parquet("s3://your-bucket/your-dataset/")',
+      '  .write.parquet("s3://your-bucket/your-new-dataset-folder/")',
     ].join('\n'),
   },
 ];
@@ -166,7 +165,7 @@ export default function ForDataProvidersPage() {
               ))}
             </div>
             <p className="mt-4 text-sm leading-6 text-gray-600">
-              Commands are examples; adjust names, credentials and paths for your account.
+              Commands are examples; adjust names, credentials and paths for your account, and export to a new, empty folder.
             </p>
           </div>
         </div>
