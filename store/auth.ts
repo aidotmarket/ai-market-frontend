@@ -207,6 +207,14 @@ export const useAuthStore = create<AuthState>((set, get) => {
       const owner = advanceAuthSessionOwner();
       const clear = () => {
         clearConnectorContinuation();
+        try {
+          for (let index = sessionStorage.length - 1; index >= 0; index--) {
+            const key = sessionStorage.key(index);
+            if (key?.startsWith('international-payout-request:')) sessionStorage.removeItem(key);
+          }
+        } catch {
+          // Session storage can be unavailable.
+        }
         setConnectorStatus(false);
         set({ user: null, token: null, isAuthenticated: false, pendingTwoFactor: null,
           isLoading: false, hydrated: true });

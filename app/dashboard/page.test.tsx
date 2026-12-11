@@ -19,6 +19,9 @@ const connectApi = vi.hoisted(() => ({
 }));
 
 const authApi = vi.hoisted(() => ({
+  logout: vi.fn(),
+  login: vi.fn(),
+  getMe: vi.fn(),
   setup2FA: vi.fn(),
   verifyReauthMagicLink: vi.fn(),
   verify2FASetup: vi.fn(),
@@ -223,7 +226,7 @@ describe('DashboardOverview seller setup 2FA state', () => {
     expect(sellerApi.getSellerPayouts).toHaveBeenCalledOnce();
     expect(section.queryByText(internationalCopy)).toBeNull();
     expect(await section.findByText("Couldn't load international payout options.")).toBeTruthy();
-    fireEvent.click(section.getByRole('button', { name: 'Try again' }));
+    fireEvent.click(section.getByRole('button', { name: 'Reload payout options' }));
     expect(await section.findByRole('button', { name: requestButton })).toBeTruthy();
     expect(section.queryByText("Couldn't load international payout options.")).toBeNull();
     expect(sellerApi.getSellerPayouts).toHaveBeenCalledTimes(2);
@@ -276,6 +279,7 @@ describe('DashboardOverview seller setup 2FA state', () => {
       },
     };
     const acceptButton = 'Accept addendum and submit request';
+    const retryButton = 'Retry payout request';
     const acceptanceId = 'c5bacc5c-17c8-4437-90e9-babd8d3ce6bd';
     const storageKey = `international-payout-request:${baseUser.id}`;
     const enabledPayouts = { seller_payout_method: 'connect' as const, request_enabled: true, requests: [] };
@@ -376,6 +380,7 @@ describe('DashboardOverview seller setup 2FA state', () => {
       { remount: true, failure: new Error('Response lost after commit') },
       { remount: false, failure: new Error('Request never reached the backend') },
       { remount: false, failure: payoutStatusError(429, 'Rate limited before commit') },
+      { remount: true, failure: payoutStatusError(401, 'Sign-in required') },
     ])('replays the exact signed request with one acceptance (remount=$remount, $failure.message)', async ({ remount, failure }) => {
       vi.mocked(api.post)
         .mockResolvedValueOnce({ data: { id: acceptanceId } })
@@ -392,14 +397,14 @@ describe('DashboardOverview seller setup 2FA state', () => {
         sellerApi.getSellerPayouts.mockResolvedValueOnce({ data: enabledPayouts });
         render(<DashboardOverview />);
         expect(await screen.findByRole('button', { name: requestButton })).toBeTruthy();
-        expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
+        expect(screen.queryByRole('button', { name: retryButton })).toBeNull();
         cleanup();
         useAuthStore.setState({ user: baseUser });
-        sellerApi.getSellerPayouts.mockResolvedValueOnce({ data: { ...enabledPayouts, requests: [{ status: 'pending' }] } });
+        sellerApi.getSellerPayouts.mockResolvedValueOnce({ data: enabledPayouts });
         render(<DashboardOverview />);
       }
 
-      const retry = await screen.findByRole('button', { name: 'Try again' });
+      const retry = await screen.findByRole('button', { name: retryButton });
       fireEvent.click(retry);
       fireEvent.click(retry);
       await waitFor(() => expect(api.post).toHaveBeenCalledTimes(3));
@@ -412,7 +417,58 @@ describe('DashboardOverview seller setup 2FA state', () => {
       expect(sessionStorage.getItem(storageKey)).toBeNull();
     });
 
+    it('clears all saved payout requests on logout before the same seller signs back in', async () => {
+      vi.mocked(api.post)
+        .mockResolvedValueOnce({ data: { id: acceptanceId } })
+        .mockRejectedValueOnce(new Error('Payout submission failed'));
+      authApi.logout.mockResolvedValueOnce(undefined);
+      authApi.login.mockResolvedValueOnce({ access_token: 'new-access-token' });
+      authApi.getMe.mockResolvedValueOnce(baseUser);
+      fireEvent.click(await openAddendum());
+      await screen.findByRole('button', { name: retryButton });
+      const savedRequest = sessionStorage.getItem(storageKey);
+      expect(savedRequest).not.toBeNull();
+      const otherKey = 'international-payout-request:another-seller';
+      sessionStorage.setItem(otherKey, savedRequest!);
+      sessionStorage.setItem('unrelated', 'keep');
+
+      await act(async () => { await useAuthStore.getState().logout(); });
+      expect(authApi.logout).toHaveBeenCalledOnce();
+      expect(sessionStorage.getItem(storageKey)).toBeNull();
+      expect(sessionStorage.getItem(otherKey)).toBeNull();
+      expect(sessionStorage.getItem('unrelated')).toBe('keep');
+
+      sellerApi.getSellerPayouts.mockResolvedValueOnce({ data: enabledPayouts });
+      await act(async () => { await useAuthStore.getState().login(baseUser.email, 'password'); });
+      expect(await screen.findByRole('button', { name: requestButton })).toBeTruthy();
+      expect(screen.queryByRole('button', { name: retryButton })).toBeNull();
+      expect(sessionStorage.getItem(storageKey)).toBeNull();
+    });
+
+    it.each([
+      { ...enabledPayouts, requests: [{ status: 'pending' }] },
+      { ...enabledPayouts, seller_payout_method: 'held' },
+    ] as const)('drops a lost-response retry after reloading ineligible payout options (%j)', async payouts => {
+      vi.mocked(api.post)
+        .mockResolvedValueOnce({ data: { id: acceptanceId } })
+        .mockRejectedValueOnce(new Error('Response lost after commit'));
+      fireEvent.click(await openAddendum());
+      await screen.findByRole('button', { name: retryButton });
+      expect(sessionStorage.getItem(storageKey)).not.toBeNull();
+
+      cleanup();
+      sellerApi.getSellerPayouts.mockResolvedValueOnce({ data: { ...payouts, requests: [...payouts.requests] } });
+      render(<DashboardOverview />);
+      await screen.findByText(internationalCopy);
+      if (payouts.requests.length) expect(screen.getByText('pending')).toBeTruthy();
+      expect(sessionStorage.getItem(storageKey)).toBeNull();
+      expect(screen.queryByRole('alert')).toBeNull();
+      expect(screen.queryByRole('button', { name: retryButton })).toBeNull();
+      expect(api.post).toHaveBeenCalledTimes(2);
+    });
+
     it('clears a signed request rejected with a definitive client error', async () => {
+      sellerApi.getSellerPayouts.mockResolvedValueOnce({ data: enabledPayouts });
       vi.mocked(api.post)
         .mockResolvedValueOnce({ data: { id: acceptanceId } })
         .mockRejectedValueOnce(payoutStatusError(409, { code: 'HELD_IDENTITY_CHANGED' }));
@@ -420,7 +476,7 @@ describe('DashboardOverview seller setup 2FA state', () => {
 
       expect((await screen.findByRole('alert')).textContent).toBe('Could not complete your international payout request.');
       expect(sessionStorage.getItem(storageKey)).toBeNull();
-      expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
+      expect(screen.queryByRole('button', { name: retryButton })).toBeNull();
     });
 
     it('reloads a version change at acceptance and requires fresh acknowledgements', async () => {

@@ -16,6 +16,11 @@ type RequestFlow =
 
 type PayoutOptions = Awaited<ReturnType<typeof getSellerPayouts>>['data'];
 
+function canRequestPayout(options: PayoutOptions) {
+  return options.request_enabled === true && options.seller_payout_method === 'connect' &&
+    !options.requests.some(request => request.status === 'pending');
+}
+
 function readSavedRequest(key: string) {
   try {
     const saved: SellerPayoutRequestInput | null = JSON.parse(sessionStorage.getItem(key) ?? 'null');
@@ -42,28 +47,7 @@ export default function InternationalPayoutRequest({ isOwner }: { isOwner: () =>
 
   const isCurrent = useCallback((signal: AbortSignal) => !signal.aborted && isOwner(), [isOwner]);
 
-  const loadOptions = useCallback(async (signal: AbortSignal) => {
-    if (!isCurrent(signal)) return;
-    setOptions(null);
-    try {
-      const { data } = await getSellerPayouts(signal);
-      if (!isCurrent(signal)) return;
-      setOptions(data);
-      setSubmittedStatus(undefined);
-    } catch {
-      if (isCurrent(signal)) setOptions('failed');
-    }
-  }, [isCurrent]);
-
-  useEffect(() => {
-    if (!isOwner()) return;
-    const request = new AbortController();
-    lifetime.current = request;
-    void loadOptions(request.signal);
-    return () => request.abort();
-  }, [isOwner, loadOptions]);
-
-  const storeRequest = (payload: SellerPayoutRequestInput | null) => {
+  const storeRequest = useCallback((payload: SellerPayoutRequestInput | null) => {
     setSavedRequest(payload);
     if (!storageKey) return;
     try {
@@ -72,7 +56,32 @@ export default function InternationalPayoutRequest({ isOwner }: { isOwner: () =>
     } catch {
       // The request can still be retried from component state.
     }
-  };
+  }, [storageKey]);
+
+  const loadOptions = useCallback(async (signal: AbortSignal) => {
+    if (!isCurrent(signal)) return;
+    setOptions(null);
+    try {
+      const { data } = await getSellerPayouts(signal);
+      if (!isCurrent(signal)) return;
+      if (!canRequestPayout(data)) {
+        storeRequest(null);
+        setFlow(current => current.kind === 'failed' ? { kind: 'idle' } : current);
+      }
+      setOptions(data);
+      setSubmittedStatus(undefined);
+    } catch {
+      if (isCurrent(signal)) setOptions('failed');
+    }
+  }, [isCurrent, storeRequest]);
+
+  useEffect(() => {
+    if (!isOwner()) return;
+    const request = new AbortController();
+    lifetime.current = request;
+    void loadOptions(request.signal);
+    return () => request.abort();
+  }, [isOwner, loadOptions]);
 
   const startRequest = async () => {
     const signal = lifetime.current?.signal;
@@ -114,12 +123,12 @@ export default function InternationalPayoutRequest({ isOwner }: { isOwner: () =>
       if (data.status !== 'pending') void loadOptions(signal);
     } catch (error) {
       if (!isCurrent(signal)) return;
+      setFlow({ kind: 'failed' });
       const httpStatus = isAxiosError(error) ? error.response?.status : undefined;
-      if (httpStatus && httpStatus >= 400 && httpStatus < 500 && ![408, 425, 429].includes(httpStatus)) {
+      if (httpStatus && httpStatus >= 400 && httpStatus < 500 && ![401, 408, 425, 429].includes(httpStatus)) {
         storeRequest(null);
         void loadOptions(signal);
       }
-      setFlow({ kind: 'failed' });
     } finally {
       submitting.current = false;
     }
@@ -145,8 +154,7 @@ export default function InternationalPayoutRequest({ isOwner }: { isOwner: () =>
   const payoutOptions = options === 'failed' ? null : options;
   const enabled = payoutOptions?.request_enabled === true;
   const status = submittedStatus ?? payoutOptions?.requests[0]?.status;
-  const eligible = enabled && payoutOptions.seller_payout_method === 'connect' &&
-    status !== 'pending' && !payoutOptions.requests.some(request => request.status === 'pending');
+  const eligible = payoutOptions && canRequestPayout(payoutOptions) && status !== 'pending';
   const signal = lifetime.current?.signal;
   const canRetry = options !== null && savedRequest && signal && flow.kind !== 'submitting';
 
@@ -159,7 +167,7 @@ export default function InternationalPayoutRequest({ isOwner }: { isOwner: () =>
         <p role="status" className="text-gray-600">
           Couldn&apos;t load international payout options.{' '}
           <button type="button" onClick={() => loadOptions(signal)} disabled={flow.kind === 'submitting'} className="min-h-11 font-medium text-indigo-700 underline">
-            Try again
+            Reload payout options
           </button>
         </p>
       )}
@@ -188,7 +196,7 @@ export default function InternationalPayoutRequest({ isOwner }: { isOwner: () =>
       {(flow.kind === 'failed' || canRetry) && <p role="alert" className="text-red-700">Could not complete your international payout request.</p>}
       {canRetry && (
         <button type="button" onClick={() => postRequest(savedRequest, signal)} className="min-h-11 font-medium text-indigo-700 underline">
-          Try again
+          Retry payout request
         </button>
       )}
     </div>
