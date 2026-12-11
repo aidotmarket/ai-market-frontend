@@ -30,6 +30,7 @@ const capabilitiesApi = vi.hoisted(() => ({
 const companySignIn = vi.hoisted(() => ({ start: vi.fn() }));
 vi.mock('@/lib/company-sign-in', async original => ({ ...await original<typeof import('@/lib/company-sign-in')>(), startCompanySignIn: companySignIn.start }));
 const navigation = vi.hoisted(() => ({ push: vi.fn() }));
+const toast = vi.hoisted(() => vi.fn());
 vi.mock('next/navigation', () => ({ useRouter: () => navigation, usePathname: () => window.location.pathname, useSearchParams: () => new URLSearchParams(window.location.search) }));
 
 vi.mock('@/api/auth', async (importOriginal) => ({ ...await importOriginal<typeof import('@/api/auth')>(), ...authApi }));
@@ -37,7 +38,7 @@ vi.mock('@/api/company-authenticator', async original => ({ ...await original<ty
 vi.mock('@/api/capabilities', () => capabilitiesApi);
 vi.mock('@/api/connector-oauth', () => ({ getConnectorStatus: vi.fn(), getConnectorGrants: vi.fn(), revokeConnectorGrant: vi.fn() }));
 vi.mock('@/components/Toast', () => ({
-  useToast: () => ({ toast: vi.fn() }),
+  useToast: () => ({ toast }),
 }));
 vi.mock('qrcode', () => ({
   default: { toDataURL: vi.fn().mockResolvedValue('data:image/png;base64,cG5n') },
@@ -239,6 +240,66 @@ describe('SettingsPage capability refresh', () => {
     expect(onCapabilitiesChanged).not.toHaveBeenCalled();
 
     window.removeEventListener('capabilities:changed', onCapabilitiesChanged);
+  });
+
+  it.each([
+    ['zh-Hans', 'zh-Hans'],
+    [null, ''],
+    [undefined, ''],
+  ])('renders the saved message language %s', async (locale, expected) => {
+    useAuthStore.setState({ user: { ...user, conversation_locale: locale } });
+    render(<SettingsPage />);
+
+    const select = screen.getByRole<HTMLSelectElement>('combobox', { name: 'Language for messages' });
+    expect(select.value).toBe(expected);
+    expect(Array.from(select.options, (option) => [option.value, option.text])).toEqual([
+      ['', 'Not set'],
+      ['en', 'English'],
+      ['es', 'Español'],
+      ['fr', 'Français'],
+      ['de', 'Deutsch'],
+      ['zh-Hans', '中文（简体）'],
+    ]);
+    expect(screen.getByRole('button', { name: 'Save language preference' }).hasAttribute('disabled')).toBe(true);
+    await waitFor(() => expect(capabilitiesApi.getCapabilities).toHaveBeenCalledOnce());
+  });
+
+  it.each([
+    ['es', 'es'],
+    ['', null],
+  ])('saves the message language %j by itself', async (selection, locale) => {
+    useAuthStore.setState({ user: { ...user, conversation_locale: 'fr' } });
+    authApi.updateProfile.mockResolvedValueOnce({ ...user, conversation_locale: locale });
+    render(<SettingsPage />);
+
+    const firstName = screen.getByLabelText<HTMLInputElement>('First name');
+    fireEvent.change(firstName, { target: { value: 'Unsaved name' } });
+    const select = screen.getByRole<HTMLSelectElement>('combobox', { name: 'Language for messages' });
+    fireEvent.change(select, { target: { value: selection } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save language preference' }));
+
+    await waitFor(() => expect(toast).toHaveBeenCalledWith('Language preference saved', 'success'));
+    expect(authApi.updateProfile).toHaveBeenCalledExactlyOnceWith({ conversation_locale: locale });
+    expect(useAuthStore.getState().user?.conversation_locale).toBe(locale);
+    expect(select.value).toBe(selection);
+    expect(firstName.value).toBe('Unsaved name');
+    expect(screen.getByRole('button', { name: 'Save language preference' }).hasAttribute('disabled')).toBe(true);
+  });
+
+  it('shows the unavailable language message for a 422 and allows retrying', async () => {
+    authApi.updateProfile.mockRejectedValueOnce(Object.assign(new AxiosError('Unprocessable Content'), {
+      response: { status: 422, data: { detail: 'invalid_conversation_locale' } },
+    }));
+    render(<SettingsPage />);
+
+    const select = screen.getByRole<HTMLSelectElement>('combobox', { name: 'Language for messages' });
+    fireEvent.change(select, { target: { value: 'de' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save language preference' }));
+
+    await waitFor(() => expect(toast).toHaveBeenCalledWith("That language isn't available.", 'error'));
+    expect(useAuthStore.getState().user?.conversation_locale).toBeUndefined();
+    expect(select.value).toBe('de');
+    expect(screen.getByRole('button', { name: 'Save language preference' }).hasAttribute('disabled')).toBe(false);
   });
 
   it('does not advertise card setup in general Settings', async () => {

@@ -77,6 +77,10 @@ function SettingsVisit({ accountId, retireVisit }: {
   const [companyName, setCompanyName] = useState('');
   const [saving, setSaving] = useState(false);
   const [dirty, setDirty] = useState(false);
+  const savedConversationLocale = user?.conversation_locale ?? '';
+  const [conversationLocaleDraft, setConversationLocaleDraft] = useState<string | null>(null);
+  const conversationLocale = conversationLocaleDraft ?? savedConversationLocale;
+  const [savingConversationLocale, setSavingConversationLocale] = useState(false);
   const [twoFactorFlow, setTwoFactorFlow] = useState<TwoFactorFlow>('idle');
   const [securityLoading, setSecurityLoading] = useState(false);
   const [verifyingSetup, setVerifyingSetup] = useState(false);
@@ -93,13 +97,16 @@ function SettingsVisit({ accountId, retireVisit }: {
   const [capabilitiesError, setCapabilitiesError] = useState(false);
   const settingsHeadingRef = useRef<HTMLHeadingElement>(null);
 
+  const savedFirstName = user?.first_name ?? '';
+  const savedLastName = user?.last_name ?? '';
+  const savedCompanyName = user?.company_name ?? '';
   useEffect(() => {
-    if (ownOperation()() && user) {
-      setFirstName(user.first_name || '');
-      setLastName(user.last_name || '');
-      setCompanyName(user.company_name || '');
+    if (ownOperation()()) {
+      setFirstName(savedFirstName);
+      setLastName(savedLastName);
+      setCompanyName(savedCompanyName);
     }
-  }, [user, ownOperation]);
+  }, [savedFirstName, savedLastName, savedCompanyName, ownOperation]);
 
   useEffect(() => {
     if (!ownOperation()() || !user) return;
@@ -135,7 +142,7 @@ function SettingsVisit({ accountId, retireVisit }: {
 
   const handleSave = async () => {
     const isCurrent = ownOperation();
-    if (!isCurrent()) return;
+    if (!isCurrent() || savingConversationLocale) return;
     setSaving(true);
     try {
       await updateProfile({
@@ -146,6 +153,10 @@ function SettingsVisit({ accountId, retireVisit }: {
       if (!isCurrent()) return;
       await refreshAuth();
       if (!isCurrent()) return;
+      const currentUser = useAuthStore.getState().user;
+      setFirstName(currentUser?.first_name ?? '');
+      setLastName(currentUser?.last_name ?? '');
+      setCompanyName(currentUser?.company_name ?? '');
       notifyCapabilitiesChanged();
       if (!isCurrent()) return;
       toast('Profile updated', 'success');
@@ -160,6 +171,29 @@ function SettingsVisit({ accountId, retireVisit }: {
       }
     } finally {
       if (isCurrent()) setSaving(false);
+    }
+  };
+
+  const handleSaveConversationLocale = async () => {
+    const isCurrent = ownOperation();
+    if (!isCurrent() || saving || savingConversationLocale || conversationLocale === savedConversationLocale) return;
+    setSavingConversationLocale(true);
+    try {
+      const { conversation_locale } = await updateProfile({ conversation_locale: conversationLocale || null });
+      if (!isCurrent()) return;
+      const currentUser = useAuthStore.getState().user;
+      if (!currentUser) return;
+      useAuthStore.setState({ user: { ...currentUser, conversation_locale } });
+      setConversationLocaleDraft(null);
+      toast('Language preference saved', 'success');
+    } catch (error) {
+      if (!isCurrent()) return;
+      const message = error instanceof AxiosError && error.response?.status === 422
+        ? "That language isn't available."
+        : customerActionError('save your language preference');
+      toast(message, 'error');
+    } finally {
+      if (isCurrent()) setSavingConversationLocale(false);
     }
   };
 
@@ -403,7 +437,7 @@ function SettingsVisit({ accountId, retireVisit }: {
           <div className="pt-2">
             <button
               onClick={handleSave}
-              disabled={!dirty || saving}
+              disabled={!dirty || saving || savingConversationLocale}
               className="rounded-lg bg-[#3F51B5] px-4 py-2 text-sm font-medium text-white hover:bg-[#3545a0] disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
             >
               {saving ? 'Saving...' : 'Save changes'}
@@ -439,6 +473,42 @@ function SettingsVisit({ accountId, retireVisit }: {
             </dd>
           </div>
         </dl>
+        <div className="mt-4 border-t border-gray-200 pt-4">
+          <label htmlFor="conversationLocale" className="block text-sm font-medium text-gray-700 mb-1">
+            Language for messages
+          </label>
+          <select
+            id="conversationLocale"
+            aria-describedby="conversationLocaleHelp"
+            value={conversationLocale}
+            onChange={(e) => {
+              if (ownOperation()()) {
+                const nextLocale = e.target.value;
+                setConversationLocaleDraft(nextLocale === savedConversationLocale ? null : nextLocale);
+              }
+            }}
+            disabled={savingConversationLocale}
+            className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#3F51B5] focus:border-transparent"
+          >
+            <option value="">Not set</option>
+            <option value="en" lang="en">English</option>
+            <option value="es" lang="es">Español</option>
+            <option value="fr" lang="fr">Français</option>
+            <option value="de" lang="de">Deutsch</option>
+            <option value="zh-Hans" lang="zh-Hans">中文（简体）</option>
+          </select>
+          <p id="conversationLocaleHelp" className="mt-1 text-sm text-gray-500">
+            Messages from other people on ai.market will be shown to you in this language. Leave it as Not set to see them as written.
+          </p>
+          <button
+            type="button"
+            onClick={handleSaveConversationLocale}
+            disabled={saving || savingConversationLocale || conversationLocale === savedConversationLocale}
+            className="mt-3 rounded-lg bg-[#3F51B5] px-4 py-2 text-sm font-medium text-white hover:bg-[#3545a0] disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+          >
+            {savingConversationLocale ? 'Saving...' : 'Save language preference'}
+          </button>
+        </div>
       </section>
 
       <section id="security" className="scroll-mt-6 bg-white rounded-xl border border-gray-200 shadow-sm p-6 mt-6">
