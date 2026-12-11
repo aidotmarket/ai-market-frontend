@@ -41,7 +41,7 @@ describe('PrivacyNoticePage', () => {
     const index = headings.indexOf(heading);
     expect(headings[index - 1].textContent).toBe('How We Use Your Information');
     expect(headings[index + 1].textContent).toBe('How We Share Your Information');
-    expect(screen.getByText('Last Updated: December 10, 2026')).toBeTruthy();
+    expect(screen.getByText('Last Updated: December 11, 2026')).toBeTruthy();
     expect(heading.nextElementSibling?.textContent?.trim()).toBe('You can connect your ai.market account to an AI assistant such as Claude. You sign in on ai.market and approve what the assistant may access. You can revoke that access at any time under Connected apps in your account settings, or in the assistant.');
     expect(heading.nextElementSibling?.nextElementSibling?.textContent?.trim()).toBe('When the assistant uses ai.market on your behalf, we process your account details, organization membership, marketplace listings, your activity notices and your data requests, to answer that request. We do not receive your conversation with the assistant.');
     const recordsParagraph = screen.getByText(/We keep these security records for 12 months, then delete them\./);
