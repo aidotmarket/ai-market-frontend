@@ -580,7 +580,7 @@ it.each(['owner ABA', 'store ABA', 'cross-tab logout', 'lost channel', 'restore'
       if (boundary === 'focus loss') window.dispatchEvent(new Event('blur'));
       if (boundary === 'cross-tab logout') {
         const otherTab = new FixtureChannel('ai-market-auth-owner');
-        otherTab.postMessage({ type: 'owner_changed', logout: true });
+        otherTab.postMessage({ type: 'owner_changed' });
       }
       if (boundary === 'lost channel') [...FixtureChannel.open][0].onmessageerror?.();
       if (boundary === 'edit filter') fireEvent.change(screen.getByPlaceholderText('Min'), { target: { value: '55' } });
@@ -605,7 +605,7 @@ it('aborts and ignores a late offer after the actual frontend logout', async () 
   await waitFor(() => expect(fixture.opted).toHaveLength(1));
   await act(async () => useAuthStore.getState().logout());
   expect(useAuthStore.getState().isAuthenticated).toBe(false);
-  expect(ownerChanged).toHaveBeenCalledExactlyOnceWith({ data: { type: 'owner_changed', logout: true } });
+  expect(ownerChanged).toHaveBeenCalledExactlyOnceWith({ data: { type: 'owner_changed' } });
   expect(fixture.opted[0].init?.signal?.aborted).toBe(true);
   await act(async () => late.resolve(qualified()));
   await screen.findByRole('link', { name: 'Post a data request' });

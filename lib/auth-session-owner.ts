@@ -5,22 +5,9 @@ let ownerChannel: BroadcastChannel | null = null;
 let signalAvailable = false;
 let signalUsers = 0;
 const restoredPage = (event: PageTransitionEvent) => { if (event.persisted) advanceOwner('restore', false); };
-type OwnerChange = 'session' | 'restore' | 'logout';
+type OwnerChange = 'session' | 'restore';
 const listeners = new Set<(change: OwnerChange) => void>();
 const signalLossListeners = new Set<() => void>();
-export const INTERNATIONAL_PAYOUT_REQUEST_PREFIX = 'international-payout-request:';
-
-function clearSavedPayoutRequests() {
-  try {
-    for (let index = sessionStorage.length - 1; index >= 0; index--) {
-      const key = sessionStorage.key(index);
-      if (key?.startsWith(INTERNATIONAL_PAYOUT_REQUEST_PREFIX)) sessionStorage.removeItem(key);
-    }
-  } catch {
-    // Session storage can be unavailable.
-  }
-}
-
 function loseOwnerSignal() {
   signalAvailable = false;
   signalLossListeners.forEach(listener => listener());
@@ -34,16 +21,14 @@ export function subscribeAuthSessionOwner(listener: (change: OwnerChange) => voi
 export const authSessionOwner = (): number => generation;
 function advanceOwner(change: OwnerChange, broadcast: boolean): number {
   ++generation;
-  if (change === 'logout') clearSavedPayoutRequests();
   if (broadcast) {
-    try { ownerChannel?.postMessage(change === 'logout' ? { type: 'owner_changed', logout: true } : { type: 'owner_changed' }); }
+    try { ownerChannel?.postMessage({ type: 'owner_changed' }); }
     catch { loseOwnerSignal(); }
   }
   listeners.forEach(listener => listener(change));
   return generation;
 }
 export const advanceAuthSessionOwner = (broadcast = true): number => advanceOwner('session', broadcast);
-export const advanceAuthSessionOwnerOnLogout = (): number => advanceOwner('logout', true);
 export const isAuthSessionOwner = (owner: number): boolean => owner === generation;
 export const authSessionOwnerSignalAvailable = (): boolean => signalAvailable;
 
@@ -76,7 +61,7 @@ export function installAuthSessionOwnerSignals(onSignalLoss?: () => void): () =>
       try {
         ownerChannel = new BroadcastChannel('ai-market-auth-owner');
         ownerChannel.onmessage = event => {
-          if (event.data?.type === 'owner_changed') advanceOwner(event.data.logout === true ? 'logout' : 'session', false);
+          if (event.data?.type === 'owner_changed') advanceAuthSessionOwner(false);
         };
         ownerChannel.onmessageerror = loseOwnerSignal;
         signalAvailable = true;

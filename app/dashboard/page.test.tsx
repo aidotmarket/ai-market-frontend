@@ -8,7 +8,7 @@ import axios from 'axios';
 import DashboardOverview from './page';
 import { api, refreshAccessToken } from '@/api/client';
 import type { getSellerPayouts } from '@/api/seller';
-import { authSessionOwner, installAuthSessionOwnerSignals } from '@/lib/auth-session-owner';
+import { installAuthSessionOwnerSignals } from '@/lib/auth-session-owner';
 import { useAuthStore } from '@/store/auth';
 import type { User } from '@/types';
 
@@ -282,14 +282,9 @@ describe('DashboardOverview seller setup 2FA state', () => {
     const acceptButton = 'Accept addendum and submit request';
     const retryButton = 'Retry payout request';
     const acceptanceId = 'c5bacc5c-17c8-4437-90e9-babd8d3ce6bd';
-    const storageKey = `international-payout-request:${baseUser.id}`;
     const enabledPayouts = { seller_payout_method: 'connect' as const, request_enabled: true, requests: [] };
-    const tokenForSession = (sessionId: string, rotation = 0) =>
-      `header.${btoa(JSON.stringify({ sub: baseUser.id, session_id: sessionId, rotation }))}.signature`;
 
     beforeEach(() => {
-      sessionStorage.clear();
-      useAuthStore.setState({ token: tokenForSession('original-session') });
       capabilitiesApi.getCapabilities.mockResolvedValue({
         seller: { effective_status: 'provisioning', missing_steps: ['stripe_payouts_live'] },
       });
@@ -303,7 +298,6 @@ describe('DashboardOverview seller setup 2FA state', () => {
     });
 
     afterEach(() => {
-      sessionStorage.clear();
       vi.mocked(api.get).mockRestore();
       vi.mocked(api.post).mockRestore();
     });
@@ -375,17 +369,20 @@ describe('DashboardOverview seller setup 2FA state', () => {
         identity_version: identity.version,
       }, { signal: expect.any(AbortSignal) });
       expect(api.post).toHaveBeenCalledTimes(2);
-      expect(sessionStorage.getItem(storageKey)).toBeNull();
       expect(screen.queryByRole('button', { name: requestButton })).toBeNull();
     });
 
     it.each([
-      { remount: false, failure: new Error('Response lost after commit') },
-      { remount: true, failure: new Error('Response lost after commit') },
-      { remount: false, failure: new Error('Request never reached the backend') },
-      { remount: false, failure: payoutStatusError(429, 'Rate limited before commit') },
-      { remount: true, refresh: true, failure: payoutStatusError(401, 'Access token expired') },
-    ])('replays the exact signed request with one acceptance (remount=$remount, $failure.message)', async ({ remount, refresh, failure }) => {
+      { failure: new Error('Network failure') },
+      { failure: payoutStatusError(500, 'Server error') },
+      { failure: payoutStatusError(408, 'Request timed out') },
+      { failure: payoutStatusError(425, 'Too early') },
+      { failure: payoutStatusError(429, 'Rate limited') },
+      { failure: payoutStatusError(401, 'Access token expired'), refresh: true },
+    ])('retries the identical payout body with one acceptance after $failure.message', async ({ failure, refresh }) => {
+      const sessionToken = (sessionId: string) =>
+        `header.${btoa(JSON.stringify({ sub: baseUser.id, session_id: sessionId }))}.signature`;
+      if (refresh) useAuthStore.setState({ token: sessionToken('original') });
       vi.mocked(api.post)
         .mockResolvedValueOnce({ data: { id: acceptanceId } })
         .mockRejectedValueOnce(failure)
@@ -393,127 +390,82 @@ describe('DashboardOverview seller setup 2FA state', () => {
       fireEvent.click(await openAddendum());
       expect((await screen.findByRole('alert')).textContent).toBe('Could not complete your international payout request.');
       const originalBody = vi.mocked(api.post).mock.calls[1][1];
-      expect(sessionStorage.getItem(storageKey)).toBe(JSON.stringify({ sessionId: 'original-session', payload: originalBody }));
 
-      if (remount) {
-        cleanup();
-        if (refresh) {
-          const refreshedToken = tokenForSession('original-session', 1);
-          const refreshPost = vi.spyOn(axios, 'post').mockResolvedValueOnce({ data: { access_token: refreshedToken } });
-          try {
-            expect(await refreshAccessToken()).toBe(refreshedToken);
-          } finally {
-            refreshPost.mockRestore();
-          }
-        } else {
-          useAuthStore.setState({ user: { ...baseUser, id: 'another-seller' } });
-          sellerApi.getSellerPayouts.mockResolvedValueOnce({ data: enabledPayouts });
-          render(<DashboardOverview />);
-          expect(await screen.findByRole('button', { name: requestButton })).toBeTruthy();
-          expect(screen.queryByRole('button', { name: retryButton })).toBeNull();
-          cleanup();
-          useAuthStore.setState({ user: baseUser });
+      if (refresh) {
+        const refreshedToken = sessionToken('rotated');
+        const refreshPost = vi.spyOn(axios, 'post').mockResolvedValueOnce({ data: { access_token: refreshedToken } });
+        try {
+          await act(async () => { expect(await refreshAccessToken()).toBe(refreshedToken); });
+        } finally {
+          refreshPost.mockRestore();
         }
-        sellerApi.getSellerPayouts.mockResolvedValueOnce({ data: enabledPayouts });
-        render(<DashboardOverview />);
       }
 
-      const retry = await screen.findByRole('button', { name: retryButton });
+      const retry = screen.getByRole('button', { name: retryButton });
       fireEvent.click(retry);
       fireEvent.click(retry);
-      await waitFor(() => expect(api.post).toHaveBeenCalledTimes(3));
+      expect(await screen.findByText('pending')).toBeTruthy();
       expect(vi.mocked(api.post).mock.calls.map(([url]) => url)).toEqual([
         '/legal/terms/accept', '/seller/payout-requests', '/seller/payout-requests',
       ]);
       expect(JSON.stringify(vi.mocked(api.post).mock.calls[2][1])).toBe(JSON.stringify(originalBody));
-      await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
+      expect(screen.queryByRole('alert')).toBeNull();
       expect(screen.getByText('pending').parentElement?.textContent).toBe('International payout request status pending');
-      expect(sessionStorage.getItem(storageKey)).toBeNull();
     });
 
-    it.each(['local', 'cross-tab'] as const)('clears all saved payout requests on %s logout before the same seller signs back in', async location => {
-      vi.mocked(api.post)
-        .mockResolvedValueOnce({ data: { id: acceptanceId } })
-        .mockRejectedValueOnce(new Error('Payout submission failed'));
-      authApi.logout.mockResolvedValueOnce(undefined);
-      authApi.login.mockResolvedValueOnce({ access_token: tokenForSession('new-session') });
-      authApi.getMe.mockResolvedValueOnce(baseUser);
-      fireEvent.click(await openAddendum());
-      await screen.findByRole('button', { name: retryButton });
-      const savedRequest = sessionStorage.getItem(storageKey);
-      expect(savedRequest).not.toBeNull();
-      const otherKey = 'international-payout-request:another-seller';
-      sessionStorage.setItem(otherKey, savedRequest!);
-      sessionStorage.setItem('unrelated', 'keep');
+    it.each(['unmount', 'sign-out', 'seller change', 'back/forward cache restore'] as const)(
+      'requires a new request after %s',
+      async boundary => {
+        vi.mocked(api.post)
+          .mockResolvedValueOnce({ data: { id: acceptanceId } })
+          .mockRejectedValueOnce(new Error('Payout submission failed'));
+        fireEvent.click(await openAddendum());
+        await screen.findByRole('button', { name: retryButton });
+        sellerApi.getSellerPayouts.mockResolvedValueOnce({ data: enabledPayouts });
 
-      if (location === 'local') {
-        await act(async () => { await useAuthStore.getState().logout(); });
-        expect(authApi.logout).toHaveBeenCalledOnce();
-      } else {
-        const uninstall = installAuthSessionOwnerSignals();
-        const otherTab = new BroadcastChannel('ai-market-auth-owner');
-        const owner = authSessionOwner();
-        try {
-          otherTab.postMessage({ type: 'owner_changed', logout: true });
-          await waitFor(() => expect(authSessionOwner()).toBeGreaterThan(owner));
-          expect(screen.queryByRole('button', { name: retryButton })).toBeNull();
-        } finally {
-          otherTab.close();
-          uninstall();
+        if (boundary === 'unmount') {
+          cleanup();
+          render(<DashboardOverview />);
+        } else if (boundary === 'sign-out') {
+          authApi.logout.mockResolvedValueOnce(undefined);
+          authApi.login.mockResolvedValueOnce({ access_token: 'new-access-token' });
+          authApi.getMe.mockResolvedValueOnce(baseUser);
+          await act(async () => { await useAuthStore.getState().logout(); });
+          await act(async () => { await useAuthStore.getState().login(baseUser.email, 'password'); });
+        } else if (boundary === 'seller change') {
+          act(() => useAuthStore.setState({ user: { ...baseUser, id: 'another-seller' } }));
+        } else {
+          const uninstall = installAuthSessionOwnerSignals();
+          try {
+            act(() => { window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })); });
+          } finally {
+            uninstall();
+          }
         }
-        cleanup();
-      }
-      expect(sessionStorage.getItem(storageKey)).toBeNull();
-      expect(sessionStorage.getItem(otherKey)).toBeNull();
-      expect(sessionStorage.getItem('unrelated')).toBe('keep');
 
-      sellerApi.getSellerPayouts.mockResolvedValueOnce({ data: enabledPayouts });
-      await act(async () => { await useAuthStore.getState().login(baseUser.email, 'password'); });
-      if (location === 'cross-tab') render(<DashboardOverview />);
-      expect(await screen.findByRole('button', { name: requestButton })).toBeTruthy();
-      expect(screen.queryByRole('button', { name: retryButton })).toBeNull();
-      expect(sessionStorage.getItem(storageKey)).toBeNull();
-    });
-
-    it('deletes the previous session retry when the tab missed logout and the same seller signs back in', async () => {
-      vi.mocked(api.post)
-        .mockResolvedValueOnce({ data: { id: acceptanceId } })
-        .mockRejectedValueOnce(new Error('Payout submission failed'));
-      fireEvent.click(await openAddendum());
-      await screen.findByRole('button', { name: retryButton });
-      cleanup();
-
-      // The tab was away during logout, so its session storage survived.
-      authApi.login.mockResolvedValueOnce({ access_token: tokenForSession('new-session') });
-      authApi.getMe.mockResolvedValueOnce(baseUser);
-      await useAuthStore.getState().login(baseUser.email, 'password');
-      expect(sessionStorage.getItem(storageKey)).not.toBeNull();
-
-      sellerApi.getSellerPayouts.mockResolvedValueOnce({ data: enabledPayouts });
-      render(<DashboardOverview />);
-      expect(await screen.findByRole('button', { name: requestButton })).toBeTruthy();
-      expect(screen.queryByRole('button', { name: retryButton })).toBeNull();
-      expect(sessionStorage.getItem(storageKey)).toBeNull();
-      expect(api.post).toHaveBeenCalledTimes(2);
-    });
+        expect(await screen.findByRole('button', { name: requestButton })).toBeTruthy();
+        expect(screen.queryByRole('button', { name: retryButton })).toBeNull();
+        expect(screen.queryByRole('alert')).toBeNull();
+        expect(api.post).toHaveBeenCalledTimes(2);
+      },
+    );
 
     it.each([
       { ...enabledPayouts, requests: [{ status: 'pending' }] },
       { ...enabledPayouts, seller_payout_method: 'held' },
-    ] as const)('drops a lost-response retry after reloading ineligible payout options (%j)', async payouts => {
+      { ...enabledPayouts, request_enabled: false },
+    ] as const)('drops the retry and failure after reloading ineligible payout options (%j)', async payouts => {
       vi.mocked(api.post)
         .mockResolvedValueOnce({ data: { id: acceptanceId } })
         .mockRejectedValueOnce(new Error('Response lost after commit'));
       fireEvent.click(await openAddendum());
       await screen.findByRole('button', { name: retryButton });
-      expect(sessionStorage.getItem(storageKey)).not.toBeNull();
 
-      cleanup();
       sellerApi.getSellerPayouts.mockResolvedValueOnce({ data: { ...payouts, requests: [...payouts.requests] } });
-      render(<DashboardOverview />);
-      await screen.findByText(internationalCopy);
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Reload payout options' })); });
+
+      expect(sellerApi.getSellerPayouts).toHaveBeenCalledTimes(2);
       if (payouts.requests.length) expect(screen.getByText('pending')).toBeTruthy();
-      expect(sessionStorage.getItem(storageKey)).toBeNull();
       expect(screen.queryByRole('alert')).toBeNull();
       expect(screen.queryByRole('button', { name: retryButton })).toBeNull();
       expect(api.post).toHaveBeenCalledTimes(2);
@@ -530,7 +482,6 @@ describe('DashboardOverview seller setup 2FA state', () => {
       expect(screen.getByRole('alert').textContent).toBe('Could not complete your international payout request.');
       expect(sellerApi.getSellerPayouts).toHaveBeenCalledTimes(2);
       expect(!!screen.queryByRole('button', { name: requestButton })).toBe(enabled);
-      expect(sessionStorage.getItem(storageKey)).toBeNull();
       expect(screen.queryByRole('button', { name: retryButton })).toBeNull();
     });
 
@@ -553,7 +504,6 @@ describe('DashboardOverview seller setup 2FA state', () => {
       expect(await screen.findByRole('checkbox', { name: latest.checkbox_snapshot.ack_box1 })).toBeTruthy();
       expect(accept.hasAttribute('disabled')).toBe(true);
       expect(api.post).toHaveBeenCalledTimes(1);
-      expect(sessionStorage.getItem(storageKey)).toBeNull();
       for (const label of [...Object.values(latest.checkbox_snapshot), 'I am authorized to bind this business']) {
         const checkbox = screen.getByRole<HTMLInputElement>('checkbox', { name: label });
         expect(checkbox.checked).toBe(false);

@@ -1,7 +1,7 @@
 'use client';
 
 import { create } from 'zustand';
-import { authSessionOwner, advanceAuthSessionOwner, advanceAuthSessionOwnerOnLogout, assertAuthSessionOwner, isAuthSessionOwner } from '@/lib/auth-session-owner';
+import { authSessionOwner, advanceAuthSessionOwner, assertAuthSessionOwner, isAuthSessionOwner } from '@/lib/auth-session-owner';
 import type { LoginResult, TokenResponse, User } from '@/types';
 import * as authApi from '@/api/auth';
 import { clearConnectorContinuation, setConnectorStatus } from '@/lib/aim-data-continuation';
@@ -204,7 +204,7 @@ export const useAuthStore = create<AuthState>((set, get) => {
     },
 
     logout: async () => {
-      const owner = advanceAuthSessionOwnerOnLogout();
+      const owner = advanceAuthSessionOwner();
       const clear = () => {
         clearConnectorContinuation();
         setConnectorStatus(false);

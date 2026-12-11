@@ -7,7 +7,7 @@ import { companyEnrollmentOffered } from '@/components/CompanyAuthenticator';
 import { useEffect, useLayoutEffect, useState, useCallback, useRef } from 'react';
 import Link from 'next/link';
 import { useAuthStore } from '@/store/auth';
-import { accessTokenSessionClaims, authSessionOwner } from '@/lib/auth-session-owner';
+import { authSessionOwner, subscribeAuthSessionOwner } from '@/lib/auth-session-owner';
 import {
   getConnectStatus,
   getConnectOnboarding,
@@ -36,14 +36,9 @@ type TwoFactorFlow = 'idle' | 'showing_qr' | 'verifying' | 'showing_backup_codes
 
 type PayoutStatusFailure = { kind: 'test-account' } | { kind: 'retryable'; request: number };
 
-function accessTokenSessionId(token: string | null) {
-  const sessionId = accessTokenSessionClaims(token)?.session_id;
-  return typeof sessionId === 'string' && sessionId ? sessionId : null;
-}
-
-// Ordinary token/details refresh keeps the visit within the same session.
+// Credentials never enter the key; ordinary token/details refresh keeps the visit.
 const overviewIdentity = (state: ReturnType<typeof useAuthStore.getState>) =>
-  JSON.stringify([state.isAuthenticated && state.token ? state.user?.id ?? null : null, authSessionOwner(), accessTokenSessionId(state.token)]);
+  JSON.stringify([state.isAuthenticated && state.token ? state.user?.id ?? null : null, authSessionOwner()]);
 
 export default function DashboardOverview() {
   const identity = useAuthStore(overviewIdentity);
@@ -60,20 +55,26 @@ function OverviewVisit({ identity, retireVisit }: { identity: string; retireVisi
     const current = { active: true };
     lifetime.current = current;
     setOwner(current);
-    const unsubscribe = useAuthStore.subscribe(state => {
-      if (current.active && overviewIdentity(state) !== identity) {
+    const retireIfIdentityChanged = () => {
+      if (current.active && overviewIdentity(useAuthStore.getState()) !== identity) {
         current.active = false;
         retireVisit();
       }
-    });
-    return () => { current.active = false; unsubscribe(); };
+    };
+    const unsubscribe = useAuthStore.subscribe(retireIfIdentityChanged);
+    const unsubscribeOwner = subscribeAuthSessionOwner(retireIfIdentityChanged);
+    return () => {
+      current.active = false;
+      unsubscribe();
+      unsubscribeOwner();
+    };
   }, [identity, retireVisit]);
   const isOwner = useCallback(() => {
     const state = useAuthStore.getState();
     return !!owner?.active && lifetime.current === owner && !!state.user?.id &&
       state.isAuthenticated && !!state.token && overviewIdentity(state) === identity;
   }, [identity, owner]);
-  const { user, token, refreshAuth } = useAuthStore();
+  const { user, refreshAuth } = useAuthStore();
   const { toast } = useToast();
 
   const [loading, setLoading] = useState(true);
@@ -654,7 +655,7 @@ function OverviewVisit({ identity, retireVisit }: { identity: string; retireVisi
                       <h3 id="outside-stripe-countries" className="font-semibold text-gray-900">Outside Stripe-supported countries?</h3>
                       <p className="mt-1 text-gray-600">You can publish now from your own cloud storage and set up payouts later. Published listings appear in search and can receive buyer inquiries. Checkout opens once payouts are set up.</p>
                       <Link href="/dashboard/seller-workspace" className="mt-1 inline-flex min-h-11 items-center text-indigo-700 underline">Connect cloud storage</Link>
-                      <InternationalPayoutRequest isOwner={isOwner} sessionId={accessTokenSessionId(token)} />
+                      <InternationalPayoutRequest isOwner={isOwner} />
                     </section>
                   )}
                 </div>
