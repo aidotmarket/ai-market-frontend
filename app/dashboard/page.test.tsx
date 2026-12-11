@@ -6,6 +6,7 @@ import { AxiosError } from 'axios';
 import { StrictMode } from 'react';
 import axios from 'axios';
 import DashboardOverview from './page';
+import { api } from '@/api/client';
 import type { getSellerPayouts } from '@/api/seller';
 import { useAuthStore } from '@/store/auth';
 import type { User } from '@/types';
@@ -45,7 +46,7 @@ const capabilitiesApi = vi.hoisted(() => ({
 
 vi.mock('@/api/connect', () => connectApi);
 vi.mock('@/api/auth', async (importOriginal) => ({ ...await importOriginal<typeof import('@/api/auth')>(), ...authApi }));
-vi.mock('@/api/seller', () => sellerApi);
+vi.mock('@/api/seller', async (importOriginal) => ({ ...await importOriginal<typeof import('@/api/seller')>(), ...sellerApi }));
 vi.mock('@/api/listings', () => listingsApi);
 vi.mock('@/api/orders', () => ordersApi);
 vi.mock('@/api/capabilities', () => capabilitiesApi);
@@ -182,8 +183,9 @@ describe('DashboardOverview seller setup 2FA state', () => {
   });
 
   const outsideStripe = 'Outside Stripe-supported countries?';
-  const publishCopy = 'You can publish now and set up payouts later. Published listings appear in search and can receive buyer inquiries. Checkout opens once payouts are set up.';
+  const publishCopy = 'You can publish now from your own cloud storage and set up payouts later. Published listings appear in search and can receive buyer inquiries. Checkout opens once payouts are set up.';
   const internationalCopy = "International payout is for sellers Stripe can't pay. It is paid in USDC on Solana, with a 30-day hold.";
+  const requestButton = 'Request international payout';
 
   it.each([
     { missing_steps: ['totp_enabled', 'stripe_payouts_live'] },
@@ -203,7 +205,7 @@ describe('DashboardOverview seller setup 2FA state', () => {
     },
   );
 
-  it('shows the exact publish copy and both publishing destinations even if the payout read fails', async () => {
+  it('shows the exact publish copy and cloud storage link even if the payout read fails', async () => {
     capabilitiesApi.getCapabilities.mockResolvedValue({
       seller: { effective_status: 'provisioning', missing_steps: ['stripe_payouts_live'] },
     });
@@ -214,24 +216,27 @@ describe('DashboardOverview seller setup 2FA state', () => {
 
     expect(section.getByText(publishCopy, { exact: true })).toBeTruthy();
     expect(section.getByRole('link', { name: 'Connect cloud storage' }).getAttribute('href')).toBe('/dashboard/seller-workspace');
-    expect(section.getByRole('link', { name: 'Use your own server (gateway)' }).getAttribute('href')).toBe('/dashboard/gateways');
+    expect(section.queryByRole('link', { name: 'Use your own server (gateway)' })).toBeNull();
+    expect(section.getAllByRole('link').map(link => link.getAttribute('href'))).toEqual(['/dashboard/seller-workspace']);
     expect(sellerApi.getSellerPayouts).toHaveBeenCalledOnce();
     expect(section.queryByText(internationalCopy)).toBeNull();
     expect(section.queryByRole('alert')).toBeNull();
   });
 
   it.each([
-    { enabled: true, status: 'pending', visible: true },
-    { enabled: true, status: 'approved', visible: true },
-    { enabled: true, status: 'declined', visible: true },
-    { enabled: false, status: 'pending', visible: false },
-    { enabled: true, status: undefined, visible: false },
-  ] as const)('shows the existing payout status only when enabled and present ($enabled, $status)', async ({ enabled, status, visible }) => {
+    { enabled: true, statuses: ['pending'], showButton: false },
+    { enabled: true, statuses: ['approved'], showButton: false },
+    { enabled: true, statuses: ['declined'], showButton: true },
+    { enabled: true, statuses: ['declined', 'approved'], showButton: false },
+    { enabled: false, statuses: ['pending'], showButton: false },
+    { enabled: false, statuses: [], showButton: false },
+    { enabled: true, statuses: [], showButton: true },
+  ] as const)('gates payout requests on feature availability and open requests ($enabled, $statuses)', async ({ enabled, statuses, showButton }) => {
     capabilitiesApi.getCapabilities.mockResolvedValue({
       seller: { effective_status: 'provisioning', missing_steps: ['stripe_payouts_live'] },
     });
     const response = Promise.resolve({
-      data: { request_enabled: enabled, requests: status ? [{ status }] : [] },
+      data: { request_enabled: enabled, requests: statuses.map(status => ({ status })) },
     });
     sellerApi.getSellerPayouts.mockReturnValueOnce(response);
 
@@ -239,12 +244,123 @@ describe('DashboardOverview seller setup 2FA state', () => {
     const section = within(await screen.findByRole('region', { name: outsideStripe }));
     await act(async () => { await response; });
 
-    if (visible) {
-      expect(within(section.getByRole('status')).getByText(status)).toBeTruthy();
-      expect(section.getByText(internationalCopy, { exact: true })).toBeTruthy();
-    } else {
-      expect(section.queryByText(internationalCopy)).toBeNull();
-    }
+    expect(Boolean(section.queryByText(internationalCopy, { exact: true }))).toBe(enabled);
+    expect(Boolean(section.queryByRole('button', { name: requestButton }))).toBe(showButton);
+    expect(section.queryByRole('status')?.textContent).toBe(
+      enabled && statuses.length ? `International payout request status ${statuses[0]}` : undefined,
+    );
+  });
+
+  describe('international payout request', () => {
+    const identity = {
+      status: 'known', source: 'seller_typed', legal_name: 'Seller Co', jurisdiction: 'GB',
+      version: 3, identity_event_id: '67bf47fe-39a4-4b6c-a280-a6eed5f90595',
+    };
+    const addendumPath = '/api/v1/legal/terms/document?document_kind=held_seller';
+    const terms = {
+      terms_version: '1.0',
+      terms_hash_sha256: 'addendum-hash',
+      text_url: addendumPath,
+      checkbox_snapshot: {
+        ack_box1: 'I agree to the held seller addendum.',
+        ack_box2: 'I understand the thirty-day hold.',
+        ack_box3: 'I understand the addendum supplements the platform terms.',
+      },
+    };
+    const acceptButton = 'Accept addendum and submit request';
+    const acceptanceId = 'c5bacc5c-17c8-4437-90e9-babd8d3ce6bd';
+
+    beforeEach(() => {
+      capabilitiesApi.getCapabilities.mockResolvedValue({
+        seller: { effective_status: 'provisioning', missing_steps: ['stripe_payouts_live'] },
+      });
+      sellerApi.getSellerPayouts.mockResolvedValueOnce({ data: { request_enabled: true, requests: [] } });
+      vi.spyOn(api, 'get').mockImplementation(async path => {
+        if (path === '/seller-workspace/legal-identity') return { data: identity };
+        if (path === '/legal/terms/current') return { data: terms };
+        throw new Error(`Unexpected GET ${path}`);
+      });
+      vi.spyOn(api, 'post');
+    });
+
+    afterEach(() => {
+      vi.mocked(api.get).mockRestore();
+      vi.mocked(api.post).mockRestore();
+    });
+
+    const openAddendum = async () => {
+      render(<DashboardOverview />);
+      fireEvent.click(await screen.findByRole('button', { name: requestButton }));
+      const link = await screen.findByRole('link', { name: 'Open the held seller payout addendum' });
+      expect(link.getAttribute('href')).toBe(`${new URL(api.defaults.baseURL!).origin}${addendumPath}`);
+      expect(api.get).toHaveBeenCalledWith('/legal/terms/current', {
+        adapter: 'fetch', fetchOptions: { cache: 'no-store' }, params: { document_kind: 'held_seller' },
+      });
+      const accept = screen.getByRole('button', { name: acceptButton });
+      expect(accept.hasAttribute('disabled')).toBe(true);
+      expect(api.post).not.toHaveBeenCalled();
+      fireEvent.change(screen.getByRole('textbox', { name: /title/i }), { target: { value: 'Director' } });
+      for (const label of Object.values(terms.checkbox_snapshot)) {
+        fireEvent.click(screen.getByRole('checkbox', { name: label }));
+      }
+      expect(accept.hasAttribute('disabled')).toBe(true);
+      fireEvent.click(screen.getByRole('checkbox', { name: 'I am authorized to bind this business' }));
+      expect(accept.hasAttribute('disabled')).toBe(false);
+      return accept;
+    };
+
+    it.each([
+      { ...identity, status: 'required' },
+      { ...identity, identity_event_id: undefined },
+    ])('stops at the workspace link when identity is incomplete (%j)', async incompleteIdentity => {
+      vi.mocked(api.get).mockResolvedValueOnce({ data: incompleteIdentity });
+      render(<DashboardOverview />);
+      fireEvent.click(await screen.findByRole('button', { name: requestButton }));
+      const link = await screen.findByRole('link', { name: 'Add your legal identity in Seller Workspace first.' });
+      expect(link.getAttribute('href')).toBe('/dashboard/seller-workspace');
+      expect(api.get).toHaveBeenCalledExactlyOnceWith('/seller-workspace/legal-identity');
+      expect(api.post).not.toHaveBeenCalled();
+      expect(screen.queryByRole('button', { name: acceptButton })).toBeNull();
+    });
+
+    it('records explicit addendum acceptance before posting exactly the payout evidence and displays the returned status', async () => {
+      let finishAcceptance!: (response: { data: { id: string } }) => void;
+      vi.mocked(api.post)
+        .mockReturnValueOnce(new Promise(resolve => { finishAcceptance = resolve; }))
+        .mockResolvedValueOnce({ data: { status: 'pending' } });
+      const accept = await openAddendum();
+      fireEvent.click(accept);
+      fireEvent.click(accept);
+      await waitFor(() => expect(api.post).toHaveBeenCalledExactlyOnceWith('/legal/terms/accept', {
+        scope: 'organization', party_id: baseUser.id, context: 'seller', document_kind: 'held_seller',
+        terms_version: '1.0', terms_hash_sha256: 'addendum-hash', signer_full_name: 'Seller',
+        signer_title: 'Director', business_legal_name: 'Seller Co', jurisdiction: 'GB',
+        authority_ack: true, ack_box1: true, ack_box2: true, ack_box3: true,
+      }));
+
+      finishAcceptance({ data: { id: acceptanceId } });
+      expect(await screen.findByText('pending')).toBeTruthy();
+      expect(screen.getByText('pending').parentElement?.textContent).toBe('International payout request status pending');
+      expect(api.post).toHaveBeenNthCalledWith(2, '/seller/payout-requests', {
+        id: expect.stringMatching(/^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/i),
+        reason: 'Seller outside Stripe-supported countries',
+        terms_acceptance_id: acceptanceId,
+        identity_event_id: identity.identity_event_id,
+        identity_version: identity.version,
+      }, { signal: expect.any(AbortSignal) });
+      expect(api.post).toHaveBeenCalledTimes(2);
+      expect(screen.queryByRole('button', { name: requestButton })).toBeNull();
+    });
+
+    it('shows a plain message after a failed payout submission', async () => {
+      vi.mocked(api.post)
+        .mockResolvedValueOnce({ data: { id: acceptanceId } })
+        .mockRejectedValueOnce(new Error('Payout request failed'));
+      fireEvent.click(await openAddendum());
+      const section = within(screen.getByRole('region', { name: outsideStripe }));
+      expect((await section.findByRole('alert')).textContent).toBe('Could not complete your international payout request.');
+      expect(api.post).toHaveBeenCalledTimes(2);
+    });
   });
 
   it('starts setup in one click and verifies only the newly scanned secret', async () => {

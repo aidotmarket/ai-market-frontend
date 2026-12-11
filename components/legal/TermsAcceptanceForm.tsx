@@ -1,10 +1,10 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { AxiosError } from 'axios';
-import { acceptTerms, getCurrentTerms, type CurrentTerms, type TermsAcceptanceContext, type TermsPartyContext } from '@/api/legal';
-import { isTermsVersion, usesCardProceedsTerms, type TermsVersion } from '@/lib/termsVersion';
+import { acceptTerms, getCurrentTerms, type CurrentTerms, type TermsAcceptanceContext, type TermsAcceptResponse, type TermsDocumentKind, type TermsPartyContext } from '@/api/legal';
+import { isTermsVersion, usesCardProceedsTerms } from '@/lib/termsVersion';
 import { TERMS_1_2_BOX_1, TERMS_1_2_BOX_3 } from './terms12Copy';
 import CountrySelect from '@/components/CountrySelect';
 import { useAuthStore } from '@/store/auth';
@@ -15,21 +15,28 @@ const ACK_BOX_3 = 'I understand that disputes are strictly between the buyer and
 const TERMS_LOAD_ERROR = 'Could not load the current terms. Please try again.';
 
 interface SigningTerms {
-  version: TermsVersion;
+  version: string;
   hash: string;
-  box2: string;
+  acknowledgements: [string, string, string];
+  documentUrl?: string;
 }
 
-function signingTerms(current: CurrentTerms): SigningTerms | null {
+function signingTerms(current: CurrentTerms, documentKind?: TermsDocumentKind): SigningTerms | null {
   const { terms_version: version, terms_hash_sha256: hash } = current;
-  if (!isTermsVersion(version) || typeof hash !== 'string' || !hash) return null;
-  if (version !== '1.3') return { version, hash, box2: ACK_BOX_2 };
+  if (typeof version !== 'string' || !version || typeof hash !== 'string' || !hash) return null;
+  if (documentKind === 'held_seller') {
+    const { ack_box1, ack_box2, ack_box3 } = current.checkbox_snapshot ?? {};
+    if (!current.text_url || !ack_box1?.trim() || !ack_box2?.trim() || !ack_box3?.trim()) return null;
+    return { version, hash, acknowledgements: [ack_box1, ack_box2, ack_box3], documentUrl: current.text_url };
+  }
+  if (!isTermsVersion(version)) return null;
 
   const snapshot = current.checkbox_snapshot?.ack_box2;
-  if (typeof snapshot !== 'string') return null;
   // The actual checkbox replaces the glyph in the canonical Markdown line.
-  const box2 = snapshot.replace(/^☐\s*/, '').trim();
-  return box2 ? { version, hash, box2 } : null;
+  const box2 = version === '1.3' && typeof snapshot === 'string' ? snapshot.replace(/^☐\s*/, '').trim() : ACK_BOX_2;
+  if (version === '1.3' && (typeof snapshot !== 'string' || !box2)) return null;
+  const cardProceeds = usesCardProceedsTerms(version);
+  return { version, hash, acknowledgements: [cardProceeds ? TERMS_1_2_BOX_1 : ACK_BOX_1, box2, cardProceeds ? TERMS_1_2_BOX_3 : ACK_BOX_3] };
 }
 
 export interface TermsAcceptancePrefill {
@@ -43,11 +50,14 @@ interface TermsAcceptanceFormProps {
   context: TermsPartyContext;
   acceptanceContext?: TermsAcceptanceContext;
   compact?: boolean;
-  onAccepted?: () => void;
+  onAccepted?: (acceptance: TermsAcceptResponse) => void;
   prefill?: TermsAcceptancePrefill;
+  documentKind?: TermsDocumentKind;
+  isCurrent?: () => boolean;
 }
 
-export default function TermsAcceptanceForm({ context, acceptanceContext = 'buyer', compact = false, onAccepted, prefill }: TermsAcceptanceFormProps) {
+export default function TermsAcceptanceForm({ context, acceptanceContext = 'buyer', compact = false, onAccepted, prefill, documentKind, isCurrent }: TermsAcceptanceFormProps) {
+  const heldSeller = documentKind === 'held_seller';
   const user = useAuthStore((s) => s.user);
   const [signerFullName, setSignerFullName] = useState(prefill?.signerFullName ?? fullName(user?.first_name, user?.last_name));
   const [signerTitle, setSignerTitle] = useState(prefill?.signerTitle ?? '');
@@ -62,19 +72,21 @@ export default function TermsAcceptanceForm({ context, acceptanceContext = 'buye
   const [refreshing, setRefreshing] = useState(false);
   const [submitted, setSubmitted] = useState(false);
   const [error, setError] = useState('');
+  const submissionInFlight = useRef(false);
+  const readSigningTerms = useCallback(async () => signingTerms(await getCurrentTerms(documentKind), documentKind), [documentKind]);
 
   useEffect(() => {
     let cancelled = false;
-    getCurrentTerms().then(signingTerms).then((current) => {
+    readSigningTerms().then((current) => {
       if (!current) throw new Error(TERMS_LOAD_ERROR);
       if (!cancelled) setTerms(current);
     }).catch(() => {
       if (!cancelled) setError(TERMS_LOAD_ERROR);
     });
     return () => { cancelled = true; };
-  }, []);
+  }, [readSigningTerms]);
 
-  const requiresJurisdiction = terms !== null && terms.version !== '1.0';
+  const requiresJurisdiction = terms !== null && (heldSeller || terms.version !== '1.0');
   const requiresAuthority = context.scope === 'organization' || requiresJurisdiction;
   const canSubmit = terms !== null &&
     (!requiresJurisdiction || /^[A-Za-z]{2}$/.test(jurisdiction.trim())) &&
@@ -100,7 +112,7 @@ export default function TermsAcceptanceForm({ context, acceptanceContext = 'buye
     const reviewMessage = terms ? 'The terms were just updated. Please review the new version and accept again.' : '';
     setError(reviewMessage);
     try {
-      const current = signingTerms(await getCurrentTerms());
+      const current = await readSigningTerms();
       if (!current) throw new Error(TERMS_LOAD_ERROR);
       setTerms(current);
     } catch {
@@ -112,28 +124,32 @@ export default function TermsAcceptanceForm({ context, acceptanceContext = 'buye
 
   const handleSubmit = async (event: React.FormEvent) => {
     event.preventDefault();
-    if (!terms || !canSubmit || submitting) return;
+    if (!terms || !canSubmit || submitted || submissionInFlight.current || isCurrent?.() === false) return;
 
+    submissionInFlight.current = true;
     setSubmitting(true);
     setError('');
     try {
       // Recheck the version and acknowledgements before recording the signature.
-      const current = signingTerms(await getCurrentTerms());
+      const current = await readSigningTerms();
+      if (isCurrent?.() === false) return;
       if (!current) {
         setTerms(null);
         resetAcknowledgements();
         setError(TERMS_LOAD_ERROR);
         return;
       }
-      if (current.version !== terms.version || current.hash !== terms.hash || current.box2 !== terms.box2) {
+      if (current.version !== terms.version || current.hash !== terms.hash ||
+          current.acknowledgements.some((label, index) => label !== terms.acknowledgements[index])) {
         setTerms(current);
         resetAcknowledgements();
         setError('The terms were just updated. Please review the new version and accept again.');
         return;
       }
-      await acceptTerms({
+      const acceptance = await acceptTerms({
         ...context,
         context: acceptanceContext,
+        ...(documentKind ? { document_kind: documentKind } : {}),
         terms_version: terms.version,
         terms_hash_sha256: terms.hash,
         signer_full_name: signerFullName.trim(),
@@ -145,13 +161,14 @@ export default function TermsAcceptanceForm({ context, acceptanceContext = 'buye
         ack_box2: ackBox2,
         ack_box3: ackBox3,
       });
+      if (isCurrent?.() === false) return;
       setSubmitted(true);
-      onAccepted?.();
+      onAccepted?.(acceptance);
     } catch (err) {
       const response = err instanceof AxiosError ? err.response : undefined;
       const detail = response?.data?.detail;
       const code = typeof detail === 'object' && detail !== null ? detail.code : undefined;
-      if (response?.status === 409 && code === 'TERMS_VERSION_CHANGED') {
+      if (!heldSeller && response?.status === 409 && code === 'TERMS_VERSION_CHANGED') {
         await refreshTerms();
       } else if (code === 'SELLER_ACCESS_REQUIRED' || response?.data?.code === 'SELLER_ACCESS_REQUIRED') setError('Only sellers can accept these terms as a seller.');
       else if (code === 'SELLER_LEGAL_IDENTITY_REQUIRED') setError('seller_identity_required');
@@ -160,6 +177,7 @@ export default function TermsAcceptanceForm({ context, acceptanceContext = 'buye
       else if (code === 'LEGAL_IDENTITY_INVALID') setError('identity_invalid');
       else setError('Could not record acceptance. Please try again.');
     } finally {
+      submissionInFlight.current = false;
       setSubmitting(false);
     }
   };
@@ -174,15 +192,15 @@ export default function TermsAcceptanceForm({ context, acceptanceContext = 'buye
 
   return (
     <form onSubmit={handleSubmit} className={compact ? 'space-y-5' : 'space-y-6'}>
-      <div className="rounded-lg border border-[#C5CAE9] bg-[#E8EAF6] px-4 py-3 text-sm text-[#303F9F]">
+      {(!heldSeller || terms?.documentUrl) && <div className="rounded-lg border border-[#C5CAE9] bg-[#E8EAF6] px-4 py-3 text-sm text-[#303F9F]">
         Review the full terms before signing.{' '}
-        <Link href="/legal/terms" target="_blank" rel="noopener noreferrer" className="font-semibold underline underline-offset-2">
-          Open Terms and Conditions
+        <Link href={terms?.documentUrl ?? '/legal/terms'} target="_blank" rel="noopener noreferrer" className="font-semibold underline underline-offset-2">
+          {heldSeller ? 'Open the held seller payout addendum' : 'Open Terms and Conditions'}
         </Link>
-      </div>
+      </div>}
 
       {error && (
-        <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
+        <div role="alert" className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
           {error === 'seller_identity_required' ? <>Add your legal name in Seller Workspace before accepting as a seller. <Link href="/dashboard/seller-workspace" className="underline">Open Seller Workspace</Link></>
             : error === 'identity_required' ? <>We could not confirm your legal identity for this acceptance. Contact support from the email address on your ai.market account and include reference code: <strong>LEGAL_IDENTITY_REQUIRED</strong>. <Link href="/support" className="underline">Contact support</Link></>
             : error === 'identity_conflict' ? <>Your legal name doesn&apos;t match our records. Contact support. <Link href="/seller-workspace/support/legal-identity" className="underline">Contact support</Link></>
@@ -197,9 +215,9 @@ export default function TermsAcceptanceForm({ context, acceptanceContext = 'buye
 
       {terms && <fieldset className="space-y-3">
         <legend className="text-sm font-semibold text-gray-900">Required acknowledgements</legend>
-        <RequiredCheckbox id="ack-box-1" checked={ackBox1} onChange={setAckBox1} label={usesCardProceedsTerms(terms.version) ? TERMS_1_2_BOX_1 : ACK_BOX_1} />
-        <RequiredCheckbox id="ack-box-2" checked={ackBox2} onChange={setAckBox2} label={terms.box2} />
-        <RequiredCheckbox id="ack-box-3" checked={ackBox3} onChange={setAckBox3} label={usesCardProceedsTerms(terms.version) ? TERMS_1_2_BOX_3 : ACK_BOX_3} />
+        <RequiredCheckbox id="ack-box-1" checked={ackBox1} onChange={setAckBox1} label={terms.acknowledgements[0]} />
+        <RequiredCheckbox id="ack-box-2" checked={ackBox2} onChange={setAckBox2} label={terms.acknowledgements[1]} />
+        <RequiredCheckbox id="ack-box-3" checked={ackBox3} onChange={setAckBox3} label={terms.acknowledgements[2]} />
       </fieldset>}
 
       <div className="grid gap-4 sm:grid-cols-3">
@@ -217,7 +235,7 @@ export default function TermsAcceptanceForm({ context, acceptanceContext = 'buye
           id="authority-ack"
           checked={authorityAck}
           onChange={setAuthorityAck}
-          label="I am authorized to bind this business"
+          label={heldSeller && context.scope === 'individual' ? 'I am authorized to accept this addendum' : 'I am authorized to bind this business'}
         />
       )}
 
@@ -226,7 +244,7 @@ export default function TermsAcceptanceForm({ context, acceptanceContext = 'buye
         disabled={!canSubmit || submitting}
         className="inline-flex w-full items-center justify-center rounded-lg bg-[#3F51B5] px-4 py-2.5 text-sm font-medium text-white hover:bg-[#3545a0] disabled:cursor-not-allowed disabled:opacity-50 sm:w-auto"
       >
-        {submitting ? 'Recording acceptance...' : 'Accept and sign'}
+        {submitting ? 'Recording acceptance...' : heldSeller ? 'Accept addendum and submit request' : 'Accept and sign'}
       </button>
     </form>
   );

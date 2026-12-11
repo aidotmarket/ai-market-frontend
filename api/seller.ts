@@ -17,7 +17,18 @@ export const getSellerOrders = (params: SellerOrderListParams) =>
 
 export type SellerPayoutRequestStatus = 'pending' | 'approved' | 'declined';
 
+export interface SellerPayoutRequestInput {
+  id: string;
+  reason: string;
+  terms_acceptance_id: string;
+  identity_event_id: string;
+  identity_version: number;
+}
+
 export const getSellerPayouts = (signal: AbortSignal) =>
   api.get<{ request_enabled: boolean; requests: { status: SellerPayoutRequestStatus }[] }>(
     '/seller/payouts', { ...privateReadOptions, signal },
   );
+
+export const submitSellerPayoutRequest = (payload: SellerPayoutRequestInput, signal: AbortSignal) =>
+  api.post<{ status: SellerPayoutRequestStatus }>('/seller/payout-requests', payload, { signal });
