@@ -6,6 +6,7 @@ import { AxiosError } from 'axios';
 import { StrictMode } from 'react';
 import axios from 'axios';
 import DashboardOverview from './page';
+import type { getSellerPayouts } from '@/api/seller';
 import { useAuthStore } from '@/store/auth';
 import type { User } from '@/types';
 
@@ -24,6 +25,9 @@ const authApi = vi.hoisted(() => ({
 
 const sellerApi = vi.hoisted(() => ({
   getSellerStats: vi.fn(),
+  getSellerPayouts: vi.fn(async (): Promise<Pick<Awaited<ReturnType<typeof getSellerPayouts>>, 'data'>> => ({
+    data: { request_enabled: false, requests: [] },
+  })),
 }));
 
 const listingsApi = vi.hoisted(() => ({
@@ -175,6 +179,72 @@ describe('DashboardOverview seller setup 2FA state', () => {
     expect(sellerApi.getSellerStats).not.toHaveBeenCalled();
     expect(listingsApi.getMyListings).not.toHaveBeenCalled();
     expect(ordersApi.getMyOrders).toHaveBeenCalledOnce();
+  });
+
+  const outsideStripe = 'Outside Stripe-supported countries?';
+  const publishCopy = 'You can publish now and set up payouts later. Published listings appear in search and can receive buyer inquiries. Checkout opens once payouts are set up.';
+  const internationalCopy = "International payout is for sellers Stripe can't pay. It is paid in USDC on Solana, with a 30-day hold.";
+
+  it.each([
+    { missing_steps: ['totp_enabled', 'stripe_payouts_live'] },
+    { missing_steps: [] },
+  ])(
+    'hides the publish section when the missing steps are $missing_steps',
+    async ({ missing_steps }) => {
+      capabilitiesApi.getCapabilities.mockResolvedValue({
+        seller: { effective_status: 'provisioning', missing_steps },
+      });
+
+      render(<DashboardOverview />);
+      await screen.findByRole('heading', { name: 'Welcome back, Seller' });
+
+      expect(screen.queryByRole('region', { name: outsideStripe })).toBeNull();
+      expect(sellerApi.getSellerPayouts).not.toHaveBeenCalled();
+    },
+  );
+
+  it('shows the exact publish copy and both publishing destinations even if the payout read fails', async () => {
+    capabilitiesApi.getCapabilities.mockResolvedValue({
+      seller: { effective_status: 'provisioning', missing_steps: ['stripe_payouts_live'] },
+    });
+    sellerApi.getSellerPayouts.mockRejectedValueOnce(new Error('Payout lookup failed'));
+
+    render(<DashboardOverview />);
+    const section = within(await screen.findByRole('region', { name: outsideStripe }));
+
+    expect(section.getByText(publishCopy, { exact: true })).toBeTruthy();
+    expect(section.getByRole('link', { name: 'Connect cloud storage' }).getAttribute('href')).toBe('/dashboard/seller-workspace');
+    expect(section.getByRole('link', { name: 'Use your own server (gateway)' }).getAttribute('href')).toBe('/dashboard/gateways');
+    expect(sellerApi.getSellerPayouts).toHaveBeenCalledOnce();
+    expect(section.queryByText(internationalCopy)).toBeNull();
+    expect(section.queryByRole('alert')).toBeNull();
+  });
+
+  it.each([
+    { enabled: true, status: 'pending', visible: true },
+    { enabled: true, status: 'approved', visible: true },
+    { enabled: true, status: 'declined', visible: true },
+    { enabled: false, status: 'pending', visible: false },
+    { enabled: true, status: undefined, visible: false },
+  ] as const)('shows the existing payout status only when enabled and present ($enabled, $status)', async ({ enabled, status, visible }) => {
+    capabilitiesApi.getCapabilities.mockResolvedValue({
+      seller: { effective_status: 'provisioning', missing_steps: ['stripe_payouts_live'] },
+    });
+    const response = Promise.resolve({
+      data: { request_enabled: enabled, requests: status ? [{ status }] : [] },
+    });
+    sellerApi.getSellerPayouts.mockReturnValueOnce(response);
+
+    render(<DashboardOverview />);
+    const section = within(await screen.findByRole('region', { name: outsideStripe }));
+    await act(async () => { await response; });
+
+    if (visible) {
+      expect(within(section.getByRole('status')).getByText(status)).toBeTruthy();
+      expect(section.getByText(internationalCopy, { exact: true })).toBeTruthy();
+    } else {
+      expect(section.queryByText(internationalCopy)).toBeNull();
+    }
   });
 
   it('starts setup in one click and verifies only the newly scanned secret', async () => {

@@ -15,7 +15,7 @@ import {
   redirectToConnectOnboarding,
 } from '@/api/connect';
 import { setup2FA, SSO_MANAGED_2FA_MESSAGE, verify2FASetup } from '@/api/auth';
-import { getSellerStats } from '@/api/seller';
+import { getSellerPayouts, getSellerStats, type SellerPayoutRequestStatus } from '@/api/seller';
 import { getMyListings } from '@/api/listings';
 import { getMyOrders } from '@/api/orders';
 import {
@@ -643,6 +643,17 @@ function OverviewVisit({ identity, retireVisit }: { identity: string; retireVisi
                       {connecting ? 'Connecting...' : isStripeConnected ? 'Resume Stripe setup' : 'Connect Stripe'}
                     </button>
                   )}
+                  {sellerSecurityReady && !payoutsEnabled && (
+                    <section aria-labelledby="outside-stripe-countries" className="mt-4 border-t border-indigo-200 pt-4 text-sm">
+                      <h3 id="outside-stripe-countries" className="font-semibold text-gray-900">Outside Stripe-supported countries?</h3>
+                      <p className="mt-1 text-gray-600">You can publish now and set up payouts later. Published listings appear in search and can receive buyer inquiries. Checkout opens once payouts are set up.</p>
+                      <div className="mt-1 flex flex-wrap gap-x-4">
+                        <Link href="/dashboard/seller-workspace" className="inline-flex min-h-11 items-center text-indigo-700 underline">Connect cloud storage</Link>
+                        <Link href="/dashboard/gateways" className="inline-flex min-h-11 items-center text-indigo-700 underline">Use your own server (gateway)</Link>
+                      </div>
+                      <InternationalPayoutStatus isOwner={isOwner} />
+                    </section>
+                  )}
                 </div>
               </div>
             </div>
@@ -780,6 +791,32 @@ function OverviewVisit({ identity, retireVisit }: { identity: string; retireVisi
           </Link>
         </div>
       )}
+    </div>
+  );
+}
+
+function InternationalPayoutStatus({ isOwner }: { isOwner: () => boolean }) {
+  const [status, setStatus] = useState<SellerPayoutRequestStatus>();
+
+  useEffect(() => {
+    if (!isOwner()) return;
+    const request = new AbortController();
+    void getSellerPayouts(request.signal).then(({ data }) => {
+      if (!request.signal.aborted && isOwner() && data.request_enabled === true) {
+        setStatus(data.requests[0]?.status);
+      }
+    }).catch(() => {
+      // Publishing links remain available if the optional payout read fails.
+    });
+    return () => request.abort();
+  }, [isOwner]);
+
+  return (
+    <div role="status">
+      {status && <>
+        <p className="text-gray-600">International payout is for sellers Stripe can&apos;t pay. It is paid in USDC on Solana, with a 30-day hold.</p>
+        <p className="mt-1 text-gray-900">International payout request status <strong>{status}</strong></p>
+      </>}
     </div>
   );
 }
