@@ -67,18 +67,14 @@ describe('ListingPurchaseAdvisory', () => {
       <ListingPurchaseAdvisory price={10} scanFindings={null} />,
     );
 
-    expect(html).toContain('No active scan findings are published for this listing');
-    expect(html).toContain('does not establish the data’s condition or suitability');
-    expect(html).not.toContain('ask the seller questions');
+    expect(html).toContain('No active scan findings are published for this listing. Their absence does not establish the data’s condition or suitability. Review the listing before you buy.');
   });
 
-  it.each([null, publishedFindings])('explains where listing questions go', (scanFindings) => {
+  it.each([null, publishedFindings])('omits question guidance', (scanFindings) => {
     const html = renderToStaticMarkup(<ListingPurchaseAdvisory price={10} scanFindings={scanFindings} />);
 
-    expect(html).toMatch(/<a href="#ask-a-question"[^>]*>Ask a question about this listing<\/a>/);
-    expect(html).toContain('If you’re signed out, your question goes to allAI, which uses public listing information to answer.');
-    expect(html).toContain('You must be signed in to contact the seller.');
-    expect(html).toContain('If you’re signed in, you may get an AI answer or have your question forwarded to the seller.');
+    expect(html).not.toMatch(/#ask-a-question|Ask a question about this listing|scroll down/i);
+    expect(html).not.toMatch(/If you’re signed out|You must be signed in to contact the seller|If you’re signed in/);
   });
 
   it('describes published findings as point-in-time and not a guarantee', () => {
@@ -86,8 +82,7 @@ describe('ListingPurchaseAdvisory', () => {
       <ListingPurchaseAdvisory price={10} scanFindings={publishedFindings} />,
     );
 
-    expect(html).toContain('Seller-published, point-in-time scan findings are available');
-    expect(html).toContain('not a warranty or guarantee');
+    expect(html).toContain('Seller-published, point-in-time scan findings are available. They are not a warranty or guarantee; review the full report and its limitations before you buy.');
   });
 
   it('does not treat a withdrawal marker as active findings', () => {

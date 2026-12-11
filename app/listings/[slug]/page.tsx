@@ -319,13 +319,22 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
 
         {/* Sidebar */}
         <div className="min-w-0 space-y-6">
+          <InquiryWidget
+            listingId={listing.id}
+            listingSlug={listing.slug}
+            listingTitle={listing.title}
+            schemaHref={schemaHref}
+            documentationHref={documentationHref}
+            sampleHref={hasPublicSampleFiles ? '#listing-sample-files' : pendingSellerTerms ? undefined : '#listing-sample-preview'}
+          />
+
           {/* Price card */}
           <div className="rounded-xl border border-gray-200 p-6">
-            <p className="text-3xl font-bold text-gray-900 mb-1">{formatPrice(listing.pricing.price)}</p>
             <ListingPurchaseAdvisory
               price={listing.pricing.price}
               scanFindings={listing.scan_findings ?? null}
             />
+            <p className="text-3xl font-bold text-gray-900 mb-1">{formatPrice(listing.pricing.price)}</p>
             {/* Retained purchase controls can show ownership and recover an accepted checkout. */}
             {pendingSellerTerms ? null : hidePurchasePanel ? <p role="status" className="rounded-lg bg-gray-50 p-4 text-sm text-gray-700">
               {listing.purchase_hold_reason === 'workspace_sales_paused' ? 'The seller has paused new sales. Existing buyers can access their purchase from their orders.' : 'This listing is temporarily unavailable for new purchases. Please try again later.'}
@@ -381,16 +390,6 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
 
           {/* Publisher card */}
           <PublisherCard publisher={listing.publisher} />
-
-          {/* Inquiry Widget */}
-          <InquiryWidget
-            listingId={listing.id}
-            listingSlug={listing.slug}
-            listingTitle={listing.title}
-            schemaHref={schemaHref}
-            documentationHref={documentationHref}
-            sampleHref={hasPublicSampleFiles ? '#listing-sample-files' : pendingSellerTerms ? undefined : '#listing-sample-preview'}
-          />
 
           {/* Non-custodial trust strip */}
           <div className="rounded-xl bg-green-50 border border-green-200 p-4">

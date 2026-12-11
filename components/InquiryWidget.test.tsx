@@ -31,7 +31,6 @@ vi.mock('@/hooks/useConversationPoll', () => ({
 vi.mock('next/navigation', () => ({ usePathname: () => '/listings/weather-observations' }));
 
 import InquiryWidget from './InquiryWidget';
-import ListingPurchaseAdvisory from './ListingPurchaseAdvisory';
 import { AllAIProvider, useAllAI } from './allai/AllAIContext';
 
 const SESSION_URL = 'http://localhost:8000/api/allai/support/anonymous/session';
@@ -367,37 +366,6 @@ describe('InquiryWidget', () => {
       mocks.auth.user = originalUser;
       mocks.auth.token = originalToken;
       vi.useRealTimers();
-    }
-  });
-
-  it('scrolls and focuses the signed-out question heading on every advisory click', () => {
-    render(<ListingPurchaseAdvisory price={10} scanFindings={null} />);
-    renderWidget();
-
-    const advisory = screen.getByRole('complementary', { name: 'Review before buying' });
-    const link = screen.getByRole('link', { name: 'Ask a question about this listing' });
-    const heading = screen.getByRole('heading', { name: 'Ask a Question' });
-    const fragment = link.getAttribute('href');
-
-    expect(advisory.contains(link)).toBe(true);
-    expect(fragment).toBe('#ask-a-question');
-    expect(screen.getByRole('textbox', { name: 'Your question' })).toBeTruthy();
-
-    const scrollIntoView = vi.fn();
-    heading.scrollIntoView = scrollIntoView;
-    const { pathname, search, hash } = window.location;
-    try {
-      fireEvent.click(link);
-      expect(window.location.hash).toBe(fragment);
-      expect(document.activeElement).toBe(heading);
-      expect(scrollIntoView).toHaveBeenLastCalledWith({ block: 'start' });
-
-      link.focus();
-      fireEvent.click(link);
-      expect(document.activeElement).toBe(heading);
-      expect(scrollIntoView).toHaveBeenCalledTimes(2);
-    } finally {
-      window.history.replaceState(window.history.state, '', pathname + search + hash);
     }
   });
 
@@ -1098,7 +1066,7 @@ describe('InquiryWidget', () => {
     }
   });
 
-  it('keeps authenticated submission on the existing inquiry path and targets the conversation heading', async () => {
+  it('keeps authenticated submission on the existing inquiry path and shows the conversation', async () => {
     const conversation: ConversationDetail = {
       id: 'conversation-1',
       listing_id: 'listing-123',
@@ -1129,7 +1097,6 @@ describe('InquiryWidget', () => {
     mocks.replyToConversation.mockResolvedValue({ success: true, message_id: 'reply-1' });
     mocks.getConversation.mockRejectedValue(new Error('Refresh failed'));
 
-    render(<ListingPurchaseAdvisory price={10} scanFindings={null} />);
     renderWidget();
     typeQuestion('Is this current?');
 
@@ -1137,7 +1104,7 @@ describe('InquiryWidget', () => {
       expect(mocks.createInquiry).toHaveBeenCalledWith('listing-123', 'Is this current?');
     });
     expect(fetchMock).not.toHaveBeenCalled();
-    const heading = await screen.findByRole('heading', { name: 'Your Inquiry' });
+    await screen.findByRole('heading', { name: 'Your Inquiry' });
     const sellerReply = '**Updated daily** &#38; <https://ai.market/listings/x>';
     expect(screen.getByText(sellerReply).textContent).toBe(sellerReply);
     const reply = screen.getByRole('textbox') as HTMLInputElement;
@@ -1145,18 +1112,6 @@ describe('InquiryWidget', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Reply' }));
     await screen.findByRole('alert');
     expect(reply.disabled).toBe(true);
-
-    const link = screen.getByRole('link', { name: 'Ask a question about this listing' });
-    const scrollIntoView = vi.fn();
-    heading.scrollIntoView = scrollIntoView;
-    const { pathname, search, hash } = window.location;
-    try {
-      fireEvent.click(link);
-      expect(document.activeElement).toBe(heading);
-      expect(scrollIntoView).toHaveBeenCalledWith({ block: 'start' });
-    } finally {
-      window.history.replaceState(window.history.state, '', pathname + search + hash);
-    }
   });
 
   it('keeps an authenticated mediation rejection visible after submission ends', async () => {
