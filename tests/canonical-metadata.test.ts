@@ -28,6 +28,7 @@ const publicPages = [
   ['/requests', () => import('../app/requests/page')],
   ['/search', () => import('../app/search/page')],
   ['/sell-data', () => import('../app/sell-data/page')],
+  ['/for-data-providers', () => import('../app/for-data-providers/page')],
   ['/aim-data', () => import('../app/aim-data/page')],
   ['/partner', () => import('../app/partner/page')],
   ['/protocol', () => import('../app/protocol/layout')],
