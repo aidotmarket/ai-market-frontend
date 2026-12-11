@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { isAxiosError } from 'axios';
 import Link from 'next/link';
 import { getSellerPayouts, submitSellerPayoutRequest, type SellerPayoutRequestInput, type SellerPayoutRequestStatus } from '@/api/seller';
@@ -8,6 +8,7 @@ import { getSellerLegalIdentity } from '@/api/sellerLegalIdentity';
 import type { TermsAcceptResponse } from '@/api/legal';
 import TermsAcceptanceForm from '@/components/legal/TermsAcceptanceForm';
 import { getTermsPartyContext } from '@/components/legal/termsContext';
+import { INTERNATIONAL_PAYOUT_REQUEST_PREFIX, subscribeAuthSessionOwner } from '@/lib/auth-session-owner';
 import { useAuthStore } from '@/store/auth';
 
 type RequestFlow =
@@ -36,8 +37,9 @@ function readSavedRequest(key: string) {
 export default function InternationalPayoutRequest({ isOwner }: { isOwner: () => boolean }) {
   const user = useAuthStore(state => state.user);
   const context = getTermsPartyContext(user);
-  const storageKey = user?.id ? `international-payout-request:${user.id}` : null;
+  const storageKey = user?.id ? `${INTERNATIONAL_PAYOUT_REQUEST_PREFIX}${user.id}` : null;
   const [savedRequest, setSavedRequest] = useState(() => storageKey ? readSavedRequest(storageKey) : null);
+  const savedRequestRef = useRef(savedRequest);
   const [options, setOptions] = useState<PayoutOptions | 'failed' | null>(null);
   const [submittedStatus, setSubmittedStatus] = useState<SellerPayoutRequestStatus>();
   const [flow, setFlow] = useState<RequestFlow>({ kind: 'idle' });
@@ -48,6 +50,7 @@ export default function InternationalPayoutRequest({ isOwner }: { isOwner: () =>
   const isCurrent = useCallback((signal: AbortSignal) => !signal.aborted && isOwner(), [isOwner]);
 
   const storeRequest = useCallback((payload: SellerPayoutRequestInput | null) => {
+    savedRequestRef.current = payload;
     setSavedRequest(payload);
     if (!storageKey) return;
     try {
@@ -58,13 +61,20 @@ export default function InternationalPayoutRequest({ isOwner }: { isOwner: () =>
     }
   }, [storageKey]);
 
+  useLayoutEffect(() => subscribeAuthSessionOwner(change => {
+    if (change !== 'logout') return;
+    lifetime.current?.abort();
+    storeRequest(null);
+    setFlow({ kind: 'idle' });
+  }), [storeRequest]);
+
   const loadOptions = useCallback(async (signal: AbortSignal) => {
     if (!isCurrent(signal)) return;
     setOptions(null);
     try {
       const { data } = await getSellerPayouts(signal);
       if (!isCurrent(signal)) return;
-      if (!canRequestPayout(data)) {
+      if (!canRequestPayout(data) && savedRequestRef.current) {
         storeRequest(null);
         setFlow(current => current.kind === 'failed' ? { kind: 'idle' } : current);
       }

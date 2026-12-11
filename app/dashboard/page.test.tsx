@@ -8,6 +8,7 @@ import axios from 'axios';
 import DashboardOverview from './page';
 import { api } from '@/api/client';
 import type { getSellerPayouts } from '@/api/seller';
+import { authSessionOwner, installAuthSessionOwnerSignals } from '@/lib/auth-session-owner';
 import { useAuthStore } from '@/store/auth';
 import type { User } from '@/types';
 
@@ -417,7 +418,7 @@ describe('DashboardOverview seller setup 2FA state', () => {
       expect(sessionStorage.getItem(storageKey)).toBeNull();
     });
 
-    it('clears all saved payout requests on logout before the same seller signs back in', async () => {
+    it.each(['local', 'cross-tab'] as const)('clears all saved payout requests on %s logout before the same seller signs back in', async location => {
       vi.mocked(api.post)
         .mockResolvedValueOnce({ data: { id: acceptanceId } })
         .mockRejectedValueOnce(new Error('Payout submission failed'));
@@ -432,14 +433,30 @@ describe('DashboardOverview seller setup 2FA state', () => {
       sessionStorage.setItem(otherKey, savedRequest!);
       sessionStorage.setItem('unrelated', 'keep');
 
-      await act(async () => { await useAuthStore.getState().logout(); });
-      expect(authApi.logout).toHaveBeenCalledOnce();
+      if (location === 'local') {
+        await act(async () => { await useAuthStore.getState().logout(); });
+        expect(authApi.logout).toHaveBeenCalledOnce();
+      } else {
+        const uninstall = installAuthSessionOwnerSignals();
+        const otherTab = new BroadcastChannel('ai-market-auth-owner');
+        const owner = authSessionOwner();
+        try {
+          otherTab.postMessage({ type: 'owner_changed', logout: true });
+          await waitFor(() => expect(authSessionOwner()).toBeGreaterThan(owner));
+          expect(screen.queryByRole('button', { name: retryButton })).toBeNull();
+        } finally {
+          otherTab.close();
+          uninstall();
+        }
+        cleanup();
+      }
       expect(sessionStorage.getItem(storageKey)).toBeNull();
       expect(sessionStorage.getItem(otherKey)).toBeNull();
       expect(sessionStorage.getItem('unrelated')).toBe('keep');
 
       sellerApi.getSellerPayouts.mockResolvedValueOnce({ data: enabledPayouts });
       await act(async () => { await useAuthStore.getState().login(baseUser.email, 'password'); });
+      if (location === 'cross-tab') render(<DashboardOverview />);
       expect(await screen.findByRole('button', { name: requestButton })).toBeTruthy();
       expect(screen.queryByRole('button', { name: retryButton })).toBeNull();
       expect(sessionStorage.getItem(storageKey)).toBeNull();
@@ -467,14 +484,17 @@ describe('DashboardOverview seller setup 2FA state', () => {
       expect(api.post).toHaveBeenCalledTimes(2);
     });
 
-    it('clears a signed request rejected with a definitive client error', async () => {
-      sellerApi.getSellerPayouts.mockResolvedValueOnce({ data: enabledPayouts });
+    it.each([true, false])('keeps the definitive rejection visible after reloading payout options (enabled=%s)', async enabled => {
+      sellerApi.getSellerPayouts.mockResolvedValueOnce({ data: { ...enabledPayouts, request_enabled: enabled } });
       vi.mocked(api.post)
         .mockResolvedValueOnce({ data: { id: acceptanceId } })
         .mockRejectedValueOnce(payoutStatusError(409, { code: 'HELD_IDENTITY_CHANGED' }));
-      fireEvent.click(await openAddendum());
+      const accept = await openAddendum();
+      await act(async () => { fireEvent.click(accept); });
 
-      expect((await screen.findByRole('alert')).textContent).toBe('Could not complete your international payout request.');
+      expect(screen.getByRole('alert').textContent).toBe('Could not complete your international payout request.');
+      expect(sellerApi.getSellerPayouts).toHaveBeenCalledTimes(2);
+      expect(!!screen.queryByRole('button', { name: requestButton })).toBe(enabled);
       expect(sessionStorage.getItem(storageKey)).toBeNull();
       expect(screen.queryByRole('button', { name: retryButton })).toBeNull();
     });

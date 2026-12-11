@@ -1,7 +1,7 @@
 'use client';
 
 import { create } from 'zustand';
-import { authSessionOwner, advanceAuthSessionOwner, assertAuthSessionOwner, isAuthSessionOwner } from '@/lib/auth-session-owner';
+import { authSessionOwner, advanceAuthSessionOwner, advanceAuthSessionOwnerOnLogout, assertAuthSessionOwner, isAuthSessionOwner } from '@/lib/auth-session-owner';
 import type { LoginResult, TokenResponse, User } from '@/types';
 import * as authApi from '@/api/auth';
 import { clearConnectorContinuation, setConnectorStatus } from '@/lib/aim-data-continuation';
@@ -204,17 +204,9 @@ export const useAuthStore = create<AuthState>((set, get) => {
     },
 
     logout: async () => {
-      const owner = advanceAuthSessionOwner();
+      const owner = advanceAuthSessionOwnerOnLogout();
       const clear = () => {
         clearConnectorContinuation();
-        try {
-          for (let index = sessionStorage.length - 1; index >= 0; index--) {
-            const key = sessionStorage.key(index);
-            if (key?.startsWith('international-payout-request:')) sessionStorage.removeItem(key);
-          }
-        } catch {
-          // Session storage can be unavailable.
-        }
         setConnectorStatus(false);
         set({ user: null, token: null, isAuthenticated: false, pendingTwoFactor: null,
           isLoading: false, hydrated: true });
