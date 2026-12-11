@@ -13,8 +13,8 @@ export async function readLatestSellerSigner(signal:AbortSignal):Promise<Pick<Se
 }
 
 export type SellerLegalIdentity =
-  | {status:'known';source:'stripe_connect'|'seller_typed';legal_name:string;jurisdiction:string;version:number;seller_editable?:boolean}
-  | {status:'required';source:null;legal_name:null;jurisdiction:null;version:null;seller_editable?:boolean};
+  | {status:'known';source:'stripe_connect'|'seller_typed';legal_name:string;jurisdiction:string;version:number;identity_event_id?:string|null;seller_editable?:boolean}
+  | {status:'required';source:null;legal_name:null;jurisdiction:null;version:null;identity_event_id?:null;seller_editable?:boolean};
 
 export type LegalIdentityFailure = 'conflict'|'required'|'unavailable'|'invalid'|'other';
 
