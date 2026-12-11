@@ -45,7 +45,12 @@ export async function logout(): Promise<void> {
   await api.post('/auth/logout');
 }
 
-export async function updateProfile(data: { first_name?: string; last_name?: string; company_name?: string }): Promise<User> {
+export async function updateProfile(data: {
+  first_name?: string;
+  last_name?: string;
+  company_name?: string;
+  conversation_locale?: string | null;
+}): Promise<User> {
   const res = await api.patch<User>('/auth/me', data);
   return res.data;
 }

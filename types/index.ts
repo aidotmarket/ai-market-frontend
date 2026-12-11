@@ -11,6 +11,7 @@ export interface User {
   first_name: string | null;
   last_name: string | null;
   company_name: string | null;
+  conversation_locale?: string | null;
   role: UserRole;
   status: UserStatus;
   created_at: string;
