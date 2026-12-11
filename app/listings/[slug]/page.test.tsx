@@ -100,7 +100,7 @@ vi.mock('@/components/BuyButton', () => ({
 }));
 
 vi.mock('@/components/InquiryWidget', () => ({
-  default: () => <div />,
+  default: () => <div><h3>Ask a Question</h3></div>,
 }));
 
 vi.mock('@/components/UsdcLargePurchaseRequest', () => ({
@@ -839,7 +839,7 @@ describe('ListingDetailPage Dataset JSON-LD', () => {
     expect(buyButtonProps).toHaveBeenLastCalledWith(expect.objectContaining({ downloadDescription: label }));
   });
 
-  it('shows the absent-findings advisory on a paid listing without disabling purchase', async () => {
+  it('puts Ask a Question first in the sidebar, followed by the paid listing advisory', async () => {
     const html = await renderPage(makeListing({
       pricing: { price: 25, pricing_type: 'one_time', subscription_price_monthly: null },
       scan_findings: null,
@@ -851,9 +851,16 @@ describe('ListingDetailPage Dataset JSON-LD', () => {
     expect(html).not.toContain('Trust Level');
     expect(html).not.toContain('Not scored');
     expect(html).toContain('The seller can request a verified scan of this data.');
-    expect(html).toContain('Review before buying');
-    expect(html).toMatch(/<a href="#ask-a-question"[^>]*>Ask a question about this listing<\/a>/);
-    expect(html).toContain('No active scan findings are published for this listing');
+    const container = document.createElement('div');
+    container.innerHTML = html;
+    const page = within(container);
+    const inquiry = page.getByRole('heading', { name: 'Ask a Question' }).parentElement!;
+    const advisory = page.getByText('Review before buying', { exact: true }).closest('aside');
+    expect(advisory).not.toBeNull();
+    expect(inquiry.parentElement?.firstElementChild).toBe(inquiry);
+    expect(inquiry.nextElementSibling?.firstElementChild).toBe(advisory);
+    expect(advisory?.textContent).toContain('No active scan findings are published for this listing');
+    expect(advisory?.textContent).not.toMatch(/Ask a question about this listing|If you’re signed out|scroll down/i);
     expect(html.toLowerCase()).not.toContain('quality score');
     expect(html).toContain('<button type="button">Buy</button>');
   });
