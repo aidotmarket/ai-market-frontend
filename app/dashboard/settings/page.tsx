@@ -145,30 +145,26 @@ function SettingsVisit({ accountId, retireVisit }: {
     if (!isCurrent() || savingConversationLocale) return;
     setSaving(true);
     try {
-      await updateProfile({
+      const { first_name, last_name, company_name } = await updateProfile({
         first_name: firstName.trim() || undefined,
         last_name: lastName.trim() || undefined,
         company_name: companyName.trim() || undefined,
       });
       if (!isCurrent()) return;
-      await refreshAuth();
-      if (!isCurrent()) return;
       const currentUser = useAuthStore.getState().user;
-      setFirstName(currentUser?.first_name ?? '');
-      setLastName(currentUser?.last_name ?? '');
-      setCompanyName(currentUser?.company_name ?? '');
+      if (!currentUser) return;
+      useAuthStore.setState({ user: { ...currentUser, first_name, last_name, company_name } });
+      setFirstName(first_name ?? '');
+      setLastName(last_name ?? '');
+      setCompanyName(company_name ?? '');
       notifyCapabilitiesChanged();
       if (!isCurrent()) return;
       toast('Profile updated', 'success');
       if (!isCurrent()) return;
       setDirty(false);
-    } catch (err) {
+    } catch {
       if (!isCurrent()) return;
-      if (err instanceof AxiosError) {
-        toast(customerActionError("update your profile"), 'error');
-      } else {
-        toast(customerActionError("update your profile"), 'error');
-      }
+      toast(customerActionError('update your profile'), 'error');
     } finally {
       if (isCurrent()) setSaving(false);
     }
@@ -179,8 +175,13 @@ function SettingsVisit({ accountId, retireVisit }: {
     if (!isCurrent() || saving || savingConversationLocale || conversationLocale === savedConversationLocale) return;
     setSavingConversationLocale(true);
     try {
-      const { conversation_locale } = await updateProfile({ conversation_locale: conversationLocale || null });
+      const requestedLocale = conversationLocale || null;
+      const { conversation_locale } = await updateProfile({ conversation_locale: requestedLocale });
       if (!isCurrent()) return;
+      if (conversation_locale !== requestedLocale) {
+        toast(customerActionError('save your language preference'), 'error');
+        return;
+      }
       const currentUser = useAuthStore.getState().user;
       if (!currentUser) return;
       useAuthStore.setState({ user: { ...currentUser, conversation_locale } });
@@ -189,6 +190,7 @@ function SettingsVisit({ accountId, retireVisit }: {
     } catch (error) {
       if (!isCurrent()) return;
       const message = error instanceof AxiosError && error.response?.status === 422
+        && error.response.data?.detail === 'invalid_conversation_locale'
         ? "That language isn't available."
         : customerActionError('save your language preference');
       toast(message, 'error');

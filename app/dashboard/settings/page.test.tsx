@@ -62,6 +62,17 @@ describe('SettingsPage capability refresh', () => {
   const realRefreshAuth = useAuthStore.getState().refreshAuth;
   const refreshAuth = vi.fn();
 
+  async function refreshWithFailedUserRead() {
+    const refreshRequest = vi.spyOn(axios, 'post').mockResolvedValueOnce({ data: { access_token: 'refreshed-token' } });
+    authApi.getMe.mockRejectedValueOnce(new Error('Account reload failed'));
+    try {
+      await act(realRefreshAuth);
+      expect(authApi.getMe).toHaveBeenCalledOnce();
+    } finally {
+      refreshRequest.mockRestore();
+    }
+  }
+
   it('offers public business name settings to sellers without repurposing Company name', async () => {
     render(<SettingsPage />);
     expect(await screen.findByLabelText('Public business name')).toBeTruthy();
@@ -130,7 +141,7 @@ describe('SettingsPage capability refresh', () => {
     vi.mocked(getConnectorStatus).mockResolvedValue(false);
     vi.mocked(getConnectorGrants).mockResolvedValue([]);
     refreshAuth.mockResolvedValue(undefined);
-    authApi.updateProfile.mockResolvedValue(undefined);
+    authApi.updateProfile.mockResolvedValue(user);
     capabilitiesApi.getCapabilities.mockResolvedValue({
       seller: { effective_status: 'provisioning' },
     });
@@ -216,11 +227,33 @@ describe('SettingsPage capability refresh', () => {
 
     await waitFor(() => {
       expect(authApi.updateProfile).toHaveBeenCalledOnce();
-      expect(refreshAuth).toHaveBeenCalledOnce();
       expect(onCapabilitiesChanged).toHaveBeenCalledOnce();
     });
 
     window.removeEventListener('capabilities:changed', onCapabilitiesChanged);
+  });
+
+  it('keeps the confirmed name in the form and the next company save after an account reload fails', async () => {
+    const updatedUser = { ...user, first_name: 'Confirmed' };
+    authApi.updateProfile
+      .mockResolvedValueOnce(updatedUser)
+      .mockResolvedValueOnce({ ...updatedUser, company_name: 'New company' });
+    render(<SettingsPage />);
+
+    const firstName = screen.getByLabelText<HTMLInputElement>('First name');
+    fireEvent.change(firstName, { target: { value: 'Typed name' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
+    await waitFor(() => expect(toast).toHaveBeenCalledWith('Profile updated', 'success'));
+    await refreshWithFailedUserRead();
+
+    expect(firstName.value).toBe('Confirmed');
+    expect(useAuthStore.getState().user?.first_name).toBe('Confirmed');
+    fireEvent.change(screen.getByLabelText('Company name'), { target: { value: 'New company' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
+    await waitFor(() => expect(toast).toHaveBeenCalledTimes(2));
+    expect(authApi.updateProfile).toHaveBeenLastCalledWith({
+      first_name: 'Confirmed', last_name: undefined, company_name: 'New company',
+    });
   });
 
   it('does not dispatch capabilities:changed when the profile save fails', async () => {
@@ -267,7 +300,7 @@ describe('SettingsPage capability refresh', () => {
   it.each([
     ['es', 'es'],
     ['', null],
-  ])('saves the message language %j by itself', async (selection, locale) => {
+  ])('keeps the saved message language %j after an account reload fails', async (selection, locale) => {
     useAuthStore.setState({ user: { ...user, conversation_locale: 'fr' } });
     authApi.updateProfile.mockResolvedValueOnce({ ...user, conversation_locale: locale });
     render(<SettingsPage />);
@@ -279,11 +312,25 @@ describe('SettingsPage capability refresh', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Save language preference' }));
 
     await waitFor(() => expect(toast).toHaveBeenCalledWith('Language preference saved', 'success'));
+    await refreshWithFailedUserRead();
     expect(authApi.updateProfile).toHaveBeenCalledExactlyOnceWith({ conversation_locale: locale });
     expect(useAuthStore.getState().user?.conversation_locale).toBe(locale);
     expect(select.value).toBe(selection);
     expect(firstName.value).toBe('Unsaved name');
     expect(screen.getByRole('button', { name: 'Save language preference' }).hasAttribute('disabled')).toBe(true);
+  });
+
+  it('keeps the language draft when the profile response omits the preference', async () => {
+    render(<SettingsPage />);
+
+    const select = screen.getByRole<HTMLSelectElement>('combobox', { name: 'Language for messages' });
+    fireEvent.change(select, { target: { value: 'de' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save language preference' }));
+
+    await waitFor(() => expect(toast).toHaveBeenCalledExactlyOnceWith(expect.any(String), 'error'));
+    expect(useAuthStore.getState().user?.conversation_locale).toBeUndefined();
+    expect(select.value).toBe('de');
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Save language preference' }).disabled).toBe(false);
   });
 
   it('shows the unavailable language message for a 422 and allows retrying', async () => {
