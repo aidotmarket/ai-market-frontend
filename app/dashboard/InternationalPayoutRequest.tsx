@@ -22,23 +22,25 @@ function canRequestPayout(options: PayoutOptions) {
     !options.requests.some(request => request.status === 'pending');
 }
 
-function readSavedRequest(key: string) {
+function readSavedRequest(key: string, sessionId: string | null) {
   try {
-    const saved: SellerPayoutRequestInput | null = JSON.parse(sessionStorage.getItem(key) ?? 'null');
-    if (saved && typeof saved.id === 'string' && typeof saved.reason === 'string' &&
-        typeof saved.terms_acceptance_id === 'string' && typeof saved.identity_event_id === 'string' &&
-        Number.isInteger(saved.identity_version) && saved.identity_version > 0) return saved;
+    const saved: { sessionId: string; payload: SellerPayoutRequestInput } | null = JSON.parse(sessionStorage.getItem(key) ?? 'null');
+    const payload = saved?.payload;
+    if (sessionId && saved?.sessionId === sessionId && payload &&
+        typeof payload.id === 'string' && typeof payload.reason === 'string' &&
+        typeof payload.terms_acceptance_id === 'string' && typeof payload.identity_event_id === 'string' &&
+        Number.isInteger(payload.identity_version) && payload.identity_version > 0) return payload;
   } catch {
-    // Session storage can be unavailable.
+    // The stored request can be unreadable.
   }
   return null;
 }
 
-export default function InternationalPayoutRequest({ isOwner }: { isOwner: () => boolean }) {
+export default function InternationalPayoutRequest({ isOwner, sessionId }: { isOwner: () => boolean; sessionId: string | null }) {
   const user = useAuthStore(state => state.user);
   const context = getTermsPartyContext(user);
   const storageKey = user?.id ? `${INTERNATIONAL_PAYOUT_REQUEST_PREFIX}${user.id}` : null;
-  const [savedRequest, setSavedRequest] = useState(() => storageKey ? readSavedRequest(storageKey) : null);
+  const [savedRequest, setSavedRequest] = useState<SellerPayoutRequestInput | null>(null);
   const savedRequestRef = useRef(savedRequest);
   const [options, setOptions] = useState<PayoutOptions | 'failed' | null>(null);
   const [submittedStatus, setSubmittedStatus] = useState<SellerPayoutRequestStatus>();
@@ -54,12 +56,23 @@ export default function InternationalPayoutRequest({ isOwner }: { isOwner: () =>
     setSavedRequest(payload);
     if (!storageKey) return;
     try {
-      if (payload) sessionStorage.setItem(storageKey, JSON.stringify(payload));
+      if (payload && sessionId) sessionStorage.setItem(storageKey, JSON.stringify({ sessionId, payload }));
       else sessionStorage.removeItem(storageKey);
     } catch {
       // The request can still be retried from component state.
     }
-  }, [storageKey]);
+  }, [sessionId, storageKey]);
+
+  useLayoutEffect(() => {
+    if (!storageKey || !isOwner()) return;
+    const payload = readSavedRequest(storageKey, sessionId);
+    if (!payload) {
+      storeRequest(null);
+      return;
+    }
+    savedRequestRef.current = payload;
+    setSavedRequest(payload);
+  }, [isOwner, sessionId, storageKey, storeRequest]);
 
   useLayoutEffect(() => subscribeAuthSessionOwner(change => {
     if (change !== 'logout') return;

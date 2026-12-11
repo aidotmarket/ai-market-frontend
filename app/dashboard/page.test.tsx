@@ -6,7 +6,7 @@ import { AxiosError } from 'axios';
 import { StrictMode } from 'react';
 import axios from 'axios';
 import DashboardOverview from './page';
-import { api } from '@/api/client';
+import { api, refreshAccessToken } from '@/api/client';
 import type { getSellerPayouts } from '@/api/seller';
 import { authSessionOwner, installAuthSessionOwnerSignals } from '@/lib/auth-session-owner';
 import { useAuthStore } from '@/store/auth';
@@ -284,9 +284,12 @@ describe('DashboardOverview seller setup 2FA state', () => {
     const acceptanceId = 'c5bacc5c-17c8-4437-90e9-babd8d3ce6bd';
     const storageKey = `international-payout-request:${baseUser.id}`;
     const enabledPayouts = { seller_payout_method: 'connect' as const, request_enabled: true, requests: [] };
+    const tokenForSession = (sessionId: string, rotation = 0) =>
+      `header.${btoa(JSON.stringify({ sub: baseUser.id, session_id: sessionId, rotation }))}.signature`;
 
     beforeEach(() => {
       sessionStorage.clear();
+      useAuthStore.setState({ token: tokenForSession('original-session') });
       capabilitiesApi.getCapabilities.mockResolvedValue({
         seller: { effective_status: 'provisioning', missing_steps: ['stripe_payouts_live'] },
       });
@@ -381,8 +384,8 @@ describe('DashboardOverview seller setup 2FA state', () => {
       { remount: true, failure: new Error('Response lost after commit') },
       { remount: false, failure: new Error('Request never reached the backend') },
       { remount: false, failure: payoutStatusError(429, 'Rate limited before commit') },
-      { remount: true, failure: payoutStatusError(401, 'Sign-in required') },
-    ])('replays the exact signed request with one acceptance (remount=$remount, $failure.message)', async ({ remount, failure }) => {
+      { remount: true, refresh: true, failure: payoutStatusError(401, 'Access token expired') },
+    ])('replays the exact signed request with one acceptance (remount=$remount, $failure.message)', async ({ remount, refresh, failure }) => {
       vi.mocked(api.post)
         .mockResolvedValueOnce({ data: { id: acceptanceId } })
         .mockRejectedValueOnce(failure)
@@ -390,17 +393,27 @@ describe('DashboardOverview seller setup 2FA state', () => {
       fireEvent.click(await openAddendum());
       expect((await screen.findByRole('alert')).textContent).toBe('Could not complete your international payout request.');
       const originalBody = vi.mocked(api.post).mock.calls[1][1];
-      expect(sessionStorage.getItem(storageKey)).toBe(JSON.stringify(originalBody));
+      expect(sessionStorage.getItem(storageKey)).toBe(JSON.stringify({ sessionId: 'original-session', payload: originalBody }));
 
       if (remount) {
         cleanup();
-        useAuthStore.setState({ user: { ...baseUser, id: 'another-seller' } });
-        sellerApi.getSellerPayouts.mockResolvedValueOnce({ data: enabledPayouts });
-        render(<DashboardOverview />);
-        expect(await screen.findByRole('button', { name: requestButton })).toBeTruthy();
-        expect(screen.queryByRole('button', { name: retryButton })).toBeNull();
-        cleanup();
-        useAuthStore.setState({ user: baseUser });
+        if (refresh) {
+          const refreshedToken = tokenForSession('original-session', 1);
+          const refreshPost = vi.spyOn(axios, 'post').mockResolvedValueOnce({ data: { access_token: refreshedToken } });
+          try {
+            expect(await refreshAccessToken()).toBe(refreshedToken);
+          } finally {
+            refreshPost.mockRestore();
+          }
+        } else {
+          useAuthStore.setState({ user: { ...baseUser, id: 'another-seller' } });
+          sellerApi.getSellerPayouts.mockResolvedValueOnce({ data: enabledPayouts });
+          render(<DashboardOverview />);
+          expect(await screen.findByRole('button', { name: requestButton })).toBeTruthy();
+          expect(screen.queryByRole('button', { name: retryButton })).toBeNull();
+          cleanup();
+          useAuthStore.setState({ user: baseUser });
+        }
         sellerApi.getSellerPayouts.mockResolvedValueOnce({ data: enabledPayouts });
         render(<DashboardOverview />);
       }
@@ -423,7 +436,7 @@ describe('DashboardOverview seller setup 2FA state', () => {
         .mockResolvedValueOnce({ data: { id: acceptanceId } })
         .mockRejectedValueOnce(new Error('Payout submission failed'));
       authApi.logout.mockResolvedValueOnce(undefined);
-      authApi.login.mockResolvedValueOnce({ access_token: 'new-access-token' });
+      authApi.login.mockResolvedValueOnce({ access_token: tokenForSession('new-session') });
       authApi.getMe.mockResolvedValueOnce(baseUser);
       fireEvent.click(await openAddendum());
       await screen.findByRole('button', { name: retryButton });
@@ -460,6 +473,28 @@ describe('DashboardOverview seller setup 2FA state', () => {
       expect(await screen.findByRole('button', { name: requestButton })).toBeTruthy();
       expect(screen.queryByRole('button', { name: retryButton })).toBeNull();
       expect(sessionStorage.getItem(storageKey)).toBeNull();
+    });
+
+    it('deletes the previous session retry when the tab missed logout and the same seller signs back in', async () => {
+      vi.mocked(api.post)
+        .mockResolvedValueOnce({ data: { id: acceptanceId } })
+        .mockRejectedValueOnce(new Error('Payout submission failed'));
+      fireEvent.click(await openAddendum());
+      await screen.findByRole('button', { name: retryButton });
+      cleanup();
+
+      // The tab was away during logout, so its session storage survived.
+      authApi.login.mockResolvedValueOnce({ access_token: tokenForSession('new-session') });
+      authApi.getMe.mockResolvedValueOnce(baseUser);
+      await useAuthStore.getState().login(baseUser.email, 'password');
+      expect(sessionStorage.getItem(storageKey)).not.toBeNull();
+
+      sellerApi.getSellerPayouts.mockResolvedValueOnce({ data: enabledPayouts });
+      render(<DashboardOverview />);
+      expect(await screen.findByRole('button', { name: requestButton })).toBeTruthy();
+      expect(screen.queryByRole('button', { name: retryButton })).toBeNull();
+      expect(sessionStorage.getItem(storageKey)).toBeNull();
+      expect(api.post).toHaveBeenCalledTimes(2);
     });
 
     it.each([
