@@ -13,6 +13,8 @@ const ACK_BOX_1 = 'I understand ai.market is non-custodial. It never touches, st
 const ACK_BOX_2 = 'I understand that if I am introduced to a counterparty through ai.market, I must complete that transaction on ai.market. Taking it off the platform within 24 months is a breach of these Terms, and ai.market may pursue the remedies available to it under these Terms and the law.';
 const ACK_BOX_3 = 'I understand that disputes are strictly between the buyer and the seller, that ai.market does not mediate them, and that by using the marketplace I give up and waive all legal recourse and all right to bring any claim or legal action against the ai.market Parties, and I waive any right to a jury trial and to bring or join a class action, to the maximum extent permitted by law.';
 const TERMS_LOAD_ERROR = 'Could not load the current terms. Please try again.';
+const TERMS_UPDATED = 'The terms were just updated. Please review the new version and accept again.';
+const INTERNATIONAL_TERMS_UPDATED = 'The terms were updated. Please review and accept the latest version.';
 
 interface SigningTerms {
   version: string;
@@ -105,11 +107,10 @@ export default function TermsAcceptanceForm({ context, acceptanceContext = 'buye
     setAuthorityAck(false);
   };
 
-  const refreshTerms = async () => {
+  const refreshTerms = async (reviewMessage = '') => {
     setRefreshing(true);
     setTerms(null);
     resetAcknowledgements();
-    const reviewMessage = terms ? 'The terms were just updated. Please review the new version and accept again.' : '';
     setError(reviewMessage);
     try {
       const current = await readSigningTerms();
@@ -143,7 +144,7 @@ export default function TermsAcceptanceForm({ context, acceptanceContext = 'buye
           current.acknowledgements.some((label, index) => label !== terms.acknowledgements[index])) {
         setTerms(current);
         resetAcknowledgements();
-        setError('The terms were just updated. Please review the new version and accept again.');
+        setError(TERMS_UPDATED);
         return;
       }
       const acceptance = await acceptTerms({
@@ -168,8 +169,8 @@ export default function TermsAcceptanceForm({ context, acceptanceContext = 'buye
       const response = err instanceof AxiosError ? err.response : undefined;
       const detail = response?.data?.detail;
       const code = typeof detail === 'object' && detail !== null ? detail.code : undefined;
-      if (!heldSeller && response?.status === 409 && code === 'TERMS_VERSION_CHANGED') {
-        await refreshTerms();
+      if (response?.status === 409 && code === 'TERMS_VERSION_CHANGED') {
+        await refreshTerms(heldSeller ? INTERNATIONAL_TERMS_UPDATED : TERMS_UPDATED);
       } else if (code === 'SELLER_ACCESS_REQUIRED' || response?.data?.code === 'SELLER_ACCESS_REQUIRED') setError('Only sellers can accept these terms as a seller.');
       else if (code === 'SELLER_LEGAL_IDENTITY_REQUIRED') setError('seller_identity_required');
       else if (code === 'LEGAL_IDENTITY_REQUIRED') setError('identity_required');
@@ -195,7 +196,7 @@ export default function TermsAcceptanceForm({ context, acceptanceContext = 'buye
       {(!heldSeller || terms?.documentUrl) && <div className="rounded-lg border border-[#C5CAE9] bg-[#E8EAF6] px-4 py-3 text-sm text-[#303F9F]">
         Review the full terms before signing.{' '}
         <Link href={terms?.documentUrl ?? '/legal/terms'} target="_blank" rel="noopener noreferrer" className="font-semibold underline underline-offset-2">
-          {heldSeller ? 'Open the held seller payout addendum' : 'Open Terms and Conditions'}
+          {heldSeller ? 'Open the international payout addendum' : 'Open Terms and Conditions'}
         </Link>
       </div>}
 
@@ -206,7 +207,7 @@ export default function TermsAcceptanceForm({ context, acceptanceContext = 'buye
             : error === 'identity_conflict' ? <>Your legal name doesn&apos;t match our records. Contact support. <Link href="/seller-workspace/support/legal-identity" className="underline">Contact support</Link></>
             : error === 'identity_invalid' ? 'Check the name and country and try again.' : error}
           {!terms && (
-            <button type="button" onClick={refreshTerms} disabled={refreshing || submitting} className="ml-2 font-semibold underline underline-offset-2 disabled:opacity-50">
+            <button type="button" onClick={() => refreshTerms()} disabled={refreshing || submitting} className="ml-2 font-semibold underline underline-offset-2 disabled:opacity-50">
               {refreshing ? 'Loading terms...' : 'Try again'}
             </button>
           )}
@@ -223,11 +224,13 @@ export default function TermsAcceptanceForm({ context, acceptanceContext = 'buye
       <div className="grid gap-4 sm:grid-cols-3">
         <TextField id="signer-full-name" label="Full legal name" value={signerFullName} onChange={setSignerFullName} />
         <TextField id="signer-title" label="Title" value={signerTitle} onChange={setSignerTitle} />
-        <TextField id="business-legal-name" label="Business legal name" value={businessLegalName} onChange={setBusinessLegalName} />
-        {requiresJurisdiction && <div>
+        <TextField id="business-legal-name" label="Business legal name" value={businessLegalName} onChange={heldSeller ? undefined : setBusinessLegalName} />
+        {requiresJurisdiction && (heldSeller ? (
+          <TextField id="terms-jurisdiction" label="Country" value={jurisdiction} />
+        ) : <div>
           <label htmlFor="terms-jurisdiction" className="mb-1 block text-sm font-medium text-gray-700">Country <span className="text-red-500">*</span></label>
           <CountrySelect id="terms-jurisdiction" required value={jurisdiction} onChange={setJurisdiction} className="w-full rounded-lg border border-gray-300 px-3 py-2" />
-        </div>}
+        </div>)}
       </div>
 
       {requiresAuthority && (
@@ -285,7 +288,7 @@ function TextField({
   id: string;
   label: string;
   value: string;
-  onChange: (value: string) => void;
+  onChange?: (value: string) => void;
 }) {
   return (
     <div>
@@ -297,7 +300,8 @@ function TextField({
         type="text"
         required
         value={value}
-        onChange={(event) => onChange(event.target.value)}
+        readOnly={!onChange}
+        onChange={onChange ? (event) => onChange(event.target.value) : undefined}
         className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm focus:border-transparent focus:outline-none focus:ring-2 focus:ring-[#3F51B5]"
       />
     </div>

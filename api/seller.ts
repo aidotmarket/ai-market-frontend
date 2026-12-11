@@ -26,7 +26,11 @@ export interface SellerPayoutRequestInput {
 }
 
 export const getSellerPayouts = (signal: AbortSignal) =>
-  api.get<{ request_enabled: boolean; requests: { status: SellerPayoutRequestStatus }[] }>(
+  api.get<{
+    seller_payout_method: 'connect' | 'held';
+    request_enabled: boolean;
+    requests: { status: SellerPayoutRequestStatus }[];
+  }>(
     '/seller/payouts', { ...privateReadOptions, signal },
   );
 

@@ -1,8 +1,9 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { isAxiosError } from 'axios';
 import Link from 'next/link';
-import { getSellerPayouts, submitSellerPayoutRequest, type SellerPayoutRequestStatus } from '@/api/seller';
+import { getSellerPayouts, submitSellerPayoutRequest, type SellerPayoutRequestInput, type SellerPayoutRequestStatus } from '@/api/seller';
 import { getSellerLegalIdentity } from '@/api/sellerLegalIdentity';
 import type { TermsAcceptResponse } from '@/api/legal';
 import TermsAcceptanceForm from '@/components/legal/TermsAcceptanceForm';
@@ -13,36 +14,69 @@ type RequestFlow =
   | { kind: 'idle' | 'checking' | 'identity-required' | 'submitting' | 'failed' }
   | { kind: 'review'; eventId: string; version: number; legalName: string; jurisdiction: string; signal: AbortSignal };
 
+type PayoutOptions = Awaited<ReturnType<typeof getSellerPayouts>>['data'];
+
+function readSavedRequest(key: string) {
+  try {
+    const saved: SellerPayoutRequestInput | null = JSON.parse(sessionStorage.getItem(key) ?? 'null');
+    if (saved && typeof saved.id === 'string' && typeof saved.reason === 'string' &&
+        typeof saved.terms_acceptance_id === 'string' && typeof saved.identity_event_id === 'string' &&
+        Number.isInteger(saved.identity_version) && saved.identity_version > 0) return saved;
+  } catch {
+    // Session storage can be unavailable.
+  }
+  return null;
+}
+
 export default function InternationalPayoutRequest({ isOwner }: { isOwner: () => boolean }) {
-  const [enabled, setEnabled] = useState(false);
-  const [status, setStatus] = useState<SellerPayoutRequestStatus>();
-  const [hasOpenRequest, setHasOpenRequest] = useState(false);
+  const user = useAuthStore(state => state.user);
+  const context = getTermsPartyContext(user);
+  const storageKey = user?.id ? `international-payout-request:${user.id}` : null;
+  const [savedRequest, setSavedRequest] = useState(() => storageKey ? readSavedRequest(storageKey) : null);
+  const [options, setOptions] = useState<PayoutOptions | 'failed' | null>(null);
+  const [submittedStatus, setSubmittedStatus] = useState<SellerPayoutRequestStatus>();
   const [flow, setFlow] = useState<RequestFlow>({ kind: 'idle' });
   const lifetime = useRef<AbortController | null>(null);
   const checking = useRef(false);
-  const user = useAuthStore(state => state.user);
-  const context = getTermsPartyContext(user);
+  const submitting = useRef(false);
+
+  const isCurrent = useCallback((signal: AbortSignal) => !signal.aborted && isOwner(), [isOwner]);
+
+  const loadOptions = useCallback(async (signal: AbortSignal) => {
+    if (!isCurrent(signal)) return;
+    setOptions(null);
+    try {
+      const { data } = await getSellerPayouts(signal);
+      if (!isCurrent(signal)) return;
+      setOptions(data);
+      setSubmittedStatus(undefined);
+    } catch {
+      if (isCurrent(signal)) setOptions('failed');
+    }
+  }, [isCurrent]);
 
   useEffect(() => {
     if (!isOwner()) return;
     const request = new AbortController();
     lifetime.current = request;
-    void getSellerPayouts(request.signal).then(({ data }) => {
-      if (request.signal.aborted || !isOwner()) return;
-      setEnabled(data.request_enabled === true);
-      setStatus(data.requests[0]?.status);
-      setHasOpenRequest(data.requests.some(({ status }) => status === 'pending' || status === 'approved'));
-    }).catch(() => {
-      // The publishing link is available even when the optional payout read fails.
-    });
+    void loadOptions(request.signal);
     return () => request.abort();
-  }, [isOwner]);
+  }, [isOwner, loadOptions]);
 
-  const isCurrent = (signal: AbortSignal) => !signal.aborted && isOwner();
+  const storeRequest = (payload: SellerPayoutRequestInput | null) => {
+    setSavedRequest(payload);
+    if (!storageKey) return;
+    try {
+      if (payload) sessionStorage.setItem(storageKey, JSON.stringify(payload));
+      else sessionStorage.removeItem(storageKey);
+    } catch {
+      // The request can still be retried from component state.
+    }
+  };
 
   const startRequest = async () => {
     const signal = lifetime.current?.signal;
-    if (!signal || !isCurrent(signal) || checking.current || flow.kind !== 'idle') return;
+    if (!signal || !isCurrent(signal) || checking.current) return;
     checking.current = true;
     setFlow({ kind: 'checking' });
     try {
@@ -67,35 +101,70 @@ export default function InternationalPayoutRequest({ isOwner }: { isOwner: () =>
     }
   };
 
-  const submitRequest = async (acceptance: TermsAcceptResponse) => {
-    if (flow.kind !== 'review' || !isCurrent(flow.signal)) return;
-    const { eventId, version, signal } = flow;
+  const postRequest = async (payload: SellerPayoutRequestInput, signal: AbortSignal) => {
+    if (!isCurrent(signal) || submitting.current) return;
+    submitting.current = true;
     setFlow({ kind: 'submitting' });
     try {
-      if (!acceptance.id) throw new Error('Terms acceptance ID missing');
-      const { data } = await submitSellerPayoutRequest({
-        id: crypto.randomUUID(),
-        reason: 'Seller outside Stripe-supported countries',
-        terms_acceptance_id: acceptance.id,
-        identity_event_id: eventId,
-        identity_version: version,
-      }, signal);
+      const { data } = await submitSellerPayoutRequest(payload, signal);
       if (!isCurrent(signal)) return;
-      setStatus(data.status);
-      setHasOpenRequest(data.status === 'pending' || data.status === 'approved');
+      storeRequest(null);
+      setSubmittedStatus(data.status);
       setFlow({ kind: 'idle' });
-    } catch {
-      if (isCurrent(signal)) setFlow({ kind: 'failed' });
+      if (data.status !== 'pending') void loadOptions(signal);
+    } catch (error) {
+      if (!isCurrent(signal)) return;
+      const httpStatus = isAxiosError(error) ? error.response?.status : undefined;
+      if (httpStatus && httpStatus >= 400 && httpStatus < 500 && ![408, 425, 429].includes(httpStatus)) {
+        storeRequest(null);
+        void loadOptions(signal);
+      }
+      setFlow({ kind: 'failed' });
+    } finally {
+      submitting.current = false;
     }
   };
 
-  if (!enabled) return null;
+  const submitRequest = (acceptance: TermsAcceptResponse) => {
+    if (flow.kind !== 'review' || !isCurrent(flow.signal) || submitting.current) return;
+    if (!acceptance.id) {
+      setFlow({ kind: 'failed' });
+      return;
+    }
+    const payload = {
+      id: crypto.randomUUID(),
+      reason: 'Seller outside Stripe-supported countries',
+      terms_acceptance_id: acceptance.id,
+      identity_event_id: flow.eventId,
+      identity_version: flow.version,
+    };
+    storeRequest(payload);
+    void postRequest(payload, flow.signal);
+  };
+
+  const payoutOptions = options === 'failed' ? null : options;
+  const enabled = payoutOptions?.request_enabled === true;
+  const status = submittedStatus ?? payoutOptions?.requests[0]?.status;
+  const eligible = enabled && payoutOptions.seller_payout_method === 'connect' &&
+    status !== 'pending' && !payoutOptions.requests.some(request => request.status === 'pending');
+  const signal = lifetime.current?.signal;
+  const canRetry = options !== null && savedRequest && signal && flow.kind !== 'submitting';
+
+  if (!enabled && options !== 'failed' && !savedRequest && !submittedStatus && flow.kind !== 'failed') return null;
 
   return (
     <div className="space-y-2">
-      <p className="text-gray-600">International payout is for sellers Stripe can&apos;t pay. It is paid in USDC on Solana, with a 30-day hold.</p>
-      {status && <p role="status" className="text-gray-900">International payout request status <strong>{status}</strong></p>}
-      {!hasOpenRequest && context && flow.kind === 'idle' && (
+      {enabled && <p className="text-gray-600">International payout is for sellers Stripe can&apos;t pay. It is paid in USDC on Solana, with a 30-day hold.</p>}
+      {options === 'failed' && signal && (
+        <p role="status" className="text-gray-600">
+          Couldn&apos;t load international payout options.{' '}
+          <button type="button" onClick={() => loadOptions(signal)} disabled={flow.kind === 'submitting'} className="min-h-11 font-medium text-indigo-700 underline">
+            Try again
+          </button>
+        </p>
+      )}
+      {status && (enabled || submittedStatus) && <p role="status" className="text-gray-900">International payout request status <strong>{status}</strong></p>}
+      {eligible && context && !savedRequest && (flow.kind === 'idle' || flow.kind === 'failed') && (
         <button type="button" onClick={startRequest} className="min-h-11 rounded-lg border border-indigo-300 px-4 font-medium text-indigo-700 hover:bg-indigo-50">
           Request international payout
         </button>
@@ -116,7 +185,12 @@ export default function InternationalPayoutRequest({ isOwner }: { isOwner: () =>
         />
       )}
       {flow.kind === 'submitting' && <p role="status">Submitting your international payout request…</p>}
-      {flow.kind === 'failed' && <p role="alert" className="text-red-700">Could not complete your international payout request.</p>}
+      {(flow.kind === 'failed' || canRetry) && <p role="alert" className="text-red-700">Could not complete your international payout request.</p>}
+      {canRetry && (
+        <button type="button" onClick={() => postRequest(savedRequest, signal)} className="min-h-11 font-medium text-indigo-700 underline">
+          Try again
+        </button>
+      )}
     </div>
   );
 }
