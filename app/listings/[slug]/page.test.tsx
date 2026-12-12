@@ -384,6 +384,23 @@ async function renderPage(listing: ListingDetail | null, versions: ListingVersio
   return renderToStaticMarkup(element);
 }
 
+it('renders a quotable summary in the initial listing HTML', async () => {
+  const { default: ListingLayout } = await import('./layout');
+  const listing = makeListing();
+  vi.mocked(headers).mockResolvedValueOnce(new Headers({
+    'x-aim-listing-data': encodeURIComponent(JSON.stringify(listing)),
+  }));
+  const html = renderToStaticMarkup(await ListingLayout({
+    params: Promise.resolve({ slug: listing.slug }), children: <p role="status">Loading dataset...</p>,
+  }));
+  const doc = new DOMParser().parseFromString(html, 'text/html');
+  expect(doc.querySelectorAll('p#listing-summary')).toHaveLength(1);
+  expect(doc.querySelector('p#listing-summary')?.textContent).toBe(
+    '“Test Dataset” is a dataset from Seller Co. The listing specifies csv format, 10 rows, CC-BY-4.0 as the licence, and free access.',
+  );
+  expect(doc.querySelector('[role="status"]')?.textContent).toBe('Loading dataset...');
+});
+
 describe('Listings breadcrumb', () => {
   it.each([
     ['https://ai.market/listings?category=science&min_price=5&sort=price-asc', '/listings?category=science&min_price=5&sort=price-asc'],
