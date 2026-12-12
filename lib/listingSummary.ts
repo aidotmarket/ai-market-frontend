@@ -5,15 +5,19 @@ import { formatBytes } from './formatBytes';
 import { isListingLicenseDetails } from './listingLicense';
 
 type SummaryListing = Partial<Pick<ListingDetail,
-  'title' | 'publisher' | 'data_format' | 'row_count' | 'file_breakdown' | 'update_frequency' |
-  'at_a_glance' | 'license' | 'license_display' | 'license_status' | 'is_accessible_for_free' | 'purchasable'>> & {
+  'title' | 'publisher' | 'data_format' | 'row_count' | 'file_breakdown' | 'update_frequency' | 'fulfillment_type' |
+  'at_a_glance' | 'license' | 'license_status' | 'is_accessible_for_free' | 'purchasable'>> & {
+  license_display?: { license_label?: unknown } | null;
   pricing?: Partial<ListingDetail['pricing']> | null;
 };
 
 function factText(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined;
   const text = value.replace(/\s+/g, ' ').trim();
-  return text && !/^(?:unknown|n\/a|not (?:available|provided|specified))\.?$/i.test(text) ? text : undefined;
+  if (!/[\p{L}\p{N}]/u.test(text) || /^unknown(?:\b|_)|^(?:n\/a|none|not (?:available|provided|specified))\.?$/i.test(text)) {
+    return undefined;
+  }
+  return text;
 }
 
 function summaryValue<T>(field?: SummaryField<T> | null) {
@@ -47,22 +51,29 @@ export function buildListingSummary(listing: SummaryListing, reference?: PublicS
     (groups?.length && groups.every(({ size_bytes }) => nonnegative(size_bytes))
       ? groups.reduce((total, { size_bytes }) => total + size_bytes, 0) : undefined);
   const cadence = factText(listing.update_frequency) ?? factText(summaryValue(listing.at_a_glance?.freshness));
-  const license = reference?.license_url ?? listing.license_display?.license_label ??
-    (isListingLicenseDetails(listing.license)
+  const license = listing.license_display
+    ? factText(listing.license_display.license_label)
+    : isListingLicenseDetails(listing.license)
       ? listing.license.code === 'standard' ? `ai.market Standard Data Licence v${listing.license.version}` : 'the seller’s own licence'
-      : factText(listing.license) ?? factText(summaryValue(listing.at_a_glance?.license)));
+      : factText(listing.license) ?? factText(summaryValue(listing.at_a_glance?.license));
+  const referenceLicense = factText(reference?.license_url);
+  const licenseFact = reference
+    ? referenceLicense && `licence terms at ${referenceLicense}`
+    : license && `${license} as the licence`;
   const facts = [
     format && `${format} format`,
-    nonnegative(rows) && `${rows.toLocaleString('en-US')} ${rows === 1 ? 'row' : 'rows'}`,
+    nonnegative(rows) && Number.isInteger(rows) && `${rows.toLocaleString('en-US')} ${rows === 1 ? 'row' : 'rows'}`,
     nonnegative(size) && `${formatBytes(size)} in size`,
-    license && listing.license_status !== 'pending_seller_terms' && `${license} as the licence`,
-    cadence && `an update cadence of ${cadence}`,
+    listing.license_status !== 'pending_seller_terms' && licenseFact,
+    cadence && (cadence.toLowerCase() === 'one_time' ? 'a one-time publication' : `${cadence.replace(/_/g, ' ')} updates`),
     listedPrice(listing, reference),
   ].filter((fact): fact is string => typeof fact === 'string');
 
+  const offer = listing.fulfillment_type === 'model_access' ? 'offers model access'
+    : listing.fulfillment_type === 'pipeline_invocation' ? 'offers pipeline access' : 'is a dataset';
   const introduction = title
-    ? `“${title}” is a dataset${publisher ? ` from ${publisher}` : ''}.`
-    : publisher ? `This dataset is from ${publisher}.` : '';
+    ? `“${title}” ${offer}${publisher ? ` from ${publisher}` : ''}.`
+    : publisher ? `This listing is from ${publisher}.` : '';
   const details = facts.length ? `The listing specifies ${new Intl.ListFormat('en-US').format(facts)}.` : '';
   return [introduction, details].filter(Boolean).join(' ');
 }

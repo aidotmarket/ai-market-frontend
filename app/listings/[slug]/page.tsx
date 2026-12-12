@@ -5,6 +5,7 @@ import GeneratedSamplePage from './GeneratedSamplePage';
 import { generatedSampleState, samplePresentation } from '@/lib/generatedSample';
 import PublicSourceReferencePage from './PublicSourceReferencePage';
 import { getListingAvailability } from '@/lib/listingAvailability';
+import { buildListingSummary } from '@/lib/listingSummary';
 import SchemaTable from '@/components/listings/SchemaTable';
 import PublisherCard from '@/components/listings/PublisherCard';
 import {verifyCurrentListing, readPublicLicenseDisplay, CORRECTION_NOTICE} from '@/lib/publicPresentation';
@@ -108,6 +109,13 @@ function listingsBreadcrumbHref(referrer: string | null): string {
   return '/listings';
 }
 
+function ListingSummary({ text }: { text: string }) {
+  if (!text) return null;
+  return <div className="mx-auto max-w-7xl px-4 pt-6 sm:px-6 lg:px-8">
+    <p id="listing-summary" className="max-w-prose text-sm leading-6 text-gray-600">{text}</p>
+  </div>;
+}
+
 export default async function ListingDetailPage({ params, searchParams }: Props) {
   const { slug } = await params;
   const version = (await searchParams)?.version;
@@ -134,15 +142,24 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
   }
 
   const breadcrumbHref = listingsBreadcrumbHref(requestHeaders.get('referer'));
-  if (generatedSampleState(listing) !== 'ordinary') {
-    return <GeneratedSamplePage listing={listing} emitJsonLd={DATASET_JSONLD_ENABLED} breadcrumbHref={breadcrumbHref} />;
+  const sampleState = generatedSampleState(listing);
+  if (sampleState !== 'ordinary') {
+    return <>
+      <ListingSummary text={sampleState === 'sample'
+        ? `“${listing.title}” is a generated marketplace example for display only.`
+        : samplePresentation(listing).description} />
+      <GeneratedSamplePage listing={listing} emitJsonLd={DATASET_JSONLD_ENABLED} breadcrumbHref={breadcrumbHref} />
+    </>;
   }
 
   const documentsPromise = fetchPublicListingDocuments(listing.id);
 
   const availability = getListingAvailability(listing);
   if (availability.kind === 'public-source-reference') {
-    return <PublicSourceReferencePage listing={listing} reference={availability.reference} documents={await documentsPromise} emitJsonLd={DATASET_JSONLD_ENABLED} breadcrumbHref={breadcrumbHref} />;
+    return <>
+      <ListingSummary text={availability.reference ? buildListingSummary(listing, availability.reference) : 'Public source reference unavailable.'} />
+      <PublicSourceReferencePage listing={listing} reference={availability.reference} documents={await documentsPromise} emitJsonLd={DATASET_JSONLD_ENABLED} breadcrumbHref={breadcrumbHref} />
+    </>;
   }
 
   const hasActiveScanFindings = listing.scan_findings?.publication_state === 'PUBLISHED';
@@ -186,6 +203,7 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
 
   return (
     <CurrentDisplayFreshness observedAt={Date.now()}>
+      <ListingSummary text={buildListingSummary(listing)} />
       {currentDisplay && <meta name="ai-market:licence-display-provenance" content={CORRECTION_NOTICE} data-correction-digest={currentDisplay.correction_digest} />}
       {shouldEmitJsonLd && (
         <script

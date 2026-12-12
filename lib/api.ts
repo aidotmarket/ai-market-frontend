@@ -2,7 +2,7 @@ import {ListingUnavailable, listingHttpStatus} from './listing-http-status';
 import {requestPublicListing, syntheticListingFetchOptions} from './public-listing-read';
 import {verifyCurrentListing} from './publicPresentation';
 import { DATA_FULFILLMENT_TYPES } from './marketplaceListings';
-import type { FacetInfo, FulfillmentType, ListingPublicListResponse } from '@/types';
+import type { FulfillmentType, ListingPublicListResponse } from '@/types';
 import type {ListingDocument} from '@/types/listingDocuments';
 
 const API_URL = process.env.API_URL || process.env.NEXT_PUBLIC_API_URL;
@@ -111,16 +111,14 @@ export async function fetchPublicListings(params?: {
   return res.json();
 }
 
-export async function fetchPublicListingSitemapSlugs(): Promise<Set<string> | null> {
-  const res = await fetch(`${API_URL || 'http://localhost:8000'}/api/v1/public/sitemap-entries`, { cache: 'no-store' });
+export async function fetchPublicListingSitemapSlugs(signal: AbortSignal): Promise<Set<string> | null> {
+  const res = await fetch(`${API_URL || 'http://localhost:8000'}/api/v1/public/sitemap-entries`, {
+    next: { revalidate: 10 },
+    signal,
+  });
   if (!res.ok) return null;
   const data = await res.json() as { entries: { slug: string }[] };
   return new Set(data.entries.map(({ slug }) => slug));
-}
-
-export async function fetchPublicMarketplaceFacets(): Promise<FacetInfo | null> {
-  const res = await fetch(`${API_URL || 'http://localhost:8000'}/api/v1/search/facets`, { cache: 'no-store' });
-  return res.ok ? res.json() : null;
 }
 
 export async function fetchFeaturedFeed(params?: {

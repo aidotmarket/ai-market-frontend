@@ -1,4 +1,5 @@
-import { renderToStaticMarkup } from 'react-dom/server';
+import { PassThrough } from 'node:stream';
+import { renderToPipeableStream } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import BrowseListingsPage, { metadata } from './page';
 
@@ -6,16 +7,14 @@ vi.mock('@/components/search/MarketplaceSearchExperience', () => ({
   MarketplaceSearchExperience: ({ mode }: { mode: string }) => <div data-experience={mode} />,
 }));
 
-function mockPublicFeeds({ sitemapAvailable = true } = {}) {
-  const fetchMock = vi.fn(async (input: string) => {
+function mockPublicFeeds({ sitemapAvailable = true, hangingFeed }: { sitemapAvailable?: boolean; hangingFeed?: string } = {}) {
+  const fetchMock = vi.fn(async (input: string, _options: RequestInit) => {
     const { pathname, searchParams } = new URL(input);
+    if (pathname === hangingFeed) return new Promise<Response>(() => {});
     if (pathname === '/api/v1/public/sitemap-entries') {
       return sitemapAvailable
         ? Response.json({ entries: [{ slug: 'public-dataset' }, { slug: 'reviewed-dataset' }, { slug: 'last-dataset' }] })
         : new Response(null, { status: 503 });
-    }
-    if (pathname === '/api/v1/search/facets') {
-      return Response.json({ categories: { 'technology-web': 2, 'Science & Research': 1 } });
     }
     if (pathname === '/api/v1/public/listings') {
       const page = Number(searchParams.get('page'));
@@ -38,8 +37,24 @@ function mockPublicFeeds({ sitemapAvailable = true } = {}) {
   return fetchMock;
 }
 
-async function serverHtml(params: Record<string, string> = {}) {
-  return renderToStaticMarkup(await BrowseListingsPage({ searchParams: Promise.resolve(params) }));
+async function serverHtml(params: Record<string, string> = {}, onShellChunk?: (html: string) => void) {
+  const page = await BrowseListingsPage({ searchParams: Promise.resolve(params) });
+  return new Promise<string>((resolve, reject) => {
+    const output = new PassThrough();
+    let html = '';
+    output.setEncoding('utf8');
+    output.on('data', chunk => {
+      if (!html) onShellChunk?.(chunk);
+      html += chunk;
+    });
+    output.on('end', () => resolve(html));
+    output.on('error', reject);
+    const stream = renderToPipeableStream(<html><head /><body>{page}</body></html>, {
+      onShellReady: () => { if (onShellChunk) stream.pipe(output); },
+      onAllReady: () => { if (!onShellChunk) stream.pipe(output); },
+      onError: reject,
+    });
+  });
 }
 
 afterEach(() => vi.unstubAllGlobals());
@@ -52,12 +67,14 @@ describe('/listings server HTML', () => {
     expect(html.indexOf('data-experience="browse"')).toBeLessThan(html.indexOf('All listings'));
     expect(html).toMatch(/<a href="\/listings\/public-dataset"[^>]*>Public Dataset<\/a>/);
     expect(html).toMatch(/<a href="\/listings\/reviewed-dataset"[^>]*>Reviewed &amp; Public<\/a>/);
-    expect(html).toContain('href="/listings?category=technology-web"');
-    expect(html).toContain('href="/listings?category=Science+%26+Research"');
+    expect(html).toContain('href="/listings?category=technology"');
+    expect(html).toContain('href="/listings?category=real-estate"');
     expect(html).not.toMatch(/\/listings\/(paused|withdrawn|test-seller)/);
     expect(html).toContain('rel="next" href="/listings?page=2"');
     expect(html).not.toContain('rel="prev"');
-    expect(fetchMock).toHaveBeenCalledWith(expect.stringMatching(/\/api\/v1\/public\/listings\?page=1$/), { cache: 'no-store' });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenCalledWith(expect.stringMatching(/\/api\/v1\/public\/listings\?page=1$/), { cache: 'no-store', signal: expect.any(AbortSignal) });
+    expect(fetchMock).toHaveBeenCalledWith(expect.stringMatching(/\/api\/v1\/public\/sitemap-entries$/), { next: { revalidate: 10 }, signal: expect.any(AbortSignal) });
     expect(metadata.alternates?.canonical).toBe('/listings');
   });
 
@@ -67,7 +84,7 @@ describe('/listings server HTML', () => {
     expect(html).toContain('rel="prev" href="/listings?category=technology-web"');
     expect(html).toContain('rel="next" href="/listings?category=technology-web&amp;page=3"');
     expect(html).not.toContain('/listings/non-public');
-    expect(fetchMock).toHaveBeenCalledWith(expect.stringContaining('page=2&category=technology-web'), { cache: 'no-store' });
+    expect(fetchMock).toHaveBeenCalledWith(expect.stringContaining('page=2&category=technology-web'), { cache: 'no-store', signal: expect.any(AbortSignal) });
 
     const lastPage = await serverHtml({ page: '3', category: 'technology-web' });
     expect(lastPage).toContain('href="/listings/last-dataset"');
@@ -79,5 +96,21 @@ describe('/listings server HTML', () => {
     const html = await serverHtml();
     expect(html).toContain('data-experience="browse"');
     expect(html).not.toContain('/listings/public-dataset');
+  });
+
+  it.each(['/api/v1/public/listings', '/api/v1/public/sitemap-entries'])('streams browse immediately and omits the index when %s hangs', async (hangingFeed) => {
+    const fetchMock = mockPublicFeeds({ hangingFeed });
+    let receiveShell!: (html: string) => void;
+    const shell = new Promise<string>(resolve => { receiveShell = resolve; });
+    const complete = serverHtml({ page: '2', category: 'technology-web' }, receiveShell);
+
+    expect(await shell).toContain('data-experience="browse"');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const [, { signal }] = fetchMock.mock.calls[0];
+    expect(signal?.aborted).toBe(false);
+    expect(fetchMock.mock.calls[1][1].signal).toBe(signal);
+
+    expect(await complete).not.toContain('All listings');
+    expect(signal?.aborted).toBe(true);
   });
 });

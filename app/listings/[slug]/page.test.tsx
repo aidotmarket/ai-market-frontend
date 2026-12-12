@@ -4,7 +4,7 @@ import {CORRECTION_NOTICE, CORRECTION_NOTICE_BUYER} from '@/lib/publicPresentati
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { within } from '@testing-library/react';
+import { act, render, within } from '@testing-library/react';
 
 import type { ListingDetail, ListingVersion } from '@/types';
 import type {ListingDocument} from '@/types/listingDocuments';
@@ -27,6 +27,8 @@ const permanentRedirect = vi.fn(() => {
   throw new Error('NEXT_PERMANENT_REDIRECT');
 });
 const redirect = vi.fn();
+const refresh = vi.fn();
+const router = { refresh };
 
 const fetchPublicListing = vi.fn();
 const fetchPublicListingDocuments = vi.fn<(listingId: string) => Promise<ListingDocument[]>>().mockResolvedValue([]);
@@ -61,7 +63,7 @@ vi.mock('@/components/listings/BuyerAtAGlance', async (importOriginal) => {
 });
 
 vi.mock('next/navigation', () => ({
-  useRouter: () => ({refresh: vi.fn()}),
+  useRouter: () => router,
   notFound,
   permanentRedirect,
   redirect,
@@ -385,20 +387,50 @@ async function renderPage(listing: ListingDetail | null, versions: ListingVersio
 }
 
 it('renders a quotable summary in the initial listing HTML', async () => {
-  const { default: ListingLayout } = await import('./layout');
-  const listing = makeListing();
-  vi.mocked(headers).mockResolvedValueOnce(new Headers({
-    'x-aim-listing-data': encodeURIComponent(JSON.stringify(listing)),
-  }));
-  const html = renderToStaticMarkup(await ListingLayout({
-    params: Promise.resolve({ slug: listing.slug }), children: <p role="status">Loading dataset...</p>,
-  }));
+  const html = await renderPage(makeListing());
   const doc = new DOMParser().parseFromString(html, 'text/html');
   expect(doc.querySelectorAll('p#listing-summary')).toHaveLength(1);
   expect(doc.querySelector('p#listing-summary')?.textContent).toBe(
     '“Test Dataset” is a dataset from Seller Co. The listing specifies csv format, 10 rows, CC-BY-4.0 as the licence, and free access.',
   );
-  expect(doc.querySelector('[role="status"]')?.textContent).toBe('Loading dataset...');
+});
+
+it('withholds the summary with the listing after a refresh fails to renew its lease', async () => {
+  const listing = makeListing({
+    title: 'Expiring paid listing',
+    license: 'CC BY 4.0',
+    is_accessible_for_free: false,
+    pricing: { price: 29, pricing_type: 'one_time', subscription_price_monthly: null },
+  });
+  vi.mocked(headers).mockResolvedValueOnce(new Headers({
+    'x-aim-listing-data': encodeURIComponent(JSON.stringify(listing)),
+  }));
+  fetchListingVersions.mockResolvedValueOnce([]);
+  const page = await ListingDetailPage({ params: Promise.resolve({ slug: listing.slug }) });
+
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'performance', 'Date'] });
+  composition.enabled = true;
+  document.body.replaceChildren();
+  refresh.mockClear();
+  try {
+    const view = render(page);
+    for (const text of [listing.title, 'CC BY 4.0', '$29.00']) {
+      expect(view.container.querySelector('#listing-summary')?.textContent).toContain(text);
+    }
+    act(() => vi.advanceTimersByTime(5 * 60_000));
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(view.container.querySelector('#listing-summary')).not.toBeNull();
+    act(() => vi.advanceTimersByTime(5 * 60_000));
+    expect(refresh).toHaveBeenCalledTimes(2);
+    expect(view.getByRole('status').textContent).toContain('Refresh this page to load the current public listing display.');
+    expect(view.container.querySelector('#listing-summary')).toBeNull();
+    expect(view.container.textContent).not.toContain(listing.title);
+    expect(view.container.textContent).not.toContain('CC BY 4.0');
+    expect(view.container.textContent).not.toContain('$29.00');
+  } finally {
+    composition.enabled = false;
+    vi.useRealTimers();
+  }
 });
 
 describe('Listings breadcrumb', () => {
@@ -1325,7 +1357,8 @@ it('renders 14,140,000,000 bytes identically in every public listing size displa
   expect(page.getByTestId('version-v1').textContent).toContain('14.14 GB');
   expect(within(page.getByRole('region', {name: 'Free sample: 1 files'})).getByText('14.14 GB', {exact: true})).toBeTruthy();
   expect(page.getByRole('region', {name: 'File breakdown'}).textContent).toContain('14.14 GB');
-  expect(document.body.textContent?.match(/14\.14 GB/g)).toHaveLength(4);
+  expect(document.querySelector('#listing-summary')?.textContent).toContain('14.14 GB');
+  expect(document.body.textContent?.match(/14\.14 GB/g)).toHaveLength(5);
 });
 
 

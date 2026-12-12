@@ -16,9 +16,22 @@ describe('buildListingSummary', () => {
       sample_rows: [{ passenger: 'private value' }],
     };
     expect(buildListingSummary(listing)).toBe(
-      '“Hourly Transit Ridership” is a dataset from Transit Research. The listing specifies CSV format, 1,250 rows, 2.5 MB in size, CC BY 4.0 as the licence, an update cadence of weekly, and a price of $29.00.',
+      '“Hourly Transit Ridership” is a dataset from Transit Research. The listing specifies CSV format, 1,250 rows, 2.5 MB in size, CC BY 4.0 as the licence, weekly updates, and a price of $29.00.',
     );
   });
+
+  it('omits placeholder phrases, punctuation-only fields and placeholder licence display labels', () => {
+    expect(buildListingSummary({ title: 'Traffic Counts', publisher: { display_name: '—' },
+      data_format: 'unknown format', update_frequency: 'none', license: 'Unknown license' })).toBe('“Traffic Counts” is a dataset.');
+    expect(buildListingSummary({ data_format: '-', license: 'Superseded Licence', license_display: { license_label: 'Unknown' } })).toBe('');
+  });
+
+  it.each([['model_access', 'model access'], ['pipeline_invocation', 'pipeline access']] as const)(
+    'describes %s and omits fractional row counts', (fulfillment_type, access) => {
+      expect(buildListingSummary({ title: 'Weather Forecasts', fulfillment_type, row_count: 12.5, update_frequency: 'one_time' }))
+        .toBe(`“Weather Forecasts” offers ${access}. The listing specifies a one-time publication.`);
+    },
+  );
 
   it('omits missing fields, placeholder text and values marked absent', () => {
     expect(buildListingSummary({
@@ -42,7 +55,7 @@ describe('buildListingSummary', () => {
     expect(buildListingSummary({ title: 'Weather Observations', publisher: { display_name: 'Old Seller' }, license: 'Old License' }, {
       publisher: 'Weather Office', label: 'Download', url: 'https://example.test/data',
       license_url: 'https://example.test/licence', metadata_url: 'https://example.test/metadata',
-    })).toBe('“Weather Observations” is a dataset from Weather Office. The listing specifies https://example.test/licence as the licence and free access.');
+    })).toBe('“Weather Observations” is a dataset from Weather Office. The listing specifies licence terms at https://example.test/licence and free access.');
   });
 
   it('omits the licence and avoids claiming free access when seller terms are pending', () => {
