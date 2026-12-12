@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { cloneElement, useMemo, useSyncExternalStore } from 'react';
+import { useMemo, useSyncExternalStore } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -9,6 +9,7 @@ import SearchPage from '@/app/search/page';
 
 const mock = vi.hoisted(() => ({ get: vi.fn(), locale: 'en' }));
 vi.mock('@/api/client', async original => ({ ...await original<typeof import('@/api/client')>(), api: { get: mock.get } }));
+vi.mock('@/app/listings/AllListingsIndex', () => ({ default: () => null, loadAllListingsIndex: async () => null }));
 vi.mock('@/components/allai/AllAIContext', () => ({ useAllAILocale: () => mock.locale }));
 vi.mock('next/navigation', () => {
   function go(url: string, method: 'pushState' | 'replaceState') {
@@ -48,10 +49,12 @@ async function setup(path: string) {
   window.history.replaceState(null, '', path);
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const page = path.startsWith('/search') ? SearchPage : BrowseListingsPage;
-  const route = await page({ searchParams: Promise.resolve(Object.fromEntries(new URLSearchParams(window.location.search))) });
-  const tree = () => <QueryClientProvider client={client}>{cloneElement(route)}</QueryClientProvider>;
-  const view = render(tree());
-  return { client, rerender: () => view.rerender(tree()) };
+  const tree = async () => {
+    const route = await page({ searchParams: Promise.resolve(Object.fromEntries(new URLSearchParams(window.location.search))) });
+    return <QueryClientProvider client={client}>{route}</QueryClientProvider>;
+  };
+  const view = render(await tree());
+  return { client, rerender: async () => view.rerender(await tree()) };
 }
 
 beforeEach(() => {
@@ -166,7 +169,7 @@ it('restores listing-language URLs, translates the label, and keeps copy and dat
   expect(mock.get).toHaveBeenCalledWith('/search/facets', { params: { listing_language: 'es' } });
 
   mock.locale = 'zh-Hans';
-  view.rerender();
+  await view.rerender();
   expect((screen.getByLabelText('商品原始语言') as HTMLSelectElement).value).toBe('es');
   expect(screen.getByText('Datos de ventas')).toBeTruthy();
   fireEvent.change(select, { target: { value: 'en' } });

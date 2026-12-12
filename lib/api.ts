@@ -2,7 +2,7 @@ import {ListingUnavailable, listingHttpStatus} from './listing-http-status';
 import {requestPublicListing, syntheticListingFetchOptions} from './public-listing-read';
 import {verifyCurrentListing} from './publicPresentation';
 import { DATA_FULFILLMENT_TYPES } from './marketplaceListings';
-import type { ListingPublicListResponse } from '@/types';
+import type { FacetInfo, FulfillmentType, ListingPublicListResponse } from '@/types';
 import type {ListingDocument} from '@/types/listingDocuments';
 
 const API_URL = process.env.API_URL || process.env.NEXT_PUBLIC_API_URL;
@@ -92,6 +92,7 @@ export async function fetchPublicListings(params?: {
   per_page?: number;
   category?: string;
   sort?: string;
+  fulfillmentTypes?: readonly FulfillmentType[];
   signal?: AbortSignal;
 }): Promise<PaginatedListings | null> {
   const searchParams = new URLSearchParams();
@@ -99,7 +100,7 @@ export async function fetchPublicListings(params?: {
   if (params?.per_page) searchParams.set('per_page', String(params.per_page));
   if (params?.category) searchParams.set('category', params.category);
   if (params?.sort) searchParams.set('sort', params.sort);
-  for (const type of DATA_FULFILLMENT_TYPES) searchParams.append('fulfillment_type', type);
+  for (const type of params?.fulfillmentTypes ?? DATA_FULFILLMENT_TYPES) searchParams.append('fulfillment_type', type);
 
   const qs = searchParams.toString();
   const res = await fetch(`${API_URL || 'http://localhost:8000'}/api/v1/public/listings${qs ? `?${qs}` : ''}`, {
@@ -108,6 +109,18 @@ export async function fetchPublicListings(params?: {
   });
   if (!res.ok) return null;
   return res.json();
+}
+
+export async function fetchPublicListingSitemapSlugs(): Promise<Set<string> | null> {
+  const res = await fetch(`${API_URL || 'http://localhost:8000'}/api/v1/public/sitemap-entries`, { cache: 'no-store' });
+  if (!res.ok) return null;
+  const data = await res.json() as { entries: { slug: string }[] };
+  return new Set(data.entries.map(({ slug }) => slug));
+}
+
+export async function fetchPublicMarketplaceFacets(): Promise<FacetInfo | null> {
+  const res = await fetch(`${API_URL || 'http://localhost:8000'}/api/v1/search/facets`, { cache: 'no-store' });
+  return res.ok ? res.json() : null;
 }
 
 export async function fetchFeaturedFeed(params?: {

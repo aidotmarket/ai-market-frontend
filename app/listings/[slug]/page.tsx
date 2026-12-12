@@ -1,4 +1,4 @@
-import {LISTING_DATA_HEADER, LISTING_UUID, ListingUnavailable} from '@/lib/listing-http-status';
+import {LISTING_UUID, ListingUnavailable} from '@/lib/listing-http-status';
 import CurrentDisplayFreshness from '@/components/listings/CurrentDisplayFreshness';
 import { formatMarketplaceCategoryName } from '@/lib/marketplaceCategories';
 import GeneratedSamplePage from './GeneratedSamplePage';
@@ -12,8 +12,7 @@ import { notFound, permanentRedirect } from 'next/navigation';
 import { headers } from 'next/headers';
 import Link from 'next/link';
 import type { Metadata } from 'next';
-import { cache } from 'react';
-import { fetchListingAccessWindowDays, fetchListingVersions, fetchPublicListingDocuments, fetchPublicListing, resolveListingUUID } from '@/lib/api';
+import { fetchListingAccessWindowDays, fetchListingVersions, fetchPublicListingDocuments, resolveListingUUID } from '@/lib/api';
 import {
   formatPrice,
   formatPublishedDate,
@@ -34,20 +33,15 @@ import SampleFiles, { type ListingWithSamples } from './SampleFiles';
 import ListingLicenseDisclosure from '@/components/ListingLicenseDisclosure';
 import PrePurchaseLicensor from '@/components/PrePurchaseLicensor';
 import { isListingLicenseDetails } from '@/lib/listingLicense';
+import { fetchListingForRequest, forwardedListing } from './listingRequest';
 
 export const dynamic = 'force-dynamic';
 
 const DATASET_JSONLD_ENABLED = process.env.NEXT_PUBLIC_ENABLE_DATASET_JSONLD !== 'false';
-const fetchListingForRequest = cache(fetchPublicListing);
 
 interface Props {
   params: Promise<{ slug: string }>;
   searchParams?: Promise<{ version?: string | string[] }>;
-}
-
-function forwardedListing(requestHeaders: Headers) {
-  const snapshot = requestHeaders.get(LISTING_DATA_HEADER);
-  return snapshot === null ? undefined : JSON.parse(decodeURIComponent(snapshot));
 }
 
 export async function generateMetadata({ params }: Props): Promise<Metadata> {

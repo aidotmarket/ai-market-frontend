@@ -1,0 +1,63 @@
+import { fetchPublicListings, fetchPublicListingSitemapSlugs, fetchPublicMarketplaceFacets } from '@/lib/api';
+import { getMarketplaceCategories } from '@/lib/marketplaceCategories';
+import type { MarketplaceSearchParams } from '@/lib/marketplaceSearchRedirect';
+import { record } from '@/lib/publicPresentation';
+
+function browseHref(page: number, category?: string) {
+  const query = new URLSearchParams();
+  if (category) query.set('category', category);
+  if (page > 1) query.set('page', String(page));
+  return query.size ? `/listings?${query}` : '/listings';
+}
+
+export async function loadAllListingsIndex(params: MarketplaceSearchParams) {
+  const rawPage = Array.isArray(params.page) ? params.page[0] : params.page;
+  const requestedPage = rawPage && /^[1-9]\d*$/.test(rawPage) ? Number(rawPage) : 1;
+  const page = Number.isSafeInteger(requestedPage) ? requestedPage : 1;
+  const category = Array.isArray(params.category) ? params.category[0] : params.category;
+
+  const [listings, sitemapSlugs, facets] = await Promise.all([
+    // The unfiltered public endpoint also includes legacy and reviewed data listings.
+    fetchPublicListings({ page, category, fulfillmentTypes: [] }).catch(() => null),
+    fetchPublicListingSitemapSlugs().catch(() => null),
+    fetchPublicMarketplaceFacets().catch(() => null),
+  ]);
+  if (!listings || !sitemapSlugs) return null;
+
+  const items = listings.items.flatMap((item) => {
+    if (!sitemapSlugs.has(item.slug)) return [];
+    const title = 'public_fields' in item && record(item.public_fields) ? item.public_fields.title : item.title;
+    return typeof title === 'string' && title.trim() ? [{ slug: item.slug, title }] : [];
+  });
+  return { items, categories: getMarketplaceCategories(facets?.categories), pagination: listings.pagination, category };
+}
+
+export default function AllListingsIndex({ data }: { data: Awaited<ReturnType<typeof loadAllListingsIndex>> }) {
+  if (!data) return null;
+  const { items, categories, pagination, category } = data;
+
+  return (
+    <section aria-labelledby="all-listings" className="mx-auto max-w-7xl space-y-3 px-4 py-6 text-sm text-slate-600 sm:px-6 lg:px-8">
+      <h2 id="all-listings" className="font-semibold text-slate-900">All listings</h2>
+      <ul aria-label="Browse by category" className="flex flex-wrap gap-x-4 gap-y-1">
+        {category && <li><a href={browseHref(1)} className="underline">All categories</a></li>}
+        {categories.map(({ name, value }) => (
+          <li key={value}><a href={browseHref(1, value)} className="underline">{name}</a></li>
+        ))}
+      </ul>
+      {items.length > 0 && <ul className="list-inside list-disc sm:columns-2 lg:columns-3">
+        {items.map(({ slug, title }) => (
+          <li key={slug} className="break-inside-avoid py-0.5">
+            <a href={`/listings/${encodeURIComponent(slug)}`} className="underline">{title}</a>
+          </li>
+        ))}
+      </ul>}
+      {(pagination.has_prev || pagination.has_next) && (
+        <nav aria-label="All listings pagination" className="flex gap-4">
+          {pagination.has_prev && <a rel="prev" href={browseHref(pagination.page - 1, category)} className="underline">Previous page</a>}
+          {pagination.has_next && <a rel="next" href={browseHref(pagination.page + 1, category)} className="underline">Next page</a>}
+        </nav>
+      )}
+    </section>
+  );
+}
