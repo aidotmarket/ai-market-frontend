@@ -62,11 +62,46 @@ describe('AI crawler middleware', () => {
     expect(waitUntil).not.toHaveBeenCalled();
   });
 
-  it('keeps a direct listing link with the same query parameter on the listing read path', async () => {
-    const response = await middleware(request('/listings/some-slug?type=models', 'Chrome'), event);
+  it.each(['.md', '.MD', '%2Emd'])('redirects a listing Markdown URL with suffix %s to the public API', async (suffix) => {
+    const path = `/listings/some%2Bslug${suffix}`;
+    expect(unstable_doesMiddlewareMatch({ config, nextConfig: {}, url: path })).toBe(true);
+
+    const response = await middleware(request(`${path}${versionQuery}&source=bot`), event);
+
+    expect(response.status).toBe(308);
+    expect(response.headers.get('location')).toBe('https://public-backend.example/api/v1/public/listings/some%2Bslug.md');
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(waitUntil).not.toHaveBeenCalled();
+  });
+
+  it('falls back to the server API URL and strips its trailing slash for listing Markdown', async () => {
+    vi.stubEnv('NEXT_PUBLIC_API_URL', undefined);
+    vi.stubEnv('API_URL', 'http://backend.example/prefix/');
+
+    const response = await middleware(request('/listings/some-slug.md'), event);
+
+    expect(response.status).toBe(308);
+    expect(response.headers.get('location')).toBe('http://backend.example/prefix/api/v1/public/listings/some-slug.md');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it.each(['backend.example', '/relative', 'ftp://backend.example', 'https://'])('returns fixed 503 for invalid Markdown API base %s', async (base) => {
+    vi.stubEnv('NEXT_PUBLIC_API_URL', base);
+
+    const response = await middleware(request('/listings/some-slug.md'), event);
+
+    expect(response.status).toBe(503);
+    expect(response.headers.get('location')).toBeNull();
+    expect(await response.text()).toContain('This listing is temporarily unavailable.');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it.each(['some-slug', 'some.md-slug'])('keeps a direct link to %s on the listing read path', async (slug) => {
+    const response = await middleware(request(`/listings/${slug}?type=models`, 'Chrome'), event);
+    expect(response.status).toBe(200);
     expect(response.headers.get('location')).toBeNull();
     expect(response.headers.get('x-middleware-next')).toBe('1');
-    expect(fetchMock).toHaveBeenCalledExactlyOnceWith(fullReadUrl, expect.any(Object));
+    expect(fetchMock).toHaveBeenCalledExactlyOnceWith(`https://backend.example/api/v1/public/listings/${slug}`, expect.any(Object));
   });
 
   it('permanently redirects a direct UUID listing request and preserves its version', async () => {
@@ -463,10 +498,10 @@ describe('AI crawler middleware', () => {
       : [hiddenUrl]);
   });
 
-  it('returns fixed 503 when no API base is configured', async () => {
+  it.each(['some-slug', 'some-slug.md'])('returns fixed 503 for %s when no API base is configured', async (slug) => {
     vi.stubEnv('API_URL', undefined);
     vi.stubEnv('NEXT_PUBLIC_API_URL', undefined);
-    const response = await middleware(request('/listings/some-slug'), event);
+    const response = await middleware(request(`/listings/${slug}`), event);
     expect(response.status).toBe(503);
     expect(await response.text()).toContain('This listing is temporarily unavailable.');
     expect(fetchMock).not.toHaveBeenCalled();
