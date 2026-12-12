@@ -16,7 +16,7 @@ export default async function BrowseListingsPage({ searchParams }: { searchParam
 
   return <>
     <MarketplaceSearchExperience mode="browse" />
-    <Suspense key={JSON.stringify([params.page, params.category])} fallback={null}>
+    <Suspense key={JSON.stringify(params)} fallback={null}>
       <AllListingsIndex params={params} />
     </Suspense>
   </>;

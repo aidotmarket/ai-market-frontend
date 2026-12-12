@@ -113,7 +113,7 @@ export async function fetchPublicListings(params?: {
 
 export async function fetchPublicListingSitemapSlugs(signal: AbortSignal): Promise<Set<string> | null> {
   const res = await fetch(`${API_URL || 'http://localhost:8000'}/api/v1/public/sitemap-entries`, {
-    next: { revalidate: 10 },
+    cache: 'no-store',
     signal,
   });
   if (!res.ok) return null;

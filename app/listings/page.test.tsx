@@ -1,4 +1,5 @@
 import { PassThrough } from 'node:stream';
+import { Children, isValidElement, Suspense } from 'react';
 import { renderToPipeableStream } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import BrowseListingsPage, { metadata } from './page';
@@ -74,7 +75,7 @@ describe('/listings server HTML', () => {
     expect(html).not.toContain('rel="prev"');
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(fetchMock).toHaveBeenCalledWith(expect.stringMatching(/\/api\/v1\/public\/listings\?page=1$/), { cache: 'no-store', signal: expect.any(AbortSignal) });
-    expect(fetchMock).toHaveBeenCalledWith(expect.stringMatching(/\/api\/v1\/public\/sitemap-entries$/), { next: { revalidate: 10 }, signal: expect.any(AbortSignal) });
+    expect(fetchMock).toHaveBeenCalledWith(expect.stringMatching(/\/api\/v1\/public\/sitemap-entries$/), { cache: 'no-store', signal: expect.any(AbortSignal) });
     expect(metadata.alternates?.canonical).toBe('/listings');
   });
 
@@ -96,6 +97,23 @@ describe('/listings server HTML', () => {
     const html = await serverHtml();
     expect(html).toContain('data-experience="browse"');
     expect(html).not.toContain('/listings/public-dataset');
+  });
+
+  it('resets the index boundary when a filter changes on the same page and category', async () => {
+    const boundaryKey = async (dataType: string) => {
+      const page = await BrowseListingsPage({
+        searchParams: Promise.resolve({ page: '2', category: 'technology-web', data_type: dataType }),
+      });
+      return Children.toArray(page.props.children)
+        .filter(isValidElement)
+        .find(child => child.type === Suspense)?.key;
+    };
+
+    const originalKey = await boundaryKey('csv');
+    const nextKey = await boundaryKey('json');
+    expect(originalKey).toBeDefined();
+    expect(nextKey).toBeDefined();
+    expect(nextKey).not.toBe(originalKey);
   });
 
   it.each(['/api/v1/public/listings', '/api/v1/public/sitemap-entries'])('streams browse immediately and omits the index when %s hangs', async (hangingFeed) => {
