@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { useAuthStore } from '@/store/auth';
@@ -8,37 +8,56 @@ import { useToast } from '@/components/Toast';
 import { createDataRequest } from '@/api/data-requests';
 import { buyerRequestAnonymizationEnabled, ownerRequestHref } from '@/lib/buyer-request-publication';
 import { parseRequestCategories, REQUEST_CATEGORY_HINT } from '@/lib/marketplaceCategories';
+import { REQUEST_FORM_PATH, readRequestPrefill } from '@/lib/request-prefill';
 import { AxiosError } from 'axios';
 import type { DataRequestUrgency } from '@/types';
 
 const SIGN_IN_HREF = '/login?redirect=%2Frequests%2Fnew';
 
-function SignInInvitation() {
+function SignInInvitation({ query }: { query?: string }) {
   return (
     <div className="mx-auto max-w-2xl px-4 py-12 sm:px-6 lg:px-8">
       <h1 className="text-2xl font-bold text-gray-900">Post a data request</h1>
       <p className="mt-3 text-gray-600">Tell sellers what data you need. It's free, and sellers who have it come to you.</p>
+      {query && (
+        <>
+          <p className="mt-3 text-gray-600">After signing in, you can paste or retype what you were looking for.</p>
+          <p className="mt-2 break-words text-gray-900">{query}</p>
+        </>
+      )}
       <div className="mt-6 flex flex-col items-start gap-4">
         <Link href={SIGN_IN_HREF} className="rounded-lg bg-[#3F51B5] px-4 py-2.5 text-sm font-medium text-white hover:bg-[#3545a0]">Sign in to post your request</Link>
-        <Link href="/register" className="text-sm font-medium text-[#3F51B5] underline">Create a free account</Link>
+        <Link href="/register?redirect=%2Frequests%2Fnew" className="text-sm font-medium text-[#3F51B5] underline">Create a free account</Link>
       </div>
     </div>
   );
 }
+
+function takeRequestFragment(): string | undefined {
+  const { pathname, search, hash } = window.location;
+  if (pathname !== REQUEST_FORM_PATH || !hash.startsWith('#q=')) return;
+  window.history.replaceState(window.history.state, '', pathname + search);
+  return readRequestPrefill(pathname, hash);
+}
+
+type PendingFragment = { text: string; accountId: string | null };
 
 export default function NewDataRequestPage() {
   const { user, isAuthenticated } = useAuthStore();
   const [visit, setVisit] = useState(0);
   const retireVisit = useCallback(() => setVisit((value) => value + 1), []);
   const accountId = isAuthenticated ? user?.id ?? null : null;
+  // Keep the fragment in memory while auth hydrates and the keyed form remounts.
+  const pendingFragment = useRef<PendingFragment | null>(null);
 
   return <RequestForm key={JSON.stringify([accountId, visit])} accountId={accountId}
-    retireVisit={retireVisit} />;
+    retireVisit={retireVisit} pendingFragment={pendingFragment} />;
 }
 
-function RequestForm({ accountId, retireVisit }: {
+function RequestForm({ accountId, retireVisit, pendingFragment }: {
   accountId: string | null;
   retireVisit: () => void;
+  pendingFragment: RefObject<PendingFragment | null>;
 }) {
   const { isAuthenticated, isLoading, hydrated } = useAuthStore();
   const router = useRouter();
@@ -46,6 +65,10 @@ function RequestForm({ accountId, retireVisit }: {
   const [mounted, setMounted] = useState(false);
 
   const [description, setDescription] = useState('');
+  const [guestQuery, setGuestQuery] = useState<string>();
+  const editedDescription = useRef(false);
+  const authReady = hydrated && !isLoading && (!isAuthenticated || Boolean(accountId));
+  const canSave = Array.from(description.trim()).length >= 20;
   const [categories, setCategories] = useState('');
   const [formatPreferences, setFormatPreferences] = useState('');
   const [priceMin, setPriceMin] = useState('');
@@ -77,13 +100,35 @@ function RequestForm({ accountId, retireVisit }: {
     setMounted(true);
   }, []);
 
+  useLayoutEffect(() => {
+    const readFragment = () => {
+      const text = takeRequestFragment();
+      if (text !== undefined) pendingFragment.current = { text, accountId };
+      if (!authReady) return;
+
+      const pending = pendingFragment.current;
+      pendingFragment.current = null;
+      const query = pending && (pending.accountId === null || pending.accountId === accountId)
+        ? pending.text
+        : undefined;
+      if (!accountId) {
+        setGuestQuery((current) => query ?? current ?? '');
+      } else if (query && !editedDescription.current) {
+        setDescription(query);
+      }
+    };
+    readFragment();
+    window.addEventListener('hashchange', readFragment);
+    return () => window.removeEventListener('hashchange', readFragment);
+  }, [accountId, authReady, pendingFragment]);
+
   useEffect(() => {
-    if (hydrated && !isLoading && !isAuthenticated) {
+    if (authReady && !isAuthenticated && guestQuery === '') {
       router.replace(SIGN_IN_HREF);
     }
-  }, [hydrated, isLoading, isAuthenticated, router]);
+  }, [authReady, isAuthenticated, guestQuery, router]);
 
-  if (isLoading || !hydrated || (isAuthenticated && !accountId)) {
+  if (!authReady) {
     return (
       <>
         <noscript><SignInInvitation /></noscript>
@@ -97,7 +142,7 @@ function RequestForm({ accountId, retireVisit }: {
   }
 
   if (!isAuthenticated) {
-    return <SignInInvitation />;
+    return <SignInInvitation query={guestQuery} />;
   }
 
   async function handleSubmit(e: React.FormEvent) {
@@ -108,7 +153,7 @@ function RequestForm({ accountId, retireVisit }: {
       return owner?.active && lifetime.current === owner && state.isAuthenticated
         && state.user?.id === accountId;
     };
-    if (!description.trim() || submitting || !isCurrent()) return;
+    if (!canSave || submitting || !isCurrent()) return;
 
     setSubmitting(true);
     try {
@@ -174,13 +219,20 @@ function RequestForm({ accountId, retireVisit }: {
           </label>
           <textarea
             id="description"
+            aria-describedby="description-hint"
             required
             rows={5}
             value={description}
-            onChange={(e) => setDescription(e.target.value)}
+            onChange={(e) => {
+              editedDescription.current = true;
+              setDescription(e.target.value);
+            }}
             placeholder="Describe the data you need, how you will use it, and any requirements."
             className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#3F51B5]"
           />
+          <p id="description-hint" className="mt-1 text-xs text-gray-600">
+            Add a short sentence describing what you need. Use at least 20 characters.
+          </p>
         </div>
 
         {/* Categories */}
@@ -285,8 +337,8 @@ function RequestForm({ accountId, retireVisit }: {
 
         <button
           type="submit"
-          disabled={submitting || !description.trim()}
-          className="w-full rounded-lg bg-[#3F51B5] px-4 py-2.5 text-sm font-medium text-white hover:bg-[#3545a0] disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+          disabled={submitting || !canSave}
+          className="w-full rounded-lg bg-[#3F51B5] px-4 py-2.5 text-sm font-medium text-white transition-colors enabled:hover:bg-[#3545a0] disabled:cursor-not-allowed disabled:bg-gray-300 disabled:text-gray-700"
         >
           {submitting ? 'Saving draft' : 'Save draft'}
         </button>

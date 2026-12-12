@@ -1,5 +1,6 @@
 'use client';
 
+import Link from 'next/link';
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { useAuthStore } from '@/store/auth';
 import { authSessionOwner, isAuthSessionOwner, subscribeAuthSessionOwner } from '@/lib/auth-session-owner';
@@ -27,14 +28,14 @@ class LocalAdmissionRefused extends Error {}
 type Attempt = { command: RequestMessageCommand; digest?: string; state: RequestCommandResult['state'] | 'local_not_sent'; busy: boolean; flight?: symbol };
 type SelectionSettled = (responseId: string, heading: HTMLHeadingElement | null) => void;
 
-export default function RequestConversation({ requestId, requestStatus, quoteRevision = 0, navigationRevision = 0, onSelectionSettled }: { requestId: string; requestStatus: string; quoteRevision?: number; navigationRevision?: number; onSelectionSettled?: SelectionSettled }) {
+export default function RequestConversation({ requestId, requestStatus, buyerReplyCount, quoteRevision = 0, navigationRevision = 0, onSelectionSettled }: { requestId: string; requestStatus: string; buyerReplyCount?: number; quoteRevision?: number; navigationRevision?: number; onSelectionSettled?: SelectionSettled }) {
   const { user, token, isAuthenticated } = useAuthStore();
   const owner = useSyncExternalStore(subscribeAuthSessionOwner, authSessionOwner, authSessionOwner);
   if (!user || !token || !isAuthenticated) return null;
-  return <OwnedConversation key={`${requestId}:${user.id}:${owner}`} requestId={requestId} requestStatus={requestStatus} quoteRevision={quoteRevision} navigationRevision={navigationRevision} principal={user.id} owner={owner} onSelectionSettled={onSelectionSettled} />;
+  return <OwnedConversation key={`${requestId}:${user.id}:${owner}`} requestId={requestId} requestStatus={requestStatus} buyerReplyCount={buyerReplyCount} quoteRevision={quoteRevision} navigationRevision={navigationRevision} principal={user.id} owner={owner} onSelectionSettled={onSelectionSettled} />;
 }
 
-function OwnedConversation({ requestId, requestStatus, quoteRevision, navigationRevision, principal, owner, onSelectionSettled }: { requestId: string; requestStatus: string; quoteRevision: number; navigationRevision: number; principal: string; owner: number; onSelectionSettled?: SelectionSettled }) {
+function OwnedConversation({ requestId, requestStatus, buyerReplyCount, quoteRevision, navigationRevision, principal, owner, onSelectionSettled }: { requestId: string; requestStatus: string; buyerReplyCount?: number; quoteRevision: number; navigationRevision: number; principal: string; owner: number; onSelectionSettled?: SelectionSettled }) {
   const [selector, setSelector] = useState<RequestThreadSelector | null>(null);
   const [selection, setSelection] = useState('');
   const [selectorError, setSelectorError] = useState(false);
@@ -224,7 +225,18 @@ function OwnedConversation({ requestId, requestStatus, quoteRevision, navigation
     {recovery.reportControl}
     {!closedWithoutBuyerThreads && <p className="text-sm text-gray-600">Messages are checked before sending. You can read approved messages here.</p>}
     {selectorError ? <><p role="alert">Private conversations are currently unavailable.</p><button className={button} onClick={refresh}>Reload conversations</button></> : !selector ? <p role="status">Loading conversations…</p> : closedWithoutBuyerThreads ? (
-      <p role="status">This request is {requestStatus}. New private messages cannot be sent. No private conversation history is available to you.</p>
+      requestStatus === 'closed' ? (
+        <p role="status">
+          {buyerReplyCount === 0 ? <>
+            <span>No suppliers replied.</span>{' '}
+            This request is closed, so no new replies can arrive. To ask again,{' '}
+            <Link href="/requests/new" className="text-[#3F51B5] underline">post a new data request</Link>.
+          </> : <>
+            {buyerReplyCount !== undefined && 'Read supplier replies in the response list below. '}
+            No private messages are available here.
+          </>}
+        </p>
+      ) : <p role="status">This request is {requestStatus}. New private messages cannot be sent. No private conversation history is available to you.</p>
     ) : <>
       {selector.side === 'buyer' && selector.threads.length > 0 && <p className="text-sm text-gray-600">Choose a response to read its private conversation history.</p>}
       {selector.side === 'buyer' ? <label className="block text-sm font-medium">Response for private conversation<select aria-label="Response for private conversation" className="block w-full rounded-lg border border-gray-300 p-2 mt-1" value={selection} onChange={e => changeThread(e.target.value)}><option value="">Choose a response</option>{selector.threads.map((t, i) => <option key={t.response_id} value={t.response_id}>Response {i + 1} · {t.response_id}</option>)}</select></label> : <p className="text-sm">Your response conversation</p>}

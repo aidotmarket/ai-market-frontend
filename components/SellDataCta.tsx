@@ -3,6 +3,12 @@
 import { useId } from 'react';
 import Link from 'next/link';
 import { useAuthStore } from '@/store/auth';
+import {
+  SellerMarketingCta,
+  sellerPrimaryClassName as greenPrimaryClassName,
+  sellerSecondaryClassName as greenSecondaryClassName,
+  sellerSignUpHref,
+} from '@/components/SellerMarketingCta';
 
 type SellDataCtaProps = {
   variant: 'hero' | 'inline' | 'final' | 'cloud' | 'self-hosted' | 'homepage';
@@ -13,10 +19,6 @@ type SellDataCtaProps = {
   };
 };
 
-const greenPrimaryClassName =
-  'inline-flex items-center justify-center rounded-lg bg-[#0F6E56] px-5 py-3 text-sm font-semibold text-white transition-colors hover:bg-[#0c5a47] focus:outline-none focus:ring-2 focus:ring-[#0F6E56] focus:ring-offset-2';
-const greenSecondaryClassName =
-  'inline-flex items-center justify-center rounded-lg border border-[#0F6E56] px-5 py-3 text-sm font-semibold text-[#0F6E56] transition-colors hover:bg-[#E1F5EE] focus:outline-none focus:ring-2 focus:ring-[#0F6E56] focus:ring-offset-2';
 const inlineLinkClassName =
   'inline-flex items-center justify-center rounded-lg border border-[#3F51B5] px-5 py-3 text-sm font-semibold text-[#3F51B5] transition-colors hover:bg-[#E8EAF6] focus:outline-none focus:ring-2 focus:ring-[#3F51B5] focus:ring-offset-2';
 const signedOutInlineClassName = `mt-6 ${inlineLinkClassName}`;
@@ -96,7 +98,7 @@ export default function SellDataCta({ variant, className, finalCopy }: SellDataC
         {isAuthenticated ? (
           <AuthenticatedCtas primaryClassName={greenPrimaryClassName} />
         ) : (
-          <Link href="/register" className={greenPrimaryClassName}>
+          <Link href={sellerSignUpHref} className={greenPrimaryClassName}>
             Create Your Account
           </Link>
         )}
@@ -109,25 +111,23 @@ export default function SellDataCta({ variant, className, finalCopy }: SellDataC
 
   if (variant === 'final') {
     return (
-      <div className={withClassName('rounded-2xl border border-[#D8EEE6] bg-white p-6 shadow-sm sm:p-8', className)}>
-        <h2 id="final-cta-heading" className="text-2xl font-bold tracking-tight text-gray-900">
-          {finalCopy?.heading ?? (isAuthenticated ? 'List your data' : 'Create Your Account')}
-        </h2>
-        <p className="mt-4 max-w-3xl text-base leading-7 text-gray-600">
-          {finalCopy?.description ?? (isAuthenticated
-            ? 'Connect your cloud bucket or set up an AIM Data gateway. Manage your listing, prices, licences, and payouts here.'
-            : 'Start as a seller. List free and pay nothing until a sale clears.')}
-        </p>
+      <SellerMarketingCta
+        className={className}
+        heading={finalCopy?.heading ?? (isAuthenticated ? 'List your data' : 'Create Your Account')}
+        description={finalCopy?.description ?? (isAuthenticated
+          ? 'Connect your cloud bucket or set up an AIM Data gateway. Manage your listing, prices, licences, and payouts here.'
+          : 'Start as a seller. List free and pay nothing until a sale clears.')}
+      >
         {isAuthenticated ? (
           <div className="mt-6 flex flex-wrap gap-3">
             <AuthenticatedCtas primaryClassName={greenPrimaryClassName} />
           </div>
         ) : (
-          <Link href="/register" className={`mt-6 ${greenPrimaryClassName}`}>
+          <Link href={sellerSignUpHref} className={`mt-6 ${greenPrimaryClassName}`}>
             Create Your Account
           </Link>
         )}
-      </div>
+      </SellerMarketingCta>
     );
   }
 

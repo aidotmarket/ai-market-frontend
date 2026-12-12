@@ -10,7 +10,7 @@ import NativeSellerAuth from '@/components/NativeSellerAuth';
 import WorkspaceBatchSigning from './WorkspaceBatchSigning';
 import CovenantConfirmationStatus from './CovenantConfirmationStatus';
 
-export default function SellerPreparation({approval,active,onChange,onLoaded,published=false,publicationBlocked=false}:{approval:ApprovalReceipt;active:boolean;published?:boolean;publicationBlocked?:boolean;onChange:(value:PreparedListing|null)=>void;onLoaded:(ready:boolean)=>void}) {
+export default function SellerPreparation({approval,active,onChange,onLoaded,published=false,publicationBlocked=false,allowPreparation=true}:{approval:ApprovalReceipt;active:boolean;published?:boolean;publicationBlocked?:boolean;allowPreparation?:boolean;onChange:(value:PreparedListing|null)=>void;onLoaded:(ready:boolean)=>void}) {
   const sessionIdentity=useAuthStore(authSessionIdentity);
   const [value,setValue]=useState<PreparedListing|null>(null);
   const [loaded,setLoaded]=useState(false);
@@ -35,7 +35,7 @@ export default function SellerPreparation({approval,active,onChange,onLoaded,pub
     return()=>{controller.abort();action.current?.abort();action.current=null;setBusy(false);};
   },[approval,active,retry,sessionIdentity]);
   async function prepare() {
-    if(!active||!loaded||value||published||publicationBlocked||unavailable||action.current)return;
+    if(!allowPreparation||!active||!loaded||value||published||publicationBlocked||unavailable||action.current)return;
     // Publication must wait until this create has a confirmed outcome or B2 recovers it.
     const controller=new AbortController();action.current=controller;setBusy(true);setError(null);loadedChanged.current(false);
     try {
@@ -51,12 +51,13 @@ export default function SellerPreparation({approval,active,onChange,onLoaded,pub
     } finally {if(action.current===controller){action.current=null;setBusy(false);}}
   }
   const authError=nativeAuthError(error);
-  if(unavailable)return null;
+  if(unavailable)return allowPreparation ? null :
+    <button type="button" disabled={!active} onClick={()=>setRetry(n=>n+1)}>Refresh preparation status</button>;
   return <section aria-label="Listing preparation" className="space-y-4">
     {approval.license_selection&&isSignableLicenseSelection(approval.license_selection)&&<CovenantConfirmationStatus confirmedAt={approval.covenant_confirmed_at}/>}
-    <p role="status">{published?preparationStatus.published:value?preparationStatus[value.status]:loaded?'Ready to prepare your listing for publishing':'Checking listing status…'}</p>
+    <p role="status">{published?preparationStatus.published:value?preparationStatus[value.status]:loaded?(allowPreparation?'Ready to prepare your listing for publishing':'No signed licence preparation was found for this approval.'):'Checking listing status…'}</p>
     {!published&&justSigned&&<p role="status">Licence signed. Your listing is not published yet. Select Publish this listing when you’re ready.</p>}
-    {!published&&loaded&&!value&&<button disabled={!active||busy||publicationBlocked} onClick={()=>void prepare()}>{busy?'Preparing…':'Prepare for publishing'}</button>}
+    {!published&&allowPreparation&&loaded&&!value&&<button disabled={!active||busy||publicationBlocked} onClick={()=>void prepare()}>{busy?'Preparing…':'Prepare for publishing'}</button>}
     {!!error&&!authError&&<p role="alert">{preparationError(error)}</p>}
     {!!authError&&<NativeSellerAuth error={authError} />}
     {!busy&&<button disabled={!active} onClick={()=>setRetry(n=>n+1)}>Refresh preparation status</button>}

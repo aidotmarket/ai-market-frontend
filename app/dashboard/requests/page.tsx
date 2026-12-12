@@ -1,14 +1,14 @@
 'use client';
 
 import { customerLoadError } from '@/lib/customerMessages';
-import { useEffect, useState } from 'react';
+import { useEffect, useState, useSyncExternalStore } from 'react';
 import Link from 'next/link';
 import { useAuthStore } from '@/store/auth';
 import { getMyDataRequestsPage, type MyDataRequestsPage as RequestsPage } from '@/api/data-requests';
 import { formatDate } from '@/lib/format';
 import { ownerRequestHref } from '@/lib/buyer-request-publication';
+import { authSessionOwner, subscribeAuthSessionOwner } from '@/lib/auth-session-owner';
 import { requestUrgencyLabel } from '@/lib/request-urgency';
-import { AxiosError } from 'axios';
 import type { DataRequestStatus, DataRequestUrgency } from '@/types';
 
 const STATUS_BADGE: Record<DataRequestStatus, { css: string; label: string }> = {
@@ -39,12 +39,13 @@ function statusBadge(status: DataRequestStatus) {
 
 export default function MyDataRequestsPage() {
   const { isAuthenticated, user } = useAuthStore();
+  const owner = useSyncExternalStore(subscribeAuthSessionOwner, authSessionOwner, authSessionOwner);
   // Remount the controller on identity changes, clearing records and returning to page 1.
   if (!isAuthenticated || !user?.id) return null;
-  return <OwnedRequests key={user.id} />;
+  return <OwnedRequests key={JSON.stringify([user.id, owner])} accountId={user.id} />;
 }
 
-function OwnedRequests() {
+function OwnedRequests({ accountId }: { accountId: string }) {
   const [page, setPage] = useState(1);
   const [attempt, setAttempt] = useState(0);
   const [result, setResult] = useState<RequestsPage | null>(null);
@@ -53,11 +54,11 @@ function OwnedRequests() {
 
   useEffect(() => {
     let obsolete = false;
-    getMyDataRequestsPage(page)
+    getMyDataRequestsPage(page, accountId)
       .then((data) => {
         if (!obsolete) setResult(data);
       })
-      .catch((err) => {
+      .catch(() => {
         if (obsolete) return;
 
         setError(customerLoadError("data requests"));
@@ -66,7 +67,7 @@ function OwnedRequests() {
         if (!obsolete) setLoading(false);
       });
     return () => { obsolete = true; };
-  }, [page, attempt]);
+  }, [page, attempt, accountId]);
 
   function loadPage(nextPage: number) {
     if (loading) return;

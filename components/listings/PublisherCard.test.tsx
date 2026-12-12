@@ -13,11 +13,14 @@ const anonymous: MarketplacePublisher = {
 };
 const purchaseScope = /This count covers genuine completed paid purchases across this seller’s public listings/;
 const ratingScope = 'Only eligible buyer ratings from genuine completed paid purchases across this seller’s public listings count.';
+const stripeExplanation = 'Stripe connected means the seller has connected a Stripe payout account.';
 
 describe('publisher presentation', () => {
   it('shows truthful anonymous newcomer states without a zero-star score', () => {
     render(<PublisherCard publisher={anonymous} />);
     expect(screen.getByText('ai.market Seller')).toBeTruthy();
+    expect(screen.getByText("ai.market mediates sales and shows the seller's available verification signals here.")).toBeTruthy();
+    expect(screen.queryByRole('link')).toBeNull();
     expect(screen.getByText('No completed purchases yet')).toBeTruthy();
     expect(screen.getByText(purchaseScope)).toBeTruthy();
     expect(screen.getByText(ratingScope)).toBeTruthy();
@@ -31,8 +34,7 @@ describe('publisher presentation', () => {
     const badge = screen.getByText('Stripe connected');
     expect(container.querySelector('b')).toBeNull();
     expect(name.parentElement).not.toBe(badge.parentElement);
-    expect(badge.getAttribute('title')).toBe('Seller connected a Stripe payout account. This does not certify company affiliation or data quality.');
-    expect(badge.tabIndex).toBe(0);
+    expect(screen.getByText(stripeExplanation)).toBeTruthy();
     expect(screen.getByText('12 completed purchases')).toBeTruthy();
     expect(screen.getByText(purchaseScope)).toBeTruthy();
     expect(screen.getByText('4.7/5 from 9 ratings').getAttribute('aria-label')).toBe('Seller ratings');
@@ -40,6 +42,7 @@ describe('publisher presentation', () => {
   it.each([false, null, undefined])('suppresses a Stripe badge for %s evidence', (stripe_connected) => {
     render(<PublisherCard publisher={{ ...anonymous, display_name: 'Synthetic Co', stripe_connected }} />);
     expect(screen.queryByText('Stripe connected')).toBeNull();
+    expect(screen.queryByText(stripeExplanation)).toBeNull();
   });
   it('keeps factual evidence visible after name opt-out', () => {
     render(<PublisherCard publisher={{ ...anonymous, stripe_connected: true, completed_order_count: 2 }} />);
@@ -68,7 +71,7 @@ describe('publisher presentation', () => {
   it('shows only the source name even if a reference contains stray seller fields', () => {
     render(<PublisherCard publisher={{ ...anonymous, kind: 'reference', display_name: 'Synthetic public agency', stripe_connected: true } as PublisherPublicInfo} />);
     expect(screen.getByText('Synthetic public agency')).toBeTruthy();
-    expect(screen.queryByText(/Stripe|purchases|ratings|ai.market Seller|supplied by the seller/)).toBeNull();
+    expect(screen.queryByText(/Stripe|purchases|ratings|ai.market Seller|supplied by the seller|mediates sales/)).toBeNull();
   });
   it('omits generated sample publishers entirely', () => {
     expect(renderToStaticMarkup(<PublisherCard publisher={{ ...anonymous, kind: 'generated_sample' }} />)).toBe('');
@@ -106,11 +109,12 @@ describe('verified domain and rating presentation', () => {
     expect(domain.parentElement?.classList.contains('flex')).toBe(true);
     expect(domain.parentElement?.classList.contains('gap-2')).toBe(true);
     expect(Array.from(domain.parentElement!.children)).toEqual([stripe, domain]);
+    expect(screen.getByText(stripeExplanation)).toBeTruthy();
   });
-  it('preserves the Stripe-only chip markup', () => {
+  it('prints the payout-account caveat with the Stripe-only chip', () => {
     render(<PublisherCard publisher={{ ...anonymous, stripe_connected: true }} />);
-    expect(screen.getByText('Stripe connected').outerHTML).toBe(
-      '<span tabindex="0" title="Seller connected a Stripe payout account. This does not certify company affiliation or data quality." aria-label="Stripe connected. Seller connected a Stripe payout account. This does not certify company affiliation or data quality." class="inline-flex rounded-full bg-gray-100 px-2.5 py-1 text-xs font-medium text-gray-700">Stripe connected</span>');
+    expect(screen.getByText('Stripe connected')).toBeTruthy();
+    expect(screen.getByText(stripeExplanation)).toBeTruthy();
     expect(screen.queryByText(VERIFIED_DOMAIN_CHIP)).toBeNull();
   });
   it.each([

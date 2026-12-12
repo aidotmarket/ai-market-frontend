@@ -34,11 +34,29 @@ describe('MarketplaceListingCard', () => {
     expect(linkClasses).not.toContain('hover:-translate-y-0.5');
   });
 
+  it('shows views without treating seller-wide counts as listing activity', async () => {
+    const listing: ListingListItem = await Response.json({
+      ...browseItem, view_count: 7,
+      publisher: { kind: 'marketplace', completed_order_count: 0, seller_rating_count: 0 },
+    }).json();
+    const html = renderToStaticMarkup(<MarketplaceListingCard listing={listing} />);
+    expect(html).toContain('7 views');
+    expect(html).not.toContain('Listing ratings and sales counts aren&#x27;t shown here.');
+    expect(html).not.toContain('No ratings or sales yet');
+  });
+
   describe.each([
     { endpoint: 'public browse', item: browseItem },
     { endpoint: 'public browse with extra Markdown', item: { ...browseItem, description: markdownDescription } },
     { endpoint: 'web search', item: searchItem },
   ])('$endpoint', ({ item }) => {
+    it('shows the purchase state in place of a price when checkout is unavailable', async () => {
+      const listing = await Response.json({ ...item, price: 0, purchasable: false }).json();
+      const html = renderToStaticMarkup(<MarketplaceListingCard listing={listing} />);
+      expect(html).toContain('Unavailable for purchase');
+      expect(html).not.toContain('$0.00');
+    });
+
     it.each(listingSummaryCases())('renders the expected excerpt for $state', async ({ summary }) => {
       const listing: ListingListItem | SearchResultItem = await Response.json({ ...item, summary }).json();
       const html = renderToStaticMarkup(<MarketplaceListingCard listing={listing} />);
@@ -110,7 +128,7 @@ describe('public sample browse and search cards', () => {
     const held = {...sampleCard}; delete (held as Partial<typeof held>).generated_sample;
     expect(renderToStaticMarkup(<MarketplaceListingCard listing={held} />)).toContain('Unavailable —');
     for (const [price, formatted] of [[0, '$0.00'], [12, '$12.00'], [5000, '$5,000.00']] as const) {
-      const ordinary = {...held, price, purchase_hold_reason: null, short_description: 'Ordinary retained description', category: 'Business'};
+      const ordinary = {...held, price, purchasable: true, purchase_hold_reason: null, short_description: 'Ordinary retained description', category: 'Business'};
       const html = renderToStaticMarkup(<MarketplaceListingCard listing={ordinary} />);
       expect(html).toContain('Ordinary retained description');
       expect(html).toContain(formatted);

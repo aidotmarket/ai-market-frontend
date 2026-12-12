@@ -1,7 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import fixture from '@/tests/fixtures/buyer-request-anonymization-chunk1.json';
 import type { DataRequestUrgency } from '@/types';
-import { confirmDataRequestPublication, createDataRequest, getDataRequestResponses, getMyDataRequests, getMyDataRequestsPage, submitDataRequestResponse } from './data-requests';
+import { confirmDataRequestPublication, createDataRequest, getDataRequestResponses, getMyDataRequests, getMyDataRequestsPage, renewDataRequest, submitDataRequestResponse } from './data-requests';
+import { privateReadOptions } from './privateReads';
 
 const mocks = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn(), put: vi.fn() }));
 vi.mock('./client', () => ({ api: mocks }));
@@ -27,6 +28,13 @@ describe('supplier quote API', () => {
 
 describe('owned request API contracts', () => {
   beforeEach(() => vi.clearAllMocks());
+
+  it('posts to the renewal endpoint and returns the restored request', async () => {
+    const restored = { id: 'request-1', status: 'responses_received' };
+    mocks.post.mockResolvedValueOnce({ data: restored });
+    expect(await renewDataRequest('request-1')).toEqual(restored);
+    expect(mocks.post).toHaveBeenCalledExactlyOnceWith('/data-requests/request-1/renew');
+  });
 
   it('creates the shared private draft with no serving slug', async () => {
     const draft = { id: '00000000-0000-4000-8000-000000000001', ...fixture.draft };
@@ -63,6 +71,7 @@ describe('owned request API contracts', () => {
     mocks.get.mockResolvedValueOnce({ data });
     expect(await getMyDataRequestsPage(3)).toEqual(data);
     expect(mocks.get).toHaveBeenCalledExactlyOnceWith('/data-requests', {
+      ...privateReadOptions,
       params: { mine: true, page: 3, per_page: 20 },
     });
     expect(mocks.post).not.toHaveBeenCalled();

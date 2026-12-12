@@ -6,6 +6,9 @@ import { AxiosError } from 'axios';
 import { StrictMode } from 'react';
 import axios from 'axios';
 import DashboardOverview from './page';
+import { api, refreshAccessToken } from '@/api/client';
+import type { getSellerPayouts } from '@/api/seller';
+import { installAuthSessionOwnerSignals } from '@/lib/auth-session-owner';
 import { useAuthStore } from '@/store/auth';
 import type { User } from '@/types';
 
@@ -17,6 +20,9 @@ const connectApi = vi.hoisted(() => ({
 }));
 
 const authApi = vi.hoisted(() => ({
+  logout: vi.fn(),
+  login: vi.fn(),
+  getMe: vi.fn(),
   setup2FA: vi.fn(),
   verifyReauthMagicLink: vi.fn(),
   verify2FASetup: vi.fn(),
@@ -24,6 +30,9 @@ const authApi = vi.hoisted(() => ({
 
 const sellerApi = vi.hoisted(() => ({
   getSellerStats: vi.fn(),
+  getSellerPayouts: vi.fn(async (): Promise<Pick<Awaited<ReturnType<typeof getSellerPayouts>>, 'data'>> => ({
+    data: { seller_payout_method: 'connect', request_enabled: false, requests: [] },
+  })),
 }));
 
 const listingsApi = vi.hoisted(() => ({
@@ -41,7 +50,7 @@ const capabilitiesApi = vi.hoisted(() => ({
 
 vi.mock('@/api/connect', () => connectApi);
 vi.mock('@/api/auth', async (importOriginal) => ({ ...await importOriginal<typeof import('@/api/auth')>(), ...authApi }));
-vi.mock('@/api/seller', () => sellerApi);
+vi.mock('@/api/seller', async (importOriginal) => ({ ...await importOriginal<typeof import('@/api/seller')>(), ...sellerApi }));
 vi.mock('@/api/listings', () => listingsApi);
 vi.mock('@/api/orders', () => ordersApi);
 vi.mock('@/api/capabilities', () => capabilitiesApi);
@@ -175,6 +184,337 @@ describe('DashboardOverview seller setup 2FA state', () => {
     expect(sellerApi.getSellerStats).not.toHaveBeenCalled();
     expect(listingsApi.getMyListings).not.toHaveBeenCalled();
     expect(ordersApi.getMyOrders).toHaveBeenCalledOnce();
+  });
+
+  const outsideStripe = 'Outside Stripe-supported countries?';
+  const publishCopy = 'You can publish now from your own cloud storage and set up payouts later. Published listings appear in search and can receive buyer inquiries. Checkout opens once payouts are set up.';
+  const internationalCopy = "International payout is for sellers Stripe can't pay. It is paid in USDC on Solana, with a 30-day hold.";
+  const requestButton = 'Request international payout';
+
+  it.each([
+    { missing_steps: ['totp_enabled', 'stripe_payouts_live'] },
+    { missing_steps: [] },
+  ])(
+    'hides the publish section when the missing steps are $missing_steps',
+    async ({ missing_steps }) => {
+      capabilitiesApi.getCapabilities.mockResolvedValue({
+        seller: { effective_status: 'provisioning', missing_steps },
+      });
+
+      render(<DashboardOverview />);
+      await screen.findByRole('heading', { name: 'Welcome back, Seller' });
+
+      expect(screen.queryByRole('region', { name: outsideStripe })).toBeNull();
+      expect(sellerApi.getSellerPayouts).not.toHaveBeenCalled();
+    },
+  );
+
+  it('keeps the approved publish copy and cloud storage link and retries a failed payout read', async () => {
+    capabilitiesApi.getCapabilities.mockResolvedValue({
+      seller: { effective_status: 'provisioning', missing_steps: ['stripe_payouts_live'] },
+    });
+    sellerApi.getSellerPayouts
+      .mockRejectedValueOnce(new Error('Payout lookup failed'))
+      .mockResolvedValueOnce({ data: { seller_payout_method: 'connect', request_enabled: true, requests: [] } });
+
+    render(<DashboardOverview />);
+    const section = within(await screen.findByRole('region', { name: outsideStripe }));
+
+    expect(section.getByText(publishCopy, { exact: true })).toBeTruthy();
+    expect(section.getByRole('link', { name: 'Connect cloud storage' }).getAttribute('href')).toBe('/dashboard/seller-workspace');
+    expect(section.queryByRole('link', { name: 'Use your own server (gateway)' })).toBeNull();
+    expect(section.getAllByRole('link').map(link => link.getAttribute('href'))).toEqual(['/dashboard/seller-workspace']);
+    expect(sellerApi.getSellerPayouts).toHaveBeenCalledOnce();
+    expect(section.queryByText(internationalCopy)).toBeNull();
+    expect(await section.findByText("Couldn't load international payout options.")).toBeTruthy();
+    fireEvent.click(section.getByRole('button', { name: 'Reload payout options' }));
+    expect(await section.findByRole('button', { name: requestButton })).toBeTruthy();
+    expect(section.queryByText("Couldn't load international payout options.")).toBeNull();
+    expect(sellerApi.getSellerPayouts).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    { enabled: true, method: 'connect', statuses: ['pending'], showButton: false },
+    { enabled: true, method: 'connect', statuses: ['approved'], showButton: true },
+    { enabled: true, method: 'connect', statuses: ['declined'], showButton: true },
+    { enabled: true, method: 'connect', statuses: ['declined', 'approved'], showButton: true },
+    { enabled: true, method: 'connect', statuses: ['declined', 'pending'], showButton: false },
+    { enabled: true, method: 'held', statuses: [], showButton: false },
+    { enabled: false, method: 'connect', statuses: ['pending'], showButton: false },
+    { enabled: false, method: 'connect', statuses: [], showButton: false },
+    { enabled: true, method: 'connect', statuses: [], showButton: true },
+  ] as const)('gates payout requests by flag, current method, and pending history ($enabled, $method, $statuses)', async ({ enabled, method, statuses, showButton }) => {
+    capabilitiesApi.getCapabilities.mockResolvedValue({
+      seller: { effective_status: 'provisioning', missing_steps: ['stripe_payouts_live'] },
+    });
+    const response = Promise.resolve({
+      data: { seller_payout_method: method, request_enabled: enabled, requests: statuses.map(status => ({ status })) },
+    });
+    sellerApi.getSellerPayouts.mockReturnValueOnce(response);
+
+    render(<DashboardOverview />);
+    const section = within(await screen.findByRole('region', { name: outsideStripe }));
+    await act(async () => { await response; });
+
+    expect(Boolean(section.queryByText(internationalCopy, { exact: true }))).toBe(enabled);
+    expect(Boolean(section.queryByRole('button', { name: requestButton }))).toBe(showButton);
+    expect(section.queryByRole('status')?.textContent).toBe(
+      enabled && statuses.length ? `International payout request status ${statuses[0]}` : undefined,
+    );
+  });
+
+  describe('international payout request', () => {
+    const identity = {
+      status: 'known', source: 'seller_typed', legal_name: 'Seller Legal Ltd', jurisdiction: 'GB',
+      version: 3, identity_event_id: '67bf47fe-39a4-4b6c-a280-a6eed5f90595',
+    };
+    const addendumPath = '/api/v1/legal/terms/document?document_kind=held_seller';
+    const terms = {
+      terms_version: '1.0',
+      terms_hash_sha256: 'addendum-hash',
+      text_url: addendumPath,
+      checkbox_snapshot: {
+        ack_box1: 'I agree to the held seller addendum.',
+        ack_box2: 'I understand the thirty-day hold.',
+        ack_box3: 'I understand the addendum supplements the platform terms.',
+      },
+    };
+    const acceptButton = 'Accept addendum and submit request';
+    const retryButton = 'Retry payout request';
+    const acceptanceId = 'c5bacc5c-17c8-4437-90e9-babd8d3ce6bd';
+    const enabledPayouts = { seller_payout_method: 'connect' as const, request_enabled: true, requests: [] };
+
+    beforeEach(() => {
+      capabilitiesApi.getCapabilities.mockResolvedValue({
+        seller: { effective_status: 'provisioning', missing_steps: ['stripe_payouts_live'] },
+      });
+      sellerApi.getSellerPayouts.mockResolvedValueOnce({ data: enabledPayouts });
+      vi.spyOn(api, 'get').mockImplementation(async path => {
+        if (path === '/seller-workspace/legal-identity') return { data: identity };
+        if (path === '/legal/terms/current') return { data: terms };
+        throw new Error(`Unexpected GET ${path}`);
+      });
+      vi.spyOn(api, 'post');
+    });
+
+    afterEach(() => {
+      vi.mocked(api.get).mockRestore();
+      vi.mocked(api.post).mockRestore();
+    });
+
+    const openAddendum = async () => {
+      render(<DashboardOverview />);
+      fireEvent.click(await screen.findByRole('button', { name: requestButton }));
+      const link = await screen.findByRole('link', { name: 'Open the international payout addendum' });
+      expect(link.getAttribute('href')).toBe(`${new URL(api.defaults.baseURL!).origin}${addendumPath}`);
+      expect(api.get).toHaveBeenCalledWith('/legal/terms/current', {
+        adapter: 'fetch', fetchOptions: { cache: 'no-store' }, params: { document_kind: 'held_seller' },
+      });
+      const accept = screen.getByRole('button', { name: acceptButton });
+      expect(accept.hasAttribute('disabled')).toBe(true);
+      expect(api.post).not.toHaveBeenCalled();
+      const business = screen.getByRole<HTMLInputElement>('textbox', { name: /business legal name/i });
+      const country = screen.getByRole<HTMLInputElement>('textbox', { name: /country/i });
+      expect(business.value).toBe(identity.legal_name);
+      expect(business.readOnly).toBe(true);
+      expect(country.value).toBe(identity.jurisdiction);
+      expect(country.readOnly).toBe(true);
+      fireEvent.change(screen.getByRole('textbox', { name: /title/i }), { target: { value: 'Director' } });
+      for (const label of Object.values(terms.checkbox_snapshot)) {
+        fireEvent.click(screen.getByRole('checkbox', { name: label }));
+      }
+      expect(accept.hasAttribute('disabled')).toBe(true);
+      fireEvent.click(screen.getByRole('checkbox', { name: 'I am authorized to bind this business' }));
+      expect(accept.hasAttribute('disabled')).toBe(false);
+      return accept;
+    };
+
+    it.each([
+      { ...identity, status: 'required' },
+      { ...identity, identity_event_id: undefined },
+    ])('stops at the workspace link when identity is incomplete (%j)', async incompleteIdentity => {
+      vi.mocked(api.get).mockResolvedValueOnce({ data: incompleteIdentity });
+      render(<DashboardOverview />);
+      fireEvent.click(await screen.findByRole('button', { name: requestButton }));
+      const link = await screen.findByRole('link', { name: 'Add your legal identity in Seller Workspace first.' });
+      expect(link.getAttribute('href')).toBe('/dashboard/seller-workspace');
+      expect(api.get).toHaveBeenCalledExactlyOnceWith('/seller-workspace/legal-identity');
+      expect(api.post).not.toHaveBeenCalled();
+      expect(screen.queryByRole('button', { name: acceptButton })).toBeNull();
+    });
+
+    it('records explicit addendum acceptance before posting exactly the payout evidence and displays the returned status', async () => {
+      let finishAcceptance!: (response: { data: { id: string } }) => void;
+      vi.mocked(api.post)
+        .mockReturnValueOnce(new Promise(resolve => { finishAcceptance = resolve; }))
+        .mockResolvedValueOnce({ data: { status: 'pending' } });
+      const accept = await openAddendum();
+      fireEvent.click(accept);
+      fireEvent.click(accept);
+      await waitFor(() => expect(api.post).toHaveBeenCalledExactlyOnceWith('/legal/terms/accept', {
+        scope: 'organization', party_id: baseUser.id, context: 'seller', document_kind: 'held_seller',
+        terms_version: '1.0', terms_hash_sha256: 'addendum-hash', signer_full_name: 'Seller',
+        signer_title: 'Director', business_legal_name: identity.legal_name, jurisdiction: identity.jurisdiction,
+        authority_ack: true, ack_box1: true, ack_box2: true, ack_box3: true,
+      }));
+
+      finishAcceptance({ data: { id: acceptanceId } });
+      expect(await screen.findByText('pending')).toBeTruthy();
+      expect(screen.getByText('pending').parentElement?.textContent).toBe('International payout request status pending');
+      expect(api.post).toHaveBeenNthCalledWith(2, '/seller/payout-requests', {
+        id: expect.stringMatching(/^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/i),
+        reason: 'Seller outside Stripe-supported countries',
+        terms_acceptance_id: acceptanceId,
+        identity_event_id: identity.identity_event_id,
+        identity_version: identity.version,
+      }, { signal: expect.any(AbortSignal) });
+      expect(api.post).toHaveBeenCalledTimes(2);
+      expect(screen.queryByRole('button', { name: requestButton })).toBeNull();
+    });
+
+    it.each([
+      { failure: new Error('Network failure') },
+      { failure: payoutStatusError(500, 'Server error') },
+      { failure: payoutStatusError(408, 'Request timed out') },
+      { failure: payoutStatusError(425, 'Too early') },
+      { failure: payoutStatusError(429, 'Rate limited') },
+      { failure: payoutStatusError(401, 'Access token expired'), refresh: true },
+    ])('retries the identical payout body with one acceptance after $failure.message', async ({ failure, refresh }) => {
+      const sessionToken = (sessionId: string) =>
+        `header.${btoa(JSON.stringify({ sub: baseUser.id, session_id: sessionId }))}.signature`;
+      if (refresh) useAuthStore.setState({ token: sessionToken('original') });
+      vi.mocked(api.post)
+        .mockResolvedValueOnce({ data: { id: acceptanceId } })
+        .mockRejectedValueOnce(failure)
+        .mockResolvedValueOnce({ data: { status: 'pending' } });
+      fireEvent.click(await openAddendum());
+      expect((await screen.findByRole('alert')).textContent).toBe('Could not complete your international payout request.');
+      const originalBody = vi.mocked(api.post).mock.calls[1][1];
+
+      if (refresh) {
+        const refreshedToken = sessionToken('rotated');
+        const refreshPost = vi.spyOn(axios, 'post').mockResolvedValueOnce({ data: { access_token: refreshedToken } });
+        try {
+          await act(async () => { expect(await refreshAccessToken()).toBe(refreshedToken); });
+        } finally {
+          refreshPost.mockRestore();
+        }
+      }
+
+      const retry = screen.getByRole('button', { name: retryButton });
+      fireEvent.click(retry);
+      fireEvent.click(retry);
+      expect(await screen.findByText('pending')).toBeTruthy();
+      expect(vi.mocked(api.post).mock.calls.map(([url]) => url)).toEqual([
+        '/legal/terms/accept', '/seller/payout-requests', '/seller/payout-requests',
+      ]);
+      expect(JSON.stringify(vi.mocked(api.post).mock.calls[2][1])).toBe(JSON.stringify(originalBody));
+      expect(screen.queryByRole('alert')).toBeNull();
+      expect(screen.getByText('pending').parentElement?.textContent).toBe('International payout request status pending');
+    });
+
+    it.each(['unmount', 'sign-out', 'seller change', 'back/forward cache restore'] as const)(
+      'requires a new request after %s',
+      async boundary => {
+        vi.mocked(api.post)
+          .mockResolvedValueOnce({ data: { id: acceptanceId } })
+          .mockRejectedValueOnce(new Error('Payout submission failed'));
+        fireEvent.click(await openAddendum());
+        await screen.findByRole('button', { name: retryButton });
+        sellerApi.getSellerPayouts.mockResolvedValueOnce({ data: enabledPayouts });
+
+        if (boundary === 'unmount') {
+          cleanup();
+          render(<DashboardOverview />);
+        } else if (boundary === 'sign-out') {
+          authApi.logout.mockResolvedValueOnce(undefined);
+          authApi.login.mockResolvedValueOnce({ access_token: 'new-access-token' });
+          authApi.getMe.mockResolvedValueOnce(baseUser);
+          await act(async () => { await useAuthStore.getState().logout(); });
+          await act(async () => { await useAuthStore.getState().login(baseUser.email, 'password'); });
+        } else if (boundary === 'seller change') {
+          act(() => useAuthStore.setState({ user: { ...baseUser, id: 'another-seller' } }));
+        } else {
+          const uninstall = installAuthSessionOwnerSignals();
+          try {
+            act(() => { window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })); });
+          } finally {
+            uninstall();
+          }
+        }
+
+        expect(await screen.findByRole('button', { name: requestButton })).toBeTruthy();
+        expect(screen.queryByRole('button', { name: retryButton })).toBeNull();
+        expect(screen.queryByRole('alert')).toBeNull();
+        expect(api.post).toHaveBeenCalledTimes(2);
+      },
+    );
+
+    it.each([
+      { ...enabledPayouts, requests: [{ status: 'pending' }] },
+      { ...enabledPayouts, seller_payout_method: 'held' },
+      { ...enabledPayouts, request_enabled: false },
+    ] as const)('drops the retry and failure after reloading ineligible payout options (%j)', async payouts => {
+      vi.mocked(api.post)
+        .mockResolvedValueOnce({ data: { id: acceptanceId } })
+        .mockRejectedValueOnce(new Error('Response lost after commit'));
+      fireEvent.click(await openAddendum());
+      await screen.findByRole('button', { name: retryButton });
+
+      sellerApi.getSellerPayouts.mockResolvedValueOnce({ data: { ...payouts, requests: [...payouts.requests] } });
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Reload payout options' })); });
+
+      expect(sellerApi.getSellerPayouts).toHaveBeenCalledTimes(2);
+      if (payouts.requests.length) expect(screen.getByText('pending')).toBeTruthy();
+      expect(screen.queryByRole('alert')).toBeNull();
+      expect(screen.queryByRole('button', { name: retryButton })).toBeNull();
+      expect(api.post).toHaveBeenCalledTimes(2);
+    });
+
+    it.each([true, false])('keeps the definitive rejection visible after reloading payout options (enabled=%s)', async enabled => {
+      sellerApi.getSellerPayouts.mockResolvedValueOnce({ data: { ...enabledPayouts, request_enabled: enabled } });
+      vi.mocked(api.post)
+        .mockResolvedValueOnce({ data: { id: acceptanceId } })
+        .mockRejectedValueOnce(payoutStatusError(409, { code: 'HELD_IDENTITY_CHANGED' }));
+      const accept = await openAddendum();
+      await act(async () => { fireEvent.click(accept); });
+
+      expect(screen.getByRole('alert').textContent).toBe('Could not complete your international payout request.');
+      expect(sellerApi.getSellerPayouts).toHaveBeenCalledTimes(2);
+      expect(!!screen.queryByRole('button', { name: requestButton })).toBe(enabled);
+      expect(screen.queryByRole('button', { name: retryButton })).toBeNull();
+    });
+
+    it('reloads a version change at acceptance and requires fresh acknowledgements', async () => {
+      vi.mocked(api.post)
+        .mockRejectedValueOnce(payoutStatusError(409, { code: 'TERMS_VERSION_CHANGED' }))
+        .mockResolvedValueOnce({ data: { id: acceptanceId } })
+        .mockResolvedValueOnce({ data: { status: 'pending' } });
+      const accept = await openAddendum();
+      const latest = {
+        ...terms, terms_version: '1.1', terms_hash_sha256: 'latest-hash',
+        checkbox_snapshot: { ...terms.checkbox_snapshot, ack_box1: 'I agree to the updated addendum.' },
+      };
+      vi.mocked(api.get)
+        .mockResolvedValueOnce({ data: terms })
+        .mockResolvedValue({ data: latest });
+      fireEvent.click(accept);
+
+      expect((await screen.findByRole('alert')).textContent).toBe('The terms were updated. Please review and accept the latest version.');
+      expect(await screen.findByRole('checkbox', { name: latest.checkbox_snapshot.ack_box1 })).toBeTruthy();
+      expect(accept.hasAttribute('disabled')).toBe(true);
+      expect(api.post).toHaveBeenCalledTimes(1);
+      for (const label of [...Object.values(latest.checkbox_snapshot), 'I am authorized to bind this business']) {
+        const checkbox = screen.getByRole<HTMLInputElement>('checkbox', { name: label });
+        expect(checkbox.checked).toBe(false);
+        fireEvent.click(checkbox);
+      }
+      fireEvent.click(accept);
+      expect(await screen.findByText('pending')).toBeTruthy();
+      expect(api.post).toHaveBeenNthCalledWith(2, '/legal/terms/accept', expect.objectContaining({
+        terms_version: latest.terms_version, terms_hash_sha256: latest.terms_hash_sha256,
+      }));
+    });
   });
 
   it('starts setup in one click and verifies only the newly scanned secret', async () => {

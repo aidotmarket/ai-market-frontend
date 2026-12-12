@@ -6,7 +6,7 @@ vi.mock('./client', () => ({
   api: { get: apiGet },
 }));
 
-const { getSellerOrders, getSellerStats } = await import('./seller');
+const { getSellerOrders, getSellerPayouts, getSellerStats } = await import('./seller');
 
 describe('seller API', () => {
   beforeEach(() => {
@@ -48,5 +48,16 @@ describe('seller API', () => {
 
     await expect(getSellerStats()).resolves.toBe(response);
     expect(apiGet).toHaveBeenCalledWith('/seller/stats');
+  });
+
+  it('reads the seller payout state from the existing endpoint without caching', async () => {
+    const signal = new AbortController().signal;
+    const response = { data: { request_enabled: true, requests: [{ status: 'pending' }] } };
+    apiGet.mockResolvedValue(response);
+
+    await expect(getSellerPayouts(signal)).resolves.toBe(response);
+    expect(apiGet).toHaveBeenCalledWith('/seller/payouts', {
+      adapter: 'fetch', fetchOptions: { cache: 'no-store' }, signal,
+    });
   });
 });

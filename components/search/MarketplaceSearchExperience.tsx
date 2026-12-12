@@ -2,17 +2,23 @@
 
 import { customerLoadError } from '@/lib/customerMessages';
 import Link from 'next/link';
+import { requestPrefillHref } from '@/lib/request-prefill';
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import { MarketplaceRateLimitError } from '@/api/marketplaceRateLimit';
 import { useSearchListings, type ResultItem } from '@/hooks/useSearchListings';
+import { useBuyerRequestHandoff } from '@/hooks/useBuyerRequestHandoff';
 import { useMarketplaceCategoryFacets } from '@/hooks/useMarketplaceCategoryFacets';
+import { formatPrice } from '@/lib/format';
 import {
   formatMarketplaceCategoryName,
   getMarketplaceCategories,
 } from '@/lib/marketplaceCategories';
 import { MarketplaceListingCard } from '@/components/search/MarketplaceListingCard';
+import ListingLanguageSelect from '@/components/listing/ListingLanguageSelect';
+import { parseListingLanguage } from '@/lib/i18n/listing-language';
 import { SearchForm } from '@/components/search/SearchForm';
+import { BuyerRequestHandoff } from '@/components/search/BuyerRequestHandoff';
 import { readMarketplaceListingPresentation } from './marketplaceListingPresentation';
 
 type SearchMode = 'browse' | 'search';
@@ -20,6 +26,8 @@ type SearchMode = 'browse' | 'search';
 interface MarketplaceSearchExperienceProps {
   mode: SearchMode;
   headingLevel?: 1 | 2;
+  // Synthetic tests supply this profile. Website issuance is held.
+  handoffProfile?: 'confidence_v1';
 }
 
 function sortItems(items: ResultItem[], sort: string, semanticMode: boolean) {
@@ -76,6 +84,7 @@ const PRICE_DEBOUNCE_MS = 500;
 export function MarketplaceSearchExperience({
   mode,
   headingLevel = 1,
+  handoffProfile,
 }: MarketplaceSearchExperienceProps) {
   const Heading = headingLevel === 1 ? 'h1' : 'h2';
   const pathname = usePathname();
@@ -85,6 +94,7 @@ export function MarketplaceSearchExperience({
   const q = (searchParams.get('q') || '').trim();
   const category = searchParams.get('category') || '';
   const dataType = searchParams.get('data_type') || '';
+  const listingLanguage = parseListingLanguage(searchParams.get('listing_language'));
   const minPrice = parseNumber(searchParams.get('min_price'));
   const maxPrice = parseNumber(searchParams.get('max_price'));
 
@@ -116,7 +126,18 @@ export function MarketplaceSearchExperience({
     isFetchingNextPage,
     fetchNextPage,
     refetch,
-  } = useSearchListings({ q, category, minPrice, maxPrice });
+    retryResults,
+    pagingError,
+    restartRequired,
+    refreshForHandoff,
+    pageSize,
+    searchObservation,
+  } = useSearchListings({ q, category, minPrice, maxPrice, ...(listingLanguage && { listingLanguage }), ...(dataType && { dataType }) });
+  const handoffEnabled = mode === 'search' && handoffProfile === 'confidence_v1';
+  const handoff = useBuyerRequestHandoff(
+    handoffEnabled ? handoffProfile : undefined, `${pathname}?${searchParams}`, searchObservation, pageSize, refreshForHandoff,
+  );
+  const invalidateHandoff = handoff.invalidate;
   const rateLimitError = error instanceof MarketplaceRateLimitError ? error : null;
   const retryDelay = rateLimitError?.remainingMs() ?? 0;
   const [, updateRetryButton] = useState(0);
@@ -131,7 +152,8 @@ export function MarketplaceSearchExperience({
   const {
     data: inventoryCategoryFacets,
     isError: areInventoryCategoryFacetsUnavailable,
-  } = useMarketplaceCategoryFacets();
+    price: inventoryPrice,
+  } = useMarketplaceCategoryFacets(listingLanguage);
 
   const sort = searchParams.get('sort') || (semanticMode ? 'relevance' : 'newest');
 
@@ -141,7 +163,7 @@ export function MarketplaceSearchExperience({
 
   const items = sortItems(filteredItems, sort, semanticMode);
 
-  const availableCategoryFacets = inventoryCategoryFacets ?? facets?.categories;
+  const availableCategoryFacets = inventoryCategoryFacets ?? (listingLanguage ? undefined : facets?.categories);
   const categoryOptions = availableCategoryFacets
     ? getMarketplaceCategories(availableCategoryFacets)
     : areInventoryCategoryFacetsUnavailable
@@ -152,7 +174,7 @@ export function MarketplaceSearchExperience({
   );
 
   const dataTypeCounts = buildDataTypeCounts(rawItems);
-  const priceStats = facets?.price || null;
+  const priceStats = inventoryPrice ?? (listingLanguage ? undefined : facets?.price);
   const selectedDataTypeIsMissing = Boolean(dataType) && !dataTypeCounts.some(([value]) => value === dataType);
   const usesSemanticTotal = semanticMode && !dataType;
   const resultCount = usesSemanticTotal ? total : items.length;
@@ -162,9 +184,18 @@ export function MarketplaceSearchExperience({
   const suggestionsOnly = hasQueryResults && matchState === 'suggestions_only';
   const hasLegacySuggestions = hasQueryResults && semanticMode && matchState === undefined;
   const emptyResults = resultsReady && items.length === 0;
-  const noMatches = emptyResults && !hasNextPage;
+  const exhaustedEmptyResults = emptyResults && !hasNextPage;
+  const showRequestAction = suggestionsOnly || exhaustedEmptyResults || (emptyResults && Boolean(dataType));
+  const laterPage = ['offset', 'page'].some((key) =>
+    Number(searchParams.get(key)) > (key === 'page' ? 1 : 0)) || Boolean(searchParams.get('cursor'));
+  const emptyLabel = laterPage ? 'No data on this page'
+    : !q ? 'No data found'
+    : total > 0 ? 'No data matches these filters'
+    : `No exact matches for "${q}"`;
+  const requestHref = requestPrefillHref(q);
 
   const updateParams = useCallback((updates: Record<string, string | number | undefined>) => {
+    invalidateHandoff();
     const next = new URLSearchParams(searchParams.toString());
 
     if (priceTimerRef.current) clearTimeout(priceTimerRef.current);
@@ -183,18 +214,22 @@ export function MarketplaceSearchExperience({
     next.delete('page');
     next.delete('per_page');
     next.delete('offset');
+    next.delete('cursor');
 
     const nextQuery = next.toString();
-    router.replace(nextQuery ? `${pathname}?${nextQuery}` : pathname);
-  }, [pathname, router, searchParams]);
+    const href = nextQuery ? `${pathname}?${nextQuery}` : pathname;
+    if ('listing_language' in updates) router.push(href);
+    else router.replace(href);
+  }, [invalidateHandoff, pathname, router, searchParams]);
 
   const debouncePriceUpdate = useCallback((key: string, value: string) => {
+    invalidateHandoff();
     pendingPricesRef.current[key] = value;
     if (priceTimerRef.current) clearTimeout(priceTimerRef.current);
     priceTimerRef.current = setTimeout(() => {
       updateParams({});
     }, PRICE_DEBOUNCE_MS);
-  }, [updateParams]);
+  }, [invalidateHandoff, updateParams]);
 
   useEffect(() => {
     return () => {
@@ -239,6 +274,11 @@ export function MarketplaceSearchExperience({
                 <SearchForm
                   targetPath={mode === 'search' ? '/search' : '/listings'}
                   placeholder="Search data by topic, company, geography, or format"
+                  onSearchEdit={handoffEnabled ? invalidateHandoff : undefined}
+                  onSearchSubmit={handoffEnabled ? (path, params) => {
+                    if (Object.keys(pendingPricesRef.current).length) return;
+                    handoff.startSearch(path, params, searchParams);
+                  } : undefined}
                 />
               </div>
             </div>
@@ -253,6 +293,7 @@ export function MarketplaceSearchExperience({
                 <button
                   type="button"
                   onClick={() => {
+                    invalidateHandoff();
                     if (priceTimerRef.current) clearTimeout(priceTimerRef.current);
                     priceTimerRef.current = null;
                     pendingPricesRef.current = {};
@@ -290,6 +331,11 @@ export function MarketplaceSearchExperience({
                 ))}
               </select>
             </div>
+
+            <ListingLanguageSelect filter value={listingLanguage}
+              onChange={value => updateParams({ listing_language: value })}
+              className="w-full rounded-2xl border border-slate-200 px-3 py-2.5 text-sm text-slate-900 focus:border-[#3F51B5] focus:outline-none"
+            />
 
             <div className="space-y-2">
               <label htmlFor="filter-data-type" className="text-xs font-semibold uppercase tracking-wide text-slate-500">
@@ -356,9 +402,9 @@ export function MarketplaceSearchExperience({
                   />
                 </div>
               </div>
-              {priceStats && (
+              {priceStats && items.length > 0 && (
                 <p className="text-xs text-slate-500">
-                  Marketplace range: ${priceStats.min.toLocaleString()} to ${priceStats.max.toLocaleString()}
+                  Marketplace range: {formatPrice(priceStats.min)} to {formatPrice(priceStats.max)}
                 </p>
               )}
             </div>
@@ -368,18 +414,20 @@ export function MarketplaceSearchExperience({
             <div className="flex flex-col gap-4 rounded-3xl border border-slate-200 bg-white p-5 shadow-sm sm:flex-row sm:items-center sm:justify-between">
               <div>
                 <p className="text-sm font-semibold text-slate-900">
-                  {hasLegacySuggestions
-                    ? `Marketplace suggestions for "${q}"`
-                    : semanticMode && q
-                      ? `Data results for "${q}"`
-                      : 'Data results'}
+                  {suggestionsOnly
+                    ? `No exact matches for "${q}"`
+                    : hasLegacySuggestions
+                      ? `Marketplace suggestions for "${q}"`
+                      : semanticMode && q
+                        ? `Data results for "${q}"`
+                        : 'Data results'}
                 </p>
-                {(isLoading || resultsReady) && (
+                {(isLoading || (resultsReady && !suggestionsOnly)) && (
                   <p className="mt-1 text-sm text-slate-500">
                     {isLoading ? 'Loading results...' : (
                       <>
                         {!usesSemanticTotal && hasNextPage ? 'Showing ' : ''}
-                        {resultCount} {suggestionsOnly || hasLegacySuggestions ? 'suggestion' : 'result'}{resultCount === 1 ? '' : 's'}
+                        {resultCount} {hasLegacySuggestions ? 'suggestion' : 'result'}{resultCount === 1 ? '' : 's'}
                         {dataType ? ` filtered to ${dataType.toUpperCase()}` : ''}
                       </>
                     )}
@@ -438,7 +486,7 @@ export function MarketplaceSearchExperience({
                 <button
                   type="button"
                   disabled={retryDelay > 0}
-                  onClick={() => refetch()}
+                  onClick={() => (retryResults ?? refetch)()}
                   className="mt-4 rounded-full border border-slate-300 bg-white px-5 py-2.5 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-60"
                 >
                   Retry
@@ -448,14 +496,14 @@ export function MarketplaceSearchExperience({
               <div className="mt-6 rounded-3xl border border-red-200 bg-red-50 px-6 py-16 text-center shadow-sm">
                 <p className="text-lg font-semibold text-red-900">Something went wrong</p>
                 <p className="mt-2 text-sm text-red-600">
-                  {customerLoadError("search results")}
+                  {pagingError ?? customerLoadError("search results")}
                 </p>
                 <button
                   type="button"
-                  onClick={() => refetch()}
+                  onClick={() => (retryResults ?? refetch)()}
                   className="mt-4 rounded-full border border-red-300 bg-white px-5 py-2.5 text-sm font-medium text-red-700 transition-colors hover:bg-red-50"
                 >
-                  Retry
+                  {restartRequired ? 'Restart results' : 'Retry'}
                 </button>
               </div>
             ))}
@@ -477,28 +525,31 @@ export function MarketplaceSearchExperience({
               </div>
             )}
 
-            {(suggestionsOnly || noMatches) && (
+            {showRequestAction && (
               <div className="mt-6 rounded-3xl border border-slate-200 bg-slate-50 p-6">
-                <p className="text-lg font-semibold text-slate-900">
-                  {q ? `No datasets matched "${q}"` : 'No data found'}
-                </p>
-                {noMatches && (
-                  <p className="mt-2 text-sm text-slate-600">Try adjusting the search text or filters.</p>
+                {exhaustedEmptyResults && (
+                  <>
+                    <p className="text-lg font-semibold text-slate-900">
+                      {emptyLabel}
+                    </p>
+                    <p className="mt-2 text-sm text-slate-600">Try adjusting the search text or filters.</p>
+                  </>
                 )}
-                <div className="mt-4 flex flex-wrap gap-3">
-                  <Link
-                    href="/requests/new"
+                <div className={`flex flex-wrap gap-3${exhaustedEmptyResults ? ' mt-4' : ''}`}>
+                  <a
+                    referrerPolicy="no-referrer"
+                    href={requestHref}
                     className="rounded-full bg-[#3F51B5] px-5 py-2.5 text-sm font-medium text-white hover:bg-[#3545a0]"
                   >
                     Post a data request
-                  </Link>
+                  </a>
                   <Link
                     href="/requests"
                     className="rounded-full border border-[#3F51B5] bg-white px-5 py-2.5 text-sm font-medium text-[#3F51B5] hover:bg-indigo-50"
                   >
                     Browse data requests
                   </Link>
-                  {noMatches && (
+                  {exhaustedEmptyResults && (
                     <Link
                       href="/listings"
                       className="rounded-full border border-[#3F51B5] bg-white px-5 py-2.5 text-sm font-medium text-[#3F51B5] hover:bg-indigo-50"
@@ -510,10 +561,12 @@ export function MarketplaceSearchExperience({
               </div>
             )}
 
+            {handoff.screen.kind !== 'idle' && <BuyerRequestHandoff {...handoff} />}
+
             {items.length > 0 && (
               <div className="mt-6">
                 {suggestionsOnly && (
-                  <h2 className="mb-4 text-lg font-semibold text-slate-900">Related datasets you might consider</h2>
+                  <h2 className="mb-4 text-lg font-semibold text-slate-900">Other datasets in the marketplace</h2>
                 )}
                 <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
                   {items.map((item) => (
@@ -543,9 +596,9 @@ export function MarketplaceSearchExperience({
             {hasQueryResults && semanticMode && !suggestionsOnly && (
               <p className="mt-4 text-center text-sm text-slate-600">
                 Not what you need?{' '}
-                <Link href="/requests/new" className="font-medium text-[#3F51B5] underline">
+                <a href={requestHref} referrerPolicy="no-referrer" className="font-medium text-[#3F51B5] underline">
                   Post a data request
-                </Link>.
+                </a>.
               </p>
             )}
           </section>

@@ -25,7 +25,7 @@ afterEach(() => {
 it.each(['browse', 'search'])('renders actual %s cards without public retained sample claims', mode => {
   state.mode = mode;
   const base: SearchResultItem = {id: 'sample', slug: 'sample', title: 'Sample identity', description: 'RETAINED_UNSUPPORTED', short_description: 'RETAINED_UNSUPPORTED', category: 'Business', price: 2500, privacy_score: 9, compliance_status: 'HIPAA', data_format: 'csv', source_row_count: 8400, tags: ['RETAINED_UNSUPPORTED'], generated_sample: {label: 'SAMPLE', display_only: true}, purchasable: false, purchase_hold_reason: 'generated_sample_display_only'};
-  const peer = {...base, id: 'ordinary', slug: 'ordinary', title: 'Ordinary peer', short_description: 'Ordinary description', price: 12, purchase_hold_reason: null};
+  const peer = {...base, id: 'ordinary', slug: 'ordinary', title: 'Ordinary peer', short_description: 'Ordinary description', price: 12, purchasable: true, purchase_hold_reason: null};
   delete peer.generated_sample;
   state.items = [base, peer];
   render(<MarketplaceSearchExperience mode={mode as 'browse' | 'search'} />);

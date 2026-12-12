@@ -7,6 +7,7 @@ import type React from 'react';
 import http from 'node:http';
 import https from 'node:https';
 import fixture from '@/tests/fixtures/buyer-request-anonymization-chunk1.json';
+import { resumeAuthContinuation } from '@/lib/aim-data-continuation';
 import type { DataRequestDetail, RequestPublicationPreparation, User } from '@/types';
 import { AxiosError, AxiosHeaders } from 'axios';
 import DataRequestDetailClient from './DataRequestDetailClient';
@@ -24,6 +25,7 @@ const mocks = vi.hoisted(() => ({
   updateDataRequest: vi.fn(),
   publishDataRequest: vi.fn(),
   deleteDataRequest: vi.fn(),
+  renewDataRequest: vi.fn(),
   submitDataRequestResponse: vi.fn(),
   getDataRequestResponses: vi.fn(),
   confirmDataRequestPublication: vi.fn(),
@@ -36,7 +38,7 @@ vi.mock('@/store/auth', () => ({
 
 vi.mock('next/navigation', () => ({
   useRouter: () => ({ push: mocks.routerPush }),
-  useSearchParams: () => null,
+  useSearchParams: () => new URLSearchParams(window.location.search),
 }));
 
 vi.mock('next/link', () => ({
@@ -66,6 +68,7 @@ vi.mock('@/api/data-requests', async () => ({
   updateDataRequest: mocks.updateDataRequest,
   publishDataRequest: mocks.publishDataRequest,
   deleteDataRequest: mocks.deleteDataRequest,
+  renewDataRequest: mocks.renewDataRequest,
   submitDataRequestResponse: mocks.submitDataRequestResponse,
   getDataRequestResponses: mocks.getDataRequestResponses,
   confirmDataRequestPublication: mocks.confirmDataRequestPublication,
@@ -166,6 +169,7 @@ describe('DataRequestDetailClient authenticated fallback loading', () => {
 
   afterEach(() => {
     cleanup();
+    window.history.replaceState(null, '', '/');
     vi.resetAllMocks();
     mocks.auth.token = null;
     vi.restoreAllMocks();
@@ -552,6 +556,28 @@ describe('DataRequestDetailClient authenticated fallback loading', () => {
     render(<DataRequestDetailClient slug={connectorDraftId} initialRequest={null} />);
     const link = await screen.findByRole('link', { name: 'Sign in to continue' });
     expect(link.getAttribute('href')).toBe(`/login?redirect=%2Frequests%2F${connectorDraftId}`);
+    expect(mocks.getDataRequestResponses).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['a valid', '00000000-0000-4000-8000-000000000002', '?response_id=00000000-0000-4000-8000-000000000002'],
+    ['an invalid', 'not-a-uuid', ''],
+    ['a duplicate', '00000000-0000-4000-8000-000000000002&response_id=00000000-0000-4000-8000-000000000003', ''],
+  ])('builds the sign-in return target for %s response ID', async (_label, responseQuery, expectedQuery) => {
+    vi.stubEnv('NEXT_PUBLIC_BUYER_REQUEST_ANONYMIZATION_ENABLED', 'true');
+    mocks.auth.user = null;
+    mocks.auth.isAuthenticated = false;
+    mocks.getDataRequest.mockRejectedValue(responseFailure(404, 'Request not found'));
+    const requestPath = `/requests/${connectorDraftId}`;
+    window.history.replaceState(null, '', `${requestPath}?response_id=${responseQuery}&search=50%25+discount`);
+    render(<DataRequestDetailClient slug={connectorDraftId} initialRequest={null} />);
+
+    const link = await screen.findByRole('link', { name: 'Sign in to continue' });
+    const loginUrl = new URL(link.getAttribute('href')!, window.location.origin);
+    const redirect = loginUrl.searchParams.get('redirect');
+    expect(loginUrl.pathname).toBe('/login');
+    expect(redirect).toBe(`${requestPath}${expectedQuery}`);
+    expect(resumeAuthContinuation(redirect)).toBe(`${requestPath}${expectedQuery}`);
     expect(mocks.getDataRequestResponses).not.toHaveBeenCalled();
   });
 
@@ -1161,10 +1187,10 @@ describe('DataRequestDetailClient authenticated fallback loading', () => {
     }
   }
 
-  for (const action of ['Open request', 'Make this request public', 'Make this request private', 'Delete'] as const) {
+  for (const action of ['Open request', 'Make this request public', 'Make this request private', 'Delete', 'Renew request'] as const) {
     it(`ignores an old ${action} completion after navigating to another request`, async () => {
       const old = makeOwnerRequest({
-        status: action === 'Open request' ? 'draft' : 'open',
+        status: action === 'Open request' ? 'draft' : action === 'Renew request' ? 'expired' : 'open',
         public_consent_status: action === 'Make this request private' ? 'consented' : 'required',
         publication_decision: action === 'Make this request private' ? 'eligible' : 'action_required',
       });
@@ -1176,6 +1202,7 @@ describe('DataRequestDetailClient authenticated fallback loading', () => {
       if (action === 'Make this request public') mocks.confirmDataRequestPublication.mockReturnValue(mutation.promise);
       if (action === 'Make this request private') mocks.withdrawDataRequestPublication.mockReturnValue(mutation.promise);
       if (action === 'Delete') mocks.deleteDataRequest.mockReturnValue(mutation.promise);
+      if (action === 'Renew request') mocks.renewDataRequest.mockReturnValue(mutation.promise);
       const view = render(<DataRequestDetailClient slug={old.slug} initialRequest={old} />);
       fireEvent.click(screen.getByRole('button', { name: action }));
       view.rerender(<DataRequestDetailClient slug={next.slug} initialRequest={next} />);
@@ -1503,6 +1530,65 @@ describe('DataRequestDetailClient authenticated fallback loading', () => {
     });
     expect(await screen.findByText('Automatic check pending')).not.toBeNull();
     expect(screen.queryByText('Public visibility: Public')).toBeNull();
+  });
+
+  it('offers the owner a new request link instead of renewal guidance on a closed request', async () => {
+    const nextAction = 'Open or renew the request when allowed.';
+    const request = makeOwnerRequest({
+      status: 'closed',
+      publication_decision: 'ineligible',
+      publication_reason: 'request_not_open',
+      publication_next_action: nextAction,
+    });
+    mocks.getDataRequest.mockResolvedValue(request);
+    render(<DataRequestDetailClient slug={request.slug} initialRequest={request} />);
+
+    expect(await screen.findByText('Reason: request not open')).not.toBeNull();
+    expect(screen.queryByText(nextAction)).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Renew request' })).toBeNull();
+    expect(screen.getByRole('link', { name: 'Post a new request' }).getAttribute('href')).toBe('/requests/new');
+  });
+
+  it('blocks publication withdrawal until a pending renewal finishes', async () => {
+    const request = makeOwnerRequest({
+      status: 'expired',
+      public_consent_status: 'consented',
+      publication_decision: 'ineligible',
+      publication_reason: 'request_not_open',
+      publication_next_action: 'Open or renew the request when allowed.',
+    });
+    const renewed = makeOwnerRequest({
+      public_consent_status: 'consented',
+      publication_decision: 'eligible',
+      publication_reason: 'eligible',
+    });
+    const renewal = deferred<DataRequestDetail>();
+    mocks.getDataRequest.mockResolvedValue(request);
+    mocks.renewDataRequest.mockReturnValue(renewal.promise);
+    mocks.withdrawDataRequestPublication.mockResolvedValue({
+      ...renewed,
+      public_consent_status: 'withdrawn',
+      publication_decision: 'ineligible',
+      publication_reason: 'consent_withdrawn',
+    });
+    render(<DataRequestDetailClient slug={request.slug} initialRequest={request} />);
+
+    expect(await screen.findByText('Open or renew the request when allowed.')).not.toBeNull();
+    const withdraw = screen.getByRole('button', { name: 'Make this request private' });
+    act(() => {
+      fireEvent.click(screen.getByRole('button', { name: 'Renew request' }));
+      expect(withdraw).toHaveProperty('disabled', false);
+      fireEvent.click(withdraw);
+    });
+    expect(mocks.renewDataRequest).toHaveBeenCalledExactlyOnceWith(request.id);
+    expect(withdraw).toHaveProperty('disabled', true);
+    expect(mocks.withdrawDataRequestPublication).not.toHaveBeenCalled();
+
+    await act(async () => { renewal.resolve(renewed); });
+    expect(withdraw).toHaveProperty('disabled', false);
+    fireEvent.click(withdraw);
+    expect(await screen.findByText('Reason: consent withdrawn')).not.toBeNull();
+    expect(mocks.withdrawDataRequestPublication).toHaveBeenCalledExactlyOnceWith(request.id);
   });
 
   it('withdraws public consent without deleting the request', async () => {

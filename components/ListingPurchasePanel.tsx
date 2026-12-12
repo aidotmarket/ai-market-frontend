@@ -158,8 +158,9 @@ export function VersionSelector({
               </p>
               <p className="mt-1 text-gray-700">{files.summary}</p>
               {selected && (
-                <div className="mt-2">
-                  <FileBreakdown groups={groups} totalFileCount={files.archive ? undefined : version.object_count} heading="h3" showUnavailable />
+                <div className="mt-2 space-y-1">
+                  <FileBreakdown groups={groups} totalFileCount={files.archive ? undefined : version.object_count} heading="h3" />
+                  <p className="text-gray-600">File-level documentation and previews appear here only when the seller publishes public documentation or a sample.</p>
                 </div>
               )}
               {version.status === 'superseded' && (

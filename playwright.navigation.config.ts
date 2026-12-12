@@ -10,6 +10,7 @@ export default defineConfig({
   testMatch: [
     'sell-data-navigation.playwright.spec.ts',
     'auth-back-navigation.playwright.spec.ts',
+    'new-request-form.playwright.spec.ts',
     'seller-dashboard-navigation.playwright.spec.ts',
   ],
   timeout: 60_000,

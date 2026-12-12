@@ -7,6 +7,7 @@ import {authSessionOwner,assertAuthSessionOwner,isAuthSessionOwner} from '@/lib/
 import {beginSellerWorkspaceDraftObservation,checkSellerWorkspaceCrashDraft,clearSellerWorkspaceCrashDraft} from '@/lib/seller-workspace-crash-access';
 import {useAuthStore} from '@/store/auth';
 import {importAuthorityDraft,type AuthorityImportRequest,type AuthorityImportReceipt} from '@/api/sellerWorkspace';
+import { stageDescriptionSuccessor, type PublicationReceipt } from '@/api/sellerListingPublication';
 import type {LicenseSelection} from '@/api/listingLicenses';
 
 const EMPTY_DRAFT:ListingDraftContent={brief:'',title:'',description:'',category:'',tags:'',price:'',license:''};
@@ -14,6 +15,7 @@ export class DraftNotLoadedError extends Error { constructor(){super('Load your 
 export class DraftChangedError extends Error { constructor(){super('Your saved draft changed. Reload it before saving.');this.name='DraftChangedError';} }
 type DraftStore={importDraft:(request:AuthorityImportRequest)=>Promise<AuthorityImportReceipt>;draft:SavedListingDraft|null;available:boolean;loaded:boolean;error:boolean;sampleCapability:boolean;sampleIndices:number[];
   selectionSavePending:boolean;selectionSaveFailed:boolean;requestLoad:()=>void;reload:ReloadListingDraft;retry:()=>void;startNewDraft:(requestId:string)=>Promise<SavedListingDraft>;
+  stageDescription:(publication:PublicationReceipt,description:string,requestId:string)=>Promise<SavedListingDraft>;
   beginSelectionSave:()=>void;finishSelectionSave:(succeeded:boolean)=>void;setVisibleSampleIndices:(indices:number[]|null)=>void;
   saveListingFields:(fields:ListingDraftContent,baselineVersion?:number,descriptionOnly?:boolean)=>Promise<number>;saveLicenseSelection:(selection:LicenseSelection)=>Promise<void>;saveSamples:(indices:number[],targetId?:string)=>Promise<void>};
 const DraftContext=createContext<DraftStore|null>(null);
@@ -223,11 +225,41 @@ function OwnedSellerListingDraftProvider({owner,enabled,sampleCapability,childre
       });
       owner.queue=operation;return operation;
     },
+    stageDescription:(publication,description,requestId)=>{
+      const operation=owner.queue.catch(()=>undefined).then(async()=>{
+        assertAuthSessionOwner(owner.session);
+        if (!owner.loaded || owner.draftGeneration !== draftGeneration) throw new DraftChangedError();
+        const result=await stageDescriptionSuccessor(publication,description,requestId);
+        assertAuthSessionOwner(owner.session);
+        if (!result.draft_id || result.base_listing_version_id !== publication.listing_version_id) throw new DraftChangedError();
+        // Confirm that the staged draft is still current before enabling edits.
+        const observe=beginDraftRead();
+        const current=await readListingDraft();
+        assertAuthSessionOwner(owner.session);
+        if (current?.draft_id !== result.draft_id || current.version < result.version) throw new DraftChangedError();
+        owner.draft=current;owner.draftGeneration+=1;owner.version=current.version;owner.pending=null;owner.saveRevision+=1;
+        owner.selectionSaveCount=0;owner.selectionSaveFailed=false;setVisibleSamples(null);
+        observe(current);publish(owner);
+        return current;
+      });
+      owner.queue=operation;
+      return operation;
+    },
     beginSelectionSave,finishSelectionSave,setVisibleSampleIndices,
-    saveListingFields:async(fields,baselineVersion,descriptionOnly)=>{if(!loaded)throw new DraftNotLoadedError();const result=await persist(owner,{draftGeneration,baselineVersion},beginDraftRead,base=>descriptionOnly?{...base,description:fields.description}:({
-      ...base,brief:fields.brief,title:fields.title,description:fields.description,category:fields.category,
-      tags:fields.tags,price:fields.price,license:fields.license,description_source_version:fields.description_source_version??null,
-    }));return result.version;},
+    saveListingFields:async(fields,baselineVersion,descriptionOnly)=>{
+      if(!loaded)throw new DraftNotLoadedError();
+      const result=await persist(owner,{draftGeneration,baselineVersion},beginDraftRead,base=>{
+        const { listing_language: retainedLanguage, ...otherFields } = base;
+        const copyUnchanged = fields.description === base.description && (descriptionOnly || fields.title === base.title);
+        const language = fields.listing_language ?? (copyUnchanged ? retainedLanguage : undefined);
+        const updates = descriptionOnly ? { description: fields.description } : {
+          brief:fields.brief,title:fields.title,description:fields.description,category:fields.category,
+          tags:fields.tags,price:fields.price,license:fields.license,description_source_version:fields.description_source_version??null,
+        };
+        return { ...otherFields, ...updates, ...(language && { listing_language: language }) };
+      });
+      return result.version;
+    },
     saveLicenseSelection:async(selection)=>{if(!loaded)throw new DraftNotLoadedError();await persist(owner,{draftGeneration},beginDraftRead,base=>({...base,license_selection:selection}));},
     saveSamples:async(indices,targetId)=>{if(!loaded)throw new DraftNotLoadedError();beginSelectionSave();try{await persist(owner,{draftGeneration,targetId},beginDraftRead,base=>sampleCapability
       ?{...base,sample_decision:indices.length?'member_files':'none',sample_object_indices:[...indices]}

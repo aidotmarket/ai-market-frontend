@@ -3,7 +3,9 @@
 import { StrictMode } from 'react';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { AxiosError } from 'axios';
+import { AxiosError, AxiosHeaders } from 'axios';
+import { privateReadOptions } from '@/api/privateReads';
+import { advanceAuthSessionOwner } from '@/lib/auth-session-owner';
 import MyDataRequestsPage from './page';
 
 const mocks = vi.hoisted(() => ({
@@ -14,8 +16,9 @@ vi.mock('@/api/client', () => ({ api: mocks }));
 vi.mock('@/store/auth', () => ({ useAuthStore: () => mocks.auth }));
 
 const statuses = ['draft', 'open', 'matched', 'responses_received', 'fulfilled', 'closed', 'expired'];
-function envelope(page: number, total = 82, prefix = 'Owned') {
-  return { data: {
+function envelope(page: number, total = 82, prefix = 'Owned', buyer = mocks.auth.user?.id) {
+  const headers = new AxiosHeaders({ Authorization: `Bearer fixture.${btoa(JSON.stringify({ sub: buyer }))}.unsigned` });
+  return { config: { headers }, data: {
     total, page, per_page: 20,
     items: Array.from({ length: Math.max(0, Math.min(20, total - (page - 1) * 20)) }, (_, index) => {
       const n = (page - 1) * 20 + index + 1;
@@ -52,8 +55,8 @@ describe('My Data Requests server paging through the actual API helper', () => {
   it('uses the owner draft titles for accessible desktop and mobile links to distinct request IDs', async () => {
     const titles = ['Private weather request', 'Private climate request'];
     const ids = ['00000000-0000-4000-8000-000000000001', '00000000-0000-4000-8000-000000000002'];
-    const { data } = envelope(1, 2);
-    mocks.get.mockResolvedValue({ data: {
+    const { data, config } = envelope(1, 2);
+    mocks.get.mockResolvedValue({ config, data: {
       ...data,
       items: data.items.map((item, index) => ({
         ...item, id: ids[index], slug: null, status: 'draft', title: '', draft_fields: { title: titles[index] },
@@ -71,6 +74,7 @@ describe('My Data Requests server paging through the actual API helper', () => {
       ]);
     }
     expect(mocks.get).toHaveBeenCalledExactlyOnceWith('/data-requests', {
+      ...privateReadOptions,
       params: { mine: true, page: 1, per_page: 20 },
     });
     mocks.auth = { isAuthenticated: false, user: null };
@@ -98,7 +102,7 @@ describe('My Data Requests server paging through the actual API helper', () => {
     fireEvent.click(previous());
     await expectPage(4);
     expect(mocks.get.mock.calls).toEqual([1, 2, 3, 4, 5, 4].map(page => [
-      '/data-requests', { params: { mine: true, page, per_page: 20 } },
+      '/data-requests', { ...privateReadOptions, params: { mine: true, page, per_page: 20 } },
     ]));
   });
 
@@ -143,7 +147,7 @@ describe('My Data Requests server paging through the actual API helper', () => {
       fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
       await expectPage(2);
       expect(mocks.get.mock.calls.slice(1)).toEqual([2, 2].map(page => [
-        '/data-requests', { params: { mine: true, page, per_page: 20 } },
+        '/data-requests', { ...privateReadOptions, params: { mine: true, page, per_page: 20 } },
       ]));
     },
   );
@@ -165,7 +169,8 @@ describe('My Data Requests server paging through the actual API helper', () => {
 
   it.each(['resolve', 'reject'] as const)('clears account records, resets page 1 and ignores old-account %s', async outcome => {
     const old = deferred();
-    mocks.get.mockResolvedValueOnce(envelope(1)).mockReturnValueOnce(old.promise).mockResolvedValueOnce(envelope(1, 1, 'Buyer B'));
+    mocks.get.mockResolvedValueOnce(envelope(1)).mockReturnValueOnce(old.promise)
+      .mockResolvedValueOnce(envelope(1, 1, 'Buyer B', 'buyer-b'));
     const view = render(<MyDataRequestsPage />);
     await expectPage(1);
     fireEvent.click(next());
@@ -181,6 +186,18 @@ describe('My Data Requests server paging through the actual API helper', () => {
     expect(screen.queryByRole('alert')).toBeNull();
     expect(screen.getByText('Page 1 of 1 · 1 requests')).toBeTruthy();
     expect(mocks.get.mock.calls.map(call => call[1].params.page)).toEqual([1, 2, 1]);
+  });
+
+  it('retires old reads on a batched owner change and rejects a different dispatch bearer', async () => {
+    const old = deferred();
+    mocks.get.mockReturnValueOnce(old.promise).mockResolvedValueOnce(envelope(1, 1, 'Other', 'buyer-b'));
+    render(<MyDataRequestsPage />);
+    await waitFor(() => expect(mocks.get).toHaveBeenCalledOnce());
+    await act(async () => { advanceAuthSessionOwner(false); advanceAuthSessionOwner(false); });
+    await screen.findByRole('alert');
+    await act(async () => old.resolve(envelope(1, 1, 'Obsolete')));
+    expect(screen.queryByText('Other request 1')).toBeNull();
+    expect(screen.queryByText('Obsolete request 1')).toBeNull();
   });
 
   it('drops records on sign-out, waits for identity and does not restore an unmounted result', async () => {

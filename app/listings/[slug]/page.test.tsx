@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { AsyncLocalStorage } from 'node:async_hooks';
 import {CORRECTION_NOTICE, CORRECTION_NOTICE_BUYER} from '@/lib/publicPresentation';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -13,6 +14,7 @@ import { conflictingShortDescription, listingSummaryCases, markdownDescription, 
 import type { ListingWithSamples } from './SampleFiles';
 import composed from '@/tests/fixtures/s1922-composed-detail.json';
 import {verifyCurrentListing} from '@/lib/publicPresentation';
+import { ListingUnavailable } from '@/lib/listing-http-status';
 import { headers } from 'next/headers';
 
 vi.mock('next/headers', () => ({ headers: vi.fn(async () => new Headers()) }));
@@ -31,6 +33,7 @@ const fetchPublicListingDocuments = vi.fn<(listingId: string) => Promise<Listing
 const fetchListingVersions = vi.fn();
 const fetchListingAccessWindowDays = vi.fn();
 const resolveListingUUID = vi.fn();
+const renderRequestCache = new AsyncLocalStorage<Map<() => unknown, unknown>>();
 const buyButtonProps = vi.hoisted(() => vi.fn());
 const usdcRequestProps = vi.hoisted(() => vi.fn());
 const composition = vi.hoisted(() => ({
@@ -72,6 +75,23 @@ vi.mock('@/lib/api', () => ({
   resolveListingUUID,
 }));
 
+vi.mock('react', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('react')>();
+  const { createRequire } = await import('node:module');
+  const require = createRequire(import.meta.url);
+  // Use the server cache with a request dispatcher while keeping client React for jsdom.
+  const serverReact = require('next/dist/compiled/react/cjs/react.react-server.production.js');
+  serverReact.__SERVER_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE.A = {
+    getCacheForType(createCache: () => unknown) {
+      const request = renderRequestCache.getStore();
+      if (!request) return createCache();
+      if (!request.has(createCache)) request.set(createCache, createCache());
+      return request.get(createCache);
+    },
+  };
+  return { ...actual, cache: serverReact.cache };
+});
+
 vi.mock('@/components/BuyButton', () => ({
   default: (props: Record<string, unknown>) => {
     buyButtonProps(props);
@@ -80,7 +100,7 @@ vi.mock('@/components/BuyButton', () => ({
 }));
 
 vi.mock('@/components/InquiryWidget', () => ({
-  default: () => <div />,
+  default: () => <div><h3>Ask a Question</h3></div>,
 }));
 
 vi.mock('@/components/UsdcLargePurchaseRequest', () => ({
@@ -93,6 +113,12 @@ vi.mock('@/components/UsdcLargePurchaseRequest', () => ({
 const { default: ListingDetailPage } = await import('./page');
 const {generateMetadata} = await import('./page');
 const documentationGuidance = 'Want to check field names or whether a data dictionary is included? Use Ask a Question before you buy.';
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(done => { resolve = done; });
+  return { promise, resolve };
+}
 
 describe('corrected backend 1ad9300 real composed detail wire',()=>{
   afterEach(()=>{vi.unstubAllGlobals();fetchPublicListing.mockReset();fetchListingVersions.mockReset();fetchPublicListingDocuments.mockReset().mockResolvedValue([]);});
@@ -111,12 +137,12 @@ describe('corrected backend 1ad9300 real composed detail wire',()=>{
     await expect(verifyCurrentListing(wire)).resolves.toBeUndefined();
     const params=Promise.resolve({slug:wire.slug});
     document.body.innerHTML=renderToStaticMarkup(await ListingDetailPage({params}));
-    const frame=within(document.body).getByTitle('Listing with platform-corrected licence display');
-    expect(frame.getAttribute('srcdoc')).toBe(wire.approved_presentation.rendered_html);
-    expect(frame.getAttribute('sandbox')).toBe('');
     const docs=within(document.body).getByRole('region',{name:'Documentation'});
-    expect(frame.compareDocumentPosition(docs)&Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(frame.getAttribute('srcdoc')).not.toContain('Technical guide');
+    expect(docs.textContent).toContain('Technical guide');
+    expect(document.body.querySelector('iframe')).toBeNull();
+    if ('approved_display_html' in wire.approved_presentation) {
+      expect(docs.previousElementSibling?.querySelector('h2')?.textContent).toBe('Approved coverage');
+    }
     expect(document.body.textContent).toContain(CORRECTION_NOTICE_BUYER);
     expect(await generateMetadata({params})).toMatchObject({title:wire.title,description:projectedSummary});
     for(const [,options] of fetch.mock.calls)expect(options).toEqual({cache:'no-store'});
@@ -259,21 +285,80 @@ describe('SSR listing harness User-Agent forwarding', () => {
     vi.stubGlobal('fetch', backendFetch);
     const params = Promise.resolve({ slug: listing.slug });
 
-    expect((await generateMetadata({ params })).title).toBe(listing.title);
-    await ListingDetailPage({ params });
+    await renderRequestCache.run(new Map(), async () => {
+      const [metadata] = await Promise.all([generateMetadata({ params }), ListingDetailPage({ params })]);
+      expect(metadata.title).toBe(listing.title);
+    });
 
-    expect(backendFetch).toHaveBeenCalledTimes(3);
+    expect(fetchPublicListing).toHaveBeenCalledExactlyOnceWith(listing.slug, userAgent);
+    expect(backendFetch).toHaveBeenCalledTimes(2);
     const publicOptions = harness
       ? { cache: 'no-store', headers: { 'User-Agent': 'ai-market-e2e-harness' } }
       : { cache: 'no-store' };
     expect(backendFetch).toHaveBeenNthCalledWith(1, expect.stringContaining(`/public/listings/${listing.slug}`), publicOptions);
-    expect(backendFetch).toHaveBeenNthCalledWith(2, expect.stringContaining(`/public/listings/${listing.slug}`), publicOptions);
-    expect(backendFetch).toHaveBeenNthCalledWith(3, expect.stringContaining(`/api/v1/listings/${listing.id}`),
+    expect(backendFetch).toHaveBeenNthCalledWith(2, expect.stringContaining(`/api/v1/listings/${listing.id}`),
       harness ? publicOptions : { next: { revalidate: 10 } });
     // Exact outgoing header equality also excludes cookies, auth and custom headers.
     for (const [, options] of backendFetch.mock.calls) {
       expect(options.headers).toEqual(harness ? { 'User-Agent': 'ai-market-e2e-harness' } : undefined);
     }
+  });
+
+  it('fetches the listing again on a new render request', async () => {
+    const listing = makeListing();
+    fetchPublicListing.mockResolvedValueOnce(listing).mockResolvedValueOnce({ ...listing, title: 'Updated listing' });
+    fetchListingVersions.mockResolvedValue([]);
+    const params = Promise.resolve({ slug: listing.slug });
+
+    for (const title of [listing.title, 'Updated listing']) {
+      const [metadata, page] = await renderRequestCache.run(new Map(), () =>
+        Promise.all([generateMetadata({ params }), ListingDetailPage({ params })]));
+      expect(metadata.title).toBe(title);
+      expect(renderToStaticMarkup(page)).toContain(title);
+    }
+    expect(fetchPublicListing).toHaveBeenCalledTimes(2);
+  });
+
+  it('handles the shared failed fetch separately for metadata and the page', async () => {
+    fetchPublicListing.mockRejectedValue(new ListingUnavailable(410));
+    const params = Promise.resolve({ slug: 'test-dataset' });
+
+    await renderRequestCache.run(new Map(), () => Promise.all([
+      expect(generateMetadata({ params })).resolves.toEqual({ title: 'Not Found' }),
+      expect(ListingDetailPage({ params })).rejects.toThrow('NEXT_NOT_FOUND'),
+    ]));
+    expect(fetchPublicListing).toHaveBeenCalledExactlyOnceWith('test-dataset', null);
+  });
+
+  it.each([
+    { versions: [] },
+    { versions: [{ id: 'version-1' }] },
+  ])('starts the gated access-window read without waiting for documents (versions: $versions)', async ({ versions }) => {
+    const listing = makeListing();
+    const documents = deferred<ListingDocument[]>();
+    const versionRows = deferred<typeof versions>();
+    fetchPublicListing.mockResolvedValue(listing);
+    fetchPublicListingDocuments.mockReturnValue(documents.promise);
+    fetchListingVersions.mockReturnValue(versionRows.promise);
+    fetchListingAccessWindowDays.mockResolvedValue(30);
+
+    const page = ListingDetailPage({ params: Promise.resolve({ slug: listing.slug }) });
+    try {
+      await vi.waitFor(() => {
+        expect(fetchPublicListingDocuments).toHaveBeenCalledWith(listing.id);
+        expect(fetchListingVersions).toHaveBeenCalledWith(listing.id);
+      });
+      expect(fetchListingAccessWindowDays).not.toHaveBeenCalled();
+      versionRows.resolve(versions);
+      if (versions.length) {
+        await vi.waitFor(() => expect(fetchListingAccessWindowDays).toHaveBeenCalledExactlyOnceWith(listing.id, null));
+      }
+    } finally {
+      versionRows.resolve([]);
+      documents.resolve([]);
+      await page;
+    }
+    expect(fetchListingAccessWindowDays).toHaveBeenCalledTimes(versions.length);
   });
 
   it('uses the same successful full read for the page and metadata without reading the listing again', async () => {
@@ -298,6 +383,24 @@ async function renderPage(listing: ListingDetail | null, versions: ListingVersio
   });
   return renderToStaticMarkup(element);
 }
+
+describe('Listings breadcrumb', () => {
+  it.each([
+    ['https://ai.market/listings?category=science&min_price=5&sort=price-asc', '/listings?category=science&min_price=5&sort=price-asc'],
+    ['https://ai.market/search?q=rain%20%26%20wind&data_type=csv', '/search?q=rain%20%26%20wind&data_type=csv'],
+    ['https://ai.market/find-data?category=science', '/find-data?category=science'],
+    ['https://ai.market.example/listings?category=science', '/listings'],
+    ['http://ai.market/search?q=rain', '/listings'],
+    ['https://ai.market/listings/other?category=science', '/listings'],
+    ['not a URL', '/listings'],
+    [null, '/listings'],
+  ])('links from referrer %s to %s', async (referrer, href) => {
+    vi.mocked(headers).mockResolvedValueOnce(new Headers(referrer ? { referer: referrer } : undefined));
+    document.body.innerHTML = await renderPage(makeListing());
+
+    expect(within(document.body).getByRole('link', { name: 'Listings' }).getAttribute('href')).toBe(href);
+  });
+});
 
 describe('listing UUID canonical redirect', () => {
   beforeEach(() => {
@@ -547,7 +650,7 @@ describe('real public listing route sample composition', () => {
       expect(within(report).getByText('Published scan attestation.')).toBeTruthy();
       expect(page.queryByText('The seller can request a verified scan of this data.', { exact: true })).toBeNull();
       if (route === 'approved Workspace') {
-        expect(page.getByTitle('Seller-approved listing')).toBeTruthy();
+        expect(page.queryByTitle('Seller-approved listing')).toBeNull();
       }
     },
   );
@@ -594,7 +697,7 @@ describe('real public listing route sample composition', () => {
       expect(schemaBlock.contains(samples[0])).toBe(false);
       expect(schemaBlock.compareDocumentPosition(samples[0]) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
       if (route === 'approved Workspace') {
-        expect(page.getByTitle('Seller-approved listing')).toBeTruthy();
+        expect(page.queryByTitle('Seller-approved listing')).toBeNull();
       }
     },
   );
@@ -736,7 +839,7 @@ describe('ListingDetailPage Dataset JSON-LD', () => {
     expect(buyButtonProps).toHaveBeenLastCalledWith(expect.objectContaining({ downloadDescription: label }));
   });
 
-  it('shows the absent-findings advisory on a paid listing without disabling purchase', async () => {
+  it('puts Ask a Question first in the sidebar, followed by the paid listing advisory', async () => {
     const html = await renderPage(makeListing({
       pricing: { price: 25, pricing_type: 'one_time', subscription_price_monthly: null },
       scan_findings: null,
@@ -748,9 +851,16 @@ describe('ListingDetailPage Dataset JSON-LD', () => {
     expect(html).not.toContain('Trust Level');
     expect(html).not.toContain('Not scored');
     expect(html).toContain('The seller can request a verified scan of this data.');
-    expect(html).toContain('Review before buying');
-    expect(html).toMatch(/<a href="#ask-a-question"[^>]*>Ask a question about this listing<\/a>/);
-    expect(html).toContain('No active scan findings are published for this listing');
+    const container = document.createElement('div');
+    container.innerHTML = html;
+    const page = within(container);
+    const inquiry = page.getByRole('heading', { name: 'Ask a Question' }).parentElement!;
+    const advisory = page.getByText('Review before buying', { exact: true }).closest('aside');
+    expect(advisory).not.toBeNull();
+    expect(inquiry.parentElement?.firstElementChild).toBe(inquiry);
+    expect(inquiry.nextElementSibling?.firstElementChild).toBe(advisory);
+    expect(advisory?.textContent).toContain('No active scan findings are published for this listing');
+    expect(advisory?.textContent).not.toMatch(/Ask a question about this listing|If you’re signed out|scroll down/i);
     expect(html.toLowerCase()).not.toContain('quality score');
     expect(html).toContain('<button type="button">Buy</button>');
   });
@@ -791,15 +901,19 @@ describe('ListingDetailPage Dataset JSON-LD', () => {
 
 describe('approved Workspace presentation',()=>{
   beforeEach(()=>{fetchPublicListing.mockReset();fetchListingVersions.mockReset();buyButtonProps.mockClear();});
-  it.each(['seller-listing-review-v2','seller-listing-review-v3','seller-listing-review-v4'] as const)('uses the exact %s approved document in an inert frame',async(presentation_version)=>{
+  it.each(['seller-listing-review-v2','seller-listing-review-v3','seller-listing-review-v4'] as const)('keeps the public page free of %s evidence when display HTML is missing',async(presentation_version)=>{
     const {createHash}=await import('node:crypto');
     const rendered_html='<!doctype html><html><body><h1>Approved title</h1><p>**literal text**</p></body></html>';
     const listing=makeListing({approved_presentation:{presentation_version,rendered_html,
       render_hash:createHash('sha256').update(rendered_html).digest('hex')}});
-    const html=await renderPage(listing);
-    expect(html).toContain('title="Seller-approved listing"');
-    expect(html).toContain('sandbox=""');expect(html).toContain('referrerPolicy="no-referrer"');
-    expect(html).toContain('**literal text**');expect(html).not.toContain('class="prose prose-sm');
+    const container = document.createElement('div');
+    container.innerHTML = await renderPage(listing);
+    const page = within(container);
+    expect(within(page.getByRole('navigation')).getByText(listing.title)).toBeTruthy();
+    expect(page.queryByText('Original seller-approved version')).toBeNull();
+    expect(page.queryByText('Original seller-approved listing evidence')).toBeNull();
+    expect(container.querySelector('iframe')).toBeNull();
+    expect(container.innerHTML).not.toContain('**literal text**');
   });
   it('rejects an unknown presentation version even with a valid digest',async()=>{
     const {createHash}=await import('node:crypto');
@@ -1123,13 +1237,16 @@ it.each([
   expect(html.includes('The licensor&#x27;s legal identity is recorded in the signed licence held by ai.market.')).toBe(showLicensor);
 });
 
-it('shows the licensor attribution for a seller listing with a custom licence', async () => {
+it.each([
+  { description: 'no summary', summary: [] },
+  { description: 'a summary that names the seller', summary: ['Synthetic Data Co. grants internal use of this dataset.'] },
+])('shows field-specific licensor attribution for a custom licence with $description', async ({ summary }) => {
   const sha256 = 'a'.repeat(64);
   const license = {
     code: 'custom' as const,
     version: '1.0',
     params: { ai_training: true },
-    summary: [],
+    summary,
     full_text_url: `/licenses/custom/${sha256}`,
     download_url: `/licenses/custom/${sha256}?download=1`,
     sha256,
@@ -1139,6 +1256,7 @@ it('shows the licensor attribution for a seller listing with a custom licence', 
   const html = await renderPage(makeListing({ license }));
   expect(html).toContain('Licensor: verified seller via ai.market');
   expect(html).toContain('The licensor&#x27;s legal identity is recorded in the signed licence held by ai.market.');
+  expect(html).toContain('In your licence record, the seller field refers to the seller by order number.');
 });
 
 it('uses the same UTC Published date in the header and version card near midnight',async()=>{
@@ -1220,6 +1338,14 @@ describe('USDC request placement on the public listing', () => {
     expect(usdcRequestProps).not.toHaveBeenCalled();
   });
 
+  it.each([false, true])('disables new purchases despite a stale purchasable flag with version panel=%s', async versioned => {
+    const listing = makeListing({ purchasable: true, purchase_hold_reason: 'listing_publication_unavailable' });
+    const versions: ListingVersion[] = versioned ? [{ version_id: 'v1', version_label: 'v1', published_at: '2026-06-01T00:00:00Z', object_count: 1, total_size_bytes: 100, status: 'active' }] : [];
+    await renderPage(listing, versions);
+    expect(buyButtonProps).toHaveBeenCalledOnce();
+    expect(buyButtonProps.mock.calls[0][0].disabledReason).toBe('This listing is currently unavailable for new purchases.');
+  });
+
   it('omits the request while seller terms are pending', async () => {
     await renderPage(makeListing({ license_status: 'pending_seller_terms', pricing: { price: 10000, pricing_type: 'one_time', subscription_price_monthly: null } }));
     expect(usdcRequestProps).not.toHaveBeenCalled();
@@ -1243,21 +1369,19 @@ describe('USDC request placement on the public listing', () => {
 });
 
 describe('S1922 actual current public rendering',()=>{
-  it.each([0,1,2])('renders backend correction template %s with platform title, original evidence and current label',async index=>{
+  it.each([0,1,2])('renders the current label for backend correction template %s without an evidence preview',async index=>{
     const {default:wire}=await import('@/tests/fixtures/s1922-backend-wire.json');
     const c=wire.public[index].corrected;
     const html=await renderPage(makeListing({id:c.listing_id,approved_presentation:c as ListingDetail['approved_presentation'],license:c.license_label,
       license_display:{license_label:c.license_label,provenance:c.provenance,correction_id:c.correction_id,correction_digest:c.correction_digest}} as Partial<ListingWithSamples>));
     const container=document.createElement('div');container.innerHTML=html;
-    const frame=container.querySelector('iframe[title="Listing with platform-corrected licence display"]');
-    expect(frame?.getAttribute('srcdoc')).toBe(c.rendered_html);
-    expect(frame?.getAttribute('sandbox')).toBe('');
     expect(container.textContent).toContain(CORRECTION_NOTICE_BUYER);
     expect(container.querySelector('details')).toBeNull();
     expect(container.textContent?.split(CORRECTION_NOTICE_BUYER)).toHaveLength(2);
-    expect(container.querySelector('iframe[title="Seller-approved listing"]')).toBeNull();
+    expect(container.querySelector('iframe')).toBeNull();
+    expect(within(container).queryByText('Original seller-approved listing evidence')).toBeNull();
   });
-  it('refuses partial or foreign correction HTML before producing an iframe',async()=>{
+  it('refuses partial or foreign corrections before rendering the page',async()=>{
     const {default:wire}=await import('@/tests/fixtures/s1922-backend-wire.json');
     const c=wire.public[2].corrected;
     for(const approved of [{...c,correction_digest:undefined},{...c,listing_id:'ffffffff-ffff-ffff-ffff-ffffffffffff'},{...c,rendered_html:'unsafe'}]){
@@ -1296,17 +1420,16 @@ describe('C4 Documentation page integration', () => {
     expect(docs.querySelector('strong')?.textContent).toBe('RENDER');
     expect(fetchPublicListingDocuments).toHaveBeenLastCalledWith('listing-1');
   });
-  it.each(['seller-listing-review-v2', 'seller-listing-review-v3'] as const)('keeps documents outside approved %s HTML', async presentation_version => {
+  it.each(['seller-listing-review-v2', 'seller-listing-review-v3'] as const)('places documentation after the approved %s description', async presentation_version => {
     const {createHash} = await import('node:crypto');
     const rendered_html = '<html><body><h1>Approved presentation</h1></body></html>';
     fetchPublicListingDocuments.mockResolvedValue([documentFixture()]);
     document.body.innerHTML = await renderPage(makeListing({approved_presentation: {
       presentation_version, rendered_html, render_hash: createHash('sha256').update(rendered_html).digest('hex'),
+      approved_display_html: '<p>Approved description</p>', presentation_display_version: 'approved-display-v1',
     }}));
     const docs = within(document.body).getByRole('region', {name: 'Documentation'});
-    const iframe = document.querySelector('iframe')!;
-    expect(iframe.getAttribute('srcdoc')).not.toContain('Technical guide');
-    expect(iframe.compareDocumentPosition(docs) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(docs.previousElementSibling?.textContent).toBe('Approved description');
     expect(docs.querySelector('iframe')).toBeNull();
   });
   it('keeps the legacy no-documents page unchanged', async () => {
@@ -1373,7 +1496,7 @@ describe('S1950 approved description display', () => {
       }
     });
 
-  it.each([false, true])('renders formatted description through the normal path with collapsed immutable evidence (corrected: %s)', async corrected => {
+  it.each([false, true])('renders the formatted listing without seller-approved evidence (corrected: %s)', async corrected => {
     const {default: wire} = await import('@/tests/fixtures/s1922-backend-wire.json');
     const fixture = wire.public[2];
     const presentation = corrected ? fixture.corrected : fixture.original;
@@ -1390,16 +1513,15 @@ describe('S1950 approved description display', () => {
     expect(description?.querySelectorAll('ul li')).toHaveLength(2);
     expect(description?.querySelector('ol li')?.textContent).toBe('First step');
     expect(description?.firstElementChild?.className).not.toContain('whitespace-pre-wrap');
-    const details = container.querySelector('details');
-    const heading = within(container).getByRole('heading', {level: 1, name: listing.title});
+    const page = within(container);
+    const heading = page.getByRole('heading', {level: 1, name: listing.title});
     expect(container.querySelectorAll('h1')).toHaveLength(1);
     expect(heading.closest('details')).toBeNull();
-    expect(within(container).getByText('Business').closest('details')).toBeNull();
-    expect(within(container).getByText('test').closest('details')).toBeNull();
-    expect(details?.querySelector('summary')?.textContent).toBe('Original seller-approved version');
-    expect(details?.hasAttribute('open')).toBe(false);
-    expect(details?.querySelector('iframe')?.getAttribute('srcdoc')).toBe(presentation.rendered_html);
-    expect(details?.querySelector('iframe')?.getAttribute('sandbox')).toBe('');
+    expect(page.getByText('Business').closest('details')).toBeNull();
+    expect(page.getByText('test').closest('details')).toBeNull();
+    expect(page.queryByText('Original seller-approved version')).toBeNull();
+    expect(page.queryByText('Original seller-approved listing evidence')).toBeNull();
+    expect(container.querySelector('iframe')).toBeNull();
     expect(container.textContent?.split(CORRECTION_NOTICE_BUYER)).toHaveLength(corrected ? 2 : 1);
   });
 

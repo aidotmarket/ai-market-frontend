@@ -35,6 +35,20 @@ export function parseOrderDetail(data: BuyerOrderDetail & {amount_cents?: number
   };
 }
 
+export interface SellerMoneyStatement {
+  R: number | null;
+  fee_snapshot_state: string | null;
+  net_transfer_cents: number;
+  provider_ids: { transfer_id: string | null };
+}
+
+export async function getSellerMoneyStatement(orderId: string, signal: AbortSignal): Promise<SellerMoneyStatement> {
+  const res = await api.get<{ seller_statement: SellerMoneyStatement }>(
+    `/orders/${encodeURIComponent(orderId)}/money-statement`, { ...privateReadOptions, signal },
+  );
+  return res.data.seller_statement;
+}
+
 export async function getOrderEvents(orderId: string): Promise<OrderEvent[]> {
   const res = await api.get<OrderEvent[]>(`/orders/${encodeURIComponent(orderId)}/events`, privateReadOptions);
   return res.data;

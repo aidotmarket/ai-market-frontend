@@ -1,6 +1,7 @@
 import { api } from './client';
 import { useAuthStore } from '@/store/auth';
-import { authSessionOwner, assertAuthSessionOwner } from '@/lib/auth-session-owner';
+import { accessTokenSessionClaims, authSessionOwner, assertAuthSessionOwner } from '@/lib/auth-session-owner';
+import { privateReadOptions } from './privateReads';
 import type {
   DataRequestListItem,
   DataRequestDetail,
@@ -34,6 +35,11 @@ export async function updateDataRequest(
 
 export async function publishDataRequest(requestId: string): Promise<DataRequestDetail> {
   const res = await api.post<DataRequestDetail>(`/data-requests/${encodeURIComponent(requestId)}/publish`);
+  return res.data;
+}
+
+export async function renewDataRequest(requestId: string): Promise<DataRequestDetail> {
+  const res = await api.post<DataRequestDetail>(`/data-requests/${encodeURIComponent(requestId)}/renew`);
   return res.data;
 }
 
@@ -105,10 +111,18 @@ export interface MyDataRequestsPage {
   per_page: number;
 }
 
-export async function getMyDataRequestsPage(page = 1): Promise<MyDataRequestsPage> {
+export async function getMyDataRequestsPage(page = 1, accountId?: string): Promise<MyDataRequestsPage> {
+  const owner = authSessionOwner();
   const res = await api.get<MyDataRequestsPage>('/data-requests', {
+    ...privateReadOptions,
     params: { mine: true, page, per_page: 20 },
   });
+  assertAuthSessionOwner(owner);
+  if (accountId) {
+    const bearer = res.config.headers.get('Authorization');
+    const token = typeof bearer === 'string' && bearer.startsWith('Bearer ') ? bearer.slice(7) : null;
+    if (accessTokenSessionClaims(token)?.sub !== accountId) throw new Error('Data request owner changed');
+  }
   return res.data;
 }
 

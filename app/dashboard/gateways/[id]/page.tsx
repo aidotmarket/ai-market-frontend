@@ -356,6 +356,7 @@ function GatewayDetail({ id }: { id: string }) {
     <Link href="/dashboard/gateways" className="underline">View gateways</Link>
   </div>;
   const sortedMessages = [...messages].sort((a, b) => a.seq - b.seq);
+  const removed = gateway.status === 'revoked' || gateway.blockers.some(blocker => blocker.code === 'gateway_revoked');
   return <div className="min-w-0 space-y-8 [overflow-wrap:anywhere]">
     <VectoraizImport mode="gateway" gatewayId={id} />
     <Link href="/dashboard/gateways" className="text-indigo-700 underline">Back to gateways</Link>
@@ -363,7 +364,12 @@ function GatewayDetail({ id }: { id: string }) {
       <details><summary>Gateway details for your IT team</summary><p>Installed version {gateway.version ?? 'unknown'}. Minimum supported version {gateway.minimum_version}.</p></details>
     </header>
     {error && <p role="alert" className="text-red-700">{error}</p>}
-    {showChecklist ? <OnboardingChecklist gatewayId={id} files={files} refreshVersion={checklistRefresh} canRetry={gateway.status !== 'revoked'}
+    {removed ? (
+      <section>
+        <h2 className="text-xl font-semibold">Readiness</h2>
+        <p>{blockerMessage({ code: 'gateway_revoked' }, files)}</p>
+      </section>
+    ) : showChecklist ? <OnboardingChecklist gatewayId={id} files={files} refreshVersion={checklistRefresh}
       onExposureLost={loseExposure} onIdentityActionRequired={setIdentityActionRequired} /> :
       <section><h2 className="text-xl font-semibold">Readiness</h2>{gateway.blockers.length ? <ul className="list-disc pl-6">{gateway.blockers.map((blocker, index) => <li key={`${blocker.code}-${blocker.file_id ?? index}`}>{blockerMessage(blocker, files)}</li>)}</ul> : <p>Choose files below to create a draft.</p>}</section>}
     {gateway.status !== 'revoked' && <>

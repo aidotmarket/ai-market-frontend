@@ -3,6 +3,7 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { within } from '@testing-library/react';
+import { headers } from 'next/headers';
 import type { ListingDetail, PublicSourceReference } from '@/types';
 import { renderListingMetadataHead } from '@/tests/listingMetadataHead';
 import { listingSummaryCases } from '@/tests/listingSummaryFixture';
@@ -80,6 +81,15 @@ beforeEach(() => {
   document.body.innerHTML = '';
 });
 describe('public-source reference route', () => {
+  it.each([
+    ['https://ai.market/search?q=emissions&data_type=csv', '/search?q=emissions&data_type=csv'],
+    ['https://ai.market.example/search?q=emissions&data_type=csv', '/listings'],
+  ])('sets the Listings breadcrumb from referrer %s to %s', async (referrer, href) => {
+    vi.mocked(headers).mockResolvedValueOnce(new Headers({ referer: referrer }));
+    const page = await render();
+    expect(page.getByRole('link', { name: 'Listings' }).getAttribute('href')).toBe(href);
+  });
+
   it('keeps external attribution alone even with a seller presentation in the payload', async () => {
     const page = await render(fixture({ publisher: {
       schema_version: 'seller-presentation-v1', kind: 'marketplace', display_name: 'Synthetic seller business',
@@ -160,7 +170,7 @@ describe('public-source reference route', () => {
     { emitJsonLd: true, noindex: true },
   ])('honors instructions component JSON-LD controls %j', ({ emitJsonLd, noindex }) => {
     document.body.innerHTML = renderToStaticMarkup(<PublicSourceReferencePage
-      listing={fixture({ public_reference: instructionsReference, noindex })} emitJsonLd={emitJsonLd}
+      listing={fixture({ public_reference: instructionsReference, noindex })} reference={instructionsReference} emitJsonLd={emitJsonLd} breadcrumbHref="/listings"
     />);
     expect(document.querySelector('script[type="application/ld+json"]')).toBeNull();
     expect(within(document.body).getByRole('link', { name: instructionsReference.label }).getAttribute('href')).toBe(instructionsReference.url);
@@ -229,7 +239,7 @@ describe('public-source reference route', () => {
     expect(api.fetchListingAccessWindowDays).not.toHaveBeenCalled();
   });
 
-  it.each([{ fulfillment_type: 'platform_download' }, { pricing: { price: 10 } }, { purchasable: true }, { purchase_hold_reason: null }])('fails closed for inconsistent contract %j', async overrides => {
+  it.each([{ fulfillment_type: 'platform_download' }, { pricing: { price: 10 } }, { purchasable: true }, { purchase_hold_reason: null }, { purchase_hold_reason: 'listing_publication_unavailable' }])('fails closed for inconsistent contract %j', async overrides => {
     const page = await render(fixture(overrides));
     expect(page.getByRole('status').textContent).toContain('Public source reference unavailable');
     expect(forbidden).not.toHaveBeenCalled();

@@ -7,7 +7,7 @@ import { companyEnrollmentOffered } from '@/components/CompanyAuthenticator';
 import { useEffect, useLayoutEffect, useState, useCallback, useRef } from 'react';
 import Link from 'next/link';
 import { useAuthStore } from '@/store/auth';
-import { authSessionOwner } from '@/lib/auth-session-owner';
+import { authSessionOwner, subscribeAuthSessionOwner } from '@/lib/auth-session-owner';
 import {
   getConnectStatus,
   getConnectOnboarding,
@@ -30,6 +30,7 @@ import type { BuyerOrder, SellerStats } from '@/types';
 import { orderStatusPresentation } from '@/lib/order-status';
 import { AxiosError } from 'axios';
 import TotpQrCode from '@/components/TotpQrCode';
+import InternationalPayoutRequest from './InternationalPayoutRequest';
 
 type TwoFactorFlow = 'idle' | 'showing_qr' | 'verifying' | 'showing_backup_codes';
 
@@ -54,13 +55,19 @@ function OverviewVisit({ identity, retireVisit }: { identity: string; retireVisi
     const current = { active: true };
     lifetime.current = current;
     setOwner(current);
-    const unsubscribe = useAuthStore.subscribe(state => {
-      if (current.active && overviewIdentity(state) !== identity) {
+    const retireIfIdentityChanged = () => {
+      if (current.active && overviewIdentity(useAuthStore.getState()) !== identity) {
         current.active = false;
         retireVisit();
       }
-    });
-    return () => { current.active = false; unsubscribe(); };
+    };
+    const unsubscribe = useAuthStore.subscribe(retireIfIdentityChanged);
+    const unsubscribeOwner = subscribeAuthSessionOwner(retireIfIdentityChanged);
+    return () => {
+      current.active = false;
+      unsubscribe();
+      unsubscribeOwner();
+    };
   }, [identity, retireVisit]);
   const isOwner = useCallback(() => {
     const state = useAuthStore.getState();
@@ -642,6 +649,14 @@ function OverviewVisit({ identity, retireVisit }: { identity: string; retireVisi
                     >
                       {connecting ? 'Connecting...' : isStripeConnected ? 'Resume Stripe setup' : 'Connect Stripe'}
                     </button>
+                  )}
+                  {sellerSecurityReady && !payoutsEnabled && (
+                    <section aria-labelledby="outside-stripe-countries" className="mt-4 border-t border-indigo-200 pt-4 text-sm">
+                      <h3 id="outside-stripe-countries" className="font-semibold text-gray-900">Outside Stripe-supported countries?</h3>
+                      <p className="mt-1 text-gray-600">You can publish now from your own cloud storage and set up payouts later. Published listings appear in search and can receive buyer inquiries. Checkout opens once payouts are set up.</p>
+                      <Link href="/dashboard/seller-workspace" className="mt-1 inline-flex min-h-11 items-center text-indigo-700 underline">Connect cloud storage</Link>
+                      <InternationalPayoutRequest isOwner={isOwner} />
+                    </section>
                   )}
                 </div>
               </div>

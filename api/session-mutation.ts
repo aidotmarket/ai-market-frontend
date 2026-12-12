@@ -71,7 +71,7 @@ export function sessionMutationError(error: unknown): string | null {
     ? 'Please refresh the page and try again.' : null;
 }
 
-type SessionPostOptions = Pick<AxiosRequestConfig, 'timeout' | 'adapter' | 'responseType'> & { signal?: AbortSignal };
+type SessionPostOptions = Pick<AxiosRequestConfig, 'timeout' | 'adapter' | 'responseType' | 'fetchOptions' | 'validateStatus'> & { signal?: AbortSignal };
 export async function postSessionMutation<T>(path: string, body: object, assertAdmission?: (headers: SessionHeaders) => void, refresh?: SessionRefreshAdapter, onDispatch?: () => void, options?: SessionPostOptions): Promise<T> {
   const owner = authSessionOwner();
   // Recovery admission and evidence must never rotate implicitly or replay.

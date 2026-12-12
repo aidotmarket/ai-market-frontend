@@ -80,15 +80,22 @@ describe('MarketplaceSearchExperience', () => {
       return render(<MarketplaceSearchExperience mode="search" />);
     }
 
-    it('offers a correction and request links above related results while preserving active filters', () => {
+    it('shows marketplace price bounds in listing card currency format', () => {
+      renderSearch('weather', 'direct_matches', { facets: { price: { min: 0, max: 60000 } } });
+
+      expect(screen.getByText('Marketplace range: $0.00 to $60,000.00')).toBeTruthy();
+    });
+
+    it('offers a correction and request links above other marketplace datasets while preserving active filters', () => {
       const filters = { category: 'science', min_price: '5', max_price: '30', data_type: 'csv', sort: 'price-asc' };
       mocks.searchParams = new URLSearchParams({ ...filters, page: '2', per_page: '12', offset: '12' });
       const view = renderSearch('climte data', 'suggestions_only', { suggestedQuery: 'climate data' });
 
-      expect(screen.getByText('No datasets matched "climte data"')).toBeTruthy();
-      expect(screen.getByRole('link', { name: 'Post a data request' }).getAttribute('href')).toBe('/requests/new');
+      expect(screen.getByText('No exact matches for "climte data"')).toBeTruthy();
+      expect(screen.getByRole('link', { name: 'Post a data request' }).getAttribute('href')).toBe('/requests/new#q=climte%20data');
       expect(screen.getByRole('link', { name: 'Browse data requests' }).getAttribute('href')).toBe('/requests');
-      expect(screen.getByRole('heading', { name: 'Related datasets you might consider' })).toBeTruthy();
+      expect(screen.getByRole('heading', { name: 'Other datasets in the marketplace' })).toBeTruthy();
+      expect(screen.queryByText(/\d+ (result|suggestion)/)).toBeNull();
       expect(mocks.replace).not.toHaveBeenCalled();
 
       fireEvent.click(screen.getByRole('button', { name: 'Did you mean "climate data"?' }));
@@ -99,29 +106,69 @@ describe('MarketplaceSearchExperience', () => {
 
       mocks.searchParams = url.searchParams;
       view.rerender(<MarketplaceSearchExperience mode="search" />);
-      expect(mocks.useSearchListings).toHaveBeenLastCalledWith({ q: 'climate data', category: 'science', minPrice: 5, maxPrice: 30 });
+      expect(mocks.useSearchListings).toHaveBeenLastCalledWith({ q: 'climate data', category: 'science', minPrice: 5, maxPrice: 30, dataType: 'csv' });
+      expect(screen.getByText('No exact matches for "climate data"')).toBeTruthy();
+      expect(screen.getByRole('heading', { name: 'Other datasets in the marketplace' })).toBeTruthy();
     });
 
-    it('puts a separate no-match banner before related cards without a query correction', () => {
-      renderSearch('historical weather', 'suggestions_only');
+    it('places the no-match summary before other marketplace datasets without a query correction', () => {
+      renderSearch('historical weather', 'suggestions_only', { total: 17 });
 
-      const banner = screen.getByText('No datasets matched "historical weather"');
-      const heading = screen.getByRole('heading', { name: 'Related datasets you might consider' });
+      const banner = screen.getByText('No exact matches for "historical weather"');
+      const heading = screen.getByRole('heading', { name: 'Other datasets in the marketplace' });
       const card = screen.getByTestId('listing-card');
       expect(banner.compareDocumentPosition(heading) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
       expect(heading.compareDocumentPosition(card) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(screen.queryByText(/\d+ (result|suggestion)/)).toBeNull();
       expect(screen.queryByRole('button', { name: /Did you mean/ })).toBeNull();
     });
 
     it('offers request and catalog recovery when no datasets match', () => {
       renderSearch('precipitation', 'no_matches', { items: [], total: 0 });
 
-      expect(screen.getByText('No datasets matched "precipitation"')).toBeTruthy();
-      expect(screen.getByRole('link', { name: 'Post a data request' }).getAttribute('href')).toBe('/requests/new');
+      expect(screen.getByText('No exact matches for "precipitation"')).toBeTruthy();
+      expect(screen.getByRole('link', { name: 'Post a data request' }).getAttribute('href')).toBe('/requests/new#q=precipitation');
       expect(screen.getByRole('link', { name: 'Browse data requests' }).getAttribute('href')).toBe('/requests');
       expect(screen.getByRole('link', { name: 'Browse all marketplace listings' }).getAttribute('href')).toBe('/listings');
-      expect(screen.queryByRole('heading', { name: 'Related datasets you might consider' })).toBeNull();
+      expect(screen.queryByRole('heading', { name: 'Other datasets in the marketplace' })).toBeNull();
       expect(screen.queryByTestId('listing-card')).toBeNull();
+    });
+
+    it.each(['offset=12', 'page=2', 'cursor=next'])('avoids a zero-match claim for a later page (%s)', (paging) => {
+      mocks.searchParams = new URLSearchParams(paging);
+      renderSearch('LiDAR & Terrain?', 'no_matches', { items: [], total: 0 });
+      expect(screen.getByText('No data on this page')).toBeTruthy();
+      expect(screen.queryByText(/No exact matches/)).toBeNull();
+      const request = screen.getByRole('link', { name: 'Post a data request' });
+      expect(request.getAttribute('href')).toBe('/requests/new#q=LiDAR%20%26%20Terrain%3F');
+      expect(request.getAttribute('referrerpolicy')).toBe('no-referrer');
+    });
+
+    it('links to the blank form for empty browsing', () => {
+      renderSearch('', undefined, { items: [], total: 0, semanticMode: false });
+      expect(screen.getByRole('link', { name: 'Post a data request' }).getAttribute('href')).toBe('/requests/new');
+    });
+
+    it('offers the submitted query for a filtered empty display or sparse footer and hides the link during transition', () => {
+      mocks.searchParams = new URLSearchParams({ data_type: 'json' });
+      const view = renderSearch('LiDAR %#&=', 'direct_matches');
+      const requestLink = () => screen.getByRole('link', { name: 'Post a data request' }).getAttribute('href');
+      expect(screen.getByText('No data matches these filters')).toBeTruthy();
+      expect(requestLink()).toBe('/requests/new#q=LiDAR%20%25%23%26%3D');
+
+      mocks.searchParams = new URLSearchParams({ q: 'LiDAR %#&=', data_type: 'csv' });
+      view.rerender(<MarketplaceSearchExperience mode="search" />);
+      expect(screen.getByText(/Not what you need/)).toBeTruthy();
+      expect(requestLink()).toBe('/requests/new#q=LiDAR%20%25%23%26%3D');
+
+      mocks.searchParams = new URLSearchParams({ q: 'New Query' });
+      const previous = mocks.useSearchListings.getMockImplementation()!();
+      mocks.useSearchListings.mockReturnValue({ ...previous, isLoading: true });
+      view.rerender(<MarketplaceSearchExperience mode="search" />);
+      expect(screen.queryByRole('link', { name: 'Post a data request' })).toBeNull();
+      mocks.useSearchListings.mockReturnValue({ ...previous, items: [], total: 0, matchState: 'no_matches' });
+      view.rerender(<MarketplaceSearchExperience mode="search" />);
+      expect(requestLink()).toBe('/requests/new#q=New%20Query');
     });
 
     it('shows calm 429 copy, hides the result count, and enables Retry when the cooldown ends', async () => {
@@ -134,7 +181,7 @@ describe('MarketplaceSearchExperience', () => {
       expect(screen.getByRole('status').textContent).toContain('Too many searches. Try again in a moment.');
       expect(screen.queryByText('Something went wrong')).toBeNull();
       expect(screen.queryByText('0 results')).toBeNull();
-      expect(screen.queryByText('No datasets matched "climate data"')).toBeNull();
+      expect(screen.queryByText('No exact matches for "climate data"')).toBeNull();
       const retry = screen.getByRole<HTMLButtonElement>('button', { name: 'Retry' });
       await act(async () => { await vi.advanceTimersByTimeAsync(29_999); });
       expect(retry.disabled).toBe(true);
@@ -150,7 +197,7 @@ describe('MarketplaceSearchExperience', () => {
     it('offers a query correction even when there are no suggestion cards', () => {
       renderSearch('climte data', 'no_matches', { items: [], total: 0, suggestedQuery: 'climate data' });
 
-      expect(screen.getByText('No datasets matched "climte data"')).toBeTruthy();
+      expect(screen.getByText('No exact matches for "climte data"')).toBeTruthy();
       fireEvent.click(screen.getByRole('button', { name: 'Did you mean "climate data"?' }));
       expect(mocks.replace).toHaveBeenCalledExactlyOnceWith('/search?category=finance&q=climate+data');
     });
@@ -161,8 +208,8 @@ describe('MarketplaceSearchExperience', () => {
       expect(screen.getByText('Data results for "climate data"')).toBeTruthy();
       expect(screen.getByText('1 result')).toBeTruthy();
       expect(screen.getByTestId('listing-card').getAttribute('data-listing-id')).toBe('weather');
-      expect(screen.queryByText(/No datasets matched/)).toBeNull();
-      expect(screen.queryByRole('heading', { name: 'Related datasets you might consider' })).toBeNull();
+      expect(screen.queryByText(/No exact matches for/)).toBeNull();
+      expect(screen.queryByRole('heading', { name: 'Other datasets in the marketplace' })).toBeNull();
     });
   });
 
@@ -349,7 +396,7 @@ describe('MarketplaceSearchExperience', () => {
       expect(screen.getByText('Loading results...')).toBeTruthy();
       expect(screen.queryByText(/0 (results|suggestions)/)).toBeNull();
       expect(screen.queryByText('No data found')).toBeNull();
-      expect(screen.queryByText(/No datasets matched/)).toBeNull();
+      expect(screen.queryByText(/No exact matches for/)).toBeNull();
       expect(screen.queryByText(/Try adjusting the search text or filters/)).toBeNull();
 
       mocks.useSearchListings.mockReturnValue({
@@ -367,7 +414,7 @@ describe('MarketplaceSearchExperience', () => {
       expect(screen.getByText(`${count} ${noun}${count === 1 ? '' : 's'} filtered to JSON`)).toBeTruthy();
       expect(screen.queryAllByTestId('listing-card')).toHaveLength(count);
       if (count === 0) {
-        expect(screen.getByText(semanticMode ? 'No datasets matched "traffic"' : 'No data found')).toBeTruthy();
+        expect(screen.getByText(semanticMode ? 'No exact matches for "traffic"' : 'No data found')).toBeTruthy();
         expect(screen.getByText(/Try adjusting the search text or filters/)).toBeTruthy();
       } else {
         expect(screen.queryByText('No data found')).toBeNull();
@@ -422,8 +469,9 @@ describe('MarketplaceSearchExperience', () => {
       expect(screen.queryAllByTestId('listing-card')).toHaveLength(0);
       expect(screen.getByText('No matching data loaded yet')).toBeTruthy();
       expect(screen.queryByText('No data found')).toBeNull();
-      expect(screen.queryByText(/No datasets matched/)).toBeNull();
-      expect(screen.queryByRole('link', { name: 'Post a data request' })).toBeNull();
+      expect(screen.queryByText(/No exact matches for/)).toBeNull();
+      expect(screen.getByRole('link', { name: 'Post a data request' }).getAttribute('href'))
+        .toBe(semanticMode ? '/requests/new#q=traffic' : '/requests/new');
       expect(screen.getByText(/Load more results to look for matches/)).toBeTruthy();
       expect((screen.getByRole('combobox', { name: 'Data type' }) as HTMLSelectElement).value).toBe('json');
       expect(screen.getByRole('option', { name: 'JSON (0 loaded)' })).toBeTruthy();
@@ -459,7 +507,7 @@ describe('MarketplaceSearchExperience', () => {
       const state = setup({ hasNextPage: false });
       render(<MarketplaceSearchExperience mode={mode} />);
       expect(screen.getByText('0 results filtered to JSON')).toBeTruthy();
-      expect(screen.getByText(semanticMode ? 'No datasets matched "traffic"' : 'No data found')).toBeTruthy();
+      expect(screen.getByText(semanticMode ? 'No data matches these filters' : 'No data found')).toBeTruthy();
       expect(screen.getByText(/Try adjusting the search text or filters/)).toBeTruthy();
       expect(screen.queryByRole('button', { name: 'Load more' })).toBeNull();
       expect(state.fetchNextPage).not.toHaveBeenCalled();
@@ -666,12 +714,12 @@ describe('MarketplaceSearchExperience', () => {
     render(<MarketplaceSearchExperience mode="search" />);
 
     expect(screen.getByText('Describe what you need in your own words, then narrow the results with filters.')).toBeTruthy();
-    expect(screen.getByText('No datasets matched "traffic"')).toBeTruthy();
+    expect(screen.getByText('No exact matches for "traffic"')).toBeTruthy();
     const recoveryLink = screen.getByRole('link', {
       name: 'Browse all marketplace listings',
     });
     expect(recoveryLink.getAttribute('href')).toBe('/listings');
-    expect(screen.getByRole('link', { name: 'Post a data request' }).getAttribute('href')).toBe('/requests/new');
+    expect(screen.getByRole('link', { name: 'Post a data request' }).getAttribute('href')).toBe('/requests/new#q=traffic');
   });
 
   it.each([
@@ -735,7 +783,7 @@ describe('MarketplaceSearchExperience', () => {
     const requestPrompt = screen.getByText(/Not what you need\?/);
     const requestLink = within(requestPrompt).getByRole('link', { name: 'Post a data request' });
     expect(requestPrompt.textContent).toBe('Not what you need? Post a data request.');
-    expect(requestLink.getAttribute('href')).toBe('/requests/new');
+    expect(requestLink.getAttribute('href')).toBe(`/requests/new#q=${encodeURIComponent(query)}`);
     expect(cards[1].compareDocumentPosition(requestPrompt) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 });

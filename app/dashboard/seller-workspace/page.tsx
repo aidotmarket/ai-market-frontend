@@ -639,6 +639,8 @@ export default function SellerWorkspacePage() {
       <WorkspacePanel active={!estatePanel && view === 'listing'} showReloadOnError crashPanel={showSavedListing ? 'SavedListingEditor' : 'SellerListingEditor'}>{showSavedListing ? <SavedListingEditor active={!estatePanel && view === 'listing'} assistant={capabilities.listing_assistant?.enabled && capabilities.listing_assistant.status === 'available' ? listingAssistant : undefined} /> : <SellerListingEditor active={!estatePanel && view === 'listing'} assistant={capabilities?.master.enabled && capabilities.listing_assistant?.enabled && capabilities.listing_assistant.status === 'available' ? listingAssistant : undefined} />}</WorkspacePanel>
       <WorkspacePanel active={view === 'manage'}><SellerPublications active={view === 'manage'} refresh={publicationsRefresh}
         onRefreshOwnerListings={() => setOwnerListingsRefresh(value => value + 1)}
+        descriptionEdits={showSavedListing && !!capabilities?.sources?.enabled}
+        sampleConnections={capabilities?.samples?.enabled && capabilities.samples.status === 'available' ? connections : undefined}
         enabled={capabilities?.master.enabled === true && capabilities.review?.enabled === true && capabilities.review.status === 'available'} /></WorkspacePanel>
       <WorkspacePanel active={!estatePanel && view === 'review'}><SellerReview active={!estatePanel && view === 'review'} enabled={capabilities?.master.enabled === true && capabilities.review?.enabled === true && capabilities.review.status === 'available'} /></WorkspacePanel>
       <WorkspacePanel active={view === 'storage'}>

@@ -47,6 +47,9 @@ function VerifyEmailInner() {
             <p>{message}</p>
             {!continuation && <p>Return to the app you were connecting and start again.</p>}
             <Link href={continuation ? `/login?redirect=${encodeURIComponent(continuation)}` : '/login'} className="mt-4 inline-block font-medium underline">Sign in</Link>
+            <p className="mt-2">
+              <a href="/login?redirect=%2Frequests%2Fnew" className="font-medium underline">Sign in to post a data request</a>
+            </p>
           </div>
         )}
         {state === 'error' && (

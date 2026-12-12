@@ -134,3 +134,46 @@ it('DRAFT_SUPERSEDED save shows replacement guidance and reloads the current dra
  await screen.findByText(/Draft saved to your account/);
  expect(screen.queryByText(/This import was replaced by a newer import or a new listing/)).toBeNull();
 });
+
+it.each(['unchanged copy', 'edited copy', 'explicitly reconfirmed copy'] as const)(
+  'saves the original language for %s through the normal editor', async mode => {
+    const saved = { ...content, description:'Descripción original', listing_language:'es' };
+    api.readListingDraft.mockResolvedValue({version:3,content:saved,updated_at:'2026-09-07T00:00:00Z'});
+    api.saveListingDraft.mockImplementation(async (submitted, version) =>
+      ({version:version+1,content:submitted,updated_at:'2026-09-07T00:00:00Z'}));
+    renderEditor();
+    const language = await screen.findByLabelText<HTMLSelectElement>('Original listing language');
+    expect(language.value).toBe('es');
+    if (mode === 'unchanged copy') {
+      fireEvent.change(screen.getByLabelText('Your price (USD)'),{target:{value:'125'}});
+    } else {
+      fireEvent.change(screen.getByLabelText('Description'),{target:{value:'Descripción revisada'}});
+      expect(language.value).toBe('');
+      if (mode === 'explicitly reconfirmed copy') fireEvent.change(language,{target:{value:'es'}});
+    }
+    fireEvent.click(screen.getByRole('button',{name:'Save private draft'}));
+    await waitFor(() => expect(api.saveListingDraft).toHaveBeenCalledOnce());
+    const [submitted, version] = api.saveListingDraft.mock.calls[0];
+    expect(version).toBe(3);
+    if (mode === 'edited copy') expect(submitted).not.toHaveProperty('listing_language');
+    else expect(submitted.listing_language).toBe('es');
+  },
+);
+
+it('saves an explicit original language with a staged draft ID and version', async () => {
+  const successor = {
+    draft_id:'successor',base_listing_version_id:'base',version:7,updated_at:'2026-09-07T00:00:00Z',
+    content:{...content,description:'原始描述',listing_language:'zh-Hans',sample_decision:'none',sample_object_indices:[]},
+  };
+  api.readListingDraft.mockResolvedValue(successor);
+  api.saveListingDraft.mockImplementation(async saved => ({...successor,content:saved,version:8}));
+  renderEditor();
+  expect((await screen.findByLabelText<HTMLInputElement>('Title')).readOnly).toBe(true);
+  fireEvent.change(screen.getByLabelText('Description'),{target:{value:'新描述'}});
+  fireEvent.change(screen.getByLabelText('Original listing language'),{target:{value:'zh-Hans'}});
+  fireEvent.click(screen.getByRole('button',{name:'Save private draft'}));
+  await waitFor(() => expect(api.saveListingDraft).toHaveBeenCalledOnce());
+  expect(api.saveListingDraft).toHaveBeenCalledWith(
+    {...successor.content,description:'新描述'},7,expect.any(String),'successor',
+  );
+});

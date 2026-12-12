@@ -1,20 +1,20 @@
-import {readEstatePresentation, type EstatePublicPresentation} from '@/api/listingAuthority';
-import {EstateCardView} from '@/components/seller-workspace/EstateAuthorityReview';
-import {EstateSampleLink} from './SampleFiles';
-import ReactMarkdown from 'react-markdown';
+import {readEstatePresentation} from '@/api/listingAuthority';
+import EstatePublicListing from './EstatePublicListing';
 import {LISTING_DATA_HEADER, LISTING_UUID, ListingUnavailable} from '@/lib/listing-http-status';
 import CurrentDisplayFreshness from '@/components/listings/CurrentDisplayFreshness';
 import { formatMarketplaceCategoryName } from '@/lib/marketplaceCategories';
 import GeneratedSamplePage from './GeneratedSamplePage';
 import { generatedSampleState, samplePresentation } from '@/lib/generatedSample';
-import PublicSourceReferencePage, { isPublicSourceReference } from './PublicSourceReferencePage';
+import PublicSourceReferencePage from './PublicSourceReferencePage';
+import { getListingAvailability } from '@/lib/listingAvailability';
 import SchemaTable from '@/components/listings/SchemaTable';
 import PublisherCard from '@/components/listings/PublisherCard';
-import {verifyCurrentListing, readPublicLicenseDisplay, CORRECTION_KIND, CORRECTION_TITLE, CORRECTION_NOTICE} from '@/lib/publicPresentation';
+import {verifyCurrentListing, readPublicLicenseDisplay, CORRECTION_NOTICE} from '@/lib/publicPresentation';
 import { notFound, permanentRedirect } from 'next/navigation';
 import { headers } from 'next/headers';
 import Link from 'next/link';
 import type { Metadata } from 'next';
+import { cache } from 'react';
 import { fetchListingAccessWindowDays, fetchListingVersions, fetchPublicListingDocuments, fetchPublicListing, resolveListingUUID } from '@/lib/api';
 import {
   formatPrice,
@@ -35,12 +35,12 @@ import FileBreakdown from './FileBreakdown';
 import SampleFiles, { type ListingWithSamples } from './SampleFiles';
 import ListingLicenseDisclosure from '@/components/ListingLicenseDisclosure';
 import PrePurchaseLicensor from '@/components/PrePurchaseLicensor';
-import ApprovedListingPreview from '@/components/ApprovedListingPreview';
-import { isListingLicenseDetails, readEstateLicenseDetails } from '@/lib/listingLicense';
+import { isListingLicenseDetails } from '@/lib/listingLicense';
 
 export const dynamic = 'force-dynamic';
 
 const DATASET_JSONLD_ENABLED = process.env.NEXT_PUBLIC_ENABLE_DATASET_JSONLD !== 'false';
+const fetchListingForRequest = cache(fetchPublicListing);
 
 interface Props {
   params: Promise<{ slug: string }>;
@@ -64,7 +64,7 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
   const userAgent = requestHeaders.get('user-agent');
   const snapshot = forwardedListing(requestHeaders);
   if (snapshot) await verifyCurrentListing(snapshot);
-  const listing: ListingDetail | null = snapshot ?? await fetchPublicListing(slug, userAgent).catch(error => {
+  const listing: ListingDetail | null = snapshot ?? await fetchListingForRequest(slug, userAgent).catch(error => {
     if (error instanceof ListingUnavailable) return null;
     throw error;
   });
@@ -83,7 +83,7 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
   const title = sample?.title ?? listing.title;
   const description = sample ? sample.description
     : 'summary' in listing ? listing.summary ?? undefined
-    : isPublicSourceReference(listing) ? listing.description?.slice(0, 200) || ''
+    : getListingAvailability(listing).kind === 'public-source-reference' ? listing.description?.slice(0, 200) || ''
     : listing.short_description || listing.description?.slice(0, 200) || '';
   const descriptionMetadata = description === undefined ? {} : { description };
 
@@ -115,6 +115,14 @@ function failClosed(error: unknown): never {
   throw error;
 }
 
+function listingsBreadcrumbHref(referrer: string | null): string {
+  const url = referrer ? URL.parse(referrer) : null;
+  if (url?.origin === 'https://ai.market' && ['/listings', '/search', '/find-data'].includes(url.pathname)) {
+    return `${url.pathname}${url.search}`;
+  }
+  return '/listings';
+}
+
 export default async function ListingDetailPage({ params, searchParams }: Props) {
   const { slug } = await params;
   const version = (await searchParams)?.version;
@@ -135,27 +143,28 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
 
   const userAgent = requestHeaders.get('user-agent');
   if (snapshot) await verifyCurrentListing(snapshot);
-  const listing: ListingWithSamples | null = snapshot ?? await fetchPublicListing(slug, userAgent).catch(failClosed);
+  const listing: ListingWithSamples | null = snapshot ?? await fetchListingForRequest(slug, userAgent).catch(failClosed);
   if (!listing) {
     notFound();
   }
 
+  const breadcrumbHref = listingsBreadcrumbHref(requestHeaders.get('referer'));
   const estate = readEstatePresentation(listing);
-  if (estate) return <EstatePublicListing projection={estate} />;
+  if (estate) return <EstatePublicListing projection={estate} breadcrumbHref={breadcrumbHref} />;
   if (generatedSampleState(listing) !== 'ordinary') {
-    return <GeneratedSamplePage listing={listing} emitJsonLd={DATASET_JSONLD_ENABLED} />;
+    return <GeneratedSamplePage listing={listing} emitJsonLd={DATASET_JSONLD_ENABLED} breadcrumbHref={breadcrumbHref} />;
   }
 
   const documentsPromise = fetchPublicListingDocuments(listing.id);
 
-  if (isPublicSourceReference(listing)) {
-    return <PublicSourceReferencePage listing={listing} documents={await documentsPromise} emitJsonLd={DATASET_JSONLD_ENABLED} />;
+  const availability = getListingAvailability(listing);
+  if (availability.kind === 'public-source-reference') {
+    return <PublicSourceReferencePage listing={listing} reference={availability.reference} documents={await documentsPromise} emitJsonLd={DATASET_JSONLD_ENABLED} breadcrumbHref={breadcrumbHref} />;
   }
 
   const hasActiveScanFindings = listing.scan_findings?.publication_state === 'PUBLISHED';
   const approved = listing.approved_presentation;
   await verifyCurrentListing(listing as unknown as Record<string, unknown>);
-  const corrected = approved?.presentation_kind === CORRECTION_KIND;
   const currentDisplay = readPublicLicenseDisplay(listing.license_display);
   const schemaSummary = listing.schema_summary;
   const schemaColumns = Array.isArray(schemaSummary?.columns) ? schemaSummary.columns : [];
@@ -166,15 +175,20 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
     listing.jsonld.license.startsWith('https://ai.market/licenses/')
     ? listing.jsonld.license : null;
   const legacyLicense = typeof listing.license === 'string' ? listing.license : null;
-  const pendingSellerTerms = listing.license_status === 'pending_seller_terms';
-  // This explicit hold applies only to new purchases, not existing orders or checkout recovery.
-  const purchaseDisabledReason = listing.purchase_hold_reason === 'listing_publication_unavailable'
-    ? 'This listing is currently unavailable for new purchases.'
-    : undefined;
+  const pendingSellerTerms = availability.kind === 'pending-seller-terms';
+  const hidePurchasePanel = availability.kind === 'unavailable' && availability.hidePurchasePanel;
+  const purchaseDisabledReason = availability.kind === 'unavailable' ? availability.disabledReason : undefined;
   const atAGlanceSummary = pendingSellerTerms && listing.at_a_glance
     ? {...listing.at_a_glance, sample_availability: undefined}
     : listing.at_a_glance;
-  const [documents, versions] = await Promise.all([documentsPromise, fetchListingVersions(listing.id)]);
+  const [documents, { versions, accessWindowDays }] = await Promise.all([
+    documentsPromise,
+    fetchListingVersions(listing.id).then(async versions => ({
+      versions,
+      // Only versioned listings show the download window (S1097).
+      accessWindowDays: versions.length > 0 ? await fetchListingAccessWindowDays(listing.id, userAgent) : null,
+    })),
+  ]);
   const sampleFiles = listing.sample_files ?? approved?.sample_files;
   const {technical, pdf} = selectListingDocumentation(documents);
   const keyFields = atAGlanceSummary?.key_fields;
@@ -185,12 +199,7 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
   const emptyNotice = technical || pdf || hasPublicSampleFiles ? undefined
     : 'Want to check field names or whether a data dictionary is included? Use Ask a Question before you buy.';
   const hasVersionRows = versions.length > 0;
-  const showVersionInventory = hasVersionRows && !pendingSellerTerms && !(approved && !listing.purchasable);
-  // S1097: legacy listings omit the pre-purchase download-window line pending
-  // Max's R5.1h-vs-parity adjudication.
-  const accessWindowDays = hasVersionRows
-    ? await fetchListingAccessWindowDays(listing.id, userAgent)
-    : null;
+  const showVersionInventory = hasVersionRows && !pendingSellerTerms && !hidePurchasePanel;
 
   return (
     <CurrentDisplayFreshness observedAt={Date.now()}>
@@ -204,7 +213,7 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
       <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8 py-8">
       {/* Breadcrumb */}
       <nav className="text-sm text-gray-500 mb-6">
-        <Link href="/listings" className="hover:text-gray-700">
+        <Link href={breadcrumbHref} className="hover:text-gray-700">
           Listings
         </Link>
         <span className="mx-2">/</span>
@@ -213,7 +222,7 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
 
       <div className="group/listing grid grid-cols-1 lg:grid-cols-3 gap-8">
         {/* Main Content */}
-        <div className="lg:col-span-2 space-y-8">
+        <div className="min-w-0 lg:col-span-2 space-y-8">
           <div>
             {(!approved || approved.approved_display_html != null) && <h1 className="text-3xl font-bold text-gray-900 mb-2">{listing.title}</h1>}
             <div className="flex flex-wrap items-center gap-3 text-sm text-gray-500">
@@ -236,18 +245,11 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
           <BuyerAtAGlance licenseDisplay={currentDisplay} slug={listing.slug} listingId={listing.id} initialSummary={atAGlanceSummary} includeSample={false} hideSampleAvailability={pendingSellerTerms} />
 
           {approved ? <>
-            {approved.approved_display_html != null ? <>
+            {approved.approved_display_html != null && (
               <div className="prose prose-sm max-w-none">
                 <BackendListingHtml description={listing.description} descriptionHtml={approved.approved_display_html} />
               </div>
-              <details>
-                <summary className="cursor-pointer text-sm text-gray-700">Original seller-approved version</summary>
-                <ApprovedListingPreview title={corrected ? CORRECTION_TITLE : 'Seller-approved listing'} html={approved.rendered_html} />
-              </details>
-            </> : <>
-              {!corrected && <p className="text-sm text-gray-700">Original seller-approved listing evidence</p>}
-              <ApprovedListingPreview title={corrected ? CORRECTION_TITLE : 'Seller-approved listing'} html={approved.rendered_html} />
-            </>}
+            )}
           </> : <>
           {/* Description uses the validated backend render. */}
           <div className="prose prose-sm max-w-none">
@@ -300,7 +302,7 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
             {licenseDetails?.code === 'standard' ? 'ai.market standard terms' : "Seller's own licence"}
           </Link>}
           {licenseDetails && !pendingSellerTerms && <PrePurchaseLicensor />}
-          {licenseDetails && (pendingSellerTerms || approved && !listing.purchasable) && <ListingLicenseDisclosure license={licenseDetails} />}
+          {licenseDetails && (pendingSellerTerms || hidePurchasePanel) && <ListingLicenseDisclosure license={licenseDetails} />}
           {pendingSellerTerms && <div role="status" className="rounded-lg border border-amber-200 bg-amber-50 p-4 text-sm text-amber-950">
             <p className="font-medium">Not yet available to buy. The seller needs to accept the current terms.</p>
           </div>}
@@ -327,16 +329,25 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
         </div>
 
         {/* Sidebar */}
-        <div className="space-y-6">
+        <div className="min-w-0 space-y-6">
+          <InquiryWidget
+            listingId={listing.id}
+            listingSlug={listing.slug}
+            listingTitle={listing.title}
+            schemaHref={schemaHref}
+            documentationHref={documentationHref}
+            sampleHref={hasPublicSampleFiles ? '#listing-sample-files' : pendingSellerTerms ? undefined : '#listing-sample-preview'}
+          />
+
           {/* Price card */}
           <div className="rounded-xl border border-gray-200 p-6">
-            <p className="text-3xl font-bold text-gray-900 mb-1">{formatPrice(listing.pricing.price)}</p>
             <ListingPurchaseAdvisory
               price={listing.pricing.price}
               scanFindings={listing.scan_findings ?? null}
             />
-            {/* Ownership replaces active purchase controls only; terms/hold states mount no BuyButton. */}
-            {pendingSellerTerms ? null : approved && !listing.purchasable ? <p role="status" className="rounded-lg bg-gray-50 p-4 text-sm text-gray-700">
+            <p className="text-3xl font-bold text-gray-900 mb-1">{formatPrice(listing.pricing.price)}</p>
+            {/* Retained purchase controls can show ownership and recover an accepted checkout. */}
+            {pendingSellerTerms ? null : hidePurchasePanel ? <p role="status" className="rounded-lg bg-gray-50 p-4 text-sm text-gray-700">
               {listing.purchase_hold_reason === 'workspace_sales_paused' ? 'The seller has paused new sales. Existing buyers can access their purchase from their orders.' : 'This listing is temporarily unavailable for new purchases. Please try again later.'}
             </p> : hasVersionRows ? (
               <ListingPurchasePanel
@@ -367,7 +378,7 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
                 disabledReason={purchaseDisabledReason}
               />
             )}
-            {!pendingSellerTerms && !(approved && !listing.purchasable) && !listing.purchase_hold_reason && (
+            {!pendingSellerTerms && !hidePurchasePanel && !listing.purchase_hold_reason && (
               <UsdcLargePurchaseRequest
                 listingId={listing.id}
                 slug={listing.slug}
@@ -390,16 +401,6 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
 
           {/* Publisher card */}
           <PublisherCard publisher={listing.publisher} />
-
-          {/* Inquiry Widget */}
-          <InquiryWidget
-            listingId={listing.id}
-            listingSlug={listing.slug}
-            listingTitle={listing.title}
-            schemaHref={schemaHref}
-            documentationHref={documentationHref}
-            sampleHref={hasPublicSampleFiles ? '#listing-sample-files' : pendingSellerTerms ? undefined : '#listing-sample-preview'}
-          />
 
           {/* Non-custodial trust strip */}
           <div className="rounded-xl bg-green-50 border border-green-200 p-4">
@@ -434,29 +435,4 @@ function shouldEmitDatasetJsonLd(listing: ListingDetail): listing is ListingDeta
     !listing.noindex &&
     listing.jsonld?.['@type'] === 'Dataset'
   );
-}
-
-function EstatePublicListing({projection}: {projection: EstatePublicPresentation}) {
-  const {id, slug, public_fields: fields} = projection;
-  const sample = fields.sample_decision === 'standalone' && (fields.sample_name === 'sample.txt' || fields.sample_name === 'sample.csv')
-    ? fields.sample_name : null;
-  const price = Number(fields.price);
-  const licenseDetails = readEstateLicenseDetails(fields.license_terms);
-  const licenseUnverified = fields.license_terms != null && !licenseDetails;
-  return <main className="mx-auto max-w-5xl space-y-6 p-6">
-    <Link href="/listings" className="underline">Listings</Link>
-    <h1 className="text-3xl font-semibold">{fields.title}</h1>
-    <ReactMarkdown disallowedElements={['img']}>{fields.description}</ReactMarkdown>
-    <EstateCardView fields={fields} />
-    {sample && <EstateSampleLink listingId={id} name={sample}/>}
-    <section aria-label="Purchase this listing" className="space-y-3 rounded border p-4">
-      <p>{formatPrice(price)}</p>
-      {fields.buyer_approval_required === true && <p>The seller reviews purchase requests.</p>}
-      <BuyButton listingId={id} slug={slug} price={price} pricingType="one_time"
-        license={typeof fields.license === 'string' ? fields.license : null} licenseDetails={licenseDetails} dataFormat="zip"
-        disabledReason={licenseUnverified ? 'We could not verify the licence terms for this purchase. Refresh the listing to try again.' : undefined}
-        fulfillmentType="data" downloadDescription="estate.zip" collapseLicenseDetails />
-      {licenseUnverified && <a className="underline" href={`/listings/${encodeURIComponent(slug)}`}>Refresh listing</a>}
-    </section>
-  </main>;
 }

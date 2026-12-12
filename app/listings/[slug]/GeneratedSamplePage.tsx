@@ -5,7 +5,11 @@ import {
   SAMPLE_DATA_COPY, SAMPLE_MODEL_COPY, SAMPLE_STANDARD_COPY,
 } from '@/lib/generatedSample';
 
-export default function GeneratedSamplePage({ listing, emitJsonLd }: { listing: ListingDetail; emitJsonLd: boolean }) {
+export default function GeneratedSamplePage({ listing, emitJsonLd, breadcrumbHref }: {
+  listing: ListingDetail;
+  emitJsonLd: boolean;
+  breadcrumbHref: string;
+}) {
   const safe = samplePresentation(listing);
   const valid = safe.state === 'sample';
   const document = valid ? sampleStandardDocument(listing.license) : null;
@@ -18,7 +22,7 @@ export default function GeneratedSamplePage({ listing, emitJsonLd }: { listing: 
   return <>
     {emitJsonLd && !listing.noindex && <script type="application/ld+json" dangerouslySetInnerHTML={{__html: JSON.stringify(jsonld).replace(/</g, '\\u003c')}} />}
     <main className="mx-auto max-w-4xl space-y-6 px-4 py-8">
-      <Link href="/listings" className="text-indigo-700">Listings</Link>
+      <Link href={breadcrumbHref} className="text-indigo-700">Listings</Link>
       <h1 className="text-3xl font-bold">{safe.title}</h1>
       <p role="status" className="rounded-lg bg-gray-50 p-4">{safe.description}</p>
       {valid && <>

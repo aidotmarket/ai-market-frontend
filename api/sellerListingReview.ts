@@ -8,12 +8,27 @@ import type { ListingAuthorityReferences } from './listingAuthority';
 export const CONFIRMATION_KEYS = ['ownership_confirmed', 'privacy_confirmed', 'price_license_confirmed', 'public_disclosure_confirmed'] as const;
 export const LICENSE_CONFIRMATION_KEYS = ['ownership_confirmed', 'privacy_confirmed', 'price_confirmed', 'license_confirmed', 'covenant_authority_confirmed', 'public_disclosure_confirmed'] as const;
 export const LISTING_CONFIRMATION_V4 = 'seller-listing-confirmation-v4';
+const WORKSPACE_SAMPLE_CONFIRMATION = 'seller-listing-confirmation-v5';
+const SAMPLE_AMENDMENT_CONFIRMATION = 'seller-listing-confirmation-v6';
 const LICENSE_CONFIRMATION_KEYS_V4 = LICENSE_CONFIRMATION_KEYS.filter(key=>key!=='covenant_authority_confirmed');
-export type ConfirmationKey = typeof CONFIRMATION_KEYS[number] | typeof LICENSE_CONFIRMATION_KEYS[number] | 'sample_files_confirmed';
+export type ConfirmationKey = typeof CONFIRMATION_KEYS[number] | typeof LICENSE_CONFIRMATION_KEYS[number] | 'sample_files_confirmed' | 'sample_size_only_confirmed';
 export interface ReviewSampleFile { index: number; sha256: string; key_basename: string; size: number }
 export type SampleStatus = 'not_selected' | {state:'selected';files:ReviewSampleFile[]};
+interface SamplePreviewChoice {
+  consent_revision: number;
+  enabled: boolean;
+  grant_ids: string[];
+  profile: 'claude' | null;
+}
+interface SampleAmendmentBinding {
+  purpose: 'sample_amendment';
+  ai_preview: SamplePreviewChoice;
+}
+
 export interface ApprovalReceipt extends ListingAuthorityReferences {
   draft_id?: string;
+  base_listing_version_id?: string | null;
+  sample_amendment?: SampleAmendmentBinding;
   id: string; review_hash: string; render_hash: string; draft_version: number; source_version: number;
   approved_at: string; sample_decision: 'none' | 'member_files';
   license_selection?: LicenseSelection;
@@ -23,12 +38,13 @@ export interface ListingReview extends ListingAuthorityReferences {
   draft_id?: string;
   listing_id?: string | null;
   base_listing_version_id?: string | null;
-  fields: Pick<ListingDraftContent, 'title' | 'description' | 'category' | 'tags' | 'price' | 'license'>;
+  fields: Pick<ListingDraftContent, 'title' | 'description' | 'category' | 'tags' | 'price' | 'license' | 'listing_language'>;
   draft_version: number; source_version: number; presentation_version: string; review_hash: string;
   missing_fields: string[]; approval_available: boolean; sample_status?: SampleStatus;
+  sample_amendment?: SampleAmendmentBinding;
   sample_decision?: 'none' | 'member_files'; sample_object_indices?: number[];
   rendered_html: string; render_hash: string;
-  confirmation_version: 'seller-listing-confirmation-v1' | 'seller-listing-confirmation-v2' | 'seller-listing-confirmation-v3' | typeof LISTING_CONFIRMATION_V4;
+  confirmation_version: 'seller-listing-confirmation-v1' | 'seller-listing-confirmation-v2' | 'seller-listing-confirmation-v3' | typeof LISTING_CONFIRMATION_V4 | typeof WORKSPACE_SAMPLE_CONFIRMATION | typeof SAMPLE_AMENDMENT_CONFIRMATION;
   confirmation_statements: Partial<Record<ConfirmationKey,string>>;
   license_selection?: LicenseSelection;
   covenant_confirmed_at?: string | null;
@@ -66,10 +82,18 @@ export type ListingApprovalV3 = ListingApprovalBase & ListingApprovalSampleChoic
   covenant_authority_confirmed: true;
 };
 
+function usesWorkspaceSampleContract(review: ListingReview) {
+  return review.confirmation_version === WORKSPACE_SAMPLE_CONFIRMATION ||
+    review.confirmation_version === SAMPLE_AMENDMENT_CONFIRMATION;
+}
+
 export function reviewConfirmationKeys(review:ListingReview):ConfirmationKey[] {
-  const keys=review.confirmation_version===LISTING_CONFIRMATION_V4 ? LICENSE_CONFIRMATION_KEYS_V4 :
-    review.license_selection ? LICENSE_CONFIRMATION_KEYS : CONFIRMATION_KEYS;
-  return [...keys,...(review.sample_decision==='member_files' ? ['sample_files_confirmed' as const] : [])];
+  const keys = !review.license_selection ? CONFIRMATION_KEYS
+    : review.confirmation_version === LISTING_CONFIRMATION_V4 || usesWorkspaceSampleContract(review)
+      ? LICENSE_CONFIRMATION_KEYS_V4 : LICENSE_CONFIRMATION_KEYS;
+  return [...keys, ...(review.sample_decision === 'member_files' ? ['sample_files_confirmed' as const] : []),
+    ...(review.confirmation_version === SAMPLE_AMENDMENT_CONFIRMATION && review.confirmation_statements?.sample_size_only_confirmed
+      ? ['sample_size_only_confirmed' as const] : [])];
 }
 
 export interface ReviewSourcePage {
@@ -117,8 +141,28 @@ export async function readReviewSourcePage(review: ListingReview, cursor: string
   if (signal.aborted) throw new Error('Saved review files could not be verified');
   return page;
 }
-export async function readListingReview(signal: AbortSignal, draft_id?: string | null): Promise<ListingReview> {
-  const review: ListingReview = (await api.get('/seller-workspace/listing-review', {signal,...(draft_id ? {params:{draft_id}} : {})})).data;
+export async function readListingReview(signal: AbortSignal, draft_id?: string | null, prepareSample = false): Promise<ListingReview> {
+  const { data } = await api.get<ListingReview & { sample_files?: Array<ReviewSampleFile & { state: string }> }>(
+    '/seller-workspace/listing-review', {signal,...(draft_id ? {params:{draft_id}} : {})},
+  );
+  const review = await verifyListingReview(data, signal, draft_id);
+  if (!prepareSample || !draft_id || !review.sample_amendment || review.approval || review.missing_fields.length) return review;
+
+  // The write checks for a reviewable change. Its preview decision comes from
+  // the server's scoped read and is included in the hashes the seller confirms.
+  const prepared = await nativeWrite<typeof data>('/seller-workspace/listing-review', {
+    draft_id, ai_preview: review.sample_amendment.ai_preview,
+  }, signal);
+  if (prepared.review_hash !== review.review_hash || prepared.render_hash !== review.render_hash ||
+      prepared.source_hash !== review.source_hash || prepared.source_version !== review.source_version ||
+      prepared.draft_version !== review.draft_version) throw new Error('Saved review changed. Refresh and check it again.');
+  return verifyListingReview({ ...prepared, source_page: review.source_page }, signal, draft_id);
+}
+
+async function verifyListingReview(
+  review: ListingReview & { sample_files?: Array<ReviewSampleFile & { state: string }> },
+  signal: AbortSignal, draft_id?: string | null,
+) {
   refuseCorrectionFields(review);
   if (review.fields !== undefined) refuseCorrectionFields(review.fields);
   if (review.approval) refuseCorrectionFields(review.approval);
@@ -132,10 +176,26 @@ export async function readListingReview(signal: AbortSignal, draft_id?: string |
   const hash = Array.from(new Uint8Array(digest), value => value.toString(16).padStart(2, '0')).join('');
   if (hash !== review.render_hash || signal.aborted) throw new Error('Saved review could not be verified');
   const sampleDecision=review.sample_decision??'none';
+  const workspaceSamples = usesWorkspaceSampleContract(review);
+  const amendment = review.confirmation_version === SAMPLE_AMENDMENT_CONFIRMATION;
+  if (amendment) {
+    const preview = review.sample_amendment?.ai_preview;
+    if (!review.draft_id || review.sample_amendment?.purpose !== 'sample_amendment' || !preview ||
+        !Number.isSafeInteger(preview.consent_revision) || preview.consent_revision < 0 ||
+        typeof preview.enabled !== 'boolean' || !Array.isArray(preview.grant_ids) ||
+        (preview.enabled ? !preview.grant_ids.length || preview.profile !== 'claude'
+          : preview.grant_ids.length !== 0 || preview.profile !== null)) throw new Error('Saved review could not be verified');
+  }
+  if (workspaceSamples && sampleDecision === 'member_files' && Array.isArray(review.sample_files)) {
+    review.sample_status = { state: 'selected', files: review.sample_files.filter(file => file?.state === 'available') };
+  }
   const sampleIndices=review.sample_object_indices??[];
   const sampleFiles = typeof review.sample_status === 'object' && review.sample_status?.state === 'selected'
     ? review.sample_status.files : [];
-  const confirmationVersionValid = review.license_selection
+  const confirmationVersionValid = workspaceSamples
+    ? (sampleDecision === 'member_files' || amendment) &&
+      (!review.license_selection || !review.approval_available || isSignableLicenseSelection(review.license_selection))
+    : review.license_selection
     ? review.confirmation_version === 'seller-listing-confirmation-v3' ||
       (review.confirmation_version === LISTING_CONFIRMATION_V4 && (!review.approval_available || isSignableLicenseSelection(review.license_selection)))
     : review.confirmation_version === (sampleDecision === 'member_files' ? 'seller-listing-confirmation-v2' : 'seller-listing-confirmation-v1');
@@ -160,6 +220,7 @@ export async function readListingReview(signal: AbortSignal, draft_id?: string |
       (review.license_selection && !sameLicenseSelection(review.approval.license_selection, review.license_selection))))
     throw new Error('Saved review could not be verified');
   if (review.approval) review.approval = {...review.approval, draft_id:review.draft_id,
+    ...(review.base_listing_version_id ? {base_listing_version_id:review.base_listing_version_id} : {}),
     ...(review.covenant_confirmed_at ? {covenant_confirmed_at:review.covenant_confirmed_at} : {})};
   return review;
 }
@@ -170,15 +231,22 @@ export async function approveListingReview(review: ListingReview, request_id: st
   if (review.approval) refuseCorrectionFields(review.approval);
   if (review.license_selection) refusePlatformCorrection(review.license_selection);
   const sampleDecision=review.sample_decision??'none';
-  const signoffAtLicence=review.confirmation_version===LISTING_CONFIRMATION_V4;
-  if(signoffAtLicence&&(!review.license_selection||!isSignableLicenseSelection(review.license_selection)))
+  const workspaceSamples=usesWorkspaceSampleContract(review);
+  const signoffAtLicence=review.confirmation_version===LISTING_CONFIRMATION_V4 || workspaceSamples;
+  if (signoffAtLicence && (review.license_selection
+    ? !isSignableLicenseSelection(review.license_selection)
+    : review.confirmation_version === LISTING_CONFIRMATION_V4))
     throw new Error('Saved licence confirmation is required');
   const licenseConfirmations=review.license_selection ? {price_confirmed:true,license_confirmed:true,
     ...(!signoffAtLicence ? {covenant_authority_confirmed:true} : {}),license_selection:review.license_selection} : {price_license_confirmed:true};
   const body = {request_id,...(review.draft_id ? {draft_id:review.draft_id} : {}),review_hash:review.review_hash,render_hash:review.render_hash,
     confirmation_version:review.confirmation_version,sample_decision:sampleDecision,
     ownership_confirmed:true,privacy_confirmed:true,...licenseConfirmations,public_disclosure_confirmed:true,
-    ...(sampleDecision === 'member_files' ? {sample_files_confirmed:true} : {})};
+    ...(sampleDecision === 'member_files' ? {sample_files_confirmed:true} : {}),
+    ...(workspaceSamples ? {sample_object_indices:review.sample_object_indices ?? []} : {}),
+    ...(review.sample_amendment ? {ai_preview:review.sample_amendment.ai_preview} : {}),
+    ...(reviewConfirmationKeys(review).includes('sample_size_only_confirmed') ? {sample_size_only_confirmed:true} : {}),
+  };
   const receipt: ApprovalReceipt = review.draft_id ? await nativeWrite<ApprovalReceipt>('/seller-workspace/listing-approval',body,signal) : (await api.post('/seller-workspace/listing-approval',body,{signal})).data;
   refuseCorrectionFields(receipt);
   if (receipt.review_hash !== review.review_hash || receipt.render_hash !== review.render_hash ||
@@ -186,12 +254,15 @@ export async function approveListingReview(review: ListingReview, request_id: st
       receipt.sample_decision !== sampleDecision || signal.aborted ||
       (review.license_selection && !sameLicenseSelection(receipt.license_selection, review.license_selection)))
     throw new Error('Approval could not be verified');
-  return {...receipt,draft_id:review.draft_id,...(review.covenant_confirmed_at ? {covenant_confirmed_at:review.covenant_confirmed_at} : {})};
+  return {...receipt,draft_id:review.draft_id,...(review.base_listing_version_id ? {base_listing_version_id:review.base_listing_version_id} : {}),...(review.covenant_confirmed_at ? {covenant_confirmed_at:review.covenant_confirmed_at} : {})};
 }
 
 export function listingReviewErrorReason(error: unknown): string {
   const detail=axios.isAxiosError(error)?error.response?.data?.detail:null;
   const code=typeof detail==='string'?detail:detail?.code;
+  if(code==='sample_set_unchanged')return 'Change the free sample files before reviewing.';
+  if(code==='sample_consent_changed')return 'The sample preview setting changed. Refresh and review the current setting.';
+  if(code==='listing_language_conflicts_with_unchanged_copy')return 'This text already has an approved original listing language. Select that language in Describe and price, then save.';
   if(code==='source_required')return 'Choose and save your files before reviewing the listing.';
   if(code==='draft_required')return 'Save your listing in Describe and price before reviewing it.';
   if(code==='source_connection_changed')return 'Your storage connection has changed. Choose and save the current files before reviewing.';

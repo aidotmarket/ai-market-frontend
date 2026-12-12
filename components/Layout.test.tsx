@@ -52,6 +52,17 @@ describe('Layout registration links', () => {
     navigation.push.mockClear();
   });
 
+  it('names the header and footer logo links on listing detail', () => {
+    navigation.pathname = '/listings/retail-data';
+    render(<Layout><div>Dataset details</div></Layout>);
+
+    for (const landmark of ['banner', 'contentinfo']) {
+      const link = within(screen.getByRole(landmark)).getByRole('link', { name: 'ai.market home' });
+      expect(link.getAttribute('aria-label')).toBe('ai.market home');
+      expect(link.getAttribute('href')).toBe('/');
+    }
+  });
+
   it('renders one on-site newsletter form in the signed-out footer with existing legal links', () => {
     render(<Layout><div>Page content</div></Layout>);
     expect(screen.getByRole('link', { name: 'How we verify data' }).getAttribute('href')).toBe('/verified');

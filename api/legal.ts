@@ -2,6 +2,7 @@ import { api } from './client';
 
 export type TermsAcceptanceScope = 'individual' | 'organization';
 export type TermsAcceptanceContext = 'buyer' | 'seller';
+export type TermsDocumentKind = 'held_seller';
 
 export interface TermsPartyContext {
   scope: TermsAcceptanceScope;
@@ -18,6 +19,7 @@ export interface TermsAcceptanceStatus {
 }
 
 export interface TermsAcceptRequest extends TermsPartyContext {
+  document_kind?: TermsDocumentKind;
   context?: TermsAcceptanceContext;
   terms_version: string;
   terms_hash_sha256: string;
@@ -40,12 +42,21 @@ export interface CurrentTerms {
   checkbox_snapshot?: { ack_box1?: string; ack_box2?: string; ack_box3?: string };
 }
 
-export async function getCurrentTerms(): Promise<CurrentTerms> {
+export async function getCurrentTerms(documentKind?: TermsDocumentKind): Promise<CurrentTerms> {
   const res = await api.get<CurrentTerms>('/legal/terms/current', {
     adapter: 'fetch',
     fetchOptions: { cache: 'no-store' },
+    ...(documentKind ? { params: { document_kind: documentKind } } : {}),
   });
-  return res.data;
+  if (!documentKind) return res.data;
+
+  const documentPath = '/legal/terms/document';
+  return {
+    ...res.data,
+    text_url: res.data.text_url === `/api/v1${documentPath}?document_kind=${documentKind}`
+      ? api.getUri({ url: documentPath, params: { document_kind: documentKind } })
+      : undefined,
+  };
 }
 
 export interface TermsAcceptResponse extends TermsAcceptanceStatus {

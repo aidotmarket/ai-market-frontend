@@ -9,6 +9,7 @@ const staticPages = [
   ['/find-data', 'weekly', 0.9],
   ['/requests', 'daily', 0.9],
   ['/sell-data', 'weekly', 0.9],
+  ['/for-data-providers', 'weekly', 0.9],
   ['/aim-data', 'weekly', 0.8],
   ['/partner', 'weekly', 0.8],
   ['/docs/claude', 'monthly', 0.7],

@@ -1,6 +1,8 @@
 'use client';
 import {listingDraftError} from '@/lib/listing-action-error';
 
+import ListingLanguageSelect from '@/components/listing/ListingLanguageSelect';
+import { parseListingLanguage, type ListingLanguage } from '@/lib/i18n/listing-language';
 import ListingDocumentsEditor from '@/components/listing/ListingDocumentsEditor';
 
 import { useEffect, useRef, useState } from 'react';
@@ -28,6 +30,13 @@ export type ListingAssistant = (request: {
   brief: string; draft: Draft; reviewing: DraftField; instruction: string;
   history: Array<{ role: 'user' | 'assistant'; content: string }>;
 }, signal: AbortSignal) => Promise<{ source_version?: number | null; message: string; proposals: FieldProposalEvent[] }>;
+function savedBaseline(content?: ListingDraftContent) {
+  return JSON.stringify({ brief: content?.brief ?? '', title: content?.title ?? '', description: content?.description ?? '',
+    category: content?.category ?? '', tags: content?.tags ?? '', price: content?.price ?? '', license: content?.license ?? '',
+    description_source_version: content?.description_source_version ?? null,
+    listing_language: parseListingLanguage(content?.listing_language) });
+}
+
 const emptyDraft: Draft = { title: '', description: '', category: '', tags: '' };
 const limits: Record<DraftField, number> = { title: 255, description: 10000, category: 200, tags: 1000 };
 const fieldClass = 'mt-2 block w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm text-gray-900 focus:border-[#3F51B5] focus:outline-none focus:ring-1 focus:ring-[#3F51B5]';
@@ -50,6 +59,7 @@ export default function SellerListingEditor({ assistant: providedAssistant, acti
   const [isStreaming, setIsStreaming] = useState(false);
   const [draft, setDraft] = useState<Draft>(initialContent ? { title: initialContent.title, description: initialContent.description, category: initialContent.category, tags: initialContent.tags } :
     { ...emptyDraft, title: listingPolish?.publishedTitle ?? '' });
+  const [languageChoice, setLanguageChoice] = useState<{ code?: ListingLanguage; title: string; description: string }>();
   const [activeField, setActiveField] = useState<DraftField>('title');
   const [brief, setBrief] = useState(initialContent?.brief ?? '');
   const [message, setMessage] = useState('');
@@ -61,8 +71,16 @@ export default function SellerListingEditor({ assistant: providedAssistant, acti
   const priceInvalid = !descriptionOnly && price !== '' && !admissiblePrice(price);
   const [license, setLicense] = useState(initialContent?.license ?? '');
   const [previewOpen, setPreviewOpen] = useState(false);
-  const snapshot = JSON.stringify({ brief, ...draft, price, license, description_source_version:descriptionSourceVersion });
-  const [savedSnapshot, setSavedSnapshot] = useState(snapshot);
+  const [savedSnapshot, setSavedSnapshot] = useState(() => savedBaseline(initialContent ??
+    (listingPolish?.publishedTitle ? { ...emptyDraft, title: listingPolish.publishedTitle, brief: '', price: '', license: '' } : undefined)));
+  const savedContent: ListingDraftContent = JSON.parse(savedSnapshot);
+  const savedLanguage = parseListingLanguage(savedContent.listing_language);
+  const isSavedCopy = draft.title === savedContent.title && draft.description === savedContent.description;
+  const listingLanguage = languageChoice?.title === draft.title && languageChoice.description === draft.description
+    ? languageChoice.code ?? (isSavedCopy ? savedLanguage : undefined)
+    : isSavedCopy ? savedLanguage : undefined;
+  const snapshot = JSON.stringify({ brief, ...draft, price, license, description_source_version: descriptionSourceVersion,
+    listing_language: listingLanguage });
   const [baselineVersion,setBaselineVersion]=useState(savedVersion);
   const draftId = listingPolish?.draft?.draft_id;
   const [baselineDraftId, setBaselineDraftId] = useState(draftId);
@@ -115,9 +133,10 @@ export default function SellerListingEditor({ assistant: providedAssistant, acti
   function adoptContent(content: ListingDraftContent | undefined, version: number, id?: string | null, publishedDescription?: string) {
     const nextDraft = content ? { title: content.title, description: content.description, category: content.category, tags: content.tags } :
       { ...emptyDraft, title: listingPolish?.publishedTitle ?? '', description: publishedDescription ?? '' };
-    const next = { brief:content?.brief??'', ...nextDraft, price:content?.price??'', license:content?.license??'', description_source_version:content?.description_source_version??null };
-    setDraft(nextDraft);setBrief(next.brief);setPrice(next.price);setLicense(next.license);setDescriptionSourceVersion(next.description_source_version);
-    setSavedSnapshot(JSON.stringify(next));setBaselineVersion(version);setBaselineDraftId(id);setSaveError(null);
+    const next = { ...content, ...nextDraft, brief: content?.brief ?? '', price: content?.price ?? '', license: content?.license ?? '' };
+    setLanguageChoice(undefined);
+    setDraft(nextDraft);setBrief(next.brief);setPrice(next.price);setLicense(next.license);setDescriptionSourceVersion(next.description_source_version ?? null);
+    setSavedSnapshot(savedBaseline(next));setBaselineVersion(version);setBaselineDraftId(id);setSaveError(null);
     setProposals({});setReviewed([]);setMessages([]);completedHistory.current=[];setRequested(false);setProposalSourceVersion(null);
     controller.current?.abort();requesting.current=false;setIsStreaming(false);
   }
@@ -125,10 +144,8 @@ export default function SellerListingEditor({ assistant: providedAssistant, acti
   useEffect(()=>{
     if(savedVersion===undefined||savedVersion===baselineVersion&&draftId===baselineDraftId||saving||polish.ownBusy)return;
     const content=initialContent;
-    const nextDraft=content?{title:content.title,description:content.description,category:content.category,tags:content.tags}:emptyDraft;
-    const next={brief:content?.brief??'',...nextDraft,price:content?.price??'',license:content?.license??'',description_source_version:content?.description_source_version??null};
     if(snapshot!==savedSnapshot){
-      if(draftId===baselineDraftId&&JSON.stringify(next)===savedSnapshot)setBaselineVersion(savedVersion);
+      if(draftId===baselineDraftId&&savedBaseline(content)===savedSnapshot)setBaselineVersion(savedVersion);
       return;
     }
     adoptContent(content,savedVersion,draftId);
@@ -159,6 +176,7 @@ export default function SellerListingEditor({ assistant: providedAssistant, acti
   },[sourceVersion,flow?.fileRevision]);
   const update = (field: DraftField, value: string) => {
     if (editBlocked() || descriptionOnly && field !== 'description') return;
+    if ((field === 'title' || field === 'description') && draft[field] !== value) setLanguageChoice(undefined);
     if(field==='description' && !descriptionOnly)setDescriptionSourceVersion(null);
     setDraft((current) => ({ ...current, [field]: value }));
     setReviewed((current) => current.filter((item) => item !== field));
@@ -232,6 +250,10 @@ export default function SellerListingEditor({ assistant: providedAssistant, acti
             {field === 'tags' && !descriptionOnly && <p className="mt-2 text-xs text-gray-500">Separate tags with commas.</p>}
             {proposals[field] && <div className="mt-3 rounded-lg border border-indigo-200 bg-white p-3"><p className="text-xs font-semibold text-indigo-800">allAI suggests</p>{field==='description'?<ListingMarkdown text={proposals[field]!.value}/>:<p className="mt-2 whitespace-pre-wrap break-words text-sm text-gray-800">{proposals[field]!.value}</p>}{proposals[field]!.reasoning && <p className="mt-2 text-xs text-gray-500">{proposals[field]!.reasoning}</p>}<div className="mt-3 flex gap-2"><button type="button" onClick={() => accept(field)} className={buttonClass}>Use suggestion</button><button type="button" onClick={() => setProposals((current) => { const next = { ...current }; delete next[field]; return next; })} className={buttonClass}>Keep mine</button></div></div>}
           </div>)}
+          <ListingLanguageSelect value={listingLanguage} allowUnknown={!isSavedCopy || !savedLanguage} disabled={saving || editorReadOnly} className={fieldClass}
+            onChange={code => {
+              if (!editBlocked()) setLanguageChoice({ code, title: draft.title, description: draft.description });
+            }} />
           <div className="grid gap-4 sm:grid-cols-2"><label className="text-sm font-semibold text-gray-900">Your price (USD)<input type="number" readOnly={descriptionOnly} min="0" max="999999.99" step="0.01" aria-invalid={priceInvalid} aria-describedby={priceInvalid ? priceErrorId : undefined} value={price} onChange={(event) => { if (!descriptionOnly && !editBlocked()) setPrice(event.target.value); }} className={fieldClass} /></label>{!licensesEnabled&&<label className="text-sm font-semibold text-gray-900">Your license<input readOnly={descriptionOnly} value={license} onChange={(event) => { if (!descriptionOnly && !editBlocked()) setLicense(event.target.value); }} maxLength={500} className={fieldClass} /></label>}</div>
           {priceInvalid && <p id={priceErrorId} role="alert" className="text-sm text-red-800">Enter $0 for a free listing or $25 to $999,999.99 for a paid listing, with no more than two decimal places.</p>}
           {onSave ? <div className="space-y-3">{snapshot!==savedSnapshot&&<button type="button" disabled={saving || priceInvalid || descriptionInvalid || snapshot === savedSnapshot} onClick={()=>requestSave("save")} className={buttonClass}>{saving ? 'Saving draft…' : 'Save private draft'}</button>}<p role="status" className="text-sm text-gray-600">{snapshot === savedSnapshot ? 'Draft saved to your account.' : 'You have unsaved changes.'} Saving does not publish your listing.</p>{saveError && <p role="alert" className="text-sm text-red-800">{saveError}{alreadyPublished&&<> <StartAnotherListingAction/></>}</p>}<p className="text-xs text-gray-500">{descriptionOnly ? "Saves your description to your private draft." : "Saves your listing fields, brief, price and license. Chat and unaccepted suggestions stay in this Workspace only. Save your file choices separately in Choose your files."}</p></div> : <p className="text-xs leading-5 text-gray-500">Your edits stay here when you switch Workspace sections. They are not saved to your account yet and will be lost if you reload or leave the Workspace. Save your draft and file choices before reviewing and publishing.</p>}

@@ -31,7 +31,6 @@ vi.mock('@/hooks/useConversationPoll', () => ({
 vi.mock('next/navigation', () => ({ usePathname: () => '/listings/weather-observations' }));
 
 import InquiryWidget from './InquiryWidget';
-import ListingPurchaseAdvisory from './ListingPurchaseAdvisory';
 import { AllAIProvider, useAllAI } from './allai/AllAIContext';
 
 const SESSION_URL = 'http://localhost:8000/api/allai/support/anonymous/session';
@@ -370,22 +369,6 @@ describe('InquiryWidget', () => {
     }
   });
 
-  it('targets the question heading so the guidance and sign-in link precede the input', () => {
-    render(<ListingPurchaseAdvisory price={10} scanFindings={null} />);
-    renderWidget();
-
-    const advisory = screen.getByRole('complementary', { name: 'Review before buying' });
-    const link = screen.getByRole('link', { name: 'Ask a question about this listing' });
-    const heading = screen.getByRole('heading', { name: 'Ask a Question' });
-    const fragment = link.getAttribute('href');
-
-    expect(advisory.contains(link)).toBe(true);
-    expect(fragment).toBe('#ask-a-question');
-    expect(document.querySelector(fragment!)).toBe(heading);
-    heading.focus();
-    expect(document.activeElement).toBe(heading);
-  });
-
   it('sends the selected language and shows actionable Spanish guidance on a network failure', async () => {
     fetchMock.mockResolvedValueOnce(response(200, { session_id: 'anon-session' }))
       .mockRejectedValueOnce(new Error('English network error'));
@@ -540,7 +523,7 @@ describe('InquiryWidget', () => {
     expect(screen.getByText('[x](https://evil.example)')).toBeTruthy();
     expect(screen.getByText('![i](https://evil.example/p.png)')).toBeTruthy();
     expect(container.querySelector('a[href*="evil.example"], img[src*="evil.example"]')).toBeNull();
-    const link = screen.getByRole('link', { name: listingUrl });
+    const link = screen.getByRole('link', { name: 'View listing' });
     expect(link.getAttribute('href')).toBe(listingUrl);
     expect(link.getAttribute('target')).toBe('_blank');
     expect(link.getAttribute('rel')).toBe('noopener noreferrer');
@@ -1083,7 +1066,7 @@ describe('InquiryWidget', () => {
     }
   });
 
-  it('keeps authenticated submission on the existing inquiry path and targets the conversation heading', async () => {
+  it('keeps authenticated submission on the existing inquiry path and shows the conversation', async () => {
     const conversation: ConversationDetail = {
       id: 'conversation-1',
       listing_id: 'listing-123',
@@ -1114,7 +1097,6 @@ describe('InquiryWidget', () => {
     mocks.replyToConversation.mockResolvedValue({ success: true, message_id: 'reply-1' });
     mocks.getConversation.mockRejectedValue(new Error('Refresh failed'));
 
-    render(<ListingPurchaseAdvisory price={10} scanFindings={null} />);
     renderWidget();
     typeQuestion('Is this current?');
 
@@ -1122,7 +1104,7 @@ describe('InquiryWidget', () => {
       expect(mocks.createInquiry).toHaveBeenCalledWith('listing-123', 'Is this current?');
     });
     expect(fetchMock).not.toHaveBeenCalled();
-    const heading = await screen.findByRole('heading', { name: 'Your Inquiry' });
+    await screen.findByRole('heading', { name: 'Your Inquiry' });
     const sellerReply = '**Updated daily** &#38; <https://ai.market/listings/x>';
     expect(screen.getByText(sellerReply).textContent).toBe(sellerReply);
     const reply = screen.getByRole('textbox') as HTMLInputElement;
@@ -1130,12 +1112,6 @@ describe('InquiryWidget', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Reply' }));
     await screen.findByRole('alert');
     expect(reply.disabled).toBe(true);
-
-    const link = screen.getByRole('link', { name: 'Ask a question about this listing' });
-    expect(document.querySelector(link.getAttribute('href')!)).toBe(heading);
-    expect(heading.getAttribute('tabindex')).toBe('-1');
-    heading.focus();
-    expect(document.activeElement).toBe(heading);
   });
 
   it('keeps an authenticated mediation rejection visible after submission ends', async () => {

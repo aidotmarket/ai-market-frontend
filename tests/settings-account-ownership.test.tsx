@@ -21,6 +21,11 @@ function useAuthStore<T = typeof state>(selector: (s: typeof state) => T = (s) =
   return useSyncExternalStore((fn) => { listeners.add(fn); return () => { listeners.delete(fn); }; }, () => selector(state));
 }
 useAuthStore.getState = () => state;
+useAuthStore.setState = (partial: Partial<typeof state>) => {
+  const previous = state;
+  state = { ...state, ...partial };
+  for (const listener of [...listeners]) listener(state, previous);
+};
 useAuthStore.subscribe = (fn: (next: typeof state, previous: typeof state) => void) => {
   listeners.add(fn); return () => { listeners.delete(fn); };
 };
@@ -65,7 +70,7 @@ beforeEach(() => {
   mocks.capabilities.mockResolvedValue({ seller: { effective_status: 'not_requested' } });
   mocks.setup.mockResolvedValue(setupMaterial); mocks.verify.mockResolvedValue(recovery);
   mocks.regenerate.mockResolvedValue(recovery); mocks.disable.mockResolvedValue({ message: 'Synthetic disabled' });
-  mocks.rotate.mockResolvedValue(undefined); mocks.refresh.mockResolvedValue(undefined); mocks.profile.mockResolvedValue({}); mocks.copy.mockResolvedValue(undefined);
+  mocks.rotate.mockResolvedValue(undefined); mocks.refresh.mockResolvedValue(undefined); mocks.profile.mockResolvedValue({ ...fixture('A'), first_name: 'Synthetic changed' }); mocks.copy.mockResolvedValue(undefined);
   Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: mocks.copy } });
 });
 afterEach(() => { cleanup(); });
@@ -75,7 +80,7 @@ describe('actual SettingsPage account and visit ownership', () => {
     await mount(true); await setup(); expect(screen.getByText(setupMaterial.secret)).toBeTruthy();
     await verify(); expect(screen.getByText(recovery.backup_codes[0])).toBeTruthy();
     await click('Copy all'); expect(mocks.copy).toHaveBeenCalledWith('UNUSABLE_A_RECOVERY');
-    await click('Done'); await save(); expect(mocks.refresh).toHaveBeenCalledTimes(2);
+    await click('Done'); await save(); expect(mocks.refresh).toHaveBeenCalledOnce();
     expect(mocks.profile).toHaveBeenCalledWith({ first_name: 'Synthetic changed', last_name: 'Fixture', company_name: undefined });
   });
   it('clears all rendered private material and drafts when B replaces A', async () => {
