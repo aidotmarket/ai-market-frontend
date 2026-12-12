@@ -1,0 +1,14 @@
+{
+  "open_ended": {
+    "confirmed_at": "2024-02-29T15:05:29Z",
+    "effective_deadline": "2025-02-28T15:05:29Z",
+    "valid_before": "2025-02-28T15:05:28Z",
+    "invalid_at": "2025-02-28T15:05:29Z",
+    "invalid_after": "2025-02-28T15:05:30Z"
+  },
+  "dated": {
+    "valid_from": "2024-02-01T00:00:00Z",
+    "inclusive_last_day": "2024-02-29",
+    "valid_until": "2024-03-01T00:00:00Z"
+  }
+}

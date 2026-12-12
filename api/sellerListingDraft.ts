@@ -17,6 +17,7 @@ export interface ListingDraftContent {
   price: string;
   license: string;
   license_selection?: LicenseSelection;
+  buyer_approval_required?: boolean;
   sample_decision?: 'none' | 'member_files';
   sample_object_indices?: number[];
 }
@@ -48,4 +49,18 @@ export async function saveListingDraft(content: ListingDraftContent, version: nu
 
 export async function createListingDraft(requestId:string):Promise<SavedListingDraft> {
   return (await nativeWrite<{draft:SavedListingDraft}>('/seller-workspace/listing-drafts', {request_id:requestId,content:EMPTY_LISTING_DRAFT})).draft;
+}
+
+export function stageEstateTerms(listingId: string, versionId: string, description: string, requestId: string) {
+  return nativeWrite<SavedListingDraft>(`/seller-workspace/listing-publications/${encodeURIComponent(listingId)}/description`, {
+    expected_base_version_id: versionId, description, request_id: requestId,
+  });
+}
+
+export function saveEstateTerms(draft: SavedListingDraft, content: Pick<ListingDraftContent,
+  'category' | 'price' | 'license_selection' | 'buyer_approval_required'>, key: string, signal?: AbortSignal) {
+  if (!draft.draft_id) throw new Error('AUTHORITY_REVIEW_STALE');
+  return nativeWrite<{draft: SavedListingDraft}>(path, {
+    draft_id: draft.draft_id, expected_version: draft.version, content, request_id: key,
+  }, signal, 'put').then(result => result.draft);
 }

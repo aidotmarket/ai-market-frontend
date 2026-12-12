@@ -19,6 +19,7 @@ import ListingLanguageSelect from '@/components/listing/ListingLanguageSelect';
 import { parseListingLanguage } from '@/lib/i18n/listing-language';
 import { SearchForm } from '@/components/search/SearchForm';
 import { BuyerRequestHandoff } from '@/components/search/BuyerRequestHandoff';
+import { readMarketplaceListingPresentation } from './marketplaceListingPresentation';
 
 type SearchMode = 'browse' | 'search';
 
@@ -30,18 +31,19 @@ interface MarketplaceSearchExperienceProps {
 }
 
 function sortItems(items: ResultItem[], sort: string, semanticMode: boolean) {
+  if (sort === 'price-asc' || sort === 'price-desc') {
+    const direction = sort === 'price-asc' ? 1 : -1;
+    return items
+      .map(item => ({ item, price: readMarketplaceListingPresentation(item)?.price }))
+      .sort((a, b) => {
+        if (a.price === undefined) return b.price === undefined ? 0 : 1;
+        if (b.price === undefined) return -1;
+        return direction * (a.price - b.price);
+      })
+      .map(({ item }) => item);
+  }
+
   const next = [...items];
-
-  if (sort === 'price-asc') {
-    next.sort((a, b) => a.price - b.price);
-    return next;
-  }
-
-  if (sort === 'price-desc') {
-    next.sort((a, b) => b.price - a.price);
-    return next;
-  }
-
   if (!semanticMode || sort === 'newest') {
     next.sort((a, b) => {
       const aTime = 'created_at' in a && a.created_at ? new Date(a.created_at).getTime() : 0;

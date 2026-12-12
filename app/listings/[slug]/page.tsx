@@ -1,3 +1,5 @@
+import {readEstatePresentation} from '@/api/listingAuthority';
+import EstatePublicListing from './EstatePublicListing';
 import {LISTING_DATA_HEADER, LISTING_UUID, ListingUnavailable} from '@/lib/listing-http-status';
 import CurrentDisplayFreshness from '@/components/listings/CurrentDisplayFreshness';
 import { formatMarketplaceCategoryName } from '@/lib/marketplaceCategories';
@@ -70,6 +72,13 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
     return { title: 'Not Found' };
   }
 
+  const estate = readEstatePresentation(listing);
+  if (estate) return {
+    title: estate.public_fields.title,
+    description: estate.public_fields.description.slice(0, 200),
+    alternates: {canonical: `https://ai.market/listings/${estate.slug}`},
+  };
+
   const sample = generatedSampleState(listing) !== 'ordinary' ? samplePresentation(listing) : null;
   const title = sample?.title ?? listing.title;
   const description = sample ? sample.description
@@ -140,6 +149,8 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
   }
 
   const breadcrumbHref = listingsBreadcrumbHref(requestHeaders.get('referer'));
+  const estate = readEstatePresentation(listing);
+  if (estate) return <EstatePublicListing projection={estate} breadcrumbHref={breadcrumbHref} />;
   if (generatedSampleState(listing) !== 'ordinary') {
     return <GeneratedSamplePage listing={listing} emitJsonLd={DATASET_JSONLD_ENABLED} breadcrumbHref={breadcrumbHref} />;
   }

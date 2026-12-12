@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { ListingListItem, SearchResultItem } from '@/types';
 import { browseResponse, conflictingShortDescription, listingSummaryCases, markdownDescription } from '@/tests/listingSummaryFixture';
 import { MarketplaceListingCard } from './MarketplaceListingCard';
+import { formatMarketplaceCategoryName } from '@/lib/marketplaceCategories';
 
 vi.mock('next/link', () => import('@/tests/listingLinkPrefetchMock'));
 
@@ -16,6 +17,10 @@ describe('MarketplaceListingCard', () => {
     category: browseItem.category, price: browseItem.price, privacy_score: null,
     data_format: 'csv', source_row_count: 10, tags: [],
   };
+
+  it('labels a missing category without throwing', () => {
+    expect(formatMarketplaceCategoryName(undefined)).toBe('Uncategorized');
+  });
 
   it('links to the dataset with touch handling and a hover-only lift', async () => {
     const listing: ListingListItem = await Response.json({ ...browseItem, category: 'consumer-retail' }).json();

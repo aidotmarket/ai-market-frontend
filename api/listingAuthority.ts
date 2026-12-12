@@ -62,7 +62,7 @@ export interface AuthorityBinding {
   version_stop_sequence: number;
 }
 
-export type AuthorityStatementVariant = 'organisation_authorised' | 'own_data';
+export type AuthorityStatementVariant = 'organisation_authorised' | 'own_data' | 'estate_mandate_authorised';
 
 interface CoveredApprovalFields {
   authority_binding_hash: string;
@@ -107,7 +107,7 @@ export type AuthorityStatementSnapshot = {
   confirmation_version: CoveredConfirmationVersion;
 } & (
   | { organisation: string; variant: 'organisation_authorised' }
-  | { organisation: typeof NO_ORGANISATION; variant: 'own_data' }
+  | { organisation: typeof NO_ORGANISATION; variant: 'own_data' | 'estate_mandate_authorised' }
 );
 
 /** Discriminates the required explicit organisation_id in a server binding.
@@ -129,7 +129,7 @@ export type AuthorityStatementContext = BoundOrganisationAuthority | NoOrganisat
 export interface CoveredConfirmationContract {
   version: CoveredConfirmationVersion;
   statements: Partial<Record<ConfirmationKey, string>>;
-  authority_statement_variants: Record<AuthorityStatementVariant, string>;
+  authority_statement_variants: Partial<Record<AuthorityStatementVariant, string>>;
 }
 
 export interface PolicyUpdate {
@@ -166,3 +166,123 @@ export type ListingAuthorityError =
   | { status: 409; code: ListingAuthorityConflictCode }
   // The spec defines a status only for this case, not a backend wire code.
   | { status: 503; kind: 'enforcement_unavailable' };
+
+export const ESTATE_PRESENTATION = 'seller-listing-review-v3-authority-estate-v1';
+export const ESTATE_INVENTORY = 'public-surface-inventory-estate-v1';
+export const ESTATE_ATTESTATION = 'The seller attests: this estate ZIP contains reviewed derived text, table values, a data card and a member index. It contains no original source files or vectors.';
+
+export function isEstateCapability(value: {
+  import_enabled?: boolean;
+  contract_version?: string;
+  handoff_versions?: number[];
+  estate_import_enabled?: boolean;
+  estate_presentation_version?: string;
+  estate_inventory_version?: string;
+}) {
+  return value.import_enabled === true && value.contract_version === LISTING_AUTHORITY_CONTRACT_VERSION &&
+    value.estate_import_enabled === true && Array.isArray(value.handoff_versions) &&
+    value.handoff_versions.includes(1) && value.handoff_versions.includes(2) &&
+    value.estate_presentation_version === ESTATE_PRESENTATION && value.estate_inventory_version === ESTATE_INVENTORY;
+}
+
+export const ESTATE_FORMATS = ['txt', 'md', 'markdown', 'html', 'htm', 'docx', 'pptx', 'xlsx', 'csv', 'eml', 'mbox', 'pdf', 'png', 'jpg', 'jpeg', 'tif', 'tiff'] as const;
+export const ESTATE_FINDINGS = ['person', 'email', 'phone', 'national_id', 'iban', 'address'] as const;
+export const ESTATE_ROLES = ['administrator', 'liquidator', 'trustee', 'broker'] as const;
+
+export interface EstateCard {
+  version: 1;
+  description: string;
+  source_description: string;
+  document_count: number;
+  table_count: number;
+  derived_bytes: number;
+  date_from?: string | null;
+  date_until?: string | null;
+  formats: (typeof ESTATE_FORMATS)[number][];
+  scan_outcome: 'no_findings' | 'findings_reviewed';
+  finding_categories: (typeof ESTATE_FINDINGS)[number][];
+  findings: number;
+  redactions: number;
+  exclusions: number;
+  retentions: number;
+  csv_transform_rule: 'formula-apostrophe-v1';
+  csv_transform_count: number;
+  role: (typeof ESTATE_ROLES)[number];
+  authority_statement: string;
+  authority_document_sha256: string;
+}
+
+export type EstateArtifact = { size: number; sha256: string };
+export type EstateSample = { mode: 'none' } | (EstateArtifact & { mode: 'standalone'; name: 'sample.txt' | 'sample.csv' });
+export interface EstatePublishedMandate {
+  authority_document_sha256: string;
+  estate_zip_sha256: string;
+  effective_deadline: string;
+  open_ended: boolean;
+  expired: boolean;
+}
+
+export function estateSellerConfirmation(input: {
+  draftId: string;
+  requestId: string;
+  reviewHash: string;
+  renderHash: string;
+  bindingHash: string;
+  authorityConfirmed: boolean;
+  variants: Partial<Record<AuthorityStatementVariant, string>>;
+  license?: LicenseSelection;
+}): CoveredApproval {
+  const {draftId, requestId, reviewHash, renderHash, bindingHash, authorityConfirmed, variants, license} = input;
+  const variant = variants.estate_mandate_authorised === 'I am authorised under the reviewed mandate to sell the data covered by this listing.'
+    && !variants.organisation_authorised ? 'estate_mandate_authorised'
+    : variants.organisation_authorised === 'I am authorised to sell this for my organisation'
+      && !variants.estate_mandate_authorised ? 'organisation_authorised' : null;
+  if (authorityConfirmed !== true || !variant || variants.own_data || license && license.kind !== 'standard')
+    throw new Error('AUTHORITY_REVIEW_REQUIRED');
+  const common = {
+    draft_id: draftId, request_id: requestId, review_hash: reviewHash, render_hash: renderHash, authority_binding_hash: bindingHash,
+    authority_statement_variant: variant, organisation_authority_confirmed: true, ownership_confirmed: true,
+    privacy_confirmed: true, public_disclosure_confirmed: true, sample_decision: 'none',
+  } as const;
+  return license ? {...common, confirmation_version: 'seller-listing-confirmation-v3-authority-v1',
+    license_selection: license, price_confirmed: true, license_confirmed: true, covenant_authority_confirmed: true}
+    : {...common, confirmation_version: 'seller-listing-confirmation-v1-authority-v1', price_license_confirmed: true};
+}
+
+export async function confirmEstateSeller(
+  versionId: string,
+  purchaser: boolean,
+  body: CoveredApproval,
+  signal: AbortSignal,
+) {
+  const {nativeWrite} = await import('./connector-seller-settings');
+  const {sameLicenseSelection} = await import('./sellerListingReview');
+  if (purchaser) return {gateway: await nativeWrite<{authority_version_id: string; binding_hash: string}>(
+    `/listing-authority/versions/${encodeURIComponent(versionId)}/confirm-seller`, body, signal)};
+  const approval = await nativeWrite<import('./sellerListingReview').ApprovalReceipt>('/seller-workspace/listing-approval', body, signal);
+  if (!approval.id || approval.review_hash !== body.review_hash || approval.render_hash !== body.render_hash ||
+      approval.sample_decision !== 'none' || ('license_selection' in body && !sameLicenseSelection(approval.license_selection, body.license_selection)))
+    throw new Error('AUTHORITY_ENFORCEMENT_UNAVAILABLE');
+  return {approval: {...approval, draft_id: body.draft_id ?? undefined}};
+}
+
+export interface EstatePublicPresentation {
+  id: string;
+  slug: string;
+  public_fields: Record<string, unknown> & {title: string; description: string; price: string | number};
+}
+
+export function readEstatePresentation(value: unknown): EstatePublicPresentation | null {
+  const projection = value as {id?: unknown; slug?: unknown; presentation_version?: unknown;
+    inventory_version?: unknown; public_fields?: EstatePublicPresentation['public_fields']} | null;
+  if (projection?.presentation_version !== ESTATE_PRESENTATION) return null;
+  const fields = projection.public_fields;
+  if (projection.inventory_version !== ESTATE_INVENTORY || typeof projection.id !== 'string' ||
+      !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(projection.id) ||
+      typeof projection.slug !== 'string' || typeof fields?.title !== 'string' ||
+      typeof fields.description !== 'string' || fields.seller_attestation !== ESTATE_ATTESTATION ||
+      (typeof fields.price !== 'number' && (typeof fields.price !== 'string' || !/^\d+(?:\.\d{1,2})?$/.test(fields.price))) ||
+      !Number.isFinite(Number(fields.price)) || Number(fields.price) < 0)
+    throw new Error('Estate listing presentation could not be verified');
+  return {id: projection.id, slug: projection.slug, public_fields: fields};
+}

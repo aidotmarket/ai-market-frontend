@@ -2,7 +2,7 @@ import axios from 'axios';
 import { sessionCsrf } from '@/lib/session-csrf';
 import { useAuthStore } from '@/store/auth';
 import { api } from './client';
-import type { ListingAuthorityReferences } from './listingAuthority';
+import {isEstateCapability, type EstatePublishedMandate, type ListingAuthorityReferences} from './listingAuthority';
 
 const BASE_PATH = '/seller-workspace';
 const SAFE_IDEMPOTENCY_KEY = /^[a-z0-9][a-z0-9_.:-]{0,127}$/;
@@ -400,10 +400,13 @@ export async function uploadWorkspaceSample(connectionId:string,sourceVersion:nu
 // C2 first-party intake. Private purchaser data is never sent to approval.
 export interface AuthorityCapabilities {
   import_enabled:boolean; contract_version:string; handoff_versions:number[];
+  estate_import_enabled?: boolean;
+  estate_presentation_version?: string;
+  estate_inventory_version?: string;
 }
 export type AuthorityTarget =
   | {type:'bucket';selection:import('./sellerListingSource').SourceContent}
-  | {type:'gateway';gateway_id:string;file_ids:string[];expected_metadata_revision:number};
+  | {type:'gateway';gateway_id:string;file_ids:string[];expected_metadata_revision:number;delivery_name?:'estate.zip'};
 export interface AuthorityImportRequest {
   contract_version:'listing-authority-v1'; handoff:string; idempotency_key:string;
   account_id:string; account_confirmed:true; target_confirmed:true; target:AuthorityTarget;
@@ -420,11 +423,56 @@ export interface AuthorityReview {
   public_review:{public_fields:Record<string,unknown>;rendered_html:string;render_hash:string;presentation_version:string;inventory_version:string};
   native_confirmed:boolean; purchaser_confirmed:boolean; purchaser_view:PurchaserView|null;
   purchaser_view_hash:string|null; gateway_metadata_revision:number|null;
+  seller_review?: {
+    blocked?: string;
+    review_hash?: string;
+    render_hash?: string;
+    authority_binding_hash?: string;
+    public_preview?: {public_fields: Record<string, unknown>};
+    statement_variants?: Partial<Record<import('./listingAuthority').AuthorityStatementVariant, string>>;
+    frozen_confirmation?: {authority_version_id: string; approval_id?: string; authority_binding_hash?: string; binding_hash?: string; state: string};
+  };
+  published?: {listing_version_id: string; stop_sequence: number; state: 'current' | 'stopped' | 'historical'; estate?: EstatePublishedMandate};
 }
 
 export async function getAuthorityCapabilities(){const {nativeRead}=await import('./connector-seller-settings');return nativeRead<AuthorityCapabilities>('/listing-authority/capabilities');}
-export const authorityAvailable=(c:AuthorityCapabilities)=>c.import_enabled===true&&c.contract_version==='listing-authority-v1'&&c.handoff_versions.includes(1);
-export async function importAuthorityDraft(body:AuthorityImportRequest){const {nativeWrite}=await import('./connector-seller-settings');return nativeWrite<AuthorityImportReceipt>('/listing-authority/imports',body);}
+export const authorityAvailable=(c:AuthorityCapabilities)=>c.import_enabled===true&&c.contract_version==='listing-authority-v1'&&Array.isArray(c.handoff_versions)&&c.handoff_versions.includes(1);
+export const estateAvailable = isEstateCapability;
+
+export interface EstateSampleReceipt {receipt:string;size:number;sha256:string}
+export async function uploadEstateSample(importId: string, file: File, mediaType: 'text/plain' | 'text/csv', key: string, signal?: AbortSignal) {
+  const {nativeClient, nativeSession, sessionLifecycle} = await import('./connector-seller-settings');
+  const same = sessionLifecycle();
+  const {headers} = nativeSession();
+  signal?.throwIfAborted();
+  // A raw File gives the browser a known Content-Length. Length is a forbidden request header in browsers.
+  const {data} = await nativeClient.put<EstateSampleReceipt>(`/listing-authority/imports/${encodeURIComponent(importId)}/estate-sample`, file, {
+    headers: {...headers, 'Content-Type': mediaType, 'Idempotency-Key': key}, signal,
+  });
+  if (!same()) throw new Error('SESSION_CHANGED');
+  signal?.throwIfAborted();
+  return data;
+}
+
+export type EstateReconfirmationReceipt = {draft_id: string; authority_version_id: string; listing_id: string};
+export async function changeEstateMandate(versionId: string, listingVersion: string, key: string, action: 'withdraw' | 'reconfirm') {
+  const {nativeWrite} = await import('./connector-seller-settings');
+  return nativeWrite<EstateReconfirmationReceipt | {receipt: string; cutoff_at: string; authority_version_id: string}>(
+    `/listing-authority/versions/${encodeURIComponent(versionId)}/estate-${action}`, {
+      expected_current_version: listingVersion, idempotency_key: key,
+      ...(action === 'withdraw' ? {reason: 'mandate_withdrawn'} : {confirmed: true}),
+    },
+  );
+}
+
+export async function importAuthorityDraft(body: AuthorityImportRequest) {
+  // The import router has a separate JSON body limit. Include the 64-character
+  // CSRF field added by nativeWrite when measuring the wire request.
+  const bytes = new TextEncoder().encode(JSON.stringify({...body, csrf: '0'.repeat(64)})).length;
+  if (bytes > 64 * 1024) throw new Error('AUTHORITY_REQUEST_TOO_LARGE');
+  const {nativeWrite} = await import('./connector-seller-settings');
+  return nativeWrite<AuthorityImportReceipt>('/listing-authority/imports', body);
+}
 export async function readAuthorityReview(id:string){const {nativeRead}=await import('./connector-seller-settings');return nativeRead<AuthorityReview>('/listing-authority/versions/'+encodeURIComponent(id)+'/review');}
 export async function confirmAuthorityReview(review:AuthorityReview,kind:'native'|'purchaser',key:string){
   const {nativeWrite}=await import('./connector-seller-settings');
@@ -433,4 +481,16 @@ export async function confirmAuthorityReview(review:AuthorityReview,kind:'native
     expected_binding_hash:review.binding_hash,idempotency_key:key,confirmed:true,
     ...(kind==='purchaser'?{gateway_metadata_revision:review.gateway_metadata_revision,view_hash:review.purchaser_view_hash}:{}),
   });
+}
+
+export async function setEstateWorkspaceVisibility(listingId: string, versionId: string, listed: boolean, key: string) {
+  const {data: result} = await api.post<{listing_id: string; listing_version_id: string; status: string}>(
+    `/seller-workspace/listing-publications/${encodeURIComponent(listingId)}/visibility`, {
+      request_id: key, expected_version: versionId, expected_status: listed ? 'unlisted' : 'published', listed,
+    }).catch((failure: unknown) => {
+      if (axios.isAxiosError(failure) && failure.response?.status === 409) throw new Error('AUTHORITY_REVIEW_STALE');
+      throw failure;
+    });
+  if (result.listing_id !== listingId || result.listing_version_id !== versionId ||
+      result.status !== (listed ? 'published' : 'unlisted')) throw new Error('AUTHORITY_REVIEW_STALE');
 }

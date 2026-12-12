@@ -208,5 +208,7 @@ export const getListingPreview = (id: string) => api.get(`/listings/${id}/previe
 export const publishListing = (id: string, licenseSelection?: LicenseSelection) => licenseSelection
   ? api.post(`/listings/${id}/publish`, {license_selection: licenseSelection})
   : api.post(`/listings/${id}/publish`);
-export const unpublishListing = (id: string) => api.post(`/listings/${id}/unpublish`);
+export const unpublishListing = (id: string, publication?: { expected_version: string }) => publication
+  ? api.post(`/listings/${id}/unpublish`, publication)
+  : api.post(`/listings/${id}/unpublish`);
 export const deleteListing = (id: string) => api.delete(`/listings/${id}`);
