@@ -12,7 +12,7 @@ const REDIRECT_CONTROL_CHARACTERS = /[\u0000-\u001F\u007F-\u009F\u2028\u2029]/u;
  * Validate a redirect URL to prevent open redirect attacks.
  * Decodes iteratively to handle double/triple encoding, blocks protocol-relative
  * and absolute URLs, and enforces an allowlist of path prefixes.
- * Returns the decoded safe path, preserving query encoding for canonical request IDs.
+ * Returns the decoded safe path.
  */
 export function validateRedirect(
   redirect: string | null | undefined,
@@ -42,10 +42,12 @@ export function validateRedirect(
   // Allowlist prefixes
   if (!ALLOWED_PREFIXES.some((p) => decoded.startsWith(p))) return fallback;
 
-  // Keep encoded query delimiters intact on request notification links.
-  const [path, query] = redirect.split('?', 2);
-  if (query && path.startsWith('/requests/') && isRequestId(path.slice('/requests/'.length))) {
-    return REDIRECT_CONTROL_CHARACTERS.test(decoded) ? fallback : redirect;
+  // Reject decoded control characters in canonical request redirects with a query.
+  const queryStart = redirect.indexOf('?');
+  if (queryStart !== -1 && queryStart < redirect.length - 1
+    && redirect.startsWith('/requests/') && isRequestId(redirect.slice('/requests/'.length, queryStart))
+    && REDIRECT_CONTROL_CHARACTERS.test(decoded)) {
+    return fallback;
   }
 
   return decoded;

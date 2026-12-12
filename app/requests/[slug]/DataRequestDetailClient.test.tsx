@@ -559,22 +559,25 @@ describe('DataRequestDetailClient authenticated fallback loading', () => {
     expect(mocks.getDataRequestResponses).not.toHaveBeenCalled();
   });
 
-  it('preserves the full request response deep link through sign-in', async () => {
+  it.each([
+    ['a valid', '00000000-0000-4000-8000-000000000002', '?response_id=00000000-0000-4000-8000-000000000002'],
+    ['an invalid', 'not-a-uuid', ''],
+    ['a duplicate', '00000000-0000-4000-8000-000000000002&response_id=00000000-0000-4000-8000-000000000003', ''],
+  ])('builds the sign-in return target for %s response ID', async (_label, responseQuery, expectedQuery) => {
     vi.stubEnv('NEXT_PUBLIC_BUYER_REQUEST_ANONYMIZATION_ENABLED', 'true');
     mocks.auth.user = null;
     mocks.auth.isAuthenticated = false;
     mocks.getDataRequest.mockRejectedValue(responseFailure(404, 'Request not found'));
     const requestPath = `/requests/${connectorDraftId}`;
-    const deepLink = `${requestPath}?response_id=00000000-0000-4000-8000-000000000002&view=a%26b&view=second`;
-    window.history.replaceState(null, '', deepLink);
+    window.history.replaceState(null, '', `${requestPath}?response_id=${responseQuery}&search=50%25+discount`);
     render(<DataRequestDetailClient slug={connectorDraftId} initialRequest={null} />);
 
     const link = await screen.findByRole('link', { name: 'Sign in to continue' });
     const loginUrl = new URL(link.getAttribute('href')!, window.location.origin);
     const redirect = loginUrl.searchParams.get('redirect');
     expect(loginUrl.pathname).toBe('/login');
-    expect(redirect).toBe(deepLink);
-    expect(resumeAuthContinuation(redirect)).toBe(deepLink);
+    expect(redirect).toBe(`${requestPath}${expectedQuery}`);
+    expect(resumeAuthContinuation(redirect)).toBe(`${requestPath}${expectedQuery}`);
     expect(mocks.getDataRequestResponses).not.toHaveBeenCalled();
   });
 

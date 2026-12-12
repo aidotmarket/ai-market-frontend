@@ -9,6 +9,17 @@ describe('validateRedirect', () => {
     expect(validateRedirect(encodeURIComponent(target))).toBe(target);
   });
 
+  it('accepts a request UUID with a response UUID query', () => {
+    const target = '/requests/00000000-0000-4000-8000-000000000001?response_id=00000000-0000-4000-8000-000000000002';
+
+    expect(validateRedirect(target)).toBe(target);
+    expect(validateRedirect(encodeURIComponent(target))).toBe(target);
+  });
+
+  it('continues to decode request slug redirects', () => {
+    expect(validateRedirect('/requests/retail-data?search=retail%20sales')).toBe('/requests/retail-data?search=retail sales');
+  });
+
   it.each(['https%3A%2F%2Fexternal.example', '%255Cexternal.example', '%250A'])('rejects unsafe encoded request query value %s', (value) => {
     const path = '/requests/00000000-0000-4000-8000-000000000001';
     expect(validateRedirect(`${path}?response_id=${value}`, path)).toBe(path);
