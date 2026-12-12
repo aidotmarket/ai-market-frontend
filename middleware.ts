@@ -94,6 +94,10 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
       return NextResponse.rewrite(new URL('/_listing-not-found', request.url));
     }
     if (!apiBase) return listingUnavailableResponse(503);
+    if (listingRef.length > 3 && listingRef.endsWith('.md')) {
+      const slug = encodeURIComponent(decodedRef.slice(0, -3));
+      return NextResponse.redirect(`${apiBase}/api/v1/public/listings/${slug}.md`, 308);
+    }
     try {
       const version = request.nextUrl.searchParams.get('version');
       if (version !== null) {
