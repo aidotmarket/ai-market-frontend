@@ -21,6 +21,7 @@ import { buyerRequestAnonymizationEnabled, exactPublicationPreview, hasPrivatePu
 import RequestConversation, { PRIVATE_CONVERSATION_HEADING_ID } from '@/components/RequestConversation';
 import { formatDate } from '@/lib/format';
 import { parseRequestCategories, REQUEST_CATEGORY_HINT } from '@/lib/marketplaceCategories';
+import { validateRedirect } from '@/lib/redirect';
 import { requestDisplayTitle } from '@/lib/request-display-title';
 import { requestUrgencyLabel } from '@/lib/request-urgency';
 import { AxiosError } from 'axios';
@@ -634,6 +635,8 @@ export default function DataRequestDetailClient({
   }
 
   if (!request) {
+    const requestPath = ownerRequestHref({ id: slug, slug: null });
+    const loginRedirect = search ? validateRedirect(`${requestPath}?${search}`, requestPath) : requestPath;
     return (
       <div className="mx-auto max-w-3xl px-4 sm:px-6 lg:px-8 py-16 text-center">
         <h1 className="text-2xl font-bold text-gray-900 mb-2">{readError === 'gone' ? 'Request no longer available' : readError === 'unavailable' ? 'Request could not be loaded' : 'Request not found'}</h1>
@@ -644,7 +647,7 @@ export default function DataRequestDetailClient({
           </button>
         )}
         {!readError && !isAuthenticated && buyerRequestAnonymizationEnabled() && isRequestId(slug) && (
-          <Link href={`/login?redirect=${encodeURIComponent(ownerRequestHref({ id: slug, slug: null }))}`} className="mr-3 text-sm text-[#3F51B5] underline">
+          <Link href={`/login?redirect=${encodeURIComponent(loginRedirect)}`} className="mr-3 text-sm text-[#3F51B5] underline">
             Sign in to continue
           </Link>
         )}

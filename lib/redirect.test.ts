@@ -9,6 +9,10 @@ describe('validateRedirect', () => {
     expect(validateRedirect(encodeURIComponent(target))).toBe(target);
   });
 
+  it.each(['https%3A%2F%2Fexternal.example', '%255Cexternal.example', '%250A'])('rejects unsafe encoded request query value %s', (value) => {
+    const path = '/requests/00000000-0000-4000-8000-000000000001';
+    expect(validateRedirect(`${path}?response_id=${value}`, path)).toBe(path);
+  });
 });
 
 describe('validateListingRedirect', () => {

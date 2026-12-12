@@ -1,3 +1,5 @@
+import { isRequestId } from './buyer-request-publication';
+
 export const AIM_DATA_CONTINUATION = /^\/oauth\/authorize\?request=([A-Za-z0-9_-]{43})(?![\s\S])/;
 export const CONNECTOR_CONTINUATION = /^\/oauth\/connect\?request=([A-Za-z0-9_-]{43})(?![\s\S])/;
 export const PENDING_ACTION_CONTINUATION = /^\/confirm\/([a-fA-F0-9]{8}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12})\?t=([A-Za-z0-9_-]{42}[AEIMQUYcgkosw048])(?![\s\S])/;
@@ -10,7 +12,7 @@ const REDIRECT_CONTROL_CHARACTERS = /[\u0000-\u001F\u007F-\u009F\u2028\u2029]/u;
  * Validate a redirect URL to prevent open redirect attacks.
  * Decodes iteratively to handle double/triple encoding, blocks protocol-relative
  * and absolute URLs, and enforces an allowlist of path prefixes.
- * Returns the decoded safe path, not the original.
+ * Returns the decoded safe path, preserving query encoding for canonical request IDs.
  */
 export function validateRedirect(
   redirect: string | null | undefined,
@@ -40,7 +42,12 @@ export function validateRedirect(
   // Allowlist prefixes
   if (!ALLOWED_PREFIXES.some((p) => decoded.startsWith(p))) return fallback;
 
-  // Return the DECODED safe path, not the original
+  // Keep encoded query delimiters intact on request notification links.
+  const [path, query] = redirect.split('?', 2);
+  if (query && path.startsWith('/requests/') && isRequestId(path.slice('/requests/'.length))) {
+    return REDIRECT_CONTROL_CHARACTERS.test(decoded) ? fallback : redirect;
+  }
+
   return decoded;
 }
 
