@@ -94,9 +94,18 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
       return NextResponse.rewrite(new URL('/_listing-not-found', request.url));
     }
     if (!apiBase) return listingUnavailableResponse(503);
-    if (listingRef.length > 3 && listingRef.endsWith('.md')) {
+    if (decodedRef.length > 3 && decodedRef.toLowerCase().endsWith('.md')) {
       const slug = encodeURIComponent(decodedRef.slice(0, -3));
-      return NextResponse.redirect(`${apiBase}/api/v1/public/listings/${slug}.md`, 308);
+      try {
+        const url = new URL(process.env.NEXT_PUBLIC_API_URL || apiBase);
+        if (url.protocol !== 'https:' && url.protocol !== 'http:') return listingUnavailableResponse(503);
+        url.pathname = `${url.pathname.replace(/\/$/, '')}/api/v1/public/listings/${slug}.md`;
+        url.search = '';
+        url.hash = '';
+        return NextResponse.redirect(url, 308);
+      } catch {
+        return listingUnavailableResponse(503);
+      }
     }
     try {
       const version = request.nextUrl.searchParams.get('version');
