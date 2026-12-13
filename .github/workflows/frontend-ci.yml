@@ -4,6 +4,8 @@ on:
   pull_request:
   push:
     branches: [main]
+  # Dispatch once to capture the two pre-squash #450 revisions.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -14,6 +16,7 @@ concurrency:
 
 jobs:
   frontend:
+    if: github.event_name != 'workflow_dispatch'
     # Playwright 1.56 supports Ubuntu 24.04.
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -37,3 +40,31 @@ jobs:
         run: npx playwright test --config playwright.workspace-runtime.config.ts
       - run: npm run test
       - run: npm run test:ssm-startup
+
+  continuity:
+    name: Continuity (Google Chrome) / ${{ matrix.ref || 'current checkout' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        # A blank ref uses checkout's normal event revision. The manual run
+        # checks the reviewed SHA and the fold SHA, whose tree was merged.
+        ref: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["da295a039d175fa0bc49cf29c4d29a6d50aeda36", "aeb39866d9f5751cef6e86212c4c20d464303469"]' || '[""]') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '24.22.1'
+          package-manager-cache: false
+      - name: Record revision and runner versions
+        run: |
+          git log -1 --format='Commit %H%nTree %T'
+          node --version
+          google-chrome --version
+      - run: npm ci
+      - name: Check offline continuity in Google Chrome
+        run: npm exec --offline -- playwright test --config playwright.continuity.config.ts --reporter=list
