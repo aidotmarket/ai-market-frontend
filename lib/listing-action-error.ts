@@ -90,6 +90,16 @@ export function sampleAmendmentErrorCode(error: unknown): string | undefined {
 
 export const SAMPLE_AMENDMENTS_DISABLED_MESSAGE = 'Sample changes are currently unavailable.';
 
+export function sampleAmendmentLicenceRefusal(error: unknown): string | undefined {
+  if (record(record(error)?.response)?.status !== 409) return undefined;
+  switch (sampleAmendmentErrorCode(error)) {
+    case 'license_acceptance_stale':
+      return 'We could not verify the licence acceptance for this sample change. No sample change was published.';
+    case 'license_signing_unavailable':
+      return 'Licence signing is currently unavailable for this sample change. No sample change was published.';
+  }
+}
+
 export function sampleAmendmentError(error: unknown, fallback: string): string {
   switch (sampleAmendmentErrorCode(error)) {
     case 'sample_amendment_disabled': return SAMPLE_AMENDMENTS_DISABLED_MESSAGE;

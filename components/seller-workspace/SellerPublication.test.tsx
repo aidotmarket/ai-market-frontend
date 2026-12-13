@@ -62,6 +62,13 @@ it('blocks a stale approval and ignores success after leaving the page',async()=
   late.rerender(<SellerPublication approval={approval} active={false} rendered/>);
   await act(async()=>finish(publication));expect(screen.queryByText(/published and available/)).toBeNull();
 });
+it('retains the first-publication conflict guidance for stale licence acceptance',async()=>{
+  api.publishListing.mockRejectedValueOnce({isAxiosError:true,response:{status:409,data:{detail:{code:'LICENSE_ACCEPTANCE_STALE'}}}});
+  render(<SellerPublication approval={approval} active rendered/>);
+  fireEvent.click(await screen.findByRole('button',{name:'Publish this listing'}));
+  expect((await screen.findByRole('alert')).textContent).toBe('The listing or files changed. Refresh the saved review and approve it again.');
+  expect(screen.queryByRole('link',{name:'Contact support'})).toBeNull();
+});
 it.each([
   ['SELLER_LEGAL_IDENTITY_REQUIRED','Your legal name and country are not saved',false],
   ['LEGAL_IDENTITY_CONFLICT','quick check by our support team',true],
@@ -154,17 +161,27 @@ it('waits for preparation recovery and forwards the signed preparation on the we
   } finally {get.mockRestore();}
 });
 
-it.each(['description', 'sample signed separately', 'sample with licence carry'])('publishes the licensed successor after preparation (%s)',async(kind)=>{
+// #1433 returns a structured stale conflict for prepare/publish, and a string when preparation signing is unavailable.
+it.each([
+  {kind:'description'},
+  {kind:'sample signed separately'},
+  {kind:'sample with licence carry', carries:true},
+  {kind:'sample with stale acceptance at preparation', refusedAt:'preparation', detail:{code:'LICENSE_ACCEPTANCE_STALE'}},
+  {kind:'sample with signing unavailable at preparation', refusedAt:'preparation', detail:'LICENSE_SIGNING_UNAVAILABLE'},
+  {kind:'sample with stale carried acceptance at publication', carries:true, refusedAt:'publication', detail:{code:'LICENSE_ACCEPTANCE_STALE'}},
+])('handles the licensed successor ($kind)',async({kind,carries,refusedAt,detail})=>{
   const sampleAmendment = kind !== 'description';
-  const carries = kind === 'sample with licence carry';
   const {publishListing}=await vi.importActual<typeof import('@/api/sellerListingPublication')>('@/api/sellerListingPublication');
   useAuthStore.setState({user:{id:id(99)} as User,token:'synthetic-session'});
   vi.mocked(useSellerSwitches).mockReturnValue({seller:true,bulk:true,effects:true});
   const fixture=instrument();
+  // Standing covenant 1.2 can be read from an approval but cannot be issued by the web signer.
+  const licenseSelection={...fixture.license_selection,identity_version:2};
+  if (typeof detail==='object') Object.assign(licenseSelection,{covenant_version:'1.2',covenant_sha256:hash});
   const reviewHash = 'd'.repeat(64);
   const row={...fixture,binding:{...fixture.binding,base_version_id:id(53),
     ...(sampleAmendment ? {sample_set_hash:reviewHash} : {})},
-    license_selection:{...fixture.license_selection,identity_version:2}};
+    license_selection:licenseSelection};
   const named: ApprovalReceipt={
     ...approval,id:row.binding.approval_id,draft_id:row.binding.draft_id,draft_version:row.binding.draft_version,
     render_hash:hash,review_hash:reviewHash,base_listing_version_id:id(53),license_selection:row.license_selection,
@@ -180,6 +197,7 @@ it.each(['description', 'sample signed separately', 'sample with licence carry']
     throw notFound;
   });
   const post=vi.spyOn(nativeClient,'post').mockImplementation(async path=>{
+    if(path===`/seller-workspace/listing-${refusedAt}`)throw {isAxiosError:true,response:{status:409,data:{detail}}};
     if(path==='/seller-workspace/listing-preparation')return {data:carries
       ? {...signed, binding: {...row.binding, licence_carry: carry}} : row};
     if(path==='/seller-workspace/listing-publication')return {data:{...publication,id:id(50),
@@ -190,7 +208,8 @@ it.each(['description', 'sample signed separately', 'sample with licence carry']
   });
   api.publishListing.mockImplementationOnce(publishListing);
 
-  render(<SellerPublication approval={named} active rendered standalone/>);
+  const onPublished=vi.fn();
+  render(<SellerPublication approval={named} active rendered standalone onPublished={onPublished}/>);
   const prepare=await screen.findByRole<HTMLButtonElement>('button',{name:'Prepare for publishing'});
   const publish=screen.getByRole<HTMLButtonElement>('button',{name:sampleAmendment?'Publish sample change':'Publish this listing'});
   await waitFor(()=>expect(prepare.disabled).toBe(false));
@@ -198,6 +217,19 @@ it.each(['description', 'sample signed separately', 'sample with licence carry']
   fireEvent.click(publish);
   expect(post).not.toHaveBeenCalled();
   fireEvent.click(prepare);
+  if (refusedAt==='preparation') {
+    const alert=await screen.findByRole('alert');
+    expect(alert.textContent).toContain(detail==='LICENSE_SIGNING_UNAVAILABLE'
+      ? 'Licence signing is currently unavailable for this sample change. No sample change was published.'
+      : 'We could not verify the licence acceptance for this sample change. No sample change was published.');
+    expect(screen.getByRole('link',{name:'Contact support'}).getAttribute('href')).toBe('/support');
+    expect(screen.queryByText(/Choose a licence|Prepare and sign/)).toBeNull();
+    expect(screen.queryByRole('button',{name:'Sign licence'})).toBeNull();
+    expect(publish.disabled).toBe(true);
+    expect(api.publishListing).not.toHaveBeenCalled();
+    expect(onPublished).not.toHaveBeenCalled();
+    return;
+  }
   if (carries) {
     await screen.findByText('Your existing licence acceptance covers this sample change.');
     expect(vi.mocked(signInstruments)).not.toHaveBeenCalled();
@@ -209,7 +241,16 @@ it.each(['description', 'sample signed separately', 'sample with licence carry']
   }
   await waitFor(()=>expect(publish.disabled).toBe(false));
   fireEvent.click(publish);
-  await screen.findByText(/published and available/);
+  if (refusedAt==='publication') {
+    const alert=await screen.findByRole('alert');
+    expect(alert.textContent).toContain('We could not verify the licence acceptance for this sample change. No sample change was published.');
+    expect(screen.getByRole('link',{name:'Contact support'}).getAttribute('href')).toBe('/support');
+    expect(screen.queryByText(/existing licence acceptance covers|approve it again|Choose a licence|Prepare and sign/)).toBeNull();
+    expect(screen.queryByText(/published and available/)).toBeNull();
+    expect(screen.queryByRole('button',{name:'Sign licence'})).toBeNull();
+    expect(publish.disabled).toBe(true);
+    expect(onPublished).not.toHaveBeenCalled();
+  } else await screen.findByText(/published and available/);
   expect(post).toHaveBeenLastCalledWith('/seller-workspace/listing-publication',expect.objectContaining({
     approval_id:named.id,preparation_id:signed.id,review_hash:named.review_hash,render_hash:named.render_hash,
   }),expect.anything());

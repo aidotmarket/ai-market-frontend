@@ -1,6 +1,7 @@
 'use client';
 import {useEffect,useRef,useState} from 'react';
-import {sampleAmendmentError, sampleAmendmentErrorCode} from "@/lib/listing-action-error";
+import Link from 'next/link';
+import {sampleAmendmentError, sampleAmendmentErrorCode, sampleAmendmentLicenceRefusal} from "@/lib/listing-action-error";
 import {nativeAuthError} from '@/api/connector-seller-settings';
 import {authSessionIdentity,useAuthStore} from '@/store/auth';
 import type {ApprovalReceipt} from '@/api/sellerListingReview';
@@ -55,6 +56,7 @@ export default function SellerPreparation({approval,active,onChange,onLoaded,pub
     } finally {if(action.current===controller){action.current=null;setBusy(false);}}
   }
   const authError=nativeAuthError(error);
+  const licenceRefusal=approval.sample_amendment ? sampleAmendmentLicenceRefusal(error) : undefined;
   if(unavailable)return allowPreparation ? null :
     <button type="button" disabled={!active} onClick={()=>setRetry(n=>n+1)}>Refresh preparation status</button>;
   return <section aria-label="Listing preparation" className="space-y-4">
@@ -64,7 +66,7 @@ export default function SellerPreparation({approval,active,onChange,onLoaded,pub
     {approval.sample_amendment && !published && value?.signing_required && <p className="text-sm text-gray-700">Sign the licence for the existing paid files before publishing the sample change.</p>}
     {!published&&justSigned&&<p role="status">Licence signed. Your listing is not published yet. Select Publish this listing when you’re ready.</p>}
     {!published&&allowPreparation&&loaded&&!value&&<button disabled={!active||busy||publicationBlocked} onClick={()=>void prepare()}>{busy?'Preparing…':'Prepare for publishing'}</button>}
-    {!!error&&!authError&&<p role="alert">{approval.sample_amendment ? sampleAmendmentError(error, preparationError(error)) : preparationError(error)}</p>}
+    {!!error&&!authError&&<p role="alert">{licenceRefusal ? <>{licenceRefusal} <Link href="/support" className="underline">Contact support</Link> for help with this listing.</> : approval.sample_amendment ? sampleAmendmentError(error, preparationError(error)) : preparationError(error)}</p>}
     {!!authError&&<NativeSellerAuth error={authError} />}
     {!busy&&<button disabled={!active} onClick={()=>setRetry(n=>n+1)}>Refresh preparation status</button>}
     {!published&&active&&value?.status==='prepared'&&value.license_selection&&<WorkspaceBatchSigning preparation={value as SigningInstrument} onSigned={rows=>{const signed=rows.find(row=>row.id===value.id);if(signed){const next={...value,...signed};setValue(next);setJustSigned(true);changed.current(next);}}}/>}
