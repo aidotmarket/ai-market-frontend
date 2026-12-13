@@ -850,7 +850,7 @@ it("keeps a successor's description across sections and saves only that field", 
   fireEvent.click(button(copy.accept));
   await screen.findByText(copy.applied);
   const title = screen.getByRole("textbox", { name: "Title" });
-  const price = screen.getByRole("spinbutton", { name: "Your price (USD)" });
+  const price = screen.getByRole("textbox", { name: "Your price (USD)" });
   expect(title).toMatchObject({ readOnly: true, value: "Publication B" });
   expect(price).toMatchObject({ readOnly: true, value: "50.00" });
   expect(screen.queryByRole("textbox", { name: "Give allAI a starting point" })).toBeNull();

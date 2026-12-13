@@ -63,7 +63,13 @@ it('creates a raw draft from selected offerable files, saves its source, then op
   expect(api.saveSource.mock.invocationCallOrder[0]).toBeLessThan(api.push.mock.invocationCallOrder[0]);
 });
 
-it('saves a legacy gateway draft below the public floor without changing its price', async () => {
+it.each([
+  { value: '0', price: 0, privateNotice: false },
+  { value: '10', price: undefined, privateNotice: false },
+  { value: '25', price: 25, privateNotice: true },
+  { value: '249.99', price: 249.99, privateNotice: true },
+  { value: '250', price: 250, privateNotice: false },
+])('uses draft admission for gateway guidance and submission at $$value', async ({ value, price, privateNotice }) => {
   vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', 'true');
   api.files.mockResolvedValue({files:[describedFile], next_cursor:null});
   await ready();
@@ -71,11 +77,18 @@ it('saves a legacy gateway draft below the public floor without changing its pri
   fireEvent.click(screen.getByRole('button', {name:'Create listing'}));
   fireEvent.change(screen.getByLabelText('Title'), {target:{value:'Safe data'}});
   fireEvent.change(screen.getByLabelText('Description'), {target:{value:'A useful data set'}});
-  fireEvent.change(screen.getByLabelText('Price (USD)'), {target:{value:'249.99'}});
-  expect(screen.getByText(/save this price in a private draft/)).toBeTruthy();
+  const field = screen.getByLabelText<HTMLInputElement>('Price (USD)');
+  fireEvent.change(field, {target:{value}});
+  expect(!!screen.queryByText(/save this price in a private draft/)).toBe(privateNotice);
   fireEvent.click(screen.getByRole('button', {name:'Create draft'}));
+  if (price === undefined) {
+    expect(screen.getByRole('alert').textContent).toContain('a price of $0 or at least $25');
+    expect(api.createDraft).not.toHaveBeenCalled();
+    expect(field.value).toBe(value);
+    return;
+  }
   await waitFor(() => expect(api.push).toHaveBeenCalledWith('/dashboard/listings/listing-1/edit'));
-  expect(api.createDraft.mock.calls[0][0].price).toBe(249.99);
+  expect(api.createDraft).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ price }));
 });
 
 it.each([

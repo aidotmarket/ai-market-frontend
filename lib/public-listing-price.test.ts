@@ -35,6 +35,31 @@ it('uses localized guidance for explicit pricing refusals and leaves unrelated c
   }
 });
 
+it.each([
+  { minimum: '250.00', currency: 'USD', publicFloor: true },
+  { minimum: '25.00', currency: 'USD', publicFloor: false },
+  { minimum: '250.00', currency: 'EUR', publicFloor: false },
+  { minimum: '250.01', currency: 'USD', publicFloor: false },
+  { minimum: undefined, currency: 'USD', publicFloor: false },
+])('classifies a structured 422 for $minimum $currency', ({ minimum, currency, publicFloor }) => {
+  vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', 'true');
+  const copy = publicListingPriceCopy.en;
+  const refusal = { response: { status: 422, data: { detail: { code: 'price_below_minimum', minimum, currency } } } };
+  expect(publicPriceRefusal(refusal, copy)).toBe(publicFloor ? copy.refusal : undefined);
+  vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', 'false');
+  expect(publicPriceRefusal(refusal, copy)).toBeUndefined();
+});
+
+it('leaves other 422 price errors to the caller’s existing error handling', () => {
+  vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', 'true');
+  const error = {
+    response: { status: 422, data: { detail: [
+      { loc: ['body', 'price'], type: 'value_error', msg: 'Paid listings must be at least $25; free listings must be $0' },
+    ] } },
+  };
+  expect(publicPriceRefusal(error, publicListingPriceCopy.en)).toBeUndefined();
+});
+
 it('accepts a Spanish decimal comma without treating grouping separators as price digits', () => {
   expect(listingPriceCents('249,99', 'es')).toBe(24999);
   expect(listingPriceCents('250,00', 'es')).toBe(25000);

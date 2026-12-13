@@ -69,6 +69,46 @@ describe('EditListingPage', () => {
     vi.clearAllMocks();
   });
 
+  describe.each([
+    { flag: undefined, mode: 'default off' },
+    { flag: 'false', mode: 'rollback' },
+    { flag: 'true', mode: 'flag on' },
+  ])('price entry with $mode', ({ flag }) => {
+    it.each([
+      { status: 'draft', whole: '25', lastDigit: '9', amount: 25.09 },
+      { status: 'published', whole: '25', lastDigit: '9', amount: 25.09 },
+      { status: 'draft', whole: '99', lastDigit: '5', amount: 99.05 },
+      { status: 'published', whole: '99', lastDigit: '5', amount: 99.05 },
+      { status: 'published', whole: '250', lastDigit: '9', amount: 250.09 },
+    ])('preserves $amount through each keystroke on a $status listing', async ({ status, whole, lastDigit, amount }) => {
+      vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', flag);
+      listingsApi.getListing.mockResolvedValue({
+        ...baseListing, status, pricing: { price: 250, pricing_type: 'one_time' },
+      });
+      render(<EditListingPage />);
+      const price = await screen.findByLabelText<HTMLInputElement>('Price (USD)');
+      fireEvent.change(price, { target: { value: '' } });
+      for (let index = 0; index < whole.length; index += 1) {
+        fireEvent.change(price, { target: { value: price.value + whole[index] } });
+        expect(price.value).toBe(whole.slice(0, index + 1));
+      }
+      if (flag === 'true') {
+        fireEvent.change(price, { target: { value: price.value + '.' } });
+        expect(price.value).toBe(whole + '.');
+      }
+      fireEvent.change(price, { target: { value: price.value + (flag === 'true' ? '0' : '.0') } });
+      expect(price.value).toBe(whole + '.0');
+      fireEvent.change(price, { target: { value: price.value + lastDigit } });
+      expect(price.value).toBe(whole + '.0' + lastDigit);
+      const save = flag === 'true' && status === 'published' ? 'Save changes' : 'Save Draft';
+      fireEvent.click(screen.getByRole('button', { name: save }));
+      await waitFor(() => expect(listingsApi.updateListing).toHaveBeenCalledExactlyOnceWith(
+        'listing-1', expect.objectContaining({ price: amount }),
+      ));
+      expect(price.value).toBe(whole + '.0' + lastDigit);
+    });
+  });
+
   it.each(['one_time', 'subscription', 'both'])('checks the saved charged %s price for republication', async pricing_type => {
     vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', 'true');
     listingsApi.getListing.mockResolvedValue({
@@ -97,6 +137,8 @@ describe('EditListingPage', () => {
     listingsApi.getListing.mockResolvedValue({...baseListing, pricing:{price:249.99, pricing_type, subscription_price_monthly:40}});
     render(<EditListingPage />);
     fireEvent.change(await screen.findByLabelText('Description'), {target:{value:'Changed copy'}});
+    const mixed = screen.queryByRole<HTMLInputElement>('radio', { name: 'One-time purchase and subscription' });
+    expect(mixed?.checked).toBe(pricing_type === 'both' ? true : undefined);
     fireEvent.click(screen.getByRole('button', {name:'Save changes'}));
     await waitFor(() => expect(listingsApi.updateListing).toHaveBeenCalledOnce());
     const patch = listingsApi.updateListing.mock.calls[0][1];
@@ -109,17 +151,20 @@ describe('EditListingPage', () => {
   it('keeps the proposed price and label after a server reprice refusal', async () => {
     vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', 'true');
     listingsApi.getListing.mockResolvedValue(baseListing);
-    listingsApi.updateListing.mockRejectedValueOnce({response:{status:422, data:{detail:{message:'Public price must be at least $250.'}}}});
+    listingsApi.updateListing.mockRejectedValueOnce({
+      response: { status: 422, data: { detail: { code: 'price_below_minimum', minimum: '250.00', currency: 'USD' } } },
+    });
     render(<EditListingPage />);
     const price = await screen.findByLabelText<HTMLInputElement>('Price (USD)');
     fireEvent.change(price, {target:{value:'249.99'}});
-    const mixed = screen.getByRole<HTMLInputElement>('radio', {name:'One-time purchase and subscription'});
-    fireEvent.click(mixed);
+    expect(screen.queryByRole('radio', { name: 'One-time purchase and subscription' })).toBeNull();
+    const subscription = screen.getByRole<HTMLInputElement>('radio', {name:'Subscription'});
+    fireEvent.click(subscription);
     fireEvent.click(screen.getByRole('button', {name:'Save changes'}));
     expect((await screen.findByRole('alert')).textContent).toContain('US$250');
     expect(price.value).toBe('249.99');
-    expect(mixed.checked).toBe(true);
-    expect(listingsApi.updateListing.mock.calls[0][1]).toMatchObject({price:249.99, pricing_type:'both'});
+    expect(subscription.checked).toBe(true);
+    expect(listingsApi.updateListing.mock.calls[0][1]).toMatchObject({price:249.99, pricing_type:'subscription'});
   });
 
   it('sends a label-only change through server pricing admission', async () => {

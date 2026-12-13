@@ -74,7 +74,13 @@ export function publicPriceRefusal(error: unknown, copy: typeof publicListingPri
   if (response?.status !== 409 && response?.status !== 422 && response?.status !== 400) return undefined;
   const data = record(response.data);
   const detail = data?.detail;
-  const messages = [detail, record(detail)?.message, record(data?.error)?.message];
+  const structured = record(detail);
+  if (response.status === 422 && structured?.code === 'price_below_minimum') {
+    const minimum = structured.minimum;
+    return structured.currency === 'USD' && typeof minimum === 'string' &&
+      listingPriceCents(minimum) === PUBLIC_LISTING_FLOOR_CENTS ? copy.refusal : undefined;
+  }
+  const messages = [detail, structured?.message, record(data?.error)?.message];
   // Read the existing error envelopes. Only classify explicit pricing guidance.
   if (messages.some(message => typeof message === 'string' &&
     /\b(price|pricing|charge|amount)\b/i.test(message) &&
@@ -82,9 +88,5 @@ export function publicPriceRefusal(error: unknown, copy: typeof publicListingPri
     /(?:\$|\bUSD)\s*250(?:\.00)?(?!\d|[.,]\d)|\b250(?:\.00)?\s*(USD|dollars)\b|\b25,?000\s*cents\b/i.test(message))) {
     return copy.refusal;
   }
-  if (Array.isArray(detail) && detail.some(item => {
-    const location = record(item)?.loc;
-    return Array.isArray(location) && location[0] === 'body' && location.at(-1) === 'price';
-  })) return copy.amount;
   return undefined;
 }

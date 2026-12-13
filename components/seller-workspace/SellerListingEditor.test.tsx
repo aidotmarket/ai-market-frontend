@@ -265,6 +265,28 @@ it('renders an allAI description proposal with the listing renderer before accep
  expect((screen.getByLabelText('Description') as HTMLTextAreaElement).value).toBe('# Suggested\n\n**Details** and [link](https://example.com)');
 });
 
+it('keeps partial prices in Workspace and saves a deliberately cleared price as blank', async () => {
+  const save = vi.fn().mockResolvedValue(undefined);
+  render(<SellerListingEditor onSave={save} />);
+  fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Draft title' } });
+  const field = screen.getByLabelText<HTMLInputElement>('Your price (USD)');
+  const saveButton = screen.getByRole<HTMLButtonElement>('button', { name: 'Save private draft' });
+  for (const value of ['-', '.', '25.', '25e']) {
+    fireEvent.change(field, { target: { value } });
+    expect(field.value).toBe(value);
+    expect(field.getAttribute('aria-invalid')).toBe('true');
+    expect(saveButton.disabled).toBe(true);
+    fireEvent.click(saveButton);
+    expect(save).not.toHaveBeenCalled();
+  }
+  fireEvent.change(field, { target: { value: '' } });
+  expect(field.value).toBe('');
+  expect(field.getAttribute('aria-invalid')).toBe('false');
+  fireEvent.click(saveButton);
+  await act(async () => {});
+  expect(save).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ price: '' }), undefined);
+});
+
 it('preserves a sub-floor price on private draft save with the public floor enabled', async () => {
   vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', 'true');
   try {

@@ -117,6 +117,8 @@ export default function EditListingPage() {
     : data.price !== '10';
   const labelChanged = !!savedPricing && data.pricing_type !== savedPricing.pricing_type;
   const pricingChanged = priceChanged || labelChanged;
+  const pricingTypes: EditData['pricing_type'][] = ['one_time', 'subscription'];
+  if (floorEnabled && savedPricing?.pricing_type === 'both') pricingTypes.push('both');
   const canPublish = data.status === 'unlisted' || (data.status === 'draft' && savedGatewaySourceListingId === id);
 
   const publishPriceReason = floorEnabled && !displayOnly && canPublish
@@ -417,7 +419,7 @@ export default function EditListingPage() {
         <div className="space-y-4 border-t border-gray-100 pt-4">
           <h3 className="text-sm font-semibold text-gray-900">Pricing</h3>
           <div className="flex gap-4">
-            {(floorEnabled ? ['one_time', 'subscription', 'both'] as const : ['one_time', 'subscription'] as const).map((type) => (
+            {pricingTypes.map((type) => (
               <label key={type} className="flex items-center gap-2 cursor-pointer">
                 <input
                   type="radio"
@@ -451,7 +453,7 @@ export default function EditListingPage() {
                   value={data.price}
                   onChange={(e) => {
                     setPriceError(null);
-                    update({ price: floorEnabled ? e.target.value : String(Number(e.target.value)) });
+                    update({ price: e.target.value });
                   }}
                   className="w-full rounded-lg border border-gray-300 pl-7 pr-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#3F51B5]"
                 />
