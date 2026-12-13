@@ -11,7 +11,7 @@ import { useRouter, useParams } from 'next/navigation';
 import { getListingAccessWindow, getListing, updateListing, unpublishListing, publishListing } from '@/api/listings';
 import { notifyCapabilitiesChanged } from '@/components/onboarding/SellerSetupProgressBar';
 import { useToast } from '@/components/Toast';
-import { belowPublicListingFloor, listingPriceCents, publicListingFloorEnabled, publicListingPriceCopy, publicPriceRefusal } from '@/lib/public-listing-price';
+import { belowPublicListingFloor, LISTING_MAX_CENTS, listingPriceCents, publicListingFloorEnabled, publicListingPriceCopy, publicPriceRefusal } from '@/lib/public-listing-price';
 import { useAllAILocale } from '@/components/allai/AllAIContext';
 import { formatListingActionError } from '@/lib/listing-action-error';
 import SellerAtAGlance from '@/components/listings/SellerAtAGlance';
@@ -111,9 +111,9 @@ export default function EditListingPage() {
     setSavedGatewaySourceListingId(id);
     setSavedGateway(gateway); setSourceFiles(files); setPublishError(null); setPublishBlockers([]);
   }, [id]);
-  const cents = listingPriceCents(data.price, locale);
+  const cents = listingPriceCents(data.price, Number.MAX_SAFE_INTEGER);
   const priceChanged = savedPricing
-    ? data.price !== savedPricing.price && (cents === undefined || cents !== listingPriceCents(savedPricing.price, locale))
+    ? data.price !== savedPricing.price && (cents === undefined || cents !== listingPriceCents(savedPricing.price, Number.MAX_SAFE_INTEGER))
     : data.price !== '10';
   const labelChanged = !!savedPricing && data.pricing_type !== savedPricing.pricing_type;
   const pricingChanged = priceChanged || labelChanged;
@@ -123,7 +123,7 @@ export default function EditListingPage() {
 
   const publishPriceReason = floorEnabled && !displayOnly && canPublish
     ? pricingChanged ? priceCopy.saveFirst
-      : belowPublicListingFloor(savedPricing?.price ?? '', locale) ? priceCopy.savedPrice : undefined
+      : belowPublicListingFloor(savedPricing?.price ?? '') ? priceCopy.savedPrice : undefined
     : undefined;
 
   const fetchListing = useCallback(async () => {
@@ -194,11 +194,11 @@ export default function EditListingPage() {
   const handleSave = async () => {
     if (descriptionTooLong(data.description)) return;
     setPriceError(null);
-    const price = floorEnabled ? (cents === undefined ? undefined : cents / 100) : Number(data.price);
-    if (priceChanged && price === undefined) {
-      setPriceError(priceCopy.amount);
+    if (cents === undefined || (floorEnabled && priceChanged && cents > LISTING_MAX_CENTS)) {
+      setPriceError(floorEnabled ? priceCopy.amount : priceCopy.amountFormat);
       return;
     }
+    const price = cents / 100;
     setActionError(null);
     setSaving(true);
     const submittedFormat = data.data_format;
@@ -444,10 +444,8 @@ export default function EditListingPage() {
                 </div>
                 <input
                   id="listing-price"
-                  type={floorEnabled ? 'text' : 'number'}
-                  inputMode={floorEnabled ? 'decimal' : undefined}
-                  min={floorEnabled ? undefined : 1}
-                  step={floorEnabled ? undefined : '0.01'}
+                  type="text"
+                  inputMode="decimal"
                   aria-describedby={priceError ? 'listing-price-error' : undefined}
                   aria-invalid={!!priceError}
                   value={data.price}
@@ -470,7 +468,7 @@ export default function EditListingPage() {
               />
             </div>
           </div>
-          {floorEnabled && !displayOnly && pricingChanged && belowPublicListingFloor(data.price, locale) &&
+          {floorEnabled && !displayOnly && pricingChanged && belowPublicListingFloor(data.price) &&
             <p className="text-sm text-amber-900">{data.status === 'published' ? priceCopy.liveEdit : data.status === 'unlisted' ? priceCopy.resume : priceCopy.draft}</p>}
           {priceError && <p id="listing-price-error" role="alert" className="text-sm text-red-800">{priceError}</p>}
         </div>

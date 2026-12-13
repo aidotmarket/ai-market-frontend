@@ -86,7 +86,8 @@ export default function SellerListingEditor({ assistant: providedAssistant, acti
   const listingLanguage = languageChoice?.title === draft.title && languageChoice.description === draft.description
     ? languageChoice.code ?? (isSavedCopy ? savedLanguage : undefined)
     : isSavedCopy ? savedLanguage : undefined;
-  const snapshot = JSON.stringify({ brief, ...draft, price, license, description_source_version: descriptionSourceVersion,
+  const draftPrice = descriptionOnly || priceInvalid ? price : price.replace(',', '.');
+  const snapshot = JSON.stringify({ brief, ...draft, price: draftPrice, license, description_source_version: descriptionSourceVersion,
     listing_language: listingLanguage });
   const [baselineVersion,setBaselineVersion]=useState(savedVersion);
   const draftId = listingPolish?.draft?.draft_id;

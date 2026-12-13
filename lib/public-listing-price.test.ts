@@ -8,6 +8,9 @@ it.each([
   ['0.00', 0], ['999999.99', 99999999], ['1000000.00', undefined],
   ['249.999', undefined], ['1e3', undefined], ['Infinity', undefined],
   ['250\n', undefined], ['-0.01', undefined], ['250 EUR', undefined], ['', undefined],
+  ['249,99', 24999], ['250,0', 25000], ['0,07', 7], ['999999,99', 99999999],
+  ['1,000', undefined], ['1.000,00', undefined], ['1,000.00', undefined],
+  ['99,,50', undefined], ['99,', undefined], ['99, 50', undefined],
 ])('validates %s in exact USD cents', (price, cents) => {
   expect(listingPriceCents(price)).toBe(cents);
 });
@@ -60,9 +63,21 @@ it('leaves other 422 price errors to the caller’s existing error handling', ()
   expect(publicPriceRefusal(error, publicListingPriceCopy.en)).toBeUndefined();
 });
 
-it('accepts a Spanish decimal comma without treating grouping separators as price digits', () => {
-  expect(listingPriceCents('249,99', 'es')).toBe(24999);
-  expect(listingPriceCents('250,00', 'es')).toBe(25000);
-  expect(listingPriceCents('1.000,00', 'es')).toBeUndefined();
-  expect(listingPriceCents('249,99', 'en')).toBeUndefined();
+it.each([
+  { status: 422, code: 'public_price_below_minimum', currency: 'USD', minimum_cents: 25000, floor: true },
+  { status: 422, code: 'public_price_below_minimum', currency: 'USD', minimum_cents: 25000, floor: true,
+    message: 'Set the public commercial price to at least USD $250.00, then review and retry.' },
+  { status: 422, code: 'public_price_below_minimum', currency: 'USD', minimum_cents: '25000', floor: false },
+  { status: 422, code: 'public_price_below_minimum', currency: 'USD', minimum_cents: 2500, floor: false },
+  { status: 422, code: 'public_price_below_minimum', currency: 'EUR', minimum_cents: 25000, floor: false },
+  { status: 422, code: 'public_price_invalid', currency: 'USD', minimum_cents: 25000, floor: false },
+  { status: 422, code: 'public_effective_price_unproven', currency: 'USD', minimum_cents: 25000, floor: false },
+  { status: 409, code: 'public_price_below_minimum', currency: 'USD', minimum_cents: 25000, floor: false },
+])('classifies the WIP 422 contract ($status $code $currency $minimum_cents)', ({status, floor, ...detail}) => {
+  vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', 'true');
+  const copy = publicListingPriceCopy.en;
+  const refusal = { response: { status, data: { detail } } };
+  expect(publicPriceRefusal(refusal, copy)).toBe(floor ? copy.refusal : undefined);
+  vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', 'false');
+  expect(publicPriceRefusal(refusal, copy)).toBeUndefined();
 });

@@ -79,6 +79,7 @@ describe('EditListingPage', () => {
       { status: 'published', whole: '25', lastDigit: '9', amount: 25.09 },
       { status: 'draft', whole: '99', lastDigit: '5', amount: 99.05 },
       { status: 'published', whole: '99', lastDigit: '5', amount: 99.05 },
+      { status: 'draft', whole: '250', lastDigit: '9', amount: 250.09 },
       { status: 'published', whole: '250', lastDigit: '9', amount: 250.09 },
     ])('preserves $amount through each keystroke on a $status listing', async ({ status, whole, lastDigit, amount }) => {
       vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', flag);
@@ -92,11 +93,9 @@ describe('EditListingPage', () => {
         fireEvent.change(price, { target: { value: price.value + whole[index] } });
         expect(price.value).toBe(whole.slice(0, index + 1));
       }
-      if (flag === 'true') {
-        fireEvent.change(price, { target: { value: price.value + '.' } });
-        expect(price.value).toBe(whole + '.');
-      }
-      fireEvent.change(price, { target: { value: price.value + (flag === 'true' ? '0' : '.0') } });
+      fireEvent.change(price, { target: { value: price.value + '.' } });
+      expect(price.value).toBe(whole + '.');
+      fireEvent.change(price, { target: { value: price.value + '0' } });
       expect(price.value).toBe(whole + '.0');
       fireEvent.change(price, { target: { value: price.value + lastDigit } });
       expect(price.value).toBe(whole + '.0' + lastDigit);
@@ -106,6 +105,37 @@ describe('EditListingPage', () => {
         'listing-1', expect.objectContaining({ price: amount }),
       ));
       expect(price.value).toBe(whole + '.0' + lastDigit);
+    });
+
+    it.each(['draft', 'published'])('requires an explicit valid price on a %s listing', async status => {
+      vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', flag);
+      listingsApi.getListing.mockResolvedValue({ ...baseListing, status });
+      render(<EditListingPage />);
+      const price = await screen.findByLabelText<HTMLInputElement>('Price (USD)');
+      const save = screen.getByRole('button', { name: flag === 'true' && status === 'published' ? 'Save changes' : 'Save Draft' });
+      for (const value of ['', ' ', '-', '.', '25.', '25,', '25e', '1,000', '1.000,00']) {
+        fireEvent.change(price, { target: { value } });
+        fireEvent.click(save);
+        expect(listingsApi.updateListing).not.toHaveBeenCalled();
+        expect(price.value).toBe(value);
+        expect(price.getAttribute('aria-invalid')).toBe('true');
+        const guidance = screen.getByRole('alert');
+        expect(price.getAttribute('aria-describedby')).toBe(guidance.id);
+        expect(guidance.textContent).toContain('Use a dot or comma');
+      }
+      fireEvent.change(price, { target: { value: '0' } });
+      fireEvent.click(save);
+      await waitFor(() => expect(listingsApi.updateListing).toHaveBeenCalledExactlyOnceWith(
+        'listing-1', expect.objectContaining({ price: 0 }),
+      ));
+      expect(price.getAttribute('aria-invalid')).toBe('false');
+
+      fireEvent.change(price, { target: { value: '99,05' } });
+      fireEvent.click(save);
+      await waitFor(() => expect(listingsApi.updateListing).toHaveBeenLastCalledWith(
+        'listing-1', expect.objectContaining({ price: 99.05 }),
+      ));
+      expect(price.value).toBe('99,05');
     });
   });
 
@@ -137,6 +167,7 @@ describe('EditListingPage', () => {
     listingsApi.getListing.mockResolvedValue({...baseListing, pricing:{price:249.99, pricing_type, subscription_price_monthly:40}});
     render(<EditListingPage />);
     fireEvent.change(await screen.findByLabelText('Description'), {target:{value:'Changed copy'}});
+    fireEvent.change(screen.getByLabelText('Price (USD)'), {target:{value:'249,99'}});
     const mixed = screen.queryByRole<HTMLInputElement>('radio', { name: 'One-time purchase and subscription' });
     expect(mixed?.checked).toBe(pricing_type === 'both' ? true : undefined);
     fireEvent.click(screen.getByRole('button', {name:'Save changes'}));
@@ -152,7 +183,7 @@ describe('EditListingPage', () => {
     vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', 'true');
     listingsApi.getListing.mockResolvedValue(baseListing);
     listingsApi.updateListing.mockRejectedValueOnce({
-      response: { status: 422, data: { detail: { code: 'price_below_minimum', minimum: '250.00', currency: 'USD' } } },
+      response: { status: 422, data: { detail: { code: 'public_price_below_minimum', minimum_cents: 25000, currency: 'USD' } } },
     });
     render(<EditListingPage />);
     const price = await screen.findByLabelText<HTMLInputElement>('Price (USD)');
