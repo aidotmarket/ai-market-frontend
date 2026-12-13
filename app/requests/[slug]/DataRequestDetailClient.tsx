@@ -26,7 +26,7 @@ import { canonicalRequestResponsePath } from '@/lib/redirect';
 import { requestDisplayTitle } from '@/lib/request-display-title';
 import { requestUrgencyLabel } from '@/lib/request-urgency';
 import { AxiosError } from 'axios';
-import type { DataRequestDetail, DataRequestResponse, DataRequestUrgency } from '@/types';
+import type { DataRequestDetail, DataRequestResponse, DataRequestUrgency, User } from '@/types';
 
 const URGENCY_BADGE: Record<DataRequestUrgency, string> = {
   low: 'bg-gray-100 text-gray-700',
@@ -82,21 +82,23 @@ function retryDescription(request: DataRequestDetail): string {
   return 'Retry stage unknown.';
 }
 
-function quoteErrorMessage(err: unknown, key: string): string {
-  const status = err instanceof AxiosError ? err.response?.status : undefined;
-  const detail: unknown = err instanceof AxiosError ? err.response?.data?.detail : undefined;
+function quoteErrorMessage(status: number | undefined, detail: unknown, key: string, refused: boolean): string {
+  if (status === 401) return 'Your session needs to be verified. Your entered quote is preserved. Try submitting again once saved quotes load.';
   if (status === 403 && detail && typeof detail === 'object' && 'error' in detail && detail.error === 'capability_required') {
     const steps = 'missing_steps' in detail && Array.isArray(detail.missing_steps) ? detail.missing_steps : [];
     const labels: Record<string, string> = { profile_name: 'profile name', company_name: 'company name', totp_enabled: 'two-factor authentication' };
     const basic = steps.filter((step): step is string => typeof step === 'string' && step in labels).map((step) => labels[step]);
     return `Quote not recorded. ${basic.length ? `Complete basic seller setup (${basic.join(', ')}) in your account, then try again.` : 'The service blocked seller access. Check your seller account setup or contact support.'}${steps.includes('stripe_payouts_live') ? ' The service also reported a Stripe requirement. Nonbinding quotes do not require Stripe; contact support if this block remains. Stripe is required for paid transactions.' : ''}`;
   }
-  if (status === 403 || status === 400 || status === 422) {
+  if (refused) {
     const reason = typeof detail === 'string' ? detail : Array.isArray(detail)
       ? detail.map((item) => item && typeof item.msg === 'string' ? item.msg : '').filter(Boolean).join('; ')
       : detail && typeof detail === 'object' && 'message' in detail && typeof detail.message === 'string' ? detail.message : '';
     const safeReason = reason.replaceAll(new RegExp(key, 'gi'), '[submission ID]');
-    return `Quote not recorded. ${safeReason ? `${safeReason} ` : ''}${status === 403 ? 'Check your seller account setup or contact support before trying again.' : 'Review the quote fields and try again.'}`;
+    const guidance = status === 403 ? 'Check your seller account setup or contact support before trying again.'
+      : status === 400 || status === 422 ? 'Review the quote fields and try again.'
+      : safeReason ? '' : 'Try again later.';
+    return ['Quote not recorded.', safeReason, guidance].filter(Boolean).join(' ');
   }
   if (status === 409) return 'The service reports a quote conflict. Check saved quotes to confirm this submission.';
   return 'Could not confirm whether your quote was recorded. Check saved quotes or retry the original submission. Your entered quote is preserved.';
@@ -111,6 +113,14 @@ type ResponseAttempt = {
   readonly draft: Readonly<RespondDraft>;
   readonly payload: Parameters<typeof submitDataRequestResponse>[1];
   outcome: 'refused' | 'unconfirmed' | 'conflict';
+  conflictingResponseId?: string;
+};
+
+type ResponseRead = {
+  context: string;
+  user: User;
+  requestId: string;
+  status: 'loading' | 'ready' | 'failed';
 };
 
 function sameResponseDraft(a: Readonly<RespondDraft>, b: Readonly<RespondDraft>) {
@@ -135,6 +145,10 @@ function exactResponse(rows: DataRequestResponse[], key: string, requestId: stri
     || rows.filter(item => item?.id === row.id).length !== 1 || typeof row.proposal !== 'string'
     || !['submitted', 'under_review', 'accepted', 'rejected', 'withdrawn'].includes(row.status)) return null;
   return visibleResponse(row);
+}
+
+function mergeSupplierResponses(existing: DataRequestResponse[], incoming: DataRequestResponse[]) {
+  return [...incoming, ...existing.filter(row => !incoming.some(saved => saved.id === row.id))];
 }
 
 interface DataRequestDetailClientProps {
@@ -175,13 +189,15 @@ export default function DataRequestDetailClient({
   const owner = useSyncExternalStore(subscribeAuthSessionOwner, authSessionOwner, authSessionOwner);
   const userId = user?.id;
   const context = `${slug}\0${isAuthenticated}\0${userId ?? ''}\0${owner}`;
-  const [requestRecord, setRequestRecord] = useState({ context, value: initialRequest });
+  const [requestRecord, setRequestRecord] = useState({ context, value: initialRequest, resourceId: initialRequest?.id });
   const currentRecord = requestRecord.context === context ? requestRecord.value : null;
   const request = currentRecord && hasPrivatePublication(currentRecord) && (!isAuthenticated || userId !== currentRecord.buyer_id)
     ? null : currentRecord;
   const responseCount = request?.response_count;
   const hasResponseCount = typeof responseCount === 'number' && Number.isFinite(responseCount) && responseCount >= 0;
-  const setRequest = (value: DataRequestDetail | null) => setRequestRecord({ context, value });
+  const setRequest = (value: DataRequestDetail | null, preserveResource = false) => setRequestRecord(previous => ({
+    context, value, resourceId: preserveResource && previous.context === context ? previous.resourceId : value?.id,
+  }));
   const [conversationNavigation, setConversationNavigation] = useState(0);
   // A denied selector hides the heading until the next selection settles.
   const pendingConversationFocus = useRef<{ responseId: string; url: string } | null>(null);
@@ -228,9 +244,13 @@ export default function DataRequestDetailClient({
     if (heading) focusConversationHeading(heading);
   }
   const [quoteRevision, setQuoteRevision] = useState(0);
-  const [responseRecord, setResponseRecord] = useState<{ requestId: string; items: DataRequestResponse[] } | null>(null);
+  const [responseRecord, setResponseRecord] = useState<{ context: string; requestId: string; buyer: boolean; items: DataRequestResponse[] } | null>(null);
+  const [responseRead, setResponseRead] = useState<ResponseRead | null>(null);
+  const [responseReload, setResponseReload] = useState(0);
   const [buyerResponsesLoaded, setBuyerResponsesLoaded] = useState(false);
-  const loadedResponses = responseRecord?.requestId === requestId ? responseRecord?.items ?? null : null;
+  const isOwner = Boolean(isAuthenticated && userId && request && userId === request.buyer_id);
+  const loadedResponses = responseRecord?.context === context && responseRecord.requestId === requestId && responseRecord.buyer === isOwner
+    ? responseRecord.items : null;
   const responses = loadedResponses ?? [];
   const [loading, setLoading] = useState(initialRequest === null);
   const [readError, setReadError] = useState<'unavailable' | 'gone' | null>(null);
@@ -275,6 +295,7 @@ export default function DataRequestDetailClient({
     mutationPending.current = false;
     setRequest(null);
     setResponseRecord(null);
+    setResponseRead(null);
     setBuyerResponsesLoaded(false);
     setLoading(true);
     setReadError(null);
@@ -313,11 +334,12 @@ export default function DataRequestDetailClient({
   const [responseError, setResponseError] = useState('');
   const responseAttempt = useRef<ResponseAttempt | null>(null);
   const responseOperation = useRef<AbortController | null>(null);
-  const confirmedResponseRequest = useRef<string | null>(null);
+  const confirmedResponse = useRef<{ requestId: string; responseId: string } | null>(null);
 
   useLayoutEffect(() => {
     responseAttempt.current = null;
-    confirmedResponseRequest.current = null;
+    confirmedResponse.current = null;
+    setResponseRecord(previous => previous?.context === context && previous.requestId === requestRecord.resourceId ? previous : null);
     setResponseDraft(EMPTY_RESPONSE_DRAFT);
     setSubmittingResponse(false);
     setCheckingResponse(false);
@@ -329,9 +351,8 @@ export default function DataRequestDetailClient({
         mutationPending.current = false;
       }
     };
-  }, [context, requestId]);
+  }, [context, requestRecord.resourceId]);
 
-  const isOwner = isAuthenticated && user && request && user.id === request.buyer_id;
   const showOwnerResponseList = isOwner && responses.length > 0;
   const showPublicResponseCount = hasResponseCount && !showOwnerResponseList;
   const privatePublication = Boolean(request && hasPrivatePublication(request));
@@ -343,10 +364,16 @@ export default function DataRequestDetailClient({
   const ownResponses = isOwner ? [] : responses;
   const responseRefusal = request?.response_refusal || null;
   const isOpenForResponses = request?.status === 'open' || request?.status === 'responses_received';
+  const listStatus = responseRead?.context === context && responseRead.user === user && responseRead.requestId === requestId
+    ? responseRead.status : null;
+  const canCheckResponse = hydrated && isAuthenticated && userId && !isOwner && !responseRefusal && (listStatus === 'ready' || listStatus === 'failed');
   const attempt = responseAttempt.current;
-  const editedUnconfirmedDraft = attempt?.outcome === 'unconfirmed' && !sameResponseDraft(attempt.draft, responseDraft);
-  const blocksResponse = !hydrated || !isAuthenticated || !userId || isOwner || !isOpenForResponses || responseRefusal
-    || loadedResponses === null || ownResponses.length > 0 || !proposal.trim() || editedUnconfirmedDraft || attempt?.outcome === 'conflict';
+  const editedUnconfirmedDraft = attempt && attempt.outcome !== 'refused' && !sameResponseDraft(attempt.draft, responseDraft);
+  const blocksResponse = !canCheckResponse || !isOpenForResponses || listStatus !== 'ready'
+    || loadedResponses === null || ownResponses.length > 0 || !proposal.trim() || editedUnconfirmedDraft;
+  const conflictReceipt = attempt?.outcome === 'conflict' ? attempt.conflictingResponseId : undefined;
+  const receipts = attempt ? ownResponses.filter(row => row.id === conflictReceipt)
+    : ownResponses.filter(row => !confirmedResponse.current || row.id === confirmedResponse.current.responseId);
   const lastCheckTime = checkedTime(request?.publication_checked_at);
   const nextCheckTime = checkedTime(request?.publication_retry_at);
 
@@ -410,13 +437,45 @@ export default function DataRequestDetailClient({
     }
   }
 
+  const recordResponse = useCallback((requestId: string, attempt: ResponseAttempt, response: DataRequestResponse) => {
+    confirmedResponse.current = { requestId, responseId: response.id };
+    responseAttempt.current = null;
+    setResponseRecord(existing => ({
+      context, requestId, buyer: false,
+      items: mergeSupplierResponses(existing?.context === context && existing.requestId === requestId && !existing.buyer ? existing.items : [], [response]),
+    }));
+    setResponseError('');
+    setResponseDraft(draft => sameResponseDraft(draft, attempt.draft) ? EMPTY_RESPONSE_DRAFT : draft);
+    setQuoteRevision(revision => revision + 1);
+  }, [context]);
+
+  const applySupplierResponses = useCallback((saved: DataRequestResponse[], requestId: string, userId: string) => {
+    const active = responseAttempt.current?.requestId === requestId ? responseAttempt.current : null;
+    const key = active?.payload.client_response_id;
+    const exact = key ? exactResponse(saved, key, requestId, userId) : null;
+    const visible = saved.filter(row => row.client_response_id == null || row.client_response_id !== key).map(visibleResponse);
+    if (active && exact) {
+      if (active.outcome === 'conflict') active.conflictingResponseId = exact.id;
+      visible.push(exact);
+    }
+    setResponseRecord(existing => ({
+      context, requestId, buyer: false,
+      items: mergeSupplierResponses(existing?.context === context && existing.requestId === requestId && !existing.buyer ? existing.items : [], visible),
+    }));
+    if (active?.outcome === 'unconfirmed' && exact) recordResponse(requestId, active, exact);
+  }, [context, recordResponse]);
+
   const loadData = useCallback(async () => {
     const generation = ++loadGeneration.current;
     const epoch = contextEpoch.current;
     const startedDuringMutation = mutationPending.current;
     const isCurrent = () => isAuthSessionOwner(owner) && visitActive.current && !startedDuringMutation && epoch === contextEpoch.current && currentContext.current === context && generation === loadGeneration.current;
-    if (isCurrent()) setBuyerResponsesLoaded(false);
+    if (isCurrent()) {
+      setBuyerResponsesLoaded(false);
+      setResponseRead(null);
+    }
     try {
+      const requestToken = useAuthStore.getState().token;
       const result = await getDataRequest(slug);
       if (!isCurrent()) return;
       const data = result && hasPrivatePublication(result) && (!isAuthenticated || userId !== result.buyer_id) ? null : result;
@@ -426,39 +485,50 @@ export default function DataRequestDetailClient({
       setPreparationError('');
 
       // The API restricts nonowners to their own supplier responses.
-      if (data && isAuthenticated && userId) {
+      if (data && isAuthenticated && user && userId) {
+        const read = { context, user, requestId: data.id };
+        setResponseRead({ ...read, status: 'loading' });
+        let resps: DataRequestResponse[] | null = null;
         try {
-          const resps = await getDataRequestResponses(data.id);
-          if (isCurrent() && resps.every(row => matchesResponseScope(row, data.id, userId === data.buyer_id ? undefined : userId))) {
-            if (responseAttempt.current?.requestId !== data.id) {
-              setResponseRecord((existing) => {
-                const visible = resps.map(visibleResponse);
-                const retained = userId !== data.buyer_id && existing?.requestId === data.id
-                  ? existing.items.filter(item => !visible.some(saved => saved.id === item.id)) : [];
-                return { requestId: data.id, items: [...visible, ...retained] };
-              });
-            }
-            if (userId === data.buyer_id) setBuyerResponsesLoaded(true);
-          }
+          resps = await getDataRequestResponses(data.id);
         } catch {
-          // May not have permission
+          // Retain the detail and offer a retry when only the list read fails.
         }
+        if (!isCurrent()) return;
+        // The public detail endpoint can fall back to an anonymous projection.
+        // If the protected list refreshed the token, resolve eligibility again.
+        const listToken = useAuthStore.getState().token;
+        const resolved = listToken === requestToken ? data : await getDataRequest(slug);
+        if (!isCurrent()) return;
+        if (!resolved || useAuthStore.getState().token !== listToken) throw new Error('Request eligibility changed during loading');
+        setRequest(resolved);
+        const buyer = userId === resolved.buyer_id;
+        if (resolved.id !== data.id || !Array.isArray(resps) || !resps.every(row => matchesResponseScope(row, resolved.id, buyer ? undefined : userId))) {
+          setResponseRead({ ...read, requestId: resolved.id, status: 'failed' });
+          return;
+        }
+        if (buyer) {
+          setResponseRecord({ context, requestId: resolved.id, buyer: true, items: resps.map(visibleResponse) });
+          setBuyerResponsesLoaded(true);
+        } else applySupplierResponses(resps, resolved.id, userId);
+        setResponseRead({ ...read, status: 'ready' });
       }
     } catch (err) {
       if (isCurrent()) {
         const status = err instanceof AxiosError ? err.response?.status : undefined;
-        setRequest(null);
+        const unavailable = status !== 410 && status !== 404 && status !== 403;
+        setRequest(null, unavailable);
         setReadError(status === 410 ? 'gone' : status === 404 || status === 403 ? null : 'unavailable');
       }
     } finally {
       if (isCurrent()) setLoading(false);
     }
-  }, [slug, context, user, userId, isAuthenticated]);
+  }, [slug, context, user, userId, isAuthenticated, applySupplierResponses]);
 
   useEffect(() => {
     if (!waitForResponseAuth) loadData();
     return () => { loadGeneration.current++; };
-  }, [loadData, waitForResponseAuth]);
+  }, [loadData, responseReload, waitForResponseAuth]);
 
   async function retryRead() {
     if (retryPending.current || mutationPending.current) return;
@@ -639,60 +709,63 @@ export default function DataRequestDetailClient({
     }
   }
 
-  function recordResponse(requestId: string, attempt: ResponseAttempt, response: DataRequestResponse) {
-    confirmedResponseRequest.current = requestId;
-    responseAttempt.current = null;
-    setResponseRecord({ requestId, items: [response] });
-    setResponseError('');
-    setResponseDraft(draft => sameResponseDraft(draft, attempt.draft) ? EMPTY_RESPONSE_DRAFT : draft);
-    setQuoteRevision(revision => revision + 1);
-  }
-
   function editResponseDraft(field: 'proposal' | 'proposedPrice' | 'timeline', value: string) {
     setResponseDraft(draft => ({ ...draft, [field]: value }));
   }
 
+  function finishResponseOperation(token: string | null) {
+    responseOperation.current = null;
+    mutationPending.current = false;
+    const auth = useAuthStore.getState();
+    if (auth.token !== token || auth.user !== user) {
+      setResponseRead(null);
+      setResponseReload(reload => reload + 1);
+    }
+  }
+
   async function checkSavedResponse() {
-    if (!request || !hydrated || !isAuthenticated || !userId || isOwner || mutationPending.current || !isAuthSessionOwner(owner)) return;
+    if (!request || !userId || !canCheckResponse || mutationPending.current || !isAuthSessionOwner(owner)) return;
+    if (listStatus === 'failed') {
+      await retryRead();
+      return;
+    }
     const epoch = beginMutation();
     const operation = new AbortController();
     responseOperation.current = operation;
     setCheckingResponse(true);
+    const token = useAuthStore.getState().token;
     const current = () => !operation.signal.aborted && isCurrentMutation(epoch);
     try {
-      await readSavedResponse(request.id, userId, responseAttempt.current, operation.signal, current);
+      await readSavedResponse(request.id, userId, operation.signal, current);
     } finally {
       if (current()) {
-        responseOperation.current = null;
-        mutationPending.current = false;
+        finishResponseOperation(token);
         setCheckingResponse(false);
       }
     }
   }
 
-  async function readSavedResponse(requestId: string, userId: string, attempt: ResponseAttempt | null, signal: AbortSignal, current: () => boolean) {
+  async function readSavedResponse(requestId: string, userId: string, signal: AbortSignal, current: () => boolean) {
+    if (!user || !current()) return;
+    const read = { context, user, requestId };
+    const token = useAuthStore.getState().token;
     try {
       const saved = await getDataRequestResponses(requestId, signal);
-      if (!current() || !saved.every(row => matchesResponseScope(row, requestId, userId))) return;
-      if (attempt?.outcome === 'unconfirmed') {
-        const key = attempt.payload.client_response_id;
-        const exact = exactResponse(saved, key, requestId, userId);
-        if (exact) {
-          recordResponse(requestId, attempt, exact);
-          return;
-        }
-      }
-      // An existing quote still blocks a new write. Only exact readback can settle this attempt.
-      const other = attempt ? saved.filter(row => row.client_response_id !== attempt.payload.client_response_id) : saved;
-      setResponseRecord({ requestId, items: other.map(visibleResponse) });
+      const auth = useAuthStore.getState();
+      if (!current() || token !== auth.token || user !== auth.user) return;
+      if (!Array.isArray(saved) || !saved.every(row => matchesResponseScope(row, requestId, userId))) return;
+      applySupplierResponses(saved, requestId, userId);
+      setResponseRead({ ...read, status: 'ready' });
     } catch {
-      // Preserve the draft and the last submission outcome on read failure.
+      if (current() && (listStatus === 'failed' || responseAttempt.current?.outcome === 'refused')) {
+        setResponseRead({ ...read, status: 'failed' });
+      }
     }
   }
 
   async function handleSubmitResponse(e: React.FormEvent) {
     e.preventDefault();
-    if (!request || !userId || blocksResponse || mutationPending.current || confirmedResponseRequest.current === request.id || !isAuthSessionOwner(owner)) return;
+    if (!request || !userId || blocksResponse || mutationPending.current || confirmedResponse.current?.requestId === request.id || !isAuthSessionOwner(owner)) return;
 
     const price = proposedPrice === '' ? undefined : Number(proposedPrice);
     if (price !== undefined && (!PRICE_PATTERN.test(proposedPrice) || price >= 10_000_000_000)) {
@@ -712,12 +785,13 @@ export default function DataRequestDetailClient({
       }),
       outcome: 'refused',
     };
-    const wasUnconfirmed = attempt.outcome === 'unconfirmed';
+    const previousOutcome = attempt.outcome;
     const key = attempt.payload.client_response_id;
     responseAttempt.current = attempt;
     const epoch = beginMutation();
     const operation = new AbortController();
     responseOperation.current = operation;
+    const token = useAuthStore.getState().token;
     const current = () => !operation.signal.aborted && isCurrentMutation(epoch);
     setSubmittingResponse(true);
     setResponseError('');
@@ -727,29 +801,37 @@ export default function DataRequestDetailClient({
       const exact = exactResponse([response], key, request.id, userId);
       if (!exact) throw new Error('Unconfirmed response');
       recordResponse(request.id, attempt, exact);
-      if (!wasUnconfirmed && hasResponseCount) {
+      if (previousOutcome === 'refused' && hasResponseCount) {
         setRequest({ ...request, response_count: responseCount + 1 });
       }
     } catch (err) {
       if (!current()) return;
       const status = err instanceof AxiosError ? err.response?.status : undefined;
       const detail: unknown = err instanceof AxiosError ? err.response?.data?.detail : undefined;
-      if (status === 409 && typeof detail === 'string' && detail.includes('client_response_id')) {
+      const code = detail && typeof detail === 'object' && 'code' in detail ? detail.code : undefined;
+      const mediationRefusal = (status === 429 && code === 'llm_budget_exhausted')
+        || (status === 503 && code === 'request_mediation_unavailable');
+      const refused = status === 400 || status === 401 || status === 403 || status === 422 || mediationRefusal
+        || (status === 404 && detail === 'Data request not found');
+      const keyConflict = status === 409 && typeof detail === 'string' && detail.includes('client_response_id');
+      if (keyConflict || previousOutcome === 'conflict') {
         attempt.outcome = 'conflict';
-        setResponseError('The service could not match this submission to its saved quote. Your entered quote is preserved.');
-        return;
+        setResponseError('The service could not match this submission to a saved quote. Your entered quote is preserved.');
+      } else {
+        // Mediation refusals are returned after the backend checks for keyed replay under lock.
+        // Pre-replay authentication or validation failures cannot settle an earlier lost result.
+        const checkedReplay = mediationRefusal || (status === 400 && code === 'CONTENT_UNAVAILABLE');
+        attempt.outcome = refused && (previousOutcome === 'refused' || checkedReplay) ? 'refused' : 'unconfirmed';
+        const message = quoteErrorMessage(status, detail, key, refused);
+        setResponseError(refused && attempt.outcome === 'unconfirmed'
+          ? `${QUOTE_NOT_CONFIRMED} ${message.replace('Quote not recorded. ', '')}` : message);
       }
-      const refused = status === 400 || status === 403 || status === 422;
-      const message = quoteErrorMessage(err, key);
-      attempt.outcome = refused && !wasUnconfirmed ? 'refused' : 'unconfirmed';
-      setResponseError(refused && wasUnconfirmed ? `${QUOTE_NOT_CONFIRMED} ${message.replace('Quote not recorded. ', '')}` : message);
-      if (attempt.outcome === 'unconfirmed') {
-        await readSavedResponse(request.id, userId, attempt, operation.signal, current);
+      if (attempt.outcome !== 'refused' || status === 401) {
+        await readSavedResponse(request.id, userId, operation.signal, current);
       }
     } finally {
       if (current()) {
-        responseOperation.current = null;
-        mutationPending.current = false;
+        finishResponseOperation(token);
         setSubmittingResponse(false);
       }
     }
@@ -1167,10 +1249,10 @@ export default function DataRequestDetailClient({
         </div>
       )}
 
-      {isAuthenticated && !isOwner && !attempt && ownResponses.length > 0 && (
-        <div role="status" className="mb-6 rounded-xl border border-green-200 bg-green-50 p-6">
-          <h2 className="text-lg font-semibold">Quote recorded</h2>
-          {ownResponses.map((response) => (
+      {(listStatus === 'ready' || listStatus === 'failed') && !isOwner && receipts.length > 0 && (
+        <div role="status" className={conflictReceipt ? 'mb-6 rounded-xl border border-gray-200 p-6' : 'mb-6 rounded-xl border border-green-200 bg-green-50 p-6'}>
+          <h2 className="text-lg font-semibold">{conflictReceipt ? 'Existing saved quote' : 'Quote recorded'}</h2>
+          {receipts.map((response) => (
             <div key={response.id} className="mt-3 text-sm">
               <p>Response ID: {response.id} · Status: {response.status}</p>
               <p className="whitespace-pre-wrap">{response.proposal}</p>
@@ -1178,7 +1260,8 @@ export default function DataRequestDetailClient({
               {(response.proposed_timeline ?? response.timeline) && <p>Timeline: {response.proposed_timeline ?? response.timeline}</p>}
             </div>
           ))}
-          <p className="mt-3 text-sm">{proposal || proposedPrice || timeline
+          <p className="mt-3 text-sm">{conflictReceipt ? 'The service could not verify that this quote matches your submission. Your draft is preserved.'
+            : proposal || proposedPrice || timeline
             ? 'The submitted quote is saved. Any edits in the form are unsent.'
             : 'Your nonbinding quote is saved. No further submission is needed.'}</p>
         </div>
@@ -1194,14 +1277,20 @@ export default function DataRequestDetailClient({
       {isAuthenticated && !isOwner && (isOpenForResponses || responseError) && (
         <div className="rounded-xl border border-gray-200 p-6">
           <h2 className="text-lg font-semibold text-gray-900 mb-4">Respond to Request</h2>
-          {(responseError || loadedResponses === null) && (
+          {(responseError || listStatus === 'failed') && (
             <div role="alert" className="mb-4 text-sm text-red-700">
               <p>{responseError || 'Saved quotes could not be loaded. Check saved quotes before submitting.'}</p>
-              {editedUnconfirmedDraft && <p>Restore the original field values to retry this submission.</p>}
-              {attempt && ownResponses.length > 0 && <p>A saved quote already exists for this request.</p>}
-              <button type="button" onClick={checkSavedResponse} disabled={checkingResponse || submittingResponse} className="mt-2 underline">
-                {checkingResponse ? 'Checking saved quotes…' : 'Check saved quotes'}
-              </button>
+              {editedUnconfirmedDraft && ownResponses.length === 0 && (
+                <button type="button" onClick={() => setResponseDraft(attempt.draft)} disabled={checkingResponse || submittingResponse} className="mr-4 mt-2 underline">
+                  Restore original values
+                </button>
+              )}
+              {attempt && ownResponses.length > 0 && !conflictReceipt && <p>A saved quote already exists for this request.</p>}
+              {canCheckResponse && (
+                <button type="button" onClick={checkSavedResponse} disabled={checkingResponse || submittingResponse} className="mt-2 underline">
+                  {checkingResponse ? 'Checking saved quotes…' : 'Check saved quotes'}
+                </button>
+              )}
             </div>
           )}
           <form onSubmit={handleSubmitResponse} autoComplete="off" className="space-y-4">
