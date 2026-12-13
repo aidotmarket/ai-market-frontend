@@ -1,10 +1,11 @@
-import {LISTING_DATA_HEADER, LISTING_UUID, ListingUnavailable} from '@/lib/listing-http-status';
+import {LISTING_UUID, ListingUnavailable} from '@/lib/listing-http-status';
 import CurrentDisplayFreshness from '@/components/listings/CurrentDisplayFreshness';
 import { formatMarketplaceCategoryName } from '@/lib/marketplaceCategories';
 import GeneratedSamplePage from './GeneratedSamplePage';
 import { generatedSampleState, samplePresentation } from '@/lib/generatedSample';
 import PublicSourceReferencePage from './PublicSourceReferencePage';
 import { getListingAvailability } from '@/lib/listingAvailability';
+import { buildListingSummary } from '@/lib/listingSummary';
 import SchemaTable from '@/components/listings/SchemaTable';
 import PublisherCard from '@/components/listings/PublisherCard';
 import {verifyCurrentListing, readPublicLicenseDisplay, CORRECTION_NOTICE} from '@/lib/publicPresentation';
@@ -12,8 +13,7 @@ import { notFound, permanentRedirect } from 'next/navigation';
 import { headers } from 'next/headers';
 import Link from 'next/link';
 import type { Metadata } from 'next';
-import { cache } from 'react';
-import { fetchListingAccessWindowDays, fetchListingVersions, fetchPublicListingDocuments, fetchPublicListing, resolveListingUUID } from '@/lib/api';
+import { fetchListingAccessWindowDays, fetchListingVersions, fetchPublicListingDocuments, resolveListingUUID } from '@/lib/api';
 import {
   formatPrice,
   formatPublishedDate,
@@ -34,20 +34,15 @@ import SampleFiles, { type ListingWithSamples } from './SampleFiles';
 import ListingLicenseDisclosure from '@/components/ListingLicenseDisclosure';
 import PrePurchaseLicensor from '@/components/PrePurchaseLicensor';
 import { isListingLicenseDetails } from '@/lib/listingLicense';
+import { fetchListingForRequest, forwardedListing } from './listingRequest';
 
 export const dynamic = 'force-dynamic';
 
 const DATASET_JSONLD_ENABLED = process.env.NEXT_PUBLIC_ENABLE_DATASET_JSONLD !== 'false';
-const fetchListingForRequest = cache(fetchPublicListing);
 
 interface Props {
   params: Promise<{ slug: string }>;
   searchParams?: Promise<{ version?: string | string[] }>;
-}
-
-function forwardedListing(requestHeaders: Headers) {
-  const snapshot = requestHeaders.get(LISTING_DATA_HEADER);
-  return snapshot === null ? undefined : JSON.parse(decodeURIComponent(snapshot));
 }
 
 export async function generateMetadata({ params }: Props): Promise<Metadata> {
@@ -114,6 +109,13 @@ function listingsBreadcrumbHref(referrer: string | null): string {
   return '/listings';
 }
 
+function ListingSummary({ text }: { text: string }) {
+  if (!text) return null;
+  return <div className="mx-auto max-w-7xl px-4 pt-6 sm:px-6 lg:px-8">
+    <p id="listing-summary" className="max-w-prose text-sm leading-6 text-gray-600">{text}</p>
+  </div>;
+}
+
 export default async function ListingDetailPage({ params, searchParams }: Props) {
   const { slug } = await params;
   const version = (await searchParams)?.version;
@@ -140,15 +142,24 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
   }
 
   const breadcrumbHref = listingsBreadcrumbHref(requestHeaders.get('referer'));
-  if (generatedSampleState(listing) !== 'ordinary') {
-    return <GeneratedSamplePage listing={listing} emitJsonLd={DATASET_JSONLD_ENABLED} breadcrumbHref={breadcrumbHref} />;
+  const sampleState = generatedSampleState(listing);
+  if (sampleState !== 'ordinary') {
+    return <>
+      <ListingSummary text={sampleState === 'sample'
+        ? `“${listing.title}” is a generated marketplace example for display only.`
+        : samplePresentation(listing).description} />
+      <GeneratedSamplePage listing={listing} emitJsonLd={DATASET_JSONLD_ENABLED} breadcrumbHref={breadcrumbHref} />
+    </>;
   }
 
   const documentsPromise = fetchPublicListingDocuments(listing.id);
 
   const availability = getListingAvailability(listing);
   if (availability.kind === 'public-source-reference') {
-    return <PublicSourceReferencePage listing={listing} reference={availability.reference} documents={await documentsPromise} emitJsonLd={DATASET_JSONLD_ENABLED} breadcrumbHref={breadcrumbHref} />;
+    return <>
+      <ListingSummary text={availability.reference ? buildListingSummary(listing, availability.reference) : 'Public source reference unavailable.'} />
+      <PublicSourceReferencePage listing={listing} reference={availability.reference} documents={await documentsPromise} emitJsonLd={DATASET_JSONLD_ENABLED} breadcrumbHref={breadcrumbHref} />
+    </>;
   }
 
   const hasActiveScanFindings = listing.scan_findings?.publication_state === 'PUBLISHED';
@@ -192,6 +203,7 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
 
   return (
     <CurrentDisplayFreshness observedAt={Date.now()}>
+      <ListingSummary text={buildListingSummary(listing)} />
       {currentDisplay && <meta name="ai-market:licence-display-provenance" content={CORRECTION_NOTICE} data-correction-digest={currentDisplay.correction_digest} />}
       {shouldEmitJsonLd && (
         <script

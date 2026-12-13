@@ -8,6 +8,8 @@ import FindDataPage from '@/app/find-data/page';
 import SearchPage from '@/app/search/page';
 import BrowseListingsPage from '@/app/listings/page';
 
+vi.mock('@/app/listings/AllListingsIndex', () => ({ default: () => null, loadAllListingsIndex: async () => null }));
+
 const mocks = vi.hoisted(() => ({
   replace: vi.fn(),
   push: vi.fn(),

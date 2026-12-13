@@ -1,6 +1,8 @@
 import type { Metadata } from 'next';
+import { Suspense } from 'react';
 import { MarketplaceSearchExperience } from '@/components/search/MarketplaceSearchExperience';
 import { redirectLegacyModelSearch, type MarketplaceSearchParams } from '@/lib/marketplaceSearchRedirect';
+import AllListingsIndex from './AllListingsIndex';
 
 export const metadata: Metadata = {
   alternates: { canonical: '/listings' },
@@ -8,10 +10,14 @@ export const metadata: Metadata = {
   description: 'Browse data listings on ai.market by category, format, and price, or search by topic.',
 };
 
-export const dynamic = 'force-dynamic';
-
 export default async function BrowseListingsPage({ searchParams }: { searchParams: Promise<MarketplaceSearchParams> }) {
-  redirectLegacyModelSearch('/listings', await searchParams);
+  const params = await searchParams;
+  redirectLegacyModelSearch('/listings', params);
 
-  return <MarketplaceSearchExperience mode="browse" />;
+  return <>
+    <MarketplaceSearchExperience mode="browse" />
+    <Suspense key={JSON.stringify(params)} fallback={null}>
+      <AllListingsIndex params={params} />
+    </Suspense>
+  </>;
 }
