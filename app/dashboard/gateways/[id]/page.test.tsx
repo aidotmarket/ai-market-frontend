@@ -40,7 +40,7 @@ beforeEach(() => {
   api.saveSource.mockResolvedValue({ type: 'gateway', gateway_id: 'gateway-1', file_ids: [file.file_id] });
   useAuthStore.setState({ hydrated: true, isAuthenticated: true, isLoading: false });
 });
-afterEach(() => { cleanup(); vi.useRealTimers(); });
+afterEach(() => { cleanup(); vi.unstubAllEnvs(); vi.useRealTimers(); });
 async function ready() { render(<GatewayPage />); await screen.findByText('Test gateway', { selector: 'h1' }); }
 
 const describedFile = { ...file, offerable: true, description: { ...file.description, state: 'described' as const, row_count: 2, columns: [{ name: 'safe', type: 'integer', null_rate_pct: 0, distinct_bucket: '2-10' }] } };
@@ -61,6 +61,21 @@ it('creates a raw draft from selected offerable files, saves its source, then op
   expect(api.saveSource).toHaveBeenCalledWith('listing-1', { type: 'gateway', gateway_id: 'gateway-1', file_ids: [describedFile.file_id, 'second'] });
   expect(api.createDraft.mock.invocationCallOrder[0]).toBeLessThan(api.saveSource.mock.invocationCallOrder[0]);
   expect(api.saveSource.mock.invocationCallOrder[0]).toBeLessThan(api.push.mock.invocationCallOrder[0]);
+});
+
+it('saves a legacy gateway draft below the public floor without changing its price', async () => {
+  vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', 'true');
+  api.files.mockResolvedValue({files:[describedFile], next_cursor:null});
+  await ready();
+  fireEvent.click(screen.getByLabelText(`Select ${describedFile.display_name}`));
+  fireEvent.click(screen.getByRole('button', {name:'Create listing'}));
+  fireEvent.change(screen.getByLabelText('Title'), {target:{value:'Safe data'}});
+  fireEvent.change(screen.getByLabelText('Description'), {target:{value:'A useful data set'}});
+  fireEvent.change(screen.getByLabelText('Price (USD)'), {target:{value:'249.99'}});
+  expect(screen.getByText(/save this price in a private draft/)).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', {name:'Create draft'}));
+  await waitFor(() => expect(api.push).toHaveBeenCalledWith('/dashboard/listings/listing-1/edit'));
+  expect(api.createDraft.mock.calls[0][0].price).toBe(249.99);
 });
 
 it.each([

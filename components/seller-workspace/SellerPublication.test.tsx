@@ -23,7 +23,7 @@ afterEach(() => {
   expect(screen.queryByRole('dialog', { name: 'Re-authenticate' })).toBeNull();
   expect(screen.queryByPlaceholderText('Enter code')).toBeNull();
 });
-afterEach(()=>{cleanup();vi.restoreAllMocks();});
+afterEach(()=>{cleanup();vi.unstubAllEnvs();vi.restoreAllMocks();});
 beforeEach(()=>{vi.resetAllMocks();api.readPublication.mockResolvedValue({publication_available:true,publication:null});summary.fetchSummaryPreview.mockRejectedValue(new Error('No summary'));summary.fetchBuyerSummary.mockResolvedValue({at_a_glance:null,license_display:null});});
 it('requires a click and the approved render before publishing',async()=>{
   const view=render(<SellerPublication approval={approval} active rendered={false}/>);
@@ -296,11 +296,12 @@ it.each([notFound, { isAxiosError: true, response: { status: 404, data: { detail
   }
 );
 
-it('allows an unsigned authority successor with a verified authority reference', async () => {
+it('allows an unsigned authority successor with an unchanged sub-floor price', async () => {
+  vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', 'true');
   const successor = { ...descriptionSuccessor, authority_version_id: id(54) };
   namedReads();
   api.publishListing.mockResolvedValue(publication);
-  render(<SellerPublication approval={successor} active rendered standalone/>);
+  render(<SellerPublication approval={successor} firstPublicationPrice="249.99" active rendered standalone/>);
   const publish = await screen.findByRole<HTMLButtonElement>('button', { name: 'Publish this listing' });
   await waitFor(() => expect(publish.disabled).toBe(false));
   fireEvent.click(publish);
@@ -428,4 +429,32 @@ it('unblocks standalone preparation after recovery confirms no publication',asyn
   api.readPublication.mockResolvedValue({publication_available:true,publication:null});
   fireEvent.click(screen.getByRole('button',{name:'Refresh publication status'}));
   await waitFor(()=>expect(prepare.disabled).toBe(false));
+});
+
+it.each([
+  ['249.99', 'true', false],
+  ['250.00', 'true', true],
+  ['0', 'true', true],
+  ['249.99', 'false', true],
+] as const)('handles Workspace first publication of %s with floor %s', async (firstPublicationPrice, flag, publishes) => {
+  vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', flag);
+  api.publishListing.mockResolvedValue(publication);
+  render(<SellerPublication approval={approval} firstPublicationPrice={firstPublicationPrice} active rendered />);
+  const button = await screen.findByRole<HTMLButtonElement>('button', {name:'Publish this listing'});
+  expect(button.disabled).toBe(!publishes);
+  fireEvent.click(button);
+  if (publishes) await screen.findByText(/published and available/);
+  else expect(screen.getByText(/save your changes and review the listing again/)).toBeTruthy();
+  expect(api.publishListing).toHaveBeenCalledTimes(publishes ? 1 : 0);
+});
+
+it('shows actionable guidance when the server refuses an effective price the UI cannot calculate', async () => {
+  vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', 'true');
+  api.publishListing.mockRejectedValueOnce({isAxiosError: true, response: {
+    status:409, data:{detail:{message:'Effective price must be at least $250.'}},
+  }});
+  render(<SellerPublication approval={approval} firstPublicationPrice="250.00" active rendered />);
+  fireEvent.click(await screen.findByRole('button', {name:'Publish this listing'}));
+  expect((await screen.findByRole('alert')).textContent).toContain('discounts or minimum quantities');
+  expect(screen.getByRole<HTMLButtonElement>('button', {name:'Publish this listing'}).disabled).toBe(false);
 });

@@ -10,7 +10,7 @@ const api = vi.hoisted(() => ({readListingReview:vi.fn(),readReviewSourcePage:vi
 const drafts=vi.hoisted(()=>({readListingDraft:vi.fn(),saveListingDraft:vi.fn()}));
 vi.mock('@/api/sellerListingReview', () => api);
 vi.mock('@/api/sellerListingDraft',()=>drafts);
-afterEach(() => {cleanup();resetSellerListingDraftOwnerForTests();vi.resetAllMocks();});
+afterEach(() => {cleanup();resetSellerListingDraftOwnerForTests();vi.resetAllMocks();vi.unstubAllEnvs();vi.restoreAllMocks();});
 it.each(['seller-listing-review-v2','seller-listing-review-v3','seller-listing-review-v4'])('displays saved %s fields without an approval or publication action', async presentation_version => {
   const html = '<!doctype html><html><body><h1>Saved retail offer</h1><p>$25.00</p></body></html>';
   api.readListingReview.mockResolvedValue({presentation_version,rendered_html:html,fields:{title:'Saved retail offer', description:'Weekly totals', category:'Retail',tags:'retail',price:'25.00',license:'Research'},source_page:{files:[{key:'private/retail.csv',size:42,etag:'synthetic',version_id:null}],total_count:1,total_size_bytes:42,offset:0,next_cursor:null},missing_fields:[],approval_available:false});
@@ -155,4 +155,19 @@ it.each(['',undefined,'invalid'])('makes a missing or invalid price visible (%s)
   api.readListingReview.mockResolvedValue({rendered_html:'<p>Offer</p>',fields:{title:'Offer',description:'Description',price},missing_fields:['price'],approval_available:false});
   render(<SellerReview active enabled/>);
   expect(await screen.findByText('Price: No price set')).toBeTruthy();
+});
+
+it.each([
+  ['en', 'set the price to at least US$250'],
+  ['es', 'fija un precio de al menos 250 USD'],
+  ['zh-CN', '请将价格设为至少 250 美元'],
+])('shows the saved price and a localized publication action for %s', async (language, guidance) => {
+  vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', 'true');
+  vi.spyOn(navigator, 'language', 'get').mockReturnValue(language);
+  api.readListingReview.mockResolvedValue({
+    rendered_html:'<p>Saved listing</p>', fields:{price:'249.99'}, missing_fields:[], approval_available:false,
+  });
+  render(<SellerReview active enabled />);
+  await screen.findByText(/Price: .*249.99/);
+  expect(screen.getByText(new RegExp(guidance.replace('$','\\$')))).toBeTruthy();
 });

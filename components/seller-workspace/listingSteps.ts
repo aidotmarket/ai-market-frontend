@@ -4,6 +4,8 @@ import type {SourceRead, SellerCategory} from '@/api/sellerListingSource';
 import type {ListingReview} from '@/api/sellerListingReview';
 import type {PublicationReceipt} from '@/api/sellerListingPublication';
 import {isCompleteLicenseSelection} from '@/api/listingLicenses';
+import {belowPublicListingFloor, listingPriceCents, publicListingPriceCopy} from '@/lib/public-listing-price';
+import type {AnonymousAllAILocale} from '@/lib/i18n/anonymous-allai';
 import type {WorkspaceView} from './WorkspaceOverview';
 
 export const LISTING_STEPS = [
@@ -13,7 +15,8 @@ export const LISTING_STEPS = [
 export type ListingStep = {view: WorkspaceView; name: string; state: 'done'|'skipped'|'current'|'blocked'|'to do'; reason: string; next: boolean};
 export const PRICE_REASON = 'Enter $0 for a free listing or $25 to $999,999.99 for a paid listing, with no more than two decimal places.';
 export function admissiblePrice(price: string) {
-  return /^[0-9]{1,12}(?:\.[0-9]{1,2})?$/.test(price) && Number(price) <= 999999.99 && (Number(price) === 0 || Number(price) >= 25);
+  const cents = listingPriceCents(price);
+  return cents !== undefined && (cents === 0 || cents >= 2500);
 }
 export function reviewRefusal(review: ListingReview): string {
   if (review.missing_fields.includes('price')) return PRICE_REASON;
@@ -23,9 +26,9 @@ export function reviewRefusal(review: ListingReview): string {
   if (review.missing_fields.includes('listing_language')) return 'Choose the original listing language for the edited description in Describe and price, then save.';
   return review.missing_fields.length ? `Complete and save these listing fields: ${review.missing_fields.join(', ')}.` : '';
 }
-export function listingSteps({connections, source, draft, categories, licensesEnabled, review, publication, reviewReason = '', pending = false, licenceDirty = false}: {
+export function listingSteps({connections, source, draft, categories, licensesEnabled, review, publication, reviewReason = '', pending = false, licenceDirty = false, locale = 'en'}: {
   connections: SellerWorkspaceConnection[]; source: SourceRead|null; draft: SavedListingDraft|null; categories: SellerCategory[];
-  licensesEnabled: boolean; review: ListingReview|null; publication: PublicationReceipt|null; reviewReason?: string; pending?: boolean; licenceDirty?: boolean;
+  licensesEnabled: boolean; review: ListingReview|null; publication: PublicationReceipt|null; reviewReason?: string; pending?: boolean; licenceDirty?: boolean; locale?: AnonymousAllAILocale;
 }): ListingStep[] {
   const content = draft?.content;
   const connected = connections.some(c => c.status === 'verified');
@@ -49,11 +52,14 @@ export function listingSteps({connections, source, draft, categories, licensesEn
   const existingApprovalValid = legacyApproved && describeReason === 'Your files changed after this description was written. Update it with allAI or confirm it matches your files, then save.';
   const approved = connected && files && licence && (described || existingApprovalValid) && currentReview && !!review?.approval;
   const published = approved && publication?.approval_id === review?.approval?.id;
+  const firstPublication = !successor && !(currentReview &&
+    (review?.base_listing_version_id || review?.approval?.base_listing_version_id || review?.sample_amendment));
+  const publicationPriceBlocked = firstPublication && !!content && belowPublicListingFloor(content.price) && !published;
   const done = [connected, files, licence, described, approved, !!published];
   const reasons = ['Add and verify a current storage connection.', pending ? 'Finish saving your file and sample choices before continuing.' : 'Choose and save files from a current storage connection.',
     'Choose a licence, read the terms and confirm your authority, then save.', describeReason,
-    'Read the saved listing and confirm each statement to approve this review.', 'Publish your approved listing to make it available to buyers.'];
+    'Read the saved listing and confirm each statement to approve this review.', publicationPriceBlocked ? publicListingPriceCopy[locale].publish : 'Publish your approved listing to make it available to buyers.'];
   const prerequisites=[[],[0],[],[1,2],[0,1,2,3],[4]];
   const first = done.findIndex(d => !d);
-  return LISTING_STEPS.map(([view, name], i) => ({view, name, next: i === first, state: i === 2 && !licensesEnabled ? 'skipped' : done[i] ? 'done' : i === first ? 'current' : prerequisites[i].some(p=>!done[p]) ? 'blocked' : 'to do', reason: done[i] ? '' : reasons[i]}));
+  return LISTING_STEPS.map(([view, name], i) => ({view, name, next: i === first, state: i === 2 && !licensesEnabled ? 'skipped' : done[i] ? 'done' : i === 5 && publicationPriceBlocked ? 'blocked' : i === first ? 'current' : prerequisites[i].some(p=>!done[p]) ? 'blocked' : 'to do', reason: done[i] ? '' : reasons[i]}));
 }

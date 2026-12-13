@@ -11,6 +11,8 @@ import { useRouter, useParams } from 'next/navigation';
 import { getListingAccessWindow, getListing, updateListing, unpublishListing, publishListing } from '@/api/listings';
 import { notifyCapabilitiesChanged } from '@/components/onboarding/SellerSetupProgressBar';
 import { useToast } from '@/components/Toast';
+import { belowPublicListingFloor, listingPriceCents, publicListingFloorEnabled, publicListingPriceCopy, publicPriceRefusal } from '@/lib/public-listing-price';
+import { useAllAILocale } from '@/components/allai/AllAIContext';
 import { formatListingActionError } from '@/lib/listing-action-error';
 import SellerAtAGlance from '@/components/listings/SellerAtAGlance';
 import SellerShareControls from '@/components/listings/SellerShareControls';
@@ -35,8 +37,8 @@ interface EditData {
   description: string;
   category: string;
   tags: string[];
-  price: number;
-  pricing_type: 'one_time' | 'subscription';
+  price: string;
+  pricing_type: 'one_time' | 'subscription' | 'both';
   data_format: string;
   source_row_count: number;
   compliance_frameworks: string[];
@@ -49,6 +51,12 @@ export default function EditListingPage() {
   const params = useParams();
   const id = params.id as string;
   const { toast } = useToast();
+  const floorEnabled = publicListingFloorEnabled();
+  const locale = useAllAILocale();
+  const priceCopy = publicListingPriceCopy[locale];
+  const [savedPricing, setSavedPricing] = useState<Pick<EditData, 'price' | 'pricing_type'>>();
+  const [priceError, setPriceError] = useState<string | null>(null);
+  const [displayOnly, setDisplayOnly] = useState(false);
 
   const account=useAuthStore(state=>state.user?.id);
   const [authorityReference,setAuthorityReference]=useState<{id:string;account:string|undefined;version:string|null}|null>(null);
@@ -75,7 +83,7 @@ export default function EditListingPage() {
     description: '',
     category: 'Technology',
     tags: [],
-    price: 10,
+    price: '10',
     pricing_type: 'one_time',
     data_format: '',
     source_row_count: 0,
@@ -103,7 +111,18 @@ export default function EditListingPage() {
     setSavedGatewaySourceListingId(id);
     setSavedGateway(gateway); setSourceFiles(files); setPublishError(null); setPublishBlockers([]);
   }, [id]);
+  const cents = listingPriceCents(data.price, locale);
+  const priceChanged = savedPricing
+    ? data.price !== savedPricing.price && (cents === undefined || cents !== listingPriceCents(savedPricing.price, locale))
+    : data.price !== '10';
+  const labelChanged = !!savedPricing && data.pricing_type !== savedPricing.pricing_type;
+  const pricingChanged = priceChanged || labelChanged;
   const canPublish = data.status === 'unlisted' || (data.status === 'draft' && savedGatewaySourceListingId === id);
+
+  const publishPriceReason = floorEnabled && !displayOnly && canPublish
+    ? pricingChanged ? priceCopy.saveFirst
+      : belowPublicListingFloor(savedPricing?.price ?? '', locale) ? priceCopy.savedPrice : undefined
+    : undefined;
 
   const fetchListing = useCallback(async () => {
     const sameSession = sessionLifecycle();
@@ -116,13 +135,20 @@ export default function EditListingPage() {
       if (licensesEnabled && l.license_selection) setLicenceEdit({account,id,selection:l.license_selection});
       setListingSlug(typeof l.slug === 'string' ? l.slug : undefined);
       setHasStoredFormat(Boolean(l.data_format));
+      const savedPrice = l.pricing?.price ?? l.price;
+      const pricingType = l.pricing?.pricing_type ?? l.pricing_type ?? 'one_time';
+      const price = String(savedPrice ?? (floorEnabled ? '' : 10));
+      setSavedPricing({price, pricing_type: pricingType});
+      const metadata = l.structured_metadata;
+      setDisplayOnly(!!l.public_reference || !!metadata && typeof metadata === 'object' &&
+        ('public_reference' in metadata || 'generated_sample' in metadata));
       setData({
         title: l.title || '',
         description: l.description || '',
         category: l.category || 'Technology',
         tags: l.tags || [],
-        price: l.pricing?.price ?? l.price ?? 10,
-        pricing_type: l.pricing?.pricing_type ?? l.pricing_type ?? 'one_time',
+        price,
+        pricing_type: pricingType,
         data_format: l.data_format ?? '',
         source_row_count: l.source_row_count ?? l.row_count ?? 0,
         compliance_frameworks: l.compliance_frameworks || [],
@@ -135,7 +161,7 @@ export default function EditListingPage() {
     } finally {
       setLoading(false);
     }
-  }, [id, account, router, toast]);
+  }, [id, account, router, toast, floorEnabled]);
 
   useEffect(() => {
     fetchListing();
@@ -165,6 +191,12 @@ export default function EditListingPage() {
 
   const handleSave = async () => {
     if (descriptionTooLong(data.description)) return;
+    setPriceError(null);
+    const price = floorEnabled ? (cents === undefined ? undefined : cents / 100) : Number(data.price);
+    if (priceChanged && price === undefined) {
+      setPriceError(priceCopy.amount);
+      return;
+    }
     setActionError(null);
     setSaving(true);
     const submittedFormat = data.data_format;
@@ -174,19 +206,25 @@ export default function EditListingPage() {
         description: data.description,
         category: data.category,
         tags: data.tags,
-        price: data.price,
-        pricing_type: data.pricing_type,
+        ...(!floorEnabled || priceChanged ? {price} : {}),
+        ...(!floorEnabled || labelChanged ? {pricing_type: data.pricing_type} : {}),
         // Empty formats must be omitted: the backend cannot clear a stored format consistently.
         ...(submittedFormat ? { data_format: submittedFormat } : {}),
         source_row_count: data.source_row_count,
         compliance_frameworks: data.compliance_frameworks,
         compliance_notes: data.compliance_notes,
       });
+      if (floorEnabled && pricingChanged) {
+        setSavedPricing({price: data.price, pricing_type: data.pricing_type});
+        setPublishError(null);
+      }
       setHasStoredFormat(previous => submittedFormat ? true : previous);
       setSummaryRevision(value => value + 1);
       toast('Listing saved', 'success');
     } catch (err: unknown) {
-      showActionError(err);
+      const refusal = publicPriceRefusal(err, priceCopy);
+      if (refusal) setPriceError(refusal);
+      else showActionError(err);
     } finally {
       setSaving(false);
     }
@@ -221,6 +259,7 @@ export default function EditListingPage() {
   };
 
   const handlePublish = async () => {
+    if (publishPriceReason) return;
     setActionError(null);
     setSaving(true);
     setPublishError(null); setPublishBlockers([]);
@@ -233,7 +272,9 @@ export default function EditListingPage() {
     } catch (err: any) {
       const code = gatewayErrorCode(err);
       const identityFailure = listingLicensesEnabled ? legalIdentityFailure(err) : 'other';
-      if (identityFailure === 'required') setPublishError('Save your legal name and country before publishing a licensed listing. You can add them in the licence step of Seller Workspace.');
+      const priceRefusal = publicPriceRefusal(err, priceCopy);
+      if (priceRefusal) setPublishError(priceRefusal);
+      else if (identityFailure === 'required') setPublishError('Save your legal name and country before publishing a licensed listing. You can add them in the licence step of Seller Workspace.');
       else if (identityFailure === 'conflict') setPublishError(`Your legal details need a quick check by our support team before you can publish. Contact support: ${LEGAL_IDENTITY_SUPPORT_PATH}`);
       else if (code === 'gateway_not_publishable') {
         const blockers = err.response?.data?.error?.details?.blockers;
@@ -376,35 +417,42 @@ export default function EditListingPage() {
         <div className="space-y-4 border-t border-gray-100 pt-4">
           <h3 className="text-sm font-semibold text-gray-900">Pricing</h3>
           <div className="flex gap-4">
-            {(['one_time', 'subscription'] as const).map((type) => (
+            {(floorEnabled ? ['one_time', 'subscription', 'both'] as const : ['one_time', 'subscription'] as const).map((type) => (
               <label key={type} className="flex items-center gap-2 cursor-pointer">
                 <input
                   type="radio"
                   name="pricing_type"
                   value={type}
                   checked={data.pricing_type === type}
-                  onChange={() => update({ pricing_type: type })}
+                  onChange={() => {setPriceError(null); update({ pricing_type: type });}}
                   className="h-4 w-4 text-[#3F51B5] border-gray-300 focus:ring-[#3F51B5]"
                 />
                 <span className="text-sm text-gray-700">
-                  {type === 'one_time' ? 'One-time purchase' : 'Subscription'}
+                  {type === 'one_time' ? 'One-time purchase' : type === 'subscription' ? 'Subscription' : priceCopy.mixed}
                 </span>
               </label>
             ))}
           </div>
           <div className="grid grid-cols-2 gap-4">
             <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">Price (USD)</label>
+              <label htmlFor="listing-price" className="block text-sm font-medium text-gray-700 mb-1">Price (USD)</label>
               <div className="relative">
                 <div className="pointer-events-none absolute inset-y-0 left-0 flex items-center pl-3">
                   <span className="text-gray-500 text-sm">$</span>
                 </div>
                 <input
-                  type="number"
-                  min={1}
-                  step="0.01"
+                  id="listing-price"
+                  type={floorEnabled ? 'text' : 'number'}
+                  inputMode={floorEnabled ? 'decimal' : undefined}
+                  min={floorEnabled ? undefined : 1}
+                  step={floorEnabled ? undefined : '0.01'}
+                  aria-describedby={priceError ? 'listing-price-error' : undefined}
+                  aria-invalid={!!priceError}
                   value={data.price}
-                  onChange={(e) => update({ price: Number(e.target.value) })}
+                  onChange={(e) => {
+                    setPriceError(null);
+                    update({ price: floorEnabled ? e.target.value : String(Number(e.target.value)) });
+                  }}
                   className="w-full rounded-lg border border-gray-300 pl-7 pr-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#3F51B5]"
                 />
               </div>
@@ -420,6 +468,9 @@ export default function EditListingPage() {
               />
             </div>
           </div>
+          {floorEnabled && !displayOnly && pricingChanged && belowPublicListingFloor(data.price, locale) &&
+            <p className="text-sm text-amber-900">{data.status === 'published' ? priceCopy.liveEdit : data.status === 'unlisted' ? priceCopy.resume : priceCopy.draft}</p>}
+          {priceError && <p id="listing-price-error" role="alert" className="text-sm text-red-800">{priceError}</p>}
         </div>
 
         {/* Compliance */}
@@ -474,6 +525,7 @@ export default function EditListingPage() {
 
       {/* Actions */}
       <PurchaserReview versionId={authorityVersion} />
+      {publishPriceReason && <p role="status" className="text-sm text-amber-900">{publishPriceReason}</p>}
       {publishError && <div role="alert" className="rounded border border-red-300 p-3 text-red-700"><p>{publishError}</p>{publishBlockers.length > 0 && <ul className="list-disc pl-6">{publishBlockers.map((blocker, index) => <li key={`${blocker.code}-${blocker.file_id ?? index}`}>{blockerMessage(blocker, sourceFiles)}</li>)}</ul>}</div>}
       {canPublish && savedGateway && !savedGateway.identity_ack_at && <p className="rounded border border-amber-300 p-3 text-sm">Before this listing goes live: after purchase, buyers learn your door hostname and certificate. Use a neutral hostname. <Link href={`/dashboard/gateways/${encodeURIComponent(savedGateway.gateway_id)}`} className="text-indigo-700 underline">Review and acknowledge the gateway identity notice</Link>.</p>}
       <div className="flex items-center justify-between bg-white rounded-xl border border-gray-200 shadow-sm px-6 py-4">
@@ -493,7 +545,7 @@ export default function EditListingPage() {
           {canPublish && (
             <button
               onClick={handlePublish}
-              disabled={saving || (listingLicensesEnabled && !isCompleteLicenseSelection(licenseSelection))}
+              disabled={saving || !!publishPriceReason || (listingLicensesEnabled && !isCompleteLicenseSelection(licenseSelection))}
               className="rounded-lg border border-yellow-300 px-4 py-2 text-sm font-medium text-yellow-700 hover:bg-yellow-50 disabled:opacity-50"
             >
               Publish
@@ -504,7 +556,7 @@ export default function EditListingPage() {
             disabled={saving || descriptionTooLong(data.description)}
             className="rounded-lg border border-gray-300 px-4 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-50"
           >
-            {saving ? 'Saving...' : 'Save Draft'}
+            {saving ? 'Saving...' : floorEnabled && data.status !== 'draft' ? priceCopy.saveChanges : 'Save Draft'}
           </button>
         </div>
       </div>

@@ -9,6 +9,8 @@ import {
 import {dangerButtonClass, dangerSecondaryButtonClass, primaryButtonClass, secondaryButtonClass} from '@/components/ui/button-styles';
 import {authSessionOwner, subscribeAuthSessionOwner} from '@/lib/auth-session-owner';
 import {authSessionIdentity, useAuthStore} from '@/store/auth';
+import {publicListingFloorEnabled,publicListingPriceCopy,publicPriceRefusal} from '@/lib/public-listing-price';
+import {useAllAILocale} from '@/components/allai/AllAIContext';
 import {WorkspaceConfirmation} from './WorkspacePanel';
 
 const actionLabel = {hide: 'Hide listing', unhide: 'Unhide listing', withdraw: 'Withdraw listing permanently'};
@@ -121,6 +123,7 @@ export default function SellerListingRemoval(props: Props) {
 }
 
 function OwnerListings({active: enabled, onChange, onOpenConfirmation, onRecovery, recoveryPrerequisite, compact, refresh = 0}: Props) {
+  const priceCopy = publicListingPriceCopy[useAllAILocale()];
   const [sameSession] = useState(sessionLifecycle);
   const [rows, setRows] = useState<OwnerListing[] | null>(null);
   const [readError, setReadError] = useState(false);
@@ -248,7 +251,9 @@ function OwnerListings({active: enabled, onChange, onOpenConfirmation, onRecover
       } else if (pause) {
         setNotice('We could not confirm that new sales paused. Try pausing again or contact support.');
       } else {
-        setFailure(explainFailure(status, code, message));
+        const priceRefusal = 'listing' in confirmation && confirmation.body.action === 'unhide'
+          ? publicPriceRefusal(error, priceCopy) : undefined;
+        setFailure(priceRefusal ? {message: priceRefusal, retry: false} : explainFailure(status, code, message));
       }
     } finally {
       if (mutation.current === request) mutation.current = null;
@@ -287,6 +292,7 @@ function OwnerListings({active: enabled, onChange, onOpenConfirmation, onRecover
         {confirmationListings.map(row => <li key={row.listing_id}>{row.title} ({row.protected_buyer_count} {row.protected_buyer_count === 1 ? 'buyer' : 'buyers'} with protected access)</li>)}
       </ul>}
       {!pauseOnly && <Effects action={action} listings={confirmationListings} />}
+      {action === 'unhide' && publicListingFloorEnabled() && <p className="text-sm text-gray-700">{priceCopy.resume}</p>}
       {failure && <p role="alert" className="text-sm text-red-800">{failure.message}</p>}
       {failure?.recovery && recovery(true)}
       {failure?.checkout && confirmation && 'listing' in confirmation && confirmation.listing.status === 'published' &&

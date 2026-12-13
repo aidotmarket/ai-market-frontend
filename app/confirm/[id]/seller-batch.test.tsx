@@ -91,6 +91,17 @@ it('sends one complete saved summary_hash even from the fifth display page and n
   expect(mocks.decide).toHaveBeenCalledExactlyOnceWith(mocks.id, token, 'confirm', pending().summary_hash);
   expect(screen.queryByText('Confirmed. This request has been completed.')).toBeNull();
 });
+it('explains the floor for sub-floor USD terms and preserves server admission and the saved batch', async () => {
+  vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', 'true');
+  await review();
+  expect(screen.getByText(/ask your assistant for a new request/)).toBeTruthy();
+  const confirm = screen.getByRole<HTMLButtonElement>('button', {name:'Confirm'});
+  expect(confirm.disabled).toBe(false);
+  fireEvent.click(confirm);
+  await screen.findByText(/Authorized\. Execution is queued separately/);
+  expect(mocks.decide).toHaveBeenCalledExactlyOnceWith(mocks.id, token, 'confirm', pending().summary_hash);
+});
+
 it('declines the whole batch without signing or executing children', async () => {
   mocks.decide.mockResolvedValue({ ...pending(), status: 'denied' }); await review();
   fireEvent.click(screen.getByRole('button', { name: 'Decline' }));

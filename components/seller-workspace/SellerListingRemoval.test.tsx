@@ -40,6 +40,7 @@ const checkout = 'You can hide or withdraw this listing once its open checkouts 
 beforeEach(() => useAuthStore.setState({user: {id: 'first-owner'} as User, token: 'first-token'}));
 afterEach(() => {
   cleanup();
+  vi.unstubAllEnvs();
   vi.restoreAllMocks();
   useAuthStore.setState({user: null, token: null});
 });
@@ -237,4 +238,18 @@ it('names partial bulk results and reconfirms only the previous failures after r
   expect(post.mock.calls[0][1]).toMatchObject({confirm_permanent: true, listing_ids: [listing.listing_id, second.listing_id]});
   expect(post.mock.calls[1][1]).toMatchObject({confirm_permanent: true, listing_ids: [second.listing_id]});
   expect(post.mock.calls[0][1]).not.toMatchObject({request_id: (post.mock.calls[1][1] as {request_id: string}).request_id});
+});
+
+it('lets the server unhide to a paused state without assuming it will resume sales', async () => {
+  vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', 'true');
+  const paused = {...listing, status:'unlisted', seller_status:'unlisted', is_listed:false} as const;
+  vi.spyOn(nativeClient, 'get').mockResolvedValueOnce(page(hidden)).mockResolvedValue(page(paused));
+  const post = vi.spyOn(nativeClient, 'post').mockResolvedValue({data: receipt(paused)});
+  render(<SellerListingRemoval active />);
+  const dialog = await open('Unhide listing');
+  expect(dialog.getByText(/If this action resumes sales/)).toBeTruthy();
+  click('Confirm unhide');
+  await screen.findByText('Listing restored.');
+  expect(post).toHaveBeenCalledOnce();
+  expect(await screen.findByText('New sales paused')).toBeTruthy();
 });
