@@ -1,6 +1,6 @@
 import { createHash, webcrypto } from 'node:crypto';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { readListingReview, readReviewSourcePage, approveListingReview, LISTING_CONFIRMATION_V4, type ListingReview } from './sellerListingReview';
+import { readListingReview, readReviewSourcePage, approveListingReview, recoverSampleAmendmentApproval, reviewSampleAmendment, reviewConfirmationKeys, LISTING_CONFIRMATION_V4, SAMPLE_AMENDMENT_CONFIRMATION, type ApprovalReceipt, type ListingReview } from './sellerListingReview';
 import {nativeClient,nativeSession} from './connector-seller-settings';
 import {useAuthStore} from '@/store/auth';
 import {id, instrument} from '@/tests/fixtures/seller-authority';
@@ -8,7 +8,8 @@ import savedWire from '@/tests/fixtures/s1922-saved-review-wire.json';
 import publicWire from '@/tests/fixtures/s1922-backend-wire.json';
 import {preparationRequest, prepareListing} from './sellerListingPreparation';
 import {readSigningInstruments, signInstruments} from './seller-batch-signing';
-import {createStandardSelection} from './listingLicenses';
+import type {SampleAmendmentDraft} from './sellerListingDraft';
+import {createStandardSelection, LICENSE_HASHES_1_0, type LicenseSelection} from './listingLicenses';
 const client = vi.hoisted(() => ({get:vi.fn(),post:vi.fn()}));
 vi.mock('./client', async original => ({ ...await original<typeof import('./client')>(), api: client }));
 const html = '<!doctype html><html><body>Regional retail — $25.00</body></html>';
@@ -286,34 +287,161 @@ it('confirms exact Workspace sample indices and preserves the original language 
   expect(client.post.mock.calls[0][1]).not.toHaveProperty('listing_language');
 });
 
-it('uses the existing sample amendment POST and approves the exact prepared render', async () => {
-  useAuthStore.setState({token:'synthetic-sample-session'});
-  const value = {
-    ...complete, draft_id:id(105), base_listing_version_id:id(106), draft_version:7,
-    confirmation_version:'seller-listing-confirmation-v6', missing_fields:[],
-    fields:{title:'Datos',description:'Texto original',listing_language:'es'},
-    sample_decision:'none', sample_status:'not_selected', sample_object_indices:[],
-    sample_amendment:{purpose:'sample_amendment',ai_preview:{consent_revision:4,enabled:false,grant_ids:[],profile:null}},
+it('reads, approves and signs a licensed Workspace v5 first publication with the backend confirmation keys', async () => {
+  useAuthStore.setState({token:'native-session'});
+  const selection = {...createStandardSelection(), seller_acceptance: {
+    signer_name: 'Sam Seller', signer_title: 'Director', authority_confirmed: true,
+  }};
+  const confirmation_statements = {
+    ownership_confirmed: 'Ownership',
+    privacy_confirmed: 'Privacy',
+    public_disclosure_confirmed: 'Public disclosure',
+    price_confirmed: 'Price',
+    license_confirmed: 'Licence',
+    sample_files_confirmed: 'Sample files',
   };
-  const receipt = {
-    id:id(107),review_hash:value.review_hash,render_hash:value.render_hash,draft_version:7,
-    source_version:value.source_version,sample_decision:'none',sample_amendment:value.sample_amendment,
+  const wire = {
+    ...complete, draft_id: id(1), draft_version: 1, license_selection: selection,
+    covenant_confirmed_at: '2026-12-05T00:00:00Z',
+    confirmation_version: 'seller-listing-confirmation-v5', confirmation_statements,
+    sample_decision: 'member_files', sample_status: 'member_files', sample_object_indices: [2],
+    sample_files: [{index: 2, key_basename: 'sample.csv', size: 1, sha256: 'c'.repeat(64), state: 'available'}],
   };
-  client.get.mockResolvedValueOnce({data:value});
-  const post = vi.spyOn(nativeClient,'post')
-    .mockResolvedValueOnce({data:{...value,source_page:undefined}})
-    .mockResolvedValueOnce({data:receipt});
+  client.get.mockResolvedValueOnce({data: wire});
+  const signal = new AbortController().signal;
+  const approvedWire = {id:id(2), review_hash: wire.review_hash, render_hash: wire.render_hash, draft_version: 1,
+    source_version: wire.source_version, sample_decision: 'member_files', license_selection: selection};
+  const seed = instrument();
+  const prepared = {...seed, license_selection: selection, binding: {...seed.binding, draft_id: wire.draft_id,
+    draft_version: wire.draft_version, approval_id: approvedWire.id, base_version_id: null,
+    render_hash: wire.render_hash, source_hash: wire.source_hash}};
+  const signed = {...prepared, status: 'signed', signed_coverage_hash: prepared.coverage_hash,
+    signing_required: false, acceptance_id: id(4)};
+  const post = vi.spyOn(nativeClient, 'post').mockResolvedValueOnce({data: approvedWire})
+    .mockResolvedValueOnce({data: prepared}).mockResolvedValueOnce({data: {instruments: [signed]}});
+  const get = vi.spyOn(nativeClient, 'get').mockResolvedValueOnce({data: prepared});
   try {
+    const saved = await readListingReview(signal, wire.draft_id);
+    expect(reviewConfirmationKeys(saved).sort()).toEqual(Object.keys(confirmation_statements).sort());
+    const carryOnly: LicenseSelection[] = [
+      {...selection, version: '1.0', covenant_version: '1.0',
+        license_sha256: LICENSE_HASHES_1_0.standard.true, covenant_sha256: LICENSE_HASHES_1_0.covenant},
+      {...selection, covenant_version: '1.2', covenant_sha256: 'b'.repeat(64)},
+    ];
+    for (const license_selection of carryOnly) {
+      client.get.mockResolvedValueOnce({data: {...wire, license_selection}});
+      await expect(readListingReview(signal, wire.draft_id)).rejects.toThrow('Saved review could not be verified');
+      await expect(approveListingReview({...saved, license_selection}, id(3), signal)).rejects.toThrow('Saved licence confirmation is required');
+    }
+    expect(post).not.toHaveBeenCalled();
+    const approved = await approveListingReview(saved, id(3), signal);
+    expect(post).toHaveBeenNthCalledWith(1, '/seller-workspace/listing-approval', {
+      csrf: nativeSession().csrf, request_id: id(3), draft_id: wire.draft_id, review_hash: wire.review_hash,
+      render_hash: wire.render_hash, confirmation_version: wire.confirmation_version,
+      ownership_confirmed: true, privacy_confirmed: true, public_disclosure_confirmed: true, price_confirmed: true,
+      license_confirmed: true, license_selection: selection,
+      sample_decision: 'member_files', sample_object_indices: [2], sample_files_confirmed: true,
+    }, expect.anything());
+    await expect(prepareListing(preparationRequest(approved), approved, signal)).resolves.toEqual(prepared);
+    const [signing] = await readSigningInstruments([prepared.id]);
+    const request = {request_id: id(5), csrf: nativeSession().csrf, instruments: [{
+      preparation_id: signing.id, coverage_hash: signing.coverage_hash, selection: signing.license_selection,
+    }]};
+    await expect(signInstruments(request, signal)).resolves.toEqual([signed]);
+    expect(post).toHaveBeenLastCalledWith('/seller-workspace/listing-licences/sign', request, expect.anything());
+  } finally { post.mockRestore(); get.mockRestore(); }
+});
+
+it.each([true, false])('uses the C3 native v6 review and approval shape for member files: %s', async memberFiles => {
+  useAuthStore.setState({token:'session'});
+  const selected = memberFiles ? [2] : [];
+  const decision = memberFiles ? 'member_files' as const : 'none' as const;
+  const selection = {...createStandardSelection(), seller_acceptance: {
+    signer_name: 'Sam Seller', signer_title: 'Director', authority_confirmed: true,
+  }};
+  const draft: SampleAmendmentDraft = {
+    purpose: 'sample_amendment', draft_id: id(1), listing_id: id(2), base_listing_version_id: id(3),
+    version: 5, updated_at: '2026-12-05T00:00:00Z',
+    content: {title:'Regional retail', brief:'', description:'', category:'', tags:'', price:'25', license:'', listing_language:'es',
+      sample_decision: decision, sample_object_indices: selected},
+  };
+  const ai_preview = memberFiles ? {enabled: true, consent_revision: 4, grant_ids: [id(6)], profile: 'claude' as const} :
+    {enabled: false, consent_revision: 4, grant_ids: [], profile: null};
+  const member = {index: 2, asset_id: id(7), sha256: 'b'.repeat(64)};
+  const binding = {purpose: 'sample_amendment' as const, state_action_id: id(5), before: [], after: memberFiles ? [member] : [],
+    decision, ai_preview};
+  const exact = {
+    ...review, fields: draft.content, purpose: draft.purpose, draft_id: draft.draft_id, listing_id: draft.listing_id,
+    base_listing_version_id: draft.base_listing_version_id, draft_version: draft.version, source_version: 2, source_hash: 'a'.repeat(64),
+    review_hash: 'c'.repeat(64), approval_available: true, missing_fields: [],
+    confirmation_version: SAMPLE_AMENDMENT_CONFIRMATION, license_selection: selection,
+    confirmation_statements: {ownership_confirmed:'Ownership', privacy_confirmed:'Privacy', price_confirmed:'Price',
+      license_confirmed:'Licence', public_disclosure_confirmed:'Disclosure',
+      ...(memberFiles ? {sample_files_confirmed:'File copies', sample_size_only_confirmed:'Size-only attestation'} : {})},
+    sample_amendment: binding, sample_decision: decision, sample_object_indices: selected,
+    sample_status: memberFiles ? 'member_files' : 'not_selected',
+    sample_files: memberFiles ? [{index: 2, sha256: member.sha256, key_basename: 'retail.csv',
+      size: 23, state: 'available', binding: 'size_only'}] : [],
+    sample_changes: {retained: [], added_or_replaced: selected, removed: []},
+  };
+  const receipt = {id:id(8), approved_at:'2026-12-05T00:00:00Z', review_hash:exact.review_hash, render_hash:exact.render_hash, draft_version:draft.version,
+    source_version:2, sample_decision:decision, license_selection:selection, sample_amendment:binding};
+  const post = vi.spyOn(nativeClient, 'post');
+  try {
+    post.mockResolvedValueOnce({data:exact}).mockResolvedValueOnce({data:receipt});
     const signal = new AbortController().signal;
-    const result = await readListingReview(signal,value.draft_id,true);
-    expect(result).toMatchObject({fields:{listing_language:'es'},rendered_html:value.rendered_html,source_page:page});
-    expect(post).toHaveBeenNthCalledWith(1,'/seller-workspace/listing-review',{
-      draft_id:value.draft_id,ai_preview:value.sample_amendment.ai_preview,csrf:nativeSession().csrf,
-    },{signal,headers:nativeSession().headers});
-    expect(await approveListingReview(result,id(108),signal)).toMatchObject(receipt);
-    expect(post).toHaveBeenNthCalledWith(2,'/seller-workspace/listing-approval',expect.objectContaining({
-      draft_id:value.draft_id,review_hash:value.review_hash,render_hash:value.render_hash,
-      sample_object_indices:[],ai_preview:value.sample_amendment.ai_preview,
-    }),{signal,headers:nativeSession().headers});
+    const verified = await reviewSampleAmendment(draft, ai_preview, signal);
+    expect(verified.fields.listing_language).toBe('es');
+    const csrf = nativeSession().csrf;
+    expect(post).toHaveBeenNthCalledWith(1, '/seller-workspace/listing-review', {
+      draft_id:draft.draft_id, ai_preview, csrf,
+    }, expect.any(Object));
+    await expect(approveListingReview(verified, id(9), signal)).resolves.toMatchObject({id:receipt.id, draft_id:draft.draft_id});
+    expect(post).toHaveBeenNthCalledWith(2, '/seller-workspace/listing-approval', {
+      request_id:id(9), draft_id:draft.draft_id, review_hash:receipt.review_hash, render_hash:receipt.render_hash,
+      confirmation_version:SAMPLE_AMENDMENT_CONFIRMATION, sample_decision:decision, sample_object_indices:selected, ai_preview,
+      ownership_confirmed:true, privacy_confirmed:true, public_disclosure_confirmed:true, price_confirmed:true,
+      license_confirmed:true, license_selection:selection, csrf,
+      ...(memberFiles ? {sample_files_confirmed:true, sample_size_only_confirmed:true} : {}),
+    }, expect.any(Object));
+    const saved = {...verified, approval: {...receipt, sample_amendment: verified.sample_amendment, approved_at: '2026-12-05T00:00:00Z'}};
+    expect(recoverSampleAmendmentApproval(verified, saved).approval?.id).toBe(receipt.id);
+    // The pinned scoped GET rebuilds the default consent choice. A different hash never restores its approval.
+    expect(recoverSampleAmendmentApproval(verified, {...saved, review_hash: 'd'.repeat(64)})).toBe(verified);
+    for (const changed of [
+      {draft_id: id(90)}, {draft_version: 6}, {base_listing_version_id: id(91)}, {listing_id: id(92)},
+      {source_version: 3}, {source_hash: 'd'.repeat(64)}, {render_hash: 'e'.repeat(64)},
+      {license_selection: {...selection, identity_version: 9}},
+      {sample_amendment: {...saved.sample_amendment, state_action_id: id(93)}},
+      {sample_amendment: {...saved.sample_amendment, ai_preview: {...ai_preview, consent_revision: 5}}},
+      ...(memberFiles ? [{sample_amendment: {...saved.sample_amendment, ai_preview: {...ai_preview, grant_ids: [id(94)]}}}] : []),
+    ]) {
+      expect(() => recoverSampleAmendmentApproval(verified, {...saved, ...changed})).toThrow('Saved sample review could not be verified');
+    }
+    post.mockResolvedValueOnce({data: {...exact, approval: receipt}});
+    const restored = await reviewSampleAmendment(draft, ai_preview, signal);
+    expect(restored.approval).toEqual({...receipt, draft_id: draft.draft_id, listing_id: draft.listing_id,
+      base_listing_version_id: draft.base_listing_version_id, source_hash: exact.source_hash});
+    expect(recoverSampleAmendmentApproval(restored, {...verified, approval: null})).toBe(restored);
+    expect(() => recoverSampleAmendmentApproval(restored, {...saved, approval: {...receipt, id: id(99)}}))
+      .toThrow('Saved sample approval could not be verified');
+    for (const changed of [
+      {id: 'unknown'}, {approved_at: '0'}, {approved_at: undefined}, {draft_id: id(90)},
+      {listing_id: null}, {base_listing_version_id: id(91)}, {draft_version: 6},
+      {review_hash: 'd'.repeat(64)}, {render_hash: 'e'.repeat(64)}, {source_version: 3}, {source_hash: 'd'.repeat(64)},
+      {authority_version_id: id(92)}, {sample_decision: memberFiles ? 'none' : 'member_files'},
+      {sample_amendment: undefined}, {sample_amendment: {...binding, state_action_id: id(93)}},
+      {sample_amendment: {...binding, before: [member]}}, {sample_amendment: {...binding, after: [{...member, asset_id: id(94)}]}},
+      {sample_amendment: {...binding, ai_preview: {...ai_preview, consent_revision: 5}}},
+      ...(memberFiles ? [{sample_amendment: {...binding, ai_preview: {...ai_preview, grant_ids: [id(94)]}}}] : []),
+      {license_selection: {...selection, identity_version: 9}},
+    ]) {
+      expect(() => recoverSampleAmendmentApproval(verified, {...saved, approval: {...saved.approval, ...changed} as ApprovalReceipt}))
+        .toThrow('Sample approval could not be verified');
+      post.mockResolvedValueOnce({data: {...exact, approval: {...receipt, ...changed}}});
+      await expect(reviewSampleAmendment(draft, ai_preview, signal)).rejects.toThrow('Sample approval could not be verified');
+    }
+    post.mockResolvedValueOnce({data: {...exact, approval: receipt, approval_available: false}});
+    await expect(reviewSampleAmendment(draft, ai_preview, signal)).rejects.toThrow('Sample approval could not be verified');
   } finally { post.mockRestore(); }
 });

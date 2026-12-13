@@ -5,6 +5,7 @@ import axios from 'axios';
 import SellerPreparation from './SellerPreparation';
 vi.mock('@/components/CompanySignIn',()=>({default:()=> <button>Company sign-in</button>}));
 import {nativeClient,nativeSession} from '@/api/connector-seller-settings';
+import {lookupPreparation, preparationRequest, prepareListing} from '@/api/sellerListingPreparation';
 import {useAuthStore} from '@/store/auth';
 import {instrument,id,hash} from '@/tests/fixtures/seller-authority';
 import type {ApprovalReceipt} from '@/api/sellerListingReview';
@@ -226,4 +227,45 @@ it.each(['identity','logout','unmount'])('cancels pending signing on %s',async c
   expect(signal?.aborted).toBe(true);
   await act(async()=>write.complete());
   expect(onChange).not.toHaveBeenCalledWith(expect.objectContaining({status:'signed'}));
+});
+
+it.each([true, false])('uses C3 licence carry when supplied and the signing panel otherwise: %s', async carries => {
+  const license_selection = {...row.license_selection, identity_version: row.binding.legal_identity_version};
+  const amendment: ApprovalReceipt = {...approval, license_selection, base_listing_version_id: id(71), sample_amendment: {
+    purpose: 'sample_amendment', state_action_id: id(70), decision: 'member_files',
+    before: [], after: [{index: 0, asset_id: id(72), sha256: hash}],
+    ai_preview: {enabled: false, consent_revision: 0, grant_ids: [], profile: null},
+  }};
+  const binding = {...row.binding, base_version_id: id(71), sample_set_hash: amendment.review_hash};
+  const current = carries ? {...signedRow, license_selection, binding: {...binding,
+    licence_carry: {source_version_id: id(71), source_acceptance_id: signedRow.acceptance_id}}} : {...row, license_selection, binding};
+  mockReads(true).mockImplementation(async path => {
+    if (String(path).endsWith('connector-switches')) return {status:200,data:switches};
+    if (String(path).endsWith('listing-preparation')) return {data:current};
+    return {data:{full_text:'Complete fixture legal terms'}};
+  });
+  const changed = vi.fn();
+  render(<SellerPreparation approval={amendment} active onChange={changed} onLoaded={vi.fn()} />);
+  if (carries) {
+    await screen.findByText('Your existing licence acceptance covers this sample change.');
+    expect(screen.queryByRole('region', {name:'Workspace batch licence signing'})).toBeNull();
+  } else {
+    await screen.findByText('Sign the licence for the existing paid files before publishing the sample change.');
+    expect(await screen.findByRole('region', {name:'Workspace batch licence signing'})).toBeTruthy();
+  }
+  expect(changed).toHaveBeenLastCalledWith(current);
+});
+
+it('rejects a preparation whose amendment digest differs from the approved review on both reads and writes', async () => {
+  const amendment: ApprovalReceipt = {...approval, base_listing_version_id: id(71), sample_amendment: {
+    purpose: 'sample_amendment', state_action_id: id(70), decision: 'member_files',
+    before: [], after: [{index: 0, asset_id: id(72), sha256: hash}],
+    ai_preview: {enabled: false, consent_revision: 0, grant_ids: [], profile: null},
+  }};
+  const wrongDigest = {...row, binding: {...row.binding, base_version_id: id(71), sample_set_hash: 'd'.repeat(64)}};
+  vi.spyOn(nativeClient, 'get').mockResolvedValueOnce({data: wrongDigest});
+  vi.spyOn(nativeClient, 'post').mockResolvedValueOnce({data: wrongDigest});
+  const signal = new AbortController().signal;
+  await expect(lookupPreparation(amendment, signal)).rejects.toThrow('INVALID_PREPARATION');
+  await expect(prepareListing(preparationRequest(amendment), amendment, signal)).rejects.toThrow('INVALID_PREPARATION');
 });

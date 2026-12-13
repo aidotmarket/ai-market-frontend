@@ -4,6 +4,7 @@ import {verifyCurrentListing} from './publicPresentation';
 import { DATA_FULFILLMENT_TYPES } from './marketplaceListings';
 import type { FulfillmentType, ListingPublicListResponse } from '@/types';
 import type {ListingDocument} from '@/types/listingDocuments';
+import type {PublicSampleFile} from '@/app/listings/[slug]/SampleFiles';
 
 const API_URL = process.env.API_URL || process.env.NEXT_PUBLIC_API_URL;
 
@@ -178,15 +179,14 @@ export async function fetchShareMetadata(code: string): Promise<ShareMetadataFet
 
 export async function fetchListingVersions(listingId: string) {
   const res = await fetch(`${API_URL}/api/v1/listings/${encodeURIComponent(listingId)}/versions`, {
-    next: { revalidate: 10 },
+    cache: 'no-store',
   });
   if (!res.ok) return [];
   return res.json();
 }
 
 export async function fetchListingAccessWindowDays(listingId: string, userAgent?: string | null): Promise<number | null> {
-  // Harness reads must neither consume nor populate ordinary visitors' Data Cache.
-  const options = syntheticListingFetchOptions(userAgent) ?? { next: { revalidate: 10 } };
+  const options = { cache: 'no-store' as const, ...syntheticListingFetchOptions(userAgent) };
   const res = await fetch(`${API_URL}/api/v1/listings/${encodeURIComponent(listingId)}`, options);
   if (!res.ok) return null;
   const listing = await res.json();
@@ -299,7 +299,11 @@ export interface SummaryApprovalRequest {
   request_id: string;
   sample_decision: 'none';
 }
+export interface SummaryWithdrawalRequest extends SummaryApprovalRequest {
+  approval_id?: string;
+}
 export interface SummaryPreview extends Omit<SummaryApprovalRequest, 'request_id'> {
+  approval_id?: string | null;
   state: 'pending' | 'approved' | 'invalidated';
   status: 'pending' | 'approved' | 'invalidated';
   locale: 'en' | 'es' | 'zh-Hans';
@@ -322,7 +326,7 @@ export async function approveSummary(id: string, request: SummaryApprovalRequest
   const {api} = await import('@/api/client');
   return (await api.post<SummaryDecision>(`${summaryPath(id)}/approve`, request, {signal})).data;
 }
-export async function withdrawSummary(id: string, request: SummaryApprovalRequest, signal?: AbortSignal): Promise<SummaryDecision> {
+export async function withdrawSummary(id: string, request: SummaryWithdrawalRequest, signal?: AbortSignal): Promise<SummaryDecision> {
   const {api} = await import('@/api/client');
   return (await api.post<SummaryDecision>(`${summaryPath(id)}/withdraw`, request, {signal})).data;
 }
@@ -330,13 +334,18 @@ export async function withdrawSummary(id: string, request: SummaryApprovalReques
 export async function fetchBuyerSummary(slug: string, signal: AbortSignal): Promise<{
   at_a_glance: ListingSummary | null;
   license_display: import('@/lib/publicPresentation').LicenseDisplay | null;
+  sample_files?: PublicSampleFile[] | null;
 }> {
   const response = await fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'}/api/v1/public/listings/${encodeURIComponent(slug)}`, {
     cache: 'no-store', credentials: 'omit', signal,
   });
   if (!response.ok) throw new Error('Summary could not be refreshed');
-  const listing: {at_a_glance?: ListingSummary; license_display?: import('@/lib/publicPresentation').LicenseDisplay} = await response.json();
-  return {at_a_glance: listing.at_a_glance ?? null, license_display: listing.license_display ?? null};
+  const listing: {at_a_glance?: ListingSummary; license_display?: import('@/lib/publicPresentation').LicenseDisplay;
+    sample_files?: PublicSampleFile[] | null; approved_presentation?: {sample_files?: PublicSampleFile[] | null}} = await response.json();
+  // Pre-C4 Workspace responses carry the live set inside the approved presentation.
+  const files = listing.sample_files === null ? listing.approved_presentation?.sample_files ?? null : listing.sample_files;
+  return {at_a_glance: listing.at_a_glance ?? null, license_display: listing.license_display ?? null,
+    ...(files !== undefined ? {sample_files: files} : {})};
 }
 
 export interface LogicalTypeParameters {
