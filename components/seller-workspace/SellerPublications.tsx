@@ -1,9 +1,10 @@
 'use client';
 import Link from 'next/link';
 import ListingDocumentsEditor from '@/components/listing/ListingDocumentsEditor';
-import {useEffect,useState} from 'react';
+import {useEffect,useMemo,useState} from 'react';
 import {readPublicationPage,type PublicationPage} from '@/api/sellerListingPublication';
 import SellerAtAGlance from '@/components/listings/SellerAtAGlance';
+import SellerShareControls, {type ListingShareRequests} from '@/components/listings/SellerShareControls';
 import SellerListingVisibility from './SellerListingVisibility';
 import type { SellerWorkspaceConnection } from '@/api/sellerWorkspace';
 import SellerSampleAmendment from './SellerSampleAmendment';
@@ -23,6 +24,7 @@ export default function SellerPublications({active,enabled,refresh=0,onRefreshOw
   const [retry,setRetry]=useState(0);
   const flow = useListingFlow();
   const account = useAuthStore(authSessionIdentity);
+  const shareRequests = useMemo<ListingShareRequests>(() => new Map(), [account]);
   const [polishAvailable, setPolishAvailable] = useState(false);
   const canPolish = listingPolishEnabled() && !!flow;
   useEffect(() => {
@@ -59,6 +61,11 @@ export default function SellerPublications({active,enabled,refresh=0,onRefreshOw
         <SellerPreviewConsent listingId={item.listing_id} />
         {sampleConnections && account && <SellerSampleAmendment key={`${account}:${item.listing_version_id}`} publication={item} connections={sampleConnections} active={active} account={account} />}
         <SellerListingVisibility publication={item} active={active} onChange={updated=>{setResult(current=>current?{...current,items:current.items.map(value=>value.id===updated.id?updated:value)}:current);onRefreshOwnerListings?.();}} />
+        {item.status === 'published' && item.is_listed && item.listing_id && (
+          <div className="mt-4">
+            <SellerShareControls key={account} listingId={item.listing_id} compact shareRequests={shareRequests} />
+          </div>
+        )}
       </li>)}</ul>
       <div className="flex gap-4"><button type="button" disabled={page===0} onClick={()=>setPage(value=>value-1)} className="text-sm text-indigo-700 disabled:opacity-50">Previous page</button><button type="button" disabled={!result.has_more || page>=500} onClick={()=>setPage(value=>value+1)} className="text-sm text-indigo-700 disabled:opacity-50">Next page</button></div>
     </>}

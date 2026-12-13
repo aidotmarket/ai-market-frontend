@@ -2,7 +2,51 @@ import { NextRequest, NextResponse, type NextFetchEvent } from 'next/server';
 import { LISTING_DATA_HEADER, LISTING_UUID, listingHttpStatus, listingIsWithdrawn, listingUnavailableResponse } from './lib/listing-http-status';
 import { requestPublicListing } from './lib/public-listing-read';
 import { detectAiBot } from './lib/aiBot';
+import { detectPreviewBot } from './lib/previewBot';
+import { trustedClientIp } from './lib/trustedClientIp';
 import { isSupportPrivatePath, supportAccountCsp, SUPPORT_ACCOUNT_PATH } from './lib/support-private-policy';
+
+const PROMOTE_SHARE_PATH = /^\/l\/([A-Za-z0-9_-]{1,16})\/(x|li|rd|bs|wa|tg|em)\/?$/;
+
+async function resolvePromoteShare(request: NextRequest, code: string, network: string) {
+  const preview = () => NextResponse.rewrite(new URL(`/l/${code}`, request.url));
+  const agent = request.headers.get('user-agent');
+  const apiBase = process.env.API_URL || process.env.NEXT_PUBLIC_API_URL;
+  const key = process.env.AI_CRAWL_BEACON_KEY;
+  if (!apiBase || !key || detectAiBot(agent) || detectPreviewBot(agent)) return preview();
+
+  try {
+    const result = await fetch(`${apiBase}/api/v1/internal/share-resolve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-AI-Crawl-Beacon-Key': key },
+      body: JSON.stringify({
+        code,
+        net: network,
+        crawler: false,
+        visitor_ip: trustedClientIp(request.headers),
+        cookie: request.cookies.get('aim_ref')?.value ?? null,
+      }),
+      cache: 'no-store',
+      redirect: 'manual',
+      signal: AbortSignal.timeout(300),
+    });
+    if (!result.ok) return preview();
+    const { slug, cookie_value } = await result.json();
+    if (typeof slug !== 'string' || !slug || slug === '.' || slug === '..') return preview();
+
+    const response = NextResponse.redirect(new URL(`/listings/${encodeURIComponent(slug)}`, request.url), 302);
+    response.headers.set('Cache-Control', 'private, no-store');
+    if (typeof cookie_value === 'string' && cookie_value) {
+      response.cookies.set('aim_ref', cookie_value, {
+        domain: '.ai.market', path: '/', httpOnly: true,
+        secure: true, sameSite: 'lax', maxAge: 604800,
+      });
+    }
+    return response;
+  } catch {
+    return preview();
+  }
+}
 
 const LISTING_BACKEND_TIMEOUT_MS = 10_000;
 const LISTING_DEADLINE_MS = 15_000;
@@ -74,6 +118,14 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
   }
 
   const path = request.nextUrl.pathname;
+  const promoteShare = PROMOTE_SHARE_PATH.exec(path);
+  if (promoteShare && request.method === 'HEAD') {
+    return NextResponse.rewrite(new URL(`/l/${promoteShare[1]}`, request.url));
+  }
+  if (promoteShare && request.method === 'GET') {
+    return resolvePromoteShare(request, promoteShare[1], promoteShare[2]);
+  }
+
   const isPublicRoute = path === '/' ||
     /^\/(listings|requests)(\/|$)/.test(path) ||
     ['/llms.txt', '/llms-full.txt', '/sitemap.xml'].includes(path) ||
@@ -201,6 +253,7 @@ export const config = {
     '/api/v1/support/mailbox-confirm/:path*',
     '/api/v1/support/email-visit/:path*',
     '/api/keystatic/:path*',
+    '/l/:path*',
     '/',
     '/listings/:path*',
     '/requests/:path*',
