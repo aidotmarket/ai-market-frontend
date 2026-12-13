@@ -1138,8 +1138,9 @@ export interface DataRequestResponse {
   id: string;
   request_id: string;
   responder_id?: string;
+  client_response_id?: string | null;
   proposal: string;
-  proposed_price: number | null;
+  proposed_price: number | string | null;
   timeline?: string | null;
   proposed_timeline?: string | null;
   status: string;

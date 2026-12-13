@@ -42,7 +42,7 @@ const returnPath = `/requests/${requestId}?response_id=${responseId}`;
 const { login, hydrated } = useAuthStore.getState();
 beforeEach(() => {
   vi.clearAllMocks(); mocks.suppressOwnerNotification = false; window.history.replaceState({}, '', '/requests/example'); advanceAuthSessionOwner();
-  useAuthStore.setState({ user: { id: 'buyer', role: 'buyer' } as User, token: 'synthetic', isAuthenticated: true });
+  useAuthStore.setState({ user: { id: 'buyer', role: 'buyer' } as User, token: 'synthetic', isAuthenticated: true, hydrated: true });
   mocks.get.mockResolvedValue(request); mocks.responses.mockResolvedValue([response]);
   mocks.selector.mockResolvedValue({ contract: 'request-thread-v1', request_id: 'request', side: 'buyer', availability: 'enabled', threads: [{ response_id: 'response', can_send: true }] });
   mocks.history.mockResolvedValue(history); mocks.send.mockImplementation((_r, c) => Promise.resolve({ contract: 'request-thread-v1', request_id: 'request', response_id: c.response_id, client_message_nonce: c.client_message_nonce, command_digest: 'a'.repeat(64), event_id: 'event', state: 'sent', message: { request_id: 'request', response_id: c.response_id, id: 'safe', role: 'seller', content: 'Approved private message' } }));
@@ -259,6 +259,9 @@ it('restores the seller conversation when checking saved quotes recovers an unce
     threads: [{ response_id: 'response', can_send: true }],
   });
   const message = 'Approved message in the recovered conversation';
+  mocks.responses.mockImplementation(async () => [{
+    ...response, id: responseId, client_response_id: mocks.quote.mock.calls[0][1].client_response_id,
+  }]);
   mocks.history.mockResolvedValue({ ...history, items: [{ request_id: 'request', response_id: 'response', id: 'prior', role: 'buyer', content: message }] });
 
   await act(async () => { render(<DataRequestDetailClient slug="example" initialRequest={initialRequest} />); });
@@ -305,15 +308,21 @@ it.each([403, 404, 500])('keeps the pre-quote seller public page usable for sele
 
 it('checks current owner before applying a quote mutation even before subscriber presentation catches up', async () => {
   useAuthStore.setState({ user: { id: 'seller', role: 'seller' } as User }); mocks.responses.mockResolvedValue([]);
-  let resolve!: (value: typeof response) => void; mocks.quote.mockReturnValueOnce(new Promise<typeof response>(yes => { resolve = yes; }));
+  type KeyedResponse = typeof response & { client_response_id: string };
+  let resolve!: (value: KeyedResponse) => void; mocks.quote.mockReturnValueOnce(new Promise<KeyedResponse>(yes => { resolve = yes; }));
   render(<DataRequestDetailClient slug="example" initialRequest={request} />);
   await screen.findByRole('button', { name: 'Submit Response' });
-  fireEvent.change(screen.getByRole('textbox', { name: 'Proposal' }), { target: { value: 'Current draft' } });
-  fireEvent.click(screen.getByRole('button', { name: 'Submit Response' })); expect(mocks.quote).toHaveBeenCalledOnce();
+  fireEvent.change(screen.getByRole('textbox', { name: 'Proposal' }), { target: { value: 'Current draft quote for review' } });
+  const submit = screen.getByRole('button', { name: 'Submit Response' });
+  await waitFor(() => expect(submit).toHaveProperty('disabled', false));
+  fireEvent.click(submit); expect(mocks.quote).toHaveBeenCalledOnce();
   mocks.suppressOwnerNotification = true;
-  await act(async () => { advanceAuthSessionOwner(); resolve({ ...response, proposal: 'Retired mutation quote' }); });
+  await act(async () => {
+    advanceAuthSessionOwner();
+    resolve({ ...response, id: responseId, client_response_id: mocks.quote.mock.calls[0][1].client_response_id, proposal: 'Retired mutation quote' });
+  });
   expect(screen.queryByText('Retired mutation quote')).toBeNull();
-  expect(screen.getByRole('textbox', { name: 'Proposal' })).toHaveProperty('value', 'Current draft');
+  expect(screen.getByRole('textbox', { name: 'Proposal' })).toHaveProperty('value', 'Current draft quote for review');
 });
 it('quote-card navigation and back/forward reauthorize exact threads without losing pending command memory', async () => {
   const second = { ...response, id: 'second', proposal: 'Second quote' }; mocks.responses.mockResolvedValue([response, second]);

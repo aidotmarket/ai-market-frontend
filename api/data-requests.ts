@@ -1,4 +1,4 @@
-import { api } from './client';
+import { api, type OwnedRequest } from './client';
 import { useAuthStore } from '@/store/auth';
 import { accessTokenSessionClaims, authSessionOwner, assertAuthSessionOwner } from '@/lib/auth-session-owner';
 import { privateReadOptions } from './privateReads';
@@ -77,18 +77,22 @@ export async function deleteDataRequest(requestId: string): Promise<void> {
 
 export async function submitDataRequestResponse(
   requestId: string,
-  payload: { proposal: string; proposed_price?: number; proposed_timeline?: string }
+  payload: Readonly<{ proposal: string; proposed_price?: number; proposed_timeline?: string; client_response_id: string }>,
+  signal?: AbortSignal,
 ): Promise<DataRequestResponse> {
+  const options = { skipAuthReplay: true, signal, timeout: 30_000 } satisfies Pick<OwnedRequest, 'skipAuthReplay' | 'signal' | 'timeout'>;
   const res = await api.post<DataRequestResponse>(
     `/data-requests/${encodeURIComponent(requestId)}/responses`,
-    payload
+    payload,
+    options,
   );
   return res.data;
 }
 
-export async function getDataRequestResponses(requestId: string): Promise<DataRequestResponse[]> {
+export async function getDataRequestResponses(requestId: string, signal?: AbortSignal): Promise<DataRequestResponse[]> {
   const res = await api.get<DataRequestResponse[] | { items: DataRequestResponse[] }>(
-    `/data-requests/${encodeURIComponent(requestId)}/responses`
+    `/data-requests/${encodeURIComponent(requestId)}/responses`,
+    { ...privateReadOptions, signal, timeout: 15_000 },
   );
   return Array.isArray(res.data) ? res.data : res.data.items;
 }
