@@ -240,9 +240,9 @@ export function getSellerWorkspaceCapabilities(): Promise<SellerWorkspaceCapabil
   return safely(api.get(`${BASE_PATH}/capabilities`));
 }
 
-export async function listSellerWorkspaceConnections(): Promise<SellerWorkspaceConnection[]> {
+export async function listSellerWorkspaceConnections(signal?: AbortSignal): Promise<SellerWorkspaceConnection[]> {
   const response = await safely<{ connections: SellerWorkspaceConnection[] }>(
-    api.get(`${BASE_PATH}/connections`)
+    signal ? api.get(`${BASE_PATH}/connections`, {signal}) : api.get(`${BASE_PATH}/connections`)
   );
   return response.connections;
 }

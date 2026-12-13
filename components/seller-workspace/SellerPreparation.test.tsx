@@ -230,14 +230,15 @@ it.each(['identity','logout','unmount'])('cancels pending signing on %s',async c
 });
 
 it.each([true, false])('uses C3 licence carry when supplied and the signing panel otherwise: %s', async carries => {
-  const amendment: ApprovalReceipt = {...approval, base_listing_version_id: id(71), sample_amendment: {
+  const license_selection = {...row.license_selection, identity_version: row.binding.legal_identity_version};
+  const amendment: ApprovalReceipt = {...approval, license_selection, base_listing_version_id: id(71), sample_amendment: {
     purpose: 'sample_amendment', state_action_id: id(70), decision: 'member_files',
     before: [], after: [{index: 0, asset_id: id(72), sha256: hash}],
     ai_preview: {enabled: false, consent_revision: 0, grant_ids: [], profile: null},
   }};
   const binding = {...row.binding, base_version_id: id(71), sample_set_hash: amendment.review_hash};
-  const current = carries ? {...signedRow, binding: {...binding,
-    licence_carry: {source_version_id: id(71), source_acceptance_id: signedRow.acceptance_id}}} : {...row, binding};
+  const current = carries ? {...signedRow, license_selection, binding: {...binding,
+    licence_carry: {source_version_id: id(71), source_acceptance_id: signedRow.acceptance_id}}} : {...row, license_selection, binding};
   mockReads(true).mockImplementation(async path => {
     if (String(path).endsWith('connector-switches')) return {status:200,data:switches};
     if (String(path).endsWith('listing-preparation')) return {data:current};

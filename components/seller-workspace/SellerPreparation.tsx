@@ -60,7 +60,7 @@ export default function SellerPreparation({approval,active,onChange,onLoaded,pub
   if(unavailable)return allowPreparation ? null :
     <button type="button" disabled={!active} onClick={()=>setRetry(n=>n+1)}>Refresh preparation status</button>;
   return <section aria-label="Listing preparation" className="space-y-4">
-    {approval.license_selection&&isSignableLicenseSelection(approval.license_selection)&&<CovenantConfirmationStatus confirmedAt={approval.covenant_confirmed_at}/>}
+    {!approval.sample_amendment&&approval.license_selection&&isSignableLicenseSelection(approval.license_selection)&&<CovenantConfirmationStatus confirmedAt={approval.covenant_confirmed_at}/>}
     <p role="status">{published?preparationStatus.published:value?preparationStatus[value.status]:loaded?(allowPreparation?'Ready to prepare your listing for publishing':'No signed licence preparation was found for this approval.'):'Checking listing status…'}</p>
     {approval.sample_amendment && !published && value?.binding.licence_carry && <p className="text-sm text-gray-700">Your existing licence acceptance covers this sample change.</p>}
     {approval.sample_amendment && !published && value?.signing_required && <p className="text-sm text-gray-700">Sign the licence for the existing paid files before publishing the sample change.</p>}

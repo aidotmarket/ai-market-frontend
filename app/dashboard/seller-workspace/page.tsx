@@ -241,6 +241,19 @@ export default function SellerWorkspacePage() {
     setR2Form(current => current && current.connection?.id === connection?.id ? current : next);
   };
   const [connections, setConnections] = useState<SellerWorkspaceConnection[]>([]);
+  const connectionRead = useRef(0);
+  const refreshConnections = useCallback(async (signal: AbortSignal) => {
+    const revision = ++connectionRead.current;
+    const owner = authSessionOwner();
+    const listed = await listSellerWorkspaceConnections(signal);
+    signal.throwIfAborted();
+    if (!isAuthSessionOwner(owner) || authSessionIdentity(useAuthStore.getState()) !== sessionIdentity) {
+      throw new Error('SESSION_CHANGED');
+    }
+    if (revision !== connectionRead.current) throw new Error('SOURCE_CONNECTION_CHANGED');
+    setConnections(listed);
+    return listed;
+  }, [sessionIdentity]);
   const [previousExpanded, setPreviousExpanded] = useState(false);
   const { current: currentConnections, previous: previousConnections, groups: previousGroups } = partitionConnections(connections);
   const [authorizationSession, setAuthorizationSession] =
@@ -361,10 +374,19 @@ export default function SellerWorkspacePage() {
 
   useEffect(() => {
     if (pageState !== 'ready') return;
-    const onFocus = () => void refreshSampleCapabilities();
+    const controller = new AbortController();
+    const onFocus = () => {
+      void refreshSampleCapabilities();
+      if (sampleDraftId) void refreshConnections(controller.signal).catch(() => {
+        // Verification rereads the inventory before it can reopen the editor.
+      });
+    };
     window.addEventListener('focus', onFocus);
-    return () => window.removeEventListener('focus', onFocus);
-  }, [pageState, refreshSampleCapabilities]);
+    return () => {
+      controller.abort();
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [pageState, sampleDraftId, refreshConnections, refreshSampleCapabilities]);
 
   const trustPolicyJSON = useMemo(
     () =>
@@ -688,7 +710,7 @@ export default function SellerWorkspacePage() {
   return (
     <div className="space-y-6">
     {showAmendment && sampleDraftId && <SampleAmendmentEditor key={`${sessionIdentity}:${sampleDraftId}`} draftId={sampleDraftId}
-      connections={connections} onReturn={returnFromAmendment} onDisabled={hideSampleAmendments} />}
+      connections={connections} refreshConnections={refreshConnections} onReturn={returnFromAmendment} onDisabled={hideSampleAmendments} />}
     <div hidden={showAmendment} className="space-y-6">
     {workspaceFallback ?? (
     <SellerListingDraftProvider

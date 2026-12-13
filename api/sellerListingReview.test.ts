@@ -1,6 +1,6 @@
 import { createHash, webcrypto } from 'node:crypto';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { readListingReview, readReviewSourcePage, approveListingReview, reviewSampleAmendment, reviewConfirmationKeys, LISTING_CONFIRMATION_V4, SAMPLE_AMENDMENT_CONFIRMATION, type ListingReview } from './sellerListingReview';
+import { readListingReview, readReviewSourcePage, approveListingReview, recoverSampleAmendmentApproval, reviewSampleAmendment, reviewConfirmationKeys, LISTING_CONFIRMATION_V4, SAMPLE_AMENDMENT_CONFIRMATION, type ListingReview } from './sellerListingReview';
 import {nativeClient,nativeSession} from './connector-seller-settings';
 import {useAuthStore} from '@/store/auth';
 import {id, instrument} from '@/tests/fixtures/seller-authority';
@@ -9,7 +9,7 @@ import publicWire from '@/tests/fixtures/s1922-backend-wire.json';
 import {preparationRequest, prepareListing} from './sellerListingPreparation';
 import {readSigningInstruments, signInstruments} from './seller-batch-signing';
 import type {SampleAmendmentDraft} from './sellerListingDraft';
-import {createStandardSelection} from './listingLicenses';
+import {createStandardSelection, LICENSE_HASHES_1_0, type LicenseSelection} from './listingLicenses';
 const client = vi.hoisted(() => ({get:vi.fn(),post:vi.fn()}));
 vi.mock('./client', async original => ({ ...await original<typeof import('./client')>(), api: client }));
 const html = '<!doctype html><html><body>Regional retail — $25.00</body></html>';
@@ -323,6 +323,17 @@ it('reads, approves and signs a licensed Workspace v5 first publication with the
   try {
     const saved = await readListingReview(signal, wire.draft_id);
     expect(reviewConfirmationKeys(saved).sort()).toEqual(Object.keys(confirmation_statements).sort());
+    const carryOnly: LicenseSelection[] = [
+      {...selection, version: '1.0', covenant_version: '1.0',
+        license_sha256: LICENSE_HASHES_1_0.standard.true, covenant_sha256: LICENSE_HASHES_1_0.covenant},
+      {...selection, covenant_version: '1.2', covenant_sha256: 'b'.repeat(64)},
+    ];
+    for (const license_selection of carryOnly) {
+      client.get.mockResolvedValueOnce({data: {...wire, license_selection}});
+      await expect(readListingReview(signal, wire.draft_id)).rejects.toThrow('Saved review could not be verified');
+      await expect(approveListingReview({...saved, license_selection}, id(3), signal)).rejects.toThrow('Saved licence confirmation is required');
+    }
+    expect(post).not.toHaveBeenCalled();
     const approved = await approveListingReview(saved, id(3), signal);
     expect(post).toHaveBeenNthCalledWith(1, '/seller-workspace/listing-approval', {
       csrf: nativeSession().csrf, request_id: id(3), draft_id: wire.draft_id, review_hash: wire.review_hash,
@@ -393,5 +404,24 @@ it.each([true, false])('uses the C3 native v6 review and approval shape for memb
       license_confirmed:true, license_selection:selection, csrf,
       ...(memberFiles ? {sample_files_confirmed:true, sample_size_only_confirmed:true} : {}),
     }, expect.any(Object));
+    const saved = {...verified, approval: {...receipt, sample_amendment: verified.sample_amendment, approved_at: '2026-12-05T00:00:00Z'}};
+    expect(recoverSampleAmendmentApproval(verified, saved).approval?.id).toBe(receipt.id);
+    // The pinned scoped GET rebuilds the default consent choice. A different hash never restores its approval.
+    expect(recoverSampleAmendmentApproval(verified, {...saved, review_hash: 'd'.repeat(64)})).toBe(verified);
+    for (const changed of [
+      {draft_id: id(90)}, {draft_version: 6}, {base_listing_version_id: id(91)}, {listing_id: id(92)},
+      {source_version: 3}, {source_hash: 'd'.repeat(64)}, {render_hash: 'e'.repeat(64)},
+      {license_selection: {...selection, identity_version: 9}},
+      {sample_amendment: {...saved.sample_amendment, state_action_id: id(93)}},
+      {sample_amendment: {...saved.sample_amendment, ai_preview: {...ai_preview, consent_revision: 5}}},
+      ...(memberFiles ? [{sample_amendment: {...saved.sample_amendment, ai_preview: {...ai_preview, grant_ids: [id(94)]}}}] : []),
+    ]) {
+      expect(() => recoverSampleAmendmentApproval(verified, {...saved, ...changed})).toThrow('Saved sample review could not be verified');
+    }
+    for (const changed of [{id: 'unknown'}, {draft_id: id(90)}, {review_hash: 'd'.repeat(64)},
+      {source_version: 3}, {license_selection: {...selection, identity_version: 9}}]) {
+      expect(() => recoverSampleAmendmentApproval(verified, {...saved, approval: {...saved.approval, ...changed}}))
+        .toThrow('Sample approval could not be verified');
+    }
   } finally { post.mockRestore(); }
 });

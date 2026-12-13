@@ -8,7 +8,7 @@ import NativeSellerAuth from '@/components/NativeSellerAuth';
 import {nativeAuthError} from '@/api/connector-seller-settings';
 import {useListingFlow} from './GuidedListingFlow';
 import SellerPublication from './SellerPublication';
-import { approveListingReview, SAMPLE_AMENDMENT_CONFIRMATION, reviewConfirmationKeys, type ListingReview } from '@/api/sellerListingReview';
+import { approveListingReview, canApproveReviewLicense, SAMPLE_AMENDMENT_CONFIRMATION, reviewConfirmationKeys, type ListingReview } from '@/api/sellerListingReview';
 import CovenantConfirmationStatus from './CovenantConfirmationStatus';
 import {isSignableLicenseSelection} from '@/api/listingLicenses';
 import { listingPolishEnabled, reviewError, reviewNetworkFailure, type ReviewError } from '@/api/listingPolish';
@@ -45,7 +45,9 @@ export default function SellerApproval({review, active, rendered,disabled=false,
   const signoffAtLicence=!!review.license_selection && !confirmationKeys.includes('covenant_authority_confirmed');
   const covenantConfirmed=!!review.license_selection&&isSignableLicenseSelection(review.license_selection);
   const amendment = review.confirmation_version === SAMPLE_AMENDMENT_CONFIRMATION;
-  const ready = active && rendered && !disabled && confirmed && (!signoffAtLicence||covenantConfirmed) && !stale && !receipt && !polishRefusal && !flow?.polishBusy && !pendingAccept;
+  const ready = active && rendered && !disabled && confirmed &&
+    (amendment || signoffAtLicence ? canApproveReviewLicense(review) : true) &&
+    !stale && !receipt && !polishRefusal && !flow?.polishBusy && !pendingAccept;
   async function approve(event: React.FormEvent) {
     event.preventDefault();
     if (!ready || controller.current || flow?.polishLock?.current || polishEnabled && pendingPolishAccept()) return;
@@ -86,7 +88,7 @@ export default function SellerApproval({review, active, rendered,disabled=false,
     }
   }
   const sampleFiles=typeof review.sample_status==='object'?review.sample_status.files:[];
-  const covenantStatus=signoffAtLicence&&covenantConfirmed&&<CovenantConfirmationStatus confirmedAt={review.covenant_confirmed_at}/>;
+  const covenantStatus=!amendment&&signoffAtLicence&&covenantConfirmed&&<CovenantConfirmationStatus confirmedAt={review.covenant_confirmed_at}/>;
   if (receipt) return <><p role="status" className="rounded-xl border border-green-200 bg-green-50 p-5 text-sm text-green-900">Review approved and saved.</p>{covenantStatus}{!flow&&<SellerPublication key={receipt.id} approval={receipt} active={active} rendered={rendered} standalone={standalone} showSample={showSample} onPublished={onPublished} onDisabled={onDisabled} />}</>;
   return <><form onSubmit={approve} className="space-y-5 rounded-xl border border-gray-200 bg-white p-5 sm:p-6">
     <fieldset disabled={busy || !active || stale || disabled || !!polishRefusal} className="space-y-4"><legend className="text-lg font-semibold text-gray-900">Confirm this review</legend>

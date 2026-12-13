@@ -83,7 +83,7 @@ it('loads the explicit sample draft again after reload, reviews removal, and can
     rendered_html: '<h1>Review</h1>', review_hash: 'review',
   });
   const returned = vi.fn();
-  const editor = () => <SampleAmendmentEditor draftId="sample-draft" connections={[guidedConnection]}
+  const editor = () => <SampleAmendmentEditor draftId="sample-draft" connections={[guidedConnection]} refreshConnections={async () => [guidedConnection]}
     onReturn={returned} onDisabled={vi.fn()} />;
   const first = render(editor());
   expect(await screen.findByText('Your sample will appear when you resume sales.')).toBeTruthy();
@@ -142,7 +142,7 @@ it('retains the backed copy and requires confirmed upload for a connector propos
     };
   }));
 
-  render(<SampleAmendmentEditor draftId="sample-draft" connections={[guidedConnection]}
+  render(<SampleAmendmentEditor draftId="sample-draft" connections={[guidedConnection]} refreshConnections={async () => [guidedConnection]}
     onReturn={vi.fn()} onDisabled={vi.fn()} />);
   const review = await screen.findByRole<HTMLButtonElement>('button', {name: 'Review sample change'});
   expect(screen.getByText('Replace uploaded copy')).toBeTruthy();
@@ -197,7 +197,7 @@ function pausedAmendment(content: Partial<SavedListingDraft['content']>, version
   return {
     saved: () => saved,
     onReturn,
-    open: () => render(<SampleAmendmentEditor draftId="sample-draft" connections={[guidedConnection]}
+    open: () => render(<SampleAmendmentEditor draftId="sample-draft" connections={[guidedConnection]} refreshConnections={async () => [guidedConnection]}
       onReturn={onReturn} onDisabled={vi.fn()} />),
   };
 }

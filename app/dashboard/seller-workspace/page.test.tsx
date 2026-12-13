@@ -1,14 +1,23 @@
 // @vitest-environment jsdom
 
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { createHash } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SellerWorkspaceApiError } from '@/api/sellerWorkspace';
 import { emptyGuidedDraft, guidedConnection } from '@/tests/guidedListingFixture';
 import { SAMPLE_AMENDMENT_CONFIRMATION } from '@/api/sellerListingReview';
+import { LICENSE_HASHES_1_0, type LicenseSelection } from '@/api/listingLicenses';
+import { hash, id, instrument } from '@/tests/fixtures/seller-authority';
 import { nativeClient } from '@/api/connector-seller-settings';
 import { useAuthStore } from '@/store/auth';
 import type { User } from '@/types';
 import SellerWorkspacePage from './page';
+
+vi.mock('next/navigation', async original => ({
+  ...await original<object>(),
+  usePathname: () => window.location.pathname,
+  useSearchParams: () => new URLSearchParams(window.location.search),
+}));
 
 const sellerWorkspaceApi = vi.hoisted(() => ({
   createIdempotencyKey: vi.fn(),
@@ -917,6 +926,7 @@ describe('published sample amendments in Seller Workspace', () => {
       connection_id: guidedConnection.id, connection_version: guidedConnection.version, version_mode: 'current',
       objects: [{key: 'weekly/sales.csv', version_id: null, etag: 'etag', size: 32}],
     }});
+    amendmentApi.rebindSampleAmendmentSource.mockImplementation(() => amendmentApi.readSampleAmendmentSource());
     amendmentApi.readCurrentWorkspacePublication.mockResolvedValue(originalListing);
     amendmentApi.readSampleAmendmentReview.mockResolvedValue({sample_files: []});
     amendmentApi.readPreview.mockResolvedValue(consent);
@@ -1088,6 +1098,189 @@ describe('published sample amendments in Seller Workspace', () => {
     expect(await screen.findByText('Sample changes are currently unavailable.')).toBeTruthy();
     expect(editor()).toBeNull();
     expect(new URLSearchParams(location.search).has('draft_id')).toBe(false);
+  });
+
+  it.each(['unchanged', 'changed paid files', 'changed inventory revision'])('reconciles a rebind in the same editor with %s', async outcome => {
+    const source = await amendmentApi.readSampleAmendmentSource();
+    render(<SellerWorkspacePage />);
+    const initialEditor = await screen.findByRole('region', {name: 'Change free sample'});
+    await screen.findByRole('button', {name: 'Review sample change'});
+    const rotated = {...guidedConnection, version: guidedConnection.version + 1};
+    sellerWorkspaceApi.listSellerWorkspaceConnections.mockResolvedValue([rotated]);
+    fireEvent.focus(window);
+    const verify = await screen.findByRole('button', {name: 'Verify original paid files'});
+    const rebound = {...source, content: {...source.content, connection_version: rotated.version,
+      objects: outcome === 'changed paid files' ? [{...source.content.objects[0], etag: 'changed'}] : source.content.objects}};
+    amendmentApi.rebindSampleAmendmentSource.mockImplementation(async () => {
+      if (outcome === 'changed inventory revision') {
+        sellerWorkspaceApi.listSellerWorkspaceConnections.mockResolvedValue([{...rotated, version: rotated.version + 1}]);
+      }
+      amendmentApi.readSampleAmendmentSource.mockResolvedValue(rebound);
+      return rebound;
+    });
+    const readsBefore = sellerWorkspaceApi.listSellerWorkspaceConnections.mock.calls.length;
+    fireEvent.click(verify);
+    if (outcome === 'unchanged') {
+      const review = await screen.findByRole<HTMLButtonElement>('button', {name: 'Review sample change'});
+      await waitFor(() => expect(review.disabled).toBe(false));
+      expect(screen.queryByRole('button', {name: 'Verify original paid files'})).toBeNull();
+      expect(screen.getByRole('checkbox', {name: 'Offer sales.csv (file 1) as free sample'})).toBeTruthy();
+    } else {
+      await screen.findByText(outcome === 'changed paid files' ? /paid files have changed/ : /Reconnect your storage/);
+      expect(screen.queryByRole('button', {name: 'Review sample change'})).toBeNull();
+    }
+    expect(sellerWorkspaceApi.listSellerWorkspaceConnections).toHaveBeenCalledTimes(readsBefore + (outcome === 'changed paid files' ? 0 : 1));
+    expect(editor()).toBe(initialEditor);
+    expect(new URLSearchParams(location.search).get('draft_id')).toBe(draft.draft_id);
+    expect(draftsApi.saveSampleAmendment).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['historical 1.0 carry', '1.0', '1.0', 'carry'],
+    ['standing covenant 1.2 carry', '1.1', '1.2', 'carry'],
+    ['current fallback', '1.1', '1.1', 'fallback'],
+    ['changed identity', '1.0', '1.0', 'refuse preparation'],
+    ['revoked standing signature', '1.1', '1.2', 'refuse publication'],
+  ] as const)('uses the pinned backend v6 wire for %s', async (_name, version, covenant_version, outcome) => {
+    const reviewApi = await vi.importActual<typeof import('@/api/sellerListingReview')>('@/api/sellerListingReview');
+    const preparationApi = await vi.importActual<typeof import('@/api/sellerListingPreparation')>('@/api/sellerListingPreparation');
+    const publicationApi = await vi.importActual<typeof import('@/api/sellerListingPublication')>('@/api/sellerListingPublication');
+    amendmentApi.reviewSampleAmendment.mockImplementation(reviewApi.reviewSampleAmendment);
+    amendmentApi.readSampleAmendmentReview.mockImplementation(reviewApi.readSampleAmendmentReview);
+    amendmentApi.approveListingReview.mockImplementation(reviewApi.approveListingReview);
+    amendmentApi.lookupPreparation.mockImplementation(preparationApi.lookupPreparation);
+    amendmentApi.readPublication.mockImplementation(publicationApi.readPublication);
+    amendmentApi.publishListing.mockImplementation(publicationApi.publishListing);
+    const row = instrument();
+    const license_selection: LicenseSelection = {
+      ...row.license_selection, version, covenant_version, identity_version: 2,
+      ...(version === '1.0' ? {license_sha256: LICENSE_HASHES_1_0.standard.true, covenant_sha256: LICENSE_HASHES_1_0.covenant} :
+        covenant_version === '1.2' ? {covenant_sha256: 'b'.repeat(64)} : {}),
+    };
+    const listing = {...originalListing, listing_id: id(300), listing_version_id: id(400), id: id(20)};
+    const currentDraft = {...draft, listing_id: listing.listing_id, base_listing_version_id: listing.listing_version_id,
+      content: {...draft.content, license_selection}};
+    draftsApi.readSampleAmendment.mockResolvedValue(currentDraft);
+    amendmentApi.readCurrentWorkspacePublication.mockResolvedValue(listing);
+    amendmentApi.readPreview.mockResolvedValue({...consent, publication_version_id: listing.listing_version_id});
+    const sample_amendment = {purpose: 'sample_amendment', decision: 'none', state_action_id: id(30),
+      before: [{index: 0, asset_id: id(31), sha256: hash}], after: [],
+      ai_preview: {enabled: false, consent_revision: 0, grant_ids: [], profile: null}};
+    const rendered_html = '<h1>Review sample removal</h1>';
+    const render_hash = createHash('sha256').update(rendered_html).digest('hex');
+    const approval = {id: id(32), review_hash: hash, render_hash, draft_version: currentDraft.version,
+      source_version: 1, sample_decision: 'none', sample_amendment, license_selection};
+    const wireReview = {...approval, fields: currentDraft.content, draft_id: draft.draft_id, purpose: draft.purpose,
+      listing_id: listing.listing_id, base_listing_version_id: listing.listing_version_id,
+      presentation_version: 'seller-listing-review-v4', confirmation_version: SAMPLE_AMENDMENT_CONFIRMATION,
+      source_hash: hash, approval_available: true, missing_fields: [], rendered_html,
+      confirmation_statements: {ownership_confirmed: 'Ownership', privacy_confirmed: 'Privacy',
+        price_confirmed: 'Price', license_confirmed: 'Existing licence', public_disclosure_confirmed: 'Disclosure'},
+      sample_status: 'not_selected', sample_object_indices: [], sample_files: [],
+      sample_changes: {removed: [0], retained: [], added_or_replaced: []}};
+    const {license_selection: _selection, ...prepared} = row;
+    const binding = {...prepared.binding, draft_id: draft.draft_id, draft_version: currentDraft.version, approval_id: approval.id,
+      base_version_id: listing.listing_version_id, listing_id: listing.listing_id, render_hash};
+    const carry = {source_version_id: listing.listing_version_id, source_acceptance_id: id(33)};
+    const signed = {...prepared, binding: {...binding, ...(outcome === 'fallback' ? {} : {licence_carry: carry})},
+      status: 'signed', signing_required: false, acceptance_id: carry.source_acceptance_id, signed_coverage_hash: hash};
+    const savedPreparation = outcome === 'fallback' ? {...prepared, binding} : signed;
+    let approved = false;
+    let preparedOnce = false;
+    const stale = {isAxiosError: true, response: {status: 409, data: {detail: {code: 'LICENSE_ACCEPTANCE_STALE'}}}};
+    const get = vi.mocked(nativeClient.get).mockImplementation(async path => {
+      if (path.endsWith('/listing-review')) return {data: {...wireReview, approval: approved ? approval : null}};
+      if (path.endsWith('/listing-preparation')) {
+        if (preparedOnce) return {data: {...savedPreparation, license_selection}};
+        throw {isAxiosError: true, response: {status: 404, data: {detail: 'NOT_FOUND'}}};
+      }
+      if (path.endsWith('/listing-publication')) return {data: {publication_available: true, publication: null}};
+      if (path.endsWith('/connector-switches')) return {status: 200, data: {seller: true, bulk: true, floors: true}};
+      if (path.startsWith('/licenses/')) return {data: {full_text: 'Fixture legal terms'}};
+      return {data: {items: [], cursor: null}};
+    });
+    const post = vi.spyOn(nativeClient, 'post').mockImplementation(async path => {
+      if (path.endsWith('/listing-review')) return {data: wireReview};
+      if (path.endsWith('/listing-approval')) { approved = true; return {data: approval}; }
+      if (path.endsWith('/listing-preparation')) {
+        if (outcome === 'refuse preparation') throw stale;
+        if (preparedOnce) throw {isAxiosError: true, response: {status: 409, data: {detail: 'PREPARATION_EXISTS'}}};
+        preparedOnce = true;
+        return {data: savedPreparation};
+      }
+      if (path.endsWith('/listing-licences/sign')) return {data: {instruments: [signed]}};
+      if (path.endsWith('/listing-publication')) {
+        if (outcome === 'refuse publication') throw stale;
+        return {data: {...listing, id: id(34), approval_id: approval.id, listing_version_id: binding.version_id,
+          review_hash: approval.review_hash, render_hash, purpose: draft.purpose,
+          ...(outcome === 'carry' ? {licence_carry: carry} : {})}};
+      }
+      throw new Error(`Unexpected write: ${path}`);
+    });
+    const openReview = async () => {
+      const button = await screen.findByRole<HTMLButtonElement>('button', {name: 'Review sample change'});
+      await waitFor(() => expect(button.disabled).toBe(false));
+      fireEvent.click(button);
+      fireEvent.load(await screen.findByTitle('Saved sample change review'));
+    };
+    const first = render(<SellerWorkspacePage />);
+    await openReview();
+    fireEvent.click(screen.getByRole('checkbox', {name: 'I confirm all of the above.'}));
+    const approveButton = screen.getByRole<HTMLButtonElement>('button', {name: 'Approve this review'});
+    expect(approveButton.disabled).toBe(false);
+    fireEvent.click(approveButton);
+    const prepare = await screen.findByRole<HTMLButtonElement>('button', {name: 'Prepare for publishing'});
+    await waitFor(() => expect(prepare.disabled).toBe(false));
+    fireEvent.click(prepare);
+    const refusalText = /could not verify the licence acceptance for this sample change/;
+    if (outcome === 'refuse preparation') {
+      await screen.findByText(refusalText);
+      expect(screen.getByRole<HTMLButtonElement>('button', {name: 'Publish sample change'}).disabled).toBe(true);
+      expect(post.mock.calls.map(([path]) => path)).toEqual([
+        '/seller-workspace/listing-review', '/seller-workspace/listing-approval', '/seller-workspace/listing-preparation',
+      ]);
+      return;
+    }
+
+    await screen.findByText(outcome === 'fallback' ? 'Needs signing' : 'Ready to publish');
+    first.unmount();
+    sessionStorage.clear();
+    render(<SellerWorkspacePage />);
+    await openReview();
+    await screen.findByText(outcome === 'fallback' ? 'Needs signing' : 'Ready to publish');
+    expect(screen.queryByRole('button', {name: 'Approve this review'})).toBeNull();
+    expect(screen.queryByRole('button', {name: 'Prepare for publishing'})).toBeNull();
+    expect(get).toHaveBeenCalledWith('/seller-workspace/listing-preparation', expect.objectContaining({
+      params: {draft_id: draft.draft_id, draft_version: currentDraft.version},
+    }));
+    const publish = await screen.findByRole<HTMLButtonElement>('button', {name: 'Publish sample change'});
+    if (outcome === 'fallback') {
+      expect(publish.disabled).toBe(true);
+      const sign = await screen.findByRole<HTMLButtonElement>('button', {name: 'Sign licence'});
+      await waitFor(() => expect(sign.disabled).toBe(false));
+      fireEvent.click(sign);
+    } else {
+      expect(screen.queryByRole('button', {name: 'Sign licence'})).toBeNull();
+    }
+    await waitFor(() => expect(publish.disabled).toBe(false));
+    fireEvent.click(publish);
+    if (outcome === 'refuse publication') {
+      await screen.findByText(refusalText);
+      expect(publish.disabled).toBe(true);
+    } else {
+      await screen.findByText('Free sample updated.');
+    }
+    expect(post.mock.calls.filter(([path]) => path.endsWith('/listing-approval')).map(([, body]) => body)).toEqual([
+      expect.objectContaining({confirmation_version: SAMPLE_AMENDMENT_CONFIRMATION, license_selection, ai_preview: sample_amendment.ai_preview}),
+    ]);
+    expect(post.mock.calls.filter(([path]) => path.endsWith('/listing-preparation')).map(([, body]) => body)).toEqual([
+      expect.objectContaining({approval_id: approval.id, draft_id: draft.draft_id, review_hash: hash, render_hash}),
+    ]);
+    expect(post.mock.calls.filter(([path]) => path.endsWith('/listing-publication')).map(([, body]) => body)).toEqual([
+      expect.objectContaining({approval_id: approval.id, preparation_id: prepared.id, license_selection}),
+    ]);
+    expect(post.mock.calls.filter(([path]) => path.endsWith('/listing-licences/sign'))).toHaveLength(outcome === 'fallback' ? 1 : 0);
+    expect(draftsApi.saveSampleAmendment).not.toHaveBeenCalled();
   });
 
   it('publishes the sample change and focuses the original listing with a success notice', async () => {

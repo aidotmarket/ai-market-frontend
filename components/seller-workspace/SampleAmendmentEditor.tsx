@@ -5,7 +5,7 @@ import {cancelSampleAmendment} from '@/api/sellerListingDraft';
 import {readSampleAmendmentSource, rebindSampleAmendmentSource, type SourceRead} from '@/api/sellerListingSource';
 import {readCurrentWorkspacePublication, type PublicationReceipt} from '@/api/sellerListingPublication';
 import {readPreview, nativeAuthError, type PreviewStatus} from '@/api/connector-seller-settings';
-import {readSampleAmendmentConsentRevision, readSampleAmendmentReview, reviewSampleAmendment, type SampleAmendmentReview, type SamplePreviewChoice} from '@/api/sellerListingReview';
+import {readSampleAmendmentConsentRevision, readSampleAmendmentReview, recoverSampleAmendmentApproval, reviewSampleAmendment, type SampleAmendmentReview, type SamplePreviewChoice} from '@/api/sellerListingReview';
 import {fetchBuyerSummary} from '@/lib/api';
 import {sampleAmendmentError, sampleAmendmentErrorCode} from '@/lib/listing-action-error';
 import {listingLanguageNames, parseListingLanguage, type ListingLanguage} from '@/lib/i18n/listing-language';
@@ -78,9 +78,26 @@ function approvedDraftLanguage(draftId: string, version: number, savedLanguage?:
   return version === 1 ? savedLanguage : undefined;
 }
 
-export default function SampleAmendmentEditor({draftId, connections, onReturn, onDisabled}: {
+function currentConnection(connections: SellerWorkspaceConnection[], source: SourceRead | null | undefined) {
+  return connections.find(item => item.id === source?.content.connection_id &&
+    item.version === source.content.connection_version && item.status === 'verified');
+}
+
+function samePaidSource(previous: SourceRead, rebound: SourceRead) {
+  const before = previous.content;
+  const after = rebound.content;
+  return rebound.version === previous.version && before.connection_id === after.connection_id &&
+    before.version_mode === after.version_mode && before.objects.length === after.objects.length &&
+    before.objects.every((file, index) => {
+      const next = after.objects[index];
+      return file.key === next.key && file.version_id === next.version_id && file.etag === next.etag && file.size === next.size;
+    });
+}
+
+export default function SampleAmendmentEditor({draftId, connections, refreshConnections, onReturn, onDisabled}: {
   draftId: string;
   connections: SellerWorkspaceConnection[];
+  refreshConnections: (signal: AbortSignal) => Promise<SellerWorkspaceConnection[]>;
   onReturn: (listingId?: string, published?: boolean) => void;
   onDisabled: () => void;
 }) {
@@ -101,6 +118,7 @@ export default function SampleAmendmentEditor({draftId, connections, onReturn, o
   const [error, setError] = useState<unknown>(null);
   const lifetime = useRef<AbortController | null>(null);
   const action = useRef(false);
+  const reboundSource = useRef<SourceRead | null>(null);
   const listingId = draft?.listing_id;
   const baseVersionId = draft?.base_listing_version_id;
   const savedLanguage = parseListingLanguage(draft?.content.listing_language);
@@ -132,6 +150,13 @@ export default function SampleAmendmentEditor({draftId, connections, onReturn, o
       readCurrentWorkspacePublication(listingId, signal),
     ]).then(async ([source, publication]) => {
       if (signal.aborted) return;
+      const rebound = reboundSource.current;
+      reboundSource.current = null;
+      if (rebound && (!source || !samePaidSource(rebound, source) ||
+          source.content.connection_version !== rebound.content.connection_version)) {
+        setDetails({source: {...rebound, connection_current: false}, publication, consent: null});
+        throw new Error('SOURCE_CONNECTION_CHANGED');
+      }
       setDetails({source, publication, consent: null});
       if (!source?.connection_current || publication.listing_version_id !== baseVersionId) return;
       const verifiedIndices = await readUploadedSampleIndices(draftId, publication, signal, setLanguageFailure);
@@ -170,8 +195,7 @@ export default function SampleAmendmentEditor({draftId, connections, onReturn, o
   }
 
   const source = details?.source;
-  const connection = connections.find(item => item.id === source?.content.connection_id &&
-    item.version === source.content.connection_version && item.status === 'verified');
+  const connection = currentConnection(connections, source);
   const movedBase = !!details && details.publication.listing_version_id !== baseVersionId;
   const paused = details?.publication.status === 'unlisted' && !details.publication.is_listed;
   const eligibleState = paused || (details?.publication.status === 'published' && details.publication.is_listed);
@@ -184,7 +208,8 @@ export default function SampleAmendmentEditor({draftId, connections, onReturn, o
     JSON.stringify(indices) === JSON.stringify(visibleIndices) && (!choice.enabled || choice.grant_ids.length > 0);
   const authError = nativeAuthError(failure);
 
-  const refresh = () => {
+  const refresh = (rebound: SourceRead | null = null) => {
+    reboundSource.current = rebound;
     setDetails(null);
     setReview(null);
     setLanguageChoice(undefined);
@@ -200,8 +225,9 @@ export default function SampleAmendmentEditor({draftId, connections, onReturn, o
         if (consent.publication_version_id !== draft.base_listing_version_id) {
           throw new Error('STALE_BASE_VERSION');
         }
-        const savedReview = await reviewSampleAmendment(draft, proposed, signal);
-        if (!signal.aborted) setReview(savedReview);
+        const fresh = await reviewSampleAmendment(draft, proposed, signal);
+        const saved = await readSampleAmendmentReview(draft.draft_id, draft.listing_id, draft.base_listing_version_id, signal);
+        if (!signal.aborted) setReview(recoverSampleAmendmentApproval(fresh, saved));
       } catch (failure) {
         const code = sampleAmendmentErrorCode(failure);
         if (code === languageConflict) setLanguageFailure(failure);
@@ -262,8 +288,12 @@ export default function SampleAmendmentEditor({draftId, connections, onReturn, o
     {details && source && !movedBase && eligibleState && !canEdit && <>
       <p className="text-sm text-gray-700">The storage connection changed. Reconnect it in Seller Workspace if needed, then verify the original paid files.</p>
       <button type="button" className={buttonClass} disabled={busy} onClick={() => void run(async signal => {
-        await rebindSampleAmendmentSource(draftId, signal);
-        if (!signal.aborted) refresh();
+        const rebound = await rebindSampleAmendmentSource(draftId, signal);
+        if (!rebound?.connection_current || !samePaidSource(source, rebound)) throw new Error('PAID_FILES_CHANGED');
+        const inventory = await refreshConnections(signal);
+        if (signal.aborted) return;
+        if (!currentConnection(inventory, rebound)) throw new Error('SOURCE_CONNECTION_CHANGED');
+        refresh(rebound);
       })}>Verify original paid files</button>
     </>}
     {canEdit && uploadedIndices !== null && !review && <fieldset disabled={busy || reloadRequired} className="space-y-5">
@@ -306,13 +336,13 @@ export default function SampleAmendmentEditor({draftId, connections, onReturn, o
       {indices.length > 0 && consent && <SampleAmendmentPreviewConsent status={consent} choice={choice} onChange={setChoice} />}
       <button type="button" className={buttonClass} disabled={!reviewReady} onClick={prepareReview}>Review sample change</button>
     </fieldset>}
-    {review && <SampleAmendmentConfirmation key={review.review_hash} review={review} source={source}
+    {review && canEdit && <SampleAmendmentConfirmation key={review.review_hash} review={review} source={source}
       onDisabled={onDisabled} onPublished={receipt => {
         if (receipt.listing_id === listingId) onReturn(listingId, true);
       }} />}
     <div className="flex flex-wrap gap-3">
       {review && <button type="button" className={buttonClass} onClick={() => {setReview(null);setVisibleIndices(null);}}>Back to sample choices</button>}
-      {draft && <button type="button" className={buttonClass} disabled={busy || sampleBusy} onClick={refresh}>Reload sample draft</button>}
+      {draft && <button type="button" className={buttonClass} disabled={busy || sampleBusy} onClick={() => refresh()}>Reload sample draft</button>}
       {draft && <button type="button" className={buttonClass} disabled={busy || sampleBusy} onClick={() => void run(async signal => {
         await cancelSampleAmendment(draftId, signal);
         if (!signal.aborted) onReturn(listingId);
