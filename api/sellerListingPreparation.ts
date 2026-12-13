@@ -1,3 +1,4 @@
+import {sha256} from '@/lib/customLicenseVerification';
 import {refusePlatformCorrection} from '@/lib/publicPresentation';
 import axios from 'axios';
 import {nativeRead,nativeWrite,nativeAuthError} from './connector-seller-settings';
@@ -13,7 +14,7 @@ export function preparationRequest(approval:ApprovalReceipt):PreparationRequest 
   return {request_id:crypto.randomUUID(),draft_id:approval.draft_id,expected_draft_version:approval.draft_version,
     approval_id:approval.id,review_hash:approval.review_hash,render_hash:approval.render_hash};
 }
-function verified(value:PreparedListing, approval:ApprovalReceipt):PreparedListing {
+async function verified(value:PreparedListing, approval:ApprovalReceipt):Promise<PreparedListing> {
   refusePlatformCorrection(approval);
   refusePlatformCorrection(value);
   if (value.license_selection) refusePlatformCorrection(value.license_selection);
@@ -21,8 +22,18 @@ function verified(value:PreparedListing, approval:ApprovalReceipt):PreparedListi
       (approval.license_selection && !sameLicenseSelection(value.license_selection,approval.license_selection)))) || value.binding.draft_id!==approval.draft_id || value.binding.draft_version!==approval.draft_version ||
       value.binding.approval_id!==approval.id || value.binding.render_hash!==approval.render_hash ||
       value.binding.base_version_id!==(approval.base_listing_version_id??null) ||
+      (approval.sample_amendment && approval.listing_id && value.binding.listing_id !== approval.listing_id) ||
       (['signed','published'].includes(value.status) ? !/^[a-f0-9]{64}$/.test(value.signed_coverage_hash??'') : value.signed_coverage_hash!=null))
     throw new Error('INVALID_PREPARATION');
+  if (approval.sample_amendment) {
+    const {decision, after} = approval.sample_amendment;
+    // The backend hashes this sorted-key preimage independently of the review hash.
+    const preimage = decision === 'member_files'
+      ? {assets: after.map(file => [file.asset_id, file.sha256]), decision}
+      : {decision};
+    if (value.binding.sample_set_hash !== await sha256(new TextEncoder().encode(JSON.stringify(preimage))))
+      throw new Error('INVALID_PREPARATION');
+  }
   return value;
 }
 export async function lookupPreparation(approval:ApprovalReceipt,signal:AbortSignal):Promise<PreparedListing|null> {
@@ -30,6 +41,8 @@ export async function lookupPreparation(approval:ApprovalReceipt,signal:AbortSig
   try {
     const data=await nativeRead<PreparedListing>('/seller-workspace/listing-preparation', {signal,
       params:{draft_id:approval.draft_id,draft_version:approval.draft_version}});
+    if (approval.sample_amendment && validView(data) && data.binding.draft_id === approval.draft_id &&
+        data.binding.draft_version === approval.draft_version && data.binding.approval_id !== approval.id) return null;
     return verified(data,approval);
   } catch(error) {
     if(axios.isAxiosError(error)&&error.response?.status===404&&error.response.data?.detail==='NOT_FOUND')return null;
@@ -40,7 +53,7 @@ export async function prepareListing(request:PreparationRequest,approval:Approva
   refusePlatformCorrection(request);
   refusePlatformCorrection(approval);
   const data=await nativeWrite<PreparedListing>('/seller-workspace/listing-preparation',request,signal);
-  const value=verified(data,approval);
+  const value=await verified(data,approval);
   return approval.license_selection ? {...value,license_selection:approval.license_selection} : value;
 }
 export function preparationErrorCode(error:unknown):string|undefined {

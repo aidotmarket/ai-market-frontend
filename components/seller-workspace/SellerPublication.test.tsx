@@ -1,8 +1,10 @@
 // @vitest-environment jsdom
+import {createHash} from 'node:crypto';
 import {act,cleanup,fireEvent,render,screen,waitFor} from '@testing-library/react';
 import {afterEach,beforeEach,expect,it,vi} from 'vitest';
 import SellerPublication from './SellerPublication';
-import type {ApprovalReceipt} from '@/api/sellerListingReview';
+import SellerApproval from './SellerApproval';
+import type {ApprovalReceipt, ListingReview} from '@/api/sellerListingReview';
 import {nativeClient} from '@/api/connector-seller-settings';
 import {useAuthStore} from '@/store/auth';
 import {instrument,id,hash} from '@/tests/fixtures/seller-authority';
@@ -14,6 +16,8 @@ const api=vi.hoisted(()=>({readPublication:vi.fn(),publishListing:vi.fn()}));
 vi.mock('@/api/sellerListingPublication',()=>api);
 vi.mock('@/api/seller-batch-signing',async original=>({...await original<typeof import('@/api/seller-batch-signing')>(),signInstruments:vi.fn()}));
 vi.mock('@/hooks/useSellerSwitches',async original=>({...await original<typeof import('@/hooks/useSellerSwitches')>(),useSellerSwitches:vi.fn()}));
+const summary = vi.hoisted(() => ({fetchSummaryPreview: vi.fn(), fetchBuyerSummary: vi.fn()}));
+vi.mock('@/lib/api', async original => ({...await original<object>(), ...summary}));
 const approval={id:'approval',review_hash:'a',render_hash:'b'} as ApprovalReceipt;
 const publication={title:'Retail',slug:'retail',status:'published',is_listed:true};
 afterEach(() => {
@@ -21,7 +25,7 @@ afterEach(() => {
   expect(screen.queryByPlaceholderText('Enter code')).toBeNull();
 });
 afterEach(()=>{cleanup();vi.restoreAllMocks();});
-beforeEach(()=>{vi.resetAllMocks();api.readPublication.mockResolvedValue({publication_available:true,publication:null});});
+beforeEach(()=>{vi.resetAllMocks();api.readPublication.mockResolvedValue({publication_available:true,publication:null});summary.fetchSummaryPreview.mockRejectedValue(new Error('No summary'));summary.fetchBuyerSummary.mockResolvedValue({at_a_glance:null,license_display:null});});
 it('requires a click and the approved render before publishing',async()=>{
   const view=render(<SellerPublication approval={approval} active rendered={false}/>);
   const button=await screen.findByRole('button',{name:'Publish this listing'});
@@ -78,16 +82,26 @@ it('maps identity 503 to retry without marking the approval stale',async()=>{
   expect((await screen.findByRole('alert')).textContent).toContain('Retry publishing');
   expect((screen.getByRole('button',{name:'Publish this listing'}) as HTMLButtonElement).disabled).toBe(false);
 });
-it('shows seller copy for the session-only approved free sample count',async()=>{
- const sampled={...approval,sample_decision:'member_files' as const};
- api.readPublication.mockResolvedValue({publication_available:false,publication});
- render(<SellerPublication approval={sampled} active rendered sampleCount={2}/>);
- expect(await screen.findByText('2 free sample files are part of the purchased set.')).toBeTruthy();
-});
-it('shows the zero-count sample branch',async()=>{
- const sampled={...approval,sample_decision:'member_files' as const};api.readPublication.mockResolvedValue({publication_available:false,publication});
- render(<SellerPublication approval={sampled} active rendered/>);
- expect(await screen.findByText('No free sample files')).toBeTruthy();
+it('shows the current sample count and preview on a first-publication receipt when samples are enabled', async () => {
+  const sampled = {...approval, sample_decision: 'member_files' as const};
+  const review = {approval: sampled, confirmation_version: 'seller-listing-confirmation-v2'} as ListingReview;
+  const receipt = {...publication, listing_id: 'workspace-listing'};
+  api.readPublication.mockResolvedValue({publication_available: false, publication: receipt});
+  summary.fetchSummaryPreview.mockResolvedValue({state: 'approved', at_a_glance: {}});
+  summary.fetchBuyerSummary.mockResolvedValue({at_a_glance: null, license_display: null, sample_files: [{
+    index: 0, key_basename: 'current.csv', size: 23, binding: 'size_only', state: 'available', url: '/sample/0',
+  }]});
+  const view = render(<SellerApproval review={review} active rendered showSample />);
+  expect((await screen.findByRole('link', {name: 'current.csv'})).getAttribute('href')).toBe('/sample/0');
+  expect(screen.getByText('1 free sample file is part of the purchased set.')).toBeTruthy();
+  expect(screen.queryByText('Selected sample fields')).toBeNull();
+
+  view.rerender(<SellerApproval review={review} active rendered showSample={false} />);
+  expect(screen.queryByRole('link', {name: 'current.csv'})).toBeNull();
+  expect(screen.queryByText('1 free sample file is part of the purchased set.')).toBeNull();
+  expect(screen.queryByText('Selected sample fields')).toBeNull();
+  expect(screen.getByText(/published and available/)).toBeTruthy();
+  expect(summary.fetchBuyerSummary).toHaveBeenCalledOnce();
 });
 it('keeps none-publication markup unchanged with the widened receipt',async()=>{
  api.readPublication.mockResolvedValue({publication_available:false,publication});
@@ -146,12 +160,13 @@ it.each([false,true])('requires a signed preparation from the seller controls fo
   useAuthStore.setState({user:{id:id(99)} as User,token:'synthetic-session'});
   vi.mocked(useSellerSwitches).mockReturnValue({seller:true,bulk:true,effects:true});
   const fixture=instrument();
-  const row={...fixture,binding:{...fixture.binding,base_version_id:id(53)},
+  const row={...fixture,binding:{...fixture.binding,base_version_id:id(53),
+    ...(sampleAmendment ? {sample_set_hash:createHash('sha256').update('{"decision":"none"}').digest('hex')} : {})},
     license_selection:{...fixture.license_selection,identity_version:2}};
   const named: ApprovalReceipt={
     ...approval,id:row.binding.approval_id,draft_id:row.binding.draft_id,draft_version:row.binding.draft_version,
     render_hash:hash,review_hash:hash,base_listing_version_id:id(53),license_selection:row.license_selection,
-    ...(sampleAmendment?{sample_amendment:{purpose:'sample_amendment',ai_preview:{consent_revision:0,enabled:false,grant_ids:[],profile:null}}}:{}),
+    ...(sampleAmendment?{sample_amendment:{purpose:'sample_amendment',state_action_id:id(55),decision:'none',before:[],after:[],ai_preview:{consent_revision:0,enabled:false,grant_ids:[],profile:null}}}:{}),
   };
   const signed={...row,status:'signed' as const,signing_required:false,acceptance_id:id(20),signed_coverage_hash:hash};
   vi.mocked(signInstruments).mockResolvedValue([signed]);
@@ -163,7 +178,7 @@ it.each([false,true])('requires a signed preparation from the seller controls fo
   const post=vi.spyOn(nativeClient,'post').mockImplementation(async path=>{
     if(path==='/seller-workspace/listing-preparation')return {data:row};
     if(path==='/seller-workspace/listing-publication')return {data:{...publication,id:id(50),
-      approval_id:named.id,listing_id:row.binding.listing_id,listing_version_id:row.binding.version_id,
+      ...(sampleAmendment?{purpose:'sample_amendment'}:{}),approval_id:named.id,listing_id:row.binding.listing_id,listing_version_id:row.binding.version_id,
       review_hash:named.review_hash,render_hash:named.render_hash,published_at:'2026-10-01T00:00:00Z'}};
     throw Error(`Unexpected POST ${path}`);
   });
@@ -171,7 +186,7 @@ it.each([false,true])('requires a signed preparation from the seller controls fo
 
   render(<SellerPublication approval={named} active rendered standalone/>);
   const prepare=await screen.findByRole<HTMLButtonElement>('button',{name:'Prepare for publishing'});
-  const publish=screen.getByRole<HTMLButtonElement>('button',{name:'Publish this listing'});
+  const publish=screen.getByRole<HTMLButtonElement>('button',{name:sampleAmendment?'Publish sample change':'Publish this listing'});
   await waitFor(()=>expect(prepare.disabled).toBe(false));
   expect(publish.disabled).toBe(true);
   fireEvent.click(publish);
@@ -191,10 +206,10 @@ it.each([false,true])('requires a signed preparation from the seller controls fo
 
 it('retains the permitted unsigned sample-amendment publish request',async()=>{
   const named: ApprovalReceipt={...approval,draft_id:id(101),base_listing_version_id:id(53),
-    sample_amendment:{purpose:'sample_amendment',ai_preview:{consent_revision:0,enabled:false,grant_ids:[],profile:null}}};
+    sample_amendment:{purpose:'sample_amendment',state_action_id:id(55),decision:'none',before:[],after:[],ai_preview:{consent_revision:0,enabled:false,grant_ids:[],profile:null}}};
   api.publishListing.mockResolvedValue(publication);
   render(<SellerPublication approval={named} active rendered standalone/>);
-  fireEvent.click(await screen.findByRole('button',{name:'Publish this listing'}));
+  fireEvent.click(await screen.findByRole('button',{name:'Publish sample change'}));
   await screen.findByText(/published and available/);
   expect(api.publishListing).toHaveBeenCalledWith(named,expect.any(String),expect.any(AbortSignal),undefined);
   expect(screen.queryByRole('button',{name:'Prepare for publishing'})).toBeNull();
