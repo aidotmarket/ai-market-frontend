@@ -133,6 +133,25 @@ describe('Layout registration links', () => {
   });
 });
 
+const requestId = '00000000-0000-4000-8000-000000000001';
+const responseId = '00000000-0000-4000-8000-000000000002';
+
+it.each([
+  [`response_id=${responseId}&search=50%25+discount`, `/requests/${requestId}?response_id=${responseId}`],
+  [`response_id=${responseId}&response_id=${responseId}`, null],
+  ['response_id=invalid', null],
+])('uses the canonical redirect in both header sign-in links for %s', (search, returnPath) => {
+  navigation.pathname = `/requests/${requestId}`;
+  navigation.search = search;
+  renderSignedOutLayout();
+
+  const signInLinks = screen.getAllByRole('link', { name: 'Sign in' });
+  expect(signInLinks).toHaveLength(2);
+  for (const link of signInLinks) {
+    expect(link.getAttribute('href')).toBe(returnPath ? `/login?redirect=${encodeURIComponent(returnPath)}` : '/login');
+  }
+});
+
 it.each(['/', '/search', '/legal/terms', '/requests/retail-data'])('links the desktop header directly to /requests from %s', (pathname) => {
   navigation.pathname = pathname;
   navigation.search = pathname.startsWith('/requests/') ? 'page=3&category=retail' : '';

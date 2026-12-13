@@ -130,8 +130,9 @@ export default function DataRequestDetailClient({
   const [responseId, duplicateResponseId] = searchParams?.getAll('response_id') ?? [];
   const responseReturnPath = canonicalRequestResponsePath(slug, duplicateResponseId === undefined ? responseId : undefined);
   const hasPublicInitialRequest = initialRequest && !hasPrivatePublication(initialRequest);
-  const responseSignInPath = buyerRequestAnonymizationEnabled() && hasPublicInitialRequest ? null : responseReturnPath;
-  const waitForResponseAuth = responseSignInPath !== null && (!hydrated || !isAuthenticated);
+  const renderPublicResponseLink = buyerRequestAnonymizationEnabled() && hasPublicInitialRequest;
+  const waitForResponseAuth = responseReturnPath !== null && !renderPublicResponseLink && (!hydrated || !isAuthenticated);
+  const responseSignInHref = responseReturnPath && `/login?redirect=${encodeURIComponent(responseReturnPath)}`;
   const { toast } = useToast();
 
   const owner = useSyncExternalStore(subscribeAuthSessionOwner, authSessionOwner, authSessionOwner);
@@ -632,13 +633,13 @@ export default function DataRequestDetailClient({
     }
   }
 
-  if (responseSignInPath && hydrated && !isAuthenticated) {
+  if (responseSignInHref && waitForResponseAuth && hydrated) {
     return (
       <div className="mx-auto max-w-3xl px-4 sm:px-6 lg:px-8 py-16 text-center">
         <h1 className="text-2xl font-bold text-gray-900 mb-2">Sign in to see this response</h1>
         <p className="text-gray-500 mb-6">Use the account that received the email.</p>
         <Link
-          href={`/login?redirect=${encodeURIComponent(responseSignInPath)}`}
+          href={responseSignInHref}
           className="rounded-lg bg-[#3F51B5] px-6 py-2.5 text-sm font-medium text-white hover:bg-[#3545a0]"
         >
           Sign in
@@ -656,7 +657,7 @@ export default function DataRequestDetailClient({
   }
 
   if (!request) {
-    const loginRedirect = responseReturnPath ?? ownerRequestHref({ id: slug, slug: null });
+    const loginHref = responseSignInHref ?? `/login?redirect=${encodeURIComponent(ownerRequestHref({ id: slug, slug: null }))}`;
     return (
       <div className="mx-auto max-w-3xl px-4 sm:px-6 lg:px-8 py-16 text-center">
         <h1 className="text-2xl font-bold text-gray-900 mb-2">{readError === 'gone' ? 'Request no longer available' : readError === 'unavailable' ? 'Request could not be loaded' : 'Request not found'}</h1>
@@ -667,7 +668,7 @@ export default function DataRequestDetailClient({
           </button>
         )}
         {!readError && !isAuthenticated && buyerRequestAnonymizationEnabled() && isRequestId(slug) && (
-          <Link href={`/login?redirect=${encodeURIComponent(loginRedirect)}`} className="mr-3 text-sm text-[#3F51B5] underline">
+          <Link href={loginHref} className="mr-3 text-sm text-[#3F51B5] underline">
             Sign in to continue
           </Link>
         )}
@@ -738,6 +739,19 @@ export default function DataRequestDetailClient({
           <p className="mt-2 text-sm text-gray-600">Responses are visible to the requester and to the sellers who sent them.</p>
         )}
       </div>
+
+      {responseSignInHref && hydrated && !isAuthenticated && (
+        <section className="mb-6 rounded-xl border border-gray-200 p-6">
+          <h2 className="mb-2 text-lg font-semibold text-gray-900">Sign in to see this response</h2>
+          <p className="mb-4 text-gray-500">Use the account that received the email.</p>
+          <Link
+            href={responseSignInHref}
+            className="inline-block rounded-lg bg-[#3F51B5] px-6 py-2.5 text-sm font-medium text-white hover:bg-[#3545a0]"
+          >
+            Sign in
+          </Link>
+        </section>
+      )}
 
       {/* Owner actions */}
       {isOwner && (
@@ -1127,7 +1141,7 @@ export default function DataRequestDetailClient({
             </button>
           ) : (
             <Link
-              href={`/login?redirect=${encodeURIComponent(`/requests/${request.slug}`)}`}
+              href={responseSignInHref ?? `/login?redirect=${encodeURIComponent(`/requests/${request.slug}`)}`}
               className="rounded-lg bg-[#3F51B5] px-6 py-2.5 text-sm font-medium text-white hover:bg-[#3545a0]"
             >
               Log in to Respond
