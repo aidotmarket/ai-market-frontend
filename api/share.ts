@@ -20,6 +20,7 @@ export interface ListingShareResponse {
   card_url: string;
   locale?: string;
   caption: ListingShareCaption | null;
+  promote?: { can_share: boolean } | null;
 }
 
 export type ListingShareCaptionUpdateBody =

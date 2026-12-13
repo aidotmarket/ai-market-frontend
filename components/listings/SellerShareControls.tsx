@@ -14,6 +14,7 @@ interface SellerShareControlsProps {
   listingId: string;
   locale?: string;
   compact?: boolean;
+  requirePromote?: boolean;
 }
 
 interface CaptionForm {
@@ -42,6 +43,7 @@ export default function SellerShareControls({
   listingId,
   locale,
   compact = false,
+  requirePromote = false,
 }: SellerShareControlsProps) {
   const [open, setOpen] = useState(false);
   const [share, setShare] = useState<ListingShareResponse | null>(null);
@@ -174,6 +176,8 @@ export default function SellerShareControls({
       setSaving(false);
     }
   }
+
+  if (requirePromote && share && !share.promote?.can_share) return null;
 
   return (
     <div className={compact ? (open ? 'min-w-0 basis-full text-left' : 'min-w-0 text-left') : 'rounded-lg border border-gray-200 bg-white p-4'}>

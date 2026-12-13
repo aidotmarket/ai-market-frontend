@@ -4,6 +4,7 @@ import ListingDocumentsEditor from '@/components/listing/ListingDocumentsEditor'
 import {useEffect,useState} from 'react';
 import {readPublicationPage,type PublicationPage} from '@/api/sellerListingPublication';
 import SellerAtAGlance from '@/components/listings/SellerAtAGlance';
+import SellerShareControls from '@/components/listings/SellerShareControls';
 import SellerListingVisibility from './SellerListingVisibility';
 import type { SellerWorkspaceConnection } from '@/api/sellerWorkspace';
 import SellerSampleAmendment from './SellerSampleAmendment';
@@ -59,6 +60,11 @@ export default function SellerPublications({active,enabled,refresh=0,onRefreshOw
         <SellerPreviewConsent listingId={item.listing_id} />
         {sampleConnections && account && <SellerSampleAmendment key={`${account}:${item.listing_version_id}`} publication={item} connections={sampleConnections} active={active} account={account} />}
         <SellerListingVisibility publication={item} active={active} onChange={updated=>{setResult(current=>current?{...current,items:current.items.map(value=>value.id===updated.id?updated:value)}:current);onRefreshOwnerListings?.();}} />
+        {item.status === 'published' && item.is_listed && item.listing_id && (
+          <div className="mt-4 empty:hidden">
+            <SellerShareControls listingId={item.listing_id} compact requirePromote />
+          </div>
+        )}
       </li>)}</ul>
       <div className="flex gap-4"><button type="button" disabled={page===0} onClick={()=>setPage(value=>value-1)} className="text-sm text-indigo-700 disabled:opacity-50">Previous page</button><button type="button" disabled={!result.has_more || page>=500} onClick={()=>setPage(value=>value+1)} className="text-sm text-indigo-700 disabled:opacity-50">Next page</button></div>
     </>}

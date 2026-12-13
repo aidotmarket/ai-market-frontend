@@ -1,15 +1,63 @@
 // @vitest-environment jsdom
-import {cleanup,fireEvent,render,screen} from '@testing-library/react';
+import {cleanup,fireEvent,render,screen,waitFor,within} from '@testing-library/react';
 import {afterEach,beforeEach,expect,it,vi} from 'vitest';
 import SellerPublications from './SellerPublications';
 import {fetchSummaryPreview} from '@/lib/api';
 import {readListingDocuments} from '@/api/listingDocuments';
+import {fetchListingShare} from '@/api/share';
 import {documentsFixture} from '@/tests/listingDocumentsFixture';
 vi.mock('@/api/listingDocuments',()=>({readListingDocuments:vi.fn()}));
+vi.mock('@/api/share',()=>({fetchListingShare:vi.fn(),updateListingShareCaption:vi.fn()}));
 import {preview} from '@/tests/summaryFixture';
 vi.mock('@/lib/api',()=>({fetchSummaryPreview:vi.fn()}));
 const api=vi.hoisted(()=>({readPublicationPage:vi.fn()}));vi.mock('@/api/sellerListingPublication',()=>api);
 afterEach(()=>{cleanup();vi.unstubAllEnvs();});beforeEach(()=>vi.resetAllMocks());
+
+const publishedListing = {
+  id: 'publication-receipt', listing_id: 'marketplace-listing', listing_version_id: 'listing-version',
+  title: 'Published dataset', slug: 'published-dataset', status: 'published', is_listed: true,
+  published_at: '2026-09-08T00:00:00Z',
+};
+const shareResponse = {
+  listing_id: publishedListing.listing_id, short_code: 'abcdef',
+  share_url: 'https://ai.market/l/abcdef', card_url: 'https://ai.market/l/abcdef/card.png', caption: null,
+};
+
+it('opens sharing by marketplace listing ID only for published, listed rows', async () => {
+  api.readPublicationPage.mockResolvedValue({page:0,has_more:false,items:[
+    publishedListing,
+    {...publishedListing, id:'paused', listing_id:'paused-listing', title:'Paused dataset', status:'unlisted', is_listed:false},
+    {...publishedListing, id:'draft', listing_id:'draft-listing', title:'Draft dataset', status:'draft', is_listed:false},
+    {...publishedListing, id:'hidden', listing_id:'hidden-listing', title:'Unlisted dataset', is_listed:false},
+  ]});
+  vi.mocked(fetchListingShare).mockResolvedValue({...shareResponse, promote:{can_share:true}});
+
+  render(<SellerPublications active enabled />);
+
+  const [published, paused, draft, hidden] = await screen.findAllByRole('listitem');
+  expect(within(paused).queryByRole('button', {name:'Share'})).toBeNull();
+  expect(within(draft).queryByRole('button', {name:'Share'})).toBeNull();
+  expect(within(hidden).queryByRole('button', {name:'Share'})).toBeNull();
+  expect(fetchListingShare).not.toHaveBeenCalled();
+  fireEvent.click(within(published).getByRole('button', {name:'Share'}));
+
+  expect(await within(published).findByRole('button', {name:'Share kit'})).toBeTruthy();
+  expect(fetchListingShare).toHaveBeenCalledExactlyOnceWith(publishedListing.listing_id, undefined);
+});
+
+it.each([null, {can_share:false}])('hides sharing when the backend returns promote %j', async (promote) => {
+  api.readPublicationPage.mockResolvedValue({page:0,has_more:false,items:[publishedListing]});
+  vi.mocked(fetchListingShare).mockResolvedValue({...shareResponse, promote});
+
+  render(<SellerPublications active enabled />);
+  fireEvent.click(await screen.findByRole('button', {name:'Share'}));
+
+  await waitFor(() => expect(screen.queryByRole('button', {name:'Hide share'})).toBeNull());
+  expect(screen.queryByRole('button', {name:'Share'})).toBeNull();
+  expect(screen.queryByRole('button', {name:'Share kit'})).toBeNull();
+  expect(screen.queryByRole('alert')).toBeNull();
+});
+
 it.each(['UTC','Europe/Madrid','America/Los_Angeles'])('shows UTC publication dates near midnight in %s',async(timeZone)=>{
   vi.stubEnv('TZ',timeZone);
   api.readPublicationPage.mockResolvedValue({page:0,has_more:false,items:[
