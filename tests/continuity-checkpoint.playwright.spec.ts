@@ -40,9 +40,14 @@ async function serveFixture(context: BrowserContext) {
   });
 }
 
-test('immediate same-tab reload restores both journeys at supported capacity until the original deadline', async ({ context, page }) => {
+test('immediate same-tab reload restores both journeys at supported capacity until the original deadline', async ({ browser, context, page }) => {
   await serveFixture(context);
   await page.goto(origin);
+  const brands = await page.evaluate(() => (navigator as Navigator & {
+    userAgentData?: { brands: { brand: string; version: string }[] };
+  }).userAgentData?.brands);
+  expect(brands).toContainEqual({ brand: 'Google Chrome', version: browser.version().split('.')[0] });
+  console.log(`Google Chrome ${browser.version()}`);
 
   // The runner supplies a synthetic external grant to each new document.
   const secrets = [
@@ -75,13 +80,25 @@ test('immediate same-tab reload restores both journeys at supported capacity unt
           if ([edit, begin, finish].some(event => event.status !== 'accepted')) throw new Error('Listing checkpoint failed');
         }
       }
-      const accepted = cp.accept(scope.kind === 'listing'
-        ? { type: 'edit-question', question: 'Latest unsent listing draft 🧪' }
-        : { type: 'edit-response', draft: {
-          proposal: '🧪'.repeat(5000), proposedPrice: '0.', timeline: '到'.repeat(100), open: true,
-        } });
-      if (accepted.status !== 'accepted') throw new Error(accepted.status);
-      snapshots.push(accepted.snapshot);
+      if (scope.kind === 'listing') {
+        const accepted = cp.accept({ type: 'edit-question', question: 'Latest unsent listing draft 🧪' });
+        if (accepted.status !== 'accepted') throw new Error(accepted.status);
+        snapshots.push(accepted.snapshot);
+      } else {
+        const draft = { proposal: '', proposedPrice: '0.', timeline: '到'.repeat(100), open: true };
+        const overhead = new TextEncoder().encode(JSON.stringify({
+          kind: 'respond', revision: 1, draftRevision: 1, draft,
+        })).byteLength;
+        draft.proposal = 'x'.repeat(window.continuity.MAX_CHECKPOINT_BYTES - overhead);
+        const accepted = cp.accept({ type: 'edit-response', draft });
+        if (accepted.status !== 'accepted') throw new Error(accepted.status);
+        const before = JSON.stringify({ ...sessionStorage });
+        const overflow = cp.accept({ type: 'edit-response', draft: { ...draft, timeline: draft.timeline + 'x' } });
+        if (overflow.status !== 'capacity' || JSON.stringify({ ...sessionStorage }) !== before) {
+          throw new Error('Overflow changed the accepted checkpoint');
+        }
+        snapshots.push(accepted.snapshot);
+      }
     }
     // Schedule replacement in the same JavaScript task as the last accepted edit.
     location.reload();
@@ -92,19 +109,23 @@ test('immediate same-tab reload restores both journeys at supported capacity unt
 
   const result = await page.evaluate(({ scopes, secrets, startedAt, end }) => {
     let now = end - 1;
+    let authorization: 'active' | 'unavailable' | 'throws' = 'active';
     const before = JSON.stringify({ ...sessionStorage });
     const restore = (index: number) => {
       const scope = scopes[index];
       const { credential, keyByte } = secrets[index];
-      if (window.continuity.readRestoreCredential(sessionStorage, scope).status !== 'found') throw new Error('Missing checkpoint');
       return window.continuity.openCheckpoint({
         storage: sessionStorage,
         scope,
         now: () => now,
-        authorization: () => ({
-          status: 'active', scope, credential, accountId: null, sessionGeneration: 'session',
-          startedAt, expiresAt: end + 100_000, minimumRevision: 0,
-        }),
+        authorization: () => {
+          if (authorization === 'throws') throw new Error('Synthetic revalidation error');
+          if (authorization === 'unavailable') return { status: 'unavailable' };
+          return {
+            status: 'active', scope, credential, accountId: null, sessionGeneration: 'session',
+            startedAt, expiresAt: end + 100_000, minimumRevision: 0,
+          };
+        },
       }, 'restore', credential, new Uint8Array(32).fill(keyByte));
     };
     const live = scopes.map((_, i) => {
@@ -114,12 +135,20 @@ test('immediate same-tab reload restores both journeys at supported capacity unt
     });
     const active = live.map(cp => cp.read());
     const unchanged = before === JSON.stringify({ ...sessionStorage });
+    authorization = 'unavailable';
+    const unavailable = live.map(cp => cp.read());
+    authorization = 'active';
     now = end;
     const atDeadline = scopes.map((_, i) => restore(i).status);
+    authorization = 'unavailable';
+    const withheld = live.map(cp => cp.read());
     now++;
+    authorization = 'throws';
+    const thrown = live.map(cp => cp.read());
+    authorization = 'active';
     const afterDeadline = scopes.map((_, i) => restore(i).status);
     return {
-      active, atDeadline, afterDeadline, unchanged, expired: live.map(cp => cp.read()),
+      active, atDeadline, afterDeadline, unchanged, unavailable, withheld, thrown, expired: live.map(cp => cp.read()),
       remaining: sessionStorage.length,
       privateTextFound: /Latest unsent|💬|📚|到/.test(before),
     };
@@ -129,6 +158,9 @@ test('immediate same-tab reload restores both journeys at supported capacity unt
   expect(result.privateTextFound).toBe(false);
   expect(result.atDeadline).toEqual(['expired', 'expired']);
   expect(result.afterDeadline).toEqual(['expired', 'expired']);
+  expect(result.unavailable).toEqual(scopes.map(() => ({ status: 'unavailable' })));
+  expect(result.withheld).toEqual(scopes.map(() => ({ status: 'expired', cleanupPending: false })));
+  expect(result.thrown).toEqual(result.withheld);
   expect(result.expired).toEqual(expected.map(({ draft }) => ({ status: 'expired', unsentDraft: draft, cleanupPending: false })));
   expect(result.remaining).toBe(0);
 });
@@ -162,7 +194,7 @@ test('terminal completion survives immediate document replacement and a pending 
     }, { ...flow, terminal });
     await navigation;
     await page.waitForLoadState('load');
-    const read = await page.evaluate(({ scope, credential, startedAt, end }) => {
+    const { restored, recovery } = await page.evaluate(({ scope, credential, startedAt, end }) => {
       const result = window.continuity.openCheckpoint({
         storage: sessionStorage, scope, now: () => startedAt + 1,
         authorization: () => ({
@@ -170,15 +202,22 @@ test('terminal completion survives immediate document replacement and a pending 
           sessionGeneration: 'session', minimumRevision: 0,
         }),
       }, 'restore', credential, new Uint8Array(32).fill(17));
-      return result.status === 'ready' ? result.checkpoint.read() : result;
+      if (result.status !== 'ready') throw new Error(result.status);
+      return {
+        restored: result.checkpoint.read(),
+        recovery: result.checkpoint.accept({ type: 'recover-question', ordinal: 1, draftRevision: 2 }),
+      };
     }, flow);
-    expect(read).toEqual({
+    expect(restored).toEqual({
       status: 'active', automaticSend: 'disarmed',
       snapshot: {
         kind: 'listing', revision: terminal ? 3 : 2, draftRevision: 2, draft: { question: '' },
         turns: [{ ordinal: 1, question: '保留这条问题', result: terminal ? { kind: 'answered', answer: '完成' } : { kind: 'interrupted' } }],
       },
     });
+    expect(recovery).toMatchObject(terminal
+      ? { status: 'invalid-transition' }
+      : { status: 'accepted', snapshot: { draftRevision: 3, draft: { question: '保留这条问题' } } });
   }
 });
 

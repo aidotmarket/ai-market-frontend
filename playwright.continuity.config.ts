@@ -7,5 +7,5 @@ export default defineConfig({
   testMatch: 'continuity-checkpoint.playwright.spec.ts',
   workers: 1,
   outputDir: scratch ? `${scratch}/playwright-continuity` : 'test-results',
-  use: { browserName: 'chromium', headless: true },
+  use: { browserName: 'chromium', channel: 'chrome', headless: true, serviceWorkers: 'block' },
 });

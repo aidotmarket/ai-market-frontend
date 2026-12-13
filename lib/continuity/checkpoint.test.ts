@@ -140,8 +140,9 @@ describe('sealed continuity checkpoint', () => {
     expect(read(b)).toEqual(first);
     expect(read(a)).toEqual(first);
     const second = accept(original, { type: 'edit-question', question: 'newer' });
+    expect(b.read()).toEqual({ status: 'conflict' });
     expect(a.accept({ type: 'begin-turn' })).toEqual({ status: 'conflict' });
-    expect(b.discard()).toEqual({ status: 'revoked', cleanupPending: false });
+    expect(b.discard()).toEqual({ status: 'conflict' });
     expect(read(ready(f.open('restore')))).toEqual(second);
     f.grant.minimumRevision = second.revision + 1;
     expect(f.open('restore')).toEqual({ status: 'conflict' });
@@ -290,7 +291,140 @@ describe('sealed continuity checkpoint', () => {
     expect(f.open('restore')).toEqual({ status: 'missing' });
   });
 
-  it('releases the old document before a server-authorized binding change, then clears on account switch', () => {
+  describe.each([listing, respond])('$kind handoff and cutoff', scope => {
+    const edit = scope.kind === 'listing' ? question : response;
+    const laterEdit: Action = scope.kind === 'listing'
+      ? { type: 'edit-question', question: 'Edited after sign-in' }
+      : { type: 'edit-response', draft: { ...response.draft, timeline: 'Edited after sign-in' } };
+    const delayedCallback: Action = scope.kind === 'listing'
+      ? { type: 'finish-turn', ordinal: 1, result: { kind: 'answered', answer: 'Delayed result' } }
+      : edit;
+
+    it.each(['old handle first', 'restore first'])('keeps accepted state through handoff and lost acknowledgement (%s)', order => {
+      const f = fixture(scope);
+      const anonymous = ready(f.open());
+      if (scope.kind === 'listing') {
+        accept(anonymous, question);
+        accept(anonymous, { type: 'begin-turn' });
+      }
+      const latest = accept(anonymous, edit);
+      const sealed = [...f.entries];
+      // The completion acknowledgement is lost. Until revalidation, neither
+      // document has a current decision. Any delayed callback remains fenced.
+      f.authorization.mockReturnValue({ status: 'unavailable' });
+      expect(anonymous.accept(delayedCallback)).toEqual({ status: 'unavailable' });
+      expect(f.open('restore')).toEqual({ status: 'unavailable' });
+      Object.assign(f.grant, { accountId: 'account-a', sessionGeneration: 'bound', minimumRevision: latest.revision });
+      f.authorization.mockReturnValue(f.grant);
+      if (order === 'old handle first') expect(anonymous.read()).toEqual({ status: 'conflict' });
+      const bound = ready(f.open('restore'));
+      expect(read(bound)).toEqual(latest.kind === 'listing'
+        ? { ...latest, turns: latest.turns.map(turn => ({ ...turn, result: { kind: 'interrupted' } })) }
+        : latest);
+      expect(anonymous.accept(delayedCallback)).toEqual({ status: 'conflict' });
+      expect(anonymous.discard()).toEqual({ status: 'conflict' });
+      expect([...f.entries]).toEqual(sealed);
+      const edited = accept(bound, laterEdit);
+      expect(anonymous.read()).toEqual({ status: 'conflict' });
+
+      f.grant.sessionGeneration = 'rotated';
+      expect(bound.read()).toEqual({ status: 'conflict' });
+      const rotated = ready(f.open('restore'));
+      expect(read(rotated)).toEqual(edited);
+
+      f.authorization.mockReturnValue({ status: 'revoked' });
+      // An authoritative decision still clears the newest revision of the
+      // same credential, even when a superseded handle observes it first.
+      expect(anonymous.read()).toEqual({ status: 'revoked', cleanupPending: false });
+      expect(rotated.read()).toEqual({ status: 'revoked', cleanupPending: false });
+      f.authorization.mockReturnValue(f.grant);
+      expect(f.open('restore')).toEqual({ status: 'missing' });
+    });
+
+    it.each(['unavailable', 'throws'] as const)('retires at the cutoff while authorization %s', outage => {
+      const f = fixture(scope);
+      f.grant.accountId = 'account-a';
+      const cp = ready(f.open());
+      if (scope.kind === 'listing') {
+        accept(cp, { type: 'edit-question', question: 'Private sent question' });
+        accept(cp, { type: 'begin-turn' });
+      }
+      const latest = accept(cp, edit);
+      const block = () => f.authorization.mockImplementation(() => {
+        if (outage === 'throws') throw new Error('Revalidation failed');
+        return { status: 'unavailable' };
+      });
+      block();
+      f.setTime(startedAt + hour - 1);
+      expect(cp.read()).toEqual({ status: 'unavailable' });
+      expect(cp.accept(laterEdit)).toEqual({ status: 'unavailable' });
+      expect(f.entries.size).toBe(1);
+      for (const offset of [0, 1]) {
+        f.setTime(startedAt + hour + offset);
+        expect(cp.read()).toEqual({ status: 'expired', cleanupPending: false });
+        expect(cp.accept(laterEdit)).toEqual({ status: 'expired' });
+        expect(f.entries.size).toBe(0);
+      }
+      f.authorization.mockReturnValue(f.grant);
+      expect(cp.read()).toEqual({ status: 'expired', unsentDraft: latest.draft, cleanupPending: false });
+      expect(f.open('restore')).toEqual({ status: 'expired' });
+      block();
+      expect(cp.read()).toEqual({ status: 'expired', cleanupPending: false });
+      f.authorization.mockReturnValue({ status: 'revoked' });
+      expect(cp.read()).toEqual({ status: 'revoked', cleanupPending: false });
+      f.authorization.mockReturnValue(f.grant);
+      expect(cp.read()).toEqual({ status: 'revoked', cleanupPending: false });
+    });
+
+    it.each([-1, 0, 1])('withholds the draft permanently after account switch at cutoff offset %i', offset => {
+      const f = fixture(scope);
+      f.grant.accountId = 'account-a';
+      const cp = ready(f.open());
+      accept(cp, edit);
+      f.setTime(startedAt + hour + offset);
+      f.authorization.mockReturnValue({ status: 'unavailable' });
+      expect(cp.read()).not.toHaveProperty('unsentDraft');
+      f.authorization.mockReturnValue({ ...f.grant, accountId: 'account-b' });
+      expect(cp.read()).toEqual({ status: 'revoked', cleanupPending: false });
+      f.authorization.mockReturnValue(f.grant);
+      expect(cp.read()).toEqual({ status: 'revoked', cleanupPending: false });
+      expect(f.entries.size).toBe(0);
+    });
+
+    it('can clean up a sealed slot at the absolute deadline with a matching extended grant', () => {
+      const f = fixture(scope);
+      accept(ready(f.open()), edit);
+      f.grant.expiresAt += hour;
+      f.setTime(startedAt + hour - 1);
+      expect(clearRetiredCheckpoint(f.options, credential)).toEqual({ status: 'denied' });
+      f.setTime(startedAt + hour);
+      expect(clearRetiredCheckpoint(f.options, 'bc'.repeat(32))).toEqual({ status: 'denied' });
+      expect(f.open('restore')).toEqual({ status: 'expired' });
+      expect(clearRetiredCheckpoint(f.options, credential)).toEqual({ status: 'cleared' });
+      expect(f.entries.size).toBe(0);
+    });
+
+    it('retries cutoff cleanup and keeps a sibling credential intact', () => {
+      const f = fixture(scope);
+      const cp = ready(f.open());
+      const latest = accept(cp, edit);
+      f.setTime(startedAt + hour);
+      f.authorization.mockImplementationOnce(() => { throw new Error('Revalidation failed'); });
+      f.storage.removeItem.mockImplementationOnce(() => { throw new Error('Storage off'); });
+      expect(cp.accept(laterEdit)).toEqual({ status: 'expired' });
+      expect(f.entries.size).toBe(1);
+      const [slot, raw] = [...f.entries][0];
+      f.authorization.mockReturnValueOnce({ status: 'unavailable' });
+      expect(cp.read()).toEqual({ status: 'expired', cleanupPending: false });
+      expect(f.entries.size).toBe(0);
+      const replacement = JSON.stringify({ ...JSON.parse(raw), credential: 'bc'.repeat(32) });
+      f.entries.set(slot, replacement);
+      expect(cp.read()).toEqual({ status: 'expired', unsentDraft: latest.draft, cleanupPending: false });
+      expect(f.entries.get(slot)).toBe(replacement);
+    });
+  });
+
+  it('releases the old document and retries failed cleanup after an account switch', () => {
     const f = fixture(respond);
     const anonymous = ready(f.open());
     const latest = accept(anonymous, response);
