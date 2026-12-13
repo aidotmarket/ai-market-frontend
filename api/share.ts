@@ -13,6 +13,34 @@ export interface ListingShareCaption {
   locale?: string;
 }
 
+export type PromoteNetwork = 'x' | 'li' | 'rd' | 'bs' | 'wa' | 'tg' | 'em';
+
+export interface PromoteLink {
+  share_url: string;
+  compose_url: string;
+  prefilled: boolean;
+}
+
+interface MaskedCount {
+  value: number | null;
+  masked: boolean;
+}
+
+export interface PromoteOut {
+  enabled: boolean;
+  can_share: boolean;
+  ttl_seconds: 45;
+  links: Partial<Record<PromoteNetwork, PromoteLink>>;
+  copy_text: string;
+  share_title: string;
+  counts: Array<{
+    network: PromoteNetwork | 'other';
+    opens: { all: number; d30: number };
+    inquiries: { all: MaskedCount; d30: MaskedCount };
+  }>;
+  rules: string;
+}
+
 export interface ListingShareResponse {
   listing_id: string;
   short_code: string;
@@ -20,7 +48,7 @@ export interface ListingShareResponse {
   card_url: string;
   locale?: string;
   caption: ListingShareCaption | null;
-  promote?: { can_share: boolean } | null;
+  promote: PromoteOut | null;
 }
 
 export type ListingShareCaptionUpdateBody =

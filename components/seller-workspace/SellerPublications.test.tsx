@@ -1,16 +1,17 @@
 // @vitest-environment jsdom
-import {cleanup,fireEvent,render,screen,waitFor,within} from '@testing-library/react';
+import {cleanup,fireEvent,render,screen,within} from '@testing-library/react';
 import {afterEach,beforeEach,expect,it,vi} from 'vitest';
 import SellerPublications from './SellerPublications';
 import {fetchSummaryPreview} from '@/lib/api';
 import {readListingDocuments} from '@/api/listingDocuments';
 import {fetchListingShare} from '@/api/share';
 import {documentsFixture} from '@/tests/listingDocumentsFixture';
+import {promoteShare} from '@/tests/fixtures/promote';
 vi.mock('@/api/listingDocuments',()=>({readListingDocuments:vi.fn()}));
 vi.mock('@/api/share',()=>({fetchListingShare:vi.fn(),updateListingShareCaption:vi.fn()}));
 import {preview} from '@/tests/summaryFixture';
 vi.mock('@/lib/api',()=>({fetchSummaryPreview:vi.fn()}));
-const api=vi.hoisted(()=>({readPublicationPage:vi.fn()}));vi.mock('@/api/sellerListingPublication',()=>api);
+const api=vi.hoisted(()=>({readPublicationPage:vi.fn(),setPublicationVisibility:vi.fn()}));vi.mock('@/api/sellerListingPublication',()=>api);
 afterEach(()=>{cleanup();vi.unstubAllEnvs();});beforeEach(()=>vi.resetAllMocks());
 
 const publishedListing = {
@@ -19,8 +20,7 @@ const publishedListing = {
   published_at: '2026-09-08T00:00:00Z',
 };
 const shareResponse = {
-  listing_id: publishedListing.listing_id, short_code: 'abcdef',
-  share_url: 'https://ai.market/l/abcdef', card_url: 'https://ai.market/l/abcdef/card.png', caption: null,
+  ...promoteShare(), listing_id: publishedListing.listing_id,
 };
 
 it('opens sharing by marketplace listing ID only for published, listed rows', async () => {
@@ -30,7 +30,7 @@ it('opens sharing by marketplace listing ID only for published, listed rows', as
     {...publishedListing, id:'draft', listing_id:'draft-listing', title:'Draft dataset', status:'draft', is_listed:false},
     {...publishedListing, id:'hidden', listing_id:'hidden-listing', title:'Unlisted dataset', is_listed:false},
   ]});
-  vi.mocked(fetchListingShare).mockResolvedValue({...shareResponse, promote:{can_share:true}});
+  vi.mocked(fetchListingShare).mockResolvedValue(shareResponse);
 
   render(<SellerPublications active enabled />);
 
@@ -45,17 +45,36 @@ it('opens sharing by marketplace listing ID only for published, listed rows', as
   expect(fetchListingShare).toHaveBeenCalledExactlyOnceWith(publishedListing.listing_id, undefined);
 });
 
-it.each([null, {can_share:false}])('hides sharing when the backend returns promote %j', async (promote) => {
+it('keeps sharing unavailable across a Workspace refresh with one request', async () => {
   api.readPublicationPage.mockResolvedValue({page:0,has_more:false,items:[publishedListing]});
-  vi.mocked(fetchListingShare).mockResolvedValue({...shareResponse, promote});
+  vi.mocked(fetchListingShare).mockResolvedValue({...shareResponse, promote:null});
 
   render(<SellerPublications active enabled />);
   fireEvent.click(await screen.findByRole('button', {name:'Share'}));
 
-  await waitFor(() => expect(screen.queryByRole('button', {name:'Hide share'})).toBeNull());
+  const unavailable = await screen.findByText("Sharing isn't available yet.");
+  fireEvent.click(screen.getByRole('button', {name:'Refresh listings'}));
+  expect(await screen.findByText("Sharing isn't available yet.")).not.toBe(unavailable);
   expect(screen.queryByRole('button', {name:'Share'})).toBeNull();
-  expect(screen.queryByRole('button', {name:'Share kit'})).toBeNull();
-  expect(screen.queryByRole('alert')).toBeNull();
+  expect(fetchListingShare).toHaveBeenCalledTimes(1);
+});
+
+it('removes open sharing controls when the seller pauses a listing', async () => {
+  api.readPublicationPage.mockResolvedValue({page:0,has_more:false,items:[publishedListing]});
+  api.setPublicationVisibility.mockResolvedValue({...publishedListing,status:'unlisted',is_listed:false});
+  vi.mocked(fetchListingShare).mockResolvedValue(shareResponse);
+
+  render(<SellerPublications active enabled />);
+  fireEvent.click(await screen.findByRole('button', {name:'Share'}));
+  await screen.findByRole('heading', {name:'Promote your listing'});
+
+  fireEvent.click(screen.getByRole('button', {name:'Pause new sales'}));
+
+  await screen.findByRole('button', {name:'Resume sales'});
+  expect(api.setPublicationVisibility).toHaveBeenCalledWith(publishedListing,false,expect.any(String),expect.any(AbortSignal));
+  expect(screen.queryByRole('button', {name:/share/i})).toBeNull();
+  expect(screen.queryByRole('heading', {name:'Promote your listing'})).toBeNull();
+  expect(fetchListingShare).toHaveBeenCalledTimes(1);
 });
 
 it.each(['UTC','Europe/Madrid','America/Los_Angeles'])('shows UTC publication dates near midnight in %s',async(timeZone)=>{

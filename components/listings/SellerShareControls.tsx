@@ -1,21 +1,30 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import {
   fetchListingShare,
   updateListingShareCaption,
   type ListingShareCaption,
   type ListingShareResponse,
+  type PromoteOut,
 } from '@/api/share';
-import ShareKitModal, { buildSocialShareDrafts } from './ShareKitModal';
-import { primaryButtonClass, secondaryButtonClass } from '@/components/ui/button-styles';
+import ShareKitModal, { PROMOTE_NETWORKS, PromoteNetworkLinks } from './ShareKitModal';
+import { primaryButtonClass } from '@/components/ui/button-styles';
 
 interface SellerShareControlsProps {
   listingId: string;
   locale?: string;
   compact?: boolean;
-  requirePromote?: boolean;
+  shareRequests?: ListingShareRequests;
 }
+
+interface ListingShareRequest {
+  request: Promise<ListingShareResponse>;
+  response?: ListingShareResponse;
+}
+
+// A seller page can keep the same request when a row is refreshed or paged away.
+export type ListingShareRequests = Map<string, ListingShareRequest>;
 
 interface CaptionForm {
   og_title: string;
@@ -39,71 +48,78 @@ function selectDraftCaption(
   return captions.find((caption) => caption.locale === locale) || captions[0];
 }
 
-export default function SellerShareControls({
+export default function SellerShareControls(props: SellerShareControlsProps) {
+  const requestKey = JSON.stringify([props.listingId, props.locale]);
+  return <ListingShareControls key={requestKey} {...props} requestKey={requestKey} />;
+}
+
+function ListingShareControls({
   listingId,
   locale,
   compact = false,
-  requirePromote = false,
-}: SellerShareControlsProps) {
+  shareRequests,
+  requestKey,
+}: SellerShareControlsProps & { requestKey: string }) {
+  const [localRequests] = useState<ListingShareRequests>(() => new Map());
+  const requests = shareRequests ?? localRequests;
   const [open, setOpen] = useState(false);
-  const [share, setShare] = useState<ListingShareResponse | null>(null);
-  const [form, setForm] = useState<CaptionForm>(toCaptionForm(null));
+  const [requested, setRequested] = useState(false);
+  const [share, setShare] = useState(() => requests.get(requestKey)?.response ?? null);
+  const [form, setForm] = useState(() => toCaptionForm(share?.caption ?? null));
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const [copied, setCopied] = useState(false);
   const [fallbackUsed, setFallbackUsed] = useState<boolean | null>(null);
   const [kitOpen, setKitOpen] = useState(false);
-  const [linkedInClipboard, setLinkedInClipboard] = useState<'copied' | 'manual' | null>(null);
+  const toggle = useRef<HTMLButtonElement>(null);
+  const unavailableMessage = useRef<HTMLParagraphElement>(null);
+  const focusUnavailable = useRef(false);
+  const panelId = useId();
+  const promote = share?.promote;
+  const unavailable = share !== null && !isSharingAvailable(promote);
 
   useEffect(() => {
-    if (!open || share) return;
+    if (!requested) return;
+
+    let entry = requests.get(requestKey);
+    if (!entry) {
+      const request = fetchListingShare(listingId, locale);
+      entry = { request };
+      const pending = entry;
+      requests.set(requestKey, pending);
+      void request.then((response) => { pending.response = response; }, () => {});
+    }
 
     let active = true;
     setLoading(true);
-    setError('');
-    fetchListingShare(listingId, locale)
-      .then((data) => {
-        if (!active) return;
-        setShare(data);
-        setForm(toCaptionForm(data.caption));
-      })
-      .catch(() => {
-        if (!active) return;
-        setError('We could not load your sharing options just now. Try again, or contact support if it keeps happening.');
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
+    entry.request.then((data) => {
+      if (!active) return;
+      focusUnavailable.current = document.activeElement === toggle.current;
+      const response = requests.get(requestKey)?.response ?? data;
+      setShare(response);
+      setForm(toCaptionForm(response.caption));
+      setLoading(false);
+    }, () => {
+      if (!active) return;
+      setError('We could not load your sharing options just now. Reload the page to try again.');
+      setLoading(false);
+    });
+    return () => { active = false; };
+  }, [listingId, locale, requestKey, requested, requests]);
 
-    return () => {
-      active = false;
-    };
-  }, [listingId, locale, open, share]);
+  useEffect(() => {
+    if (unavailable && focusUnavailable.current && document.activeElement === document.body) {
+      unavailableMessage.current?.focus();
+    }
+  }, [unavailable]);
 
   const effectiveLocale = locale ?? share?.locale;
   const captionStatus = share?.caption?.status;
   const isFlagged = captionStatus === 'flagged';
-  const shareTitle = form.og_title || share?.caption?.og_title || 'ai.market listing';
-  const shareText = form.caption_text || form.og_description || share?.caption?.caption_text || '';
-  // Regeneration can return a flagged draft that the owner share read would omit.
-  const socialDrafts = share && buildSocialShareDrafts(isFlagged ? { ...share, caption: null } : share);
-
-  async function copyLinkedInCaption(caption: string) {
-    try {
-      await navigator.clipboard.writeText(caption);
-      setLinkedInClipboard('copied');
-    } catch {
-      setLinkedInClipboard('manual');
-    }
-  }
-
-  const statusMessage = useMemo(() => {
-    if (fallbackUsed) return 'Fallback caption used. Review before posting.';
-    if (isFlagged) return 'Caption flagged for review. Public metadata will use the safe fallback.';
-    if (captionStatus) return `Caption status: ${captionStatus}`;
-    return '';
-  }, [captionStatus, fallbackUsed, isFlagged]);
+  const statusMessage = fallbackUsed ? 'Fallback caption used. Review before posting.'
+    : isFlagged ? 'Caption flagged for review. Public metadata will use the safe fallback.'
+      : captionStatus ? `Caption status: ${captionStatus}` : '';
 
   async function copyLink() {
     if (!share?.share_url) return;
@@ -122,8 +138,8 @@ export default function SellerShareControls({
       try {
         await navigator.share({
           url: share.share_url,
-          title: shareTitle,
-          text: shareText,
+          title: promote?.share_title,
+          text: promote?.copy_text,
         });
         return;
       } catch (err) {
@@ -166,6 +182,8 @@ export default function SellerShareControls({
         ...form,
       });
       if ('caption' in result) {
+        const entry = requests.get(requestKey);
+        if (entry?.response) entry.response = { ...entry.response, caption: result.caption };
         setShare((prev) => prev ? { ...prev, caption: result.caption } : prev);
         setForm(toCaptionForm(result.caption));
         setFallbackUsed(null);
@@ -177,24 +195,32 @@ export default function SellerShareControls({
     }
   }
 
-  if (requirePromote && share && !share.promote?.can_share) return null;
+  if (unavailable) {
+    return (
+      <p ref={unavailableMessage} tabIndex={-1} role="status" className="text-sm text-gray-600">
+        Sharing isn&apos;t available yet.
+      </p>
+    );
+  }
 
   return (
     <div className={compact ? (open ? 'min-w-0 basis-full text-left' : 'min-w-0 text-left') : 'rounded-lg border border-gray-200 bg-white p-4'}>
       <button
         type="button"
+        ref={toggle}
         onClick={() => {
-          setLinkedInClipboard(null);
+          if (!share) setRequested(true);
           setOpen((value) => !value);
         }}
         aria-expanded={open}
+        aria-controls={open ? panelId : undefined}
         className={compact ? `min-h-11 w-auto! ${primaryButtonClass}` : 'rounded-md border border-[#3F51B5] px-3 py-1.5 text-xs font-medium text-[#3F51B5] hover:bg-[#E8EAF6]'}
       >
         {open ? 'Hide share' : 'Share'}
       </button>
 
       {open && (
-        <div className="mt-3 space-y-4">
+        <div id={panelId} className="mt-3 space-y-4">
           {loading && (
             <p className="text-sm text-gray-500" role="status">
               Loading share controls...
@@ -207,7 +233,7 @@ export default function SellerShareControls({
             </div>
           )}
 
-          {share && socialDrafts && (
+          {share && isSharingAvailable(promote) && (
             <>
               <div className="grid min-w-0 gap-4 md:grid-cols-[minmax(0,240px)_minmax(0,1fr)]">
                 <div>
@@ -221,29 +247,8 @@ export default function SellerShareControls({
                 </div>
 
                 <div className="space-y-3">
-                  <div className="flex flex-wrap gap-2">
-                    <a href={socialDrafts.x.href} target="_blank" rel="noopener noreferrer" className={secondaryButtonClass}>
-                      Post on X
-                    </a>
-                    <a
-                      href={socialDrafts.linkedIn.href}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className={secondaryButtonClass}
-                      onClick={() => void copyLinkedInCaption(socialDrafts.linkedIn.draft)}
-                    >
-                      Post on LinkedIn
-                    </a>
-                  </div>
-                  {linkedInClipboard === 'copied' && (
-                    <p role="status" className="text-xs text-gray-700">Caption copied. Paste it into your LinkedIn post.</p>
-                  )}
-                  {linkedInClipboard === 'manual' && (
-                    <div role="status" className="text-xs text-gray-700">
-                      <p>Copy this caption to paste into LinkedIn.</p>
-                      <p className="mt-1 whitespace-pre-line [overflow-wrap:anywhere]">{socialDrafts.linkedIn.draft}</p>
-                    </div>
-                  )}
+                  <h3 className="text-sm font-semibold text-gray-900">Promote your listing</h3>
+                  <PromoteNetworkLinks promote={promote} />
                   <div className="flex flex-wrap gap-2">
                     <button
                       type="button"
@@ -325,11 +330,49 @@ export default function SellerShareControls({
                 </div>
               </div>
 
-              {kitOpen && <ShareKitModal share={share} onClose={() => setKitOpen(false)} />}
+              <PromoteCounts promote={promote} />
+              {kitOpen && <ShareKitModal cardUrl={share.card_url} promote={promote} onClose={() => setKitOpen(false)} />}
             </>
           )}
         </div>
       )}
+    </div>
+  );
+}
+
+function isSharingAvailable(promote: PromoteOut | null | undefined): promote is PromoteOut {
+  return !!(promote?.enabled && promote.can_share && Object.keys(promote.links).length);
+}
+
+function PromoteCounts({ promote }: { promote: PromoteOut }) {
+  return (
+    <div className="space-y-2">
+      <div className="overflow-x-auto">
+        <table className="w-full text-left text-xs text-gray-700 [&_td]:px-2 [&_td]:py-1 [&_th]:px-2 [&_th]:py-1">
+          <caption className="pb-2 text-left text-sm font-semibold text-gray-900">Share activity</caption>
+          <thead className="border-b border-gray-200">
+            <tr>
+              <th scope="col">Network</th>
+              <th scope="col">Opens (all time)</th>
+              <th scope="col">Opens (30 days)</th>
+              <th scope="col">Inquiries (all time)</th>
+              <th scope="col">Inquiries (30 days)</th>
+            </tr>
+          </thead>
+          <tbody>
+            {promote.counts.map(({ network, opens, inquiries }) => (
+              <tr key={network}>
+                <th scope="row">{network === 'other' ? 'Other' : PROMOTE_NETWORKS[network]}</th>
+                <td>{opens.all}</td>
+                <td>{opens.d30}</td>
+                <td>{inquiries.all.masked ? 'Hidden' : inquiries.all.value ?? '—'}</td>
+                <td>{inquiries.d30.masked ? 'Hidden' : inquiries.d30.value ?? '—'}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <p className="text-xs text-gray-600">{promote.rules}</p>
     </div>
   );
 }

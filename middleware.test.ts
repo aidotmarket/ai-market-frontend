@@ -39,6 +39,49 @@ describe('AI crawler middleware', () => {
     vi.unstubAllEnvs();
   });
 
+  it.each(['x', 'li', 'rd', 'bs', 'wa', 'tg', 'em'])('resolves and attributes a %s share link', async (network) => {
+    const url = `https://ai.market/l/AbC123/${network}`;
+    expect(unstable_doesMiddlewareMatch({ config, nextConfig: {}, url })).toBe(true);
+    fetchMock.mockResolvedValueOnce(Response.json({ slug: 'public-listing', cookie_value: 'signed-cookie' }));
+
+    const result = await middleware(new NextRequest(url, {
+      headers: { 'user-agent': 'Mozilla/5.0', 'x-forwarded-for': '203.0.113.7, 10.0.0.1', cookie: 'aim_ref=existing' },
+    }), event);
+
+    expect(fetchMock).toHaveBeenCalledExactlyOnceWith(
+      'https://backend.example/api/v1/internal/share-resolve',
+      expect.objectContaining({
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-AI-Crawl-Beacon-Key': 'test-beacon-key' },
+        body: JSON.stringify({ code: 'AbC123', net: network, crawler: false, visitor_ip: '203.0.113.7', cookie: 'existing' }),
+      }),
+    );
+    expect(result.status).toBe(302);
+    expect(result.headers.get('Location')).toBe('https://ai.market/listings/public-listing');
+    expect(result.headers.get('Cache-Control')).toBe('private, no-store');
+    expect(result.headers.get('Set-Cookie')?.split('; ')).toEqual(expect.arrayContaining([
+      'aim_ref=signed-cookie', 'Path=/', 'Domain=.ai.market', 'Max-Age=604800', 'Secure', 'HttpOnly', 'SameSite=lax',
+    ]));
+  });
+
+  it('serves the share card preview to crawlers without counting an open', async () => {
+    const result = await middleware(request('/l/AbC123/li', 'LinkedInBot/1.0'), event);
+    expect(result.headers.get('x-middleware-rewrite')).toBe('https://ai.market/l/AbC123');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('falls back to the original share page when the resolver fails', async () => {
+    fetchMock.mockRejectedValueOnce(new Error('resolver unavailable'));
+    const result = await middleware(request('/l/AbC123/tg', 'Mozilla/5.0'), event);
+    expect(result.headers.get('x-middleware-rewrite')).toBe('https://ai.market/l/AbC123');
+    expect(result.headers.get('Set-Cookie')).toBeNull();
+  });
+
+  it.each(['/l/AbC123', '/l/AbC123/card.png', '/l/AbC123/unknown'])('leaves %s to the existing routing', async (path) => {
+    expectNext(await middleware(request(path, 'Mozilla/5.0'), event));
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it('sends exactly one POST for GPTBot and returns next before the beacon settles', async () => {
     fetchMock.mockResolvedValueOnce(Response.json({title: 'Public listing'})).mockReturnValue(new Promise(() => {}));
     const response = await middleware(request('/listings/some-slug?source=bot', 'GPTBot/1.0', '203.0.113.7, 10.0.0.1'), event);
