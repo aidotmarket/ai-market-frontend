@@ -105,7 +105,9 @@ function quoteErrorMessage(status: number | undefined, detail: unknown, key: str
 }
 
 const EMPTY_RESPONSE_DRAFT: Readonly<RespondDraft> = { proposal: '', proposedPrice: '', timeline: '', open: true };
-const QUOTE_NOT_CONFIRMED = 'The original submission remains unconfirmed. Your entered quote is preserved.';
+const QUOTE_NOT_CONFIRMED = 'The original submission remains unconfirmed. Check saved quotes or retry using the original values. Edits are kept as an unsent draft.';
+const PROPOSAL_LENGTH_GUIDANCE = 'Enter 20 to 5,000 characters for the proposal, excluding leading and trailing whitespace.';
+const TIMELINE_LENGTH_GUIDANCE = 'Enter up to 100 characters for the timeline, excluding leading and trailing whitespace, or leave it blank.';
 const PRICE_PATTERN = /^(?:\d+(?:\.\d{1,2})?|\.\d{1,2})$/;
 
 type ResponseAttempt = {
@@ -766,6 +768,22 @@ export default function DataRequestDetailClient({
   async function handleSubmitResponse(e: React.FormEvent) {
     e.preventDefault();
     if (!request || !userId || blocksResponse || mutationPending.current || confirmedResponse.current?.requestId === request.id || !isAuthSessionOwner(owner)) return;
+    const previous = responseAttempt.current;
+    const retriesOriginal = previous && sameResponseDraft(previous.draft, responseDraft);
+    if (previous && previous.outcome !== 'refused' && !retriesOriginal) return;
+
+    const submittedProposal = proposal.trim();
+    const submittedTimeline = timeline.trim();
+    // Pydantic counts Unicode code points in the submitted strings.
+    const proposalLength = Array.from(submittedProposal).length;
+    if (proposalLength < 20 || proposalLength > 5000) {
+      setResponseError(PROPOSAL_LENGTH_GUIDANCE);
+      return;
+    }
+    if (Array.from(submittedTimeline).length > 100) {
+      setResponseError(TIMELINE_LENGTH_GUIDANCE);
+      return;
+    }
 
     const price = proposedPrice === '' ? undefined : Number(proposedPrice);
     if (price !== undefined && (!PRICE_PATTERN.test(proposedPrice) || price >= 10_000_000_000)) {
@@ -773,15 +791,14 @@ export default function DataRequestDetailClient({
       return;
     }
 
-    const previous = responseAttempt.current;
-    const attempt: ResponseAttempt = previous && sameResponseDraft(previous.draft, responseDraft) ? previous : {
+    const attempt: ResponseAttempt = retriesOriginal ? previous : {
       requestId: request.id,
       draft: Object.freeze({ ...responseDraft }),
       payload: Object.freeze({
         client_response_id: crypto.randomUUID(),
-        proposal: proposal.trim(),
+        proposal: submittedProposal,
         proposed_price: price,
-        proposed_timeline: timeline.trim() || undefined,
+        proposed_timeline: submittedTimeline || undefined,
       }),
       outcome: 'refused',
     };
@@ -818,13 +835,14 @@ export default function DataRequestDetailClient({
         attempt.outcome = 'conflict';
         setResponseError('The service could not match this submission to a saved quote. Your entered quote is preserved.');
       } else {
-        // Mediation refusals are returned after the backend checks for keyed replay under lock.
-        // Pre-replay authentication or validation failures cannot settle an earlier lost result.
-        const checkedReplay = mediationRefusal || (status === 400 && code === 'CONTENT_UNAVAILABLE');
-        attempt.outcome = refused && (previousOutcome === 'refused' || checkedReplay) ? 'refused' : 'unconfirmed';
-        const message = quoteErrorMessage(status, detail, key, refused);
-        setResponseError(refused && attempt.outcome === 'unconfirmed'
-          ? `${QUOTE_NOT_CONFIRMED} ${message.replace('Quote not recorded. ', '')}` : message);
+        // Even a replay-checked refusal can finish while an earlier send is still in mediation.
+        attempt.outcome = refused && previousOutcome === 'refused' ? 'refused' : 'unconfirmed';
+        if (refused && attempt.outcome === 'unconfirmed') {
+          const retryStatus = status === 401 ? 'The retry requires session verification.' : 'The service refused the retry.';
+          setResponseError(`${retryStatus} ${QUOTE_NOT_CONFIRMED}`);
+        } else {
+          setResponseError(quoteErrorMessage(status, detail, key, refused));
+        }
       }
       if (attempt.outcome !== 'refused' || status === 401) {
         await readSavedResponse(request.id, userId, operation.signal, current);
@@ -1300,6 +1318,7 @@ export default function DataRequestDetailClient({
               </label>
               <textarea
                 id="proposal"
+                aria-describedby="proposal-length"
                 required
                 rows={4}
                 value={proposal}
@@ -1307,6 +1326,7 @@ export default function DataRequestDetailClient({
                 placeholder="Describe the data you can provide and how it meets the request."
                 className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#3F51B5]"
               />
+              <p id="proposal-length" className="mt-1 text-xs text-gray-500">{PROPOSAL_LENGTH_GUIDANCE}</p>
             </div>
             <div className="grid grid-cols-2 gap-4">
               <div>
@@ -1328,12 +1348,14 @@ export default function DataRequestDetailClient({
                 </label>
                 <input
                   id="resTimeline"
+                  aria-describedby="timeline-length"
                   type="text"
                   value={timeline}
                   onChange={(e) => editResponseDraft('timeline', e.target.value)}
                   placeholder="e.g., 2 weeks"
                   className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#3F51B5]"
                 />
+                <p id="timeline-length" className="mt-1 text-xs text-gray-500">{TIMELINE_LENGTH_GUIDANCE}</p>
               </div>
             </div>
             <button

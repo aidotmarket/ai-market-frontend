@@ -312,7 +312,7 @@ it('checks current owner before applying a quote mutation even before subscriber
   let resolve!: (value: KeyedResponse) => void; mocks.quote.mockReturnValueOnce(new Promise<KeyedResponse>(yes => { resolve = yes; }));
   render(<DataRequestDetailClient slug="example" initialRequest={request} />);
   await screen.findByRole('button', { name: 'Submit Response' });
-  fireEvent.change(screen.getByRole('textbox', { name: 'Proposal' }), { target: { value: 'Current draft' } });
+  fireEvent.change(screen.getByRole('textbox', { name: 'Proposal' }), { target: { value: 'Current draft quote for review' } });
   const submit = screen.getByRole('button', { name: 'Submit Response' });
   await waitFor(() => expect(submit).toHaveProperty('disabled', false));
   fireEvent.click(submit); expect(mocks.quote).toHaveBeenCalledOnce();
@@ -322,7 +322,7 @@ it('checks current owner before applying a quote mutation even before subscriber
     resolve({ ...response, id: responseId, client_response_id: mocks.quote.mock.calls[0][1].client_response_id, proposal: 'Retired mutation quote' });
   });
   expect(screen.queryByText('Retired mutation quote')).toBeNull();
-  expect(screen.getByRole('textbox', { name: 'Proposal' })).toHaveProperty('value', 'Current draft');
+  expect(screen.getByRole('textbox', { name: 'Proposal' })).toHaveProperty('value', 'Current draft quote for review');
 });
 it('quote-card navigation and back/forward reauthorize exact threads without losing pending command memory', async () => {
   const second = { ...response, id: 'second', proposal: 'Second quote' }; mocks.responses.mockResolvedValue([response, second]);
