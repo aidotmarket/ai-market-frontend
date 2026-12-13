@@ -46,7 +46,9 @@ type Options = {
   scope: FlowScope;
   /** Read the current server decision for this scope and credential. The adapter
    * must fence stale responses and report unavailable until revalidation completes.
-   * A sign-in or same-account binding advance keeps the credential and startedAt. */
+   * A sign-in or same-account binding advance keeps the credential and startedAt.
+   * To authorize only a live unsent draft after expiry, report the same binding
+   * with its elapsed cutoff. A bare expired decision cannot authorize disclosure. */
   authorization: (scope: FlowScope, credential: string) => Authorization;
   now?: () => number;
 };
@@ -64,6 +66,7 @@ type Checkpoint = {
   read: () => ReadResult;
   accept: (action: Action) => { status: 'accepted'; snapshot: Snapshot } | { status: Failure };
   discard: () => ReadResult;
+  /** Drop live state. Any sealed copy left behind is handled by the current owner or boot cleanup. */
   release: () => void;
 };
 
@@ -275,69 +278,93 @@ export function openCheckpoint(
   let snapshot: Snapshot | undefined = state;
   const key = new Uint8Array(serverKey);
   let minimumRevision = grant.minimumRevision;
-  let retainedRevision: number | undefined;
-  let retirement: 'revoked' | 'expired' | 'conflict' | 'released' | undefined;
+  let revision = state.revision;
+  let retirement: 'revoked' | 'expired' | 'conflict' | 'released' | 'discarded' | undefined;
+  let discardRequested = false;
+  let revocationNeedsLookup = false;
   let unsentDraft: Snapshot['draft'] | undefined;
 
-  function retire(reason: NonNullable<typeof retirement>) {
-    if (reason !== 'expired') {
-      unsentDraft = undefined;
-      retainedRevision = undefined;
-    }
-    retirement = reason;
+  function dropSnapshot() {
     snapshot = undefined;
     key.fill(0);
   }
 
-  function discardOwnedCopy(): boolean {
-    if (stored === null) return false;
+  function retire(reason: NonNullable<typeof retirement>) {
+    if (reason !== 'expired') unsentDraft = undefined;
+    if (reason === 'conflict' || reason === 'released') stored = null;
+    retirement = reason;
+    dropSnapshot();
+  }
+
+  function discardOwnedCopy(retainLiveDraft = false): boolean {
+    if (stored === null && unsentDraft === undefined) return false;
+    let raw: string | null;
     try {
-      if (storage.getItem(slot) === stored) storage.removeItem(slot);
-      stored = null;
-      return false;
+      raw = storage.getItem(slot);
     } catch {
-      return true;
-    }
-  }
-
-  function cleanupRetiredCopy() {
-    stored = null;
-    return removeByCredential(storage, scope, credential).status === 'storage-failed';
-  }
-
-  function expire() {
-    if (snapshot && snapshot.revision >= minimumRevision) {
-      try {
-        if (storage.getItem(slot) === stored) {
-          unsentDraft = snapshot.draft;
-          retainedRevision = snapshot.revision;
-        }
-      } catch {
-        // Without the current slot, the live snapshot cannot be confirmed.
-      }
-    }
-    if (retainedRevision !== undefined && retainedRevision < minimumRevision) {
       unsentDraft = undefined;
-      retainedRevision = undefined;
+      return stored !== null;
     }
-    retire('expired');
+    if (stored !== null && raw === stored) {
+      if (retainLiveDraft && snapshot) unsentDraft = snapshot.draft;
+      try {
+        storage.removeItem(slot);
+      } catch {
+        return true;
+      }
+    } else if (raw !== null) {
+      unsentDraft = undefined;
+    }
+    stored = null;
+    return false;
   }
 
-  let authoritativeRevocation = false;
+  function cleanupRevokedCopy(): boolean {
+    if (revocationNeedsLookup) {
+      // Authoritative revocation covers the current revision of the credential.
+      // Pin the observed copy so a failed removal cannot target a replacement.
+      let raw: string | null;
+      try {
+        raw = storage.getItem(slot);
+      } catch {
+        return true;
+      }
+      try {
+        stored = raw !== null && readEnvelope(raw).credential === credential ? raw : null;
+      } catch {
+        stored = null;
+      }
+      revocationNeedsLookup = false;
+    }
+    return discardOwnedCopy();
+  }
+
+  function expire(authorized: boolean): Extract<ReadResult, { status: 'expired' | 'revoked' }> {
+    if (discardRequested || revision < minimumRevision) unsentDraft = undefined;
+    // A stale revision must leave the current handle's sealed copy available
+    // for that handle to verify and retire at the cutoff.
+    const cleanupPending = discardOwnedCopy(!discardRequested && revision >= minimumRevision);
+    retire('expired');
+    if (discardRequested) return { status: 'revoked', cleanupPending };
+    return authorized && unsentDraft !== undefined
+      ? { status: 'expired', unsentDraft: structuredClone(unsentDraft), cleanupPending }
+      : { status: 'expired', cleanupPending };
+  }
 
   function check(): Exclude<ReadResult, { status: 'active' }> | { status: 'active' } {
-    if (retirement === 'revoked') {
-      return { status: 'revoked', cleanupPending: authoritativeRevocation ? cleanupRetiredCopy() : discardOwnedCopy() };
-    }
+    if (retirement === 'revoked') return { status: 'revoked', cleanupPending: cleanupRevokedCopy() };
     if (retirement === 'released') return { status: 'unavailable' };
+    if (discardRequested && stored === null && (retirement === 'discarded' || retirement === 'expired')) {
+      return { status: 'revoked', cleanupPending: false };
+    }
     const decision = current();
     const matching = decision.status === 'active' && scopeMatches(scope, decision.scope)
       && decision.credential === credential && decision.startedAt === initialGrant.startedAt;
     if (decision.status === 'revoked' || (decision.status === 'active' && matching
       && initialGrant.accountId !== null && decision.accountId !== initialGrant.accountId)) {
-      authoritativeRevocation = true;
+      revocationNeedsLookup = true;
       retire('revoked');
-      return { status: 'revoked', cleanupPending: cleanupRetiredCopy() };
+      return { status: 'revoked', cleanupPending: cleanupRevokedCopy() };
     }
     if (decision.status === 'active' && !matching) retire('conflict');
     const authorized = decision.status === 'active' && matching && validGrant(decision, scope, credential);
@@ -345,20 +372,22 @@ export function openCheckpoint(
       deadline = Math.min(deadline, grantDeadline(decision));
       minimumRevision = Math.max(minimumRevision, decision.minimumRevision);
       if (decision.accountId !== initialGrant.accountId
-        || decision.sessionGeneration !== initialGrant.sessionGeneration) retire('conflict');
+        || decision.sessionGeneration !== initialGrant.sessionGeneration
+        || revision < minimumRevision) retire('conflict');
+    }
+    if (discardRequested && !authorized && decision.status !== 'expired'
+      && (retirement === 'discarded' || retirement === 'expired')) {
+      // A retry can wait for binding confirmation when revalidation is unresolved.
+      return { status: 'revoked', cleanupPending: true };
     }
     if (decision.status === 'expired' || now() >= deadline || retirement === 'expired') {
-      expire();
-      const cleanupPending = cleanupRetiredCopy();
-      return authorized && unsentDraft !== undefined
-        ? { status: 'expired', unsentDraft: structuredClone(unsentDraft), cleanupPending }
-        : { status: 'expired', cleanupPending };
+      return expire(authorized);
     }
     if (retirement === 'conflict') return { status: 'conflict' };
     if (!authorized) return { status: 'unavailable' };
-    if (snapshot && snapshot.revision < minimumRevision) {
-      retire('conflict');
-      return { status: 'conflict' };
+    if (discardRequested) {
+      retire('discarded');
+      return { status: 'revoked', cleanupPending: discardOwnedCopy() };
     }
     return { status: 'active' };
   }
@@ -367,15 +396,20 @@ export function openCheckpoint(
     const result = check();
     if (result.status !== 'active') return result;
     if (!snapshot) return { status: 'conflict' };
+    let raw: string | null | undefined;
     try {
-      if (storage.getItem(slot) !== stored) {
-        retire('conflict');
-        return { status: 'conflict' };
-      }
+      raw = storage.getItem(slot);
     } catch {
-      return { status: 'unavailable' };
+      // Check the deadline even if retrieval fails.
     }
-    return { status: 'active', snapshot: structuredClone(snapshot), automaticSend: 'disarmed' };
+    const published = raw === stored ? structuredClone(snapshot) : undefined;
+    if (now() >= deadline) return expire(true);
+    if (raw === undefined) return { status: 'unavailable' };
+    if (published === undefined) {
+      retire('conflict');
+      return { status: 'conflict' };
+    }
+    return { status: 'active', snapshot: published, automaticSend: 'disarmed' };
   }
 
   function accept(action: Action): ReturnType<Checkpoint['accept']> {
@@ -392,8 +426,7 @@ export function openCheckpoint(
       }
       const sealed = next === snapshot ? undefined : seal(next, initialGrant, key);
       if (now() >= deadline) {
-        expire();
-        cleanupRetiredCopy();
+        expire(true);
         return { status: 'expired' };
       }
       if (sealed) {
@@ -402,6 +435,7 @@ export function openCheckpoint(
         storage.setItem(slot, sealed.raw);
         stored = sealed.raw;
         snapshot = next;
+        revision = next.revision;
       }
     } catch {
       return { status: 'storage-failed' };
@@ -414,19 +448,13 @@ export function openCheckpoint(
     checkpoint: {
       read,
       accept,
-      release: () => {
-        retire('released');
-        stored = null;
-      },
+      release: () => retire('released'),
       discard: () => {
+        discardRequested = true;
+        unsentDraft = undefined;
+        dropSnapshot();
         const result = check();
-        if (result.status === 'revoked' || result.status === 'conflict') return result;
-        if (result.status === 'unavailable') {
-          retire('conflict');
-          return result;
-        }
-        retire('revoked');
-        return { status: 'revoked', cleanupPending: discardOwnedCopy() };
+        return result.status === 'active' ? { status: 'conflict' } : result;
       },
     },
   };

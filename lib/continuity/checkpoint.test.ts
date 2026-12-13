@@ -341,6 +341,164 @@ describe('sealed continuity checkpoint', () => {
       expect(f.open('restore')).toEqual({ status: 'missing' });
     });
 
+    it.each(['current', 'stale', 'retrieval fails'] as const)('rechecks the cutoff after retrieving a %s copy', scenario => {
+      const f = fixture(scope);
+      const original = ready(f.open());
+      if (scope.kind === 'listing') {
+        accept(original, question);
+        accept(original, { type: 'begin-turn' });
+        accept(original, { type: 'finish-turn', ordinal: 1, result: { kind: 'answered', answer: 'Private history' } });
+      }
+      const draft = accept(original, edit).draft;
+      const current = scenario === 'stale' ? ready(f.open('restore')) : original;
+      const latest = scenario === 'stale' ? accept(current, laterEdit).draft : draft;
+      f.setTime(startedAt + hour - 1);
+      f.storage.getItem.mockImplementationOnce(slot => {
+        f.setTime(startedAt + hour);
+        if (scenario === 'retrieval fails') throw new Error('Storage off');
+        return f.entries.get(slot) ?? null;
+      });
+      expect(original.read()).toEqual(scenario === 'stale'
+        ? { status: 'expired', cleanupPending: false }
+        : { status: 'expired', unsentDraft: draft, cleanupPending: false });
+      expect(f.open('restore')).toEqual({ status: 'expired' });
+      expect(current.read()).toEqual({ status: 'expired', unsentDraft: latest, cleanupPending: false });
+      expect(f.entries.size).toBe(0);
+    });
+
+    describe.each(['active', 'unavailable', 'expired'] as const)('deadline authority %s', authority => {
+      it.each(['stale first', 'current first'])('only retains the current draft (%s)', order => {
+        const f = fixture(scope);
+        const stale = ready(f.open());
+        accept(stale, edit);
+        const current = ready(f.open('restore'));
+        const latest = accept(current, laterEdit);
+        f.setTime(startedAt + hour);
+        if (authority !== 'active') f.authorization.mockReturnValue({ status: authority });
+        const staleResult = { status: 'expired', cleanupPending: false };
+        const currentResult = authority === 'active' ? { ...staleResult, unsentDraft: latest.draft } : staleResult;
+        if (order === 'stale first') {
+          expect(stale.read()).toEqual(staleResult);
+          expect(f.entries.size).toBe(1);
+        }
+        expect(current.read()).toEqual(currentResult);
+        expect(stale.read()).toEqual(staleResult);
+        expect(f.entries.size).toBe(0);
+        f.authorization.mockReturnValue(f.grant);
+        expect(current.read()).toEqual({ ...staleResult, unsentDraft: latest.draft });
+        expect(stale.read()).toEqual(staleResult);
+        expect(f.open('restore')).toEqual({ status: 'expired' });
+      });
+    });
+
+    describe.each(['sign-in', 'same-account rotation'] as const)('%s at the deadline', transition => {
+      it.each(['stale first', 'current first'])('requires the current binding even for the same sealed bytes (%s)', order => {
+        const f = fixture(scope);
+        if (transition === 'same-account rotation') f.grant.accountId = 'account-a';
+        const stale = ready(f.open());
+        const latest = accept(stale, edit);
+        Object.assign(f.grant, { accountId: 'account-a', sessionGeneration: 'next', minimumRevision: latest.revision });
+        const current = ready(f.open('restore'));
+        f.setTime(startedAt + hour);
+        const expired = { status: 'expired', cleanupPending: false };
+        if (order === 'stale first') {
+          expect(stale.read()).toEqual(expired);
+          expect(f.entries.size).toBe(1);
+        }
+        expect(current.read()).toEqual({ ...expired, unsentDraft: latest.draft });
+        expect(stale.read()).toEqual(expired);
+        expect(f.entries.size).toBe(0);
+        expect(f.open('restore')).toEqual({ status: 'expired' });
+      });
+    });
+
+    it.each(['read first', 'discard first'])('keeps failed expiry cleanup through discard (%s)', order => {
+      const f = fixture(scope);
+      const cp = ready(f.open());
+      const latest = accept(cp, edit);
+      f.setTime(startedAt + hour);
+      f.storage.removeItem.mockImplementation(() => { throw new Error('Storage off'); });
+      if (order === 'read first') {
+        expect(cp.read()).toEqual({ status: 'expired', unsentDraft: latest.draft, cleanupPending: true });
+      }
+      expect(cp.discard()).toEqual({ status: 'revoked', cleanupPending: true });
+      expect(cp.discard()).toEqual({ status: 'revoked', cleanupPending: true });
+      expect(f.entries.size).toBe(1);
+      expect(f.open('restore')).toEqual({ status: 'expired' });
+      f.storage.removeItem.mockImplementation(slot => { f.entries.delete(slot); });
+      expect(cp.read()).toEqual({ status: 'revoked', cleanupPending: false });
+      expect(cp.discard()).toEqual({ status: 'revoked', cleanupPending: false });
+      expect(f.entries.size).toBe(0);
+    });
+
+    it.each(['replacement credential', 'same-account rotation'])('does not retarget a failed cutoff discard to a %s', replacement => {
+      const f = fixture(scope);
+      f.grant.accountId = 'account-a';
+      const cp = ready(f.open());
+      accept(cp, edit);
+      const [slot, raw] = [...f.entries][0];
+      // The old handle observed a shortened cutoff which remains sticky for that handle.
+      f.grant.expiresAt = startedAt + 100;
+      f.setTime(startedAt + 100);
+      f.storage.removeItem.mockImplementationOnce(() => { throw new Error('Storage off'); });
+      expect(cp.discard()).toEqual({ status: 'revoked', cleanupPending: true });
+      if (replacement === 'replacement credential') {
+        f.entries.set(slot, JSON.stringify({ ...JSON.parse(raw), credential: 'bc'.repeat(32) }));
+      } else {
+        f.grant.sessionGeneration = 'rotated';
+      }
+      const replacementCopy = f.entries.get(slot);
+      f.authorization.mockReturnValueOnce({ status: 'unavailable' });
+      expect(cp.discard()).toEqual({ status: 'revoked', cleanupPending: true });
+      expect(f.entries.get(slot)).toBe(replacementCopy);
+      expect(cp.discard()).toEqual({ status: 'revoked', cleanupPending: false });
+      expect(cp.read()).toEqual({ status: 'revoked', cleanupPending: false });
+      expect(f.entries.get(slot)).toBe(replacementCopy);
+      expect(f.storage.removeItem).toHaveBeenCalledTimes(1);
+      if (replacement === 'same-account rotation') {
+        expect(clearRetiredCheckpoint(f.options, credential)).toEqual({ status: 'cleared' });
+      }
+    });
+
+    it.each(['matching', 'rotated'] as const)('retries discard after an authorization outage under a %s binding', binding => {
+      const f = fixture(scope);
+      f.grant.accountId = 'account-a';
+      const cp = ready(f.open());
+      const latest = accept(cp, edit);
+      f.authorization.mockReturnValue({ status: 'unavailable' });
+      expect(cp.discard()).toEqual({ status: 'unavailable' });
+      expect(cp.read()).toEqual({ status: 'unavailable' });
+      expect(cp.discard()).toEqual({ status: 'unavailable' });
+      expect(f.storage.removeItem).not.toHaveBeenCalled();
+      if (binding === 'rotated') f.grant.sessionGeneration = 'rotated';
+      f.authorization.mockReturnValue(f.grant);
+      if (binding === 'matching') {
+        expect(cp.discard()).toEqual({ status: 'revoked', cleanupPending: false });
+        expect(cp.discard()).toEqual({ status: 'revoked', cleanupPending: false });
+        expect(f.entries.size).toBe(0);
+      } else {
+        expect(cp.discard()).toEqual({ status: 'conflict' });
+        expect(cp.discard()).toEqual({ status: 'conflict' });
+        expect(f.storage.removeItem).not.toHaveBeenCalled();
+        expect(read(ready(f.open('restore')))).toEqual(latest);
+      }
+    });
+
+    it('releases live state and leaves retirement of the sealed copy to boot cleanup', () => {
+      const f = fixture(scope);
+      const cp = ready(f.open());
+      accept(cp, edit);
+      cp.release();
+      f.setTime(startedAt + hour);
+      f.authorization.mockReturnValue({ status: 'revoked' });
+      expect(cp.read()).toEqual({ status: 'unavailable' });
+      expect(cp.accept(laterEdit)).toEqual({ status: 'unavailable' });
+      expect(cp.discard()).toEqual({ status: 'unavailable' });
+      expect(f.entries.size).toBe(1);
+      expect(clearRetiredCheckpoint(f.options, credential)).toEqual({ status: 'cleared' });
+      expect(f.entries.size).toBe(0);
+    });
+
     it.each(['unavailable', 'throws'] as const)('retires at the cutoff while authorization %s', outage => {
       const f = fixture(scope);
       f.grant.accountId = 'account-a';
@@ -407,7 +565,7 @@ describe('sealed continuity checkpoint', () => {
     it('retries cutoff cleanup and keeps a sibling credential intact', () => {
       const f = fixture(scope);
       const cp = ready(f.open());
-      const latest = accept(cp, edit);
+      accept(cp, edit);
       f.setTime(startedAt + hour);
       f.authorization.mockImplementationOnce(() => { throw new Error('Revalidation failed'); });
       f.storage.removeItem.mockImplementationOnce(() => { throw new Error('Storage off'); });
@@ -419,7 +577,7 @@ describe('sealed continuity checkpoint', () => {
       expect(f.entries.size).toBe(0);
       const replacement = JSON.stringify({ ...JSON.parse(raw), credential: 'bc'.repeat(32) });
       f.entries.set(slot, replacement);
-      expect(cp.read()).toEqual({ status: 'expired', unsentDraft: latest.draft, cleanupPending: false });
+      expect(cp.read()).toEqual({ status: 'expired', cleanupPending: false });
       expect(f.entries.get(slot)).toBe(replacement);
     });
   });
