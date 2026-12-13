@@ -2,6 +2,7 @@ import { NextRequest, NextResponse, type NextFetchEvent } from 'next/server';
 import { LISTING_DATA_HEADER, LISTING_UUID, listingHttpStatus, listingIsWithdrawn, listingUnavailableResponse } from './lib/listing-http-status';
 import { requestPublicListing } from './lib/public-listing-read';
 import { detectAiBot } from './lib/aiBot';
+import { attributeAIVisit, carryAIReferralTag } from './lib/ai-referral';
 import { isSupportPrivatePath, supportAccountCsp, SUPPORT_ACCOUNT_PATH } from './lib/support-private-policy';
 
 const LISTING_BACKEND_TIMEOUT_MS = 10_000;
@@ -83,6 +84,7 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
   const listingRef = /^\/listings\/([^/]+)\/?$/.exec(path)?.[1];
   let listingStatus = 204;
   let listingData: string | undefined;
+  let listingId: unknown;
   let targetUrl: URL | undefined;
   if (listingRef) {
     // Both reads, their response bodies, and any retries share a worst-case wait of about 15 s.
@@ -139,8 +141,10 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
           if (LISTING_UUID.test(decodedRef) && typeof slug === 'string' && slug && slug !== decodedRef) {
             targetUrl = new URL(`/listings/${encodeURIComponent(slug)}`, request.url);
             if (version !== null) targetUrl.searchParams.set('version', version);
+            carryAIReferralTag(request, targetUrl);
           } else {
             listingData = encodeURIComponent(JSON.stringify(payload));
+            listingId = 'id' in payload ? payload.id : undefined;
           }
         } else {
           const mappedStatus = listingHttpStatus(status);
@@ -189,7 +193,11 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
     // next start applies this override in-process. A network hop to the renderer
     // would subject the full listing snapshot to HTTP header size limits.
     if (listingData !== undefined) headers.set(LISTING_DATA_HEADER, listingData);
-    return NextResponse.next({request: {headers}});
+    const response = NextResponse.next({request: {headers}});
+    if (apiBase && aiCrawlBeaconKey) {
+      await attributeAIVisit(request, response, apiBase, aiCrawlBeaconKey, listingId);
+    }
+    return response;
   }
   return NextResponse.next();
 }
