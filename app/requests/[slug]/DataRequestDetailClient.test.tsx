@@ -8,6 +8,7 @@ import http from 'node:http';
 import https from 'node:https';
 import fixture from '@/tests/fixtures/buyer-request-anonymization-chunk1.json';
 import { resumeAuthContinuation } from '@/lib/aim-data-continuation';
+import { advanceAuthSessionOwner } from '@/lib/auth-session-owner';
 import type { DataRequestDetail, RequestPublicationPreparation, User } from '@/types';
 import { AxiosError, AxiosHeaders } from 'axios';
 import DataRequestDetailClient from './DataRequestDetailClient';
@@ -634,10 +635,13 @@ describe('DataRequestDetailClient authenticated fallback loading', () => {
   });
 
   const savedQuote = {
-    id: 'response-1', request_id: 'request-1', proposal: 'Available dataset',
+    id: '00000000-0000-4000-8000-000000000001', request_id: 'request-1', proposal: 'Available dataset',
     proposed_price: 125, proposed_timeline: '2 weeks', status: 'submitted',
     created_at: '2026-10-06T00:00:00Z', updated_at: null,
   };
+  function keyedQuote() {
+    return { ...savedQuote, client_response_id: mocks.submitDataRequestResponse.mock.calls.at(-1)?.[1].client_response_id as string };
+  }
 
   async function renderSupplier(overrides: Partial<ExistingRequest> = {}) {
     mocks.auth.user = { ...owner, id: 'supplier-1', role: 'seller' };
@@ -650,7 +654,7 @@ describe('DataRequestDetailClient authenticated fallback loading', () => {
 
   function fillQuote() {
     fireEvent.change(screen.getByRole('textbox', { name: 'Proposal' }), { target: { value: 'Available dataset' } });
-    fireEvent.change(screen.getByRole('spinbutton', { name: 'Proposed Price (USD)' }), { target: { value: '125' } });
+    fireEvent.change(screen.getByRole('textbox', { name: 'Proposed Price (USD)' }), { target: { value: '125' } });
     fireEvent.change(screen.getByRole('textbox', { name: 'Timeline' }), { target: { value: '2 weeks' } });
   }
 
@@ -669,7 +673,7 @@ describe('DataRequestDetailClient authenticated fallback loading', () => {
   });
 
   it.each([null, undefined, ''])('preserves seller submission when response_refusal is %s', async response_refusal => {
-    mocks.submitDataRequestResponse.mockResolvedValue(savedQuote);
+    mocks.submitDataRequestResponse.mockImplementation(async () => keyedQuote());
     await renderSupplier(response_refusal === undefined ? {} : { response_refusal });
     expect(screen.queryByRole('status')).toBeNull();
     const submit = screen.getByRole('button', { name: 'Submit Response' });
@@ -679,8 +683,8 @@ describe('DataRequestDetailClient authenticated fallback loading', () => {
     fireEvent.click(submit);
     await screen.findByText('Your nonbinding quote is saved. No further submission is needed.');
     expect(mocks.submitDataRequestResponse).toHaveBeenCalledExactlyOnceWith('request-1', {
-      proposal: 'Available dataset', proposed_price: 125, proposed_timeline: '2 weeks',
-    });
+      proposal: 'Available dataset', proposed_price: 125, proposed_timeline: '2 weeks', client_response_id: expect.any(String),
+    }, expect.any(AbortSignal));
   });
 
   it('uses the data source heading while preserving the request body', () => {
@@ -720,7 +724,7 @@ describe('DataRequestDetailClient authenticated fallback loading', () => {
     expect(alert.textContent).toContain('company name');
     expect(alert.textContent).toContain('Nonbinding quotes do not require Stripe');
     expect(screen.getByRole('textbox', { name: 'Proposal' })).toHaveProperty('value', 'Available dataset');
-    expect(screen.getByRole('spinbutton', { name: 'Proposed Price (USD)' })).toHaveProperty('value', '125');
+    expect(screen.getByRole('textbox', { name: 'Proposed Price (USD)' })).toHaveProperty('value', '125');
     expect(screen.getByRole('textbox', { name: 'Timeline' })).toHaveProperty('value', '2 weeks');
     await waitFor(() => expect(screen.getByRole('button', { name: 'Submit Response' })).toHaveProperty('disabled', false));
     expect(mocks.submitDataRequestResponse).toHaveBeenCalledTimes(1);
@@ -735,10 +739,10 @@ describe('DataRequestDetailClient authenticated fallback loading', () => {
     fireEvent.submit(screen.getByRole('button', { name: 'Submitting...' }).closest('form')!);
     expect(mocks.submitDataRequestResponse).toHaveBeenCalledTimes(1);
     expect(mocks.submitDataRequestResponse).toHaveBeenCalledWith('request-1', {
-      proposal: 'Available dataset', proposed_price: 125, proposed_timeline: '2 weeks',
-    });
-    await act(async () => { post.resolve(savedQuote); });
-    expect(screen.getByRole('status').textContent).toContain('Response ID: response-1 · Status: submitted');
+      proposal: 'Available dataset', proposed_price: 125, proposed_timeline: '2 weeks', client_response_id: expect.any(String),
+    }, expect.any(AbortSignal));
+    await act(async () => { post.resolve(keyedQuote()); });
+    expect(screen.getByRole('status').textContent).toContain(`Response ID: ${savedQuote.id} · Status: submitted`);
     expect(screen.getByRole('status').textContent).toContain('Timeline: 2 weeks');
     expect(screen.getByRole('button', { name: 'Submit Response' })).toHaveProperty('disabled', true);
     fireEvent.submit(screen.getByRole('button', { name: 'Submit Response' }).closest('form')!);
@@ -748,7 +752,7 @@ describe('DataRequestDetailClient authenticated fallback loading', () => {
   it('loads a supplier existing response as a receipt on reload, including legacy timeline', async () => {
     mocks.getDataRequestResponses.mockResolvedValue([{ ...savedQuote, proposed_timeline: undefined, timeline: 'legacy timeline' }]);
     await renderSupplier();
-    expect(screen.getByRole('status').textContent).toContain('response-1');
+    expect(screen.getByRole('status').textContent).toContain(savedQuote.id);
     expect(screen.getByRole('status').textContent).toContain('legacy timeline');
     fillQuote();
     expect(screen.getByRole('button', { name: 'Submit Response' })).toHaveProperty('disabled', true);
@@ -758,10 +762,11 @@ describe('DataRequestDetailClient authenticated fallback loading', () => {
   it.each(['network', '409'])('recovers a recorded quote after %s without a second POST', async (outcome) => {
     mocks.submitDataRequestResponse.mockRejectedValue(outcome === '409' ? responseFailure(409, 'Already responded') : new Error('Lost result'));
     await renderSupplier();
-    mocks.getDataRequestResponses.mockResolvedValue([savedQuote]);
+    mocks.getDataRequestResponses.mockImplementation(async () => [{ ...keyedQuote(), proposal: 'Mediated proposal' }]);
     fillQuote();
     fireEvent.click(screen.getByRole('button', { name: 'Submit Response' }));
-    expect((await screen.findByRole('status')).textContent).toContain('response-1');
+    expect((await screen.findByRole('status')).textContent).toContain(savedQuote.id);
+    expect(screen.getByText('Mediated proposal')).toBeTruthy();
     expect(screen.queryByRole('alert')).toBeNull();
     expect(mocks.submitDataRequestResponse).toHaveBeenCalledTimes(1);
     expect(screen.getByRole('button', { name: 'Submit Response' })).toHaveProperty('disabled', true);
@@ -776,9 +781,9 @@ describe('DataRequestDetailClient authenticated fallback loading', () => {
     expect((await screen.findByRole('alert')).textContent).toContain('Could not confirm whether your quote was recorded');
     await waitFor(() => expect(screen.getByRole('button', { name: 'Submit Response' })).toHaveProperty('disabled', false));
     expect(screen.getByRole('textbox', { name: 'Proposal' })).toHaveProperty('value', 'Available dataset');
-    mocks.getDataRequestResponses.mockResolvedValue([savedQuote]);
+    mocks.getDataRequestResponses.mockResolvedValue([keyedQuote()]);
     fireEvent.click(screen.getByRole('button', { name: 'Check saved quotes' }));
-    expect((await screen.findByRole('status')).textContent).toContain('response-1');
+    expect((await screen.findByRole('status')).textContent).toContain(savedQuote.id);
     expect(mocks.submitDataRequestResponse).toHaveBeenCalledTimes(1);
   });
 
@@ -788,6 +793,122 @@ describe('DataRequestDetailClient authenticated fallback loading', () => {
     fillQuote();
     fireEvent.click(screen.getByRole('button', { name: 'Submit Response' }));
     expect((await screen.findByRole('alert')).textContent).toContain('Quote not recorded. Timeline is too long');
+  });
+
+  it.each(['legacy', 'unrelated', 'wrong request', 'wrong actor', 'duplicate', 'malformed'] as const)(
+    'keeps a lost submission unconfirmed when the readback is %s', async shape => {
+      mocks.submitDataRequestResponse.mockRejectedValue(new Error('Lost result'));
+      await renderSupplier();
+      mocks.getDataRequestResponses.mockImplementation(async () => {
+        const quote = keyedQuote();
+        switch (shape) {
+          case 'legacy': return [savedQuote];
+          case 'unrelated': return [{ ...quote, client_response_id: savedQuote.id }];
+          case 'wrong request': return [{ ...quote, request_id: 'other-request' }];
+          case 'wrong actor': return [{ ...quote, responder_id: 'other-seller' }];
+          case 'duplicate': return [quote, quote];
+          case 'malformed': return [{ ...quote, id: '' }];
+        }
+      });
+      fillQuote();
+      fireEvent.click(screen.getByRole('button', { name: 'Submit Response' }));
+      await waitFor(() => expect(mocks.getDataRequestResponses).toHaveBeenCalledTimes(2));
+      expect((await screen.findByRole('alert')).textContent).toContain('Could not confirm');
+      expect(screen.queryByText('Quote recorded')).toBeNull();
+      expect(screen.getByLabelText('Proposal')).toHaveProperty('value', 'Available dataset');
+      expect(mocks.submitDataRequestResponse).toHaveBeenCalledOnce();
+    },
+  );
+
+  it('only retries a lost command explicitly and with the exact original payload', async () => {
+    mocks.submitDataRequestResponse.mockRejectedValueOnce(new Error('Lost result'))
+      .mockImplementationOnce(async () => keyedQuote());
+    await renderSupplier();
+    fillQuote();
+    fireEvent.click(screen.getByRole('button', { name: 'Submit Response' }));
+    const submit = await screen.findByRole('button', { name: 'Submit Response' });
+    const first = mocks.submitDataRequestResponse.mock.calls[0][1];
+    const price = screen.getByLabelText('Proposed Price (USD)');
+    fireEvent.change(price, { target: { value: '125.' } });
+    expect(price).toHaveProperty('value', '125.');
+    expect(submit).toHaveProperty('disabled', true);
+    fireEvent.submit(submit.closest('form')!);
+    expect(mocks.submitDataRequestResponse).toHaveBeenCalledOnce();
+
+    fireEvent.change(price, { target: { value: '125' } });
+    fireEvent.click(submit);
+    await screen.findByText('Quote recorded');
+    expect(mocks.submitDataRequestResponse.mock.calls[1][1]).toBe(first);
+    expect(document.documentElement.outerHTML).not.toContain(first.client_response_id);
+    expect(window.location.href).not.toContain(first.client_response_id);
+    expect(JSON.stringify({ ...sessionStorage, ...localStorage })).not.toContain(first.client_response_id);
+  });
+
+  it('keeps entered strings on a hold and assigns a fresh key after editing a refused quote', async () => {
+    mocks.submitDataRequestResponse.mockRejectedValueOnce(responseFailure(400, { message: 'Proposal held for review' }))
+      .mockImplementationOnce(async () => keyedQuote());
+    await renderSupplier();
+    fillQuote();
+    const price = screen.getByLabelText('Proposed Price (USD)');
+    fireEvent.change(price, { target: { value: '125.' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Submit Response' }));
+    expect(price).toHaveProperty('value', '125.');
+    expect(mocks.submitDataRequestResponse).not.toHaveBeenCalled();
+    fireEvent.change(price, { target: { value: '00125.00' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Submit Response' }));
+    expect((await screen.findByRole('alert')).textContent).toContain('Proposal held for review');
+    expect(price).toHaveProperty('value', '00125.00');
+    expect(mocks.getDataRequestResponses).toHaveBeenCalledOnce();
+
+    fireEvent.change(screen.getByLabelText('Timeline'), { target: { value: ' 3 weeks ' } });
+    fireEvent.click(await screen.findByRole('button', { name: 'Submit Response' }));
+    await screen.findByText('Quote recorded');
+    const [first, second] = mocks.submitDataRequestResponse.mock.calls.map(call => call[1]);
+    expect(first.client_response_id).not.toBe(second.client_response_id);
+    expect(second.proposed_timeline).toBe('3 weeks');
+  });
+
+  it('preserves edits made during an in-flight write when the original is confirmed', async () => {
+    const post = deferred<ReturnType<typeof keyedQuote>>();
+    mocks.submitDataRequestResponse.mockReturnValue(post.promise);
+    await renderSupplier();
+    fillQuote();
+    fireEvent.click(screen.getByRole('button', { name: 'Submit Response' }));
+    fireEvent.change(screen.getByLabelText('Proposed Price (USD)'), { target: { value: '.' } });
+    await act(async () => { post.resolve(keyedQuote()); });
+    expect(screen.getByText('The submitted quote is saved. Any edits in the form are unsent.')).toBeTruthy();
+    expect(screen.getByLabelText('Proposed Price (USD)')).toHaveProperty('value', '.');
+    expect(screen.getByRole('button', { name: 'Submit Response' })).toHaveProperty('disabled', true);
+  });
+
+  it('keeps a backend command conflict unconfirmed even if readback contains the key', async () => {
+    mocks.submitDataRequestResponse.mockRejectedValue(responseFailure(409, 'Conflicting response already exists for this client_response_id'));
+    await renderSupplier();
+    fillQuote();
+    fireEvent.click(screen.getByRole('button', { name: 'Submit Response' }));
+    await screen.findByText('The service could not match this submission to its saved quote. Your entered quote is preserved.');
+    mocks.getDataRequestResponses.mockResolvedValue([keyedQuote()]);
+    fireEvent.click(screen.getByRole('button', { name: 'Check saved quotes' }));
+    await waitFor(() => expect(mocks.getDataRequestResponses).toHaveBeenCalledTimes(2));
+    expect(screen.queryByText('Quote recorded')).toBeNull();
+    expect(screen.getByLabelText('Proposal')).toHaveProperty('value', 'Available dataset');
+    expect(screen.getByRole('button', { name: 'Submit Response' })).toHaveProperty('disabled', true);
+    expect(mocks.submitDataRequestResponse).toHaveBeenCalledOnce();
+  });
+
+  it('retires the submission and draft on same-account session replacement without another POST', async () => {
+    const post = deferred<ReturnType<typeof keyedQuote>>();
+    mocks.submitDataRequestResponse.mockReturnValue(post.promise);
+    await renderSupplier();
+    fillQuote();
+    fireEvent.click(screen.getByRole('button', { name: 'Submit Response' }));
+    const signal = mocks.submitDataRequestResponse.mock.calls[0][2] as AbortSignal;
+    await act(async () => { advanceAuthSessionOwner(false); });
+    await act(async () => { post.resolve(keyedQuote()); });
+    expect(signal.aborted).toBe(true);
+    expect(screen.queryByText('Quote recorded')).toBeNull();
+    expect(screen.getByLabelText('Proposal')).toHaveProperty('value', '');
+    expect(mocks.submitDataRequestResponse).toHaveBeenCalledOnce();
   });
 
   it('renders an owner draft and its open action after the authenticated fetch succeeds', async () => {
@@ -962,7 +1083,7 @@ describe('DataRequestDetailClient authenticated fallback loading', () => {
     expect(screen.queryByRole('button', { name: 'Submit Response' })).toBeNull();
     await act(async () => { responsesRead.resolve([savedQuote]); });
     if (role === 'supplier') {
-      expect((await screen.findByRole('status')).textContent).toContain('Response ID: response-1 · Status: submitted');
+      expect((await screen.findByRole('status')).textContent).toContain(`Response ID: ${savedQuote.id} · Status: submitted`);
       expect(screen.getByText('responses received')).toBeTruthy();
       expect(screen.queryByText(/^\d+ responses?$/)).toBeNull();
       fillQuote();
@@ -1350,7 +1471,7 @@ describe('DataRequestDetailClient authenticated fallback loading', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Submit Response' }));
     cleanup();
     await act(async () => {
-      if (outcome === 'success') post.resolve(savedQuote);
+      if (outcome === 'success') post.resolve(keyedQuote());
       else post.reject(new Error('Lost result after departure'));
     });
     expect(mocks.getDataRequestResponses).toHaveBeenCalledTimes(1);
@@ -1445,7 +1566,7 @@ describe('DataRequestDetailClient authenticated fallback loading', () => {
     const request = makeOwnerRequest();
     render(<DataRequestDetailClient slug={request.slug} initialRequest={request} />);
     await act(async () => {});
-    await act(async () => { saved.resolve([savedQuote]); });
+    await act(async () => { saved.resolve([keyedQuote()]); });
     expect(screen.queryByRole('status')).toBeNull();
     expect(screen.getByRole('textbox', { name: 'Proposal' })).toHaveProperty('value', '');
     expect(mocks.submitDataRequestResponse).toHaveBeenCalledTimes(1);

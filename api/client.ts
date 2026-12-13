@@ -67,6 +67,7 @@ export type OwnedRequest = InternalAxiosRequestConfig & {
   _authOwner?: number;
   _authToken?: string | null;
   _retry?: boolean;
+  skipAuthReplay?: boolean;
   onAuthRefreshWait?: () => void;
 };
 
@@ -313,6 +314,7 @@ api.interceptors.response.use(
       !hasRecoveryRefresh() &&
       !originalRequest.url?.includes('/recovery/') &&
       !originalRequest._retry &&
+      !originalRequest.skipAuthReplay &&
       !originalRequest.url?.includes('/auth/refresh') &&
       originalRequest.url !== '/auth/logout' &&
       originalRequest.url !== '/newsletter-subscribe' &&

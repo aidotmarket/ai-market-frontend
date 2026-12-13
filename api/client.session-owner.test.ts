@@ -160,6 +160,19 @@ describe('real client/store deferred lifecycle fencing', () => {
     expect(post).not.toHaveBeenCalled();
   });
 
+  it('does not refresh or replay a refused Respond write', async () => {
+    const { api, post } = await setup();
+    const { submitDataRequestResponse } = await import('./data-requests');
+    const adapter = vi.fn<AxiosAdapter>(async config => { throw refusal(401, config); });
+    api.defaults.adapter = adapter;
+    await expect(submitDataRequestResponse('request-1', {
+      proposal: 'Synthetic dataset proposal',
+      client_response_id: '00000000-0000-4000-8000-000000000001',
+    })).rejects.toMatchObject({ response: { status: 401 } });
+    expect(adapter).toHaveBeenCalledOnce();
+    expect(post).not.toHaveBeenCalled();
+  });
+
   it.each(['hydrate', 'refreshAuth'] as const)('does not install late %s user data over a newer login', async method => {
     const { store, post, getMe, signIn } = await setup();
     post.mockResolvedValueOnce({ data: token('rotated') });
