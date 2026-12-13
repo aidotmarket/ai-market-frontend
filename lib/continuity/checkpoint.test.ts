@@ -1,0 +1,311 @@
+import { describe, expect, it, vi } from 'vitest';
+import {
+  clearRetiredCheckpoint, MAX_CHECKPOINT_BYTES, openCheckpoint, readRestoreCredential, type FlowScope,
+} from './checkpoint';
+import type { Action } from './state';
+
+const startedAt = 18_000_000;
+const hour = 3_600_000;
+const credential = '7a'.repeat(32);
+const key = new Uint8Array(32).fill(45);
+const listing: FlowScope = {
+  kind: 'listing', resourceId: '012-listing', destination: '/listings/synthetic-listing',
+  flowId: 'listing-flow', visitId: 'visit', generation: 'visit-generation',
+};
+const respond: FlowScope = {
+  kind: 'respond', resourceId: '12345678-1234-1234-1234-123456789abc',
+  destination: '/requests/12345678-1234-1234-1234-123456789abc',
+  flowId: 'respond-flow', visitId: 'visit', generation: 'visit-generation',
+};
+const response: Action = {
+  type: 'edit-response',
+  draft: { proposal: '  中文\nEspaña\t', proposedPrice: '0.', timeline: '  到期  ', open: true },
+};
+const question: Action = { type: 'edit-question', question: '  synthetic question 🧪\n' };
+
+function fixture(scope: FlowScope) {
+  let now = startedAt;
+  const entries = new Map<string, string>();
+  const storage = {
+    getItem: vi.fn((slot: string) => entries.get(slot) ?? null),
+    setItem: vi.fn((slot: string, value: string) => { entries.set(slot, value); }),
+    removeItem: vi.fn((slot: string) => { entries.delete(slot); }),
+  };
+  const grant = {
+    status: 'active' as const, scope, credential, accountId: null as string | null, sessionGeneration: 'session',
+    startedAt, expiresAt: startedAt + hour, minimumRevision: 0,
+  };
+  const authorization = vi.fn<Parameters<typeof openCheckpoint>[0]['authorization']>(() => grant);
+  const options = { storage, scope, authorization, now: () => now };
+  return {
+    entries, storage, grant, authorization, options,
+    setTime: (time: number) => { now = time; },
+    open: (mode: 'start' | 'restore' = 'start') => openCheckpoint(options, mode, credential, key),
+  };
+}
+
+function ready(result: ReturnType<typeof openCheckpoint>) {
+  expect(result.status).toBe('ready');
+  if (result.status !== 'ready') throw new Error(result.status);
+  return result.checkpoint;
+}
+
+function accept(checkpoint: ReturnType<typeof ready>, action: Action) {
+  const result = checkpoint.accept(action);
+  expect(result.status).toBe('accepted');
+  if (result.status !== 'accepted') throw new Error(result.status);
+  return result.snapshot;
+}
+
+function read(checkpoint: ReturnType<typeof ready>) {
+  const result = checkpoint.read();
+  expect(result).toMatchObject({ status: 'active', automaticSend: 'disarmed' });
+  if (result.status !== 'active') throw new Error(result.status);
+  return result.snapshot;
+}
+
+describe('sealed continuity checkpoint', () => {
+  it('restores every terminal outcome, order and the latest draft synchronously', () => {
+    const f = fixture(listing);
+    const cp = ready(f.open());
+    accept(cp, question);
+    accept(cp, { type: 'begin-turn' });
+    const answer = accept(cp, { type: 'finish-turn', ordinal: 1, result: { kind: 'answered', answer: '答复\n😊' } });
+    expect(read(ready(f.open('restore')))).toEqual(answer);
+    accept(cp, { type: 'edit-question', question: 'second' });
+    accept(cp, { type: 'begin-turn' });
+    accept(cp, { type: 'finish-turn', ordinal: 2, result: { kind: 'failed' } });
+    accept(cp, { type: 'edit-question', question: 'third' });
+    accept(cp, { type: 'begin-turn' });
+    accept(cp, { type: 'finish-turn', ordinal: 3, result: { kind: 'fallback', outcome: 'answer_unverified' } });
+    accept(cp, { type: 'edit-question', question: 'fourth' });
+    accept(cp, { type: 'begin-turn' });
+    const last = accept(cp, question);
+    const writes = f.storage.setItem.mock.calls.length;
+    expect(read(ready(f.open('restore')))).toEqual({
+      ...last, turns: [
+        { ordinal: 1, question: question.question, result: { kind: 'answered', answer: '答复\n😊' } },
+        { ordinal: 2, question: 'second', result: { kind: 'failed' } },
+        { ordinal: 3, question: 'third', result: { kind: 'fallback', outcome: 'answer_unverified' } },
+        { ordinal: 4, question: 'fourth', result: { kind: 'interrupted' } },
+      ],
+    });
+    expect(f.storage.setItem).toHaveBeenCalledTimes(writes);
+    expect(f.storage.removeItem).not.toHaveBeenCalled();
+    const [envelope] = f.entries.values();
+    expect(envelope).not.toMatch(/synthetic question|答复|fourth|second|answer_unverified|2d2d2d2d/);
+    const nonces = f.storage.setItem.mock.calls.map(([, raw]) => JSON.parse(raw).nonce);
+    expect(new Set(nonces).size).toBe(writes);
+  });
+
+  it('preserves empty/open and exact partial Respond fields independently of the listing', () => {
+    const f = fixture(respond);
+    const cp = ready(f.open());
+    const empty = accept(cp, { type: 'edit-response', draft: { proposal: '', proposedPrice: '', timeline: '', open: true } });
+    expect(read(ready(f.open('restore')))).toEqual(empty);
+    const partial = accept(cp, response);
+    const reload = ready(f.open('restore'));
+    expect(read(reload)).toEqual(partial);
+    expect(accept(reload, response)).toEqual(partial);
+    expect(f.entries.size).toBe(1);
+    expect(readRestoreCredential(f.storage, listing)).toEqual({ status: 'missing' });
+    expect([...f.entries.values()][0]).not.toContain('España');
+  });
+
+  it('fences interrupted and duplicate callbacks and restores recoverable text with an explicit draft revision', () => {
+    const f = fixture(listing);
+    const cp = ready(f.open());
+    accept(cp, question);
+    accept(cp, { type: 'begin-turn' });
+    const stop = accept(cp, { type: 'interrupt-turn', ordinal: 1 });
+    const finish: Action = { type: 'finish-turn', ordinal: 1, result: { kind: 'answered', answer: 'late result' } };
+    expect(cp.accept(finish)).toEqual({ status: 'invalid-transition' });
+    const reload = ready(f.open('restore'));
+    expect(reload.accept({ type: 'recover-question', ordinal: 1, draftRevision: 0 })).toEqual({ status: 'invalid-transition' });
+    expect(accept(reload, { type: 'recover-question', ordinal: 1, draftRevision: stop.draftRevision }))
+      .toMatchObject({ draft: { question: question.question }, draftRevision: stop.draftRevision + 1 });
+    accept(reload, { type: 'begin-turn' });
+    expect(reload.accept(finish)).toEqual({ status: 'invalid-transition' });
+    const complete: Action = { ...finish, ordinal: 2 };
+    accept(reload, complete);
+    expect(reload.accept(complete)).toEqual({ status: 'invalid-transition' });
+  });
+
+  it('does not consume valid reads and prevents stale writers sharing the same storage slot', () => {
+    const f = fixture(listing);
+    const original = ready(f.open());
+    const first = accept(original, question);
+    const a = ready(f.open('restore'));
+    const b = ready(f.open('restore'));
+    expect(read(b)).toEqual(first);
+    expect(read(a)).toEqual(first);
+    const second = accept(original, { type: 'edit-question', question: 'newer' });
+    expect(a.accept({ type: 'begin-turn' })).toEqual({ status: 'conflict' });
+    expect(b.discard()).toEqual({ status: 'revoked', cleanupPending: false });
+    expect(read(ready(f.open('restore')))).toEqual(second);
+    f.grant.minimumRevision = second.revision + 1;
+    expect(f.open('restore')).toEqual({ status: 'conflict' });
+    expect(original.read()).toEqual({ status: 'conflict' });
+    f.grant.minimumRevision = 0;
+    expect(original.accept(question)).toEqual({ status: 'conflict' });
+  });
+
+  it('requires a current matching grant and authenticates immutable scope and envelope', () => {
+    const f = fixture(listing);
+    accept(ready(f.open()), question);
+    const [slot, raw] = [...f.entries][0];
+    const restore = (scope: FlowScope, suppliedCredential = credential, suppliedKey = key) =>
+      openCheckpoint({ ...f.options, scope }, 'restore', suppliedCredential, suppliedKey);
+    for (const patch of [
+      { visitId: 'different' }, { generation: 'stale' }, { resourceId: 'other' },
+      { destination: '/listings/other' }, { flowId: 'another-flow' },
+      { kind: respond.kind, resourceId: respond.resourceId, destination: respond.destination },
+    ]) {
+      const wrong = { ...listing, ...patch } as FlowScope;
+      expect(restore(wrong)).toEqual({ status: 'denied' });
+      // Even if the caller supplies a matching grant with the same key, AEAD binds the original scope.
+      f.authorization.mockReturnValueOnce({ ...f.grant, scope: wrong });
+      if (wrong.flowId !== listing.flowId) f.entries.set(`ai-market:continuity:${wrong.flowId}`, raw);
+      expect(restore(wrong)).toEqual({ status: 'invalid-checkpoint' });
+    }
+    expect(restore({ ...listing, destination: '//evil.example' })).toEqual({ status: 'denied' });
+    expect(restore({ ...listing, destination: '/listings/synthetic-listing?response_id=none' })).toEqual({ status: 'denied' });
+    expect(restore(listing, 'not-a-credential')).toEqual({ status: 'denied' });
+    expect(restore(listing, '8a'.repeat(32))).toEqual({ status: 'denied' });
+    expect(restore(listing, credential, new Uint8Array(32))).toEqual({ status: 'invalid-checkpoint' });
+    f.authorization.mockReturnValueOnce({ status: 'unavailable' });
+    expect(f.open('restore')).toEqual({ status: 'unavailable' });
+    expect(readRestoreCredential(f.storage, listing)).toEqual({ status: 'found', credential });
+    const envelope = JSON.parse(raw);
+    for (const replacement of [
+      '{', JSON.stringify({ ...envelope, version: 2 }),
+      JSON.stringify({ ...envelope, nonce: '0'.repeat(48) }),
+      JSON.stringify({ ...envelope, ciphertext: 'AAA=' }),
+    ]) {
+      f.entries.set(slot, replacement);
+      expect(f.open('restore')).toEqual({ status: 'invalid-checkpoint' });
+      expect(f.entries.get(slot)).toBe(replacement);
+    }
+    expect(f.storage.removeItem).not.toHaveBeenCalled();
+  });
+
+  it('does not accept failed writes and allows retry of the same terminal event', () => {
+    const f = fixture(listing);
+    const cp = ready(f.open());
+    accept(cp, question);
+    const pending = accept(cp, { type: 'begin-turn' });
+    const finish: Action = { type: 'finish-turn', ordinal: 1, result: { kind: 'answered', answer: 'kept on retry' } };
+    f.storage.setItem.mockImplementationOnce(() => { throw new DOMException('Full', 'QuotaExceededError'); });
+    expect(cp.accept(finish)).toEqual({ status: 'storage-failed' });
+    expect(read(cp)).toEqual(pending);
+    expect(read(ready(f.open('restore')))).toMatchObject({ turns: [{ result: { kind: 'interrupted' } }] });
+    const done = accept(cp, finish);
+    expect(read(ready(f.open('restore')))).toEqual(done);
+    f.storage.getItem.mockImplementationOnce(() => { throw new Error('Storage off'); });
+    expect(f.open('restore')).toEqual({ status: 'storage-failed' });
+    expect(f.open()).toEqual({ status: 'exists' });
+    expect(f.entries.size).toBe(1);
+  });
+
+  it('fits the whole supported anonymous journey and rejects overflow atomically', () => {
+    const f = fixture(listing);
+    const cp = ready(f.open());
+    for (let i = 1; i <= 20; i++) {
+      accept(cp, { type: 'edit-question', question: `${i}:${'💬'.repeat(3997)}` });
+      accept(cp, { type: 'begin-turn' });
+      accept(cp, { type: 'finish-turn', ordinal: i, result: { kind: 'answered', answer: `${i}:${'📚'.repeat(4096)}` } });
+    }
+    const last = accept(cp, { type: 'edit-question', question: '問'.repeat(4000) });
+    expect(read(ready(f.open('restore')))).toEqual(last);
+    expect(cp.accept({ type: 'edit-question', question: 'x'.repeat(MAX_CHECKPOINT_BYTES + 1) }))
+      .toEqual({ status: 'capacity' });
+    expect(read(ready(f.open('restore')))).toEqual(last);
+  });
+
+  it('accepts the exact serialized capacity without losing the previous revision on overflow', () => {
+    const f = fixture(respond);
+    const cp = ready(f.open());
+    const draft = { proposal: '', proposedPrice: '0.', timeline: '', open: true };
+    const overhead = JSON.stringify({ kind: 'respond', revision: 1, draftRevision: 1, draft }).length;
+    draft.proposal = 'x'.repeat(MAX_CHECKPOINT_BYTES - overhead);
+    const full = accept(cp, { type: 'edit-response', draft });
+    expect(read(ready(f.open('restore')))).toEqual(full);
+    expect(cp.accept({ type: 'edit-response', draft: { ...draft, timeline: 'too large' } }))
+      .toEqual({ status: 'capacity' });
+    expect(read(ready(f.open('restore')))).toEqual(full);
+  });
+
+  it.each([listing, respond])('honors an earlier server deadline and rejects a rebased admission time ($kind)', scope => {
+    const f = fixture(scope);
+    const cp = ready(f.open());
+    const draft = accept(cp, scope.kind === 'listing' ? question : response).draft;
+    f.grant.expiresAt = startedAt + 100;
+    f.setTime(startedAt + 99);
+    expect(f.open('restore').status).toBe('ready');
+    f.grant.startedAt++;
+    expect(f.open('restore')).toEqual({ status: 'invalid-checkpoint' });
+    f.grant.startedAt--;
+    f.setTime(startedAt + 100);
+    expect(f.open('restore')).toEqual({ status: 'expired' });
+    expect(cp.read()).toEqual({ status: 'expired', unsentDraft: draft, cleanupPending: false });
+  });
+
+  it.each([listing, respond])('uses the original deadline, preserves only the live unsent draft and stays disarmed ($kind)', scope => {
+    const f = fixture(scope);
+    const cp = ready(f.open());
+    if (scope.kind === 'listing') {
+      accept(cp, question);
+      accept(cp, { type: 'begin-turn' });
+      accept(cp, { type: 'finish-turn', ordinal: 1, result: { kind: 'answered', answer: 'private history' } });
+    }
+    f.setTime(startedAt + hour - 1);
+    const last = accept(cp, scope.kind === 'listing' ? question : response);
+    // Even an erroneously extended server expiry cannot move the absolute cap.
+    f.grant.expiresAt += hour;
+    expect(read(ready(f.open('restore')))).toEqual(last);
+    f.setTime(startedAt + hour);
+    expect(f.open('restore')).toEqual({ status: 'expired' });
+    f.setTime(startedAt + hour + 1);
+    expect(f.open('restore')).toEqual({ status: 'expired' });
+    expect(cp.read()).toEqual({ status: 'expired', unsentDraft: last.draft, cleanupPending: false });
+    expect(cp.accept(scope.kind === 'listing' ? question : response)).toEqual({ status: 'expired' });
+    expect(f.entries.size).toBe(0);
+    f.authorization.mockReturnValue({ status: 'revoked' });
+    expect(cp.read()).toEqual({ status: 'revoked', cleanupPending: false });
+  });
+
+  it.each([listing, respond])('clears observed revocation earlier than the deadline ($kind)', scope => {
+    const f = fixture(scope);
+    const cp = ready(f.open());
+    accept(cp, scope.kind === 'listing' ? question : response);
+    f.authorization.mockReturnValueOnce({ status: 'unavailable' });
+    expect(cp.read()).toEqual({ status: 'unavailable' });
+    expect(f.entries.size).toBe(1);
+    f.authorization.mockReturnValue({ status: 'revoked' });
+    expect(f.open('restore')).toEqual({ status: 'revoked' });
+    expect(clearRetiredCheckpoint(f.options, credential)).toEqual({ status: 'cleared' });
+    expect(cp.read()).toEqual({ status: 'revoked', cleanupPending: false });
+    f.authorization.mockReturnValue(f.grant);
+    expect(cp.read()).toEqual({ status: 'revoked', cleanupPending: false });
+    expect(f.open('restore')).toEqual({ status: 'missing' });
+  });
+
+  it('releases the old document before a server-authorized binding change, then clears on account switch', () => {
+    const f = fixture(respond);
+    const anonymous = ready(f.open());
+    const latest = accept(anonymous, response);
+    anonymous.release();
+    f.grant.accountId = 'account-a';
+    f.grant.sessionGeneration = 'bound-session';
+    f.grant.minimumRevision = latest.revision;
+    const bound = ready(f.open('restore'));
+    expect(read(bound)).toEqual(latest);
+    expect(anonymous.read()).toEqual({ status: 'unavailable' });
+    f.grant.accountId = 'account-b';
+    f.storage.removeItem.mockImplementationOnce(() => { throw new Error('Storage off'); });
+    expect(bound.read()).toEqual({ status: 'revoked', cleanupPending: true });
+    f.grant.accountId = 'account-a';
+    expect(bound.read()).toEqual({ status: 'revoked', cleanupPending: false });
+    expect(f.open('restore')).toEqual({ status: 'missing' });
+  });
+});
