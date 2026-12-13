@@ -3,11 +3,13 @@
 import { Suspense, useState } from 'react';
 import type { MouseEventHandler } from 'react';
 import Link from 'next/link';
-import { useRouter, usePathname } from 'next/navigation';
+import { useRouter, usePathname, useSearchParams } from 'next/navigation';
 import { useAuthStore } from '@/store/auth';
 import NotificationCenter from '@/components/NotificationCenter';
 import { TermsSignUpLink } from '@/components/TermsSignUpLink';
 import NewsletterForm from '@/components/NewsletterForm';
+import { isRequestId } from '@/lib/buyer-request-publication';
+import { canonicalRequestResponsePath } from '@/lib/redirect';
 import { MARKETPLACE_LISTING_COVENANT_PATH, STANDARD_DATA_LICENCE_PATH } from '@/lib/publicLegalDocuments';
 
 const footerLinkSections = [
@@ -81,6 +83,30 @@ function SignUpAction({
   );
 }
 
+type SignInLinkProps = {
+  className: string;
+  onClick?: MouseEventHandler<HTMLAnchorElement>;
+};
+
+function RequestSignInLink({ requestId, ...props }: SignInLinkProps & { requestId: string }) {
+  const searchParams = useSearchParams();
+  const [responseId, duplicateResponseId] = searchParams?.getAll('response_id') ?? [];
+  const returnPath = canonicalRequestResponsePath(requestId, duplicateResponseId === undefined ? responseId : undefined);
+  const href = returnPath ? `/login?redirect=${encodeURIComponent(returnPath)}` : '/login';
+  return <Link href={href} {...props}>Sign in</Link>;
+}
+
+function SignInAction({ requestId, ...props }: SignInLinkProps & { requestId?: string }) {
+  const fallback = <Link href="/login" {...props}>Sign in</Link>;
+  if (!requestId || !isRequestId(requestId)) return fallback;
+
+  return (
+    <Suspense fallback={fallback}>
+      <RequestSignInLink requestId={requestId} {...props} />
+    </Suspense>
+  );
+}
+
 export function Layout({ children }: { children: React.ReactNode }) {
   const { user, isAuthenticated, logout } = useAuthStore();
   const router = useRouter();
@@ -88,6 +114,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const isKeystatic = pathname?.startsWith("/keystatic");
   const preserveTermsRedirect = pathname === '/legal/terms';
+  const requestId = pathname?.match(/^\/requests\/([^/]+)\/?$/)?.[1];
   const isAdminEmail = user?.email === 'max@ai.market';
 
   const handleLogout = async () => {
@@ -134,7 +161,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
                 </div>
               ) : (
                 <>
-                  <Link href="/login" className="text-sm text-gray-600 hover:text-gray-900">Sign in</Link>
+                  <SignInAction requestId={requestId} className="text-sm text-gray-600 hover:text-gray-900" />
                   <SignUpAction
                     preserveTermsRedirect={preserveTermsRedirect}
                     className="rounded-lg bg-[#3F51B5] px-4 py-2 text-sm font-medium text-white hover:bg-[#3545a0] transition-colors"
@@ -181,7 +208,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
                 </>
               ) : (
                 <>
-                  <Link href="/login" className="block px-2 py-2 text-sm text-gray-600 hover:text-gray-900" onClick={() => setMobileMenuOpen(false)}>Sign in</Link>
+                  <SignInAction requestId={requestId} className="block px-2 py-2 text-sm text-gray-600 hover:text-gray-900" onClick={() => setMobileMenuOpen(false)} />
                   <SignUpAction
                     preserveTermsRedirect={preserveTermsRedirect}
                     className="block px-2 py-2 text-sm text-[#3F51B5] font-medium"

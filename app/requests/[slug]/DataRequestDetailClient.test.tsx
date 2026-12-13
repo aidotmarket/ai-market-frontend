@@ -16,6 +16,7 @@ const mocks = vi.hoisted(() => ({
   auth: {
     user: null as User | null,
     isAuthenticated: false,
+    hydrated: true,
     token: null as string | null,
   },
   routerPush: vi.fn(),
@@ -548,23 +549,27 @@ describe('DataRequestDetailClient authenticated fallback loading', () => {
     expect(await screen.findByText(/being checked/)).toBeTruthy();
   });
 
-  it('offers sign-in continuation by connector draft ID when the anonymous request is unknown', async () => {
-    vi.stubEnv('NEXT_PUBLIC_BUYER_REQUEST_ANONYMIZATION_ENABLED', 'true');
+  it.each(['false', 'true'])('keeps the existing signed-out draft behavior without a response ID when anonymization is %s', async (flag) => {
+    vi.stubEnv('NEXT_PUBLIC_BUYER_REQUEST_ANONYMIZATION_ENABLED', flag);
     mocks.auth.user = null;
     mocks.auth.isAuthenticated = false;
     mocks.getDataRequest.mockRejectedValue(responseFailure(404, 'Request not found'));
+    window.history.replaceState(null, '', `/requests/${connectorDraftId}`);
     render(<DataRequestDetailClient slug={connectorDraftId} initialRequest={null} />);
-    const link = await screen.findByRole('link', { name: 'Sign in to continue' });
-    expect(link.getAttribute('href')).toBe(`/login?redirect=%2Frequests%2F${connectorDraftId}`);
+    await screen.findByRole('heading', { name: 'Request not found' });
+    const link = screen.queryByRole('link', { name: 'Sign in to continue' });
+    expect(link?.getAttribute('href') ?? null).toBe(flag === 'true' ? `/login?redirect=%2Frequests%2F${connectorDraftId}` : null);
+    expect(screen.getByRole('link', { name: 'Browse Requests' }).getAttribute('href')).toBe('/requests');
     expect(mocks.getDataRequestResponses).not.toHaveBeenCalled();
   });
 
   it.each([
-    ['a valid', '00000000-0000-4000-8000-000000000002', '?response_id=00000000-0000-4000-8000-000000000002'],
-    ['an invalid', 'not-a-uuid', ''],
-    ['a duplicate', '00000000-0000-4000-8000-000000000002&response_id=00000000-0000-4000-8000-000000000003', ''],
-  ])('builds the sign-in return target for %s response ID', async (_label, responseQuery, expectedQuery) => {
-    vi.stubEnv('NEXT_PUBLIC_BUYER_REQUEST_ANONYMIZATION_ENABLED', 'true');
+    ['false', 'a valid', '00000000-0000-4000-8000-000000000002', '?response_id=00000000-0000-4000-8000-000000000002'],
+    ['true', 'a valid', '00000000-0000-4000-8000-000000000002', '?response_id=00000000-0000-4000-8000-000000000002'],
+    ['true', 'an invalid', 'not-a-uuid', ''],
+    ['true', 'a duplicate', '00000000-0000-4000-8000-000000000002&response_id=00000000-0000-4000-8000-000000000003', ''],
+  ])('builds the sign-in return target with anonymization %s and %s response ID', async (flag, _label, responseQuery, expectedQuery) => {
+    vi.stubEnv('NEXT_PUBLIC_BUYER_REQUEST_ANONYMIZATION_ENABLED', flag);
     mocks.auth.user = null;
     mocks.auth.isAuthenticated = false;
     mocks.getDataRequest.mockRejectedValue(responseFailure(404, 'Request not found'));
@@ -572,7 +577,7 @@ describe('DataRequestDetailClient authenticated fallback loading', () => {
     window.history.replaceState(null, '', `${requestPath}?response_id=${responseQuery}&search=50%25+discount`);
     render(<DataRequestDetailClient slug={connectorDraftId} initialRequest={null} />);
 
-    const link = await screen.findByRole('link', { name: 'Sign in to continue' });
+    const link = await screen.findByRole('link', { name: expectedQuery ? 'Sign in' : 'Sign in to continue' });
     const loginUrl = new URL(link.getAttribute('href')!, window.location.origin);
     const redirect = loginUrl.searchParams.get('redirect');
     expect(loginUrl.pathname).toBe('/login');

@@ -5,18 +5,24 @@ import React from 'react';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 import DataRequestDetailClient from './DataRequestDetailClient';
+import LoginForm from '@/app/login/LoginForm';
 import { useAuthStore } from '@/store/auth';
 import { advanceAuthSessionOwner } from '@/lib/auth-session-owner';
 import type { DataRequestDetail, User } from '@/types';
 const mocks = vi.hoisted(() => ({ get: vi.fn(), responses: vi.fn(), selector: vi.fn(), history: vi.fn(), send: vi.fn(), quote: vi.fn(), renew: vi.fn(), suppressOwnerNotification: false }));
+const navigation = vi.hoisted(() => ({ push: vi.fn(), replace: vi.fn() }));
 vi.mock('@/api/data-requests', async () => ({
   ...await vi.importActual<typeof import('@/api/data-requests')>('@/api/data-requests'), getDataRequest: mocks.get, getDataRequestResponses: mocks.responses, getRequestThreadSelector: mocks.selector, getRequestThreadMessages: mocks.history, sendRequestThreadMessage: mocks.send, reconcileRequestThreadMessage: vi.fn(), submitDataRequestResponse: mocks.quote, renewDataRequest: mocks.renew, updateDataRequest: vi.fn(), publishDataRequest: vi.fn(), deleteDataRequest: vi.fn(), confirmDataRequestPublication: vi.fn(), withdrawDataRequestPublication: vi.fn() }));
 vi.mock('@/lib/auth-session-owner', async original => {
   const actual = await original<typeof import('@/lib/auth-session-owner')>();
   return { ...actual, subscribeAuthSessionOwner: (listener: () => void) => actual.subscribeAuthSessionOwner(() => { if (!mocks.suppressOwnerNotification) listener(); }) };
 });
+vi.mock('@/api/connector-oauth', async original => ({
+  ...await original<typeof import('@/api/connector-oauth')>(),
+  getConnectorStatus: vi.fn().mockResolvedValue(false),
+}));
 vi.mock('next/navigation', () => ({
-  useRouter: () => ({ push: vi.fn() }),
+  useRouter: () => navigation,
   useSearchParams: () => {
     const search = React.useSyncExternalStore(listener => {
       window.addEventListener('popstate', listener);
@@ -30,6 +36,10 @@ vi.mock('@/components/Toast', () => ({ useToast: () => ({ toast: vi.fn() }) }));
 const request = { id: 'request', slug: 'example', buyer_id: 'buyer', title: 'Buyer data request', description: 'Public safe request description', status: 'open', urgency: 'normal', categories: [], format_preferences: [], currency: 'USD', created_at: '2026-11-07T00:00:00Z', response_count: 1, provenance_requirements: null, published_at: null, price_range_min: null, price_range_max: null, updated_at: null, buyer_display_name: 'Buyer' } satisfies DataRequestDetail;
 const response = { id: 'response', request_id: 'request', proposal: 'An existing nonbinding quote', status: 'submitted', created_at: '2026-11-07T00:00:00Z' };
 const history = { contract: 'request-thread-v1', request_id: 'request', response_id: 'response', can_send: true, items: [], next_cursor: null };
+const requestId = '00000000-0000-4000-8000-000000000001';
+const responseId = '00000000-0000-4000-8000-000000000002';
+const returnPath = `/requests/${requestId}?response_id=${responseId}`;
+const { login, hydrated } = useAuthStore.getState();
 beforeEach(() => {
   vi.clearAllMocks(); mocks.suppressOwnerNotification = false; window.history.replaceState({}, '', '/requests/example'); advanceAuthSessionOwner();
   useAuthStore.setState({ user: { id: 'buyer', role: 'buyer' } as User, token: 'synthetic', isAuthenticated: true });
@@ -37,7 +47,129 @@ beforeEach(() => {
   mocks.selector.mockResolvedValue({ contract: 'request-thread-v1', request_id: 'request', side: 'buyer', availability: 'enabled', threads: [{ response_id: 'response', can_send: true }] });
   mocks.history.mockResolvedValue(history); mocks.send.mockImplementation((_r, c) => Promise.resolve({ contract: 'request-thread-v1', request_id: 'request', response_id: c.response_id, client_message_nonce: c.client_message_nonce, command_digest: 'a'.repeat(64), event_id: 'event', state: 'sent', message: { request_id: 'request', response_id: c.response_id, id: 'safe', role: 'seller', content: 'Approved private message' } }));
 });
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  useAuthStore.setState({ login, hydrated });
+  vi.unstubAllEnvs();
+});
+
+it.each([
+  ['false', 'buyer', 'sign-in gate'],
+  ['false', 'non-participant', 'sign-in gate'],
+  ['true', 'buyer', 'sign-in gate'],
+  ['true', 'non-participant', 'sign-in gate'],
+  ['true', 'buyer', 'public request'],
+])('returns from sign-in with anonymization %s for a %s landing on the %s', async (flag, viewer, landingPage) => {
+  vi.stubEnv('NEXT_PUBLIC_BUYER_REQUEST_ANONYMIZATION_ENABLED', flag);
+  const savedRequest = { ...request, id: requestId };
+  const initialRequest = landingPage === 'public request' ? savedRequest : null;
+  const savedResponse = { ...response, id: responseId, request_id: requestId };
+  const message = 'Private reply from the responding seller';
+  const isParticipant = viewer === 'buyer';
+  mocks.get.mockResolvedValue(savedRequest);
+  mocks.responses.mockResolvedValue(isParticipant ? [savedResponse] : []);
+  if (isParticipant) {
+    mocks.selector.mockResolvedValue({ contract: 'request-thread-v1', request_id: requestId, side: 'buyer', availability: 'enabled', threads: [{ response_id: responseId, can_send: true }] });
+    mocks.history.mockResolvedValue({ ...history, request_id: requestId, response_id: responseId, items: [{ id: 'message', role: 'seller', content: message }] });
+  } else {
+    mocks.selector.mockRejectedValue({ response: { status: 403 } });
+  }
+  useAuthStore.setState({
+    user: null, token: null, isAuthenticated: false, hydrated: false,
+    login: async () => {
+      advanceAuthSessionOwner();
+      useAuthStore.setState({ user: { id: viewer, role: 'buyer' } as User, token: 'synthetic', isAuthenticated: true });
+      return { requiresTwoFactor: false };
+    },
+  });
+  window.history.replaceState(null, '', `${returnPath}&search=50%25+discount`);
+
+  const landing = render(<DataRequestDetailClient slug={requestId} initialRequest={initialRequest} />);
+  expect(screen.queryByRole('heading', { name: 'Sign in to see this response' })).toBeNull();
+  if (initialRequest) {
+    expect(screen.getByRole('heading', { name: savedRequest.title })).toBeTruthy();
+  }
+  await act(async () => { useAuthStore.setState({ hydrated: true }); });
+
+  const signIn = await screen.findByRole('link', { name: 'Sign in' });
+  expect(screen.getByRole('heading', { name: 'Sign in to see this response' })).toBeTruthy();
+  expect(screen.getByText('Use the account that received the email.')).toBeTruthy();
+  expect(screen.queryByRole('heading', { name: 'Request not found' })).toBeNull();
+  if (initialRequest) {
+    expect(screen.getByRole('heading', { name: savedRequest.title })).toBeTruthy();
+    expect(screen.getByText(savedRequest.description)).toBeTruthy();
+    expect(mocks.get).toHaveBeenCalledExactlyOnceWith(requestId);
+  } else {
+    expect(screen.queryByText(savedRequest.title)).toBeNull();
+    expect(screen.queryByText(savedRequest.description)).toBeNull();
+    expect(screen.queryByText(`by ${savedRequest.buyer_display_name}`)).toBeNull();
+    expect(mocks.get).not.toHaveBeenCalled();
+  }
+  expect(screen.queryByText(savedResponse.proposal)).toBeNull();
+  expect(mocks.responses).not.toHaveBeenCalled();
+  expect(mocks.selector).not.toHaveBeenCalled();
+  const loginHref = `/login?redirect=${encodeURIComponent(returnPath)}`;
+  expect(signIn.getAttribute('href')).toBe(loginHref);
+  const loginLink = initialRequest ? screen.getByRole('link', { name: 'Log in to Respond' }) : signIn;
+  expect(loginLink.getAttribute('href')).toBe(loginHref);
+
+  landing.unmount();
+  window.history.replaceState(null, '', loginLink.getAttribute('href')!);
+  const loginPage = render(<LoginForm />);
+  fireEvent.change(screen.getByLabelText('Email'), { target: { value: 'buyer@example.test' } });
+  fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'synthetic-password' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Log in' }));
+  await waitFor(() => expect(navigation.replace).toHaveBeenLastCalledWith(returnPath));
+
+  loginPage.unmount();
+  window.history.replaceState(null, '', navigation.replace.mock.lastCall![0]);
+  await act(async () => { render(<DataRequestDetailClient slug={requestId} initialRequest={initialRequest} />); });
+  expect(mocks.selector).toHaveBeenCalledWith(requestId, responseId);
+  expect(screen.queryByRole('heading', { name: 'Sign in to see this response' })).toBeNull();
+  if (isParticipant) {
+    expect(await screen.findByText(savedResponse.proposal)).toBeTruthy();
+    expect(await screen.findByText(message)).toBeTruthy();
+    expect(screen.getByRole('combobox', { name: 'Response for private conversation' })).toHaveProperty('value', responseId);
+    expect(mocks.history).toHaveBeenCalledWith(requestId, responseId);
+  } else {
+    expect(screen.queryByText(savedResponse.proposal)).toBeNull();
+    expect(screen.queryByRole('heading', { name: 'Private conversation' })).toBeNull();
+    expect(mocks.history).not.toHaveBeenCalled();
+  }
+});
+
+it.each([true, false])('waits for response-link session restoration when the resolved authentication is %s', async (isAuthenticated) => {
+  vi.stubEnv('NEXT_PUBLIC_BUYER_REQUEST_ANONYMIZATION_ENABLED', 'true');
+  useAuthStore.setState({ user: null, token: null, isAuthenticated: false, hydrated: false });
+  window.history.replaceState(null, '', returnPath);
+  mocks.get.mockResolvedValue({ ...request, id: requestId });
+
+  render(<DataRequestDetailClient slug={requestId} initialRequest={null} />);
+  expect(screen.getByRole('status', { name: 'Loading request' })).toBeTruthy();
+  expect(screen.queryByRole('heading')).toBeNull();
+  expect(screen.queryByRole('link', { name: 'Sign in' })).toBeNull();
+  expect(mocks.get).not.toHaveBeenCalled();
+  expect(mocks.responses).not.toHaveBeenCalled();
+  expect(mocks.selector).not.toHaveBeenCalled();
+
+  act(() => {
+    useAuthStore.setState({
+      hydrated: true,
+      isAuthenticated,
+      user: isAuthenticated ? { id: 'buyer', role: 'buyer' } as User : null,
+      token: isAuthenticated ? 'synthetic' : null,
+    });
+  });
+
+  if (isAuthenticated) {
+    expect(await screen.findByRole('heading', { name: request.title })).toBeTruthy();
+    expect(mocks.get).toHaveBeenCalledExactlyOnceWith(requestId);
+    expect(screen.queryByRole('link', { name: 'Sign in' })).toBeNull();
+  } else {
+    expect(screen.getByRole('heading', { name: 'Sign in to see this response' })).toBeTruthy();
+    expect(mocks.get).not.toHaveBeenCalled();
+  }
+});
 
 it('renews an expired request and reloads the permissions for its existing conversation', async () => {
   const expired = { ...request, status: 'expired' } satisfies DataRequestDetail;
