@@ -1,5 +1,4 @@
 // @vitest-environment jsdom
-import {createHash} from 'node:crypto';
 import {act,cleanup,fireEvent,render,screen,waitFor} from '@testing-library/react';
 import {afterEach,beforeEach,expect,it,vi} from 'vitest';
 import SellerPublication from './SellerPublication';
@@ -155,20 +154,25 @@ it('waits for preparation recovery and forwards the signed preparation on the we
   } finally {get.mockRestore();}
 });
 
-it.each([false,true])('requires a signed preparation from the seller controls for a licensed successor (sample amendment %s)',async(sampleAmendment)=>{
+it.each(['description', 'sample signed separately', 'sample with licence carry'])('publishes the licensed successor after preparation (%s)',async(kind)=>{
+  const sampleAmendment = kind !== 'description';
+  const carries = kind === 'sample with licence carry';
   const {publishListing}=await vi.importActual<typeof import('@/api/sellerListingPublication')>('@/api/sellerListingPublication');
   useAuthStore.setState({user:{id:id(99)} as User,token:'synthetic-session'});
   vi.mocked(useSellerSwitches).mockReturnValue({seller:true,bulk:true,effects:true});
   const fixture=instrument();
+  const reviewHash = 'd'.repeat(64);
   const row={...fixture,binding:{...fixture.binding,base_version_id:id(53),
-    ...(sampleAmendment ? {sample_set_hash:createHash('sha256').update('{"decision":"none"}').digest('hex')} : {})},
+    ...(sampleAmendment ? {sample_set_hash:reviewHash} : {})},
     license_selection:{...fixture.license_selection,identity_version:2}};
   const named: ApprovalReceipt={
     ...approval,id:row.binding.approval_id,draft_id:row.binding.draft_id,draft_version:row.binding.draft_version,
-    render_hash:hash,review_hash:hash,base_listing_version_id:id(53),license_selection:row.license_selection,
-    ...(sampleAmendment?{sample_amendment:{purpose:'sample_amendment',state_action_id:id(55),decision:'none',before:[],after:[],ai_preview:{consent_revision:0,enabled:false,grant_ids:[],profile:null}}}:{}),
+    render_hash:hash,review_hash:reviewHash,base_listing_version_id:id(53),license_selection:row.license_selection,
+    ...(sampleAmendment?{sample_amendment:{purpose:'sample_amendment',state_action_id:id(55),decision:'member_files',before:[],
+      after:[{index:0,asset_id:id(54),sha256:hash}],ai_preview:{consent_revision:0,enabled:false,grant_ids:[],profile:null}}}:{}),
   };
   const signed={...row,status:'signed' as const,signing_required:false,acceptance_id:id(20),signed_coverage_hash:hash};
+  const carry = {source_version_id: id(53), source_acceptance_id: signed.acceptance_id};
   vi.mocked(signInstruments).mockResolvedValue([signed]);
   vi.spyOn(nativeClient,'get').mockImplementation(async path=>{
     if(path==='/seller-workspace/listing-preparation')throw notFound;
@@ -176,9 +180,11 @@ it.each([false,true])('requires a signed preparation from the seller controls fo
     throw notFound;
   });
   const post=vi.spyOn(nativeClient,'post').mockImplementation(async path=>{
-    if(path==='/seller-workspace/listing-preparation')return {data:row};
+    if(path==='/seller-workspace/listing-preparation')return {data:carries
+      ? {...signed, binding: {...row.binding, licence_carry: carry}} : row};
     if(path==='/seller-workspace/listing-publication')return {data:{...publication,id:id(50),
-      ...(sampleAmendment?{purpose:'sample_amendment'}:{}),approval_id:named.id,listing_id:row.binding.listing_id,listing_version_id:row.binding.version_id,
+      ...(sampleAmendment?{purpose:'sample_amendment'}:{}),...(carries ? {licence_carry: carry} : {}),
+      approval_id:named.id,listing_id:row.binding.listing_id,listing_version_id:row.binding.version_id,
       review_hash:named.review_hash,render_hash:named.render_hash,published_at:'2026-10-01T00:00:00Z'}};
     throw Error(`Unexpected POST ${path}`);
   });
@@ -192,10 +198,15 @@ it.each([false,true])('requires a signed preparation from the seller controls fo
   fireEvent.click(publish);
   expect(post).not.toHaveBeenCalled();
   fireEvent.click(prepare);
-  const sign=await screen.findByRole<HTMLButtonElement>('button',{name:'Sign licence'});
-  expect(publish.disabled).toBe(true);
-  expect(sign.disabled).toBe(false);
-  fireEvent.click(sign);
+  if (carries) {
+    await screen.findByText('Your existing licence acceptance covers this sample change.');
+    expect(vi.mocked(signInstruments)).not.toHaveBeenCalled();
+  } else {
+    const sign=await screen.findByRole<HTMLButtonElement>('button',{name:'Sign licence'});
+    expect(publish.disabled).toBe(true);
+    expect(sign.disabled).toBe(false);
+    fireEvent.click(sign);
+  }
   await waitFor(()=>expect(publish.disabled).toBe(false));
   fireEvent.click(publish);
   await screen.findByText(/published and available/);

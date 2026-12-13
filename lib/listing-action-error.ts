@@ -103,6 +103,9 @@ export function sampleAmendmentError(error: unknown, fallback: string): string {
     case 'sample_set_unchanged': return 'The resulting free sample is unchanged. Choose a different set, replace a copy, or remove the sample.';
     case 'sample_selection_changed': return 'A selected sample is unavailable. Upload a local copy again or remove it from the sample.';
     case 'sample_consent_changed': return 'AI preview consent changed. Review the current consent and choose the audience again.';
+    case 'listing_language_conflicts_with_unchanged_copy': return 'The published description already has an approved original listing language. Select and save that language, or return to the listing to start a fresh sample draft.';
+    case 'draft_expired': return 'This sample draft expired. Open a fresh sample draft from the listing.';
+    case 'draft_required': return 'This sample draft can no longer be used. Open a fresh sample draft from the listing.';
     case 'draft_conflict':
     case 'draft_superseded': return 'Your private draft changed. Reload it before continuing.';
     default: return fallback;

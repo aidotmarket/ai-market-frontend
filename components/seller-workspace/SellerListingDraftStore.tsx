@@ -312,13 +312,13 @@ export function useSampleAmendmentDraft(draftId: string) {
     return () => controller.abort();
   }, [draftId, retry]);
 
-  async function saveSamples(indices: number[]) {
+  async function saveSamples(indices: number[], language?: ListingDraftContent['listing_language']) {
     const baseline = current.current;
     const signal = lifetime.current?.signal;
     if (!baseline || !signal || signal.aborted) throw new DraftNotLoadedError();
-    const key = JSON.stringify([baseline.version, indices]);
+    const key = JSON.stringify([baseline.version, indices, language]);
     if (request.current?.key !== key) request.current = {key, id: crypto.randomUUID()};
-    const saved = await saveSampleAmendment(baseline, indices, request.current.id, signal);
+    const saved = await saveSampleAmendment(baseline, indices, request.current.id, signal, language);
     signal.throwIfAborted();
     current.current = saved;
     setDraft(saved);
@@ -333,6 +333,7 @@ export function useSampleAmendmentDraft(draftId: string) {
     signal.throwIfAborted();
     if (saved.version !== baseline.version + 1 || saved.listing_id !== baseline.listing_id ||
         saved.base_listing_version_id !== baseline.base_listing_version_id ||
+        saved.content.listing_language !== baseline.content.listing_language ||
         saved.content.sample_decision !== baseline.content.sample_decision ||
         JSON.stringify(saved.content.sample_object_indices) !== JSON.stringify(baseline.content.sample_object_indices)) {
       throw new DraftChangedError();

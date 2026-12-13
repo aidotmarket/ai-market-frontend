@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import {cleanup,fireEvent,render,screen,within} from '@testing-library/react';
 import {afterEach,beforeEach,expect,it,vi} from 'vitest';
+import {AxiosError} from 'axios';
 import SellerPublications from './SellerPublications';
 import {fetchSummaryPreview} from '@/lib/api';
 import {readListingDocuments} from '@/api/listingDocuments';
@@ -12,7 +13,7 @@ vi.mock('@/api/share',()=>({fetchListingShare:vi.fn(),updateListingShareCaption:
 import {preview} from '@/tests/summaryFixture';
 vi.mock('@/lib/api',()=>({fetchSummaryPreview:vi.fn()}));
 const api=vi.hoisted(()=>({readPublicationPage:vi.fn(),setPublicationVisibility:vi.fn(),stageSampleAmendment:vi.fn()}));vi.mock('@/api/sellerListingPublication',()=>api);
-afterEach(()=>{cleanup();vi.unstubAllEnvs();});beforeEach(()=>vi.resetAllMocks());
+afterEach(()=>{cleanup();sessionStorage.clear();vi.unstubAllEnvs();});beforeEach(()=>vi.resetAllMocks());
 
 const publishedListing = {
   id: 'publication-receipt', listing_id: 'marketplace-listing', listing_version_id: 'listing-version',
@@ -157,4 +158,30 @@ it('opens an explicit amendment for a paused listing only when the backend capab
   await screen.findByRole('button', {name:'Change free sample'});
   expect(api.stageSampleAmendment).toHaveBeenCalledWith(paused, expect.any(String), expect.any(AbortSignal));
   expect(onAmendment).toHaveBeenCalledWith('sample-draft');
+});
+
+it.each(['STALE_BASE_VERSION', 'DRAFT_EXPIRED'])('reuses an uncertain stage through reload and replaces a definitively refused request (%s)', async code => {
+  api.readPublicationPage.mockResolvedValue({page:0,has_more:false,items:[publishedListing]});
+  api.stageSampleAmendment.mockRejectedValueOnce(new AxiosError('Lost response', 'ERR_NETWORK'))
+    .mockRejectedValueOnce(new AxiosError(code, undefined, undefined, undefined, {status:409,data:{detail:code}} as never))
+    .mockResolvedValueOnce({draft_id:'fresh-draft'});
+  const onAmendment = vi.fn();
+  const open = () => render(<SellerPublications active enabled sampleAmendmentsAvailable onAmendment={onAmendment} />);
+  const stage = async () => fireEvent.click(await screen.findByRole('button', {name:'Change free sample'}));
+  const first = open();
+  await stage();
+  await screen.findByRole('alert');
+  const originalId = api.stageSampleAmendment.mock.calls[0][1];
+  first.unmount();
+  const second = open();
+  await stage();
+  await screen.findByRole('alert');
+  expect(api.stageSampleAmendment.mock.calls[1][1]).toBe(originalId);
+  second.unmount();
+  open();
+  await stage();
+  await screen.findByRole('button', {name:'Change free sample'});
+  expect(api.stageSampleAmendment.mock.calls[2][0].listing_version_id).toBe(publishedListing.listing_version_id);
+  expect(api.stageSampleAmendment.mock.calls[2][1]).not.toBe(originalId);
+  expect(onAmendment).toHaveBeenCalledExactlyOnceWith('fresh-draft');
 });

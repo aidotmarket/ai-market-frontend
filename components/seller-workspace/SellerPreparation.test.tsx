@@ -2,10 +2,10 @@
 import {afterEach,beforeEach,expect,it,vi} from 'vitest';
 import {act,cleanup,fireEvent,render,screen,waitFor} from '@testing-library/react';
 import axios from 'axios';
-import {createHash} from 'node:crypto';
 import SellerPreparation from './SellerPreparation';
 vi.mock('@/components/CompanySignIn',()=>({default:()=> <button>Company sign-in</button>}));
 import {nativeClient,nativeSession} from '@/api/connector-seller-settings';
+import {lookupPreparation, preparationRequest, prepareListing} from '@/api/sellerListingPreparation';
 import {useAuthStore} from '@/store/auth';
 import {instrument,id,hash} from '@/tests/fixtures/seller-authority';
 import type {ApprovalReceipt} from '@/api/sellerListingReview';
@@ -231,11 +231,11 @@ it.each(['identity','logout','unmount'])('cancels pending signing on %s',async c
 
 it.each([true, false])('uses C3 licence carry when supplied and the signing panel otherwise: %s', async carries => {
   const amendment: ApprovalReceipt = {...approval, base_listing_version_id: id(71), sample_amendment: {
-    purpose: 'sample_amendment', state_action_id: id(70), decision: 'none', before: [], after: [],
+    purpose: 'sample_amendment', state_action_id: id(70), decision: 'member_files',
+    before: [], after: [{index: 0, asset_id: id(72), sha256: hash}],
     ai_preview: {enabled: false, consent_revision: 0, grant_ids: [], profile: null},
   }};
-  const sample_set_hash = createHash('sha256').update('{"decision":"none"}').digest('hex');
-  const binding = {...row.binding, base_version_id: id(71), sample_set_hash};
+  const binding = {...row.binding, base_version_id: id(71), sample_set_hash: amendment.review_hash};
   const current = carries ? {...signedRow, binding: {...binding,
     licence_carry: {source_version_id: id(71), source_acceptance_id: signedRow.acceptance_id}}} : {...row, binding};
   mockReads(true).mockImplementation(async path => {
@@ -253,4 +253,18 @@ it.each([true, false])('uses C3 licence carry when supplied and the signing pane
     expect(await screen.findByRole('region', {name:'Workspace batch licence signing'})).toBeTruthy();
   }
   expect(changed).toHaveBeenLastCalledWith(current);
+});
+
+it('rejects a preparation whose amendment digest differs from the approved review on both reads and writes', async () => {
+  const amendment: ApprovalReceipt = {...approval, base_listing_version_id: id(71), sample_amendment: {
+    purpose: 'sample_amendment', state_action_id: id(70), decision: 'member_files',
+    before: [], after: [{index: 0, asset_id: id(72), sha256: hash}],
+    ai_preview: {enabled: false, consent_revision: 0, grant_ids: [], profile: null},
+  }};
+  const wrongDigest = {...row, binding: {...row.binding, base_version_id: id(71), sample_set_hash: 'd'.repeat(64)}};
+  vi.spyOn(nativeClient, 'get').mockResolvedValueOnce({data: wrongDigest});
+  vi.spyOn(nativeClient, 'post').mockResolvedValueOnce({data: wrongDigest});
+  const signal = new AbortController().signal;
+  await expect(lookupPreparation(amendment, signal)).rejects.toThrow('INVALID_PREPARATION');
+  await expect(prepareListing(preparationRequest(amendment), amendment, signal)).rejects.toThrow('INVALID_PREPARATION');
 });

@@ -906,6 +906,7 @@ describe('published sample amendments in Seller Workspace', () => {
 
   beforeEach(() => {
     vi.resetAllMocks();
+    sessionStorage.clear();
     window.history.replaceState(null, '', '/dashboard/seller-workspace?draft_id=2d48e8aa-d754-4407-a207-dd5fdf0be97a');
     useAuthStore.setState({user: {id: 'sample-owner'} as User, token: 'sample-token'});
     sellerWorkspaceApi.getSellerWorkspaceCapabilities.mockResolvedValue(capabilities);
@@ -1033,7 +1034,7 @@ describe('published sample amendments in Seller Workspace', () => {
     });
     await waitFor(() => expect(review.disabled).toBe(false));
     expect(draftsApi.saveSampleAmendment).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining({version: 2}), [0, 1], expect.any(String), expect.any(AbortSignal),
+      expect.objectContaining({version: 2}), [0, 1], expect.any(String), expect.any(AbortSignal), undefined,
     );
 
     first.unmount();

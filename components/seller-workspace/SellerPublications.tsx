@@ -1,5 +1,6 @@
 'use client';
 import Link from 'next/link';
+import axios from 'axios';
 import ListingDocumentsEditor from '@/components/listing/ListingDocumentsEditor';
 import {useEffect,useMemo,useRef,useState} from 'react';
 import {readPublicationPage,stageSampleAmendment,type PublicationPage,type PublicationReceipt} from '@/api/sellerListingPublication';
@@ -51,16 +52,22 @@ export default function SellerPublications({active,enabled,refresh=0,onRefreshOw
       } catch { /* Reuse the in-memory key while this view is mounted. */ }
       stageRequest.current = {key, id};
     }
+    const clearRequest = () => {
+      stageRequest.current = null;
+      try { sessionStorage.removeItem(key); } catch { /* Storage may be unavailable. */ }
+    };
     try {
       const draft = await stageSampleAmendment(item, stageRequest.current.id, controller.signal);
       if (!controller.signal.aborted) {
-        stageRequest.current = null;
-        try { sessionStorage.removeItem(key); } catch { /* The draft URL is available. */ }
+        clearRequest();
         onAmendment(draft.draft_id);
       }
     } catch (failure) {
       if (!controller.signal.aborted) {
-        if (sampleAmendmentErrorCode(failure) === 'sample_amendment_disabled') onSamplesDisabled?.();
+        const code = sampleAmendmentErrorCode(failure);
+        if (axios.isAxiosError(failure) && failure.response?.status === 409 &&
+            (code === 'stale_base_version' || code === 'draft_expired' || code === 'draft_superseded')) clearRequest();
+        if (code === 'sample_amendment_disabled') onSamplesDisabled?.();
         else setStageError(failure);
       }
     } finally {

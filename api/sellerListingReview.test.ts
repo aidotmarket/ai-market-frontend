@@ -1,6 +1,6 @@
 import { createHash, webcrypto } from 'node:crypto';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { readListingReview, readReviewSourcePage, approveListingReview, reviewSampleAmendment, LISTING_CONFIRMATION_V4, SAMPLE_AMENDMENT_CONFIRMATION, type ListingReview } from './sellerListingReview';
+import { readListingReview, readReviewSourcePage, approveListingReview, reviewSampleAmendment, reviewConfirmationKeys, LISTING_CONFIRMATION_V4, SAMPLE_AMENDMENT_CONFIRMATION, type ListingReview } from './sellerListingReview';
 import {nativeClient,nativeSession} from './connector-seller-settings';
 import {useAuthStore} from '@/store/auth';
 import {id, instrument} from '@/tests/fixtures/seller-authority';
@@ -285,6 +285,60 @@ it('confirms exact Workspace sample indices and preserves the original language 
     review_hash:reviewed.review_hash,render_hash:reviewed.render_hash,sample_object_indices:[2],sample_files_confirmed:true,
   });
   expect(client.post.mock.calls[0][1]).not.toHaveProperty('listing_language');
+});
+
+it('reads, approves and signs a licensed Workspace v5 first publication with the backend confirmation keys', async () => {
+  useAuthStore.setState({token:'native-session'});
+  const selection = {...createStandardSelection(), seller_acceptance: {
+    signer_name: 'Sam Seller', signer_title: 'Director', authority_confirmed: true,
+  }};
+  const confirmation_statements = {
+    ownership_confirmed: 'Ownership',
+    privacy_confirmed: 'Privacy',
+    public_disclosure_confirmed: 'Public disclosure',
+    price_confirmed: 'Price',
+    license_confirmed: 'Licence',
+    sample_files_confirmed: 'Sample files',
+  };
+  const wire = {
+    ...complete, draft_id: id(1), draft_version: 1, license_selection: selection,
+    covenant_confirmed_at: '2026-12-05T00:00:00Z',
+    confirmation_version: 'seller-listing-confirmation-v5', confirmation_statements,
+    sample_decision: 'member_files', sample_status: 'member_files', sample_object_indices: [2],
+    sample_files: [{index: 2, key_basename: 'sample.csv', size: 1, sha256: 'c'.repeat(64), state: 'available'}],
+  };
+  client.get.mockResolvedValueOnce({data: wire});
+  const signal = new AbortController().signal;
+  const approvedWire = {id:id(2), review_hash: wire.review_hash, render_hash: wire.render_hash, draft_version: 1,
+    source_version: wire.source_version, sample_decision: 'member_files', license_selection: selection};
+  const seed = instrument();
+  const prepared = {...seed, license_selection: selection, binding: {...seed.binding, draft_id: wire.draft_id,
+    draft_version: wire.draft_version, approval_id: approvedWire.id, base_version_id: null,
+    render_hash: wire.render_hash, source_hash: wire.source_hash}};
+  const signed = {...prepared, status: 'signed', signed_coverage_hash: prepared.coverage_hash,
+    signing_required: false, acceptance_id: id(4)};
+  const post = vi.spyOn(nativeClient, 'post').mockResolvedValueOnce({data: approvedWire})
+    .mockResolvedValueOnce({data: prepared}).mockResolvedValueOnce({data: {instruments: [signed]}});
+  const get = vi.spyOn(nativeClient, 'get').mockResolvedValueOnce({data: prepared});
+  try {
+    const saved = await readListingReview(signal, wire.draft_id);
+    expect(reviewConfirmationKeys(saved).sort()).toEqual(Object.keys(confirmation_statements).sort());
+    const approved = await approveListingReview(saved, id(3), signal);
+    expect(post).toHaveBeenNthCalledWith(1, '/seller-workspace/listing-approval', {
+      csrf: nativeSession().csrf, request_id: id(3), draft_id: wire.draft_id, review_hash: wire.review_hash,
+      render_hash: wire.render_hash, confirmation_version: wire.confirmation_version,
+      ownership_confirmed: true, privacy_confirmed: true, public_disclosure_confirmed: true, price_confirmed: true,
+      license_confirmed: true, license_selection: selection,
+      sample_decision: 'member_files', sample_object_indices: [2], sample_files_confirmed: true,
+    }, expect.anything());
+    await expect(prepareListing(preparationRequest(approved), approved, signal)).resolves.toEqual(prepared);
+    const [signing] = await readSigningInstruments([prepared.id]);
+    const request = {request_id: id(5), csrf: nativeSession().csrf, instruments: [{
+      preparation_id: signing.id, coverage_hash: signing.coverage_hash, selection: signing.license_selection,
+    }]};
+    await expect(signInstruments(request, signal)).resolves.toEqual([signed]);
+    expect(post).toHaveBeenLastCalledWith('/seller-workspace/listing-licences/sign', request, expect.anything());
+  } finally { post.mockRestore(); get.mockRestore(); }
 });
 
 it.each([true, false])('uses the C3 native v6 review and approval shape for member files: %s', async memberFiles => {

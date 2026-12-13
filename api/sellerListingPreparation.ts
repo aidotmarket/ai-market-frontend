@@ -1,4 +1,3 @@
-import {sha256} from '@/lib/customLicenseVerification';
 import {refusePlatformCorrection} from '@/lib/publicPresentation';
 import axios from 'axios';
 import {nativeRead,nativeWrite,nativeAuthError} from './connector-seller-settings';
@@ -14,7 +13,7 @@ export function preparationRequest(approval:ApprovalReceipt):PreparationRequest 
   return {request_id:crypto.randomUUID(),draft_id:approval.draft_id,expected_draft_version:approval.draft_version,
     approval_id:approval.id,review_hash:approval.review_hash,render_hash:approval.render_hash};
 }
-async function verified(value:PreparedListing, approval:ApprovalReceipt):Promise<PreparedListing> {
+function verified(value:PreparedListing, approval:ApprovalReceipt):PreparedListing {
   refusePlatformCorrection(approval);
   refusePlatformCorrection(value);
   if (value.license_selection) refusePlatformCorrection(value.license_selection);
@@ -25,15 +24,9 @@ async function verified(value:PreparedListing, approval:ApprovalReceipt):Promise
       (approval.sample_amendment && approval.listing_id && value.binding.listing_id !== approval.listing_id) ||
       (['signed','published'].includes(value.status) ? !/^[a-f0-9]{64}$/.test(value.signed_coverage_hash??'') : value.signed_coverage_hash!=null))
     throw new Error('INVALID_PREPARATION');
-  if (approval.sample_amendment) {
-    const {decision, after} = approval.sample_amendment;
-    // The backend hashes this sorted-key preimage independently of the review hash.
-    const preimage = decision === 'member_files'
-      ? {assets: after.map(file => [file.asset_id, file.sha256]), decision}
-      : {decision};
-    if (value.binding.sample_set_hash !== await sha256(new TextEncoder().encode(JSON.stringify(preimage))))
-      throw new Error('INVALID_PREPARATION');
-  }
+  // Amendment reviews bind the effective sample set, listing state and consent.
+  if (approval.sample_amendment && value.binding.sample_set_hash !== approval.review_hash)
+    throw new Error('INVALID_PREPARATION');
   return value;
 }
 export async function lookupPreparation(approval:ApprovalReceipt,signal:AbortSignal):Promise<PreparedListing|null> {
@@ -53,7 +46,7 @@ export async function prepareListing(request:PreparationRequest,approval:Approva
   refusePlatformCorrection(request);
   refusePlatformCorrection(approval);
   const data=await nativeWrite<PreparedListing>('/seller-workspace/listing-preparation',request,signal);
-  const value=await verified(data,approval);
+  const value=verified(data,approval);
   return approval.license_selection ? {...value,license_selection:approval.license_selection} : value;
 }
 export function preparationErrorCode(error:unknown):string|undefined {

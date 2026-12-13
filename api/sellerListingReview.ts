@@ -105,7 +105,7 @@ function usesWorkspaceSampleContract(review: ListingReview) {
 
 export function reviewConfirmationKeys(review:ListingReview):ConfirmationKey[] {
   const keys=(review.confirmation_version===LISTING_CONFIRMATION_V4 ||
-    review.confirmation_version===SAMPLE_AMENDMENT_CONFIRMATION && review.license_selection) ? LICENSE_CONFIRMATION_KEYS_V4 :
+    usesWorkspaceSampleContract(review) && review.license_selection) ? LICENSE_CONFIRMATION_KEYS_V4 :
     review.license_selection ? LICENSE_CONFIRMATION_KEYS : CONFIRMATION_KEYS;
   return [...keys,...(review.sample_decision==='member_files' ? ['sample_files_confirmed' as const] : []),
     ...(review.confirmation_version===SAMPLE_AMENDMENT_CONFIRMATION && review.confirmation_statements.sample_size_only_confirmed

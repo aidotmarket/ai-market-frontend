@@ -8,8 +8,9 @@ import {readPreview, nativeAuthError, type PreviewStatus} from '@/api/connector-
 import {readSampleAmendmentConsentRevision, readSampleAmendmentReview, reviewSampleAmendment, type SampleAmendmentReview, type SamplePreviewChoice} from '@/api/sellerListingReview';
 import {fetchBuyerSummary} from '@/lib/api';
 import {sampleAmendmentError, sampleAmendmentErrorCode} from '@/lib/listing-action-error';
-import {listingLanguageNames, parseListingLanguage} from '@/lib/i18n/listing-language';
+import {listingLanguageNames, parseListingLanguage, type ListingLanguage} from '@/lib/i18n/listing-language';
 import type {SellerWorkspaceConnection} from '@/api/sellerWorkspace';
+import ListingLanguageSelect from '@/components/listing/ListingLanguageSelect';
 import NativeSellerAuth from '@/components/NativeSellerAuth';
 import {useSampleAmendmentDraft} from './SellerListingDraftStore';
 import {FrozenWorkspaceSampleSelection} from './WorkspaceData';
@@ -21,6 +22,14 @@ const buttonClass = 'rounded-lg border border-gray-300 bg-white px-3 py-2 text-s
 const emptyPreviewChoice = (consentRevision: number): SamplePreviewChoice => ({
   enabled: false, consent_revision: consentRevision, grant_ids: [], profile: null,
 });
+const languageConflict = 'listing_language_conflicts_with_unchanged_copy';
+
+function languageFieldUnavailable(failure: unknown) {
+  if (!axios.isAxiosError(failure) || failure.response?.status !== 422) return false;
+  const detail = failure.response.data?.detail;
+  return Array.isArray(detail) && detail.some(issue => issue?.type === 'extra_forbidden' &&
+    JSON.stringify(issue.loc) === '["body","content","listing_language"]');
+}
 
 type AmendmentDetails = {
   source: SourceRead | null;
@@ -39,18 +48,34 @@ async function readAmendmentConsent(draftId: string, listingId: string, baseVers
   }
 }
 
-async function readUploadedSampleIndices(draftId: string, publication: PublicationReceipt, signal: AbortSignal) {
+async function readUploadedSampleIndices(draftId: string, publication: PublicationReceipt, signal: AbortSignal, onLanguageConflict: (failure: unknown) => void) {
   try {
     const review = await readSampleAmendmentReview(draftId, publication.listing_id, publication.listing_version_id, signal);
     return review.sample_files.filter(file => file.state === 'available').map(file => file.index);
   } catch (failure) {
     // A connector proposal can contain indices without an asset. In that case the
     // owner review cannot resolve the set, but the live listing still identifies retained assets.
-    if (sampleAmendmentErrorCode(failure) !== 'sample_selection_changed') throw failure;
+    signal.throwIfAborted();
+    const code = sampleAmendmentErrorCode(failure);
+    if (code === languageConflict) {
+      onLanguageConflict(failure);
+      return [];
+    }
+    if (code !== 'sample_selection_changed') throw failure;
     if (!publication.is_listed) return [];
     const current = await fetchBuyerSummary(publication.slug, signal);
     return current.sample_files?.filter(file => file.state === 'available').map(file => file.index) ?? [];
   }
+}
+
+function approvedDraftLanguage(draftId: string, version: number, savedLanguage?: ListingLanguage) {
+  const key = `workspace-sample-approved-language:${draftId}`;
+  try {
+    if (version > 1) return parseListingLanguage(sessionStorage.getItem(key));
+    if (savedLanguage) sessionStorage.setItem(key, savedLanguage);
+    else sessionStorage.removeItem(key);
+  } catch { /* The stage response still identifies the approved language. */ }
+  return version === 1 ? savedLanguage : undefined;
 }
 
 export default function SampleAmendmentEditor({draftId, connections, onReturn, onDisabled}: {
@@ -65,6 +90,10 @@ export default function SampleAmendmentEditor({draftId, connections, onReturn, o
   const [choice, setChoice] = useState<SamplePreviewChoice>(emptyPreviewChoice(0));
   const [uploadedIndices, setUploadedIndices] = useState<number[] | null>(null);
   const [visibleIndices, setVisibleIndices] = useState<number[] | null>(null);
+  const [approvedLanguage, setApprovedLanguage] = useState<ListingLanguage>();
+  const [languageChoice, setLanguageChoice] = useState<ListingLanguage>();
+  const [languageUnavailable, setLanguageUnavailable] = useState(false);
+  const [languageFailure, setLanguageFailure] = useState<unknown>(null);
   const [review, setReview] = useState<SampleAmendmentReview | null>(null);
   const [busy, setBusy] = useState(false);
   const [sampleBusy, setSampleBusy] = useState(false);
@@ -74,8 +103,16 @@ export default function SampleAmendmentEditor({draftId, connections, onReturn, o
   const action = useRef(false);
   const listingId = draft?.listing_id;
   const baseVersionId = draft?.base_listing_version_id;
+  const savedLanguage = parseListingLanguage(draft?.content.listing_language);
+  const draftVersion = draft?.version;
   const disabled = useRef(onDisabled);
   disabled.current = onDisabled;
+
+  useEffect(() => {
+    if (draftVersion === undefined) return;
+    const known = approvedDraftLanguage(draftId, draftVersion, savedLanguage);
+    if (draftVersion === 1 || known) setApprovedLanguage(known);
+  }, [draftId, draftVersion, savedLanguage]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -83,6 +120,7 @@ export default function SampleAmendmentEditor({draftId, connections, onReturn, o
     setDetails(null);
     setUploadedIndices(null);
     setError(null);
+    setLanguageFailure(null);
     setReview(null);
     setBusy(false);
     setSampleBusy(false);
@@ -96,7 +134,7 @@ export default function SampleAmendmentEditor({draftId, connections, onReturn, o
       if (signal.aborted) return;
       setDetails({source, publication, consent: null});
       if (!source?.connection_current || publication.listing_version_id !== baseVersionId) return;
-      const verifiedIndices = await readUploadedSampleIndices(draftId, publication, signal);
+      const verifiedIndices = await readUploadedSampleIndices(draftId, publication, signal, setLanguageFailure);
       if (signal.aborted) return;
       setUploadedIndices(verifiedIndices);
       const consent = await readAmendmentConsent(draftId, listingId, baseVersionId, signal);
@@ -110,7 +148,7 @@ export default function SampleAmendmentEditor({draftId, connections, onReturn, o
     return () => controller.abort();
   }, [draftId, listingId, baseVersionId, detailsRevision]);
 
-  const failure = draftError ?? error;
+  const failure = draftError ?? error ?? languageFailure;
   useEffect(() => {
     if (sampleAmendmentErrorCode(failure) === 'sample_amendment_disabled') disabled.current();
   }, [failure]);
@@ -139,15 +177,17 @@ export default function SampleAmendmentEditor({draftId, connections, onReturn, o
   const eligibleState = paused || (details?.publication.status === 'published' && details.publication.is_listed);
   const canEdit = !!draft && !!details && !!source?.connection_current && !!connection && !movedBase && eligibleState;
   const indices = draft?.content.sample_object_indices ?? [];
-  const language = parseListingLanguage(draft?.content.listing_language);
+  const language = approvedLanguage ?? languageChoice ?? savedLanguage;
+  const languageDirty = language !== savedLanguage;
   const consent = details?.consent;
-  const reviewReady = !!consent && !busy && !sampleBusy && !reloadRequired && visibleIndices !== null &&
+  const reviewReady = !!consent && !busy && !sampleBusy && !reloadRequired && !languageDirty && !languageFailure && visibleIndices !== null &&
     JSON.stringify(indices) === JSON.stringify(visibleIndices) && (!choice.enabled || choice.grant_ids.length > 0);
   const authError = nativeAuthError(failure);
 
   const refresh = () => {
     setDetails(null);
     setReview(null);
+    setLanguageChoice(undefined);
     setDetailsRevision(value => value + 1);
     retry();
   };
@@ -163,7 +203,9 @@ export default function SampleAmendmentEditor({draftId, connections, onReturn, o
         const savedReview = await reviewSampleAmendment(draft, proposed, signal);
         if (!signal.aborted) setReview(savedReview);
       } catch (failure) {
-        if (sampleAmendmentErrorCode(failure) === 'sample_consent_changed') {
+        const code = sampleAmendmentErrorCode(failure);
+        if (code === languageConflict) setLanguageFailure(failure);
+        if (code === 'sample_consent_changed') {
           const consent = await readAmendmentConsent(draft.draft_id, draft.listing_id, draft.base_listing_version_id, signal);
           if (!signal.aborted) {
             setDetails({...details, consent});
@@ -175,9 +217,41 @@ export default function SampleAmendmentEditor({draftId, connections, onReturn, o
     });
   }
 
+  function saveLanguage() {
+    if (!language || !details) return;
+    void run(async signal => {
+      try {
+        await saveSamples(indices, language);
+      } catch (failure) {
+        if (!languageFieldUnavailable(failure) || signal.aborted) throw failure;
+        setLanguageUnavailable(true);
+        setLanguageChoice(undefined);
+        return;
+      }
+      if (signal.aborted) return;
+      setLanguageChoice(undefined);
+      setLanguageFailure(null);
+      setChoice(current => emptyPreviewChoice(current.consent_revision));
+      await refreshReviewInputs(details.publication, signal);
+    });
+  }
+
+  async function refreshReviewInputs(publication: PublicationReceipt, signal: AbortSignal) {
+    const verified = await readUploadedSampleIndices(draftId, publication, signal, setLanguageFailure);
+    if (signal.aborted) return;
+    setUploadedIndices(current => [...new Set([...(current ?? []), ...verified])]);
+    if (!consent) {
+      const next = await readAmendmentConsent(draftId, publication.listing_id, publication.listing_version_id, signal);
+      if (!signal.aborted) {
+        setDetails(current => current && {...current, consent: next});
+        setChoice(emptyPreviewChoice(next.version));
+      }
+    }
+  }
+
   return <section aria-label="Change free sample" className="space-y-5">
     <h2 className="text-xl font-semibold text-gray-900">Change free sample{draft?.content.title ? ` · ${draft.content.title}` : ''}</h2>
-    {language && <p className="text-sm text-gray-700">Original listing language: {listingLanguageNames[language]}</p>}
+    {approvedLanguage && !languageDirty && <p className="text-sm text-gray-700">Original listing language: {listingLanguageNames[approvedLanguage]}</p>}
     {paused && <p className="text-sm text-gray-700">Your sample will appear when you resume sales.</p>}
     {(!details || canEdit && uploadedIndices === null) && !failure && <p role="status">Loading your saved sample draft…</p>}
     {details && (movedBase || !eligibleState) && <p role="alert">This listing changed. Return to the listing to check its current status before starting a fresh sample change.</p>}
@@ -195,22 +269,26 @@ export default function SampleAmendmentEditor({draftId, connections, onReturn, o
     {canEdit && uploadedIndices !== null && !review && <fieldset disabled={busy || reloadRequired} className="space-y-5">
       <legend className="sr-only">Choose the resulting free sample</legend>
       <p className="text-sm text-gray-700">The paid file selection is fixed. Clear all free sample choices to remove the sample.</p>
+      {languageUnavailable && <p role="status" className="text-sm text-gray-700">Original listing language editing is unavailable.</p>}
+      {!languageUnavailable && (!approvedLanguage || languageDirty) && <ListingLanguageSelect value={language} disabled={sampleBusy || !!approvedLanguage}
+        allowUnknown={!savedLanguage} onChange={setLanguageChoice} className="block rounded-lg border border-gray-300 px-3 py-2 text-sm" />}
+      {!languageUnavailable && languageDirty && language && <button type="button" className={buttonClass} disabled={sampleBusy}
+        onClick={saveLanguage}>Save original listing language</button>}
       <FrozenWorkspaceSampleSelection connection={connection} source={source} indices={indices} uploadedIndices={uploadedIndices} onSave={async next => {
         const signal = lifetime.current?.signal;
         await saveSamples(next);
         if (JSON.stringify(next) !== JSON.stringify(indices)) {
           setChoice(current => emptyPreviewChoice(current.consent_revision));
         }
-        if (paused && signal && !signal.aborted && next.some(index => !uploadedIndices.includes(index))) {
+        if (signal && !signal.aborted && (!consent || next.some(index => !uploadedIndices.includes(index)))) {
           try {
-            const verified = await readUploadedSampleIndices(draftId, details.publication, signal);
-            if (!signal.aborted) setUploadedIndices(current => [...new Set([...(current ?? []), ...verified])]);
+            await refreshReviewInputs(details.publication, signal);
           } catch (failure) {
             if (!signal.aborted) setError(failure);
           }
         }
       }} onVisibleChange={setVisibleIndices} controls={{
-        draftId, preserveUnverifiedSelections: paused, onBusyChange: setSampleBusy, onDisabled,
+        draftId, onBusyChange: setSampleBusy, onDisabled,
         onSourceChanged: () => setDetails(current => current?.source
           ? {...current, source: {...current.source, connection_current: false}} : current),
         onUploaded: async index => {
@@ -234,7 +312,7 @@ export default function SampleAmendmentEditor({draftId, connections, onReturn, o
       }} />}
     <div className="flex flex-wrap gap-3">
       {review && <button type="button" className={buttonClass} onClick={() => {setReview(null);setVisibleIndices(null);}}>Back to sample choices</button>}
-      {(failure || reloadRequired) && <button type="button" className={buttonClass} disabled={busy || sampleBusy} onClick={refresh}>Reload sample draft</button>}
+      {draft && <button type="button" className={buttonClass} disabled={busy || sampleBusy} onClick={refresh}>Reload sample draft</button>}
       {draft && <button type="button" className={buttonClass} disabled={busy || sampleBusy} onClick={() => void run(async signal => {
         await cancelSampleAmendment(draftId, signal);
         if (!signal.aborted) onReturn(listingId);

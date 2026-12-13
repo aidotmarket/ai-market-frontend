@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import {act,cleanup,fireEvent,render,screen,waitFor} from '@testing-library/react';
 import {afterEach,expect,it,vi} from 'vitest';
+import {AxiosError} from 'axios';
 import {GuidedListingFlow} from './GuidedListingFlow';
 import SavedListingEditor from './SavedListingEditor';
 import SellerReview from './SellerReview';
@@ -19,7 +20,9 @@ vi.mock('@/api/capabilities',()=>({getCapabilities:mocks.account}));
 vi.mock('@/api/connector-seller-settings', async original => ({
   ...await original<object>(), readPreview: mocks.preview,
 }));
-afterEach(()=>{cleanup();resetSellerListingDraftOwnerForTests();vi.resetAllMocks();});
+afterEach(()=>{cleanup();sessionStorage.clear();resetSellerListingDraftOwnerForTests();vi.resetAllMocks();});
+const refusal = (detail: string) => new AxiosError(detail, undefined, undefined, undefined, {status: 409, data: {detail}} as never);
+const draftConflict = () => refusal('Draft changed. Reload the saved draft before saving again.');
 it.each([false,true])('shows an accepted and saved title in Review; repeated stale response: %s',async repeated=>{
  let saved:SavedListingDraft={version:1,updated_at:'2026-10-01T00:00:00Z',content:{...emptyGuidedDraft,brief:'Weekly sales',title:'Old title',description:'Regional sales',description_source_version:1,category:'financial-data',tags:'sales',price:'25'}};
  const source={version:1,connection_current:true,content:{connection_id:guidedConnection.id,connection_version:1,objects:[],version_mode:'current'}};
@@ -88,7 +91,7 @@ it('loads the explicit sample draft again after reload, reviews removal, and can
   expect(member.checked).toBe(true);
   fireEvent.click(member);
   await waitFor(() => expect(mocks.amendmentSave).toHaveBeenCalledWith(
-    expect.objectContaining({draft_id: 'sample-draft', version: 1}), [], expect.any(String), expect.any(AbortSignal)));
+    expect.objectContaining({draft_id: 'sample-draft', version: 1}), [], expect.any(String), expect.any(AbortSignal), undefined));
   first.unmount();
   render(editor());
   expect((await screen.findByRole<HTMLInputElement>('checkbox', {name: 'Offer sales.csv (file 1) as free sample'})).checked).toBe(false);
@@ -112,7 +115,9 @@ it('retains the backed copy and requires confirmed upload for a connector propos
     content: {...emptyGuidedDraft, title: 'Connector proposal', sample_decision: 'member_files', sample_object_indices: [0, 1]},
   };
   mocks.amendment.mockImplementation(async () => draft);
+  let uploaded = false;
   mocks.amendmentSave.mockImplementation(async (baseline, indices) => {
+    if (indices.includes(1) && !uploaded) throw draftConflict();
     draft = {...baseline, version: baseline.version + 1, content: {...baseline.content,
       sample_decision: indices.length ? 'member_files' : 'none', sample_object_indices: indices}};
     return draft;
@@ -131,6 +136,7 @@ it('retains the backed copy and requires confirmed upload for a connector propos
   let confirmUpload!: () => void;
   mocks.upload.mockImplementation(() => new Promise<void>(resolve => {
     confirmUpload = () => {
+      uploaded = true;
       draft = {...draft, version: draft.version + 1};
       resolve();
     };
@@ -149,7 +155,7 @@ it('retains the backed copy and requires confirmed upload for a connector propos
   await waitFor(() => expect(retained.disabled).toBe(false));
   fireEvent.click(retained);
   await waitFor(() => expect(retained.disabled).toBe(false));
-  expect(mocks.amendmentSave.mock.calls.map(call => call[1])).toEqual([[], [0]]);
+  expect(mocks.amendmentSave.mock.calls.map(call => call[1])).toEqual([[1], [0, 1]]);
   expect(screen.getByText('Replace uploaded copy')).toBeTruthy();
   expect(mocks.upload).not.toHaveBeenCalled();
   expect(review.disabled).toBe(true);
@@ -163,4 +169,144 @@ it('retains the backed copy and requires confirmed upload for a connector propos
   await waitFor(() => expect(review.disabled).toBe(false));
   expect(mocks.amendmentSave.mock.calls.at(-1)?.[1]).toEqual([0, 1]);
   expect(screen.getAllByText('Replace uploaded copy')).toHaveLength(2);
+});
+
+function pausedAmendment(content: Partial<SavedListingDraft['content']>, version = 1) {
+  let saved: SavedListingDraft = {
+    purpose: 'sample_amendment', draft_id: 'sample-draft', listing_id: 'original-listing',
+    base_listing_version_id: 'base-version', version, updated_at: '2026-12-05T00:00:00Z',
+    content: {...emptyGuidedDraft, title: 'Regional sales', sample_decision: 'none', sample_object_indices: [], ...content},
+  };
+  mocks.amendment.mockImplementation(async () => saved);
+  mocks.amendmentSource.mockResolvedValue({
+    version: 1, connection_current: true, content: {
+      connection_id: guidedConnection.id, connection_version: guidedConnection.version,
+      objects: ['sales.csv', 'regions.csv', 'stores.csv'].map(key => ({key, version_id: null, etag: 'etag', size: 32})),
+    },
+  });
+  mocks.currentPublication.mockResolvedValue({listing_id: 'original-listing', listing_version_id: 'base-version',
+    status: 'unlisted', is_listed: false});
+  mocks.preview.mockResolvedValue({version: 5, publication_version_id: 'base-version', eligible_grant_ids: []});
+  mocks.amendmentSave.mockImplementation(async (_baseline, indices: number[], _request, _signal, language) => {
+    saved = {...saved, version: saved.version + 1, content: {...saved.content,
+      sample_decision: indices.length ? 'member_files' : 'none', sample_object_indices: indices,
+      ...(language && {listing_language: language})}};
+    return saved;
+  });
+  const onReturn = vi.fn();
+  return {
+    saved: () => saved,
+    onReturn,
+    open: () => render(<SampleAmendmentEditor draftId="sample-draft" connections={[guidedConnection]}
+      onReturn={onReturn} onDisabled={vi.fn()} />),
+  };
+}
+
+it.each([{backed: []}, {backed: [0]}])('locally clears two unbacked paused samples while preserving backed indices $backed', async ({backed}) => {
+  const {saved, open} = pausedAmendment({sample_decision: 'member_files', sample_object_indices: [...backed, 1, 2]});
+  const persist = mocks.amendmentSave.getMockImplementation()!;
+  mocks.amendmentSave.mockImplementation(async (...args) => {
+    if ((args[1] as number[]).some(index => !backed.includes(index))) throw draftConflict();
+    return persist(...args);
+  });
+  mocks.readAmendmentReview.mockImplementation(async () => {
+    const indices = saved().content.sample_object_indices ?? [];
+    if (indices.some(index => !backed.includes(index))) throw refusal('sample_selection_changed');
+    return {sample_files: indices.map(index => ({index, state: 'available'}))};
+  });
+  open();
+  const regions = await screen.findByRole<HTMLInputElement>('checkbox', {name: /Offer regions.csv/});
+  const stores = screen.getByRole<HTMLInputElement>('checkbox', {name: /Offer stores.csv/});
+  const review = screen.getByRole<HTMLButtonElement>('button', {name: 'Review sample change'});
+  fireEvent.click(regions);
+  await screen.findByText(/Your sample choices are unsaved/);
+  expect(regions.checked).toBe(false);
+  expect(stores.checked).toBe(true);
+  expect(saved().version).toBe(1);
+  expect(review.disabled).toBe(true);
+  fireEvent.click(stores);
+  await waitFor(() => expect(review.disabled).toBe(false));
+  expect(mocks.amendmentSave.mock.calls.map(call => call[1])).toEqual([[...backed, 2], backed]);
+  expect(saved().content.sample_object_indices).toEqual(backed);
+  expect(screen.getByRole<HTMLInputElement>('checkbox', {name: /Offer sales.csv/}).checked).toBe(backed.length > 0);
+  expect(mocks.upload).not.toHaveBeenCalled();
+  expect(mocks.buyer).not.toHaveBeenCalled();
+});
+
+it.each([
+  {initial: {}, version: 1, conflict: false},
+  {initial: {listing_language: 'zh-Hans'} as const, version: 3, conflict: true},
+])('saves and reloads the original language for an F08 amendment (conflict: $conflict)', async ({initial, version, conflict}) => {
+  const {saved, open} = pausedAmendment(initial, version);
+  mocks.readAmendmentReview.mockImplementation(async () => {
+    if (conflict && saved().content.listing_language !== 'es')
+      throw refusal('listing_language_conflicts_with_unchanged_copy');
+    return {sample_files: []};
+  });
+  open();
+  const getLanguage = () => screen.findByRole<HTMLSelectElement>('combobox', {name: 'Original listing language'});
+  const previous = await getLanguage();
+  expect(previous.value).toBe(conflict ? 'zh-Hans' : '');
+  if (conflict) {
+    expect((await screen.findByRole('alert')).textContent).toMatch(/approved original listing language/);
+    fireEvent.click(screen.getByRole('button', {name: 'Reload sample draft'}));
+    expect((await getLanguage()).value).toBe('zh-Hans');
+    expect((await screen.findByRole<HTMLButtonElement>('button', {name: 'Review sample change'})).disabled).toBe(true);
+  }
+  fireEvent.change(await getLanguage(), {target: {value: 'es'}});
+  fireEvent.click(screen.getByRole('button', {name: 'Save original listing language'}));
+  await waitFor(() => expect(saved().content.listing_language).toBe('es'));
+  await waitFor(() => expect(screen.getByRole<HTMLButtonElement>('button', {name: 'Review sample change'}).disabled).toBe(false));
+  expect(mocks.amendmentSave).toHaveBeenLastCalledWith(expect.objectContaining({version}), [],
+    expect.any(String), expect.any(AbortSignal), 'es');
+  fireEvent.click(screen.getByRole('button', {name: 'Reload sample draft'}));
+  expect((await getLanguage()).value).toBe('es');
+  expect(screen.queryByRole('checkbox', {name: 'Select sales.csv'})).toBeNull();
+  if (!conflict) {
+    fireEvent.change(await getLanguage(), {target: {value: 'en'}});
+    fireEvent.click(screen.getByRole('button', {name: 'Save original listing language'}));
+    await waitFor(() => expect(saved().content.listing_language).toBe('en'));
+  }
+});
+
+it('freezes the approved original language across sample saves and tab reload', async () => {
+  const {saved, open} = pausedAmendment({listing_language: 'es', sample_decision: 'member_files', sample_object_indices: [0]});
+  mocks.readAmendmentReview.mockImplementation(async () => ({
+    sample_files: saved().content.sample_object_indices?.map(index => ({index, state: 'available'})),
+  }));
+  const first = open();
+  const member = await screen.findByRole('checkbox', {name: /Offer sales.csv/});
+  expect(screen.getByText('Original listing language: Español')).toBeTruthy();
+  expect(screen.queryByRole('combobox', {name: 'Original listing language'})).toBeNull();
+  fireEvent.click(member);
+  await waitFor(() => expect(saved().version).toBe(2));
+  first.unmount();
+  open();
+  await screen.findByText('Original listing language: Español');
+  expect(screen.queryByRole('combobox', {name: 'Original listing language'})).toBeNull();
+  expect(saved().content.listing_language).toBe('es');
+});
+
+it('keeps sample review available after the pinned C4 schema refuses the F08 language field', async () => {
+  const {open} = pausedAmendment({});
+  mocks.readAmendmentReview.mockResolvedValue({sample_files: []});
+  mocks.amendmentSave.mockRejectedValueOnce(new AxiosError('Invalid field', undefined, undefined, undefined, {
+    status: 422, data: {detail: [{type: 'extra_forbidden', loc: ['body', 'content', 'listing_language']}]},
+  } as never));
+  open();
+  fireEvent.change(await screen.findByRole('combobox', {name: 'Original listing language'}), {target: {value: 'es'}});
+  fireEvent.click(screen.getByRole('button', {name: 'Save original listing language'}));
+  await screen.findByText('Original listing language editing is unavailable.');
+  expect(screen.getByRole<HTMLButtonElement>('button', {name: 'Review sample change'}).disabled).toBe(false);
+  expect(screen.queryByRole('combobox', {name: 'Original listing language'})).toBeNull();
+});
+
+it('returns to the listing for fresh staging when the F08 review rejects an expired stage replay', async () => {
+  const {open, onReturn} = pausedAmendment({}, 2);
+  mocks.readAmendmentReview.mockRejectedValueOnce(refusal('draft_required'));
+  open();
+  expect((await screen.findByRole('alert')).textContent).toMatch(/open a fresh sample draft/i);
+  expect(screen.queryByRole('button', {name: 'Review sample change'})).toBeNull();
+  fireEvent.click(screen.getByRole('button', {name: 'Back to listing'}));
+  expect(onReturn).toHaveBeenCalledWith('original-listing');
 });

@@ -69,17 +69,20 @@ export async function readSampleAmendment(draftId: string, signal: AbortSignal):
   return saved;
 }
 
-export async function saveSampleAmendment(draft: SampleAmendmentDraft, indices: number[], requestId: string, signal: AbortSignal) {
+export async function saveSampleAmendment(draft: SampleAmendmentDraft, indices: number[], requestId: string, signal: AbortSignal, language?: ListingLanguage) {
   const decision = indices.length ? 'member_files' : 'none';
+  const expectedLanguage = language ?? draft.content.listing_language;
   const unchanged = draft.content.sample_decision === decision &&
-    JSON.stringify(draft.content.sample_object_indices) === JSON.stringify(indices);
+    JSON.stringify(draft.content.sample_object_indices) === JSON.stringify(indices) &&
+    draft.content.listing_language === expectedLanguage;
   const {draft: value} = await nativeWrite<{draft: SavedListingDraft}>(path, {
     draft_id: draft.draft_id, expected_version: draft.version, request_id: requestId,
-    content: {sample_decision: decision, sample_object_indices: indices},
+    content: {sample_decision: decision, sample_object_indices: indices, ...(language && {listing_language: language})},
   }, signal, 'put');
   const saved = requireSampleAmendment(value);
   if (saved.draft_id !== draft.draft_id || saved.listing_id !== draft.listing_id ||
       saved.base_listing_version_id !== draft.base_listing_version_id ||
+      saved.content.listing_language !== expectedLanguage ||
       saved.content.sample_decision !== decision ||
       (saved.version !== draft.version + 1 && !(unchanged && saved.version === draft.version)) ||
       JSON.stringify(saved.content.sample_object_indices) !== JSON.stringify(indices))
