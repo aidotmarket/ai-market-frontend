@@ -1,7 +1,12 @@
 import {refusePlatformCorrection} from '@/lib/publicPresentation';
 import { nativeRead, nativeWrite, sessionLifecycle, uuid, digest } from '@/api/connector-seller-settings';
 import { isCompleteLicenseSelection, type LicenseSelection } from '@/api/listingLicenses';
+export interface LicenceCarry {
+  source_version_id: string;
+  source_acceptance_id: string;
+}
 export interface PreparationBinding {
+  licence_carry?: LicenceCarry;
   preparation_id: string; seller_id: string; organization_id: string | null; draft_id: string; draft_version: number;
   approval_id: string; listing_id: string; version_id: string; base_version_id: string | null;
   source_hash: string; render_hash: string; enrichment_hash: string; sample_set_hash: string;
@@ -24,6 +29,10 @@ export function validView(v: PreparationView) {
     && ['prepared', 'signed', 'published', 'superseded'].includes(v.status) && typeof v.signing_required === 'boolean'
     && (v.acceptance_id === null || uuid(v.acceptance_id))
     && [b.seller_id, b.draft_id, b.approval_id, b.listing_id, b.version_id].every(uuid)
+    && (b.licence_carry === undefined || (b.licence_carry !== null &&
+      (v.status === 'signed' || v.status === 'published') && !v.signing_required &&
+      uuid(b.licence_carry.source_version_id) && b.licence_carry.source_version_id === b.base_version_id &&
+      uuid(b.licence_carry.source_acceptance_id) && b.licence_carry.source_acceptance_id === v.acceptance_id))
     && (b.organization_id === null || uuid(b.organization_id)) && (b.base_version_id === null || uuid(b.base_version_id))
     && Number.isSafeInteger(b.draft_version) && b.draft_version >= 1
     && (b.legal_identity_version === null || Number.isSafeInteger(b.legal_identity_version))

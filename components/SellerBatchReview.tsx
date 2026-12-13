@@ -2,6 +2,8 @@
 
 import { useState } from 'react';
 import Link from 'next/link';
+import { useAllAILocale } from '@/components/allai/AllAIContext';
+import { PUBLIC_LISTING_FLOOR_CENTS, publicListingFloorEnabled, publicListingPriceCopy } from '@/lib/public-listing-price';
 import type { SafeBatchValue, SellerSingleSummary, SellerBatchSummary } from '@/lib/seller-batch';
 
 function Fields({ values }: { values: Record<string, SafeBatchValue> }) {
@@ -12,12 +14,20 @@ function Fields({ values }: { values: Record<string, SafeBatchValue> }) {
 }
 
 export default function SellerBatchReview({ summary, expiresAt, reviewHash }: { summary: SellerBatchSummary | SellerSingleSummary; expiresAt: string; reviewHash?: string }) {
+  const priceCopy = publicListingPriceCopy[useAllAILocale()];
+  const showPriceGuidance = publicListingFloorEnabled() && summary.items.some(({references}) => {
+    if (references.currency !== 'USD' || summary.verb === 'unpublish') return false;
+    const cents = summary.verb === 'publish' ? references.price_cents : references.proposed_price_cents;
+    return typeof cents === 'number' && cents > 0 && cents < PUBLIC_LISTING_FLOOR_CENTS &&
+      (summary.verb === 'publish' || cents !== references.price_cents);
+  });
   const [page, setPage] = useState(0);
   const single = summary.summary_type === 'seller_single_v1';
   const pages = Math.ceil(summary.items.length / 10);
   return <section aria-label={single ? "Seller item review" : "Seller batch review"} className="space-y-4 rounded-lg border p-6">
     <h2 className="text-lg font-semibold">{summary.client_display_name} asks to {summary.verb} {summary.summary_type === 'seller_single_v1' ? 'one seller item' : 'a seller batch'}</h2>
     <p>Requested at <time dateTime={summary.requested_at}>{summary.requested_at}</time></p>
+    {showPriceGuidance && <p className="text-amber-900">{priceCopy.assistant}</p>}
     <p>{summary.requested_count} requested · {summary.eligible_count} eligible · {summary.blocked_count} blocked</p>
     {!single && <p>Best-effort partial execution: eligible members execute independently after authorization. Some may fail; successful members remain completed. Blocked members will not execute.</p>}
     <p>{single ? "One Confirm authorizes this exact saved item." : `One Confirm authorizes the complete saved batch across all ${pages} display pages.`} It also reviews the exact saved presentation and sample references; it never signs licences.</p>

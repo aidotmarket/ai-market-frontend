@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { ACTION_AUTH_REFRESH } from './action-auth-error';
-import { listingDraftError, formatListingActionError, LISTING_ACTION_FALLBACK, LISTING_ACTION_WORKSPACE } from './listing-action-error';
+import { sampleAmendmentError, listingDraftError, formatListingActionError, LISTING_ACTION_FALLBACK, LISTING_ACTION_WORKSPACE } from './listing-action-error';
 
 beforeEach(() => { vi.spyOn(console, 'error').mockImplementation(() => {}); });
 afterEach(() => { vi.restoreAllMocks(); });
@@ -142,4 +142,23 @@ it.each([
  expect(result.workspaceHref).toBe('/dashboard/seller-workspace');
  expect(result.message).toContain(action);
  expect(result.message).not.toContain('Try again');
+});
+
+it.each([
+  ['SAMPLE_AMENDMENT_DISABLED', 'Sample changes are currently unavailable.'],
+  ['sample_amendment_unavailable', 'This listing is not eligible for a free sample change.'],
+  ['authority_confirmation_required', 'This listing is not eligible for a free sample change.'],
+  ['authority_listing_stopped', 'This listing is not eligible for a free sample change.'],
+  ['source_connection_changed', 'Reconnect your storage in Seller Workspace, then start the sample change again.'],
+  ['paid_files_changed', 'The paid files have changed in storage. Restore the original paid files before changing the free sample.'],
+  ['listing_state_changed', 'This listing changed. Return to the listing and start a fresh sample change.'],
+  ['stale_base_version', 'This listing changed. Return to the listing and start a fresh sample change.'],
+  ['sample_set_unchanged', 'The resulting free sample is unchanged. Choose a different set, replace a copy, or remove the sample.'],
+  ['sample_selection_changed', 'A selected sample is unavailable. Upload a local copy again or remove it from the sample.'],
+  ['sample_consent_changed', 'AI preview consent changed. Review the current consent and choose the audience again.'],
+  ['draft_conflict', 'Your private draft changed. Reload it before continuing.'],
+  ['draft_superseded', 'Your private draft changed. Reload it before continuing.'],
+  ['unknown_backend_error', 'Try again.'],
+])('maps %s to seller sample amendment copy', (code, copy) => {
+  expect(sampleAmendmentError({response: {data: {detail: {code}}}}, 'Try again.')).toBe(copy);
 });

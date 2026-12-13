@@ -251,6 +251,7 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
     // would subject the full listing snapshot to HTTP header size limits.
     if (listingData !== undefined) headers.set(LISTING_DATA_HEADER, listingData);
     const response = NextResponse.next({request: {headers}});
+    response.headers.set('Cache-Control', 'no-store');
     if (apiBase && aiCrawlBeaconKey && isPublicHttpsRequest(request)) {
       // The signed cookie must be installed before middleware returns its headers.
       await attributeAIVisit(request, response, apiBase, aiCrawlBeaconKey, listingId);

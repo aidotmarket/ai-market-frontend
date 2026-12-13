@@ -21,6 +21,7 @@ import { buyerRequestAnonymizationEnabled, exactPublicationPreview, hasPrivatePu
 import RequestConversation, { PRIVATE_CONVERSATION_HEADING_ID } from '@/components/RequestConversation';
 import { formatDate } from '@/lib/format';
 import { parseRequestCategories, REQUEST_CATEGORY_HINT } from '@/lib/marketplaceCategories';
+import { canonicalRequestResponsePath } from '@/lib/redirect';
 import { requestDisplayTitle } from '@/lib/request-display-title';
 import { requestUrgencyLabel } from '@/lib/request-urgency';
 import { AxiosError } from 'axios';
@@ -122,10 +123,16 @@ export default function DataRequestDetailClient({
   boardQuery,
 }: DataRequestDetailClientProps) {
   const boardHref = boardQuery ? `/requests?${boardQuery}` : '/requests';
-  const { user, isAuthenticated } = useAuthStore();
+  const { user, isAuthenticated, hydrated } = useAuthStore();
   const router = useRouter();
   const searchParams = useSearchParams();
   const search = searchParams?.toString() ?? '';
+  const [responseId, duplicateResponseId] = searchParams?.getAll('response_id') ?? [];
+  const responseReturnPath = canonicalRequestResponsePath(slug, duplicateResponseId === undefined ? responseId : undefined);
+  const hasPublicInitialRequest = initialRequest && !hasPrivatePublication(initialRequest);
+  const renderPublicResponseLink = buyerRequestAnonymizationEnabled() && hasPublicInitialRequest;
+  const waitForResponseAuth = responseReturnPath !== null && !renderPublicResponseLink && (!hydrated || !isAuthenticated);
+  const responseSignInHref = responseReturnPath && `/login?redirect=${encodeURIComponent(responseReturnPath)}`;
   const { toast } = useToast();
 
   const owner = useSyncExternalStore(subscribeAuthSessionOwner, authSessionOwner, authSessionOwner);
@@ -398,9 +405,9 @@ export default function DataRequestDetailClient({
   }, [slug, context, user, userId, isAuthenticated]);
 
   useEffect(() => {
-    loadData();
+    if (!waitForResponseAuth) loadData();
     return () => { loadGeneration.current++; };
-  }, [loadData]);
+  }, [loadData, waitForResponseAuth]);
 
   async function retryRead() {
     if (retryPending.current || mutationPending.current) return;
@@ -626,20 +633,31 @@ export default function DataRequestDetailClient({
     }
   }
 
-  if (loading || requestRecord.context !== context) {
+  if (responseSignInHref && waitForResponseAuth && hydrated) {
     return (
-      <div className="flex min-h-[60vh] items-center justify-center">
+      <div className="mx-auto max-w-3xl px-4 sm:px-6 lg:px-8 py-16 text-center">
+        <h1 className="text-2xl font-bold text-gray-900 mb-2">Sign in to see this response</h1>
+        <p className="text-gray-500 mb-6">Use the account that received the email.</p>
+        <Link
+          href={responseSignInHref}
+          className="rounded-lg bg-[#3F51B5] px-6 py-2.5 text-sm font-medium text-white hover:bg-[#3545a0]"
+        >
+          Sign in
+        </Link>
+      </div>
+    );
+  }
+
+  if (waitForResponseAuth || loading || requestRecord.context !== context) {
+    return (
+      <div role="status" aria-label="Loading request" className="flex min-h-[60vh] items-center justify-center">
         <div className="h-8 w-8 animate-spin rounded-full border-4 border-[#3F51B5] border-t-transparent" />
       </div>
     );
   }
 
   if (!request) {
-    const requestPath = ownerRequestHref({ id: slug, slug: null });
-    const [responseId, duplicateResponseId] = searchParams?.getAll('response_id') ?? [];
-    const loginRedirect = responseId && duplicateResponseId === undefined && isRequestId(responseId)
-      ? `${requestPath}?response_id=${responseId}`
-      : requestPath;
+    const loginHref = responseSignInHref ?? `/login?redirect=${encodeURIComponent(ownerRequestHref({ id: slug, slug: null }))}`;
     return (
       <div className="mx-auto max-w-3xl px-4 sm:px-6 lg:px-8 py-16 text-center">
         <h1 className="text-2xl font-bold text-gray-900 mb-2">{readError === 'gone' ? 'Request no longer available' : readError === 'unavailable' ? 'Request could not be loaded' : 'Request not found'}</h1>
@@ -650,7 +668,7 @@ export default function DataRequestDetailClient({
           </button>
         )}
         {!readError && !isAuthenticated && buyerRequestAnonymizationEnabled() && isRequestId(slug) && (
-          <Link href={`/login?redirect=${encodeURIComponent(loginRedirect)}`} className="mr-3 text-sm text-[#3F51B5] underline">
+          <Link href={loginHref} className="mr-3 text-sm text-[#3F51B5] underline">
             Sign in to continue
           </Link>
         )}
@@ -721,6 +739,19 @@ export default function DataRequestDetailClient({
           <p className="mt-2 text-sm text-gray-600">Responses are visible to the requester and to the sellers who sent them.</p>
         )}
       </div>
+
+      {responseSignInHref && hydrated && !isAuthenticated && (
+        <section className="mb-6 rounded-xl border border-gray-200 p-6">
+          <h2 className="mb-2 text-lg font-semibold text-gray-900">Sign in to see this response</h2>
+          <p className="mb-4 text-gray-500">Use the account that received the email.</p>
+          <Link
+            href={responseSignInHref}
+            className="inline-block rounded-lg bg-[#3F51B5] px-6 py-2.5 text-sm font-medium text-white hover:bg-[#3545a0]"
+          >
+            Sign in
+          </Link>
+        </section>
+      )}
 
       {/* Owner actions */}
       {isOwner && (
@@ -1110,7 +1141,7 @@ export default function DataRequestDetailClient({
             </button>
           ) : (
             <Link
-              href={`/login?redirect=${encodeURIComponent(`/requests/${request.slug}`)}`}
+              href={responseSignInHref ?? `/login?redirect=${encodeURIComponent(`/requests/${request.slug}`)}`}
               className="rounded-lg bg-[#3F51B5] px-6 py-2.5 text-sm font-medium text-white hover:bg-[#3545a0]"
             >
               Log in to Respond

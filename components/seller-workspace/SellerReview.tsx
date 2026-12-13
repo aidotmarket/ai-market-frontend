@@ -4,20 +4,22 @@ import { useEffect, useRef, useState } from 'react';
 import axios from 'axios';
 import ReactMarkdown from 'react-markdown';
 import {useListingFlow,StepNext} from './GuidedListingFlow';
+import {belowPublicListingFloor,publicListingPriceCopy,publicPriceRefusal} from '@/lib/public-listing-price';
 import {reviewRefusal} from './listingSteps';
 import { listingLanguageCopy, listingLanguageNames, parseListingLanguage } from '@/lib/i18n/listing-language';
 import { useAllAILocale } from '@/components/allai/AllAIContext';
 import ApprovedListingPreview from '@/components/ApprovedListingPreview';
 import SellerApproval from './SellerApproval';
-import { listingReviewErrorReason, readListingReview, readReviewSourcePage, type ListingReview, type ReviewSourcePage } from '@/api/sellerListingReview';
+import { listingReviewErrorReason, readListingReview, readReviewSourcePage, type ListingReview, type ReviewSourcePage, type SampleAmendmentReview } from '@/api/sellerListingReview';
+import type {SourceRead} from "@/api/sellerListingSource";
+import type {PublicationReceipt} from "@/api/sellerListingPublication";
+import {formatBytes} from "@/lib/formatBytes";
 import {useSellerListingDraftStatus} from './SellerListingDraftStore';
 import {CUSTOM_NOTICE,STANDARD_SELLER_SUMMARY} from './SellerLicenseSelection';
 
-export default function SellerReview({active, enabled, sampleDraftId, onSampleDraftFailure}: {
-  active: boolean; enabled: boolean; sampleDraftId?: string; onSampleDraftFailure?: (error: unknown) => void;
-}) {
-  const workspaceFlow=useListingFlow();
-  const flow=sampleDraftId ? null : workspaceFlow;
+export default function SellerReview({active, enabled, showSample}: {active: boolean; enabled: boolean; showSample?: boolean}) {
+  const flow=useListingFlow();
+  const priceCopy=publicListingPriceCopy[useAllAILocale()];
   const draftStatus=useSellerListingDraftStatus();
   const [localReview, setReview] = useState<ListingReview | null>(null);
   const [localError, setError] = useState<string | null>(null);
@@ -29,32 +31,21 @@ export default function SellerReview({active, enabled, sampleDraftId, onSampleDr
   const error=flow?null:localError;
   const loading=flow?flow.reviewLoading:localLoading;
   const descriptionBlocked=!!flow&&flow.steps.slice(0,4).some(s=>s.state!=='done'&&s.state!=='skipped');
-  const selectionBlocked=!sampleDraftId && (draftStatus.selectionSavePending||draftStatus.selectionSaveFailed);
+  const selectionBlocked=(draftStatus.selectionSavePending||draftStatus.selectionSaveFailed);
   useEffect(() => {
     if (flow || !active || !enabled) return;
     if(selectionBlocked){setReview(null);setLoading(false);return;}
     const request = new AbortController();
     setLoading(true); setError(null); setReview(null); setLoadedRender(null); setFilesReady(true);
-    const loadingReview = sampleDraftId
-      ? readListingReview(request.signal,sampleDraftId,true)
-      : readListingReview(request.signal,draftStatus.draft_id);
+    const loadingReview = readListingReview(request.signal,draftStatus.draft_id);
     loadingReview.then(result => { if (!request.signal.aborted) setReview(result); }).catch(error => {
       if (request.signal.aborted) return;
       const detail=axios.isAxiosError(error)?error.response?.data?.detail:undefined;
       const code=typeof detail==='string'?detail:detail?.code;
-      if (sampleDraftId && onSampleDraftFailure && (code === 'listing_language_conflicts_with_unchanged_copy' ||
-          (code === 'draft_required' && axios.isAxiosError(error) && error.response?.status === 409))) {
-        onSampleDraftFailure(error);
-        return;
-      }
-      if (sampleDraftId && code === 'STALE_BASE_VERSION') {
-        setError('This listing changed. Refresh your published listings before reviewing sample changes.');
-        return;
-      }
-      setError(['source_required','draft_required','source_connection_changed','listing_language_conflicts_with_unchanged_copy','sample_set_unchanged','sample_consent_changed'].includes(code)?listingReviewErrorReason(error):"We couldn't load your saved review. Try again.");
+      setError(publicPriceRefusal(error,priceCopy) ?? (['source_required','draft_required','source_connection_changed','listing_language_conflicts_with_unchanged_copy','sample_set_unchanged','sample_consent_changed'].includes(code)?listingReviewErrorReason(error):"We couldn't load your saved review. Try again."));
     }).finally(() => { if (!request.signal.aborted) setLoading(false); });
     return () => request.abort();
-  }, [active, enabled, retry,selectionBlocked,draftStatus.draft_id,sampleDraftId,onSampleDraftFailure]);
+  }, [active, enabled, retry,selectionBlocked,draftStatus.draft_id,priceCopy]);
   if (!enabled) return <p className="rounded-xl border border-gray-200 bg-white p-6 text-sm text-gray-600">Saved reviews are not enabled here yet. Open Describe and price to keep preparing your listing with allAI. <DescribeListingAction/></p>;
   return <section aria-label="Review saved listing" className="space-y-5">
     <div className="flex flex-wrap items-center justify-between gap-3"><div><h2 className="text-xl font-semibold text-gray-900">Review your saved listing</h2><p className="mt-2 text-sm text-gray-600">This review uses your saved file choices and listing edits. Publication status appears below your approved review.</p></div><button type="button" disabled={!active||loading||selectionBlocked} onClick={() => flow?flow.refreshReview():setRetry(value => value + 1)} className="rounded-lg border border-gray-300 bg-white px-4 py-2 text-sm disabled:opacity-50">Refresh saved review</button></div>
@@ -63,9 +54,12 @@ export default function SellerReview({active, enabled, sampleDraftId, onSampleDr
     {loading && <p role="status" className="text-sm text-gray-600">Loading your saved listing and file selection…</p>}
     {flow?.polishNotice && <p role="status" className="text-sm text-green-900">{flow.polishNotice}</p>}
     {error && <p role="alert" className="rounded-lg bg-amber-50 p-4 text-sm text-amber-900">{error}</p>}
-    {review && <><ReviewFields review={review}/>{review.source_page && <ReviewFiles key={`files:${review.review_hash}`} review={review} active={active} onReady={setFilesReady} />}{review.sample_decision==='member_files'&&<SampleReview review={review}/>}<section aria-label="Saved listing preview" className="space-y-4 rounded-xl border border-indigo-200 bg-indigo-50/40 p-4 sm:p-6"><p className="text-sm text-gray-600">This review uses your saved listing fields. Your brief, conversation and unaccepted suggestions are private.</p><ApprovedListingPreview key={review.render_hash} onLoad={() => setLoadedRender(review.render_hash)} title="Saved original seller review" html={review.rendered_html} /></section>{review.missing_fields.length > 0 && <p role="status" className="rounded-lg bg-amber-50 p-4 text-sm text-amber-900">{reviewRefusal(review)}</p>}<p className="text-sm text-gray-600">Approval retains this original review and its signing hashes. The current public display is separate and may carry a platform licence correction.</p>{review.approval_available && review.missing_fields.length === 0 && <SellerApproval key={`approval:${review.review_hash}`} review={review} standalone={!!sampleDraftId} active={active} rendered={filesReady && loadedRender === review.render_hash} disabled={descriptionBlocked||selectionBlocked||(!sampleDraftId&&draftStatus.available&&JSON.stringify(review.sample_object_indices??[])!==JSON.stringify(draftStatus.sampleIndices))} />}</>}
+    {review && (flow || !review.approval) && !review.base_listing_version_id && !review.approval?.base_listing_version_id && !review.sample_amendment &&
+      !flow?.publication?.publication && belowPublicListingFloor(review.fields?.price ?? '') &&
+      <p role="status" className="rounded-lg bg-amber-50 p-4 text-sm text-amber-900">{priceCopy.publish} <DescribeListingAction/></p>}
+    {review && <><ReviewFields review={review}/>{review.source_page && <ReviewFiles key={`files:${review.review_hash}`} review={review} active={active} onReady={setFilesReady} />}{review.sample_decision==='member_files'&&<SampleReview review={review}/>}<section aria-label="Saved listing preview" className="space-y-4 rounded-xl border border-indigo-200 bg-indigo-50/40 p-4 sm:p-6"><p className="text-sm text-gray-600">This review uses your saved listing fields. Your brief, conversation and unaccepted suggestions are private.</p><ApprovedListingPreview key={review.render_hash} onLoad={() => setLoadedRender(review.render_hash)} title="Saved original seller review" html={review.rendered_html} /></section>{review.missing_fields.length > 0 && <p role="status" className="rounded-lg bg-amber-50 p-4 text-sm text-amber-900">{reviewRefusal(review)}</p>}<p className="text-sm text-gray-600">Approval retains this original review and its signing hashes. The current public display is separate and may carry a platform licence correction.</p>{review.approval_available && review.missing_fields.length === 0 && <SellerApproval key={`approval:${review.review_hash}`} review={review} showSample={showSample} active={active} rendered={filesReady && loadedRender === review.render_hash} disabled={descriptionBlocked||selectionBlocked||(draftStatus.available&&JSON.stringify(review.sample_object_indices??[])!==JSON.stringify(draftStatus.sampleIndices))} />}</>}
     {flow?.publication?.publication && <a className="block text-sm text-indigo-700 underline" href={`/listings/${encodeURIComponent(flow.publication.publication.slug)}`}>View separately attributed current public display</a>}
-    {!sampleDraftId && <StepNext from="review" />}
+    <StepNext from="review" />
   </section>;
 }
 
@@ -148,5 +142,41 @@ function ReviewFiles({review, active, onReady}:{review:ListingReview; active:boo
     {(page.next_cursor || index>0) && <div className="mt-3 flex items-center gap-3 text-sm"><button type="button" disabled={!active || busy || !!error || index===0} onClick={()=>void load(index-1)}>Previous review files</button><span>Showing {page.offset+1}–{page.offset+page.files.length} of {page.total_count.toLocaleString('en')}</span><button type="button" disabled={!active || busy || !!error || !page.next_cursor} onClick={()=>void load(index+1)}>Next review files</button></div>}
     {busy && <p role="status" className="mt-3 text-sm">Loading review files…</p>}
     {error && <p role="alert" className="mt-3 text-sm text-amber-900">{error}</p>}
+  </section>;
+}
+
+export function SampleAmendmentConfirmation({review, source, onPublished, onDisabled}: {
+  review: SampleAmendmentReview;
+  source?: SourceRead | null;
+  onPublished: (receipt: PublicationReceipt) => void;
+  onDisabled: () => void;
+}) {
+  const [rendered, setRendered] = useState(false);
+  const preview = review.sample_amendment.ai_preview;
+  return <section aria-label="Review sample change" className="space-y-5">
+    <ReviewFields review={review}/>
+    <section className="rounded-xl border border-indigo-200 bg-white p-5 space-y-3">
+      <h3 className="font-semibold text-gray-900">Resulting free sample</h3>
+      {review.sample_files.length ? <ul className="divide-y divide-gray-100 text-sm">
+        {review.sample_files.map(file => <li key={file.index} className="break-all py-2">
+          {file.key_basename} · {formatBytes(file.size)} · {review.sample_changes.retained.includes(file.index)
+            ? "Retained" : review.sample_amendment.before.some(member => member.index === file.index) ? "Replaced" : "Added"}
+          {file.binding === "size_only" && <span> · Matched by size</span>}
+        </li>)}
+      </ul> : <p className="text-sm text-gray-700">This listing will have no public sample files.</p>}
+      {review.sample_changes.removed.length > 0 && <div>
+        <h4 className="text-sm font-semibold">Removed from the free sample</h4>
+        <ul className="text-sm">{review.sample_changes.removed.map(index => <li key={index} className="break-all">
+          {source?.content.objects[index]?.key.split("/").filter(Boolean).at(-1) ?? `File ${index + 1}`}
+        </li>)}</ul>
+      </div>}
+      <p className="text-sm text-gray-700">Removed and replaced copies stop being public when you publish. They remain private for 30 days and count toward your sample storage quota until deleted.</p>
+      <p className="text-sm text-gray-700">AI preview: {preview.enabled ? "Allowed for the selected grants on Claude" : "Off for the resulting sample"}</p>
+      {preview.enabled && <ul className="break-all font-mono text-xs">{preview.grant_ids.map(id => <li key={id}>{id}</li>)}</ul>}
+    </section>
+    <ApprovedListingPreview title="Saved sample change review" html={review.rendered_html} onLoad={() => setRendered(true)} />
+    {review.approval_available && !review.missing_fields.length
+      ? <SellerApproval review={review} standalone active rendered={rendered} onPublished={onPublished} onDisabled={onDisabled} />
+      : <p role="alert">{reviewRefusal(review)}</p>}
   </section>;
 }

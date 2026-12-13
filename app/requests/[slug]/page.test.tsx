@@ -1,6 +1,6 @@
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { DataRequestDetail } from '@/types';
 
@@ -82,6 +82,10 @@ describe('DataRequestDetailPage Demand JSON-LD', () => {
     delete process.env.NEXT_PUBLIC_ENABLE_REQUEST_JSONLD;
   });
 
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
   it('does not serialize a private draft or its proposed address into server HTML or metadata', async () => {
     const request = makeRequest({
       slug: null, status: 'draft', title: 'Synthetic private original',
@@ -111,6 +115,69 @@ describe('DataRequestDetailPage Demand JSON-LD', () => {
     expect(scripts).toHaveLength(1);
     expect(JSON.parse(scripts[0])).toEqual(request.jsonld);
     expect(html).toContain('Need Claims Data');
+  });
+
+  it('skips the anonymous lookup for canonical response links with anonymization disabled', async () => {
+    vi.stubEnv('NEXT_PUBLIC_BUYER_REQUEST_ANONYMIZATION_ENABLED', 'false');
+    fetchDataRequest.mockResolvedValue(makeRequest({ buyer_display_name: 'Synthetic Buyer' }));
+    const { default: Page, generateMetadata } = await importPage();
+    const props = {
+      params: Promise.resolve({ slug: '00000000-0000-4000-8000-000000000001' }),
+      searchParams: Promise.resolve({ response_id: '00000000-0000-4000-8000-000000000002' }),
+    };
+
+    expect(await generateMetadata(props)).toEqual({ title: 'Data Request', robots: { index: false, follow: false } });
+    const html = renderToStaticMarkup(await Page(props));
+    expect(html).toContain('data-has-initial-request="false"');
+    expect(extractJsonLdScripts(html)).toHaveLength(0);
+    expect(fetchDataRequest).not.toHaveBeenCalled();
+  });
+
+  it('serves the same public request, metadata, and JSON-LD with a response ID when anonymization is enabled', async () => {
+    vi.stubEnv('NEXT_PUBLIC_BUYER_REQUEST_ANONYMIZATION_ENABLED', 'true');
+    const request = makeRequest({ id: '00000000-0000-4000-8000-000000000001' });
+    fetchDataRequest.mockResolvedValue(request);
+    const { default: Page, generateMetadata } = await importPage();
+    const props = { params: Promise.resolve({ slug: request.id }) };
+    const responseLinkProps = {
+      ...props,
+      searchParams: Promise.resolve({ response_id: '00000000-0000-4000-8000-000000000002' }),
+    };
+
+    const metadata = await generateMetadata(responseLinkProps);
+    expect(metadata).toEqual(await generateMetadata(props));
+    expect(metadata).toMatchObject({ title: request.title, description: request.description });
+    const html = renderToStaticMarkup(await Page(responseLinkProps));
+    expect(html).toBe(renderToStaticMarkup(await Page(props)));
+    expect(html).toContain(request.title);
+    expect(extractJsonLdScripts(html).map((script) => JSON.parse(script))).toEqual([request.jsonld]);
+    expect(fetchDataRequest.mock.calls).toEqual(Array(4).fill([request.id]));
+  });
+
+  it('serializes the same neutral response link for a private request and a miss when anonymization is enabled', async () => {
+    vi.stubEnv('NEXT_PUBLIC_BUYER_REQUEST_ANONYMIZATION_ENABLED', 'true');
+    const request = makeRequest({
+      slug: 'proposed-slug',
+      status: 'draft',
+      title: 'Synthetic private original',
+      publication_preparation: { status: 'preparing' },
+    });
+    fetchDataRequest.mockResolvedValue(request);
+    const { default: Page, generateMetadata } = await importPage();
+    const props = {
+      params: Promise.resolve({ slug: '00000000-0000-4000-8000-000000000001' }),
+      searchParams: Promise.resolve({ response_id: '00000000-0000-4000-8000-000000000002' }),
+    };
+
+    const metadata = await generateMetadata(props);
+    const html = renderToStaticMarkup(await Page(props));
+    fetchDataRequest.mockResolvedValue(null);
+    expect(await generateMetadata(props)).toEqual(metadata);
+    expect(renderToStaticMarkup(await Page(props))).toBe(html);
+    expect(metadata).toEqual({ title: 'Data Request', robots: { index: false, follow: false } });
+    expect(html).toContain('data-has-initial-request="false"');
+    expect(html).not.toContain(request.title);
+    expect(extractJsonLdScripts(html)).toHaveLength(0);
   });
 
   it('passes only the originating board filters to the detail client', async () => {

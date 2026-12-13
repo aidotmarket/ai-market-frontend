@@ -21,7 +21,13 @@ function verified(value:PreparedListing, approval:ApprovalReceipt):PreparedListi
       (approval.license_selection && !sameLicenseSelection(value.license_selection,approval.license_selection)))) || value.binding.draft_id!==approval.draft_id || value.binding.draft_version!==approval.draft_version ||
       value.binding.approval_id!==approval.id || value.binding.render_hash!==approval.render_hash ||
       value.binding.base_version_id!==(approval.base_listing_version_id??null) ||
+      (approval.sample_amendment && approval.listing_id && value.binding.listing_id !== approval.listing_id) ||
       (['signed','published'].includes(value.status) ? !/^[a-f0-9]{64}$/.test(value.signed_coverage_hash??'') : value.signed_coverage_hash!=null))
+    throw new Error('INVALID_PREPARATION');
+  // Amendment reviews bind the effective sample set, listing state and consent.
+  if (approval.sample_amendment && (value.binding.sample_set_hash !== approval.review_hash ||
+      (approval.source_hash && value.binding.source_hash !== approval.source_hash) ||
+      (approval.license_selection && value.binding.legal_identity_version !== approval.license_selection.identity_version)))
     throw new Error('INVALID_PREPARATION');
   return value;
 }
@@ -30,6 +36,10 @@ export async function lookupPreparation(approval:ApprovalReceipt,signal:AbortSig
   try {
     const data=await nativeRead<PreparedListing>('/seller-workspace/listing-preparation', {signal,
       params:{draft_id:approval.draft_id,draft_version:approval.draft_version}});
+    if (approval.sample_amendment && validView(data) && data.binding.draft_id === approval.draft_id &&
+        data.binding.draft_version === approval.draft_version && data.binding.approval_id !== approval.id) return null;
+    if (approval.sample_amendment && !sameLicenseSelection(data?.license_selection ?? undefined, approval.license_selection))
+      throw new Error('INVALID_PREPARATION');
     return verified(data,approval);
   } catch(error) {
     if(axios.isAxiosError(error)&&error.response?.status===404&&error.response.data?.detail==='NOT_FOUND')return null;

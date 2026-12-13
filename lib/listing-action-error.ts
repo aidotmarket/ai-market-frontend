@@ -81,3 +81,43 @@ export function listingDraftError(error:unknown):{message:string;alreadyPublishe
   if(!isPlainListingMessage(message))return null;
   return {message:detail.code==='DRAFT_ALREADY_PUBLISHED'?'This draft has already been published. Start another listing to choose new files.':'You already have a listing draft in progress. Open Seller Workspace to finish it before starting another.',alreadyPublished:detail.code==='DRAFT_ALREADY_PUBLISHED'};
 }
+
+export function sampleAmendmentErrorCode(error: unknown): string | undefined {
+  const detail = record(record(record(error)?.response)?.data)?.detail;
+  const code = typeof detail === 'string' ? detail : record(detail)?.code ?? (error instanceof Error ? error.message : undefined);
+  return typeof code === 'string' ? code.toLowerCase() : undefined;
+}
+
+export const SAMPLE_AMENDMENTS_DISABLED_MESSAGE = 'Sample changes are currently unavailable.';
+
+export function sampleAmendmentLicenceRefusal(error: unknown): string | undefined {
+  if (record(record(error)?.response)?.status !== 409) return undefined;
+  switch (sampleAmendmentErrorCode(error)) {
+    case 'license_acceptance_stale':
+      return 'We could not verify the licence acceptance for this sample change. No sample change was published.';
+    case 'license_signing_unavailable':
+      return 'Licence signing is currently unavailable for this sample change. No sample change was published.';
+  }
+}
+
+export function sampleAmendmentError(error: unknown, fallback: string): string {
+  switch (sampleAmendmentErrorCode(error)) {
+    case 'sample_amendment_disabled': return SAMPLE_AMENDMENTS_DISABLED_MESSAGE;
+    case 'sample_amendment_unavailable':
+    case 'authority_confirmation_required':
+    case 'authority_listing_stopped': return 'This listing is not eligible for a free sample change.';
+    case 'source_connection_changed': return 'Reconnect your storage in Seller Workspace, then start the sample change again.';
+    case 'paid_files_changed': return 'The paid files have changed in storage. Restore the original paid files before changing the free sample.';
+    case 'listing_state_changed':
+    case 'stale_base_version': return 'This listing changed. Return to the listing and start a fresh sample change.';
+    case 'sample_set_unchanged': return 'The resulting free sample is unchanged. Choose a different set, replace a copy, or remove the sample.';
+    case 'sample_selection_changed': return 'A selected sample is unavailable. Upload a local copy again or remove it from the sample.';
+    case 'sample_consent_changed': return 'AI preview consent changed. Review the current consent and choose the audience again.';
+    case 'listing_language_conflicts_with_unchanged_copy': return 'The published description already has an approved original listing language. Select and save that language, or return to the listing to start a fresh sample draft.';
+    case 'draft_expired': return 'This sample draft expired. Open a fresh sample draft from the listing.';
+    case 'draft_required': return 'This sample draft can no longer be used. Open a fresh sample draft from the listing.';
+    case 'draft_conflict':
+    case 'draft_superseded': return 'Your private draft changed. Reload it before continuing.';
+    default: return fallback;
+  }
+}

@@ -16,7 +16,7 @@ export interface LicenseSelection {
   license_sha256: string;
   rider_sha256: string | null;
   covenant_code: 'marketplace-listing';
-  covenant_version: '1.0' | '1.1';
+  covenant_version: '1.0' | '1.1' | '1.2';
   covenant_sha256: string;
   seller_acceptance: SellerAcceptance;
 }

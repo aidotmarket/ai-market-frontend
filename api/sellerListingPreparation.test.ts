@@ -113,3 +113,24 @@ it.each([
   vi.spyOn(nativeClient,'get').mockResolvedValue({data:signed});
   await expect(lookupPreparation(unlicensedApproval,new AbortController().signal)).rejects.toThrow();
 });
+
+it('recovers only the preparation bound to the exact amendment approval, source, and identity', async () => {
+  const owner: ApprovalReceipt = {...approval, source_hash: hash, listing_id: row.binding.listing_id,
+    base_listing_version_id: id(300), license_selection: {...savedSelection, identity_version: 2},
+    sample_amendment: {purpose: 'sample_amendment', decision: 'none', state_action_id: id(301), before: [], after: [],
+      ai_preview: {enabled: false, consent_revision: 3, profile: null, grant_ids: []}}};
+  const binding = {...row.binding, base_version_id: owner.base_listing_version_id};
+  const saved = {...row, binding, license_selection: owner.license_selection};
+  const get = vi.spyOn(nativeClient, 'get').mockResolvedValue({data: saved});
+  const signal = new AbortController().signal;
+  expect(await lookupPreparation(owner, signal)).toEqual(saved);
+  get.mockResolvedValue({data: {...saved, binding: {...binding, approval_id: id(999)}}});
+  expect(await lookupPreparation(owner, signal)).toBeNull();
+  for (const change of [{draft_id: id(99)}, {draft_version: 4}, {listing_id: id(99)}, {base_version_id: id(99)},
+    {source_hash: 'c'.repeat(64)}, {legal_identity_version: 3}, {sample_set_hash: 'c'.repeat(64)}]) {
+    get.mockResolvedValue({data: {...saved, binding: {...binding, ...change}}});
+    await expect(lookupPreparation(owner, signal)).rejects.toThrow('INVALID_PREPARATION');
+  }
+  get.mockResolvedValue({data: {...saved, license_selection: {...owner.license_selection, identity_version: 3}}});
+  await expect(lookupPreparation(owner, signal)).rejects.toThrow('INVALID_PREPARATION');
+});
