@@ -22,6 +22,8 @@ export interface SamplePreviewChoice {
 }
 
 type AmendmentMember = Pick<ReviewSampleFile, 'index' | 'sha256'> & {asset_id: string};
+const isAmendmentMember = (member: AmendmentMember) => member && Number.isSafeInteger(member.index) && member.index >= 0 &&
+  uuid(member.asset_id) && typeof member.sha256 === 'string' && /^[a-f0-9]{64}$/.test(member.sha256);
 type SampleAmendmentBinding = {
   purpose: 'sample_amendment';
   state_action_id: string;
@@ -174,14 +176,18 @@ function samePreviewChoice(left: SamplePreviewChoice, right: SamplePreviewChoice
     left.profile === right.profile && JSON.stringify(left.grant_ids) === JSON.stringify([...right.grant_ids].sort());
 }
 
-function sameAmendmentBinding(left: SampleAmendmentBinding, right: SampleAmendmentBinding) {
+function sameAmendmentFiles(left: SampleAmendmentBinding, right: SampleAmendmentBinding) {
   const membersMatch = (actual: AmendmentMember[], expected: AmendmentMember[]) =>
     Array.isArray(actual) && actual.length === expected.length && actual.every((member, index) =>
       member?.index === expected[index].index && member.asset_id === expected[index].asset_id &&
       member.sha256 === expected[index].sha256);
   return !!left && !!right && left.purpose === right.purpose && left.state_action_id === right.state_action_id &&
-    left.decision === right.decision && samePreviewChoice(left.ai_preview, right.ai_preview) &&
+    left.decision === right.decision &&
     membersMatch(left.before, right.before) && membersMatch(left.after, right.after);
+}
+
+function sameAmendmentBinding(left: SampleAmendmentBinding, right: SampleAmendmentBinding) {
+  return sameAmendmentFiles(left, right) && samePreviewChoice(left.ai_preview, right.ai_preview);
 }
 
 export function canApproveReviewLicense(review: ListingReview): boolean {
@@ -194,14 +200,18 @@ export function canApproveReviewLicense(review: ListingReview): boolean {
 
 function bindAmendmentApproval(receipt: ApprovalReceipt, review: ListingReview): ApprovalReceipt {
   refuseCorrectionFields(receipt);
-  if (receipt.license_selection) refusePlatformCorrection(receipt.license_selection);
-  if (!uuid(receipt.id) || receipt.review_hash !== review.review_hash || receipt.render_hash !== review.render_hash ||
+  if (receipt.license_selection != null) refusePlatformCorrection(receipt.license_selection);
+  if (!uuid(receipt.id) || typeof receipt.approved_at !== 'string' ||
+      !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(receipt.approved_at) ||
+      !Number.isFinite(Date.parse(receipt.approved_at)) ||
+      receipt.review_hash !== review.review_hash || receipt.render_hash !== review.render_hash ||
       receipt.draft_version !== review.draft_version || receipt.source_version !== review.source_version ||
       receipt.sample_decision !== review.sample_decision ||
-      (receipt.draft_id != null && receipt.draft_id !== review.draft_id) ||
-      (receipt.listing_id != null && receipt.listing_id !== review.listing_id) ||
-      (receipt.base_listing_version_id != null && receipt.base_listing_version_id !== review.base_listing_version_id) ||
-      (receipt.source_hash != null && receipt.source_hash !== review.source_hash) ||
+      (receipt.draft_id !== undefined && receipt.draft_id !== review.draft_id) ||
+      (receipt.listing_id !== undefined && receipt.listing_id !== review.listing_id) ||
+      (receipt.base_listing_version_id !== undefined && receipt.base_listing_version_id !== review.base_listing_version_id) ||
+      (receipt.source_hash !== undefined && receipt.source_hash !== review.source_hash) ||
+      (receipt.authority_import_id != null && receipt.authority_import_id !== review.authority_import_id) ||
       (receipt.authority_version_id ?? null) !== (review.authority_version_id ?? null) ||
       !receipt.sample_amendment || !review.sample_amendment ||
       !sameAmendmentBinding(receipt.sample_amendment, review.sample_amendment) ||
@@ -212,19 +222,33 @@ function bindAmendmentApproval(receipt: ApprovalReceipt, review: ListingReview):
 }
 
 export function recoverSampleAmendmentApproval(review: SampleAmendmentReview, saved: SampleAmendmentReview): SampleAmendmentReview {
-  if (!saved.approval || !review.approval_available || review.missing_fields.length || saved.review_hash !== review.review_hash) return review;
-  if (!saved.approval_available || saved.missing_fields.length ||
-      saved.purpose !== review.purpose || saved.confirmation_version !== review.confirmation_version ||
+  const sameHash = saved.review_hash === review.review_hash;
+  if (!review.approval && (!saved.approval || !review.approval_available || review.missing_fields.length || !sameHash)) return review;
+  if (saved.purpose !== review.purpose || saved.confirmation_version !== review.confirmation_version ||
       saved.draft_id !== review.draft_id || saved.draft_version !== review.draft_version ||
       saved.listing_id !== review.listing_id || saved.base_listing_version_id !== review.base_listing_version_id ||
       saved.source_version !== review.source_version || saved.source_hash !== review.source_hash ||
       saved.render_hash !== review.render_hash || saved.rendered_html !== review.rendered_html ||
       saved.sample_decision !== review.sample_decision ||
       JSON.stringify(saved.sample_object_indices) !== JSON.stringify(review.sample_object_indices) ||
-      !sameAmendmentBinding(saved.sample_amendment, review.sample_amendment) ||
+      !sameAmendmentFiles(saved.sample_amendment, review.sample_amendment) ||
+      saved.sample_amendment.ai_preview.consent_revision !== review.sample_amendment.ai_preview.consent_revision ||
       !sameLicenseSelection(saved.license_selection, review.license_selection))
     throw new Error('Saved sample review could not be verified');
-  return {...review, approval: bindAmendmentApproval(saved.approval, review)};
+  if (!sameHash) {
+    // The scoped GET rebuilds the preview-off choice. Its receipt belongs to that review.
+    if (saved.approval && (saved.approval.id === review.approval?.id || saved.approval.review_hash === review.review_hash))
+      throw new Error('Saved sample approval could not be verified');
+    return review;
+  }
+  if (!samePreviewChoice(saved.sample_amendment.ai_preview, review.sample_amendment.ai_preview) ||
+      (saved.approval && (!saved.approval_available || saved.missing_fields.length)))
+    throw new Error('Saved sample review could not be verified');
+  if (!saved.approval) return review;
+  const approval = bindAmendmentApproval(saved.approval, review);
+  if (review.approval && (approval.id !== review.approval.id || approval.approved_at !== review.approval.approved_at))
+    throw new Error('Saved sample approval could not be verified');
+  return {...review, approval};
 }
 
 export async function readSampleAmendmentReview(
@@ -256,17 +280,21 @@ export async function reviewSampleAmendment(draft: SampleAmendmentDraft, choice:
   if (review.purpose !== 'sample_amendment' || review.confirmation_version !== SAMPLE_AMENDMENT_CONFIRMATION ||
       review.draft_id !== draft.draft_id || review.draft_version !== draft.version ||
       review.listing_id !== draft.listing_id || review.base_listing_version_id !== draft.base_listing_version_id ||
+      typeof review.review_hash !== 'string' || !/^[a-f0-9]{64}$/.test(review.review_hash) ||
+      typeof review.source_hash !== 'string' || !/^[a-f0-9]{64}$/.test(review.source_hash) ||
+      !Number.isSafeInteger(review.source_version) || review.source_version < 1 ||
+      typeof review.approval_available !== 'boolean' || !Array.isArray(review.missing_fields) ||
       (draft.content.license_selection && !sameLicenseSelection(review.license_selection, draft.content.license_selection)) ||
       binding?.purpose !== 'sample_amendment' || !binding.ai_preview || !samePreviewChoice(binding.ai_preview, choice) ||
       binding.decision !== review.sample_decision || review.sample_decision !== draft.content.sample_decision ||
       review.sample_status !== (indices.length ? 'member_files' : 'not_selected') ||
       JSON.stringify(review.sample_object_indices) !== JSON.stringify(indices) ||
       !Array.isArray(review.sample_files) || !Array.isArray(binding.before) || !Array.isArray(binding.after) ||
-      typeof binding.state_action_id !== 'string' ||
+      !uuid(binding.state_action_id) || !binding.before.every(isAmendmentMember) || !binding.after.every(isAmendmentMember) ||
       review.sample_files.length !== indices.length || binding.after.length !== indices.length ||
-      review.sample_files.some((file, i) => file.index !== indices[i] || binding.after[i].index !== file.index ||
-        typeof binding.after[i].asset_id !== 'string' || binding.after[i].sha256 !== file.sha256 || !/^[a-f0-9]{64}$/.test(file.sha256) ||
-        !file.key_basename || !Number.isSafeInteger(file.size) || file.size < 0 ||
+      review.sample_files.some((file, i) => !file || file.index !== indices[i] || binding.after[i].index !== file.index ||
+        binding.after[i].sha256 !== file.sha256 || typeof file.key_basename !== 'string' || !file.key_basename ||
+        !Number.isSafeInteger(file.size) || file.size < 0 ||
         file.state !== 'available' || !['etag_md5', 'size_only'].includes(file.binding)) ||
       (review.sample_files.some(file => file.binding === 'size_only') && !review.confirmation_statements.sample_size_only_confirmed))
     throw new Error('Sample review could not be verified');
@@ -274,11 +302,14 @@ export async function reviewSampleAmendment(draft: SampleAmendmentDraft, choice:
     ? {state:'selected', files: review.sample_files} : 'not_selected'};
   refuseCorrectionFields(verified);
   refuseCorrectionFields(verified.fields);
-  if (verified.license_selection) refusePlatformCorrection(verified.license_selection);
+  if (verified.license_selection != null) refusePlatformCorrection(verified.license_selection);
   await verifyReviewRender(verified, signal);
   if (review.approval_available && reviewConfirmationKeys(verified).some(key => !verified.confirmation_statements[key]?.trim()))
     throw new Error('Sample review could not be verified');
-  return verified;
+  if (review.approval == null) return verified;
+  if (!review.approval_available || review.missing_fields.length || !canApproveReviewLicense(verified))
+    throw new Error('Sample approval could not be verified');
+  return {...verified, approval: bindAmendmentApproval(review.approval, verified)};
 }
 
 export async function readListingReview(signal: AbortSignal, draft_id?: string | null): Promise<ListingReview> {

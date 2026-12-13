@@ -1168,7 +1168,7 @@ describe('published sample amendments in Seller Workspace', () => {
       ai_preview: {enabled: false, consent_revision: 0, grant_ids: [], profile: null}};
     const rendered_html = '<h1>Review sample removal</h1>';
     const render_hash = createHash('sha256').update(rendered_html).digest('hex');
-    const approval = {id: id(32), review_hash: hash, render_hash, draft_version: currentDraft.version,
+    const approval = {id: id(32), approved_at: '2026-12-05T00:00:00Z', review_hash: hash, render_hash, draft_version: currentDraft.version,
       source_version: 1, sample_decision: 'none', sample_amendment, license_selection};
     const wireReview = {...approval, fields: currentDraft.content, draft_id: draft.draft_id, purpose: draft.purpose,
       listing_id: listing.listing_id, base_listing_version_id: listing.listing_version_id,

@@ -2,6 +2,7 @@
 import {act,cleanup,fireEvent,render,screen,waitFor} from '@testing-library/react';
 import {afterEach,expect,it,vi} from 'vitest';
 import {AxiosError} from 'axios';
+import {createHash, webcrypto} from 'node:crypto';
 import {GuidedListingFlow} from './GuidedListingFlow';
 import SavedListingEditor from './SavedListingEditor';
 import SellerReview from './SellerReview';
@@ -9,6 +10,10 @@ import SampleAmendmentEditor from './SampleAmendmentEditor';
 import {SellerListingDraftProvider,resetSellerListingDraftOwnerForTests} from './SellerListingDraftStore';
 import {categoryRows,guidedCapabilities,guidedConnection,emptyGuidedDraft} from '@/tests/guidedListingFixture';
 import type {SavedListingDraft} from '@/api/sellerListingDraft';
+import {nativeClient} from '@/api/connector-seller-settings';
+import {SAMPLE_AMENDMENT_CONFIRMATION, type SamplePreviewChoice} from '@/api/sellerListingReview';
+import {id, hash, instrument} from '@/tests/fixtures/seller-authority';
+import {useAuthStore} from '@/store/auth';
 const mocks=vi.hoisted(()=>({source:vi.fn(),categories:vi.fn(),review:vi.fn(),publication:vi.fn(),account:vi.fn(),read:vi.fn(),save:vi.fn(),amendment:vi.fn(),amendmentSource:vi.fn(),amendmentSave:vi.fn(),amendmentReview:vi.fn(),cancel:vi.fn(),currentPublication:vi.fn(),preview:vi.fn(),readAmendmentReview:vi.fn(),buyer:vi.fn(),upload:vi.fn()}));
 vi.mock('@/api/sellerListingSource',()=>({readListingSource:async(id?:string)=>({source:await mocks.source(id),current_draft_id:id??null}),readSellerCategories:mocks.categories,readSampleAmendmentSource:mocks.amendmentSource}));
 vi.mock('@/api/sellerListingDraft',()=>({readListingDraft:mocks.read,saveListingDraft:mocks.save,readSampleAmendment:mocks.amendment,saveSampleAmendment:mocks.amendmentSave,cancelSampleAmendment:mocks.cancel}));
@@ -171,10 +176,11 @@ it('retains the backed copy and requires confirmed upload for a connector propos
   expect(screen.getAllByText('Replace uploaded copy')).toHaveLength(2);
 });
 
-function pausedAmendment(content: Partial<SavedListingDraft['content']>, version = 1) {
+function pausedAmendment(content: Partial<SavedListingDraft['content']>, version = 1, scope = {
+  draft_id: 'sample-draft', listing_id: 'original-listing', base_listing_version_id: 'base-version',
+}) {
   let saved: SavedListingDraft = {
-    purpose: 'sample_amendment', draft_id: 'sample-draft', listing_id: 'original-listing',
-    base_listing_version_id: 'base-version', version, updated_at: '2026-12-05T00:00:00Z',
+    purpose: 'sample_amendment', ...scope, version, updated_at: '2026-12-05T00:00:00Z',
     content: {...emptyGuidedDraft, title: 'Regional sales', sample_decision: 'none', sample_object_indices: [], ...content},
   };
   mocks.amendment.mockImplementation(async () => saved);
@@ -184,9 +190,9 @@ function pausedAmendment(content: Partial<SavedListingDraft['content']>, version
       objects: ['sales.csv', 'regions.csv', 'stores.csv'].map(key => ({key, version_id: null, etag: 'etag', size: 32})),
     },
   });
-  mocks.currentPublication.mockResolvedValue({listing_id: 'original-listing', listing_version_id: 'base-version',
+  mocks.currentPublication.mockResolvedValue({listing_id: scope.listing_id, listing_version_id: scope.base_listing_version_id,
     status: 'unlisted', is_listed: false});
-  mocks.preview.mockResolvedValue({version: 5, publication_version_id: 'base-version', eligible_grant_ids: []});
+  mocks.preview.mockResolvedValue({version: 5, publication_version_id: scope.base_listing_version_id, eligible_grant_ids: []});
   mocks.amendmentSave.mockImplementation(async (_baseline, indices: number[], _request, _signal, language) => {
     saved = {...saved, version: saved.version + 1, content: {...saved.content,
       sample_decision: indices.length ? 'member_files' : 'none', sample_object_indices: indices,
@@ -197,10 +203,164 @@ function pausedAmendment(content: Partial<SavedListingDraft['content']>, version
   return {
     saved: () => saved,
     onReturn,
-    open: () => render(<SampleAmendmentEditor draftId="sample-draft" connections={[guidedConnection]} refreshConnections={async () => [guidedConnection]}
+    open: () => render(<SampleAmendmentEditor draftId={scope.draft_id} connections={[guidedConnection]} refreshConnections={async () => [guidedConnection]}
       onReturn={onReturn} onDisabled={vi.fn()} />),
   };
 }
+
+it.each([
+  {scenario: 'signed preparation', licensed: true},
+  {scenario: 'unsigned amendment'},
+  {scenario: 'default-off GET recovery', defaultOff: true},
+  {scenario: 'missing POST receipt', needsApproval: true},
+  {scenario: 'changed grant choice', changedChoice: true, needsApproval: true},
+  {scenario: 'stale POST receipt', stale: 'post'},
+  {scenario: 'consent moved after POST', stale: 'get'},
+])('reopens the existing sample change in a fresh session with $scenario', async ({
+  licensed, defaultOff, needsApproval, changedChoice, stale,
+}) => {
+  const actualReview = await vi.importActual<typeof import('@/api/sellerListingReview')>('@/api/sellerListingReview');
+  const actualPublication = await vi.importActual<typeof import('@/api/sellerListingPublication')>('@/api/sellerListingPublication');
+  mocks.amendmentReview.mockImplementation(actualReview.reviewSampleAmendment);
+  mocks.readAmendmentReview.mockImplementation(actualReview.readSampleAmendmentReview);
+  mocks.publication.mockImplementation(actualPublication.readPublication);
+  const {token} = useAuthStore.getState();
+  useAuthStore.setState({token: 'synthetic-fresh-session'});
+  sessionStorage.clear();
+  vi.stubGlobal('crypto', webcrypto);
+
+  const fixture = instrument();
+  const {draft_id, listing_id, approval_id} = fixture.binding;
+  const scope = {draft_id, listing_id, base_listing_version_id: id(50)};
+  const selection = {...fixture.license_selection, identity_version: 2};
+  const licence = licensed ? {license_selection: selection} : {};
+  const {saved, open} = pausedAmendment({
+    listing_language: 'es', sample_decision: 'member_files', sample_object_indices: [1], ...licence,
+  }, 3, scope);
+  const off = {enabled: false, consent_revision: 5, grant_ids: [], profile: null};
+  const grant = id(51);
+  const otherGrant = id(52);
+  const exactChoice = {enabled: true, consent_revision: 5, grant_ids: [grant], profile: 'claude'};
+  mocks.preview.mockResolvedValue({...off, version: 5, publication_version_id: scope.base_listing_version_id,
+    eligible_grant_ids: [grant, otherGrant]});
+  const reviewHash = 'b'.repeat(64);
+  const html = '<h1>Regional sales</h1>';
+  const renderHash = createHash('sha256').update(html).digest('hex');
+  const binding = {
+    purpose: 'sample_amendment', state_action_id: id(53), decision: 'member_files',
+    before: [{index: 0, asset_id: id(54), sha256: hash}],
+    after: [{index: 1, asset_id: id(55), sha256: hash}],
+  };
+  const reviewFor = (choice: SamplePreviewChoice) => ({
+    ...scope, ...licence, purpose: 'sample_amendment', confirmation_version: SAMPLE_AMENDMENT_CONFIRMATION,
+    source_version: 1, source_hash: hash, draft_version: saved().version, fields: saved().content,
+    presentation_version: 'seller-listing-review-v4', rendered_html: html, render_hash: renderHash,
+    review_hash: !choice.enabled ? hash : choice.grant_ids[0] === grant ? reviewHash : 'c'.repeat(64),
+    sample_status: 'member_files', sample_decision: 'member_files', sample_object_indices: [1],
+    approval_available: true, missing_fields: [],
+    sample_amendment: {...binding, ai_preview: choice},
+    sample_files: [{index: 1, key_basename: 'regions.csv', sha256: hash, size: 32, state: 'available', binding: 'etag_md5'}],
+    sample_changes: {retained: [], added_or_replaced: [1], removed: [0]},
+    confirmation_statements: {ownership_confirmed: 'Ownership', privacy_confirmed: 'Privacy',
+      public_disclosure_confirmed: 'Disclosure', sample_files_confirmed: 'Files',
+      ...(licensed ? {price_confirmed: 'Price', license_confirmed: 'Licence'} : {price_license_confirmed: 'Price and licence'})},
+  });
+  const receiptFor = (review: ReturnType<typeof reviewFor>) => ({
+    ...licence, id: approval_id, approved_at: '2026-12-05T00:00:00Z', review_hash: review.review_hash,
+    render_hash: review.render_hash, draft_version: review.draft_version, source_version: review.source_version,
+    sample_decision: review.sample_decision, sample_amendment: review.sample_amendment,
+  });
+  const savedOptIn = receiptFor(reviewFor({...off, enabled: true, profile: 'claude', grant_ids: [grant]}));
+  let reviewed = false;
+  const get = vi.spyOn(nativeClient, 'get').mockImplementation(async path => {
+    if (path === '/seller-workspace/listing-review') {
+      const current = reviewFor({...off, consent_revision: stale === 'get' && reviewed ? 6 : 5});
+      return {data: {...current, approval: defaultOff ? receiptFor(current) : null}};
+    }
+    if (path === '/seller-workspace/listing-publication') return {data: {publication_available: true, publication: null}};
+    if (path === '/seller-workspace/listing-preparation') {
+      throw new AxiosError('Not found', undefined, undefined, undefined, {status: 404, data: {detail: 'NOT_FOUND'}} as never);
+    }
+    throw new Error(`Unexpected GET ${path}`);
+  });
+  const post = vi.spyOn(nativeClient, 'post').mockImplementation(async (path, body) => {
+    if (path === '/seller-workspace/listing-review') {
+      reviewed = true;
+      const {ai_preview} = body as {ai_preview: SamplePreviewChoice};
+      const review = reviewFor(ai_preview);
+      return {data: {...review, ...(review.review_hash === savedOptIn.review_hash && (!needsApproval || changedChoice) ? {
+        approval: stale === 'post' ? receiptFor(reviewFor(off)) : savedOptIn,
+      } : {})}};
+    }
+    if (path === '/seller-workspace/listing-preparation') return {data: {
+      ...fixture, license_selection: selection, status: 'signed', signing_required: false, signed_coverage_hash: hash,
+      acceptance_id: id(56), binding: {...fixture.binding, base_version_id: scope.base_listing_version_id,
+        render_hash: renderHash, sample_set_hash: reviewHash,
+        licence_carry: {source_version_id: scope.base_listing_version_id, source_acceptance_id: id(56)}},
+    }};
+    throw new Error(`Unexpected POST ${path}`);
+  });
+
+  try {
+    open();
+    const optIn = await screen.findByRole<HTMLInputElement>('checkbox', {name: /Allow AI preview/});
+    expect(optIn.checked).toBe(false);
+    expect(post).not.toHaveBeenCalled();
+    const reviewButton = screen.getByRole<HTMLButtonElement>('button', {name: 'Review sample change'});
+    if (!defaultOff) {
+      fireEvent.click(optIn);
+      expect(reviewButton.disabled).toBe(true);
+      fireEvent.click(screen.getByRole('checkbox', {name: changedChoice ? otherGrant : grant}));
+    }
+    await waitFor(() => expect(reviewButton.disabled).toBe(false));
+    fireEvent.click(reviewButton);
+    await waitFor(() => expect(post).toHaveBeenNthCalledWith(1, '/seller-workspace/listing-review', expect.objectContaining({
+      draft_id, ai_preview: defaultOff ? off : {...exactChoice, grant_ids: [changedChoice ? otherGrant : grant]},
+    }), expect.anything()));
+    if (stale) {
+      await screen.findByText('The sample change could not be completed. Refresh the draft or try again.');
+      expect(screen.queryByTitle('Saved sample change review')).toBeNull();
+    } else {
+      fireEvent.load(await screen.findByTitle('Saved sample change review'));
+      expect(screen.getByText(defaultOff ? /Off for the resulting sample/ : /Allowed for the selected grants on Claude/)).toBeTruthy();
+      if (needsApproval) {
+        expect(screen.getByRole<HTMLButtonElement>('button', {name: 'Approve this review'}).disabled).toBe(true);
+      } else {
+        await screen.findByText('Review approved and saved.');
+        const publish = await screen.findByRole<HTMLButtonElement>('button', {name: 'Publish sample change'});
+        expect(get).toHaveBeenCalledWith('/seller-workspace/listing-publication',
+          expect.objectContaining({params: {approval_id}}));
+        if (licensed) {
+          expect(publish.disabled).toBe(true);
+          const prepare = await screen.findByRole<HTMLButtonElement>('button', {name: 'Prepare for publishing'});
+          await waitFor(() => expect(prepare.disabled).toBe(false));
+          expect(post).toHaveBeenCalledTimes(1);
+          fireEvent.click(prepare);
+          await screen.findByText('Ready to publish');
+          expect(post).toHaveBeenLastCalledWith('/seller-workspace/listing-preparation', expect.objectContaining({
+            approval_id, draft_id, expected_draft_version: 3, review_hash: reviewHash, render_hash: renderHash,
+          }), expect.anything());
+        } else {
+          expect(screen.queryByRole('button', {name: 'Prepare for publishing'})).toBeNull();
+          expect(get.mock.calls.map(([path]) => path)).not.toContain('/seller-workspace/listing-preparation');
+        }
+        await waitFor(() => expect(publish.disabled).toBe(false));
+      }
+    }
+    if (stale || needsApproval) {
+      expect(screen.queryByText('Review approved and saved.')).toBeNull();
+      expect(get.mock.calls.map(([path]) => path)).not.toContain('/seller-workspace/listing-publication');
+    }
+    expect(post.mock.calls.map(([path]) => path)).toEqual([
+      '/seller-workspace/listing-review', ...(licensed ? ['/seller-workspace/listing-preparation'] : []),
+    ]);
+  } finally {
+    get.mockRestore();
+    post.mockRestore();
+    vi.unstubAllGlobals();
+    useAuthStore.setState({token});
+  }
+});
 
 it.each([{backed: []}, {backed: [0]}])('locally clears two unbacked paused samples while preserving backed indices $backed', async ({backed}) => {
   const {saved, open} = pausedAmendment({sample_decision: 'member_files', sample_object_indices: [...backed, 1, 2]});

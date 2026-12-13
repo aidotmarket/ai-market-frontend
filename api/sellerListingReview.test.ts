@@ -1,6 +1,6 @@
 import { createHash, webcrypto } from 'node:crypto';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { readListingReview, readReviewSourcePage, approveListingReview, recoverSampleAmendmentApproval, reviewSampleAmendment, reviewConfirmationKeys, LISTING_CONFIRMATION_V4, SAMPLE_AMENDMENT_CONFIRMATION, type ListingReview } from './sellerListingReview';
+import { readListingReview, readReviewSourcePage, approveListingReview, recoverSampleAmendmentApproval, reviewSampleAmendment, reviewConfirmationKeys, LISTING_CONFIRMATION_V4, SAMPLE_AMENDMENT_CONFIRMATION, type ApprovalReceipt, type ListingReview } from './sellerListingReview';
 import {nativeClient,nativeSession} from './connector-seller-settings';
 import {useAuthStore} from '@/store/auth';
 import {id, instrument} from '@/tests/fixtures/seller-authority';
@@ -368,11 +368,11 @@ it.each([true, false])('uses the C3 native v6 review and approval shape for memb
   const ai_preview = memberFiles ? {enabled: true, consent_revision: 4, grant_ids: [id(6)], profile: 'claude' as const} :
     {enabled: false, consent_revision: 4, grant_ids: [], profile: null};
   const member = {index: 2, asset_id: id(7), sha256: 'b'.repeat(64)};
-  const binding = {purpose: 'sample_amendment', state_action_id: id(5), before: [], after: memberFiles ? [member] : [],
+  const binding = {purpose: 'sample_amendment' as const, state_action_id: id(5), before: [], after: memberFiles ? [member] : [],
     decision, ai_preview};
   const exact = {
     ...review, fields: draft.content, purpose: draft.purpose, draft_id: draft.draft_id, listing_id: draft.listing_id,
-    base_listing_version_id: draft.base_listing_version_id, draft_version: draft.version, source_version: 2,
+    base_listing_version_id: draft.base_listing_version_id, draft_version: draft.version, source_version: 2, source_hash: 'a'.repeat(64),
     review_hash: 'c'.repeat(64), approval_available: true, missing_fields: [],
     confirmation_version: SAMPLE_AMENDMENT_CONFIRMATION, license_selection: selection,
     confirmation_statements: {ownership_confirmed:'Ownership', privacy_confirmed:'Privacy', price_confirmed:'Price',
@@ -384,7 +384,7 @@ it.each([true, false])('uses the C3 native v6 review and approval shape for memb
       size: 23, state: 'available', binding: 'size_only'}] : [],
     sample_changes: {retained: [], added_or_replaced: selected, removed: []},
   };
-  const receipt = {id:id(8), review_hash:exact.review_hash, render_hash:exact.render_hash, draft_version:draft.version,
+  const receipt = {id:id(8), approved_at:'2026-12-05T00:00:00Z', review_hash:exact.review_hash, render_hash:exact.render_hash, draft_version:draft.version,
     source_version:2, sample_decision:decision, license_selection:selection, sample_amendment:binding};
   const post = vi.spyOn(nativeClient, 'post');
   try {
@@ -418,10 +418,30 @@ it.each([true, false])('uses the C3 native v6 review and approval shape for memb
     ]) {
       expect(() => recoverSampleAmendmentApproval(verified, {...saved, ...changed})).toThrow('Saved sample review could not be verified');
     }
-    for (const changed of [{id: 'unknown'}, {draft_id: id(90)}, {review_hash: 'd'.repeat(64)},
-      {source_version: 3}, {license_selection: {...selection, identity_version: 9}}]) {
-      expect(() => recoverSampleAmendmentApproval(verified, {...saved, approval: {...saved.approval, ...changed}}))
+    post.mockResolvedValueOnce({data: {...exact, approval: receipt}});
+    const restored = await reviewSampleAmendment(draft, ai_preview, signal);
+    expect(restored.approval).toEqual({...receipt, draft_id: draft.draft_id, listing_id: draft.listing_id,
+      base_listing_version_id: draft.base_listing_version_id, source_hash: exact.source_hash});
+    expect(recoverSampleAmendmentApproval(restored, {...verified, approval: null})).toBe(restored);
+    expect(() => recoverSampleAmendmentApproval(restored, {...saved, approval: {...receipt, id: id(99)}}))
+      .toThrow('Saved sample approval could not be verified');
+    for (const changed of [
+      {id: 'unknown'}, {approved_at: '0'}, {approved_at: undefined}, {draft_id: id(90)},
+      {listing_id: null}, {base_listing_version_id: id(91)}, {draft_version: 6},
+      {review_hash: 'd'.repeat(64)}, {render_hash: 'e'.repeat(64)}, {source_version: 3}, {source_hash: 'd'.repeat(64)},
+      {authority_version_id: id(92)}, {sample_decision: memberFiles ? 'none' : 'member_files'},
+      {sample_amendment: undefined}, {sample_amendment: {...binding, state_action_id: id(93)}},
+      {sample_amendment: {...binding, before: [member]}}, {sample_amendment: {...binding, after: [{...member, asset_id: id(94)}]}},
+      {sample_amendment: {...binding, ai_preview: {...ai_preview, consent_revision: 5}}},
+      ...(memberFiles ? [{sample_amendment: {...binding, ai_preview: {...ai_preview, grant_ids: [id(94)]}}}] : []),
+      {license_selection: {...selection, identity_version: 9}},
+    ]) {
+      expect(() => recoverSampleAmendmentApproval(verified, {...saved, approval: {...saved.approval, ...changed} as ApprovalReceipt}))
         .toThrow('Sample approval could not be verified');
+      post.mockResolvedValueOnce({data: {...exact, approval: {...receipt, ...changed}}});
+      await expect(reviewSampleAmendment(draft, ai_preview, signal)).rejects.toThrow('Sample approval could not be verified');
     }
+    post.mockResolvedValueOnce({data: {...exact, approval: receipt, approval_available: false}});
+    await expect(reviewSampleAmendment(draft, ai_preview, signal)).rejects.toThrow('Sample approval could not be verified');
   } finally { post.mockRestore(); }
 });
