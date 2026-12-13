@@ -1106,6 +1106,46 @@ describe('DataRequestDetailClient authenticated fallback loading', () => {
     expect(JSON.stringify({ ...sessionStorage, ...localStorage })).not.toContain(first.client_response_id);
   });
 
+  it.each([
+    ['keyed retry', 0],
+    ['keyed retry', 1],
+    ['exact GET', 0],
+    ['exact GET', 1],
+  ] as const)('recovered quote does not display a contradictory zero response count (%s, count %i)', async (recovery, response_count) => {
+    mocks.submitDataRequestResponse.mockRejectedValueOnce(new Error('Lost result'));
+    const { request } = await renderSupplier({ response_count });
+    const countLabel = response_count === 0 ? '0 responses' : '1 response';
+    fillQuote();
+    const submit = screen.getByRole('button', { name: 'Submit Response' });
+    fireEvent.click(submit);
+    const check = await screen.findByRole('button', { name: 'Check saved quotes' });
+    await waitFor(() => expect(check).toHaveProperty('disabled', false));
+    expect(screen.getByText(countLabel)).toBeTruthy();
+    expect(screen.queryByText('Quote recorded')).toBeNull();
+    expect(mocks.submitDataRequestResponse).toHaveBeenCalledOnce();
+    expect(mocks.getDataRequestResponses).toHaveBeenCalledTimes(2);
+
+    if (recovery === 'keyed retry') {
+      mocks.submitDataRequestResponse.mockResolvedValueOnce(keyedQuote());
+      fireEvent.click(submit);
+    } else {
+      mocks.getDataRequestResponses.mockResolvedValueOnce([keyedQuote()]);
+      fireEvent.click(check);
+    }
+
+    expect(await screen.findByText('Quote recorded')).toBeTruthy();
+    expect(screen.queryAllByText(/^\d+ responses?$/).map(element => element.textContent))
+      .toEqual(response_count === 0 ? [] : [countLabel]);
+    expect(mocks.getDataRequest).toHaveBeenCalledExactlyOnceWith(request.slug);
+    expect(mocks.getDataRequestResponses).toHaveBeenCalledTimes(recovery === 'keyed retry' ? 2 : 3);
+    if (recovery === 'keyed retry') {
+      expect(mocks.submitDataRequestResponse).toHaveBeenCalledTimes(2);
+      expect(mocks.submitDataRequestResponse.mock.calls[1][1]).toBe(mocks.submitDataRequestResponse.mock.calls[0][1]);
+    } else {
+      expect(mocks.submitDataRequestResponse).toHaveBeenCalledOnce();
+    }
+  });
+
   it('keeps entered strings on a hold and assigns a fresh key after editing a refused quote', async () => {
     mocks.submitDataRequestResponse.mockRejectedValueOnce(responseFailure(400, { message: 'Proposal held for review' }))
       .mockImplementationOnce(async () => keyedQuote());

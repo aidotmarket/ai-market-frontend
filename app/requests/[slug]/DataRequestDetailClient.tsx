@@ -376,6 +376,8 @@ export default function DataRequestDetailClient({
   const conflictReceipt = attempt?.outcome === 'conflict' ? attempt.conflictingResponseId : undefined;
   const receipts = attempt ? ownResponses.filter(row => row.id === conflictReceipt)
     : ownResponses.filter(row => !confirmedResponse.current || row.id === confirmedResponse.current.responseId);
+  const showReceipt = (listStatus === 'ready' || listStatus === 'failed') && !isOwner && receipts.length > 0;
+  const staleZeroResponseCount = responseCount === 0 && showReceipt && confirmedResponse.current?.requestId === requestId;
   const lastCheckTime = checkedTime(request?.publication_checked_at);
   const nextCheckTime = checkedTime(request?.publication_retry_at);
 
@@ -954,7 +956,7 @@ export default function DataRequestDetailClient({
           {!priceRange && <span>Currency: {request.currency || 'USD'}</span>}
           <span>Posted {formatDate(request.created_at)}</span>
           {request.buyer_display_name && <span>by {request.buyer_display_name}</span>}
-          {showPublicResponseCount && <span>{responseCount} response{responseCount !== 1 ? 's' : ''}</span>}
+          {showPublicResponseCount && !staleZeroResponseCount && <span>{responseCount} response{responseCount !== 1 ? 's' : ''}</span>}
           {showPublicResponseStatus && <span className="font-medium text-gray-700">{publicResponseStatus}</span>}
         </div>
         {!isAuthenticated && hasResponseCount && responseCount > 0 && (
@@ -1267,7 +1269,7 @@ export default function DataRequestDetailClient({
         </div>
       )}
 
-      {(listStatus === 'ready' || listStatus === 'failed') && !isOwner && receipts.length > 0 && (
+      {showReceipt && (
         <div role="status" className={conflictReceipt ? 'mb-6 rounded-xl border border-gray-200 p-6' : 'mb-6 rounded-xl border border-green-200 bg-green-50 p-6'}>
           <h2 className="text-lg font-semibold">{conflictReceipt ? 'Existing saved quote' : 'Quote recorded'}</h2>
           {receipts.map((response) => (
