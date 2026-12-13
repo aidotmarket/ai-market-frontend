@@ -29,7 +29,7 @@ interface MaskedCount {
 export interface PromoteOut {
   enabled: boolean;
   can_share: boolean;
-  ttl_seconds: 45;
+  ttl_seconds: number;
   links: Partial<Record<PromoteNetwork, PromoteLink>>;
   copy_text: string;
   share_title: string;

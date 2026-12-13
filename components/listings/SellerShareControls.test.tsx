@@ -3,10 +3,10 @@
  */
 import React from 'react';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { ListingShareResponse, PromoteNetwork } from '@/api/share';
-import SellerShareControls from './SellerShareControls';
+import SellerShareControls, { type ListingShareRequests } from './SellerShareControls';
 import ShareKitModal from './ShareKitModal';
 import { promoteShare } from '@/tests/fixtures/promote';
 
@@ -40,7 +40,25 @@ function makeShare(overrides: Partial<ListingShareResponse> = {}): ListingShareR
   };
 }
 
+function makeRefreshedShare(title: string, text: string, caption = makeShare().caption) {
+  const promote = promoteShare().promote!;
+  const x = promote.links.x!;
+  const compose = new URL(x.compose_url);
+  compose.searchParams.set('text', text);
+  return makeShare({
+    caption,
+    promote: {
+      ...promote,
+      share_title: title,
+      copy_text: text,
+      links: { ...promote.links, x: { ...x, compose_url: compose.href } },
+    },
+  });
+}
+
 describe('SellerShareControls', () => {
+  afterEach(() => vi.restoreAllMocks());
+
   beforeEach(() => {
     fetchListingShare.mockReset();
     updateListingShareCaption.mockReset();
@@ -162,35 +180,39 @@ describe('SellerShareControls', () => {
   });
 
   it('regenerates and accepts caption edits with the expected request bodies', async () => {
-    fetchListingShare.mockResolvedValueOnce(makeShare());
+    const regeneratedCaption = {
+      locale: 'en_US',
+      og_title: 'Regenerated title',
+      og_description: 'Regenerated description',
+      caption_text: 'Regenerated caption',
+      status: 'machine',
+      confidence: 0.42,
+    };
+    const savedCaption = {
+      locale: 'en_US',
+      og_title: 'Seller title',
+      og_description: 'Seller description',
+      caption_text: 'Seller caption',
+      status: 'seller_edited',
+      confidence: 1,
+    };
+    const regenerated = makeRefreshedShare('Safe regenerated title', 'Safe regenerated text', regeneratedCaption);
+    const saved = makeRefreshedShare('Safe saved title', 'Safe saved text', savedCaption);
+    fetchListingShare.mockResolvedValueOnce(makeShare()).mockResolvedValueOnce(regenerated).mockResolvedValueOnce(saved);
     updateListingShareCaption
       .mockResolvedValueOnce({
         status: 'drafted',
         fallback_used: true,
-        captions: [
-          {
-            locale: 'en_US',
-            og_title: 'Regenerated title',
-            og_description: 'Regenerated description',
-            caption_text: 'Regenerated caption',
-            status: 'flagged',
-            confidence: 0.42,
-          },
-        ],
+        captions: [regeneratedCaption],
       })
       .mockResolvedValueOnce({
         status: 'accepted',
-        caption: {
-          locale: 'en_US',
-          og_title: 'Seller title',
-          og_description: 'Seller description',
-          caption_text: 'Seller caption',
-          status: 'seller_edited',
-          confidence: 1,
-        },
+        caption: savedCaption,
       });
 
-    render(<SellerShareControls listingId="listing-1" locale="en_US" />);
+    const shareRequests: ListingShareRequests = new Map();
+    const controls = <SellerShareControls listingId="listing-1" locale="en_US" shareRequests={shareRequests} />;
+    const { unmount } = render(controls);
     fireEvent.click(screen.getByRole('button', { name: 'Share' }));
     await screen.findByRole('button', { name: 'Regenerate' });
 
@@ -203,8 +225,19 @@ describe('SellerShareControls', () => {
       });
     });
     expect(await screen.findByText('Fallback caption used. Review before posting.')).toBeTruthy();
-    const x = screen.getByRole('link', { name: 'X' });
-    expect(new URL(x.getAttribute('href')!).searchParams.get('text')).toBe(promoteShare().promote!.copy_text);
+    async function expectPromote(share: ListingShareResponse) {
+      const { links, share_title, copy_text } = share.promote!;
+      await waitFor(() => expect(screen.getByRole('link', { name: 'X' }).getAttribute('href')).toBe(links.x!.compose_url));
+      fireEvent.click(screen.getByRole('button', { name: 'Share kit' }));
+      const dialog = within(await screen.findByRole('dialog', { name: 'Share kit' }));
+      expect(dialog.getByText(share_title)).toBeTruthy();
+      expect(dialog.getByText(copy_text)).toBeTruthy();
+      expect(dialog.getByRole('link', { name: 'X' }).getAttribute('href')).toBe(links.x!.compose_url);
+      fireEvent.click(dialog.getByRole('button', { name: 'Close' }));
+    }
+
+    await expectPromote(regenerated);
+    expect(fetchListingShare).toHaveBeenCalledTimes(2);
 
     fireEvent.change(screen.getByLabelText('OG title'), { target: { value: 'Seller title' } });
     fireEvent.change(screen.getByLabelText('OG description'), { target: { value: 'Seller description' } });
@@ -222,7 +255,14 @@ describe('SellerShareControls', () => {
     });
     expect(await screen.findByText('Caption status: seller_edited')).toBeTruthy();
     expect(screen.getByDisplayValue('Seller caption')).toBeTruthy();
-    expect(x.getAttribute('href')).toBe(promoteShare().promote!.links.x!.compose_url);
+    await expectPromote(saved);
+    expect(fetchListingShare).toHaveBeenCalledTimes(3);
+
+    unmount();
+    render(controls);
+    fireEvent.click(screen.getByRole('button', { name: 'Share' }));
+    await expectPromote(saved);
+    expect(fetchListingShare).toHaveBeenCalledTimes(3);
   });
 
   it('saves German edits using the loaded share locale when the parent omits locale', async () => {
@@ -232,7 +272,7 @@ describe('SellerShareControls', () => {
       caption_text: 'Deutscher Text',
       status: 'seller_edited',
     };
-    fetchListingShare.mockResolvedValueOnce(makeShare({ locale: 'de', caption }));
+    fetchListingShare.mockResolvedValue(makeShare({ locale: 'de', caption }));
     updateListingShareCaption.mockResolvedValueOnce({ status: 'accepted', caption });
 
     render(<SellerShareControls listingId="listing-1" />);
@@ -259,7 +299,7 @@ describe('SellerShareControls', () => {
       caption_text: 'Deutscher Text',
       status: 'seller_edited',
     };
-    fetchListingShare.mockResolvedValueOnce(makeShare({ locale: 'de', caption }));
+    fetchListingShare.mockResolvedValue(makeShare({ locale: 'de', caption }));
     updateListingShareCaption.mockResolvedValueOnce({
       status: 'drafted',
       captions: [
@@ -292,7 +332,7 @@ describe('SellerShareControls', () => {
       status: 'machine',
     };
     const selected = { ...caption, locale: expectedLocale, caption_text: 'Selected draft' };
-    fetchListingShare.mockResolvedValueOnce(makeShare({ locale: loadedLocale, caption }));
+    fetchListingShare.mockResolvedValue(makeShare({ locale: loadedLocale, caption }));
     updateListingShareCaption
       .mockResolvedValueOnce({
         status: 'drafted',
@@ -327,7 +367,7 @@ describe('SellerShareControls', () => {
   it.each(['unmatched', 'empty'])('preserves %s regenerated draft fallback behavior', async (kind) => {
     const share = makeShare({ locale: 'de' });
     const firstDraft = { ...share.caption!, locale: 'fr', caption_text: 'First available draft' };
-    fetchListingShare.mockResolvedValueOnce(share);
+    fetchListingShare.mockResolvedValue(share);
     updateListingShareCaption.mockResolvedValueOnce({
       status: 'drafted',
       captions: kind === 'empty' ? [] : [firstDraft, { ...firstDraft, locale: 'en', caption_text: 'Other draft' }],
@@ -358,14 +398,97 @@ describe('SellerShareControls', () => {
     });
   });
 
-  it('renders an error state without throwing when share fetch fails', async () => {
-    fetchListingShare.mockRejectedValueOnce(new Error('unavailable'));
-
-    render(<SellerShareControls listingId="listing-1" />);
+  it.each(['try again', 'after remount'])('evicts a failed request and retries %s', async (retry) => {
+    fetchListingShare.mockRejectedValueOnce(new Error('unavailable')).mockResolvedValueOnce(makeShare());
+    const shareRequests: ListingShareRequests = new Map();
+    const controls = <SellerShareControls listingId="listing-1" shareRequests={shareRequests} />;
+    const { unmount } = render(controls);
     fireEvent.click(screen.getByRole('button', { name: 'Share' }));
 
-    expect((await screen.findByRole('alert')).textContent).toContain('We could not load your sharing options just now. Reload the page to try again.');
+    expect((await screen.findByRole('alert')).textContent).toContain('We could not load your sharing options just now.');
     expect(screen.queryByRole('button', { name: 'Copy link' })).toBeNull();
+    expect(shareRequests.size).toBe(0);
+    if (retry === 'try again') {
+      fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+    } else {
+      unmount();
+      render(controls);
+      expect(fetchListingShare).toHaveBeenCalledTimes(1);
+      fireEvent.click(screen.getByRole('button', { name: 'Share' }));
+    }
+    expect(await screen.findByRole('button', { name: 'Copy link' })).toBeTruthy();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(fetchListingShare).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['panel', 'share kit', 'unavailable', 'failed'])('checks the server TTL before opening a composer (%s)', async (mode) => {
+    const share = makeShare();
+    share.promote!.ttl_seconds = 3;
+    const now = vi.spyOn(Date, 'now').mockReturnValue(1000);
+    const composer = { href: '', rel: '', click: vi.fn() };
+    const tab = { opener: window, document: { createElement: () => composer }, close: vi.fn() };
+    const open = vi.spyOn(window, 'open').mockReturnValue(tab as unknown as Window);
+    let resolveShare!: (data: ListingShareResponse) => void;
+    let rejectShare!: (error: Error) => void;
+    fetchListingShare.mockResolvedValueOnce(share).mockReturnValueOnce(
+      new Promise<ListingShareResponse>((resolve, reject) => {
+        resolveShare = resolve;
+        rejectShare = reject;
+      }),
+    );
+    render(<SellerShareControls listingId="listing-1" />);
+    fireEvent.click(screen.getByRole('button', { name: 'Share' }));
+    let x = await screen.findByRole('link', { name: 'X' });
+    if (mode === 'share kit') {
+      fireEvent.click(screen.getByRole('button', { name: 'Share kit' }));
+      x = within(await screen.findByRole('dialog')).getByRole('link', { name: 'X' });
+    }
+
+    now.mockReturnValue(3999);
+    x.addEventListener('click', (event) => event.preventDefault(), { once: true });
+    fireEvent.click(x);
+    expect(open).not.toHaveBeenCalled();
+    expect(fetchListingShare).toHaveBeenCalledTimes(1);
+    now.mockReturnValue(4000);
+    expect(fireEvent.click(x)).toBe(false);
+    expect(fetchListingShare).toHaveBeenCalledTimes(2);
+    expect(open).toHaveBeenCalledWith('about:blank', '_blank');
+    expect(tab.opener).toBeNull();
+    expect(composer.click).not.toHaveBeenCalled();
+
+    const refreshed = makeRefreshedShare('Fresh title', 'Fresh text');
+    if (mode === 'failed') {
+      rejectShare(new Error('unavailable'));
+      expect(await screen.findByRole('button', { name: 'Try again' })).toBeTruthy();
+    } else if (mode === 'unavailable') {
+      resolveShare(makeShare({ promote: promoteShare(false).promote }));
+      expect(await screen.findByText("Sharing isn't available yet.")).toBeTruthy();
+    } else {
+      resolveShare(refreshed);
+      await waitFor(() => expect(composer.click).toHaveBeenCalledTimes(1));
+      expect(composer.href).toBe(refreshed.promote!.links.x!.compose_url);
+      expect(composer.rel).toBe('noreferrer');
+      return;
+    }
+    expect(composer.click).not.toHaveBeenCalled();
+    expect(tab.close).toHaveBeenCalledTimes(1);
+  });
+
+  it('refreshes an expired payload when the seller reopens the panel', async () => {
+    const share = makeShare();
+    share.promote!.ttl_seconds = 3;
+    const now = vi.spyOn(Date, 'now').mockReturnValue(1000);
+    const refreshed = makeRefreshedShare('Fresh title', 'Fresh text');
+    fetchListingShare.mockResolvedValueOnce(share).mockResolvedValueOnce(refreshed);
+    render(<SellerShareControls listingId="listing-1" />);
+    fireEvent.click(screen.getByRole('button', { name: 'Share' }));
+    await screen.findByRole('link', { name: 'X' });
+    fireEvent.click(screen.getByRole('button', { name: 'Hide share' }));
+    now.mockReturnValue(4000);
+    expect(fetchListingShare).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole('button', { name: 'Share' }));
+    await waitFor(() => expect(screen.getByRole('link', { name: 'X' }).getAttribute('href')).toBe(refreshed.promote!.links.x!.compose_url));
+    expect(fetchListingShare).toHaveBeenCalledTimes(2);
   });
 });
 

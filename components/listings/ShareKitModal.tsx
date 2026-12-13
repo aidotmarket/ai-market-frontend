@@ -1,6 +1,6 @@
 'use client';
 
-import { useId, useState } from 'react';
+import { useId, useState, type MouseEvent } from 'react';
 import type { PromoteNetwork, PromoteOut } from '@/api/share';
 import { secondaryButtonClass } from '@/components/ui/button-styles';
 
@@ -8,16 +8,47 @@ export const PROMOTE_NETWORKS = {
   x: 'X', li: 'LinkedIn', rd: 'Reddit', bs: 'Bluesky', wa: 'WhatsApp', tg: 'Telegram', em: 'Email',
 } satisfies Record<PromoteNetwork, string>;
 
-export function PromoteNetworkLinks({ promote }: { promote: PromoteOut }) {
+interface PromoteNetworkLinksProps {
+  promote: PromoteOut;
+  getFreshPromote?: () => PromoteOut | null | Promise<PromoteOut | null>;
+}
+
+export function PromoteNetworkLinks({ promote, getFreshPromote }: PromoteNetworkLinksProps) {
   const [message, setMessage] = useState<{ network: PromoteNetwork; copied: boolean } | null>(null);
 
-  async function copyPostText(network: PromoteNetwork) {
+  async function copyPostText(network: PromoteNetwork, text: string) {
     try {
-      await navigator.clipboard.writeText(promote.copy_text);
+      await navigator.clipboard.writeText(text);
       setMessage({ network, copied: true });
     } catch {
       setMessage({ network, copied: false });
     }
+  }
+
+  async function openComposer(event: MouseEvent<HTMLAnchorElement>, network: PromoteNetwork) {
+    setMessage(null);
+    const current = getFreshPromote ? getFreshPromote() : promote;
+    if (current === promote) {
+      if (!promote.links[network]?.prefilled && promote.copy_text) void copyPostText(network, promote.copy_text);
+      return;
+    }
+
+    event.preventDefault();
+    if (!current) return;
+    // Reserve the tab during the click so the refresh can finish before navigation.
+    const tab = window.open('about:blank', '_blank');
+    if (tab) tab.opener = null;
+    const refreshed = await current;
+    const link = refreshed?.links[network];
+    if (!tab || tab.closed || !refreshed || !link) {
+      tab?.close();
+      return;
+    }
+    if (!link.prefilled && refreshed.copy_text) void copyPostText(network, refreshed.copy_text);
+    const composer = tab.document.createElement('a');
+    composer.href = link.compose_url || link.share_url;
+    composer.rel = 'noreferrer';
+    composer.click();
   }
 
   return (
@@ -29,9 +60,9 @@ export function PromoteNetworkLinks({ promote }: { promote: PromoteOut }) {
 
           return (
             <a key={network} href={link.compose_url || link.share_url} target="_blank" rel="noopener noreferrer"
-              className={secondaryButtonClass} onClick={() => {
-                setMessage(null);
-                if (!link.prefilled && promote.copy_text) void copyPostText(network);
+              className={secondaryButtonClass} onClick={(event) => void openComposer(event, network)}
+              onAuxClick={(event) => {
+                if (event.button === 1) void openComposer(event, network);
               }}>
               {PROMOTE_NETWORKS[network]}
             </a>
@@ -52,9 +83,8 @@ export function PromoteNetworkLinks({ promote }: { promote: PromoteOut }) {
   );
 }
 
-export default function ShareKitModal({ cardUrl, promote, onClose }: {
+export default function ShareKitModal({ cardUrl, promote, getFreshPromote, onClose }: PromoteNetworkLinksProps & {
   cardUrl: string;
-  promote: PromoteOut;
   onClose: () => void;
 }) {
   const titleId = useId();
@@ -68,7 +98,7 @@ export default function ShareKitModal({ cardUrl, promote, onClose }: {
         <img src={cardUrl} alt="Share card preview" className="aspect-[1.91/1] w-full rounded-md border border-gray-200 object-cover" />
         <p className="font-medium text-gray-900">{promote.share_title}</p>
         <p className="whitespace-pre-line [overflow-wrap:anywhere] text-sm text-gray-700">{promote.copy_text}</p>
-        <PromoteNetworkLinks promote={promote} />
+        <PromoteNetworkLinks promote={promote} getFreshPromote={getFreshPromote} />
       </div>
     </div>
   );
