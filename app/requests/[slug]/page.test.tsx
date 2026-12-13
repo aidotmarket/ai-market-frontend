@@ -113,6 +113,21 @@ describe('DataRequestDetailPage Demand JSON-LD', () => {
     expect(html).toContain('Need Claims Data');
   });
 
+  it('keeps the canonical response link out of public request rendering and metadata', async () => {
+    fetchDataRequest.mockResolvedValue(makeRequest({ buyer_display_name: 'Synthetic Buyer' }));
+    const { default: Page, generateMetadata } = await importPage();
+    const props = {
+      params: Promise.resolve({ slug: '00000000-0000-4000-8000-000000000001' }),
+      searchParams: Promise.resolve({ response_id: '00000000-0000-4000-8000-000000000002' }),
+    };
+
+    expect(await generateMetadata(props)).toEqual({ title: 'Data Request', robots: { index: false, follow: false } });
+    const html = renderToStaticMarkup(await Page(props));
+    expect(html).toContain('data-has-initial-request="false"');
+    expect(extractJsonLdScripts(html)).toHaveLength(0);
+    expect(fetchDataRequest).not.toHaveBeenCalled();
+  });
+
   it('passes only the originating board filters to the detail client', async () => {
     fetchDataRequest.mockResolvedValueOnce(makeRequest());
     const { default: Page } = await importPage();

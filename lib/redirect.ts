@@ -1,4 +1,4 @@
-import { isRequestId } from './buyer-request-publication';
+import { isRequestId, ownerRequestHref } from './buyer-request-publication';
 
 export const AIM_DATA_CONTINUATION = /^\/oauth\/authorize\?request=([A-Za-z0-9_-]{43})(?![\s\S])/;
 export const CONNECTOR_CONTINUATION = /^\/oauth\/connect\?request=([A-Za-z0-9_-]{43})(?![\s\S])/;
@@ -7,6 +7,11 @@ export const PENDING_ACTION_CONTINUATION = /^\/confirm\/([a-fA-F0-9]{8}-[a-fA-F0
 const ALLOWED_PREFIXES = ['/listings', '/dashboard', '/checkout', '/requests'];
 const LISTING_DETAIL_REDIRECT = /^\/listings\/[a-z0-9](?:[a-z0-9._~-]*[a-z0-9])?(?:[?#][^\r\n]*)?$/i;
 const REDIRECT_CONTROL_CHARACTERS = /[\u0000-\u001F\u007F-\u009F\u2028\u2029]/u;
+
+export function canonicalRequestResponsePath(requestId: string, responseId: string | string[] | undefined): string | null {
+  if (!isRequestId(requestId) || typeof responseId !== 'string' || !isRequestId(responseId)) return null;
+  return `${ownerRequestHref({ id: requestId, slug: null })}?response_id=${responseId}`;
+}
 
 /**
  * Validate a redirect URL to prevent open redirect attacks.
