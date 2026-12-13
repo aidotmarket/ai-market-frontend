@@ -36,6 +36,9 @@ vi.mock('@/components/Toast', () => ({ useToast: () => ({ toast: vi.fn() }) }));
 const request = { id: 'request', slug: 'example', buyer_id: 'buyer', title: 'Buyer data request', description: 'Public safe request description', status: 'open', urgency: 'normal', categories: [], format_preferences: [], currency: 'USD', created_at: '2026-11-07T00:00:00Z', response_count: 1, provenance_requirements: null, published_at: null, price_range_min: null, price_range_max: null, updated_at: null, buyer_display_name: 'Buyer' } satisfies DataRequestDetail;
 const response = { id: 'response', request_id: 'request', proposal: 'An existing nonbinding quote', status: 'submitted', created_at: '2026-11-07T00:00:00Z' };
 const history = { contract: 'request-thread-v1', request_id: 'request', response_id: 'response', can_send: true, items: [], next_cursor: null };
+const requestId = '00000000-0000-4000-8000-000000000001';
+const responseId = '00000000-0000-4000-8000-000000000002';
+const returnPath = `/requests/${requestId}?response_id=${responseId}`;
 const { login, hydrated } = useAuthStore.getState();
 beforeEach(() => {
   vi.clearAllMocks(); mocks.suppressOwnerNotification = false; window.history.replaceState({}, '', '/requests/example'); advanceAuthSessionOwner();
@@ -57,9 +60,6 @@ it.each([
   ['true', 'non-participant'],
 ])('returns from sign-in when anonymization is %s and the viewer is %s', async (flag, viewer) => {
   vi.stubEnv('NEXT_PUBLIC_BUYER_REQUEST_ANONYMIZATION_ENABLED', flag);
-  const requestId = '00000000-0000-4000-8000-000000000001';
-  const responseId = '00000000-0000-4000-8000-000000000002';
-  const returnPath = `/requests/${requestId}?response_id=${responseId}`;
   const savedRequest = { ...request, id: requestId };
   const savedResponse = { ...response, id: responseId, request_id: requestId };
   const message = 'Private reply from the responding seller';
@@ -82,9 +82,11 @@ it.each([
   });
   window.history.replaceState(null, '', `${returnPath}&search=50%25+discount`);
 
-  const landing = render(<DataRequestDetailClient slug={requestId} initialRequest={savedRequest} />);
-  const signIn = await screen.findByRole('link', { name: 'Sign in to continue' });
-  expect(screen.getByRole('heading', { name: 'Request not found' })).toBeTruthy();
+  const landing = render(<DataRequestDetailClient slug={requestId} initialRequest={flag === 'true' ? null : savedRequest} />);
+  const signIn = await screen.findByRole('link', { name: 'Sign in' });
+  expect(screen.getByRole('heading', { name: 'Sign in to see this response' })).toBeTruthy();
+  expect(screen.getByText('Use the account that received the email.')).toBeTruthy();
+  expect(screen.queryByRole('heading', { name: 'Request not found' })).toBeNull();
   expect(screen.queryByText(savedRequest.title)).toBeNull();
   expect(screen.queryByText(savedRequest.description)).toBeNull();
   expect(screen.queryByText(`by ${savedRequest.buyer_display_name}`)).toBeNull();
@@ -115,6 +117,56 @@ it.each([
     expect(screen.queryByRole('heading', { name: 'Private conversation' })).toBeNull();
     expect(mocks.history).not.toHaveBeenCalled();
   }
+});
+
+it.each([true, false])('waits for response-link session restoration when the resolved authentication is %s', async (isAuthenticated) => {
+  vi.stubEnv('NEXT_PUBLIC_BUYER_REQUEST_ANONYMIZATION_ENABLED', 'true');
+  useAuthStore.setState({ user: null, token: null, isAuthenticated: false, hydrated: false });
+  window.history.replaceState(null, '', returnPath);
+  mocks.get.mockResolvedValue({ ...request, id: requestId });
+
+  render(<DataRequestDetailClient slug={requestId} initialRequest={null} />);
+  expect(screen.getByRole('status', { name: 'Loading request' })).toBeTruthy();
+  expect(screen.queryByRole('heading')).toBeNull();
+  expect(screen.queryByRole('link', { name: 'Sign in' })).toBeNull();
+  expect(mocks.get).not.toHaveBeenCalled();
+  expect(mocks.responses).not.toHaveBeenCalled();
+  expect(mocks.selector).not.toHaveBeenCalled();
+
+  act(() => {
+    useAuthStore.setState({
+      hydrated: true,
+      isAuthenticated,
+      user: isAuthenticated ? { id: 'buyer', role: 'buyer' } as User : null,
+      token: isAuthenticated ? 'synthetic' : null,
+    });
+  });
+
+  if (isAuthenticated) {
+    expect(await screen.findByRole('heading', { name: request.title })).toBeTruthy();
+    expect(mocks.get).toHaveBeenCalledExactlyOnceWith(requestId);
+    expect(screen.queryByRole('link', { name: 'Sign in' })).toBeNull();
+  } else {
+    expect(screen.getByRole('heading', { name: 'Sign in to see this response' })).toBeTruthy();
+    expect(mocks.get).not.toHaveBeenCalled();
+  }
+});
+
+it('renders a public response link immediately while signed out with anonymization enabled', async () => {
+  vi.stubEnv('NEXT_PUBLIC_BUYER_REQUEST_ANONYMIZATION_ENABLED', 'true');
+  useAuthStore.setState({ user: null, token: null, isAuthenticated: false, hydrated: false });
+  window.history.replaceState(null, '', returnPath);
+  const publicRequest = { ...request, id: requestId };
+  mocks.get.mockResolvedValue(publicRequest);
+
+  render(<DataRequestDetailClient slug={requestId} initialRequest={publicRequest} />);
+  expect(screen.getByRole('heading', { name: request.title })).toBeTruthy();
+  await act(async () => { useAuthStore.setState({ hydrated: true }); });
+  expect(screen.getByRole('heading', { name: request.title })).toBeTruthy();
+  expect(screen.queryByRole('heading', { name: 'Sign in to see this response' })).toBeNull();
+  expect(mocks.get).toHaveBeenCalledExactlyOnceWith(requestId);
+  expect(mocks.responses).not.toHaveBeenCalled();
+  expect(mocks.selector).not.toHaveBeenCalled();
 });
 
 it('renews an expired request and reloads the permissions for its existing conversation', async () => {

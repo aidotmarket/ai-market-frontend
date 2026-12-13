@@ -1,7 +1,7 @@
 import type { Metadata } from 'next';
 import { fetchDataRequest } from '@/lib/api';
 import type { DataRequestDetail } from '@/types';
-import { hasPrivatePublication } from '@/lib/buyer-request-publication';
+import { buyerRequestAnonymizationEnabled, hasPrivatePublication } from '@/lib/buyer-request-publication';
 import { canonicalRequestResponsePath } from '@/lib/redirect';
 import DataRequestDetailClient from './DataRequestDetailClient';
 
@@ -15,11 +15,17 @@ interface Props {
   searchParams?: Promise<{ page?: string | string[]; category?: string | string[]; search?: string | string[]; response_id?: string | string[] }>;
 }
 
+async function fetchPublicRequest(slug: string, responseId: string | string[] | undefined): Promise<DataRequestDetail | null> {
+  if (!buyerRequestAnonymizationEnabled() && canonicalRequestResponsePath(slug, responseId)) return null;
+  const request: DataRequestDetail | null = await fetchDataRequest(slug);
+  return request && !hasPrivatePublication(request) ? request : null;
+}
+
 export async function generateMetadata({ params, searchParams }: Props): Promise<Metadata> {
   const { slug } = await params;
   const { response_id } = await searchParams ?? {};
-  const request: DataRequestDetail | null = canonicalRequestResponsePath(slug, response_id) ? null : await fetchDataRequest(slug);
-  if (!request || hasPrivatePublication(request)) {
+  const request = await fetchPublicRequest(slug, response_id);
+  if (!request) {
     return {
       title: 'Data Request',
       robots: { index: false, follow: false },
@@ -60,8 +66,8 @@ export default async function DataRequestDetailPage({ params, searchParams }: Pr
   if (typeof category === 'string' && category.trim()) boardParams.set('category', category.trim());
   if (typeof search === 'string' && search.trim()) boardParams.set('search', search.trim());
   const boardQuery = boardParams.toString();
-  const request: DataRequestDetail | null = canonicalRequestResponsePath(slug, response_id) ? null : await fetchDataRequest(slug);
-  if (!request || hasPrivatePublication(request)) {
+  const request = await fetchPublicRequest(slug, response_id);
+  if (!request) {
     return <DataRequestDetailClient slug={slug} initialRequest={null} boardQuery={boardQuery} />;
   }
 

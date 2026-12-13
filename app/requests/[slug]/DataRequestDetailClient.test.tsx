@@ -16,6 +16,7 @@ const mocks = vi.hoisted(() => ({
   auth: {
     user: null as User | null,
     isAuthenticated: false,
+    hydrated: true,
     token: null as string | null,
   },
   routerPush: vi.fn(),
@@ -576,7 +577,7 @@ describe('DataRequestDetailClient authenticated fallback loading', () => {
     window.history.replaceState(null, '', `${requestPath}?response_id=${responseQuery}&search=50%25+discount`);
     render(<DataRequestDetailClient slug={connectorDraftId} initialRequest={null} />);
 
-    const link = await screen.findByRole('link', { name: 'Sign in to continue' });
+    const link = await screen.findByRole('link', { name: expectedQuery ? 'Sign in' : 'Sign in to continue' });
     const loginUrl = new URL(link.getAttribute('href')!, window.location.origin);
     const redirect = loginUrl.searchParams.get('redirect');
     expect(loginUrl.pathname).toBe('/login');

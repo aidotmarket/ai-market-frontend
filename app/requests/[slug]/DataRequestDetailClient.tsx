@@ -123,13 +123,15 @@ export default function DataRequestDetailClient({
   boardQuery,
 }: DataRequestDetailClientProps) {
   const boardHref = boardQuery ? `/requests?${boardQuery}` : '/requests';
-  const { user, isAuthenticated } = useAuthStore();
+  const { user, isAuthenticated, hydrated } = useAuthStore();
   const router = useRouter();
   const searchParams = useSearchParams();
   const search = searchParams?.toString() ?? '';
   const [responseId, duplicateResponseId] = searchParams?.getAll('response_id') ?? [];
   const responseReturnPath = canonicalRequestResponsePath(slug, duplicateResponseId === undefined ? responseId : undefined);
-  const signInForResponse = !isAuthenticated && responseReturnPath !== null;
+  const hasPublicInitialRequest = initialRequest && !hasPrivatePublication(initialRequest);
+  const responseSignInPath = buyerRequestAnonymizationEnabled() && hasPublicInitialRequest ? null : responseReturnPath;
+  const waitForResponseAuth = responseSignInPath !== null && (!hydrated || !isAuthenticated);
   const { toast } = useToast();
 
   const owner = useSyncExternalStore(subscribeAuthSessionOwner, authSessionOwner, authSessionOwner);
@@ -402,9 +404,9 @@ export default function DataRequestDetailClient({
   }, [slug, context, user, userId, isAuthenticated]);
 
   useEffect(() => {
-    if (!signInForResponse) loadData();
+    if (!waitForResponseAuth) loadData();
     return () => { loadGeneration.current++; };
-  }, [loadData, signInForResponse]);
+  }, [loadData, waitForResponseAuth]);
 
   async function retryRead() {
     if (retryPending.current || mutationPending.current) return;
@@ -630,28 +632,41 @@ export default function DataRequestDetailClient({
     }
   }
 
-  if (!signInForResponse && (loading || requestRecord.context !== context)) {
+  if (responseSignInPath && hydrated && !isAuthenticated) {
     return (
-      <div className="flex min-h-[60vh] items-center justify-center">
+      <div className="mx-auto max-w-3xl px-4 sm:px-6 lg:px-8 py-16 text-center">
+        <h1 className="text-2xl font-bold text-gray-900 mb-2">Sign in to see this response</h1>
+        <p className="text-gray-500 mb-6">Use the account that received the email.</p>
+        <Link
+          href={`/login?redirect=${encodeURIComponent(responseSignInPath)}`}
+          className="rounded-lg bg-[#3F51B5] px-6 py-2.5 text-sm font-medium text-white hover:bg-[#3545a0]"
+        >
+          Sign in
+        </Link>
+      </div>
+    );
+  }
+
+  if (waitForResponseAuth || loading || requestRecord.context !== context) {
+    return (
+      <div role="status" aria-label="Loading request" className="flex min-h-[60vh] items-center justify-center">
         <div className="h-8 w-8 animate-spin rounded-full border-4 border-[#3F51B5] border-t-transparent" />
       </div>
     );
   }
 
-  if (signInForResponse || !request) {
-    const error = signInForResponse ? null : readError;
+  if (!request) {
     const loginRedirect = responseReturnPath ?? ownerRequestHref({ id: slug, slug: null });
-    const offerSignIn = signInForResponse || (!error && !isAuthenticated && buyerRequestAnonymizationEnabled() && isRequestId(slug));
     return (
       <div className="mx-auto max-w-3xl px-4 sm:px-6 lg:px-8 py-16 text-center">
-        <h1 className="text-2xl font-bold text-gray-900 mb-2">{error === 'gone' ? 'Request no longer available' : error === 'unavailable' ? 'Request could not be loaded' : 'Request not found'}</h1>
-        <p className="text-gray-500 mb-6">{error === 'gone' ? 'This request is no longer available.' : error === 'unavailable' ? 'This request is temporarily unavailable. Try loading it again.' : 'This data request was removed or does not exist.'}</p>
-        {error === 'unavailable' && (
+        <h1 className="text-2xl font-bold text-gray-900 mb-2">{readError === 'gone' ? 'Request no longer available' : readError === 'unavailable' ? 'Request could not be loaded' : 'Request not found'}</h1>
+        <p className="text-gray-500 mb-6">{readError === 'gone' ? 'This request is no longer available.' : readError === 'unavailable' ? 'This request is temporarily unavailable. Try loading it again.' : 'This data request was removed or does not exist.'}</p>
+        {readError === 'unavailable' && (
           <button type="button" onClick={retryRead} className="mr-3 rounded-lg border border-gray-300 px-6 py-2.5 text-sm font-medium text-gray-700 hover:bg-gray-50">
             Retry
           </button>
         )}
-        {offerSignIn && (
+        {!readError && !isAuthenticated && buyerRequestAnonymizationEnabled() && isRequestId(slug) && (
           <Link href={`/login?redirect=${encodeURIComponent(loginRedirect)}`} className="mr-3 text-sm text-[#3F51B5] underline">
             Sign in to continue
           </Link>
