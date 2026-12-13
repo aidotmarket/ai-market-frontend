@@ -11,7 +11,7 @@ import { useRouter, useParams } from 'next/navigation';
 import { getListingAccessWindow, getListing, updateListing, unpublishListing, publishListing } from '@/api/listings';
 import { notifyCapabilitiesChanged } from '@/components/onboarding/SellerSetupProgressBar';
 import { useToast } from '@/components/Toast';
-import { belowPublicListingFloor, LISTING_MAX_CENTS, listingPriceCents, publicListingFloorEnabled, publicListingPriceCopy, publicPriceRefusal } from '@/lib/public-listing-price';
+import { belowPublicListingFloor, listingPriceCents, publicListingFloorEnabled, publicListingPriceCopy, publicPriceRefusal } from '@/lib/public-listing-price';
 import { useAllAILocale } from '@/components/allai/AllAIContext';
 import { formatListingActionError } from '@/lib/listing-action-error';
 import SellerAtAGlance from '@/components/listings/SellerAtAGlance';
@@ -54,7 +54,9 @@ export default function EditListingPage() {
   const floorEnabled = publicListingFloorEnabled();
   const locale = useAllAILocale();
   const priceCopy = publicListingPriceCopy[locale];
-  const [savedPricing, setSavedPricing] = useState<Pick<EditData, 'price' | 'pricing_type'>>();
+  const [savedPricing, setSavedPricing] = useState<Pick<EditData, 'price' | 'pricing_type'> & {
+    storedPrice: number | string | undefined;
+  }>();
   const [priceError, setPriceError] = useState<string | null>(null);
   const [displayOnly, setDisplayOnly] = useState(false);
 
@@ -111,9 +113,9 @@ export default function EditListingPage() {
     setSavedGatewaySourceListingId(id);
     setSavedGateway(gateway); setSourceFiles(files); setPublishError(null); setPublishBlockers([]);
   }, [id]);
-  const cents = listingPriceCents(data.price, Number.MAX_SAFE_INTEGER);
+  const cents = listingPriceCents(data.price);
   const priceChanged = savedPricing
-    ? data.price !== savedPricing.price && (cents === undefined || cents !== listingPriceCents(savedPricing.price, Number.MAX_SAFE_INTEGER))
+    ? data.price !== savedPricing.price && (cents === undefined || cents !== listingPriceCents(savedPricing.price))
     : data.price !== '10';
   const labelChanged = !!savedPricing && data.pricing_type !== savedPricing.pricing_type;
   const pricingChanged = priceChanged || labelChanged;
@@ -137,10 +139,10 @@ export default function EditListingPage() {
       if (licensesEnabled && l.license_selection) setLicenceEdit({account,id,selection:l.license_selection});
       setListingSlug(typeof l.slug === 'string' ? l.slug : undefined);
       setHasStoredFormat(Boolean(l.data_format));
-      const savedPrice = l.pricing?.price ?? l.price;
+      const storedPrice = l.pricing?.price ?? l.price ?? (floorEnabled ? undefined : 10);
       const pricingType = l.pricing?.pricing_type ?? l.pricing_type ?? 'one_time';
-      const price = String(savedPrice ?? (floorEnabled ? '' : 10));
-      setSavedPricing({price, pricing_type: pricingType});
+      const price = String(storedPrice ?? '');
+      setSavedPricing({price, pricing_type: pricingType, storedPrice});
       const metadata = l.structured_metadata;
       setDisplayOnly(!!l.public_reference || !!metadata && typeof metadata === 'object' &&
         ('public_reference' in metadata || 'generated_sample' in metadata));
@@ -194,11 +196,11 @@ export default function EditListingPage() {
   const handleSave = async () => {
     if (descriptionTooLong(data.description)) return;
     setPriceError(null);
-    if (cents === undefined || (floorEnabled && priceChanged && cents > LISTING_MAX_CENTS)) {
-      setPriceError(floorEnabled ? priceCopy.amount : priceCopy.amountFormat);
+    if (cents === undefined && data.price !== savedPricing?.price) {
+      setPriceError(priceCopy.amountFormat);
       return;
     }
-    const price = cents / 100;
+    const price = cents === undefined ? savedPricing?.storedPrice : cents / 100;
     setActionError(null);
     setSaving(true);
     const submittedFormat = data.data_format;
@@ -217,7 +219,7 @@ export default function EditListingPage() {
         compliance_notes: data.compliance_notes,
       });
       if (floorEnabled && pricingChanged) {
-        setSavedPricing({price: data.price, pricing_type: data.pricing_type});
+        setSavedPricing({price: data.price, pricing_type: data.pricing_type, storedPrice: price});
         setPublishError(null);
       }
       setHasStoredFormat(previous => submittedFormat ? true : previous);

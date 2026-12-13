@@ -305,6 +305,32 @@ it.each([undefined, 'false', 'true'])('saves a decimal comma as a dot in Workspa
   } finally { vi.unstubAllEnvs(); }
 });
 
+it.each([undefined, 'false', 'true'])('enforces the Workspace maximum and cent precision with flag %s', async flag => {
+  vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', flag);
+  try {
+    const save = vi.fn().mockResolvedValue(undefined);
+    render(<SellerListingEditor onSave={save} />);
+    fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Draft title' } });
+    const field = screen.getByLabelText<HTMLInputElement>('Your price (USD)');
+    const saveButton = screen.getByRole<HTMLButtonElement>('button', { name: 'Save private draft' });
+    for (const value of ['1000000.00', '250.001']) {
+      fireEvent.change(field, { target: { value } });
+      expect(field.value).toBe(value);
+      expect(field.getAttribute('aria-invalid')).toBe('true');
+      expect(screen.getByRole('alert').textContent).toContain('$999,999.99');
+      expect(saveButton.disabled).toBe(true);
+      fireEvent.click(saveButton);
+      expect(save).not.toHaveBeenCalled();
+    }
+    fireEvent.change(field, { target: { value: '999999.99' } });
+    expect(field.getAttribute('aria-invalid')).toBe('false');
+    expect(saveButton.disabled).toBe(false);
+    fireEvent.click(saveButton);
+    await act(async () => {});
+    expect(save).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ price: '999999.99' }), undefined);
+  } finally { vi.unstubAllEnvs(); }
+});
+
 it('preserves a sub-floor price on private draft save with the public floor enabled', async () => {
   vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', 'true');
   try {

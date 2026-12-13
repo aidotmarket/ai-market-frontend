@@ -14,9 +14,10 @@ export const LISTING_STEPS = [
 ] as const;
 export type ListingStep = {view: WorkspaceView; name: string; state: 'done'|'skipped'|'current'|'blocked'|'to do'; reason: string; next: boolean};
 export const PRICE_REASON = 'Enter $0 for a free listing or $25 to $999,999.99 for a paid listing. Use a dot or comma for up to two decimal places and omit thousands separators.';
+const WORKSPACE_MAX_PRICE_CENTS = 99_999_999;
 export function admissiblePrice(price: string) {
   const cents = listingPriceCents(price);
-  return cents !== undefined && (cents === 0 || cents >= 2500);
+  return cents !== undefined && (cents === 0 || cents >= 2500 && cents <= WORKSPACE_MAX_PRICE_CENTS);
 }
 export function reviewRefusal(review: ListingReview): string {
   if (review.missing_fields.includes('price')) return PRICE_REASON;

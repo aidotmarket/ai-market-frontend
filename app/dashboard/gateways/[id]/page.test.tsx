@@ -45,7 +45,10 @@ async function ready() { render(<GatewayPage />); await screen.findByText('Test 
 
 const describedFile = { ...file, offerable: true, description: { ...file.description, state: 'described' as const, row_count: 2, columns: [{ name: 'safe', type: 'integer', null_rate_pct: 0, distinct_bucket: '2-10' }] } };
 
-it.each([undefined, 'false', 'true'])('retains unresolved gateway prices and submits a decimal comma with flag %s', async flag => {
+it.each([undefined, 'false', 'true'].flatMap(flag => [
+  { flag, entered: '99,50', amount: 99.5 },
+  { flag, entered: '1000000.00', amount: 1_000_000 },
+]))('retains invalid gateway prices and submits $entered as $amount with flag $flag', async ({ flag, entered, amount }) => {
   vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', flag);
   api.files.mockResolvedValue({ files: [describedFile], next_cursor: null });
   await ready();
@@ -55,7 +58,7 @@ it.each([undefined, 'false', 'true'])('retains unresolved gateway prices and sub
   fireEvent.change(screen.getByLabelText('Description'), { target: { value: 'A useful data set' } });
   const price = screen.getByLabelText<HTMLInputElement>(/^Price/);
   const create = screen.getByRole('button', { name: 'Create draft' });
-  for (const value of ['99,', '1,000', '1,000.00']) {
+  for (const value of ['99,', '1,000', '1,000.00', '250.001']) {
     fireEvent.change(price, { target: { value } });
     fireEvent.click(create);
     expect(api.createDraft).not.toHaveBeenCalled();
@@ -64,12 +67,13 @@ it.each([undefined, 'false', 'true'])('retains unresolved gateway prices and sub
     const guidance = screen.getByRole('alert');
     expect(price.getAttribute('aria-describedby')).toBe(guidance.id);
     expect(guidance.textContent).toContain('Use a dot or comma');
+    expect(guidance.textContent).not.toContain('$999,999.99');
   }
-  fireEvent.change(price, { target: { value: '99,50' } });
+  fireEvent.change(price, { target: { value: entered } });
   fireEvent.click(create);
   await waitFor(() => expect(api.push).toHaveBeenCalledWith('/dashboard/listings/listing-1/edit'));
-  expect(api.createDraft).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ price: 99.5 }));
-  expect(price.value).toBe('99,50');
+  expect(api.createDraft).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ price: amount }));
+  expect(price.value).toBe(entered);
 });
 
 it('creates a raw draft from selected offerable files, saves its source, then opens the editor', async () => {

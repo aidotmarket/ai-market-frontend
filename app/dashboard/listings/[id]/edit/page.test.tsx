@@ -113,7 +113,7 @@ describe('EditListingPage', () => {
       render(<EditListingPage />);
       const price = await screen.findByLabelText<HTMLInputElement>('Price (USD)');
       const save = screen.getByRole('button', { name: flag === 'true' && status === 'published' ? 'Save changes' : 'Save Draft' });
-      for (const value of ['', ' ', '-', '.', '25.', '25,', '25e', '1,000', '1.000,00']) {
+      for (const value of ['', ' ', '-', '.', '25.', '25,', '25e', '1,000', '1.000,00', '250.001']) {
         fireEvent.change(price, { target: { value } });
         fireEvent.click(save);
         expect(listingsApi.updateListing).not.toHaveBeenCalled();
@@ -122,6 +122,7 @@ describe('EditListingPage', () => {
         const guidance = screen.getByRole('alert');
         expect(price.getAttribute('aria-describedby')).toBe(guidance.id);
         expect(guidance.textContent).toContain('Use a dot or comma');
+        expect(guidance.textContent).not.toContain('$999,999.99');
       }
       fireEvent.change(price, { target: { value: '0' } });
       fireEvent.click(save);
@@ -136,6 +137,43 @@ describe('EditListingPage', () => {
         'listing-1', expect.objectContaining({ price: 99.05 }),
       ));
       expect(price.value).toBe('99,05');
+    });
+
+    it.each(['draft', 'published'])('submits a million-dollar price unchanged on a %s listing', async status => {
+      vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', flag);
+      listingsApi.getListing.mockResolvedValue({ ...baseListing, status });
+      render(<EditListingPage />);
+      const price = await screen.findByLabelText<HTMLInputElement>('Price (USD)');
+      fireEvent.change(price, { target: { value: '1000000.00' } });
+      fireEvent.click(screen.getByRole('button', { name: flag === 'true' && status === 'published' ? 'Save changes' : 'Save Draft' }));
+      await waitFor(() => expect(listingsApi.updateListing).toHaveBeenCalledExactlyOnceWith(
+        'listing-1', expect.objectContaining({ price: 1_000_000 }),
+      ));
+      expect(price.value).toBe('1000000.00');
+    });
+
+    it.each(['draft', 'published'])('saves metadata when the unchanged saved price has more than two decimals on a %s listing', async status => {
+      vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', flag);
+      listingsApi.getListing.mockResolvedValue({
+        ...baseListing, status, pricing: { price: 24.999, pricing_type: 'one_time' },
+      });
+      render(<EditListingPage />);
+      const price = await screen.findByLabelText<HTMLInputElement>('Price (USD)');
+      expect(price.value).toBe('24.999');
+      fireEvent.change(screen.getByDisplayValue(baseListing.title), { target: { value: 'Updated listing title' } });
+      fireEvent.click(screen.getByRole('button', { name: flag === 'true' && status === 'published' ? 'Save changes' : 'Save Draft' }));
+      await waitFor(() => expect(toast).toHaveBeenCalledWith('Listing saved', 'success'));
+      expect(listingsApi.updateListing).toHaveBeenCalledExactlyOnceWith(
+        'listing-1', expect.objectContaining({ title: 'Updated listing title' }),
+      );
+      const patch = listingsApi.updateListing.mock.calls[0][1];
+      if (flag === 'true') {
+        expect(patch).not.toHaveProperty('price');
+        expect(patch).not.toHaveProperty('pricing_type');
+      } else {
+        expect(patch).toMatchObject({ price: 24.999, pricing_type: 'one_time' });
+      }
+      expect(price.value).toBe('24.999');
     });
   });
 
@@ -208,18 +246,6 @@ describe('EditListingPage', () => {
     const patch = listingsApi.updateListing.mock.calls[0][1];
     expect(patch.pricing_type).toBe('subscription');
     expect(patch).not.toHaveProperty('price');
-  });
-
-  it.each(['250.001', '1000000.00'])('keeps invalid price text %s available for correction', async value => {
-    vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', 'true');
-    listingsApi.getListing.mockResolvedValue({...baseListing, status:'draft'});
-    render(<EditListingPage />);
-    const price = await screen.findByLabelText<HTMLInputElement>('Price (USD)');
-    fireEvent.change(price, {target:{value}});
-    fireEvent.click(screen.getByRole('button', {name:'Save Draft'}));
-    expect(listingsApi.updateListing).not.toHaveBeenCalled();
-    expect(price.value).toBe(value);
-    expect(screen.getByRole('alert').textContent).toContain('$999,999.99');
   });
 
   it('shows the unchanged DRAFT_IN_PROGRESS sentence when updating a published description is refused',async()=>{

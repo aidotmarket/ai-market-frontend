@@ -2,13 +2,11 @@ import type { AnonymousAllAILocale } from './i18n/anonymous-allai';
 
 export const publicListingFloorEnabled = () => process.env.NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED === 'true';
 export const PUBLIC_LISTING_FLOOR_CENTS = 25_000;
-export const LISTING_MAX_CENTS = 99_999_999;
 
-export function listingPriceCents(value: string, maximumCents = LISTING_MAX_CENTS): number | undefined {
+export function listingPriceCents(value: string): number | undefined {
   const match = /^([0-9]{1,12})(?:[.,]([0-9]{1,2}))?$/.exec(value);
   if (!match || match[0] !== value) return undefined;
-  const cents = Number(match[1]) * 100 + Number((match[2] ?? '').padEnd(2, '0'));
-  return cents <= maximumCents ? cents : undefined;
+  return Number(match[1]) * 100 + Number((match[2] ?? '').padEnd(2, '0'));
 }
 
 export function belowPublicListingFloor(value: string): boolean {
@@ -29,7 +27,6 @@ export const publicListingPriceCopy = {
     resume: 'If this action resumes sales, the paid price must be at least US$250. If needed, update the price before trying again.',
     savedPrice: 'Set the saved paid price to at least US$250 before publishing or resuming sales.',
     saveFirst: 'Save your pricing changes before publishing.',
-    amount: 'Enter a USD amount from $0 to $999,999.99. Use a dot or comma for up to two decimal places and omit thousands separators. Enter 0 for a free listing.',
     amountFormat: 'Enter a USD amount. Use a dot or comma for up to two decimal places and omit thousands separators. Enter 0 for a free listing.',
     refusal: 'Review the USD price and any discounts or minimum quantities. Each public charge and effective amount must be at least US$250. Save any changes and try again.',
   },
@@ -44,7 +41,6 @@ export const publicListingPriceCopy = {
     resume: 'Si esta acción reanuda las ventas, el precio de pago debe ser de al menos 250 USD. Si es necesario, actualiza el precio antes de volver a intentarlo.',
     savedPrice: 'Guarda un precio de pago de al menos 250 USD antes de publicar o reanudar las ventas.',
     saveFirst: 'Guarda los cambios de precio antes de publicar.',
-    amount: 'Introduce un importe de 0 a 999.999,99 USD. Usa un punto o una coma para indicar hasta dos decimales y omite los separadores de miles. Introduce 0 para un anuncio gratuito.',
     amountFormat: 'Introduce un importe en USD. Usa un punto o una coma para indicar hasta dos decimales y omite los separadores de miles. Introduce 0 para un anuncio gratuito.',
     refusal: 'Revisa el precio en USD, los descuentos y las cantidades mínimas. Cada cobro público e importe efectivo debe ser de al menos 250 USD. Guarda los cambios y vuelve a intentarlo.',
   },
@@ -59,11 +55,10 @@ export const publicListingPriceCopy = {
     resume: '如果此操作将恢复销售，付费价格必须至少为 250 美元。如有需要，请更新价格后重试。',
     savedPrice: '发布或恢复销售前，请保存至少 250 美元的付费价格。',
     saveFirst: '请先保存价格更改，再发布商品。',
-    amount: '请输入 0 至 999,999.99 美元的金额。可用点或逗号分隔最多两位小数，请省略千位分隔符。免费商品请输入 0。',
     amountFormat: '请输入美元金额。可用点或逗号分隔最多两位小数，请省略千位分隔符。免费商品请输入 0。',
     refusal: '请检查美元价格、折扣和最低购买数量。每笔公开收费及其实际金额必须至少为 250 美元。保存更改后重试。',
   },
-} satisfies Record<AnonymousAllAILocale, Record<'draft' | 'publish' | 'changes' | 'liveEdit' | 'mixed' | 'assistant' | 'saveChanges' | 'resume' | 'savedPrice' | 'saveFirst' | 'amount' | 'amountFormat' | 'refusal', string>>;
+} satisfies Record<AnonymousAllAILocale, Record<'draft' | 'publish' | 'changes' | 'liveEdit' | 'mixed' | 'assistant' | 'saveChanges' | 'resume' | 'savedPrice' | 'saveFirst' | 'amountFormat' | 'refusal', string>>;
 
 function record(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === 'object' && !Array.isArray(value)

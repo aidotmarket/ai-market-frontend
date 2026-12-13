@@ -10,7 +10,7 @@ import { loadGatewayAccess, sellerSetupSteps, useGatewayOnboardingExposure, useG
 import SellerSetupPanel from '@/components/gateways/SellerSetupPanel';
 import OnboardingChecklist from '@/components/gateways/OnboardingChecklist';
 import { gatewayErrorCode } from '@/api/gatewayDelivery';
-import { belowPublicListingFloor, LISTING_MAX_CENTS, listingPriceCents, publicListingFloorEnabled, publicListingPriceCopy, publicPriceRefusal } from '@/lib/public-listing-price';
+import { belowPublicListingFloor, listingPriceCents, publicListingFloorEnabled, publicListingPriceCopy, publicPriceRefusal } from '@/lib/public-listing-price';
 import { useAllAILocale } from '@/components/allai/AllAIContext';
 import { createDraftListing } from '@/api/listings';
 import { acknowledgeGatewayIdentity, describeGatewayFile, gatewayChecklistRequestError, gatewayErrorDetails, getGatewayFile, getSellerGateway, listGatewayFiles, listReceivedMessages, patchSellerGateway, revokeSellerGateway, saveGatewayListingSource, startDoorCheck } from '@/api/sellerGateways';
@@ -81,7 +81,7 @@ function GatewayDetail({ id }: { id: string }) {
   const [listingTitle, setListingTitle] = useState('');
   const [listingDescription, setListingDescription] = useState('');
   const [listingPrice, setListingPrice] = useState('');
-  const cents = listingPriceCents(listingPrice, floorEnabled ? LISTING_MAX_CENTS : Number.MAX_SAFE_INTEGER);
+  const cents = listingPriceCents(listingPrice);
   const admissibleDraftPrice = cents !== undefined && (cents === 0 || cents >= 2500);
   const [listingError, setListingError] = useState<{ message: string; terms: boolean; price?: boolean } | null>(null);
   const [creatingListing, setCreatingListing] = useState(false);
@@ -332,7 +332,7 @@ function GatewayDetail({ id }: { id: string }) {
     const title = listingTitle.trim();
     const description = listingDescription.trim();
     if (cents === undefined) {
-      setListingError({ message: floorEnabled ? priceCopy.amount : priceCopy.amountFormat, terms: false, price: true });
+      setListingError({ message: priceCopy.amountFormat, terms: false, price: true });
       return;
     }
     if (selectedFiles.length < 1 || selectedFiles.length > 200 || title.length < 3 || title.length > 255 || description.length < 10 || !admissibleDraftPrice) {
