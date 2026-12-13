@@ -7,6 +7,8 @@ import axios from 'axios';
 import NativeSellerAuth from '@/components/NativeSellerAuth';
 import {nativeAuthError} from '@/api/connector-seller-settings';
 import {useListingFlow} from './GuidedListingFlow';
+import {publicListingPriceCopy,publicPriceRefusal} from '@/lib/public-listing-price';
+import {useAllAILocale} from '@/components/allai/AllAIContext';
 import SellerPublication from './SellerPublication';
 import { approveListingReview, canApproveReviewLicense, SAMPLE_AMENDMENT_CONFIRMATION, reviewConfirmationKeys, type ListingReview } from '@/api/sellerListingReview';
 import CovenantConfirmationStatus from './CovenantConfirmationStatus';
@@ -18,6 +20,7 @@ import { PolishApprovalRecovery } from './PolishApprovalRecovery';
 import { pendingPolishAccept, usePendingPolishAccept } from './pendingPolishAccept';
 
 export default function SellerApproval({review, active, rendered,disabled=false,standalone=false,showSample,onPublished,onDisabled}: {review: ListingReview; active: boolean; rendered: boolean;disabled?:boolean;standalone?:boolean;showSample?:boolean;onPublished?:(receipt:PublicationReceipt)=>void;onDisabled?:()=>void}) {
+  const priceCopy=publicListingPriceCopy[useAllAILocale()];
   const workspaceFlow=useListingFlow();
   const flow=standalone ? null : workspaceFlow;
   const draftStore = useOptionalSellerListingDraft();
@@ -72,7 +75,9 @@ export default function SellerApproval({review, active, rendered,disabled=false,
       if (amendment && sampleAmendmentErrorCode(failure) === "sample_amendment_disabled") onDisabled?.();
       if (!amendment && polishEnabled && !reviewNetworkFailure(failure)) identity.current = null;
       setAuthError(nativeAuthError(failure));
-      if (axios.isAxiosError(failure) && failure.response?.status === 409) {
+      const priceRefusal=publicPriceRefusal(failure,priceCopy);
+      if (priceRefusal) setError(priceRefusal);
+      else if (axios.isAxiosError(failure) && failure.response?.status === 409) {
         const refusal = reviewError(failure);
         if (!amendment && polishEnabled && (refusal.code === 'REVIEW_CONFLICT' || refusal.stale_removals?.length || refusal.removals_required ||
             refusal.message?.startsWith(polishCopy.evidenceChanged) || refusal.code === 'FACT_CONFIRMATION_REQUIRED')) {
@@ -89,7 +94,7 @@ export default function SellerApproval({review, active, rendered,disabled=false,
   }
   const sampleFiles=typeof review.sample_status==='object'?review.sample_status.files:[];
   const covenantStatus=!amendment&&signoffAtLicence&&covenantConfirmed&&<CovenantConfirmationStatus confirmedAt={review.covenant_confirmed_at}/>;
-  if (receipt) return <><p role="status" className="rounded-xl border border-green-200 bg-green-50 p-5 text-sm text-green-900">Review approved and saved.</p>{covenantStatus}{!flow&&<SellerPublication key={receipt.id} approval={receipt} active={active} rendered={rendered} standalone={standalone} showSample={showSample} onPublished={onPublished} onDisabled={onDisabled} />}</>;
+  if (receipt) return <><p role="status" className="rounded-xl border border-green-200 bg-green-50 p-5 text-sm text-green-900">Review approved and saved.</p>{covenantStatus}{!flow&&<SellerPublication key={receipt.id} approval={receipt} firstPublicationPrice={review.fields?.price} active={active} rendered={rendered} standalone={standalone} showSample={showSample} onPublished={onPublished} onDisabled={onDisabled} />}</>;
   return <><form onSubmit={approve} className="space-y-5 rounded-xl border border-gray-200 bg-white p-5 sm:p-6">
     <fieldset disabled={busy || !active || stale || disabled || !!polishRefusal} className="space-y-4"><legend className="text-lg font-semibold text-gray-900">Confirm this review</legend>
       {review.source_page&&<p className="text-sm font-medium text-gray-900">Files included ({review.source_page.total_count.toLocaleString('en')})</p>}

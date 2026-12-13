@@ -5,7 +5,7 @@ import SellerListingVisibility from './SellerListingVisibility';
 import type {PublicationReceipt} from '@/api/sellerListingPublication';
 const api=vi.hoisted(()=>({setPublicationVisibility:vi.fn()}));vi.mock('@/api/sellerListingPublication',()=>api);
 const publication={id:'p',listing_id:'l',status:'published',is_listed:true} as PublicationReceipt;
-afterEach(cleanup);beforeEach(()=>vi.resetAllMocks());
+afterEach(()=>{cleanup();vi.unstubAllEnvs();});beforeEach(()=>vi.resetAllMocks());
 it('only pauses after a click and reuses the same request after an unknown outcome',async()=>{
   const onChange=vi.fn();api.setPublicationVisibility.mockRejectedValueOnce(new Error('network')).mockResolvedValueOnce({...publication,status:'unlisted',is_listed:false});
   render(<SellerListingVisibility publication={publication} active onChange={onChange}/>);
@@ -26,4 +26,18 @@ it('refuses stale changes and aborts when leaving the listings',async()=>{
   fireEvent.click(screen.getByRole('button',{name:'Resume sales'}));view.unmount();
   expect(api.setPublicationVisibility.mock.calls[1][3].aborted).toBe(true);
   await act(async()=>finish(publication));expect(onChange).not.toHaveBeenCalled();
+});
+
+it('asks the server to resume and shows its pricing refusal without changing sales state', async () => {
+  vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', 'true');
+  const paused = {...publication, status:'unlisted', is_listed:false};
+  const onChange = vi.fn();
+  api.setPublicationVisibility.mockRejectedValue({isAxiosError:true, response:{
+    status:409, data:{detail:{message:'Public price must be at least $250.'}},
+  }});
+  render(<SellerListingVisibility publication={paused} active onChange={onChange}/>);
+  fireEvent.click(screen.getByRole('button', {name:'Resume sales'}));
+  expect((await screen.findByRole('alert')).textContent).toContain('US$250');
+  expect(api.setPublicationVisibility).toHaveBeenCalledWith(paused, true, expect.any(String), expect.any(AbortSignal));
+  expect(onChange).not.toHaveBeenCalled();
 });

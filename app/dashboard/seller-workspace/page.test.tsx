@@ -1339,8 +1339,10 @@ describe('published sample amendments in Seller Workspace', () => {
     };
     const first = render(<SellerWorkspacePage />);
     if (addition) {
-      fireEvent.click(await screen.findByRole('checkbox', {name: 'Offer sales.csv (file 1) as free sample'}));
-      fireEvent.change(screen.getByLabelText('Upload sample sales.csv (file 1)'), {
+      const offerSample = await screen.findByRole<HTMLInputElement>('checkbox', {name: 'Offer sales.csv (file 1) as free sample'});
+      await waitFor(() => expect(offerSample.disabled).toBe(false));
+      fireEvent.click(offerSample);
+      fireEvent.change(await screen.findByLabelText('Upload sample sales.csv (file 1)'), {
         target: {files: [new File(['sales'], 'sales.csv')]},
       });
     }

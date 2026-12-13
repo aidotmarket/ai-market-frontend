@@ -9,6 +9,8 @@ import { useEffect, useId, useRef, useState } from 'react';
 import axios from 'axios';
 import type { ListingDraftContent, SavedListingDraft } from '@/api/sellerListingDraft';
 import {StartAnotherListingAction,useListingFlow} from './GuidedListingFlow';
+import {belowPublicListingFloor,publicListingPriceCopy} from '@/lib/public-listing-price';
+import {useAllAILocale} from '@/components/allai/AllAIContext';
 import {admissiblePrice,PRICE_REASON} from './listingSteps';
 import type {SellerCategory} from '@/api/sellerListingSource';
 import GrowingTextarea from './GrowingTextarea';
@@ -44,6 +46,7 @@ const buttonClass = 'rounded-lg border border-gray-300 bg-white px-3 py-2 text-s
 
 export default function SellerListingEditor({ assistant: providedAssistant, active = true, initialContent, savedVersion, onSave, sourceVersion: providedSourceVersion, categories: providedCategories, licensesEnabled: providedLicensesEnabled = false, onNext, listingPolish, reportListingDirty = true, descriptionOnly: successor = false }: { sourceVersion?: number | null; categories?: SellerCategory[]; licensesEnabled?: boolean; onNext?:()=>void; assistant?: ListingAssistant; active?: boolean; initialContent?: ListingDraftContent; savedVersion?: number; onSave?: (content: ListingDraftContent, baselineVersion?: number) => Promise<number | void>; listingPolish?: ListingPolishOptions; reportListingDirty?: boolean; descriptionOnly?: boolean }) {
   const flow=useListingFlow();
+  const priceCopy=publicListingPriceCopy[useAllAILocale()];
   const descriptionOnly = successor || !!listingPolish?.published;
   const assistant = descriptionOnly ? undefined : providedAssistant;
   const sourceVersion=flow?flow.source?.version??null:providedSourceVersion;
@@ -71,6 +74,7 @@ export default function SellerListingEditor({ assistant: providedAssistant, acti
   const [reviewed, setReviewed] = useState<DraftField[]>([]);
   const [price, setPrice] = useState(initialContent?.price ?? '');
   const descriptionInvalid = descriptionTooLong(draft.description);
+  const priceDraftNotice = !descriptionOnly && belowPublicListingFloor(price);
   const priceInvalid = !descriptionOnly && price !== '' && !admissiblePrice(price);
   const [license, setLicense] = useState(initialContent?.license ?? '');
   const [previewOpen, setPreviewOpen] = useState(false);
@@ -82,7 +86,8 @@ export default function SellerListingEditor({ assistant: providedAssistant, acti
   const listingLanguage = languageChoice?.title === draft.title && languageChoice.description === draft.description
     ? languageChoice.code ?? (isSavedCopy ? savedLanguage : undefined)
     : isSavedCopy ? savedLanguage : undefined;
-  const snapshot = JSON.stringify({ brief, ...draft, price, license, description_source_version: descriptionSourceVersion,
+  const draftPrice = descriptionOnly || priceInvalid ? price : price.replace(',', '.');
+  const snapshot = JSON.stringify({ brief, ...draft, price: draftPrice, license, description_source_version: descriptionSourceVersion,
     listing_language: listingLanguage });
   const [baselineVersion,setBaselineVersion]=useState(savedVersion);
   const draftId = listingPolish?.draft?.draft_id;
@@ -264,8 +269,9 @@ export default function SellerListingEditor({ assistant: providedAssistant, acti
             onChange={code => {
               if (!editBlocked()) setLanguageChoice({ code, title: draft.title, description: draft.description });
             }} />
-          <div className="grid gap-4 sm:grid-cols-2"><label className="text-sm font-semibold text-gray-900">Your price (USD)<input type="number" readOnly={descriptionOnly} min="0" max="999999.99" step="0.01" aria-invalid={priceInvalid} aria-describedby={priceInvalid ? priceErrorId : undefined} value={price} onChange={(event) => { if (!descriptionOnly && !editBlocked()) setPrice(event.target.value); }} className={fieldClass} /></label>{!licensesEnabled&&<label className="text-sm font-semibold text-gray-900">Your license<input readOnly={descriptionOnly} value={license} onChange={(event) => { if (!descriptionOnly && !editBlocked()) setLicense(event.target.value); }} maxLength={500} className={fieldClass} /></label>}</div>
-          {priceInvalid && <p id={priceErrorId} role="alert" className="text-sm text-red-800">Enter $0 for a free listing or $25 to $999,999.99 for a paid listing, with no more than two decimal places.</p>}
+          <div className="grid gap-4 sm:grid-cols-2"><label className="text-sm font-semibold text-gray-900">Your price (USD)<input type="text" inputMode="decimal" readOnly={descriptionOnly} aria-invalid={priceInvalid} aria-describedby={priceInvalid || priceDraftNotice ? priceErrorId : undefined} value={price} onChange={(event) => { if (!descriptionOnly && !editBlocked()) setPrice(event.target.value); }} className={fieldClass} /></label>{!licensesEnabled&&<label className="text-sm font-semibold text-gray-900">Your license<input readOnly={descriptionOnly} value={license} onChange={(event) => { if (!descriptionOnly && !editBlocked()) setLicense(event.target.value); }} maxLength={500} className={fieldClass} /></label>}</div>
+          {priceInvalid && <p id={priceErrorId} role="alert" className="text-sm text-red-800">{PRICE_REASON}</p>}
+          {!priceInvalid && priceDraftNotice && <p id={priceErrorId} className="text-sm text-amber-900">{priceCopy.draft}</p>}
           {onSave ? <div className="space-y-3">{snapshot!==savedSnapshot&&<button type="button" disabled={saving || priceInvalid || descriptionInvalid || snapshot === savedSnapshot} onClick={()=>requestSave("save")} className={buttonClass}>{saving ? 'Saving draft…' : 'Save private draft'}</button>}<p role="status" className="text-sm text-gray-600">{snapshot === savedSnapshot ? 'Draft saved to your account.' : 'You have unsaved changes.'} Saving does not publish your listing.</p>{saveError && <p role="alert" className="text-sm text-red-800">{saveError}{alreadyPublished&&<> <StartAnotherListingAction/></>}</p>}<p className="text-xs text-gray-500">{descriptionOnly ? "Saves your description to your private draft." : "Saves your listing fields, brief, price and license. Chat and unaccepted suggestions stay in this Workspace only. Save your file choices separately in Choose your files."}</p></div> : <p className="text-xs leading-5 text-gray-500">Your edits stay here when you switch Workspace sections. They are not saved to your account yet and will be lost if you reload or leave the Workspace. Save your draft and file choices before reviewing and publishing.</p>}
         </div>
         {!descriptionOnly && <aside className="space-y-4 lg:sticky lg:top-5" aria-label="allAI listing assistant">

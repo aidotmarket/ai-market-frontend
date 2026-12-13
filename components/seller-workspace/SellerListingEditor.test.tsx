@@ -264,3 +264,82 @@ it('renders an allAI description proposal with the listing renderer before accep
  fireEvent.click(screen.getByRole('button',{name:'Use suggestion'}));
  expect((screen.getByLabelText('Description') as HTMLTextAreaElement).value).toBe('# Suggested\n\n**Details** and [link](https://example.com)');
 });
+
+it('keeps partial prices in Workspace and saves a deliberately cleared price as blank', async () => {
+  const save = vi.fn().mockResolvedValue(undefined);
+  render(<SellerListingEditor onSave={save} />);
+  fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Draft title' } });
+  const field = screen.getByLabelText<HTMLInputElement>('Your price (USD)');
+  const saveButton = screen.getByRole<HTMLButtonElement>('button', { name: 'Save private draft' });
+  for (const value of ['-', '.', '25.', '25e', '25,', '1,000', '1.000,00']) {
+    fireEvent.change(field, { target: { value } });
+    expect(field.value).toBe(value);
+    expect(field.getAttribute('aria-invalid')).toBe('true');
+    const guidance = screen.getByRole('alert');
+    expect(field.getAttribute('aria-describedby')).toBe(guidance.id);
+    expect(guidance.textContent).toContain('Use a dot or comma');
+    expect(saveButton.disabled).toBe(true);
+    fireEvent.click(saveButton);
+    expect(save).not.toHaveBeenCalled();
+  }
+  fireEvent.change(field, { target: { value: '' } });
+  expect(field.value).toBe('');
+  expect(field.getAttribute('aria-invalid')).toBe('false');
+  fireEvent.click(saveButton);
+  await act(async () => {});
+  expect(save).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ price: '' }), undefined);
+});
+
+it.each([undefined, 'false', 'true'])('saves a decimal comma as a dot in Workspace with flag %s', async flag => {
+  vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', flag);
+  try {
+    const save = vi.fn().mockResolvedValue(undefined);
+    render(<SellerListingEditor onSave={save} />);
+    const field = screen.getByLabelText<HTMLInputElement>('Your price (USD)');
+    fireEvent.change(field, {target: {value:'99,50'}});
+    fireEvent.click(screen.getByRole('button', {name:'Save private draft'}));
+    await act(async () => {});
+    expect(save).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({price:'99.50'}), undefined);
+    expect(field.value).toBe('99,50');
+    expect(screen.queryByRole('button', {name:'Save private draft'})).toBeNull();
+  } finally { vi.unstubAllEnvs(); }
+});
+
+it.each([undefined, 'false', 'true'])('enforces the Workspace maximum and cent precision with flag %s', async flag => {
+  vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', flag);
+  try {
+    const save = vi.fn().mockResolvedValue(undefined);
+    render(<SellerListingEditor onSave={save} />);
+    fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Draft title' } });
+    const field = screen.getByLabelText<HTMLInputElement>('Your price (USD)');
+    const saveButton = screen.getByRole<HTMLButtonElement>('button', { name: 'Save private draft' });
+    for (const value of ['1000000.00', '250.001']) {
+      fireEvent.change(field, { target: { value } });
+      expect(field.value).toBe(value);
+      expect(field.getAttribute('aria-invalid')).toBe('true');
+      expect(screen.getByRole('alert').textContent).toContain('$999,999.99');
+      expect(saveButton.disabled).toBe(true);
+      fireEvent.click(saveButton);
+      expect(save).not.toHaveBeenCalled();
+    }
+    fireEvent.change(field, { target: { value: '999999.99' } });
+    expect(field.getAttribute('aria-invalid')).toBe('false');
+    expect(saveButton.disabled).toBe(false);
+    fireEvent.click(saveButton);
+    await act(async () => {});
+    expect(save).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ price: '999999.99' }), undefined);
+  } finally { vi.unstubAllEnvs(); }
+});
+
+it('preserves a sub-floor price on private draft save with the public floor enabled', async () => {
+  vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', 'true');
+  try {
+    const save = vi.fn().mockResolvedValue(undefined);
+    render(<SellerListingEditor onSave={save} />);
+    fireEvent.change(screen.getByLabelText('Your price (USD)'), {target: {value:'249.99'}});
+    expect(screen.getByText(/save this price in a private draft/)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', {name:'Save private draft'}));
+    await act(async () => {});
+    expect(save.mock.calls[0][0].price).toBe('249.99');
+  } finally { vi.unstubAllEnvs(); }
+});
