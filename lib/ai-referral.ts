@@ -1,6 +1,7 @@
 import type { NextRequest, NextResponse } from 'next/server';
 import { isAutomatedVisitor } from './aiBot';
 import { LISTING_UUID } from './listing-http-status';
+import { detectPreviewBot } from './previewBot';
 import { canonicalRailwayClientIp } from './trustedClientIp';
 
 const COOKIE_NAME = 'aim_ai_ref';
@@ -36,7 +37,8 @@ export function carryAIReferralTag(request: NextRequest, target: URL) {
 
 function isHumanNavigation(request: NextRequest) {
   const agent = request.headers.get('user-agent');
-  if (!agent?.trim() || isAutomatedVisitor(agent) || agent.toLowerCase().includes('ai-market-e2e-harness')) return false;
+  if (!agent?.trim() || isAutomatedVisitor(agent) || detectPreviewBot(agent) ||
+      agent.toLowerCase().includes('ai-market-e2e-harness')) return false;
   if (request.method !== 'GET' || request.headers.has('rsc') ||
       request.headers.has('next-router-prefetch') || request.headers.has('next-router-segment-prefetch') ||
       /prefetch|prerender/i.test(`${request.headers.get('purpose')} ${request.headers.get('sec-purpose')}`)) return false;
@@ -69,8 +71,7 @@ async function visitorKey(ip: string, secret: string) {
 export function attributeAIVisit(
   request: NextRequest, response: NextResponse, apiBase: string, secret: string, listingId: unknown,
 ) {
-  if (request.nextUrl.origin !== 'https://ai.market' || typeof listingId !== 'string' ||
-      !LISTING_UUID.test(listingId) || !isHumanNavigation(request)) return;
+  if (typeof listingId !== 'string' || !LISTING_UUID.test(listingId) || !isHumanNavigation(request)) return;
   const source = referralSource(request);
   if (!source) return;
   const ip = canonicalRailwayClientIp(request.headers);

@@ -587,8 +587,10 @@ describe('AI referral landing middleware', () => {
   const fetchMock = vi.fn();
   const waitUntil = vi.fn();
   const event = { waitUntil } as unknown as NextFetchEvent;
+  const listenerOrigin = 'https://localhost:3000';
   const visit = (path: string, headers: Record<string, string> = {}, method = 'GET') =>
-    middleware(new NextRequest(`https://ai.market/listings/${path}`, {method, headers: {
+    middleware(new NextRequest(`${listenerOrigin}/listings/${path}`, {method, headers: {
+      host: 'ai.market', 'x-forwarded-proto': 'https',
       'user-agent': agent, 'x-forwarded-for': '203.0.113.7, 10.0.0.1',
       ...headers,
     }}), event);
@@ -613,7 +615,7 @@ describe('AI referral landing middleware', () => {
     vi.unstubAllGlobals();
   });
 
-  it('sets only the listing handoff cookie and never returns the server key to the browser', async () => {
+  it('beacons and sets the handoff cookie with the public Host on the Next listener URL', async () => {
     const response = await visit('first', {referer: 'https://labs.perplexity.ai/private?query=secret'});
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(fetchMock.mock.calls[1][0]).toBe('https://backend.example/api/v1/internal/ai-referral-open');
@@ -626,7 +628,6 @@ describe('AI referral landing middleware', () => {
       visitor_key: createHmac('sha256', 'test-beacon-key').update('promote-ai-visitor:203.0.113.7').digest('hex'),
       crawler: false,
     });
-    expect(waitUntil).toHaveBeenCalledExactlyOnceWith(expect.any(Promise));
     const setCookie = response.headers.get('set-cookie');
     expect(setCookie).toContain('aim_ai_ref=signed.enum');
     for (const attr of ['Domain=ai.market', 'Path=/', 'Max-Age=86400', 'Secure', 'HttpOnly', 'SameSite=lax']) {
@@ -634,6 +635,32 @@ describe('AI referral landing middleware', () => {
     }
     expect(response.headers.get('cache-control')).toBe('private, no-store');
     expect([...response.headers].flat().join(' ')).not.toContain('test-beacon-key');
+  });
+
+  it.each(['unrelated.example', 'frontend.railway.internal'])('rejects Host %s even with a forwarded public host', async host => {
+    const response = await visit('first?utm_source=chatgpt', {host, 'x-forwarded-host': 'ai.market'});
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(response.headers.has('set-cookie')).toBe(false);
+  });
+
+  it('rejects a request Next resolved as HTTP even with the public Host', async () => {
+    const response = await middleware(new NextRequest('http://localhost:3000/listings/first?utm_source=chatgpt', {
+      headers: {host: 'ai.market', 'x-forwarded-proto': 'http', 'user-agent': agent,
+        'x-forwarded-for': '203.0.113.7, 10.0.0.1'},
+    }), event);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(response.headers.has('set-cookie')).toBe(false);
+  });
+
+  it('keys the canonical caller in the Railway caller-and-edge forwarding pair', async () => {
+    await visit('first?utm_source=chatgpt', {'x-forwarded-for': '2001:0DB8:0:0:0:0:0:7, 10.0.0.1'});
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(beaconBody()).toEqual({
+      listing_id: listing,
+      source: 'chatgpt',
+      visitor_key: createHmac('sha256', 'test-beacon-key').update('promote-ai-visitor:2001:db8::7').digest('hex'),
+      crawler: false,
+    });
   });
 
   it('keeps the IP budget stable across listings, sources, cookies and equivalent IP spellings', async () => {
@@ -652,9 +679,7 @@ describe('AI referral landing middleware', () => {
   });
 
   it.each([
-    'GPTBot', 'Claude-SearchBot', 'Claude-User', 'facebookexternalhit', 'Twitterbot/1.0',
-    'Slackbot-LinkExpanding 1.0', 'LinkedInBot/1.0', 'Discordbot/2.0',
-    'WhatsApp', 'AhrefsBot', 'SemrushBot', 'Applebot', 'Go-http-client', 'Googlebot', 'Bingbot',
+    'GPTBot', 'Claude-SearchBot', 'Claude-User', 'AhrefsBot', 'SemrushBot', 'Go-http-client',
     'DuckDuckBot', 'YandexBot', 'Baiduspider', 'Bytespider', 'HeadlessChrome', 'python-requests',
     'curl', 'wget', 'Web Crawler', 'Search Spider', 'ai-market-e2e-harness',
   ])('does not forward a tagged automated landing from %s', async userAgent => {
@@ -663,12 +688,31 @@ describe('AI referral landing middleware', () => {
     expect(response.headers.has('set-cookie')).toBe(false);
   });
 
+  it.each([
+    'Twitterbot/1.0', 'LinkedInBot/1.0', 'facebookexternalhit', 'Slackbot-LinkExpanding 1.0',
+    'TelegramBot/1.0', 'WhatsApp', 'Discordbot/2.0', 'redditbot/1.0', 'Bluesky', 'Cardyb',
+    'Googlebot', 'Bingbot', 'Applebot',
+  ])('excludes preview agent %s from tagged landings and UUID tag handoffs', async userAgent => {
+    const headers = {'user-agent': userAgent};
+    const landing = await visit('first?utm_source=chatgpt', headers);
+    const redirect = await visit(`${listing}?utm_source=chatgpt`, headers);
+    expect(landing.headers.has('set-cookie')).toBe(false);
+    expect(redirect.status).toBe(308);
+    expect(redirect.headers.get('location')).toBe(`${listenerOrigin}/listings/first`);
+    expect(redirect.headers.has('set-cookie')).toBe(false);
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+      'https://backend.example/api/v1/public/listings/first', expect.stringContaining('/resolve/'),
+    ]);
+  });
+
   it('keeps tagged crawler UUID redirects and the crawl beacon unchanged', async () => {
     const response = await visit(`${listing}?utm_source=Claude`, {'user-agent': 'GPTBot'});
-    expect(response.headers.get('location')).toBe('https://ai.market/listings/first');
+    expect(response.headers.get('location')).toBe(`${listenerOrigin}/listings/first`);
     expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
       expect.stringContaining('/resolve/'), expect.stringContaining('/ai-crawl-event'),
     ]);
+    expect(beaconBody()).toMatchObject({user_agent: 'GPTBot', status_code: 308});
+    expect(waitUntil).toHaveBeenCalledExactlyOnceWith(expect.any(Promise));
   });
 
   it.each([
@@ -738,7 +782,7 @@ describe('AI referral landing middleware', () => {
 
   it('carries the tag through the UUID redirect and beacons on the canonical landing', async () => {
     const response = await visit(`${listing}?utm_source=Claude`);
-    expect(response.headers.get('location')).toBe('https://ai.market/listings/first?utm_source=claude');
+    expect(response.headers.get('location')).toBe(`${listenerOrigin}/listings/first?utm_source=claude`);
     expect(fetchMock).toHaveBeenCalledTimes(1);
     await visit('first?utm_source=claude');
     expect(beaconBody().source).toBe('claude');
@@ -746,7 +790,7 @@ describe('AI referral landing middleware', () => {
 
   it('does not forward unclassified tag values and preserves duplicate tag exclusion', async () => {
     const unknown = await visit(`${listing}?utm_source=someone%40example.test`);
-    expect(unknown.headers.get('location')).toBe('https://ai.market/listings/first');
+    expect(unknown.headers.get('location')).toBe(`${listenerOrigin}/listings/first`);
     const duplicate = await visit(`${listing}?utm_source=chatgpt&utm_source=someone%40example.test`);
     const url = new URL(duplicate.headers.get('location')!);
     expect(url.searchParams.getAll('utm_source')).toEqual(['', '']);

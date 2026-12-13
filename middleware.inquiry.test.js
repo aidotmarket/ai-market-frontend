@@ -11,7 +11,8 @@ afterEach(() => {
 
 it('carries the HttpOnly landing cookie to the existing credentialed inquiry request', async () => {
   const listing = 'edcae881-b66a-4d3e-abbe-1fb8984954ee';
-  const landingUrl = 'https://ai.market/listings/corpus?utm_source=perplexity';
+  const listingPath = '/listings/corpus?utm_source=perplexity';
+  const landingUrl = `https://ai.market${listingPath}`;
   vi.stubEnv('API_URL', 'https://api.ai.market');
   vi.stubEnv('NEXT_PUBLIC_API_URL', 'https://api.ai.market');
   vi.stubEnv('AI_CRAWL_BEACON_KEY', 'test-beacon-key');
@@ -19,8 +20,11 @@ it('carries the HttpOnly landing cookie to the existing credentialed inquiry req
   vi.stubGlobal('fetch', vi.fn()
     .mockResolvedValueOnce(Response.json({id: listing}))
     .mockResolvedValueOnce(Response.json({cookie_value: 'signed.enum'})));
-  const landing = await middleware(new NextRequest(landingUrl, {
-    headers: {'user-agent': 'Mozilla/5.0', 'x-forwarded-for': '203.0.113.7, 10.0.0.1'},
+  const landing = await middleware(new NextRequest(`https://localhost:3000${listingPath}`, {
+    headers: {
+      host: 'ai.market', 'x-forwarded-proto': 'https',
+      'user-agent': 'Mozilla/5.0', 'x-forwarded-for': '203.0.113.7, 10.0.0.1',
+    },
   }), {waitUntil: vi.fn()});
 
   const jar = new CookieJar();

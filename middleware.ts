@@ -9,6 +9,11 @@ import { isSupportPrivatePath, supportAccountCsp, SUPPORT_ACCOUNT_PATH } from '.
 
 const PROMOTE_SHARE_PATH = /^\/l\/([A-Za-z0-9_-]{1,16})\/(x|li|rd|bs|wa|tg|em)\/?$/;
 
+function isPublicHttpsRequest(request: NextRequest) {
+  // Next uses the listener hostname in nextUrl and derives its protocol from ingress.
+  return request.headers.get('host') === 'ai.market' && request.nextUrl.protocol === 'https:';
+}
+
 async function resolvePromoteShare(request: NextRequest, code: string, network: string) {
   const preview = () => NextResponse.rewrite(new URL(`/l/${code}`, request.url));
   const agent = request.headers.get('user-agent');
@@ -85,7 +90,7 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
   }
   if (isSupportPrivatePath(request.nextUrl.pathname)) {
     // Never canonicalize a bearer-bearing private URL through a redirect.
-    if (request.headers.get('host') !== 'ai.market' || request.nextUrl.protocol !== 'https:') {
+    if (!isPublicHttpsRequest(request)) {
       return new NextResponse('Support recovery unavailable on this origin.', { status: 400,
         headers: { 'Cache-Control': 'private, no-store', 'Referrer-Policy': 'no-referrer' } });
     }
@@ -105,8 +110,8 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
     // Set-Cookie. Do not substitute an API Origin or rewrite cookie attributes.
     return NextResponse.next();
   }
-  // Fix: Railway proxy sends internal hostname. Rewrite headers
-  // so Keystatic builds OAuth redirect_uri with the public URL.
+  // Keystatic uses a fixed public OAuth callback even if Railway supplies an
+  // internal Host. These overrides apply only to Keystatic's downstream request.
   if (request.nextUrl.pathname.startsWith('/api/keystatic')) {
     const headers = new Headers(request.headers);
     headers.set('x-forwarded-host', 'ai.market');
@@ -246,12 +251,9 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
     // would subject the full listing snapshot to HTTP header size limits.
     if (listingData !== undefined) headers.set(LISTING_DATA_HEADER, listingData);
     const response = NextResponse.next({request: {headers}});
-    const attribution = apiBase && aiCrawlBeaconKey &&
-      attributeAIVisit(request, response, apiBase, aiCrawlBeaconKey, listingId);
-    if (attribution) {
-      event.waitUntil(attribution);
+    if (apiBase && aiCrawlBeaconKey && isPublicHttpsRequest(request)) {
       // The signed cookie must be installed before middleware returns its headers.
-      await attribution;
+      await attributeAIVisit(request, response, apiBase, aiCrawlBeaconKey, listingId);
     }
     return response;
   }
