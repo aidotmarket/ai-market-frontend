@@ -1,6 +1,7 @@
 import type { submitDataRequestResponse } from '@/api/data-requests';
 import { isAnonymousSafeOutcome, type AnonymousSafeOutcome } from '@/lib/i18n/anonymous-allai';
 import type { ConversationMessage } from '@/types';
+import { isRequestId } from '../buyer-request-publication';
 
 type MessageText = ConversationMessage['content'];
 type ResponseFields = Parameters<typeof submitDataRequestResponse>[1];
@@ -11,6 +12,21 @@ export type RespondDraft = {
   timeline: NonNullable<ResponseFields['proposed_timeline']>;
   open: boolean;
 };
+
+export type RespondSubmission = {
+  readonly accountId: string;
+  readonly draft: Readonly<RespondDraft>;
+  readonly payload: Readonly<ResponseFields>;
+  outcome: 'refused' | 'unconfirmed' | 'conflict';
+};
+
+export function sameRespondDraft(a: Readonly<RespondDraft>, b: Readonly<RespondDraft>) {
+  return a.proposal === b.proposal && a.proposedPrice === b.proposedPrice && a.timeline === b.timeline && a.open === b.open;
+}
+
+export function emptyRespondDraft(open = false): RespondDraft {
+  return { proposal: '', proposedPrice: '', timeline: '', open };
+}
 
 type TurnResult =
   | { kind: 'answered'; answer: MessageText }
@@ -36,7 +52,7 @@ export type Snapshot<K extends Journey = Journey> = {
     revision: number;
     draftRevision: number;
     draft: Drafts[J];
-  } & (J extends 'listing' ? { turns: Turn[] } : Record<never, never>);
+  } & (J extends 'listing' ? { turns: Turn[] } : { submission?: RespondSubmission });
 }[K];
 
 export type Action =
@@ -45,13 +61,15 @@ export type Action =
   | { type: 'finish-turn'; ordinal: number; result: Exclude<TurnResult, { kind: 'interrupted' }> }
   | { type: 'interrupt-turn'; ordinal: number }
   | { type: 'recover-question'; ordinal: number; draftRevision: number }
-  | { type: 'edit-response'; draft: RespondDraft };
+  | { type: 'edit-response'; draft: RespondDraft }
+  | { type: 'dispatch-response'; submission: RespondSubmission }
+  | { type: 'resolve-response'; key: string; outcome: 'confirmed' | 'refused' | 'conflict' };
 
 export function initialSnapshot(kind: Journey): Snapshot {
   const versions = { revision: 0, draftRevision: 0 };
   return kind === 'listing'
     ? { kind, ...versions, draft: { question: '' }, turns: [] }
-    : { kind, ...versions, draft: { proposal: '', proposedPrice: '', timeline: '', open: false } };
+    : { kind, ...versions, draft: emptyRespondDraft() };
 }
 
 function editQuestion(state: Snapshot<'listing'>, question: string) {
@@ -60,15 +78,7 @@ function editQuestion(state: Snapshot<'listing'>, question: string) {
 }
 
 function transition(state: Snapshot, action: Action): Snapshot | undefined {
-  if (action.type === 'edit-response') {
-    if (state.kind !== 'respond') return;
-    const { proposal, proposedPrice, timeline, open } = action.draft;
-    const draft = { proposal, proposedPrice, timeline, open };
-    if (proposal === state.draft.proposal && proposedPrice === state.draft.proposedPrice
-      && timeline === state.draft.timeline && open === state.draft.open) return state;
-    return { ...state, draftRevision: state.draftRevision + 1, draft };
-  }
-  if (state.kind !== 'listing') return;
+  if (state.kind === 'respond') return transitionRespond(state, action);
   const last = state.turns.at(-1);
   switch (action.type) {
     case 'edit-question':
@@ -96,6 +106,46 @@ function transition(state: Snapshot, action: Action): Snapshot | undefined {
       if (!turn || turn.result.kind === 'answered' || turn.result.kind === 'pending') return;
       return editQuestion(state, turn.question);
     }
+  }
+}
+
+function copyRespondDraft({ proposal, proposedPrice, timeline, open }: Readonly<RespondDraft>): RespondDraft {
+  return { proposal, proposedPrice, timeline, open };
+}
+
+function transitionRespond(state: Snapshot<'respond'>, action: Action): Snapshot<'respond'> | undefined {
+  const { submission } = state;
+  switch (action.type) {
+    case 'edit-response':
+      return sameRespondDraft(state.draft, action.draft) ? state
+        : { ...state, draftRevision: state.draftRevision + 1, draft: copyRespondDraft(action.draft) };
+    case 'dispatch-response': {
+      const { draft, payload } = action.submission;
+      if (!state.draft.open || !sameRespondDraft(state.draft, draft) || submission?.outcome === 'conflict') return;
+      if (submission?.payload.client_response_id === payload.client_response_id) {
+        if (submission.accountId !== action.submission.accountId || !sameRespondDraft(submission.draft, draft)
+          || submission.payload.proposal !== payload.proposal
+          || submission.payload.proposed_price !== payload.proposed_price
+          || submission.payload.proposed_timeline !== payload.proposed_timeline) return;
+        return { ...state, submission: { ...submission, outcome: 'unconfirmed' } };
+      }
+      if (submission?.outcome === 'unconfirmed') return;
+      const { client_response_id, proposal, proposed_price, proposed_timeline } = payload;
+      return {
+        ...state,
+        submission: {
+          accountId: action.submission.accountId,
+          draft: copyRespondDraft(draft),
+          payload: { client_response_id, proposal, proposed_price, proposed_timeline },
+          outcome: 'unconfirmed',
+        },
+      };
+    }
+    case 'resolve-response':
+      if (!submission || submission.payload.client_response_id !== action.key || submission.outcome !== 'unconfirmed') return;
+      if (action.outcome !== 'confirmed') return { ...state, submission: { ...submission, outcome: action.outcome } };
+      if (!sameRespondDraft(state.draft, submission.draft)) return { ...state, submission: undefined };
+      return { ...state, draftRevision: state.draftRevision + 1, draft: emptyRespondDraft(), submission: undefined };
   }
 }
 
@@ -136,15 +186,31 @@ function validTurnResult(value: unknown): value is Turn['result'] {
   }
 }
 
+function validRespondDraft(value: unknown): value is RespondDraft {
+  return record(value) && typeof value.proposal === 'string' && typeof value.proposedPrice === 'string'
+    && typeof value.timeline === 'string' && typeof value.open === 'boolean';
+}
+
+function validSubmission(value: unknown): boolean {
+  if (!record(value) || !validRespondDraft(value.draft) || !value.draft.open || !record(value.payload)) return false;
+  const { client_response_id, proposal, proposed_price, proposed_timeline } = value.payload;
+  return (value.outcome === 'unconfirmed' || value.outcome === 'refused' || value.outcome === 'conflict')
+    && typeof value.accountId === 'string' && value.accountId.length > 0
+    && typeof client_response_id === 'string' && client_response_id.length === 36 && isRequestId(client_response_id)
+    && typeof proposal === 'string' && proposal === value.draft.proposal.trim()
+    && proposed_timeline === (value.draft.timeline.trim() || undefined)
+    && (value.draft.proposedPrice === '' ? proposed_price === undefined
+      : typeof proposed_price === 'number' && Number.isFinite(proposed_price)
+        && proposed_price === Number(value.draft.proposedPrice));
+}
+
 export function isSnapshot(value: unknown, kind: Journey): value is Snapshot {
   if (!record(value) || value.kind !== kind || !record(value.draft)
     || !isRevision(value.revision) || !isRevision(value.draftRevision)
     || value.draftRevision > value.revision) return false;
 
   if (kind === 'respond') {
-    const { proposal, proposedPrice, timeline, open } = value.draft;
-    return typeof proposal === 'string' && typeof proposedPrice === 'string'
-      && typeof timeline === 'string' && typeof open === 'boolean';
+    return validRespondDraft(value.draft) && (value.submission === undefined || validSubmission(value.submission));
   }
 
   const turns = value.turns;

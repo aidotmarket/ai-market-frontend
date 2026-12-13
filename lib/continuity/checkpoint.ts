@@ -41,7 +41,7 @@ type Grant = {
 type Authorization = Grant | { status: 'expired' | 'revoked' | 'unavailable' };
 type TabStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
 
-type Options = {
+export type CheckpointOptions = {
   storage: TabStorage;
   scope: FlowScope;
   /** Read the current server decision for this scope and credential. The adapter
@@ -63,6 +63,7 @@ type ReadResult =
   | { status: 'conflict' | 'unavailable' };
 
 type Checkpoint = {
+  deadline: () => number;
   read: () => ReadResult;
   accept: (action: Action) => { status: 'accepted'; snapshot: Snapshot } | { status: Failure };
   discard: () => ReadResult;
@@ -172,7 +173,7 @@ function seal(snapshot: Snapshot, grant: Grant, key: Uint8Array):
 type CleanupResult = { status: 'cleared' | 'denied' | 'storage-failed' | 'invalid-checkpoint' };
 
 /** Remove a retired scope on boot without opening the sealed checkpoint. */
-export function clearRetiredCheckpoint(options: Options, credential: string): CleanupResult {
+export function clearRetiredCheckpoint(options: CheckpointOptions, credential: string): CleanupResult {
   const { storage, scope, authorization, now = Date.now } = options;
   if (!validScope(scope) || !hexCredential.test(credential)) return { status: 'denied' };
   try {
@@ -202,7 +203,7 @@ function removeByCredential(storage: TabStorage, scope: FlowScope, credential: s
 /** The server must issue the per-flow key and a random 32-byte credential. This layer
  * consumes current server authorization and has no path that mints or renews it. */
 export function openCheckpoint(
-  options: Options,
+  options: CheckpointOptions,
   operation: 'start' | 'restore',
   credential: string,
   serverKey: Uint8Array,
@@ -451,6 +452,7 @@ export function openCheckpoint(
   return {
     status: 'ready',
     checkpoint: {
+      deadline: () => deadline,
       read,
       accept,
       release: () => retire('released'),
