@@ -440,7 +440,12 @@ export function openCheckpoint(
     } catch {
       return { status: 'storage-failed' };
     }
-    return { status: 'accepted', snapshot: structuredClone(snapshot) };
+    const published = structuredClone(snapshot);
+    if (now() >= deadline) {
+      expire(true);
+      return { status: 'expired' };
+    }
+    return { status: 'accepted', snapshot: published };
   }
 
   return {

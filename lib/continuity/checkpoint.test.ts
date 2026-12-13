@@ -366,6 +366,59 @@ describe('sealed continuity checkpoint', () => {
       expect(f.entries.size).toBe(0);
     });
 
+    describe.each([
+      { crossing: 'setItem', removal: 'succeeds' },
+      { crossing: 'setItem', removal: 'fails' },
+      { crossing: 'snapshot cloning', removal: 'succeeds' },
+      { crossing: 'snapshot cloning', removal: 'fails' },
+    ])('cutoff during $crossing when removal $removal', ({ crossing, removal }) => {
+      it('expires instead of publishing acceptance when setItem or snapshot cloning crosses the deadline', () => {
+        const f = fixture(scope);
+        const cp = ready(f.open());
+        accept(cp, edit);
+        if (scope.kind === 'listing') {
+          accept(cp, { type: 'begin-turn' });
+          accept(cp, { type: 'finish-turn', ordinal: 1, result: { kind: 'answered', answer: 'Private history' } });
+        }
+        const draft = laterEdit.type === 'edit-question' ? { question: laterEdit.question } : laterEdit.draft;
+        f.setTime(startedAt + hour - 1);
+        if (removal === 'fails') {
+          f.storage.removeItem.mockImplementation(() => { throw new Error('Storage off'); });
+        }
+        if (crossing === 'setItem') {
+          f.storage.setItem.mockImplementationOnce((slot, raw) => {
+            f.entries.set(slot, raw);
+            f.setTime(startedAt + hour);
+          });
+        }
+        const clone = globalThis.structuredClone;
+        const cloneSpy = crossing === 'snapshot cloning'
+          ? vi.spyOn(globalThis, 'structuredClone').mockImplementationOnce(value => {
+            const published = clone(value);
+            f.setTime(startedAt + hour);
+            return published;
+          })
+          : undefined;
+        const result = cp.accept(laterEdit);
+        cloneSpy?.mockRestore();
+        expect(result).toEqual({ status: 'expired' });
+        expect(f.storage.removeItem).toHaveBeenCalledTimes(1);
+        expect(f.open('restore')).toEqual({ status: 'expired' });
+
+        if (removal === 'fails') {
+          expect(f.entries.size).toBe(1);
+          expect(cp.read()).toEqual({ status: 'expired', unsentDraft: draft, cleanupPending: true });
+          f.authorization.mockReturnValueOnce({ status: 'unavailable' });
+          expect(cp.read()).toEqual({ status: 'expired', cleanupPending: true });
+          expect(f.entries.size).toBe(1);
+          f.storage.removeItem.mockImplementation(slot => { f.entries.delete(slot); });
+        }
+        expect(cp.read()).toEqual({ status: 'expired', unsentDraft: draft, cleanupPending: false });
+        expect(f.entries.size).toBe(0);
+        expect(f.open('restore')).toEqual({ status: 'expired' });
+      });
+    });
+
     describe.each(['active', 'unavailable', 'expired'] as const)('deadline authority %s', authority => {
       it.each(['stale first', 'current first'])('only retains the current draft (%s)', order => {
         const f = fixture(scope);
