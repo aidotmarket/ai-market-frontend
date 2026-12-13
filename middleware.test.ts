@@ -608,7 +608,7 @@ describe('AI referral landing middleware', () => {
   ])('does not forward a tagged automated landing from %s', async userAgent => {
     const response = await visit('first?utm_source=chatgpt', {'user-agent': userAgent});
     expect(fetchMock.mock.calls.some(([url]) => url.endsWith('ai-referral-open'))).toBe(false);
-    expect(response.cookies.has('aim_ai_ref')).toBe(false);
+    expect(response.headers.has('set-cookie')).toBe(false);
   });
 
   it.each([
@@ -649,18 +649,18 @@ describe('AI referral landing middleware', () => {
   });
 
   it.each([
-    {'x-forwarded-for': '203.0.113.7'},
-    {'x-forwarded-for': '203.0.113.9, 203.0.113.7, 10.0.0.1'},
-    {'x-forwarded-for': 'fake, 10.0.0.1'},
-    {'x-forwarded-for': '203.0.113.7, fake'},
-    {'next-router-prefetch': '1'},
-    {'sec-purpose': 'prefetch;prerender'},
-    {'sec-fetch-dest': 'image'},
-    {rsc: '1'},
-  ])('ignores a non-navigation or a request without ingress IP evidence (%j)', async headers => {
-    const response = await visit('first?utm_source=chatgpt', headers as Record<string, string>);
+    ['x-forwarded-for', '203.0.113.7'],
+    ['x-forwarded-for', '203.0.113.9, 203.0.113.7, 10.0.0.1'],
+    ['x-forwarded-for', 'fake, 10.0.0.1'],
+    ['x-forwarded-for', '203.0.113.7, fake'],
+    ['next-router-prefetch', '1'],
+    ['sec-purpose', 'prefetch;prerender'],
+    ['sec-fetch-dest', 'image'],
+    ['rsc', '1'],
+  ])('ignores a non-navigation or a request without ingress IP evidence (%s: %s)', async (name, value) => {
+    const response = await visit('first?utm_source=chatgpt', {[name]: value});
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(response.cookies.has('aim_ai_ref')).toBe(false);
+    expect(response.headers.has('set-cookie')).toBe(false);
   });
 
   it('ignores forwarded IP headers outside Railway ingress', async () => {
@@ -691,6 +691,6 @@ describe('AI referral landing middleware', () => {
     fetchMock.mockResolvedValueOnce(Response.json({id: listing})).mockRejectedValueOnce(new Error('unavailable'));
     const response = await visit('first?utm_source=chatgpt');
     expect(response.status).toBe(200);
-    expect(response.cookies.get('aim_ai_ref')).toBeUndefined();
+    expect(response.headers.has('set-cookie')).toBe(false);
   });
 });
