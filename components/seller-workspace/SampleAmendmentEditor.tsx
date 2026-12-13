@@ -37,14 +37,18 @@ type AmendmentDetails = {
   consent: Pick<PreviewStatus, 'version' | 'eligible_grant_ids' | 'publication_version_id'> | null;
 };
 
-async function readAmendmentConsent(draftId: string, listingId: string, baseVersionId: string, signal: AbortSignal) {
+async function readAmendmentConsent(
+  draftId: string, listingId: string, baseVersionId: string, signal: AbortSignal,
+): Promise<NonNullable<AmendmentDetails['consent']>> {
   try {
-    return await readPreview(listingId, signal);
+    const consent = await readPreview(listingId, signal);
+    if (consent.publication_version_id !== baseVersionId) throw new Error('STALE_BASE_VERSION');
+    return consent;
   } catch (failure) {
-    // Older publication rows may have no draft join in the connector settings reader.
+    // Older readers can miss legacy publications. The scoped draft review supplies only the revision.
     if (!axios.isAxiosError(failure) || failure.response?.status !== 404) throw failure;
     const version = await readSampleAmendmentConsentRevision(draftId, listingId, baseVersionId, signal);
-    return {version, publication_version_id: baseVersionId, eligible_grant_ids: []};
+    return {version, publication_version_id: baseVersionId};
   }
 }
 
@@ -232,10 +236,12 @@ export default function SampleAmendmentEditor({draftId, connections, refreshConn
         const code = sampleAmendmentErrorCode(failure);
         if (code === languageConflict) setLanguageFailure(failure);
         if (code === 'sample_consent_changed') {
-          const consent = await readAmendmentConsent(draft.draft_id, draft.listing_id, draft.base_listing_version_id, signal);
+          setDetails({...details, consent: null});
+          setChoice(emptyPreviewChoice(consent.version));
+          const nextConsent = await readAmendmentConsent(draft.draft_id, draft.listing_id, draft.base_listing_version_id, signal);
           if (!signal.aborted) {
-            setDetails({...details, consent});
-            setChoice(emptyPreviewChoice(consent.version));
+            setDetails({...details, consent: nextConsent});
+            setChoice(emptyPreviewChoice(nextConsent.version));
           }
         }
         throw failure;

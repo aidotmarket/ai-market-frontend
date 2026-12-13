@@ -78,16 +78,17 @@ export function SampleAmendmentPreviewConsent({status, choice, onChange}: {
   choice: SamplePreviewChoice;
   onChange: (choice: SamplePreviewChoice) => void;
 }) {
-  const grantIds = [...new Set(status.eligible_grant_ids ?? [])].sort();
+  const grantIds = status.eligible_grant_ids && [...new Set(status.eligible_grant_ids)].sort();
   return <fieldset className="space-y-3 rounded-xl border border-gray-200 bg-white p-5">
     <legend className="px-1 font-semibold text-gray-900">AI preview consent</legend>
     <label className="flex items-start gap-3 text-sm text-gray-900">
-      <input type="checkbox" className="mt-1" checked={choice.enabled} disabled={!grantIds.length}
+      <input type="checkbox" className="mt-1" checked={choice.enabled} disabled={!grantIds?.length}
         onChange={event => onChange({...choice, enabled: event.target.checked, grant_ids: [], profile: event.target.checked ? 'claude' : null})} />
       <span>{PREVIEW_CONSENT_WORDING}</span>
     </label>
-    {!grantIds.length && <p className="text-sm text-gray-600">No eligible Claude grants are available for this listing.</p>}
-    {choice.enabled && <>
+    {!grantIds && <p role="status" className="text-sm text-gray-600">The AI preview audience is unavailable. You can continue with AI preview off.</p>}
+    {grantIds?.length === 0 && <p className="text-sm text-gray-600">No eligible Claude grants are available for this listing.</p>}
+    {choice.enabled && grantIds && <>
       <p className="text-sm text-gray-700">Profile: Claude</p>
       <p className="text-sm font-medium text-gray-900">Select the grants that may use AI preview</p>
       <ul className="space-y-2">{grantIds.map(id => <li key={id}>
