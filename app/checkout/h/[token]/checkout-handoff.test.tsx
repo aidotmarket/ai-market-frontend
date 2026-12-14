@@ -40,7 +40,7 @@ beforeEach(() => {
   vi.clearAllMocks(); vi.stubEnv('NEXT_PUBLIC_CHECKOUT_DOMAIN_SERVICE_ENABLED', 'true');
   sessionStorage.clear(); mocks.realBuy = false; mocks.create.mockReset();
   mocks.token = (++handoffNumber).toString(36).padStart(42, 'a') + 'A'; mocks.auth = { user: { id: 'owner' }, token: 'session', hydrated: true, isLoading: false };
-  mocks.get.mockResolvedValue(handoff); mocks.listing.mockResolvedValue(listing);
+  mocks.get.mockReset().mockResolvedValue(handoff); mocks.listing.mockResolvedValue(listing);
 });
 afterEach(() => { cleanup(); vi.unstubAllEnvs(); vi.useRealTimers(); });
 it('only inspects on load and delegates fresh human acceptance with the pinned version to BuyButton', async () => {
@@ -224,6 +224,118 @@ function expectCheckoutUnavailable() {
   expect(screen.queryByRole('button', { name: 'Retry checkout' })).toBeNull();
 }
 
+async function acceptHandoff() {
+  fireEvent.click(await screen.findByRole('button', { name: 'Verify licence' }));
+  for (const [label, value] of [['Typed full name', 'Test Signer'], ['Signer title', 'Director'], ['Business legal name', 'Example Ltd'], ['Country', 'GB']]) {
+    fireEvent.change(screen.getByLabelText(label), { target: { value } });
+  }
+  fireEvent.click(screen.getByRole('checkbox', { name: 'Confirm licence authority' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Accept and continue to payment' }));
+  expect(mocks.create).toHaveBeenCalledOnce();
+}
+
+it.each([
+  ['BUYER_LEGAL_IDENTITY_REQUIRED', 'A verified business legal name and jurisdiction are required before purchase.'],
+  ['LICENSE_ACCEPTANCE_STALE', 'The licence or covenant changed. Review the current documents and accept again.'],
+  ['HELD_AGREEMENT_STALE', 'The buyer agreement changed. Review the current listing before continuing.'],
+  ['BUYER_APPROVAL_REQUIRED', 'The seller must approve your access before you can purchase.'],
+])('keeps the acceptance form and guidance after an open purchase refuses with %s', async (code, message) => {
+  mocks.realBuy = true;
+  mocks.create.mockRejectedValueOnce(checkoutConflict(code));
+  await act(async () => { render(<CheckoutHandoffReview />); });
+  await act(acceptHandoff);
+  expect(screen.getByRole('alert').textContent).toContain(message);
+  expect(screen.getByLabelText('Typed full name')).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Accept and continue to payment' })).toBeTruthy();
+  expect(sessionStorage.getItem(handoffReplayKey())).toBeNull();
+  expect(mocks.get).toHaveBeenCalledOnce();
+});
+
+it.each(['SELLER_PAYOUT_NOT_READY', 'BUYER_APPROVAL_REQUIRED', 'generated_sample_display_only']
+  .flatMap(code => ['remount', 'status check'].map(action => ({ code, action }))))
+('rechecks a temporary $code inspection gate on $action', async ({ code, action }) => {
+  mocks.get.mockRejectedValueOnce(checkoutConflict(code)).mockResolvedValue(handoff);
+  const view = render(<CheckoutHandoffReview />);
+  await screen.findByRole('heading', { name: 'Checkout link unavailable' });
+  if (action === 'remount') {
+    view.unmount();
+    render(<CheckoutHandoffReview />);
+  } else {
+    fireEvent.click(screen.getByRole('button', { name: 'Check checkout status' }));
+  }
+  await screen.findByText('Human licence and authority form');
+  expect(mocks.get).toHaveBeenCalledTimes(2);
+  expect(mocks.create).not.toHaveBeenCalled();
+});
+
+it.each([409, 503])('offers order navigation after a fresh payable receipt following a %s refusal', async status => {
+  mocks.realBuy = true;
+  const refusal = checkoutConflict(status === 409 ? 'STALE_ORDER_NEEDS_RECONCILIATION' : 'CHECKOUT_OPERATOR_RECONCILIATION_REQUIRED');
+  refusal.response!.status = status;
+  mocks.create.mockRejectedValueOnce(refusal);
+  mocks.get.mockResolvedValueOnce(processingReceipt).mockResolvedValue({ ...payableReceipt, order_id: 'order' });
+  saveCheckoutReplay(handoffReplayKey(), replay);
+  render(<CheckoutHandoffReview />);
+  const retry = await screen.findByRole('button', { name: 'Retry checkout' });
+  await act(async () => fireEvent.click(retry));
+  await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Check checkout status' })));
+  expect(screen.getByRole('link', { name: 'View order' }).getAttribute('href')).toBe('/dashboard/orders/order');
+  expect(screen.queryByRole('link', { name: 'Continue to payment' })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Retry checkout' })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Check checkout status' })).toBeNull();
+  expect(mocks.create).toHaveBeenCalledOnce();
+});
+
+it.each(['inspection first', 'purchase first', 'mismatched order', 'mismatched transaction'])
+('checks the binding after an overlapping purchase and inspection settles %s', async ordering => {
+  mocks.realBuy = true;
+  const purchase = deferred<{ checkout_url: string; order_id: string; transaction_id: string }>();
+  const inspection = deferred<CheckoutHandoff>();
+  const key = handoffReplayKey();
+  mocks.create.mockReturnValueOnce(purchase.promise);
+  mocks.get.mockResolvedValueOnce(handoff).mockReturnValueOnce(inspection.promise);
+  const view = await act(async () => render(<CheckoutHandoffReview />));
+  await acceptHandoff();
+
+  mocks.auth.user = { id: 'owner' };
+  await act(async () => view.rerender(<CheckoutHandoffReview />));
+  expect(mocks.get).toHaveBeenCalledTimes(2);
+  const result = { checkout_url: payableReceipt.checkout_url, order_id: 'order', transaction_id: 'transaction' };
+  const refuse = () => inspection.reject(checkoutConflict('HANDOFF_PURCHASE_BINDING_CHANGED'));
+  if (ordering === 'purchase first') {
+    await act(async () => purchase.resolve(result));
+    expect(sessionStorage.getItem(key)).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Opening Stripe…' })).toBeTruthy();
+  }
+  await act(async () => refuse());
+  expect(sessionStorage.getItem(key)).toBeTruthy();
+  expect(screen.queryByRole('link', { name: 'Continue to payment' })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Retry checkout' })).toBeNull();
+  if (ordering !== 'purchase first') await act(async () => purchase.resolve(result));
+
+  const checkStatus = () => fireEvent.click(screen.getByRole('button', { name: 'Check checkout status' }));
+  mocks.get.mockResolvedValueOnce(handoff);
+  await act(async () => checkStatus());
+  expect(screen.queryByLabelText('Typed full name')).toBeNull();
+  expect(sessionStorage.getItem(key)).toBeTruthy();
+
+  const receipt = { ...payableReceipt, ...result,
+    ...(ordering === 'mismatched order' ? { order_id: 'other-order' } : {}),
+    ...(ordering === 'mismatched transaction' ? { transaction_id: 'other-transaction' } : {}) };
+  mocks.get.mockResolvedValueOnce(receipt);
+  await act(async () => checkStatus());
+  if (ordering.startsWith('mismatched')) {
+    expectCheckoutUnavailable();
+    expect(screen.queryByRole('link', { name: 'View order' })).toBeNull();
+  } else {
+    expect(screen.getByRole('link', { name: 'View order' }).getAttribute('href')).toBe('/dashboard/orders/order');
+  }
+  expect(sessionStorage.getItem(key)).toBeNull();
+  expect(screen.queryByRole('link', { name: 'Continue to payment' })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Retry checkout' })).toBeNull();
+  expect(mocks.create).toHaveBeenCalledOnce();
+});
+
 const transientRefusalCodes = ['STALE_ORDER_NEEDS_RECONCILIATION', 'CHECKOUT_ALREADY_IN_PROGRESS'];
 const bindingRefusalCodes = ['HANDOFF_PURCHASE_BINDING_CHANGED', 'CHECKOUT_PURCHASE_BINDING_CHANGED', 'CHECKOUT_PROVIDER_BINDING_CONFLICT'];
 
@@ -328,19 +440,109 @@ it.each(transientRefusalCodes.flatMap(code => ['POST', 'GET'].flatMap(source =>
   expect(mocks.create).toHaveBeenCalledTimes(source === 'POST' ? 1 : 0);
 });
 
-it.each([
-  { ...processingReceipt, status: 'open' },
-  { ...processingReceipt, license_sha256: 'd'.repeat(64) },
-  { ...processingReceipt, covenant_sha256: 'd'.repeat(64) },
-  { ...processingReceipt, rider_sha256: 'd'.repeat(64) },
-  { ...processingReceipt, order_id: 'different-order' },
-  { ...processingReceipt, version_id: 'different-version' },
-  { ...processingReceipt, handoff_id: 'different-handoff' },
-])('withholds recovery for a nonmatching status response %#', async response => {
+const boundProcessingReceipt = { ...processingReceipt, order_id: 'order', transaction_id: 'transaction' };
+const paidReceipt = { ...boundProcessingReceipt, checkout_status: 'finalised', checkout_url: null } satisfies CheckoutHandoff;
+
+it('requires a new matching status check to replay after the purchase response is lost during a binding race', async () => {
   mocks.realBuy = true;
-  const initial = { ...processingReceipt, order_id: 'order' };
-  mocks.get.mockResolvedValueOnce(initial).mockRejectedValueOnce(checkoutConflict('STALE_ORDER_NEEDS_RECONCILIATION'))
-    .mockResolvedValueOnce({ order_id: 'order', ...response }).mockResolvedValue(initial);
+  const purchase = deferred<never>();
+  const olderInspection = deferred<CheckoutHandoff>();
+  const staleInspection = deferred<CheckoutHandoff>();
+  mocks.create.mockReturnValueOnce(purchase.promise).mockReturnValueOnce(new Promise(() => {}));
+  mocks.get.mockResolvedValueOnce(handoff).mockReturnValueOnce(olderInspection.promise)
+    .mockReturnValueOnce(staleInspection.promise).mockResolvedValue(boundProcessingReceipt);
+  const view = await act(async () => render(<CheckoutHandoffReview />));
+  const refresh = async () => {
+    mocks.auth.user = { id: 'owner' };
+    await act(async () => view.rerender(<CheckoutHandoffReview />));
+  };
+  await refresh();
+  await acceptHandoff();
+  await refresh();
+  await act(async () => olderInspection.reject(checkoutConflict('HANDOFF_PURCHASE_BINDING_CHANGED')));
+  await act(async () => staleInspection.resolve(boundProcessingReceipt));
+  expect(screen.queryByRole('button', { name: 'Retry checkout' })).toBeNull();
+
+  const checkStatus = () => fireEvent.click(screen.getByRole('button', { name: 'Check checkout status' }));
+  await act(async () => checkStatus());
+  expect(screen.queryByRole('button', { name: 'Retry checkout' })).toBeNull();
+
+  await act(async () => purchase.reject(new AxiosError('lost purchase response', 'ERR_NETWORK')));
+  expect(sessionStorage.getItem(handoffReplayKey())).toBeTruthy();
+  expect(screen.queryByRole('button', { name: 'Retry checkout' })).toBeNull();
+  await act(async () => checkStatus());
+  expect(screen.getByRole('button', { name: 'Retry checkout' })).toBeTruthy();
+  mocks.get.mockResolvedValueOnce(handoff);
+  await act(async () => checkStatus());
+  expect(screen.queryByRole('button', { name: 'Retry checkout' })).toBeNull();
+  expect(screen.queryByLabelText('Typed full name')).toBeNull();
+  expect(sessionStorage.getItem(handoffReplayKey())).toBeTruthy();
+
+  await act(async () => checkStatus());
+  expect(mocks.create).toHaveBeenCalledOnce();
+  fireEvent.click(screen.getByRole('button', { name: 'Retry checkout' }));
+  expect(mocks.create).toHaveBeenCalledTimes(2);
+  expect(mocks.create.mock.calls[1]).toEqual(mocks.create.mock.calls[0]);
+});
+
+const mismatchedPurchaseFacts = {
+  licence: { license_sha256: 'd'.repeat(64) },
+  covenant: { covenant_sha256: 'd'.repeat(64) },
+  rider: { rider_sha256: 'd'.repeat(64) },
+  order: { order_id: 'different-order' },
+  transaction: { transaction_id: 'different-transaction' },
+  'missing order': { order_id: undefined },
+  'missing transaction': { transaction_id: undefined },
+  listing: { listing_id: 'different-listing' },
+  version: { version_id: 'different-version' },
+  handoff: { handoff_id: 'different-handoff' },
+  price: { price_cents: 1300 },
+  currency: { currency: 'EUR' },
+} satisfies Record<string, Partial<CheckoutHandoff>>;
+
+it.each(['mounted', 'remounted', 'same-buyer view replacement'].flatMap(view =>
+  Object.entries(mismatchedPurchaseFacts).map(([field, change]) => ({ view, field, change }))))
+('withholds recovery and receipts for changed $field on a $view review', async ({ view, change }) => {
+  mocks.realBuy = true;
+  mocks.get.mockResolvedValueOnce(boundProcessingReceipt).mockRejectedValueOnce(checkoutConflict('STALE_ORDER_NEEDS_RECONCILIATION'));
+  saveCheckoutReplay(handoffReplayKey(), replay);
+  const review = render(<CheckoutHandoffReview />);
+  await screen.findByRole('button', { name: 'Retry checkout' });
+  const checkStatus = () => fireEvent.click(screen.getByRole('button', { name: 'Check checkout status' }));
+  await act(async () => checkStatus());
+
+  if (view === 'remounted') {
+    review.unmount();
+    render(<CheckoutHandoffReview />);
+  } else if (view === 'same-buyer view replacement') {
+    const originalToken = mocks.token;
+    mocks.token = 'b'.repeat(42) + 'A';
+    mocks.auth.token = 'rotated-session';
+    mocks.get.mockResolvedValueOnce({ ...handoff, handoff_id: 'another-handoff' });
+    await act(async () => review.rerender(<CheckoutHandoffReview />));
+    expect(screen.getByRole('heading', { name: 'Review checkout for Example data' })).toBeTruthy();
+    mocks.token = originalToken;
+    await act(async () => review.rerender(<CheckoutHandoffReview />));
+  }
+  expect(screen.getByRole('heading', { name: 'Checkout status needs checking' })).toBeTruthy();
+
+  mocks.get.mockResolvedValueOnce({ ...boundProcessingReceipt, ...change })
+    .mockResolvedValueOnce({ ...paidReceipt, ...change }).mockResolvedValue(boundProcessingReceipt);
+  await act(async () => checkStatus());
+  expect(screen.queryByRole('link', { name: 'View order' })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Retry checkout' })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Accept and continue to payment' })).toBeNull();
+  await act(async () => checkStatus());
+  expect(screen.queryByRole('link', { name: 'View order' })).toBeNull();
+  await act(async () => checkStatus());
+  expect(screen.getByRole('button', { name: 'Retry checkout' })).toBeTruthy();
+  expect(mocks.create).not.toHaveBeenCalled();
+});
+
+it('withholds recovery when an explicit check returns an open handoff', async () => {
+  mocks.realBuy = true;
+  mocks.get.mockResolvedValueOnce(processingReceipt).mockRejectedValueOnce(checkoutConflict('STALE_ORDER_NEEDS_RECONCILIATION'))
+    .mockResolvedValue(handoff);
   saveCheckoutReplay(handoffReplayKey(), replay);
   render(<CheckoutHandoffReview />);
   await screen.findByRole('button', { name: 'Retry checkout' });
@@ -349,9 +551,38 @@ it.each([
   await act(async () => checkStatus());
   expect(screen.queryByRole('button', { name: 'Retry checkout' })).toBeNull();
   expect(screen.queryByRole('button', { name: 'Accept and continue to payment' })).toBeNull();
-  await act(async () => checkStatus());
-  expect(screen.getByRole('button', { name: 'Retry checkout' })).toBeTruthy();
   expect(mocks.create).not.toHaveBeenCalled();
+});
+
+it.each(['overlapping inspection', 'explicit status check'])('shows a matching paid receipt after refusal via %s', async source => {
+  mocks.realBuy = true;
+  const pending = deferred<CheckoutHandoff>();
+  mocks.get.mockResolvedValueOnce(boundProcessingReceipt);
+  if (source === 'overlapping inspection') mocks.get.mockReturnValueOnce(pending.promise);
+  mocks.get.mockResolvedValue(paidReceipt);
+  mocks.create.mockRejectedValueOnce(checkoutConflict('STALE_ORDER_NEEDS_RECONCILIATION'));
+  const key = handoffReplayKey();
+  saveCheckoutReplay(key, replay);
+  const review = render(<CheckoutHandoffReview />);
+  const retry = await screen.findByRole('button', { name: 'Retry checkout' });
+  const checkStatus = () => fireEvent.click(screen.getByRole('button', { name: 'Check checkout status' }));
+  if (source === 'overlapping inspection') checkStatus();
+
+  await act(async () => { fireEvent.click(retry); });
+  expect(screen.getByRole('heading', { name: 'Checkout status needs checking' })).toBeTruthy();
+  if (source === 'overlapping inspection') {
+    await act(async () => pending.resolve(paidReceipt));
+  } else {
+    review.unmount();
+    render(<CheckoutHandoffReview />);
+    await act(async () => checkStatus());
+  }
+
+  expect(screen.getByRole('link', { name: 'View order' }).getAttribute('href')).toBe('/dashboard/orders/order');
+  expect(screen.queryByRole('link', { name: 'Continue to payment' })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Retry checkout' })).toBeNull();
+  expect(sessionStorage.getItem(key)).toBeNull();
+  expect(mocks.create).toHaveBeenCalledTimes(1);
 });
 
 it('waits for an explicit status check when a processing inspection arrives after the refusal', async () => {
@@ -545,10 +776,10 @@ it.each([
 ])('isolates a late %s refusal after a %s change', async (source, dimension) => {
   mocks.realBuy = true;
   const response = deferred<never>();
-  mocks.get.mockResolvedValueOnce(processingReceipt);
+  mocks.get.mockResolvedValueOnce(boundProcessingReceipt);
   if (source === 'inspection') mocks.get.mockReturnValueOnce(response.promise);
   else mocks.create.mockReturnValueOnce(response.promise);
-  mocks.get.mockResolvedValue(payableReceipt);
+  mocks.get.mockResolvedValue({ ...payableReceipt, order_id: 'another-order', transaction_id: 'another-transaction' });
   const oldKey = handoffReplayKey();
   saveCheckoutReplay(oldKey, replay);
   const view = render(<CheckoutHandoffReview />);

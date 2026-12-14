@@ -96,6 +96,13 @@ export function handoffRefusalKind(error: unknown): 'retry' | 'terminal' | 'insp
   return 'inspect';
 }
 
+export function isCorrectableHandoffRefusal(error: unknown): boolean {
+  return checkoutOutcome(error) === 'rejected' || [
+    'HELD_AGREEMENT_REQUIRED', 'HELD_AGREEMENT_STALE', 'BUYER_APPROVAL_REQUIRED',
+    'generated_sample_display_only', 'public_source_reference',
+  ].includes(checkoutErrorCode(error) || '');
+}
+
 export function checkoutBlock(code: unknown, path: unknown): { code: string; message: string; webPath?: string } | null {
   const messages: Record<string, string> = {
     SELLER_PAYOUT_READINESS_UNKNOWN: 'Seller payout readiness could not be verified. Checkout is blocked.',
