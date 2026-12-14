@@ -27,20 +27,31 @@ it.each([[false,false],[true,false],[false,true],[true,true]])('buyer renders ve
  vi.stubGlobal('fetch',vi.fn().mockResolvedValue(new Response(covenant,{headers:{'content-type':'text/plain'}})));
  const verified=vi.fn();
  render(<ListingLicenseDisclosure license={licence} onVerificationChange={verified}/>);
- await screen.findByRole('button',{name:'Read Marketplace Listing Covenant'});
- if(tampered){
-  expect(screen.getByText('Hash mismatch — do not accept')).toBeTruthy();
-  expect(screen.queryByRole('button',{name:'Read full licence'})).toBeNull();
+ if (tampered) {
+  await screen.findByText('We couldn’t confirm that the licence documents match the seller’s signed terms.');
+  expect(screen.queryByText('Verified licence')).toBeNull();
+  expect(screen.queryByRole('link', {name: 'Download copy'})).toBeNull();
   expect(createObjectURL).not.toHaveBeenCalled();
+  expect(verified).toHaveBeenLastCalledWith(false);
   expect(verified).not.toHaveBeenCalledWith(true);
- }else{
+ } else {
   await waitFor(()=>expect(verified).toHaveBeenLastCalledWith(true));
-  fireEvent.click(screen.getByRole('button',{name:'Read full licence'}));
-  const dialog=screen.getByRole('dialog');
-  const content=within(dialog).getByRole('region',{name:'Read full licence'});
-  expect(content.classList.contains('overflow-auto')).toBe(true);
-  expect(content.classList.contains('max-h-[75dvh]')).toBe(true);
-  expect(document.activeElement).toBe(content);
+ }
+ const trigger = screen.getByRole('button', {name: 'Read licence'});
+ trigger.focus();
+ fireEvent.click(trigger);
+ const dialog = screen.getByRole('dialog', {name: 'Read licence'});
+ const reader = within(dialog);
+ const content = reader.getByRole('region', {name: 'Read licence'});
+ expect(content.classList.contains('overflow-auto')).toBe(true);
+ expect(content.classList.contains('max-h-[75dvh]')).toBe(true);
+ expect(content.tabIndex).toBe(0);
+ expect(document.activeElement).toBe(content);
+ if (tampered) {
+  expect(reader.getByText('The verified licence text is unavailable.')).toBeTruthy();
+  expect(reader.queryByText(/Café/)).toBeNull();
+  expect(reader.queryByRole('link', {name: 'Open in new tab'})).toBeNull();
+ } else {
   if(plain){
    expect(dialog.querySelector('.whitespace-pre-wrap')?.textContent).toBe(source);
    expect(dialog.querySelector('h1,strong,em')).toBeNull();
@@ -56,28 +67,24 @@ it.each([[false,false],[true,false],[false,true],[true,true]])('buyer renders ve
   const blob=createObjectURL.mock.calls[0]?.[0] as Blob;
   expect(blob.size).toBe(bytes.length);
   expect(Array.from(new Uint8Array(await blob.arrayBuffer()))).toEqual(Array.from(bytes));
-  expect(dialog.querySelectorAll('a')).toHaveLength(1); // existing exact-document link only
-  fireEvent.keyDown(document,{key:'Escape'});
  }
- const covenantTrigger=screen.getByRole('button',{name:'Read Marketplace Listing Covenant'});
- covenantTrigger.focus();
- fireEvent.click(covenantTrigger);
- const covenantDialog=screen.getByRole('dialog');
- const covenantContent=within(covenantDialog).getByRole('region',{name:'Read Marketplace Listing Covenant'});
- expect(covenantContent.tabIndex).toBe(0);
- expect(document.activeElement).toBe(covenantContent);
- const close=within(covenantDialog).getByRole('button',{name:'Close'});
- const openInTab=within(covenantDialog).getByRole('link',{name:'Open in new tab'});
+ const fingerprint = reader.getByText('SHA-256 fingerprints');
+ const lastControl = tampered ? fingerprint : reader.getByRole('link', {name: 'Open in new tab'});
+ const close = reader.getByRole('button', {name: 'Close'});
  close.focus();
  fireEvent.keyDown(close,{key:'Tab',shiftKey:true});
- expect(document.activeElement).toBe(openInTab);
- fireEvent.keyDown(openInTab,{key:'Tab'});
+ expect(document.activeElement).toBe(lastControl);
+ fireEvent.keyDown(lastControl,{key:'Tab'});
  expect(document.activeElement).toBe(close);
- expect(covenantDialog.querySelector('strong')).toBeNull();
- expect(screen.getByText('Plain **stock** covenant')).toBeTruthy();
+ const covenantSummary = reader.getByText('ai.market Marketplace Listing Covenant v1.0', {selector: 'summary'});
+ fireEvent.click(covenantSummary);
+ const covenantDetails = covenantSummary.closest('details')!;
+ expect(covenantDetails.open).toBe(true);
+ expect(covenantDetails.querySelector('strong')).toBeNull();
+ expect(within(covenantDetails).getByText('Plain **stock** covenant')).toBeTruthy();
  fireEvent.keyDown(close,{key:'Escape'});
  expect(screen.queryByRole('dialog')).toBeNull();
- expect(document.activeElement).toBe(covenantTrigger);
+ expect(document.activeElement).toBe(trigger);
  expect(licence.sha256).toBe(hash);
 });
 
@@ -110,12 +117,12 @@ it.each(['api', 'fetch'] as const)('handles custom licence refusals through %s w
    vi.stubGlobal('fetch', fetchMock);
    const view = render(<ListingLicenseDisclosure license={licence} onVerificationChange={verified} />);
    const signIn = failure === 401 || failure === 403;
-   const status = await screen.findByText(signIn ? "Sign in to read and verify the seller's licence" : 'Could not verify — do not accept');
+   const status = await screen.findByText(signIn ? "Sign in to verify the licence." : 'We couldn’t verify the licence.');
    expect(status.className.includes('text-red-800')).toBe(!signIn);
    expect(verified).toHaveBeenLastCalledWith(false);
    expect(verified).not.toHaveBeenCalledWith(true);
-   expect(screen.getByText('Fetched bytes match the server hash')).toBeTruthy();
-   expect(screen.queryByRole('button', {name: 'Read full licence'})).toBeNull();
+   expect(screen.queryByText('Verified licence')).toBeNull();
+   expect(screen.queryByRole('link', {name: 'Download copy'})).toBeNull();
    expect(screen.queryByRole('link', {name: licence.full_text_url})).toBeNull();
    if (signIn) {
     const link = screen.getByRole('link', {name: 'Sign in'});
@@ -144,7 +151,27 @@ it.each(['1.0','1.1'])('verifies and links the backend standard/covenant version
  const verified=vi.fn();
  render(<ListingLicenseDisclosure license={{code:'standard',version,params,sha256:hash,covenant_version:version,covenant_sha256:covenantHash,rider_sha256:null,summary:[],full_text_url:`/licenses/standard/${version}/no-ai-training`,download_url:`/licenses/standard/${version}/no-ai-training?download=1`}} onVerificationChange={verified}/>);
  await waitFor(()=>expect(verified).toHaveBeenLastCalledWith(true));
- expect(screen.getByText(`ai.market Standard Data Licence v${version}`)).toBeTruthy();
- expect(screen.getByText(`ai.market Marketplace Listing Covenant v${version}`)).toBeTruthy();
+ expect(screen.getByRole('heading', {name: `ai.market Standard Data Licence v${version}`})).toBeTruthy();
+ expect(screen.getByText('AI/ML training is not permitted for this listing.')).toBeTruthy();
+ expect(screen.getByRole('link', {name: 'Download copy'}).getAttribute('href')).toBe(`/licenses/standard/${version}/no-ai-training?download=1`);
+ expect(screen.queryByText(/Marketplace Listing Covenant|SHA-256|\/licenses\//)).toBeNull();
+ expect(screen.queryByText(hash)).toBeNull();
+ fireEvent.click(screen.getByRole('button', {name: 'Read licence'}));
+ const reader = within(screen.getByRole('dialog', {name: 'Read licence'}));
+ expect(reader.getByText(text)).toBeTruthy();
+ const covenantSummary = reader.getByText(`ai.market Marketplace Listing Covenant v${version}`, {selector: 'summary'});
+ fireEvent.click(covenantSummary);
+ const covenantDetails = covenantSummary.closest('details')!;
+ expect(covenantDetails.open).toBe(true);
+ const covenantReader = within(covenantDetails);
+ expect(covenantReader.getByText(covenant)).toBeTruthy();
+ expect(covenantReader.getByRole('link', {name: 'Open covenant in new tab'}).getAttribute('href')).toBe(`/licenses/marketplace-listing/${version}`);
+ const fingerprint = reader.getByText('SHA-256 fingerprints');
+ const fingerprints = fingerprint.closest('details')!;
+ expect(fingerprints.open).toBe(false);
+ fireEvent.click(fingerprint);
+ expect(fingerprints.open).toBe(true);
+ expect(within(fingerprints).getByText(hash)).toBeTruthy();
+ expect(within(fingerprints).getByText(covenantHash)).toBeTruthy();
  expect(fetched).toHaveBeenCalledWith(`/licenses/marketplace-listing/${version}?download=1`,expect.anything());
 });
