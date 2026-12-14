@@ -19,7 +19,6 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock('./AllAIContext', () => ({ useAllAI: () => mocks.context }));
-vi.mock('./WizardAllAIBridge', () => ({ useWizardBridge: () => null }));
 
 import AllAIPanel from './AllAIPanel';
 
