@@ -2,11 +2,17 @@ import { NextRequest, NextResponse, type NextFetchEvent } from 'next/server';
 import { LISTING_DATA_HEADER, LISTING_UUID, listingHttpStatus, listingIsWithdrawn, listingUnavailableResponse } from './lib/listing-http-status';
 import { requestPublicListing } from './lib/public-listing-read';
 import { detectAiBot } from './lib/aiBot';
+import { attributeAIVisit, carryAIReferralTag } from './lib/ai-referral';
 import { detectPreviewBot } from './lib/previewBot';
 import { trustedClientIp } from './lib/trustedClientIp';
 import { isSupportPrivatePath, supportAccountCsp, SUPPORT_ACCOUNT_PATH } from './lib/support-private-policy';
 
 const PROMOTE_SHARE_PATH = /^\/l\/([A-Za-z0-9_-]{1,16})\/(x|li|rd|bs|wa|tg|em)\/?$/;
+
+function isPublicHttpsRequest(request: NextRequest) {
+  // Next uses the listener hostname in nextUrl and derives its protocol from ingress.
+  return request.headers.get('host') === 'ai.market' && request.nextUrl.protocol === 'https:';
+}
 
 async function resolvePromoteShare(request: NextRequest, code: string, network: string) {
   const preview = () => NextResponse.rewrite(new URL(`/l/${code}`, request.url));
@@ -84,7 +90,7 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
   }
   if (isSupportPrivatePath(request.nextUrl.pathname)) {
     // Never canonicalize a bearer-bearing private URL through a redirect.
-    if (request.headers.get('host') !== 'ai.market' || request.nextUrl.protocol !== 'https:') {
+    if (!isPublicHttpsRequest(request)) {
       return new NextResponse('Support recovery unavailable on this origin.', { status: 400,
         headers: { 'Cache-Control': 'private, no-store', 'Referrer-Policy': 'no-referrer' } });
     }
@@ -104,8 +110,8 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
     // Set-Cookie. Do not substitute an API Origin or rewrite cookie attributes.
     return NextResponse.next();
   }
-  // Fix: Railway proxy sends internal hostname. Rewrite headers
-  // so Keystatic builds OAuth redirect_uri with the public URL.
+  // Keystatic uses a fixed public OAuth callback even if Railway supplies an
+  // internal Host. These overrides apply only to Keystatic's downstream request.
   if (request.nextUrl.pathname.startsWith('/api/keystatic')) {
     const headers = new Headers(request.headers);
     headers.set('x-forwarded-host', 'ai.market');
@@ -135,6 +141,7 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
   const listingRef = /^\/listings\/([^/]+)\/?$/.exec(path)?.[1];
   let listingStatus = 204;
   let listingData: string | undefined;
+  let listingId: unknown;
   let targetUrl: URL | undefined;
   if (listingRef) {
     // Both reads, their response bodies, and any retries share a worst-case wait of about 15 s.
@@ -191,8 +198,10 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
           if (LISTING_UUID.test(decodedRef) && typeof slug === 'string' && slug && slug !== decodedRef) {
             targetUrl = new URL(`/listings/${encodeURIComponent(slug)}`, request.url);
             if (version !== null) targetUrl.searchParams.set('version', version);
+            carryAIReferralTag(request, targetUrl);
           } else {
             listingData = encodeURIComponent(JSON.stringify(payload));
+            listingId = 'id' in payload ? payload.id : undefined;
           }
         } else {
           const mappedStatus = listingHttpStatus(status);
@@ -243,6 +252,10 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
     if (listingData !== undefined) headers.set(LISTING_DATA_HEADER, listingData);
     const response = NextResponse.next({request: {headers}});
     response.headers.set('Cache-Control', 'no-store');
+    if (apiBase && aiCrawlBeaconKey && isPublicHttpsRequest(request)) {
+      // The signed cookie must be installed before middleware returns its headers.
+      await attributeAIVisit(request, response, apiBase, aiCrawlBeaconKey, listingId);
+    }
     return response;
   }
   return NextResponse.next();
