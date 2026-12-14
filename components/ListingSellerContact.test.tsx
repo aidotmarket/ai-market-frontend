@@ -166,8 +166,9 @@ describe('listing seller contact', () => {
   });
 
   it.each([
-    ['google', 'signin'], ['email', 'signin'], ['google', 'signup'], ['email', 'signup'],
-  ] as const)('uses one explicit %s %s action through authorized return and remount', async (kind, mode) => {
+    ['google', 'signin', false], ['email', 'signin', false],
+    ['google', 'signup', false], ['email', 'signup', false], ['google', 'signup', true],
+  ] as const)('uses one explicit %s %s action through auth return (pagehide: %s)', async (kind, mode, pagehide) => {
     const f = fixture();
     const view = render(f.widget());
     edit(exact);
@@ -189,6 +190,18 @@ describe('listing seller contact', () => {
     view.rerender(f.widget(null));
     f.options.authorization.mockReturnValue({ ...f.grant, accountId: 'buyer-a', sessionGeneration: 'bound' });
     const bound = { ...f.admission, operation: 'restore', authOwner: authSessionOwner() } as const;
+    if (pagehide) {
+      expect(signal?.aborted).toBe(false);
+      fireEvent(window, new Event('pagehide'));
+      view.rerender(f.widget(bound));
+      expect(signal?.aborted).toBe(true);
+      expect(input().value).toBe(exact);
+      expect(chosen()).toBe(exact);
+      expect(panel().queryByText('Sent to seller')).toBeNull();
+      expect(f.start).toHaveBeenCalledTimes(1);
+      return;
+    }
+
     f.report('pending', 'buyer-a');
     view.rerender(f.widget(bound));
     expect(signal?.aborted).toBe(false);
@@ -249,6 +262,40 @@ describe('listing seller contact', () => {
     expect(chosen()).toBe('Changed question');
     send();
     expect(f.start).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ['pending', 'Waiting for seller thread delivery confirmation.'],
+    ['unknown', 'Delivery to the seller is unconfirmed.'],
+    ['delivered', 'Sent to seller'],
+    ['rejected start', 'Delivery to the seller is unconfirmed.'],
+  ] as const)('retains %s for a historical question when an independent draft is edited', async (outcome, message) => {
+    auth('buyer-a');
+    const f = fixture('buyer-a');
+    f.streamQuestion.mockResolvedValue({ outcome: 'no_matches' });
+    if (outcome === 'rejected start') f.start.mockRejectedValueOnce(new Error('Synthetic acknowledgement loss'));
+    render(f.widget());
+    edit(exact);
+    await settledChoice('Ask allAI');
+    edit('Independent unsent draft');
+    fireEvent.click(screen.getByRole('button', { name: 'Pass this question to the seller' }));
+    await settledChoice('Send to seller');
+    if (outcome !== 'rejected start') f.report(outcome);
+    expect(panel().getByRole('status').textContent).toBe(message);
+
+    edit('Edited independent draft');
+    expect(input().value).toBe('Edited independent draft');
+    expect(f.start.mock.lastCall?.[1].aborted).toBe(true);
+    expect(chosen()).toBe(exact);
+    expect(panel().getByRole('status').textContent).toBe(message);
+    if (outcome !== 'delivered') {
+      expect((panel().getByRole('button', { name: 'Send to seller' }) as HTMLButtonElement).disabled).toBe(true);
+      send();
+      f.report('delivered');
+      expect(panel().getByRole('status').textContent).toBe('Sent to seller');
+    }
+    expect(panel().queryByRole('button', { name: 'Send to seller' })).toBeNull();
+    expect(f.start).toHaveBeenCalledTimes(1);
   });
 
   it('disarms on question selection, listing, visit and document changes', async () => {
