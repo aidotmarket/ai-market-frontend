@@ -41,6 +41,10 @@ interface BuyButtonProps {
   disabledReason?: string;
   checkoutContext?: DomainCheckoutOptions;
   onCheckoutStarted?: () => void;
+  handoffPurchase?: {
+    canPurchase: () => boolean;
+    purchase: (acceptance?: LicenseAcceptanceFields) => Promise<void>;
+  };
   recoveryOnly?: boolean;
 }
 
@@ -61,6 +65,7 @@ export default function BuyButton({
   disabledReason,
   checkoutContext,
   onCheckoutStarted,
+  handoffPurchase,
   recoveryOnly = false,
 }: BuyButtonProps) {
   const termsVersion = useServedTermsVersion();
@@ -78,6 +83,7 @@ export default function BuyButton({
   const [licenseVerified, setLicenseVerified] = useState(false);
   const [checkoutRefusal, setCheckoutRefusal] = useState<CheckoutRefusal | null>(null);
   const domainEnabled = checkoutDomainEnabled();
+  const coordinatedHandoff = !!handoffPurchase;
   const requestIdentity = checkoutReplayKey(user?.id || '', listingId, versionId, checkoutContext?.handoffToken);
   // Only committed context changes retire work; object/token refresh and field edits do not.
   const visitContext = JSON.stringify([requestIdentity, isAuthenticated, isOwner, domainEnabled, getTermsPartyContext(user)]);
@@ -105,6 +111,7 @@ export default function BuyButton({
   }, [domainEnabled, licenseDetails?.sha256, licenseDetails?.covenant_sha256, licenseDetails?.rider_sha256]);
 
   useEffect(() => {
+    if (coordinatedHandoff) return;
     // Session renewal must not discard an in-memory claim when storage is unavailable.
     if (domainEnabled && acceptedRequest.current?.identity === requestIdentity) {
       setProcessingIdentity(requestIdentity);
@@ -120,7 +127,7 @@ export default function BuyButton({
         options: checkoutContext?.handoffToken ? { handoffToken: checkoutContext.handoffToken } : { checkoutRequestId: replay.checkoutRequestId! } };
       setProcessingIdentity(requestIdentity);
     }
-  }, [domainEnabled, isAuthenticated, user?.id, requestIdentity, checkoutContext?.handoffToken]);
+  }, [domainEnabled, isAuthenticated, user?.id, requestIdentity, checkoutContext?.handoffToken, coordinatedHandoff]);
 
   // Check if user already purchased this listing
   useEffect(() => {
@@ -191,8 +198,9 @@ export default function BuyButton({
     const visit = checkoutVisit.current;
     const isCurrent = () => visit !== null && checkoutVisit.current === visit;
     if (!isCurrent() || visit?.context !== visitContext) return;
-    if (recoveryOnly && acceptedRequest.current?.identity !== requestIdentity) return;
-    if (disabledReason && !(domainEnabled && acceptedRequest.current?.identity === requestIdentity)) return;
+    if (!handoffPurchase && recoveryOnly && acceptedRequest.current?.identity !== requestIdentity) return;
+    if (disabledReason && (handoffPurchase || !(domainEnabled && acceptedRequest.current?.identity === requestIdentity))) return;
+    if (handoffPurchase && !handoffPurchase.canPurchase()) return;
     // Dedupe guard: ignore if same listing checkout is in-flight
     const inflightKey = `${listingId}:${versionId ?? 'latest'}`;
     if (inflightRef.current === inflightKey) return;
@@ -211,6 +219,10 @@ export default function BuyButton({
         business_legal_name: businessLegalName.trim(),
         jurisdiction: jurisdiction.trim().toUpperCase(),
       } : undefined;
+      if (handoffPurchase) {
+        await handoffPurchase.purchase(acceptance);
+        return;
+      }
       if (domainEnabled) {
         if (acceptedRequest.current?.identity !== requestIdentity) {
           if (!acceptance) { toast('Review the current licence before purchasing.', 'error'); return; }
@@ -270,7 +282,7 @@ export default function BuyButton({
 
   const handleBuy = async () => {
     const visit = checkoutVisit.current;
-    if (!visit || visit.context !== visitContext) return;
+    if (!visit || visit.context !== visitContext || (handoffPurchase && !handoffPurchase.canPurchase())) return;
     setCheckoutRefusal(null);
     await ensureTermsAccepted(() => {
       if (checkoutVisit.current === visit) return startCheckout();
@@ -287,7 +299,7 @@ export default function BuyButton({
     /^[A-Za-z]{2}$/.test(jurisdiction.trim()) && authorityConfirmed
   );
 
-  if (domainEnabled && processingIdentity === requestIdentity) return <div className="space-y-4">
+  if (domainEnabled && (processingIdentity === requestIdentity || (handoffPurchase && recoveryOnly))) return <div className="space-y-4">
     {!checkoutRefusal?.blocked && <p role="status">Checkout is processing. Retry to check the same purchase.</p>}
     {checkoutRefusal && <div role="alert"><p>{checkoutRefusal.message}</p>{checkoutRefusal.webPath && <Link href={checkoutRefusal.webPath} prefetch={checkoutRefusal.webPath.startsWith('/listings/') ? false : undefined}>{checkoutRefusal.code === 'TERMS_ACCEPTANCE_REQUIRED' ? 'Accept platform terms' : checkoutRefusal.linkLabel ?? 'Review listing'}</Link>}</div>}
     <button type="button" disabled={loading || !!checkoutRefusal?.blocked} onClick={startCheckout} className="rounded-lg bg-[#3F51B5] px-5 py-2.5 text-white disabled:opacity-50">
@@ -302,6 +314,8 @@ export default function BuyButton({
       {licenseDetails && <ListingLicenseDisclosure license={licenseDetails} />}
       <Link
         href={`/dashboard/orders/${purchasedOrder.id}`}
+        onClick={handoffPurchase ? event => { if (!handoffPurchase.canPurchase()) event.preventDefault(); } : undefined}
+        onAuxClick={handoffPurchase ? event => { if (!handoffPurchase.canPurchase()) event.preventDefault(); } : undefined}
         className="block w-full rounded-lg bg-green-600 px-4 py-2.5 text-sm font-medium text-white text-center hover:bg-green-700"
       >
         {hasDeliveredOrderNavigation(purchasedOrder.status) && !purchasedOrder.access_expired ? 'Access Data' : 'View purchase'}

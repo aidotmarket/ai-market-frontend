@@ -2,6 +2,9 @@ import { sha256 } from '@noble/hashes/sha2.js';
 import { bytesToHex } from '@noble/hashes/utils.js';
 import type { LicenseAcceptanceFields } from '@/types';
 
+const replayPrefix = 'checkout_replay:';
+const fingerprintHandoff = (token: string) => bytesToHex(sha256(new TextEncoder().encode(token)));
+
 export interface CheckoutReplay {
   acceptance: LicenseAcceptanceFields;
   checkoutRequestId?: string;
@@ -9,8 +12,8 @@ export interface CheckoutReplay {
 
 // Scope to this buyer and purchase. Only a one-way handoff fingerprint enters storage.
 export function checkoutReplayKey(userId: string, listingId: string, versionId?: string, handoffToken?: string): string {
-  const handoff = handoffToken ? bytesToHex(sha256(new TextEncoder().encode(handoffToken))) : 'direct';
-  return `checkout_replay:${JSON.stringify([userId, listingId, versionId || '', handoff])}`;
+  const handoff = handoffToken ? fingerprintHandoff(handoffToken) : 'direct';
+  return `${replayPrefix}${JSON.stringify([userId, listingId, versionId || '', handoff])}`;
 }
 
 export function saveCheckoutReplay(key: string, replay: CheckoutReplay): void {
@@ -38,4 +41,24 @@ export function readCheckoutReplay(key: string, handoff: boolean): CheckoutRepla
       signer_title: a.signer_title, business_legal_name: a.business_legal_name, jurisdiction: a.jurisdiction,
     }, ...(!handoff ? { checkoutRequestId: saved.checkoutRequestId } : {}) };
   } catch { return null; }
+}
+
+/** Find existing replay before the first receipt has identified the listing and version. */
+export function handoffReplayEntries(userId: string, token: string) {
+  const fingerprint = fingerprintHandoff(token);
+  const entries: { key: string; listingId: string; versionId: string; acceptance: LicenseAcceptanceFields }[] = [];
+  try {
+    for (let index = 0; index < sessionStorage.length; index++) {
+      const key = sessionStorage.key(index);
+      if (!key?.startsWith(replayPrefix)) continue;
+      let scope: unknown;
+      try { scope = JSON.parse(key.slice(replayPrefix.length)); } catch { continue; }
+      if (!Array.isArray(scope)) continue;
+      const [buyer, listingId, versionId, handoff] = scope;
+      if (buyer !== userId || handoff !== fingerprint || typeof listingId !== 'string' || typeof versionId !== 'string') continue;
+      const replay = readCheckoutReplay(key, true);
+      if (replay) entries.push({ key, listingId, versionId, acceptance: replay.acceptance });
+    }
+  } catch { /* Storage may be unavailable. */ }
+  return entries;
 }
