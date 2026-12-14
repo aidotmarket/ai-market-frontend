@@ -5,7 +5,7 @@ import type { CheckoutHandoff } from '@/api/checkout';
 type PurchaseIds = Pick<CheckoutHandoff, 'order_id' | 'transaction_id'>;
 type HandoffObservation = Pick<CheckoutHandoff, 'handoff_id' | 'listing_id' | 'version_id' | 'price_cents'
   | 'currency' | 'license_sha256' | 'covenant_sha256' | 'rider_sha256'> & PurchaseIds & { status: 'open' | 'consumed' };
-type Refusal = 'transient' | 'binding' | 'terminal';
+type Refusal = 'transient' | 'purchase-lost' | 'binding' | 'terminal';
 type Outcome<T> = { facts: T } | { refusal: 'transient' | 'binding-changed' | 'terminal' };
 type OperationKind = 'inspection' | 'purchase';
 
@@ -27,6 +27,7 @@ interface Operation {
 
 interface Scope {
   views: number;
+  claimView: symbol;
   recoverable: boolean;
   terms?: ReturnType<typeof observationTerms>;
   consumed: boolean;
@@ -37,7 +38,7 @@ interface Scope {
   pending: Set<Operation>;
 }
 
-const refusalPriority = { transient: 1, binding: 2, terminal: 3 };
+const refusalPriority = { transient: 1, 'purchase-lost': 2, binding: 3, terminal: 4 };
 
 /** In-memory coordination for handoff claims. The caller owns replay and presentation. */
 export function createHandoffOperationTracker() {
@@ -46,13 +47,16 @@ export function createHandoffOperationTracker() {
   function openReview(buyerId: string, handoffToken: string) {
     if (!buyerId || !handoffToken) throw new Error('A buyer and handoff token are required');
     const key = bytesToHex(sha256(new TextEncoder().encode(JSON.stringify([buyerId, handoffToken]))));
+    const view = Symbol();
     const scope: Scope = scopes.get(key) ?? {
-      views: 0, recoverable: false, consumed: false, ids: {}, refusalRevision: 0,
+      views: 0, claimView: view, recoverable: false, consumed: false, ids: {}, refusalRevision: 0,
       sequence: { inspection: 0, purchase: 0 }, pending: new Set<Operation>(),
     };
     scopes.set(key, scope);
     scope.views++;
+    scope.claimView = view;
     let active = true;
+    let releasedAsLastView = false;
 
     function cleanup() {
       if (!scope.views && !scope.pending.size && !scope.recoverable) scopes.delete(key);
@@ -65,7 +69,7 @@ export function createHandoffOperationTracker() {
       let settle!: () => void;
       const settled = new Promise<void>(resolve => { settle = resolve; });
       const operation: Operation = { kind, openBindingRace: false, settled };
-      // Every pending operation gates actions. Only overlap on a known open handoff can explain a binding refusal.
+      // Remember local overlap on an open handoff even if the purchase settles first.
       if (scope.terms && !scope.consumed) {
         for (const other of scope.pending) {
           if (other.kind !== kind) operation.openBindingRace = other.openBindingRace = true;
@@ -77,20 +81,24 @@ export function createHandoffOperationTracker() {
       let observedOpen = false;
 
       function refuse(refusal: Refusal) {
-        if (!scope.refusal || refusalPriority[refusal] >= refusalPriority[scope.refusal]) {
-          scope.refusal = refusal;
-          scope.refusalRevision++;
-        }
+        const supersedes = !scope.refusal || refusalPriority[refusal] >= refusalPriority[scope.refusal];
+        if (supersedes) scope.refusal = refusal;
+        // A lost purchase invalidates earlier inspections even under a stronger refusal.
+        if (supersedes || refusal === 'purchase-lost') scope.refusalRevision++;
       }
 
       function finish(outcome: Outcome<T>) {
         if (!scope.pending.delete(operation)) return;
         try {
           if ('refusal' in outcome) {
-            const refusal = outcome.refusal === 'binding-changed'
-              ? kind === 'inspection' && operation.openBindingRace ? 'binding' : 'terminal'
-              : outcome.refusal;
-            refuse(refusal);
+            if (outcome.refusal === 'binding-changed') {
+              // Consumption can race an inspection after the local purchase has stopped pending.
+              const knownOpen = scope.terms && !scope.consumed;
+              const recoverable = kind === 'inspection' && (knownOpen || operation.openBindingRace);
+              refuse(recoverable ? 'binding' : 'terminal');
+            } else {
+              refuse(kind === 'purchase' && outcome.refusal === 'transient' ? 'purchase-lost' : outcome.refusal);
+            }
             return;
           }
 
@@ -108,10 +116,11 @@ export function createHandoffOperationTracker() {
           if (!scope.terms && !terms) return;
           if (scope.refusal === 'terminal') return;
 
-          // A receipt already in flight at a refusal cannot revalidate the claim. A binding race needs a fresh bound receipt.
+          // A receipt already in flight at a refusal cannot revalidate the claim.
           if (scope.refusal && observation) {
+            const needsBoundReceipt = scope.refusal === 'binding' || scope.refusal === 'purchase-lost';
             if (refusalAtStart !== scope.refusalRevision || [...scope.pending].some(other => other.kind === 'purchase')
-              || (scope.refusal === 'binding' && (observation.status !== 'consumed' || !order_id || !transaction_id))) return;
+              || (needsBoundReceipt && (observation.status !== 'consumed' || !order_id || !transaction_id))) return;
             delete scope.refusal;
             scope.refusalRevision++;
           }
@@ -136,9 +145,11 @@ export function createHandoffOperationTracker() {
     }
 
     return {
-      // A settled request can release replay after its originating view unmounts.
+      // A settled request can release replay after its view unmounts if that view still owns the claim.
       setRecoverableClaim: (recoverable: boolean) => {
-        if (scopes.get(key) !== scope || (recoverable && !active)) return;
+        if (scopes.get(key) !== scope
+          || (!active && (recoverable || !releasedAsLastView || scope.claimView !== view))) return;
+        if (recoverable) scope.claimView = view;
         scope.recoverable = recoverable;
         cleanup();
       },
@@ -151,6 +162,7 @@ export function createHandoffOperationTracker() {
         if (!active) return;
         active = false;
         scope.views--;
+        releasedAsLastView = scope.views === 0;
         cleanup();
       },
     };
