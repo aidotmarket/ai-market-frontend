@@ -21,7 +21,7 @@ interface Evidence {
   disposition: Disposition;
 }
 
-const recordStates = ['ready', 'pending', 'inspection-uncertain', 'purchase-uncertain', 'reconciliation'] as const;
+const recordStates = ['ready', 'pending', 'inspection-uncertain', 'purchase-uncertain', 'binding-refused', 'reconciliation'] as const;
 type RecordState = typeof recordStates[number];
 interface SessionRecord {
   revision: string;
@@ -51,7 +51,7 @@ function readRecord(raw: string | null): SessionRecord | null {
   const record = JSON.parse(raw);
   const evidence = record?.evidence;
   if (!record || Object.keys(record).length !== 3 || !isDigest(record.revision) || !recordStates.includes(record.state)
-    || (evidence === null ? record.state === 'ready'
+    || (evidence === null ? record.state === 'ready' || record.state === 'binding-refused'
       : !evidence || Object.keys(evidence).length !== 4 || !isDigest(evidence.terms)
         || !(evidence.order === null || isDigest(evidence.order))
         || !(evidence.transaction === null || isDigest(evidence.transaction))
@@ -126,7 +126,9 @@ function restriction(saved: Evidence, observed: Evidence, action: Action): Restr
  * current receipt's retry restriction before beginning a replay. Complete each started operation
  * with observe, or markUncertain for an ordinary request failure with no observed terminal or
  * identity facts. Mark terminal errors without usable receipt facts as unresolved.
- * A fresh matching inspection can resolve ordinary uncertainty. A surviving pending record (after a
+ * A fresh matching inspection can resolve ordinary uncertainty. A binding refusal during inspection
+ * of a previously open handoff requires a matching consumed receipt. After consumption it requires
+ * reconciliation. A surviving pending record (after a
  * failed receipt write or a reload mid-request) requires authoritative reconciliation outside this
  * helper. Legacy and unreadable records also require reconciliation.
  *
@@ -186,8 +188,8 @@ export function createHandoffReceiptConstraints(buyerId: string, handoffToken: s
         }
       }
 
-      const uncertainty = source === 'purchase' || previous?.state === 'purchase-uncertain'
-        ? 'purchase-uncertain' : 'inspection-uncertain';
+      const uncertainty = previous?.state === 'binding-refused' ? 'binding-refused'
+        : source === 'purchase' || previous?.state === 'purchase-uncertain' ? 'purchase-uncertain' : 'inspection-uncertain';
 
       function currentCheck(receipt: string | undefined, saved: Evidence, observed: Evidence): Check {
         if (!receipt) return blocked;
@@ -205,6 +207,10 @@ export function createHandoffReceiptConstraints(buyerId: string, handoffToken: s
       return {
         markUnresolved() { finish('reconciliation', known); },
         markUncertain() { finish(uncertainty, known); },
+        markBindingRefused() {
+          // Only previously observed open terms can establish what a later consumed receipt must match.
+          finish(source === 'inspection' && known?.disposition === 'open' ? 'binding-refused' : 'reconciliation', known);
+        },
         rejectOpenPurchase(): Check {
           if (source !== 'purchase' || known?.disposition !== 'open') {
             finish(uncertainty, known);
@@ -233,8 +239,8 @@ export function createHandoffReceiptConstraints(buyerId: string, handoffToken: s
             && (!saved.transaction || saved.transaction === observed.transaction);
           const resolvesPurchase = observed.disposition !== 'open' && observed.disposition !== 'closed'
             && !!observed.order && !!observed.transaction;
-          const usable = actionable && matches
-            && (previous?.state !== 'purchase-uncertain' || resolvesPurchase)
+          const needsBoundReceipt = previous?.state === 'purchase-uncertain' || previous?.state === 'binding-refused';
+          const usable = actionable && matches && (!needsBoundReceipt || resolvesPurchase)
             && (observed.disposition !== 'open' || saved.disposition === 'open')
             && (observed.disposition !== 'closed' || saved.disposition === 'closed');
           const needsReconciliation = missingClaim && !known;
@@ -248,13 +254,14 @@ export function createHandoffReceiptConstraints(buyerId: string, handoffToken: s
   }
 
   return {
-    status(): 'new' | 'ready' | 'recheck' | 'purchase-recheck' | 'reconcile' {
+    status(): 'new' | 'ready' | 'recheck' | 'purchase-recheck' | 'binding-recheck' | 'reconcile' {
       if (unavailableScopes.has(key)) return 'reconcile';
       try {
         const record = read(session());
         if (!record) return 'new';
         if (record.state === 'ready') return 'ready';
         if (record.state === 'pending' || record.state === 'reconciliation') return 'reconcile';
+        if (record.state === 'binding-refused') return 'binding-recheck';
         return record.state === 'purchase-uncertain' ? 'purchase-recheck' : 'recheck';
       } catch {
         unavailableScopes.add(key);
@@ -267,6 +274,7 @@ export function createHandoffReceiptConstraints(buyerId: string, handoffToken: s
       return {
         markUncertain: operation.markUncertain,
         markUnresolved: operation.markUnresolved,
+        markBindingRefused: operation.markBindingRefused,
         observe(facts: CheckoutHandoff, missingClaim = false): Check {
           if (!facts) return operation.observe(undefined, false);
           const disposition = inspectionDisposition(facts);

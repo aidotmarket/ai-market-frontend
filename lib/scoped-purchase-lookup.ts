@@ -17,7 +17,7 @@ type PurchaseOrder = Readonly<{
   access_expired?: boolean;
 }>;
 
-type PurchaseLookupResult =
+export type PurchaseLookupResult =
   | { readonly kind: 'idle' | 'pending' | 'unavailable' | 'absent' }
   | { readonly kind: 'created' | 'protected'; readonly order: PurchaseOrder };
 
@@ -31,9 +31,9 @@ function isOrderRow(value: unknown, buyerId: string): value is PurchaseOrder & {
     && (!Object.hasOwn(row, 'buyer_id') || row.buyer_id === buyerId);
 }
 
-// Keep one lookup per direct purchase surface. Set the scope on each identity
+// Keep one lookup per purchase surface. Set the scope on each identity
 // transition and clear it on departure so a returning buyer starts fresh.
-export function createScopedPurchaseLookup() {
+export function createScopedPurchaseLookup(purpose: 'direct' | 'handoff' = 'direct') {
   let scope: PurchaseScope | null = null;
   let attempt = 0;
   let result: PurchaseLookupResult = { kind: 'idle' };
@@ -47,8 +47,8 @@ export function createScopedPurchaseLookup() {
   }
 
   // Every explicit recheck starts at offset zero and supersedes any pending read.
-  async function check(): Promise<void> {
-    if (!scope) return;
+  async function check(isCurrent = () => true): Promise<void> {
+    if (!scope || !isCurrent()) return;
     const { buyerId, listingId } = scope;
     const request = ++attempt;
     result = { kind: 'pending' };
@@ -58,8 +58,10 @@ export function createScopedPurchaseLookup() {
 
     try {
       for (let pageIndex = 0; pageIndex < MAX_PAGES; pageIndex++) {
-        const page: unknown = await getMyOrders({ limit: PAGE_SIZE, offset: pageIndex * PAGE_SIZE });
-        if (request !== attempt) return;
+        const page: unknown = await getMyOrders({
+          limit: PAGE_SIZE, offset: pageIndex * PAGE_SIZE, ...(purpose === 'handoff' ? { fresh: true } : {}),
+        });
+        if (request !== attempt || !isCurrent()) return;
         if (!Array.isArray(page) || page.length > PAGE_SIZE) {
           result = { kind: 'unavailable' };
           return;
@@ -72,15 +74,21 @@ export function createScopedPurchaseLookup() {
             return;
           }
           seen.add(row.id);
-          if (NON_PURCHASE_STATUSES.includes(row.status)) continue;
-          if (!isExistingPurchaseStatus(row.status)) {
+          // Handoff preflight excludes only cancelled and refunded orders.
+          const failedPayment = purpose === 'handoff' && row.status === 'payment_failed';
+          if (!failedPayment && NON_PURCHASE_STATUSES.includes(row.status)) continue;
+          if (!failedPayment && !isExistingPurchaseStatus(row.status)) {
             result = { kind: 'unavailable' };
             return;
           }
           if (row.listing_id !== listingId) continue;
+          if (purpose === 'handoff' && !/^[A-Za-z0-9_-]+$/.test(row.id)) {
+            result = { kind: 'unavailable' };
+            return;
+          }
 
           const order = { id: row.id, status: row.status, access_expired: row.access_expired };
-          if (row.status === 'created') created ??= order;
+          if (purpose === 'direct' && row.status === 'created') created ??= order;
           else protectedOrder ??= order;
         }
 

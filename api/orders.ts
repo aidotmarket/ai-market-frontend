@@ -5,6 +5,7 @@ import type { BuyerOrder, BuyerOrderDetail, OrderEvent, OrderAccessResponse } fr
 export interface MyOrdersPaging {
   limit?: number;
   offset?: number;
+  fresh?: boolean;
 }
 
 export async function getMyOrders(paging?: MyOrdersPaging): Promise<BuyerOrder[]> {
@@ -14,7 +15,9 @@ export async function getMyOrders(paging?: MyOrdersPaging): Promise<BuyerOrder[]
   };
   const res = await (params === undefined
     ? api.get<(BuyerOrder & {amount_cents?: number})[]>('/orders/mine')
-    : api.get<(BuyerOrder & {amount_cents?: number})[]>('/orders/mine', { params }));
+    : api.get<(BuyerOrder & {amount_cents?: number})[]>('/orders/mine', {
+      ...(paging?.fresh ? privateReadOptions : {}), params,
+    }));
   return res.data.map(order => ({...order,
     amount: typeof order.amount_cents === 'number' ? order.amount_cents / 100 : order.amount,
   }));

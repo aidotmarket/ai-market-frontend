@@ -13,12 +13,14 @@ import { checkoutDomainEnabled, checkoutErrorCode, checkoutOutcome, paymentUrl, 
 import { checkoutReplayKey, clearCheckoutReplay, readCheckoutReplay, saveCheckoutReplay } from '@/lib/checkout-replay';
 import { handoffOperationTracker, matchesHandoffAcceptance } from '@/lib/checkout-handoff-operation-tracker';
 import { isListingLicenseDetails } from '@/lib/listingLicense';
+import { hasDeliveredOrderNavigation } from '@/lib/order-status';
+import { createScopedPurchaseLookup, type PurchaseLookupResult } from '@/lib/scoped-purchase-lookup';
 import type { LicenseAcceptanceFields, ListingDetail } from '@/types';
 
 type ReviewOwner = ReturnType<typeof handoffOperationTracker.openReview>;
 type InspectionResult = NonNullable<ReturnType<ReviewOwner['beginInspection']>>['result'];
 type Receipt = Pick<CheckoutHandoff, 'order_id' | 'transaction_id' | 'checkout_url' | 'checkout_status'>;
-type Review = { handoff: CheckoutHandoff; listing: ListingDetail | null; result: InspectionResult };
+type Review = { handoff: CheckoutHandoff; listing: ListingDetail | null; result: InspectionResult; orders?: PurchaseLookupResult };
 type State =
   | { kind: 'loading' }
   | { kind: 'review'; review: Review }
@@ -29,10 +31,24 @@ type State =
 const reviewMessage = 'Check the status of this same checkout before continuing.';
 const reconciliationMessage = 'This checkout needs reconciliation. Keep this link and contact support to resolve its status.';
 const openPurchaseMessage = 'The purchase outcome is unresolved and the link still shows open. Check the status of this same checkout again before continuing.';
+const bindingChangedMessage = 'The purchase binding changed.';
+const bindingMessage = `${bindingChangedMessage} Check this checkout for a matching order and transaction.`;
+const closedMessage = 'This checkout link is no longer available.';
 const correctableCodes = new Set([
   'TERMS_ACCEPTANCE_REQUIRED', 'LICENSE_ACCEPTANCE_STALE', 'LICENSE_RIDER_ACCEPTANCE_STALE',
   'LICENSE_ACCEPTANCE_INVALID', 'LICENSE_AUTHORITY_REQUIRED', 'BUYER_LEGAL_IDENTITY_REQUIRED', 'LEGAL_IDENTITY_CONFLICT',
 ]);
+const handoffRefusalMessages: Record<string, string> = {
+  HANDOFF_UNAVAILABLE: closedMessage,
+  HANDOFF_TERMS_CHANGED: 'The checkout terms changed. Review the current listing.',
+  CHECKOUT_FACTS_CHANGED: 'The checkout details changed. Review the current listing.',
+  LISTING_VERSION_UNAVAILABLE: 'This listing version is no longer available. Review the current listing.',
+  PRICE_INVALID: 'The listing price is invalid. Checkout is blocked.',
+  CURRENCY_UNSUPPORTED: 'The listing currency is unsupported. Checkout is blocked.',
+  WORKSPACE_DELIVERY_UNREADY: 'Workspace delivery is not ready. Checkout is blocked.',
+  DELIVERY_READINESS_UNKNOWN: 'Delivery readiness could not be verified. Checkout is blocked.',
+  SYNTHETIC_PURCHASE_REQUIRES_E2E_GUARD: 'Checkout is blocked for this test listing.',
+};
 
 export default function CheckoutHandoffReview() {
   const { token } = useParams<{ token: string }>();
@@ -43,7 +59,8 @@ export default function CheckoutHandoffReview() {
   }
   if (!hydrated || isLoading) return <p role="status">Loading checkout…</p>;
   if (!user || !accessToken) return <SignIn token={token} />;
-  return <ActiveReview key={JSON.stringify([user.id, generation, token])} buyerId={user.id} token={token} accessToken={accessToken} />;
+  return <ActiveReview key={JSON.stringify([user.id, generation, token])} buyerId={user.id} token={token}
+    accessToken={accessToken} sessionGeneration={generation} />;
 }
 
 function SignIn({ token }: { token: string }) {
@@ -51,12 +68,16 @@ function SignIn({ token }: { token: string }) {
     <Link href={`/login?redirect=${encodeURIComponent(`/checkout/h/${token}`)}`} prefetch={false}>Sign in to review checkout</Link></main>;
 }
 
-function ActiveReview({ buyerId, token, accessToken }: { buyerId: string; token: string; accessToken: string }) {
+function ActiveReview({ buyerId, token, accessToken, sessionGeneration }: {
+  buyerId: string; token: string; accessToken: string; sessionGeneration: number;
+}) {
   const ownerRef = useRef<ReviewOwner | null>(null);
   const purchaseSource = useRef<Review | null>(null);
+  const freshSource = useRef<Review | null>(null);
   const [state, setState] = useState<State>({ kind: 'loading' });
   const [, refresh] = useState(0);
   const [formRefusal, setFormRefusal] = useState<CheckoutRefusal | null>(null);
+  const [checkingOrders, setCheckingOrders] = useState(false);
 
   function isCurrent(owner: ReviewOwner | null) {
     const auth = useAuthStore.getState();
@@ -76,8 +97,27 @@ function ActiveReview({ buyerId, token, accessToken }: { buyerId: string; token:
     }
   }
 
+  function presentReview(review: Review) {
+    freshSource.current = review.orders?.kind === 'absent' ? review : null;
+    setState({ kind: 'review', review });
+  }
+
+  function reviewIsCurrent(owner: ReviewOwner, source: Review) {
+    return isCurrent(owner) && source.result.check('retry') === 'none';
+  }
+
+  async function lookupOrders(owner: ReviewOwner, source: Review) {
+    const lookup = createScopedPurchaseLookup('handoff');
+    lookup.setScope({ buyerId, listingId: source.handoff.listing_id, sessionGeneration });
+    await lookup.check(() => reviewIsCurrent(owner, source)
+      && Date.parse(source.handoff.expires_at) > Date.now() && !hasSavedClaim(source.handoff));
+    return lookup.getResult();
+  }
+
   async function inspect(owner: ReviewOwner, explicit = false, checkExpiry = true) {
     if (!isCurrent(owner)) return;
+    freshSource.current = null;
+    setCheckingOrders(false);
     const operation = owner.beginInspection(explicit);
     if (!operation) {
       if (owner.isActive()) setState({ kind: 'check' });
@@ -88,7 +128,8 @@ function ActiveReview({ buyerId, token, accessToken }: { buyerId: string; token:
     try {
       handoff = await getCheckoutHandoff(token);
     } catch (cause) {
-      if (cause instanceof Error && cause.message === 'INVALID_RESPONSE') operation.markUnresolved();
+      if (checkoutErrorCode(cause) === 'HANDOFF_PURCHASE_BINDING_CHANGED') operation.markBindingRefused();
+      else if (cause instanceof Error && cause.message === 'INVALID_RESPONSE') operation.markUnresolved();
       else operation.markUncertain();
       if (isCurrent(owner)) setState({ kind: 'failure', cause });
       return;
@@ -110,7 +151,24 @@ function ActiveReview({ buyerId, token, accessToken }: { buyerId: string; token:
         return;
       }
     }
-    if (isCurrent(owner)) setState({ kind: 'review', review: { handoff, listing, result: operation.result } });
+    if (!isCurrent(owner)) return;
+    const source = { handoff, listing, result: operation.result };
+    if (listing && reviewIsCurrent(owner, source)) {
+      if (Date.parse(handoff.expires_at) <= Date.now()) return inspect(owner, false, false);
+      if (!hasSavedClaim(handoff)) {
+        presentReview({ ...source, orders: { kind: 'pending' } });
+        const orders = await lookupOrders(owner, source);
+        if (!isCurrent(owner)) return;
+        if (!reviewIsCurrent(owner, source)) {
+          refresh(value => value + 1);
+          return;
+        }
+        if (Date.parse(handoff.expires_at) <= Date.now()) return inspect(owner, false, false);
+        presentReview({ ...source, orders });
+        return;
+      }
+    }
+    presentReview(source);
   }
 
   useLayoutEffect(() => {
@@ -156,9 +214,24 @@ function ActiveReview({ buyerId, token, accessToken }: { buyerId: string; token:
       setState({ kind: 'check' });
       return;
     }
-    if (open && (!listing?.purchasable || listing.purchase_hold_reason || hasSavedClaim(handoff))) {
-      setState({ kind: 'check' });
-      return;
+    if (open) {
+      if (freshSource.current !== source || !listing?.purchasable || listing.purchase_hold_reason || hasSavedClaim(handoff)) return;
+      freshSource.current = null;
+      setCheckingOrders(true);
+      // BuyButton calls submit after the terms gate. Check again before recording a purchase claim.
+      const orders = await lookupOrders(owner, source);
+      if (!isCurrent(owner)) return;
+      setCheckingOrders(false);
+      if (!reviewIsCurrent(owner, source)) return;
+      if (Date.parse(handoff.expires_at) <= Date.now()) return inspect(owner, false, false);
+      if (hasSavedClaim(handoff)) {
+        setState({ kind: 'check' });
+        return;
+      }
+      if (orders.kind !== 'absent') {
+        presentReview({ ...source, orders });
+        return;
+      }
     }
     const operation = owner.beginPurchase(result, acceptance);
     if (!operation) {
@@ -190,7 +263,7 @@ function ActiveReview({ buyerId, token, accessToken }: { buyerId: string; token:
     } catch (cause) {
       const outcome = checkoutOutcome(cause);
       const code = checkoutErrorCode(cause);
-      const refusal = cause instanceof AxiosError ? parseCheckoutRefusal(cause, true, window.location.pathname) : undefined;
+      const refusal = cause instanceof AxiosError ? handoffRefusal(cause, listing) : undefined;
       const detail = (cause as { response?: { data?: { detail?: Receipt } } })?.response?.data?.detail;
       if (outcome === 'terminal' && detail?.order_id && detail.transaction_id) {
         const receipt = { ...detail, checkout_url: null };
@@ -199,12 +272,16 @@ function ActiveReview({ buyerId, token, accessToken }: { buyerId: string; token:
       } else if (outcome === 'terminal' || outcome === 'operator' || code === 'HANDOFF_PURCHASE_BINDING_CHANGED' || code === 'CHECKOUT_REQUEST_CHANGED') {
         operation.markUnresolved();
         if (isCurrent(owner)) setState({ kind: 'failure', cause });
-      } else if (open && outcome === 'rejected' && code && correctableCodes.has(code)) {
+      } else if (open && outcome === 'rejected') {
         const restored = operation.rejectOpenPurchase();
-        clearCheckoutReplay(key);
-        if (isCurrent(owner) && restored) {
-          setFormRefusal(refusal ?? null);
-          setState({ kind: 'review', review: { ...source, result: restored } });
+        if (restored) clearCheckoutReplay(key);
+        if (isCurrent(owner)) {
+          if (restored) {
+            setFormRefusal(refusal ?? { code: code ?? '', message: 'The server declined this purchase.' });
+            presentReview({ ...source, result: restored });
+          } else {
+            setState({ kind: 'failure', cause });
+          }
         }
       } else {
         operation.markUncertain();
@@ -219,6 +296,8 @@ function ActiveReview({ buyerId, token, accessToken }: { buyerId: string; token:
   const busy = ownerStatus === 'busy';
   const keepingForm = busy && review?.handoff.status === 'open' && purchaseSource.current === review;
   const reconcile = ownerStatus === 'reconcile';
+  const bindingRefused = ownerStatus === 'binding-recheck';
+  const definitiveRefusal = formRefusal && !correctableCodes.has(formRefusal.code) ? formRefusal : null;
   const statusButton = <button type="button" disabled={busy} onClick={checkStatus}>Check checkout status</button>;
   function guard(check: InspectionResult['check']): InspectionResult['check'] {
     return action => isCurrent(ownerRef.current) ? check(action) : 'blocked';
@@ -231,13 +310,15 @@ function ActiveReview({ buyerId, token, accessToken }: { buyerId: string; token:
   if (state.kind === 'failure') {
     const cause = state.cause;
     const status = (cause as { response?: { status?: number } })?.response?.status;
-    const refusal = cause instanceof AxiosError && checkoutOutcome(cause) !== 'retry'
-      ? parseCheckoutRefusal(cause, true, window.location.pathname) : null;
+    const refusal = cause instanceof AxiosError
+      && (checkoutOutcome(cause) !== 'retry' || checkoutErrorCode(cause) === 'HANDOFF_PURCHASE_BINDING_CHANGED')
+      ? handoffRefusal(cause) : reconcile || bindingRefused ? null : definitiveRefusal;
     if (status === 401) return <SignIn token={token} />;
+    const guidance = reconcile ? reconciliationMessage : bindingRefused ? bindingMessage : reviewMessage;
     content = <><h1>{status === 404 || status === 403 ? 'Checkout link unavailable' : 'Checkout status unavailable'}</h1>
-      <p role="alert">{refusal?.message || (reconcile ? reconciliationMessage : reviewMessage)}</p>
-      {refusal && reconcile && <p>{reconciliationMessage}</p>}
-      {refusal?.webPath && <Link href={refusal.webPath} prefetch={false}>Review listing</Link>}
+      <p role="alert">{bindingRefused ? guidance : refusal?.message || guidance}</p>
+      {refusal && reconcile && <p>{guidance}</p>}
+      {refusal?.webPath && <RefusalLink refusal={refusal} />}
       {!reconcile && statusButton}</>;
   } else if (busy && !keepingForm) {
     content = <p role="status">Checking checkout status…</p>;
@@ -264,11 +345,34 @@ function ActiveReview({ buyerId, token, accessToken }: { buyerId: string; token:
           else setState({ kind: 'check' });
         }}>Retry checkout</button>}
         <ReceiptLinks receipt={handoff} check={guard(result.check)} onBlocked={showStatusCheck} /></>;
-    } else if (!keepingForm && (handoff.status !== 'open' || Date.parse(handoff.expires_at) <= Date.now())) {
-      content = <><h1>Checkout link expired or replaced</h1><p>Return to the listing to start a new checkout.</p></>;
+    } else if (!keepingForm && isClosed(handoff)) {
+      content = <><h1>Checkout link expired or replaced</h1><p>{closedHandoffMessage(handoff)}</p>
+        {definitiveRefusal && <RefusalLink refusal={definitiveRefusal} />}</>;
     } else if (listing && (keepingForm || (result.check('retry') === 'none' && !hasSavedClaim(handoff)))) {
+      const orders = review.orders;
       const license = isListingLicenseDetails(listing.license) ? listing.license : undefined;
-      if (!license || listing.id !== handoff.listing_id || license.sha256 !== handoff.license_sha256
+      if (listing.id === handoff.listing_id && orders?.kind === 'protected') {
+        const { order } = orders;
+        const label = hasDeliveredOrderNavigation(order.status) && !order.access_expired ? 'Access Data' : 'View purchase';
+        const guardOrder = (event: MouseEvent<HTMLAnchorElement>) => {
+          if (guard(result.check)('review') === 'blocked') {
+            event.preventDefault();
+            showStatusCheck();
+          }
+        };
+        content = <><h1>You already have an order for this listing</h1>
+          {definitiveRefusal && <p role="alert">{definitiveRefusal.message}</p>}
+          <Link href={`/dashboard/orders/${encodeURIComponent(order.id)}`} prefetch={false} draggable={false}
+            onClick={guardOrder} onAuxClick={guardOrder} onContextMenu={guardOrder}>{label}</Link></>;
+      } else if (definitiveRefusal) {
+        content = <><h1>Checkout declined</h1><p role="alert">{definitiveRefusal.message}</p>
+          <RefusalLink refusal={definitiveRefusal} />{statusButton}</>;
+      } else if (orders?.kind === 'pending') {
+        content = <p role="status">Checking for an existing purchase…</p>;
+      } else if (orders?.kind !== 'absent') {
+        content = <><h1>Could not verify existing purchases</h1>
+          <p role="alert">Check checkout status again before accepting this purchase.</p>{statusButton}</>;
+      } else if (!license || listing.id !== handoff.listing_id || license.sha256 !== handoff.license_sha256
         || license.covenant_sha256 !== handoff.covenant_sha256 || license.rider_sha256 !== handoff.rider_sha256
         || Math.round(listing.pricing.price * 100) !== handoff.price_cents) {
         content = <><h1>The terms changed</h1><Link href={`/listings/${encodeURIComponent(listing.slug)}`} prefetch={false}>Review the current listing</Link></>;
@@ -276,17 +380,16 @@ function ActiveReview({ buyerId, token, accessToken }: { buyerId: string; token:
         content = <><h1 className="text-2xl font-semibold">Review checkout for {listing.title}</h1>
           <p>{handoff.currency} {(handoff.price_cents / 100).toFixed(2)}</p>
           <p>Review the licence and confirm your authority before continuing to payment.</p>
+          {checkingOrders && <p role="status">Checking for an existing purchase…</p>}
           {formRefusal && <div role="alert"><p>{formRefusal.message}</p>
             {formRefusal.reconciliationUrl && <Link href={formRefusal.reconciliationUrl}>Reconcile legal identity</Link>}
-            {formRefusal.webPath && <Link href={formRefusal.webPath} prefetch={false}>
-              {formRefusal.code === 'TERMS_ACCEPTANCE_REQUIRED' ? 'Accept platform terms' : 'Review listing'}
-            </Link>}
+            <RefusalLink refusal={formRefusal} />
           </div>}
           <BuyButton listingId={listing.id} slug={listing.slug} price={listing.pricing.price}
             pricingType={listing.pricing.pricing_type} versionId={handoff.version_id} licenseDetails={license}
             checkoutContext={{ handoffToken: token }} handoffPurchase={{
               canSubmit: () => {
-                if (!isCurrent(ownerRef.current) || formRefusal?.blocked) return false;
+                if (!isCurrent(ownerRef.current) || freshSource.current !== review || formRefusal?.blocked) return false;
                 const allowed = result.check('retry') === 'none' && Date.parse(handoff.expires_at) > Date.now() && !hasSavedClaim(handoff);
                 if (!allowed && ownerRef.current?.status() !== 'busy') showStatusCheck();
                 return allowed;
@@ -299,13 +402,44 @@ function ActiveReview({ buyerId, token, accessToken }: { buyerId: string; token:
   }
 
   if (!content) {
-    const checking = state.kind === 'loading' && ownerStatus !== 'recheck' && ownerStatus !== 'purchase-recheck' && !reconcile;
-    const open = review?.handoff.status === 'open' && (ownerStatus === 'purchase-recheck' || hasSavedClaim(review.handoff));
-    content = checking ? <p role="status">Loading checkout…</p> : <><h1>Check checkout status</h1>
-      <p role="alert">{reconcile ? reconciliationMessage : open ? openPurchaseMessage : reviewMessage}</p>
+    const checking = state.kind === 'loading' && ownerStatus !== 'recheck' && ownerStatus !== 'purchase-recheck' && !bindingRefused && !reconcile;
+    const closed = review && isClosed(review.handoff);
+    const open = !closed && review?.handoff.status === 'open' && (ownerStatus === 'purchase-recheck' || hasSavedClaim(review.handoff));
+    content = checking ? <p role="status">Loading checkout…</p> : <><h1>{closed ? 'Checkout link expired or replaced' : 'Check checkout status'}</h1>
+      {closed && <p>{closedHandoffMessage(review.handoff)}</p>}
+      <p role="alert">{reconcile ? reconciliationMessage : bindingRefused ? bindingMessage : open ? openPurchaseMessage : reviewMessage}</p>
       {!reconcile && statusButton}</>;
   }
   return <main className="mx-auto max-w-xl space-y-6 px-6 py-12">{content}</main>;
+}
+
+function isClosed(handoff: CheckoutHandoff) {
+  return handoff.status === 'expired' || handoff.status === 'superseded'
+    || (handoff.status === 'open' && Date.parse(handoff.expires_at) <= Date.now());
+}
+
+function closedHandoffMessage(handoff: CheckoutHandoff) {
+  return handoff.status === 'superseded' ? 'This checkout link was replaced.' : 'This checkout link expired.';
+}
+
+function handoffRefusal(error: AxiosError, listing?: ListingDetail | null): CheckoutRefusal {
+  const code = checkoutErrorCode(error);
+  if (code === 'HANDOFF_PURCHASE_BINDING_CHANGED') return { code, message: bindingChangedMessage };
+  const refusal = parseCheckoutRefusal(error, true, window.location.pathname);
+  if (code && Object.hasOwn(handoffRefusalMessages, code)) {
+    return {
+      code,
+      message: handoffRefusalMessages[code],
+      webPath: refusal.webPath ?? (listing ? `/listings/${encodeURIComponent(listing.slug)}` : undefined),
+    };
+  }
+  return refusal;
+}
+
+function RefusalLink({ refusal }: { refusal: CheckoutRefusal }) {
+  if (!refusal.webPath) return null;
+  const label = refusal.code === 'TERMS_ACCEPTANCE_REQUIRED' ? 'Accept platform terms' : refusal.linkLabel ?? 'Review listing';
+  return <Link href={refusal.webPath} prefetch={false}>{label}</Link>;
 }
 
 function ReceiptLinks({ receipt, check, onBlocked }: { receipt: Receipt; check: InspectionResult['check']; onBlocked: () => void }) {

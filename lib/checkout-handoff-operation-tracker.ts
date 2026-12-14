@@ -84,7 +84,7 @@ export function createHandoffOperationTracker() {
       beginInspection(explicit = false) {
         if (!active || scope.busy) return;
         const status = scope.constraints.status();
-        if (status === 'reconcile' || (!explicit && (status === 'recheck' || status === 'purchase-recheck'))) return;
+        if (status === 'reconcile' || (!explicit && (status === 'recheck' || status === 'purchase-recheck' || status === 'binding-recheck'))) return;
         const owner = own(scope.constraints.beginInspection);
         if (!owner) return;
         let resultCheck = blocked;
@@ -104,6 +104,9 @@ export function createHandoffOperationTracker() {
           },
           markUnresolved() {
             owner.finish(owner.operation.markUnresolved);
+          },
+          markBindingRefused() {
+            owner.finish(owner.operation.markBindingRefused);
           },
         };
       },
@@ -133,7 +136,9 @@ export function createHandoffOperationTracker() {
           rejectOpenPurchase() {
             let result: InspectionResult | undefined;
             owner.finish(() => {
-              result = { check: forView(owner.operation.rejectOpenPurchase()) };
+              const restored = owner.operation.rejectOpenPurchase();
+              if (restored('retry') !== 'none') return;
+              result = { check: forView(restored) };
               latest = { facts, result };
             });
             return result;
