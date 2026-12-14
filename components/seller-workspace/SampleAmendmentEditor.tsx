@@ -52,10 +52,13 @@ async function readAmendmentConsent(
 }
 
 async function readUploadedSampleIndices(draftId: string, publication: PublicationReceipt, signal: AbortSignal,
-  onLanguageConflict: (failure: unknown) => void) {
+  onLanguageConflict: (failure: unknown) => void, expectedDraftVersion?: number) {
   try {
     const review = await readSampleAmendmentReview(draftId, publication.listing_id, publication.listing_version_id, signal);
     signal.throwIfAborted();
+    if (expectedDraftVersion !== undefined && review.draft_version !== expectedDraftVersion) {
+      throw new Error('DRAFT_CONFLICT');
+    }
     return review.sample_files.filter(file => file.state === 'available').map(file => file.index);
   } catch (failure) {
     signal.throwIfAborted();
@@ -292,6 +295,28 @@ export default function SampleAmendmentEditor({draftId, connections, refreshConn
     }
   }
 
+  async function selectExistingSamples(next: number[]) {
+    const signal = lifetime.current?.signal;
+    if (!details || !signal || signal.aborted || action.current) throw new Error('DRAFT_CONFLICT');
+    setError(null);
+    const saved = await saveSamples(next);
+    if (signal.aborted) return;
+    setDetails(current => current && {...current, consent: null});
+    setChoice(emptyPreviewChoice(0));
+    try {
+      const verified = await readUploadedSampleIndices(draftId, details.publication, signal, setLanguageFailure, saved.version);
+      if (JSON.stringify(verified) !== JSON.stringify(next)) throw new Error('sample_selection_changed');
+      const nextConsent = await readAmendmentConsent(draftId, saved.listing_id, saved.base_listing_version_id, signal);
+      if (!signal.aborted) {
+        setUploadedIndices(verified);
+        setDetails(current => current && {...current, consent: nextConsent});
+        setChoice(emptyPreviewChoice(nextConsent.version));
+      }
+    } catch (failure) {
+      if (!signal.aborted) setError(failure);
+    }
+  }
+
   return <section aria-label="Change free sample" className="space-y-5">
     <h2 className="text-xl font-semibold text-gray-900">Change free sample{draft?.content.title ? ` · ${draft.content.title}` : ''}</h2>
     {approvedLanguage && !languageDirty && <p className="text-sm text-gray-700">Original listing language: {listingLanguageNames[approvedLanguage]}</p>}
@@ -335,7 +360,7 @@ export default function SampleAmendmentEditor({draftId, connections, refreshConn
           }
         }
       }} onVisibleChange={setVisibleIndices} controls={{
-        draftId, onBusyChange: setSampleBusy, onDisabled,
+        draftId, onBusyChange: setSampleBusy, onDisabled, onSelectExisting: selectExistingSamples,
         onUploadNeedsReload: index => {
           setUploadedIndices(current => current?.filter(uploaded => uploaded !== index) ?? null);
           requireUploadReload();

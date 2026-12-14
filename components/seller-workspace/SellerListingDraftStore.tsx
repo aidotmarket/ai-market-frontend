@@ -323,6 +323,7 @@ export function useSampleAmendmentDraft(draftId: string) {
     current.current = saved;
     setDraft(saved);
     request.current = null;
+    return saved;
   }
 
   async function refreshAfterUpload() {
