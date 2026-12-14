@@ -20,6 +20,9 @@ const scope: ListingReceiptScope = {
 
 const a = { kind: 'draft', question: { id: 'a', draftRevision: 1 } } as const;
 const b = { kind: 'draft', question: { id: 'b', draftRevision: 2 } } as const;
+const restoredA = { kind: 'retained', question: a.question } as const;
+const draftA = { scope, question: a.question, text: '  ¿Incluye etiquetas? 資料  ' };
+const draftB = { scope, question: b.question, text: 'Can I see the schema?' };
 const turn = { kind: 'turn', ordinal: 1 } as const;
 const ready = (...receipts: ListingDeliveryReceipt[]) => ({ status: 'ready', scope, receipts }) as const;
 const unavailable = { status: 'unavailable' } as const;
@@ -89,6 +92,119 @@ describe('listing receipt provider', () => {
     reader.mockResolvedValue(ready({ attempt, outcome: 'delivered' }));
     await model.refresh();
     expect(model.read(turn)).toEqual({ outcome: 'delivered', canIssue: false });
+  });
+
+  it.each([
+    ['pending', 'reader'], ['unknown', 'reader'],
+    ['pending', 'model'], ['unknown', 'model'],
+  ] as const)('restores a %s direct receipt through temporary %s withdrawal and remount', async (outcome, dependency) => {
+    const { reader, provider, model } = setup();
+    const attempt = { question: a.question, number: 2, commandId: 'a-2' };
+    expect(model.read(a)).toEqual({ outcome: 'none', canIssue: false });
+    reader.mockResolvedValueOnce(ready({ attempt, outcome }));
+    await model.refresh(draftA);
+    expect(model.read(a)).toEqual({ outcome, canIssue: false });
+    expect(model.retainedDrafts(a.question.draftRevision)).toEqual([]);
+
+    // The edit replaces the caller's checkpoint draft during the withdrawal.
+    // With no model reference, the caller makes no receipt operation at all.
+    if (dependency === 'reader') {
+      reader.mockResolvedValueOnce(unavailable);
+      await model.refresh();
+    }
+    const editedDraft = draftB;
+
+    const remounted = provider.bind({ ...scope })!;
+    expect(remounted).toBe(model);
+    await remounted.refresh(editedDraft);
+    const drafts = remounted.retainedDrafts(editedDraft.question.draftRevision);
+    expect(drafts).toEqual([{ question: a.question, text: draftA.text }]);
+    const selected = { kind: 'retained', question: drafts[0].question } as const;
+    expect(remounted.read(selected)).toEqual({ outcome, canIssue: false });
+    expect(remounted.reserve(selected, 'duplicate')).toBeNull();
+    expect(remounted.read(b)).toEqual({ outcome: 'none', canIssue: true });
+
+    reader.mockResolvedValueOnce(ready({ attempt, outcome: 'delivered' }));
+    await remounted.refresh();
+    const afterDelivery = provider.bind(scope)!;
+    expect(afterDelivery.retainedDrafts(editedDraft.question.draftRevision)).toEqual(drafts);
+    expect(afterDelivery.read(selected)).toEqual({ outcome: 'delivered', canIssue: false });
+    expect(afterDelivery.reserve(selected, 'duplicate')).toBeNull();
+    expect(afterDelivery.read(b)).toEqual({ outcome: 'none', canIssue: true });
+  });
+
+  it('retains the exact reserved text through readback and drops its separate entry on promotion', async () => {
+    const { reader, model } = setup();
+    await model.refresh();
+    expect(model.reserve(a, 'a-1', draftB)).toBeNull();
+    const mutableQuestion: { id: string; draftRevision: number } = { ...a.question };
+    const draft = { ...draftA, question: mutableQuestion };
+    const attempt = model.reserve(a, 'a-1', draft)!;
+    draft.text = draftB.text;
+    draft.question.draftRevision = b.question.draftRevision;
+    reader.mockResolvedValueOnce(ready({ attempt, outcome: 'unknown' }));
+    await model.refresh({ ...draftA, text: draftB.text });
+    expect(model.retainedDrafts(b.question.draftRevision)).toEqual([{ question: a.question, text: draftA.text }]);
+    reader.mockResolvedValueOnce(ready({ attempt, outcome: 'held' }));
+    await model.refresh();
+    expect(model.read(restoredA)).toEqual({ outcome: 'held', canIssue: false });
+    expect(model.reserve(restoredA, 'a-2')).toBeNull();
+    expect(model.promote(a.question, turn.ordinal)).toBe(true);
+    reader.mockResolvedValueOnce(ready({ attempt, outcome: 'held' }));
+    await model.refresh(draftA);
+    expect(model.retainedDrafts(b.question.draftRevision)).toEqual([]);
+    expect(model.read(restoredA)).toEqual({ outcome: 'none', canIssue: false });
+    expect(model.read(turn)).toEqual({ outcome: 'held', canIssue: true });
+  });
+
+  it('requires matching unresolved evidence and deduplicates authoritative history promotion', async () => {
+    const { reader, model } = setup();
+    const attempt = { question: a.question, number: 1, commandId: 'a-1' };
+    reader.mockResolvedValueOnce(ready({ attempt, outcome: 'unknown' }));
+    await model.refresh({ ...draftA, question: { ...a.question, draftRevision: 2 } });
+    await model.refresh(draftA); // Omission still locks A.
+    expect(model.retainedDrafts(3)).toEqual([]);
+    expect(model.read(a)).toEqual({ outcome: 'unknown', canIssue: false });
+
+    reader.mockResolvedValueOnce(ready({ attempt, outcome: 'pending' }));
+    await model.refresh(draftA);
+    expect(model.retainedDrafts(3)).toEqual([{ question: a.question, text: draftA.text }]);
+    expect(model.read(restoredA)).toEqual({ outcome: 'unknown', canIssue: false });
+
+    reader.mockResolvedValueOnce(ready({ attempt, outcome: 'unknown', turnOrdinal: turn.ordinal }));
+    await model.refresh(draftA);
+    expect(model.retainedDrafts(3)).toEqual([]);
+    expect(model.read(turn)).toEqual({ outcome: 'unknown', canIssue: false });
+
+    const other = { question: b.question, number: 1, commandId: 'b-1' };
+    reader.mockResolvedValueOnce(ready({ attempt: other, outcome: 'delivered' }));
+    await model.refresh(draftB);
+    expect(model.retainedDrafts(3)).toEqual([]);
+  });
+
+  it.each([
+    ['listing', { ...scope, resourceId: 'other-listing' }],
+    ['visitor', { ...scope, visitId: 'other-visit' }],
+  ] as const)('retires direct text and rejects the old %s draft in a replacement binding', async (_, nextScope) => {
+    const { reader, provider, model } = setup();
+    await model.refresh();
+    const attempt = model.reserve(a, 'a-1', draftA)!;
+    expect(model.retainedDrafts(2)).toHaveLength(1);
+    let resolveOld!: (result: ReturnType<typeof ready>) => void;
+    reader.mockReturnValueOnce(new Promise((resolve) => { resolveOld = resolve; }));
+    const oldRead = model.refresh(draftA);
+
+    const replacement = provider.bind(nextScope)!;
+    expect(model.retainedDrafts(2)).toEqual([]);
+    // Even matching question identity in the new scope cannot carry old text.
+    reader.mockResolvedValueOnce({ ...ready({ attempt, outcome: 'pending' }), scope: nextScope });
+    await replacement.refresh(draftA);
+    resolveOld(ready({ attempt, outcome: 'unknown' }));
+    await oldRead;
+    expect(model.retainedDrafts(2)).toEqual([]);
+    expect(replacement.retainedDrafts(2)).toEqual([]);
+    expect(replacement.read(a)).toEqual({ outcome: 'pending', canIssue: false });
+    expect(replacement.reserve(b, 'b-1', draftB)).toBeNull();
   });
 
   it('ignores a late result for an older attempt after a fresh explicit reservation', async () => {
