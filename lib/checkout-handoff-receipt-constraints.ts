@@ -1,6 +1,7 @@
 import { sha256 } from '@noble/hashes/sha2.js';
 import { bytesToHex } from '@noble/hashes/utils.js';
 import type { CheckoutHandoff } from '@/api/checkout';
+import { paymentUrl } from './checkout-domain';
 
 type Terms = Pick<CheckoutHandoff, 'handoff_id' | 'listing_id' | 'version_id' | 'price_cents'
   | 'currency' | 'license_sha256' | 'covenant_sha256' | 'rider_sha256'>;
@@ -9,6 +10,7 @@ type Action = 'payment' | 'retry';
 type Restriction = 'blocked' | 'order-only' | 'none';
 type Check = (action: Action) => Restriction;
 type ReceiptStorage = Pick<Storage, 'getItem' | 'setItem'>;
+type Source = 'inspection' | 'purchase';
 
 const dispositions = ['open', 'consumed', 'settled', 'non-payable'] as const;
 type Disposition = typeof dispositions[number];
@@ -19,9 +21,18 @@ interface Evidence {
   disposition: Disposition;
 }
 
+const recordStates = ['ready', 'pending', 'inspection-uncertain', 'purchase-uncertain'] as const;
+type RecordState = typeof recordStates[number];
+interface SessionRecord {
+  revision: string;
+  state: RecordState;
+  evidence: Evidence | null;
+}
+
 const digestPattern = /^[a-f0-9]{64}$/;
 const blocked: Check = () => 'blocked';
-const unavailableScopes = new WeakMap<ReceiptStorage, Set<string>>();
+const unavailableScopes = new Set<string>();
+const activeScopes = new Set<string>();
 
 function digest(value: unknown): string {
   return bytesToHex(sha256(new TextEncoder().encode(JSON.stringify(value))));
@@ -35,26 +46,34 @@ function isDigest(value: unknown): value is string {
   return typeof value === 'string' && digestPattern.test(value);
 }
 
-function readEvidence(raw: string | null): Evidence | null {
+function readRecord(raw: string | null): SessionRecord | null {
   if (raw === null) return null;
-  const saved = JSON.parse(raw);
-  if (!saved || Object.keys(saved).length !== 4 || !isDigest(saved.terms) || !(saved.order === null || isDigest(saved.order))
-    || !(saved.transaction === null || isDigest(saved.transaction)) || !dispositions.includes(saved.disposition)) {
+  const record = JSON.parse(raw);
+  const evidence = record?.evidence;
+  if (!record || Object.keys(record).length !== 3 || !isDigest(record.revision) || !recordStates.includes(record.state)
+    || (evidence === null ? record.state === 'ready'
+      : !evidence || Object.keys(evidence).length !== 4 || !isDigest(evidence.terms)
+        || !(evidence.order === null || isDigest(evidence.order))
+        || !(evidence.transaction === null || isDigest(evidence.transaction))
+        || !dispositions.includes(evidence.disposition))) {
     throw new Error('Invalid handoff receipt constraints');
   }
-  const { terms, order, transaction, disposition } = saved;
-  return { terms, order, transaction, disposition };
+  return record;
 }
 
-function captureEvidence(terms: Terms, receipt: Receipt, disposition: Disposition): Evidence | undefined {
+function captureTerms(terms: Terms): string | undefined {
   const { handoff_id, listing_id, version_id, price_cents, currency, license_sha256, covenant_sha256, rider_sha256 } = terms;
-  const { order_id, transaction_id } = receipt;
   if (![handoff_id, listing_id, version_id].every(validId) || !Number.isSafeInteger(price_cents) || price_cents < 0
     || typeof currency !== 'string' || !/^[A-Z]{3}$/.test(currency)
-    || !isDigest(license_sha256) || !isDigest(covenant_sha256) || (rider_sha256 !== null && !isDigest(rider_sha256))
-    || (order_id !== undefined && !validId(order_id)) || (transaction_id !== undefined && !validId(transaction_id))) return;
+    || !isDigest(license_sha256) || !isDigest(covenant_sha256) || (rider_sha256 !== null && !isDigest(rider_sha256))) return;
+  return digest([handoff_id, listing_id, version_id, price_cents, currency, license_sha256, covenant_sha256, rider_sha256]);
+}
+
+function captureEvidence(terms: string | undefined, receipt: Receipt, disposition: Disposition): Evidence | undefined {
+  const { order_id, transaction_id } = receipt;
+  if (!terms || (order_id !== undefined && !validId(order_id)) || (transaction_id !== undefined && !validId(transaction_id))) return;
   return {
-    terms: digest([handoff_id, listing_id, version_id, price_cents, currency, license_sha256, covenant_sha256, rider_sha256]),
+    terms,
     order: order_id === undefined ? null : digest(order_id),
     transaction: transaction_id === undefined ? null : digest(transaction_id),
     disposition,
@@ -67,87 +86,165 @@ function conflicts(known: Evidence, observed: Evidence): boolean {
     || (known.transaction !== null && observed.transaction !== null && known.transaction !== observed.transaction);
 }
 
-function inspectionDisposition(facts: CheckoutHandoff): Disposition {
-  if (facts.status !== 'consumed') return 'open';
+function receiptDisposition(url: Receipt['checkout_url']): Disposition | undefined {
+  if (url === null) return 'non-payable';
+  if (paymentUrl(url)) return 'settled';
+}
+
+function inspectionDisposition(facts: CheckoutHandoff): Disposition | undefined {
+  if (facts.status === 'open' && facts.checkout_status === undefined) return 'open';
+  if (facts.status !== 'consumed') return;
   switch (facts.checkout_status) {
     case 'failed':
     case 'refunded':
     case 'payment_conflict':
       return 'non-payable';
     case 'finalised':
-      return facts.checkout_url === null ? 'non-payable' : 'settled';
-    default:
+      return receiptDisposition(facts.checkout_url);
+    case 'reserved':
+    case 'provider_unknown':
       return 'consumed';
   }
 }
 
+function restriction(saved: Evidence, observed: Evidence, action: Action): Restriction {
+  if (saved.disposition === 'non-payable') return observed.order && observed.transaction ? 'order-only' : 'blocked';
+  if (action === 'retry') return saved.disposition === 'settled' ? 'blocked' : 'none';
+  return observed.disposition === 'settled' && observed.order && observed.transaction ? 'none' : 'blocked';
+}
+
 /**
- * Records receipt constraints from successful handoff responses. Call the returned check at the
- * point of use while the response is still current. The caller owns request ordering, acceptance,
- * server-result validation, and authorization. A check of 'none' only means no receipt objection.
+ * Begin before each receipt-producing request. An undefined begin blocks the request. Check the
+ * current receipt's retry restriction before beginning a replay. Complete each started operation
+ * with observe, or markUncertain for an ordinary request failure with no observed terminal or
+ * identity facts. Leave the marker pending for terminal errors without usable receipt facts.
+ * A fresh matching inspection can resolve ordinary uncertainty. A surviving pending record (after a
+ * failed receipt write or a reload mid-request) requires authoritative reconciliation outside this
+ * helper. Legacy and unreadable records also require reconciliation.
+ *
+ * This guarantee requires the same intact session store and use of this protocol for every receipt.
+ * A cleared or replaced store after reload is indistinguishable from a new session. The server
+ * remains authoritative across lost storage, other tabs/devices, and requests outside this protocol.
+ * The caller owns authorization, acceptance, and server-result validation. Use the returned check
+ * at the point of use. 'none' only means there is no receipt objection.
  */
 export function createHandoffReceiptConstraints(buyerId: string, handoffToken: string, storage?: ReceiptStorage) {
   if (!buyerId || !handoffToken) throw new Error('A buyer and handoff token are required');
   const key = `checkout-handoff-receipt:v1:${digest([buyerId, handoffToken])}`;
+  const session = () => storage ?? globalThis.sessionStorage;
 
-  function observe(observed: Evidence | undefined, source: 'inspection' | 'purchase'): Check {
-    if (!observed) return blocked;
-    let session: ReceiptStorage | undefined;
+  function begin(source: Source, purchaseTerms?: string) {
+    if (unavailableScopes.has(key) || activeScopes.has(key)) return;
     try {
-      const currentStorage = storage ?? globalThis.sessionStorage;
-      session = currentStorage;
-      if (unavailableScopes.get(currentStorage)?.has(key)) return blocked;
-      const known = readEvidence(currentStorage.getItem(key));
-      if (known ? conflicts(known, observed) : source === 'purchase') return blocked;
-      const saved: Evidence = {
-        terms: observed.terms,
-        order: known?.order ?? observed.order,
-        transaction: known?.transaction ?? observed.transaction,
-        disposition: known && dispositions.indexOf(known.disposition) > dispositions.indexOf(observed.disposition)
-          ? known.disposition : observed.disposition,
-      };
-      if (JSON.stringify(known) !== JSON.stringify(saved)) {
-        currentStorage.setItem(key, JSON.stringify(saved));
+      const currentStorage = session();
+      const previous = readRecord(currentStorage.getItem(key));
+      const known = previous?.evidence ?? null;
+      if (previous?.state === 'pending') return;
+      if (source === 'purchase' && (previous?.state !== 'ready' || known?.terms !== purchaseTerms)) return;
+      const revision = digest(globalThis.crypto.randomUUID());
+      const serialize = (state: RecordState, evidence: Evidence | null) => JSON.stringify({ revision, state, evidence });
+      const pending = serialize('pending', known);
+      currentStorage.setItem(key, pending);
+      if (currentStorage.getItem(key) !== pending) throw new Error('Handoff receipt operation was not recorded');
+      activeScopes.add(key);
+      let finished = false;
+
+      function finish(state: RecordState | undefined, evidence: Evidence | null): string | undefined {
+        if (finished) return;
+        finished = true;
+        activeScopes.delete(key);
+        if (unavailableScopes.has(key)) return;
+        try {
+          const currentStorage = session();
+          if (!state || currentStorage.getItem(key) !== pending) {
+            unavailableScopes.add(key);
+            return;
+          }
+          const saved = serialize(state, evidence);
+          currentStorage.setItem(key, saved);
+          if (currentStorage.getItem(key) !== saved) throw new Error('Handoff receipt result was not recorded');
+          return saved;
+        } catch {
+          unavailableScopes.add(key);
+        }
       }
 
-      return action => {
-        try {
-          if (unavailableScopes.get(currentStorage)?.has(key)) return 'blocked';
-          const latest = readEvidence(currentStorage.getItem(key));
-          if (!latest || latest.terms !== observed.terms
-            || (latest.order !== null && latest.order !== observed.order)
-            || (latest.transaction !== null && latest.transaction !== observed.transaction)
-            || (observed.disposition === 'open' && latest.disposition !== 'open')) return 'blocked';
-          if (latest.disposition === 'non-payable') return observed.order && observed.transaction ? 'order-only' : 'blocked';
-          if (action === 'retry') return latest.disposition === 'settled' ? 'blocked' : 'none';
-          return observed.disposition === 'settled' && observed.order && observed.transaction ? 'none' : 'blocked';
-        } catch {
-          return 'blocked';
-        }
+      const uncertainty = source === 'purchase' || previous?.state === 'purchase-uncertain'
+        ? 'purchase-uncertain' : 'inspection-uncertain';
+      return {
+        markUncertain() { finish(uncertainty, known); },
+        observe(observed: Evidence | undefined, actionable: boolean): Check {
+          // Invalid binding data cannot be reconciled with the pending record by ordinary retry.
+          if (!observed) {
+            finish(undefined, null);
+            return blocked;
+          }
+          if (known && conflicts(known, observed)) {
+            finish(uncertainty, known);
+            return blocked;
+          }
+          const saved: Evidence = {
+            terms: observed.terms,
+            order: known?.order ?? observed.order,
+            transaction: known?.transaction ?? observed.transaction,
+            disposition: known && dispositions.indexOf(known.disposition) > dispositions.indexOf(observed.disposition)
+              ? known.disposition : observed.disposition,
+          };
+          const matches = (!saved.order || saved.order === observed.order)
+            && (!saved.transaction || saved.transaction === observed.transaction);
+          const resolvesPurchase = observed.disposition !== 'open' && !!observed.order && !!observed.transaction;
+          const usable = actionable && matches
+            && (previous?.state !== 'purchase-uncertain' || resolvesPurchase)
+            && (observed.disposition !== 'open' || saved.disposition === 'open');
+          const receipt = finish(usable ? 'ready' : uncertainty, saved);
+          if (!usable || !receipt) return blocked;
+          return action => {
+            if (unavailableScopes.has(key)) return 'blocked';
+            try {
+              return session().getItem(key) === receipt ? restriction(saved, observed, action) : 'blocked';
+            } catch {
+              unavailableScopes.add(key);
+              return 'blocked';
+            }
+          };
+        },
       };
     } catch {
-      // A sibling must also fail closed when an observation could not be reconciled with storage.
-      if (session) {
-        const failed = unavailableScopes.get(session) ?? new Set<string>();
-        failed.add(key);
-        unavailableScopes.set(session, failed);
-      }
-      return blocked;
+      unavailableScopes.add(key);
     }
   }
 
   return {
-    observeInspection(facts: CheckoutHandoff): Check {
-      const check = observe(captureEvidence(facts, facts, inspectionDisposition(facts)), 'inspection');
-      return facts.status === 'open' || facts.status === 'consumed' ? check : blocked;
+    beginInspection() {
+      const operation = begin('inspection');
+      if (!operation) return;
+      return {
+        markUncertain: operation.markUncertain,
+        observe(facts: CheckoutHandoff): Check {
+          if (!facts) return operation.observe(undefined, false);
+          const disposition = inspectionDisposition(facts);
+          const observed = captureEvidence(captureTerms(facts), facts,
+            disposition ?? (facts.status === 'consumed' ? 'consumed' : 'open'));
+          return operation.observe(observed, disposition !== undefined);
+        },
+      };
     },
-    // POST has no terms of its own. Supply the inspected terms captured when the request began.
-    observePurchase(capturedTerms: Terms, receipt: Receipt): Check {
-      const complete = validId(receipt.order_id) && validId(receipt.transaction_id);
-      let disposition: Disposition = 'consumed';
-      if (complete) disposition = receipt.checkout_url === null ? 'non-payable' : 'settled';
-      const check = observe(captureEvidence(capturedTerms, receipt, disposition), 'purchase');
-      return complete ? check : blocked;
+    beginPurchase(terms: Terms) {
+      const capturedTerms = captureTerms(terms);
+      if (!capturedTerms) return;
+      const operation = begin('purchase', capturedTerms);
+      if (!operation) return;
+      return {
+        markUncertain: operation.markUncertain,
+        observe(receipt: Receipt): Check {
+          if (!receipt) return operation.observe(undefined, false);
+          const complete = validId(receipt.order_id) && validId(receipt.transaction_id);
+          const disposition = receiptDisposition(receipt.checkout_url);
+          const observed = captureEvidence(capturedTerms, receipt,
+            disposition === 'non-payable' || complete ? disposition ?? 'consumed' : 'consumed');
+          return operation.observe(observed, complete && disposition !== undefined);
+        },
+      };
     },
   };
 }
