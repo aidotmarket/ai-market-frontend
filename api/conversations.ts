@@ -1,4 +1,5 @@
-import { api } from './client';
+import type { AxiosRequestConfig } from 'axios';
+import { api, type OwnedRequest } from './client';
 import { actorBoundPrivateReadOptions, privateReadOptions, type ActorRequestScope } from './privateReads';
 import type {
   ConversationListItem,
@@ -51,9 +52,11 @@ export async function replyToConversation(
   content: string,
   role: 'buyer' | 'seller'
 ): Promise<ConversationReplyAck> {
+  const options: AxiosRequestConfig & Pick<OwnedRequest, 'skipAuthReplay'> = { skipAuthReplay: true };
   const res = await api.post<ConversationReplyAck>(
     `/conversations/${encodeURIComponent(id)}/reply`,
-    { content, role }
+    { content, role },
+    options,
   );
   return res.data;
 }
