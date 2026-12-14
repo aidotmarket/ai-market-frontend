@@ -93,13 +93,32 @@ it('sends one complete saved summary_hash even from the fifth display page and n
 });
 it('explains the floor for sub-floor USD terms and preserves server admission and the saved batch', async () => {
   vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', 'true');
+  const data = pending();
+  for (const item of (data.summary as SellerBatchSummary).items) item.references.price_cents = 0;
+  mocks.get.mockResolvedValue(data);
   await review();
-  expect(screen.getByText(/ask your assistant for a new request/)).toBeTruthy();
+  expect(screen.getByText(/ask your assistant for a new request/i)).toBeTruthy();
   const confirm = screen.getByRole<HTMLButtonElement>('button', {name:'Confirm'});
   expect(confirm.disabled).toBe(false);
   fireEvent.click(confirm);
   await screen.findByText(/Authorized\. Execution is queued separately/);
   expect(mocks.decide).toHaveBeenCalledExactlyOnceWith(mocks.id, token, 'confirm', pending().summary_hash);
+});
+
+it('explains an unproven price from blocked member evidence without assigning a below-minimum reason', async () => {
+  vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', 'true');
+  const data = pending();
+  const summary = data.summary as SellerBatchSummary;
+  for (const item of summary.items) item.references.price_cents = 25000;
+  const blocked = summary.items.find(item => item.status === 'blocked')!;
+  blocked.reason = 'public_effective_price_unproven';
+  blocked.references.floor_reason = blocked.reason;
+  blocked.policy_reasons = [blocked.reason, blocked.reason];
+  mocks.get.mockResolvedValue(data);
+  await review();
+  expect(screen.getByText(/Use a fixed price for one purchase/)).toBeTruthy();
+  expect(screen.queryByText(/requires at least US\$250/)).toBeNull();
+  expect(screen.getByRole<HTMLButtonElement>('button', {name:'Confirm'}).disabled).toBe(false);
 });
 
 it('declines the whole batch without signing or executing children', async () => {

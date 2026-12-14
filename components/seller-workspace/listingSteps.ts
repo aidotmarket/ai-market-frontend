@@ -4,7 +4,7 @@ import type {SourceRead, SellerCategory} from '@/api/sellerListingSource';
 import type {ListingReview} from '@/api/sellerListingReview';
 import type {PublicationReceipt} from '@/api/sellerListingPublication';
 import {isCompleteLicenseSelection} from '@/api/listingLicenses';
-import {belowPublicListingFloor, listingPriceCents, publicListingPriceCopy} from '@/lib/public-listing-price';
+import {belowPublicListingFloor, listingPriceCents, publicListingFloorEnabled, publicListingPriceCopy} from '@/lib/public-listing-price';
 import type {AnonymousAllAILocale} from '@/lib/i18n/anonymous-allai';
 import type {WorkspaceView} from './WorkspaceOverview';
 
@@ -19,8 +19,12 @@ export function admissiblePrice(price: string) {
   const cents = listingPriceCents(price);
   return cents !== undefined && (cents === 0 || cents >= 2500 && cents <= WORKSPACE_MAX_PRICE_CENTS);
 }
-export function reviewRefusal(review: ListingReview): string {
-  if (review.missing_fields.includes('price')) return PRICE_REASON;
+export function draftPriceReason(locale: AnonymousAllAILocale) {
+  return publicListingFloorEnabled() ? publicListingPriceCopy[locale].workspaceDraftPrice : PRICE_REASON;
+}
+
+export function reviewRefusal(review: ListingReview, locale: AnonymousAllAILocale = 'en'): string {
+  if (review.missing_fields.includes('price')) return draftPriceReason(locale);
   if (review.missing_fields.includes('category')) return 'Choose a category from the list in Describe and price, then save.';
   if (review.missing_fields.includes('tags')) return 'Add at least one tag in Describe and price, then save.';
   if (review.missing_fields.includes('sample_set_unchanged')) return 'Change the free sample files before reviewing.';
@@ -42,10 +46,10 @@ export function listingSteps({connections, source, draft, categories, licensesEn
     : !content.description.trim() ? 'Add a description in Describe and price, then save.'
     : !successor && !categories.some(c => c.slug === content.category) ? 'Choose a category from the list in Describe and price, then save.'
     : !content.tags.split(',').some(t => t.trim()) ? 'Add at least one tag in Describe and price, then save.'
-    : !admissiblePrice(content.price) ? PRICE_REASON
+    : !admissiblePrice(content.price) ? draftPriceReason(locale)
     : !source || !successor && content.description_source_version !== source.version ? 'Your files changed after this description was written. Update it with allAI or confirm it matches your files, then save.' : '';
   // Never let a local field check overrule the current server review.
-  if (currentReview && reviewRefusal(review!)) describeReason = reviewRefusal(review!);
+  if (currentReview && reviewRefusal(review, locale)) describeReason = reviewRefusal(review, locale);
   if (review && !currentReview) describeReason = 'The saved review changed elsewhere. Refresh Review to reload your saved files and draft before continuing.';
   if (reviewReason) describeReason = reviewReason;
   const described = !describeReason;

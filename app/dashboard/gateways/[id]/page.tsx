@@ -332,7 +332,11 @@ function GatewayDetail({ id }: { id: string }) {
     const title = listingTitle.trim();
     const description = listingDescription.trim();
     if (cents === undefined) {
-      setListingError({ message: priceCopy.amountFormat, terms: false, price: true });
+      setListingError({ message: floorEnabled ? priceCopy.amountFormat : priceCopy.legacyAmountFormat, terms: false, price: true });
+      return;
+    }
+    if (floorEnabled && !admissibleDraftPrice) {
+      setListingError({ message: priceCopy.gatewayDraftPrice, terms: false, price: true });
       return;
     }
     if (selectedFiles.length < 1 || selectedFiles.length > 200 || title.length < 3 || title.length > 255 || description.length < 10 || !admissibleDraftPrice) {
@@ -353,7 +357,7 @@ function GatewayDetail({ id }: { id: string }) {
     } catch (cause) {
       if (!isCurrent(requestId)) return;
       const refusal = publicPriceRefusal(cause, priceCopy);
-      setListingError(refusal ? {message: refusal, terms: false} : listingFailure(cause));
+      setListingError(refusal ? {message: refusal, terms: false, price: true} : listingFailure(cause));
     } finally { if (isCurrent(requestId)) setCreatingListing(false); }
   }
 
@@ -442,8 +446,10 @@ function GatewayDetail({ id }: { id: string }) {
           setListingPrice(event.target.value);
           if (listingError?.price) setListingError(null);
         }} /></label>
-        <p>{floorEnabled && admissibleDraftPrice
-          ? (belowPublicListingFloor(listingPrice) ? priceCopy.draft : priceCopy.changes)
+        <p>{floorEnabled
+          ? admissibleDraftPrice
+            ? (belowPublicListingFloor(listingPrice) ? priceCopy.draft : priceCopy.changes)
+            : priceCopy.gatewayDraftPrice
           : 'Enter $0 for a free listing, or set a price of at least $25.'}</p>
         {listingError && <p id="gateway-listing-error" role="alert" className="text-red-700">{listingError.message}{listingError.terms && <> <Link href={`/legal/terms/accept?context=seller&redirect=${encodeURIComponent(`/dashboard/gateways/${encodeURIComponent(id)}`)}`} className="underline">Review terms</Link></>}</p>}
         {draftListingId && <p>Draft created. <Link href={`/dashboard/listings/${encodeURIComponent(draftListingId)}/edit`} className="text-indigo-700 underline">Open draft</Link> to change its details or source.</p>}

@@ -33,7 +33,10 @@ it('asks the server to resume and shows its pricing refusal without changing sal
   const paused = {...publication, status:'unlisted', is_listed:false};
   const onChange = vi.fn();
   api.setPublicationVisibility.mockRejectedValue({isAxiosError:true, response:{
-    status:409, data:{detail:{message:'Public price must be at least $250.'}},
+    status:422, data:{detail:{
+      code:'public_price_below_minimum', field:'price', currency:'USD', minimum_cents:25000,
+      message:'Set the public commercial price to at least USD $250.00, then review and retry.',
+    }},
   }});
   render(<SellerListingVisibility publication={paused} active onChange={onChange}/>);
   fireEvent.click(screen.getByRole('button', {name:'Resume sales'}));

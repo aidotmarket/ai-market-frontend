@@ -331,15 +331,15 @@ it.each([undefined, 'false', 'true'])('enforces the Workspace maximum and cent p
   } finally { vi.unstubAllEnvs(); }
 });
 
-it('preserves a sub-floor price on private draft save with the public floor enabled', async () => {
+it.each(['0', '249.99'])('preserves %s on private draft save with the public floor enabled', async (price) => {
   vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', 'true');
   try {
     const save = vi.fn().mockResolvedValue(undefined);
     render(<SellerListingEditor onSave={save} />);
-    fireEvent.change(screen.getByLabelText('Your price (USD)'), {target: {value:'249.99'}});
+    fireEvent.change(screen.getByLabelText('Your price (USD)'), {target: {value:price}});
     expect(screen.getByText(/save this price in a private draft/)).toBeTruthy();
     fireEvent.click(screen.getByRole('button', {name:'Save private draft'}));
     await act(async () => {});
-    expect(save.mock.calls[0][0].price).toBe('249.99');
+    expect(save.mock.calls[0][0].price).toBe(price);
   } finally { vi.unstubAllEnvs(); }
 });

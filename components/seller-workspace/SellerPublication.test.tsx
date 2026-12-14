@@ -434,7 +434,9 @@ it('unblocks standalone preparation after recovery confirms no publication',asyn
 it.each([
   ['249.99', 'true', false],
   ['250.00', 'true', true],
-  ['0', 'true', true],
+  ['0', 'true', false],
+  ['0,00', 'true', false],
+  ['0', 'false', true],
   ['249.99', 'false', true],
 ] as const)('handles Workspace first publication of %s with floor %s', async (firstPublicationPrice, flag, publishes) => {
   vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', flag);
@@ -451,10 +453,13 @@ it.each([
 it('shows actionable guidance when the server refuses an effective price the UI cannot calculate', async () => {
   vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', 'true');
   api.publishListing.mockRejectedValueOnce({isAxiosError: true, response: {
-    status:409, data:{detail:{message:'Effective price must be at least $250.'}},
+    status:422, data:{detail:{
+      code:'public_effective_price_unproven', field:'price', currency:'USD', minimum_cents:25000,
+      message:'Use a fixed price for one purchase. Remove discounts or quantity terms that checkout cannot enforce.',
+    }},
   }});
   render(<SellerPublication approval={approval} firstPublicationPrice="250.00" active rendered />);
   fireEvent.click(await screen.findByRole('button', {name:'Publish this listing'}));
-  expect((await screen.findByRole('alert')).textContent).toContain('discounts or minimum quantities');
+  expect((await screen.findByRole('alert')).textContent).toContain('Remove discounts or quantity terms that checkout cannot enforce');
   expect(screen.getByRole<HTMLButtonElement>('button', {name:'Publish this listing'}).disabled).toBe(false);
 });

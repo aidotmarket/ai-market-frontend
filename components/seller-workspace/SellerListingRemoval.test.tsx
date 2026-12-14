@@ -247,7 +247,7 @@ it('lets the server unhide to a paused state without assuming it will resume sal
   const post = vi.spyOn(nativeClient, 'post').mockResolvedValue({data: receipt(paused)});
   render(<SellerListingRemoval active />);
   const dialog = await open('Unhide listing');
-  expect(dialog.getByText(/If this action resumes sales/)).toBeTruthy();
+  expect(dialog.getByText(/If this action resumes public commercial sales/)).toBeTruthy();
   click('Confirm unhide');
   await screen.findByText('Listing restored.');
   expect(post).toHaveBeenCalledOnce();
