@@ -139,8 +139,7 @@ function ConversationView({ id, isCurrent }: { id: string; isCurrent: () => bool
     if (!active.current || !isCurrent() || sending.current || accepted || !replyText.trim() || !conversation) return;
     const replyOwner = authSessionOwner();
     const accessAtSend = privateAccessVersion.current;
-    const isCurrentReply = () => active.current && isCurrent()
-      && (!privateHistoryEnabled || replyOwner === authSessionOwner());
+    const isCurrentReply = () => active.current && isCurrent();
     sending.current = true;
     setReplying(true);
     setReplyError('');
@@ -150,16 +149,16 @@ function ConversationView({ id, isCurrent }: { id: string; isCurrent: () => bool
       if (!isCurrentReply()) return;
       setAccepted(ack.message_id);
       setReplyText('');
-      // Keep the shared refresh for an accepted write. A reply started before
-      // access loss cannot use that refresh to re-admit private history.
-      await refresh(accessAtSend === privateAccessVersion.current);
+      // Reconcile the accepted write under current authorization. Private history
+      // also requires the reply's session generation and access to still be current.
+      await refresh(replyOwner === authSessionOwner() && accessAtSend === privateAccessVersion.current);
     } catch (err) {
-      if (isCurrentReply()) {
+      if (isCurrentReply() && (!privateHistoryEnabled || replyOwner === authSessionOwner())) {
         if (privateHistoryEnabled && isConversationAccessLoss(err)) revokePrivateHistory();
         setReplyError(customerRefusal(err, INQUIRY_REFUSALS, customerActionError("send your reply")));
       }
     } finally {
-      if (active.current && isCurrent()) {
+      if (isCurrentReply()) {
         sending.current = false;
         setReplying(false);
       }

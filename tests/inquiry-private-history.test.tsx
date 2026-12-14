@@ -465,29 +465,74 @@ describe('buyer-private inquiry history', () => {
     expect(privateCalls()).toHaveLength(1);
   });
 
-  it.each(['session', 'route', 'account A-B-A'] as const)('discards a stale reply success after a %s change', async (change) => {
-    const pending = deferred<typeof replyAck>();
-    api.post.mockReturnValueOnce(pending.promise);
-    const view = await mount();
-    await sendReply();
-    await act(async () => {
-      if (change === 'session') advanceAuthSessionOwner(false);
-      else if (change === 'route') view.rerender(route(otherInquiry));
-      else {
-        auth('seller', 'seller');
-        auth();
-      }
-    });
-    const requestsAfterChange = api.get.mock.calls.length;
-    await act(async () => pending.resolve(replyAck));
-    expect(api.get).toHaveBeenCalledTimes(requestsAfterChange);
-    expect(screen.queryByText(/Reply accepted/)).toBeNull();
-    if (change === 'session') {
+  describe.each(['true', 'false'])('shared replies with private history flag %s', (flag) => {
+    beforeEach(() => { vi.stubEnv('NEXT_PUBLIC_INQUIRY_PRIVATE_HISTORY_ENABLED', flag); });
+
+    it('reconciles an accepted reply after a same-account session generation change', async () => {
+      const pending = deferred<typeof replyAck>();
+      const reconciliation = deferred<ReturnType<typeof response>>();
+      api.post.mockReturnValueOnce(pending.promise);
+      await mount();
+      const privateRead = privateCalls()[0]?.[1].signal;
+      const expectedPrivateReads = flag === 'true' ? 1 : 0;
+      expect(privateCalls()).toHaveLength(expectedPrivateReads);
+      if (flag === 'true') expect(privateSection()).toBeTruthy();
+      await sendReply();
+      await act(async () => advanceAuthSessionOwner(false));
+      if (flag === 'true') expect(privateRead.aborted).toBe(true);
       expect(privateSection()).toBeNull();
-      expect(screen.getByRole('textbox')).toHaveProperty('disabled', false);
-    } else {
-      expect(privateSection()).toBeTruthy();
-    }
+
+      api.get.mockReturnValueOnce(reconciliation.promise);
+      await act(async () => pending.resolve(replyAck));
+      expect(api.get).toHaveBeenLastCalledWith(`/conversations/${inquiry}`);
+      expect(screen.getByText(/Reply accepted/)).toBeTruthy();
+      const composer = screen.getByRole('textbox');
+      expect(composer).toHaveProperty('value', '');
+      expect(composer).toHaveProperty('disabled', true);
+      expect(privateSection()).toBeNull();
+
+      const original = detail();
+      const submitted = { ...original.messages![0], id: 'accepted-reply', content: 'Synthetic reply' };
+      await act(async () => reconciliation.resolve(response({ ...original, messages: [...original.messages!, submitted] })));
+      expect(screen.getByText('Synthetic reply')).toBeTruthy();
+      expect(screen.queryByText(/Reply accepted/)).toBeNull();
+      expect(composer).toHaveProperty('value', '');
+      expect(composer).toHaveProperty('disabled', false);
+      expect(privateSection()).toBeNull();
+      expect(privateCalls()).toHaveLength(expectedPrivateReads);
+      const reply = screen.getByRole('button', { name: 'Reply' });
+      expect(reply).toHaveProperty('disabled', true);
+      fireEvent.click(reply);
+      fireEvent.keyDown(composer, { key: 'Enter' });
+      expect(api.post).toHaveBeenCalledExactlyOnceWith(`/conversations/${inquiry}/reply`, {
+        content: 'Synthetic reply', role: 'buyer',
+      });
+    });
+
+    it.each(['route', 'account', 'account A-B-A'] as const)('ignores a reply success after a %s change', async (change) => {
+      const pending = deferred<typeof replyAck>();
+      api.post.mockReturnValueOnce(pending.promise);
+      const view = await mount();
+      await sendReply();
+      await act(async () => {
+        if (change === 'route') view.rerender(route(otherInquiry));
+        else {
+          auth('seller', 'seller');
+          if (change === 'account A-B-A') auth();
+        }
+      });
+      const requestsAfterChange = api.get.mock.calls.length;
+      const hasPrivateHistory = flag === 'true' && change !== 'account';
+      expect(Boolean(privateSection())).toBe(hasPrivateHistory);
+      const composer = screen.getByRole('textbox');
+      fireEvent.change(composer, { target: { value: 'Replacement draft' } });
+      await act(async () => pending.resolve(replyAck));
+      expect(api.get).toHaveBeenCalledTimes(requestsAfterChange);
+      expect(api.post).toHaveBeenCalledTimes(1);
+      expect(screen.queryByText(/Reply accepted/)).toBeNull();
+      expect(composer).toHaveProperty('value', 'Replacement draft');
+      expect(Boolean(privateSection())).toBe(hasPrivateHistory);
+    });
   });
 
   it('does not clear replacement history on denial from a reply for the previous inquiry', async () => {
