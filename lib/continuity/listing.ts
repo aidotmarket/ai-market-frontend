@@ -7,12 +7,63 @@ import { clearRetiredCheckpoint, openCheckpoint, type CheckpointOptions, type Fl
 type ListingScope = Extract<FlowScope, { kind: 'listing' }>;
 type ListingQuestionResponse = { body: ReadableStream<Uint8Array> } | { outcome: AnonymousSafeOutcome };
 
+export type ListingSellerContactTarget = Readonly<{
+  scope: Readonly<ListingScope>;
+  question: string;
+  draftRevision: number;
+  turnOrdinal?: number;
+}>;
+
+export type ListingSellerContactMethod =
+  | { kind: 'google'; mode: 'signup' | 'signin' }
+  | { kind: 'email'; mode: 'signup' | 'signin'; email: string }
+  | { kind: 'signed-in' };
+
+export type ListingSellerContactOutcome =
+  | 'pending' | 'delivered' | 'held' | 'unavailable' | 'interrupted' | 'unknown' | 'failed';
+
+export type ListingSellerContactState = Readonly<{
+  /** Use a pending report during an active attempt. Loss of availability disarms it. */
+  availability: 'ready' | 'unavailable' | 'disabled';
+  /** Current outcome for this exact target and current authenticated or anonymous binding.
+   * Replace the report on each update and fence superseded attempts in the provider.
+   * "delivered" requires confirmed delivery to the seller's inquiry thread. */
+  report?: Readonly<{
+    target: ListingSellerContactTarget;
+    accountId: string | null;
+    authOwner: number;
+    outcome: ListingSellerContactOutcome;
+  }>;
+}>;
+
+export type ListingSellerContactAdapter = {
+  /** Stable snapshots and subscriptions, scoped by the provider to the current admission. */
+  getSnapshot: () => ListingSellerContactState;
+  subscribe: (listener: () => void) => () => void;
+  /** Called only by an explicit send choice. The provider owns seller binding, same-attempt
+   * auth continuation, eligibility, mediation and receipt reconciliation. Aborting disarms
+   * an unissued send. Reconcile independently if the command has already been issued. */
+  start: (choice: Readonly<{
+    target: ListingSellerContactTarget;
+    method: ListingSellerContactMethod;
+    accountId: string | null;
+    authOwner: number;
+    request_seller: true;
+  }>, signal: AbortSignal) => void | Promise<void>;
+};
+
+export function sameListingScope(a: ListingScope, b: ListingScope) {
+  return a.resourceId === b.resourceId && a.destination === b.destination
+    && a.visitId === b.visitId && a.generation === b.generation && a.flowId === b.flowId;
+}
+
 export type ListingAdmission = {
   options: CheckpointOptions & { scope: ListingScope };
   operation: 'start' | 'restore';
   credential: string;
   key: Uint8Array;
   authOwner: number;
+  sellerContact?: ListingSellerContactAdapter;
   /** Map recognized pre-stream refusals to safe outcome codes. The provider owns server-side writer fencing. */
   streamQuestion: (question: string, locale: AnonymousAllAILocale, signal: AbortSignal) => Promise<ListingQuestionResponse>;
 };

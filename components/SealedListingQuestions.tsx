@@ -6,10 +6,15 @@ import { useAllAILocale } from '@/components/allai/AllAIContext';
 import AllAIMarkdown from '@/components/allai/AllAIMarkdown';
 import { authSessionOwner, isAuthSessionOwner, subscribeAuthSessionOwner } from '@/lib/auth-session-owner';
 import { MAX_CHECKPOINT_BYTES } from '@/lib/continuity/checkpoint';
-import { openListingCheckpoint, type ListingAdmission } from '@/lib/continuity/listing';
+import {
+  openListingCheckpoint, sameListingScope, type ListingAdmission,
+  type ListingSellerContactMethod, type ListingSellerContactState, type ListingSellerContactTarget,
+} from '@/lib/continuity/listing';
 import type { Action, Snapshot } from '@/lib/continuity/state';
 import { anonymousAllAIResources, isAnonymousSafeOutcome, type AnonymousAllAILocale } from '@/lib/i18n/anonymous-allai';
+import { listingSellerContactCopy } from '@/lib/i18n/listing-seller-contact';
 import { authSessionIdentity, useAuthStore } from '@/store/auth';
+import ListingSellerContact from './ListingSellerContact';
 
 type ListingSnapshot = Snapshot<'listing'>;
 type TerminalAction = Extract<Action, { type: 'finish-turn' | 'interrupt-turn' }>;
@@ -19,6 +24,23 @@ type View = {
   writeFailed?: boolean;
   unsavedTurn?: boolean;
 };
+
+type ContactSelection = Pick<ListingSellerContactTarget, 'scope' | 'turnOrdinal'>;
+type ContactFlight = {
+  target: ListingSellerContactTarget;
+  accountId: string | null;
+  authOwner: number;
+  controller: AbortController;
+  previousReport: ListingSellerContactState['report'];
+  startFailed?: boolean;
+};
+const noContact: ListingSellerContactState = { availability: 'unavailable' };
+const getNoContact = () => noContact;
+const subscribeNoContact = () => () => {};
+
+function contactQuestion(snapshot: ListingSnapshot, ordinal?: number) {
+  return ordinal === undefined ? snapshot.draft.question : snapshot.turns.find(turn => turn.ordinal === ordinal)?.question;
+}
 
 const ATTEMPT_TIMEOUT_MS = 45_000;
 
@@ -34,9 +56,23 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
   const resources = anonymousAllAIResources(locale);
   const destination = `/listings/${encodeURIComponent(listingSlug)}`;
   const [view, setView] = useState<View>({ snapshot: null });
+  const adapter = admission?.sellerContact;
+  const contact = useSyncExternalStore(adapter?.subscribe ?? subscribeNoContact, adapter?.getSnapshot ?? getNoContact, getNoContact);
+  const contactCopy = listingSellerContactCopy[locale];
+  const [selection, setSelection] = useState<ContactSelection>();
+  const [contactFlight, setContactFlight] = useState<ContactFlight | null>(null);
+  const flight = useRef<ContactFlight | null>(null);
+
+  function cancelContact() {
+    flight.current?.controller.abort();
+    flight.current = null;
+    setContactFlight(null);
+  }
+
   const suspendedAdmissions = useRef(new WeakSet<ListingAdmission>());
   const controls = useRef<{
     accept: (action: Action) => ListingSnapshot | null;
+    current: () => ListingSnapshot | null;
     ask: (locale: AnonymousAllAILocale) => void;
     retry: (interrupt: boolean) => void;
   }>(null);
@@ -100,6 +136,8 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
         scheduleExpiry();
         return true;
       }
+      // The provider decides whether an anonymous-to-authenticated return belongs to the armed attempt.
+      if (sameBinding || accountId !== null || result.status === 'expired' || result.status === 'revoked') cancelContact();
       const draft = sameBinding && result.status === 'expired' && result.unsentDraft && 'question' in result.unsentDraft
         ? result.unsentDraft.question : undefined;
       if (draft !== undefined) {
@@ -134,6 +172,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
       const result = checkpoint.accept(action);
       scheduleExpiry();
       if (result.status === 'accepted' && result.snapshot.kind === 'listing') {
+        if (result.snapshot.draftRevision !== snapshot?.draftRevision) cancelContact();
         snapshot = result.snapshot;
         writeFailed = false;
         publish();
@@ -233,6 +272,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
 
     controls.current = {
       accept,
+      current: () => revalidate() ? snapshot : null,
       ask: questionLocale => void ask(questionLocale),
       retry: (interrupt) => {
         if (!unsaved) return;
@@ -251,7 +291,11 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
     });
     window.addEventListener('focus', revalidate);
     window.addEventListener('pageshow', revalidate);
-    window.addEventListener('pagehide', hide);
+    const pageHide = () => {
+      cancelContact();
+      hide();
+    };
+    window.addEventListener('pagehide', pageHide);
     document.addEventListener('visibilitychange', revalidate);
     scheduleExpiry();
     publish();
@@ -259,7 +303,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
       unsubscribe();
       window.removeEventListener('focus', revalidate);
       window.removeEventListener('pageshow', revalidate);
-      window.removeEventListener('pagehide', hide);
+      window.removeEventListener('pagehide', pageHide);
       document.removeEventListener('visibilitychange', revalidate);
       if (active) {
         // Give an authoritative retirement observed during replacement a chance to clean up.
@@ -270,8 +314,78 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
   }, [admission, accountId, destination, hydrated, isAuthenticated, listingId, owner]);
 
   const { snapshot, draft, writeFailed, unsavedTurn } = view;
+  const scope = admission?.options.scope;
+  useLayoutEffect(() => {
+    const active = flight.current;
+    if (active && (active.target.scope.resourceId !== listingId || active.target.scope.destination !== destination
+      || (scope && (!sameListingScope(active.target.scope, scope) || contact.availability !== 'ready'))
+      || (active.accountId !== null && (active.accountId !== accountId || active.authOwner !== owner))
+      || (!scope && active.accountId === accountId)
+      || (snapshot && (snapshot.draftRevision !== active.target.draftRevision
+        || contactQuestion(snapshot, active.target.turnOrdinal) !== active.target.question)))) {
+      cancelContact();
+    }
+    if (selection && (selection.scope.resourceId !== listingId || selection.scope.destination !== destination
+      || (scope && !sameListingScope(selection.scope, scope)))) {
+      setSelection(undefined);
+    }
+  }, [scope, listingId, destination, contact.availability, accountId, owner, selection, snapshot]);
+
+  useLayoutEffect(() => () => {
+    flight.current?.controller.abort();
+    flight.current = null;
+  }, []);
+
   const question = snapshot?.draft.question ?? draft ?? '';
-  const pending = snapshot?.turns.at(-1)?.result.kind === 'pending';
+  const lastTurn = snapshot?.turns.at(-1);
+  const pending = lastTurn?.result.kind === 'pending';
+  const scopedReport = contact.report && snapshot && scope && contact.report.accountId === accountId
+    && contact.report.authOwner === owner && sameListingScope(scope, contact.report.target.scope)
+    && (contact.report.outcome !== 'delivered' || accountId !== null)
+    && contact.report.target.draftRevision === snapshot.draftRevision
+    && contactQuestion(snapshot, contact.report.target.turnOrdinal) === contact.report.target.question
+    ? contact.report : undefined;
+  const selected = selection ?? scopedReport?.target;
+  const selectedQuestion = snapshot && selected && scope && sameListingScope(selected.scope, scope)
+    ? contactQuestion(snapshot, selected.turnOrdinal) : undefined;
+  const report = scopedReport && scopedReport.target.turnOrdinal === selected?.turnOrdinal ? scopedReport : undefined;
+  const awaitingReport = contactFlight && (!report || report === contactFlight.previousReport);
+  const outcome = awaitingReport ? (contactFlight.startFailed ? 'unknown' : undefined) : report?.outcome;
+  const locked = Boolean(awaitingReport) || outcome === 'pending' || outcome === 'unknown';
+
+  function selectContact(turnOrdinal?: number) {
+    if (!scope || !controls.current?.current()) return;
+    if (!selected || !sameListingScope(selected.scope, scope) || selected.turnOrdinal !== turnOrdinal) cancelContact();
+    setSelection({ scope, turnOrdinal });
+  }
+
+  async function sendContact(method: ListingSellerContactMethod) {
+    if (!adapter || !selected || !scope || !selectedQuestion?.trim() || !snapshot || locked
+      || accountId === undefined || !isAuthSessionOwner(owner) || (method.kind === 'signed-in') !== isAuthenticated) return;
+    const current = controls.current?.current();
+    if (!current || current.draftRevision !== snapshot.draftRevision
+      || selectedQuestion !== contactQuestion(current, selected.turnOrdinal)) return;
+    const latest = adapter.getSnapshot();
+    if (latest.availability !== 'ready' || (flight.current && (!report || report === flight.current.previousReport))
+      || latest.report !== contact.report || outcome === 'delivered') return;
+
+    cancelContact();
+    const target = { scope, question: selectedQuestion, draftRevision: current.draftRevision, turnOrdinal: selected.turnOrdinal };
+    const controller = new AbortController();
+    const started = { controller, target, accountId, authOwner: owner, previousReport: report };
+    flight.current = started;
+    setContactFlight(started);
+    try {
+      await adapter.start({ target, method, accountId, authOwner: owner, request_seller: true }, controller.signal);
+    } catch {
+      // A provider exception does not establish whether a command was issued.
+      if (flight.current === started) {
+        controller.abort();
+        flight.current = { ...started, startFailed: true };
+        setContactFlight(flight.current);
+      }
+    }
+  }
   return (
     <section className="rounded-xl border border-gray-200 p-6">
       <h3 id="ask-a-question" tabIndex={-1} className="scroll-mt-24 font-semibold text-gray-900 mb-3">Ask a Question</h3>
@@ -286,15 +400,25 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
             <li key={ordinal} className="rounded-lg border border-gray-200 p-3 text-sm">
               <p className="mb-2 whitespace-pre-wrap">{question}</p>
               {result.kind === 'answered' && <AllAIMarkdown theme="light">{result.answer}</AllAIMarkdown>}
-              {result.kind === 'fallback' && <p>{resources.safeOutcomes[result.outcome]}</p>}
+              {result.kind === 'fallback' && <p>{
+                !adapter ? resources.safeOutcomes[result.outcome]
+                  : result.outcome === 'no_matches' || result.outcome === 'answer_unverified' ? resources.listingRecovery.noAnswer
+                    : result.outcome === 'retrieval_unavailable' ? resources.listingRecovery.retrievalUnavailable
+                      : resources.safeOutcomes[result.outcome]
+              }</p>}
               {result.kind === 'interrupted' && <p>allAI did not finish answering this question.</p>}
               {result.kind === 'failed' && <p>{resources.listingRecovery.retrievalUnavailable}</p>}
               {result.kind === 'pending' && !unsavedTurn && <p>{'Checking public information…'}</p>}
               {['fallback', 'failed', 'interrupted'].includes(result.kind) && (
-                <button type="button" className="mt-2 text-[#3F51B5] underline"
-                  onClick={() => controls.current?.accept({ type: 'recover-question', ordinal, draftRevision: snapshot.draftRevision })}>
-                  Use this question
-                </button>
+                <div className="mt-2 flex flex-wrap gap-3 text-[#3F51B5]">
+                  <button type="button" className="underline" onClick={() => selectContact(ordinal)}>
+                    {contactCopy.passQuestion}
+                  </button>
+                  <button type="button" className="underline"
+                    onClick={() => controls.current?.accept({ type: 'recover-question', ordinal, draftRevision: snapshot.draftRevision })}>
+                    Use this question
+                  </button>
+                </div>
               )}
             </li>
           ))}
@@ -311,6 +435,17 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
           className="mt-3 w-full rounded-lg bg-[#3F51B5] px-4 py-2.5 text-sm font-medium text-white disabled:opacity-50">
           Ask allAI
         </button>
+      )}
+      {snapshot && (
+        <button type="button" className="mt-3 w-full rounded-lg border border-gray-300 px-4 py-2.5 text-sm font-medium"
+          onClick={() => selectContact(question.trim() ? undefined : lastTurn?.ordinal)}>
+          {contactCopy.contact}
+        </button>
+      )}
+      {selectedQuestion !== undefined && (
+        <ListingSellerContact key={selected?.turnOrdinal ?? 'draft'} locale={locale} question={selectedQuestion}
+          signedIn={isAuthenticated} focusOnOpen={Boolean(selection)} availability={contact.availability} outcome={outcome} locked={locked} onSend={sendContact}
+        />
       )}
       {writeFailed && <p role="alert" className="mt-2 text-sm text-gray-700">Your last change could not be saved.</p>}
       {unsavedTurn && (
