@@ -18,6 +18,8 @@ const listingsApi = vi.hoisted(() => ({
   publishListing: vi.fn(),
 }));
 const capabilitiesApi = vi.hoisted(() => ({getSellerWorkspaceCapabilities:vi.fn()}));
+const gatewaySource = vi.hoisted(() => vi.fn());
+vi.mock('@/components/gateways/ListingGatewaySource', () => ({ default: gatewaySource }));
 vi.mock('@/components/listing/ListingDocumentsEditor', () => ({default: () => null}));
 vi.mock('@/api/sellerWorkspace',()=>capabilitiesApi);
 const identityApi = vi.hoisted(() => ({getSellerLegalIdentity:vi.fn(),refreshSellerLegalIdentity:vi.fn(),saveSellerLegalIdentity:vi.fn()}));
@@ -55,6 +57,7 @@ const baseListing = {
 
 describe('EditListingPage', () => {
   beforeEach(() => {
+    gatewaySource.mockReset().mockReturnValue(null);
     capabilitiesApi.getSellerWorkspaceCapabilities.mockResolvedValue({});
     identityApi.refreshSellerLegalIdentity.mockResolvedValue(knownIdentity);
     identityApi.getSellerLegalIdentity.mockResolvedValue(knownIdentity);
@@ -83,6 +86,7 @@ describe('EditListingPage', () => {
         ...baseListing, status: 'draft', pricing: { price: 300, pricing_type: 'one_time' },
       });
       if (guidance === 'storageMinimum') {
+        gatewaySource.mockReturnValue(<p role="alert">Synthetic gateway source error</p>);
         listingsApi.updateListing.mockRejectedValueOnce({
           response: { status: 422, data: { detail: { code: 'price_below_minimum', minimum: '25.00', currency: 'USD' } } },
         });
@@ -95,9 +99,13 @@ describe('EditListingPage', () => {
       }
       fireEvent.click(screen.getByRole('button', { name: 'Save Draft' }));
       if (guidance === 'storageMinimum') {
-        const alert = await screen.findByRole('alert');
-        expect(alert.textContent).toBe(copy.storageMinimum);
-        expect(price.getAttribute('aria-describedby')).toBe(alert.id);
+        await waitFor(() => {
+          expect(price.getAttribute('aria-invalid')).toBe('true');
+          const error = price.ownerDocument.getElementById(price.getAttribute('aria-describedby') ?? '');
+          expect(error?.getAttribute('role')).toBe('alert');
+          expect(error?.textContent).toBe(copy.storageMinimum);
+          expect(screen.getAllByRole('alert')).toContain(screen.getByText('Synthetic gateway source error'));
+        });
         expect(screen.queryByText(copy.draft)).toBeNull();
       } else {
         await waitFor(() => expect(toast).toHaveBeenCalledWith('Listing saved', 'success'));
