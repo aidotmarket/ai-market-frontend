@@ -8,16 +8,21 @@ import { checkoutCsrf, createCheckout, getCheckoutHandoff, type CheckoutHandoff 
 
 const token = 'a'.repeat(42) + 'A';
 const requestId = '11111111-1111-4111-8111-111111111111';
+const listingId = '22222222-2222-4222-8222-222222222222';
+const versionId = '33333333-3333-4333-8333-333333333333';
+const orderId = '44444444-4444-4444-8444-444444444444';
+const transactionId = '55555555-5555-4555-8555-555555555555';
 const sessionDigest = 'b70ecc869f6b960f4974d6393c8d77c144efb35447d2a0a8b801c37f6644ec37';
 const acceptance = { accept_license_sha256: 'b'.repeat(64), accept_covenant_sha256: 'c'.repeat(64), accept_rider_sha256: null,
   authority_confirmed: true as const, typed_name: 'Ada Buyer', signer_title: 'Director', business_legal_name: 'Buyer Ltd', jurisdiction: 'GB' };
-const handoff: CheckoutHandoff = { handoff_id: requestId, listing_id: 'listing', version_id: 'version', status: 'open',
+const handoff: CheckoutHandoff = { handoff_id: requestId, listing_id: listingId, version_id: versionId, status: 'open',
   expires_at: '2099-01-01T00:00:00Z', price_cents: 1200, currency: 'USD', license_sha256: acceptance.accept_license_sha256,
   covenant_sha256: acceptance.accept_covenant_sha256, rider_sha256: null };
 beforeEach(() => {
   vi.clearAllMocks(); vi.stubEnv('NEXT_PUBLIC_CHECKOUT_DOMAIN_SERVICE_ENABLED', 'true'); mocks.token = 'web-session';
   mocks.get.mockResolvedValue({ data: handoff });
-  mocks.post.mockResolvedValue({ data: { checkout_url: null, order_id: 'order', transaction_id: 'transaction', order_number: 'ORD-1' } });
+  mocks.post.mockResolvedValue({ data: { checkout_url: null, order_id: orderId, transaction_id: transactionId,
+    order_number: 'ORD-1', session_id: null, expires_at: null, card_quote: null } });
 });
 afterEach(() => vi.unstubAllEnvs());
 
@@ -32,11 +37,27 @@ it('inspects only by GET with the first-party session and CSRF header', async ()
   expect(mocks.post).not.toHaveBeenCalled(); expect(mocks.legacyPost).not.toHaveBeenCalled();
 });
 it('posts only the contract handoff and human acceptance fields with session CSRF', async () => {
-  expect(await createCheckout('listing', 'version', acceptance, { handoffToken: token })).toMatchObject({ order_id: 'order', checkout_url: null });
+  expect(await createCheckout(listingId, versionId, acceptance, { handoffToken: token })).toMatchObject({
+    order_id: orderId, transaction_id: transactionId, checkout_url: null, session_id: null,
+  });
   expect(mocks.post).toHaveBeenCalledExactlyOnceWith('/checkout/create', {
-    listing_id: 'listing', version_id: 'version', handoff_token: token, ...acceptance, csrf: sessionDigest,
+    listing_id: listingId, version_id: versionId, handoff_token: token, ...acceptance, csrf: sessionDigest,
   }, { headers: { Authorization: 'Bearer web-session' } });
   expect(mocks.legacyPost).not.toHaveBeenCalled();
+});
+it('preserves consumed status and receipt identifiers with nullable and optional backend fields', async () => {
+  const consumed = { ...handoff, status: 'consumed', checkout_status: 'provider_unknown', checkout_url: null,
+    order_id: orderId, transaction_id: transactionId, held_agreement: null, order_number: 'ORD-1' };
+  mocks.get.mockResolvedValueOnce({ data: consumed });
+  expect(await getCheckoutHandoff(token)).toEqual(consumed);
+  expect(mocks.post).not.toHaveBeenCalled();
+});
+it('preserves the UNAVAILABLE 404 from an owner-only inspection without posting or retrying', async () => {
+  const unavailable = { response: { status: 404, data: { detail: 'UNAVAILABLE' } } };
+  mocks.get.mockRejectedValueOnce(unavailable);
+  await expect(getCheckoutHandoff(token)).rejects.toBe(unavailable);
+  expect(mocks.get).toHaveBeenCalledOnce();
+  expect(mocks.post).not.toHaveBeenCalled();
 });
 it('retries processing with the same direct request ID and accepted body without auto refresh', async () => {
   const processing = { response: { status: 503, data: { detail: 'CHECKOUT_PROCESSING' } } };

@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { StrictMode } from 'react';
 import { AxiosError } from 'axios';
 import type { CheckoutHandoff } from '@/api/checkout';
 import type { ListingDetail } from '@/types';
@@ -9,7 +10,10 @@ import { checkoutReplayKey, saveCheckoutReplay } from '@/lib/checkout-replay';
 const mocks = vi.hoisted(() => ({ get: vi.fn(), create: vi.fn(), listing: vi.fn(), buy: vi.fn(), realBuy: false, notFound: vi.fn(),
   token: ('a'.repeat(42) + 'A'), auth: { user: { id: 'owner' } as { id: string } | null, token: 'session' as string | null, hydrated: true, isLoading: false } }));
 vi.mock('next/navigation', () => ({ useParams: () => ({ token: mocks.token }), notFound: () => { mocks.notFound(); throw new Error('NOT_FOUND'); } }));
-vi.mock('@/store/auth', () => ({ useAuthStore: () => ({ ...mocks.auth, isAuthenticated: !!mocks.auth.token }) }));
+vi.mock('@/store/auth', () => {
+  const getState = () => ({ ...mocks.auth, isAuthenticated: !!mocks.auth.token });
+  return { useAuthStore: Object.assign(getState, { getState }) };
+});
 vi.mock('@/api/checkout', () => ({ getCheckoutHandoff: mocks.get, createCheckout: mocks.create }));
 vi.mock('@/hooks/useListingOwnership', () => ({ useListingOwnership: () => ({ isOwner: false, checkingOwnership: false }) }));
 vi.mock('@/api/orders', () => ({ getMyOrders: async () => [] }));
@@ -25,18 +29,36 @@ vi.mock('@/components/BuyButton', async importOriginal => {
     mocks.buy(props); return mocks.realBuy ? <original.default {...props} /> : <div>Human licence and authority form</div>;
   } };
 });
-import CheckoutHandoffReview from './CheckoutHandoffReview';
+let CheckoutHandoffReview: typeof import('./CheckoutHandoffReview').default;
 import Page from './page';
 
+const listingId = '1287b395-f508-49b5-917d-461427bdc0ff';
+const versionId = '8b24227e-7ccf-454f-9220-cb42c0341221';
+const ids = { order_id: 'a4270196-be29-42e5-ac71-c616de9b2cb1', transaction_id: '3eb6aefb-a978-4d02-90df-35f4fcece6b6' };
+const orderPath = `/dashboard/orders/${ids.order_id}`;
 const license = { code: 'standard' as const, version: '1.0', params: { ai_training: false }, summary: [], full_text_url: '/licenses/standard/1.0',
   download_url: '/licenses/standard/1.0?download=1', sha256: 'b'.repeat(64), covenant_sha256: 'c'.repeat(64), rider_sha256: null };
-const handoff: CheckoutHandoff = { handoff_id: 'handoff', listing_id: 'listing', version_id: 'version', status: 'open',
+const handoff: CheckoutHandoff = { handoff_id: 'b1943431-8276-4f69-be09-844992d67130', listing_id: listingId, version_id: versionId, status: 'open',
   expires_at: '2099-01-01T00:00:00Z', price_cents: 1200, currency: 'USD', license_sha256: license.sha256,
   covenant_sha256: license.covenant_sha256, rider_sha256: null };
-const listing = { id: 'listing', slug: 'listing-slug', title: 'Example data', purchasable: true, purchase_hold_reason: null,
+const listing = { id: listingId, slug: 'listing-slug', title: 'Example data', purchasable: true, purchase_hold_reason: null,
   pricing: { price: 12, pricing_type: 'one_time' }, license } as unknown as ListingDetail;
-beforeEach(() => {
-  vi.clearAllMocks(); vi.stubEnv('NEXT_PUBLIC_CHECKOUT_DOMAIN_SERVICE_ENABLED', 'true');
+const reserved = { ...handoff, ...ids, status: 'consumed', checkout_status: 'reserved', checkout_url: null, held_agreement: null } as const;
+const payable = { ...reserved, checkout_status: 'finalised', checkout_url: 'https://pay.ai.market/c/pay/test' } satisfies CheckoutHandoff;
+const free = { ...payable, checkout_url: null };
+const acceptance = { accept_license_sha256: license.sha256, accept_covenant_sha256: license.covenant_sha256,
+  accept_rider_sha256: null, authority_confirmed: true as const, typed_name: 'Ada Buyer', signer_title: 'Director',
+  business_legal_name: 'Buyer Ltd', jurisdiction: 'GB' };
+const replayKey = () => checkoutReplayKey('owner', listingId, versionId, mocks.token);
+
+async function resetModules() {
+  vi.resetModules();
+  ({ default: CheckoutHandoffReview } = await import('./CheckoutHandoffReview'));
+}
+
+beforeEach(async () => {
+  await resetModules();
+  vi.resetAllMocks(); vi.stubEnv('NEXT_PUBLIC_CHECKOUT_DOMAIN_SERVICE_ENABLED', 'true');
   sessionStorage.clear(); mocks.realBuy = false; mocks.create.mockReset();
   mocks.token = ('a'.repeat(42) + 'A'); mocks.auth = { user: { id: 'owner' }, token: 'session', hydrated: true, isLoading: false };
   mocks.get.mockResolvedValue(handoff); mocks.listing.mockResolvedValue(listing);
@@ -47,7 +69,7 @@ it('only inspects on load and delegates fresh human acceptance with the pinned v
   await screen.findByText('Human licence and authority form');
   expect(screen.getByText('USD 12.00')).toBeTruthy();
   expect(mocks.get).toHaveBeenCalledExactlyOnceWith(mocks.token);
-  expect(mocks.buy.mock.lastCall?.[0]).toMatchObject({ listingId: 'listing', versionId: 'version', licenseDetails: license,
+  expect(mocks.buy.mock.lastCall?.[0]).toMatchObject({ listingId, versionId, licenseDetails: license,
     checkoutContext: { handoffToken: mocks.token } });
   expect(mocks.buy.mock.lastCall?.[0]).not.toHaveProperty('authorityConfirmed');
 });
@@ -79,119 +101,57 @@ it.each([{ license: { ...license, sha256: 'd'.repeat(64) } }, { license: { ...li
   expect(mocks.buy).not.toHaveBeenCalled();
 });
 it.each(['reserved', 'provider_unknown', 'failed', 'payment_conflict', 'refunded'] as const)('renders consumed %s without a fresh purchase or provider continuation', async checkout_status => {
-  mocks.get.mockResolvedValue({ ...handoff, status: 'consumed', checkout_status, checkout_url: 'https://checkout.stripe.com/pay', order_id: 'order' });
+  mocks.get.mockResolvedValue({ ...handoff, status: 'consumed', checkout_status, ...ids, checkout_url: null });
   render(<CheckoutHandoffReview />); await screen.findByRole('link', { name: 'View order' });
   expect(screen.queryByRole('link', { name: 'Continue to payment' })).toBeNull();
   expect(mocks.listing).not.toHaveBeenCalled(); expect(mocks.buy).not.toHaveBeenCalled();
   expect(screen.queryByRole('button', { name: 'Retry checkout' })).toBeNull();
 });
 it('checks consumed processing status with another GET only', async () => {
-  mocks.get.mockResolvedValue({ ...handoff, status: 'consumed', checkout_status: 'provider_unknown' }); render(<CheckoutHandoffReview />);
-  fireEvent.click(await screen.findByRole('button', { name: 'Check checkout status' }));
-  await waitFor(() => expect(mocks.get).toHaveBeenCalledTimes(2)); expect(mocks.buy).not.toHaveBeenCalled();
+  mocks.get.mockResolvedValue({ ...handoff, status: 'consumed', checkout_status: 'provider_unknown', ...ids, checkout_url: null }); render(<CheckoutHandoffReview />);
+  await screen.findByRole('button', { name: 'Check checkout status' });
+  await act(async () => check());
+  expect(mocks.get).toHaveBeenCalledTimes(2); expect(mocks.buy).not.toHaveBeenCalled();
 });
-it.each(['reserved', 'provider_unknown'] as const)('recovers consumed %s after a full route reload with the original handoff acceptance', async checkout_status => {
-  mocks.realBuy = true;
-  mocks.create.mockRejectedValueOnce(new AxiosError('response lost after reservation', 'ERR_NETWORK'))
-    .mockRejectedValue(new AxiosError('still processing', 'ERR_NETWORK'));
-  const uuid = vi.spyOn(crypto, 'randomUUID');
-  // The asynchronously loaded BuyButton must finish its mount effects before
-  // the human verification click; finding its DOM alone does not flush them.
-  const view = await act(async () => render(<CheckoutHandoffReview />));
-  fireEvent.click(await screen.findByRole('button', { name: 'Verify licence' }));
-  expect((screen.getByRole('checkbox', { name: 'Confirm licence authority' }) as HTMLInputElement).disabled).toBe(false);
-  for (const [label, value] of [['Typed full name', 'Ada Buyer'], ['Signer title', 'Director'], ['Business legal name', 'Buyer Ltd'], ['Country', 'GB']]) {
-    fireEvent.change(screen.getByLabelText(label), { target: { value } });
-  }
-  fireEvent.click(screen.getByRole('checkbox', { name: 'Confirm licence authority' }));
-  await waitFor(() => {
-    expect((screen.getByRole('button', { name: 'Accept and continue to payment' }) as HTMLButtonElement).disabled).toBe(false);
-    const authority = screen.getByRole('checkbox', { name: 'Confirm licence authority' }) as HTMLInputElement;
-    // Keep prerequisite state visible even when the country options truncate the DOM diagnostic.
-    expect({
-      typedName: (screen.getByLabelText('Typed full name') as HTMLInputElement).value,
-      signerTitle: (screen.getByLabelText('Signer title') as HTMLInputElement).value,
-      businessLegalName: (screen.getByLabelText('Business legal name') as HTMLInputElement).value,
-      country: (screen.getByLabelText('Country') as HTMLSelectElement).value,
-      authorityDisabled: authority.disabled,
-      authorityChecked: authority.checked,
-      acceptDisabled: (screen.getByRole('button', { name: 'Accept and continue to payment' }) as HTMLButtonElement).disabled,
-    }).toEqual({
-      typedName: 'Ada Buyer', signerTitle: 'Director', businessLegalName: 'Buyer Ltd', country: 'GB',
-      authorityDisabled: false, authorityChecked: true, acceptDisabled: false,
-    });
-  }, {
-    // Keep the original readiness assertion and deadline. A visible form alone
-    // does not identify which acceptance gate is holding the hosted failure.
-    onTimeout: error => {
-      let diagnostic = 'diagnostic-unavailable';
-      try {
-        const authority = screen.queryByRole('checkbox', { name: 'Confirm licence authority' }) as HTMLInputElement | null;
-        diagnostic = JSON.stringify({
-          typedName: (screen.queryByLabelText('Typed full name') as HTMLInputElement | null)?.value,
-          signerTitle: (screen.queryByLabelText('Signer title') as HTMLInputElement | null)?.value,
-          businessLegalName: (screen.queryByLabelText('Business legal name') as HTMLInputElement | null)?.value,
-          country: (screen.queryByLabelText('Country') as HTMLSelectElement | null)?.value,
-          authorityDisabled: authority?.disabled,
-          authorityChecked: authority?.checked,
-          verificationPending: screen.queryByText('Acceptance unlocks after every displayed licence component is fetched and its bytes match the server hash.') !== null,
-          checkoutCalls: mocks.create.mock.calls.length,
-        });
-      } catch { /* Diagnostic queries must not replace the readiness error. */ }
-      error.message += `\nCheckout acceptance state: ${diagnostic}`;
-      return error;
-    },
-  });
-  fireEvent.click(screen.getByRole('button', { name: 'Accept and continue to payment' }));
-  await screen.findByRole('button', { name: 'Retry checkout' });
+it.each(['reserved', 'provider_unknown'] as const)('requires explicit bound GET before retrying %s after reload', async checkout_status => {
+  const view = await openHumanReview();
+  mocks.create.mockRejectedValue(new AxiosError('lost', 'ERR_NETWORK'));
+  await act(async () => accept());
   const first = mocks.create.mock.calls[0];
-  expect(first).toEqual(['listing', 'version', { accept_license_sha256: license.sha256, accept_covenant_sha256: license.covenant_sha256,
-    accept_rider_sha256: null, typed_name: 'Ada Buyer', signer_title: 'Director', business_legal_name: 'Buyer Ltd', jurisdiction: 'GB', authority_confirmed: true }, { handoffToken: mocks.token }]);
-  const key = checkoutReplayKey('owner', 'listing', 'version', mocks.token);
-  const frozen = sessionStorage.getItem(key);
-  expect(mocks.create).toHaveBeenCalledTimes(1);
-  expect(JSON.parse(frozen!)).toEqual({ acceptance: first[2] });
+  expect(first).toEqual([listingId, versionId, acceptance, { handoffToken: mocks.token }]);
+  expectNoActions();
+  const frozen = sessionStorage.getItem(replayKey());
+  expect(JSON.parse(frozen!)).toEqual({ acceptance });
   view.unmount();
-  mocks.get.mockResolvedValue({ ...handoff, status: 'consumed', checkout_status });
-  mocks.listing.mockClear();
+  await resetModules();
+  mocks.get.mockResolvedValue({ ...reserved, checkout_status });
   render(<CheckoutHandoffReview />);
-  const retry = await screen.findByRole('button', { name: 'Retry checkout' });
+  await screen.findByRole('button', { name: 'Check checkout status' });
+  expect(mocks.get).toHaveBeenCalledTimes(1);
+  expectNoActions();
+  await act(async () => check());
   expect(mocks.create).toHaveBeenCalledTimes(1);
-  expect(mocks.listing).not.toHaveBeenCalled();
   expect(screen.queryByLabelText('Typed full name')).toBeNull();
-  fireEvent.click(retry);
-  await waitFor(() => expect(mocks.create).toHaveBeenCalledTimes(2));
-  expect(mocks.create.mock.calls[1]).toEqual(first);
-  expect(sessionStorage.getItem(key)).toBe(frozen);
-  expect(uuid).not.toHaveBeenCalled();
-  uuid.mockRestore();
+  await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Retry checkout' })));
+  expect(mocks.create.mock.calls).toEqual([first, first]);
+  expect(sessionStorage.getItem(replayKey())).toBe(frozen);
 });
-it.each(['finalised', 'failed', 'payment_conflict', 'refunded'] as const)('never exposes replay recovery for terminal consumed %s', async checkout_status => {
-  mocks.realBuy = true;
-  const key = checkoutReplayKey('owner', 'listing', 'version', mocks.token);
-  saveCheckoutReplay(key, { acceptance: { accept_license_sha256: license.sha256, accept_covenant_sha256: license.covenant_sha256,
-    accept_rider_sha256: null, authority_confirmed: true, typed_name: 'Ada Buyer', signer_title: 'Director', business_legal_name: 'Buyer Ltd', jurisdiction: 'GB' } });
-  mocks.get.mockResolvedValue({ ...handoff, status: 'consumed', checkout_status, order_id: 'order' });
-  render(<CheckoutHandoffReview />);
-  await screen.findByRole('link', { name: 'View order' });
-  expect(screen.queryByRole('button', { name: 'Retry checkout' })).toBeNull();
-  expect(mocks.create).not.toHaveBeenCalled();
-  expect(mocks.buy).not.toHaveBeenCalled();
-  await waitFor(() => expect(sessionStorage.getItem(key)).toBeNull());
-});
+
 it.each([
-  ['https://checkout.stripe.com/c/pay/test', true],
-  ['https://pay.ai.market/c/pay/test', true],
-  ['https://evil.test/c/pay/test', false],
-  ['https://pay.ai.market.evil.com/c/pay/test', false],
-  [null, false],
-] as const)('allows only a finalised safe provider URL: %s', async (checkout_url, allowed) => {
-  mocks.get.mockResolvedValue({ ...handoff, status: 'consumed', checkout_status: 'finalised', checkout_url, order_id: 'order' });
-  render(<CheckoutHandoffReview />); await screen.findByRole('link', { name: 'View order' });
+  ['https://checkout.stripe.com/c/pay/test', true, true],
+  ['https://pay.ai.market/c/pay/test', true, true],
+  ['https://evil.test/c/pay/test', false, false],
+  ['https://pay.ai.market.evil.com/c/pay/test', false, false],
+  [null, false, true],
+] as const)('requires a valid finalised receipt before enabling actions for %s', async (checkout_url, allowed, orderAllowed) => {
+  mocks.get.mockResolvedValue({ ...payable, checkout_url });
+  await act(async () => { render(<CheckoutHandoffReview />); });
+  expect(!!screen.queryByRole('link', { name: 'View order' })).toBe(orderAllowed);
   const payment = screen.queryByRole('link', { name: 'Continue to payment' });
   expect(!!payment).toBe(allowed);
   if (payment) expect(payment.getAttribute('referrerpolicy')).toBe('no-referrer');
 });
+
 it('requires sign-in and preserves only the handoff route without automatic purchase', async () => {
   mocks.auth.user = null; mocks.auth.token = null; render(<CheckoutHandoffReview />);
   const login = screen.getByRole('link', { name: 'Sign in to review checkout' });
@@ -224,37 +184,282 @@ it('rejects malformed links before loading', () => {
   mocks.token = '../wrong'; render(<CheckoutHandoffReview />); expect(mocks.get).not.toHaveBeenCalled(); expect(mocks.buy).not.toHaveBeenCalled();
 });
 
-it('rechecks authoritative status at expiry and keeps a purchase started just before expiry recoverable', async () => {
+it('uses the owner for the expiry GET and requires a fresh check when it fails', async () => {
   vi.useFakeTimers();
   mocks.get.mockResolvedValueOnce({ ...handoff, expires_at: new Date(Date.now() + 1000).toISOString() })
-    .mockResolvedValue({ ...handoff, status: 'consumed', checkout_status: 'provider_unknown', expires_at: new Date(Date.now() + 1000).toISOString() });
+    .mockRejectedValueOnce(new Error('network')).mockResolvedValueOnce(payable);
   await act(async () => { render(<CheckoutHandoffReview />); });
-  await act(async () => {
-    await vi.advanceTimersByTimeAsync(999);
-    (mocks.buy.mock.lastCall?.[0] as { onCheckoutStarted: () => void }).onCheckoutStarted();
-  });
-  await act(async () => { await vi.advanceTimersByTimeAsync(2); });
-  expect(mocks.get).toHaveBeenCalledTimes(2);
-  expect(screen.getByRole('button', { name: 'Check checkout status' })).toBeTruthy();
-  expect(screen.queryByText('Checkout link expired or replaced')).toBeNull();
-  await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
-  expect(screen.getByRole('button', { name: 'Check checkout status' })).toBeTruthy();
-});
-it('keeps recovery mounted if authoritative expiry inspection fails', async () => {
-  vi.useFakeTimers();
-  mocks.get.mockResolvedValueOnce({ ...handoff, expires_at: new Date(Date.now() + 1000).toISOString() }).mockRejectedValue(new Error('network'));
-  await act(async () => { render(<CheckoutHandoffReview />); });
-  await act(async () => { (mocks.buy.mock.lastCall?.[0] as { onCheckoutStarted: () => void }).onCheckoutStarted(); });
   await act(async () => { await vi.advanceTimersByTimeAsync(1001); });
-  expect(screen.getByText('Human licence and authority form')).toBeTruthy();
-  expect(screen.getByText('Your purchase may have started. Keep checking the same checkout.')).toBeTruthy();
-  expect(screen.queryByText('Checkout link expired or replaced')).toBeNull();
+  expect(mocks.get).toHaveBeenCalledTimes(2);
+  expectNoActions();
+  await act(async () => check());
+  expect(screen.getByRole('link', { name: 'Continue to payment' })).toBeTruthy();
 });
+
 it('invalidates a same-user review when the session rotates without using its access token as a key', async () => {
   const view = render(<CheckoutHandoffReview />);
   await screen.findByText('Human licence and authority form');
   mocks.get.mockReturnValue(new Promise(() => {})); mocks.auth.token = 'rotated-private-access-token';
-  view.rerender(<CheckoutHandoffReview />);
+  await act(async () => view.rerender(<CheckoutHandoffReview />));
   expect(screen.queryByText('Human licence and authority form')).toBeNull();
   expect(mocks.get).toHaveBeenCalledTimes(2);
+});
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+function refusal(status: number, detail: unknown) {
+  return new AxiosError('checkout refusal', undefined, undefined, undefined, {
+    status, data: { detail }, statusText: '', headers: {}, config: {} as never,
+  });
+}
+
+async function openHumanReview() {
+  mocks.realBuy = true;
+  return act(async () => render(<CheckoutHandoffReview />));
+}
+
+function fill(scope: Pick<typeof screen, 'getByRole' | 'getByLabelText'> = screen) {
+  fireEvent.click(scope.getByRole('button', { name: 'Verify licence' }));
+  for (const [label, value] of [['Typed full name', 'Ada Buyer'], ['Signer title', 'Director'], ['Business legal name', 'Buyer Ltd'], ['Country', 'GB']]) {
+    fireEvent.change(scope.getByLabelText(label), { target: { value } });
+  }
+  fireEvent.click(scope.getByRole('checkbox', { name: 'Confirm licence authority' }));
+}
+
+function accept(scope: Pick<typeof screen, 'getByRole' | 'getByLabelText'> = screen) {
+  fill(scope);
+  fireEvent.click(scope.getByRole('button', { name: 'Accept and continue to payment' }));
+}
+
+function check(scope: Pick<typeof screen, 'getByRole'> = screen) {
+  fireEvent.click(scope.getByRole('button', { name: 'Check checkout status' }));
+}
+
+function expectNoActions(scope: Pick<typeof screen, 'queryByRole'> = screen) {
+  for (const name of ['Continue to payment', 'View order']) expect(scope.queryByRole('link', { name })).toBeNull();
+  for (const name of ['Retry checkout', 'Accept and continue to payment']) expect(scope.queryByRole('button', { name })).toBeNull();
+}
+
+it('keeps the authoritative result through StrictMode double effects', async () => {
+  await act(async () => { render(<StrictMode><CheckoutHandoffReview /></StrictMode>); });
+  expect(screen.getByText('Human licence and authority form')).toBeTruthy();
+  expect(mocks.get).toHaveBeenCalledOnce();
+});
+
+it('does not render a stale sibling receipt or follow its captured payment link', async () => {
+  mocks.get.mockResolvedValueOnce(payable);
+  const first = await act(async () => render(<CheckoutHandoffReview />));
+  const link = within(first.container).getByRole('link', { name: 'Continue to payment' });
+  const result = deferred<CheckoutHandoff>();
+  mocks.get.mockReturnValueOnce(result.promise);
+  const second = render(<CheckoutHandoffReview />);
+  await act(async () => {
+    await Promise.resolve();
+    // React has not committed the busy-state render yet.
+    expect(fireEvent.click(link, { ctrlKey: true })).toBe(false);
+  });
+  await act(async () => result.resolve(free));
+  expectNoActions(within(first.container));
+  expect(within(second.container).getByRole('link', { name: 'View order' }).getAttribute('href')).toBe(orderPath);
+  expect(screen.queryByRole('link', { name: 'Continue to payment' })).toBeNull();
+});
+
+it('serializes a sibling inspection before a stale form can POST', async () => {
+  const first = await openHumanReview();
+  const left = within(first.container);
+  fill(left);
+  const inspection = deferred<CheckoutHandoff>();
+  mocks.get.mockReturnValueOnce(inspection.promise);
+  const button = left.getByRole('button', { name: 'Accept and continue to payment' });
+  render(<CheckoutHandoffReview />);
+  await act(async () => {
+    await Promise.resolve();
+    fireEvent.click(button);
+  });
+  expect(mocks.create).not.toHaveBeenCalled();
+  await act(async () => inspection.resolve(free));
+  expectNoActions(left);
+  expect(screen.getByRole('link', { name: 'View order' })).toBeTruthy();
+});
+
+it('does not issue the expiry GET or a sibling GET while a POST owns the handoff', async () => {
+  vi.useFakeTimers();
+  mocks.get.mockResolvedValueOnce({ ...handoff, expires_at: new Date(Date.now() + 1000).toISOString() });
+  const post = deferred<typeof ids & { checkout_url: null }>();
+  mocks.create.mockReturnValue(post.promise);
+  const first = await openHumanReview();
+  await act(async () => accept());
+  const sibling = await act(async () => render(<CheckoutHandoffReview />));
+  await act(async () => { await vi.advanceTimersByTimeAsync(1001); });
+  expect(mocks.get).toHaveBeenCalledOnce();
+  expect(mocks.create).toHaveBeenCalledOnce();
+  await act(async () => post.resolve({ ...ids, checkout_url: null }));
+  expect(within(first.container).getByRole('link', { name: 'View order' }).getAttribute('href')).toBe(orderPath);
+  expectNoActions(within(sibling.container));
+});
+
+it.each(['active', 'departure', 'buyer switch'])('keeps the #483 non-payment POST across real module reload (%s)', async mode => {
+  const post = deferred<typeof ids & { checkout_url: null }>();
+  mocks.create.mockReturnValue(post.promise);
+  const first = await openHumanReview();
+  await act(async () => accept());
+  if (mode === 'departure') first.unmount();
+  if (mode === 'buyer switch') {
+    mocks.auth = { ...mocks.auth, user: { id: 'other' }, token: 'other-session' };
+    mocks.get.mockRejectedValueOnce(refusal(404, 'Not Found'));
+    await act(async () => first.rerender(<CheckoutHandoffReview />));
+  }
+  // The only non-payable evidence for this buyer is the POST.
+  await act(async () => post.resolve({ ...ids, checkout_url: null }));
+  if (mode === 'active') expect(screen.getByRole('link', { name: 'View order' })).toBeTruthy();
+  else expectNoActions();
+  expect(sessionStorage.getItem(replayKey())).toBeNull();
+  if (mode !== 'departure') first.unmount();
+  await resetModules();
+  mocks.auth = { ...mocks.auth, user: { id: 'owner' }, token: 'session' };
+  mocks.get.mockResolvedValue(payable);
+  await act(async () => { render(<CheckoutHandoffReview />); });
+  expect(screen.getByRole('link', { name: 'View order' }).getAttribute('href')).toBe(orderPath);
+  expect(screen.queryByRole('link', { name: 'Continue to payment' })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Retry checkout' })).toBeNull();
+  expect(mocks.create).toHaveBeenCalledOnce();
+  expect(Object.values(sessionStorage).join(' ')).not.toContain(payable.checkout_url);
+  expect(Object.keys(sessionStorage).join(' ')).not.toContain(mocks.token);
+});
+
+it.each(['order_id', 'transaction_id', 'handoff_id', 'license_sha256'] as const)(
+  'rejects changed %s after a real module reset and recovers matching payment',
+  async field => {
+    const first = await openHumanReview();
+    mocks.create.mockResolvedValue({ ...ids, checkout_url: payable.checkout_url });
+    await act(async () => accept());
+    first.unmount();
+    await resetModules();
+    const wrong = field === 'license_sha256' ? 'd'.repeat(64) : '955965d8-6e16-4296-aeac-fbe173da94c3';
+    mocks.get.mockResolvedValueOnce({ ...payable, [field]: wrong }).mockResolvedValueOnce(payable);
+    await act(async () => { render(<CheckoutHandoffReview />); });
+    expectNoActions();
+    await act(async () => check());
+    expect(screen.getByRole('link', { name: 'Continue to payment' }).getAttribute('href')).toBe(payable.checkout_url);
+  },
+);
+
+it('keeps a lost POST blocked on open and recovers matching payable evidence after 404 UNAVAILABLE', async () => {
+  await openHumanReview();
+  mocks.create.mockRejectedValueOnce(new AxiosError('lost', 'ERR_NETWORK'));
+  await act(async () => accept());
+  mocks.get.mockRejectedValueOnce(refusal(404, 'UNAVAILABLE')).mockResolvedValueOnce(handoff).mockResolvedValueOnce(payable);
+  await act(async () => check());
+  expect(screen.getByRole('heading', { name: 'Checkout link unavailable' })).toBeTruthy();
+  expectNoActions();
+  sessionStorage.removeItem(replayKey());
+  await act(async () => check());
+  expect(screen.getByRole('alert').textContent).toContain('purchase outcome is unresolved');
+  expectNoActions();
+  await act(async () => check());
+  expect(screen.getByRole('link', { name: 'Continue to payment' })).toBeTruthy();
+  expect(mocks.create).toHaveBeenCalledOnce();
+});
+
+it('keeps a terminal POST refusal with receipt binding through a later transient GET', async () => {
+  const first = await openHumanReview();
+  mocks.create.mockRejectedValueOnce(refusal(409, { ...ids, code: 'CHECKOUT_REFUNDED', checkout_status: 'refunded', checkout_url: payable.checkout_url }));
+  await act(async () => accept());
+  expect(screen.getByRole('alert').textContent).toContain('refunded');
+  expect(screen.getByRole('link', { name: 'View order' })).toBeTruthy();
+  first.unmount();
+  await resetModules();
+  mocks.get.mockRejectedValueOnce(refusal(404, 'UNAVAILABLE')).mockResolvedValueOnce(payable);
+  await act(async () => { render(<CheckoutHandoffReview />); });
+  expectNoActions();
+  await act(async () => check());
+  expect(screen.getByRole('link', { name: 'View order' })).toBeTruthy();
+  expect(screen.queryByRole('link', { name: 'Continue to payment' })).toBeNull();
+});
+
+it('retains the open form and specific legal-identity guidance after a correctable refusal', async () => {
+  await openHumanReview();
+  mocks.create.mockRejectedValueOnce(refusal(409, { code: 'LEGAL_IDENTITY_CONFLICT', reconciliation_url: '/settings/organization/legal-identity' }));
+  await act(async () => accept());
+  expect(screen.getByRole('alert').textContent).toContain('legal name or country differs');
+  expect(screen.getByRole('link', { name: 'Reconcile legal identity' })).toBeTruthy();
+  expect((screen.getByLabelText('Typed full name') as HTMLInputElement).value).toBe(acceptance.typed_name);
+  expect(sessionStorage.getItem(replayKey())).toBeNull();
+});
+
+it.each(['missing receipt with saved acceptance', 'corrupt', 'pending', 'storage failure'])('gives safe guidance for %s', async mode => {
+  let restore = () => {};
+  if (mode === 'missing receipt with saved acceptance') {
+    saveCheckoutReplay(replayKey(), { acceptance });
+    mocks.get.mockResolvedValue(reserved);
+  } else if (mode === 'storage failure') {
+    const failure = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('unavailable'); });
+    restore = () => failure.mockRestore();
+  } else {
+    const { handoffOperationTracker } = await import('@/lib/checkout-handoff-operation-tracker');
+    const owner = handoffOperationTracker.openReview('owner', mocks.token);
+    owner.beginInspection()!;
+    owner.release();
+    if (mode === 'corrupt') sessionStorage.setItem(sessionStorage.key(0)!, '{');
+    await resetModules();
+  }
+  try {
+    await act(async () => { render(<CheckoutHandoffReview />); });
+    expect(screen.getByRole('alert').textContent).toContain('needs reconciliation');
+    expectNoActions();
+    expect(mocks.create).not.toHaveBeenCalled();
+    expect(mocks.get).toHaveBeenCalledTimes(mode === 'missing receipt with saved acceptance' ? 1 : 0);
+  } finally {
+    restore();
+  }
+});
+
+it('honours terminal GET evidence after departure and a real module reload', async () => {
+  const waiting = deferred<CheckoutHandoff>();
+  mocks.get.mockReturnValueOnce(waiting.promise);
+  const first = await act(async () => render(<CheckoutHandoffReview />));
+  first.unmount();
+  await act(async () => waiting.resolve({ ...free, checkout_status: 'failed' }));
+  await resetModules();
+  mocks.get.mockResolvedValueOnce(payable);
+  await act(async () => { render(<CheckoutHandoffReview />); });
+  expect(screen.getByRole('link', { name: 'View order' }).getAttribute('href')).toBe(orderPath);
+  expect(screen.queryByRole('link', { name: 'Continue to payment' })).toBeNull();
+  expect(mocks.create).not.toHaveBeenCalled();
+});
+
+it('blocks a payment link synchronously when the buyer session changes before React renders', async () => {
+  mocks.get.mockResolvedValueOnce(payable);
+  await act(async () => { render(<CheckoutHandoffReview />); });
+  const link = screen.getByRole('link', { name: 'Continue to payment' });
+  mocks.auth = { ...mocks.auth, user: { id: 'other' }, token: 'other-session' };
+  expect(fireEvent.click(link, { ctrlKey: true })).toBe(false);
+});
+
+it('requires reconciliation for the backend terminal string response without receipt identifiers', async () => {
+  const first = await openHumanReview();
+  mocks.create.mockRejectedValueOnce(refusal(409, 'CHECKOUT_FAILED'));
+  await act(async () => accept());
+  expect(screen.getByRole('alert').textContent).toContain('Checkout failed');
+  expect(screen.getByText('This checkout needs reconciliation.', { exact: false })).toBeTruthy();
+  expectNoActions();
+  first.unmount();
+  await resetModules();
+  mocks.get.mockResolvedValueOnce(payable);
+  await act(async () => { render(<CheckoutHandoffReview />); });
+  expectNoActions();
+  expect(screen.getByRole('alert').textContent).toContain('needs reconciliation');
+  expect(mocks.get).toHaveBeenCalledOnce();
+});
+
+it('settles an inspection rejected by response validation and requires reconciliation', async () => {
+  mocks.get.mockRejectedValueOnce(new Error('INVALID_RESPONSE'));
+  await act(async () => { render(<CheckoutHandoffReview />); });
+  expect(screen.getByRole('alert').textContent).toContain('needs reconciliation');
+  expectNoActions();
+  expect(screen.queryByRole('button', { name: 'Check checkout status' })).toBeNull();
 });

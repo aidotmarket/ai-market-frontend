@@ -143,7 +143,7 @@ describe('handoff receipt constraints', () => {
     const externallyRecreated = await reload();
     const payment = externallyRecreated.observeInspection(payable);
     expect(retry('retry')).toBe('blocked');
-    expect(lateSibling.observePurchase(open, { ...purchase, order_id: 'order-two', checkout_url: null })('payment')).toBe('blocked');
+    expect(lateSibling.observePurchase(open, { ...purchase, order_id: 'order-two' })('payment')).toBe('blocked');
     expect(payment('payment')).toBe('blocked');
     expect(first.observeInspection(payable)('payment')).toBe('none');
 
