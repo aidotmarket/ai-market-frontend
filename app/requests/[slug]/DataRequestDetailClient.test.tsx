@@ -8,8 +8,10 @@ import http from 'node:http';
 import https from 'node:https';
 import fixture from '@/tests/fixtures/buyer-request-anonymization-chunk1.json';
 import { resumeAuthContinuation } from '@/lib/aim-data-continuation';
-import { advanceAuthSessionOwner } from '@/lib/auth-session-owner';
-import type { DataRequestDetail, RequestPublicationPreparation, User } from '@/types';
+import { advanceAuthSessionOwner, authSessionOwner } from '@/lib/auth-session-owner';
+import { openCheckpoint } from '@/lib/continuity/checkpoint';
+import { RespondContinuity, type RespondAdmission } from '@/lib/continuity/respond';
+import type { DataRequestDetail, DataRequestResponse, RequestPublicationPreparation, User } from '@/types';
 import { AxiosError, AxiosHeaders } from 'axios';
 import DataRequestDetailClient from './DataRequestDetailClient';
 
@@ -712,6 +714,451 @@ describe('DataRequestDetailClient authenticated fallback loading', () => {
       data: { detail }, status, statusText: 'Failed', headers: {}, config: { headers: new AxiosHeaders() },
     });
   }
+
+  describe('sealed Respond continuity', () => {
+    const seller = { ...owner, id: 'supplier-1', role: 'seller' } as const;
+    const requestId = 'c41f2250-a373-4921-97ea-4244b01aee33';
+    const slot = 'ai-market:continuity:respond-synthetic';
+    const submit = () => screen.getByRole<HTMLButtonElement>('button', { name: 'Submit Response' });
+    const field = (name: string) => screen.getByRole('textbox', { name });
+    const edit = (name: string, value: string) => fireEvent.change(field(name), { target: { value } });
+
+    beforeEach(() => {
+      sessionStorage.clear();
+      localStorage.clear();
+      mocks.auth.user = seller;
+      mocks.auth.token = 'synthetic-session';
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+      sessionStorage.clear();
+      localStorage.clear();
+    });
+
+    function admitted(accountId: string | null = seller.id) {
+      const request = makeOwnerRequest({ id: requestId, published_at: '2026-07-31T00:00:00Z' });
+      mocks.getDataRequest.mockResolvedValue(request);
+      const scope = {
+        kind: 'respond' as const, resourceId: requestId, destination: `/requests/${requestId}`,
+        flowId: 'respond-synthetic', visitId: 'synthetic-visit', generation: 'synthetic-generation',
+      };
+      const credential = '7a'.repeat(32);
+      const grant = {
+        status: 'active' as const, scope, credential, accountId, sessionGeneration: 'session-1',
+        startedAt: Date.now(), expiresAt: Date.now() + 60_000, minimumRevision: 0,
+      };
+      const authorization = vi.fn<RespondAdmission['options']['authorization']>(() => grant);
+      let now = grant.startedAt;
+      const admission: RespondAdmission = {
+        options: { scope, authorization, storage: sessionStorage, now: () => now },
+        operation: 'start', credential, key: new Uint8Array(32).fill(45), authOwner: authSessionOwner(),
+      };
+      function element(operation: RespondAdmission['operation'], initialRequest: DataRequestDetail | null = request, slug = requestId) {
+        return (
+          <RespondContinuity.Provider value={{ ...admission, operation }}>
+            <DataRequestDetailClient slug={slug} initialRequest={initialRequest} />
+          </RespondContinuity.Provider>
+        );
+      }
+      async function mount(operation: RespondAdmission['operation'] = 'start', initialRequest: DataRequestDetail | null = request) {
+        let view!: ReturnType<typeof render>;
+        await act(async () => { view = render(element(operation, initialRequest)); });
+        return view;
+      }
+      return { request, grant, admission, authorization, mount, element, expire: () => { now = grant.expiresAt; } };
+    }
+
+    it('reopens an empty anonymous form and restores exact edits on same-tab replacement and eligible handoff', async () => {
+      mocks.auth.user = null;
+      mocks.auth.isAuthenticated = false;
+      const f = admitted(null);
+      let view = await f.mount();
+      fireEvent.click(screen.getByRole('button', { name: 'Respond' }));
+      view.unmount();
+      view = await f.mount('restore');
+      expect(field('Proposal')).toHaveProperty('value', '');
+      expect(screen.queryByRole('button', { name: 'Submit Response' })).toBeNull();
+      expect(screen.getByRole('link', { name: 'Log in to Respond' }).getAttribute('href'))
+        .toBe(`/login?redirect=${encodeURIComponent(`/requests/${requestId}`)}`);
+      edit('Proposal', '  España 中文 synthetic dataset 🧪\n');
+      edit('Timeline', '  2 weeks  ');
+      edit('Proposed Price (USD)', '00125.');
+      const raw = sessionStorage.getItem(slot)!;
+      expect(JSON.parse(raw)).toEqual({ version: 1, credential: f.admission.credential, nonce: expect.any(String), ciphertext: expect.any(String) });
+      expect(raw).not.toMatch(/España|synthetic dataset|00125\.|2 weeks|2d2d2d2d/);
+      expect(sessionStorage.length).toBe(1);
+      expect(localStorage.length).toBe(0);
+      view.unmount();
+
+      mocks.auth.user = seller;
+      mocks.auth.isAuthenticated = true;
+      f.grant.accountId = seller.id;
+      f.grant.sessionGeneration = 'session-2';
+      f.admission.authOwner = advanceAuthSessionOwner(false);
+      await f.mount('restore', null);
+      expect(field('Proposal')).toHaveProperty('value', '  España 中文 synthetic dataset 🧪\n');
+      expect(field('Timeline')).toHaveProperty('value', '  2 weeks  ');
+      expect(field('Proposed Price (USD)')).toHaveProperty('value', '00125.');
+      expect(mocks.submitDataRequestResponse).not.toHaveBeenCalled();
+      edit('Proposed Price (USD)', '00125.00');
+      mocks.submitDataRequestResponse.mockImplementation(async () => ({ ...keyedQuote(), request_id: requestId }));
+      fireEvent.click(submit());
+      await screen.findByText('Quote recorded');
+      expect(mocks.submitDataRequestResponse).toHaveBeenCalledTimes(1);
+      expect(mocks.submitDataRequestResponse.mock.calls[0][1]).toMatchObject({
+        proposal: 'España 中文 synthetic dataset 🧪', proposed_price: 125, proposed_timeline: '2 weeks',
+      });
+      expect(screen.queryByRole('textbox', { name: 'Proposal' })).toBeNull();
+    });
+
+    it('recovers a buyer-only draft through refusal without issuing a command', async () => {
+      mocks.auth.user = { ...seller, role: 'buyer' };
+      const f = admitted();
+      const restricted = { ...f.request, response_refusal: 'Complete basic seller setup to send a quote.' };
+      mocks.getDataRequest.mockResolvedValue(restricted);
+      const first = await f.mount('start', restricted);
+      fireEvent.click(screen.getByRole('button', { name: 'Respond' }));
+      fillQuote();
+      edit('Proposed Price (USD)', '.');
+      first.unmount();
+      await f.mount('restore', restricted);
+      expect(screen.getByText(restricted.response_refusal)).toBeTruthy();
+      expect(field('Proposal')).toHaveProperty('value', 'Available dataset for review');
+      expect(field('Proposed Price (USD)')).toHaveProperty('value', '.');
+      expect(submit().disabled).toBe(true);
+      fireEvent.submit(submit().form!);
+      expect(mocks.submitDataRequestResponse).not.toHaveBeenCalled();
+    });
+
+    it('seals before dispatch, restores concurrent edits and reconciles a late exact quote after empty reads and a retry refusal', async () => {
+      const f = admitted();
+      const first = await f.mount();
+      fireEvent.click(screen.getByRole('button', { name: 'Respond' }));
+      fillQuote();
+      edit('Proposed Price (USD)', '00125.00');
+      const beforeSubmit = sessionStorage.getItem(slot);
+      const lost = deferred<never>();
+      mocks.submitDataRequestResponse.mockImplementationOnce(() => {
+        expect(sessionStorage.getItem(slot)).not.toBe(beforeSubmit);
+        return lost.promise;
+      });
+      fireEvent.click(submit());
+      const original = mocks.submitDataRequestResponse.mock.calls[0][1];
+      first.unmount();
+      const second = await f.mount('restore', null);
+      expect(await screen.findByText(/original submission remains unconfirmed/)).toBeTruthy();
+      expect(mocks.submitDataRequestResponse).toHaveBeenCalledTimes(1);
+      fireEvent.click(screen.getByRole('button', { name: 'Check saved quotes' }));
+      await waitFor(() => expect(submit().disabled).toBe(false));
+      expect(mocks.submitDataRequestResponse).toHaveBeenCalledTimes(1);
+
+      const refusedRetry = deferred<never>();
+      mocks.submitDataRequestResponse.mockReturnValueOnce(refusedRetry.promise);
+      fireEvent.click(submit());
+      expect(mocks.submitDataRequestResponse.mock.calls[1][1]).toEqual(original);
+      edit('Proposal', 'A different unsent dataset proposal');
+      edit('Proposed Price (USD)', '125.');
+      edit('Timeline', '  later  ');
+      await act(async () => refusedRetry.reject(responseFailure(429, { code: 'llm_budget_exhausted' })));
+      expect(screen.getByText(/refused the retry.*remains unconfirmed/)).toBeTruthy();
+      second.unmount();
+      await f.mount('restore');
+      expect(field('Proposal')).toHaveProperty('value', 'A different unsent dataset proposal');
+      expect(field('Proposed Price (USD)')).toHaveProperty('value', '125.');
+      expect(field('Timeline')).toHaveProperty('value', '  later  ');
+      expect(submit().disabled).toBe(true);
+      fireEvent.submit(submit().form!);
+      const exact = { ...keyedQuote(), request_id: requestId, proposal: 'Mediated original proposal' };
+      for (const invalid of [
+        [{ ...exact, responder_id: owner.id }],
+        [{ ...exact, request_id: connectorDraftId }],
+        [{ ...exact, client_response_id: null }],
+        [{ ...exact, id: 'malformed' }],
+        [exact, exact],
+      ]) {
+        mocks.getDataRequestResponses.mockResolvedValue(invalid);
+        await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Check saved quotes' })); });
+        expect(screen.queryByText('Quote recorded')).toBeNull();
+        expect(submit().disabled).toBe(true);
+      }
+      mocks.getDataRequestResponses.mockResolvedValue([exact]);
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Check saved quotes' })); });
+      expect(screen.getByText('Quote recorded')).toBeTruthy();
+      expect(screen.queryByText('0 responses')).toBeNull();
+      expect(field('Proposal')).toHaveProperty('value', 'A different unsent dataset proposal');
+      expect(mocks.submitDataRequestResponse).toHaveBeenCalledTimes(2);
+      expect(document.documentElement.outerHTML).not.toContain(original.client_response_id);
+      expect(sessionStorage.getItem(slot)).not.toContain(original.client_response_id);
+      await act(async () => lost.reject(new Error('Lost original acknowledgement')));
+    });
+
+    it.each([
+      ['normalized-equivalent', '  Available dataset for review\n', '00125.00', '  2 weeks  '],
+      ['different', 'An independently edited dataset proposal', '130.', '  next week  '],
+    ])('keeps a confirmation and %s edits through remount and delayed readback', async (_, proposal, price, timeline) => {
+      const f = admitted();
+      const first = await f.mount();
+      fireEvent.click(screen.getByRole('button', { name: 'Respond' }));
+      fillQuote();
+      const pending = deferred<DataRequestResponse>();
+      mocks.submitDataRequestResponse.mockReturnValueOnce(pending.promise);
+      fireEvent.click(submit());
+      const key = mocks.submitDataRequestResponse.mock.calls[0][1].client_response_id;
+      edit('Proposal', proposal);
+      edit('Proposed Price (USD)', price);
+      edit('Timeline', timeline);
+      const exact = { ...keyedQuote(), request_id: requestId, responder_id: seller.id, proposal: 'The saved mediated quote' };
+      await act(async () => pending.resolve(exact));
+      expect(screen.getByText('The saved mediated quote')).toBeTruthy();
+
+      first.unmount();
+      const restored = await f.mount('restore');
+      expect(screen.getByText('Quote recorded')).toBeTruthy();
+      expect(screen.queryByText('The saved mediated quote')).toBeNull();
+      expect(field('Proposal')).toHaveProperty('value', proposal);
+      expect(field('Proposed Price (USD)')).toHaveProperty('value', price);
+      expect(field('Timeline')).toHaveProperty('value', timeline);
+      expect(submit().disabled).toBe(true);
+      fireEvent.submit(submit().form!);
+      for (const row of [
+        { ...exact, responder_id: owner.id },
+        { ...exact, request_id: connectorDraftId },
+        { ...exact, client_response_id: crypto.randomUUID() },
+        exact,
+      ]) {
+        mocks.getDataRequestResponses.mockResolvedValue([row]);
+        await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Check saved quotes' })); });
+        expect(Boolean(screen.queryByText('The saved mediated quote'))).toBe(row === exact);
+        expect(submit().disabled).toBe(true);
+      }
+      expect(field('Proposal')).toHaveProperty('value', proposal);
+      expect(mocks.submitDataRequestResponse).toHaveBeenCalledTimes(1);
+      expect(document.documentElement.outerHTML).not.toContain(key);
+      expect(sessionStorage.getItem(slot)).not.toContain(key);
+
+      restored.unmount();
+      mocks.getDataRequestResponses.mockResolvedValue([]);
+      mocks.auth.user = { ...seller, id: 'supplier-2' };
+      f.grant.accountId = mocks.auth.user.id;
+      f.admission.authOwner = advanceAuthSessionOwner(false);
+      const otherSeller = await f.mount('restore');
+      expect(screen.queryByText('Quote recorded')).toBeNull();
+      expect(screen.queryByRole('textbox', { name: 'Proposal' })).toBeNull();
+      otherSeller.unmount();
+
+      mocks.auth.user = seller;
+      f.grant.accountId = seller.id;
+      f.admission.authOwner = advanceAuthSessionOwner(false);
+      Object.assign(f.grant.scope, {
+        resourceId: connectorDraftId, destination: `/requests/${connectorDraftId}`,
+      });
+      const otherRequest = { ...f.request, id: connectorDraftId };
+      mocks.getDataRequest.mockResolvedValue(otherRequest);
+      await act(async () => { render(f.element('restore', otherRequest, connectorDraftId)); });
+      expect(screen.queryByText('Quote recorded')).toBeNull();
+      expect(screen.queryByRole('textbox', { name: 'Proposal' })).toBeNull();
+      expect(mocks.submitDataRequestResponse).toHaveBeenCalledTimes(1);
+    });
+
+    it.each(['authenticated start', 'anonymous handoff'])('binds an unsent draft to the first seller after %s', async origin => {
+      const anonymous = origin === 'anonymous handoff';
+      if (anonymous) {
+        mocks.auth.user = null;
+        mocks.auth.isAuthenticated = false;
+      }
+      const f = admitted(anonymous ? null : seller.id);
+      const first = await f.mount();
+      fireEvent.click(screen.getByRole('button', { name: 'Respond' }));
+      fillQuote();
+      first.unmount();
+
+      async function switchAccount(account: User | null) {
+        mocks.auth.user = account;
+        mocks.auth.isAuthenticated = account !== null;
+        f.grant.accountId = account?.id ?? null;
+        f.grant.sessionGeneration += '-next';
+        f.admission.authOwner = advanceAuthSessionOwner(false);
+        return f.mount('restore');
+      }
+      const original = await switchAccount(seller);
+      expect(field('Proposal')).toHaveProperty('value', 'Available dataset for review');
+      const sealed = sessionStorage.getItem(slot);
+      expect(sealed).not.toContain(seller.id);
+      original.unmount();
+      for (const account of [{ ...seller, id: 'supplier-2' }, null]) {
+        const denied = await switchAccount(account);
+        expect(screen.getByText('Draft recovery is unavailable for this visit.')).toBeTruthy();
+        expect(screen.queryByRole('textbox', { name: 'Proposal' })).toBeNull();
+        expect(sessionStorage.getItem(slot)).toBe(sealed);
+        denied.unmount();
+      }
+      await switchAccount(seller);
+      expect(field('Proposal')).toHaveProperty('value', 'Available dataset for review');
+      expect(mocks.submitDataRequestResponse).not.toHaveBeenCalled();
+    });
+
+    it('withholds a legacy edited draft with ambiguous ownership', async () => {
+      const f = admitted(null);
+      const { options, credential, key } = f.admission;
+      const old = openCheckpoint(options, 'start', credential, key);
+      if (old.status !== 'ready') throw new Error(old.status);
+      expect(old.checkpoint.accept({
+        type: 'edit-response',
+        draft: { proposal: 'Private draft from before account binding', proposedPrice: '', timeline: '', open: true },
+      }).status).toBe('accepted');
+      old.checkpoint.release();
+      const sealed = sessionStorage.getItem(slot);
+
+      f.grant.accountId = seller.id;
+      await f.mount('restore');
+      expect(screen.getByText('Draft recovery is unavailable for this visit.')).toBeTruthy();
+      expect(screen.queryByRole('textbox', { name: 'Proposal' })).toBeNull();
+      expect(sessionStorage.getItem(slot)).toBe(sealed);
+      expect(mocks.submitDataRequestResponse).not.toHaveBeenCalled();
+    });
+
+    it.each(['read', 'edit'] as const)('expires an idle draft at a shorter deadline observed during %s', async operation => {
+      vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+      const f = admitted();
+      f.admission.options.now = Date.now;
+      if (operation === 'read') mocks.getDataRequestResponses.mockRejectedValue(new Error('Offline'));
+      await f.mount();
+      fireEvent.click(screen.getByRole('button', { name: 'Respond' }));
+      fillQuote();
+      const oldGrant = { ...f.grant };
+      f.grant.expiresAt = Date.now() + 500;
+      if (operation === 'read') {
+        await act(async () => {
+          fireEvent.click(screen.getByRole('button', { name: 'Check saved quotes' }));
+        });
+      } else {
+        // The authorization cut changes between the read and accept in this edit.
+        f.authorization.mockReturnValueOnce(oldGrant);
+        edit('Timeline', 'Updated before expiry');
+        expect(field('Timeline')).toHaveProperty('value', 'Updated before expiry');
+      }
+      act(() => vi.advanceTimersByTime(499));
+      expect(field('Proposal')).toHaveProperty('value', 'Available dataset for review');
+      act(() => vi.advanceTimersByTime(1));
+      expect(screen.queryByRole('textbox', { name: 'Proposal' })).toBeNull();
+      expect(screen.getByText('Draft recovery is unavailable for this visit.')).toBeTruthy();
+      expect(sessionStorage.getItem(slot)).toBeNull();
+      expect(mocks.submitDataRequestResponse).not.toHaveBeenCalled();
+    });
+
+    it('clears the old timer when a new admission replaces its handle', async () => {
+      vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+      const fakeTimers = { setTimeout, clearTimeout };
+      const setTimer = vi.fn(setTimeout);
+      const clearTimer = vi.fn(clearTimeout);
+      Object.assign(globalThis, { setTimeout: setTimer, clearTimeout: clearTimer });
+      try {
+        const first = admitted();
+        first.admission.options.now = Date.now;
+        first.grant.expiresAt = Date.now() + 500;
+        const view = await first.mount();
+        fireEvent.click(screen.getByRole('button', { name: 'Respond' }));
+        fillQuote();
+        const oldTimer = setTimer.mock.results[setTimer.mock.calls.findIndex(([, delay]) => delay === 500)]?.value;
+        expect(oldTimer).toBeDefined();
+        const replacement = admitted();
+        replacement.admission.options.now = Date.now;
+        replacement.grant.scope.flowId = 'replacement';
+        await act(async () => { view.rerender(replacement.element('start')); });
+        expect(clearTimer).toHaveBeenCalledWith(oldTimer);
+        fireEvent.click(screen.getByRole('button', { name: 'Respond' }));
+        edit('Proposal', 'Private replacement draft');
+        const calls = first.authorization.mock.calls.length;
+        act(() => vi.advanceTimersByTime(500));
+        expect(first.authorization).toHaveBeenCalledTimes(calls);
+        expect(field('Proposal')).toHaveProperty('value', 'Private replacement draft');
+        expect(sessionStorage.getItem('ai-market:continuity:replacement')).not.toBeNull();
+        expect(mocks.submitDataRequestResponse).not.toHaveBeenCalled();
+        const replacementTimer = setTimer.mock.results[setTimer.mock.calls.findIndex(([, delay]) => delay === 60_000)]?.value;
+        expect(replacementTimer).toBeDefined();
+        view.unmount();
+        expect(clearTimer).toHaveBeenCalledWith(replacementTimer);
+      } finally {
+        Object.assign(globalThis, fakeTimers);
+      }
+    });
+
+    it.each(['refused', 'conflict'] as const)('restores a %s outcome without implicit dispatch', async outcome => {
+      const f = admitted();
+      const view = await f.mount();
+      fireEvent.click(screen.getByRole('button', { name: 'Respond' }));
+      fillQuote();
+      mocks.submitDataRequestResponse.mockRejectedValueOnce(outcome === 'refused'
+        ? responseFailure(403, 'Complete basic seller setup') : responseFailure(409, 'client_response_id conflict'));
+      await act(async () => { fireEvent.click(submit()); });
+      const original = mocks.submitDataRequestResponse.mock.calls[0][1];
+      view.unmount();
+      if (outcome === 'conflict') {
+        mocks.getDataRequestResponses.mockResolvedValue([{ ...keyedQuote(), request_id: requestId }]);
+      }
+      await f.mount('restore');
+      expect(field('Proposal')).toHaveProperty('value', original.proposal);
+      expect(screen.queryByText('Quote recorded')).toBeNull();
+      expect(mocks.submitDataRequestResponse).toHaveBeenCalledTimes(1);
+      edit('Proposal', 'A corrected synthetic quote with more detail');
+      if (outcome === 'conflict') {
+        expect(submit().disabled).toBe(true);
+        fireEvent.submit(submit().form!);
+        expect(mocks.submitDataRequestResponse).toHaveBeenCalledTimes(1);
+      } else {
+        expect(submit().disabled).toBe(false);
+        mocks.submitDataRequestResponse.mockImplementation(async () => ({ ...keyedQuote(), request_id: requestId }));
+        fireEvent.click(submit());
+        await screen.findByText('Quote recorded');
+        expect(mocks.submitDataRequestResponse.mock.calls[1][1].client_response_id).not.toBe(original.client_response_id);
+      }
+    });
+
+    it('preserves the prior sealed revision on quota failure and refuses to dispatch without a successful seal', async () => {
+      const f = admitted();
+      const view = await f.mount();
+      fireEvent.click(screen.getByRole('button', { name: 'Respond' }));
+      fillQuote();
+      const sealed = sessionStorage.getItem(slot);
+      const quota = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+        throw new DOMException('Storage quota reached', 'QuotaExceededError');
+      });
+      edit('Proposed Price (USD)', '125.');
+      expect(field('Proposed Price (USD)')).toHaveProperty('value', '125');
+      expect(screen.getByText(/checkpoint could not be updated/)).toBeTruthy();
+      fireEvent.submit(submit().form!);
+      expect(mocks.submitDataRequestResponse).not.toHaveBeenCalled();
+      expect(sessionStorage.getItem(slot)).toBe(sealed);
+      view.unmount();
+      quota.mockRestore();
+      await f.mount('restore');
+      expect(field('Proposed Price (USD)')).toHaveProperty('value', '125');
+      expect(mocks.submitDataRequestResponse).not.toHaveBeenCalled();
+    });
+
+    it.each(['expiry', 'revocation', 'owner change', 'other resource'] as const)('withholds private state after %s', async loss => {
+      const f = admitted();
+      const view = await f.mount();
+      fireEvent.click(screen.getByRole('button', { name: 'Respond' }));
+      fillQuote();
+      await act(async () => {
+        if (loss === 'expiry') f.expire();
+        if (loss === 'revocation') f.authorization.mockReturnValue({ status: 'revoked' });
+        if (loss === 'owner change') advanceAuthSessionOwner(false);
+        if (loss === 'other resource') mocks.getDataRequest.mockResolvedValue({ ...f.request, id: connectorDraftId });
+        if (loss === 'other resource') view.rerender(f.element('restore', null, connectorDraftId));
+        else document.dispatchEvent(new Event('visibilitychange'));
+      });
+      expect(screen.queryByRole('textbox', { name: 'Proposal' })).toBeNull();
+      expect(await screen.findByText('Draft recovery is unavailable for this visit.')).toBeTruthy();
+      view.unmount();
+      await f.mount('restore', loss === 'other resource' ? null : f.request);
+      expect(screen.queryByRole('textbox', { name: 'Proposal' })).toBeNull();
+      expect(mocks.submitDataRequestResponse).not.toHaveBeenCalled();
+      if (loss === 'expiry' || loss === 'revocation') expect(sessionStorage.getItem(slot)).toBeNull();
+    });
+  });
 
   it.each(['owner', 'refused supplier'])('waits for the authenticated %s projection before Check or Submit', async projection => {
     const publicRequest = makeOwnerRequest({ buyer_id: '' });

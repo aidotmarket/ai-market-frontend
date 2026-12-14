@@ -41,7 +41,7 @@ type Grant = {
 type Authorization = Grant | { status: 'expired' | 'revoked' | 'unavailable' };
 type TabStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
 
-type Options = {
+export type CheckpointOptions = {
   storage: TabStorage;
   scope: FlowScope;
   /** Read the current server decision for this scope and credential. The adapter
@@ -63,6 +63,7 @@ type ReadResult =
   | { status: 'conflict' | 'unavailable' };
 
 type Checkpoint = {
+  deadline: () => number;
   read: () => ReadResult;
   accept: (action: Action) => { status: 'accepted'; snapshot: Snapshot } | { status: Failure };
   discard: () => ReadResult;
@@ -172,7 +173,7 @@ function seal(snapshot: Snapshot, grant: Grant, key: Uint8Array):
 type CleanupResult = { status: 'cleared' | 'denied' | 'storage-failed' | 'invalid-checkpoint' };
 
 /** Remove a retired scope on boot without opening the sealed checkpoint. */
-export function clearRetiredCheckpoint(options: Options, credential: string): CleanupResult {
+export function clearRetiredCheckpoint(options: CheckpointOptions, credential: string): CleanupResult {
   const { storage, scope, authorization, now = Date.now } = options;
   if (!validScope(scope) || !hexCredential.test(credential)) return { status: 'denied' };
   try {
@@ -202,7 +203,7 @@ function removeByCredential(storage: TabStorage, scope: FlowScope, credential: s
 /** The server must issue the per-flow key and a random 32-byte credential. This layer
  * consumes current server authorization and has no path that mints or renews it. */
 export function openCheckpoint(
-  options: Options,
+  options: CheckpointOptions,
   operation: 'start' | 'restore',
   credential: string,
   serverKey: Uint8Array,
@@ -253,6 +254,10 @@ export function openCheckpoint(
         bytes.fill(0);
       }
       if (!isSnapshot(decoded, scope.kind)) return { status: 'invalid-checkpoint' };
+      if (decoded.kind === 'respond') {
+        const accountId = decoded.accountId ?? decoded.submission?.accountId;
+        if (accountId !== undefined && accountId !== initialGrant.accountId) return { status: 'denied' };
+      }
       if (decoded.revision < grant.minimumRevision) return { status: 'conflict' };
       if (now() >= deadline) return { status: 'expired' };
       state = interruptOnRestore(decoded);
@@ -263,6 +268,9 @@ export function openCheckpoint(
     if (raw !== null) return { status: 'exists' };
     if (grant.minimumRevision > 0) return { status: 'conflict' };
     state = initialSnapshot(scope.kind);
+    if (state.kind === 'respond' && initialGrant.accountId !== null) {
+      state = { ...state, accountId: initialGrant.accountId };
+    }
     const sealed = seal(state, initialGrant, serverKey);
     if (sealed.status !== 'sealed') return { status: sealed.status };
     try {
@@ -417,6 +425,10 @@ export function openCheckpoint(
     if (status !== 'active' || !snapshot) {
       return { status: status === 'active' ? 'conflict' : status };
     }
+    if ((action.type === 'bind-response' && action.accountId !== initialGrant.accountId)
+      || (action.type === 'dispatch-response' && action.submission.accountId !== initialGrant.accountId)) {
+      return { status: 'invalid-transition' };
+    }
     const next = applyAction(snapshot, action);
     if (!next || !isSnapshot(next, scope.kind)) return { status: 'invalid-transition' };
     try {
@@ -451,6 +463,7 @@ export function openCheckpoint(
   return {
     status: 'ready',
     checkpoint: {
+      deadline: () => deadline,
       read,
       accept,
       release: () => retire('released'),
