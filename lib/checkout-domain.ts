@@ -38,13 +38,29 @@ export function checkoutErrorCode(error: unknown): string | undefined {
   if (detail && typeof detail === 'object' && 'code' in detail && typeof detail.code === 'string') return detail.code;
 }
 
+export function checkoutOrderRefusalCode(error: unknown) {
+  if ((error as { response?: { status?: number } })?.response?.status !== 409) return;
+  const code = checkoutErrorCode(error);
+  switch (code) {
+    case 'STALE_ORDER_NEEDS_RECONCILIATION':
+    case 'CHECKOUT_REVIEW_REQUIRED':
+    case 'CHECKOUT_ALREADY_IN_PROGRESS':
+      return code;
+  }
+}
+
 /** Only explicit domain outcomes can release a possibly reserved purchase claim. */
-export function checkoutOutcome(error: unknown): 'retry' | 'auth' | 'operator' | 'terminal' | 'rejected' {
+export function checkoutOutcome(error: unknown): 'retry' | 'auth' | 'operator' | 'order-blocked' | 'terminal' | 'rejected' {
   const status = (error as { response?: { status?: number } })?.response?.status;
   const code = checkoutErrorCode(error);
   // Platform terms are checked before any purchase reservation.
   if (status === 403 && code === 'TERMS_ACCEPTANCE_REQUIRED') return 'rejected';
   if (status === 401 || status === 403) return 'auth';
+  const orderRefusal = checkoutOrderRefusalCode(error);
+  if (orderRefusal) {
+    // Keep the accepted claim for an existing order. Fresh review supersedes the old consent.
+    return orderRefusal === 'CHECKOUT_REVIEW_REQUIRED' ? 'rejected' : 'order-blocked';
+  }
   if (code === 'CHECKOUT_OPERATOR_RECONCILIATION_REQUIRED') return 'operator';
   if (status === 409 && ['CHECKOUT_FAILED', 'CHECKOUT_PAYMENT_CONFLICT', 'CHECKOUT_REFUNDED', 'CHECKOUT_TERMINAL'].includes(code || '')) return 'terminal';
   // These checks run only after the backend has found no existing attempt.

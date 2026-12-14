@@ -801,6 +801,69 @@ describe('connector checkout handoff and domain purchase', () => {
     return result;
   }
 
+  const orderRefusals = [
+    {
+      detail: { code: 'STALE_ORDER_NEEDS_RECONCILIATION', message: 'An earlier checkout needs payment reconciliation.' },
+      message: 'An earlier order needs to be checked before checkout can continue. Check its status in My Purchases.',
+      label: 'My Purchases',
+      href: '/dashboard/orders',
+    },
+    {
+      detail: { code: 'CHECKOUT_REVIEW_REQUIRED' },
+      message: 'Return to the current listing to review the latest terms and accept them again before continuing.',
+      label: 'Review the current listing',
+      href: '/listings/listing',
+    },
+    {
+      detail: { code: 'CHECKOUT_ALREADY_IN_PROGRESS' },
+      message: 'A checkout is already in progress for this listing. Check its status in My Purchases.',
+      label: 'My Purchases',
+      href: '/dashboard/orders',
+    },
+  ];
+
+  describe.each([true, false])('order refusals with checkout domain enabled=%s', enabled => {
+    it.each(orderRefusals)('shows fixed copy and a first-party link for $detail.code', async ({ detail, message, label, href }) => {
+      vi.stubEnv('NEXT_PUBLIC_CHECKOUT_DOMAIN_SERVICE_ENABLED', String(enabled));
+      const currentPath = '/listings/listing?version=earlier';
+      window.history.replaceState({}, '', currentPath);
+      vi.mocked(createCheckout).mockRejectedValue(error(409, detail));
+      const view = await accept();
+
+      expect(await screen.findAllByText(message)).toHaveLength(2);
+      expect(screen.getByRole('link', { name: label }).getAttribute('href')).toBe(href);
+      expect(screen.queryByText(detail.code)).toBeNull();
+      expect(screen.queryByText('An earlier checkout needs payment reconciliation.')).toBeNull();
+      expect(screen.queryByRole('button', { name: /retry checkout|continue to payment/i })).toBeNull();
+      expect(createCheckout).toHaveBeenCalledOnce();
+      expect(window.location.pathname + window.location.search).toBe(currentPath);
+
+      const replay = sessionStorage.getItem(checkoutReplayKey('buyer-1', props.listingId));
+      if (enabled && detail.code !== 'CHECKOUT_REVIEW_REQUIRED') expect(replay).toContain('Ada Buyer');
+      else expect(replay).toBeNull();
+
+      if (detail.code === 'CHECKOUT_REVIEW_REQUIRED') {
+        view.rerender(<ToastProvider><BuyButton {...props} versionId="current-version" /></ToastProvider>);
+        const authority = screen.getByRole<HTMLInputElement>('checkbox', { name: 'Confirm licence authority' });
+        await waitFor(() => expect(authority.disabled).toBe(false));
+        expect(authority.checked).toBe(false);
+        expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Accept and continue to payment' }).disabled).toBe(true);
+        expect(createCheckout).toHaveBeenCalledOnce();
+      }
+    });
+  });
+
+  it('blocks another payment attempt after a canonical checkout refusal without a licence form', async () => {
+    vi.stubEnv('NEXT_PUBLIC_CHECKOUT_DOMAIN_SERVICE_ENABLED', 'false');
+    vi.mocked(createCheckout).mockRejectedValue(error(409, { code: 'CHECKOUT_ALREADY_IN_PROGRESS' }));
+    await renderBuyer(<ToastProvider><BuyButton {...props} licenseDetails={undefined} /></ToastProvider>);
+    fireEvent.click(screen.getByRole('button', { name: 'Buy Now - $20.00' }));
+    const link = await screen.findByRole('link', { name: 'My Purchases' });
+    expect(link.getAttribute('href')).toBe('/dashboard/orders');
+    expect(screen.queryByRole('button', { name: /buy now/i })).toBeNull();
+    expect(createCheckout).toHaveBeenCalledOnce();
+  });
+
   it.each([true, false])('submits a purchase directly for an enrolled company user (handoff %s)', async handoff => {
     useAuthStore.setState({ user: { id: 'buyer-1', sso_enforced: true, totp_enabled: true } as never });
     vi.mocked(createCheckout).mockRejectedValue(error(503, 'CHECKOUT_PROCESSING'));

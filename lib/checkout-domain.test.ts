@@ -44,10 +44,29 @@ it.each([
   [403, 'FIRST_PARTY_SESSION_REQUIRED'],
   [403, 'SELLER_TERMS_ACCEPTANCE_PENDING'],
   [403, 'UNKNOWN_CODE'],
+  [403, 'STALE_ORDER_NEEDS_RECONCILIATION'],
   [403, undefined],
   [401, 'TERMS_ACCEPTANCE_REQUIRED'],
+  [401, 'CHECKOUT_REVIEW_REQUIRED'],
+  [401, 'CHECKOUT_ALREADY_IN_PROGRESS'],
   [401, 'FIRST_PARTY_SESSION_REQUIRED'],
   [401, undefined],
 ])('preserves auth for status %s and code %s', (status, code) => {
   expect(checkoutOutcome({ response: { status, data: { detail: { code } } } })).toBe('auth');
 });
+
+it.each([
+  ['STALE_ORDER_NEEDS_RECONCILIATION', 'order-blocked'],
+  ['CHECKOUT_ALREADY_IN_PROGRESS', 'order-blocked'],
+  ['CHECKOUT_REVIEW_REQUIRED', 'rejected'],
+  ['ACTIVE_ORDER', 'rejected'],
+  ['UNKNOWN_CODE', 'retry'],
+])('classifies a 409 with nested detail code %s as %s', (code, outcome) => {
+  expect(checkoutOutcome({ response: { status: 409, data: { detail: { code } } } })).toBe(outcome);
+});
+
+it.each(['STALE_ORDER_NEEDS_RECONCILIATION', 'CHECKOUT_REVIEW_REQUIRED', 'CHECKOUT_ALREADY_IN_PROGRESS'])(
+  'keeps a 503 retryable even when it contains %s', code => {
+    expect(checkoutOutcome({ response: { status: 503, data: { detail: { code } } } })).toBe('retry');
+  },
+);

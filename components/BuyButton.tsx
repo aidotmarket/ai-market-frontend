@@ -7,7 +7,7 @@ import Link from 'next/link';
 import { useAuthStore } from '@/store/auth';
 import { useToast } from '@/components/Toast';
 import { createCheckout, type DomainCheckoutOptions } from '@/api/checkout';
-import { checkoutBlock, checkoutDestination, checkoutDomainEnabled, checkoutErrorCode, checkoutOutcome, checkoutWebPath, paymentUrl } from '@/lib/checkout-domain';
+import { checkoutBlock, checkoutDestination, checkoutDomainEnabled, checkoutErrorCode, checkoutOrderRefusalCode, checkoutOutcome, checkoutWebPath, paymentUrl } from '@/lib/checkout-domain';
 import { getMyOrders } from '@/api/orders';
 import { formatPrice } from '@/lib/format';
 import { validateRedirect } from '@/lib/redirect';
@@ -101,7 +101,7 @@ export default function BuyButton({
   useEffect(() => {
     setAuthorityConfirmed(false);
     setLicenseVerified(false);
-    setCheckoutRefusal(previous => domainEnabled && previous?.blocked ? previous : null);
+    setCheckoutRefusal(previous => previous?.orderAction || (domainEnabled && previous?.blocked) ? previous : null);
   }, [domainEnabled, licenseDetails?.sha256, licenseDetails?.covenant_sha256, licenseDetails?.rider_sha256]);
 
   useEffect(() => {
@@ -251,10 +251,11 @@ export default function BuyButton({
       if (err instanceof AxiosError) {
         const refusal = parseCheckoutRefusal(err, domainEnabled, window.location.pathname);
         setCheckoutRefusal(refusal);
+        if (refusal.orderAction === 'review') setAuthorityConfirmed(false);
         if (outcome === 'terminal' || outcome === 'rejected') {
           clearCheckoutReplay(requestIdentity);
           acceptedRequest.current = null;
-          if (!refusal.blocked) setProcessingIdentity(null);
+          if (!refusal.blocked || refusal.orderAction === 'review') setProcessingIdentity(null);
         }
         toast(refusal.message, 'error');
       } else {
@@ -285,6 +286,18 @@ export default function BuyButton({
   const acceptanceComplete = !licenseDetails || (
     licenseVerified && typedName.trim() && signerTitle.trim() && businessLegalName.trim() &&
     /^[A-Za-z]{2}$/.test(jurisdiction.trim()) && authorityConfirmed
+  );
+
+  if (checkoutRefusal?.orderAction) return (
+    <div role="alert" className="rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-800">
+      <p>{checkoutRefusal.message}</p>
+      {checkoutRefusal.orderAction === 'review' ? (
+        // A full navigation also refreshes the listing when its URL has not changed.
+        <a href={`/listings/${encodeURIComponent(slug || listingId)}`} className="mt-2 inline-block font-medium underline">Review the current listing</a>
+      ) : (
+        <Link href="/dashboard/orders" className="mt-2 inline-block font-medium underline">My Purchases</Link>
+      )}
+    </div>
   );
 
   if (domainEnabled && processingIdentity === requestIdentity) return <div className="space-y-4">
@@ -402,6 +415,7 @@ export interface CheckoutRefusal {
   webPath?: string;
   blocked?: boolean;
   linkLabel?: string;
+  orderAction?: 'review' | 'purchases';
 }
 
 /** No authoritative rejection: preserve the original claim and frozen acceptance. */
@@ -436,6 +450,16 @@ export function parseCheckoutRefusal(error: AxiosError, domainEnabled = checkout
   const data = error.response?.data as { detail?: unknown } | undefined;
   const detail = data?.detail;
   if (isLegacyActionAuthError(error)) return { code: checkoutErrorCode(error) || 'REAUTH_REQUIRED', message: ACTION_AUTH_REFRESH };
+  const orderCode = checkoutOrderRefusalCode(error);
+  if (orderCode) {
+    const messages = {
+      STALE_ORDER_NEEDS_RECONCILIATION: 'An earlier order needs to be checked before checkout can continue. Check its status in My Purchases.',
+      CHECKOUT_REVIEW_REQUIRED: 'Return to the current listing to review the latest terms and accept them again before continuing.',
+      CHECKOUT_ALREADY_IN_PROGRESS: 'A checkout is already in progress for this listing. Check its status in My Purchases.',
+    };
+    return { code: orderCode, message: messages[orderCode], blocked: true,
+      orderAction: orderCode === 'CHECKOUT_REVIEW_REQUIRED' ? 'review' : 'purchases' };
+  }
   if (domainEnabled) {
     const outcome = checkoutOutcome(error);
     if (outcome === 'auth') return { code: checkoutErrorCode(error) || 'FIRST_PARTY_SESSION_REQUIRED',
