@@ -71,7 +71,8 @@ function isPreReservationRefusal(error: unknown) {
 function classifyRefusal(error: unknown) {
   const code = checkoutErrorCode(error) ?? '';
   const status = errorStatus(error);
-  if (status === 404 || terminalCodes.includes(code)) return 'terminal';
+  // Both domain endpoints can return 404 UNAVAILABLE when checkout is disabled.
+  if ((status === 404 && code === 'Not Found') || terminalCodes.includes(code)) return 'terminal';
   if (code === 'HANDOFF_PURCHASE_BINDING_CHANGED') return 'binding-changed';
   if (isPreReservationRefusal(error)) return 'correctable';
   return 'transient';
@@ -137,7 +138,7 @@ export default function CheckoutHandoffReview() {
         }
         const correcting = claim.getRefusal() === 'correctable';
         const result = inspection.finish(entries.length > 1 ? { refusal: 'transient' } : { facts: handoff },
-          saved, handoff.checkout_url === null);
+          saved);
         if (handoff.status === 'consumed' && closedStatuses.includes(handoff.checkout_status ?? '')
           && (result === 'checkout' || result === 'order')) clearReplay();
         if (active()) {
@@ -160,10 +161,8 @@ export default function CheckoutHandoffReview() {
         const key = checkoutReplayKey(buyerId, frozen.listingId, frozen.versionId, token);
         saveCheckoutReplay(key, { acceptance: frozen.acceptance });
         let result;
-        let destination: string | null;
         try {
           result = await createCheckout(frozen.listingId, frozen.versionId, frozen.acceptance, { handoffToken: token });
-          destination = result ? checkoutDestination(result) : null;
         } catch (error) {
           operation.finish({ refusal: classifyRefusal(error) });
           const refusal = claim.getRefusal();
@@ -172,11 +171,10 @@ export default function CheckoutHandoffReview() {
           if (active()) setFailure({ visit: view, guidance: handoffGuidance(error, path) });
           return;
         }
-        operation.finish({ facts: result ?? {} }, !!destination);
-        if (active() && destination && operation.result() === 'checkout') {
-          clearCheckoutReplay(key);
-          window.location.href = destination;
-        }
+        operation.finish({ facts: result ?? {} });
+        if (!claim.getAcceptance()) clearCheckoutReplay(key);
+        const destination = active() && operation.result() && result ? checkoutDestination(result) : null;
+        if (destination) window.location.href = destination;
       },
     };
     visit.current = view;
@@ -238,7 +236,7 @@ export default function CheckoutHandoffReview() {
       : <p>Return to the listing to start a new checkout.</p>}</>;
   else if (!data || !access || access === 'unresolved') {
     const unresolved = (saved && refusal !== 'terminal') || access === 'unresolved';
-    content = <><h1>{unresolved && !guidance ? 'Checkout status needs checking' : 'Checkout link unavailable'}</h1>
+    content = <><h1>{unresolved && !guidance && issue?.status !== 404 ? 'Checkout status needs checking' : 'Checkout link unavailable'}</h1>
       {guidancePanel || <p role="alert">{unresolved ? 'Your purchase may have started. Keep checking the same checkout.' : 'Could not check checkout status. Retry the status check.'}</p>}
       {unresolved && <Link href="/dashboard/orders" onClick={guardIdle} onAuxClick={guardIdle}>Check your orders</Link>}
       {checkButton}</>;

@@ -2,9 +2,10 @@ import { sha256 } from '@noble/hashes/sha2.js';
 import { bytesToHex } from '@noble/hashes/utils.js';
 import type { CheckoutHandoff } from '@/api/checkout';
 import type { LicenseAcceptanceFields } from '@/types';
+import { paymentUrl } from './checkout-domain';
 
 type PurchaseIds = Pick<CheckoutHandoff, 'order_id' | 'transaction_id'>;
-type HandoffObservation = Omit<CheckoutHandoff, 'checkout_url'>;
+type PurchaseReceipt = PurchaseIds & Pick<CheckoutHandoff, 'checkout_url'>;
 type Refusal = 'transient' | 'correctable' | 'purchase-lost' | 'binding' | 'terminal';
 type Outcome<T> = { facts: T } | { refusal: Refusal | 'binding-changed' };
 type Access = 'checkout' | 'order' | 'expired' | 'unresolved';
@@ -15,7 +16,7 @@ export interface HandoffAcceptance {
   acceptance: LicenseAcceptanceFields;
 }
 
-function observationTerms(facts: HandoffObservation) {
+function observationTerms(facts: CheckoutHandoff) {
   return [facts.handoff_id, facts.listing_id, facts.version_id, facts.price_cents, facts.currency,
     facts.license_sha256, facts.covenant_sha256, facts.rider_sha256];
 }
@@ -32,7 +33,7 @@ function acceptanceBinding({ listingId, versionId, acceptance }: HandoffAcceptan
 
 type AcceptanceBinding = ReturnType<typeof acceptanceBinding>;
 
-function matchesBinding(binding: AcceptanceBinding, facts: HandoffObservation) {
+function matchesBinding(binding: AcceptanceBinding, facts: CheckoutHandoff) {
   return (Object.keys(binding) as (keyof AcceptanceBinding)[]).every(field => binding[field] === facts[field]);
 }
 
@@ -45,7 +46,13 @@ function matchesIds(known: PurchaseIds, candidate: PurchaseIds, allowMissing = f
   });
 }
 
-export function matchesHandoffAcceptance(saved: HandoffAcceptance, facts: HandoffObservation) {
+function completedAccess(receipt: PurchaseReceipt) {
+  if (!receipt.order_id || !receipt.transaction_id) return;
+  if (receipt.checkout_url === null) return 'order';
+  if (paymentUrl(receipt.checkout_url)) return 'checkout';
+}
+
+export function matchesHandoffAcceptance(saved: HandoffAcceptance, facts: CheckoutHandoff) {
   return matchesBinding(acceptanceBinding(saved), facts);
 }
 
@@ -57,10 +64,9 @@ interface Scope {
   terms?: ReturnType<typeof observationTerms>;
   binding?: AcceptanceBinding;
   consumed: boolean;
-  closed?: HandoffObservation['checkout_status'];
+  closed?: CheckoutHandoff['checkout_status'];
   ids: PurchaseIds;
   refusal?: Refusal;
-  orderOnly: boolean;
   nonPayable: boolean;
   acceptance?: HandoffAcceptance;
 }
@@ -76,7 +82,7 @@ export function createHandoffOperationTracker() {
     const key = bytesToHex(sha256(new TextEncoder().encode(JSON.stringify([buyerId, handoffToken]))));
     const scope: Scope = scopes.get(key) ?? {
       listeners: new Set(), revision: 0, purchaseInterrupted: false, consumed: false,
-      ids: {}, orderOnly: false, nonPayable: false,
+      ids: {}, nonPayable: false,
     };
     scopes.set(key, scope);
     const listener = () => notify();
@@ -130,7 +136,7 @@ export function createHandoffOperationTracker() {
         if (!operation) return;
         const inspection = {
           result: operation.result,
-          finish(outcome: Outcome<HandoffObservation>, saved?: HandoffAcceptance, withoutPayment = false) {
+          finish(outcome: Outcome<CheckoutHandoff>, saved?: HandoffAcceptance) {
             return operation.finish(() => {
               if (saved && !scope.closed && scope.refusal !== 'terminal' && scope.refusal !== 'correctable') {
                 scope.binding ??= acceptanceBinding(saved);
@@ -151,10 +157,11 @@ export function createHandoffOperationTracker() {
               const consumed = facts.status === 'consumed';
               const terminalReceipt = consumed && ['finalised', 'failed', 'refunded', 'payment_conflict'].includes(facts.checkout_status ?? '');
               const bound = !!facts.order_id && !!facts.transaction_id;
+              const orderAfterClosure = scope.nonPayable && consumed && bound;
               if (scope.terms?.some((fact, index) => fact !== terms[index])
                 || (scope.binding && !matchesBinding(scope.binding, facts))
                 || !matchesIds(scope.ids, facts, expired)
-                || (!expired && ((scope.consumed && !consumed) || (scope.closed && !terminalReceipt)))
+                || (!expired && ((scope.consumed && !consumed) || (scope.closed && !terminalReceipt && !orderAfterClosure)))
                 || (scope.closed && scope.closed !== 'finalised' && facts.checkout_status === 'finalised')) {
                 refuse('transient');
                 return;
@@ -180,16 +187,18 @@ export function createHandoffOperationTracker() {
                 if (scope.acceptance) refuse('purchase-lost');
                 return 'unresolved';
               }
-              const nonPayableReceipt = terminalReceipt && facts.checkout_status === 'finalised' && withoutPayment;
-              if (refusal === 'terminal' && (!terminalReceipt || !bound
+              const completion = terminalReceipt && facts.checkout_status === 'finalised' ? completedAccess(facts) : undefined;
+              const nonPayableReceipt = completion === 'order';
+              if (refusal === 'terminal' && ((!terminalReceipt && !orderAfterClosure) || !bound
                 || (facts.checkout_status === 'finalised' && !nonPayableReceipt && !scope.nonPayable))) return;
 
               scope.nonPayable ||= nonPayableReceipt;
-              if (terminalReceipt) scope.closed = facts.checkout_status;
-              if (terminalReceipt) delete scope.acceptance;
+              if (terminalReceipt && bound) {
+                scope.closed = facts.checkout_status;
+                delete scope.acceptance;
+              }
               if (refusal !== 'terminal') delete scope.refusal;
-              scope.orderOnly ||= consumed && !!refusal && terminalReceipt;
-              return refusal === 'terminal' || scope.orderOnly || scope.nonPayable ? 'order' : 'checkout';
+              return refusal === 'terminal' || scope.nonPayable || (terminalReceipt && completion !== 'checkout') ? 'order' : 'checkout';
             });
           },
         };
@@ -203,7 +212,7 @@ export function createHandoffOperationTracker() {
         scope.acceptance = acceptance;
         return {
           result: operation.result,
-          finish(outcome: Outcome<PurchaseIds>, canNavigate = true) {
+          finish(outcome: Outcome<PurchaseReceipt>) {
             operation.finish(() => {
               if ('refusal' in outcome) {
                 const refusal = outcome.refusal;
@@ -217,15 +226,23 @@ export function createHandoffOperationTracker() {
                 refuse('purchase-lost');
                 return;
               }
-              scope.consumed = true;
               scope.ids.order_id ??= outcome.facts.order_id;
               scope.ids.transaction_id ??= outcome.facts.transaction_id;
-              if (!canNavigate || !active || scope.purchaseInterrupted) {
+              const completion = completedAccess(outcome.facts);
+              if (!completion) {
                 refuse('purchase-lost');
                 return;
               }
+              // A successful POST already settles the claim, even when its view cannot leave.
+              scope.consumed = true;
+              scope.closed = 'finalised';
+              scope.nonPayable ||= completion === 'order';
               delete scope.acceptance;
-              return 'checkout';
+              if (!active || scope.purchaseInterrupted) {
+                refuse('transient');
+                return;
+              }
+              return completion;
             });
           },
         };

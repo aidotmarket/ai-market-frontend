@@ -10,6 +10,7 @@ const open = {
 const ids = { order_id: 'order-a', transaction_id: 'transaction-a' };
 const processing = { ...open, ...ids, status: 'consumed', checkout_status: 'provider_unknown' } satisfies CheckoutHandoff;
 const finalised = { ...processing, checkout_status: 'finalised', checkout_url: null } satisfies CheckoutHandoff;
+const payable = { ...finalised, checkout_url: 'https://pay.ai.market/test' };
 const acceptance: HandoffAcceptance = {
   listingId: open.listing_id, versionId: open.version_id, acceptance: {
     accept_license_sha256: open.license_sha256, accept_covenant_sha256: open.covenant_sha256,
@@ -23,7 +24,7 @@ type Review = ReturnType<ReturnType<typeof createHandoffOperationTracker>['openR
 function inspect(review: Review, facts: CheckoutHandoff, saved?: HandoffAcceptance) {
   const operation = review.beginInspection()!;
   expect(operation).toBeDefined();
-  operation.finish({ facts }, saved, facts.checkout_url === null);
+  operation.finish({ facts }, saved);
   return operation;
 }
 
@@ -61,7 +62,7 @@ describe('one operation per handoff claim', () => {
     expect(review.beginPurchase(source, acceptance)).toBeUndefined();
     expect(purchase.result()).toBeUndefined();
 
-    purchase.finish({ facts: ids });
+    purchase.finish({ facts: payable });
     expect(purchase.result()).toBeUndefined();
     expect(review.needsExplicitCheck()).toBe(true);
     expect(inspect(later, { ...finalised, order_id: 'wrong' }).result()).toBeUndefined();
@@ -73,12 +74,12 @@ describe('one operation per handoff claim', () => {
   it('lets an uncontested purchase finish and invalidates it synchronously on the next inspection', () => {
     const { review, source, openReview } = claim();
     const purchase = review.beginPurchase(source, acceptance)!;
-    purchase.finish({ facts: ids });
+    purchase.finish({ facts: payable });
     expect(purchase.result()).toBe('checkout');
     const sibling = openReview();
     const check = sibling.beginInspection()!;
     expect(purchase.result()).toBeUndefined();
-    check.finish({ facts: finalised }, undefined, true);
+    check.finish({ facts: finalised });
     expect(check.result()).toBe('order');
   });
 
@@ -185,11 +186,60 @@ describe('matching receipts', () => {
     const { review, openReview } = claim(processing);
     expect(inspect(review, finalised, acceptance).result()).toBe('order');
     const sibling = openReview();
-    expect(inspect(sibling, processing, acceptance).result()).toBeUndefined();
+    expect(inspect(sibling, processing, acceptance).result()).toBe('order');
     const receipt = inspect(sibling, { ...finalised, checkout_url: 'https://pay.ai.market/test' }, acceptance);
     expect(receipt.result()).toBe('order');
     expect(sibling.getAcceptance()).toBeUndefined();
     expect(sibling.beginPurchase(receipt, acceptance)).toBeUndefined();
+  });
+
+  it('records non-payment before allowing departure and keeps checking the captured terms and IDs', () => {
+    const { review, source, openReview } = claim();
+    const purchase = review.beginPurchase(source, acceptance)!;
+    purchase.finish({ facts: { ...ids, checkout_url: null } });
+    expect(purchase.result()).toBe('order');
+    expect(review.getAcceptance()).toBeUndefined();
+
+    const next = openReview();
+    for (const [field, value] of Object.entries(changed)) {
+      expect(inspect(next, { ...payable, [field]: value }).result()).toBeUndefined();
+    }
+    expect(inspect(next, payable).result()).toBe('order');
+    next.beginInspection()!.finish({ refusal: 'terminal' });
+    next.beginInspection()!.finish({ refusal: 'transient' });
+    expect(inspect(next, finalised).result()).toBe('order');
+    expect(inspect(next, payable).result()).toBe('order');
+    expect(next.getRefusal()).toBe('terminal');
+  });
+
+  it('keeps an authoritative terminal restriction when it follows a lost purchase and precedes a transient refusal', () => {
+    const { review, source, openReview } = claim(processing);
+    review.beginPurchase(source, acceptance)!.finish({ refusal: 'transient' });
+    review.beginInspection()!.finish({ refusal: 'terminal' });
+    review.release();
+
+    const next = openReview();
+    next.beginInspection()!.finish({ refusal: 'transient' });
+    expect(next.getAcceptance()).toBeUndefined();
+    expect(inspect(next, payable).result()).toBeUndefined();
+    expect(inspect(next, finalised).result()).toBe('order');
+    expect(inspect(next, payable).result()).toBe('order');
+  });
+
+  it.each([
+    { ...ids, checkout_url: undefined },
+    { ...ids, checkout_url: 'https://evil.test/pay' },
+    { ...ids, transaction_id: undefined, checkout_url: null },
+    { ...ids, order_id: undefined, checkout_url: null },
+    { ...ids, transaction_id: 'other-transaction', checkout_url: null },
+    { ...ids, order_id: 'other-order', checkout_url: null },
+  ])('requires explicit payment evidence and both matching IDs before settling a POST: %j', facts => {
+    const { review, source, openReview } = claim(processing);
+    const purchase = review.beginPurchase(source, acceptance)!;
+    purchase.finish({ facts });
+    expect(purchase.result()).toBeUndefined();
+    expect(review.getAcceptance()).toEqual(acceptance);
+    expect(inspect(openReview(), payable).result()).toBe('checkout');
   });
 
   it('lets an authoritative pre-purchase correction reopen only after fresh open status', () => {
