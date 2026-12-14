@@ -2,16 +2,16 @@
 
 import { useCallback, useEffect, useLayoutEffect, useState, useSyncExternalStore, type ComponentProps, type MouseEvent } from 'react';
 import Link from 'next/link';
-import { checkoutReplayKey, clearCheckoutReplay, clearHandoffCheckoutReplay, hasHandoffCheckoutReplay, readCheckoutReplay } from '@/lib/checkout-replay';
+import { checkoutReplayKey, clearCheckoutReplay, clearHandoffCheckoutReplay, hasHandoffCheckoutReplay, readCheckoutReplay, saveCheckoutReplay } from '@/lib/checkout-replay';
 import { createHandoffOperationTracker } from '@/lib/checkout-handoff-operation-tracker';
 import { handoffGateGuidance, handoffRefusal } from '@/lib/checkout-handoff-refusal';
 import { useSessionGeneration } from '@/hooks/useSessionGeneration';
 import { useParams } from 'next/navigation';
 import { useAuthStore } from '@/store/auth';
-import { getCheckoutHandoff, type CheckoutHandoff } from '@/api/checkout';
+import { createCheckout, getCheckoutHandoff, type CheckoutHandoff } from '@/api/checkout';
 import { getListing } from '@/api/listings';
 import BuyButton, { parseCheckoutRefusal } from '@/components/BuyButton';
-import { checkoutDestination, checkoutDomainEnabled, paymentUrl, validHandoffToken } from '@/lib/checkout-domain';
+import { checkoutDestination, checkoutDomainEnabled, checkoutWebPath, paymentUrl, validHandoffToken } from '@/lib/checkout-domain';
 import { isListingLicenseDetails } from '@/lib/listingLicense';
 import type { ListingDetail } from '@/types';
 import { AxiosError } from 'axios';
@@ -42,8 +42,7 @@ export default function CheckoutHandoffReview() {
   const review = canInspect && view?.identity === identity ? view.review : null;
   const [data, setData] = useState<{ review: Review; handoff: CheckoutHandoff; listing: ListingDetail | null; inspection: Inspection } | null>(null);
   const [error, setError] = useState<{ review: Review; cause: unknown } | null>(null);
-  const [purchaseStarted, setPurchaseStarted] = useState<Review | null>(null);
-  const [expired, setExpired] = useState<{ review: Review; inspection: Inspection } | null>(null);
+  const [expired, setExpired] = useState<{ review: Review; inspection: Inspection; uncertain: boolean } | null>(null);
   useSyncExternalStore(review?.subscribe ?? noopSubscribe, review?.getRevision ?? initialRevision, initialRevision);
 
   useLayoutEffect(() => {
@@ -56,24 +55,24 @@ export default function CheckoutHandoffReview() {
 
   const inspect = useCallback(async (review: Review, explicit: boolean, existingListing?: ListingDetail | null) => {
     if (!review.isActive()) return;
-    const inspection = review.beginInspection(explicit, review.getRefusal() === 'gate');
+    const inspection = review.beginInspection(explicit);
     setError(null);
     setExpired(null);
     let outcome: Parameters<typeof inspection.finish>[0] = { refusal: 'transient' };
     let next: { handoff: CheckoutHandoff; listing: ListingDetail | null } | undefined;
     let failure: { cause: unknown } | undefined;
-    let unclaimedExpiry = false;
+    let expiry: { uncertain: boolean } | undefined;
     try {
       const handoff = await getCheckoutHandoff(token);
       if (handoff.status === 'expired' || handoff.status === 'superseded') {
         // Expiry can close an open link while the same purchase still needs reconciliation.
-        unclaimedExpiry = !review.getRefusal() && !review.hasPurchaseClaim() && !review.hasRecoverableClaim();
-        outcome = { refusal: unclaimedExpiry || handoff.status === 'superseded' ? 'terminal' : 'transient' };
+        const uncertain = handoff.status === 'expired' && (review.hasPurchaseClaim() || review.hasRecoverableClaim());
+        expiry = { uncertain };
+        outcome = { refusal: uncertain ? 'transient' : 'terminal' };
       } else {
-        const refusal = review.getRefusal();
         let listing: ListingDetail | null = null;
         if (handoff.status === 'open' && Date.parse(handoff.expires_at) > Date.now()
-          && (!refusal || (refusal === 'gate' && explicit && !review.hasPurchaseClaim()))) {
+          && review.canInspectOpen(explicit)) {
           try {
             listing = existingListing ?? await getListing(encodeURIComponent(handoff.listing_id));
           } catch {
@@ -88,21 +87,20 @@ export default function CheckoutHandoffReview() {
       failure = { cause };
     } finally {
       inspection.finish(outcome);
-      if (buyerId && (review.getRefusal() === 'terminal' || review.hasClosedReceipt())) clearHandoffCheckoutReplay(buyerId, token);
+      if (buyerId && (inspection.rejectedAcceptance() || review.getRefusal() === 'terminal' || review.hasClosedReceipt())) {
+        clearHandoffCheckoutReplay(buyerId, token);
+      }
     }
     if (!inspection.isCurrent()) return;
     if (failure) setError({ review, cause: failure.cause });
     if (next) setData({ review, ...next, inspection });
-    if (unclaimedExpiry) {
-      review.setRecoverableClaim(false);
-      setExpired({ review, inspection });
-    }
+    if (expiry) setExpired({ review, inspection, ...expiry });
   }, [buyerId, token]);
 
   useLayoutEffect(() => {
     if (!review) return;
     const refusal = review.getRefusal();
-    const recheckOpenGate = refusal === 'gate' && !review.hasPurchaseClaim();
+    const recheckOpenGate = refusal === 'gate' && review.canInspectOpen(true);
     if (!refusal || recheckOpenGate) void inspect(review, recheckOpenGate);
   }, [review, user, inspect]);
 
@@ -131,28 +129,41 @@ export default function CheckoutHandoffReview() {
   useEffect(() => {
     if (!buyerId || current?.handoff.status !== 'consumed' || !current.inspection.access()) return;
     const { handoff } = current;
-    if (receiptKind(handoff) !== 'processing') clearCheckoutReplay(checkoutReplayKey(buyerId, handoff.listing_id, handoff.version_id, token));
+    if (receiptKind(handoff) !== 'processing') {
+      current.review.retireAcceptance();
+      clearCheckoutReplay(checkoutReplayKey(buyerId, handoff.listing_id, handoff.version_id, token));
+    }
   }, [buyerId, current, access, token]);
 
   let content;
   const status = (failure as { response?: { status?: number } } | null)?.response?.status;
   const guidance = failure ? handoffGateGuidance(failure) : null;
-  const detail = failure instanceof AxiosError ? parseCheckoutRefusal(failure, enabled) : null;
+  const detail = failure instanceof AxiosError ? parseCheckoutRefusal(failure, enabled, path) : null;
+  const refusalPath = detail?.webPath ?? guidance?.webPath;
+  const reconciliationPath = checkoutWebPath(detail?.reconciliationUrl);
   const available = !!current && !!access;
-  const keepFormMounted = pending && !refusal && current?.handoff.status === 'open';
+  const keepFormMounted = pending && !refusal && current?.handoff.status === 'open' && !!current.listing;
+  const uncertainPurchase = review?.hasPurchaseClaim() || review?.hasRecoverableClaim();
+  const orders = <Link href="/dashboard/orders" prefetch={false}>Check your orders</Link>;
 
   if (!enabled || !valid) content = <><h1>Checkout link unavailable</h1><p>Return to the listing to review checkout.</p></>;
   else if (!hydrated || isLoading) content = <p role="status">Loading checkout…</p>;
   else if (!buyerId || !accessToken || status === 401) content = <><h1>Review checkout</h1><Link href={`/login?redirect=${encodeURIComponent(path)}`} prefetch={false}>Sign in to review checkout</Link></>;
   else if (!available && !pending && expired?.review === review && expired.inspection.isCurrent()) {
-    content = <><h1>Checkout link expired or replaced</h1><p>Return to the listing to start a new checkout.</p></>;
+    content = <><h1>Checkout link expired or replaced</h1>
+      {expired.uncertain ? <><p>Check your orders for this purchase before starting a new checkout.</p>
+        {orders}<button onClick={checkStatus}>Check checkout status</button></>
+        : <p>Return to the listing to start a new checkout.</p>}</>;
   } else if (!available && !keepFormMounted && (refusal || (!pending && current))) {
-    const unavailable = refusal === 'terminal' || refusal === 'gate' || status === 403;
+    const unavailable = refusal === 'terminal' || refusal === 'gate' || refusal === 'purchase-gate' || status === 403;
     content = <><h1>{unavailable ? 'Checkout link unavailable' : 'Checkout status needs checking'}</h1>
-      <p role="alert">{guidance?.message ?? (detail?.blocked ? detail.message : undefined)
+      <p role="alert">{guidance?.message ?? (detail && (detail.blocked || refusal === 'purchase-gate') ? detail.message : undefined)
         ?? (refusal === 'terminal' ? 'This checkout can no longer continue.' : 'Check checkout status before continuing.')}</p>
-      {(detail?.webPath || guidance?.webPath) && <Link href={(detail?.webPath || guidance?.webPath)!} prefetch={false}>Review listing</Link>}
-      {purchaseStarted === review && <p>Your purchase may have started. Keep checking the same checkout.</p>}
+      {refusalPath && <Link href={refusalPath} prefetch={false}>
+        {detail?.code === 'TERMS_ACCEPTANCE_REQUIRED' ? 'Accept platform terms' : detail?.linkLabel ?? 'Review listing'}
+      </Link>}
+      {reconciliationPath && <Link href={reconciliationPath} prefetch={false}>Reconcile legal identity</Link>}
+      {uncertainPurchase && <><p>Your purchase may have started. Check your orders before starting a new checkout.</p>{orders}</>}
       <button onClick={checkStatus}>Check checkout status</button></>;
   } else if (!current || !review) content = <p role="status">Loading checkout…</p>;
   else {
@@ -162,42 +173,38 @@ export default function CheckoutHandoffReview() {
     const guardOrder = (event: MouseEvent) => { if (!inspection.access()) event.preventDefault(); };
     const guardPayment = (event: MouseEvent) => { if (!inspection.canUseResult()) event.preventDefault(); };
     const replayKey = checkoutReplayKey(buyerId, handoff.listing_id, handoff.version_id, token);
-    const saved = readCheckoutReplay(replayKey, true)?.acceptance;
+    const saved = review.getAcceptance() ?? readCheckoutReplay(replayKey, true)?.acceptance;
     const matchingReplay = saved && saved.accept_license_sha256 === handoff.license_sha256
       && saved.accept_covenant_sha256 === handoff.covenant_sha256
-      && (saved.accept_rider_sha256 ?? null) === handoff.rider_sha256;
+      && (saved.accept_rider_sha256 ?? null) === handoff.rider_sha256 ? saved : undefined;
     const handoffReview: NonNullable<ComponentProps<typeof BuyButton>['handoffReview']> = {
       blocked: !access,
       canStart,
-      async purchase(submit, navigate, freshAcceptance) {
-        if (!canStart()) return;
-        review.setRecoverableClaim(true);
-        const purchase = review.beginPurchase();
+      acceptance: handoff.status === 'consumed' ? matchingReplay : undefined,
+      async purchase(acceptance, navigate) {
+        if (!canStart() || (handoff.status === 'consumed' && acceptance !== matchingReplay)) return;
+        const purchase = review.beginPurchase(acceptance);
+        saveCheckoutReplay(replayKey, { acceptance });
         let destination: string | null = null;
         let outcome: Parameters<typeof purchase.finish>[0] = { refusal: 'transient' };
         try {
-          const result = await submit();
+          const result = await createCheckout(handoff.listing_id, handoff.version_id, acceptance, { handoffToken: token });
           destination = checkoutDestination(result);
           // Keep the response in this operation's caller. The shared tracker sees IDs only.
           if (destination) outcome = { facts: { order_id: result.order_id, transaction_id: result.transaction_id } };
         } catch (cause) {
-          const refusal = handoffRefusal(cause, 'purchase');
-          if (refusal === 'gate' && handoff.status === 'open' && freshAcceptance && !review.getRefusal()) {
-            outcome = { rejected: true };
-            throw cause;
-          }
-          outcome = { refusal };
+          outcome = { refusal: handoffRefusal(cause, 'purchase') };
           if (review.isActive()) setError({ review, cause });
           return;
         } finally {
           purchase.finish(outcome);
-          if ('rejected' in outcome && !review.hasPurchaseClaim() && review.setRecoverableClaim(false)) {
-            clearCheckoutReplay(replayKey);
-          }
           if (review.getRefusal() === 'terminal' || review.hasClosedReceipt()) clearHandoffCheckoutReplay(buyerId, token);
         }
         await review.waitForIdle();
-        if (destination && purchase.canUseResult()) navigate(destination);
+        if (destination && purchase.canUseResult() && navigate(destination)) {
+          review.retireAcceptance();
+          clearCheckoutReplay(replayKey);
+        }
       },
     };
     if (handoff.status === 'consumed') {
@@ -233,7 +240,7 @@ export default function CheckoutHandoffReview() {
         <p>Review the licence and confirm your authority before continuing to payment.</p>
         <BuyButton key={identity} listingId={listing.id} slug={listing.slug} price={listing.pricing.price}
           pricingType={listing.pricing.pricing_type} versionId={handoff.version_id} licenseDetails={license}
-          checkoutContext={{ handoffToken: token }} onCheckoutStarted={() => setPurchaseStarted(review)} handoffReview={handoffReview}
+          checkoutContext={{ handoffToken: token }} handoffReview={handoffReview}
           disabledReason={(pending ? 'Checking checkout status before starting a purchase.' : undefined) || listing.purchase_hold_reason || (!listing.purchasable ? 'This listing is currently unavailable for purchase.' : undefined)} /></>;
     }
   }

@@ -1,14 +1,14 @@
 import { sha256 } from '@noble/hashes/sha2.js';
 import { bytesToHex } from '@noble/hashes/utils.js';
 import type { CheckoutHandoff } from '@/api/checkout';
+import type { LicenseAcceptanceFields } from '@/types';
 
 type PurchaseIds = Pick<CheckoutHandoff, 'order_id' | 'transaction_id'>;
 type HandoffObservation = Pick<CheckoutHandoff, 'handoff_id' | 'listing_id' | 'version_id' | 'price_cents'
   | 'currency' | 'license_sha256' | 'covenant_sha256' | 'rider_sha256'> & PurchaseIds & { status: 'open' | 'consumed' };
-type Refusal = 'gate' | 'transient' | 'receipt' | 'purchase-lost' | 'binding' | 'terminal';
+type Refusal = 'gate' | 'transient' | 'purchase-gate' | 'receipt' | 'purchase-lost' | 'binding' | 'terminal';
 type Outcome<T> = { facts: T; receipt?: 'processing' | 'finalised' | 'closed' }
-  | { refusal: Exclude<Refusal, 'binding' | 'purchase-lost'> | 'binding-changed' | 'binding-terminal' | 'retry' }
-  | { rejected: true };
+  | { refusal: Exclude<Refusal, 'binding' | 'purchase-lost' | 'purchase-gate'> | 'binding-changed' | 'binding-terminal' | 'retry' };
 type OperationKind = 'inspection' | 'purchase';
 
 function observationTerms(facts: HandoffObservation) {
@@ -30,6 +30,7 @@ interface Scope {
   views: Set<symbol>;
   claimView: symbol;
   recoverable: boolean;
+  acceptance?: LicenseAcceptanceFields;
   terms?: ReturnType<typeof observationTerms>;
   hasObservedOpen: boolean;
   consumed: boolean;
@@ -48,9 +49,9 @@ interface Scope {
   closedAtLossRevision?: number;
 }
 
-const refusalPriority = { gate: 0, transient: 1, 'purchase-lost': 2, receipt: 3, binding: 4, terminal: 5 };
+const refusalPriority = { gate: 0, transient: 1, 'purchase-gate': 2, 'purchase-lost': 3, receipt: 4, binding: 5, terminal: 6 };
 
-/** In-memory coordination for handoff claims. The caller owns replay and presentation. */
+/** In-memory coordination for handoff claims and their frozen acceptance. */
 export function createHandoffOperationTracker() {
   const scopes = new Map<string, Scope>();
 
@@ -76,6 +77,7 @@ export function createHandoffOperationTracker() {
 
     function cleanup() {
       if (hasSettledClosure()) scope.recoverable = false;
+      if (!scope.recoverable || scope.refusal === 'terminal') delete scope.acceptance;
       if (!scope.views.size && !scope.pending.size && !scope.recoverable) scopes.delete(key);
     }
 
@@ -84,8 +86,17 @@ export function createHandoffOperationTracker() {
       for (const listener of scope.listeners) listener();
     }
 
+    const hasPurchaseClaim = () => scope.consumed || [...scope.pending].some(other => other.kind === 'purchase');
+
+    function canRecoverOpen(explicit: boolean) {
+      if (!explicit || hasPurchaseClaim() || scope.bindingReceiptRequired
+        || scope.lossRevision !== scope.reconciledLossRevision) return false;
+      if (scope.refusal === 'purchase-gate') return scope.hasObservedOpen;
+      return !scope.recoverable && (scope.refusal === 'gate' || scope.refusal === 'transient');
+    }
+
     function begin<T extends PurchaseIds>(kind: OperationKind, getObservation: (facts: T) => HandoffObservation | undefined,
-      allowRecovery: boolean, allowOpenRecovery: boolean) {
+      allowRecovery: boolean) {
       if (!scope.views.has(view)) throw new Error('This handoff review has been released');
       const sequence = ++scope.sequence[kind];
       const refusalAtStart = scope.refusalRevision;
@@ -102,6 +113,7 @@ export function createHandoffOperationTracker() {
       let observedOpen = false;
       let receipt: 'processing' | 'finalised' | 'closed' | undefined;
       let verifiedClosedReceipt = false;
+      let rejectedAcceptance = false;
 
       function refuse(refusal: Refusal) {
         const supersedes = !scope.refusal || refusalPriority[refusal] >= refusalPriority[scope.refusal];
@@ -123,7 +135,6 @@ export function createHandoffOperationTracker() {
         try {
           // A purchase that settles under a refusal invalidates inspections already in flight.
           if (kind === 'purchase' && scope.refusal) scope.refusalRevision++;
-          if ('rejected' in outcome) return;
           if ('refusal' in outcome) {
             if (outcome.refusal === 'binding-changed') {
               // Consumption is sticky, so open was known before or during this inspection.
@@ -133,7 +144,12 @@ export function createHandoffOperationTracker() {
             } else if (outcome.refusal === 'retry') {
               refuse('transient');
             } else {
-              refuse(kind === 'purchase' && outcome.refusal === 'transient' ? 'purchase-lost' : outcome.refusal);
+              let refusal: Refusal = outcome.refusal;
+              if (kind === 'purchase') {
+                if (refusal === 'transient') refusal = 'purchase-lost';
+                if (refusal === 'gate') refusal = 'purchase-gate';
+              }
+              refuse(refusal);
             }
             return;
           }
@@ -160,11 +176,19 @@ export function createHandoffOperationTracker() {
             if (receipt && fresh && matchingTerms && conflictingIds && scope.refusal === 'binding') {
               refuseBinding(false);
             } else {
+              // A conflicting receipt rules out retiring a purchase gate with an open observation.
+              if (receipt && fresh && scope.refusal === 'purchase-gate' && (!matchingTerms || conflictingIds)) {
+                scope.bindingReceiptRequired = true;
+              }
               refuse('transient');
             }
             return;
           }
           if (!scope.terms && !terms) return;
+          // Even an incomplete consumed receipt prevents treating a purchase gate as an open rejection.
+          if (observation?.status === 'consumed' && fresh && scope.refusal === 'purchase-gate') {
+            scope.bindingReceiptRequired = true;
+          }
           const needsBoundReceipt = scope.bindingReceiptRequired || scope.refusal === 'purchase-lost'
             || scope.reconciledLossRevision !== scope.lossRevision;
           if (observation?.status === 'consumed' && receipt === 'closed'
@@ -182,11 +206,16 @@ export function createHandoffOperationTracker() {
           // A receipt already in flight at a refusal cannot revalidate the claim.
           if (scope.refusal && observation) {
             const finalised = receipt === 'finalised' || receipt === 'closed';
+            const reopens = observedOpen && !scope.pending.size && isCurrent() && canRecoverOpen(allowRecovery);
             if (!fresh
-              || (observedOpen && !allowOpenRecovery)
+              || (observedOpen && !reopens)
               || (receipt === 'finalised' && !order_id)
               || (scope.refusal === 'receipt' && !finalised)
-              || (needsBoundReceipt && !boundReceipt)) return;
+              || (needsBoundReceipt && !boundReceipt && !reopens)) return;
+            if (reopens && scope.refusal === 'purchase-gate') {
+              scope.recoverable = false;
+              rejectedAcceptance = true;
+            }
             if (finalised) scope.orderOnly = true;
             scope.reconciledLossRevision = scope.lossRevision;
             scope.bindingReceiptRequired = false;
@@ -213,13 +242,15 @@ export function createHandoffOperationTracker() {
         if (!isCurrent() || scope.pending.size || !matchesIds(scope.ids, ids)) return;
         if (verifiedClosedReceipt && lossAtStart === scope.lossRevision && hasSettledClosure()) return 'order';
         if (scope.refusal || acceptedRevision !== scope.refusalRevision || hasSettledClosure()) return;
-        if ((receipt === 'processing' && purchaseAtStart !== scope.purchaseRevision) || (observedOpen && scope.consumed)) return;
+        if ((receipt === 'processing' && purchaseAtStart !== scope.purchaseRevision)
+          || (observedOpen && (scope.consumed || scope.recoverable))) return;
         if (scope.orderOnly) return receipt === 'finalised' ? 'order' : undefined;
         return 'checkout';
       }
 
       // Check synchronously before permitting a retry, receipt link, or navigation.
-      return { finish, isCurrent, access, canUseResult: () => access() === 'checkout' };
+      return { finish, isCurrent, access, canUseResult: () => access() === 'checkout',
+        rejectedAcceptance: () => rejectedAcceptance };
     }
 
     return {
@@ -232,12 +263,22 @@ export function createHandoffOperationTracker() {
         cleanup();
         return true;
       },
-      beginInspection: (allowRecovery = true, allowOpenRecovery = true) =>
-        begin<HandoffObservation>('inspection', facts => facts, allowRecovery, allowOpenRecovery),
-      beginPurchase: () => begin<PurchaseIds>('purchase', () => undefined, false, false),
+      beginInspection: (allowRecovery = true) =>
+        begin<HandoffObservation>('inspection', facts => facts, allowRecovery),
+      beginPurchase(acceptance?: LicenseAcceptanceFields) {
+        if (acceptance && scope.views.has(view)) {
+          scope.claimView = view;
+          scope.recoverable = true;
+          scope.acceptance ??= { ...acceptance };
+        }
+        return begin<PurchaseIds>('purchase', () => undefined, false);
+      },
+      getAcceptance: () => scope.acceptance,
+      retireAcceptance: () => { delete scope.acceptance; },
+      canInspectOpen: (explicit: boolean) => (!scope.refusal && !scope.recoverable && !hasPurchaseClaim()) || canRecoverOpen(explicit),
       isActive: () => scope.views.has(view),
       hasRecoverableClaim: () => scope.recoverable,
-      hasPurchaseClaim: () => scope.consumed || [...scope.pending].some(other => other.kind === 'purchase'),
+      hasPurchaseClaim,
       hasClosedReceipt: () => hasSettledClosure() && (!scopes.has(key) || scopes.get(key) === scope),
       getRefusal: () => scope.refusal,
       isPending: () => scope.pending.size > 0,

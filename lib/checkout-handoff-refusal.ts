@@ -1,6 +1,7 @@
 import { checkoutErrorCode, checkoutOutcome, checkoutWebPath } from '@/lib/checkout-domain';
 
 const guidance: Record<string, string> = {
+  HANDOFF_PURCHASE_BINDING_CHANGED: 'Return to your agent to approve the updated checkout, or review the current listing.',
   HELD_AGREEMENT_REQUIRED: 'Review the current buyer agreement before purchasing.',
   HELD_AGREEMENT_STALE: 'The buyer agreement changed. Review the current listing before continuing.',
   BUYER_APPROVAL_REQUIRED: 'The seller must approve your access before you can purchase.',
