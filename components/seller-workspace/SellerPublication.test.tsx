@@ -467,18 +467,20 @@ it('shows actionable guidance when the server refuses an effective price the UI 
   expect(screen.getByRole<HTMLButtonElement>('button', {name:'Publish this listing'}).disabled).toBe(false);
 });
 
-it('directs a first publication price refusal to the editable draft', async () => {
+it.each([
+  ['public_price_below_minimum', 'belowMinimum'],
+  ['public_price_invalid', 'amountFormat'],
+] as const)('directs a first publication %s refusal to the editable draft', async (code, key) => {
   vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', 'true');
   api.publishListing.mockRejectedValue({
     isAxiosError:true, response:{status:422, data:{detail:{
-      code:'public_price_below_minimum', field:'price', currency:'USD', minimum_cents:25000,
-      message:'Set the public commercial price to at least USD $250.00, then review and retry.',
+      code, field:'price', currency:'USD', minimum_cents:25000,
     }}},
   });
   render(<SellerPublication approval={approval} active rendered />);
   fireEvent.click(await screen.findByRole('button', {name:'Publish this listing'}));
   const alert = await screen.findByRole('alert');
-  expect(alert.textContent).toContain(publicListingPriceCopy.en.belowMinimum);
+  expect(alert.textContent).toContain(publicListingPriceCopy.en[key]);
   expect(alert.textContent).toContain('Use the Describe and price tab.');
   expect(screen.queryByRole('link', {name:publicListingPriceCopy.en.listingSupport})).toBeNull();
 });

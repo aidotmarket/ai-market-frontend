@@ -41,7 +41,6 @@ it('uses localized guidance for explicit pricing refusals and leaves unrelated c
 
 it.each([
   { minimum: '250.00', currency: 'USD', publicFloor: true },
-  { minimum: '25.00', currency: 'USD', publicFloor: false },
   { minimum: '250.00', currency: 'EUR', publicFloor: false },
   { minimum: '250.01', currency: 'USD', publicFloor: false },
   { minimum: undefined, currency: 'USD', publicFloor: false },
@@ -52,6 +51,20 @@ it.each([
   expect(publicPriceRefusal(refusal, copy)).toBe(publicFloor ? copy.refusal : undefined);
   vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', 'false');
   expect(publicPriceRefusal(refusal, copy)).toBeUndefined();
+});
+
+it.each(Object.values(publicListingPriceCopy))('distinguishes the exact storage refusal from public admission', copy => {
+  vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', 'true');
+  const detail = { code: 'price_below_minimum', minimum: '25.00', currency: 'USD' };
+  const refusal = (overrides = {}, status = 422) => ({ response: { status, data: { detail: { ...detail, ...overrides } } } });
+  expect(publicPriceRefusal(refusal(), copy)).toBe(copy.storageMinimum);
+  expect(publicPriceRefusal(refusal(), copy, 'readOnly')).toBe(copy.priceReasons.storageMinimum);
+  expect(publicPriceRefusal(refusal({ currency: 'EUR' }), copy)).toBeUndefined();
+  expect(publicPriceRefusal(refusal({ minimum: '25,00' }), copy)).toBeUndefined();
+  expect(publicPriceRefusal(refusal({ minimum: 25 }), copy)).toBeUndefined();
+  expect(publicPriceRefusal(refusal({}, 409), copy)).toBeUndefined();
+  vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', 'false');
+  expect(publicPriceRefusal(refusal(), copy)).toBeUndefined();
 });
 
 it('leaves other 422 price errors to the caller’s existing error handling', () => {

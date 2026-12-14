@@ -4,7 +4,7 @@ import type {SourceRead, SellerCategory} from '@/api/sellerListingSource';
 import type {ListingReview} from '@/api/sellerListingReview';
 import type {PublicationReceipt} from '@/api/sellerListingPublication';
 import {isCompleteLicenseSelection} from '@/api/listingLicenses';
-import {belowPublicListingFloor, listingPriceCents, publicListingFloorEnabled, publicListingPriceCopy} from '@/lib/public-listing-price';
+import {belowListingStorageMinimum, belowPublicListingFloor, listingPriceCents, publicListingFloorEnabled, publicListingPriceCopy} from '@/lib/public-listing-price';
 import type {AnonymousAllAILocale} from '@/lib/i18n/anonymous-allai';
 import type {WorkspaceView} from './WorkspaceOverview';
 
@@ -17,7 +17,7 @@ export const PRICE_REASON = 'Enter $0 for a free listing or $25 to $999,999.99 f
 const WORKSPACE_MAX_PRICE_CENTS = 99_999_999;
 export function admissiblePrice(price: string) {
   const cents = listingPriceCents(price);
-  return cents !== undefined && (cents === 0 || cents >= 2500 && cents <= WORKSPACE_MAX_PRICE_CENTS);
+  return cents !== undefined && !belowListingStorageMinimum(cents) && cents <= WORKSPACE_MAX_PRICE_CENTS;
 }
 export function draftPriceReason(locale: AnonymousAllAILocale) {
   return publicListingFloorEnabled() ? publicListingPriceCopy[locale].workspaceDraftPrice : PRICE_REASON;

@@ -161,6 +161,34 @@ it.each(['0.00', '249.99'])('keeps an eligible private draft change to %s confir
   await waitFor(() => expect(mocks.decide).toHaveBeenCalledExactlyOnceWith(mocks.id, token, 'confirm', data.summary_hash));
 });
 
+it.each([['en', 'true'], ['es', 'true'], ['zh-Hans', 'true'], ['en', 'false']] as const)(
+  'offers conditional recovery for a blocked resume manifest in %s with guidance %s', async (locale, flag) => {
+    vi.spyOn(navigator, 'language', 'get').mockReturnValue(locale);
+    vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', flag);
+    const copy = publicListingPriceCopy[locale];
+    const data = pending();
+    const summary = data.summary as SellerBatchSummary;
+    for (const item of summary.items) item.references.price_cents = 25000;
+    const member = summary.items[1];
+    member.reason = 'public_price_below_minimum';
+    member.policy_reasons = [member.reason, member.reason];
+    member.before.price = '249.99';
+    // The preparation manifest records the amount and reason without editability.
+    member.references = {...member.references, preparation_id: uuid(601), price_cents: 24999, floor_reason: member.reason};
+    mocks.get.mockResolvedValue(data);
+    await review();
+    const support = screen.queryByRole('link', {name:copy.assistantPriceSupport});
+    if (flag === 'true') {
+      expect(screen.getByText(`${copy.priceReasons.belowMinimum} ${copy.assistantRetry}`)).toBeTruthy();
+      expect(support?.getAttribute('href')).toBe('/support#email-support');
+    } else {
+      expect(screen.queryByText(copy.assistantRetry, {exact:false})).toBeNull();
+      expect(support).toBeNull();
+    }
+    expect(screen.getByRole<HTMLButtonElement>('button', {name:'Confirm'}).disabled).toBe(false);
+  },
+);
+
 
 it('declines the whole batch without signing or executing children', async () => {
   mocks.decide.mockResolvedValue({ ...pending(), status: 'denied' }); await review();

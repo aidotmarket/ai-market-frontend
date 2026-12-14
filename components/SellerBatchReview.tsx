@@ -44,7 +44,9 @@ export default function SellerBatchReview({ summary, expiresAt, reviewHash }: { 
       return <li key={item.item_id} className="space-y-3 border-t pt-4">
         <h3 className="font-semibold">Target {item.target_id}</h3>
         <p>Caller index {item.result_index} · {item.status} · {item.reason}</p>
-        {priceReason && <p className="text-amber-900">{priceReason} {priceCopy.assistantRetry}</p>}
+        {priceReason && <p className="text-amber-900">{priceReason} {priceCopy.assistantRetry}{' '}
+          <Link href="/support#email-support" prefetch={false} className="underline">{priceCopy.assistantPriceSupport}</Link>
+        </p>}
         <p>Action {item.action} · Version {item.action_version}</p>
         <div className="grid gap-4 sm:grid-cols-2"><section aria-label={`Before ${item.target_id}`}><h4 className="font-semibold">Before</h4><Fields values={item.before} /></section>
           <section aria-label={`After ${item.target_id}`}><h4 className="font-semibold">After</h4><Fields values={item.after} /></section></div>

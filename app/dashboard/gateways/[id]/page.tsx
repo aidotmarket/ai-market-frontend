@@ -10,7 +10,7 @@ import { loadGatewayAccess, sellerSetupSteps, useGatewayOnboardingExposure, useG
 import SellerSetupPanel from '@/components/gateways/SellerSetupPanel';
 import OnboardingChecklist from '@/components/gateways/OnboardingChecklist';
 import { gatewayErrorCode } from '@/api/gatewayDelivery';
-import { belowPublicListingFloor, listingPriceCents, publicListingFloorEnabled, publicListingPriceCopy, publicPriceRefusal } from '@/lib/public-listing-price';
+import { belowListingStorageMinimum, belowPublicListingFloor, listingPriceCents, publicListingFloorEnabled, publicListingPriceCopy, publicPriceRefusal } from '@/lib/public-listing-price';
 import { useAllAILocale } from '@/components/allai/AllAIContext';
 import { createDraftListing } from '@/api/listings';
 import { acknowledgeGatewayIdentity, describeGatewayFile, gatewayChecklistRequestError, gatewayErrorDetails, getGatewayFile, getSellerGateway, listGatewayFiles, listReceivedMessages, patchSellerGateway, revokeSellerGateway, saveGatewayListingSource, startDoorCheck } from '@/api/sellerGateways';
@@ -82,7 +82,7 @@ function GatewayDetail({ id }: { id: string }) {
   const [listingDescription, setListingDescription] = useState('');
   const [listingPrice, setListingPrice] = useState('');
   const cents = listingPriceCents(listingPrice);
-  const admissibleDraftPrice = cents !== undefined && (cents === 0 || cents >= 2500);
+  const admissibleDraftPrice = cents !== undefined && !belowListingStorageMinimum(cents);
   const [listingError, setListingError] = useState<{ message: string; terms: boolean; price?: boolean } | null>(null);
   const [creatingListing, setCreatingListing] = useState(false);
   const [draftListingId, setDraftListingId] = useState<string | null>(null);

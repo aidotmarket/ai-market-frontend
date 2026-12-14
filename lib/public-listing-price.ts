@@ -2,6 +2,7 @@ import type { AnonymousAllAILocale } from './i18n/anonymous-allai';
 
 export const publicListingFloorEnabled = () => process.env.NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED === 'true';
 export const PUBLIC_LISTING_FLOOR_CENTS = 25_000;
+const MINIMUM_PAID_LISTING_CENTS = 2_500;
 
 export function listingPriceCents(value: string): number | undefined {
   const match = /^([0-9]{1,12})(?:[.,]([0-9]{1,2}))?$/.exec(value);
@@ -15,8 +16,12 @@ export function belowPublicListingFloor(value: string): boolean {
   return cents !== undefined && cents < PUBLIC_LISTING_FLOOR_CENTS;
 }
 
+export function belowListingStorageMinimum(cents: number | undefined): boolean {
+  return cents !== undefined && cents > 0 && cents < MINIMUM_PAID_LISTING_CENTS;
+}
+
 type PriceRefusalKey = 'belowMinimum' | 'amountFormat' | 'integerCents' | 'unsupportedCurrency'
-  | 'confirmationRequired' | 'effectivePriceUnproven' | 'refusal';
+  | 'confirmationRequired' | 'effectivePriceUnproven' | 'refusal' | 'storageMinimum';
 
 export const publicListingPriceCopy = {
   en: {
@@ -26,6 +31,7 @@ export const publicListingPriceCopy = {
     batchPriceRefusals: 'Some members were blocked because of pricing. See their individual reasons on the member pages.',
     priceReasons: {
       belowMinimum: 'The saved public commercial price is below US$250.',
+      storageMinimum: 'The listing price is above zero and below the US$25 minimum for a paid listing.',
       amountFormat: 'The listing price is not a valid USD amount with up to two decimal places.',
       integerCents: 'The listing price must be a whole number of US cents.',
       unsupportedCurrency: 'The listing price uses an unsupported currency. Public commercial prices must use USD.',
@@ -39,7 +45,8 @@ export const publicListingPriceCopy = {
     liveEdit: 'Changing the price or pricing option of a live public commercial listing requires at least US$250.',
     mixed: 'One-time purchase and subscription',
     assistant: 'If this request starts or resumes public commercial sales, the price must be at least US$250.',
-    assistantRetry: 'Ask your assistant for a new request after correcting the pricing details.',
+    assistantRetry: 'If you can correct the pricing details, ask your assistant for a new request with the corrected details.',
+    assistantPriceSupport: 'Contact support if you cannot edit the price.',
     saveChanges: 'Save changes',
     resume: 'If this action resumes public commercial sales, the price must be at least US$250. If needed, update the price before trying again.',
     savedPrice: 'If publishing this listing starts or resumes public commercial sales, the saved price must be at least US$250.',
@@ -48,6 +55,7 @@ export const publicListingPriceCopy = {
     integerCents: 'Enter the USD price as whole cents, then review again.',
     legacyAmountFormat: 'Enter a USD amount. Use a dot or comma for up to two decimal places and omit thousands separators. Enter 0 for a free listing.',
     gatewayDraftPrice: 'Enter 0 or at least US$25 for this private draft.',
+    storageMinimum: 'A price above zero must be at least US$25 to save. For a private draft, you can also enter 0.',
     workspaceDraftPrice: 'Enter 0 or US$25 to US$999,999.99 for this private draft. Use a dot or comma for up to two decimal places and omit thousands separators.',
     belowMinimum: 'Set the public commercial price to at least US$250, save your changes and review again.',
     unsupportedCurrency: 'Use USD for the listing price. Save the USD amount and review again.',
@@ -62,6 +70,7 @@ export const publicListingPriceCopy = {
     batchPriceRefusals: 'Algunos elementos se bloquearon por motivos de precio. Consulta el motivo de cada uno en las páginas de la solicitud.',
     priceReasons: {
       belowMinimum: 'El precio guardado del anuncio comercial público es inferior a 250 USD.',
+      storageMinimum: 'El precio del anuncio es superior a cero e inferior al mínimo de 25 USD para guardar.',
       amountFormat: 'El precio del anuncio debe ser un importe válido en USD con hasta dos decimales.',
       integerCents: 'El precio del anuncio debe expresarse en centavos de dólar enteros.',
       unsupportedCurrency: 'La moneda del anuncio no es compatible. Los precios de anuncios comerciales públicos deben expresarse en USD.',
@@ -75,7 +84,8 @@ export const publicListingPriceCopy = {
     liveEdit: 'Cambiar el precio o la modalidad de pago de un anuncio comercial público activo requiere al menos 250 USD.',
     mixed: 'Compra única y suscripción',
     assistant: 'Si esta solicitud inicia o reanuda las ventas de un anuncio comercial público, el precio debe ser de al menos 250 USD.',
-    assistantRetry: 'Después de corregir las condiciones de precio, pide a tu asistente una nueva solicitud.',
+    assistantRetry: 'Si puedes corregir los datos del precio, pide a tu asistente una nueva solicitud con los datos corregidos.',
+    assistantPriceSupport: 'Contacta con soporte si no puedes editar el precio.',
     saveChanges: 'Guardar cambios',
     resume: 'Si esta acción reanuda las ventas de un anuncio comercial público, el precio debe ser de al menos 250 USD. Si es necesario, actualiza el precio antes de volver a intentarlo.',
     savedPrice: 'Si publicar este anuncio inicia o reanuda las ventas comerciales públicas, el precio guardado debe ser de al menos 250 USD.',
@@ -84,6 +94,7 @@ export const publicListingPriceCopy = {
     integerCents: 'Introduce el precio en centavos de dólar enteros y vuelve a revisarlo.',
     legacyAmountFormat: 'Introduce un importe en USD. Usa un punto o una coma para indicar hasta dos decimales y omite los separadores de miles. Introduce 0 para un anuncio gratuito.',
     gatewayDraftPrice: 'Introduce 0 o al menos 25 USD para este borrador privado.',
+    storageMinimum: 'Para guardar un precio superior a cero, introduce al menos 25 USD. En un borrador privado también puedes introducir 0.',
     workspaceDraftPrice: 'Introduce 0 o un importe entre 25 y 999 999,99 USD para este borrador privado. Usa un punto o una coma para indicar hasta dos decimales y omite los separadores de miles.',
     belowMinimum: 'Fija el precio del anuncio comercial público en al menos 250 USD, guarda los cambios y vuelve a revisarlo.',
     unsupportedCurrency: 'Usa USD para el precio del anuncio. Guarda el importe en USD y vuelve a revisarlo.',
@@ -98,6 +109,7 @@ export const publicListingPriceCopy = {
     batchPriceRefusals: '部分项目因定价问题被阻止。请在各项目所在页面查看具体原因。',
     priceReasons: {
       belowMinimum: '已保存的公开销售价格低于 250 美元。',
+      storageMinimum: '商品价格大于零，但低于保存所需的最低金额 25 美元。',
       amountFormat: '商品价格必须是有效的美元金额，最多两位小数。',
       integerCents: '商品价格必须以整数美分表示。',
       unsupportedCurrency: '商品价格使用了不受支持的币种。公开销售价格必须以美元表示。',
@@ -111,7 +123,8 @@ export const publicListingPriceCopy = {
     liveEdit: '更改公开在售商品的价格或定价方式时，价格必须至少为 250 美元。',
     mixed: '一次性购买和订阅',
     assistant: '如果此请求会开始或恢复公开销售，价格必须至少为 250 美元。',
-    assistantRetry: '更正定价信息后，请让助理重新发起请求。',
+    assistantRetry: '如果可以更正定价信息，请让助理使用更正后的信息重新发起请求。',
+    assistantPriceSupport: '如果无法修改价格，请联系支持团队。',
     saveChanges: '保存更改',
     resume: '如果此操作将恢复公开销售，价格必须至少为 250 美元。如有需要，请更新价格后重试。',
     savedPrice: '如果发布此商品会开始或恢复公开销售，已保存的价格必须至少为 250 美元。',
@@ -120,6 +133,7 @@ export const publicListingPriceCopy = {
     integerCents: '请以整数美分输入价格，然后重新审核。',
     legacyAmountFormat: '请输入美元金额。可用点或逗号分隔最多两位小数，请省略千位分隔符。免费商品请输入 0。',
     gatewayDraftPrice: '此私有草稿的价格可填 0 或至少 25 美元。',
+    storageMinimum: '大于零的价格必须至少为 25 美元才能保存。私有草稿也可填写 0。',
     workspaceDraftPrice: '此私有草稿的价格可填 0 或 25 至 999,999.99 美元。可用点或逗号分隔最多两位小数，请省略千位分隔符。',
     belowMinimum: '请将公开销售的商品价格设为至少 250 美元，保存更改并重新审核。',
     unsupportedCurrency: '请使用美元为商品定价。保存美元金额后重新审核。',
@@ -127,7 +141,7 @@ export const publicListingPriceCopy = {
     effectivePriceUnproven: '请为单次购买设置固定价格。移除结账时无法执行的折扣或数量条款，然后重新审核。',
     refusal: '请检查美元价格、折扣和最低购买数量。每笔公开收费及其实际金额必须至少为 250 美元。保存更改后重试。',
   },
-} satisfies Record<AnonymousAllAILocale, { priceReasons: Record<PriceRefusalKey, string> } & Record<'workspaceResume' | 'workspaceReadOnly' | 'listingSupport' | 'batchPriceRefusals' | 'draft' | 'publish' | 'changes' | 'liveEdit' | 'mixed' | 'assistant' | 'assistantRetry' | 'saveChanges' | 'resume' | 'savedPrice' | 'saveFirst' | 'amountFormat' | 'integerCents' | 'legacyAmountFormat' | 'gatewayDraftPrice' | 'workspaceDraftPrice' | 'belowMinimum' | 'unsupportedCurrency' | 'confirmationRequired' | 'effectivePriceUnproven' | 'refusal', string>>;
+} satisfies Record<AnonymousAllAILocale, { priceReasons: Record<PriceRefusalKey, string> } & Record<PriceRefusalKey | 'workspaceResume' | 'workspaceReadOnly' | 'listingSupport' | 'batchPriceRefusals' | 'draft' | 'publish' | 'changes' | 'liveEdit' | 'mixed' | 'assistant' | 'assistantRetry' | 'assistantPriceSupport' | 'saveChanges' | 'resume' | 'savedPrice' | 'saveFirst' | 'legacyAmountFormat' | 'gatewayDraftPrice' | 'workspaceDraftPrice', string>>;
 
 type PriceCopy = typeof publicListingPriceCopy[AnonymousAllAILocale];
 
@@ -162,6 +176,7 @@ function priceRefusalKey(error: unknown): PriceRefusalKey | undefined {
     if (structured?.currency !== 'USD') return undefined;
     if (structured.code === 'price_below_minimum') {
       const minimum = structured.minimum;
+      if (minimum === '25.00') return 'storageMinimum';
       return typeof minimum === 'string' && !minimum.includes(',') &&
         listingPriceCents(minimum) === PUBLIC_LISTING_FLOOR_CENTS ? 'refusal' : undefined;
     }

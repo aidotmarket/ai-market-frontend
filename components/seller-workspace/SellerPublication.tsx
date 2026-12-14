@@ -53,7 +53,8 @@ export default function SellerPublication({approval,firstPublicationPrice,active
   },[flowPublication]);
   const displayedLicenceRefusal=state?.publication ? undefined : licenceRefusal;
   const error=priceError||localError||displayedLicenceRefusal||(flow?.publicationError??'');
-  const canCorrectPrice=!priceReadOnly && (priceError===priceCopy.belowMinimum || priceError===priceCopy.refusal);
+  const canCorrectPrice=!priceReadOnly && (priceError===priceCopy.belowMinimum || priceError===priceCopy.refusal ||
+    priceError===priceCopy.amountFormat || priceError===priceCopy.storageMinimum);
   const signedPreparation = preparation?.status === 'signed' && preparation.binding.approval_id === approval.id &&
     preparation.binding.base_version_id === (approval.base_listing_version_id ?? null) ? preparation : null;
   const preparationReady = (!resolvePreparation || preparationResolved) &&

@@ -6,6 +6,7 @@ import EditListingPage from './page';
 import { ToastProvider, useToast } from '@/components/Toast';
 import { ACTION_AUTH_REFRESH } from '@/lib/action-auth-error';
 import { LISTING_ACTION_FALLBACK } from '@/lib/listing-action-error';
+import { publicListingPriceCopy } from '@/lib/public-listing-price';
 
 const routerPush = vi.hoisted(() => vi.fn());
 const router = vi.hoisted(() => ({ push: routerPush }));
@@ -65,8 +66,62 @@ describe('EditListingPage', () => {
   afterEach(() => {
     cleanup();
     vi.unstubAllEnvs();
+    vi.restoreAllMocks();
     vi.mocked(useToast).mockReset();
     vi.clearAllMocks();
+  });
+
+  describe.each(['en', 'es', 'zh-Hans'] as const)('private draft pricing in %s', locale => {
+    it.each([
+      ['0', 'draft'], ['0.01', 'storageMinimum'], ['24,99', 'storageMinimum'],
+      ['25', 'draft'], ['249,99', 'draft'], ['250', undefined],
+    ] as const)('gives the correct guidance for %s and preserves the draft input', async (value, guidance) => {
+      vi.spyOn(navigator, 'language', 'get').mockReturnValue(locale);
+      vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', 'true');
+      const copy = publicListingPriceCopy[locale];
+      listingsApi.getListing.mockResolvedValue({
+        ...baseListing, status: 'draft', pricing: { price: 300, pricing_type: 'one_time' },
+      });
+      if (guidance === 'storageMinimum') {
+        listingsApi.updateListing.mockRejectedValueOnce({
+          response: { status: 422, data: { detail: { code: 'price_below_minimum', minimum: '25.00', currency: 'USD' } } },
+        });
+      }
+      render(<EditListingPage />);
+      const price = await screen.findByLabelText<HTMLInputElement>('Price (USD)');
+      fireEvent.change(price, { target: { value } });
+      for (const key of ['draft', 'storageMinimum'] as const) {
+        expect(!!screen.queryByText(copy[key])).toBe(key === guidance);
+      }
+      fireEvent.click(screen.getByRole('button', { name: 'Save Draft' }));
+      if (guidance === 'storageMinimum') {
+        const alert = await screen.findByRole('alert');
+        expect(alert.textContent).toBe(copy.storageMinimum);
+        expect(price.getAttribute('aria-describedby')).toBe(alert.id);
+        expect(screen.queryByText(copy.draft)).toBeNull();
+      } else {
+        await waitFor(() => expect(toast).toHaveBeenCalledWith('Listing saved', 'success'));
+      }
+      expect(listingsApi.updateListing).toHaveBeenCalledExactlyOnceWith(
+        'listing-1', expect.objectContaining({ price: Number(value.replace(',', '.')) }),
+      );
+      expect(price.value).toBe(value);
+    });
+  });
+
+  it('keeps the previous draft save error handling with the flag off', async () => {
+    vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', 'false');
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    listingsApi.getListing.mockResolvedValue({ ...baseListing, status: 'draft' });
+    listingsApi.updateListing.mockRejectedValueOnce({
+      response: { status: 422, data: { detail: { code: 'price_below_minimum', minimum: '25.00', currency: 'USD' } } },
+    });
+    render(<EditListingPage />);
+    fireEvent.change(await screen.findByLabelText('Price (USD)'), { target: { value: '24.99' } });
+    expect(screen.queryByText(publicListingPriceCopy.en.storageMinimum)).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Save Draft' }));
+    await waitFor(() => expect(toast).toHaveBeenCalledWith('Check the listing details and try again.', 'error'));
+    expect(screen.queryByText(publicListingPriceCopy.en.storageMinimum)).toBeNull();
   });
 
   describe.each([
