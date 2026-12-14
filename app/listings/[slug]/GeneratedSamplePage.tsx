@@ -1,4 +1,5 @@
 import Link from 'next/link';
+import AtAGlance from '@/components/listings/AtAGlance';
 import type { ListingDetail } from '@/types';
 import {
   samplePresentation, sampleStandardDocument, STANDARD_DOCUMENTS,
@@ -12,6 +13,9 @@ export default function GeneratedSamplePage({ listing, emitJsonLd, breadcrumbHre
 }) {
   const safe = samplePresentation(listing);
   const valid = safe.state === 'sample';
+  const listingSummaryText = valid
+    ? `“${listing.title}” is a generated marketplace example for display only.`
+    : safe.description;
   const document = valid ? sampleStandardDocument(listing.license) : null;
   const jsonld = {
     '@context': 'https://schema.org', '@type': 'CreativeWork',
@@ -25,6 +29,7 @@ export default function GeneratedSamplePage({ listing, emitJsonLd, breadcrumbHre
       <Link href={breadcrumbHref} className="text-indigo-700">Listings</Link>
       <h1 className="text-3xl font-bold">{safe.title}</h1>
       <p role="status" className="rounded-lg bg-gray-50 p-4">{safe.description}</p>
+      <AtAGlance listingSummaryText={listingSummaryText} />
       {valid && <>
         <p className="font-semibold">Not for sale</p>
         <p>{SAMPLE_DATA_COPY}</p>
