@@ -7,11 +7,12 @@ import { listingContactResources } from '@/lib/i18n/listing-contact';
 
 const actionClass = 'rounded-lg bg-[#3F51B5] px-4 py-2.5 text-sm font-medium text-white disabled:opacity-50';
 
-export default function ListingSellerContact({ id, adapter, target, locale, stillSelected }: {
+export default function ListingSellerContact({ id, adapter, target, locale, readOnly, stillSelected }: {
   id: string;
   adapter: ListingContactAdapter;
   target: ListingContactTarget;
   locale: AnonymousAllAILocale;
+  readOnly: boolean;
   stillSelected: () => boolean;
 }) {
   const { receipts } = adapter;
@@ -30,14 +31,14 @@ export default function ListingSellerContact({ id, adapter, target, locale, stil
   const { id: questionId, draftRevision } = target.question;
 
   useLayoutEffect(() => {
-    if (signedIn || disabled) return;
+    if (readOnly || signedIn || disabled) return;
     const lifetime = new AbortController();
     authLifetime.current = lifetime;
     return () => {
       lifetime.abort();
       authLifetime.current = null;
     };
-  }, [adapter, disabled, signedIn, questionId, draftRevision, target.text]);
+  }, [adapter, disabled, readOnly, signedIn, questionId, draftRevision, target.text]);
 
   const settledOrUncertain = receipt.outcome === 'delivered' || receipt.outcome === 'pending' || receipt.outcome === 'unknown';
   const status = receipt.outcome !== 'none' ? receipt.outcome
@@ -47,7 +48,7 @@ export default function ListingSellerContact({ id, adapter, target, locale, stil
   const canAct = (availability === 'ready' || availability === 'interrupted') && (!signedIn || receipt.canIssue);
 
   function canUseSelection() {
-    return stillSelected() && (target.selection.kind !== 'turn' || receipts.promote(target.question, target.selection.ordinal));
+    return !readOnly && stillSelected() && (target.selection.kind !== 'turn' || receipts.promote(target.question, target.selection.ordinal));
   }
 
   function chooseAuth(choice: ListingContactAuthChoice) {
@@ -81,7 +82,7 @@ export default function ListingSellerContact({ id, adapter, target, locale, stil
         <p className="mt-2 whitespace-pre-wrap break-words text-gray-900">{target.text}</p>
       ) : <p className="mt-2 text-gray-700">{copy.enterQuestion}</p>}
       {status && <p role="status" className="mt-2 text-gray-700">{copy[status]}</p>}
-      {target.text.trim() && !settledOrUncertain && !disabled && (
+      {!readOnly && target.text.trim() && !settledOrUncertain && !disabled && (
         <div className="mt-3 space-y-3">
           <p id={`${id}-consent`} className="text-gray-700">{signedIn ? copy.mediation : copy.authConsent}</p>
           {signedIn ? (

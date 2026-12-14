@@ -3,6 +3,7 @@ import type { AnonymousAllAILocale } from './anonymous-allai';
 const en = {
   contact: 'Contact seller',
   contactAboutTurn: 'Ask the seller this question',
+  viewContactStatus: 'View seller contact status',
   question: 'Question for the seller',
   enterQuestion: 'Enter your question above to contact the seller.',
   noVerifiedAnswer: 'allAI couldn’t verify an answer from the public listing information.',
@@ -32,6 +33,7 @@ export const listingContactResources: Record<AnonymousAllAILocale, typeof en> = 
   es: {
     contact: 'Contactar con el vendedor',
     contactAboutTurn: 'Hacer esta pregunta al vendedor',
+    viewContactStatus: 'Ver el estado de la pregunta al vendedor',
     question: 'Pregunta para el vendedor',
     enterQuestion: 'Escribe tu pregunta arriba para contactar con el vendedor.',
     noVerifiedAnswer: 'allAI no pudo verificar una respuesta con la información pública del anuncio.',
@@ -58,6 +60,7 @@ export const listingContactResources: Record<AnonymousAllAILocale, typeof en> = 
   'zh-Hans': {
     contact: '联系卖家',
     contactAboutTurn: '向卖家提出此问题',
+    viewContactStatus: '查看向卖家提问的状态',
     question: '给卖家的问题',
     enterQuestion: '请在上方输入问题以联系卖家。',
     noVerifiedAnswer: 'allAI 未能根据商品公开信息核实答案。',

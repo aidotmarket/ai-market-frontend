@@ -17,6 +17,8 @@ import { authSessionIdentity, useAuthStore } from '@/store/auth';
 
 type ListingSnapshot = Snapshot<'listing'>;
 type TerminalAction = Extract<Action, { type: 'finish-turn' | 'interrupt-turn' }>;
+type DraftAction = Extract<Action, { type: 'edit-question' | 'recover-question' }>;
+type ContactSource = ListingContactSource | { kind: 'retained'; questionId: string };
 type View = {
   snapshot: ListingSnapshot | null;
   draft?: string;
@@ -25,6 +27,8 @@ type View = {
 };
 
 const ATTEMPT_TIMEOUT_MS = 45_000;
+const subscribeInactive = () => () => {};
+const inactiveVersion = () => 0;
 
 export default function SealedListingQuestions({ admission, listingId, listingSlug }: {
   admission: ListingAdmission | null;
@@ -45,7 +49,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
     && sameListingContactScope(suppliedContact.scope, admission.options.scope)
     ? suppliedContact : null;
   const [view, setView] = useState<View>({ snapshot: null });
-  const [contactSource, setContactSource] = useState<ListingContactSource | null>(null);
+  const [contactSource, setContactSource] = useState<ContactSource | null>(null);
   const contactBinding = useRef<{
     scope: ListingAdmission['options']['scope'];
     credential: string;
@@ -54,7 +58,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
   }>(null);
   const suspendedAdmissions = useRef(new WeakSet<ListingAdmission>());
   const controls = useRef<{
-    accept: (action: Action) => ListingSnapshot | null;
+    accept: (action: Action, onDraftReplaced?: (before: ListingSnapshot) => void) => ListingSnapshot | null;
     ask: (locale: AnonymousAllAILocale, onBegin: (before: ListingSnapshot, ordinal: number) => void) => void;
     current: () => ListingSnapshot | null;
     retry: (interrupt: boolean) => void;
@@ -155,14 +159,16 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
       }, Math.max(0, deadline - now()));
     }
 
-    function accept(action: Action) {
+    function accept(action: Action, onDraftReplaced?: (before: ListingSnapshot) => void) {
       if (!active || !bindingIsCurrent()) return null;
       const result = checkpoint.accept(action);
       scheduleExpiry();
       if (result.status === 'accepted' && result.snapshot.kind === 'listing') {
+        const before = snapshot;
         snapshot = result.snapshot;
         writeFailed = false;
         publish();
+        if (before && before.draftRevision !== snapshot.draftRevision) onDraftReplaced?.(before);
         return snapshot;
       }
       if (result.status === 'storage-failed' || result.status === 'capacity' || result.status === 'invalid-transition') {
@@ -303,11 +309,27 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
   const lastTurn = snapshot?.turns.at(-1);
   const pending = lastTurn?.result.kind === 'pending';
   const contactActive = snapshot !== null && adapter !== null;
-  const signedInReceipts = contactActive && adapter.accountId !== null ? adapter.receipts : null;
+  const contactReceipts = contactActive ? adapter.receipts : null;
+  const receiptVersion = contactReceipts?.getVersion ?? inactiveVersion;
+  useSyncExternalStore(contactReceipts?.subscribe ?? subscribeInactive, receiptVersion, receiptVersion);
+  const signedInReceipts = adapter?.accountId != null ? contactReceipts : null;
   useEffect(() => {
     void signedInReceipts?.refresh();
   }, [signedInReceipts]);
-  const target = snapshot && contactSource && adapter ? listingContactTarget(snapshot, contactSource) : null;
+  const retainedDrafts = contactReceipts?.retainedDrafts() ?? [];
+  const retained = contactSource?.kind === 'retained'
+    ? retainedDrafts.find(({ question }) => question.id === contactSource.questionId) : undefined;
+  const target = retained ? { ...retained, selection: { kind: 'draft', question: retained.question } as const }
+    : snapshot && contactReceipts && contactSource && contactSource.kind !== 'retained'
+      ? listingContactTarget(snapshot, contactSource) : null;
+
+  function replaceDraft(action: DraftAction) {
+    if (!contactReceipts) return controls.current?.accept(action);
+    return controls.current?.accept(action, before => {
+      const previous = listingContactTarget(before, { kind: 'draft' });
+      if (previous.selection.kind === 'draft') contactReceipts.retainUnresolvedDraft(previous);
+    });
+  }
 
   function askAllAI() {
     controls.current?.ask(locale, (before, ordinal) => {
@@ -321,7 +343,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
 
   function stillSelected() {
     const current = controls.current?.current();
-    if (!current || !contactSource || !target) return false;
+    if (!current || !contactSource || contactSource.kind === 'retained' || !target) return false;
     const selected = listingContactTarget(current, contactSource);
     return selected.question.id === target.question.id && selected.question.draftRevision === target.question.draftRevision
       && selected.text === target.text;
@@ -351,7 +373,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
               {['fallback', 'failed', 'interrupted'].includes(result.kind) && (
                 <button type="button" className="mt-2 text-[#3F51B5] underline"
                   onClick={() => {
-                    if (controls.current?.accept({ type: 'recover-question', ordinal, draftRevision: snapshot.draftRevision })) {
+                    if (replaceDraft({ type: 'recover-question', ordinal, draftRevision: snapshot.draftRevision })) {
                       setContactSource(source => source && { kind: 'draft' });
                     }
                   }}>
@@ -369,7 +391,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
       )}
       {!snapshot && <p role="status" className="mb-3 text-sm text-gray-700">Listing Q&A is unavailable for this session.</p>}
       <textarea aria-label="Your question" autoComplete="off" rows={3} value={question} readOnly={!snapshot}
-        onChange={(event) => controls.current?.accept({ type: 'edit-question', question: event.target.value })}
+        onChange={(event) => replaceDraft({ type: 'edit-question', question: event.target.value })}
         placeholder="What would you like to know about this dataset?"
         className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#3F51B5]"
       />
@@ -386,8 +408,24 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
           {contactCopy.contact}
         </button>
       )}
+      {!!retainedDrafts.length && (
+        <ul className="mt-3 space-y-3">
+          {retainedDrafts.map(({ question, text }) => {
+            const questionId = `${contactId}-draft-${question.draftRevision}`;
+            return (
+              <li key={question.id} className="rounded-lg border border-gray-200 p-3 text-sm">
+                <p id={questionId} className="whitespace-pre-wrap break-words">{text}</p>
+                <button type="button" aria-controls={target ? contactId : undefined} aria-describedby={questionId}
+                  className="mt-2 text-[#3F51B5] underline" onClick={() => {
+                    if (controls.current?.current()) setContactSource({ kind: 'retained', questionId: question.id });
+                  }}>{contactCopy.viewContactStatus}</button>
+              </li>
+            );
+          })}
+        </ul>
+      )}
       {adapter && target && (
-        <ListingSellerContact key={target.question.id} id={contactId} adapter={adapter} target={target}
+        <ListingSellerContact key={target.question.id} id={contactId} adapter={adapter} target={target} readOnly={!!retained}
           locale={locale} stillSelected={stillSelected} />
       )}
       {writeFailed && <p role="alert" className="mt-2 text-sm text-gray-700">Your last change could not be saved.</p>}

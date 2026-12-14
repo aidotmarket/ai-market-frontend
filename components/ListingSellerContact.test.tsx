@@ -326,6 +326,59 @@ describe('inline listing seller contact', () => {
     expect(f.send).toHaveBeenCalledTimes(2);
   });
 
+  it('reopens an unresolved direct question across edits and remount without sending again', async () => {
+    const f = fixture();
+    const readAvailability = vi.spyOn(f.adapter, 'readAvailability');
+    let loseAck!: (error: Error) => void;
+    f.send.mockReturnValueOnce(new Promise((_, reject) => { loseAck = reject; }));
+    const view = render(widget(f.admission, f.model));
+    await settle();
+    edit(exact);
+    click(copy.contact);
+    click(copy.send);
+    const [original, attempt] = f.send.mock.calls[0];
+    expect(original.text).toBe(exact);
+    expect(original.question).toEqual({ id: 'draft:1', draftRevision: 1 });
+    expect(attempt.question).toEqual(original.question);
+    expect(status()).toBe(copy.pending);
+
+    edit(other);
+    expect(panelQuestion()).toBe(other);
+    click(copy.viewContactStatus);
+    expect(panelQuestion()).toBe(exact);
+    expect(status()).toBe(copy.pending);
+    expect(sendButton()).toBeNull();
+    expect(questionInput().value).toBe(other);
+    click(copy.contact);
+    click(copy.send);
+    const [second, secondAttempt] = f.send.mock.calls[1];
+    expect(second.text).toBe(other);
+    expect(second.question).not.toEqual(original.question);
+    await report(f, { attempt: secondAttempt, outcome: 'delivered' });
+    expect(status()).toBe(copy.delivered);
+    await act(async () => loseAck(new Error('synthetic lost acknowledgement')));
+    view.unmount();
+
+    render(widget(f.restore(), f.model));
+    await settle();
+    click(copy.viewContactStatus);
+    expect(panelQuestion()).toBe(exact);
+    expect(status()).toBe(copy.unknown);
+    expect(readAvailability).toHaveBeenLastCalledWith(original);
+    expect(sendButton()).toBeNull();
+    await report(f, { attempt: secondAttempt, outcome: 'delivered' }, { attempt, outcome: 'delivered' });
+    expect(status()).toBe(copy.delivered);
+    expect(panelQuestion()).toBe(exact);
+    expect(sendButton()).toBeNull();
+    expect(questionInput().value).toBe(other);
+    click(copy.contact);
+    expect(panelQuestion()).toBe(other);
+    expect(status()).toBe(copy.delivered);
+    expect(screen.queryByRole('list', { name: 'Private listing Q&A' })).toBeNull();
+    expect(f.streamQuestion).not.toHaveBeenCalled();
+    expect(f.send.mock.calls.map(([, issued]) => issued)).toEqual([attempt, secondAttempt]);
+  });
+
   it('restores a pending history lock on a replacement model and reflects late delivery across remount', async () => {
     const f = fixture();
     f.streamQuestion.mockReturnValueOnce(new Promise(() => {}));
@@ -414,8 +467,11 @@ describe('inline listing seller contact', () => {
     click(copy.contact);
     click(copy.send);
     const attempt = f.send.mock.calls[0][1];
+    edit(other);
+    expect(screen.getByRole('button', { name: copy.viewContactStatus })).toBeTruthy();
     view.rerender(widget(f.admission, f.model, 'another-listing'));
     await report(f, { attempt, outcome: 'delivered' });
+    expect(screen.queryByRole('button', { name: copy.viewContactStatus })).toBeNull();
     expect(screen.queryByText(copy.delivered)).toBeNull();
     expect(screen.queryByText(exact)).toBeNull();
     view.rerender(widget(f.restore(), f.model));
@@ -424,6 +480,7 @@ describe('inline listing seller contact', () => {
       f.switchBuyer(otherBuyer);
       view.rerender(widget(f.restore(otherBuyer.adapter), otherBuyer.model));
     });
+    expect(screen.queryByRole('button', { name: copy.viewContactStatus })).toBeNull();
     expect(screen.queryByRole('region', { name: copy.question })).toBeNull();
     expect(screen.queryByText(copy.delivered)).toBeNull();
     expect(questionInput().value).toBe('');

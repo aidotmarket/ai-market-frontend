@@ -12,6 +12,7 @@ export type ListingReceiptScope = Readonly<Extract<FlowScope, { kind: 'listing' 
 /** The adapter supplies a stable ID for the exact question within its flow.
  * Keep this identity and original draft revision when adding a history turn. */
 export type ListingReceiptQuestion = Readonly<{ id: string; draftRevision: number }>;
+type RetainedDraft = Readonly<{ question: ListingReceiptQuestion; text: string }>;
 export type ListingReceiptSelection =
   | { kind: 'draft'; question: ListingReceiptQuestion }
   | { kind: 'turn'; ordinal: number };
@@ -43,6 +44,8 @@ export interface ListingReceiptModel {
   getVersion(): number;
   read(selection: ListingReceiptSelection): { outcome: DeliveryOutcome | 'none'; canIssue: boolean };
   refresh(): Promise<void>;
+  retainUnresolvedDraft(draft: RetainedDraft): void;
+  retainedDrafts(): readonly RetainedDraft[];
   promote(question: ListingReceiptQuestion, turnOrdinal: number): boolean;
   /** Call only on explicit, independently authorized issuance. Reserves once
    * in this owner. The caller supplies a fresh, server-compatible command ID. */
@@ -73,6 +76,8 @@ function canIssueAfter(outcome: DeliveryOutcome | 'none') {
 
 function createBinding(scope: ListingReceiptScope, readReceipts: ListingReceiptReader) {
   const receipts = new Map<string, ListingDeliveryReceipt>();
+  // Keep superseded direct questions in the same live owner as their receipts.
+  const retained = new Map<string, RetainedDraft>();
   const turns = new Map<number, ListingReceiptQuestion>();
   const ordinals = new Map<string, number>();
   const commands = new Map<string, { key: string; number: number }>();
@@ -138,6 +143,15 @@ function createBinding(scope: ListingReceiptScope, readReceipts: ListingReceiptR
       const outcome = (question && receipts.get(questionKey(question))?.outcome) ?? 'none';
       return { outcome, canIssue: active && ready && !!question && canIssueAfter(outcome) };
     },
+    retainUnresolvedDraft({ question, text }) {
+      const key = questionKey(question);
+      const receipt = receipts.get(key);
+      if (!active || retained.has(key) || ordinals.has(key)
+        || (receipt?.outcome !== 'pending' && receipt?.outcome !== 'unknown')) return;
+      retained.set(key, { question: receipt.attempt.question, text });
+      publish();
+    },
+    retainedDrafts: () => [...retained.values()],
     async refresh() {
       if (!active) return;
       const readNumber = ++latestRead;
@@ -193,6 +207,7 @@ function createBinding(scope: ListingReceiptScope, readReceipts: ListingReceiptR
     retire() {
       active = false;
       receipts.clear();
+      retained.clear();
       turns.clear();
       ordinals.clear();
       commands.clear();
