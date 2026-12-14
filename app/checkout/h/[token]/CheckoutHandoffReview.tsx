@@ -56,7 +56,7 @@ export default function CheckoutHandoffReview() {
 
   const inspect = useCallback(async (review: Review, explicit: boolean, existingListing?: ListingDetail | null) => {
     if (!review.isActive()) return;
-    const inspection = review.beginInspection(explicit);
+    const inspection = review.beginInspection(explicit, review.getRefusal() === 'gate');
     setError(null);
     setExpired(null);
     let outcome: Parameters<typeof inspection.finish>[0] = { refusal: 'transient' };
@@ -191,9 +191,8 @@ export default function CheckoutHandoffReview() {
           return;
         } finally {
           purchase.finish(outcome);
-          if ('rejected' in outcome && !review.hasPurchaseClaim()) {
+          if ('rejected' in outcome && !review.hasPurchaseClaim() && review.setRecoverableClaim(false)) {
             clearCheckoutReplay(replayKey);
-            review.setRecoverableClaim(false);
           }
           if (review.getRefusal() === 'terminal' || review.hasClosedReceipt()) clearHandoffCheckoutReplay(buyerId, token);
         }

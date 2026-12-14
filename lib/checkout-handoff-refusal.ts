@@ -12,12 +12,12 @@ export function handoffRefusal(error: unknown, source: 'inspection' | 'purchase'
   const status = (error as { response?: { status?: number } })?.response?.status;
   const code = checkoutErrorCode(error) ?? '';
   const outcome = checkoutOutcome(error);
+  if (code === 'HANDOFF_PURCHASE_BINDING_CHANGED') return 'binding-changed';
+  if (code === 'CHECKOUT_PURCHASE_BINDING_CHANGED' || code === 'CHECKOUT_PROVIDER_BINDING_CONFLICT') return 'binding-terminal';
   if (outcome === 'terminal' || [
     'HANDOFF_UNAVAILABLE', 'HANDOFF_TERMS_CHANGED', 'CHECKOUT_FACTS_CHANGED',
-    'CHECKOUT_REVIEW_REQUIRED', 'CHECKOUT_REQUEST_CHANGED', 'CHECKOUT_PURCHASE_BINDING_CHANGED',
-    'CHECKOUT_PROVIDER_BINDING_CONFLICT',
+    'CHECKOUT_REVIEW_REQUIRED', 'CHECKOUT_REQUEST_CHANGED',
   ].includes(code) || (source === 'inspection' && status === 404)) return 'terminal';
-  if (code === 'HANDOFF_PURCHASE_BINDING_CHANGED') return 'binding-changed';
   if (outcome === 'operator') return 'receipt';
   if (code === 'STALE_ORDER_NEEDS_RECONCILIATION' || code === 'CHECKOUT_ALREADY_IN_PROGRESS') {
     return source === 'purchase' ? 'retry' : 'transient';
