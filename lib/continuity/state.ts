@@ -40,10 +40,11 @@ type Turn = {
   ordinal: number;
   question: MessageText;
   result: TurnResult | { kind: 'pending' };
+  origin?: { draftRevision: number } | { ordinal: number };
 };
 
 type Drafts = {
-  listing: { question: MessageText };
+  listing: { question: MessageText; recoveredFrom?: number };
   respond: RespondDraft;
 };
 
@@ -83,9 +84,10 @@ export function initialSnapshot(kind: Journey): Snapshot {
     : { kind, ...versions, draft: emptyRespondDraft() };
 }
 
-function editQuestion(state: Snapshot<'listing'>, question: string) {
-  if (state.draft.question === question) return state;
-  return { ...state, draftRevision: state.draftRevision + 1, draft: { question } };
+function editQuestion(state: Snapshot<'listing'>, question: string, recoveredFrom?: number) {
+  if (state.draft.question === question && state.draft.recoveredFrom === recoveredFrom) return state;
+  const draft = recoveredFrom === undefined ? { question } : { question, recoveredFrom };
+  return { ...state, draftRevision: state.draftRevision + 1, draft };
 }
 
 function transition(state: Snapshot, action: Action): Snapshot | undefined {
@@ -96,11 +98,13 @@ function transition(state: Snapshot, action: Action): Snapshot | undefined {
       if (state.accountId !== null) return;
       return { ...state, accountId: action.accountId };
     case 'edit-question':
-      return editQuestion(state, action.question);
+      return state.draft.question === action.question ? state : editQuestion(state, action.question);
     case 'begin-turn': {
       const question = state.draft.question;
       if (!question.trim() || last?.result.kind === 'pending') return;
-      const turn: Turn = { ordinal: state.turns.length + 1, question, result: { kind: 'pending' } };
+      const { recoveredFrom } = state.draft;
+      const origin = recoveredFrom === undefined ? { draftRevision: state.draftRevision } : { ordinal: recoveredFrom };
+      const turn: Turn = { ordinal: state.turns.length + 1, question, result: { kind: 'pending' }, origin };
       return { ...editQuestion(state, ''), turns: [...state.turns, turn] };
     }
     case 'interrupt-turn':
@@ -118,7 +122,7 @@ function transition(state: Snapshot, action: Action): Snapshot | undefined {
       if (state.draftRevision !== action.draftRevision || action.ordinal < 1) return;
       const turn = state.turns[action.ordinal - 1];
       if (!turn || turn.result.kind === 'answered' || turn.result.kind === 'pending') return;
-      return editQuestion(state, turn.question);
+      return editQuestion(state, turn.question, turn.origin && 'ordinal' in turn.origin ? turn.origin.ordinal : turn.ordinal);
     }
   }
 }
@@ -213,6 +217,12 @@ function validTurnResult(value: unknown): value is Turn['result'] {
   }
 }
 
+function isOriginalTurn(turns: unknown[], ordinal: unknown, question: unknown, limit: number) {
+  if (!isRevision(ordinal) || ordinal < 1 || ordinal > limit) return false;
+  const source = turns[ordinal - 1];
+  return record(source) && source.question === question && !(record(source.origin) && 'ordinal' in source.origin);
+}
+
 function validRespondDraft(value: unknown): value is RespondDraft {
   return record(value) && typeof value.proposal === 'string' && typeof value.proposedPrice === 'string'
     && typeof value.timeline === 'string' && typeof value.open === 'boolean';
@@ -252,9 +262,15 @@ export function isSnapshot(value: unknown, kind: Journey): value is Snapshot {
   }
 
   const turns = value.turns;
+  const { question, recoveredFrom } = value.draft;
+  const { draftRevision } = value;
   return (value.accountId == null || (typeof value.accountId === 'string' && value.accountId.length > 0))
-    && typeof value.draft.question === 'string' && Array.isArray(turns)
+    && typeof question === 'string' && Array.isArray(turns)
+    && (recoveredFrom === undefined || isOriginalTurn(turns, recoveredFrom, question, turns.length))
     && turns.length <= value.revision && turns.every((turn, i) => record(turn)
       && turn.ordinal === i + 1 && typeof turn.question === 'string' && turn.question.trim().length > 0
+      && (turn.origin === undefined || (record(turn.origin)
+        && ('ordinal' in turn.origin ? isOriginalTurn(turns, turn.origin.ordinal, turn.question, i)
+          : isRevision(turn.origin.draftRevision) && turn.origin.draftRevision < draftRevision)))
       && validTurnResult(turn.result) && (turn.result.kind !== 'pending' || i === turns.length - 1));
 }

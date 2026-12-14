@@ -81,7 +81,7 @@ describe('sealed continuity checkpoint', () => {
       status: 'active', automaticSend: 'disarmed',
       snapshot: {
         kind: 'listing', accountId: null, revision, draftRevision: 2, draft: { question: '' },
-        turns: [{ ordinal: 1, question: '保留这条问题', result }],
+        turns: [{ ordinal: 1, question: '保留这条问题', result, origin: { draftRevision: 1 } }],
       },
     });
   });
@@ -105,10 +105,10 @@ describe('sealed continuity checkpoint', () => {
     const writes = f.storage.setItem.mock.calls.length;
     expect(read(ready(f.open('restore')))).toEqual({
       ...last, turns: [
-        { ordinal: 1, question: question.question, result: { kind: 'answered', answer: '答复\n😊' } },
-        { ordinal: 2, question: 'second', result: { kind: 'failed' } },
-        { ordinal: 3, question: 'third', result: { kind: 'fallback', outcome: 'answer_unverified' } },
-        { ordinal: 4, question: 'fourth', result: { kind: 'interrupted' } },
+        { ordinal: 1, question: question.question, result: { kind: 'answered', answer: '答复\n😊' }, origin: { draftRevision: 1 } },
+        { ordinal: 2, question: 'second', result: { kind: 'failed' }, origin: { draftRevision: 3 } },
+        { ordinal: 3, question: 'third', result: { kind: 'fallback', outcome: 'answer_unverified' }, origin: { draftRevision: 5 } },
+        { ordinal: 4, question: 'fourth', result: { kind: 'interrupted' }, origin: { draftRevision: 7 } },
       ],
     });
     expect(f.storage.setItem).toHaveBeenCalledTimes(writes);

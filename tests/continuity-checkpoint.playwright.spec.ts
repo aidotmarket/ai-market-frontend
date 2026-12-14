@@ -212,7 +212,10 @@ test('terminal completion survives immediate document replacement and a pending 
       status: 'active', automaticSend: 'disarmed',
       snapshot: {
         kind: 'listing', accountId: null, revision: terminal ? 3 : 2, draftRevision: 2, draft: { question: '' },
-        turns: [{ ordinal: 1, question: '保留这条问题', result: terminal ? { kind: 'answered', answer: '完成' } : { kind: 'interrupted' } }],
+        turns: [{
+          ordinal: 1, question: '保留这条问题', origin: { draftRevision: 1 },
+          result: terminal ? { kind: 'answered', answer: '完成' } : { kind: 'interrupted' },
+        }],
       },
     });
     expect(recovery).toMatchObject(terminal

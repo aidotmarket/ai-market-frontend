@@ -215,6 +215,7 @@ describe('admitted listing Q&A through InquiryWidget', () => {
     render(widget(f.restore()));
     expect(f.snapshot().turns).toEqual([{
       ordinal: 1, question: '  Exact refused input 🧪  ', result: { kind: 'fallback', outcome: 'message_too_long' },
+      origin: { draftRevision: 1 },
     }]);
     expect(screen.getByText(anonymousAllAIResources('en').safeOutcomes.message_too_long)).toBeTruthy();
     expect(question()).toBe('Unsent next input');
@@ -408,7 +409,7 @@ describe('admitted listing Q&A through InquiryWidget', () => {
       });
 
       const turns: ReturnType<typeof f.snapshot>['turns'] = [
-        { ordinal: 1, question: firstQuestion, result: { kind: 'answered', answer: firstAnswer } },
+        { ordinal: 1, question: firstQuestion, result: { kind: 'answered', answer: firstAnswer }, origin: { draftRevision: 1 } },
       ];
       if (lastTurn === 'completed') {
         for (let i = 0; i < 5; i++) edit(`Scratch draft ${i}`);
@@ -420,7 +421,7 @@ describe('admitted listing Q&A through InquiryWidget', () => {
         edit(secondQuestion);
         ask();
         await settle();
-        turns.push({ ordinal: 2, question: secondQuestion, result: { kind: 'interrupted' } });
+        turns.push({ ordinal: 2, question: secondQuestion, result: { kind: 'interrupted' }, origin: { draftRevision: 6 } });
       }
 
       const before = f.snapshot();
