@@ -153,8 +153,10 @@ function ConversationView({ id, isCurrent }: { id: string; isCurrent: () => bool
       // also requires the reply's session generation and access to still be current.
       await refresh(replyOwner === authSessionOwner() && accessAtSend === privateAccessVersion.current);
     } catch (err) {
-      if (isCurrentReply() && (!privateHistoryEnabled || replyOwner === authSessionOwner())) {
-        if (privateHistoryEnabled && isConversationAccessLoss(err)) revokePrivateHistory();
+      if (isCurrentReply()) {
+        if (privateHistoryEnabled && replyOwner === authSessionOwner() && isConversationAccessLoss(err)) {
+          revokePrivateHistory();
+        }
         setReplyError(customerRefusal(err, INQUIRY_REFUSALS, customerActionError("send your reply")));
       }
     } finally {

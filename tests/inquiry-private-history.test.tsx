@@ -509,6 +509,38 @@ describe('buyer-private inquiry history', () => {
       });
     });
 
+    it.each([
+      [422, 'Please revise your message before sending it again.'],
+      [503, "We couldn't send your reply just now."],
+    ])('reports a failed reply after a same-account session generation change (HTTP %i)', async (status, feedback) => {
+      const pending = deferred<typeof replyAck>();
+      api.post.mockReturnValueOnce(pending.promise);
+      await mount();
+      const expectedPrivateReads = flag === 'true' ? 1 : 0;
+      expect(privateCalls()).toHaveLength(expectedPrivateReads);
+      if (flag === 'true') expect(privateSection()).toBeTruthy();
+
+      await sendReply();
+      await act(async () => advanceAuthSessionOwner(false));
+      expect(privateSection()).toBeNull();
+
+      const failure = httpError(status);
+      await act(async () => pending.reject(status === 422 ? {
+        ...failure, response: { ...failure.response, data: { detail: 'Message held for review. Please revise.' } },
+      } : failure));
+
+      const composer = screen.getByRole('textbox');
+      expect(composer).toHaveProperty('value', 'Synthetic reply');
+      expect(composer).toHaveProperty('disabled', false);
+      expect(screen.getByRole('button', { name: 'Reply' })).toHaveProperty('disabled', false);
+      expect(api.post).toHaveBeenCalledExactlyOnceWith(`/conversations/${inquiry}/reply`, {
+        content: 'Synthetic reply', role: 'buyer',
+      });
+      expect(privateSection()).toBeNull();
+      expect(privateCalls()).toHaveLength(expectedPrivateReads);
+      expect(screen.getByRole('alert').textContent).toContain(feedback);
+    });
+
     it.each(['route', 'account', 'account A-B-A'] as const)('ignores a reply success after a %s change', async (change) => {
       const pending = deferred<typeof replyAck>();
       api.post.mockReturnValueOnce(pending.promise);
