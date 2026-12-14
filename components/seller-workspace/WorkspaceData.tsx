@@ -363,7 +363,7 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
     if(refusal){const message=sampleUploadRefusal(refusal);setSampleError(message.copy);return;}
     const next=[...sampleIndicesRef.current,index].sort((a,b)=>a-b);sampleIndicesRef.current=next;
     setSampleError(null);setSampleIndices(next);
-    if (amendment && sampleRowsRef.current[index]?.uploaded) {
+    if (amendment && (sampleRowsRef.current[index]?.uploaded || confirmedSampleIndices.current.includes(index))) {
       saveAmendmentSelection(next);
     } else {
       setSampleRows(rows=>({...rows,[index]:{progress:0,uploaded:false,error:null}}));
@@ -417,13 +417,17 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
         });
       }
       if (amendment && failure instanceof Error && failure.message === 'sample_selection_save_failed') return;
-      const uncertain = !!amendment && !uploadConfirmed && axios.isAxiosError(failure) && !response;
-      const needsReload = removed || uncertain;
+      const uncertain = !!amendment && !uploadConfirmed && axios.isAxiosError(failure) &&
+        (!response || response.status === 408 || response.status >= 500);
+      const refreshFailed = !!amendment && uploadConfirmed;
+      const needsReload = removed || uncertain || refreshFailed;
       let copy = sampleAmendmentError(failure, refusal.copy);
       if (removed) {
         copy += ` ${SAMPLE_DRAFT_COPY_REMOVED_MESSAGE}${amendment ? ` ${LIVE_SAMPLE_UNCHANGED_MESSAGE}` : ''}`;
       } else if (uncertain) {
         copy = 'We could not confirm the sample upload outcome.';
+      } else if (refreshFailed) {
+        copy = 'The upload completed, but we could not verify the saved sample draft.';
       }
       if (needsReload && amendment) {
         copy += ' Reload sample draft before continuing.';

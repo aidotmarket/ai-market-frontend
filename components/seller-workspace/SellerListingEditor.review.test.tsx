@@ -136,7 +136,10 @@ it('retains the backed copy and requires confirmed upload for a connector propos
   mocks.currentPublication.mockResolvedValue({listing_id: 'original-listing', listing_version_id: 'base-version',
     slug: 'regional-sales', status: 'published', is_listed: true});
   mocks.preview.mockResolvedValue({version: 5, publication_version_id: 'base-version', eligible_grant_ids: []});
-  mocks.readAmendmentReview.mockRejectedValue({response: {status: 409, data: {detail: 'sample_selection_changed'}}});
+  mocks.readAmendmentReview.mockImplementation(async () => {
+    if (!uploaded) throw refusal('sample_selection_changed');
+    return {sample_files: draft.content.sample_object_indices.map(index => ({index, state: 'available'}))};
+  });
   mocks.buyer.mockResolvedValue({sample_files: [{index: 0, state: 'available'}]});
   let confirmUpload!: () => void;
   mocks.upload.mockImplementation(() => new Promise<void>(resolve => {
@@ -150,8 +153,8 @@ it('retains the backed copy and requires confirmed upload for a connector propos
   render(<SampleAmendmentEditor draftId="sample-draft" connections={[guidedConnection]} refreshConnections={async () => [guidedConnection]}
     onReturn={vi.fn()} onDisabled={vi.fn()} />);
   const review = await screen.findByRole<HTMLButtonElement>('button', {name: 'Review sample change'});
-  expect(screen.getByText('Replace uploaded copy')).toBeTruthy();
-  expect(screen.getByText('Upload local copy')).toBeTruthy();
+  expect(screen.queryByText('Replace uploaded copy')).toBeNull();
+  expect(screen.getAllByText('Upload local copy')).toHaveLength(2);
   expect(screen.queryByRole('progressbar', {name: /regions.csv/})).toBeNull();
   expect(review.disabled).toBe(true);
 
@@ -161,7 +164,7 @@ it('retains the backed copy and requires confirmed upload for a connector propos
   fireEvent.click(retained);
   await waitFor(() => expect(retained.disabled).toBe(false));
   expect(mocks.amendmentSave.mock.calls.map(call => call[1])).toEqual([[1], [0, 1]]);
-  expect(screen.getByText('Replace uploaded copy')).toBeTruthy();
+  expect(screen.queryByText('Replace uploaded copy')).toBeNull();
   expect(mocks.upload).not.toHaveBeenCalled();
   expect(review.disabled).toBe(true);
 
@@ -202,6 +205,7 @@ function pausedAmendment(content: Partial<SavedListingDraft['content']>, version
   const onReturn = vi.fn();
   return {
     saved: () => saved,
+    advanceVersion: () => { saved = {...saved, version: saved.version + 1}; },
     onReturn,
     open: () => render(<SampleAmendmentEditor draftId={scope.draft_id} connections={[guidedConnection]} refreshConnections={async () => [guidedConnection]}
       onReturn={onReturn} onDisabled={vi.fn()} />),
@@ -274,9 +278,9 @@ it.each([
   reload();
   const freshOptIn = await screen.findByRole<HTMLInputElement>('checkbox', {name: /Allow AI preview/});
   expect(freshOptIn.checked).toBe(false);
-  expect(mocks.buyer).toHaveBeenCalledWith('regional-sales', expect.any(AbortSignal));
+  expect(mocks.buyer).not.toHaveBeenCalled();
   expect(screen.queryByRole('progressbar', {name: /sales.csv/})).toBeNull();
-  expect(screen.getByRole('progressbar', {name: /regions.csv/})).toBeTruthy();
+  expect(screen.queryByRole('progressbar', {name: /regions.csv/})).toBeNull();
   expect(review().disabled).toBe(true);
   expect(mocks.amendmentSave).not.toHaveBeenCalled();
 
@@ -306,6 +310,142 @@ it.each([
     {enabled: false, consent_revision: 6, grant_ids: [], profile: null}, expect.any(AbortSignal));
 });
 
+function publishedPendingSample() {
+  const {saved, open, advanceVersion} = pausedAmendment({sample_decision: 'member_files', sample_object_indices: [0]});
+  const grant = id(51);
+  let backed = true;
+  mocks.currentPublication.mockResolvedValue({listing_id: 'original-listing', listing_version_id: 'base-version',
+    slug: 'regional-sales', status: 'published', is_listed: true});
+  mocks.buyer.mockResolvedValue({sample_files: [{index: 0, state: 'available'}]});
+  mocks.readAmendmentReview.mockImplementation(async () => {
+    const indices = saved().content.sample_object_indices ?? [];
+    if (!backed && indices.includes(0)) throw refusal('sample_selection_changed');
+    return {sample_files: indices.map(index => ({index, state: 'available'}))};
+  });
+  const preview = (revision: number) => mocks.preview.mockResolvedValue({
+    version: revision, publication_version_id: 'base-version', eligible_grant_ids: [grant],
+  });
+  preview(5);
+  const retire = () => { advanceVersion(); backed = false; };
+  const install = () => { advanceVersion(); backed = true; };
+  const optIn = () => screen.findByRole<HTMLInputElement>('checkbox', {name: /Allow AI preview/});
+  const review = () => screen.getByRole<HTMLButtonElement>('button', {name: 'Review sample change'});
+  const upload = () => fireEvent.change(screen.getByLabelText('Upload sample sales.csv (file 1)'), {
+    target: {files: [new File(['sales'], 'sales.csv')]},
+  });
+  return {saved, open, grant, preview, retire, install, optIn, review, upload};
+}
+
+it.each([502, 504])('requires authoritative recovery after a %s following committed retirement', async status => {
+  const {open, grant, preview, retire, install, optIn, review, upload} = publishedPendingSample();
+  mocks.upload.mockImplementationOnce(async () => {
+    retire();
+    throw new AxiosError('Gateway failure', undefined, undefined, undefined, {status, data: {}} as never);
+  });
+  open();
+  fireEvent.click(await optIn());
+  fireEvent.click(screen.getByRole('checkbox', {name: grant}));
+  expect(review().disabled).toBe(false);
+
+  upload();
+  expect((await screen.findByRole('alert')).textContent).toBe(
+    'We could not confirm the sample upload outcome. Reload sample draft before continuing.');
+  expect(screen.queryByText('Selected for review.')).toBeNull();
+  expect(screen.queryByRole('checkbox', {name: /Allow AI preview/})).toBeNull();
+  expect(review().disabled).toBe(true);
+  fireEvent.click(review());
+  expect(mocks.amendmentReview).not.toHaveBeenCalled();
+  expect(mocks.amendmentSave).not.toHaveBeenCalled();
+
+  preview(6);
+  fireEvent.click(screen.getByRole('button', {name: 'Reload sample draft'}));
+  expect((await optIn()).checked).toBe(false);
+  expect(screen.queryByText('Selected for review.')).toBeNull();
+  expect(review().disabled).toBe(true);
+  expect(mocks.amendmentSave).not.toHaveBeenCalled();
+
+  mocks.upload.mockImplementationOnce(async () => install());
+  upload();
+  await waitFor(() => expect(review().disabled).toBe(false));
+  expect(screen.getByText('Selected for review.')).toBeTruthy();
+  expect((await optIn()).checked).toBe(false);
+  expect(mocks.amendmentSave).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({version: 3}), [0], expect.any(String), expect.any(AbortSignal), undefined);
+  expect(mocks.amendmentReview).not.toHaveBeenCalled();
+});
+
+it('reconciles a successful two-revision pending replacement before allowing review', async () => {
+  const {open, grant, preview, retire, install, optIn, review, upload} = publishedPendingSample();
+  mocks.upload.mockImplementationOnce(async () => {
+    retire();
+    install();
+  });
+  open();
+  fireEvent.click(await optIn());
+  fireEvent.click(screen.getByRole('checkbox', {name: grant}));
+  expect(review().disabled).toBe(false);
+
+  upload();
+  expect((await screen.findByRole('alert')).textContent).toBe(
+    'The upload completed, but we could not verify the saved sample draft. Reload sample draft before continuing.');
+  expect(screen.queryByText('Selected for review.')).toBeNull();
+  expect(screen.queryByRole('checkbox', {name: /Allow AI preview/})).toBeNull();
+  expect(review().disabled).toBe(true);
+  expect(mocks.amendmentSave).not.toHaveBeenCalled();
+  expect(mocks.amendmentReview).not.toHaveBeenCalled();
+
+  preview(6);
+  fireEvent.click(screen.getByRole('button', {name: 'Reload sample draft'}));
+  expect((await optIn()).checked).toBe(false);
+  await waitFor(() => expect(review().disabled).toBe(false));
+  expect(screen.getByText('Selected for review.')).toBeTruthy();
+  expect(mocks.upload).toHaveBeenCalledOnce();
+  expect(mocks.amendmentSave).not.toHaveBeenCalled();
+  mocks.amendmentReview.mockRejectedValueOnce(new Error('Review request captured'));
+  fireEvent.click(review());
+  await waitFor(() => expect(mocks.amendmentReview).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({version: 3}),
+    {enabled: false, consent_revision: 6, grant_ids: [], profile: null}, expect.any(AbortSignal)));
+});
+
+it('keeps an overlapping live index unverified when reopening a draft after retirement', async () => {
+  const {saved, open, grant, preview, retire, optIn, review, upload} = publishedPendingSample();
+  mocks.upload.mockImplementationOnce(async () => {
+    retire();
+    throw refusal('sample_upload_refused. The earlier sample file was removed.');
+  });
+  const first = open();
+  fireEvent.click(await optIn());
+  fireEvent.click(screen.getByRole('checkbox', {name: grant}));
+  upload();
+  await screen.findByText(/Your previous draft copy was removed/);
+  first.unmount();
+
+  preview(6);
+  open();
+  expect((await optIn()).checked).toBe(false);
+  const selected = screen.getByRole<HTMLInputElement>('checkbox', {name: /Offer sales.csv/});
+  expect(selected.checked).toBe(true);
+  expect(saved().content.sample_object_indices).toEqual([0]);
+  expect(screen.queryByText('Selected for review.')).toBeNull();
+  expect(review().disabled).toBe(true);
+  fireEvent.click(review());
+  expect(mocks.amendmentReview).not.toHaveBeenCalled();
+  expect(mocks.amendmentSave).not.toHaveBeenCalled();
+
+  fireEvent.click(selected);
+  await waitFor(() => expect(review().disabled).toBe(false));
+  expect(mocks.amendmentSave).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({version: 2}), [], expect.any(String), expect.any(AbortSignal), undefined);
+  expect(saved().content.sample_object_indices).toEqual([]);
+  expect(screen.queryByRole('checkbox', {name: /Allow AI preview/})).toBeNull();
+  mocks.amendmentReview.mockRejectedValueOnce(new Error('Review request captured'));
+  fireEvent.click(review());
+  await waitFor(() => expect(mocks.amendmentReview).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({content: expect.objectContaining({sample_object_indices: []})}),
+    {enabled: false, consent_revision: 6, grant_ids: [], profile: null}, expect.any(AbortSignal)));
+});
+
 it.each([
   {detail: 'index 0: sample size mismatch', copy: 'exactly the saved file size'},
   {detail: 'sample_upload_refused', copy: 'previously refused'},
@@ -325,7 +465,7 @@ it.each([
   expect(alert.textContent).not.toContain('Your previous draft copy was removed.');
   expect(alert.textContent).not.toContain('Unexpected detail');
   const review = () => screen.getByRole<HTMLButtonElement>('button', {name: 'Review sample change'});
-  expect(review().disabled).toBe(detail === null);
+  await waitFor(() => expect(review().disabled).toBe(detail === null));
   expect(screen.queryByText('Selected for review.') !== null).toBe(detail !== null);
   expect(mocks.amendmentSave).not.toHaveBeenCalled();
   if (detail === null) {

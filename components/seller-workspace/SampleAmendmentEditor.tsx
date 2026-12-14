@@ -6,7 +6,6 @@ import {readSampleAmendmentSource, rebindSampleAmendmentSource, type SourceRead}
 import {readCurrentWorkspacePublication, type PublicationReceipt} from '@/api/sellerListingPublication';
 import {readPreview, nativeAuthError, type PreviewStatus} from '@/api/connector-seller-settings';
 import {readSampleAmendmentConsentRevision, readSampleAmendmentReview, recoverSampleAmendmentApproval, reviewSampleAmendment, type SampleAmendmentReview, type SamplePreviewChoice} from '@/api/sellerListingReview';
-import {fetchBuyerSummary} from '@/lib/api';
 import {sampleAmendmentError, sampleAmendmentErrorCode} from '@/lib/listing-action-error';
 import {listingLanguageNames, parseListingLanguage, type ListingLanguage} from '@/lib/i18n/listing-language';
 import type {SellerWorkspaceConnection} from '@/api/sellerWorkspace';
@@ -53,28 +52,21 @@ async function readAmendmentConsent(
 }
 
 async function readUploadedSampleIndices(draftId: string, publication: PublicationReceipt, signal: AbortSignal,
-  onLanguageConflict: (failure: unknown) => void, unverifiedUploadIndices: Set<number>) {
+  onLanguageConflict: (failure: unknown) => void) {
   try {
     const review = await readSampleAmendmentReview(draftId, publication.listing_id, publication.listing_version_id, signal);
     signal.throwIfAborted();
-    const verified = review.sample_files.filter(file => file.state === 'available').map(file => file.index);
-    for (const index of verified) unverifiedUploadIndices.delete(index);
-    return verified;
+    return review.sample_files.filter(file => file.state === 'available').map(file => file.index);
   } catch (failure) {
-    // A connector proposal can contain indices without an asset. In that case the
-    // owner review cannot resolve the set, but the live listing still identifies retained assets.
     signal.throwIfAborted();
     const code = sampleAmendmentErrorCode(failure);
     if (code === languageConflict) {
       onLanguageConflict(failure);
       return [];
     }
-    if (code !== 'sample_selection_changed') throw failure;
-    if (!publication.is_listed) return [];
-    const current = await fetchBuyerSummary(publication.slug, signal);
-    // A live file at the same index cannot verify an interrupted draft upload.
-    return current.sample_files?.filter(file => file.state === 'available' && !unverifiedUploadIndices.has(file.index))
-      .map(file => file.index) ?? [];
+    // If any binding is missing, the owner review cannot verify the selected set.
+    if (code === 'sample_selection_changed') return [];
+    throw failure;
   }
 }
 
@@ -129,7 +121,6 @@ export default function SampleAmendmentEditor({draftId, connections, refreshConn
   const lifetime = useRef<AbortController | null>(null);
   const action = useRef(false);
   const reboundSource = useRef<SourceRead | null>(null);
-  const unverifiedUploadIndices = useRef(new Set<number>());
   const uploadReloadRevision = useRef(0);
   const listingId = draft?.listing_id;
   const baseVersionId = draft?.base_listing_version_id;
@@ -172,7 +163,7 @@ export default function SampleAmendmentEditor({draftId, connections, refreshConn
       }
       setDetails({source, publication, consent: null});
       if (!source?.connection_current || publication.listing_version_id !== baseVersionId) return;
-      const verifiedIndices = await readUploadedSampleIndices(draftId, publication, signal, setLanguageFailure, unverifiedUploadIndices.current);
+      const verifiedIndices = await readUploadedSampleIndices(draftId, publication, signal, setLanguageFailure);
       if (stale()) return;
       setUploadedIndices(verifiedIndices);
       const consent = await readAmendmentConsent(draftId, listingId, baseVersionId, signal);
@@ -289,7 +280,7 @@ export default function SampleAmendmentEditor({draftId, connections, refreshConn
   }
 
   async function refreshReviewInputs(publication: PublicationReceipt, signal: AbortSignal) {
-    const verified = await readUploadedSampleIndices(draftId, publication, signal, setLanguageFailure, unverifiedUploadIndices.current);
+    const verified = await readUploadedSampleIndices(draftId, publication, signal, setLanguageFailure);
     if (signal.aborted) return;
     setUploadedIndices(current => [...new Set([...(current ?? []), ...verified])]);
     if (!consent) {
@@ -346,23 +337,15 @@ export default function SampleAmendmentEditor({draftId, connections, refreshConn
       }} onVisibleChange={setVisibleIndices} controls={{
         draftId, onBusyChange: setSampleBusy, onDisabled,
         onUploadNeedsReload: index => {
-          unverifiedUploadIndices.current.add(index);
           setUploadedIndices(current => current?.filter(uploaded => uploaded !== index) ?? null);
           requireUploadReload();
         },
         onSourceChanged: () => setDetails(current => current?.source
           ? {...current, source: {...current.source, connection_current: false}} : current),
         onUploaded: async index => {
-          try {
-            await refreshAfterUpload();
-            unverifiedUploadIndices.current.delete(index);
-            setChoice(current => emptyPreviewChoice(current.consent_revision));
-            setUploadedIndices(current => [...new Set([...(current ?? []), index])]);
-          }
-          catch (failure) {
-            requireUploadReload();
-            throw failure;
-          }
+          await refreshAfterUpload();
+          setChoice(current => emptyPreviewChoice(current.consent_revision));
+          setUploadedIndices(current => [...new Set([...(current ?? []), index])]);
         },
       }} />
       {indices.length > 0 && consent && <SampleAmendmentPreviewConsent status={consent} choice={choice} onChange={setChoice} />}
