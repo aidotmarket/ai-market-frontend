@@ -45,11 +45,11 @@ export interface ListingReceiptModel {
   read(selection: ListingReceiptSelection): { outcome: DeliveryOutcome | 'none'; canIssue: boolean };
   refresh(): Promise<void>;
   retainUnresolvedDraft(draft: RetainedDraft): void;
-  retainedDrafts(): readonly RetainedDraft[];
+  retainedDrafts(currentDraftRevision: number): readonly RetainedDraft[];
   promote(question: ListingReceiptQuestion, turnOrdinal: number): boolean;
   /** Call only on explicit, independently authorized issuance. Reserves once
    * in this owner. The caller supplies a fresh, server-compatible command ID. */
-  reserve(selection: ListingReceiptSelection, commandId: string): ListingDeliveryAttempt | null;
+  reserve(target: { selection: ListingReceiptSelection; text: string }, commandId: string): ListingDeliveryAttempt | null;
   markUnknown(attempt: ListingDeliveryAttempt): void;
 }
 
@@ -76,7 +76,7 @@ function canIssueAfter(outcome: DeliveryOutcome | 'none') {
 
 function createBinding(scope: ListingReceiptScope, readReceipts: ListingReceiptReader) {
   const receipts = new Map<string, ListingDeliveryReceipt>();
-  // Keep superseded direct questions in the same live owner as their receipts.
+  // Keep original direct questions in the same live owner as their receipts.
   const retained = new Map<string, RetainedDraft>();
   const turns = new Map<number, ListingReceiptQuestion>();
   const ordinals = new Map<string, number>();
@@ -101,6 +101,7 @@ function createBinding(scope: ListingReceiptScope, readReceipts: ListingReceiptR
       || (previousOrdinal !== undefined && previousOrdinal !== ordinal)) return false;
     turns.set(ordinal, { ...question });
     ordinals.set(key, ordinal);
+    retained.delete(key);
     return true;
   }
 
@@ -151,7 +152,8 @@ function createBinding(scope: ListingReceiptScope, readReceipts: ListingReceiptR
       retained.set(key, { question: receipt.attempt.question, text });
       publish();
     },
-    retainedDrafts: () => [...retained.values()],
+    retainedDrafts: (currentDraftRevision) => [...retained.values()]
+      .filter(({ question }) => question.draftRevision < currentDraftRevision),
     async refresh() {
       if (!active) return;
       const readNumber = ++latestRead;
@@ -180,7 +182,7 @@ function createBinding(scope: ListingReceiptScope, readReceipts: ListingReceiptR
       publish();
       return true;
     },
-    reserve(selection, commandId) {
+    reserve({ selection, text }, commandId) {
       const question = selectedQuestion(selection);
       if (!question || !model.read(selection).canIssue || !commandId || commands.has(commandId)) return null;
       const key = questionKey(question);
@@ -189,6 +191,9 @@ function createBinding(scope: ListingReceiptScope, readReceipts: ListingReceiptR
       const attempt = { question: { ...question }, number, commandId };
       receipts.set(key, { attempt, outcome: 'pending' });
       commands.set(commandId, { key, number });
+      if (selection.kind === 'draft' && !ordinals.has(key) && !retained.has(key)) {
+        retained.set(key, { question: attempt.question, text });
+      }
       publish();
       return attempt;
     },

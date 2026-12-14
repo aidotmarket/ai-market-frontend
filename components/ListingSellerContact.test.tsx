@@ -32,9 +32,9 @@ function auth(accountId: string | null) {
   });
 }
 
-function binding(accountId: string | null) {
+function binding(accountId: string | null, listing: ListingAdmission['options']['scope'] = listingScope) {
   const scope: ListingReceiptScope = {
-    ...listingScope, accountId: accountId ?? 'synthetic-preauth-scope',
+    ...listing, accountId: accountId ?? 'synthetic-preauth-scope',
     sessionGeneration: accountId ? 'bound' : 'anonymous', sellerId: 'synthetic-seller',
   };
   const ready = (...receipts: ListingDeliveryReceipt[]) => ({ status: 'ready', scope, receipts }) as const;
@@ -70,17 +70,17 @@ function binding(accountId: string | null) {
   return { model, scope, ready, reader, adapter, send, startAuth, setAvailability };
 }
 
-function fixture(accountId: string | null = buyer) {
+function fixture(accountId: string | null = buyer, scope: ListingAdmission['options']['scope'] = listingScope) {
   auth(accountId);
-  const contact = binding(accountId);
+  const contact = binding(accountId, scope);
   const credential = 'a7'.repeat(32);
   const grant = {
-    status: 'active', scope: listingScope, credential, accountId, sessionGeneration: contact.scope.sessionGeneration,
+    status: 'active', scope, credential, accountId, sessionGeneration: contact.scope.sessionGeneration,
     startedAt: Date.now(), expiresAt: Date.now() + 60_000, minimumRevision: 0,
   } as const;
   const authorization = vi.fn<ListingAdmission['options']['authorization']>().mockReturnValue(grant);
   const streamQuestion = vi.fn<ListingAdmission['streamQuestion']>().mockResolvedValue({ outcome: 'no_matches' });
-  const options = { scope: listingScope, authorization, storage: sessionStorage };
+  const options = { scope, authorization, storage: sessionStorage };
   const admission: ListingAdmission = {
     options, credential, key: new Uint8Array(32).fill(17), streamQuestion,
     operation: 'start', authOwner: authSessionOwner(), sellerContact: contact.adapter,
@@ -96,11 +96,11 @@ function fixture(accountId: string | null = buyer) {
   return { ...contact, admission, restore, switchBuyer, streamQuestion };
 }
 
-function widget(admission: ListingAdmission, model: ListingReceiptModel | null, listingId: string = listingScope.resourceId) {
+function widget(admission: ListingAdmission, model: ListingReceiptModel | null, listingId: string = listingScope.resourceId, listingSlug = 'alpha') {
   return (
     <ListingContinuity.Provider value={admission}>
       <ListingReceiptContinuity.Provider value={model}>
-        <InquiryWidget listingId={listingId} listingSlug="alpha" listingTitle="Synthetic listing" />
+        <InquiryWidget listingId={listingId} listingSlug={listingSlug} listingTitle="Synthetic listing" />
       </ListingReceiptContinuity.Provider>
     </ListingContinuity.Provider>
   );
@@ -236,7 +236,7 @@ describe('inline listing seller contact', () => {
     // delivery without a second UI action. No auth or delivery service is used.
     const bound = binding(buyer);
     await bound.model.refresh();
-    const attempt = bound.model.reserve(target.selection, 'authorized-synthetic-command')!;
+    const attempt = bound.model.reserve(target, 'authorized-synthetic-command')!;
     expect(attempt.question).toEqual(target.question);
     bound.reader.mockResolvedValue(bound.ready({ attempt, outcome: 'delivered' }));
     act(() => {
@@ -379,6 +379,77 @@ describe('inline listing seller contact', () => {
     expect(f.send.mock.calls.map(([, issued]) => issued)).toEqual([attempt, secondAttempt]);
   });
 
+  it.each([
+    ['pending', 'receipt model'], ['unknown', 'receipt model'],
+    ['pending', 'adapter'], ['unknown', 'adapter'],
+  ] as const)('recovers a direct question with a %s outcome after withdrawal of the %s, an edit and remount', async (outcome, dependency) => {
+    const f = fixture();
+    const readAvailability = vi.spyOn(f.adapter, 'readAvailability');
+    if (outcome === 'unknown') f.send.mockRejectedValueOnce(new Error('Synthetic lost acknowledgement'));
+    const view = render(widget(f.admission, f.model));
+    await settle();
+    edit(exact);
+    click(copy.contact);
+    click(copy.send);
+    await settle();
+    const [original, attempt] = f.send.mock.calls[0];
+    expect(status()).toBe(copy[outcome]);
+    expect(screen.queryByRole('button', { name: copy.viewContactStatus })).toBeNull();
+
+    readAvailability.mockClear();
+    view.rerender(dependency === 'receipt model' ? widget(f.admission, null)
+      : widget({ ...f.restore(), sellerContact: undefined }, f.model));
+    edit(other);
+    expect(questionInput().value).toBe(other);
+    expect(screen.queryByRole('button', { name: copy.contact })).toBeNull();
+    expect(screen.queryByRole('button', { name: copy.viewContactStatus })).toBeNull();
+    expect(screen.queryByRole('region', { name: copy.question })).toBeNull();
+    expect(readAvailability).not.toHaveBeenCalled();
+
+    view.rerender(widget(f.restore(), f.model));
+    await settle();
+    click(copy.viewContactStatus);
+    expect(status()).toBe(copy[outcome]);
+    expect(panelQuestion()).toBe(exact);
+    expect(sendButton()).toBeNull();
+    view.unmount();
+
+    await report(f, { attempt, outcome: 'delivered' });
+    render(widget(f.restore(), f.model));
+    await settle();
+    click(copy.viewContactStatus);
+    expect(readAvailability).toHaveBeenLastCalledWith(original);
+    expect(status()).toBe(copy.delivered);
+    expect(sendButton()).toBeNull();
+    expect(questionInput().value).toBe(other);
+    expect(screen.queryByRole('list', { name: 'Private listing Q&A' })).toBeNull();
+    expect(f.streamQuestion).not.toHaveBeenCalled();
+    expect(f.send).toHaveBeenCalledTimes(1);
+  });
+
+  it('shows a direct receipt only on its allAI turn after promotion while contact is inactive', async () => {
+    const f = fixture();
+    const view = render(widget(f.admission, f.model));
+    await settle();
+    edit(exact);
+    click(copy.contact);
+    click(copy.send);
+    view.rerender(widget(f.admission, null));
+    click('Ask allAI');
+    await settle();
+    view.unmount();
+
+    render(widget(f.restore(), f.model));
+    await settle();
+    expect(screen.queryByRole('button', { name: copy.viewContactStatus })).toBeNull();
+    selectTurn(0);
+    expect(panelQuestion()).toBe(exact);
+    expect(status()).toBe(copy.pending);
+    expect(sendButton()).toBeNull();
+    expect(f.send).toHaveBeenCalledTimes(1);
+    expect(f.streamQuestion).toHaveBeenCalledTimes(1);
+  });
+
   it('restores a pending history lock on a replacement model and reflects late delivery across remount', async () => {
     const f = fixture();
     f.streamQuestion.mockReturnValueOnce(new Promise(() => {}));
@@ -485,5 +556,53 @@ describe('inline listing seller contact', () => {
     expect(screen.queryByText(copy.delivered)).toBeNull();
     expect(questionInput().value).toBe('');
     expect(otherBuyer.send).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['listing', 'draft'], ['listing', 'history'], ['buyer', 'draft'], ['buyer', 'history'],
+  ] as const)('keeps the previous %s binding’s %s out of every replacement adapter read', async (replaced, selection) => {
+    const f = fixture();
+    const previousRead = vi.spyOn(f.adapter, 'readAvailability');
+    const view = render(widget(f.admission, f.model));
+    await settle();
+    edit(exact);
+    if (selection === 'history') {
+      click('Ask allAI');
+      await settle();
+      selectTurn(0);
+    } else {
+      click(copy.contact);
+    }
+    expect(panelQuestion()).toBe(exact);
+    const previousTarget = previousRead.mock.lastCall![0];
+
+    const listing = replaced === 'listing'
+      ? { ...listingScope, resourceId: 'listing-b', destination: '/listings/beta', flowId: 'listing-b-flow' }
+      : { ...listingScope, generation: 'replacement-visit', flowId: 'buyer-b-flow' };
+    const slug = replaced === 'listing' ? 'beta' : 'alpha';
+    function replaceBinding() {
+      if (replaced === 'buyer') advanceAuthSessionOwner(false);
+      const next = fixture(replaced === 'buyer' ? 'replacement-buyer' : buyer, listing);
+      const readAvailability = vi.spyOn(next.adapter, 'readAvailability');
+      view.rerender(widget(next.admission, next.model, listing.resourceId, slug));
+      return { next, readAvailability };
+    }
+    let replacement!: ReturnType<typeof replaceBinding>;
+    act(() => {
+      replacement = replaceBinding();
+    });
+    await settle();
+    expect(replacement.readAvailability).not.toHaveBeenCalled();
+    expect(questionInput().value).toBe('');
+    edit('Synthetic first edit');
+    edit(other);
+    click(copy.contact);
+    expect(panelQuestion()).toBe(other);
+    expect(replacement.readAvailability).toHaveBeenCalled();
+    for (const [target] of replacement.readAvailability.mock.calls) {
+      expect(target.text).toBe(other);
+      expect(target.question).not.toEqual(previousTarget.question);
+    }
+    expect(replacement.next.send).not.toHaveBeenCalled();
   });
 });

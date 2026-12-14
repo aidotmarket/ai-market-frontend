@@ -21,6 +21,7 @@ type DraftAction = Extract<Action, { type: 'edit-question' | 'recover-question' 
 type ContactSource = ListingContactSource | { kind: 'retained'; questionId: string };
 type View = {
   snapshot: ListingSnapshot | null;
+  binding?: { admission: ListingAdmission; owner: number; accountId: string | null };
   draft?: string;
   writeFailed?: boolean;
   unsavedTurn?: boolean;
@@ -82,6 +83,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
       setView({ snapshot: null });
       return;
     }
+    const binding = { admission, owner, accountId };
     const { scope } = admission.options;
     const previous = contactBinding.current;
     const sameFlow = previous && previous.credential === admission.credential && sameListingContactScope(previous.scope, scope);
@@ -102,7 +104,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
     let writeFailed = false;
 
     function publish() {
-      setView({ snapshot, writeFailed, unsavedTurn: Boolean(unsaved) });
+      setView({ snapshot, binding, writeFailed, unsavedTurn: Boolean(unsaved) });
     }
 
     function release() {
@@ -304,11 +306,14 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
     };
   }, [admission, accountId, destination, hydrated, isAuthenticated, listingId, owner]);
 
-  const { snapshot, draft, writeFailed, unsavedTurn } = view;
+  const { snapshot, binding, draft, writeFailed, unsavedTurn } = view;
   const question = snapshot?.draft.question ?? draft ?? '';
   const lastTurn = snapshot?.turns.at(-1);
   const pending = lastTurn?.result.kind === 'pending';
-  const contactActive = snapshot !== null && adapter !== null;
+  // A replacement adapter must only see snapshots opened for its current visitor and admission.
+  const contactActive = snapshot !== null && adapter !== null && hydrated
+    && binding?.admission === admission && binding.owner === owner && binding.accountId === accountId
+    && admission.options.scope.resourceId === listingId && admission.options.scope.destination === destination;
   const contactReceipts = contactActive ? adapter.receipts : null;
   const receiptVersion = contactReceipts?.getVersion ?? inactiveVersion;
   useSyncExternalStore(contactReceipts?.subscribe ?? subscribeInactive, receiptVersion, receiptVersion);
@@ -316,7 +321,10 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
   useEffect(() => {
     void signedInReceipts?.refresh();
   }, [signedInReceipts]);
-  const retainedDrafts = contactReceipts?.retainedDrafts() ?? [];
+  // Ask allAI can promote a draft even while the receipt model is disconnected.
+  const retainedDrafts = snapshot && contactReceipts ? contactReceipts.retainedDrafts(snapshot.draftRevision)
+    .filter(({ question }) => !snapshot.turns.some(({ origin }) => origin && 'draftRevision' in origin
+      && origin.draftRevision === question.draftRevision)) : [];
   const retained = contactSource?.kind === 'retained'
     ? retainedDrafts.find(({ question }) => question.id === contactSource.questionId) : undefined;
   const target = retained ? { ...retained, selection: { kind: 'draft', question: retained.question } as const }
@@ -333,9 +341,9 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
 
   function askAllAI() {
     controls.current?.ask(locale, (before, ordinal) => {
-      if (adapter) {
+      if (contactReceipts) {
         const draft = listingContactTarget(before, { kind: 'draft' });
-        if (draft.selection.kind === 'draft') adapter.receipts.promote(draft.question, ordinal);
+        if (draft.selection.kind === 'draft') contactReceipts.promote(draft.question, ordinal);
       }
       setContactSource(source => source?.kind === 'draft' ? { kind: 'turn', ordinal } : source);
     });

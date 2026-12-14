@@ -66,7 +66,7 @@ export default function ListingSellerContact({ id, adapter, target, locale, read
     const availability = adapter.readAvailability(target);
     if ((availability !== 'ready' && availability !== 'interrupted')
       || !receipts.read(identity).canIssue || !canUseSelection()) return;
-    const attempt = receipts.reserve(target.selection, adapter.nextCommandId(target));
+    const attempt = receipts.reserve(target, adapter.nextCommandId(target));
     if (!attempt) return;
     try {
       await adapter.send(target, attempt);
