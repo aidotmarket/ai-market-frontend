@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { checkoutDestination, checkoutOutcome, directCheckoutRefusalCode, isTerminalHandoffRefusal, paymentUrl } from './checkout-domain';
+import { checkoutDestination, checkoutOutcome, directCheckoutRefusalCode, handoffRefusalKind, paymentUrl } from './checkout-domain';
 
 it.each(['checkout.stripe.com', 'pay.ai.market'])('accepts an exact HTTPS Checkout URL on %s without changing it', host => {
   const url = `https://${host}/c/pay/cs_test?prefilled_email=buyer%40example.com#payment`;
@@ -53,10 +53,10 @@ it.each([
 });
 
 it.each([
-  'STALE_ORDER_NEEDS_RECONCILIATION',
-  'CHECKOUT_REVIEW_REQUIRED',
-  'CHECKOUT_ALREADY_IN_PROGRESS',
-])('recognizes the nested direct 409 for %s without claiming an auth or handoff outcome', code => {
+  ['STALE_ORDER_NEEDS_RECONCILIATION', 'retry'],
+  ['CHECKOUT_REVIEW_REQUIRED', 'terminal'],
+  ['CHECKOUT_ALREADY_IN_PROGRESS', 'retry'],
+])('recognizes the nested direct 409 for %s and preserves handoff classification', (code, handoffKind) => {
   const error = (status: number, detail: unknown) => ({ response: { status, data: { detail } } });
   expect(directCheckoutRefusalCode(error(409, { code }))).toBe(code);
   expect(directCheckoutRefusalCode(error(409, code))).toBeUndefined();
@@ -64,7 +64,7 @@ it.each([
     expect(directCheckoutRefusalCode(error(status, { code }))).toBeUndefined();
     expect(checkoutOutcome(error(status, { code }))).toBe('auth');
   }
-  expect(isTerminalHandoffRefusal(error(409, { code }))).toBe(true);
+  expect(handoffRefusalKind(error(409, { code }))).toBe(handoffKind);
 });
 
 it('leaves ACTIVE_ORDER on the existing refusal path', () => {

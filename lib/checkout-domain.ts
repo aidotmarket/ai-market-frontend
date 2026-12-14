@@ -80,13 +80,20 @@ export function checkoutOutcome(error: unknown): 'retry' | 'auth' | 'operator' |
   return 'retry';
 }
 
-/** An authoritative handoff refusal ends recovery for that token. */
-export function isTerminalHandoffRefusal(error: unknown): boolean {
-  if (checkoutOutcome(error) === 'terminal') return true;
+/** A handoff refusal withholds payment; only confirmed transient codes can resume a claim. */
+export function handoffRefusalKind(error: unknown): 'retry' | 'terminal' | 'inspect' | null {
   const status = (error as { response?: { status?: number } })?.response?.status;
-  return status === 409 && [
-    'CHECKOUT_REVIEW_REQUIRED', 'STALE_ORDER_NEEDS_RECONCILIATION', 'CHECKOUT_ALREADY_IN_PROGRESS',
-  ].includes(checkoutErrorCode(error) || '');
+  const outcome = checkoutOutcome(error);
+  if (outcome === 'operator') return 'inspect';
+  if (status !== 409) return null;
+  const code = checkoutErrorCode(error);
+  if (code === 'STALE_ORDER_NEEDS_RECONCILIATION' || code === 'CHECKOUT_ALREADY_IN_PROGRESS') return 'retry';
+  if (outcome === 'terminal' || [
+    'HANDOFF_UNAVAILABLE', 'HANDOFF_TERMS_CHANGED', 'CHECKOUT_FACTS_CHANGED',
+    'CHECKOUT_REVIEW_REQUIRED', 'CHECKOUT_REQUEST_CHANGED', 'HANDOFF_PURCHASE_BINDING_CHANGED',
+    'CHECKOUT_PURCHASE_BINDING_CHANGED', 'CHECKOUT_PROVIDER_BINDING_CONFLICT',
+  ].includes(code || '')) return 'terminal';
+  return 'inspect';
 }
 
 export function checkoutBlock(code: unknown, path: unknown): { code: string; message: string; webPath?: string } | null {
