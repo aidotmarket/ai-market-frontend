@@ -2,7 +2,7 @@
 
 import { useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { ListingContactAdapter, ListingContactAuthChoice, ListingContactTarget } from '@/lib/continuity/listing-contact';
-import type { ListingReceiptQuestion, ListingReceiptSelection } from '@/lib/continuity/listing-receipts';
+import type { ListingReceiptQuestion, ListingReceiptSelection, ListingTurnDraftRevisions } from '@/lib/continuity/listing-receipts';
 import type { AnonymousAllAILocale } from '@/lib/i18n/anonymous-allai';
 import { listingContactResources } from '@/lib/i18n/listing-contact';
 
@@ -11,41 +11,45 @@ const actionClass = 'rounded-lg bg-[#3F51B5] px-4 py-2.5 text-sm font-medium tex
 const canStart = (availability: ReturnType<ListingContactAdapter['readAvailability']>) =>
   availability === 'ready' || availability === 'interrupted';
 
-function selectionFor(target: ListingContactTarget | Retained): ListingReceiptSelection {
+function selectionFor(target: ListingContactTarget | Retained, draftRevisions?: ListingTurnDraftRevisions): ListingReceiptSelection {
   if (target.kind === 'draft') return { kind: 'draft', question: target.draft.question };
-  if (target.kind === 'turn') return { kind: 'turn', ordinal: target.ordinal };
+  if (target.kind === 'turn') return { kind: 'turn', ordinal: target.ordinal, draftRevisions };
   return { kind: 'retained', question: target.question };
 }
 
-export default function ListingSellerContact({ id, adapter, target, locale, stillSelected }: {
+export default function ListingSellerContact({ id, adapter, target, locale, stillSelected, turnDraftRevisions }: {
   id: string;
   adapter: ListingContactAdapter;
   target: ListingContactTarget | Retained;
   locale: AnonymousAllAILocale;
   stillSelected: () => boolean;
+  turnDraftRevisions?: ListingTurnDraftRevisions;
 }) {
   const { receipts } = adapter;
   const copy = listingContactResources[locale];
   const headingId = useId();
   const [existingBuyer, setExistingBuyer] = useState(false);
   const [email, setEmail] = useState('');
+  const [reservationRejected, setReservationRejected] = useState(false);
   const authLifetime = useRef<AbortController | null>(null);
   useSyncExternalStore(adapter.subscribe, adapter.getVersion, adapter.getVersion);
-  const selection = selectionFor(target);
+  const selection = selectionFor(target, turnDraftRevisions);
   const receipt = receipts.read(selection);
   const signedIn = adapter.accountId !== null;
   const text = target.kind === 'draft' ? target.draft.text : target.text;
   const availability = target.kind === 'retained' || !text.trim() ? 'ready' : adapter.readAvailability(target);
   const disabled = availability === 'disabled';
-  const turnQuestion = target.kind === 'turn' ? { id: `turn:${target.ordinal}`, draftRevision: 0 } : null;
-  const canReserve = receipt.canIssue || (receipt.outcome === 'none' && !!turnQuestion
-    && receipts.read({ kind: 'draft', question: turnQuestion }).canIssue);
+  const turnAssociation = () => selection.kind === 'turn'
+    ? receipts.turnAssociation(selection.ordinal, selection.draftRevisions) : undefined;
+  const association = turnAssociation();
   const unresolvedOrDelivered = receipt.outcome === 'pending' || receipt.outcome === 'unknown' || receipt.outcome === 'delivered';
-  const canAct = canStart(availability) && (!signedIn || canReserve);
-  const status = receipt.outcome !== 'none' ? receipt.outcome
-    : availability === 'pending' ? 'authPending'
-      : availability !== 'ready' ? availability
-        : signedIn && !canReserve && text.trim() ? 'unavailable' : null;
+  const canAct = association !== 'unresolved' && canStart(availability) && (!signedIn || receipt.canIssue);
+  const status = association === 'unresolved' || (reservationRejected && canStart(availability) && !unresolvedOrDelivered)
+    ? 'unavailable'
+    : receipt.outcome !== 'none' ? receipt.outcome
+      : availability === 'pending' ? signedIn ? 'contactPending' : 'authPending'
+        : availability !== 'ready' ? availability
+          : signedIn && !receipt.canIssue && text.trim() ? 'unavailable' : null;
 
   // The parent keys this panel by the exact selection. Leaving it disarms
   // unfinished auth and drops the form's transient email and mode.
@@ -62,7 +66,7 @@ export default function ListingSellerContact({ id, adapter, target, locale, stil
   function chooseAuth(choice: ListingContactAuthChoice) {
     const signal = authLifetime.current?.signal;
     if (adapter.accountId !== null || !signal || signal.aborted || target.kind === 'retained'
-      || !text.trim() || !stillSelected()) return;
+      || !text.trim() || !stillSelected() || turnAssociation() === 'unresolved') return;
     const { outcome } = receipts.read(selection);
     if ((outcome === 'none' || outcome === 'held' || outcome === 'failed')
       && canStart(adapter.readAvailability(target))) adapter.startAuth(choice, target, signal);
@@ -71,11 +75,9 @@ export default function ListingSellerContact({ id, adapter, target, locale, stil
   async function send() {
     if (adapter.accountId === null || target.kind === 'retained' || !text.trim()
       || !stillSelected() || !canStart(adapter.readAvailability(target))) return;
-    if (turnQuestion && selection.kind === 'turn' && receipts.read(selection).outcome === 'none') {
-      receipts.promote(turnQuestion, selection.ordinal);
-    }
     if (!receipts.read(selection).canIssue) return;
     const attempt = receipts.reserve(selection, adapter.nextCommandId(target), target.kind === 'draft' ? target.draft : undefined);
+    setReservationRejected(!attempt);
     if (!attempt) return;
     try {
       await adapter.send(target, attempt);

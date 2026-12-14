@@ -94,6 +94,29 @@ describe('listing receipt provider', () => {
     expect(model.read(turn)).toEqual({ outcome: 'delivered', canIssue: false });
   });
 
+  it('reserves an unlinked turn only when prior draft receipts can be ruled out', async () => {
+    const { reader, model } = setup();
+    const attempt = { question: a.question, number: 1, commandId: 'original-issue' };
+    const ambiguous = { ...turn, draftRevisions: { minimum: 1, maximum: 3 } };
+    const independent = { kind: 'turn', ordinal: 2, draftRevisions: { minimum: 3, maximum: 5 } } as const;
+    reader.mockResolvedValue(ready({ attempt, outcome: 'delivered' }));
+    await model.refresh();
+
+    expect(model.read(ambiguous)).toEqual({ outcome: 'none', canIssue: false });
+    expect(model.reserve(ambiguous, 'duplicate')).toBeNull();
+    expect(model.promote(a.question, turn.ordinal, { ...scope, sellerId: 'other-seller' })).toBe(false);
+    expect(model.reserve(independent, attempt.commandId)).toBeNull();
+    expect(model.turnAssociation(independent.ordinal, independent.draftRevisions)).toBe('unlinked');
+    const fresh = model.reserve(independent, 'independent-issue');
+    expect(fresh?.question).toEqual({ id: 'turn:2', draftRevision: 0 });
+    expect(model.read(independent)).toEqual({ outcome: 'pending', canIssue: false });
+
+    reader.mockResolvedValue(ready({ attempt, turnOrdinal: turn.ordinal, outcome: 'delivered' }));
+    await model.refresh();
+    expect(model.read(ambiguous)).toEqual({ outcome: 'delivered', canIssue: false });
+    expect(model.reserve(ambiguous, 'duplicate')).toBeNull();
+  });
+
   it.each([
     ['pending', 'reader'], ['unknown', 'reader'],
     ['pending', 'model'], ['unknown', 'model'],

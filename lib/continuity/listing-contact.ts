@@ -16,7 +16,9 @@ export type ListingContactAuthChoice =
 type Availability = 'ready' | 'pending' | 'unavailable' | 'interrupted' | 'disabled';
 
 /** Injected only for an admitted visitor. The provider owns auth and mediation.
- * The receipt model owns issuance reservations and delivery outcomes. */
+ * The receipt model owns issuance reservations and delivery outcomes. Publish
+ * the auth session and its matching admission in the same commit to preserve
+ * the open panel through sign-in. */
 export type ListingContactAdapter = {
   scope: ListingReceiptScope;
   receipts: ListingReceiptModel;
@@ -27,9 +29,10 @@ export type ListingContactAdapter = {
   | {
     accountId: null;
     /** Accept one explicit choice and report pending when armed. Abort disarms
-     * outstanding intent. The provider validates completion and reserves on the
-     * authorized buyer's receipt owner before issuing. An anonymous receipt
-     * scope uses the provider's opaque visitor identity for scope.accountId. */
+     * outstanding intent. Complete validation and reserve on the authorized
+     * buyer's receipt owner before publishing the signed-in adapter. Cleanup
+     * after this validated handoff leaves that reservation in force. An anonymous
+     * receipt scope uses the provider's opaque visitor identity for scope.accountId. */
     startAuth: (choice: ListingContactAuthChoice, target: ListingContactTarget, signal: AbortSignal) => void;
   }
   | {

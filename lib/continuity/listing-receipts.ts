@@ -12,10 +12,11 @@ export type ListingReceiptScope = Readonly<Extract<FlowScope, { kind: 'listing' 
 /** The adapter supplies a stable ID for the exact question within its flow.
  * Keep this identity and original draft revision when adding a history turn. */
 export type ListingReceiptQuestion = Readonly<{ id: string; draftRevision: number }>;
+export type ListingTurnDraftRevisions = Readonly<{ minimum: number; maximum: number }>;
 export type ListingReceiptSelection =
   | { kind: 'draft'; question: ListingReceiptQuestion }
   | { kind: 'retained'; question: ListingReceiptQuestion }
-  | { kind: 'turn'; ordinal: number };
+  | { kind: 'turn'; ordinal: number; draftRevisions?: ListingTurnDraftRevisions };
 
 type RetainedDraft = Readonly<{ question: ListingReceiptQuestion; text: string }>;
 
@@ -50,7 +51,8 @@ export interface ListingReceiptModel {
   read(selection: ListingReceiptSelection): { outcome: DeliveryOutcome | 'none'; canIssue: boolean };
   refresh(draft?: MatchedListingDraft): Promise<void>;
   retainedDrafts(currentDraftRevision: number): readonly RetainedDraft[];
-  promote(question: ListingReceiptQuestion, turnOrdinal: number): boolean;
+  turnAssociation(ordinal: number, draftRevisions?: ListingTurnDraftRevisions): 'linked' | 'unlinked' | 'unresolved';
+  promote(question: ListingReceiptQuestion, turnOrdinal: number, draftScope?: ListingReceiptScope): boolean;
   /** Call only on explicit, independently authorized issuance. Reserves once
    * in this owner. The caller supplies a fresh, server-compatible command ID. */
   reserve(selection: ListingReceiptSelection, commandId: string, draft?: MatchedListingDraft): ListingDeliveryAttempt | null;
@@ -139,8 +141,28 @@ function createBinding(scope: ListingReceiptScope, readReceipts: ListingReceiptR
     return true;
   }
 
+  function turnAssociation(ordinal: number, draftRevisions?: ListingTurnDraftRevisions) {
+    if (turns.has(ordinal)) return 'linked';
+    if (!draftRevisions) return 'unresolved';
+    const { minimum, maximum } = draftRevisions;
+    if (!Number.isSafeInteger(ordinal) || ordinal < 1 || !Number.isSafeInteger(minimum)
+      || !Number.isSafeInteger(maximum) || minimum < 1 || maximum < minimum) return 'unresolved';
+    // Revisions can rule out a draft receipt. An exact promotion or
+    // authoritative readback is required to link one to a turn.
+    for (const [key, { attempt: { question } }] of receipts) {
+      if (!ordinals.has(key) && question.draftRevision >= minimum && question.draftRevision <= maximum) {
+        return 'unresolved';
+      }
+    }
+    return 'unlinked';
+  }
+
   function selectedQuestion(selection: ListingReceiptSelection) {
-    if (selection.kind === 'turn') return turns.get(selection.ordinal);
+    if (selection.kind === 'turn') {
+      return turns.get(selection.ordinal)
+        ?? (turnAssociation(selection.ordinal, selection.draftRevisions) === 'unlinked'
+          ? { id: `turn:${selection.ordinal}`, draftRevision: 0 } : undefined);
+    }
     if (selection.kind === 'retained') return retained.get(questionKey(selection.question))?.question;
     return selection.question;
   }
@@ -159,6 +181,7 @@ function createBinding(scope: ListingReceiptScope, readReceipts: ListingReceiptR
     },
     retainedDrafts: (currentDraftRevision) => [...retained.values()]
       .filter(({ question }) => question.draftRevision < currentDraftRevision),
+    turnAssociation,
     async refresh(draft) {
       if (!active) return;
       const matched = draft && sameScope(scope, draft.scope)
@@ -192,8 +215,8 @@ function createBinding(scope: ListingReceiptScope, readReceipts: ListingReceiptR
       if (readNumber === latestRead) ready = valid;
       publish();
     },
-    promote(question, turnOrdinal) {
-      if (!active || !linkTurn(question, turnOrdinal)) return false;
+    promote(question, turnOrdinal, draftScope) {
+      if (!active || (draftScope && !sameScope(scope, draftScope)) || !linkTurn(question, turnOrdinal)) return false;
       publish();
       return true;
     },
@@ -205,6 +228,7 @@ function createBinding(scope: ListingReceiptScope, readReceipts: ListingReceiptR
         || questionKey(draft.question) !== key)) return null;
       const number = (receipts.get(key)?.attempt.number ?? 0) + 1;
       if (!Number.isSafeInteger(number)) return null;
+      if (selection.kind === 'turn' && !linkTurn(question, selection.ordinal)) return null;
       const attempt = { question: { ...question }, number, commandId };
       receipts.set(key, { attempt, outcome: 'pending' });
       commands.set(commandId, { key, number });

@@ -9,7 +9,7 @@ import { authSessionOwner, isAuthSessionOwner, subscribeAuthSessionOwner } from 
 import { MAX_CHECKPOINT_BYTES } from '@/lib/continuity/checkpoint';
 import { openListingCheckpoint, type ListingAdmission } from '@/lib/continuity/listing';
 import { matchedListingDraft, sameListingScope } from '@/lib/continuity/listing-contact';
-import { ListingReceiptContinuity } from '@/lib/continuity/listing-receipts';
+import { ListingReceiptContinuity, type ListingReceiptModel, type ListingReceiptScope } from '@/lib/continuity/listing-receipts';
 import type { Action, Snapshot } from '@/lib/continuity/state';
 import { anonymousAllAIResources, isAnonymousSafeOutcome, type AnonymousAllAILocale } from '@/lib/i18n/anonymous-allai';
 import { listingContactResources } from '@/lib/i18n/listing-contact';
@@ -55,6 +55,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
   const [view, setView] = useState<View>({ snapshot: null });
   const [contactSource, setContactSource] = useState<ContactSource | null>(null);
   const previousBinding = useRef<Binding>(null);
+  const promotionOwner = useRef<{ binding: Binding; receipts: ListingReceiptModel; scope: ListingReceiptScope }>(null);
   const suspendedAdmissions = useRef(new WeakSet<ListingAdmission>());
   const controls = useRef<{
     accept: (action: Action) => ListingSnapshot | null;
@@ -325,24 +326,33 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
   const lastTurn = snapshot?.turns.at(-1);
   const pending = lastTurn?.result.kind === 'pending';
   const supplied = admission?.sellerContact;
-  const adapter = snapshot && binding && receiptOwner && supplied?.receipts === receiptOwner
+  const scopedAdapter = snapshot && binding && supplied
     && supplied.accountId === accountId && (accountId === null || supplied.scope.accountId === accountId)
     && supplied.scope.sessionGeneration === binding.sessionGeneration
     && sameListingScope(supplied.scope, binding.scope) ? supplied : null;
+  const adapter = scopedAdapter?.receipts === receiptOwner ? scopedAdapter : null;
   const receipts = adapter?.receipts;
   const receiptVersion = receipts?.getVersion ?? inactiveVersion;
   useSyncExternalStore(receipts?.subscribe ?? subscribeInactive, receiptVersion, receiptVersion);
 
   useLayoutEffect(() => {
-    if (!adapter || adapter.accountId === null || !binding) return;
+    if (!adapter || !binding) return;
     const current = controls.current?.current(binding);
-    if (current) void adapter.receipts.refresh(matchedListingDraft(current, adapter.scope));
+    if (!current) return;
+    promotionOwner.current = { binding, receipts: adapter.receipts, scope: adapter.scope };
+    if (adapter.accountId !== null) void adapter.receipts.refresh(matchedListingDraft(current, adapter.scope));
   }, [adapter, binding]);
 
   const retainedDrafts = snapshot && receipts ? receipts.retainedDrafts(snapshot.draftRevision) : [];
   const retained = contactSource?.kind === 'retained'
     ? retainedDrafts.find(({ question }) => question.id === contactSource.id) : undefined;
   const turn = contactSource?.kind === 'turn' ? snapshot?.turns[contactSource.ordinal - 1] : undefined;
+  // Each Ask consumes a nonempty draft. Each later turn needs at least one
+  // edit and one clear. The current nonempty draft also needs an edit.
+  const turnDraftRevisions = snapshot && turn ? {
+    minimum: 2 * turn.ordinal - 1,
+    maximum: snapshot.draftRevision - 1 - 2 * (snapshot.turns.length - turn.ordinal) - Number(question !== ''),
+  } : undefined;
   const target = adapter && snapshot && contactSource && (
     contactSource.kind === 'draft' ? { kind: 'draft', draft: matchedListingDraft(snapshot, adapter.scope) } as const
       : turn ? { kind: 'turn', ordinal: turn.ordinal, text: turn.question } as const
@@ -363,7 +373,17 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
 
   function askAllAI() {
     controls.current?.ask(locale, (before, ordinal) => {
-      if (adapter) adapter.receipts.promote(matchedListingDraft(before, adapter.scope).question, ordinal);
+      const last = promotionOwner.current;
+      // Keep using the verified owner for this local association when contact
+      // is temporarily withdrawn within the same checkpoint and session.
+      if (last && binding && (!receiptOwner || receiptOwner === last.receipts)
+        && (!supplied || scopedAdapter?.receipts === last.receipts)
+        && last.binding.credential === binding.credential && last.binding.owner === binding.owner
+        && last.binding.accountId === binding.accountId && last.binding.sessionGeneration === binding.sessionGeneration
+        && sameListingScope(last.binding.scope, binding.scope)) {
+        const draft = matchedListingDraft(before, last.scope);
+        last.receipts.promote(draft.question, ordinal, draft.scope);
+      }
       setContactSource(source => source?.kind === 'draft' ? { kind: 'turn', ordinal } : source);
     });
   }
@@ -434,7 +454,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
       )}
       {adapter && target && (
         <ListingSellerContact key={targetKey} id={contactId} adapter={adapter} target={target}
-          locale={locale} stillSelected={stillSelected} />
+          locale={locale} stillSelected={stillSelected} turnDraftRevisions={turnDraftRevisions} />
       )}
       {writeFailed && <p role="alert" className="mt-2 text-sm text-gray-700">Your last change could not be saved.</p>}
       {unsavedTurn && (

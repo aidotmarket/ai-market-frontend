@@ -267,6 +267,157 @@ describe('inline listing seller contact', () => {
     expect(replacement.send).not.toHaveBeenCalled();
   });
 
+  it.each((['pending', 'unknown'] as const).flatMap(outcome =>
+    (['adapter', 'receipt owner', 'both'] as const).flatMap(dependency => [false, true].map(remount =>
+      [outcome, dependency, remount] as const))))(
+    'promotes a %s draft when Ask allAI runs without %s (remount: %s)', async (outcome, dependency, remount) => {
+      const f = fixture();
+      if (outcome === 'unknown') f.send.mockRejectedValueOnce(new Error('Synthetic lost acknowledgement'));
+      const reserve = vi.spyOn(f.model, 'reserve');
+      let view = render(widget(f.admission, f.model));
+      await settle();
+      edit(exact);
+      click(copy.contact);
+      click(copy.send);
+      await settle();
+      const [, attempt] = f.send.mock.calls[0];
+      expect(status()).toBe(copy[outcome]);
+
+      const restored = f.restore();
+      const withdrawn = dependency === 'receipt owner' ? restored : { ...restored, sellerContact: undefined };
+      view.rerender(widget(withdrawn, dependency === 'adapter' ? f.model : null));
+      expect(screen.queryByRole('region', { name: copy.question })).toBeNull();
+      click('Ask allAI');
+      await settle();
+      expect(f.streamQuestion).toHaveBeenCalledTimes(1);
+      edit(other);
+      f.reader.mockResolvedValue(f.ready({ attempt, outcome }));
+      if (remount) {
+        view.unmount();
+        view = render(widget(restored, f.model));
+      } else {
+        view.rerender(widget(restored, f.model));
+      }
+      await settle();
+      selectTurn(0);
+      expect(panelQuestion()).toBe(exact);
+      const staleSend = sendButton();
+      if (staleSend) fireEvent.click(staleSend);
+      expect(reserve).toHaveBeenCalledTimes(1);
+      expect(f.send).toHaveBeenCalledTimes(1);
+      expect(status()).toBe(copy[outcome]);
+      expect(sendButton()).toBeNull();
+      expect(screen.queryByRole('button', { name: copy.viewContactStatus })).toBeNull();
+      await report(f, { attempt, outcome: 'delivered' });
+      expect(status()).toBe(copy.delivered);
+      expect(sendButton()).toBeNull();
+      expect(questionInput().value).toBe(other);
+      click(copy.contact);
+      expect(panelQuestion()).toBe(other);
+      expect(status()).toBeUndefined();
+      expect(sendButton()?.disabled).toBe(false);
+      expect(reserve).toHaveBeenCalledTimes(1);
+      expect(f.send).toHaveBeenCalledTimes(1);
+    });
+
+  it('links identical questions by their original draft revision', async () => {
+    const f = fixture();
+    const view = render(widget(f.admission, f.model));
+    await settle();
+    edit(exact);
+    click('Ask allAI');
+    await settle();
+    edit(exact);
+    click(copy.contact);
+    click(copy.send);
+    const [, attempt] = f.send.mock.calls[0];
+    expect(attempt.question).toEqual({ id: 'draft:3', draftRevision: 3 });
+
+    view.rerender(widget({ ...f.restore(), sellerContact: undefined }, null));
+    click('Ask allAI');
+    await settle();
+    f.reader.mockResolvedValue(f.ready({ attempt, outcome: 'delivered' }));
+    view.rerender(widget(f.restore(), f.model));
+    await settle();
+    selectTurn(0);
+    expect(panelQuestion()).toBe(exact);
+    expect(status()).toBeUndefined();
+    expect(sendButton()?.disabled).toBe(false);
+    selectTurn(1);
+    expect(panelQuestion()).toBe(exact);
+    expect(status()).toBe(copy.delivered);
+    expect(sendButton()).toBeNull();
+    expect(f.send).toHaveBeenCalledTimes(1);
+  });
+
+  it('blocks an ambiguous history send after owner replacement until readback links the original receipt', async () => {
+    const f = fixture();
+    const view = render(widget(f.admission, f.model));
+    await settle();
+    edit(exact);
+    click(copy.contact);
+    click(copy.send);
+    const [, attempt] = f.send.mock.calls[0];
+    click('Ask allAI');
+    await settle();
+    edit(exact);
+    click('Ask allAI');
+    await settle();
+    edit(other);
+    view.unmount();
+
+    const replacement = binding(buyer);
+    const reserve = vi.spyOn(replacement.model, 'reserve');
+    replacement.reader.mockResolvedValue(replacement.ready({ attempt, outcome: 'delivered' }));
+    render(widget(f.restore(replacement.adapter), replacement.model));
+    await settle();
+    selectTurn(0);
+    expect(panelQuestion()).toBe(exact);
+    const ambiguousSend = sendButton();
+    if (ambiguousSend) fireEvent.click(ambiguousSend);
+    expect(reserve).not.toHaveBeenCalled();
+    expect(status()).toBe(copy.unavailable);
+    expect(sendButton()?.disabled ?? true).toBe(true);
+    selectTurn(1);
+    expect(panelQuestion()).toBe(exact);
+    expect(status()).toBeUndefined();
+    expect(sendButton()?.disabled).toBe(false);
+    selectTurn(0);
+    await report(replacement, { attempt, turnOrdinal: 1, outcome: 'delivered' });
+    expect(status()).toBe(copy.delivered);
+    expect(sendButton()).toBeNull();
+    expect(questionInput().value).toBe(other);
+    expect(replacement.send).not.toHaveBeenCalled();
+  });
+
+  it('shows a signed-in waiting status when there is no receipt', async () => {
+    const f = fixture();
+    render(widget(f.admission, f.model));
+    await settle();
+    edit(exact);
+    act(() => f.setAvailability('draft:1', 'pending'));
+    click(copy.contact);
+    expect(status()).toBe('Seller contact is getting ready.');
+    expect(sendButton()?.disabled).toBe(true);
+    expect(f.send).not.toHaveBeenCalled();
+  });
+
+  it('shows unavailability when the owner rejects the command reservation', async () => {
+    const f = fixture();
+    const occupied = { question: { id: 'draft:9', draftRevision: 9 }, number: 1, commandId: 'synthetic-command-1' };
+    f.reader.mockResolvedValue(f.ready({ attempt: occupied, outcome: 'delivered' }));
+    render(widget(f.admission, f.model));
+    await settle();
+    edit(exact);
+    click(copy.contact);
+    click(copy.send);
+    expect(status()).toBe(copy.unavailable);
+    expect(f.send).not.toHaveBeenCalled();
+    click(copy.send);
+    expect(status()).toBe(copy.pending);
+    expect(f.send).toHaveBeenCalledTimes(1);
+  });
+
   it.each(['google', 'email-signup', 'sign-in'] as const)('starts %s only on explicit consent and disarms on remount', async kind => {
     const f = fixture(null);
     const view = render(<StrictMode>{widget(f.admission, f.model)}</StrictMode>);
