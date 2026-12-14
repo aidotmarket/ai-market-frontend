@@ -1144,19 +1144,31 @@ describe('published sample amendments in Seller Workspace', () => {
     expect(screen.queryByText('Sample changes are currently unavailable.')).toBeNull();
   });
 
-  it('closes a deep-linked editor and shows the disabled copy when the upload switch is off', async () => {
+  it.each([
+    ['Not Found', false],
+    ['SAMPLE_AMENDMENT_DISABLED. The earlier sample file was removed.', true],
+  ] as const)('closes a deep-linked editor on an upload refusal of %s', async (detail, removed) => {
+    if (removed) {
+      draftsApi.readSampleAmendment.mockResolvedValue({...draft, content: {
+        ...draft.content, sample_decision: 'member_files', sample_object_indices: [0],
+      }});
+      amendmentApi.readSampleAmendmentReview.mockResolvedValue({sample_files: [{index: 0, state: 'available'}]});
+    }
     sellerWorkspaceApi.uploadWorkspaceSample.mockRejectedValue({
-      isAxiosError: true, response: {status: 404, data: {detail: 'Not Found'}},
+      isAxiosError: true, response: {status: 404, data: {detail}},
     });
     render(<SellerWorkspacePage />);
-    fireEvent.click(await screen.findByRole('checkbox', {name: 'Offer sales.csv (file 1) as free sample'}));
+    const sample = await screen.findByRole('checkbox', {name: 'Offer sales.csv (file 1) as free sample'});
+    if (!removed) fireEvent.click(sample);
     sellerWorkspaceApi.getSellerWorkspaceCapabilities.mockResolvedValue(disabledCapabilities);
     fireEvent.change(screen.getByLabelText('Upload sample sales.csv (file 1)'), {
       target: {files: [new File(['sales'], 'sales.csv')]},
     });
-    expect(await screen.findByText('Sample changes are currently unavailable.')).toBeTruthy();
+    const notice = await screen.findByText(/Sample changes are currently unavailable\./);
+    expect(notice.textContent?.includes('Your previous draft copy was removed. The live sample is unchanged.')).toBe(removed);
     expect(editor()).toBeNull();
     expect(new URLSearchParams(location.search).has('draft_id')).toBe(false);
+    expect(draftsApi.saveSampleAmendment).not.toHaveBeenCalled();
   });
 
   it.each(['unchanged', 'changed paid files', 'changed inventory revision'])('reconciles a rebind in the same editor with %s', async outcome => {

@@ -540,7 +540,7 @@ export default function BuyButton({
           />
           <span>I am authorised to accept for {businessLegalName.trim() || 'the named legal business'}.</span>
         </label>
-        {!licenseVerified && <p className="text-xs text-gray-600">Acceptance unlocks after every displayed licence component is fetched and its bytes match the server hash.</p>}
+        {!licenseVerified && <p className="text-xs text-gray-600">You can continue to payment once the licence documents are verified.</p>}
         {checkoutRefusal && (
           <div role="alert" className="rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-800">
             <p>{checkoutRefusal.message}</p>

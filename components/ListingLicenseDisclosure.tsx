@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { isAxiosError } from 'axios';
 import { primaryButtonClass } from './ui/button-styles';
 import LicenseReadingDialog from './LicenseReadingDialog';
@@ -12,6 +12,13 @@ export {hashLicenseComponentBytes} from '@/lib/customLicenseVerification';
 
 const STANDARD_NOTICE = 'ai.market standard terms — the same balanced terms every seller on ai.market uses. ai.market is not a party and gives no legal advice.';
 const CUSTOM_NOTICE = "The seller's own terms. ai.market did not write these; review them before you accept. The separate ai.market AI-Training Rider and Marketplace Listing Covenant also form part of your record. ai.market is not a party and gives no legal advice.";
+const VERIFICATION_EXPLANATION = 'Verified by ai.market: this is the exact, unaltered licence signed by the seller for this dataset, locked so terms cannot change.';
+const VERIFICATION_MESSAGES = {
+  loading: 'Checking the licence…',
+  mismatch: 'We couldn’t confirm that the licence documents match the seller’s signed terms.',
+  sign_in: 'Sign in to verify the licence.',
+  error: 'We couldn’t verify the licence.',
+};
 
 type ComponentKind = 'license' | 'covenant' | 'rider';
 
@@ -141,6 +148,64 @@ function referencesFor(license: ListingLicenseDetails): DocumentReference[] {
   return references;
 }
 
+function VerifiedLicenceBadge() {
+  const [popover, setPopover] = useState<'closed' | 'preview' | 'pinned'>('closed');
+  const badge = useRef<HTMLDivElement>(null);
+  const id = useId();
+  const open = popover !== 'closed';
+
+  useEffect(() => {
+    if (!open) return;
+    const dismissOnEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setPopover('closed');
+    };
+    const dismissOutside = (event: PointerEvent) => {
+      if (event.target instanceof Node && !badge.current?.contains(event.target)) setPopover('closed');
+    };
+    document.addEventListener('keydown', dismissOnEscape);
+    document.addEventListener('pointerdown', dismissOutside);
+    return () => {
+      document.removeEventListener('keydown', dismissOnEscape);
+      document.removeEventListener('pointerdown', dismissOutside);
+    };
+  }, [open]);
+
+  const preview = () => setPopover((current) => current === 'closed' ? 'preview' : current);
+
+  return (
+    <div
+      ref={badge}
+      className="relative inline-flex items-center gap-1 self-start rounded-full bg-green-100 py-1 pl-3 pr-1 text-sm font-medium text-green-900"
+      onMouseEnter={preview}
+      onMouseLeave={() => {
+        if (!badge.current?.contains(document.activeElement)) {
+          setPopover((current) => current === 'preview' ? 'closed' : current);
+        }
+      }}
+    >
+      <span role="status">Verified licence</span>
+      <button
+        type="button"
+        aria-label="About licence verification"
+        aria-controls={id}
+        aria-describedby={id}
+        aria-expanded={open}
+        className="inline-flex size-6 items-center justify-center rounded-full text-base hover:bg-green-200 focus-visible:outline-2 focus-visible:outline-offset-1"
+        onFocus={preview}
+        onBlur={() => setPopover('closed')}
+        onClick={() => setPopover((current) => current === 'pinned' ? 'closed' : 'pinned')}
+      >
+        <span aria-hidden="true">ⓘ</span>
+      </button>
+      <div id={id} hidden={!open} className="absolute left-0 top-full z-10 w-64 max-w-[calc(100vw-4rem)] pt-2">
+        <p className="rounded-lg border border-gray-200 bg-white p-3 text-sm font-normal text-gray-800 shadow-lg">
+          {VERIFICATION_EXPLANATION}
+        </p>
+      </div>
+    </div>
+  );
+}
+
 export default function ListingLicenseDisclosure({
   license,
   compact = false,
@@ -217,53 +282,82 @@ export default function ListingLicenseDisclosure({
   const standard = license.code === 'standard';
   const trainingNotice = `AI/ML training is ${license.params.ai_training ? 'permitted' : 'not permitted'} for this listing.`;
   const summary = [...new Set(license.summary.map((line) => line.trim()))].filter((line) => line && line !== trainingNotice);
+  const [primary, ...related] = documents;
+  const customDocument = primary.code === 'custom';
+  const canonicalHref = customDocument ? primary.objectUrl : documentLocation(primary.canonicalUrl).href;
+  const downloadHref = customDocument ? primary.objectUrl : documentLocation(primary.downloadUrl).href;
+  const pendingStates = [...new Set(documents.map(({ state }) => state))].filter((state) => state !== 'matched');
+
   return (
-    <section aria-label="Licence terms" className={`${compact ? 'space-y-3' : 'space-y-4 rounded-xl border border-gray-200 p-5'}`}>
-      <div className={`rounded-lg p-4 text-sm ${standard ? 'bg-green-50 text-green-900' : 'bg-amber-50 text-amber-950'}`}>
-        {standard ? STANDARD_NOTICE : CUSTOM_NOTICE}
-      </div>
-      <div>
-        <h2 className={`${compact ? 'text-base' : 'text-lg'} font-semibold text-gray-900`}>Licence summary — not the contract</h2>
-        <ul className="mt-2 list-disc space-y-1 pl-5 text-sm leading-6 text-gray-700">
-          {summary.map((line) => <li key={line}>{line}</li>)}
-        </ul>
-      </div>
-      <p className={`rounded-lg border px-4 py-3 text-sm font-semibold ${license.params.ai_training ? 'border-green-300 bg-green-50 text-green-900' : 'border-amber-300 bg-amber-50 text-amber-950'}`}>
+    <section aria-label="Licence terms" className={`flex flex-col gap-3 rounded-xl border border-gray-200 ${compact ? 'p-4' : 'p-5'}`}>
+      <h2 className={`${compact ? 'text-base' : 'text-lg'} font-semibold text-gray-900`}>{primary.label}</h2>
+      <p className={`text-sm font-medium ${license.params.ai_training ? 'text-green-900' : 'text-amber-950'}`}>
         {trainingNotice}
       </p>
-      <div className="space-y-3">
-        {documents.map((document) => {
-          const customDocument = document.kind === 'license' && document.code === 'custom';
-          const canonicalHref = customDocument ? document.objectUrl : documentLocation(document.canonicalUrl).href;
-          const downloadHref = customDocument ? document.objectUrl : documentLocation(document.downloadUrl).href;
-          return (
-          <div key={document.kind} className="rounded-lg border border-gray-200 p-4">
-            <div className="flex flex-wrap items-start justify-between gap-3">
-              <div className="min-w-0">
-                <h3 className="text-sm font-semibold text-gray-900">{document.label}</h3>
-                {canonicalHref
-                  ? <a href={canonicalHref} target="_blank" rel="noreferrer" className="break-all text-xs text-indigo-700 underline">{document.canonicalUrl}</a>
-                  : <span className="break-all text-xs text-gray-600">{document.canonicalUrl}</span>}
+      {pendingStates.length === 0 ? <VerifiedLicenceBadge /> : (
+        <div role="status" className="space-y-1 text-sm">
+          {pendingStates.map((state) => (
+            <p key={state} className={state === 'mismatch' || state === 'error' ? 'text-red-800' : 'text-gray-700'}>
+              {VERIFICATION_MESSAGES[state]}
+            </p>
+          ))}
+        </div>
+      )}
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-sm">
+        {pendingStates.includes('sign_in') && (
+          <a
+            href={`/login?redirect=${encodeURIComponent(window.location.pathname + window.location.search + window.location.hash)}`}
+            className={primaryButtonClass}
+          >Sign in</a>
+        )}
+        <LicenseReadingDialog
+          label="Read licence"
+          href={primary.state === 'matched' ? canonicalHref : undefined}
+          text={primary.text ?? undefined}
+          customMarkdown={customDocument}
+          pdf={primary.verifiedMediaType === 'application/pdf'}
+          disabled={pendingStates.includes('loading')}
+        >
+          <div className="mt-5 space-y-4 border-t border-gray-200 pt-4 text-sm text-gray-700">
+            {related.map((document) => (
+              <details key={document.kind}>
+                <summary className="cursor-pointer font-medium text-indigo-700">{document.label}</summary>
+                {document.text !== null ? (
+                  <div className="mt-3 space-y-2">
+                    <pre dir="auto" className="whitespace-pre-wrap break-words font-sans leading-6">{document.text}</pre>
+                    <div className="flex flex-wrap gap-4">
+                      <a href={documentLocation(document.canonicalUrl).href} target="_blank" rel="noreferrer" className="text-indigo-700 underline">Open {document.kind} in new tab</a>
+                      <a href={documentLocation(document.downloadUrl).href} download className="text-indigo-700 underline">Download {document.kind}</a>
+                    </div>
+                  </div>
+                ) : <p className="mt-2">{document.state === 'matched' ? 'The verified text is unavailable.' : VERIFICATION_MESSAGES[document.state]}</p>}
+              </details>
+            ))}
+            <details>
+              <summary className="cursor-pointer font-medium text-indigo-700">SHA-256 fingerprints</summary>
+              <dl className="mt-3 space-y-2">
+                {documents.map((document) => (
+                  <div key={document.kind}>
+                    <dt>{document.label}</dt>
+                    <dd className="break-all font-mono text-xs">{document.sha256}</dd>
+                  </div>
+                ))}
+              </dl>
+            </details>
+            <p>{standard ? STANDARD_NOTICE : CUSTOM_NOTICE}</p>
+            {summary.length > 0 && (
+              <div>
+                <h3 className="font-semibold text-gray-900">Licence summary — not the contract</h3>
+                <ul className="mt-2 list-disc space-y-1 pl-5">
+                  {summary.map((line) => <li key={line}>{line}</li>)}
+                </ul>
               </div>
-              <span role="status" className={`text-xs font-medium ${document.state === 'matched' ? 'text-green-800' : document.state === 'sign_in' ? 'text-gray-700' : document.state === 'loading' ? 'text-gray-500' : 'text-red-800'}`}>
-                {document.state === 'matched' ? 'Fetched bytes match the server hash' : document.state === 'sign_in' ? "Sign in to read and verify the seller's licence" : document.state === 'loading' ? 'Verifying fetched bytes…' : document.state === 'mismatch' ? 'Hash mismatch — do not accept' : 'Could not verify — do not accept'}
-              </span>
-            </div>
-            <p className="mt-2 break-all font-mono text-[11px] text-gray-600">SHA-256: {document.sha256}</p>
-            <div className="mt-3 flex flex-wrap gap-4 text-sm">
-              {document.state === 'sign_in' && <a
-                href={`/login?redirect=${encodeURIComponent(window.location.pathname + window.location.search + window.location.hash)}`}
-                className={primaryButtonClass}
-              >Sign in</a>}
-              {document.text && <LicenseReadingDialog label={document.kind==='covenant'?'Read Marketplace Listing Covenant':document.kind==='rider'?'Read AI-Training Rider':'Read full licence'} href={canonicalHref??downloadHref??''} text={document.text} customMarkdown={customDocument} />}
-              {document.verifiedMediaType==='application/pdf'&&canonicalHref&&<LicenseReadingDialog label="Read full licence" href={canonicalHref} pdf />}
-              {downloadHref
-                ? <a href={downloadHref} download={customDocument ? `custom-licence.${document.verifiedMediaType === 'application/pdf' ? 'pdf' : 'txt'}` : true} className="font-medium text-indigo-700 underline">Download exact document</a>
-                : <span className="font-medium text-gray-500">Download exact document</span>}
-            </div>
+            )}
           </div>
-          );
-        })}
+        </LicenseReadingDialog>
+        {primary.state === 'matched' && downloadHref && (
+          <a href={downloadHref} download={customDocument ? `custom-licence.${primary.verifiedMediaType === 'application/pdf' ? 'pdf' : 'txt'}` : true} className="font-medium text-indigo-700 underline">Download copy</a>
+        )}
       </div>
     </section>
   );
