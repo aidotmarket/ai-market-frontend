@@ -112,6 +112,18 @@ describe('share metadata identity freshness', () => {
 
 describe('narrow homepage mutable projection reads', () => {
   afterEach(() => vi.unstubAllGlobals());
+  it('distinguishes an unavailable version lookup from a listing with no version rows', async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(Response.json([], { status: 503 }))
+      .mockResolvedValueOnce(Response.json({ versions: [] }))
+      .mockResolvedValueOnce(Response.json([{ status: 'active' }]))
+      .mockResolvedValueOnce(Response.json([]));
+    vi.stubGlobal('fetch', fetchMock);
+    await expect(fetchListingVersions('ordinary')).resolves.toBeNull();
+    await expect(fetchListingVersions('ordinary')).resolves.toBeNull();
+    await expect(fetchListingVersions('ordinary')).resolves.toBeNull();
+    await expect(fetchListingVersions('ordinary')).resolves.toEqual([]);
+  });
   it('fetches mutable projections without caching', async () => {
     const fetchMock = vi.fn().mockResolvedValue({ok: true, json: async () => ({items: []})});
     vi.stubGlobal('fetch', fetchMock);

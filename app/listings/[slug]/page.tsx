@@ -1,5 +1,6 @@
 import {LISTING_UUID, ListingUnavailable} from '@/lib/listing-http-status';
 import CurrentDisplayFreshness from '@/components/listings/CurrentDisplayFreshness';
+import ListingReturnOwner, { OutstandingListingReview } from '@/components/listings/ListingReturnOwner';
 import { formatMarketplaceCategoryName } from '@/lib/marketplaceCategories';
 import GeneratedSamplePage from './GeneratedSamplePage';
 import { generatedSampleState, samplePresentation } from '@/lib/generatedSample';
@@ -167,12 +168,13 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
   const atAGlanceSummary = pendingSellerTerms && listing.at_a_glance
     ? {...listing.at_a_glance, sample_availability: undefined}
     : listing.at_a_glance;
-  const [documents, { versions, accessWindowDays }] = await Promise.all([
+  const [documents, { versions, accessWindowDays, versionLookupFailed }] = await Promise.all([
     documentsPromise,
-    fetchListingVersions(listing.id).then(async versions => ({
-      versions,
+    fetchListingVersions(listing.id).catch(() => null).then(async rows => ({
+      versions: rows ?? [],
+      versionLookupFailed: rows === null,
       // Only versioned listings show the download window (S1097).
-      accessWindowDays: versions.length > 0 ? await fetchListingAccessWindowDays(listing.id, userAgent) : null,
+      accessWindowDays: rows?.length ? await fetchListingAccessWindowDays(listing.id, userAgent) : null,
     })),
   ]);
   // The legacy Workspace wire uses null with the live set on the approved display.
@@ -189,7 +191,9 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
   const showVersionInventory = hasVersionRows && !pendingSellerTerms && !hidePurchasePanel;
 
   return (
-    <CurrentDisplayFreshness observedAt={Date.now()}>
+    <ListingReturnOwner>
+    <CurrentDisplayFreshness observedAt={Date.now()}
+      expiredContent={<OutstandingListingReview listingId={listing.id} slug={listing.slug} />}>
       {currentDisplay && <meta name="ai-market:licence-display-provenance" content={CORRECTION_NOTICE} data-correction-digest={currentDisplay.correction_digest} />}
       {shouldEmitJsonLd && (
         <script
@@ -338,6 +342,7 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
             />
             <p className="text-3xl font-bold text-gray-900 mb-1">{formatPrice(listing.pricing.price)}</p>
             {/* Retained purchase controls can show ownership and recover an accepted checkout. */}
+            {(pendingSellerTerms || hidePurchasePanel) && <OutstandingListingReview listingId={listing.id} slug={listing.slug} />}
             {pendingSellerTerms ? null : hidePurchasePanel ? <p role="status" className="rounded-lg bg-gray-50 p-4 text-sm text-gray-700">
               {listing.purchase_hold_reason === 'workspace_sales_paused' ? 'The seller has paused new sales. Existing buyers can access their purchase from their orders.' : 'This listing is temporarily unavailable for new purchases. Please try again later.'}
             </p> : hasVersionRows ? (
@@ -366,7 +371,7 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
                 licenseDetails={licenseDetails}
                 dataFormat={listing.data_format}
                 fulfillmentType={listing.fulfillment_type}
-                disabledReason={purchaseDisabledReason}
+                disabledReason={purchaseDisabledReason ?? (versionLookupFailed ? 'Refresh the listing to check the current version before purchasing.' : undefined)}
               />
             )}
             {!pendingSellerTerms && !hidePurchasePanel && !listing.purchase_hold_reason && (
@@ -412,6 +417,7 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
       </BuyerListingDisplay>
     </div>
     </CurrentDisplayFreshness>
+    </ListingReturnOwner>
   );
 }
 

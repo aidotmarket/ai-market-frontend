@@ -20,7 +20,7 @@ function deliveredLease(projection:number):Lease {
 }
 // Bounded in-tab retention of the whole current projection, including its HTML.
 // This cannot prove origin/CDN convergence; failed refreshes expire the old view.
-export default function CurrentDisplayFreshness({observedAt,children}:{observedAt:number;children:ReactNode}) {
+export default function CurrentDisplayFreshness({observedAt,children,expiredContent}:{observedAt:number;children:ReactNode;expiredContent?:ReactNode}) {
   const router=useRouter();
   // observedAt identifies a delivered server projection, never a client age.
   // performance.now is unaffected by browser wall-clock offsets/adjustments.
@@ -52,6 +52,6 @@ export default function CurrentDisplayFreshness({observedAt,children}:{observedA
     if(check())router.refresh();
     return ()=>{clearInterval(tick);document.removeEventListener('visibilitychange',visibility);window.removeEventListener('pageshow',restore);document.removeEventListener('resume',resume);};
   },[router,observedAt]);
-  if(expired)return <p role="status">Refresh this page to load the current public listing display. <button type="button" onClick={()=>router.refresh()} className="underline">Refresh current display</button></p>;
+  if(expired)return <>{expiredContent}<p role="status">Refresh this page to load the current public listing display. <button type="button" onClick={()=>router.refresh()} className="underline">Refresh current display</button></p></>;
   return children;
 }

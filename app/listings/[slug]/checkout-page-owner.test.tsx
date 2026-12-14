@@ -1,0 +1,251 @@
+// @vitest-environment jsdom
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { AxiosError } from 'axios';
+import { useEffect } from 'react';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { ToastProvider } from '@/components/Toast';
+import { useAuthStore } from '@/store/auth';
+import type { ListingLicenseDetails, ListingVersion, User } from '@/types';
+import ListingDetailPage from './page';
+
+const ports = vi.hoisted(() => ({
+  checkout: vi.fn(), orders: vi.fn(), listing: vi.fn(), versions: vi.fn(), refresh: vi.fn(), terms: vi.fn(),
+}));
+const router = { refresh: ports.refresh };
+vi.mock('next/navigation', () => ({ useRouter: () => router }));
+vi.mock('next/headers', () => ({ headers: async () => new Headers() }));
+vi.mock('./listingRequest', () => ({ forwardedListing: () => undefined, fetchListingForRequest: ports.listing }));
+vi.mock('@/lib/api', () => ({
+  fetchListingVersions: ports.versions,
+  fetchListingAccessWindowDays: async () => 10,
+  fetchPublicListingDocuments: async () => [],
+}));
+vi.mock('@/api/checkout', () => ({ createCheckout: ports.checkout }));
+vi.mock('@/api/orders', () => ({ getMyOrders: ports.orders }));
+vi.mock('@/api/listings', () => ({ getListingOwnership: async () => false }));
+vi.mock('@/api/legal', () => ({ getTermsAcceptanceStatus: ports.terms }));
+vi.mock('@/components/InquiryWidget', () => ({ default: () => null }));
+vi.mock('@/components/UsdcLargePurchaseRequest', () => ({ default: () => null }));
+vi.mock('@/components/legal/VersionedTermsCopy', () => ({ useServedTermsVersion: () => null }));
+vi.mock('@/components/ListingLicenseDisclosure', () => ({
+  default: function VerifiedLicence({ onVerificationChange }: { onVerificationChange?: (verified: boolean) => void }) {
+    useEffect(() => onVerificationChange?.(true), [onVerificationChange]);
+    return null;
+  },
+}));
+
+const listingId = 'synthetic-listing';
+const slug = 'synthetic-dataset';
+const oldRequest = '00000000-0000-4000-8000-000000000001';
+const newRequest = '00000000-0000-4000-8000-000000000002';
+const licence: ListingLicenseDetails = {
+  code: 'standard', version: '1', params: { ai_training: true }, summary: [],
+  full_text_url: '/synthetic', download_url: '/synthetic', sha256: 'a'.repeat(64),
+  covenant_sha256: 'b'.repeat(64), rider_sha256: null,
+};
+const currentLicence = { ...licence, sha256: 'c'.repeat(64) };
+let clockStart = Date.UTC(2026, 11, 14);
+const listing = {
+  id: listingId, slug, title: 'Synthetic dataset', description: 'Synthetic description', purchasable: true,
+  pricing: { price: 20, pricing_type: 'one_time' }, publisher: { display_name: 'Synthetic publisher' },
+  license: licence, category: 'Business', tags: [], data_format: 'csv', fulfillment_type: 'download',
+};
+
+function version(version_id: string, status: ListingVersion['status']): ListingVersion {
+  return { version_id, version_label: version_id, status, published_at: '2026-06-02', object_count: 1, total_size_bytes: 10 };
+}
+
+async function page(rows: ListingVersion[] | null, { current = false, route = slug } = {}) {
+  ports.versions.mockResolvedValueOnce(rows);
+  ports.listing.mockResolvedValueOnce(current ? { ...listing, license: currentLicence, pricing: { ...listing.pricing, price: 25 } } : listing);
+  const content = await ListingDetailPage({ params: Promise.resolve({ slug: route }), searchParams: Promise.resolve({}) });
+  return <ToastProvider>{content}</ToastProvider>;
+}
+
+function buyer(id: string): User {
+  return { id, email: `${id}@example.invalid`, role: 'buyer', status: 'active', first_name: null, last_name: null,
+    company_name: null, created_at: '2026-06-01', email_verified_at: null, totp_enabled: false, auth_methods: [], primary_auth: 'synthetic' };
+}
+
+async function switchBuyer(id: string) {
+  await act(async () => useAuthStore.setState({ user: buyer(id), token: `synthetic-${id}`, hydrated: true, isAuthenticated: true, isLoading: false }));
+}
+
+const buy = () => screen.getByRole<HTMLButtonElement>('button', { name: 'Accept and continue to payment' });
+const confirm = () => screen.getByRole<HTMLButtonElement>('button', { name: 'Accept and check checkout' });
+const returnLink = () => screen.getByRole<HTMLAnchorElement>('link', { name: 'Review the current listing' });
+
+function reviewRefusal() {
+  const refusal = new AxiosError('Synthetic refusal');
+  refusal.response = { status: 409, data: { detail: { code: 'CHECKOUT_REVIEW_REQUIRED', web_path: '/dashboard/orders/unverified' } } } as never;
+  return refusal;
+}
+
+function fillConsent(name: string) {
+  for (const [label, value] of [['Typed full name', name], ['Signer title', 'Director'], ['Business legal name', 'Synthetic Ltd'], ['Country', 'GB']]) {
+    fireEvent.change(screen.getByLabelText(label), { target: { value } });
+  }
+  fireEvent.click(screen.getByLabelText('Confirm licence authority'));
+}
+
+function requireReturn() {
+  expect(screen.getAllByRole('alert')).toHaveLength(1);
+  expect(returnLink().getAttribute('href')).toBe(`/listings/${slug}`);
+  expect(screen.queryByLabelText('Typed full name')).toBeNull();
+  expect(screen.queryByRole('button', { name: /Accept and|Buy Now|Retry checkout|Check checkout|Check purchases again|Dismiss notification/ })).toBeNull();
+  expect(ports.checkout).toHaveBeenCalledOnce();
+}
+
+beforeEach(() => {
+  sessionStorage.clear();
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'performance', 'Date'] });
+  clockStart += 24 * 60 * 60_000;
+  vi.setSystemTime(clockStart);
+  vi.stubGlobal('fetch', vi.fn(() => { throw new Error('Unexpected transport'); }));
+  vi.spyOn(crypto, 'randomUUID').mockReturnValueOnce(oldRequest).mockReturnValueOnce(newRequest);
+  vi.stubEnv('NEXT_PUBLIC_TERMS_GATE_ENFORCE', 'true');
+  ports.terms.mockResolvedValue({ accepted: true });
+  ports.orders.mockResolvedValue([]);
+  ports.checkout.mockRejectedValue(reviewRefusal());
+});
+
+afterEach(() => {
+  cleanup();
+  useAuthStore.setState(useAuthStore.getInitialState());
+  vi.resetAllMocks();
+  vi.restoreAllMocks();
+  vi.useRealTimers();
+  vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
+});
+
+const cases = [false, true].flatMap(domain => [false, true].flatMap(versioned => ['absent', 'created'].map(result => ({ domain, versioned, result }))));
+
+it.each(cases)('requires a new listing page in domain=$domain versioned=$versioned with an A → B → A $result lookup', async ({ domain, versioned, result }) => {
+  vi.stubEnv('NEXT_PUBLIC_CHECKOUT_DOMAIN_SERVICE_ENABLED', String(domain));
+  await switchBuyer('buyer-a');
+  const v1 = version('v1', 'active');
+  const old = version('older', 'superseded');
+  const v2 = version('v2', 'active');
+  const initialPage = await page(versioned ? [v1, old] : []);
+  const view = render(initialPage);
+  await act(async () => {});
+  expect(!!screen.queryByLabelText('Version')).toBe(versioned);
+  fillConsent('Original signer');
+  await act(async () => fireEvent.click(buy()));
+  requireReturn();
+
+  if (versioned) {
+    for (const value of ['older', 'v1']) {
+      await act(async () => fireEvent.change(screen.getByLabelText('Version'), { target: { value } }));
+      requireReturn();
+    }
+  }
+
+  await switchBuyer('buyer-b');
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(screen.getByLabelText<HTMLInputElement>('Typed full name').value).toBe('');
+  fillConsent('Independent buyer');
+  expect(buy().disabled).toBe(false);
+
+  const orders = result === 'created' ? [{ id: 'unpaid', listing_id: listingId, buyer_id: 'buyer-a', status: 'created' }] : [];
+  ports.orders.mockResolvedValue(orders);
+  await switchBuyer('buyer-a');
+  requireReturn();
+  ports.orders.mockClear();
+  await act(async () => useAuthStore.setState({ token: 'synthetic-renewal' }));
+  expect(ports.orders).toHaveBeenCalledExactlyOnceWith({ limit: 100, offset: 0 });
+  requireReturn();
+
+  act(() => vi.advanceTimersByTime(10 * 60_000));
+  expect(screen.getByRole('button', { name: 'Refresh current display' })).toBeTruthy();
+  expect(screen.queryByRole('heading', { name: listing.title })).toBeNull();
+  expect(ports.refresh).toHaveBeenCalledTimes(2);
+  requireReturn();
+  const replacement = await page(versioned ? [v2, old] : [], { current: true });
+  await act(async () => view.rerender(replacement));
+  expect(screen.queryByRole('button', { name: 'Refresh current display' })).toBeNull();
+  expect(screen.getByRole('heading', { name: listing.title })).toBeTruthy();
+  requireReturn();
+
+  // Replace the purchase component under the restored display, keeping the page mounted.
+  act(() => vi.advanceTimersByTime(1));
+  const switched = await page(versioned ? [] : [v2], { current: true });
+  await act(async () => view.rerender(switched));
+  expect(!!screen.queryByLabelText('Version')).toBe(!versioned);
+  requireReturn();
+
+  const route = new URL(returnLink().href).pathname.split('/').at(-1);
+  view.unmount();
+  act(() => vi.advanceTimersByTime(1));
+  const failedVersionLookup = await page(null, { route, current: true });
+  const failedView = render(failedVersionLookup);
+  await act(async () => {});
+  requireReturn();
+  expect(screen.getByRole('alert').textContent).toContain('Refresh the listing to check the current version');
+  failedView.unmount();
+
+  let finishSecondPage!: (rows: typeof orders) => void;
+  ports.orders.mockClear().mockResolvedValueOnce(Array.from({ length: 100 }, (_, i) => ({
+    id: `other-${i}`, listing_id: 'other', status: 'completed',
+  }))).mockReturnValueOnce(new Promise(resolve => { finishSecondPage = resolve; }));
+  act(() => vi.advanceTimersByTime(1));
+  render(await page(versioned ? [v2] : [], { route, current: true }));
+  await act(async () => {});
+  expect(ports.orders.mock.calls).toEqual([[{ limit: 100, offset: 0 }], [{ limit: 100, offset: 100 }]]);
+  expect(returnLink()).toBeTruthy();
+  expect(screen.queryByLabelText('Typed full name')).toBeNull();
+  await act(async () => finishSecondPage(orders));
+
+  expect(screen.getByLabelText<HTMLInputElement>('Typed full name').value).toBe('');
+  expect(screen.getByLabelText<HTMLInputElement>('Confirm licence authority').checked).toBe(false);
+  expect(confirm().disabled).toBe(true);
+  fireEvent.click(confirm());
+  expect(ports.checkout).toHaveBeenCalledOnce();
+  ports.checkout.mockResolvedValueOnce({ checkout_url: 'invalid' });
+  fillConsent('Current signer');
+  await act(async () => fireEvent.click(confirm()));
+  expect(ports.checkout).toHaveBeenCalledTimes(2);
+  expect(ports.checkout.mock.calls[1].slice(0, 3)).toEqual([
+    listingId, versioned ? 'v2' : undefined,
+    expect.objectContaining({ typed_name: 'Current signer', accept_license_sha256: currentLicence.sha256, authority_confirmed: true }),
+  ]);
+  expect(ports.checkout.mock.calls[1][3]).toEqual(domain ? { checkoutRequestId: newRequest } : undefined);
+});
+
+it('records a refusal delivered while the expired display has no purchase child', async () => {
+  vi.stubEnv('NEXT_PUBLIC_CHECKOUT_DOMAIN_SERVICE_ENABLED', 'true');
+  await switchBuyer('buyer-a');
+  let rejectCheckout!: (error: Error) => void;
+  ports.checkout.mockReturnValueOnce(new Promise((_, reject) => { rejectCheckout = reject; }));
+  const view = render(await page([]));
+  await act(async () => {});
+  fillConsent('Original signer');
+  await act(async () => fireEvent.click(buy()));
+  act(() => vi.advanceTimersByTime(10 * 60_000));
+  expect(screen.queryByRole('alert')).toBeNull();
+
+  await act(async () => rejectCheckout(reviewRefusal()));
+  requireReturn();
+  const replacement = await page([], { current: true });
+  await act(async () => view.rerender(replacement));
+  requireReturn();
+});
+
+it('withholds legacy confirmation after return when the current licence cannot be reviewed', async () => {
+  vi.stubEnv('NEXT_PUBLIC_CHECKOUT_DOMAIN_SERVICE_ENABLED', 'false');
+  await switchBuyer('buyer-a');
+  const view = render(await page([]));
+  await act(async () => {});
+  fillConsent('Original signer');
+  await act(async () => fireEvent.click(buy()));
+  requireReturn();
+  view.unmount();
+
+  ports.versions.mockResolvedValueOnce([]);
+  ports.listing.mockResolvedValueOnce({ ...listing, license: null });
+  render(<ToastProvider>{await ListingDetailPage({ params: Promise.resolve({ slug }) })}</ToastProvider>);
+  await act(async () => {});
+  requireReturn();
+  expect(screen.getByRole('alert').textContent).toContain('The current licence is unavailable for review.');
+});

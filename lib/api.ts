@@ -2,7 +2,7 @@ import {ListingUnavailable, listingHttpStatus} from './listing-http-status';
 import {requestPublicListing, syntheticListingFetchOptions} from './public-listing-read';
 import {verifyCurrentListing} from './publicPresentation';
 import { DATA_FULFILLMENT_TYPES } from './marketplaceListings';
-import type { FulfillmentType, ListingPublicListResponse } from '@/types';
+import type { FulfillmentType, ListingPublicListResponse, ListingVersion } from '@/types';
 import type {ListingDocument} from '@/types/listingDocuments';
 import type {PublicSampleFile} from '@/app/listings/[slug]/SampleFiles';
 
@@ -177,12 +177,15 @@ export async function fetchShareMetadata(code: string): Promise<ShareMetadataFet
   }
 }
 
-export async function fetchListingVersions(listingId: string) {
+export async function fetchListingVersions(listingId: string): Promise<ListingVersion[] | null> {
   const res = await fetch(`${API_URL}/api/v1/listings/${encodeURIComponent(listingId)}/versions`, {
     cache: 'no-store',
   });
-  if (!res.ok) return [];
-  return res.json();
+  if (!res.ok) return null;
+  const versions: unknown = await res.json();
+  return Array.isArray(versions) && versions.every(version => version
+    && typeof version.version_id === 'string' && version.version_id.trim()
+    && ['active', 'superseded', 'quarantined'].includes(version.status)) ? versions : null;
 }
 
 export async function fetchListingAccessWindowDays(listingId: string, userAgent?: string | null): Promise<number | null> {
