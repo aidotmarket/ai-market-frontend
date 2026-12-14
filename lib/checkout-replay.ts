@@ -9,14 +9,16 @@ export interface CheckoutReplay {
 
 const replayPrefix = 'checkout_replay:';
 const handoffFingerprint = (token: string) => bytesToHex(sha256(new TextEncoder().encode(token)));
-interface HandoffCheckoutRefusal {
+export interface HandoffCheckoutRefusal {
+  kind: 'retry' | 'terminal' | 'inspect';
   message?: string;
   webPath?: string;
 }
 
-// Keep terminal UI state for the lifetime of the page, including review remounts.
+// Retain payment suppression across review remounts and same-buyer session changes.
 const handoffRefusals = new Map<string, HandoffCheckoutRefusal>();
-const refusalListeners = new Set<() => void>();
+const handoffCheckoutListeners = new Set<() => void>();
+const pendingHandoffRequests = new Map<string, number>();
 
 export function handoffCheckoutKey(userId: string, token: string): string {
   return JSON.stringify([userId, handoffFingerprint(token)]);
@@ -40,18 +42,35 @@ export function clearCheckoutReplay(key: string): void {
   try { sessionStorage.removeItem(key); } catch { /* Storage can be disabled. */ }
 }
 
-export function subscribeToCheckoutRefusals(listener: () => void): () => void {
-  refusalListeners.add(listener);
-  return () => { refusalListeners.delete(listener); };
+export function subscribeToHandoffCheckout(listener: () => void): () => void {
+  handoffCheckoutListeners.add(listener);
+  return () => { handoffCheckoutListeners.delete(listener); };
 }
 
-export function retireHandoffCheckoutReplay(userId: string, token: string, refusal: HandoffCheckoutRefusal): void {
-  discardHandoffCheckoutReplay(userId, token);
+export function recordHandoffCheckoutRefusal(userId: string, token: string, refusal: HandoffCheckoutRefusal): void {
   const key = handoffCheckoutKey(userId, token);
-  if (handoffRefusals.has(key)) return;
-  const { message, webPath } = refusal;
-  handoffRefusals.set(key, { message, webPath });
-  for (const listener of refusalListeners) listener();
+  if (refusal.kind === 'terminal') discardHandoffCheckoutReplay(userId, token);
+  if (handoffRefusals.get(key)?.kind === 'terminal') return;
+  handoffRefusals.set(key, refusal);
+  for (const listener of handoffCheckoutListeners) listener();
+}
+
+export function trackHandoffRequest(key: string): () => void {
+  const pending = pendingHandoffRequests.get(key) ?? 0;
+  pendingHandoffRequests.set(key, pending + 1);
+  if (!pending) for (const listener of handoffCheckoutListeners) listener();
+  return () => {
+    const remaining = pendingHandoffRequests.get(key)! - 1;
+    if (remaining) pendingHandoffRequests.set(key, remaining);
+    else {
+      pendingHandoffRequests.delete(key);
+      for (const listener of handoffCheckoutListeners) listener();
+    }
+  };
+}
+
+export function hasPendingHandoffRequest(key: string | null): boolean {
+  return !!key && pendingHandoffRequests.has(key);
 }
 
 function discardHandoffCheckoutReplay(userId: string, token: string): void {
