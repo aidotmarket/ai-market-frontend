@@ -6,7 +6,9 @@ import Link from 'next/link';
 import { getConversation, replyToConversation } from '@/api/conversations';
 import { useConversationPoll } from '@/hooks/useConversationPoll';
 import { authSessionIdentity, useAuthStore } from '@/store/auth';
+import { authSessionOwner } from '@/lib/auth-session-owner';
 import ConversationThread from '@/components/ConversationThread';
+import BuyerPrivateInquiryHistory from '@/components/BuyerPrivateInquiryHistory';
 import type { ConversationDetail, ConversationMessage } from '@/types';
 import { AxiosError } from 'axios';
 import { mergeConversationMessages } from '@/lib/conversationMessages';
@@ -36,7 +38,8 @@ export default function ConversationDetailPage({ params }: Props) {
 }
 
 function ConversationView({ id, isCurrent }: { id: string; isCurrent: () => boolean }) {
-  const { user } = useAuthStore();
+  const { user, isAuthenticated } = useAuthStore();
+  const privateHistoryEnabled = process.env.NEXT_PUBLIC_INQUIRY_PRIVATE_HISTORY_ENABLED === 'true';
 
   const [conversation, setConversation] = useState<ConversationDetail | null>(null);
   const [messages, setMessages] = useState<ConversationMessage[]>([]);
@@ -51,6 +54,7 @@ function ConversationView({ id, isCurrent }: { id: string; isCurrent: () => bool
   const [replyError, setReplyError] = useState('');
   const [accepted, setAccepted] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
+  const [privateDetailVersion, setPrivateDetailVersion] = useState<number | null>(null);
   const active = useRef(false);
   const sending = useRef(false);
   const readVersion = useRef(0);
@@ -64,16 +68,21 @@ function ConversationView({ id, isCurrent }: { id: string; isCurrent: () => bool
   }, [isCurrent]);
 
   const lastMsgTime = messages.length > 0 ? messages[messages.length - 1].created_at : null;
-  const { updateSince } = useConversationPoll(conversation ? id : null, lastMsgTime, handleNewMessages, isCurrent);
+  const hidePrivateHistory = useCallback(() => setPrivateDetailVersion(null), []);
+  const { updateSince } = useConversationPoll(conversation ? id : null, lastMsgTime, handleNewMessages,
+    isCurrent, privateHistoryEnabled ? hidePrivateHistory : undefined);
 
   const refresh = useCallback(async () => {
     if (!active.current || !isCurrent()) return;
     const version = ++readVersion.current;
     const statusAtStart = statusVersion.current;
+    const historyOwner = authSessionOwner();
     setRefreshing(true);
+    if (privateHistoryEnabled) hidePrivateHistory();
     try {
       const data = await getConversation(id);
       if (!active.current || !isCurrent() || version !== readVersion.current) return;
+      if (privateHistoryEnabled && authSessionOwner() === historyOwner) setPrivateDetailVersion(version);
       setConversation((prev) => statusAtStart === statusVersion.current || !prev
         ? data : { ...data, status: prev.status });
       setMessages((prev) => mergeConversationMessages(prev, data.messages ?? []));
@@ -89,7 +98,7 @@ function ConversationView({ id, isCurrent }: { id: string; isCurrent: () => bool
         setLoading(false);
       }
     }
-  }, [id, updateSince, isCurrent]);
+  }, [id, updateSince, isCurrent, privateHistoryEnabled, hidePrivateHistory]);
 
   useEffect(() => {
     active.current = true;
@@ -168,6 +177,12 @@ function ConversationView({ id, isCurrent }: { id: string; isCurrent: () => bool
         </p>
         <p className="text-sm text-gray-500">Status: {conversation.status.replaceAll('_', ' ')}</p>
       </div>
+
+      {privateHistoryEnabled && privateDetailVersion !== null && isAuthenticated && isCurrent()
+        && user?.role === 'buyer' && user.id && conversation.id === id
+        && conversation.buyer_id === user.id && conversation.seller_id !== user.id && (
+          <BuyerPrivateInquiryHistory key={privateDetailVersion} id={id} buyerId={user.id} isCurrent={isCurrent} />
+      )}
 
       <div className="rounded-xl border border-gray-200 p-6">
         <div className="max-h-[60vh] overflow-y-auto mb-4">
