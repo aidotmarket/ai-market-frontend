@@ -4,7 +4,6 @@ import {bytesToHex} from '@noble/hashes/utils.js';
 export const CORRECTION_KIND = 'platform-license-correction-v1' as const;
 export const CORRECTION_NOTICE = 'Platform-corrected licence display; original seller approval retained';
 export const CORRECTION_NOTICE_BUYER = 'ai.market updated the licence shown here. The seller approved the original listing.';
-export const CORRECTION_TITLE = 'Listing with platform-corrected licence display';
 export const CURRENT_LICENSE_LABEL = 'ai.market Standard Data Licence v1.1' as const;
 export const HASH = /^[0-9a-f]{64}$/;
 export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;

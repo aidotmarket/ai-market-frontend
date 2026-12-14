@@ -19,7 +19,6 @@ const authApi = vi.hoisted(() => ({
   disable2FA: vi.fn(),
   regenerateBackupCodes: vi.fn(),
   setup2FA: vi.fn(),
-  verifyReauthMagicLink: vi.fn(),
   updateProfile: vi.fn(),
   verify2FASetup: vi.fn(),
 }));
@@ -475,7 +474,6 @@ describe('SettingsPage capability refresh', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Enable two-factor authentication' }));
     expect(screen.queryByRole('dialog', { name: 'Re-authenticate' })).toBeNull();
 
-    expect(authApi.verifyReauthMagicLink).not.toHaveBeenCalled();
     expect(await screen.findByText('setup-secret')).toBeTruthy();
     expect(authApi.setup2FA).toHaveBeenCalledWith();
     fireEvent.change(screen.getByRole('textbox', { name: '6-digit code' }), { target: { value: '123456' } });

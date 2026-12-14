@@ -58,15 +58,6 @@ export async function getPendingAction(id: string, token: string): Promise<Pendi
   return response(data, id);
 }
 
-export async function listPendingActions(): Promise<PendingAction[]> {
-  const { csrf, headers } = session();
-  const { data } = await client.get<PendingAction[]>('/pending-actions', {
-    params: { status: 'pending_review' }, headers: { ...headers, 'X-CSRF-Token': csrf },
-  });
-  if (!Array.isArray(data)) throw new Error('INVALID_RESPONSE');
-  return data.map((item) => response(item));
-}
-
 export async function decidePendingAction(id: string, token: string, decision: 'confirm' | 'decline', summaryHash: string, reauthToken?: string): Promise<PendingAction> {
   requireLink(id, token);
   const { csrf, headers } = session();

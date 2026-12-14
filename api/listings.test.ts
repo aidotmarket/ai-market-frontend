@@ -8,7 +8,7 @@ vi.mock('./client', () => ({
   api: { get: apiGet, post: apiPost, patch: apiPatch },
 }));
 
-const { createDraftListing, getMarketplaceCategoryFacets, getListingOwnership, getMyListings, getListingAccessWindow, updateListingAccessWindow, searchListings } = await import('./listings');
+const { createDraftListing, getListingOwnership, getMyListings, getListingAccessWindow, updateListingAccessWindow, searchListings } = await import('./listings');
 
 it.each([
   { suggested_query: 'climate data' },
@@ -55,36 +55,6 @@ it('posts a typed draft to the listings endpoint', async () => {
   await expect(createDraftListing(body)).resolves.toEqual({ id: 'listing-1', status: 'draft' });
   expect(apiPost).toHaveBeenCalledWith('/listings/', body);
 });
-
-describe('getMarketplaceCategoryFacets', () => {
-  beforeEach(() => {
-    apiGet.mockReset();
-  });
-
-  it('loads public inventory counts without a semantic search request', async () => {
-    apiGet.mockResolvedValue({
-      data: {
-        categories: { healthcare: 2, finance: 0 },
-        price: { min: 0, max: 10 },
-      },
-    });
-
-    await expect(getMarketplaceCategoryFacets()).resolves.toEqual({
-      healthcare: 2,
-      finance: 0,
-    });
-    expect(apiGet).toHaveBeenCalledTimes(1);
-    expect(apiGet).toHaveBeenCalledWith('/search/facets');
-  });
-
-  it('fails when the facet payload has no category data', async () => {
-    apiGet.mockResolvedValue({ data: { categories: undefined } });
-    await expect(getMarketplaceCategoryFacets()).rejects.toThrow(
-      'Category facets are unavailable',
-    );
-  });
-});
-
 
 describe('getMyListings paging compatibility', () => {
   beforeEach(() => {

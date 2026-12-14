@@ -6,7 +6,7 @@ vi.mock('./client', () => ({
   api: { post: apiPost },
 }));
 
-const { register, requestMagicLink, verifyReauthMagicLink } = await import('./auth');
+const { register, requestMagicLink } = await import('./auth');
 
 describe('magic link purpose', () => {
   beforeEach(() => apiPost.mockReset());
@@ -42,10 +42,4 @@ describe('auth register API', () => {
       role: 'buyer',
     });
   });
-});
-
-it('exchanges a legacy reauthentication magic link', async () => {
-  apiPost.mockResolvedValueOnce({ data: { token: 'magic-reauth-token', method: 'magic_link' } });
-  await expect(verifyReauthMagicLink('email-token')).resolves.toMatchObject({ token: 'magic-reauth-token' });
-  expect(apiPost).toHaveBeenCalledWith('/auth/magic-link/verify', { token: 'email-token' });
 });

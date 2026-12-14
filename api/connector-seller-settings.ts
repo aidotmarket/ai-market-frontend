@@ -27,9 +27,6 @@ export interface PreviewStatus {
 }
 export interface WebDecision { expected_version: number; idempotency_key: string; csrf: string; reauth_token?: string; review_hash?: string }
 export interface AuthoritySet extends WebDecision { limits: StandingLimits }
-export interface PreviewSet extends WebDecision {
-  listing_id: string; publication_version_id: string; sample_set_hash: string; grant_ids: string[]; profiles: ['claude'];
-}
 export interface PreviewRevoke extends WebDecision { listing_id: string; publication_version_id: string; sample_set_hash: string }
 export interface DecisionReview<T> { action: string; decision: Omit<T, 'csrf' | 'reauth_token' | 'review_hash'>; review_hash: string }
 export interface DecisionReceipt { decision_id: string; version: number; enabled: boolean }
@@ -189,7 +186,5 @@ export const reviewAuthority = (body: AuthoritySet) => review('/authority/review
 export const setAuthority = (body: AuthoritySet) => receipt('/authority', body);
 export const reviewStopAuthority = (body: WebDecision) => review('/authority/stop/review', 'aim.seller.connector_limits.revoke', body);
 export const stopAuthority = (body: WebDecision) => receipt('/authority/stop', body);
-export const reviewPreview = (body: PreviewSet) => review('/preview-consent/review', 'aim.listing.ai_preview_consent.set', body);
-export const setPreview = (body: PreviewSet) => receipt('/preview-consent', body);
 export const reviewRevokePreview = (body: PreviewRevoke) => review('/preview-consent/revoke/review', 'aim.listing.ai_preview_consent.revoke', body);
 export const revokePreview = (body: PreviewRevoke) => receipt('/preview-consent/revoke', body);
