@@ -50,6 +50,16 @@ const acceptance = { accept_license_sha256: license.sha256, accept_covenant_sha2
   accept_rider_sha256: null, authority_confirmed: true as const, typed_name: 'Ada Buyer', signer_title: 'Director',
   business_legal_name: 'Buyer Ltd', jurisdiction: 'GB' };
 const replayKey = () => checkoutReplayKey('owner', listingId, versionId, mocks.token);
+const sellerSetupDetail = 'Seller is completing setup; this listing is not available for purchase yet.';
+const sellerUnavailable = 'This listing is temporarily unavailable because the seller is not ready to accept purchases. Check again later.';
+const heldRefusal = {
+  code: 'HELD_SELLER_SETUP_REQUIRED', purchasable: false, payout_method: 'held',
+  allowed_payment_rails: ['card'], held_agreement_required: true, reasons: ['HELD_SELLER_SETUP_REQUIRED'],
+};
+const receivableRefusal = {
+  code: 'seller_receivable_open', purchasable: false, payout_method: 'connect',
+  allowed_payment_rails: ['card', 'wallet', 'escrow', 'x402', 'aim'], held_agreement_required: false, reasons: ['seller_receivable_open'],
+};
 
 async function resetModules() {
   vi.resetModules();
@@ -352,7 +362,6 @@ it.each([
   [{ code: 'ACTIVE_ORDER', web_path: `/listings/${listingId}` }, 'already have an order', 'My Purchases', '/dashboard/orders'],
   ['HANDOFF_UNAVAILABLE', 'no longer available', 'Review listing', '/listings/listing-slug'],
   ['HANDOFF_TERMS_CHANGED', 'checkout terms changed', 'Review listing', '/listings/listing-slug'],
-  [{ code: 'SELLER_PAYOUT_NOT_READY', web_path: `/listings/${listingId}` }, 'seller is not ready', 'Review listing', `/listings/${listingId}`],
   [{ code: 'LISTING_UNAVAILABLE', web_path: `/listings/${listingId}` }, 'no longer for sale', 'Browse similar data', '/find-data'],
 ] as const)('clears the claim and preserves definitive refusal %j on an open recheck', async (detail, message, label, href) => {
   await openHumanReview();
@@ -372,6 +381,107 @@ it.each([
   }
   expect(mocks.create).toHaveBeenCalledOnce();
 });
+
+it('releases the exact fresh seller readiness refusal and requires new consent after eligibility recovers', async () => {
+  const view = await openHumanReview();
+  mocks.create.mockRejectedValueOnce(refusal(422, sellerSetupDetail));
+  await act(async () => accept());
+  expect(screen.getByRole('alert').textContent).toBe(sellerUnavailable);
+  expect(sessionStorage.getItem(replayKey())).toBeNull();
+  expectNoActions();
+
+  const unavailable = { ...listing, purchasable: false, purchase_hold_reason: 'SELLER_PAYOUT_NOT_READY' };
+  mocks.listing.mockResolvedValue(unavailable);
+  await act(async () => check());
+  expect(screen.getByRole('alert').textContent).toBe(sellerUnavailable);
+  expectNoActions();
+
+  mocks.listing.mockResolvedValue(listing);
+  expect(screen.getByRole('alert').textContent).toBe(sellerUnavailable);
+  await act(async () => check());
+  expect((screen.getByLabelText('Typed full name') as HTMLInputElement).value).toBe('');
+  expect(mocks.create).toHaveBeenCalledOnce();
+  expect(mocks.get).toHaveBeenCalledTimes(3);
+
+  view.unmount();
+  await resetModules();
+  await openHumanReview();
+  expect((screen.getByLabelText('Typed full name') as HTMLInputElement).value).toBe('');
+  expect(sessionStorage.getItem(replayKey())).toBeNull();
+  expect(mocks.create).toHaveBeenCalledOnce();
+  mocks.create.mockResolvedValueOnce({ ...ids, checkout_url: payable.checkout_url });
+  await act(async () => accept());
+  expect(mocks.create).toHaveBeenCalledTimes(2);
+  expect(screen.getByRole('link', { name: 'Continue to payment' })).toBeTruthy();
+});
+
+it.each([
+  heldRefusal,
+  receivableRefusal,
+  { code: 'SELLER_PAYOUT_NOT_READY', web_path: `/listings/${listingId}`,
+    message: 'This listing cannot be checked out. Review it on ai.market.' },
+])('releases a structured seller eligibility refusal with buyer-safe guidance (%j)', async detail => {
+  const view = await openHumanReview();
+  mocks.create.mockRejectedValueOnce(refusal(409, detail));
+  await act(async () => accept());
+  expect(sessionStorage.getItem(replayKey())).toBeNull();
+  expect(screen.getByRole('alert').textContent).toBe(sellerUnavailable);
+  expectNoActions();
+
+  view.unmount();
+  await resetModules();
+  mocks.listing.mockResolvedValue({ ...listing, purchasable: false, purchase_hold_reason: detail.code });
+  await openHumanReview();
+  expect(screen.getByRole('alert').textContent).toBe(sellerUnavailable);
+  expectNoActions();
+  expect(mocks.create).toHaveBeenCalledOnce();
+});
+
+it.each([
+  [503, sellerSetupDetail],
+  [422, sellerSetupDetail + ' Try again.'],
+  [422, { code: sellerSetupDetail }],
+  [409, { code: 'seller_receivable_open' }],
+  [409, { code: 'HELD_SELLER_SETUP_REQUIRED' }],
+  [409, { code: 'SELLER_PAYOUT_NOT_READY' }],
+  [409, { ...heldRefusal, reasons: ['UNKNOWN_SELLER_HOLD'] }],
+  [409, { ...receivableRefusal, ...ids }],
+] as const)('keeps an ambiguous seller response %i %j uncertain on open reinspection after reload', async (status, detail) => {
+  const view = await openHumanReview();
+  mocks.create.mockRejectedValueOnce(refusal(status, detail));
+  await act(async () => accept());
+  const claim = sessionStorage.getItem(replayKey());
+  expect(claim).toBe(JSON.stringify({ acceptance }));
+  view.unmount();
+  await resetModules();
+  await openHumanReview();
+  await act(async () => check());
+  expect(screen.getByRole('alert').textContent).toContain('purchase outcome is unresolved');
+  expect(sessionStorage.getItem(replayKey())).toBe(claim);
+  expect(mocks.create).toHaveBeenCalledOnce();
+  expectNoActions();
+});
+
+it.each([[422, sellerSetupDetail], [409, heldRefusal]] as const)(
+  'keeps a seller response during consumed recovery uncertain (%i)', async (status, detail) => {
+    const view = await openHumanReview();
+    mocks.create.mockRejectedValueOnce(new AxiosError('lost', 'ERR_NETWORK'));
+    await act(async () => accept());
+    const claim = sessionStorage.getItem(replayKey());
+    mocks.get.mockResolvedValueOnce(reserved);
+    await act(async () => check());
+    mocks.create.mockRejectedValueOnce(refusal(status, detail));
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Retry checkout' })));
+    expect(sessionStorage.getItem(replayKey())).toBe(claim);
+    view.unmount();
+    await resetModules();
+    await openHumanReview();
+    await act(async () => check());
+    expectNoActions();
+    expect(mocks.create).toHaveBeenCalledTimes(2);
+    expect(sessionStorage.getItem(replayKey())).toBe(claim);
+  },
+);
 
 it('keeps an open binding refusal through reloads and recovers only a matching bound consumption', async () => {
   const first = await openHumanReview();

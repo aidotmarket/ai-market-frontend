@@ -34,6 +34,14 @@ const openPurchaseMessage = 'The purchase outcome is unresolved and the link sti
 const bindingChangedMessage = 'The purchase binding changed.';
 const bindingMessage = `${bindingChangedMessage} Check this checkout for a matching order and transaction.`;
 const closedMessage = 'This checkout link is no longer available.';
+const sellerSetupDetail = 'Seller is completing setup; this listing is not available for purchase yet.';
+const sellerReadinessRefusal: CheckoutRefusal = {
+  code: 'seller_completing_setup',
+  message: 'This listing is temporarily unavailable because the seller is not ready to accept purchases. Check again later.',
+};
+const heldSellerReasons = ['seller_receivable_open', 'HELD_PAYOUTS_ADMISSION_DISABLED', 'HELD_AGREEMENT_REQUIRED', 'HELD_SELLER_SETUP_REQUIRED'];
+const connectSellerReasons = ['seller_receivable_open', 'SELLER_PAYOUT_READINESS_UNKNOWN', 'SELLER_PAYOUT_NOT_READY'];
+const connectPaymentRails = ['card', 'wallet', 'escrow', 'x402', 'aim'];
 const correctableCodes = new Set([
   'TERMS_ACCEPTANCE_REQUIRED', 'LICENSE_ACCEPTANCE_STALE', 'LICENSE_RIDER_ACCEPTANCE_STALE',
   'LICENSE_ACCEPTANCE_INVALID', 'LICENSE_AUTHORITY_REQUIRED', 'BUYER_LEGAL_IDENTITY_REQUIRED', 'LEGAL_IDENTITY_CONFLICT',
@@ -164,6 +172,10 @@ function ActiveReview({ buyerId, token, accessToken, sessionGeneration }: {
           return;
         }
         if (Date.parse(handoff.expires_at) <= Date.now()) return inspect(owner, false, false);
+        if (explicit && orders.kind === 'absent' && !hasSavedClaim(handoff)
+          && listing.id === handoff.listing_id && listing.purchasable === true && listing.purchase_hold_reason === null) {
+          setFormRefusal(previous => previous === sellerReadinessRefusal ? null : previous);
+        }
         presentReview({ ...source, orders });
         return;
       }
@@ -261,9 +273,13 @@ function ActiveReview({ buyerId, token, accessToken, sessionGeneration }: {
       if (operation.observe(receipt)) clearCheckoutReplay(key);
       if (isCurrent(owner)) setState({ kind: 'receipt', receipt, check: operation.check });
     } catch (cause) {
-      const outcome = checkoutOutcome(cause);
       const code = checkoutErrorCode(cause);
-      const refusal = cause instanceof AxiosError ? handoffRefusal(cause, listing) : undefined;
+      const sellerResponse = code === sellerSetupDetail || isSellerEligibilityCode(code);
+      const sellerRefused = open && sellerResponse && cause instanceof AxiosError
+        && isPreReservationSellerRefusal(cause, handoff.listing_id);
+      const outcome = sellerResponse ? (sellerRefused ? 'rejected' : 'retry') : checkoutOutcome(cause);
+      const refusal = sellerResponse ? (sellerRefused ? sellerReadinessRefusal : undefined)
+        : cause instanceof AxiosError ? handoffRefusal(cause, listing) : undefined;
       const detail = (cause as { response?: { data?: { detail?: Receipt } } })?.response?.data?.detail;
       if (outcome === 'terminal' && detail?.order_id && detail.transaction_id) {
         const receipt = { ...detail, checkout_url: null };
@@ -311,6 +327,7 @@ function ActiveReview({ buyerId, token, accessToken, sessionGeneration }: {
     const cause = state.cause;
     const status = (cause as { response?: { status?: number } })?.response?.status;
     const refusal = cause instanceof AxiosError
+      && (ownerStatus === 'recheck' || !isSellerEligibilityCode(checkoutErrorCode(cause)))
       && (checkoutOutcome(cause) !== 'retry' || checkoutErrorCode(cause) === 'HANDOFF_PURCHASE_BINDING_CHANGED')
       ? handoffRefusal(cause) : reconcile || bindingRefused ? null : definitiveRefusal;
     if (status === 401) return <SignIn token={token} />;
@@ -351,6 +368,9 @@ function ActiveReview({ buyerId, token, accessToken, sessionGeneration }: {
     } else if (listing && (keepingForm || (result.check('retry') === 'none' && !hasSavedClaim(handoff)))) {
       const orders = review.orders;
       const license = isListingLicenseDetails(listing.license) ? listing.license : undefined;
+      const listingHold = listing.purchase_hold_reason;
+      const refusal = definitiveRefusal ?? (listingHold === sellerReadinessRefusal.code || isSellerEligibilityCode(listingHold)
+        ? sellerReadinessRefusal : null);
       if (listing.id === handoff.listing_id && orders?.kind === 'protected') {
         const { order } = orders;
         const label = hasDeliveredOrderNavigation(order.status) && !order.access_expired ? 'Access Data' : 'View purchase';
@@ -361,12 +381,12 @@ function ActiveReview({ buyerId, token, accessToken, sessionGeneration }: {
           }
         };
         content = <><h1>You already have an order for this listing</h1>
-          {definitiveRefusal && <p role="alert">{definitiveRefusal.message}</p>}
+          {refusal && <p role="alert">{refusal.message}</p>}
           <Link href={`/dashboard/orders/${encodeURIComponent(order.id)}`} prefetch={false} draggable={false}
             onClick={guardOrder} onAuxClick={guardOrder} onContextMenu={guardOrder}>{label}</Link></>;
-      } else if (definitiveRefusal) {
-        content = <><h1>Checkout declined</h1><p role="alert">{definitiveRefusal.message}</p>
-          <RefusalLink refusal={definitiveRefusal} />{statusButton}</>;
+      } else if (refusal) {
+        content = <><h1>Checkout declined</h1><p role="alert">{refusal.message}</p>
+          <RefusalLink refusal={refusal} />{statusButton}</>;
       } else if (orders?.kind === 'pending') {
         content = <p role="status">Checking for an existing purchase…</p>;
       } else if (orders?.kind !== 'absent') {
@@ -420,6 +440,37 @@ function isClosed(handoff: CheckoutHandoff) {
 
 function closedHandoffMessage(handoff: CheckoutHandoff) {
   return handoff.status === 'superseded' ? 'This checkout link was replaced.' : 'This checkout link expired.';
+}
+
+function isSellerEligibilityCode(code: unknown): code is string {
+  return typeof code === 'string' && (heldSellerReasons.includes(code) || connectSellerReasons.includes(code));
+}
+
+function isPreReservationSellerRefusal(error: AxiosError, listingId: string): boolean {
+  const { status, data } = error.response ?? {};
+  if (!data || typeof data !== 'object' || !('detail' in data) || Object.keys(data).length !== 1) return false;
+  const { detail } = data;
+  if (status === 422) return detail === sellerSetupDetail;
+  if (status !== 409 || !detail || typeof detail !== 'object' || Array.isArray(detail)) return false;
+  const facts = detail as Record<string, unknown>;
+  if (!isSellerEligibilityCode(facts.code)) return false;
+
+  // Preflight's listing refusal and the full eligibility result both precede reservation.
+  // Admission after reservation can return some of the same codes in a code-only response.
+  const fields = Object.keys(facts).length;
+  if (fields === 3 && facts.web_path === `/listings/${listingId}`
+    && facts.message === 'This listing cannot be checked out. Review it on ai.market.') return true;
+  if (fields !== 6 || facts.purchasable !== false || (facts.payout_method !== 'held' && facts.payout_method !== 'connect')) return false;
+  const held = facts.payout_method === 'held';
+  const rails = held ? ['card'] : connectPaymentRails;
+  const allowedReasons = held ? heldSellerReasons : connectSellerReasons;
+  const { allowed_payment_rails: paymentRails, reasons } = facts;
+  return facts.held_agreement_required === held && Array.isArray(paymentRails)
+    && paymentRails.length === rails.length && rails.every((rail, index) => paymentRails[index] === rail)
+    && Array.isArray(reasons) && reasons[0] === facts.code
+    && reasons.every((reason, index) => allowedReasons.indexOf(reason)
+      > (index === 0 ? -1 : allowedReasons.indexOf(reasons[index - 1])))
+    && (held || !(reasons.includes('SELLER_PAYOUT_READINESS_UNKNOWN') && reasons.includes('SELLER_PAYOUT_NOT_READY')));
 }
 
 function handoffRefusal(error: AxiosError, listing?: ListingDetail | null): CheckoutRefusal {
