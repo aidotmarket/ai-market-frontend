@@ -2,7 +2,7 @@
 import { customerRefusal, customerActionError } from '@/lib/customerMessages';
 import { ACTION_AUTH_REFRESH, isLegacyActionAuthError } from '@/lib/action-auth-error';
 
-import { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo } from 'react';
+import { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo, useSyncExternalStore } from 'react';
 import Link from 'next/link';
 import { useAuthStore } from '@/store/auth';
 import { useToast } from '@/components/Toast';
@@ -29,6 +29,7 @@ import {
   checkoutReplayKey, readCheckoutReplay, saveCheckoutReplay, clearCheckoutReplay,
   beginDirectCheckoutClaim, completeDirectCheckoutClaim, readDirectCheckoutRefusal, clearDirectCheckoutRefusal,
   retireDirectCheckoutReplay, subscribeToDirectCheckoutRefusals, type DirectCheckoutGuidanceCode,
+  hasDirectCheckoutOperatorHold, holdDirectCheckoutForOperator, subscribeToDirectCheckoutOperatorHolds,
 } from '@/lib/checkout-replay';
 import { useListingOwnership } from '@/hooks/useListingOwnership';
 import { useSessionGeneration } from '@/hooks/useSessionGeneration';
@@ -66,6 +67,10 @@ interface DirectCheckoutGuidance {
 
 const activeOrderMessage = 'You already have an order for this listing. View it in My Purchases.';
 const legacyActiveOrderPattern = /^You already have an active order for this listing \(#([A-Za-z0-9-]+)\)$/;
+const operatorRefusal: CheckoutRefusal = {
+  code: 'CHECKOUT_OPERATOR_RECONCILIATION_REQUIRED', blocked: true,
+  message: 'This purchase requires operator reconciliation. Keep this checkout for recovery.',
+};
 
 function isRejectedActiveOrder(error: unknown, domainEnabled: boolean): boolean {
   if (checkoutErrorCode(error) === 'ACTIVE_ORDER' && checkoutOutcome(error) === 'rejected') return true;
@@ -145,13 +150,21 @@ export default function BuyButton({
   const purchaseCheck = useRef<symbol | null>(null);
   const acceptedRequest = useRef<{ identity: string; acceptance: LicenseAcceptanceFields; options: DomainCheckoutOptions } | null>(null);
   const [processingIdentity, setProcessingIdentity] = useState<string | null>(null);
+  const operatorHeld = useSyncExternalStore(subscribeToDirectCheckoutOperatorHolds, () => (
+    domainEnabled && directBuyer && acceptedRequest.current?.identity === requestIdentity
+      && hasDirectCheckoutOperatorHold(requestIdentity, acceptedRequest.current.options.checkoutRequestId)
+  ), () => false);
   const inflightRef = useRef<symbol | null>(null);
   const reviewFacts = refusalCode ? JSON.stringify([
     requestIdentity, price, pricingType, termsVersion, disabledReason, recoveryOnly, licenseDetails?.sha256,
     licenseDetails?.covenant_sha256, licenseDetails?.rider_sha256,
   ]) : undefined;
+  // Invalidate pending direct confirmation on an eligibility change without retiring submitted work.
+  const termsActionContext = directBuyer
+    ? JSON.stringify([visitContext, disabledReason, recoveryOnly, checkingOwnership, reviewFacts, refusalCode, refusalCode && reviewReady])
+    : visitContext;
   const { ensureTermsAccepted, TermsGatePrompt, checkingTerms } = useTermsGate('buyer', {
-    actionContextKey: refusalCode ? JSON.stringify([visitContext, reviewFacts, refusalCode, reviewReady]) : visitContext,
+    actionContextKey: termsActionContext,
   });
 
   useLayoutEffect(() => {
@@ -334,8 +347,10 @@ export default function BuyButton({
     const visit = checkoutVisit.current;
     const isCurrent = () => visit !== null && checkoutVisit.current === visit;
     if (!isCurrent() || visit?.context !== visitContext) return;
-    const hasAcceptedRequest = acceptedRequest.current?.identity === requestIdentity;
-    if (hasAcceptedRequest && checkoutRefusal?.blocked) return;
+    const request = acceptedRequest.current;
+    const hasAcceptedRequest = request?.identity === requestIdentity;
+    if (hasAcceptedRequest && (checkoutRefusal?.blocked
+      || (directBuyer && hasDirectCheckoutOperatorHold(requestIdentity, request.options.checkoutRequestId)))) return;
     if (recoveryOnly && !hasAcceptedRequest) return;
     if (disabledReason && !(domainEnabled && hasAcceptedRequest)) return;
     if (directBuyer && !hasAcceptedRequest) {
@@ -349,6 +364,8 @@ export default function BuyButton({
     setLoading(true);
     inflightRef.current = inflight;
     let submittedClaim: ReturnType<typeof beginDirectCheckoutClaim> | undefined;
+    const submittedClaimIsHeld = () => submittedClaim
+      && hasDirectCheckoutOperatorHold(submittedClaim.replayKey, submittedClaim.requestId);
 
     try {
       const acceptance: LicenseAcceptanceFields | undefined = licenseDetails ? {
@@ -378,6 +395,7 @@ export default function BuyButton({
         }
         const result = await createCheckout(listingId, versionId, request.acceptance, request.options);
         if (!isCurrentAttempt()) return;
+        if (submittedClaimIsHeld()) { setProcessingIdentity(requestIdentity); return; }
         const destination = checkoutDestination(result);
         if (!destination) { setProcessingIdentity(requestIdentity); toast('Invalid checkout URL received. Retry to check the same purchase.', 'error'); return; }
         clearCheckoutReplay(requestIdentity);
@@ -400,8 +418,17 @@ export default function BuyButton({
       if (submittedClaim) completeDirectCheckoutClaim(submittedClaim);
       window.location.href = checkout_url;
     } catch (err) {
-      const directCode = directBuyer && !isLegacyActionAuthError(err) ? directCheckoutRefusalCode(err) : undefined;
       const currentAttempt = isCurrentAttempt();
+      const outcome = domainEnabled ? checkoutOutcome(err) : null;
+      if (outcome === 'operator' && submittedClaim?.requestId) {
+        // The response can arrive after this purchase child has been replaced.
+        holdDirectCheckoutForOperator(submittedClaim.replayKey, submittedClaim.requestId);
+      }
+      if (submittedClaimIsHeld()) {
+        if (currentAttempt) setProcessingIdentity(requestIdentity);
+        return;
+      }
+      const directCode = directBuyer && !isLegacyActionAuthError(err) ? directCheckoutRefusalCode(err) : undefined;
       if (directCode && submittedClaim) {
         retireDirectCheckoutReplay(submittedClaim, directCode, directCode === 'CHECKOUT_REVIEW_REQUIRED'
           ? () => requireReturn?.(buyerId, listingId) : undefined);
@@ -412,7 +439,6 @@ export default function BuyButton({
         return;
       }
       if (!currentAttempt) return;
-      const outcome = domainEnabled ? checkoutOutcome(err) : null;
       if (outcome === 'retry' || outcome === 'auth' || outcome === 'operator') setProcessingIdentity(requestIdentity);
       if (outcome === 'retry') { setCheckoutRefusal(null); return; }
       if (err instanceof AxiosError) {
@@ -487,19 +513,20 @@ export default function BuyButton({
   );
 
   if (canRecover) {
-    const recoveryNotice = checkoutRefusal && <>
-      <p>{checkoutRefusal.message}</p>
-      {checkoutRefusal.webPath && <Link href={checkoutRefusal.webPath} prefetch={checkoutRefusal.webPath.startsWith('/listings/') ? false : undefined}>
-        {checkoutRefusal.code === 'TERMS_ACCEPTANCE_REQUIRED' ? 'Accept platform terms' : checkoutRefusal.linkLabel ?? 'Review listing'}
+    const recoveryRefusal = operatorHeld ? operatorRefusal : checkoutRefusal;
+    const recoveryNotice = recoveryRefusal && <>
+      <p>{recoveryRefusal.message}</p>
+      {recoveryRefusal.webPath && <Link href={recoveryRefusal.webPath} prefetch={recoveryRefusal.webPath.startsWith('/listings/') ? false : undefined}>
+        {recoveryRefusal.code === 'TERMS_ACCEPTANCE_REQUIRED' ? 'Accept platform terms' : recoveryRefusal.linkLabel ?? 'Review listing'}
       </Link>}
     </>;
     return <>
       {needsListingReturn ? <ListingReviewNotice slug={slug}>{recoveryNotice}</ListingReviewNotice>
-        : checkoutRefusal?.code !== 'CHECKOUT_OPERATOR_RECONCILIATION_REQUIRED' && refusalNotice}
+        : recoveryRefusal?.code !== operatorRefusal.code && refusalNotice}
       <div className="space-y-4">
-        {!checkoutRefusal?.blocked && <p role="status">Checkout is processing. Retry to check the same purchase.</p>}
+        {!recoveryRefusal?.blocked && <p role="status">Checkout is processing. Retry to check the same purchase.</p>}
         {!needsListingReturn && recoveryNotice && <div role="alert">{recoveryNotice}</div>}
-        <button type="button" disabled={loading || !!checkoutRefusal?.blocked} onClick={startCheckout} className="rounded-lg bg-[#3F51B5] px-5 py-2.5 text-white disabled:opacity-50">
+        <button type="button" disabled={loading || !!recoveryRefusal?.blocked} onClick={startCheckout} className="rounded-lg bg-[#3F51B5] px-5 py-2.5 text-white disabled:opacity-50">
           {loading ? 'Checking checkout…' : 'Retry checkout'}
         </button>
       </div>
@@ -667,8 +694,7 @@ export function parseCheckoutRefusal(error: AxiosError, domainEnabled = checkout
     const outcome = checkoutOutcome(error);
     if (outcome === 'auth') return { code: checkoutErrorCode(error) || 'FIRST_PARTY_SESSION_REQUIRED',
       message: 'Please refresh the page and try again.' };
-    if (outcome === 'operator') return { code: 'CHECKOUT_OPERATOR_RECONCILIATION_REQUIRED', blocked: true,
-      message: 'This purchase requires operator reconciliation. Keep this checkout for recovery.' };
+    if (outcome === 'operator') return operatorRefusal;
     if (checkoutOutcomeUnknown(error)) return { code: 'CHECKOUT_OUTCOME_UNKNOWN', blocked: false, message: 'Checkout outcome is unknown. Retry to check the same purchase.' };
     const code = checkoutErrorCode(error) || 'CHECKOUT_FAILED';
     const value = detail && typeof detail === 'object' ? detail as Record<string, unknown> : {};

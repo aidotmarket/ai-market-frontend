@@ -24,6 +24,9 @@ const directReplayClaims = new Map<string, DirectCheckoutClaim>();
 const retiredDirectReplays = new Map<string, string>();
 const memoryRefusals = new Map<string, DirectCheckoutGuidanceCode | null>();
 const directRefusalKey = (key: string) => `${key}:refusal`;
+const operatorHoldKey = (key: string, requestId: string) => `${key}:operator:${requestId}`;
+const memoryOperatorHolds = new Set<string>();
+const operatorHoldListeners = new Set<() => void>();
 
 // Scope to this buyer and purchase. Only a one-way handoff fingerprint enters storage.
 export function checkoutReplayKey(userId: string, listingId: string, versionId?: string, handoffToken?: string): string {
@@ -40,6 +43,24 @@ export function saveCheckoutReplay(key: string, replay: CheckoutReplay): void {
 
 export function clearCheckoutReplay(key: string): void {
   try { sessionStorage.removeItem(key); } catch { /* Storage can be disabled. */ }
+}
+
+export function hasDirectCheckoutOperatorHold(key: string, requestId?: string): boolean {
+  if (!requestId) return false;
+  const hold = operatorHoldKey(key, requestId);
+  if (memoryOperatorHolds.has(hold)) return true;
+  try { return sessionStorage.getItem(hold) === '1'; } catch { return false; }
+}
+
+export function holdDirectCheckoutForOperator(key: string, requestId: string): void {
+  const hold = operatorHoldKey(key, requestId);
+  try { sessionStorage.setItem(hold, '1'); } catch { memoryOperatorHolds.add(hold); }
+  for (const listener of operatorHoldListeners) listener();
+}
+
+export function subscribeToDirectCheckoutOperatorHolds(listener: () => void): () => void {
+  operatorHoldListeners.add(listener);
+  return () => { operatorHoldListeners.delete(listener); };
 }
 
 export function readDirectCheckoutRefusal(key: string): DirectCheckoutGuidanceCode | undefined {

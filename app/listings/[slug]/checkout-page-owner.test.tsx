@@ -75,9 +75,9 @@ const buy = () => screen.getByRole<HTMLButtonElement>('button', { name: 'Accept 
 const confirm = () => screen.getByRole<HTMLButtonElement>('button', { name: 'Accept and check checkout' });
 const returnLink = () => screen.getByRole<HTMLAnchorElement>('link', { name: 'Review the current listing' });
 
-function reviewRefusal() {
+function refusal(code: string) {
   const refusal = new AxiosError('Synthetic refusal');
-  refusal.response = { status: 409, data: { detail: { code: 'CHECKOUT_REVIEW_REQUIRED', web_path: '/dashboard/orders/unverified' } } } as never;
+  refusal.response = { status: 409, data: { detail: { code, web_path: '/dashboard/orders/unverified' } } } as never;
   return refusal;
 }
 
@@ -106,7 +106,7 @@ beforeEach(() => {
   vi.stubEnv('NEXT_PUBLIC_TERMS_GATE_ENFORCE', 'true');
   ports.terms.mockResolvedValue({ accepted: true });
   ports.orders.mockResolvedValue([]);
-  ports.checkout.mockRejectedValue(reviewRefusal());
+  ports.checkout.mockRejectedValue(refusal('CHECKOUT_REVIEW_REQUIRED'));
 });
 
 afterEach(() => {
@@ -225,7 +225,7 @@ it('records a refusal delivered while the expired display has no purchase child'
   act(() => vi.advanceTimersByTime(10 * 60_000));
   expect(screen.queryByRole('alert')).toBeNull();
 
-  await act(async () => rejectCheckout(reviewRefusal()));
+  await act(async () => rejectCheckout(refusal('CHECKOUT_REVIEW_REQUIRED')));
   requireReturn();
   const replacement = await page([], { current: true });
   await act(async () => view.rerender(replacement));
@@ -248,4 +248,144 @@ it('withholds legacy confirmation after return when the current licence cannot b
   await act(async () => {});
   requireReturn();
   expect(screen.getByRole('alert').textContent).toContain('The current licence is unavailable for review.');
+});
+
+it.each([false, true])('cancels pending direct confirmation on failed version lookup in domain=%s', async domain => {
+  vi.stubEnv('NEXT_PUBLIC_CHECKOUT_DOMAIN_SERVICE_ENABLED', String(domain));
+  await switchBuyer('buyer-a');
+  const view = render(await page([]));
+  await act(async () => {});
+  fillConsent('Original signer');
+  let acceptTerms!: (status: { accepted: boolean }) => void;
+  ports.terms.mockReturnValueOnce(new Promise(resolve => { acceptTerms = resolve; }));
+  await act(async () => fireEvent.click(buy()));
+  expect(ports.terms).toHaveBeenCalledOnce();
+  expect(ports.checkout).not.toHaveBeenCalled();
+
+  act(() => vi.advanceTimersByTime(1));
+  const failedLookup = await page(null);
+  await act(async () => view.rerender(failedLookup));
+  expect(screen.getByText('Refresh the listing to check the current version before purchasing.')).toBeTruthy();
+  expect(screen.getByRole<HTMLButtonElement>('button', { name: /Accept and continue to payment|Checking terms/ }).disabled).toBe(true);
+  await act(async () => acceptTerms({ accepted: true }));
+  expect(ports.checkout).not.toHaveBeenCalled();
+
+  act(() => vi.advanceTimersByTime(1));
+  const successfulLookup = await page([]);
+  await act(async () => view.rerender(successfulLookup));
+  expect(buy().disabled).toBe(false);
+  expect(ports.checkout).not.toHaveBeenCalled();
+  await act(async () => fireEvent.click(buy()));
+  expect(ports.terms).toHaveBeenCalledTimes(2);
+  expect(ports.checkout).toHaveBeenCalledOnce();
+});
+
+const retry = () => screen.getByRole<HTMLButtonElement>('button', { name: 'Retry checkout' });
+const operatorNotice = 'This purchase requires operator reconciliation. Keep this checkout for recovery.';
+
+it.each(['version', 'buyer', 'renewal', 'freshness', 'late response', 'overlapping retry'])(
+  'retains the operator hold on the reviewed claim across %s', async transition => {
+    vi.stubEnv('NEXT_PUBLIC_CHECKOUT_DOMAIN_SERVICE_ENABLED', 'true');
+    await switchBuyer('buyer-a');
+    const rows = [version('v1', 'active'), version('older', 'superseded')];
+    const initial = render(await page(rows));
+    await act(async () => {});
+    fillConsent('Original signer');
+    await act(async () => fireEvent.click(buy()));
+    requireReturn();
+
+    const route = new URL(returnLink().href).pathname.split('/').at(-1);
+    initial.unmount();
+    act(() => vi.advanceTimersByTime(1));
+    const view = render(await page(rows, { route, current: true }));
+    await act(async () => {});
+    expect(confirm().disabled).toBe(true);
+    fillConsent('Current signer');
+    let rejectCheckout!: (error: Error) => void;
+    ports.checkout.mockReturnValueOnce(new Promise((_, reject) => { rejectCheckout = reject; }));
+    await act(async () => fireEvent.click(confirm()));
+    expect(ports.checkout).toHaveBeenCalledTimes(2);
+    expect(ports.checkout.mock.calls[1][3]).toEqual({ checkoutRequestId: newRequest });
+
+    const reject = () => act(async () => rejectCheckout(refusal('CHECKOUT_OPERATOR_RECONCILIATION_REQUIRED')));
+    const requireHold = async (submissions = 2) => {
+      await act(async () => fireEvent.click(retry()));
+      expect(ports.checkout).toHaveBeenCalledTimes(submissions);
+      expect(screen.queryAllByText(operatorNotice)).toHaveLength(1);
+      expect(retry().disabled).toBe(true);
+    };
+    const lateResponse = transition === 'late response' || transition === 'overlapping retry';
+    if (!lateResponse) {
+      await reject();
+      await requireHold();
+    }
+
+    if (transition === 'version') {
+      fireEvent.change(screen.getByLabelText('Version'), { target: { value: 'older' } });
+      expect(screen.queryByText(operatorNotice)).toBeNull();
+      expect(screen.queryByRole('button', { name: /Accept and|Retry checkout/ })).toBeNull();
+      await act(async () => fireEvent.change(screen.getByLabelText('Version'), { target: { value: 'v1' } }));
+    } else if (transition === 'buyer') {
+      await switchBuyer('buyer-b');
+      expect(screen.queryByText(operatorNotice)).toBeNull();
+      expect(screen.queryByRole('button', { name: 'Retry checkout' })).toBeNull();
+      fillConsent('Independent signer');
+      expect(buy().disabled).toBe(false);
+      await switchBuyer('buyer-a');
+    } else if (transition === 'renewal') {
+      await act(async () => useAuthStore.setState({ token: 'synthetic-renewal' }));
+    } else {
+      act(() => vi.advanceTimersByTime(10 * 60_000));
+      expect(screen.getByRole('button', { name: 'Refresh current display' })).toBeTruthy();
+      expect(screen.queryByRole('button', { name: 'Retry checkout' })).toBeNull();
+      const replacement = await page(rows, { current: true });
+      await act(async () => view.rerender(replacement));
+      if (transition === 'overlapping retry') {
+        let rejectRetry!: (error: Error) => void;
+        ports.checkout.mockReturnValueOnce(new Promise((_, reject) => { rejectRetry = reject; }));
+        await act(async () => fireEvent.click(retry()));
+        expect(ports.checkout).toHaveBeenCalledTimes(3);
+        expect(ports.checkout.mock.calls[2]).toEqual(ports.checkout.mock.calls[1]);
+        await reject();
+        await act(async () => rejectRetry(refusal('CHECKOUT_TERMINAL')));
+        await requireHold(3);
+        return;
+      }
+      if (lateResponse) await reject();
+    }
+    await requireHold();
+  },
+);
+
+it('keeps an unrelated frozen claim retryable after a failed version lookup and a buyer round-trip', async () => {
+  vi.stubEnv('NEXT_PUBLIC_CHECKOUT_DOMAIN_SERVICE_ENABLED', 'true');
+  await switchBuyer('buyer-a');
+  const view = render(await page([]));
+  await act(async () => {});
+  ports.checkout.mockRejectedValueOnce(refusal('CHECKOUT_OPERATOR_RECONCILIATION_REQUIRED'));
+  fillConsent('Held signer');
+  await act(async () => fireEvent.click(buy()));
+  expect(retry().disabled).toBe(true);
+
+  await switchBuyer('buyer-b');
+  const unknownOutcome = new AxiosError('Synthetic response lost', 'ERR_NETWORK');
+  ports.checkout.mockRejectedValue(unknownOutcome);
+  fillConsent('Independent signer');
+  await act(async () => fireEvent.click(buy()));
+  expect(ports.checkout).toHaveBeenCalledTimes(2);
+  const frozen = ports.checkout.mock.calls[1];
+  expect(frozen[3]).toEqual({ checkoutRequestId: newRequest });
+
+  act(() => vi.advanceTimersByTime(1));
+  const failedLookup = await page(null);
+  await act(async () => view.rerender(failedLookup));
+  await switchBuyer('buyer-a');
+  expect(screen.getAllByText(operatorNotice)).toHaveLength(1);
+  expect(retry().disabled).toBe(true);
+  await switchBuyer('buyer-b');
+  expect(screen.queryByText(operatorNotice)).toBeNull();
+  expect(retry().disabled).toBe(false);
+  await act(async () => fireEvent.click(retry()));
+  expect(ports.checkout).toHaveBeenCalledTimes(3);
+  expect(ports.checkout.mock.calls[2]).toEqual(frozen);
 });

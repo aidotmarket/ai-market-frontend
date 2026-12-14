@@ -956,7 +956,6 @@ describe('connector checkout handoff and domain purchase', () => {
     vi.mocked(createCheckout).mockRejectedValueOnce(new AxiosError('response lost', 'ERR_NETWORK'))
       .mockRejectedValue(error(503, 'CHECKOUT_OPERATOR_RECONCILIATION_REQUIRED'));
     const view = await accept();
-    const first = vi.mocked(createCheckout).mock.calls[0];
     const key = checkoutReplayKey('buyer-1', props.listingId);
     const frozen = sessionStorage.getItem(key);
     fireEvent.click(await screen.findByRole('button', { name: 'Retry checkout' }));
@@ -966,9 +965,11 @@ describe('connector checkout handoff and domain purchase', () => {
     view.unmount();
     await renderBuyer(<ToastProvider><BuyButton {...props} licenseDetails={undefined} /></ToastProvider>);
     expect(screen.queryByRole('button', { name: 'Accept and continue to payment' })).toBeNull();
-    fireEvent.click(await screen.findByRole('button', { name: 'Retry checkout' }));
-    await waitFor(() => expect(createCheckout).toHaveBeenCalledTimes(3));
-    expect(vi.mocked(createCheckout).mock.calls[2]).toEqual(first);
+    expect(screen.getAllByText('This purchase requires operator reconciliation. Keep this checkout for recovery.')).toHaveLength(1);
+    const retry = await screen.findByRole<HTMLButtonElement>('button', { name: 'Retry checkout' });
+    expect(retry.disabled).toBe(true);
+    fireEvent.click(retry);
+    expect(createCheckout).toHaveBeenCalledTimes(2);
     expect(sessionStorage.getItem(key)).toBe(frozen);
   });
   it('clears persisted identity on a successful terminal outcome', async () => {
