@@ -1,4 +1,5 @@
 import { api } from './client';
+import { privateReadOptions } from './privateReads';
 import type {
   ConversationListItem,
   ConversationDetail,
@@ -35,11 +36,13 @@ export async function getMyConversations(
 }
 
 export async function getConversation(
-  id: string
+  id: string,
+  signal?: AbortSignal,
 ): Promise<ConversationDetail> {
-  const res = await api.get<ConversationDetail>(
-    `/conversations/${encodeURIComponent(id)}`
-  );
+  const path = `/conversations/${encodeURIComponent(id)}`;
+  const res = signal
+    ? await api.get<ConversationDetail>(path, { ...privateReadOptions, signal })
+    : await api.get<ConversationDetail>(path);
   return res.data;
 }
 
