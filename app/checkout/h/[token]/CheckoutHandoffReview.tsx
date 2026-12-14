@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import Link from 'next/link';
-import { checkoutReplayKey, clearCheckoutReplay, getHandoffCheckoutRefusal, handoffCheckoutKey, hasPendingHandoffRequest, readCheckoutReplay, recordHandoffCheckoutRefusal, subscribeToHandoffCheckout, trackHandoffRequest, type HandoffCheckoutRefusal } from '@/lib/checkout-replay';
+import { checkoutReplayKey, clearCheckoutReplay, getHandoffCheckoutRefusal, handoffCheckoutKey, hasPendingHandoffRequest, observeHandoffPurchase, readCheckoutReplay, recordHandoffCheckoutRefusal, retainHandoffCheckout, subscribeToHandoffCheckout, trackHandoffRequest, type HandoffCheckoutRefusal } from '@/lib/checkout-replay';
 import { useSessionGeneration } from '@/hooks/useSessionGeneration';
 import { useParams } from 'next/navigation';
 import { useAuthStore } from '@/store/auth';
@@ -17,16 +17,8 @@ import { AxiosError } from 'axios';
 const noHandoffRefusal = () => null;
 const noPendingHandoffRequest = () => false;
 const isFinalReceipt = (handoff: CheckoutHandoff) => handoff.status === 'consumed'
-  && (handoff.checkout_status === 'failed' || handoff.checkout_status === 'payment_conflict' || handoff.checkout_status === 'refunded');
-
-function matchesPurchase(previous: CheckoutHandoff, current: CheckoutHandoff) {
-  return previous.handoff_id === current.handoff_id && previous.listing_id === current.listing_id
-    && previous.version_id === current.version_id && previous.price_cents === current.price_cents
-    && previous.currency === current.currency && previous.license_sha256 === current.license_sha256
-    && previous.covenant_sha256 === current.covenant_sha256 && previous.rider_sha256 === current.rider_sha256
-    && (!previous.order_id || previous.order_id === current.order_id)
-    && (!previous.transaction_id || previous.transaction_id === current.transaction_id);
-}
+  && (handoff.checkout_status === 'failed' || handoff.checkout_status === 'payment_conflict' || handoff.checkout_status === 'refunded'
+    || (handoff.checkout_status === 'finalised' && handoff.checkout_url === null && !!handoff.order_id));
 
 export default function CheckoutHandoffReview() {
   const { token } = useParams<{ token: string }>();
@@ -40,7 +32,6 @@ export default function CheckoutHandoffReview() {
   const [error, setError] = useState<{ identity: string; cause: unknown } | null>(null);
   const [reload, setReload] = useState<{ identity: string; refusal: HandoffCheckoutRefusal | null } | null>(null);
   const lastExplicitCheck = useRef<typeof reload>(null);
-  const purchase = useRef<{ key: string; handoff: CheckoutHandoff } | null>(null);
   const [expiryCheck, setExpiryCheck] = useState<{ identity: string; failed: boolean } | null>(null);
   const [purchaseStarted, setPurchaseStarted] = useState<string | null>(null);
   const [now, setNow] = useState(() => Date.now());
@@ -83,16 +74,19 @@ export default function CheckoutHandoffReview() {
     const refusal = getRefusal();
     // A check already in flight can supply a final receipt. Recovery needs a check started after the refusal.
     if (refusal !== inspectedRefusal && !isFinalReceipt(handoff)) return;
-    if (purchase.current?.key === handoffKey && !matchesPurchase(purchase.current.handoff, handoff)) {
+    if (handoffKey && !observeHandoffPurchase(handoffKey, handoff)) {
       if (!refusal && buyerId) recordHandoffCheckoutRefusal(buyerId, token, { kind: 'terminal' });
       setReview(null);
       return;
     }
-    if (handoffKey) purchase.current = { key: handoffKey, handoff };
     setNow(Date.now());
     setReview(previous => refusal && previous?.identity === identity && isFinalReceipt(previous.handoff) && !isFinalReceipt(handoff)
       ? previous : { identity, handoff, listing, inspectedRefusal });
   }, [getRefusal, handoffKey, identity, buyerId, token]);
+
+  useEffect(() => {
+    if (handoffKey) return retainHandoffCheckout(handoffKey);
+  }, [handoffKey]);
 
   useEffect(() => {
     if (!canInspect) return;

@@ -40,7 +40,7 @@ beforeEach(() => {
   vi.clearAllMocks(); vi.stubEnv('NEXT_PUBLIC_CHECKOUT_DOMAIN_SERVICE_ENABLED', 'true');
   sessionStorage.clear(); mocks.realBuy = false; mocks.create.mockReset();
   mocks.token = (++handoffNumber).toString(36).padStart(42, 'a') + 'A'; mocks.auth = { user: { id: 'owner' }, token: 'session', hydrated: true, isLoading: false };
-  mocks.get.mockResolvedValue(handoff); mocks.listing.mockResolvedValue(listing);
+  mocks.get.mockReset().mockResolvedValue(handoff); mocks.listing.mockResolvedValue(listing);
 });
 afterEach(() => { cleanup(); vi.unstubAllEnvs(); vi.useRealTimers(); });
 it('only inspects on load and delegates fresh human acceptance with the pinned version to BuyButton', async () => {
@@ -328,19 +328,67 @@ it.each(transientRefusalCodes.flatMap(code => ['POST', 'GET'].flatMap(source =>
   expect(mocks.create).toHaveBeenCalledTimes(source === 'POST' ? 1 : 0);
 });
 
-it.each([
-  { ...processingReceipt, status: 'open' },
-  { ...processingReceipt, license_sha256: 'd'.repeat(64) },
-  { ...processingReceipt, covenant_sha256: 'd'.repeat(64) },
-  { ...processingReceipt, rider_sha256: 'd'.repeat(64) },
-  { ...processingReceipt, order_id: 'different-order' },
-  { ...processingReceipt, version_id: 'different-version' },
-  { ...processingReceipt, handoff_id: 'different-handoff' },
-])('withholds recovery for a nonmatching status response %#', async response => {
+const boundProcessingReceipt = { ...processingReceipt, order_id: 'order', transaction_id: 'transaction' };
+const paidReceipt = { ...boundProcessingReceipt, checkout_status: 'finalised', checkout_url: null } satisfies CheckoutHandoff;
+
+const mismatchedPurchaseFacts = {
+  licence: { license_sha256: 'd'.repeat(64) },
+  covenant: { covenant_sha256: 'd'.repeat(64) },
+  rider: { rider_sha256: 'd'.repeat(64) },
+  order: { order_id: 'different-order' },
+  transaction: { transaction_id: 'different-transaction' },
+  'missing order': { order_id: undefined },
+  'missing transaction': { transaction_id: undefined },
+  listing: { listing_id: 'different-listing' },
+  version: { version_id: 'different-version' },
+  handoff: { handoff_id: 'different-handoff' },
+  price: { price_cents: 1300 },
+  currency: { currency: 'EUR' },
+} satisfies Record<string, Partial<CheckoutHandoff>>;
+
+it.each(['mounted', 'remounted', 'same-buyer view replacement'].flatMap(view =>
+  Object.entries(mismatchedPurchaseFacts).map(([field, change]) => ({ view, field, change }))))
+('withholds recovery and receipts for changed $field on a $view review', async ({ view, change }) => {
   mocks.realBuy = true;
-  const initial = { ...processingReceipt, order_id: 'order' };
-  mocks.get.mockResolvedValueOnce(initial).mockRejectedValueOnce(checkoutConflict('STALE_ORDER_NEEDS_RECONCILIATION'))
-    .mockResolvedValueOnce({ order_id: 'order', ...response }).mockResolvedValue(initial);
+  mocks.get.mockResolvedValueOnce(boundProcessingReceipt).mockRejectedValueOnce(checkoutConflict('STALE_ORDER_NEEDS_RECONCILIATION'));
+  saveCheckoutReplay(handoffReplayKey(), replay);
+  const review = render(<CheckoutHandoffReview />);
+  await screen.findByRole('button', { name: 'Retry checkout' });
+  const checkStatus = () => fireEvent.click(screen.getByRole('button', { name: 'Check checkout status' }));
+  await act(async () => checkStatus());
+
+  if (view === 'remounted') {
+    review.unmount();
+    render(<CheckoutHandoffReview />);
+  } else if (view === 'same-buyer view replacement') {
+    const originalToken = mocks.token;
+    mocks.token = 'b'.repeat(42) + 'A';
+    mocks.auth.token = 'rotated-session';
+    mocks.get.mockResolvedValueOnce({ ...handoff, handoff_id: 'another-handoff' });
+    await act(async () => review.rerender(<CheckoutHandoffReview />));
+    expect(screen.getByRole('heading', { name: 'Review checkout for Example data' })).toBeTruthy();
+    mocks.token = originalToken;
+    await act(async () => review.rerender(<CheckoutHandoffReview />));
+  }
+  expect(screen.getByRole('heading', { name: 'Checkout status needs checking' })).toBeTruthy();
+
+  mocks.get.mockResolvedValueOnce({ ...boundProcessingReceipt, ...change })
+    .mockResolvedValueOnce({ ...paidReceipt, ...change }).mockResolvedValue(boundProcessingReceipt);
+  await act(async () => checkStatus());
+  expect(screen.queryByRole('link', { name: 'View order' })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Retry checkout' })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Accept and continue to payment' })).toBeNull();
+  await act(async () => checkStatus());
+  expect(screen.queryByRole('link', { name: 'View order' })).toBeNull();
+  await act(async () => checkStatus());
+  expect(screen.getByRole('button', { name: 'Retry checkout' })).toBeTruthy();
+  expect(mocks.create).not.toHaveBeenCalled();
+});
+
+it('withholds recovery when an explicit check returns an open handoff', async () => {
+  mocks.realBuy = true;
+  mocks.get.mockResolvedValueOnce(processingReceipt).mockRejectedValueOnce(checkoutConflict('STALE_ORDER_NEEDS_RECONCILIATION'))
+    .mockResolvedValue(handoff);
   saveCheckoutReplay(handoffReplayKey(), replay);
   render(<CheckoutHandoffReview />);
   await screen.findByRole('button', { name: 'Retry checkout' });
@@ -349,9 +397,38 @@ it.each([
   await act(async () => checkStatus());
   expect(screen.queryByRole('button', { name: 'Retry checkout' })).toBeNull();
   expect(screen.queryByRole('button', { name: 'Accept and continue to payment' })).toBeNull();
-  await act(async () => checkStatus());
-  expect(screen.getByRole('button', { name: 'Retry checkout' })).toBeTruthy();
   expect(mocks.create).not.toHaveBeenCalled();
+});
+
+it.each(['overlapping inspection', 'explicit status check'])('shows a matching paid receipt after refusal via %s', async source => {
+  mocks.realBuy = true;
+  const pending = deferred<CheckoutHandoff>();
+  mocks.get.mockResolvedValueOnce(boundProcessingReceipt);
+  if (source === 'overlapping inspection') mocks.get.mockReturnValueOnce(pending.promise);
+  mocks.get.mockResolvedValue(paidReceipt);
+  mocks.create.mockRejectedValueOnce(checkoutConflict('STALE_ORDER_NEEDS_RECONCILIATION'));
+  const key = handoffReplayKey();
+  saveCheckoutReplay(key, replay);
+  const review = render(<CheckoutHandoffReview />);
+  const retry = await screen.findByRole('button', { name: 'Retry checkout' });
+  const checkStatus = () => fireEvent.click(screen.getByRole('button', { name: 'Check checkout status' }));
+  if (source === 'overlapping inspection') checkStatus();
+
+  await act(async () => { fireEvent.click(retry); });
+  expect(screen.getByRole('heading', { name: 'Checkout status needs checking' })).toBeTruthy();
+  if (source === 'overlapping inspection') {
+    await act(async () => pending.resolve(paidReceipt));
+  } else {
+    review.unmount();
+    render(<CheckoutHandoffReview />);
+    await act(async () => checkStatus());
+  }
+
+  expect(screen.getByRole('link', { name: 'View order' }).getAttribute('href')).toBe('/dashboard/orders/order');
+  expect(screen.queryByRole('link', { name: 'Continue to payment' })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Retry checkout' })).toBeNull();
+  expect(sessionStorage.getItem(key)).toBeNull();
+  expect(mocks.create).toHaveBeenCalledTimes(1);
 });
 
 it('waits for an explicit status check when a processing inspection arrives after the refusal', async () => {
@@ -545,10 +622,10 @@ it.each([
 ])('isolates a late %s refusal after a %s change', async (source, dimension) => {
   mocks.realBuy = true;
   const response = deferred<never>();
-  mocks.get.mockResolvedValueOnce(processingReceipt);
+  mocks.get.mockResolvedValueOnce(boundProcessingReceipt);
   if (source === 'inspection') mocks.get.mockReturnValueOnce(response.promise);
   else mocks.create.mockReturnValueOnce(response.promise);
-  mocks.get.mockResolvedValue(payableReceipt);
+  mocks.get.mockResolvedValue({ ...payableReceipt, order_id: 'another-order', transaction_id: 'another-transaction' });
   const oldKey = handoffReplayKey();
   saveCheckoutReplay(oldKey, replay);
   const view = render(<CheckoutHandoffReview />);
