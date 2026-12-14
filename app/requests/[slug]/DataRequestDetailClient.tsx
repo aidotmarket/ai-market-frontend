@@ -334,20 +334,24 @@ export default function DataRequestDetailClient({
   const [responseError, setResponseError] = useState('');
   const responseAttempt = useRef<ResponseAttempt | null>(null);
   const responseOperation = useRef<AbortController | null>(null);
-  const confirmedResponse = useRef<{ requestId: string; responseId: string } | null>(null);
+  const confirmedResponse = useRef<{ requestId: string; responseId: string; key?: string } | null>(null);
   const admission = useContext(RespondContinuity);
   const [wasConnected, setWasConnected] = useState(false);
   const needsCheckpoint = Boolean(admission) || wasConnected;
   const admissionTarget = admission && hydrated && requestRecord.context === context && !isOwner
     ? requestRecord.resourceId : undefined;
   const checkpoint = useRef<RespondCheckpoint | null>(null);
+  const expiryWatch = useRef<{ schedule: () => void; stop: () => void } | null>(null);
   const [checkpointReady, setCheckpointReady] = useState(false);
   const [checkpointError, setCheckpointError] = useState('');
 
   const suspendCheckpoint = useCallback(() => {
+    expiryWatch.current?.stop();
+    expiryWatch.current = null;
     checkpoint.current?.release();
     checkpoint.current = null;
     responseAttempt.current = null;
+    confirmedResponse.current = null;
     responseOperation.current?.abort();
     if (responseOperation.current) mutationPending.current = false;
     responseOperation.current = null;
@@ -359,17 +363,24 @@ export default function DataRequestDetailClient({
     setResponseError('');
   }, []);
 
-  const checkCheckpoint = useCallback(() => {
-    if (!needsCheckpoint) return true;
-    if (!checkpoint.current || !isAuthSessionOwner(owner)) return false;
-    if (checkpoint.current.read().status === 'active') return true;
+  const readCheckpoint = useCallback(() => {
+    if (!checkpoint.current || !isAuthSessionOwner(owner)) return null;
+    const result = checkpoint.current.read();
+    if (result.status === 'active' && result.snapshot.kind === 'respond') {
+      expiryWatch.current?.schedule();
+      return result.snapshot;
+    }
     suspendCheckpoint();
-    return false;
-  }, [needsCheckpoint, owner, suspendCheckpoint]);
+    return null;
+  }, [owner, suspendCheckpoint]);
+
+  const checkCheckpoint = useCallback(() => !needsCheckpoint || readCheckpoint() !== null, [needsCheckpoint, readCheckpoint]);
 
   const acceptCheckpoint = useCallback((action: Action) => {
     if (!checkpoint.current || !isAuthSessionOwner(owner)) return null;
     const result = checkpoint.current.accept(action);
+    // Validation or sealing can fail after authorization shortens the cutoff.
+    expiryWatch.current?.schedule();
     if (result.status === 'accepted' && result.snapshot.kind === 'respond') {
       setCheckpointError('');
       return result.snapshot;
@@ -392,7 +403,6 @@ export default function DataRequestDetailClient({
     setResponseError('');
     setCheckpointReady(false);
     setCheckpointError('');
-    let stopWatching: (() => void) | undefined;
     if (admission) {
       setWasConnected(true);
       const accountId = isAuthenticated ? userId : null;
@@ -402,17 +412,18 @@ export default function DataRequestDetailClient({
           return auth.hydrated && isAuthSessionOwner(owner) && auth.isAuthenticated === isAuthenticated
             && (!isAuthenticated || auth.user?.id === accountId);
         });
-        const restored = opened.status === 'ready' ? opened.checkpoint.read() : null;
-        if (opened.status === 'ready' && restored?.status === 'active' && restored.snapshot.kind === 'respond'
-          && (!restored.snapshot.submission || restored.snapshot.submission.accountId === userId)) {
-          const handle = opened.checkpoint;
+        if (opened.status === 'ready') {
+          const { checkpoint: handle, snapshot } = opened;
           checkpoint.current = handle;
           setCheckpointReady(true);
-          setResponseDraft(restored.snapshot.draft);
+          setResponseDraft(snapshot.draft);
           setResponseRead(null);
           // A detail read that discovered the resource may already have read the list.
           setResponseReload(reload => reload + 1);
-          const submission = restored.snapshot.submission;
+          if (snapshot.confirmation) {
+            confirmedResponse.current = { ...snapshot.confirmation, requestId: admissionTarget };
+          }
+          const submission = snapshot.submission;
           if (submission) {
             responseAttempt.current = {
               ...submission, requestId: admissionTarget,
@@ -422,28 +433,37 @@ export default function DataRequestDetailClient({
               : submission.outcome === 'unconfirmed' ? QUOTE_NOT_CONFIRMED : 'Quote not recorded. Your entered quote is preserved.');
           }
           const now = admission.options.now ?? Date.now;
-          let timer: ReturnType<typeof setTimeout>;
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          let scheduledDeadline: number | undefined;
           const revalidate = () => {
-            clearTimeout(timer);
             if (checkpoint.current !== handle) return;
-            if (!isAuthSessionOwner(owner) || handle.read().status !== 'active') {
-              suspendCheckpoint();
-              return;
-            }
-            timer = setTimeout(revalidate, Math.max(0, handle.deadline() - now()));
+            if (!isAuthSessionOwner(owner)) suspendCheckpoint();
+            else readCheckpoint();
           };
-          revalidate();
+          const schedule = () => {
+            const deadline = handle.deadline();
+            if (scheduledDeadline === deadline) return;
+            clearTimeout(timer);
+            scheduledDeadline = deadline;
+            timer = setTimeout(() => {
+              scheduledDeadline = undefined;
+              revalidate();
+            }, Math.max(0, deadline - now()));
+          };
           window.addEventListener('pageshow', revalidate);
           window.addEventListener('pagehide', suspendCheckpoint);
           document.addEventListener('visibilitychange', revalidate);
-          stopWatching = () => {
-            clearTimeout(timer);
-            window.removeEventListener('pageshow', revalidate);
-            window.removeEventListener('pagehide', suspendCheckpoint);
-            document.removeEventListener('visibilitychange', revalidate);
+          expiryWatch.current = {
+            schedule,
+            stop: () => {
+              clearTimeout(timer);
+              window.removeEventListener('pageshow', revalidate);
+              window.removeEventListener('pagehide', suspendCheckpoint);
+              document.removeEventListener('visibilitychange', revalidate);
+            },
           };
+          schedule();
         } else {
-          if (opened.status === 'ready') opened.checkpoint.release();
           setCheckpointError(CHECKPOINT_UNAVAILABLE);
         }
       } else if (requestRecord.resourceId) {
@@ -453,7 +473,8 @@ export default function DataRequestDetailClient({
       setCheckpointError(CHECKPOINT_UNAVAILABLE);
     }
     return () => {
-      stopWatching?.();
+      expiryWatch.current?.stop();
+      expiryWatch.current = null;
       // An authoritative retirement can arrive with the scope change.
       checkpoint.current?.read();
       checkpoint.current?.release();
@@ -464,7 +485,7 @@ export default function DataRequestDetailClient({
         mutationPending.current = false;
       }
     };
-  }, [context, requestRecord.resourceId, admission, admissionTarget, needsCheckpoint, owner, userId, isAuthenticated, suspendCheckpoint]);
+  }, [context, requestRecord.resourceId, admission, admissionTarget, needsCheckpoint, owner, userId, isAuthenticated, readCheckpoint, suspendCheckpoint]);
 
   const showOwnerResponseList = isOwner && responses.length > 0;
   const showPublicResponseCount = hasResponseCount && !showOwnerResponseList;
@@ -482,14 +503,16 @@ export default function DataRequestDetailClient({
   const canCheckResponse = hydrated && isAuthenticated && userId && !isOwner && !responseRefusal
     && (!needsCheckpoint || checkpointReady) && (listStatus === 'ready' || listStatus === 'failed');
   const attempt = responseAttempt.current;
+  const checkpointConfirmed = checkpointReady && Boolean(confirmedResponse.current?.key)
+    && confirmedResponse.current?.requestId === requestId;
   const editedUnconfirmedDraft = attempt && attempt.outcome !== 'refused' && !sameResponseDraft(attempt.draft, responseDraft);
   const blocksResponse = !canCheckResponse || !isOpenForResponses || listStatus !== 'ready'
     || loadedResponses === null || ownResponses.length > 0 || !proposal.trim() || editedUnconfirmedDraft
-    || (needsCheckpoint && (!checkpointReady || attempt?.outcome === 'conflict'));
+    || (needsCheckpoint && (!checkpointReady || checkpointConfirmed || attempt?.outcome === 'conflict'));
   const conflictReceipt = attempt?.outcome === 'conflict' ? attempt.conflictingResponseId : undefined;
   const receipts = attempt ? ownResponses.filter(row => row.id === conflictReceipt)
     : ownResponses.filter(row => !confirmedResponse.current || row.id === confirmedResponse.current.responseId);
-  const showReceipt = (listStatus === 'ready' || listStatus === 'failed') && !isOwner && receipts.length > 0;
+  const showReceipt = !isOwner && (checkpointConfirmed || ((listStatus === 'ready' || listStatus === 'failed') && receipts.length > 0));
   const staleZeroResponseCount = responseCount === 0 && showReceipt && confirmedResponse.current?.requestId === requestId;
   const lastCheckTime = checkedTime(request?.publication_checked_at);
   const nextCheckTime = checkedTime(request?.publication_retry_at);
@@ -555,13 +578,15 @@ export default function DataRequestDetailClient({
   }
 
   const recordResponse = useCallback((requestId: string, attempt: ResponseAttempt, response: DataRequestResponse) => {
+    const key = attempt.payload.client_response_id;
     if (needsCheckpoint) {
-      const saved = acceptCheckpoint({ type: 'resolve-response', key: attempt.payload.client_response_id, outcome: 'confirmed' });
+      const saved = acceptCheckpoint({ type: 'resolve-response', key, outcome: 'confirmed', responseId: response.id });
+      if (!checkpoint.current) return;
       if (saved) setResponseDraft(saved.draft);
     } else {
       setResponseDraft(draft => sameResponseDraft(draft, attempt.draft) ? EMPTY_RESPONSE_DRAFT : draft);
     }
-    confirmedResponse.current = { requestId, responseId: response.id };
+    confirmedResponse.current = { requestId, responseId: response.id, key: needsCheckpoint ? key : undefined };
     responseAttempt.current = null;
     setResponseRecord(existing => ({
       context, requestId, buyer: false,
@@ -573,14 +598,17 @@ export default function DataRequestDetailClient({
 
   const applySupplierResponses = useCallback((saved: DataRequestResponse[], requestId: string, userId: string, mayReconcile: boolean) => {
     const active = responseAttempt.current?.requestId === requestId ? responseAttempt.current : null;
-    const key = active?.payload.client_response_id;
+    const confirmed = confirmedResponse.current?.requestId === requestId ? confirmedResponse.current : null;
+    const key = active?.payload.client_response_id ?? confirmed?.key;
     const authorized = !needsCheckpoint || (mayReconcile && checkCheckpoint());
     const exact = key && authorized ? exactResponse(saved, key, requestId, userId) : null;
-    const visible = saved.filter(row => row.client_response_id == null || row.client_response_id !== key).map(visibleResponse);
+    const visible = saved.filter(row => (row.client_response_id == null || row.client_response_id !== key)
+      && (!confirmed?.key || row.id !== confirmed.responseId)).map(visibleResponse);
     if (active && exact) {
       if (active.outcome === 'conflict') active.conflictingResponseId = exact.id;
       visible.push(exact);
     }
+    if (confirmed?.key && exact?.id === confirmed.responseId) visible.push(exact);
     setResponseRecord(existing => ({
       context, requestId, buyer: false,
       items: mergeSupplierResponses(existing?.context === context && existing.requestId === requestId && !existing.buyer ? existing.items : [], visible),
@@ -836,12 +864,8 @@ export default function DataRequestDetailClient({
 
   function editResponseDraft(field: 'proposal' | 'proposedPrice' | 'timeline', value: string) {
     if (needsCheckpoint) {
-      const current = checkpoint.current?.read();
-      if (current?.status !== 'active' || current.snapshot.kind !== 'respond') {
-        suspendCheckpoint();
-        return;
-      }
-      updateResponseDraft({ ...current.snapshot.draft, [field]: value });
+      const current = readCheckpoint();
+      if (current) updateResponseDraft({ ...current.draft, [field]: value });
     } else {
       setResponseDraft(draft => ({ ...draft, [field]: value }));
     }
@@ -1443,6 +1467,11 @@ export default function DataRequestDetailClient({
             : proposal || proposedPrice || timeline
             ? 'The submitted quote is saved. Any edits in the form are unsent.'
             : 'Your nonbinding quote is saved. No further submission is needed.'}</p>
+          {checkpointConfirmed && receipts.length === 0 && canCheckResponse && (
+            <button type="button" onClick={checkSavedResponse} disabled={checkingResponse} className="mt-2 text-sm underline">
+              {checkingResponse ? 'Checking saved quotes…' : 'Check saved quotes'}
+            </button>
+          )}
         </div>
       )}
 
@@ -1476,7 +1505,7 @@ export default function DataRequestDetailClient({
                 </button>
               )}
               {attempt && ownResponses.length > 0 && !conflictReceipt && <p>A saved quote already exists for this request.</p>}
-              {canCheckResponse && (
+              {canCheckResponse && !(checkpointConfirmed && receipts.length === 0) && (
                 <button type="button" onClick={checkSavedResponse} disabled={checkingResponse || submittingResponse} className="mt-2 underline">
                   {checkingResponse ? 'Checking saved quotes…' : 'Check saved quotes'}
                 </button>

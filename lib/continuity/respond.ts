@@ -36,7 +36,28 @@ export function openRespondCheckpoint(admission: RespondAdmission, accountId: st
   }
   if (result.status === 'expired' || result.status === 'revoked') clearRetiredCheckpoint(scopedOptions, credential);
   opening = false;
-  return result;
+  if (result.status !== 'ready') return result;
+  const { checkpoint } = result;
+  const restored = checkpoint.read();
+  if (restored.status !== 'active' || restored.snapshot.kind !== 'respond') {
+    checkpoint.release();
+    return { status: 'unavailable' } as const;
+  }
+  const { snapshot } = restored;
+  // An older draft without a submission cannot establish who originally edited it.
+  if (snapshot.accountId === undefined && !snapshot.submission && snapshot.draftRevision > 0) {
+    checkpoint.release();
+    return { status: 'unavailable' } as const;
+  }
+  if (snapshot.accountId == null && snapshot.accountId !== accountId) {
+    const bound = checkpoint.accept({ type: 'bind-response', accountId });
+    if (bound.status !== 'accepted' || bound.snapshot.kind !== 'respond') {
+      checkpoint.release();
+      return { status: 'unavailable' } as const;
+    }
+    return { ...result, snapshot: bound.snapshot };
+  }
+  return { ...result, snapshot };
 }
 
 export type RespondCheckpoint = Extract<ReturnType<typeof openRespondCheckpoint>, { status: 'ready' }>['checkpoint'];

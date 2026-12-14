@@ -20,6 +20,8 @@ export type RespondSubmission = {
   outcome: 'refused' | 'unconfirmed' | 'conflict';
 };
 
+type RespondConfirmation = { key: string; responseId: string };
+
 export function sameRespondDraft(a: Readonly<RespondDraft>, b: Readonly<RespondDraft>) {
   return a.proposal === b.proposal && a.proposedPrice === b.proposedPrice && a.timeline === b.timeline && a.open === b.open;
 }
@@ -52,7 +54,11 @@ export type Snapshot<K extends Journey = Journey> = {
     revision: number;
     draftRevision: number;
     draft: Drafts[J];
-  } & (J extends 'listing' ? { turns: Turn[] } : { submission?: RespondSubmission });
+  } & (J extends 'listing' ? { turns: Turn[] } : {
+    accountId?: string | null;
+    submission?: RespondSubmission;
+    confirmation?: RespondConfirmation;
+  });
 }[K];
 
 export type Action =
@@ -62,8 +68,12 @@ export type Action =
   | { type: 'interrupt-turn'; ordinal: number }
   | { type: 'recover-question'; ordinal: number; draftRevision: number }
   | { type: 'edit-response'; draft: RespondDraft }
+  | { type: 'bind-response'; accountId: string | null }
   | { type: 'dispatch-response'; submission: RespondSubmission }
-  | { type: 'resolve-response'; key: string; outcome: 'confirmed' | 'refused' | 'conflict' };
+  | ({ type: 'resolve-response' } & (
+    | ({ outcome: 'confirmed' } & RespondConfirmation)
+    | { key: string; outcome: 'refused' | 'conflict' }
+  ));
 
 export function initialSnapshot(kind: Journey): Snapshot {
   const versions = { revision: 0, draftRevision: 0 };
@@ -116,12 +126,18 @@ function copyRespondDraft({ proposal, proposedPrice, timeline, open }: Readonly<
 function transitionRespond(state: Snapshot<'respond'>, action: Action): Snapshot<'respond'> | undefined {
   const { submission } = state;
   switch (action.type) {
+    case 'bind-response':
+      if (state.accountId != null || state.accountId === action.accountId
+        || (submission && submission.accountId !== action.accountId)) return;
+      return { ...state, accountId: action.accountId };
     case 'edit-response':
       return sameRespondDraft(state.draft, action.draft) ? state
         : { ...state, draftRevision: state.draftRevision + 1, draft: copyRespondDraft(action.draft) };
     case 'dispatch-response': {
       const { draft, payload } = action.submission;
-      if (!state.draft.open || !sameRespondDraft(state.draft, draft) || submission?.outcome === 'conflict') return;
+      if (!state.draft.open || !sameRespondDraft(state.draft, draft) || state.confirmation
+        || (state.accountId != null && state.accountId !== action.submission.accountId)
+        || submission?.outcome === 'conflict') return;
       if (submission?.payload.client_response_id === payload.client_response_id) {
         if (submission.accountId !== action.submission.accountId || !sameRespondDraft(submission.draft, draft)
           || submission.payload.proposal !== payload.proposal
@@ -133,6 +149,7 @@ function transitionRespond(state: Snapshot<'respond'>, action: Action): Snapshot
       const { client_response_id, proposal, proposed_price, proposed_timeline } = payload;
       return {
         ...state,
+        accountId: action.submission.accountId,
         submission: {
           accountId: action.submission.accountId,
           draft: copyRespondDraft(draft),
@@ -141,11 +158,17 @@ function transitionRespond(state: Snapshot<'respond'>, action: Action): Snapshot
         },
       };
     }
-    case 'resolve-response':
+    case 'resolve-response': {
       if (!submission || submission.payload.client_response_id !== action.key || submission.outcome !== 'unconfirmed') return;
       if (action.outcome !== 'confirmed') return { ...state, submission: { ...submission, outcome: action.outcome } };
-      if (!sameRespondDraft(state.draft, submission.draft)) return { ...state, submission: undefined };
-      return { ...state, draftRevision: state.draftRevision + 1, draft: emptyRespondDraft(), submission: undefined };
+      const confirmed = {
+        ...state, accountId: submission.accountId, submission: undefined,
+        confirmation: { key: action.key, responseId: action.responseId },
+      };
+      return sameRespondDraft(state.draft, submission.draft)
+        ? { ...confirmed, draftRevision: state.draftRevision + 1, draft: emptyRespondDraft() }
+        : confirmed;
+    }
   }
 }
 
@@ -191,7 +214,12 @@ function validRespondDraft(value: unknown): value is RespondDraft {
     && typeof value.timeline === 'string' && typeof value.open === 'boolean';
 }
 
-function validSubmission(value: unknown): boolean {
+function validConfirmation(value: unknown): value is RespondConfirmation {
+  return record(value) && typeof value.key === 'string' && value.key.length === 36 && isRequestId(value.key)
+    && typeof value.responseId === 'string' && isRequestId(value.responseId);
+}
+
+function validSubmission(value: unknown): value is RespondSubmission {
   if (!record(value) || !validRespondDraft(value.draft) || !value.draft.open || !record(value.payload)) return false;
   const { client_response_id, proposal, proposed_price, proposed_timeline } = value.payload;
   return (value.outcome === 'unconfirmed' || value.outcome === 'refused' || value.outcome === 'conflict')
@@ -210,7 +238,13 @@ export function isSnapshot(value: unknown, kind: Journey): value is Snapshot {
     || value.draftRevision > value.revision) return false;
 
   if (kind === 'respond') {
-    return validRespondDraft(value.draft) && (value.submission === undefined || validSubmission(value.submission));
+    const { accountId, submission, confirmation } = value;
+    return validRespondDraft(value.draft)
+      && (accountId == null || (typeof accountId === 'string' && accountId.length > 0))
+      && (submission === undefined || (validSubmission(submission)
+        && (accountId === undefined || submission.accountId === accountId)))
+      && (confirmation === undefined || (validConfirmation(confirmation)
+        && accountId != null && submission === undefined));
   }
 
   const turns = value.turns;

@@ -254,6 +254,10 @@ export function openCheckpoint(
         bytes.fill(0);
       }
       if (!isSnapshot(decoded, scope.kind)) return { status: 'invalid-checkpoint' };
+      if (decoded.kind === 'respond') {
+        const accountId = decoded.accountId ?? decoded.submission?.accountId;
+        if (accountId !== undefined && accountId !== initialGrant.accountId) return { status: 'denied' };
+      }
       if (decoded.revision < grant.minimumRevision) return { status: 'conflict' };
       if (now() >= deadline) return { status: 'expired' };
       state = interruptOnRestore(decoded);
@@ -264,6 +268,9 @@ export function openCheckpoint(
     if (raw !== null) return { status: 'exists' };
     if (grant.minimumRevision > 0) return { status: 'conflict' };
     state = initialSnapshot(scope.kind);
+    if (state.kind === 'respond' && initialGrant.accountId !== null) {
+      state = { ...state, accountId: initialGrant.accountId };
+    }
     const sealed = seal(state, initialGrant, serverKey);
     if (sealed.status !== 'sealed') return { status: sealed.status };
     try {
@@ -417,6 +424,10 @@ export function openCheckpoint(
     const { status } = check();
     if (status !== 'active' || !snapshot) {
       return { status: status === 'active' ? 'conflict' : status };
+    }
+    if ((action.type === 'bind-response' && action.accountId !== initialGrant.accountId)
+      || (action.type === 'dispatch-response' && action.submission.accountId !== initialGrant.accountId)) {
+      return { status: 'invalid-transition' };
     }
     const next = applyAction(snapshot, action);
     if (!next || !isSnapshot(next, scope.kind)) return { status: 'invalid-transition' };

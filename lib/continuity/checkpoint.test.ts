@@ -259,6 +259,19 @@ describe('sealed continuity checkpoint', () => {
     expect(replacement.accept({ type: 'edit-response', draft: { ...edits, proposal: '🧪'.repeat(MAX_CHECKPOINT_BYTES / 4) } }))
       .toEqual({ status: 'capacity' });
     expect(read(ready(f.open('restore')))).toEqual(saved);
+    const confirmation = { key: payload.client_response_id, responseId: '4b8ffbeb-340f-4d15-9b55-3e76f19f8495' };
+    const confirmed = accept(replacement, { type: 'resolve-response', outcome: 'confirmed', ...confirmation });
+    const remount = ready(f.open('restore'));
+    expect(read(remount)).toEqual(confirmed);
+    expect(confirmed).toMatchObject({ confirmation, draft: edits });
+    expect(remount.accept({
+      type: 'dispatch-response',
+      submission: {
+        ...dispatch.submission, draft: edits,
+        payload: { ...payload, proposal: edits.proposal, client_response_id: crypto.randomUUID() },
+      },
+    })).toEqual({ status: 'invalid-transition' });
+    expect(read(remount)).toEqual(confirmed);
   });
 
   it.each([listing, respond])('honors an earlier server deadline and rejects a rebased admission time ($kind)', scope => {
