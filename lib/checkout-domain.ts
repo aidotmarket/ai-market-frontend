@@ -61,6 +61,15 @@ export function checkoutOutcome(error: unknown): 'retry' | 'auth' | 'operator' |
   return 'retry';
 }
 
+/** An authoritative handoff refusal ends recovery for that token. */
+export function isTerminalHandoffRefusal(error: unknown): boolean {
+  if (checkoutOutcome(error) === 'terminal') return true;
+  const status = (error as { response?: { status?: number } })?.response?.status;
+  return status === 409 && [
+    'CHECKOUT_REVIEW_REQUIRED', 'STALE_ORDER_NEEDS_RECONCILIATION', 'CHECKOUT_ALREADY_IN_PROGRESS',
+  ].includes(checkoutErrorCode(error) || '');
+}
+
 export function checkoutBlock(code: unknown, path: unknown): { code: string; message: string; webPath?: string } | null {
   const messages: Record<string, string> = {
     SELLER_PAYOUT_READINESS_UNKNOWN: 'Seller payout readiness could not be verified. Checkout is blocked.',

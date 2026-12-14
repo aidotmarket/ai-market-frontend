@@ -7,10 +7,15 @@ export interface CheckoutReplay {
   checkoutRequestId?: string;
 }
 
+const replayPrefix = 'checkout_replay:';
+const handoffFingerprint = (token: string) => bytesToHex(sha256(new TextEncoder().encode(token)));
+type CheckoutRefusalListener = (key: string, cause: unknown) => void;
+const refusalListeners = new Set<CheckoutRefusalListener>();
+
 // Scope to this buyer and purchase. Only a one-way handoff fingerprint enters storage.
 export function checkoutReplayKey(userId: string, listingId: string, versionId?: string, handoffToken?: string): string {
-  const handoff = handoffToken ? bytesToHex(sha256(new TextEncoder().encode(handoffToken))) : 'direct';
-  return `checkout_replay:${JSON.stringify([userId, listingId, versionId || '', handoff])}`;
+  const handoff = handoffToken ? handoffFingerprint(handoffToken) : 'direct';
+  return replayPrefix + JSON.stringify([userId, listingId, versionId || '', handoff]);
 }
 
 export function saveCheckoutReplay(key: string, replay: CheckoutReplay): void {
@@ -19,6 +24,29 @@ export function saveCheckoutReplay(key: string, replay: CheckoutReplay): void {
 
 export function clearCheckoutReplay(key: string): void {
   try { sessionStorage.removeItem(key); } catch { /* Storage can be disabled. */ }
+}
+
+export function subscribeToCheckoutRefusals(listener: CheckoutRefusalListener): () => void {
+  refusalListeners.add(listener);
+  return () => { refusalListeners.delete(listener); };
+}
+
+export function retireHandoffCheckoutReplay(key: string, cause: unknown): void {
+  clearCheckoutReplay(key);
+  // A finalised inspection can clear replay and unmount the retry before its response arrives.
+  for (const listener of refusalListeners) listener(key, cause);
+}
+
+export function discardHandoffCheckoutReplay(userId: string, token: string): void {
+  // A refused first inspection supplies neither the listing nor the version.
+  const prefix = replayPrefix + '[' + JSON.stringify(userId) + ',';
+  const suffix = ',' + JSON.stringify(handoffFingerprint(token)) + ']';
+  try {
+    for (let index = sessionStorage.length - 1; index >= 0; index--) {
+      const key = sessionStorage.key(index);
+      if (key?.startsWith(prefix) && key.endsWith(suffix)) clearCheckoutReplay(key);
+    }
+  } catch { /* Storage can be disabled. */ }
 }
 
 export function readCheckoutReplay(key: string, handoff: boolean): CheckoutReplay | null {

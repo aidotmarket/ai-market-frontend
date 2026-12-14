@@ -1,15 +1,15 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import Link from 'next/link';
-import { checkoutReplayKey, clearCheckoutReplay, readCheckoutReplay } from '@/lib/checkout-replay';
+import { checkoutReplayKey, clearCheckoutReplay, discardHandoffCheckoutReplay, readCheckoutReplay, subscribeToCheckoutRefusals } from '@/lib/checkout-replay';
 import { useSessionGeneration } from '@/hooks/useSessionGeneration';
 import { useParams } from 'next/navigation';
 import { useAuthStore } from '@/store/auth';
 import { getCheckoutHandoff, type CheckoutHandoff } from '@/api/checkout';
 import { getListing } from '@/api/listings';
 import BuyButton, { parseCheckoutRefusal } from '@/components/BuyButton';
-import { checkoutDomainEnabled, paymentUrl, validHandoffToken } from '@/lib/checkout-domain';
+import { checkoutDomainEnabled, isTerminalHandoffRefusal, paymentUrl, validHandoffToken } from '@/lib/checkout-domain';
 import { isListingLicenseDetails } from '@/lib/listingLicense';
 import type { ListingDetail } from '@/types';
 import { AxiosError } from 'axios';
@@ -20,66 +20,110 @@ export default function CheckoutHandoffReview() {
   const enabled = checkoutDomainEnabled();
   const valid = validHandoffToken(token);
   const sessionGeneration = useSessionGeneration(accessToken);
-  const identity = `${user?.id || ''}:${sessionGeneration}:${token}`;
+  const buyerId = user?.id;
+  const identity = `${buyerId || ''}:${sessionGeneration}:${token}`;
   const [review, setReview] = useState<{ identity: string; handoff: CheckoutHandoff; listing: ListingDetail | null } | null>(null);
   const [error, setError] = useState<{ identity: string; cause: unknown } | null>(null);
   const [reload, setReload] = useState(0);
   const [expiryCheck, setExpiryCheck] = useState<{ identity: string; failed: boolean } | null>(null);
   const [purchaseStarted, setPurchaseStarted] = useState<string | null>(null);
   const [now, setNow] = useState(() => Date.now());
+  const inspectionScope = useRef({ terminal: false });
+  const data = review?.identity === identity ? review : null;
+  const failure = error?.identity === identity ? error : null;
+  const replayKey = buyerId && data
+    ? checkoutReplayKey(buyerId, data.handoff.listing_id, data.handoff.version_id, token) : null;
+  const canInspect = enabled && valid && hydrated && !isLoading && !!accessToken && !!user;
+
+  useLayoutEffect(() => {
+    const scope = { terminal: false };
+    inspectionScope.current = scope;
+    return () => { scope.terminal = true; };
+  }, [identity]);
+  const invalidateReview = useCallback((cause: unknown) => {
+    inspectionScope.current.terminal = true;
+    setReview(null);
+    setError({ identity, cause });
+    setExpiryCheck(null);
+  }, [identity]);
+  const inspectHandoff = useCallback(async (isCurrent: () => boolean) => {
+    try {
+      return await getCheckoutHandoff(token);
+    } catch (cause) {
+      if (isCurrent() && buyerId && isTerminalHandoffRefusal(cause)) {
+        discardHandoffCheckoutReplay(buyerId, token);
+        invalidateReview(cause);
+      }
+      throw cause;
+    }
+  }, [buyerId, token, invalidateReview]);
+
+  useLayoutEffect(() => {
+    if (!canInspect || !replayKey) return;
+    return subscribeToCheckoutRefusals((key, cause) => {
+      if (key === replayKey) invalidateReview(cause);
+    });
+  }, [canInspect, replayKey, invalidateReview]);
+
   useEffect(() => {
-    if (!enabled || !valid || !hydrated || isLoading || !accessToken || !user) return;
+    const scope = inspectionScope.current;
+    if (!canInspect || scope.terminal) return;
     let active = true;
+    const isCurrent = () => active && !scope.terminal;
     setReview(previous => previous?.identity === identity ? previous : null);
     setError(null);
     setExpiryCheck(null);
     // Inspection never accepts a licence or starts a purchase.
-    getCheckoutHandoff(token).then(async inspected => {
+    inspectHandoff(isCurrent).then(async inspected => {
       let handoff = inspected;
       const listing = handoff.status === 'open' && Date.parse(handoff.expires_at) > Date.now()
         ? await getListing(encodeURIComponent(handoff.listing_id)) : null;
       if (handoff.status === 'open' && Date.parse(handoff.expires_at) <= Date.now()) {
-        handoff = await getCheckoutHandoff(token);
+        handoff = await inspectHandoff(isCurrent);
       }
-      if (active) {
+      if (isCurrent()) {
         setNow(Date.now()); setReview({ identity, handoff, listing });
       }
-    }).catch(cause => { if (active) setError({ identity, cause }); });
+    }).catch(cause => {
+      if (isCurrent()) setError({ identity, cause });
+    });
     return () => { active = false; };
-  }, [enabled, valid, hydrated, isLoading, accessToken, user, token, identity, reload]);
-  const data = review?.identity === identity ? review : null;
-  const failure = error?.identity === identity ? error : null;
+  }, [canInspect, user, identity, reload, inspectHandoff]);
   useEffect(() => {
     const handoff = data?.handoff;
-    if (user && handoff?.status === 'consumed'
+    if (replayKey && handoff?.status === 'consumed'
       && ['finalised', 'failed', 'payment_conflict', 'refunded'].includes(handoff.checkout_status || '')) {
-      clearCheckoutReplay(checkoutReplayKey(user.id, handoff.listing_id, handoff.version_id, token));
+      clearCheckoutReplay(replayKey);
     }
-  }, [data, user, token]);
+  }, [data, replayKey]);
   useEffect(() => {
-    if (data?.handoff.status !== 'open') return;
+    if (!canInspect || data?.handoff.status !== 'open') return;
     const remaining = Date.parse(data.handoff.expires_at) - Date.now();
     if (remaining <= 0) return;
+    const scope = inspectionScope.current;
     let active = true;
+    const isCurrent = () => active && !scope.terminal;
     const timer = setTimeout(async () => {
+      if (!isCurrent()) return;
       setExpiryCheck({ identity, failed: false });
       try {
         // An open inspection may now be consumed. Its original expiry is not authoritative.
-        const handoff = await getCheckoutHandoff(token);
-        if (active) {
+        const handoff = await inspectHandoff(isCurrent);
+        if (isCurrent()) {
           setNow(Date.now());
           setReview({ ...data, handoff });
           setExpiryCheck(null);
         }
       } catch {
-        if (active) setExpiryCheck({ identity, failed: true });
+        if (isCurrent()) setExpiryCheck({ identity, failed: true });
       }
     }, Math.min(remaining, 2_147_483_647));
     return () => { active = false; clearTimeout(timer); };
-  }, [data, identity, token]);
+  }, [canInspect, data, identity, inspectHandoff]);
   const path = `/checkout/h/${token}`;
   const status = (failure?.cause as { response?: { status?: number } })?.response?.status;
-  const refusal = failure?.cause instanceof AxiosError ? parseCheckoutRefusal(failure.cause) : null;
+  const refusal = failure?.cause instanceof AxiosError
+    ? parseCheckoutRefusal(failure.cause, enabled, undefined, isTerminalHandoffRefusal(failure.cause)) : null;
   let content;
   if (!enabled || !valid) content = <><h1>Checkout link unavailable</h1><p>Return to the listing to review checkout.</p></>;
   else if (!hydrated || isLoading) content = <p role="status">Loading checkout…</p>;
@@ -94,7 +138,7 @@ export default function CheckoutHandoffReview() {
       const processing = handoff.checkout_status === 'reserved' || handoff.checkout_status === 'provider_unknown';
       content = <><h1>Checkout {finalised ? 'started' : handoff.checkout_status === 'failed' ? 'failed' : handoff.checkout_status === 'refunded' ? 'refunded' : handoff.checkout_status === 'payment_conflict' ? 'needs review' : 'processing'}</h1>
         {processing && <><p role="status">Checkout is processing. Check its status before continuing.</p><button onClick={() => setReload(value => value + 1)}>Check checkout status</button></>}
-        {processing && readCheckoutReplay(checkoutReplayKey(user.id, handoff.listing_id, handoff.version_id, token), true) &&
+        {processing && replayKey && readCheckoutReplay(replayKey, true) &&
           <BuyButton key={identity} listingId={handoff.listing_id} versionId={handoff.version_id}
             slug="" price={handoff.price_cents / 100} pricingType="one_time"
             checkoutContext={{ handoffToken: token }} recoveryOnly />}

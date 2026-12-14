@@ -192,6 +192,171 @@ it.each([
   expect(!!payment).toBe(allowed);
   if (payment) expect(payment.getAttribute('referrerpolicy')).toBe('no-referrer');
 });
+const processingReceipt = { ...handoff, status: 'consumed', checkout_status: 'provider_unknown' } satisfies CheckoutHandoff;
+const payableReceipt = { ...handoff, status: 'consumed', checkout_status: 'finalised',
+  checkout_url: 'https://checkout.stripe.com/c/pay/test' } satisfies CheckoutHandoff;
+const terminalRefusalCodes = ['CHECKOUT_TERMINAL', 'CHECKOUT_REVIEW_REQUIRED',
+  'STALE_ORDER_NEEDS_RECONCILIATION', 'CHECKOUT_ALREADY_IN_PROGRESS'];
+const replay = { acceptance: { accept_license_sha256: license.sha256, accept_covenant_sha256: license.covenant_sha256,
+  accept_rider_sha256: null, authority_confirmed: true as const, typed_name: 'Ada Buyer', signer_title: 'Director',
+  business_legal_name: 'Buyer Ltd', jurisdiction: 'GB' } };
+const handoffReplayKey = (buyer = 'owner', token = mocks.token) => checkoutReplayKey(buyer, 'listing', 'version', token);
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no; });
+  return { promise, resolve, reject };
+}
+
+function checkoutConflict(code: string) {
+  const error = new AxiosError('checkout conflict');
+  error.response = { status: 409, data: { detail: { code } }, statusText: 'Conflict', headers: {}, config: {} as never };
+  return error;
+}
+
+function expectCheckoutUnavailable() {
+  expect(screen.getByRole('heading', { name: 'Checkout link unavailable' })).toBeTruthy();
+  expect(screen.queryByRole('link', { name: 'Continue to payment' })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Check checkout status' })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Retry checkout' })).toBeNull();
+}
+
+it.each(terminalRefusalCodes)('removes a displayed payment link after inspection refuses with %s', async code => {
+  mocks.get.mockResolvedValueOnce(payableReceipt).mockRejectedValue(checkoutConflict(code));
+  const view = render(<CheckoutHandoffReview />);
+  await screen.findByRole('link', { name: 'Continue to payment' });
+  const key = handoffReplayKey();
+  // A concurrent retry can leave recovery data after the payable receipt was rendered.
+  saveCheckoutReplay(key, replay);
+  const otherKey = handoffReplayKey('other');
+  saveCheckoutReplay(otherKey, replay);
+
+  mocks.auth.user = { ...mocks.auth.user!, id: 'owner' };
+  await act(async () => view.rerender(<CheckoutHandoffReview />));
+
+  expectCheckoutUnavailable();
+  expect(sessionStorage.getItem(key)).toBeNull();
+  expect(sessionStorage.getItem(otherKey)).not.toBeNull();
+});
+
+it('discards the matching acceptance when the first inspection is terminal', async () => {
+  const key = handoffReplayKey();
+  const otherKey = handoffReplayKey('owner', 'b'.repeat(42) + 'A');
+  saveCheckoutReplay(key, replay);
+  saveCheckoutReplay(otherKey, replay);
+  mocks.get.mockRejectedValue(checkoutConflict('CHECKOUT_TERMINAL'));
+  render(<CheckoutHandoffReview />);
+
+  await screen.findByRole('heading', { name: 'Checkout link unavailable' });
+  expectCheckoutUnavailable();
+  expect(sessionStorage.getItem(key)).toBeNull();
+  expect(sessionStorage.getItem(otherKey)).toBe(JSON.stringify(replay));
+});
+
+it('retires checkout when the inspection at expiry is terminal', async () => {
+  vi.useFakeTimers();
+  const key = handoffReplayKey();
+  saveCheckoutReplay(key, replay);
+  mocks.get.mockResolvedValueOnce({ ...handoff, expires_at: new Date(Date.now() + 1000).toISOString() })
+    .mockRejectedValue(checkoutConflict('CHECKOUT_TERMINAL'));
+  await act(async () => { render(<CheckoutHandoffReview />); });
+  expect(screen.getByText('Human licence and authority form')).toBeTruthy();
+
+  await act(async () => { await vi.advanceTimersByTimeAsync(1001); });
+
+  expectCheckoutUnavailable();
+  expect(sessionStorage.getItem(key)).toBeNull();
+});
+
+it.each(terminalRefusalCodes)('removes a finalised payment link when the unmounted retry returns %s', async code => {
+  mocks.realBuy = true;
+  mocks.get.mockResolvedValueOnce(processingReceipt).mockResolvedValue(payableReceipt);
+  const key = handoffReplayKey();
+  saveCheckoutReplay(key, replay);
+  const retryResponse = deferred<never>();
+  mocks.create.mockReturnValueOnce(retryResponse.promise);
+  const view = render(<CheckoutHandoffReview />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Retry checkout' }));
+  expect(mocks.create).toHaveBeenCalledExactlyOnceWith('listing', 'version', replay.acceptance, { handoffToken: mocks.token });
+
+  fireEvent.click(screen.getByRole('button', { name: 'Check checkout status' }));
+  await screen.findByRole('link', { name: 'Continue to payment' });
+  expect(screen.queryByRole('button', { name: 'Checking checkout…' })).toBeNull();
+  expect(sessionStorage.getItem(key)).toBeNull();
+
+  const directKey = checkoutReplayKey('owner', 'listing', 'version');
+  const direct = { ...replay, checkoutRequestId: '01234567-89ab-4cde-8fab-0123456789ab' };
+  saveCheckoutReplay(directKey, direct);
+  await act(async () => retryResponse.reject(checkoutConflict(code)));
+
+  expectCheckoutUnavailable();
+  expect(sessionStorage.getItem(key)).toBeNull();
+  expect(sessionStorage.getItem(directKey)).toBe(JSON.stringify(direct));
+  view.unmount();
+  mocks.get.mockResolvedValue(processingReceipt);
+  render(<CheckoutHandoffReview />);
+  await screen.findByRole('button', { name: 'Check checkout status' });
+  expect(screen.queryByRole('button', { name: 'Retry checkout' })).toBeNull();
+});
+
+it.each(['buyer', 'token'])('ignores a late refusal from a different %s', async dimension => {
+  mocks.realBuy = true;
+  mocks.get.mockResolvedValueOnce(processingReceipt).mockResolvedValue(payableReceipt);
+  const oldKey = handoffReplayKey();
+  saveCheckoutReplay(oldKey, replay);
+  const retryResponse = deferred<never>();
+  mocks.create.mockReturnValueOnce(retryResponse.promise);
+  const view = render(<CheckoutHandoffReview />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Retry checkout' }));
+  expect(mocks.create).toHaveBeenCalledOnce();
+
+  if (dimension === 'buyer') mocks.auth.user = { id: 'other' };
+  else mocks.token = 'b'.repeat(42) + 'A';
+  view.rerender(<CheckoutHandoffReview />);
+  await screen.findByRole('link', { name: 'Continue to payment' });
+  const newKey = handoffReplayKey(mocks.auth.user!.id);
+  saveCheckoutReplay(newKey, replay);
+  await act(async () => retryResponse.reject(checkoutConflict('CHECKOUT_TERMINAL')));
+
+  expect(screen.getByRole('link', { name: 'Continue to payment' })).toBeTruthy();
+  expect(sessionStorage.getItem(newKey)).toBe(JSON.stringify(replay));
+  expect(sessionStorage.getItem(oldKey)).toBeNull();
+});
+
+it('does not restore a payment link from an inspection still pending at retry refusal', async () => {
+  mocks.realBuy = true;
+  const inspection = deferred<CheckoutHandoff>();
+  const retryResponse = deferred<never>();
+  mocks.get.mockResolvedValueOnce(processingReceipt).mockReturnValueOnce(inspection.promise);
+  mocks.create.mockReturnValueOnce(retryResponse.promise);
+  saveCheckoutReplay(handoffReplayKey(), replay);
+  render(<CheckoutHandoffReview />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Retry checkout' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Check checkout status' }));
+  expect(mocks.get).toHaveBeenCalledTimes(2);
+
+  await act(async () => retryResponse.reject(checkoutConflict('CHECKOUT_TERMINAL')));
+  await act(async () => inspection.resolve(payableReceipt));
+
+  expectCheckoutUnavailable();
+  expect(sessionStorage.getItem(handoffReplayKey())).toBeNull();
+});
+
+it('retains the saved acceptance and same-purchase retry after an ambiguous inspection', async () => {
+  mocks.realBuy = true;
+  mocks.get.mockResolvedValueOnce(processingReceipt).mockRejectedValue(new AxiosError('response lost', 'ERR_NETWORK'));
+  const key = handoffReplayKey();
+  saveCheckoutReplay(key, replay);
+  render(<CheckoutHandoffReview />);
+  await screen.findByRole('button', { name: 'Retry checkout' });
+  fireEvent.click(screen.getByRole('button', { name: 'Check checkout status' }));
+
+  await screen.findByText('Could not refresh checkout status. Retry the status check.');
+  expect(screen.getByRole('button', { name: 'Retry checkout' })).toBeTruthy();
+  expect(sessionStorage.getItem(key)).toBe(JSON.stringify(replay));
+});
+
 it('requires sign-in and preserves only the handoff route without automatic purchase', async () => {
   mocks.auth.user = null; mocks.auth.token = null; render(<CheckoutHandoffReview />);
   const login = screen.getByRole('link', { name: 'Sign in to review checkout' });

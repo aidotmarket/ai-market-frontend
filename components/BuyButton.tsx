@@ -7,7 +7,7 @@ import Link from 'next/link';
 import { useAuthStore } from '@/store/auth';
 import { useToast } from '@/components/Toast';
 import { createCheckout, type DomainCheckoutOptions } from '@/api/checkout';
-import { checkoutBlock, checkoutDestination, checkoutDomainEnabled, checkoutErrorCode, checkoutOutcome, checkoutWebPath, paymentUrl } from '@/lib/checkout-domain';
+import { checkoutBlock, checkoutDestination, checkoutDomainEnabled, checkoutErrorCode, checkoutOutcome, checkoutWebPath, isTerminalHandoffRefusal, paymentUrl } from '@/lib/checkout-domain';
 import { getMyOrders } from '@/api/orders';
 import { formatPrice } from '@/lib/format';
 import { validateRedirect } from '@/lib/redirect';
@@ -20,7 +20,7 @@ import CountrySelect from '@/components/CountrySelect';
 import type { BuyerOrder, LicenseAcceptanceFields, ListingLicenseDetails } from '@/types';
 import { AxiosError } from 'axios';
 import ListingLicenseDisclosure from '@/components/ListingLicenseDisclosure';
-import { checkoutReplayKey, readCheckoutReplay, saveCheckoutReplay, clearCheckoutReplay } from '@/lib/checkout-replay';
+import { checkoutReplayKey, readCheckoutReplay, saveCheckoutReplay, clearCheckoutReplay, retireHandoffCheckoutReplay } from '@/lib/checkout-replay';
 import { useListingOwnership } from '@/hooks/useListingOwnership';
 import { hasDeliveredOrderNavigation, isExistingPurchaseStatus } from '@/lib/order-status';
 
@@ -244,15 +244,17 @@ export default function BuyButton({
 
       window.location.href = checkout_url;
     } catch (err) {
+      const handoffRefused = domainEnabled && !!checkoutContext?.handoffToken && isTerminalHandoffRefusal(err);
+      if (handoffRefused) retireHandoffCheckoutReplay(requestIdentity, err);
       if (!isCurrent()) return;
-      const outcome = domainEnabled ? checkoutOutcome(err) : null;
+      const outcome = handoffRefused ? 'terminal' : domainEnabled ? checkoutOutcome(err) : null;
       if (outcome === 'retry' || outcome === 'auth' || outcome === 'operator') setProcessingIdentity(requestIdentity);
       if (outcome === 'retry') { setCheckoutRefusal(null); return; }
       if (err instanceof AxiosError) {
-        const refusal = parseCheckoutRefusal(err, domainEnabled, window.location.pathname);
+        const refusal = parseCheckoutRefusal(err, domainEnabled, window.location.pathname, handoffRefused);
         setCheckoutRefusal(refusal);
         if (outcome === 'terminal' || outcome === 'rejected') {
-          clearCheckoutReplay(requestIdentity);
+          if (!handoffRefused) clearCheckoutReplay(requestIdentity);
           acceptedRequest.current = null;
           if (!refusal.blocked) setProcessingIdentity(null);
         }
@@ -432,7 +434,7 @@ function legalIdentityConflictMessage(sources: unknown): string {
     : 'Your legal name or country differs between your account records. Use the same name, or update your legal details.';
 }
 
-export function parseCheckoutRefusal(error: AxiosError, domainEnabled = checkoutDomainEnabled(), currentPath?: string): CheckoutRefusal {
+export function parseCheckoutRefusal(error: AxiosError, domainEnabled = checkoutDomainEnabled(), currentPath?: string, handoffRefused = false): CheckoutRefusal {
   const data = error.response?.data as { detail?: unknown } | undefined;
   const detail = data?.detail;
   if (isLegacyActionAuthError(error)) return { code: checkoutErrorCode(error) || 'REAUTH_REQUIRED', message: ACTION_AUTH_REFRESH };
@@ -442,7 +444,11 @@ export function parseCheckoutRefusal(error: AxiosError, domainEnabled = checkout
       message: 'Please refresh the page and try again.' };
     if (outcome === 'operator') return { code: 'CHECKOUT_OPERATOR_RECONCILIATION_REQUIRED', blocked: true,
       message: 'This purchase requires operator reconciliation. Keep this checkout for recovery.' };
-    if (checkoutOutcomeUnknown(error)) return { code: 'CHECKOUT_OUTCOME_UNKNOWN', blocked: false, message: 'Checkout outcome is unknown. Retry to check the same purchase.' };
+    if (checkoutOutcomeUnknown(error)) {
+      if (handoffRefused) return { code: checkoutErrorCode(error) || 'CHECKOUT_TERMINAL', blocked: true,
+        message: 'This checkout can no longer continue.' };
+      return { code: 'CHECKOUT_OUTCOME_UNKNOWN', blocked: false, message: 'Checkout outcome is unknown. Retry to check the same purchase.' };
+    }
     const code = checkoutErrorCode(error) || 'CHECKOUT_FAILED';
     const value = detail && typeof detail === 'object' ? detail as Record<string, unknown> : {};
     if (code === 'TERMS_ACCEPTANCE_REQUIRED') {
