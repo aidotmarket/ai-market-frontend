@@ -185,7 +185,7 @@ describe('EditListingPage', () => {
     });
     render(<EditListingPage />);
     const publish = await screen.findByRole<HTMLButtonElement>('button', {name:'Publish'});
-    expect(screen.getByText('Public commercial listings require a saved price of at least US$250 to publish or resume sales.')).toBeTruthy();
+    expect(screen.getByText('If publishing this listing starts or resumes public commercial sales, the saved price must be at least US$250.')).toBeTruthy();
     expect(publish.disabled).toBe(false);
     listingsApi.publishListing.mockRejectedValueOnce({
       response: { status: 422, data: { detail: {

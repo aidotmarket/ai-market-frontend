@@ -85,9 +85,11 @@ it.each([
     const error = writerRefusal({ code, field });
     vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', 'true');
     expect(publicPriceRefusal(error, copy)).toBe(copy[key]);
+    expect(publicPriceRefusal(error, copy, 'readOnly')).toBe(copy.priceReasons[key]);
     if (key !== 'belowMinimum') expect(publicPriceRefusal(error, copy)).not.toBe(copy.belowMinimum);
     vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', 'false');
     expect(publicPriceRefusal(error, copy)).toBeUndefined();
+    expect(publicPriceRefusal(error, copy, 'readOnly')).toBeUndefined();
   }
 });
 
