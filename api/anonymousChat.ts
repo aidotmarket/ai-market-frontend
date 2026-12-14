@@ -145,7 +145,7 @@ export async function sendAnonymousMessage(
 
 export async function readAnonymousMessageStream(
   body: ReadableStream<Uint8Array>,
-  onEvent: (event: AnonymousChatEvent) => void,
+  onEvent: (event: AnonymousChatEvent, eventName?: string) => void,
   readTimeoutMs = 30_000,
   signal?: AbortSignal
 ): Promise<void> {
@@ -209,7 +209,7 @@ export async function readAnonymousMessageStream(
         }
 
         try {
-          onEvent(JSON.parse(raw) as AnonymousChatEvent);
+          onEvent(JSON.parse(raw) as AnonymousChatEvent, eventName || undefined);
         } catch (error) {
           if (error instanceof SyntaxError) continue;
           throw error;

@@ -1,7 +1,7 @@
 'use client';
 
 import { customerRefusal, INQUIRY_REFUSALS, INQUIRY_UNAVAILABLE, customerActionError } from '@/lib/customerMessages';
-import { useState, useCallback, useEffect, useRef, useLayoutEffect } from 'react';
+import { useState, useCallback, useContext, useEffect, useRef, useLayoutEffect } from 'react';
 import Link from 'next/link';
 import { authSessionIdentity, useAuthStore } from '@/store/auth';
 import { useToast } from '@/components/Toast';
@@ -19,6 +19,8 @@ import { mergeConversationMessages } from '@/lib/conversationMessages';
 import { useAllAILocale } from '@/components/allai/AllAIContext';
 import AllAIMarkdown from '@/components/allai/AllAIMarkdown';
 import { anonymousFallbackDestinations, type FallbackDestinations } from '@/lib/anonymous-allai-fallback';
+import { ListingContinuity } from '@/lib/continuity/listing';
+import SealedListingQuestions from '@/components/SealedListingQuestions';
 import {
   anonymousAllAIResources,
   isAnonymousSafeOutcome,
@@ -51,6 +53,12 @@ interface AnonymousInquiryMessage extends ConversationMessage {
 
 // A listing is a separate public attempt/session as well as a private visit.
 export default function InquiryWidget(props: Props) {
+  const admission = useContext(ListingContinuity);
+  const [hadContinuityProvider, setHadContinuityProvider] = useState(false);
+  if (admission !== undefined && !hadContinuityProvider) setHadContinuityProvider(true);
+  if (admission !== undefined || hadContinuityProvider) {
+    return <SealedListingQuestions admission={admission ?? null} listingId={props.listingId} listingSlug={props.listingSlug} />;
+  }
   return <ListingInquiryWidget key={props.listingId} {...props} />;
 }
 

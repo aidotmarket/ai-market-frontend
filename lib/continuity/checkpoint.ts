@@ -257,6 +257,8 @@ export function openCheckpoint(
       if (decoded.kind === 'respond') {
         const accountId = decoded.accountId ?? decoded.submission?.accountId;
         if (accountId !== undefined && accountId !== initialGrant.accountId) return { status: 'denied' };
+      } else if (decoded.accountId != null && decoded.accountId !== initialGrant.accountId) {
+        return { status: 'denied' };
       }
       if (decoded.revision < grant.minimumRevision) return { status: 'conflict' };
       if (now() >= deadline) return { status: 'expired' };
@@ -268,6 +270,7 @@ export function openCheckpoint(
     if (raw !== null) return { status: 'exists' };
     if (grant.minimumRevision > 0) return { status: 'conflict' };
     state = initialSnapshot(scope.kind);
+    if (state.kind === 'listing') state = { ...state, accountId: initialGrant.accountId };
     if (state.kind === 'respond' && initialGrant.accountId !== null) {
       state = { ...state, accountId: initialGrant.accountId };
     }
@@ -425,7 +428,7 @@ export function openCheckpoint(
     if (status !== 'active' || !snapshot) {
       return { status: status === 'active' ? 'conflict' : status };
     }
-    if ((action.type === 'bind-response' && action.accountId !== initialGrant.accountId)
+    if (((action.type === 'bind-response' || action.type === 'bind-listing') && action.accountId !== initialGrant.accountId)
       || (action.type === 'dispatch-response' && action.submission.accountId !== initialGrant.accountId)) {
       return { status: 'invalid-transition' };
     }
