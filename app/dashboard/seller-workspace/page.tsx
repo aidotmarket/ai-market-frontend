@@ -18,7 +18,7 @@ import SellerListingEditor from '@/components/seller-workspace/SellerListingEdit
 import SampleAmendmentEditor from '@/components/seller-workspace/SampleAmendmentEditor';
 import SavedListingEditor from '@/components/seller-workspace/SavedListingEditor';
 import VectoraizImport from '@/components/seller-workspace/VectoraizImport';
-import {SAMPLE_AMENDMENTS_DISABLED_MESSAGE} from '@/lib/listing-action-error';
+import {LIVE_SAMPLE_UNCHANGED_MESSAGE, SAMPLE_AMENDMENTS_DISABLED_MESSAGE, SAMPLE_DRAFT_COPY_REMOVED_MESSAGE} from '@/lib/listing-action-error';
 import {SellerListingDraftProvider} from '@/components/seller-workspace/SellerListingDraftStore';
 import { GuidedListingFlow, StepNext } from '@/components/seller-workspace/GuidedListingFlow';
 import SavedLicenseStep from '@/components/seller-workspace/SavedLicenseStep';
@@ -184,7 +184,7 @@ export default function SellerWorkspacePage() {
   const [view, setView] = useState<WorkspaceView>('storage');
   const [sampleDraftId, setSampleDraftId] = useState<string>();
   const [returnListingId, setReturnListingId] = useState<string>();
-  const [sampleNotice, setSampleNotice] = useState<'published' | 'disabled'>();
+  const [sampleNotice, setSampleNotice] = useState<'published' | 'disabled' | 'disabled-after-removal'>();
   useEffect(() => {
     const readLocation = () => {
       const id = new URLSearchParams(window.location.search).get('draft_id');
@@ -223,9 +223,9 @@ export default function SellerWorkspacePage() {
       if (mountedRef.current && revision === sampleCapabilitiesRead.current && isAuthSessionOwner(owner)) setCapabilities(current);
     } catch { /* The existing capability report remains authoritative until the next successful read. */ }
   }, []);
-  const hideSampleAmendments = () => {
+  const hideSampleAmendments = (draftCopyRemoved = false) => {
     if (sampleDraftId) returnFromAmendment();
-    setSampleNotice('disabled');
+    setSampleNotice(draftCopyRemoved ? 'disabled-after-removal' : 'disabled');
     setCapabilities(current => current ? {...current, sample_amendments: null} : current);
     void refreshSampleCapabilities();
   };
@@ -725,7 +725,10 @@ export default function SellerWorkspacePage() {
       <WorkspacePanel active={view === 'publish'}><GuidedPublishStep active={view === 'publish'} showSample={sampleFilesAvailable} /></WorkspacePanel>
       <WorkspacePanel active={view === 'listing'} showReloadOnError crashPanel={showSavedListing ? 'SavedListingEditor' : 'SellerListingEditor'}>{showSavedListing ? <SavedListingEditor active={view === 'listing'} assistant={capabilities.listing_assistant?.enabled && capabilities.listing_assistant.status === 'available' ? listingAssistant : undefined} /> : <SellerListingEditor active={view === 'listing'} assistant={capabilities?.master.enabled && capabilities.listing_assistant?.enabled && capabilities.listing_assistant.status === 'available' ? listingAssistant : undefined} />}</WorkspacePanel>
       <WorkspacePanel active={view === 'manage'}>
-        {sampleNotice && <p role="status" className="mb-3 text-sm text-green-900">{sampleNotice === 'published' ? 'Free sample updated.' : SAMPLE_AMENDMENTS_DISABLED_MESSAGE}</p>}
+        {sampleNotice && <p role="status" className="mb-3 text-sm text-green-900">
+          {sampleNotice === 'published' ? 'Free sample updated.' : SAMPLE_AMENDMENTS_DISABLED_MESSAGE}
+          {sampleNotice === 'disabled-after-removal' && ` ${SAMPLE_DRAFT_COPY_REMOVED_MESSAGE} ${LIVE_SAMPLE_UNCHANGED_MESSAGE}`}
+        </p>}
         <SellerPublications active={view === 'manage' && !showAmendment} refresh={publicationsRefresh}
         descriptionEdits={showSavedListing && !!capabilities?.sources?.enabled}
         sampleFilesAvailable={sampleFilesAvailable} sampleAmendmentsAvailable={sampleAmendmentsAvailable}

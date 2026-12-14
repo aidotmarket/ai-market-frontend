@@ -1,6 +1,6 @@
 'use client';
 import {DescribeListingAction} from './GuidedListingFlow';
-import {listingDraftError,sampleAmendmentError,sampleAmendmentErrorCode} from '@/lib/listing-action-error';
+import {listingDraftError,sampleAmendmentError,sampleAmendmentErrorCode,LIVE_SAMPLE_UNCHANGED_MESSAGE,SAMPLE_DRAFT_COPY_REMOVED_MESSAGE} from '@/lib/listing-action-error';
 import {authorityCode} from '@/lib/vectoraizHandoff';
 
 import { useEffect, useMemo, useRef, useState } from 'react';
@@ -102,21 +102,31 @@ export const SAMPLE_REFUSALS:Record<string,string>={
   sample_size_out_of_range:'This file is larger than the per-file sample limit. Choose a smaller file, or continue without a sample.',
   SAMPLE_UPLOAD_RATE:'Too many sample uploads were started. Please wait and try again.',
 };
+const EARLIER_SAMPLE_REMOVED_SUFFIX = '. The earlier sample file was removed.';
+
 export function sampleUploadRefusal(detail:unknown) {
   const raw=typeof detail==='string'?detail:'';
-  const bound=raw.match(/^(SAMPLE_[A-Z_]+)/)?.[1];
-  const indexed=raw.match(/^index \d+: (.+)$/)?.[1];
-  const key=bound ?? indexed ?? raw;
-  const code=Object.hasOwn(SAMPLE_REFUSALS,key)?(bound ?? (indexed ? raw : key)):'sample_upload_refused';
-  return {code,copy:SAMPLE_REFUSALS[key] ?? 'The sample upload was refused. Check the saved file and try again.'};
+  const removed = raw.endsWith(EARLIER_SAMPLE_REMOVED_SUFFIX);
+  const reason = removed ? raw.slice(0, -EARLIER_SAMPLE_REMOVED_SUFFIX.length) : raw;
+  const bound = reason.match(/^(SAMPLE_[A-Z_]+)/)?.[1];
+  const indexed = reason.match(/^index \d+: (.+)$/)?.[1];
+  const key = bound ?? indexed ?? reason;
+  const recognized = Object.hasOwn(SAMPLE_REFUSALS, key);
+  const code = recognized ? key : 'sample_upload_refused';
+  const copy = removed && key === 'sample_upload_refused' ? 'This repeated upload was previously refused.'
+    : recognized ? SAMPLE_REFUSALS[key] : 'The sample upload was refused. Check the saved file and try again.';
+  const disabled = reason === 'Not Found' || reason.toLowerCase() === 'sample_amendment_disabled';
+  return {code, copy, removed, disabled};
 }
 
 type AmendmentSampleControls = {
   draftId: string;
   onBusyChange: (busy: boolean) => void;
+  onSelectExisting: (indices: number[]) => Promise<void>;
   onUploaded: (index: number) => Promise<void>;
+  onUploadNeedsReload: (index: number) => void;
   onSourceChanged: () => void;
-  onDisabled: () => void;
+  onDisabled: (draftCopyRemoved?: boolean) => void;
 };
 
 export function FrozenWorkspaceSampleSelection({connection, source, indices, uploadedIndices, onSave, onVisibleChange, controls}: {
@@ -326,6 +336,28 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
     setSampleBusy(busy);
     amendment.onBusyChange(busy);
   };
+  const selectExistingSample = async (index: number) => {
+    if (!amendment || sampleBusyRef.current || confirmedSampleIndices.current.includes(index) ||
+        !sampleIndicesRef.current.includes(index)) return;
+    // Validate this file alongside the saved members. Other local choices
+    // stay in the editor until the seller explicitly saves them.
+    const next = [...confirmedSampleIndices.current, index].sort((a, b) => a - b);
+    setAmendmentBusy(true);
+    setSampleError(null);
+    try {
+      await amendment.onSelectExisting(next);
+      if (!mounted.current) return;
+      confirmedSampleIndices.current = next;
+    } catch (failure) {
+      if (!mounted.current) return;
+      const code = sampleAmendmentErrorCode(failure);
+      const fallback = 'We could not confirm an existing file for this choice. You can upload a local copy. If the draft changed, reload it before saving again.';
+      setSampleError(code === 'sample_selection_changed' ? fallback : sampleAmendmentError(failure, fallback));
+      if (code === 'sample_amendment_disabled') amendment.onDisabled();
+    } finally {
+      if (mounted.current) setAmendmentBusy(false);
+    }
+  };
   // Keep selected draft indices until the seller explicitly removes them.
   // The backend can verify retained assets even when the owner review cannot
   // resolve a connector proposal as a whole.
@@ -354,7 +386,7 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
     if(refusal){const message=sampleUploadRefusal(refusal);setSampleError(message.copy);return;}
     const next=[...sampleIndicesRef.current,index].sort((a,b)=>a-b);sampleIndicesRef.current=next;
     setSampleError(null);setSampleIndices(next);
-    if (amendment && sampleRowsRef.current[index]?.uploaded) {
+    if (amendment && (sampleRowsRef.current[index]?.uploaded || confirmedSampleIndices.current.includes(index))) {
       saveAmendmentSelection(next);
     } else {
       setSampleRows(rows=>({...rows,[index]:{progress:0,uploaded:false,error:null}}));
@@ -380,25 +412,27 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
       await saveSampleIndices(persisted);
     }catch(failure){
       if(!mounted.current||sourceVersionRef.current!==uploadEpoch)return;
-      const detail=axios.isAxiosError(failure)?failure.response?.data?.detail:undefined;
-      const uploadNotFound = !uploadConfirmed && axios.isAxiosError(failure) && failure.response?.status === 404;
+      const response = axios.isAxiosError(failure) ? failure.response : undefined;
+      const detail = response?.data?.detail;
+      const refusal = sampleUploadRefusal(detail);
+      const removed = !uploadConfirmed && refusal.removed;
+      const uploadNotFound = !uploadConfirmed && response?.status === 404;
       if (amendment && uploadNotFound && detail === 'Sample source not found') {
         setAmendmentBusy(false);
         amendment.onSourceChanged();
         return;
       }
       if (amendment && (sampleAmendmentErrorCode(failure) === 'sample_amendment_disabled' ||
-        (uploadNotFound && detail === 'Not Found'))) {
-        amendment.onDisabled();
+        (uploadNotFound && refusal.disabled))) {
+        amendment.onDisabled(removed);
         return;
       }
-      if(!amendment&&axios.isAxiosError(failure)&&failure.response?.status===404&&detail!=='Sample source not found'){
+      if (!amendment && !removed && uploadNotFound && detail !== 'Sample source not found') {
         setSampleError('Sample uploads are not enabled here yet. Your selected files are saved privately. Continue preparing your listing without a sample.');return;
       }
       if (!amendment) {
-        const response = axios.isAxiosError(failure) ? failure.response : undefined;
         const code = typeof detail === 'string' && ['FIRST_PARTY_SESSION_REQUIRED', 'BAD_ORIGIN', 'CSRF_REQUIRED'].includes(detail)
-          ? detail : sampleUploadRefusal(detail).code;
+          ? detail : refusal.code;
         console.error('Sample upload failed', {
           status: response?.status,
           code,
@@ -406,8 +440,23 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
         });
       }
       if (amendment && failure instanceof Error && failure.message === 'sample_selection_save_failed') return;
-      const copy=sampleAmendmentError(failure, sampleUploadRefusal(detail).copy);
-      setSampleRows(rows=>({...rows,[index]:{progress:0,uploaded:frozen && previouslySaved,error:copy}}));
+      const uncertain = !!amendment && !uploadConfirmed && axios.isAxiosError(failure) &&
+        (!response || response.status === 408 || response.status >= 500);
+      const refreshFailed = !!amendment && uploadConfirmed;
+      const needsReload = removed || uncertain || refreshFailed;
+      let copy = sampleAmendmentError(failure, refusal.copy);
+      if (removed) {
+        copy += ` ${SAMPLE_DRAFT_COPY_REMOVED_MESSAGE}${amendment ? ` ${LIVE_SAMPLE_UNCHANGED_MESSAGE}` : ''}`;
+      } else if (uncertain) {
+        copy = 'We could not confirm the sample upload outcome.';
+      } else if (refreshFailed) {
+        copy = 'The upload completed, but we could not verify the saved sample draft.';
+      }
+      if (needsReload && amendment) {
+        copy += ' Reload sample draft before continuing.';
+        amendment.onUploadNeedsReload(index);
+      }
+      setSampleRows(rows=>({...rows,[index]:{progress:0,uploaded:frozen && previouslySaved && !needsReload,error:copy}}));
     } finally { if (mounted.current) setAmendmentBusy(false); }
 
   };
@@ -423,9 +472,14 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
         {folderChoices.length>0 && <details><summary className="cursor-pointer text-sm font-medium text-indigo-700">Choose a subfolder</summary><ul className="mt-3 space-y-2">{folderChoices.map(prefix=><li key={prefix}><button type="button" disabled={resolving || savingSelection} onClick={()=>void selectFolder(prefix)} className={buttonClass}>Select folder {prefix}</button></li>)}</ul></details>}
         {resolving && <p role="status" className="text-sm text-gray-600">Checking the entire folder… {scanProgress.files.toLocaleString('en')} files found · {formatBytes(scanProgress.bytes)} so far. {scanWaiting?'Pausing briefly for the storage request limit; counting will continue automatically.':'Please wait for the complete count.'}</p>}
       </div>}
-      {sampleEnabled && <section aria-label="Workspace sample files" className="border-b border-gray-200 bg-indigo-50/40 p-5 space-y-2"><h3 className="font-semibold text-gray-900">Workspace sample files</h3><p className="text-sm text-gray-700">Tick up to {sampleLimits.max_files} saved objects, then upload a local copy of each one. Each file can be up to {formatBytes(sampleLimits.max_file_bytes)} and all sample files together can be up to {formatBytes(sampleLimits.max_total_bytes)}.</p><p className="text-xs text-gray-600">These are the documented sample limits. Only the basename, size and sample status become public.</p>{sampleSaveDeferred && <p role="status" className="text-sm text-gray-700">Your sample choices are unsaved. Remove or upload any unavailable copies, or reload the draft to check for saved changes.</p>}{sampleError&&<p role="alert" className="text-sm text-red-800">{sampleError}{sampleAlreadyPublished&&<> <StartAnotherListingAction/></>}</p>}</section>}
+      {sampleEnabled && <section aria-label="Workspace sample files" className="border-b border-gray-200 bg-indigo-50/40 p-5 space-y-2"><h3 className="font-semibold text-gray-900">Workspace sample files</h3><p className="text-sm text-gray-700">Tick up to {sampleLimits.max_files} saved objects, then {frozen ? 'use an existing file if available or upload a local copy.' : 'upload a local copy of each one.'} Each file can be up to {formatBytes(sampleLimits.max_file_bytes)} and all sample files together can be up to {formatBytes(sampleLimits.max_total_bytes)}.</p><p className="text-xs text-gray-600">These are the documented sample limits. Only the basename, size and sample status become public.</p>{sampleSaveDeferred && <p role="status" className="text-sm text-gray-700">Your sample choices are unsaved. Remove or upload any unavailable copies, or reload the draft to check for saved changes.</p>}{sampleError&&<p role="alert" className="text-sm text-red-800">{sampleError}{sampleAlreadyPublished&&<> <StartAnotherListingAction/></>}</p>}</section>}
       {error && <div role="alert" className="m-5 rounded-lg bg-red-50 p-4 text-sm text-red-800">Files could not be loaded. Check that the connection is still available.<button type="button" disabled={loading} onClick={() => cursor ? void loadMore() : setRetry((value) => value + 1)} className={`${buttonClass} ml-3`}>Try again</button></div>}
-      {filtered.length > 0 && <div className="overflow-x-auto"><table className="w-full text-left text-sm"><caption className="sr-only">Files in the selected storage connection</caption><thead className="bg-gray-50 text-xs text-gray-500"><tr><th scope="col" className="px-5 py-3">File</th><th scope="col" className="px-5 py-3">Format</th><th scope="col" className="px-5 py-3 text-right">Size</th>{sampleEnabled&&<th scope="col" className="px-5 py-3">Free sample</th>}</tr></thead><tbody className="divide-y divide-gray-100">{filtered.map((object) => {const sampleIndex=sampleIndexByIdentity.get(objectIdentity(object));const row=sampleIndex===undefined?undefined:sampleRows[sampleIndex];const sampleName=object.key.split('/').filter(Boolean).at(-1)??`File ${(sampleIndex??0)+1}`;return <tr key={objectIdentity(object)}><th scope="row" className="max-w-md break-all px-5 py-4 font-medium text-gray-900">{frozen ? object.key : <label className="flex items-start gap-3"><input type="checkbox" aria-label={`Select ${object.key}`} disabled={resolving || (selected.length >= MAX_SELECTION_FILES && !selectedIdentities.has(objectIdentity(object)))} checked={selectedIdentities.has(objectIdentity(object))} onChange={() => toggleSelection(object)} className="mt-0.5 h-4 w-4 shrink-0 accent-[#3F51B5]" /><span>{object.key}</span></label>}</th><td className="px-5 py-4 text-xs uppercase text-gray-600">{objectFormatLabel(object)}</td><td className="whitespace-nowrap px-5 py-4 text-right text-gray-600">{formatBytes(object.size)}</td>{sampleEnabled&&<td className="px-5 py-4">{sampleIndex===undefined?<span className="text-xs text-gray-500">Save this object first</span>:<div className="space-y-2"><label className="flex gap-2"><input type="checkbox" aria-label={`Offer ${sampleName} (file ${sampleIndex+1}) as free sample`} checked={sampleIndices.includes(sampleIndex)} disabled={sampleBusy} onChange={()=>toggleSample(sampleIndex)}/><span>Select</span></label>{sampleIndices.includes(sampleIndex)&&<><label className="block text-xs text-indigo-700">{row?.uploaded?'Replace uploaded copy':'Upload local copy'}<input type="file" disabled={sampleBusy} aria-label={`Upload sample ${sampleName} (file ${sampleIndex+1})`} className="block max-w-56 text-xs" onChange={event=>{const file=event.target.files?.[0];event.target.value='';if(file)void uploadSample(sampleIndex,file);}}/></label>{row&&row.progress>0&&<progress aria-label={`Upload progress ${sampleName} (file ${sampleIndex+1})`} value={row.progress} max={100}>{row.progress}%</progress>}{row?.uploaded&&<p role="status" className="text-xs text-green-800">{frozen && initialSampleIndices.includes(sampleIndex) ? 'Selected for review.' : 'Uploaded and saved for review.'}</p>}{row?.error&&<p role="alert" className="text-xs text-red-800">{row.error}</p>}</>}</div>}</td>}</tr>;})}</tbody></table></div>}
+      {filtered.length > 0 && <div className="overflow-x-auto"><table className="w-full text-left text-sm"><caption className="sr-only">Files in the selected storage connection</caption><thead className="bg-gray-50 text-xs text-gray-500"><tr><th scope="col" className="px-5 py-3">File</th><th scope="col" className="px-5 py-3">Format</th><th scope="col" className="px-5 py-3 text-right">Size</th>{sampleEnabled&&<th scope="col" className="px-5 py-3">Free sample</th>}</tr></thead><tbody className="divide-y divide-gray-100">{filtered.map((object) => {const sampleIndex=sampleIndexByIdentity.get(objectIdentity(object));const row=sampleIndex===undefined?undefined:sampleRows[sampleIndex];const sampleName=object.key.split('/').filter(Boolean).at(-1)??`File ${(sampleIndex??0)+1}`;return <tr key={objectIdentity(object)}><th scope="row" className="max-w-md break-all px-5 py-4 font-medium text-gray-900">{frozen ? object.key : <label className="flex items-start gap-3"><input type="checkbox" aria-label={`Select ${object.key}`} disabled={resolving || (selected.length >= MAX_SELECTION_FILES && !selectedIdentities.has(objectIdentity(object)))} checked={selectedIdentities.has(objectIdentity(object))} onChange={() => toggleSelection(object)} className="mt-0.5 h-4 w-4 shrink-0 accent-[#3F51B5]" /><span>{object.key}</span></label>}</th><td className="px-5 py-4 text-xs uppercase text-gray-600">{objectFormatLabel(object)}</td><td className="whitespace-nowrap px-5 py-4 text-right text-gray-600">{formatBytes(object.size)}</td>{sampleEnabled&&<td className="px-5 py-4">{sampleIndex===undefined?<span className="text-xs text-gray-500">Save this object first</span>:<div className="space-y-2"><label className="flex gap-2"><input type="checkbox" aria-label={`Offer ${sampleName} (file ${sampleIndex+1}) as free sample`} checked={sampleIndices.includes(sampleIndex)} disabled={sampleBusy} onChange={()=>toggleSample(sampleIndex)}/><span>Select</span></label>{sampleIndices.includes(sampleIndex)&&<><label className="block text-xs text-indigo-700">{row?.uploaded ? (frozen ? 'Replace sample copy' : 'Replace uploaded copy') : 'Upload local copy'}<input type="file" disabled={sampleBusy} aria-label={`Upload sample ${sampleName} (file ${sampleIndex+1})`} className="block max-w-56 text-xs" onChange={event=>{const file=event.target.files?.[0];event.target.value='';if(file)void uploadSample(sampleIndex,file);}}/></label>
+        {amendment && !row?.uploaded && !confirmedSampleIndices.current.includes(sampleIndex) &&
+          <button type="button" className={buttonClass} disabled={sampleBusy}
+            aria-label={`Use existing file for ${sampleName} (file ${sampleIndex+1})`}
+            onClick={() => void selectExistingSample(sampleIndex)}>Use existing file</button>}
+        {row&&row.progress>0&&<progress aria-label={`Upload progress ${sampleName} (file ${sampleIndex+1})`} value={row.progress} max={100}>{row.progress}%</progress>}{row?.uploaded&&<p role="status" className="text-xs text-green-800">{frozen ? 'Selected for review.' : 'Uploaded and saved for review.'}</p>}{row?.error&&<p role="alert" className="text-xs text-red-800">{row.error}</p>}</>}</div>}</td>}</tr>;})}</tbody></table></div>}
       {!loading && !error && filtered.length === 0 && <p className="p-8 text-center text-sm text-gray-500">{query ? 'No loaded files match your search.' : 'No files found in this connected folder.'}</p>}
       {loading && <p role="status" className="p-5 text-sm text-gray-600">Loading files…</p>}
       {cursor && !error && <div className="border-t border-gray-200 p-4 text-center"><button type="button" disabled={loading} onClick={loadMore} className={buttonClass}>Load more files</button></div>}
