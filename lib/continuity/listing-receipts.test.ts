@@ -26,11 +26,14 @@ const draftB = { scope, question: b.question, text: 'Can I see the schema?' };
 const turn = { kind: 'turn', ordinal: 1 } as const;
 const ready = (...receipts: ListingDeliveryReceipt[]) => ({ status: 'ready', scope, receipts }) as const;
 const unavailable = { status: 'unavailable' } as const;
+const checkpoint = { scope, credential: 'synthetic-credential', owner: 1, accountId: scope.accountId,
+  sessionGeneration: scope.sessionGeneration };
 
 function setup() {
   const reader = vi.fn<ListingReceiptReader>().mockResolvedValue(ready());
   const provider = createListingReceiptProvider(reader);
   const model = provider.bind(scope)!;
+  expect(model.verifyCheckpoint(checkpoint, scope)).toBe(true);
   return { reader, provider, model };
 }
 
@@ -61,9 +64,9 @@ describe('listing receipt provider', () => {
     const { reader, model } = setup();
     await model.refresh();
     const attempt = model.reserve(a, 'a-1')!;
-    expect(model.promote(a.question, turn.ordinal)).toBe(true);
-    expect(model.promote(b.question, turn.ordinal)).toBe(false);
-    expect(model.promote(a.question, 2)).toBe(false);
+    expect(model.promote(a.question, turn.ordinal, checkpoint)).toBe(true);
+    expect(model.promote(b.question, turn.ordinal, checkpoint)).toBe(false);
+    expect(model.promote(a.question, 2, checkpoint)).toBe(false);
     expect(model.read(turn)).toEqual({ outcome: 'pending', canIssue: false });
     expect(model.reserve(turn, 'duplicate')).toBeNull();
     reader.mockResolvedValue(ready({ attempt, outcome: 'pending' }));
@@ -104,7 +107,7 @@ describe('listing receipt provider', () => {
 
     expect(model.read(ambiguous)).toEqual({ outcome: 'none', canIssue: false });
     expect(model.reserve(ambiguous, 'duplicate')).toBeNull();
-    expect(model.promote(a.question, turn.ordinal, { ...scope, sellerId: 'other-seller' })).toBe(false);
+    expect(model.promote(a.question, turn.ordinal, checkpoint, { ...scope, sellerId: 'other-seller' })).toBe(false);
     expect(model.reserve(independent, attempt.commandId)).toBeNull();
     expect(model.turnAssociation(independent.ordinal, independent.draftRevisions)).toBe('unlinked');
     const fresh = model.reserve(independent, 'independent-issue');
@@ -172,7 +175,7 @@ describe('listing receipt provider', () => {
     await model.refresh();
     expect(model.read(restoredA)).toEqual({ outcome: 'held', canIssue: false });
     expect(model.reserve(restoredA, 'a-2')).toBeNull();
-    expect(model.promote(a.question, turn.ordinal)).toBe(true);
+    expect(model.promote(a.question, turn.ordinal, checkpoint)).toBe(true);
     reader.mockResolvedValueOnce(ready({ attempt, outcome: 'held' }));
     await model.refresh(draftA);
     expect(model.retainedDrafts(b.question.draftRevision)).toEqual([]);
@@ -295,7 +298,7 @@ describe('listing receipt provider', () => {
     model.subscribe(listener);
     await model.refresh();
     const attempt = model.reserve(a, 'a-1')!;
-    model.promote(a.question, turn.ordinal);
+    model.promote(a.question, turn.ordinal, checkpoint);
     let resolveOld!: (result: ReturnType<typeof ready>) => void;
     reader.mockReturnValueOnce(new Promise((resolve) => { resolveOld = resolve; }));
     const oldRead = model.refresh();
@@ -309,10 +312,32 @@ describe('listing receipt provider', () => {
     for (const binding of [model, other, rebound]) {
       expect(binding.read(turn)).toEqual({ outcome: 'none', canIssue: false });
       expect(binding.reserve(a, 'duplicate')).toBeNull();
+      expect(binding.promote(a.question, turn.ordinal, checkpoint)).toBe(false);
     }
     await rebound.refresh();
     expect(rebound.read(a)).toEqual({ outcome: 'none', canIssue: true });
     expect(provider.bind(null)).toBeNull();
     expect(rebound.read(a)).toEqual({ outcome: 'none', canIssue: false });
+  });
+
+  it('only promotes through the verified checkpoint and receipt scope', () => {
+    const { model } = setup();
+    const wrongSeller = { ...scope, sellerId: 'other-seller' };
+    const wrongCheckpoints = [
+      { ...checkpoint, credential: 'other-credential' },
+      { ...checkpoint, owner: 2 },
+      { ...checkpoint, accountId: null },
+      { ...checkpoint, sessionGeneration: 'old-session' },
+      { ...checkpoint, scope: { ...scope, flowId: 'other-flow' } },
+    ];
+    for (const wrong of wrongCheckpoints) {
+      expect(model.verifyCheckpoint(wrong, scope)).toBe(false);
+      expect(model.promote(a.question, turn.ordinal, wrong)).toBe(false);
+    }
+    expect(model.verifyCheckpoint(checkpoint, wrongSeller)).toBe(false);
+    expect(model.promote(a.question, turn.ordinal, checkpoint, wrongSeller)).toBe(false);
+    expect(model.turnAssociation(turn.ordinal)).toBe('unresolved');
+    expect(model.promote(a.question, turn.ordinal, checkpoint)).toBe(true);
+    expect(model.turnAssociation(turn.ordinal)).toBe('linked');
   });
 });

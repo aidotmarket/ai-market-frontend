@@ -2,10 +2,20 @@
 
 import { createContext } from 'react';
 import type { FlowScope } from './checkpoint';
+import { sameListingScope } from './listing-contact';
 
-export type ListingReceiptScope = Readonly<Extract<FlowScope, { kind: 'listing' }> & {
+type ListingScope = Extract<FlowScope, { kind: 'listing' }>;
+export type ListingReceiptScope = Readonly<ListingScope & {
   sellerId: string;
   accountId: string;
+  sessionGeneration: string;
+}>;
+
+type ListingReceiptCheckpoint = Readonly<{
+  scope: ListingScope;
+  credential: string;
+  owner: number;
+  accountId: string | null;
   sessionGeneration: string;
 }>;
 
@@ -52,7 +62,13 @@ export interface ListingReceiptModel {
   refresh(draft?: MatchedListingDraft): Promise<void>;
   retainedDrafts(currentDraftRevision: number): readonly RetainedDraft[];
   turnAssociation(ordinal: number, draftRevisions?: ListingTurnDraftRevisions): 'linked' | 'unlinked' | 'unresolved';
-  promote(question: ListingReceiptQuestion, turnOrdinal: number, draftScope?: ListingReceiptScope): boolean;
+  matchesCheckpoint(checkpoint: ListingReceiptCheckpoint, adapterScope: ListingReceiptScope): boolean;
+  /** Record the checkpoint only while its adapter and this owner are present together. */
+  verifyCheckpoint(checkpoint: ListingReceiptCheckpoint, adapterScope: ListingReceiptScope): boolean;
+  promote(
+    question: ListingReceiptQuestion, turnOrdinal: number,
+    checkpoint: ListingReceiptCheckpoint, adapterScope?: ListingReceiptScope,
+  ): boolean;
   /** Call only on explicit, independently authorized issuance. Reserves once
    * in this owner. The caller supplies a fresh, server-compatible command ID. */
   reserve(selection: ListingReceiptSelection, commandId: string, draft?: MatchedListingDraft): ListingDeliveryAttempt | null;
@@ -63,8 +79,7 @@ export interface ListingReceiptModel {
 export const ListingReceiptContinuity = createContext<ListingReceiptModel | null>(null);
 
 function sameScope(a: ListingReceiptScope, b: ListingReceiptScope) {
-  return a.visitId === b.visitId && a.generation === b.generation && a.flowId === b.flowId
-    && a.destination === b.destination && a.resourceId === b.resourceId && a.sellerId === b.sellerId
+  return sameListingScope(a, b) && a.sellerId === b.sellerId
     && a.accountId === b.accountId && a.sessionGeneration === b.sessionGeneration;
 }
 
@@ -91,6 +106,15 @@ function createBinding(scope: ListingReceiptScope, readReceipts: ListingReceiptR
   let latestRead = 0;
   let ready = false;
   let active = true;
+  let verifiedCheckpoint: Pick<ListingReceiptCheckpoint, 'credential' | 'owner' | 'accountId'> | undefined;
+
+  function matchesCheckpoint(checkpoint: ListingReceiptCheckpoint, adapterScope?: ListingReceiptScope) {
+    return active && sameListingScope(scope, checkpoint.scope) && scope.sessionGeneration === checkpoint.sessionGeneration
+      && (checkpoint.accountId === null || scope.accountId === checkpoint.accountId)
+      && (!adapterScope || sameScope(scope, adapterScope))
+      && (!verifiedCheckpoint || (verifiedCheckpoint.credential === checkpoint.credential
+        && verifiedCheckpoint.owner === checkpoint.owner && verifiedCheckpoint.accountId === checkpoint.accountId));
+  }
 
   function publish() {
     version += 1;
@@ -215,8 +239,15 @@ function createBinding(scope: ListingReceiptScope, readReceipts: ListingReceiptR
       if (readNumber === latestRead) ready = valid;
       publish();
     },
-    promote(question, turnOrdinal, draftScope) {
-      if (!active || (draftScope && !sameScope(scope, draftScope)) || !linkTurn(question, turnOrdinal)) return false;
+    matchesCheckpoint,
+    verifyCheckpoint(checkpoint, adapterScope) {
+      if (!matchesCheckpoint(checkpoint, adapterScope)) return false;
+      const { credential, owner, accountId } = checkpoint;
+      verifiedCheckpoint = { credential, owner, accountId };
+      return true;
+    },
+    promote(question, turnOrdinal, checkpoint, adapterScope) {
+      if (!verifiedCheckpoint || !matchesCheckpoint(checkpoint, adapterScope) || !linkTurn(question, turnOrdinal)) return false;
       publish();
       return true;
     },
@@ -250,6 +281,7 @@ function createBinding(scope: ListingReceiptScope, readReceipts: ListingReceiptR
     model,
     retire() {
       active = false;
+      verifiedCheckpoint = undefined;
       receipts.clear();
       retained.clear();
       turns.clear();

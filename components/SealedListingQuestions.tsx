@@ -8,8 +8,8 @@ import ListingSellerContact from '@/components/ListingSellerContact';
 import { authSessionOwner, isAuthSessionOwner, subscribeAuthSessionOwner } from '@/lib/auth-session-owner';
 import { MAX_CHECKPOINT_BYTES } from '@/lib/continuity/checkpoint';
 import { openListingCheckpoint, type ListingAdmission } from '@/lib/continuity/listing';
-import { matchedListingDraft, sameListingScope } from '@/lib/continuity/listing-contact';
-import { ListingReceiptContinuity, type ListingReceiptModel, type ListingReceiptScope } from '@/lib/continuity/listing-receipts';
+import { listingDraftQuestion, matchedListingDraft, sameListingScope } from '@/lib/continuity/listing-contact';
+import { ListingReceiptContinuity, type ListingReceiptModel } from '@/lib/continuity/listing-receipts';
 import type { Action, Snapshot } from '@/lib/continuity/state';
 import { anonymousAllAIResources, isAnonymousSafeOutcome, type AnonymousAllAILocale } from '@/lib/i18n/anonymous-allai';
 import { listingContactResources } from '@/lib/i18n/listing-contact';
@@ -55,7 +55,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
   const [view, setView] = useState<View>({ snapshot: null });
   const [contactSource, setContactSource] = useState<ContactSource | null>(null);
   const previousBinding = useRef<Binding>(null);
-  const promotionOwner = useRef<{ binding: Binding; receipts: ListingReceiptModel; scope: ListingReceiptScope }>(null);
+  const lastReceiptOwner = useRef<ListingReceiptModel>(null);
   const suspendedAdmissions = useRef(new WeakSet<ListingAdmission>());
   const controls = useRef<{
     accept: (action: Action) => ListingSnapshot | null;
@@ -326,22 +326,20 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
   const lastTurn = snapshot?.turns.at(-1);
   const pending = lastTurn?.result.kind === 'pending';
   const supplied = admission?.sellerContact;
-  const scopedAdapter = snapshot && binding && supplied
-    && supplied.accountId === accountId && (accountId === null || supplied.scope.accountId === accountId)
-    && supplied.scope.sessionGeneration === binding.sessionGeneration
-    && sameListingScope(supplied.scope, binding.scope) ? supplied : null;
-  const adapter = scopedAdapter?.receipts === receiptOwner ? scopedAdapter : null;
+  const adapter = snapshot && binding && supplied && supplied.accountId === accountId
+    && supplied.receipts === receiptOwner && receiptOwner.matchesCheckpoint(binding, supplied.scope) ? supplied : null;
   const receipts = adapter?.receipts;
   const receiptVersion = receipts?.getVersion ?? inactiveVersion;
   useSyncExternalStore(receipts?.subscribe ?? subscribeInactive, receiptVersion, receiptVersion);
 
   useLayoutEffect(() => {
+    if (receiptOwner && receiptOwner !== lastReceiptOwner.current) lastReceiptOwner.current = null;
     if (!adapter || !binding) return;
     const current = controls.current?.current(binding);
-    if (!current) return;
-    promotionOwner.current = { binding, receipts: adapter.receipts, scope: adapter.scope };
+    if (!current || !adapter.receipts.verifyCheckpoint(binding, adapter.scope)) return;
+    lastReceiptOwner.current = adapter.receipts;
     if (adapter.accountId !== null) void adapter.receipts.refresh(matchedListingDraft(current, adapter.scope));
-  }, [adapter, binding]);
+  }, [adapter, binding, receiptOwner]);
 
   const retainedDrafts = snapshot && receipts ? receipts.retainedDrafts(snapshot.draftRevision) : [];
   const retained = contactSource?.kind === 'retained'
@@ -373,16 +371,11 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
 
   function askAllAI() {
     controls.current?.ask(locale, (before, ordinal) => {
-      const last = promotionOwner.current;
-      // Keep using the verified owner for this local association when contact
-      // is temporarily withdrawn within the same checkpoint and session.
-      if (last && binding && (!receiptOwner || receiptOwner === last.receipts)
-        && (!supplied || scopedAdapter?.receipts === last.receipts)
-        && last.binding.credential === binding.credential && last.binding.owner === binding.owner
-        && last.binding.accountId === binding.accountId && last.binding.sessionGeneration === binding.sessionGeneration
-        && sameListingScope(last.binding.scope, binding.scope)) {
-        const draft = matchedListingDraft(before, last.scope);
-        last.receipts.promote(draft.question, ordinal, draft.scope);
+      // The verified checkpoint lives with the owner, including across widget
+      // remounts. The ref covers temporary context withdrawal on this mount.
+      const model = receiptOwner ?? lastReceiptOwner.current;
+      if (model && binding && (!supplied || (supplied.receipts === model && supplied.accountId === binding.accountId))) {
+        model.promote(listingDraftQuestion(before.draftRevision), ordinal, binding, supplied?.scope);
       }
       setContactSource(source => source?.kind === 'draft' ? { kind: 'turn', ordinal } : source);
     });

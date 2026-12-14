@@ -1,5 +1,5 @@
 import type { FlowScope } from './checkpoint';
-import type { ListingDeliveryAttempt, ListingReceiptModel, ListingReceiptScope, MatchedListingDraft } from './listing-receipts';
+import type { ListingDeliveryAttempt, ListingReceiptModel, ListingReceiptQuestion, ListingReceiptScope, MatchedListingDraft } from './listing-receipts';
 import type { Snapshot } from './state';
 
 type ListingScope = Extract<FlowScope, { kind: 'listing' }>;
@@ -49,7 +49,10 @@ export function sameListingScope(a: ListingScope, b: ListingScope) {
     && a.visitId === b.visitId && a.generation === b.generation && a.flowId === b.flowId;
 }
 
+export function listingDraftQuestion(draftRevision: number): ListingReceiptQuestion {
+  return { id: `draft:${draftRevision}`, draftRevision };
+}
+
 export function matchedListingDraft(snapshot: Snapshot<'listing'>, scope: ListingReceiptScope): MatchedListingDraft {
-  const { draftRevision } = snapshot;
-  return { scope, question: { id: `draft:${draftRevision}`, draftRevision }, text: snapshot.draft.question };
+  return { scope, question: listingDraftQuestion(snapshot.draftRevision), text: snapshot.draft.question };
 }

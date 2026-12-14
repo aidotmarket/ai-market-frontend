@@ -44,12 +44,13 @@ export default function ListingSellerContact({ id, adapter, target, locale, stil
   const association = turnAssociation();
   const unresolvedOrDelivered = receipt.outcome === 'pending' || receipt.outcome === 'unknown' || receipt.outcome === 'delivered';
   const canAct = association !== 'unresolved' && canStart(availability) && (!signedIn || receipt.canIssue);
-  const status = association === 'unresolved' || (reservationRejected && canStart(availability) && !unresolvedOrDelivered)
+  const status = association === 'unresolved'
     ? 'unavailable'
     : receipt.outcome !== 'none' ? receipt.outcome
-      : availability === 'pending' ? signedIn ? 'contactPending' : 'authPending'
-        : availability !== 'ready' ? availability
-          : signedIn && !receipt.canIssue && text.trim() ? 'unavailable' : null;
+      : reservationRejected && canStart(availability) ? 'unavailable'
+        : availability === 'pending' ? signedIn ? 'contactPending' : 'authPending'
+          : availability !== 'ready' ? availability
+            : signedIn && !receipt.canIssue && text.trim() ? 'unavailable' : null;
 
   // The parent keys this panel by the exact selection. Leaving it disarms
   // unfinished auth and drops the form's transient email and mode.

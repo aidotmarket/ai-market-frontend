@@ -267,10 +267,16 @@ describe('inline listing seller contact', () => {
     expect(replacement.send).not.toHaveBeenCalled();
   });
 
+  const withdrawalCases = [
+    ['adapter', 'same mount'], ['receipt owner', 'same mount'],
+    ['adapter', 'before Ask'], ['adapter then owner', 'before Ask'], ['owner then adapter', 'before Ask'],
+    ['adapter', 'after Ask'], ['receipt owner', 'after Ask'],
+    ['adapter then owner', 'after Ask'], ['owner then adapter', 'after Ask'],
+  ] as const;
+
   it.each((['pending', 'unknown'] as const).flatMap(outcome =>
-    (['adapter', 'receipt owner', 'both'] as const).flatMap(dependency => [false, true].map(remount =>
-      [outcome, dependency, remount] as const))))(
-    'promotes a %s draft when Ask allAI runs without %s (remount: %s)', async (outcome, dependency, remount) => {
+    withdrawalCases.map(([withdrawal, remount]) => [outcome, withdrawal, remount] as const)))(
+    'promotes a %s draft through %s withdrawal with remount timing %s', async (outcome, withdrawal, remount) => {
       const f = fixture();
       if (outcome === 'unknown') f.send.mockRejectedValueOnce(new Error('Synthetic lost acknowledgement'));
       const reserve = vi.spyOn(f.model, 'reserve');
@@ -284,15 +290,26 @@ describe('inline listing seller contact', () => {
       expect(status()).toBe(copy[outcome]);
 
       const restored = f.restore();
-      const withdrawn = dependency === 'receipt owner' ? restored : { ...restored, sellerContact: undefined };
-      view.rerender(widget(withdrawn, dependency === 'adapter' ? f.model : null));
+      const withdrawn = { ...restored, sellerContact: undefined };
+      const ownerFirst = withdrawal === 'receipt owner' || withdrawal === 'owner then adapter';
+      view.rerender(ownerFirst ? widget(restored, null) : widget(withdrawn, f.model));
       expect(screen.queryByRole('region', { name: copy.question })).toBeNull();
+      if (withdrawal === 'adapter then owner' || withdrawal === 'owner then adapter') {
+        view.rerender(widget(withdrawn, null));
+      }
+      if (remount === 'before Ask') {
+        view.unmount();
+        view = render(widget(withdrawn, f.model));
+      }
+      expect(screen.queryByRole('region', { name: copy.question })).toBeNull();
+      expect(questionInput().value).toBe(exact);
       click('Ask allAI');
       await settle();
       expect(f.streamQuestion).toHaveBeenCalledTimes(1);
+      expect(questionInput().readOnly).toBe(false);
       edit(other);
       f.reader.mockResolvedValue(f.ready({ attempt, outcome }));
-      if (remount) {
+      if (remount === 'after Ask') {
         view.unmount();
         view = render(widget(restored, f.model));
       } else {
@@ -333,11 +350,12 @@ describe('inline listing seller contact', () => {
     const [, attempt] = f.send.mock.calls[0];
     expect(attempt.question).toEqual({ id: 'draft:3', draftRevision: 3 });
 
-    view.rerender(widget({ ...f.restore(), sellerContact: undefined }, null));
+    view.unmount();
+    const remounted = render(widget({ ...f.restore(), sellerContact: undefined }, f.model));
     click('Ask allAI');
     await settle();
     f.reader.mockResolvedValue(f.ready({ attempt, outcome: 'delivered' }));
-    view.rerender(widget(f.restore(), f.model));
+    remounted.rerender(widget(f.restore(), f.model));
     await settle();
     selectTurn(0);
     expect(panelQuestion()).toBe(exact);
@@ -350,45 +368,53 @@ describe('inline listing seller contact', () => {
     expect(f.send).toHaveBeenCalledTimes(1);
   });
 
-  it('blocks an ambiguous history send after owner replacement until readback links the original receipt', async () => {
-    const f = fixture();
-    const view = render(widget(f.admission, f.model));
-    await settle();
-    edit(exact);
-    click(copy.contact);
-    click(copy.send);
-    const [, attempt] = f.send.mock.calls[0];
-    click('Ask allAI');
-    await settle();
-    edit(exact);
-    click('Ask allAI');
-    await settle();
-    edit(other);
-    view.unmount();
+  it.each(['replacement owner', 'mismatched seller'] as const)(
+    'blocks an ambiguous history send after remount with a %s until readback links the receipt', async mismatch => {
+      const f = fixture();
+      const view = render(widget(f.admission, f.model));
+      await settle();
+      edit(exact);
+      click(copy.contact);
+      click(copy.send);
+      const [, attempt] = f.send.mock.calls[0];
+      view.unmount();
 
-    const replacement = binding(buyer);
-    const reserve = vi.spyOn(replacement.model, 'reserve');
-    replacement.reader.mockResolvedValue(replacement.ready({ attempt, outcome: 'delivered' }));
-    render(widget(f.restore(replacement.adapter), replacement.model));
-    await settle();
-    selectTurn(0);
-    expect(panelQuestion()).toBe(exact);
-    const ambiguousSend = sendButton();
-    if (ambiguousSend) fireEvent.click(ambiguousSend);
-    expect(reserve).not.toHaveBeenCalled();
-    expect(status()).toBe(copy.unavailable);
-    expect(sendButton()?.disabled ?? true).toBe(true);
-    selectTurn(1);
-    expect(panelQuestion()).toBe(exact);
-    expect(status()).toBeUndefined();
-    expect(sendButton()?.disabled).toBe(false);
-    selectTurn(0);
-    await report(replacement, { attempt, turnOrdinal: 1, outcome: 'delivered' });
-    expect(status()).toBe(copy.delivered);
-    expect(sendButton()).toBeNull();
-    expect(questionInput().value).toBe(other);
-    expect(replacement.send).not.toHaveBeenCalled();
-  });
+      const restored = mismatch === 'replacement owner' ? binding(buyer) : f;
+      const reserve = vi.spyOn(restored.model, 'reserve');
+      await report(restored, { attempt, outcome: 'delivered' });
+      const incomplete = mismatch === 'replacement owner'
+        ? { ...f.restore(), sellerContact: undefined }
+        : f.restore({ ...f.adapter, scope: { ...f.scope, sellerId: 'different-seller' } });
+      const remounted = render(widget(incomplete, restored.model));
+      expect(screen.queryByRole('button', { name: copy.contact })).toBeNull();
+      click('Ask allAI');
+      await settle();
+      edit(exact);
+      click('Ask allAI');
+      await settle();
+      edit(other);
+
+      remounted.rerender(widget(f.restore(restored.adapter), restored.model));
+      await settle();
+      selectTurn(0);
+      expect(panelQuestion()).toBe(exact);
+      const ambiguousSend = sendButton();
+      if (ambiguousSend) fireEvent.click(ambiguousSend);
+      expect(reserve).not.toHaveBeenCalled();
+      expect(status()).toBe(copy.unavailable);
+      expect(sendButton()?.disabled ?? true).toBe(true);
+      selectTurn(1);
+      expect(panelQuestion()).toBe(exact);
+      expect(status()).toBeUndefined();
+      expect(sendButton()?.disabled).toBe(false);
+      selectTurn(0);
+      await report(restored, { attempt, turnOrdinal: 1, outcome: 'delivered' });
+      expect(status()).toBe(copy.delivered);
+      expect(sendButton()).toBeNull();
+      expect(questionInput().value).toBe(other);
+      expect(f.send).toHaveBeenCalledTimes(1);
+      if (restored !== f) expect(restored.send).not.toHaveBeenCalled();
+    });
 
   it('shows a signed-in waiting status when there is no receipt', async () => {
     const f = fixture();
@@ -416,6 +442,24 @@ describe('inline listing seller contact', () => {
     click(copy.send);
     expect(status()).toBe(copy.pending);
     expect(f.send).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['held', 'failed'] as const)('shows authoritative %s after a rejected reservation', async outcome => {
+    const f = fixture();
+    const occupied = { question: { id: 'draft:9', draftRevision: 9 }, number: 1, commandId: 'synthetic-command-1' };
+    f.reader.mockResolvedValue(f.ready({ attempt: occupied, outcome: 'delivered' }));
+    render(widget(f.admission, f.model));
+    await settle();
+    edit(exact);
+    click(copy.contact);
+    click(copy.send);
+    expect(status()).toBe(copy.unavailable);
+    const attempt = { question: { id: 'draft:1', draftRevision: 1 }, number: 1, commandId: 'original-issue' };
+    await report(f, { attempt, outcome });
+    expect(status()).toBe(copy[outcome]);
+    expect(sendButton()?.disabled).toBe(false);
+    expect(panelQuestion()).toBe(exact);
+    expect(f.send).not.toHaveBeenCalled();
   });
 
   it.each(['google', 'email-signup', 'sign-in'] as const)('starts %s only on explicit consent and disarms on remount', async kind => {
