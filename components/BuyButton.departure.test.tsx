@@ -279,6 +279,55 @@ describe.each([false, true])('direct checkout refusals, domain=%s', domain => {
     if (domain) expect(mocks.checkout.mock.calls[1][3]).toEqual({ checkoutRequestId: freshId });
   });
 
+  it.each(['absent', 'created'])('requires a listing return after token renewal with a %s purchase result', async result => {
+    mocks.realToast = true;
+    mocks.checkout.mockRejectedValueOnce(refusal('CHECKOUT_REVIEW_REQUIRED'))
+      .mockResolvedValueOnce({ checkout_url: 'https://checkout.stripe.com/c/pay/synthetic' });
+    const mounted = await mount(domain, version);
+    await buy(domain);
+
+    const assertReturnRequired = () => {
+      expect(screen.getAllByRole('alert')).toHaveLength(1);
+      expect(screen.getByRole('link', { name: 'Review the current listing' }).getAttribute('href')).toBe('/listings/listing');
+      expect(screen.queryByLabelText('Typed full name')).toBeNull();
+      expect(screen.queryByRole('checkbox', { name: 'Confirm licence authority' })).toBeNull();
+      expect(screen.queryByRole('button', { name: /Accept and|Buy Now|Retry checkout/ })).toBeNull();
+      expect(mocks.checkout).toHaveBeenCalledOnce();
+    };
+    assertReturnRequired();
+
+    const orders = result === 'created' ? [{ id: 'old-order', listing_id: props.listingId, status: 'created' }] : [];
+    const replacement = deferred<typeof orders>();
+    mocks.orders.mockClear();
+    mocks.orders.mockReturnValueOnce(replacement.promise).mockResolvedValue(orders);
+    mocks.state.token = 'synthetic-renewal';
+    await mounted.change();
+    expect(mocks.orders).toHaveBeenCalledExactlyOnceWith({ limit: 100, offset: 0 });
+    assertReturnRequired();
+    await act(async () => replacement.resolve(orders));
+    assertReturnRequired();
+
+    mounted.unmount();
+    await mount(domain, { ...version, price: 25 });
+    const confirmButton = screen.getByRole<HTMLButtonElement>('button', { name: 'Accept and check checkout' });
+    expect(screen.getByLabelText<HTMLInputElement>('Typed full name').value).toBe('');
+    expect(screen.getByRole<HTMLInputElement>('checkbox', { name: 'Confirm licence authority' }).checked).toBe(false);
+    expect(confirmButton.disabled).toBe(true);
+    fireEvent.click(confirmButton);
+    expect(mocks.checkout).toHaveBeenCalledOnce();
+
+    vi.mocked(crypto.randomUUID).mockReturnValueOnce(freshId);
+    await buy(domain, 'Synthetic New Signer');
+    expect(mocks.checkout).toHaveBeenCalledTimes(2);
+    expect(mocks.checkout.mock.calls[1].slice(0, 3)).toEqual([
+      props.listingId, version.versionId, { ...mocks.checkout.mock.calls[0][2], typed_name: 'Synthetic New Signer' },
+    ]);
+    if (domain) {
+      expect(mocks.checkout.mock.calls[1][3]).toEqual({ checkoutRequestId: freshId });
+      expect(mocks.checkout.mock.calls[1][3]).not.toEqual(mocks.checkout.mock.calls[0][3]);
+    }
+  });
+
   it('discards a pending confirmation if the price changes during fresh review', async () => {
     const terms = deferred<{ accepted: boolean }>();
     mocks.terms.mockResolvedValueOnce({ accepted: true }).mockReturnValueOnce(terms.promise);
@@ -1009,6 +1058,12 @@ it('keeps an operator-blocked replay when a different version publishes a depart
   expect(readDirectCheckoutRefusal(listingKey())).toBe('CHECKOUT_REVIEW_REQUIRED');
   expect(readCheckoutReplay(directKey, false)).toEqual(olderReplay);
   expect(readCheckoutReplay(checkoutReplayKey('buyer-a', props.listingId, 'v2'), false)).toBeNull();
+  expect(olderUi.getAllByRole('alert')).toHaveLength(1);
+  expect(olderUi.getByRole('alert').textContent).toBe('This purchase requires operator reconciliation. Keep this checkout for recovery.');
+  expect(blockedRetry().disabled).toBe(true);
+
+  mocks.state.token = 'synthetic-renewal';
+  await older.change();
   expect(olderUi.getAllByRole('alert')).toHaveLength(1);
   expect(olderUi.getByRole('alert').textContent).toBe('This purchase requires operator reconciliation. Keep this checkout for recovery.');
   expect(blockedRetry().disabled).toBe(true);

@@ -58,7 +58,7 @@ type PurchaseLookup = ReturnType<typeof createScopedPurchaseLookup>;
 type PurchaseResult = ReturnType<PurchaseLookup['getResult']>;
 
 interface DirectCheckoutGuidance {
-  lookup: PurchaseLookup;
+  listingKey: string;
   code: DirectCheckoutGuidanceCode;
   reviewAllowed: boolean;
 }
@@ -123,12 +123,12 @@ export default function BuyButton({
   const lookup = useMemo(() => purchaseScope ? createScopedPurchaseLookup() : null, [purchaseScope]);
   const [scopedResult, setScopedResult] = useState<{ lookup: PurchaseLookup; result: PurchaseResult } | null>(null);
   const purchaseResult = scopedResult?.lookup === lookup ? scopedResult.result : undefined;
-  const directRefusal = listingRefusal?.lookup === lookup ? listingRefusal : null;
-  const reviewReady = directRefusal?.reviewAllowed && lookupAllowsReview(purchaseResult);
-  const checkingPurchase = directBuyer ? purchaseResult?.kind === 'pending' : checkingHandoffPurchase;
   const requestIdentity = checkoutReplayKey(buyerId, listingId, versionId, handoffToken);
   // The earlier order can still affect checkout when the listing selects a newer version.
   const listingRefusalKey = checkoutReplayKey(buyerId, listingId);
+  const directRefusal = lookup && listingRefusal?.listingKey === listingRefusalKey ? listingRefusal : null;
+  const reviewReady = directRefusal?.reviewAllowed && lookupAllowsReview(purchaseResult);
+  const checkingPurchase = directBuyer ? purchaseResult?.kind === 'pending' : checkingHandoffPurchase;
   const termsParty = JSON.stringify(getTermsPartyContext(user));
   // Only committed context changes retire work; object/token refresh and field edits do not.
   const visitContext = JSON.stringify([requestIdentity, isAuthenticated, isOwner, domainEnabled, termsParty]);
@@ -191,8 +191,13 @@ export default function BuyButton({
     activeLookup.current = lookup;
     lookup.setScope(purchaseScope);
     const code = readDirectCheckoutRefusal(listingRefusalKey);
-    // A return to the listing can begin review once the purchase check completes.
-    setDirectRefusal(code ? { lookup, code, reviewAllowed: code === 'CHECKOUT_REVIEW_REQUIRED' } : null);
+    setDirectRefusal(previous => {
+      if (!code) return null;
+      // Renewal refreshes purchase history while the mounted listing still awaits a return.
+      const awaitingReturn = previous?.listingKey === listingRefusalKey
+        && previous.code === 'CHECKOUT_REVIEW_REQUIRED' && !previous.reviewAllowed;
+      return { listingKey: listingRefusalKey, code, reviewAllowed: code === 'CHECKOUT_REVIEW_REQUIRED' && !awaitingReturn };
+    });
     void checkPurchase(lookup);
     return () => {
       activeLookup.current = null;
@@ -227,7 +232,7 @@ export default function BuyButton({
         lookup.setScope(purchaseScope);
         setScopedResult({ lookup, result: lookup.getResult() });
         resetDirectConsent();
-        setDirectRefusal({ lookup, code: guidance, reviewAllowed: false });
+        setDirectRefusal({ listingKey, code: guidance, reviewAllowed: false });
       } else if (retiresCurrentReplay && replayKey === requestIdentity) {
         resetDirectConsent();
       }
