@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 // Isolated component tests for hosted CI. No preview fixtures or live transports.
 import React, { Profiler, StrictMode } from 'react';
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AxiosError } from 'axios';
 import BuyButton from './BuyButton';
@@ -73,14 +73,15 @@ async function mount(domain: boolean, initial: Partial<React.ComponentProps<type
   await act(async () => { view = render(ui()); });
   return { ...view, change: async (extra = {}) => { await act(async () => view.rerender(ui(extra))); } };
 }
+function confirmLicence(name: string, form: Pick<typeof screen, 'getByLabelText'> = screen) {
+  for (const [label, value] of [['Typed full name', name], ['Signer title', 'Director'], ['Business legal name', 'Synthetic Ltd'], ['Country', 'GB']]) {
+    fireEvent.change(form.getByLabelText(label), { target: { value } });
+  }
+  fireEvent.click(form.getByLabelText('Confirm licence authority'));
+}
 async function buy(domain: boolean, name = 'Synthetic Buyer') {
   const hasLicence = !!screen.queryByLabelText('Typed full name');
-  if (hasLicence) {
-    for (const [label, value] of [['Typed full name', name], ['Signer title', 'Director'], ['Business legal name', 'Synthetic Ltd'], ['Country', 'GB']]) {
-      fireEvent.change(screen.getByLabelText(label), { target: { value } });
-    }
-    fireEvent.click(screen.getByLabelText('Confirm licence authority'));
-  }
+  if (hasLicence) confirmLicence(name);
   await act(async () => fireEvent.click(screen.getByRole('button', { name: hasLicence || domain ? /Accept and (continue|check checkout)/ : /Buy Now/ })));
 }
 beforeEach(() => {
@@ -623,19 +624,29 @@ describe.each([false, true])('refusal recovery across visits, domain=%s', domain
 
   it('consolidates ACTIVE_ORDER after fresh review and retains guidance on return', async () => {
     mocks.realToast = true;
-    mocks.checkout.mockRejectedValueOnce(refusal('STALE_ORDER_NEEDS_RECONCILIATION')).mockRejectedValueOnce(refusal('ACTIVE_ORDER'));
+    const activeOrder = refusal('ACTIVE_ORDER');
+    if (!domain) activeOrder.response = { status: 400, data: {
+      detail: 'You already have an active order for this listing (#SYNTHETIC-123)',
+    } } as never;
+    mocks.checkout.mockRejectedValueOnce(refusal('STALE_ORDER_NEEDS_RECONCILIATION')).mockRejectedValueOnce(activeOrder);
     const first = await mount(domain, version);
     await buy(domain);
     await reviewAfterPurchases();
     vi.mocked(crypto.randomUUID).mockReturnValueOnce(freshId);
     await buy(domain);
-    expect(screen.getByRole('alert').textContent).toMatch(/You already have an order/);
-    expect(screen.getByRole('link', { name: 'My Purchases' }).getAttribute('href')).toBe('/dashboard/orders');
+    const assertNotice = () => {
+      expect(screen.getAllByRole('alert')).toHaveLength(1);
+      expect(screen.getByRole('alert').textContent).toContain('You already have an order for this listing. View it in My Purchases.');
+      expect(screen.getByRole('link', { name: 'My Purchases' }).getAttribute('href')).toBe('/dashboard/orders');
+      expect(screen.queryByRole('button', { name: 'Dismiss notification' })).toBeNull();
+      expect(screen.queryByText(/SYNTHETIC-123|raw provider detail|synthetic rejection/)).toBeNull();
+      expect(readDirectCheckoutRefusal(listingKey())).toBe('ACTIVE_ORDER');
+    };
+    assertNotice();
     expect(screen.queryByRole('button', { name: /Accept and|Retry checkout/ })).toBeNull();
     first.unmount();
     await mount(domain, version);
-    expect(screen.getByRole('alert').textContent).toMatch(/You already have an order/);
-    expect(screen.getByRole('link', { name: 'My Purchases' })).toBeTruthy();
+    assertNotice();
     expect(mocks.checkout).toHaveBeenCalledTimes(2);
   });
 });
@@ -651,6 +662,63 @@ function purchasePage(offset: number, includeCreated = false) {
 const checkOffsets = () => mocks.orders.mock.calls.map(([page]) => page.offset);
 
 describe.each([false, true])('direct scoped purchase rechecks, domain=%s', domain => {
+  it.each(['buyer switch', 'buyer switch after re-review', 'sign-out', 'unavailable identity'] as const)(
+    'clears fresh licence consent on %s with unchanged licence hashes', async transition => {
+      mocks.realToast = true;
+      const afterReview = transition === 'buyer switch after re-review';
+      const view = await mount(domain, version);
+      if (afterReview) {
+        mocks.checkout.mockRejectedValueOnce(refusal('CHECKOUT_ALREADY_IN_PROGRESS'))
+          .mockResolvedValueOnce({ checkout_url: 'https://checkout.stripe.com/c/pay/synthetic' });
+        await buy(domain);
+        await reviewAfterPurchases();
+        await buy(domain, 'Buyer A confirmed after review');
+        expect(readDirectCheckoutRefusal(listingKey())).toBeUndefined();
+        // Refresh the purchase result in place so the cleared notice is no longer active.
+        mocks.state.token = 'synthetic-renewal';
+        await view.change();
+      } else {
+        confirmLicence('Buyer A confirmed');
+      }
+
+      const submit = () => screen.getByRole<HTMLButtonElement>('button', { name: 'Accept and continue to payment' });
+      const authority = () => screen.getByRole<HTMLInputElement>('checkbox', { name: 'Confirm licence authority' });
+      expect(screen.queryByRole('alert')).toBeNull();
+      expect(authority().checked).toBe(true);
+      expect(submit().disabled).toBe(false);
+      const checkoutCount = mocks.checkout.mock.calls.length;
+      mocks.orders.mockClear();
+
+      if (transition === 'sign-out') {
+        mocks.state.isAuthenticated = false;
+        await view.change();
+        expect(screen.queryByLabelText('Typed full name')).toBeNull();
+        mocks.state.isAuthenticated = true;
+      } else if (transition === 'unavailable identity') {
+        mocks.state.user = { id: '' };
+        await view.change();
+        mocks.state.user = { id: 'buyer-a' };
+      } else {
+        mocks.state.user = { id: 'buyer-b' };
+      }
+      await view.change();
+      expect(checkOffsets()).toEqual([0]);
+      expect(screen.queryByRole('alert')).toBeNull();
+      for (const label of ['Typed full name', 'Signer title', 'Business legal name', 'Country']) {
+        expect(screen.getByLabelText<HTMLInputElement>(label).value).toBe('');
+      }
+      expect(authority().checked).toBe(false);
+      expect(submit().disabled).toBe(true);
+      fireEvent.click(submit());
+      expect(mocks.checkout).toHaveBeenCalledTimes(checkoutCount);
+
+      vi.mocked(crypto.randomUUID).mockReturnValueOnce(freshId);
+      mocks.checkout.mockRejectedValueOnce(refusal('CHECKOUT_ALREADY_IN_PROGRESS'));
+      await buy(domain, 'Newly confirmed signer');
+      expect(mocks.checkout).toHaveBeenCalledTimes(checkoutCount + 1);
+      expect(mocks.checkout.mock.calls.at(-1)?.[2]).toMatchObject({ typed_name: 'Newly confirmed signer', authority_confirmed: true });
+    },
+  );
   it.each(['absent', 'created', 'paid'])('keeps pages with incomplete results blocked until a verified %s result', async result => {
     mocks.checkout.mockRejectedValueOnce(refusal('CHECKOUT_ALREADY_IN_PROGRESS'));
     await mount(domain, version);
@@ -868,10 +936,11 @@ it('keeps a frozen replay after an ambiguous response and retires it only on a d
   expect(mocks.checkout).toHaveBeenCalledTimes(2);
 });
 
-it('retires refused replay A on v1 after unknown replay B on v2 without retiring B', async () => {
+it.each(['unresolved', 'settled'] as const)('publishes the current v1 retry refusal with a %s v2 claim', async other => {
   mocks.realToast = true;
-  mocks.checkout.mockRejectedValueOnce(new Error('unknown A')).mockRejectedValueOnce(new Error('unknown B'))
-    .mockRejectedValueOnce(refusal('STALE_ORDER_NEEDS_RECONCILIATION'));
+  mocks.checkout.mockRejectedValueOnce(new Error('unknown A'))
+    .mockRejectedValueOnce(other === 'settled' ? refusal('CHECKOUT_ALREADY_IN_PROGRESS') : new Error('unknown B'))
+    .mockRejectedValueOnce(refusal('CHECKOUT_REVIEW_REQUIRED'));
   const view = await mount(true, version);
   await buy(true, 'Signer A');
   const first = mocks.checkout.mock.calls[0];
@@ -882,7 +951,12 @@ it('retires refused replay A on v1 after unknown replay B on v2 without retiring
   vi.mocked(crypto.randomUUID).mockReturnValueOnce(freshId);
   await buy(true, 'Signer B');
   const savedB = sessionStorage.getItem(keyB);
-  expect(savedB).toContain('Signer B');
+  if (other === 'settled') {
+    expect(savedB).toBeNull();
+    expect(screen.getByRole('link', { name: 'My Purchases' })).toBeTruthy();
+  } else {
+    expect(readCheckoutReplay(keyB, false)).toMatchObject({ checkoutRequestId: freshId, acceptance: { typed_name: 'Signer B' } });
+  }
 
   await view.change();
   await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Retry checkout' })));
@@ -890,24 +964,108 @@ it('retires refused replay A on v1 after unknown replay B on v2 without retiring
   expect(sessionStorage.getItem(directKey)).toBeNull();
   expect(sessionStorage.getItem(keyB)).toBe(savedB);
   expect(screen.getAllByRole('alert')).toHaveLength(1);
-  expect(screen.getByRole('alert').textContent).toMatch(/An earlier order needs to be checked/);
-  expect(screen.getByRole('link', { name: 'My Purchases' })).toBeTruthy();
+  expect(screen.getByRole('link', { name: 'Review the current listing' })).toBeTruthy();
+  expect(screen.queryByRole('link', { name: 'My Purchases' })).toBeNull();
+  expect(screen.queryByLabelText('Typed full name')).toBeNull();
+  expect(screen.queryByRole('button', { name: /Retry checkout|Accept and/ })).toBeNull();
+  expect(readDirectCheckoutRefusal(listingKey())).toBe('CHECKOUT_REVIEW_REQUIRED');
 
   view.unmount();
-  await mount(true, version);
-  expect(screen.getAllByRole('alert')).toHaveLength(1);
-  expect(screen.getByRole('alert').textContent).toMatch(/An earlier order needs to be checked/);
-  expect(screen.getByRole('link', { name: 'My Purchases' })).toBeTruthy();
-  expect(screen.queryByRole('button', { name: /Retry checkout|Accept and/ })).toBeNull();
   const next = deferred<[]>();
   mocks.orders.mockResolvedValueOnce(purchasePage(0)).mockReturnValueOnce(next.promise);
-  await reviewAfterPurchases();
-  expect(mocks.checkout).toHaveBeenCalledTimes(3);
+  await mount(true, version);
+  expect(screen.getAllByRole('alert')).toHaveLength(1);
+  expect(screen.getByRole('link', { name: 'Review the current listing' })).toBeTruthy();
+  expect(screen.queryByRole('button', { name: 'Dismiss notification' })).toBeNull();
+  expect(screen.queryByText(/raw provider detail|synthetic rejection/)).toBeNull();
   expect(screen.queryByRole('button', { name: /Retry checkout|Accept and/ })).toBeNull();
   await act(async () => next.resolve([]));
   expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Accept and check checkout' }).disabled).toBe(true);
   expect(sessionStorage.getItem(keyB)).toBe(savedB);
   expect(mocks.checkout).toHaveBeenCalledTimes(3);
+});
+
+it('keeps an operator-blocked replay when a different version publishes a departed refusal', async () => {
+  mocks.realToast = true;
+  const pending = deferred<never>();
+  mocks.checkout.mockRejectedValueOnce(refusal('CHECKOUT_OPERATOR_RECONCILIATION_REQUIRED', 503))
+    .mockReturnValueOnce(pending.promise);
+  const older = await mount(true, version);
+  await buy(true, 'Older signer');
+  const olderUi = within(older.container);
+  const blockedRetry = () => olderUi.getByRole<HTMLButtonElement>('button', { name: 'Retry checkout' });
+  expect(blockedRetry().disabled).toBe(true);
+  const olderReplay = readCheckoutReplay(directKey, false);
+
+  const newer = await mount(true, { ...version, versionId: 'v2' });
+  const newerUi = within(newer.container);
+  vi.mocked(crypto.randomUUID).mockReturnValueOnce(freshId);
+  confirmLicence('Later signer', newerUi);
+  await act(async () => fireEvent.click(newerUi.getByRole('button', { name: 'Accept and continue to payment' })));
+  expect(mocks.checkout.mock.calls[1][3]).toEqual({ checkoutRequestId: freshId });
+  newer.unmount();
+  await act(async () => pending.reject(refusal('CHECKOUT_REVIEW_REQUIRED')));
+
+  expect(readDirectCheckoutRefusal(listingKey())).toBe('CHECKOUT_REVIEW_REQUIRED');
+  expect(readCheckoutReplay(directKey, false)).toEqual(olderReplay);
+  expect(readCheckoutReplay(checkoutReplayKey('buyer-a', props.listingId, 'v2'), false)).toBeNull();
+  expect(olderUi.getAllByRole('alert')).toHaveLength(1);
+  expect(olderUi.getByRole('alert').textContent).toBe('This purchase requires operator reconciliation. Keep this checkout for recovery.');
+  expect(blockedRetry().disabled).toBe(true);
+  fireEvent.click(blockedRetry());
+  expect(mocks.checkout).toHaveBeenCalledTimes(2);
+});
+
+it('offers frozen replay only to its matching buyer after sign-out and a buyer switch', async () => {
+  mocks.checkout.mockRejectedValue(new Error('unknown outcome'));
+  const view = await mount(true, version);
+  await buy(true, 'Buyer A frozen signer');
+  const first = mocks.checkout.mock.calls[0];
+  const frozen = readCheckoutReplay(directKey, false);
+  expect(frozen?.acceptance.typed_name).toBe('Buyer A frozen signer');
+
+  mocks.state.isAuthenticated = false;
+  await view.change();
+  expect(screen.queryByRole('button', { name: 'Retry checkout' })).toBeNull();
+
+  mocks.state.user = { id: 'buyer-b' };
+  mocks.state.isAuthenticated = true;
+  await view.change();
+  expect(screen.queryByRole('button', { name: 'Retry checkout' })).toBeNull();
+  expect(screen.getByLabelText<HTMLInputElement>('Typed full name').value).toBe('');
+  expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Accept and continue to payment' }).disabled).toBe(true);
+  expect(mocks.checkout).toHaveBeenCalledOnce();
+  expect(readCheckoutReplay(directKey, false)).toEqual(frozen);
+
+  mocks.state.user = { id: 'buyer-a' };
+  await view.change();
+  await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Retry checkout' })));
+  expect(mocks.checkout.mock.calls[1]).toEqual(first);
+  expect(readCheckoutReplay(directKey, false)).toEqual(frozen);
+});
+
+it('ignores a departed response for the same request while its explicit retry is current', async () => {
+  const departed = deferred<never>();
+  const retry = deferred<never>();
+  mocks.checkout.mockReturnValueOnce(departed.promise).mockReturnValueOnce(retry.promise);
+  mocks.realToast = true;
+  const first = await mount(true, version);
+  await buy(true);
+  const saved = readCheckoutReplay(directKey, false);
+  first.unmount();
+  await mount(true, version);
+  await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Retry checkout' })));
+  expect(mocks.checkout.mock.calls[1]).toEqual(mocks.checkout.mock.calls[0]);
+
+  await act(async () => departed.reject(refusal('CHECKOUT_ALREADY_IN_PROGRESS')));
+  expect(readCheckoutReplay(directKey, false)).toEqual(saved);
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Checking checkout…' }).disabled).toBe(true);
+
+  await act(async () => retry.reject(refusal('CHECKOUT_REVIEW_REQUIRED')));
+  expect(readCheckoutReplay(directKey, false)).toBeNull();
+  expect(screen.getAllByRole('alert')).toHaveLength(1);
+  expect(screen.getByRole('link', { name: 'Review the current listing' })).toBeTruthy();
 });
 
 describe.each([false, true])('purchase visit lifetime, domain=%s', domain => {

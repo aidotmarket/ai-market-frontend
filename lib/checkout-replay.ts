@@ -66,12 +66,12 @@ export function clearDirectCheckoutRefusal(key: string): void {
 }
 
 export function beginDirectCheckoutClaim(
-  listingKey: string, replayKey: string, requestId?: string, retry = false,
+  listingKey: string, replayKey: string, requestId?: string,
 ): DirectCheckoutClaim {
-  const replay = retry ? directReplayClaims.get(replayKey) : undefined;
-  if (replay && replay.requestId === requestId) return replay;
+  const previous = directReplayClaims.get(replayKey);
+  // An explicit retry takes over responses for the same frozen request.
+  if (previous && previous.requestId === requestId) previous.settled = true;
 
-  // A retry of the same request retains its position relative to other versions.
   const claim = { listingKey, replayKey, requestId, settled: false };
   latestDirectClaims.set(listingKey, claim);
   if (requestId) directReplayClaims.set(replayKey, claim);
@@ -90,7 +90,7 @@ export function completeDirectCheckoutClaim(claim: DirectCheckoutClaim): void {
 }
 
 export function retireDirectCheckoutReplay(
-  claim: DirectCheckoutClaim, code: DirectCheckoutGuidanceCode, currentRetry = false,
+  claim: DirectCheckoutClaim, code: DirectCheckoutGuidanceCode,
 ): void {
   if (claim.settled) return;
   const { replayKey, listingKey, requestId } = claim;
@@ -104,11 +104,7 @@ export function retireDirectCheckoutReplay(
     }
   }
 
-  const latest = latestDirectClaims.get(listingKey);
-  const isLatest = settleDirectCheckoutClaim(claim);
-  // A retry explicitly made on the current version gets its own refusal guidance
-  // while a newer unresolved request retains its separate replay.
-  const guidance = isLatest || (currentRetry && latest && !latest.settled) ? code : undefined;
+  const guidance = settleDirectCheckoutClaim(claim) ? code : undefined;
   if (guidance) writeDirectCheckoutRefusal(listingKey, guidance);
   for (const listener of directRefusalListeners) listener(claim, guidance);
 }

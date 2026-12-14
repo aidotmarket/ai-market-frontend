@@ -64,6 +64,14 @@ interface DirectCheckoutGuidance {
 }
 
 const activeOrderMessage = 'You already have an order for this listing. View it in My Purchases.';
+const legacyActiveOrderPattern = /^You already have an active order for this listing \(#([A-Za-z0-9-]+)\)$/;
+
+function isRejectedActiveOrder(error: unknown, domainEnabled: boolean): boolean {
+  if (checkoutErrorCode(error) === 'ACTIVE_ORDER' && checkoutOutcome(error) === 'rejected') return true;
+  if (domainEnabled || !(error instanceof AxiosError) || error.response?.status !== 400) return false;
+  const detail = error.response.data?.detail;
+  return typeof detail === 'string' && legacyActiveOrderPattern.test(detail);
+}
 
 function lookupAllowsReview(result?: PurchaseResult) {
   return result?.kind === 'absent' || result?.kind === 'created';
@@ -107,6 +115,7 @@ export default function BuyButton({
   const buyerId = user?.id || '';
   const handoffToken = checkoutContext?.handoffToken;
   const directBuyer = !handoffToken;
+  const directConsentBuyer = directBuyer && isAuthenticated ? buyerId : '';
   const sessionGeneration = useSessionGeneration(token);
   const scopeBuyerId = directBuyer && isAuthenticated && !isOwner && !checkingOwnership ? buyerId : '';
   const purchaseScope = useMemo(() => scopeBuyerId ? { buyerId: scopeBuyerId, listingId, sessionGeneration } : null,
@@ -156,6 +165,10 @@ export default function BuyButton({
     setAuthorityConfirmed(false);
     setLicenseVerified(false);
   }, []);
+
+  useLayoutEffect(() => {
+    if (directBuyer) resetDirectConsent();
+  }, [directBuyer, directConsentBuyer, resetDirectConsent]);
 
   const checkPurchase = useCallback(async (current: PurchaseLookup) => {
     if (activeLookup.current !== current || current.getResult().kind === 'pending') return;
@@ -214,7 +227,6 @@ export default function BuyButton({
         lookup.setScope(purchaseScope);
         setScopedResult({ lookup, result: lookup.getResult() });
         resetDirectConsent();
-        setCheckoutRefusal(null);
         setDirectRefusal({ lookup, code: guidance, reviewAllowed: false });
       } else if (retiresCurrentReplay && replayKey === requestIdentity) {
         resetDirectConsent();
@@ -317,7 +329,7 @@ export default function BuyButton({
     if (disabledReason && !(domainEnabled && hasAcceptedRequest)) return;
     if (directBuyer && !hasAcceptedRequest) {
       const result = activeLookup.current?.getResult();
-      if (directRefusal ? !reviewReady || !lookupAllowsReview(result) || !acceptanceComplete : result?.kind !== 'absent') return;
+      if (!acceptanceComplete || (directRefusal ? !reviewReady || !lookupAllowsReview(result) : result?.kind !== 'absent')) return;
     }
     if (inflightRef.current) return;
     const inflight = Symbol();
@@ -350,7 +362,7 @@ export default function BuyButton({
         onCheckoutStarted?.();
         if (!isCurrentAttempt()) return;
         if (directBuyer && request.options.checkoutRequestId) {
-          submittedClaim = beginDirectCheckoutClaim(listingRefusalKey, requestIdentity, request.options.checkoutRequestId, hasAcceptedRequest);
+          submittedClaim = beginDirectCheckoutClaim(listingRefusalKey, requestIdentity, request.options.checkoutRequestId);
         }
         const result = await createCheckout(listingId, versionId, request.acceptance, request.options);
         if (!isCurrentAttempt()) return;
@@ -379,10 +391,10 @@ export default function BuyButton({
       const directCode = directBuyer && !isLegacyActionAuthError(err) ? directCheckoutRefusalCode(err) : undefined;
       const currentAttempt = isCurrentAttempt();
       if (directCode && submittedClaim) {
-        retireDirectCheckoutReplay(submittedClaim, directCode, currentAttempt && hasAcceptedRequest);
+        retireDirectCheckoutReplay(submittedClaim, directCode);
         return;
       }
-      if (directRefusal && submittedClaim && checkoutErrorCode(err) === 'ACTIVE_ORDER' && checkoutOutcome(err) === 'rejected') {
+      if (directRefusal && submittedClaim && isRejectedActiveOrder(err, domainEnabled)) {
         retireDirectCheckoutReplay(submittedClaim, 'ACTIVE_ORDER');
         return;
       }
@@ -398,7 +410,7 @@ export default function BuyButton({
           acceptedRequest.current = null;
           if (!refusal.blocked) setProcessingIdentity(null);
         }
-        toast(refusal.message, 'error');
+        if (!directBuyer || outcome !== 'operator') toast(refusal.message, 'error');
       } else {
         toast('An unexpected error occurred.', 'error');
       }
@@ -460,7 +472,7 @@ export default function BuyButton({
   );
 
   if (canRecover) return <>
-    {refusalNotice}
+    {checkoutRefusal?.code !== 'CHECKOUT_OPERATOR_RECONCILIATION_REQUIRED' && refusalNotice}
     <div className="space-y-4">
       {!checkoutRefusal?.blocked && <p role="status">Checkout is processing. Retry to check the same purchase.</p>}
       {checkoutRefusal && <div role="alert"><p>{checkoutRefusal.message}</p>{checkoutRefusal.webPath && <Link href={checkoutRefusal.webPath} prefetch={checkoutRefusal.webPath.startsWith('/listings/') ? false : undefined}>{checkoutRefusal.code === 'TERMS_ACCEPTANCE_REQUIRED' ? 'Accept platform terms' : checkoutRefusal.linkLabel ?? 'Review listing'}</Link>}</div>}
@@ -502,7 +514,7 @@ export default function BuyButton({
       <div className="space-y-5">
         <TermsGatePrompt />
         {usesCardProceedsTerms(termsVersion) && <p className="text-sm text-gray-600">{CARD_BUYER_TOTAL}</p>}
-        <ListingLicenseDisclosure key={reviewFacts} license={licenseDetails} compact onVerificationChange={handleVerificationChange} />
+        <ListingLicenseDisclosure key={reviewFacts ?? directConsentBuyer} license={licenseDetails} compact onVerificationChange={handleVerificationChange} />
         <div className="grid gap-4 sm:grid-cols-2">
           <label className="text-sm font-medium text-gray-900">Typed full name
             <input value={typedName} onChange={(event) => { setTypedName(event.target.value); setAuthorityConfirmed(false); }} maxLength={255} autoComplete="name" className="mt-2 block w-full rounded-lg border border-gray-300 px-3 py-2" />
@@ -602,7 +614,7 @@ export function checkoutOutcomeUnknown(error: unknown): boolean {
 
 const PURCHASE_REFUSALS = {
   activeOrder: (detail: string) => {
-    const match = /^You already have an active order for this listing \(#([A-Za-z0-9-]+)\)$/.exec(detail);
+    const match = legacyActiveOrderPattern.exec(detail);
     return match ? `You already have an order for this listing (#${match[1]}). View it in My Purchases.` : undefined;
   },
   ACTIVE_ORDER: activeOrderMessage,
