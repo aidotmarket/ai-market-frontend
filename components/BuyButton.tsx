@@ -7,7 +7,7 @@ import Link from 'next/link';
 import { useAuthStore } from '@/store/auth';
 import { useToast } from '@/components/Toast';
 import { createCheckout, type DomainCheckoutOptions } from '@/api/checkout';
-import { checkoutBlock, checkoutDestination, checkoutDomainEnabled, checkoutErrorCode, checkoutOutcome, checkoutWebPath, isTerminalHandoffRefusal, paymentUrl } from '@/lib/checkout-domain';
+import { checkoutBlock, checkoutDestination, checkoutDomainEnabled, checkoutErrorCode, checkoutOutcome, checkoutWebPath, directCheckoutRefusalCode, directCheckoutRefusalMessages, isTerminalHandoffRefusal, paymentUrl, type DirectCheckoutRefusalCode } from '@/lib/checkout-domain';
 import { getMyOrders } from '@/api/orders';
 import { formatPrice } from '@/lib/format';
 import { validateRedirect } from '@/lib/redirect';
@@ -20,7 +20,7 @@ import CountrySelect from '@/components/CountrySelect';
 import type { BuyerOrder, LicenseAcceptanceFields, ListingLicenseDetails } from '@/types';
 import { AxiosError } from 'axios';
 import ListingLicenseDisclosure from '@/components/ListingLicenseDisclosure';
-import { checkoutReplayKey, readCheckoutReplay, saveCheckoutReplay, clearCheckoutReplay, retireHandoffCheckoutReplay } from '@/lib/checkout-replay';
+import { checkoutReplayKey, readCheckoutReplay, saveCheckoutReplay, clearCheckoutReplay, readDirectCheckoutRefusal, saveDirectCheckoutRefusal, clearDirectCheckoutRefusal, retireDirectCheckoutReplay, subscribeToDirectCheckoutRefusals, retireHandoffCheckoutReplay } from '@/lib/checkout-replay';
 import { useListingOwnership } from '@/hooks/useListingOwnership';
 import { hasDeliveredOrderNavigation, isExistingPurchaseStatus } from '@/lib/order-status';
 
@@ -69,6 +69,9 @@ export default function BuyButton({
   const { toast } = useToast();
   const [loading, setLoading] = useState(false);
   const [purchasedOrder, setPurchasedOrder] = useState<BuyerOrder | null>(null);
+  const [protectedPurchase, setProtectedPurchase] = useState<{ buyerId: string; order: BuyerOrder } | null>(null);
+  const protectedOrder = protectedPurchase?.buyerId === user?.id && protectedPurchase?.order.listing_id === listingId
+    ? protectedPurchase.order : null;
   const [checkingPurchase, setCheckingPurchase] = useState(false);
   const [typedName, setTypedName] = useState('');
   const [signerTitle, setSignerTitle] = useState('');
@@ -77,19 +80,30 @@ export default function BuyButton({
   const [authorityConfirmed, setAuthorityConfirmed] = useState(false);
   const [licenseVerified, setLicenseVerified] = useState(false);
   const [checkoutRefusal, setCheckoutRefusal] = useState<CheckoutRefusal | null>(null);
+  const [directRefusal, setDirectRefusal] = useState<{ code: DirectCheckoutRefusalCode; reviewing: boolean } | null>(null);
+  const [purchaseCheck, setPurchaseCheck] = useState(0);
   const domainEnabled = checkoutDomainEnabled();
+  const directBuyer = !checkoutContext?.handoffToken;
   const requestIdentity = checkoutReplayKey(user?.id || '', listingId, versionId, checkoutContext?.handoffToken);
+  // The earlier order can still affect checkout when the listing selects a newer version.
+  const listingRefusalKey = checkoutReplayKey(user?.id || '', listingId);
   // Only committed context changes retire work; object/token refresh and field edits do not.
   const visitContext = JSON.stringify([requestIdentity, isAuthenticated, isOwner, domainEnabled, getTermsPartyContext(user)]);
-  const checkoutVisit = useRef<{ context: string } | null>(null);
+  const checkoutVisit = useRef<{ context: string; consentRevision: number } | null>(null);
   const acceptedRequest = useRef<{ identity: string; acceptance: LicenseAcceptanceFields; options: DomainCheckoutOptions } | null>(null);
   const [processingIdentity, setProcessingIdentity] = useState<string | null>(null);
-  const inflightRef = useRef<string | null>(null);
-  const { ensureTermsAccepted, TermsGatePrompt, checkingTerms } = useTermsGate('buyer', { actionContextKey: visitContext });
+  const inflightRef = useRef<symbol | null>(null);
+  const reviewFacts = directRefusal ? JSON.stringify([
+    requestIdentity, price, pricingType, termsVersion, licenseDetails?.sha256,
+    licenseDetails?.covenant_sha256, licenseDetails?.rider_sha256,
+  ]) : undefined;
+  const { ensureTermsAccepted, TermsGatePrompt, checkingTerms } = useTermsGate('buyer', {
+    actionContextKey: directRefusal ? JSON.stringify([visitContext, reviewFacts, directRefusal.code, directRefusal.reviewing]) : visitContext,
+  });
 
   useLayoutEffect(() => {
     // A fresh object on every setup prevents StrictMode cleanup/setup from reviving work.
-    const visit = { context: visitContext };
+    const visit = { context: visitContext, consentRevision: 0 };
     checkoutVisit.current = visit;
     inflightRef.current = null;
     setLoading(false);
@@ -97,6 +111,44 @@ export default function BuyButton({
     return () => { checkoutVisit.current = null; };
   }, [visitContext]);
   const handleVerificationChange = useCallback((verified: boolean) => setLicenseVerified(verified), []);
+  const resetDirectConsent = useCallback(() => {
+    if (checkoutVisit.current) checkoutVisit.current.consentRevision += 1;
+    setTypedName('');
+    setSignerTitle('');
+    setBusinessLegalName('');
+    setJurisdiction('');
+    setAuthorityConfirmed(false);
+    setLicenseVerified(false);
+  }, []);
+
+  useLayoutEffect(() => {
+    const code = directBuyer && isAuthenticated ? readDirectCheckoutRefusal(listingRefusalKey) : undefined;
+    // A return to the listing can begin a fresh review after a terms refusal.
+    setDirectRefusal(code ? { code, reviewing: code === 'CHECKOUT_REVIEW_REQUIRED' } : null);
+  }, [directBuyer, isAuthenticated, listingRefusalKey]);
+
+  useLayoutEffect(() => {
+    if (directRefusal) resetDirectConsent();
+  }, [directRefusal, reviewFacts, resetDirectConsent]);
+
+  const showDirectRefusal = useCallback((code: DirectCheckoutRefusalCode) => {
+    resetDirectConsent();
+    setCheckoutRefusal(null);
+    setDirectRefusal({ code, reviewing: false });
+  }, [resetDirectConsent]);
+
+  useLayoutEffect(() => {
+    if (!directBuyer || !domainEnabled || !isAuthenticated || isOwner) return;
+    return subscribeToDirectCheckoutRefusals((key, requestId, code) => {
+      const request = acceptedRequest.current;
+      if (key !== requestIdentity || request?.identity !== key || request.options.checkoutRequestId !== requestId) return;
+      acceptedRequest.current = null;
+      inflightRef.current = null;
+      setLoading(false);
+      setProcessingIdentity(null);
+      showDirectRefusal(code);
+    });
+  }, [directBuyer, domainEnabled, isAuthenticated, isOwner, requestIdentity, showDirectRefusal]);
 
   useEffect(() => {
     setAuthorityConfirmed(false);
@@ -132,10 +184,12 @@ export default function BuyButton({
     getMyOrders()
       .then((orders) => {
         if (cancelled) return;
-        const match = orders.find(
-          (o) => o.listing_id === listingId && isExistingPurchaseStatus(o.status)
-        );
-        if (match) setPurchasedOrder(match);
+        const matches = orders.filter(o => o.listing_id === listingId && isExistingPurchaseStatus(o.status));
+        if (directBuyer) {
+          const order = matches.find(o => o.status !== 'created');
+          setProtectedPurchase(order ? { buyerId: user.id, order } : null);
+        }
+        if (matches.length) setPurchasedOrder(matches[0]);
       })
       .catch(() => {
         // Silently fail - not critical
@@ -145,7 +199,7 @@ export default function BuyButton({
       });
 
     return () => { cancelled = true; };
-  }, [isAuthenticated, user, isOwner, checkingOwnership, listingId]);
+  }, [isAuthenticated, user, isOwner, checkingOwnership, listingId, directBuyer, purchaseCheck]);
 
   // Hide purchase and licence controls from the first render, including auth hydration.
   if (checkingOwnership) return null;
@@ -191,14 +245,16 @@ export default function BuyButton({
     const visit = checkoutVisit.current;
     const isCurrent = () => visit !== null && checkoutVisit.current === visit;
     if (!isCurrent() || visit?.context !== visitContext) return;
-    if (recoveryOnly && acceptedRequest.current?.identity !== requestIdentity) return;
-    if (disabledReason && !(domainEnabled && acceptedRequest.current?.identity === requestIdentity)) return;
-    // Dedupe guard: ignore if same listing checkout is in-flight
-    const inflightKey = `${listingId}:${versionId ?? 'latest'}`;
-    if (inflightRef.current === inflightKey) return;
+    const hasAcceptedRequest = acceptedRequest.current?.identity === requestIdentity;
+    if (recoveryOnly && !hasAcceptedRequest) return;
+    if (disabledReason && !(domainEnabled && hasAcceptedRequest)) return;
+    if (directRefusal && !hasAcceptedRequest && (!directRefusal.reviewing || checkingPurchase || protectedOrder || !acceptanceComplete)) return;
+    if (inflightRef.current) return;
 
+    const inflight = Symbol();
     setLoading(true);
-    inflightRef.current = inflightKey;
+    inflightRef.current = inflight;
+    let submittedRequestId: string | undefined;
 
     try {
       const acceptance: LicenseAcceptanceFields | undefined = licenseDetails ? {
@@ -215,19 +271,21 @@ export default function BuyButton({
         if (acceptedRequest.current?.identity !== requestIdentity) {
           if (!acceptance) { toast('Review the current licence before purchasing.', 'error'); return; }
           acceptedRequest.current = { identity: requestIdentity, acceptance: { ...acceptance },
-            options: checkoutContext ? { ...checkoutContext } : { checkoutRequestId: crypto.randomUUID() } };
+            options: checkoutContext && !directRefusal ? { ...checkoutContext } : { checkoutRequestId: crypto.randomUUID() } };
         }
         const request = acceptedRequest.current;
+        if (directBuyer) submittedRequestId = request.options.checkoutRequestId;
         // Write before POST: a lost response or reload must reuse the accepted claim.
         saveCheckoutReplay(requestIdentity, { acceptance: request.acceptance,
           ...(request.options.checkoutRequestId ? { checkoutRequestId: request.options.checkoutRequestId } : {}) });
         onCheckoutStarted?.();
-        if (!isCurrent()) return;
+        if (!isCurrent() || inflightRef.current !== inflight) return;
         const result = await createCheckout(listingId, versionId, request.acceptance, request.options);
-        if (!isCurrent()) return;
+        if (!isCurrent() || inflightRef.current !== inflight) return;
         const destination = checkoutDestination(result);
         if (!destination) { setProcessingIdentity(requestIdentity); toast('Invalid checkout URL received. Retry to check the same purchase.', 'error'); return; }
         clearCheckoutReplay(requestIdentity);
+        if (directRefusal) clearDirectCheckoutRefusal(listingRefusalKey);
         acceptedRequest.current = null;
         window.location.href = destination;
         return;
@@ -242,11 +300,29 @@ export default function BuyButton({
         return;
       }
 
+      if (directRefusal) clearDirectCheckoutRefusal(listingRefusalKey);
       window.location.href = checkout_url;
     } catch (err) {
       const handoffRefused = domainEnabled && !!checkoutContext?.handoffToken && isTerminalHandoffRefusal(err);
       if (handoffRefused) retireHandoffCheckoutReplay(requestIdentity, err);
-      if (!isCurrent()) return;
+      const directCode = directBuyer && !isLegacyActionAuthError(err) ? directCheckoutRefusalCode(err) : undefined;
+      const currentAttempt = isCurrent() && inflightRef.current === inflight;
+      if (directCode) {
+        if (submittedRequestId) retireDirectCheckoutReplay(requestIdentity, listingRefusalKey, submittedRequestId, directCode);
+        else if (currentAttempt) {
+          saveDirectCheckoutRefusal(listingRefusalKey, directCode);
+          showDirectRefusal(directCode);
+        }
+        if (currentAttempt) toast(directCheckoutRefusalMessages[directCode], 'error');
+        return;
+      }
+      if (!currentAttempt) {
+        // An authoritative rejection of a fresh claim leaves the earlier notice available on return.
+        if (directRefusal && submittedRequestId && checkoutErrorCode(err) === 'ACTIVE_ORDER' && checkoutOutcome(err) === 'rejected') {
+          retireDirectCheckoutReplay(requestIdentity, listingRefusalKey, submittedRequestId, directRefusal.code);
+        }
+        return;
+      }
       const outcome = handoffRefused ? 'terminal' : domainEnabled ? checkoutOutcome(err) : null;
       if (outcome === 'retry' || outcome === 'auth' || outcome === 'operator') setProcessingIdentity(requestIdentity);
       if (outcome === 'retry') { setCheckoutRefusal(null); return; }
@@ -263,7 +339,7 @@ export default function BuyButton({
         toast('An unexpected error occurred.', 'error');
       }
     } finally {
-      if (isCurrent()) {
+      if (isCurrent() && inflightRef.current === inflight) {
         setLoading(false);
         inflightRef.current = null;
       }
@@ -273,9 +349,10 @@ export default function BuyButton({
   const handleBuy = async () => {
     const visit = checkoutVisit.current;
     if (!visit || visit.context !== visitContext) return;
+    const revision = visit.consentRevision;
     setCheckoutRefusal(null);
     await ensureTermsAccepted(() => {
-      if (checkoutVisit.current === visit) return startCheckout();
+      if (checkoutVisit.current === visit && visit.consentRevision === revision) return startCheckout();
     }, licenseDetails ? {
       signerFullName: typedName,
       signerTitle,
@@ -289,7 +366,34 @@ export default function BuyButton({
     /^[A-Za-z]{2}$/.test(jurisdiction.trim()) && authorityConfirmed
   );
 
-  if (domainEnabled && processingIdentity === requestIdentity) return <div className="space-y-4">
+  const canRecover = domainEnabled && processingIdentity === requestIdentity;
+  const orderAfterRefusal = directRefusal ? protectedOrder : purchasedOrder;
+  const canReviewAfterRefusal = !orderAfterRefusal && !recoveryOnly && !disabledReason && (!domainEnabled || !!licenseDetails);
+  const reviewingCurrentListing = directRefusal?.code === 'CHECKOUT_REVIEW_REQUIRED'
+    && directRefusal.reviewing && (canReviewAfterRefusal || canRecover);
+  const refusalNotice = directRefusal && !reviewingCurrentListing && (
+    <div role="alert" className="rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-800">
+      <p>{directCheckoutRefusalMessages[directRefusal.code]}</p>
+      {directRefusal.code === 'CHECKOUT_REVIEW_REQUIRED' ? (
+        // A full navigation refreshes the listing even when its URL has stayed the same.
+        <a href={`/listings/${encodeURIComponent(slug)}`} className="mt-2 inline-block font-medium underline">Review the current listing</a>
+      ) : (
+        <>
+          <Link href="/dashboard/orders" className="mt-2 inline-block font-medium underline">My Purchases</Link>
+          {canReviewAfterRefusal && !canRecover && !directRefusal.reviewing && (
+            <button type="button" disabled={checkingPurchase} className="mt-2 block font-medium underline disabled:opacity-50" onClick={() => {
+              setCheckingPurchase(true);
+              setPurchaseCheck(previous => previous + 1);
+              setDirectRefusal({ ...directRefusal, reviewing: true });
+            }}>I checked My Purchases. Review the current terms</button>
+          )}
+        </>
+      )}
+    </div>
+  );
+
+  if (canRecover) return <div className="space-y-4">
+    {refusalNotice}
     {!checkoutRefusal?.blocked && <p role="status">Checkout is processing. Retry to check the same purchase.</p>}
     {checkoutRefusal && <div role="alert"><p>{checkoutRefusal.message}</p>{checkoutRefusal.webPath && <Link href={checkoutRefusal.webPath} prefetch={checkoutRefusal.webPath.startsWith('/listings/') ? false : undefined}>{checkoutRefusal.code === 'TERMS_ACCEPTANCE_REQUIRED' ? 'Accept platform terms' : checkoutRefusal.linkLabel ?? 'Review listing'}</Link>}</div>}
     <button type="button" disabled={loading || !!checkoutRefusal?.blocked} onClick={startCheckout} className="rounded-lg bg-[#3F51B5] px-5 py-2.5 text-white disabled:opacity-50">
@@ -298,28 +402,31 @@ export default function BuyButton({
   </div>;
 
   // Existing-order navigation follows recovery of the current accepted claim.
-  if (purchasedOrder) {
+  if (orderAfterRefusal) {
     return (
       <>
+      {refusalNotice}
       {licenseDetails && <ListingLicenseDisclosure license={licenseDetails} />}
       <Link
-        href={`/dashboard/orders/${purchasedOrder.id}`}
+        href={`/dashboard/orders/${orderAfterRefusal.id}`}
         className="block w-full rounded-lg bg-green-600 px-4 py-2.5 text-sm font-medium text-white text-center hover:bg-green-700"
       >
-        {hasDeliveredOrderNavigation(purchasedOrder.status) && !purchasedOrder.access_expired ? 'Access Data' : 'View purchase'}
+        {hasDeliveredOrderNavigation(orderAfterRefusal.status) && !orderAfterRefusal.access_expired ? 'Access Data' : 'View purchase'}
       </Link>
       </>
     );
   }
 
+  if (directRefusal && (!directRefusal.reviewing || !canReviewAfterRefusal)) return refusalNotice;
   if (recoveryOnly) return null;
 
   if (licenseDetails) {
     return (
       <div className="space-y-5">
         <TermsGatePrompt />
+        {refusalNotice}
         {usesCardProceedsTerms(termsVersion) && <p className="text-sm text-gray-600">{CARD_BUYER_TOTAL}</p>}
-        <ListingLicenseDisclosure license={licenseDetails} compact onVerificationChange={handleVerificationChange} />
+        <ListingLicenseDisclosure key={reviewFacts} license={licenseDetails} compact onVerificationChange={handleVerificationChange} />
         <div className="grid gap-4 sm:grid-cols-2">
           <label className="text-sm font-medium text-gray-900">Typed full name
             <input value={typedName} onChange={(event) => { setTypedName(event.target.value); setAuthorityConfirmed(false); }} maxLength={255} autoComplete="name" className="mt-2 block w-full rounded-lg border border-gray-300 px-3 py-2" />
@@ -358,7 +465,9 @@ export default function BuyButton({
           disabled={loading || checkingPurchase || checkingTerms || !!disabledReason || !acceptanceComplete || (domainEnabled && !!checkoutRefusal?.blocked)}
           className="w-full rounded-lg bg-[#3F51B5] px-4 py-2.5 text-sm font-medium text-white hover:bg-[#3545a0] disabled:cursor-not-allowed disabled:opacity-50"
         >
-          {loading || checkingTerms ? (checkingTerms ? 'Checking terms...' : 'Opening Stripe…') : 'Accept and continue to payment'}
+          {checkingTerms ? 'Checking terms...' : directRefusal
+            ? (loading ? 'Checking checkout…' : 'Accept and check checkout')
+            : (loading ? 'Opening Stripe…' : 'Accept and continue to payment')}
         </button>
         {disabledReason && <p className="text-xs text-gray-500 text-center">{disabledReason}</p>}
       </div>
@@ -368,6 +477,7 @@ export default function BuyButton({
   return (
     <div>
       <TermsGatePrompt />
+      {refusalNotice}
       {usesCardProceedsTerms(termsVersion) && <p className="text-sm text-gray-600">{CARD_BUYER_TOTAL}</p>}
       {checkoutRefusal && <div role="alert"><p>{checkoutRefusal.message}</p>{checkoutRefusal.webPath && <Link href={checkoutRefusal.webPath} prefetch={checkoutRefusal.webPath.startsWith('/listings/') ? false : undefined}>{checkoutRefusal.linkLabel ?? 'Review listing'}</Link>}</div>}
       <button

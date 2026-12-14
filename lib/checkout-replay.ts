@@ -1,6 +1,7 @@
 import { sha256 } from '@noble/hashes/sha2.js';
 import { bytesToHex } from '@noble/hashes/utils.js';
 import type { LicenseAcceptanceFields } from '@/types';
+import { isDirectCheckoutRefusalCode, type DirectCheckoutRefusalCode } from '@/lib/checkout-domain';
 
 export interface CheckoutReplay {
   acceptance: LicenseAcceptanceFields;
@@ -11,6 +12,9 @@ const replayPrefix = 'checkout_replay:';
 const handoffFingerprint = (token: string) => bytesToHex(sha256(new TextEncoder().encode(token)));
 type CheckoutRefusalListener = (key: string, cause: unknown) => void;
 const refusalListeners = new Set<CheckoutRefusalListener>();
+type DirectRefusalListener = (key: string, requestId: string, code: DirectCheckoutRefusalCode) => void;
+const directRefusalListeners = new Set<DirectRefusalListener>();
+const directRefusalKey = (key: string) => `${key}:refusal`;
 
 // Scope to this buyer and purchase. Only a one-way handoff fingerprint enters storage.
 export function checkoutReplayKey(userId: string, listingId: string, versionId?: string, handoffToken?: string): string {
@@ -24,6 +28,37 @@ export function saveCheckoutReplay(key: string, replay: CheckoutReplay): void {
 
 export function clearCheckoutReplay(key: string): void {
   try { sessionStorage.removeItem(key); } catch { /* Storage can be disabled. */ }
+}
+
+export function readDirectCheckoutRefusal(key: string): DirectCheckoutRefusalCode | undefined {
+  try {
+    const code = sessionStorage.getItem(directRefusalKey(key));
+    if (isDirectCheckoutRefusalCode(code)) return code;
+  } catch { /* Storage can be disabled. */ }
+}
+
+export function saveDirectCheckoutRefusal(key: string, code: DirectCheckoutRefusalCode): void {
+  try { sessionStorage.setItem(directRefusalKey(key), code); } catch { /* Storage can be disabled. */ }
+}
+
+export function clearDirectCheckoutRefusal(key: string): void {
+  clearCheckoutReplay(directRefusalKey(key));
+}
+
+export function retireDirectCheckoutReplay(
+  key: string, listingKey: string, requestId: string, code: DirectCheckoutRefusalCode,
+): void {
+  // A response can arrive after this component has left or a fresh claim has been saved.
+  if (readCheckoutReplay(key, false)?.checkoutRequestId === requestId) {
+    clearCheckoutReplay(key);
+    saveDirectCheckoutRefusal(listingKey, code);
+  }
+  for (const listener of directRefusalListeners) listener(key, requestId, code);
+}
+
+export function subscribeToDirectCheckoutRefusals(listener: DirectRefusalListener): () => void {
+  directRefusalListeners.add(listener);
+  return () => { directRefusalListeners.delete(listener); };
 }
 
 export function subscribeToCheckoutRefusals(listener: CheckoutRefusalListener): () => void {
