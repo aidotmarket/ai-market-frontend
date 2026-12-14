@@ -1,9 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import { createHandoffOperationTracker } from './checkout-handoff-operation-tracker';
+import { checkoutReplayKey } from './checkout-replay';
 
 const open = {
   status: 'open', handoff_id: 'handoff-a', listing_id: 'listing-a', version_id: 'version-a',
-  price_cents: 1200, currency: 'USD', license_sha256: 'a'.repeat(64),
+  price_cents: 1200, currency: 'USD', expires_at: '2099-01-01T00:00:00Z', license_sha256: 'a'.repeat(64),
   covenant_sha256: 'b'.repeat(64), rider_sha256: 'c'.repeat(64),
 } as const;
 const ids = { order_id: 'order-a', transaction_id: 'transaction-a' };
@@ -517,4 +518,43 @@ describe('recoverable handoff identity', () => {
     check.finish({ facts: { ...processing, order_id: 'other-order' } });
     expect(check.canUseResult()).toBe(true);
   });
+});
+
+it.each(['receipt', 'refusal'] as const)('preserves a saved binding claim when a sibling %s settles first', first => {
+  const review = createHandoffOperationTracker().openReview('buyer-a', 'token-a');
+  review.restoreSavedClaims(new Map([[checkoutReplayKey('buyer-a', open.listing_id, open.version_id, 'token-a'), {
+    accept_license_sha256: open.license_sha256, accept_covenant_sha256: open.covenant_sha256,
+    accept_rider_sha256: open.rider_sha256, authority_confirmed: true, typed_name: 'Ada Buyer',
+    signer_title: 'Director', business_legal_name: 'Buyer Ltd', jurisdiction: 'GB',
+  }]]));
+  const refusal = review.beginInspection(false);
+  const receipt = review.beginInspection(false);
+  const settle = {
+    refusal: () => refusal.finish({ refusal: 'binding-changed' }),
+    receipt: () => receipt.finish({ facts: processing, receipt: 'processing' }),
+  };
+
+  settle[first]();
+  settle[first === 'receipt' ? 'refusal' : 'receipt']();
+  expect(receipt.access()).toBeUndefined();
+  expect(review.getRefusal()).toBe('binding');
+  const conflicting = review.beginInspection();
+  conflicting.finish({ facts: { ...processing, order_id: 'changed-order' }, receipt: 'processing' });
+  expect(conflicting.access()).toBeUndefined();
+  expect(review.getRefusal()).toBe('terminal');
+
+  const matching = review.beginInspection();
+  matching.finish({ facts: payable, receipt: 'finalised' });
+  expect(matching.access()).toBeUndefined();
+});
+
+it('never retires a purchase gate with an elapsed open observation', () => {
+  const { review } = reviewClaim(open);
+  review.beginPurchase().finish({ refusal: 'gate' });
+  const elapsed = review.beginInspection();
+  elapsed.finish({ facts: { ...open, expires_at: '2000-01-01T00:00:00Z' } });
+  expect(elapsed.access()).toBeUndefined();
+  expect(elapsed.rejectedAcceptance()).toBe(false);
+  expect(review.getRefusal()).toBe('purchase-gate');
+  expect(review.hasRecoverableClaim()).toBe(true);
 });

@@ -38,8 +38,13 @@ function handoffCheckoutReplayKeys(userId: string, token: string): string[] {
   return keys;
 }
 
-export function hasHandoffCheckoutReplay(userId: string, token: string): boolean {
-  return handoffCheckoutReplayKeys(userId, token).some(key => readCheckoutReplay(key, true));
+export function readHandoffCheckoutReplays(userId: string, token: string): Map<string, LicenseAcceptanceFields> {
+  const replays = new Map<string, LicenseAcceptanceFields>();
+  for (const key of handoffCheckoutReplayKeys(userId, token)) {
+    const replay = readCheckoutReplay(key, true);
+    if (replay) replays.set(key, replay.acceptance);
+  }
+  return replays;
 }
 
 export function clearHandoffCheckoutReplay(userId: string, token: string): void {

@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useLayoutEffect, useState, useSyncExternalStore, type ComponentProps, type MouseEvent } from 'react';
 import Link from 'next/link';
-import { checkoutReplayKey, clearCheckoutReplay, clearHandoffCheckoutReplay, hasHandoffCheckoutReplay, readCheckoutReplay, saveCheckoutReplay } from '@/lib/checkout-replay';
+import { checkoutReplayKey, clearCheckoutReplay, clearHandoffCheckoutReplay, readHandoffCheckoutReplays, readCheckoutReplay, saveCheckoutReplay } from '@/lib/checkout-replay';
 import { createHandoffOperationTracker } from '@/lib/checkout-handoff-operation-tracker';
 import { handoffGateGuidance, handoffRefusal } from '@/lib/checkout-handoff-refusal';
 import { useSessionGeneration } from '@/hooks/useSessionGeneration';
@@ -48,7 +48,7 @@ export default function CheckoutHandoffReview() {
   useLayoutEffect(() => {
     if (!canInspect || !buyerId) return;
     const review = tracker.openReview(buyerId, token);
-    if (hasHandoffCheckoutReplay(buyerId, token)) review.setRecoverableClaim(true);
+    review.restoreSavedClaims(readHandoffCheckoutReplays(buyerId, token));
     setView({ identity, review });
     return () => review.release();
   }, [canInspect, buyerId, token, identity]);
@@ -64,21 +64,21 @@ export default function CheckoutHandoffReview() {
     let expiry: { uncertain: boolean } | undefined;
     try {
       const handoff = await getCheckoutHandoff(token);
-      if (handoff.status === 'expired' || handoff.status === 'superseded') {
+      let listing: ListingDetail | null = null;
+      const elapsedOpen = () => handoff.status === 'open' && Date.parse(handoff.expires_at) <= Date.now();
+      if (handoff.status === 'open' && !elapsedOpen() && review.canInspectOpen(explicit)) {
+        try {
+          listing = existingListing ?? await getListing(encodeURIComponent(handoff.listing_id));
+        } catch {
+          // A listing read failure does not invalidate the handoff or its known facts.
+        }
+      }
+      if (handoff.status === 'expired' || handoff.status === 'superseded' || elapsedOpen()) {
         // Expiry can close an open link while the same purchase still needs reconciliation.
-        const uncertain = handoff.status === 'expired' && (review.hasPurchaseClaim() || review.hasRecoverableClaim());
+        const uncertain = handoff.status !== 'superseded' && (review.hasPurchaseClaim() || review.hasRecoverableClaim());
         expiry = { uncertain };
         outcome = { refusal: uncertain ? 'transient' : 'terminal' };
       } else {
-        let listing: ListingDetail | null = null;
-        if (handoff.status === 'open' && Date.parse(handoff.expires_at) > Date.now()
-          && review.canInspectOpen(explicit)) {
-          try {
-            listing = existingListing ?? await getListing(encodeURIComponent(handoff.listing_id));
-          } catch {
-            // A listing read failure does not invalidate the handoff or its known facts.
-          }
-        }
         outcome = { facts: { ...handoff, status: handoff.status }, receipt: receiptKind(handoff) };
         next = { handoff, listing };
       }
@@ -173,7 +173,7 @@ export default function CheckoutHandoffReview() {
     const guardOrder = (event: MouseEvent) => { if (!inspection.access()) event.preventDefault(); };
     const guardPayment = (event: MouseEvent) => { if (!inspection.canUseResult()) event.preventDefault(); };
     const replayKey = checkoutReplayKey(buyerId, handoff.listing_id, handoff.version_id, token);
-    const saved = review.getAcceptance() ?? readCheckoutReplay(replayKey, true)?.acceptance;
+    const saved = review.getAcceptance(replayKey) ?? readCheckoutReplay(replayKey, true)?.acceptance;
     const matchingReplay = saved && saved.accept_license_sha256 === handoff.license_sha256
       && saved.accept_covenant_sha256 === handoff.covenant_sha256
       && (saved.accept_rider_sha256 ?? null) === handoff.rider_sha256 ? saved : undefined;
