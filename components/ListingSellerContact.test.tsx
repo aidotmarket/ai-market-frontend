@@ -71,6 +71,12 @@ function fixture(accountId: string | null = null, listingId = 'listing-a', slug 
   return { admission, grant, options, start, streamQuestion, publish, report, widget };
 }
 
+function deferredStart() {
+  let reject!: (error: Error) => void;
+  const promise = new Promise<void>((_resolve, onReject) => { reject = onReject; });
+  return { promise, reject };
+}
+
 const input = () => screen.getByRole('textbox', { name: 'Your question' }) as HTMLTextAreaElement;
 const edit = (value: string) => fireEvent.change(input(), { target: { value } });
 const open = () => fireEvent.click(screen.getByRole('button', { name: 'Contact seller' }));
@@ -378,6 +384,99 @@ describe('listing seller contact', () => {
     expect(f.start.mock.lastCall?.[1].aborted).toBe(true);
     f.report('delivered');
     expect(panel().getByRole('status').textContent).toBe('Sent to seller');
+  });
+
+  it.each(['before', 'after'] as const)('keeps an unresolved historical send when switching %s rejection', async when => {
+    auth('buyer-a');
+    const f = fixture('buyer-a');
+    f.streamQuestion.mockResolvedValue({ outcome: 'no_matches' });
+    const { promise, reject } = deferredStart();
+    f.start.mockReturnValueOnce(promise);
+    render(f.widget());
+    edit(exact);
+    await settledChoice('Ask allAI');
+    edit('Independent unsent draft');
+    const selectHistorical = () => fireEvent.click(screen.getByRole('button', { name: 'Pass this question to the seller' }));
+    selectHistorical();
+    send();
+    const settle = async () => { await act(async () => reject(new Error('Synthetic acknowledgement loss'))); };
+    if (when === 'before') open();
+    await settle();
+    if (when === 'after') {
+      expect(panel().getByRole('status').textContent).toBe('Delivery to the seller is unconfirmed.');
+      expect(panel().getByRole<HTMLButtonElement>('button', { name: 'Send to seller' }).disabled).toBe(true);
+      open();
+    }
+    expect(f.start.mock.lastCall?.[1].aborted).toBe(true);
+    expect(chosen()).toBe('Independent unsent draft');
+    expect(panel().queryByText('Delivery to the seller is unconfirmed.')).toBeNull();
+    expect(panel().getByRole<HTMLButtonElement>('button', { name: 'Send to seller' }).disabled).toBe(false);
+    edit('Edited independent draft');
+
+    selectHistorical();
+    expect(chosen()).toBe(exact);
+    send();
+    expect(f.start).toHaveBeenCalledTimes(1);
+    expect(panel().getByRole('status').textContent).toBe('Delivery to the seller is unconfirmed.');
+    expect(panel().getByRole<HTMLButtonElement>('button', { name: 'Send to seller' }).disabled).toBe(true);
+
+    open();
+    f.report('delivered');
+    expect(chosen()).toBe('Edited independent draft');
+    expect(panel().queryByText('Sent to seller')).toBeNull();
+    selectHistorical();
+    expect(panel().getByRole('status').textContent).toBe('Sent to seller');
+    expect(panel().queryByRole('button', { name: 'Send to seller' })).toBeNull();
+    expect(f.start).toHaveBeenCalledTimes(1);
+  });
+
+  it('reconciles independent historical sends against their own reports', async () => {
+    auth('buyer-a');
+    const f = fixture('buyer-a');
+    f.streamQuestion.mockResolvedValue({ outcome: 'no_matches' });
+    const first = deferredStart();
+    f.start.mockReturnValueOnce(first.promise)
+      .mockRejectedValueOnce(new Error('Synthetic acknowledgement loss'));
+    render(f.widget());
+    for (const question of [exact, 'Another historical question']) {
+      edit(question);
+      await settledChoice('Ask allAI');
+    }
+    edit('Independent unsent draft');
+    const selectHistorical = (index: number) => fireEvent.click(
+      screen.getAllByRole('button', { name: 'Pass this question to the seller' })[index],
+    );
+    selectHistorical(0);
+    send();
+    const firstTarget = f.start.mock.lastCall![0].target;
+    selectHistorical(1);
+    expect(chosen()).toBe('Another historical question');
+    await settledChoice('Send to seller');
+    expect(f.start).toHaveBeenCalledTimes(2);
+    expect(f.start.mock.lastCall?.[0].target.turnOrdinal).toBe(2);
+    f.report('unknown');
+    selectHistorical(0);
+    expect(panel().getByRole('status').textContent).toBe('Delivery to the seller is unconfirmed.');
+    send();
+    expect(f.start).toHaveBeenCalledTimes(2);
+    selectHistorical(1);
+    await act(async () => first.reject(new Error('Synthetic acknowledgement loss')));
+    f.publish({
+      availability: 'ready',
+      report: { target: firstTarget, accountId: 'buyer-a', authOwner: authSessionOwner(), outcome: 'delivered' },
+    });
+    expect(panel().getByRole('status').textContent).toBe('Delivery to the seller is unconfirmed.');
+    expect(panel().getByRole<HTMLButtonElement>('button', { name: 'Send to seller' }).disabled).toBe(true);
+    f.report('held');
+    expect(panel().getByRole('status').textContent).toBe('Your question is on hold.');
+    expect(panel().getByRole<HTMLButtonElement>('button', { name: 'Send to seller' }).disabled).toBe(false);
+
+    selectHistorical(0);
+    expect(chosen()).toBe(exact);
+    expect(panel().getByRole('status').textContent).toBe('Sent to seller');
+    expect(panel().queryByRole('button', { name: 'Send to seller' })).toBeNull();
+    expect(input().value).toBe('Independent unsent draft');
+    expect(f.start).toHaveBeenCalledTimes(2);
   });
 
   it('withholds stale receipt truth and disarms when the signed-in buyer changes', () => {

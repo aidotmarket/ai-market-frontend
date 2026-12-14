@@ -26,14 +26,18 @@ type View = {
 };
 
 type ContactSelection = Pick<ListingSellerContactTarget, 'scope' | 'turnOrdinal'>;
+type ContactReport = NonNullable<ListingSellerContactState['report']>;
 type ContactFlight = {
   target: ListingSellerContactTarget;
   accountId: string | null;
   authOwner: number;
   controller: AbortController;
-  previousReport: ListingSellerContactState['report'];
+  previousReport?: ContactReport;
+  report?: ContactReport;
   unconfirmed?: boolean;
 };
+// Turn ordinals identify historical questions within the admission. The draft uses undefined.
+type ContactFlights = ReadonlyMap<ContactSelection['turnOrdinal'], ContactFlight>;
 const noContact: ListingSellerContactState = { availability: 'unavailable' };
 const getNoContact = () => noContact;
 const subscribeNoContact = () => () => {};
@@ -48,6 +52,13 @@ function matchesContactQuestion(snapshot: ListingSnapshot, target: ListingSeller
   return contactQuestion(snapshot, target.turnOrdinal) === target.question
     && (target.turnOrdinal === undefined ? target.draftRevision === snapshot.draftRevision
       : target.draftRevision <= snapshot.draftRevision);
+}
+
+function reconcilesContact(flight: ContactFlight, report: ContactReport) {
+  const { target } = flight;
+  return report !== flight.previousReport && target.turnOrdinal === report.target.turnOrdinal
+    && target.draftRevision === report.target.draftRevision && target.question === report.target.question
+    && sameListingScope(target.scope, report.target.scope);
 }
 
 const ATTEMPT_TIMEOUT_MS = 45_000;
@@ -68,23 +79,37 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
   const contact = useSyncExternalStore(adapter?.subscribe ?? subscribeNoContact, adapter?.getSnapshot ?? getNoContact, getNoContact);
   const contactCopy = listingSellerContactCopy[locale];
   const [selection, setSelection] = useState<ContactSelection>();
-  const [contactFlight, setContactFlight] = useState<ContactFlight | null>(null);
-  const flight = useRef<ContactFlight | null>(null);
+  const [contactFlights, setContactFlights] = useState<ContactFlights>(() => new Map());
+  const flights = useRef(contactFlights);
 
-  function disarmContact() {
-    const active = flight.current;
+  function updateContactFlights(next: ContactFlights) {
+    flights.current = next;
+    setContactFlights(next);
+  }
+
+  function saveContactFlight(active: ContactFlight) {
+    updateContactFlights(new Map(flights.current).set(active.target.turnOrdinal, active));
+  }
+
+  function disarmContact(active?: ContactFlight) {
     if (!active || active.unconfirmed) return;
     // The adapter may still reconcile a command that was already issued.
-    flight.current = { ...active, unconfirmed: true };
-    setContactFlight(flight.current);
+    saveContactFlight({ ...active, unconfirmed: true });
     active.controller.abort();
   }
 
-  function cancelContact() {
-    const active = flight.current;
-    flight.current = null;
-    setContactFlight(null);
-    active?.controller.abort();
+  function invalidateContactFlights(keep: (active: ContactFlight) => boolean = () => false) {
+    const current = flights.current;
+    const next = new Map(current);
+    const invalidated: ContactFlight[] = [];
+    for (const [ordinal, active] of current) {
+      if (keep(active)) continue;
+      next.delete(ordinal);
+      invalidated.push(active);
+    }
+    if (!invalidated.length) return;
+    updateContactFlights(next);
+    for (const active of invalidated) active.controller.abort();
   }
 
   const suspendedAdmissions = useRef(new WeakSet<ListingAdmission>());
@@ -155,7 +180,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
         return true;
       }
       // The provider decides whether an anonymous-to-authenticated return belongs to the armed attempt.
-      if (sameBinding || accountId !== null || result.status === 'expired' || result.status === 'revoked') cancelContact();
+      if (sameBinding || accountId !== null || result.status === 'expired' || result.status === 'revoked') invalidateContactFlights();
       const draft = sameBinding && result.status === 'expired' && result.unsentDraft && 'question' in result.unsentDraft
         ? result.unsentDraft.question : undefined;
       if (draft !== undefined) {
@@ -191,9 +216,9 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
       scheduleExpiry();
       if (result.status === 'accepted' && result.snapshot.kind === 'listing') {
         if (result.snapshot.draftRevision !== snapshot?.draftRevision) {
-          const active = flight.current;
-          if (active && matchesContactQuestion(result.snapshot, active.target)) disarmContact();
-          else cancelContact();
+          const next = result.snapshot;
+          invalidateContactFlights(active => matchesContactQuestion(next, active.target));
+          for (const active of flights.current.values()) disarmContact(active);
         }
         snapshot = result.snapshot;
         writeFailed = false;
@@ -334,15 +359,13 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
   const { snapshot, draft, writeFailed, unsavedTurn } = view;
   const scope = admission?.options.scope;
   useLayoutEffect(() => {
-    const active = flight.current;
-    if (active && (active.target.scope.resourceId !== listingId || active.target.scope.destination !== destination
+    invalidateContactFlights(active => !(active.target.scope.resourceId !== listingId || active.target.scope.destination !== destination
       || (scope && (!sameListingScope(active.target.scope, scope) || contact.availability !== 'ready'))
       || (active.accountId !== null && (active.accountId !== accountId || active.authOwner !== owner))
       || (!scope && active.accountId === accountId)
-      || (snapshot && !matchesContactQuestion(snapshot, active.target)))) {
-      cancelContact();
-    } else if (active && snapshot && snapshot.draftRevision !== active.target.draftRevision) {
-      disarmContact();
+      || (snapshot && !matchesContactQuestion(snapshot, active.target))));
+    for (const active of flights.current.values()) {
+      if (snapshot && snapshot.draftRevision !== active.target.draftRevision) disarmContact(active);
     }
     if (selection && (selection.scope.resourceId !== listingId || selection.scope.destination !== destination
       || (scope && !sameListingScope(selection.scope, scope)))) {
@@ -352,11 +375,13 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
 
   useLayoutEffect(() => {
     // An authenticated return may temporarily have no checkpoint to listen for interruption.
-    window.addEventListener('pagehide', cancelContact);
+    const hide = () => invalidateContactFlights();
+    window.addEventListener('pagehide', hide);
     return () => {
-      window.removeEventListener('pagehide', cancelContact);
-      flight.current?.controller.abort();
-      flight.current = null;
+      window.removeEventListener('pagehide', hide);
+      const current = flights.current;
+      flights.current = new Map();
+      for (const active of current.values()) active.controller.abort();
     };
   }, []);
 
@@ -368,17 +393,32 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
     && (contact.report.outcome !== 'delivered' || accountId !== null)
     && matchesContactQuestion(snapshot, contact.report.target)
     ? contact.report : undefined;
+  useLayoutEffect(() => {
+    if (!scopedReport || contact.availability !== 'ready') return;
+    const active = flights.current.get(scopedReport.target.turnOrdinal);
+    // The adapter exposes one report at a time, including for deselected questions.
+    if (active && active.report !== scopedReport && reconcilesContact(active, scopedReport)) {
+      saveContactFlight({ ...active, report: scopedReport });
+    }
+  }, [scopedReport, contact.availability]);
+
   const selected = selection ?? scopedReport?.target;
   const selectedQuestion = snapshot && selected && scope && sameListingScope(selected.scope, scope)
     ? contactQuestion(snapshot, selected.turnOrdinal) : undefined;
-  const report = scopedReport && scopedReport.target.turnOrdinal === selected?.turnOrdinal ? scopedReport : undefined;
-  const awaitingReport = contactFlight && (!report || report === contactFlight.previousReport);
-  const outcome = awaitingReport ? (contactFlight.unconfirmed ? 'unknown' : undefined) : report?.outcome;
-  const locked = Boolean(awaitingReport) || outcome === 'pending' || outcome === 'unknown';
+  const selectedFlight = selected && contactFlights.get(selected.turnOrdinal);
+  let report = scopedReport && scopedReport.target.turnOrdinal === selected?.turnOrdinal ? scopedReport : undefined;
+  if (selectedFlight && (!report || !reconcilesContact(selectedFlight, report))) {
+    const retained = selectedFlight.report;
+    report = retained && retained.accountId === accountId && retained.authOwner === owner ? retained : undefined;
+  }
+  const outcome = report?.outcome ?? (selectedFlight?.unconfirmed ? 'unknown' : undefined);
+  const locked = Boolean(selectedFlight && !report) || outcome === 'pending' || outcome === 'unknown';
 
   function selectContact(turnOrdinal?: number) {
     if (!scope || !controls.current?.current()) return;
-    if (!selected || !sameListingScope(selected.scope, scope) || selected.turnOrdinal !== turnOrdinal) cancelContact();
+    if (selected && (selected.turnOrdinal !== turnOrdinal || !sameListingScope(selected.scope, scope))) {
+      disarmContact(flights.current.get(selected.turnOrdinal));
+    }
     setSelection({ scope, turnOrdinal });
   }
 
@@ -389,20 +429,20 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
     if (!current || current.draftRevision !== snapshot.draftRevision
       || selectedQuestion !== contactQuestion(current, selected.turnOrdinal)) return;
     const latest = adapter.getSnapshot();
-    if (latest.availability !== 'ready' || (flight.current && (!report || report === flight.current.previousReport))
+    const active = flights.current.get(selected.turnOrdinal);
+    if (latest.availability !== 'ready' || active !== selectedFlight
       || latest.report !== contact.report || outcome === 'delivered') return;
 
-    cancelContact();
     const target = { scope, question: selectedQuestion, draftRevision: current.draftRevision, turnOrdinal: selected.turnOrdinal };
     const controller = new AbortController();
-    const started = { controller, target, accountId, authOwner: owner, previousReport: report };
-    flight.current = started;
-    setContactFlight(started);
+    saveContactFlight({ controller, target, accountId, authOwner: owner, previousReport: report });
+    active?.controller.abort();
     try {
       await adapter.start({ target, method, accountId, authOwner: owner, request_seller: true }, controller.signal);
     } catch {
       // A provider exception does not establish whether a command was issued.
-      if (flight.current?.controller === controller) disarmContact();
+      const active = flights.current.get(target.turnOrdinal);
+      if (active?.controller === controller) disarmContact(active);
     }
   }
   return (
