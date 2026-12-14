@@ -12,7 +12,7 @@ import { hashLicenseComponentBytes } from '@/lib/customLicenseVerification';
 
 const mocks = vi.hoisted(() => ({
   state: {
-    user: { id: 'synthetic-prefill-buyer', first_name: 'Account', last_name: 'Default', company_name: 'Account Default Ltd' },
+    user: { id: 'synthetic-prefill-buyer', first_name: 'Account', last_name: 'Default', company_name: 'Account Default Ltd', org_id: 'synthetic-org-a' },
     isAuthenticated: true, hydrated: true, isLoading: false,
   },
   status: vi.fn(), current: vi.fn(), acceptTerms: vi.fn(), checkout: vi.fn(),
@@ -56,6 +56,8 @@ function deferredAcceptance() {
 }
 
 beforeEach(() => {
+  mocks.state.user = { ...mocks.state.user, id: 'synthetic-prefill-buyer', org_id: 'synthetic-org-a' };
+  mocks.state.isAuthenticated = true;
   documents = { ...originalDocuments };
   sessionStorage.clear();
   vi.stubEnv('NEXT_PUBLIC_TERMS_GATE_ENFORCE', 'true');
@@ -118,7 +120,7 @@ it.each([false, true])('preserves listing signer details in the real Terms promp
   expect((await prompt.findByLabelText(/^Country/) as HTMLSelectElement).value).toBe('GB');
   expect(prompt.getAllByRole('checkbox').every(box => !(box as HTMLInputElement).checked)).toBe(true);
   expect((sign as HTMLButtonElement).disabled).toBe(true);
-  expect(mocks.status).toHaveBeenCalledExactlyOnceWith({ scope: 'organization', party_id: mocks.state.user.id });
+  expect(mocks.status).toHaveBeenCalledExactlyOnceWith({ scope: 'organization', party_id: mocks.state.user.id, org_id: mocks.state.user.org_id });
   expect(mocks.ownership).toHaveBeenCalledWith('synthetic-prefill-listing');
   expect(mocks.orders).toHaveBeenCalledOnce();
 
@@ -226,6 +228,7 @@ for (const stage of ['status', 'prompt'] as const) {
   it.each([
     'sha256', 'covenant_sha256', 'rider_sha256', 'licence ABA',
     'disabled', 'disabled ABA', 'recovery-only ABA',
+    'signed-out ABA', 'owner ABA', 'buyer ABA', 'legal party ABA',
   ] as const)('retires delayed ' + stage + ' on %s and permits only a new purchase', async change => {
     const reply = deferredAcceptance();
     if (stage === 'status') mocks.status.mockReturnValueOnce(reply.promise);
@@ -243,7 +246,6 @@ for (const stage of ['status', 'prompt'] as const) {
     expect(typedName().disabled).toBe(true);
 
     let expectedLicence = license;
-    const bindingChanged = change === 'licence ABA' || change in bindingChanges;
     if (change === 'disabled' || change === 'disabled ABA') {
       await rerender(license, 'Purchase withdrawn');
       expect(screen.getByText('Purchase withdrawn')).toBeTruthy();
@@ -251,6 +253,22 @@ for (const stage of ['status', 'prompt'] as const) {
     } else if (change === 'recovery-only ABA') {
       await rerender(license, undefined, true);
       expect(screen.queryByLabelText('Typed full name')).toBeNull();
+      await rerender();
+    } else if (change === 'signed-out ABA' || change === 'owner ABA' || change === 'buyer ABA' || change === 'legal party ABA') {
+      const buyer = mocks.state.user;
+      if (change === 'signed-out ABA') {
+        mocks.state.isAuthenticated = false;
+      } else if (change === 'legal party ABA') {
+        mocks.state.user = { ...buyer, org_id: 'synthetic-org-b' };
+      } else {
+        mocks.state.user = { ...buyer, id: 'synthetic-other-buyer' };
+        mocks.ownership.mockResolvedValueOnce(change === 'owner ABA');
+      }
+      await rerender();
+      if (change === 'signed-out ABA') expect(screen.queryByLabelText('Typed full name')).toBeNull();
+      if (change === 'owner ABA') expect(screen.getByText('This is your listing')).toBeTruthy();
+      mocks.state.isAuthenticated = true;
+      mocks.state.user = buyer;
       await rerender();
     } else {
       expectedLicence = await updateBinding(change === 'licence ABA' ? 'sha256' : change);
@@ -265,22 +283,25 @@ for (const stage of ['status', 'prompt'] as const) {
     const promptRetired = !screen.queryByRole('heading', { name: 'Accept Terms and Conditions' });
     const controlsReleased = !typedName().disabled;
     await act(async () => reply.resolve());
+    expect(screen.queryByRole('button', { name: 'Accept and sign' })).toBeNull();
     expect(mocks.checkout).not.toHaveBeenCalled();
     expect(sessionStorage.length).toBe(0);
     expect(promptRetired).toBe(true);
     expect(controlsReleased).toBe(true);
 
     if (change === 'disabled') {
+      expect(authority().checked).toBe(false);
       expect(purchaseButton().disabled).toBe(true);
       await rerender();
     }
     await waitFor(() => expect(authority().disabled).toBe(false));
-    if (bindingChanged) {
-      expect(authority().checked).toBe(false);
-      expect(purchaseButton().disabled).toBe(true);
-      fireEvent.click(authority());
-    }
+    expect(authority().checked).toBe(false);
+    expect(purchaseButton().disabled).toBe(true);
     mocks.status.mockResolvedValue(acceptedTerms);
+    await act(async () => purchaseButton().click());
+    expect(mocks.status).toHaveBeenCalledOnce();
+    expect(mocks.checkout).not.toHaveBeenCalled();
+    fireEvent.click(authority());
     expect(purchaseButton().disabled).toBe(false);
     await act(async () => fireEvent.click(purchaseButton()));
     expect(mocks.checkout).toHaveBeenCalledExactlyOnceWith(purchaseProps.listingId, undefined, expect.objectContaining({

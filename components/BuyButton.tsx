@@ -87,10 +87,14 @@ export default function BuyButton({
     ? Boolean(licenseVerified && typedName.trim() && signerTitle.trim() && businessLegalName.trim() &&
         /^[A-Za-z]{2}$/.test(jurisdiction.trim()) && authorityConfirmed)
     : !domainEnabled;
+  const checkoutBlocked = domainEnabled && !!checkoutRefusal?.blocked;
   const canSubmitFresh = isAuthenticated && !isOwner && !checkingOwnership && !purchasedOrder &&
-    !disabledReason && !recoveryOnly && !(domainEnabled && checkoutRefusal?.blocked) && acceptanceComplete;
+    !disabledReason && !recoveryOnly && !checkoutBlocked && acceptanceComplete;
+  const freshEligibilityContext = JSON.stringify([
+    visitContext, checkingOwnership, !!purchasedOrder, !!disabledReason, recoveryOnly, checkoutBlocked,
+  ]);
   // Admission can be revoked while an admitted checkout still owns its response and replay.
-  const admissionContext = JSON.stringify([visitContext, licenceHash, covenantHash, riderHash, canSubmitFresh]);
+  const admissionContext = JSON.stringify([freshEligibilityContext, licenceHash, covenantHash, riderHash, canSubmitFresh]);
   const admissionRef = useRef<{ context: string } | null>(null);
   const checkoutVisit = useRef<{ context: string } | null>(null);
   const acceptedRequest = useRef<{ identity: string; acceptance: LicenseAcceptanceFields; options: DomainCheckoutOptions } | null>(null);
@@ -116,6 +120,9 @@ export default function BuyButton({
 
   useLayoutEffect(() => {
     setAuthorityConfirmed(false);
+  }, [freshEligibilityContext, licenceHash, covenantHash, riderHash]);
+
+  useLayoutEffect(() => {
     setLicenseVerified(false);
     setCheckoutRefusal(previous => domainEnabled && previous?.blocked ? previous : null);
   }, [domainEnabled, licenceHash, covenantHash, riderHash]);
