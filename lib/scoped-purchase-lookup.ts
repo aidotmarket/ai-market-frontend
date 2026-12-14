@@ -3,6 +3,7 @@ import { isExistingPurchaseStatus } from '@/lib/order-status';
 
 const PAGE_SIZE = 100;
 const MAX_PAGES = 20;
+const NON_PURCHASE_STATUSES = ['refunded', 'cancelled', 'payment_failed'];
 
 type PurchaseScope = Readonly<{
   buyerId: string;
@@ -25,7 +26,7 @@ function isOrderRow(value: unknown, buyerId: string): value is PurchaseOrder & {
   const row = value as Record<string, unknown>;
   return typeof row.id === 'string' && row.id.trim().length > 0
     && typeof row.listing_id === 'string' && row.listing_id.trim().length > 0
-    && typeof row.status === 'string' && row.status.trim().length > 0
+    && typeof row.status === 'string'
     && (row.access_expired === undefined || typeof row.access_expired === 'boolean')
     && (!Object.hasOwn(row, 'buyer_id') || row.buyer_id === buyerId);
 }
@@ -71,7 +72,12 @@ export function createScopedPurchaseLookup() {
             return;
           }
           seen.add(row.id);
-          if (row.listing_id !== listingId || !isExistingPurchaseStatus(row.status)) continue;
+          if (NON_PURCHASE_STATUSES.includes(row.status)) continue;
+          if (!isExistingPurchaseStatus(row.status)) {
+            result = { kind: 'unavailable' };
+            return;
+          }
+          if (row.listing_id !== listingId) continue;
 
           const order = { id: row.id, status: row.status, access_expired: row.access_expired };
           if (row.status === 'created') created ??= order;

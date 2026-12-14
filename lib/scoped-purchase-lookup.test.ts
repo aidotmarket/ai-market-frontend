@@ -129,15 +129,45 @@ describe('scoped purchase lookup', () => {
     expect(lookup.getResult()).toMatchObject({ kind: 'protected', order: { status } });
   });
 
-  it('ignores statuses outside the existing-purchase contract and orders for other listings', async () => {
+  it.each(['refunded', 'cancelled', 'payment_failed'])('reports absence for %s and a protected order for another listing', async status => {
     const lookup = scopedLookup();
     queuePages([
-      order('refunded', 'refunded'), order('cancelled', 'cancelled'),
-      order('failed', 'payment_failed'), order('future', 'future_state'),
+      order('negative', status),
       order('elsewhere', 'delivered', 'other-listing'),
     ]);
     await lookup.check();
     expect(lookup.getResult()).toEqual({ kind: 'absent' });
+  });
+
+  it.each(['future_state', ' paid ', 'Paid', '__proto__', 'constructor', 'toString'])('reports unsupported status %j as unavailable', async status => {
+    const lookup = scopedLookup();
+    queuePages([order('unsupported', status)]);
+
+    await lookup.check();
+
+    expectOffsets(0);
+    expect(lookup.getResult()).toEqual({ kind: 'unavailable' });
+  });
+
+  it('clears prior absence and withholds a created match when a later page has an unsupported status', async () => {
+    const lookup = scopedLookup();
+    queuePages([]);
+    await lookup.check();
+    expect(lookup.getResult()).toEqual({ kind: 'absent' });
+
+    const first = fullPage();
+    first[0] = order('created', 'created');
+    queuePages(first);
+    const last = deferredPage();
+
+    const checking = lookup.check();
+    await vi.waitFor(() => expectOffsets(0, 0, 100));
+    expect(lookup.getResult()).toEqual({ kind: 'pending' });
+    last.finish([order('unsupported', 'future_state', 'other-listing')]);
+    await checking;
+
+    expectOffsets(0, 0, 100);
+    expect(lookup.getResult()).toEqual({ kind: 'unavailable' });
   });
 
   it('withholds absence and a partial created match after a later error, then retries from zero', async () => {
@@ -162,6 +192,7 @@ describe('scoped purchase lookup', () => {
     ['a malformed row after a match', [order('matching'), { id: 'missing-listing' }]],
     ['a sparse page', new Array(1)],
     ['a malformed status', [{ ...order('matching'), status: null }]],
+    ['an unsupported status after a protected match', [order('matching'), order('unsupported', 'future_state')]],
     ['an oversized page', [...fullPage(100), order('extra')]],
     ['a repeated page', fullPage()],
     ['partial overlap', [order('matching'), fullPage()[99]]],
