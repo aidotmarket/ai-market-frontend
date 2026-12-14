@@ -2,13 +2,16 @@
 
 import { useEffect, useRef, useCallback, useState } from 'react';
 import { pollConversation } from '@/api/conversations';
+import { authSessionOwner } from '@/lib/auth-session-owner';
+import { isConversationAccessLoss } from '@/lib/conversationAccess';
 import type { ConversationMessage, ConversationStatus } from '@/types';
 
 export function useConversationPoll(
   conversationId: string | null,
   initialSince: string | null,
   onNewMessages: (msgs: ConversationMessage[], status: ConversationStatus) => void,
-  isCurrent?: () => boolean
+  isCurrent?: () => boolean,
+  onAccessLost?: () => void,
 ) {
   const [polling, setPolling] = useState(false);
   const cursor = useRef<{ id: string | null; since: string | null }>({ id: null, since: null });
@@ -45,15 +48,18 @@ export function useConversationPoll(
       }
       inFlight = true;
       let delay = 3000;
+      const requestRevision = revision.current;
+      const owner = authSessionOwner();
       try {
         setPolling(true);
-        const requestRevision = revision.current;
         const result = await pollConversation(conversationId, cursor.current.since);
         if (!active || (isCurrent && !isCurrent()) || requestRevision !== revision.current) return;
         result.new_messages.forEach((msg) => updateSince(msg.created_at));
         callbackRef.current(result.new_messages, result.inquiry_status);
         if (result.has_more && result.new_messages.length) delay = 500;
-      } catch {
+      } catch (error) {
+        if (onAccessLost && active && (!isCurrent || isCurrent()) && owner === authSessionOwner()
+          && isConversationAccessLoss(error)) onAccessLost();
         // Retry reads on the normal interval. Never retry a reply here.
       } finally {
         inFlight = false;
@@ -76,7 +82,7 @@ export function useConversationPoll(
       clearTimeout(timer);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [conversationId, ready, updateSince, isCurrent]);
+  }, [conversationId, ready, updateSince, isCurrent, onAccessLost]);
 
   return { polling, updateSince };
 }

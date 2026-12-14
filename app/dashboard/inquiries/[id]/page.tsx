@@ -2,31 +2,40 @@
 
 import { customerRefusal, INQUIRY_REFUSALS, customerActionError } from '@/lib/customerMessages';
 import { useEffect, useState, useCallback, useRef, use } from 'react';
+import { flushSync } from 'react-dom';
 import Link from 'next/link';
 import { getConversation, replyToConversation } from '@/api/conversations';
 import { useConversationPoll } from '@/hooks/useConversationPoll';
 import { authSessionIdentity, useAuthStore } from '@/store/auth';
+import { authSessionOwner } from '@/lib/auth-session-owner';
 import ConversationThread from '@/components/ConversationThread';
+import BuyerPrivateInquiryHistory from '@/components/BuyerPrivateInquiryHistory';
 import type { ConversationDetail, ConversationMessage } from '@/types';
-import { AxiosError } from 'axios';
+import { isConversationAccessLoss } from '@/lib/conversationAccess';
 import { mergeConversationMessages } from '@/lib/conversationMessages';
 
 interface Props {
   params: Promise<{ id: string }>;
 }
 
+function isInquiryBuyer(conversation: ConversationDetail, id: string, userId: string): boolean {
+  return conversation.id === id && conversation.buyer_id === userId && conversation.seller_id !== userId;
+}
+
 export default function ConversationDetailPage({ params }: Props) {
   const { id } = use(params);
   const owner = useAuthStore(authSessionIdentity);
-  const visitRef = useRef({ owner, sequence: 0 });
+  const visitRef = useRef({ id, owner, sequence: 0 });
   const [, notify] = useState(0);
-  if (visitRef.current.owner !== owner) visitRef.current = { owner, sequence: visitRef.current.sequence + 1 };
+  if (visitRef.current.owner !== owner || visitRef.current.id !== id) {
+    visitRef.current = { id, owner, sequence: visitRef.current.sequence + 1 };
+  }
   const visit = visitRef.current;
   // Retire before React commits, including a batched A -> B -> A transition.
   useEffect(() => useAuthStore.subscribe((state) => {
     const next = authSessionIdentity(state);
     if (visitRef.current.owner !== next) {
-      visitRef.current = { owner: next, sequence: visitRef.current.sequence + 1 };
+      visitRef.current = { ...visitRef.current, owner: next, sequence: visitRef.current.sequence + 1 };
       notify((value) => value + 1);
     }
   }), []);
@@ -36,7 +45,8 @@ export default function ConversationDetailPage({ params }: Props) {
 }
 
 function ConversationView({ id, isCurrent }: { id: string; isCurrent: () => boolean }) {
-  const { user } = useAuthStore();
+  const { user, isAuthenticated } = useAuthStore();
+  const privateHistoryEnabled = process.env.NEXT_PUBLIC_INQUIRY_PRIVATE_HISTORY_ENABLED === 'true';
 
   const [conversation, setConversation] = useState<ConversationDetail | null>(null);
   const [messages, setMessages] = useState<ConversationMessage[]>([]);
@@ -51,10 +61,12 @@ function ConversationView({ id, isCurrent }: { id: string; isCurrent: () => bool
   const [replyError, setReplyError] = useState('');
   const [accepted, setAccepted] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
+  const [privateDetail, setPrivateDetail] = useState<{ version: number; owner: number } | null>(null);
   const active = useRef(false);
   const sending = useRef(false);
   const readVersion = useRef(0);
   const statusVersion = useRef(0);
+  const privateAccessVersion = useRef(0);
 
   const handleNewMessages = useCallback((newMsgs: ConversationMessage[], status: ConversationDetail['status']) => {
     if (!active.current || !isCurrent()) return;
@@ -64,16 +76,34 @@ function ConversationView({ id, isCurrent }: { id: string; isCurrent: () => bool
   }, [isCurrent]);
 
   const lastMsgTime = messages.length > 0 ? messages[messages.length - 1].created_at : null;
-  const { updateSince } = useConversationPoll(conversation ? id : null, lastMsgTime, handleNewMessages, isCurrent);
+  const revokePrivateHistory = useCallback(() => {
+    privateAccessVersion.current += 1;
+    // Unmount the plaintext and abort its read before any other completion can commit.
+    flushSync(() => setPrivateDetail(null));
+  }, []);
+  const { updateSince } = useConversationPoll(conversation ? id : null, lastMsgTime, handleNewMessages,
+    isCurrent, privateHistoryEnabled ? revokePrivateHistory : undefined);
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (allowPrivateHistory = true) => {
     if (!active.current || !isCurrent()) return;
     const version = ++readVersion.current;
     const statusAtStart = statusVersion.current;
+    const historyOwner = authSessionOwner();
+    const accessAtStart = privateAccessVersion.current;
+    const isCurrentHistoryOwner = () => privateHistoryEnabled && active.current && isCurrent()
+      && authSessionOwner() === historyOwner;
     setRefreshing(true);
     try {
       const data = await getConversation(id);
       if (!active.current || !isCurrent() || version !== readVersion.current) return;
+      if (allowPrivateHistory && isCurrentHistoryOwner() && accessAtStart === privateAccessVersion.current) {
+        const { user, isAuthenticated } = useAuthStore.getState();
+        if (isAuthenticated && user?.id && isInquiryBuyer(data, id, user.id)) {
+          setPrivateDetail({ version, owner: historyOwner });
+        } else {
+          revokePrivateHistory();
+        }
+      }
       setConversation((prev) => statusAtStart === statusVersion.current || !prev
         ? data : { ...data, status: prev.status });
       setMessages((prev) => mergeConversationMessages(prev, data.messages ?? []));
@@ -81,7 +111,8 @@ function ConversationView({ id, isCurrent }: { id: string; isCurrent: () => bool
       if (latest) updateSince(latest);
       setError('');
       setAccepted((pending) => pending && !(data.messages ?? []).some((msg) => msg.id === pending) ? pending : null);
-    } catch {
+    } catch (err) {
+      if (isCurrentHistoryOwner() && isConversationAccessLoss(err)) revokePrivateHistory();
       if (active.current && isCurrent() && version === readVersion.current) setError(customerActionError("refresh your conversation"));
     } finally {
       if (active.current && isCurrent() && version === readVersion.current) {
@@ -89,7 +120,7 @@ function ConversationView({ id, isCurrent }: { id: string; isCurrent: () => bool
         setLoading(false);
       }
     }
-  }, [id, updateSince, isCurrent]);
+  }, [id, updateSince, isCurrent, privateHistoryEnabled, revokePrivateHistory]);
 
   useEffect(() => {
     active.current = true;
@@ -106,30 +137,33 @@ function ConversationView({ id, isCurrent }: { id: string; isCurrent: () => bool
 
   const handleReply = async () => {
     if (!active.current || !isCurrent() || sending.current || accepted || !replyText.trim() || !conversation) return;
+    const replyOwner = authSessionOwner();
+    const accessAtSend = privateAccessVersion.current;
+    const isCurrentReply = () => active.current && isCurrent();
     sending.current = true;
     setReplying(true);
     setReplyError('');
-    let ack;
     try {
-      ack = await replyToConversation(id, replyText.trim(), viewerRole);
+      const ack = await replyToConversation(id, replyText.trim(), viewerRole);
       if (!ack.success) throw new Error('Reply not accepted');
+      if (!isCurrentReply()) return;
+      setAccepted(ack.message_id);
+      setReplyText('');
+      // Reconcile the accepted write under current authorization. Private history
+      // also requires the reply's session generation and access to still be current.
+      await refresh(replyOwner === authSessionOwner() && accessAtSend === privateAccessVersion.current);
     } catch (err) {
-      if (active.current && isCurrent()) {
-
+      if (isCurrentReply()) {
+        if (privateHistoryEnabled && replyOwner === authSessionOwner() && isConversationAccessLoss(err)) {
+          revokePrivateHistory();
+        }
         setReplyError(customerRefusal(err, INQUIRY_REFUSALS, customerActionError("send your reply")));
+      }
+    } finally {
+      if (isCurrentReply()) {
         sending.current = false;
         setReplying(false);
       }
-      return;
-    }
-    if (!active.current || !isCurrent()) return;
-    setAccepted(ack.message_id);
-    setReplyText('');
-    // A confirmed write stays accepted even when the following read fails.
-    await refresh();
-    if (active.current && isCurrent()) {
-      sending.current = false;
-      setReplying(false);
     }
   };
 
@@ -168,6 +202,12 @@ function ConversationView({ id, isCurrent }: { id: string; isCurrent: () => bool
         </p>
         <p className="text-sm text-gray-500">Status: {conversation.status.replaceAll('_', ' ')}</p>
       </div>
+
+      {privateHistoryEnabled && privateDetail !== null && isAuthenticated && isCurrent()
+        && user?.id && isInquiryBuyer(conversation, id, user.id) && (
+          <BuyerPrivateInquiryHistory key={privateDetail.version} id={id} buyerId={user.id}
+            detailOwner={privateDetail.owner} isCurrent={isCurrent} />
+      )}
 
       <div className="rounded-xl border border-gray-200 p-6">
         <div className="max-h-[60vh] overflow-y-auto mb-4">
