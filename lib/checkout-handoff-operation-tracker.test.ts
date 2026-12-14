@@ -166,9 +166,13 @@ describe('open-to-consumed binding race', () => {
       expect(purchase.canUseResult()).toBe(false);
     });
 
-  it.each(orders)(
-    'withholds premature receipts after a binding refusal when $startFirst starts first and $finishFirst settles first',
-    ({ startFirst, finishFirst }) => {
+  it.each(orders.flatMap(order => [
+    { ...order, result: 'lost response', outcome: { refusal: 'transient' } as const },
+    { ...order, result: 'success with identifiers', outcome: { facts: ids } },
+    { ...order, result: 'success without identifiers', outcome: { facts: {} } },
+  ]))(
+    'withholds premature receipts after a binding refusal and $result when $startFirst starts first and $finishFirst settles first',
+    ({ startFirst, finishFirst, outcome }) => {
       const { review } = reviewClaim(open);
       const earlyInspection = startFirst === 'inspection' ? review.beginInspection() : undefined;
       const purchase = review.beginPurchase();
@@ -178,18 +182,25 @@ describe('open-to-consumed binding race', () => {
       stale.finish({ facts: { ...processing, order_id: 'stale-order' } });
       expect(stale.canUseResult()).toBe(false);
 
-      const premature = [review.beginInspection(), review.beginInspection()];
+      const mismatched = review.beginInspection();
+      const premature = review.beginInspection();
+      const withheld = () => {
+        expect(mismatched.canUseResult()).toBe(false);
+        expect(premature.canUseResult()).toBe(false);
+        expect(purchase.canUseResult()).toBe(false);
+      };
       const finish = {
-        purchase: () => purchase.finish({ refusal: 'transient' }),
+        purchase: () => purchase.finish(outcome),
         inspection: () => {
-          for (const receipt of premature) receipt.finish({ facts: processing });
+          mismatched.finish({ facts: { ...processing, order_id: 'other-order' } });
+          premature.finish({ facts: processing });
         },
       };
+      withheld();
       finish[finishFirst]();
-      expect(premature.every(receipt => !receipt.canUseResult())).toBe(true);
+      withheld();
       finish[finishFirst === 'purchase' ? 'inspection' : 'purchase']();
-      expect(premature.every(receipt => !receipt.canUseResult())).toBe(true);
-      expect(purchase.canUseResult()).toBe(false);
+      withheld();
 
       const openAgain = review.beginInspection();
       openAgain.finish({ facts: open });
@@ -197,9 +208,61 @@ describe('open-to-consumed binding race', () => {
       const fresh = review.beginInspection();
       fresh.finish({ facts: processing });
       expect(fresh.canUseResult()).toBe(true);
-      expect(premature.every(receipt => !receipt.canUseResult())).toBe(true);
+      withheld();
     },
   );
+
+  it.each(['receipt', 'refusal'].flatMap(startFirst =>
+    ['receipt', 'refusal'].flatMap(finishFirst =>
+      [false, true].map(lost => ({ startFirst, finishFirst, lost })))))(
+    'recovers overlapping inspections when $startFirst starts first, $finishFirst settles first, and prior purchase loss is $lost',
+    ({ startFirst, finishFirst, lost }) => {
+      const { review } = reviewClaim(open);
+      if (lost) review.beginPurchase().finish({ refusal: 'transient' });
+      const first = review.beginInspection();
+      const second = review.beginInspection();
+      const [receipt, refusal] = startFirst === 'receipt' ? [first, second] : [second, first];
+      const finishReceipt = () => receipt.finish({ facts: payable });
+      const finishRefusal = () => refusal.finish({ refusal: 'binding-changed' });
+      const [finish, finishLast] = finishFirst === 'receipt' ? [finishReceipt, finishRefusal] : [finishRefusal, finishReceipt];
+      const withheld = () => {
+        expect(receipt.canUseResult()).toBe(false);
+        expect(refusal.canUseResult()).toBe(false);
+      };
+
+      withheld();
+      finish();
+      withheld();
+      finishLast();
+      withheld();
+      for (const facts of [open, { ...processing, price_cents: 1300 }, { ...processing, transaction_id: undefined }]) {
+        const invalid = review.beginInspection();
+        invalid.finish({ facts });
+        expect(invalid.canUseResult()).toBe(false);
+      }
+      const fresh = review.beginInspection();
+      fresh.finish({ facts: payable });
+      expect(fresh.canUseResult()).toBe(true);
+      withheld();
+    });
+
+  it('keeps a binding refusal terminal when its inspection started after consumption', () => {
+    const { tracker, review } = reviewClaim(open);
+    const older = review.beginInspection();
+    review.beginInspection().finish({ facts: processing });
+    const conflict = review.beginInspection();
+    expect(conflict.canUseResult()).toBe(false);
+    conflict.finish({ refusal: 'binding-changed' });
+    older.finish({ refusal: 'binding-changed' });
+    expect(older.canUseResult()).toBe(false);
+    expect(conflict.canUseResult()).toBe(false);
+    review.release();
+
+    const remount = tracker.openReview('buyer-a', 'token-a');
+    const fresh = remount.beginInspection();
+    fresh.finish({ facts: payable });
+    expect(fresh.canUseResult()).toBe(false);
+  });
 
   it.each([true, false])('recovers a known-open inspection binding refusal after a lost response: %s', lost => {
     const { tracker, review } = reviewClaim(open);
@@ -394,6 +457,44 @@ describe('recoverable handoff identity', () => {
       changed.finish({ facts: { ...payable, order_id: 'changed-order' } });
       expect(changed.canUseResult()).toBe(false);
     });
+
+  it.each([true, false])('ignores a mounted older sibling clearing the claim when the older view releases first: %s', olderFirst => {
+    const { tracker, review } = reviewClaim();
+    const sibling = tracker.openReview('buyer-a', 'token-a');
+    review.setRecoverableClaim(false);
+    const [first, last] = olderFirst ? [review, sibling] : [sibling, review];
+    first.release();
+    last.release();
+
+    const remount = tracker.openReview('buyer-a', 'token-a');
+    const changed = remount.beginInspection();
+    changed.finish({ facts: { ...payable, order_id: 'changed-order' } });
+    expect(changed.canUseResult()).toBe(false);
+    const matching = remount.beginInspection();
+    matching.finish({ facts: payable });
+    expect(matching.canUseResult()).toBe(true);
+  });
+
+  it.each([true, false])('lets the last surviving view retire the claim with its purchase still pending: %s', clearBeforeSettlement => {
+    const { tracker, review } = reviewClaim();
+    const sibling = tracker.openReview('buyer-a', 'token-a');
+    sibling.beginInspection().finish({ refusal: 'binding-changed' });
+    sibling.release();
+    const stillRefused = review.beginInspection();
+    stillRefused.finish({ facts: payable });
+    expect(stillRefused.canUseResult()).toBe(false);
+    const purchase = review.beginPurchase();
+    review.release();
+    if (clearBeforeSettlement) review.setRecoverableClaim(false);
+    purchase.finish({ facts: ids });
+    if (!clearBeforeSettlement) review.setRecoverableClaim(false);
+    expect(purchase.canUseResult()).toBe(false);
+
+    const remount = tracker.openReview('buyer-a', 'token-a');
+    const fresh = remount.beginInspection();
+    fresh.finish({ facts: { ...payable, order_id: 'changed-order' } });
+    expect(fresh.canUseResult()).toBe(true);
+  });
 
   it('cleans up after claim release, the last view and pending work', () => {
     const { tracker, review } = reviewClaim();
