@@ -1,8 +1,10 @@
 import Link from 'next/link';
 import BackendListingHtml from '@/components/BackendListingHtml';
 import ListingDocumentation from '@/components/listing/ListingDocumentation';
+import AtAGlance from '@/components/listings/AtAGlance';
 import type {ListingDocument} from '@/types/listingDocuments';
 import { formatPublishedDate } from '@/lib/format';
+import { buildListingSummary } from '@/lib/listingSummary';
 import type { ListingDetail, PublicSourceReference } from '@/types';
 
 export default function PublicSourceReferencePage({ listing, reference, emitJsonLd, breadcrumbHref, documents = [] }: {
@@ -32,12 +34,15 @@ export default function PublicSourceReferencePage({ listing, reference, emitJson
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
         <div className="lg:col-span-2 space-y-6">
           <h1 className="text-3xl font-bold text-gray-900">{listing.title}</h1>
-          {reference ? <>
+          {reference && <>
             <span className="inline-flex rounded-full bg-green-50 px-3 py-1 text-sm font-medium text-green-900">Indexed from public source</span>
             <div className="flex flex-wrap gap-3 text-sm text-gray-500">
               <span>Published {listing.published_at ? formatPublishedDate(listing.published_at) : 'N/A'}</span>
               <span>{listing.view_count} views</span>
             </div>
+          </>}
+          <AtAGlance listingSummaryText={reference ? buildListingSummary(listing, reference) : 'Public source reference unavailable.'} />
+          {reference ? <>
             <div className="prose prose-sm max-w-none">
               <BackendListingHtml description={listing.description} descriptionHtml={listing.description_html}/>
             </div>

@@ -323,6 +323,7 @@ export function useSampleAmendmentDraft(draftId: string) {
     current.current = saved;
     setDraft(saved);
     request.current = null;
+    return saved;
   }
 
   async function refreshAfterUpload() {
@@ -331,6 +332,8 @@ export function useSampleAmendmentDraft(draftId: string) {
     if (!baseline || !signal || signal.aborted) throw new DraftNotLoadedError();
     const saved = await readSampleAmendment(draftId, signal);
     signal.throwIfAborted();
+    // A pending replacement can advance twice (retirement and install). The
+    // receipt has no revision to distinguish that from an intervening edit.
     if (saved.version !== baseline.version + 1 || saved.listing_id !== baseline.listing_id ||
         saved.base_listing_version_id !== baseline.base_listing_version_id ||
         saved.content.listing_language !== baseline.content.listing_language ||

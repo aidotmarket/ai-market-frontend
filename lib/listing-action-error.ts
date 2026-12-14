@@ -89,6 +89,8 @@ export function sampleAmendmentErrorCode(error: unknown): string | undefined {
 }
 
 export const SAMPLE_AMENDMENTS_DISABLED_MESSAGE = 'Sample changes are currently unavailable.';
+export const SAMPLE_DRAFT_COPY_REMOVED_MESSAGE = 'Your previous draft copy was removed.';
+export const LIVE_SAMPLE_UNCHANGED_MESSAGE = 'The live sample is unchanged.';
 
 export function sampleAmendmentLicenceRefusal(error: unknown): string | undefined {
   if (record(record(error)?.response)?.status !== 409) return undefined;

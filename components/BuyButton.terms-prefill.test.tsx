@@ -81,7 +81,7 @@ it.each([false, true])('preserves listing signer details in the real Terms promp
 
   const authority = await screen.findByRole('checkbox', { name: 'Confirm licence authority' });
   await waitFor(() => expect((authority as HTMLInputElement).disabled).toBe(false));
-  expect(screen.getAllByText('Fetched bytes match the server hash')).toHaveLength(2);
+  expect(screen.getAllByText('Verified licence')).toHaveLength(1);
   for (const [label, value] of [
     ['Typed full name', 'Maxwell Synthetic Prefill Buyer'],
     ['Signer title', 'President'],

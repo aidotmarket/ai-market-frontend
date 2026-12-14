@@ -415,7 +415,6 @@ it('withholds the summary with the listing after a refresh fails to renew its le
   const page = await ListingDetailPage({ params: Promise.resolve({ slug: listing.slug }) });
 
   vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'performance', 'Date'] });
-  composition.enabled = true;
   document.body.replaceChildren();
   refresh.mockClear();
   try {
@@ -434,7 +433,6 @@ it('withholds the summary with the listing after a refresh fails to renew its le
     expect(view.container.textContent).not.toContain('CC BY 4.0');
     expect(view.container.textContent).not.toContain('$29.00');
   } finally {
-    composition.enabled = false;
     vi.useRealTimers();
   }
 });
@@ -998,17 +996,31 @@ it('renders approved At a glance on the buyer route with a pinned present snapsh
   const html = await renderPage(makeListing({at_a_glance: summary}));
   expect(html).toContain('At a glance');
   expect(html).toContain('One recorded sale');
+  expect(html).not.toContain('Seller-approved summary.');
   expect(html).toMatchSnapshot();
 });
 
-it('keeps empty and null summaries byte-identical to the legacy absent buyer route', async () => {
+it('server-renders the summary inside At a glance after the breadcrumb, title and metadata without enrichment', async () => {
   const {emptySummaries} = await import('@/tests/summaryFixture');
   fetchPublicListing.mockReset(); fetchListingVersions.mockReset();
-  const legacy = await renderPage(makeListing());
-  for (const at_a_glance of [null, ...emptySummaries]) {
-    const html = await renderPage(makeListing({at_a_glance}));
-    expect(html).not.toContain('At a glance');
-    expect(html).toBe(legacy);
+  for (const at_a_glance of [undefined, null, ...emptySummaries]) {
+    const container = document.createElement('div');
+    container.innerHTML = await renderPage(makeListing({at_a_glance}));
+    const page = within(container);
+    const card = page.getByRole('region', {name: 'At a glance'});
+    const summary = card.querySelector('p#listing-summary');
+    expect(summary?.textContent).toBe(
+      '“Test Dataset” is a dataset from Seller Co. The listing specifies csv format, 10 rows, CC-BY-4.0 as the licence, and free access.',
+    );
+    expect(container.querySelectorAll('p#listing-summary')).toHaveLength(1);
+    expect(card.querySelector('h3')).toBeNull();
+    const breadcrumb = page.getByRole('navigation');
+    const title = page.getByRole('heading', {level: 1});
+    const published = page.getByText('Published Jun 1, 2026');
+    const views = page.getByText('1 views');
+    for (const [first, second] of [[breadcrumb, title], [title, published], [published, views], [views, card]]) {
+      expect(first.compareDocumentPosition(second) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    }
   }
 });
 
@@ -1049,7 +1061,7 @@ describe('fresh public payload transitions', () => {
     }));
     page = within(document.body);
     expect(page.getByText('Description after source change.', {exact: true})).toBeTruthy();
-    expect(page.queryByRole('region', {name: 'At a glance'})).toBeNull();
+    expect(page.getByRole('region', {name: 'At a glance'}).querySelector('p#listing-summary')).not.toBeNull();
     expect(page.queryByText('One recorded sale', {exact: true})).toBeNull();
     expect(page.queryByText('One current inventory record', {exact: true})).toBeNull();
     expect(fetchPublicListing).toHaveBeenCalledTimes(3);
@@ -1058,11 +1070,13 @@ describe('fresh public payload transitions', () => {
     ]);
   });
 
-  it('renders At a glance when a later render changes from absent to current', async () => {
+  it('adds enrichment to At a glance when a later render changes from absent to current', async () => {
     const {summary} = await import('@/tests/summaryFixture');
 
     document.body.innerHTML = await renderPage(makeListing({at_a_glance: null}));
-    expect(within(document.body).queryByRole('region', {name: 'At a glance'})).toBeNull();
+    const initialCard = within(document.body).getByRole('region', {name: 'At a glance'});
+    expect(initialCard.querySelector('p#listing-summary')).not.toBeNull();
+    expect(within(initialCard).queryByText('One recorded sale', {exact: true})).toBeNull();
 
     document.body.innerHTML = await renderPage(makeListing({at_a_glance: summary}));
     const page = within(document.body);
