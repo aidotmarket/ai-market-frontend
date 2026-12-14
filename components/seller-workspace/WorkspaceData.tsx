@@ -1,6 +1,6 @@
 'use client';
 import {DescribeListingAction} from './GuidedListingFlow';
-import {listingDraftError,sampleAmendmentError,sampleAmendmentErrorCode} from '@/lib/listing-action-error';
+import {listingDraftError,sampleAmendmentError,sampleAmendmentErrorCode,LIVE_SAMPLE_UNCHANGED_MESSAGE,SAMPLE_DRAFT_COPY_REMOVED_MESSAGE} from '@/lib/listing-action-error';
 import {authorityCode} from '@/lib/vectoraizHandoff';
 
 import { useEffect, useMemo, useRef, useState } from 'react';
@@ -102,21 +102,30 @@ export const SAMPLE_REFUSALS:Record<string,string>={
   sample_size_out_of_range:'This file is larger than the per-file sample limit. Choose a smaller file, or continue without a sample.',
   SAMPLE_UPLOAD_RATE:'Too many sample uploads were started. Please wait and try again.',
 };
+const EARLIER_SAMPLE_REMOVED_SUFFIX = '. The earlier sample file was removed.';
+
 export function sampleUploadRefusal(detail:unknown) {
   const raw=typeof detail==='string'?detail:'';
-  const bound=raw.match(/^(SAMPLE_[A-Z_]+)/)?.[1];
-  const indexed=raw.match(/^index \d+: (.+)$/)?.[1];
-  const key=bound ?? indexed ?? raw;
-  const code=Object.hasOwn(SAMPLE_REFUSALS,key)?(bound ?? (indexed ? raw : key)):'sample_upload_refused';
-  return {code,copy:SAMPLE_REFUSALS[key] ?? 'The sample upload was refused. Check the saved file and try again.'};
+  const removed = raw.endsWith(EARLIER_SAMPLE_REMOVED_SUFFIX);
+  const reason = removed ? raw.slice(0, -EARLIER_SAMPLE_REMOVED_SUFFIX.length) : raw;
+  const bound = reason.match(/^(SAMPLE_[A-Z_]+)/)?.[1];
+  const indexed = reason.match(/^index \d+: (.+)$/)?.[1];
+  const key = bound ?? indexed ?? reason;
+  const recognized = Object.hasOwn(SAMPLE_REFUSALS, key);
+  const code = recognized ? key : 'sample_upload_refused';
+  const copy = removed && key === 'sample_upload_refused' ? 'This repeated upload was previously refused.'
+    : recognized ? SAMPLE_REFUSALS[key] : 'The sample upload was refused. Check the saved file and try again.';
+  const disabled = reason === 'Not Found' || reason.toLowerCase() === 'sample_amendment_disabled';
+  return {code, copy, removed, disabled};
 }
 
 type AmendmentSampleControls = {
   draftId: string;
   onBusyChange: (busy: boolean) => void;
   onUploaded: (index: number) => Promise<void>;
+  onUploadNeedsReload: (index: number) => void;
   onSourceChanged: () => void;
-  onDisabled: () => void;
+  onDisabled: (draftCopyRemoved?: boolean) => void;
 };
 
 export function FrozenWorkspaceSampleSelection({connection, source, indices, uploadedIndices, onSave, onVisibleChange, controls}: {
@@ -380,25 +389,27 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
       await saveSampleIndices(persisted);
     }catch(failure){
       if(!mounted.current||sourceVersionRef.current!==uploadEpoch)return;
-      const detail=axios.isAxiosError(failure)?failure.response?.data?.detail:undefined;
-      const uploadNotFound = !uploadConfirmed && axios.isAxiosError(failure) && failure.response?.status === 404;
+      const response = axios.isAxiosError(failure) ? failure.response : undefined;
+      const detail = response?.data?.detail;
+      const refusal = sampleUploadRefusal(detail);
+      const removed = !uploadConfirmed && refusal.removed;
+      const uploadNotFound = !uploadConfirmed && response?.status === 404;
       if (amendment && uploadNotFound && detail === 'Sample source not found') {
         setAmendmentBusy(false);
         amendment.onSourceChanged();
         return;
       }
       if (amendment && (sampleAmendmentErrorCode(failure) === 'sample_amendment_disabled' ||
-        (uploadNotFound && detail === 'Not Found'))) {
-        amendment.onDisabled();
+        (uploadNotFound && refusal.disabled))) {
+        amendment.onDisabled(removed);
         return;
       }
-      if(!amendment&&axios.isAxiosError(failure)&&failure.response?.status===404&&detail!=='Sample source not found'){
+      if (!amendment && !removed && uploadNotFound && detail !== 'Sample source not found') {
         setSampleError('Sample uploads are not enabled here yet. Your selected files are saved privately. Continue preparing your listing without a sample.');return;
       }
       if (!amendment) {
-        const response = axios.isAxiosError(failure) ? failure.response : undefined;
         const code = typeof detail === 'string' && ['FIRST_PARTY_SESSION_REQUIRED', 'BAD_ORIGIN', 'CSRF_REQUIRED'].includes(detail)
-          ? detail : sampleUploadRefusal(detail).code;
+          ? detail : refusal.code;
         console.error('Sample upload failed', {
           status: response?.status,
           code,
@@ -406,8 +417,19 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
         });
       }
       if (amendment && failure instanceof Error && failure.message === 'sample_selection_save_failed') return;
-      const copy=sampleAmendmentError(failure, sampleUploadRefusal(detail).copy);
-      setSampleRows(rows=>({...rows,[index]:{progress:0,uploaded:frozen && previouslySaved,error:copy}}));
+      const uncertain = !!amendment && !uploadConfirmed && axios.isAxiosError(failure) && !response;
+      const needsReload = removed || uncertain;
+      let copy = sampleAmendmentError(failure, refusal.copy);
+      if (removed) {
+        copy += ` ${SAMPLE_DRAFT_COPY_REMOVED_MESSAGE}${amendment ? ` ${LIVE_SAMPLE_UNCHANGED_MESSAGE}` : ''}`;
+      } else if (uncertain) {
+        copy = 'We could not confirm the sample upload outcome.';
+      }
+      if (needsReload && amendment) {
+        copy += ' Reload sample draft before continuing.';
+        amendment.onUploadNeedsReload(index);
+      }
+      setSampleRows(rows=>({...rows,[index]:{progress:0,uploaded:frozen && previouslySaved && !needsReload,error:copy}}));
     } finally { if (mounted.current) setAmendmentBusy(false); }
 
   };

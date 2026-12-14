@@ -209,6 +209,136 @@ function pausedAmendment(content: Partial<SavedListingDraft['content']>, version
 }
 
 it.each([
+  ['SAMPLE_SELLER_QUOTA_BYTES: 2147483648', 'Your sample storage limit has been reached.', false],
+  ['sample_upload_refused', 'This repeated upload was previously refused.', true],
+] as const)('reloads after a committed draft-copy removal reported as %s', async (reason, safeCopy, replay) => {
+  const {saved, open} = pausedAmendment({sample_decision: 'member_files', sample_object_indices: [0, 1]});
+  const grant = id(51);
+  const preview = (version: number) => ({
+    version, publication_version_id: 'base-version', eligible_grant_ids: [grant],
+  });
+  let version = 1;
+  let draftCopyAvailable = true;
+  mocks.amendment.mockImplementation(async () => ({...saved(), version}));
+  mocks.currentPublication.mockResolvedValue({listing_id: 'original-listing', listing_version_id: 'base-version',
+    slug: 'regional-sales', status: 'published', is_listed: true});
+  const liveFiles = [0, 1].map(index => ({index, state: 'available'}));
+  mocks.buyer.mockResolvedValue({sample_files: liveFiles});
+  mocks.readAmendmentReview.mockImplementation(async () => {
+    if (!draftCopyAvailable) throw refusal('sample_selection_changed');
+    return {sample_files: liveFiles};
+  });
+  let releaseConsent!: (value: ReturnType<typeof preview>) => void;
+  if (replay) mocks.preview.mockReturnValueOnce(new Promise(resolve => { releaseConsent = resolve; }));
+  mocks.preview.mockResolvedValue(preview(5));
+  mocks.upload.mockImplementationOnce(async () => {
+    version++;
+    draftCopyAvailable = false;
+    throw refusal(`${reason}. The earlier sample file was removed.`);
+  });
+  open();
+  if (!replay) {
+    fireEvent.click(await screen.findByRole('checkbox', {name: /Allow AI preview/}));
+    fireEvent.click(screen.getByRole('checkbox', {name: grant}));
+  }
+  const review = () => screen.getByRole<HTMLButtonElement>('button', {name: 'Review sample change'});
+  const upload = () => fireEvent.change(screen.getByLabelText('Upload sample sales.csv (file 1)'), {
+    target: {files: [new File(['sales'], 'sales.csv')]},
+  });
+  await screen.findByLabelText('Upload sample sales.csv (file 1)');
+  expect(review().disabled).toBe(replay);
+  upload();
+  const alert = await screen.findByRole('alert');
+  expect(alert.textContent).toContain(safeCopy);
+  expect(alert.textContent).toContain('Your previous draft copy was removed.');
+  expect(alert.textContent).toContain('The live sample is unchanged.');
+  expect(alert.textContent).not.toContain('2147483648');
+  expect(alert.textContent).not.toContain('sample_upload_refused');
+  if (replay) await act(async () => releaseConsent(preview(5)));
+  expect(screen.queryByRole('progressbar', {name: /sales.csv/})).toBeNull();
+  expect(screen.queryByRole('checkbox', {name: /Allow AI preview/})).toBeNull();
+  expect(review().disabled).toBe(true);
+  fireEvent.click(review());
+  expect(mocks.amendmentReview).not.toHaveBeenCalled();
+  expect(mocks.amendmentSave).not.toHaveBeenCalled();
+  expect(mocks.amendment).toHaveBeenCalledTimes(1);
+
+  const reload = () => fireEvent.click(screen.getByRole('button', {name: 'Reload sample draft'}));
+  if (replay) {
+    mocks.amendment.mockRejectedValueOnce(new AxiosError('Network Error', 'ERR_NETWORK'));
+    reload();
+    await screen.findByText('The sample change could not be completed. Refresh the draft or try again.');
+    expect(screen.queryByRole('button', {name: 'Review sample change'})).toBeNull();
+  }
+  mocks.preview.mockResolvedValue(preview(6));
+  reload();
+  const freshOptIn = await screen.findByRole<HTMLInputElement>('checkbox', {name: /Allow AI preview/});
+  expect(freshOptIn.checked).toBe(false);
+  expect(mocks.buyer).toHaveBeenCalledWith('regional-sales', expect.any(AbortSignal));
+  expect(screen.queryByRole('progressbar', {name: /sales.csv/})).toBeNull();
+  expect(screen.getByRole('progressbar', {name: /regions.csv/})).toBeTruthy();
+  expect(review().disabled).toBe(true);
+  expect(mocks.amendmentSave).not.toHaveBeenCalled();
+
+  mocks.upload.mockImplementationOnce(async () => {
+    version++;
+    draftCopyAvailable = true;
+  });
+  upload();
+  await waitFor(() => expect(review().disabled).toBe(false));
+  const [failedUpload, recoveredUpload] = mocks.upload.mock.calls;
+  expect(recoveredUpload[4]).not.toBe(failedUpload[4]);
+  expect(recoveredUpload[6]).toBe('sample-draft');
+  expect(mocks.amendmentSave).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({version: 3}), [0, 1], expect.any(String), expect.any(AbortSignal), undefined);
+  mocks.amendmentReview.mockImplementation(async (draft, choice) => ({
+    fields: draft.content,
+    sample_amendment: {before: [{index: 0}, {index: 1}], ai_preview: choice},
+    sample_files: liveFiles.map(file => ({...file, key_basename: file.index === 0 ? 'sales.csv' : 'regions.csv', size: 32})),
+    sample_changes: {removed: [], retained: [1], added_or_replaced: [0]},
+    approval_available: false, missing_fields: [],
+    rendered_html: '<h1>Review</h1>', review_hash: 'recovered-review',
+  }));
+  fireEvent.click(review());
+  await screen.findByText('AI preview: Off for the resulting sample');
+  expect(mocks.amendmentReview).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({content: expect.objectContaining({sample_object_indices: [0, 1]})}),
+    {enabled: false, consent_revision: 6, grant_ids: [], profile: null}, expect.any(AbortSignal));
+});
+
+it.each([
+  {detail: 'index 0: sample size mismatch', copy: 'exactly the saved file size'},
+  {detail: 'sample_upload_refused', copy: 'previously refused'},
+  {detail: 'Unexpected detail. The earlier sample file was removed. More detail.', copy: 'The sample upload was refused'},
+  {detail: null, copy: 'We could not confirm the sample upload outcome.'},
+])('distinguishes refusals without a committed removal signal ($detail)', async ({detail, copy}) => {
+  const {open} = pausedAmendment({sample_decision: 'member_files', sample_object_indices: [0]});
+  mocks.readAmendmentReview.mockResolvedValue({sample_files: [{index: 0, state: 'available'}]});
+  mocks.upload.mockRejectedValueOnce(detail === null ? new AxiosError('Network Error', 'ERR_NETWORK') : refusal(detail));
+  open();
+  await screen.findByRole('checkbox', {name: /Allow AI preview/});
+  fireEvent.change(screen.getByLabelText('Upload sample sales.csv (file 1)'), {
+    target: {files: [new File(['sales'], 'sales.csv')]},
+  });
+  const alert = await screen.findByRole('alert');
+  expect(alert.textContent).toContain(copy);
+  expect(alert.textContent).not.toContain('Your previous draft copy was removed.');
+  expect(alert.textContent).not.toContain('Unexpected detail');
+  const review = () => screen.getByRole<HTMLButtonElement>('button', {name: 'Review sample change'});
+  expect(review().disabled).toBe(detail === null);
+  expect(screen.queryByText('Selected for review.') !== null).toBe(detail !== null);
+  expect(mocks.amendmentSave).not.toHaveBeenCalled();
+  if (detail === null) {
+    fireEvent.click(review());
+    expect(mocks.amendmentReview).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', {name: 'Reload sample draft'}));
+    await waitFor(() => expect(review().disabled).toBe(false));
+    expect(screen.getByText('Selected for review.')).toBeTruthy();
+    expect(mocks.amendmentSave).not.toHaveBeenCalled();
+  }
+});
+
+it.each([
   {scenario: 'signed preparation', licensed: true},
   {scenario: 'unsigned amendment'},
   {scenario: 'default-off GET recovery', defaultOff: true},
