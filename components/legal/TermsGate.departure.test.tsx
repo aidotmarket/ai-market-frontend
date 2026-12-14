@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 // Hosted CI only: all terms transports and the form are synthetic.
-import React, { StrictMode, useEffect } from 'react';
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import React, { Children, isValidElement, StrictMode, useEffect, type ReactNode } from 'react';
+import { act, cleanup, fireEvent, render, renderHook, screen } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { useTermsGate } from './TermsGate';
 import type { User } from '@/types';
@@ -98,4 +98,37 @@ it('keeps preload acceptance across same-account refresh', async () => {
   await act(async () => fireEvent.click(screen.getByText('Run')));
   expect(mocks.terms).toHaveBeenCalledTimes(count);
   expect(mocks.action).toHaveBeenCalledOnce();
+});
+
+
+function closeHandler(prompt: ReactNode): (() => void) | undefined {
+  for (const child of Children.toArray(prompt)) {
+    if (!isValidElement<{ 'aria-label'?: string; onClick?: () => void; children?: ReactNode }>(child)) continue;
+    if (child.props['aria-label'] === 'Close') return child.props.onClick;
+    const close = closeHandler(child.props.children);
+    if (close) return close;
+  }
+}
+
+it('ignores a queued cancel from a closed prompt after another prompt opens in the same visit', async () => {
+  mocks.terms.mockResolvedValue({ accepted: false });
+  const firstAction = vi.fn();
+  const { result } = renderHook(() => useTermsGate());
+  await act(async () => { await result.current.ensureTermsAccepted(firstAction); });
+  const staleClose = closeHandler(result.current.TermsGatePrompt());
+  expect(staleClose).toBeTypeOf('function');
+  act(() => staleClose!());
+
+  await act(async () => { await result.current.ensureTermsAccepted(mocks.action); });
+  const currentClose = closeHandler(result.current.TermsGatePrompt());
+  expect(currentClose).toBeTypeOf('function');
+  act(() => staleClose!());
+  expect(result.current.hardGateOpen).toBe(true);
+  expect(result.current.hasPendingAction()).toBe(true);
+  expect(firstAction).not.toHaveBeenCalled();
+  expect(mocks.action).not.toHaveBeenCalled();
+
+  act(() => currentClose!());
+  expect(result.current.hardGateOpen).toBe(false);
+  expect(result.current.hasPendingAction()).toBe(false);
 });

@@ -10,15 +10,24 @@ import { getTermsPartyContext, isTermsGateEnforced } from '@/components/legal/te
 
 type PendingAction = () => unknown | Promise<unknown>;
 
+interface Prompt {
+  context: TermsPartyContext;
+  prefill?: TermsAcceptancePrefill;
+  action: PendingAction | null;
+}
+
+interface TermsVisit {
+  checking: boolean;
+  prompt: Prompt | null;
+}
+
 export function useTermsGate(acceptanceContext: TermsAcceptanceContext = 'buyer', options: { preloadAcceptance?: boolean; requireAcceptance?: boolean; actionContextKey?: string } = {}) {
   const user = useAuthStore((s) => s.user);
   const { toast } = useToast();
-  const [promptContext, setPromptContext] = useState<TermsPartyContext | null>(null);
-  const [promptPrefill, setPromptPrefill] = useState<TermsAcceptancePrefill | undefined>();
-  const [hardGateOpen, setHardGateOpen] = useState(false);
+  const [prompt, setPrompt] = useState<Prompt | null>(null);
   const [checkingTerms, setCheckingTerms] = useState(false);
-  const visitRef = useRef<{ checking: boolean; pendingAction: PendingAction | null } | null>(null);
-  const [promptVisit, setPromptVisit] = useState<typeof visitRef.current>(null);
+  const visitRef = useRef<TermsVisit | null>(null);
+  const hardGateOpen = Boolean(prompt?.action);
   const context = getTermsPartyContext(user);
   const contextKey = context ? JSON.stringify(context) : null;
   const [acceptedContextKey, setAcceptedContextKey] = useState<string | null>(null);
@@ -26,12 +35,9 @@ export function useTermsGate(acceptanceContext: TermsAcceptanceContext = 'buyer'
   const { preloadAcceptance = false, requireAcceptance = false, actionContextKey } = options;
 
   useLayoutEffect(() => {
-    visitRef.current = { checking: false, pendingAction: null };
+    visitRef.current = { checking: false, prompt: null };
     setCheckingTerms(false);
-    setPromptContext(null);
-    setPromptPrefill(undefined);
-    setHardGateOpen(false);
-    setPromptVisit(null);
+    setPrompt(null);
     setAcceptedContextKey(null);
     return () => { visitRef.current = null; };
   }, [contextKey, acceptanceContext, actionContextKey]);
@@ -49,7 +55,7 @@ export function useTermsGate(acceptanceContext: TermsAcceptanceContext = 'buyer'
   const ensureTermsAccepted = useCallback(async <T,>(action: () => T | Promise<T>, prefill?: TermsAcceptancePrefill): Promise<T | undefined> => {
     const visit = visitRef.current;
     const isCurrent = () => visit !== null && visitRef.current === visit;
-    if (!visit || visit.checking || visit.pendingAction) return;
+    if (!visit || visit.checking || visit.prompt?.action) return;
     if (preloadAcceptance && termsAccepted) return action();
     const context = getTermsPartyContext(user);
     if (!context) {
@@ -85,23 +91,25 @@ export function useTermsGate(acceptanceContext: TermsAcceptanceContext = 'buyer'
       return await action();
     }
 
-    setPromptVisit(visit);
-    setPromptContext(context);
-    setPromptPrefill(prefill);
-    if (requireAcceptance || isTermsGateEnforced()) {
-      visit.pendingAction = action;
-      setHardGateOpen(true);
-      return;
-    }
+    const prompt = { context, prefill, action: requireAcceptance || isTermsGateEnforced() ? action : null };
+    visit.prompt = prompt;
+    setPrompt(prompt);
+    if (prompt.action) return;
 
     toast('Please review and accept the ai.market Terms and Conditions.', 'info');
     return await action();
   }, [contextKey, preloadAcceptance, requireAcceptance, termsAccepted, toast, user, actionContextKey, acceptanceContext]);
 
   const TermsGatePrompt = useCallback(() => {
-    if (!promptContext || !promptVisit || visitRef.current !== promptVisit) return null;
+    const visit = visitRef.current;
+    if (!visit || !prompt || visit.prompt !== prompt) return null;
+    const isCurrent = () => visitRef.current === visit && visit.prompt === prompt;
+    const replacePrompt = (replacement: Prompt | null) => {
+      visit.prompt = replacement;
+      setPrompt(replacement);
+    };
 
-    if (hardGateOpen) {
+    if (prompt.action) {
       return (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 px-4 py-6">
           <div className="max-h-[90vh] w-full max-w-3xl overflow-y-auto rounded-lg bg-white p-6 shadow-xl">
@@ -113,10 +121,8 @@ export function useTermsGate(acceptanceContext: TermsAcceptanceContext = 'buyer'
               <button
                 type="button"
                 onClick={() => {
-                  if (visitRef.current !== promptVisit) return;
-                  setHardGateOpen(false);
-                  if (requireAcceptance) setPromptContext(null);
-                  promptVisit.pendingAction = null;
+                  if (!isCurrent()) return;
+                  replacePrompt(requireAcceptance ? null : { ...prompt, action: null });
                 }}
                 className="rounded-md px-2 py-1 text-sm text-gray-500 hover:bg-gray-100 hover:text-gray-700"
                 aria-label="Close"
@@ -125,18 +131,16 @@ export function useTermsGate(acceptanceContext: TermsAcceptanceContext = 'buyer'
               </button>
             </div>
             <TermsAcceptanceForm
-              context={promptContext}
+              context={prompt.context}
               acceptanceContext={acceptanceContext}
-              prefill={promptPrefill}
+              prefill={prompt.prefill}
               compact
+              isCurrent={isCurrent}
               onAccepted={async () => {
-                if (visitRef.current !== promptVisit) return;
-                setAcceptedContextKey(JSON.stringify(promptContext));
-                setHardGateOpen(false);
-                setPromptContext(null);
-                const action = promptVisit.pendingAction;
-                promptVisit.pendingAction = null;
-                await action?.();
+                if (!isCurrent()) return;
+                replacePrompt(null);
+                setAcceptedContextKey(JSON.stringify(prompt.context));
+                await prompt.action?.();
               }}
             />
           </div>
@@ -156,7 +160,7 @@ export function useTermsGate(acceptanceContext: TermsAcceptanceContext = 'buyer'
             </Link>
             <button
               type="button"
-              onClick={() => { if (visitRef.current === promptVisit) setPromptContext(null); }}
+              onClick={() => { if (isCurrent()) replacePrompt(null); }}
               className="rounded-md px-2 py-1 text-[#303F9F] hover:bg-white/60"
             >
               Dismiss
@@ -165,9 +169,9 @@ export function useTermsGate(acceptanceContext: TermsAcceptanceContext = 'buyer'
         </div>
       </div>
     );
-  }, [acceptanceContext, hardGateOpen, promptContext, promptPrefill, promptVisit, requireAcceptance]);
+  }, [acceptanceContext, prompt, requireAcceptance]);
 
-  const hasPendingAction = useCallback(() => Boolean(visitRef.current?.checking || visitRef.current?.pendingAction), []);
+  const hasPendingAction = useCallback(() => Boolean(visitRef.current?.checking || visitRef.current?.prompt?.action), []);
 
   return { ensureTermsAccepted, TermsGatePrompt, checkingTerms, termsAccepted, hardGateOpen, hasPendingAction };
 }

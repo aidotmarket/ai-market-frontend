@@ -12,7 +12,7 @@ vi.mock('@/store/auth', () => ({ useAuthStore: () => ({ user: mocks.authenticate
 vi.mock('@/api/client', () => ({ api: { post: mocks.post } }));
 vi.mock('@/components/Toast', () => ({ useToast: () => ({ toast: vi.fn() }) }));
 vi.mock('@/hooks/useListingOwnership', () => ({ useListingOwnership: () => ({ isOwner: false, checkingOwnership: false }) }));
-vi.mock('@/components/legal/TermsGate', () => ({ useTermsGate: () => ({ ensureTermsAccepted: vi.fn(), TermsGatePrompt: () => null, checkingTerms: false }) }));
+vi.mock('@/components/legal/TermsGate', () => ({ useTermsGate: () => ({ ensureTermsAccepted: vi.fn(), TermsGatePrompt: () => null, checkingTerms: false, hardGateOpen: false, hasPendingAction: () => false }) }));
 vi.mock('@/components/legal/VersionedTermsCopy', () => ({ useServedTermsVersion: () => '1.1' }));
 
 // Frozen output of main 8074c2ca using the same props, mocks and jsdom origin.

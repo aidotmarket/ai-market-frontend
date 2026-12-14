@@ -18,7 +18,7 @@ vi.mock('@/store/auth', () => ({ authSessionIdentity: () => ports.userId, useAut
 vi.mock('@/components/allai/AllAIContext', () => ({ useAllAI: () => ({ openReportIssue: ports.report }) }));
 vi.mock('@/components/Toast', () => ({ useToast: () => ({ toast: vi.fn() }) }));
 vi.mock('@/components/legal/TermsGate', () => ({ useTermsGate: () => ({
-  ensureTermsAccepted: async (action: () => unknown) => action(), TermsGatePrompt: () => null, checkingTerms: false,
+  ensureTermsAccepted: async (action: () => unknown) => action(), TermsGatePrompt: () => null, checkingTerms: false, hardGateOpen: false, hasPendingAction: () => false,
 }) }));
 vi.mock('@/components/orders/GatewayDeliverySection', () => ({ default: ({ onPresenceChange }: { onPresenceChange: (present: boolean) => void }) => {
   ports.gateway();

@@ -37,7 +37,7 @@ vi.mock('@/api/orders', () => ({ getMyOrders: ports.orders, getOrder: ports.orde
 vi.mock('@/api/transactions', () => ({ getMyTransactions: ports.transactions, getTransaction: ports.refused, confirmTransaction: ports.refused, deliverTransaction: ports.refused }));
 vi.mock('@/api/checkout', () => ({ createCheckout: ports.checkout }));
 vi.mock('@/components/Toast', () => ({ useToast: () => ({ toast: ports.refused }) }));
-vi.mock('@/components/legal/TermsGate', () => ({ useTermsGate: () => ({ ensureTermsAccepted: ports.refused, TermsGatePrompt: () => null, checkingTerms: false }) }));
+vi.mock('@/components/legal/TermsGate', () => ({ useTermsGate: () => ({ ensureTermsAccepted: ports.refused, TermsGatePrompt: () => null, checkingTerms: false, hardGateOpen: false, hasPendingAction: () => false }) }));
 vi.mock('@/components/legal/termsContext', () => ({ getTermsPartyContext: () => ({ party_type: 'user', party_id: 'synthetic-buyer' }) }));
 vi.mock('@/components/legal/VersionedTermsCopy', () => ({ useServedTermsVersion: () => null }));
 vi.mock('@/components/legal/terms12Copy', () => ({ CARD_BUYER_TOTAL: 'Synthetic' }));

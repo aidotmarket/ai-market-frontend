@@ -79,13 +79,24 @@ export default function BuyButton({
   const [checkoutRefusal, setCheckoutRefusal] = useState<CheckoutRefusal | null>(null);
   const domainEnabled = checkoutDomainEnabled();
   const requestIdentity = checkoutReplayKey(user?.id || '', listingId, versionId, checkoutContext?.handoffToken);
-  // Only committed context changes retire work; object/token refresh and field edits do not.
   const visitContext = JSON.stringify([requestIdentity, isAuthenticated, isOwner, domainEnabled, getTermsPartyContext(user)]);
+  const licenceHash = licenseDetails?.sha256;
+  const covenantHash = licenseDetails?.covenant_sha256;
+  const riderHash = licenseDetails?.rider_sha256;
+  const acceptanceComplete = licenseDetails
+    ? Boolean(licenseVerified && typedName.trim() && signerTitle.trim() && businessLegalName.trim() &&
+        /^[A-Za-z]{2}$/.test(jurisdiction.trim()) && authorityConfirmed)
+    : !domainEnabled;
+  const canSubmitFresh = isAuthenticated && !isOwner && !checkingOwnership && !purchasedOrder &&
+    !disabledReason && !recoveryOnly && !(domainEnabled && checkoutRefusal?.blocked) && acceptanceComplete;
+  // Admission can be revoked while an admitted checkout still owns its response and replay.
+  const admissionContext = JSON.stringify([visitContext, licenceHash, covenantHash, riderHash, canSubmitFresh]);
+  const admissionRef = useRef<{ context: string } | null>(null);
   const checkoutVisit = useRef<{ context: string } | null>(null);
   const acceptedRequest = useRef<{ identity: string; acceptance: LicenseAcceptanceFields; options: DomainCheckoutOptions } | null>(null);
   const [processingIdentity, setProcessingIdentity] = useState<string | null>(null);
   const inflightRef = useRef<string | null>(null);
-  const { ensureTermsAccepted, TermsGatePrompt, checkingTerms, hardGateOpen, hasPendingAction } = useTermsGate('buyer', { actionContextKey: visitContext });
+  const { ensureTermsAccepted, TermsGatePrompt, checkingTerms, hardGateOpen, hasPendingAction } = useTermsGate('buyer', { actionContextKey: admissionContext });
 
   useLayoutEffect(() => {
     // A fresh object on every setup prevents StrictMode cleanup/setup from reviving work.
@@ -96,13 +107,18 @@ export default function BuyButton({
     setCheckoutRefusal(null);
     return () => { checkoutVisit.current = null; };
   }, [visitContext]);
+  useLayoutEffect(() => {
+    admissionRef.current = { context: admissionContext };
+    return () => { admissionRef.current = null; };
+  }, [admissionContext]);
+
   const handleVerificationChange = useCallback((verified: boolean) => setLicenseVerified(verified), []);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     setAuthorityConfirmed(false);
     setLicenseVerified(false);
     setCheckoutRefusal(previous => domainEnabled && previous?.blocked ? previous : null);
-  }, [domainEnabled, licenseDetails?.sha256, licenseDetails?.covenant_sha256, licenseDetails?.rider_sha256]);
+  }, [domainEnabled, licenceHash, covenantHash, riderHash]);
 
   useEffect(() => {
     // Session renewal must not discard an in-memory claim when storage is unavailable.
@@ -187,12 +203,13 @@ export default function BuyButton({
     );
   }
 
-  const startCheckout = async () => {
+  const startCheckout = async (admission?: NonNullable<typeof admissionRef.current>) => {
     const visit = checkoutVisit.current;
     const isCurrent = () => visit !== null && checkoutVisit.current === visit;
     if (!isCurrent() || visit?.context !== visitContext) return;
-    if (recoveryOnly && acceptedRequest.current?.identity !== requestIdentity) return;
-    if (disabledReason && !(domainEnabled && acceptedRequest.current?.identity === requestIdentity)) return;
+    const admitted = domainEnabled && acceptedRequest.current?.identity === requestIdentity
+      ? acceptedRequest.current : null;
+    if (!admitted && (!canSubmitFresh || !admission || admissionRef.current !== admission)) return;
     // Dedupe guard: ignore if same listing checkout is in-flight
     const inflightKey = `${listingId}:${versionId ?? 'latest'}`;
     if (inflightRef.current === inflightKey) return;
@@ -202,23 +219,24 @@ export default function BuyButton({
     setLoading(true);
 
     try {
-      const acceptance: LicenseAcceptanceFields | undefined = licenseDetails ? {
+      const acceptance: LicenseAcceptanceFields | undefined = admitted?.acceptance ?? (licenseDetails && authorityConfirmed ? {
         accept_license_sha256: licenseDetails.sha256,
         accept_covenant_sha256: licenseDetails.covenant_sha256,
         accept_rider_sha256: licenseDetails.rider_sha256,
-        authority_confirmed: true,
+        authority_confirmed: authorityConfirmed,
         typed_name: typedName.trim(),
         signer_title: signerTitle.trim(),
         business_legal_name: businessLegalName.trim(),
         jurisdiction: jurisdiction.trim().toUpperCase(),
-      } : undefined;
+      } : undefined);
       if (domainEnabled) {
-        if (acceptedRequest.current?.identity !== requestIdentity) {
+        let request = admitted;
+        if (!request) {
           if (!acceptance) { toast('Review the current licence before purchasing.', 'error'); return; }
-          acceptedRequest.current = { identity: requestIdentity, acceptance: { ...acceptance },
+          request = { identity: requestIdentity, acceptance,
             options: checkoutContext ? { ...checkoutContext } : { checkoutRequestId: crypto.randomUUID() } };
+          acceptedRequest.current = request;
         }
-        const request = acceptedRequest.current;
         // Write before POST: a lost response or reload must reuse the accepted claim.
         saveCheckoutReplay(requestIdentity, { acceptance: request.acceptance,
           ...(request.options.checkoutRequestId ? { checkoutRequestId: request.options.checkoutRequestId } : {}) });
@@ -278,11 +296,11 @@ export default function BuyButton({
   };
 
   const handleBuy = async () => {
-    const visit = checkoutVisit.current;
-    if (!visit || visit.context !== visitContext || isSubmissionPending()) return;
+    const admission = admissionRef.current;
+    if (!canSubmitFresh || checkingPurchase || !admission || admission.context !== admissionContext || isSubmissionPending()) return;
     setCheckoutRefusal(null);
     await ensureTermsAccepted(() => {
-      if (checkoutVisit.current === visit) return startCheckout();
+      if (admissionRef.current === admission) return startCheckout(admission);
     }, licenseDetails ? {
       signerFullName: typedName,
       signerTitle,
@@ -291,15 +309,10 @@ export default function BuyButton({
     } : undefined);
   };
 
-  const acceptanceComplete = !licenseDetails || (
-    licenseVerified && typedName.trim() && signerTitle.trim() && businessLegalName.trim() &&
-    /^[A-Za-z]{2}$/.test(jurisdiction.trim()) && authorityConfirmed
-  );
-
   if (domainEnabled && processingIdentity === requestIdentity) return <div className="space-y-4">
     {!checkoutRefusal?.blocked && <p role="status">Checkout is processing. Retry to check the same purchase.</p>}
     {checkoutRefusal && <div role="alert"><p>{checkoutRefusal.message}</p>{checkoutRefusal.webPath && <Link href={checkoutRefusal.webPath} prefetch={checkoutRefusal.webPath.startsWith('/listings/') ? false : undefined}>{checkoutRefusal.code === 'TERMS_ACCEPTANCE_REQUIRED' ? 'Accept platform terms' : checkoutRefusal.linkLabel ?? 'Review listing'}</Link>}</div>}
-    <button type="button" disabled={loading || !!checkoutRefusal?.blocked} onClick={startCheckout} className="rounded-lg bg-[#3F51B5] px-5 py-2.5 text-white disabled:opacity-50">
+    <button type="button" disabled={loading || !!checkoutRefusal?.blocked} onClick={() => startCheckout()} className="rounded-lg bg-[#3F51B5] px-5 py-2.5 text-white disabled:opacity-50">
       {loading ? 'Checking checkout…' : 'Retry checkout'}
     </button>
   </div>;
@@ -364,7 +377,7 @@ export default function BuyButton({
         )}
         <button
           onClick={handleBuy}
-          disabled={submissionPending || checkingPurchase || !!disabledReason || !acceptanceComplete || (domainEnabled && !!checkoutRefusal?.blocked)}
+          disabled={submissionPending || checkingPurchase || !canSubmitFresh}
           className="w-full rounded-lg bg-[#3F51B5] px-4 py-2.5 text-sm font-medium text-white hover:bg-[#3545a0] disabled:cursor-not-allowed disabled:opacity-50"
         >
           {loading || checkingTerms ? (checkingTerms ? 'Checking terms...' : 'Opening Stripe…') : 'Accept and continue to payment'}
@@ -381,7 +394,7 @@ export default function BuyButton({
       {checkoutRefusal && <div role="alert"><p>{checkoutRefusal.message}</p>{checkoutRefusal.webPath && <Link href={checkoutRefusal.webPath} prefetch={checkoutRefusal.webPath.startsWith('/listings/') ? false : undefined}>{checkoutRefusal.linkLabel ?? 'Review listing'}</Link>}</div>}
       <button
         onClick={handleBuy}
-        disabled={loading || checkingPurchase || checkingTerms || !!disabledReason || domainEnabled}
+        disabled={submissionPending || checkingPurchase || !canSubmitFresh}
         className="w-full rounded-lg bg-[#3F51B5] px-4 py-2.5 text-sm font-medium text-white hover:bg-[#3545a0] disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center"
       >
         {loading || checkingTerms ? (

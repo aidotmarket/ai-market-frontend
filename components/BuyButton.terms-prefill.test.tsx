@@ -7,6 +7,8 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import BuyButton from './BuyButton';
 import { ToastProvider } from './Toast';
 import type { ListingLicenseDetails } from '@/types';
+import type { TermsAcceptResponse } from '@/api/legal';
+import { hashLicenseComponentBytes } from '@/lib/customLicenseVerification';
 
 const mocks = vi.hoisted(() => ({
   state: {
@@ -39,12 +41,22 @@ const license: ListingLicenseDetails = {
   covenant_sha256: '2d900715ffc29f256a556f44b3ecf2e0efa01916e4a467d8add9a3ff124ea17e',
   rider_sha256: null,
 };
-const documents: Record<string, string> = {
+const originalDocuments: Record<string, string> = {
   [license.download_url]: 'Exact licence text\n',
   '/licenses/marketplace-listing/1.0?download=1': 'Exact covenant text\n',
 };
 
+let documents: Record<string, string>;
+const acceptedTerms: TermsAcceptResponse = { accepted: true, current_version: '1.2', accepted_version: '1.2' };
+
+function deferredAcceptance() {
+  let resolve!: (value: TermsAcceptResponse) => void;
+  const promise = new Promise<TermsAcceptResponse>(done => { resolve = done; });
+  return { promise, resolve: () => resolve(acceptedTerms) };
+}
+
 beforeEach(() => {
+  documents = { ...originalDocuments };
   sessionStorage.clear();
   vi.stubEnv('NEXT_PUBLIC_TERMS_GATE_ENFORCE', 'true');
   vi.stubGlobal('crypto', webcrypto);
@@ -126,3 +138,154 @@ it.each([false, true])('preserves listing signer details in the real Terms promp
   expect(screen.queryByRole('link', { name: 'Review and accept' })).toBeNull();
   expectNoAcceptanceOrCheckout();
 });
+
+
+const purchaseProps = { listingId: 'synthetic-prefill-listing', slug: 'synthetic-prefill', price: 20, pricingType: 'one_time' };
+const purchaseButton = () => screen.getByRole<HTMLButtonElement>('button', { name: 'Accept and continue to payment' });
+const authority = () => screen.getByRole<HTMLInputElement>('checkbox', { name: 'Confirm licence authority' });
+const typedName = () => screen.getByLabelText<HTMLInputElement>('Typed full name');
+
+async function mountPurchase() {
+  vi.stubEnv('NEXT_PUBLIC_CHECKOUT_DOMAIN_SERVICE_ENABLED', 'true');
+  mocks.checkout.mockResolvedValue({ checkout_url: 'invalid' });
+  const ui = (details: ListingLicenseDetails, disabledReason?: string, recoveryOnly = false) => (
+    <ToastProvider><BuyButton {...purchaseProps} licenseDetails={details} disabledReason={disabledReason} recoveryOnly={recoveryOnly} /></ToastProvider>
+  );
+  const view = render(ui(license));
+  await waitFor(() => expect(authority().disabled).toBe(false));
+  for (const [label, value] of [
+    ['Typed full name', 'Synthetic Buyer A'], ['Signer title', 'Director'],
+    ['Business legal name', 'Synthetic A Ltd'], ['Country', 'GB'],
+  ]) fireEvent.change(screen.getByLabelText(label), { target: { value } });
+  fireEvent.click(authority());
+  await waitFor(() => expect(purchaseButton().disabled).toBe(false));
+  return async (details = license, disabledReason?: string, recoveryOnly = false) => {
+    await act(async () => view.rerender(ui(details, disabledReason, recoveryOnly)));
+  };
+}
+
+async function signPrompt() {
+  const sign = screen.getByRole<HTMLButtonElement>('button', { name: 'Accept and sign' });
+  const prompt = within(sign.closest('form')!);
+  for (const box of await prompt.findAllByRole('checkbox')) fireEvent.click(box);
+  expect(sign.disabled).toBe(false);
+  await act(async () => fireEvent.click(sign));
+}
+
+it('keeps prompt B frozen when dismissed prompt A completes on the same listing', async () => {
+  const first = deferredAcceptance();
+  const second = deferredAcceptance();
+  mocks.acceptTerms.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+  await mountPurchase();
+  await act(async () => fireEvent.click(purchaseButton()));
+  await signPrompt();
+  expect(mocks.acceptTerms).toHaveBeenCalledOnce();
+  fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+
+  fireEvent.change(typedName(), { target: { value: 'Synthetic Buyer B' } });
+  fireEvent.change(screen.getByLabelText('Signer title'), { target: { value: 'President' } });
+  fireEvent.change(screen.getByLabelText('Business legal name'), { target: { value: 'Synthetic B Ltd' } });
+  fireEvent.change(screen.getByLabelText('Country'), { target: { value: 'IE' } });
+  expect(authority().checked).toBe(false);
+  fireEvent.click(authority());
+  await act(async () => fireEvent.click(purchaseButton()));
+  await act(async () => first.resolve());
+
+  expect(screen.getByRole('heading', { name: 'Accept Terms and Conditions' })).toBeTruthy();
+  expect(typedName().disabled).toBe(true);
+  expect(typedName().value).toBe('Synthetic Buyer B');
+  expect(purchaseButton().disabled).toBe(true);
+  expect(mocks.checkout).not.toHaveBeenCalled();
+  expect(sessionStorage.length).toBe(0);
+
+  await signPrompt();
+  expect(mocks.acceptTerms).toHaveBeenCalledTimes(2);
+  await act(async () => second.resolve());
+  expect(mocks.checkout).toHaveBeenCalledExactlyOnceWith(purchaseProps.listingId, undefined, {
+    accept_license_sha256: license.sha256, accept_covenant_sha256: license.covenant_sha256,
+    accept_rider_sha256: null, authority_confirmed: true, typed_name: 'Synthetic Buyer B',
+    signer_title: 'President', business_legal_name: 'Synthetic B Ltd', jurisdiction: 'IE',
+  }, { checkoutRequestId: expect.any(String) });
+});
+
+const bindingChanges = {
+  sha256: { kind: 'license', code: 'standard', params: license.params, url: license.download_url },
+  covenant_sha256: { kind: 'covenant', code: 'marketplace-listing', params: {}, url: '/licenses/marketplace-listing/1.0?download=1' },
+  rider_sha256: { kind: 'rider', code: 'ai-training', params: license.params, url: '/licenses/ai-training-rider/1.0/permitted?download=1' },
+} as const;
+
+async function updateBinding(key: keyof typeof bindingChanges) {
+  const { url, ...reference } = bindingChanges[key];
+  const text = 'Updated synthetic document';
+  documents[url] = text;
+  const hash = await hashLicenseComponentBytes(new TextEncoder().encode(text), { ...reference, version: '1.0' });
+  return { ...license, [key]: hash };
+}
+
+for (const stage of ['status', 'prompt'] as const) {
+  it.each([
+    'sha256', 'covenant_sha256', 'rider_sha256', 'licence ABA',
+    'disabled', 'disabled ABA', 'recovery-only ABA',
+  ] as const)('retires delayed ' + stage + ' on %s and permits only a new purchase', async change => {
+    const reply = deferredAcceptance();
+    if (stage === 'status') mocks.status.mockReturnValueOnce(reply.promise);
+    else mocks.acceptTerms.mockReturnValueOnce(reply.promise);
+
+    const rerender = await mountPurchase();
+    await act(async () => fireEvent.click(purchaseButton()));
+    if (stage === 'prompt') {
+      await signPrompt();
+      expect(mocks.acceptTerms).toHaveBeenCalledOnce();
+    } else {
+      expect(screen.getByRole('button', { name: 'Checking terms...' })).toBeTruthy();
+      expect(mocks.status).toHaveBeenCalledOnce();
+    }
+    expect(typedName().disabled).toBe(true);
+
+    let expectedLicence = license;
+    const bindingChanged = change === 'licence ABA' || change in bindingChanges;
+    if (change === 'disabled' || change === 'disabled ABA') {
+      await rerender(license, 'Purchase withdrawn');
+      expect(screen.getByText('Purchase withdrawn')).toBeTruthy();
+      if (change === 'disabled ABA') await rerender();
+    } else if (change === 'recovery-only ABA') {
+      await rerender(license, undefined, true);
+      expect(screen.queryByLabelText('Typed full name')).toBeNull();
+      await rerender();
+    } else {
+      expectedLicence = await updateBinding(change === 'licence ABA' ? 'sha256' : change);
+      await rerender(expectedLicence);
+      if (change === 'licence ABA') {
+        documents = { ...originalDocuments };
+        await rerender();
+        expectedLicence = license;
+      }
+    }
+
+    const promptRetired = !screen.queryByRole('heading', { name: 'Accept Terms and Conditions' });
+    const controlsReleased = !typedName().disabled;
+    await act(async () => reply.resolve());
+    expect(mocks.checkout).not.toHaveBeenCalled();
+    expect(sessionStorage.length).toBe(0);
+    expect(promptRetired).toBe(true);
+    expect(controlsReleased).toBe(true);
+
+    if (change === 'disabled') {
+      expect(purchaseButton().disabled).toBe(true);
+      await rerender();
+    }
+    await waitFor(() => expect(authority().disabled).toBe(false));
+    if (bindingChanged) {
+      expect(authority().checked).toBe(false);
+      expect(purchaseButton().disabled).toBe(true);
+      fireEvent.click(authority());
+    }
+    mocks.status.mockResolvedValue(acceptedTerms);
+    expect(purchaseButton().disabled).toBe(false);
+    await act(async () => fireEvent.click(purchaseButton()));
+    expect(mocks.checkout).toHaveBeenCalledExactlyOnceWith(purchaseProps.listingId, undefined, expect.objectContaining({
+      accept_license_sha256: expectedLicence.sha256, accept_covenant_sha256: expectedLicence.covenant_sha256,
+      accept_rider_sha256: expectedLicence.rider_sha256, authority_confirmed: true,
+    }), { checkoutRequestId: expect.any(String) });
+  });
+}
