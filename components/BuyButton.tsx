@@ -17,12 +17,13 @@ import { useServedTermsVersion } from '@/components/legal/VersionedTermsCopy';
 import { CARD_BUYER_TOTAL } from '@/components/legal/terms12Copy';
 import { usesCardProceedsTerms } from '@/lib/termsVersion';
 import CountrySelect from '@/components/CountrySelect';
-import type { BuyerOrder, LicenseAcceptanceFields, ListingLicenseDetails } from '@/types';
+import type { BuyerOrder, CheckoutCreateResponse, LicenseAcceptanceFields, ListingLicenseDetails } from '@/types';
 import { AxiosError } from 'axios';
 import ListingLicenseDisclosure from '@/components/ListingLicenseDisclosure';
 import { checkoutReplayKey, readCheckoutReplay, saveCheckoutReplay, clearCheckoutReplay } from '@/lib/checkout-replay';
 import { useListingOwnership } from '@/hooks/useListingOwnership';
 import { hasDeliveredOrderNavigation, isExistingPurchaseStatus } from '@/lib/order-status';
+import { handoffGateGuidance } from '@/lib/checkout-handoff-refusal';
 
 interface BuyButtonProps {
   listingId: string;
@@ -42,6 +43,12 @@ interface BuyButtonProps {
   checkoutContext?: DomainCheckoutOptions;
   onCheckoutStarted?: () => void;
   recoveryOnly?: boolean;
+  handoffReview?: {
+    blocked: boolean;
+    canStart: () => boolean;
+    purchase: (submit: () => Promise<CheckoutCreateResponse>, navigate: (destination: string) => void,
+      freshAcceptance: boolean) => Promise<void>;
+  };
 }
 
 export default function BuyButton({
@@ -62,6 +69,7 @@ export default function BuyButton({
   checkoutContext,
   onCheckoutStarted,
   recoveryOnly = false,
+  handoffReview,
 }: BuyButtonProps) {
   const termsVersion = useServedTermsVersion();
   const { user, isAuthenticated, hydrated, isLoading } = useAuthStore();
@@ -191,6 +199,7 @@ export default function BuyButton({
     const visit = checkoutVisit.current;
     const isCurrent = () => visit !== null && checkoutVisit.current === visit;
     if (!isCurrent() || visit?.context !== visitContext) return;
+    if (handoffReview && !handoffReview.canStart()) return;
     if (recoveryOnly && acceptedRequest.current?.identity !== requestIdentity) return;
     if (disabledReason && !(domainEnabled && acceptedRequest.current?.identity === requestIdentity)) return;
     // Dedupe guard: ignore if same listing checkout is in-flight
@@ -212,12 +221,26 @@ export default function BuyButton({
         jurisdiction: jurisdiction.trim().toUpperCase(),
       } : undefined;
       if (domainEnabled) {
-        if (acceptedRequest.current?.identity !== requestIdentity) {
+        const freshAcceptance = acceptedRequest.current?.identity !== requestIdentity;
+        if (freshAcceptance) {
           if (!acceptance) { toast('Review the current licence before purchasing.', 'error'); return; }
           acceptedRequest.current = { identity: requestIdentity, acceptance: { ...acceptance },
             options: checkoutContext ? { ...checkoutContext } : { checkoutRequestId: crypto.randomUUID() } };
         }
-        const request = acceptedRequest.current;
+        const request = acceptedRequest.current!;
+        if (handoffReview) {
+          await handoffReview.purchase(() => {
+            saveCheckoutReplay(requestIdentity, { acceptance: request.acceptance });
+            onCheckoutStarted?.();
+            return createCheckout(listingId, versionId, request.acceptance, request.options);
+          }, destination => {
+            if (!isCurrent()) return;
+            clearCheckoutReplay(requestIdentity);
+            acceptedRequest.current = null;
+            window.location.href = destination;
+          }, freshAcceptance);
+          return;
+        }
         // Write before POST: a lost response or reload must reuse the accepted claim.
         saveCheckoutReplay(requestIdentity, { acceptance: request.acceptance,
           ...(request.options.checkoutRequestId ? { checkoutRequestId: request.options.checkoutRequestId } : {}) });
@@ -245,6 +268,17 @@ export default function BuyButton({
       window.location.href = checkout_url;
     } catch (err) {
       if (!isCurrent()) return;
+      // The review handles claim refusals. Only a correctable open-form refusal reaches this form.
+      if (handoffReview && err instanceof AxiosError) {
+        const refusal = parseCheckoutRefusal(err, true, window.location.pathname);
+        const guidance = handoffGateGuidance(err);
+        setCheckoutRefusal({ ...refusal, message: guidance.message ?? refusal.message,
+          webPath: refusal.webPath ?? guidance.webPath });
+        acceptedRequest.current = null;
+        setProcessingIdentity(null);
+        toast(guidance.message ?? refusal.message, 'error');
+        return;
+      }
       const outcome = domainEnabled ? checkoutOutcome(err) : null;
       if (outcome === 'retry' || outcome === 'auth' || outcome === 'operator') setProcessingIdentity(requestIdentity);
       if (outcome === 'retry') { setCheckoutRefusal(null); return; }
@@ -271,6 +305,7 @@ export default function BuyButton({
   const handleBuy = async () => {
     const visit = checkoutVisit.current;
     if (!visit || visit.context !== visitContext) return;
+    if (handoffReview && !handoffReview.canStart()) return;
     setCheckoutRefusal(null);
     await ensureTermsAccepted(() => {
       if (checkoutVisit.current === visit) return startCheckout();
@@ -290,7 +325,7 @@ export default function BuyButton({
   if (domainEnabled && processingIdentity === requestIdentity) return <div className="space-y-4">
     {!checkoutRefusal?.blocked && <p role="status">Checkout is processing. Retry to check the same purchase.</p>}
     {checkoutRefusal && <div role="alert"><p>{checkoutRefusal.message}</p>{checkoutRefusal.webPath && <Link href={checkoutRefusal.webPath} prefetch={checkoutRefusal.webPath.startsWith('/listings/') ? false : undefined}>{checkoutRefusal.code === 'TERMS_ACCEPTANCE_REQUIRED' ? 'Accept platform terms' : checkoutRefusal.linkLabel ?? 'Review listing'}</Link>}</div>}
-    <button type="button" disabled={loading || !!checkoutRefusal?.blocked} onClick={startCheckout} className="rounded-lg bg-[#3F51B5] px-5 py-2.5 text-white disabled:opacity-50">
+    <button type="button" disabled={loading || !!checkoutRefusal?.blocked || handoffReview?.blocked} onClick={startCheckout} className="rounded-lg bg-[#3F51B5] px-5 py-2.5 text-white disabled:opacity-50">
       {loading ? 'Checking checkout…' : 'Retry checkout'}
     </button>
   </div>;
@@ -302,6 +337,8 @@ export default function BuyButton({
       {licenseDetails && <ListingLicenseDisclosure license={licenseDetails} />}
       <Link
         href={`/dashboard/orders/${purchasedOrder.id}`}
+        onClick={handoffReview ? event => { if (!handoffReview.canStart()) event.preventDefault(); } : undefined}
+        onAuxClick={handoffReview ? event => { if (!handoffReview.canStart()) event.preventDefault(); } : undefined}
         className="block w-full rounded-lg bg-green-600 px-4 py-2.5 text-sm font-medium text-white text-center hover:bg-green-700"
       >
         {hasDeliveredOrderNavigation(purchasedOrder.status) && !purchasedOrder.access_expired ? 'Access Data' : 'View purchase'}
@@ -353,7 +390,7 @@ export default function BuyButton({
         )}
         <button
           onClick={handleBuy}
-          disabled={loading || checkingPurchase || checkingTerms || !!disabledReason || !acceptanceComplete || (domainEnabled && !!checkoutRefusal?.blocked)}
+          disabled={loading || checkingPurchase || checkingTerms || !!disabledReason || handoffReview?.blocked || !acceptanceComplete || (domainEnabled && !!checkoutRefusal?.blocked)}
           className="w-full rounded-lg bg-[#3F51B5] px-4 py-2.5 text-sm font-medium text-white hover:bg-[#3545a0] disabled:cursor-not-allowed disabled:opacity-50"
         >
           {loading || checkingTerms ? (checkingTerms ? 'Checking terms...' : 'Opening Stripe…') : 'Accept and continue to payment'}

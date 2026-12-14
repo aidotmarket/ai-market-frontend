@@ -5,8 +5,9 @@ import type { CheckoutHandoff } from '@/api/checkout';
 type PurchaseIds = Pick<CheckoutHandoff, 'order_id' | 'transaction_id'>;
 type HandoffObservation = Pick<CheckoutHandoff, 'handoff_id' | 'listing_id' | 'version_id' | 'price_cents'
   | 'currency' | 'license_sha256' | 'covenant_sha256' | 'rider_sha256'> & PurchaseIds & { status: 'open' | 'consumed' };
-type Refusal = 'transient' | 'binding' | 'terminal';
-type Outcome<T> = { facts: T } | { refusal: 'transient' | 'binding-changed' | 'terminal' };
+type Refusal = 'gate' | 'transient' | 'receipt' | 'binding' | 'terminal';
+type Outcome<T> = { facts: T; receipt?: 'processing' | 'finalised' | 'closed' }
+  | { refusal: Exclude<Refusal, 'binding'> | 'binding-changed' } | { rejected: true };
 type OperationKind = 'inspection' | 'purchase';
 
 function observationTerms(facts: HandoffObservation) {
@@ -35,9 +36,14 @@ interface Scope {
   refusalRevision: number;
   sequence: Record<OperationKind, number>;
   pending: Set<Operation>;
+  listeners: Set<() => void>;
+  revision: number;
+  purchaseRevision: number;
+  orderOnly: boolean;
+  closed: boolean;
 }
 
-const refusalPriority = { transient: 1, binding: 2, terminal: 3 };
+const refusalPriority = { gate: 0, transient: 1, receipt: 2, binding: 3, terminal: 4 };
 
 /** In-memory coordination for handoff claims. The caller owns replay and presentation. */
 export function createHandoffOperationTracker() {
@@ -49,6 +55,7 @@ export function createHandoffOperationTracker() {
     const scope: Scope = scopes.get(key) ?? {
       views: 0, recoverable: false, consumed: false, ids: {}, refusalRevision: 0,
       sequence: { inspection: 0, purchase: 0 }, pending: new Set<Operation>(),
+      listeners: new Set(), revision: 0, purchaseRevision: 0, orderOnly: false, closed: false,
     };
     scopes.set(key, scope);
     scope.views++;
@@ -58,10 +65,17 @@ export function createHandoffOperationTracker() {
       if (!scope.views && !scope.pending.size && !scope.recoverable) scopes.delete(key);
     }
 
-    function begin<T extends PurchaseIds>(kind: OperationKind, getObservation: (facts: T) => HandoffObservation | undefined) {
+    function notify() {
+      scope.revision++;
+      for (const listener of scope.listeners) listener();
+    }
+
+    function begin<T extends PurchaseIds>(kind: OperationKind, getObservation: (facts: T) => HandoffObservation | undefined,
+      allowRecovery: boolean) {
       if (!active) throw new Error('This handoff review has been released');
       const sequence = ++scope.sequence[kind];
       const refusalAtStart = scope.refusalRevision;
+      const purchaseAtStart = scope.purchaseRevision;
       let settle!: () => void;
       const settled = new Promise<void>(resolve => { settle = resolve; });
       const operation: Operation = { kind, openBindingRace: false, settled };
@@ -72,20 +86,25 @@ export function createHandoffOperationTracker() {
         }
       }
       scope.pending.add(operation);
+      notify();
       let acceptedRevision: number | undefined;
       let ids: PurchaseIds = {};
       let observedOpen = false;
+      let verifiedClosedReceipt = false;
+      let finalised = false;
+      let processing = false;
 
       function refuse(refusal: Refusal) {
         if (!scope.refusal || refusalPriority[refusal] >= refusalPriority[scope.refusal]) {
           scope.refusal = refusal;
-          scope.refusalRevision++;
         }
+        scope.refusalRevision++;
       }
 
       function finish(outcome: Outcome<T>) {
         if (!scope.pending.delete(operation)) return;
         try {
+          if ('rejected' in outcome) return;
           if ('refusal' in outcome) {
             const refusal = outcome.refusal === 'binding-changed'
               ? kind === 'inspection' && operation.openBindingRace ? 'binding' : 'terminal'
@@ -99,19 +118,39 @@ export function createHandoffOperationTracker() {
           observedOpen = observation?.status === 'open';
           const { order_id, transaction_id } = outcome.facts;
           ids = { order_id, transaction_id };
+          finalised = outcome.receipt === 'finalised' || outcome.receipt === 'closed';
+          processing = outcome.receipt === 'processing';
           if (!matchesIds(scope.ids, ids)
             || (observedOpen && scope.consumed)
             || (terms && scope.terms?.some((fact, index) => fact !== terms[index]))) {
-            refuse('transient');
+            const conflictingBinding = scope.refusal === 'binding' && observation?.status === 'consumed'
+              && ((!!order_id && !!scope.ids.order_id && order_id !== scope.ids.order_id)
+                || (!!transaction_id && !!scope.ids.transaction_id && transaction_id !== scope.ids.transaction_id));
+            refuse(conflictingBinding ? 'terminal' : 'transient');
             return;
           }
           if (!scope.terms && !terms) return;
+          if (observation?.status === 'consumed' && outcome.receipt === 'closed'
+            && (scope.refusal !== 'binding' || (allowRecovery && refusalAtStart === scope.refusalRevision
+              && !!order_id && !!transaction_id && ![...scope.pending].some(other => other.kind === 'purchase')))) {
+            verifiedClosedReceipt = true;
+            scope.closed = true;
+            scope.terms ??= terms;
+            scope.consumed = true;
+            scope.ids.order_id ??= order_id;
+            scope.ids.transaction_id ??= transaction_id;
+          }
           if (scope.refusal === 'terminal') return;
 
           // A receipt already in flight at a refusal cannot revalidate the claim. A binding race needs a fresh bound receipt.
           if (scope.refusal && observation) {
-            if (refusalAtStart !== scope.refusalRevision || [...scope.pending].some(other => other.kind === 'purchase')
-              || (scope.refusal === 'binding' && (observation.status !== 'consumed' || !order_id || !transaction_id))) return;
+            if (!allowRecovery || refusalAtStart !== scope.refusalRevision
+              || [...scope.pending].some(other => other.kind === 'purchase')
+              || (observedOpen && scope.refusal !== 'gate')
+              || (outcome.receipt === 'finalised' && !order_id)
+              || (scope.refusal === 'receipt' && !finalised)
+              || (scope.refusal === 'binding' && (observedOpen || !order_id || !transaction_id))) return;
+            if (finalised || scope.refusal === 'receipt') scope.orderOnly = true;
             delete scope.refusal;
             scope.refusalRevision++;
           }
@@ -119,20 +158,27 @@ export function createHandoffOperationTracker() {
           scope.consumed ||= !observation || observation.status === 'consumed';
           scope.ids.order_id ??= order_id;
           scope.ids.transaction_id ??= transaction_id;
+          if (kind === 'purchase') scope.purchaseRevision++;
           if (!scope.refusal) acceptedRevision = scope.refusalRevision;
         } finally {
           settle();
+          notify();
           cleanup();
         }
       }
 
-      return {
-        finish,
-        // Call synchronously at the point of allowing a retry, receipt link, or navigation.
-        canUseResult: () => active && scope.pending.size === 0 && !scope.refusal
-          && sequence === scope.sequence[kind] && acceptedRevision === scope.refusalRevision
-          && !(observedOpen && scope.consumed) && matchesIds(scope.ids, ids),
-      };
+      const isCurrent = () => active && sequence === scope.sequence[kind];
+      function access() {
+        if (!isCurrent() || scope.pending.size || !matchesIds(scope.ids, ids)) return;
+        if (verifiedClosedReceipt) return 'order';
+        if (scope.refusal || acceptedRevision !== scope.refusalRevision || scope.closed) return;
+        if ((processing && purchaseAtStart !== scope.purchaseRevision) || (observedOpen && scope.consumed)) return;
+        if (scope.orderOnly) return kind === 'inspection' && finalised ? 'order' : undefined;
+        return 'checkout';
+      }
+
+      // Check synchronously before permitting a retry, receipt link, or navigation.
+      return { finish, isCurrent, access, canUseResult: () => access() === 'checkout' };
     }
 
     return {
@@ -142,8 +188,17 @@ export function createHandoffOperationTracker() {
         scope.recoverable = recoverable;
         cleanup();
       },
-      beginInspection: () => begin<HandoffObservation>('inspection', facts => facts),
-      beginPurchase: () => begin<PurchaseIds>('purchase', () => undefined),
+      beginInspection: (allowRecovery = true) => begin<HandoffObservation>('inspection', facts => facts, allowRecovery),
+      beginPurchase: () => begin<PurchaseIds>('purchase', () => undefined, false),
+      isActive: () => active,
+      hasPurchaseClaim: () => scope.consumed || [...scope.pending].some(other => other.kind === 'purchase'),
+      getRefusal: () => scope.refusal,
+      isPending: () => scope.pending.size > 0,
+      getRevision: () => scope.revision,
+      subscribe(listener: () => void) {
+        scope.listeners.add(listener);
+        return () => { scope.listeners.delete(listener); };
+      },
       async waitForIdle() {
         while (scope.pending.size) await Promise.all([...scope.pending].map(operation => operation.settled));
       },
