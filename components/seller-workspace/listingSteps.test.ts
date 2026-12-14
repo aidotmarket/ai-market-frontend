@@ -43,7 +43,8 @@ it('keeps draft and review progress while gating first publication at the public
   expect(pending[4].state).toBe('done');
   expect(pending[5]).toMatchObject({state: 'blocked', reason: expect.stringContaining('US$250')});
   expect(steps('250.00')[5].state).toBe('current');
-  expect(steps('0')[5].state).toBe('current');
+  expect(steps('0')[4].state).toBe('done');
+  expect(steps('0')[5].state).toBe('blocked');
   expect(steps('249.99', 'prior-live-version')[5].state).toBe('current');
   expect(steps('249.99', undefined, {approval_id: 'a'} as PublicationReceipt)[5].state).toBe('done');
   vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', 'false');

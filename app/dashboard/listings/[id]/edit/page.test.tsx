@@ -6,6 +6,7 @@ import EditListingPage from './page';
 import { ToastProvider, useToast } from '@/components/Toast';
 import { ACTION_AUTH_REFRESH } from '@/lib/action-auth-error';
 import { LISTING_ACTION_FALLBACK } from '@/lib/listing-action-error';
+import { publicListingPriceCopy } from '@/lib/public-listing-price';
 
 const routerPush = vi.hoisted(() => vi.fn());
 const router = vi.hoisted(() => ({ push: routerPush }));
@@ -17,6 +18,8 @@ const listingsApi = vi.hoisted(() => ({
   publishListing: vi.fn(),
 }));
 const capabilitiesApi = vi.hoisted(() => ({getSellerWorkspaceCapabilities:vi.fn()}));
+const gatewaySource = vi.hoisted(() => vi.fn());
+vi.mock('@/components/gateways/ListingGatewaySource', () => ({ default: gatewaySource }));
 vi.mock('@/components/listing/ListingDocumentsEditor', () => ({default: () => null}));
 vi.mock('@/api/sellerWorkspace',()=>capabilitiesApi);
 const identityApi = vi.hoisted(() => ({getSellerLegalIdentity:vi.fn(),refreshSellerLegalIdentity:vi.fn(),saveSellerLegalIdentity:vi.fn()}));
@@ -54,6 +57,7 @@ const baseListing = {
 
 describe('EditListingPage', () => {
   beforeEach(() => {
+    gatewaySource.mockReset().mockReturnValue(null);
     capabilitiesApi.getSellerWorkspaceCapabilities.mockResolvedValue({});
     identityApi.refreshSellerLegalIdentity.mockResolvedValue(knownIdentity);
     identityApi.getSellerLegalIdentity.mockResolvedValue(knownIdentity);
@@ -65,8 +69,67 @@ describe('EditListingPage', () => {
   afterEach(() => {
     cleanup();
     vi.unstubAllEnvs();
+    vi.restoreAllMocks();
     vi.mocked(useToast).mockReset();
     vi.clearAllMocks();
+  });
+
+  describe.each(['en', 'es', 'zh-Hans'] as const)('private draft pricing in %s', locale => {
+    it.each([
+      ['0', 'draft'], ['0.01', 'storageMinimum'], ['24,99', 'storageMinimum'],
+      ['25', 'draft'], ['249,99', 'draft'], ['250', undefined],
+    ] as const)('gives the correct guidance for %s and preserves the draft input', async (value, guidance) => {
+      vi.spyOn(navigator, 'language', 'get').mockReturnValue(locale);
+      vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', 'true');
+      const copy = publicListingPriceCopy[locale];
+      listingsApi.getListing.mockResolvedValue({
+        ...baseListing, status: 'draft', pricing: { price: 300, pricing_type: 'one_time' },
+      });
+      if (guidance === 'storageMinimum') {
+        gatewaySource.mockReturnValue(<p role="alert">Synthetic gateway source error</p>);
+        listingsApi.updateListing.mockRejectedValueOnce({
+          response: { status: 422, data: { detail: { code: 'price_below_minimum', minimum: '25.00', currency: 'USD' } } },
+        });
+      }
+      render(<EditListingPage />);
+      const price = await screen.findByLabelText<HTMLInputElement>('Price (USD)');
+      fireEvent.change(price, { target: { value } });
+      for (const key of ['draft', 'storageMinimum'] as const) {
+        expect(!!screen.queryByText(copy[key])).toBe(key === guidance);
+      }
+      fireEvent.click(screen.getByRole('button', { name: 'Save Draft' }));
+      if (guidance === 'storageMinimum') {
+        await waitFor(() => {
+          expect(price.getAttribute('aria-invalid')).toBe('true');
+          const error = price.ownerDocument.getElementById(price.getAttribute('aria-describedby') ?? '');
+          expect(error?.getAttribute('role')).toBe('alert');
+          expect(error?.textContent).toBe(copy.storageMinimum);
+          expect(screen.getAllByRole('alert')).toContain(screen.getByText('Synthetic gateway source error'));
+        });
+        expect(screen.queryByText(copy.draft)).toBeNull();
+      } else {
+        await waitFor(() => expect(toast).toHaveBeenCalledWith('Listing saved', 'success'));
+      }
+      expect(listingsApi.updateListing).toHaveBeenCalledExactlyOnceWith(
+        'listing-1', expect.objectContaining({ price: Number(value.replace(',', '.')) }),
+      );
+      expect(price.value).toBe(value);
+    });
+  });
+
+  it('keeps the previous draft save error handling with the flag off', async () => {
+    vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', 'false');
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    listingsApi.getListing.mockResolvedValue({ ...baseListing, status: 'draft' });
+    listingsApi.updateListing.mockRejectedValueOnce({
+      response: { status: 422, data: { detail: { code: 'price_below_minimum', minimum: '25.00', currency: 'USD' } } },
+    });
+    render(<EditListingPage />);
+    fireEvent.change(await screen.findByLabelText('Price (USD)'), { target: { value: '24.99' } });
+    expect(screen.queryByText(publicListingPriceCopy.en.storageMinimum)).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Save Draft' }));
+    await waitFor(() => expect(toast).toHaveBeenCalledWith('Check the listing details and try again.', 'error'));
+    expect(screen.queryByText(publicListingPriceCopy.en.storageMinimum)).toBeNull();
   });
 
   describe.each([
@@ -177,16 +240,25 @@ describe('EditListingPage', () => {
     });
   });
 
-  it.each(['one_time', 'subscription', 'both'])('checks the saved charged %s price for republication', async pricing_type => {
+  it.each(['one_time', 'subscription', 'both'].flatMap(pricing_type => [0, 249.99].map(price => ({pricing_type, price}))))(
+    'guides republication of a $price $pricing_type listing and defers admission to the writer', async ({pricing_type, price: storedPrice}) => {
     vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', 'true');
     listingsApi.getListing.mockResolvedValue({
-      ...baseListing, status:'unlisted', pricing:{price:249.99, pricing_type, subscription_price_monthly:40},
+      ...baseListing, status:'unlisted', pricing:{price:storedPrice, pricing_type, subscription_price_monthly:40},
     });
     render(<EditListingPage />);
     const publish = await screen.findByRole<HTMLButtonElement>('button', {name:'Publish'});
-    expect(publish.disabled).toBe(true);
+    expect(screen.getByText('If publishing this listing starts or resumes public commercial sales, the saved price must be at least US$250.')).toBeTruthy();
+    expect(publish.disabled).toBe(false);
+    listingsApi.publishListing.mockRejectedValueOnce({
+      response: { status: 422, data: { detail: {
+        code: 'public_price_below_minimum', field: 'price', minimum_cents: 25000, currency: 'USD',
+        message: 'Set the public commercial price to at least USD $250.00, then review and retry.',
+      } } },
+    });
     fireEvent.click(publish);
-    expect(listingsApi.publishListing).not.toHaveBeenCalled();
+    expect((await screen.findByRole('alert')).textContent).toContain('Set the public commercial price');
+    expect(listingsApi.publishListing).toHaveBeenCalledOnce();
     const price = screen.getByLabelText<HTMLInputElement>('Price (USD)');
     fireEvent.change(price, {target:{value:'250.00'}});
     expect(publish.disabled).toBe(true);
@@ -197,7 +269,7 @@ describe('EditListingPage', () => {
     expect(patch).not.toHaveProperty('subscription_price_monthly');
     expect(patch).not.toHaveProperty('pricing_type');
     fireEvent.click(publish);
-    await waitFor(() => expect(listingsApi.publishListing).toHaveBeenCalledOnce());
+    await waitFor(() => expect(listingsApi.publishListing).toHaveBeenCalledTimes(2));
   });
 
   it.each(['one_time', 'subscription', 'both'])('keeps grandfathered %s terms out of a metadata-only save', async pricing_type => {
@@ -221,19 +293,34 @@ describe('EditListingPage', () => {
     vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', 'true');
     listingsApi.getListing.mockResolvedValue(baseListing);
     listingsApi.updateListing.mockRejectedValueOnce({
-      response: { status: 422, data: { detail: { code: 'public_price_below_minimum', minimum_cents: 25000, currency: 'USD' } } },
+      response: { status: 422, data: { detail: { code: 'public_price_below_minimum', field: 'price', minimum_cents: 25000, currency: 'USD' } } },
     });
     render(<EditListingPage />);
     const price = await screen.findByLabelText<HTMLInputElement>('Price (USD)');
-    fireEvent.change(price, {target:{value:'249.99'}});
+    fireEvent.change(price, {target:{value:'0'}});
     expect(screen.queryByRole('radio', { name: 'One-time purchase and subscription' })).toBeNull();
     const subscription = screen.getByRole<HTMLInputElement>('radio', {name:'Subscription'});
     fireEvent.click(subscription);
     fireEvent.click(screen.getByRole('button', {name:'Save changes'}));
     expect((await screen.findByRole('alert')).textContent).toContain('US$250');
-    expect(price.value).toBe('249.99');
+    expect(price.value).toBe('0');
     expect(subscription.checked).toBe(true);
-    expect(listingsApi.updateListing.mock.calls[0][1]).toMatchObject({price:249.99, pricing_type:'subscription'});
+    expect(listingsApi.updateListing.mock.calls[0][1]).toMatchObject({price:0, pricing_type:'subscription'});
+  });
+
+  it('leaves eligibility to the writer for a zero-priced display-only listing', async () => {
+    vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', 'true');
+    listingsApi.getListing.mockResolvedValue({
+      ...baseListing, status:'unlisted', pricing:{price:0, pricing_type:'one_time'},
+      structured_metadata:{generated_sample:{version:1, mode:'display_only'}},
+    });
+    listingsApi.publishListing.mockResolvedValue({status:'published'});
+    render(<EditListingPage />);
+    const publish = await screen.findByRole<HTMLButtonElement>('button', {name:'Publish'});
+    expect(publish.disabled).toBe(false);
+    fireEvent.click(publish);
+    await waitFor(() => expect(listingsApi.publishListing).toHaveBeenCalledOnce());
+    expect(await screen.findByText('published')).toBeTruthy();
   });
 
   it('sends a label-only change through server pricing admission', async () => {

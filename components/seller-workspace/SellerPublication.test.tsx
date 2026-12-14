@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import {act,cleanup,fireEvent,render,screen,waitFor} from '@testing-library/react';
 import {afterEach,beforeEach,expect,it,vi} from 'vitest';
+import {publicListingPriceCopy} from '@/lib/public-listing-price';
 import SellerPublication from './SellerPublication';
 import SellerApproval from './SellerApproval';
 import type {ApprovalReceipt, ListingReview} from '@/api/sellerListingReview';
@@ -434,7 +435,9 @@ it('unblocks standalone preparation after recovery confirms no publication',asyn
 it.each([
   ['249.99', 'true', false],
   ['250.00', 'true', true],
-  ['0', 'true', true],
+  ['0', 'true', false],
+  ['0,00', 'true', false],
+  ['0', 'false', true],
   ['249.99', 'false', true],
 ] as const)('handles Workspace first publication of %s with floor %s', async (firstPublicationPrice, flag, publishes) => {
   vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', flag);
@@ -451,10 +454,72 @@ it.each([
 it('shows actionable guidance when the server refuses an effective price the UI cannot calculate', async () => {
   vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', 'true');
   api.publishListing.mockRejectedValueOnce({isAxiosError: true, response: {
-    status:409, data:{detail:{message:'Effective price must be at least $250.'}},
+    status:422, data:{detail:{
+      code:'public_effective_price_unproven', field:'price', currency:'USD', minimum_cents:25000,
+      message:'Use a fixed price for one purchase. Remove discounts or quantity terms that checkout cannot enforce.',
+    }},
   }});
   render(<SellerPublication approval={approval} firstPublicationPrice="250.00" active rendered />);
   fireEvent.click(await screen.findByRole('button', {name:'Publish this listing'}));
-  expect((await screen.findByRole('alert')).textContent).toContain('discounts or minimum quantities');
+  const alert = await screen.findByRole('alert');
+  expect(alert.textContent).toContain('Remove discounts or quantity terms that checkout cannot enforce');
+  expect(screen.queryByRole('link', {name: publicListingPriceCopy.en.listingSupport})).toBeNull();
   expect(screen.getByRole<HTMLButtonElement>('button', {name:'Publish this listing'}).disabled).toBe(false);
+});
+
+it.each([
+  ['public_price_below_minimum', 'belowMinimum'],
+  ['public_price_invalid', 'amountFormat'],
+] as const)('directs a first publication %s refusal to the editable draft', async (code, key) => {
+  vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', 'true');
+  api.publishListing.mockRejectedValue({
+    isAxiosError:true, response:{status:422, data:{detail:{
+      code, field:'price', currency:'USD', minimum_cents:25000,
+    }}},
+  });
+  render(<SellerPublication approval={approval} active rendered />);
+  fireEvent.click(await screen.findByRole('button', {name:'Publish this listing'}));
+  const alert = await screen.findByRole('alert');
+  expect(alert.textContent).toContain(publicListingPriceCopy.en[key]);
+  expect(alert.textContent).toContain('Use the Describe and price tab.');
+  expect(screen.queryByRole('link', {name:publicListingPriceCopy.en.listingSupport})).toBeNull();
+});
+
+it.each([
+  ['en', '0', 'true'],
+  ['es', '249.99', 'true'],
+  ['zh-Hans', '0', 'true'],
+  ['en', '249.99', 'false'],
+] as const)('uses immutable successor recovery in %s at %s with guidance %s', async (locale, price, flag) => {
+  vi.spyOn(navigator, 'language', 'get').mockReturnValue(locale);
+  vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', flag);
+  const copy = publicListingPriceCopy[locale];
+  const successor = {...descriptionSuccessor, authority_version_id:id(54)};
+  namedReads();
+  api.publishListing.mockRejectedValue({
+    isAxiosError:true, response:{status:422, data:{detail:{
+      code:'public_price_below_minimum', field:'price', currency:'USD', minimum_cents:25000,
+      message:'Set the public commercial price to at least USD $250.00, then review and retry.',
+    }}},
+  });
+  const onPublished = vi.fn();
+  render(<SellerPublication approval={successor} firstPublicationPrice={price} active rendered standalone onPublished={onPublished}/>);
+  const publish = await screen.findByRole<HTMLButtonElement>('button', {name:'Publish this listing'});
+  await waitFor(() => expect(publish.disabled).toBe(false));
+  fireEvent.click(publish);
+  const alert = await screen.findByRole('alert');
+  if (flag === 'true') {
+    expect(alert.textContent).toContain(copy.priceReasons.belowMinimum);
+    expect(alert.textContent).toContain(copy.workspaceReadOnly);
+    expect(screen.getByRole('link', {name:copy.listingSupport}).getAttribute('href')).toBe('/support#email-support');
+    expect(alert.textContent).not.toContain(copy.belowMinimum);
+  } else {
+    expect(alert.textContent).toContain('Publication could not be confirmed.');
+    expect(screen.queryByRole('link', {name:copy.listingSupport})).toBeNull();
+  }
+  expect(alert.textContent).not.toContain('Describe and price');
+  expect(screen.queryByRole('button', {name:'Describe and price'})).toBeNull();
+  expect(api.publishListing).toHaveBeenCalledExactlyOnceWith(successor, expect.any(String), expect.any(AbortSignal), undefined);
+  expect(onPublished).not.toHaveBeenCalled();
+  expect(screen.queryByText(/published and available/)).toBeNull();
 });

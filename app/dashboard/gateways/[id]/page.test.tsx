@@ -68,6 +68,7 @@ it.each([undefined, 'false', 'true'].flatMap(flag => [
     expect(price.getAttribute('aria-describedby')).toBe(guidance.id);
     expect(guidance.textContent).toContain('Use a dot or comma');
     expect(guidance.textContent).not.toContain('$999,999.99');
+    expect(guidance.textContent?.includes('Enter 0 for a free listing.')).toBe(flag !== 'true');
   }
   fireEvent.change(price, { target: { value: entered } });
   fireEvent.click(create);
@@ -95,7 +96,7 @@ it('creates a raw draft from selected offerable files, saves its source, then op
 });
 
 it.each([
-  { value: '0', price: 0, privateNotice: false },
+  { value: '0', price: 0, privateNotice: true },
   { value: '10', price: undefined, privateNotice: false },
   { value: '25', price: 25, privateNotice: true },
   { value: '249.99', price: 249.99, privateNotice: true },
@@ -113,13 +114,35 @@ it.each([
   expect(!!screen.queryByText(/save this price in a private draft/)).toBe(privateNotice);
   fireEvent.click(screen.getByRole('button', {name:'Create draft'}));
   if (price === undefined) {
-    expect(screen.getByRole('alert').textContent).toContain('a price of $0 or at least $25');
+    expect(screen.getByRole('alert').textContent).toContain('Enter 0 or at least US$25 for this private draft');
     expect(api.createDraft).not.toHaveBeenCalled();
     expect(field.value).toBe(value);
     return;
   }
   await waitFor(() => expect(api.push).toHaveBeenCalledWith('/dashboard/listings/listing-1/edit'));
   expect(api.createDraft).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ price }));
+});
+
+it('preserves the entered draft amount when the writer refuses an invalid USD price', async () => {
+  vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', 'true');
+  api.files.mockResolvedValue({ files: [describedFile], next_cursor: null });
+  api.createDraft.mockRejectedValueOnce({ response: { status: 422, data: { detail: {
+    code: 'public_price_invalid', field: 'price', currency: 'USD', minimum_cents: 25000,
+    message: 'Enter a valid USD price with at most two decimal places.',
+  } } } });
+  await ready();
+  fireEvent.click(screen.getByLabelText(`Select ${describedFile.display_name}`));
+  fireEvent.click(screen.getByRole('button', { name: 'Create listing' }));
+  fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Safe data' } });
+  fireEvent.change(screen.getByLabelText('Description'), { target: { value: 'A useful data set' } });
+  const price = screen.getByLabelText<HTMLInputElement>('Price (USD)');
+  fireEvent.change(price, { target: { value: '25,50' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Create draft' }));
+  expect((await screen.findByRole('alert')).textContent).toContain('Use a dot or comma');
+  expect(price.value).toBe('25,50');
+  expect(price.getAttribute('aria-invalid')).toBe('true');
+  expect(api.saveSource).not.toHaveBeenCalled();
+  expect(api.push).not.toHaveBeenCalled();
 });
 
 it.each([

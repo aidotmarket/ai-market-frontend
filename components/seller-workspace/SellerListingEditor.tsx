@@ -11,7 +11,7 @@ import type { ListingDraftContent, SavedListingDraft } from '@/api/sellerListing
 import {StartAnotherListingAction,useListingFlow} from './GuidedListingFlow';
 import {belowPublicListingFloor,publicListingPriceCopy} from '@/lib/public-listing-price';
 import {useAllAILocale} from '@/components/allai/AllAIContext';
-import {admissiblePrice,PRICE_REASON} from './listingSteps';
+import {admissiblePrice,draftPriceReason} from './listingSteps';
 import type {SellerCategory} from '@/api/sellerListingSource';
 import GrowingTextarea from './GrowingTextarea';
 import ListingPreview from './ListingPreview';
@@ -46,7 +46,9 @@ const buttonClass = 'rounded-lg border border-gray-300 bg-white px-3 py-2 text-s
 
 export default function SellerListingEditor({ assistant: providedAssistant, active = true, initialContent, savedVersion, onSave, sourceVersion: providedSourceVersion, categories: providedCategories, licensesEnabled: providedLicensesEnabled = false, onNext, listingPolish, reportListingDirty = true, descriptionOnly: successor = false }: { sourceVersion?: number | null; categories?: SellerCategory[]; licensesEnabled?: boolean; onNext?:()=>void; assistant?: ListingAssistant; active?: boolean; initialContent?: ListingDraftContent; savedVersion?: number; onSave?: (content: ListingDraftContent, baselineVersion?: number) => Promise<number | void>; listingPolish?: ListingPolishOptions; reportListingDirty?: boolean; descriptionOnly?: boolean }) {
   const flow=useListingFlow();
-  const priceCopy=publicListingPriceCopy[useAllAILocale()];
+  const locale=useAllAILocale();
+  const priceCopy=publicListingPriceCopy[locale];
+  const priceReason=draftPriceReason(locale);
   const descriptionOnly = successor || !!listingPolish?.published;
   const assistant = descriptionOnly ? undefined : providedAssistant;
   const sourceVersion=flow?flow.source?.version??null:providedSourceVersion;
@@ -270,7 +272,7 @@ export default function SellerListingEditor({ assistant: providedAssistant, acti
               if (!editBlocked()) setLanguageChoice({ code, title: draft.title, description: draft.description });
             }} />
           <div className="grid gap-4 sm:grid-cols-2"><label className="text-sm font-semibold text-gray-900">Your price (USD)<input type="text" inputMode="decimal" readOnly={descriptionOnly} aria-invalid={priceInvalid} aria-describedby={priceInvalid || priceDraftNotice ? priceErrorId : undefined} value={price} onChange={(event) => { if (!descriptionOnly && !editBlocked()) setPrice(event.target.value); }} className={fieldClass} /></label>{!licensesEnabled&&<label className="text-sm font-semibold text-gray-900">Your license<input readOnly={descriptionOnly} value={license} onChange={(event) => { if (!descriptionOnly && !editBlocked()) setLicense(event.target.value); }} maxLength={500} className={fieldClass} /></label>}</div>
-          {priceInvalid && <p id={priceErrorId} role="alert" className="text-sm text-red-800">{PRICE_REASON}</p>}
+          {priceInvalid && <p id={priceErrorId} role="alert" className="text-sm text-red-800">{priceReason}</p>}
           {!priceInvalid && priceDraftNotice && <p id={priceErrorId} className="text-sm text-amber-900">{priceCopy.draft}</p>}
           {onSave ? <div className="space-y-3">{snapshot!==savedSnapshot&&<button type="button" disabled={saving || priceInvalid || descriptionInvalid || snapshot === savedSnapshot} onClick={()=>requestSave("save")} className={buttonClass}>{saving ? 'Saving draft…' : 'Save private draft'}</button>}<p role="status" className="text-sm text-gray-600">{snapshot === savedSnapshot ? 'Draft saved to your account.' : 'You have unsaved changes.'} Saving does not publish your listing.</p>{saveError && <p role="alert" className="text-sm text-red-800">{saveError}{alreadyPublished&&<> <StartAnotherListingAction/></>}</p>}<p className="text-xs text-gray-500">{descriptionOnly ? "Saves your description to your private draft." : "Saves your listing fields, brief, price and license. Chat and unaccepted suggestions stay in this Workspace only. Save your file choices separately in Choose your files."}</p></div> : <p className="text-xs leading-5 text-gray-500">Your edits stay here when you switch Workspace sections. They are not saved to your account yet and will be lost if you reload or leave the Workspace. Save your draft and file choices before reviewing and publishing.</p>}
         </div>
@@ -294,7 +296,7 @@ export default function SellerListingEditor({ assistant: providedAssistant, acti
         </aside>}
       </EditorFields>
       {!descriptionOnly && sourceVersion!==undefined && (sourceVersion===null || descriptionSourceVersion!==sourceVersion) && <div role="status" className="space-y-3 rounded-lg bg-amber-50 p-4 text-sm text-amber-900"><p>Your files changed after this description was written</p><div className="flex flex-wrap gap-3"><button type="button" disabled={editorReadOnly||!assistant||isStreaming||!brief.trim()||sourceVersion===null} onClick={()=>void ask('Update my description to match my current saved files.')} className={buttonClass}>Ask allAI to update it</button><button type="button" disabled={editorReadOnly||sourceVersion===null||!draft.description.trim()} onClick={()=>setDescriptionSourceVersion(sourceVersion??null)} className={buttonClass}>This description matches my files</button></div>{sourceVersion===null?<p>Choose and save your files before confirming this description.</p>:!draft.description.trim()?<p>Add a description before confirming it.</p>:!assistant?<p>allAI is unavailable. Edit the description and confirm it matches your files.</p>:!brief.trim()?<p>Add a brief above before asking allAI to update it.</p>:null}</div>}
-      {onSave&&(flow||onNext)&&<><button type="button" disabled={editorReadOnly||saving||priceInvalid||descriptionInvalid} onClick={()=>requestSave("next")} className="rounded-lg bg-indigo-700 px-4 py-2 text-sm font-semibold text-white">Next: Review →</button>{priceInvalid&&<p className="text-sm text-amber-900">{PRICE_REASON}</p>}</>}
+      {onSave&&(flow||onNext)&&<><button type="button" disabled={editorReadOnly||saving||priceInvalid||descriptionInvalid} onClick={()=>requestSave("next")} className="rounded-lg bg-indigo-700 px-4 py-2 text-sm font-semibold text-white">Next: Review →</button>{priceInvalid&&<p className="text-sm text-amber-900">{priceReason}</p>}</>}
       <button type="button" aria-expanded={previewOpen} aria-controls={previewId} onClick={() => setPreviewOpen(current => !current)} className={buttonClass}>{previewOpen ? 'Hide listing preview' : 'Preview my listing'}</button>
       {previewOpen && <div id={previewId}><ListingPreview draft={{ ...draft, price, license:licensesEnabled?(licenseSelection?`${licenseSelection.kind==='standard'?`ai.market Standard Data Licence v${licenseSelection.version}`:"Seller's own licence"} · AI/ML training ${licenseSelection.ai_training?'allowed':'not allowed'}`:'Choose a licence'):license }} /></div>}
       {saveConfirmation && <WorkspaceConfirmation label={polishCopy.confirmSave}>

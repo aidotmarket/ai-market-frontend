@@ -22,5 +22,7 @@ it('links to the Claude guide and directs ChatGPT users to the support address',
   expect(claude.closest('p')?.textContent).toContain('ChatGPT can’t connect to ai.market yet.');
   const supportLink = screen.getByRole('link', { name: 'Email support' });
   expect(supportLink.getAttribute('href')).toBe('#email-support');
-  expect(document.getElementById('email-support')?.contains(screen.getByRole('link', { name: 'support@ai.market' }))).toBe(true);
+  const emailSection = document.getElementById('email-support');
+  expect(emailSection?.contains(screen.getByRole('link', { name: 'support@ai.market' }))).toBe(true);
+  expect(emailSection?.textContent).toContain('data listing questions');
 });

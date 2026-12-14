@@ -11,7 +11,7 @@ import { useRouter, useParams } from 'next/navigation';
 import { getListingAccessWindow, getListing, updateListing, unpublishListing, publishListing } from '@/api/listings';
 import { notifyCapabilitiesChanged } from '@/components/onboarding/SellerSetupProgressBar';
 import { useToast } from '@/components/Toast';
-import { belowPublicListingFloor, listingPriceCents, publicListingFloorEnabled, publicListingPriceCopy, publicPriceRefusal } from '@/lib/public-listing-price';
+import { belowListingStorageMinimum, belowPublicListingFloor, listingPriceCents, publicListingFloorEnabled, publicListingPriceCopy, publicPriceRefusal } from '@/lib/public-listing-price';
 import { useAllAILocale } from '@/components/allai/AllAIContext';
 import { formatListingActionError } from '@/lib/listing-action-error';
 import SellerAtAGlance from '@/components/listings/SellerAtAGlance';
@@ -58,7 +58,6 @@ export default function EditListingPage() {
     storedPrice: number | string | undefined;
   }>();
   const [priceError, setPriceError] = useState<string | null>(null);
-  const [displayOnly, setDisplayOnly] = useState(false);
 
   const account=useAuthStore(state=>state.user?.id);
   const [authorityReference,setAuthorityReference]=useState<{id:string;account:string|undefined;version:string|null}|null>(null);
@@ -119,14 +118,17 @@ export default function EditListingPage() {
     : data.price !== '10';
   const labelChanged = !!savedPricing && data.pricing_type !== savedPricing.pricing_type;
   const pricingChanged = priceChanged || labelChanged;
+  const belowStorageMinimum = belowListingStorageMinimum(cents);
+  const showStorageMinimum = floorEnabled && priceChanged && belowStorageMinimum && priceError !== priceCopy.storageMinimum;
+  const showCommercialPriceGuidance = belowPublicListingFloor(data.price) &&
+    (data.status === 'draft' ? priceChanged && !belowStorageMinimum : pricingChanged);
   const pricingTypes: EditData['pricing_type'][] = ['one_time', 'subscription'];
   if (floorEnabled && savedPricing?.pricing_type === 'both') pricingTypes.push('both');
   const canPublish = data.status === 'unlisted' || (data.status === 'draft' && savedGatewaySourceListingId === id);
 
-  const publishPriceReason = floorEnabled && !displayOnly && canPublish
-    ? pricingChanged ? priceCopy.saveFirst
-      : belowPublicListingFloor(savedPricing?.price ?? '') ? priceCopy.savedPrice : undefined
-    : undefined;
+  const savePriceBeforePublish = floorEnabled && canPublish && pricingChanged;
+  const publishPriceReason = savePriceBeforePublish ? priceCopy.saveFirst
+    : canPublish && belowPublicListingFloor(savedPricing?.price ?? '') ? priceCopy.savedPrice : undefined;
 
   const fetchListing = useCallback(async () => {
     const sameSession = sessionLifecycle();
@@ -143,9 +145,6 @@ export default function EditListingPage() {
       const pricingType = l.pricing?.pricing_type ?? l.pricing_type ?? 'one_time';
       const price = String(storedPrice ?? '');
       setSavedPricing({price, pricing_type: pricingType, storedPrice});
-      const metadata = l.structured_metadata;
-      setDisplayOnly(!!l.public_reference || !!metadata && typeof metadata === 'object' &&
-        ('public_reference' in metadata || 'generated_sample' in metadata));
       setData({
         title: l.title || '',
         description: l.description || '',
@@ -197,7 +196,7 @@ export default function EditListingPage() {
     if (descriptionTooLong(data.description)) return;
     setPriceError(null);
     if (cents === undefined && data.price !== savedPricing?.price) {
-      setPriceError(priceCopy.amountFormat);
+      setPriceError(floorEnabled ? priceCopy.amountFormat : priceCopy.legacyAmountFormat);
       return;
     }
     const price = cents === undefined ? savedPricing?.storedPrice : cents / 100;
@@ -263,7 +262,7 @@ export default function EditListingPage() {
   };
 
   const handlePublish = async () => {
-    if (publishPriceReason) return;
+    if (savePriceBeforePublish) return;
     setActionError(null);
     setSaving(true);
     setPublishError(null); setPublishBlockers([]);
@@ -448,7 +447,7 @@ export default function EditListingPage() {
                   id="listing-price"
                   type="text"
                   inputMode="decimal"
-                  aria-describedby={priceError ? 'listing-price-error' : undefined}
+                  aria-describedby={priceError ? 'listing-price-error' : showStorageMinimum ? 'listing-storage-minimum' : undefined}
                   aria-invalid={!!priceError}
                   value={data.price}
                   onChange={(e) => {
@@ -470,7 +469,8 @@ export default function EditListingPage() {
               />
             </div>
           </div>
-          {floorEnabled && !displayOnly && pricingChanged && belowPublicListingFloor(data.price) &&
+          {showStorageMinimum && <p id="listing-storage-minimum" className="text-sm text-amber-900">{priceCopy.storageMinimum}</p>}
+          {showCommercialPriceGuidance &&
             <p className="text-sm text-amber-900">{data.status === 'published' ? priceCopy.liveEdit : data.status === 'unlisted' ? priceCopy.resume : priceCopy.draft}</p>}
           {priceError && <p id="listing-price-error" role="alert" className="text-sm text-red-800">{priceError}</p>}
         </div>
@@ -547,7 +547,7 @@ export default function EditListingPage() {
           {canPublish && (
             <button
               onClick={handlePublish}
-              disabled={saving || !!publishPriceReason || (listingLicensesEnabled && !isCompleteLicenseSelection(licenseSelection))}
+              disabled={saving || savePriceBeforePublish || (listingLicensesEnabled && !isCompleteLicenseSelection(licenseSelection))}
               className="rounded-lg border border-yellow-300 px-4 py-2 text-sm font-medium text-yellow-700 hover:bg-yellow-50 disabled:opacity-50"
             >
               Publish

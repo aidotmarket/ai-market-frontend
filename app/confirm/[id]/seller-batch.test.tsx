@@ -16,6 +16,7 @@ vi.mock('@/components/OAuthButtons', () => ({ startProviderOAuth: mocks.provider
 vi.mock('@/lib/company-sign-in', async original => ({ ...await original<typeof import('@/lib/company-sign-in')>(), startCompanySignIn: mocks.signIn, checkCompanySignIn: mocks.checkSignIn }));
 import PendingActionPage from './page';
 import SellerOperationContinuation from '@/app/dashboard/settings/SellerOperationContinuation';
+import { publicListingPriceCopy } from '@/lib/public-listing-price';
 import { isSellerBatchSummary } from '@/lib/seller-batch';
 
 const token = 'a'.repeat(42) + 'A';
@@ -58,7 +59,7 @@ beforeEach(() => {
   mocks.get.mockResolvedValue(pending()); mocks.decide.mockResolvedValue({ ...pending(), status: 'confirmed' });
   window.history.replaceState({}, '', '/');
 });
-afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllEnvs(); });
+afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllEnvs(); vi.restoreAllMocks(); });
 async function review() { render(<PendingActionPage />); await screen.findByRole('button', { name: 'Confirm' }); }
 
 it('pages the full 50-member manifest in canonical target order with caller indices and blocked members', async () => {
@@ -93,14 +94,101 @@ it('sends one complete saved summary_hash even from the fifth display page and n
 });
 it('explains the floor for sub-floor USD terms and preserves server admission and the saved batch', async () => {
   vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', 'true');
+  const data = pending();
+  for (const item of (data.summary as SellerBatchSummary).items) item.references.price_cents = 0;
+  mocks.get.mockResolvedValue(data);
   await review();
-  expect(screen.getByText(/ask your assistant for a new request/)).toBeTruthy();
+  expect(screen.getByText(publicListingPriceCopy.en.assistant)).toBeTruthy();
+  expect(screen.queryByText(/ask your assistant for a new request/i)).toBeNull();
   const confirm = screen.getByRole<HTMLButtonElement>('button', {name:'Confirm'});
   expect(confirm.disabled).toBe(false);
   fireEvent.click(confirm);
   await screen.findByText(/Authorized\. Execution is queued separately/);
   expect(mocks.decide).toHaveBeenCalledExactlyOnceWith(mocks.id, token, 'confirm', pending().summary_hash);
 });
+
+it.each([['en', 'true'], ['es', 'true'], ['zh-Hans', 'true'], ['en', 'false']] as const)(
+  'surfaces an unproven price on every page in %s with guidance %s', async (locale, flag) => {
+    vi.spyOn(navigator, 'language', 'get').mockReturnValue(locale);
+    vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', flag);
+    const copy = publicListingPriceCopy[locale];
+    const data = pending();
+    const summary = data.summary as SellerBatchSummary;
+    for (const item of summary.items) item.references.price_cents = 25000;
+    const blocked = summary.items[11];
+    blocked.reason = 'public_effective_price_unproven';
+    blocked.references.floor_reason = blocked.reason;
+    blocked.policy_reasons = [blocked.reason, blocked.reason];
+    mocks.get.mockResolvedValue(data);
+    await review();
+    if (flag === 'true') expect(screen.getByText(copy.batchPriceRefusals)).toBeTruthy();
+    else expect(screen.queryByText(copy.batchPriceRefusals)).toBeNull();
+    expect(screen.queryByText(new RegExp(copy.priceReasons.effectivePriceUnproven))).toBeNull();
+    fireEvent.click(screen.getByRole('button', {name:'Next members'}));
+    if (flag === 'true') {
+      expect(screen.getByText(copy.batchPriceRefusals)).toBeTruthy();
+      expect(screen.getByText(new RegExp(copy.priceReasons.effectivePriceUnproven))).toBeTruthy();
+    } else {
+      expect(screen.queryByText(new RegExp(copy.priceReasons.effectivePriceUnproven))).toBeNull();
+    }
+    expect(screen.getByText(`Caller index ${blocked.result_index} · blocked · ${blocked.reason}`)).toBeTruthy();
+    expect(screen.queryByText(copy.assistant)).toBeNull();
+    expect(screen.getByRole<HTMLButtonElement>('button', {name:'Confirm'}).disabled).toBe(false);
+  },
+);
+
+it.each(['0.00', '249.99'])('keeps an eligible private draft change to %s confirmable', async price => {
+  vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', 'true');
+  const data = pending();
+  const summary = data.summary as SellerBatchSummary;
+  summary.verb = 'update';
+  summary.action = 'aim.listing.bulk_update';
+  for (const item of summary.items) {
+    item.action = 'aim.listing.update';
+    item.before = {price:'400.00'};
+    item.after = {price};
+    item.references = {
+      draft_id:item.target_id, revision:1, status:'draft', price_cents:40000,
+      proposed_price_cents:Number(price) * 100, currency:'USD', floor_reason:item.reason,
+    };
+  }
+  mocks.get.mockResolvedValue(data);
+  await review();
+  for (const text of [publicListingPriceCopy.en.assistant, publicListingPriceCopy.en.assistantRetry, publicListingPriceCopy.en.batchPriceRefusals]) {
+    expect(screen.queryByText(text, {exact:false})).toBeNull();
+  }
+  fireEvent.click(screen.getByRole('button', {name:'Confirm'}));
+  await waitFor(() => expect(mocks.decide).toHaveBeenCalledExactlyOnceWith(mocks.id, token, 'confirm', data.summary_hash));
+});
+
+it.each([['en', 'true'], ['es', 'true'], ['zh-Hans', 'true'], ['en', 'false']] as const)(
+  'offers conditional recovery for a blocked resume manifest in %s with guidance %s', async (locale, flag) => {
+    vi.spyOn(navigator, 'language', 'get').mockReturnValue(locale);
+    vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', flag);
+    const copy = publicListingPriceCopy[locale];
+    const data = pending();
+    const summary = data.summary as SellerBatchSummary;
+    for (const item of summary.items) item.references.price_cents = 25000;
+    const member = summary.items[1];
+    member.reason = 'public_price_below_minimum';
+    member.policy_reasons = [member.reason, member.reason];
+    member.before.price = '249.99';
+    // The preparation manifest records the amount and reason without editability.
+    member.references = {...member.references, preparation_id: uuid(601), price_cents: 24999, floor_reason: member.reason};
+    mocks.get.mockResolvedValue(data);
+    await review();
+    const support = screen.queryByRole('link', {name:copy.assistantPriceSupport});
+    if (flag === 'true') {
+      expect(screen.getByText(`${copy.priceReasons.belowMinimum} ${copy.assistantRetry}`)).toBeTruthy();
+      expect(support?.getAttribute('href')).toBe('/support#email-support');
+    } else {
+      expect(screen.queryByText(copy.assistantRetry, {exact:false})).toBeNull();
+      expect(support).toBeNull();
+    }
+    expect(screen.getByRole<HTMLButtonElement>('button', {name:'Confirm'}).disabled).toBe(false);
+  },
+);
+
 
 it('declines the whole batch without signing or executing children', async () => {
   mocks.decide.mockResolvedValue({ ...pending(), status: 'denied' }); await review();
