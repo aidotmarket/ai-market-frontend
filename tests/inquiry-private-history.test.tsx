@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { Suspense } from 'react';
-import { act, cleanup, render, screen, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import DetailPage from '@/app/dashboard/inquiries/[id]/page';
 import { advanceAuthSessionOwner } from '@/lib/auth-session-owner';
@@ -39,17 +39,49 @@ function detail(id = inquiry, overrides: Partial<ConversationDetail> = {}): Conv
   };
 }
 
-function auth(id: string | null = 'buyer', role: User['role'] = 'buyer', token = 'synthetic-token') {
+function auth(id: string | null = 'buyer', role: User['role'] | 'pending' = 'buyer', token = 'synthetic-token',
+  capabilities?: readonly string[]) {
+  const user = id ? {
+    id,
+    email: 'synthetic@example.invalid',
+    first_name: null,
+    last_name: null,
+    company_name: null,
+    // The test also models the backend's pending role, which the UI type omits.
+    role: role as User['role'],
+    status: 'active' as const,
+    created_at: when,
+    email_verified_at: null,
+    totp_enabled: false,
+    auth_methods: [],
+    primary_auth: 'password',
+    capabilities,
+  } : null;
   useAuthStore.setState({
-    user: id ? { id, role } as User : null, token: id ? token : null,
+    user, token: id ? token : null,
     isAuthenticated: !!id, hydrated: true, isLoading: false,
   });
 }
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
-  const promise = new Promise<T>(done => { resolve = done; });
-  return { promise, resolve };
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<T>((done, fail) => { resolve = done; reject = fail; });
+  return { promise, resolve, reject };
+}
+
+const httpError = (status: number) => ({ isAxiosError: true, response: { status } });
+const replyAck = response({ success: true, message_id: 'accepted-reply' });
+
+async function sendReply() {
+  await act(async () => {
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Synthetic reply' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Reply' }));
+  });
+}
+
+async function poll() {
+  await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
 }
 
 function route(id = inquiry) {
@@ -136,8 +168,30 @@ describe('buyer-private inquiry history', () => {
   });
 
   it.each([
-    ['seller role even with an owner field', 'buyer', 'seller', {}],
-    ['seller participant', 'buyer', 'buyer', { buyer_id: null, seller_id: 'buyer' }],
+    ['pending owner', 'pending', undefined],
+    ['seller-role owner', 'seller', undefined],
+    ['dual-capability owner', 'seller', ['buyer', 'seller']],
+    ['admin owner', 'admin', undefined],
+    ['model provider owner', 'model_provider', undefined],
+  ] as const)('shows history for the exact inquiry buyer as %s', async (_, role, capabilities) => {
+    auth('buyer', role, 'synthetic-token', capabilities);
+    await mount();
+    expect(privateCalls()).toHaveLength(1);
+    expect(within(privateSection()!).getByText('Synthetic private question')).toBeTruthy();
+  });
+
+  it('keeps the same buyer history across global role changes', async () => {
+    auth('buyer', 'pending');
+    await mount();
+    await act(async () => auth('buyer', 'seller', 'synthetic-token', ['buyer', 'seller']));
+    expect(privateCalls()).toHaveLength(1);
+    expect(within(privateSection()!).getByText('Synthetic private question')).toBeTruthy();
+  });
+
+  it.each([
+    ['seller participant', 'seller', 'buyer', { buyer_id: null, seller_id: 'seller' }],
+    ['seller participant with buyer ID present', 'seller', 'seller', { seller_id: 'seller' }],
+    ['same buyer and seller ID', 'buyer', 'buyer', { seller_id: 'buyer' }],
     ['missing buyer and seller IDs', 'buyer', 'buyer', { buyer_id: null }],
     ['unrelated buyer', 'other', 'buyer', {}],
     ['mismatched detail ID', 'buyer', 'buyer', { id: otherInquiry }],
@@ -157,6 +211,24 @@ describe('buyer-private inquiry history', () => {
     await act(async () => auth());
     expect(api.get).toHaveBeenCalledExactlyOnceWith(`/conversations/${inquiry}`);
     expect(privateSection()).toBeNull();
+  });
+
+  it('requires positive authentication even when buyer ID and token are present', async () => {
+    useAuthStore.setState({ isAuthenticated: false });
+    await mount();
+    expect(privateCalls()).toHaveLength(0);
+    expect(privateSection()).toBeNull();
+  });
+
+  it.each(['seller', 'other'])('clears rendered history when switching to %s', async (viewer) => {
+    api.get.mockImplementation(async (url: string) => url.endsWith('/private-history')
+      ? response(oneTurn(question)) : response(detail(inquiry, { seller_id: 'seller' })));
+    await mount();
+    expect(privateSection()).toBeTruthy();
+    await act(async () => auth(viewer, 'seller'));
+    expect(privateSection()).toBeNull();
+    expect(privateCalls()).toHaveLength(1);
+    expect(screen.getByText('Shared synthetic message')).toBeTruthy();
   });
 
   it('does not use a detail read that predates an auth owner change to admit private history', async () => {
@@ -281,13 +353,152 @@ describe('buyer-private inquiry history', () => {
     expect(screen.queryByText('Synthetic private question')).toBeNull();
   });
 
-  it('drops rendered history when the existing conversation poll observes revocation', async () => {
+  describe.each(['detail', 'poll', 'reply'] as const)('%s access observation', (source) => {
+    async function observe(result: Promise<unknown>) {
+      if (source === 'poll') {
+        api.get.mockReturnValueOnce(result);
+        await poll();
+        expect(api.get).toHaveBeenLastCalledWith(`/conversations/${inquiry}/poll`, { params: { since: when } });
+      } else {
+        if (source === 'detail') {
+          api.post.mockResolvedValueOnce(replyAck);
+          api.get.mockReturnValueOnce(result);
+        } else {
+          api.post.mockReturnValueOnce(result);
+        }
+        await sendReply();
+        expect(api.post).toHaveBeenCalledExactlyOnceWith(`/conversations/${inquiry}/reply`, {
+          content: 'Synthetic reply', role: 'buyer',
+        });
+      }
+    }
+
+    it.each([401, 403, 404])('clears rendered plaintext upon HTTP %s', async (status) => {
+      await mount();
+      const observed = deferred<unknown>();
+      await observe(observed.promise);
+      expect(privateSection()).toBeTruthy();
+      await act(async () => observed.reject(httpError(status)));
+      expect(privateSection()).toBeNull();
+      expect(privateCalls()[0][1].signal.aborted).toBe(true);
+      expect(screen.getByText('Shared synthetic message')).toBeTruthy();
+    });
+
+    it('aborts a pending private read and rejects its late success on access loss', async () => {
+      const pending = deferred<ReturnType<typeof response>>();
+      api.get.mockResolvedValueOnce(response(detail())).mockReturnValueOnce(pending.promise);
+      await mount();
+      const observed = deferred<unknown>();
+      await observe(observed.promise);
+      await act(async () => observed.reject(httpError(404)));
+      expect(privateCalls()[0][1].signal.aborted).toBe(true);
+      await act(async () => pending.resolve(response(oneTurn(question))));
+      expect(privateSection()).toBeNull();
+      expect(privateCalls()).toHaveLength(1);
+    });
+
+    it('preserves authorized history on transient failures', async () => {
+      await mount();
+      const observed = deferred<unknown>();
+      await observe(observed.promise);
+      await act(async () => observed.reject(httpError(503)));
+      expect(privateSection()).toBeTruthy();
+      expect(privateCalls()[0][1].signal.aborted).toBe(false);
+      expect(screen.getByText('Shared synthetic message')).toBeTruthy();
+      if (source !== 'poll') expect(screen.getByRole('alert')).toBeTruthy();
+    });
+  });
+
+  it('rejects a late detail success after the poll observes access loss', async () => {
+    const pending = deferred<ReturnType<typeof response>>();
+    api.get.mockResolvedValueOnce(response(detail())).mockResolvedValueOnce(response(oneTurn(question)))
+      .mockReturnValueOnce(pending.promise).mockRejectedValueOnce(httpError(404));
+    api.post.mockResolvedValueOnce(replyAck);
     await mount();
-    expect(privateSection()).toBeTruthy();
-    api.get.mockRejectedValueOnce({ isAxiosError: true, response: { status: 403 } });
-    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
-    expect(api.get).toHaveBeenLastCalledWith(`/conversations/${inquiry}/poll`, { params: { since: when } });
+    await sendReply();
+    await poll();
     expect(privateSection()).toBeNull();
-    expect(screen.getByText('Shared synthetic message')).toBeTruthy();
+    await act(async () => pending.resolve(response(detail())));
+    expect(privateSection()).toBeNull();
+    expect(privateCalls()).toHaveLength(1);
+    expect(screen.getByText(/Reply accepted/)).toBeTruthy();
+  });
+
+  it('clears history on poll access loss even when a detail refresh advanced the shared cursor', async () => {
+    const pending = deferred<unknown>();
+    api.post.mockResolvedValueOnce(replyAck);
+    await mount();
+    api.get.mockReturnValueOnce(pending.promise);
+    await poll();
+    await sendReply();
+    expect(privateCalls()).toHaveLength(2);
+    expect(privateSection()).toBeTruthy();
+    await act(async () => pending.reject(httpError(404)));
+    expect(privateSection()).toBeNull();
+    expect(privateCalls()[1][1].signal.aborted).toBe(true);
+  });
+
+  it('requires a new successful buyer detail refresh to re-admit history after a detail denial', async () => {
+    api.post.mockResolvedValueOnce(replyAck);
+    await mount();
+    api.get.mockRejectedValueOnce(httpError(403));
+    await sendReply();
+    expect(privateSection()).toBeNull();
+    api.get.mockResolvedValueOnce(response(detail())).mockResolvedValueOnce(response(oneTurn('Fresh private history')));
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Refresh conversation' })));
+    expect(privateCalls()).toHaveLength(2);
+    expect(within(privateSection()!).getByText('Fresh private history')).toBeTruthy();
+  });
+
+  it('keeps an accepted reply in the shared thread without letting a pre-revocation reply re-admit history', async () => {
+    const pending = deferred<typeof replyAck>();
+    api.post.mockReturnValueOnce(pending.promise);
+    await mount();
+    await sendReply();
+    api.get.mockRejectedValueOnce(httpError(404));
+    await poll();
+    expect(privateSection()).toBeNull();
+    await act(async () => pending.resolve(replyAck));
+    expect(api.get).toHaveBeenLastCalledWith(`/conversations/${inquiry}`);
+    expect(screen.getByText(/Reply accepted/)).toBeTruthy();
+    expect(privateSection()).toBeNull();
+    expect(privateCalls()).toHaveLength(1);
+  });
+
+  it.each(['session', 'route', 'account A-B-A'] as const)('discards a stale reply success after a %s change', async (change) => {
+    const pending = deferred<typeof replyAck>();
+    api.post.mockReturnValueOnce(pending.promise);
+    const view = await mount();
+    await sendReply();
+    await act(async () => {
+      if (change === 'session') advanceAuthSessionOwner(false);
+      else if (change === 'route') view.rerender(route(otherInquiry));
+      else {
+        auth('seller', 'seller');
+        auth();
+      }
+    });
+    const requestsAfterChange = api.get.mock.calls.length;
+    await act(async () => pending.resolve(replyAck));
+    expect(api.get).toHaveBeenCalledTimes(requestsAfterChange);
+    expect(screen.queryByText(/Reply accepted/)).toBeNull();
+    if (change === 'session') {
+      expect(privateSection()).toBeNull();
+      expect(screen.getByRole('textbox')).toHaveProperty('disabled', false);
+    } else {
+      expect(privateSection()).toBeTruthy();
+    }
+  });
+
+  it('does not clear replacement history on denial from a reply for the previous inquiry', async () => {
+    const pending = deferred<typeof replyAck>();
+    api.post.mockReturnValueOnce(pending.promise);
+    const view = await mount();
+    await sendReply();
+    await act(async () => view.rerender(route(otherInquiry)));
+    expect(privateSection()).toBeTruthy();
+    await act(async () => pending.reject(httpError(404)));
+    expect(privateSection()).toBeTruthy();
+    expect(screen.queryByRole('alert')).toBeNull();
   });
 });

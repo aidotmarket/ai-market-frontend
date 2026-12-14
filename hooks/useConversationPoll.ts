@@ -1,8 +1,9 @@
 'use client';
 
 import { useEffect, useRef, useCallback, useState } from 'react';
-import { isAxiosError } from 'axios';
 import { pollConversation } from '@/api/conversations';
+import { authSessionOwner } from '@/lib/auth-session-owner';
+import { isConversationAccessLoss } from '@/lib/conversationAccess';
 import type { ConversationMessage, ConversationStatus } from '@/types';
 
 export function useConversationPoll(
@@ -48,6 +49,7 @@ export function useConversationPoll(
       inFlight = true;
       let delay = 3000;
       const requestRevision = revision.current;
+      const owner = authSessionOwner();
       try {
         setPolling(true);
         const result = await pollConversation(conversationId, cursor.current.since);
@@ -56,8 +58,8 @@ export function useConversationPoll(
         callbackRef.current(result.new_messages, result.inquiry_status);
         if (result.has_more && result.new_messages.length) delay = 500;
       } catch (error) {
-        if (onAccessLost && active && (!isCurrent || isCurrent()) && requestRevision === revision.current
-          && isAxiosError(error) && [401, 403, 404].includes(error.response?.status ?? 0)) onAccessLost();
+        if (onAccessLost && active && (!isCurrent || isCurrent()) && owner === authSessionOwner()
+          && isConversationAccessLoss(error)) onAccessLost();
         // Retry reads on the normal interval. Never retry a reply here.
       } finally {
         inFlight = false;

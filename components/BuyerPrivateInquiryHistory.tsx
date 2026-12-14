@@ -11,10 +11,11 @@ import { useAuthStore } from '@/store/auth';
 interface Props {
   id: string;
   buyerId: string;
+  detailOwner: number;
   isCurrent: () => boolean;
 }
 
-export default function BuyerPrivateInquiryHistory({ id, buyerId, isCurrent }: Props) {
+export default function BuyerPrivateInquiryHistory({ id, buyerId, detailOwner, isCurrent }: Props) {
   const [history, setHistory] = useState<PrivateInquiryHistory | null>(null);
   const heading = useId();
   const locale = useAllAILocale();
@@ -23,14 +24,14 @@ export default function BuyerPrivateInquiryHistory({ id, buyerId, isCurrent }: P
   useLayoutEffect(() => {
     const pathname = window.location.pathname;
     let active = true;
-    let retired = false;
+    let retired = detailOwner !== authSessionOwner();
     let pageHidden = false;
     let read: AbortController | undefined;
 
     const currentToken = () => {
       const { user, token, isAuthenticated } = useAuthStore.getState();
       return active && !retired && isCurrent() && window.location.pathname === pathname
-        && !pageHidden && !document.hidden && isAuthenticated && user?.role === 'buyer' && user.id === buyerId
+        && !pageHidden && !document.hidden && isAuthenticated && user?.id === buyerId
         ? token : null;
     };
     const clear = () => {
@@ -54,7 +55,7 @@ export default function BuyerPrivateInquiryHistory({ id, buyerId, isCurrent }: P
     });
     const unsubscribeAuth = useAuthStore.subscribe((state, previous) => {
       if (state.token !== previous.token || state.isAuthenticated !== previous.isAuthenticated
-        || state.user?.id !== previous.user?.id || state.user?.role !== previous.user?.role) {
+        || state.user?.id !== previous.user?.id) {
         void refresh();
       }
     });
@@ -87,7 +88,7 @@ export default function BuyerPrivateInquiryHistory({ id, buyerId, isCurrent }: P
       window.removeEventListener('popstate', onPopState);
       document.removeEventListener('visibilitychange', onVisibilityChange);
     };
-  }, [id, buyerId, isCurrent]);
+  }, [id, buyerId, detailOwner, isCurrent]);
 
   if (!history?.length) return null;
   return (
