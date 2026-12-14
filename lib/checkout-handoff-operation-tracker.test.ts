@@ -79,7 +79,7 @@ describe('one operation per handoff claim', () => {
     const check = sibling.beginInspection()!;
     expect(purchase.result()).toBeUndefined();
     check.finish({ facts: finalised }, undefined, true);
-    expect(check.result()).toBe('checkout');
+    expect(check.result()).toBe('order');
   });
 
   it('preserves pending work after release and isolates buyer and token scopes', () => {
@@ -181,13 +181,25 @@ describe('matching receipts', () => {
     expect(inspect(review, processing).result()).toBe('checkout');
   });
 
+  it('keeps a non-payable claim closed to replay after conflicting receipts', () => {
+    const { review, openReview } = claim(processing);
+    expect(inspect(review, finalised, acceptance).result()).toBe('order');
+    const sibling = openReview();
+    expect(inspect(sibling, processing, acceptance).result()).toBeUndefined();
+    const receipt = inspect(sibling, { ...finalised, checkout_url: 'https://pay.ai.market/test' }, acceptance);
+    expect(receipt.result()).toBe('order');
+    expect(sibling.getAcceptance()).toBeUndefined();
+    expect(sibling.beginPurchase(receipt, acceptance)).toBeUndefined();
+  });
+
   it('lets an authoritative pre-purchase correction reopen only after fresh open status', () => {
     const { review, source } = claim();
     const purchase = review.beginPurchase(source, acceptance)!;
     purchase.finish({ refusal: 'correctable' });
     expect(purchase.result()).toBeUndefined();
     expect(source.result()).toBeUndefined();
-    expect(review.getAcceptance()).toEqual(acceptance);
+    expect(review.getAcceptance()).toBeUndefined();
+    expect(inspect(review, { ...open, version_id: 'changed-version' }).result()).toBeUndefined();
     expect(inspect(review, open).result()).toBe('checkout');
     expect(review.getAcceptance()).toBeUndefined();
   });

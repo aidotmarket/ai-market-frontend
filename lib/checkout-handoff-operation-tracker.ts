@@ -20,6 +20,22 @@ function observationTerms(facts: HandoffObservation) {
     facts.license_sha256, facts.covenant_sha256, facts.rider_sha256];
 }
 
+function acceptanceBinding({ listingId, versionId, acceptance }: HandoffAcceptance) {
+  return {
+    listing_id: listingId,
+    version_id: versionId,
+    license_sha256: acceptance.accept_license_sha256,
+    covenant_sha256: acceptance.accept_covenant_sha256,
+    rider_sha256: acceptance.accept_rider_sha256 ?? null,
+  };
+}
+
+type AcceptanceBinding = ReturnType<typeof acceptanceBinding>;
+
+function matchesBinding(binding: AcceptanceBinding, facts: HandoffObservation) {
+  return (Object.keys(binding) as (keyof AcceptanceBinding)[]).every(field => binding[field] === facts[field]);
+}
+
 function matchesIds(known: PurchaseIds, candidate: PurchaseIds, allowMissing = false): boolean {
   return (['order_id', 'transaction_id'] as const).every(field => {
     const id = candidate[field];
@@ -30,10 +46,7 @@ function matchesIds(known: PurchaseIds, candidate: PurchaseIds, allowMissing = f
 }
 
 export function matchesHandoffAcceptance(saved: HandoffAcceptance, facts: HandoffObservation) {
-  return saved.listingId === facts.listing_id && saved.versionId === facts.version_id
-    && saved.acceptance.accept_license_sha256 === facts.license_sha256
-    && saved.acceptance.accept_covenant_sha256 === facts.covenant_sha256
-    && (saved.acceptance.accept_rider_sha256 ?? null) === facts.rider_sha256;
+  return matchesBinding(acceptanceBinding(saved), facts);
 }
 
 interface Scope {
@@ -42,11 +55,13 @@ interface Scope {
   pending?: 'inspection' | 'purchase';
   purchaseInterrupted: boolean;
   terms?: ReturnType<typeof observationTerms>;
+  binding?: AcceptanceBinding;
   consumed: boolean;
   closed?: HandoffObservation['checkout_status'];
   ids: PurchaseIds;
   refusal?: Refusal;
   orderOnly: boolean;
+  nonPayable: boolean;
   acceptance?: HandoffAcceptance;
 }
 
@@ -61,7 +76,7 @@ export function createHandoffOperationTracker() {
     const key = bytesToHex(sha256(new TextEncoder().encode(JSON.stringify([buyerId, handoffToken]))));
     const scope: Scope = scopes.get(key) ?? {
       listeners: new Set(), revision: 0, purchaseInterrupted: false, consumed: false,
-      ids: {}, orderOnly: false,
+      ids: {}, orderOnly: false, nonPayable: false,
     };
     scopes.set(key, scope);
     const listener = () => notify();
@@ -75,7 +90,7 @@ export function createHandoffOperationTracker() {
 
     function refuse(refusal: Refusal) {
       if (!scope.refusal || refusalPriority[refusal] >= refusalPriority[scope.refusal]) scope.refusal = refusal;
-      if (scope.refusal === 'terminal') delete scope.acceptance;
+      if (scope.refusal === 'terminal' || scope.refusal === 'correctable') delete scope.acceptance;
     }
 
     function begin(kind: 'inspection' | 'purchase') {
@@ -117,9 +132,12 @@ export function createHandoffOperationTracker() {
           result: operation.result,
           finish(outcome: Outcome<HandoffObservation>, saved?: HandoffAcceptance, withoutPayment = false) {
             return operation.finish(() => {
-              if (saved && !scope.closed && scope.refusal !== 'terminal') scope.acceptance ??= saved;
+              if (saved && !scope.closed && scope.refusal !== 'terminal' && scope.refusal !== 'correctable') {
+                scope.binding ??= acceptanceBinding(saved);
+                scope.acceptance ??= saved;
+              }
               if ('refusal' in outcome) {
-                const ambiguousBinding = !scope.consumed && !!(scope.terms || scope.acceptance);
+                const ambiguousBinding = !scope.consumed && !!(scope.terms || scope.binding);
                 if (outcome.refusal === 'binding-changed') refuse(ambiguousBinding ? 'binding' : 'terminal');
                 // Only a refused POST can establish that this acceptance did not start a purchase.
                 else refuse(outcome.refusal === 'correctable' ? 'transient' : outcome.refusal);
@@ -134,7 +152,7 @@ export function createHandoffOperationTracker() {
               const terminalReceipt = consumed && ['finalised', 'failed', 'refunded', 'payment_conflict'].includes(facts.checkout_status ?? '');
               const bound = !!facts.order_id && !!facts.transaction_id;
               if (scope.terms?.some((fact, index) => fact !== terms[index])
-                || (scope.acceptance && !matchesHandoffAcceptance(scope.acceptance, facts))
+                || (scope.binding && !matchesBinding(scope.binding, facts))
                 || !matchesIds(scope.ids, facts, expired)
                 || (!expired && ((scope.consumed && !consumed) || (scope.closed && !terminalReceipt)))
                 || (scope.closed && scope.closed !== 'finalised' && facts.checkout_status === 'finalised')) {
@@ -158,18 +176,20 @@ export function createHandoffOperationTracker() {
               const needsBound = refusal === 'binding' || refusal === 'purchase-lost'
                 || (consumed && (!!scope.acceptance || !!refusal));
               if ((needsBound && (!consumed || !bound))
-                || (!consumed && scope.acceptance && refusal !== 'correctable')) {
-                if (scope.acceptance && refusal !== 'correctable') refuse('purchase-lost');
+                || (!consumed && scope.acceptance)) {
+                if (scope.acceptance) refuse('purchase-lost');
                 return 'unresolved';
               }
+              const nonPayableReceipt = terminalReceipt && facts.checkout_status === 'finalised' && withoutPayment;
               if (refusal === 'terminal' && (!terminalReceipt || !bound
-                || (facts.checkout_status === 'finalised' && !withoutPayment))) return;
+                || (facts.checkout_status === 'finalised' && !nonPayableReceipt && !scope.nonPayable))) return;
 
+              scope.nonPayable ||= nonPayableReceipt;
               if (terminalReceipt) scope.closed = facts.checkout_status;
-              if (terminalReceipt || (!consumed && refusal === 'correctable')) delete scope.acceptance;
+              if (terminalReceipt) delete scope.acceptance;
               if (refusal !== 'terminal') delete scope.refusal;
               scope.orderOnly ||= consumed && !!refusal && terminalReceipt;
-              return refusal === 'terminal' || scope.orderOnly ? 'order' : 'checkout';
+              return refusal === 'terminal' || scope.orderOnly || scope.nonPayable ? 'order' : 'checkout';
             });
           },
         };
@@ -187,7 +207,8 @@ export function createHandoffOperationTracker() {
             operation.finish(() => {
               if ('refusal' in outcome) {
                 const refusal = outcome.refusal;
-                if (refusal === 'binding-changed' || refusal === 'terminal') refuse('terminal');
+                if (refusal === 'binding-changed') refuse(scope.consumed ? 'terminal' : 'binding');
+                else if (refusal === 'terminal') refuse('terminal');
                 else if (refusal === 'correctable' && !scope.consumed) refuse('correctable');
                 else refuse('purchase-lost');
                 return;

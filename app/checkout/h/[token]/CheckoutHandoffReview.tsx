@@ -41,18 +41,45 @@ function errorStatus(error: unknown) {
   return (error as { response?: { status?: number } })?.response?.status;
 }
 
+function checkoutErrorDetail(error: unknown) {
+  const detail = (error as { response?: { data?: { detail?: unknown } } })?.response?.data?.detail;
+  return detail && typeof detail === 'object' ? detail as Record<string, unknown> : undefined;
+}
+
+function isPreReservationRefusal(error: unknown) {
+  const status = errorStatus(error);
+  const detail = checkoutErrorDetail(error);
+  if (!detail) return false;
+  const { code } = detail;
+  // Transaction initiation and order creation enforce platform terms during reservation.
+  if (status === 403 && code === 'TERMS_ACCEPTANCE_REQUIRED') {
+    return detail.acceptance_url === '/api/v1/legal/terms/accept';
+  }
+  // Admission after commit can return the same agreement and licence codes.
+  // Order creation includes the agreement instrument or the public hash fields.
+  if ((status === 409 && code === 'HELD_AGREEMENT_STALE') || (status === 422 && code === 'HELD_AGREEMENT_REQUIRED')) {
+    return !!detail.agreement && typeof detail.agreement === 'object';
+  }
+  if (status !== 409) return false;
+  if (code === 'LICENSE_ACCEPTANCE_STALE' || code === 'LICENSE_RIDER_ACCEPTANCE_STALE') {
+    return ['license_sha256', 'covenant_sha256', 'rider_sha256'].every(field => Object.hasOwn(detail, field));
+  }
+  // Buyer legal identity is resolved while preparing acceptance for a new order.
+  return code === 'BUYER_LEGAL_IDENTITY_REQUIRED' || code === 'LEGAL_IDENTITY_CONFLICT';
+}
+
 function classifyRefusal(error: unknown) {
   const code = checkoutErrorCode(error) ?? '';
   const status = errorStatus(error);
   if (status === 404 || terminalCodes.includes(code)) return 'terminal';
   if (code === 'HANDOFF_PURCHASE_BINDING_CHANGED') return 'binding-changed';
-  if (Object.hasOwn(gateMessages, code) || checkoutOutcome(error) === 'rejected') return 'correctable';
+  if (isPreReservationRefusal(error)) return 'correctable';
   return 'transient';
 }
 
 function handoffGuidance(error: unknown, path: string): CheckoutRefusal | null {
   const code = checkoutErrorCode(error) ?? '';
-  const detail = (error as { response?: { data?: { detail?: { web_path?: unknown } } } })?.response?.data?.detail;
+  const detail = checkoutErrorDetail(error);
   const block = checkoutBlock(code, detail?.web_path);
   if (block) return block;
   if (Object.hasOwn(gateMessages, code)) return { code, message: gateMessages[code], webPath: checkoutWebPath(detail?.web_path) };
@@ -90,13 +117,13 @@ export default function CheckoutHandoffReview() {
         const inspection = claim.beginInspection();
         if (!inspection) return;
         const entries = handoffReplayEntries(buyerId, token);
-        const saved = entries[0];
+        const saved = entries.length === 1 ? entries[0] : undefined;
         let handoff: CheckoutHandoff;
         try {
           handoff = await getCheckoutHandoff(token);
         } catch (error) {
           const refusal = classifyRefusal(error);
-          inspection.finish({ refusal }, saved);
+          inspection.finish({ refusal: entries.length > 1 ? 'transient' : refusal }, saved);
           if (claim.getRefusal() === 'terminal') clearReplay();
           if (active()) setFailure({ visit: view, status: errorStatus(error), guidance: handoffGuidance(error, path) });
           return;
@@ -108,15 +135,14 @@ export default function CheckoutHandoffReview() {
             listing = await getListing(encodeURIComponent(handoff.listing_id));
           } catch { /* The checkout receipt still constrains future status checks. */ }
         }
-        const retained = claim.getAcceptance();
+        const correcting = claim.getRefusal() === 'correctable';
         const result = inspection.finish(entries.length > 1 ? { refusal: 'transient' } : { facts: handoff },
           saved, handoff.checkout_url === null);
-        if ((handoff.status === 'consumed' && closedStatuses.includes(handoff.checkout_status ?? '')
-          && (result === 'checkout' || result === 'order'))
-          || (result === 'checkout' && retained && !claim.getAcceptance())) clearReplay();
+        if (handoff.status === 'consumed' && closedStatuses.includes(handoff.checkout_status ?? '')
+          && (result === 'checkout' || result === 'order')) clearReplay();
         if (active()) {
           setReview({ visit: view, data: { handoff, listing, inspection } });
-          setFailure(previous => result === 'checkout' && handoff.status === 'open' && retained
+          setFailure(previous => result === 'checkout' && handoff.status === 'open' && correcting
             && previous?.visit === view ? previous : null);
         }
       },
@@ -140,7 +166,9 @@ export default function CheckoutHandoffReview() {
           destination = result ? checkoutDestination(result) : null;
         } catch (error) {
           operation.finish({ refusal: classifyRefusal(error) });
-          if (claim.getRefusal() === 'terminal') clearReplay();
+          const refusal = claim.getRefusal();
+          if (refusal === 'terminal') clearReplay();
+          if (refusal === 'correctable') clearCheckoutReplay(key);
           if (active()) setFailure({ visit: view, guidance: handoffGuidance(error, path) });
           return;
         }
