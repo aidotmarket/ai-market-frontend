@@ -38,6 +38,25 @@ export function checkoutErrorCode(error: unknown): string | undefined {
   if (detail && typeof detail === 'object' && 'code' in detail && typeof detail.code === 'string') return detail.code;
 }
 
+export const directCheckoutRefusalMessages = {
+  STALE_ORDER_NEEDS_RECONCILIATION: 'An earlier order needs to be checked before checkout can continue. Check its status in My Purchases.',
+  CHECKOUT_REVIEW_REQUIRED: 'Return to the listing to review the current terms and accept them again before continuing.',
+  CHECKOUT_ALREADY_IN_PROGRESS: 'A checkout is already in progress for this listing. Check its status in My Purchases.',
+} as const;
+
+export type DirectCheckoutRefusalCode = keyof typeof directCheckoutRefusalMessages;
+
+export function isDirectCheckoutRefusalCode(code: unknown): code is DirectCheckoutRefusalCode {
+  return typeof code === 'string' && Object.hasOwn(directCheckoutRefusalMessages, code);
+}
+
+export function directCheckoutRefusalCode(error: unknown): DirectCheckoutRefusalCode | undefined {
+  const response = (error as { response?: { status?: number; data?: { detail?: unknown } } })?.response;
+  const detail = response?.data?.detail;
+  if (response?.status === 409 && detail && typeof detail === 'object' && 'code' in detail
+    && isDirectCheckoutRefusalCode(detail.code)) return detail.code;
+}
+
 /** Only explicit domain outcomes can release a possibly reserved purchase claim. */
 export function checkoutOutcome(error: unknown): 'retry' | 'auth' | 'operator' | 'terminal' | 'rejected' {
   const status = (error as { response?: { status?: number } })?.response?.status;
