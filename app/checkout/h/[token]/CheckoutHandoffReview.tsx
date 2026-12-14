@@ -2,14 +2,14 @@
 
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import Link from 'next/link';
-import { checkoutReplayKey, clearCheckoutReplay, getHandoffCheckoutRefusal, handoffCheckoutKey, hasPendingHandoffRequest, observeHandoffPurchase, readCheckoutReplay, recordHandoffCheckoutRefusal, retainHandoffCheckout, subscribeToHandoffCheckout, trackHandoffRequest, type HandoffCheckoutRefusal } from '@/lib/checkout-replay';
+import { canRecheckOpenHandoff, checkoutReplayKey, clearCheckoutReplay, clearOpenHandoffRefusal, getHandoffCheckoutRefusal, handoffCheckoutKey, hasOverlappingHandoffInspection, hasPendingHandoffPurchase, hasPendingHandoffRequest, observeHandoffPurchase, readCheckoutReplay, recordHandoffCheckoutRefusal, retainHandoffCheckout, subscribeToHandoffCheckout, trackHandoffInspection, type HandoffCheckoutRefusal } from '@/lib/checkout-replay';
 import { useSessionGeneration } from '@/hooks/useSessionGeneration';
 import { useParams } from 'next/navigation';
 import { useAuthStore } from '@/store/auth';
 import { getCheckoutHandoff, type CheckoutHandoff } from '@/api/checkout';
 import { getListing } from '@/api/listings';
 import BuyButton, { parseCheckoutRefusal, parseHandoffCheckoutRefusal } from '@/components/BuyButton';
-import { checkoutDomainEnabled, paymentUrl, validHandoffToken } from '@/lib/checkout-domain';
+import { checkoutDomainEnabled, checkoutErrorCode, paymentUrl, validHandoffToken } from '@/lib/checkout-domain';
 import { isListingLicenseDetails } from '@/lib/listingLicense';
 import type { ListingDetail } from '@/types';
 import { AxiosError } from 'axios';
@@ -32,6 +32,7 @@ export default function CheckoutHandoffReview() {
   const [error, setError] = useState<{ identity: string; cause: unknown } | null>(null);
   const [reload, setReload] = useState<{ identity: string; refusal: HandoffCheckoutRefusal | null } | null>(null);
   const lastExplicitCheck = useRef<typeof reload>(null);
+  const lastInspectionIdentity = useRef<string | null>(null);
   const [expiryCheck, setExpiryCheck] = useState<{ identity: string; failed: boolean } | null>(null);
   const [purchaseStarted, setPurchaseStarted] = useState<string | null>(null);
   const [now, setNow] = useState(() => Date.now());
@@ -41,12 +42,21 @@ export default function CheckoutHandoffReview() {
   const getPendingRequest = useCallback(() => hasPendingHandoffRequest(handoffKey), [handoffKey]);
   const handoffRefusal = useSyncExternalStore(subscribeToHandoffCheckout, getRefusal, noHandoffRefusal);
   const pendingRequest = useSyncExternalStore(subscribeToHandoffCheckout, getPendingRequest, noPendingHandoffRequest);
+  const getPendingPurchase = useCallback(() => hasPendingHandoffPurchase(handoffKey), [handoffKey]);
+  const getOverlappingInspection = useCallback(() => hasOverlappingHandoffInspection(handoffKey), [handoffKey]);
+  const overlappingInspection = useSyncExternalStore(subscribeToHandoffCheckout, getOverlappingInspection, noPendingHandoffRequest);
   const currentReview = review?.identity === identity ? review : null;
   const failure = error?.identity === identity ? error : null;
-  const confirmedRecovery = handoffRefusal?.kind === 'retry' && currentReview?.inspectedRefusal === handoffRefusal && !failure
-    && currentReview.handoff.status === 'consumed'
+  const freshReceipt = !!handoffRefusal && currentReview?.inspectedRefusal === handoffRefusal && !failure
+    && currentReview.handoff.status === 'consumed';
+  const bindingReceipt = handoffRefusal?.kind === 'binding' && freshReceipt;
+  const confirmedRecovery = freshReceipt && (handoffRefusal?.kind === 'retry' || bindingReceipt)
     && (currentReview.handoff.checkout_status === 'reserved' || currentReview.handoff.checkout_status === 'provider_unknown');
-  const data = currentReview && (!handoffRefusal || confirmedRecovery || isFinalReceipt(currentReview.handoff)) ? currentReview : null;
+  const orderOnlyReceipt = freshReceipt && currentReview.handoff.checkout_status === 'finalised'
+    && (handoffRefusal?.kind === 'retry' || handoffRefusal?.kind === 'inspect' || bindingReceipt);
+  const finalReceipt = currentReview && isFinalReceipt(currentReview.handoff)
+    && (handoffRefusal?.kind !== 'binding' || bindingReceipt);
+  const data = currentReview && (!handoffRefusal || confirmedRecovery || orderOnlyReceipt || finalReceipt) ? currentReview : null;
   const replayKey = buyerId && data
     ? checkoutReplayKey(buyerId, data.handoff.listing_id, data.handoff.version_id, token) : null;
   const saved = replayKey ? readCheckoutReplay(replayKey, true)?.acceptance : null;
@@ -56,16 +66,21 @@ export default function CheckoutHandoffReview() {
   const checkStatus = () => setReload({ identity, refusal: getRefusal() });
 
   const inspectHandoff = useCallback(async () => {
-    const finishInspection = handoffKey ? trackHandoffRequest(handoffKey) : undefined;
+    const tracking = handoffKey ? trackHandoffInspection(handoffKey) : undefined;
     try {
       return await getCheckoutHandoff(token);
     } catch (cause) {
       // Even a superseded inspection can withhold payment for this purchase.
       const refusal = parseHandoffCheckoutRefusal(cause);
-      if (buyerId && refusal) recordHandoffCheckoutRefusal(buyerId, token, refusal);
+      if (buyerId && refusal) {
+        const overlappingConsume = tracking?.inspection.overlapsPurchase
+          && checkoutErrorCode(cause) === 'HANDOFF_PURCHASE_BINDING_CHANGED' && refusal.kind === 'terminal';
+        recordHandoffCheckoutRefusal(buyerId, token, overlappingConsume
+          ? { kind: 'binding', message: 'Check the order status for this purchase before continuing.' } : refusal);
+      }
       throw cause;
     } finally {
-      finishInspection?.();
+      tracking?.finish();
     }
   }, [buyerId, token, handoffKey]);
 
@@ -74,15 +89,24 @@ export default function CheckoutHandoffReview() {
     const refusal = getRefusal();
     // A check already in flight can supply a final receipt. Recovery needs a check started after the refusal.
     if (refusal !== inspectedRefusal && !isFinalReceipt(handoff)) return;
-    if (handoffKey && !observeHandoffPurchase(handoffKey, handoff)) {
-      if (!refusal && buyerId) recordHandoffCheckoutRefusal(buyerId, token, { kind: 'terminal' });
+    if (refusal?.kind === 'binding') {
+      if (refusal !== inspectedRefusal || getPendingPurchase()) return;
+      if (handoff.status !== 'consumed') {
+        setReview(null);
+        return;
+      }
+    }
+    if (handoffKey && ((refusal?.kind === 'binding' && (!handoff.order_id || !handoff.transaction_id))
+      || !observeHandoffPurchase(handoffKey, handoff))) {
+      if ((!refusal || refusal.kind === 'binding') && buyerId) recordHandoffCheckoutRefusal(buyerId, token, { kind: 'terminal' });
       setReview(null);
       return;
     }
+    if (handoffKey && buyerId && refusal && listing) clearOpenHandoffRefusal(handoffKey, refusal, handoff, buyerId, token);
     setNow(Date.now());
     setReview(previous => refusal && previous?.identity === identity && isFinalReceipt(previous.handoff) && !isFinalReceipt(handoff)
       ? previous : { identity, handoff, listing, inspectedRefusal });
-  }, [getRefusal, handoffKey, identity, buyerId, token]);
+  }, [getRefusal, getPendingPurchase, handoffKey, identity, buyerId, token]);
 
   useEffect(() => {
     if (handoffKey) return retainHandoffCheckout(handoffKey);
@@ -91,7 +115,11 @@ export default function CheckoutHandoffReview() {
   useEffect(() => {
     if (!canInspect) return;
     const refusal = getRefusal();
-    if (refusal && (reload?.identity !== identity || reload.refusal !== refusal || lastExplicitCheck.current === reload)) return;
+    const canRecheckOpen = !!(handoffKey && refusal && canRecheckOpenHandoff(handoffKey, refusal));
+    const enteredReview = lastInspectionIdentity.current !== identity;
+    lastInspectionIdentity.current = identity;
+    const explicitlyChecked = reload?.identity === identity && reload.refusal === refusal && lastExplicitCheck.current !== reload;
+    if (refusal && !explicitlyChecked && !(canRecheckOpen && enteredReview)) return;
     lastExplicitCheck.current = reload;
     let active = true;
     setReview(previous => previous?.identity === identity ? previous : null);
@@ -100,7 +128,7 @@ export default function CheckoutHandoffReview() {
     // Inspection never accepts a licence or starts a purchase.
     inspectHandoff().then(async handoff => {
       if (!active) return;
-      const listing = !refusal && !getRefusal() && handoff.status === 'open' && Date.parse(handoff.expires_at) > Date.now()
+      const listing = (!refusal || canRecheckOpen) && getRefusal() === refusal && handoff.status === 'open' && Date.parse(handoff.expires_at) > Date.now()
         ? await getListing(encodeURIComponent(handoff.listing_id)) : null;
       if (active && !refusal && !getRefusal() && handoff.status === 'open' && Date.parse(handoff.expires_at) <= Date.now()) {
         handoff = await inspectHandoff();
@@ -110,14 +138,14 @@ export default function CheckoutHandoffReview() {
       if (active && getRefusal() === refusal) setError({ identity, cause });
     });
     return () => { active = false; };
-  }, [canInspect, user, identity, reload, getRefusal, inspectHandoff, showInspection]);
+  }, [canInspect, user, identity, reload, handoffKey, getRefusal, inspectHandoff, showInspection]);
   useEffect(() => {
     const handoff = data?.handoff;
     if (!replayKey || handoff?.status !== 'consumed') return;
     // An overlapping request can still refuse the payable receipt and require the original acceptance.
     const settledPayable = handoff.checkout_status === 'finalised' && !pendingRequest && !getRefusal() && !getPendingRequest();
-    if (settledPayable || isFinalReceipt(handoff)) clearCheckoutReplay(replayKey);
-  }, [data, replayKey, pendingRequest, getRefusal, getPendingRequest]);
+    if (settledPayable || isFinalReceipt(handoff) || (handoffRefusal?.kind === 'binding' && orderOnlyReceipt)) clearCheckoutReplay(replayKey);
+  }, [data, replayKey, pendingRequest, getRefusal, getPendingRequest, handoffRefusal, orderOnlyReceipt]);
   useEffect(() => {
     if (!canInspect || currentReview?.handoff.status !== 'open') return;
     const remaining = Date.parse(currentReview.handoff.expires_at) - Date.now();
@@ -148,7 +176,7 @@ export default function CheckoutHandoffReview() {
   if (!enabled || !valid) content = <><h1>Checkout link unavailable</h1><p>Return to the listing to review checkout.</p></>;
   else if (!hydrated || isLoading) content = <p role="status">Loading checkout…</p>;
   else if (!user || !accessToken || status === 401) content = <><h1>Review checkout</h1><Link href={`/login?redirect=${encodeURIComponent(path)}`} prefetch={false}>Sign in to review checkout</Link></>;
-  else if ((handoffRefusal && !data) || (failure && (!data || status === 403 || status === 404))) content = <><h1>{handoffRefusal?.kind === 'retry' ? 'Checkout status needs checking' : 'Checkout link unavailable'}</h1><p role="alert">{refusal?.message || 'Return to the listing or try again later.'}</p>
+  else if ((handoffRefusal && !data) || (failure && (!data || status === 403 || status === 404))) content = <><h1>{(handoffRefusal?.kind === 'retry' || handoffRefusal?.kind === 'binding') ? 'Checkout status needs checking' : 'Checkout link unavailable'}</h1><p role="alert">{refusal?.message || 'Return to the listing or try again later.'}</p>
     {refusal?.webPath && <Link href={refusal.webPath} prefetch={refusal.webPath.startsWith('/listings/') ? false : undefined}>Review listing</Link>}
     {handoffRefusal && <button onClick={checkStatus}>Check checkout status</button>}</>;
   else if (!data) content = <p role="status">Loading checkout…</p>;
@@ -164,8 +192,10 @@ export default function CheckoutHandoffReview() {
             slug="" price={handoff.price_cents / 100} pricingType="one_time"
             checkoutContext={{ handoffToken: token }} inspectedHandoffRefusal={handoffRefusal} recoveryOnly />}
         {handoff.checkout_status === 'payment_conflict' && <p role="alert">A payment is being reconciled. This cancelled order will not be fulfilled.</p>}
-        {finalised && !handoffRefusal && paymentUrl(handoff.checkout_url) && <a href={handoff.checkout_url} rel="noreferrer" referrerPolicy="no-referrer">Continue to payment</a>}
-        {handoff.order_id && <Link href={`/dashboard/orders/${encodeURIComponent(handoff.order_id)}`}>View order</Link>}</>;
+        {finalised && !handoffRefusal && !overlappingInspection && paymentUrl(handoff.checkout_url) && <a href={handoff.checkout_url} rel="noreferrer" referrerPolicy="no-referrer">Continue to payment</a>}
+        {orderOnlyReceipt && <p>View your order for the next step.</p>}
+        {handoff.order_id ? <Link href={`/dashboard/orders/${encodeURIComponent(handoff.order_id)}`}>View order</Link>
+          : orderOnlyReceipt && <Link href="/dashboard/orders">View purchases</Link>}</>;
     } else if (handoff.status !== 'open' || Date.parse(handoff.expires_at) <= now || !listing) {
       content = <><h1>Checkout link expired or replaced</h1><p>Return to the listing to start a new checkout.</p></>;
     } else {
