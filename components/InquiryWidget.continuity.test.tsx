@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 
+import { StrictMode } from 'react';
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { advanceAuthSessionOwner, authSessionOwner } from '@/lib/auth-session-owner';
@@ -51,7 +52,7 @@ function fixture(accountId: string | null = null) {
   return { admission, restore, snapshot, grant, authorization, storage, streamQuestion, slot: 'ai-market:continuity:flow' };
 }
 
-function widget(admission: ListingAdmission | null, listingId = 'listing-a', listingSlug = 'alpha') {
+function widget(admission: ListingAdmission | null | undefined, listingId = 'listing-a', listingSlug = 'alpha') {
   return (
     <ListingContinuity.Provider value={admission}>
       <InquiryWidget listingId={listingId} listingSlug={listingSlug} listingTitle="Synthetic listing" />
@@ -73,6 +74,14 @@ const question = () => (screen.getByRole('textbox', { name: 'Your question' }) a
 const edit = (value: string) => fireEvent.change(screen.getByRole('textbox', { name: 'Your question' }), { target: { value } });
 const ask = () => fireEvent.click(screen.getByRole('button', { name: 'Ask allAI' }));
 const settle = () => act(async () => {});
+const backendAnswer = (text: string) => ({
+  type: 'answer', outcome: 'answer', text, locale: 'en', source_revision_set: 'a'.repeat(64), next_step: null,
+});
+const backendUsage = {
+  token_usage: {
+    input_tokens: 103, cache_write_tokens: 0, cache_read_tokens: 0, output_tokens: 42, model: 'synthetic', estimated_cost_usd: 0,
+  },
+};
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -100,6 +109,23 @@ describe('admitted listing Q&A through InquiryWidget', () => {
     expect(sessionStorage.getItem('inquiry_draft_listing-a')).toBe('Legacy input');
   });
 
+  it('restores on StrictMode effect remount and withholds legacy input when the provider value is withdrawn', () => {
+    const f = fixture();
+    sessionStorage.setItem('inquiry_draft_listing-a', 'Legacy input');
+    const view = render(<StrictMode>{widget(f.admission)}</StrictMode>);
+    expect(f.storage.setItem).toHaveBeenCalledTimes(1);
+    expect(screen.getByText('allAI answers using public listing information.')).toBeTruthy();
+    expect(screen.queryByRole('link', { name: /contact the seller/i })).toBeNull();
+    edit('Sealed input');
+    const raw = sessionStorage.getItem(f.slot);
+    view.rerender(<StrictMode>{widget(undefined)}</StrictMode>);
+    expect(question()).toBe('');
+    expect(screen.queryByRole('button', { name: 'Ask allAI' })).toBeNull();
+    expect(sessionStorage.getItem(f.slot)).toBe(raw);
+    expect(sessionStorage.getItem('inquiry_draft_listing-a')).toBe('Legacy input');
+    expect(f.streamQuestion).not.toHaveBeenCalled();
+  });
+
   it('seals exact edits and terminal answers for immediate replacement and bypasses the legacy draft', async () => {
     const f = fixture();
     sessionStorage.setItem('inquiry_draft_listing-a', 'Unrelated legacy draft');
@@ -111,11 +137,14 @@ describe('admitted listing Q&A through InquiryWidget', () => {
     expect(question()).toBe('  Exact question 🧪\n ');
 
     const s = stream();
-    f.streamQuestion.mockResolvedValueOnce(s.body);
+    f.streamQuestion.mockResolvedValueOnce({ body: s.body });
     ask();
     expect(f.streamQuestion).toHaveBeenCalledWith('Exact question 🧪', 'en', expect.any(AbortSignal));
     edit('Independent draft');
-    await act(async () => s.event('answer', { text: 'Completed answer 📚' }));
+    await act(async () => {
+      s.event('progress', { type: 'progress', stage: 'working' });
+      s.event('answer', backendAnswer('Completed answer 📚'));
+    });
     expect(screen.queryByText('Completed answer 📚')).toBeNull();
     const before = f.snapshot();
     expect(before).toMatchObject({
@@ -123,7 +152,10 @@ describe('admitted listing Q&A through InquiryWidget', () => {
       turns: [{ ordinal: 1, question: '  Exact question 🧪\n ', result: { kind: 'interrupted' } }],
     });
     // The stream remains open after its terminal event.
-    await act(async () => s.event('done', { outcome: 'answer' }));
+    await act(async () => {
+      s.event('usage', backendUsage);
+      s.event('done', { elapsed_ms: 132, outcome: 'answer' });
+    });
     view.unmount();
     render(widget(f.restore()));
     expect(screen.getByText('Completed answer 📚')).toBeTruthy();
@@ -137,10 +169,103 @@ describe('admitted listing Q&A through InquiryWidget', () => {
     expect(sessionStorage.getItem('inquiry_draft_listing-a')).toBe('Unrelated legacy draft');
   });
 
+  it.each(['answer_unverified', 'answer', 'EOF'] as const)(
+    'withholds a superseded answer after a feedback error followed by %s',
+    async outcome => {
+      const f = fixture();
+      const view = render(widget(f.admission));
+      const s = stream();
+      f.streamQuestion.mockResolvedValueOnce({ body: s.body });
+      edit('Feedback question');
+      ask();
+      await act(async () => {
+        s.event('answer', backendAnswer('Superseded answer'));
+        s.event('error', { error: 'We could not confirm your feedback was saved. Please try again later or contact support.' });
+      });
+      expect(screen.queryByText('Superseded answer')).toBeNull();
+      expect(screen.queryByText(/confirm your feedback/)).toBeNull();
+      expect(f.streamQuestion.mock.calls[0][2].aborted).toBe(false);
+      await act(async () => {
+        s.event('usage', backendUsage);
+        if (outcome === 'EOF') s.close();
+        else s.event('done', { elapsed_ms: 132, outcome });
+      });
+      expect(f.streamQuestion.mock.calls[0][2].aborted).toBe(true);
+      view.unmount();
+      render(widget(f.restore()));
+      const corrected = outcome === 'answer_unverified';
+      expect(f.snapshot().turns[0].result).toEqual(corrected
+        ? { kind: 'fallback', outcome } : { kind: 'failed' });
+      const resources = anonymousAllAIResources('en');
+      expect(screen.getByText(corrected ? resources.safeOutcomes.answer_unverified : resources.listingRecovery.retrievalUnavailable))
+        .toBeTruthy();
+      expect(screen.queryByText('Superseded answer')).toBeNull();
+    },
+  );
+
+  it('persists a typed pre-stream refusal and keeps the independent draft', async () => {
+    const f = fixture();
+    const view = render(widget(f.admission));
+    f.streamQuestion.mockResolvedValueOnce({ outcome: 'message_too_long' });
+    edit('  Exact refused input 🧪  ');
+    ask();
+    edit('Unsent next input');
+    await settle();
+    view.unmount();
+    render(widget(f.restore()));
+    expect(f.snapshot().turns).toEqual([{
+      ordinal: 1, question: '  Exact refused input 🧪  ', result: { kind: 'fallback', outcome: 'message_too_long' },
+    }]);
+    expect(screen.getByText(anonymousAllAIResources('en').safeOutcomes.message_too_long)).toBeTruthy();
+    expect(question()).toBe('Unsent next input');
+    expect(f.streamQuestion).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { name: 'done', payload: { outcome: 'no_matches' }, result: { kind: 'fallback', outcome: 'no_matches' } },
+    { name: 'done', payload: { outcome: 'unknown' }, result: { kind: 'failed' } },
+    { name: 'error', payload: { error: 'Opaque server error' }, result: { kind: 'failed' } },
+  ])('seals $name $payload as $result.kind', async ({ name, payload, result }) => {
+    const f = fixture();
+    render(widget(f.admission));
+    const s = stream();
+    f.streamQuestion.mockResolvedValueOnce({ body: s.body });
+    edit('Question for terminal event');
+    ask();
+    await act(async () => s.event(name, payload));
+    expect(f.snapshot().turns[0].result).toEqual(result);
+    expect(f.streamQuestion.mock.calls[0][2].aborted).toBe(true);
+    expect(screen.queryByText('Opaque server error')).toBeNull();
+  });
+
+  it('interrupts a stalled stream at the 45 second deadline and retains the unsent draft', async () => {
+    vi.useFakeTimers();
+    const f = fixture();
+    const view = render(widget(f.admission));
+    const s = stream();
+    f.streamQuestion.mockResolvedValueOnce({ body: s.body });
+    edit('Question with a deadline');
+    ask();
+    await act(async () => s.event('answer', backendAnswer('Provisional answer')));
+    edit('Still unsent');
+    const signal = f.streamQuestion.mock.calls[0][2];
+    await act(async () => vi.advanceTimersByTimeAsync(44_999));
+    expect(signal.aborted).toBe(false);
+    await act(async () => vi.advanceTimersByTimeAsync(1));
+    expect(signal.aborted).toBe(true);
+    expect(s.cancel).toHaveBeenCalledTimes(1);
+    view.unmount();
+    render(widget(f.restore()));
+    expect(f.snapshot().turns[0].result).toEqual({ kind: 'interrupted' });
+    expect(screen.queryByText('Provisional answer')).toBeNull();
+    expect(question()).toBe('Still unsent');
+    expect(f.streamQuestion).toHaveBeenCalledTimes(1);
+  });
+
   it('restores a pending turn as interrupted and fences a late stream across immediate replacement', async () => {
     const f = fixture();
     let late!: (body: ReadableStream<Uint8Array>) => void;
-    f.streamQuestion.mockReturnValueOnce(new Promise(resolve => { late = resolve; }));
+    f.streamQuestion.mockReturnValueOnce(new Promise(resolve => { late = body => resolve({ body }); }));
     const view = render(widget(f.admission));
     edit('Interrupted exact input  ');
     ask();
@@ -173,14 +298,17 @@ describe('admitted listing Q&A through InquiryWidget', () => {
     ask();
     await settle();
     const safe = stream();
-    f.streamQuestion.mockResolvedValueOnce(safe.body);
+    f.streamQuestion.mockResolvedValueOnce({ body: safe.body });
     edit('Second question');
     ask();
     edit('Keep this draft');
-    await act(async () => safe.event('safe_failure', { outcome: 'no_matches', text: 'Opaque server copy' }));
+    await act(async () => safe.event('safe_failure', {
+      type: 'safe_failure', outcome: 'no_matches', locale: 'en', message: 'Opaque server copy', text: 'Opaque server copy',
+    }));
     expect(question()).toBe('Keep this draft');
+    expect(screen.queryByText('Opaque server copy')).toBeNull();
     const truncated = stream();
-    f.streamQuestion.mockResolvedValueOnce(truncated.body);
+    f.streamQuestion.mockResolvedValueOnce({ body: truncated.body });
     ask();
     await act(async () => {
       truncated.event('delta', { text: 'Unfinished output' });
@@ -214,7 +342,7 @@ describe('admitted listing Q&A through InquiryWidget', () => {
     expect(sessionStorage.getItem(f.slot)).toBe(before);
 
     const s = stream();
-    f.streamQuestion.mockResolvedValueOnce(s.body);
+    f.streamQuestion.mockResolvedValueOnce({ body: s.body });
     ask();
     edit('New draft');
     before = sessionStorage.getItem(f.slot);
@@ -242,7 +370,7 @@ describe('admitted listing Q&A through InquiryWidget', () => {
       const input = `${ordinal}:${'💬'.repeat(3997)}`;
       questions.push(input);
       const s = stream();
-      f.streamQuestion.mockResolvedValueOnce(s.body);
+      f.streamQuestion.mockResolvedValueOnce({ body: s.body });
       edit(input);
       ask();
       await act(async () => {
@@ -262,12 +390,98 @@ describe('admitted listing Q&A through InquiryWidget', () => {
     expect(question()).toBe('Exact final draft');
   });
 
+  it.each(['completed', 'pending', 'interrupted'] as const)(
+    'binds and immediately remounts the largest anonymous snapshot with a %s last turn',
+    async lastTurn => {
+      vi.useFakeTimers();
+      const f = fixture();
+      const view = render(widget(f.admission));
+      const firstQuestion = '  Exact first question 📚\n ';
+      const firstAnswer = 'Verified answer 文';
+      const s = stream();
+      f.streamQuestion.mockResolvedValueOnce({ body: s.body });
+      edit(firstQuestion);
+      ask();
+      await act(async () => {
+        s.event('answer', backendAnswer(firstAnswer));
+        s.event('done', { elapsed_ms: 132, outcome: 'answer' });
+      });
+
+      const turns: ReturnType<typeof f.snapshot>['turns'] = [
+        { ordinal: 1, question: firstQuestion, result: { kind: 'answered', answer: firstAnswer } },
+      ];
+      if (lastTurn === 'completed') {
+        for (let i = 0; i < 5; i++) edit(`Scratch draft ${i}`);
+      } else {
+        for (let i = 0; i < 3; i++) edit(`Scratch draft ${i}`);
+        const secondQuestion = '  Exact second question 🧪\n ';
+        const stalled = stream();
+        f.streamQuestion.mockResolvedValueOnce({ body: stalled.body });
+        edit(secondQuestion);
+        ask();
+        await settle();
+        turns.push({ ordinal: 2, question: secondQuestion, result: { kind: 'interrupted' } });
+      }
+
+      const before = f.snapshot();
+      const accountId = '98bd6e47-b87a-4914-8dd1-80c03f898e1a';
+      const expected = {
+        ...before, accountId, turns, revision: lastTurn === 'interrupted' ? 11 : 10,
+        draftRevision: before.draftRevision + 1,
+        draft: { question: '  🧪 文 " \\ \n ' },
+      };
+      expect(before.revision).toBe(8);
+      const jsonBytes = (value: unknown) => new TextEncoder().encode(JSON.stringify(value)).byteLength;
+      expected.draft.question += '文'.repeat(Math.floor((MAX_CHECKPOINT_BYTES - jsonBytes(expected)) / 3));
+      expected.draft.question += 'x'.repeat(MAX_CHECKPOINT_BYTES - jsonBytes(expected));
+      expect(jsonBytes(expected)).toBe(MAX_CHECKPOINT_BYTES);
+
+      const beforeRaw = sessionStorage.getItem(f.slot);
+      edit(expected.draft.question + 'x');
+      expect(question()).toBe(before.draft.question);
+      expect(f.snapshot()).toEqual(before);
+      expect(sessionStorage.getItem(f.slot)).toBe(beforeRaw);
+
+      edit(expected.draft.question);
+      expect(question()).toBe(expected.draft.question);
+      const accepted = f.snapshot();
+      const raw = sessionStorage.getItem(f.slot);
+      const writes = f.storage.setItem.mock.calls.length;
+      edit(expected.draft.question + '文');
+      expect(screen.getByRole('alert')).toBeTruthy();
+      expect(question()).toBe(expected.draft.question);
+      expect(f.snapshot()).toEqual(accepted);
+      expect(f.storage.setItem).toHaveBeenCalledTimes(writes);
+      expect(sessionStorage.getItem(f.slot)).toBe(raw);
+
+      if (lastTurn === 'interrupted') {
+        await act(async () => vi.advanceTimersByTimeAsync(45_000));
+        expect(f.snapshot()).toEqual({ ...accepted, revision: 10 });
+      }
+      view.unmount();
+      advanceAuthSessionOwner(false);
+      auth(accountId);
+      f.authorization.mockReturnValue({ ...f.grant, accountId, sessionGeneration: 'bound' });
+      const bound = render(widget(f.restore()));
+      expect(question()).toBe(expected.draft.question);
+      expect(f.snapshot()).toEqual(expected);
+      bound.unmount();
+      const boundRaw = sessionStorage.getItem(f.slot);
+      render(widget(f.restore()));
+      expect(question()).toBe(expected.draft.question);
+      expect(f.snapshot()).toEqual(expected);
+      expect(screen.getByText(firstAnswer)).toBeTruthy();
+      expect(sessionStorage.getItem(f.slot)).toBe(boundRaw);
+      expect(f.streamQuestion).toHaveBeenCalledTimes(turns.length);
+    },
+  );
+
   it('rechecks shortened expiry even if the operation that observes it cannot seal', async () => {
     vi.useFakeTimers();
     const f = fixture();
     render(widget(f.admission));
     const s = stream();
-    f.streamQuestion.mockResolvedValueOnce(s.body);
+    f.streamQuestion.mockResolvedValueOnce({ body: s.body });
     edit('Completed question');
     ask();
     await act(async () => {
@@ -346,7 +560,7 @@ describe('admitted listing Q&A through InquiryWidget', () => {
     expect(question()).toBe('Anonymous draft carried through sign-in');
 
     const s = stream();
-    f.streamQuestion.mockResolvedValueOnce(s.body);
+    f.streamQuestion.mockResolvedValueOnce({ body: s.body });
     ask();
     edit('Independent bound draft');
     f.authorization.mockReturnValue({ ...f.grant, accountId: 'buyer-a', sessionGeneration: 'rotated' });
@@ -396,7 +610,7 @@ describe('admitted listing Q&A through InquiryWidget', () => {
     const f = fixture();
     const s = stream();
     const view = render(widget(f.admission));
-    f.streamQuestion.mockResolvedValueOnce(s.body);
+    f.streamQuestion.mockResolvedValueOnce({ body: s.body });
     edit('Will expire');
     ask();
     edit('Expired independent draft');

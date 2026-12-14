@@ -1,7 +1,6 @@
 'use client';
 
 import { useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
-import Link from 'next/link';
 import { readAnonymousMessageStream } from '@/api/anonymousChat';
 import { useAllAILocale } from '@/components/allai/AllAIContext';
 import AllAIMarkdown from '@/components/allai/AllAIMarkdown';
@@ -166,6 +165,8 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
       const controller = new AbortController();
       let answer = '';
       let oversized = false;
+      let receivedAnswer = false;
+      let correctingAnswer = false;
       let timer: ReturnType<typeof setTimeout>;
       const stop = () => {
         clearTimeout(timer);
@@ -176,23 +177,40 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
       const complete = (result?: Extract<TerminalAction, { type: 'finish-turn' }>['result']) => {
         if (!current()) return;
         stop();
-        saveTerminal(result ? { type: 'finish-turn', ordinal, result } : { type: 'interrupt-turn', ordinal });
+        const terminal = result ?? (correctingAnswer ? { kind: 'failed' } as const : undefined);
+        saveTerminal(terminal ? { type: 'finish-turn', ordinal, result: terminal } : { type: 'interrupt-turn', ordinal });
       };
       abort = stop;
       timer = setTimeout(() => complete(), ATTEMPT_TIMEOUT_MS);
       let reading = false;
       try {
-        const body = await streamQuestion(turn.question.trim(), questionLocale, controller.signal);
+        const response = await streamQuestion(turn.question.trim(), questionLocale, controller.signal);
         if (!current()) {
-          await body.cancel();
+          if ('body' in response) await response.body.cancel();
+          return;
+        }
+        if ('outcome' in response) {
+          complete(isAnonymousSafeOutcome(response.outcome) ? { kind: 'fallback', outcome: response.outcome } : { kind: 'failed' });
           return;
         }
         reading = true;
-        await readAnonymousMessageStream(body, (event, name) => {
+        await readAnonymousMessageStream(response.body, (event, name) => {
           if (!current()) return;
           const type = name ?? event.type;
-          if (event.error || type === 'error') {
-            complete({ kind: 'failed' });
+          if (correctingAnswer) {
+            if (type === 'done') {
+              complete(event.outcome === 'answer_unverified'
+                ? { kind: 'fallback', outcome: event.outcome } : { kind: 'failed' });
+            }
+          } else if (event.error || type === 'error') {
+            // The feedback error can follow a provisional answer. Only the
+            // final done event carries the typed correction.
+            if (receivedAnswer) {
+              answer = '';
+              correctingAnswer = true;
+            } else {
+              complete({ kind: 'failed' });
+            }
           } else if ((type === 'safe_failure' || type === 'done') && isAnonymousSafeOutcome(event.outcome)) {
             complete({ kind: 'fallback', outcome: event.outcome });
           } else if (type === 'done') {
@@ -201,6 +219,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
           } else if (type === 'answer' || type === 'delta') {
             const text = event.text ?? event.chunk;
             if (typeof text !== 'string') return;
+            if (type === 'answer') receivedAnswer = true;
             const next = type === 'answer' ? text : answer + text;
             oversized = (type === 'delta' && oversized) || next.length > MAX_CHECKPOINT_BYTES;
             answer = oversized ? '' : next;
@@ -258,8 +277,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
       <h3 id="ask-a-question" tabIndex={-1} className="scroll-mt-24 font-semibold text-gray-900 mb-3">Ask a Question</h3>
       {snapshot && !isAuthenticated && (
         <p className="text-sm text-gray-500 mb-4">
-          allAI answers using public listing information.{' '}
-          <Link className="text-[#3F51B5] underline" href={`/login?redirect=${encodeURIComponent(destination)}`}>Sign in to contact the seller</Link>.
+          allAI answers using public listing information.
         </p>
       )}
       {!!snapshot?.turns.length && (
