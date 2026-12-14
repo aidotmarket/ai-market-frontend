@@ -54,7 +54,7 @@ export type Snapshot<K extends Journey = Journey> = {
     revision: number;
     draftRevision: number;
     draft: Drafts[J];
-  } & (J extends 'listing' ? { turns: Turn[] } : {
+  } & (J extends 'listing' ? { turns: Turn[]; accountId?: string | null } : {
     accountId?: string | null;
     submission?: RespondSubmission;
     confirmation?: RespondConfirmation;
@@ -63,6 +63,7 @@ export type Snapshot<K extends Journey = Journey> = {
 
 export type Action =
   | { type: 'edit-question'; question: MessageText }
+  | { type: 'bind-listing'; accountId: string }
   | { type: 'begin-turn' }
   | { type: 'finish-turn'; ordinal: number; result: Exclude<TurnResult, { kind: 'interrupted' }> }
   | { type: 'interrupt-turn'; ordinal: number }
@@ -91,6 +92,9 @@ function transition(state: Snapshot, action: Action): Snapshot | undefined {
   if (state.kind === 'respond') return transitionRespond(state, action);
   const last = state.turns.at(-1);
   switch (action.type) {
+    case 'bind-listing':
+      if (state.accountId !== null) return;
+      return { ...state, accountId: action.accountId };
     case 'edit-question':
       return editQuestion(state, action.question);
     case 'begin-turn': {
@@ -248,7 +252,8 @@ export function isSnapshot(value: unknown, kind: Journey): value is Snapshot {
   }
 
   const turns = value.turns;
-  return typeof value.draft.question === 'string' && Array.isArray(turns)
+  return (value.accountId == null || (typeof value.accountId === 'string' && value.accountId.length > 0))
+    && typeof value.draft.question === 'string' && Array.isArray(turns)
     && turns.length <= value.revision && turns.every((turn, i) => record(turn)
       && turn.ordinal === i + 1 && typeof turn.question === 'string' && turn.question.trim().length > 0
       && validTurnResult(turn.result) && (turn.result.kind !== 'pending' || i === turns.length - 1));

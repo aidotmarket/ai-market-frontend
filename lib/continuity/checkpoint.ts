@@ -77,6 +77,7 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder('utf-8', { fatal: true });
 const hexCredential = /^[a-f0-9]{64}(?![\s\S])/;
 const nonceFormat = /^[a-f0-9]{48}(?![\s\S])/;
+const LISTING_BIND_BYTES = JSON.stringify('00000000-0000-0000-0000-000000000000').length - 'null'.length;
 
 function storageKey(scope: FlowScope) {
   return `ai-market:continuity:${scope.flowId}`;
@@ -153,8 +154,20 @@ export function readRestoreCredential(storage: TabStorage, scope: FlowScope):
 function seal(snapshot: Snapshot, grant: Grant, key: Uint8Array):
   { status: 'sealed'; raw: string } | { status: 'capacity' | 'storage-failed' } {
   const bytes = encoder.encode(JSON.stringify(snapshot));
-  if (bytes.length > MAX_CHECKPOINT_BYTES) return { status: 'capacity' };
   try {
+    let requiredBytes = bytes.length;
+    if (snapshot.kind === 'listing') {
+      // A pending turn may be interrupted before binding, or projected as
+      // interrupted on restore and saved by the bind in the same revision.
+      const needsBinding = snapshot.accountId === null;
+      const pending = snapshot.turns.at(-1)?.result.kind === 'pending';
+      const requiredRevision = snapshot.revision + Number(needsBinding) + Number(pending);
+      if (!isRevision(requiredRevision)) return { status: 'capacity' };
+      requiredBytes += String(requiredRevision).length - String(snapshot.revision).length;
+      if (needsBinding) requiredBytes += LISTING_BIND_BYTES;
+      if (pending) requiredBytes += 'interrupted'.length - 'pending'.length;
+    }
+    if (requiredBytes > MAX_CHECKPOINT_BYTES) return { status: 'capacity' };
     const nonce = crypto.getRandomValues(new Uint8Array(24));
     const ciphertext = xchacha20poly1305(key, nonce, associatedData(grant)).encrypt(bytes);
     return {
@@ -257,6 +270,8 @@ export function openCheckpoint(
       if (decoded.kind === 'respond') {
         const accountId = decoded.accountId ?? decoded.submission?.accountId;
         if (accountId !== undefined && accountId !== initialGrant.accountId) return { status: 'denied' };
+      } else if (decoded.accountId != null && decoded.accountId !== initialGrant.accountId) {
+        return { status: 'denied' };
       }
       if (decoded.revision < grant.minimumRevision) return { status: 'conflict' };
       if (now() >= deadline) return { status: 'expired' };
@@ -268,6 +283,7 @@ export function openCheckpoint(
     if (raw !== null) return { status: 'exists' };
     if (grant.minimumRevision > 0) return { status: 'conflict' };
     state = initialSnapshot(scope.kind);
+    if (state.kind === 'listing') state = { ...state, accountId: initialGrant.accountId };
     if (state.kind === 'respond' && initialGrant.accountId !== null) {
       state = { ...state, accountId: initialGrant.accountId };
     }
@@ -425,7 +441,7 @@ export function openCheckpoint(
     if (status !== 'active' || !snapshot) {
       return { status: status === 'active' ? 'conflict' : status };
     }
-    if ((action.type === 'bind-response' && action.accountId !== initialGrant.accountId)
+    if (((action.type === 'bind-response' || action.type === 'bind-listing') && action.accountId !== initialGrant.accountId)
       || (action.type === 'dispatch-response' && action.submission.accountId !== initialGrant.accountId)) {
       return { status: 'invalid-transition' };
     }
