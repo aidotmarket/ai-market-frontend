@@ -2,38 +2,15 @@
 
 import Link from 'next/link';
 import InquiryListPager from '@/components/InquiryListPager';
+import { InquiryListFailure, InquiryStatusBadge } from '@/components/inquiries/InquiryStatusBadge';
 import { useInquiryList } from '@/hooks/useInquiryList';
 import { formatDate } from '@/lib/format';
-import type { ConversationStatus } from '@/types';
-
-const STATUS_BADGE: Record<ConversationStatus, { css: string; label: string }> = {
-  auto_answered: { css: 'bg-green-100 text-green-800', label: 'Auto-answered' },
-  escalated: { css: 'bg-yellow-100 text-yellow-800', label: 'Escalated' },
-  awaiting_seller: { css: 'bg-yellow-100 text-yellow-800', label: 'Awaiting seller' },
-  seller_replied: { css: 'bg-[#E8EAF6] text-[#303F9F]', label: 'Seller replied' },
-  awaiting_buyer: { css: 'bg-[#E8EAF6] text-[#303F9F]', label: 'Awaiting buyer' },
-  closed: { css: 'bg-gray-100 text-gray-600', label: 'Closed' },
-  resolved: { css: 'bg-gray-100 text-gray-600', label: 'Resolved' },
-};
-
-function statusBadge(status: ConversationStatus) {
-  const s = STATUS_BADGE[status] || { css: 'bg-gray-100 text-gray-600', label: status };
-  return (
-    <span className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-medium ${s.css}`}>
-      {s.label}
-    </span>
-  );
-}
 
 export default function BuyerInquiriesPage() {
   const { inquiries, loading, error, refetch, page, changePage, hasNext } = useInquiryList('buyer');
   const pager = <InquiryListPager page={page} hasNext={hasNext} loading={loading}
     onPageChange={changePage} />;
-  const failure = error && (
-    <div role="alert" className="rounded-lg bg-red-50 border border-red-200 px-4 py-3 text-sm text-red-700">
-      {error} <button type="button" onClick={() => void refetch()}>Retry inquiries</button>
-    </div>
-  );
+  const failure = error && <InquiryListFailure error={error} onRetry={() => void refetch()} />;
 
   if (loading) {
     return <div><p role="status">Loading inquiries...</p>{pager}</div>;
@@ -94,7 +71,7 @@ export default function BuyerInquiriesPage() {
                     </span>
                   )}
                 </td>
-                <td className="px-4 py-3">{statusBadge(inq.status)}</td>
+                <td className="px-4 py-3"><InquiryStatusBadge status={inq.status} role="buyer" /></td>
                 <td className="px-4 py-3 text-gray-500 max-w-xs truncate">
                   {inq.last_message_preview || ' - '}
                 </td>
@@ -122,7 +99,7 @@ export default function BuyerInquiriesPage() {
               )}
             </div>
             <div className="flex items-center justify-between">
-              {statusBadge(inq.status)}
+              <InquiryStatusBadge status={inq.status} role="buyer" />
               <span className="text-xs text-gray-500">{formatDate(inq.last_message_at)}</span>
             </div>
             {inq.last_message_preview && (
