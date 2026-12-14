@@ -27,8 +27,6 @@ const authApi = vi.hoisted(() => ({
 const capabilitiesApi = vi.hoisted(() => ({
   getCapabilities: vi.fn(),
 }));
-const companySignIn = vi.hoisted(() => ({ start: vi.fn() }));
-vi.mock('@/lib/company-sign-in', async original => ({ ...await original<typeof import('@/lib/company-sign-in')>(), startCompanySignIn: companySignIn.start }));
 const navigation = vi.hoisted(() => ({ push: vi.fn() }));
 const toast = vi.hoisted(() => vi.fn());
 vi.mock('next/navigation', () => ({ useRouter: () => navigation, usePathname: () => window.location.pathname, useSearchParams: () => new URLSearchParams(window.location.search) }));
