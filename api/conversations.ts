@@ -1,5 +1,5 @@
 import { api } from './client';
-import { privateReadOptions } from './privateReads';
+import { actorBoundPrivateReadOptions, privateReadOptions, type ActorRequestScope } from './privateReads';
 import type {
   ConversationListItem,
   ConversationDetail,
@@ -38,11 +38,11 @@ export async function getMyConversations(
 export async function getConversation(
   id: string,
   signal?: AbortSignal,
+  scope?: ActorRequestScope,
 ): Promise<ConversationDetail> {
   const path = `/conversations/${encodeURIComponent(id)}`;
-  const res = signal
-    ? await api.get<ConversationDetail>(path, { ...privateReadOptions, signal })
-    : await api.get<ConversationDetail>(path);
+  const options = scope ? actorBoundPrivateReadOptions(scope, signal) : signal ? { ...privateReadOptions, signal } : undefined;
+  const res = options ? await api.get<ConversationDetail>(path, options) : await api.get<ConversationDetail>(path);
   return res.data;
 }
 
@@ -60,11 +60,12 @@ export async function replyToConversation(
 
 export async function pollConversation(
   id: string,
-  since: string
+  since: string,
+  scope?: ActorRequestScope,
 ): Promise<ConversationPollResponse> {
   const res = await api.get<ConversationPollResponse>(
     `/conversations/${encodeURIComponent(id)}/poll`,
-    { params: { since } }
+    { ...(scope && actorBoundPrivateReadOptions(scope)), params: { since } }
   );
   return res.data;
 }

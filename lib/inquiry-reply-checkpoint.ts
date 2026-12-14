@@ -1,6 +1,4 @@
-import { isInquiryCommandId } from '@/api/inquiry-reply-command';
-import { subscribeAuthSessionOwner } from '@/lib/auth-session-owner';
-import { authSessionIdentity, useAuthStore } from '@/store/auth';
+import { UUID } from '@/lib/publicPresentation';
 
 const STORAGE_KEY = 'inquiry-reply-commands:v1';
 
@@ -8,33 +6,41 @@ type ReplyCheckpoint = { inquiryId: string; commandKey: string };
 type Visit = { actor: string; replies: ReplyCheckpoint[] };
 
 function readVisit(): Visit | null {
-  const value = JSON.parse(sessionStorage.getItem(STORAGE_KEY) ?? 'null') as Visit | null;
+  const saved = sessionStorage.getItem(STORAGE_KEY);
+  let value: Visit | null;
+  try { value = JSON.parse(saved ?? 'null') as Visit | null; }
+  catch { clearVisit(); return null; }
   if (!value || !isInquiryCommandId(value.actor) || !Array.isArray(value.replies)) return null;
   return { actor: value.actor, replies: value.replies.filter((entry) =>
     entry && isInquiryCommandId(entry.inquiryId) && isInquiryCommandId(entry.commandKey)) };
+}
+
+function isInquiryCommandId(value: unknown): value is string {
+  return typeof value === 'string' && UUID.test(value);
 }
 
 function clearVisit() {
   try { sessionStorage.removeItem(STORAGE_KEY); } catch { /* Tab storage can be unavailable. */ }
 }
 
-let observing = false;
-function observeVisit() {
-  if (observing) return;
-  observing = true;
+let visitInitialized = false;
+function initializeVisit() {
+  if (visitInitialized) return;
+  visitInitialized = true;
   const navigation = performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming | undefined;
-  if (navigation && navigation.type !== 'reload') clearVisit();
-  // Continue observing after the inquiry route unmounts. Refresh-token
-  // rotation keeps the actor and does not emit a session ownership change.
-  subscribeAuthSessionOwner(clearVisit);
-  useAuthStore.subscribe((state, previous) => {
-    const actor = authSessionIdentity(state);
-    if (authSessionIdentity(previous) && authSessionIdentity(previous) !== actor) clearVisit();
-  });
+  if (navigation?.type === 'navigate') clearVisit();
+}
+
+export function retireReplyCheckpoints(previousActor: string | null, actor: string | null) {
+  if (previousActor === actor) return;
+  if (previousActor) clearVisit();
+  else {
+    try { if (readVisit()?.actor !== actor) clearVisit(); } catch { /* Tab storage can be unavailable. */ }
+  }
 }
 
 export function readReplyCheckpoint(actor: string, inquiryId: string): string | null {
-  observeVisit();
+  initializeVisit();
   try {
     const visit = readVisit();
     if (visit?.actor === actor) return visit.replies.find((reply) => reply.inquiryId === inquiryId)?.commandKey ?? null;
@@ -44,7 +50,7 @@ export function readReplyCheckpoint(actor: string, inquiryId: string): string | 
 }
 
 export function saveReplyCheckpoint(actor: string, inquiryId: string, commandKey: string): boolean {
-  observeVisit();
+  initializeVisit();
   if (![actor, inquiryId, commandKey].every(isInquiryCommandId)) return false;
   try {
     const visit = readVisit();
@@ -57,12 +63,15 @@ export function saveReplyCheckpoint(actor: string, inquiryId: string, commandKey
   }
 }
 
-export function finishReplyCheckpoint(actor: string, inquiryId: string, commandKey: string) {
+export function finishReplyCheckpoint(actor: string, inquiryId: string, commandKey: string): boolean {
   try {
     const visit = readVisit();
-    if (visit?.actor !== actor) return;
+    if (visit?.actor !== actor) return true;
     const replies = visit.replies.filter((reply) => reply.inquiryId !== inquiryId || reply.commandKey !== commandKey);
     if (replies.length) sessionStorage.setItem(STORAGE_KEY, JSON.stringify({ actor, replies }));
     else sessionStorage.removeItem(STORAGE_KEY);
-  } catch { /* Keep any remaining checkpoint recoverable. */ }
+    return true;
+  } catch {
+    return false;
+  }
 }

@@ -12,6 +12,7 @@ export function useConversationPoll(
   onNewMessages: (msgs: ConversationMessage[], status: ConversationStatus) => void,
   isCurrent?: () => boolean,
   onAccessLost?: () => void,
+  actor?: string,
 ) {
   const [polling, setPolling] = useState(false);
   const cursor = useRef<{ id: string | null; since: string | null }>({ id: null, since: null });
@@ -52,8 +53,12 @@ export function useConversationPoll(
       const owner = authSessionOwner();
       try {
         setPolling(true);
-        const result = await pollConversation(conversationId, cursor.current.since);
-        if (!active || (isCurrent && !isCurrent()) || requestRevision !== revision.current) return;
+        const since = cursor.current.since;
+        const result = actor ? await pollConversation(conversationId, since, {
+          actor, isCurrent: () => active && (!isCurrent || isCurrent()) && owner === authSessionOwner(),
+        }) : await pollConversation(conversationId, since);
+        if (!active || (isCurrent && !isCurrent()) || requestRevision !== revision.current
+          || (actor && owner !== authSessionOwner())) return;
         result.new_messages.forEach((msg) => updateSince(msg.created_at));
         callbackRef.current(result.new_messages, result.inquiry_status);
         if (result.has_more && result.new_messages.length) delay = 500;
@@ -82,7 +87,7 @@ export function useConversationPoll(
       clearTimeout(timer);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [conversationId, ready, updateSince, isCurrent, onAccessLost]);
+  }, [conversationId, ready, updateSince, isCurrent, onAccessLost, actor]);
 
   return { polling, updateSince };
 }

@@ -1,19 +1,21 @@
 'use client';
 
 import { customerRefusal, INQUIRY_REFUSALS, customerActionError } from '@/lib/customerMessages';
-import { useEffect, useState, useCallback, useRef, use } from 'react';
+import { useEffect, useState, useCallback, useRef, useSyncExternalStore, use } from 'react';
 import { flushSync } from 'react-dom';
 import Link from 'next/link';
 import { getConversation, replyToConversation } from '@/api/conversations';
 import { useConversationPoll } from '@/hooks/useConversationPoll';
 import { authSessionIdentity, useAuthStore } from '@/store/auth';
-import { authSessionOwner } from '@/lib/auth-session-owner';
+import {
+  accessTokenSessionClaims, authSessionOwner, installAuthSessionOwnerSignals, subscribeAuthSessionOwner,
+} from '@/lib/auth-session-owner';
 import ConversationThread from '@/components/ConversationThread';
 import BuyerPrivateInquiryHistory from '@/components/BuyerPrivateInquiryHistory';
 import type { ConversationDetail, ConversationMessage } from '@/types';
 import { isConversationAccessLoss } from '@/lib/conversationAccess';
 import { mergeConversationMessages } from '@/lib/conversationMessages';
-import { REPLY_MEDIATION_DISCLOSURE } from '@/api/inquiry-reply-command';
+import { isInquiryCommandId, REPLY_MEDIATION_DISCLOSURE } from '@/api/inquiry-reply-command';
 import { inquiryReplyRole, useInquiryReplyRecovery } from '@/hooks/useInquiryReplyRecovery';
 
 interface Props {
@@ -21,13 +23,16 @@ interface Props {
 }
 
 const UNCONFIRMED_REPLY = 'Reply is unconfirmed. Check the reply before sending another.';
+const DUPLICATE_WARNING = 'The earlier reply may already have been sent. Sending a new reply could create a duplicate.';
 
 function isInquiryBuyer(conversation: ConversationDetail, id: string, userId: string): boolean {
   return conversation.id === id && conversation.buyer_id === userId && conversation.seller_id !== userId;
 }
 
 export default function ConversationDetailPage({ params }: Props) {
-  const { id } = use(params);
+  const { id: routeId } = use(params);
+  const lowerId = routeId.toLowerCase();
+  const id = isInquiryCommandId(lowerId) ? lowerId : routeId;
   const owner = useAuthStore(authSessionIdentity);
   const visitRef = useRef({ id, owner, sequence: 0 });
   const [, notify] = useState(0);
@@ -49,9 +54,11 @@ export default function ConversationDetailPage({ params }: Props) {
 }
 
 function ConversationView({ id, actor, isCurrent }: { id: string; actor: string; isCurrent: () => boolean }) {
-  const { user, isAuthenticated } = useAuthStore();
+  const { user, token, isAuthenticated } = useAuthStore();
   const privateHistoryEnabled = process.env.NEXT_PUBLIC_INQUIRY_PRIVATE_HISTORY_ENABLED === 'true';
   const keyedRepliesEnabled = process.env.NEXT_PUBLIC_INQUIRY_WEB_REPLY_COMMAND_ENABLED === 'true';
+  const generation = useSyncExternalStore(subscribeAuthSessionOwner, authSessionOwner, authSessionOwner);
+  const [verifiedOwner, setVerifiedOwner] = useState<number | null>(null);
 
   const [conversation, setConversation] = useState<ConversationDetail | null>(null);
   const [messages, setMessages] = useState<ConversationMessage[]>([]);
@@ -91,22 +98,26 @@ function ConversationView({ id, actor, isCurrent }: { id: string; actor: string;
     flushSync(() => setPrivateDetail(null));
   }, []);
   const { updateSince } = useConversationPoll(conversation ? id : null, lastMsgTime, handleNewMessages,
-    isCurrent, privateHistoryEnabled ? revokePrivateHistory : undefined);
+    isCurrent, privateHistoryEnabled ? revokePrivateHistory : undefined, keyedRepliesEnabled ? actor : undefined);
 
   const refresh = useCallback(async (allowPrivateHistory = true, signal?: AbortSignal) => {
-    const isCurrentRead = () => !signal?.aborted && active.current && isCurrent();
+    const historyOwner = authSessionOwner();
+    const scoped = keyedRepliesEnabled || !!signal;
+    const isCurrentRead = () => !signal?.aborted && active.current && isCurrent()
+      && (!scoped || historyOwner === authSessionOwner());
     if (!isCurrentRead()) return null;
     const version = ++readVersion.current;
     const statusAtStart = statusVersion.current;
-    const historyOwner = authSessionOwner();
     const accessAtStart = privateAccessVersion.current;
     const isCurrentHistoryOwner = () => privateHistoryEnabled && active.current && isCurrent()
       && authSessionOwner() === historyOwner;
     setRefreshing(true);
     try {
-      const data = await getConversation(id, signal);
+      const data = scoped ? await getConversation(id, signal, { actor, isCurrent: isCurrentRead })
+        : await getConversation(id, signal);
       if (!isCurrentRead() || version !== readVersion.current) return null;
-      if (signal && (!inquiryReplyRole(data, id, actor) || !Array.isArray(data.messages))) return null;
+      if (scoped && (!inquiryReplyRole(data, id, actor) || !Array.isArray(data.messages))) return null;
+      if (keyedRepliesEnabled) setVerifiedOwner(historyOwner);
       if (allowPrivateHistory && isCurrentHistoryOwner() && accessAtStart === privateAccessVersion.current) {
         const { user, isAuthenticated } = useAuthStore.getState();
         if (isAuthenticated && user?.id && isInquiryBuyer(data, id, user.id)) {
@@ -133,13 +144,21 @@ function ConversationView({ id, actor, isCurrent }: { id: string; actor: string;
         setLoading(false);
       }
     }
-  }, [id, actor, updateSince, isCurrent, privateHistoryEnabled, revokePrivateHistory]);
+  }, [id, actor, updateSince, isCurrent, keyedRepliesEnabled, privateHistoryEnabled, revokePrivateHistory]);
 
   useEffect(() => {
     active.current = true;
     void refresh();
     return () => { active.current = false; readVersion.current += 1; };
   }, [refresh]);
+
+  const initialOwner = useRef(generation);
+  useEffect(() => {
+    if (keyedRepliesEnabled && generation !== initialOwner.current) {
+      initialOwner.current = generation;
+      void refresh(false);
+    }
+  }, [generation, keyedRepliesEnabled, refresh]);
 
   useEffect(() => {
     if (accepted && messages.some((message) => message.id === accepted)) {
@@ -149,12 +168,26 @@ function ConversationView({ id, actor, isCurrent }: { id: string; actor: string;
   }, [accepted, messages]);
 
   const readReplyThread = useCallback((signal: AbortSignal) => refresh(false, signal), [refresh]);
-  const replyRole = isAuthenticated ? inquiryReplyRole(conversation, id, actor) : null;
+  const hasVerifiedActor = verifiedOwner === generation && accessTokenSessionClaims(token)?.sub === actor;
+  const replyRole = isAuthenticated && (!keyedRepliesEnabled || hasVerifiedActor)
+    ? inquiryReplyRole(conversation, id, actor) : null;
   const recovery = useInquiryReplyRecovery({
-    enabled: keyedRepliesEnabled, actor, inquiryId: id, role: replyRole, isCurrent, readThread: readReplyThread,
+    enabled: keyedRepliesEnabled, actor, inquiryId: id, role: replyRole, generation, messages,
+    isCurrent, readThread: readReplyThread,
     clearDraft, onAccessLost: privateHistoryEnabled ? revokePrivateHistory : undefined,
   });
+  const needsOwnerSignals = keyedRepliesEnabled || recovery.status !== null;
+  useEffect(() => {
+    if (needsOwnerSignals) return installAuthSessionOwnerSignals();
+  }, [needsOwnerSignals]);
   const content = replyText.trim();
+  const abandonRecovery = recovery.status && recovery.status !== 'sending' && (
+    <div>
+      <p>{DUPLICATE_WARNING}</p>
+      <button onClick={recovery.abandon} disabled={!recovery.canAbandon}>Abandon reply recovery</button>
+    </div>
+  );
+  const abandonedNotice = recovery.abandoned && <p role="status">Reply recovery ended. {DUPLICATE_WARNING}</p>;
 
   const handleReply = async () => {
     if (!active.current || !isCurrent() || sending.current || accepted || !content || !conversation
@@ -206,6 +239,8 @@ function ConversationView({ id, actor, isCurrent }: { id: string; actor: string;
       <div className="rounded-lg bg-red-50 border border-red-200 px-4 py-3 text-sm text-red-700">
         {error || 'Conversation not found.'}
         {recovery.status && <p role="status">{UNCONFIRMED_REPLY}</p>}
+        {abandonRecovery}
+        {abandonedNotice}
         <button onClick={() => void refresh()} disabled={refreshing}>Refresh conversation</button>
       </div>
     );
@@ -252,15 +287,23 @@ function ConversationView({ id, actor, isCurrent }: { id: string; actor: string;
         {accepted && <p role="status">Reply accepted. Waiting to refresh the server thread.</p>}
         {recovery.status === 'accepted' && <p role="status">Reply accepted. Waiting to refresh the server thread.</p>}
         {recovery.status === 'unconfirmed' && <p role="status">{UNCONFIRMED_REPLY}</p>}
+        {recovery.status === 'conflict' && <p role="status">This attempt is linked to a different reply. Your draft is still here.</p>}
+        {recovery.receiptStatus === 'missing' && <p role="status">No receipt was found. The earlier reply may still appear.</p>}
+        {recovery.receiptStatus === 'unavailable' && <p role="status">The reply receipt could not be checked.</p>}
+        {recovery.receiptStatus === 'access-lost' && <p role="status">This session could not access the reply receipt.</p>}
         {(recovery.status === 'accepted' || recovery.status === 'unconfirmed') && (
           <button onClick={recovery.check} disabled={recovery.busy || !replyRole}>Check reply</button>
         )}
         {recovery.canRetry(content) && (
           <button onClick={() => recovery.retry(content)} disabled={recovery.busy || !replyRole}>Retry original reply</button>
         )}
+        {abandonRecovery}
+        {abandonedNotice}
         {recovery.mediated && <p role="status">{REPLY_MEDIATION_DISCLOSURE}</p>}
         {error && <p role="alert">{error}</p>}
-        {(accepted || error) && !recovery.status && <button onClick={() => void refresh()} disabled={refreshing}>Refresh conversation</button>}
+        {((accepted || error) && !recovery.status || keyedRepliesEnabled && !replyRole) && (
+          <button onClick={() => void refresh()} disabled={refreshing}>Refresh conversation</button>
+        )}
         {(replyError || recovery.feedback) && <p role="alert">{replyError || recovery.feedback}</p>}
         <div className="flex gap-2">
           <input
