@@ -20,7 +20,7 @@ import CountrySelect from '@/components/CountrySelect';
 import type { BuyerOrder, LicenseAcceptanceFields, ListingLicenseDetails } from '@/types';
 import { AxiosError } from 'axios';
 import ListingLicenseDisclosure from '@/components/ListingLicenseDisclosure';
-import { checkoutReplayKey, readCheckoutReplay, saveCheckoutReplay, clearCheckoutReplay, retireHandoffCheckoutReplay } from '@/lib/checkout-replay';
+import { checkoutReplayKey, readCheckoutReplay, saveCheckoutReplay, clearCheckoutReplay, getHandoffCheckoutRefusal, handoffCheckoutKey, retireHandoffCheckoutReplay } from '@/lib/checkout-replay';
 import { useListingOwnership } from '@/hooks/useListingOwnership';
 import { hasDeliveredOrderNavigation, isExistingPurchaseStatus } from '@/lib/order-status';
 
@@ -78,7 +78,10 @@ export default function BuyButton({
   const [licenseVerified, setLicenseVerified] = useState(false);
   const [checkoutRefusal, setCheckoutRefusal] = useState<CheckoutRefusal | null>(null);
   const domainEnabled = checkoutDomainEnabled();
-  const requestIdentity = checkoutReplayKey(user?.id || '', listingId, versionId, checkoutContext?.handoffToken);
+  const buyerId = user?.id || '';
+  const handoffToken = checkoutContext?.handoffToken;
+  const requestIdentity = checkoutReplayKey(buyerId, listingId, versionId, handoffToken);
+  const handoffKey = domainEnabled && handoffToken ? handoffCheckoutKey(buyerId, handoffToken) : null;
   // Only committed context changes retire work; object/token refresh and field edits do not.
   const visitContext = JSON.stringify([requestIdentity, isAuthenticated, isOwner, domainEnabled, getTermsPartyContext(user)]);
   const checkoutVisit = useRef<{ context: string } | null>(null);
@@ -190,7 +193,7 @@ export default function BuyButton({
   const startCheckout = async () => {
     const visit = checkoutVisit.current;
     const isCurrent = () => visit !== null && checkoutVisit.current === visit;
-    if (!isCurrent() || visit?.context !== visitContext) return;
+    if (!isCurrent() || visit?.context !== visitContext || getHandoffCheckoutRefusal(handoffKey)) return;
     if (recoveryOnly && acceptedRequest.current?.identity !== requestIdentity) return;
     if (disabledReason && !(domainEnabled && acceptedRequest.current?.identity === requestIdentity)) return;
     // Dedupe guard: ignore if same listing checkout is in-flight
@@ -224,7 +227,7 @@ export default function BuyButton({
         onCheckoutStarted?.();
         if (!isCurrent()) return;
         const result = await createCheckout(listingId, versionId, request.acceptance, request.options);
-        if (!isCurrent()) return;
+        if (!isCurrent() || getHandoffCheckoutRefusal(handoffKey)) return;
         const destination = checkoutDestination(result);
         if (!destination) { setProcessingIdentity(requestIdentity); toast('Invalid checkout URL received. Retry to check the same purchase.', 'error'); return; }
         clearCheckoutReplay(requestIdentity);
@@ -244,14 +247,16 @@ export default function BuyButton({
 
       window.location.href = checkout_url;
     } catch (err) {
-      const handoffRefused = domainEnabled && !!checkoutContext?.handoffToken && isTerminalHandoffRefusal(err);
-      if (handoffRefused) retireHandoffCheckoutReplay(requestIdentity, err);
-      if (!isCurrent()) return;
+      const handoffRefused = domainEnabled && !!handoffToken && isTerminalHandoffRefusal(err);
+      const handoffRefusal = handoffRefused && err instanceof AxiosError
+        ? parseCheckoutRefusal(err, domainEnabled, undefined, true) : null;
+      if (handoffRefused) retireHandoffCheckoutReplay(buyerId, handoffToken, handoffRefusal ?? {});
+      if (!isCurrent() || (!handoffRefused && getHandoffCheckoutRefusal(handoffKey))) return;
       const outcome = handoffRefused ? 'terminal' : domainEnabled ? checkoutOutcome(err) : null;
       if (outcome === 'retry' || outcome === 'auth' || outcome === 'operator') setProcessingIdentity(requestIdentity);
       if (outcome === 'retry') { setCheckoutRefusal(null); return; }
       if (err instanceof AxiosError) {
-        const refusal = parseCheckoutRefusal(err, domainEnabled, window.location.pathname, handoffRefused);
+        const refusal = handoffRefusal ?? parseCheckoutRefusal(err, domainEnabled, window.location.pathname);
         setCheckoutRefusal(refusal);
         if (outcome === 'terminal' || outcome === 'rejected') {
           if (!handoffRefused) clearCheckoutReplay(requestIdentity);

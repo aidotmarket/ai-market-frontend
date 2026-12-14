@@ -1,8 +1,8 @@
 'use client';
 
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
 import Link from 'next/link';
-import { checkoutReplayKey, clearCheckoutReplay, discardHandoffCheckoutReplay, readCheckoutReplay, subscribeToCheckoutRefusals } from '@/lib/checkout-replay';
+import { checkoutReplayKey, clearCheckoutReplay, getHandoffCheckoutRefusal, handoffCheckoutKey, readCheckoutReplay, retireHandoffCheckoutReplay, subscribeToCheckoutRefusals } from '@/lib/checkout-replay';
 import { useSessionGeneration } from '@/hooks/useSessionGeneration';
 import { useParams } from 'next/navigation';
 import { useAuthStore } from '@/store/auth';
@@ -13,6 +13,8 @@ import { checkoutDomainEnabled, isTerminalHandoffRefusal, paymentUrl, validHando
 import { isListingLicenseDetails } from '@/lib/listingLicense';
 import type { ListingDetail } from '@/types';
 import { AxiosError } from 'axios';
+
+const noHandoffRefusal = () => null;
 
 export default function CheckoutHandoffReview() {
   const { token } = useParams<{ token: string }>();
@@ -28,58 +30,43 @@ export default function CheckoutHandoffReview() {
   const [expiryCheck, setExpiryCheck] = useState<{ identity: string; failed: boolean } | null>(null);
   const [purchaseStarted, setPurchaseStarted] = useState<string | null>(null);
   const [now, setNow] = useState(() => Date.now());
-  const inspectionScope = useRef({ terminal: false });
-  const data = review?.identity === identity ? review : null;
-  const failure = error?.identity === identity ? error : null;
+  const canInspect = enabled && valid && hydrated && !isLoading && !!accessToken && !!user;
+  const handoffKey = canInspect && buyerId ? handoffCheckoutKey(buyerId, token) : null;
+  const getRefusal = useCallback(() => getHandoffCheckoutRefusal(handoffKey), [handoffKey]);
+  const terminalRefusal = useSyncExternalStore(subscribeToCheckoutRefusals, getRefusal, noHandoffRefusal);
+  const data = !terminalRefusal && review?.identity === identity ? review : null;
+  const failure = !terminalRefusal && error?.identity === identity ? error : null;
   const replayKey = buyerId && data
     ? checkoutReplayKey(buyerId, data.handoff.listing_id, data.handoff.version_id, token) : null;
-  const canInspect = enabled && valid && hydrated && !isLoading && !!accessToken && !!user;
 
-  useLayoutEffect(() => {
-    const scope = { terminal: false };
-    inspectionScope.current = scope;
-    return () => { scope.terminal = true; };
-  }, [identity]);
-  const invalidateReview = useCallback((cause: unknown) => {
-    inspectionScope.current.terminal = true;
-    setReview(null);
-    setError({ identity, cause });
-    setExpiryCheck(null);
-  }, [identity]);
-  const inspectHandoff = useCallback(async (isCurrent: () => boolean) => {
+  const inspectHandoff = useCallback(async () => {
     try {
       return await getCheckoutHandoff(token);
     } catch (cause) {
-      if (isCurrent() && buyerId && isTerminalHandoffRefusal(cause)) {
-        discardHandoffCheckoutReplay(buyerId, token);
-        invalidateReview(cause);
+      // A terminal response belongs to the purchase even after this inspection is superseded.
+      if (buyerId && isTerminalHandoffRefusal(cause)) {
+        const refusal = cause instanceof AxiosError ? parseCheckoutRefusal(cause, true, undefined, true) : {};
+        retireHandoffCheckoutReplay(buyerId, token, refusal);
       }
       throw cause;
     }
-  }, [buyerId, token, invalidateReview]);
-
-  useLayoutEffect(() => {
-    if (!canInspect || !replayKey) return;
-    return subscribeToCheckoutRefusals((key, cause) => {
-      if (key === replayKey) invalidateReview(cause);
-    });
-  }, [canInspect, replayKey, invalidateReview]);
+  }, [buyerId, token]);
 
   useEffect(() => {
-    const scope = inspectionScope.current;
-    if (!canInspect || scope.terminal) return;
+    if (!canInspect || getRefusal()) return;
     let active = true;
-    const isCurrent = () => active && !scope.terminal;
+    const isCurrent = () => active && !getRefusal();
     setReview(previous => previous?.identity === identity ? previous : null);
     setError(null);
     setExpiryCheck(null);
     // Inspection never accepts a licence or starts a purchase.
-    inspectHandoff(isCurrent).then(async inspected => {
+    inspectHandoff().then(async inspected => {
+      if (!isCurrent()) return;
       let handoff = inspected;
       const listing = handoff.status === 'open' && Date.parse(handoff.expires_at) > Date.now()
         ? await getListing(encodeURIComponent(handoff.listing_id)) : null;
-      if (handoff.status === 'open' && Date.parse(handoff.expires_at) <= Date.now()) {
-        handoff = await inspectHandoff(isCurrent);
+      if (isCurrent() && handoff.status === 'open' && Date.parse(handoff.expires_at) <= Date.now()) {
+        handoff = await inspectHandoff();
       }
       if (isCurrent()) {
         setNow(Date.now()); setReview({ identity, handoff, listing });
@@ -88,7 +75,7 @@ export default function CheckoutHandoffReview() {
       if (isCurrent()) setError({ identity, cause });
     });
     return () => { active = false; };
-  }, [canInspect, user, identity, reload, inspectHandoff]);
+  }, [canInspect, user, identity, reload, getRefusal, inspectHandoff]);
   useEffect(() => {
     const handoff = data?.handoff;
     if (replayKey && handoff?.status === 'consumed'
@@ -100,15 +87,14 @@ export default function CheckoutHandoffReview() {
     if (!canInspect || data?.handoff.status !== 'open') return;
     const remaining = Date.parse(data.handoff.expires_at) - Date.now();
     if (remaining <= 0) return;
-    const scope = inspectionScope.current;
     let active = true;
-    const isCurrent = () => active && !scope.terminal;
+    const isCurrent = () => active && !getRefusal();
     const timer = setTimeout(async () => {
       if (!isCurrent()) return;
       setExpiryCheck({ identity, failed: false });
       try {
         // An open inspection may now be consumed. Its original expiry is not authoritative.
-        const handoff = await inspectHandoff(isCurrent);
+        const handoff = await inspectHandoff();
         if (isCurrent()) {
           setNow(Date.now());
           setReview({ ...data, handoff });
@@ -119,16 +105,16 @@ export default function CheckoutHandoffReview() {
       }
     }, Math.min(remaining, 2_147_483_647));
     return () => { active = false; clearTimeout(timer); };
-  }, [canInspect, data, identity, inspectHandoff]);
+  }, [canInspect, data, identity, getRefusal, inspectHandoff]);
   const path = `/checkout/h/${token}`;
   const status = (failure?.cause as { response?: { status?: number } })?.response?.status;
-  const refusal = failure?.cause instanceof AxiosError
-    ? parseCheckoutRefusal(failure.cause, enabled, undefined, isTerminalHandoffRefusal(failure.cause)) : null;
+  const refusal = terminalRefusal ?? (failure?.cause instanceof AxiosError
+    ? parseCheckoutRefusal(failure.cause, enabled) : null);
   let content;
   if (!enabled || !valid) content = <><h1>Checkout link unavailable</h1><p>Return to the listing to review checkout.</p></>;
   else if (!hydrated || isLoading) content = <p role="status">Loading checkout…</p>;
   else if (!user || !accessToken || status === 401) content = <><h1>Review checkout</h1><Link href={`/login?redirect=${encodeURIComponent(path)}`} prefetch={false}>Sign in to review checkout</Link></>;
-  else if (failure && (!data || status === 403 || status === 404)) content = <><h1>Checkout link unavailable</h1><p role="alert">{refusal?.message || 'Return to the listing or try again later.'}</p>
+  else if (terminalRefusal || (failure && (!data || status === 403 || status === 404))) content = <><h1>Checkout link unavailable</h1><p role="alert">{refusal?.message || 'Return to the listing or try again later.'}</p>
     {refusal?.webPath && <Link href={refusal.webPath} prefetch={refusal.webPath.startsWith('/listings/') ? false : undefined}>Review listing</Link>}</>;
   else if (!data) content = <p role="status">Loading checkout…</p>;
   else {
@@ -164,7 +150,7 @@ export default function CheckoutHandoffReview() {
   }
   return <main className="mx-auto max-w-xl space-y-6 px-6 py-12">{failure && data && status !== 401 && status !== 403 && status !== 404
     && <p role="alert">Could not refresh checkout status. Retry the status check.</p>}
-    {expiryCheck?.identity === identity && <div role={expiryCheck.failed ? 'alert' : 'status'}>
+    {!terminalRefusal && expiryCheck?.identity === identity && <div role={expiryCheck.failed ? 'alert' : 'status'}>
     {expiryCheck.failed ? 'Could not check checkout status. Retry the status check.' : 'Checking checkout status…'}
     {purchaseStarted === identity && <p>Your purchase may have started. Keep checking the same checkout.</p>}
     {expiryCheck.failed && <button onClick={() => setReload(value => value + 1)}>Check checkout status</button>}

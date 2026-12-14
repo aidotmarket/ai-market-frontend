@@ -9,8 +9,22 @@ export interface CheckoutReplay {
 
 const replayPrefix = 'checkout_replay:';
 const handoffFingerprint = (token: string) => bytesToHex(sha256(new TextEncoder().encode(token)));
-type CheckoutRefusalListener = (key: string, cause: unknown) => void;
-const refusalListeners = new Set<CheckoutRefusalListener>();
+interface HandoffCheckoutRefusal {
+  message?: string;
+  webPath?: string;
+}
+
+// Keep terminal UI state for the lifetime of the page, including review remounts.
+const handoffRefusals = new Map<string, HandoffCheckoutRefusal>();
+const refusalListeners = new Set<() => void>();
+
+export function handoffCheckoutKey(userId: string, token: string): string {
+  return JSON.stringify([userId, handoffFingerprint(token)]);
+}
+
+export function getHandoffCheckoutRefusal(key: string | null): HandoffCheckoutRefusal | null {
+  return key ? handoffRefusals.get(key) ?? null : null;
+}
 
 // Scope to this buyer and purchase. Only a one-way handoff fingerprint enters storage.
 export function checkoutReplayKey(userId: string, listingId: string, versionId?: string, handoffToken?: string): string {
@@ -26,18 +40,21 @@ export function clearCheckoutReplay(key: string): void {
   try { sessionStorage.removeItem(key); } catch { /* Storage can be disabled. */ }
 }
 
-export function subscribeToCheckoutRefusals(listener: CheckoutRefusalListener): () => void {
+export function subscribeToCheckoutRefusals(listener: () => void): () => void {
   refusalListeners.add(listener);
   return () => { refusalListeners.delete(listener); };
 }
 
-export function retireHandoffCheckoutReplay(key: string, cause: unknown): void {
-  clearCheckoutReplay(key);
-  // A finalised inspection can clear replay and unmount the retry before its response arrives.
-  for (const listener of refusalListeners) listener(key, cause);
+export function retireHandoffCheckoutReplay(userId: string, token: string, refusal: HandoffCheckoutRefusal): void {
+  discardHandoffCheckoutReplay(userId, token);
+  const key = handoffCheckoutKey(userId, token);
+  if (handoffRefusals.has(key)) return;
+  const { message, webPath } = refusal;
+  handoffRefusals.set(key, { message, webPath });
+  for (const listener of refusalListeners) listener();
 }
 
-export function discardHandoffCheckoutReplay(userId: string, token: string): void {
+function discardHandoffCheckoutReplay(userId: string, token: string): void {
   // A refused first inspection supplies neither the listing nor the version.
   const prefix = replayPrefix + '[' + JSON.stringify(userId) + ',';
   const suffix = ',' + JSON.stringify(handoffFingerprint(token)) + ']';
