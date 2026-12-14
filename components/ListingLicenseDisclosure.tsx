@@ -290,7 +290,7 @@ export default function ListingLicenseDisclosure({
 
   return (
     <section aria-label="Licence terms" className={`flex flex-col gap-3 rounded-xl border border-gray-200 ${compact ? 'p-4' : 'p-5'}`}>
-      <h2 className={`${compact ? 'text-base' : 'text-lg'} font-semibold text-gray-900`}>{references[0].label}</h2>
+      <h2 className={`${compact ? 'text-base' : 'text-lg'} font-semibold text-gray-900`}>{primary.label}</h2>
       <p className={`text-sm font-medium ${license.params.ai_training ? 'text-green-900' : 'text-amber-950'}`}>
         {trainingNotice}
       </p>
@@ -355,7 +355,7 @@ export default function ListingLicenseDisclosure({
             )}
           </div>
         </LicenseReadingDialog>
-        {downloadHref && (
+        {primary.state === 'matched' && downloadHref && (
           <a href={downloadHref} download={customDocument ? `custom-licence.${primary.verifiedMediaType === 'application/pdf' ? 'pdf' : 'txt'}` : true} className="font-medium text-indigo-700 underline">Download copy</a>
         )}
       </div>

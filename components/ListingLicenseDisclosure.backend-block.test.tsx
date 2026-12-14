@@ -3,6 +3,7 @@ import {act, cleanup, fireEvent, render, screen, waitFor, within} from '@testing
 import {afterEach, expect, it, vi} from 'vitest';
 import {webcrypto} from 'node:crypto';
 import {readFileSync} from 'node:fs';
+import {useLayoutEffect} from 'react';
 import ListingLicenseDisclosure from './ListingLicenseDisclosure';
 import {hashLicenseComponentBytes, sha256} from '@/lib/customLicenseVerification';
 import record10 from '@/tests/fixtures/s1735_license_record.json';
@@ -67,6 +68,31 @@ it.each([['standard', '1.1'], ['custom', '1.1'], ['standard', '1.0']] as const)(
     expect(fetched).toHaveBeenCalledWith(`/licenses/marketplace-listing/${version}?download=1`, expect.anything());
   },
 );
+
+it('keeps the verified badge paired with the heading for the verified licence', async () => {
+  vi.stubGlobal('crypto', webcrypto);
+  const {block} = await backendBlock('standard', '1.1');
+  const newHeading = 'ai.market Standard Data Licence v9.9';
+  const committedStatus = vi.fn();
+
+  function ObserveCommit() {
+    useLayoutEffect(() => {
+      committedStatus(screen.getByRole('heading').textContent, screen.getByRole('status').textContent);
+    });
+    return null;
+  }
+
+  const {rerender} = render(<><ListingLicenseDisclosure license={block}/></>);
+  await screen.findByText('Verified licence');
+  rerender(<>
+    <ListingLicenseDisclosure license={{...block, version: '9.9', sha256: '0'.repeat(64)}}/>
+    <ObserveCommit/>
+  </>);
+  await screen.findByText('We couldn’t confirm that the licence documents match the seller’s signed terms.');
+  expect(screen.getByRole('heading', {name: newHeading})).toBeTruthy();
+  expect(committedStatus).toHaveBeenCalledWith('ai.market Standard Data Licence v1.1', 'Verified licence');
+  expect(screen.queryByRole('link', {name: 'Download copy'})).toBeNull();
+});
 
 it('explains the verified badge on hover, click and keyboard focus', async () => {
   vi.stubGlobal('crypto', webcrypto);
