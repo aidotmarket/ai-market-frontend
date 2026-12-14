@@ -8,7 +8,14 @@ export interface CheckoutReplay {
   checkoutRequestId?: string;
 }
 
-type DirectRefusalListener = (key: string, requestId: string, code: DirectCheckoutRefusalCode) => void;
+type DirectRefusalEvent = {
+  key: string;
+  listingKey: string;
+  requestId: string;
+  code: DirectCheckoutRefusalCode;
+  showNotice: boolean;
+};
+type DirectRefusalListener = (event: DirectRefusalEvent) => void;
 const directRefusalListeners = new Set<DirectRefusalListener>();
 const directRefusalKey = (key: string) => `${key}:refusal`;
 
@@ -42,14 +49,18 @@ export function clearDirectCheckoutRefusal(key: string): void {
 }
 
 export function retireDirectCheckoutReplay(
-  key: string, listingKey: string, requestId: string, code: DirectCheckoutRefusalCode,
+  key: string, listingKey: string, requestId: string, code: DirectCheckoutRefusalCode, showNotice: boolean,
 ): void {
   // A response can arrive after this component has left or a fresh claim has been saved.
-  if (readCheckoutReplay(key, false)?.checkoutRequestId === requestId) {
+  const saved = readCheckoutReplay(key, false);
+  const retiresStoredReplay = saved?.checkoutRequestId === requestId;
+  if (retiresStoredReplay) {
     clearCheckoutReplay(key);
-    saveDirectCheckoutRefusal(listingKey, code);
+    if (showNotice) saveDirectCheckoutRefusal(listingKey, code);
   }
-  for (const listener of directRefusalListeners) listener(key, requestId, code);
+  // An in-memory claim can still be retired when session storage is disabled.
+  const event = { key, listingKey, requestId, code, showNotice: showNotice && (!saved || retiresStoredReplay) };
+  for (const listener of directRefusalListeners) listener(event);
 }
 
 export function subscribeToDirectCheckoutRefusals(listener: DirectRefusalListener): () => void {

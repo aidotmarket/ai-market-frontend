@@ -51,6 +51,12 @@ interface BuyButtonProps {
   recoveryOnly?: boolean;
 }
 
+interface DirectCheckoutClaim {
+  identity: string;
+  id: string | symbol;
+  refused: boolean;
+}
+
 export default function BuyButton({
   listingId,
   sellerId,
@@ -97,9 +103,11 @@ export default function BuyButton({
   const requestIdentity = checkoutReplayKey(buyerId, listingId, versionId, handoffToken);
   // The earlier order can still affect checkout when the listing selects a newer version.
   const listingRefusalKey = checkoutReplayKey(buyerId, listingId);
+  const termsParty = JSON.stringify(getTermsPartyContext(user));
   // Only committed context changes retire work; object/token refresh and field edits do not.
-  const visitContext = JSON.stringify([requestIdentity, isAuthenticated, isOwner, domainEnabled, getTermsPartyContext(user)]);
+  const visitContext = JSON.stringify([requestIdentity, isAuthenticated, isOwner, domainEnabled, termsParty]);
   const checkoutVisit = useRef<{ context: string; consentRevision: number } | null>(null);
+  const directCheckoutScope = useRef<{ latest: DirectCheckoutClaim | null } | null>(null);
   const acceptedRequest = useRef<{ identity: string; acceptance: LicenseAcceptanceFields; options: DomainCheckoutOptions } | null>(null);
   const [processingIdentity, setProcessingIdentity] = useState<string | null>(null);
   const inflightRef = useRef<symbol | null>(null);
@@ -141,6 +149,13 @@ export default function BuyButton({
     if (directRefusal) resetDirectConsent();
   }, [directRefusal, reviewFacts, resetDirectConsent]);
 
+  useLayoutEffect(() => {
+    if (!directBuyer || !isAuthenticated || isOwner) return;
+    // Keep the latest direct claim across version selections in this listing.
+    directCheckoutScope.current = { latest: null };
+    return () => { directCheckoutScope.current = null; };
+  }, [directBuyer, isAuthenticated, isOwner, domainEnabled, listingRefusalKey, termsParty]);
+
   const showDirectRefusal = useCallback((code: DirectCheckoutRefusalCode) => {
     resetDirectConsent();
     setCheckoutRefusal(null);
@@ -149,16 +164,28 @@ export default function BuyButton({
 
   useLayoutEffect(() => {
     if (!directBuyer || !domainEnabled || !isAuthenticated || isOwner) return;
-    return subscribeToDirectCheckoutRefusals((key, requestId, code) => {
+    return subscribeToDirectCheckoutRefusals(({ key, listingKey, requestId, code, showNotice }) => {
+      if (listingKey !== listingRefusalKey) return;
       const request = acceptedRequest.current;
-      if (key !== requestIdentity || request?.identity !== key || request.options.checkoutRequestId !== requestId) return;
-      acceptedRequest.current = null;
-      inflightRef.current = null;
-      setLoading(false);
-      setProcessingIdentity(null);
-      showDirectRefusal(code);
+      const retiresCurrentReplay = key === requestIdentity && request?.identity === key && request.options.checkoutRequestId === requestId;
+      if (retiresCurrentReplay) {
+        acceptedRequest.current = null;
+        inflightRef.current = null;
+        setLoading(false);
+        setProcessingIdentity(null);
+        setCheckoutRefusal(null);
+      }
+
+      const latest = directCheckoutScope.current?.latest;
+      const refusesLatest = latest?.identity === key && latest.id === requestId && !latest.refused;
+      if (showNotice && (refusesLatest || (!latest && retiresCurrentReplay))) {
+        if (latest) latest.refused = true;
+        showDirectRefusal(code);
+      } else if (retiresCurrentReplay) {
+        resetDirectConsent();
+      }
     });
-  }, [directBuyer, domainEnabled, isAuthenticated, isOwner, requestIdentity, showDirectRefusal]);
+  }, [directBuyer, domainEnabled, isAuthenticated, isOwner, listingRefusalKey, requestIdentity, resetDirectConsent, showDirectRefusal]);
 
   useEffect(() => {
     setAuthorityConfirmed(false);
@@ -265,7 +292,16 @@ export default function BuyButton({
     const isCurrentAttempt = () => isCurrent() && inflightRef.current === inflight;
     setLoading(true);
     inflightRef.current = inflight;
-    let submittedRequestId: string | undefined;
+    const directScope = directCheckoutScope.current;
+    let submittedClaim: DirectCheckoutClaim | undefined;
+    const trackDirectClaim = (id: string | symbol) => {
+      if (!directScope) return;
+      const latest = directScope.latest;
+      if (latest?.identity === requestIdentity && latest.id === id) return latest;
+      const claim = { identity: requestIdentity, id, refused: false };
+      directScope.latest = claim;
+      return claim;
+    };
 
     try {
       const acceptance: LicenseAcceptanceFields | undefined = licenseDetails ? {
@@ -285,12 +321,12 @@ export default function BuyButton({
             options: checkoutContext && !directRefusal ? { ...checkoutContext } : { checkoutRequestId: crypto.randomUUID() } };
         }
         const request = acceptedRequest.current;
-        if (directBuyer) submittedRequestId = request.options.checkoutRequestId;
         // Write before POST: a lost response or reload must reuse the accepted claim.
         saveCheckoutReplay(requestIdentity, { acceptance: request.acceptance,
           ...(request.options.checkoutRequestId ? { checkoutRequestId: request.options.checkoutRequestId } : {}) });
         onCheckoutStarted?.();
         if (!isCurrentAttempt()) return;
+        if (directBuyer && request.options.checkoutRequestId) submittedClaim = trackDirectClaim(request.options.checkoutRequestId);
         const result = await createCheckout(listingId, versionId, request.acceptance, request.options);
         if (!isCurrentAttempt()) return;
         const destination = checkoutDestination(result);
@@ -301,6 +337,7 @@ export default function BuyButton({
         window.location.href = destination;
         return;
       }
+      if (directBuyer) submittedClaim = trackDirectClaim(inflight);
       const { checkout_url } = await createCheckout(listingId, versionId, acceptance);
 
       if (!isCurrent()) return;
@@ -316,9 +353,12 @@ export default function BuyButton({
     } catch (err) {
       const directCode = directBuyer && !isLegacyActionAuthError(err) ? directCheckoutRefusalCode(err) : undefined;
       const currentAttempt = isCurrentAttempt();
+      const isLatestUnrefusedClaim = !!submittedClaim && directScope?.latest === submittedClaim && !submittedClaim.refused;
+      const submittedRequestId = typeof submittedClaim?.id === 'string' ? submittedClaim.id : undefined;
       if (directCode) {
-        if (submittedRequestId) retireDirectCheckoutReplay(requestIdentity, listingRefusalKey, submittedRequestId, directCode);
-        else if (currentAttempt) {
+        if (submittedRequestId) {
+          retireDirectCheckoutReplay(requestIdentity, listingRefusalKey, submittedRequestId, directCode, isLatestUnrefusedClaim);
+        } else if (isLatestUnrefusedClaim && directCheckoutScope.current === directScope) {
           saveDirectCheckoutRefusal(listingRefusalKey, directCode);
           showDirectRefusal(directCode);
         }
@@ -328,7 +368,7 @@ export default function BuyButton({
       if (!currentAttempt) {
         // An authoritative rejection of a fresh claim leaves the earlier notice available on return.
         if (directRefusal && submittedRequestId && checkoutErrorCode(err) === 'ACTIVE_ORDER' && checkoutOutcome(err) === 'rejected') {
-          retireDirectCheckoutReplay(requestIdentity, listingRefusalKey, submittedRequestId, directRefusal.code);
+          retireDirectCheckoutReplay(requestIdentity, listingRefusalKey, submittedRequestId, directRefusal.code, isLatestUnrefusedClaim);
         }
         return;
       }

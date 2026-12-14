@@ -5,8 +5,9 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AxiosError } from 'axios';
 import BuyButton from './BuyButton';
-import { checkoutReplayKey } from '@/lib/checkout-replay';
-import type { ListingLicenseDetails } from '@/types';
+import ListingPurchasePanel from './ListingPurchasePanel';
+import { checkoutReplayKey, readDirectCheckoutRefusal } from '@/lib/checkout-replay';
+import type { ListingLicenseDetails, ListingVersion } from '@/types';
 
 const mocks = vi.hoisted(() => ({
   state: { user: { id: 'buyer-a' } as { id: string; org_id?: string }, isAuthenticated: true, hydrated: true, isLoading: false, token: 'synthetic' },
@@ -84,13 +85,18 @@ const freshId = '00000000-0000-4000-8000-000000000002';
 const reviewAfterPurchases = async () => {
   await act(async () => fireEvent.click(screen.getByRole('button', { name: /I checked My Purchases/ })));
 };
+const versions: ListingVersion[] = [
+  { version_id: 'v1', version_label: 'v1', published_at: '2026-06-02', object_count: 1, total_size_bytes: 10, status: 'active' },
+  { version_id: 'v0', version_label: 'v0', published_at: '2026-06-01', object_count: 1, total_size_bytes: 10, status: 'superseded' },
+];
+const directRefusals = [
+  ['STALE_ORDER_NEEDS_RECONCILIATION', /An earlier order needs to be checked/, 'My Purchases', '/dashboard/orders'],
+  ['CHECKOUT_ALREADY_IN_PROGRESS', /A checkout is already in progress/, 'My Purchases', '/dashboard/orders'],
+  ['CHECKOUT_REVIEW_REQUIRED', /review the current terms/i, 'Review the current listing', '/listings/listing'],
+] as const;
 
 describe.each([false, true])('direct checkout refusals, domain=%s', domain => {
-  it.each([
-    ['STALE_ORDER_NEEDS_RECONCILIATION', /An earlier order needs to be checked/, 'My Purchases', '/dashboard/orders'],
-    ['CHECKOUT_ALREADY_IN_PROGRESS', /A checkout is already in progress/, 'My Purchases', '/dashboard/orders'],
-    ['CHECKOUT_REVIEW_REQUIRED', /review the current terms/i, 'Review the current listing', '/listings/listing'],
-  ] as const)('shows fixed copy and a first-party link for %s', async (code, message, label, href) => {
+  it.each(directRefusals)('shows fixed copy and a first-party link for %s', async (code, message, label, href) => {
     mocks.checkout.mockRejectedValueOnce(refusal(code));
     await mount(domain, version);
     await buy(domain);
@@ -100,6 +106,127 @@ describe.each([false, true])('direct checkout refusals, domain=%s', domain => {
     expect(screen.queryByRole('button', { name: /Retry checkout|Accept and continue/ })).toBeNull();
     expect(sessionStorage.getItem(directKey)).toBeNull();
     expect(mocks.checkout).toHaveBeenCalledOnce();
+  });
+
+  describe.each(['BuyButton', 'ListingPurchasePanel'] as const)('%s version selection', entry => {
+    it.each(directRefusals)('requires fresh consent after a late %s with unchanged licence hashes', async (code, message, label, href) => {
+      const pending = deferred<never>();
+      mocks.checkout.mockReturnValueOnce(pending.promise);
+      let select: (active: boolean) => Promise<void>;
+      if (entry === 'BuyButton') {
+        const view = await mount(domain, version);
+        select = active => view.change(active ? {} : { versionId: undefined, disabledReason: 'Superseded' });
+      } else {
+        vi.stubEnv('NEXT_PUBLIC_CHECKOUT_DOMAIN_SERVICE_ENABLED', String(domain));
+        await act(async () => {
+          render(<StrictMode><ListingPurchasePanel {...props} versions={versions} accessWindowDays={null} licenseDetails={license} /></StrictMode>);
+        });
+        select = async active => {
+          await act(async () => fireEvent.change(screen.getByLabelText('Version'), { target: { value: active ? 'v1' : 'v0' } }));
+        };
+      }
+
+      await buy(domain);
+      expect(mocks.checkout).toHaveBeenCalledOnce();
+      expect(mocks.checkout.mock.calls[0][1]).toBe('v1');
+      await select(false);
+      await act(async () => pending.reject(refusal(code)));
+      expect(screen.getByRole('alert').textContent).toMatch(message);
+      await select(true);
+
+      expect(screen.getByRole('alert').textContent).toMatch(message);
+      expect(screen.getByRole('link', { name: label }).getAttribute('href')).toBe(href);
+      expect(screen.queryByRole('button', { name: /Retry checkout|Accept and continue/ })).toBeNull();
+      expect(sessionStorage.getItem(directKey)).toBeNull();
+      expect(mocks.toast).not.toHaveBeenCalled();
+      expect(mocks.checkout).toHaveBeenCalledOnce();
+
+      if (code === 'CHECKOUT_REVIEW_REQUIRED') {
+        cleanup();
+        await mount(domain, version);
+      } else {
+        await reviewAfterPurchases();
+      }
+      for (const label of ['Typed full name', 'Signer title', 'Business legal name', 'Country']) {
+        expect(screen.getByLabelText<HTMLInputElement>(label).value).toBe('');
+      }
+      expect(screen.getByRole<HTMLInputElement>('checkbox', { name: 'Confirm licence authority' }).checked).toBe(false);
+      const submit = screen.getByRole<HTMLButtonElement>('button', { name: 'Accept and check checkout' });
+      expect(submit.disabled).toBe(true);
+      fireEvent.click(submit);
+      expect(mocks.checkout).toHaveBeenCalledOnce();
+
+      vi.mocked(crypto.randomUUID).mockReturnValueOnce(freshId);
+      mocks.checkout.mockResolvedValueOnce({ checkout_url: 'invalid' });
+      await buy(domain, 'Synthetic New Signer');
+      expect(mocks.checkout).toHaveBeenCalledTimes(2);
+      expect(mocks.checkout.mock.calls[1][2]).toMatchObject({
+        typed_name: 'Synthetic New Signer', accept_license_sha256: license.sha256,
+        accept_covenant_sha256: license.covenant_sha256,
+      });
+      if (domain) expect(mocks.checkout.mock.calls[1][3]).toEqual({ checkoutRequestId: freshId });
+    });
+  });
+
+  it('keeps the fresh review and its saved notice when an older version refuses', async () => {
+    const old = deferred<never>();
+    const newer = deferred<never>();
+    mocks.checkout.mockReturnValueOnce(old.promise).mockReturnValueOnce(newer.promise);
+    const view = await mount(domain, version);
+    await buy(domain);
+    await view.change({ versionId: 'v2' });
+    vi.mocked(crypto.randomUUID).mockReturnValueOnce(freshId);
+    await buy(domain, 'Synthetic New Signer');
+    expect(mocks.checkout).toHaveBeenCalledTimes(2);
+    await act(async () => newer.reject(refusal('CHECKOUT_ALREADY_IN_PROGRESS')));
+    await reviewAfterPurchases();
+    fireEvent.change(screen.getByLabelText('Typed full name'), { target: { value: 'Fresh review' } });
+
+    await act(async () => old.reject(refusal('CHECKOUT_REVIEW_REQUIRED')));
+    expect(screen.getByRole('alert').textContent).toMatch(/A checkout is already in progress/);
+    expect(screen.getByLabelText<HTMLInputElement>('Typed full name').value).toBe('Fresh review');
+    expect(readDirectCheckoutRefusal(checkoutReplayKey('buyer-a', props.listingId))).toBe('CHECKOUT_ALREADY_IN_PROGRESS');
+    expect(sessionStorage.getItem(directKey)).toBeNull();
+    expect(mocks.checkout).toHaveBeenCalledTimes(2);
+    expect(mocks.toast).toHaveBeenCalledOnce();
+  });
+
+  it.each(['version', 'buyer', 'listing', 'handoff'] as const)('leaves a newer %s submission pending when an older direct request refuses', async scope => {
+    const old = deferred<never>();
+    const newer = deferred<never>();
+    mocks.checkout.mockReturnValueOnce(old.promise).mockReturnValueOnce(newer.promise);
+    const view = await mount(domain, version);
+    await buy(domain);
+
+    const buyerId = scope === 'buyer' ? 'buyer-b' : 'buyer-a';
+    const listingId = scope === 'listing' ? 'listing-b' : props.listingId;
+    const versionId = scope === 'version' ? 'v2' : version.versionId;
+    const handoffToken = scope === 'handoff' ? 'a'.repeat(43) : undefined;
+    mocks.state.user = { id: buyerId };
+    await view.change({ listingId, versionId, checkoutContext: handoffToken ? { handoffToken } : undefined });
+    vi.mocked(crypto.randomUUID).mockReturnValueOnce(freshId);
+    await buy(domain, 'Synthetic New Signer');
+    const newerKey = checkoutReplayKey(buyerId, listingId, versionId, handoffToken);
+    const saved = sessionStorage.getItem(newerKey);
+    if (domain) expect(saved).toContain('Synthetic New Signer');
+
+    await act(async () => old.reject(refusal('CHECKOUT_REVIEW_REQUIRED')));
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: /Opening Stripe|Checking checkout/ }).disabled).toBe(true);
+    expect(sessionStorage.getItem(directKey)).toBeNull();
+    expect(sessionStorage.getItem(newerKey)).toBe(saved);
+    expect(mocks.checkout).toHaveBeenCalledTimes(2);
+    expect(mocks.toast).not.toHaveBeenCalled();
+
+    await act(async () => newer.reject(new Error('synthetic unknown outcome')));
+    if (domain) {
+      mocks.checkout.mockResolvedValueOnce({ checkout_url: 'invalid' });
+      await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Retry checkout' })));
+      expect(mocks.checkout.mock.calls[2]).toEqual(mocks.checkout.mock.calls[1]);
+    } else {
+      expect(screen.getByLabelText<HTMLInputElement>('Typed full name').value).toBe('Synthetic New Signer');
+      expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Accept and continue to payment' }).disabled).toBe(false);
+    }
   });
 
   it.each(['v1', 'v2'])('requires fresh confirmation when the current listing selects %s', async versionId => {
