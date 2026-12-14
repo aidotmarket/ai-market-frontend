@@ -8,15 +8,20 @@ export interface CheckoutReplay {
   checkoutRequestId?: string;
 }
 
-type DirectRefusalEvent = {
-  key: string;
+export type DirectCheckoutGuidanceCode = DirectCheckoutRefusalCode | 'ACTIVE_ORDER';
+
+interface DirectCheckoutClaim {
   listingKey: string;
-  requestId: string;
-  code: DirectCheckoutRefusalCode;
-  showNotice: boolean;
-};
-type DirectRefusalListener = (event: DirectRefusalEvent) => void;
+  replayKey: string;
+  requestId?: string;
+  settled: boolean;
+}
+
+type DirectRefusalListener = (claim: DirectCheckoutClaim, guidance?: DirectCheckoutGuidanceCode) => void;
 const directRefusalListeners = new Set<DirectRefusalListener>();
+const latestDirectClaims = new Map<string, DirectCheckoutClaim>();
+const directReplayClaims = new Map<string, DirectCheckoutClaim>();
+const memoryRefusals = new Map<string, DirectCheckoutGuidanceCode | null>();
 const directRefusalKey = (key: string) => `${key}:refusal`;
 
 // Scope to this buyer and purchase. Only a one-way handoff fingerprint enters storage.
@@ -33,34 +38,61 @@ export function clearCheckoutReplay(key: string): void {
   try { sessionStorage.removeItem(key); } catch { /* Storage can be disabled. */ }
 }
 
-export function readDirectCheckoutRefusal(key: string): DirectCheckoutRefusalCode | undefined {
+export function readDirectCheckoutRefusal(key: string): DirectCheckoutGuidanceCode | undefined {
+  if (memoryRefusals.has(key)) return memoryRefusals.get(key) ?? undefined;
   try {
     const code = sessionStorage.getItem(directRefusalKey(key));
-    if (isDirectCheckoutRefusalCode(code)) return code;
+    if (code === 'ACTIVE_ORDER' || isDirectCheckoutRefusalCode(code)) return code;
   } catch { /* Storage can be disabled. */ }
 }
 
-export function saveDirectCheckoutRefusal(key: string, code: DirectCheckoutRefusalCode): void {
-  try { sessionStorage.setItem(directRefusalKey(key), code); } catch { /* Storage can be disabled. */ }
+function writeDirectCheckoutRefusal(key: string, code: DirectCheckoutGuidanceCode | null): void {
+  try {
+    if (code) sessionStorage.setItem(directRefusalKey(key), code);
+    else sessionStorage.removeItem(directRefusalKey(key));
+    memoryRefusals.delete(key);
+  } catch {
+    // Keep guidance and successful clears available to subsequent mounts in this tab.
+    memoryRefusals.set(key, code);
+  }
 }
 
 export function clearDirectCheckoutRefusal(key: string): void {
-  clearCheckoutReplay(directRefusalKey(key));
+  writeDirectCheckoutRefusal(key, null);
 }
 
-export function retireDirectCheckoutReplay(
-  key: string, listingKey: string, requestId: string, code: DirectCheckoutRefusalCode, showNotice: boolean,
-): void {
-  // A response can arrive after this component has left or a fresh claim has been saved.
-  const saved = readCheckoutReplay(key, false);
-  const retiresStoredReplay = saved?.checkoutRequestId === requestId;
-  if (retiresStoredReplay) {
-    clearCheckoutReplay(key);
-    if (showNotice) saveDirectCheckoutRefusal(listingKey, code);
-  }
-  // An in-memory claim can still be retired when session storage is disabled.
-  const event = { key, listingKey, requestId, code, showNotice: showNotice && (!saved || retiresStoredReplay) };
-  for (const listener of directRefusalListeners) listener(event);
+export function beginDirectCheckoutClaim(
+  listingKey: string, replayKey: string, requestId?: string, retry = false,
+): DirectCheckoutClaim {
+  const replay = retry ? directReplayClaims.get(replayKey) : undefined;
+  if (replay && replay.requestId === requestId) return replay;
+
+  // A retry of the same request retains its position relative to other versions.
+  const claim = { listingKey, replayKey, requestId, settled: false };
+  latestDirectClaims.set(listingKey, claim);
+  if (requestId) directReplayClaims.set(replayKey, claim);
+  return claim;
+}
+
+function settleDirectCheckoutClaim(claim: DirectCheckoutClaim): boolean {
+  if (claim.settled) return false;
+  claim.settled = true;
+  if (directReplayClaims.get(claim.replayKey) === claim) directReplayClaims.delete(claim.replayKey);
+  return latestDirectClaims.get(claim.listingKey) === claim;
+}
+
+export function completeDirectCheckoutClaim(claim: DirectCheckoutClaim): void {
+  if (settleDirectCheckoutClaim(claim)) clearDirectCheckoutRefusal(claim.listingKey);
+}
+
+export function retireDirectCheckoutReplay(claim: DirectCheckoutClaim, code: DirectCheckoutGuidanceCode): void {
+  const { replayKey, listingKey, requestId } = claim;
+  // Retire this acceptance independently of which version owns the listing guidance.
+  if (requestId && readCheckoutReplay(replayKey, false)?.checkoutRequestId === requestId) clearCheckoutReplay(replayKey);
+
+  const guidance = settleDirectCheckoutClaim(claim) ? code : undefined;
+  if (guidance) writeDirectCheckoutRefusal(listingKey, guidance);
+  for (const listener of directRefusalListeners) listener(claim, guidance);
 }
 
 export function subscribeToDirectCheckoutRefusals(listener: DirectRefusalListener): () => void {

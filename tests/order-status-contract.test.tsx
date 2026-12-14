@@ -44,7 +44,8 @@ vi.mock('@/components/legal/terms12Copy', () => ({ CARD_BUYER_TOTAL: 'Synthetic'
 vi.mock('@/components/CountrySelect', () => ({ default: () => null }));
 vi.mock('@/components/ListingLicenseDisclosure', () => ({ default: () => null }));
 vi.mock('@/lib/checkout-domain', () => ({ checkoutDomainEnabled: () => ports.domainEnabled, checkoutBlock: ports.refused, checkoutDestination: ports.refused, checkoutErrorCode: ports.refused, checkoutOutcome: ports.refused, checkoutWebPath: ports.refused }));
-vi.mock('@/lib/checkout-replay', () => ({
+vi.mock('@/lib/checkout-replay', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/lib/checkout-replay')>(),
   checkoutReplayKey: (...args: unknown[]) => JSON.stringify(args),
   readCheckoutReplay: ports.readReplay,
   saveCheckoutReplay: ports.saveReplay,
