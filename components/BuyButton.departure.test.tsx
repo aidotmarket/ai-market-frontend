@@ -11,7 +11,7 @@ import { checkoutReplayKey, readCheckoutReplay, readDirectCheckoutRefusal } from
 import type { ListingLicenseDetails, ListingVersion } from '@/types';
 
 const mocks = vi.hoisted(() => ({
-  state: { user: { id: 'buyer-a' } as { id: string; org_id?: string }, isAuthenticated: true, hydrated: true, isLoading: false, token: 'synthetic' },
+  state: { user: { id: 'buyer-a' } as { id: string; org_id?: string }, isAuthenticated: true, hydrated: true, isLoading: false, token: 'synthetic' as string | null },
   realToast: false,
   terms: vi.fn(), checkout: vi.fn(), toast: vi.fn(), ownership: vi.fn(), orders: vi.fn(),
   forms: [] as { onAccepted: () => Promise<void>; prefill?: unknown; context?: unknown }[],
@@ -752,7 +752,65 @@ describe.each([false, true])('direct scoped purchase rechecks, domain=%s', domai
     expect(mocks.checkout).toHaveBeenCalledOnce();
   });
 
-  it('keeps the review-required notice and waits for a complete check on the same listing', async () => {
+  it.each(['buyer', 'listing', 'session', 'sign-out'] as const)('retires pending pagination on %s departure and return', async scope => {
+    mocks.checkout.mockRejectedValueOnce(refusal('CHECKOUT_ALREADY_IN_PROGRESS'));
+    const view = await mount(domain, version);
+    await buy(domain);
+    const refusalKey = listingKey();
+
+    const departed = deferred<ReturnType<typeof purchasePage>>();
+    mocks.orders.mockClear();
+    mocks.orders.mockReturnValueOnce(departed.promise);
+    await reviewAfterPurchases();
+    expect(checkOffsets()).toEqual([0]);
+    expect(purchaseCheckButton().disabled).toBe(true);
+
+    const intermediate = deferred<ReturnType<typeof purchasePage>>();
+    if (scope === 'buyer') mocks.state.user = { id: 'buyer-b' };
+    if (scope === 'session') mocks.state.token = 'synthetic-rotated';
+    if (scope === 'sign-out') {
+      mocks.state.isAuthenticated = false;
+      mocks.state.token = null;
+    } else {
+      mocks.orders.mockReturnValueOnce(intermediate.promise);
+    }
+    await view.change(scope === 'listing' ? { listingId: 'listing-b' } : {});
+    expect(checkOffsets()).toEqual(scope === 'sign-out' ? [0] : [0, 0]);
+
+    // A full page would normally trigger a second request. Finish it while away.
+    await act(async () => departed.resolve(purchasePage(0, true)));
+    expect(checkOffsets()).toEqual(scope === 'sign-out' ? [0] : [0, 0]);
+    expect(screen.queryByRole('link', { name: /View purchase|Access Data/ })).toBeNull();
+    expect(readDirectCheckoutRefusal(refusalKey)).toBe('CHECKOUT_ALREADY_IN_PROGRESS');
+
+    const returned = deferred<ReturnType<typeof purchasePage>>();
+    mocks.orders.mockReturnValueOnce(returned.promise);
+    mocks.state.user = { id: 'buyer-a' };
+    mocks.state.isAuthenticated = true;
+    mocks.state.token = 'synthetic';
+    await view.change();
+    const offsetsOnReturn = scope === 'sign-out' ? [0, 0] : [0, 0, 0];
+    expect(checkOffsets()).toEqual(offsetsOnReturn);
+    expect(purchaseCheckButton().disabled).toBe(true);
+
+    if (scope !== 'sign-out') {
+      await act(async () => intermediate.resolve(purchasePage(0)));
+      expect(checkOffsets()).toEqual(offsetsOnReturn);
+      expect(purchaseCheckButton().disabled).toBe(true);
+    }
+    expect(screen.queryByRole('link', { name: /View purchase|Access Data/ })).toBeNull();
+    expect(readDirectCheckoutRefusal(refusalKey)).toBe('CHECKOUT_ALREADY_IN_PROGRESS');
+
+    await act(async () => returned.resolve([{ id: 'current-order', listing_id: props.listingId, status: 'paid' }]));
+    expect(screen.getByRole('link', { name: 'View purchase' }).getAttribute('href')).toBe('/dashboard/orders/current-order');
+    expect(readDirectCheckoutRefusal(refusalKey)).toBeUndefined();
+    expect(mocks.checkout).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ['malformed page', { orders: [] }],
+    ['unknown status', [{ id: 'unknown-order', listing_id: props.listingId, status: 'future_state' }]],
+  ] as const)('keeps review required after a later %s on the same listing', async (_label, incompletePage) => {
     mocks.realToast = true;
     mocks.checkout.mockRejectedValueOnce(refusal('CHECKOUT_REVIEW_REQUIRED'));
     const first = await mount(domain, version);
@@ -766,6 +824,18 @@ describe.each([false, true])('direct scoped purchase rechecks, domain=%s', domai
     expect(screen.queryByLabelText('Typed full name')).toBeNull();
     expect(mocks.checkout).toHaveBeenCalledOnce();
 
+    mocks.orders.mockClear();
+    mocks.orders.mockResolvedValueOnce(purchasePage(0, true)).mockResolvedValueOnce(incompletePage);
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Check purchases again' })));
+    expect(checkOffsets()).toEqual([0, 100]);
+    expect(screen.getByRole('alert').textContent).toContain('We couldn’t check your purchases.');
+    expect(screen.queryByRole('link', { name: /View purchase|Access Data/ })).toBeNull();
+    expect(screen.queryByLabelText('Typed full name')).toBeNull();
+    expect(mocks.checkout).toHaveBeenCalledOnce();
+
+    mocks.orders.mockResolvedValueOnce(['refunded', 'cancelled', 'payment_failed'].map(status => ({
+      id: status, listing_id: props.listingId, status,
+    })));
     await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Check purchases again' })));
     expect(screen.getByRole('link', { name: 'Review the current listing' })).toBeTruthy();
     expect(screen.getByLabelText<HTMLInputElement>('Typed full name').value).toBe('');

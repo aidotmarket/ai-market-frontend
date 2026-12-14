@@ -113,12 +113,25 @@ describe('existing purchase navigation', () => {
     expect(screen.getByRole('link', { name: 'View purchase' }).getAttribute('href')).toBe('/dashboard/orders/synthetic-order');
     expect(screen.queryByText('Access Data')).toBeNull();
   });
-  it.each(['refunded', 'cancelled', 'payment_failed', 'future_state', '__proto__'] as const)('does not label %s as paid data access', async status => {
-    // Cast only at this deliberate unknown-wire boundary.
-    ports.orders.mockResolvedValue([{ ...order('created'), status }] as BuyerOrder[]);
+  it.each(['refunded', 'cancelled', 'payment_failed'] as const)('allows fresh checkout after %s', async status => {
+    ports.orders.mockResolvedValue([order(status)]);
     await mount(<BuyButton listingId="synthetic-listing" slug="synthetic" price={25} pricingType="one_time" />);
     expect(screen.queryByRole('link', { name: /Access Data|View purchase/ })).toBeNull();
-    expect(screen.getByRole('button', { name: /Buy Now/ })).not.toBeNull();
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: /Buy Now/ }).disabled).toBe(false);
+  });
+  it.each(['future_state', '__proto__'])('requires a manual purchase check after an unknown %s status', async status => {
+    ports.orders.mockResolvedValue([{ ...order('created'), status }]);
+    await mount(<BuyButton listingId="synthetic-listing" slug="synthetic" price={25} pricingType="one_time" />);
+    expect(screen.getByRole('alert').textContent).toContain('We couldn’t check your purchases.');
+    expect(screen.queryByRole('link', { name: /Access Data|View purchase/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: /Buy Now/ })).toBeNull();
+    expect(ports.checkout).not.toHaveBeenCalled();
+
+    ports.orders.mockResolvedValueOnce([order('payment_failed')]);
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Check purchases again' })));
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: /Buy Now/ }).disabled).toBe(false);
+    expect(ports.checkout).not.toHaveBeenCalled();
   });
   it('ignores an active order for another listing', async () => {
     ports.orders.mockResolvedValue([{ ...order('completed'), listing_id: 'another-listing' }]);
@@ -218,6 +231,12 @@ describe('current accepted claim precedes existing-order navigation', () => {
     const options = restoreClaim(handoff);
     ports.orders.mockResolvedValue([]);
     await mount(recoveryButton(handoff));
+    await retryOriginalClaim(options);
+  });
+  it('retries the saved direct claim when purchase status is unavailable', async () => {
+    const options = restoreClaim(false);
+    ports.orders.mockResolvedValue([{ ...order('created'), status: 'future_state' }]);
+    await mount(recoveryButton(false));
     await retryOriginalClaim(options);
   });
   it.each([false, true])('keeps ordinary created-order navigation without replay (handoff=%s)', async handoff => {
