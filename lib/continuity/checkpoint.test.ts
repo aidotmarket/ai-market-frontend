@@ -65,6 +65,27 @@ function read(checkpoint: ReturnType<typeof ready>) {
 }
 
 describe('sealed continuity checkpoint', () => {
+  it.each([
+    { turn: 'pending', revision: 2, result: { kind: 'interrupted' } },
+    { turn: 'completed', revision: 3, result: { kind: 'answered', answer: '完成' } },
+  ] as const)('restores the exact anonymous listing snapshot for a $turn turn', ({ revision, result }) => {
+    const f = fixture(listing);
+    const cp = ready(f.open());
+    accept(cp, { type: 'edit-question', question: '保留这条问题' });
+    accept(cp, { type: 'begin-turn' });
+    if (result.kind === 'answered') {
+      accept(cp, { type: 'finish-turn', ordinal: 1, result });
+    }
+
+    expect(ready(f.open('restore')).read()).toEqual({
+      status: 'active', automaticSend: 'disarmed',
+      snapshot: {
+        kind: 'listing', accountId: null, revision, draftRevision: 2, draft: { question: '' },
+        turns: [{ ordinal: 1, question: '保留这条问题', result }],
+      },
+    });
+  });
+
   it('restores every terminal outcome, order and the latest draft synchronously', () => {
     const f = fixture(listing);
     const cp = ready(f.open());
