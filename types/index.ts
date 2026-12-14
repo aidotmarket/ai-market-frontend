@@ -1000,6 +1000,7 @@ export interface ConversationMessage {
   inquiry_id?: string;
   conversation_id?: string;
   role: MessageRole;
+  was_filtered?: boolean;
   content: string;
   created_at: string;
 }

@@ -369,7 +369,7 @@ describe('buyer-private inquiry history', () => {
         await sendReply();
         expect(api.post).toHaveBeenCalledExactlyOnceWith(`/conversations/${inquiry}/reply`, {
           content: 'Synthetic reply', role: 'buyer',
-        });
+        }, { skipAuthReplay: true });
       }
     }
 
@@ -506,7 +506,7 @@ describe('buyer-private inquiry history', () => {
       fireEvent.keyDown(composer, { key: 'Enter' });
       expect(api.post).toHaveBeenCalledExactlyOnceWith(`/conversations/${inquiry}/reply`, {
         content: 'Synthetic reply', role: 'buyer',
-      });
+      }, { skipAuthReplay: true });
     });
 
     it.each([
@@ -535,7 +535,7 @@ describe('buyer-private inquiry history', () => {
       expect(screen.getByRole('button', { name: 'Reply' })).toHaveProperty('disabled', false);
       expect(api.post).toHaveBeenCalledExactlyOnceWith(`/conversations/${inquiry}/reply`, {
         content: 'Synthetic reply', role: 'buyer',
-      });
+      }, { skipAuthReplay: true });
       expect(privateSection()).toBeNull();
       expect(privateCalls()).toHaveLength(expectedPrivateReads);
       expect(screen.getByRole('alert').textContent).toContain(feedback);

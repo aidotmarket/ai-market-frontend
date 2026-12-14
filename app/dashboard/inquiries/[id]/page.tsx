@@ -1,29 +1,38 @@
 'use client';
 
 import { customerRefusal, INQUIRY_REFUSALS, customerActionError } from '@/lib/customerMessages';
-import { useEffect, useState, useCallback, useRef, use } from 'react';
+import { useEffect, useState, useCallback, useRef, useSyncExternalStore, use } from 'react';
 import { flushSync } from 'react-dom';
 import Link from 'next/link';
 import { getConversation, replyToConversation } from '@/api/conversations';
 import { useConversationPoll } from '@/hooks/useConversationPoll';
 import { authSessionIdentity, useAuthStore } from '@/store/auth';
-import { authSessionOwner } from '@/lib/auth-session-owner';
+import {
+  accessTokenSessionClaims, authSessionOwner, installAuthSessionOwnerSignals, subscribeAuthSessionOwner,
+} from '@/lib/auth-session-owner';
 import ConversationThread from '@/components/ConversationThread';
 import BuyerPrivateInquiryHistory from '@/components/BuyerPrivateInquiryHistory';
 import type { ConversationDetail, ConversationMessage } from '@/types';
 import { isConversationAccessLoss } from '@/lib/conversationAccess';
 import { mergeConversationMessages } from '@/lib/conversationMessages';
+import { isInquiryCommandId, REPLY_MEDIATION_DISCLOSURE } from '@/api/inquiry-reply-command';
+import { inquiryReplyRole, useInquiryReplyRecovery } from '@/hooks/useInquiryReplyRecovery';
 
 interface Props {
   params: Promise<{ id: string }>;
 }
+
+const UNCONFIRMED_REPLY = 'Reply is unconfirmed. Check the reply before sending another.';
+const DUPLICATE_WARNING = 'The earlier reply may already have been sent. Sending a new reply could create a duplicate.';
 
 function isInquiryBuyer(conversation: ConversationDetail, id: string, userId: string): boolean {
   return conversation.id === id && conversation.buyer_id === userId && conversation.seller_id !== userId;
 }
 
 export default function ConversationDetailPage({ params }: Props) {
-  const { id } = use(params);
+  const { id: routeId } = use(params);
+  const lowerId = routeId.toLowerCase();
+  const id = isInquiryCommandId(lowerId) ? lowerId : routeId;
   const owner = useAuthStore(authSessionIdentity);
   const visitRef = useRef({ id, owner, sequence: 0 });
   const [, notify] = useState(0);
@@ -41,12 +50,15 @@ export default function ConversationDetailPage({ params }: Props) {
   }), []);
   const isCurrent = useCallback(() => visit.owner !== null && visitRef.current === visit
     && authSessionIdentity(useAuthStore.getState()) === visit.owner, [visit]);
-  return owner ? <ConversationView key={`${id}:${visit.sequence}`} id={id} isCurrent={isCurrent} /> : null;
+  return owner ? <ConversationView key={`${id}:${visit.sequence}`} id={id} actor={owner} isCurrent={isCurrent} /> : null;
 }
 
-function ConversationView({ id, isCurrent }: { id: string; isCurrent: () => boolean }) {
-  const { user, isAuthenticated } = useAuthStore();
+function ConversationView({ id, actor, isCurrent }: { id: string; actor: string; isCurrent: () => boolean }) {
+  const { user, token, isAuthenticated } = useAuthStore();
   const privateHistoryEnabled = process.env.NEXT_PUBLIC_INQUIRY_PRIVATE_HISTORY_ENABLED === 'true';
+  const keyedRepliesEnabled = process.env.NEXT_PUBLIC_INQUIRY_WEB_REPLY_COMMAND_ENABLED === 'true';
+  const generation = useSyncExternalStore(subscribeAuthSessionOwner, authSessionOwner, authSessionOwner);
+  const [verifiedOwner, setVerifiedOwner] = useState<number | null>(null);
 
   const [conversation, setConversation] = useState<ConversationDetail | null>(null);
   const [messages, setMessages] = useState<ConversationMessage[]>([]);
@@ -67,6 +79,10 @@ function ConversationView({ id, isCurrent }: { id: string; isCurrent: () => bool
   const readVersion = useRef(0);
   const statusVersion = useRef(0);
   const privateAccessVersion = useRef(0);
+  const draftRevision = useRef(0);
+  const clearDraft = useCallback((revision?: number) => {
+    if (revision === undefined || revision === draftRevision.current) setReplyText('');
+  }, []);
 
   const handleNewMessages = useCallback((newMsgs: ConversationMessage[], status: ConversationDetail['status']) => {
     if (!active.current || !isCurrent()) return;
@@ -82,20 +98,26 @@ function ConversationView({ id, isCurrent }: { id: string; isCurrent: () => bool
     flushSync(() => setPrivateDetail(null));
   }, []);
   const { updateSince } = useConversationPoll(conversation ? id : null, lastMsgTime, handleNewMessages,
-    isCurrent, privateHistoryEnabled ? revokePrivateHistory : undefined);
+    isCurrent, privateHistoryEnabled ? revokePrivateHistory : undefined, keyedRepliesEnabled ? actor : undefined);
 
-  const refresh = useCallback(async (allowPrivateHistory = true) => {
-    if (!active.current || !isCurrent()) return;
+  const refresh = useCallback(async (allowPrivateHistory = true, signal?: AbortSignal) => {
+    const historyOwner = authSessionOwner();
+    const scoped = keyedRepliesEnabled || !!signal;
+    const isCurrentRead = () => !signal?.aborted && active.current && isCurrent()
+      && (!scoped || historyOwner === authSessionOwner());
+    if (!isCurrentRead()) return null;
     const version = ++readVersion.current;
     const statusAtStart = statusVersion.current;
-    const historyOwner = authSessionOwner();
     const accessAtStart = privateAccessVersion.current;
     const isCurrentHistoryOwner = () => privateHistoryEnabled && active.current && isCurrent()
       && authSessionOwner() === historyOwner;
     setRefreshing(true);
     try {
-      const data = await getConversation(id);
-      if (!active.current || !isCurrent() || version !== readVersion.current) return;
+      const data = scoped ? await getConversation(id, signal, { actor, isCurrent: isCurrentRead })
+        : await getConversation(id, signal);
+      if (!isCurrentRead() || version !== readVersion.current) return null;
+      if (scoped && (!inquiryReplyRole(data, id, actor) || !Array.isArray(data.messages))) return null;
+      if (keyedRepliesEnabled) setVerifiedOwner(historyOwner);
       if (allowPrivateHistory && isCurrentHistoryOwner() && accessAtStart === privateAccessVersion.current) {
         const { user, isAuthenticated } = useAuthStore.getState();
         if (isAuthenticated && user?.id && isInquiryBuyer(data, id, user.id)) {
@@ -111,22 +133,32 @@ function ConversationView({ id, isCurrent }: { id: string; isCurrent: () => bool
       if (latest) updateSince(latest);
       setError('');
       setAccepted((pending) => pending && !(data.messages ?? []).some((msg) => msg.id === pending) ? pending : null);
+      return data;
     } catch (err) {
-      if (isCurrentHistoryOwner() && isConversationAccessLoss(err)) revokePrivateHistory();
-      if (active.current && isCurrent() && version === readVersion.current) setError(customerActionError("refresh your conversation"));
+      if (isCurrentRead() && isCurrentHistoryOwner() && isConversationAccessLoss(err)) revokePrivateHistory();
+      if (isCurrentRead() && version === readVersion.current) setError(customerActionError("refresh your conversation"));
+      return null;
     } finally {
       if (active.current && isCurrent() && version === readVersion.current) {
         setRefreshing(false);
         setLoading(false);
       }
     }
-  }, [id, updateSince, isCurrent, privateHistoryEnabled, revokePrivateHistory]);
+  }, [id, actor, updateSince, isCurrent, keyedRepliesEnabled, privateHistoryEnabled, revokePrivateHistory]);
 
   useEffect(() => {
     active.current = true;
     void refresh();
     return () => { active.current = false; readVersion.current += 1; };
   }, [refresh]);
+
+  const initialOwner = useRef(generation);
+  useEffect(() => {
+    if (keyedRepliesEnabled && generation !== initialOwner.current) {
+      initialOwner.current = generation;
+      void refresh(false);
+    }
+  }, [generation, keyedRepliesEnabled, refresh]);
 
   useEffect(() => {
     if (accepted && messages.some((message) => message.id === accepted)) {
@@ -135,8 +167,35 @@ function ConversationView({ id, isCurrent }: { id: string; isCurrent: () => bool
     }
   }, [accepted, messages]);
 
+  const readReplyThread = useCallback((signal: AbortSignal) => refresh(false, signal), [refresh]);
+  const hasVerifiedActor = verifiedOwner === generation && accessTokenSessionClaims(token)?.sub === actor;
+  const replyRole = isAuthenticated && (!keyedRepliesEnabled || hasVerifiedActor)
+    ? inquiryReplyRole(conversation, id, actor) : null;
+  const recovery = useInquiryReplyRecovery({
+    enabled: keyedRepliesEnabled, actor, inquiryId: id, role: replyRole, generation, messages,
+    isCurrent, readThread: readReplyThread,
+    clearDraft, onAccessLost: privateHistoryEnabled ? revokePrivateHistory : undefined,
+  });
+  const needsOwnerSignals = keyedRepliesEnabled || recovery.status !== null;
+  useEffect(() => {
+    if (needsOwnerSignals) return installAuthSessionOwnerSignals();
+  }, [needsOwnerSignals]);
+  const content = replyText.trim();
+  const abandonRecovery = recovery.status && recovery.status !== 'sending' && (
+    <div>
+      <p>{DUPLICATE_WARNING}</p>
+      <button onClick={recovery.abandon} disabled={!recovery.canAbandon}>Abandon reply recovery</button>
+    </div>
+  );
+  const abandonedNotice = recovery.abandoned && <p role="status">Reply recovery ended. {DUPLICATE_WARNING}</p>;
+
   const handleReply = async () => {
-    if (!active.current || !isCurrent() || sending.current || accepted || !replyText.trim() || !conversation) return;
+    if (!active.current || !isCurrent() || sending.current || accepted || !content || !conversation
+      || !recovery.ready || recovery.status || recovery.busy) return;
+    if (keyedRepliesEnabled) {
+      recovery.submit(content, draftRevision.current, messages);
+      return;
+    }
     const replyOwner = authSessionOwner();
     const accessAtSend = privateAccessVersion.current;
     const isCurrentReply = () => active.current && isCurrent();
@@ -144,7 +203,7 @@ function ConversationView({ id, isCurrent }: { id: string; isCurrent: () => bool
     setReplying(true);
     setReplyError('');
     try {
-      const ack = await replyToConversation(id, replyText.trim(), viewerRole);
+      const ack = await replyToConversation(id, content, viewerRole);
       if (!ack.success) throw new Error('Reply not accepted');
       if (!isCurrentReply()) return;
       setAccepted(ack.message_id);
@@ -179,6 +238,9 @@ function ConversationView({ id, isCurrent }: { id: string; isCurrent: () => bool
     return (
       <div className="rounded-lg bg-red-50 border border-red-200 px-4 py-3 text-sm text-red-700">
         {error || 'Conversation not found.'}
+        {recovery.status && <p role="status">{UNCONFIRMED_REPLY}</p>}
+        {abandonRecovery}
+        {abandonedNotice}
         <button onClick={() => void refresh()} disabled={refreshing}>Refresh conversation</button>
       </div>
     );
@@ -223,15 +285,35 @@ function ConversationView({ id, isCurrent }: { id: string; isCurrent: () => bool
         )}
 
         {accepted && <p role="status">Reply accepted. Waiting to refresh the server thread.</p>}
+        {recovery.status === 'accepted' && <p role="status">Reply accepted. Waiting to refresh the server thread.</p>}
+        {recovery.status === 'unconfirmed' && <p role="status">{UNCONFIRMED_REPLY}</p>}
+        {recovery.status === 'conflict' && <p role="status">This attempt is linked to a different reply. Your draft is still here.</p>}
+        {recovery.receiptStatus === 'missing' && <p role="status">No receipt was found. The earlier reply may still appear.</p>}
+        {recovery.receiptStatus === 'unavailable' && <p role="status">The reply receipt could not be checked.</p>}
+        {recovery.receiptStatus === 'access-lost' && <p role="status">This session could not access the reply receipt.</p>}
+        {(recovery.status === 'accepted' || recovery.status === 'unconfirmed') && (
+          <button onClick={recovery.check} disabled={recovery.busy || !replyRole}>Check reply</button>
+        )}
+        {recovery.canRetry(content) && (
+          <button onClick={() => recovery.retry(content)} disabled={recovery.busy || !replyRole}>Retry original reply</button>
+        )}
+        {abandonRecovery}
+        {abandonedNotice}
+        {recovery.mediated && <p role="status">{REPLY_MEDIATION_DISCLOSURE}</p>}
         {error && <p role="alert">{error}</p>}
-        {(accepted || error) && <button onClick={() => void refresh()} disabled={refreshing}>Refresh conversation</button>}
-        {replyError && <p role="alert">{replyError}</p>}
+        {((accepted || error) && !recovery.status || keyedRepliesEnabled && !replyRole) && (
+          <button onClick={() => void refresh()} disabled={refreshing}>Refresh conversation</button>
+        )}
+        {(replyError || recovery.feedback) && <p role="alert">{replyError || recovery.feedback}</p>}
         <div className="flex gap-2">
           <input
             type="text"
             disabled={replying || !!accepted}
             value={replyText}
-            onChange={(e) => setReplyText(e.target.value)}
+            onChange={(e) => {
+              draftRevision.current += 1;
+              setReplyText(e.target.value);
+            }}
             onKeyDown={(e) => {
               if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
               if (e.key === 'Enter' && !e.shiftKey) void handleReply();
@@ -241,10 +323,11 @@ function ConversationView({ id, isCurrent }: { id: string; isCurrent: () => bool
           />
           <button
             onClick={handleReply}
-            disabled={replying || !!accepted || !replyText.trim()}
+            disabled={replying || !!accepted || !content || !recovery.ready || !!recovery.status || recovery.busy
+              || (keyedRepliesEnabled && !replyRole)}
             className="rounded-lg bg-[#3F51B5] px-4 py-2 text-sm font-medium text-white hover:bg-[#3545a0] disabled:opacity-50 disabled:cursor-not-allowed"
           >
-            {replying ? 'Sending...' : 'Reply'}
+            {replying || recovery.status === 'sending' ? 'Sending...' : 'Reply'}
           </button>
         </div>
       </div>
