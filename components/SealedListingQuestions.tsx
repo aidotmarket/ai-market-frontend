@@ -1,26 +1,42 @@
 'use client';
 
-import { useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { useContext, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { readAnonymousMessageStream } from '@/api/anonymousChat';
 import { useAllAILocale } from '@/components/allai/AllAIContext';
 import AllAIMarkdown from '@/components/allai/AllAIMarkdown';
+import ListingSellerContact from '@/components/ListingSellerContact';
 import { authSessionOwner, isAuthSessionOwner, subscribeAuthSessionOwner } from '@/lib/auth-session-owner';
 import { MAX_CHECKPOINT_BYTES } from '@/lib/continuity/checkpoint';
 import { openListingCheckpoint, type ListingAdmission } from '@/lib/continuity/listing';
+import { matchedListingDraft, sameListingScope } from '@/lib/continuity/listing-contact';
+import { ListingReceiptContinuity } from '@/lib/continuity/listing-receipts';
 import type { Action, Snapshot } from '@/lib/continuity/state';
 import { anonymousAllAIResources, isAnonymousSafeOutcome, type AnonymousAllAILocale } from '@/lib/i18n/anonymous-allai';
+import { listingContactResources } from '@/lib/i18n/listing-contact';
 import { authSessionIdentity, useAuthStore } from '@/store/auth';
 
 type ListingSnapshot = Snapshot<'listing'>;
 type TerminalAction = Extract<Action, { type: 'finish-turn' | 'interrupt-turn' }>;
+type Binding = {
+  admission: ListingAdmission;
+  scope: ListingAdmission['options']['scope'];
+  credential: string;
+  owner: number;
+  accountId: string | null;
+  sessionGeneration: string;
+};
+type ContactSource = { kind: 'draft' } | { kind: 'turn'; ordinal: number } | { kind: 'retained'; id: string };
 type View = {
   snapshot: ListingSnapshot | null;
+  binding?: Binding;
   draft?: string;
   writeFailed?: boolean;
   unsavedTurn?: boolean;
 };
 
 const ATTEMPT_TIMEOUT_MS = 45_000;
+const subscribeInactive = () => () => {};
+const inactiveVersion = () => 0;
 
 export default function SealedListingQuestions({ admission, listingId, listingSlug }: {
   admission: ListingAdmission | null;
@@ -32,12 +48,18 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
   const owner = useSyncExternalStore(subscribeAuthSessionOwner, authSessionOwner, authSessionOwner);
   const locale = useAllAILocale();
   const resources = anonymousAllAIResources(locale);
+  const contactCopy = listingContactResources[locale];
+  const contactId = useId();
+  const receiptOwner = useContext(ListingReceiptContinuity);
   const destination = `/listings/${encodeURIComponent(listingSlug)}`;
   const [view, setView] = useState<View>({ snapshot: null });
+  const [contactSource, setContactSource] = useState<ContactSource | null>(null);
+  const previousBinding = useRef<Binding>(null);
   const suspendedAdmissions = useRef(new WeakSet<ListingAdmission>());
   const controls = useRef<{
     accept: (action: Action) => ListingSnapshot | null;
-    ask: (locale: AnonymousAllAILocale) => void;
+    ask: (locale: AnonymousAllAILocale, onBegin: (before: ListingSnapshot, ordinal: number) => void) => void;
+    current: (binding: Binding) => ListingSnapshot | null;
     retry: (interrupt: boolean) => void;
   }>(null);
 
@@ -50,16 +72,34 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
     if (!admission || suspendedAdmissions.current.has(admission) || !hydrated
       || accountId === undefined || admission.authOwner !== owner
       || admission.options.scope.resourceId !== listingId || admission.options.scope.destination !== destination) {
+      previousBinding.current = null;
+      setContactSource(null);
       setView({ snapshot: null });
       return;
     }
 
     const opened = openListingCheckpoint(admission, accountId, bindingIsCurrent);
     if (!opened) {
+      previousBinding.current = null;
+      setContactSource(null);
       setView({ snapshot: null });
       return;
     }
-    const { checkpoint } = opened;
+    const { checkpoint, sessionGeneration } = opened;
+    const binding = {
+      admission, accountId, owner, sessionGeneration,
+      scope: { ...admission.options.scope }, credential: admission.credential,
+    };
+    const previous = previousBinding.current;
+    const sameFlow = previous && previous.credential === binding.credential
+      && sameListingScope(previous.scope, binding.scope);
+    const sameSession = previous?.owner === owner && previous.accountId === accountId
+      && previous.sessionGeneration === sessionGeneration;
+    const handoff = previous?.accountId === null && accountId !== null;
+    if (!sameFlow || !(sameSession || handoff)) {
+      setContactSource(null);
+    }
+    previousBinding.current = binding;
     const { streamQuestion } = admission;
     const suspendAdmission = () => suspendedAdmissions.current.add(admission);
     const now = admission.options.now ?? Date.now;
@@ -72,7 +112,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
     let writeFailed = false;
 
     function publish() {
-      setView({ snapshot, writeFailed, unsavedTurn: Boolean(unsaved) });
+      setView({ snapshot, binding, writeFailed, unsavedTurn: Boolean(unsaved) });
     }
 
     function release() {
@@ -107,11 +147,13 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
         // the binding while its live-only draft is visible.
         suspendAdmission();
         controls.current = null;
+        previousBinding.current = null;
+        setContactSource(null);
         snapshot = null;
         unsaved = undefined;
         abort?.();
         clearTimeout(expiryTimer);
-        setView({ snapshot: null, draft });
+        setView({ snapshot: null, binding, draft });
       } else {
         suspend();
       }
@@ -156,12 +198,14 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
       }
     }
 
-    async function ask(questionLocale: AnonymousAllAILocale) {
-      if (abort || unsaved || !revalidate()) return;
+    async function ask(questionLocale: AnonymousAllAILocale, onBegin: (before: ListingSnapshot, ordinal: number) => void) {
+      if (abort || unsaved || !revalidate() || !snapshot) return;
+      const before = snapshot;
       const begun = accept({ type: 'begin-turn' });
       const turn = begun?.turns.at(-1);
       if (!turn) return;
       const { ordinal } = turn;
+      onBegin(before, ordinal);
       const controller = new AbortController();
       let answer = '';
       let oversized = false;
@@ -233,7 +277,8 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
 
     controls.current = {
       accept,
-      ask: questionLocale => void ask(questionLocale),
+      ask: (questionLocale, onBegin) => void ask(questionLocale, onBegin),
+      current: expected => expected === binding && revalidate() ? snapshot : null,
       retry: (interrupt) => {
         if (!unsaved) return;
         saveTerminal(interrupt ? { type: 'interrupt-turn', ordinal: unsaved.ordinal } : unsaved);
@@ -269,9 +314,59 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
     };
   }, [admission, accountId, destination, hydrated, isAuthenticated, listingId, owner]);
 
-  const { snapshot, draft, writeFailed, unsavedTurn } = view;
+  const { binding } = view;
+  const currentView = binding && hydrated && admission && binding.admission === admission
+    && binding.owner === owner && binding.accountId === accountId && admission.authOwner === owner
+    && binding.credential === admission.credential && sameListingScope(binding.scope, admission.options.scope)
+    && binding.scope.resourceId === listingId && binding.scope.destination === destination
+    ? view : { snapshot: null };
+  const { snapshot, draft, writeFailed, unsavedTurn } = currentView;
   const question = snapshot?.draft.question ?? draft ?? '';
-  const pending = snapshot?.turns.at(-1)?.result.kind === 'pending';
+  const lastTurn = snapshot?.turns.at(-1);
+  const pending = lastTurn?.result.kind === 'pending';
+  const supplied = admission?.sellerContact;
+  const adapter = snapshot && binding && receiptOwner && supplied?.receipts === receiptOwner
+    && supplied.accountId === accountId && (accountId === null || supplied.scope.accountId === accountId)
+    && supplied.scope.sessionGeneration === binding.sessionGeneration
+    && sameListingScope(supplied.scope, binding.scope) ? supplied : null;
+  const receipts = adapter?.receipts;
+  const receiptVersion = receipts?.getVersion ?? inactiveVersion;
+  useSyncExternalStore(receipts?.subscribe ?? subscribeInactive, receiptVersion, receiptVersion);
+
+  useLayoutEffect(() => {
+    if (!adapter || adapter.accountId === null || !binding) return;
+    const current = controls.current?.current(binding);
+    if (current) void adapter.receipts.refresh(matchedListingDraft(current, adapter.scope));
+  }, [adapter, binding]);
+
+  const retainedDrafts = snapshot && receipts ? receipts.retainedDrafts(snapshot.draftRevision) : [];
+  const retained = contactSource?.kind === 'retained'
+    ? retainedDrafts.find(({ question }) => question.id === contactSource.id) : undefined;
+  const turn = contactSource?.kind === 'turn' ? snapshot?.turns[contactSource.ordinal - 1] : undefined;
+  const target = adapter && snapshot && contactSource && (
+    contactSource.kind === 'draft' ? { kind: 'draft', draft: matchedListingDraft(snapshot, adapter.scope) } as const
+      : turn ? { kind: 'turn', ordinal: turn.ordinal, text: turn.question } as const
+        : retained ? { ...retained, kind: 'retained' } as const : null
+  );
+  const targetKey = target?.kind === 'draft' ? target.draft.question.id
+    : target?.kind === 'turn' ? `turn:${target.ordinal}`
+      : target ? `retained:${target.question.id}` : undefined;
+
+  function stillSelected() {
+    const current = binding && controls.current?.current(binding);
+    if (!current || !target) return false;
+    if (target.kind === 'draft') {
+      return current.draftRevision === target.draft.question.draftRevision && current.draft.question === target.draft.text;
+    }
+    return target.kind === 'turn' && current.turns[target.ordinal - 1]?.question === target.text;
+  }
+
+  function askAllAI() {
+    controls.current?.ask(locale, (before, ordinal) => {
+      if (adapter) adapter.receipts.promote(matchedListingDraft(before, adapter.scope).question, ordinal);
+      setContactSource(source => source?.kind === 'draft' ? { kind: 'turn', ordinal } : source);
+    });
+  }
   return (
     <section className="rounded-xl border border-gray-200 p-6">
       <h3 id="ask-a-question" tabIndex={-1} className="scroll-mt-24 font-semibold text-gray-900 mb-3">Ask a Question</h3>
@@ -284,9 +379,12 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
         <ol aria-label="Private listing Q&A" aria-live="polite" className="max-h-80 overflow-y-auto mb-4 space-y-3">
           {snapshot.turns.map(({ ordinal, question, result }) => (
             <li key={ordinal} className="rounded-lg border border-gray-200 p-3 text-sm">
-              <p className="mb-2 whitespace-pre-wrap">{question}</p>
+              <p id={adapter ? `${contactId}-turn-${ordinal}` : undefined} className="mb-2 whitespace-pre-wrap">{question}</p>
               {result.kind === 'answered' && <AllAIMarkdown theme="light">{result.answer}</AllAIMarkdown>}
-              {result.kind === 'fallback' && <p>{resources.safeOutcomes[result.outcome]}</p>}
+              {result.kind === 'fallback' && (
+                <p>{adapter && (result.outcome === 'no_matches' || result.outcome === 'answer_unverified')
+                  ? contactCopy.noVerifiedAnswer : resources.safeOutcomes[result.outcome]}</p>
+              )}
               {result.kind === 'interrupted' && <p>allAI did not finish answering this question.</p>}
               {result.kind === 'failed' && <p>{resources.listingRecovery.retrievalUnavailable}</p>}
               {result.kind === 'pending' && !unsavedTurn && <p>{'Checking public information…'}</p>}
@@ -295,6 +393,11 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
                   onClick={() => controls.current?.accept({ type: 'recover-question', ordinal, draftRevision: snapshot.draftRevision })}>
                   Use this question
                 </button>
+              )}
+              {adapter && (
+                <button type="button" className="ml-3 mt-2 text-[#3F51B5] underline"
+                  aria-describedby={`${contactId}-turn-${ordinal}`}
+                  onClick={() => setContactSource({ kind: 'turn', ordinal })}>{contactCopy.contactAboutTurn}</button>
               )}
             </li>
           ))}
@@ -307,10 +410,31 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
         className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#3F51B5]"
       />
       {snapshot && (
-        <button type="button" disabled={pending || !question.trim()} onClick={() => controls.current?.ask(locale)}
+        <button type="button" disabled={pending || !question.trim()} onClick={askAllAI}
           className="mt-3 w-full rounded-lg bg-[#3F51B5] px-4 py-2.5 text-sm font-medium text-white disabled:opacity-50">
           Ask allAI
         </button>
+      )}
+      {adapter && (
+        <button type="button" className="mt-3 w-full rounded-lg border border-[#3F51B5] px-4 py-2.5 text-sm font-medium text-[#3F51B5]"
+          onClick={() => setContactSource(question.trim() || !lastTurn ? { kind: 'draft' } : { kind: 'turn', ordinal: lastTurn.ordinal })}>
+          {contactCopy.contact}
+        </button>
+      )}
+      {!!retainedDrafts.length && (
+        <ul className="mt-3 space-y-3">
+          {retainedDrafts.map(({ question, text }) => (
+            <li key={question.id} className="rounded-lg border border-gray-200 p-3 text-sm">
+              <p id={`${contactId}-draft-${question.draftRevision}`} className="whitespace-pre-wrap break-words">{text}</p>
+              <button type="button" className="mt-2 text-[#3F51B5] underline" aria-describedby={`${contactId}-draft-${question.draftRevision}`}
+                onClick={() => setContactSource({ kind: 'retained', id: question.id })}>{contactCopy.viewContactStatus}</button>
+            </li>
+          ))}
+        </ul>
+      )}
+      {adapter && target && (
+        <ListingSellerContact key={targetKey} id={contactId} adapter={adapter} target={target}
+          locale={locale} stillSelected={stillSelected} />
       )}
       {writeFailed && <p role="alert" className="mt-2 text-sm text-gray-700">Your last change could not be saved.</p>}
       {unsavedTurn && (

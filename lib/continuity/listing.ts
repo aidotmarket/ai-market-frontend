@@ -3,6 +3,7 @@
 import { createContext } from 'react';
 import type { AnonymousAllAILocale, AnonymousSafeOutcome } from '@/lib/i18n/anonymous-allai';
 import { clearRetiredCheckpoint, openCheckpoint, type CheckpointOptions, type FlowScope } from './checkpoint';
+import type { ListingContactAdapter } from './listing-contact';
 
 type ListingScope = Extract<FlowScope, { kind: 'listing' }>;
 type ListingQuestionResponse = { body: ReadableStream<Uint8Array> } | { outcome: AnonymousSafeOutcome };
@@ -13,6 +14,7 @@ export type ListingAdmission = {
   credential: string;
   key: Uint8Array;
   authOwner: number;
+  sellerContact?: ListingContactAdapter;
   /** Map recognized pre-stream refusals to safe outcome codes. The provider owns server-side writer fencing. */
   streamQuestion: (question: string, locale: AnonymousAllAILocale, signal: AbortSignal) => Promise<ListingQuestionResponse>;
 };
@@ -24,6 +26,7 @@ export const ListingContinuity = createContext<ListingAdmission | null | undefin
 export function openListingCheckpoint(admission: ListingAdmission, accountId: string | null, isCurrentBinding: () => boolean) {
   const { options, operation, credential, key } = admission;
   let opening = true;
+  let sessionGeneration = '';
   const scopedOptions: CheckpointOptions = {
     ...options,
     authorization(scope, selector) {
@@ -31,6 +34,7 @@ export function openListingCheckpoint(admission: ListingAdmission, accountId: st
       if (decision.status === 'active') {
         if (!opening && accountId !== null && decision.accountId !== accountId) return decision;
         if (!isCurrentBinding() || decision.accountId !== accountId) return { status: 'unavailable' };
+        if (opening) sessionGeneration = decision.sessionGeneration;
       }
       return decision;
     },
@@ -48,13 +52,13 @@ export function openListingCheckpoint(admission: ListingAdmission, accountId: st
   if (restored.status === 'active' && restored.snapshot.kind === 'listing' && restored.snapshot.accountId !== undefined) {
     if (restored.snapshot.accountId === accountId) {
       opening = false;
-      return { checkpoint, snapshot: restored.snapshot };
+      return { checkpoint, snapshot: restored.snapshot, sessionGeneration };
     }
     if (restored.snapshot.accountId === null && accountId !== null) {
       const bound = checkpoint.accept({ type: 'bind-listing', accountId });
       if (bound.status === 'accepted' && bound.snapshot.kind === 'listing') {
         opening = false;
-        return { checkpoint, snapshot: bound.snapshot };
+        return { checkpoint, snapshot: bound.snapshot, sessionGeneration };
       }
     }
   }
