@@ -839,12 +839,16 @@ describe('connector checkout handoff and domain purchase', () => {
       expect(window.location.pathname + window.location.search).toBe(currentPath);
 
       const replay = sessionStorage.getItem(checkoutReplayKey('buyer-1', props.listingId));
-      if (enabled && detail.code !== 'CHECKOUT_REVIEW_REQUIRED') expect(replay).toContain('Ada Buyer');
-      else expect(replay).toBeNull();
+      if (enabled && detail.code !== 'CHECKOUT_REVIEW_REQUIRED') {
+        expect(JSON.parse(replay!)).toEqual({
+          blockedCode: detail.code,
+          checkoutRequestId: vi.mocked(createCheckout).mock.calls[0][3]?.checkoutRequestId,
+        });
+      } else expect(replay).toBeNull();
 
       if (detail.code === 'CHECKOUT_REVIEW_REQUIRED') {
         view.rerender(<ToastProvider><BuyButton {...props} versionId="current-version" /></ToastProvider>);
-        const authority = screen.getByRole<HTMLInputElement>('checkbox', { name: 'Confirm licence authority' });
+        const authority = await screen.findByRole<HTMLInputElement>('checkbox', { name: 'Confirm licence authority' });
         await waitFor(() => expect(authority.disabled).toBe(false));
         expect(authority.checked).toBe(false);
         expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Accept and continue to payment' }).disabled).toBe(true);
@@ -852,6 +856,40 @@ describe('connector checkout handoff and domain purchase', () => {
       }
     });
   });
+
+  it.each(orderRefusals.filter(({ label }) => label === 'My Purchases'))(
+    'keeps $detail.code blocked across version changes and remounts',
+    async ({ detail, message }) => {
+      vi.mocked(createCheckout).mockRejectedValue(error(409, detail));
+      const view = await accept();
+      await screen.findByRole('link', { name: 'My Purchases' });
+      const assertBlocked = () => {
+        expect(screen.getByRole('link', { name: 'My Purchases' }).getAttribute('href')).toBe('/dashboard/orders');
+        expect(screen.getByRole('alert').textContent).toContain(message);
+        expect(screen.queryByText(/checkout is processing/i)).toBeNull();
+        expect(screen.queryByRole('button', { name: /retry checkout|continue to payment/i })).toBeNull();
+        expect(createCheckout).toHaveBeenCalledOnce();
+      };
+
+      view.unmount();
+      const restored = await renderBuyer(<ToastProvider><BuyButton {...props} licenseDetails={undefined} /></ToastProvider>);
+      assertBlocked();
+
+      for (const change of [{ versionId: 'current-version' }, { listingId: 'another-listing' }]) {
+        restored.rerender(<ToastProvider><BuyButton {...props} {...change} /></ToastProvider>);
+        const authority = await screen.findByRole<HTMLInputElement>('checkbox', { name: 'Confirm licence authority' });
+        await waitFor(() => expect(authority.disabled).toBe(false));
+        expect(authority.checked).toBe(false);
+        const continueToPayment = screen.getByRole<HTMLButtonElement>('button', { name: 'Accept and continue to payment' });
+        expect(continueToPayment.disabled).toBe(true);
+        completeAcceptanceForm();
+        await waitFor(() => expect(continueToPayment.disabled).toBe(false));
+        restored.rerender(<ToastProvider><BuyButton {...props} licenseDetails={undefined} /></ToastProvider>);
+        await screen.findByRole('link', { name: 'My Purchases' });
+        assertBlocked();
+      }
+    },
+  );
 
   it('blocks another payment attempt after a canonical checkout refusal without a licence form', async () => {
     vi.stubEnv('NEXT_PUBLIC_CHECKOUT_DOMAIN_SERVICE_ENABLED', 'false');

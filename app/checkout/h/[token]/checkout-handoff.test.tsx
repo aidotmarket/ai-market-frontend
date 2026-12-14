@@ -215,6 +215,53 @@ it.each(['SELLER_PAYOUT_READINESS_UNKNOWN', 'SELLER_PAYOUT_NOT_READY', 'REFERENC
   expect(listingLink.getAttribute('data-prefetch')).toBe('false');
   expect(screen.getByRole('alert').textContent).toContain('Checkout is blocked'); expect(mocks.buy).not.toHaveBeenCalled();
 });
+function staleOrderRefusal() {
+  const error = new AxiosError('stale order');
+  error.response = { status: 409, data: { detail: { code: 'STALE_ORDER_NEEDS_RECONCILIATION' } },
+    statusText: 'Conflict', headers: {}, config: {} as never };
+  return error;
+}
+
+it.each(['initial inspection', 'status refresh', 'expiry recheck'] as const)('shows My Purchases on a stale-order refusal during %s', async mode => {
+  const key = checkoutReplayKey('owner', 'listing', 'version', mocks.token);
+  const unrelated = checkoutReplayKey('another-owner', 'listing', 'version', mocks.token);
+  const acceptance = { accept_license_sha256: license.sha256, accept_covenant_sha256: license.covenant_sha256,
+    accept_rider_sha256: null, authority_confirmed: true as const, typed_name: 'Synthetic Buyer',
+    signer_title: 'Director', business_legal_name: 'Synthetic Ltd', jurisdiction: 'GB' };
+  saveCheckoutReplay(key, { acceptance });
+  saveCheckoutReplay(unrelated, { acceptance });
+
+  if (mode === 'status refresh') {
+    mocks.realBuy = true;
+    mocks.get.mockResolvedValueOnce({ ...handoff, status: 'consumed', checkout_status: 'provider_unknown' });
+  } else if (mode === 'expiry recheck') {
+    vi.useFakeTimers();
+    mocks.get.mockResolvedValueOnce({ ...handoff, expires_at: new Date(Date.now() + 1000).toISOString() });
+  }
+  mocks.get.mockRejectedValue(staleOrderRefusal());
+
+  await act(async () => { render(<CheckoutHandoffReview />); });
+  if (mode === 'status refresh') {
+    await screen.findByRole('button', { name: 'Retry checkout' });
+    fireEvent.click(screen.getByRole('button', { name: 'Check checkout status' }));
+  }
+  if (mode === 'expiry recheck') await act(async () => { await vi.advanceTimersByTimeAsync(1001); });
+
+  const purchases = mode === 'expiry recheck'
+    ? screen.getByRole('link', { name: 'My Purchases' })
+    : await screen.findByRole('link', { name: 'My Purchases' });
+  expect(purchases.getAttribute('href')).toBe('/dashboard/orders');
+  expect(screen.getByRole('alert').textContent).toMatch(/earlier order needs to be checked/i);
+  expect(screen.queryByText('Human licence and authority form')).toBeNull();
+  expect(screen.queryByText(/checkout is processing/i)).toBeNull();
+  expect(screen.queryByRole('button', { name: /retry checkout|check checkout status/i })).toBeNull();
+  expect(screen.queryByRole('link', { name: 'Continue to payment' })).toBeNull();
+  expect(sessionStorage.getItem(key)).toBeNull();
+  expect(sessionStorage.getItem(unrelated)).toBe(JSON.stringify({ acceptance }));
+  expect(mocks.get).toHaveBeenCalledTimes(mode === 'initial inspection' ? 1 : 2);
+  expect(mocks.create).not.toHaveBeenCalled();
+});
+
 it('keeps the new route inert when the flag is off', () => {
   vi.stubEnv('NEXT_PUBLIC_CHECKOUT_DOMAIN_SERVICE_ENABLED', 'false');
   expect(() => Page()).toThrow('NOT_FOUND'); expect(mocks.notFound).toHaveBeenCalledOnce();

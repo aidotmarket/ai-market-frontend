@@ -1,15 +1,15 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
-import { checkoutReplayKey, clearCheckoutReplay, readCheckoutReplay } from '@/lib/checkout-replay';
+import { checkoutReplayKey, clearCheckoutReplay, discardHandoffCheckoutAcceptance, readCheckoutReplay } from '@/lib/checkout-replay';
 import { useSessionGeneration } from '@/hooks/useSessionGeneration';
 import { useParams } from 'next/navigation';
 import { useAuthStore } from '@/store/auth';
 import { getCheckoutHandoff, type CheckoutHandoff } from '@/api/checkout';
 import { getListing } from '@/api/listings';
 import BuyButton, { parseCheckoutRefusal } from '@/components/BuyButton';
-import { checkoutDomainEnabled, paymentUrl, validHandoffToken } from '@/lib/checkout-domain';
+import { checkoutDomainEnabled, checkoutOrderRefusalCode, paymentUrl, validHandoffToken } from '@/lib/checkout-domain';
 import { isListingLicenseDetails } from '@/lib/listingLicense';
 import type { ListingDetail } from '@/types';
 import { AxiosError } from 'axios';
@@ -27,6 +27,16 @@ export default function CheckoutHandoffReview() {
   const [expiryCheck, setExpiryCheck] = useState<{ identity: string; failed: boolean } | null>(null);
   const [purchaseStarted, setPurchaseStarted] = useState<string | null>(null);
   const [now, setNow] = useState(() => Date.now());
+  const buyerId = user?.id;
+  const applyOrderRefusal = useCallback((cause: unknown) => {
+    if (!checkoutOrderRefusalCode(cause) || !buyerId) return false;
+    discardHandoffCheckoutAcceptance(buyerId, token);
+    setReview(null);
+    setExpiryCheck(null);
+    setPurchaseStarted(null);
+    setError({ identity, cause });
+    return true;
+  }, [buyerId, token, identity]);
   useEffect(() => {
     if (!enabled || !valid || !hydrated || isLoading || !accessToken || !user) return;
     let active = true;
@@ -44,9 +54,11 @@ export default function CheckoutHandoffReview() {
       if (active) {
         setNow(Date.now()); setReview({ identity, handoff, listing });
       }
-    }).catch(cause => { if (active) setError({ identity, cause }); });
+    }).catch(cause => {
+      if (active && !applyOrderRefusal(cause)) setError({ identity, cause });
+    });
     return () => { active = false; };
-  }, [enabled, valid, hydrated, isLoading, accessToken, user, token, identity, reload]);
+  }, [enabled, valid, hydrated, isLoading, accessToken, user, token, identity, reload, applyOrderRefusal]);
   const data = review?.identity === identity ? review : null;
   const failure = error?.identity === identity ? error : null;
   useEffect(() => {
@@ -71,12 +83,12 @@ export default function CheckoutHandoffReview() {
           setReview({ ...data, handoff });
           setExpiryCheck(null);
         }
-      } catch {
-        if (active) setExpiryCheck({ identity, failed: true });
+      } catch (cause) {
+        if (active && !applyOrderRefusal(cause)) setExpiryCheck({ identity, failed: true });
       }
     }, Math.min(remaining, 2_147_483_647));
     return () => { active = false; clearTimeout(timer); };
-  }, [data, identity, token]);
+  }, [data, identity, token, applyOrderRefusal]);
   const path = `/checkout/h/${token}`;
   const status = (failure?.cause as { response?: { status?: number } })?.response?.status;
   const refusal = failure?.cause instanceof AxiosError ? parseCheckoutRefusal(failure.cause) : null;
@@ -84,8 +96,8 @@ export default function CheckoutHandoffReview() {
   if (!enabled || !valid) content = <><h1>Checkout link unavailable</h1><p>Return to the listing to review checkout.</p></>;
   else if (!hydrated || isLoading) content = <p role="status">Loading checkout…</p>;
   else if (!user || !accessToken || status === 401) content = <><h1>Review checkout</h1><Link href={`/login?redirect=${encodeURIComponent(path)}`} prefetch={false}>Sign in to review checkout</Link></>;
-  else if (failure && (!data || status === 403 || status === 404)) content = <><h1>Checkout link unavailable</h1><p role="alert">{refusal?.message || 'Return to the listing or try again later.'}</p>
-    {refusal?.webPath && <Link href={refusal.webPath} prefetch={refusal.webPath.startsWith('/listings/') ? false : undefined}>Review listing</Link>}</>;
+  else if (failure && (!data || refusal?.orderAction || status === 403 || status === 404)) content = <><h1>Checkout link unavailable</h1><p role="alert">{refusal?.message || 'Return to the listing or try again later.'}</p>
+    {refusal?.webPath && <Link href={refusal.webPath} prefetch={refusal.webPath.startsWith('/listings/') ? false : undefined}>{refusal.linkLabel ?? 'Review listing'}</Link>}</>;
   else if (!data) content = <p role="status">Loading checkout…</p>;
   else {
     const { handoff, listing } = data;
@@ -118,7 +130,7 @@ export default function CheckoutHandoffReview() {
           disabledReason={(expiryCheck?.identity === identity ? 'Checking checkout status before starting a purchase.' : undefined) || listing.purchase_hold_reason || (!listing.purchasable ? 'This listing is currently unavailable for purchase.' : undefined)} /></>;
     }
   }
-  return <main className="mx-auto max-w-xl space-y-6 px-6 py-12">{failure && data && status !== 401 && status !== 403 && status !== 404
+  return <main className="mx-auto max-w-xl space-y-6 px-6 py-12">{failure && data && !refusal?.orderAction && status !== 401 && status !== 403 && status !== 404
     && <p role="alert">Could not refresh checkout status. Retry the status check.</p>}
     {expiryCheck?.identity === identity && <div role={expiryCheck.failed ? 'alert' : 'status'}>
     {expiryCheck.failed ? 'Could not check checkout status. Retry the status check.' : 'Checking checkout status…'}

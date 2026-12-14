@@ -38,15 +38,16 @@ export function checkoutErrorCode(error: unknown): string | undefined {
   if (detail && typeof detail === 'object' && 'code' in detail && typeof detail.code === 'string') return detail.code;
 }
 
+export type CheckoutOrderBlockCode = 'STALE_ORDER_NEEDS_RECONCILIATION' | 'CHECKOUT_ALREADY_IN_PROGRESS';
+
+export function isCheckoutOrderBlock(code: unknown): code is CheckoutOrderBlockCode {
+  return code === 'STALE_ORDER_NEEDS_RECONCILIATION' || code === 'CHECKOUT_ALREADY_IN_PROGRESS';
+}
+
 export function checkoutOrderRefusalCode(error: unknown) {
   if ((error as { response?: { status?: number } })?.response?.status !== 409) return;
   const code = checkoutErrorCode(error);
-  switch (code) {
-    case 'STALE_ORDER_NEEDS_RECONCILIATION':
-    case 'CHECKOUT_REVIEW_REQUIRED':
-    case 'CHECKOUT_ALREADY_IN_PROGRESS':
-      return code;
-  }
+  if (isCheckoutOrderBlock(code) || code === 'CHECKOUT_REVIEW_REQUIRED') return code;
 }
 
 /** Only explicit domain outcomes can release a possibly reserved purchase claim. */
@@ -58,7 +59,7 @@ export function checkoutOutcome(error: unknown): 'retry' | 'auth' | 'operator' |
   if (status === 401 || status === 403) return 'auth';
   const orderRefusal = checkoutOrderRefusalCode(error);
   if (orderRefusal) {
-    // Keep the accepted claim for an existing order. Fresh review supersedes the old consent.
+    // The request may have an existing claim. Neither refusal authorizes a replay.
     return orderRefusal === 'CHECKOUT_REVIEW_REQUIRED' ? 'rejected' : 'order-blocked';
   }
   if (code === 'CHECKOUT_OPERATOR_RECONCILIATION_REQUIRED') return 'operator';

@@ -7,7 +7,7 @@ import Link from 'next/link';
 import { useAuthStore } from '@/store/auth';
 import { useToast } from '@/components/Toast';
 import { createCheckout, type DomainCheckoutOptions } from '@/api/checkout';
-import { checkoutBlock, checkoutDestination, checkoutDomainEnabled, checkoutErrorCode, checkoutOrderRefusalCode, checkoutOutcome, checkoutWebPath, paymentUrl } from '@/lib/checkout-domain';
+import { checkoutBlock, checkoutDestination, checkoutDomainEnabled, checkoutErrorCode, checkoutOrderRefusalCode, checkoutOutcome, checkoutWebPath, isCheckoutOrderBlock, paymentUrl } from '@/lib/checkout-domain';
 import { getMyOrders } from '@/api/orders';
 import { formatPrice } from '@/lib/format';
 import { validateRedirect } from '@/lib/redirect';
@@ -81,18 +81,21 @@ export default function BuyButton({
   const requestIdentity = checkoutReplayKey(user?.id || '', listingId, versionId, checkoutContext?.handoffToken);
   // Only committed context changes retire work; object/token refresh and field edits do not.
   const visitContext = JSON.stringify([requestIdentity, isAuthenticated, isOwner, domainEnabled, getTermsPartyContext(user)]);
-  const checkoutVisit = useRef<{ context: string } | null>(null);
+  const checkoutVisit = useRef<{ context: string; orderRefused: boolean } | null>(null);
   const acceptedRequest = useRef<{ identity: string; acceptance: LicenseAcceptanceFields; options: DomainCheckoutOptions } | null>(null);
   const [processingIdentity, setProcessingIdentity] = useState<string | null>(null);
+  const [blockedReplay, setBlockedReplay] = useState<{ identity: string; refusal: CheckoutRefusal } | null>(null);
+  const restoredRefusal = domainEnabled && blockedReplay?.identity === requestIdentity ? blockedReplay.refusal : null;
   const inflightRef = useRef<string | null>(null);
   const { ensureTermsAccepted, TermsGatePrompt, checkingTerms } = useTermsGate('buyer', { actionContextKey: visitContext });
 
   useLayoutEffect(() => {
     // A fresh object on every setup prevents StrictMode cleanup/setup from reviving work.
-    const visit = { context: visitContext };
+    const visit = { context: visitContext, orderRefused: false };
     checkoutVisit.current = visit;
     inflightRef.current = null;
     setLoading(false);
+    setAuthorityConfirmed(false);
     setCheckoutRefusal(null);
     return () => { checkoutVisit.current = null; };
   }, [visitContext]);
@@ -115,7 +118,9 @@ export default function BuyButton({
     setCheckoutRefusal(null);
     if (!domainEnabled || !isAuthenticated || !user?.id) return;
     const replay = readCheckoutReplay(requestIdentity, !!checkoutContext?.handoffToken);
-    if (replay) {
+    if (replay && 'blockedCode' in replay) {
+      setBlockedReplay({ identity: requestIdentity, refusal: orderCheckoutRefusal(replay.blockedCode) });
+    } else if (replay) {
       acceptedRequest.current = { identity: requestIdentity, acceptance: replay.acceptance,
         options: checkoutContext?.handoffToken ? { handoffToken: checkoutContext.handoffToken } : { checkoutRequestId: replay.checkoutRequestId! } };
       setProcessingIdentity(requestIdentity);
@@ -190,7 +195,7 @@ export default function BuyButton({
   const startCheckout = async () => {
     const visit = checkoutVisit.current;
     const isCurrent = () => visit !== null && checkoutVisit.current === visit;
-    if (!isCurrent() || visit?.context !== visitContext) return;
+    if (!isCurrent() || visit?.context !== visitContext || visit.orderRefused || restoredRefusal) return;
     if (recoveryOnly && acceptedRequest.current?.identity !== requestIdentity) return;
     if (disabledReason && !(domainEnabled && acceptedRequest.current?.identity === requestIdentity)) return;
     // Dedupe guard: ignore if same listing checkout is in-flight
@@ -251,7 +256,18 @@ export default function BuyButton({
       if (err instanceof AxiosError) {
         const refusal = parseCheckoutRefusal(err, domainEnabled, window.location.pathname);
         setCheckoutRefusal(refusal);
-        if (refusal.orderAction === 'review') setAuthorityConfirmed(false);
+        if (refusal.orderAction) {
+          visit.orderRefused = true;
+          setAuthorityConfirmed(false);
+        }
+        if (outcome === 'order-blocked' && isCheckoutOrderBlock(refusal.code)) {
+          const checkoutRequestId = acceptedRequest.current?.options.checkoutRequestId;
+          // Keep the claim identity for recovery without retaining reusable consent.
+          saveCheckoutReplay(requestIdentity, { blockedCode: refusal.code, checkoutRequestId });
+          acceptedRequest.current = null;
+          setProcessingIdentity(null);
+          setBlockedReplay({ identity: requestIdentity, refusal });
+        }
         if (outcome === 'terminal' || outcome === 'rejected') {
           clearCheckoutReplay(requestIdentity);
           acceptedRequest.current = null;
@@ -271,7 +287,7 @@ export default function BuyButton({
 
   const handleBuy = async () => {
     const visit = checkoutVisit.current;
-    if (!visit || visit.context !== visitContext) return;
+    if (!visit || visit.context !== visitContext || visit.orderRefused || restoredRefusal) return;
     setCheckoutRefusal(null);
     await ensureTermsAccepted(() => {
       if (checkoutVisit.current === visit) return startCheckout();
@@ -288,14 +304,15 @@ export default function BuyButton({
     /^[A-Za-z]{2}$/.test(jurisdiction.trim()) && authorityConfirmed
   );
 
-  if (checkoutRefusal?.orderAction) return (
+  const orderRefusal = restoredRefusal ?? checkoutRefusal;
+  if (orderRefusal?.orderAction) return (
     <div role="alert" className="rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-800">
-      <p>{checkoutRefusal.message}</p>
-      {checkoutRefusal.orderAction === 'review' ? (
+      <p>{orderRefusal.message}</p>
+      {orderRefusal.orderAction === 'review' ? (
         // A full navigation also refreshes the listing when its URL has not changed.
         <a href={`/listings/${encodeURIComponent(slug || listingId)}`} className="mt-2 inline-block font-medium underline">Review the current listing</a>
-      ) : (
-        <Link href="/dashboard/orders" className="mt-2 inline-block font-medium underline">My Purchases</Link>
+      ) : orderRefusal.webPath && (
+        <Link href={orderRefusal.webPath} className="mt-2 inline-block font-medium underline">{orderRefusal.linkLabel}</Link>
       )}
     </div>
   );
@@ -446,20 +463,23 @@ function legalIdentityConflictMessage(sources: unknown): string {
     : 'Your legal name or country differs between your account records. Use the same name, or update your legal details.';
 }
 
+function orderCheckoutRefusal(code: NonNullable<ReturnType<typeof checkoutOrderRefusalCode>>): CheckoutRefusal {
+  const messages = {
+    STALE_ORDER_NEEDS_RECONCILIATION: 'An earlier order needs to be checked before checkout can continue. Check its status in My Purchases.',
+    CHECKOUT_REVIEW_REQUIRED: 'Return to the current listing to review the latest terms and accept them again before continuing.',
+    CHECKOUT_ALREADY_IN_PROGRESS: 'A checkout is already in progress for this listing. Check its status in My Purchases.',
+  };
+  return code === 'CHECKOUT_REVIEW_REQUIRED'
+    ? { code, message: messages[code], blocked: true, orderAction: 'review' }
+    : { code, message: messages[code], blocked: true, orderAction: 'purchases', webPath: '/dashboard/orders', linkLabel: 'My Purchases' };
+}
+
 export function parseCheckoutRefusal(error: AxiosError, domainEnabled = checkoutDomainEnabled(), currentPath?: string): CheckoutRefusal {
   const data = error.response?.data as { detail?: unknown } | undefined;
   const detail = data?.detail;
   if (isLegacyActionAuthError(error)) return { code: checkoutErrorCode(error) || 'REAUTH_REQUIRED', message: ACTION_AUTH_REFRESH };
   const orderCode = checkoutOrderRefusalCode(error);
-  if (orderCode) {
-    const messages = {
-      STALE_ORDER_NEEDS_RECONCILIATION: 'An earlier order needs to be checked before checkout can continue. Check its status in My Purchases.',
-      CHECKOUT_REVIEW_REQUIRED: 'Return to the current listing to review the latest terms and accept them again before continuing.',
-      CHECKOUT_ALREADY_IN_PROGRESS: 'A checkout is already in progress for this listing. Check its status in My Purchases.',
-    };
-    return { code: orderCode, message: messages[orderCode], blocked: true,
-      orderAction: orderCode === 'CHECKOUT_REVIEW_REQUIRED' ? 'review' : 'purchases' };
-  }
+  if (orderCode) return orderCheckoutRefusal(orderCode);
   if (domainEnabled) {
     const outcome = checkoutOutcome(error);
     if (outcome === 'auth') return { code: checkoutErrorCode(error) || 'FIRST_PARTY_SESSION_REQUIRED',
