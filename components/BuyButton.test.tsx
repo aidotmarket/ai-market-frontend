@@ -329,7 +329,7 @@ describe('BuyButton licence acceptance', () => {
     const {covenant_version: omitted, ...unverifiable} = verifiedLicense;
     void omitted;
     await renderBuyer(<ToastProvider><BuyButton listingId="listing-1" slug="listing" price={20} pricingType="one_time" licenseDetails={unverifiable}/></ToastProvider>);
-    await screen.findByText('Could not verify — do not accept');
+    await screen.findByText('We couldn’t verify the licence.');
     expect((screen.getByRole('checkbox', {name:'Confirm licence authority'}) as HTMLInputElement).disabled).toBe(true);
     expect((screen.getByRole('button', {name:'Accept and continue to payment'}) as HTMLButtonElement).disabled).toBe(true);
     expect(createCheckout).not.toHaveBeenCalled();
@@ -366,7 +366,7 @@ describe('BuyButton licence acceptance', () => {
     await renderBuyer(<ToastProvider><BuyButton listingId="listing-1" slug="listing" price={20} pricingType="one_time" licenseDetails={verifiedLicense} /></ToastProvider>);
     completeAcceptanceForm();
 
-    await waitFor(() => expect(screen.getAllByText('Fetched bytes match the server hash')).toHaveLength(2));
+    await screen.findByText('Verified licence');
     completeAcceptanceForm();
     expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual([
       '/licenses/standard/1.0/ai-training?download=1',
@@ -391,7 +391,7 @@ describe('BuyButton licence acceptance', () => {
     try {
       await renderBuyer(<ToastProvider><BuyButton listingId="listing-1" slug="listing" price={20} pricingType="one_time" licenseDetails={verifiedLicense} /></ToastProvider>);
       completeAcceptanceForm();
-      await waitFor(() => expect(screen.getAllByText('Fetched bytes match the server hash')).toHaveLength(2));
+      await screen.findByText('Verified licence');
     completeAcceptanceForm();
       fireEvent.click(screen.getByRole('button', { name: 'Accept and continue to payment' }));
 
@@ -418,8 +418,8 @@ describe('BuyButton licence acceptance', () => {
   });
 
   it.each([
-    ['byte mismatch', async () => documentResponse('tampered licence bytes\n'), 'Hash mismatch — do not accept'],
-    ['fetch failure', async () => { throw new Error('network unavailable'); }, 'Could not verify — do not accept'],
+    ['byte mismatch', async () => documentResponse('tampered licence bytes\n'), 'We couldn’t confirm that the licence documents match the seller’s signed terms.'],
+    ['fetch failure', async () => { throw new Error('network unavailable'); }, 'We couldn’t verify the licence.'],
   ])('keeps acceptance disabled on %s', async (_case, licenseFetch, expectedStatus) => {
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => String(input).includes('marketplace-listing')
       ? documentResponse('Exact covenant text\n')
@@ -429,7 +429,12 @@ describe('BuyButton licence acceptance', () => {
     completeAcceptanceForm();
 
     await waitFor(() => expect(screen.getByText(expectedStatus)).not.toBeNull());
-    expect((screen.getByRole('button', { name: 'Accept and continue to payment' }) as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.queryByText('Verified licence')).toBeNull();
+    expect((screen.getByRole('checkbox', { name: 'Confirm licence authority' }) as HTMLInputElement).disabled).toBe(true);
+    const buy = screen.getByRole('button', { name: 'Accept and continue to payment' }) as HTMLButtonElement;
+    expect(buy.disabled).toBe(true);
+    fireEvent.click(buy);
+    expect(createCheckout).not.toHaveBeenCalled();
   });
 
   it('shows both conflicting legal identities and the reconciliation link', () => {
@@ -551,8 +556,8 @@ describe('BuyButton licence acceptance', () => {
     )));
     try {
       await renderBuyer(<ToastProvider><BuyButton listingId="listing-1" slug="listing" price={20} pricingType="one_time" licenseDetails={await customLicense()} /></ToastProvider>);
-      await screen.findByText("Sign in to read and verify the seller's licence");
-      expect(screen.getAllByText('Fetched bytes match the server hash')).toHaveLength(2);
+      await screen.findByText("Sign in to verify the licence.");
+      expect(screen.queryByText('Verified licence')).toBeNull();
       const authority = screen.getByRole('checkbox', { name: 'Confirm licence authority' }) as HTMLInputElement;
       expect(authority.disabled).toBe(true);
       completeAcceptanceForm();
@@ -568,12 +573,13 @@ describe('BuyButton licence acceptance', () => {
   it('activates both custom document links using the exact authenticated, verified bytes', async () => {
     const { calls, fetchMock, createdBlobs, createObjectURL, revokeObjectURL, license, unmount, restore } = await renderCustom();
     try {
-      await waitFor(() => expect(screen.getAllByText('Fetched bytes match the server hash')).toHaveLength(3));
+      await screen.findByText('Verified licence');
       completeAcceptanceForm();
       expect(calls).toEqual(['/listings/listing-1/license-document?download=1']);
       expect(fetchMock).toHaveBeenCalledTimes(2);
-      const canonical = screen.getByRole('link', { name: '/api/v1/listings/listing-1/license-document' }) as HTMLAnchorElement;
-      const download = screen.getAllByRole('link', { name: 'Download exact document' })[0] as HTMLAnchorElement;
+      const download = screen.getByRole('link', { name: 'Download copy' }) as HTMLAnchorElement;
+      fireEvent.click(screen.getByRole('button', {name: 'Read licence'}));
+      const canonical = screen.getByRole('link', {name: 'Open in new tab'}) as HTMLAnchorElement;
       const activated: string[] = [];
       for (const link of [canonical, download]) {
         link.addEventListener('click', (event) => {
@@ -584,7 +590,6 @@ describe('BuyButton licence acceptance', () => {
       }
       expect(createObjectURL).toHaveBeenCalledTimes(1);
       expect(activated).toEqual([createObjectURL.mock.results[0].value, createObjectURL.mock.results[0].value]);
-      expect(canonical.textContent).toBe('/api/v1/listings/listing-1/license-document');
       expect(download.getAttribute('download')).toBe('custom-licence.txt');
       expect(document.querySelector('a[href*="/api/v1/"]')).toBeNull();
       const blob = createdBlobs.get(activated[0]);
@@ -599,7 +604,6 @@ describe('BuyButton licence acceptance', () => {
       expect(await sha256(new Uint8Array(bytes))).toBe(license.params.source_sha256);
       expect(await hashLicenseComponentBytes(new Uint8Array(bytes),{kind:'license',code:'custom',version:'1',params:license.params})).toBe(license.sha256);
       expect(document.querySelector('script')).toBeNull();
-      fireEvent.click(screen.getByRole('button',{name:'Read full licence'}));
       expect(screen.getByText(/<script>alert\(1\)<\/script>/).textContent).toContain('**bold**');
       fireEvent.keyDown(document,{key:'Escape'});
       expect((screen.getByRole('button', { name: 'Accept and continue to payment' }) as HTMLButtonElement).disabled).toBe(false);
@@ -611,9 +615,9 @@ describe('BuyButton licence acceptance', () => {
   it('downloads verified legacy PDF bytes with a .pdf filename', async () => {
     const {restore, createdBlobs, license} = await renderCustom(undefined, undefined, {}, true);
     try {
-      await waitFor(() => expect(screen.getAllByText('Fetched bytes match the server hash')).toHaveLength(3));
+      await screen.findByText('Verified licence');
       completeAcceptanceForm();
-      const download = screen.getAllByRole('link', {name: 'Download exact document'})[0] as HTMLAnchorElement;
+      const download = screen.getByRole('link', {name: 'Download copy'}) as HTMLAnchorElement;
       expect(download.getAttribute('download')).toBe('custom-licence.pdf');
       const blob = createdBlobs.get(download.href);
       expect(blob?.type).toBe('application/pdf');
@@ -625,6 +629,9 @@ describe('BuyButton licence acceptance', () => {
       }));
       expect(Array.from(pdfBytes)).toEqual(Array.from(legacyPdfBytes));
       expect(await sha256(pdfBytes)).toBe(license.params.source_sha256);
+      fireEvent.click(screen.getByRole('button', {name: 'Read licence'}));
+      expect(screen.getByLabelText('Full licence PDF').getAttribute('data')).toBe(download.href);
+      fireEvent.keyDown(document, {key: 'Escape'});
       expect((screen.getByRole('button', {name: 'Accept and continue to payment'}) as HTMLButtonElement).disabled).toBe(false);
     } finally { restore(); }
   });
@@ -636,9 +643,13 @@ describe('BuyButton licence acceptance', () => {
       'x-license-sha256': undefined,
     });
     try {
-      await waitFor(() => expect(screen.getByText('Hash mismatch — do not accept')).not.toBeNull());
+      await waitFor(() => expect(screen.getByText('We couldn’t confirm that the licence documents match the seller’s signed terms.')).not.toBeNull());
+      expect(screen.queryByRole('link', {name: 'Download copy'})).toBeNull();
+      fireEvent.click(screen.getByRole('button', {name: 'Read licence'}));
       expect(screen.queryByText(/<script>alert\(1\)<\/script>/)).toBeNull();
-      expect(screen.queryByRole('link', {name: '/api/v1/listings/listing-1/license-document'})).toBeNull();
+      expect(screen.queryByRole('link', {name: 'Open in new tab'})).toBeNull();
+      expect(document.querySelector('a[href*="/api/v1/"]')).toBeNull();
+      fireEvent.keyDown(document, {key: 'Escape'});
       expect((screen.getByRole('button', {name: 'Accept and continue to payment'}) as HTMLButtonElement).disabled).toBe(true);
       expect(createObjectURL).not.toHaveBeenCalled();
     } finally { restore(); }
@@ -661,7 +672,7 @@ describe('BuyButton licence acceptance', () => {
   ] as const)('refuses to render or accept custom text with %s', async (_label, headers) => {
     const {restore, createObjectURL} = await renderCustom(undefined, undefined, headers);
     try {
-      await waitFor(() => expect(screen.getByText('Hash mismatch — do not accept')).not.toBeNull());
+      await waitFor(() => expect(screen.getByText('We couldn’t confirm that the licence documents match the seller’s signed terms.')).not.toBeNull());
       expect(screen.queryByText(/<script>alert\(1\)<\/script>/)).toBeNull();
       expect((screen.getByRole('button', {name: 'Accept and continue to payment'}) as HTMLButtonElement).disabled).toBe(true);
       expect(createObjectURL).not.toHaveBeenCalled();
@@ -675,7 +686,7 @@ describe('BuyButton licence acceptance', () => {
   ] as const)('keeps acceptance disabled when %s has %s', async (kind, failure) => {
     const { restore } = await renderCustom(kind, failure);
     try {
-      await waitFor(() => expect(screen.getByText(failure === 'mismatch' ? 'Hash mismatch — do not accept' : 'Could not verify — do not accept')).not.toBeNull());
+      await waitFor(() => expect(screen.getByText(failure === 'mismatch' ? 'We couldn’t confirm that the licence documents match the seller’s signed terms.' : 'We couldn’t verify the licence.')).not.toBeNull());
       expect((screen.getByRole('button', { name: 'Accept and continue to payment' }) as HTMLButtonElement).disabled).toBe(true);
     } finally { restore(); }
   });
@@ -757,13 +768,13 @@ describe('SignedOutPurchase', () => {
 describe('one licence disclosure across purchase display states',()=>{
  beforeEach(()=>{vi.stubGlobal('fetch',vi.fn().mockResolvedValue(documentResponse('Licence text')));legalApi.getTermsAcceptanceStatus.mockResolvedValue({accepted:true});});
  afterEach(()=>{cleanup();vi.clearAllMocks();vi.unstubAllGlobals();useAuthStore.setState({isAuthenticated:false,user:null});});
- it.each(['signed out','buyer','purchased','disabled'])('shows one set of licence cards for %s',async state=>{
+ it.each(['signed out','buyer','purchased','disabled'])('shows one licence card for %s',async state=>{
   useAuthStore.setState({isAuthenticated:state!=='signed out'&&state!=='disabled',user:state==='signed out'||state==='disabled'?null:{id:'buyer-1'} as never});
   ordersApi.getMyOrders.mockResolvedValue(state==='purchased'?[{id:'order-1',listing_id:'listing-1',status:'fulfilled'}]:[]);
   await renderBuyer(<ToastProvider><BuyButton listingId="listing-1" slug="listing" price={25} pricingType="one_time" licenseDetails={structuredLicense} disabledReason={state==='disabled'?'Superseded version':undefined}/></ToastProvider>);
   if(state==='purchased')await screen.findByRole('link',{name:'Access Data'});
   expect(screen.getAllByRole('region',{name:'Licence terms'})).toHaveLength(1);
-  expect(screen.getAllByText('Licence summary — not the contract')).toHaveLength(1);
+  expect(screen.getAllByRole('heading', {name: 'ai.market Standard Data Licence v1.0'})).toHaveLength(1);
  });
 });
 

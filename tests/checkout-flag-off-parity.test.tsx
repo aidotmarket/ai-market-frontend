@@ -17,11 +17,12 @@ vi.mock('@/components/legal/VersionedTermsCopy', () => ({ useServedTermsVersion:
 
 // Frozen output of main 8074c2ca using the same props, mocks and jsdom origin.
 // Captured from its BuyButton and createCheckout; tests require no repository history.
+// The licence disclosure and verification prompt reflect the updated presentation.
 // Intl.DisplayNames country labels vary with Node's ICU release. Keep country
 // values, order and attributes in the parity check while excluding those labels.
 const stableMarkup = (markup: string) => markup.replace(/(<option value="[A-Z]{2}"[^>]*>)[^<]*(<\/option>)/g, '$1$2');
 afterEach(() => { vi.unstubAllEnvs(); mocks.post.mockReset(); });
-it.each([false, true])('matches origin/main 8074c2ca checkout markup with flag off, authenticated=%s', authenticated => {
+it.each([false, true])('matches checkout markup with the updated licence disclosure and flag off, authenticated=%s', authenticated => {
   vi.stubEnv('NEXT_PUBLIC_CHECKOUT_DOMAIN_SERVICE_ENABLED', 'false');
   mocks.authenticated = authenticated;
   const props = { listingId: 'listing', slug: 'data', price: 20, pricingType: 'one_time' };
