@@ -167,5 +167,7 @@ export function useTermsGate(acceptanceContext: TermsAcceptanceContext = 'buyer'
     );
   }, [acceptanceContext, hardGateOpen, promptContext, promptPrefill, promptVisit, requireAcceptance]);
 
-  return { ensureTermsAccepted, TermsGatePrompt, checkingTerms, termsAccepted };
+  const hasPendingAction = useCallback(() => Boolean(visitRef.current?.checking || visitRef.current?.pendingAction), []);
+
+  return { ensureTermsAccepted, TermsGatePrompt, checkingTerms, termsAccepted, hardGateOpen, hasPendingAction };
 }

@@ -14,7 +14,7 @@ vi.mock('@/api/checkout', () => ({ getCheckoutHandoff: mocks.get, createCheckout
 vi.mock('@/hooks/useListingOwnership', () => ({ useListingOwnership: () => ({ isOwner: false, checkingOwnership: false }) }));
 vi.mock('@/api/orders', () => ({ getMyOrders: async () => [] }));
 vi.mock('@/components/Toast', () => ({ useToast: () => ({ toast: vi.fn() }) }));
-vi.mock('@/components/legal/TermsGate', () => ({ useTermsGate: () => ({ ensureTermsAccepted: async (start: () => Promise<void>) => start(), TermsGatePrompt: () => null, checkingTerms: false }) }));
+vi.mock('@/components/legal/TermsGate', () => ({ useTermsGate: () => ({ ensureTermsAccepted: async (start: () => Promise<void>) => start(), TermsGatePrompt: () => null, checkingTerms: false, hardGateOpen: false, hasPendingAction: () => false }) }));
 vi.mock('@/components/legal/VersionedTermsCopy', () => ({ useServedTermsVersion: () => '1.2' }));
 vi.mock('@/components/ListingLicenseDisclosure', () => ({ default: ({ onVerificationChange }: { onVerificationChange: (verified: boolean) => void }) => <button onClick={() => onVerificationChange(true)}>Verify licence</button> }));
 vi.mock('@/api/listings', () => ({ getListing: mocks.listing }));

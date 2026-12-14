@@ -40,27 +40,128 @@ const license: ListingLicenseDetails = {
   code: 'standard', version: '1.0', params: { ai_training: true }, summary: [],
   full_text_url: '/synthetic', download_url: '/synthetic', sha256: 'a'.repeat(64), covenant_sha256: 'b'.repeat(64), rider_sha256: null,
 };
-function refusal() {
+function refusal(code = 'OWN_LISTING') {
   const error = new AxiosError('synthetic rejection');
-  error.response = { status: 400, data: { detail: { code: 'OWN_LISTING' } } } as never;
+  error.response = { status: 400, data: { detail: { code } } } as never;
   return error;
 }
-async function mount(domain: boolean) {
+async function mount(domain: boolean, initial = {}) {
   vi.stubEnv('NEXT_PUBLIC_CHECKOUT_DOMAIN_SERVICE_ENABLED', String(domain));
-  const ui = (extra = {}) => <StrictMode><BuyButton {...props} licenseDetails={domain ? license : undefined} {...extra} /></StrictMode>;
+  const ui = (extra = {}) => <StrictMode><BuyButton {...props} licenseDetails={domain ? license : undefined} {...initial} {...extra} /></StrictMode>;
   let view!: ReturnType<typeof render>;
   await act(async () => { view = render(ui()); });
   return { ...view, change: async (extra = {}) => { await act(async () => view.rerender(ui(extra))); } };
 }
-async function buy(domain: boolean) {
-  if (domain && screen.queryByLabelText('Typed full name')) {
-    for (const [label, value] of [['Typed full name', 'Synthetic Buyer'], ['Signer title', 'Director'], ['Business legal name', 'Synthetic Ltd'], ['Country', 'GB']]) {
-      fireEvent.change(screen.getByLabelText(label), { target: { value } });
-    }
-    fireEvent.click(screen.getByLabelText('Confirm licence authority'));
+const signerFields = [
+  ['Typed full name', 'Synthetic Buyer', 'Another Buyer'],
+  ['Signer title', 'Director', 'President'],
+  ['Business legal name', 'Synthetic Ltd', 'Another Ltd'],
+  ['Country', 'GB', 'IE'],
+] as const;
+
+function fillAcceptance() {
+  for (const [label, value] of signerFields) {
+    fireEvent.change(screen.getByLabelText(label), { target: { value } });
   }
+  fireEvent.click(screen.getByLabelText('Confirm licence authority'));
+}
+
+async function buy(domain: boolean) {
+  if (domain && screen.queryByLabelText('Typed full name')) fillAcceptance();
   await act(async () => fireEvent.click(screen.getByRole('button', { name: domain ? /Accept and continue/ : /Buy Now/ })));
 }
+
+function expectFrozenAcceptance() {
+  for (const [label, value, replacement] of signerFields) {
+    const control = screen.getByLabelText<HTMLInputElement | HTMLSelectElement>(label);
+    expect(control.disabled).toBe(true);
+    fireEvent.change(control, { target: { value: replacement } });
+    expect(control.value).toBe(value);
+  }
+  const authority = screen.getByRole<HTMLInputElement>('checkbox', { name: 'Confirm licence authority' });
+  expect(authority.disabled).toBe(true);
+  authority.click();
+  expect(authority.checked).toBe(true);
+}
+
+const handoffToken = 'a'.repeat(42) + 'A';
+
+it.each(['legacy', 'direct', 'handoff'] as const)('freezes licence acceptance through terms and checkout for %s', async mode => {
+  const terms = deferred<{ accepted: boolean }>();
+  const checkout = deferred<never>();
+  const domain = mode !== 'legacy';
+  const options = mode === 'handoff' ? { handoffToken } : { checkoutRequestId: '00000000-0000-4000-8000-000000000001' };
+  mocks.terms.mockReturnValueOnce(terms.promise);
+  mocks.checkout.mockReturnValueOnce(checkout.promise).mockRejectedValue(refusal('LICENSE_ACCEPTANCE_INVALID'));
+  await mount(domain, { licenseDetails: license, checkoutContext: mode === 'handoff' ? options : undefined });
+  fillAcceptance();
+  await act(async () => screen.getByRole<HTMLButtonElement>('button', { name: 'Accept and continue to payment' }).click());
+
+  expectFrozenAcceptance();
+  const checking = screen.getByRole<HTMLButtonElement>('button', { name: 'Checking terms...' });
+  expect(checking.disabled).toBe(true);
+  checking.click();
+  expect(mocks.terms).toHaveBeenCalledOnce();
+  expect(mocks.checkout).not.toHaveBeenCalled();
+  expect(sessionStorage.length).toBe(0);
+
+  await act(async () => terms.resolve({ accepted: true }));
+  const acceptance = { accept_license_sha256: license.sha256, accept_covenant_sha256: license.covenant_sha256,
+    accept_rider_sha256: null, typed_name: 'Synthetic Buyer', signer_title: 'Director',
+    business_legal_name: 'Synthetic Ltd', jurisdiction: 'GB', authority_confirmed: true };
+  const expectedCall = (fields: typeof acceptance) => [props.listingId, undefined, fields, ...(domain ? [options] : [])];
+  expect(mocks.checkout).toHaveBeenCalledExactlyOnceWith(...expectedCall(acceptance));
+  const key = checkoutReplayKey('buyer-a', props.listingId, undefined, mode === 'handoff' ? handoffToken : undefined);
+  const replay = sessionStorage.getItem(key);
+  if (domain) expect(JSON.parse(replay!).acceptance).toEqual(acceptance);
+  else expect(replay).toBeNull();
+
+  expectFrozenAcceptance();
+  const opening = screen.getByRole<HTMLButtonElement>('button', { name: 'Opening Stripe…' });
+  expect(opening.disabled).toBe(true);
+  opening.click();
+  expect(mocks.terms).toHaveBeenCalledOnce();
+  expect(mocks.checkout).toHaveBeenCalledOnce();
+  expect(sessionStorage.getItem(key)).toBe(replay);
+
+  await act(async () => checkout.reject(refusal('LICENSE_ACCEPTANCE_INVALID')));
+  expect(sessionStorage.getItem(key)).toBeNull();
+  const purchase = screen.getByRole<HTMLButtonElement>('button', { name: 'Accept and continue to payment' });
+  const authority = screen.getByRole<HTMLInputElement>('checkbox', { name: 'Confirm licence authority' });
+  expect(authority.disabled).toBe(false);
+  for (const [label, value, replacement] of signerFields) {
+    const control = screen.getByLabelText<HTMLInputElement | HTMLSelectElement>(label);
+    expect(control.disabled).toBe(false);
+    expect(control.value).toBe(value);
+    expect(authority.checked).toBe(true);
+    fireEvent.change(control, { target: { value: replacement } });
+    expect(authority.checked).toBe(false);
+    expect(purchase.disabled).toBe(true);
+    purchase.click();
+    expect(mocks.checkout).toHaveBeenCalledOnce();
+    fireEvent.click(authority);
+  }
+  await act(async () => purchase.click());
+  expect(mocks.checkout).toHaveBeenCalledTimes(2);
+  expect(mocks.checkout).toHaveBeenLastCalledWith(...expectedCall({ ...acceptance,
+    typed_name: 'Another Buyer', signer_title: 'President', business_legal_name: 'Another Ltd', jurisdiction: 'IE' }));
+});
+
+it('keeps acceptance frozen while the terms prompt holds checkout and restores it on close', async () => {
+  mocks.terms.mockResolvedValue({ accepted: false });
+  await mount(true);
+  await buy(true);
+  expectFrozenAcceptance();
+  expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Accept and continue to payment' }).disabled).toBe(true);
+
+  fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+  const country = screen.getByLabelText<HTMLSelectElement>('Country');
+  expect(country.disabled).toBe(false);
+  fireEvent.change(country, { target: { value: 'IE' } });
+  expect(screen.getByRole<HTMLInputElement>('checkbox', { name: 'Confirm licence authority' }).checked).toBe(false);
+  expect(mocks.checkout).not.toHaveBeenCalled();
+  expect(sessionStorage.length).toBe(0);
+});
 beforeEach(() => {
   sessionStorage.clear();
   mocks.state = { user: { id: 'buyer-a' }, isAuthenticated: true, hydrated: true, isLoading: false, token: 'synthetic' };
@@ -196,20 +297,30 @@ describe.each([false, true])('purchase visit lifetime, domain=%s', domain => {
       : 'Invalid checkout URL received. Please try again.', 'error');
   });
 
-  it('does not let old finally unlock a new checkout after an in-place context change', async () => {
+  it.each(domain ? ['account', 'handoff'] : ['account'])('does not let old finally unlock a new checkout after a %s change', async kind => {
     const old = deferred<never>();
     const current = deferred<never>();
     mocks.checkout.mockReturnValueOnce(old.promise).mockReturnValue(current.promise);
-    const view = await mount(domain);
+    const newToken = 'b'.repeat(42) + 'B';
+    const view = await mount(domain, kind === 'handoff' ? { checkoutContext: { handoffToken } } : {});
     await buy(domain);
-    mocks.state.user = { id: 'buyer-b' };
-    await view.change();
+    if (kind === 'account') mocks.state.user = { id: 'buyer-b' };
+    await view.change(kind === 'handoff' ? { checkoutContext: { handoffToken: newToken } } : {});
     await buy(domain);
     expect(mocks.checkout).toHaveBeenCalledTimes(2);
+    if (kind === 'handoff') {
+      expect(mocks.checkout.mock.calls.map(call => call[3])).toEqual([{ handoffToken }, { handoffToken: newToken }]);
+    }
+    const replayKey = checkoutReplayKey(mocks.state.user.id, props.listingId, undefined, kind === 'handoff' ? newToken : undefined);
+    const replay = sessionStorage.getItem(replayKey);
     await act(async () => old.reject(refusal()));
     expect(mocks.toast).not.toHaveBeenCalled();
     expect((screen.getByRole('button', { name: /Opening Stripe/ }) as HTMLButtonElement).disabled).toBe(true);
-    if (domain) expect(sessionStorage.getItem(checkoutReplayKey('buyer-b', props.listingId))).toContain('Synthetic Buyer');
+    if (domain) {
+      expectFrozenAcceptance();
+      expect(replay).toContain('Synthetic Buyer');
+      expect(sessionStorage.getItem(replayKey)).toBe(replay);
+    }
     await act(async () => current.reject(refusal()));
     expect(mocks.toast).toHaveBeenCalledOnce();
   });

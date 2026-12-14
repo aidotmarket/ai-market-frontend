@@ -85,7 +85,7 @@ export default function BuyButton({
   const acceptedRequest = useRef<{ identity: string; acceptance: LicenseAcceptanceFields; options: DomainCheckoutOptions } | null>(null);
   const [processingIdentity, setProcessingIdentity] = useState<string | null>(null);
   const inflightRef = useRef<string | null>(null);
-  const { ensureTermsAccepted, TermsGatePrompt, checkingTerms } = useTermsGate('buyer', { actionContextKey: visitContext });
+  const { ensureTermsAccepted, TermsGatePrompt, checkingTerms, hardGateOpen, hasPendingAction } = useTermsGate('buyer', { actionContextKey: visitContext });
 
   useLayoutEffect(() => {
     // A fresh object on every setup prevents StrictMode cleanup/setup from reviving work.
@@ -197,8 +197,9 @@ export default function BuyButton({
     const inflightKey = `${listingId}:${versionId ?? 'latest'}`;
     if (inflightRef.current === inflightKey) return;
 
-    setLoading(true);
+    // Keep the accepted form frozen across every step through checkout settlement.
     inflightRef.current = inflightKey;
+    setLoading(true);
 
     try {
       const acceptance: LicenseAcceptanceFields | undefined = licenseDetails ? {
@@ -268,9 +269,17 @@ export default function BuyButton({
     }
   };
 
+  const submissionPending = loading || checkingTerms || hardGateOpen;
+  const isSubmissionPending = () => inflightRef.current !== null || hasPendingAction();
+  const changeIdentity = (setValue: (value: string) => void, value: string) => {
+    if (isSubmissionPending()) return;
+    setValue(value);
+    setAuthorityConfirmed(false);
+  };
+
   const handleBuy = async () => {
     const visit = checkoutVisit.current;
-    if (!visit || visit.context !== visitContext) return;
+    if (!visit || visit.context !== visitContext || isSubmissionPending()) return;
     setCheckoutRefusal(null);
     await ensureTermsAccepted(() => {
       if (checkoutVisit.current === visit) return startCheckout();
@@ -320,25 +329,27 @@ export default function BuyButton({
         <ListingLicenseDisclosure license={licenseDetails} compact onVerificationChange={handleVerificationChange} />
         <div className="grid gap-4 sm:grid-cols-2">
           <label className="text-sm font-medium text-gray-900">Typed full name
-            <input value={typedName} onChange={(event) => { setTypedName(event.target.value); setAuthorityConfirmed(false); }} maxLength={255} autoComplete="name" className="mt-2 block w-full rounded-lg border border-gray-300 px-3 py-2" />
+            <input value={typedName} disabled={submissionPending} onChange={(event) => changeIdentity(setTypedName, event.target.value)} maxLength={255} autoComplete="name" className="mt-2 block w-full rounded-lg border border-gray-300 px-3 py-2" />
           </label>
           <label className="text-sm font-medium text-gray-900">Signer title
-            <input value={signerTitle} onChange={(event) => { setSignerTitle(event.target.value); setAuthorityConfirmed(false); }} maxLength={255} autoComplete="organization-title" className="mt-2 block w-full rounded-lg border border-gray-300 px-3 py-2" />
+            <input value={signerTitle} disabled={submissionPending} onChange={(event) => changeIdentity(setSignerTitle, event.target.value)} maxLength={255} autoComplete="organization-title" className="mt-2 block w-full rounded-lg border border-gray-300 px-3 py-2" />
           </label>
           <label className="text-sm font-medium text-gray-900">Business legal name
-            <input value={businessLegalName} onChange={(event) => { setBusinessLegalName(event.target.value); setAuthorityConfirmed(false); }} maxLength={255} autoComplete="organization" className="mt-2 block w-full rounded-lg border border-gray-300 px-3 py-2" />
+            <input value={businessLegalName} disabled={submissionPending} onChange={(event) => changeIdentity(setBusinessLegalName, event.target.value)} maxLength={255} autoComplete="organization" className="mt-2 block w-full rounded-lg border border-gray-300 px-3 py-2" />
           </label>
           <label className="text-sm font-medium text-gray-900">Country
-            <CountrySelect value={jurisdiction} onChange={(code) => { setJurisdiction(code); setAuthorityConfirmed(false); }} autoComplete="country" className="mt-2 block w-full rounded-lg border border-gray-300 px-3 py-2" />
+            <CountrySelect value={jurisdiction} disabled={submissionPending} onChange={(code) => changeIdentity(setJurisdiction, code)} autoComplete="country" className="mt-2 block w-full rounded-lg border border-gray-300 px-3 py-2" />
           </label>
         </div>
         <label className="flex items-start gap-3 text-sm leading-6 text-gray-700">
           <input
             aria-label="Confirm licence authority"
-            disabled={!licenseVerified}
+            disabled={submissionPending || !licenseVerified}
             type="checkbox"
             checked={authorityConfirmed}
-            onChange={(event) => setAuthorityConfirmed(event.target.checked)}
+            onChange={(event) => {
+              if (!isSubmissionPending()) setAuthorityConfirmed(event.target.checked);
+            }}
             className="mt-1 h-4 w-4 accent-indigo-700"
           />
           <span>I am authorised to accept for {businessLegalName.trim() || 'the named legal business'}.</span>
@@ -353,7 +364,7 @@ export default function BuyButton({
         )}
         <button
           onClick={handleBuy}
-          disabled={loading || checkingPurchase || checkingTerms || !!disabledReason || !acceptanceComplete || (domainEnabled && !!checkoutRefusal?.blocked)}
+          disabled={submissionPending || checkingPurchase || !!disabledReason || !acceptanceComplete || (domainEnabled && !!checkoutRefusal?.blocked)}
           className="w-full rounded-lg bg-[#3F51B5] px-4 py-2.5 text-sm font-medium text-white hover:bg-[#3545a0] disabled:cursor-not-allowed disabled:opacity-50"
         >
           {loading || checkingTerms ? (checkingTerms ? 'Checking terms...' : 'Opening Stripe…') : 'Accept and continue to payment'}
