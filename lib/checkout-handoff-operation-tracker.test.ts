@@ -138,15 +138,16 @@ describe('consumed handoff recovery', () => {
 });
 
 describe('open-to-consumed binding race', () => {
-  it.each(orders)('requires a fresh bound receipt when $startFirst starts first and $finishFirst finishes first',
-    ({ startFirst, finishFirst }) => {
+  it.each(orders.flatMap(order => ['success', 'lost response'].map(result => ({ ...order, result }))))(
+    'requires a fresh bound receipt after purchase $result when $startFirst starts first and $finishFirst settles first',
+    ({ startFirst, finishFirst, result }) => {
       const { review } = reviewClaim(open);
       const earlyInspection = startFirst === 'inspection' ? review.beginInspection() : undefined;
       const purchase = review.beginPurchase();
       const inspection = earlyInspection ?? review.beginInspection();
       const stale = review.beginInspection();
       const finish = {
-        purchase: () => purchase.finish({ facts: ids }),
+        purchase: () => purchase.finish(result === 'success' ? { facts: ids } : { refusal: 'transient' }),
         inspection: () => inspection.finish({ refusal: 'binding-changed' }),
       };
       finish[finishFirst]();
@@ -165,23 +166,84 @@ describe('open-to-consumed binding race', () => {
       expect(purchase.canUseResult()).toBe(false);
     });
 
-  it('requires a fresh consumed check after losing the purchase response in a binding race', () => {
-    const { review } = reviewClaim(open);
-    const purchase = review.beginPurchase();
-    const inspection = review.beginInspection();
-    const stale = review.beginInspection();
-    inspection.finish({ refusal: 'binding-changed' });
-    stale.finish({ facts: { ...processing, order_id: 'stale-order' } });
-    expect(stale.canUseResult()).toBe(false);
-    const premature = review.beginInspection();
-    premature.finish({ facts: processing });
-    expect(premature.canUseResult()).toBe(false);
-    purchase.finish({ refusal: 'transient' });
-    expect(premature.canUseResult()).toBe(false);
-    const fresh = review.beginInspection();
+  it.each(orders)(
+    'withholds premature receipts after a binding refusal when $startFirst starts first and $finishFirst settles first',
+    ({ startFirst, finishFirst }) => {
+      const { review } = reviewClaim(open);
+      const earlyInspection = startFirst === 'inspection' ? review.beginInspection() : undefined;
+      const purchase = review.beginPurchase();
+      const inspection = earlyInspection ?? review.beginInspection();
+      const stale = review.beginInspection();
+      inspection.finish({ refusal: 'binding-changed' });
+      stale.finish({ facts: { ...processing, order_id: 'stale-order' } });
+      expect(stale.canUseResult()).toBe(false);
+
+      const premature = [review.beginInspection(), review.beginInspection()];
+      const finish = {
+        purchase: () => purchase.finish({ refusal: 'transient' }),
+        inspection: () => {
+          for (const receipt of premature) receipt.finish({ facts: processing });
+        },
+      };
+      finish[finishFirst]();
+      expect(premature.every(receipt => !receipt.canUseResult())).toBe(true);
+      finish[finishFirst === 'purchase' ? 'inspection' : 'purchase']();
+      expect(premature.every(receipt => !receipt.canUseResult())).toBe(true);
+      expect(purchase.canUseResult()).toBe(false);
+
+      const openAgain = review.beginInspection();
+      openAgain.finish({ facts: open });
+      expect(openAgain.canUseResult()).toBe(false);
+      const fresh = review.beginInspection();
+      fresh.finish({ facts: processing });
+      expect(fresh.canUseResult()).toBe(true);
+      expect(premature.every(receipt => !receipt.canUseResult())).toBe(true);
+    },
+  );
+
+  it.each([true, false])('recovers a known-open inspection binding refusal after a lost response: %s', lost => {
+    const { tracker, review } = reviewClaim(open);
+    if (lost) review.beginPurchase().finish({ refusal: 'transient' });
+    review.beginInspection().finish({ refusal: 'binding-changed' });
+    review.release();
+
+    const remount = tracker.openReview('buyer-a', 'token-a');
+    for (const change of [
+      { listing_id: 'other-listing' }, { version_id: 'other-version' }, { transaction_id: undefined }, { order_id: undefined },
+    ]) {
+      const invalid = remount.beginInspection();
+      invalid.finish({ facts: { ...processing, ...change } });
+      expect(invalid.canUseResult()).toBe(false);
+    }
+    const fresh = remount.beginInspection();
     fresh.finish({ facts: processing });
     expect(fresh.canUseResult()).toBe(true);
   });
+
+  it.each(orders)('requires a fully bound post-loss receipt when $startFirst starts first and $finishFirst settles first',
+    ({ startFirst, finishFirst }) => {
+      const { review } = reviewClaim(open);
+      const earlyInspection = startFirst === 'inspection' ? review.beginInspection() : undefined;
+      const purchase = review.beginPurchase();
+      const inspection = earlyInspection ?? review.beginInspection();
+      const finish = {
+        purchase: () => purchase.finish({ refusal: 'transient' }),
+        inspection: () => inspection.finish({ facts: open }),
+      };
+      finish[finishFirst]();
+      expect(inspection.canUseResult()).toBe(false);
+      finish[finishFirst === 'purchase' ? 'inspection' : 'purchase']();
+      expect(inspection.canUseResult()).toBe(false);
+
+      for (const facts of [open, { ...processing, order_id: undefined }, { ...processing, transaction_id: undefined }]) {
+        const invalid = review.beginInspection();
+        invalid.finish({ facts });
+        expect(invalid.canUseResult()).toBe(false);
+      }
+      const fresh = review.beginInspection();
+      fresh.finish({ facts: processing });
+      expect(fresh.canUseResult()).toBe(true);
+    });
 });
 
 const factChanges = {
@@ -193,6 +255,34 @@ const mismatches = Object.keys(factChanges).flatMap(field => [
   { field, scenario: 'changed', change: { [field]: factChanges[field as keyof typeof factChanges] } },
   { field, scenario: 'missing', change: { [field]: undefined } },
 ]);
+
+describe('post-loss recovery', () => {
+  it.each(mismatches)('rejects a $scenario $field after a lost consumed purchase response', ({ change }) => {
+    const { review } = reviewClaim();
+    review.beginPurchase().finish({ refusal: 'transient' });
+    const invalid = review.beginInspection();
+    invalid.finish({ facts: { ...processing, ...change } });
+    expect(invalid.canUseResult()).toBe(false);
+    const fresh = review.beginInspection();
+    fresh.finish({ facts: processing });
+    expect(fresh.canUseResult()).toBe(true);
+  });
+
+  it.each(['terminal', 'binding-changed'] as const)('keeps a purchase %s refusal across lost responses and remounts',
+    refusal => {
+      const { tracker, review } = reviewClaim(open);
+      const lost = review.beginPurchase();
+      review.beginPurchase().finish({ refusal });
+      lost.finish({ refusal: 'transient' });
+      review.beginInspection().finish({ refusal: 'binding-changed' });
+      review.release();
+
+      const remount = tracker.openReview('buyer-a', 'token-a');
+      const fresh = remount.beginInspection();
+      fresh.finish({ facts: processing });
+      expect(fresh.canUseResult()).toBe(false);
+    });
+});
 
 describe('recoverable handoff identity', () => {
   it.each(['ordinary remount', 'same-buyer view transition'].flatMap(view =>
@@ -289,6 +379,21 @@ describe('recoverable handoff identity', () => {
     changed.finish({ facts: { ...payable, order_id: 'changed-order' } });
     expect(changed.canUseResult()).toBe(false);
   });
+
+  it.each([true, false])('ignores a released sibling clearing the claim while the replacement is mounted: %s',
+    clearWhileMounted => {
+      const { tracker, review } = reviewClaim();
+      const sibling = tracker.openReview('buyer-a', 'token-a');
+      review.release();
+      if (clearWhileMounted) review.setRecoverableClaim(false);
+      sibling.release();
+      if (!clearWhileMounted) review.setRecoverableClaim(false);
+
+      const remount = tracker.openReview('buyer-a', 'token-a');
+      const changed = remount.beginInspection();
+      changed.finish({ facts: { ...payable, order_id: 'changed-order' } });
+      expect(changed.canUseResult()).toBe(false);
+    });
 
   it('cleans up after claim release, the last view and pending work', () => {
     const { tracker, review } = reviewClaim();

@@ -19,7 +19,9 @@ export function handoffRefusal(error: unknown, source: 'inspection' | 'purchase'
   ].includes(code) || (source === 'inspection' && status === 404)) return 'terminal';
   if (code === 'HANDOFF_PURCHASE_BINDING_CHANGED') return 'binding-changed';
   if (outcome === 'operator') return 'receipt';
-  if (code === 'STALE_ORDER_NEEDS_RECONCILIATION' || code === 'CHECKOUT_ALREADY_IN_PROGRESS') return 'transient';
+  if (code === 'STALE_ORDER_NEEDS_RECONCILIATION' || code === 'CHECKOUT_ALREADY_IN_PROGRESS') {
+    return source === 'purchase' ? 'retry' : 'transient';
+  }
   if (outcome === 'rejected' || (status === 409 && Object.hasOwn(guidance, code))) return 'gate';
   if (status === 409) return 'receipt';
   return 'transient';

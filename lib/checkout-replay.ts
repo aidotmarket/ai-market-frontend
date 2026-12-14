@@ -24,16 +24,26 @@ export function clearCheckoutReplay(key: string): void {
   try { sessionStorage.removeItem(key); } catch { /* Storage can be disabled. */ }
 }
 
-export function clearHandoffCheckoutReplay(userId: string, token: string): void {
+function handoffCheckoutReplayKeys(userId: string, token: string): string[] {
   // The first inspection can refuse before returning a listing or version.
   const prefix = replayPrefix + '[' + JSON.stringify(userId) + ',';
   const suffix = ',' + JSON.stringify(handoffFingerprint(token)) + ']';
+  const keys: string[] = [];
   try {
     for (let index = sessionStorage.length - 1; index >= 0; index--) {
       const key = sessionStorage.key(index);
-      if (key?.startsWith(prefix) && key.endsWith(suffix)) clearCheckoutReplay(key);
+      if (key?.startsWith(prefix) && key.endsWith(suffix)) keys.push(key);
     }
   } catch { /* Storage can be disabled. */ }
+  return keys;
+}
+
+export function hasHandoffCheckoutReplay(userId: string, token: string): boolean {
+  return handoffCheckoutReplayKeys(userId, token).some(key => readCheckoutReplay(key, true));
+}
+
+export function clearHandoffCheckoutReplay(userId: string, token: string): void {
+  handoffCheckoutReplayKeys(userId, token).forEach(clearCheckoutReplay);
 }
 
 export function readCheckoutReplay(key: string, handoff: boolean): CheckoutReplay | null {

@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useLayoutEffect, useState, useSyncExternalStore, type ComponentProps, type MouseEvent } from 'react';
 import Link from 'next/link';
-import { checkoutReplayKey, clearCheckoutReplay, clearHandoffCheckoutReplay, readCheckoutReplay } from '@/lib/checkout-replay';
+import { checkoutReplayKey, clearCheckoutReplay, clearHandoffCheckoutReplay, hasHandoffCheckoutReplay, readCheckoutReplay } from '@/lib/checkout-replay';
 import { createHandoffOperationTracker } from '@/lib/checkout-handoff-operation-tracker';
 import { handoffGateGuidance, handoffRefusal } from '@/lib/checkout-handoff-refusal';
 import { useSessionGeneration } from '@/hooks/useSessionGeneration';
@@ -49,8 +49,7 @@ export default function CheckoutHandoffReview() {
   useLayoutEffect(() => {
     if (!canInspect || !buyerId) return;
     const review = tracker.openReview(buyerId, token);
-    // Keep the terms and learned purchase IDs across ordinary remounts in this tab.
-    review.setRecoverableClaim(true);
+    if (hasHandoffCheckoutReplay(buyerId, token)) review.setRecoverableClaim(true);
     setView({ identity, review });
     return () => review.release();
   }, [canInspect, buyerId, token, identity]);
@@ -60,36 +59,43 @@ export default function CheckoutHandoffReview() {
     const inspection = review.beginInspection(explicit);
     setError(null);
     setExpired(null);
+    let outcome: Parameters<typeof inspection.finish>[0] = { refusal: 'transient' };
+    let next: { handoff: CheckoutHandoff; listing: ListingDetail | null } | undefined;
+    let failure: { cause: unknown } | undefined;
+    let unclaimedExpiry = false;
     try {
       const handoff = await getCheckoutHandoff(token);
       if (handoff.status === 'expired' || handoff.status === 'superseded') {
         // Expiry can close an open link while the same purchase still needs reconciliation.
-        if (review.getRefusal() || review.hasPurchaseClaim()) {
-          inspection.finish({ refusal: handoff.status === 'superseded' ? 'terminal' : 'transient' });
-        } else {
-          inspection.finish({ refusal: 'terminal' });
-          if (inspection.isCurrent()) setExpired({ review, inspection });
+        unclaimedExpiry = !review.getRefusal() && !review.hasPurchaseClaim() && !review.hasRecoverableClaim();
+        outcome = { refusal: unclaimedExpiry || handoff.status === 'superseded' ? 'terminal' : 'transient' };
+      } else {
+        const refusal = review.getRefusal();
+        let listing: ListingDetail | null = null;
+        if (handoff.status === 'open' && Date.parse(handoff.expires_at) > Date.now()
+          && (!refusal || (refusal === 'gate' && explicit && !review.hasPurchaseClaim()))) {
+          try {
+            listing = existingListing ?? await getListing(encodeURIComponent(handoff.listing_id));
+          } catch {
+            // A listing read failure does not invalidate the handoff or its known facts.
+          }
         }
-        if (buyerId && review.getRefusal() === 'terminal') clearHandoffCheckoutReplay(buyerId, token);
-        return;
+        outcome = { facts: { ...handoff, status: handoff.status }, receipt: receiptKind(handoff) };
+        next = { handoff, listing };
       }
-      const refusal = review.getRefusal();
-      let listing: ListingDetail | null = null;
-      if (handoff.status === 'open' && Date.parse(handoff.expires_at) > Date.now()
-        && (!refusal || (refusal === 'gate' && explicit && !review.hasPurchaseClaim()))) {
-        try {
-          listing = existingListing ?? await getListing(encodeURIComponent(handoff.listing_id));
-        } catch {
-          // A listing read failure does not invalidate the handoff or its known facts.
-        }
-      }
-      inspection.finish({ facts: { ...handoff, status: handoff.status }, receipt: receiptKind(handoff) });
-      if (buyerId && review.getRefusal() === 'terminal') clearHandoffCheckoutReplay(buyerId, token);
-      if (inspection.isCurrent()) setData({ review, handoff, listing, inspection });
     } catch (cause) {
-      inspection.finish({ refusal: handoffRefusal(cause, 'inspection') });
-      if (buyerId && review.getRefusal() === 'terminal') clearHandoffCheckoutReplay(buyerId, token);
-      if (inspection.isCurrent()) setError({ review, cause });
+      outcome = { refusal: handoffRefusal(cause, 'inspection') };
+      failure = { cause };
+    } finally {
+      inspection.finish(outcome);
+      if (buyerId && (review.getRefusal() === 'terminal' || review.hasClosedReceipt())) clearHandoffCheckoutReplay(buyerId, token);
+    }
+    if (!inspection.isCurrent()) return;
+    if (failure) setError({ review, cause: failure.cause });
+    if (next) setData({ review, ...next, inspection });
+    if (unclaimedExpiry) {
+      review.setRecoverableClaim(false);
+      setExpired({ review, inspection });
     }
   }, [buyerId, token]);
 
@@ -165,25 +171,31 @@ export default function CheckoutHandoffReview() {
       canStart,
       async purchase(submit, navigate, freshAcceptance) {
         if (!canStart()) return;
+        review.setRecoverableClaim(true);
         const purchase = review.beginPurchase();
-        let destination: string | null;
+        let destination: string | null = null;
+        let outcome: Parameters<typeof purchase.finish>[0] = { refusal: 'transient' };
         try {
           const result = await submit();
           destination = checkoutDestination(result);
           // Keep the response in this operation's caller. The shared tracker sees IDs only.
-          purchase.finish(destination ? { facts: { order_id: result.order_id, transaction_id: result.transaction_id } }
-            : { refusal: 'transient' });
+          if (destination) outcome = { facts: { order_id: result.order_id, transaction_id: result.transaction_id } };
         } catch (cause) {
           const refusal = handoffRefusal(cause, 'purchase');
           if (refusal === 'gate' && handoff.status === 'open' && freshAcceptance && !review.getRefusal()) {
-            clearCheckoutReplay(replayKey);
-            purchase.finish({ rejected: true });
+            outcome = { rejected: true };
             throw cause;
           }
-          purchase.finish({ refusal });
-          if (review.getRefusal() === 'terminal') clearHandoffCheckoutReplay(buyerId, token);
+          outcome = { refusal };
           if (review.isActive()) setError({ review, cause });
           return;
+        } finally {
+          purchase.finish(outcome);
+          if ('rejected' in outcome && !review.hasPurchaseClaim()) {
+            clearCheckoutReplay(replayKey);
+            review.setRecoverableClaim(false);
+          }
+          if (review.getRefusal() === 'terminal' || review.hasClosedReceipt()) clearHandoffCheckoutReplay(buyerId, token);
         }
         await review.waitForIdle();
         if (destination && purchase.canUseResult()) navigate(destination);
