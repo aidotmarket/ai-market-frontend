@@ -40,26 +40,26 @@ const license: ListingLicenseDetails = {
   code: 'standard', version: '1.0', params: { ai_training: true }, summary: [],
   full_text_url: '/synthetic', download_url: '/synthetic', sha256: 'a'.repeat(64), covenant_sha256: 'b'.repeat(64), rider_sha256: null,
 };
-function refusal() {
+function refusal(code = 'OWN_LISTING') {
   const error = new AxiosError('synthetic rejection');
-  error.response = { status: 400, data: { detail: { code: 'OWN_LISTING' } } } as never;
+  error.response = { status: code === 'OWN_LISTING' ? 400 : 409, data: { detail: { code } } } as never;
   return error;
 }
-async function mount(domain: boolean) {
+async function mount(domain: boolean, initial = {}) {
   vi.stubEnv('NEXT_PUBLIC_CHECKOUT_DOMAIN_SERVICE_ENABLED', String(domain));
   const ui = (extra = {}) => <StrictMode><BuyButton {...props} licenseDetails={domain ? license : undefined} {...extra} /></StrictMode>;
   let view!: ReturnType<typeof render>;
-  await act(async () => { view = render(ui()); });
+  await act(async () => { view = render(ui(initial)); });
   return { ...view, change: async (extra = {}) => { await act(async () => view.rerender(ui(extra))); } };
 }
-async function buy(domain: boolean) {
+async function buy(domain: boolean, name = 'Synthetic Buyer') {
   if (domain && screen.queryByLabelText('Typed full name')) {
-    for (const [label, value] of [['Typed full name', 'Synthetic Buyer'], ['Signer title', 'Director'], ['Business legal name', 'Synthetic Ltd'], ['Country', 'GB']]) {
+    for (const [label, value] of [['Typed full name', name], ['Signer title', 'Director'], ['Business legal name', 'Synthetic Ltd'], ['Country', 'GB']]) {
       fireEvent.change(screen.getByLabelText(label), { target: { value } });
     }
     fireEvent.click(screen.getByLabelText('Confirm licence authority'));
   }
-  await act(async () => fireEvent.click(screen.getByRole('button', { name: domain ? /Accept and continue/ : /Buy Now/ })));
+  await act(async () => fireEvent.click(screen.getByRole('button', { name: domain ? /Accept and (continue|check checkout)/ : /Buy Now/ })));
 }
 beforeEach(() => {
   sessionStorage.clear();
@@ -73,6 +73,138 @@ beforeEach(() => {
   vi.stubGlobal('fetch', vi.fn(() => { throw new Error('Unexpected transport'); }));
 });
 afterEach(() => { cleanup(); vi.resetAllMocks(); vi.unstubAllEnvs(); vi.unstubAllGlobals(); });
+
+describe.each(['STALE_ORDER_NEEDS_RECONCILIATION', 'CHECKOUT_ALREADY_IN_PROGRESS'])('checkout refusal %s', code => {
+  const purchase = { versionId: 'v1' };
+  const key = checkoutReplayKey('buyer-a', props.listingId, purchase.versionId);
+  const review = () => fireEvent.click(screen.getByRole('button', { name: /I checked My Purchases/ }));
+
+  it('keeps the refusal through reload and asks the server after each fresh confirmation', async () => {
+    let eligible = false;
+    const requestId = (index: number) => `00000000-0000-4000-8000-00000000000${index}` as const;
+    vi.mocked(crypto.randomUUID).mockReturnValueOnce(requestId(1)).mockReturnValueOnce(requestId(2)).mockReturnValueOnce(requestId(3));
+    // The orders page can omit the earlier order in either state.
+    mocks.checkout.mockImplementation(async () => {
+      if (!eligible) throw refusal(code);
+      return { checkout_url: 'https://checkout.stripe.com/c/pay/synthetic' };
+    });
+    const first = await mount(true, purchase);
+    await buy(true);
+    first.unmount();
+    const returned = await mount(true, purchase);
+    expect(screen.getByRole('link', { name: 'My Purchases' }).getAttribute('href')).toBe('/dashboard/orders');
+    review();
+    expect(screen.getByRole<HTMLInputElement>('checkbox', { name: 'Confirm licence authority' }).checked).toBe(false);
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: /Accept and check checkout/ }).disabled).toBe(true);
+    expect(mocks.checkout).toHaveBeenCalledOnce();
+    await buy(true);
+    expect(screen.getByRole('link', { name: 'My Purchases' })).toBeTruthy();
+    expect(JSON.parse(sessionStorage.getItem(key)!)).toEqual({ blockedCode: code, checkoutRequestId: requestId(2) });
+    returned.unmount();
+    eligible = true;
+    await mount(true, purchase);
+    expect(mocks.checkout).toHaveBeenCalledTimes(2);
+    review();
+    expect(screen.getByRole<HTMLInputElement>('checkbox', { name: 'Confirm licence authority' }).checked).toBe(false);
+    expect(screen.getByRole('link', { name: 'My Purchases' })).toBeTruthy();
+    expect(mocks.checkout).toHaveBeenCalledTimes(2);
+    await buy(true, 'Synthetic New Signer');
+    expect(mocks.checkout.mock.calls.map(call => call[3].checkoutRequestId)).toEqual([requestId(1), requestId(2), requestId(3)]);
+    expect(mocks.checkout.mock.calls[2].slice(0, 2)).toEqual(mocks.checkout.mock.calls[0].slice(0, 2));
+    expect(mocks.checkout.mock.calls[2][2]).toEqual({ ...mocks.checkout.mock.calls[0][2], typed_name: 'Synthetic New Signer' });
+    expect(sessionStorage.getItem(key)).toBeNull();
+  });
+
+  it.each([['before return', true], ['before return', false], ['after return', true], ['after return', false]] as const)(
+    'retires consent when the response arrives %s, licence present=%s', async (timing, hasLicense) => {
+      const old = deferred<never>();
+      mocks.checkout.mockReturnValueOnce(old.promise);
+      const first = await mount(true, purchase);
+      await buy(true);
+      first.unmount();
+      const returnedProps = { ...purchase, licenseDetails: hasLicense ? license : undefined };
+      if (timing === 'after return') {
+        await mount(true, returnedProps);
+        expect(screen.getByRole('button', { name: 'Retry checkout' })).toBeTruthy();
+      }
+      await act(async () => old.reject(refusal(code)));
+      if (timing === 'before return') await mount(true, returnedProps);
+      expect(screen.getByRole('link', { name: 'My Purchases' })).toBeTruthy();
+      expect(screen.queryByRole('button', { name: 'Retry checkout' })).toBeNull();
+      expect(screen.queryByText(/checkout is processing/i)).toBeNull();
+      expect(screen.queryByRole('button', { name: /I checked My Purchases/ }) !== null).toBe(hasLicense);
+      expect(JSON.parse(sessionStorage.getItem(key)!)).toEqual({ blockedCode: code, checkoutRequestId: mocks.checkout.mock.calls[0][3].checkoutRequestId });
+      expect(mocks.checkout).toHaveBeenCalledOnce();
+      expect(mocks.toast).not.toHaveBeenCalled();
+    },
+  );
+
+  it('preserves a newer checkout when the earlier request returns a late refusal', async () => {
+    const old = deferred<never>();
+    const current = deferred<never>();
+    const currentId = '00000000-0000-4000-8000-000000000002';
+    mocks.checkout.mockReturnValueOnce(old.promise).mockRejectedValueOnce(refusal(code)).mockReturnValueOnce(current.promise);
+    const first = await mount(true, purchase);
+    await buy(true);
+    first.unmount();
+    await mount(true, purchase);
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Retry checkout' })));
+    expect(mocks.checkout.mock.calls[1]).toEqual(mocks.checkout.mock.calls[0]);
+    vi.mocked(crypto.randomUUID).mockReturnValueOnce(currentId);
+    review();
+    await buy(true);
+    const stored = sessionStorage.getItem(key);
+    expect(JSON.parse(stored!)).toMatchObject({ checkoutRequestId: currentId, acceptance: { authority_confirmed: true } });
+    await act(async () => old.reject(refusal(code === 'STALE_ORDER_NEEDS_RECONCILIATION' ? 'CHECKOUT_ALREADY_IN_PROGRESS' : 'STALE_ORDER_NEEDS_RECONCILIATION')));
+    expect(sessionStorage.getItem(key)).toBe(stored);
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Checking checkout…' }).disabled).toBe(true);
+    expect(mocks.toast).toHaveBeenCalledOnce();
+    await act(async () => current.reject(new Error('synthetic unknown outcome')));
+    expect(screen.getByRole('button', { name: 'Retry checkout' })).toBeTruthy();
+    expect(screen.getByRole('link', { name: 'My Purchases' })).toBeTruthy();
+  });
+
+  it('lets the server decide when the order list still shows a created attempt', async () => {
+    mocks.checkout.mockRejectedValueOnce(refusal(code));
+    const first = await mount(true, purchase);
+    await buy(true);
+    first.unmount();
+    mocks.orders.mockResolvedValue([{ id: 'old-attempt', listing_id: props.listingId, status: 'created' }]);
+    const returned = await mount(true, purchase);
+    review();
+    // Domain preflight may return ACTIVE_ORDER before transaction preparation.
+    vi.mocked(crypto.randomUUID).mockReturnValueOnce('00000000-0000-4000-8000-000000000002');
+    const pending = deferred<never>();
+    mocks.checkout.mockReturnValueOnce(pending.promise);
+    await buy(true);
+    returned.unmount();
+    await mount(true, purchase);
+    await act(async () => pending.reject(refusal('ACTIVE_ORDER')));
+    expect(screen.queryByRole('button', { name: 'Retry checkout' })).toBeNull();
+    expect(JSON.parse(sessionStorage.getItem(key)!)).toMatchObject({ blockedCode: code });
+    review();
+    vi.mocked(crypto.randomUUID).mockReturnValueOnce('00000000-0000-4000-8000-000000000003');
+    mocks.checkout.mockResolvedValueOnce({ order_id: 'accepted-order' });
+    await buy(true);
+    expect(mocks.checkout).toHaveBeenCalledTimes(3);
+    expect(sessionStorage.getItem(key)).toBeNull();
+  });
+
+  it.each(['delivered', 'completed'])('preserves the restriction for an expired %s purchase', async status => {
+    mocks.checkout.mockRejectedValueOnce(refusal(code));
+    const first = await mount(true, purchase);
+    await buy(true);
+    first.unmount();
+    mocks.orders.mockResolvedValue([
+      { id: 'old-attempt', listing_id: props.listingId, status: 'created' },
+      { id: 'existing-order', listing_id: props.listingId, status, access_expired: true },
+    ]);
+    await mount(true, purchase);
+    expect(screen.getByRole('link', { name: 'View purchase' }).getAttribute('href')).toBe('/dashboard/orders/existing-order');
+    expect(screen.queryByRole('button', { name: /I checked My Purchases|Retry checkout|Accept and/ })).toBeNull();
+    expect(mocks.checkout).toHaveBeenCalledOnce();
+  });
+});
 
 describe.each([false, true])('purchase visit lifetime, domain=%s', domain => {
   it.each(['accepted', 'failure'] as const)('retires pending terms %s on unmount', async outcome => {

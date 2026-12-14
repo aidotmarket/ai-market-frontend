@@ -8,7 +8,7 @@ import { useParams } from 'next/navigation';
 import { useAuthStore } from '@/store/auth';
 import { getCheckoutHandoff, type CheckoutHandoff } from '@/api/checkout';
 import { getListing } from '@/api/listings';
-import BuyButton, { parseCheckoutRefusal } from '@/components/BuyButton';
+import BuyButton, { orderCheckoutRefusal, parseCheckoutRefusal, type CheckoutRefusal } from '@/components/BuyButton';
 import { checkoutDomainEnabled, checkoutOrderRefusalCode, paymentUrl, validHandoffToken } from '@/lib/checkout-domain';
 import { isListingLicenseDetails } from '@/lib/listingLicense';
 import type { ListingDetail } from '@/types';
@@ -26,8 +26,12 @@ export default function CheckoutHandoffReview() {
   const [reload, setReload] = useState(0);
   const [expiryCheck, setExpiryCheck] = useState<{ identity: string; failed: boolean } | null>(null);
   const [purchaseStarted, setPurchaseStarted] = useState<string | null>(null);
+  const [consumedRefusal, setConsumedRefusal] = useState<{ identity: string; refusal: CheckoutRefusal } | null>(null);
   const [now, setNow] = useState(() => Date.now());
   const buyerId = user?.id;
+  const onConsumedOrderRefused = useCallback((refusal: CheckoutRefusal) => {
+    setConsumedRefusal({ identity, refusal });
+  }, [identity]);
   const applyOrderRefusal = useCallback((cause: unknown) => {
     if (!checkoutOrderRefusalCode(cause) || !buyerId) return false;
     discardHandoffCheckoutAcceptance(buyerId, token);
@@ -65,7 +69,9 @@ export default function CheckoutHandoffReview() {
     const handoff = data?.handoff;
     if (user && handoff?.status === 'consumed'
       && ['finalised', 'failed', 'payment_conflict', 'refunded'].includes(handoff.checkout_status || '')) {
-      clearCheckoutReplay(checkoutReplayKey(user.id, handoff.listing_id, handoff.version_id, token));
+      const key = checkoutReplayKey(user.id, handoff.listing_id, handoff.version_id, token);
+      const replay = readCheckoutReplay(key, true);
+      if (!replay || 'acceptance' in replay) clearCheckoutReplay(key);
     }
   }, [data, user, token]);
   useEffect(() => {
@@ -104,12 +110,19 @@ export default function CheckoutHandoffReview() {
     if (handoff.status === 'consumed') {
       const finalised = handoff.checkout_status === 'finalised';
       const processing = handoff.checkout_status === 'reserved' || handoff.checkout_status === 'provider_unknown';
-      content = <><h1>Checkout {finalised ? 'started' : handoff.checkout_status === 'failed' ? 'failed' : handoff.checkout_status === 'refunded' ? 'refunded' : handoff.checkout_status === 'payment_conflict' ? 'needs review' : 'processing'}</h1>
+      const replay = readCheckoutReplay(checkoutReplayKey(user.id, handoff.listing_id, handoff.version_id, token), true);
+      const refused = consumedRefusal?.identity === identity ? consumedRefusal.refusal
+        : replay && 'blockedCode' in replay && orderCheckoutRefusal(replay.blockedCode);
+      if (refused) content = <><h1>Checkout needs review</h1><p role="alert">{refused.message}</p>
+        {refused.webPath && <Link href={refused.webPath}>{refused.linkLabel}</Link>}
+        <a href={`/listings/${encodeURIComponent(handoff.listing_id)}`}>Review the current listing</a>
+        {handoff.order_id && <Link href={`/dashboard/orders/${encodeURIComponent(handoff.order_id)}`}>View order</Link>}</>;
+      else content = <><h1>Checkout {finalised ? 'started' : handoff.checkout_status === 'failed' ? 'failed' : handoff.checkout_status === 'refunded' ? 'refunded' : handoff.checkout_status === 'payment_conflict' ? 'needs review' : 'processing'}</h1>
         {processing && <><p role="status">Checkout is processing. Check its status before continuing.</p><button onClick={() => setReload(value => value + 1)}>Check checkout status</button></>}
-        {processing && readCheckoutReplay(checkoutReplayKey(user.id, handoff.listing_id, handoff.version_id, token), true) &&
+        {processing && replay && 'acceptance' in replay &&
           <BuyButton key={identity} listingId={handoff.listing_id} versionId={handoff.version_id}
             slug="" price={handoff.price_cents / 100} pricingType="one_time"
-            checkoutContext={{ handoffToken: token }} recoveryOnly />}
+            checkoutContext={{ handoffToken: token }} onCheckoutOrderRefused={onConsumedOrderRefused} recoveryOnly />}
         {handoff.checkout_status === 'payment_conflict' && <p role="alert">A payment is being reconciled. This cancelled order will not be fulfilled.</p>}
         {finalised && paymentUrl(handoff.checkout_url) && <a href={handoff.checkout_url} rel="noreferrer" referrerPolicy="no-referrer">Continue to payment</a>}
         {handoff.order_id && <Link href={`/dashboard/orders/${encodeURIComponent(handoff.order_id)}`}>View order</Link>}</>;

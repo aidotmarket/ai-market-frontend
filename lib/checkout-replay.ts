@@ -1,15 +1,22 @@
 import { sha256 } from '@noble/hashes/sha2.js';
 import { bytesToHex } from '@noble/hashes/utils.js';
 import type { LicenseAcceptanceFields } from '@/types';
-import { isCheckoutOrderBlock, type CheckoutOrderBlockCode } from './checkout-domain';
+import { checkoutOrderRefusalCode, isCheckoutOrderBlock, type CheckoutOrderBlockCode } from './checkout-domain';
+
+export type CheckoutReplayBlock = {
+  blockedCode: CheckoutOrderBlockCode;
+  checkoutRequestId?: string;
+};
 
 type CheckoutReplay = {
   acceptance: LicenseAcceptanceFields;
   checkoutRequestId?: string;
-} | {
-  blockedCode: CheckoutOrderBlockCode;
-  checkoutRequestId?: string;
-};
+  priorBlock?: CheckoutReplayBlock;
+} | CheckoutReplayBlock;
+
+type OrderRefusalCode = NonNullable<ReturnType<typeof checkoutOrderRefusalCode>>;
+type ReplayRefusalListener = (key: string, checkoutRequestId: string | undefined, code?: OrderRefusalCode) => void;
+const refusalListeners = new Set<ReplayRefusalListener>();
 
 const replayPrefix = 'checkout_replay:';
 const handoffFingerprint = (token: string) => bytesToHex(sha256(new TextEncoder().encode(token)));
@@ -27,6 +34,23 @@ export function saveCheckoutReplay(key: string, replay: CheckoutReplay): void {
 
 export function clearCheckoutReplay(key: string): void {
   try { sessionStorage.removeItem(key); } catch { /* Storage can be disabled. */ }
+}
+
+export function subscribeToCheckoutRefusals(listener: ReplayRefusalListener): () => void {
+  refusalListeners.add(listener);
+  return () => { refusalListeners.delete(listener); };
+}
+
+export function retireCheckoutAcceptance(key: string, checkoutRequestId: string | undefined, code?: OrderRefusalCode): void {
+  const replay = readCheckoutReplay(key, checkoutRequestId === undefined);
+  if (replay && 'acceptance' in replay && replay.checkoutRequestId === checkoutRequestId) {
+    const block = isCheckoutOrderBlock(code) ? { blockedCode: code, checkoutRequestId } : replay.priorBlock;
+    if (block) saveCheckoutReplay(key, block);
+    else clearCheckoutReplay(key);
+  }
+  // Storage writes in this document do not emit a storage event. A remounted
+  // visit may already have restored this claim, including into memory only.
+  for (const listener of refusalListeners) listener(key, checkoutRequestId, code);
 }
 
 // A refused first inspection can identify the buyer and handoff, but supplies no listing or version.
@@ -58,10 +82,14 @@ export function readCheckoutReplay(key: string, handoff: boolean): CheckoutRepla
       || !['typed_name', 'signer_title', 'business_legal_name'].every(field => typeof a[field] === 'string' && a[field].trim())
       || !/^[A-Z]{2}$/.test(a.jurisdiction)) return null;
     // Restore only known acceptance fields; never credentials or submitted CSRF.
+    const prior = saved.priorBlock;
+    const priorBlock = !handoff && prior && isCheckoutOrderBlock(prior.blockedCode)
+      && typeof prior.checkoutRequestId === 'string' && requestIdPattern.test(prior.checkoutRequestId)
+      ? { blockedCode: prior.blockedCode, checkoutRequestId: prior.checkoutRequestId } : undefined;
     return { acceptance: {
       accept_license_sha256: a.accept_license_sha256, accept_covenant_sha256: a.accept_covenant_sha256,
       accept_rider_sha256: a.accept_rider_sha256, authority_confirmed: true, typed_name: a.typed_name,
       signer_title: a.signer_title, business_legal_name: a.business_legal_name, jurisdiction: a.jurisdiction,
-    }, ...identity };
+    }, ...identity, ...(priorBlock ? { priorBlock } : {}) };
   } catch { return null; }
 }

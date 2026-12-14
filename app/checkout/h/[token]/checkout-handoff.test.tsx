@@ -179,6 +179,36 @@ it.each(['finalised', 'failed', 'payment_conflict', 'refunded'] as const)('never
   expect(mocks.buy).not.toHaveBeenCalled();
   await waitFor(() => expect(sessionStorage.getItem(key)).toBeNull());
 });
+it.each(['STALE_ORDER_NEEDS_RECONCILIATION', 'CHECKOUT_ALREADY_IN_PROGRESS'])('retires a restored consumed handoff after late %s', async code => {
+  mocks.realBuy = true;
+  const key = checkoutReplayKey('owner', 'listing', 'version', mocks.token);
+  saveCheckoutReplay(key, { acceptance: { accept_license_sha256: license.sha256, accept_covenant_sha256: license.covenant_sha256,
+    accept_rider_sha256: null, authority_confirmed: true, typed_name: 'Synthetic Buyer', signer_title: 'Director', business_legal_name: 'Synthetic Ltd', jurisdiction: 'GB' } });
+  mocks.get.mockResolvedValue({ ...handoff, status: 'consumed', checkout_status: 'provider_unknown' });
+  let rejectOld!: (reason: unknown) => void;
+  let finishRetry!: (result: { checkout_url: string }) => void;
+  mocks.create.mockReturnValueOnce(new Promise((_resolve, reject) => { rejectOld = reject; }))
+    .mockReturnValueOnce(new Promise(resolve => { finishRetry = resolve; }));
+  const first = render(<CheckoutHandoffReview />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Retry checkout' }));
+  first.unmount();
+  const returned = render(<CheckoutHandoffReview />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Retry checkout' }));
+  const error = new AxiosError('synthetic refusal');
+  error.response = { status: 409, data: { detail: { code } } } as never;
+  await act(async () => rejectOld(error));
+  expect(screen.getByRole('link', { name: 'My Purchases' })).toBeTruthy();
+  expect(screen.getByRole('link', { name: 'Review the current listing' }).getAttribute('href')).toBe('/listings/listing');
+  expect(screen.queryByText(/checkout is processing/i)).toBeNull();
+  expect(screen.queryByRole('button', { name: /retry checkout|check checkout status/i })).toBeNull();
+  await act(async () => finishRetry({ checkout_url: 'https://checkout.stripe.com/c/pay/synthetic' }));
+  expect(JSON.parse(sessionStorage.getItem(key)!)).toEqual({ blockedCode: code });
+  returned.unmount();
+  render(<CheckoutHandoffReview />);
+  await screen.findByRole('link', { name: 'My Purchases' });
+  expect(screen.queryByRole('button', { name: 'Retry checkout' })).toBeNull();
+  expect(mocks.create).toHaveBeenCalledTimes(2);
+});
 it.each([
   ['https://checkout.stripe.com/c/pay/test', true],
   ['https://pay.ai.market/c/pay/test', true],
