@@ -14,7 +14,13 @@ export type ListingReceiptScope = Readonly<Extract<FlowScope, { kind: 'listing' 
 export type ListingReceiptQuestion = Readonly<{ id: string; draftRevision: number }>;
 export type ListingReceiptSelection =
   | { kind: 'draft'; question: ListingReceiptQuestion }
+  | { kind: 'retained'; question: ListingReceiptQuestion }
   | { kind: 'turn'; ordinal: number };
+
+type RetainedDraft = Readonly<{ question: ListingReceiptQuestion; text: string }>;
+
+/** The caller supplies the exact current checkpoint draft and its verified binding. */
+export type MatchedListingDraft = RetainedDraft & Readonly<{ scope: ListingReceiptScope }>;
 
 export type ListingDeliveryAttempt = Readonly<{
   question: ListingReceiptQuestion;
@@ -42,11 +48,12 @@ export interface ListingReceiptModel {
   subscribe(listener: () => void): () => void;
   getVersion(): number;
   read(selection: ListingReceiptSelection): { outcome: DeliveryOutcome | 'none'; canIssue: boolean };
-  refresh(): Promise<void>;
+  refresh(draft?: MatchedListingDraft): Promise<void>;
+  retainedDrafts(currentDraftRevision: number): readonly RetainedDraft[];
   promote(question: ListingReceiptQuestion, turnOrdinal: number): boolean;
   /** Call only on explicit, independently authorized issuance. Reserves once
    * in this owner. The caller supplies a fresh, server-compatible command ID. */
-  reserve(selection: ListingReceiptSelection, commandId: string): ListingDeliveryAttempt | null;
+  reserve(selection: ListingReceiptSelection, commandId: string, draft?: MatchedListingDraft): ListingDeliveryAttempt | null;
   markUnknown(attempt: ListingDeliveryAttempt): void;
 }
 
@@ -73,6 +80,7 @@ function canIssueAfter(outcome: DeliveryOutcome | 'none') {
 
 function createBinding(scope: ListingReceiptScope, readReceipts: ListingReceiptReader) {
   const receipts = new Map<string, ListingDeliveryReceipt>();
+  const retained = new Map<string, RetainedDraft>();
   const turns = new Map<number, ListingReceiptQuestion>();
   const ordinals = new Map<string, number>();
   const commands = new Map<string, { key: string; number: number }>();
@@ -96,7 +104,16 @@ function createBinding(scope: ListingReceiptScope, readReceipts: ListingReceiptR
       || (previousOrdinal !== undefined && previousOrdinal !== ordinal)) return false;
     turns.set(ordinal, { ...question });
     ordinals.set(key, ordinal);
+    retained.delete(key);
     return true;
+  }
+
+  function retainUnresolvedDraft(key: string, text: string) {
+    const receipt = receipts.get(key);
+    if (retained.has(key) || ordinals.has(key)
+      || (receipt?.outcome !== 'pending' && receipt?.outcome !== 'unknown')) return;
+    const question = Object.freeze({ ...receipt.attempt.question });
+    retained.set(key, Object.freeze({ question, text }));
   }
 
   function merge({ attempt, outcome, turnOrdinal }: ListingDeliveryReceipt) {
@@ -123,7 +140,9 @@ function createBinding(scope: ListingReceiptScope, readReceipts: ListingReceiptR
   }
 
   function selectedQuestion(selection: ListingReceiptSelection) {
-    return selection.kind === 'draft' ? selection.question : turns.get(selection.ordinal);
+    if (selection.kind === 'turn') return turns.get(selection.ordinal);
+    if (selection.kind === 'retained') return retained.get(questionKey(selection.question))?.question;
+    return selection.question;
   }
 
   const model: ListingReceiptModel = {
@@ -136,10 +155,14 @@ function createBinding(scope: ListingReceiptScope, readReceipts: ListingReceiptR
     read(selection) {
       const question = selectedQuestion(selection);
       const outcome = (question && receipts.get(questionKey(question))?.outcome) ?? 'none';
-      return { outcome, canIssue: active && ready && !!question && canIssueAfter(outcome) };
+      return { outcome, canIssue: active && ready && selection.kind !== 'retained' && !!question && canIssueAfter(outcome) };
     },
-    async refresh() {
+    retainedDrafts: (currentDraftRevision) => [...retained.values()]
+      .filter(({ question }) => question.draftRevision < currentDraftRevision),
+    async refresh(draft) {
       if (!active) return;
+      const matched = draft && sameScope(scope, draft.scope)
+        ? { key: questionKey(draft.question), text: draft.text } : undefined;
       const readNumber = ++latestRead;
       ready = false;
       publish();
@@ -151,6 +174,14 @@ function createBinding(scope: ListingReceiptScope, readReceipts: ListingReceiptR
           valid = true;
           for (const receipt of result.receipts) {
             if (!merge(receipt)) valid = false;
+          }
+          if (valid && matched) {
+            const current = receipts.get(matched.key);
+            // Only use the accepted attempt from this read. An omission or a
+            // superseded attempt cannot supply the association.
+            if (current && result.receipts.some(({ attempt }) => attempt.commandId === current.attempt.commandId)) {
+              retainUnresolvedDraft(matched.key, matched.text);
+            }
           }
         }
       } catch {
@@ -166,15 +197,18 @@ function createBinding(scope: ListingReceiptScope, readReceipts: ListingReceiptR
       publish();
       return true;
     },
-    reserve(selection, commandId) {
+    reserve(selection, commandId, draft) {
       const question = selectedQuestion(selection);
       if (!question || !model.read(selection).canIssue || !commandId || commands.has(commandId)) return null;
       const key = questionKey(question);
+      if (draft && (selection.kind !== 'draft' || !sameScope(scope, draft.scope)
+        || questionKey(draft.question) !== key)) return null;
       const number = (receipts.get(key)?.attempt.number ?? 0) + 1;
       if (!Number.isSafeInteger(number)) return null;
       const attempt = { question: { ...question }, number, commandId };
       receipts.set(key, { attempt, outcome: 'pending' });
       commands.set(commandId, { key, number });
+      if (draft) retainUnresolvedDraft(key, draft.text);
       publish();
       return attempt;
     },
@@ -193,6 +227,7 @@ function createBinding(scope: ListingReceiptScope, readReceipts: ListingReceiptR
     retire() {
       active = false;
       receipts.clear();
+      retained.clear();
       turns.clear();
       ordinals.clear();
       commands.clear();
