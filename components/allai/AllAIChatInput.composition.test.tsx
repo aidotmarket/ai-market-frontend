@@ -14,7 +14,6 @@ const context = vi.hoisted(() => ({
 vi.mock('./AllAIContext', () => ({
   useAllAI: () => context,
 }));
-vi.mock('./WizardAllAIBridge', () => ({ useWizardBridge: () => null }));
 
 const draft = '  candidate text  ';
 const send = context.sendMessage;

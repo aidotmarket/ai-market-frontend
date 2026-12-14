@@ -67,12 +67,6 @@ export interface AnonymousNextStep {
   requires_account: boolean;
 }
 
-export interface FieldProposalEvent {
-  field: string;
-  value: string;
-  reasoning: string;
-}
-
 interface AllAIContextValue {
   registerGatewayLocators?: (gatewayId?: string | null, attemptId?: string, listingId?: string) => () => void;
   supportSession?: OrderIssueSession | null;
@@ -97,14 +91,6 @@ interface AllAIContextValue {
   setLocale: (locale: AnonymousAllAILocale) => void;
   anonymousSurfaceActive: boolean;
   anonymousAvailable: boolean;
-  // Wizard bridge callbacks
-  onFieldProposal: ((proposal: FieldProposalEvent) => void) | null;
-  setOnFieldProposal: (cb: ((proposal: FieldProposalEvent) => void) | null) => void;
-  onBatchProposal: ((proposals: FieldProposalEvent[]) => void) | null;
-  setOnBatchProposal: (cb: ((proposals: FieldProposalEvent[]) => void) | null) => void;
-  // Form snapshot getter for G1-M1
-  formSnapshotGetter: (() => Record<string, any>) | null;
-  setFormSnapshotGetter: (getter: (() => Record<string, any>) | null) => void;
 }
 
 const AllAIContext = createContext<AllAIContextValue | null>(null);
@@ -342,15 +328,6 @@ export function AllAIProvider({ children }: { children: ReactNode }) {
   const localConversationStartedRef = useRef(false);
   const returnFocusRef = useRef<HTMLElement | null>(null);
 
-  // Wizard bridge callbacks
-  const onFieldProposalRef = useRef<((proposal: FieldProposalEvent) => void) | null>(null);
-  const onBatchProposalRef = useRef<((proposals: FieldProposalEvent[]) => void) | null>(null);
-  const formSnapshotGetterRef = useRef<(() => Record<string, any>) | null>(null);
-
-  const [onFieldProposalState, setOnFieldProposalState] = useState<((proposal: FieldProposalEvent) => void) | null>(null);
-  const [onBatchProposalState, setOnBatchProposalState] = useState<((proposals: FieldProposalEvent[]) => void) | null>(null);
-  const [formSnapshotGetterState, setFormSnapshotGetterState] = useState<(() => Record<string, any>) | null>(null);
-
   useEffect(() => {
     // Initialize once. Route and authentication changes keep the visitor's choice.
     setLocale(preferredAnonymousAllAILocale(navigator.language));
@@ -387,21 +364,6 @@ export function AllAIProvider({ children }: { children: ReactNode }) {
       if (timer) clearTimeout(timer);
     };
   }, [anonymousSurfaceActive, pathname]);
-
-  const setOnFieldProposal = useCallback((cb: ((proposal: FieldProposalEvent) => void) | null) => {
-    onFieldProposalRef.current = cb;
-    setOnFieldProposalState(() => cb);
-  }, []);
-
-  const setOnBatchProposal = useCallback((cb: ((proposals: FieldProposalEvent[]) => void) | null) => {
-    onBatchProposalRef.current = cb;
-    setOnBatchProposalState(() => cb);
-  }, []);
-
-  const setFormSnapshotGetter = useCallback((getter: (() => Record<string, any>) | null) => {
-    formSnapshotGetterRef.current = getter;
-    setFormSnapshotGetterState(() => getter);
-  }, []);
 
   // Restore session on mount
   useEffect(() => {
@@ -762,30 +724,6 @@ export function AllAIProvider({ children }: { children: ReactNode }) {
               );
             }
 
-            // Field proposal from wizard tools
-            if (evt.type === 'field_proposal' && typeof evt.field === 'string') {
-              onFieldProposalRef.current?.({
-                field: evt.field,
-                value: typeof evt.value === 'string' ? evt.value : '',
-                reasoning: typeof evt.reasoning === 'string' ? evt.reasoning : '',
-              });
-            }
-
-            // Batch proposal from wizard tools
-            if (evt.type === 'batch_proposal' && Array.isArray(evt.proposals)) {
-              onBatchProposalRef.current?.(
-                evt.proposals
-                  .filter((proposal): proposal is Record<string, unknown> => (
-                    typeof proposal === 'object' && proposal !== null
-                  ))
-                  .map((proposal) => ({
-                    field: typeof proposal.field === 'string' ? proposal.field : '',
-                    value: typeof proposal.value === 'string' ? proposal.value : '',
-                    reasoning: typeof proposal.reasoning === 'string' ? proposal.reasoning : '',
-                  }))
-              );
-            }
-
             const ticketStatusCards = extractTicketStatusCards(evt as Record<string, any>);
             if (ticketStatusCards) {
               setMessages((prev) =>
@@ -874,9 +812,6 @@ export function AllAIProvider({ children }: { children: ReactNode }) {
         reportSession, openReportIssue, leaveReportIssue, separateViewReport, previousReports, selectReport,
         isOpen, open, close, toggle, messages, isStreaming, sendMessage, page: contextPath,
         isSignedIn: Boolean(user), locale, setLocale, anonymousSurfaceActive, anonymousAvailable,
-        onFieldProposal: onFieldProposalState, setOnFieldProposal,
-        onBatchProposal: onBatchProposalState, setOnBatchProposal,
-        formSnapshotGetter: formSnapshotGetterState, setFormSnapshotGetter,
       }}
     >
       <AllAISupportBridge.Provider value={{ openSupportConversation }}>{children}</AllAISupportBridge.Provider>

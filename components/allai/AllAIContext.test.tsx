@@ -37,7 +37,6 @@ import { advanceAuthSessionOwner } from '@/lib/auth-session-owner';
 import AllAIPanel from './AllAIPanel';
 import AllAIMessage from './AllAIMessage';
 import { anonymousAllAIResources, ANONYMOUS_ALLAI_LOCALES } from '@/lib/i18n/anonymous-allai';
-vi.mock('./WizardAllAIBridge', () => ({ useWizardBridge: () => null }));
 
 const SESSION_KEY = 'allai-session-id';
 const SESSION_URL = 'http://localhost:8000/api/allai/support/anonymous/session';
@@ -232,21 +231,18 @@ describe('signed-in message contract', () => {
     const view = renderProvider();
     const gateway = '647e1fc6-0926-4bdf-b564-b8b5a7b3b706';
     const attempt = '916794c2-f4b4-4bd0-94c9-e6b84dea1ded';
-    const capture = vi.fn(() => ({ code: 'private form value' }));
     const reveal = document.createElement('div');
     reveal.innerHTML = '<input value="ABCD-EFGH-JKMN" /><span>hidden reveal state</span>';
     view.container.append(reveal);
     act(() => {
-      context().setFormSnapshotGetter(capture);
       context().registerGatewayLocators?.(gateway, attempt);
     });
     await send('Check my gateway checklist');
     expect(messagePayload(messageCalls()[0]).context).toEqual({ page: mocks.pathname, gateway_id: gateway, attempt_id: attempt });
     expect(messagePayload(messageCalls()[0]).session_id).toBe('private-test-session');
     expect(context().messages.at(-1)?.content).toBe('Checklist answer');
-    expect(String(requestInit(messageCalls()[0]).body)).not.toMatch(/ABCD-EFGH-JKMN|hidden reveal state|private form value/);
+    expect(String(requestInit(messageCalls()[0]).body)).not.toMatch(/ABCD-EFGH-JKMN|hidden reveal state/);
     expect(sessionStorage.getItem(SESSION_KEY)).toBe('stale-session');
-    expect(capture).not.toHaveBeenCalled();
     mocks.auth.user = { id: 'seller-two', role: 'seller' };
     mocks.auth.token = 'seller-two-bearer';
     view.rerenderProvider();
@@ -1268,16 +1264,10 @@ describe('supported locales across normal buyer and seller chat surfaces', () =>
       throw new Error(`Unexpected request: ${url}`);
     });
     renderProvider();
-    const field = vi.fn();
-    const batch = vi.fn();
-    act(() => { context().setLocale(locale); context().setOnFieldProposal(field); context().setOnBatchProposal(batch); });
+    act(() => { context().setLocale(locale); });
     await send();
     expect(context().messages.at(-1)).toMatchObject({ safeOutcome: 'answer_unverified', content: anonymousAllAIResources(locale).safeOutcomes.answer_unverified });
-    expect(field).not.toHaveBeenCalled();
-    expect(batch).not.toHaveBeenCalled();
     await send();
-    expect(field).toHaveBeenCalledExactlyOnceWith({ field: 'title', value: 'Draft', reasoning: 'Reason' });
-    expect(batch).toHaveBeenCalledExactlyOnceWith([{ field: 'description', value: 'Description', reasoning: 'Reason' }]);
     expect(context().messages.at(-1)).toMatchObject({ content: 'Validated', factRevisionSet: 'e'.repeat(64) });
   });
 });

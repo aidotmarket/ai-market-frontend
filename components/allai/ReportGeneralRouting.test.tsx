@@ -15,7 +15,6 @@ vi.mock('@/api/anonymousChat', () => ({ createAnonymousSession: ports.create,
   sendAnonymousMessage: ports.send, readAnonymousMessageStream: ports.stream, getAnonymousChatStatus: vi.fn() }));
 vi.mock('@/api/notifications', () => ({ getNotifications: ports.notifications,
   getUnreadNotificationCount: ports.count, markNotificationRead: ports.mark, markAllNotificationsRead: ports.mark }));
-vi.mock('./WizardAllAIBridge', () => ({ useWizardBridge: () => null }));
 import { AllAIProvider, useAllAI } from './AllAIContext';
 import AllAIPanel from './AllAIPanel';
 import NotificationCenter from '@/components/NotificationCenter';

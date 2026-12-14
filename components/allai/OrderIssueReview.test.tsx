@@ -7,7 +7,6 @@ const route = vi.hoisted(() => ({ path: '/dashboard/orders/order-fixture' }));
 const ports = vi.hoisted(() => ({ open: vi.fn(), recover: vi.fn(), save: vi.fn(), guide: vi.fn(), confirm: vi.fn(), conversation: vi.fn(), reply: vi.fn(), receipt: vi.fn() }));
 vi.mock('next/navigation', () => ({ usePathname: () => route.path }));
 vi.mock('@/api/support', async original => ({ ...await original<typeof import('@/api/support')>(), support: ports }));
-vi.mock('./WizardAllAIBridge', () => ({ useWizardBridge: () => null }));
 import { AllAIProvider, useAllAI } from './AllAIContext';
 import AllAIPanel from './AllAIPanel';
 import OrderIssueReport from './OrderIssueReport';

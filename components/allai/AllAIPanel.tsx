@@ -5,8 +5,6 @@ import { useAllAI } from './AllAIContext';
 import OrderIssueReport, { SupportConversation } from './OrderIssueReport';
 import AllAIMessage from './AllAIMessage';
 import AllAIChatInput from './AllAIChatInput';
-import FieldProposalCard from './FieldProposalCard';
-import { useWizardBridge } from './WizardAllAIBridge';
 import {
   ANONYMOUS_ALLAI_LOCALES,
   anonymousAllAIResources,
@@ -38,7 +36,6 @@ export default function AllAIPanel({ dockOnDesktop = false }: { dockOnDesktop?: 
     page,
   } = useAllAI();
   const resources = anonymousAllAIResources(locale);
-  const bridge = useWizardBridge();
   const scrollRef = useRef<HTMLDivElement>(null);
   const [visible, setVisible] = useState(false);
   const [isMobile, setIsMobile] = useState(false);
@@ -326,17 +323,6 @@ export default function AllAIPanel({ dockOnDesktop = false }: { dockOnDesktop?: 
             isStreaming={isStreaming && msg === messages[messages.length - 1]}
           />
         ))}
-        {bridge && Array.from(bridge.pendingProposals.values())
-          .filter((p) => p.status === 'pending')
-          .map((p) => (
-            <FieldProposalCard
-              key={`proposal-${p.field}-${p.timestamp}`}
-              proposal={p}
-              onAccept={() => bridge.acceptProposal(p.field)}
-              onEdit={(v) => bridge.editProposal(p.field, v)}
-              onReject={() => bridge.rejectProposal(p.field)}
-            />
-          ))}
       </div>
 
       {/* Input */}
