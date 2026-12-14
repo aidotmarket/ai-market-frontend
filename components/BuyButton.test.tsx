@@ -953,10 +953,12 @@ describe('connector checkout handoff and domain purchase', () => {
     expect(sessionStorage.getItem(key)).toBe(frozen);
   });
   it('retains a reconciliation-required claim across reload without offering a fresh purchase', async () => {
+    const buyerId = 'buyer-with-operator-hold';
+    useAuthStore.setState({ user: { id: buyerId } as never });
     vi.mocked(createCheckout).mockRejectedValueOnce(new AxiosError('response lost', 'ERR_NETWORK'))
       .mockRejectedValue(error(503, 'CHECKOUT_OPERATOR_RECONCILIATION_REQUIRED'));
     const view = await accept();
-    const key = checkoutReplayKey('buyer-1', props.listingId);
+    const key = checkoutReplayKey(buyerId, props.listingId);
     const frozen = sessionStorage.getItem(key);
     fireEvent.click(await screen.findByRole('button', { name: 'Retry checkout' }));
     await screen.findAllByText('This purchase requires operator reconciliation. Keep this checkout for recovery.');
@@ -979,6 +981,7 @@ describe('connector checkout handoff and domain purchase', () => {
     expect(sessionStorage.getItem(checkoutReplayKey('buyer-1', props.listingId))).toBeNull();
   });
   it('retries the same acceptance with Web Storage disabled', async () => {
+    useAuthStore.setState({ user: { id: 'buyer-without-storage' } as never });
     vi.stubGlobal('sessionStorage', {
       getItem: () => { throw new Error('disabled'); },
       setItem: () => { throw new Error('disabled'); },

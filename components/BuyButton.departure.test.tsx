@@ -449,29 +449,48 @@ it.each([false, true])('retires refused domain consent after unmount, already re
   expect(mocks.toast).not.toHaveBeenCalled();
 });
 
-it('preserves a newer domain claim when the previous request refuses late', async () => {
+it.each(['CHECKOUT_REVIEW_REQUIRED', 'CHECKOUT_OPERATOR_RECONCILIATION_REQUIRED'])('preserves a newer domain claim when the previous request reports %s late', async code => {
+  mocks.state.user.id = `newer-claim-${code}`;
+  const key = checkoutReplayKey(mocks.state.user.id, props.listingId, version.versionId);
   const old = deferred<never>();
   const current = deferred<never>();
   mocks.checkout.mockReturnValueOnce(old.promise)
     .mockRejectedValueOnce(refusal('CHECKOUT_ALREADY_IN_PROGRESS'))
     .mockReturnValueOnce(current.promise);
   const first = await mount(true, version);
-  await buy(true);
+  await buy(true, 'Older signer');
   first.unmount();
-  await mount(true, version);
+  const next = await mount(true, version);
   await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Retry checkout' })));
   expect(mocks.checkout.mock.calls[1]).toEqual(mocks.checkout.mock.calls[0]);
   await reviewAfterPurchases();
   vi.mocked(crypto.randomUUID).mockReturnValueOnce(freshId);
   await buy(true);
-  const saved = sessionStorage.getItem(directKey);
+  const saved = sessionStorage.getItem(key);
   expect(JSON.parse(saved!).checkoutRequestId).toBe(freshId);
-  await act(async () => old.reject(refusal('CHECKOUT_REVIEW_REQUIRED')));
-  expect(sessionStorage.getItem(directKey)).toBe(saved);
+  await act(async () => old.reject(refusal(code)));
+  expect(sessionStorage.getItem(key)).toBe(saved);
   expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Checking checkout…' }).disabled).toBe(true);
   expect(mocks.toast).not.toHaveBeenCalled();
   await act(async () => current.reject(new Error('synthetic unknown outcome')));
-  expect(screen.getByRole('button', { name: 'Retry checkout' })).toBeTruthy();
+  const retry = screen.getByRole<HTMLButtonElement>('button', { name: 'Retry checkout' });
+  expect(retry.disabled).toBe(false);
+  mocks.checkout.mockRejectedValueOnce(new Error('synthetic unknown outcome'));
+  await act(async () => fireEvent.click(retry));
+  expect(mocks.checkout.mock.calls[3]).toEqual(mocks.checkout.mock.calls[2]);
+  if (code === 'CHECKOUT_OPERATOR_RECONCILIATION_REQUIRED') {
+    mocks.checkout.mockRejectedValueOnce(refusal('CHECKOUT_TERMINAL'));
+    await act(async () => fireEvent.click(retry));
+    next.unmount();
+    await mount(true, version);
+    expect(readCheckoutReplay(key, false)).toEqual({
+      acceptance: mocks.checkout.mock.calls[0][2], ...mocks.checkout.mock.calls[0][3],
+    });
+    const heldRetry = screen.getByRole<HTMLButtonElement>('button', { name: 'Retry checkout' });
+    expect(heldRetry.disabled).toBe(true);
+    fireEvent.click(heldRetry);
+    expect(mocks.checkout).toHaveBeenCalledTimes(5);
+  }
 });
 
 it('keeps the previous notice when a fresh domain request finds an active order after departure', async () => {
@@ -1038,6 +1057,9 @@ it.each(['unresolved', 'settled'] as const)('publishes the current v1 retry refu
 });
 
 it('keeps an operator-blocked replay when a different version publishes a departed refusal', async () => {
+  const buyerId = 'buyer-with-operator-hold';
+  mocks.state.user = { id: buyerId };
+  const olderKey = checkoutReplayKey(buyerId, props.listingId, version.versionId);
   mocks.realToast = true;
   const pending = deferred<never>();
   mocks.checkout.mockRejectedValueOnce(refusal('CHECKOUT_OPERATOR_RECONCILIATION_REQUIRED', 503))
@@ -1047,7 +1069,7 @@ it('keeps an operator-blocked replay when a different version publishes a depart
   const olderUi = within(older.container);
   const blockedRetry = () => olderUi.getByRole<HTMLButtonElement>('button', { name: 'Retry checkout' });
   expect(blockedRetry().disabled).toBe(true);
-  const olderReplay = readCheckoutReplay(directKey, false);
+  const olderReplay = readCheckoutReplay(olderKey, false);
 
   const newer = await mount(true, { ...version, versionId: 'v2' });
   const newerUi = within(newer.container);
@@ -1059,8 +1081,8 @@ it('keeps an operator-blocked replay when a different version publishes a depart
   await act(async () => pending.reject(refusal('CHECKOUT_REVIEW_REQUIRED')));
 
   expect(readDirectCheckoutRefusal(listingKey())).toBe('CHECKOUT_REVIEW_REQUIRED');
-  expect(readCheckoutReplay(directKey, false)).toEqual(olderReplay);
-  expect(readCheckoutReplay(checkoutReplayKey('buyer-a', props.listingId, 'v2'), false)).toBeNull();
+  expect(readCheckoutReplay(olderKey, false)).toEqual(olderReplay);
+  expect(readCheckoutReplay(checkoutReplayKey(buyerId, props.listingId, 'v2'), false)).toBeNull();
   expect(olderUi.getAllByRole('alert')).toHaveLength(1);
   expect(olderUi.getByRole('alert').textContent).toBe('This purchase requires operator reconciliation. Keep this checkout for recovery.');
   expect(blockedRetry().disabled).toBe(true);

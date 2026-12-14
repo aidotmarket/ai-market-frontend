@@ -27,6 +27,7 @@ import ListingLicenseDisclosure from '@/components/ListingLicenseDisclosure';
 import { ListingReviewNotice, useListingReturnGuard } from '@/components/listings/ListingReturnOwner';
 import {
   checkoutReplayKey, readCheckoutReplay, saveCheckoutReplay, clearCheckoutReplay,
+  type CheckoutReplay,
   beginDirectCheckoutClaim, completeDirectCheckoutClaim, readDirectCheckoutRefusal, clearDirectCheckoutRefusal,
   retireDirectCheckoutReplay, subscribeToDirectCheckoutRefusals, type DirectCheckoutGuidanceCode,
   hasDirectCheckoutOperatorHold, holdDirectCheckoutForOperator, subscribeToDirectCheckoutOperatorHolds,
@@ -150,10 +151,10 @@ export default function BuyButton({
   const purchaseCheck = useRef<symbol | null>(null);
   const acceptedRequest = useRef<{ identity: string; acceptance: LicenseAcceptanceFields; options: DomainCheckoutOptions } | null>(null);
   const [processingIdentity, setProcessingIdentity] = useState<string | null>(null);
-  const operatorHeld = useSyncExternalStore(subscribeToDirectCheckoutOperatorHolds, () => (
-    domainEnabled && directBuyer && acceptedRequest.current?.identity === requestIdentity
-      && hasDirectCheckoutOperatorHold(requestIdentity, acceptedRequest.current.options.checkoutRequestId)
-  ), () => false);
+  const isOperatorHeld = () => domainEnabled && directBuyer && isAuthenticated && hasDirectCheckoutOperatorHold(
+    requestIdentity, acceptedRequest.current?.identity === requestIdentity ? acceptedRequest.current.options.checkoutRequestId : undefined,
+  );
+  const operatorHeld = useSyncExternalStore(subscribeToDirectCheckoutOperatorHolds, isOperatorHeld, () => false);
   const inflightRef = useRef<symbol | null>(null);
   const reviewFacts = refusalCode ? JSON.stringify([
     requestIdentity, price, pricingType, termsVersion, disabledReason, recoveryOnly, licenseDetails?.sha256,
@@ -349,8 +350,7 @@ export default function BuyButton({
     if (!isCurrent() || visit?.context !== visitContext) return;
     const request = acceptedRequest.current;
     const hasAcceptedRequest = request?.identity === requestIdentity;
-    if (hasAcceptedRequest && (checkoutRefusal?.blocked
-      || (directBuyer && hasDirectCheckoutOperatorHold(requestIdentity, request.options.checkoutRequestId)))) return;
+    if (isOperatorHeld() || (hasAcceptedRequest && checkoutRefusal?.blocked)) return;
     if (recoveryOnly && !hasAcceptedRequest) return;
     if (disabledReason && !(domainEnabled && hasAcceptedRequest)) return;
     if (directBuyer && !hasAcceptedRequest) {
@@ -364,7 +364,8 @@ export default function BuyButton({
     setLoading(true);
     inflightRef.current = inflight;
     let submittedClaim: ReturnType<typeof beginDirectCheckoutClaim> | undefined;
-    const submittedClaimIsHeld = () => submittedClaim
+    let submittedReplay: CheckoutReplay | undefined;
+    const submittedClaimIsHeld = () => submittedClaim?.requestId
       && hasDirectCheckoutOperatorHold(submittedClaim.replayKey, submittedClaim.requestId);
 
     try {
@@ -386,8 +387,9 @@ export default function BuyButton({
         }
         const request = acceptedRequest.current;
         // Write before POST: a lost response or reload must reuse the accepted claim.
-        saveCheckoutReplay(requestIdentity, { acceptance: request.acceptance,
-          ...(request.options.checkoutRequestId ? { checkoutRequestId: request.options.checkoutRequestId } : {}) });
+        submittedReplay = { acceptance: request.acceptance,
+          ...(request.options.checkoutRequestId ? { checkoutRequestId: request.options.checkoutRequestId } : {}) };
+        saveCheckoutReplay(requestIdentity, submittedReplay);
         onCheckoutStarted?.();
         if (!isCurrentAttempt()) return;
         if (directBuyer && request.options.checkoutRequestId) {
@@ -398,7 +400,7 @@ export default function BuyButton({
         if (submittedClaimIsHeld()) { setProcessingIdentity(requestIdentity); return; }
         const destination = checkoutDestination(result);
         if (!destination) { setProcessingIdentity(requestIdentity); toast('Invalid checkout URL received. Retry to check the same purchase.', 'error'); return; }
-        clearCheckoutReplay(requestIdentity);
+        clearCheckoutReplay(requestIdentity, submittedClaim?.requestId);
         if (submittedClaim) completeDirectCheckoutClaim(submittedClaim);
         acceptedRequest.current = null;
         window.location.href = destination;
@@ -420,9 +422,9 @@ export default function BuyButton({
     } catch (err) {
       const currentAttempt = isCurrentAttempt();
       const outcome = domainEnabled ? checkoutOutcome(err) : null;
-      if (outcome === 'operator' && submittedClaim?.requestId) {
+      if (outcome === 'operator' && submittedClaim && submittedReplay) {
         // The response can arrive after this purchase child has been replaced.
-        holdDirectCheckoutForOperator(submittedClaim.replayKey, submittedClaim.requestId);
+        holdDirectCheckoutForOperator(submittedClaim.replayKey, submittedReplay);
       }
       if (submittedClaimIsHeld()) {
         if (currentAttempt) setProcessingIdentity(requestIdentity);
@@ -445,7 +447,7 @@ export default function BuyButton({
         const refusal = parseCheckoutRefusal(err, domainEnabled, window.location.pathname);
         setCheckoutRefusal(refusal);
         if (outcome === 'terminal' || outcome === 'rejected') {
-          clearCheckoutReplay(requestIdentity);
+          clearCheckoutReplay(requestIdentity, submittedClaim?.requestId);
           acceptedRequest.current = null;
           if (!refusal.blocked) setProcessingIdentity(null);
         }
@@ -481,7 +483,7 @@ export default function BuyButton({
     /^[A-Za-z]{2}$/.test(jurisdiction.trim()) && authorityConfirmed
   );
 
-  const canRecover = domainEnabled && processingIdentity === requestIdentity;
+  const canRecover = operatorHeld || (domainEnabled && processingIdentity === requestIdentity);
   const order = directBuyer
     ? (purchaseResult?.kind === 'protected' || (!refusalCode && purchaseResult?.kind === 'created') ? purchaseResult.order : null)
     : purchasedOrder;

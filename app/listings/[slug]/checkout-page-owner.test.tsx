@@ -283,10 +283,26 @@ it.each([false, true])('cancels pending direct confirmation on failed version lo
 const retry = () => screen.getByRole<HTMLButtonElement>('button', { name: 'Retry checkout' });
 const operatorNotice = 'This purchase requires operator reconciliation. Keep this checkout for recovery.';
 
-it.each(['version', 'buyer', 'renewal', 'freshness', 'late response', 'overlapping retry'])(
-  'retains the operator hold on the reviewed claim across %s', async transition => {
+const storageMethods = ['getItem', 'setItem', 'removeItem'] as const;
+function failStorage(methods: readonly typeof storageMethods[number][]) {
+  for (const method of methods) {
+    vi.spyOn(Storage.prototype, method).mockImplementation(() => { throw new Error('Storage disabled'); });
+  }
+}
+const storageFailures = Array.from({ length: 8 }, (_, mask) => storageMethods.filter((_, index) => mask & (1 << index)));
+const holdCases = [
+  ...['freshness', 'operator first', 'terminal first'].flatMap(transition =>
+    storageFailures.map(methods => ({ transition, methods }))),
+  ...['version', 'buyer', 'late response'].flatMap(transition =>
+    [[], storageMethods].map(methods => ({ transition, methods }))),
+  { transition: 'renewal after persistence', methods: ['getItem'] as const },
+].map(({ transition, methods }, index) => ({ transition, methods, index, storage: methods.join('+') || 'available' }));
+
+it.each(holdCases)(
+  'retains the operator hold on the reviewed claim across $transition with storage $storage', async ({ transition, methods, index }) => {
     vi.stubEnv('NEXT_PUBLIC_CHECKOUT_DOMAIN_SERVICE_ENABLED', 'true');
-    await switchBuyer('buyer-a');
+    const buyerId = `hold-buyer-${index}`;
+    await switchBuyer(buyerId);
     const rows = [version('v1', 'active'), version('older', 'superseded')];
     const initial = render(await page(rows));
     await act(async () => {});
@@ -301,6 +317,7 @@ it.each(['version', 'buyer', 'renewal', 'freshness', 'late response', 'overlappi
     await act(async () => {});
     expect(confirm().disabled).toBe(true);
     fillConsent('Current signer');
+    if (transition !== 'renewal after persistence') failStorage(methods);
     let rejectCheckout!: (error: Error) => void;
     ports.checkout.mockReturnValueOnce(new Promise((_, reject) => { rejectCheckout = reject; }));
     await act(async () => fireEvent.click(confirm()));
@@ -313,8 +330,10 @@ it.each(['version', 'buyer', 'renewal', 'freshness', 'late response', 'overlappi
       expect(ports.checkout).toHaveBeenCalledTimes(submissions);
       expect(screen.queryAllByText(operatorNotice)).toHaveLength(1);
       expect(retry().disabled).toBe(true);
+      expect(screen.queryByLabelText('Typed full name')).toBeNull();
     };
-    const lateResponse = transition === 'late response' || transition === 'overlapping retry';
+    const overlapping = transition === 'operator first' || transition === 'terminal first';
+    const lateResponse = transition === 'late response' || overlapping;
     if (!lateResponse) {
       await reject();
       await requireHold();
@@ -326,28 +345,43 @@ it.each(['version', 'buyer', 'renewal', 'freshness', 'late response', 'overlappi
       expect(screen.queryByRole('button', { name: /Accept and|Retry checkout/ })).toBeNull();
       await act(async () => fireEvent.change(screen.getByLabelText('Version'), { target: { value: 'v1' } }));
     } else if (transition === 'buyer') {
-      await switchBuyer('buyer-b');
+      await switchBuyer(`other-${buyerId}`);
       expect(screen.queryByText(operatorNotice)).toBeNull();
       expect(screen.queryByRole('button', { name: 'Retry checkout' })).toBeNull();
       fillConsent('Independent signer');
       expect(buy().disabled).toBe(false);
-      await switchBuyer('buyer-a');
-    } else if (transition === 'renewal') {
+      await switchBuyer(buyerId);
+    } else if (transition === 'renewal after persistence') {
+      failStorage(methods);
       await act(async () => useAuthStore.setState({ token: 'synthetic-renewal' }));
     } else {
-      act(() => vi.advanceTimersByTime(10 * 60_000));
-      expect(screen.getByRole('button', { name: 'Refresh current display' })).toBeTruthy();
-      expect(screen.queryByRole('button', { name: 'Retry checkout' })).toBeNull();
-      const replacement = await page(rows, { current: true });
-      await act(async () => view.rerender(replacement));
-      if (transition === 'overlapping retry') {
+      const replacePurchase = async () => {
+        act(() => vi.advanceTimersByTime(10 * 60_000));
+        expect(screen.getByRole('button', { name: 'Refresh current display' })).toBeTruthy();
+        expect(screen.queryByRole('button', { name: 'Retry checkout' })).toBeNull();
+        const replacement = await page(rows, { current: true });
+        await act(async () => view.rerender(replacement));
+      };
+      await replacePurchase();
+      if (overlapping) {
         let rejectRetry!: (error: Error) => void;
         ports.checkout.mockReturnValueOnce(new Promise((_, reject) => { rejectRetry = reject; }));
         await act(async () => fireEvent.click(retry()));
         expect(ports.checkout).toHaveBeenCalledTimes(3);
         expect(ports.checkout.mock.calls[2]).toEqual(ports.checkout.mock.calls[1]);
-        await reject();
-        await act(async () => rejectRetry(refusal('CHECKOUT_TERMINAL')));
+        const terminal = () => act(async () => rejectRetry(refusal('CHECKOUT_TERMINAL')));
+        if (transition === 'terminal first') {
+          await terminal();
+          expect(screen.queryByText(operatorNotice)).toBeNull();
+          await replacePurchase();
+          expect(screen.queryByRole('button', { name: 'Retry checkout' })).toBeNull();
+          await reject();
+        } else {
+          await reject();
+          await terminal();
+        }
+        await requireHold(3);
+        await replacePurchase();
         await requireHold(3);
         return;
       }
@@ -357,17 +391,20 @@ it.each(['version', 'buyer', 'renewal', 'freshness', 'late response', 'overlappi
   },
 );
 
-it('keeps an unrelated frozen claim retryable after a failed version lookup and a buyer round-trip', async () => {
+it.each([false, true])('keeps an unrelated frozen claim retryable after a failed version lookup with storage failure %s', async storageDisabled => {
   vi.stubEnv('NEXT_PUBLIC_CHECKOUT_DOMAIN_SERVICE_ENABLED', 'true');
-  await switchBuyer('buyer-a');
+  const heldBuyer = `held-buyer-${storageDisabled}`;
+  const independentBuyer = `independent-buyer-${storageDisabled}`;
+  await switchBuyer(heldBuyer);
   const view = render(await page([]));
   await act(async () => {});
+  if (storageDisabled) failStorage(storageMethods);
   ports.checkout.mockRejectedValueOnce(refusal('CHECKOUT_OPERATOR_RECONCILIATION_REQUIRED'));
   fillConsent('Held signer');
   await act(async () => fireEvent.click(buy()));
   expect(retry().disabled).toBe(true);
 
-  await switchBuyer('buyer-b');
+  await switchBuyer(independentBuyer);
   const unknownOutcome = new AxiosError('Synthetic response lost', 'ERR_NETWORK');
   ports.checkout.mockRejectedValue(unknownOutcome);
   fillConsent('Independent signer');
@@ -379,10 +416,10 @@ it('keeps an unrelated frozen claim retryable after a failed version lookup and 
   act(() => vi.advanceTimersByTime(1));
   const failedLookup = await page(null);
   await act(async () => view.rerender(failedLookup));
-  await switchBuyer('buyer-a');
+  await switchBuyer(heldBuyer);
   expect(screen.getAllByText(operatorNotice)).toHaveLength(1);
   expect(retry().disabled).toBe(true);
-  await switchBuyer('buyer-b');
+  await switchBuyer(independentBuyer);
   expect(screen.queryByText(operatorNotice)).toBeNull();
   expect(retry().disabled).toBe(false);
   await act(async () => fireEvent.click(retry()));
