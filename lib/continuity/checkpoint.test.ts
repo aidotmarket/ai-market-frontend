@@ -236,6 +236,44 @@ describe('sealed continuity checkpoint', () => {
     expect(read(ready(f.open('restore')))).toEqual(full);
   });
 
+  it('fits a maximum-length Unicode command plus independent edits and fences concurrent checkpoint writers', () => {
+    const f = fixture(respond);
+    f.grant.accountId = 'synthetic-seller';
+    const cp = ready(f.open());
+    const original = { proposal: '🧪'.repeat(5000), proposedPrice: '099.00', timeline: '📚'.repeat(100), open: true };
+    const payload = {
+      client_response_id: '98bd6e47-b87a-4914-8dd1-80c03f898e1a',
+      proposal: original.proposal, proposed_price: 99, proposed_timeline: original.timeline,
+    };
+    accept(cp, { type: 'edit-response', draft: original });
+    const dispatch: Action = {
+      type: 'dispatch-response',
+      submission: { accountId: f.grant.accountId, draft: original, payload, outcome: 'refused' },
+    };
+    accept(cp, dispatch);
+    const replacement = ready(f.open('restore'));
+    const edits = { ...original, proposal: '🗂'.repeat(5000), proposedPrice: '99.' };
+    const saved = accept(replacement, { type: 'edit-response', draft: edits });
+    expect(saved).toMatchObject({ draft: edits, submission: { draft: original, payload, outcome: 'unconfirmed' } });
+    expect(cp.accept(dispatch)).toEqual({ status: 'conflict' });
+    expect(replacement.accept({ type: 'edit-response', draft: { ...edits, proposal: '🧪'.repeat(MAX_CHECKPOINT_BYTES / 4) } }))
+      .toEqual({ status: 'capacity' });
+    expect(read(ready(f.open('restore')))).toEqual(saved);
+    const confirmation = { key: payload.client_response_id, responseId: '4b8ffbeb-340f-4d15-9b55-3e76f19f8495' };
+    const confirmed = accept(replacement, { type: 'resolve-response', outcome: 'confirmed', ...confirmation });
+    const remount = ready(f.open('restore'));
+    expect(read(remount)).toEqual(confirmed);
+    expect(confirmed).toMatchObject({ confirmation, draft: edits });
+    expect(remount.accept({
+      type: 'dispatch-response',
+      submission: {
+        ...dispatch.submission, draft: edits,
+        payload: { ...payload, proposal: edits.proposal, client_response_id: crypto.randomUUID() },
+      },
+    })).toEqual({ status: 'invalid-transition' });
+    expect(read(remount)).toEqual(confirmed);
+  });
+
   it.each([listing, respond])('honors an earlier server deadline and rejects a rebased admission time ($kind)', scope => {
     const f = fixture(scope);
     const cp = ready(f.open());
