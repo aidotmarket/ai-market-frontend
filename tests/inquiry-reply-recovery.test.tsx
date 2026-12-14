@@ -31,8 +31,8 @@ const button = (name: string) => screen.getByRole<HTMLButtonElement>('button', {
 
 const credential = (actor: string, version = 1) => `e30.${btoa(JSON.stringify({ sub: actor, version }))}.synthetic`;
 
-function auth(id = buyer, token = credential(id)) {
-  useAuthStore.setState({
+function auth(id = buyer, token = credential(id), store = useAuthStore) {
+  store.setState({
     user: { id, role: id === seller ? 'seller' : 'buyer' } as User,
     token, isAuthenticated: true, isLoading: false, hydrated: true,
   });
@@ -56,13 +56,13 @@ function detailWith(messages: ConversationMessage[]) {
     ? response({ attachments: [] }) : history(inquiry, messages)));
 }
 
-function route(id = inquiry) {
-  return <Suspense fallback="Loading"><DetailPage params={Promise.resolve({ id })} /></Suspense>;
+function route(id = inquiry, Page = DetailPage) {
+  return <Suspense fallback="Loading"><Page params={Promise.resolve({ id })} /></Suspense>;
 }
 
-async function mount(id = inquiry) {
+async function mount(id = inquiry, Page = DetailPage) {
   let view!: ReturnType<typeof render>;
-  await act(async () => { view = render(route(id)); });
+  await act(async () => { view = render(route(id, Page)); });
   return view;
 }
 
@@ -439,24 +439,58 @@ it('disarms the composer while the displayed account and credential subject disa
   expect(input().value).toBe(raw);
 });
 
-it('recovers the key in a replacement document reached by back navigation', async () => {
+it.each(['navigate', 'reload', 'back_forward'])('recovers a lost reply across a %s replacement document', async (type) => {
   const send = deferred<never>();
-  api.post.mockReturnValueOnce(send.promise).mockResolvedValue(receipt());
+  api.post.mockReturnValueOnce(send.promise);
   const view = await mount();
   await edit(raw);
   await click('Reply');
   const key = writes()[0][1].command_key;
+  expect(Object.values(sessionStorage).map((value) => JSON.parse(value))).toEqual([
+    { actor: buyer, replies: [{ inquiryId: inquiry, commandKey: key }] },
+  ]);
+  expect(localStorage.length).toBe(0);
   view.unmount();
-  vi.spyOn(performance, 'getEntriesByType').mockReturnValue([{ type: 'back_forward' } as PerformanceNavigationTiming]);
-  vi.resetModules();
-  const replacement = await import('@/lib/inquiry-reply-checkpoint');
-  expect(replacement.readReplyCheckpoint(buyer, inquiry)).toBe(key);
   await act(async () => { send.reject(new Error('Lost acknowledgement')); });
+  expect(lookups()).toHaveLength(0);
+
+  api.post.mockClear().mockRejectedValue(missing);
+  const revalidation = deferred<ReturnType<typeof history>>();
+  api.get.mockReturnValueOnce(revalidation.promise);
+  const freshKey = vi.spyOn(crypto, 'randomUUID');
+  vi.spyOn(performance, 'getEntriesByType').mockReturnValue([{ type } as PerformanceNavigationTiming]);
+  vi.resetModules();
+  const { default: ReplacementPage } = await import('@/app/dashboard/inquiries/[id]/page');
+  const { useAuthStore: replacementStore } = await import('@/store/auth');
+  auth(buyer, credential(buyer), replacementStore);
+  await mount(inquiry, ReplacementPage);
+  expect(lookups()).toHaveLength(0);
+  expect(writes()).toHaveLength(0);
+  await act(async () => { revalidation.resolve(history()); });
+  const originalLookup = [receiptPath, { kind: 'reply', inquiry_id: inquiry, command_key: key },
+    expect.objectContaining({ skipAuthReplay: true, signal: expect.any(AbortSignal) })];
+  expect(lookups()).toEqual([originalLookup]);
+
+  expect(input().value).toBe('');
+  await edit(raw);
+  expect(screen.getByText(/No receipt was found/)).toBeTruthy();
+  expect(screen.getByText(/could create a duplicate/)).toBeTruthy();
+  expect(screen.queryByRole('button', { name: 'Retry original reply' })).toBeNull();
+  expect(button('Reply').disabled).toBe(true);
+  await act(async () => { fireEvent.keyDown(input(), { key: 'Enter' }); });
+  expect(freshKey).not.toHaveBeenCalled();
+  expect(writes()).toHaveLength(0);
+
+  api.post.mockResolvedValueOnce(receipt());
   detailWith([message()]);
-  await mount();
-  expect(lookups()[0][1].command_key).toBe(key);
+  await click('Check reply');
+  expect(lookups()).toEqual([originalLookup, originalLookup]);
   expect(screen.getByText(mediated)).toBeTruthy();
-  expect(writes()).toHaveLength(1);
+  expect(sessionStorage.length).toBe(0);
+  expect(input().value).toBe(raw);
+  expect(button('Reply').disabled).toBe(false);
+  expect(freshKey).not.toHaveBeenCalled();
+  expect(writes()).toHaveLength(0);
 });
 
 it.each([401, 403])('immediately revokes visible private history on receipt HTTP %i', async (status) => {

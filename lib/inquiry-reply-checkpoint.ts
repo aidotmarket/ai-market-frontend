@@ -23,14 +23,6 @@ function clearVisit() {
   try { sessionStorage.removeItem(STORAGE_KEY); } catch { /* Tab storage can be unavailable. */ }
 }
 
-let visitInitialized = false;
-function initializeVisit() {
-  if (visitInitialized) return;
-  visitInitialized = true;
-  const navigation = performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming | undefined;
-  if (navigation?.type === 'navigate') clearVisit();
-}
-
 export function retireReplyCheckpoints(previousActor: string | null, actor: string | null) {
   if (previousActor === actor) return;
   if (previousActor) clearVisit();
@@ -40,7 +32,6 @@ export function retireReplyCheckpoints(previousActor: string | null, actor: stri
 }
 
 export function readReplyCheckpoint(actor: string, inquiryId: string): string | null {
-  initializeVisit();
   try {
     const visit = readVisit();
     if (visit?.actor === actor) return visit.replies.find((reply) => reply.inquiryId === inquiryId)?.commandKey ?? null;
@@ -50,7 +41,6 @@ export function readReplyCheckpoint(actor: string, inquiryId: string): string | 
 }
 
 export function saveReplyCheckpoint(actor: string, inquiryId: string, commandKey: string): boolean {
-  initializeVisit();
   if (![actor, inquiryId, commandKey].every(isInquiryCommandId)) return false;
   try {
     const visit = readVisit();
