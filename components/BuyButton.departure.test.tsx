@@ -213,6 +213,12 @@ it('handles a canonical refusal without licence fields and ignores the earlier v
   await act(async () => current.reject(refusal('CHECKOUT_ALREADY_IN_PROGRESS')));
   expect(screen.getByRole('link', { name: 'My Purchases' }).getAttribute('href')).toBe('/dashboard/orders');
   expect(screen.queryByRole('button', { name: /Buy Now/ })).toBeNull();
+  await reviewAfterPurchases();
+  expect(mocks.checkout).toHaveBeenCalledTimes(2);
+  mocks.checkout.mockRejectedValueOnce(refusal('CHECKOUT_ALREADY_IN_PROGRESS'));
+  await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Check checkout' })));
+  expect(mocks.checkout).toHaveBeenCalledTimes(3);
+  expect(screen.getByRole('link', { name: 'My Purchases' })).toBeTruthy();
 });
 
 it.each([false, true])('retires refused domain consent after unmount, already returned=%s', async alreadyReturned => {

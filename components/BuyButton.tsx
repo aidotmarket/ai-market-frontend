@@ -9,7 +9,7 @@ import { useToast } from '@/components/Toast';
 import { createCheckout, type DomainCheckoutOptions } from '@/api/checkout';
 import {
   checkoutBlock, checkoutDestination, checkoutDomainEnabled, checkoutErrorCode, checkoutOutcome, checkoutWebPath,
-  directCheckoutRefusalCode, directCheckoutRefusalMessages, handoffRefusalKind, isCorrectableHandoffRefusal,
+  directCheckoutRefusalCode, directCheckoutRefusalMessages,
   paymentUrl, type DirectCheckoutRefusalCode,
 } from '@/lib/checkout-domain';
 import { getMyOrders } from '@/api/orders';
@@ -27,8 +27,6 @@ import ListingLicenseDisclosure from '@/components/ListingLicenseDisclosure';
 import {
   checkoutReplayKey, readCheckoutReplay, saveCheckoutReplay, clearCheckoutReplay,
   readDirectCheckoutRefusal, saveDirectCheckoutRefusal, clearDirectCheckoutRefusal, retireDirectCheckoutReplay, subscribeToDirectCheckoutRefusals,
-  getHandoffCheckoutRefusal, handoffCheckoutKey, isUnconsumedHandoff, recordHandoffCheckoutRefusal,
-  trackHandoffPurchase, type HandoffCheckoutRefusal,
 } from '@/lib/checkout-replay';
 import { useListingOwnership } from '@/hooks/useListingOwnership';
 import { hasDeliveredOrderNavigation, isExistingPurchaseStatus } from '@/lib/order-status';
@@ -51,7 +49,6 @@ interface BuyButtonProps {
   checkoutContext?: DomainCheckoutOptions;
   onCheckoutStarted?: () => void;
   recoveryOnly?: boolean;
-  inspectedHandoffRefusal?: HandoffCheckoutRefusal | null;
 }
 
 export default function BuyButton({
@@ -72,7 +69,6 @@ export default function BuyButton({
   checkoutContext,
   onCheckoutStarted,
   recoveryOnly = false,
-  inspectedHandoffRefusal = null,
 }: BuyButtonProps) {
   const termsVersion = useServedTermsVersion();
   const { user, isAuthenticated, hydrated, isLoading } = useAuthStore();
@@ -91,14 +87,14 @@ export default function BuyButton({
   const [authorityConfirmed, setAuthorityConfirmed] = useState(false);
   const [licenseVerified, setLicenseVerified] = useState(false);
   const [checkoutRefusal, setCheckoutRefusal] = useState<CheckoutRefusal | null>(null);
-  const [directRefusal, setDirectRefusal] = useState<{ code: DirectCheckoutRefusalCode; reviewing: boolean } | null>(null);
+  const [listingRefusal, setDirectRefusal] = useState<{ code: DirectCheckoutRefusalCode; reviewing: boolean } | null>(null);
   const [purchaseCheck, setPurchaseCheck] = useState(0);
   const domainEnabled = checkoutDomainEnabled();
   const buyerId = user?.id || '';
   const handoffToken = checkoutContext?.handoffToken;
   const directBuyer = !handoffToken;
+  const directRefusal = directBuyer ? listingRefusal : null;
   const requestIdentity = checkoutReplayKey(buyerId, listingId, versionId, handoffToken);
-  const handoffKey = domainEnabled && handoffToken ? handoffCheckoutKey(buyerId, handoffToken) : null;
   // The earlier order can still affect checkout when the listing selects a newer version.
   const listingRefusalKey = checkoutReplayKey(buyerId, listingId);
   // Only committed context changes retire work; object/token refresh and field edits do not.
@@ -108,7 +104,7 @@ export default function BuyButton({
   const [processingIdentity, setProcessingIdentity] = useState<string | null>(null);
   const inflightRef = useRef<symbol | null>(null);
   const reviewFacts = directRefusal ? JSON.stringify([
-    requestIdentity, price, pricingType, termsVersion, licenseDetails?.sha256,
+    requestIdentity, price, pricingType, termsVersion, disabledReason, recoveryOnly, licenseDetails?.sha256,
     licenseDetails?.covenant_sha256, licenseDetails?.rider_sha256,
   ]) : undefined;
   const { ensureTermsAccepted, TermsGatePrompt, checkingTerms } = useTermsGate('buyer', {
@@ -198,12 +194,13 @@ export default function BuyButton({
     getMyOrders()
       .then((orders) => {
         if (cancelled) return;
-        const matches = orders.filter(o => o.listing_id === listingId && isExistingPurchaseStatus(o.status));
+        const matchesListing = (order: BuyerOrder) => order.listing_id === listingId && isExistingPurchaseStatus(order.status);
+        const match = orders.find(matchesListing);
         if (directBuyer) {
-          const order = matches.find(o => o.status !== 'created');
+          const order = orders.find(o => o.status !== 'created' && matchesListing(o));
           setProtectedPurchase(order ? { buyerId: user.id, order } : null);
         }
-        if (matches.length) setPurchasedOrder(matches[0]);
+        if (match) setPurchasedOrder(match);
       })
       .catch(() => {
         // Silently fail - not critical
@@ -258,8 +255,7 @@ export default function BuyButton({
   const startCheckout = async () => {
     const visit = checkoutVisit.current;
     const isCurrent = () => visit !== null && checkoutVisit.current === visit;
-    const refusalAtStart = getHandoffCheckoutRefusal(handoffKey);
-    if (!isCurrent() || visit?.context !== visitContext || refusalAtStart !== inspectedHandoffRefusal) return;
+    if (!isCurrent() || visit?.context !== visitContext) return;
     const hasAcceptedRequest = acceptedRequest.current?.identity === requestIdentity;
     if (recoveryOnly && !hasAcceptedRequest) return;
     if (disabledReason && !(domainEnabled && hasAcceptedRequest)) return;
@@ -271,7 +267,6 @@ export default function BuyButton({
     inflightRef.current = inflight;
     let submittedRequestId: string | undefined;
 
-    let handoffPurchase: ReturnType<typeof trackHandoffPurchase> | undefined;
     try {
       const acceptance: LicenseAcceptanceFields | undefined = licenseDetails ? {
         accept_license_sha256: licenseDetails.sha256,
@@ -296,19 +291,8 @@ export default function BuyButton({
           ...(request.options.checkoutRequestId ? { checkoutRequestId: request.options.checkoutRequestId } : {}) });
         onCheckoutStarted?.();
         if (!isCurrentAttempt()) return;
-        if (handoffKey) handoffPurchase = trackHandoffPurchase(handoffKey);
         const result = await createCheckout(listingId, versionId, request.acceptance, request.options);
-        if (handoffPurchase) {
-          if (!handoffPurchase.confirm(result)) {
-            recordHandoffCheckoutRefusal(buyerId, handoffToken!, { kind: 'terminal' });
-            return;
-          }
-          if (getHandoffCheckoutRefusal(handoffKey) !== refusalAtStart) return;
-          // The overlapping inspection can still refuse the purchase after this response.
-          const inspections = handoffPurchase.overlappingInspections();
-          if (inspections.length) await Promise.all(inspections);
-        }
-        if (!isCurrentAttempt() || getHandoffCheckoutRefusal(handoffKey) !== refusalAtStart) return;
+        if (!isCurrentAttempt()) return;
         const destination = checkoutDestination(result);
         if (!destination) { setProcessingIdentity(requestIdentity); toast('Invalid checkout URL received. Retry to check the same purchase.', 'error'); return; }
         clearCheckoutReplay(requestIdentity);
@@ -330,14 +314,6 @@ export default function BuyButton({
       if (directRefusal) clearDirectCheckoutRefusal(listingRefusalKey);
       window.location.href = checkout_url;
     } catch (err) {
-      const parsedHandoffRefusal = handoffKey ? parseHandoffCheckoutRefusal(err) : null;
-      const correctable = !!handoffKey && parsedHandoffRefusal?.recheckOpen && !refusalAtStart
-        && !getHandoffCheckoutRefusal(handoffKey) && isUnconsumedHandoff(handoffKey);
-      if (correctable) handoffPurchase?.markRejectedBeforeReservation();
-      const handoffRefusal = correctable ? null
-        : refusalAtStart?.kind === 'binding' && parsedHandoffRefusal && parsedHandoffRefusal.kind !== 'terminal'
-          ? { ...refusalAtStart } : parsedHandoffRefusal;
-      if (handoffToken && handoffRefusal) recordHandoffCheckoutRefusal(buyerId, handoffToken, handoffRefusal);
       const directCode = directBuyer && !isLegacyActionAuthError(err) ? directCheckoutRefusalCode(err) : undefined;
       const currentAttempt = isCurrentAttempt();
       if (directCode) {
@@ -356,33 +332,22 @@ export default function BuyButton({
         }
         return;
       }
-      const currentRefusal = getHandoffCheckoutRefusal(handoffKey);
-      if (currentRefusal !== refusalAtStart && currentRefusal !== handoffRefusal) return;
-      const outcome = handoffRefusal?.kind === 'terminal' ? 'terminal' : correctable ? 'rejected' : domainEnabled ? checkoutOutcome(err) : null;
+      const outcome = domainEnabled ? checkoutOutcome(err) : null;
       if (outcome === 'retry' || outcome === 'auth' || outcome === 'operator') setProcessingIdentity(requestIdentity);
-      if (outcome === 'retry') {
-        setCheckoutRefusal(handoffRefusal ? { code: checkoutErrorCode(err) || '', blocked: true,
-          message: handoffRefusal.message || 'Check the checkout status before continuing.' } : null);
-        return;
-      }
+      if (outcome === 'retry') { setCheckoutRefusal(null); return; }
       if (err instanceof AxiosError) {
-        const refusal = parseCheckoutRefusal(err, domainEnabled, window.location.pathname, handoffRefusal?.kind === 'terminal');
-        if (correctable && parsedHandoffRefusal.message) {
-          refusal.message = parsedHandoffRefusal.message;
-          if (parsedHandoffRefusal.webPath) refusal.webPath = parsedHandoffRefusal.webPath;
-        }
+        const refusal = parseCheckoutRefusal(err, domainEnabled, window.location.pathname);
         setCheckoutRefusal(refusal);
         if (outcome === 'terminal' || outcome === 'rejected') {
           clearCheckoutReplay(requestIdentity);
           acceptedRequest.current = null;
-          if (!refusal.blocked || correctable) setProcessingIdentity(null);
+          if (!refusal.blocked) setProcessingIdentity(null);
         }
         toast(refusal.message, 'error');
       } else {
         toast('An unexpected error occurred.', 'error');
       }
     } finally {
-      handoffPurchase?.finish();
       if (isCurrentAttempt()) {
         setLoading(false);
         inflightRef.current = null;
@@ -535,10 +500,10 @@ export default function BuyButton({
               <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle>
               <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
             </svg>
-            {checkingTerms ? 'Checking terms...' : 'Opening Stripe…'}
+            {checkingTerms ? 'Checking terms...' : directRefusal ? 'Checking checkout…' : 'Opening Stripe…'}
           </>
         ) : (
-          `Buy Now - ${formatPrice(price)}`
+          directRefusal ? 'Check checkout' : `Buy Now - ${formatPrice(price)}`
         )}
       </button>
       {disabledReason && (
@@ -565,27 +530,6 @@ export function checkoutOutcomeUnknown(error: unknown): boolean {
   return checkoutOutcome(error) === 'retry';
 }
 
-export function parseHandoffCheckoutRefusal(error: unknown): HandoffCheckoutRefusal | null {
-  const kind = handoffRefusalKind(error);
-  if (!kind) return null;
-  if (kind === 'retry') return { kind, message: 'Checkout needs a status check before it can continue.' };
-  const refusal = error instanceof AxiosError ? parseCheckoutRefusal(error, true, undefined, kind === 'terminal') : null;
-  const recheckOpen = kind === 'inspect' && isCorrectableHandoffRefusal(error);
-  const code = checkoutErrorCode(error);
-  const guidance: Record<string, string> = {
-    HELD_AGREEMENT_REQUIRED: 'Review the current buyer agreement before purchasing.',
-    HELD_AGREEMENT_STALE: 'The buyer agreement changed. Review the current listing before continuing.',
-    BUYER_APPROVAL_REQUIRED: 'The seller must approve your access before you can purchase.',
-    generated_sample_display_only: 'This sample is for display only.',
-    public_source_reference: 'This listing provides access through a public source.',
-  };
-  const message = code && Object.hasOwn(guidance, code) ? guidance[code] : undefined;
-  const detail = (error as { response?: { data?: { detail?: { web_path?: unknown } } } })?.response?.data?.detail;
-  return { kind, ...(recheckOpen ? { recheckOpen } : {}),
-    message: recheckOpen ? message ?? refusal?.message : refusal?.blocked ? refusal.message : undefined,
-    webPath: refusal?.webPath ?? (recheckOpen ? checkoutWebPath(detail?.web_path) : undefined) };
-}
-
 const PURCHASE_REFUSALS = {
   activeOrder: (detail: string) => {
     const match = /^You already have an active order for this listing \(#([A-Za-z0-9-]+)\)$/.exec(detail);
@@ -609,7 +553,7 @@ function legalIdentityConflictMessage(sources: unknown): string {
     : 'Your legal name or country differs between your account records. Use the same name, or update your legal details.';
 }
 
-export function parseCheckoutRefusal(error: AxiosError, domainEnabled = checkoutDomainEnabled(), currentPath?: string, handoffRefused = false): CheckoutRefusal {
+export function parseCheckoutRefusal(error: AxiosError, domainEnabled = checkoutDomainEnabled(), currentPath?: string): CheckoutRefusal {
   const data = error.response?.data as { detail?: unknown } | undefined;
   const detail = data?.detail;
   if (isLegacyActionAuthError(error)) return { code: checkoutErrorCode(error) || 'REAUTH_REQUIRED', message: ACTION_AUTH_REFRESH };
@@ -619,11 +563,7 @@ export function parseCheckoutRefusal(error: AxiosError, domainEnabled = checkout
       message: 'Please refresh the page and try again.' };
     if (outcome === 'operator') return { code: 'CHECKOUT_OPERATOR_RECONCILIATION_REQUIRED', blocked: true,
       message: 'This purchase requires operator reconciliation. Keep this checkout for recovery.' };
-    if (checkoutOutcomeUnknown(error)) {
-      if (handoffRefused) return { code: checkoutErrorCode(error) || 'CHECKOUT_TERMINAL', blocked: true,
-        message: 'This checkout can no longer continue.' };
-      return { code: 'CHECKOUT_OUTCOME_UNKNOWN', blocked: false, message: 'Checkout outcome is unknown. Retry to check the same purchase.' };
-    }
+    if (checkoutOutcomeUnknown(error)) return { code: 'CHECKOUT_OUTCOME_UNKNOWN', blocked: false, message: 'Checkout outcome is unknown. Retry to check the same purchase.' };
     const code = checkoutErrorCode(error) || 'CHECKOUT_FAILED';
     const value = detail && typeof detail === 'object' ? detail as Record<string, unknown> : {};
     if (code === 'TERMS_ACCEPTANCE_REQUIRED') {

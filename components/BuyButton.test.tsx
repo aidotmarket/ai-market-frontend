@@ -770,10 +770,8 @@ describe('one licence disclosure across purchase display states',()=>{
 
 describe('connector checkout handoff and domain purchase', () => {
   const props = { listingId: 'listing-1', slug: 'listing', price: 20, pricingType: 'one_time', licenseDetails: verifiedLicense };
-  let handoffNumber = 0;
-  let handoffToken: string;
+  const handoffToken = ('a'.repeat(42) + 'A');
   beforeEach(() => {
-    handoffToken = (++handoffNumber).toString(36).padStart(42, 'a') + 'A';
     sessionStorage.clear();
     vi.stubEnv('NEXT_PUBLIC_CHECKOUT_DOMAIN_SERVICE_ENABLED', 'true');
     useAuthStore.setState({ isAuthenticated: true, user: { id: 'buyer-1' } as never });
