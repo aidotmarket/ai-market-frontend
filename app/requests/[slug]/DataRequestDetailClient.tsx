@@ -1074,7 +1074,7 @@ export default function DataRequestDetailClient({
             Retry
           </button>
         )}
-        {!readError && !isAuthenticated && buyerRequestAnonymizationEnabled() && isRequestId(slug) && (
+        {!readError && !isAuthenticated && isRequestId(slug) && (
           <Link href={loginHref} className="mr-3 text-sm text-[#3F51B5] underline">
             Sign in to continue
           </Link>

@@ -552,7 +552,7 @@ describe('DataRequestDetailClient authenticated fallback loading', () => {
     expect(await screen.findByText(/being checked/)).toBeTruthy();
   });
 
-  it.each(['false', 'true'])('keeps the existing signed-out draft behavior without a response ID when anonymization is %s', async (flag) => {
+  it.each(['false', 'true'])('offers sign-in recovery for signed-out draft UUIDs when anonymization is %s', async (flag) => {
     vi.stubEnv('NEXT_PUBLIC_BUYER_REQUEST_ANONYMIZATION_ENABLED', flag);
     mocks.auth.user = null;
     mocks.auth.isAuthenticated = false;
@@ -561,7 +561,7 @@ describe('DataRequestDetailClient authenticated fallback loading', () => {
     render(<DataRequestDetailClient slug={connectorDraftId} initialRequest={null} />);
     await screen.findByRole('heading', { name: 'Request not found' });
     const link = screen.queryByRole('link', { name: 'Sign in to continue' });
-    expect(link?.getAttribute('href') ?? null).toBe(flag === 'true' ? `/login?redirect=%2Frequests%2F${connectorDraftId}` : null);
+    expect(link?.getAttribute('href') ?? null).toBe(`/login?redirect=%2Frequests%2F${connectorDraftId}`);
     expect(screen.getByRole('link', { name: 'Browse Requests' }).getAttribute('href')).toBe('/requests');
     expect(mocks.getDataRequestResponses).not.toHaveBeenCalled();
   });
