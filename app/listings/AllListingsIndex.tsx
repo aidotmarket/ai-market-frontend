@@ -10,7 +10,7 @@ function browseHref(page: number, category?: string) {
   return query.size ? `/listings?${query}` : '/listings';
 }
 
-const INDEX_DEADLINE_MS = 750;
+const INDEX_DEADLINE_MS = 2500;
 
 export default async function AllListingsIndex({ params }: { params: MarketplaceSearchParams }) {
   const rawPage = Array.isArray(params.page) ? params.page[0] : params.page;

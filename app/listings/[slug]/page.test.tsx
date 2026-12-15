@@ -252,6 +252,21 @@ describe('listing description metadata', () => {
     expect(await generateMetadata({ params: Promise.resolve({ slug: listing.slug }) }))
       .toHaveProperty('description', description.slice(0, 200));
   });
+
+  it('wires listing.share_card_url into openGraph.images and twitter.images with /og/home.png fallback (J7-02)', async () => {
+    const cardUrl = 'https://ai.market/l/abc123/card.png?v=deadbeef';
+    const withCard = makeListing({ share_card_url: cardUrl });
+    fetchPublicListing.mockResolvedValueOnce(await Response.json(withCard).json());
+    const metaWithCard = await generateMetadata({ params: Promise.resolve({ slug: withCard.slug }) });
+    expect(metaWithCard.openGraph?.images).toEqual([{ url: cardUrl, width: 1200, height: 630, alt: withCard.title }]);
+    expect(metaWithCard.twitter?.images).toEqual([cardUrl]);
+
+    const withoutCard = makeListing({ share_card_url: null });
+    fetchPublicListing.mockResolvedValueOnce(await Response.json(withoutCard).json());
+    const metaFallback = await generateMetadata({ params: Promise.resolve({ slug: withoutCard.slug }) });
+    expect(metaFallback.openGraph?.images).toEqual([{ url: '/og/home.png', width: 1200, height: 630, alt: withoutCard.title }]);
+    expect(metaFallback.twitter?.images).toEqual(['/og/home.png']);
+  });
 });
 
 describe('SSR listing harness User-Agent forwarding', () => {

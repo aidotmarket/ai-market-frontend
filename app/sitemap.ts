@@ -1,9 +1,11 @@
 import type { MetadataRoute } from 'next';
 
+export const dynamic = 'force-dynamic';
+
 const SITE_URL = process.env.NEXT_PUBLIC_SITE_URL || 'https://ai.market';
 
 function getApiUrl(): string {
-  const url = process.env.API_URL;
+  const url = process.env.API_URL || process.env.NEXT_PUBLIC_API_URL;
   if (!url) {
     console.warn('[sitemap] API_URL not set — listing pages will be omitted from sitemap');
     return '';
@@ -13,8 +15,14 @@ function getApiUrl(): string {
 
 interface SitemapEntry {
   slug: string;
-  published_at: string;
-  updated_at?: string;
+  published_at?: string | null;
+  updated_at?: string | null;
+}
+
+function safeLastMod(value?: string | null): Date | undefined {
+  if (!value) return undefined;
+  const parsed = new Date(value);
+  return Number.isNaN(parsed.getTime()) ? undefined : parsed;
 }
 
 async function loadPages(
@@ -117,18 +125,24 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
   if (!apiUrl) return staticPages;
 
   const [listingPages, requestPages] = await Promise.all([
-    loadPages(`${apiUrl}/api/v1/public/sitemap-entries`, 'listing', (entry) => ({
-      url: `${SITE_URL}/listings/${entry.slug}`,
-      lastModified: new Date(entry.published_at),
-      changeFrequency: 'weekly' as const,
-      priority: 0.8,
-    })),
-    loadPages(`${apiUrl}/api/v1/public/request-sitemap-entries`, 'request', (entry) => ({
-      url: `${SITE_URL}/requests/${entry.slug}`,
-      lastModified: new Date(entry.updated_at || entry.published_at),
-      changeFrequency: 'weekly' as const,
-      priority: 0.7,
-    })),
+    loadPages(`${apiUrl}/api/v1/public/sitemap-entries`, 'listing', (entry) => {
+      const lastModified = safeLastMod(entry.updated_at || entry.published_at);
+      return {
+        url: `${SITE_URL}/listings/${entry.slug}`,
+        ...(lastModified ? { lastModified } : {}),
+        changeFrequency: 'weekly' as const,
+        priority: 0.8,
+      };
+    }),
+    loadPages(`${apiUrl}/api/v1/public/request-sitemap-entries`, 'request', (entry) => {
+      const lastModified = safeLastMod(entry.updated_at || entry.published_at);
+      return {
+        url: `${SITE_URL}/requests/${entry.slug}`,
+        ...(lastModified ? { lastModified } : {}),
+        changeFrequency: 'weekly' as const,
+        priority: 0.7,
+      };
+    }),
   ]);
 
   return [...staticPages, ...listingPages, ...requestPages];
