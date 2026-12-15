@@ -1,0 +1,58 @@
+---
+title: >-
+  Why "Parts Sorting" Isn't One Task: How TrueTrace Sources Real-World Stereo
+  and IMU Robotics Data
+description: >-
+  TrueTrace Data Services founder Danqian Lou explains how her team helps AI
+  teams source hard-to-find manipulation datasets across borders, why coarse
+  task labels miss real workplace variance, and how to verify frame-to-IMU
+  alignment in their free LeRobot v3.0 sample on ai.market.
+date: 2026-12-16
+image: /blog/truetrace-stereo-egocentric-robotics-data/image.jpg
+author: Max Robbins
+tags:
+  - '#Robotics #EmbodiedAI #LeRobot #EgocentricVideo #DataMarketplace'
+---
+If you ask a robotics researcher what slows down physical AI pretraining today, the answer is rarely model architecture. It is the gap between clean demonstrations filmed on a quiet lab bench and the messy reality of a real workplace.
+
+Closing that gap is what led **Danqian Lou** to found **TrueTrace Data Services**, which helps AI teams source hard-to-find datasets across borders, evaluate samples, and coordinate delivery through experienced collection partners operating in real workplaces.
+
+## From workplace relationships to shift-level coordination
+
+Before founding TrueTrace Data Services, Danqian worked in international trade — a background that gave her close ties to factories in Zhejiang and a practical view of how real production floors run. When she saw how difficult it was for embodied AI and robotics teams to source authentic workplace manipulation data across borders and evaluate it reliably before committing to a large order, she built TrueTrace to bridge buyer specifications with experienced workplace collection partners across multiple sources.
+
+Getting access to a real workplace, though, is only half the craft. During an active shift, nobody stops work for a camera crew.
+
+"The hardest part is coordinating a shift," Danqian explains. "We plan who will record which task at each station and when the equipment will change hands, so we can make the most of a limited window. Most operators are happy to take part. The challenge is making the recording procedure easy to follow while they keep up with production. That's what determines how much of a shift yields usable footage."
+
+## Why two tasks labeled "sorting" teach a robot completely different skills
+
+When robotics pretraining teams evaluate a data supplier, their first two questions are operational: how much of each shift yields clean, usable footage, and how many hours can be delivered reliably every week. Right behind throughput, buyers ask about **workstation variance** — what actually makes a physical task hard.
+
+Danqian uses two factory parts-sorting scenarios as an illustration of how coarse text labels hide the supervision models actually need:
+
+- In one scenario, an operator picks identical parts laid out neatly on a tray.
+- In another, an operator reaches into a mixed bin to locate a small component, turns it over in their fingers to check its orientation, and adjusts their grip mid-motion before placing it.
+
+On paper, both recordings might carry the label *"parts sorting."* For a visuomotor policy, the second scenario captures visual search, in-hand reorientation, and real-time grip correction that a neat-tray demonstration never teaches.
+
+Camera motion adds a second challenge whenever an operator's head, both hands, and the objects on the desk or workstation move at the same time. To let engineers verify how visual frames stay grounded in physical motion before scoping a commercial batch, TrueTrace published a three-clip office-document evaluation sample in `LeRobot v3.0` format on ai.market.
+
+In that sample, every pair of 1080p stereo frames links directly to inertial measurements sampled at roughly 200 Hz — and readers can test the alignment themselves in `episode 0`, where **frame index `300` at `10` seconds maps directly to IMU indices `2000–2005`** (walked through step by step in TrueTrace's [stereo Ego sample testing guide](https://truetracedata.com/blog/stereo-ego-sample-testing/)).
+
+## Inside the dataset
+
+- **Live Free Sample (`LeRobot v3.0`):** [Stereo Egocentric Human Manipulation Dataset with IMU for Robotics | Free Sample](https://ai.market/listings/seller-d0ea196e-8515-422f-8d09-71716d4cd5be) — `297 MB` package containing 3 office-document manipulation clips (`102.4 seconds`, `3,073` stereo frame pairs at `1920 x 1080`, `30 fps` H.264 MP4) paired with `20,487` accelerometer and gyroscope readings sampled at approximately `200 Hz` in this sample.
+- **Data structure and calibration:** Native `LeRobot v3.0` folder layout with frame tables, synchronized timestamps, camera intrinsics, stereo extrinsics calibration, and task descriptions across `MP4`, `Parquet`, `CSV`, `JSON`, and `JSONL` files — verifiable directly in `episode 0` (`frame index 300` at `10 s` -> `IMU indices 2000–2005`; see the [sample testing guide](https://truetracedata.com/blog/stereo-ego-sample-testing/)).
+- **Broader Multi-Source Catalog:** Tens of thousands of hours of workplace manipulation recordings across experienced collection partners — including stereo footage of industrial assembly and bin sorting (where rigs and IMU configurations vary by batch), as well as separate **UMI datasets** pairing left and right gripper cameras with tactile signals.
+- **Sample Evaluation & Small Paid Pilots:** The [ai.market listing](https://ai.market/listings/seller-d0ea196e-8515-422f-8d09-71716d4cd5be) is the primary place to download the free 3-clip `LeRobot v3.0` sample and message TrueTrace Data Services directly to request a quote for a small paid pilot or custom batch.
+
+## From free sample verification to a small paid pilot on ai.market
+
+Historically, robotics teams and cross-border data specialists had to find each other by word of mouth across time zones before a buyer could even inspect file structure or calibration quality. TrueTrace Data Services published its `LeRobot v3.0` sample on [ai.market](https://ai.market/listings/seller-d0ea196e-8515-422f-8d09-71716d4cd5be) so engineering teams anywhere in the world can download the sample immediately, run their own calibration and frame-to-IMU checks, and move straight into scoping a small paid pilot.
+
+Think of ai.market as SEO for data: every listing is published in structured formats that search engines and AI assistants read, making offerings discoverable on the web and directly inside tools like Claude and OpenAI through our MCP connector. Sellers keep their files in their own storage — listing is free, listings are non-exclusive, and we take 5% only when something sells. Once a listing is live, it opens direct communication between interested buyers and the seller on ai.market so they can agree on batch specifications and put up a custom listing for a paid pilot.
+
+If your team is training or evaluating manipulation models, visit TrueTrace Data Services' [live ai.market listing](https://ai.market/listings/seller-d0ea196e-8515-422f-8d09-71716d4cd5be) to download the free `LeRobot v3.0` sample and request a quote for a small paid pilot — or [post a free, anonymised data request](https://ai.market/requests) if you are sourcing another physical-AI dataset. And if you supply proprietary robotics, sensor, or enterprise data of your own, you can list it for free at [ai.market](https://ai.market) or directly from your own LLM via our MCP connector.
+
+Max Robbins, CEO, ai.market
