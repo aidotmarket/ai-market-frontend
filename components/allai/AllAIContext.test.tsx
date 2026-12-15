@@ -1,18 +1,23 @@
 // @vitest-environment jsdom
 
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { AxiosError, type AxiosResponse } from 'axios';
 
 const mocks = vi.hoisted(() => ({
   pathname: '/listings/example-listing',
   getCapabilities: vi.fn(async () => ({ seller: { effective_status: 'active' } })),
   getPairingCapabilities: vi.fn(async () => ({ onboarding_enabled: true })),
+  createInquiry: vi.fn(),
   auth: {
+    hydrated: true,
+    isAuthenticated: false,
     user: null as null | {
       id?: string;
       role?: string;
       first_name?: string;
       company_name?: string;
+      email_verified_at?: string;
     },
     token: null as string | null,
   },
@@ -22,9 +27,19 @@ vi.mock('next/navigation', () => ({
   usePathname: () => mocks.pathname,
 }));
 
+const authSubscribers = new Set<(state: typeof mocks.auth, prior: typeof mocks.auth) => void>();
 vi.mock('@/store/auth', () => ({
-  useAuthStore: Object.assign(() => mocks.auth, { getState: () => mocks.auth, subscribe: () => () => {} }),
+  authSessionIdentity: (state: typeof mocks.auth) => state.token ? state.user?.id ?? null : null,
+  useAuthStore: Object.assign(() => mocks.auth, { getState: () => mocks.auth, subscribe: (listener: (state: typeof mocks.auth, prior: typeof mocks.auth) => void) => {
+    authSubscribers.add(listener);
+    return () => { authSubscribers.delete(listener); };
+  } }),
 }));
+vi.mock('@/api/conversations', async importOriginal => ({
+  ...await importOriginal<typeof import('@/api/conversations')>(),
+  createInquiry: mocks.createInquiry,
+}));
+vi.mock('@/components/Toast', () => ({ useToast: () => ({ toast: vi.fn() }) }));
 vi.mock('@/api/capabilities', () => ({
   getCapabilities: mocks.getCapabilities,
 }));
@@ -33,6 +48,14 @@ vi.mock('@/api/sellerGateways', () => ({
 }));
 
 import { AllAIProvider, useAllAI } from './AllAIContext';
+import { RouterContext } from 'next/dist/shared/lib/router-context.shared-runtime';
+import type { NextRouter } from 'next/router';
+import { ListingInquiry } from '@/app/listings/[slug]/CurrentSampleFiles';
+import {
+  beginListingSellerLogin, beginListingSellerRegistration, completeListingSellerAuth,
+  noteListingSellerRegistration, observeListingSellerDraftRoute,
+} from '@/lib/continuity/listing-seller-draft';
+import type { User } from '@/types';
 import { advanceAuthSessionOwner } from '@/lib/auth-session-owner';
 import AllAIPanel from './AllAIPanel';
 import AllAIMessage from './AllAIMessage';
@@ -203,6 +226,8 @@ beforeEach(() => {
   let now = 1_700_000_000_000;
   vi.spyOn(Date, 'now').mockImplementation(() => ++now);
   mocks.auth.user = null;
+  mocks.auth.isAuthenticated = false;
+  mocks.createInquiry.mockReset();
   mocks.auth.token = null;
   mocks.getCapabilities.mockReset();
   mocks.getPairingCapabilities.mockReset();
@@ -1719,7 +1744,7 @@ describe('customer reply copy and recovery links', () => {
     expect(screen.getAllByRole('link')).toHaveLength(2);
   });
 
-  it.each(['before', 'after'])('keeps the listing panel support destination when switching to Spanish %s the response', async (order) => {
+  it.each(['before', 'after'])('keeps the listing verification outcome when switching to Spanish %s the response', async (order) => {
     const pendingMessage = deferred<Response>();
     fetchMock.mockImplementation(async (input) => {
       const url = String(input);
@@ -1742,12 +1767,12 @@ describe('customer reply copy and recovery links', () => {
     });
 
     if (order === 'after') {
-      expect(screen.getByRole('link', { name: 'Contact support' }).getAttribute('href')).toBe('/support');
+      expect(screen.getByText(anonymousAllAIResources('en').safeOutcomes.answer_unverified)).toBeTruthy();
       act(() => context().setLocale('es'));
     }
-    expect(screen.getByText(/Prueba con una pregunta más concreta/)).toBeTruthy();
-    expect(screen.getByRole('link', { name: 'Contactar con soporte' }).getAttribute('href')).toBe('/support');
-    expect(screen.queryByRole('link', { name: 'Contact support' })).toBeNull();
+    expect(screen.getByText(anonymousAllAIResources('es').safeOutcomes.answer_unverified)).toBeTruthy();
+    expect(screen.getByRole('link', { name: 'Buscar anuncios directamente' }).getAttribute('href')).toBe('/find-data');
+    expect(screen.queryByRole('link', { name: /Contact/ })).toBeNull();
     expect(screen.queryByText(/Could not verify an answer/)).toBeNull();
   });
 
@@ -1772,7 +1797,7 @@ describe('customer reply copy and recovery links', () => {
       ? 'La respuesta está tardando más de lo esperado.' : 'No pudimos obtener una respuesta.');
     expect(alert.textContent).toContain('Prueba con una pregunta más concreta');
     expect(screen.getByRole('link', { name: 'Buscar en el catálogo' }).getAttribute('href')).toBe('/search');
-    expect(screen.getByRole('link', { name: 'Contactar con soporte' }).getAttribute('href')).toBe('/support');
+    expect(screen.queryByRole('link', { name: 'Contactar con soporte' })).toBeNull();
     expect(screen.queryByText(/English network error|Please try again/)).toBeNull();
     if (mode === 'partial stream timeout') expect(screen.getByText('Respuesta parcial.')).toBeTruthy();
   });
@@ -1999,5 +2024,282 @@ describe('customer reply copy and recovery links', () => {
     renderProvider('stale-session', true);
     act(() => context().open());
     expect(screen.getByText(`Hey${first_name ? ' ' + first_name : ''}, would you like help with your listings, marketplace trends, or questions about ai.market?`)).not.toBeNull();
+  });
+});
+
+describe('public listing seller handoff inside the global dialog', () => {
+  const slug = 'example-listing';
+  const destination = `/listings/${slug}`;
+  const listingId = 'public-listing-id';
+  const first = '  Does it include Sunday rows?\nAnd Monday?  ';
+  const second = 'What time zone is used?';
+  const widgetDraft = 'Separate widget draft with its own text.';
+  const copy = anonymousAllAIResources('en').listingRecovery;
+  const revision = 'f'.repeat(64);
+
+  const verified = () => sseEvents(
+    { type: 'answer', text: 'Public listing answer.', source_revision_set: revision },
+    { type: 'done', outcome: 'answer' },
+  );
+
+  function setAccount(id: string | null, attempt?: symbol) {
+    const prior = { ...mocks.auth };
+    if (attempt) advanceAuthSessionOwner(false, attempt);
+    mocks.auth.user = id ? { id, email_verified_at: '2026-01-01T00:00:00Z' } : null;
+    mocks.auth.token = id && `synthetic-${id}`;
+    mocks.auth.isAuthenticated = Boolean(id);
+    authSubscribers.forEach(listener => listener(mocks.auth, prior));
+  }
+
+  function fixture(reply: () => Response | Promise<Response> = verified) {
+    const push = vi.fn();
+    const router = { push, prefetch: vi.fn(), beforePopState: vi.fn(), pathname: destination, asPath: destination, locale: 'en' } as unknown as NextRouter;
+    const mount = (id = listingId, listingSlug = slug) => (
+      <RouterContext.Provider value={router}>
+        <AllAIProvider>
+          <Probe />
+          {mocks.pathname.startsWith('/listings/') &&
+            <ListingInquiry listingId={id} listingSlug={listingSlug} listingTitle="Synthetic listing" showSample={false} />}
+          <AllAIPanel />
+        </AllAIProvider>
+      </RouterContext.Provider>
+    );
+    let created = 0;
+    sessionStorage.setItem(SESSION_KEY, 'historical');
+    fetchMock.mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url === `${SESSION_URL}/historical`) return response(200, {
+        messages: [{ role: 'assistant', content: 'Historical private reply.' }],
+      });
+      if (url === SESSION_URL && init?.method === 'POST') {
+        return response(200, { session_id: `listing-session-${++created}` });
+      }
+      if (url === MESSAGE_URL) return reply();
+      if (url === STATUS_URL) return response(200, { available: false, supported_locales: ANONYMOUS_ALLAI_LOCALES });
+      throw new Error(`Unexpected synthetic request: ${url}`);
+    });
+    const view = render(mount());
+    return {
+      push,
+      go(path: string, id = listingId, listingSlug = slug) {
+        window.history.replaceState(null, '', path);
+        mocks.pathname = path.split('?')[0];
+        observeListingSellerDraftRoute(mocks.pathname, window.location.search);
+        view.rerender(mount(id, listingSlug));
+      },
+      rerender: () => view.rerender(mount()),
+    };
+  }
+
+  const dialog = () => within(screen.getByTestId('allai-dialog'));
+  const box = () => dialog().getByRole('textbox');
+  async function typeQuestion(question: string) {
+    fireEvent.change(box(), { target: { value: question } });
+    await act(async () => { fireEvent.keyDown(box(), { key: 'Enter' }); });
+  }
+
+  beforeEach(() => {
+    window.history.replaceState(null, '', destination);
+  });
+
+  afterEach(() => {
+    window.history.replaceState(null, '', '/');
+    observeListingSellerDraftRoute('/', '');
+  });
+
+  it.each(['login', 'register'] as const)('returns exactly the chosen turn via %s and keeps the separate widget draft', async (entry) => {
+    vi.mocked(Date.now).mockReturnValue(1_700_000_000_000);
+    let count = 0;
+    const view = fixture(() => ++count === 1 ? verified() : sseEvents(
+      { type: 'safe_failure', outcome: 'retrieval_unavailable', text: '[Contact support](/support)' },
+    ));
+    act(() => context().open());
+    fireEvent.change(screen.getByRole('textbox', { name: 'Your question' }), { target: { value: widgetDraft } });
+    await typeQuestion(first);
+    await typeQuestion(second);
+
+    expect(dialog().getByText('Public listing answer.').closest('[data-fact-revision-set]')?.getAttribute('data-fact-revision-set')).toBe(revision);
+    expect(dialog().getByText(copy.retrievalUnavailable).closest('[data-safe-outcome]')?.getAttribute('data-safe-outcome')).toBe('retrieval_unavailable');
+    expect(dialog().queryByText('Historical private reply.')).toBeNull();
+    expect(dialog().queryByRole('link', { name: /Contact support/ })).toBeNull();
+    expect(messageCalls().map(call => messagePayload(call))).toEqual([
+      { session_id: 'listing-session-1', message: first.trim(), context: { page: destination, listing_id: listingId }, locale: 'en', stream: true },
+      { session_id: 'listing-session-1', message: second, context: { page: destination, listing_id: listingId }, locale: 'en', stream: true },
+    ]);
+    const offers = dialog().getAllByRole('button', { name: copy.askSeller });
+    offers[1].focus();
+    fireEvent.click(offers[1]);
+    expect(dialog().getByRole('group', { name: copy.sellerDraft }).textContent).toContain(second);
+    fireEvent.click(dialog().getByRole('button', { name: copy.cancel }));
+    expect(document.activeElement).toBe(offers[1]);
+
+    fireEvent.click(offers[0]);
+    const choice = within(dialog().getByRole('group', { name: copy.sellerDraft }));
+    expect(choice.getByText(first.trim().replace(/\s+/g, ' ')).textContent).toBe(first);
+    expect(choice.getByRole('link', { name: copy.browseDataRequests }).getAttribute('href')).toBe('/requests');
+    expect(choice.getByRole('link', { name: copy.browseDataRequests }).getAttribute('target')).toBe('_blank');
+    expect(choice.getByRole('link', { name: copy.sellerSignUp }).getAttribute('href')).toBe(`/register?redirect=${encodeURIComponent(destination)}`);
+    expect(choice.getByRole('link', { name: copy.sellerSignIn }).getAttribute('href')).toBe(`/login?redirect=${encodeURIComponent(destination)}`);
+    expect(mocks.createInquiry).not.toHaveBeenCalled();
+
+    const redirect = `?redirect=${encodeURIComponent(destination)}`;
+    await act(async () => { fireEvent.click(choice.getByRole('link', { name: entry === 'login' ? copy.sellerSignIn : copy.sellerSignUp })); });
+    expect(view.push).toHaveBeenCalledWith(`/${entry}${redirect}`, `/${entry}${redirect}`, expect.anything());
+    view.go(`/${entry}${redirect}`);
+    if (entry === 'register') {
+      const registration = beginListingSellerRegistration(destination);
+      expect(registration).toBeDefined();
+      noteListingSellerRegistration(registration, { id: 'buyer-a' } as User);
+      view.go(`/login${redirect}`);
+    }
+    const attempt = beginListingSellerLogin(destination);
+    expect(attempt).toBeDefined();
+    act(() => {
+      setAccount('buyer-a', attempt);
+      completeListingSellerAuth(attempt);
+    });
+    view.go(destination);
+
+    const draft = dialog().getByText(copy.sellerDraft).parentElement!;
+    expect(within(draft).getByText(first.trim().replace(/\s+/g, ' ')).textContent).toBe(first);
+    expect(dialog().queryByText(second)).toBeNull();
+    expect((screen.getByRole('textbox', { name: 'Your question' }) as HTMLTextAreaElement).value).toBe(widgetDraft);
+    expect(mocks.createInquiry).not.toHaveBeenCalled();
+
+    const pending = deferred<{ id: string }>();
+    mocks.createInquiry.mockReturnValue(pending.promise);
+    const sendSeller = within(draft).getByRole('button', { name: copy.sendSeller });
+    act(() => {
+      fireEvent.click(sendSeller);
+      fireEvent.click(sendSeller);
+    });
+    expect(mocks.createInquiry).toHaveBeenCalledExactlyOnceWith(listingId, first, true, expect.any(AbortSignal));
+    await act(async () => pending.resolve({ id: 'synthetic-inquiry' }));
+    expect(dialog().getByRole('status').textContent).toContain(copy.sellerSent);
+    expect((screen.getByRole('textbox', { name: 'Your question' }) as HTMLTextAreaElement).value).toBe(widgetDraft);
+    expect(messageCalls()).toHaveLength(2);
+  });
+
+  it.each(ANONYMOUS_ALLAI_LOCALES)('keeps a corrected answer and restricted outcomes distinct in %s', async (locale) => {
+    let count = 0;
+    fixture(() => ++count === 1 ? sseEvents(
+      { type: 'answer', text: 'Unverified provisional text', source_revision_set: revision },
+      { type: 'error', message: 'Verification failed' },
+      { type: 'done', outcome: 'answer_unverified' },
+      { type: 'delta', chunk: 'Stale content' },
+    ) : sseEvents({ type: 'safe_failure', outcome: 'rate_limited', text: '[Contact support](/support)' }));
+    act(() => { context().open(); context().setLocale(locale); });
+    const resources = anonymousAllAIResources(locale);
+    await typeQuestion(first);
+    await typeQuestion(second);
+    const correction = dialog().getByText(resources.safeOutcomes.answer_unverified).closest('[data-safe-outcome]');
+    expect(correction?.getAttribute('data-safe-outcome')).toBe('answer_unverified');
+    expect(correction?.hasAttribute('data-fact-revision-set')).toBe(false);
+    expect(within(correction as HTMLElement).getByRole('button', { name: resources.listingRecovery.askSeller })).toBeTruthy();
+    expect(dialog().getByText(resources.safeOutcomes.rate_limited)).toBeTruthy();
+    expect(dialog().getAllByRole('button', { name: resources.listingRecovery.askSeller })).toHaveLength(1);
+    expect(dialog().queryByText(/Unverified provisional text|Stale content|Contact support/)).toBeNull();
+    expect(mocks.createInquiry).not.toHaveBeenCalled();
+  });
+
+  it.each(['listing', 'account', 'route'] as const)('discards delayed turns on %s changes, including return to the original listing', async (change) => {
+    const old = deferred<Response>();
+    let count = 0;
+    const view = fixture(() => ++count === 1 ? old.promise : verified());
+    act(() => { setAccount('buyer-a'); context().open(); });
+    await typeQuestion(first);
+    await waitFor(() => expect(messageCalls()).toHaveLength(1));
+    expect(dialog().queryByRole('button', { name: copy.sendSeller })).toBeNull();
+
+    if (change === 'listing') {
+      view.go('/listings/other', 'listing-b', 'other');
+      view.go(destination);
+    } else if (change === 'account') {
+      act(() => { setAccount('buyer-b'); setAccount('buyer-a'); });
+      view.rerender();
+    } else {
+      view.go('/support');
+      view.go(destination);
+    }
+    expect(requestInit(messageCalls()[0]).signal?.aborted).toBe(true);
+    await act(async () => old.resolve(verified()));
+    expect(dialog().queryByText('Public listing answer.')).toBeNull();
+    expect(dialog().queryByRole('button', { name: copy.sendSeller })).toBeNull();
+
+    await typeQuestion(second);
+    expect(dialog().getByRole('button', { name: copy.sendSeller })).toBeTruthy();
+    expect(messagePayload(messageCalls()[1]).session_id).toBe('listing-session-2');
+    expect(mocks.createInquiry).not.toHaveBeenCalled();
+  });
+
+  it('offers the failed turn without provisional content and never repeats an uncertain seller send', async () => {
+    const partial = streamReadFailure(new Error('Stream read timeout'), 'Incomplete draft answer');
+    let count = 0;
+    fixture(() => ++count === 1 ? partial : verified());
+    act(() => { setAccount('buyer-a'); context().open(); });
+    await typeQuestion(first);
+    expect(dialog().getByRole('alert').textContent).toContain(copy.timeout);
+    expect(dialog().queryByText('Incomplete draft answer')).toBeNull();
+    expect(dialog().queryByRole('link', { name: 'Contact support' })).toBeNull();
+    await typeQuestion(second);
+    mocks.createInquiry.mockRejectedValue(new Error('offline synthetic delivery failure'));
+    await act(async () => fireEvent.click(dialog().getAllByRole('button', { name: copy.sendSeller })[0]));
+    expect(dialog().getByRole('status').textContent).toContain(copy.sellerUnconfirmed);
+    expect(mocks.createInquiry).toHaveBeenCalledExactlyOnceWith(listingId, first, true, expect.any(AbortSignal));
+    act(() => context().close());
+    act(() => context().open());
+    fireEvent.click(dialog().getAllByRole('button', { name: copy.sendSeller })[1]);
+    expect(mocks.createInquiry).toHaveBeenCalledTimes(1);
+  });
+
+  it('preserves a seller moderation refusal and requires a fresh explicit send for a revised turn', async () => {
+    fixture();
+    act(() => { setAccount('buyer-a'); context().open(); });
+    await typeQuestion(first);
+    mocks.createInquiry.mockRejectedValueOnce(new AxiosError('Synthetic refusal', undefined, undefined, undefined, {
+      status: 422, data: { detail: 'Message held for review. Please revise.' },
+    } as AxiosResponse));
+    const refused = dialog().getByRole('button', { name: copy.sendSeller });
+    await act(async () => fireEvent.click(refused));
+    expect(dialog().getByRole('alert').textContent).toBe('Please revise your message before sending it again.');
+    fireEvent.click(refused);
+    await typeQuestion(second);
+    expect(mocks.createInquiry).toHaveBeenCalledTimes(1);
+
+    mocks.createInquiry.mockResolvedValue({ id: 'revised-inquiry' });
+    await act(async () => fireEvent.click(dialog().getAllByRole('button', { name: copy.sendSeller })[1]));
+    expect(mocks.createInquiry).toHaveBeenCalledTimes(2);
+    expect(mocks.createInquiry).toHaveBeenLastCalledWith(listingId, second, true, expect.any(AbortSignal));
+  });
+
+  it('aborts an in-flight seller request on account change and discards its late receipt', async () => {
+    const view = fixture();
+    act(() => { setAccount('buyer-a'); context().open(); });
+    await typeQuestion(first);
+    const pending = deferred<{ id: string }>();
+    mocks.createInquiry.mockReturnValue(pending.promise);
+    fireEvent.click(dialog().getByRole('button', { name: copy.sendSeller }));
+    act(() => setAccount('buyer-b'));
+    view.rerender();
+    expect((mocks.createInquiry.mock.calls[0][3] as AbortSignal).aborted).toBe(true);
+    await act(async () => pending.resolve({ id: 'superseded-inquiry' }));
+    expect(dialog().queryByText(copy.sellerSent)).toBeNull();
+    expect(dialog().queryByRole('link', { name: copy.viewInquiry })).toBeNull();
+    expect(dialog().queryByRole('button', { name: copy.sendSeller })).toBeNull();
+    expect(mocks.createInquiry).toHaveBeenCalledTimes(1);
+  });
+
+  it('withholds the offer for private and programmatic turns', async () => {
+    let count = 0;
+    fixture(() => ++count === 1 ? verified() : sseEvents(
+      { type: 'gateway_onboarding' },
+      { type: 'answer', text: 'Account-only reply.' },
+      { type: 'done', outcome: 'answer' },
+    ));
+    act(() => context().open());
+    await send('Programmatic question');
+    await typeQuestion(first);
+    expect(dialog().queryByRole('button', { name: copy.askSeller })).toBeNull();
+    expect(mocks.createInquiry).not.toHaveBeenCalled();
   });
 });

@@ -12,7 +12,21 @@ export type ListingDraftScope = {
   generation?: string;
 };
 
+type DraftSurface = 'widget' | 'panel';
+
+type WidgetDraft = { scope: ListingDraftScope; question: string };
+
+let readWidgetDraft: (() => WidgetDraft | undefined) | undefined;
+
+export function registerListingWidgetDraft(read: () => WidgetDraft | undefined) {
+  readWidgetDraft = read;
+  return () => { if (readWidgetDraft === read) readWidgetDraft = undefined; };
+}
+
 type Draft = ListingDraftScope & {
+  surface: DraftSurface;
+  panelTaken?: boolean;
+  widgetDraft?: WidgetDraft;
   expiresAt: number;
   question: string;
   independentQuestion?: string;
@@ -44,10 +58,14 @@ function clear() {
 
 export function stageListingSellerDraft(
   scope: ListingDraftScope, question: string, entry: Draft['entry'], independentQuestion?: string,
+  surface: DraftSurface = 'widget',
 ) {
   if (useAuthStore.getState().isAuthenticated || !question.trim()) return;
   clear();
-  draft = { ...scope, expiresAt: Date.now() + DRAFT_LIFETIME_MS, question, independentQuestion, entry };
+  const widgetDraft = surface === 'panel' ? readWidgetDraft?.() : undefined;
+  draft = { ...scope, expiresAt: Date.now() + DRAFT_LIFETIME_MS, question, independentQuestion, entry, surface,
+    widgetDraft: widgetDraft?.scope.listingId === scope.listingId && widgetDraft.scope.destination === scope.destination
+      ? widgetDraft : undefined };
   expire = setTimeout(clear, DRAFT_LIFETIME_MS);
   window.addEventListener('pagehide', clear);
   window.addEventListener('popstate', observeHistory);
@@ -141,19 +159,34 @@ export function completeListingSellerAuth(attempt: symbol | undefined) {
   active.binding = { account, owner: authSessionOwner() };
 }
 
-export function takeListingSellerDraft(scope: ListingDraftScope) {
+function sameScope(a: ListingDraftScope, b: ListingDraftScope) {
+  return a.listingId === b.listingId && a.destination === b.destination && a.flowId === b.flowId
+    && a.visitId === b.visitId && a.generation === b.generation;
+}
+
+export function takeListingSellerDraft(scope: ListingDraftScope, surface: DraftSurface = 'widget'):
+  { question?: string; independentQuestion?: string } | undefined {
   const active = currentDraft();
-  if (!active) return;
-  const { listingId, destination, flowId, visitId, generation, question, independentQuestion, binding } = active;
-  clear();
-  if (listingId !== scope.listingId || destination !== scope.destination || flowId !== scope.flowId
-    || visitId !== scope.visitId || generation !== scope.generation) return;
+  if (!active || (active.surface === 'widget' && surface === 'panel')) return;
+  const { question, independentQuestion, binding } = active;
   const state = useAuthStore.getState();
-  if (binding
+  const valid = binding
     ? state.isAuthenticated && authSessionIdentity(state) === binding.account && authSessionOwner() === binding.owner
-    : !state.isAuthenticated && !active.registrationAttempt && !active.registeredAccount && !active.loginAttempt) {
-    return { question, independentQuestion };
+    : !state.isAuthenticated && !active.registrationAttempt && !active.registeredAccount && !active.loginAttempt;
+  if (active.surface === 'panel' && surface === 'widget') {
+    const widgetDraft = active.widgetDraft;
+    if (!valid || !widgetDraft || !sameScope(widgetDraft.scope, scope)) return;
+    active.widgetDraft = undefined;
+    if (active.panelTaken) clear();
+    return { independentQuestion: widgetDraft.question };
   }
+  if (active.panelTaken) return;
+  if (active.surface === 'panel' && valid && sameScope(active, scope) && active.widgetDraft) {
+    active.panelTaken = true;
+  } else {
+    clear();
+  }
+  if (valid && sameScope(active, scope)) return { question, independentQuestion };
 }
 
 // The auth screens share the marketplace layout across client navigation.

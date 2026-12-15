@@ -1,14 +1,14 @@
 'use client';
 
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, type ReactNode } from 'react';
 import Link from 'next/link';
 import type { Message } from './AllAIContext';
 import AllAIMarkdown from './AllAIMarkdown';
 import TicketStatusCard from './TicketStatusCard';
 import AllAINextStep from './AllAINextStep';
-import { AllAIFallback, ListingRecoveryLinks } from './AllAIFallback';
+import { AllAIFallback } from './AllAIFallback';
 import { useAllAI } from './AllAIContext';
-import { anonymousAllAIResources } from '@/lib/i18n/anonymous-allai';
+import { anonymousAllAIResources, isListingSellerFallback } from '@/lib/i18n/anonymous-allai';
 import { useAuthStore } from '@/store/auth';
 
 function StreamingDots() {
@@ -24,11 +24,13 @@ function StreamingDots() {
 export default function AllAIMessage({
   message,
   isStreaming,
+  sellerAction,
 }: {
   message: Message;
   isStreaming: boolean;
+  sellerAction?: ReactNode;
 }) {
-  const { locale, anonymousSurfaceActive, page } = useAllAI();
+  const { locale, anonymousSurfaceActive, page, listingVisit } = useAllAI();
   const { user, token } = useAuthStore();
   const resources = anonymousAllAIResources(locale);
   if (message.role === 'system') {
@@ -53,13 +55,18 @@ export default function AllAIMessage({
   const hasRecoveryLinks = !message.nextStep && !message.fallbackDestinations && (message.safeOutcome === 'answer_unverified' ||
     message.safeOutcome === 'retrieval_unavailable' ||
     message.safeOutcome === 'no_matches' || message.safeOutcome === 'rate_limited');
+  const listingScoped = Boolean(listingVisit?.current());
+  const listingFallback = listingScoped && isListingSellerFallback(message.safeOutcome);
   const showPricingRecovery = message.pricingRecoveryEligible && hasRecoveryLinks && !user && !token && page === '/pricing';
   // Use the maintained customer copy even when a safe-failure event supplies older wording.
   // Re-localise length errors too, without adding recovery links.
   // Rate-limit copy is account-neutral: signing in does not lift limits.
-  const content = (hasRecoveryLinks || message.safeOutcome === 'message_too_long') && message.safeOutcome
-    ? resources.safeOutcomes[message.safeOutcome]
-    : message.content;
+  const copy = resources.listingRecovery;
+  const outcome = message.safeOutcome;
+  let content = (listingScoped || hasRecoveryLinks || outcome === 'message_too_long') && outcome
+    ? resources.safeOutcomes[outcome] : message.content;
+  if (listingFallback && outcome === 'no_matches') content = copy.noAnswer;
+  if (listingFallback && outcome === 'retrieval_unavailable') content = copy.retrievalUnavailable;
   const showDots = isStreaming && !content && !message.listingFailure;
   const ticketStatusCards = message.ticketStatusCards ?? [];
   return (
@@ -83,10 +90,13 @@ export default function AllAIMessage({
         {message.listingFailure && (
           <div role="alert" className={content.trim() ? 'mt-2 text-amber-200' : undefined}>
             <p>{resources.listingRecovery[message.listingFailure]} {resources.listingRecovery.guidance}</p>
-            <ListingRecoveryLinks search={resources.listingRecovery.search} support={resources.listingRecovery.support} />
+            <Link href="/search" className="inline-flex min-h-11 items-center underline">{resources.listingRecovery.search}</Link>
           </div>
         )}
-        {hasRecoveryLinks && (
+        {listingFallback && (
+          <Link href="/search" className="inline-flex min-h-11 items-center underline">{copy.search}</Link>
+        )}
+        {hasRecoveryLinks && !listingFallback && (
           <div className="mt-2 flex flex-col items-start gap-1">
             {message.safeOutcome !== 'no_matches' && page !== '/find-data' && (
               <Link href="/find-data" className="inline-flex min-h-11 items-center text-blue-400 underline hover:text-blue-300">
@@ -101,6 +111,7 @@ export default function AllAIMessage({
             </Link>
           </div>
         )}
+        {sellerAction}
         {message.failureNotice && (
           <p role="alert" className="mt-2 text-amber-200">
             {message.failureNotice}

@@ -31,7 +31,6 @@ interface AnonymousAllAIResources {
     timeout: string;
     guidance: string;
     search: string;
-    support: string;
     sellerGuidance: string;
     askSeller: string;
     sendSeller: string;
@@ -46,6 +45,7 @@ interface AnonymousAllAIResources {
     sellerTooLong: string;
     sellerSent: string;
     sellerSendFailed: string;
+    sellerNotSent: string;
     sellerAlreadyExists: string;
     inquiryTitle: string;
     unsentQuestion: string;
@@ -91,7 +91,6 @@ export const ANONYMOUS_ALLAI_RESOURCES: Record<
       timeout: 'This is taking longer than expected.',
       guidance: 'Try a narrower question about the listing description, data format, or license.',
       search: 'Search the catalogue',
-      support: "Contact support",
       sellerGuidance: "allAI answers using public listing information. You can also ask the seller directly.",
       askSeller: "Ask the seller",
       sendSeller: "Send to seller",
@@ -106,6 +105,7 @@ export const ANONYMOUS_ALLAI_RESOURCES: Record<
       sellerTooLong: "Shorten this question before sending it to the seller.",
       sellerSent: "Your question was passed to the seller.",
       sellerSendFailed: "We couldn't send your question. Try sending it again.",
+      sellerNotSent: "We couldn't send this question to the seller.",
       sellerAlreadyExists: "You already have an inquiry for this listing.",
       inquiryTitle: "Your Inquiry",
       unsentQuestion: "Unsent question",
@@ -154,7 +154,6 @@ export const ANONYMOUS_ALLAI_RESOURCES: Record<
       timeout: 'La respuesta está tardando más de lo esperado.',
       guidance: 'Prueba con una pregunta más concreta sobre la descripción del anuncio, el formato de los datos o la licencia.',
       search: 'Buscar en el catálogo',
-      support: "Contactar con soporte",
       sellerGuidance: "allAI responde con información pública del anuncio. También puedes preguntar directamente al vendedor.",
       askSeller: "Preguntar al vendedor",
       sendSeller: "Enviar al vendedor",
@@ -169,6 +168,7 @@ export const ANONYMOUS_ALLAI_RESOURCES: Record<
       sellerTooLong: "Acorta la pregunta antes de enviársela al vendedor.",
       sellerSent: "Tu pregunta se ha enviado al vendedor.",
       sellerSendFailed: "No pudimos enviar tu pregunta. Inténtalo de nuevo.",
+      sellerNotSent: "No pudimos enviar esta pregunta al vendedor.",
       sellerAlreadyExists: "Ya tienes una consulta para este anuncio.",
       inquiryTitle: "Tu consulta",
       unsentQuestion: "Pregunta sin enviar",
@@ -217,7 +217,6 @@ export const ANONYMOUS_ALLAI_RESOURCES: Record<
       timeout: '回答所需的时间比预期更长。',
       guidance: '请尝试就商品描述、数据格式或许可提出更具体的问题。',
       search: '搜索目录',
-      support: "联系支持",
       sellerGuidance: "allAI 根据商品的公开信息回答。你也可以直接向卖家提问。",
       askSeller: "向卖家提问",
       sendSeller: "发送给卖家",
@@ -232,6 +231,7 @@ export const ANONYMOUS_ALLAI_RESOURCES: Record<
       sellerTooLong: "请缩短问题后再发送给卖家。",
       sellerSent: "你的问题已转交给卖家。",
       sellerSendFailed: "未能发送你的问题，请重试。",
+      sellerNotSent: "未能将此问题发送给卖家。",
       sellerAlreadyExists: "你已对这件商品发起过咨询。",
       inquiryTitle: "你的咨询",
       unsentQuestion: "未发送的问题",

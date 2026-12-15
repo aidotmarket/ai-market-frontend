@@ -15,12 +15,11 @@ import {
 import { useConversationPoll } from '@/hooks/useConversationPoll';
 import ConversationThread from '@/components/ConversationThread';
 import type { ConversationDetail, ConversationMessage } from '@/types';
-import { AxiosError } from 'axios';
 import { mergeConversationMessages } from '@/lib/conversationMessages';
 import { useAllAILocale } from '@/components/allai/AllAIContext';
 import AllAIMarkdown from '@/components/allai/AllAIMarkdown';
-import { takeListingSellerDraft } from '@/lib/continuity/listing-seller-draft';
-import { PublicListingLinks, SellerQuestionButton, SellerQuestionChoice, type ListingInformationLinks } from '@/components/ListingSellerQuestion';
+import { registerListingWidgetDraft, takeListingSellerDraft } from '@/lib/continuity/listing-seller-draft';
+import { PublicListingLinks, SellerQuestionButton, SellerQuestionChoice, sellerQuestionFailure, type ListingInformationLinks } from '@/components/ListingSellerQuestion';
 import { ListingContinuity } from '@/lib/continuity/listing';
 import SealedListingQuestions from '@/components/SealedListingQuestions';
 import {
@@ -182,7 +181,7 @@ function ListingInquiryWidget({ listingId, listingSlug, listingTitle, schemaHref
     if (isAuthenticated && visit.owner === null) return;
     const restored = takeListingSellerDraft({ listingId, destination: `/listings/${encodeURIComponent(listingSlug)}` });
     if (restored) {
-      setRestoredQuestion(restored.question);
+      setRestoredQuestion(restored.question ?? null);
       if (restored.independentQuestion !== undefined) setQuestion(restored.independentQuestion);
     }
   }, [isAuthenticated, listingId, listingSlug, visit]);
@@ -219,6 +218,10 @@ function ListingInquiryWidget({ listingId, listingSlug, listingTitle, schemaHref
     && visitRef.current === visit
     && (visit.owner === null || authSessionOwner() === visit.generation)
     && (useAuthStore.getState().isAuthenticated ? authSessionIdentity(useAuthStore.getState()) : null) === visit.owner, [visit]);
+
+  useLayoutEffect(() => registerListingWidgetDraft(() =>
+    current() && question ? { scope: { listingId, destination: scope.destination }, question } : undefined
+  ), [current, listingId, question, scope.destination]);
 
   // Poll for new messages after submission
   const handleNewMessages = useCallback((newMsgs: ConversationMessage[], status: ConversationDetail['status']) => {
@@ -448,13 +451,10 @@ function ListingInquiryWidget({ listingId, listingSlug, listingTitle, schemaHref
       if (lastMsg) updateSince(lastMsg.created_at);
     } catch (err) {
       if (!current()) return;
-      if (err instanceof AxiosError && err.response?.status === 409) {
-        setSellerConflict(true);
-      } else {
-        const status = err instanceof AxiosError ? err.response?.status : undefined;
-        if (!status || status === 408 || status >= 500) setSellerUnconfirmed(true);
-        else setSubmissionError(customerRefusal(err, INQUIRY_REFUSALS, recovery.sellerSendFailed));
-      }
+      const failure = sellerQuestionFailure(err);
+      if (failure.kind === 'conflict') setSellerConflict(true);
+      else if (failure.kind === 'unconfirmed') setSellerUnconfirmed(true);
+      else setSubmissionError(failure.message || recovery.sellerSendFailed);
     } finally {
       if (current()) {
         creating.current = null;

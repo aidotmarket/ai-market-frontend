@@ -6,6 +6,7 @@ import OrderIssueReport, { SupportConversation } from './OrderIssueReport';
 import AllAIMessage from './AllAIMessage';
 import AllAIChatInput from './AllAIChatInput';
 import FieldProposalCard from './FieldProposalCard';
+import { usePanelSellerQuestion } from './PanelSellerQuestion';
 import { useWizardBridge } from './WizardAllAIBridge';
 import {
   ANONYMOUS_ALLAI_LOCALES,
@@ -27,7 +28,9 @@ export default function AllAIPanel({ dockOnDesktop = false }: { dockOnDesktop?: 
     reportSession, separateViewReport, previousReports, selectReport,
     leaveReportIssue,
     isOpen,
+    open,
     close,
+    listingVisit,
     messages,
     isStreaming,
     sendMessage,
@@ -38,6 +41,7 @@ export default function AllAIPanel({ dockOnDesktop = false }: { dockOnDesktop?: 
     page,
   } = useAllAI();
   const resources = anonymousAllAIResources(locale);
+  const seller = usePanelSellerQuestion(listingVisit, messages, isStreaming, resources.listingRecovery, open);
   const bridge = useWizardBridge();
   const scrollRef = useRef<HTMLDivElement>(null);
   const [visible, setVisible] = useState(false);
@@ -324,8 +328,10 @@ export default function AllAIPanel({ dockOnDesktop = false }: { dockOnDesktop?: 
             key={msg.id}
             message={msg}
             isStreaming={isStreaming && msg === messages[messages.length - 1]}
+            sellerAction={seller.forMessage(msg)}
           />
         ))}
+        {seller.returnedDraft}
         {bridge && Array.from(bridge.pendingProposals.values())
           .filter((p) => p.status === 'pending')
           .map((p) => (
@@ -341,7 +347,9 @@ export default function AllAIPanel({ dockOnDesktop = false }: { dockOnDesktop?: 
 
       {/* Input */}
       <AllAIChatInput
+        key={listingVisit?.id ?? 'general'}
         onSend={sendMessage}
+        onTypedSend={listingVisit ? (text) => void sendMessage(text, 'typed') : undefined}
         disabled={isStreaming || (anonymousSurfaceActive && !anonymousAvailable)}
       />
 

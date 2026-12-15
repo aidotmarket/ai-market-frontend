@@ -2,11 +2,9 @@
 
 import { useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import Link from 'next/link';
-import { AxiosError } from 'axios';
 import { createInquiry } from '@/api/conversations';
-import { customerRefusal, INQUIRY_REFUSALS } from '@/lib/customerMessages';
-import { takeListingSellerDraft } from '@/lib/continuity/listing-seller-draft';
-import { PublicListingLinks, SellerQuestionButton, SellerQuestionChoice, type ListingInformationLinks } from '@/components/ListingSellerQuestion';
+import { registerListingWidgetDraft, takeListingSellerDraft } from '@/lib/continuity/listing-seller-draft';
+import { PublicListingLinks, SellerQuestionButton, SellerQuestionChoice, sellerQuestionFailure, type ListingInformationLinks } from '@/components/ListingSellerQuestion';
 import { readAnonymousMessageStream } from '@/api/anonymousChat';
 import { useAllAILocale } from '@/components/allai/AllAIContext';
 import AllAIMarkdown from '@/components/allai/AllAIMarkdown';
@@ -109,7 +107,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
     let sellerChoice: string | undefined;
     const restored = returnedDraft.current?.admission !== admission ? takeListingSellerDraft(scope) : undefined;
     if (returnedDraft.current?.admission !== admission) {
-      returnedDraft.current = restored ? { admission, question: restored.question } : null;
+      returnedDraft.current = restored?.question !== undefined ? { admission, question: restored.question } : null;
     }
     let restoredQuestion = returnedDraft.current?.question;
     let sellerRequest: AbortController | undefined;
@@ -309,10 +307,10 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
         }
       } catch (error) {
         if (!revalidate()) return;
-        const status = error instanceof AxiosError ? error.response?.status : undefined;
-        if (!status || status === 408 || status >= 500) sellerUnconfirmed = true;
-        else if (status === 409) sellerConflict = true;
-        else sellerError = customerRefusal(error, INQUIRY_REFUSALS, '');
+        const failure = sellerQuestionFailure(error);
+        if (failure.kind === 'unconfirmed') sellerUnconfirmed = true;
+        else if (failure.kind === 'conflict') sellerConflict = true;
+        else sellerError = failure.message;
       } finally {
         if (active && snapshot) {
           sellerRequest = undefined;
@@ -361,9 +359,12 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
     if (restored?.independentQuestion && snapshot?.draftRevision === 0) {
       accept({ type: 'edit-question', question: restored.independentQuestion });
     }
+    const stopWidgetDraft = registerListingWidgetDraft(() =>
+      active && bindingIsCurrent() && snapshot?.draft.question ? { scope, question: snapshot.draft.question } : undefined);
     scheduleExpiry();
     publish();
     return () => {
+      stopWidgetDraft();
       unsubscribe();
       window.removeEventListener('focus', revalidate);
       window.removeEventListener('pageshow', revalidate);
