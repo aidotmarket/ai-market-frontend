@@ -11,9 +11,10 @@ export function syntheticListingFetchOptions(userAgent?: string | null) {
   };
 }
 
-export function requestPublicListing(apiBase: string | undefined, ref: string, userAgent?: string | null, signal?: AbortSignal) {
+export function requestPublicListing(apiBase: string | undefined, ref: string, userAgent?: string | null, signal?: AbortSignal, lang?: string | null) {
   const path = LISTING_UUID.test(ref) ? 'resolve/' : '';
-  return fetch(`${apiBase}/api/v1/public/listings/${path}${encodeURIComponent(ref)}`, {
+  const query = lang ? `?lang=${encodeURIComponent(lang)}` : '';
+  return fetch(`${apiBase}/api/v1/public/listings/${path}${encodeURIComponent(ref)}${query}`, {
     cache: 'no-store',
     ...syntheticListingFetchOptions(userAgent),
     ...(signal ? {signal} : {}),

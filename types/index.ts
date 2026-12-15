@@ -426,6 +426,8 @@ export interface SourcePublisher {
 export type PublisherPublicInfo = LegacyPublisher | MarketplacePublisher | SourcePublisher;
 
 export interface ListingDetail extends GeneratedSampleFields {
+  available_locales?: string[] | null;
+  active_locale?: string | null;
   verification_scope?: string | null;
   file_breakdown?: FileBreakdownGroup[] | null;
   public_reference?: PublicSourceReference | null;

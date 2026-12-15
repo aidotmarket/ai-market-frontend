@@ -252,6 +252,24 @@ describe('listing description metadata', () => {
     expect(await generateMetadata({ params: Promise.resolve({ slug: listing.slug }) }))
       .toHaveProperty('description', description.slice(0, 200));
   });
+
+  it('emits hreflang language alternates when available_locales is present and forwards ?lang= (J7-03)', async () => {
+    const listing = makeListing({ available_locales: ['es', 'zh'], active_locale: 'es' });
+    fetchPublicListing.mockResolvedValueOnce(await Response.json(listing).json());
+    const metadata = await generateMetadata({
+      params: Promise.resolve({ slug: listing.slug }),
+      searchParams: Promise.resolve({ lang: 'es' }),
+    });
+    expect(fetchPublicListing).toHaveBeenCalledWith(listing.slug, null, 'es');
+    expect(metadata.alternates).toEqual({
+      canonical: `https://ai.market/listings/${listing.slug}`,
+      languages: {
+        'x-default': `https://ai.market/listings/${listing.slug}`,
+        es: `https://ai.market/listings/${listing.slug}?lang=es`,
+        zh: `https://ai.market/listings/${listing.slug}?lang=zh`,
+      },
+    });
+  });
 });
 
 describe('SSR listing harness User-Agent forwarding', () => {
