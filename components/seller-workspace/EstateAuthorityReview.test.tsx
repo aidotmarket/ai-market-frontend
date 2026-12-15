@@ -386,9 +386,16 @@ describe('estate publication and expiry', () => {
     fireEvent.click(confirm);
     await waitFor(() => expect(buy.disabled).toBe(false));
     expect(fetch.mock.calls.map(([url]) => url)).toEqual(Object.keys(documents));
-    const disclosure = screen.getByRole('region', {name: 'Licence terms'});
-    expect(disclosure.querySelectorAll('details')).toHaveLength(2);
-    expect(within(disclosure).getAllByText(/SHA-256:/).every(hash => hash.closest('details')?.open === false)).toBe(true);
+    const disclosure = within(screen.getByRole('region', {name: 'Licence terms'}));
+    expect(disclosure.getByText('Verified licence')).toBeTruthy();
+    const summary = disclosure.getByText('Show details');
+    const details = summary.closest('details')!;
+    expect(details.open).toBe(false);
+    expect(within(details).getAllByText(/^SHA-256: [a-f0-9]{64}$/)).toHaveLength(2);
+    const licenceUrl = 'https://ai.market/licenses/standard/1.1/ai-training';
+    fireEvent.click(summary);
+    expect(details.open).toBe(true);
+    expect(within(details).getByRole('link', {name: licenceUrl}).getAttribute('href')).toBe('/licenses/standard/1.1/ai-training');
   });
 
   it.each([

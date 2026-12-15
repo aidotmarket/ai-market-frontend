@@ -55,6 +55,91 @@ it('uses allAI casing when updated files need a new description', () => {
 });
 
 describe('allAI seller listing review', () => {
+  it('describes why Looks good is disabled and marks only the empty active editor', () => {
+    render(<SellerListingEditor />);
+    const hint = 'Add or accept title text before marking it reviewed.';
+    const button = screen.getByRole<HTMLButtonElement>('button', { name: 'Looks good', description: hint });
+    const title = screen.getByLabelText('Title');
+    const tags = screen.getByLabelText('Tags');
+    const hintId = screen.getByText(hint).id;
+    expect(hintId).toBeTruthy();
+    expect(button.getAttribute('aria-describedby')).toBe(hintId);
+    expect(button.disabled).toBe(true);
+    expect(title.closest('.border-amber-300')).toBeTruthy();
+    expect(tags.closest('.border-amber-300')).toBeNull();
+
+    fireEvent.change(title, { target: { value: 'Retail sales' } });
+    expect(button.disabled).toBe(false);
+    expect(button.hasAttribute('aria-describedby')).toBe(false);
+    expect(screen.queryByText(hint)).toBeNull();
+    expect(title.closest('.border-amber-300')).toBeNull();
+
+    fireEvent.change(title, { target: { value: '   ' } });
+    expect(button.disabled).toBe(true);
+    expect(button.getAttribute('aria-describedby')).toBe(hintId);
+  });
+
+  it.each([[false, 'smooth'], [true, 'instant']])(
+    'scrolls the resumed and newly active editors without moving focus (reduced motion: %s)',
+    (reducedMotion, behavior) => {
+      const scroll = vi.fn();
+      const originalScroll = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollIntoView');
+      Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', { configurable: true, value: scroll });
+      const matchMedia = vi.fn().mockReturnValue({ matches: reducedMotion });
+      vi.stubGlobal('matchMedia', matchMedia);
+      try {
+        render(<SellerListingEditor savedVersion={1} initialContent={{
+          brief: 'Retail sales', title: '', description: 'Weekly sales by region', category: '', tags: '', price: '', license: '',
+        }} />);
+        expect(scroll).toHaveBeenCalledExactlyOnceWith({ block: 'nearest', behavior });
+        const title = screen.getByLabelText('Title');
+        expect(scroll.mock.contexts[0]).toBe(title.parentElement);
+        expect(document.activeElement).toBe(document.body);
+
+        const description = screen.getByLabelText('Description');
+        act(() => description.focus());
+        expect(matchMedia).toHaveBeenCalledWith('(prefers-reduced-motion: reduce)');
+        expect(scroll).toHaveBeenCalledTimes(2);
+        expect(scroll).toHaveBeenLastCalledWith({ block: 'nearest', behavior });
+        expect(scroll.mock.contexts[1]).toBe(screen.getByText('Description', { selector: 'label' }).parentElement);
+        expect(document.activeElement).toBe(description);
+        fireEvent.change(description, { target: { value: 'Updated weekly sales' } });
+        expect(scroll).toHaveBeenCalledTimes(2);
+      } finally {
+        if (originalScroll) Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', originalScroll);
+        else Reflect.deleteProperty(HTMLElement.prototype, 'scrollIntoView');
+        vi.unstubAllGlobals();
+      }
+    },
+  );
+
+  it('keeps Looks good on the empty field and advances after the seller accepts a suggestion', async () => {
+    const assistant = vi.fn().mockResolvedValue({
+      message: 'Draft ready',
+      proposals: [{ field: 'title', value: 'Retail sales', reasoning: '' }],
+    });
+    const onSave = vi.fn();
+    render(<SellerListingEditor assistant={assistant} onSave={onSave} />);
+    const button = screen.getByRole<HTMLButtonElement>('button', { name: 'Looks good' });
+    fireEvent.click(button);
+    expect(screen.getByRole('button', { name: 'Title' }).getAttribute('aria-current')).toBe('step');
+
+    fireEvent.change(screen.getByLabelText('Give allAI a starting point'), { target: { value: 'Retail sales' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Ask allAI to draft my listing' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Use suggestion' }));
+    expect(button.disabled).toBe(false);
+    fireEvent.click(button);
+    expect(screen.getByRole('button', { name: 'Title ✓' }).hasAttribute('aria-current')).toBe(false);
+    expect(screen.getByRole('button', { name: 'Description' }).getAttribute('aria-current')).toBe('step');
+    expect(screen.getByText('Review description with allAI')).toBeTruthy();
+    expect(button.disabled).toBe(true);
+    expect(screen.getByRole('button', {
+      name: 'Looks good', description: 'Add or accept description text before marking it reviewed.',
+    })).toBe(button);
+    expect(assistant).toHaveBeenCalledTimes(1);
+    expect(onSave).not.toHaveBeenCalled();
+  });
+
   it('explains why drafting is disabled before a brief is entered',()=>{
     render(<SellerListingEditor assistant={vi.fn()} />);
     expect((screen.getByRole('button',{name:'Ask allAI to draft my listing'}) as HTMLButtonElement).disabled).toBe(true);
@@ -178,4 +263,83 @@ it('renders an allAI description proposal with the listing renderer before accep
  expect((screen.getByLabelText('Description') as HTMLTextAreaElement).value).toBe('');
  fireEvent.click(screen.getByRole('button',{name:'Use suggestion'}));
  expect((screen.getByLabelText('Description') as HTMLTextAreaElement).value).toBe('# Suggested\n\n**Details** and [link](https://example.com)');
+});
+
+it('keeps partial prices in Workspace and saves a deliberately cleared price as blank', async () => {
+  const save = vi.fn().mockResolvedValue(undefined);
+  render(<SellerListingEditor onSave={save} />);
+  fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Draft title' } });
+  const field = screen.getByLabelText<HTMLInputElement>('Your price (USD)');
+  const saveButton = screen.getByRole<HTMLButtonElement>('button', { name: 'Save private draft' });
+  for (const value of ['-', '.', '25.', '25e', '25,', '1,000', '1.000,00']) {
+    fireEvent.change(field, { target: { value } });
+    expect(field.value).toBe(value);
+    expect(field.getAttribute('aria-invalid')).toBe('true');
+    const guidance = screen.getByRole('alert');
+    expect(field.getAttribute('aria-describedby')).toBe(guidance.id);
+    expect(guidance.textContent).toContain('Use a dot or comma');
+    expect(saveButton.disabled).toBe(true);
+    fireEvent.click(saveButton);
+    expect(save).not.toHaveBeenCalled();
+  }
+  fireEvent.change(field, { target: { value: '' } });
+  expect(field.value).toBe('');
+  expect(field.getAttribute('aria-invalid')).toBe('false');
+  fireEvent.click(saveButton);
+  await act(async () => {});
+  expect(save).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ price: '' }), undefined);
+});
+
+it.each([undefined, 'false', 'true'])('saves a decimal comma as a dot in Workspace with flag %s', async flag => {
+  vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', flag);
+  try {
+    const save = vi.fn().mockResolvedValue(undefined);
+    render(<SellerListingEditor onSave={save} />);
+    const field = screen.getByLabelText<HTMLInputElement>('Your price (USD)');
+    fireEvent.change(field, {target: {value:'99,50'}});
+    fireEvent.click(screen.getByRole('button', {name:'Save private draft'}));
+    await act(async () => {});
+    expect(save).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({price:'99.50'}), undefined);
+    expect(field.value).toBe('99,50');
+    expect(screen.queryByRole('button', {name:'Save private draft'})).toBeNull();
+  } finally { vi.unstubAllEnvs(); }
+});
+
+it.each([undefined, 'false', 'true'])('enforces the Workspace maximum and cent precision with flag %s', async flag => {
+  vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', flag);
+  try {
+    const save = vi.fn().mockResolvedValue(undefined);
+    render(<SellerListingEditor onSave={save} />);
+    fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Draft title' } });
+    const field = screen.getByLabelText<HTMLInputElement>('Your price (USD)');
+    const saveButton = screen.getByRole<HTMLButtonElement>('button', { name: 'Save private draft' });
+    for (const value of ['1000000.00', '250.001']) {
+      fireEvent.change(field, { target: { value } });
+      expect(field.value).toBe(value);
+      expect(field.getAttribute('aria-invalid')).toBe('true');
+      expect(screen.getByRole('alert').textContent).toContain('$999,999.99');
+      expect(saveButton.disabled).toBe(true);
+      fireEvent.click(saveButton);
+      expect(save).not.toHaveBeenCalled();
+    }
+    fireEvent.change(field, { target: { value: '999999.99' } });
+    expect(field.getAttribute('aria-invalid')).toBe('false');
+    expect(saveButton.disabled).toBe(false);
+    fireEvent.click(saveButton);
+    await act(async () => {});
+    expect(save).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ price: '999999.99' }), undefined);
+  } finally { vi.unstubAllEnvs(); }
+});
+
+it.each(['0', '249.99'])('preserves %s on private draft save with the public floor enabled', async (price) => {
+  vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', 'true');
+  try {
+    const save = vi.fn().mockResolvedValue(undefined);
+    render(<SellerListingEditor onSave={save} />);
+    fireEvent.change(screen.getByLabelText('Your price (USD)'), {target: {value:price}});
+    expect(screen.getByText(/save this price in a private draft/)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', {name:'Save private draft'}));
+    await act(async () => {});
+    expect(save.mock.calls[0][0].price).toBe(price);
+  } finally { vi.unstubAllEnvs(); }
 });

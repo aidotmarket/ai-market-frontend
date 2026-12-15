@@ -8,6 +8,11 @@ const ALLOWED_PREFIXES = ['/listings', '/dashboard', '/checkout', '/requests'];
 const LISTING_DETAIL_REDIRECT = /^\/listings\/[a-z0-9](?:[a-z0-9._~-]*[a-z0-9])?(?:[?#][^\r\n]*)?$/i;
 const REDIRECT_CONTROL_CHARACTERS = /[\u0000-\u001F\u007F-\u009F\u2028\u2029]/u;
 
+export function canonicalRequestResponsePath(requestId: string, responseId: string | string[] | undefined): string | null {
+  if (!isRequestId(requestId) || typeof responseId !== 'string' || !isRequestId(responseId)) return null;
+  return `/requests/${requestId}?response_id=${responseId}`;
+}
+
 /**
  * Validate a redirect URL to prevent open redirect attacks.
  * Decodes iteratively to handle double/triple encoding, blocks protocol-relative

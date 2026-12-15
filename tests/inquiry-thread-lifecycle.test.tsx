@@ -56,7 +56,7 @@ describe('actual API and mounted poll transport', () => {
     const ack = { success: true, message_id: 'm2', filtered: true, mediation_disclosure: 'Mediated' };
     client.post.mockResolvedValue({ data: ack }); client.get.mockResolvedValue(envelope([message()]));
     expect(await replyToConversation('a/b', 'Draft', 'seller')).toEqual(ack);
-    expect(client.post).toHaveBeenCalledWith('/conversations/a%2Fb/reply', { content: 'Draft', role: 'seller' });
+    expect(client.post).toHaveBeenCalledWith('/conversations/a%2Fb/reply', { content: 'Draft', role: 'seller' }, { skipAuthReplay: true });
     expect(await pollConversation('a/b', first)).toEqual(envelope([message()]).data);
     expect(client.get).toHaveBeenCalledWith('/conversations/a%2Fb/poll', { params: { since: first } });
   });
@@ -151,7 +151,7 @@ describe.each(['detail', 'seller', 'widget'] as const)('%s mounted reply form', 
     const input = screen.getByRole('textbox'); fireEvent.change(input, { target: { value: 'Raw submitted draft' } });
     fireEvent.keyDown(input, { key: 'Enter' }); fireEvent.keyDown(input, { key: 'Enter' }); fireEvent.click(screen.getByRole('button', { name: 'Sending...' }));
     expect(client.post).toHaveBeenCalledTimes(1);
-    expect(client.post).toHaveBeenCalledWith('/conversations/a/reply', { content: 'Raw submitted draft', role: kind === 'seller' ? 'seller' : 'buyer' });
+    expect(client.post).toHaveBeenCalledWith('/conversations/a/reply', { content: 'Raw submitted draft', role: kind === 'seller' ? 'seller' : 'buyer' }, { skipAuthReplay: true });
     const server = message('m2', 'a', later, 'Server rewritten reply');
     client.get.mockImplementation((url: string) => Promise.resolve(url.endsWith('/poll') ? envelope([server]) : { data: { ...detail('a', [message(), server]), status: 'awaiting_buyer' } }));
     pending.resolve({ data: { success: true, message_id: 'm2', filtered: true } }); await settle(); await tick(1000);
@@ -302,7 +302,7 @@ it('uses the full-detail server-masked seller relationship rather than a global 
   client.post.mockResolvedValue({ data: { success: true, message_id: 'm2', filtered: false } });
   fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Seller reply' } });
   fireEvent.click(screen.getByRole('button', { name: 'Reply' })); await settle();
-  expect(client.post).toHaveBeenCalledWith('/conversations/a/reply', { content: 'Seller reply', role: 'seller' });
+  expect(client.post).toHaveBeenCalledWith('/conversations/a/reply', { content: 'Seller reply', role: 'seller' }, { skipAuthReplay: true });
 });
 
 it('preserves the expanded reply feedback when the background seller list refresh fails', async () => {

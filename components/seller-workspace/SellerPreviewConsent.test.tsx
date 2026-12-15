@@ -1,7 +1,9 @@
 // @vitest-environment jsdom
+import {useState} from 'react';
+import type {SamplePreviewChoice} from '@/api/sellerListingReview';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import SellerPreviewConsent, { PREVIEW_CONSENT_WORDING } from './SellerPreviewConsent';
+import SellerPreviewConsent, { PREVIEW_CONSENT_WORDING, SampleAmendmentPreviewConsent } from './SellerPreviewConsent';
 import { readPreview, reviewRevokePreview, revokePreview } from '@/api/connector-seller-settings';
 import { useSellerSwitches } from '@/hooks/useSellerSwitches';
 import { useAuthStore } from '@/store/auth';
@@ -46,4 +48,33 @@ it.each(['RECENT_LOGIN_REQUIRED', 'SECOND_FACTOR_REQUIRED', 'SECOND_FACTOR_ENROL
   fireEvent.click(screen.getByRole('button', { name: 'Revoke AI preview consent' }));
   await screen.findByText('Please refresh the page and try again.');
   expect(screen.queryByRole('dialog')).toBeNull(); expect(checkCompanySignIn).not.toHaveBeenCalled();
+});
+
+it('requires a new opt-in and explicit audience even when existing consent is on', () => {
+  const grantA = id(41), grantB = id(42);
+  const onChange = vi.fn();
+  function Choice() {
+    const status = {...preview, enabled: true, grant_ids: [grantA], profiles: ['claude' as const],
+      eligible_grant_ids: [grantB, grantA]};
+    const [choice, setChoice] = useState<SamplePreviewChoice>({
+      enabled: false, consent_revision: status.version, grant_ids: [], profile: null,
+    });
+    return <SampleAmendmentPreviewConsent status={status} choice={choice} onChange={value => {
+      onChange(value); setChoice(value);
+    }} />;
+  }
+  render(<Choice />);
+  const optIn = screen.getByRole<HTMLInputElement>('checkbox', {name: PREVIEW_CONSENT_WORDING});
+  expect(optIn.checked).toBe(false);
+  fireEvent.click(optIn);
+  expect(screen.getByText('Profile: Claude')).toBeTruthy();
+  expect(screen.getByRole<HTMLInputElement>('checkbox', {name: grantA}).checked).toBe(false);
+  fireEvent.click(screen.getByRole('checkbox', {name: grantB}));
+  expect(onChange).toHaveBeenLastCalledWith({
+    enabled: true, consent_revision: preview.version, grant_ids: [grantB], profile: 'claude',
+  });
+  fireEvent.click(optIn);
+  expect(onChange).toHaveBeenLastCalledWith({
+    enabled: false, consent_revision: preview.version, grant_ids: [], profile: null,
+  });
 });

@@ -8,7 +8,10 @@ import http from 'node:http';
 import https from 'node:https';
 import fixture from '@/tests/fixtures/buyer-request-anonymization-chunk1.json';
 import { resumeAuthContinuation } from '@/lib/aim-data-continuation';
-import type { DataRequestDetail, RequestPublicationPreparation, User } from '@/types';
+import { advanceAuthSessionOwner, authSessionOwner } from '@/lib/auth-session-owner';
+import { openCheckpoint } from '@/lib/continuity/checkpoint';
+import { RespondContinuity, type RespondAdmission } from '@/lib/continuity/respond';
+import type { DataRequestDetail, DataRequestResponse, RequestPublicationPreparation, User } from '@/types';
 import { AxiosError, AxiosHeaders } from 'axios';
 import DataRequestDetailClient from './DataRequestDetailClient';
 
@@ -16,6 +19,7 @@ const mocks = vi.hoisted(() => ({
   auth: {
     user: null as User | null,
     isAuthenticated: false,
+    hydrated: true,
     token: null as string | null,
   },
   routerPush: vi.fn(),
@@ -548,23 +552,27 @@ describe('DataRequestDetailClient authenticated fallback loading', () => {
     expect(await screen.findByText(/being checked/)).toBeTruthy();
   });
 
-  it('offers sign-in continuation by connector draft ID when the anonymous request is unknown', async () => {
-    vi.stubEnv('NEXT_PUBLIC_BUYER_REQUEST_ANONYMIZATION_ENABLED', 'true');
+  it.each(['false', 'true'])('keeps the existing signed-out draft behavior without a response ID when anonymization is %s', async (flag) => {
+    vi.stubEnv('NEXT_PUBLIC_BUYER_REQUEST_ANONYMIZATION_ENABLED', flag);
     mocks.auth.user = null;
     mocks.auth.isAuthenticated = false;
     mocks.getDataRequest.mockRejectedValue(responseFailure(404, 'Request not found'));
+    window.history.replaceState(null, '', `/requests/${connectorDraftId}`);
     render(<DataRequestDetailClient slug={connectorDraftId} initialRequest={null} />);
-    const link = await screen.findByRole('link', { name: 'Sign in to continue' });
-    expect(link.getAttribute('href')).toBe(`/login?redirect=%2Frequests%2F${connectorDraftId}`);
+    await screen.findByRole('heading', { name: 'Request not found' });
+    const link = screen.queryByRole('link', { name: 'Sign in to continue' });
+    expect(link?.getAttribute('href') ?? null).toBe(flag === 'true' ? `/login?redirect=%2Frequests%2F${connectorDraftId}` : null);
+    expect(screen.getByRole('link', { name: 'Browse Requests' }).getAttribute('href')).toBe('/requests');
     expect(mocks.getDataRequestResponses).not.toHaveBeenCalled();
   });
 
   it.each([
-    ['a valid', '00000000-0000-4000-8000-000000000002', '?response_id=00000000-0000-4000-8000-000000000002'],
-    ['an invalid', 'not-a-uuid', ''],
-    ['a duplicate', '00000000-0000-4000-8000-000000000002&response_id=00000000-0000-4000-8000-000000000003', ''],
-  ])('builds the sign-in return target for %s response ID', async (_label, responseQuery, expectedQuery) => {
-    vi.stubEnv('NEXT_PUBLIC_BUYER_REQUEST_ANONYMIZATION_ENABLED', 'true');
+    ['false', 'a valid', '00000000-0000-4000-8000-000000000002', '?response_id=00000000-0000-4000-8000-000000000002'],
+    ['true', 'a valid', '00000000-0000-4000-8000-000000000002', '?response_id=00000000-0000-4000-8000-000000000002'],
+    ['true', 'an invalid', 'not-a-uuid', ''],
+    ['true', 'a duplicate', '00000000-0000-4000-8000-000000000002&response_id=00000000-0000-4000-8000-000000000003', ''],
+  ])('builds the sign-in return target with anonymization %s and %s response ID', async (flag, _label, responseQuery, expectedQuery) => {
+    vi.stubEnv('NEXT_PUBLIC_BUYER_REQUEST_ANONYMIZATION_ENABLED', flag);
     mocks.auth.user = null;
     mocks.auth.isAuthenticated = false;
     mocks.getDataRequest.mockRejectedValue(responseFailure(404, 'Request not found'));
@@ -572,7 +580,7 @@ describe('DataRequestDetailClient authenticated fallback loading', () => {
     window.history.replaceState(null, '', `${requestPath}?response_id=${responseQuery}&search=50%25+discount`);
     render(<DataRequestDetailClient slug={connectorDraftId} initialRequest={null} />);
 
-    const link = await screen.findByRole('link', { name: 'Sign in to continue' });
+    const link = await screen.findByRole('link', { name: expectedQuery ? 'Sign in' : 'Sign in to continue' });
     const loginUrl = new URL(link.getAttribute('href')!, window.location.origin);
     const redirect = loginUrl.searchParams.get('redirect');
     expect(loginUrl.pathname).toBe('/login');
@@ -629,23 +637,27 @@ describe('DataRequestDetailClient authenticated fallback loading', () => {
   });
 
   const savedQuote = {
-    id: 'response-1', request_id: 'request-1', proposal: 'Available dataset',
+    id: '00000000-0000-4000-8000-000000000001', request_id: 'request-1', proposal: 'Available dataset for review',
     proposed_price: 125, proposed_timeline: '2 weeks', status: 'submitted',
     created_at: '2026-10-06T00:00:00Z', updated_at: null,
   };
+  function keyedQuote() {
+    return { ...savedQuote, client_response_id: mocks.submitDataRequestResponse.mock.calls.at(-1)?.[1].client_response_id as string };
+  }
 
   async function renderSupplier(overrides: Partial<ExistingRequest> = {}) {
     mocks.auth.user = { ...owner, id: 'supplier-1', role: 'seller' };
     const request = makeOwnerRequest(overrides);
     mocks.getDataRequest.mockResolvedValue(request);
-    render(<DataRequestDetailClient slug={request.slug} initialRequest={request} />);
+    const view = render(<DataRequestDetailClient slug={request.slug} initialRequest={request} />);
     await waitFor(() => expect(mocks.getDataRequestResponses).toHaveBeenCalledWith(request.id));
     await act(async () => { await mocks.getDataRequestResponses.mock.results.at(-1)?.value; });
+    return { ...view, request };
   }
 
   function fillQuote() {
-    fireEvent.change(screen.getByRole('textbox', { name: 'Proposal' }), { target: { value: 'Available dataset' } });
-    fireEvent.change(screen.getByRole('spinbutton', { name: 'Proposed Price (USD)' }), { target: { value: '125' } });
+    fireEvent.change(screen.getByRole('textbox', { name: 'Proposal' }), { target: { value: 'Available dataset for review' } });
+    fireEvent.change(screen.getByRole('textbox', { name: 'Proposed Price (USD)' }), { target: { value: '125' } });
     fireEvent.change(screen.getByRole('textbox', { name: 'Timeline' }), { target: { value: '2 weeks' } });
   }
 
@@ -664,7 +676,7 @@ describe('DataRequestDetailClient authenticated fallback loading', () => {
   });
 
   it.each([null, undefined, ''])('preserves seller submission when response_refusal is %s', async response_refusal => {
-    mocks.submitDataRequestResponse.mockResolvedValue(savedQuote);
+    mocks.submitDataRequestResponse.mockImplementation(async () => keyedQuote());
     await renderSupplier(response_refusal === undefined ? {} : { response_refusal });
     expect(screen.queryByRole('status')).toBeNull();
     const submit = screen.getByRole('button', { name: 'Submit Response' });
@@ -674,8 +686,8 @@ describe('DataRequestDetailClient authenticated fallback loading', () => {
     fireEvent.click(submit);
     await screen.findByText('Your nonbinding quote is saved. No further submission is needed.');
     expect(mocks.submitDataRequestResponse).toHaveBeenCalledExactlyOnceWith('request-1', {
-      proposal: 'Available dataset', proposed_price: 125, proposed_timeline: '2 weeks',
-    });
+      proposal: 'Available dataset for review', proposed_price: 125, proposed_timeline: '2 weeks', client_response_id: expect.any(String),
+    }, expect.any(AbortSignal));
   });
 
   it('uses the data source heading while preserving the request body', () => {
@@ -703,6 +715,674 @@ describe('DataRequestDetailClient authenticated fallback loading', () => {
     });
   }
 
+  describe('sealed Respond continuity', () => {
+    const seller = { ...owner, id: 'supplier-1', role: 'seller' } as const;
+    const requestId = 'c41f2250-a373-4921-97ea-4244b01aee33';
+    const slot = 'ai-market:continuity:respond-synthetic';
+    const submit = () => screen.getByRole<HTMLButtonElement>('button', { name: 'Submit Response' });
+    const field = (name: string) => screen.getByRole('textbox', { name });
+    const edit = (name: string, value: string) => fireEvent.change(field(name), { target: { value } });
+
+    beforeEach(() => {
+      sessionStorage.clear();
+      localStorage.clear();
+      mocks.auth.user = seller;
+      mocks.auth.token = 'synthetic-session';
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+      sessionStorage.clear();
+      localStorage.clear();
+    });
+
+    function admitted(accountId: string | null = seller.id) {
+      const request = makeOwnerRequest({ id: requestId, published_at: '2026-07-31T00:00:00Z' });
+      mocks.getDataRequest.mockResolvedValue(request);
+      const scope = {
+        kind: 'respond' as const, resourceId: requestId, destination: `/requests/${requestId}`,
+        flowId: 'respond-synthetic', visitId: 'synthetic-visit', generation: 'synthetic-generation',
+      };
+      const credential = '7a'.repeat(32);
+      const grant = {
+        status: 'active' as const, scope, credential, accountId, sessionGeneration: 'session-1',
+        startedAt: Date.now(), expiresAt: Date.now() + 60_000, minimumRevision: 0,
+      };
+      const authorization = vi.fn<RespondAdmission['options']['authorization']>(() => grant);
+      let now = grant.startedAt;
+      const admission: RespondAdmission = {
+        options: { scope, authorization, storage: sessionStorage, now: () => now },
+        operation: 'start', credential, key: new Uint8Array(32).fill(45), authOwner: authSessionOwner(),
+      };
+      function element(operation: RespondAdmission['operation'], initialRequest: DataRequestDetail | null = request, slug = requestId) {
+        return (
+          <RespondContinuity.Provider value={{ ...admission, operation }}>
+            <DataRequestDetailClient slug={slug} initialRequest={initialRequest} />
+          </RespondContinuity.Provider>
+        );
+      }
+      async function mount(operation: RespondAdmission['operation'] = 'start', initialRequest: DataRequestDetail | null = request) {
+        let view!: ReturnType<typeof render>;
+        await act(async () => { view = render(element(operation, initialRequest)); });
+        return view;
+      }
+      return { request, grant, admission, authorization, mount, element, expire: () => { now = grant.expiresAt; } };
+    }
+
+    it('reopens an empty anonymous form and restores exact edits on same-tab replacement and eligible handoff', async () => {
+      mocks.auth.user = null;
+      mocks.auth.isAuthenticated = false;
+      const f = admitted(null);
+      let view = await f.mount();
+      fireEvent.click(screen.getByRole('button', { name: 'Respond' }));
+      view.unmount();
+      view = await f.mount('restore');
+      expect(field('Proposal')).toHaveProperty('value', '');
+      expect(screen.queryByRole('button', { name: 'Submit Response' })).toBeNull();
+      expect(screen.getByRole('link', { name: 'Log in to Respond' }).getAttribute('href'))
+        .toBe(`/login?redirect=${encodeURIComponent(`/requests/${requestId}`)}`);
+      edit('Proposal', '  España 中文 synthetic dataset 🧪\n');
+      edit('Timeline', '  2 weeks  ');
+      edit('Proposed Price (USD)', '00125.');
+      const raw = sessionStorage.getItem(slot)!;
+      expect(JSON.parse(raw)).toEqual({ version: 1, credential: f.admission.credential, nonce: expect.any(String), ciphertext: expect.any(String) });
+      expect(raw).not.toMatch(/España|synthetic dataset|00125\.|2 weeks|2d2d2d2d/);
+      expect(sessionStorage.length).toBe(1);
+      expect(localStorage.length).toBe(0);
+      view.unmount();
+
+      mocks.auth.user = seller;
+      mocks.auth.isAuthenticated = true;
+      f.grant.accountId = seller.id;
+      f.grant.sessionGeneration = 'session-2';
+      f.admission.authOwner = advanceAuthSessionOwner(false);
+      await f.mount('restore', null);
+      expect(field('Proposal')).toHaveProperty('value', '  España 中文 synthetic dataset 🧪\n');
+      expect(field('Timeline')).toHaveProperty('value', '  2 weeks  ');
+      expect(field('Proposed Price (USD)')).toHaveProperty('value', '00125.');
+      expect(mocks.submitDataRequestResponse).not.toHaveBeenCalled();
+      edit('Proposed Price (USD)', '00125.00');
+      mocks.submitDataRequestResponse.mockImplementation(async () => ({ ...keyedQuote(), request_id: requestId }));
+      fireEvent.click(submit());
+      await screen.findByText('Quote recorded');
+      expect(mocks.submitDataRequestResponse).toHaveBeenCalledTimes(1);
+      expect(mocks.submitDataRequestResponse.mock.calls[0][1]).toMatchObject({
+        proposal: 'España 中文 synthetic dataset 🧪', proposed_price: 125, proposed_timeline: '2 weeks',
+      });
+      expect(screen.queryByRole('textbox', { name: 'Proposal' })).toBeNull();
+    });
+
+    it('recovers a buyer-only draft through refusal without issuing a command', async () => {
+      mocks.auth.user = { ...seller, role: 'buyer' };
+      const f = admitted();
+      const restricted = { ...f.request, response_refusal: 'Complete basic seller setup to send a quote.' };
+      mocks.getDataRequest.mockResolvedValue(restricted);
+      const first = await f.mount('start', restricted);
+      fireEvent.click(screen.getByRole('button', { name: 'Respond' }));
+      fillQuote();
+      edit('Proposed Price (USD)', '.');
+      first.unmount();
+      await f.mount('restore', restricted);
+      expect(screen.getByText(restricted.response_refusal)).toBeTruthy();
+      expect(field('Proposal')).toHaveProperty('value', 'Available dataset for review');
+      expect(field('Proposed Price (USD)')).toHaveProperty('value', '.');
+      expect(submit().disabled).toBe(true);
+      fireEvent.submit(submit().form!);
+      expect(mocks.submitDataRequestResponse).not.toHaveBeenCalled();
+    });
+
+    it('seals before dispatch, restores concurrent edits and reconciles a late exact quote after empty reads and a retry refusal', async () => {
+      const f = admitted();
+      const first = await f.mount();
+      fireEvent.click(screen.getByRole('button', { name: 'Respond' }));
+      fillQuote();
+      edit('Proposed Price (USD)', '00125.00');
+      const beforeSubmit = sessionStorage.getItem(slot);
+      const lost = deferred<never>();
+      mocks.submitDataRequestResponse.mockImplementationOnce(() => {
+        expect(sessionStorage.getItem(slot)).not.toBe(beforeSubmit);
+        return lost.promise;
+      });
+      fireEvent.click(submit());
+      const original = mocks.submitDataRequestResponse.mock.calls[0][1];
+      first.unmount();
+      const second = await f.mount('restore', null);
+      expect(await screen.findByText(/original submission remains unconfirmed/)).toBeTruthy();
+      expect(mocks.submitDataRequestResponse).toHaveBeenCalledTimes(1);
+      fireEvent.click(screen.getByRole('button', { name: 'Check saved quotes' }));
+      await waitFor(() => expect(submit().disabled).toBe(false));
+      expect(mocks.submitDataRequestResponse).toHaveBeenCalledTimes(1);
+
+      const refusedRetry = deferred<never>();
+      mocks.submitDataRequestResponse.mockReturnValueOnce(refusedRetry.promise);
+      fireEvent.click(submit());
+      expect(mocks.submitDataRequestResponse.mock.calls[1][1]).toEqual(original);
+      edit('Proposal', 'A different unsent dataset proposal');
+      edit('Proposed Price (USD)', '125.');
+      edit('Timeline', '  later  ');
+      await act(async () => refusedRetry.reject(responseFailure(429, { code: 'llm_budget_exhausted' })));
+      expect(screen.getByText(/refused the retry.*remains unconfirmed/)).toBeTruthy();
+      second.unmount();
+      await f.mount('restore');
+      expect(field('Proposal')).toHaveProperty('value', 'A different unsent dataset proposal');
+      expect(field('Proposed Price (USD)')).toHaveProperty('value', '125.');
+      expect(field('Timeline')).toHaveProperty('value', '  later  ');
+      expect(submit().disabled).toBe(true);
+      fireEvent.submit(submit().form!);
+      const exact = { ...keyedQuote(), request_id: requestId, proposal: 'Mediated original proposal' };
+      for (const invalid of [
+        [{ ...exact, responder_id: owner.id }],
+        [{ ...exact, request_id: connectorDraftId }],
+        [{ ...exact, client_response_id: null }],
+        [{ ...exact, id: 'malformed' }],
+        [exact, exact],
+      ]) {
+        mocks.getDataRequestResponses.mockResolvedValue(invalid);
+        await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Check saved quotes' })); });
+        expect(screen.queryByText('Quote recorded')).toBeNull();
+        expect(submit().disabled).toBe(true);
+      }
+      mocks.getDataRequestResponses.mockResolvedValue([exact]);
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Check saved quotes' })); });
+      expect(screen.getByText('Quote recorded')).toBeTruthy();
+      expect(screen.queryByText('0 responses')).toBeNull();
+      expect(field('Proposal')).toHaveProperty('value', 'A different unsent dataset proposal');
+      expect(mocks.submitDataRequestResponse).toHaveBeenCalledTimes(2);
+      expect(document.documentElement.outerHTML).not.toContain(original.client_response_id);
+      expect(sessionStorage.getItem(slot)).not.toContain(original.client_response_id);
+      await act(async () => lost.reject(new Error('Lost original acknowledgement')));
+    });
+
+    it.each([
+      ['normalized-equivalent', '  Available dataset for review\n', '00125.00', '  2 weeks  '],
+      ['different', 'An independently edited dataset proposal', '130.', '  next week  '],
+    ])('keeps a confirmation and %s edits through remount and delayed readback', async (_, proposal, price, timeline) => {
+      const f = admitted();
+      const first = await f.mount();
+      fireEvent.click(screen.getByRole('button', { name: 'Respond' }));
+      fillQuote();
+      const pending = deferred<DataRequestResponse>();
+      mocks.submitDataRequestResponse.mockReturnValueOnce(pending.promise);
+      fireEvent.click(submit());
+      const key = mocks.submitDataRequestResponse.mock.calls[0][1].client_response_id;
+      edit('Proposal', proposal);
+      edit('Proposed Price (USD)', price);
+      edit('Timeline', timeline);
+      const exact = { ...keyedQuote(), request_id: requestId, responder_id: seller.id, proposal: 'The saved mediated quote' };
+      await act(async () => pending.resolve(exact));
+      expect(screen.getByText('The saved mediated quote')).toBeTruthy();
+
+      first.unmount();
+      const restored = await f.mount('restore');
+      expect(screen.getByText('Quote recorded')).toBeTruthy();
+      expect(screen.queryByText('The saved mediated quote')).toBeNull();
+      expect(field('Proposal')).toHaveProperty('value', proposal);
+      expect(field('Proposed Price (USD)')).toHaveProperty('value', price);
+      expect(field('Timeline')).toHaveProperty('value', timeline);
+      expect(submit().disabled).toBe(true);
+      fireEvent.submit(submit().form!);
+      for (const row of [
+        { ...exact, responder_id: owner.id },
+        { ...exact, request_id: connectorDraftId },
+        { ...exact, client_response_id: crypto.randomUUID() },
+        exact,
+      ]) {
+        mocks.getDataRequestResponses.mockResolvedValue([row]);
+        await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Check saved quotes' })); });
+        expect(Boolean(screen.queryByText('The saved mediated quote'))).toBe(row === exact);
+        expect(submit().disabled).toBe(true);
+      }
+      expect(field('Proposal')).toHaveProperty('value', proposal);
+      expect(mocks.submitDataRequestResponse).toHaveBeenCalledTimes(1);
+      expect(document.documentElement.outerHTML).not.toContain(key);
+      expect(sessionStorage.getItem(slot)).not.toContain(key);
+
+      restored.unmount();
+      mocks.getDataRequestResponses.mockResolvedValue([]);
+      mocks.auth.user = { ...seller, id: 'supplier-2' };
+      f.grant.accountId = mocks.auth.user.id;
+      f.admission.authOwner = advanceAuthSessionOwner(false);
+      const otherSeller = await f.mount('restore');
+      expect(screen.queryByText('Quote recorded')).toBeNull();
+      expect(screen.queryByRole('textbox', { name: 'Proposal' })).toBeNull();
+      otherSeller.unmount();
+
+      mocks.auth.user = seller;
+      f.grant.accountId = seller.id;
+      f.admission.authOwner = advanceAuthSessionOwner(false);
+      Object.assign(f.grant.scope, {
+        resourceId: connectorDraftId, destination: `/requests/${connectorDraftId}`,
+      });
+      const otherRequest = { ...f.request, id: connectorDraftId };
+      mocks.getDataRequest.mockResolvedValue(otherRequest);
+      await act(async () => { render(f.element('restore', otherRequest, connectorDraftId)); });
+      expect(screen.queryByText('Quote recorded')).toBeNull();
+      expect(screen.queryByRole('textbox', { name: 'Proposal' })).toBeNull();
+      expect(mocks.submitDataRequestResponse).toHaveBeenCalledTimes(1);
+    });
+
+    it.each(['authenticated start', 'anonymous handoff'])('binds an unsent draft to the first seller after %s', async origin => {
+      const anonymous = origin === 'anonymous handoff';
+      if (anonymous) {
+        mocks.auth.user = null;
+        mocks.auth.isAuthenticated = false;
+      }
+      const f = admitted(anonymous ? null : seller.id);
+      const first = await f.mount();
+      fireEvent.click(screen.getByRole('button', { name: 'Respond' }));
+      fillQuote();
+      first.unmount();
+
+      async function switchAccount(account: User | null) {
+        mocks.auth.user = account;
+        mocks.auth.isAuthenticated = account !== null;
+        f.grant.accountId = account?.id ?? null;
+        f.grant.sessionGeneration += '-next';
+        f.admission.authOwner = advanceAuthSessionOwner(false);
+        return f.mount('restore');
+      }
+      const original = await switchAccount(seller);
+      expect(field('Proposal')).toHaveProperty('value', 'Available dataset for review');
+      const sealed = sessionStorage.getItem(slot);
+      expect(sealed).not.toContain(seller.id);
+      original.unmount();
+      for (const account of [{ ...seller, id: 'supplier-2' }, null]) {
+        const denied = await switchAccount(account);
+        expect(screen.getByText('Draft recovery is unavailable for this visit.')).toBeTruthy();
+        expect(screen.queryByRole('textbox', { name: 'Proposal' })).toBeNull();
+        expect(sessionStorage.getItem(slot)).toBe(sealed);
+        denied.unmount();
+      }
+      await switchAccount(seller);
+      expect(field('Proposal')).toHaveProperty('value', 'Available dataset for review');
+      expect(mocks.submitDataRequestResponse).not.toHaveBeenCalled();
+    });
+
+    it('withholds a legacy edited draft with ambiguous ownership', async () => {
+      const f = admitted(null);
+      const { options, credential, key } = f.admission;
+      const old = openCheckpoint(options, 'start', credential, key);
+      if (old.status !== 'ready') throw new Error(old.status);
+      expect(old.checkpoint.accept({
+        type: 'edit-response',
+        draft: { proposal: 'Private draft from before account binding', proposedPrice: '', timeline: '', open: true },
+      }).status).toBe('accepted');
+      old.checkpoint.release();
+      const sealed = sessionStorage.getItem(slot);
+
+      f.grant.accountId = seller.id;
+      await f.mount('restore');
+      expect(screen.getByText('Draft recovery is unavailable for this visit.')).toBeTruthy();
+      expect(screen.queryByRole('textbox', { name: 'Proposal' })).toBeNull();
+      expect(sessionStorage.getItem(slot)).toBe(sealed);
+      expect(mocks.submitDataRequestResponse).not.toHaveBeenCalled();
+    });
+
+    it.each(['read', 'edit'] as const)('expires an idle draft at a shorter deadline observed during %s', async operation => {
+      vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+      const f = admitted();
+      f.admission.options.now = Date.now;
+      if (operation === 'read') mocks.getDataRequestResponses.mockRejectedValue(new Error('Offline'));
+      await f.mount();
+      fireEvent.click(screen.getByRole('button', { name: 'Respond' }));
+      fillQuote();
+      const oldGrant = { ...f.grant };
+      f.grant.expiresAt = Date.now() + 500;
+      if (operation === 'read') {
+        await act(async () => {
+          fireEvent.click(screen.getByRole('button', { name: 'Check saved quotes' }));
+        });
+      } else {
+        // The authorization cut changes between the read and accept in this edit.
+        f.authorization.mockReturnValueOnce(oldGrant);
+        edit('Timeline', 'Updated before expiry');
+        expect(field('Timeline')).toHaveProperty('value', 'Updated before expiry');
+      }
+      act(() => vi.advanceTimersByTime(499));
+      expect(field('Proposal')).toHaveProperty('value', 'Available dataset for review');
+      act(() => vi.advanceTimersByTime(1));
+      expect(screen.queryByRole('textbox', { name: 'Proposal' })).toBeNull();
+      expect(screen.getByText('Draft recovery is unavailable for this visit.')).toBeTruthy();
+      expect(sessionStorage.getItem(slot)).toBeNull();
+      expect(mocks.submitDataRequestResponse).not.toHaveBeenCalled();
+    });
+
+    it('clears the old timer when a new admission replaces its handle', async () => {
+      vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+      const fakeTimers = { setTimeout, clearTimeout };
+      const setTimer = vi.fn(setTimeout);
+      const clearTimer = vi.fn(clearTimeout);
+      Object.assign(globalThis, { setTimeout: setTimer, clearTimeout: clearTimer });
+      try {
+        const first = admitted();
+        first.admission.options.now = Date.now;
+        first.grant.expiresAt = Date.now() + 500;
+        const view = await first.mount();
+        fireEvent.click(screen.getByRole('button', { name: 'Respond' }));
+        fillQuote();
+        const oldTimer = setTimer.mock.results[setTimer.mock.calls.findIndex(([, delay]) => delay === 500)]?.value;
+        expect(oldTimer).toBeDefined();
+        const replacement = admitted();
+        replacement.admission.options.now = Date.now;
+        replacement.grant.scope.flowId = 'replacement';
+        await act(async () => { view.rerender(replacement.element('start')); });
+        expect(clearTimer).toHaveBeenCalledWith(oldTimer);
+        fireEvent.click(screen.getByRole('button', { name: 'Respond' }));
+        edit('Proposal', 'Private replacement draft');
+        const calls = first.authorization.mock.calls.length;
+        act(() => vi.advanceTimersByTime(500));
+        expect(first.authorization).toHaveBeenCalledTimes(calls);
+        expect(field('Proposal')).toHaveProperty('value', 'Private replacement draft');
+        expect(sessionStorage.getItem('ai-market:continuity:replacement')).not.toBeNull();
+        expect(mocks.submitDataRequestResponse).not.toHaveBeenCalled();
+        const replacementTimer = setTimer.mock.results[setTimer.mock.calls.findIndex(([, delay]) => delay === 60_000)]?.value;
+        expect(replacementTimer).toBeDefined();
+        view.unmount();
+        expect(clearTimer).toHaveBeenCalledWith(replacementTimer);
+      } finally {
+        Object.assign(globalThis, fakeTimers);
+      }
+    });
+
+    it.each(['refused', 'conflict'] as const)('restores a %s outcome without implicit dispatch', async outcome => {
+      const f = admitted();
+      const view = await f.mount();
+      fireEvent.click(screen.getByRole('button', { name: 'Respond' }));
+      fillQuote();
+      mocks.submitDataRequestResponse.mockRejectedValueOnce(outcome === 'refused'
+        ? responseFailure(403, 'Complete basic seller setup') : responseFailure(409, 'client_response_id conflict'));
+      await act(async () => { fireEvent.click(submit()); });
+      const original = mocks.submitDataRequestResponse.mock.calls[0][1];
+      view.unmount();
+      if (outcome === 'conflict') {
+        mocks.getDataRequestResponses.mockResolvedValue([{ ...keyedQuote(), request_id: requestId }]);
+      }
+      await f.mount('restore');
+      expect(field('Proposal')).toHaveProperty('value', original.proposal);
+      expect(screen.queryByText('Quote recorded')).toBeNull();
+      expect(mocks.submitDataRequestResponse).toHaveBeenCalledTimes(1);
+      edit('Proposal', 'A corrected synthetic quote with more detail');
+      if (outcome === 'conflict') {
+        expect(submit().disabled).toBe(true);
+        fireEvent.submit(submit().form!);
+        expect(mocks.submitDataRequestResponse).toHaveBeenCalledTimes(1);
+      } else {
+        expect(submit().disabled).toBe(false);
+        mocks.submitDataRequestResponse.mockImplementation(async () => ({ ...keyedQuote(), request_id: requestId }));
+        fireEvent.click(submit());
+        await screen.findByText('Quote recorded');
+        expect(mocks.submitDataRequestResponse.mock.calls[1][1].client_response_id).not.toBe(original.client_response_id);
+      }
+    });
+
+    it('preserves the prior sealed revision on quota failure and refuses to dispatch without a successful seal', async () => {
+      const f = admitted();
+      const view = await f.mount();
+      fireEvent.click(screen.getByRole('button', { name: 'Respond' }));
+      fillQuote();
+      const sealed = sessionStorage.getItem(slot);
+      const quota = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+        throw new DOMException('Storage quota reached', 'QuotaExceededError');
+      });
+      edit('Proposed Price (USD)', '125.');
+      expect(field('Proposed Price (USD)')).toHaveProperty('value', '125');
+      expect(screen.getByText(/checkpoint could not be updated/)).toBeTruthy();
+      fireEvent.submit(submit().form!);
+      expect(mocks.submitDataRequestResponse).not.toHaveBeenCalled();
+      expect(sessionStorage.getItem(slot)).toBe(sealed);
+      view.unmount();
+      quota.mockRestore();
+      await f.mount('restore');
+      expect(field('Proposed Price (USD)')).toHaveProperty('value', '125');
+      expect(mocks.submitDataRequestResponse).not.toHaveBeenCalled();
+    });
+
+    it.each(['expiry', 'revocation', 'owner change', 'other resource'] as const)('withholds private state after %s', async loss => {
+      const f = admitted();
+      const view = await f.mount();
+      fireEvent.click(screen.getByRole('button', { name: 'Respond' }));
+      fillQuote();
+      await act(async () => {
+        if (loss === 'expiry') f.expire();
+        if (loss === 'revocation') f.authorization.mockReturnValue({ status: 'revoked' });
+        if (loss === 'owner change') advanceAuthSessionOwner(false);
+        if (loss === 'other resource') mocks.getDataRequest.mockResolvedValue({ ...f.request, id: connectorDraftId });
+        if (loss === 'other resource') view.rerender(f.element('restore', null, connectorDraftId));
+        else document.dispatchEvent(new Event('visibilitychange'));
+      });
+      expect(screen.queryByRole('textbox', { name: 'Proposal' })).toBeNull();
+      expect(await screen.findByText('Draft recovery is unavailable for this visit.')).toBeTruthy();
+      view.unmount();
+      await f.mount('restore', loss === 'other resource' ? null : f.request);
+      expect(screen.queryByRole('textbox', { name: 'Proposal' })).toBeNull();
+      expect(mocks.submitDataRequestResponse).not.toHaveBeenCalled();
+      if (loss === 'expiry' || loss === 'revocation') expect(sessionStorage.getItem(slot)).toBeNull();
+    });
+  });
+
+  it.each(['owner', 'refused supplier'])('waits for the authenticated %s projection before Check or Submit', async projection => {
+    const publicRequest = makeOwnerRequest({ buyer_id: '' });
+    const pending = deferred<DataRequestDetail>();
+    if (projection !== 'owner') mocks.auth.user = { ...owner, id: 'supplier-1', role: 'seller' };
+    mocks.getDataRequest.mockReturnValue(pending.promise);
+    mocks.getDataRequestResponses.mockResolvedValue(projection === 'owner' ? [savedQuote] : []);
+    render(<DataRequestDetailClient slug={publicRequest.slug} initialRequest={publicRequest} />);
+    fillQuote();
+    const submit = screen.getByRole('button', { name: 'Submit Response' });
+    expect(submit).toHaveProperty('disabled', true);
+    fireEvent.submit(submit.closest('form')!);
+    expect(screen.queryByRole('button', { name: 'Check saved quotes' })).toBeNull();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(mocks.getDataRequestResponses).not.toHaveBeenCalled();
+
+    await act(async () => pending.resolve(makeOwnerRequest(projection === 'owner' ? {} : { response_refusal: responseRefusal })));
+    if (projection === 'owner') {
+      expect(screen.getByRole('heading', { name: '1 response' })).toBeTruthy();
+      expect(screen.queryByRole('button', { name: 'Submit Response' })).toBeNull();
+      expect(screen.queryByText('Quote recorded')).toBeNull();
+    } else {
+      expect(screen.getByText(responseRefusal)).toBeTruthy();
+      expect(submit).toHaveProperty('disabled', true);
+      fireEvent.submit(submit.closest('form')!);
+    }
+    expect(screen.queryByRole('button', { name: 'Check saved quotes' })).toBeNull();
+    expect(mocks.submitDataRequestResponse).not.toHaveBeenCalled();
+  });
+
+  it('only offers Check after a failed list read, with no error while the list is pending', async () => {
+    const pending = deferred<typeof savedQuote[]>();
+    mocks.auth.user = { ...owner, id: 'supplier-1', role: 'seller' };
+    const request = makeOwnerRequest();
+    mocks.getDataRequest.mockResolvedValue(request);
+    mocks.getDataRequestResponses.mockReturnValueOnce(pending.promise);
+    render(<DataRequestDetailClient slug={request.slug} initialRequest={request} />);
+    fillQuote();
+    await waitFor(() => expect(mocks.getDataRequestResponses).toHaveBeenCalledOnce());
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Check saved quotes' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Submit Response' })).toHaveProperty('disabled', true);
+    await act(async () => pending.reject(new Error('Offline')));
+    expect(screen.getByRole('alert').textContent).toContain('Saved quotes could not be loaded');
+    fireEvent.click(screen.getByRole('button', { name: 'Check saved quotes' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Submit Response' })).toHaveProperty('disabled', false));
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(mocks.submitDataRequestResponse).not.toHaveBeenCalled();
+  });
+
+  it('re-reads eligibility when the protected list rotates the token after a public detail projection', async () => {
+    const request = makeOwnerRequest({ buyer_id: '' });
+    const eligibleRead = deferred<DataRequestDetail>();
+    mocks.auth.token = 'expired-test-token';
+    mocks.getDataRequest.mockResolvedValueOnce(request).mockReturnValueOnce(eligibleRead.promise);
+    mocks.getDataRequestResponses.mockImplementationOnce(async () => {
+      mocks.auth.token = 'rotated-test-token';
+      return [savedQuote];
+    });
+    render(<DataRequestDetailClient slug={request.slug} initialRequest={request} />);
+    fillQuote();
+    await waitFor(() => expect(mocks.getDataRequest).toHaveBeenCalledTimes(2));
+    expect(screen.getByRole('button', { name: 'Submit Response' })).toHaveProperty('disabled', true);
+    expect(screen.queryByText('Quote recorded')).toBeNull();
+    await act(async () => eligibleRead.resolve(makeOwnerRequest()));
+    expect(screen.getByRole('heading', { name: '1 response' })).toBeTruthy();
+    expect(screen.queryByText('Quote recorded')).toBeNull();
+    expect(mocks.submitDataRequestResponse).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [401, 'Expired session', 'Your session needs to be verified', 400],
+    [503, { code: 'request_mediation_unavailable', message: 'Response mediation is temporarily unavailable. Please retry.' }, 'temporarily unavailable', 422],
+    [429, { code: 'llm_budget_exhausted', message: 'Response mediation budget is exhausted. Please retry later.' }, 'budget is exhausted', 400],
+    [400, { code: 'CONTENT_UNAVAILABLE', message: 'Proposal held for review' }, 'Proposal held for review', 400],
+    [422, [{ loc: ['body', 'proposal'], msg: 'Revise the original proposal' }], 'Revise the original proposal', 422],
+    [404, 'Data request not found', 'Data request not found', 422],
+  ] as const)('permits a correction after a %s refusal and an explicit retry refused for content', async (status, detail, guidance, retryStatus) => {
+    mocks.submitDataRequestResponse.mockRejectedValueOnce(responseFailure(status, detail))
+      .mockRejectedValueOnce(responseFailure(retryStatus, 'Revise the proposal.'))
+      .mockImplementationOnce(async () => keyedQuote());
+    await renderSupplier();
+    fillQuote();
+    fireEvent.click(screen.getByRole('button', { name: 'Submit Response' }));
+    expect((await screen.findByRole('alert')).textContent).toContain(guidance);
+    expect(mocks.submitDataRequestResponse).toHaveBeenCalledOnce();
+    const submit = await screen.findByRole('button', { name: 'Submit Response' });
+    fireEvent.click(submit);
+    await screen.findByText(/Revise the proposal/);
+    const [first, retry] = mocks.submitDataRequestResponse.mock.calls.map(call => call[1]);
+    expect(retry).toBe(first);
+    fireEvent.change(screen.getByLabelText('Proposal'), { target: { value: 'The corrected dataset proposal' } });
+    expect(submit).toHaveProperty('disabled', false);
+    expect(mocks.submitDataRequestResponse).toHaveBeenCalledTimes(2);
+    fireEvent.click(submit);
+    await screen.findByText('Quote recorded');
+    expect(mocks.submitDataRequestResponse).toHaveBeenCalledTimes(3);
+    expect(mocks.submitDataRequestResponse.mock.calls[2][1].client_response_id).not.toBe(first.client_response_id);
+  });
+
+  it('rechecks eligibility after the 401 recovery read refreshes the session without replaying the POST', async () => {
+    mocks.auth.token = 'expired-test-token';
+    const { request } = await renderSupplier();
+    const projection = deferred<DataRequestDetail>();
+    mocks.getDataRequest.mockReturnValueOnce(projection.promise);
+    mocks.submitDataRequestResponse.mockRejectedValueOnce(responseFailure(401, 'Expired session'));
+    mocks.getDataRequestResponses.mockImplementationOnce(async () => {
+      mocks.auth.token = 'rotated-test-token';
+      mocks.auth.user = { ...mocks.auth.user!, first_name: 'Refreshed' };
+      return [];
+    });
+    fillQuote();
+    fireEvent.click(screen.getByRole('button', { name: 'Submit Response' }));
+    await waitFor(() => expect(mocks.getDataRequest).toHaveBeenCalledTimes(2));
+    const submit = screen.getByRole('button', { name: 'Submit Response' });
+    expect(submit).toHaveProperty('disabled', true);
+    expect(screen.queryByRole('button', { name: 'Check saved quotes' })).toBeNull();
+    fireEvent.submit(submit.closest('form')!);
+    await act(async () => projection.resolve({ ...request, response_refusal: responseRefusal }));
+    expect(screen.getByText(responseRefusal)).toBeTruthy();
+    expect(submit).toHaveProperty('disabled', true);
+    expect(screen.getByLabelText('Proposal')).toHaveProperty('value', 'Available dataset for review');
+    expect(mocks.submitDataRequestResponse).toHaveBeenCalledOnce();
+  });
+
+  it.each([429, 503])('preserves an ambiguous HTTP %s through a pre-replay 422 and allows exact restoration', async status => {
+    mocks.submitDataRequestResponse.mockRejectedValueOnce(responseFailure(status, { code: 'upstream_failure', message: 'Try again later' }))
+      .mockRejectedValueOnce(responseFailure(422, 'Invalid proposal'))
+      .mockRejectedValueOnce(responseFailure(422, 'Invalid proposal'));
+    await renderSupplier();
+    fillQuote();
+    fireEvent.change(screen.getByLabelText('Proposed Price (USD)'), { target: { value: '00125.00' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Submit Response' }));
+    expect(await screen.findByText(/Could not confirm whether your quote was recorded/)).toBeTruthy();
+    const submit = await screen.findByRole('button', { name: 'Submit Response' });
+    fireEvent.click(submit);
+    expect(await screen.findByText(/refused the retry.*original submission remains unconfirmed/)).toBeTruthy();
+    await waitFor(() => expect(submit).toHaveProperty('disabled', false));
+    fireEvent.change(screen.getByLabelText('Proposed Price (USD)'), { target: { value: '125.' } });
+    fireEvent.change(screen.getByLabelText('Timeline'), { target: { value: 'Edited timeline' } });
+    expect(submit).toHaveProperty('disabled', true);
+    fireEvent.submit(submit.closest('form')!);
+    expect(mocks.submitDataRequestResponse).toHaveBeenCalledTimes(2);
+    fireEvent.click(screen.getByRole('button', { name: 'Restore original values' }));
+    expect(screen.getByLabelText('Proposed Price (USD)')).toHaveProperty('value', '00125.00');
+    expect(screen.getByLabelText('Timeline')).toHaveProperty('value', '2 weeks');
+    expect(mocks.submitDataRequestResponse).toHaveBeenCalledTimes(2);
+    fireEvent.click(submit);
+    await screen.findByText(/refused the retry.*original submission remains unconfirmed/);
+    mocks.getDataRequestResponses.mockResolvedValue([keyedQuote()]);
+    fireEvent.click(screen.getByRole('button', { name: 'Check saved quotes' }));
+    await screen.findByText('Quote recorded');
+    const [first, retry, restored] = mocks.submitDataRequestResponse.mock.calls.map(call => call[1]);
+    expect(retry).toBe(first);
+    expect(restored).toBe(first);
+  });
+
+  it.each([
+    [429, 'llm_budget_exhausted'],
+    [503, 'request_mediation_unavailable'],
+    [400, 'CONTENT_UNAVAILABLE'],
+  ] as const)('reconciles a deferred original after a faster %s retry refusal with one saved answer and one notice decision', async (status, code) => {
+    const original = deferred<void>();
+    const retry = deferred<never>();
+    const answers = new Map<string, ReturnType<typeof keyedQuote>>();
+    const stageNoticeDecision = vi.fn();
+    function saveAnswer(key: string) {
+      const replay = answers.get(key);
+      if (replay) return replay;
+      const answer = { ...savedQuote, client_response_id: key, proposal: 'The original mediated proposal' };
+      answers.set(key, answer);
+      stageNoticeDecision(answer.id);
+      return answer;
+    }
+    let originalWrite: Promise<ReturnType<typeof keyedQuote>> | undefined;
+    mocks.getDataRequestResponses.mockImplementation(async () => [...answers.values()]);
+    mocks.submitDataRequestResponse.mockImplementationOnce(async (_requestId, payload) => {
+      originalWrite = original.promise.then(() => saveAnswer(payload.client_response_id));
+      throw new Error('Lost original acknowledgement while mediation is pending');
+    }).mockReturnValueOnce(retry.promise)
+      .mockImplementation(async (_requestId, payload) => saveAnswer(payload.client_response_id));
+
+    await renderSupplier();
+    fillQuote();
+    fireEvent.click(screen.getByRole('button', { name: 'Submit Response' }));
+    await screen.findByText(/Could not confirm whether your quote was recorded/);
+    const submit = await screen.findByRole('button', { name: 'Submit Response' });
+    fireEvent.click(submit);
+    fireEvent.change(screen.getByLabelText('Proposal'), { target: { value: 'The corrected dataset proposal' } });
+    fireEvent.change(screen.getByLabelText('Proposed Price (USD)'), { target: { value: '125.' } });
+    fireEvent.change(screen.getByLabelText('Timeline'), { target: { value: 'Edited timeline' } });
+    await act(async () => retry.reject(responseFailure(status, { code, message: 'Mediation refused the retry' })));
+    const [first, repeated] = mocks.submitDataRequestResponse.mock.calls.map(call => call[1]);
+    expect(repeated).toBe(first);
+    expect(await screen.findByText(/refused the retry.*original submission remains unconfirmed/)).toBeTruthy();
+    expect(answers.size).toBe(0);
+    expect(stageNoticeDecision).not.toHaveBeenCalled();
+
+    const check = screen.getByRole('button', { name: 'Check saved quotes' });
+    await act(async () => { fireEvent.click(check); });
+    expect(mocks.getDataRequestResponses).toHaveBeenCalledTimes(4);
+    expect(screen.queryByText('Quote recorded')).toBeNull();
+    expect(submit).toHaveProperty('disabled', true);
+    fireEvent.submit(submit.closest('form')!);
+    expect(mocks.submitDataRequestResponse).toHaveBeenCalledTimes(2);
+
+    original.resolve();
+    await originalWrite;
+    fireEvent.click(check);
+    await screen.findByText('Quote recorded');
+    expect(screen.getByText('The original mediated proposal')).toBeTruthy();
+    expect(screen.getByText('The submitted quote is saved. Any edits in the form are unsent.')).toBeTruthy();
+    expect(screen.getByLabelText('Proposal')).toHaveProperty('value', 'The corrected dataset proposal');
+    expect(screen.getByLabelText('Proposed Price (USD)')).toHaveProperty('value', '125.');
+    expect(screen.getByLabelText('Timeline')).toHaveProperty('value', 'Edited timeline');
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(submit).toHaveProperty('disabled', true);
+    fireEvent.submit(submit.closest('form')!);
+    expect(mocks.submitDataRequestResponse).toHaveBeenCalledTimes(2);
+    expect([...answers.keys()]).toEqual([first.client_response_id]);
+    expect(stageNoticeDecision).toHaveBeenCalledExactlyOnceWith(savedQuote.id);
+    expect(document.documentElement.outerHTML).not.toContain(first.client_response_id);
+  });
+
   it('shows structured 403 inline and preserves all quote fields without requiring Stripe for quotes', async () => {
     mocks.submitDataRequestResponse.mockRejectedValue(responseFailure(403, {
       error: 'capability_required', missing_steps: ['company_name', 'stripe_payouts_live'],
@@ -714,8 +1394,8 @@ describe('DataRequestDetailClient authenticated fallback loading', () => {
     expect(alert.textContent).toContain('Quote not recorded.');
     expect(alert.textContent).toContain('company name');
     expect(alert.textContent).toContain('Nonbinding quotes do not require Stripe');
-    expect(screen.getByRole('textbox', { name: 'Proposal' })).toHaveProperty('value', 'Available dataset');
-    expect(screen.getByRole('spinbutton', { name: 'Proposed Price (USD)' })).toHaveProperty('value', '125');
+    expect(screen.getByRole('textbox', { name: 'Proposal' })).toHaveProperty('value', 'Available dataset for review');
+    expect(screen.getByRole('textbox', { name: 'Proposed Price (USD)' })).toHaveProperty('value', '125');
     expect(screen.getByRole('textbox', { name: 'Timeline' })).toHaveProperty('value', '2 weeks');
     await waitFor(() => expect(screen.getByRole('button', { name: 'Submit Response' })).toHaveProperty('disabled', false));
     expect(mocks.submitDataRequestResponse).toHaveBeenCalledTimes(1);
@@ -730,10 +1410,10 @@ describe('DataRequestDetailClient authenticated fallback loading', () => {
     fireEvent.submit(screen.getByRole('button', { name: 'Submitting...' }).closest('form')!);
     expect(mocks.submitDataRequestResponse).toHaveBeenCalledTimes(1);
     expect(mocks.submitDataRequestResponse).toHaveBeenCalledWith('request-1', {
-      proposal: 'Available dataset', proposed_price: 125, proposed_timeline: '2 weeks',
-    });
-    await act(async () => { post.resolve(savedQuote); });
-    expect(screen.getByRole('status').textContent).toContain('Response ID: response-1 · Status: submitted');
+      proposal: 'Available dataset for review', proposed_price: 125, proposed_timeline: '2 weeks', client_response_id: expect.any(String),
+    }, expect.any(AbortSignal));
+    await act(async () => { post.resolve(keyedQuote()); });
+    expect(screen.getByRole('status').textContent).toContain(`Response ID: ${savedQuote.id} · Status: submitted`);
     expect(screen.getByRole('status').textContent).toContain('Timeline: 2 weeks');
     expect(screen.getByRole('button', { name: 'Submit Response' })).toHaveProperty('disabled', true);
     fireEvent.submit(screen.getByRole('button', { name: 'Submit Response' }).closest('form')!);
@@ -743,7 +1423,7 @@ describe('DataRequestDetailClient authenticated fallback loading', () => {
   it('loads a supplier existing response as a receipt on reload, including legacy timeline', async () => {
     mocks.getDataRequestResponses.mockResolvedValue([{ ...savedQuote, proposed_timeline: undefined, timeline: 'legacy timeline' }]);
     await renderSupplier();
-    expect(screen.getByRole('status').textContent).toContain('response-1');
+    expect(screen.getByRole('status').textContent).toContain(savedQuote.id);
     expect(screen.getByRole('status').textContent).toContain('legacy timeline');
     fillQuote();
     expect(screen.getByRole('button', { name: 'Submit Response' })).toHaveProperty('disabled', true);
@@ -753,10 +1433,11 @@ describe('DataRequestDetailClient authenticated fallback loading', () => {
   it.each(['network', '409'])('recovers a recorded quote after %s without a second POST', async (outcome) => {
     mocks.submitDataRequestResponse.mockRejectedValue(outcome === '409' ? responseFailure(409, 'Already responded') : new Error('Lost result'));
     await renderSupplier();
-    mocks.getDataRequestResponses.mockResolvedValue([savedQuote]);
+    mocks.getDataRequestResponses.mockImplementation(async () => [{ ...keyedQuote(), proposal: 'Mediated proposal' }]);
     fillQuote();
     fireEvent.click(screen.getByRole('button', { name: 'Submit Response' }));
-    expect((await screen.findByRole('status')).textContent).toContain('response-1');
+    expect((await screen.findByRole('status')).textContent).toContain(savedQuote.id);
+    expect(screen.getByText('Mediated proposal')).toBeTruthy();
     expect(screen.queryByRole('alert')).toBeNull();
     expect(mocks.submitDataRequestResponse).toHaveBeenCalledTimes(1);
     expect(screen.getByRole('button', { name: 'Submit Response' })).toHaveProperty('disabled', true);
@@ -770,10 +1451,10 @@ describe('DataRequestDetailClient authenticated fallback loading', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Submit Response' }));
     expect((await screen.findByRole('alert')).textContent).toContain('Could not confirm whether your quote was recorded');
     await waitFor(() => expect(screen.getByRole('button', { name: 'Submit Response' })).toHaveProperty('disabled', false));
-    expect(screen.getByRole('textbox', { name: 'Proposal' })).toHaveProperty('value', 'Available dataset');
-    mocks.getDataRequestResponses.mockResolvedValue([savedQuote]);
+    expect(screen.getByRole('textbox', { name: 'Proposal' })).toHaveProperty('value', 'Available dataset for review');
+    mocks.getDataRequestResponses.mockResolvedValue([keyedQuote()]);
     fireEvent.click(screen.getByRole('button', { name: 'Check saved quotes' }));
-    expect((await screen.findByRole('status')).textContent).toContain('response-1');
+    expect((await screen.findByRole('status')).textContent).toContain(savedQuote.id);
     expect(mocks.submitDataRequestResponse).toHaveBeenCalledTimes(1);
   });
 
@@ -783,6 +1464,301 @@ describe('DataRequestDetailClient authenticated fallback loading', () => {
     fillQuote();
     fireEvent.click(screen.getByRole('button', { name: 'Submit Response' }));
     expect((await screen.findByRole('alert')).textContent).toContain('Quote not recorded. Timeline is too long');
+  });
+
+  it.each([
+    ['Proposal', `  ${'🛰'.repeat(19)}  `, /20 to 5,000 characters for the proposal/],
+    ['Proposal', 'a'.repeat(5001), /20 to 5,000 characters for the proposal/],
+    ['Timeline', 'a'.repeat(101), /up to 100 characters for the timeline/],
+  ] as const)('rejects invalid %s length before posting and lets the supplier correct it (%#)', async (field, invalid, guidance) => {
+    mocks.submitDataRequestResponse.mockImplementation(async () => keyedQuote());
+    await renderSupplier();
+    fillQuote();
+    const input = screen.getByLabelText(field);
+    const original = (input as HTMLInputElement | HTMLTextAreaElement).value;
+    fireEvent.change(input, { target: { value: invalid } });
+    const submit = screen.getByRole('button', { name: 'Submit Response' });
+    fireEvent.submit(submit.closest('form')!);
+    expect(screen.getByRole('alert').textContent).toMatch(guidance);
+    expect(input).toHaveProperty('value', invalid);
+    expect(mocks.submitDataRequestResponse).not.toHaveBeenCalled();
+    fireEvent.change(input, { target: { value: original } });
+    fireEvent.click(submit);
+    await screen.findByText('Quote recorded');
+    expect(mocks.submitDataRequestResponse).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    [20, '   ', undefined],
+    [5000, `  ${'🛰'.repeat(100)}  `, '🛰'.repeat(100)],
+  ] as const)('accepts a trimmed %s-code-point proposal with an optional bounded timeline', async (size, enteredTimeline, payloadTimeline) => {
+    mocks.submitDataRequestResponse.mockImplementation(async () => keyedQuote());
+    await renderSupplier();
+    const proposal = '🛰'.repeat(size);
+    fireEvent.change(screen.getByLabelText('Proposal'), { target: { value: `  ${proposal}  ` } });
+    fireEvent.change(screen.getByLabelText('Timeline'), { target: { value: enteredTimeline } });
+    fireEvent.click(screen.getByRole('button', { name: 'Submit Response' }));
+    await screen.findByText('Quote recorded');
+    expect(mocks.submitDataRequestResponse).toHaveBeenCalledExactlyOnceWith('request-1', expect.objectContaining({
+      proposal, proposed_timeline: payloadTimeline,
+    }), expect.any(AbortSignal));
+  });
+
+  it.each(['legacy', 'unrelated', 'wrong request', 'wrong actor', 'duplicate', 'malformed'] as const)(
+    'keeps a lost submission unconfirmed when the readback is %s', async shape => {
+      mocks.submitDataRequestResponse.mockRejectedValue(new Error('Lost result'));
+      await renderSupplier();
+      mocks.getDataRequestResponses.mockImplementation(async () => {
+        const quote = keyedQuote();
+        switch (shape) {
+          case 'legacy': return [savedQuote];
+          case 'unrelated': return [{ ...quote, client_response_id: savedQuote.id }];
+          case 'wrong request': return [{ ...quote, request_id: 'other-request' }];
+          case 'wrong actor': return [{ ...quote, responder_id: 'other-seller' }];
+          case 'duplicate': return [quote, quote];
+          case 'malformed': return [{ ...quote, id: '' }];
+        }
+      });
+      fillQuote();
+      fireEvent.click(screen.getByRole('button', { name: 'Submit Response' }));
+      await waitFor(() => expect(mocks.getDataRequestResponses).toHaveBeenCalledTimes(2));
+      expect((await screen.findByRole('alert')).textContent).toContain('Could not confirm');
+      expect(screen.queryByText('Quote recorded')).toBeNull();
+      expect(screen.getByLabelText('Proposal')).toHaveProperty('value', 'Available dataset for review');
+      expect(mocks.submitDataRequestResponse).toHaveBeenCalledOnce();
+    },
+  );
+
+  it('only retries a lost command explicitly and with the exact original payload', async () => {
+    mocks.submitDataRequestResponse.mockRejectedValueOnce(new Error('Lost result'))
+      .mockImplementationOnce(async () => keyedQuote());
+    await renderSupplier();
+    fillQuote();
+    fireEvent.click(screen.getByRole('button', { name: 'Submit Response' }));
+    const submit = await screen.findByRole('button', { name: 'Submit Response' });
+    const first = mocks.submitDataRequestResponse.mock.calls[0][1];
+    const price = screen.getByLabelText('Proposed Price (USD)');
+    fireEvent.change(price, { target: { value: '125.' } });
+    expect(price).toHaveProperty('value', '125.');
+    expect(submit).toHaveProperty('disabled', true);
+    fireEvent.submit(submit.closest('form')!);
+    expect(mocks.submitDataRequestResponse).toHaveBeenCalledOnce();
+
+    fireEvent.change(price, { target: { value: '125' } });
+    fireEvent.click(submit);
+    await screen.findByText('Quote recorded');
+    expect(mocks.submitDataRequestResponse.mock.calls[1][1]).toBe(first);
+    expect(document.documentElement.outerHTML).not.toContain(first.client_response_id);
+    expect(window.location.href).not.toContain(first.client_response_id);
+    expect(JSON.stringify({ ...sessionStorage, ...localStorage })).not.toContain(first.client_response_id);
+  });
+
+  it.each([
+    ['keyed retry', 0],
+    ['keyed retry', 1],
+    ['exact GET', 0],
+    ['exact GET', 1],
+  ] as const)('recovered quote does not display a contradictory zero response count (%s, count %i)', async (recovery, response_count) => {
+    mocks.submitDataRequestResponse.mockRejectedValueOnce(new Error('Lost result'));
+    const { request } = await renderSupplier({ response_count });
+    const countLabel = response_count === 0 ? '0 responses' : '1 response';
+    fillQuote();
+    const submit = screen.getByRole('button', { name: 'Submit Response' });
+    fireEvent.click(submit);
+    const check = await screen.findByRole('button', { name: 'Check saved quotes' });
+    await waitFor(() => expect(check).toHaveProperty('disabled', false));
+    expect(screen.getByText(countLabel)).toBeTruthy();
+    expect(screen.queryByText('Quote recorded')).toBeNull();
+    expect(mocks.submitDataRequestResponse).toHaveBeenCalledOnce();
+    expect(mocks.getDataRequestResponses).toHaveBeenCalledTimes(2);
+
+    if (recovery === 'keyed retry') {
+      mocks.submitDataRequestResponse.mockResolvedValueOnce(keyedQuote());
+      fireEvent.click(submit);
+    } else {
+      mocks.getDataRequestResponses.mockResolvedValueOnce([keyedQuote()]);
+      fireEvent.click(check);
+    }
+
+    expect(await screen.findByText('Quote recorded')).toBeTruthy();
+    expect(screen.queryAllByText(/^\d+ responses?$/).map(element => element.textContent))
+      .toEqual(response_count === 0 ? [] : [countLabel]);
+    expect(mocks.getDataRequest).toHaveBeenCalledExactlyOnceWith(request.slug);
+    expect(mocks.getDataRequestResponses).toHaveBeenCalledTimes(recovery === 'keyed retry' ? 2 : 3);
+    if (recovery === 'keyed retry') {
+      expect(mocks.submitDataRequestResponse).toHaveBeenCalledTimes(2);
+      expect(mocks.submitDataRequestResponse.mock.calls[1][1]).toBe(mocks.submitDataRequestResponse.mock.calls[0][1]);
+    } else {
+      expect(mocks.submitDataRequestResponse).toHaveBeenCalledOnce();
+    }
+  });
+
+  it('keeps entered strings on a hold and assigns a fresh key after editing a refused quote', async () => {
+    mocks.submitDataRequestResponse.mockRejectedValueOnce(responseFailure(400, { message: 'Proposal held for review' }))
+      .mockImplementationOnce(async () => keyedQuote());
+    await renderSupplier();
+    fillQuote();
+    const price = screen.getByLabelText('Proposed Price (USD)');
+    fireEvent.change(price, { target: { value: '125.' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Submit Response' }));
+    expect(price).toHaveProperty('value', '125.');
+    expect(mocks.submitDataRequestResponse).not.toHaveBeenCalled();
+    fireEvent.change(price, { target: { value: '00125.00' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Submit Response' }));
+    expect((await screen.findByRole('alert')).textContent).toContain('Proposal held for review');
+    expect(price).toHaveProperty('value', '00125.00');
+    expect(mocks.getDataRequestResponses).toHaveBeenCalledOnce();
+
+    fireEvent.change(screen.getByLabelText('Timeline'), { target: { value: ' 3 weeks ' } });
+    fireEvent.click(await screen.findByRole('button', { name: 'Submit Response' }));
+    await screen.findByText('Quote recorded');
+    const [first, second] = mocks.submitDataRequestResponse.mock.calls.map(call => call[1]);
+    expect(first.client_response_id).not.toBe(second.client_response_id);
+    expect(second.proposed_timeline).toBe('3 weeks');
+  });
+
+  it('preserves edits made during an in-flight write when the original is confirmed', async () => {
+    const post = deferred<ReturnType<typeof keyedQuote>>();
+    mocks.submitDataRequestResponse.mockReturnValue(post.promise);
+    await renderSupplier();
+    fillQuote();
+    fireEvent.click(screen.getByRole('button', { name: 'Submit Response' }));
+    fireEvent.change(screen.getByLabelText('Proposed Price (USD)'), { target: { value: '.' } });
+    await act(async () => { post.resolve(keyedQuote()); });
+    expect(screen.getByText('The submitted quote is saved. Any edits in the form are unsent.')).toBeTruthy();
+    expect(screen.getByLabelText('Proposed Price (USD)')).toHaveProperty('value', '.');
+    expect(screen.getByRole('button', { name: 'Submit Response' })).toHaveProperty('disabled', true);
+  });
+
+  it('shows the scoped saved row after a key conflict without confirming the attempted quote', async () => {
+    mocks.submitDataRequestResponse.mockRejectedValue(responseFailure(409, 'Conflicting response already exists for this client_response_id'));
+    await renderSupplier();
+    fillQuote();
+    fireEvent.click(screen.getByRole('button', { name: 'Submit Response' }));
+    await screen.findByText('The service could not match this submission to a saved quote. Your entered quote is preserved.');
+    await waitFor(() => expect(mocks.getDataRequestResponses).toHaveBeenCalledTimes(2));
+    const submit = await screen.findByRole('button', { name: 'Submit Response' });
+    expect(submit).toHaveProperty('disabled', false);
+    const exact = { ...keyedQuote(), proposal: 'The existing saved proposal' };
+    const unrelated = { ...savedQuote, id: connectorDraftId.replace(/1$/, '2'), proposal: 'Another proposal' };
+    mocks.getDataRequestResponses.mockResolvedValue([exact, unrelated]);
+    fireEvent.click(screen.getByRole('button', { name: 'Check saved quotes' }));
+    expect(await screen.findByText('Existing saved quote')).toBeTruthy();
+    expect(screen.getByText('The existing saved proposal')).toBeTruthy();
+    expect(screen.queryByText('Another proposal')).toBeNull();
+    expect(screen.queryByText('Quote recorded')).toBeNull();
+    expect(screen.getByLabelText('Proposal')).toHaveProperty('value', 'Available dataset for review');
+    expect(submit).toHaveProperty('disabled', true);
+    mocks.getDataRequestResponses.mockResolvedValue([]);
+    fireEvent.click(screen.getByRole('button', { name: 'Check saved quotes' }));
+    await waitFor(() => expect(mocks.getDataRequestResponses).toHaveBeenCalledTimes(4));
+    expect(screen.getByText('Existing saved quote')).toBeTruthy();
+    expect(document.documentElement.outerHTML).not.toContain(exact.client_response_id);
+    expect(mocks.submitDataRequestResponse).toHaveBeenCalledOnce();
+  });
+
+  it('keeps an unrelated saved row as a duplicate guard without treating it as conflict readback', async () => {
+    mocks.submitDataRequestResponse.mockRejectedValue(responseFailure(409, 'Conflicting response already exists for this client_response_id'));
+    await renderSupplier();
+    mocks.getDataRequestResponses.mockResolvedValueOnce([savedQuote]).mockResolvedValue([]);
+    fillQuote();
+    fireEvent.click(screen.getByRole('button', { name: 'Submit Response' }));
+    await screen.findByText('A saved quote already exists for this request.');
+    fireEvent.click(screen.getByRole('button', { name: 'Check saved quotes' }));
+    await waitFor(() => expect(mocks.getDataRequestResponses).toHaveBeenCalledTimes(3));
+    expect(screen.queryByText('Existing saved quote')).toBeNull();
+    expect(screen.queryByText('Quote recorded')).toBeNull();
+    expect(screen.getByText('A saved quote already exists for this request.')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Submit Response' })).toHaveProperty('disabled', true);
+    expect(mocks.submitDataRequestResponse).toHaveBeenCalledOnce();
+  });
+
+  it('preserves every draft field entered before a transient first detail read failure', async () => {
+    const request = makeOwnerRequest();
+    const pending = deferred<DataRequestDetail>();
+    mocks.auth.user = { ...owner, id: 'supplier-1', role: 'seller' };
+    mocks.getDataRequest.mockReturnValueOnce(pending.promise).mockResolvedValueOnce(request);
+    render(<DataRequestDetailClient slug={request.slug} initialRequest={request} />);
+    fillQuote();
+    fireEvent.change(screen.getByLabelText('Proposed Price (USD)'), { target: { value: '125.' } });
+    await act(async () => pending.reject(responseFailure(503, 'Unavailable')));
+    fireEvent.click(await screen.findByRole('button', { name: 'Retry' }));
+    expect(await screen.findByLabelText('Proposal')).toHaveProperty('value', 'Available dataset for review');
+    expect(screen.getByLabelText('Proposed Price (USD)')).toHaveProperty('value', '125.');
+    expect(screen.getByLabelText('Timeline')).toHaveProperty('value', '2 weeks');
+    expect(mocks.submitDataRequestResponse).not.toHaveBeenCalled();
+  });
+
+  it.each(['same request', 'replacement'])('handles a failed same-account refresh followed by the %s', async resource => {
+    mocks.submitDataRequestResponse.mockRejectedValueOnce(new Error('Lost result')).mockImplementationOnce(async () => keyedQuote());
+    const { request, rerender } = await renderSupplier();
+    fillQuote();
+    fireEvent.change(screen.getByLabelText('Proposed Price (USD)'), { target: { value: '00125.00' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Submit Response' }));
+    await screen.findByText(/Could not confirm whether your quote was recorded/);
+    const original = mocks.submitDataRequestResponse.mock.calls[0][1];
+    fireEvent.change(screen.getByLabelText('Proposed Price (USD)'), { target: { value: '125.' } });
+    mocks.getDataRequest.mockRejectedValueOnce(responseFailure(503, 'Unavailable')).mockResolvedValueOnce(
+      resource === 'same request' ? request : { ...request, id: 'replacement-request' },
+    );
+    mocks.auth.user = { ...mocks.auth.user!, first_name: 'Refreshed' };
+    rerender(<DataRequestDetailClient slug={request.slug} initialRequest={request} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Retry' }));
+    const proposal = await screen.findByLabelText('Proposal');
+    const submit = screen.getByRole('button', { name: 'Submit Response' });
+    expect(mocks.submitDataRequestResponse).toHaveBeenCalledOnce();
+    if (resource === 'same request') {
+      expect(proposal).toHaveProperty('value', 'Available dataset for review');
+      expect(screen.getByLabelText('Proposed Price (USD)')).toHaveProperty('value', '125.');
+      expect(screen.getByLabelText('Timeline')).toHaveProperty('value', '2 weeks');
+      expect(submit).toHaveProperty('disabled', true);
+      fireEvent.click(screen.getByRole('button', { name: 'Restore original values' }));
+      expect(screen.getByLabelText('Proposed Price (USD)')).toHaveProperty('value', '00125.00');
+      fireEvent.click(submit);
+      await screen.findByText('Quote recorded');
+      expect(mocks.submitDataRequestResponse.mock.calls[1][1]).toBe(original);
+    } else {
+      expect(proposal).toHaveProperty('value', '');
+      expect(screen.queryByRole('alert')).toBeNull();
+      fillQuote();
+      fireEvent.click(submit);
+      const [id, payload] = mocks.submitDataRequestResponse.mock.calls[1];
+      expect(id).toBe('replacement-request');
+      expect(payload.client_response_id).not.toBe(original.client_response_id);
+    }
+  });
+
+  it('retains the confirmed receipt and duplicate guard over a failed same-request refresh', async () => {
+    mocks.submitDataRequestResponse.mockImplementationOnce(async () => keyedQuote());
+    const { request, rerender } = await renderSupplier();
+    fillQuote();
+    fireEvent.click(screen.getByRole('button', { name: 'Submit Response' }));
+    await screen.findByText('Quote recorded');
+    mocks.getDataRequest.mockRejectedValueOnce(responseFailure(503, 'Unavailable'));
+    mocks.auth.user = { ...mocks.auth.user!, first_name: 'Refreshed' };
+    rerender(<DataRequestDetailClient slug={request.slug} initialRequest={request} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Retry' }));
+    expect(await screen.findByText('Quote recorded')).toBeTruthy();
+    fillQuote();
+    const submit = screen.getByRole('button', { name: 'Submit Response' });
+    expect(submit).toHaveProperty('disabled', true);
+    fireEvent.submit(submit.closest('form')!);
+    expect(mocks.submitDataRequestResponse).toHaveBeenCalledOnce();
+  });
+
+  it('retires the submission and draft on same-account session replacement without another POST', async () => {
+    const post = deferred<ReturnType<typeof keyedQuote>>();
+    mocks.submitDataRequestResponse.mockReturnValue(post.promise);
+    await renderSupplier();
+    fillQuote();
+    fireEvent.click(screen.getByRole('button', { name: 'Submit Response' }));
+    const signal = mocks.submitDataRequestResponse.mock.calls[0][2] as AbortSignal;
+    await act(async () => { advanceAuthSessionOwner(false); });
+    await act(async () => { post.resolve(keyedQuote()); });
+    expect(signal.aborted).toBe(true);
+    expect(screen.queryByText('Quote recorded')).toBeNull();
+    expect(screen.getByLabelText('Proposal')).toHaveProperty('value', '');
+    expect(mocks.submitDataRequestResponse).toHaveBeenCalledOnce();
   });
 
   it('renders an owner draft and its open action after the authenticated fetch succeeds', async () => {
@@ -957,7 +1933,7 @@ describe('DataRequestDetailClient authenticated fallback loading', () => {
     expect(screen.queryByRole('button', { name: 'Submit Response' })).toBeNull();
     await act(async () => { responsesRead.resolve([savedQuote]); });
     if (role === 'supplier') {
-      expect((await screen.findByRole('status')).textContent).toContain('Response ID: response-1 · Status: submitted');
+      expect((await screen.findByRole('status')).textContent).toContain(`Response ID: ${savedQuote.id} · Status: submitted`);
       expect(screen.getByText('responses received')).toBeTruthy();
       expect(screen.queryByText(/^\d+ responses?$/)).toBeNull();
       fillQuote();
@@ -1345,7 +2321,7 @@ describe('DataRequestDetailClient authenticated fallback loading', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Submit Response' }));
     cleanup();
     await act(async () => {
-      if (outcome === 'success') post.resolve(savedQuote);
+      if (outcome === 'success') post.resolve(keyedQuote());
       else post.reject(new Error('Lost result after departure'));
     });
     expect(mocks.getDataRequestResponses).toHaveBeenCalledTimes(1);
@@ -1440,7 +2416,7 @@ describe('DataRequestDetailClient authenticated fallback loading', () => {
     const request = makeOwnerRequest();
     render(<DataRequestDetailClient slug={request.slug} initialRequest={request} />);
     await act(async () => {});
-    await act(async () => { saved.resolve([savedQuote]); });
+    await act(async () => { saved.resolve([keyedQuote()]); });
     expect(screen.queryByRole('status')).toBeNull();
     expect(screen.getByRole('textbox', { name: 'Proposal' })).toHaveProperty('value', '');
     expect(mocks.submitDataRequestResponse).toHaveBeenCalledTimes(1);

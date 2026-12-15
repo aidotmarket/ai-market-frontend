@@ -66,11 +66,21 @@ async function save() {
 it('shows accessible fixed USD without unsupported choices before and after a normal changed-price save', async () => {
   await mount();
   fixedUSD();
-  const price = screen.getByDisplayValue<HTMLInputElement>('25');
-  expect(price.type).toBe('number');
-  expect(price.min).toBe('1');
-  expect(price.step).toBe('0.01');
+  const price = screen.getByRole<HTMLInputElement>('textbox', { name: 'Price (USD)' });
+  expect(price.value).toBe('25');
+  expect(price.inputMode).toBe('decimal');
+  for (const value of ['30.751', '-0.01']) {
+    fireEvent.change(price, { target: { value } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save Draft' }));
+    expect(price.value).toBe(value);
+    expect(price.getAttribute('aria-invalid')).toBe('true');
+    const guidance = screen.getByText(/Enter a USD amount/, { selector: '[role="alert"]' });
+    expect(price.getAttribute('aria-describedby')).toBe(guidance.id);
+    expect(guidance.textContent).toContain('up to two decimal places');
+    expect(api.updateListing).not.toHaveBeenCalled();
+  }
   fireEvent.change(price, { target: { value: '30.75' } });
+  expect(price.getAttribute('aria-invalid')).toBe('false');
   fireEvent.click(screen.getByRole('radio', { name: 'Subscription' }));
   fireEvent.change(screen.getByDisplayValue('Synthetic listing'), { target: { value: 'Updated synthetic listing' } });
   const tag = screen.getByPlaceholderText<HTMLInputElement>('Add a tag');

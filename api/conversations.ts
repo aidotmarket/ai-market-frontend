@@ -1,4 +1,6 @@
-import { api } from './client';
+import type { AxiosRequestConfig } from 'axios';
+import { api, type OwnedRequest } from './client';
+import { actorBoundPrivateReadOptions, privateReadOptions, type ActorRequestScope } from './privateReads';
 import type {
   ConversationListItem,
   ConversationDetail,
@@ -35,11 +37,13 @@ export async function getMyConversations(
 }
 
 export async function getConversation(
-  id: string
+  id: string,
+  signal?: AbortSignal,
+  scope?: ActorRequestScope,
 ): Promise<ConversationDetail> {
-  const res = await api.get<ConversationDetail>(
-    `/conversations/${encodeURIComponent(id)}`
-  );
+  const path = `/conversations/${encodeURIComponent(id)}`;
+  const options = scope ? actorBoundPrivateReadOptions(scope, signal) : signal ? { ...privateReadOptions, signal } : undefined;
+  const res = options ? await api.get<ConversationDetail>(path, options) : await api.get<ConversationDetail>(path);
   return res.data;
 }
 
@@ -48,20 +52,23 @@ export async function replyToConversation(
   content: string,
   role: 'buyer' | 'seller'
 ): Promise<ConversationReplyAck> {
+  const options: AxiosRequestConfig & Pick<OwnedRequest, 'skipAuthReplay'> = { skipAuthReplay: true };
   const res = await api.post<ConversationReplyAck>(
     `/conversations/${encodeURIComponent(id)}/reply`,
-    { content, role }
+    { content, role },
+    options,
   );
   return res.data;
 }
 
 export async function pollConversation(
   id: string,
-  since: string
+  since: string,
+  scope?: ActorRequestScope,
 ): Promise<ConversationPollResponse> {
   const res = await api.get<ConversationPollResponse>(
     `/conversations/${encodeURIComponent(id)}/poll`,
-    { params: { since } }
+    { ...(scope && actorBoundPrivateReadOptions(scope)), params: { since } }
   );
   return res.data;
 }

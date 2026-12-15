@@ -4,7 +4,7 @@ import {CORRECTION_NOTICE, CORRECTION_NOTICE_BUYER} from '@/lib/publicPresentati
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 
 import type { ListingDetail, ListingVersion } from '@/types';
 import type {ListingDocument} from '@/types/listingDocuments';
@@ -16,6 +16,9 @@ import composed from '@/tests/fixtures/s1922-composed-detail.json';
 import {verifyCurrentListing} from '@/lib/publicPresentation';
 import { ListingUnavailable } from '@/lib/listing-http-status';
 import { headers } from 'next/headers';
+import { NextRequest, type NextFetchEvent } from 'next/server';
+import {middleware} from '@/middleware';
+import {LISTING_DATA_HEADER} from '@/lib/listing-http-status';
 
 vi.mock('next/headers', () => ({ headers: vi.fn(async () => new Headers()) }));
 vi.mock('next/font/local', () => ({ default: () => ({ className: 'font' }) }));
@@ -27,8 +30,11 @@ const permanentRedirect = vi.fn(() => {
   throw new Error('NEXT_PERMANENT_REDIRECT');
 });
 const redirect = vi.fn();
+const refresh = vi.fn();
+const router = { refresh };
 
 const fetchPublicListing = vi.fn();
+const fetchBuyerSummary = vi.fn();
 const fetchPublicListingDocuments = vi.fn<(listingId: string) => Promise<ListingDocument[]>>().mockResolvedValue([]);
 const fetchListingVersions = vi.fn();
 const fetchListingAccessWindowDays = vi.fn();
@@ -36,6 +42,7 @@ const resolveListingUUID = vi.fn();
 const renderRequestCache = new AsyncLocalStorage<Map<() => unknown, unknown>>();
 const buyButtonProps = vi.hoisted(() => vi.fn());
 const usdcRequestProps = vi.hoisted(() => vi.fn());
+const inquiry = vi.hoisted(() => ({showLink: false}));
 const composition = vi.hoisted(() => ({
   enabled: false,
   atAGlanceProps: vi.fn(),
@@ -61,7 +68,7 @@ vi.mock('@/components/listings/BuyerAtAGlance', async (importOriginal) => {
 });
 
 vi.mock('next/navigation', () => ({
-  useRouter: () => ({refresh: vi.fn()}),
+  useRouter: () => router,
   notFound,
   permanentRedirect,
   redirect,
@@ -69,6 +76,7 @@ vi.mock('next/navigation', () => ({
 
 vi.mock('@/lib/api', () => ({
   fetchPublicListing,
+  fetchBuyerSummary,
   fetchPublicListingDocuments,
   fetchListingVersions,
   fetchListingAccessWindowDays,
@@ -100,7 +108,7 @@ vi.mock('@/components/BuyButton', () => ({
 }));
 
 vi.mock('@/components/InquiryWidget', () => ({
-  default: () => <div><h3>Ask a Question</h3></div>,
+  default: ({sampleHref}: {sampleHref?: string}) => <div><h3>Ask a Question</h3>{inquiry.showLink && sampleHref && <a href={sampleHref}>View sample</a>}</div>,
 }));
 
 vi.mock('@/components/UsdcLargePurchaseRequest', () => ({
@@ -297,7 +305,7 @@ describe('SSR listing harness User-Agent forwarding', () => {
       : { cache: 'no-store' };
     expect(backendFetch).toHaveBeenNthCalledWith(1, expect.stringContaining(`/public/listings/${listing.slug}`), publicOptions);
     expect(backendFetch).toHaveBeenNthCalledWith(2, expect.stringContaining(`/api/v1/listings/${listing.id}`),
-      harness ? publicOptions : { next: { revalidate: 10 } });
+      publicOptions);
     // Exact outgoing header equality also excludes cookies, auth and custom headers.
     for (const [, options] of backendFetch.mock.calls) {
       expect(options.headers).toEqual(harness ? { 'User-Agent': 'ai-market-e2e-harness' } : undefined);
@@ -383,6 +391,51 @@ async function renderPage(listing: ListingDetail | null, versions: ListingVersio
   });
   return renderToStaticMarkup(element);
 }
+
+it('renders a quotable summary in the initial listing HTML', async () => {
+  const html = await renderPage(makeListing());
+  const doc = new DOMParser().parseFromString(html, 'text/html');
+  expect(doc.querySelectorAll('p#listing-summary')).toHaveLength(1);
+  expect(doc.querySelector('p#listing-summary')?.textContent).toBe(
+    '“Test Dataset” is a dataset from Seller Co. The listing specifies csv format, 10 rows, CC-BY-4.0 as the licence, and free access.',
+  );
+});
+
+it('withholds the summary with the listing after a refresh fails to renew its lease', async () => {
+  const listing = makeListing({
+    title: 'Expiring paid listing',
+    license: 'CC BY 4.0',
+    is_accessible_for_free: false,
+    pricing: { price: 29, pricing_type: 'one_time', subscription_price_monthly: null },
+  });
+  vi.mocked(headers).mockResolvedValueOnce(new Headers({
+    'x-aim-listing-data': encodeURIComponent(JSON.stringify(listing)),
+  }));
+  fetchListingVersions.mockResolvedValueOnce([]);
+  const page = await ListingDetailPage({ params: Promise.resolve({ slug: listing.slug }) });
+
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'performance', 'Date'] });
+  document.body.replaceChildren();
+  refresh.mockClear();
+  try {
+    const view = render(page);
+    for (const text of [listing.title, 'CC BY 4.0', '$29.00']) {
+      expect(view.container.querySelector('#listing-summary')?.textContent).toContain(text);
+    }
+    act(() => vi.advanceTimersByTime(5 * 60_000));
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(view.container.querySelector('#listing-summary')).not.toBeNull();
+    act(() => vi.advanceTimersByTime(5 * 60_000));
+    expect(refresh).toHaveBeenCalledTimes(2);
+    expect(view.getByRole('status').textContent).toContain('Refresh this page to load the current public listing display.');
+    expect(view.container.querySelector('#listing-summary')).toBeNull();
+    expect(view.container.textContent).not.toContain(listing.title);
+    expect(view.container.textContent).not.toContain('CC BY 4.0');
+    expect(view.container.textContent).not.toContain('$29.00');
+  } finally {
+    vi.useRealTimers();
+  }
+});
 
 describe('Listings breadcrumb', () => {
   it.each([
@@ -574,7 +627,6 @@ describe('real public listing route sample composition', () => {
 
     expect(within(document.body).getByRole('link', {name: 'sample.csv'}).getAttribute('href')).toBe('https://sample.example/sample.csv');
     expect(document.getElementById('listing-sample-files')?.querySelector('a')?.textContent).toBe('sample.csv');
-    expect(composition.sampleProps).toHaveBeenCalledWith(expect.objectContaining({emptyNotice: undefined}));
   });
 
   it('shows one availability notice when every sample file is unavailable', async () => {
@@ -944,17 +996,31 @@ it('renders approved At a glance on the buyer route with a pinned present snapsh
   const html = await renderPage(makeListing({at_a_glance: summary}));
   expect(html).toContain('At a glance');
   expect(html).toContain('One recorded sale');
+  expect(html).not.toContain('Seller-approved summary.');
   expect(html).toMatchSnapshot();
 });
 
-it('keeps empty and null summaries byte-identical to the legacy absent buyer route', async () => {
+it('server-renders the summary inside At a glance after the breadcrumb, title and metadata without enrichment', async () => {
   const {emptySummaries} = await import('@/tests/summaryFixture');
   fetchPublicListing.mockReset(); fetchListingVersions.mockReset();
-  const legacy = await renderPage(makeListing());
-  for (const at_a_glance of [null, ...emptySummaries]) {
-    const html = await renderPage(makeListing({at_a_glance}));
-    expect(html).not.toContain('At a glance');
-    expect(html).toBe(legacy);
+  for (const at_a_glance of [undefined, null, ...emptySummaries]) {
+    const container = document.createElement('div');
+    container.innerHTML = await renderPage(makeListing({at_a_glance}));
+    const page = within(container);
+    const card = page.getByRole('region', {name: 'At a glance'});
+    const summary = card.querySelector('p#listing-summary');
+    expect(summary?.textContent).toBe(
+      '“Test Dataset” is a dataset from Seller Co. The listing specifies csv format, 10 rows, CC-BY-4.0 as the licence, and free access.',
+    );
+    expect(container.querySelectorAll('p#listing-summary')).toHaveLength(1);
+    expect(card.querySelector('h3')).toBeNull();
+    const breadcrumb = page.getByRole('navigation');
+    const title = page.getByRole('heading', {level: 1});
+    const published = page.getByText('Published Jun 1, 2026');
+    const views = page.getByText('1 views');
+    for (const [first, second] of [[breadcrumb, title], [title, published], [published, views], [views, card]]) {
+      expect(first.compareDocumentPosition(second) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    }
   }
 });
 
@@ -995,7 +1061,7 @@ describe('fresh public payload transitions', () => {
     }));
     page = within(document.body);
     expect(page.getByText('Description after source change.', {exact: true})).toBeTruthy();
-    expect(page.queryByRole('region', {name: 'At a glance'})).toBeNull();
+    expect(page.getByRole('region', {name: 'At a glance'}).querySelector('p#listing-summary')).not.toBeNull();
     expect(page.queryByText('One recorded sale', {exact: true})).toBeNull();
     expect(page.queryByText('One current inventory record', {exact: true})).toBeNull();
     expect(fetchPublicListing).toHaveBeenCalledTimes(3);
@@ -1004,11 +1070,13 @@ describe('fresh public payload transitions', () => {
     ]);
   });
 
-  it('renders At a glance when a later render changes from absent to current', async () => {
+  it('adds enrichment to At a glance when a later render changes from absent to current', async () => {
     const {summary} = await import('@/tests/summaryFixture');
 
     document.body.innerHTML = await renderPage(makeListing({at_a_glance: null}));
-    expect(within(document.body).queryByRole('region', {name: 'At a glance'})).toBeNull();
+    const initialCard = within(document.body).getByRole('region', {name: 'At a glance'});
+    expect(initialCard.querySelector('p#listing-summary')).not.toBeNull();
+    expect(within(initialCard).queryByText('One recorded sale', {exact: true})).toBeNull();
 
     document.body.innerHTML = await renderPage(makeListing({at_a_glance: summary}));
     const page = within(document.body);
@@ -1081,12 +1149,12 @@ describe('S1717 member_files and verification scope', () => {
     }
     const { createHash } = await import('node:crypto');
     const rendered_html = '<html><body><h1>Approved member files</h1></body></html>';
+    const sample_files = files.map((file, index) => ({ ...file, binding: index === 0 ? 'etag_md5' as const : 'size_only' as const }));
     return makeListing({
-      sample_files: null,
+      sample_files,
       approved_presentation: {
-        presentation_version: 'seller-listing-review-v2', rendered_html,
+        presentation_version: 'seller-listing-review-v2', rendered_html, sample_files,
         render_hash: createHash('sha256').update(rendered_html).digest('hex'),
-        sample_files: files.map((file, index) => ({ ...file, binding: index === 0 ? 'etag_md5' : 'size_only' })),
       },
     });
   }
@@ -1168,11 +1236,10 @@ describe('S1717 member_files and verification scope', () => {
     it(`keeps ${route} null carriers byte-identical to absent carriers`, async () => {
       const listing = await memberFilesListing(route);
       delete listing.sample_files;
-      delete listing.approved_presentation?.sample_files;
+      if (listing.approved_presentation) listing.approved_presentation.sample_files = null;
       const absent = await renderPage(listing);
       listing.sample_files = null;
       listing.verification_scope = null;
-      if (listing.approved_presentation) listing.approved_presentation.sample_files = null;
       const html = await renderPage(listing);
       expect(html).toBe(absent);
       expect(html).not.toContain('free-sample-heading');
@@ -1196,7 +1263,7 @@ describe('S1717 member_files and verification scope', () => {
 
     it(`ignores extra private sample metadata on the ${route} carrier`, async () => {
       const listing = await memberFilesListing(route);
-      const files = listing.sample_files ?? listing.approved_presentation?.sample_files;
+      const files = listing.sample_files;
       const clean = await renderPage(listing);
       for (const file of files!) {
         Object.assign(file, {
@@ -1208,6 +1275,117 @@ describe('S1717 member_files and verification scope', () => {
       expect(await renderPage(listing)).toBe(clean);
     });
   }
+
+  it('keeps the live Workspace sample on the pre-C4 null carrier', async () => {
+    const listing = await memberFilesListing('workspace');
+    listing.sample_files = null;
+    expect(await renderPage(listing)).toContain(sampleUrl(0));
+    listing.sample_files = [];
+    expect(await renderPage(listing)).not.toContain(sampleUrl(0));
+  });
+
+  it('updates download labels, destinations and sample navigation on each return to the same buyer page', async () => {
+    document.body.innerHTML = '';
+    const original = await memberFilesListing('workspace');
+    const [first, removed] = original.sample_files!;
+    const replaced = {...first, key_basename: 'new-sales.csv'};
+    const listingWire = (files: ListingWithSamples['sample_files']) => ({
+      ...original, sample_files: files,
+      approved_presentation: {...original.approved_presentation, sample_files: files ?? []},
+    });
+    const actual = await vi.importActual<typeof import('@/lib/api')>('@/lib/api');
+    fetchBuyerSummary.mockImplementation(actual.fetchBuyerSummary);
+    let completeRefresh!: (response: Response) => void;
+    const refresh = vi.fn().mockReturnValueOnce(new Promise<Response>(resolve => {completeRefresh = resolve;}))
+      .mockResolvedValueOnce(Response.json(listingWire([replaced])))
+      .mockResolvedValueOnce(Response.json(listingWire([])));
+    vi.stubGlobal('fetch', (url: string, options: RequestInit) => url.endsWith(`/public/listings/${original.slug}`)
+      ? refresh(url, options) : Promise.resolve(new Response(null, {status: 404})));
+    fetchPublicListing.mockResolvedValue(original);
+    fetchListingVersions.mockResolvedValue([]);
+    inquiry.showLink = true;
+    const mounted = render(await ListingDetailPage({params: Promise.resolve({slug: original.slug})}));
+    const expectLink = (filename: string, url: string) => {
+      const link = screen.getByRole('link', {name: filename});
+      expect(link.textContent).toBe(filename);
+      expect(link.getAttribute('href')).toBe(url);
+    };
+    const restore = async () => {
+      await act(async () => fireEvent(window, Object.assign(new Event('pageshow'), {persisted: true})));
+    };
+    try {
+      expectLink(first.key_basename, first.url);
+      expectLink(removed.key_basename, removed.url);
+      expectLink('View sample', '#listing-sample-files');
+
+      await restore();
+      expectLink(removed.key_basename, removed.url);
+      expectLink('View sample', '#listing-sample-files');
+      await act(async () => completeRefresh(Response.json(listingWire([first]))));
+      expect(screen.queryByRole('link', {name: removed.key_basename})).toBeNull();
+      expect(mounted.container.querySelector(`a[href="${removed.url}"]`)).toBeNull();
+      expectLink(first.key_basename, first.url);
+
+      await restore();
+      expect(screen.queryByRole('link', {name: first.key_basename})).toBeNull();
+      expectLink(replaced.key_basename, first.url);
+      expectLink('View sample', '#listing-sample-files');
+
+      await restore();
+      expect(screen.queryByRole('link', {name: replaced.key_basename})).toBeNull();
+      expect(mounted.container.querySelector(`a[href="${replaced.url}"]`)).toBeNull();
+      expectLink('View sample', '#listing-sample-preview');
+      expect(refresh.mock.calls.filter(([url]) => url.endsWith(`/public/listings/${original.slug}`))).toHaveLength(3);
+    } finally {
+      cleanup();
+      inquiry.showLink = false;
+      fetchBuyerSummary.mockReset();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it.each([
+    ['middleware', []], ['direct', []], ['middleware', null], ['direct', undefined],
+  ] as const)('shows removal on the first new %s read with current files %j', async (mode, files) => {
+    const original = await memberFilesListing('workspace');
+    const changed = {
+      ...original, sample_files: files,
+      approved_presentation: {...original.approved_presentation, sample_files: files === undefined ? original.sample_files : []},
+    };
+    vi.stubEnv('API_URL', 'https://backend.example');
+    const actual = await vi.importActual<typeof import('@/lib/api')>('@/lib/api');
+    const response = vi.fn().mockImplementationOnce(async () => Response.json(original))
+      .mockImplementation(async () => Response.json(changed));
+    vi.stubGlobal('fetch', response);
+    fetchPublicListing.mockImplementation(actual.fetchPublicListing);
+    fetchListingVersions.mockResolvedValue([]);
+    const params = Promise.resolve({slug: original.slug});
+    const renderFresh = async () => {
+      if (mode === 'middleware') {
+        const result = await middleware(new NextRequest(`https://ai.market/listings/${original.slug}`),
+          {waitUntil: vi.fn()} as unknown as NextFetchEvent);
+        expect(result.headers.get('cache-control')).toBe('no-store');
+        const snapshot = result.headers.get(`x-middleware-request-${LISTING_DATA_HEADER}`);
+        expect(snapshot).toBeTruthy();
+        vi.mocked(headers).mockResolvedValue(new Headers({[LISTING_DATA_HEADER]: snapshot!}));
+        expect((await generateMetadata({params})).title).toBe(original.title);
+      }
+      return renderToStaticMarkup(await ListingDetailPage({params}));
+    };
+    try {
+      expect(await renderFresh()).toContain(sampleUrl(0));
+      const firstAfterRemoval = await renderFresh();
+      expect(firstAfterRemoval).not.toContain(sampleUrl(0));
+      expect(firstAfterRemoval).not.toContain('free-sample-heading');
+      expect(response).toHaveBeenCalledTimes(2);
+      for (const [, options] of response.mock.calls) expect(options.cache).toBe('no-store');
+      expect(fetchPublicListing).toHaveBeenCalledTimes(mode === 'direct' ? 2 : 0);
+    } finally {
+      vi.mocked(headers).mockResolvedValue(new Headers());
+      vi.unstubAllEnvs();
+      vi.unstubAllGlobals();
+    }
+  });
 
   it('renders scope without sample files or scan findings', async () => {
     const html = await renderPage(makeListing({ sample_files: null, scan_findings: null, verification_scope: scope }));
@@ -1308,7 +1486,8 @@ it('renders 14,140,000,000 bytes identically in every public listing size displa
   expect(page.getByTestId('version-v1').textContent).toContain('14.14 GB');
   expect(within(page.getByRole('region', {name: 'Free sample: 1 files'})).getByText('14.14 GB', {exact: true})).toBeTruthy();
   expect(page.getByRole('region', {name: 'File breakdown'}).textContent).toContain('14.14 GB');
-  expect(document.body.textContent?.match(/14\.14 GB/g)).toHaveLength(4);
+  expect(document.querySelector('#listing-summary')?.textContent).toContain('14.14 GB');
+  expect(document.body.textContent?.match(/14\.14 GB/g)).toHaveLength(5);
 });
 
 

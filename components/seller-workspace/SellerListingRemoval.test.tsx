@@ -6,6 +6,7 @@ import {api} from '@/api/client';
 import {useAuthStore} from '@/store/auth';
 import type {User} from '@/types';
 import type {OwnerListing} from '@/api/sellerListingPublication';
+import {publicListingPriceCopy} from '@/lib/public-listing-price';
 import SellerListingRemoval from './SellerListingRemoval';
 import SellerPublications from './SellerPublications';
 
@@ -40,6 +41,7 @@ const checkout = 'You can hide or withdraw this listing once its open checkouts 
 beforeEach(() => useAuthStore.setState({user: {id: 'first-owner'} as User, token: 'first-token'}));
 afterEach(() => {
   cleanup();
+  vi.unstubAllEnvs();
   vi.restoreAllMocks();
   useAuthStore.setState({user: null, token: null});
 });
@@ -237,4 +239,56 @@ it('names partial bulk results and reconfirms only the previous failures after r
   expect(post.mock.calls[0][1]).toMatchObject({confirm_permanent: true, listing_ids: [listing.listing_id, second.listing_id]});
   expect(post.mock.calls[1][1]).toMatchObject({confirm_permanent: true, listing_ids: [second.listing_id]});
   expect(post.mock.calls[0][1]).not.toMatchObject({request_id: (post.mock.calls[1][1] as {request_id: string}).request_id});
+});
+
+it('lets the server unhide to a paused state without assuming it will resume sales', async () => {
+  vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', 'true');
+  const paused = {...listing, status:'unlisted', seller_status:'unlisted', is_listed:false} as const;
+  vi.spyOn(nativeClient, 'get').mockResolvedValueOnce(page(hidden)).mockResolvedValue(page(paused));
+  const post = vi.spyOn(nativeClient, 'post').mockResolvedValue({data: receipt(paused)});
+  render(<SellerListingRemoval active />);
+  const dialog = await open('Unhide listing');
+  expect(dialog.getByText(/If this action resumes public commercial sales/)).toBeTruthy();
+  click('Confirm unhide');
+  await screen.findByText('Listing restored.');
+  expect(post).toHaveBeenCalledOnce();
+  expect(await screen.findByText('New sales paused')).toBeTruthy();
+});
+
+it.each([
+  ['en', 'true'],
+  ['es', 'true'],
+  ['zh-Hans', 'true'],
+  ['en', 'false'],
+] as const)('preserves a hidden listing after the writer refuses unhide in %s with guidance %s', async (locale, flag) => {
+  vi.spyOn(navigator, 'language', 'get').mockReturnValue(locale);
+  vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', flag);
+  const copy = publicListingPriceCopy[locale];
+  const get = vi.spyOn(nativeClient, 'get').mockResolvedValue(page(hidden));
+  const post = vi.spyOn(nativeClient, 'post').mockRejectedValue(httpError(422, {
+    code:'public_price_below_minimum', field:'price', currency:'USD', minimum_cents:25000,
+    message:'Set the public commercial price to at least USD $250.00, then review and retry.',
+  }));
+  const onChange = vi.fn();
+  render(<SellerListingRemoval active onChange={onChange} />);
+  const dialog = await open('Unhide listing');
+  if (flag === 'true') expect(dialog.getByText(copy.workspaceResume)).toBeTruthy();
+  else expect(dialog.queryByText(copy.workspaceResume)).toBeNull();
+  click('Confirm unhide');
+  const alert = await dialog.findByRole('alert');
+  if (flag === 'true') {
+    expect(alert.textContent).toContain(copy.priceReasons.belowMinimum);
+    expect(alert.textContent).toContain(copy.workspaceReadOnly);
+    expect(dialog.getByRole('link', {name:copy.listingSupport}).getAttribute('href')).toBe('/support#email-support');
+    expect(alert.textContent).not.toContain(copy.belowMinimum);
+  } else {
+    expect(dialog.queryByRole('link', {name:copy.listingSupport})).toBeNull();
+  }
+  expect(post).toHaveBeenCalledOnce();
+  expect(post.mock.calls[0][1]).toMatchObject({action:'unhide', expected_status:'hidden'});
+  expect(get).toHaveBeenCalledOnce();
+  expect(onChange).not.toHaveBeenCalled();
+  expect(screen.queryByText('Listing restored.')).toBeNull();
+  click('Cancel');
+  expect(screen.getByRole('button', {name:'Unhide listing'})).toBeTruthy();
 });

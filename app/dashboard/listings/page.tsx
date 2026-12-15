@@ -8,7 +8,7 @@ import Link from 'next/link';
 import { getMyListings, getPendingSellerTermsListings, unpublishListing, deleteListing } from '@/api/listings';
 import { getConnectStatus } from '@/api/connect';
 import { useToast } from '@/components/Toast';
-import SellerShareControls from '@/components/listings/SellerShareControls';
+import SellerShareControls, { type ListingShareRequests } from '@/components/listings/SellerShareControls';
 import { useTermsGate } from '@/components/legal/TermsGate';
 import { useServedTermsVersion } from '@/components/legal/VersionedTermsCopy';
 import { formatMarketplaceCategoryName } from '@/lib/marketplaceCategories';
@@ -38,6 +38,7 @@ function OwnerListings({ userId }: { userId: string }) {
   const termsVersion = useServedTermsVersion();
   const sellerTermsLabel = termsVersion ? `Terms ${termsVersion}` : 'the current Terms';
   const [listings, setListings] = useState<ListingRow[]>([]);
+  const [shareRequests] = useState<ListingShareRequests>(() => new Map());
   const [pendingTerms, setPendingTerms] = useState({ count: 0, ids: new Set<string>() });
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -218,7 +219,7 @@ function OwnerListings({ userId }: { userId: string }) {
                   </div>
                 </div>
                 <div className="mt-4 flex flex-wrap items-start gap-2">
-                  {listing.status === 'published' && <SellerShareControls listingId={listing.id} compact />}
+                  {listing.status === 'published' && <SellerShareControls listingId={listing.id} compact shareRequests={shareRequests} />}
                   <button
                     type="button"
                     onClick={() => handleEdit(listing.id)}

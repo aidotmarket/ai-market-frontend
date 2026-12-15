@@ -21,6 +21,7 @@
     "@keystatic/core": "^0.5.50",
     "@keystatic/next": "^5.0.4",
     "@markdoc/markdoc": "^0.5.7",
+    "@noble/ciphers": "2.2.0",
     "@noble/curves": "2.0.1",
     "@noble/hashes": "2.0.1",
     "@smithy/node-http-handler": "4.14.1",

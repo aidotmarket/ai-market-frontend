@@ -2,7 +2,57 @@ import { NextRequest, NextResponse, type NextFetchEvent } from 'next/server';
 import { LISTING_DATA_HEADER, LISTING_UUID, listingHttpStatus, listingIsWithdrawn, listingUnavailableResponse } from './lib/listing-http-status';
 import { requestPublicListing } from './lib/public-listing-read';
 import { detectAiBot } from './lib/aiBot';
+import { attributeAIVisit, carryAIReferralTag } from './lib/ai-referral';
+import { detectPreviewBot } from './lib/previewBot';
+import { trustedClientIp } from './lib/trustedClientIp';
 import { isSupportPrivatePath, supportAccountCsp, SUPPORT_ACCOUNT_PATH } from './lib/support-private-policy';
+
+const PROMOTE_SHARE_PATH = /^\/l\/([A-Za-z0-9_-]{1,16})\/(x|li|rd|bs|wa|tg|em)\/?$/;
+
+function isPublicHttpsRequest(request: NextRequest) {
+  // Next uses the listener hostname in nextUrl and derives its protocol from ingress.
+  return request.headers.get('host') === 'ai.market' && request.nextUrl.protocol === 'https:';
+}
+
+async function resolvePromoteShare(request: NextRequest, code: string, network: string) {
+  const preview = () => NextResponse.rewrite(new URL(`/l/${code}`, request.url));
+  const agent = request.headers.get('user-agent');
+  const apiBase = process.env.API_URL || process.env.NEXT_PUBLIC_API_URL;
+  const key = process.env.AI_CRAWL_BEACON_KEY;
+  if (!apiBase || !key || detectAiBot(agent) || detectPreviewBot(agent)) return preview();
+
+  try {
+    const result = await fetch(`${apiBase}/api/v1/internal/share-resolve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-AI-Crawl-Beacon-Key': key },
+      body: JSON.stringify({
+        code,
+        net: network,
+        crawler: false,
+        visitor_ip: trustedClientIp(request.headers),
+        cookie: request.cookies.get('aim_ref')?.value ?? null,
+      }),
+      cache: 'no-store',
+      redirect: 'manual',
+      signal: AbortSignal.timeout(300),
+    });
+    if (!result.ok) return preview();
+    const { slug, cookie_value } = await result.json();
+    if (typeof slug !== 'string' || !slug || slug === '.' || slug === '..') return preview();
+
+    const response = NextResponse.redirect(new URL(`/listings/${encodeURIComponent(slug)}`, request.url), 302);
+    response.headers.set('Cache-Control', 'private, no-store');
+    if (typeof cookie_value === 'string' && cookie_value) {
+      response.cookies.set('aim_ref', cookie_value, {
+        domain: '.ai.market', path: '/', httpOnly: true,
+        secure: true, sameSite: 'lax', maxAge: 604800,
+      });
+    }
+    return response;
+  } catch {
+    return preview();
+  }
+}
 
 const LISTING_BACKEND_TIMEOUT_MS = 10_000;
 const LISTING_DEADLINE_MS = 15_000;
@@ -40,7 +90,7 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
   }
   if (isSupportPrivatePath(request.nextUrl.pathname)) {
     // Never canonicalize a bearer-bearing private URL through a redirect.
-    if (request.headers.get('host') !== 'ai.market' || request.nextUrl.protocol !== 'https:') {
+    if (!isPublicHttpsRequest(request)) {
       return new NextResponse('Support recovery unavailable on this origin.', { status: 400,
         headers: { 'Cache-Control': 'private, no-store', 'Referrer-Policy': 'no-referrer' } });
     }
@@ -60,8 +110,8 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
     // Set-Cookie. Do not substitute an API Origin or rewrite cookie attributes.
     return NextResponse.next();
   }
-  // Fix: Railway proxy sends internal hostname. Rewrite headers
-  // so Keystatic builds OAuth redirect_uri with the public URL.
+  // Keystatic uses a fixed public OAuth callback even if Railway supplies an
+  // internal Host. These overrides apply only to Keystatic's downstream request.
   if (request.nextUrl.pathname.startsWith('/api/keystatic')) {
     const headers = new Headers(request.headers);
     headers.set('x-forwarded-host', 'ai.market');
@@ -74,6 +124,14 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
   }
 
   const path = request.nextUrl.pathname;
+  const promoteShare = PROMOTE_SHARE_PATH.exec(path);
+  if (promoteShare && request.method === 'HEAD') {
+    return NextResponse.rewrite(new URL(`/l/${promoteShare[1]}`, request.url));
+  }
+  if (promoteShare && request.method === 'GET') {
+    return resolvePromoteShare(request, promoteShare[1], promoteShare[2]);
+  }
+
   const isPublicRoute = path === '/' ||
     /^\/(listings|requests)(\/|$)/.test(path) ||
     ['/llms.txt', '/llms-full.txt', '/sitemap.xml'].includes(path) ||
@@ -83,6 +141,7 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
   const listingRef = /^\/listings\/([^/]+)\/?$/.exec(path)?.[1];
   let listingStatus = 204;
   let listingData: string | undefined;
+  let listingId: unknown;
   let targetUrl: URL | undefined;
   if (listingRef) {
     // Both reads, their response bodies, and any retries share a worst-case wait of about 15 s.
@@ -94,6 +153,19 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
       return NextResponse.rewrite(new URL('/_listing-not-found', request.url));
     }
     if (!apiBase) return listingUnavailableResponse(503);
+    if (decodedRef.length > 3 && decodedRef.toLowerCase().endsWith('.md')) {
+      const slug = encodeURIComponent(decodedRef.slice(0, -3));
+      try {
+        const url = new URL(process.env.NEXT_PUBLIC_API_URL || apiBase);
+        if (url.protocol !== 'https:' && url.protocol !== 'http:') return listingUnavailableResponse(503);
+        url.pathname = `${url.pathname.replace(/\/$/, '')}/api/v1/public/listings/${slug}.md`;
+        url.search = '';
+        url.hash = '';
+        return NextResponse.redirect(url, 308);
+      } catch {
+        return listingUnavailableResponse(503);
+      }
+    }
     try {
       const version = request.nextUrl.searchParams.get('version');
       if (version !== null) {
@@ -126,8 +198,10 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
           if (LISTING_UUID.test(decodedRef) && typeof slug === 'string' && slug && slug !== decodedRef) {
             targetUrl = new URL(`/listings/${encodeURIComponent(slug)}`, request.url);
             if (version !== null) targetUrl.searchParams.set('version', version);
+            carryAIReferralTag(request, targetUrl);
           } else {
             listingData = encodeURIComponent(JSON.stringify(payload));
+            listingId = 'id' in payload ? payload.id : undefined;
           }
         } else {
           const mappedStatus = listingHttpStatus(status);
@@ -176,7 +250,13 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
     // next start applies this override in-process. A network hop to the renderer
     // would subject the full listing snapshot to HTTP header size limits.
     if (listingData !== undefined) headers.set(LISTING_DATA_HEADER, listingData);
-    return NextResponse.next({request: {headers}});
+    const response = NextResponse.next({request: {headers}});
+    response.headers.set('Cache-Control', 'no-store');
+    if (apiBase && aiCrawlBeaconKey && isPublicHttpsRequest(request)) {
+      // The signed cookie must be installed before middleware returns its headers.
+      await attributeAIVisit(request, response, apiBase, aiCrawlBeaconKey, listingId);
+    }
+    return response;
   }
   return NextResponse.next();
 }
@@ -188,6 +268,7 @@ export const config = {
     '/api/v1/support/mailbox-confirm/:path*',
     '/api/v1/support/email-visit/:path*',
     '/api/keystatic/:path*',
+    '/l/:path*',
     '/',
     '/listings/:path*',
     '/requests/:path*',

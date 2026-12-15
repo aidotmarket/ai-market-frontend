@@ -1,3 +1,4 @@
+import { createHmac } from 'node:crypto';
 import { runInNewContext } from 'node:vm';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { NextRequest, NextResponse, type NextFetchEvent } from 'next/server';
@@ -39,6 +40,49 @@ describe('AI crawler middleware', () => {
     vi.unstubAllEnvs();
   });
 
+  it.each(['x', 'li', 'rd', 'bs', 'wa', 'tg', 'em'])('resolves and attributes a %s share link', async (network) => {
+    const url = `https://ai.market/l/AbC123/${network}`;
+    expect(unstable_doesMiddlewareMatch({ config, nextConfig: {}, url })).toBe(true);
+    fetchMock.mockResolvedValueOnce(Response.json({ slug: 'public-listing', cookie_value: 'signed-cookie' }));
+
+    const result = await middleware(new NextRequest(url, {
+      headers: { 'user-agent': 'Mozilla/5.0', 'x-forwarded-for': '203.0.113.7, 10.0.0.1', cookie: 'aim_ref=existing' },
+    }), event);
+
+    expect(fetchMock).toHaveBeenCalledExactlyOnceWith(
+      'https://backend.example/api/v1/internal/share-resolve',
+      expect.objectContaining({
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-AI-Crawl-Beacon-Key': 'test-beacon-key' },
+        body: JSON.stringify({ code: 'AbC123', net: network, crawler: false, visitor_ip: '203.0.113.7', cookie: 'existing' }),
+      }),
+    );
+    expect(result.status).toBe(302);
+    expect(result.headers.get('Location')).toBe('https://ai.market/listings/public-listing');
+    expect(result.headers.get('Cache-Control')).toBe('private, no-store');
+    expect(result.headers.get('Set-Cookie')?.split('; ')).toEqual(expect.arrayContaining([
+      'aim_ref=signed-cookie', 'Path=/', 'Domain=.ai.market', 'Max-Age=604800', 'Secure', 'HttpOnly', 'SameSite=lax',
+    ]));
+  });
+
+  it('serves the share card preview to crawlers without counting an open', async () => {
+    const result = await middleware(request('/l/AbC123/li', 'LinkedInBot/1.0'), event);
+    expect(result.headers.get('x-middleware-rewrite')).toBe('https://ai.market/l/AbC123');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('falls back to the original share page when the resolver fails', async () => {
+    fetchMock.mockRejectedValueOnce(new Error('resolver unavailable'));
+    const result = await middleware(request('/l/AbC123/tg', 'Mozilla/5.0'), event);
+    expect(result.headers.get('x-middleware-rewrite')).toBe('https://ai.market/l/AbC123');
+    expect(result.headers.get('Set-Cookie')).toBeNull();
+  });
+
+  it.each(['/l/AbC123', '/l/AbC123/card.png', '/l/AbC123/unknown'])('leaves %s to the existing routing', async (path) => {
+    expectNext(await middleware(request(path, 'Mozilla/5.0'), event));
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it('sends exactly one POST for GPTBot and returns next before the beacon settles', async () => {
     fetchMock.mockResolvedValueOnce(Response.json({title: 'Public listing'})).mockReturnValue(new Promise(() => {}));
     const response = await middleware(request('/listings/some-slug?source=bot', 'GPTBot/1.0', '203.0.113.7, 10.0.0.1'), event);
@@ -62,11 +106,46 @@ describe('AI crawler middleware', () => {
     expect(waitUntil).not.toHaveBeenCalled();
   });
 
-  it('keeps a direct listing link with the same query parameter on the listing read path', async () => {
-    const response = await middleware(request('/listings/some-slug?type=models', 'Chrome'), event);
+  it.each(['.md', '.MD', '%2Emd'])('redirects a listing Markdown URL with suffix %s to the public API', async (suffix) => {
+    const path = `/listings/some%2Bslug${suffix}`;
+    expect(unstable_doesMiddlewareMatch({ config, nextConfig: {}, url: path })).toBe(true);
+
+    const response = await middleware(request(`${path}${versionQuery}&source=bot`), event);
+
+    expect(response.status).toBe(308);
+    expect(response.headers.get('location')).toBe('https://public-backend.example/api/v1/public/listings/some%2Bslug.md');
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(waitUntil).not.toHaveBeenCalled();
+  });
+
+  it('falls back to the server API URL and strips its trailing slash for listing Markdown', async () => {
+    vi.stubEnv('NEXT_PUBLIC_API_URL', undefined);
+    vi.stubEnv('API_URL', 'http://backend.example/prefix/');
+
+    const response = await middleware(request('/listings/some-slug.md'), event);
+
+    expect(response.status).toBe(308);
+    expect(response.headers.get('location')).toBe('http://backend.example/prefix/api/v1/public/listings/some-slug.md');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it.each(['backend.example', '/relative', 'ftp://backend.example', 'https://'])('returns fixed 503 for invalid Markdown API base %s', async (base) => {
+    vi.stubEnv('NEXT_PUBLIC_API_URL', base);
+
+    const response = await middleware(request('/listings/some-slug.md'), event);
+
+    expect(response.status).toBe(503);
+    expect(response.headers.get('location')).toBeNull();
+    expect(await response.text()).toContain('This listing is temporarily unavailable.');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it.each(['some-slug', 'some.md-slug'])('keeps a direct link to %s on the listing read path', async (slug) => {
+    const response = await middleware(request(`/listings/${slug}?type=models`, 'Chrome'), event);
+    expect(response.status).toBe(200);
     expect(response.headers.get('location')).toBeNull();
     expect(response.headers.get('x-middleware-next')).toBe('1');
-    expect(fetchMock).toHaveBeenCalledExactlyOnceWith(fullReadUrl, expect.any(Object));
+    expect(fetchMock).toHaveBeenCalledExactlyOnceWith(`https://backend.example/api/v1/public/listings/${slug}`, expect.any(Object));
   });
 
   it('permanently redirects a direct UUID listing request and preserves its version', async () => {
@@ -463,10 +542,10 @@ describe('AI crawler middleware', () => {
       : [hiddenUrl]);
   });
 
-  it('returns fixed 503 when no API base is configured', async () => {
+  it.each(['some-slug', 'some-slug.md'])('returns fixed 503 for %s when no API base is configured', async (slug) => {
     vi.stubEnv('API_URL', undefined);
     vi.stubEnv('NEXT_PUBLIC_API_URL', undefined);
-    const response = await middleware(request('/listings/some-slug'), event);
+    const response = await middleware(request(`/listings/${slug}`), event);
     expect(response.status).toBe(503);
     expect(await response.text()).toContain('This listing is temporarily unavailable.');
     expect(fetchMock).not.toHaveBeenCalled();
@@ -499,5 +578,254 @@ describe('AI crawler middleware', () => {
     const response = await middleware(original, event);
     expect([...response.headers]).toEqual([...NextResponse.next({ request: { headers } }).headers]);
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+describe('AI referral landing middleware', () => {
+  const agent = 'Mozilla/5.0 Chrome/130.0.0.0 Safari/537.36';
+  const listing = 'edcae881-b66a-4d3e-abbe-1fb8984954ee';
+  const second = '0b837233-77bc-4ac4-9db3-89a1776ceb0a';
+  const fetchMock = vi.fn();
+  const waitUntil = vi.fn();
+  const event = { waitUntil } as unknown as NextFetchEvent;
+  const listenerOrigin = 'https://localhost:3000';
+  const visit = (path: string, headers: Record<string, string> = {}, method = 'GET') =>
+    middleware(new NextRequest(`${listenerOrigin}/listings/${path}`, {method, headers: {
+      host: 'ai.market', 'x-forwarded-proto': 'https',
+      'user-agent': agent, 'x-forwarded-for': '203.0.113.7, 10.0.0.1',
+      ...headers,
+    }}), event);
+  const beaconBody = () => JSON.parse(fetchMock.mock.calls.at(-1)![1].body);
+
+  beforeEach(() => {
+    vi.stubEnv('API_URL', 'https://backend.example');
+    vi.stubEnv('RAILWAY_PROJECT_ID', 'disposable-railway-project');
+    vi.stubEnv('AI_CRAWL_BEACON_KEY', 'test-beacon-key');
+    fetchMock.mockReset().mockImplementation(async (url: string) => {
+      if (url.endsWith('ai-referral-open')) return Response.json({cookie_value: 'signed.enum'});
+      if (url.includes('/resolve/')) return Response.json({id: listing, slug: 'first'});
+      return Response.json({id: url.endsWith('/second') ? second : listing});
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    waitUntil.mockReset();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+  });
+
+  it('beacons and sets the handoff cookie with the public Host on the Next listener URL', async () => {
+    const response = await visit('first', {referer: 'https://labs.perplexity.ai/private?query=secret'});
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[1][0]).toBe('https://backend.example/api/v1/internal/ai-referral-open');
+    expect(fetchMock.mock.calls[1][1].headers).toEqual({
+      'content-type': 'application/json', 'x-ai-crawl-beacon-key': 'test-beacon-key',
+    });
+    expect(beaconBody()).toEqual({
+      listing_id: listing,
+      source: 'perplexity',
+      visitor_key: createHmac('sha256', 'test-beacon-key').update('promote-ai-visitor:203.0.113.7').digest('hex'),
+      crawler: false,
+    });
+    const setCookie = response.headers.get('set-cookie');
+    expect(setCookie).toContain('aim_ai_ref=signed.enum');
+    for (const attr of ['Domain=ai.market', 'Path=/', 'Max-Age=86400', 'Secure', 'HttpOnly', 'SameSite=lax']) {
+      expect(setCookie).toContain(attr);
+    }
+    expect(response.headers.get('cache-control')).toBe('private, no-store');
+    expect([...response.headers].flat().join(' ')).not.toContain('test-beacon-key');
+  });
+
+  it.each(['unrelated.example', 'frontend.railway.internal'])('rejects Host %s even with a forwarded public host', async host => {
+    const response = await visit('first?utm_source=chatgpt', {host, 'x-forwarded-host': 'ai.market'});
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(response.headers.has('set-cookie')).toBe(false);
+  });
+
+  it('rejects a request Next resolved as HTTP even with the public Host', async () => {
+    const response = await middleware(new NextRequest('http://localhost:3000/listings/first?utm_source=chatgpt', {
+      headers: {host: 'ai.market', 'x-forwarded-proto': 'http', 'user-agent': agent,
+        'x-forwarded-for': '203.0.113.7, 10.0.0.1'},
+    }), event);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(response.headers.has('set-cookie')).toBe(false);
+  });
+
+  it('keys the canonical caller in the Railway caller-and-edge forwarding pair', async () => {
+    await visit('first?utm_source=chatgpt', {'x-forwarded-for': '2001:0DB8:0:0:0:0:0:7, 10.0.0.1'});
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(beaconBody()).toEqual({
+      listing_id: listing,
+      source: 'chatgpt',
+      visitor_key: createHmac('sha256', 'test-beacon-key').update('promote-ai-visitor:2001:db8::7').digest('hex'),
+      crawler: false,
+    });
+  });
+
+  it('keeps the IP budget stable across listings, sources, cookies and equivalent IP spellings', async () => {
+    await visit('first?utm_source=chatgpt', {'x-visitor-key': 'arbitrary', cookie: 'visitor=first'});
+    const first = beaconBody();
+    await visit('second?utm_source=gemini', {
+      'x-forwarded-for': '::ffff:cb00:7107, 10.0.0.1',
+      'cf-connecting-ip': '203.0.113.8', 'x-visitor-key': 'changed',
+      cookie: 'visitor=second; aim_ai_ref=signed.enum',
+    });
+    expect(beaconBody()).toEqual({
+      listing_id: second, source: 'gemini', visitor_key: first.visitor_key, crawler: false, cookie: 'signed.enum',
+    });
+    await visit('first?utm_source=chatgpt', {'x-forwarded-for': '203.0.113.8, 10.0.0.1'});
+    expect(beaconBody().visitor_key).not.toBe(first.visitor_key);
+  });
+
+  it.each([
+    'GPTBot', 'Claude-SearchBot', 'Claude-User', 'AhrefsBot', 'SemrushBot', 'Go-http-client',
+    'DuckDuckBot', 'YandexBot', 'Baiduspider', 'Bytespider', 'HeadlessChrome', 'python-requests',
+    'curl', 'wget', 'Web Crawler', 'Search Spider', 'ai-market-e2e-harness',
+  ])('does not forward a tagged automated landing from %s', async userAgent => {
+    const response = await visit('first?utm_source=chatgpt', {'user-agent': userAgent});
+    expect(fetchMock.mock.calls.some(([url]) => url.endsWith('ai-referral-open'))).toBe(false);
+    expect(response.headers.has('set-cookie')).toBe(false);
+  });
+
+  it.each([
+    'Twitterbot/1.0', 'LinkedInBot/1.0', 'facebookexternalhit', 'Slackbot-LinkExpanding 1.0',
+    'TelegramBot/1.0', 'WhatsApp', 'Discordbot/2.0', 'redditbot/1.0', 'Bluesky', 'Cardyb',
+    'Googlebot', 'Bingbot', 'Applebot',
+  ])('excludes preview agent %s from tagged landings and UUID tag handoffs', async userAgent => {
+    const headers = {'user-agent': userAgent};
+    const landing = await visit('first?utm_source=chatgpt', headers);
+    const redirect = await visit(`${listing}?utm_source=chatgpt`, headers);
+    expect(landing.headers.has('set-cookie')).toBe(false);
+    expect(redirect.status).toBe(308);
+    expect(redirect.headers.get('location')).toBe(`${listenerOrigin}/listings/first`);
+    expect(redirect.headers.has('set-cookie')).toBe(false);
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+      'https://backend.example/api/v1/public/listings/first', expect.stringContaining('/resolve/'),
+    ]);
+  });
+
+  it('keeps tagged crawler UUID redirects and the crawl beacon unchanged', async () => {
+    const response = await visit(`${listing}?utm_source=Claude`, {'user-agent': 'GPTBot'});
+    expect(response.headers.get('location')).toBe(`${listenerOrigin}/listings/first`);
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+      expect.stringContaining('/resolve/'), expect.stringContaining('/ai-crawl-event'),
+    ]);
+    expect(beaconBody()).toMatchObject({user_agent: 'GPTBot', status_code: 308});
+    expect(waitUntil).toHaveBeenCalledExactlyOnceWith(expect.any(Promise));
+  });
+
+  it.each([
+    ['https://CHATGPT.com/c/private?secret=value', '', 'chatgpt'],
+    ['https://www.chatgpt.com/', '', 'chatgpt'],
+    ['https://chatgpt.com./', '', 'chatgpt'],
+    ['https://chat.openai.com/', '', 'chatgpt'],
+    ['https://www.perplexity.ai/', '', 'perplexity'],
+    ['https://claude.ai/chat/private', '', 'claude'],
+    ['https://gemini.google.com:443/', '', 'gemini'],
+    ['https://copilot.microsoft.com/', '', 'copilot'],
+    ['https://ai.market/listings/corpus', '?utm_source=Gemini', 'gemini'],
+    ['', '?utm_source=chatgpt.com', 'chatgpt'],
+    ['', '?utm_source=perplexity.ai', 'perplexity'],
+    ['', '?utm_source=copilot.microsoft.com', 'copilot'],
+    ['https://chatgpt.com.evil.example/', '', null],
+    ['https://fakechatgpt.com/', '', null],
+    ['https://evil.example/?next=https://chatgpt.com', '', null],
+    ['https://chatgpt.com@evil.example/', '', null],
+    ['https://evil.example@chatgpt.com/', '', null],
+    ['https://@chatgpt.com/', '?utm_source=chatgpt', null],
+    ['https://%63hatgpt.com/', '', null],
+    ['https:///chatgpt.com/', '?utm_source=chatgpt', null],
+    ['https://chatgpt.com:invalid/', '?utm_source=chatgpt', null],
+    ['https://[chatgpt.com/', '?utm_source=chatgpt', null],
+    ['https://bing.com/search', '', null],
+    ['android-app://chatgpt.com/', '', null],
+    ['https://chatgpt.com/', '?utm_source=claude', null],
+    ['https://chatgpt.com/, https://claude.ai/', '', null],
+    ['', '?utm_source=chatgpt&utm_source=claude', null],
+    ['', '?utm_source=chatgpt.com.evil.example', null],
+    ['', '?utm_source=https%3A%2F%2Fchatgpt.com', null],
+    ['', '', null],
+  ])('classifies referrer %s and query %s as %s', async (referer, query, expected) => {
+    await visit(`first${query}`, referer ? {referer} : {});
+    expect(fetchMock.mock.calls.length).toBe(expected ? 2 : 1);
+    if (expected) expect(beaconBody().source).toBe(expected);
+    else expect(waitUntil).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['x-forwarded-for', '203.0.113.7'],
+    ['x-forwarded-for', '203.0.113.9, 203.0.113.7, 10.0.0.1'],
+    ['x-forwarded-for', 'fake, 10.0.0.1'],
+    ['x-forwarded-for', '203.0.113.7, fake'],
+    ['next-router-prefetch', '1'],
+    ['sec-purpose', 'prefetch;prerender'],
+    ['sec-fetch-dest', 'image'],
+    ['rsc', '1'],
+  ])('ignores a non-navigation or a request without ingress IP evidence (%s: %s)', async (name, value) => {
+    const response = await visit('first?utm_source=chatgpt', {[name]: value});
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(response.headers.has('set-cookie')).toBe(false);
+  });
+
+  it('ignores forwarded IP headers outside Railway ingress', async () => {
+    vi.stubEnv('RAILWAY_PROJECT_ID', '');
+    await visit('first?utm_source=chatgpt');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['HEAD', 'POST'])('ignores a tagged %s request', async method => {
+    const response = await visit('first?utm_source=chatgpt', {}, method);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(response.headers.has('set-cookie')).toBe(false);
+  });
+
+  it('carries the tag through the UUID redirect and beacons on the canonical landing', async () => {
+    const response = await visit(`${listing}?utm_source=Claude`);
+    expect(response.headers.get('location')).toBe(`${listenerOrigin}/listings/first?utm_source=claude`);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await visit('first?utm_source=claude');
+    expect(beaconBody().source).toBe('claude');
+  });
+
+  it('does not forward unclassified tag values and preserves duplicate tag exclusion', async () => {
+    const unknown = await visit(`${listing}?utm_source=someone%40example.test`);
+    expect(unknown.headers.get('location')).toBe(`${listenerOrigin}/listings/first`);
+    const duplicate = await visit(`${listing}?utm_source=chatgpt&utm_source=someone%40example.test`);
+    const url = new URL(duplicate.headers.get('location')!);
+    expect(url.searchParams.getAll('utm_source')).toEqual(['', '']);
+    await visit(`first${url.search}`, {referer: 'https://chatgpt.com/'});
+    expect(fetchMock.mock.calls.some(([target]) => target.endsWith('ai-referral-open'))).toBe(false);
+  });
+
+  it('keeps the visit usable when the beacon fails', async () => {
+    fetchMock.mockResolvedValueOnce(Response.json({id: listing})).mockRejectedValueOnce(new Error('unavailable'));
+    const response = await visit('first?utm_source=chatgpt');
+    expect(response.status).toBe(200);
+    expect(response.headers.has('set-cookie')).toBe(false);
+  });
+
+  it.each([
+    () => new Response(null, {status: 503}),
+    () => new Response('broken JSON'),
+    () => Response.json({cookie_value: null}),
+    () => Response.json({cookie_value: 'unsigned'}),
+  ])('continues normally when the beacon supplies no usable cookie (%#)', async beaconResponse => {
+    fetchMock.mockResolvedValueOnce(Response.json({id: listing})).mockImplementationOnce(beaconResponse);
+    const response = await visit('first?utm_source=chatgpt', {cookie: 'aim_ai_ref=previous.value'});
+    expect(response.headers.get('x-middleware-next')).toBe('1');
+    expect(response.headers.has('set-cookie')).toBe(false);
+  });
+
+  it('aborts a slow beacon and lets the listing continue', async () => {
+    fetchMock.mockResolvedValueOnce(Response.json({id: listing})).mockImplementationOnce(
+      (_url, {signal}) => new Promise((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason), {once: true});
+      }),
+    );
+    const response = await visit('first?utm_source=chatgpt');
+    expect(response.headers.get('x-middleware-next')).toBe('1');
+    expect(response.headers.has('set-cookie')).toBe(false);
+    expect(fetchMock.mock.calls[1][1].signal.aborted).toBe(true);
   });
 });

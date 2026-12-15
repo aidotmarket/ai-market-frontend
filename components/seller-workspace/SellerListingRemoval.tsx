@@ -9,6 +9,9 @@ import {
 import {dangerButtonClass, dangerSecondaryButtonClass, primaryButtonClass, secondaryButtonClass} from '@/components/ui/button-styles';
 import {authSessionOwner, subscribeAuthSessionOwner} from '@/lib/auth-session-owner';
 import {authSessionIdentity, useAuthStore} from '@/store/auth';
+import SellerListingPriceSupport from './SellerListingPriceSupport';
+import {publicListingFloorEnabled,publicListingPriceCopy,publicPriceRefusal} from '@/lib/public-listing-price';
+import {useAllAILocale} from '@/components/allai/AllAIContext';
 import {WorkspaceConfirmation} from './WorkspacePanel';
 
 const actionLabel = {hide: 'Hide listing', unhide: 'Unhide listing', withdraw: 'Withdraw listing permanently'};
@@ -19,7 +22,7 @@ const storageGuidance = 'Check your storage connection and make sure the approve
 type Single = {listing: OwnerListing; body: RemovalRequest; pauseOnly?: boolean};
 type Bulk = {listings: OwnerListing[]; body: BulkWithdrawalRequest};
 type Confirmation = Single | Bulk;
-type Failure = {message: string; retry: boolean; uncertain?: boolean; checkout?: boolean; recovery?: boolean};
+type Failure = {message: string; retry: boolean; uncertain?: boolean; checkout?: boolean; recovery?: boolean; priceRefusal?: boolean};
 type Outcome = {listing: OwnerListing; code?: string};
 
 function explainFailure(status?: number, code?: string, message?: string): Failure {
@@ -121,6 +124,7 @@ export default function SellerListingRemoval(props: Props) {
 }
 
 function OwnerListings({active: enabled, onChange, onOpenConfirmation, onRecovery, recoveryPrerequisite, compact, refresh = 0}: Props) {
+  const priceCopy = publicListingPriceCopy[useAllAILocale()];
   const [sameSession] = useState(sessionLifecycle);
   const [rows, setRows] = useState<OwnerListing[] | null>(null);
   const [readError, setReadError] = useState(false);
@@ -248,7 +252,9 @@ function OwnerListings({active: enabled, onChange, onOpenConfirmation, onRecover
       } else if (pause) {
         setNotice('We could not confirm that new sales paused. Try pausing again or contact support.');
       } else {
-        setFailure(explainFailure(status, code, message));
+        const priceRefusal = 'listing' in confirmation && confirmation.body.action === 'unhide'
+          ? publicPriceRefusal(error, priceCopy, 'readOnly') : undefined;
+        setFailure(priceRefusal ? {message: priceRefusal, retry: false, priceRefusal: true} : explainFailure(status, code, message));
       }
     } finally {
       if (mutation.current === request) mutation.current = null;
@@ -287,7 +293,8 @@ function OwnerListings({active: enabled, onChange, onOpenConfirmation, onRecover
         {confirmationListings.map(row => <li key={row.listing_id}>{row.title} ({row.protected_buyer_count} {row.protected_buyer_count === 1 ? 'buyer' : 'buyers'} with protected access)</li>)}
       </ul>}
       {!pauseOnly && <Effects action={action} listings={confirmationListings} />}
-      {failure && <p role="alert" className="text-sm text-red-800">{failure.message}</p>}
+      {action === 'unhide' && publicListingFloorEnabled() && <p className="text-sm text-gray-700">{priceCopy.workspaceResume}</p>}
+      {failure && <p role="alert" className="text-sm text-red-800">{failure.message}{failure.priceRefusal && <SellerListingPriceSupport/>}</p>}
       {failure?.recovery && recovery(true)}
       {failure?.checkout && confirmation && 'listing' in confirmation && confirmation.listing.status === 'published' &&
         <div className="space-y-2">

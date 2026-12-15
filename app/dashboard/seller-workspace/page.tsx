@@ -8,13 +8,17 @@ import { WorkspaceData } from '@/components/seller-workspace/WorkspaceData';
 import SavedWorkspaceData from '@/components/seller-workspace/SavedWorkspaceData';
 import SellerReview from '@/components/seller-workspace/SellerReview';
 import SellerListingRemoval from '@/components/seller-workspace/SellerListingRemoval';
+import {authSessionOwner, isAuthSessionOwner} from '@/lib/auth-session-owner';
+import {authSessionIdentity, useAuthStore} from '@/store/auth';
 import SellerPublications from '@/components/seller-workspace/SellerPublications';
 import ConnectionScopeChoice from '@/components/seller-workspace/ConnectionScopeChoice';
 import R2ConnectionForm from '@/components/seller-workspace/R2ConnectionForm';
 import { StorageProviders } from '@/components/seller-workspace/StorageProviders';
 import SellerListingEditor from '@/components/seller-workspace/SellerListingEditor';
+import SampleAmendmentEditor from '@/components/seller-workspace/SampleAmendmentEditor';
 import SavedListingEditor from '@/components/seller-workspace/SavedListingEditor';
 import VectoraizImport from '@/components/seller-workspace/VectoraizImport';
+import {LIVE_SAMPLE_UNCHANGED_MESSAGE, SAMPLE_AMENDMENTS_DISABLED_MESSAGE, SAMPLE_DRAFT_COPY_REMOVED_MESSAGE} from '@/lib/listing-action-error';
 import {SellerListingDraftProvider} from '@/components/seller-workspace/SellerListingDraftStore';
 import { GuidedListingFlow, StepNext } from '@/components/seller-workspace/GuidedListingFlow';
 import SavedLicenseStep from '@/components/seller-workspace/SavedLicenseStep';
@@ -173,10 +177,59 @@ function CopyValue({
 }
 
 export default function SellerWorkspacePage() {
+  const sessionIdentity = useAuthStore(authSessionIdentity);
   const listingAssistant = useMemo(() => createListingAssistant(), []);
   const [pageState, setPageState] = useState<PageState>('loading');
   const [capabilities, setCapabilities] = useState<SellerWorkspaceCapabilities | null>(null);
   const [view, setView] = useState<WorkspaceView>('storage');
+  const [estateReview, setEstateReview] = useState(false);
+  const [sampleDraftId, setSampleDraftId] = useState<string>();
+  const [returnListingId, setReturnListingId] = useState<string>();
+  const [sampleNotice, setSampleNotice] = useState<'published' | 'disabled' | 'disabled-after-removal'>();
+  useEffect(() => {
+    const readLocation = () => {
+      const id = new URLSearchParams(window.location.search).get('draft_id');
+      setSampleDraftId(id && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id) ? id : undefined);
+      if (id) setView('manage');
+    };
+    readLocation();
+    window.addEventListener('popstate', readLocation);
+    return () => window.removeEventListener('popstate', readLocation);
+  }, []);
+
+  const setAmendmentLocation = (draftId?: string) => {
+    const url = new URL(window.location.href);
+    if (draftId) url.searchParams.set('draft_id', draftId);
+    else url.searchParams.delete('draft_id');
+    if (draftId) window.history.pushState(null, '', url);
+    else window.history.replaceState(null, '', url);
+    setSampleDraftId(draftId);
+  };
+
+  const returnFromAmendment = (listingId?: string, published = false) => {
+    setAmendmentLocation();
+    setView('manage');
+    setReturnListingId(listingId);
+    setPublicationsRefresh(value => value + 1);
+    setOwnerListingsRefresh(value => value + 1);
+    setSampleNotice(published ? 'published' : undefined);
+  };
+
+  const sampleCapabilitiesRead = useRef(0);
+  const refreshSampleCapabilities = useCallback(async () => {
+    const revision = ++sampleCapabilitiesRead.current;
+    const owner = authSessionOwner();
+    try {
+      const current = await getSellerWorkspaceCapabilities();
+      if (mountedRef.current && revision === sampleCapabilitiesRead.current && isAuthSessionOwner(owner)) setCapabilities(current);
+    } catch { /* The existing capability report remains authoritative until the next successful read. */ }
+  }, []);
+  const hideSampleAmendments = (draftCopyRemoved = false) => {
+    if (sampleDraftId) returnFromAmendment();
+    setSampleNotice(draftCopyRemoved ? 'disabled-after-removal' : 'disabled');
+    setCapabilities(current => current ? {...current, sample_amendments: null} : current);
+    void refreshSampleCapabilities();
+  };
   const [r2Form, setR2Form] = useState<{ visit: number; connection: SellerWorkspaceConnection | null }>();
   const r2Visit = useRef(0);
   const setR2Target = (connection: SellerWorkspaceConnection | null | undefined) => {
@@ -189,6 +242,19 @@ export default function SellerWorkspacePage() {
     setR2Form(current => current && current.connection?.id === connection?.id ? current : next);
   };
   const [connections, setConnections] = useState<SellerWorkspaceConnection[]>([]);
+  const connectionRead = useRef(0);
+  const refreshConnections = useCallback(async (signal: AbortSignal) => {
+    const revision = ++connectionRead.current;
+    const owner = authSessionOwner();
+    const listed = await listSellerWorkspaceConnections(signal);
+    signal.throwIfAborted();
+    if (!isAuthSessionOwner(owner) || authSessionIdentity(useAuthStore.getState()) !== sessionIdentity) {
+      throw new Error('SESSION_CHANGED');
+    }
+    if (revision !== connectionRead.current) throw new Error('SOURCE_CONNECTION_CHANGED');
+    setConnections(listed);
+    return listed;
+  }, [sessionIdentity]);
   const [previousExpanded, setPreviousExpanded] = useState(false);
   const { current: currentConnections, previous: previousConnections, groups: previousGroups } = partitionConnections(connections);
   const [authorizationSession, setAuthorizationSession] =
@@ -306,6 +372,22 @@ export default function SellerWorkspacePage() {
       mutationKeysRef.current.clear();
     };
   }, [clearSensitive, gateForActiveSeller, retryKey]);
+
+  useEffect(() => {
+    if (pageState !== 'ready') return;
+    const controller = new AbortController();
+    const onFocus = () => {
+      void refreshSampleCapabilities();
+      if (sampleDraftId) void refreshConnections(controller.signal).catch(() => {
+        // Verification rereads the inventory before it can reopen the editor.
+      });
+    };
+    window.addEventListener('focus', onFocus);
+    return () => {
+      controller.abort();
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [pageState, sampleDraftId, refreshConnections, refreshSampleCapabilities]);
 
   const trustPolicyJSON = useMemo(
     () =>
@@ -618,13 +700,20 @@ export default function SellerWorkspacePage() {
     );
   }
 
-  const [estateReview, setEstateReview] = useState(false);
   const estatePanel = estateReview && ['listing', 'data', 'license', 'review', 'publish'].includes(view);
+  const sampleFilesAvailable = capabilities?.master.enabled === true &&
+    capabilities.samples?.enabled === true && capabilities.samples.status === 'available';
+  const sampleAmendmentsAvailable = sampleFilesAvailable &&
+    capabilities?.sample_amendments?.enabled === true && capabilities.sample_amendments.status === 'available';
+  const showAmendment = workspaceReady && sampleAmendmentsAvailable && !!sampleDraftId;
   const showSavedData = capabilities?.master.enabled && capabilities.sources?.enabled && capabilities.sources.status === 'available';
   const showSavedListing = capabilities?.master.enabled && capabilities.drafts?.enabled && capabilities.drafts.status === 'available';
 
   return (
     <div className="space-y-6">
+    {showAmendment && sampleDraftId && <SampleAmendmentEditor key={`${sessionIdentity}:${sampleDraftId}`} draftId={sampleDraftId}
+      connections={connections} refreshConnections={refreshConnections} onReturn={returnFromAmendment} onDisabled={hideSampleAmendments} />}
+    <div hidden={showAmendment} className="space-y-6">
     {workspaceFallback ?? (
     <SellerListingDraftProvider
       enabled={capabilities?.master.enabled===true&&capabilities?.drafts?.enabled===true&&capabilities.drafts.status==='available'}
@@ -635,14 +724,21 @@ export default function SellerWorkspacePage() {
       <WorkspaceOverview connections={currentConnections} view={view} onViewChange={navigate} />
       <WorkspacePanel active={!estatePanel && view === 'data'} showReloadOnError crashPanel={showSavedData ? 'SavedWorkspaceData' : 'WorkspaceData'}>{showSavedData ? <SavedWorkspaceData connections={connections} enabled={isStorageDiscoveryAvailable(capabilities)} sampleLimits={DEFAULT_SAMPLE_LIMITS} /> : <WorkspaceData connections={connections} enabled={capabilities !== null && isStorageDiscoveryAvailable(capabilities)} />}</WorkspacePanel>
       <WorkspacePanel active={!estatePanel && view === 'license'} showReloadOnError crashPanel="SavedLicenseStep"><SavedLicenseStep /></WorkspacePanel>
-      <WorkspacePanel active={!estatePanel && view === 'publish'}><GuidedPublishStep active={!estatePanel && view === 'publish'} /></WorkspacePanel>
+      <WorkspacePanel active={!estatePanel && view === 'publish'}><GuidedPublishStep active={!estatePanel && view === 'publish'} showSample={sampleFilesAvailable} /></WorkspacePanel>
       <WorkspacePanel active={!estatePanel && view === 'listing'} showReloadOnError crashPanel={showSavedListing ? 'SavedListingEditor' : 'SellerListingEditor'}>{showSavedListing ? <SavedListingEditor active={!estatePanel && view === 'listing'} assistant={capabilities.listing_assistant?.enabled && capabilities.listing_assistant.status === 'available' ? listingAssistant : undefined} /> : <SellerListingEditor active={!estatePanel && view === 'listing'} assistant={capabilities?.master.enabled && capabilities.listing_assistant?.enabled && capabilities.listing_assistant.status === 'available' ? listingAssistant : undefined} />}</WorkspacePanel>
-      <WorkspacePanel active={view === 'manage'}><SellerPublications active={view === 'manage'} refresh={publicationsRefresh}
-        onRefreshOwnerListings={() => setOwnerListingsRefresh(value => value + 1)}
+      <WorkspacePanel active={view === 'manage'}>
+        {sampleNotice && <p role="status" className="mb-3 text-sm text-green-900">
+          {sampleNotice === 'published' ? 'Free sample updated.' : SAMPLE_AMENDMENTS_DISABLED_MESSAGE}
+          {sampleNotice === 'disabled-after-removal' && ` ${SAMPLE_DRAFT_COPY_REMOVED_MESSAGE} ${LIVE_SAMPLE_UNCHANGED_MESSAGE}`}
+        </p>}
+        <SellerPublications active={view === 'manage' && !showAmendment} refresh={publicationsRefresh}
         descriptionEdits={showSavedListing && !!capabilities?.sources?.enabled}
-        sampleConnections={capabilities?.samples?.enabled && capabilities.samples.status === 'available' ? connections : undefined}
+        sampleFilesAvailable={sampleFilesAvailable} sampleAmendmentsAvailable={sampleAmendmentsAvailable}
+        onAmendment={id => {setSampleNotice(undefined);setAmendmentLocation(id);}} onSamplesDisabled={hideSampleAmendments}
+        returnListingId={returnListingId} returnAfterPublication={sampleNotice === 'published'}
+        onRefreshOwnerListings={() => {setOwnerListingsRefresh(value => value + 1);void refreshSampleCapabilities();}}
         enabled={capabilities?.master.enabled === true && capabilities.review?.enabled === true && capabilities.review.status === 'available'} /></WorkspacePanel>
-      <WorkspacePanel active={!estatePanel && view === 'review'}><SellerReview active={!estatePanel && view === 'review'} enabled={capabilities?.master.enabled === true && capabilities.review?.enabled === true && capabilities.review.status === 'available'} /></WorkspacePanel>
+      <WorkspacePanel active={!estatePanel && view === 'review'}><SellerReview active={!estatePanel && view === 'review'} showSample={sampleFilesAvailable} enabled={capabilities?.master.enabled === true && capabilities.review?.enabled === true && capabilities.review.status === 'available'} /></WorkspacePanel>
       <WorkspacePanel active={view === 'storage'}>
       {busyAction!==null&&<p role="status" className="text-sm text-gray-600">A storage connection action is in progress. Other connection actions will be available when it finishes.</p>}
 
@@ -968,6 +1064,7 @@ export default function SellerWorkspacePage() {
         refresh={ownerListingsRefresh} onChange={() => setPublicationsRefresh(value => value + 1)}
         onOpenConfirmation={() => setView('manage')}
         onRecovery={workspaceReady ? navigate : undefined} recoveryPrerequisite={recoveryPrerequisite} />
+    </div>
     </div>
   );
 }

@@ -1,12 +1,13 @@
 import {readEstatePresentation} from '@/api/listingAuthority';
 import EstatePublicListing from './EstatePublicListing';
-import {LISTING_DATA_HEADER, LISTING_UUID, ListingUnavailable} from '@/lib/listing-http-status';
+import {LISTING_UUID, ListingUnavailable} from '@/lib/listing-http-status';
 import CurrentDisplayFreshness from '@/components/listings/CurrentDisplayFreshness';
 import { formatMarketplaceCategoryName } from '@/lib/marketplaceCategories';
 import GeneratedSamplePage from './GeneratedSamplePage';
 import { generatedSampleState, samplePresentation } from '@/lib/generatedSample';
 import PublicSourceReferencePage from './PublicSourceReferencePage';
 import { getListingAvailability } from '@/lib/listingAvailability';
+import { buildListingSummary } from '@/lib/listingSummary';
 import SchemaTable from '@/components/listings/SchemaTable';
 import PublisherCard from '@/components/listings/PublisherCard';
 import {verifyCurrentListing, readPublicLicenseDisplay, CORRECTION_NOTICE} from '@/lib/publicPresentation';
@@ -14,8 +15,7 @@ import { notFound, permanentRedirect } from 'next/navigation';
 import { headers } from 'next/headers';
 import Link from 'next/link';
 import type { Metadata } from 'next';
-import { cache } from 'react';
-import { fetchListingAccessWindowDays, fetchListingVersions, fetchPublicListingDocuments, fetchPublicListing, resolveListingUUID } from '@/lib/api';
+import { fetchListingAccessWindowDays, fetchListingVersions, fetchPublicListingDocuments, resolveListingUUID } from '@/lib/api';
 import {
   formatPrice,
   formatPublishedDate,
@@ -26,30 +26,26 @@ import BuyButton from '@/components/BuyButton';
 import ListingPurchaseAdvisory from '@/components/ListingPurchaseAdvisory';
 import ListingPurchasePanel from '@/components/ListingPurchasePanel';
 import UsdcLargePurchaseRequest from '@/components/UsdcLargePurchaseRequest';
-import InquiryWidget from '@/components/InquiryWidget';
 import ScanFindingsBadge from '@/components/listings/ScanFindingsBadge';
 import BackendListingHtml from '@/components/BackendListingHtml';
 import ListingDocumentation from '@/components/listing/ListingDocumentation';
 import { selectListingDocumentation } from '@/lib/listingDocumentation';
 import FileBreakdown from './FileBreakdown';
-import SampleFiles, { type ListingWithSamples } from './SampleFiles';
+import type { ListingWithSamples } from './SampleFiles';
+import BuyerListingDisplay from '@/components/listings/BuyerListingDisplay';
+import {CurrentSampleFiles, ListingInquiry} from './CurrentSampleFiles';
 import ListingLicenseDisclosure from '@/components/ListingLicenseDisclosure';
 import PrePurchaseLicensor from '@/components/PrePurchaseLicensor';
 import { isListingLicenseDetails } from '@/lib/listingLicense';
+import { fetchListingForRequest, forwardedListing } from './listingRequest';
 
 export const dynamic = 'force-dynamic';
 
 const DATASET_JSONLD_ENABLED = process.env.NEXT_PUBLIC_ENABLE_DATASET_JSONLD !== 'false';
-const fetchListingForRequest = cache(fetchPublicListing);
 
 interface Props {
   params: Promise<{ slug: string }>;
   searchParams?: Promise<{ version?: string | string[] }>;
-}
-
-function forwardedListing(requestHeaders: Headers) {
-  const snapshot = requestHeaders.get(LISTING_DATA_HEADER);
-  return snapshot === null ? undefined : JSON.parse(decodeURIComponent(snapshot));
 }
 
 export async function generateMetadata({ params }: Props): Promise<Metadata> {
@@ -159,7 +155,8 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
 
   const availability = getListingAvailability(listing);
   if (availability.kind === 'public-source-reference') {
-    return <PublicSourceReferencePage listing={listing} reference={availability.reference} documents={await documentsPromise} emitJsonLd={DATASET_JSONLD_ENABLED} breadcrumbHref={breadcrumbHref} />;
+    return <PublicSourceReferencePage listing={listing} reference={availability.reference} documents={await documentsPromise}
+      emitJsonLd={DATASET_JSONLD_ENABLED} breadcrumbHref={breadcrumbHref} />;
   }
 
   const hasActiveScanFindings = listing.scan_findings?.publication_state === 'PUBLISHED';
@@ -189,14 +186,15 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
       accessWindowDays: versions.length > 0 ? await fetchListingAccessWindowDays(listing.id, userAgent) : null,
     })),
   ]);
-  const sampleFiles = listing.sample_files ?? approved?.sample_files;
+  // The legacy Workspace wire uses null with the live set on the approved display.
+  // C4 sends an array, including an explicit empty array when the sample is hidden.
+  const sampleFiles = listing.sample_files === null ? approved?.sample_files : listing.sample_files;
   const {technical, pdf} = selectListingDocumentation(documents);
   const keyFields = atAGlanceSummary?.key_fields;
   const hasSummarySchema = keyFields?.provenance !== 'absent' && Array.isArray(keyFields?.value) && keyFields.value.length > 0;
   const schemaHref = schemaColumns.length ? '#listing-schema' : hasSummarySchema ? '#listing-key-fields' : undefined;
   const documentationHref = technical ? '#technical-documentation' : pdf ? '#listing-documentation' : undefined;
-  const hasPublicSampleFiles = !pendingSellerTerms && sampleFiles?.some((file) => file.state === 'available');
-  const emptyNotice = technical || pdf || hasPublicSampleFiles ? undefined
+  const emptyNotice = technical || pdf ? undefined
     : 'Want to check field names or whether a data dictionary is included? Use Ask a Question before you buy.';
   const hasVersionRows = versions.length > 0;
   const showVersionInventory = hasVersionRows && !pendingSellerTerms && !hidePurchasePanel;
@@ -220,6 +218,8 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
         <span className="text-gray-900">{listing.title}</span>
       </nav>
 
+      <BuyerListingDisplay key={listing.id} slug={listing.slug} initialSummary={atAGlanceSummary} licenseDisplay={currentDisplay}
+        sampleFiles={pendingSellerTerms ? undefined : sampleFiles}>
       <div className="group/listing grid grid-cols-1 lg:grid-cols-3 gap-8">
         {/* Main Content */}
         <div className="min-w-0 lg:col-span-2 space-y-8">
@@ -242,7 +242,9 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
             )}
           </div>
 
-          <BuyerAtAGlance licenseDisplay={currentDisplay} slug={listing.slug} listingId={listing.id} initialSummary={atAGlanceSummary} includeSample={false} hideSampleAvailability={pendingSellerTerms} />
+          <BuyerAtAGlance licenseDisplay={currentDisplay} slug={listing.slug} listingId={listing.id} initialSummary={atAGlanceSummary}
+            listingSummaryText={buildListingSummary(listing) || 'Listing summary unavailable.'}
+            includeSample={false} hideSampleAvailability={pendingSellerTerms} />
 
           {approved ? <>
             {approved.approved_display_html != null && (
@@ -308,7 +310,7 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
           </div>}
           {listing.license_provenance && <p className="text-sm text-gray-600">seller previously indicated: {listing.license_provenance}</p>}
 
-          {!pendingSellerTerms && <SampleFiles files={sampleFiles} />}
+          {!pendingSellerTerms && <CurrentSampleFiles />}
 
           {/* Schema Info */}
           {(rowCount != null || schemaColumns.length > 0) && (
@@ -330,13 +332,13 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
 
         {/* Sidebar */}
         <div className="min-w-0 space-y-6">
-          <InquiryWidget
+          <ListingInquiry
             listingId={listing.id}
             listingSlug={listing.slug}
             listingTitle={listing.title}
             schemaHref={schemaHref}
             documentationHref={documentationHref}
-            sampleHref={hasPublicSampleFiles ? '#listing-sample-files' : pendingSellerTerms ? undefined : '#listing-sample-preview'}
+            showSample={!pendingSellerTerms}
           />
 
           {/* Price card */}
@@ -418,6 +420,7 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
           </div>
         </div>
       </div>
+      </BuyerListingDisplay>
     </div>
     </CurrentDisplayFreshness>
   );

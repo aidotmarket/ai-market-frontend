@@ -40,10 +40,42 @@ beforeEach(() => {
   api.saveSource.mockResolvedValue({ type: 'gateway', gateway_id: 'gateway-1', file_ids: [file.file_id] });
   useAuthStore.setState({ hydrated: true, isAuthenticated: true, isLoading: false });
 });
-afterEach(() => { cleanup(); vi.useRealTimers(); });
+afterEach(() => { cleanup(); vi.unstubAllEnvs(); vi.useRealTimers(); });
 async function ready() { render(<GatewayPage />); await screen.findByText('Test gateway', { selector: 'h1' }); }
 
 const describedFile = { ...file, offerable: true, description: { ...file.description, state: 'described' as const, row_count: 2, columns: [{ name: 'safe', type: 'integer', null_rate_pct: 0, distinct_bucket: '2-10' }] } };
+
+it.each([undefined, 'false', 'true'].flatMap(flag => [
+  { flag, entered: '99,50', amount: 99.5 },
+  { flag, entered: '1000000.00', amount: 1_000_000 },
+]))('retains invalid gateway prices and submits $entered as $amount with flag $flag', async ({ flag, entered, amount }) => {
+  vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', flag);
+  api.files.mockResolvedValue({ files: [describedFile], next_cursor: null });
+  await ready();
+  fireEvent.click(screen.getByLabelText(`Select ${describedFile.display_name}`));
+  fireEvent.click(screen.getByRole('button', { name: 'Create listing' }));
+  fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Safe data' } });
+  fireEvent.change(screen.getByLabelText('Description'), { target: { value: 'A useful data set' } });
+  const price = screen.getByLabelText<HTMLInputElement>(/^Price/);
+  const create = screen.getByRole('button', { name: 'Create draft' });
+  for (const value of ['99,', '1,000', '1,000.00', '250.001']) {
+    fireEvent.change(price, { target: { value } });
+    fireEvent.click(create);
+    expect(api.createDraft).not.toHaveBeenCalled();
+    expect(price.value).toBe(value);
+    expect(price.getAttribute('aria-invalid')).toBe('true');
+    const guidance = screen.getByRole('alert');
+    expect(price.getAttribute('aria-describedby')).toBe(guidance.id);
+    expect(guidance.textContent).toContain('Use a dot or comma');
+    expect(guidance.textContent).not.toContain('$999,999.99');
+    expect(guidance.textContent?.includes('Enter 0 for a free listing.')).toBe(flag !== 'true');
+  }
+  fireEvent.change(price, { target: { value: entered } });
+  fireEvent.click(create);
+  await waitFor(() => expect(api.push).toHaveBeenCalledWith('/dashboard/listings/listing-1/edit'));
+  expect(api.createDraft).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ price: amount }));
+  expect(price.value).toBe(entered);
+});
 
 it('creates a raw draft from selected offerable files, saves its source, then opens the editor', async () => {
   const second = { ...describedFile, file_id: 'second', display_name: 'second.csv', description: { ...describedFile.description, row_count: 3 } };
@@ -61,6 +93,56 @@ it('creates a raw draft from selected offerable files, saves its source, then op
   expect(api.saveSource).toHaveBeenCalledWith('listing-1', { type: 'gateway', gateway_id: 'gateway-1', file_ids: [describedFile.file_id, 'second'] });
   expect(api.createDraft.mock.invocationCallOrder[0]).toBeLessThan(api.saveSource.mock.invocationCallOrder[0]);
   expect(api.saveSource.mock.invocationCallOrder[0]).toBeLessThan(api.push.mock.invocationCallOrder[0]);
+});
+
+it.each([
+  { value: '0', price: 0, privateNotice: true },
+  { value: '10', price: undefined, privateNotice: false },
+  { value: '25', price: 25, privateNotice: true },
+  { value: '249.99', price: 249.99, privateNotice: true },
+  { value: '250', price: 250, privateNotice: false },
+])('uses draft admission for gateway guidance and submission at $$value', async ({ value, price, privateNotice }) => {
+  vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', 'true');
+  api.files.mockResolvedValue({files:[describedFile], next_cursor:null});
+  await ready();
+  fireEvent.click(screen.getByLabelText(`Select ${describedFile.display_name}`));
+  fireEvent.click(screen.getByRole('button', {name:'Create listing'}));
+  fireEvent.change(screen.getByLabelText('Title'), {target:{value:'Safe data'}});
+  fireEvent.change(screen.getByLabelText('Description'), {target:{value:'A useful data set'}});
+  const field = screen.getByLabelText<HTMLInputElement>('Price (USD)');
+  fireEvent.change(field, {target:{value}});
+  expect(!!screen.queryByText(/save this price in a private draft/)).toBe(privateNotice);
+  fireEvent.click(screen.getByRole('button', {name:'Create draft'}));
+  if (price === undefined) {
+    expect(screen.getByRole('alert').textContent).toContain('Enter 0 or at least US$25 for this private draft');
+    expect(api.createDraft).not.toHaveBeenCalled();
+    expect(field.value).toBe(value);
+    return;
+  }
+  await waitFor(() => expect(api.push).toHaveBeenCalledWith('/dashboard/listings/listing-1/edit'));
+  expect(api.createDraft).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ price }));
+});
+
+it('preserves the entered draft amount when the writer refuses an invalid USD price', async () => {
+  vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', 'true');
+  api.files.mockResolvedValue({ files: [describedFile], next_cursor: null });
+  api.createDraft.mockRejectedValueOnce({ response: { status: 422, data: { detail: {
+    code: 'public_price_invalid', field: 'price', currency: 'USD', minimum_cents: 25000,
+    message: 'Enter a valid USD price with at most two decimal places.',
+  } } } });
+  await ready();
+  fireEvent.click(screen.getByLabelText(`Select ${describedFile.display_name}`));
+  fireEvent.click(screen.getByRole('button', { name: 'Create listing' }));
+  fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Safe data' } });
+  fireEvent.change(screen.getByLabelText('Description'), { target: { value: 'A useful data set' } });
+  const price = screen.getByLabelText<HTMLInputElement>('Price (USD)');
+  fireEvent.change(price, { target: { value: '25,50' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Create draft' }));
+  expect((await screen.findByRole('alert')).textContent).toContain('Use a dot or comma');
+  expect(price.value).toBe('25,50');
+  expect(price.getAttribute('aria-invalid')).toBe('true');
+  expect(api.saveSource).not.toHaveBeenCalled();
+  expect(api.push).not.toHaveBeenCalled();
 });
 
 it.each([

@@ -67,9 +67,13 @@ export function summaryLicenseDisplay(value: unknown): LicenseDisplay | null {
 
 // A public display overlay never changes the original seller-approved evidence.
 // Seller previews omit licenseDisplay and retain the original summary.
-export default function AtAGlance({summary, licenseDisplay}: {summary?: ListingSummary | null; licenseDisplay?: LicenseDisplay | null}) {
+export default function AtAGlance({summary, licenseDisplay, listingSummaryText}: {
+  summary?: ListingSummary | null;
+  licenseDisplay?: LicenseDisplay | null;
+  listingSummaryText?: string;
+}) {
   const currentDisplay = summaryLicenseDisplay(licenseDisplay);
-  if (!hasSupportedSummaryFields(summary) && !currentDisplay) return null;
+  if (!listingSummaryText && !hasSupportedSummaryFields(summary) && !currentDisplay) return null;
   const rawDescriptions = summary?.field_descriptions?.provenance === 'absent' ? [] : summary?.field_descriptions?.value;
   const descriptions = (Array.isArray(rawDescriptions) ? rawDescriptions : []).map(detail => ({
     name: typeof detail?.name === 'string' || typeof detail?.name === 'number' ? String(detail.name) : '',
@@ -78,6 +82,7 @@ export default function AtAGlance({summary, licenseDisplay}: {summary?: ListingS
   }));
   return <section aria-label="At a glance" className="min-w-0 space-y-4 rounded-xl border border-gray-200 bg-white p-5 break-words">
     <h2 className="text-lg font-semibold text-gray-900">At a glance</h2>
+    {listingSummaryText && <p id="listing-summary" className="max-w-prose text-sm leading-6 text-gray-600">{listingSummaryText}</p>}
     {summaryFields.map(([key, label]) => {
       const field = summary?.[key] as SummaryField<unknown> | null | undefined;
       const correction = key === 'license' ? currentDisplay : null;

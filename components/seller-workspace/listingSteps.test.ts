@@ -1,9 +1,10 @@
-import {describe,it,expect} from 'vitest';
+import {afterEach,describe,it,expect,vi} from 'vitest';
 import {listingSteps,PRICE_REASON} from './listingSteps';
 import {createStandardSelection} from '@/api/listingLicenses';
 import type {SellerWorkspaceConnection} from '@/api/sellerWorkspace';
 import type {ListingReview} from '@/api/sellerListingReview';
 import type {PublicationReceipt} from '@/api/sellerListingPublication';
+afterEach(() => vi.unstubAllEnvs());
 const source={version:2,connection_current:true,content:{connection_id:'c',connection_version:1,version_mode:'current' as const,objects:[{key:'sales.csv',etag:'e',size:10,version_id:null}]}};
 const draft={version:3,updated_at:'2026-10-01T00:00:00Z',content:{brief:'Sales',title:'Sales',description:'Weekly sales',description_source_version:2,category:'financial-data',tags:'sales',price:'25',license:'Legacy',license_selection:{...createStandardSelection(),seller_acceptance:{signer_name:'Max Seller',signer_title:'Owner',authority_confirmed:true}}}};
 const review={draft_version:3,source_version:2,missing_fields:[],approval:{id:'a'}} as unknown as ListingReview;
@@ -29,4 +30,23 @@ describe('guided listing saved progress',()=>{
  it('ignores approval for another draft or source',()=>{expect(listingSteps({...base,review:{...review,draft_version:2}})[4].state).not.toBe('done');expect(listingSteps({...base,review:{...review,source_version:1}})[4].state).not.toBe('done');});
  it('withdraws progress while unsaved file, licence or listing edits remain',()=>{expect(listingSteps({...base,pending:true,review})[1].state).not.toBe('done');expect(listingSteps({...base,licenceDirty:true,review})[2].state).not.toBe('done');expect(listingSteps({...base,reviewReason:'Save your changes.',review})[4].state).not.toBe('done');});
  it('rejects a replaced connection even before the source is reloaded',()=>{expect(listingSteps({...base,connections:[{id:'c',version:2,status:'verified'} as SellerWorkspaceConnection]})[1].state).not.toBe('done');});
+});
+
+it('keeps draft and review progress while gating first publication at the public floor', () => {
+  vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', 'true');
+  const steps = (price: string, baseVersion?: string, publication?: PublicationReceipt) => listingSteps({
+    ...base, review, publication: publication ?? null,
+    draft: {...draft, base_listing_version_id: baseVersion, content: {...draft.content, price}},
+  });
+  const pending = steps('249.99');
+  expect(pending[3].state).toBe('done');
+  expect(pending[4].state).toBe('done');
+  expect(pending[5]).toMatchObject({state: 'blocked', reason: expect.stringContaining('US$250')});
+  expect(steps('250.00')[5].state).toBe('current');
+  expect(steps('0')[4].state).toBe('done');
+  expect(steps('0')[5].state).toBe('blocked');
+  expect(steps('249.99', 'prior-live-version')[5].state).toBe('current');
+  expect(steps('249.99', undefined, {approval_id: 'a'} as PublicationReceipt)[5].state).toBe('done');
+  vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', 'false');
+  expect(steps('249.99')[5].state).toBe('current');
 });

@@ -1,6 +1,6 @@
 'use client';
 import {DescribeListingAction} from './GuidedListingFlow';
-import {listingDraftError} from '@/lib/listing-action-error';
+import {listingDraftError,sampleAmendmentError,sampleAmendmentErrorCode,LIVE_SAMPLE_UNCHANGED_MESSAGE,SAMPLE_DRAFT_COPY_REMOVED_MESSAGE} from '@/lib/listing-action-error';
 import {authorityCode} from '@/lib/vectoraizHandoff';
 
 import { useEffect, useMemo, useRef, useState } from 'react';
@@ -102,18 +102,53 @@ export const SAMPLE_REFUSALS:Record<string,string>={
   sample_size_out_of_range:'This file is larger than the per-file sample limit. Choose a smaller file, or continue without a sample.',
   SAMPLE_UPLOAD_RATE:'Too many sample uploads were started. Please wait and try again.',
 };
+const EARLIER_SAMPLE_REMOVED_SUFFIX = '. The earlier sample file was removed.';
+
 export function sampleUploadRefusal(detail:unknown) {
   const raw=typeof detail==='string'?detail:'';
-  const bound=raw.match(/^(SAMPLE_[A-Z_]+)/)?.[1];
-  const indexed=raw.match(/^index \d+: (.+)$/)?.[1];
-  const key=bound ?? indexed ?? raw;
-  const code=Object.hasOwn(SAMPLE_REFUSALS,key)?(bound ?? (indexed ? raw : key)):'sample_upload_refused';
-  return {code,copy:SAMPLE_REFUSALS[key] ?? 'The sample upload was refused. Check the saved file and try again.'};
+  const removed = raw.endsWith(EARLIER_SAMPLE_REMOVED_SUFFIX);
+  const reason = removed ? raw.slice(0, -EARLIER_SAMPLE_REMOVED_SUFFIX.length) : raw;
+  const bound = reason.match(/^(SAMPLE_[A-Z_]+)/)?.[1];
+  const indexed = reason.match(/^index \d+: (.+)$/)?.[1];
+  const key = bound ?? indexed ?? reason;
+  const recognized = Object.hasOwn(SAMPLE_REFUSALS, key);
+  const code = recognized ? key : 'sample_upload_refused';
+  const copy = removed && key === 'sample_upload_refused' ? 'This repeated upload was previously refused.'
+    : recognized ? SAMPLE_REFUSALS[key] : 'The sample upload was refused. Check the saved file and try again.';
+  const disabled = reason === 'Not Found' || reason.toLowerCase() === 'sample_amendment_disabled';
+  return {code, copy, removed, disabled};
 }
 
-export function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVersion,draftId,sampleFilesAvailable,initialSampleIndices,
-  onSaveSampleSelection,onVisibleSampleSelectionChange,sampleLimits,samplesOnly=false,onUploadPending,onSampleUploadFailure }: { connection: SellerWorkspaceConnection; initialSelection?: WorkspaceObject[]; onSaveSelection?: SaveSelection;
-  sourceVersion?:number;draftId?:string;sampleFilesAvailable:boolean;initialSampleIndices:number[];onSaveSampleSelection?:SaveSampleSelection;onVisibleSampleSelectionChange?:(indices:number[]|null)=>void;sampleLimits:SampleLimits;samplesOnly?:boolean;onUploadPending?:(pending:boolean)=>void;onSampleUploadFailure?:(error:unknown)=>void }) {
+type AmendmentSampleControls = {
+  draftId: string;
+  onBusyChange: (busy: boolean) => void;
+  onSelectExisting: (indices: number[]) => Promise<void>;
+  onUploaded: (index: number) => Promise<void>;
+  onUploadNeedsReload: (index: number) => void;
+  onSourceChanged: () => void;
+  onDisabled: (draftCopyRemoved?: boolean) => void;
+};
+
+export function FrozenWorkspaceSampleSelection({connection, source, indices, uploadedIndices, onSave, onVisibleChange, controls}: {
+  connection: SellerWorkspaceConnection;
+  source: SourceRead;
+  indices: number[];
+  uploadedIndices: number[];
+  onSave: SaveSampleSelection;
+  onVisibleChange: (indices: number[] | null) => void;
+  controls: AmendmentSampleControls;
+}) {
+  const objects = useMemo<WorkspaceObject[]>(() =>
+    source.content.objects.map(item => ({...item, last_modified: '', format_candidate: 'unknown'})), [source]);
+  const initialIndices = useRef(indices);
+  return <ObjectBrowser connection={connection} initialSelection={objects} sourceVersion={source.version}
+    sampleFilesAvailable initialSampleIndices={initialIndices.current} initialUploadedIndices={uploadedIndices} onSaveSampleSelection={onSave}
+    onVisibleSampleSelectionChange={onVisibleChange} sampleLimits={DEFAULT_LIMITS} amendment={controls} />;
+}
+
+function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVersion,draftId,sampleFilesAvailable,initialSampleIndices,
+  onSaveSampleSelection,onVisibleSampleSelectionChange,sampleLimits,amendment,initialUploadedIndices=initialSampleIndices }: { connection: SellerWorkspaceConnection; initialSelection?: WorkspaceObject[]; onSaveSelection?: SaveSelection;
+  sourceVersion?:number;draftId?:string;sampleFilesAvailable:boolean;initialSampleIndices:number[];initialUploadedIndices?:number[];onSaveSampleSelection?:SaveSampleSelection;onVisibleSampleSelectionChange?:(indices:number[]|null)=>void;sampleLimits:SampleLimits;amendment?:AmendmentSampleControls }) {
   const flow=useListingFlow();
   const initial = useRef(initialSelection ?? []);
   const [savedSelection, setSavedSelection] = useState(JSON.stringify((initialSelection ?? []).map(objectIdentity)));
@@ -134,7 +169,6 @@ export function ObjectBrowser({ connection, initialSelection, onSaveSelection,so
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(false);
   const [query, setQuery] = useState('');
-  const [sampleRowsLimit, setSampleRowsLimit] = useState(50);
   const [selected, setSelected] = useState<WorkspaceObject[]>(initial.current);
   const [retry, setRetry] = useState(0);
   const mounted = useRef(true);
@@ -145,27 +179,35 @@ export function ObjectBrowser({ connection, initialSelection, onSaveSelection,so
   const sampleIndicesRef=useRef(sampleIndices);
   const initialSampleSignature=JSON.stringify(initialSampleIndices);
   const initialSelectionLength=initialSelection?.length??0;
-  const persistedRows=()=>Object.fromEntries(initialSampleIndices.map(index=>[index,{progress:100,uploaded:true,error:null}]));
+  const persistedRows=()=>Object.fromEntries(initialUploadedIndices.map(index=>[index,{progress:100,uploaded:true,error:null}]));
   const [sampleRows,setSampleRows]=useState<Record<number,SampleRow>>(persistedRows);
   const sampleRowsRef=useRef(sampleRows);
   const confirmedSampleIndices=useRef(initialSampleIndices);
   const sourceVersionRef=useRef(sourceVersion);
   const saveSampleSelectionRef=useRef(onSaveSampleSelection);
+  const [sampleBusy,setSampleBusy]=useState(false);
+  const sampleBusyRef=useRef(false);
+  const frozen=!!amendment;
   const [sampleAlreadyPublished,setSampleAlreadyPublished]=useState(false);
   const [sampleError,setSampleError]=useState<string|null>(null);
+  const [sampleSaveDeferred, setSampleSaveDeferred] = useState(false);
   useEffect(()=>{sampleIndicesRef.current=sampleIndices;},[sampleIndices]);
   useEffect(()=>{sampleRowsRef.current=sampleRows;},[sampleRows]);
   useEffect(()=>{saveSampleSelectionRef.current=onSaveSampleSelection;},[onSaveSampleSelection]);
-  useEffect(()=>{onVisibleSampleSelectionChange?.(sampleIndices);return()=>onVisibleSampleSelectionChange?.(null);},[sampleIndices,onVisibleSampleSelectionChange]);
-  useEffect(()=>{
-    const next=(JSON.parse(initialSampleSignature) as number[]).filter(index=>index>=0&&index<initialSelectionLength);
-    const pending=samplesOnly ? sampleIndicesRef.current.filter(index=>!confirmedSampleIndices.current.includes(index)) : [];
-    confirmedSampleIndices.current=next;
-    const visible=[...new Set([...next,...pending])].sort((a,b)=>a-b);
-    sampleIndicesRef.current=visible;
-    setSampleIndices(visible);
-    setSampleRows(rows=>({...rows,...Object.fromEntries(next.map(index=>[index,{progress:100,uploaded:true,error:null}]))}));
-  },[initialSampleSignature,initialSelectionLength,samplesOnly]);
+  useEffect(() => {
+    if (!frozen) return;
+    setSampleRows(rows => {
+      const verified = initialUploadedIndices.filter(index => !rows[index]?.uploaded);
+      if (!verified.length) return rows;
+      return {...rows, ...Object.fromEntries(verified.map(index => [index, {progress: 100, uploaded: true, error: null}]))};
+    });
+  }, [frozen, initialUploadedIndices]);
+  const selectionReady = !amendment || sampleIndices.every(index => sampleRows[index]?.uploaded);
+  useEffect(() => {
+    onVisibleSampleSelectionChange?.(selectionReady ? sampleIndices : null);
+    return () => onVisibleSampleSelectionChange?.(null);
+  }, [sampleIndices, selectionReady, onVisibleSampleSelectionChange]);
+  useEffect(()=>{const next=(JSON.parse(initialSampleSignature) as number[]).filter(index=>index>=0&&index<initialSelectionLength);confirmedSampleIndices.current=next;sampleIndicesRef.current=next;setSampleIndices(next);if (!frozen) setSampleRows(rows=>({...rows,...Object.fromEntries(next.map(index=>[index,{progress:100,uploaded:true,error:null}]))}));},[initialSampleSignature,initialSelectionLength,frozen]);
   useEffect(()=>{
     const previous=sourceVersionRef.current;sourceVersionRef.current=sourceVersion;
     if(previous===undefined||sourceVersion===undefined||previous===sourceVersion)return;
@@ -175,8 +217,7 @@ export function ObjectBrowser({ connection, initialSelection, onSaveSelection,so
   useEffect(() => {
     let cancelled = false;
     mounted.current = true;
-    if (samplesOnly) {
-      setObjects(initial.current);
+    if (frozen) {
       setLoading(false);
       return () => { mounted.current = false; };
     }
@@ -189,7 +230,7 @@ export function ObjectBrowser({ connection, initialSelection, onSaveSelection,so
       .catch(() => { if (!cancelled) setError(true); })
       .finally(() => { if (!cancelled) setLoading(false); });
     return () => { cancelled = true; mounted.current = false; };
-  }, [connection.id, connection.prefix, retry, samplesOnly]);
+  }, [connection.id, connection.prefix, retry, frozen]);
 
   const loadMore = async () => {
     if (!cursor || pending.current) return;
@@ -214,7 +255,7 @@ export function ObjectBrowser({ connection, initialSelection, onSaveSelection,so
   const selectionBytes=useMemo(()=>selected.reduce((sum,item)=>sum+item.size,0),[selected]);
   useEffect(()=>setSelectionPage(0),[selected]);
   const flowRef=useRef(flow);flowRef.current=flow;
-  useEffect(()=>{if(!samplesOnly)flowRef.current?.setFilesDirty(selectionSnapshot!==savedSelection);},[selectionSnapshot,savedSelection,samplesOnly]);
+  useEffect(()=>{if(!frozen)flowRef.current?.setFilesDirty(selectionSnapshot!==savedSelection);},[selectionSnapshot,savedSelection,frozen]);
   const saveSelection = async (movingOn = false) => {
     if (!onSaveSelection || saving.current || resolvingRef.current || selected.length === 0 || (!movingOn && confirmation !== selectionSnapshot)) return false;
     saving.current = true; setSavingSelection(true); setSelectionError(null);
@@ -249,27 +290,94 @@ export function ObjectBrowser({ connection, initialSelection, onSaveSelection,so
     }catch(failure){if(mounted.current)setSelectionError(failure instanceof FolderRequestError?`We couldn't read your storage after checking ${failure.progress.files.toLocaleString('en')} files (${formatBytes(failure.progress.bytes)}): ${failure.message}. No partial folder has been added. Try again.`:failure instanceof FolderSelectionError?failure.message:'The entire folder could not be checked. No partial folder has been added. Try again.');}
     finally{resolvingRef.current=false;if(mounted.current)setResolving(false);}
   };
-  const matchingObjects = objects.filter((object) => object.key.toLowerCase().includes(query.toLowerCase()));
-  const filtered = samplesOnly ? matchingObjects.slice(0, sampleRowsLimit) : matchingObjects;
+  const matching = (frozen ? initialSelection ?? [] : objects).filter(object => object.key.toLowerCase().includes(query.toLowerCase()));
+  const filtered = frozen ? matching.slice(selectionPage * 50, (selectionPage + 1) * 50) : matching;
   const toggleSelection = (object: WorkspaceObject) => {
     setConfirmation(null);setSelectedFolders([]);
     setSelected((current) => current.some((item) => objectIdentity(item) === objectIdentity(object))
       ? current.filter((item) => objectIdentity(item) !== objectIdentity(object))
       : current.length < MAX_SELECTION_FILES ? [...current, object] : current);
   };
-  const rollbackSampleIndices=()=>{const confirmed=[...confirmedSampleIndices.current];sampleIndicesRef.current=confirmed;setSampleIndices(confirmed);setSampleRows(rows=>Object.fromEntries(Object.entries(rows).filter(([index])=>confirmed.includes(Number(index)))));};
-  const saveSampleIndices=async(indices:number[],targetId?:string,uploadedIndex?:number)=>{
+  const rollbackSampleIndices=()=>{const confirmed=[...confirmedSampleIndices.current];sampleIndicesRef.current=confirmed;setSampleIndices(confirmed);if (!frozen) setSampleRows(rows=>Object.fromEntries(Object.entries(rows).filter(([index])=>confirmed.includes(Number(index)))));};
+  const saveSampleIndices=async(indices:number[])=>{
     const save=saveSampleSelectionRef.current;if(!save)return;
     setSampleError(null);
-    try{
-      if(uploadedIndex!==undefined) await save(indices,targetId,uploadedIndex);
-      else await save(indices,...(targetId?[targetId]:[]));
+    try {
+      await (draftId && !amendment ? save(indices, draftId) : save(indices));
+      if (amendment) confirmedSampleIndices.current = indices;
+      setSampleSaveDeferred(false);
     }
-    catch(failure){if(mounted.current){const draftFailure=listingDraftError(failure);setSampleAlreadyPublished(draftFailure?.alreadyPublished??false);rollbackSampleIndices();setSampleError(draftFailure?.message??'Your sample choice could not be saved. Your last saved choice was restored and the uploaded copy remains private. Choose the sample again to retry.');}throw new Error('sample_selection_save_failed');}
+    catch (failure) {
+      if (mounted.current) {
+        const code = sampleAmendmentErrorCode(failure);
+        // The draft endpoint uses the same conflict response for an unresolved
+        // set and a concurrent edit. Keep the local choices, with review
+        // blocked until the server accepts the complete set.
+        if (amendment && axios.isAxiosError(failure) && failure.response?.status === 409 &&
+            (code === 'draft changed. reload the saved draft before saving again.' ||
+              code === 'draft_conflict' || code === 'sample_selection_changed') &&
+            indices.some(index => !sampleRowsRef.current[index]?.uploaded)) {
+          setSampleSaveDeferred(true);
+          return;
+        }
+        const draftFailure = listingDraftError(failure);
+        const fallback = 'Your sample choice could not be saved. Your last saved choice was restored and the uploaded copy remains private. Choose the sample again to retry.';
+        setSampleAlreadyPublished(!amendment && (draftFailure?.alreadyPublished ?? false));
+        rollbackSampleIndices();
+        setSampleError(amendment ? sampleAmendmentError(failure, fallback) : draftFailure?.message ?? fallback);
+        if (sampleAmendmentErrorCode(failure) === 'sample_amendment_disabled') amendment?.onDisabled();
+      }
+      throw new Error('sample_selection_save_failed');
+    }
+  };
+  const setAmendmentBusy=(busy:boolean)=>{
+    if (!amendment) return;
+    sampleBusyRef.current=busy;
+    setSampleBusy(busy);
+    amendment.onBusyChange(busy);
+  };
+  const selectExistingSample = async (index: number) => {
+    if (!amendment || sampleBusyRef.current || confirmedSampleIndices.current.includes(index) ||
+        !sampleIndicesRef.current.includes(index)) return;
+    // Validate this file alongside the saved members. Other local choices
+    // stay in the editor until the seller explicitly saves them.
+    const next = [...confirmedSampleIndices.current, index].sort((a, b) => a - b);
+    setAmendmentBusy(true);
+    setSampleError(null);
+    try {
+      await amendment.onSelectExisting(next);
+      if (!mounted.current) return;
+      confirmedSampleIndices.current = next;
+    } catch (failure) {
+      if (!mounted.current) return;
+      const code = sampleAmendmentErrorCode(failure);
+      const fallback = 'We could not confirm an existing file for this choice. You can upload a local copy. If the draft changed, reload it before saving again.';
+      setSampleError(code === 'sample_selection_changed' ? fallback : sampleAmendmentError(failure, fallback));
+      if (code === 'sample_amendment_disabled') amendment.onDisabled();
+    } finally {
+      if (mounted.current) setAmendmentBusy(false);
+    }
+  };
+  // Keep selected draft indices until the seller explicitly removes them.
+  // The backend can verify retained assets even when the owner review cannot
+  // resolve a connector proposal as a whole.
+  const persistableSampleIndices = (indices: number[]) => indices.filter(index =>
+    sampleRowsRef.current[index]?.uploaded ||
+    (amendment && confirmedSampleIndices.current.includes(index)));
+  const saveAmendmentSelection = (indices: number[]) => {
+    setAmendmentBusy(true);
+    void saveSampleIndices(persistableSampleIndices(indices))
+      .catch(() => undefined).finally(() => { if (mounted.current) setAmendmentBusy(false); });
   };
   const toggleSample=(index:number)=>{
+    if (sampleBusyRef.current) return;
     const active=sampleIndicesRef.current.includes(index);
-    if(active){const next=sampleIndicesRef.current.filter(value=>value!==index);sampleIndicesRef.current=next;setSampleIndices(next);void saveSampleIndices(next.filter(value=>sampleRowsRef.current[value]?.uploaded)).catch(()=>undefined);return;}
+    if(active){
+      const next=sampleIndicesRef.current.filter(value=>value!==index);
+      sampleIndicesRef.current=next;setSampleIndices(next);
+      saveAmendmentSelection(next);
+      return;
+    }
     const item=initialSelection![index];
     let refusal:string|null=null;
     if(sampleIndicesRef.current.length>=sampleLimits.max_files)refusal='SAMPLE_MAX_FILES';
@@ -277,67 +385,109 @@ export function ObjectBrowser({ connection, initialSelection, onSaveSelection,so
     else if(sampleIndicesRef.current.reduce((sum,value)=>sum+initialSelection![value].size,0)+item.size>sampleLimits.max_total_bytes)refusal='SAMPLE_MAX_TOTAL_BYTES';
     if(refusal){const message=sampleUploadRefusal(refusal);setSampleError(message.copy);return;}
     const next=[...sampleIndicesRef.current,index].sort((a,b)=>a-b);sampleIndicesRef.current=next;
-    setSampleError(null);setSampleIndices(next);setSampleRows(rows=>({...rows,[index]:{progress:0,uploaded:false,error:null}}));
+    setSampleError(null);setSampleIndices(next);
+    if (amendment && (sampleRowsRef.current[index]?.uploaded || confirmedSampleIndices.current.includes(index))) {
+      saveAmendmentSelection(next);
+    } else {
+      setSampleRows(rows=>({...rows,[index]:{progress:0,uploaded:false,error:null}}));
+    }
   };
-  const uploads = useRef(0);
   const uploadSample=async(index:number,file:File)=>{
-    const uploadEpoch=sourceVersionRef.current;if(uploadEpoch===undefined)return;
+    const uploadEpoch=sourceVersionRef.current;
+    if(uploadEpoch===undefined || sampleBusyRef.current)return;
+    const previouslySaved = !!sampleRowsRef.current[index]?.uploaded;
+    setAmendmentBusy(true);
     setSampleRows(rows=>({...rows,[index]:{progress:0,uploaded:false,error:null}}));
-    uploads.current += 1;
-    onUploadPending?.(true);
+    let uploadConfirmed = false;
     try{
       await uploadWorkspaceSample(connection.id,uploadEpoch,index,file,createIdempotencyKey('sample-upload'),(loaded,total)=>{
         if(mounted.current&&sourceVersionRef.current===uploadEpoch)setSampleRows(rows=>({...rows,[index]:{...rows[index],progress:total?Math.min(100,Math.round(loaded/total*100)):0}}));
-      },draftId);
+      }, amendment?.draftId ?? draftId);
+      uploadConfirmed = true;
       if(!mounted.current||sourceVersionRef.current!==uploadEpoch)return;
+      await amendment?.onUploaded(index);
+      if(!mounted.current)return;
       const uploaded={progress:100,uploaded:true,error:null};sampleRowsRef.current={...sampleRowsRef.current,[index]:uploaded};setSampleRows(sampleRowsRef.current);
-      const persisted=sampleIndicesRef.current.filter(value=>sampleRowsRef.current[value]?.uploaded).sort((a,b)=>a-b);
-      await saveSampleIndices(persisted,draftId,samplesOnly ? index : undefined);
+      const persisted=persistableSampleIndices(sampleIndicesRef.current).sort((a,b)=>a-b);
+      await saveSampleIndices(persisted);
     }catch(failure){
       if(!mounted.current||sourceVersionRef.current!==uploadEpoch)return;
-      const response=axios.isAxiosError(failure)?failure.response:undefined;
-      const detail=response?.data?.detail;
-      if (failure instanceof Error && failure.message==='sample_selection_save_failed' && samplesOnly) return;
-      onSampleUploadFailure?.(failure);
-      // The shared connection 404 also covers lineage and session scope failures.
-      if(response?.status===404&&detail!=='Sample source not found'){
+      const response = axios.isAxiosError(failure) ? failure.response : undefined;
+      const detail = response?.data?.detail;
+      const refusal = sampleUploadRefusal(detail);
+      const removed = !uploadConfirmed && refusal.removed;
+      const uploadNotFound = !uploadConfirmed && response?.status === 404;
+      if (amendment && uploadNotFound && detail === 'Sample source not found') {
+        setAmendmentBusy(false);
+        amendment.onSourceChanged();
+        return;
+      }
+      if (amendment && (sampleAmendmentErrorCode(failure) === 'sample_amendment_disabled' ||
+        (uploadNotFound && refusal.disabled))) {
+        amendment.onDisabled(removed);
+        return;
+      }
+      if (!amendment && !removed && uploadNotFound && detail !== 'Sample source not found') {
         setSampleError('Sample uploads are not enabled here yet. Your selected files are saved privately. Continue preparing your listing without a sample.');return;
       }
-      const message=sampleUploadRefusal(detail);
-      const code = typeof detail === 'string' && ['FIRST_PARTY_SESSION_REQUIRED', 'BAD_ORIGIN', 'CSRF_REQUIRED'].includes(detail)
-        ? detail : message.code;
-      console.error('Sample upload failed', {
-        status: response?.status,
-        code,
-        route: '/seller-workspace/listing-source/{connection_id}/{source_version}/samples/{index}',
-      });
-      setSampleRows(rows=>({...rows,[index]:{progress:0,uploaded:false,error:message.copy}}));
-    } finally {
-      uploads.current -= 1;
-      if (mounted.current && uploads.current === 0) onUploadPending?.(false);
-    }
+      if (!amendment) {
+        const code = typeof detail === 'string' && ['FIRST_PARTY_SESSION_REQUIRED', 'BAD_ORIGIN', 'CSRF_REQUIRED'].includes(detail)
+          ? detail : refusal.code;
+        console.error('Sample upload failed', {
+          status: response?.status,
+          code,
+          route: '/seller-workspace/listing-source/{connection_id}/{source_version}/samples/{index}',
+        });
+      }
+      if (amendment && failure instanceof Error && failure.message === 'sample_selection_save_failed') return;
+      const uncertain = !!amendment && !uploadConfirmed && axios.isAxiosError(failure) &&
+        (!response || response.status === 408 || response.status >= 500);
+      const refreshFailed = !!amendment && uploadConfirmed;
+      const needsReload = removed || uncertain || refreshFailed;
+      let copy = sampleAmendmentError(failure, refusal.copy);
+      if (removed) {
+        copy += ` ${SAMPLE_DRAFT_COPY_REMOVED_MESSAGE}${amendment ? ` ${LIVE_SAMPLE_UNCHANGED_MESSAGE}` : ''}`;
+      } else if (uncertain) {
+        copy = 'We could not confirm the sample upload outcome.';
+      } else if (refreshFailed) {
+        copy = 'The upload completed, but we could not verify the saved sample draft.';
+      }
+      if (needsReload && amendment) {
+        copy += ' Reload sample draft before continuing.';
+        amendment.onUploadNeedsReload(index);
+      }
+      setSampleRows(rows=>({...rows,[index]:{progress:0,uploaded:frozen && previouslySaved && !needsReload,error:copy}}));
+    } finally { if (mounted.current) setAmendmentBusy(false); }
+
   };
   return (
     <div className="overflow-hidden rounded-xl border border-gray-200 bg-white">
       <div className="flex flex-wrap items-center justify-between gap-4 border-b border-gray-200 p-5">
-        <div className="min-w-0"><p className="break-all text-sm font-semibold text-gray-900">{connection.bucket} / {connection.scope === 'whole_bucket' ? 'Whole bucket' : connection.prefix}</p><p className="mt-1 text-xs text-gray-500">{objects.length} files loaded · Files stay in your cloud account</p></div>
-        <label className="text-sm text-gray-600"><span className="sr-only">Search loaded files</span><input type="search" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search loaded files" className="w-full rounded-lg border border-gray-300 px-3 py-2 sm:w-60" /></label>
+        <div className="min-w-0"><p className="break-all text-sm font-semibold text-gray-900">{connection.bucket} / {connection.scope === 'whole_bucket' ? 'Whole bucket' : connection.prefix}</p><p className="mt-1 text-xs text-gray-500">{frozen ? `${initialSelection?.length ?? 0} paid files · Saved selection` : `${objects.length} files loaded · Files stay in your cloud account`}</p></div>
+        <label className="text-sm text-gray-600"><span className="sr-only">Search loaded files</span><input type="search" value={query} onChange={(event) => {setQuery(event.target.value);if(frozen)setSelectionPage(0);}} placeholder={frozen ? "Search paid files" : "Search loaded files"} className="w-full rounded-lg border border-gray-300 px-3 py-2 sm:w-60" /></label>
       </div>
-      {!samplesOnly && <div className="border-b border-gray-200 p-5 space-y-3">
+      {!frozen&&<div className="border-b border-gray-200 p-5 space-y-3">
         <p className="text-sm text-gray-600">Choose individual files below, or include a whole folder and its subfolders.</p>
         <button type="button" disabled={resolving || savingSelection} onClick={()=>void selectFolder(connection.prefix??'')} className={buttonClass}>{connection.scope === 'whole_bucket' ? 'Select entire bucket' : 'Select entire connected folder'}</button>
         {folderChoices.length>0 && <details><summary className="cursor-pointer text-sm font-medium text-indigo-700">Choose a subfolder</summary><ul className="mt-3 space-y-2">{folderChoices.map(prefix=><li key={prefix}><button type="button" disabled={resolving || savingSelection} onClick={()=>void selectFolder(prefix)} className={buttonClass}>Select folder {prefix}</button></li>)}</ul></details>}
         {resolving && <p role="status" className="text-sm text-gray-600">Checking the entire folder… {scanProgress.files.toLocaleString('en')} files found · {formatBytes(scanProgress.bytes)} so far. {scanWaiting?'Pausing briefly for the storage request limit; counting will continue automatically.':'Please wait for the complete count.'}</p>}
       </div>}
-      {sampleEnabled && <section aria-label="Workspace sample files" className="border-b border-gray-200 bg-indigo-50/40 p-5 space-y-2"><h3 className="font-semibold text-gray-900">Workspace sample files</h3><p className="text-sm text-gray-700">Tick up to {sampleLimits.max_files} saved objects, then upload a local copy of each one. Each file can be up to {formatBytes(sampleLimits.max_file_bytes)} and all sample files together can be up to {formatBytes(sampleLimits.max_total_bytes)}.</p><p className="text-xs text-gray-600">These are the documented sample limits. Only the basename, size and sample status become public.</p>{sampleError&&<p role="alert" className="text-sm text-red-800">{sampleError}{sampleAlreadyPublished&&<> <StartAnotherListingAction/></>}</p>}</section>}
+      {sampleEnabled && <section aria-label="Workspace sample files" className="border-b border-gray-200 bg-indigo-50/40 p-5 space-y-2"><h3 className="font-semibold text-gray-900">Workspace sample files</h3><p className="text-sm text-gray-700">Tick up to {sampleLimits.max_files} saved objects, then {frozen ? 'use an existing file if available or upload a local copy.' : 'upload a local copy of each one.'} Each file can be up to {formatBytes(sampleLimits.max_file_bytes)} and all sample files together can be up to {formatBytes(sampleLimits.max_total_bytes)}.</p><p className="text-xs text-gray-600">These are the documented sample limits. Only the basename, size and sample status become public.</p>{sampleSaveDeferred && <p role="status" className="text-sm text-gray-700">Your sample choices are unsaved. Remove or upload any unavailable copies, or reload the draft to check for saved changes.</p>}{sampleError&&<p role="alert" className="text-sm text-red-800">{sampleError}{sampleAlreadyPublished&&<> <StartAnotherListingAction/></>}</p>}</section>}
       {error && <div role="alert" className="m-5 rounded-lg bg-red-50 p-4 text-sm text-red-800">Files could not be loaded. Check that the connection is still available.<button type="button" disabled={loading} onClick={() => cursor ? void loadMore() : setRetry((value) => value + 1)} className={`${buttonClass} ml-3`}>Try again</button></div>}
-      {objects.length > 0 && <div className="overflow-x-auto"><table className="w-full text-left text-sm"><caption className="sr-only">Files in the selected storage connection</caption><thead className="bg-gray-50 text-xs text-gray-500"><tr><th scope="col" className="px-5 py-3">File</th><th scope="col" className="px-5 py-3">Format</th><th scope="col" className="px-5 py-3 text-right">Size</th>{sampleEnabled&&<th scope="col" className="px-5 py-3">Free sample</th>}</tr></thead><tbody className="divide-y divide-gray-100">{filtered.map((object) => {const sampleIndex=sampleIndexByIdentity.get(objectIdentity(object));const row=sampleIndex===undefined?undefined:sampleRows[sampleIndex];const sampleName=object.key.split('/').filter(Boolean).at(-1)??`File ${(sampleIndex??0)+1}`;return <tr key={objectIdentity(object)}><th scope="row" className="max-w-md break-all px-5 py-4 font-medium text-gray-900">{samplesOnly ? object.key : <label className="flex items-start gap-3"><input type="checkbox" aria-label={`Select ${object.key}`} disabled={resolving || (selected.length >= MAX_SELECTION_FILES && !selectedIdentities.has(objectIdentity(object)))} checked={selectedIdentities.has(objectIdentity(object))} onChange={() => toggleSelection(object)} className="mt-0.5 h-4 w-4 shrink-0 accent-[#3F51B5]" /><span>{object.key}</span></label>}</th><td className="px-5 py-4 text-xs uppercase text-gray-600">{objectFormatLabel(object)}</td><td className="whitespace-nowrap px-5 py-4 text-right text-gray-600">{formatBytes(object.size)}</td>{sampleEnabled&&<td className="px-5 py-4">{sampleIndex===undefined?<span className="text-xs text-gray-500">Save this object first</span>:<div className="space-y-2"><label className="flex gap-2"><input type="checkbox" aria-label={`Offer ${sampleName} (file ${sampleIndex+1}) as free sample`} checked={sampleIndices.includes(sampleIndex)} onChange={()=>toggleSample(sampleIndex)}/><span>Select</span></label>{sampleIndices.includes(sampleIndex)&&<><label className="block text-xs text-indigo-700">{row?.uploaded?'Replace uploaded copy':'Upload local copy'}<input type="file" aria-label={`Upload sample ${sampleName} (file ${sampleIndex+1})`} className="block max-w-56 text-xs" onChange={event=>{const file=event.target.files?.[0];if(samplesOnly)event.target.value='';if(file)void uploadSample(sampleIndex,file);}}/></label>{row&&row.progress>0&&<progress aria-label={`Upload progress ${sampleName} (file ${sampleIndex+1})`} value={row.progress} max={100}>{row.progress}%</progress>}{row?.uploaded&&<p role="status" className="text-xs text-green-800">Uploaded and saved for review.</p>}{row?.error&&<p role="alert" className="text-xs text-red-800">{row.error}</p>}</>}</div>}</td>}</tr>;})}</tbody></table></div>}
+      {filtered.length > 0 && <div className="overflow-x-auto"><table className="w-full text-left text-sm"><caption className="sr-only">Files in the selected storage connection</caption><thead className="bg-gray-50 text-xs text-gray-500"><tr><th scope="col" className="px-5 py-3">File</th><th scope="col" className="px-5 py-3">Format</th><th scope="col" className="px-5 py-3 text-right">Size</th>{sampleEnabled&&<th scope="col" className="px-5 py-3">Free sample</th>}</tr></thead><tbody className="divide-y divide-gray-100">{filtered.map((object) => {const sampleIndex=sampleIndexByIdentity.get(objectIdentity(object));const row=sampleIndex===undefined?undefined:sampleRows[sampleIndex];const sampleName=object.key.split('/').filter(Boolean).at(-1)??`File ${(sampleIndex??0)+1}`;return <tr key={objectIdentity(object)}><th scope="row" className="max-w-md break-all px-5 py-4 font-medium text-gray-900">{frozen ? object.key : <label className="flex items-start gap-3"><input type="checkbox" aria-label={`Select ${object.key}`} disabled={resolving || (selected.length >= MAX_SELECTION_FILES && !selectedIdentities.has(objectIdentity(object)))} checked={selectedIdentities.has(objectIdentity(object))} onChange={() => toggleSelection(object)} className="mt-0.5 h-4 w-4 shrink-0 accent-[#3F51B5]" /><span>{object.key}</span></label>}</th><td className="px-5 py-4 text-xs uppercase text-gray-600">{objectFormatLabel(object)}</td><td className="whitespace-nowrap px-5 py-4 text-right text-gray-600">{formatBytes(object.size)}</td>{sampleEnabled&&<td className="px-5 py-4">{sampleIndex===undefined?<span className="text-xs text-gray-500">Save this object first</span>:<div className="space-y-2"><label className="flex gap-2"><input type="checkbox" aria-label={`Offer ${sampleName} (file ${sampleIndex+1}) as free sample`} checked={sampleIndices.includes(sampleIndex)} disabled={sampleBusy} onChange={()=>toggleSample(sampleIndex)}/><span>Select</span></label>{sampleIndices.includes(sampleIndex)&&<><label className="block text-xs text-indigo-700">{row?.uploaded ? (frozen ? 'Replace sample copy' : 'Replace uploaded copy') : 'Upload local copy'}<input type="file" disabled={sampleBusy} aria-label={`Upload sample ${sampleName} (file ${sampleIndex+1})`} className="block max-w-56 text-xs" onChange={event=>{const file=event.target.files?.[0];event.target.value='';if(file)void uploadSample(sampleIndex,file);}}/></label>
+        {amendment && !row?.uploaded && !confirmedSampleIndices.current.includes(sampleIndex) &&
+          <button type="button" className={buttonClass} disabled={sampleBusy}
+            aria-label={`Use existing file for ${sampleName} (file ${sampleIndex+1})`}
+            onClick={() => void selectExistingSample(sampleIndex)}>Use existing file</button>}
+        {row&&row.progress>0&&<progress aria-label={`Upload progress ${sampleName} (file ${sampleIndex+1})`} value={row.progress} max={100}>{row.progress}%</progress>}{row?.uploaded&&<p role="status" className="text-xs text-green-800">{frozen ? 'Selected for review.' : 'Uploaded and saved for review.'}</p>}{row?.error&&<p role="alert" className="text-xs text-red-800">{row.error}</p>}</>}</div>}</td>}</tr>;})}</tbody></table></div>}
       {!loading && !error && filtered.length === 0 && <p className="p-8 text-center text-sm text-gray-500">{query ? 'No loaded files match your search.' : 'No files found in this connected folder.'}</p>}
       {loading && <p role="status" className="p-5 text-sm text-gray-600">Loading files…</p>}
-      {samplesOnly && matchingObjects.length > sampleRowsLimit && <div className="border-t border-gray-200 p-4 text-center">
-        <button type="button" className={buttonClass} onClick={() => setSampleRowsLimit(limit => limit + 50)}>Show more saved files</button>
-      </div>}
       {cursor && !error && <div className="border-t border-gray-200 p-4 text-center"><button type="button" disabled={loading} onClick={loadMore} className={buttonClass}>Load more files</button></div>}
+      {frozen && matching.length > 50 && <nav aria-label="Paid file pages" className="flex items-center gap-3 p-5 text-sm">
+        <button type="button" className={buttonClass} disabled={selectionPage === 0} onClick={() => setSelectionPage(page => page - 1)}>Previous files</button>
+        <span>Showing {selectionPage * 50 + 1}–{Math.min((selectionPage + 1) * 50, matching.length)} of {matching.length}</span>
+        <button type="button" className={buttonClass} disabled={(selectionPage + 1) * 50 >= matching.length} onClick={() => setSelectionPage(page => page + 1)}>Next files</button>
+      </nav>}
       {confirmation===selectionSnapshot && selected.length>0 && <section aria-label="Confirm file selection" className="m-5 rounded-xl border border-indigo-200 bg-indigo-50 p-5 space-y-3">
         <h3 className="font-semibold text-gray-900">Is this the data you want to sell?</h3>
         {selectedFolders.length>0 && <p className="break-all text-sm text-gray-700">Folders: {selectedFolders.join(', ')} (including subfolders)</p>}
@@ -345,7 +495,7 @@ export function ObjectBrowser({ connection, initialSelection, onSaveSelection,so
         <p className="text-sm text-gray-600">This confirms all selected files, including those on other preview pages. We checked file names and sizes; we did not read or analyze their contents.</p>
         <div className="flex gap-3"><button type="button" disabled={savingSelection} onClick={()=>void saveSelection()} className={buttonClass}>{savingSelection?'Saving selection…':'Confirm selection'}</button><button type="button" disabled={savingSelection} onClick={()=>setConfirmation(null)} className={buttonClass}>Change selection</button></div>
       </section>}
-      {!samplesOnly && <div className="border-t border-gray-200 bg-gray-50 px-5 py-4">
+      {!frozen&&<div className="border-t border-gray-200 bg-gray-50 px-5 py-4">
         <div className="flex flex-wrap items-center justify-between gap-3"><p role="status" className="text-sm font-medium text-gray-900">{selected.length} {selected.length === 1 ? 'file' : 'files'} selected · {formatBytes(selectionBytes)}</p>{selected.length > 0 && <button type="button" disabled={resolving} onClick={() => {setSelected([]);setSelectedFolders([]);setConfirmation(null);}} className={buttonClass}>Clear selection</button>}</div>
         {onSaveSelection ? <div className="mt-3 space-y-3">{selectionSnapshot !== savedSelection && <button type="button" disabled={resolving || savingSelection || selected.length === 0 || selectionSnapshot === savedSelection} onClick={() => setConfirmation(selectionSnapshot)} className={buttonClass}>{savingSelection ? 'Saving selection…' : 'Save selected files'}</button>}<p role="status" className="text-sm text-gray-600">{selectionSnapshot === savedSelection && selected.length > 0 ? 'File selection saved to your account.' : selected.length===0 ? savedSelection!=='[]' ? 'Your saved file selection remains in your account. Choose files to replace it.' : 'Choose at least one file before saving a selection.' : 'Your file choices have not been saved.'} Saving does not publish or analyze your data.</p>{selected.length > 0 && <ul aria-label="Selected files" className="space-y-1 text-xs text-gray-600">{selected.slice(selectionPage*50,(selectionPage+1)*50).map(item => <li key={objectIdentity(item)} className="break-all">{item.key}</li>)}</ul>}{selected.length>50 && <div className="flex items-center gap-3 text-xs text-gray-600" aria-label="Selected file preview pages"><button type="button" className={buttonClass} disabled={selectionPage===0} onClick={()=>setSelectionPage(page=>page-1)}>Previous selected files</button><span>Showing {selectionPage*50+1}–{Math.min((selectionPage+1)*50,selected.length)} of {selected.length.toLocaleString('en')}</span><button type="button" className={buttonClass} disabled={(selectionPage+1)*50>=selected.length} onClick={()=>setSelectionPage(page=>page+1)}>Next selected files</button></div>}{selectionError && <p role="alert" className="text-sm text-red-800">{selectionError}{reloadRequired&&<> <button type="button" className="underline" onClick={()=>window.location.reload()}>Reload current draft</button></>}{alreadyPublished&&<> <StartAnotherListingAction/></>}</p>}<p className="text-xs text-gray-600">Choose files, folders, or both, up to 50,000 files per selection. Folder choices include subfolders. Files added later require a new selection and confirmation. Your file choices are saved privately; the files stay in your cloud account.</p></div> : <p className="mt-2 text-xs leading-5 text-gray-600">Choosing files does not read or analyze their contents. Your selection stays when you switch Workspace sections. Changing the storage connection, reloading, or leaving the Workspace clears it. To save files to a listing, open Describe and price.</p>}
       </div>}

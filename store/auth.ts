@@ -5,6 +5,7 @@ import { authSessionOwner, advanceAuthSessionOwner, assertAuthSessionOwner, isAu
 import type { LoginResult, TokenResponse, User } from '@/types';
 import * as authApi from '@/api/auth';
 import { clearConnectorContinuation, setConnectorStatus } from '@/lib/aim-data-continuation';
+import { retireReplyCheckpoints } from '@/lib/inquiry-reply-checkpoint';
 
 export interface PendingTwoFactor {
   preAuthToken: string;
@@ -262,4 +263,9 @@ export const useAuthStore = create<AuthState>((set, get) => {
       }
     },
   };
+});
+
+// Retire tab checkpoints even when the inquiry route has not loaded.
+useAuthStore.subscribe((state, previous) => {
+  retireReplyCheckpoints(authSessionIdentity(previous), authSessionIdentity(state));
 });

@@ -10,6 +10,8 @@ import { loadGatewayAccess, sellerSetupSteps, useGatewayOnboardingExposure, useG
 import SellerSetupPanel from '@/components/gateways/SellerSetupPanel';
 import OnboardingChecklist from '@/components/gateways/OnboardingChecklist';
 import { gatewayErrorCode } from '@/api/gatewayDelivery';
+import { belowListingStorageMinimum, belowPublicListingFloor, listingPriceCents, publicListingFloorEnabled, publicListingPriceCopy, publicPriceRefusal } from '@/lib/public-listing-price';
+import { useAllAILocale } from '@/components/allai/AllAIContext';
 import { createDraftListing } from '@/api/listings';
 import { acknowledgeGatewayIdentity, describeGatewayFile, gatewayChecklistRequestError, gatewayErrorDetails, getGatewayFile, getSellerGateway, listGatewayFiles, listReceivedMessages, patchSellerGateway, revokeSellerGateway, saveGatewayListingSource, startDoorCheck } from '@/api/sellerGateways';
 import { blockerMessage, dateLabel, DESCRIPTION_CONFIRMATION, GATEWAY_REMOVAL_EFFECT, doorCheckWaitMessage, doorFailure, fileSizeLabel, fileStatusLabel, fileTypeLabel, gatewaySummary } from '@/components/gateways/presentation';
@@ -42,6 +44,9 @@ export default function GatewayPage() {
 }
 
 function GatewayDetail({ id }: { id: string }) {
+  const floorEnabled = publicListingFloorEnabled();
+  const locale = useAllAILocale();
+  const priceCopy = publicListingPriceCopy[locale];
   const router = useRouter();
   const onboardingEnabled = useGatewayOnboardingExposure(id);
   const [exposureLost, setExposureLost] = useState(false);
@@ -76,7 +81,9 @@ function GatewayDetail({ id }: { id: string }) {
   const [listingTitle, setListingTitle] = useState('');
   const [listingDescription, setListingDescription] = useState('');
   const [listingPrice, setListingPrice] = useState('');
-  const [listingError, setListingError] = useState<{ message: string; terms: boolean } | null>(null);
+  const cents = listingPriceCents(listingPrice);
+  const admissibleDraftPrice = cents !== undefined && !belowListingStorageMinimum(cents);
+  const [listingError, setListingError] = useState<{ message: string; terms: boolean; price?: boolean } | null>(null);
   const [creatingListing, setCreatingListing] = useState(false);
   const [draftListingId, setDraftListingId] = useState<string | null>(null);
   const alive = useRef(true);
@@ -324,8 +331,15 @@ function GatewayDetail({ id }: { id: string }) {
     const selectedFiles = selectedFileIds.map(fileId => files.find(file => file.file_id === fileId)).filter((file): file is GatewayFile => !!file && file.offerable);
     const title = listingTitle.trim();
     const description = listingDescription.trim();
-    const price = Number(listingPrice);
-    if (selectedFiles.length < 1 || selectedFiles.length > 200 || title.length < 3 || title.length > 255 || description.length < 10 || !listingPrice.trim() || !Number.isFinite(price) || (price !== 0 && price < 25)) {
+    if (cents === undefined) {
+      setListingError({ message: floorEnabled ? priceCopy.amountFormat : priceCopy.legacyAmountFormat, terms: false, price: true });
+      return;
+    }
+    if (floorEnabled && !admissibleDraftPrice) {
+      setListingError({ message: priceCopy.gatewayDraftPrice, terms: false, price: true });
+      return;
+    }
+    if (selectedFiles.length < 1 || selectedFiles.length > 200 || title.length < 3 || title.length > 255 || description.length < 10 || !admissibleDraftPrice) {
       setListingError({ message: 'Select 1 to 200 files that are ready to list. Enter a title of 3–255 characters, a description of at least 10 characters, and a price of $0 or at least $25.', terms: false });
       return;
     }
@@ -333,7 +347,7 @@ function GatewayDetail({ id }: { id: string }) {
     setCreatingListing(true); setListingError(null);
     try {
       const listingId = draftListingId ?? (await createDraftListing({
-        title, description, price, model_provider: 'anthropic', listing_type: 'raw',
+        title, description, price: cents / 100, model_provider: 'anthropic', listing_type: 'raw',
         ...gatewayListingMetadata(selectedFiles),
       })).id;
       if (!isCurrent(requestId)) return;
@@ -342,7 +356,8 @@ function GatewayDetail({ id }: { id: string }) {
       if (isCurrent(requestId)) router.push(`/dashboard/listings/${encodeURIComponent(listingId)}/edit`);
     } catch (cause) {
       if (!isCurrent(requestId)) return;
-      setListingError(listingFailure(cause));
+      const refusal = publicPriceRefusal(cause, priceCopy);
+      setListingError(refusal ? {message: refusal, terms: false, price: true} : listingFailure(cause));
     } finally { if (isCurrent(requestId)) setCreatingListing(false); }
   }
 
@@ -427,9 +442,16 @@ function GatewayDetail({ id }: { id: string }) {
         <h3 className="font-semibold">Create listing</h3>
         <label className="block">Title <input className="block w-full rounded border p-2" required minLength={3} maxLength={255} disabled={!!draftListingId} value={listingTitle} onChange={event => setListingTitle(event.target.value)} /></label>
         <label className="block">Description <textarea className="block w-full rounded border p-2" required minLength={10} disabled={!!draftListingId} value={listingDescription} onChange={event => setListingDescription(event.target.value)} /></label>
-        <label className="block">Price <input className="block w-full rounded border p-2" type="number" required min="0" step="any" disabled={!!draftListingId} value={listingPrice} onChange={event => setListingPrice(event.target.value)} /></label>
-        <p>Enter $0 for a free listing, or set a price of at least $25.</p>
-        {listingError && <p role="alert" className="text-red-700">{listingError.message}{listingError.terms && <> <Link href={`/legal/terms/accept?context=seller&redirect=${encodeURIComponent(`/dashboard/gateways/${encodeURIComponent(id)}`)}`} className="underline">Review terms</Link></>}</p>}
+        <label className="block">Price {floorEnabled && "(USD)"} <input className="block w-full rounded border p-2" type="text" inputMode="decimal" required disabled={!!draftListingId} value={listingPrice} aria-invalid={listingError?.price || undefined} aria-describedby={listingError?.price ? 'gateway-listing-error' : undefined} onChange={event => {
+          setListingPrice(event.target.value);
+          if (listingError?.price) setListingError(null);
+        }} /></label>
+        <p>{floorEnabled
+          ? admissibleDraftPrice
+            ? (belowPublicListingFloor(listingPrice) ? priceCopy.draft : priceCopy.changes)
+            : priceCopy.gatewayDraftPrice
+          : 'Enter $0 for a free listing, or set a price of at least $25.'}</p>
+        {listingError && <p id="gateway-listing-error" role="alert" className="text-red-700">{listingError.message}{listingError.terms && <> <Link href={`/legal/terms/accept?context=seller&redirect=${encodeURIComponent(`/dashboard/gateways/${encodeURIComponent(id)}`)}`} className="underline">Review terms</Link></>}</p>}
         {draftListingId && <p>Draft created. <Link href={`/dashboard/listings/${encodeURIComponent(draftListingId)}/edit`} className="text-indigo-700 underline">Open draft</Link> to change its details or source.</p>}
         <button type="submit" disabled={creatingListing} className="rounded bg-indigo-700 px-3 py-2 text-white disabled:opacity-50">{creatingListing ? 'Creating…' : 'Create draft'}</button>
       </form>}
