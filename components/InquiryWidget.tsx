@@ -9,6 +9,7 @@ import { useToast } from '@/components/Toast';
 import { createInquiry, getConversation, replyToConversation } from '@/api/conversations';
 import {
   createAnonymousSession,
+  isTicketStatusEvent,
   readAnonymousMessageStream,
   sendAnonymousMessage,
 } from '@/api/anonymousChat';
@@ -155,7 +156,7 @@ function ListingInquiryWidget({ listingId, listingSlug, listingTitle, schemaHref
   const [anonymousWaitElapsed, setAnonymousWaitElapsed] = useState(false);
   const [anonymousSubmissionInProgress, setAnonymousSubmissionInProgress] = useState(false);
   const anonymousSessionRef = useRef<string | null>(null);
-  const anonymousAbortRef = useRef<AnonymousAttemptResource<AbortController> | null>(null);
+  const anonymousAbortRef = useRef<(AnonymousAttemptResource<AbortController> & { question: string }) | null>(null);
   const anonymousWaitTimerRef = useRef<AnonymousAttemptResource<ReturnType<typeof setTimeout>> | null>(null);
   const anonymousDeadlineTimerRef = useRef<AnonymousAttemptResource<ReturnType<typeof setTimeout>> | null>(null);
   const anonymousAttemptRef = useRef(0);
@@ -223,6 +224,7 @@ function ListingInquiryWidget({ listingId, listingSlug, listingTitle, schemaHref
 
   useLayoutEffect(() => registerListingWidgetDraft(() =>
     current() && question && !privateQuestions.current.has(question.trim())
+      && anonymousAbortRef.current?.question !== question.trim()
       ? { scope: { listingId, destination: scope.destination }, question } : undefined
   ), [current, listingId, question, scope.destination]);
 
@@ -261,7 +263,7 @@ function ListingInquiryWidget({ listingId, listingSlug, listingTitle, schemaHref
 
     anonymousAttemptRef.current = attemptId;
     clearAnonymousAttemptTimers();
-    anonymousAbortRef.current = { attemptId, value: controller };
+    anonymousAbortRef.current = { attemptId, value: controller, question: submittedQuestion.trim() };
     setSubmitting(true);
     setAnonymousSubmissionInProgress(true);
     setAnonymousAnswerStarted(false);
@@ -279,7 +281,6 @@ function ListingInquiryWidget({ listingId, listingSlug, listingTitle, schemaHref
     const deadlineTimer = setTimeout(() => {
       if (!mountedRef.current || anonymousAttemptRef.current !== attemptId) return;
 
-      anonymousAttemptRef.current += 1;
       if (anonymousDeadlineTimerRef.current?.attemptId === attemptId) {
         anonymousDeadlineTimerRef.current = null;
       }
@@ -288,6 +289,7 @@ function ListingInquiryWidget({ listingId, listingSlug, listingTitle, schemaHref
         anonymousAbortRef.current.value.abort();
         anonymousAbortRef.current = null;
       }
+      anonymousAttemptRef.current += 1;
       if (!receivedFallback) {
         setAnonymousMessages((prev) => prev.filter(
           (message) => message.id !== questionMessageId && message.id !== answerMessageId
@@ -379,9 +381,9 @@ function ListingInquiryWidget({ listingId, listingSlug, listingTitle, schemaHref
       let requiresTerminal = false;
       let verifiedTerminal = false;
       await readAnonymousMessageStream(response.body, (event, name) => {
-        if (!mountedRef.current || anonymousAttemptRef.current !== attemptId) return;
+        if (!current() || anonymousAttemptRef.current !== attemptId) return;
         const type = name ?? event.type;
-        if (type === 'ticket_status_cards' || event.type === 'ticket_status_cards' || 'ticket_status_cards' in event) {
+        if (isTicketStatusEvent(event, name)) {
           privateReply = true;
           privateQuestions.current.add(submittedQuestion.trim());
           setSellerChoice(selected => selected?.trim() === submittedQuestion.trim() ? null : selected);
@@ -395,7 +397,6 @@ function ListingInquiryWidget({ listingId, listingSlug, listingTitle, schemaHref
           return;
         }
         if (event.error || type === 'error') {
-          if (!receivedAnswer) throw new Error('Listing answer failed');
           correctingAnswer = true;
           return;
         }
@@ -465,10 +466,10 @@ function ListingInquiryWidget({ listingId, listingSlug, listingTitle, schemaHref
       if (lastMsg) updateSince(lastMsg.created_at);
     } catch (err) {
       if (!current()) return;
-      const failure = sellerQuestionFailure(err);
+      const failure = sellerQuestionFailure(err, recovery);
       if (failure.kind === 'conflict') setSellerConflict(true);
       else if (failure.kind === 'unconfirmed') setSellerUnconfirmed(true);
-      else setSubmissionError((failure.kind === 'failed' && failure.message) || recovery.sellerSendFailed);
+      else setSubmissionError(failure.message || recovery.sellerSendFailed);
     } finally {
       if (current()) {
         creating.current = null;
@@ -545,9 +546,9 @@ function ListingInquiryWidget({ listingId, listingSlug, listingTitle, schemaHref
     if (lengthIssue) return <p className="mt-2 text-sm">{recovery[lengthIssue]}</p>;
     return <>{tooLong && <p className="mt-2 text-sm">{recovery.sellerTooLong}</p>}
       <SellerQuestionButton copy={recovery} signedIn={isAuthenticated}
-      disabled={!exactQuestion.trim() || tooLong || (isAuthenticated && submitting) || sellerUnconfirmed || sellerConflict}
+      disabled={!exactQuestion.trim() || tooLong || anonymousSubmissionInProgress || (isAuthenticated && submitting) || sellerUnconfirmed || sellerConflict}
       onClick={() => {
-        if (!current() || privateQuestions.current.has(exactQuestion.trim())) return;
+        if (!current() || anonymousAbortRef.current || privateQuestions.current.has(exactQuestion.trim())) return;
         if (isAuthenticated) void sendSeller(exactQuestion, sourceRevision);
         else setSellerChoice(exactQuestion);
       }} /></>;
@@ -716,7 +717,7 @@ function ListingInquiryWidget({ listingId, listingSlug, listingTitle, schemaHref
         <SellerQuestionChoice scope={scope} question={sellerChoice}
           independentQuestion={question === sellerChoice || privateQuestions.current.has(question.trim()) ? undefined : question}
           copy={recovery} onCancel={() => setSellerChoice(null)}
-          current={() => current() && !blockedQuestions.current.has(sellerChoice.trim())
+          current={() => current() && !anonymousAbortRef.current && !blockedQuestions.current.has(sellerChoice.trim())
             && !privateQuestions.current.has(sellerChoice.trim())} />
       )}
       {sellerConflict && <p role="alert">{recovery.sellerAlreadyExists}{' '}

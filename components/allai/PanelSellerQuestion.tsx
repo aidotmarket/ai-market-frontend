@@ -8,8 +8,8 @@ import { SellerQuestionButton, SellerQuestionChoice, sellerQuestionFailure, sell
 import type { ListingChatVisit, Message } from './AllAIContext';
 
 type Delivery =
-  | { kind: 'sending' | 'conflict' | 'unconfirmed' | 'retry' }
-  | { kind: 'failed'; message: string }
+  | { kind: 'sending' | 'conflict' | 'unconfirmed' }
+  | { kind: 'failed' | 'retry'; message: string }
   | { kind: 'sent'; id: string };
 
 export function usePanelSellerQuestion(
@@ -66,7 +66,7 @@ export function usePanelSellerQuestion(
       const inquiry = await createInquiry(visit.scope.listingId, question, true, controller.signal);
       record({ kind: 'sent', id: inquiry.id });
     } catch (error) {
-      const failure = sellerQuestionFailure(error);
+      const failure = sellerQuestionFailure(error, copy);
       record(failure);
       if (visit.current() && request.current === controller) {
         if (failure.kind === 'retry') attempted.current.delete(turn);
@@ -106,7 +106,7 @@ export function usePanelSellerQuestion(
             current={() => visit.current() && !streaming && questionFor(turn) === question}
             onCancel={() => setSelected(undefined)} onAuthNavigation={close} />
         )}
-        {result?.kind === 'retry' && <p role="alert">{copy.sellerSendFailed}</p>}
+        {result?.kind === 'retry' && <p role="alert">{result.message}</p>}
         {result?.kind === 'failed' && <p role="alert">{result.message || copy.sellerNotSent}</p>}
         {result?.kind === 'conflict' && <p role="alert">{copy.sellerAlreadyExists}{' '}
           <Link href="/dashboard/inquiries" className="underline">{copy.viewInquiries}</Link>

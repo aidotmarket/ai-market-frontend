@@ -28,6 +28,7 @@ import {
   readAnonymousMessageStream,
   sendAnonymousMessage,
   isGatewayOnboardingQuestion,
+  isTicketStatusEvent,
   type AnonymousMessagePayload,
 } from '@/api/anonymousChat';
 import type { TicketStatusCardData } from './TicketStatusCard';
@@ -809,15 +810,15 @@ export function AllAIProvider({ children }: { children: ReactNode }) {
         try {
           readingStream = true;
           await readAnonymousMessageStream(res.body, (evt, eventName) => {
-            assertCurrentTurn();
             if (visit) {
+              if (!visit.current()) return;
               const type = eventName ?? evt.type;
               const cards = extractTicketStatusCards(evt);
-              if (type === 'gateway_onboarding' || type === 'ticket_status_cards'
-                || evt.type === 'ticket_status_cards' || 'ticket_status_cards' in evt || cards) {
+              if (type === 'gateway_onboarding' || isTicketStatusEvent(evt, eventName) || cards) {
                 privateReply = true;
                 updateListingTurn({ sellerQuestion: undefined, ...(cards && { ticketStatusCards: cards }) });
               }
+              if (controller.signal.aborted) return;
               if (type === 'safe_failure' || type === 'done' || type === 'error') {
                 const outcome = evt.outcome;
                 if (isAnonymousSafeOutcome(outcome)) {
@@ -848,6 +849,8 @@ export function AllAIProvider({ children }: { children: ReactNode }) {
               }
               return;
             }
+            if (controller.signal.aborted) return;
+            assertCurrentTurn();
             const type = listingMatch ? eventName ?? evt.type : evt.type;
             if (type === 'gateway_onboarding') {
               privateReply = true;

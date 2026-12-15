@@ -154,13 +154,18 @@ function sseResponse(text = 'answer') {
   } as unknown as Response;
 }
 
-function sseEvents(...events: (Record<string, unknown> | string | Error)[]) {
-  const chunks = events.map((event) => event instanceof Error ? event : new TextEncoder().encode(
+const HOLD_SSE_OPEN = Symbol('hold SSE open');
+
+function sseEvents(...events: (Record<string, unknown> | string | Error | typeof HOLD_SSE_OPEN)[]) {
+  const chunks = events.map((event) => event instanceof Error || event === HOLD_SSE_OPEN ? event : new TextEncoder().encode(
     typeof event === 'string' ? event : `data: ${JSON.stringify(event)}\n\n`
   ));
   const reader = {
     read: vi.fn(async () => {
       const chunk = chunks.shift();
+      if (chunk === HOLD_SSE_OPEN) {
+        return new Promise<ReadableStreamReadResult<Uint8Array>>(() => {});
+      }
       if (chunk instanceof Error) throw chunk;
       return chunk ? { done: false, value: chunk } : { done: true, value: undefined };
     }),
@@ -2453,16 +2458,72 @@ describe('public listing seller handoff inside the global dialog', () => {
     expect(mocks.createInquiry).not.toHaveBeenCalled();
   });
 
-  it('keeps an interrupted private widget turn out of seller handoff without affecting the panel turn', async () => {
+  describe.each(['panel', 'widget'] as const)('private stream termination in the listing %s', surface => {
+    const area = surface === 'panel' ? dialog : widget;
+    async function ask(question: string) {
+      if (surface === 'panel') return typeQuestion(question);
+      fireEvent.change(area().getByRole('textbox', { name: 'Your question' }), { target: { value: question } });
+      await act(async () => fireEvent.click(area().getByRole('button', { name: /Ask allAI/i })));
+    }
+
+    it.each([
+      ['complete header at EOF', 'event: ticket_status_cards'],
+      ['split complete header before a rejected read', 'eve', 'nt: ticket_', 'status_cards', new Error('Offline read failure')],
+      ['partial header at EOF', 'event: ticket_status_car'],
+      ['partial field after a stream error', { type: 'error', error: 'Opaque server failure' }, 'event:'],
+      ['partial header with a CRLF and untrusted data', 'event: ticket_status_car\r\ndata: {"text":"Do not display this"}\r\n\r\n'],
+      ['CRLF header with malformed data and a later correction', 'event: ticket_status_cards\r', '\ndata: {\r\n\r\n',
+        { type: 'done', outcome: 'answer_unverified' }],
+    ] as const)('suppresses handoff for a %s and allows a new question', async (_label, ...events) => {
+      let count = 0;
+      fixture(() => ++count === 1 ? sseEvents(...events) : verified());
+      if (surface === 'panel') act(() => context().open());
+      await ask(first);
+      expect(area().queryByRole('button', { name: copy.askSeller })).toBeNull();
+      expect(area().queryByText('Do not display this')).toBeNull();
+      await ask(second);
+      fireEvent.click(area().getByRole('button', { name: copy.askSeller }));
+      expect(area().getByRole('group', { name: copy.sellerDraft }).textContent).toContain(second);
+      expect(mocks.createInquiry).not.toHaveBeenCalled();
+    });
+
+    it('protects the original question through a real reader or widget deadline', async () => {
+      vi.useFakeTimers();
+      try {
+        fixture(() => sseEvents('event: ticket_status_c', HOLD_SSE_OPEN));
+        if (surface === 'panel') act(() => context().open());
+        await ask(first);
+        await act(async () => vi.advanceTimersByTimeAsync(surface === 'panel' ? 30_000 : 45_000));
+        expect(area().getByRole('alert').textContent).toContain(copy.timeout);
+        expect(area().queryByRole('button', { name: copy.askSeller })).toBeNull();
+        expect(mocks.createInquiry).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('keeps split public events eligible and drops unterminated public data', async () => {
+      fixture(() => sseEvents('event:', ' answer\r\ndata: {"text":"Public answer"}\r\n\r\n',
+        { type: 'done', outcome: 'answer' }, 'data: {"text":"Unterminated data"}'));
+      if (surface === 'panel') act(() => context().open());
+      await ask(first);
+      expect(area().getByText('Public answer')).toBeTruthy();
+      expect(area().queryByText('Unterminated data')).toBeNull();
+      expect(area().getByRole('button', { name: copy.askSeller })).toBeTruthy();
+    });
+  });
+
+  it('clears a provisional seller offer when closing the panel with a buffered private marker', async () => {
     let count = 0;
-    fixture(() => ++count === 1 ? sseEvents(
-      'event: ticket_status_cards\ndata: {"cards":[]}\n\n', new Error('Stream read failed'),
-    ) : verified());
-    fireEvent.change(screen.getByRole('textbox', { name: 'Your question' }), { target: { value: widgetDraft } });
-    await act(async () => fireEvent.click(widget().getByRole('button', { name: /Ask allAI/i })));
-    expect(widget().queryByRole('button', { name: copy.askSeller })).toBeNull();
+    fixture(() => ++count === 1 ? sseEvents({ type: 'safe_failure', outcome: 'retrieval_unavailable' },
+      'event: ticket_status_cards', HOLD_SSE_OPEN) : verified());
     act(() => context().open());
     await typeQuestion(first);
+    expect(dialog().getByRole<HTMLButtonElement>('button', { name: copy.askSeller }).disabled).toBe(true);
+    await act(async () => context().close());
+    act(() => context().open());
+    expect(dialog().queryByRole('button', { name: copy.askSeller })).toBeNull();
+    await typeQuestion(second);
     expect(dialog().getByRole('button', { name: copy.askSeller })).toBeTruthy();
     expect(mocks.createInquiry).not.toHaveBeenCalled();
   });
@@ -2483,22 +2544,23 @@ describe('public listing seller handoff inside the global dialog', () => {
     expect(dialog().getByRole('button', { name: copy.askSeller })).toBeTruthy();
   });
 
-  it('preserves a seller moderation refusal and requires a fresh explicit send for a revised turn', async () => {
+  it.each(['en', 'es', 'zh-Hans'] as const)('localizes a seller moderation refusal in %s and requires a revised turn', async locale => {
     fixture();
-    act(() => { setAccount('buyer-a'); context().open(); });
+    act(() => { setAccount('buyer-a'); context().open(); context().setLocale(locale); });
+    const localized = anonymousAllAIResources(locale).listingRecovery;
     await typeQuestion(first);
     mocks.createInquiry.mockRejectedValueOnce(new AxiosError('Synthetic refusal', undefined, undefined, undefined, {
       status: 422, data: { detail: 'Message held for review. Please revise.' },
     } as AxiosResponse));
-    const refused = dialog().getByRole('button', { name: copy.sendSeller });
+    const refused = dialog().getByRole('button', { name: localized.sendSeller });
     await act(async () => fireEvent.click(refused));
-    expect(dialog().getByRole('alert').textContent).toBe('Please revise your message before sending it again.');
+    expect(dialog().getByRole('alert').textContent).toBe(localized.sellerModeration);
     fireEvent.click(refused);
     await typeQuestion(second);
     expect(mocks.createInquiry).toHaveBeenCalledTimes(1);
 
     mocks.createInquiry.mockResolvedValue({ id: 'revised-inquiry' });
-    await act(async () => fireEvent.click(dialog().getAllByRole('button', { name: copy.sendSeller })[1]));
+    await act(async () => fireEvent.click(dialog().getAllByRole('button', { name: localized.sendSeller })[1]));
     expect(mocks.createInquiry).toHaveBeenCalledTimes(2);
     expect(mocks.createInquiry).toHaveBeenLastCalledWith(listingId, second, true, expect.any(AbortSignal));
   });

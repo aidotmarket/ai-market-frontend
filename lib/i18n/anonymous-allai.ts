@@ -48,6 +48,7 @@ interface AnonymousAllAIResources {
     sellerSent: string;
     sellerSendFailed: string;
     sellerNotSent: string;
+    sellerModeration: string;
     sellerAlreadyExists: string;
     inquiryTitle: string;
     unsentQuestion: string;
@@ -111,6 +112,7 @@ export const ANONYMOUS_ALLAI_RESOURCES: Record<
       sellerSent: "Your question was passed to the seller.",
       sellerSendFailed: "We couldn't send your question. Try sending it again.",
       sellerNotSent: "We couldn't send this question to the seller.",
+      sellerModeration: 'Please revise your message before sending it again.',
       sellerAlreadyExists: "You already have an inquiry for this listing.",
       inquiryTitle: "Your Inquiry",
       unsentQuestion: "Unsent question",
@@ -177,6 +179,7 @@ export const ANONYMOUS_ALLAI_RESOURCES: Record<
       sellerSent: "Tu pregunta se ha enviado al vendedor.",
       sellerSendFailed: "No pudimos enviar tu pregunta. Inténtalo de nuevo.",
       sellerNotSent: "No pudimos enviar esta pregunta al vendedor.",
+      sellerModeration: 'Revisa tu mensaje antes de volver a enviarlo.',
       sellerAlreadyExists: "Ya tienes una consulta para este anuncio.",
       inquiryTitle: "Tu consulta",
       unsentQuestion: "Pregunta sin enviar",
@@ -243,6 +246,7 @@ export const ANONYMOUS_ALLAI_RESOURCES: Record<
       sellerSent: "你的问题已转交给卖家。",
       sellerSendFailed: "未能发送你的问题，请重试。",
       sellerNotSent: "未能将此问题发送给卖家。",
+      sellerModeration: '请修改消息后再发送。',
       sellerAlreadyExists: "你已对这件商品发起过咨询。",
       inquiryTitle: "你的咨询",
       unsentQuestion: "未发送的问题",

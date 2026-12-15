@@ -2,7 +2,7 @@
 
 import Link from 'next/link';
 import { AxiosError } from 'axios';
-import { customerRefusal, INQUIRY_REFUSALS } from '@/lib/customerMessages';
+import { customerRefusal, INQUIRY_MODERATION_REFUSAL, INQUIRY_REFUSALS } from '@/lib/customerMessages';
 import { useId, useLayoutEffect, useRef } from 'react';
 import { stageListingSellerDraft, type ListingDraftScope } from '@/lib/continuity/listing-seller-draft';
 import { validateListingRedirect } from '@/lib/redirect';
@@ -11,15 +11,16 @@ import type { OwnedRequest } from '@/api/client';
 
 export type ListingQuestionResources = ReturnType<typeof anonymousAllAIResources>['listingRecovery'];
 
-export function sellerQuestionFailure(error: unknown) {
+export function sellerQuestionFailure(error: unknown, copy: ListingQuestionResources) {
   const request = error instanceof AxiosError ? error.config as OwnedRequest | undefined : undefined;
   const status = error instanceof AxiosError ? error.response?.status : undefined;
   if (!status || status === 408 || status >= 500) return { kind: 'unconfirmed' } as const;
   if (status === 409) return { kind: 'conflict' } as const;
   if (status === 401 && request?._authRefreshedWithoutReplay) {
-    return { kind: 'retry' } as const;
+    return { kind: 'retry', message: copy.sellerSendFailed } as const;
   }
-  return { kind: 'failed', message: customerRefusal(error, INQUIRY_REFUSALS, '') } as const;
+  const refusal = customerRefusal(error, INQUIRY_REFUSALS, '');
+  return { kind: 'failed', message: refusal === INQUIRY_MODERATION_REFUSAL ? copy.sellerModeration : refusal } as const;
 }
 
 export function sellerQuestionLengthIssue(question: string) {

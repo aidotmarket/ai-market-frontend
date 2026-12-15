@@ -641,8 +641,7 @@ describe('InquiryWidget', () => {
         'allAI is checking current public information. You may keep waiting'
       );
       expect(status.className).not.toContain('sr-only');
-      expect(openSellerChoice().textContent).toContain('  How often is it updated?  ');
-      fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+      expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Ask the seller' }).disabled).toBe(true);
       await act(async () => {
         stream.continue();
         await vi.advanceTimersByTimeAsync(0);
@@ -651,6 +650,7 @@ describe('InquiryWidget', () => {
       expect(screen.getByRole('button', { name: 'Ask allAI' })).toBeTruthy();
       expect(status.textContent).toBe('');
       expect(status.className).toBe('sr-only');
+      expect(openSellerChoice().textContent).toContain('  How often is it updated?  ');
     } finally {
       vi.useRealTimers();
     }
