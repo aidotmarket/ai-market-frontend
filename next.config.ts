@@ -45,6 +45,7 @@ const nextConfig: NextConfig = {
       { source: '/download/aim-channel/:path*', destination: '/aim-data', permanent: true },
       { source: '/download', destination: '/sell-data', permanent: true },
       { source: '/download/aim-node', destination: '/partner#technology-partner', permanent: true },
+      { source: '/vectoraiz', destination: 'https://vectoraiz.com', permanent: false },
       { source: '/aim-node', destination: '/aim-data', permanent: true },
     ];
   },
