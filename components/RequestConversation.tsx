@@ -17,25 +17,36 @@ const resultText = {
   sent: 'Message sent. The conversation shows the approved text.',
   processing: 'Your message is still being checked. Delivery is not confirmed.',
   processing_failed: 'The message check is unavailable. Your message was not sent. You can retry this same message.',
-  held: 'Message not sent. It has been held for review.',
-  clarification_requested: 'Message not sent. Please write a clearer message.',
-  refused: 'Message not sent. Please revise your message.',
-  unusable: 'Message not sent. A safe message could not be prepared.',
+  held: 'Message not sent — it was held by automated safety review. Your draft is preserved below so you can remove personal/contact details or external links and try again.',
+  clarification_requested: 'Message not sent — please clarify or revise your draft below before sending again.',
+  refused: 'Message not sent — please revise your draft below (remove contact info or off-platform details) and try again.',
+  unusable: 'Message not sent — a safe version could not be prepared. Your draft is preserved below so you can revise and resend.',
   unknown: 'We could not confirm whether your message was sent. Check the result before writing another message.',
 };
 // Thrown only by our admission callback; transport has not dispatched.
 class LocalAdmissionRefused extends Error {}
 type Attempt = { command: RequestMessageCommand; digest?: string; state: RequestCommandResult['state'] | 'local_not_sent'; busy: boolean; flight?: symbol };
 type SelectionSettled = (responseId: string, heading: HTMLHeadingElement | null) => void;
+export type ResponseThreadSummary = { price?: number | string | null; timeline?: string | null; status?: string };
 
-export default function RequestConversation({ requestId, requestStatus, buyerReplyCount, quoteRevision = 0, navigationRevision = 0, onSelectionSettled }: { requestId: string; requestStatus: string; buyerReplyCount?: number; quoteRevision?: number; navigationRevision?: number; onSelectionSettled?: SelectionSettled }) {
+function formatResponseOptionLabel(index: number, responseId: string, summary?: ResponseThreadSummary): string {
+  if (!summary) return `Response ${index + 1} · ${responseId}`;
+  const parts: string[] = [`Response ${index + 1}`];
+  const numericPrice = summary.price != null && summary.price !== '' ? Number(summary.price) : NaN;
+  if (Number.isFinite(numericPrice)) parts.push(`$${numericPrice.toLocaleString()}`);
+  if (summary.timeline) parts.push(summary.timeline);
+  if (summary.status) parts.push(summary.status.replace(/_/g, ' '));
+  return parts.length > 1 ? parts.join(' · ') : `Response ${index + 1}`;
+}
+
+export default function RequestConversation({ requestId, requestStatus, buyerReplyCount, quoteRevision = 0, navigationRevision = 0, onSelectionSettled, responseSummaries }: { requestId: string; requestStatus: string; buyerReplyCount?: number; quoteRevision?: number; navigationRevision?: number; onSelectionSettled?: SelectionSettled; responseSummaries?: Record<string, ResponseThreadSummary> }) {
   const { user, token, isAuthenticated } = useAuthStore();
   const owner = useSyncExternalStore(subscribeAuthSessionOwner, authSessionOwner, authSessionOwner);
   if (!user || !token || !isAuthenticated) return null;
-  return <OwnedConversation key={`${requestId}:${user.id}:${owner}`} requestId={requestId} requestStatus={requestStatus} buyerReplyCount={buyerReplyCount} quoteRevision={quoteRevision} navigationRevision={navigationRevision} principal={user.id} owner={owner} onSelectionSettled={onSelectionSettled} />;
+  return <OwnedConversation key={`${requestId}:${user.id}:${owner}`} requestId={requestId} requestStatus={requestStatus} buyerReplyCount={buyerReplyCount} quoteRevision={quoteRevision} navigationRevision={navigationRevision} principal={user.id} owner={owner} onSelectionSettled={onSelectionSettled} responseSummaries={responseSummaries} />;
 }
 
-function OwnedConversation({ requestId, requestStatus, buyerReplyCount, quoteRevision, navigationRevision, principal, owner, onSelectionSettled }: { requestId: string; requestStatus: string; buyerReplyCount?: number; quoteRevision: number; navigationRevision: number; principal: string; owner: number; onSelectionSettled?: SelectionSettled }) {
+function OwnedConversation({ requestId, requestStatus, buyerReplyCount, quoteRevision, navigationRevision, principal, owner, onSelectionSettled, responseSummaries }: { requestId: string; requestStatus: string; buyerReplyCount?: number; quoteRevision: number; navigationRevision: number; principal: string; owner: number; onSelectionSettled?: SelectionSettled; responseSummaries?: Record<string, ResponseThreadSummary> }) {
   const [selector, setSelector] = useState<RequestThreadSelector | null>(null);
   const [selection, setSelection] = useState('');
   const [selectorError, setSelectorError] = useState(false);
@@ -184,9 +195,10 @@ function OwnedConversation({ requestId, requestStatus, buyerReplyCount, quoteRev
       if (result.request_id !== requestId || result.response_id !== next.command.response_id || result.client_message_nonce !== next.command.client_message_nonce || (next.digest && next.digest !== result.command_digest)) throw new Error('Unmatched result');
       next.digest = result.command_digest; next.state = result.state;
       if (['sent', 'held', 'clarification_requested', 'refused', 'unusable'].includes(result.state)) {
-        pending.current.delete(selection); setDraft('');
+        pending.current.delete(selection);
+        if (result.state === 'sent') setDraft('');
         if (result.state === 'sent' && result.message) setHistory(old => old ? { ...old, items: [...old.items.filter(m => m.id !== result.message!.id), result.message!] } : old);
-        // Completed attempts retain no original content.
+        // Completed attempts release pending lock; unsent drafts stay editable in the box.
         setAttempt(null); setNotice(resultText[result.state]);
       } else { next.busy = false; setAttempt({ ...next }); }
     } catch (error) {
@@ -239,7 +251,7 @@ function OwnedConversation({ requestId, requestStatus, buyerReplyCount, quoteRev
       ) : <p role="status">This request is {requestStatus}. New private messages cannot be sent. No private conversation history is available to you.</p>
     ) : <>
       {selector.side === 'buyer' && selector.threads.length > 0 && <p className="text-sm text-gray-600">Choose a response to read its private conversation history.</p>}
-      {selector.side === 'buyer' ? <label className="block text-sm font-medium">Response for private conversation<select aria-label="Response for private conversation" className="block w-full rounded-lg border border-gray-300 p-2 mt-1" value={selection} onChange={e => changeThread(e.target.value)}><option value="">Choose a response</option>{selector.threads.map((t, i) => <option key={t.response_id} value={t.response_id}>Response {i + 1} · {t.response_id}</option>)}</select></label> : <p className="text-sm">Your response conversation</p>}
+      {selector.side === 'buyer' ? <label className="block text-sm font-medium">Response for private conversation<select aria-label="Response for private conversation" className="block w-full rounded-lg border border-gray-300 p-2 mt-1" value={selection} onChange={e => changeThread(e.target.value)}><option value="">Choose a response</option>{selector.threads.map((t, i) => <option key={t.response_id} value={t.response_id}>{formatResponseOptionLabel(i, t.response_id, responseSummaries?.[t.response_id])}</option>)}</select></label> : <p className="text-sm">Your response conversation</p>}
       {!selecting && selector.threads.length === 0 && (
         <p role="status">
           No private conversations are available to you.

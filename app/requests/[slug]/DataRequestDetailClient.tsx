@@ -13,6 +13,7 @@ import {
   deleteDataRequest,
   submitDataRequestResponse,
   getDataRequestResponses,
+  updateDataRequestResponse,
   confirmDataRequestPublication,
   withdrawDataRequestPublication,
 } from '@/api/data-requests';
@@ -270,6 +271,12 @@ export default function DataRequestDetailClient({
   const [editFormats, setEditFormats] = useState('');
   const [editRegulatory, setEditRegulatory] = useState('');
   const [editProvenance, setEditProvenance] = useState('');
+  const [responseActionId, setResponseActionId] = useState<string | null>(null);
+  const [responseActionError, setResponseActionError] = useState('');
+  const [editingResponseId, setEditingResponseId] = useState<string | null>(null);
+  const [editResponseProposal, setEditResponseProposal] = useState('');
+  const [editResponsePrice, setEditResponsePrice] = useState('');
+  const [editResponseTimeline, setEditResponseTimeline] = useState('');
   const loadGeneration = useRef(0);
   const contextEpoch = useRef(0);
   const visitActive = useRef(false);
@@ -1108,6 +1115,84 @@ export default function DataRequestDetailClient({
       ? `${request.price_range_min != null ? `$${request.price_range_min.toLocaleString()}` : ''}${request.price_range_min != null && request.price_range_max != null ? ' – ' : ''}${request.price_range_max != null ? `$${request.price_range_max.toLocaleString()}` : ''} ${request.currency || 'USD'}`
       : null;
 
+  async function handleResponseStatus(
+    targetResponseId: string,
+    nextStatus: 'under_review' | 'accepted' | 'rejected' | 'withdrawn',
+  ) {
+    if (!request || responseActionId) return;
+    setResponseActionId(targetResponseId);
+    setResponseActionError('');
+    try {
+      const updated = await updateDataRequestResponse(targetResponseId, { status: nextStatus });
+      setResponseRecord(prev => prev ? {
+        ...prev,
+        items: prev.items.map(item => item.id === updated.id ? { ...item, ...updated } : item),
+      } : prev);
+      if (nextStatus === 'accepted') {
+        setRequest({ ...request, status: 'matched' }, true);
+      }
+      setQuoteRevision(v => v + 1);
+      toast(`Proposal marked ${nextStatus.replace(/_/g, ' ')}.`, 'success');
+    } catch (err) {
+      const detail = err instanceof AxiosError ? err.response?.data?.detail : undefined;
+      const msg = typeof detail === 'string'
+        ? detail
+        : detail && typeof detail === 'object' && 'message' in detail && typeof detail.message === 'string'
+          ? detail.message
+          : 'Could not update proposal status. Please try again.';
+      setResponseActionError(msg);
+    } finally {
+      setResponseActionId(null);
+    }
+  }
+
+  function handleStartEditResponse(resp: DataRequestResponse) {
+    setEditingResponseId(resp.id);
+    setEditResponseProposal(resp.proposal);
+    setEditResponsePrice(resp.proposed_price != null ? String(resp.proposed_price) : '');
+    setEditResponseTimeline(resp.proposed_timeline ?? resp.timeline ?? '');
+    setResponseActionError('');
+  }
+
+  async function handleSaveEditResponse(targetResponseId: string) {
+    if (!editResponseProposal.trim() || responseActionId) return;
+    setResponseActionId(targetResponseId);
+    setResponseActionError('');
+    try {
+      const parsedPrice = editResponsePrice.trim() !== '' ? Number(editResponsePrice) : undefined;
+      const updated = await updateDataRequestResponse(targetResponseId, {
+        proposal: editResponseProposal.trim(),
+        ...(parsedPrice !== undefined && Number.isFinite(parsedPrice) ? { proposed_price: parsedPrice } : {}),
+        ...(editResponseTimeline.trim() ? { proposed_timeline: editResponseTimeline.trim() } : {}),
+      });
+      setResponseRecord(prev => prev ? {
+        ...prev,
+        items: prev.items.map(item => item.id === updated.id ? { ...item, ...updated } : item),
+      } : prev);
+      setEditingResponseId(null);
+      setQuoteRevision(v => v + 1);
+      toast('Proposal updated.', 'success');
+    } catch (err) {
+      const detail = err instanceof AxiosError ? err.response?.data?.detail : undefined;
+      const msg = typeof detail === 'string'
+        ? detail
+        : detail && typeof detail === 'object' && 'message' in detail && typeof detail.message === 'string'
+          ? detail.message
+          : 'Could not save proposal changes. Please try again.';
+      setResponseActionError(msg);
+    } finally {
+      setResponseActionId(null);
+    }
+  }
+
+  const ownerResponseSummaries = isOwner && responses.length > 0
+    ? Object.fromEntries(responses.map(resp => [resp.id, {
+      price: resp.proposed_price ?? null,
+      timeline: resp.proposed_timeline ?? resp.timeline ?? null,
+      status: resp.status,
+    }]))
+    : undefined;
+
   return (
     <div className="mx-auto max-w-3xl px-4 sm:px-6 lg:px-8 py-8">
       {/* Back link */}
@@ -1423,12 +1508,18 @@ export default function DataRequestDetailClient({
         quoteRevision={quoteRevision}
         navigationRevision={conversationNavigation}
         onSelectionSettled={onConversationSelectionSettled}
+        responseSummaries={ownerResponseSummaries}
       />
 
       {/* Owner: Responses list */}
       {showOwnerResponseList && (
         <div className="mb-6">
           <h2 className="text-lg font-semibold text-gray-900 mb-4">{responses.length} response{responses.length !== 1 ? 's' : ''}</h2>
+          {responseActionError && (
+            <p role="alert" className="mb-3 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">
+              {responseActionError}
+            </p>
+          )}
           <div className="space-y-4">
             {responses.map((resp) => (
               <div key={resp.id} className="rounded-xl border border-gray-200 p-4">
@@ -1446,6 +1537,36 @@ export default function DataRequestDetailClient({
                   )}
                   {(resp.proposed_timeline ?? resp.timeline) && <span>Timeline: {resp.proposed_timeline ?? resp.timeline}</span>}
                 </div>
+                {(resp.status === 'submitted' || resp.status === 'under_review') && (
+                  <div className="mt-3 flex flex-wrap gap-2">
+                    {resp.status === 'submitted' && (
+                      <button
+                        type="button"
+                        disabled={responseActionId !== null}
+                        onClick={() => void handleResponseStatus(resp.id, 'under_review')}
+                        className="rounded-lg border border-gray-300 px-3 py-1.5 text-xs font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-50"
+                      >
+                        Mark Under Review
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={responseActionId !== null}
+                      onClick={() => void handleResponseStatus(resp.id, 'accepted')}
+                      className="rounded-lg bg-green-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-green-800 disabled:opacity-50"
+                    >
+                      Accept Proposal
+                    </button>
+                    <button
+                      type="button"
+                      disabled={responseActionId !== null}
+                      onClick={() => void handleResponseStatus(resp.id, 'rejected')}
+                      className="rounded-lg border border-red-300 px-3 py-1.5 text-xs font-medium text-red-700 hover:bg-red-50 disabled:opacity-50"
+                    >
+                      Reject Proposal
+                    </button>
+                  </div>
+                )}
               </div>
             ))}
           </div>
@@ -1455,12 +1576,94 @@ export default function DataRequestDetailClient({
       {showReceipt && (
         <div role="status" className={conflictReceipt ? 'mb-6 rounded-xl border border-gray-200 p-6' : 'mb-6 rounded-xl border border-green-200 bg-green-50 p-6'}>
           <h2 className="text-lg font-semibold">{conflictReceipt ? 'Existing saved quote' : 'Quote recorded'}</h2>
+          {responseActionError && (
+            <p role="alert" className="mt-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">
+              {responseActionError}
+            </p>
+          )}
           {receipts.map((response) => (
             <div key={response.id} className="mt-3 text-sm">
               <p>Response ID: {response.id} · Status: {response.status}</p>
-              <p className="whitespace-pre-wrap">{response.proposal}</p>
-              {response.proposed_price != null && <p>Price: ${response.proposed_price.toLocaleString()}</p>}
-              {(response.proposed_timeline ?? response.timeline) && <p>Timeline: {response.proposed_timeline ?? response.timeline}</p>}
+              {editingResponseId === response.id ? (
+                <div className="mt-2 space-y-2 rounded-lg border border-gray-200 bg-white p-3">
+                  <label className="block text-xs font-medium text-gray-700">
+                    Proposal
+                    <textarea
+                      value={editResponseProposal}
+                      onChange={e => setEditResponseProposal(e.target.value)}
+                      rows={3}
+                      className="mt-1 block w-full rounded border border-gray-300 p-2 text-sm"
+                    />
+                  </label>
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    <label className="block text-xs font-medium text-gray-700">
+                      Proposed Price (USD)
+                      <input
+                        type="number"
+                        min="0"
+                        value={editResponsePrice}
+                        onChange={e => setEditResponsePrice(e.target.value)}
+                        className="mt-1 block w-full rounded border border-gray-300 p-2 text-sm"
+                      />
+                    </label>
+                    <label className="block text-xs font-medium text-gray-700">
+                      Timeline
+                      <input
+                        type="text"
+                        value={editResponseTimeline}
+                        onChange={e => setEditResponseTimeline(e.target.value)}
+                        className="mt-1 block w-full rounded border border-gray-300 p-2 text-sm"
+                      />
+                    </label>
+                  </div>
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      disabled={responseActionId !== null || !editResponseProposal.trim()}
+                      onClick={() => void handleSaveEditResponse(response.id)}
+                      className="rounded-lg bg-[#3F51B5] px-3 py-1.5 text-xs font-medium text-white disabled:opacity-50"
+                    >
+                      Save changes
+                    </button>
+                    <button
+                      type="button"
+                      disabled={responseActionId !== null}
+                      onClick={() => setEditingResponseId(null)}
+                      className="rounded-lg border border-gray-300 px-3 py-1.5 text-xs font-medium text-gray-700"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <>
+                  <p className="whitespace-pre-wrap">{response.proposal}</p>
+                  {response.proposed_price != null && <p>Price: ${response.proposed_price.toLocaleString()}</p>}
+                  {(response.proposed_timeline ?? response.timeline) && <p>Timeline: {response.proposed_timeline ?? response.timeline}</p>}
+                  {(response.status === 'submitted' || response.status === 'under_review') && (
+                    <div className="mt-2 flex flex-wrap gap-2">
+                      {response.status === 'submitted' && (
+                        <button
+                          type="button"
+                          disabled={responseActionId !== null}
+                          onClick={() => handleStartEditResponse(response)}
+                          className="rounded-lg border border-gray-300 bg-white px-3 py-1 text-xs font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-50"
+                        >
+                          Edit quote
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        disabled={responseActionId !== null}
+                        onClick={() => void handleResponseStatus(response.id, 'withdrawn')}
+                        className="rounded-lg border border-red-300 bg-white px-3 py-1 text-xs font-medium text-red-700 hover:bg-red-50 disabled:opacity-50"
+                      >
+                        Withdraw quote
+                      </button>
+                    </div>
+                  )}
+                </>
+              )}
             </div>
           ))}
           <p className="mt-3 text-sm">{conflictReceipt ? 'The service could not verify that this quote matches your submission. Your draft is preserved.'
