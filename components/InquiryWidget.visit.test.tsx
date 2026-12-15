@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { AxiosError } from 'axios';
+import { completeListingSellerAuth, listingSellerAuthAttempt, noteListingSellerRegistration, stageListingSellerDraft } from '@/lib/continuity/listing-seller-draft';
 import { useAuthStore } from '@/store/auth';
 import InquiryWidget from './InquiryWidget';
 import type { ConversationDetail, User } from '@/types';
@@ -16,7 +18,7 @@ const detail = (id = 'a'): ConversationDetail => ({ id, listing_id: `listing-${i
 function deferred<T>() { let resolve!: (v: T) => void; let reject!: (e: unknown) => void; const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; }
 function auth(id: string | null, token = id ? `synthetic-${id}` : null) { useAuthStore.setState({ user: id ? { id } as User : null, token, isAuthenticated: !!id, hydrated: true, isLoading: false }); }
 const widget = (id = 'a') => <InquiryWidget listingId={`listing-${id}`} listingSlug={id} listingTitle={`Listing ${id}`}/>;
-function submit() { fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Synthetic initial question' } }); fireEvent.click(screen.getByRole('button', { name: useAuthStore.getState().isAuthenticated ? 'Submit Question' : 'Ask allAI' })); }
+function submit() { fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Synthetic initial question' } }); fireEvent.click(screen.getByRole('button', { name: useAuthStore.getState().isAuthenticated ? 'Send to seller' : 'Ask allAI' })); }
 beforeEach(() => { vi.resetAllMocks(); mock.pollConversation.mockResolvedValue({ new_messages: [], inquiry_status: 'awaiting_seller', has_more: false }); auth('buyer-a'); Element.prototype.scrollIntoView = vi.fn(); sessionStorage.clear(); vi.stubGlobal('fetch', vi.fn(() => { throw new Error('Network forbidden'); })); vi.stubGlobal('XMLHttpRequest', class {
     constructor() { throw new Error('Network forbidden'); }
 }); });
@@ -39,7 +41,7 @@ it('does not show or poll a late create result from listing A in listing B', asy
     await act(async () => pending.resolve(detail()));
     expect(screen.queryByText('Private thread a')).toBeNull();
     expect(mock.pollConversation).not.toHaveBeenCalled();
-    expect(screen.getByRole('button', { name: 'Submit Question' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Ask allAI' })).toBeTruthy();
 });
 it('does not install a late old-account thread after another account arrives', async () => {
     const pending = deferred<ConversationDetail>();
@@ -59,7 +61,7 @@ it('preserves an ordinary same-account token refresh and does not repeat creatio
     await act(async () => auth('buyer-a', 'synthetic-refreshed-token'));
     expect(screen.getByText('Private thread a')).toBeTruthy();
     expect(mock.createInquiry).toHaveBeenCalledTimes(1);
-    expect(mock.createInquiry).toHaveBeenCalledWith('listing-a', 'Synthetic initial question');
+    expect(mock.createInquiry).toHaveBeenCalledWith('listing-a', 'Synthetic initial question', true, expect.any(AbortSignal));
 });
 const changeDraft = (value: string) => fireEvent.change(screen.getByRole('textbox'), { target: { value } });
 const settle = async () => { await act(async () => { }); };
@@ -123,10 +125,12 @@ it('allows one initial dispatch, keeps pending work through token refresh and re
     fireEvent.click(screen.getByRole('button', { name: 'Submitting...' }));
     act(() => auth('buyer-a', 'rotated'));
     expect(mock.createInquiry).toHaveBeenCalledTimes(1);
-    await act(async () => pending.reject(new Error('Refused')));
+    const refusal = new AxiosError('Refused');
+    refusal.response = { status: 422 } as typeof refusal.response;
+    await act(async () => pending.reject(refusal));
     expect(screen.getByRole('alert')).toBeTruthy();
     mock.createInquiry.mockResolvedValueOnce(detail());
-    fireEvent.click(screen.getByRole('button', { name: 'Submit Question' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Send to seller' }));
     await settle();
     expect(mock.createInquiry).toHaveBeenCalledTimes(2);
     changeDraft('Retained draft');
@@ -224,7 +228,7 @@ it('retires pending initial writes on unmount without replaying them', async () 
     expect(mock.createInquiry).toHaveBeenCalledTimes(1);
     expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toBe('New mount draft');
 });
-it('retires anonymous session creation and restores only the destination listing draft', async () => {
+it('retires anonymous session creation and withholds an unbound destination draft', async () => {
     auth(null);
     const pending = deferred<string>();
     anonymous.createAnonymousSession.mockReturnValueOnce(pending.promise);
@@ -235,7 +239,7 @@ it('retires anonymous session creation and restores only the destination listing
     await act(async () => pending.resolve('obsolete-session'));
     expect(anonymous.sendAnonymousMessage).not.toHaveBeenCalled();
     expect(screen.queryByText('Synthetic initial question', { selector: 'p' })).toBeNull();
-    expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toBe('Recovered listing B draft');
+    expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toBe('');
 });
 it('retires a stalled anonymous handoff when sign-out and sign-in are batched', async () => {
     vi.useFakeTimers();
@@ -257,7 +261,7 @@ it('retires a stalled anonymous handoff when sign-out and sign-in are batched', 
     mock.createInquiry.mockReturnValue(deferred<ConversationDetail>().promise);
     submit();
     expect(mock.createInquiry).toHaveBeenCalledTimes(1);
-    expect(mock.createInquiry).toHaveBeenCalledWith('listing-a', 'Synthetic initial question');
+    expect(mock.createInquiry).toHaveBeenCalledWith('listing-a', 'Synthetic initial question', true, expect.any(AbortSignal));
 });
 it('starts a fresh anonymous session after completed public answers and listing A-B-A', async () => {
     auth(null);
@@ -312,11 +316,76 @@ it('blocks duplicate initial dispatches inside a single React turn', async () =>
     mock.createInquiry.mockReturnValueOnce(pending.promise);
     render(widget());
     changeDraft('One initial question');
-    const button = screen.getByRole('button', { name: 'Submit Question' });
+    const button = screen.getByRole('button', { name: 'Send to seller' });
     act(() => {
         button.dispatchEvent(new MouseEvent('click', { bubbles: true }));
         button.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     });
     expect(mock.createInquiry).toHaveBeenCalledTimes(1);
     await act(async () => pending.resolve(detail()));
+});
+
+const draftScope = { listingId: 'listing-a', destination: '/listings/a' };
+const privateQuestion = '  Can I request other data sets? 🧪\n  ';
+
+it.each(['wrong listing', 'account switch', 'replacement document', 'unrelated auth', 'wrong signup account'] as const)(
+  'does not restore or send a stale draft after %s',
+  (scenario) => {
+    auth(null);
+    const signup = scenario === 'wrong signup account';
+    stageListingSellerDraft(draftScope, privateQuestion, signup ? 'register' : 'login');
+    const attempt = listingSellerAuthAttempt(draftScope.destination);
+    if (signup) noteListingSellerRegistration(attempt, { id: 'expected-buyer' } as User);
+    if (scenario === 'replacement document') window.dispatchEvent(new Event('pagehide'));
+    auth('buyer-a');
+    if (scenario !== 'unrelated auth') completeListingSellerAuth(attempt);
+    if (scenario === 'account switch') {
+      auth('buyer-b');
+      auth('buyer-a');
+    }
+    const view = render(widget(scenario === 'wrong listing' ? 'b' : 'a'));
+    expect(screen.queryByText('Question for the seller')).toBeNull();
+    view.rerender(widget('a'));
+    expect(screen.queryByText('Question for the seller')).toBeNull();
+    expect(mock.createInquiry).not.toHaveBeenCalled();
+  },
+);
+
+it('restores a canceled sign-in as a draft and consumes the old auth attempt', () => {
+    auth(null);
+    stageListingSellerDraft(draftScope, privateQuestion, 'login');
+    const abandoned = listingSellerAuthAttempt(draftScope.destination);
+    const view = render(widget());
+    expect(screen.getByText('Question for the seller').parentElement?.textContent).toContain(privateQuestion);
+    expect(listingSellerAuthAttempt(draftScope.destination)).toBeUndefined();
+    act(() => {
+        auth('buyer-a');
+        completeListingSellerAuth(abandoned);
+    });
+    view.rerender(widget());
+    expect(screen.queryByText('Question for the seller')).toBeNull();
+    expect(mock.createInquiry).not.toHaveBeenCalled();
+});
+
+it('keeps an uncertain dispatch unconfirmed and never retries it silently', async () => {
+    mock.createInquiry.mockRejectedValueOnce(new Error('Lost acknowledgement'));
+    render(widget());
+    submit();
+    await settle();
+    expect(screen.getByText(/delivery could not be confirmed/i)).toBeTruthy();
+    expect((screen.getByRole('button', { name: 'Send to seller' }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(screen.getByRole('button', { name: 'Send to seller' }));
+    expect(mock.createInquiry).toHaveBeenCalledTimes(1);
+});
+
+it('retains a newer edit when a seller send is confirmed', async () => {
+    const pending = deferred<ConversationDetail>();
+    mock.createInquiry.mockReturnValue(pending.promise);
+    render(widget());
+    submit();
+    const newer = '  Independent edit 🧪\n ';
+    changeDraft(newer);
+    await act(async () => pending.resolve(detail()));
+    expect((screen.getByRole('textbox', { name: 'Question for the seller' }) as HTMLTextAreaElement).value).toBe(newer);
+    expect(mock.createInquiry).toHaveBeenCalledExactlyOnceWith('listing-a', 'Synthetic initial question', true, expect.any(AbortSignal));
 });

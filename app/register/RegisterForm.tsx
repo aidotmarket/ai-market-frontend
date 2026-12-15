@@ -7,6 +7,7 @@ import { useAuthStore } from '@/store/auth';
 import { useToast } from '@/components/Toast';
 import { validateListingRedirect, validateRedirect } from '@/lib/redirect';
 import { connectorRequestPath, initiateConnectorContinuation, readConnectorContinuation } from '@/lib/aim-data-continuation';
+import { listingSellerAuthAttempt, noteListingSellerRegistration } from '@/lib/continuity/listing-seller-draft';
 import { AxiosError } from 'axios';
 import OAuthButtons from '@/components/OAuthButtons';
 import VersionedTermsCopy from '@/components/legal/VersionedTermsCopy';
@@ -60,7 +61,9 @@ export default function RegisterForm() {
     }
 
     try {
-      await register(email, password, firstName || undefined, lastName || undefined, 'buyer', undefined);
+      const attempt = listingSellerAuthAttempt(listingRedirect);
+      const registered = await register(email, password, firstName || undefined, lastName || undefined, 'buyer', undefined);
+      noteListingSellerRegistration(attempt, registered);
       toast('Account created. Check your email to verify your account.', 'success');
       setVerifySentTo(email);
     } catch (err) {

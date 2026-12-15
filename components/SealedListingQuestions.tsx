@@ -1,6 +1,12 @@
 'use client';
 
 import { useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
+import Link from 'next/link';
+import { AxiosError } from 'axios';
+import { createInquiry } from '@/api/conversations';
+import { customerRefusal, INQUIRY_REFUSALS } from '@/lib/customerMessages';
+import { takeListingSellerDraft } from '@/lib/continuity/listing-seller-draft';
+import { PublicListingLinks, SellerQuestionButton, SellerQuestionChoice, type ListingInformationLinks } from '@/components/ListingSellerQuestion';
 import { readAnonymousMessageStream } from '@/api/anonymousChat';
 import { useAllAILocale } from '@/components/allai/AllAIContext';
 import AllAIMarkdown from '@/components/allai/AllAIMarkdown';
@@ -8,7 +14,7 @@ import { authSessionOwner, isAuthSessionOwner, subscribeAuthSessionOwner } from 
 import { MAX_CHECKPOINT_BYTES } from '@/lib/continuity/checkpoint';
 import { openListingCheckpoint, type ListingAdmission } from '@/lib/continuity/listing';
 import type { Action, Snapshot } from '@/lib/continuity/state';
-import { anonymousAllAIResources, isAnonymousSafeOutcome, type AnonymousAllAILocale } from '@/lib/i18n/anonymous-allai';
+import { anonymousAllAIResources, isAnonymousSafeOutcome, isListingSellerFallback, type AnonymousAllAILocale } from '@/lib/i18n/anonymous-allai';
 import { authSessionIdentity, useAuthStore } from '@/store/auth';
 
 type ListingSnapshot = Snapshot<'listing'>;
@@ -18,11 +24,22 @@ type View = {
   draft?: string;
   writeFailed?: boolean;
   unsavedTurn?: boolean;
+  sellerChoice?: string;
+  restoredQuestion?: string;
+  sellerPending?: boolean;
+  sellerUnconfirmed?: boolean;
+  sellerError?: string;
+  inquiryId?: string;
 };
+
+function listingVisit(admission: ListingAdmission) {
+  const { flowId, visitId, generation } = admission.options.scope;
+  return { flowId, visitId, generation };
+}
 
 const ATTEMPT_TIMEOUT_MS = 45_000;
 
-export default function SealedListingQuestions({ admission, listingId, listingSlug }: {
+export default function SealedListingQuestions({ admission, listingId, listingSlug, ...links }: ListingInformationLinks & {
   admission: ListingAdmission | null;
   listingId: string;
   listingSlug: string;
@@ -32,13 +49,20 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
   const owner = useSyncExternalStore(subscribeAuthSessionOwner, authSessionOwner, authSessionOwner);
   const locale = useAllAILocale();
   const resources = anonymousAllAIResources(locale);
+  const copy = resources.listingRecovery;
   const destination = `/listings/${encodeURIComponent(listingSlug)}`;
   const [view, setView] = useState<View>({ snapshot: null });
+  const returnedDraft = useRef<{ admission: ListingAdmission; question: string }>(null);
   const suspendedAdmissions = useRef(new WeakSet<ListingAdmission>());
   const controls = useRef<{
+    admission: ListingAdmission;
     accept: (action: Action) => ListingSnapshot | null;
     ask: (locale: AnonymousAllAILocale) => void;
     retry: (interrupt: boolean) => void;
+    chooseSeller: (question?: string) => void;
+    discardRestored: () => void;
+    current: () => boolean;
+    sendSeller: (expectedText: string, ordinal?: number) => void;
   }>(null);
 
   useLayoutEffect(() => {
@@ -50,18 +74,24 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
     if (!admission || suspendedAdmissions.current.has(admission) || !hydrated
       || accountId === undefined || admission.authOwner !== owner
       || admission.options.scope.resourceId !== listingId || admission.options.scope.destination !== destination) {
+      returnedDraft.current = null;
       setView({ snapshot: null });
       return;
     }
 
     const opened = openListingCheckpoint(admission, accountId, bindingIsCurrent);
     if (!opened) {
+      returnedDraft.current = null;
       setView({ snapshot: null });
       return;
     }
     const { checkpoint } = opened;
+    const scope = { listingId, destination, ...listingVisit(admission) };
     const { streamQuestion } = admission;
-    const suspendAdmission = () => suspendedAdmissions.current.add(admission);
+    const suspendAdmission = () => {
+      suspendedAdmissions.current.add(admission);
+      returnedDraft.current = null;
+    };
     const now = admission.options.now ?? Date.now;
     let active = true;
     let expiryTimer: ReturnType<typeof setTimeout>;
@@ -70,17 +100,31 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
     let abort: (() => void) | undefined;
     let unsaved: TerminalAction | undefined;
     let writeFailed = false;
+    let sellerChoice: string | undefined;
+    if (returnedDraft.current?.admission !== admission) {
+      const restored = takeListingSellerDraft(scope);
+      returnedDraft.current = restored ? { admission, question: restored.question } : null;
+    }
+    let restoredQuestion = returnedDraft.current?.question;
+    let sellerRequest: AbortController | undefined;
+    let sellerUnconfirmed = false;
+    let sellerError: string | undefined;
+    let inquiryId: string | undefined;
 
     function publish() {
-      setView({ snapshot, writeFailed, unsavedTurn: Boolean(unsaved) });
+      setView({ snapshot, writeFailed, unsavedTurn: Boolean(unsaved), sellerChoice,
+        restoredQuestion, sellerPending: Boolean(sellerRequest), sellerUnconfirmed, sellerError, inquiryId });
     }
 
     function release() {
       active = false;
       controls.current = null;
       snapshot = null;
+      sellerChoice = undefined;
+      restoredQuestion = undefined;
       unsaved = undefined;
       abort?.();
+      sellerRequest?.abort();
       clearTimeout(expiryTimer);
       checkpoint.release();
     }
@@ -135,6 +179,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
       scheduleExpiry();
       if (result.status === 'accepted' && result.snapshot.kind === 'listing') {
         snapshot = result.snapshot;
+        if (action.type === 'edit-question') sellerChoice = undefined;
         writeFailed = false;
         publish();
         return snapshot;
@@ -231,8 +276,58 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
       }
     }
 
+    function sellerText(ordinal?: number) {
+      const turn = snapshot?.turns.find(turn => turn.ordinal === ordinal);
+      if (ordinal === undefined) return restoredQuestion;
+      if (turn?.result.kind === 'answered'
+        || (turn?.result.kind === 'fallback' && isListingSellerFallback(turn.result.outcome))) return turn.question;
+    }
+
+    async function sendSeller(expectedText: string, ordinal?: number) {
+      if (!revalidate() || !isAuthenticated || !accountId || sellerRequest || sellerUnconfirmed || inquiryId) return;
+      const exactQuestion = sellerText(ordinal);
+      if (exactQuestion !== expectedText || !exactQuestion.trim()) return;
+      const controller = new AbortController();
+      sellerRequest = controller;
+      sellerError = undefined;
+      publish();
+      try {
+        const inquiry = await createInquiry(listingId, exactQuestion, true, controller.signal);
+        if (!revalidate()) return;
+        inquiryId = inquiry.id;
+        restoredQuestion = undefined;
+        returnedDraft.current = null;
+      } catch (error) {
+        if (!revalidate()) return;
+        const status = error instanceof AxiosError ? error.response?.status : undefined;
+        if (!status || status === 408 || status >= 500) sellerUnconfirmed = true;
+        else sellerError = status === 409
+          ? 'You already have an inquiry for this listing. Check your dashboard.'
+          : customerRefusal(error, INQUIRY_REFUSALS, "We couldn't send your question. Try sending it again.");
+      } finally {
+        if (active && snapshot) {
+          sellerRequest = undefined;
+          publish();
+        }
+      }
+    }
+
     controls.current = {
+      admission,
       accept,
+      current: revalidate,
+      chooseSeller: (question) => {
+        if (!revalidate()) return;
+        sellerChoice = question;
+        publish();
+      },
+      discardRestored: () => {
+        if (!revalidate()) return;
+        restoredQuestion = undefined;
+        returnedDraft.current = null;
+        publish();
+      },
+      sendSeller: (expectedText, ordinal) => void sendSeller(expectedText, ordinal),
       ask: questionLocale => void ask(questionLocale),
       retry: (interrupt) => {
         if (!unsaved) return;
@@ -269,15 +364,23 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
     };
   }, [admission, accountId, destination, hydrated, isAuthenticated, listingId, owner]);
 
-  const { snapshot, draft, writeFailed, unsavedTurn } = view;
+  const { snapshot, draft, writeFailed, unsavedTurn, sellerChoice, restoredQuestion, sellerPending, sellerUnconfirmed, sellerError, inquiryId } = view;
   const question = snapshot?.draft.question ?? draft ?? '';
   const pending = snapshot?.turns.at(-1)?.result.kind === 'pending';
+  const sellerButton = (text: string, ordinal?: number) => <SellerQuestionButton copy={copy} signedIn={isAuthenticated}
+    disabled={!!(sellerPending || sellerUnconfirmed || inquiryId)}
+    onClick={() => {
+      const currentControls = controls.current;
+      if (!currentControls || currentControls.admission !== admission) return;
+      if (isAuthenticated) currentControls.sendSeller(text, ordinal);
+      else currentControls.chooseSeller(text);
+    }} />;
   return (
     <section className="rounded-xl border border-gray-200 p-6">
       <h3 id="ask-a-question" tabIndex={-1} className="scroll-mt-24 font-semibold text-gray-900 mb-3">Ask a Question</h3>
       {snapshot && !isAuthenticated && (
         <p className="text-sm text-gray-500 mb-4">
-          allAI answers using public listing information.
+          {copy.sellerGuidance}
         </p>
       )}
       {!!snapshot?.turns.length && (
@@ -286,10 +389,17 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
             <li key={ordinal} className="rounded-lg border border-gray-200 p-3 text-sm">
               <p className="mb-2 whitespace-pre-wrap">{question}</p>
               {result.kind === 'answered' && <AllAIMarkdown theme="light">{result.answer}</AllAIMarkdown>}
-              {result.kind === 'fallback' && <p>{resources.safeOutcomes[result.outcome]}</p>}
+              {result.kind === 'fallback' && (isListingSellerFallback(result.outcome)
+                ? <>
+                    <p>{result.outcome === 'retrieval_unavailable' ? copy.retrievalUnavailable : copy.noAnswer}</p>
+                    <PublicListingLinks copy={copy} {...links} />
+                  </>
+                : <p>{resources.safeOutcomes[result.outcome]}</p>)}
               {result.kind === 'interrupted' && <p>allAI did not finish answering this question.</p>}
               {result.kind === 'failed' && <p>{resources.listingRecovery.retrievalUnavailable}</p>}
               {result.kind === 'pending' && !unsavedTurn && <p>{'Checking public information…'}</p>}
+              {(result.kind === 'answered' || (result.kind === 'fallback' && isListingSellerFallback(result.outcome))) &&
+                sellerButton(question, ordinal)}
               {['fallback', 'failed', 'interrupted'].includes(result.kind) && (
                 <button type="button" className="mt-2 text-[#3F51B5] underline"
                   onClick={() => controls.current?.accept({ type: 'recover-question', ordinal, draftRevision: snapshot.draftRevision })}>
@@ -312,6 +422,26 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
           Ask allAI
         </button>
       )}
+      {snapshot && restoredQuestion !== undefined && (
+        <div className="mt-3 rounded-lg border border-gray-200 p-3 text-sm">
+          <p className="font-medium">{copy.sellerDraft}</p>
+          <p className="whitespace-pre-wrap break-words">{restoredQuestion}</p>
+          {sellerButton(restoredQuestion)}
+          <button type="button" className="ml-3 min-h-11 underline" onClick={() => controls.current?.discardRestored()}>{copy.cancel}</button>
+        </div>
+      )}
+      {snapshot && admission && sellerChoice !== undefined && !isAuthenticated && (
+        <SellerQuestionChoice scope={{ listingId, destination, ...listingVisit(admission) }}
+          question={sellerChoice} copy={copy} current={() => controls.current?.current() ?? false}
+          onCancel={() => controls.current?.chooseSeller()} />
+      )}
+      {sellerError && <p role="alert">{sellerError}</p>}
+      {sellerUnconfirmed && <p role="status">{copy.sellerUnconfirmed}{' '}
+        <Link href="/dashboard/inquiries" className="underline">{copy.viewInquiries}</Link>
+      </p>}
+      {inquiryId && <p role="status">{copy.sellerSent}{' '}
+        <Link href={`/dashboard/inquiries/${encodeURIComponent(inquiryId)}`} className="underline">{copy.viewInquiry}</Link>
+      </p>}
       {writeFailed && <p role="alert" className="mt-2 text-sm text-gray-700">Your last change could not be saved.</p>}
       {unsavedTurn && (
         <div className="mt-2 flex gap-3 text-sm text-[#3F51B5]">

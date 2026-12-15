@@ -4,7 +4,7 @@ import { act, cleanup, fireEvent, render, renderHook, screen } from '@testing-li
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AxiosError } from 'axios';
 import { useConversationPoll } from '@/hooks/useConversationPoll';
-import { pollConversation, replyToConversation } from '@/api/conversations';
+import { createInquiry, pollConversation, replyToConversation } from '@/api/conversations';
 import DetailPage from '@/app/dashboard/inquiries/[id]/page';
 import SellerPage from '@/app/dashboard/seller/inquiries/page';
 import InquiryWidget from '@/components/InquiryWidget';
@@ -52,6 +52,15 @@ beforeEach(() => {
 afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); });
 
 describe('actual API and mounted poll transport', () => {
+  it('uses the mediated writer with exact text and skips credential replay on explicit seller send', async () => {
+    const question = '  How do I get a full data set 🧪\n  ';
+    const { signal } = new AbortController();
+    client.post.mockResolvedValueOnce({ data: detail() });
+    await expect(createInquiry('listing', question, true, signal)).resolves.toEqual(detail());
+    expect(client.post).toHaveBeenCalledExactlyOnceWith('/conversations/', {
+      listing_id: 'listing', question, request_seller: true,
+    }, { skipAuthReplay: true, signal });
+  });
   it('keeps reply acknowledgement distinct and preserves the poll envelope and encoded routes', async () => {
     const ack = { success: true, message_id: 'm2', filtered: true, mediation_disclosure: 'Mediated' };
     client.post.mockResolvedValue({ data: ack }); client.get.mockResolvedValue(envelope([message()]));
@@ -110,7 +119,7 @@ async function mountPage(kind: 'detail' | 'seller' | 'widget', response?: Promis
     client.post.mockResolvedValueOnce({ data: detail() });
     const view = render(<InquiryWidget listingId="listing-a" listingSlug="a" listingTitle="Listing a" />);
     fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Initial server question' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Submit Question' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Send to seller' }));
     await settle();
     client.post.mockClear();
     return view;
@@ -236,7 +245,7 @@ describe.each(['detail', 'seller', 'widget'] as const)('%s mounted reply form', 
       view.rerender(<InquiryWidget listingId="listing-b" listingSlug="b" listingTitle="Listing b" />);
       client.post.mockResolvedValueOnce({ data: detail('b', [message('b1', 'b', first, 'New thread question')]) });
       fireEvent.change(screen.getByRole('textbox'), { target: { value: 'New thread question' } });
-      fireEvent.click(screen.getByRole('button', { name: 'Submit Question' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Send to seller' }));
     } else if (kind === 'seller') fireEvent.click(screen.getByRole('button', { name: /Listing b/ }));
     else { const params = Promise.resolve({ id: 'b' }); await act(async () => { view.rerender(<Suspense fallback="Suspended"><DetailPage params={params} /></Suspense>); }); }
     await settle();
@@ -259,7 +268,7 @@ describe.each(['detail', 'seller', 'widget'] as const)('%s mounted reply form', 
       view.rerender(<InquiryWidget listingId="listing-b" listingSlug="b" listingTitle="Listing b" />);
       client.post.mockResolvedValueOnce({ data: detail('b', [message('b1', 'b', first, 'New thread question')]) });
       fireEvent.change(screen.getByRole('textbox'), { target: { value: 'New thread question' } });
-      fireEvent.click(screen.getByRole('button', { name: 'Submit Question' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Send to seller' }));
     } else if (kind === 'seller') fireEvent.click(screen.getByRole('button', { name: /Listing b/ }));
     else { const params = Promise.resolve({ id: 'b' }); await act(async () => { view.rerender(<Suspense fallback="Suspended"><DetailPage params={params} /></Suspense>); }); }
     await settle(); pending.resolve(envelope([message('old', 'a', later, 'Late poll reply')], 'closed')); await settle();
@@ -282,7 +291,7 @@ describe.each(['detail', 'seller', 'widget'] as const)('%s mounted reply form', 
       view.rerender(<InquiryWidget listingId="listing-b" listingSlug="b" listingTitle="Listing b" />);
       client.post.mockResolvedValueOnce({ data: detail('b', [message('b1', 'b', first, 'New thread question')]) });
       fireEvent.change(screen.getByRole('textbox'), { target: { value: 'New thread question' } });
-      fireEvent.click(screen.getByRole('button', { name: 'Submit Question' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Send to seller' }));
     } else if (kind === 'seller') fireEvent.click(screen.getByRole('button', { name: /Listing b/ }));
     else { const params = Promise.resolve({ id: 'b' }); await act(async () => { view.rerender(<Suspense fallback="Suspended"><DetailPage params={params} /></Suspense>); }); }
     await settle(); const reads = client.get.mock.calls.length;

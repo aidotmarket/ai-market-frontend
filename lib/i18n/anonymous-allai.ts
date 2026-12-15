@@ -32,6 +32,18 @@ interface AnonymousAllAIResources {
     guidance: string;
     search: string;
     support: string;
+    sellerGuidance: string;
+    askSeller: string;
+    sendSeller: string;
+    sellerAuth: string;
+    sellerSignUp: string;
+    sellerSignIn: string;
+    cancel: string;
+    sellerDraft: string;
+    sellerSent: string;
+    viewInquiry: string;
+    viewInquiries: string;
+    sellerUnconfirmed: string;
     signIn: string;
     noAnswer: string;
     retrievalUnavailable: string;
@@ -71,7 +83,19 @@ export const ANONYMOUS_ALLAI_RESOURCES: Record<
       timeout: 'This is taking longer than expected.',
       guidance: 'Try a narrower question about the listing description, data format, or license.',
       search: 'Search the catalogue',
-      support: 'Contact support',
+      support: "Contact support",
+      sellerGuidance: "allAI answers using public listing information. You can also ask the seller directly.",
+      askSeller: "Ask the seller",
+      sendSeller: "Send to seller",
+      sellerAuth: "Create a free account or sign in with your existing account. You can review this question and send it to the seller after signing in.",
+      sellerSignUp: "Create a free account",
+      sellerSignIn: "Sign in",
+      cancel: "Cancel",
+      sellerDraft: "Question for the seller",
+      sellerSent: "Your question was passed to the seller.",
+      viewInquiry: "View full conversation",
+      viewInquiries: "View your inquiries",
+      sellerUnconfirmed: "Delivery could not be confirmed. Check your inquiries before trying again.",
       signIn: 'Sign in to ask the seller.',
       noAnswer: 'allAI couldn’t find a reliable answer in the public listing information.',
       retrievalUnavailable: 'allAI couldn’t check the public listing information right now.',
@@ -114,7 +138,19 @@ export const ANONYMOUS_ALLAI_RESOURCES: Record<
       timeout: 'La respuesta está tardando más de lo esperado.',
       guidance: 'Prueba con una pregunta más concreta sobre la descripción del anuncio, el formato de los datos o la licencia.',
       search: 'Buscar en el catálogo',
-      support: 'Contactar con soporte',
+      support: "Contactar con soporte",
+      sellerGuidance: "allAI responde con información pública del anuncio. También puedes preguntar directamente al vendedor.",
+      askSeller: "Preguntar al vendedor",
+      sendSeller: "Enviar al vendedor",
+      sellerAuth: "Crea una cuenta gratuita o inicia sesión con tu cuenta. Podrás revisar esta pregunta y enviársela al vendedor después de iniciar sesión.",
+      sellerSignUp: "Crear una cuenta gratuita",
+      sellerSignIn: "Iniciar sesión",
+      cancel: "Cancelar",
+      sellerDraft: "Pregunta para el vendedor",
+      sellerSent: "Tu pregunta se ha enviado al vendedor.",
+      viewInquiry: "Ver la conversación completa",
+      viewInquiries: "Ver tus consultas",
+      sellerUnconfirmed: "No se pudo confirmar el envío. Revisa tus consultas antes de volver a intentarlo.",
       signIn: 'Inicia sesión para preguntar al vendedor.',
       noAnswer: 'allAI no pudo encontrar una respuesta fiable en la información pública del anuncio.',
       retrievalUnavailable: 'allAI no pudo consultar la información pública del anuncio en este momento.',
@@ -157,7 +193,19 @@ export const ANONYMOUS_ALLAI_RESOURCES: Record<
       timeout: '回答所需的时间比预期更长。',
       guidance: '请尝试就商品描述、数据格式或许可提出更具体的问题。',
       search: '搜索目录',
-      support: '联系支持',
+      support: "联系支持",
+      sellerGuidance: "allAI 根据商品的公开信息回答。你也可以直接向卖家提问。",
+      askSeller: "向卖家提问",
+      sendSeller: "发送给卖家",
+      sellerAuth: "创建免费账户或登录现有账户。登录后，你可以确认此问题并将其发送给卖家。",
+      sellerSignUp: "创建免费账户",
+      sellerSignIn: "登录",
+      cancel: "取消",
+      sellerDraft: "发给卖家的问题",
+      sellerSent: "你的问题已转交给卖家。",
+      viewInquiry: "查看完整对话",
+      viewInquiries: "查看你的咨询记录",
+      sellerUnconfirmed: "无法确认是否已送达。请先查看你的咨询记录，再重试。",
       signIn: '登录后向卖家提问。',
       noAnswer: 'allAI 未能从商品公开信息中找到可靠答案。',
       retrievalUnavailable: 'allAI 暂时无法查看商品的公开信息。',
@@ -195,4 +243,8 @@ export function preferredAnonymousAllAILocale(language?: string): AnonymousAllAI
   if (normalized.startsWith('es')) return 'es';
   if (normalized.startsWith('zh')) return 'zh-Hans';
   return 'en';
+}
+
+export function isListingSellerFallback(outcome: unknown): outcome is 'no_matches' | 'retrieval_unavailable' | 'answer_unverified' {
+  return outcome === 'no_matches' || outcome === 'retrieval_unavailable' || outcome === 'answer_unverified';
 }

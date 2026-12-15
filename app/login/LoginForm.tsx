@@ -12,6 +12,7 @@ import TwoFactorChallenge from '@/components/TwoFactorChallenge';
 import { requestMagicLink, resendVerification } from '@/api/auth';
 import { getConnectorStatus } from '@/api/connector-oauth';
 import { saveRequestAuthReturn } from '@/lib/request-auth-return';
+import { completeListingSellerAuth, listingSellerAuthAttempt } from '@/lib/continuity/listing-seller-draft';
 import { PENDING_ACTION_CONTINUATION } from '@/lib/redirect';
 
 export default function LoginForm() {
@@ -34,6 +35,7 @@ export default function LoginForm() {
   const [connectorStatusLoaded, setConnectorStatusLoaded] = useState(false);
 
   const autoStarted = useRef(false);
+  const sellerAttempt = useRef<ReturnType<typeof listingSellerAuthAttempt>>(undefined);
   const providerHint = searchParams.get('provider');
   const awaitingProviderHydration = !hydrated && (providerHint === 'google' || providerHint === 'github');
 
@@ -60,13 +62,14 @@ export default function LoginForm() {
 
   useEffect(() => {
     if (!hydrated || !isAuthenticated || (!connectorStatusLoaded && !(aimDataEnabled() && readContinuation()))) return;
+    if (sellerAttempt.current && sellerAttempt.current === listingSellerAuthAttempt(searchParams.get('redirect'))) return;
     if (searchParams.get('reauth') === 'aim-data' && readContinuation()) return;
     if (searchParams.get('reauth') === 'connector' && readConnectorContinuation()) return;
     if (searchParams.get('reauth') === 'pending-action' && PENDING_ACTION_CONTINUATION.test(searchParams.get('redirect') || '')) return;
 
     const redirectTo = resumeAuthContinuation(searchParams.get('redirect'), '/dashboard');
     router.replace(redirectTo);
-  }, [connectorStatusLoaded, hydrated, isAuthenticated, router, searchParams]);
+  }, [connectorStatusLoaded, hydrated, isAuthenticated, loading, router, searchParams]);
 
   useEffect(() => {
     const visible = async () => {
@@ -116,16 +119,21 @@ export default function LoginForm() {
         setMagicLinkRequestedFor(email);
         toast('Email link requested', 'success');
       } else {
+        const attempt = listingSellerAuthAttempt(searchParams.get('redirect'));
+        sellerAttempt.current = attempt;
         const result = await login(email, password);
         if (result.requiresTwoFactor) {
           return;
         }
+        completeListingSellerAuth(attempt);
+        sellerAttempt.current = undefined;
         toast('Logged in successfully', 'success');
         if (!(aimDataEnabled() && readContinuation())) await getConnectorStatus().catch(() => false);
         const redirectTo = resumeAuthContinuation(searchParams.get('redirect'), '/listings');
         router.replace(redirectTo);
       }
     } catch (err) {
+      sellerAttempt.current = undefined;
       if (err instanceof AxiosError) {
         if (loginMode === 'magic-link') {
           setError(err.response?.status === 429 ? 'Too many requests. Try again in a minute.' : 'Could not request an email link. Please try again.');
@@ -146,6 +154,8 @@ export default function LoginForm() {
   };
 
   const handleTwoFactorVerified = async () => {
+    completeListingSellerAuth(sellerAttempt.current);
+    sellerAttempt.current = undefined;
     toast('Logged in successfully', 'success');
     if (!(aimDataEnabled() && readContinuation())) await getConnectorStatus().catch(() => false);
     const redirectTo = resumeAuthContinuation(searchParams.get('redirect'), '/listings');
