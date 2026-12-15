@@ -167,7 +167,11 @@ function redirectToLogin(): void {
 }
 
 function clearAuthState(): number {
-  const owner = advanceAuthSessionOwner();
+  const { isAuthenticated, token, user, pendingTwoFactor } = useAuthStore.getState();
+  // An anonymous refresh refusal does not establish a change of session.
+  const owner = isAuthenticated || token || user || pendingTwoFactor
+    ? advanceAuthSessionOwner()
+    : authSessionOwner();
   useAuthStore.setState({
     user: null,
     token: null,
@@ -308,8 +312,8 @@ api.interceptors.response.use(
       return Promise.reject(error);
     }
 
-    // Only retry once and only for 401s. Newsletter subscription is public:
-    // a refusal must stay at the form rather than refresh auth or redirect.
+    // Password login and newsletter subscription report 401s in their forms.
+    // Other eligible requests can refresh and retry once.
     if (
       error.response.status === 401 &&
       !hasRecoveryRefresh() &&
@@ -317,6 +321,7 @@ api.interceptors.response.use(
       !originalRequest._retry &&
       (!originalRequest.skipAuthReplay || (originalRequest.refreshAuthWithoutReplay && originalRequest._authToken)) &&
       !originalRequest.url?.includes('/auth/refresh') &&
+      originalRequest.url !== '/auth/login' &&
       originalRequest.url !== '/auth/logout' &&
       originalRequest.url !== '/newsletter-subscribe' &&
       !originalRequest.url?.includes('/auth/2fa/verify')

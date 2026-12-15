@@ -81,17 +81,22 @@ export function beginListingSellerRegistration(destination: string) {
 
 export function noteListingSellerRegistration(attempt: symbol | undefined, user: User | undefined) {
   const active = currentDraft();
-  if (!attempt || active?.registrationAttempt !== attempt) return;
-  if (typeof user?.id !== 'string' || !user.id.trim()) return clear();
+  if (!attempt || active?.registrationAttempt !== attempt) return false;
+  if (typeof user?.id !== 'string' || !user.id.trim()) {
+    clear();
+    return true;
+  }
   active.registrationAttempt = undefined;
   active.registeredAccount = user.id;
+  return false;
 }
 
 export function failListingSellerRegistration(attempt: symbol | undefined, definitiveRejection: boolean) {
   const active = currentDraft();
-  if (!attempt || active?.registrationAttempt !== attempt) return;
-  if (!definitiveRejection) return clear();
-  active.registrationAttempt = undefined;
+  if (!attempt || active?.registrationAttempt !== attempt) return false;
+  if (definitiveRejection) active.registrationAttempt = undefined;
+  else clear();
+  return !definitiveRejection;
 }
 
 export function switchListingSellerToLogin(destination: string) {

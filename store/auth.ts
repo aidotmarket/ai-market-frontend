@@ -99,8 +99,8 @@ export const useAuthStore = create<AuthState>((set, get) => {
     return { requiresTwoFactor: false };
   }
 
-  async function runLogin(request: () => Promise<LoginResult>, attempt?: symbol): Promise<AuthFlowResult> {
-    const owner = advanceAuthSessionOwner(true, attempt);
+  async function runLogin(request: () => Promise<LoginResult>, attempt?: symbol, broadcastStart = true): Promise<AuthFlowResult> {
+    const owner = advanceAuthSessionOwner(broadcastStart, attempt);
     pendingLogin = { owner };
     set({ pendingTwoFactor: null, isLoading: false, hydrated: true });
     const admitted = pendingLogin;
@@ -133,7 +133,10 @@ export const useAuthStore = create<AuthState>((set, get) => {
     },
 
     login: async (email, password, attempt) => {
-      return runLogin(() => authApi.login({ email, password }), attempt);
+      const { token, user, isAuthenticated } = get();
+      // Fence older local requests without announcing an anonymous password
+      // attempt before the server has accepted it.
+      return runLogin(() => authApi.login({ email, password }), attempt, Boolean(token || user || isAuthenticated));
     },
 
     register: async (email, password, firstName, lastName, role = "buyer" as "buyer" | "seller" | "model_provider" | "admin", companyName) => {

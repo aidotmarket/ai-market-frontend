@@ -50,6 +50,7 @@ export default function RegisterForm() {
   const [lastName, setLastName] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const [sellerQuestionDiscarded, setSellerQuestionDiscarded] = useState(false);
   const [verifySentTo, setVerifySentTo] = useState('');
   const awaitingListingVerification = isListingRedirect && Boolean(verifySentTo);
   const pending = useRef<{ attempt?: symbol } | null>(null);
@@ -57,6 +58,7 @@ export default function RegisterForm() {
   useLayoutEffect(() => {
     setLoading(false);
     setVerifySentTo('');
+    setSellerQuestionDiscarded(false);
     observeListingSellerDraftRoute('/register', new URLSearchParams({ redirect: rawRedirect ?? '' }).toString());
     return () => {
       failListingSellerRegistration(pending.current?.attempt, false);
@@ -84,13 +86,15 @@ export default function RegisterForm() {
     try {
       const registered = await register(email, password, firstName || undefined, lastName || undefined, 'buyer', undefined);
       if (pending.current !== request) return;
-      noteListingSellerRegistration(request.attempt, registered);
+      if (noteListingSellerRegistration(request.attempt, registered)) setSellerQuestionDiscarded(true);
       toast('Account created. Check your email to verify your account.', 'success');
       setVerifySentTo(email);
     } catch (err) {
       if (pending.current !== request) return;
       const status = err instanceof AxiosError ? err.response?.status : undefined;
-      failListingSellerRegistration(request.attempt, status !== undefined && status >= 400 && status < 500 && status !== 408);
+      if (failListingSellerRegistration(request.attempt, status !== undefined && status >= 400 && status < 500 && status !== 408)) {
+        setSellerQuestionDiscarded(true);
+      }
       if (err instanceof AxiosError) {
         setError(typeof err.response?.data?.detail === 'string' ? err.response?.data?.detail : 'Registration failed.');
       } else {
@@ -135,6 +139,13 @@ export default function RegisterForm() {
             <div className="rounded-lg bg-red-50 border border-red-200 px-4 py-3 text-sm text-red-700">
               {error}
             </div>
+          )}
+
+          {sellerQuestionDiscarded && (
+            <p role="status" className="rounded-lg bg-amber-50 border border-amber-200 px-4 py-3 text-sm text-amber-900">
+              We cleared your saved question because we couldn’t confirm the account for this registration.
+              After signing in, you can enter your question again on the listing.
+            </p>
           )}
 
           {verifySentTo && (
