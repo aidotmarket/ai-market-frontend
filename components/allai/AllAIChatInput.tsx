@@ -33,9 +33,11 @@ function getSuggestions(path: string): string[] {
 
 export default function AllAIChatInput({
   onSend,
+  onTypedSend,
   disabled,
 }: {
   onSend: (text: string) => void;
+  onTypedSend?: (text: string) => void;
   disabled?: boolean;
 }) {
   const { page, messages, locale } = useAllAI();
@@ -55,9 +57,10 @@ export default function AllAIChatInput({
   const handleSend = useCallback(() => {
     const trimmed = value.trim();
     if (!trimmed || disabled) return;
-    onSend(trimmed);
+    if (onTypedSend) onTypedSend(value);
+    else onSend(trimmed);
     setValue('');
-  }, [value, disabled, onSend]);
+  }, [value, disabled, onSend, onTypedSend]);
 
   const handleKeyDown = useCallback(
     (e: KeyboardEvent) => {

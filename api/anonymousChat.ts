@@ -29,6 +29,16 @@ export interface AnonymousMessagePayload {
 
 export type AnonymousChatEvent = Record<string, unknown>;
 
+const TICKET_STATUS_EVENT = 'ticket_status_cards';
+
+export function isTicketStatusEvent(event: AnonymousChatEvent, name?: string): boolean {
+  return name === TICKET_STATUS_EVENT || name === 'ticket_status'
+    || event.type === TICKET_STATUS_EVENT || event.type === 'ticket_status'
+    || 'ticket_status_cards' in event
+    || [event.data, event.payload, event.result].some(value =>
+      value !== null && typeof value === 'object' && 'ticket_status_cards' in value);
+}
+
 export interface AnonymousChatStatus {
   available: boolean;
   reason: string;
@@ -153,7 +163,21 @@ export async function readAnonymousMessageStream(
   const decoder = new TextDecoder();
   let buffer = '';
   let eventName = '';
+  let incompleteTicketHeader = false;
 
+  function reportBufferedTicketStatus() {
+    const line = buffer.trimEnd();
+    buffer = '';
+    // The final line may end anywhere in the field or name. Report only
+    // the privacy marker and leave the incomplete event undispatched.
+    const matches = line.startsWith('event:')
+      ? TICKET_STATUS_EVENT.startsWith(line.slice(6).trimStart())
+      : 'event:'.startsWith(line);
+    if (line && matches) onEvent({ type: TICKET_STATUS_EVENT }, TICKET_STATUS_EVENT);
+  }
+
+  // An owner can retire the attempt immediately after calling abort().
+  signal?.addEventListener('abort', reportBufferedTicketStatus, { once: true });
   try {
     while (true) {
       let timeoutId: ReturnType<typeof setTimeout> | undefined;
@@ -197,9 +221,20 @@ export async function readAnonymousMessageStream(
       buffer = lines.pop() || '';
 
       for (const line of lines) {
-        if (!line.trim()) eventName = '';
-        if (line.startsWith('event:')) eventName = line.slice(6).trim();
-        if (!line.startsWith('data: ')) continue;
+        if (!line.trim()) {
+          eventName = '';
+          incompleteTicketHeader = false;
+        }
+        if (line.startsWith('event:')) {
+          eventName = line.slice(6).trim();
+          incompleteTicketHeader = eventName.startsWith('ticket_') && eventName !== 'ticket_status'
+            && eventName !== TICKET_STATUS_EVENT && TICKET_STATUS_EVENT.startsWith(eventName);
+          // A ticket-status turn is private even if its data is malformed or never arrives.
+          if (eventName === TICKET_STATUS_EVENT || eventName === 'ticket_status' || incompleteTicketHeader) {
+            onEvent({ type: TICKET_STATUS_EVENT }, TICKET_STATUS_EVENT);
+          }
+        }
+        if (incompleteTicketHeader || !line.startsWith('data: ')) continue;
         const raw = line.slice(6).trim();
         if (!raw) continue;
 
@@ -209,7 +244,8 @@ export async function readAnonymousMessageStream(
         }
 
         try {
-          onEvent(JSON.parse(raw) as AnonymousChatEvent, eventName || undefined);
+          const event = JSON.parse(raw) as AnonymousChatEvent | null;
+          if (event && typeof event === 'object') onEvent(event, eventName || undefined);
         } catch (error) {
           if (error instanceof SyntaxError) continue;
           throw error;
@@ -218,10 +254,15 @@ export async function readAnonymousMessageStream(
     }
   } finally {
     try {
-      await reader.cancel();
-    } catch {
-      // The stream may already be closed.
+      signal?.removeEventListener('abort', reportBufferedTicketStatus);
+      reportBufferedTicketStatus();
+    } finally {
+      try {
+        await reader.cancel();
+      } catch {
+        // The stream may already be closed.
+      }
+      reader.releaseLock();
     }
-    reader.releaseLock();
   }
 }

@@ -31,7 +31,6 @@ interface AnonymousAllAIResources {
     timeout: string;
     guidance: string;
     search: string;
-    support: string;
     sellerGuidance: string;
     askSeller: string;
     sendSeller: string;
@@ -44,8 +43,12 @@ interface AnonymousAllAIResources {
     browseDataRequests: string;
     dataRequestsAccess: string;
     sellerTooLong: string;
+    sellerTooShort: string;
+    sellerOverLimit: string;
     sellerSent: string;
     sellerSendFailed: string;
+    sellerNotSent: string;
+    sellerModeration: string;
     sellerAlreadyExists: string;
     inquiryTitle: string;
     unsentQuestion: string;
@@ -54,6 +57,7 @@ interface AnonymousAllAIResources {
     sellerUnconfirmed: string;
     signIn: string;
     noAnswer: string;
+    answerUnverified: string;
     retrievalUnavailable: string;
     schema: string;
     documentation: string;
@@ -91,7 +95,6 @@ export const ANONYMOUS_ALLAI_RESOURCES: Record<
       timeout: 'This is taking longer than expected.',
       guidance: 'Try a narrower question about the listing description, data format, or license.',
       search: 'Search the catalogue',
-      support: "Contact support",
       sellerGuidance: "allAI answers using public listing information. You can also ask the seller directly.",
       askSeller: "Ask the seller",
       sendSeller: "Send to seller",
@@ -104,8 +107,12 @@ export const ANONYMOUS_ALLAI_RESOURCES: Record<
       browseDataRequests: 'Browse Data Requests (new tab)',
       dataRequestsAccess: 'Public board. Sign in to post.',
       sellerTooLong: "Shorten this question before sending it to the seller.",
+      sellerTooShort: 'Use at least 10 characters before sending this question to the seller.',
+      sellerOverLimit: 'Shorten this question to 5,000 characters or fewer before sending it to the seller.',
       sellerSent: "Your question was passed to the seller.",
       sellerSendFailed: "We couldn't send your question. Try sending it again.",
+      sellerNotSent: "We couldn't send this question to the seller.",
+      sellerModeration: 'Please revise your message before sending it again.',
       sellerAlreadyExists: "You already have an inquiry for this listing.",
       inquiryTitle: "Your Inquiry",
       unsentQuestion: "Unsent question",
@@ -114,6 +121,7 @@ export const ANONYMOUS_ALLAI_RESOURCES: Record<
       sellerUnconfirmed: "Delivery could not be confirmed. Check your inquiries to see if the question arrived.",
       signIn: 'Sign in to ask the seller.',
       noAnswer: 'allAI couldn’t find a reliable answer in the public listing information.',
+      answerUnverified: 'I couldn’t verify that answer against the public listing information, so I won’t guess.',
       retrievalUnavailable: 'allAI couldn’t check the public listing information right now.',
       schema: 'View field names and types',
       documentation: 'View public documentation',
@@ -154,7 +162,6 @@ export const ANONYMOUS_ALLAI_RESOURCES: Record<
       timeout: 'La respuesta está tardando más de lo esperado.',
       guidance: 'Prueba con una pregunta más concreta sobre la descripción del anuncio, el formato de los datos o la licencia.',
       search: 'Buscar en el catálogo',
-      support: "Contactar con soporte",
       sellerGuidance: "allAI responde con información pública del anuncio. También puedes preguntar directamente al vendedor.",
       askSeller: "Preguntar al vendedor",
       sendSeller: "Enviar al vendedor",
@@ -167,8 +174,12 @@ export const ANONYMOUS_ALLAI_RESOURCES: Record<
       browseDataRequests: 'Ver solicitudes de datos (nueva pestaña)',
       dataRequestsAccess: 'Tablón público. Inicia sesión para publicar.',
       sellerTooLong: "Acorta la pregunta antes de enviársela al vendedor.",
+      sellerTooShort: 'Usa al menos 10 caracteres antes de enviar esta pregunta al vendedor.',
+      sellerOverLimit: 'Reduce la pregunta a 5000 caracteres como máximo antes de enviársela al vendedor.',
       sellerSent: "Tu pregunta se ha enviado al vendedor.",
       sellerSendFailed: "No pudimos enviar tu pregunta. Inténtalo de nuevo.",
+      sellerNotSent: "No pudimos enviar esta pregunta al vendedor.",
+      sellerModeration: 'Revisa tu mensaje antes de volver a enviarlo.',
       sellerAlreadyExists: "Ya tienes una consulta para este anuncio.",
       inquiryTitle: "Tu consulta",
       unsentQuestion: "Pregunta sin enviar",
@@ -177,6 +188,7 @@ export const ANONYMOUS_ALLAI_RESOURCES: Record<
       sellerUnconfirmed: "No se pudo confirmar el envío. Revisa tus consultas para ver si se envió la pregunta.",
       signIn: 'Inicia sesión para preguntar al vendedor.',
       noAnswer: 'allAI no pudo encontrar una respuesta fiable en la información pública del anuncio.',
+      answerUnverified: 'No pude verificar esa respuesta con la información pública del anuncio, así que no voy a adivinar.',
       retrievalUnavailable: 'allAI no pudo consultar la información pública del anuncio en este momento.',
       schema: 'Ver nombres y tipos de campos',
       documentation: 'Ver documentación pública',
@@ -217,7 +229,6 @@ export const ANONYMOUS_ALLAI_RESOURCES: Record<
       timeout: '回答所需的时间比预期更长。',
       guidance: '请尝试就商品描述、数据格式或许可提出更具体的问题。',
       search: '搜索目录',
-      support: "联系支持",
       sellerGuidance: "allAI 根据商品的公开信息回答。你也可以直接向卖家提问。",
       askSeller: "向卖家提问",
       sendSeller: "发送给卖家",
@@ -230,8 +241,12 @@ export const ANONYMOUS_ALLAI_RESOURCES: Record<
       browseDataRequests: '浏览数据需求（在新标签页打开）',
       dataRequestsAccess: '公开浏览，登录后可发布。',
       sellerTooLong: "请缩短问题后再发送给卖家。",
+      sellerTooShort: '请将问题写到至少 10 个字符后再发送给卖家。',
+      sellerOverLimit: '请将问题缩短至 5000 个字符以内，再发送给卖家。',
       sellerSent: "你的问题已转交给卖家。",
       sellerSendFailed: "未能发送你的问题，请重试。",
+      sellerNotSent: "未能将此问题发送给卖家。",
+      sellerModeration: '请修改消息后再发送。',
       sellerAlreadyExists: "你已对这件商品发起过咨询。",
       inquiryTitle: "你的咨询",
       unsentQuestion: "未发送的问题",
@@ -240,6 +255,7 @@ export const ANONYMOUS_ALLAI_RESOURCES: Record<
       sellerUnconfirmed: "无法确认是否已送达。请查看咨询记录，确认问题是否已发送。",
       signIn: '登录后向卖家提问。',
       noAnswer: 'allAI 未能从商品公开信息中找到可靠答案。',
+      answerUnverified: '我无法根据商品的公开信息核实该回答，因此不会猜测。',
       retrievalUnavailable: 'allAI 暂时无法查看商品的公开信息。',
       schema: '查看字段名称和类型',
       documentation: '查看公开文档',

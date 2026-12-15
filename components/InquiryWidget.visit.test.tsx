@@ -13,7 +13,9 @@ const anonymous = vi.hoisted(() => ({ createAnonymousSession: vi.fn(), readAnony
 const mock = vi.hoisted(() => ({ createInquiry: vi.fn(), getConversation: vi.fn(), replyToConversation: vi.fn(), pollConversation: vi.fn() }));
 vi.mock('@/api/conversations', () => mock);
 vi.mock('@/api/auth', () => ({}));
-vi.mock('@/api/anonymousChat', () => anonymous);
+vi.mock('@/api/anonymousChat', async importOriginal => ({
+  ...await importOriginal<typeof import('@/api/anonymousChat')>(), ...anonymous,
+}));
 vi.mock('@/components/Toast', () => ({ useToast: () => ({ toast: vi.fn() }) }));
 vi.mock('next/link', () => ({ default: ({ children, ...p }: React.AnchorHTMLAttributes<HTMLAnchorElement>) => <a {...p}>{children}</a> }));
 const first = '2026-10-23T00:00:00Z';

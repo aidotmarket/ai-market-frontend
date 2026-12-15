@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 
 import { StrictMode } from 'react';
+import { AxiosError, AxiosHeaders, type AxiosResponse } from 'axios';
+import type { OwnedRequest } from '@/api/client';
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { advanceAuthSessionOwner, authSessionOwner } from '@/lib/auth-session-owner';
@@ -62,14 +64,16 @@ function widget(admission: ListingAdmission | null | undefined, listingId = 'lis
   );
 }
 
-function stream() {
+function stream(closeOnTerminal = true) {
   let controller!: ReadableStreamDefaultController<Uint8Array>;
   const cancel = vi.fn();
   const body = new ReadableStream<Uint8Array>({ start: value => { controller = value; }, cancel });
+  const chunk = (value: string) => controller.enqueue(new TextEncoder().encode(value));
   const event = (name: string, payload: object) => {
-    controller.enqueue(new TextEncoder().encode(`event: ${name}\ndata: ${JSON.stringify(payload)}\n\n`));
+    chunk(`event: ${name}\ndata: ${JSON.stringify(payload)}\n\n`);
+    if (closeOnTerminal && (name === 'done' || name === 'safe_failure')) controller.close();
   };
-  return { body, event, cancel, close: () => controller.close() };
+  return { body, event, chunk, cancel, close: () => controller.close() };
 }
 
 const question = () => (screen.getByRole('textbox', { name: 'Your question' }) as HTMLTextAreaElement).value;
@@ -152,7 +156,6 @@ describe('admitted listing Q&A through InquiryWidget', () => {
       draftRevision: 3, draft: { question: 'Independent draft' },
       turns: [{ ordinal: 1, question: '  Exact question 🧪\n ', result: { kind: 'interrupted' } }],
     });
-    // The stream remains open after its terminal event.
     await act(async () => {
       s.event('usage', backendUsage);
       s.event('done', { elapsed_ms: 132, outcome: 'answer' });
@@ -233,7 +236,10 @@ describe('admitted listing Q&A through InquiryWidget', () => {
     f.streamQuestion.mockResolvedValueOnce({ body: s.body });
     edit('Question for terminal event');
     ask();
-    await act(async () => s.event(name, payload));
+    await act(async () => {
+      s.event(name, payload);
+      if (name === 'error') s.close();
+    });
     expect(f.snapshot().turns[0].result).toEqual(result);
     expect(f.streamQuestion.mock.calls[0][2].aborted).toBe(true);
     expect(screen.queryByText('Opaque server error')).toBeNull();
@@ -421,7 +427,7 @@ describe('admitted listing Q&A through InquiryWidget', () => {
         edit(secondQuestion);
         ask();
         await settle();
-        turns.push({ ordinal: 2, question: secondQuestion, result: { kind: 'interrupted' } });
+        turns.push({ ordinal: 2, question: secondQuestion, result: { kind: 'interrupted' }, privateReply: true });
       }
 
       const before = f.snapshot();
@@ -457,7 +463,11 @@ describe('admitted listing Q&A through InquiryWidget', () => {
 
       if (lastTurn === 'interrupted') {
         await act(async () => vi.advanceTimersByTimeAsync(45_000));
-        expect(f.snapshot()).toEqual({ ...accepted, revision: 10 });
+        const [first, second] = accepted.turns;
+        const { privateReply, ...publicInterruption } = second;
+        expect(privateReply).toBe(true);
+        expect(f.snapshot()).toEqual({ ...accepted, revision: 10, turns: [first, publicInterruption] });
+        expected.turns = [first, publicInterruption];
       }
       view.unmount();
       advanceAuthSessionOwner(false);
@@ -753,3 +763,80 @@ it.each(['rate_limited', 'surface_disabled', 'unsupported_language', 'failed', '
     expect(question()).toBe('A newer independent draft');
   },
 );
+
+it.each([null, 'buyer-a'])('shows seller length guidance for a short sealed question (%s)', async account => {
+  auth(account);
+  const f = fixture(account);
+  f.streamQuestion.mockResolvedValueOnce({ outcome: 'no_matches' });
+  render(widget(f.admission));
+  edit('Short 🧪');
+  const label = account ? 'Send to seller' : 'Ask the seller';
+  const copy = anonymousAllAIResources('en').listingRecovery;
+  expect(screen.getByText(copy.sellerTooShort)).toBeTruthy();
+  expect(screen.queryByRole('button', { name: label })).toBeNull();
+  ask();
+  await settle();
+  expect(screen.getByText(copy.sellerTooShort)).toBeTruthy();
+  expect(screen.queryByRole('button', { name: label })).toBeNull();
+  expect(conversations.createInquiry).not.toHaveBeenCalled();
+});
+
+it('shows recoverable 401 feedback and waits for another explicit sealed seller send', async () => {
+  auth('buyer-a');
+  const f = fixture('buyer-a');
+  const config: OwnedRequest = { headers: new AxiosHeaders(), _authRefreshedWithoutReplay: true };
+  const response = { status: 401, config } as AxiosResponse;
+  conversations.createInquiry.mockReset().mockRejectedValueOnce(new AxiosError('Refreshed', undefined, config, undefined, response))
+    .mockResolvedValueOnce({ id: 'renewed-inquiry' });
+  render(widget(f.admission));
+  edit('An eligible sealed question');
+  const button = screen.getByRole<HTMLButtonElement>('button', { name: 'Send to seller' });
+  fireEvent.click(button);
+  await settle();
+  expect(screen.getByRole('alert').textContent).toBe(anonymousAllAIResources('en').listingRecovery.sellerSendFailed);
+  expect(conversations.createInquiry).toHaveBeenCalledTimes(1);
+  expect(button.disabled).toBe(false);
+  fireEvent.click(button);
+  await settle();
+  expect(conversations.createInquiry).toHaveBeenCalledTimes(2);
+  expect(screen.getByRole('link', { name: 'View full conversation' })).toBeTruthy();
+});
+
+it.each(['EOF', 'replacement', 'correction'] as const)('preserves sealed ticket privacy through %s and restore', async ending => {
+  const f = fixture();
+  const answer = stream(false);
+  f.streamQuestion.mockResolvedValueOnce({ body: answer.body });
+  const view = render(widget(f.admission));
+  const exact = 'An exact sealed private question';
+  edit(exact);
+  ask();
+  await settle();
+  await act(async () => {
+    answer.event('answer', backendAnswer('Provisional answer'));
+    if (ending === 'correction') answer.event('done', { outcome: 'answer' });
+  });
+  expect(screen.queryByRole('button', { name: 'Ask the seller' })).toBeNull();
+  await act(async () => {
+    if (ending === 'correction') {
+      answer.chunk('event: ticket_status_cards\r\ndata: {\r\n\r\n');
+      answer.event('done', { outcome: 'answer_unverified' });
+      answer.close();
+    } else {
+      answer.chunk('event: ticket_status_car');
+      if (ending === 'EOF') answer.close();
+    }
+  });
+  view.unmount();
+  render(widget(f.restore()));
+  expect(f.snapshot().turns[0]).toMatchObject({
+    privateReply: true,
+    result: ending === 'correction' ? { kind: 'fallback', outcome: 'answer_unverified' } : { kind: 'interrupted' },
+  });
+  expect(screen.queryByText('Provisional answer')).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Ask the seller' })).toBeNull();
+  edit(exact);
+  expect(screen.queryByRole('button', { name: 'Ask the seller' })).toBeNull();
+  edit('An independent public question');
+  expect(screen.getByRole('button', { name: 'Ask the seller' })).toBeTruthy();
+  expect(conversations.createInquiry).not.toHaveBeenCalled();
+});
