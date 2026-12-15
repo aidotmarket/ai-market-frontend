@@ -9,6 +9,7 @@ import { beginListingSellerLogin, completeListingSellerAuth, stageListingSellerD
 import { ListingContinuity, type ListingAdmission } from '@/lib/continuity/listing';
 import { anonymousAllAIResources } from '@/lib/i18n/anonymous-allai';
 import { useAuthStore } from '@/store/auth';
+import { ListingInquiry } from '@/app/listings/[slug]/CurrentSampleFiles';
 import type { User } from '@/types';
 import InquiryWidget from './InquiryWidget';
 
@@ -623,6 +624,43 @@ describe('admitted listing Q&A through InquiryWidget', () => {
     view.rerender(widget(f.restore()));
     expect(question()).toBe('');
   });
+});
+
+it.each(['How do I get a full data set', 'Can I request other data sets?'].flatMap(question =>
+  (['draft', 'answer', 'fallback', 'unavailable'] as const).map(result => ({ question, result })),
+))('offers the public board with sealed seller auth for $result on $question', async ({ question: selected, result }) => {
+  const f = fixture();
+  render(<ListingContinuity.Provider value={f.admission}>
+    <ListingInquiry listingId="listing-a" listingSlug="alpha" listingTitle="Synthetic listing" showSample={false} />
+  </ListingContinuity.Provider>);
+  edit(selected);
+  if (result === 'answer') {
+    const answer = stream();
+    f.streamQuestion.mockResolvedValueOnce({ body: answer.body });
+    ask();
+    answer.event('answer', backendAnswer('Verified public answer'));
+    answer.event('done', { outcome: 'answer' });
+    await screen.findByText('Verified public answer');
+  } else if (result !== 'draft') {
+    f.streamQuestion.mockResolvedValueOnce({ outcome: result === 'fallback' ? 'answer_unverified' : 'retrieval_unavailable' });
+    ask();
+    const copy = anonymousAllAIResources('en').listingRecovery;
+    await screen.findByText(result === 'fallback' ? copy.noAnswer : copy.retrievalUnavailable);
+  }
+  const sellerSource = result === 'draft' ? screen : within(screen.getByRole('listitem'));
+  fireEvent.click(sellerSource.getByRole('button', { name: 'Ask the seller' }));
+  const choice = screen.getByRole('group', { name: 'Question for the seller' });
+  const board = within(choice).getByRole('link', { name: 'Browse Data Requests (new tab)' });
+  expect(within(choice).getAllByRole('link').map(link => link.getAttribute('href'))).toEqual([
+    '/register?redirect=%2Flistings%2Falpha', '/login?redirect=%2Flistings%2Falpha', '/requests',
+  ]);
+  expect(board.getAttribute('target')).toBe('_blank');
+  board.addEventListener('click', event => event.preventDefault(), { once: true });
+  fireEvent.click(board);
+  expect(choice.textContent).toContain(selected);
+  expect(conversations.createInquiry).not.toHaveBeenCalled();
+  expect(beginListingSellerLogin(f.grant.scope.destination)).toBeUndefined();
+  expect(screen.queryByRole('link', { name: 'Contact support' })).toBeNull();
 });
 
 it.each([false, true])('offers the exact sealed turn for a signed-in buyer (%s)', async (signedIn) => {

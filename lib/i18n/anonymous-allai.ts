@@ -41,6 +41,8 @@ interface AnonymousAllAIResources {
     cancel: string;
     sellerDraft: string;
     sellerAuthUnavailable: string;
+    browseDataRequests: string;
+    dataRequestsAccess: string;
     sellerTooLong: string;
     sellerSent: string;
     sellerSendFailed: string;
@@ -99,6 +101,8 @@ export const ANONYMOUS_ALLAI_RESOURCES: Record<
       cancel: "Cancel",
       sellerDraft: "Question for the seller",
       sellerAuthUnavailable: "Sign-in from this listing is unavailable. You can keep editing your question here.",
+      browseDataRequests: 'Browse Data Requests (new tab)',
+      dataRequestsAccess: 'Public board. Sign in to post.',
       sellerTooLong: "Shorten this question before sending it to the seller.",
       sellerSent: "Your question was passed to the seller.",
       sellerSendFailed: "We couldn't send your question. Try sending it again.",
@@ -160,6 +164,8 @@ export const ANONYMOUS_ALLAI_RESOURCES: Record<
       cancel: "Cancelar",
       sellerDraft: "Pregunta para el vendedor",
       sellerAuthUnavailable: "No puedes iniciar sesión desde este anuncio en este momento. Puedes seguir editando tu pregunta aquí.",
+      browseDataRequests: 'Ver solicitudes de datos (nueva pestaña)',
+      dataRequestsAccess: 'Tablón público. Inicia sesión para publicar.',
       sellerTooLong: "Acorta la pregunta antes de enviársela al vendedor.",
       sellerSent: "Tu pregunta se ha enviado al vendedor.",
       sellerSendFailed: "No pudimos enviar tu pregunta. Inténtalo de nuevo.",
@@ -221,6 +227,8 @@ export const ANONYMOUS_ALLAI_RESOURCES: Record<
       cancel: "取消",
       sellerDraft: "发给卖家的问题",
       sellerAuthUnavailable: "暂时无法从此商品页面登录。你可以在这里继续编辑问题。",
+      browseDataRequests: '浏览数据需求（在新标签页打开）',
+      dataRequestsAccess: '公开浏览，登录后可发布。',
       sellerTooLong: "请缩短问题后再发送给卖家。",
       sellerSent: "你的问题已转交给卖家。",
       sellerSendFailed: "未能发送你的问题，请重试。",

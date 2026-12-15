@@ -8,6 +8,7 @@ import {
   beginListingSellerLogin, beginListingSellerRegistration, completeListingSellerAuth, noteListingSellerRegistration,
 } from '@/lib/continuity/listing-seller-draft';
 import { anonymousAllAIResources } from '@/lib/i18n/anonymous-allai';
+import { ListingInquiry } from '@/app/listings/[slug]/CurrentSampleFiles';
 import type { User } from '@/types';
 
 const mocks = vi.hoisted(() => ({
@@ -236,6 +237,66 @@ describe('InquiryWidget', () => {
     expect(mocks.createInquiry).not.toHaveBeenCalled();
   });
 
+  it.each(['How do I get a full data set', 'Can I request other data sets?'].flatMap(question =>
+    (['draft', 'answer', 'fallback', 'unavailable'] as const).map(result => ({ question, result })),
+  ))('keeps the public board beside seller auth for $result on $question', async ({ question, result }) => {
+    const responses = {
+      answer: () => completedSseResponse('Verified public answer', { type: 'answer' }),
+      fallback: () => completedSseResponse('Fallback', { type: 'safe_failure', outcome: 'answer_unverified' }),
+      unavailable: () => response(403),
+    };
+    const resultCopy = {
+      answer: 'Verified public answer',
+      fallback: anonymousAllAIResources('en').listingRecovery.noAnswer,
+      unavailable: anonymousAllAIResources('en').safeOutcomes.surface_disabled,
+    };
+    render(<ListingInquiry listingId="listing-123" listingSlug="weather-observations"
+      listingTitle="Synthetic listing" showSample={false} />);
+
+    const input = screen.getByRole<HTMLTextAreaElement>('textbox');
+    const boardName = 'Browse Data Requests (new tab)';
+    expect(screen.queryByRole('link', { name: boardName })).toBeNull();
+    if (result === 'draft') {
+      fireEvent.change(input, { target: { value: question } });
+    } else {
+      fetchMock.mockResolvedValueOnce(response(200, { session_id: 'anon-session' }))
+        .mockImplementationOnce(async () => responses[result]());
+      typeQuestion(question);
+      await screen.findByText(resultCopy[result]);
+    }
+    const choice = openSellerChoice();
+    const board = within(choice).getByRole('link', { name: boardName, description: 'Public board. Sign in to post.' });
+    expect(within(choice).getAllByRole('link').map(link => link.getAttribute('href'))).toEqual([
+      `/register?redirect=${encodeURIComponent(destination)}`, loginHref, '/requests',
+    ]);
+    expect(document.activeElement).toBe(within(choice).getByText('Question for the seller'));
+    expect(board.tabIndex).toBe(0);
+    board.focus();
+    expect(document.activeElement).toBe(board);
+    expect(board.getAttribute('target')).toBe('_blank');
+    expect(board.getAttribute('rel')).toBe('noopener noreferrer');
+    const fetchCount = fetchMock.mock.calls.length;
+    const unsent = input.value;
+    board.addEventListener('click', event => event.preventDefault(), { once: true });
+    fireEvent.click(board);
+    expect(choice.textContent).toContain(question);
+    expect(input.value).toBe(unsent);
+    expect(fetchMock).toHaveBeenCalledTimes(fetchCount);
+    expect(mocks.createInquiry).not.toHaveBeenCalled();
+    expect(screen.queryByRole('link', { name: 'Contact support' })).toBeNull();
+    expect(beginListingSellerLogin(destination)).toBeUndefined();
+  });
+
+  it('keeps the board available when the listing sign-in destination is unavailable', () => {
+    render(<ListingInquiry listingId="listing-123" listingSlug="" listingTitle="Synthetic listing" showSample={false} />);
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'How do I get a full data set' } });
+    const choice = openSellerChoice();
+    expect(choice.textContent).toContain(anonymousAllAIResources('en').listingRecovery.sellerAuthUnavailable);
+    expect(within(choice).getAllByRole('link').map(link => link.getAttribute('href'))).toEqual(['/requests']);
+    expect(mocks.createInquiry).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it.each([
     ['answer_unverified', true, 'allAI couldn’t find a reliable answer in the public listing information.'],
     ['no_matches', true, 'allAI couldn’t find a reliable answer in the public listing information.'],
@@ -258,6 +319,7 @@ describe('InquiryWidget', () => {
     expect(within(choice).getByRole('link', { name: 'Sign in' }).getAttribute('href')).toBe(loginHref);
     expect(within(choice).getByRole('link', { name: 'Create a free account' }).getAttribute('href'))
       .toBe(`/register?redirect=${encodeURIComponent(destination)}`);
+    expect(within(choice).getByRole('link', { name: 'Browse Data Requests (new tab)' }).getAttribute('href')).toBe('/requests');
     expect(screen.queryByRole('link', { name: 'Contact support' })).toBeNull();
     expect(sessionStorage.getItem('inquiry_draft_listing-123')).toBeNull();
     expect(mocks.createInquiry).not.toHaveBeenCalled();
@@ -370,6 +432,9 @@ describe('InquiryWidget', () => {
     expect(alert.textContent).not.toMatch(/English network error|couldn't get an answer/);
     const group = openSellerChoice('Preguntar al vendedor');
     expect(within(group).getByRole('link', { name: 'Iniciar sesión' }).getAttribute('href')).toBe(loginHref);
+    expect(within(group).getByRole('link', {
+      name: 'Ver solicitudes de datos (nueva pestaña)', description: 'Tablón público. Inicia sesión para publicar.',
+    }).getAttribute('href')).toBe('/requests');
     expect(group.textContent).toContain('¿Qué formato tiene?');
   });
 

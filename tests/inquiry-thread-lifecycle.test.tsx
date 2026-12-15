@@ -134,6 +134,12 @@ async function mountPage(kind: 'detail' | 'seller' | 'widget', response?: Promis
   await settle(); return view;
 }
 
+it.each(['detail', 'seller'] as const)('keeps the listing board link off the %s dashboard thread', async (kind) => {
+  await mountPage(kind);
+  expect(screen.getByRole('textbox')).toBeTruthy();
+  expect(screen.queryByRole('link', { name: 'Browse Data Requests (new tab)' })).toBeNull();
+});
+
 describe.each(['detail', 'seller', 'widget'] as const)('%s mounted reply form', (kind) => {
   it('starts polls after deferred detail, renders actual messages once, and reflects current status', async () => {
     if (kind === 'widget') {

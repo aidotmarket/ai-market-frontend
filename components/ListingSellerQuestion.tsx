@@ -17,6 +17,7 @@ export function SellerQuestionChoice({ scope, question, independentQuestion, cop
   current: () => boolean;
 }) {
   const titleId = useId();
+  const requestsDescriptionId = useId();
   const heading = useRef<HTMLParagraphElement>(null);
   const opener = useRef<HTMLElement>(null);
   useLayoutEffect(() => {
@@ -42,11 +43,16 @@ export function SellerQuestionChoice({ scope, question, independentQuestion, cop
             {entry === 'register' ? copy.sellerSignUp : copy.sellerSignIn}
           </Link>
         ))}
+        <a href="/requests" target="_blank" rel="noopener noreferrer" aria-describedby={requestsDescriptionId}
+          className="inline-flex min-h-11 items-center underline">
+          {copy.browseDataRequests}
+        </a>
         <button type="button" onClick={() => {
           opener.current?.focus();
           onCancel();
         }} className="min-h-11 underline">{copy.cancel}</button>
       </div>
+      <p id={requestsDescriptionId} className="text-gray-600">{copy.dataRequestsAccess}</p>
     </div>
   );
 }
