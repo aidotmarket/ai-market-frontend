@@ -274,3 +274,27 @@ it('explains an empty Log in submit in the page instead of doing nothing', async
   expect((await screen.findByRole('alert')).textContent).toBe('Enter your email address.');
   expect(requestMagicLink).not.toHaveBeenCalled();
 });
+
+it('returns a selected listing question from the normal password form as a draft', async () => {
+  const { stageListingSellerDraft, takeListingSellerDraft } = await import('@/lib/continuity/listing-seller-draft');
+  const scope = { listingId: 'listing-a', destination: '/listings/alpha' };
+  const exact = '  How do I get a full data set 🧪\n  ';
+  navigation.query = new URLSearchParams({ redirect: scope.destination });
+  // This suite replaces the window facade for providers, so restore the EventTarget for this test.
+  vi.unstubAllGlobals();
+  stageListingSellerDraft(scope, exact, 'login');
+  const login = vi.fn(async () => {
+    useAuthStore.setState({
+      isAuthenticated: true, token: 'synthetic', user: { id: 'buyer-a' } as import('@/types').User,
+    });
+    return { requiresTwoFactor: false };
+  });
+  useAuthStore.setState({ login });
+  render(<LoginForm />);
+  fireEvent.change(screen.getByLabelText('Email'), { target: { value: 'buyer@example.test' } });
+  fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'synthetic-password' } });
+  fireEvent.submit(screen.getByLabelText('Password').closest('form')!);
+  await waitFor(() => expect(navigation.replace).toHaveBeenCalledWith(scope.destination));
+  expect(takeListingSellerDraft(scope)?.question).toBe(exact);
+  expect(takeListingSellerDraft(scope)).toBeUndefined();
+});

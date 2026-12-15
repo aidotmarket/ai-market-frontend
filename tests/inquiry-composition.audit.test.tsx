@@ -44,8 +44,8 @@ async function mount(kind: Surface, text = draft) {
   if (kind === 'widget') {
     render(<InquiryWidget listingId="listing" listingSlug="listing" listingTitle="Synthetic listing"/>);
     fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Initial question' } });
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Submit Question' })); });
-    expect(api.createInquiry).toHaveBeenCalledExactlyOnceWith('listing', 'Initial question');
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Send to seller' })); });
+    expect(api.createInquiry).toHaveBeenCalledExactlyOnceWith('listing', 'Initial question', true, expect.any(AbortSignal));
   }
   else if (kind === 'seller') {
     render(<SellerPage />);

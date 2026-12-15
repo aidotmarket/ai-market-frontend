@@ -1,12 +1,16 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useSearchParams } from 'next/navigation';
 import { useAuthStore } from '@/store/auth';
 import { useToast } from '@/components/Toast';
 import { validateListingRedirect, validateRedirect } from '@/lib/redirect';
 import { connectorRequestPath, initiateConnectorContinuation, readConnectorContinuation } from '@/lib/aim-data-continuation';
+import {
+  beginListingSellerRegistration, failListingSellerRegistration, noteListingSellerRegistration,
+  observeListingSellerDraftRoute, switchListingSellerToLogin,
+} from '@/lib/continuity/listing-seller-draft';
 import { AxiosError } from 'axios';
 import OAuthButtons from '@/components/OAuthButtons';
 import VersionedTermsCopy from '@/components/legal/VersionedTermsCopy';
@@ -46,31 +50,61 @@ export default function RegisterForm() {
   const [lastName, setLastName] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const [sellerQuestionDiscarded, setSellerQuestionDiscarded] = useState(false);
   const [verifySentTo, setVerifySentTo] = useState('');
+  const awaitingListingVerification = isListingRedirect && Boolean(verifySentTo);
+  const pending = useRef<{ attempt?: symbol } | null>(null);
+
+  useLayoutEffect(() => {
+    setLoading(false);
+    setVerifySentTo('');
+    setSellerQuestionDiscarded(false);
+    observeListingSellerDraftRoute('/register', new URLSearchParams({ redirect: rawRedirect ?? '' }).toString());
+    return () => {
+      failListingSellerRegistration(pending.current?.attempt, false);
+      pending.current = null;
+    };
+  }, [rawRedirect]);
+
+  const switchToLogin = (event: { preventDefault: () => void }) => {
+    if (pending.current || !switchListingSellerToLogin(listingRedirect)) event.preventDefault();
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (pending.current || awaitingListingVerification) return;
     setError('');
-    setLoading(true);
 
     if (password !== confirmPassword) {
       setError('Passwords do not match.');
-      setLoading(false);
       return;
     }
 
+    const request = { attempt: beginListingSellerRegistration(listingRedirect) };
+    pending.current = request;
+    setLoading(true);
     try {
-      await register(email, password, firstName || undefined, lastName || undefined, 'buyer', undefined);
+      const registered = await register(email, password, firstName || undefined, lastName || undefined, 'buyer', undefined);
+      if (pending.current !== request) return;
+      if (noteListingSellerRegistration(request.attempt, registered)) setSellerQuestionDiscarded(true);
       toast('Account created. Check your email to verify your account.', 'success');
       setVerifySentTo(email);
     } catch (err) {
+      if (pending.current !== request) return;
+      const status = err instanceof AxiosError ? err.response?.status : undefined;
+      if (failListingSellerRegistration(request.attempt, status !== undefined && status >= 400 && status < 500 && status !== 408)) {
+        setSellerQuestionDiscarded(true);
+      }
       if (err instanceof AxiosError) {
         setError(typeof err.response?.data?.detail === 'string' ? err.response?.data?.detail : 'Registration failed.');
       } else {
         setError('An unexpected error occurred.');
       }
     } finally {
-      setLoading(false);
+      if (pending.current === request) {
+        pending.current = null;
+        setLoading(false);
+      }
     }
   };
 
@@ -93,7 +127,7 @@ export default function RegisterForm() {
             <p className="mt-2 flex flex-wrap gap-x-3 gap-y-1">
               <Link href={listingRedirect} prefetch={false} className="underline font-medium">Back to listing</Link>
               <Link href="/pricing" className="underline font-medium">Pricing</Link>
-              <Link href={`/legal/terms?redirect=${encodeURIComponent(listingRedirect)}#fees`} className="underline font-medium">Fees and terms</Link>
+              <Link href={`/legal/terms?redirect=${encodeURIComponent(listingRedirect)}#fees`} target="_blank" rel="noopener noreferrer" className="underline font-medium">Fees and terms</Link>
             </p>
           </div>
         )}
@@ -107,10 +141,19 @@ export default function RegisterForm() {
             </div>
           )}
 
+          {sellerQuestionDiscarded && (
+            <p role="status" className="rounded-lg bg-amber-50 border border-amber-200 px-4 py-3 text-sm text-amber-900">
+              We cleared your saved question because we couldn’t confirm the account for this registration.
+              After signing in, you can enter your question again on the listing.
+            </p>
+          )}
+
           {verifySentTo && (
             <div className="rounded-lg bg-green-50 border border-green-200 px-4 py-3 text-sm text-green-700">
-              Account created. We sent a verification link to {verifySentTo}. Please verify, then{' '}
-              <Link href={loginHref} className="underline font-medium">sign in</Link>.
+              Account created. We sent a verification link to {verifySentTo}.{' '}
+              {isListingRedirect ? 'Open the verification link in another tab, then return here to ' : 'Please verify, then '}
+              <Link href={loginHref} onNavigate={switchToLogin} className="underline font-medium">sign in</Link>
+              {isListingRedirect ? ' with your password.' : '.'}
             </div>
           )}
 
@@ -190,7 +233,7 @@ export default function RegisterForm() {
 
           <button
             type="submit"
-            disabled={loading}
+            disabled={loading || awaitingListingVerification}
             className="w-full rounded-lg bg-[#3F51B5] px-4 py-2.5 text-sm font-medium text-white hover:bg-[#3545a0] disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center"
           >
             {loading ? (
@@ -211,12 +254,12 @@ export default function RegisterForm() {
           </p>
         </form>
 
-        <p className="mt-6 text-center text-sm text-gray-500">
+        {!verifySentTo && <p className="mt-6 text-center text-sm text-gray-500">
           Already have an account?{' '}
-          <Link href={loginHref} className="text-[#3F51B5] hover:underline">
+          {loading ? <span>Sign in</span> : <Link href={loginHref} onNavigate={switchToLogin} className="text-[#3F51B5] hover:underline">
             Sign in
-          </Link>
-        </p>
+          </Link>}
+        </p>}
       </div>
     </div>
   );

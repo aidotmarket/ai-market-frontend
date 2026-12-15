@@ -10,6 +10,7 @@ import { retireReplyCheckpoints } from '@/lib/inquiry-reply-checkpoint';
 export interface PendingTwoFactor {
   preAuthToken: string;
   expiresAt: number;
+  attempt?: symbol;
 }
 
 export type AuthFlowResult = { requiresTwoFactor: boolean };
@@ -24,8 +25,8 @@ interface AuthState {
   pendingTwoFactor: PendingTwoFactor | null;
   rotateSession: (tokenRes: TokenResponse) => Promise<void>;
   completeSession: (tokenRes: TokenResponse) => Promise<void>;
-  login: (email: string, password: string) => Promise<AuthFlowResult>;
-  register: (email: string, password: string, firstName?: string, lastName?: string, role?: "buyer" | "seller" | "model_provider" | "admin", companyName?: string) => Promise<void>;
+  login: (email: string, password: string, attempt?: symbol) => Promise<AuthFlowResult>;
+  register: (email: string, password: string, firstName?: string, lastName?: string, role?: "buyer" | "seller" | "model_provider" | "admin", companyName?: string) => Promise<User | undefined>;
   oauthLogin: (provider: string, code: string, state: string, nonce: string) => Promise<AuthFlowResult>;
   magicLinkVerify: (token: string) => Promise<AuthFlowResult>;
   verifyTwoFactor: (code: string) => Promise<TwoFactorVerifyResult>;
@@ -68,9 +69,9 @@ export const useAuthStore = create<AuthState>((set, get) => {
   let pendingLogin: { owner: number } | null = null;
   const hasPendingLogin = () => pendingLogin !== null && isAuthSessionOwner(pendingLogin.owner);
 
-  async function completeOwnedSession(tokenRes: TokenResponse, owner: number) {
+  async function completeOwnedSession(tokenRes: TokenResponse, owner: number, attempt?: symbol) {
     assertAuthSessionOwner(owner);
-    const session = advanceAuthSessionOwner();
+    const session = advanceAuthSessionOwner(true, attempt);
     if (pendingLogin?.owner === owner) pendingLogin.owner = session;
     set({ token: tokenRes.access_token, user: null, isAuthenticated: true,
       pendingTwoFactor: null, isLoading: false, hydrated: true });
@@ -79,36 +80,32 @@ export const useAuthStore = create<AuthState>((set, get) => {
     set({ user });
   }
 
-  async function acceptLogin(res: LoginResult, owner: number): Promise<AuthFlowResult> {
+  async function acceptLogin(res: LoginResult, owner: number, attempt?: symbol): Promise<AuthFlowResult> {
     assertAuthSessionOwner(owner);
     if (authApi.isTwoFactorChallenge(res)) {
-      advanceAuthSessionOwner();
+      advanceAuthSessionOwner(true, attempt);
       set({
         isLoading: false, hydrated: true,
         pendingTwoFactor: {
           preAuthToken: res.pre_auth_token,
           expiresAt: Date.now() + res.expires_in * 1000,
+          ...(attempt && { attempt }),
         },
         token: null, user: null, isAuthenticated: false,
       });
       return { requiresTwoFactor: true };
     }
-    await completeOwnedSession(res, owner);
+    await completeOwnedSession(res, owner, attempt);
     return { requiresTwoFactor: false };
   }
 
-  function beginLogin(): number {
-    const owner = advanceAuthSessionOwner();
+  async function runLogin(request: () => Promise<LoginResult>, attempt?: symbol, broadcastStart = true): Promise<AuthFlowResult> {
+    const owner = advanceAuthSessionOwner(broadcastStart, attempt);
     pendingLogin = { owner };
     set({ pendingTwoFactor: null, isLoading: false, hydrated: true });
-    return owner;
-  }
-
-  async function runLogin(request: () => Promise<LoginResult>): Promise<AuthFlowResult> {
-    const owner = beginLogin();
     const admitted = pendingLogin;
     try {
-      return await acceptLogin(await request(), owner);
+      return await acceptLogin(await request(), owner, attempt);
     } finally {
       if (pendingLogin === admitted) pendingLogin = null;
     }
@@ -135,13 +132,16 @@ export const useAuthStore = create<AuthState>((set, get) => {
       await completeOwnedSession(tokenRes, authSessionOwner());
     },
 
-    login: async (email, password) => {
-      return runLogin(() => authApi.login({ email, password }));
+    login: async (email, password, attempt) => {
+      const { token, user, isAuthenticated } = get();
+      // Fence older local requests without announcing an anonymous password
+      // attempt before the server has accepted it.
+      return runLogin(() => authApi.login({ email, password }), attempt, Boolean(token || user || isAuthenticated));
     },
 
     register: async (email, password, firstName, lastName, role = "buyer" as "buyer" | "seller" | "model_provider" | "admin", companyName) => {
       try {
-        await authApi.register({
+        return await authApi.register({
           email,
           password,
           first_name: firstName,
@@ -172,7 +172,7 @@ export const useAuthStore = create<AuthState>((set, get) => {
         return { ok: false, reason: 'missing_challenge' };
       }
 
-      const owner = advanceAuthSessionOwner();
+      const owner = advanceAuthSessionOwner(true, pending.attempt);
       let tokenRes: TokenResponse;
       try {
         tokenRes = await authApi.verify2FALogin(pending.preAuthToken, code);
@@ -193,7 +193,7 @@ export const useAuthStore = create<AuthState>((set, get) => {
 
         throw error;
       }
-      await completeOwnedSession(tokenRes, owner);
+      await completeOwnedSession(tokenRes, owner, pending.attempt);
       return { ok: true };
     },
 

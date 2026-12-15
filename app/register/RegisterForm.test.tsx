@@ -39,8 +39,8 @@ vi.mock('next/navigation', () => ({
 }));
 
 vi.mock('next/link', () => ({
-  default: ({ children, href, className, prefetch }: { children: React.ReactNode; href: string; className?: string; prefetch?: boolean }) => (
-    <a href={href} className={className} data-prefetch={prefetch === undefined ? undefined : String(prefetch)}>
+  default: ({ children, href, className, prefetch, target, rel }: React.AnchorHTMLAttributes<HTMLAnchorElement> & { prefetch?: boolean }) => (
+    <a href={href} className={className} target={target} rel={rel} data-prefetch={prefetch === undefined ? undefined : String(prefetch)}>
       {children}
     </a>
   ),
@@ -152,9 +152,12 @@ describe('RegisterForm', () => {
     expect(listingLink.getAttribute('href')).toBe(listingRedirect);
     expect(listingLink.getAttribute('data-prefetch')).toBe('false');
     expect(screen.getByRole('link', { name: 'Pricing' }).getAttribute('href')).toBe('/pricing');
-    expect(screen.getByRole('link', { name: 'Fees and terms' }).getAttribute('href')).toBe(
+    const terms = screen.getByRole('link', { name: 'Fees and terms' });
+    expect(terms.getAttribute('href')).toBe(
       `/legal/terms?redirect=${encodeURIComponent(listingRedirect)}#fees`
     );
+    expect(terms.getAttribute('target')).toBe('_blank');
+    expect(terms.getAttribute('rel')).toContain('noopener');
 
     const loginHref = `/login?redirect=${encodeURIComponent(listingRedirect)}`;
     expect(screen.getByRole('link', { name: 'Sign in' }).getAttribute('href')).toBe(loginHref);

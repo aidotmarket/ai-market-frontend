@@ -32,6 +32,26 @@ interface AnonymousAllAIResources {
     guidance: string;
     search: string;
     support: string;
+    sellerGuidance: string;
+    askSeller: string;
+    sendSeller: string;
+    sellerAuth: string;
+    sellerSignUp: string;
+    sellerSignIn: string;
+    cancel: string;
+    sellerDraft: string;
+    sellerAuthUnavailable: string;
+    browseDataRequests: string;
+    dataRequestsAccess: string;
+    sellerTooLong: string;
+    sellerSent: string;
+    sellerSendFailed: string;
+    sellerAlreadyExists: string;
+    inquiryTitle: string;
+    unsentQuestion: string;
+    viewInquiry: string;
+    viewInquiries: string;
+    sellerUnconfirmed: string;
     signIn: string;
     noAnswer: string;
     retrievalUnavailable: string;
@@ -71,7 +91,27 @@ export const ANONYMOUS_ALLAI_RESOURCES: Record<
       timeout: 'This is taking longer than expected.',
       guidance: 'Try a narrower question about the listing description, data format, or license.',
       search: 'Search the catalogue',
-      support: 'Contact support',
+      support: "Contact support",
+      sellerGuidance: "allAI answers using public listing information. You can also ask the seller directly.",
+      askSeller: "Ask the seller",
+      sendSeller: "Send to seller",
+      sellerAuth: "Sign in with a password in this tab to keep your question. If you create a free account, verify your email in another tab, then return here to sign in. You can then review the question and choose to send it to the seller.",
+      sellerSignUp: "Create a free account",
+      sellerSignIn: "Sign in",
+      cancel: "Cancel",
+      sellerDraft: "Question for the seller",
+      sellerAuthUnavailable: "Sign-in from this listing is unavailable. You can keep editing your question here.",
+      browseDataRequests: 'Browse Data Requests (new tab)',
+      dataRequestsAccess: 'Public board. Sign in to post.',
+      sellerTooLong: "Shorten this question before sending it to the seller.",
+      sellerSent: "Your question was passed to the seller.",
+      sellerSendFailed: "We couldn't send your question. Try sending it again.",
+      sellerAlreadyExists: "You already have an inquiry for this listing.",
+      inquiryTitle: "Your Inquiry",
+      unsentQuestion: "Unsent question",
+      viewInquiry: "View full conversation",
+      viewInquiries: "View your inquiries",
+      sellerUnconfirmed: "Delivery could not be confirmed. Check your inquiries to see if the question arrived.",
       signIn: 'Sign in to ask the seller.',
       noAnswer: 'allAI couldn’t find a reliable answer in the public listing information.',
       retrievalUnavailable: 'allAI couldn’t check the public listing information right now.',
@@ -114,7 +154,27 @@ export const ANONYMOUS_ALLAI_RESOURCES: Record<
       timeout: 'La respuesta está tardando más de lo esperado.',
       guidance: 'Prueba con una pregunta más concreta sobre la descripción del anuncio, el formato de los datos o la licencia.',
       search: 'Buscar en el catálogo',
-      support: 'Contactar con soporte',
+      support: "Contactar con soporte",
+      sellerGuidance: "allAI responde con información pública del anuncio. También puedes preguntar directamente al vendedor.",
+      askSeller: "Preguntar al vendedor",
+      sendSeller: "Enviar al vendedor",
+      sellerAuth: "Inicia sesión con contraseña en esta pestaña para conservar tu pregunta. Si creas una cuenta gratuita, verifica tu correo en otra pestaña y vuelve aquí para iniciar sesión. Después podrás revisar la pregunta y decidir si se la envías al vendedor.",
+      sellerSignUp: "Crear una cuenta gratuita",
+      sellerSignIn: "Iniciar sesión",
+      cancel: "Cancelar",
+      sellerDraft: "Pregunta para el vendedor",
+      sellerAuthUnavailable: "No puedes iniciar sesión desde este anuncio en este momento. Puedes seguir editando tu pregunta aquí.",
+      browseDataRequests: 'Ver solicitudes de datos (nueva pestaña)',
+      dataRequestsAccess: 'Tablón público. Inicia sesión para publicar.',
+      sellerTooLong: "Acorta la pregunta antes de enviársela al vendedor.",
+      sellerSent: "Tu pregunta se ha enviado al vendedor.",
+      sellerSendFailed: "No pudimos enviar tu pregunta. Inténtalo de nuevo.",
+      sellerAlreadyExists: "Ya tienes una consulta para este anuncio.",
+      inquiryTitle: "Tu consulta",
+      unsentQuestion: "Pregunta sin enviar",
+      viewInquiry: "Ver la conversación completa",
+      viewInquiries: "Ver tus consultas",
+      sellerUnconfirmed: "No se pudo confirmar el envío. Revisa tus consultas para ver si se envió la pregunta.",
       signIn: 'Inicia sesión para preguntar al vendedor.',
       noAnswer: 'allAI no pudo encontrar una respuesta fiable en la información pública del anuncio.',
       retrievalUnavailable: 'allAI no pudo consultar la información pública del anuncio en este momento.',
@@ -157,7 +217,27 @@ export const ANONYMOUS_ALLAI_RESOURCES: Record<
       timeout: '回答所需的时间比预期更长。',
       guidance: '请尝试就商品描述、数据格式或许可提出更具体的问题。',
       search: '搜索目录',
-      support: '联系支持',
+      support: "联系支持",
+      sellerGuidance: "allAI 根据商品的公开信息回答。你也可以直接向卖家提问。",
+      askSeller: "向卖家提问",
+      sendSeller: "发送给卖家",
+      sellerAuth: "请在此标签页使用密码登录，以保留你的问题。如果你创建免费账户，请在另一个标签页验证邮箱，然后回到此处登录。登录后，你可以查看问题，再决定是否发送给卖家。",
+      sellerSignUp: "创建免费账户",
+      sellerSignIn: "登录",
+      cancel: "取消",
+      sellerDraft: "发给卖家的问题",
+      sellerAuthUnavailable: "暂时无法从此商品页面登录。你可以在这里继续编辑问题。",
+      browseDataRequests: '浏览数据需求（在新标签页打开）',
+      dataRequestsAccess: '公开浏览，登录后可发布。',
+      sellerTooLong: "请缩短问题后再发送给卖家。",
+      sellerSent: "你的问题已转交给卖家。",
+      sellerSendFailed: "未能发送你的问题，请重试。",
+      sellerAlreadyExists: "你已对这件商品发起过咨询。",
+      inquiryTitle: "你的咨询",
+      unsentQuestion: "未发送的问题",
+      viewInquiry: "查看完整对话",
+      viewInquiries: "查看你的咨询记录",
+      sellerUnconfirmed: "无法确认是否已送达。请查看咨询记录，确认问题是否已发送。",
       signIn: '登录后向卖家提问。',
       noAnswer: 'allAI 未能从商品公开信息中找到可靠答案。',
       retrievalUnavailable: 'allAI 暂时无法查看商品的公开信息。',
@@ -195,4 +275,8 @@ export function preferredAnonymousAllAILocale(language?: string): AnonymousAllAI
   if (normalized.startsWith('es')) return 'es';
   if (normalized.startsWith('zh')) return 'zh-Hans';
   return 'en';
+}
+
+export function isListingSellerFallback(outcome: unknown): outcome is 'no_matches' | 'retrieval_unavailable' | 'answer_unverified' {
+  return outcome === 'no_matches' || outcome === 'retrieval_unavailable' || outcome === 'answer_unverified';
 }

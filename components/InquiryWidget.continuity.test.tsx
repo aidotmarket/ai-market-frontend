@@ -5,9 +5,11 @@ import { act, cleanup, fireEvent, render, screen, within } from '@testing-librar
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { advanceAuthSessionOwner, authSessionOwner } from '@/lib/auth-session-owner';
 import { MAX_CHECKPOINT_BYTES, openCheckpoint, type CheckpointOptions } from '@/lib/continuity/checkpoint';
+import { beginListingSellerLogin, completeListingSellerAuth, stageListingSellerDraft } from '@/lib/continuity/listing-seller-draft';
 import { ListingContinuity, type ListingAdmission } from '@/lib/continuity/listing';
 import { anonymousAllAIResources } from '@/lib/i18n/anonymous-allai';
 import { useAuthStore } from '@/store/auth';
+import { ListingInquiry } from '@/app/listings/[slug]/CurrentSampleFiles';
 import type { User } from '@/types';
 import InquiryWidget from './InquiryWidget';
 
@@ -93,7 +95,6 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.useRealTimers();
-  expect(conversations.createInquiry).not.toHaveBeenCalled();
   expect(conversations.getConversation).not.toHaveBeenCalled();
   expect(conversations.replyToConversation).not.toHaveBeenCalled();
   expect(fetch).not.toHaveBeenCalled();
@@ -114,7 +115,7 @@ describe('admitted listing Q&A through InquiryWidget', () => {
     sessionStorage.setItem('inquiry_draft_listing-a', 'Legacy input');
     const view = render(<StrictMode>{widget(f.admission)}</StrictMode>);
     expect(f.storage.setItem).toHaveBeenCalledTimes(1);
-    expect(screen.getByText('allAI answers using public listing information.')).toBeTruthy();
+    expect(screen.getByText(anonymousAllAIResources('en').listingRecovery.sellerGuidance)).toBeTruthy();
     expect(screen.queryByRole('link', { name: /contact the seller/i })).toBeNull();
     edit('Sealed input');
     const raw = sessionStorage.getItem(f.slot);
@@ -197,7 +198,7 @@ describe('admitted listing Q&A through InquiryWidget', () => {
       expect(f.snapshot().turns[0].result).toEqual(corrected
         ? { kind: 'fallback', outcome } : { kind: 'failed' });
       const resources = anonymousAllAIResources('en');
-      expect(screen.getByText(corrected ? resources.safeOutcomes.answer_unverified : resources.listingRecovery.retrievalUnavailable))
+      expect(screen.getByText(corrected ? resources.listingRecovery.noAnswer : resources.listingRecovery.retrievalUnavailable))
         .toBeTruthy();
       expect(screen.queryByText('Superseded answer')).toBeNull();
     },
@@ -319,7 +320,7 @@ describe('admitted listing Q&A through InquiryWidget', () => {
     const history = within(screen.getByRole('list', { name: 'Private listing Q&A' }));
     expect(history.getAllByRole('listitem').map(item => item.querySelector('p')?.textContent))
       .toEqual(['First question', 'Second question', 'Keep this draft']);
-    expect(history.getByText(anonymousAllAIResources('en').safeOutcomes.no_matches)).toBeTruthy();
+    expect(history.getByText(anonymousAllAIResources('en').listingRecovery.noAnswer)).toBeTruthy();
     expect(history.queryByText('Unfinished output')).toBeNull();
     expect(f.snapshot().turns.map(turn => turn.result)).toEqual([
       { kind: 'failed' }, { kind: 'fallback', outcome: 'no_matches' }, { kind: 'interrupted' },
@@ -624,3 +625,131 @@ describe('admitted listing Q&A through InquiryWidget', () => {
     expect(question()).toBe('');
   });
 });
+
+it.each(['How do I get a full data set', 'Can I request other data sets?'].flatMap(question =>
+  (['draft', 'answer', 'fallback', 'unavailable'] as const).map(result => ({ question, result })),
+))('offers the public board with sealed seller auth for $result on $question', async ({ question: selected, result }) => {
+  const f = fixture();
+  render(<ListingContinuity.Provider value={f.admission}>
+    <ListingInquiry listingId="listing-a" listingSlug="alpha" listingTitle="Synthetic listing" showSample={false} />
+  </ListingContinuity.Provider>);
+  edit(selected);
+  if (result === 'answer') {
+    const answer = stream();
+    f.streamQuestion.mockResolvedValueOnce({ body: answer.body });
+    ask();
+    answer.event('answer', backendAnswer('Verified public answer'));
+    answer.event('done', { outcome: 'answer' });
+    await screen.findByText('Verified public answer');
+  } else if (result !== 'draft') {
+    f.streamQuestion.mockResolvedValueOnce({ outcome: result === 'fallback' ? 'answer_unverified' : 'retrieval_unavailable' });
+    ask();
+    const copy = anonymousAllAIResources('en').listingRecovery;
+    await screen.findByText(result === 'fallback' ? copy.noAnswer : copy.retrievalUnavailable);
+  }
+  const sellerSource = result === 'draft' ? screen : within(screen.getByRole('listitem'));
+  fireEvent.click(sellerSource.getByRole('button', { name: 'Ask the seller' }));
+  const choice = screen.getByRole('group', { name: 'Question for the seller' });
+  const board = within(choice).getByRole('link', { name: 'Browse Data Requests (new tab)' });
+  expect(within(choice).getAllByRole('link').map(link => link.getAttribute('href'))).toEqual([
+    '/register?redirect=%2Flistings%2Falpha', '/login?redirect=%2Flistings%2Falpha', '/requests',
+  ]);
+  expect(board.getAttribute('target')).toBe('_blank');
+  board.addEventListener('click', event => event.preventDefault(), { once: true });
+  fireEvent.click(board);
+  expect(choice.textContent).toContain(selected);
+  expect(conversations.createInquiry).not.toHaveBeenCalled();
+  expect(beginListingSellerLogin(f.grant.scope.destination)).toBeUndefined();
+  expect(screen.queryByRole('link', { name: 'Contact support' })).toBeNull();
+});
+
+it.each([false, true])('offers the exact sealed turn for a signed-in buyer (%s)', async (signedIn) => {
+  const account = signedIn ? 'buyer-a' : null;
+  auth(account);
+  const f = fixture(account);
+  const first = stream();
+  f.streamQuestion.mockResolvedValueOnce({ body: first.body })
+    .mockResolvedValueOnce({ outcome: 'retrieval_unavailable' });
+  conversations.createInquiry.mockResolvedValueOnce({ id: 'new-inquiry' });
+  render(widget(f.admission));
+  edit('How do I get a full data set');
+  ask();
+  await settle();
+  first.event('answer', backendAnswer('Verified public answer'));
+  first.event('done', { outcome: 'answer' });
+  await settle();
+  const exact = ' Can I request other data sets? 🧪\n  ';
+  edit(exact);
+  ask();
+  await settle();
+  edit('  A newer unsent draft  ');
+  const turns = within(screen.getByRole('list', { name: 'Private listing Q&A' })).getAllByRole('listitem');
+  const label = signedIn ? 'Send to seller' : 'Ask the seller';
+  expect(within(turns[0]).getByRole('button', { name: label })).toBeTruthy();
+  expect(conversations.createInquiry).not.toHaveBeenCalled();
+  fireEvent.click(within(turns[1]).getByRole('button', { name: label }));
+  if (signedIn) {
+    await settle();
+    expect(conversations.createInquiry).toHaveBeenCalledExactlyOnceWith('listing-a', exact, true, expect.any(AbortSignal));
+    expect(screen.getByRole('link', { name: 'View full conversation' }).getAttribute('href')).toBe('/dashboard/inquiries/new-inquiry');
+  } else {
+    const choice = screen.getByRole('group');
+    expect(choice.textContent).toContain(exact);
+    expect(choice.textContent).not.toContain('How do I get a full data set');
+    expect(within(choice).getByRole('link', { name: 'Create a free account' })).toBeTruthy();
+    expect(within(choice).getByRole('link', { name: 'Sign in' })).toBeTruthy();
+    expect(conversations.createInquiry).not.toHaveBeenCalled();
+  }
+  expect(question()).toBe('  A newer unsent draft  ');
+  expect(sessionStorage.getItem(f.slot)).not.toContain('Can I request other data sets?');
+});
+
+it('restores a selected seller draft through an authorized sealed sign-in and StrictMode remount', () => {
+  const f = fixture();
+  const view = render(widget(f.admission));
+  edit('Independent sealed input');
+  const { resourceId: listingId, destination, flowId, visitId, generation } = f.grant.scope;
+  const exact = ' How do I get a full data set 🧪\n  ';
+  stageListingSellerDraft({ listingId, destination, flowId, visitId, generation }, exact, 'login');
+  const attempt = beginListingSellerLogin(destination);
+  view.unmount();
+  advanceAuthSessionOwner(false, attempt);
+  auth('buyer-a');
+  completeListingSellerAuth(attempt);
+  f.authorization.mockReturnValue({ ...f.grant, accountId: 'buyer-a', sessionGeneration: 'bound' });
+  render(<StrictMode>{widget(f.restore())}</StrictMode>);
+  expect(screen.getByText('Question for the seller').parentElement?.textContent).toContain(exact);
+  expect(question()).toBe('Independent sealed input');
+  expect(conversations.createInquiry).not.toHaveBeenCalled();
+});
+
+it.each(['rate_limited', 'surface_disabled', 'unsupported_language', 'failed', 'interrupted'] as const)(
+  'allows an explicit seller send after an admitted %s turn',
+  async outcome => {
+    auth('buyer-a');
+    const f = fixture('buyer-a');
+    const answer = stream();
+    if (outcome === 'interrupted') f.streamQuestion.mockResolvedValueOnce({ body: answer.body });
+    else if (outcome === 'failed') f.streamQuestion.mockRejectedValueOnce(new Error('Synthetic outage'));
+    else f.streamQuestion.mockResolvedValueOnce({ outcome });
+    conversations.createInquiry.mockResolvedValueOnce({ id: 'new-inquiry' });
+    render(widget(f.admission));
+    const exact = ' Can I request other data sets? 🧪\n  ';
+    edit(exact);
+    ask();
+    await settle();
+    if (outcome === 'interrupted') {
+      answer.close();
+      await settle();
+    }
+    edit('A newer independent draft');
+    const turn = screen.getByRole('listitem');
+    expect(conversations.createInquiry).not.toHaveBeenCalled();
+    const action = within(turn).getByRole<HTMLButtonElement>('button', { name: 'Send to seller' });
+    expect(action.disabled).toBe(false);
+    fireEvent.click(action);
+    await settle();
+    expect(conversations.createInquiry).toHaveBeenCalledExactlyOnceWith('listing-a', exact, true, expect.any(AbortSignal));
+    expect(question()).toBe('A newer independent draft');
+  },
+);

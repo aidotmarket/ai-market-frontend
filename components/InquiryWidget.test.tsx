@@ -4,6 +4,12 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ConversationDetail } from '@/types';
 import { AxiosError } from 'axios';
+import {
+  beginListingSellerLogin, beginListingSellerRegistration, completeListingSellerAuth, noteListingSellerRegistration,
+} from '@/lib/continuity/listing-seller-draft';
+import { anonymousAllAIResources } from '@/lib/i18n/anonymous-allai';
+import { ListingInquiry } from '@/app/listings/[slug]/CurrentSampleFiles';
+import type { User } from '@/types';
 
 const mocks = vi.hoisted(() => ({
   auth: { isAuthenticated: false, user: { id: 'viewer' }, token: 'synthetic' },
@@ -29,6 +35,16 @@ vi.mock('@/hooks/useConversationPoll', () => ({
 }));
 
 vi.mock('next/navigation', () => ({ usePathname: () => '/listings/weather-observations' }));
+
+vi.mock('next/link', () => ({
+  default: ({ children, onNavigate, prefetch: _prefetch, ...props }: React.AnchorHTMLAttributes<HTMLAnchorElement> & {
+    onNavigate?: (event: { preventDefault: () => void }) => void;
+    prefetch?: boolean;
+  }) => <a {...props} onClick={(event) => {
+    event.preventDefault();
+    onNavigate?.(event);
+  }}>{children}</a>,
+}));
 
 import InquiryWidget from './InquiryWidget';
 import { AllAIProvider, useAllAI } from './allai/AllAIContext';
@@ -97,7 +113,8 @@ function completedSseResponse(text: string, event: Record<string, unknown> = {})
         return {
           done: false,
           value: new TextEncoder().encode(
-            `data: ${JSON.stringify({ text, ...event })}\n\n`
+            `data: ${JSON.stringify({ text, ...event })}\n\n` +
+              (event.type === 'answer' ? 'event: done\ndata: {"outcome":"answer"}\n\n' : '')
           ),
         };
       }
@@ -165,16 +182,23 @@ function renderSpanishWidget() {
 
 function typeQuestion(question: string) {
   fireEvent.change(screen.getByRole('textbox'), { target: { value: question } });
-  fireEvent.click(screen.getByRole('button', { name: mocks.auth.isAuthenticated ? 'Submit Question' : 'Ask allAI' }));
+  fireEvent.click(screen.getByRole('button', { name: mocks.auth.isAuthenticated ? 'Send to seller' : 'Ask allAI' }));
 }
 
-function clickWithoutNavigation(link: HTMLElement) {
-  link.addEventListener('click', (event) => event.preventDefault(), { once: true });
-  fireEvent.click(link);
+const destination = '/listings/weather-observations';
+const loginHref = `/login?redirect=${encodeURIComponent(destination)}`;
+
+function openSellerChoice(name = 'Ask the seller') {
+  const button = screen.getAllByRole('button', { name }).find(element => !(element as HTMLButtonElement).disabled);
+  expect(button).toBeTruthy();
+  fireEvent.click(button!);
+  return screen.getByRole('group');
 }
 
 beforeEach(() => {
   mocks.auth.isAuthenticated = false;
+  mocks.auth.user = { id: 'viewer' };
+  mocks.auth.token = 'synthetic';
   mocks.createInquiry.mockReset();
   mocks.getConversation.mockReset();
   mocks.replyToConversation.mockReset();
@@ -187,46 +211,94 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  window.dispatchEvent(new Event('pagehide'));
   vi.unstubAllGlobals();
 });
 
 describe('InquiryWidget', () => {
-  it.each([
-    [false, 'allAI answers using public listing information. If you need an answer from the seller, you must'],
-    [true, 'allAI looks for an answer in the public listing information first. If it can’t answer, ai.market passes your question to the seller.'],
-  ])('explains the question route before writing when signed in is %s', (signedIn, copy) => {
+  it.each([false, true])('explains the question route before writing when signed in is %s', (signedIn) => {
     mocks.auth.isAuthenticated = signedIn;
     renderWidget();
-
     const question = screen.getByRole('textbox') as HTMLTextAreaElement;
     const disclosure = document.getElementById(question.getAttribute('aria-describedby')!)!;
+    expect(disclosure.textContent).toContain('allAI answers using public listing information.');
     expect(question.value).toBe('');
-    expect(disclosure.textContent).toContain(copy);
-    expect(disclosure.compareDocumentPosition(question) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(screen.getByRole('button', { name: signedIn ? 'Submit Question' : 'Ask allAI' })).toBeTruthy();
-    const signIn = screen.queryByRole('link', { name: 'sign in to contact them through ai.market' });
-    if (signedIn) {
-      expect(signIn).toBeNull();
+    expect(screen.getByRole('button', { name: 'Ask allAI' })).toBeTruthy();
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(mocks.createInquiry).not.toHaveBeenCalled();
+  });
+
+  it('does not disclose an unbound legacy draft to a signed-in buyer', () => {
+    mocks.auth.isAuthenticated = true;
+    sessionStorage.setItem('inquiry_draft_listing-123', 'Unbound private draft');
+    renderWidget();
+    expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toBe('');
+    expect(screen.queryByText('Unbound private draft')).toBeNull();
+    expect(mocks.createInquiry).not.toHaveBeenCalled();
+  });
+
+  it.each(['How do I get a full data set', 'Can I request other data sets?'].flatMap(question =>
+    (['draft', 'answer', 'fallback', 'unavailable'] as const).map(result => ({ question, result })),
+  ))('keeps the public board beside seller auth for $result on $question', async ({ question, result }) => {
+    const responses = {
+      answer: () => completedSseResponse('Verified public answer', { type: 'answer' }),
+      fallback: () => completedSseResponse('Fallback', { type: 'safe_failure', outcome: 'answer_unverified' }),
+      unavailable: () => response(403),
+    };
+    const resultCopy = {
+      answer: 'Verified public answer',
+      fallback: anonymousAllAIResources('en').listingRecovery.noAnswer,
+      unavailable: anonymousAllAIResources('en').safeOutcomes.surface_disabled,
+    };
+    render(<ListingInquiry listingId="listing-123" listingSlug="weather-observations"
+      listingTitle="Synthetic listing" showSample={false} />);
+
+    const input = screen.getByRole<HTMLTextAreaElement>('textbox');
+    const boardName = 'Browse Data Requests (new tab)';
+    expect(screen.queryByRole('link', { name: boardName })).toBeNull();
+    if (result === 'draft') {
+      fireEvent.change(input, { target: { value: question } });
     } else {
-      expect(signIn?.getAttribute('href')).toBe('/login?redirect=/listings/weather-observations');
-      expect(signIn!.compareDocumentPosition(question) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      fetchMock.mockResolvedValueOnce(response(200, { session_id: 'anon-session' }))
+        .mockImplementationOnce(async () => responses[result]());
+      typeQuestion(question);
+      await screen.findByText(resultCopy[result]);
     }
+    const choice = openSellerChoice();
+    const board = within(choice).getByRole('link', { name: boardName, description: 'Public board. Sign in to post.' });
+    expect(within(choice).getAllByRole('link').map(link => link.getAttribute('href'))).toEqual([
+      `/register?redirect=${encodeURIComponent(destination)}`, loginHref, '/requests',
+    ]);
+    expect(document.activeElement).toBe(within(choice).getByText('Question for the seller'));
+    expect(board.tabIndex).toBe(0);
+    board.focus();
+    expect(document.activeElement).toBe(board);
+    expect(board.getAttribute('target')).toBe('_blank');
+    expect(board.getAttribute('rel')).toBe('noopener noreferrer');
+    const fetchCount = fetchMock.mock.calls.length;
+    const unsent = input.value;
+    board.addEventListener('click', event => event.preventDefault(), { once: true });
+    fireEvent.click(board);
+    expect(choice.textContent).toContain(question);
+    expect(input.value).toBe(unsent);
+    expect(fetchMock).toHaveBeenCalledTimes(fetchCount);
+    expect(mocks.createInquiry).not.toHaveBeenCalled();
+    expect(screen.queryByRole('link', { name: 'Contact support' })).toBeNull();
+    expect(beginListingSellerLogin(destination)).toBeUndefined();
+  });
+
+  it('keeps the board available when the listing sign-in destination is unavailable', () => {
+    render(<ListingInquiry listingId="listing-123" listingSlug="" listingTitle="Synthetic listing" showSample={false} />);
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'How do I get a full data set' } });
+    const choice = openSellerChoice();
+    expect(choice.textContent).toContain(anonymousAllAIResources('en').listingRecovery.sellerAuthUnavailable);
+    expect(within(choice).getAllByRole('link').map(link => link.getAttribute('href'))).toEqual(['/requests']);
+    expect(mocks.createInquiry).not.toHaveBeenCalled();
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it('lets a signed-in buyer send a restored question directly to the seller', () => {
-    mocks.auth.isAuthenticated = true;
-    mocks.createInquiry.mockReturnValue(deferred<ConversationDetail>().promise);
-    sessionStorage.setItem('inquiry_draft_listing-123', 'What are the join keys?');
-    renderWidget();
-
-    expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toBe('What are the join keys?');
-    expect(mocks.createInquiry).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole('button', { name: 'Send to seller' }));
-    expect(mocks.createInquiry).toHaveBeenCalledWith('listing-123', 'What are the join keys?', true);
-  });
-
   it.each([
+    ['answer_unverified', true, 'allAI couldn’t find a reliable answer in the public listing information.'],
     ['no_matches', true, 'allAI couldn’t find a reliable answer in the public listing information.'],
     ['no_matches', false, 'allAI couldn’t find a reliable answer in the public listing information.'],
     ['retrieval_unavailable', true, 'allAI couldn’t check the public listing information right now.'],
@@ -243,130 +315,109 @@ describe('InquiryWidget', () => {
       .toBe(hasPublicInfo ? '#listing-documentation' : undefined);
     expect(screen.queryByRole('link', { name: 'View the public sample' })?.getAttribute('href'))
       .toBe(hasPublicInfo ? '#listing-sample-files' : undefined);
-    clickWithoutNavigation(screen.getByRole('link', { name: 'Sign in to ask the seller.' }));
-    expect(sessionStorage.getItem('inquiry_draft_listing-123')).toBe('What are the join keys?');
+    const choice = openSellerChoice();
+    expect(within(choice).getByRole('link', { name: 'Sign in' }).getAttribute('href')).toBe(loginHref);
+    expect(within(choice).getByRole('link', { name: 'Create a free account' }).getAttribute('href'))
+      .toBe(`/register?redirect=${encodeURIComponent(destination)}`);
+    expect(within(choice).getByRole('link', { name: 'Browse Data Requests (new tab)' }).getAttribute('href')).toBe('/requests');
+    expect(screen.queryByRole('link', { name: 'Contact support' })).toBeNull();
+    expect(sessionStorage.getItem('inquiry_draft_listing-123')).toBeNull();
     expect(mocks.createInquiry).not.toHaveBeenCalled();
   });
 
-  it('keeps the question for the seller when sign-in completes while allAI finds no answer', async () => {
-    const firstRead = deferred<ReadableStreamReadResult<Uint8Array>>();
-    let reads = 0;
-    const reader = {
-      read: vi.fn(() => {
-        reads += 1;
-        return reads === 1 ? firstRead.promise : Promise.resolve({ done: true, value: undefined });
-      }),
-      cancel: vi.fn(),
-      releaseLock: vi.fn(),
-    };
+  it.each(['Sign in', 'Create a free account'])('resumes only the exact selected turn through %s and waits for explicit send', async entry => {
+    const first = '  How do I get a full data set \n';
+    const second = '  Can I request other data sets? 🧪\n ';
     fetchMock.mockResolvedValueOnce(response(200, { session_id: 'anon-session' }))
-      .mockResolvedValueOnce({ status: 200, ok: true, body: { getReader: () => reader }, json: vi.fn() } as unknown as Response);
-    mocks.createInquiry.mockReturnValue(deferred<ConversationDetail>().promise);
-    const view = renderWidget();
-    typeQuestion('What are the join keys?');
-    await waitFor(() => expect(reader.read).toHaveBeenCalled());
-
-    mocks.auth.isAuthenticated = true;
-    view.rerender(<InquiryWidget listingId="listing-123" listingSlug="weather-observations" listingTitle="Weather Observations" />);
-    await act(async () => {
-      firstRead.resolve({
-        done: false,
-        value: new TextEncoder().encode(`data: ${JSON.stringify({ text: 'Safe failure', type: 'safe_failure', outcome: 'no_matches' })}\n\n`),
-      });
-    });
-
-    expect(await screen.findByText('allAI couldn’t find a reliable answer in the public listing information.')).toBeTruthy();
-    expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toBe('What are the join keys?');
-    fireEvent.click(screen.getByRole('button', { name: 'Send to seller' }));
-    expect(mocks.createInquiry).toHaveBeenCalledTimes(1);
-    expect(mocks.createInquiry).toHaveBeenCalledWith('listing-123', 'What are the join keys?', true);
-  });
-
-  it('keeps the question for the seller when the deadline passes after a no-answer fallback', async () => {
-    vi.useFakeTimers();
-    try {
-      let reads = 0;
-      const reader = {
-        read: vi.fn(() => {
-          reads += 1;
-          return reads === 1
-            ? Promise.resolve({
-              done: false,
-              value: new TextEncoder().encode(`data: ${JSON.stringify({ text: 'Safe failure', type: 'safe_failure', outcome: 'no_matches' })}\n\n`),
-            })
-            : new Promise<ReadableStreamReadResult<Uint8Array>>(() => {});
-        }),
-        cancel: vi.fn(),
-        releaseLock: vi.fn(),
-      };
-      fetchMock.mockResolvedValueOnce(response(200, { session_id: 'anon-session' }))
-        .mockResolvedValueOnce({ status: 200, ok: true, body: { getReader: () => reader }, json: vi.fn() } as unknown as Response);
-      mocks.createInquiry.mockReturnValue(deferred<ConversationDetail>().promise);
-      const view = renderWidget();
-      typeQuestion('What are the join keys?');
-      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
-      expect(reads).toBeGreaterThanOrEqual(2);
-
-      mocks.auth.isAuthenticated = true;
-      view.rerender(<InquiryWidget listingId="listing-123" listingSlug="weather-observations" listingTitle="Weather Observations" />);
-      await act(async () => { await vi.advanceTimersByTimeAsync(45_000); });
-
-      expect(screen.getByText('allAI couldn’t find a reliable answer in the public listing information.')).toBeTruthy();
-      expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toBe('What are the join keys?');
-      fireEvent.click(screen.getByRole('button', { name: 'Send to seller' }));
-      expect(mocks.createInquiry).toHaveBeenCalledTimes(1);
-      expect(mocks.createInquiry).toHaveBeenCalledWith('listing-123', 'What are the join keys?', true);
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it('does not hand an earlier question to a different account after the deadline', async () => {
-    vi.useFakeTimers();
-    const originalUser = mocks.auth.user;
-    const originalToken = mocks.auth.token;
-    (mocks.auth as { user: { id: string } | null }).user = null;
-    (mocks.auth as { token: string | null }).token = null;
-    try {
-      let reads = 0;
-      const reader = {
-        read: vi.fn(() => {
-          reads += 1;
-          return reads === 1
-            ? Promise.resolve({
-              done: false,
-              value: new TextEncoder().encode(`data: ${JSON.stringify({ text: 'Safe failure', type: 'safe_failure', outcome: 'no_matches' })}\n\n`),
-            })
-            : new Promise<ReadableStreamReadResult<Uint8Array>>(() => {});
-        }),
-        cancel: vi.fn(),
-        releaseLock: vi.fn(),
-      };
-      fetchMock.mockResolvedValueOnce(response(200, { session_id: 'anon-session' }))
-        .mockResolvedValueOnce({ status: 200, ok: true, body: { getReader: () => reader }, json: vi.fn() } as unknown as Response);
-      const view = renderWidget();
-      typeQuestion('What are the join keys?');
-      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
-      expect(reads).toBeGreaterThanOrEqual(2);
-
-      const rerender = () => view.rerender(<InquiryWidget listingId="listing-123" listingSlug="weather-observations" listingTitle="Weather Observations" />);
-      mocks.auth.isAuthenticated = true;
-      mocks.auth.user = { id: 'first-account' };
-      mocks.auth.token = 'synthetic-first';
-      rerender();
-      mocks.auth.user = { id: 'second-account' };
-      mocks.auth.token = 'synthetic-second';
-      rerender();
-      await act(async () => { await vi.advanceTimersByTimeAsync(45_000); });
-
-      expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toBe('');
-      expect(screen.queryByRole('button', { name: 'Send to seller' })).toBeNull();
+      .mockResolvedValueOnce(completedSseResponse('Verified information', { type: 'answer' }))
+      .mockResolvedValueOnce(completedSseResponse('Fallback', { type: 'safe_failure', outcome: 'answer_unverified' }));
+    const listing = renderWidget();
+    typeQuestion(first);
+    await screen.findByText('Verified information');
+    typeQuestion(second);
+    await screen.findByText(/couldn’t find a reliable answer/);
+    const chosen = entry === 'Sign in' ? first : second;
+    const unsent = ' An independent edit before auth 🧪 ';
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: unsent } });
+    const actions = screen.getAllByRole('button', { name: 'Ask the seller' });
+    expect(actions).toHaveLength(3);
+    fireEvent.click(actions[entry === 'Sign in' ? 0 : 1]);
+    const choice = screen.getByRole('group');
+    expect(choice.textContent).toContain(chosen);
+    expect(within(choice).getByRole('link', { name: entry }).getAttribute('href')).not.toContain('data');
+    fireEvent.click(within(choice).getByRole('link', { name: entry }));
+    listing.unmount();
+    expect(sessionStorage.getItem('inquiry_draft_listing-123')).toBeNull();
+    const account = { id: 'viewer', email_verified_at: '2026-12-01T10:00:00Z' } as User;
+    if (entry === 'Create a free account') {
+      const registration = beginListingSellerRegistration(destination);
+      expect(registration).toBeDefined();
+      noteListingSellerRegistration(registration, account);
       expect(mocks.createInquiry).not.toHaveBeenCalled();
-    } finally {
-      mocks.auth.user = originalUser;
-      mocks.auth.token = originalToken;
-      vi.useRealTimers();
     }
+    const attempt = beginListingSellerLogin(destination);
+    expect(attempt).toBeDefined();
+    mocks.auth.user = account;
+    mocks.auth.isAuthenticated = true;
+    completeListingSellerAuth(attempt);
+    renderWidget();
+    const restored = screen.getByText('Question for the seller').parentElement!;
+    expect(restored.textContent).toContain(chosen);
+    expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toBe(unsent);
+    expect(restored.textContent).not.toContain(chosen === first ? second : first);
+    expect(mocks.createInquiry).not.toHaveBeenCalled();
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'A later independent edit' } });
+    mocks.createInquiry.mockReturnValue(deferred<ConversationDetail>().promise);
+    fireEvent.click(within(restored).getByRole('button', { name: 'Send to seller' }));
+    expect(mocks.createInquiry).toHaveBeenCalledExactlyOnceWith('listing-123', chosen, true, expect.any(AbortSignal));
+    expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toBe('A later independent edit');
+  });
+
+  it('cancels the inline auth choice without staging a draft or sending', async () => {
+    fetchMock.mockResolvedValueOnce(response(200, { session_id: 'anon-session' }))
+      .mockResolvedValueOnce(completedSseResponse('fallback', { type: 'safe_failure', outcome: 'no_matches' }));
+    renderWidget();
+    typeQuestion('Can I request other data sets?');
+    await screen.findByText(/couldn’t find a reliable answer/);
+    const choice = openSellerChoice();
+    fireEvent.click(within(choice).getByRole('button', { name: 'Cancel' }));
+    expect(screen.queryByRole('group')).toBeNull();
+    expect(beginListingSellerLogin(destination)).toBeUndefined();
+    expect(mocks.createInquiry).not.toHaveBeenCalled();
+    expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toBe('Can I request other data sets?');
+  });
+
+  it.each(['rate_limited', 'surface_disabled', 'unsupported_language'] as const)(
+    'keeps the explicit seller action available after %s',
+    async (outcome) => {
+      const exact = '  Can I request other data sets? 🧪\n ';
+      fetchMock.mockResolvedValueOnce(response(200, { session_id: 'anon-session' }))
+        .mockResolvedValueOnce(outcome === 'rate_limited' ? response(429) : outcome === 'surface_disabled'
+          ? response(403) : completedSseResponse('opaque payload', { type: 'safe_failure', outcome }));
+      mocks.auth.isAuthenticated = true;
+      mocks.createInquiry.mockReturnValue(deferred<ConversationDetail>().promise);
+      renderWidget();
+      fireEvent.change(screen.getByRole('textbox'), { target: { value: exact } });
+      fireEvent.click(screen.getByRole('button', { name: 'Ask allAI' }));
+      await screen.findByText(anonymousAllAIResources('en').safeOutcomes[outcome]);
+      const send = screen.getByRole<HTMLButtonElement>('button', { name: 'Send to seller' });
+      expect(send.disabled).toBe(false);
+      expect(mocks.createInquiry).not.toHaveBeenCalled();
+      fireEvent.click(send);
+      expect(mocks.createInquiry).toHaveBeenCalledExactlyOnceWith('listing-123', exact, true, expect.any(AbortSignal));
+    },
+  );
+
+  it('explains why an overlong question cannot be sent to the seller', async () => {
+    fetchMock.mockResolvedValueOnce(response(200, { session_id: 'anon-session' }))
+      .mockResolvedValueOnce(response(413));
+    mocks.auth.isAuthenticated = true;
+    renderWidget();
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Blocked question' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Ask allAI' }));
+    await screen.findByText('Shorten this question before sending it to the seller.');
+    expect((screen.getByRole('button', { name: 'Send to seller' }) as HTMLButtonElement).disabled).toBe(true);
+    expect(mocks.createInquiry).not.toHaveBeenCalled();
   });
 
   it('sends the selected language and shows actionable Spanish guidance on a network failure', async () => {
@@ -379,32 +430,15 @@ describe('InquiryWidget', () => {
     expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body)).locale).toBe('es');
     expect(alert.textContent).toContain('allAI no pudo consultar la información pública del anuncio en este momento.');
     expect(alert.textContent).not.toMatch(/English network error|couldn't get an answer/);
-    const sellerLink = within(alert).getByRole('link', { name: 'Inicia sesión para preguntar al vendedor.' });
-    expect(sellerLink.getAttribute('href')).toBe('/login?redirect=/listings/weather-observations');
-    clickWithoutNavigation(sellerLink);
-    expect(sessionStorage.getItem('inquiry_draft_listing-123')).toBe('¿Qué formato tiene?');
+    const group = openSellerChoice('Preguntar al vendedor');
+    expect(within(group).getByRole('link', { name: 'Iniciar sesión' }).getAttribute('href')).toBe(loginHref);
+    expect(within(group).getByRole('link', {
+      name: 'Ver solicitudes de datos (nueva pestaña)', description: 'Tablón público. Inicia sesión para publicar.',
+    }).getAttribute('href')).toBe('/requests');
+    expect(group.textContent).toContain('¿Qué formato tiene?');
   });
 
-  it('localizes the timeout guidance and retains the question and sign-in handoff', async () => {
-    vi.useFakeTimers();
-    try {
-      fetchMock.mockResolvedValueOnce(response(200, { session_id: 'anon-session' }))
-        .mockResolvedValueOnce(pendingSseResponse().response);
-      renderSpanishWidget();
-      typeQuestion('¿Cuál es la licencia?');
-      await act(async () => { await vi.advanceTimersByTimeAsync(45_000); });
-
-      expect(screen.getByRole('alert').textContent).toContain('La respuesta está tardando más de lo esperado.');
-      expect(screen.queryByText(/longer than expected/)).toBeNull();
-      const sellerLink = screen.getByRole('link', { name: 'Inicia sesión para preguntar al vendedor.' });
-      clickWithoutNavigation(sellerLink);
-      expect(sessionStorage.getItem('inquiry_draft_listing-123')).toBe('¿Cuál es la licencia?');
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it.each(['/support', 'https://ai.market/support'])('renders the internal backend support link from %s', async (href) => {
+  it.each(['/support', 'https://ai.market/support'])('removes the backend support dead end from %s', async (href) => {
     fetchMock.mockResolvedValueOnce(response(200, { session_id: 'anon-session' }))
       .mockResolvedValueOnce(completedSseResponse(
         `No pude verificar una respuesta. [Contacta con soporte](${href}). [Externo](//example.test/support)`,
@@ -413,13 +447,15 @@ describe('InquiryWidget', () => {
     renderSpanishWidget();
     typeQuestion('¿Qué significan las valoraciones?');
 
-    expect((await screen.findByRole('link', { name: 'Contactar con soporte' })).getAttribute('href')).toBe('/support');
+    expect(await screen.findByText(/allAI no pudo encontrar una respuesta fiable/)).toBeTruthy();
+    expect(screen.queryByRole('link', { name: 'Contactar con soporte' })).toBeNull();
+    expect(within(openSellerChoice('Preguntar al vendedor')).getByRole('link', { name: 'Crear una cuenta gratuita' })).toBeTruthy();
     expect(screen.queryByText(/No pude verificar una respuesta/)).toBeNull();
     expect(screen.queryByRole('link', { name: 'Externo' })).toBeNull();
     expect(screen.queryByRole('alert')).toBeNull();
   });
 
-  it.each(['before', 'after'])('keeps the support destination when switching to Spanish %s the response', async (order) => {
+  it.each(['before', 'after'])('localizes seller options when switching to Spanish %s the response', async (order) => {
     const pendingMessage = deferred<Response>();
     fetchMock.mockResolvedValueOnce(response(200, { session_id: 'anon-session' }))
       .mockReturnValueOnce(pendingMessage.promise);
@@ -435,10 +471,12 @@ describe('InquiryWidget', () => {
     ));
 
     if (order === 'after') {
-      expect((await screen.findByRole('link', { name: 'Contact support' })).getAttribute('href')).toBe('/support');
+      await screen.findByText(/couldn’t find a reliable answer/);
       switchToSpanish();
     }
-    expect((await screen.findByRole('link', { name: 'Contactar con soporte' })).getAttribute('href')).toBe('/support');
+    expect(await screen.findByText(/allAI no pudo encontrar una respuesta fiable/)).toBeTruthy();
+    expect(screen.queryByRole('link', { name: 'Contactar con soporte' })).toBeNull();
+    expect(within(openSellerChoice('Preguntar al vendedor')).getByRole('link', { name: 'Crear una cuenta gratuita' })).toBeTruthy();
     expect(screen.getByText(/allAI no pudo encontrar una respuesta fiable/)).toBeTruthy();
     expect(screen.queryByRole('link', { name: 'Contact support' })).toBeNull();
     expect(screen.queryByText(/Could not verify an answer/)).toBeNull();
@@ -490,13 +528,9 @@ describe('InquiryWidget', () => {
       locale: 'en',
       stream: true,
     });
-    expect(screen.getByText('Want to contact the seller?')).toBeTruthy();
-    const sellerLink = screen.getByRole('link', { name: 'Sign in to ask the seller.' });
-    expect(sellerLink.getAttribute('href')).toBe('/login?redirect=/listings/weather-observations');
-    clickWithoutNavigation(sellerLink);
-    expect(sessionStorage.getItem('inquiry_draft_listing-123')).toBe(
-      'How often is it updated?'
-    );
+    const choice = openSellerChoice();
+    expect(choice.textContent).toContain('How often is it updated?');
+    expect(within(choice).getByRole('link', { name: 'Sign in' }).getAttribute('href')).toBe(loginHref);
     expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toBe('');
   });
 
@@ -584,7 +618,6 @@ describe('InquiryWidget', () => {
 
     try {
       renderWidget();
-      expect(screen.getByRole('link', { name: 'sign in to contact them through ai.market' })).toBeTruthy();
       expect(screen.queryByText(/your question will be forwarded to the seller/i)).toBeNull();
       const status = screen.getByRole('status');
       expect(status.textContent).toBe('');
@@ -608,16 +641,8 @@ describe('InquiryWidget', () => {
         'allAI is checking current public information. You may keep waiting'
       );
       expect(status.className).not.toContain('sr-only');
-      const sellerLink = screen.getByRole('link', { name: 'sign in to ask the seller.' });
-      expect(sellerLink.getAttribute('href')).toBe(
-        '/login?redirect=/listings/weather-observations'
-      );
-      expect(sellerLink.getAttribute('href')).not.toContain('How');
-      clickWithoutNavigation(sellerLink);
-      expect(sessionStorage.getItem('inquiry_draft_listing-123')).toBe(
-        '  How often is it updated?  '
-      );
-
+      expect(openSellerChoice().textContent).toContain('  How often is it updated?  ');
+      fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
       await act(async () => {
         stream.continue();
         await vi.advanceTimersByTimeAsync(0);
@@ -629,77 +654,6 @@ describe('InquiryWidget', () => {
     } finally {
       vi.useRealTimers();
     }
-  });
-
-  it('keeps the anonymous wait label and notice coherent through an auth hydration flip', async () => {
-    vi.useFakeTimers();
-    const pendingSession = deferred<Response>();
-    fetchMock.mockReturnValue(pendingSession.promise);
-
-    try {
-      const view = renderWidget();
-      typeQuestion('Can the seller clarify this?');
-
-      mocks.auth.isAuthenticated = true;
-      view.rerender(
-        <InquiryWidget
-          listingId="listing-123"
-          listingSlug="weather-observations"
-          listingTitle="Weather Observations"
-        />
-      );
-      expect(screen.getByRole('button', { name: 'Checking public information...' })).toBeTruthy();
-      expect(screen.getByText('Can the seller clarify this?', { selector: 'p' })).toBeTruthy();
-
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(8_000);
-      });
-
-      expect(screen.getByRole('button', { name: 'Still working...' })).toBeTruthy();
-      expect(screen.getByRole('status').textContent).toContain(
-        'sign in to ask the seller.'
-      );
-
-      pendingSession.resolve(response(500));
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(0);
-      });
-
-      expect(screen.getByRole('alert').textContent).toContain(
-        "allAI couldn’t check the public listing information right now."
-      );
-      expect(screen.getByRole('button', { name: 'Submit Question' })).toBeTruthy();
-      expect(screen.getByRole('button', { name: 'Send to seller' })).toBeTruthy();
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it('keeps a completed anonymous thread visible when auth hydrates mid-attempt', async () => {
-    const pendingMessage = deferred<Response>();
-    fetchMock.mockImplementation(async (input) => {
-      const url = String(input);
-      if (url === SESSION_URL) return response(200, { session_id: 'anon-session' });
-      if (url === MESSAGE_URL) return pendingMessage.promise;
-      throw new Error(`Unexpected request: ${url}`);
-    });
-
-    const view = renderWidget();
-    typeQuestion('Will this answer remain visible?');
-    expect(await screen.findByText('Will this answer remain visible?', { selector: 'p' })).toBeTruthy();
-
-    mocks.auth.isAuthenticated = true;
-    view.rerender(
-      <InquiryWidget
-        listingId="listing-123"
-        listingSlug="weather-observations"
-        listingTitle="Weather Observations"
-      />
-    );
-    pendingMessage.resolve(completedSseResponse('Yes, it remains visible.'));
-
-    expect(await screen.findByText('Yes, it remains visible.')).toBeTruthy();
-    expect(screen.getByText('Will this answer remain visible?', { selector: 'p' })).toBeTruthy();
   });
 
   it('ends an anonymous attempt at exactly 45 seconds with retry and sign-in recovery', async () => {
@@ -750,14 +704,7 @@ describe('InquiryWidget', () => {
       );
       expect(screen.getByRole('button', { name: 'Ask allAI' })).toBeTruthy();
       expect(requestSignal.aborted).toBe(true);
-      const sellerLink = screen.getByRole('link', { name: 'Sign in to ask the seller.' });
-      expect(sellerLink.getAttribute('href')).toBe(
-        '/login?redirect=/listings/weather-observations'
-      );
-      clickWithoutNavigation(sellerLink);
-      expect(sessionStorage.getItem('inquiry_draft_listing-123')).toBe(
-        'Will a stalled request release the form?'
-      );
+      expect(openSellerChoice().textContent).toContain('Will a stalled request release the form?');
     } finally {
       vi.useRealTimers();
     }
@@ -781,15 +728,10 @@ describe('InquiryWidget', () => {
       });
 
       fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Q2' } });
-      const sellerLink = screen.getByRole('link', { name: 'Sign in to ask the seller.' });
-      expect(sellerLink.getAttribute('href')).toBe(
-        '/login?redirect=/listings/weather-observations'
-      );
-      expect(sellerLink.getAttribute('href')).not.toContain('Q1');
-      expect(sellerLink.getAttribute('href')).not.toContain('Q2');
-      clickWithoutNavigation(sellerLink);
-
-      expect(sessionStorage.getItem('inquiry_draft_listing-123')).toBe('Q2');
+      const choice = openSellerChoice();
+      expect(choice.textContent).toContain('Q2');
+      expect(choice.textContent).not.toContain('Q1');
+      expect(within(choice).getByRole('link', { name: 'Sign in' }).getAttribute('href')).toBe(loginHref);
     } finally {
       vi.useRealTimers();
     }
@@ -927,7 +869,7 @@ describe('InquiryWidget', () => {
     }
   });
 
-  it('shows only the timeout recovery CTA after a successful attempt then a timed-out attempt', async () => {
+  it('keeps the completed turn actionable through a later timeout', async () => {
     vi.useFakeTimers();
     const stalledStream = pendingSseResponse();
     let messageAttempt = 0;
@@ -950,10 +892,9 @@ describe('InquiryWidget', () => {
         await vi.advanceTimersByTimeAsync(0);
       });
       expect(screen.getByText('The first answer succeeded.')).toBeTruthy();
-      expect(screen.getByText('Want to contact the seller?')).toBeTruthy();
+      expect(screen.getByRole('button', { name: 'Ask the seller' })).toBeTruthy();
 
       typeQuestion('Second question');
-      expect(screen.queryByText('Want to contact the seller?')).toBeNull();
       await act(async () => {
         await vi.advanceTimersByTimeAsync(45_000);
       });
@@ -961,7 +902,7 @@ describe('InquiryWidget', () => {
       expect(screen.getByRole('alert').textContent).toContain(
         'This is taking longer than expected.'
       );
-      expect(screen.getAllByRole('link', { name: /sign in to ask the seller/i })).toHaveLength(1);
+      expect(screen.getAllByRole('button', { name: 'Ask the seller' })).toHaveLength(2);
     } finally {
       vi.useRealTimers();
     }
@@ -1101,7 +1042,7 @@ describe('InquiryWidget', () => {
     typeQuestion('Is this current?');
 
     await waitFor(() => {
-      expect(mocks.createInquiry).toHaveBeenCalledWith('listing-123', 'Is this current?');
+      expect(mocks.createInquiry).toHaveBeenCalledWith('listing-123', 'Is this current?', true, expect.any(AbortSignal));
     });
     expect(fetchMock).not.toHaveBeenCalled();
     await screen.findByRole('heading', { name: 'Your Inquiry' });
@@ -1129,7 +1070,7 @@ describe('InquiryWidget', () => {
     expect((await screen.findByRole('alert')).textContent).toContain(
       "Please revise your message before sending it again."
     );
-    expect(screen.getByRole('button', { name: 'Submit Question' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Send to seller' })).toBeTruthy();
     expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toBe(
       'Please contact me at 555-0100.'
     );
@@ -1156,7 +1097,7 @@ describe('InquiryWidget', () => {
     expect((await screen.findByRole('alert')).textContent).toContain(
       "We couldn't send your question. Try sending it again."
     );
-    expect(screen.getByRole('button', { name: 'Submit Question' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Send to seller' })).toBeTruthy();
   });
 
   it('shows public information and seller handoff instead of a raw answer error', async () => {
@@ -1172,8 +1113,7 @@ describe('InquiryWidget', () => {
     expect(within(fallback).getByRole('link', { name: 'View field names and types' }).getAttribute('href')).toBe('#listing-schema');
     expect(within(fallback).getByRole('link', { name: 'View public documentation' }).getAttribute('href')).toBe('#technical-documentation');
     expect(within(fallback).getByRole('link', { name: 'View the public sample' }).getAttribute('href')).toBe('#listing-sample-files');
-    expect(within(fallback).getByRole('link', { name: 'Sign in to ask the seller.' }).getAttribute('href'))
-      .toBe('/login?redirect=/listings/weather-observations');
+    expect(within(openSellerChoice()).getByRole('link', { name: 'Sign in' }).getAttribute('href')).toBe(loginHref);
     expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toBe(
       'Please do not lose this question'
     );

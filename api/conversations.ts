@@ -11,13 +11,18 @@ import type {
 export async function createInquiry(
   listingId: string,
   question: string,
-  requestSeller = false
+  requestSeller = false,
+  signal?: AbortSignal,
 ): Promise<ConversationDetail> {
+  // Recover the session on 401. A seller POST still requires a fresh click.
+  const options: AxiosRequestConfig & Pick<OwnedRequest, 'skipAuthReplay' | 'refreshAuthWithoutReplay'> = {
+    skipAuthReplay: requestSeller, ...(requestSeller && { refreshAuthWithoutReplay: true }), signal,
+  };
   const res = await api.post<ConversationDetail>('/conversations/', {
     listing_id: listingId,
     question,
     request_seller: requestSeller,
-  });
+  }, options);
   return res.data;
 }
 

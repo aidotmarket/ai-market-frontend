@@ -1,0 +1,88 @@
+'use client';
+
+import Link from 'next/link';
+import { useId, useLayoutEffect, useRef } from 'react';
+import { stageListingSellerDraft, type ListingDraftScope } from '@/lib/continuity/listing-seller-draft';
+import { validateListingRedirect } from '@/lib/redirect';
+import { anonymousAllAIResources } from '@/lib/i18n/anonymous-allai';
+
+export type ListingQuestionResources = ReturnType<typeof anonymousAllAIResources>['listingRecovery'];
+
+export function SellerQuestionChoice({ scope, question, independentQuestion, copy, onCancel, current }: {
+  scope: ListingDraftScope;
+  question: string;
+  independentQuestion?: string;
+  copy: ListingQuestionResources;
+  onCancel: () => void;
+  current: () => boolean;
+}) {
+  const titleId = useId();
+  const requestsDescriptionId = useId();
+  const heading = useRef<HTMLParagraphElement>(null);
+  const opener = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    const focused = document.activeElement;
+    if (focused instanceof HTMLElement && !heading.current?.parentElement?.contains(focused)) opener.current = focused;
+    heading.current?.focus();
+  }, [question]);
+  const canNavigate = Boolean(validateListingRedirect(scope.destination));
+  const redirect = encodeURIComponent(scope.destination);
+  return (
+    <div role="group" aria-labelledby={titleId} className="mt-2 rounded-lg border border-gray-200 p-3 text-sm text-gray-800">
+      <p id={titleId} ref={heading} tabIndex={-1} className="font-medium">{copy.sellerDraft}</p>
+      <p className="my-1 whitespace-pre-wrap break-words">{question}</p>
+      <p>{canNavigate ? copy.sellerAuth : copy.sellerAuthUnavailable}</p>
+      <div className="flex flex-wrap gap-x-4 text-[#3F51B5]">
+        {canNavigate && (['register', 'login'] as const).map(entry => (
+          <Link key={entry} href={`/${entry}?redirect=${redirect}`} prefetch={false}
+            onNavigate={event => {
+              if (current()) stageListingSellerDraft(scope, question, entry, independentQuestion);
+              else event.preventDefault();
+            }}
+            className="inline-flex min-h-11 items-center underline">
+            {entry === 'register' ? copy.sellerSignUp : copy.sellerSignIn}
+          </Link>
+        ))}
+        <a href="/requests" target="_blank" rel="noopener noreferrer" aria-describedby={requestsDescriptionId}
+          className="inline-flex min-h-11 items-center underline">
+          {copy.browseDataRequests}
+        </a>
+        <button type="button" onClick={() => {
+          opener.current?.focus();
+          onCancel();
+        }} className="min-h-11 underline">{copy.cancel}</button>
+      </div>
+      <p id={requestsDescriptionId} className="text-gray-600">{copy.dataRequestsAccess}</p>
+    </div>
+  );
+}
+
+export function SellerQuestionButton({ copy, signedIn, disabled, onClick }: {
+  copy: ListingQuestionResources;
+  signedIn: boolean;
+  disabled: boolean;
+  onClick: () => void;
+}) {
+  return <button type="button" disabled={disabled} onClick={onClick}
+    className="mt-2 min-h-11 rounded-lg border border-[#3F51B5] px-3 text-sm font-medium text-[#3F51B5] hover:bg-indigo-50 disabled:opacity-50">
+    {signedIn ? copy.sendSeller : copy.askSeller}
+  </button>;
+}
+
+export type ListingInformationLinks = {
+  schemaHref?: '#listing-schema' | '#listing-key-fields';
+  documentationHref?: '#technical-documentation' | '#listing-documentation';
+  sampleHref?: '#listing-sample-files' | '#listing-sample-preview';
+};
+
+export function PublicListingLinks({ copy, schemaHref, documentationHref, sampleHref }: ListingInformationLinks & {
+  copy: ListingQuestionResources;
+}) {
+  if (!schemaHref && !documentationHref && !sampleHref) return null;
+  return <span className="mt-2 flex flex-wrap gap-x-3 gap-y-1">
+    {schemaHref && <a href={schemaHref} className="underline">{copy.schema}</a>}
+    {documentationHref && <a href={documentationHref} className="underline">{copy.documentation}</a>}
+    {sampleHref && <a href={sampleHref} className={sampleHref === '#listing-sample-preview'
+      ? 'hidden underline group-has-[#listing-sample-preview]/listing:inline' : 'underline'}>{copy.sample}</a>}
+  </span>;
+}
