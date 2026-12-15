@@ -2,7 +2,10 @@
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { AxiosError } from 'axios';
-import { completeListingSellerAuth, listingSellerAuthAttempt, noteListingSellerRegistration, stageListingSellerDraft } from '@/lib/continuity/listing-seller-draft';
+import {
+  beginListingSellerLogin, beginListingSellerRegistration, completeListingSellerAuth,
+  noteListingSellerRegistration, stageListingSellerDraft,
+} from '@/lib/continuity/listing-seller-draft';
 import { useAuthStore } from '@/store/auth';
 import InquiryWidget from './InquiryWidget';
 import type { ConversationDetail, User } from '@/types';
@@ -334,8 +337,10 @@ it.each(['wrong listing', 'account switch', 'replacement document', 'unrelated a
     auth(null);
     const signup = scenario === 'wrong signup account';
     stageListingSellerDraft(draftScope, privateQuestion, signup ? 'register' : 'login');
-    const attempt = listingSellerAuthAttempt(draftScope.destination);
-    if (signup) noteListingSellerRegistration(attempt, { id: 'expected-buyer' } as User);
+    if (signup) noteListingSellerRegistration(
+      beginListingSellerRegistration(draftScope.destination), { id: 'expected-buyer' } as User,
+    );
+    const attempt = beginListingSellerLogin(draftScope.destination);
     if (scenario === 'replacement document') window.dispatchEvent(new Event('pagehide'));
     auth('buyer-a');
     if (scenario !== 'unrelated auth') completeListingSellerAuth(attempt);
@@ -354,10 +359,10 @@ it.each(['wrong listing', 'account switch', 'replacement document', 'unrelated a
 it('restores a canceled sign-in as a draft and consumes the old auth attempt', () => {
     auth(null);
     stageListingSellerDraft(draftScope, privateQuestion, 'login');
-    const abandoned = listingSellerAuthAttempt(draftScope.destination);
     const view = render(widget());
     expect(screen.getByText('Question for the seller').parentElement?.textContent).toContain(privateQuestion);
-    expect(listingSellerAuthAttempt(draftScope.destination)).toBeUndefined();
+    const abandoned = beginListingSellerLogin(draftScope.destination);
+    expect(abandoned).toBeUndefined();
     act(() => {
         auth('buyer-a');
         completeListingSellerAuth(abandoned);
@@ -373,9 +378,25 @@ it('keeps an uncertain dispatch unconfirmed and never retries it silently', asyn
     submit();
     await settle();
     expect(screen.getByText(/delivery could not be confirmed/i)).toBeTruthy();
+    expect(screen.getByRole('link', { name: 'View your inquiries' }).getAttribute('href')).toBe('/dashboard/inquiries');
     expect((screen.getByRole('button', { name: 'Send to seller' }) as HTMLButtonElement).disabled).toBe(true);
     fireEvent.click(screen.getByRole('button', { name: 'Send to seller' }));
     expect(mock.createInquiry).toHaveBeenCalledTimes(1);
+});
+
+it('links the buyer to their existing inquiry on a conflict and preserves the exact draft', async () => {
+    mock.createInquiry.mockRejectedValueOnce(new AxiosError('Existing inquiry', undefined, undefined, undefined, {
+        status: 409,
+    } as NonNullable<AxiosError['response']>));
+    render(widget());
+    const exact = '  How do I get a full data set 🧪\n ';
+    changeDraft(exact);
+    fireEvent.click(screen.getByRole('button', { name: 'Send to seller' }));
+    await settle();
+    expect(screen.getByRole('alert').textContent).toContain('You already have an inquiry for this listing.');
+    expect(screen.getByRole('link', { name: 'View your inquiries' }).getAttribute('href')).toBe('/dashboard/inquiries');
+    expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toBe(exact);
+    expect(mock.createInquiry).toHaveBeenCalledExactlyOnceWith('listing-a', exact, true, expect.any(AbortSignal));
 });
 
 it('retains a newer edit when a seller send is confirmed', async () => {
@@ -386,6 +407,6 @@ it('retains a newer edit when a seller send is confirmed', async () => {
     const newer = '  Independent edit 🧪\n ';
     changeDraft(newer);
     await act(async () => pending.resolve(detail()));
-    expect((screen.getByRole('textbox', { name: 'Question for the seller' }) as HTMLTextAreaElement).value).toBe(newer);
+    expect((screen.getByRole('textbox', { name: 'Unsent question' }) as HTMLTextAreaElement).value).toBe(newer);
     expect(mock.createInquiry).toHaveBeenCalledExactlyOnceWith('listing-a', 'Synthetic initial question', true, expect.any(AbortSignal));
 });

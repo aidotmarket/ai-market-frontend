@@ -34,4 +34,15 @@ describe('anonymous allAI locale registry', () => {
     expect(preferredAnonymousAllAILocale('zh-CN')).toBe('zh-Hans');
     expect(preferredAnonymousAllAILocale('fr-FR')).toBe('en');
   });
+
+  it.each([
+    ['en', 'with a password in this tab', 'verify your email in another tab', 'choose to send it'],
+    ['es', 'con contraseña en esta pestaña', 'verifica tu correo en otra pestaña', 'decidir si se la envías'],
+    ['zh-Hans', '在此标签页使用密码登录', '在另一个标签页验证邮箱', '再决定是否发送'],
+  ] as const)('states the password, verification and explicit send steps in %s', (locale, password, verify, send) => {
+    const { sellerAuth } = ANONYMOUS_ALLAI_RESOURCES[locale].listingRecovery;
+    expect(sellerAuth).toContain(password);
+    expect(sellerAuth).toContain(verify);
+    expect(sellerAuth).toContain(send);
+  });
 });

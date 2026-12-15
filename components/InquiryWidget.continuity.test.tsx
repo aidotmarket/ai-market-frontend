@@ -5,7 +5,7 @@ import { act, cleanup, fireEvent, render, screen, within } from '@testing-librar
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { advanceAuthSessionOwner, authSessionOwner } from '@/lib/auth-session-owner';
 import { MAX_CHECKPOINT_BYTES, openCheckpoint, type CheckpointOptions } from '@/lib/continuity/checkpoint';
-import { completeListingSellerAuth, listingSellerAuthAttempt, stageListingSellerDraft } from '@/lib/continuity/listing-seller-draft';
+import { beginListingSellerLogin, completeListingSellerAuth, stageListingSellerDraft } from '@/lib/continuity/listing-seller-draft';
 import { ListingContinuity, type ListingAdmission } from '@/lib/continuity/listing';
 import { anonymousAllAIResources } from '@/lib/i18n/anonymous-allai';
 import { useAuthStore } from '@/store/auth';
@@ -673,9 +673,9 @@ it('restores a selected seller draft through an authorized sealed sign-in and St
   const { resourceId: listingId, destination, flowId, visitId, generation } = f.grant.scope;
   const exact = ' How do I get a full data set 🧪\n  ';
   stageListingSellerDraft({ listingId, destination, flowId, visitId, generation }, exact, 'login');
-  const attempt = listingSellerAuthAttempt(destination);
+  const attempt = beginListingSellerLogin(destination);
   view.unmount();
-  advanceAuthSessionOwner(false);
+  advanceAuthSessionOwner(false, attempt);
   auth('buyer-a');
   completeListingSellerAuth(attempt);
   f.authorization.mockReturnValue({ ...f.grant, accountId: 'buyer-a', sessionGeneration: 'bound' });
@@ -684,3 +684,34 @@ it('restores a selected seller draft through an authorized sealed sign-in and St
   expect(question()).toBe('Independent sealed input');
   expect(conversations.createInquiry).not.toHaveBeenCalled();
 });
+
+it.each(['rate_limited', 'surface_disabled', 'unsupported_language', 'failed', 'interrupted'] as const)(
+  'allows an explicit seller send after an admitted %s turn',
+  async outcome => {
+    auth('buyer-a');
+    const f = fixture('buyer-a');
+    const answer = stream();
+    if (outcome === 'interrupted') f.streamQuestion.mockResolvedValueOnce({ body: answer.body });
+    else if (outcome === 'failed') f.streamQuestion.mockRejectedValueOnce(new Error('Synthetic outage'));
+    else f.streamQuestion.mockResolvedValueOnce({ outcome });
+    conversations.createInquiry.mockResolvedValueOnce({ id: 'new-inquiry' });
+    render(widget(f.admission));
+    const exact = ' Can I request other data sets? 🧪\n  ';
+    edit(exact);
+    ask();
+    await settle();
+    if (outcome === 'interrupted') {
+      answer.close();
+      await settle();
+    }
+    edit('A newer independent draft');
+    const turn = screen.getByRole('listitem');
+    expect(conversations.createInquiry).not.toHaveBeenCalled();
+    const action = within(turn).getByRole<HTMLButtonElement>('button', { name: 'Send to seller' });
+    expect(action.disabled).toBe(false);
+    fireEvent.click(action);
+    await settle();
+    expect(conversations.createInquiry).toHaveBeenCalledExactlyOnceWith('listing-a', exact, true, expect.any(AbortSignal));
+    expect(question()).toBe('A newer independent draft');
+  },
+);

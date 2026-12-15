@@ -24,15 +24,15 @@ export function SellerQuestionChoice({ scope, question, independentQuestion, cop
     if (focused instanceof HTMLElement && !heading.current?.parentElement?.contains(focused)) opener.current = focused;
     heading.current?.focus();
   }, [question]);
-  if (!validateListingRedirect(scope.destination)) return null;
+  const canNavigate = Boolean(validateListingRedirect(scope.destination));
   const redirect = encodeURIComponent(scope.destination);
   return (
     <div role="group" aria-labelledby={titleId} className="mt-2 rounded-lg border border-gray-200 p-3 text-sm text-gray-800">
       <p id={titleId} ref={heading} tabIndex={-1} className="font-medium">{copy.sellerDraft}</p>
       <p className="my-1 whitespace-pre-wrap break-words">{question}</p>
-      <p>{copy.sellerAuth}</p>
+      <p>{canNavigate ? copy.sellerAuth : copy.sellerAuthUnavailable}</p>
       <div className="flex flex-wrap gap-x-4 text-[#3F51B5]">
-        {(['register', 'login'] as const).map(entry => (
+        {canNavigate && (['register', 'login'] as const).map(entry => (
           <Link key={entry} href={`/${entry}?redirect=${redirect}`} prefetch={false}
             onNavigate={event => {
               if (current()) stageListingSellerDraft(scope, question, entry, independentQuestion);

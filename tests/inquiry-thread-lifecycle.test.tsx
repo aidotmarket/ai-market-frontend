@@ -59,7 +59,7 @@ describe('actual API and mounted poll transport', () => {
     await expect(createInquiry('listing', question, true, signal)).resolves.toEqual(detail());
     expect(client.post).toHaveBeenCalledExactlyOnceWith('/conversations/', {
       listing_id: 'listing', question, request_seller: true,
-    }, { skipAuthReplay: true, signal });
+    }, { skipAuthReplay: true, refreshAuthWithoutReplay: true, signal });
   });
   it('keeps reply acknowledgement distinct and preserves the poll envelope and encoded routes', async () => {
     const ack = { success: true, message_id: 'm2', filtered: true, mediation_disclosure: 'Mediated' };

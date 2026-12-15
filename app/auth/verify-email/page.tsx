@@ -45,7 +45,7 @@ function VerifyEmailInner() {
           <div className="rounded-lg bg-green-50 border border-green-200 px-4 py-6 text-sm text-green-700">
             <p className="font-medium mb-2">You&apos;re verified</p>
             <p>{message}</p>
-            {!continuation && <p>Return to the app you were connecting and start again.</p>}
+            {!continuation && <p>If you started in another tab, return to that tab to sign in.</p>}
             <Link href={continuation ? `/login?redirect=${encodeURIComponent(continuation)}` : '/login'} className="mt-4 inline-block font-medium underline">Sign in</Link>
             <p className="mt-2">
               <a href="/login?redirect=%2Frequests%2Fnew" className="font-medium underline">Sign in to post a data request</a>

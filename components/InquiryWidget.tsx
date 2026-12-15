@@ -36,7 +36,6 @@ interface Props extends ListingInformationLinks {
   listingTitle: string;
 }
 
-const QUESTION_SEND_FAILED = "We couldn't send your question. Try sending it again.";
 const ANONYMOUS_WAIT_NOTICE_DELAY_MS = 8_000;
 const ANONYMOUS_ATTEMPT_DEADLINE_MS = 45_000;
 
@@ -77,6 +76,7 @@ function ListingInquiryWidget({ listingId, listingSlug, listingTitle, schemaHref
   const [restoredQuestion, setRestoredQuestion] = useState<string | null>(null);
   const blockedQuestions = useRef(new Set<string>());
   const [sellerUnconfirmed, setSellerUnconfirmed] = useState(false);
+  const [sellerConflict, setSellerConflict] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [submissionError, setSubmissionError] = useState<string | null>(null);
   const [conversation, setConversation] = useState<ConversationDetail | null>(null);
@@ -138,6 +138,7 @@ function ListingInquiryWidget({ listingId, listingSlug, listingTitle, schemaHref
     setRestoredQuestion(null);
     blockedQuestions.current.clear();
     setSellerUnconfirmed(false);
+    setSellerConflict(false);
     setSellerChoice(null);
     if (creating.current) {
       creating.current.abort();
@@ -308,8 +309,7 @@ function ListingInquiryWidget({ listingId, listingSlug, listingTitle, schemaHref
       receivedFallback = Boolean(safeOutcome);
       receivedAnswer = content;
       setAnonymousAnswerStarted(true);
-      if (isListingSellerFallback(safeOutcome)) blockedQuestions.current.delete(submittedQuestion.trim());
-      else if (safeOutcome) {
+      if (safeOutcome === 'message_too_long') {
         blockedQuestions.current.add(submittedQuestion.trim());
         setSellerChoice(selected => selected?.trim() === submittedQuestion.trim() ? null : selected);
       }
@@ -319,7 +319,7 @@ function ListingInquiryWidget({ listingId, listingSlug, listingTitle, schemaHref
         role: 'allai',
         content,
         safeOutcome,
-        sellerQuestion: isListingSellerFallback(safeOutcome) ? submittedQuestion : undefined,
+        sellerQuestion: safeOutcome ? submittedQuestion : undefined,
         sellerDraftRevision: revision,
         created_at: new Date().toISOString(),
       };
@@ -356,7 +356,8 @@ function ListingInquiryWidget({ listingId, listingSlug, listingTitle, schemaHref
       if (!response.ok || !response.body) {
         const payload = await response.json().catch(() => null);
         const backendCode = payload?.detail?.error;
-        const outcome = backendCode === 'surface_unavailable' || response.status === 403 ? 'surface_disabled'
+        const outcome = isAnonymousSafeOutcome(backendCode) ? backendCode
+          : backendCode === 'surface_unavailable' || response.status === 403 ? 'surface_disabled'
           : response.status === 429 ? 'rate_limited'
           : response.status === 413 ? 'message_too_long' : backendCode;
         if (!mountedRef.current || anonymousAttemptRef.current !== attemptId) return;
@@ -428,7 +429,7 @@ function ListingInquiryWidget({ listingId, listingSlug, listingTitle, schemaHref
 
   const sendSeller = async (exactQuestion: string, sourceRevision?: number) => {
     if (!current() || creating.current || anonymousAbortRef.current || !exactQuestion.trim()
-      || sellerUnconfirmed || blockedQuestions.current.has(exactQuestion.trim())) return;
+      || sellerUnconfirmed || sellerConflict || blockedQuestions.current.has(exactQuestion.trim())) return;
     if (visit.owner === null) return;
     const controller = new AbortController();
     creating.current = controller;
@@ -448,13 +449,11 @@ function ListingInquiryWidget({ listingId, listingSlug, listingTitle, schemaHref
     } catch (err) {
       if (!current()) return;
       if (err instanceof AxiosError && err.response?.status === 409) {
-        const message = 'You already have an inquiry for this listing. Check your dashboard.';
-        setSubmissionError(message);
-        toast(message, 'info');
+        setSellerConflict(true);
       } else {
         const status = err instanceof AxiosError ? err.response?.status : undefined;
         if (!status || status === 408 || status >= 500) setSellerUnconfirmed(true);
-        else setSubmissionError(customerRefusal(err, INQUIRY_REFUSALS, QUESTION_SEND_FAILED));
+        else setSubmissionError(customerRefusal(err, INQUIRY_REFUSALS, recovery.sellerSendFailed));
       }
     } finally {
       if (current()) {
@@ -526,13 +525,15 @@ function ListingInquiryWidget({ listingId, listingSlug, listingTitle, schemaHref
   const publicInformationLinks = <PublicListingLinks copy={recovery} {...{ schemaHref, documentationHref, sampleHref }} />;
 
   function sellerButton(exactQuestion: string, sourceRevision?: number) {
-    return <SellerQuestionButton copy={recovery} signedIn={isAuthenticated}
-      disabled={!exactQuestion.trim() || blockedQuestions.current.has(exactQuestion.trim()) || (isAuthenticated && submitting) || sellerUnconfirmed}
+    const tooLong = blockedQuestions.current.has(exactQuestion.trim());
+    return <>{tooLong && <p className="mt-2 text-sm">{recovery.sellerTooLong}</p>}
+      <SellerQuestionButton copy={recovery} signedIn={isAuthenticated}
+      disabled={!exactQuestion.trim() || tooLong || (isAuthenticated && submitting) || sellerUnconfirmed || sellerConflict}
       onClick={() => {
         if (!current()) return;
         if (isAuthenticated) void sendSeller(exactQuestion, sourceRevision);
         else setSellerChoice(exactQuestion);
-      }} />;
+      }} /></>;
   }
 
   // Show conversation thread if already submitted
@@ -540,7 +541,7 @@ function ListingInquiryWidget({ listingId, listingSlug, listingTitle, schemaHref
     return (
       <div className="rounded-xl border border-gray-200 p-6">
         <h3 id="ask-a-question" tabIndex={-1} className="scroll-mt-24 font-semibold text-gray-900 mb-4">
-          Your Inquiry
+          {recovery.inquiryTitle}
         </h3>
         <div className="max-h-80 overflow-y-auto mb-4">
           <ConversationThread
@@ -585,17 +586,20 @@ function ListingInquiryWidget({ listingId, listingSlug, listingTitle, schemaHref
           </button>
         </div>
 
-        {question && <label className="mt-3 block text-sm">
-          {recovery.sellerDraft}
-          <textarea value={question} autoComplete="off" className="block w-full rounded border p-2"
-            onChange={event => setQuestion(event.target.value)} />
-        </label>}
+        {question && <div className="mt-3 rounded-lg border border-gray-200 p-3 text-sm">
+          <label className="block">
+            {recovery.unsentQuestion}
+            <textarea value={question} autoComplete="off" className="block w-full rounded border p-2"
+              onChange={event => setQuestion(event.target.value)} />
+          </label>
+          <button type="button" className="min-h-11 underline" onClick={() => setQuestion('')}>{recovery.cancel}</button>
+        </div>}
         <div className="mt-3">
           <Link
             href={`/dashboard/inquiries/${conversation.id}`}
             className="text-sm text-[#3F51B5] hover:underline"
           >
-            View full conversation
+            {recovery.viewInquiry}
           </Link>
         </div>
       </div>
@@ -694,6 +698,9 @@ function ListingInquiryWidget({ listingId, listingSlug, listingTitle, schemaHref
       {!isAuthenticated && sellerChoice !== null && (
         <SellerQuestionChoice scope={scope} question={sellerChoice} independentQuestion={question === sellerChoice ? undefined : question} copy={recovery} onCancel={() => setSellerChoice(null)} current={() => current() && !blockedQuestions.current.has(sellerChoice.trim())} />
       )}
+      {sellerConflict && <p role="alert">{recovery.sellerAlreadyExists}{' '}
+        <Link href="/dashboard/inquiries" className="underline">{recovery.viewInquiries}</Link>
+      </p>}
       {sellerUnconfirmed && <p role="status">{recovery.sellerUnconfirmed}{' '}
         <Link href="/dashboard/inquiries" className="underline">{recovery.viewInquiries}</Link>
       </p>}

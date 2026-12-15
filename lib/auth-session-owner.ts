@@ -6,29 +6,30 @@ let signalAvailable = false;
 let signalUsers = 0;
 const restoredPage = (event: PageTransitionEvent) => { if (event.persisted) advanceOwner('restore', false); };
 type OwnerChange = 'session' | 'restore';
-const listeners = new Set<(change: OwnerChange) => void>();
+const listeners = new Set<(change: OwnerChange, attempt?: symbol) => void>();
 const signalLossListeners = new Set<() => void>();
 function loseOwnerSignal() {
   signalAvailable = false;
   signalLossListeners.forEach(listener => listener());
 }
 
-export function subscribeAuthSessionOwner(listener: (change: OwnerChange) => void): () => void {
+export function subscribeAuthSessionOwner(listener: (change: OwnerChange, attempt?: symbol) => void): () => void {
   listeners.add(listener);
   return () => { listeners.delete(listener); };
 }
 
 export const authSessionOwner = (): number => generation;
-function advanceOwner(change: OwnerChange, broadcast: boolean): number {
+function advanceOwner(change: OwnerChange, broadcast: boolean, attempt?: symbol): number {
   ++generation;
   if (broadcast) {
     try { ownerChannel?.postMessage({ type: 'owner_changed' }); }
     catch { loseOwnerSignal(); }
   }
-  listeners.forEach(listener => listener(change));
+  listeners.forEach(listener => listener(change, attempt));
   return generation;
 }
-export const advanceAuthSessionOwner = (broadcast = true): number => advanceOwner('session', broadcast);
+export const advanceAuthSessionOwner = (broadcast = true, attempt?: symbol): number =>
+  advanceOwner('session', broadcast, attempt);
 export const isAuthSessionOwner = (owner: number): boolean => owner === generation;
 export const authSessionOwnerSignalAvailable = (): boolean => signalAvailable;
 

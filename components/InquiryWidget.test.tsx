@@ -4,7 +4,10 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ConversationDetail } from '@/types';
 import { AxiosError } from 'axios';
-import { completeListingSellerAuth, listingSellerAuthAttempt, noteListingSellerRegistration } from '@/lib/continuity/listing-seller-draft';
+import {
+  beginListingSellerLogin, beginListingSellerRegistration, completeListingSellerAuth, noteListingSellerRegistration,
+} from '@/lib/continuity/listing-seller-draft';
+import { anonymousAllAIResources } from '@/lib/i18n/anonymous-allai';
 import type { User } from '@/types';
 
 const mocks = vi.hoisted(() => ({
@@ -282,14 +285,16 @@ describe('InquiryWidget', () => {
     expect(within(choice).getByRole('link', { name: entry }).getAttribute('href')).not.toContain('data');
     fireEvent.click(within(choice).getByRole('link', { name: entry }));
     listing.unmount();
-    const attempt = listingSellerAuthAttempt(destination);
-    expect(attempt).toBeDefined();
     expect(sessionStorage.getItem('inquiry_draft_listing-123')).toBeNull();
-    const account = { id: 'viewer', email_verified_at: '2026-12-01' } as User;
+    const account = { id: 'viewer', email_verified_at: '2026-12-01T10:00:00Z' } as User;
     if (entry === 'Create a free account') {
-      noteListingSellerRegistration(attempt, account);
+      const registration = beginListingSellerRegistration(destination);
+      expect(registration).toBeDefined();
+      noteListingSellerRegistration(registration, account);
       expect(mocks.createInquiry).not.toHaveBeenCalled();
     }
+    const attempt = beginListingSellerLogin(destination);
+    expect(attempt).toBeDefined();
     mocks.auth.user = account;
     mocks.auth.isAuthenticated = true;
     completeListingSellerAuth(attempt);
@@ -315,19 +320,40 @@ describe('InquiryWidget', () => {
     const choice = openSellerChoice();
     fireEvent.click(within(choice).getByRole('button', { name: 'Cancel' }));
     expect(screen.queryByRole('group')).toBeNull();
-    expect(listingSellerAuthAttempt(destination)).toBeUndefined();
+    expect(beginListingSellerLogin(destination)).toBeUndefined();
     expect(mocks.createInquiry).not.toHaveBeenCalled();
     expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toBe('Can I request other data sets?');
   });
 
-  it('keeps safety refusals and withholds seller actions for the blocked question', async () => {
+  it.each(['rate_limited', 'surface_disabled', 'unsupported_language'] as const)(
+    'keeps the explicit seller action available after %s',
+    async (outcome) => {
+      const exact = '  Can I request other data sets? 🧪\n ';
+      fetchMock.mockResolvedValueOnce(response(200, { session_id: 'anon-session' }))
+        .mockResolvedValueOnce(outcome === 'rate_limited' ? response(429) : outcome === 'surface_disabled'
+          ? response(403) : completedSseResponse('opaque payload', { type: 'safe_failure', outcome }));
+      mocks.auth.isAuthenticated = true;
+      mocks.createInquiry.mockReturnValue(deferred<ConversationDetail>().promise);
+      renderWidget();
+      fireEvent.change(screen.getByRole('textbox'), { target: { value: exact } });
+      fireEvent.click(screen.getByRole('button', { name: 'Ask allAI' }));
+      await screen.findByText(anonymousAllAIResources('en').safeOutcomes[outcome]);
+      const send = screen.getByRole<HTMLButtonElement>('button', { name: 'Send to seller' });
+      expect(send.disabled).toBe(false);
+      expect(mocks.createInquiry).not.toHaveBeenCalled();
+      fireEvent.click(send);
+      expect(mocks.createInquiry).toHaveBeenCalledExactlyOnceWith('listing-123', exact, true, expect.any(AbortSignal));
+    },
+  );
+
+  it('explains why an overlong question cannot be sent to the seller', async () => {
     fetchMock.mockResolvedValueOnce(response(200, { session_id: 'anon-session' }))
-      .mockResolvedValueOnce(completedSseResponse('opaque blocked payload', { type: 'safe_failure', outcome: 'surface_disabled' }));
+      .mockResolvedValueOnce(response(413));
     mocks.auth.isAuthenticated = true;
     renderWidget();
     fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Blocked question' } });
     fireEvent.click(screen.getByRole('button', { name: 'Ask allAI' }));
-    await screen.findByText('The AI assistant is temporarily unavailable.');
+    await screen.findByText('Shorten this question before sending it to the seller.');
     expect((screen.getByRole('button', { name: 'Send to seller' }) as HTMLButtonElement).disabled).toBe(true);
     expect(mocks.createInquiry).not.toHaveBeenCalled();
   });

@@ -14,7 +14,10 @@ export async function createInquiry(
   requestSeller = false,
   signal?: AbortSignal,
 ): Promise<ConversationDetail> {
-  const options: AxiosRequestConfig & Pick<OwnedRequest, 'skipAuthReplay'> = { skipAuthReplay: requestSeller, signal };
+  // Recover the session on 401. A seller POST still requires a fresh click.
+  const options: AxiosRequestConfig & Pick<OwnedRequest, 'skipAuthReplay' | 'refreshAuthWithoutReplay'> = {
+    skipAuthReplay: requestSeller, ...(requestSeller && { refreshAuthWithoutReplay: true }), signal,
+  };
   const res = await api.post<ConversationDetail>('/conversations/', {
     listing_id: listingId,
     question,

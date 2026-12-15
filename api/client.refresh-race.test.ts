@@ -12,6 +12,7 @@ import { api, currentSessionRefresh, refreshAccessToken, reserveRecoveryRefresh 
 import { nativeClient, nativeRead, nativeWrite, nativeSession } from './connector-seller-settings';
 import { postSessionMutation } from './session-mutation';
 import { startGatewayOnboarding } from './sellerGateways';
+import { createInquiry } from './conversations';
 import { useAuthStore } from '@/store/auth';
 import { advanceAuthSessionOwner } from '@/lib/auth-session-owner';
 import { sessionCsrf } from '@/lib/session-csrf';
@@ -37,6 +38,25 @@ beforeEach(() => {
 afterEach(() => {
   [axios.defaults.adapter, api.defaults.adapter, nativeClient.defaults.adapter] = original;
   vi.restoreAllMocks(); vi.useRealTimers();
+});
+
+it('refreshes an expired seller inquiry credential without replaying the POST', async () => {
+  const fresh = token(3600);
+  const refresh = vi.spyOn(axios, 'post').mockResolvedValue({ data: { access_token: fresh } });
+  const adapter = vi.fn(async (config: InternalAxiosRequestConfig) => {
+    if (config.headers.Authorization !== `Bearer ${fresh}`) throw refusal(config);
+    return ok(config, { id: 'new-inquiry' });
+  });
+  api.defaults.adapter = adapter;
+  const question = '  How do I get a full data set 🧪\n ';
+  await expect(createInquiry('listing-a', question, true)).rejects.toMatchObject({ response: { status: 401 } });
+  expect(refresh).toHaveBeenCalledOnce();
+  expect(adapter).toHaveBeenCalledOnce();
+  await expect(createInquiry('listing-a', question, true)).resolves.toEqual({ id: 'new-inquiry' });
+  expect(adapter).toHaveBeenCalledTimes(2);
+  for (const [request] of adapter.mock.calls) {
+    expect(JSON.parse(request.data)).toEqual({ listing_id: 'listing-a', question, request_seller: true });
+  }
 });
 
 it('rebinds the onboarding CSRF header and bearer together when a request waits for refresh', async () => {

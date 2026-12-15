@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { useAuthStore } from '@/store/auth';
@@ -12,7 +12,11 @@ import TwoFactorChallenge from '@/components/TwoFactorChallenge';
 import { requestMagicLink, resendVerification } from '@/api/auth';
 import { getConnectorStatus } from '@/api/connector-oauth';
 import { saveRequestAuthReturn } from '@/lib/request-auth-return';
-import { completeListingSellerAuth, listingSellerAuthAttempt } from '@/lib/continuity/listing-seller-draft';
+import {
+  beginListingSellerLogin, cancelListingSellerLogin, completeListingSellerAuth,
+  isListingSellerLoginInProgress, observeListingSellerDraftRoute,
+} from '@/lib/continuity/listing-seller-draft';
+import { authSessionOwner, isAuthSessionOwner } from '@/lib/auth-session-owner';
 import { PENDING_ACTION_CONTINUATION } from '@/lib/redirect';
 
 export default function LoginForm() {
@@ -35,9 +39,26 @@ export default function LoginForm() {
   const [connectorStatusLoaded, setConnectorStatusLoaded] = useState(false);
 
   const autoStarted = useRef(false);
-  const sellerAttempt = useRef<ReturnType<typeof listingSellerAuthAttempt>>(undefined);
+  const sellerAttempt = useRef<symbol>(undefined);
+  const formVisit = useRef<symbol | null>(null);
+  const submitting = useRef(false);
+  const redirecting = useRef(false);
+  const rawRedirect = searchParams.get('redirect');
   const providerHint = searchParams.get('provider');
   const awaitingProviderHydration = !hydrated && (providerHint === 'google' || providerHint === 'github');
+
+  useLayoutEffect(() => {
+    formVisit.current = Symbol();
+    redirecting.current = false;
+    setLoading(false);
+    observeListingSellerDraftRoute('/login', new URLSearchParams({ redirect: rawRedirect ?? '' }).toString());
+    return () => {
+      formVisit.current = null;
+      submitting.current = false;
+      cancelListingSellerLogin(sellerAttempt.current);
+      sellerAttempt.current = undefined;
+    };
+  }, [rawRedirect]);
 
   useEffect(() => {
     getConnectorStatus().catch(() => false).finally(() => setConnectorStatusLoaded(true));
@@ -62,12 +83,13 @@ export default function LoginForm() {
 
   useEffect(() => {
     if (!hydrated || !isAuthenticated || (!connectorStatusLoaded && !(aimDataEnabled() && readContinuation()))) return;
-    if (sellerAttempt.current && sellerAttempt.current === listingSellerAuthAttempt(searchParams.get('redirect'))) return;
+    if (redirecting.current || submitting.current || isListingSellerLoginInProgress(sellerAttempt.current)) return;
     if (searchParams.get('reauth') === 'aim-data' && readContinuation()) return;
     if (searchParams.get('reauth') === 'connector' && readConnectorContinuation()) return;
     if (searchParams.get('reauth') === 'pending-action' && PENDING_ACTION_CONTINUATION.test(searchParams.get('redirect') || '')) return;
 
     const redirectTo = resumeAuthContinuation(searchParams.get('redirect'), '/dashboard');
+    redirecting.current = true;
     router.replace(redirectTo);
   }, [connectorStatusLoaded, hydrated, isAuthenticated, loading, router, searchParams]);
 
@@ -99,6 +121,7 @@ export default function LoginForm() {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitting.current || isListingSellerLoginInProgress(sellerAttempt.current)) return;
     setError('');
     // Show the reason in the page: native validation bubbles are easy to miss.
     if (!email.trim()) {
@@ -109,6 +132,8 @@ export default function LoginForm() {
       setError('Enter your password.');
       return;
     }
+    const visit = formVisit.current;
+    submitting.current = true;
     setLoading(true);
 
     try {
@@ -119,20 +144,18 @@ export default function LoginForm() {
         setMagicLinkRequestedFor(email);
         toast('Email link requested', 'success');
       } else {
-        const attempt = listingSellerAuthAttempt(searchParams.get('redirect'));
+        const attempt = beginListingSellerLogin(rawRedirect);
         sellerAttempt.current = attempt;
-        const result = await login(email, password);
+        const result = attempt ? await login(email, password, attempt) : await login(email, password);
+        if (formVisit.current !== visit) return;
         if (result.requiresTwoFactor) {
           return;
         }
-        completeListingSellerAuth(attempt);
-        sellerAttempt.current = undefined;
-        toast('Logged in successfully', 'success');
-        if (!(aimDataEnabled() && readContinuation())) await getConnectorStatus().catch(() => false);
-        const redirectTo = resumeAuthContinuation(searchParams.get('redirect'), '/listings');
-        router.replace(redirectTo);
+        await returnAfterLogin(visit, attempt);
       }
     } catch (err) {
+      if (formVisit.current !== visit) return;
+      cancelListingSellerLogin(sellerAttempt.current, true);
       sellerAttempt.current = undefined;
       if (err instanceof AxiosError) {
         if (loginMode === 'magic-link') {
@@ -149,17 +172,29 @@ export default function LoginForm() {
         setError(loginMode === 'magic-link' ? 'Could not request an email link. Please try again.' : 'An unexpected error occurred.');
       }
     } finally {
-      setLoading(false);
+      if (formVisit.current === visit) {
+        submitting.current = false;
+        setLoading(false);
+      }
     }
   };
 
-  const handleTwoFactorVerified = async () => {
-    completeListingSellerAuth(sellerAttempt.current);
-    sellerAttempt.current = undefined;
+  const returnAfterLogin = async (visit: symbol | null, attempt: symbol | undefined) => {
+    if (!visit || formVisit.current !== visit) return;
+    const owner = authSessionOwner();
     toast('Logged in successfully', 'success');
-    if (!(aimDataEnabled() && readContinuation())) await getConnectorStatus().catch(() => false);
-    const redirectTo = resumeAuthContinuation(searchParams.get('redirect'), '/listings');
+    if (!attempt && !(aimDataEnabled() && readContinuation())) await getConnectorStatus().catch(() => false);
+    if (formVisit.current !== visit || !isAuthSessionOwner(owner) || redirecting.current) return;
+    const redirectTo = resumeAuthContinuation(rawRedirect, '/listings');
+    completeListingSellerAuth(attempt);
+    sellerAttempt.current = undefined;
+    redirecting.current = true;
     router.replace(redirectTo);
+  };
+
+  const handleTwoFactorVerified = () => {
+    const attempt = pendingTwoFactor?.attempt;
+    if (!attempt || sellerAttempt.current === attempt) return returnAfterLogin(formVisit.current, attempt);
   };
 
   const switchToMagicLink = () => {
