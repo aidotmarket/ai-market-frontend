@@ -41,7 +41,7 @@ export default function AllAIPanel({ dockOnDesktop = false }: { dockOnDesktop?: 
     page,
   } = useAllAI();
   const resources = anonymousAllAIResources(locale);
-  const seller = usePanelSellerQuestion(listingVisit, messages, isStreaming, resources.listingRecovery, open);
+  const seller = usePanelSellerQuestion(listingVisit, messages, isStreaming, resources.listingRecovery, open, close);
   const bridge = useWizardBridge();
   const scrollRef = useRef<HTMLDivElement>(null);
   const [visible, setVisible] = useState(false);

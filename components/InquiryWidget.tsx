@@ -19,7 +19,7 @@ import { mergeConversationMessages } from '@/lib/conversationMessages';
 import { useAllAILocale } from '@/components/allai/AllAIContext';
 import AllAIMarkdown from '@/components/allai/AllAIMarkdown';
 import { registerListingWidgetDraft, takeListingSellerDraft } from '@/lib/continuity/listing-seller-draft';
-import { PublicListingLinks, SellerQuestionButton, SellerQuestionChoice, sellerQuestionFailure, type ListingInformationLinks } from '@/components/ListingSellerQuestion';
+import { PublicListingLinks, SellerQuestionButton, SellerQuestionChoice, sellerQuestionFailure, sellerQuestionLengthIssue, type ListingInformationLinks } from '@/components/ListingSellerQuestion';
 import { ListingContinuity } from '@/lib/continuity/listing';
 import SealedListingQuestions from '@/components/SealedListingQuestions';
 import {
@@ -74,6 +74,7 @@ function ListingInquiryWidget({ listingId, listingSlug, listingTitle, schemaHref
   const [sellerChoice, setSellerChoice] = useState<string | null>(null);
   const [restoredQuestion, setRestoredQuestion] = useState<string | null>(null);
   const blockedQuestions = useRef(new Set<string>());
+  const privateQuestions = useRef(new Set<string>());
   const [sellerUnconfirmed, setSellerUnconfirmed] = useState(false);
   const [sellerConflict, setSellerConflict] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -136,6 +137,7 @@ function ListingInquiryWidget({ listingId, listingSlug, listingTitle, schemaHref
     setQuestion('');
     setRestoredQuestion(null);
     blockedQuestions.current.clear();
+    privateQuestions.current.clear();
     setSellerUnconfirmed(false);
     setSellerConflict(false);
     setSellerChoice(null);
@@ -220,7 +222,8 @@ function ListingInquiryWidget({ listingId, listingSlug, listingTitle, schemaHref
     && (useAuthStore.getState().isAuthenticated ? authSessionIdentity(useAuthStore.getState()) : null) === visit.owner, [visit]);
 
   useLayoutEffect(() => registerListingWidgetDraft(() =>
-    current() && question ? { scope: { listingId, destination: scope.destination }, question } : undefined
+    current() && question && !privateQuestions.current.has(question.trim())
+      ? { scope: { listingId, destination: scope.destination }, question } : undefined
   ), [current, listingId, question, scope.destination]);
 
   // Poll for new messages after submission
@@ -254,6 +257,7 @@ function ListingInquiryWidget({ listingId, listingSlug, listingTitle, schemaHref
     const controller = new AbortController();
     let receivedAnswer = '';
     let receivedFallback = false;
+    let privateReply = false;
 
     anonymousAttemptRef.current = attemptId;
     clearAnonymousAttemptTimers();
@@ -322,7 +326,7 @@ function ListingInquiryWidget({ listingId, listingSlug, listingTitle, schemaHref
         role: 'allai',
         content,
         safeOutcome,
-        sellerQuestion: safeOutcome ? submittedQuestion : undefined,
+        sellerQuestion: safeOutcome && !privateReply ? submittedQuestion : undefined,
         sellerDraftRevision: revision,
         created_at: new Date().toISOString(),
       };
@@ -375,8 +379,17 @@ function ListingInquiryWidget({ listingId, listingSlug, listingTitle, schemaHref
       let requiresTerminal = false;
       let verifiedTerminal = false;
       await readAnonymousMessageStream(response.body, (event, name) => {
-        if (!mountedRef.current || anonymousAttemptRef.current !== attemptId || receivedFallback) return;
+        if (!mountedRef.current || anonymousAttemptRef.current !== attemptId) return;
         const type = name ?? event.type;
+        if (type === 'ticket_status_cards' || event.type === 'ticket_status_cards' || 'ticket_status_cards' in event) {
+          privateReply = true;
+          privateQuestions.current.add(submittedQuestion.trim());
+          setSellerChoice(selected => selected?.trim() === submittedQuestion.trim() ? null : selected);
+          setAnonymousMessages(prev => prev.map(message => message.sellerQuestion?.trim() === submittedQuestion.trim()
+            ? { ...message, sellerQuestion: undefined } : message));
+          return;
+        }
+        if (receivedFallback) return;
         if ((type === 'safe_failure' || type === 'done') && isAnonymousSafeOutcome(event.outcome)) {
           showAnswer(resources.safeOutcomes[event.outcome], event.outcome);
           return;
@@ -404,7 +417,7 @@ function ListingInquiryWidget({ listingId, listingSlug, listingTitle, schemaHref
       }
       blockedQuestions.current.delete(submittedQuestion.trim());
       setAnonymousMessages(prev => prev.map(message => message.id === answerMessageId
-        ? { ...message, sellerQuestion: submittedQuestion } : message));
+        ? { ...message, sellerQuestion: privateReply ? undefined : submittedQuestion } : message));
       if (draftRevision.current === revision) setQuestion('');
     } catch (error) {
       if (
@@ -432,6 +445,7 @@ function ListingInquiryWidget({ listingId, listingSlug, listingTitle, schemaHref
 
   const sendSeller = async (exactQuestion: string, sourceRevision?: number) => {
     if (!current() || creating.current || anonymousAbortRef.current || !exactQuestion.trim()
+      || sellerQuestionLengthIssue(exactQuestion) || privateQuestions.current.has(exactQuestion.trim())
       || sellerUnconfirmed || sellerConflict || blockedQuestions.current.has(exactQuestion.trim())) return;
     if (visit.owner === null) return;
     const controller = new AbortController();
@@ -454,7 +468,7 @@ function ListingInquiryWidget({ listingId, listingSlug, listingTitle, schemaHref
       const failure = sellerQuestionFailure(err);
       if (failure.kind === 'conflict') setSellerConflict(true);
       else if (failure.kind === 'unconfirmed') setSellerUnconfirmed(true);
-      else setSubmissionError(failure.message || recovery.sellerSendFailed);
+      else setSubmissionError((failure.kind === 'failed' && failure.message) || recovery.sellerSendFailed);
     } finally {
       if (current()) {
         creating.current = null;
@@ -525,12 +539,15 @@ function ListingInquiryWidget({ listingId, listingSlug, listingTitle, schemaHref
   const publicInformationLinks = <PublicListingLinks copy={recovery} {...{ schemaHref, documentationHref, sampleHref }} />;
 
   function sellerButton(exactQuestion: string, sourceRevision?: number) {
+    if (privateQuestions.current.has(exactQuestion.trim())) return null;
     const tooLong = blockedQuestions.current.has(exactQuestion.trim());
+    const lengthIssue = sellerQuestionLengthIssue(exactQuestion);
+    if (lengthIssue) return <p className="mt-2 text-sm">{recovery[lengthIssue]}</p>;
     return <>{tooLong && <p className="mt-2 text-sm">{recovery.sellerTooLong}</p>}
       <SellerQuestionButton copy={recovery} signedIn={isAuthenticated}
       disabled={!exactQuestion.trim() || tooLong || (isAuthenticated && submitting) || sellerUnconfirmed || sellerConflict}
       onClick={() => {
-        if (!current()) return;
+        if (!current() || privateQuestions.current.has(exactQuestion.trim())) return;
         if (isAuthenticated) void sendSeller(exactQuestion, sourceRevision);
         else setSellerChoice(exactQuestion);
       }} /></>;
@@ -696,7 +713,11 @@ function ListingInquiryWidget({ listingId, listingSlug, listingTitle, schemaHref
         </div>
       )}
       {!isAuthenticated && sellerChoice !== null && (
-        <SellerQuestionChoice scope={scope} question={sellerChoice} independentQuestion={question === sellerChoice ? undefined : question} copy={recovery} onCancel={() => setSellerChoice(null)} current={() => current() && !blockedQuestions.current.has(sellerChoice.trim())} />
+        <SellerQuestionChoice scope={scope} question={sellerChoice}
+          independentQuestion={question === sellerChoice || privateQuestions.current.has(question.trim()) ? undefined : question}
+          copy={recovery} onCancel={() => setSellerChoice(null)}
+          current={() => current() && !blockedQuestions.current.has(sellerChoice.trim())
+            && !privateQuestions.current.has(sellerChoice.trim())} />
       )}
       {sellerConflict && <p role="alert">{recovery.sellerAlreadyExists}{' '}
         <Link href="/dashboard/inquiries" className="underline">{recovery.viewInquiries}</Link>

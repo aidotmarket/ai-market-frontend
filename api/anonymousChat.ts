@@ -198,7 +198,11 @@ export async function readAnonymousMessageStream(
 
       for (const line of lines) {
         if (!line.trim()) eventName = '';
-        if (line.startsWith('event:')) eventName = line.slice(6).trim();
+        if (line.startsWith('event:')) {
+          eventName = line.slice(6).trim();
+          // A ticket-status turn is private even if its data is malformed or never arrives.
+          if (eventName === 'ticket_status_cards') onEvent({ type: eventName }, eventName);
+        }
         if (!line.startsWith('data: ')) continue;
         const raw = line.slice(6).trim();
         if (!raw) continue;
@@ -209,7 +213,8 @@ export async function readAnonymousMessageStream(
         }
 
         try {
-          onEvent(JSON.parse(raw) as AnonymousChatEvent, eventName || undefined);
+          const event = JSON.parse(raw) as AnonymousChatEvent | null;
+          if (event && typeof event === 'object') onEvent(event, eventName || undefined);
         } catch (error) {
           if (error instanceof SyntaxError) continue;
           throw error;

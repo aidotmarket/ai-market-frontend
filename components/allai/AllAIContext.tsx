@@ -813,7 +813,8 @@ export function AllAIProvider({ children }: { children: ReactNode }) {
             if (visit) {
               const type = eventName ?? evt.type;
               const cards = extractTicketStatusCards(evt);
-              if (type === 'gateway_onboarding' || cards) {
+              if (type === 'gateway_onboarding' || type === 'ticket_status_cards'
+                || evt.type === 'ticket_status_cards' || 'ticket_status_cards' in evt || cards) {
                 privateReply = true;
                 updateListingTurn({ sellerQuestion: undefined, ...(cards && { ticketStatusCards: cards }) });
               }
@@ -999,8 +1000,12 @@ export function AllAIProvider({ children }: { children: ReactNode }) {
         const failure = err?.message === 'Stream read timeout' ? 'timeout' : 'error';
         if (visit) {
           if (visit.current() && !listingOutcome && !listingTerminal) {
-            updateListingTurn({ listingFailure: failure,
-              sellerQuestion: privateReply || listingRestricted ? undefined : sellerQuestion });
+            if (err?.name === 'AbortError') {
+              setMessages(prev => prev.filter(m => m.id !== assistantId || m.ticketStatusCards?.length));
+            } else {
+              updateListingTurn({ listingFailure: failure,
+                sellerQuestion: privateReply || listingRestricted ? undefined : sellerQuestion });
+            }
           }
         } else if (err?.name !== 'AbortError') {
           setMessages((prev) =>
@@ -1037,8 +1042,10 @@ export function AllAIProvider({ children }: { children: ReactNode }) {
   const close = useCallback(() => {
     setIsOpen(false);
     abortRef.current?.abort();
+    const path = reportPathRef.current;
+    const target = returnFocusRef.current;
     requestAnimationFrame(() => {
-      const target = returnFocusRef.current;
+      if (path !== reportPathRef.current) return;
       if (target?.isConnected) target.focus();
       else if (target?.id) document.getElementById(target.id)?.focus();
     });

@@ -60,7 +60,7 @@ export function stageListingSellerDraft(
   scope: ListingDraftScope, question: string, entry: Draft['entry'], independentQuestion?: string,
   surface: DraftSurface = 'widget',
 ) {
-  if (useAuthStore.getState().isAuthenticated || !question.trim()) return;
+  if (useAuthStore.getState().isAuthenticated || !question.trim()) return false;
   clear();
   const widgetDraft = surface === 'panel' ? readWidgetDraft?.() : undefined;
   draft = { ...scope, expiresAt: Date.now() + DRAFT_LIFETIME_MS, question, independentQuestion, entry, surface,
@@ -77,6 +77,7 @@ export function stageListingSellerDraft(
     if (change === 'restore' || draft?.binding || !attempt || attempt !== draft?.loginAttempt) clear();
   });
   unsubscribe = () => { stopStore(); stopOwner(); };
+  return true;
 }
 
 function currentDraft() {

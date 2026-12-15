@@ -7,17 +7,27 @@ import { useId, useLayoutEffect, useRef } from 'react';
 import { stageListingSellerDraft, type ListingDraftScope } from '@/lib/continuity/listing-seller-draft';
 import { validateListingRedirect } from '@/lib/redirect';
 import { anonymousAllAIResources } from '@/lib/i18n/anonymous-allai';
+import type { OwnedRequest } from '@/api/client';
 
 export type ListingQuestionResources = ReturnType<typeof anonymousAllAIResources>['listingRecovery'];
 
 export function sellerQuestionFailure(error: unknown) {
+  const request = error instanceof AxiosError ? error.config as OwnedRequest | undefined : undefined;
   const status = error instanceof AxiosError ? error.response?.status : undefined;
   if (!status || status === 408 || status >= 500) return { kind: 'unconfirmed' } as const;
   if (status === 409) return { kind: 'conflict' } as const;
+  if (status === 401 && request?._authRefreshedWithoutReplay) {
+    return { kind: 'retry' } as const;
+  }
   return { kind: 'failed', message: customerRefusal(error, INQUIRY_REFUSALS, '') } as const;
 }
 
-export function SellerQuestionChoice({ scope, question, independentQuestion, copy, onCancel, current, surface = 'widget' }: {
+export function sellerQuestionLengthIssue(question: string) {
+  const length = Array.from(question).length;
+  return length < 10 ? 'sellerTooShort' : length > 5000 ? 'sellerOverLimit' : undefined;
+}
+
+export function SellerQuestionChoice({ scope, question, independentQuestion, copy, onCancel, current, onAuthNavigation, surface = 'widget' }: {
   scope: ListingDraftScope;
   surface?: 'widget' | 'panel';
   question: string;
@@ -25,6 +35,7 @@ export function SellerQuestionChoice({ scope, question, independentQuestion, cop
   copy: ListingQuestionResources;
   onCancel: () => void;
   current: () => boolean;
+  onAuthNavigation?: () => void;
 }) {
   const titleId = useId();
   const requestsDescriptionId = useId();
@@ -46,8 +57,12 @@ export function SellerQuestionChoice({ scope, question, independentQuestion, cop
         {canNavigate && (['register', 'login'] as const).map(entry => (
           <Link key={entry} href={`/${entry}?redirect=${redirect}`} prefetch={false}
             onNavigate={event => {
-              if (current()) stageListingSellerDraft(scope, question, entry, independentQuestion, surface);
-              else event.preventDefault();
+              if (!current() || sellerQuestionLengthIssue(question)
+                || !stageListingSellerDraft(scope, question, entry, independentQuestion, surface)) {
+                event.preventDefault();
+                return;
+              }
+              onAuthNavigation?.();
             }}
             className="inline-flex min-h-11 items-center underline">
             {entry === 'register' ? copy.sellerSignUp : copy.sellerSignIn}

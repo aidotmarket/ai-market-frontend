@@ -66,6 +66,7 @@ export default function AllAIMessage({
   let content = (listingScoped || hasRecoveryLinks || outcome === 'message_too_long') && outcome
     ? resources.safeOutcomes[outcome] : message.content;
   if (listingFallback && outcome === 'no_matches') content = copy.noAnswer;
+  if (listingFallback && outcome === 'answer_unverified') content = copy.answerUnverified;
   if (listingFallback && outcome === 'retrieval_unavailable') content = copy.retrievalUnavailable;
   const showDots = isStreaming && !content && !message.listingFailure;
   const ticketStatusCards = message.ticketStatusCards ?? [];
