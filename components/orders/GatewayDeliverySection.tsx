@@ -36,16 +36,30 @@ function shellQuote(value: string) {
   return `'${value.replace(/[\x00-\x1f\x7f]/g, '').replaceAll("'", "'\\''")}'`;
 }
 
+function isStartDeadlineExpired(permission: GatewayPermission | null, file: GatewayDeliveryFile): boolean {
+  if (!permission || file.state !== 'not_started' || !permission.start_deadline) return false;
+  const parsed = Date.parse(permission.start_deadline);
+  return Number.isFinite(parsed) && parsed <= Date.now();
+}
+
 function FileRow({ file, orderId, reload, report, disputable }: { file: GatewayDeliveryFile; orderId: string; reload: () => void; report: (fileId: string) => void; disputable: boolean }) {
   const [permission, setPermission] = useState<GatewayPermission | null>(file.permission);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
-  const [resumeAvailable, setResumeAvailable] = useState(false);
+  const [resumeAvailable, setResumeAvailable] = useState(file.state === 'in_progress' || file.transmitted_bytes > 0);
+  const [restartRejected, setRestartRejected] = useState(false);
   const [verification, setVerification] = useState('');
   const worker = useRef<Worker | null>(null);
 
   useEffect(() => { setPermission(file.permission); }, [file.permission]);
-  useEffect(() => { if (file.reissue.blocked_code || !file.reissue.allowed) setResumeAvailable(false); }, [file.reissue.allowed, file.reissue.blocked_code]);
+  useEffect(() => {
+    if (file.reissue.blocked_code || !file.reissue.allowed) {
+      setResumeAvailable(false);
+      setRestartRejected(false);
+    } else if (file.state === 'in_progress' || file.transmitted_bytes > 0) {
+      setResumeAvailable(true);
+    }
+  }, [file.reissue.allowed, file.reissue.blocked_code, file.state, file.transmitted_bytes]);
   useEffect(() => () => worker.current?.terminate(), []);
 
   async function reissue(mode: 'restart' | 'resume') {
@@ -55,10 +69,14 @@ function FileRow({ file, orderId, reload, report, disputable }: { file: GatewayD
       const next = await reissueGatewayPermission(orderId, file.file_id, mode);
       setPermission(next);
       setResumeAvailable(false);
+      setRestartRejected(false);
       reload();
     } catch (error) {
       const code = gatewayErrorCode(error);
-      if (code === 'restart_unavailable') setResumeAvailable(true);
+      if (code === 'restart_unavailable') {
+        setResumeAvailable(true);
+        setRestartRejected(true);
+      }
       setMessage(errorMessage(code));
       reload();
     } finally { setBusy(false); }
@@ -84,18 +102,20 @@ function FileRow({ file, orderId, reload, report, disputable }: { file: GatewayD
     next.postMessage({ file: picked, expected: file.sha256 });
   }
 
-  const command = permission && `curl -C - -H ${shellQuote(`Authorization: Bearer ${permission.token}`)} -o ${shellQuote(file.display_name)} ${shellQuote(permission.download_url)}`;
+  const activePermission = isStartDeadlineExpired(permission, file) ? null : permission;
+  const canReissue = (file.reissue.allowed || isStartDeadlineExpired(permission, file)) && !file.reissue.blocked_code;
+  const command = activePermission && `curl -C - -H ${shellQuote(`Authorization: Bearer ${activePermission.token}`)} -o ${shellQuote(file.display_name)} ${shellQuote(activePermission.download_url)}`;
   return <li className="border-t border-gray-200 py-4" data-testid="gateway-file">
     <p className="font-medium">{file.display_name}</p>
     <p className="text-sm text-gray-600">{file.state === 'delivered' ? 'Delivered' : file.state === 'in_progress' ? 'In progress' : 'Not started'} · {formatBytes(file.transmitted_bytes)} sent of {formatBytes(file.size_bytes)}</p>
     <p className="break-all text-xs text-gray-600">SHA-256: {file.sha256}</p>
-    {permission && file.state !== 'delivered' && <div className="mt-2 flex flex-wrap gap-2">
-      <a href={permission.browser_url} referrerPolicy="no-referrer" className="rounded bg-indigo-700 px-3 py-2 text-sm text-white">Download file</a>
+    {activePermission && file.state !== 'delivered' && <div className="mt-2 flex flex-wrap gap-2">
+      <a href={activePermission.browser_url} referrerPolicy="no-referrer" className="rounded bg-indigo-700 px-3 py-2 text-sm text-white">Download file</a>
       {command && <button type="button" className="rounded border px-3 py-2 text-sm" onClick={() => { if (!navigator.clipboard) { setMessage('Could not copy command.'); return; } void navigator.clipboard.writeText(command).then(() => setMessage('Command copied.')).catch(() => setMessage('Could not copy command.')); }}>Copy resume command</button>}
     </div>}
     {file.reissue.blocked_code && <p className="mt-2 text-sm">{BLOCKED_MESSAGES[file.reissue.blocked_code]}</p>}
-    {file.reissue.allowed && !permission && !resumeAvailable && file.reissue.blocked_code !== 'coverage_exhausted' && <button type="button" disabled={busy} className="mt-2 rounded border px-3 py-2 text-sm disabled:opacity-50" onClick={() => reissue('restart')}>Restart download</button>}
-    {resumeAvailable && file.reissue.allowed && !file.reissue.blocked_code && <button type="button" disabled={busy} className="ml-2 rounded border px-3 py-2 text-sm disabled:opacity-50" onClick={() => reissue('resume')}>Resume download</button>}
+    {resumeAvailable && canReissue && !activePermission && <button type="button" disabled={busy} className="mt-2 mr-2 rounded border px-3 py-2 text-sm disabled:opacity-50" onClick={() => reissue('resume')}>Resume download</button>}
+    {canReissue && !activePermission && !restartRejected && <button type="button" disabled={busy} className="mt-2 rounded border px-3 py-2 text-sm disabled:opacity-50" onClick={() => reissue('restart')}>Restart download</button>}
     {disputable && (file.reissue.blocked_code === 'coverage_exhausted' || resumeAvailable || file.reissue.blocked_code === 'gateway_revoked') && <button type="button" className="ml-2 text-sm text-indigo-700 underline" onClick={() => report(file.file_id)}>Report a problem</button>}
     <label className="mt-3 block text-sm">Verify file <input type="file" className="mt-1 block text-sm" onChange={(event) => { const picked = event.currentTarget.files?.[0]; event.currentTarget.value = ''; verify(picked); }} /></label>
     {verification && <p role="status" className="mt-1 text-sm">{verification}</p>}

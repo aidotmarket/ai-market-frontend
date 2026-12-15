@@ -199,4 +199,36 @@ describe('buyer gateway delivery', () => {
     await vi.advanceTimersByTimeAsync(7000);
     expect(api.get).toHaveBeenCalledTimes(2);
   });
+
+  it('offers Resume download immediately for in-progress files with transmitted bytes (J5-02)', async () => {
+    const resumed = { token: 'r1', browser_url: 'https://door.example/v1/files/ab12?t=r1', download_url: 'https://door.example/v1/files/ab12', jti: 'j2', start_deadline: '', transfer_deadline: '', resume_offset: 8 };
+    api.get.mockResolvedValue(success({
+      ...delivery,
+      files: [{ ...file, state: 'in_progress', transmitted_bytes: 8, permission: null }],
+    }));
+    api.post.mockResolvedValueOnce({ data: resumed });
+    render(<Section orderId="order-1" />);
+    const resumeBtn = await screen.findByText('Resume download');
+    fireEvent.click(resumeBtn);
+    await waitFor(() => expect(api.post).toHaveBeenCalledWith('/orders/order-1/gateway-delivery/files/ab12/permissions', { mode: 'resume' }));
+  });
+
+  it('unlocks Restart download when an unstarted permission start_deadline has already expired (J5-01)', async () => {
+    const expiredPerm = {
+      token: 'old',
+      browser_url: 'https://door.example/v1/files/ab12?t=old',
+      download_url: 'https://door.example/v1/files/ab12',
+      jti: 'j-expired',
+      start_deadline: '2020-01-01T00:00:00Z',
+      transfer_deadline: '2099-01-01T00:00:00Z',
+      resume_offset: 0,
+    };
+    api.get.mockResolvedValue(success({
+      ...delivery,
+      files: [{ ...file, state: 'not_started', transmitted_bytes: 0, permission: expiredPerm, reissue: { allowed: false, remaining_24h: 5, blocked_code: null } }],
+    }));
+    render(<Section orderId="order-1" />);
+    expect(await screen.findByText('Restart download')).toBeTruthy();
+    expect(screen.queryByText('Download file')).toBeNull();
+  });
 });
