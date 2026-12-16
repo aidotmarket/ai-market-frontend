@@ -3,9 +3,12 @@ import {act,cleanup,fireEvent,render,screen} from '@testing-library/react';
 import {afterEach,expect,it,vi} from 'vitest';
 const stream=vi.hoisted(() => vi.fn());
 const fileGrant=vi.hoisted(() => vi.fn());
+const post=vi.hoisted(() => vi.fn());
+vi.mock('@/api/client',() => ({api:{post}}));
 vi.mock('@/api/sellerWorkspaceDownload',async importOriginal => ({...await importOriginal<object>(),requestWorkspaceFile:fileGrant}));
 vi.mock('./workspaceDownloadStream',async importOriginal => ({...await importOriginal<object>(),streamWorkspaceDownload:stream}));
 import WorkspaceDownload from './WorkspaceDownload';
+import * as workspaceDownloadStream from './workspaceDownloadStream';
 import {DELIVERY_NOTICES} from '@/lib/order-purchase-evidence';
 
 it.each(['restricted','destroyed','unavailable'] as const)('refuses %s before opening a picker or requesting a grant',async state => {
@@ -43,7 +46,7 @@ it('enables the browser download when the picker is absent and shows fallback co
 });
 it('saves each verified fallback file with a sanitized download name and revokes its URL',async () => {
   const data=bundle();data.files[0].filename='../retail.csv';data.files.push({...data.files[0],index:1,filename:'second.csv'});
-  const grant=vi.fn(async (_orderId:string,_signal:AbortSignal,_requestId?:string) => data);
+  const grant=vi.fn(async () => data);
   fileGrant.mockImplementation(async (_order,_session,index) => ({...returnedFile(),filename:data.files[index].filename}));
   const fetcher=vi.fn(async () => new Response(new Uint8Array([1,2,3]),{status:200}));vi.stubGlobal('fetch',fetcher);
   const create=vi.fn(() => 'blob:synthetic');const revoke=vi.fn();
@@ -61,7 +64,7 @@ it('saves each verified fallback file with a sanitized download name and revokes
   expect(revoke).toHaveBeenCalledTimes(2);
   expect(fetcher).toHaveBeenCalledWith(returnedFile().url,expect.objectContaining({headers:{'If-Match':'"e"'},credentials:'omit',redirect:'error'}));
   expect(fileGrant).toHaveBeenCalledTimes(2);
-  expect(grant.mock.calls[0][2]).toBeTruthy();
+  expect(grant).toHaveBeenCalledExactlyOnceWith('order-1',expect.any(AbortSignal),expect.any(String),true);
 });
 it('revokes a pending fallback URL when the component unmounts',async () => {
   fileGrant.mockResolvedValue(returnedFile());
@@ -103,14 +106,48 @@ it('cancels the fallback while waiting for a file grant',async () => {
   expect(grant).toHaveBeenCalledOnce();
 });
 it('reuses the fallback allocation request ID after an unknown response',async () => {
-  const grant=vi.fn((_orderId:string,_signal:AbortSignal,_requestId?:string) => Promise.reject(new Error('lost response')));
-  render(<WorkspaceDownload orderId="order-1" requestGrant={grant} />);
-  fireEvent.click(await screen.findByRole('button',{name:'Download files'}));
+  let loseResponse!: (failure:Error) => void;
+  post.mockImplementationOnce(() => new Promise((_resolve,reject) => {loseResponse=reject;}))
+    .mockResolvedValueOnce({data:bundle()});
+  fileGrant.mockResolvedValue(returnedFile());
+  vi.stubGlobal('fetch',vi.fn(async () => new Response(new Uint8Array([1,2,3]),{status:200})));
+  vi.stubGlobal('URL',Object.assign(class extends URL {},{createObjectURL:vi.fn(() => 'blob:synthetic'),revokeObjectURL:vi.fn()}));
+  vi.spyOn(HTMLAnchorElement.prototype,'click').mockImplementation(() => undefined);
+  render(<WorkspaceDownload orderId="order-1" />);
+  const button=await screen.findByRole('button',{name:'Download files'});
+  fireEvent.click(button);
+  fireEvent.click(button);
+  expect(post).toHaveBeenCalledOnce();
+  await act(async () => loseResponse(new Error('lost response')));
   await screen.findByRole('alert');
+  expect(fileGrant).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole('button',{name:'Download files'}));
-  await screen.findByRole('alert');
-  expect(grant.mock.calls[0][2]).toBeTruthy();
-  expect(grant.mock.calls[0][2]).toBe(grant.mock.calls[1][2]);
+  expect(await screen.findByText(/Saved 1 file/)).toBeTruthy();
+  expect(post).toHaveBeenCalledTimes(2);
+  expect(post.mock.calls[0][1]).toEqual({request_id:expect.any(String),browser_fallback:true});
+  expect(post.mock.calls[1][1]).toEqual(post.mock.calls[0][1]);
+  expect(fileGrant).toHaveBeenCalledOnce();
+});
+
+it.each([
+  {label:'directory-required conflict',status:409,data:{detail:{code:'WORKSPACE_DOWNLOAD_REQUIRES_DIRECTORY'}},message:/browser that can save to a folder/},
+  {label:'unrelated conflict',status:409,data:{detail:{code:'ANOTHER_CONFLICT'}},message:/could not be completed/},
+  {label:'older server field refusal',status:422,data:{detail:[{loc:['body','browser_fallback'],type:'extra_forbidden'}]},message:/could not be completed/},
+  {label:'access refusal',status:403,data:{},message:/does not currently include download access/},
+])('fails closed on $label before requesting any file',async ({status,data,message}) => {
+  post.mockRejectedValue({isAxiosError:true,response:{status,data}});
+  const fetcher=vi.fn();vi.stubGlobal('fetch',fetcher);
+  render(<WorkspaceDownload orderId="order-1" />);
+  fireEvent.click(await screen.findByRole('button',{name:'Download files'}));
+  expect((await screen.findByRole('alert')).textContent).toMatch(message);
+  expect(post).toHaveBeenCalledExactlyOnceWith('/seller-workspace/orders/order-1/download',
+    {request_id:expect.any(String),browser_fallback:true},{signal:expect.any(AbortSignal)});
+  if (status === 422) {
+    await act(async () => {fireEvent.click(screen.getByRole('button',{name:'Download files'}));});
+    expect(post).toHaveBeenCalledTimes(2);
+    expect(post.mock.calls[1][1]).toEqual(post.mock.calls[0][1]);
+  }
+  expect(fileGrant).not.toHaveBeenCalled();expect(fetcher).not.toHaveBeenCalled();
 });
 it('reports a clear error when a fallback file cannot fit in memory',async () => {
   fileGrant.mockResolvedValue(returnedFile());
@@ -139,7 +176,8 @@ it('chooses a folder before requesting access and downloads only after an explic
   expect(grant).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole('button',{name:'Choose folder and download'}));
   expect(await screen.findByText(/Saved 1 file/)).toBeTruthy();
-  expect(grant).toHaveBeenCalledOnce();expect(stream.mock.calls[0][1]).toBe(directory);
+  expect(grant).toHaveBeenCalledExactlyOnceWith('order-1',expect.any(AbortSignal),expect.any(String));
+  expect(stream.mock.calls[0][1]).toBe(directory);
 });
 it('does not consume access when the folder picker is cancelled',async () => {
   Object.defineProperty(window,'showDirectoryPicker',{value:vi.fn(async () => {throw new DOMException('cancel','AbortError');}),configurable:true});
@@ -161,14 +199,39 @@ it('ignores late grant responses after leaving the page',async () => {
 
 it('reuses the allocation request after an unknown response',async () => {
   Object.defineProperty(window,'showDirectoryPicker',{value:vi.fn(async () => ({})),configurable:true});
-  const grant=vi.fn().mockRejectedValueOnce(new Error('lost response')).mockResolvedValueOnce(bundle());
+  post.mockRejectedValueOnce(new Error('lost response')).mockResolvedValueOnce({data:bundle()});
   stream.mockResolvedValue('ai-market-synthetic');
-  render(<WorkspaceDownload orderId="order-1" requestGrant={grant} />);
+  render(<WorkspaceDownload orderId="order-1" />);
   fireEvent.click(screen.getByRole('button',{name:'Choose folder and download'}));
   await screen.findByRole('alert');
   fireEvent.click(screen.getByRole('button',{name:'Choose folder and download'}));
   await screen.findByText(/Saved 1 file/);
-  expect(grant.mock.calls[0][2]).toBe(grant.mock.calls[1][2]);
+  expect(post).toHaveBeenCalledTimes(2);
+  expect(post.mock.calls[0][1]).toEqual({request_id:expect.any(String)});
+  expect(post.mock.calls[1][1]).toEqual(post.mock.calls[0][1]);
+});
+
+it('allows a new attempt in a folder-capable browser after a fallback refusal',async () => {
+  const data=bundle();data.files.push({...data.files[0],index:1,filename:'big.csv',size:1_000_000_001});
+  post.mockRejectedValueOnce({isAxiosError:true,response:{status:409,data:{detail:{code:'WORKSPACE_DOWNLOAD_REQUIRES_DIRECTORY'}}}})
+    .mockResolvedValueOnce({data});
+  const view=render(<WorkspaceDownload orderId="order-1" />);
+  fireEvent.click(await screen.findByRole('button',{name:'Download files'}));
+  expect((await screen.findByRole('alert')).textContent).toContain('browser that can save to a folder');
+  expect(post).toHaveBeenCalledOnce();
+  view.unmount();
+
+  const directory={};
+  const picker=vi.fn(async () => directory);
+  Object.defineProperty(window,'showDirectoryPicker',{value:picker,configurable:true});
+  stream.mockResolvedValue('ai-market-synthetic');
+  render(<WorkspaceDownload orderId="order-1" />);
+  fireEvent.click(await screen.findByRole('button',{name:'Choose folder and download'}));
+  expect(await screen.findByText(/Saved 2 files/)).toBeTruthy();
+  expect(post).toHaveBeenCalledTimes(2);
+  expect(post.mock.calls[1][1]).toEqual({request_id:expect.any(String)});
+  expect(picker.mock.invocationCallOrder[0]).toBeLessThan(post.mock.invocationCallOrder[1]);
+  expect(stream).toHaveBeenCalledWith(data,directory,expect.any(AbortSignal),expect.any(Function),expect.any(Function));
 });
 
 it('reports a browser save failure as an incomplete download, not user cancellation',async () => {
@@ -222,4 +285,16 @@ it('refuses an oversized later fallback file before fetching any file',async () 
   fireEvent.click(await screen.findByRole('button',{name:'Download files'}));
   expect((await screen.findByRole('alert')).textContent).toContain('Chrome, Edge, or another browser that can save to a folder');
   expect(fileGrant).not.toHaveBeenCalled();expect(fetcher).not.toHaveBeenCalled();
+});
+
+it('accepts files at the memory boundary even when their total exceeds it',async () => {
+  const data=bundle();data.files[0].size=1_000_000_000;
+  data.files.push({...data.files[0],index:1,filename:'second.csv'});
+  const save=vi.spyOn(workspaceDownloadStream,'saveWorkspaceFile').mockResolvedValue('synthetic.csv');
+  vi.stubGlobal('URL',Object.assign(class extends URL {},{createObjectURL:vi.fn(() => 'blob:synthetic'),revokeObjectURL:vi.fn()}));
+  vi.spyOn(HTMLAnchorElement.prototype,'click').mockImplementation(() => undefined);
+  render(<WorkspaceDownload orderId="order-1" requestGrant={vi.fn(async () => data)} />);
+  fireEvent.click(await screen.findByRole('button',{name:'Download files'}));
+  expect(await screen.findByText(/Saved 2 files/)).toBeTruthy();
+  expect(save.mock.calls.map(([entry]) => entry)).toEqual(data.files);
 });
