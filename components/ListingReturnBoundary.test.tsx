@@ -5,6 +5,7 @@ import { act, cleanup, fireEvent, render, screen, within } from '@testing-librar
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as authApi from '@/api/auth';
 import { ListingInquiry } from '@/app/listings/[slug]/CurrentSampleFiles';
+import LoginForm from '@/app/login/LoginForm';
 import RegisterForm from '@/app/register/RegisterForm';
 import { TermsVersionProvider } from '@/components/legal/VersionedTermsCopy';
 import { advanceAuthSessionOwner, authSessionOwner } from '@/lib/auth-session-owner';
@@ -35,6 +36,8 @@ vi.mock('next/link', () => ({
   }} />,
 }));
 vi.mock('@/api/conversations', () => writes);
+vi.mock('@/api/connector-oauth', () => ({ getConnectorStatus: vi.fn().mockResolvedValue(false) }));
+vi.mock('@/components/Toast', () => ({ useToast: () => ({ toast: vi.fn() }) }));
 vi.mock('@/components/Providers', () => ({ Providers: ({ children }: { children: ReactNode }) => children }));
 vi.mock('@/components/Layout', () => ({ Layout: ({ children }: { children: ReactNode }) => children }));
 vi.mock('@/components/PendingProfileChanges', () => ({ PendingProfileChanges: () => null }));
@@ -127,25 +130,32 @@ function route(href: string) {
   history.replaceState(null, '', href);
 }
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
 const edit = (value: string) => fireEvent.change(screen.getByRole('textbox', { name: 'Your question' }), { target: { value } });
 const question = () => screen.getByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' }).value;
 const lifecycle = (name: string, target: EventTarget = window) => act(async () => { target.dispatchEvent(new Event(name)); });
 
-function tree(f?: ReturnType<typeof fixture>, listingKey = 'initial') {
+function tree(f?: ReturnType<typeof fixture>, listingKey = 'initial', realLogin = false) {
   const slug = location.pathname.startsWith('/listings/') ? location.pathname.split('/')[2] : undefined;
   return <StrictMode><SupportPrivateBoundary listingReturnAdapter={f?.adapter}
     listingAdmission={f && !useAuthStore.getState().isAuthenticated ? f.start : undefined}>
     {slug
       ? <ListingInquiry key={listingKey} listingId={slug === 'alpha' ? 'listing-a' : 'listing-b'}
-          listingSlug={slug} listingTitle="Fixture listing" showSample={false} />
+          listingSlug={slug} listingTitle="Fixture listing" showSample={false} schemaHref="#listing-schema" />
       : location.pathname === '/register'
         ? <TermsVersionProvider initialVersion="1.2"><RegisterForm /></TermsVersionProvider>
-        : <main>{location.pathname}</main>}
+        : location.pathname === '/login' && realLogin ? <LoginForm /> : <main>{location.pathname}</main>}
   </SupportPrivateBoundary></StrictMode>;
 }
 
 async function prepare(f: ReturnType<typeof fixture>, entry: 'login' | 'register' = 'login') {
   const view = render(tree(f));
+  await screen.findByRole('textbox', { name: 'Your question' });
   for (const text of [first, selected]) {
     edit(text);
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Ask allAI' })); });
@@ -186,6 +196,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   vi.stubGlobal('fetch', vi.fn(() => { throw new Error('Unexpected network request'); }));
   auth(null);
+  useAuthStore.setState({ pendingTwoFactor: null });
 });
 
 afterEach(() => {
@@ -272,9 +283,18 @@ describe('marketplace listing auth return', () => {
     expect(location.href).not.toContain(selected);
   });
 
-  it('resumes the original mounted registration once after verified sign-in in another tab', async () => {
+  it.each(['direct signup', 'login signup'] as const)('resumes mounted registration via %s after verified sign-in', async entry => {
     const f = fixture();
-    const view = await openRegistration(f);
+    const view = entry === 'direct signup' ? await openRegistration(f) : await prepare(f);
+    if (entry === 'login signup') {
+      route(authURL);
+      view.rerender(tree(f, 'initial', true));
+      fireEvent.click(screen.getByRole('link', { name: 'Sign up' }));
+      expect(router.link).toHaveBeenLastCalledWith(registrationURL);
+      route(router.link.mock.lastCall![0]);
+      f.at(registrationURL);
+      view.rerender(tree(f));
+    }
     const email = 'buyer@example.test';
     const formEmail = screen.getByLabelText('Email');
     const register = vi.spyOn(authApi, 'register').mockResolvedValue({ id: buyer, email, email_verified_at: null } as User);
@@ -323,6 +343,154 @@ describe('marketplace listing auth return', () => {
     expect(router.replace).toHaveBeenCalledExactlyOnceWith(destination);
   });
 
+  it.each(['password', 'password-2fa', 'provider fallback'] as const)(
+    'restores disarmed through real LoginForm after %s with a single login-owned redirect', async flow => {
+      const f = fixture();
+      const view = await prepare(f);
+      route(authURL);
+      f.at(authURL);
+      view.rerender(tree(f, 'initial', true));
+      if (flow === 'provider fallback') {
+        route('/auth/oauth/google/callback');
+        view.rerender(tree(f));
+        f.verdict({ status: 'interrupted' });
+        await act(async () => f.invalidation());
+        route('/login?error=oauth_failed');
+        f.at('/listings');
+        view.rerender(tree(f, 'initial', true));
+      }
+      const session = { access_token: 'test', token_type: 'bearer' };
+      vi.spyOn(authApi, 'getMe').mockResolvedValue({ id: buyer, email_verified_at: '2026-12-16T08:30:00Z' } as User);
+      vi.spyOn(authApi, 'login').mockResolvedValue(flow === 'password-2fa'
+        ? { requires_2fa: true, pre_auth_token: 'test', expires_in: 60 } : session);
+      const verify = vi.spyOn(authApi, 'verify2FALogin').mockResolvedValue(session);
+      fireEvent.change(screen.getByLabelText('Email'), { target: { value: 'buyer@example.test' } });
+      fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'synthetic-password' } });
+      await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Log in' })));
+      if (flow === 'password-2fa') {
+        expect(router.replace).not.toHaveBeenCalled();
+        fireEvent.change(screen.getByLabelText('Verification code'), { target: { value: '123456' } });
+        await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Verify and continue' })));
+        expect(verify).toHaveBeenCalledOnce();
+      }
+      expect(router.replace).toHaveBeenCalledExactlyOnceWith(flow === 'provider fallback' ? '/listings' : destination);
+      f.complete(flow === 'password-2fa' ? flow : 'password');
+      await act(async () => f.invalidation());
+      expect(router.replace).toHaveBeenCalledTimes(1);
+      route(router.replace.mock.lastCall![0]);
+      view.rerender(tree(f));
+      await act(async () => {});
+      if (flow === 'provider fallback') {
+        expect(router.replace).toHaveBeenCalledTimes(2);
+        expect(router.replace).toHaveBeenLastCalledWith(destination);
+        route(destination);
+        view.rerender(tree(f));
+        await act(async () => {});
+      }
+      restored();
+    },
+  );
+
+  it('keeps restored work through fallback anchors, same-listing history and revalidation', async () => {
+    const f = fixture();
+    const view = await prepare(f);
+    await act(async () => auth(buyer));
+    const completion = f.complete();
+    await lifecycle('focus');
+    restored();
+    edit('Edit before following the fallback');
+    const list = screen.getByRole('list', { name: 'Private listing Q&A' });
+    const link = within(list).getAllByRole<HTMLAnchorElement>('link')
+      .find(anchor => anchor.getAttribute('href') === '#listing-schema')!;
+    expect(link).toBeTruthy();
+    // Apply the native anchor's URL and lifecycle events without browser navigation.
+    link.addEventListener('click', event => event.preventDefault(), { once: true });
+    fireEvent.click(link, { button: 0 });
+    route(link.href);
+    await lifecycle('popstate');
+    await lifecycle('hashchange');
+    restored('Edit before following the fallback');
+    expect(screen.getByRole('list', { name: 'Private listing Q&A' })).toBe(list);
+    route(destination);
+    await lifecycle('popstate');
+    restored('Edit before following the fallback');
+    route(`${destination}?section=schema#listing-schema`);
+    view.rerender(tree(f));
+    await lifecycle('popstate');
+    restored('Edit before following the fallback');
+
+    await lifecycle('pagehide');
+    expect(screen.queryByRole('list', { name: 'Private listing Q&A' })).toBeNull();
+    f.verdict({ status: 'pending' });
+    await lifecycle('pageshow');
+    expect(question()).toBe('');
+    f.verdict(completion);
+    await act(async () => f.invalidation());
+    restored('Edit before following the fallback');
+
+    route('/listings/beta');
+    await lifecycle('popstate');
+    view.rerender(tree(f));
+    route(destination);
+    await lifecycle('popstate');
+    view.rerender(tree(f));
+    await act(async () => {});
+    expect(question()).toBe('');
+    expect(screen.queryByRole('list', { name: 'Private listing Q&A' })).toBeNull();
+  });
+
+  it('can read the exact account-bound checkpoint through a fresh adapter after replacement', async () => {
+    const f = fixture();
+    const original = await prepare(f);
+    await act(async () => auth(buyer));
+    const completion = f.complete('password');
+    await lifecycle('focus');
+    restored();
+    edit('Edit sealed after local account binding');
+    original.unmount();
+
+    advanceAuthSessionOwner(false);
+    const replacement = fixture();
+    const admission = { ...completion.admission, authOwner: authSessionOwner() };
+    replacement.verdict({ ...completion, admission });
+    await act(async () => render(tree(replacement)));
+    expect(question()).toBe('');
+    const readback = { ...completion, admission, readbackRevision: completion.intent.revision + 2 };
+    replacement.verdict({ ...readback, readbackRevision: readback.readbackRevision - 1 });
+    await act(async () => replacement.invalidation());
+    expect(question()).toBe('');
+    const sealed = sessionStorage.getItem('ai-market:continuity:flow');
+    await act(async () => {
+      replacement.verdict(readback);
+      replacement.invalidation();
+    });
+    restored('Edit sealed after local account binding');
+    expect(sessionStorage.getItem('ai-market:continuity:flow')).toBe(sealed);
+    expect(router.replace).not.toHaveBeenCalled();
+  });
+
+  it('keeps an in-flight answer while focus confirms unchanged authority', async () => {
+    const f = fixture();
+    await prepare(f);
+    await act(async () => auth(buyer));
+    const completion = f.complete();
+    await lifecycle('focus');
+    const answer = deferred<{ outcome: 'retrieval_unavailable' }>();
+    f.streamQuestion.mockReturnValueOnce(answer.promise);
+    fireEvent.click(screen.getByRole('button', { name: 'Ask allAI' }));
+    const signal = f.streamQuestion.mock.lastCall![2];
+    const refresh = deferred<Decision>();
+    f.adapter.reconcile.mockReturnValueOnce(refresh.promise);
+    await lifecycle('focus');
+    expect(signal.aborted).toBe(false);
+    expect(screen.getByText('Checking public information…')).toBeTruthy();
+    await act(async () => refresh.resolve(completion));
+    expect(signal.aborted).toBe(false);
+    await act(async () => answer.resolve({ outcome: 'retrieval_unavailable' }));
+    expect(within(screen.getByRole('list', { name: 'Private listing Q&A' })).getAllByRole('listitem')).toHaveLength(3);
+    expect(screen.queryByText('allAI did not finish answering this question.')).toBeNull();
+  });
+
   it.each(['pending', 'interrupted', 'wrong-flow', 'account', 'revision', 'other flow intent', 'unconfirmed origin'] as const)(
     'leaves the original registration mounted for %s', async refusal => {
       const f = fixture();
@@ -344,17 +512,31 @@ describe('marketplace listing auth return', () => {
     },
   );
 
-  it('rejects a matching registration URL reached from the widget sign-in choice', async () => {
-    const f = fixture();
-    const view = await prepare(f, 'login');
-    route(registrationURL);
-    f.at(registrationURL);
-    view.rerender(tree(f));
-    await act(async () => auth(buyer));
-    f.complete('verified-email-sign-in');
-    await lifecycle('focus');
-    expect(router.replace).not.toHaveBeenCalled();
-  });
+  it.each(['skipped login', 'skipped signup link', 'changed destination', 'history traversal'] as const)(
+    'rejects registration after %s', async refusal => {
+      const f = fixture();
+      const view = await prepare(f, 'login');
+      if (refusal !== 'skipped login') {
+        route(authURL);
+        view.rerender(tree(f, 'initial', true));
+        if (refusal !== 'skipped signup link') {
+          fireEvent.click(screen.getByRole('link', { name: 'Sign up' }));
+          if (refusal === 'changed destination') {
+            route('/register?redirect=%2Flistings%2Fbeta');
+            view.rerender(tree(f));
+          }
+        }
+      }
+      route(registrationURL);
+      if (refusal === 'history traversal') await lifecycle('popstate');
+      f.at(registrationURL);
+      view.rerender(tree(f));
+      await act(async () => auth(buyer));
+      f.complete('verified-email-sign-in');
+      await lifecycle('focus');
+      expect(router.replace).not.toHaveBeenCalled();
+    },
+  );
 
   it('rejects a matching registration URL in a document without the registration launch', async () => {
     const f = fixture();
@@ -496,6 +678,10 @@ describe('marketplace listing auth return', () => {
     expect(screen.queryByRole('list', { name: 'Private listing Q&A' })).toBeNull();
     f.verdict(completed);
     await lifecycle('focus');
+    restored();
+    await act(async () => useAuthStore.setState({ user: null }));
+    expect(question()).toBe('');
+    await act(async () => auth(buyer));
     restored();
     await act(async () => auth('other-account'));
     expect(question()).toBe('');

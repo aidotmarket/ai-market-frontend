@@ -1,5 +1,5 @@
 "use client";
-import { useLayoutEffect } from 'react';
+import { lazy, Suspense, useLayoutEffect } from 'react';
 import {useHandoffBoundary} from '@/lib/vectoraizHandoff';
 import { discardRootSellerCrashAccessOutside } from '@/lib/seller-workspace-crash-access';
 import { observeListingSellerDraftRoute } from '@/lib/continuity/listing-seller-draft';
@@ -10,8 +10,11 @@ import { Layout } from '@/components/Layout';
 import { AllAIProvider } from '@/components/allai/AllAIContext';
 import AllAIFab from '@/components/allai/AllAIFab';
 import AllAIPanel from '@/components/allai/AllAIPanel';
-import { ListingReturnBoundary, type ListingReturnAdapter } from '@/components/ListingReturnBoundary';
+import type { ListingReturnAdapter } from '@/components/ListingReturnBoundary';
 import type { ListingAdmission } from '@/lib/continuity/listing';
+
+const ListingReturnBoundary = lazy(() => import('@/components/ListingReturnBoundary')
+  .then(module => ({ default: module.ListingReturnBoundary })));
 
 // Mailbox consumption has no allAI/history/analytics widgets. The normal tree
 // is preserved for every other route; auth uses its existing store directly.
@@ -35,7 +38,9 @@ export function SupportPrivateBoundary({ children, listingReturnAdapter, listing
         <Layout>
           <PendingProfileChanges />
           {listingReturnAdapter
-            ? <ListingReturnBoundary adapter={listingReturnAdapter} initialAdmission={listingAdmission}>{children}</ListingReturnBoundary>
+            ? <Suspense fallback={null}>
+                <ListingReturnBoundary adapter={listingReturnAdapter} initialAdmission={listingAdmission}>{children}</ListingReturnBoundary>
+              </Suspense>
             : children}
         </Layout>
         <AllAIFab />

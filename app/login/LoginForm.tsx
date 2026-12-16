@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { useAuthStore } from '@/store/auth';
@@ -18,6 +18,7 @@ import {
 } from '@/lib/continuity/listing-seller-draft';
 import { authSessionOwner, isAuthSessionOwner } from '@/lib/auth-session-owner';
 import { PENDING_ACTION_CONTINUATION } from '@/lib/redirect';
+import { ListingSignupNavigation } from '@/lib/continuity/listing-auth-navigation';
 
 export default function LoginForm() {
   const router = useRouter();
@@ -27,6 +28,7 @@ export default function LoginForm() {
   const isAuthenticated = useAuthStore((s) => s.isAuthenticated);
   const hydrated = useAuthStore((s) => s.hydrated);
   const { toast } = useToast();
+  const observeListingSignup = useContext(ListingSignupNavigation);
 
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -337,7 +339,9 @@ export default function LoginForm() {
 
         <p className="mt-6 text-center text-sm text-gray-500">
           Don&apos;t have an account?{' '}
-          <Link href={searchParams.get('redirect') ? `/register?redirect=${encodeURIComponent(searchParams.get('redirect')!)}` : '/register'} className="text-[#3F51B5] hover:underline">
+          <Link href={rawRedirect ? `/register?redirect=${encodeURIComponent(rawRedirect)}` : '/register'}
+            onNavigate={observeListingSignup ? () => observeListingSignup(rawRedirect) : undefined}
+            className="text-[#3F51B5] hover:underline">
             Sign up
           </Link>
         </p>
