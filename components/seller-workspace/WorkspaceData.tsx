@@ -3,7 +3,7 @@ import {DescribeListingAction} from './GuidedListingFlow';
 import {listingDraftError,sampleAmendmentError,sampleAmendmentErrorCode,LIVE_SAMPLE_UNCHANGED_MESSAGE,SAMPLE_DRAFT_COPY_REMOVED_MESSAGE} from '@/lib/listing-action-error';
 import {authorityCode} from '@/lib/vectoraizHandoff';
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import axios from 'axios';
 import {StartAnotherListingAction,useListingFlow} from './GuidedListingFlow';
 import {MAX_SELECTION_FILES,FolderRequestError,FolderSelectionError,mergeSelection,resolveFolder} from './folderSelection';
@@ -38,11 +38,12 @@ export function WorkspaceNotice({ title, children }: { title: string; children: 
 }
 
 type SaveSelection = (connection: SellerWorkspaceConnection, objects: WorkspaceObject[]) => Promise<void|boolean>;
-type SaveSampleSelection=(indices:number[],targetId?:string,uploadedIndex?:number)=>Promise<void>;
+type SaveSampleSelection=(indices:number[],targetId?:string,uploadAttempt?:symbol)=>Promise<void>;
+type VisibleSampleSelectionChange=(indices:number[]|null,ready?:boolean)=>void;
 export function WorkspaceData({ connections, enabled, savedSource, onSaveSelection, saving = false,
   draftId,sampleFilesAvailable=false,initialSampleIndices=[],onSaveSampleSelection,onVisibleSampleSelectionChange,sampleLimits=DEFAULT_LIMITS,
   licenseSelection,onLicenseSelectionChange,onSaveLicenseSelection,licenseSaving=false,licenseSaveMessage='',licenseDraftAvailable=true,licenseDraftLoaded=true,licenseDraftError=false,onRetryLicenseDraft,licenseSelectionSaved }: { connections: SellerWorkspaceConnection[]; enabled: boolean; savedSource?: SourceRead | null; onSaveSelection?: SaveSelection; saving?: boolean;
-  draftId?:string;sampleFilesAvailable?:boolean;initialSampleIndices?:number[];onSaveSampleSelection?:SaveSampleSelection;onVisibleSampleSelectionChange?:(indices:number[]|null)=>void;sampleLimits?:SampleLimits;
+  draftId?:string;sampleFilesAvailable?:boolean;initialSampleIndices?:number[];onSaveSampleSelection?:SaveSampleSelection;onVisibleSampleSelectionChange?:VisibleSampleSelectionChange;sampleLimits?:SampleLimits;
   licenseSelection?:LicenseSelection;onLicenseSelectionChange?:(value:LicenseSelection)=>void;onSaveLicenseSelection?:()=>Promise<void>;licenseSaving?:boolean;licenseSaveMessage?:string;licenseDraftAvailable?:boolean;licenseDraftLoaded?:boolean;licenseDraftError?:boolean;onRetryLicenseDraft?:()=>void;licenseSelectionSaved?:LicenseSelection }) {
   const flow = useListingFlow();
   const describeAction = flow ? <button type="button" className={buttonClass} onClick={()=>flow.navigate('listing')}>Describe and price</button> : <DescribeListingAction/>;
@@ -80,7 +81,7 @@ export function WorkspaceData({ connections, enabled, savedSource, onSaveSelecti
   );
 }
 
-type SampleRow={progress:number;uploaded:boolean;error:string|null};
+type SampleRow={progress:number;uploaded:boolean;error:string|null;pendingUpload?:symbol};
 // Pinned to backend app/services/seller_sample_upload.py and seller_workspace.py at ba3889064106cd2c4c815a69a25ba7b9bbb3b3d4.
 export const SAMPLE_REFUSALS:Record<string,string>={
   'Sample source not found':'The saved file selection could not be found. Save the current selection and try again.',
@@ -148,7 +149,7 @@ export function FrozenWorkspaceSampleSelection({connection, source, indices, upl
 
 function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVersion,draftId,sampleFilesAvailable,initialSampleIndices,
   onSaveSampleSelection,onVisibleSampleSelectionChange,sampleLimits,amendment,initialUploadedIndices=initialSampleIndices }: { connection: SellerWorkspaceConnection; initialSelection?: WorkspaceObject[]; onSaveSelection?: SaveSelection;
-  sourceVersion?:number;draftId?:string;sampleFilesAvailable:boolean;initialSampleIndices:number[];initialUploadedIndices?:number[];onSaveSampleSelection?:SaveSampleSelection;onVisibleSampleSelectionChange?:(indices:number[]|null)=>void;sampleLimits:SampleLimits;amendment?:AmendmentSampleControls }) {
+  sourceVersion?:number;draftId?:string;sampleFilesAvailable:boolean;initialSampleIndices:number[];initialUploadedIndices?:number[];onSaveSampleSelection?:SaveSampleSelection;onVisibleSampleSelectionChange?:VisibleSampleSelectionChange;sampleLimits:SampleLimits;amendment?:AmendmentSampleControls }) {
   const flow=useListingFlow();
   const initial = useRef(initialSelection ?? []);
   const [savedSelection, setSavedSelection] = useState(JSON.stringify((initialSelection ?? []).map(objectIdentity)));
@@ -185,6 +186,10 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
   const confirmedSampleIndices=useRef(initialSampleIndices);
   const sourceVersionRef=useRef(sourceVersion);
   const saveSampleSelectionRef=useRef(onSaveSampleSelection);
+  const sampleScope=useMemo(()=>Symbol(),[draftId,sourceVersion,sampleEnabled]);
+  const sampleScopeRef=useRef(sampleScope);
+  useLayoutEffect(()=>{sampleScopeRef.current=sampleScope;},[sampleScope]);
+  const bootstrappedSamples=useRef(false);
   const [sampleBusy,setSampleBusy]=useState(false);
   const sampleBusyRef=useRef(false);
   const frozen=!!amendment;
@@ -203,11 +208,27 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
     });
   }, [frozen, initialUploadedIndices]);
   const selectionReady = !amendment || sampleIndices.every(index => sampleRows[index]?.uploaded);
+  const ordinarySamplesReady = !sampleEnabled || frozen || sampleIndices.every(index =>
+    sampleRows[index]?.uploaded && !sampleRows[index].pendingUpload);
   useEffect(() => {
-    onVisibleSampleSelectionChange?.(selectionReady ? sampleIndices : null);
+    if (frozen) onVisibleSampleSelectionChange?.(selectionReady ? sampleIndices : null);
+    else onVisibleSampleSelectionChange?.(sampleIndices,ordinarySamplesReady);
     return () => onVisibleSampleSelectionChange?.(null);
-  }, [sampleIndices, selectionReady, onVisibleSampleSelectionChange]);
-  useEffect(()=>{const next=(JSON.parse(initialSampleSignature) as number[]).filter(index=>index>=0&&index<initialSelectionLength);confirmedSampleIndices.current=next;sampleIndicesRef.current=next;setSampleIndices(next);if (!frozen) setSampleRows(rows=>({...rows,...Object.fromEntries(next.map(index=>[index,{progress:100,uploaded:true,error:null}]))}));},[initialSampleSignature,initialSelectionLength,frozen]);
+  }, [sampleIndices, selectionReady, ordinarySamplesReady, frozen, onVisibleSampleSelectionChange]);
+  useEffect(()=>{
+    const next=(JSON.parse(initialSampleSignature) as number[]).filter(index=>index>=0&&index<initialSelectionLength);
+    // Bootstrap persisted copies once. After that, only a receipt for this
+    // editor's source can confirm a local upload.
+    if (!frozen && (!sampleEnabled || bootstrappedSamples.current)) return;
+    if (!frozen) bootstrappedSamples.current=true;
+    confirmedSampleIndices.current=next;
+    sampleIndicesRef.current=next;
+    setSampleIndices(next);
+    if (!frozen) {
+      sampleRowsRef.current=Object.fromEntries(next.map(index=>[index,{progress:100,uploaded:true,error:null}]));
+      setSampleRows(sampleRowsRef.current);
+    }
+  },[initialSampleSignature,initialSelectionLength,frozen,sampleEnabled]);
   useEffect(()=>{
     const previous=sourceVersionRef.current;sourceVersionRef.current=sourceVersion;
     if(previous===undefined||sourceVersion===undefined||previous===sourceVersion)return;
@@ -298,17 +319,34 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
       ? current.filter((item) => objectIdentity(item) !== objectIdentity(object))
       : current.length < MAX_SELECTION_FILES ? [...current, object] : current);
   };
-  const rollbackSampleIndices=()=>{const confirmed=[...confirmedSampleIndices.current];sampleIndicesRef.current=confirmed;setSampleIndices(confirmed);if (!frozen) setSampleRows(rows=>Object.fromEntries(Object.entries(rows).filter(([index])=>confirmed.includes(Number(index)))));};
-  const saveSampleIndices=async(indices:number[])=>{
-    const save=saveSampleSelectionRef.current;if(!save)return;
+  const rollbackSampleIndices=()=>{
+    const confirmed=[...confirmedSampleIndices.current];
+    sampleIndicesRef.current=confirmed;
+    setSampleIndices(confirmed);
+    if (!frozen) {
+      sampleRowsRef.current=Object.fromEntries(Object.entries(sampleRowsRef.current).filter(([index])=>confirmed.includes(Number(index))));
+      setSampleRows(sampleRowsRef.current);
+    }
+  };
+  const setSampleRow=(index:number,row:SampleRow)=>{
+    sampleRowsRef.current={...sampleRowsRef.current,[index]:row};
+    setSampleRows(sampleRowsRef.current);
+  };
+  const saveSampleIndices=async(indices:number[],save=saveSampleSelectionRef.current,uploadAttempt?:symbol)=>{
+    if(!save)return false;
+    const scope=sampleScopeRef.current;
     setSampleError(null);
     try {
-      await (draftId && !amendment ? save(indices, draftId) : save(indices));
-      if (amendment) confirmedSampleIndices.current = indices;
+      if (uploadAttempt) await save(indices,draftId,uploadAttempt);
+      else if (draftId && !amendment) await save(indices,draftId);
+      else await save(indices);
+      if (!amendment && (!mounted.current || sampleScopeRef.current!==scope)) return false;
+      confirmedSampleIndices.current = indices;
       setSampleSaveDeferred(false);
+      return true;
     }
     catch (failure) {
-      if (mounted.current) {
+      if (mounted.current && (amendment || sampleScopeRef.current===scope)) {
         const code = sampleAmendmentErrorCode(failure);
         // The draft endpoint uses the same conflict response for an unresolved
         // set and a concurrent edit. Keep the local choices, with review
@@ -388,30 +426,51 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
     setSampleError(null);setSampleIndices(next);
     if (amendment && (sampleRowsRef.current[index]?.uploaded || confirmedSampleIndices.current.includes(index))) {
       saveAmendmentSelection(next);
+    } else if (!amendment) {
+      setSampleRow(index,{progress:0,uploaded:false,error:null});
     } else {
       setSampleRows(rows=>({...rows,[index]:{progress:0,uploaded:false,error:null}}));
     }
   };
   const uploadSample=async(index:number,file:File)=>{
     const uploadEpoch=sourceVersionRef.current;
-    if(uploadEpoch===undefined || sampleBusyRef.current)return;
+    if(uploadEpoch===undefined || sampleBusyRef.current || (!amendment && sampleRowsRef.current[index]?.pendingUpload))return;
+    const scope=sampleScopeRef.current;
+    const save=saveSampleSelectionRef.current;
+    const pendingUpload=amendment?undefined:Symbol();
+    const ordinaryUploadCurrent=()=>sampleScopeRef.current===scope && sampleRowsRef.current[index]?.pendingUpload===pendingUpload;
     const previouslySaved = !!sampleRowsRef.current[index]?.uploaded;
     setAmendmentBusy(true);
-    setSampleRows(rows=>({...rows,[index]:{progress:0,uploaded:false,error:null}}));
+    if (amendment) setSampleRows(rows=>({...rows,[index]:{progress:0,uploaded:false,error:null}}));
+    else setSampleRow(index,{progress:0,uploaded:false,error:null,pendingUpload});
     let uploadConfirmed = false;
     try{
       await uploadWorkspaceSample(connection.id,uploadEpoch,index,file,createIdempotencyKey('sample-upload'),(loaded,total)=>{
-        if(mounted.current&&sourceVersionRef.current===uploadEpoch)setSampleRows(rows=>({...rows,[index]:{...rows[index],progress:total?Math.min(100,Math.round(loaded/total*100)):0}}));
+        if(!mounted.current||sourceVersionRef.current!==uploadEpoch)return;
+        const progress=total?Math.min(100,Math.round(loaded/total*100)):0;
+        if (amendment) setSampleRows(rows=>({...rows,[index]:{...rows[index],progress}}));
+        else if (ordinaryUploadCurrent()) setSampleRow(index,{...sampleRowsRef.current[index],progress});
       }, amendment?.draftId ?? draftId);
       uploadConfirmed = true;
       if(!mounted.current||sourceVersionRef.current!==uploadEpoch)return;
-      await amendment?.onUploaded(index);
-      if(!mounted.current)return;
-      const uploaded={progress:100,uploaded:true,error:null};sampleRowsRef.current={...sampleRowsRef.current,[index]:uploaded};setSampleRows(sampleRowsRef.current);
+      if (!amendment && (!ordinaryUploadCurrent() || !sampleIndicesRef.current.includes(index))) return;
+      if (amendment) {
+        await amendment.onUploaded(index);
+        if(!mounted.current)return;
+      }
+      const uploaded={progress:100,uploaded:true,error:null};
+      setSampleRow(index,{...uploaded,pendingUpload});
       const persisted=persistableSampleIndices(sampleIndicesRef.current).sort((a,b)=>a-b);
-      await saveSampleIndices(persisted);
+      const saved=await (amendment ? saveSampleIndices(persisted) : saveSampleIndices(persisted,save,pendingUpload));
+      if (!amendment && saved && mounted.current && ordinaryUploadCurrent() && sampleIndicesRef.current.includes(index))
+        setSampleRow(index,uploaded);
     }catch(failure){
       if(!mounted.current||sourceVersionRef.current!==uploadEpoch)return;
+      if (!amendment && !ordinaryUploadCurrent()) return;
+      if (!amendment && uploadConfirmed) {
+        setSampleRow(index,{progress:0,uploaded:false,error:null});
+        return;
+      }
       const response = axios.isAxiosError(failure) ? failure.response : undefined;
       const detail = response?.data?.detail;
       const refusal = sampleUploadRefusal(detail);
@@ -428,6 +487,7 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
         return;
       }
       if (!amendment && !removed && uploadNotFound && detail !== 'Sample source not found') {
+        setSampleRow(index,{progress:0,uploaded:false,error:null});
         setSampleError('Sample uploads are not enabled here yet. Your selected files are saved privately. Continue preparing your listing without a sample.');return;
       }
       if (!amendment) {
@@ -456,10 +516,14 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
         copy += ' Reload sample draft before continuing.';
         amendment.onUploadNeedsReload(index);
       }
-      setSampleRows(rows=>({...rows,[index]:{progress:0,uploaded:frozen && previouslySaved && !needsReload,error:copy}}));
+      const failed={progress:0,uploaded:frozen && previouslySaved && !needsReload,error:copy};
+      if (amendment) setSampleRows(rows=>({...rows,[index]:failed}));
+      else setSampleRow(index,failed);
     } finally { if (mounted.current) setAmendmentBusy(false); }
 
   };
+  const nextBlocked=resolving||savingSelection||selected.length===0||
+    (selectionSnapshot===savedSelection&&(!ordinarySamplesReady||flow?.samplesBlocked));
   return (
     <div className="overflow-hidden rounded-xl border border-gray-200 bg-white">
       <div className="flex flex-wrap items-center justify-between gap-4 border-b border-gray-200 p-5">
@@ -474,12 +538,15 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
       </div>}
       {sampleEnabled && <section aria-label="Workspace sample files" className="border-b border-gray-200 bg-indigo-50/40 p-5 space-y-2"><h3 className="font-semibold text-gray-900">Workspace sample files</h3><p className="text-sm text-gray-700">Tick up to {sampleLimits.max_files} saved objects, then {frozen ? 'use an existing file if available or upload a local copy.' : 'upload a local copy of each one.'} Each file can be up to {formatBytes(sampleLimits.max_file_bytes)} and all sample files together can be up to {formatBytes(sampleLimits.max_total_bytes)}.</p><p className="text-xs text-gray-600">These are the documented sample limits. Only the basename, size and sample status become public.</p>{sampleSaveDeferred && <p role="status" className="text-sm text-gray-700">Your sample choices are unsaved. Remove or upload any unavailable copies, or reload the draft to check for saved changes.</p>}{sampleError&&<p role="alert" className="text-sm text-red-800">{sampleError}{sampleAlreadyPublished&&<> <StartAnotherListingAction/></>}</p>}</section>}
       {error && <div role="alert" className="m-5 rounded-lg bg-red-50 p-4 text-sm text-red-800">Files could not be loaded. Check that the connection is still available.<button type="button" disabled={loading} onClick={() => cursor ? void loadMore() : setRetry((value) => value + 1)} className={`${buttonClass} ml-3`}>Try again</button></div>}
-      {filtered.length > 0 && <div className="overflow-x-auto"><table className="w-full text-left text-sm"><caption className="sr-only">Files in the selected storage connection</caption><thead className="bg-gray-50 text-xs text-gray-500"><tr><th scope="col" className="px-5 py-3">File</th><th scope="col" className="px-5 py-3">Format</th><th scope="col" className="px-5 py-3 text-right">Size</th>{sampleEnabled&&<th scope="col" className="px-5 py-3">Free sample</th>}</tr></thead><tbody className="divide-y divide-gray-100">{filtered.map((object) => {const sampleIndex=sampleIndexByIdentity.get(objectIdentity(object));const row=sampleIndex===undefined?undefined:sampleRows[sampleIndex];const sampleName=object.key.split('/').filter(Boolean).at(-1)??`File ${(sampleIndex??0)+1}`;return <tr key={objectIdentity(object)}><th scope="row" className="max-w-md break-all px-5 py-4 font-medium text-gray-900">{frozen ? object.key : <label className="flex items-start gap-3"><input type="checkbox" aria-label={`Select ${object.key}`} disabled={resolving || (selected.length >= MAX_SELECTION_FILES && !selectedIdentities.has(objectIdentity(object)))} checked={selectedIdentities.has(objectIdentity(object))} onChange={() => toggleSelection(object)} className="mt-0.5 h-4 w-4 shrink-0 accent-[#3F51B5]" /><span>{object.key}</span></label>}</th><td className="px-5 py-4 text-xs uppercase text-gray-600">{objectFormatLabel(object)}</td><td className="whitespace-nowrap px-5 py-4 text-right text-gray-600">{formatBytes(object.size)}</td>{sampleEnabled&&<td className="px-5 py-4">{sampleIndex===undefined?<span className="text-xs text-gray-500">Save this object first</span>:<div className="space-y-2"><label className="flex gap-2"><input type="checkbox" aria-label={`Offer ${sampleName} (file ${sampleIndex+1}) as free sample`} checked={sampleIndices.includes(sampleIndex)} disabled={sampleBusy} onChange={()=>toggleSample(sampleIndex)}/><span>Select</span></label>{sampleIndices.includes(sampleIndex)&&<><label className="block text-xs text-indigo-700">{row?.uploaded ? (frozen ? 'Replace sample copy' : 'Replace uploaded copy') : 'Upload local copy'}<input type="file" disabled={sampleBusy} aria-label={`Upload sample ${sampleName} (file ${sampleIndex+1})`} className="block max-w-56 text-xs" onChange={event=>{const file=event.target.files?.[0];event.target.value='';if(file)void uploadSample(sampleIndex,file);}}/></label>
+      {filtered.length > 0 && <div className="overflow-x-auto"><table className="w-full text-left text-sm"><caption className="sr-only">Files in the selected storage connection</caption><thead className="bg-gray-50 text-xs text-gray-500"><tr><th scope="col" className="px-5 py-3">File</th><th scope="col" className="px-5 py-3">Format</th><th scope="col" className="px-5 py-3 text-right">Size</th>{sampleEnabled&&<th scope="col" className="px-5 py-3">Free sample</th>}</tr></thead><tbody className="divide-y divide-gray-100">{filtered.map((object) => {const sampleIndex=sampleIndexByIdentity.get(objectIdentity(object));const row=sampleIndex===undefined?undefined:sampleRows[sampleIndex];const sampleName=object.key.split('/').filter(Boolean).at(-1)??`File ${(sampleIndex??0)+1}`;return <tr key={objectIdentity(object)}><th scope="row" className="max-w-md break-all px-5 py-4 font-medium text-gray-900">{frozen ? object.key : <label className="flex items-start gap-3"><input type="checkbox" aria-label={`Select ${object.key}`} disabled={resolving || (selected.length >= MAX_SELECTION_FILES && !selectedIdentities.has(objectIdentity(object)))} checked={selectedIdentities.has(objectIdentity(object))} onChange={() => toggleSelection(object)} className="mt-0.5 h-4 w-4 shrink-0 accent-[#3F51B5]" /><span>{object.key}</span></label>}</th><td className="px-5 py-4 text-xs uppercase text-gray-600">{objectFormatLabel(object)}</td><td className="whitespace-nowrap px-5 py-4 text-right text-gray-600">{formatBytes(object.size)}</td>{sampleEnabled&&<td className="px-5 py-4">{sampleIndex===undefined?<span className="text-xs text-gray-500">Save this object first</span>:<div className="space-y-2"><label className="flex gap-2"><input type="checkbox" aria-label={`Offer ${sampleName} (file ${sampleIndex+1}) as free sample`} checked={sampleIndices.includes(sampleIndex)} disabled={sampleBusy} onChange={()=>toggleSample(sampleIndex)}/><span>Select</span></label>{sampleIndices.includes(sampleIndex)&&<><label className="block text-xs text-indigo-700">{row?.uploaded && !row.pendingUpload ? (frozen ? 'Replace sample copy' : 'Replace uploaded copy') : 'Upload local copy'}<input type="file" disabled={sampleBusy || !!row?.pendingUpload} aria-label={`Upload sample ${sampleName} (file ${sampleIndex+1})`} className="block max-w-56 text-xs" onChange={event=>{const file=event.target.files?.[0];event.target.value='';if(file)void uploadSample(sampleIndex,file);}}/></label>
         {amendment && !row?.uploaded && !confirmedSampleIndices.current.includes(sampleIndex) &&
           <button type="button" className={buttonClass} disabled={sampleBusy}
             aria-label={`Use existing file for ${sampleName} (file ${sampleIndex+1})`}
             onClick={() => void selectExistingSample(sampleIndex)}>Use existing file</button>}
-        {row&&row.progress>0&&<progress aria-label={`Upload progress ${sampleName} (file ${sampleIndex+1})`} value={row.progress} max={100}>{row.progress}%</progress>}{row?.uploaded&&<p role="status" className="text-xs text-green-800">{frozen ? 'Selected for review.' : 'Uploaded and saved for review.'}</p>}{row?.error&&<p role="alert" className="text-xs text-red-800">{row.error}</p>}</>}</div>}</td>}</tr>;})}</tbody></table></div>}
+        {row&&row.progress>0&&<progress aria-label={`Upload progress ${sampleName} (file ${sampleIndex+1})`} value={row.progress} max={100}>{row.progress}%</progress>}{row?.uploaded&&!row.pendingUpload&&<p role="status" className="text-xs text-green-800">{frozen ? 'Selected for review.' : 'Uploaded and saved for review.'}</p>}
+        {!frozen&&row?.pendingUpload&&<p role="status" className="text-xs text-gray-700">{row.uploaded ? 'Saving sample choice…' : 'Uploading local copy…'}</p>}
+        {!frozen&&!row?.pendingUpload&&!row?.uploaded&&<p className="text-xs text-gray-700">Upload a local copy or untick this sample to continue.</p>}
+        {row?.error&&<p role="alert" className="text-xs text-red-800">{row.error}</p>}</>}</div>}</td>}</tr>;})}</tbody></table></div>}
       {!loading && !error && filtered.length === 0 && <p className="p-8 text-center text-sm text-gray-500">{query ? 'No loaded files match your search.' : 'No files found in this connected folder.'}</p>}
       {loading && <p role="status" className="p-5 text-sm text-gray-600">Loading files…</p>}
       {cursor && !error && <div className="border-t border-gray-200 p-4 text-center"><button type="button" disabled={loading} onClick={loadMore} className={buttonClass}>Load more files</button></div>}
@@ -499,11 +566,12 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
         <div className="flex flex-wrap items-center justify-between gap-3"><p role="status" className="text-sm font-medium text-gray-900">{selected.length} {selected.length === 1 ? 'file' : 'files'} selected · {formatBytes(selectionBytes)}</p>{selected.length > 0 && <button type="button" disabled={resolving} onClick={() => {setSelected([]);setSelectedFolders([]);setConfirmation(null);}} className={buttonClass}>Clear selection</button>}</div>
         {onSaveSelection ? <div className="mt-3 space-y-3">{selectionSnapshot !== savedSelection && <button type="button" disabled={resolving || savingSelection || selected.length === 0 || selectionSnapshot === savedSelection} onClick={() => setConfirmation(selectionSnapshot)} className={buttonClass}>{savingSelection ? 'Saving selection…' : 'Save selected files'}</button>}<p role="status" className="text-sm text-gray-600">{selectionSnapshot === savedSelection && selected.length > 0 ? 'File selection saved to your account.' : selected.length===0 ? savedSelection!=='[]' ? 'Your saved file selection remains in your account. Choose files to replace it.' : 'Choose at least one file before saving a selection.' : 'Your file choices have not been saved.'} Saving does not publish or analyze your data.</p>{selected.length > 0 && <ul aria-label="Selected files" className="space-y-1 text-xs text-gray-600">{selected.slice(selectionPage*50,(selectionPage+1)*50).map(item => <li key={objectIdentity(item)} className="break-all">{item.key}</li>)}</ul>}{selected.length>50 && <div className="flex items-center gap-3 text-xs text-gray-600" aria-label="Selected file preview pages"><button type="button" className={buttonClass} disabled={selectionPage===0} onClick={()=>setSelectionPage(page=>page-1)}>Previous selected files</button><span>Showing {selectionPage*50+1}–{Math.min((selectionPage+1)*50,selected.length)} of {selected.length.toLocaleString('en')}</span><button type="button" className={buttonClass} disabled={(selectionPage+1)*50>=selected.length} onClick={()=>setSelectionPage(page=>page+1)}>Next selected files</button></div>}{selectionError && <p role="alert" className="text-sm text-red-800">{selectionError}{reloadRequired&&<> <button type="button" className="underline" onClick={()=>window.location.reload()}>Reload current draft</button></>}{alreadyPublished&&<> <StartAnotherListingAction/></>}</p>}<p className="text-xs text-gray-600">Choose files, folders, or both, up to 50,000 files per selection. Folder choices include subfolders. Files added later require a new selection and confirmation. Your file choices are saved privately; the files stay in your cloud account.</p></div> : <p className="mt-2 text-xs leading-5 text-gray-600">Choosing files does not read or analyze their contents. Your selection stays when you switch Workspace sections. Changing the storage connection, reloading, or leaving the Workspace clears it. To save files to a listing, open Describe and price.</p>}
       </div>}
-      {flow&&onSaveSelection&&<div className="p-5"><button type="button" disabled={resolving||savingSelection||selected.length===0||(selectionSnapshot===savedSelection&&flow.samplesBlocked)} onClick={async()=>{
+      {flow&&onSaveSelection&&<div className="p-5"><button type="button" disabled={nextBlocked} onClick={async()=>{
+        if(nextBlocked)return;
         if(selectionSnapshot!==savedSelection){if(!await saveSelection(true))return;}
         flow.navigate(flow.licensesEnabled?'license':'listing');
       }} className="rounded-lg bg-indigo-700 px-4 py-2 text-sm font-semibold text-white">Next: {flow.licensesEnabled?'Choose a licence':'Describe and price'} →</button>
-      {(resolving||savingSelection||selected.length===0||(selectionSnapshot===savedSelection&&flow.samplesBlocked))&&<p className="mt-2 text-sm text-amber-900">{resolving||savingSelection?'Wait for your file selection to finish saving.':selected.length===0?'Choose at least one file before continuing.':'Finish saving your sample choice or clear it before continuing.'}</p>}</div>}
+      {nextBlocked&&<p className="mt-2 text-sm text-amber-900">{resolving||savingSelection?'Wait for your file selection to finish saving.':selected.length===0?'Choose at least one file before continuing.':'Finish saving your sample choice or clear it before continuing.'}</p>}</div>}
     </div>
   );
 }

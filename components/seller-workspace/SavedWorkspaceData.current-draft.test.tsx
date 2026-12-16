@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import {cleanup,fireEvent,render,screen,waitFor} from '@testing-library/react';
+import {act,cleanup,fireEvent,render,screen,waitFor,within} from '@testing-library/react';
 import {afterEach,beforeEach,expect,it,vi} from 'vitest';
 import {AxiosError,type AxiosAdapter} from 'axios';
 import {api} from '@/api/client';
@@ -11,9 +11,11 @@ import {categoryRows,guidedCapabilities,guidedConnection,guidedObjects} from '@/
 import {SellerListingDraftProvider,resetSellerListingDraftOwnerForTests,useSellerListingDraft} from './SellerListingDraftStore';
 import SavedWorkspaceData from './SavedWorkspaceData';
 import {GuidedListingFlow} from './GuidedListingFlow';
+import {uploadWorkspaceSample} from '@/api/sellerWorkspace';
 vi.mock('@/api/capabilities',()=>({getCapabilities:vi.fn(async()=>({}))}));
 
 vi.mock('@/api/sellerWorkspace',async original=>({...await original<typeof import('@/api/sellerWorkspace')>(),
+  uploadWorkspaceSample:vi.fn(),
   listWorkspaceObjects:vi.fn(async()=>({objects:[...guidedObjects,{...guidedObjects[0],key:'weekly/extra.csv'}],next_cursor:null}))}));
 const a='00000000-0000-4000-8000-000000000001';
 const b='00000000-0000-4000-8000-000000000002';
@@ -33,6 +35,7 @@ function backend(){
   let beforeSourceRead:((id:string|null)=>void)|undefined;
   let afterSourceSave:(()=>void)|undefined;
   let readDraft:(()=>Promise<SavedListingDraft|null>)|undefined;
+  let saveDraft:((draft:SavedListingDraft)=>Promise<SavedListingDraft>)|undefined;
   const sourceReads:Array<string|null>=[];
   const writes:Array<Record<string,unknown>>=[];
   let current:string|null=null;
@@ -56,7 +59,11 @@ function backend(){
       const body=JSON.parse(config.data);writes.push(body);
       if(config.url?.endsWith('/listing-draft')){
         expect(body.draft_id).toBeUndefined();
-        const row=current?drafts.get(current)!:createOrdinary(a);row.content=body.content;data={draft:row};
+        const row=current?drafts.get(current)!:createOrdinary(a);
+        const next={...row,version:body.expected_version+1,content:body.content};
+        const saved=saveDraft?await saveDraft(next):next;
+        if(saved===next && row.draft_id)drafts.set(row.draft_id,next);
+        data={draft:saved};
       }else if(config.url?.endsWith('/listing-source')){
         const conflict=(code:string,message:string):never=>{throw new AxiosError('conflict','ERR_BAD_REQUEST',config,undefined,
           {status:409,statusText:'Conflict',headers:{},config,data:{detail:{code,message}}});};
@@ -81,7 +88,7 @@ function backend(){
     return {data,status:200,statusText:'OK',headers:{},config};
   };
   api.defaults.adapter=adapter;nativeClient.defaults.adapter=adapter;
-  return {drafts,sources,writes,sourceReads,createOrdinary,onSourceSave:(callback:()=>void)=>{afterSourceSave=callback;},onDraftRead:(callback:()=>Promise<SavedListingDraft|null>)=>{readDraft=callback;},onSourceRead:(callback:(id:string|null)=>void)=>{beforeSourceRead=callback;},get draftReads(){return draftReads;},loseNextResponse:()=>{loseResponse=true;}};
+  return {drafts,sources,writes,sourceReads,createOrdinary,onSourceSave:(callback:()=>void)=>{afterSourceSave=callback;},onDraftRead:(callback:()=>Promise<SavedListingDraft|null>)=>{readDraft=callback;},onDraftSave:(callback:typeof saveDraft)=>{saveDraft=callback;},onSourceRead:(callback:(id:string|null)=>void)=>{beforeSourceRead=callback;},get draftReads(){return draftReads;},loseNextResponse:()=>{loseResponse=true;}};
 }
 function DraftStatus(){const {draft,sampleIndices,selectionSavePending,selectionSaveFailed}=useSellerListingDraft();return <output data-testid="draft-id" data-sample-decision={draft?.content.sample_decision} data-sample-indices={JSON.stringify(sampleIndices)} data-samples-blocked={selectionSavePending||selectionSaveFailed}>{draft?.draft_id??"empty"}</output>;}
 function mount(enabled=true,guided=false,sampleCapability=false){
@@ -90,6 +97,128 @@ function mount(enabled=true,guided=false,sampleCapability=false){
 }
 async function select(){fireEvent.click(await screen.findByRole('checkbox',{name:'Select weekly/sales.csv'}));}
 function save(){fireEvent.click(screen.getByRole('button',{name:'Save selected files'}));fireEvent.click(screen.getByRole('button',{name:'Confirm selection'}));}
+
+const sampleSuccess='Uploaded and saved for review.';
+const sampleCheckbox=()=>screen.findByRole<HTMLInputElement>('checkbox',{name:'Offer sales.csv (file 1) as free sample'});
+const sampleNext=()=>within(screen.getByRole('region',{name:'Choose your files'}))
+  .getByRole<HTMLButtonElement>('button',{name:'Next: Describe and price →'});
+function mountSampleEditor(persisted:boolean){
+  const model=backend();
+  const draft=model.createOrdinary(a);
+  draft.content={...draft.content,sample_decision:persisted?'member_files':'none',sample_object_indices:persisted?[0]:[]};
+  model.sources.set(a,{version:2,connection_current:true,content:{
+    connection_id:guidedConnection.id,connection_version:guidedConnection.version,version_mode:'current',objects:guidedObjects,
+  }});
+  vi.mocked(uploadWorkspaceSample).mockReset().mockResolvedValue({index:0,size:2048,sha256:'a'.repeat(64),binding:'size_only'});
+  mount(true,true,true);
+  return model;
+}
+function uploadSample(){
+  fireEvent.change(screen.getByLabelText('Upload sample sales.csv (file 1)'),{
+    target:{files:[new File([new Uint8Array(2048)],'sales.csv')]},
+  });
+}
+
+it.each([false,true])('waits for the matching ordinary selection PUT with a persisted copy=%s',async persisted=>{
+  const model=mountSampleEditor(persisted);
+  let confirm!:()=>void;
+  model.onDraftSave(next=>new Promise(resolve=>{confirm=()=>resolve(next);}));
+  const tick=await sampleCheckbox();
+  if(persisted){
+    expect(tick.checked).toBe(true);
+    expect(screen.getByText(sampleSuccess)).toBeTruthy();
+    expect(sampleNext().disabled).toBe(false);
+  }else fireEvent.click(tick);
+  uploadSample();
+  await screen.findByText('Saving sample choice…');
+  expect(model.writes).toHaveLength(1);
+  expect(model.writes[0]).toMatchObject({expected_version:1,content:{sample_decision:'member_files',sample_object_indices:[0]}});
+  expect(screen.queryByText(sampleSuccess)).toBeNull();
+  expect(sampleNext().disabled).toBe(true);
+  await act(async()=>confirm());
+  expect(await screen.findByText(sampleSuccess)).toBeTruthy();
+  await waitFor(()=>expect(sampleNext().disabled).toBe(false));
+});
+
+it.each(['indices','decision','draft','version','error'])('keeps an unconfirmed replacement from advancing after a %s response',async failure=>{
+  const model=mountSampleEditor(true);
+  model.onDraftSave(async next=>{
+    if(failure==='error')throw new Error('network');
+    if(failure==='draft')return {...next,draft_id:b};
+    if(failure==='version')return {...next,version:next.version-1};
+    if(failure==='decision')return {...next,content:{...next.content,sample_decision:'none'}};
+    return {...next,content:{...next.content,sample_object_indices:[1]}};
+  });
+  const tick=await sampleCheckbox();
+  uploadSample();
+  expect(await screen.findByText(/Your sample choice could not be saved/)).toBeTruthy();
+  expect(tick.checked).toBe(true);
+  expect(screen.getByTestId('draft-id').textContent).toBe(a);
+  expect(screen.queryByText(sampleSuccess)).toBeNull();
+  expect(sampleNext().disabled).toBe(true);
+  expect(model.writes).toHaveLength(1);
+});
+
+it('requests a fresh selection receipt when retrying with a new upload after a lost response',async()=>{
+  const model=mountSampleEditor(true);
+  model.onDraftSave(async()=>{throw new Error('lost response');});
+  await sampleCheckbox();
+  uploadSample();
+  await screen.findByText(/Your sample choice could not be saved/);
+  model.onDraftSave(undefined);
+  uploadSample();
+  await screen.findByText(sampleSuccess);
+  expect(model.writes).toHaveLength(2);
+  expect(model.writes[1].expected_version).toBe(model.writes[0].expected_version);
+  expect(model.writes[1].request_id).not.toBe(model.writes[0].request_id);
+  await waitFor(()=>expect(sampleNext().disabled).toBe(false));
+});
+
+it('requires a new local copy or unticking after clearing and rechecking a saved sample',async()=>{
+  const model=mountSampleEditor(true);
+  const tick=await sampleCheckbox();
+  fireEvent.click(tick);
+  await waitFor(()=>expect(sampleNext().disabled).toBe(false));
+  expect(model.writes).toHaveLength(1);
+  expect(model.writes[0]).toMatchObject({content:{sample_decision:'none',sample_object_indices:[]}});
+
+  fireEvent.click(tick);
+  expect(screen.getByText('Upload a local copy or untick this sample to continue.')).toBeTruthy();
+  expect(screen.queryByText(sampleSuccess)).toBeNull();
+  expect(sampleNext().disabled).toBe(true);
+  expect(uploadWorkspaceSample).not.toHaveBeenCalled();
+  expect(model.writes).toHaveLength(1);
+  uploadSample();
+  expect(await screen.findByText(sampleSuccess)).toBeTruthy();
+  await waitFor(()=>expect(sampleNext().disabled).toBe(false));
+  expect(model.writes).toHaveLength(2);
+});
+
+it('ignores a matching sample receipt after the saved source changes',async()=>{
+  const model=mountSampleEditor(false);
+  let confirmSample!:()=>void;
+  let confirmClear!:()=>void;
+  model.onDraftSave(next=>new Promise(resolve=>{
+    if(next.content.sample_decision==='member_files')confirmSample=()=>resolve(next);
+    else confirmClear=()=>resolve(next);
+  }));
+  const tick=await sampleCheckbox();
+  fireEvent.click(tick);
+  uploadSample();
+  await screen.findByText('Saving sample choice…');
+  fireEvent.click(screen.getByRole('checkbox',{name:'Select weekly/extra.csv'}));
+  save();
+  await waitFor(()=>expect(tick.checked).toBe(false));
+
+  await act(async()=>confirmSample());
+  expect(screen.queryByText(sampleSuccess)).toBeNull();
+  expect(tick.checked).toBe(false);
+  expect(sampleNext().disabled).toBe(true);
+  expect(model.writes).toHaveLength(3);
+  expect(model.writes[2]).toMatchObject({expected_version:2,content:{sample_decision:'none',sample_object_indices:[]}});
+  await act(async()=>confirmClear());
+  expect(screen.queryByText(sampleSuccess)).toBeNull();
+});
 
 it('saves an uncontended first selection with an explicit null current-draft precondition',async()=>{
   const model=backend();mount();await select();save();

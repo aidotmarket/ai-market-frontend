@@ -193,7 +193,7 @@ describe('Seller data browser', () => {
     fireEvent.change(screen.getByLabelText(/Upload sample one.csv/),{target:{files:[file]}});
     expect(await screen.findByText('Uploaded and saved for review.')).toBeTruthy();
     expect(api.uploadWorkspaceSample).toHaveBeenCalledWith(connection.id,3,0,file,'synthetic-cancel-key',expect.any(Function),draftId);
-    expect(saveSamples).toHaveBeenCalledExactlyOnceWith([0],...(draftId?[draftId]:[]));
+    expect(saveSamples).toHaveBeenCalledExactlyOnceWith([0],draftId,expect.any(Symbol));
     expect(screen.getByRole('progressbar').getAttribute('value')).toBe('100');
   });
 
