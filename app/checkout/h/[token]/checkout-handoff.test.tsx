@@ -35,6 +35,7 @@ const license = { code: 'standard' as const, version: '1.0', params: { ai_traini
 const handoff: CheckoutHandoff = { handoff_id: 'handoff', listing_id: 'listing', version_id: 'version', status: 'open',
   expires_at: '2099-01-01T00:00:00Z', price_cents: 1200, currency: 'USD', license_sha256: license.sha256,
   covenant_sha256: license.covenant_sha256, rider_sha256: null, held_agreement: null };
+const expiredOpen = { ...handoff, expires_at: '2000-01-01T00:00:00Z' };
 const listing = { id: 'listing', slug: 'listing-slug', title: 'Example data', purchasable: true, purchase_hold_reason: null,
   pricing: { price: 12, pricing_type: 'one_time' }, license } as unknown as ListingDetail;
 const held = syntheticHeldAgreement();
@@ -111,8 +112,100 @@ it.each(['expired', 'superseded'] as const)('blocks %s without loading a listing
   expect(mocks.listing).not.toHaveBeenCalled(); expect(mocks.buy).not.toHaveBeenCalled();
 });
 it('blocks an expired open link', async () => {
-  mocks.get.mockResolvedValue({ ...handoff, expires_at: '2000-01-01T00:00:00Z' }); render(<CheckoutHandoffReview />);
-  await screen.findByText('Checkout link expired or replaced'); expect(mocks.buy).not.toHaveBeenCalled();
+  vi.useFakeTimers();
+  mocks.get.mockResolvedValue(expiredOpen);
+  await act(async () => { render(<CheckoutHandoffReview />); });
+  expect(screen.getByText('Checkout link expired or replaced')).toBeTruthy();
+  await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+  expect(mocks.get).toHaveBeenCalledTimes(2);
+  expect(mocks.listing).not.toHaveBeenCalled();
+  expect(mocks.buy).not.toHaveBeenCalled();
+  expect(mocks.create).not.toHaveBeenCalled();
+});
+it.each(['provider_unknown', 'finalised'] as const)('rechecks an initially expired open handoff and shows consumed %s', async checkout_status => {
+  mocks.realBuy = true;
+  saveHeldReplay();
+  const saved = sessionStorage.getItem(replayKey());
+  const checkout_url = 'https://checkout.stripe.com/c/pay/synthetic';
+  mocks.get.mockResolvedValueOnce(expiredOpen).mockResolvedValueOnce({ ...expiredOpen, status: 'consumed',
+    checkout_status, held_agreement: held, checkout_url, order_id: 'order' });
+  await act(async () => { render(<CheckoutHandoffReview />); });
+  expect(screen.getByRole('link', { name: 'View order' })).toBeTruthy();
+  if (checkout_status === 'provider_unknown') {
+    expect(screen.getByRole('button', { name: 'Check checkout status' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Retry checkout' })).toBeTruthy();
+    expect(screen.queryByRole('link', { name: 'Continue to payment' })).toBeNull();
+    expect(sessionStorage.getItem(replayKey())).toBe(saved);
+  } else {
+    expect(screen.getByRole('link', { name: 'Continue to payment' }).getAttribute('href')).toBe(checkout_url);
+    expect(screen.queryByRole('button', { name: 'Retry checkout' })).toBeNull();
+    expect(sessionStorage.getItem(replayKey())).toBeNull();
+  }
+  expect(mocks.get.mock.calls).toEqual([[mocks.token], [mocks.token]]);
+  expect(mocks.listing).not.toHaveBeenCalled();
+  expect(screen.queryByRole('button', { name: 'Accept and continue to payment' })).toBeNull();
+  expect(screen.queryByText('Checkout link expired or replaced')).toBeNull();
+  expect(mocks.create).not.toHaveBeenCalled();
+});
+it.each(['network failure', 'mismatched handoff'] as const)('retains the claim and retries an expired open handoff after %s', async failure => {
+  vi.useFakeTimers();
+  mocks.realBuy = true;
+  saveHeldReplay();
+  const saved = sessionStorage.getItem(replayKey());
+  const consumed = { ...expiredOpen, status: 'consumed', checkout_status: 'provider_unknown', held_agreement: held };
+  mocks.get.mockResolvedValueOnce(expiredOpen);
+  if (failure === 'network failure') mocks.get.mockRejectedValueOnce(new AxiosError('temporarily offline', 'ERR_NETWORK'));
+  else mocks.get.mockResolvedValueOnce({ ...consumed, handoff_id: 'another-handoff', checkout_status: 'finalised' });
+  mocks.get.mockResolvedValueOnce(consumed);
+  await act(async () => { render(<CheckoutHandoffReview />); });
+  expect(screen.getByRole('alert').textContent).toContain('Could not check checkout status');
+  expect(screen.queryByText('Checkout link expired or replaced')).toBeNull();
+  expect(sessionStorage.getItem(replayKey())).toBe(saved);
+  expect(mocks.buy).not.toHaveBeenCalled();
+  await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+  expect(mocks.get).toHaveBeenCalledTimes(2);
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Check checkout status' })); });
+  expect(screen.getByRole('button', { name: 'Retry checkout' })).toBeTruthy();
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(sessionStorage.getItem(replayKey())).toBe(saved);
+  expect(mocks.get).toHaveBeenCalledTimes(3);
+  expect(screen.queryByRole('button', { name: 'Accept and continue to payment' })).toBeNull();
+  expect(mocks.listing).not.toHaveBeenCalled();
+  expect(mocks.create).not.toHaveBeenCalled();
+});
+it('ignores a finalised expiry recheck from a previous session', async () => {
+  mocks.realBuy = true;
+  saveHeldReplay();
+  const saved = sessionStorage.getItem(replayKey());
+  let resolveRecheck!: (response: CheckoutHandoff) => void;
+  const pending = new Promise<CheckoutHandoff>(resolve => { resolveRecheck = resolve; });
+  const consumed = { ...expiredOpen, status: 'consumed', held_agreement: held } as const;
+  mocks.get.mockResolvedValueOnce(expiredOpen).mockReturnValueOnce(pending)
+    .mockResolvedValueOnce({ ...consumed, checkout_status: 'provider_unknown' });
+  const view = await act(async () => render(<CheckoutHandoffReview />));
+  expect(screen.getByText('Checking checkout status…')).toBeTruthy();
+  expect(mocks.buy).not.toHaveBeenCalled();
+  mocks.auth.token = 'new-session';
+  await act(async () => { view.rerender(<CheckoutHandoffReview />); });
+  await act(async () => { resolveRecheck({ ...consumed, checkout_status: 'finalised', checkout_url: 'https://checkout.stripe.com/c/pay/synthetic' }); });
+  expect(screen.getByRole('button', { name: 'Retry checkout' })).toBeTruthy();
+  expect(screen.queryByRole('link', { name: 'Continue to payment' })).toBeNull();
+  expect(sessionStorage.getItem(replayKey())).toBe(saved);
+  expect(mocks.get).toHaveBeenCalledTimes(3);
+  expect(mocks.create).not.toHaveBeenCalled();
+});
+it('rechecks when the handoff expires before the timer can be installed', async () => {
+  vi.useFakeTimers();
+  const deadline = Date.now() + 1000;
+  const expiring = { ...handoff, expires_at: new Date(deadline).toISOString() };
+  mocks.get.mockResolvedValueOnce(expiring)
+    .mockResolvedValueOnce({ ...expiring, status: 'consumed', checkout_status: 'provider_unknown' });
+  mocks.buy.mockImplementationOnce(() => { vi.setSystemTime(deadline); });
+  await act(async () => { render(<CheckoutHandoffReview />); });
+  expect(screen.getByRole('button', { name: 'Check checkout status' })).toBeTruthy();
+  expect(screen.queryByText('Checkout link expired or replaced')).toBeNull();
+  expect(mocks.get).toHaveBeenCalledTimes(2);
+  expect(mocks.create).not.toHaveBeenCalled();
 });
 it('removes the purchase form when the displayed handoff expires', async () => {
   vi.useFakeTimers(); mocks.get.mockResolvedValue({ ...handoff, expires_at: new Date(Date.now() + 1000).toISOString() });

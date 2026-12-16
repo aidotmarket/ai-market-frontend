@@ -22,13 +22,12 @@ export default function CheckoutHandoffReview() {
   const valid = validHandoffToken(token);
   const sessionGeneration = useSessionGeneration(accessToken);
   const identity = `${user?.id || ''}:${sessionGeneration}:${token}`;
-  const [review, setReview] = useState<{ identity: string; reload: number; handoff: CheckoutHandoff; listing: ListingDetail | null } | null>(null);
+  const [review, setReview] = useState<{ identity: string; reload: number; handoff: CheckoutHandoff; listing: ListingDetail | null; expiryChecked: boolean } | null>(null);
   const lastInspection = useRef<{ identity: string; handoff: CheckoutHandoff } | null>(null);
   const [error, setError] = useState<{ identity: string; cause: unknown } | null>(null);
   const [reload, setReload] = useState(0);
   const [expiryCheck, setExpiryCheck] = useState<string | null>(null);
   const [purchaseStarted, setPurchaseStarted] = useState<string | null>(null);
-  const [now, setNow] = useState(() => Date.now());
   const refreshReview = () => {
     setError(null);
     setReload(value => value + 1);
@@ -38,27 +37,45 @@ export default function CheckoutHandoffReview() {
     let active = true;
     setReview(previous => previous?.identity === identity ? previous : null);
     setError(null);
+    const previous = lastInspection.current?.identity === identity ? lastInspection.current.handoff : null;
+    const startedAt = Date.now();
     const inspect = async () => {
       const handoff = await getCheckoutHandoff(token);
-      const previous = lastInspection.current?.identity === identity ? lastInspection.current.handoff : null;
-      if (previous && (previous.handoff_id !== handoff.handoff_id || previous.listing_id !== handoff.listing_id
-        || previous.version_id !== handoff.version_id || (previous.status !== 'open' && handoff.status === 'open'))) {
+      if (!active) return handoff;
+      const last = lastInspection.current?.identity === identity ? lastInspection.current.handoff : null;
+      if (last && (last.handoff_id !== handoff.handoff_id || last.listing_id !== handoff.listing_id
+        || last.version_id !== handoff.version_id || (last.status !== 'open' && handoff.status === 'open'))) {
         throw new Error('INVALID_RESPONSE');
       }
+      lastInspection.current = { identity, handoff };
       return handoff;
     };
     // Inspection never accepts a licence or starts a purchase.
     inspect().then(async handoff => {
       if (!active) return;
-      let listing = handoff.status === 'open' && Date.parse(handoff.expires_at) > Date.now()
-        ? await getListing(encodeURIComponent(handoff.listing_id)) : null;
-      if (active && listing && Date.parse(handoff.expires_at) <= Date.now()) {
-        handoff = await inspect();
-        listing = null;
+      let listing: ListingDetail | null = null;
+      let expiryChecked = false;
+      if (handoff.status === 'open') {
+        const expiresAt = Date.parse(handoff.expires_at);
+        if (expiresAt > Date.now()) {
+          listing = await getListing(encodeURIComponent(handoff.listing_id)).catch(cause => {
+            if (expiresAt > Date.now()) throw cause;
+            return null;
+          });
+        }
+        if (!active) return;
+        expiryChecked = expiresAt <= Date.now();
+        if (expiryChecked) {
+          listing = null;
+          // A timer or retry can already have started after the known deadline.
+          if (previous?.status !== 'open' || previous.expires_at !== handoff.expires_at || startedAt < expiresAt) {
+            setExpiryCheck(identity);
+            handoff = await inspect();
+          }
+        }
       }
       if (active) {
-        lastInspection.current = { identity, handoff };
-        setNow(Date.now()); setReview({ identity, reload, handoff, listing });
+        setReview({ identity, reload, handoff, listing, expiryChecked });
         setExpiryCheck(null);
       }
     }).catch(cause => { if (active) setError({ identity, cause }); });
@@ -75,14 +92,15 @@ export default function CheckoutHandoffReview() {
     }
   }, [data, user, token]);
   useEffect(() => {
-    if (data?.handoff.status !== 'open' || checking) return;
+    if (data?.handoff.status !== 'open' || data.expiryChecked || checking) return;
     const remaining = Date.parse(data.handoff.expires_at) - Date.now();
-    if (remaining <= 0) return;
-    const timer = setTimeout(() => {
+    const checkExpiry = () => {
       // An open inspection may now be consumed. Its original expiry is not authoritative.
       setExpiryCheck(identity);
       setReload(value => value + 1);
-    }, Math.min(remaining, 2_147_483_647));
+    };
+    if (remaining <= 0) { checkExpiry(); return; }
+    const timer = setTimeout(checkExpiry, Math.min(remaining, 2_147_483_647));
     return () => clearTimeout(timer);
   }, [data, identity, checking]);
   const path = `/checkout/h/${token}`;
@@ -92,9 +110,9 @@ export default function CheckoutHandoffReview() {
   if (!enabled || !valid) content = <><h1>Checkout link unavailable</h1><p>Return to the listing to review checkout.</p></>;
   else if (!hydrated || isLoading) content = <p role="status">Loading checkout…</p>;
   else if (!user || !accessToken || status === 401) content = <><h1>Review checkout</h1><Link href={`/login?redirect=${encodeURIComponent(path)}`} prefetch={false}>Sign in to review checkout</Link></>;
-  else if (failure && (!data || status === 403 || status === 404)) content = <><h1>Checkout link unavailable</h1><p role="alert">{refusal?.message || 'Return to the listing or try again later.'}</p>
+  else if (failure && ((!data && expiryCheck !== identity) || status === 403 || status === 404)) content = <><h1>Checkout link unavailable</h1><p role="alert">{refusal?.message || 'Return to the listing or try again later.'}</p>
     {refusal?.webPath && <Link href={refusal.webPath} prefetch={refusal.webPath.startsWith('/listings/') ? false : undefined}>Review listing</Link>}</>;
-  else if (!data) content = <p role="status">Loading checkout…</p>;
+  else if (!data) content = expiryCheck === identity ? null : <p role="status">Loading checkout…</p>;
   else {
     const { handoff, listing } = data;
     if (handoff.status === 'consumed') {
@@ -113,7 +131,7 @@ export default function CheckoutHandoffReview() {
           <button type="button" onClick={refreshReview}>Refresh checkout review</button></div>}
         {finalised && validAgreement && paymentUrl(handoff.checkout_url) && <a href={handoff.checkout_url} rel="noreferrer" referrerPolicy="no-referrer">Continue to payment</a>}
         {handoff.order_id && <Link href={`/dashboard/orders/${encodeURIComponent(handoff.order_id)}`}>View order</Link>}</>;
-    } else if (handoff.status !== 'open' || Date.parse(handoff.expires_at) <= now || !listing) {
+    } else if (handoff.status !== 'open' || data.expiryChecked || !listing) {
       content = <><h1>Checkout link expired or replaced</h1><p>Return to the listing to start a new checkout.</p></>;
     } else {
       const license = isListingLicenseDetails(listing.license) ? listing.license : undefined;
