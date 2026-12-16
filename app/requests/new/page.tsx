@@ -8,14 +8,14 @@ import { useToast } from '@/components/Toast';
 import { createDataRequest } from '@/api/data-requests';
 import { ownerRequestHref } from '@/lib/buyer-request-publication';
 import { parseRequestCategories, REQUEST_CATEGORY_HINT } from '@/lib/marketplaceCategories';
-import { REQUEST_FORM_PATH, readRequestPrefill } from '@/lib/request-prefill';
+import { REQUEST_FORM_PATH, readRequestPrefill, requestPrefillHref } from '@/lib/request-prefill';
 import { AxiosError } from 'axios';
 import type { DataRequestUrgency } from '@/types';
 
 const SIGN_IN_HREF = '/login?redirect=%2Frequests%2Fnew';
 
 function SignInInvitation({ query }: { query?: string }) {
-  const returnTarget = query ? `/requests/new#q=${encodeURIComponent(query)}` : '/requests/new';
+  const returnTarget = query ? requestPrefillHref(query) : REQUEST_FORM_PATH;
   const encodedReturn = encodeURIComponent(returnTarget);
   return (
     <div className="mx-auto max-w-2xl px-4 py-12 sm:px-6 lg:px-8">
