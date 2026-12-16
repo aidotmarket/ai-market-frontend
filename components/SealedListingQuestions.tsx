@@ -10,7 +10,7 @@ import { useAllAILocale } from '@/components/allai/AllAIContext';
 import AllAIMarkdown from '@/components/allai/AllAIMarkdown';
 import { authSessionOwner, isAuthSessionOwner, subscribeAuthSessionOwner } from '@/lib/auth-session-owner';
 import { MAX_CHECKPOINT_BYTES } from '@/lib/continuity/checkpoint';
-import { openListingCheckpoint, type ListingAdmission } from '@/lib/continuity/listing';
+import { openListingCheckpoint, selectedListingQuestion, type ListingAdmission } from '@/lib/continuity/listing';
 import type { Action, Snapshot } from '@/lib/continuity/state';
 import { anonymousAllAIResources, isAnonymousSafeOutcome, isListingSellerFallback, type AnonymousAllAILocale } from '@/lib/i18n/anonymous-allai';
 import { authSessionIdentity, useAuthStore } from '@/store/auth';
@@ -64,7 +64,8 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
     accept: (action: Action) => ListingSnapshot | null;
     ask: (locale: AnonymousAllAILocale) => void;
     retry: (interrupt: boolean) => void;
-    chooseSeller: (question?: string) => void;
+    chooseSeller: (question?: string, ordinal?: number) => void;
+    prepareReturn: (entry: 'login' | 'register') => boolean;
     discardRestored: () => void;
     canStageSeller: (question: string) => boolean;
     sendSeller: (copy: ListingQuestionResources, expectedText: string, ordinal?: number, sourceRevision?: number) => void;
@@ -92,7 +93,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
     }
     const { checkpoint } = opened;
     const scope = { listingId, destination, ...listingVisit(admission) };
-    const { streamQuestion } = admission;
+    const { streamQuestion, recovery, anonymousReturn } = admission;
     const suspendAdmission = () => {
       suspendedAdmissions.current.add(admission);
       returnedDraft.current = null;
@@ -105,12 +106,17 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
     let abort: (() => void) | undefined;
     let unsaved: TerminalAction | undefined;
     let writeFailed = false;
-    let sellerChoice: string | undefined;
-    const restored = returnedDraft.current?.admission !== admission ? takeListingSellerDraft(scope) : undefined;
+    const returnedSelection = accountId === null ? anonymousReturn?.selection() : undefined;
+    let sellerChoice = returnedSelection?.revision === opened.snapshot.revision
+      ? selectedListingQuestion(opened.snapshot, returnedSelection.selection) : undefined;
+    let sellerOrdinal = sellerChoice && returnedSelection?.selection.kind === 'turn' ? returnedSelection.selection.ordinal : undefined;
+    const restored = !recovery && returnedDraft.current?.admission !== admission ? takeListingSellerDraft(scope) : undefined;
     if (returnedDraft.current?.admission !== admission) {
       returnedDraft.current = restored?.question !== undefined ? { admission, question: restored.question } : null;
     }
-    let restoredQuestion = returnedDraft.current?.question;
+    let restoredQuestion = recovery && !recovery.dismissed()
+      ? selectedListingQuestion(opened.snapshot, recovery.selection)
+      : returnedDraft.current?.question;
     let sellerRequest: AbortController | undefined;
     let sellerUnconfirmed = false;
     let sellerConflict = false;
@@ -152,7 +158,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
         scheduleExpiry();
         return true;
       }
-      const draft = sameBinding && result.status === 'expired' && result.unsentDraft && 'question' in result.unsentDraft
+      const draft = !recovery && sameBinding && result.status === 'expired' && result.unsentDraft && 'question' in result.unsentDraft
         ? result.unsentDraft.question : undefined;
       if (draft !== undefined) {
         // The expired handle has dropped its history and key. Keep checking
@@ -187,6 +193,10 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
       scheduleExpiry();
       if (result.status === 'accepted' && result.snapshot.kind === 'listing') {
         snapshot = result.snapshot;
+        recovery?.acceptRevision(result.snapshot.revision);
+        if (recovery && restoredQuestion !== undefined) {
+          restoredQuestion = selectedListingQuestion(result.snapshot, recovery.selection);
+        }
         if (action.type === 'edit-question') sellerChoice = undefined;
         writeFailed = false;
         publish();
@@ -315,7 +325,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
     }
 
     async function sendSeller(copy: ListingQuestionResources, exactQuestion: string, ordinal?: number, sourceRevision?: number) {
-      if (!revalidate() || !isAuthenticated || !accountId || sellerRequest || sellerUnconfirmed || sellerConflict || inquiryId
+      if (recovery || !revalidate() || !isAuthenticated || !accountId || sellerRequest || sellerUnconfirmed || sellerConflict || inquiryId
         || !canSelectSellerQuestion(exactQuestion, ordinal)) return;
       const controller = new AbortController();
       sellerRequest = controller;
@@ -350,13 +360,24 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
       admission,
       accept,
       canStageSeller: (text) => revalidate() && sellerChoice === text && sellerEligible(text),
-      chooseSeller: (question) => {
+      chooseSeller: (question, ordinal) => {
         if (!revalidate() || (question !== undefined && !sellerEligible(question))) return;
+        anonymousReturn?.dismiss();
         sellerChoice = question;
+        sellerOrdinal = ordinal;
         publish();
+      },
+      prepareReturn: (entry) => {
+        if (!revalidate() || !snapshot || !sellerChoice || !sellerEligible(sellerChoice)) return false;
+        const selection = sellerOrdinal === undefined
+          ? { kind: 'draft', draftRevision: snapshot.draftRevision } as const
+          : { kind: 'turn', ordinal: sellerOrdinal } as const;
+        if (selectedListingQuestion(snapshot, selection) !== sellerChoice) return false;
+        return admission.prepareReturn?.({ scope: admission.options.scope, revision: snapshot.revision, selection }, entry) ?? false;
       },
       discardRestored: () => {
         if (!revalidate()) return;
+        recovery?.dismiss();
         restoredQuestion = undefined;
         returnedDraft.current = null;
         publish();
@@ -385,14 +406,14 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
     if (restored?.independentQuestion && snapshot?.draftRevision === 0) {
       accept({ type: 'edit-question', question: restored.independentQuestion });
     }
-    const stopWidgetDraft = registerListingWidgetDraft(() =>
+    const stopWidgetDraft = recovery ? undefined : registerListingWidgetDraft(() =>
       active && bindingIsCurrent() && snapshot?.draft.question && !privateQuestions.has(snapshot.draft.question.trim())
         && (!abort || snapshot.turns.at(-1)?.question.trim() !== snapshot.draft.question.trim())
         ? { scope, question: snapshot.draft.question } : undefined);
     scheduleExpiry();
     publish();
     return () => {
-      stopWidgetDraft();
+      stopWidgetDraft?.();
       unsubscribe();
       window.removeEventListener('focus', revalidate);
       window.removeEventListener('pageshow', revalidate);
@@ -411,7 +432,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
   const question = snapshot?.draft.question ?? draft ?? '';
   const pending = snapshot?.turns.at(-1)?.result.kind === 'pending';
   const sellerButton = (text: string, ordinal?: number, sourceRevision?: number) => {
-    if (privateQuestions?.has(text.trim())) return null;
+    if (admission?.recovery || privateQuestions?.has(text.trim())) return null;
     const lengthIssue = sellerQuestionLengthIssue(text);
     if (lengthIssue) return <p className="mt-2 text-sm">{copy[lengthIssue]}</p>;
     const tooLong = sellerQuestionTooLong(snapshot, text);
@@ -422,7 +443,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
           const currentControls = controls.current;
           if (!currentControls || currentControls.admission !== admission) return;
           if (isAuthenticated) currentControls.sendSeller(copy, text, ordinal, sourceRevision);
-          else currentControls.chooseSeller(text);
+          else currentControls.chooseSeller(text, ordinal);
         }} />
     </>;
   };
@@ -486,6 +507,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
         <SellerQuestionChoice scope={{ listingId, destination, ...listingVisit(admission) }}
           question={sellerChoice} independentQuestion={question === sellerChoice || privateQuestions?.has(question.trim()) ? undefined : question} copy={copy}
           current={() => controls.current?.canStageSeller(sellerChoice) ?? false}
+          prepareReturn={admission.prepareReturn && (entry => controls.current?.prepareReturn(entry) ?? false)}
           onCancel={() => controls.current?.chooseSeller()} />
       )}
       {sellerError !== undefined && <p role="alert">{sellerError || copy.sellerSendFailed}</p>}
