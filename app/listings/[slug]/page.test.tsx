@@ -19,6 +19,8 @@ import { headers } from 'next/headers';
 import { NextRequest, type NextFetchEvent } from 'next/server';
 import {middleware} from '@/middleware';
 import {LISTING_DATA_HEADER} from '@/lib/listing-http-status';
+import { listingMetaDescription } from '@/lib/listingSeo';
+import { formatMarketplaceCategoryName } from '@/lib/marketplaceCategories';
 
 vi.mock('next/headers', () => ({ headers: vi.fn(async () => new Headers()) }));
 vi.mock('next/font/local', () => ({ default: () => ({ className: 'font' }) }));
@@ -152,7 +154,8 @@ describe('corrected backend 1ad9300 real composed detail wire',()=>{
       expect(docs.previousElementSibling?.querySelector('h2')?.textContent).toBe('Approved coverage');
     }
     expect(document.body.textContent).toContain(CORRECTION_NOTICE_BUYER);
-    expect(await generateMetadata({params})).toMatchObject({title:wire.title,description:projectedSummary});
+    expect(await generateMetadata({params})).toMatchObject({title:wire.title,
+      description:listingMetaDescription(projectedSummary,{category:formatMarketplaceCategoryName(wire.category)})});
     for(const [,options] of fetch.mock.calls)expect(options).toEqual({cache:'no-store'});
     expect(JSON.stringify(wire)).toBe(before);
   });
@@ -235,7 +238,11 @@ describe('listing description metadata', () => {
     fetchPublicListing.mockResolvedValue(await Response.json(listing).json());
     const metadata = await generateMetadata({ params: Promise.resolve({ slug: listing.slug }) });
     const { metadata: root } = await import('../../layout');
-    const expected = summary === undefined ? conflictingShortDescription : summary;
+    const raw = summary === undefined ? conflictingShortDescription : summary;
+    // Approved copy is padded/truncated to a 140-160 char word-boundary description (S2179 C2).
+    const expected = raw ? listingMetaDescription(raw, { category: formatMarketplaceCategoryName(listing.category) }) : raw;
+    if (expected) expect(expected.length).toBeGreaterThanOrEqual(140);
+    if (expected) expect(expected.length).toBeLessThanOrEqual(160);
 
     for (const fields of [metadata, metadata.openGraph, metadata.twitter]) {
       if (expected === null) expect(fields).not.toHaveProperty('description');
@@ -249,8 +256,33 @@ describe('listing description metadata', () => {
     const description = `${markdownDescription} ${'More details. '.repeat(20)}`;
     const listing = makeListing({ description, short_description: '' });
     fetchPublicListing.mockResolvedValue(await Response.json(listing).json());
-    expect(await generateMetadata({ params: Promise.resolve({ slug: listing.slug }) }))
-      .toHaveProperty('description', description.slice(0, 200));
+    const metadata = await generateMetadata({ params: Promise.resolve({ slug: listing.slug }) });
+    expect(metadata).toHaveProperty('description', listingMetaDescription(description));
+    expect(metadata.description).toMatch(/^Coverage Approved coverage and source notes\. More details\./);
+    expect((metadata.description as string).length).toBeGreaterThanOrEqual(140);
+    expect((metadata.description as string).length).toBeLessThanOrEqual(160);
+    expect(metadata.description).toMatch(/details\.…$|details…$/);
+  });
+
+  it('caps document title at 65 chars with template and emits canonical URL for legacy slug reads', async () => {
+    const canonicalSlug = 'global-maritime-ais-vessel-positions-d0ea196e';
+    const legacySlug = 'seller-d0ea196e-1234-4abc-8def-0123456789ab';
+    const longTitle = 'Global Maritime AIS Vessel Positions, Port Calls and Voyage Events Dataset 2019-2025';
+    const listing = makeListing({
+      slug: canonicalSlug,
+      title: longTitle,
+      short_description: 'Hourly vessel tracks',
+      summary: null as unknown as undefined,
+    });
+    delete (listing as Partial<ListingDetail>).summary;
+    fetchPublicListing.mockResolvedValueOnce(await Response.json(listing).json());
+    const metadata = await generateMetadata({ params: Promise.resolve({ slug: legacySlug }) });
+    const renderedTitle = `${metadata.title} | ai.market`;
+    expect(renderedTitle.length).toBeLessThanOrEqual(65);
+    expect(String(metadata.title)).toMatch(/…$/);
+    expect(metadata.alternates?.canonical).toBe(`https://ai.market/listings/${canonicalSlug}`);
+    expect((metadata.description as string).length).toBeGreaterThanOrEqual(140);
+    expect((metadata.description as string).length).toBeLessThanOrEqual(160);
   });
 });
 
@@ -386,7 +418,8 @@ async function renderPage(listing: ListingDetail | null, versions: ListingVersio
   fetchPublicListing.mockResolvedValueOnce(listing);
   fetchListingVersions.mockResolvedValueOnce(versions);
   const element = await ListingDetailPage({
-    params: Promise.resolve({ slug: 'test-dataset' }),
+    // Request the canonical URL; legacy-slug redirects have their own tests.
+    params: Promise.resolve({ slug: listing?.slug ?? 'test-dataset' }),
     searchParams: Promise.resolve({}),
   });
   return renderToStaticMarkup(element);
@@ -486,6 +519,60 @@ describe('listing UUID canonical redirect', () => {
     expect(resolveListingUUID).not.toHaveBeenCalled();
     expect(permanentRedirect).not.toHaveBeenCalled();
     expect(redirect).not.toHaveBeenCalled();
+  });
+});
+
+describe('listing legacy seller-<uuid> and historical slug canonical redirect', () => {
+  const legacySlug = 'seller-d0ea196e-1234-4abc-8def-0123456789ab';
+  const canonicalSlug = 'us-county-business-patterns-2024-d0ea196e';
+
+  beforeEach(() => {
+    permanentRedirect.mockClear();
+    redirect.mockClear();
+    notFound.mockClear();
+    fetchPublicListing.mockReset();
+    fetchListingVersions.mockReset();
+  });
+
+  it('permanently redirects seller-<uuid> to the canonical keyword slug in ListingDetailPage', async () => {
+    fetchPublicListing.mockResolvedValueOnce(makeListing({ slug: canonicalSlug }));
+
+    await expect(ListingDetailPage({
+      params: Promise.resolve({ slug: legacySlug }),
+      searchParams: Promise.resolve({}),
+    })).rejects.toThrow('NEXT_PERMANENT_REDIRECT');
+
+    expect(permanentRedirect).toHaveBeenCalledExactlyOnceWith(`/listings/${canonicalSlug}`);
+  });
+
+  it('permanently redirects historical keyword slugs and preserves version query param', async () => {
+    fetchPublicListing.mockResolvedValueOnce(makeListing({ slug: canonicalSlug }));
+
+    await expect(ListingDetailPage({
+      params: Promise.resolve({ slug: 'old-title-d0ea196e' }),
+      searchParams: Promise.resolve({ version: 'v2' }),
+    })).rejects.toThrow('NEXT_PERMANENT_REDIRECT');
+
+    expect(permanentRedirect).toHaveBeenCalledExactlyOnceWith(`/listings/${canonicalSlug}?version=v2`);
+  });
+
+  it('308-redirects legacy seller-<uuid> in middleware before rendering', async () => {
+    vi.stubEnv('API_URL', 'https://backend.example');
+    const canonicalListing = makeListing({ slug: canonicalSlug });
+    const fetchMock = vi.fn(async () => Response.json(canonicalListing));
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const response = await middleware(
+        new NextRequest(`https://ai.market/listings/${legacySlug}`),
+        { waitUntil: vi.fn() } as unknown as NextFetchEvent,
+      );
+      expect(response.status).toBe(308);
+      expect(response.headers.get('location')).toBe(`https://ai.market/listings/${canonicalSlug}`);
+      expect(response.headers.get(`x-middleware-request-${LISTING_DATA_HEADER}`)).toBeNull();
+    } finally {
+      vi.unstubAllEnvs();
+      vi.unstubAllGlobals();
+    }
   });
 });
 

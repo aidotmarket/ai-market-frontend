@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse, type NextFetchEvent } from 'next/server';
-import { LISTING_DATA_HEADER, LISTING_UUID, listingHttpStatus, listingIsWithdrawn, listingUnavailableResponse } from './lib/listing-http-status';
+import { LISTING_DATA_HEADER, listingHttpStatus, listingIsWithdrawn, listingUnavailableResponse } from './lib/listing-http-status';
 import { requestPublicListing } from './lib/public-listing-read';
 import { detectAiBot } from './lib/aiBot';
 import { attributeAIVisit, carryAIReferralTag } from './lib/ai-referral';
@@ -195,7 +195,9 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
         if (status === 200) {
           if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return listingUnavailableResponse(503);
           const slug = 'slug' in payload ? payload.slug : undefined;
-          if (LISTING_UUID.test(decodedRef) && typeof slug === 'string' && slug && slug !== decodedRef) {
+          // Id-form and legacy/historical slugs (e.g. seller-<uuid> after the keyword-slug
+          // upgrade) 308 to the canonical slug before any streaming starts.
+          if (typeof slug === 'string' && slug && slug !== decodedRef) {
             targetUrl = new URL(`/listings/${encodeURIComponent(slug)}`, request.url);
             if (version !== null) targetUrl.searchParams.set('version', version);
             carryAIReferralTag(request, targetUrl);

@@ -36,6 +36,7 @@ import ListingLicenseDisclosure from '@/components/ListingLicenseDisclosure';
 import PrePurchaseLicensor from '@/components/PrePurchaseLicensor';
 import { isListingLicenseDetails } from '@/lib/listingLicense';
 import { fetchListingForRequest, forwardedListing } from './listingRequest';
+import { canonicalListingRedirect, listingMetaDescription, listingSeoTitle } from '@/lib/listingSeo';
 
 export const dynamic = 'force-dynamic';
 
@@ -67,11 +68,18 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
   }
 
   const sample = generatedSampleState(listing) !== 'ordinary' ? samplePresentation(listing) : null;
-  const title = sample?.title ?? listing.title;
-  const description = sample ? sample.description
+  // <= 65-char document title (layout adds " | ai.market") and a 140-160 char
+  // word-boundary description; withheld (undefined) copy stays omitted.
+  const title = listingSeoTitle(sample?.title ?? listing.title);
+  const reference = getListingAvailability(listing).kind === 'public-source-reference';
+  const sourceDescription = sample ? sample.description
     : 'summary' in listing ? listing.summary ?? undefined
-    : getListingAvailability(listing).kind === 'public-source-reference' ? listing.description?.slice(0, 200) || ''
-    : listing.short_description || listing.description?.slice(0, 200) || '';
+    : reference ? listing.description || ''
+    : listing.short_description || listing.description || '';
+  const description = sourceDescription === undefined ? undefined : listingMetaDescription(sourceDescription, {
+    pad: !sample && !reference,
+    category: listing.category ? formatMarketplaceCategoryName(listing.category) : null,
+  });
   const descriptionMetadata = description === undefined ? {} : { description };
 
   return {
@@ -134,6 +142,9 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
   if (!listing) {
     notFound();
   }
+  // Legacy seller-<uuid> or historical slug: send visitors and crawlers to the canonical keyword URL.
+  const canonicalRedirect = canonicalListingRedirect(slug, listing.slug, requestedVersionId);
+  if (canonicalRedirect) permanentRedirect(canonicalRedirect);
 
   const breadcrumbHref = listingsBreadcrumbHref(requestHeaders.get('referer'));
   if (generatedSampleState(listing) !== 'ordinary') {
