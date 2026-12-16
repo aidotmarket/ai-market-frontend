@@ -43,11 +43,18 @@ const DATASET_JSONLD_ENABLED = process.env.NEXT_PUBLIC_ENABLE_DATASET_JSONLD !==
 
 interface Props {
   params: Promise<{ slug: string }>;
-  searchParams?: Promise<{ version?: string | string[] }>;
+  searchParams?: Promise<{ version?: string | string[]; lang?: string | string[] }>;
 }
 
-export async function generateMetadata({ params }: Props): Promise<Metadata> {
+function readLangParam(value?: string | string[]): string | undefined {
+  const raw = Array.isArray(value) ? value[0] : value;
+  const trimmed = raw?.trim();
+  return trimmed && /^[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8})*$/.test(trimmed) ? trimmed : undefined;
+}
+
+export async function generateMetadata({ params, searchParams }: Props): Promise<Metadata> {
   const { slug } = await params;
+  const lang = readLangParam((await searchParams)?.lang);
 
   const requestHeaders = await headers();
   if (LISTING_UUID.test(slug)) {
@@ -56,9 +63,12 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
 
 
   const userAgent = requestHeaders.get('user-agent');
-  const snapshot = forwardedListing(requestHeaders);
+  const snapshot = lang ? undefined : forwardedListing(requestHeaders);
   if (snapshot) await verifyCurrentListing(snapshot);
-  const listing: ListingDetail | null = snapshot ?? await fetchListingForRequest(slug, userAgent).catch(error => {
+  const listing: ListingDetail | null = snapshot ?? await (lang
+    ? fetchListingForRequest(slug, userAgent, lang)
+    : fetchListingForRequest(slug, userAgent)
+  ).catch(error => {
     if (error instanceof ListingUnavailable) return null;
     throw error;
   });
@@ -74,10 +84,18 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
     : listing.short_description || listing.description?.slice(0, 200) || '';
   const descriptionMetadata = description === undefined ? {} : { description };
 
+  const canonicalUrl = `https://ai.market/listings/${listing.slug}`;
+  const languageAlternates = listing.available_locales?.length
+    ? Object.fromEntries([
+        ['x-default', canonicalUrl],
+        ...listing.available_locales.map((loc) => [loc, `${canonicalUrl}?lang=${encodeURIComponent(loc)}`]),
+      ])
+    : undefined;
+
   return {
     title,
     ...descriptionMetadata,
-    alternates: { canonical: `https://ai.market/listings/${listing.slug}` },
+    alternates: { canonical: canonicalUrl, ...(languageAlternates ? { languages: languageAlternates } : {}) },
     openGraph: {
       title,
       ...descriptionMetadata,
@@ -112,11 +130,13 @@ function listingsBreadcrumbHref(referrer: string | null): string {
 
 export default async function ListingDetailPage({ params, searchParams }: Props) {
   const { slug } = await params;
-  const version = (await searchParams)?.version;
+  const resolvedSearchParams = await searchParams;
+  const version = resolvedSearchParams?.version;
+  const lang = readLangParam(resolvedSearchParams?.lang);
   const requestedVersionId = (Array.isArray(version) ? version[0] : version) ?? null;
 
   const requestHeaders = await headers();
-  const snapshot = forwardedListing(requestHeaders);
+  const snapshot = lang ? undefined : forwardedListing(requestHeaders);
 
   // UUID redirect: resolve UUID → slug, 308 redirect
   if (LISTING_UUID.test(slug)) {
@@ -130,7 +150,10 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
 
   const userAgent = requestHeaders.get('user-agent');
   if (snapshot) await verifyCurrentListing(snapshot);
-  const listing: ListingWithSamples | null = snapshot ?? await fetchListingForRequest(slug, userAgent).catch(failClosed);
+  const listing: ListingWithSamples | null = snapshot ?? await (lang
+    ? fetchListingForRequest(slug, userAgent, lang)
+    : fetchListingForRequest(slug, userAgent)
+  ).catch(failClosed);
   if (!listing) {
     notFound();
   }

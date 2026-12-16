@@ -140,8 +140,8 @@ export async function fetchFeaturedFeed(params?: {
   return res.json();
 }
 
-export async function fetchPublicListing(slug: string, userAgent?: string | null) {
-  const res = await requestPublicListing(API_URL, slug, userAgent);
+export async function fetchPublicListing(slug: string, userAgent?: string | null, lang?: string | null) {
+  const res = await requestPublicListing(API_URL, slug, userAgent, undefined, lang);
   if (!res.ok) {
     const status = listingHttpStatus(res.status);
     throw new ListingUnavailable(status === 204 ? 503 : status);
