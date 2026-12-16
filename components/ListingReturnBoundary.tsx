@@ -1,7 +1,7 @@
 'use client';
 
 import { useLayoutEffect, useMemo, useState, type ReactNode } from 'react';
-import { usePathname, useRouter } from 'next/navigation';
+import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import { authSessionOwner, subscribeAuthSessionOwner } from '@/lib/auth-session-owner';
 import { openCheckpoint, scopeMatches } from '@/lib/continuity/checkpoint';
 import { ListingContinuity, selectedListingQuestion, type ListingAdmission, type ListingReturnIntent } from '@/lib/continuity/listing';
@@ -46,7 +46,13 @@ type ReturnVisit = {
 // Keep only replay fences across React remounts of the same injected document adapter.
 type DocumentAttempts = {
   visits: Map<string, ReturnVisit>;
-  launch?: { identity: string; destination: string; retired: boolean; completedId?: string };
+  launch?: {
+    identity: string;
+    destination: string;
+    retired: boolean;
+    completedId?: string;
+    registration?: 'expected' | 'open' | 'closed';
+  };
 };
 const attempts = new WeakMap<ListingReturnAdapter, DocumentAttempts>();
 
@@ -75,7 +81,7 @@ function isAuthReturnRoute(path: string) {
 function binding() {
   const auth = useAuthStore.getState();
   return { owner: authSessionOwner(), hydrated: auth.hydrated,
-    account: auth.isAuthenticated ? authSessionIdentity(auth) : null };
+    account: auth.isAuthenticated ? authSessionIdentity(auth) : null, verified: Boolean(auth.user?.email_verified_at) };
 }
 
 export function ListingReturnBoundary({ adapter, initialAdmission, children }: {
@@ -85,6 +91,9 @@ export function ListingReturnBoundary({ adapter, initialAdmission, children }: {
 }) {
   const pathname = usePathname();
   const router = useRouter();
+  const searchParams = useSearchParams();
+  // Next can change only the registration query while leaving the route mounted.
+  const registrationSearch = pathname === '/register' ? searchParams?.toString() : undefined;
   const [delivery, setDelivery] = useState<{ path: string; adapter: ListingReturnAdapter; admission: ListingAdmission } | null>(null);
 
   const initial = useMemo(() => {
@@ -96,7 +105,10 @@ export function ListingReturnBoundary({ adapter, initialAdmission, children }: {
           || !scopeMatches(intent.scope, initialAdmission.options.scope)) return false;
         try {
           if (!adapter.prepare(intent, entry, { document, pathname })) return false;
-          documentAttempts(adapter).launch = { identity: intentIdentity(intent), destination: pathname, retired: false };
+          documentAttempts(adapter).launch = {
+            identity: intentIdentity(intent), destination: pathname, retired: false,
+            registration: entry === 'register' ? 'expected' : undefined,
+          };
           return true;
         } catch {
           return false;
@@ -110,16 +122,26 @@ export function ListingReturnBoundary({ adapter, initialAdmission, children }: {
     const origin = { document, pathname };
     const state = documentAttempts(adapter);
     const { visits } = state;
-    function observeRoute(path: string) {
+    function observeRoute({ pathname: path, search, hash }: Location) {
       const { launch } = state;
-      if (launch && path !== launch.destination && !isAuthReturnRoute(path)) launch.retired = true;
+      if (launch) {
+        if (path !== launch.destination && !isAuthReturnRoute(path)) launch.retired = true;
+        if (launch.registration && path === '/register') {
+          if (launch.registration === 'closed' || search !== `?redirect=${encodeURIComponent(launch.destination)}` || hash) {
+            launch.registration = 'closed';
+            launch.retired = true;
+          } else {
+            launch.registration = 'open';
+          }
+        } else if (launch.registration === 'open' || (launch.registration === 'expected' && path !== launch.destination)) {
+          launch.registration = 'closed';
+        }
+      }
       for (const visit of visits.values()) {
         if (path === visit.destination) visit.path = path;
         else if (path !== visit.path) visit.retired = true;
       }
     }
-    observeRoute(pathname);
-
     let request: AbortController | undefined;
     let suspended = false;
     let live = true;
@@ -132,6 +154,7 @@ export function ListingReturnBoundary({ adapter, initialAdmission, children }: {
     function reconcile() {
       if (!live) return;
       invalidate();
+      observeRoute(window.location);
       if (suspended || document.visibilityState !== 'visible' || window.location.pathname !== pathname) return;
       const observed = binding();
       const href = window.location.href;
@@ -141,7 +164,8 @@ export function ListingReturnBoundary({ adapter, initialAdmission, children }: {
         const now = binding();
         if (controller.signal.aborted || !observed.hydrated || !observed.account
           || document.visibilityState !== 'visible' || window.location.href !== href
-          || !now.hydrated || now.account !== observed.account || now.owner !== observed.owner) return false;
+          || !now.hydrated || now.account !== observed.account || now.owner !== observed.owner
+          || (completion.method === 'verified-email-sign-in' && (!observed.verified || !now.verified))) return false;
         try {
           return adapter.isCurrent(completion, origin);
         } catch {
@@ -155,18 +179,19 @@ export function ListingReturnBoundary({ adapter, initialAdmission, children }: {
         const { id, method, intent, accountId, admission } = result;
         const { scope, selection, revision } = intent;
         const { destination } = scope;
+        const launch = state.launch;
         if (!id || !['oauth', 'magic-link', 'verified-email-sign-in'].includes(method)
           || accountId !== observed.account || admission.authOwner !== observed.owner || admission.operation !== 'restore'
           || scope.kind !== 'listing' || !scopeMatches(scope, admission.options.scope)
           || !isRevision(revision) || !destination || /[?#]/.test(destination)
           || validateListingRedirect(destination) !== destination
-          // Auth screens own their existing redirects. Wait for the settled landing
-          // so an auth callback and the return boundary cannot race router.replace.
-          || (pathname !== destination && !isAuthLanding(pathname))) return;
+          // Login and callbacks own their redirects. The originating registration
+          // visit can still be waiting here when auth finishes in another context.
+          || (pathname !== destination && !isAuthLanding(pathname)
+            && !(pathname === '/register' && launch?.registration === 'open'))) return;
         if (selection.kind !== 'turn' && selection.kind !== 'draft') return;
 
         const intentKey = intentIdentity(intent);
-        const launch = state.launch;
         if (launch && (launch.retired || launch.identity !== intentKey || (launch.completedId && launch.completedId !== id))) return;
         const identity = JSON.stringify([method, accountId, intentKey]);
         const existing = visits.get(id);
@@ -216,6 +241,7 @@ export function ListingReturnBoundary({ adapter, initialAdmission, children }: {
     const show = () => { suspended = false; reconcile(); };
     const focus = (event: FocusEvent) => { if (event.eventPhase === Event.AT_TARGET) reconcile(); };
     const pop = () => {
+      if (state.launch?.registration) state.launch.registration = 'closed';
       for (const visit of visits.values()) visit.retired = true;
       reconcile();
     };
@@ -223,7 +249,8 @@ export function ListingReturnBoundary({ adapter, initialAdmission, children }: {
     const stopOwner = subscribeAuthSessionOwner(reconcile);
     const stopAuth = useAuthStore.subscribe((auth, previous) => {
       if (auth.hydrated !== previous.hydrated || auth.isAuthenticated !== previous.isAuthenticated
-        || authSessionIdentity(auth) !== authSessionIdentity(previous)) {
+        || authSessionIdentity(auth) !== authSessionIdentity(previous)
+        || Boolean(auth.user?.email_verified_at) !== Boolean(previous.user?.email_verified_at)) {
         const { account } = binding();
         for (const visit of visits.values()) {
           if (account !== visit.accountId) visit.retired = true;
@@ -240,7 +267,7 @@ export function ListingReturnBoundary({ adapter, initialAdmission, children }: {
     return () => {
       live = false;
       request?.abort();
-      observeRoute(window.location.pathname);
+      observeRoute(window.location);
       stopAdapter();
       stopOwner();
       stopAuth();
@@ -250,7 +277,7 @@ export function ListingReturnBoundary({ adapter, initialAdmission, children }: {
       window.removeEventListener('popstate', pop, true);
       document.removeEventListener('visibilitychange', reconcile, true);
     };
-  }, [adapter, pathname, router]);
+  }, [adapter, pathname, registrationSearch, router]);
 
   const admission = delivery?.path === pathname && delivery.adapter === adapter ? delivery.admission : initial;
   return <ListingContinuity.Provider value={admission}>{children}</ListingContinuity.Provider>;

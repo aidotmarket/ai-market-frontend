@@ -3,7 +3,10 @@
 import { StrictMode, type AnchorHTMLAttributes, type ReactNode } from 'react';
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as authApi from '@/api/auth';
 import { ListingInquiry } from '@/app/listings/[slug]/CurrentSampleFiles';
+import RegisterForm from '@/app/register/RegisterForm';
+import { TermsVersionProvider } from '@/components/legal/VersionedTermsCopy';
 import { advanceAuthSessionOwner, authSessionOwner } from '@/lib/auth-session-owner';
 import type { CheckpointOptions } from '@/lib/continuity/checkpoint';
 import type { ListingAdmission, ListingReturnIntent } from '@/lib/continuity/listing';
@@ -15,7 +18,11 @@ import { SupportPrivateBoundary } from './SupportPrivateBoundary';
 
 const router = vi.hoisted(() => ({ replace: vi.fn(), link: vi.fn() }));
 const writes = vi.hoisted(() => ({ createInquiry: vi.fn(), replyToConversation: vi.fn(), getConversation: vi.fn() }));
-vi.mock('next/navigation', () => ({ usePathname: () => location.pathname, useRouter: () => router }));
+vi.mock('next/navigation', () => ({
+  usePathname: () => location.pathname,
+  useRouter: () => router,
+  useSearchParams: () => new URLSearchParams(location.search),
+}));
 vi.mock('next/link', () => ({
   default: ({ onNavigate, prefetch: _prefetch, ...props }: AnchorHTMLAttributes<HTMLAnchorElement> & {
     onNavigate?: (event: { preventDefault: () => void }) => void;
@@ -48,6 +55,7 @@ const first = 'Can the source data be sampled? 🧪';
 const selected = 'Which regions does this dataset cover? 🌍';
 const independent = 'An independent unsent edit 🦉';
 const authURL = '/login?redirect=%2Flistings%2Falpha';
+const registrationURL = '/register?redirect=%2Flistings%2Falpha';
 
 function auth(accountId: string | null, verified = true) {
   useAuthStore.setState({
@@ -130,7 +138,9 @@ function tree(f?: ReturnType<typeof fixture>, listingKey = 'initial') {
     {slug
       ? <ListingInquiry key={listingKey} listingId={slug === 'alpha' ? 'listing-a' : 'listing-b'}
           listingSlug={slug} listingTitle="Fixture listing" showSample={false} />
-      : <main>{location.pathname}</main>}
+      : location.pathname === '/register'
+        ? <TermsVersionProvider initialVersion="1.2"><RegisterForm /></TermsVersionProvider>
+        : <main>{location.pathname}</main>}
   </SupportPrivateBoundary></StrictMode>;
 }
 
@@ -149,6 +159,16 @@ async function prepare(f: ReturnType<typeof fixture>, entry: 'login' | 'register
   expect(f.adapter.prepare).toHaveBeenCalledExactlyOnceWith({
     scope: f.start.options.scope, revision: 7, selection: { kind: 'turn', ordinal: 2 },
   }, entry, { document, pathname: destination });
+  return view;
+}
+
+async function openRegistration(f: ReturnType<typeof fixture>) {
+  const view = await prepare(f, 'register');
+  const [href] = router.link.mock.calls[0];
+  route(href);
+  f.at(href);
+  view.rerender(tree(f));
+  expect(screen.getByRole('heading', { name: 'Create your account' })).toBeTruthy();
   return view;
 }
 
@@ -179,16 +199,17 @@ afterEach(() => {
 describe('marketplace listing auth return', () => {
   it.each([
     { method: 'oauth', entry: 'login', returned: '/listings', event: 'focus' },
+    { method: 'oauth', entry: 'register', returned: '/dashboard', event: 'focus' },
     { method: 'magic-link', entry: 'login', returned: '/dashboard', event: 'pageshow' },
     { method: 'verified-email-sign-in', entry: 'register', returned: destination, event: 'visibilitychange' },
-  ] as const)('restores the originating listing through $method', async ({ method, entry, returned, event }) => {
+  ] as const)('restores the originating listing through $method from $entry at $returned', async ({ method, entry, returned, event }) => {
     const f = fixture();
     let view = await prepare(f, entry);
     const visibility = vi.spyOn(document, 'visibilityState', 'get');
-    route(entry === 'register' ? '/register?redirect=%2Flistings%2Falpha' : authURL);
+    route(entry === 'register' ? registrationURL : authURL);
     view.rerender(tree(f));
 
-    if (entry === 'register') {
+    if (method === 'verified-email-sign-in') {
       // Verification in the other document leaves the origin unsigned in.
       // An unverified account in the origin is still pending.
       await act(async () => f.invalidation());
@@ -249,6 +270,167 @@ describe('marketplace listing auth return', () => {
     expect([...Array(sessionStorage.length)].map((_, i) => sessionStorage.key(i))).toEqual(['ai-market:continuity:flow']);
     expect(sessionStorage.getItem('ai-market:continuity:flow')).not.toContain(independent);
     expect(location.href).not.toContain(selected);
+  });
+
+  it('resumes the original mounted registration once after verified sign-in in another tab', async () => {
+    const f = fixture();
+    const view = await openRegistration(f);
+    const email = 'buyer@example.test';
+    const formEmail = screen.getByLabelText('Email');
+    const register = vi.spyOn(authApi, 'register').mockResolvedValue({ id: buyer, email, email_verified_at: null } as User);
+    fireEvent.change(formEmail, { target: { value: email } });
+    for (const label of ['Password', 'Confirm password']) {
+      fireEvent.change(screen.getByLabelText(label, { exact: true }), { target: { value: 'synthetic-password' } });
+    }
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Create account' })));
+    expect(register).toHaveBeenCalledOnce();
+    expect(screen.getByText(/We sent a verification link/)).toBeTruthy();
+
+    // Verification in another tab still leaves the originating attempt pending.
+    await act(async () => f.invalidation());
+    expect(router.replace).not.toHaveBeenCalled();
+    await act(async () => auth(buyer, false));
+    // The local session can lag behind the adapter's confirmed sign-in.
+    f.complete('verified-email-sign-in');
+    await lifecycle('focus');
+    expect(router.replace).not.toHaveBeenCalled();
+
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+    await lifecycle('visibilitychange', document);
+    await act(async () => auth(buyer));
+    await lifecycle('focus');
+    expect(router.replace).not.toHaveBeenCalled();
+    expect(screen.getByLabelText('Email')).toBe(formEmail);
+    expect(location.pathname + location.search).toBe(registrationURL);
+    expect(screen.queryByRole('list', { name: 'Private listing Q&A' })).toBeNull();
+
+    visibility.mockReturnValue('visible');
+    await lifecycle('visibilitychange', document);
+    expect(location.pathname + location.search).toBe(registrationURL);
+    expect(screen.getByLabelText('Email')).toBe(formEmail);
+    await lifecycle('focus');
+    await act(async () => f.invalidation());
+    expect(router.replace).toHaveBeenCalledExactlyOnceWith(destination);
+
+    const [href] = router.replace.mock.calls[0];
+    route(href);
+    view.rerender(tree(f));
+    await act(async () => {});
+    restored();
+    await lifecycle('focus');
+    await lifecycle('pageshow');
+    restored();
+    expect(router.replace).toHaveBeenCalledExactlyOnceWith(destination);
+  });
+
+  it.each(['pending', 'interrupted', 'wrong-flow', 'account', 'revision', 'other flow intent', 'unconfirmed origin'] as const)(
+    'leaves the original registration mounted for %s', async refusal => {
+      const f = fixture();
+      await openRegistration(f);
+      await act(async () => auth(refusal === 'account' ? 'other-account' : buyer));
+      const completion = f.complete('verified-email-sign-in');
+      switch (refusal) {
+        case 'pending': case 'interrupted': case 'wrong-flow': f.verdict({ status: refusal }); break;
+        case 'revision': f.verdict({ ...completion, intent: { ...completion.intent, revision: completion.intent.revision + 1 } }); break;
+        case 'other flow intent': f.verdict({ ...completion, intent: { ...completion.intent,
+          scope: { ...completion.intent.scope, flowId: 'other-flow' } } }); break;
+        case 'unconfirmed origin': f.deny(); break;
+      }
+      await lifecycle('focus');
+      expect(location.pathname + location.search).toBe(registrationURL);
+      expect(screen.getByRole('heading', { name: 'Create your account' })).toBeTruthy();
+      expect(router.replace).not.toHaveBeenCalled();
+      expect(screen.queryByRole('list', { name: 'Private listing Q&A' })).toBeNull();
+    },
+  );
+
+  it('rejects a matching registration URL reached from the widget sign-in choice', async () => {
+    const f = fixture();
+    const view = await prepare(f, 'login');
+    route(registrationURL);
+    f.at(registrationURL);
+    view.rerender(tree(f));
+    await act(async () => auth(buyer));
+    f.complete('verified-email-sign-in');
+    await lifecycle('focus');
+    expect(router.replace).not.toHaveBeenCalled();
+  });
+
+  it('rejects a matching registration URL in a document without the registration launch', async () => {
+    const f = fixture();
+    (await openRegistration(f)).unmount();
+    const completion = f.complete('verified-email-sign-in');
+    // A separate adapter instance models a document that never prepared registration.
+    const other = fixture();
+    other.at(registrationURL);
+    other.verdict(completion);
+    auth(buyer);
+    render(tree(other));
+    await lifecycle('focus');
+    expect(router.replace).not.toHaveBeenCalled();
+  });
+
+  it('ignores a stale completion across a query-only registration redirect change', async () => {
+    const f = fixture();
+    const view = await openRegistration(f);
+    const formEmail = screen.getByLabelText('Email');
+    await act(async () => auth(buyer));
+    const completion = f.complete('verified-email-sign-in');
+    let resolve!: (decision: Decision) => void;
+    f.adapter.reconcile.mockImplementationOnce(() => new Promise(value => { resolve = value; }));
+    await lifecycle('focus');
+    const signal = f.adapter.reconcile.mock.calls.at(-1)?.[1];
+    route('/register?redirect=%2Flistings%2Fbeta');
+    view.rerender(tree(f));
+    expect(signal?.aborted).toBe(true);
+    await act(async () => resolve(completion));
+    await lifecycle('focus');
+    expect(screen.getByLabelText('Email')).toBe(formEmail);
+    expect(router.replace).not.toHaveBeenCalled();
+
+    route(registrationURL);
+    view.rerender(tree(f));
+    await lifecycle('focus');
+    expect(router.replace).not.toHaveBeenCalled();
+    expect(screen.queryByRole('list', { name: 'Private listing Q&A' })).toBeNull();
+  });
+
+  it('ignores an older completion when the adapter interrupts the mounted registration', async () => {
+    const f = fixture();
+    await openRegistration(f);
+    await act(async () => auth(buyer));
+    const completion = f.complete('verified-email-sign-in');
+    let resolve!: (decision: Decision) => void;
+    f.adapter.reconcile.mockImplementationOnce(() => new Promise(value => { resolve = value; }));
+    await lifecycle('focus');
+    const signal = f.adapter.reconcile.mock.calls.at(-1)?.[1];
+    await act(async () => {
+      f.verdict({ status: 'interrupted' });
+      f.invalidation();
+    });
+    expect(signal?.aborted).toBe(true);
+    await act(async () => resolve(completion));
+    expect(router.replace).not.toHaveBeenCalled();
+    expect(screen.getByRole('heading', { name: 'Create your account' })).toBeTruthy();
+  });
+
+  it('ignores completion on the verification route and on a later registration visit', async () => {
+    const f = fixture();
+    const view = await openRegistration(f);
+    route('/auth/verify-email?token=synthetic');
+    f.at(location.pathname);
+    view.rerender(tree(f));
+    await act(async () => auth(buyer));
+    f.complete('verified-email-sign-in');
+    await lifecycle('focus');
+    expect(router.replace).not.toHaveBeenCalled();
+
+    route(registrationURL);
+    f.at(registrationURL);
+    view.rerender(tree(f));
+    await lifecycle('focus');
+    expect(router.replace).not.toHaveBeenCalled();
+    expect(screen.queryByRole('list', { name: 'Private listing Q&A' })).toBeNull();
   });
 
   it('reconciles an authorized completion immediately on visible boot', async () => {
