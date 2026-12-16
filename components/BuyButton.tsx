@@ -6,7 +6,7 @@ import { useState, useEffect, useLayoutEffect, useRef, useCallback } from 'react
 import Link from 'next/link';
 import { useAuthStore } from '@/store/auth';
 import { useToast } from '@/components/Toast';
-import { createCheckout, type DomainCheckoutOptions } from '@/api/checkout';
+import { createCheckout, type CheckoutHandoff, type DomainCheckoutOptions } from '@/api/checkout';
 import { checkoutBlock, checkoutDestination, checkoutDomainEnabled, checkoutErrorCode, checkoutOutcome, checkoutWebPath, paymentUrl } from '@/lib/checkout-domain';
 import { getMyOrders } from '@/api/orders';
 import { formatPrice } from '@/lib/format';
@@ -43,7 +43,7 @@ interface BuyButtonProps {
   checkoutContext?: DomainCheckoutOptions;
   onCheckoutStarted?: () => void;
   recoveryOnly?: boolean;
-  handoffReview?: { agreement: unknown; refresh: () => void; checking?: boolean };
+  handoffReview?: { agreement: unknown; refresh: () => void; checking?: boolean; openInspection?: CheckoutHandoff };
 }
 
 export default function BuyButton({
@@ -81,6 +81,7 @@ export default function BuyButton({
   const [licenseVerified, setLicenseVerified] = useState(false);
   const [checkoutRefusal, setCheckoutRefusal] = useState<CheckoutRefusal | null>(null);
   const domainEnabled = checkoutDomainEnabled();
+  const openInspection = handoffReview?.openInspection;
   const requestIdentity = checkoutReplayKey(user?.id || '', listingId, versionId, checkoutContext?.handoffToken);
   const inspectedAgreement = readHeldAgreement(handoffReview?.agreement);
   const inspectionKey = inspectedAgreement
@@ -100,12 +101,12 @@ export default function BuyButton({
   const heldUnavailable = !agreement && (!!heldRefusal || inspectionKey === 'invalid');
   const heldScope = JSON.stringify([visitContext, price, licenseDetails?.sha256, licenseDetails?.covenant_sha256, licenseDetails?.rider_sha256,
     agreement?.version, agreement?.sha256, agreement?.checkbox]);
-  const heldAction = agreement ? JSON.stringify([heldScope, heldConfirmed, authorityConfirmed, licenseVerified, disabledReason,
+  const reviewAction = agreement || handoffReview ? JSON.stringify([heldScope, heldConfirmed, authorityConfirmed, licenseVerified, disabledReason,
     typedName, signerTitle, businessLegalName, jurisdiction]) : null;
-  const currentHeldAction = useRef<string | null>(null);
+  const currentReviewAction = useRef<string | null>(null);
 
-  useLayoutEffect(() => { setHeldConfirmed(false); }, [heldScope]);
-  useLayoutEffect(() => { currentHeldAction.current = heldAction; }, [heldAction]);
+  useLayoutEffect(() => { setHeldConfirmed(false); }, [heldScope, typedName, signerTitle, businessLegalName, jurisdiction]);
+  useLayoutEffect(() => { currentReviewAction.current = reviewAction; }, [reviewAction]);
 
   useLayoutEffect(() => {
     // A fresh object on every setup prevents StrictMode cleanup/setup from reviving work.
@@ -126,22 +127,33 @@ export default function BuyButton({
   }, [domainEnabled, licenseDetails?.sha256, licenseDetails?.covenant_sha256, licenseDetails?.rider_sha256]);
 
   useEffect(() => {
-    // Session renewal must not discard an in-memory claim when storage is unavailable.
-    if (domainEnabled && acceptedRequest.current?.identity === requestIdentity) {
-      setProcessingIdentity(requestIdentity);
-      return;
+    const handoffToken = checkoutContext?.handoffToken;
+    // Keep an in-memory claim when storage is unavailable, including during a status check.
+    const retained = domainEnabled && acceptedRequest.current?.identity === requestIdentity ? acceptedRequest.current : null;
+    const replay = retained ?? (domainEnabled && isAuthenticated && user?.id ? readCheckoutReplay(requestIdentity, !!handoffToken) : null);
+    if (replay && !replay.handoffClaimChanged && handoffToken && openInspection?.status === 'open' && !inflightRef.current
+      && openInspection.listing_id === listingId && openInspection.version_id === versionId
+      && Date.parse(openInspection.expires_at) > Date.now()) {
+      const current = readHeldAgreement(openInspection.held_agreement);
+      if ((current || openInspection.held_agreement === null) && (replay.heldReviewBlocked || (current
+        ? !replayMatchesHeldAgreement(replay, current)
+        : !!replay.acceptance.held_agreement_accepted))) {
+        // The handoff still has no reservation. Fresh consent will use the same token and backend claim ID.
+        clearCheckoutReplay(requestIdentity);
+        acceptedRequest.current = null;
+        setProcessingIdentity(null);
+        setCheckoutRefusal(null);
+        setHeldRefusal(null);
+        setAuthorityConfirmed(false);
+        setHeldConfirmed(false);
+        return;
+      }
     }
-    acceptedRequest.current = null;
-    setProcessingIdentity(null);
-    setCheckoutRefusal(null);
-    if (!domainEnabled || !isAuthenticated || !user?.id) return;
-    const replay = readCheckoutReplay(requestIdentity, !!checkoutContext?.handoffToken);
-    if (replay) {
-      acceptedRequest.current = { ...replay, identity: requestIdentity,
-        options: checkoutContext?.handoffToken ? { handoffToken: checkoutContext.handoffToken } : { checkoutRequestId: replay.checkoutRequestId! } };
-      setProcessingIdentity(requestIdentity);
-    }
-  }, [domainEnabled, isAuthenticated, user?.id, requestIdentity, checkoutContext?.handoffToken]);
+    acceptedRequest.current = retained ?? (replay ? { ...replay, identity: requestIdentity,
+      options: handoffToken ? { handoffToken } : { checkoutRequestId: replay.checkoutRequestId! } } : null);
+    setProcessingIdentity(replay ? requestIdentity : null);
+    if (!retained) setCheckoutRefusal(null);
+  }, [domainEnabled, isAuthenticated, user?.id, requestIdentity, checkoutContext?.handoffToken, openInspection, listingId, versionId]);
 
   // Check if user already purchased this listing
   useEffect(() => {
@@ -209,7 +221,7 @@ export default function BuyButton({
   }
 
   const replay = acceptedRequest.current?.identity === requestIdentity ? acceptedRequest.current : null;
-  const replayBlocked = !!replay && (replay.heldReviewBlocked || handoffReview?.checking || (handoffReview && (
+  const replayBlocked = !!replay && (replay.heldReviewBlocked || replay.handoffClaimChanged || handoffReview?.checking || (handoffReview && (
     handoffReview.agreement !== null
       ? !inspectedAgreement || !replayMatchesHeldAgreement(replay, inspectedAgreement)
       // Consumed but not yet admitted attempts can have no frozen instrument.
@@ -229,7 +241,7 @@ export default function BuyButton({
     if (domainEnabled && replay) {
       if (replayBlocked) return;
     } else if (recoveryOnly || disabledReason || !acceptanceComplete || heldBlocked ||
-      (heldAction !== null && heldAction !== currentHeldAction.current)) return;
+      (reviewAction !== null && reviewAction !== currentReviewAction.current)) return;
     // Dedupe guard: ignore if same listing checkout is in-flight
     const inflightKey = `${listingId}:${versionId ?? 'latest'}`;
     if (inflightRef.current === inflightKey) return;
@@ -291,24 +303,28 @@ export default function BuyButton({
     } catch (err) {
       if (!isCurrent()) return;
       const heldError = heldAgreementRefusal(err);
-      if (heldError) {
+      const handoffClaimChanged = !!checkoutContext?.handoffToken && err instanceof AxiosError
+        && err.response?.status === 409 && checkoutErrorCode(err) === 'CHECKOUT_REQUEST_CHANGED';
+      if (heldError || handoffClaimChanged) {
         setHeldConfirmed(false);
         setCheckoutRefusal(null);
         setHeldRefusal(heldError);
         const request = acceptedRequest.current;
-        if (heldError.agreement) {
+        if (heldError?.agreement) {
           // Structured, valid refusals precede reservation. Review again before creating a claim.
           clearCheckoutReplay(requestIdentity);
           acceptedRequest.current = null;
           setProcessingIdentity(null);
         } else if (domainEnabled && request?.identity === requestIdentity) {
-          // A bare conflict can come from admission after reservation. Retain the claim, disabled.
-          request.heldReviewBlocked = true;
+          // Admission or concurrent consumption can leave a reservation. Require a status check.
+          if (handoffClaimChanged) request.handoffClaimChanged = true;
+          else request.heldReviewBlocked = true;
           saveCheckoutReplay(requestIdentity, {
             acceptance: request.acceptance,
             checkoutRequestId: request.options.checkoutRequestId,
             heldCheckboxSha256: request.heldCheckboxSha256,
-            heldReviewBlocked: true,
+            heldReviewBlocked: request.heldReviewBlocked,
+            handoffClaimChanged: request.handoffClaimChanged,
           });
           setProcessingIdentity(requestIdentity);
         }

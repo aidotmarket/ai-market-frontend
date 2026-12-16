@@ -11,6 +11,7 @@ it('verifies exact UTF-8 bytes and retains the server strings', () => {
 
 it.each([
   undefined, null, [], {}, { ...agreement, version: '\t' }, { ...agreement, checkbox: 1 },
+  { ...agreement, checkbox: 'Malformed UTF-16 \uD800' },
   { ...agreement, sha256: agreement.sha256 + '\n' }, { ...agreement, text: agreement.text.trim() },
   syntheticHeldAgreement('synthetic-2', 'Malformed UTF-16 \uD800'),
 ])('rejects invalid instruments (%j)', value => {

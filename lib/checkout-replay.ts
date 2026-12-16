@@ -8,6 +8,7 @@ export interface CheckoutReplay {
   checkoutRequestId?: string;
   heldCheckboxSha256?: string;
   heldReviewBlocked?: true;
+  handoffClaimChanged?: true;
 }
 
 // Scope to this buyer and purchase. Only a one-way handoff fingerprint enters storage.
@@ -38,6 +39,7 @@ export function readCheckoutReplay(key: string, handoff: boolean): CheckoutRepla
     if (!held && ['held_agreement_version', 'held_agreement_sha256', 'held_agreement_accepted'].some(field => Object.hasOwn(a, field))) return null;
     if (Object.hasOwn(saved, 'heldCheckboxSha256') && (!held || !isCheckoutHash(saved.heldCheckboxSha256))) return null;
     if (Object.hasOwn(saved, 'heldReviewBlocked') && saved.heldReviewBlocked !== true) return null;
+    if (Object.hasOwn(saved, 'handoffClaimChanged') && (!handoff || saved.handoffClaimChanged !== true)) return null;
     // Restore only known acceptance fields; never credentials or submitted CSRF.
     return { acceptance: {
       accept_license_sha256: a.accept_license_sha256, accept_covenant_sha256: a.accept_covenant_sha256,
@@ -46,7 +48,8 @@ export function readCheckoutReplay(key: string, handoff: boolean): CheckoutRepla
       ...held,
     }, ...(!handoff ? { checkoutRequestId: saved.checkoutRequestId } : {}),
     ...(saved.heldCheckboxSha256 ? { heldCheckboxSha256: saved.heldCheckboxSha256 } : {}),
-    ...(saved.heldReviewBlocked ? { heldReviewBlocked: true } : {}) };
+    ...(saved.heldReviewBlocked ? { heldReviewBlocked: true } : {}),
+    ...(saved.handoffClaimChanged ? { handoffClaimChanged: true } : {}) };
   } catch { return null; }
 }
 

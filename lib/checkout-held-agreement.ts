@@ -24,7 +24,8 @@ export const checkoutTextHash = (text: string) => bytesToHex(sha256(new TextEnco
 export function readHeldAgreement(value: unknown): HeldAgreement | null {
   if (!value || typeof value !== 'object') return null;
   const { version, sha256, text, checkbox } = value as Partial<HeldAgreement>;
-  if (!nonblank(version) || !isCheckoutHash(sha256) || !nonblank(text) || !nonblank(checkbox) || /[\uD800-\uDFFF]/u.test(text)
+  if (!nonblank(version) || !isCheckoutHash(sha256) || !nonblank(text) || !nonblank(checkbox)
+    || /[\uD800-\uDFFF]/u.test(text) || /[\uD800-\uDFFF]/u.test(checkbox)
     || checkoutTextHash(text) !== sha256) return null;
   return { version, sha256, text, checkbox };
 }

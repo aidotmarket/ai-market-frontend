@@ -87,7 +87,8 @@ it('requires session, request identity and fresh explicit human acceptance', asy
   await expect(getCheckoutHandoff(token)).rejects.toThrow('FIRST_PARTY_SESSION_REQUIRED');
   expect(mocks.get).not.toHaveBeenCalled(); expect(mocks.post).not.toHaveBeenCalled();
 });
-it.each([{ status: 'unexpected' }, { price_cents: -1 }, { expires_at: 'bad' }, { license_sha256: '' }, { rider_sha256: 'bad' }])('refuses malformed handoff %j', async fields => {
+it.each([{ status: 'unexpected' }, { handoff_id: '' }, { price_cents: -1 }, { expires_at: 'bad' }, { license_sha256: '' },
+  { rider_sha256: 'bad' }, { checkout_status: 'reserved' }, { status: 'consumed' }])('refuses malformed handoff %j', async fields => {
   mocks.get.mockResolvedValue({ data: { ...handoff, ...fields } });
   await expect(getCheckoutHandoff(token)).rejects.toThrow('INVALID_RESPONSE'); expect(mocks.post).not.toHaveBeenCalled();
 });

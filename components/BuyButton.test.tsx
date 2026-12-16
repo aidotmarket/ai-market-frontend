@@ -827,6 +827,8 @@ describe('connector checkout handoff and domain purchase', () => {
     expect(button.disabled).toBe(true);
     expect(vi.mocked(createCheckout).mock.calls[0][2]).not.toHaveProperty('held_agreement_accepted');
     fireEvent.click(checkbox);
+    view.rerender(<ToastProvider><BuyButton {...props} /></ToastProvider>);
+    expect(checkbox.checked).toBe(true);
     expect(createCheckout).toHaveBeenCalledOnce();
     expect(button.disabled).toBe(false);
     fireEvent.click(button);
@@ -837,6 +839,34 @@ describe('connector checkout handoff and domain purchase', () => {
       held_agreement_version: agreement.version, held_agreement_sha256: agreement.sha256, held_agreement_accepted: true });
     if (flag === 'true') expect(options).not.toEqual(vi.mocked(createCheckout).mock.calls[0][3]);
     else expect(options).toBeUndefined();
+  });
+
+  it.each(['true', 'false'])('requires fresh held assent after any signer identity edit with checkout domain flag %s', async flag => {
+    vi.stubEnv('NEXT_PUBLIC_CHECKOUT_DOMAIN_SERVICE_ENABLED', flag);
+    const agreement = syntheticHeldAgreement();
+    vi.mocked(createCheckout).mockRejectedValueOnce(error(422, { code: 'HELD_AGREEMENT_REQUIRED', agreement }))
+      .mockResolvedValueOnce({ checkout_url: 'https://checkout.stripe.com/c/pay/synthetic' } as never);
+    await accept();
+    const consent = await screen.findByRole<HTMLInputElement>('checkbox', { name: agreement.checkbox });
+    const authority = screen.getByRole<HTMLInputElement>('checkbox', { name: 'Confirm licence authority' });
+    const submit = screen.getByRole<HTMLButtonElement>('button', { name: 'Accept and continue to payment' });
+    fireEvent.click(consent);
+    for (const [label, value] of [['Typed full name', 'Bea Buyer'], ['Signer title', 'Treasurer'],
+      ['Business legal name', 'New Buyer Ltd'], ['Country', 'FR']]) {
+      expect(submit.disabled).toBe(false);
+      fireEvent.change(screen.getByLabelText(label), { target: { value } });
+      expect(consent.checked).toBe(false);
+      expect(authority.checked).toBe(false);
+      fireEvent.click(authority);
+      expect(submit.disabled).toBe(true);
+      fireEvent.click(submit);
+      expect(createCheckout).toHaveBeenCalledOnce();
+      fireEvent.click(consent);
+    }
+    fireEvent.click(submit);
+    await waitFor(() => expect(createCheckout).toHaveBeenCalledTimes(2));
+    expect(vi.mocked(createCheckout).mock.calls[1][2]).toMatchObject({ typed_name: 'Bea Buyer', signer_title: 'Treasurer',
+      business_legal_name: 'New Buyer Ltd', jurisdiction: 'FR', held_agreement_accepted: true });
   });
 
   it.each(['true', 'false'])('stale agreement does not start payment with checkout domain flag %s', async flag => {
