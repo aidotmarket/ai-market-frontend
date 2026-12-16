@@ -1,8 +1,9 @@
-import { api } from './client';
-import axios from 'axios';
+import { api, type OwnedRequest } from './client';
+import axios, { type AxiosRequestConfig } from 'axios';
 import { sessionCsrf as checkoutCsrf } from '@/lib/session-csrf';
 import { useAuthStore } from '@/store/auth';
 import { checkoutDomainEnabled, validHandoffToken } from '@/lib/checkout-domain';
+import { isCheckoutHash } from '@/lib/checkout-held-agreement';
 import type { CheckoutCreateResponse, CheckoutVerifyResponse, LicenseAcceptanceFields } from '@/types';
 
 export { checkoutCsrf };
@@ -22,6 +23,7 @@ export interface CheckoutHandoff {
   license_sha256: string;
   covenant_sha256: string;
   rider_sha256: string | null;
+  held_agreement: unknown;
   checkout_status?: 'reserved' | 'provider_unknown' | 'finalised' | 'failed' | 'payment_conflict' | 'refunded';
   checkout_url?: string | null;
   transaction_id?: string;
@@ -49,11 +51,16 @@ export async function getCheckoutHandoff(token: string): Promise<CheckoutHandoff
     headers: { ...headers, 'X-CSRF-Token': csrf },
   });
   if (!data || !['open', 'consumed', 'expired', 'superseded'].includes(data.status)
-    || !['handoff_id', 'listing_id', 'version_id'].every(key => typeof data[key as keyof CheckoutHandoff] === 'string')
-    || !Number.isFinite(Date.parse(data.expires_at)) || !Number.isSafeInteger(data.price_cents) || data.price_cents < 0
-    || !/^[A-Z]{3}$/.test(data.currency) || !/^[a-f0-9]{64}$/.test(data.license_sha256)
-    || !/^[a-f0-9]{64}$/.test(data.covenant_sha256)
-    || (data.rider_sha256 !== null && !/^[a-f0-9]{64}$/.test(data.rider_sha256))) throw new Error('INVALID_RESPONSE');
+    || ![data.handoff_id, data.listing_id, data.version_id].every(id => typeof id === 'string' && id.trim())
+    || typeof data.expires_at !== 'string' || !Number.isFinite(Date.parse(data.expires_at))
+    || !Number.isSafeInteger(data.price_cents) || data.price_cents < 0
+    || typeof data.currency !== 'string' || data.currency.length !== 3 || !/^[A-Z]{3}$/.test(data.currency)
+    || !isCheckoutHash(data.license_sha256) || !isCheckoutHash(data.covenant_sha256)
+    || (data.rider_sha256 !== null && !isCheckoutHash(data.rider_sha256))
+    || (data.status === 'open' && [data.checkout_status, data.checkout_url, data.transaction_id, data.order_id]
+      .some(field => field !== undefined))
+    || (data.status === 'consumed' && !['reserved', 'provider_unknown', 'finalised', 'failed', 'payment_conflict', 'refunded']
+      .includes(data.checkout_status ?? ''))) throw new Error('INVALID_RESPONSE');
   return data;
 }
 
@@ -80,13 +87,19 @@ export async function createCheckout(
     return data;
   }
   const frontendUrl = typeof window !== 'undefined' ? window.location.origin : '';
-  const res = await api.post<CheckoutCreateResponse>('/checkout/create', {
+  const payload = {
     listing_id: listingId,
     ...(versionId ? { version_id: versionId } : {}),
     ...(acceptance ?? {}),
     success_url: `${frontendUrl}/checkout/success?session_id={CHECKOUT_SESSION_ID}`,
     cancel_url: `${frontendUrl}/checkout/cancel`,
-  });
+  };
+  const noReplay: AxiosRequestConfig & Pick<OwnedRequest, 'skipAuthReplay' | 'refreshAuthWithoutReplay'> = {
+    skipAuthReplay: true, refreshAuthWithoutReplay: true,
+  };
+  const res = acceptance?.held_agreement_accepted
+    ? await api.post<CheckoutCreateResponse>('/checkout/create', payload, noReplay)
+    : await api.post<CheckoutCreateResponse>('/checkout/create', payload);
   return res.data;
 }
 

@@ -6,7 +6,7 @@ import { useState, useEffect, useLayoutEffect, useRef, useCallback } from 'react
 import Link from 'next/link';
 import { useAuthStore } from '@/store/auth';
 import { useToast } from '@/components/Toast';
-import { createCheckout, type DomainCheckoutOptions } from '@/api/checkout';
+import { createCheckout, type CheckoutHandoff, type DomainCheckoutOptions } from '@/api/checkout';
 import { checkoutBlock, checkoutDestination, checkoutDomainEnabled, checkoutErrorCode, checkoutOutcome, checkoutWebPath, paymentUrl } from '@/lib/checkout-domain';
 import { getMyOrders } from '@/api/orders';
 import { formatPrice } from '@/lib/format';
@@ -20,7 +20,8 @@ import CountrySelect from '@/components/CountrySelect';
 import type { BuyerOrder, LicenseAcceptanceFields, ListingLicenseDetails } from '@/types';
 import { AxiosError } from 'axios';
 import ListingLicenseDisclosure from '@/components/ListingLicenseDisclosure';
-import { checkoutReplayKey, readCheckoutReplay, saveCheckoutReplay, clearCheckoutReplay } from '@/lib/checkout-replay';
+import { checkoutReplayKey, readCheckoutReplay, saveCheckoutReplay, clearCheckoutReplay, replayMatchesHeldAgreement, type CheckoutReplay } from '@/lib/checkout-replay';
+import { checkoutTextHash, heldAgreementRefusal, readHeldAgreement, type HeldAgreement } from '@/lib/checkout-held-agreement';
 import { useListingOwnership } from '@/hooks/useListingOwnership';
 import { hasDeliveredOrderNavigation, isExistingPurchaseStatus } from '@/lib/order-status';
 
@@ -42,6 +43,7 @@ interface BuyButtonProps {
   checkoutContext?: DomainCheckoutOptions;
   onCheckoutStarted?: () => void;
   recoveryOnly?: boolean;
+  handoffReview?: { agreement: unknown; refresh: () => void; checking?: boolean; openInspection?: CheckoutHandoff };
 }
 
 export default function BuyButton({
@@ -62,6 +64,7 @@ export default function BuyButton({
   checkoutContext,
   onCheckoutStarted,
   recoveryOnly = false,
+  handoffReview,
 }: BuyButtonProps) {
   const termsVersion = useServedTermsVersion();
   const { user, isAuthenticated, hydrated, isLoading } = useAuthStore();
@@ -78,14 +81,32 @@ export default function BuyButton({
   const [licenseVerified, setLicenseVerified] = useState(false);
   const [checkoutRefusal, setCheckoutRefusal] = useState<CheckoutRefusal | null>(null);
   const domainEnabled = checkoutDomainEnabled();
+  const openInspection = handoffReview?.openInspection;
   const requestIdentity = checkoutReplayKey(user?.id || '', listingId, versionId, checkoutContext?.handoffToken);
+  const inspectedAgreement = readHeldAgreement(handoffReview?.agreement);
+  const inspectionKey = inspectedAgreement
+    ? JSON.stringify([inspectedAgreement.version, inspectedAgreement.sha256, inspectedAgreement.checkbox])
+    : handoffReview && handoffReview.agreement !== null ? 'invalid' : null;
   // Only committed context changes retire work; object/token refresh and field edits do not.
-  const visitContext = JSON.stringify([requestIdentity, isAuthenticated, isOwner, domainEnabled, getTermsPartyContext(user)]);
+  const visitContext = JSON.stringify([requestIdentity, isAuthenticated, isOwner, domainEnabled, getTermsPartyContext(user), inspectionKey]);
   const checkoutVisit = useRef<{ context: string } | null>(null);
-  const acceptedRequest = useRef<{ identity: string; acceptance: LicenseAcceptanceFields; options: DomainCheckoutOptions } | null>(null);
+  const acceptedRequest = useRef<(CheckoutReplay & { identity: string; options: DomainCheckoutOptions }) | null>(null);
   const [processingIdentity, setProcessingIdentity] = useState<string | null>(null);
+  const [heldRefusal, setHeldRefusal] = useState<{ agreement: HeldAgreement | null; outcomeUnknown?: true } | null>(null);
+  const [heldConfirmed, setHeldConfirmed] = useState(false);
   const inflightRef = useRef<string | null>(null);
   const { ensureTermsAccepted, TermsGatePrompt, checkingTerms } = useTermsGate('buyer', { actionContextKey: visitContext });
+  const agreement = heldRefusal ? heldRefusal.agreement : inspectedAgreement;
+  const legacyOutcomeUnknown = heldRefusal?.outcomeUnknown === true;
+  const heldUnavailable = !agreement && (!!heldRefusal || inspectionKey === 'invalid');
+  const heldScope = JSON.stringify([visitContext, price, licenseDetails?.sha256, licenseDetails?.covenant_sha256, licenseDetails?.rider_sha256,
+    agreement?.version, agreement?.sha256, agreement?.checkbox]);
+  const reviewAction = agreement || handoffReview ? JSON.stringify([heldScope, heldConfirmed, authorityConfirmed, licenseVerified, disabledReason,
+    typedName, signerTitle, businessLegalName, jurisdiction]) : null;
+  const currentReviewAction = useRef<string | null>(null);
+
+  useLayoutEffect(() => { setHeldConfirmed(false); }, [heldScope, typedName, signerTitle, businessLegalName, jurisdiction]);
+  useLayoutEffect(() => { currentReviewAction.current = reviewAction; }, [reviewAction]);
 
   useLayoutEffect(() => {
     // A fresh object on every setup prevents StrictMode cleanup/setup from reviving work.
@@ -94,6 +115,7 @@ export default function BuyButton({
     inflightRef.current = null;
     setLoading(false);
     setCheckoutRefusal(null);
+    setHeldRefusal(null);
     return () => { checkoutVisit.current = null; };
   }, [visitContext]);
   const handleVerificationChange = useCallback((verified: boolean) => setLicenseVerified(verified), []);
@@ -105,22 +127,33 @@ export default function BuyButton({
   }, [domainEnabled, licenseDetails?.sha256, licenseDetails?.covenant_sha256, licenseDetails?.rider_sha256]);
 
   useEffect(() => {
-    // Session renewal must not discard an in-memory claim when storage is unavailable.
-    if (domainEnabled && acceptedRequest.current?.identity === requestIdentity) {
-      setProcessingIdentity(requestIdentity);
-      return;
+    const handoffToken = checkoutContext?.handoffToken;
+    // Keep an in-memory claim when storage is unavailable, including during a status check.
+    const retained = domainEnabled && acceptedRequest.current?.identity === requestIdentity ? acceptedRequest.current : null;
+    const replay = retained ?? (domainEnabled && isAuthenticated && user?.id ? readCheckoutReplay(requestIdentity, !!handoffToken) : null);
+    if (replay && !replay.handoffClaimChanged && handoffToken && openInspection?.status === 'open' && !inflightRef.current
+      && openInspection.listing_id === listingId && openInspection.version_id === versionId
+      && Date.parse(openInspection.expires_at) > Date.now()) {
+      const current = readHeldAgreement(openInspection.held_agreement);
+      if ((current || openInspection.held_agreement === null) && (replay.heldReviewBlocked || (current
+        ? !replayMatchesHeldAgreement(replay, current)
+        : !!replay.acceptance.held_agreement_accepted))) {
+        // The handoff still has no reservation. Fresh consent will use the same token and backend claim ID.
+        clearCheckoutReplay(requestIdentity);
+        acceptedRequest.current = null;
+        setProcessingIdentity(null);
+        setCheckoutRefusal(null);
+        setHeldRefusal(null);
+        setAuthorityConfirmed(false);
+        setHeldConfirmed(false);
+        return;
+      }
     }
-    acceptedRequest.current = null;
-    setProcessingIdentity(null);
-    setCheckoutRefusal(null);
-    if (!domainEnabled || !isAuthenticated || !user?.id) return;
-    const replay = readCheckoutReplay(requestIdentity, !!checkoutContext?.handoffToken);
-    if (replay) {
-      acceptedRequest.current = { identity: requestIdentity, acceptance: replay.acceptance,
-        options: checkoutContext?.handoffToken ? { handoffToken: checkoutContext.handoffToken } : { checkoutRequestId: replay.checkoutRequestId! } };
-      setProcessingIdentity(requestIdentity);
-    }
-  }, [domainEnabled, isAuthenticated, user?.id, requestIdentity, checkoutContext?.handoffToken]);
+    acceptedRequest.current = retained ?? (replay ? { ...replay, identity: requestIdentity,
+      options: handoffToken ? { handoffToken } : { checkoutRequestId: replay.checkoutRequestId! } } : null);
+    setProcessingIdentity(replay ? requestIdentity : null);
+    if (!retained) setCheckoutRefusal(null);
+  }, [domainEnabled, isAuthenticated, user?.id, requestIdentity, checkoutContext?.handoffToken, openInspection, listingId, versionId]);
 
   // Check if user already purchased this listing
   useEffect(() => {
@@ -187,12 +220,28 @@ export default function BuyButton({
     );
   }
 
+  const replay = acceptedRequest.current?.identity === requestIdentity ? acceptedRequest.current : null;
+  const replayBlocked = !!replay && (replay.heldReviewBlocked || replay.handoffClaimChanged || handoffReview?.checking || (handoffReview && (
+    handoffReview.agreement !== null
+      ? !inspectedAgreement || !replayMatchesHeldAgreement(replay, inspectedAgreement)
+      // Consumed but not yet admitted attempts can have no frozen instrument.
+      : !recoveryOnly && !!replay.acceptance.held_agreement_accepted
+  )));
+  const acceptanceComplete = !licenseDetails || (
+    licenseVerified && typedName.trim() && signerTitle.trim() && businessLegalName.trim() &&
+    /^[A-Za-z]{2}$/.test(jurisdiction.trim()) && authorityConfirmed
+  );
+  const heldBlocked = legacyOutcomeUnknown || heldUnavailable || (!!agreement && (!licenseDetails || !heldConfirmed));
+  const refreshHeldReview = () => handoffReview ? handoffReview.refresh() : window.location.reload();
+
   const startCheckout = async () => {
     const visit = checkoutVisit.current;
     const isCurrent = () => visit !== null && checkoutVisit.current === visit;
     if (!isCurrent() || visit?.context !== visitContext) return;
-    if (recoveryOnly && acceptedRequest.current?.identity !== requestIdentity) return;
-    if (disabledReason && !(domainEnabled && acceptedRequest.current?.identity === requestIdentity)) return;
+    if (domainEnabled && replay) {
+      if (replayBlocked) return;
+    } else if (recoveryOnly || disabledReason || !acceptanceComplete || heldBlocked ||
+      (reviewAction !== null && reviewAction !== currentReviewAction.current)) return;
     // Dedupe guard: ignore if same listing checkout is in-flight
     const inflightKey = `${listingId}:${versionId ?? 'latest'}`;
     if (inflightRef.current === inflightKey) return;
@@ -210,16 +259,23 @@ export default function BuyButton({
         signer_title: signerTitle.trim(),
         business_legal_name: businessLegalName.trim(),
         jurisdiction: jurisdiction.trim().toUpperCase(),
+        ...(agreement && heldConfirmed ? {
+          held_agreement_version: agreement.version,
+          held_agreement_sha256: agreement.sha256,
+          held_agreement_accepted: true,
+        } : {}),
       } : undefined;
       if (domainEnabled) {
         if (acceptedRequest.current?.identity !== requestIdentity) {
           if (!acceptance) { toast('Review the current licence before purchasing.', 'error'); return; }
           acceptedRequest.current = { identity: requestIdentity, acceptance: { ...acceptance },
+            ...(agreement ? { heldCheckboxSha256: checkoutTextHash(agreement.checkbox) } : {}),
             options: checkoutContext ? { ...checkoutContext } : { checkoutRequestId: crypto.randomUUID() } };
         }
         const request = acceptedRequest.current;
         // Write before POST: a lost response or reload must reuse the accepted claim.
         saveCheckoutReplay(requestIdentity, { acceptance: request.acceptance,
+          ...(request.heldCheckboxSha256 ? { heldCheckboxSha256: request.heldCheckboxSha256 } : {}),
           ...(request.options.checkoutRequestId ? { checkoutRequestId: request.options.checkoutRequestId } : {}) });
         onCheckoutStarted?.();
         if (!isCurrent()) return;
@@ -238,14 +294,47 @@ export default function BuyButton({
 
       // Validate Stripe URL before redirect (AG-G2-M4)
       if (!paymentUrl(checkout_url)) {
-        toast('Invalid checkout URL received. Please try again.', 'error');
+        if (agreement) setHeldRefusal({ agreement, outcomeUnknown: true });
+        else toast('Invalid checkout URL received. Please try again.', 'error');
         return;
       }
 
       window.location.href = checkout_url;
     } catch (err) {
       if (!isCurrent()) return;
+      const heldError = heldAgreementRefusal(err);
+      const handoffClaimChanged = !!checkoutContext?.handoffToken && err instanceof AxiosError
+        && err.response?.status === 409 && checkoutErrorCode(err) === 'CHECKOUT_REQUEST_CHANGED';
+      if (heldError || handoffClaimChanged) {
+        setHeldConfirmed(false);
+        setCheckoutRefusal(null);
+        setHeldRefusal(heldError);
+        const request = acceptedRequest.current;
+        if (heldError?.agreement) {
+          // Structured, valid refusals precede reservation. Review again before creating a claim.
+          clearCheckoutReplay(requestIdentity);
+          acceptedRequest.current = null;
+          setProcessingIdentity(null);
+        } else if (domainEnabled && request?.identity === requestIdentity) {
+          // Admission or concurrent consumption can leave a reservation. Require a status check.
+          if (handoffClaimChanged) request.handoffClaimChanged = true;
+          else request.heldReviewBlocked = true;
+          saveCheckoutReplay(requestIdentity, {
+            acceptance: request.acceptance,
+            checkoutRequestId: request.options.checkoutRequestId,
+            heldCheckboxSha256: request.heldCheckboxSha256,
+            heldReviewBlocked: request.heldReviewBlocked,
+            handoffClaimChanged: request.handoffClaimChanged,
+          });
+          setProcessingIdentity(requestIdentity);
+        }
+        return;
+      }
       const outcome = domainEnabled ? checkoutOutcome(err) : null;
+      if (!domainEnabled && agreement && checkoutOutcome(err) === 'retry') {
+        setHeldRefusal({ agreement, outcomeUnknown: true });
+        return;
+      }
       if (outcome === 'retry' || outcome === 'auth' || outcome === 'operator') setProcessingIdentity(requestIdentity);
       if (outcome === 'retry') { setCheckoutRefusal(null); return; }
       if (err instanceof AxiosError) {
@@ -270,27 +359,47 @@ export default function BuyButton({
 
   const handleBuy = async () => {
     const visit = checkoutVisit.current;
-    if (!visit || visit.context !== visitContext) return;
+    if (!visit || visit.context !== visitContext || heldBlocked || !acceptanceComplete) return;
     setCheckoutRefusal(null);
+    let handlingBuy = true;
     await ensureTermsAccepted(() => {
-      if (checkoutVisit.current === visit) return startCheckout();
+      // A later click in the platform terms modal is not a held checkout confirmation.
+      if (checkoutVisit.current === visit && (!agreement || handlingBuy)) return startCheckout();
     }, licenseDetails ? {
       signerFullName: typedName,
       signerTitle,
       businessLegalName,
       jurisdiction,
     } : undefined);
+    handlingBuy = false;
   };
 
-  const acceptanceComplete = !licenseDetails || (
-    licenseVerified && typedName.trim() && signerTitle.trim() && businessLegalName.trim() &&
-    /^[A-Za-z]{2}$/.test(jurisdiction.trim()) && authorityConfirmed
-  );
+  const heldNotice = legacyOutcomeUnknown
+    ? <div role="alert" className="space-y-2 text-sm"><p>Checkout outcome is unknown. Check your purchases for its status.</p>
+        <Link href="/dashboard/orders" className="underline">View purchases</Link></div>
+    : heldUnavailable
+    ? <div role="alert" className="space-y-2 text-sm"><p>The held seller buyer agreement could not be verified. Checkout is blocked.</p>
+        <button type="button" className="underline" onClick={refreshHeldReview}>Refresh checkout review</button></div>
+    : agreement && <div className="space-y-3 rounded-lg border border-gray-200 p-4 text-sm">
+        <p className="whitespace-pre-wrap break-words">{agreement.text}</p>
+        <label className="flex items-start gap-3">
+          <input type="checkbox" checked={heldConfirmed} disabled={!licenseDetails || loading || checkingTerms}
+            onChange={event => setHeldConfirmed(event.target.checked)} className="mt-1 h-4 w-4 accent-indigo-700" />
+          <span className="whitespace-pre-wrap break-words">{agreement.checkbox}</span>
+        </label>
+        {!licenseDetails && <div role="alert"><p>The current licence must be available before you can continue.</p>
+              <button type="button" className="underline" onClick={refreshHeldReview}>Refresh checkout review</button></div>}
+      </div>;
 
   if (domainEnabled && processingIdentity === requestIdentity) return <div className="space-y-4">
-    {!checkoutRefusal?.blocked && <p role="status">Checkout is processing. Retry to check the same purchase.</p>}
+    {replayBlocked
+      ? <div role="alert"><p>Checkout recovery is blocked. Check the status of the original purchase.</p>
+        {handoffReview
+          ? !handoffReview.checking && <button type="button" className="underline" onClick={refreshHeldReview}>Refresh checkout review</button>
+          : <Link href="/dashboard/orders" className="underline">View purchases</Link>}</div>
+      : !checkoutRefusal?.blocked && <p role="status">Checkout is processing. Retry to check the same purchase.</p>}
     {checkoutRefusal && <div role="alert"><p>{checkoutRefusal.message}</p>{checkoutRefusal.webPath && <Link href={checkoutRefusal.webPath} prefetch={checkoutRefusal.webPath.startsWith('/listings/') ? false : undefined}>{checkoutRefusal.code === 'TERMS_ACCEPTANCE_REQUIRED' ? 'Accept platform terms' : checkoutRefusal.linkLabel ?? 'Review listing'}</Link>}</div>}
-    <button type="button" disabled={loading || !!checkoutRefusal?.blocked} onClick={startCheckout} className="rounded-lg bg-[#3F51B5] px-5 py-2.5 text-white disabled:opacity-50">
+    <button type="button" disabled={loading || !!checkoutRefusal?.blocked || !!replayBlocked} onClick={startCheckout} className="rounded-lg bg-[#3F51B5] px-5 py-2.5 text-white disabled:opacity-50">
       {loading ? 'Checking checkout…' : 'Retry checkout'}
     </button>
   </div>;
@@ -344,6 +453,7 @@ export default function BuyButton({
           <span>I am authorised to accept for {businessLegalName.trim() || 'the named legal business'}.</span>
         </label>
         {!licenseVerified && <p className="text-xs text-gray-600">You can continue to payment once the licence documents are verified.</p>}
+        {heldNotice}
         {checkoutRefusal && (
           <div role="alert" className="rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-800">
             <p>{checkoutRefusal.message}</p>
@@ -353,7 +463,7 @@ export default function BuyButton({
         )}
         <button
           onClick={handleBuy}
-          disabled={loading || checkingPurchase || checkingTerms || !!disabledReason || !acceptanceComplete || (domainEnabled && !!checkoutRefusal?.blocked)}
+          disabled={loading || checkingPurchase || checkingTerms || !!disabledReason || !acceptanceComplete || heldBlocked || (domainEnabled && !!checkoutRefusal?.blocked)}
           className="w-full rounded-lg bg-[#3F51B5] px-4 py-2.5 text-sm font-medium text-white hover:bg-[#3545a0] disabled:cursor-not-allowed disabled:opacity-50"
         >
           {loading || checkingTerms ? (checkingTerms ? 'Checking terms...' : 'Opening Stripe…') : 'Accept and continue to payment'}
@@ -367,10 +477,11 @@ export default function BuyButton({
     <div>
       <TermsGatePrompt />
       {usesCardProceedsTerms(termsVersion) && <p className="text-sm text-gray-600">{CARD_BUYER_TOTAL}</p>}
+      {heldNotice}
       {checkoutRefusal && <div role="alert"><p>{checkoutRefusal.message}</p>{checkoutRefusal.webPath && <Link href={checkoutRefusal.webPath} prefetch={checkoutRefusal.webPath.startsWith('/listings/') ? false : undefined}>{checkoutRefusal.linkLabel ?? 'Review listing'}</Link>}</div>}
       <button
         onClick={handleBuy}
-        disabled={loading || checkingPurchase || checkingTerms || !!disabledReason || domainEnabled}
+        disabled={loading || checkingPurchase || checkingTerms || !!disabledReason || domainEnabled || heldBlocked}
         className="w-full rounded-lg bg-[#3F51B5] px-4 py-2.5 text-sm font-medium text-white hover:bg-[#3545a0] disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center"
       >
         {loading || checkingTerms ? (

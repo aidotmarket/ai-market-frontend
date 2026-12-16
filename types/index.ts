@@ -721,6 +721,9 @@ export interface CheckoutCreateRequest {
 }
 
 export interface LicenseAcceptanceFields {
+  held_agreement_version?: string;
+  held_agreement_sha256?: string;
+  held_agreement_accepted?: true;
   accept_license_sha256: string;
   accept_covenant_sha256: string;
   accept_rider_sha256: string | null;
