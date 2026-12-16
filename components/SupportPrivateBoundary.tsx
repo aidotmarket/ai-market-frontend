@@ -10,10 +10,16 @@ import { Layout } from '@/components/Layout';
 import { AllAIProvider } from '@/components/allai/AllAIContext';
 import AllAIFab from '@/components/allai/AllAIFab';
 import AllAIPanel from '@/components/allai/AllAIPanel';
+import { ListingReturnBoundary, type ListingReturnAdapter } from '@/components/ListingReturnBoundary';
+import type { ListingAdmission } from '@/lib/continuity/listing';
 
 // Mailbox consumption has no allAI/history/analytics widgets. The normal tree
 // is preserved for every other route; auth uses its existing store directly.
-export function SupportPrivateBoundary({ children }: { children: React.ReactNode }) {
+export function SupportPrivateBoundary({ children, listingReturnAdapter, listingAdmission }: {
+  children: React.ReactNode;
+  listingReturnAdapter?: ListingReturnAdapter;
+  listingAdmission?: ListingAdmission;
+}) {
   useHandoffBoundary();
   const path = usePathname();
   useLayoutEffect(() => {
@@ -26,7 +32,12 @@ export function SupportPrivateBoundary({ children }: { children: React.ReactNode
   return (
     <Providers>
       <AllAIProvider>
-        <Layout><PendingProfileChanges />{children}</Layout>
+        <Layout>
+          <PendingProfileChanges />
+          {listingReturnAdapter
+            ? <ListingReturnBoundary adapter={listingReturnAdapter} initialAdmission={listingAdmission}>{children}</ListingReturnBoundary>
+            : children}
+        </Layout>
         <AllAIFab />
         <AllAIPanel dockOnDesktop={dockOnDesktop} />
       </AllAIProvider>

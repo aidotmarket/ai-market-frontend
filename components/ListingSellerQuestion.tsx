@@ -28,7 +28,8 @@ export function sellerQuestionLengthIssue(question: string) {
   return length < 10 ? 'sellerTooShort' : length > 5000 ? 'sellerOverLimit' : undefined;
 }
 
-export function SellerQuestionChoice({ scope, question, independentQuestion, copy, onCancel, current, onAuthNavigation, surface = 'widget' }: {
+export function SellerQuestionChoice({ scope, question, independentQuestion, copy, onCancel, current, onAuthNavigation,
+  prepareReturn, surface = 'widget' }: {
   scope: ListingDraftScope;
   surface?: 'widget' | 'panel';
   question: string;
@@ -36,6 +37,7 @@ export function SellerQuestionChoice({ scope, question, independentQuestion, cop
   copy: ListingQuestionResources;
   onCancel: () => void;
   current: () => boolean;
+  prepareReturn?: (entry: 'login' | 'register') => boolean;
   onAuthNavigation?: () => void;
 }) {
   const titleId = useId();
@@ -59,7 +61,8 @@ export function SellerQuestionChoice({ scope, question, independentQuestion, cop
           <Link key={entry} href={`/${entry}?redirect=${redirect}`} prefetch={false}
             onNavigate={event => {
               if (!current() || sellerQuestionLengthIssue(question)
-                || !stageListingSellerDraft(scope, question, entry, independentQuestion, surface)) {
+                || !(prepareReturn ? prepareReturn(entry)
+                  : stageListingSellerDraft(scope, question, entry, independentQuestion, surface))) {
                 event.preventDefault();
                 return;
               }

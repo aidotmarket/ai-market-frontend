@@ -97,7 +97,7 @@ function scopeParts(scope: FlowScope) {
   return [scope.visitId, scope.generation, scope.flowId, scope.kind, scope.resourceId, scope.destination];
 }
 
-function scopeMatches(a: FlowScope, b: FlowScope) {
+export function scopeMatches(a: FlowScope, b: FlowScope) {
   const actual = scopeParts(a);
   return scopeParts(b).every((part, i) => part === actual[i]);
 }

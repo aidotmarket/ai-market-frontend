@@ -3,9 +3,17 @@
 import { createContext } from 'react';
 import type { AnonymousAllAILocale, AnonymousSafeOutcome } from '@/lib/i18n/anonymous-allai';
 import { clearRetiredCheckpoint, openCheckpoint, type CheckpointOptions, type FlowScope } from './checkpoint';
+import type { Snapshot } from './state';
 
-type ListingScope = Extract<FlowScope, { kind: 'listing' }>;
+export type ListingScope = Extract<FlowScope, { kind: 'listing' }>;
 type ListingQuestionResponse = { body: ReadableStream<Uint8Array> } | { outcome: AnonymousSafeOutcome };
+
+export type ListingQuestionSelection = { kind: 'turn'; ordinal: number } | { kind: 'draft'; draftRevision: number };
+export type ListingReturnIntent = {
+  scope: ListingScope;
+  revision: number;
+  selection: ListingQuestionSelection;
+};
 
 export type ListingAdmission = {
   options: CheckpointOptions & { scope: ListingScope };
@@ -15,11 +23,26 @@ export type ListingAdmission = {
   authOwner: number;
   /** Map recognized pre-stream refusals to safe outcome codes. The provider owns server-side writer fencing. */
   streamQuestion: (question: string, locale: AnonymousAllAILocale, signal: AbortSignal) => Promise<ListingQuestionResponse>;
+  prepareReturn?: (intent: ListingReturnIntent, entry: 'login' | 'register') => boolean;
+  recovery?: {
+    matchesRevision: (revision: number) => boolean;
+    acceptRevision: (revision: number) => void;
+    selection: ListingQuestionSelection;
+    dismissed: () => boolean;
+    dismiss: () => void;
+  };
 };
 
 /** The listing route has no provider. An adapter uses null while admission is
  * missing or pending, so the widget withholds all checkpoint and legacy data. */
 export const ListingContinuity = createContext<ListingAdmission | null | undefined>(undefined);
+
+export function selectedListingQuestion(snapshot: Snapshot<'listing'>, selection: ListingQuestionSelection) {
+  const turn = selection.kind === 'turn' ? snapshot.turns.find(turn => turn.ordinal === selection.ordinal) : undefined;
+  const text = selection.kind === 'draft' && snapshot.draftRevision === selection.draftRevision
+    ? snapshot.draft.question : turn && turn.result.kind !== 'pending' && !turn.privateReply ? turn.question : undefined;
+  return text && !snapshot.turns.some(turn => turn.privateReply && turn.question.trim() === text.trim()) ? text : undefined;
+}
 
 export function openListingCheckpoint(admission: ListingAdmission, accountId: string | null, isCurrentBinding: () => boolean) {
   const { options, operation, credential, key } = admission;
@@ -45,7 +68,8 @@ export function openListingCheckpoint(admission: ListingAdmission, accountId: st
 
   const { checkpoint } = opened;
   const restored = checkpoint.read();
-  if (restored.status === 'active' && restored.snapshot.kind === 'listing' && restored.snapshot.accountId !== undefined) {
+  if (restored.status === 'active' && restored.snapshot.kind === 'listing' && restored.snapshot.accountId !== undefined
+    && (!admission.recovery || admission.recovery.matchesRevision(restored.snapshot.revision))) {
     if (restored.snapshot.accountId === accountId) {
       opening = false;
       return { checkpoint, snapshot: restored.snapshot };
@@ -53,6 +77,7 @@ export function openListingCheckpoint(admission: ListingAdmission, accountId: st
     if (restored.snapshot.accountId === null && accountId !== null) {
       const bound = checkpoint.accept({ type: 'bind-listing', accountId });
       if (bound.status === 'accepted' && bound.snapshot.kind === 'listing') {
+        admission.recovery?.acceptRevision(bound.snapshot.revision);
         opening = false;
         return { checkpoint, snapshot: bound.snapshot };
       }
