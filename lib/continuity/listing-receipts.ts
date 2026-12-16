@@ -29,6 +29,17 @@ export type ListingDeliveryAttempt = Readonly<{
 }>;
 
 type DeliveryOutcome = 'pending' | 'unknown' | 'held' | 'failed' | 'delivered';
+type ReceiptOutcome = DeliveryOutcome | 'committed';
+
+export type ListingOpenReceiptBinding = Readonly<{
+  scope: ListingReceiptScope;
+  attempt: ListingDeliveryAttempt;
+  targetInquiryId?: string;
+}>;
+
+export type ListingOpenReceiptResult =
+  | { kind: 'committed'; inquiryId: string; messageId: string }
+  | { kind: 'unresolved' | 'access-lost' };
 
 export type ListingDeliveryReceipt = Readonly<{
   attempt: ListingDeliveryAttempt;
@@ -47,8 +58,14 @@ export type ListingReceiptReader = (scope: ListingReceiptScope) => Promise<
 export interface ListingReceiptModel {
   subscribe(listener: () => void): () => void;
   getVersion(): number;
-  read(selection: ListingReceiptSelection): { outcome: DeliveryOutcome | 'none'; canIssue: boolean };
+  read(selection: ListingReceiptSelection): { outcome: ReceiptOutcome | 'none'; canIssue: boolean };
   refresh(draft?: MatchedListingDraft): Promise<void>;
+  /** Reconcile an attempt already present through reservation or an authorized inventory. */
+  reconcileOpen(
+    binding: ListingOpenReceiptBinding,
+    isAuthorized: () => boolean,
+    lookup: (isCurrent: () => boolean) => Promise<ListingOpenReceiptResult>,
+  ): Promise<ListingOpenReceiptResult>;
   retainedDrafts(currentDraftRevision: number): readonly RetainedDraft[];
   promote(question: ListingReceiptQuestion, turnOrdinal: number): boolean;
   /** Call only on explicit, independently authorized issuance. Reserves once
@@ -70,16 +87,20 @@ function questionKey({ id, draftRevision }: ListingReceiptQuestion) {
   return JSON.stringify([id, draftRevision]);
 }
 
-function isFinal(outcome: DeliveryOutcome) {
+function isFinal(outcome: ReceiptOutcome) {
   return outcome === 'held' || outcome === 'failed' || outcome === 'delivered';
 }
 
-function canIssueAfter(outcome: DeliveryOutcome | 'none') {
+function canIssueAfter(outcome: ReceiptOutcome | 'none') {
   return outcome === 'none' || outcome === 'held' || outcome === 'failed';
 }
 
+function immutableAttempt(attempt: ListingDeliveryAttempt) {
+  return Object.freeze({ ...attempt, question: Object.freeze({ ...attempt.question }) });
+}
+
 function createBinding(scope: ListingReceiptScope, readReceipts: ListingReceiptReader) {
-  const receipts = new Map<string, ListingDeliveryReceipt>();
+  const receipts = new Map<string, { attempt: ListingDeliveryAttempt; outcome: ReceiptOutcome }>();
   const retained = new Map<string, RetainedDraft>();
   const turns = new Map<number, ListingReceiptQuestion>();
   const ordinals = new Map<string, number>();
@@ -129,12 +150,14 @@ function createBinding(scope: ListingReceiptScope, readReceipts: ListingReceiptR
     commands.set(attempt.commandId, { key, number: attempt.number });
     if (previous && (attempt.number < previousNumber
       || (attempt.number === previousNumber
-        && (isFinal(previous.outcome) || (previous.outcome === 'unknown' && outcome === 'pending'))))) return true;
+        && (isFinal(previous.outcome)
+          || (previous.outcome === 'committed' && outcome !== 'delivered')
+          || (previous.outcome === 'unknown' && outcome === 'pending'))))) return true;
 
     // Preserve the local reservation object so a lost acknowledgement can still
     // be recorded after a pending read for the same attempt.
     const currentAttempt = previous && attempt.number === previousNumber
-      ? previous.attempt : { ...attempt, question: { ...attempt.question } };
+      ? previous.attempt : immutableAttempt(attempt);
     receipts.set(key, { attempt: currentAttempt, outcome });
     return true;
   }
@@ -192,6 +215,26 @@ function createBinding(scope: ListingReceiptScope, readReceipts: ListingReceiptR
       if (readNumber === latestRead) ready = valid;
       publish();
     },
+    async reconcileOpen(binding, isAuthorized, lookup) {
+      const key = questionKey(binding.attempt.question);
+      const attempt = receipts.get(key)?.attempt;
+      if (!attempt || !sameScope(scope, binding.scope) || attempt.number !== binding.attempt.number
+        || attempt.commandId !== binding.attempt.commandId) return { kind: 'unresolved' };
+
+      const isCurrent = () => {
+        const receipt = receipts.get(key);
+        return active && receipt?.attempt === attempt
+          && (receipt.outcome === 'pending' || receipt.outcome === 'unknown') && isAuthorized();
+      };
+      if (!isCurrent()) return { kind: 'unresolved' };
+      const result = await lookup(isCurrent);
+      if (!isCurrent()) return { kind: 'unresolved' };
+      if (result.kind === 'committed') {
+        receipts.set(key, { attempt, outcome: 'committed' });
+        publish();
+      }
+      return result;
+    },
     promote(question, turnOrdinal) {
       if (!active || !linkTurn(question, turnOrdinal)) return false;
       publish();
@@ -205,7 +248,7 @@ function createBinding(scope: ListingReceiptScope, readReceipts: ListingReceiptR
         || questionKey(draft.question) !== key)) return null;
       const number = (receipts.get(key)?.attempt.number ?? 0) + 1;
       if (!Number.isSafeInteger(number)) return null;
-      const attempt = { question: { ...question }, number, commandId };
+      const attempt = immutableAttempt({ question, number, commandId });
       receipts.set(key, { attempt, outcome: 'pending' });
       commands.set(commandId, { key, number });
       if (draft) retainUnresolvedDraft(key, draft.text);
