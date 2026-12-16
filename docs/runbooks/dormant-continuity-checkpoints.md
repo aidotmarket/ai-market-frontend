@@ -8,6 +8,12 @@ Expiry and local discard remove only the exact copy the handle owns. Polling a s
 
 The synthetic Playwright fixture intercepts requests, blocks service workers and uses the headless Google Chrome channel. It covers immediate same-task reload, the 20-turn Unicode journey alongside a Respond snapshot at the 2 MiB serialized limit, atomic overflow, interrupted-turn recovery and deadline boundaries. The byte limit is per checkpoint. The browser's tab storage quota is shared by the origin's slots, so a failed write preserves the previous revision even when the new snapshot fits the per-checkpoint limit.
 
+## Buyer-private inquiry association
+
+`prepareListingHistoryTransfer` is the pure projection for an explicit buyer-private association. Pass the snapshot with its actual checkpoint scope and a separate, current authorization decision for the exact listing, buyer, flow, revision and turn count. Listing, buyer and flow IDs use hyphenated UUID strings and must match exactly. The writer must verify the current actor, flow and target inquiry under its own authority and obtain explicit association intent before using the payload.
+
+Use the whole `ready` history with the independently authorized extent. `empty` means the authorized extent is zero and the command can omit both history and its extent. `invalid` blocks association. The converter keeps the original turn text, includes interrupted turns recovered on restore, and represents the frontend length refusal as `failed`. Draft text and checkpoint metadata stay local, and the attachment belongs only in buyer-private history. Retire attached content from the temporary checkpoint after confirmed association and preserve any independent unsent draft within its current session scope.
+
 ## Respond component boundary
 
 `RespondContinuity` defaults to an absent admission. The production route has no provider. An adapter above the routes can supply a canonical request scope, an authorized key and credential, a storage handle and a current authorization decision. It must bind each admission to the current page-local auth owner. Use `start` for newly issued admissions and `restore` after document replacement. A replacement requires independently authorized key release for the same scope. A missing checkpoint on restore leaves recovery unavailable. The component tests provide this boundary with a synthetic grant and remount the route against the same tab storage.
@@ -19,12 +25,6 @@ The component seals each accepted draft change and its open state. An authentica
 Before dispatch the component seals an unconfirmed submission with the exact original fields, normalized command, account and command key. The editable draft can change independently. A replacement checks for the exact key through the existing seller-filtered read and can issue a retry only on explicit authenticated submission with the original values and the same key. An empty read leaves an unconfirmed command unresolved. A definitive first refusal permits a correction under a fresh key. Exact confirmation replaces the frozen command with the command key and saved response ID in the same scope and account. This clears a matching draft and preserves independent edits. The sealed confirmation blocks every further submit in the flow, including while readback is empty. A failed write leaves the previous revision available, and a failed pre-dispatch seal blocks the POST.
 
 Respond rechecks the supplied decision on operations, visibility changes, page restoration and its deadline. Any operation that observes a shortened deadline updates the expiry timer so an idle form expires at the new cutoff. The adapter owns the authoritative decision and its freshness, including sign-out, account switching, background return and allowed same-account rotation. Server lifecycle and browser qualification gate enabling this provider.
-
-## Buyer-private inquiry association
-
-`prepareListingHistoryTransfer` is the pure projection for an explicit buyer-private association. Pass the snapshot with its actual checkpoint scope and a separate, current authorization decision for the exact listing, buyer, flow, revision and turn count. Listing, buyer and flow IDs use hyphenated UUID strings and must match exactly. The writer must verify the current actor, flow and target inquiry under its own authority and obtain explicit association intent before using the payload.
-
-Use the whole `ready` history with the independently authorized extent. `empty` means the authorized extent is zero and the command can omit both history and its extent. `invalid` blocks association. The converter keeps the original turn text, includes interrupted turns recovered on restore, and represents the frontend length refusal as `failed`. Draft text and checkpoint metadata stay local, and the attachment belongs only in buyer-private history. Retire attached content from the temporary checkpoint after confirmed association and preserve any independent unsent draft within its current session scope.
 
 ## Deferred integration
 
