@@ -5,6 +5,8 @@ import { AxiosError } from 'axios';
 import type { CheckoutHandoff } from '@/api/checkout';
 import type { ListingDetail } from '@/types';
 import { checkoutReplayKey, saveCheckoutReplay } from '@/lib/checkout-replay';
+import { syntheticHeldAgreement } from '@/tests/fixtures/held-checkout-agreement';
+import { checkoutTextHash } from '@/lib/checkout-held-agreement';
 
 const mocks = vi.hoisted(() => ({ get: vi.fn(), create: vi.fn(), listing: vi.fn(), buy: vi.fn(), realBuy: false, notFound: vi.fn(),
   token: ('a'.repeat(42) + 'A'), auth: { user: { id: 'owner' } as { id: string } | null, token: 'session' as string | null, hydrated: true, isLoading: false } }));
@@ -32,9 +34,10 @@ const license = { code: 'standard' as const, version: '1.0', params: { ai_traini
   download_url: '/licenses/standard/1.0?download=1', sha256: 'b'.repeat(64), covenant_sha256: 'c'.repeat(64), rider_sha256: null };
 const handoff: CheckoutHandoff = { handoff_id: 'handoff', listing_id: 'listing', version_id: 'version', status: 'open',
   expires_at: '2099-01-01T00:00:00Z', price_cents: 1200, currency: 'USD', license_sha256: license.sha256,
-  covenant_sha256: license.covenant_sha256, rider_sha256: null };
+  covenant_sha256: license.covenant_sha256, rider_sha256: null, held_agreement: null };
 const listing = { id: 'listing', slug: 'listing-slug', title: 'Example data', purchasable: true, purchase_hold_reason: null,
   pricing: { price: 12, pricing_type: 'one_time' }, license } as unknown as ListingDetail;
+const held = syntheticHeldAgreement();
 beforeEach(() => {
   vi.clearAllMocks(); vi.stubEnv('NEXT_PUBLIC_CHECKOUT_DOMAIN_SERVICE_ENABLED', 'true');
   sessionStorage.clear(); mocks.realBuy = false; mocks.create.mockReset();
@@ -51,6 +54,35 @@ it('only inspects on load and delegates fresh human acceptance with the pinned v
     checkoutContext: { handoffToken: mocks.token } });
   expect(mocks.buy.mock.lastCall?.[0]).not.toHaveProperty('authorityConfirmed');
 });
+it('clears unsubmitted held consent on reload and keeps licence authority separate', async () => {
+  mocks.realBuy = true;
+  mocks.get.mockResolvedValue({ ...handoff, held_agreement: held });
+  const view = render(<CheckoutHandoffReview />);
+  const consent = await screen.findByRole('checkbox', { name: held.checkbox }) as HTMLInputElement;
+  expect(consent.checked).toBe(false);
+  fireEvent.click(consent);
+  expect(consent.checked).toBe(true);
+  expect((screen.getByRole('checkbox', { name: 'Confirm licence authority' }) as HTMLInputElement).checked).toBe(false);
+  expect((screen.getByRole('button', { name: 'Accept and continue to payment' }) as HTMLButtonElement).disabled).toBe(true);
+  view.unmount();
+  render(<CheckoutHandoffReview />);
+  expect((await screen.findByRole('checkbox', { name: held.checkbox }) as HTMLInputElement).checked).toBe(false);
+  expect(mocks.create).not.toHaveBeenCalled();
+});
+it.each([undefined, { ...held, sha256: '0'.repeat(64) }, { ...held, checkbox: [] }])(
+  'blocks missing or malformed open agreement and refreshes by inspection only (%j)', async held_agreement => {
+    mocks.realBuy = true;
+    mocks.get.mockResolvedValueOnce({ ...handoff, held_agreement }).mockResolvedValue({ ...handoff, held_agreement: held });
+    render(<CheckoutHandoffReview />);
+    const refresh = await screen.findByRole('button', { name: 'Refresh checkout review' });
+    expect(screen.queryByRole('checkbox', { name: held.checkbox })).toBeNull();
+    expect((screen.getByRole('button', { name: 'Accept and continue to payment' }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(refresh);
+    expect((await screen.findByRole('checkbox', { name: held.checkbox }) as HTMLInputElement).checked).toBe(false);
+    expect(mocks.get).toHaveBeenCalledTimes(2);
+    expect(mocks.create).not.toHaveBeenCalled();
+  },
+);
 it.each(['expired', 'superseded'] as const)('blocks %s without loading a listing or purchase form', async status => {
   mocks.get.mockResolvedValue({ ...handoff, status }); render(<CheckoutHandoffReview />);
   await screen.findByText('Checkout link expired or replaced');
@@ -92,6 +124,8 @@ it('checks consumed processing status with another GET only', async () => {
 });
 it.each(['reserved', 'provider_unknown'] as const)('recovers consumed %s after a full route reload with the original handoff acceptance', async checkout_status => {
   mocks.realBuy = true;
+  const agreement = checkout_status === 'provider_unknown' ? held : null;
+  mocks.get.mockResolvedValue({ ...handoff, held_agreement: agreement });
   mocks.create.mockRejectedValueOnce(new AxiosError('response lost after reservation', 'ERR_NETWORK'))
     .mockRejectedValue(new AxiosError('still processing', 'ERR_NETWORK'));
   const uuid = vi.spyOn(crypto, 'randomUUID');
@@ -104,6 +138,12 @@ it.each(['reserved', 'provider_unknown'] as const)('recovers consumed %s after a
     fireEvent.change(screen.getByLabelText(label), { target: { value } });
   }
   fireEvent.click(screen.getByRole('checkbox', { name: 'Confirm licence authority' }));
+  if (agreement) {
+    const separateConsent = screen.getByRole('checkbox', { name: agreement.checkbox }) as HTMLInputElement;
+    expect(separateConsent.checked).toBe(false);
+    expect((screen.getByRole('button', { name: 'Accept and continue to payment' }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(separateConsent);
+  }
   await waitFor(() => {
     expect((screen.getByRole('button', { name: 'Accept and continue to payment' }) as HTMLButtonElement).disabled).toBe(false);
     const authority = screen.getByRole('checkbox', { name: 'Confirm licence authority' }) as HTMLInputElement;
@@ -146,13 +186,16 @@ it.each(['reserved', 'provider_unknown'] as const)('recovers consumed %s after a
   await screen.findByRole('button', { name: 'Retry checkout' });
   const first = mocks.create.mock.calls[0];
   expect(first).toEqual(['listing', 'version', { accept_license_sha256: license.sha256, accept_covenant_sha256: license.covenant_sha256,
-    accept_rider_sha256: null, typed_name: 'Ada Buyer', signer_title: 'Director', business_legal_name: 'Buyer Ltd', jurisdiction: 'GB', authority_confirmed: true }, { handoffToken: mocks.token }]);
+    accept_rider_sha256: null, typed_name: 'Ada Buyer', signer_title: 'Director', business_legal_name: 'Buyer Ltd', jurisdiction: 'GB', authority_confirmed: true,
+    ...(agreement ? { held_agreement_version: agreement.version, held_agreement_sha256: agreement.sha256, held_agreement_accepted: true } : {}),
+  }, { handoffToken: mocks.token }]);
   const key = checkoutReplayKey('owner', 'listing', 'version', mocks.token);
   const frozen = sessionStorage.getItem(key);
   expect(mocks.create).toHaveBeenCalledTimes(1);
-  expect(JSON.parse(frozen!)).toEqual({ acceptance: first[2] });
+  expect(JSON.parse(frozen!)).toEqual({ acceptance: first[2], ...(agreement ? { heldCheckboxSha256: expect.stringMatching(/^[a-f0-9]{64}$/) } : {}) });
+  if (agreement) expect(frozen).not.toContain(agreement.checkbox);
   view.unmount();
-  mocks.get.mockResolvedValue({ ...handoff, status: 'consumed', checkout_status });
+  mocks.get.mockResolvedValue({ ...handoff, status: 'consumed', checkout_status, held_agreement: agreement });
   mocks.listing.mockClear();
   render(<CheckoutHandoffReview />);
   const retry = await screen.findByRole('button', { name: 'Retry checkout' });
@@ -165,6 +208,26 @@ it.each(['reserved', 'provider_unknown'] as const)('recovers consumed %s after a
   expect(sessionStorage.getItem(key)).toBe(frozen);
   expect(uuid).not.toHaveBeenCalled();
   uuid.mockRestore();
+});
+
+it.each([
+  syntheticHeldAgreement('synthetic-2', 'Changed synthetic text\n'),
+  { ...held, checkbox: 'Changed checkbox wording' },
+  { ...held, text: 'Corrupt synthetic text' },
+])('does not post the old accepted claim against a changed open handoff (%j)', async held_agreement => {
+  mocks.realBuy = true;
+  saveCheckoutReplay(checkoutReplayKey('owner', 'listing', 'version', mocks.token), {
+    acceptance: { accept_license_sha256: license.sha256, accept_covenant_sha256: license.covenant_sha256,
+      accept_rider_sha256: null, authority_confirmed: true, typed_name: 'Ada Buyer', signer_title: 'Director', business_legal_name: 'Buyer Ltd', jurisdiction: 'GB',
+      held_agreement_version: held.version, held_agreement_sha256: held.sha256, held_agreement_accepted: true },
+    heldCheckboxSha256: checkoutTextHash(held.checkbox),
+  });
+  mocks.get.mockResolvedValue({ ...handoff, held_agreement });
+  render(<CheckoutHandoffReview />);
+  const retry = await screen.findByRole('button', { name: 'Retry checkout' }) as HTMLButtonElement;
+  expect(retry.disabled).toBe(true);
+  fireEvent.click(retry);
+  expect(mocks.create).not.toHaveBeenCalled();
 });
 it.each(['finalised', 'failed', 'payment_conflict', 'refunded'] as const)('never exposes replay recovery for terminal consumed %s', async checkout_status => {
   mocks.realBuy = true;

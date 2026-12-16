@@ -10,6 +10,7 @@ import { getCheckoutHandoff, type CheckoutHandoff } from '@/api/checkout';
 import { getListing } from '@/api/listings';
 import BuyButton, { parseCheckoutRefusal } from '@/components/BuyButton';
 import { checkoutDomainEnabled, paymentUrl, validHandoffToken } from '@/lib/checkout-domain';
+import { readHeldAgreement } from '@/lib/checkout-held-agreement';
 import { isListingLicenseDetails } from '@/lib/listingLicense';
 import type { ListingDetail } from '@/types';
 import { AxiosError } from 'axios';
@@ -27,6 +28,11 @@ export default function CheckoutHandoffReview() {
   const [expiryCheck, setExpiryCheck] = useState<{ identity: string; failed: boolean } | null>(null);
   const [purchaseStarted, setPurchaseStarted] = useState<string | null>(null);
   const [now, setNow] = useState(() => Date.now());
+  const refreshReview = () => {
+    setReview(null);
+    setError(null);
+    setReload(value => value + 1);
+  };
   useEffect(() => {
     if (!enabled || !valid || !hydrated || isLoading || !accessToken || !user) return;
     let active = true;
@@ -91,15 +97,19 @@ export default function CheckoutHandoffReview() {
     const { handoff, listing } = data;
     if (handoff.status === 'consumed') {
       const finalised = handoff.checkout_status === 'finalised';
+      const validAgreement = handoff.held_agreement === null || !!readHeldAgreement(handoff.held_agreement);
       const processing = handoff.checkout_status === 'reserved' || handoff.checkout_status === 'provider_unknown';
       content = <><h1>Checkout {finalised ? 'started' : handoff.checkout_status === 'failed' ? 'failed' : handoff.checkout_status === 'refunded' ? 'refunded' : handoff.checkout_status === 'payment_conflict' ? 'needs review' : 'processing'}</h1>
-        {processing && <><p role="status">Checkout is processing. Check its status before continuing.</p><button onClick={() => setReload(value => value + 1)}>Check checkout status</button></>}
+        {processing && <><p role="status">Checkout is processing. Check its status before continuing.</p><button onClick={refreshReview}>Check checkout status</button></>}
         {processing && readCheckoutReplay(checkoutReplayKey(user.id, handoff.listing_id, handoff.version_id, token), true) &&
-          <BuyButton key={identity} listingId={handoff.listing_id} versionId={handoff.version_id}
+          <BuyButton key={JSON.stringify([identity, handoff.handoff_id])} listingId={handoff.listing_id} versionId={handoff.version_id}
             slug="" price={handoff.price_cents / 100} pricingType="one_time"
-            checkoutContext={{ handoffToken: token }} recoveryOnly />}
+            checkoutContext={{ handoffToken: token }} recoveryOnly
+            handoffReview={{ agreement: handoff.held_agreement, refresh: refreshReview }} />}
         {handoff.checkout_status === 'payment_conflict' && <p role="alert">A payment is being reconciled. This cancelled order will not be fulfilled.</p>}
-        {finalised && paymentUrl(handoff.checkout_url) && <a href={handoff.checkout_url} rel="noreferrer" referrerPolicy="no-referrer">Continue to payment</a>}
+        {finalised && !validAgreement && <div role="alert"><p>Could not verify the checkout agreement.</p>
+          <button type="button" onClick={refreshReview}>Refresh checkout review</button></div>}
+        {finalised && validAgreement && paymentUrl(handoff.checkout_url) && <a href={handoff.checkout_url} rel="noreferrer" referrerPolicy="no-referrer">Continue to payment</a>}
         {handoff.order_id && <Link href={`/dashboard/orders/${encodeURIComponent(handoff.order_id)}`}>View order</Link>}</>;
     } else if (handoff.status !== 'open' || Date.parse(handoff.expires_at) <= now || !listing) {
       content = <><h1>Checkout link expired or replaced</h1><p>Return to the listing to start a new checkout.</p></>;
@@ -112,9 +122,10 @@ export default function CheckoutHandoffReview() {
       } else content = <><h1 className="text-2xl font-semibold">Review checkout for {listing.title}</h1>
         <p>{handoff.currency} {(handoff.price_cents / 100).toFixed(2)}</p>
         <p>Review the licence and confirm your authority before continuing to payment.</p>
-        <BuyButton key={identity} listingId={listing.id} slug={listing.slug} price={listing.pricing.price}
+        <BuyButton key={JSON.stringify([identity, handoff.handoff_id])} listingId={listing.id} slug={listing.slug} price={listing.pricing.price}
           pricingType={listing.pricing.pricing_type} versionId={handoff.version_id} licenseDetails={license}
           checkoutContext={{ handoffToken: token }} onCheckoutStarted={() => setPurchaseStarted(identity)}
+          handoffReview={{ agreement: handoff.held_agreement, refresh: refreshReview, checking: expiryCheck?.identity === identity }}
           disabledReason={(expiryCheck?.identity === identity ? 'Checking checkout status before starting a purchase.' : undefined) || listing.purchase_hold_reason || (!listing.purchasable ? 'This listing is currently unavailable for purchase.' : undefined)} /></>;
     }
   }

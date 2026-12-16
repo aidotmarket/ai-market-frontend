@@ -1,5 +1,5 @@
-import { api } from './client';
-import axios from 'axios';
+import { api, type OwnedRequest } from './client';
+import axios, { type AxiosRequestConfig } from 'axios';
 import { sessionCsrf as checkoutCsrf } from '@/lib/session-csrf';
 import { useAuthStore } from '@/store/auth';
 import { checkoutDomainEnabled, validHandoffToken } from '@/lib/checkout-domain';
@@ -22,6 +22,7 @@ export interface CheckoutHandoff {
   license_sha256: string;
   covenant_sha256: string;
   rider_sha256: string | null;
+  held_agreement: unknown;
   checkout_status?: 'reserved' | 'provider_unknown' | 'finalised' | 'failed' | 'payment_conflict' | 'refunded';
   checkout_url?: string | null;
   transaction_id?: string;
@@ -80,13 +81,19 @@ export async function createCheckout(
     return data;
   }
   const frontendUrl = typeof window !== 'undefined' ? window.location.origin : '';
-  const res = await api.post<CheckoutCreateResponse>('/checkout/create', {
+  const payload = {
     listing_id: listingId,
     ...(versionId ? { version_id: versionId } : {}),
     ...(acceptance ?? {}),
     success_url: `${frontendUrl}/checkout/success?session_id={CHECKOUT_SESSION_ID}`,
     cancel_url: `${frontendUrl}/checkout/cancel`,
-  });
+  };
+  const noReplay: AxiosRequestConfig & Pick<OwnedRequest, 'skipAuthReplay' | 'refreshAuthWithoutReplay'> = {
+    skipAuthReplay: true, refreshAuthWithoutReplay: true,
+  };
+  const res = acceptance?.held_agreement_accepted
+    ? await api.post<CheckoutCreateResponse>('/checkout/create', payload, noReplay)
+    : await api.post<CheckoutCreateResponse>('/checkout/create', payload);
   return res.data;
 }
 
