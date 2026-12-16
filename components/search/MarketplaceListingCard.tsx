@@ -32,14 +32,14 @@ function LegacyZeroPrice({ listing, page = 1 }: { listing: CardListing; page?: n
     const availability = getListingAvailability(publicListing);
     const price = publicListing.pricing?.price;
     if (availability.kind === 'purchasable' && Number.isFinite(price)) {
-      return <span className="whitespace-nowrap text-lg font-bold text-gray-900">{formatPrice(price)}</span>;
+      return <span className="text-lg font-bold text-gray-900">{formatPrice(price)}</span>;
     }
-    return <span className="text-right text-xs font-medium text-gray-600">{purchaseLabel(availability) ?? UNKNOWN_AVAILABILITY}</span>;
+    return <span className="text-xs font-medium text-gray-600">{purchaseLabel(availability) ?? UNKNOWN_AVAILABILITY}</span>;
   }
   if (page < LEGACY_CATALOGUE_PAGE_LIMIT && data?.pagination?.has_next) {
     return <LegacyZeroPrice listing={listing} page={page + 1} />;
   }
-  return <span className="text-right text-xs font-medium text-gray-600">{UNKNOWN_AVAILABILITY}</span>;
+  return <span className="text-xs font-medium text-gray-600">{UNKNOWN_AVAILABILITY}</span>;
 }
 
 export function MarketplaceListingCard({ listing }: { listing: CardListing }) {
@@ -64,13 +64,15 @@ export function MarketplaceListingCard({ listing }: { listing: CardListing }) {
       prefetch={false}
       className="flex h-full min-w-0 touch-manipulation flex-col rounded-2xl border border-gray-200 bg-white p-6 transition-all hover:border-[#C5CAE9] hover:shadow-md [@media(hover:hover)]:hover:-translate-y-0.5"
     >
-      <div className="flex items-start justify-between gap-3">
-        <h3 className="line-clamp-2 flex-1 text-base font-semibold text-gray-900">
+      <div className="flex flex-wrap items-start gap-x-3 gap-y-1">
+        <h3 className="min-w-0 flex-[1_1_6rem] wrap-anywhere text-base font-semibold text-gray-900">
           {listing.title || 'Untitled dataset'}
         </h3>
-        {label ? <span className="text-right text-xs font-medium text-gray-600">{label}</span>
-          : listing.price === 0 && availability.kind === 'unknown' ? <LegacyZeroPrice listing={listing} />
-          : <span className="whitespace-nowrap text-lg font-bold text-gray-900">{formatPrice(listing.price)}</span>}
+        <div className="ml-auto max-w-full shrink-0 wrap-anywhere text-right">
+          {label ? <span className="text-xs font-medium text-gray-600">{label}</span>
+            : listing.price === 0 && availability.kind === 'unknown' ? <LegacyZeroPrice listing={listing} />
+            : <span className="text-lg font-bold text-gray-900">{formatPrice(listing.price)}</span>}
+        </div>
       </div>
 
       {description && (
