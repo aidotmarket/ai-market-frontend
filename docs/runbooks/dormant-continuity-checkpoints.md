@@ -20,6 +20,12 @@ Before dispatch the component seals an unconfirmed submission with the exact ori
 
 Respond rechecks the supplied decision on operations, visibility changes, page restoration and its deadline. Any operation that observes a shortened deadline updates the expiry timer so an idle form expires at the new cutoff. The adapter owns the authoritative decision and its freshness, including sign-out, account switching, background return and allowed same-account rotation. Server lifecycle and browser qualification gate enabling this provider.
 
+## Buyer-private inquiry association
+
+`prepareListingHistoryTransfer` is the pure projection for an explicit buyer-private association. Pass the snapshot with its actual checkpoint scope and a separate, current authorization decision for the exact listing, buyer, flow, revision and turn count. Listing, buyer and flow IDs use hyphenated UUID strings and must match exactly. The writer must verify the current actor, flow and target inquiry under its own authority and obtain explicit association intent before using the payload.
+
+Use the whole `ready` history with the independently authorized extent. `empty` means the authorized extent is zero and the command can omit both history and its extent. `invalid` blocks association. The converter keeps the original turn text, includes interrupted turns recovered on restore, and represents the frontend length refusal as `failed`. Draft text and checkpoint metadata stay local, and the attachment belongs only in buyer-private history. Retire attached content from the temporary checkpoint after confirmed association and preserve any independent unsent draft within its current session scope.
+
 ## Deferred integration
 
 - Server authorization, key release, credential issuance, cookie and Origin validation, absolute expiry and Redis retirement or rebinding.
