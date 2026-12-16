@@ -8,6 +8,7 @@ import Link from 'next/link';
 import { fetchPublicListings } from '@/lib/api';
 import { formatPrice, privacyScoreColor } from '@/lib/format';
 import type { ListingListItem, SearchResultItem } from '@/types';
+import { readMarketplaceListingPresentation } from './marketplaceListingPresentation';
 
 type CardListing = ListingListItem | SearchResultItem;
 
@@ -44,6 +45,9 @@ function LegacyZeroPrice({ listing, page = 1 }: { listing: CardListing; page?: n
 
 export function MarketplaceListingCard({ listing }: { listing: CardListing }) {
   if (generatedSampleState(listing) !== 'ordinary') return <GeneratedSampleCard listing={listing} />;
+  const presentation = readMarketplaceListingPresentation(listing);
+  if (!presentation) return null;
+  const { estateFields, price } = presentation;
   let display;
   try {
     display = readPublicLicenseDisplay('license_display' in listing ? listing.license_display : null);
@@ -56,6 +60,7 @@ export function MarketplaceListingCard({ listing }: { listing: CardListing }) {
   const description = 'summary' in listing
     ? listing.summary ?? ''
     : listing.short_description || ('description' in listing ? listing.description : null);
+  const category = estateFields ? estateFields.category : listing.category;
   const availability = getListingAvailability(listing);
   const label = purchaseLabel(availability);
   return (
@@ -66,11 +71,11 @@ export function MarketplaceListingCard({ listing }: { listing: CardListing }) {
     >
       <div className="flex items-start justify-between gap-3">
         <h3 className="line-clamp-2 flex-1 text-base font-semibold text-gray-900">
-          {listing.title || 'Untitled dataset'}
+          {(estateFields?.title ?? listing.title) || 'Untitled dataset'}
         </h3>
         {label ? <span className="text-right text-xs font-medium text-gray-600">{label}</span>
-          : listing.price === 0 && availability.kind === 'unknown' ? <LegacyZeroPrice listing={listing} />
-          : <span className="whitespace-nowrap text-lg font-bold text-gray-900">{formatPrice(listing.price)}</span>}
+          : !estateFields && price === 0 && availability.kind === 'unknown' ? <LegacyZeroPrice listing={listing} />
+          : <span className="whitespace-nowrap text-lg font-bold text-gray-900">{formatPrice(price)}</span>}
       </div>
 
       {description && (
@@ -82,7 +87,7 @@ export function MarketplaceListingCard({ listing }: { listing: CardListing }) {
       {display && <p className="mt-3 whitespace-normal wrap-normal text-xs text-gray-600">{display.license_label}. {CORRECTION_NOTICE_BUYER}</p>}
       <div className="mt-4 flex flex-wrap gap-1.5">
         <span className="inline-flex items-center rounded-full bg-gray-100 px-2.5 py-1 text-xs font-medium text-gray-700">
-          {formatMarketplaceCategoryName(listing.category)}
+          {formatMarketplaceCategoryName(typeof category === 'string' ? category : undefined)}
         </span>
         {'data_format' in listing && listing.data_format && (
           <span className="inline-flex items-center rounded-full bg-emerald-50 px-2.5 py-1 text-xs font-medium uppercase tracking-wide text-emerald-700">

@@ -182,6 +182,7 @@ export default function SellerWorkspacePage() {
   const [pageState, setPageState] = useState<PageState>('loading');
   const [capabilities, setCapabilities] = useState<SellerWorkspaceCapabilities | null>(null);
   const [view, setView] = useState<WorkspaceView>('storage');
+  const [estateReview, setEstateReview] = useState(false);
   const [sampleDraftId, setSampleDraftId] = useState<string>();
   const [returnListingId, setReturnListingId] = useState<string>();
   const [sampleNotice, setSampleNotice] = useState<'published' | 'disabled' | 'disabled-after-removal'>();
@@ -699,6 +700,7 @@ export default function SellerWorkspacePage() {
     );
   }
 
+  const estatePanel = estateReview && ['listing', 'data', 'license', 'review', 'publish'].includes(view);
   const sampleFilesAvailable = capabilities?.master.enabled === true &&
     capabilities.samples?.enabled === true && capabilities.samples.status === 'available';
   const sampleAmendmentsAvailable = sampleFilesAvailable &&
@@ -716,14 +718,14 @@ export default function SellerWorkspacePage() {
     <SellerListingDraftProvider
       enabled={capabilities?.master.enabled===true&&capabilities?.drafts?.enabled===true&&capabilities.drafts.status==='available'}
       sampleCapability={capabilities?.master.enabled===true&&capabilities?.drafts?.enabled===true&&capabilities.drafts.status==='available'&&capabilities?.samples?.enabled===true&&capabilities.samples.status==='available'}>
-    <VectoraizImport />
+    <VectoraizImport onEstate={setEstateReview} />
     <GuidedListingFlow connections={currentConnections} capabilities={capabilities} view={view} navigate={navigate}>
     <div className="space-y-6">
       <WorkspaceOverview connections={currentConnections} view={view} onViewChange={navigate} />
-      <WorkspacePanel active={view === 'data'} showReloadOnError crashPanel={showSavedData ? 'SavedWorkspaceData' : 'WorkspaceData'}>{showSavedData ? <SavedWorkspaceData connections={connections} enabled={isStorageDiscoveryAvailable(capabilities)} sampleLimits={DEFAULT_SAMPLE_LIMITS} /> : <WorkspaceData connections={connections} enabled={capabilities !== null && isStorageDiscoveryAvailable(capabilities)} />}</WorkspacePanel>
-      <WorkspacePanel active={view === 'license'} showReloadOnError crashPanel="SavedLicenseStep"><SavedLicenseStep /></WorkspacePanel>
-      <WorkspacePanel active={view === 'publish'}><GuidedPublishStep active={view === 'publish'} showSample={sampleFilesAvailable} /></WorkspacePanel>
-      <WorkspacePanel active={view === 'listing'} showReloadOnError crashPanel={showSavedListing ? 'SavedListingEditor' : 'SellerListingEditor'}>{showSavedListing ? <SavedListingEditor active={view === 'listing'} assistant={capabilities.listing_assistant?.enabled && capabilities.listing_assistant.status === 'available' ? listingAssistant : undefined} /> : <SellerListingEditor active={view === 'listing'} assistant={capabilities?.master.enabled && capabilities.listing_assistant?.enabled && capabilities.listing_assistant.status === 'available' ? listingAssistant : undefined} />}</WorkspacePanel>
+      <WorkspacePanel active={!estatePanel && view === 'data'} showReloadOnError crashPanel={showSavedData ? 'SavedWorkspaceData' : 'WorkspaceData'}>{showSavedData ? <SavedWorkspaceData connections={connections} enabled={isStorageDiscoveryAvailable(capabilities)} sampleLimits={DEFAULT_SAMPLE_LIMITS} /> : <WorkspaceData connections={connections} enabled={capabilities !== null && isStorageDiscoveryAvailable(capabilities)} />}</WorkspacePanel>
+      <WorkspacePanel active={!estatePanel && view === 'license'} showReloadOnError crashPanel="SavedLicenseStep"><SavedLicenseStep /></WorkspacePanel>
+      <WorkspacePanel active={!estatePanel && view === 'publish'}><GuidedPublishStep active={!estatePanel && view === 'publish'} showSample={sampleFilesAvailable} /></WorkspacePanel>
+      <WorkspacePanel active={!estatePanel && view === 'listing'} showReloadOnError crashPanel={showSavedListing ? 'SavedListingEditor' : 'SellerListingEditor'}>{showSavedListing ? <SavedListingEditor active={!estatePanel && view === 'listing'} assistant={capabilities.listing_assistant?.enabled && capabilities.listing_assistant.status === 'available' ? listingAssistant : undefined} /> : <SellerListingEditor active={!estatePanel && view === 'listing'} assistant={capabilities?.master.enabled && capabilities.listing_assistant?.enabled && capabilities.listing_assistant.status === 'available' ? listingAssistant : undefined} />}</WorkspacePanel>
       <WorkspacePanel active={view === 'manage'}>
         {sampleNotice && <p role="status" className="mb-3 text-sm text-green-900">
           {sampleNotice === 'published' ? 'Free sample updated.' : SAMPLE_AMENDMENTS_DISABLED_MESSAGE}
@@ -736,7 +738,7 @@ export default function SellerWorkspacePage() {
         returnListingId={returnListingId} returnAfterPublication={sampleNotice === 'published'}
         onRefreshOwnerListings={() => {setOwnerListingsRefresh(value => value + 1);void refreshSampleCapabilities();}}
         enabled={capabilities?.master.enabled === true && capabilities.review?.enabled === true && capabilities.review.status === 'available'} /></WorkspacePanel>
-      <WorkspacePanel active={view === 'review'}><SellerReview active={view === 'review'} showSample={sampleFilesAvailable} enabled={capabilities?.master.enabled === true && capabilities.review?.enabled === true && capabilities.review.status === 'available'} /></WorkspacePanel>
+      <WorkspacePanel active={!estatePanel && view === 'review'}><SellerReview active={!estatePanel && view === 'review'} showSample={sampleFilesAvailable} enabled={capabilities?.master.enabled === true && capabilities.review?.enabled === true && capabilities.review.status === 'available'} /></WorkspacePanel>
       <WorkspacePanel active={view === 'storage'}>
       {busyAction!==null&&<p role="status" className="text-sm text-gray-600">A storage connection action is in progress. Other connection actions will be available when it finishes.</p>}
 

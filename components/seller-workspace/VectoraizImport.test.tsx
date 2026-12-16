@@ -60,10 +60,14 @@ it('keeps local identity terms out of the transmitted handoff and request',async
  fireEvent.click(screen.getByLabelText(/I reviewed this draft/));fireEvent.click(screen.getByRole('button',{name:'Import private draft'}));await screen.findByText('Review authority');
  expect(JSON.stringify(api.import.mock.calls)).not.toContain('private-term');
 });
-it('does not offer the importer when disabled and clears pending intake',async()=>{
+it('clears a legacy handoff and offers no importer when general imports are disabled',async()=>{
  api.caps.mockResolvedValue({import_enabled:false,contract_version:'listing-authority-v1',handoff_versions:[1]});
  const {container}=render(<VectoraizImport mode="gateway"/>);
- await waitFor(()=>expect(api.clear).toHaveBeenCalledOnce());expect(container.textContent).toBe('');expect(api.consume).not.toHaveBeenCalled();expect(api.gateways).not.toHaveBeenCalled();
+ await waitFor(()=>expect(api.clear).toHaveBeenCalledOnce());
+ expect(container.textContent).toBe('');
+ expect(api.consume).toHaveBeenCalledOnce();
+ expect(api.gateways).not.toHaveBeenCalled();
+ expect(api.import).not.toHaveBeenCalled();
 });
 it('shows nothing new when gateway metadata revision is absent',async()=>{
  api.gateways.mockResolvedValue([{gateway_id:'gateway',name:'Old gateway'}]);render(<VectoraizImport mode="gateway"/>);

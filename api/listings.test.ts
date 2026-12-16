@@ -8,7 +8,16 @@ vi.mock('./client', () => ({
   api: { get: apiGet, post: apiPost, patch: apiPatch },
 }));
 
-const { createDraftListing, getMarketplaceCategoryFacets, getListingOwnership, getMyListings, getListingAccessWindow, updateListingAccessWindow, searchListings } = await import('./listings');
+const { createDraftListing, getMarketplaceCategoryFacets, getListingOwnership, getMyListings, getListingAccessWindow, updateListingAccessWindow, searchListings, unpublishListing } = await import('./listings');
+
+it('sends an expected version for a bound pause and keeps the ordinary unpublish request bodyless', async () => {
+  const path = '/listings/listing-1/unpublish';
+  await unpublishListing('listing-1', { expected_version: 'published-version' });
+  expect(apiPost).toHaveBeenLastCalledWith(path, { expected_version: 'published-version' });
+
+  await unpublishListing('listing-1');
+  expect(apiPost).toHaveBeenLastCalledWith(path);
+});
 
 it.each([
   { suggested_query: 'climate data' },

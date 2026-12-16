@@ -216,3 +216,11 @@ export async function readAuthorityGatewayFiles(id:string):Promise<{files:Gatewa
   }
   throw new Error('AUTHORITY_PURCHASER_STALE');
 }
+
+export async function publishEstateGateway(listingId: string, versionId: string, bindingHash: string, key: string, signal?: AbortSignal) {
+  const {nativeWrite} = await import('./connector-seller-settings');
+  return nativeWrite(`/listings/${encodeURIComponent(listingId)}/publish`, {
+    contract_version: 'listing-authority-v1', authority_version_id: versionId,
+    expected_binding_hash: bindingHash, idempotency_key: key,
+  }, signal);
+}

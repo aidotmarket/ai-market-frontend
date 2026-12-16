@@ -1,0 +1,191 @@
+{
+  "valid": [
+    {
+      "name": "bucket",
+      "handoff": {
+        "version": 2,
+        "kind": "estate",
+        "pack_id": "12345678-abcd-1234-abcd-123456789012",
+        "draft": {
+          "title": "Reviewed records",
+          "brief": "PRIVATE_BRIEF_CANARY",
+          "description": "Reviewed inventory.",
+          "category": "consumer-retail",
+          "tags": "records",
+          "seller_label": "Archive seller",
+          "display_text": "Reviewed archive"
+        },
+        "card": {
+          "version": 1,
+          "description": "Derived annual counts.",
+          "source_description": "Reviewed tables.",
+          "document_count": 1,
+          "table_count": 2,
+          "derived_bytes": 64,
+          "date_from": "2024-01-01",
+          "date_until": "2024-02-29",
+          "formats": [
+            "csv",
+            "pdf"
+          ],
+          "scan_outcome": "no_findings",
+          "finding_categories": [],
+          "findings": 0,
+          "redactions": 0,
+          "exclusions": 0,
+          "retentions": 0,
+          "csv_transform_rule": "formula-apostrophe-v1",
+          "csv_transform_count": 0,
+          "role": "administrator",
+          "authority_statement": "Administrator of the reviewed archive",
+          "authority_document_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        },
+        "mandate": {
+          "valid_from": "2024-02-29T00:00:00Z",
+          "valid_until": null,
+          "scope_review_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+        },
+        "zip": {
+          "name": "estate.zip",
+          "size": 870,
+          "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        },
+        "sample": {
+          "mode": "standalone",
+          "name": "sample.csv",
+          "size": 19,
+          "sha256": "2181e7978e225d9285f7fc3bbfe31f3d1ed96096896c009b52046778dceef8ee"
+        },
+        "route": "bucket",
+        "source": {
+          "provider": "aws",
+          "bucket": "seller-bucket",
+          "region": "eu-west-1",
+          "connection_folder": "vz",
+          "pack_prefix": "vz/12345678-abcd-1234-abcd-123456789012/",
+          "file_count": 1,
+          "selection_sha256": "2079afd12f4493d58b5673ca96be0ce11153002e7c1d2c063e3b8dabc81cd10e"
+        }
+      },
+      "encoded": "pVRZa9wwEP4ri5_j1JJ3fexbekFfSgml0IYgZGmcFdFKRpY3F_nvnZE33rRQKMT4QZpD3zfnU3aAMBrvsi0_y26N09k2gzHKCNlZNkh1KwyJGC_Xm6puctkpndPtdCJ5WzCODjrIPmbbpyyaaAH9LuFg4A70KoDyQY9o0wUDPaq-XX75cfH9k3h_-eXTZ_Hh4uvF5U96AkYVzBATp5O_cQdw0YeHc7RRSO8Gz2igvBunPYQ8QJTGojLKmxEVJ8ARrIUgrOzAouIiqJ05wGoWE6IZBysfRIT7-BpSzobZMwEGTWEtyWJ_E_0IAW3RyblJ2pXyk4sjcR39FBSIf4QVZWch2WmvMA4XRXJNCEn5cueEmDBE9xABQ6zWKMJMiD74PT7KC77OC4Z_dlSgo7GLhue8RU3vw15G9L_K1HigKus-u0aiSjrhp6j8nirnvOixHYy7oRwej-KYeUP4V9eLHG_FGaZcS0URzle4V3YalysWCMNbrogtYpBuJD4iTKld6DxZmcvBjzH4YQf5gaL50_iYEXrTJzep98YZ9JDYIWgup7hDkvFBpE6mtFLhX1utfL-KO8C-_Kvar72Xmow7yTcVtdsbP2qmvXRUndRP0hr9Z_2oSt-LYpv-X0hntjmW0k3WUqn8AGKmfuKm3_gRt0czEC8nUw_Mi-CchAhqHlHW1Jj2BbJ740eQo9wPNmVj7zWhIigmyHpHxTgymY3O54admbD2FRHOGgZ1WzfA-Ua3vNn0da_KruuhZH2pGei2KtqqaStVFG234cW6qutGK4C-gTTkAZufsLpJ3UJcRpeYDcEfDI4f9dpdWmKzzfa4XPLFJ8DNPOIw5XeYvzy1r3cO0mSI3tv5ncPjy4IdAvTmPone_c-efZfm8bQZWFpxx_dPGSnqVvaa8X69bku9aTr0L5Vsqw4KBYyxTVkUHGrFNFdFVULZNRrBGqY0KzAjz78B"
+    },
+    {
+      "name": "gateway",
+      "handoff": {
+        "version": 2,
+        "kind": "estate",
+        "pack_id": "12345678-abcd-1234-abcd-123456789012",
+        "draft": {
+          "title": "Reviewed records",
+          "brief": "PRIVATE_BRIEF_CANARY",
+          "description": "Reviewed inventory.",
+          "category": "consumer-retail",
+          "tags": "records",
+          "seller_label": "Archive seller",
+          "display_text": "Reviewed archive"
+        },
+        "card": {
+          "version": 1,
+          "description": "Derived annual counts.",
+          "source_description": "Reviewed tables.",
+          "document_count": 1,
+          "table_count": 2,
+          "derived_bytes": 64,
+          "date_from": "2024-01-01",
+          "date_until": "2024-02-29",
+          "formats": [
+            "csv",
+            "pdf"
+          ],
+          "scan_outcome": "no_findings",
+          "finding_categories": [],
+          "findings": 0,
+          "redactions": 0,
+          "exclusions": 0,
+          "retentions": 0,
+          "csv_transform_rule": "formula-apostrophe-v1",
+          "csv_transform_count": 0,
+          "role": "administrator",
+          "authority_statement": "Administrator of the reviewed archive",
+          "authority_document_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        },
+        "mandate": {
+          "valid_from": "2024-02-29T00:00:00Z",
+          "valid_until": null,
+          "scope_review_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+        },
+        "zip": {
+          "name": "estate.zip",
+          "size": 870,
+          "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        },
+        "sample": {
+          "mode": "standalone",
+          "name": "sample.csv",
+          "size": 19,
+          "sha256": "2181e7978e225d9285f7fc3bbfe31f3d1ed96096896c009b52046778dceef8ee"
+        },
+        "route": "gateway",
+        "source": {
+          "files": [
+            {
+              "size": 870,
+              "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            }
+          ]
+        }
+      },
+      "encoded": "tVTfa9swEP5Xgp_rYjuJY-ct2zroyxihDLZRhCydE1FZMpKcNi3933cnZ05a2FOZ8IPul7_v7j77JTmA88qaZF1cJQ_KyGSdgA88QHKV9Fw8MEWuvJgvluWqSnkjZErW-Ub-OssLLJCOtyFZvyRBBQ1Yt4WDgkeQMwfCOukxp3EKWgx9397-2NzdsE_b25uv7PPm22b7k14BXjjVh8jpXK_MAUyw7niNOQLp7fCOCcIaP3TgUgeBK43BwHceA2dAD1qDY5o3oDGwcWKvDjAb3YSofK_5kQV4CpeQfExMXgnQSWprGlb-nugXcJiLRcYMXM-EHUzwxNXbwQlg_2gr8EZDzJNWYB8msFgaEWLwr10QYsRgzTEAtlgu0IWTYK2zHb60yIpFmuX4JKcAFio9RYq0qDHSWtfxgPW_E-EPtGXZJvdIVHDD7BCE7WhzxrIW5aDMjmZ4urLT5BXh_76f_GhlVzhyyQV1OJrwJPTgJxMXhO1NJmKz4LjxxIe5IcqF7oPmKe-tD872e0gP1M3b5NNE6J02lnHZKaOwgqNCMJ0PYY8kw5FFJdNYafGXWTPbzsIeUJfvtn1ZPe3E73mxLEluHzwkpo4b2k7UE9dKvt0fbekuy9bx-YV0xpzTKs2gNa3K9sBG6mdu8oOHuD2rnngZHjUw_giuyYmg6hl91QrHPkE2HzwE6XnX6ziNzkpCRVAckLaGlnFiMiZdj4IdmeT1BZEir3JY1asKimIp66JatqtWzJumhXnezmUOsi6zuqzqUmRZ3SyLbFGuVpUUAG0F8SN3KH7C2mHPj_w4fbtErVU6Sv7lP43h_vX1Dw"
+    }
+  ],
+  "invalid_wire": [
+    {
+      "name": "bucket_identity_terms",
+      "encoded": "pVTbitwwDP2VIc-bbezM5DJv2xv0pZSlFNqyGMdWdsw6dnCc2Uvpv1dyppltoVDYkAdblnyOpGP9yI4QJuNdtucX2Z1xOttnMEUZIbvIRqnuhCET4-V2V9VNLjulc9qdV2RvC8YxQAfZx2z_I4smWsC4azgauAe9CaB80BP6dMFAj0efrj98ufr8Try-_vDuvXhz9fHq-itdAZMKZoyJ0zneuCO46MPjJfoopHeLa3RQ3k3zACEPEKWxeBjl7YQHZ8AJrIUgrOzA4sFVUAdzhM1iJkQzjVY-iggP8TmkXByznwQYNKW1Fov9TfQtBPTFIOdmaTfKzy5OxHXyc1Ag_pFWlJ2F5Ke9wjxcFCk0IaTD33tOiAlDdI8RMMVqiyashOiDH_BSXvBtXjD8s9MBBhq7nvCct3jS-zDIiPHfMzUdqcu6z26QqJJO-DkqP1DnnBc9ysG4W6rhaSlOlTeE__1mteOuuMCSa6kow2ULD8rO07rFBmF66xaxRQzSTcRHhDnJhdazlbkc_RSDHw-QHymbP51PFaE7fQqTejDOYIREhaC7nOMBScZHkZRMZaXGP_fa-H4TD4C6_Kvbz6PXnkwHyXcVye2FH4lpkI66k_QkrdF_9o-69Lko9un_hnQWn1Mr3WwttcqPIBbqZ276hR9xezIj8XIyaWAZBJdkRFDzhLamxrKvkN0LP4Kc5DDaVI3Ba0JFUCyQ9Y6acWKyOF0ugl2YsPYZEc4aBnVbN8D5Tre82fV1r8qu66FkfakZ6LYq2qppK1UUbbfjxbaq60YrgL6B9MgDip-wulndQVyfLjEbgz8afH6ktfs0xBaf_Wm45GtMgNvlicOc32P98iRf7xyklyF6b5d7jk-_B-wYoDcPyfTqf-bsq_Qez5OBpRF3uv9ckaJuZa8Z77fbttS7psP4Usm26qBQwBjblUXBoVZMc1VUJZRdoxGsYUqzIlUEU0bZRRqNYUgTY8QJRNq9-fkL"
+    },
+    {
+      "name": "gateway_identity_terms",
+      "encoded": "tVRNa-MwEP0rwee62M6XnVt2twu9LEsoC7slCFkaJ6KyZCQ5bVr633dGTp20sKeywgdpPvTezDz5JTmA88qaZFVcJQ_KyGSVgA88QHKVdFw8MEWmvJjO5otlmfJayJRO5x3ZqywvMEE63oRk9ZIEFTRg3gYOCh5BThwI66THmNopaND1c3P7a313w75sbm--s6_rH-vNb7oCvHCqC5HTOV-ZA5hg3fEaYwTS2-EeA4Q1vm_BpQ4CVxqdge88Os6AHrQGxzSvQaNj7cReHWAymAlR-U7zIwvwFC4h-RCYvBKgk1TW2Kz8I9Fv4DAWk4zpuZ4I25vgiau3vRPA_lFW4LWGGCetwDpMYDE1IkTn27kgxIjB6mMALHExQxN2gjXOtnhpkRWzNMvxS04OTFR69BRpUaGnsa7lAfPvE-EPNGXZJFskKrhhtg_CtjQ5Y1mDclBmRz08bdmp84rw77ejHU_ZFbZcckEVDkd4Err34xEHhOWNR8RmwXHjiQ9zfZQL7XvNU95ZH5zt9pAeqJr3waeO0J02pnHZKqMwg6NCMJz3YY8kw5FFJVNbafCXURPbTMIeUJcfpn2ZPc7E73kxX5DcPrlITC03NJ2oJ66VfD8_mtJdlq3i9wfpDDGnUZpeaxqV7YAN1M_c5CcXcXtWHfEyPGpg-BFckxFB1TPayiW2fYSsP7kI0vO207EbrZWEiqDYIG0NDePEZAi6HgQ7MMmrCyJFXuawrJYlFMVcVkU5b5aNmNZ1A9O8mcocZLXIqkVZLUSWVfW8yGaL5bKUAqApIT5yh-InrB3W_MiP49slao3SUfIv_6kNW8RXkt5HoB-Ra-P77PC9k1K2r38B"
+    }
+  ],
+  "gateway_browser_cases": [
+    {
+      "terms": [],
+      "door_host": "neutral.invalid",
+      "delivery_name": "estate.zip",
+      "accepted": false
+    },
+    {
+      "terms": [
+        "   "
+      ],
+      "door_host": "neutral.invalid",
+      "delivery_name": "estate.zip",
+      "accepted": false
+    },
+    {
+      "terms": [
+        "private"
+      ],
+      "door_host": "private.invalid",
+      "delivery_name": "estate.zip",
+      "accepted": false
+    },
+    {
+      "terms": [
+        "estate.zip"
+      ],
+      "door_host": "neutral.invalid",
+      "delivery_name": "estate.zip",
+      "accepted": false
+    },
+    {
+      "terms": [
+        "private"
+      ],
+      "door_host": "neutral.invalid",
+      "delivery_name": "estate.zip",
+      "accepted": true
+    }
+  ]
+}

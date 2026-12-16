@@ -1,0 +1,70 @@
+{
+  "presentation_version": "seller-listing-review-v3-authority-estate-v1",
+  "inventory_version": "public-surface-inventory-estate-v1",
+  "public_fields": {
+    "estate_card": {
+      "version": 1,
+      "description": "Derived annual counts.",
+      "source_description": "Reviewed tables.",
+      "document_count": 1,
+      "table_count": 2,
+      "derived_bytes": 64,
+      "date_from": "2024-01-01",
+      "date_until": "2024-02-29",
+      "formats": [
+        "csv",
+        "pdf"
+      ],
+      "scan_outcome": "no_findings",
+      "finding_categories": [],
+      "findings": 0,
+      "redactions": 0,
+      "exclusions": 0,
+      "retentions": 0,
+      "csv_transform_rule": "formula-apostrophe-v1",
+      "csv_transform_count": 0,
+      "role": "administrator",
+      "authority_statement": "Administrator of the reviewed archive",
+      "authority_document_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+    },
+    "role": "administrator",
+    "authority_statement": "Administrator of the reviewed archive",
+    "authority_document_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "estate_zip_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "sample_name": "sample.csv",
+    "sample_decision": "standalone",
+    "seller_attestation": "The seller attests: this estate ZIP contains reviewed derived text, table values, a data card and a member index. It contains no original source files or vectors."
+  },
+  "private_keys": [
+    "brief",
+    "pack_id",
+    "scope_review_sha256",
+    "valid_from",
+    "door_host",
+    "gateway_id",
+    "file_ids"
+  ],
+  "refusals": {
+    "AUTHORITY_REVIEW_REQUIRED": {
+      "message": "This text was reviewed in vectorAIz. Open vectorAIz to edit it and review the listing again.",
+      "action": "Edit in vectorAIz"
+    },
+    "AUTHORITY_SAMPLE_MISMATCH": {
+      "message": "The selected file differs from the reviewed sample.",
+      "action": "Choose reviewed sample"
+    },
+    "AUTHORITY_MANDATE_NOT_CURRENT": {
+      "message": "The mandate is no longer current.",
+      "action_when_reconfirmation_is_allowed": "Confirm mandate again",
+      "action": "Renew in vectorAIz"
+    },
+    "AUTHORITY_LISTING_STOPPED": {
+      "message": "The mandate has been withdrawn.",
+      "action": "Renew in vectorAIz"
+    },
+    "AUTHORITY_ENFORCEMENT_UNAVAILABLE": {
+      "message": "We could not verify the current listing review.",
+      "action": "Try again"
+    }
+  }
+}

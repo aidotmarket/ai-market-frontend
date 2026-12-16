@@ -209,10 +209,12 @@ function VerifiedLicenceBadge() {
 export default function ListingLicenseDisclosure({
   license,
   compact = false,
+  collapseDetails = false,
   onVerificationChange,
 }: {
   license: ListingLicenseDetails;
   compact?: boolean;
+  collapseDetails?: boolean;
   onVerificationChange?: (verified: boolean) => void;
 }) {
   const references = useMemo(() => referencesFor(license), [license]);
@@ -287,6 +289,31 @@ export default function ListingLicenseDisclosure({
   const canonicalHref = customDocument ? primary.objectUrl : documentLocation(primary.canonicalUrl).href;
   const downloadHref = customDocument ? primary.objectUrl : documentLocation(primary.downloadUrl).href;
   const pendingStates = [...new Set(documents.map(({ state }) => state))].filter((state) => state !== 'matched');
+  const documentDetails = (
+    <details className="text-sm text-gray-700">
+      <summary className="cursor-pointer font-medium text-indigo-700">
+        {collapseDetails ? 'Show details' : 'SHA-256 fingerprints'}
+      </summary>
+      <dl className="mt-3 space-y-2">
+        {documents.map((document) => {
+          const href = document.kind === 'license' ? canonicalHref : documentLocation(document.canonicalUrl).href;
+          return (
+            <div key={document.kind}>
+              <dt>{document.label}</dt>
+              {collapseDetails && document.canonicalUrl && (
+                <dd className="break-all text-xs">
+                  {href && document.state === 'matched'
+                    ? <a href={href} target="_blank" rel="noreferrer" className="text-indigo-700 underline">{document.canonicalUrl}</a>
+                    : document.canonicalUrl}
+                </dd>
+              )}
+              <dd className="break-all font-mono text-xs">{collapseDetails && 'SHA-256: '}{document.sha256}</dd>
+            </div>
+          );
+        })}
+      </dl>
+    </details>
+  );
 
   return (
     <section aria-label="Licence terms" className={`flex flex-col gap-3 rounded-xl border border-gray-200 ${compact ? 'p-4' : 'p-5'}`}>
@@ -333,17 +360,7 @@ export default function ListingLicenseDisclosure({
                 ) : <p className="mt-2">{document.state === 'matched' ? 'The verified text is unavailable.' : VERIFICATION_MESSAGES[document.state]}</p>}
               </details>
             ))}
-            <details>
-              <summary className="cursor-pointer font-medium text-indigo-700">SHA-256 fingerprints</summary>
-              <dl className="mt-3 space-y-2">
-                {documents.map((document) => (
-                  <div key={document.kind}>
-                    <dt>{document.label}</dt>
-                    <dd className="break-all font-mono text-xs">{document.sha256}</dd>
-                  </div>
-                ))}
-              </dl>
-            </details>
+            {!collapseDetails && documentDetails}
             <p>{standard ? STANDARD_NOTICE : CUSTOM_NOTICE}</p>
             {summary.length > 0 && (
               <div>
@@ -359,6 +376,7 @@ export default function ListingLicenseDisclosure({
           <a href={downloadHref} download={customDocument ? `custom-licence.${primary.verifiedMediaType === 'application/pdf' ? 'pdf' : 'txt'}` : true} className="font-medium text-indigo-700 underline">Download copy</a>
         )}
       </div>
+      {collapseDetails && documentDetails}
     </section>
   );
 }
