@@ -9,7 +9,33 @@ import {
   type PromoteOut,
 } from '@/api/share';
 import ShareKitModal, { PROMOTE_NETWORKS, PromoteNetworkLinks } from './ShareKitModal';
-import { primaryButtonClass } from '@/components/ui/button-styles';
+import { primaryButtonClass, secondaryButtonClass } from '@/components/ui/button-styles';
+
+export const LINKEDIN_CAPTION_COPIED = 'Caption copied — paste into your LinkedIn post';
+const QUICK_TOAST_MS = 5000;
+
+type QuickNetwork = 'x' | 'li';
+
+type QuickToast =
+  | { kind: 'copied'; text: string }
+  | { kind: 'manual'; network: QuickNetwork; caption: string }
+  | { kind: 'error'; text: string };
+
+/** Caption the seller approved; flagged captions fall back to the server-safe promote copy. */
+export function shareCaptionText(share: ListingShareResponse, promote: PromoteOut) {
+  const caption = share.caption;
+  if (caption && caption.status !== 'flagged' && caption.caption_text.trim()) return caption.caption_text;
+  return promote.copy_text;
+}
+
+/** Attributed composer URL from the promote payload, with a plain fallback for older payloads. */
+export function quickShareUrl(network: QuickNetwork, share: ListingShareResponse, promote: PromoteOut) {
+  const link = promote.links[network];
+  if (link) return link.compose_url || link.share_url;
+  const url = encodeURIComponent(share.share_url);
+  if (network === 'li') return `https://www.linkedin.com/sharing/share-offsite/?url=${url}`;
+  return `https://x.com/intent/post?url=${url}&text=${encodeURIComponent(promote.copy_text || promote.share_title)}`;
+}
 
 interface SellerShareControlsProps {
   listingId: string;
@@ -97,6 +123,8 @@ function ListingShareControls({
   const [copied, setCopied] = useState(false);
   const [fallbackUsed, setFallbackUsed] = useState<boolean | null>(null);
   const [kitOpen, setKitOpen] = useState(false);
+  const [quickToast, setQuickToast] = useState<QuickToast | null>(null);
+  const quickToastTimer = useRef<number | undefined>(undefined);
   const toggle = useRef<HTMLButtonElement>(null);
   const unavailableMessage = useRef<HTMLParagraphElement>(null);
   const focusUnavailable = useRef(false);
@@ -135,6 +163,87 @@ function ListingShareControls({
     return loadShare().then((response) =>
       isSharingAvailable(response?.promote) ? response.promote : null,
     );
+  }
+
+  useEffect(() => () => window.clearTimeout(quickToastTimer.current), []);
+
+  function showQuickToast(toast: QuickToast | null) {
+    window.clearTimeout(quickToastTimer.current);
+    setQuickToast(toast);
+    if (toast?.kind === 'copied') {
+      quickToastTimer.current = window.setTimeout(() => setQuickToast(null), QUICK_TOAST_MS);
+    }
+  }
+
+  function freshShare() {
+    const entry = requests.get(requestKey);
+    if (!entry?.response || isStale(entry)) return null;
+    return entry.response;
+  }
+
+  function prefetchShare() {
+    if (!freshShare() && !saving && !loading) void loadShare(!share);
+  }
+
+  function copyQuickCaption(network: QuickNetwork, current: ListingShareResponse, currentPromote: PromoteOut) {
+    const link = currentPromote.links[network];
+    // X composers carry the text; LinkedIn ignores prefilled text, so the caption goes to the clipboard.
+    if (network === 'x' && (!link || link.prefilled)) return;
+    const caption = shareCaptionText(current, currentPromote);
+    if (!caption) return;
+    let write: Promise<void>;
+    try {
+      write = navigator.clipboard.writeText(caption);
+    } catch (err) {
+      write = Promise.reject(err);
+    }
+    void write.then(
+      () => showQuickToast({
+        kind: 'copied',
+        text: network === 'li' ? LINKEDIN_CAPTION_COPIED : `Caption copied — paste into your ${PROMOTE_NETWORKS[network]} post`,
+      }),
+      () => showQuickToast({ kind: 'manual', network, caption }),
+    );
+  }
+
+  async function quickShare(network: QuickNetwork) {
+    showQuickToast(null);
+    const current = freshShare();
+    if (current) {
+      if (!isSharingAvailable(current.promote)) return;
+      // Start the clipboard write while this page still has focus, then open the composer.
+      copyQuickCaption(network, current, current.promote);
+      window.open(quickShareUrl(network, current, current.promote), '_blank', 'noopener,noreferrer');
+      return;
+    }
+    if (saving) return;
+    // Reserve the tab during the click so the share fetch can finish before navigation.
+    const tab = window.open('about:blank', '_blank');
+    if (tab) tab.opener = null;
+    const response = await loadShare(!share);
+    if (!tab || tab.closed || !response || !isSharingAvailable(response.promote)) {
+      tab?.close();
+      if (!response) {
+        showQuickToast({ kind: 'error', text: 'We could not load your sharing options just now. Try again.' });
+      } else if (!tab && isSharingAvailable(response.promote)) {
+        showQuickToast({ kind: 'error', text: 'Your browser blocked the share window. Try the button again.' });
+      }
+      return;
+    }
+    copyQuickCaption(network, response, response.promote);
+    const composer = tab.document.createElement('a');
+    composer.href = quickShareUrl(network, response, response.promote);
+    composer.rel = 'noreferrer';
+    composer.click();
+  }
+
+  async function copyManualCaption(caption: string) {
+    try {
+      await navigator.clipboard.writeText(caption);
+      showQuickToast({ kind: 'copied', text: LINKEDIN_CAPTION_COPIED });
+    } catch {
+      // Leave the caption visible so the seller can select it by hand.
+    }
   }
 
   useEffect(() => {
@@ -234,8 +343,33 @@ function ListingShareControls({
     );
   }
 
+  const quickButtonClass = compact
+    ? `min-h-11 w-auto! ${secondaryButtonClass}`
+    : 'rounded-md border border-gray-300 bg-white px-3 py-1.5 text-xs font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-50';
+
   return (
     <div className={compact ? (open ? 'min-w-0 basis-full text-left' : 'min-w-0 text-left') : 'rounded-lg border border-gray-200 bg-white p-4'}>
+      <div className="flex flex-wrap items-center gap-2">
+      <button
+        type="button"
+        onClick={() => void quickShare('x')}
+        onPointerEnter={prefetchShare}
+        onFocus={prefetchShare}
+        disabled={saving}
+        className={compact ? `min-h-11 w-auto! ${primaryButtonClass}` : 'rounded-md bg-[#3F51B5] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#303F9F] disabled:opacity-50'}
+      >
+        Share on X
+      </button>
+      <button
+        type="button"
+        onClick={() => void quickShare('li')}
+        onPointerEnter={prefetchShare}
+        onFocus={prefetchShare}
+        disabled={saving}
+        className={compact ? `min-h-11 w-auto! ${primaryButtonClass}` : 'rounded-md bg-[#3F51B5] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#303F9F] disabled:opacity-50'}
+      >
+        Share on LinkedIn
+      </button>
       <button
         type="button"
         ref={toggle}
@@ -248,10 +382,28 @@ function ListingShareControls({
         }}
         aria-expanded={open}
         aria-controls={open ? panelId : undefined}
-        className={compact ? `min-h-11 w-auto! ${primaryButtonClass}` : 'rounded-md border border-[#3F51B5] px-3 py-1.5 text-xs font-medium text-[#3F51B5] hover:bg-[#E8EAF6]'}
+        className={compact ? quickButtonClass : 'rounded-md border border-[#3F51B5] px-3 py-1.5 text-xs font-medium text-[#3F51B5] hover:bg-[#E8EAF6]'}
       >
-        {open ? 'Hide share' : 'Share'}
+        {open ? 'Hide channels' : 'More channels / Edit caption'}
       </button>
+      </div>
+
+      {quickToast && (
+        <div
+          role="status"
+          className={`mt-2 rounded-md border px-3 py-2 text-xs ${quickToast.kind === 'copied' ? 'border-green-200 bg-green-50 text-green-900' : quickToast.kind === 'error' ? 'border-red-200 bg-red-50 text-red-700' : 'border-amber-200 bg-amber-50 text-amber-900'}`}
+        >
+          {quickToast.kind === 'manual' ? (
+            <>
+              <p>Copy this caption to paste into your {PROMOTE_NETWORKS[quickToast.network]} post.</p>
+              <p className="mt-1 whitespace-pre-line [overflow-wrap:anywhere]">{quickToast.caption}</p>
+              <button type="button" className="mt-1 underline" onClick={() => void copyManualCaption(quickToast.caption)}>
+                Copy caption
+              </button>
+            </>
+          ) : quickToast.text}
+        </div>
+      )}
 
       {open && (
         <div id={panelId} className="mt-3 space-y-4">

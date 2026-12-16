@@ -10,6 +10,7 @@ import {notifyCapabilitiesChanged} from '@/components/onboarding/SellerSetupProg
 import {useEffect,useRef,useState} from 'react';
 import {DescribeListingAction,useListingFlow} from './GuidedListingFlow';
 import SellerAtAGlance from '@/components/listings/SellerAtAGlance';
+import ListingLiveShareCard from '@/components/listings/ListingLiveShareCard';
 import {sampleAmendmentError, sampleAmendmentErrorCode, sampleAmendmentLicenceRefusal} from "@/lib/listing-action-error";
 import axios from 'axios';
 import {readPublication,publishListing,type PublicationReceipt,type PublicationState} from '@/api/sellerListingPublication';
@@ -119,6 +120,7 @@ export default function SellerPublication({approval,firstPublicationPrice,active
     {resolvePreparation&&!displayedLicenceRefusal&&<SellerPreparation key={approval.id} approval={approval} active={active} allowPreparation={amendment || !requiresSignedPreparation || !!approval.license_selection} onDisabled={onDisabled} onChange={setPreparation} onLoaded={setPreparationResolved} published={!!publication} publicationBlocked={!state||busy||publicationUnresolved||priceBlocked}/>}
     {!state && !error && <p role="status" className="text-sm text-gray-600">Checking publication status…</p>}
     {publication ? <><p role="status" className="text-sm text-green-900">{publication.status==='published' && publication.is_listed?'Your listing is published and available in the marketplace.':'This review has been published, but the listing is hidden from search. Open Your listings to manage its availability.'}</p>
+      {!amendment && publication.status==='published' && publication.is_listed && publication.listing_id && <ListingLiveShareCard listingId={publication.listing_id} title={publication.title} />}
       <a href={`/listings/${encodeURIComponent(publication.slug)}`} className="inline-block text-sm font-medium text-indigo-700 underline">View separately attributed current public display: {publication.title}</a>
       {approval.license_selection?.kind==='custom'&&<a href={`/listings/${encodeURIComponent(publication.slug)}`} className="text-sm text-indigo-700 underline">Open verified custom licence on listing</a>}
       {publication.listing_id && <SellerAtAGlance listingId={publication.listing_id} slug={publication.slug} active={active} workspace showSample={showSample ?? amendment} showSampleCount />}</> : state && <>
