@@ -93,7 +93,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
     }
     const { checkpoint } = opened;
     const scope = { listingId, destination, ...listingVisit(admission) };
-    const { streamQuestion, recovery } = admission;
+    const { streamQuestion, recovery, anonymousReturn } = admission;
     const suspendAdmission = () => {
       suspendedAdmissions.current.add(admission);
       returnedDraft.current = null;
@@ -106,8 +106,10 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
     let abort: (() => void) | undefined;
     let unsaved: TerminalAction | undefined;
     let writeFailed = false;
-    let sellerChoice: string | undefined;
-    let sellerOrdinal: number | undefined;
+    const returnedSelection = accountId === null ? anonymousReturn?.selection() : undefined;
+    let sellerChoice = returnedSelection?.revision === opened.snapshot.revision
+      ? selectedListingQuestion(opened.snapshot, returnedSelection.selection) : undefined;
+    let sellerOrdinal = sellerChoice && returnedSelection?.selection.kind === 'turn' ? returnedSelection.selection.ordinal : undefined;
     const restored = !recovery && returnedDraft.current?.admission !== admission ? takeListingSellerDraft(scope) : undefined;
     if (returnedDraft.current?.admission !== admission) {
       returnedDraft.current = restored?.question !== undefined ? { admission, question: restored.question } : null;
@@ -360,6 +362,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
       canStageSeller: (text) => revalidate() && sellerChoice === text && sellerEligible(text),
       chooseSeller: (question, ordinal) => {
         if (!revalidate() || (question !== undefined && !sellerEligible(question))) return;
+        anonymousReturn?.dismiss();
         sellerChoice = question;
         sellerOrdinal = ordinal;
         publish();

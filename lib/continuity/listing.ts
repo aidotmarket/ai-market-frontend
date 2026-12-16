@@ -24,6 +24,10 @@ export type ListingAdmission = {
   /** Map recognized pre-stream refusals to safe outcome codes. The provider owns server-side writer fencing. */
   streamQuestion: (question: string, locale: AnonymousAllAILocale, signal: AbortSignal) => Promise<ListingQuestionResponse>;
   prepareReturn?: (intent: ListingReturnIntent, entry: 'login' | 'register') => boolean;
+  anonymousReturn?: {
+    selection: () => ListingReturnIntent | undefined;
+    dismiss: () => void;
+  };
   recovery?: {
     matchesRevision: (revision: number) => boolean;
     acceptRevision: (revision: number) => void;
@@ -37,10 +41,14 @@ export type ListingAdmission = {
  * missing or pending, so the widget withholds all checkpoint and legacy data. */
 export const ListingContinuity = createContext<ListingAdmission | null | undefined>(undefined);
 
-export function selectedListingQuestion(snapshot: Snapshot<'listing'>, selection: ListingQuestionSelection) {
+export function listingQuestionSelectionText(snapshot: Snapshot<'listing'>, selection: ListingQuestionSelection) {
   const turn = selection.kind === 'turn' ? snapshot.turns.find(turn => turn.ordinal === selection.ordinal) : undefined;
-  const text = selection.kind === 'draft' && snapshot.draftRevision === selection.draftRevision
+  return selection.kind === 'draft' && snapshot.draftRevision === selection.draftRevision
     ? snapshot.draft.question : turn && turn.result.kind !== 'pending' && !turn.privateReply ? turn.question : undefined;
+}
+
+export function selectedListingQuestion(snapshot: Snapshot<'listing'>, selection: ListingQuestionSelection) {
+  const text = listingQuestionSelectionText(snapshot, selection);
   return text && !snapshot.turns.some(turn => turn.privateReply && turn.question.trim() === text.trim()) ? text : undefined;
 }
 

@@ -6,8 +6,8 @@ import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import { authSessionOwner, subscribeAuthSessionOwner } from '@/lib/auth-session-owner';
 import { openCheckpoint, scopeMatches } from '@/lib/continuity/checkpoint';
 import { ListingSignupNavigation } from '@/lib/continuity/listing-auth-navigation';
-import { ListingContinuity, selectedListingQuestion, type ListingAdmission, type ListingReturnIntent } from '@/lib/continuity/listing';
-import { isRevision } from '@/lib/continuity/state';
+import { ListingContinuity, listingQuestionSelectionText, selectedListingQuestion, type ListingAdmission, type ListingReturnIntent } from '@/lib/continuity/listing';
+import { isRevision, type Snapshot } from '@/lib/continuity/state';
 import { validateListingRedirect } from '@/lib/redirect';
 import { authSessionIdentity, useAuthStore } from '@/store/auth';
 
@@ -18,6 +18,8 @@ type Completion = Readonly<{
   accountId: string;
   intent: ListingReturnIntent;
   admission: ListingAdmission;
+  /** Authority for this replacement of the original password registration document. */
+  registrationReplacement?: true;
   /** Exact revision independently authorized for account-bound readback after document replacement. */
   readbackRevision?: number;
 }>;
@@ -25,8 +27,8 @@ type Completion = Readonly<{
 type Origin = Readonly<{ document: Document; pathname: string }>;
 
 export type ListingReturnAdapter = {
-  /** Associate the selection with the originating auth attempt. This intent carries no text. */
-  prepare: (intent: ListingReturnIntent, entry: 'login' | 'register', origin: Origin) => boolean;
+  /** Return the fresh non-bearer attempt ID that completion will carry, or refuse navigation. */
+  prepare: (intent: ListingReturnIntent, entry: 'login' | 'register', origin: Origin) => string | false;
   reconcile: (origin: Origin, signal: AbortSignal) => Promise<Completion | {
     status: 'pending' | 'expired' | 'wrong-flow' | 'interrupted' | 'unavailable';
   }>;
@@ -51,14 +53,17 @@ type ReturnVisit = {
 // Keep only replay fences across React remounts of the same injected document adapter.
 type DocumentAttempts = {
   visits: Map<string, ReturnVisit>;
+  replacementRegistration?: { href: string; accountId?: string };
   launch?: {
+    id: string;
     identity: string;
-    scope: ListingReturnIntent['scope'];
+    intent: ListingReturnIntent;
+    entry: 'login' | 'register';
     destination: string;
     lastPath: string;
     accountId?: string;
     retired: boolean;
-    completedId?: string;
+    resumeAnonymousSelection?: boolean;
     authRoute: 'login-expected' | 'login-open' | 'register-expected' | 'register-open' | 'closed';
   };
 };
@@ -72,7 +77,10 @@ function documentAttempts(adapter: ListingReturnAdapter): DocumentAttempts {
   }
   const existing = documentAdapters.get(adapter);
   if (existing) return existing;
-  const created = { visits: new Map<string, ReturnVisit>() };
+  const created: DocumentAttempts = {
+    visits: new Map(),
+    replacementRegistration: location.pathname === '/register' ? { href: location.href } : undefined,
+  };
   documentAdapters.set(adapter, created);
   return created;
 }
@@ -107,6 +115,23 @@ function binding() {
     account: auth.isAuthenticated ? authSessionIdentity(auth) : null, verified: Boolean(auth.user?.email_verified_at) };
 }
 
+function lostAccount(accountId: string | undefined, observed: ReturnType<typeof binding>) {
+  return accountId !== undefined && ((observed.hydrated && !observed.authenticated)
+    || (observed.account !== null && observed.account !== accountId));
+}
+
+function canReadSelection(snapshot: Snapshot<'listing'>, intent: ListingReturnIntent, readbackRevision: number | undefined) {
+  const { selection, revision } = intent;
+  if (selectedListingQuestion(snapshot, selection)) return true;
+  if (readbackRevision === undefined) return false;
+  if (selection.kind === 'draft') return isRevision(selection.draftRevision) && selection.draftRevision < snapshot.draftRevision;
+  // The selected turn still identifies the original question for readback. A
+  // later protected duplicate independently disqualifies it for seller use.
+  const original = listingQuestionSelectionText(snapshot, selection);
+  return readbackRevision > revision && Boolean(original && snapshot.turns.some(turn =>
+    turn.ordinal > selection.ordinal && turn.privateReply && turn.question.trim() === original.trim()));
+}
+
 export function ListingReturnBoundary({ adapter, initialAdmission, children }: {
   adapter: ListingReturnAdapter;
   initialAdmission?: ListingAdmission;
@@ -127,9 +152,11 @@ export function ListingReturnBoundary({ adapter, initialAdmission, children }: {
         if (document.visibilityState !== 'visible' || window.location.pathname !== pathname
           || !scopeMatches(intent.scope, initialAdmission.options.scope)) return false;
         try {
-          if (!adapter.prepare(intent, entry, { document, pathname })) return false;
-          documentAttempts(adapter).launch = {
-            identity: intentIdentity(intent), scope: intent.scope, destination: pathname, lastPath: pathname, retired: false,
+          const state = documentAttempts(adapter);
+          const id = adapter.prepare(intent, entry, { document, pathname });
+          if (!id || id === state.launch?.id || state.visits.has(id)) return false;
+          state.launch = {
+            id, identity: intentIdentity(intent), intent, entry, destination: pathname, lastPath: pathname, retired: false,
             authRoute: entry === 'register' ? 'register-expected' : 'login-expected',
           };
           return true;
@@ -137,12 +164,25 @@ export function ListingReturnBoundary({ adapter, initialAdmission, children }: {
           return false;
         }
       },
+      anonymousReturn: {
+        selection() {
+          const { launch } = documentAttempts(adapter);
+          return launch?.resumeAnonymousSelection && !launch.accountId && scopeMatches(launch.intent.scope, initialAdmission.options.scope)
+            ? launch.intent : undefined;
+        },
+        dismiss() {
+          const { launch } = documentAttempts(adapter);
+          if (launch?.resumeAnonymousSelection && scopeMatches(launch.intent.scope, initialAdmission.options.scope)) {
+            launch.resumeAnonymousSelection = false;
+          }
+        },
+      },
     } satisfies ListingAdmission;
   }, [adapter, initialAdmission, pathname]);
 
   const observeSignup = useMemo(() => (destination: string | null) => {
     const { launch } = documentAttempts(adapter);
-    if (launch?.authRoute === 'login-open' && !launch.retired && !launch.completedId
+    if (launch?.authRoute === 'login-open' && !launch.retired && !launch.accountId
       && pathname === '/login' && location.pathname === '/login' && destination === launch.destination
       && document.visibilityState === 'visible' && exactAuthRedirect(destination)) {
       launch.authRoute = 'register-expected';
@@ -154,19 +194,30 @@ export function ListingReturnBoundary({ adapter, initialAdmission, children }: {
     const origin = { document, pathname };
     const state = documentAttempts(adapter);
     const { visits } = state;
-    function observeRoute(path: string) {
+    function observeRoute(traversed = false) {
+      const path = location.pathname;
+      if (traversed || state.replacementRegistration?.href !== location.href) state.replacementRegistration = undefined;
       const { launch } = state;
       if (launch && !launch.retired) {
-        if (path !== launch.destination && !isAuthReturnRoute(path)) launch.retired = true;
-        if (path === '/register') {
+        const anonymous = !launch.accountId && !binding().authenticated;
+        const backToLogin = launch.entry === 'login' && launch.authRoute === 'register-open' && launch.lastPath === '/register'
+          && path === '/login' && exactAuthRedirect(launch.destination) && anonymous;
+        if (path === launch.destination && ['/login', '/register'].includes(launch.lastPath) && anonymous) {
+          launch.retired = true;
+          launch.resumeAnonymousSelection = true;
+        } else if ((traversed && (launch.lastPath !== launch.destination || path !== launch.destination) && !backToLogin)
+          || (path !== launch.destination && !isAuthReturnRoute(path))) {
+          launch.retired = true;
+        } else if (path === '/register') {
           if (['register-expected', 'register-open'].includes(launch.authRoute) && exactAuthRedirect(launch.destination)) {
             launch.authRoute = 'register-open';
           } else launch.retired = true;
         } else if (path === '/login') {
           if (isAuthFailure()) launch.authRoute = 'closed';
           else if (!exactAuthRedirect(launch.destination)) launch.retired = true;
+          else if (launch.authRoute === 'register-expected' && launch.entry === 'register') launch.retired = true;
           else if (launch.authRoute === 'login-expected') launch.authRoute = 'login-open';
-          else if (launch.authRoute === 'register-open') launch.authRoute = 'closed';
+          else if (launch.authRoute === 'register-open') launch.authRoute = launch.entry === 'login' ? 'login-open' : 'closed';
         } else if (path !== launch.destination || path !== launch.lastPath) {
           launch.authRoute = 'closed';
         }
@@ -186,18 +237,19 @@ export function ListingReturnBoundary({ adapter, initialAdmission, children }: {
       setDelivery(null);
     };
 
-    function reconcile(keepConfirmed = false) {
+    function reconcile(keepConfirmed = false, traversed = false) {
       if (!live) return;
       request?.abort();
-      observeRoute(location.pathname);
+      observeRoute(traversed);
       const observed = binding();
-      const { launch } = state;
+      const { launch, replacementRegistration } = state;
       if (launch) {
-        if (launch.accountId && ((observed.hydrated && !observed.authenticated)
-          || (observed.account && observed.account !== launch.accountId))) {
-          launch.retired = true;
-        }
-        if (observed.account) launch.accountId = observed.account;
+        if (lostAccount(launch.accountId, observed)) launch.retired = true;
+        if (!launch.retired && observed.account) launch.accountId ??= observed.account;
+      }
+      if (replacementRegistration) {
+        if (lostAccount(replacementRegistration.accountId, observed)) state.replacementRegistration = undefined;
+        else if (observed.account) replacementRegistration.accountId ??= observed.account;
       }
       for (const visit of visits.values()) {
         if ((observed.hydrated && !observed.authenticated) || (observed.account && observed.account !== visit.accountId)) {
@@ -227,10 +279,13 @@ export function ListingReturnBoundary({ adapter, initialAdmission, children }: {
       async function resolve() {
         const result = await adapter.reconcile(origin, controller.signal);
         if (controller.signal.aborted || result.status !== 'completed') return false;
-        const { id, method, intent, accountId, admission, readbackRevision } = result;
+        const { id, method, intent, accountId, admission, readbackRevision, registrationReplacement } = result;
         const { scope, selection, revision } = intent;
         const { destination } = scope;
-        const launch = state.launch;
+        const { launch } = state;
+        const canResumeRegistration = pathname === '/register' && exactAuthRedirect(destination)
+          && (launch ? launch.authRoute === 'register-open'
+            : registrationReplacement === true && method === 'verified-email-sign-in' && state.replacementRegistration?.href === href);
         if (!id || !destination || !current(result, destination)
           || !['oauth', 'magic-link', 'verified-email-sign-in', 'password', 'password-2fa'].includes(method)
           || accountId !== observed.account || admission.authOwner !== observed.owner || admission.operation !== 'restore'
@@ -241,18 +296,17 @@ export function ListingReturnBoundary({ adapter, initialAdmission, children }: {
             && (pathname !== destination || !isRevision(readbackRevision) || readbackRevision < revision))
           // Login and callbacks own their redirects. The originating registration
           // visit can still be waiting here when auth finishes in another context.
-          || (pathname !== destination && !isAuthLanding(pathname)
-            && !(pathname === '/register' && launch?.authRoute === 'register-open' && exactAuthRedirect(destination)))) return false;
+          || (pathname !== destination && !isAuthLanding(pathname) && !canResumeRegistration)) return false;
         if (selection.kind !== 'turn' && selection.kind !== 'draft') return false;
 
         const intentKey = intentIdentity(intent);
-        if (launch && (launch.retired || launch.identity !== intentKey || (launch.completedId && launch.completedId !== id))) return false;
+        if (launch && (launch.retired || launch.identity !== intentKey || launch.id !== id)) return false;
         const identity = JSON.stringify([method, accountId, intentKey, readbackRevision]);
         const existing = visits.get(id);
         if (existing && (existing.identity !== identity || existing.retired || pathname !== destination)) return false;
         const visit = existing ?? { identity, scope, path: pathname, destination, accountId, revision: readbackRevision ?? revision,
           landed: false, retired: false, dismissed: false };
-        const authorized = () => !visit.retired && !launch?.retired && current(result, destination);
+        const authorized = () => !visit.retired && state.launch === launch && !launch?.retired && current(result, destination);
         const authorize: ListingAdmission['options']['authorization'] = (checkedScope, credential) => {
           try {
             const decision = admission.options.authorization(checkedScope, credential);
@@ -270,13 +324,10 @@ export function ListingReturnBoundary({ adapter, initialAdmission, children }: {
           || (read.snapshot.accountId !== null && read.snapshot.accountId !== accountId)
           || (readbackRevision !== undefined && read.snapshot.accountId !== accountId)
           || read.snapshot.revision !== visit.revision
-          || (!visit.landed && !selectedListingQuestion(read.snapshot, selection)
-            && !(readbackRevision !== undefined && selection.kind === 'draft'
-              && isRevision(selection.draftRevision) && selection.draftRevision < read.snapshot.draftRevision))
+          || (!visit.landed && !canReadSelection(read.snapshot, intent, readbackRevision))
           || controller.signal.aborted || !authorized()) return false;
 
         visits.set(id, visit);
-        if (launch) launch.completedId = id;
         if (pathname !== destination) {
           router.replace(destination);
           return true;
@@ -301,7 +352,7 @@ export function ListingReturnBoundary({ adapter, initialAdmission, children }: {
         visit.landed = true;
         delivered = grant;
         setDelivery({ path: pathname, adapter, admission: {
-          ...admission, options, prepareReturn: undefined,
+          ...admission, options, prepareReturn: undefined, anonymousReturn: undefined,
           recovery: {
             matchesRevision: value => value === visit.revision,
             acceptRevision: value => { visit.revision = value; },
@@ -327,11 +378,7 @@ export function ListingReturnBoundary({ adapter, initialAdmission, children }: {
     };
     const show = () => { suspended = false; reconcile(); };
     const focus = (event: FocusEvent) => { if (event.eventPhase === Event.AT_TARGET) reconcile(true); };
-    const pop = () => {
-      const { launch } = state;
-      if (launch && (pathname !== launch.destination || location.pathname !== launch.destination)) launch.retired = true;
-      reconcile(true);
-    };
+    const pop = () => reconcile(true, true);
     const fragment = () => reconcile(true);
     const stopAdapter = adapter.subscribe(revalidate);
     const stopOwner = subscribeAuthSessionOwner(revalidate);
@@ -352,7 +399,7 @@ export function ListingReturnBoundary({ adapter, initialAdmission, children }: {
     return () => {
       live = false;
       request?.abort();
-      observeRoute(location.pathname);
+      observeRoute();
       stopAdapter();
       stopOwner();
       stopAuth();
@@ -365,11 +412,12 @@ export function ListingReturnBoundary({ adapter, initialAdmission, children }: {
     };
   }, [adapter, pathname, authSearch, router]);
 
-  // A pending or retired recovery must not reopen the same slot through the start admission.
+  // An account-bound recovery fences the start admission. Canceling auth while
+  // still anonymous leaves the start admission subject to its own authorization.
   const attemptsForDocument = typeof document === 'undefined' ? undefined : attempts.get(document)?.get(adapter);
   const launch = attemptsForDocument?.launch;
   const withholdInitial = initial && (
-    (launch && (isAuthenticated || launch.retired) && scopeMatches(initial.options.scope, launch.scope))
+    (launch && (isAuthenticated || launch.accountId) && scopeMatches(initial.options.scope, launch.intent.scope))
     || (attemptsForDocument && [...attemptsForDocument.visits.values()].some(visit => scopeMatches(initial.options.scope, visit.scope)))
   );
   const admission = delivery?.path === pathname && delivery.adapter === adapter ? delivery.admission : withholdInitial ? null : initial;
