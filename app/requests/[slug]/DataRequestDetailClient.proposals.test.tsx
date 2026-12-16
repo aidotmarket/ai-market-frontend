@@ -256,4 +256,67 @@ describe('DataRequestDetailClient proposal actions (J3-01 & J3-03)', () => {
       expect(screen.queryByRole('button', { name: 'Withdraw quote' })).toBeNull();
     });
   });
+
+  async function openSellerEdit() {
+    const req = makeRequest({ status: 'open' });
+    mocks.auth.user = seller;
+    mocks.auth.isAuthenticated = true;
+    mocks.auth.token = 'seller-token';
+    mocks.getDataRequest.mockResolvedValue(req);
+    mocks.getDataRequestResponses.mockResolvedValue([makeResponse()]);
+    mocks.getRequestThreadSelector.mockResolvedValue({
+      side: 'seller',
+      availability: 'enabled',
+      threads: [{ response_id: 'resp-uuid-1234', conversation_id: 'conv-1', status: 'open', message_count: 0, last_message_at: null }],
+    });
+    const view = render(<DataRequestDetailClient initialRequest={req} slug="sample-data-request" />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit quote' }));
+    return { view, req, receipt: screen.getByRole('status') };
+  }
+
+  it('rejects a negative edited price locally without calling the API (MEDIUM-491-1)', async () => {
+    const { receipt } = await openSellerEdit();
+    fireEvent.change(within(receipt).getByLabelText('Proposed Price (USD)'), { target: { value: '-5' } });
+    fireEvent.click(within(receipt).getByRole('button', { name: 'Save changes' }));
+    expect(await screen.findByText('Proposed price must be zero or a positive number.')).toBeTruthy();
+    expect(mocks.updateDataRequestResponse).not.toHaveBeenCalled();
+  });
+
+  it('shows FastAPI 422 array details when saving an edited quote (MEDIUM-491-1)', async () => {
+    const { AxiosError } = await import('axios');
+    mocks.updateDataRequestResponse.mockRejectedValueOnce(new AxiosError('Unprocessable', 'ERR_BAD_REQUEST', undefined, undefined, {
+      status: 422,
+      statusText: 'Unprocessable Entity',
+      headers: {},
+      config: {} as never,
+      data: { detail: [{ msg: 'proposal too short' }, { msg: 'timeline invalid' }] },
+    }));
+    const { receipt } = await openSellerEdit();
+    fireEvent.click(within(receipt).getByRole('button', { name: 'Save changes' }));
+    expect(await screen.findByText('proposal too short; timeline invalid')).toBeTruthy();
+  });
+
+  it('drops a proposal status result that lands after an account switch (MEDIUM-491-1)', async () => {
+    const req = makeRequest();
+    mocks.auth.user = buyer;
+    mocks.auth.isAuthenticated = true;
+    mocks.auth.token = 'buyer-token';
+    mocks.getDataRequest.mockResolvedValue(req);
+    mocks.getDataRequestResponses.mockResolvedValue([makeResponse()]);
+    let resolveUpdate: (value: DataRequestResponse) => void = () => {};
+    mocks.updateDataRequestResponse.mockReturnValueOnce(new Promise<DataRequestResponse>((resolve) => { resolveUpdate = resolve; }));
+
+    const view = render(<DataRequestDetailClient initialRequest={req} slug="sample-data-request" />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Accept Proposal' }));
+    await waitFor(() => expect(mocks.updateDataRequestResponse).toHaveBeenCalledTimes(1));
+
+    // Log out / switch account while the PATCH is in flight.
+    mocks.auth.user = { ...buyer, id: 'buyer-2', email: 'other@example.com' };
+    mocks.auth.token = 'other-token';
+    view.rerender(<DataRequestDetailClient initialRequest={req} slug="sample-data-request" />);
+    resolveUpdate(makeResponse({ status: 'accepted' }));
+    await new Promise((r) => setTimeout(r, 20));
+
+    expect(mocks.toast).not.toHaveBeenCalledWith('Proposal marked accepted.', 'success');
+  });
 });

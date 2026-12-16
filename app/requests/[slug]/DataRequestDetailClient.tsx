@@ -322,6 +322,12 @@ export default function DataRequestDetailClient({
     setEditFormats('');
     setEditRegulatory('');
     setEditProvenance('');
+    setResponseActionId(null);
+    setResponseActionError('');
+    setEditingResponseId(null);
+    setEditResponseProposal('');
+    setEditResponsePrice('');
+    setEditResponseTimeline('');
   }, [context]);
 
   function beginMutation() {
@@ -1119,11 +1125,13 @@ export default function DataRequestDetailClient({
     targetResponseId: string,
     nextStatus: 'under_review' | 'accepted' | 'rejected' | 'withdrawn',
   ) {
-    if (!request || responseActionId) return;
+    if (!request || responseActionId || mutationPending.current) return;
+    const epoch = beginMutation();
     setResponseActionId(targetResponseId);
     setResponseActionError('');
     try {
       const updated = await updateDataRequestResponse(targetResponseId, { status: nextStatus });
+      if (!isCurrentMutation(epoch)) return;
       setResponseRecord(prev => prev ? {
         ...prev,
         items: prev.items.map(item => item.id === updated.id ? { ...item, ...updated } : item),
@@ -1134,6 +1142,7 @@ export default function DataRequestDetailClient({
       setQuoteRevision(v => v + 1);
       toast(`Proposal marked ${nextStatus.replace(/_/g, ' ')}.`, 'success');
     } catch (err) {
+      if (!isCurrentMutation(epoch)) return;
       const detail = err instanceof AxiosError ? err.response?.data?.detail : undefined;
       const msg = typeof detail === 'string'
         ? detail
@@ -1142,7 +1151,10 @@ export default function DataRequestDetailClient({
           : 'Could not update proposal status. Please try again.';
       setResponseActionError(msg);
     } finally {
-      setResponseActionId(null);
+      if (isCurrentMutation(epoch)) {
+        mutationPending.current = false;
+        setResponseActionId(null);
+      }
     }
   }
 
@@ -1155,16 +1167,22 @@ export default function DataRequestDetailClient({
   }
 
   async function handleSaveEditResponse(targetResponseId: string) {
-    if (!editResponseProposal.trim() || responseActionId) return;
+    if (!editResponseProposal.trim() || responseActionId || mutationPending.current) return;
+    const parsedPrice = editResponsePrice.trim() !== '' ? Number(editResponsePrice) : undefined;
+    if (parsedPrice !== undefined && (!Number.isFinite(parsedPrice) || parsedPrice < 0)) {
+      setResponseActionError('Proposed price must be zero or a positive number.');
+      return;
+    }
+    const epoch = beginMutation();
     setResponseActionId(targetResponseId);
     setResponseActionError('');
     try {
-      const parsedPrice = editResponsePrice.trim() !== '' ? Number(editResponsePrice) : undefined;
       const updated = await updateDataRequestResponse(targetResponseId, {
         proposal: editResponseProposal.trim(),
-        ...(parsedPrice !== undefined && Number.isFinite(parsedPrice) ? { proposed_price: parsedPrice } : {}),
+        ...(parsedPrice !== undefined ? { proposed_price: parsedPrice } : {}),
         ...(editResponseTimeline.trim() ? { proposed_timeline: editResponseTimeline.trim() } : {}),
       });
+      if (!isCurrentMutation(epoch)) return;
       setResponseRecord(prev => prev ? {
         ...prev,
         items: prev.items.map(item => item.id === updated.id ? { ...item, ...updated } : item),
@@ -1173,15 +1191,21 @@ export default function DataRequestDetailClient({
       setQuoteRevision(v => v + 1);
       toast('Proposal updated.', 'success');
     } catch (err) {
+      if (!isCurrentMutation(epoch)) return;
       const detail = err instanceof AxiosError ? err.response?.data?.detail : undefined;
       const msg = typeof detail === 'string'
         ? detail
-        : detail && typeof detail === 'object' && 'message' in detail && typeof detail.message === 'string'
-          ? detail.message
-          : 'Could not save proposal changes. Please try again.';
+        : Array.isArray(detail)
+          ? detail.map((d: { msg?: string }) => d?.msg).filter(Boolean).join('; ') || 'Could not save proposal changes. Please try again.'
+          : detail && typeof detail === 'object' && 'message' in detail && typeof detail.message === 'string'
+            ? detail.message
+            : 'Could not save proposal changes. Please try again.';
       setResponseActionError(msg);
     } finally {
-      setResponseActionId(null);
+      if (isCurrentMutation(epoch)) {
+        mutationPending.current = false;
+        setResponseActionId(null);
+      }
     }
   }
 
