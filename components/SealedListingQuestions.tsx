@@ -45,12 +45,21 @@ function listingVisit(admission: ListingAdmission) {
 
 const ATTEMPT_TIMEOUT_MS = 45_000;
 
+function subscribeVisibility(listener: () => void) {
+  document.addEventListener('visibilitychange', listener);
+  return () => document.removeEventListener('visibilitychange', listener);
+}
+
+const isVisible = () => document.visibilityState === 'visible';
+const serverVisibility = () => false;
+
 export default function SealedListingQuestions({ admission, listingId, listingSlug, ...links }: ListingInformationLinks & {
   admission: ListingAdmission | null;
   listingId: string;
   listingSlug: string;
 }) {
   const { hydrated, isAuthenticated, user } = useAuthStore();
+  const visible = useSyncExternalStore(subscribeVisibility, isVisible, serverVisibility);
   const accountId = isAuthenticated ? user?.id : null;
   const owner = useSyncExternalStore(subscribeAuthSessionOwner, authSessionOwner, authSessionOwner);
   const locale = useAllAILocale();
@@ -58,7 +67,9 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
   const copy = resources.listingRecovery;
   const destination = `/listings/${encodeURIComponent(listingSlug)}`;
   const admissionInput = useContext(ListingAdmissionInput);
-  const entry = admissionInput?.entry;
+  const resource = { listingId, destination };
+  const initialEditable = visible && admissionInput?.canEdit(resource);
+  const entry = visible ? admissionInput?.entry : undefined;
   const initialInput = entry?.listingId === listingId && entry.destination === destination ? entry : undefined;
   const [view, setView] = useState<View>({ snapshot: null });
   const returnedDraft = useRef<{ admission: ListingAdmission; question: string }>(null);
@@ -486,15 +497,15 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
           ))}
         </ol>
       )}
-      {!snapshot && (!admissionInput || initialInput || admissionInput.closed) && <p role="status" className="mb-3 text-sm text-gray-700">
+      {!snapshot && (!initialEditable || initialInput) && <p role="status" className="mb-3 text-sm text-gray-700">
         {initialInput?.pending ? 'Opening Listing Q&A…' : 'Listing Q&A is unavailable for this session.'}
       </p>}
       <textarea aria-label="Your question" autoComplete="off" rows={3} value={question}
-        readOnly={!snapshot && (!admissionInput || admissionInput.closed || Boolean(entry && !initialInput))}
+        readOnly={!snapshot && !initialEditable}
         onChange={(event) => {
           const current = controls.current;
           if (current && current.admission === admission) current.accept({ type: 'edit-question', question: event.target.value });
-          else admissionInput?.edit({ listingId, destination }, event.target.value);
+          else if (initialEditable) admissionInput?.edit(resource, event.target.value);
         }}
         placeholder="What would you like to know about this dataset?"
         className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#3F51B5]"

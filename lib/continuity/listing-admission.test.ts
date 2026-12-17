@@ -56,7 +56,7 @@ function browser() {
       return current;
     }),
   };
-  return { locks, localStorage: storage() };
+  return { locks, localStorage: storage(), whenIdle: () => tail };
 }
 
 const documents: EventTarget[] = [];
@@ -86,6 +86,7 @@ function tab(shared = browser(), sessionStorage = storage(), api = apiOrigin) {
       return () => { invalidate = () => {}; };
     }),
     abandon: vi.fn<ListingAdmissionDependencies['abandon']>(async () => {}),
+    abandonBootstrap: vi.fn<NonNullable<ListingAdmissionDependencies['abandonBootstrap']>>(async () => {}),
     stream: vi.fn<ListingAdmissionDependencies['stream']>(async () => ({ outcome: 'retrieval_unavailable' })),
   };
   const provider = createListingAdmissionProvider(document, deps);
@@ -122,7 +123,8 @@ describe('dormant listing admission', () => {
     waiting.resolve(http(204));
     await flushUntil(() => !!t.provider.snapshot().admission);
     const [visit, checkpoint] = t.fetch.mock.calls;
-    const init = { method: 'POST', credentials: 'include', mode: 'cors', redirect: 'error', cache: 'no-store', referrerPolicy: 'no-referrer' };
+    const init = { method: 'POST', credentials: 'include', mode: 'cors', redirect: 'error', cache: 'no-store',
+      referrerPolicy: 'no-referrer', signal: expect.any(AbortSignal) };
     expect(visit).toEqual([apiOrigin + '/listing-continuity/visit', init]);
     const selector = JSON.parse(checkpoint[1]!.body as string);
     expect(selector).toEqual({ admissionId: expect.stringMatching(/^[a-f0-9-]{36}$/), ...resource });
@@ -143,6 +145,86 @@ describe('dormant listing admission', () => {
     restored.checkpoint.release();
     expect(t.deps.stream).not.toHaveBeenCalled();
     expect(t.provider.snapshot().entry).toBeUndefined();
+  });
+
+  it.each(['bootstrap', 'checkpoint', 'revalidation with a hidden reply', 'revalidation with a late reply'] as const)(
+    'withholds the latest edit while hidden during %s and resumes only the original admission', async phase => {
+      const shared = browser();
+      const t = tab(shared);
+      const waiting = deferred<Response>();
+      const checked = deferred<typeof grant>();
+      const revalidating = phase.startsWith('revalidation');
+      const stale = { ...grant, expiresAt: now + 1 };
+      if (phase === 'bootstrap') t.fetch.mockReturnValueOnce(waiting.promise);
+      if (phase === 'checkpoint') t.fetch.mockResolvedValueOnce(http(204)).mockReturnValueOnce(waiting.promise);
+      if (revalidating) t.deps.revalidate.mockReturnValueOnce(checked.promise);
+
+      t.provider.edit(resource, 'First edit');
+      if (revalidating) await flushUntil(() => t.deps.revalidate.mock.calls.length === 1);
+      else await flushUntil(() => t.fetch.mock.calls.length === (phase === 'bootstrap' ? 1 : 2));
+      t.win.dispatchEvent(new Event('focus'));
+      expect(t.provider.snapshot().entry?.question).toBe('First edit');
+      const latest = '  Latest question 🧪\n ';
+      t.provider.edit(resource, latest);
+      t.visible(false);
+      t.provider.observeRoute();
+      expect(t.provider.snapshot()).toEqual({ closed: true });
+      expect(t.provider.canEdit(resource)).toBe(false);
+      t.provider.edit(resource, 'Hidden edit');
+
+      if (revalidating) {
+        expect(t.deps.revalidate.mock.calls[0][2].aborted).toBe(true);
+        if (phase === 'revalidation with a hidden reply') {
+          checked.resolve(stale);
+          await checked.promise;
+        }
+      } else {
+        waiting.resolve(phase === 'bootstrap' ? http(204) : delivery());
+        await shared.whenIdle();
+        expect(t.fetch).toHaveBeenCalledTimes(2);
+        expect(t.deps.revalidate).not.toHaveBeenCalled();
+      }
+      expect(t.provider.snapshot()).toEqual({ closed: true });
+      expect(t.sessionStorage.entries.has(slot)).toBe(false);
+      t.visible(true);
+      t.win.dispatchEvent(new Event('focus'));
+      expect(t.provider.snapshot().entry?.question).toBe(latest);
+      await flushUntil(() => !!t.provider.snapshot().admission);
+      if (phase === 'revalidation with a late reply') {
+        checked.resolve(stale);
+        await checked.promise;
+      }
+      const active = t.provider.snapshot().admission!;
+      const restored = openCheckpoint(active.options, active.operation, active.credential, active.key);
+      if (restored.status !== 'ready') throw new Error('Missing sealed checkpoint');
+      expect(restored.checkpoint.read()).toMatchObject({
+        status: 'active', snapshot: { revision: 1, draft: { question: latest } }, automaticSend: 'disarmed',
+      });
+      expect(active.options.authorization(grant.scope, grant.credential)).toEqual(grant);
+      restored.checkpoint.release();
+      expect(t.fetch).toHaveBeenCalledTimes(2);
+      expect(t.deps.revalidate).toHaveBeenCalledTimes(revalidating ? 2 : 1);
+      expect(t.deps.abandon).not.toHaveBeenCalled();
+      expect(t.deps.stream).not.toHaveBeenCalled();
+    },
+  );
+
+  it('restores a failed hidden admission as read-only under the original binding', async () => {
+    const t = tab();
+    const waiting = deferred<Response>();
+    t.fetch.mockResolvedValueOnce(http(204)).mockReturnValueOnce(waiting.promise);
+    t.provider.edit(resource, 'Original draft');
+    await flushUntil(() => t.fetch.mock.calls.length === 2);
+    t.visible(false);
+    waiting.resolve(http(403, { error: 'unavailable' }));
+    await flushUntil(() => t.deps.abandon.mock.calls.length === 1);
+    expect(t.provider.snapshot()).toEqual({ closed: true });
+    t.visible(true);
+    t.win.dispatchEvent(new Event('focus'));
+    expect(t.provider.snapshot()).toMatchObject({ entry: { question: 'Original draft', pending: false }, closed: true });
+    expect(t.provider.canEdit(resource)).toBe(false);
+    expect(t.fetch).toHaveBeenCalledTimes(2);
+    expect(t.deps.stream).not.toHaveBeenCalled();
   });
 
   it('serializes bootstrap across tabs and keeps independent admission IDs', async () => {
@@ -172,6 +254,54 @@ describe('dormant listing admission', () => {
     expect(a.fetch).toHaveBeenCalledTimes(1);
     expect(b.fetch).not.toHaveBeenCalled();
   });
+
+  it.each(['bootstrap', 'checkpoint headers', 'checkpoint body'] as const)(
+    'releases the lock after a %s timeout and preserves the uncertainty fences', async phase => {
+      vi.useFakeTimers();
+      const shared = browser();
+      const t = tab(shared);
+      const blocked = tab(shared, t.sessionStorage);
+      const waiting = deferred<Response>();
+      const cancel = vi.fn();
+      if (phase === 'bootstrap') t.fetch.mockReturnValueOnce(waiting.promise);
+      else {
+        t.fetch.mockResolvedValueOnce(http(204));
+        if (phase === 'checkpoint headers') t.fetch.mockReturnValueOnce(waiting.promise);
+        else {
+          const response = http(200, {});
+          Object.defineProperty(response, 'body', { value: new ReadableStream({ cancel }) });
+          t.fetch.mockResolvedValueOnce(response);
+        }
+      }
+      t.provider.edit(resource, 'Draft held for review');
+      blocked.provider.edit(resource, 'Blocked replacement');
+      await flushUntil(() => t.fetch.mock.calls.length === (phase === 'bootstrap' ? 1 : 2));
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(t.fetch.mock.lastCall?.[1]?.signal?.aborted).toBe(true);
+      expect(t.provider.snapshot()).toMatchObject({ closed: true, entry: { pending: false, question: 'Draft held for review' } });
+      expect(blocked.provider.snapshot().entry?.pending).toBe(false);
+      expect(blocked.fetch).not.toHaveBeenCalled();
+      if (phase === 'bootstrap') {
+        expect([...shared.localStorage.entries.values()]).toEqual(['pending']);
+        expect(t.deps.abandon).not.toHaveBeenCalled();
+        expect(t.deps.abandonBootstrap).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ document: t.document }));
+        waiting.resolve(http(204));
+      } else {
+        const selector = JSON.parse(t.fetch.mock.calls[1][1]!.body as string);
+        expect(shared.localStorage.entries.size).toBe(0);
+        expect([...t.sessionStorage.entries.values()].map(value => JSON.parse(value))).toEqual([selector]);
+        expect(t.deps.abandon).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ document: t.document }), selector);
+        expect(t.deps.abandonBootstrap).not.toHaveBeenCalled();
+        if (phase === 'checkpoint headers') waiting.resolve(delivery());
+        else expect(cancel).toHaveBeenCalledOnce();
+      }
+      await vi.advanceTimersByTimeAsync(0);
+      expect(t.deps.revalidate).not.toHaveBeenCalled();
+      expect(t.deps.stream).not.toHaveBeenCalled();
+      expect(t.sessionStorage.entries.has(slot)).toBe(false);
+      if (phase === 'bootstrap') expect([...shared.localStorage.entries.values()]).toEqual(['pending']);
+    },
+  );
 
   it.each(['lost reply', 'seal failure', 'denial', 'bad scope', 'bad credential', 'bad bytes', 'bad generation', 'expired', 'future start', 'redirect'] as const)(
     'withholds and fences replacement after %s', async fault => {
@@ -219,19 +349,36 @@ describe('dormant listing admission', () => {
     },
   );
 
-  it('fails closed without locks, a trusted clock, current authority or exact deployment', async () => {
+  it('accepts edits only with an eligible resource, exact location, settled anonymous owner and usable admission dependencies', () => {
     const noLocks = tab();
     Reflect.deleteProperty(noLocks.win.navigator, 'locks');
     const noClock = tab();
     noClock.deps.now.mockReturnValue(undefined);
     const noAuthority = tab();
     noAuthority.deps.canStart.mockReturnValue(false);
-    const wrongOrigin = tab(browser(), storage(), 'https://api.example.test/other');
-    for (const t of [noLocks, noClock, noAuthority, wrongOrigin]) {
+    const wrongAPI = tab(browser(), storage(), 'https://api.example.test/other');
+    const wrongOrigin = tab();
+    wrongOrigin.pathname.origin = 'https://other.example.test';
+    const wrongRoute = tab();
+    wrongRoute.pathname.pathname = resource.destination.toLowerCase();
+    for (const t of [noLocks, noClock, noAuthority, wrongAPI, wrongOrigin, wrongRoute]) {
+      expect(t.provider.canEdit(resource)).toBe(false);
       t.provider.edit(resource, 'draft');
-      await flushUntil(() => t.provider.snapshot().entry?.pending === false);
+      expect(t.provider.snapshot()).toEqual({});
       expect(t.fetch).not.toHaveBeenCalled();
     }
+    const t = tab();
+    for (const state of [{ hydrated: false }, { hydrated: true, isLoading: true }, { isLoading: false, token: 'synthetic' }]) {
+      useAuthStore.setState(state);
+      expect(t.provider.canEdit(resource)).toBe(false);
+      t.provider.edit(resource, 'draft');
+    }
+    useAuthStore.setState({ token: null });
+    expect(t.provider.canEdit({ ...resource, listingId: 'invalid' })).toBe(false);
+    expect(t.provider.canEdit({ ...resource, destination: resource.destination + '?query' })).toBe(false);
+    expect(t.provider.canEdit(resource)).toBe(true);
+    expect(t.provider.snapshot()).toEqual({});
+    expect(t.fetch).not.toHaveBeenCalled();
   });
 
   it('fences A→B→A even before a lost or late grant reaches the tab', async () => {
@@ -240,8 +387,10 @@ describe('dormant listing admission', () => {
     t.fetch.mockResolvedValueOnce(http(204)).mockImplementationOnce(() => response.promise);
     t.provider.edit(resource, 'private');
     await flushUntil(() => t.fetch.mock.calls.length === 2);
+    t.visible(false);
     advanceAuthSessionOwner(false);
     advanceAuthSessionOwner(false);
+    t.visible(true);
     expect(t.provider.snapshot()).toEqual({ closed: true });
     expect(t.deps.abandon).not.toHaveBeenCalled();
     response.resolve(delivery());
@@ -256,10 +405,12 @@ describe('dormant listing admission', () => {
     t.deps.revalidate.mockImplementationOnce(() => checked.promise);
     t.provider.edit(resource, 'private');
     await flushUntil(() => t.deps.revalidate.mock.calls.length === 1);
+    t.visible(false);
     t.pathname.pathname = '/listings/other';
     t.provider.observeRoute();
     t.pathname.pathname = resource.destination;
     t.provider.observeRoute();
+    t.visible(true);
     checked.resolve(grant);
     await flushUntil(() => t.deps.abandon.mock.calls.length === 1);
     expect(t.provider.snapshot()).toEqual({ closed: true });

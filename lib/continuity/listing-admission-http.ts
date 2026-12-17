@@ -10,6 +10,7 @@ export const canonicalUUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const uuid4 = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const hex = /^[a-f0-9]{64}$/;
 const lifetime = 60 * 60 * 1000;
+const requestTimeout = 10_000;
 
 export function httpsOrigin(value: string) {
   try {
@@ -50,7 +51,7 @@ function parseDelivery(value: unknown, selector: ListingAdmissionSelector) {
   return { grant: Object.freeze({ ...grant, scope: Object.freeze(scope) }) as ListingInitialGrant, key: serverKey };
 }
 
-async function post(fetcher: typeof fetch, url: string, selector?: ListingAdmissionSelector) {
+async function post(fetcher: typeof fetch, url: string, signal: AbortSignal, selector?: ListingAdmissionSelector) {
   const response = await fetcher(url, {
     method: 'POST',
     mode: 'cors',
@@ -58,28 +59,59 @@ async function post(fetcher: typeof fetch, url: string, selector?: ListingAdmiss
     redirect: 'error',
     cache: 'no-store',
     referrerPolicy: 'no-referrer',
+    signal,
     ...(selector && { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(selector) }),
   });
+  if (signal.aborted) {
+    void response.body?.cancel().catch(() => undefined);
+    signal.throwIfAborted();
+  }
   if (response.redirected || response.url !== url || response.headers.get('cache-control') !== 'no-store') return;
   return response;
 }
 
-export async function bootstrapListingVisit(fetcher: typeof fetch, origin: string) {
-  const response = await post(fetcher, origin + '/listing-continuity/visit');
-  return response?.status === 204 && response.body === null;
+async function boundedRequest<T>(run: (signal: AbortSignal) => Promise<T>) {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const expired = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      reject(controller.signal.reason);
+    }, requestTimeout);
+  });
+  try {
+    return await Promise.race([run(controller.signal), expired]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
-export async function deliverListingCheckpoint(fetcher: typeof fetch, origin: string, selector: ListingAdmissionSelector) {
-  const response = await post(fetcher, origin + '/listing-continuity/checkpoint', selector);
+export function bootstrapListingVisit(fetcher: typeof fetch, origin: string) {
+  return boundedRequest(async signal => {
+    const response = await post(fetcher, origin + '/listing-continuity/visit', signal);
+    return response?.status === 204 && response.body === null;
+  });
+}
+
+export function deliverListingCheckpoint(fetcher: typeof fetch, origin: string, selector: ListingAdmissionSelector) {
+  return boundedRequest(signal => receiveCheckpoint(fetcher, origin, selector, signal));
+}
+
+async function receiveCheckpoint(fetcher: typeof fetch, origin: string, selector: ListingAdmissionSelector, signal: AbortSignal) {
+  const response = await post(fetcher, origin + '/listing-continuity/checkpoint', signal, selector);
+  signal.throwIfAborted();
   if (response?.status !== 200 || response.headers.get('content-type') !== 'application/json') return;
   // The initial grant is small. Bound the bytes before parsing, including on a misconfigured origin.
   const reader = response.body?.getReader();
   if (!reader) return;
   const buffer = new Uint8Array(4096);
   let length = 0;
+  const cancel = () => { void reader.cancel().catch(() => undefined); };
+  signal.addEventListener('abort', cancel, { once: true });
   try {
     for (;;) {
       const { done, value } = await reader.read();
+      signal.throwIfAborted();
       if (done) return parseDelivery(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(buffer.subarray(0, length))), selector);
       if (length + value.length > buffer.length) {
         void reader.cancel().catch(() => undefined);
@@ -89,6 +121,7 @@ export async function deliverListingCheckpoint(fetcher: typeof fetch, origin: st
       length += value.length;
     }
   } finally {
+    signal.removeEventListener('abort', cancel);
     buffer.fill(0);
     reader.releaseLock();
   }

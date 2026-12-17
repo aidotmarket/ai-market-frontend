@@ -190,14 +190,34 @@ it('admits only on the first edit and retains it through StrictMode and a widget
     </SupportPrivateBoundary>
   </StrictMode>;
   try {
-    useAuthStore.setState({ isLoading: false });
+    useAuthStore.setState({ hydrated: false, isLoading: false });
     const view = render(listing('one'));
-    await screen.findByRole('textbox', { name: 'Your question' });
+    const textarea = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' });
+    expect(textarea.readOnly).toBe(true);
+    edit('Edit before hydration');
+    expect(question()).toBe('');
     expect(fetcher).not.toHaveBeenCalled();
+    act(() => useAuthStore.setState({ hydrated: true, isLoading: true }));
+    expect(textarea.readOnly).toBe(true);
+    edit('Edit during session loading');
+    expect(question()).toBe('');
+    expect(fetcher).not.toHaveBeenCalled();
+    act(() => useAuthStore.setState({ isLoading: false }));
+    expect(textarea.readOnly).toBe(false);
     edit(first);
+    expect(fetcher).toHaveBeenCalledTimes(1);
     view.rerender(listing('two'));
     expect(question()).toBe(first);
     edit(independent);
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+    await lifecycle('visibilitychange', document);
+    expect(question()).toBe('');
+    expect(screen.getByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' }).readOnly).toBe(true);
+    visibility.mockReturnValue('visible');
+    await lifecycle('visibilitychange', document);
+    await lifecycle('focus');
+    expect(question()).toBe(independent);
+    expect(fetcher).toHaveBeenCalledTimes(1);
     await act(async () => { bootstrap.resolve(response('visit', 204)); });
     expect(await screen.findByRole('button', { name: 'Ask allAI' })).toBeTruthy();
     expect(question()).toBe(independent);

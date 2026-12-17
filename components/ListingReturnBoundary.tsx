@@ -10,7 +10,8 @@ import { ListingContinuity, listingQuestionSelectionText, selectedListingQuestio
 import { isRevision, type Snapshot } from '@/lib/continuity/state';
 import { validateListingRedirect } from '@/lib/redirect';
 import { authSessionIdentity, useAuthStore } from '@/store/auth';
-import { emptyListingAdmission, ListingAdmissionInput, type ListingAdmissionProvider } from '@/lib/continuity/listing-admission';
+import { emptyListingAdmission, ListingAdmissionInput, settledAnonymousListingOwner,
+  type ListingAdmissionProvider } from '@/lib/continuity/listing-admission';
 
 type Completion = Readonly<{
   status: 'completed';
@@ -146,6 +147,7 @@ export function ListingReturnBoundary({ adapter, initialAdmission, initialProvid
   const searchParams = useSearchParams();
   const authSearch = pathname === '/login' || pathname === '/register' ? searchParams?.toString() : undefined;
   const isAuthenticated = useAuthStore(auth => auth.isAuthenticated);
+  const anonymousOwnerSettled = useAuthStore(settledAnonymousListingOwner);
   const [delivery, setDelivery] = useState<{ path: string; adapter: ListingReturnAdapter; admission: ListingAdmission } | null>(null);
   const providerView = useSyncExternalStore(initialProvider?.subscribe ?? subscribeAbsent,
     initialProvider?.snapshot ?? emptyListingAdmission, emptyListingAdmission);
@@ -432,8 +434,8 @@ export function ListingReturnBoundary({ adapter, initialAdmission, initialProvid
   );
   const admission = delivery?.path === pathname && delivery.adapter === adapter ? delivery.admission : withholdInitial ? null : initial;
   return <ListingSignupNavigation.Provider value={observeSignup}>
-    <ListingAdmissionInput.Provider value={initialProvider && !admission && !isAuthenticated
-      ? { edit: initialProvider.edit, entry: providerView.entry, closed: providerView.closed } : null}>
+    <ListingAdmissionInput.Provider value={initialProvider && !admission && anonymousOwnerSettled
+      ? { canEdit: initialProvider.canEdit, edit: initialProvider.edit, entry: providerView.entry } : null}>
       <ListingContinuity.Provider value={admission}>{children}</ListingContinuity.Provider>
     </ListingAdmissionInput.Provider>
   </ListingSignupNavigation.Provider>;

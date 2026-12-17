@@ -32,18 +32,21 @@ export type ListingAdmissionDependencies = {
   stream: (origin: Origin, grant: ListingInitialGrant, ...args: Parameters<Stream>) => ReturnType<Stream>;
   /** Reconcile and retire only this original action. Must work when delivery never revealed a grant. */
   abandon: (origin: Origin, selector: ListingAdmissionSelector) => Promise<void>;
+  /** Notify the bootstrap cleanup owner while the shared uncertainty marker is still present. */
+  abandonBootstrap?: (origin: Origin) => Promise<void>;
 };
 
 type Entry = Readonly<Resource & { question: string; pending: boolean }>;
 type View = Readonly<{ admission?: ListingAdmission; entry?: Entry; closed?: true }>;
 export const ListingAdmissionInput = createContext<{
+  canEdit: (resource: Resource) => boolean;
   edit: (resource: Resource, question: string) => void;
   entry?: Entry;
-  closed?: true;
 } | null>(null);
 export type ListingAdmissionProvider = {
   subscribe: (listener: () => void) => () => void;
   snapshot: () => View;
+  canEdit: (resource: Resource) => boolean;
   edit: (resource: Resource, question: string) => void;
   observeRoute: () => void;
 };
@@ -56,6 +59,10 @@ const providers = new WeakMap<Document, ListingAdmissionProvider>();
 
 export const emptyListingAdmission = () => EMPTY;
 
+export function settledAnonymousListingOwner(auth: ReturnType<typeof useAuthStore.getState>) {
+  return auth.hydrated && !auth.isLoading && !auth.isAuthenticated && !auth.user && !auth.token && !auth.pendingTwoFactor;
+}
+
 export function createListingAdmissionProvider(document: Document, deps: ListingAdmissionDependencies): ListingAdmissionProvider {
   const existing = providers.get(document);
   if (existing) return existing;
@@ -66,6 +73,7 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
   const listeners = new Set<() => void>();
   let view = EMPTY;
   let origin: Origin | undefined;
+  let entry: Entry | undefined;
   let selector: ListingAdmissionSelector | undefined;
   let key: Uint8Array | undefined;
   let issued: ListingInitialGrant | undefined;
@@ -87,29 +95,36 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
   }
 
   function bindingIsCurrent(expected: Origin) {
-    const auth = useAuthStore.getState();
     return win?.document === expected.document && win.location.origin === market
-      && win.location.pathname === expected.destination && document.visibilityState === 'visible'
-      && authSessionOwner() === expected.authOwner && auth.hydrated && !auth.isLoading
-      && !auth.isAuthenticated && !auth.user && !auth.token && !auth.pendingTwoFactor;
+      && win.location.pathname === expected.destination && authSessionOwner() === expected.authOwner
+      && settledAnonymousListingOwner(useAuthStore.getState());
   }
 
-  function time() {
+  function isVisible() {
+    return document.visibilityState === 'visible';
+  }
+
+  function publishEntry() {
+    publish(entry && isVisible() ? { entry, ...(stopped && { closed: true }) } : CLOSED);
+  }
+
+  function time(advanceClock = true) {
     try {
       const value = deps.now();
       if (typeof value === 'number' && Number.isSafeInteger(value) && value >= latestTime && !clockFailed) {
-        latestTime = value;
+        if (advanceClock) latestTime = value;
         return value;
       }
     } catch { /* The clock owner is unavailable. */ }
-    clockFailed = true;
+    if (advanceClock) clockFailed = true;
     return undefined;
   }
 
   function withdraw() {
-    request?.abort();
+    const previous = request;
     request = undefined;
     decision = undefined;
+    previous?.abort();
   }
 
   function abandon() {
@@ -121,8 +136,10 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
   }
 
   function stop(retainInput = false) {
+    const keep = retainInput && origin && bindingIsCurrent(origin);
     if (stopped) {
-      if (!retainInput && view.entry) {
+      if (entry && !keep) {
+        entry = undefined;
         stopWatching?.();
         publish(CLOSED);
       }
@@ -134,8 +151,9 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
     key?.fill(0);
     key = undefined;
     issued = undefined;
-    if (!retainInput || !view.entry) stopWatching?.();
-    publish(retainInput && view.entry ? { entry: { ...view.entry, pending: false }, closed: true } : CLOSED);
+    entry = keep && entry ? { ...entry, pending: false } : undefined;
+    if (!entry) stopWatching?.();
+    publishEntry();
     abandon();
   }
 
@@ -153,13 +171,13 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
       const observed = time();
       if (observed !== undefined && observed < deadline) return scheduleExpiry(grant, observed);
       if (observed !== undefined) clearSlot(grant, 'expired');
-      stop();
+      stop(!sealed);
     }, Math.max(0, deadline - now));
   }
 
   function currentGrant(expected: Origin, binding: ListingInitialGrant) {
     const now = time();
-    if (stopped || !bindingIsCurrent(expected) || now === undefined || now < binding.startedAt || now >= deadline
+    if (stopped || !isVisible() || !bindingIsCurrent(expected) || now === undefined || now < binding.startedAt || now >= deadline
       || !decision || decision.credential !== binding.credential || !scopeMatches(decision.scope, binding.scope)) return;
     try {
       if (deps.isCurrent(expected, decision) === true) return decision;
@@ -168,8 +186,7 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
 
   async function authorize(expected: Origin, grant: ListingInitialGrant, controller: AbortController) {
     const checked = await deps.revalidate(expected, grant, controller.signal);
-    const now = time();
-    if (request !== controller || controller.signal.aborted || stopped || !bindingIsCurrent(expected)
+    if (request !== controller || controller.signal.aborted || stopped || !isVisible() || !bindingIsCurrent(expected)
       || !checked || checked.credential !== grant.credential || !scopeMatches(checked.scope, grant.scope)
       || checked.accountId !== null || checked.sessionGeneration !== grant.sessionGeneration
       || checked.startedAt !== grant.startedAt) return false;
@@ -178,6 +195,7 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
       stop();
       return false;
     }
+    const now = time();
     if (checked.status !== 'active' || now === undefined || now < grant.startedAt || !Number.isSafeInteger(checked.expiresAt)
       || checked.expiresAt <= now || checked.expiresAt > deadline || !Number.isSafeInteger(checked.minimumRevision)
       || checked.minimumRevision < minimumRevision || (!sealed && checked.minimumRevision !== 0)) return false;
@@ -225,21 +243,56 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
     };
   }
 
-  function stillStarting(expected: Origin) {
+  function stillStarting(expected: Origin, advanceClock = true) {
     try {
-      return !stopped && bindingIsCurrent(expected) && time() !== undefined && deps.canStart(expected) === true;
+      return !stopped && bindingIsCurrent(expected) && time(advanceClock) !== undefined && deps.canStart(expected) === true;
     } catch {
       return false;
     }
   }
 
+  function capable() {
+    return !!win && httpsOrigin(api) && httpsOrigin(market) && typeof win.navigator.locks?.request === 'function'
+      && typeof win.fetch === 'function' && typeof win.crypto?.randomUUID === 'function'
+      && typeof deps.revalidate === 'function' && typeof deps.isCurrent === 'function'
+      && typeof deps.stream === 'function' && typeof deps.abandon === 'function' && typeof deps.subscribe === 'function';
+  }
+
+  async function revalidate(expected: Origin) {
+    const grant = issued;
+    if (stopped || !grant || !key || !isVisible() || !bindingIsCurrent(expected)) return;
+    const controller = new AbortController();
+    request = controller;
+    try {
+      const authorized = await authorize(expected, grant, controller);
+      if (request !== controller) return;
+      if (!sealed) {
+        if (!authorized || !stillStarting(expected) || !key || !entry) return stop(true);
+        const admission = admissionFor(expected, grant, key);
+        const created = openCheckpoint(admission.options, 'start', admission.credential, key);
+        if (created.status !== 'ready') return stop(true);
+        try {
+          const saved = created.checkpoint.accept({ type: 'edit-question', question: entry.question });
+          if (saved.status !== 'accepted' || !currentGrant(expected, grant)) return stop(true);
+          sealed = true;
+          entry = undefined;
+        } finally {
+          created.checkpoint.release();
+        }
+      }
+      if (authorized && key) publish({ admission: admissionFor(expected, grant, key) });
+      else withdraw();
+    } catch {
+      if (request === controller) {
+        if (sealed) withdraw();
+        else stop(true);
+      }
+    }
+  }
+
   async function start(expected: Origin) {
     try {
-      const capable = !!win && httpsOrigin(api) && httpsOrigin(market) && !!win.navigator.locks
-        && typeof deps.revalidate === 'function' && typeof deps.isCurrent === 'function'
-        && typeof deps.stream === 'function' && typeof deps.abandon === 'function' && typeof deps.subscribe === 'function';
-      const watching = watch(expected, capable);
-      if (!capable || !watching || !stillStarting(expected)) return stop(bindingIsCurrent(expected));
+      if (!watch(expected) || !stillStarting(expected) || !win) return stop(true);
 
       const fetcher = win.fetch.bind(win);
       const tabStorage = win.sessionStorage;
@@ -249,10 +302,19 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
         // Hold the origin-wide lock until Set-Cookie processing and this admission have settled.
         // Leave the marker if the bootstrap acknowledgement is uncertain, even across a crash.
         sharedStorage.setItem(VISIT_FENCE, 'pending');
-        if (!await bootstrapListingVisit(fetcher, api)) return;
-        sharedStorage.removeItem(VISIT_FENCE);
+        let acknowledged = false;
+        try {
+          if (!await bootstrapListingVisit(fetcher, api) || !bindingIsCurrent(expected) || (stopped && !entry)) return;
+          sharedStorage.removeItem(VISIT_FENCE);
+          acknowledged = true;
+        } finally {
+          if (!acknowledged) {
+            try { void deps.abandonBootstrap?.(expected).catch(() => undefined); } catch { /* Cleanup remains pending. */ }
+          }
+        }
         if (!stillStarting(expected)) return;
 
+        // The original lock-held action can finish while hidden. Only the selector goes over the wire.
         const candidate = Object.freeze({
           admissionId: win.crypto.randomUUID(), listingId: expected.listingId, destination: expected.destination,
         });
@@ -268,7 +330,7 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
         }
       });
       if (!delivered) return stop(true);
-      if (!stillStarting(expected)) {
+      if (stopped || !bindingIsCurrent(expected)) {
         delivered.key.fill(0);
         return stop();
       }
@@ -277,23 +339,9 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
       const now = time();
       if (now === undefined || now < issued.startedAt || now >= deadline) return stop(true);
       scheduleExpiry(issued, now);
-      const controller = new AbortController();
-      request = controller;
-      if (!await authorize(expected, issued, controller) || !stillStarting(expected)) return stop(bindingIsCurrent(expected));
-      if (!key || !issued || !view.entry) return stop();
-      const admission = admissionFor(expected, issued, key);
-      const created = openCheckpoint(admission.options, 'start', admission.credential, key);
-      if (created.status !== 'ready') return stop(true);
-      try {
-        const saved = created.checkpoint.accept({ type: 'edit-question', question: view.entry.question });
-        if (saved.status !== 'accepted' || !currentGrant(expected, issued)) return stop(bindingIsCurrent(expected));
-        sealed = true;
-        publish({ admission });
-      } finally {
-        created.checkpoint.release();
-      }
+      await revalidate(expected);
     } catch {
-      stop(bindingIsCurrent(expected));
+      stop(true);
     }
   }
 
@@ -301,33 +349,40 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
     if (origin && !bindingIsCurrent(origin)) stop();
   }
 
-  function watch(expected: Origin, capable: boolean) {
+  function watch(expected: Origin) {
     const invalidate = () => {
       if (stopped) return;
-      if (!sealed || !issued || !key) return stop(bindingIsCurrent(expected));
+      if (!bindingIsCurrent(expected)) return stop();
+      if (!sealed) return stop(true);
       withdraw();
       publish(CLOSED);
-      if (!bindingIsCurrent(expected)) return;
-      const grant = issued;
-      const controller = new AbortController();
-      request = controller;
-      void authorize(expected, grant, controller).then(ok => {
-        if (ok && request === controller && key) publish({ admission: admissionFor(expected, grant, key) });
-      }).catch(() => undefined);
+      void revalidate(expected);
+    };
+    const visibility = () => {
+      if (!bindingIsCurrent(expected)) return stop();
+      if (!isVisible()) {
+        withdraw();
+        return publish(CLOSED);
+      }
+      if (entry) publishEntry();
+      if (!request) void revalidate(expected);
     };
     const stopAuth = useAuthStore.subscribe(() => {
       // Auth changes while hidden still retire the original owner.
-      const auth = useAuthStore.getState();
-      if (!auth.hydrated || auth.isLoading || auth.isAuthenticated || auth.user || auth.token || auth.pendingTwoFactor) stop();
+      if (!bindingIsCurrent(expected)) stop();
     });
     const stopOwner = subscribeAuthSessionOwner(() => stop());
-    const focus = (event: Event) => { if (event.target === win) invalidate(); };
-    const pageshow = (event: PageTransitionEvent) => { if (event.persisted) invalidate(); };
+    const focus = (event: Event) => {
+      if (event.target !== win) return;
+      if (sealed && (!request || decision)) invalidate();
+      else observeRoute();
+    };
+    const pageshow = (event: PageTransitionEvent) => { if (event.persisted) retire(); };
     win!.addEventListener('focus', focus, true);
     win!.addEventListener('pageshow', pageshow, true);
     win!.addEventListener('pagehide', retire, true);
     win!.addEventListener('popstate', observeRoute, true);
-    document.addEventListener('visibilitychange', invalidate, true);
+    document.addEventListener('visibilitychange', visibility, true);
     stopWatching = () => {
       stopAuth();
       stopOwner();
@@ -335,9 +390,8 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
       win!.removeEventListener('pageshow', pageshow, true);
       win!.removeEventListener('pagehide', retire, true);
       win!.removeEventListener('popstate', observeRoute, true);
-      document.removeEventListener('visibilitychange', invalidate, true);
+      document.removeEventListener('visibilitychange', visibility, true);
     };
-    if (!capable) return false;
     const stopAuthority = deps.subscribe(invalidate);
     if (typeof stopAuthority !== 'function') return false;
     if (stopped) stopAuthority();
@@ -353,31 +407,33 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
 
   function retire() { stop(); }
 
+  function canEdit(resource: Resource) {
+    if (stopped || sealed || !isVisible() || !canonicalUUID.test(resource.listingId) || resource.listingId.length !== 36
+      || !resource.destination || /[?#]/.test(resource.destination)
+      || validateListingRedirect(resource.destination) !== resource.destination
+      || LISTING_UUID.test(resource.destination.slice('/listings/'.length))
+      || resource.destination.toLowerCase().endsWith('.md')
+      || (origin && (origin.listingId !== resource.listingId || origin.destination !== resource.destination))) return false;
+    const expected = origin ?? { ...resource, document, authOwner: authSessionOwner() };
+    return capable() && stillStarting(expected, false);
+  }
+
   const provider: ListingAdmissionProvider = {
     subscribe(listener) {
       listeners.add(listener);
       return () => { listeners.delete(listener); };
     },
     snapshot: () => view,
+    canEdit,
     observeRoute,
     edit(resource, question) {
-      if (stopped || sealed || !canonicalUUID.test(resource.listingId) || resource.listingId.length !== 36
-        || !resource.destination || /[?#]/.test(resource.destination)
-        || validateListingRedirect(resource.destination) !== resource.destination
-        || LISTING_UUID.test(resource.destination.slice('/listings/'.length))
-        || resource.destination.toLowerCase().endsWith('.md')) return;
-      if (origin) {
-        if (origin.listingId === resource.listingId && origin.destination === resource.destination && bindingIsCurrent(origin)) {
-          publish({ entry: { ...resource, question, pending: true } });
-        }
-        return;
-      }
-      if (!question) return;
-      const entry = Object.freeze({ ...resource, document, authOwner: authSessionOwner() });
-      if (!bindingIsCurrent(entry)) return;
-      origin = entry;
-      publish({ entry: { ...resource, question, pending: true } });
-      void start(entry);
+      observeRoute();
+      if ((!origin && !question) || !canEdit(resource)) return;
+      const starting = !origin;
+      origin ??= Object.freeze({ ...resource, document, authOwner: authSessionOwner() });
+      entry = { ...resource, question, pending: true };
+      publishEntry();
+      if (starting) void start(origin);
     },
   };
   providers.set(document, provider);
