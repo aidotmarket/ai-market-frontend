@@ -328,6 +328,22 @@ describe('HTTP listing replacement document', () => {
     expect(original.provider.snapshot().admission).not.toBe(active);
   });
 
+  it('accepts a committed readback floor and rejects a later regression', async () => {
+    const t = await admit();
+    t.fetch.mockResolvedValueOnce(readback('revalidate', { ...grant, minimumRevision: 1 }));
+    t.invalidate();
+    await flushUntil(() => !!t.provider.snapshot().admission);
+    const active = t.provider.snapshot().admission!;
+    expect(active.options.authorization(grant.scope, grant.credential))
+      .toMatchObject({ status: 'active', minimumRevision: 1 });
+    t.fetch.mockResolvedValueOnce(readback('revalidate'));
+    t.invalidate();
+    await t.fetch.mock.results.at(-1)?.value;
+    for (let i = 0; i < 30; i++) await Promise.resolve();
+    expect(t.provider.snapshot()).toEqual({ closed: true });
+    expect(t.sessionStorage.entries.has(slot)).toBe(true);
+  });
+
   it('keeps a shortened server deadline across replacement and rejects a longer readback', async () => {
     const original = await admit();
     const shortened = { ...grant, expiresAt: now + 800 };
@@ -860,7 +876,7 @@ describe('dormant listing admission', () => {
     },
   );
 
-  it.each(['lost reply', 'seal failure', 'denial', 'bad scope', 'bad credential', 'bad bytes', 'bad generation', 'expired', 'future start', 'redirect'] as const)(
+  it.each(['lost reply', 'seal failure', 'denial', 'bad scope', 'bad credential', 'bad bytes', 'bad generation', 'nonzero admission revision', 'expired', 'future start', 'redirect'] as const)(
     'withholds and fences replacement after %s', async fault => {
       const t = tab();
       t.fetch.mockResolvedValueOnce(http(204));
@@ -870,6 +886,7 @@ describe('dormant listing admission', () => {
         case 'bad scope': t.fetch.mockResolvedValueOnce(delivery({ ...grant, scope: { ...grant.scope, destination: '/listings/exact-slug' } })); break;
         case 'bad credential': t.fetch.mockResolvedValueOnce(delivery({ ...grant, credential: 'A'.repeat(64) })); break;
         case 'bad bytes': t.fetch.mockResolvedValueOnce(delivery(grant, Array(32).fill(256))); break;
+        case 'nonzero admission revision': t.fetch.mockResolvedValueOnce(delivery({ ...grant, minimumRevision: 1 })); break;
         case 'bad generation': t.fetch.mockResolvedValueOnce(delivery({ ...grant, sessionGeneration: '2' })); break;
         case 'expired': t.fetch.mockResolvedValueOnce(delivery({ ...grant, expiresAt: now })); break;
         case 'future start': t.fetch.mockResolvedValueOnce(delivery({ ...grant, startedAt: now + 1 })); break;

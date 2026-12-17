@@ -31,6 +31,7 @@ export type ListingAdmission = {
   /** Map recognized pre-stream refusals to safe outcome codes. The provider owns server-side writer fencing. */
   streamQuestion: (question: string, locale: AnonymousAllAILocale, signal: AbortSignal) => Promise<ListingQuestionResponse>;
   prepareReturn?: (intent: ListingReturnIntent, entry: 'login' | 'register') => boolean;
+  navigateReturn?: (intent: ListingReturnIntent, entry: 'login' | 'register') => boolean;
   anonymousReturn?: {
     selection: () => ListingReturnIntent | undefined;
     dismiss: () => void;

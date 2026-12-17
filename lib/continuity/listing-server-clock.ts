@@ -78,6 +78,15 @@ export function createListingServerClock(bounds: ListingClockBounds, read: () =>
       : Math.max(0, Math.floor((maxSampleAgeMs - maxElapsedErrorMs) * rate - (previous.monotonic - sample.dispatched.monotonic)));
   }
 
+  function lowerBound() {
+    if (now() === undefined || !sample || !previous) return;
+    const sinceReceipt = previous.monotonic - sample.received.monotonic;
+    // The sample can be as recent as receipt and the endpoint rounds up by 1 ms.
+    const estimate = sample.serverTime - maxServerSkewMs - 1 + Math.max(0,
+      Math.floor(sinceReceipt / (1 + maxElapsedDriftPpm / 1_000_000)) - maxElapsedErrorMs);
+    if (Number.isSafeInteger(estimate)) return estimate;
+  }
+
   function begin() {
     if (!valid) return;
     const dispatched = reading();
@@ -106,5 +115,5 @@ export function createListingServerClock(bounds: ListingClockBounds, read: () =>
     };
   }
 
-  return { valid, now, remaining, begin, invalidate };
+  return { valid, now, lowerBound, remaining, begin, invalidate };
 }
