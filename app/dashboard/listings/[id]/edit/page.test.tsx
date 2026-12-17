@@ -55,15 +55,17 @@ const baseListing = {
   status: 'published',
 };
 
-const floorEnabled = process.env.NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED === 'true';
-const publishedSaveLabel = floorEnabled ? 'Save changes' : 'Save Draft';
 const { pricing, status: _status, row_count, ...listingMetadata } = baseListing;
 const basePatch = { ...listingMetadata, source_row_count: row_count };
-const unchangedPricing = floorEnabled ? {} : pricing;
+const publishedSaveModes = [
+  { flag: 'true', saveLabel: 'Save changes', expectedPricing: {} },
+  { flag: 'false', saveLabel: 'Save Draft', expectedPricing: pricing },
+] as const;
 const amountFormat = 'Enter a USD amount. Use a dot or comma for up to two decimal places and omit thousands separators.';
 
 describe('EditListingPage', () => {
   beforeEach(() => {
+    vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', 'true');
     gatewaySource.mockReset().mockReturnValue(null);
     capabilitiesApi.getSellerWorkspaceCapabilities.mockResolvedValue({});
     identityApi.refreshSellerLegalIdentity.mockResolvedValue(knownIdentity);
@@ -339,25 +341,29 @@ describe('EditListingPage', () => {
     }]]);
   });
 
-  it('shows the unchanged DRAFT_IN_PROGRESS sentence when updating a published description is refused',async()=>{
+  it.each(publishedSaveModes)('shows the unchanged DRAFT_IN_PROGRESS sentence when updating a published description is refused with flag $flag', async ({ flag, saveLabel, expectedPricing }) => {
+    vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', flag);
     const message='You already have a listing in progress. Finish or discard it first.';
     listingsApi.getListing.mockResolvedValue(baseListing);
     listingsApi.updateListing.mockRejectedValueOnce({response:{status:409,data:{detail:{code:'DRAFT_IN_PROGRESS',message}}}});
     render(<EditListingPage/>);
     fireEvent.change(await screen.findByLabelText('Description'),{target:{value:'Amended description'}});
-    fireEvent.click(screen.getByRole('button',{name: publishedSaveLabel}));
+    fireEvent.click(screen.getByRole('button',{name: saveLabel}));
     await waitFor(()=>expect(toast).toHaveBeenCalledWith('You already have a listing draft in progress. Open Seller Workspace to finish it before starting another.','error'));
     expect(listingsApi.updateListing).toHaveBeenCalledExactlyOnceWith('listing-1', {
-      ...basePatch, ...unchangedPricing, description: 'Amended description',
+      ...basePatch, ...expectedPricing, description: 'Amended description',
     });
     expect((screen.getByLabelText('Description') as HTMLTextAreaElement).value).toBe('Amended description');
   });
 
-  it.each([
-    [422, [{ loc: ['body', 'description'], msg: 'Synthetic description validation diagnostic', type: 'value_error' }],
-      'Check the listing details and try again.'],
-    [401, 'Synthetic authentication diagnostic', ACTION_AUTH_REFRESH],
-  ])('shows fixed save guidance for HTTP %i and keeps the edit available', async (status, detail, message) => {
+  it.each(publishedSaveModes.flatMap(mode => [
+    { status: 422, detail: [{ loc: ['body', 'description'], msg: 'Synthetic description validation diagnostic', type: 'value_error' }],
+      message: 'Check the listing details and try again.' },
+    { status: 401, detail: 'Synthetic authentication diagnostic', message: ACTION_AUTH_REFRESH },
+  ].map(error => ({ ...mode, ...error }))))('shows fixed save guidance for HTTP $status and keeps the edit available with flag $flag', async ({
+    flag, saveLabel, expectedPricing, status, detail, message,
+  }) => {
+    vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', flag);
     const { useToast: useActualToast } = await vi.importActual<typeof import('@/components/Toast')>('@/components/Toast');
     vi.mocked(useToast).mockImplementation(useActualToast);
     listingsApi.getListing.mockResolvedValue(baseListing);
@@ -366,17 +372,22 @@ describe('EditListingPage', () => {
 
     const description = await screen.findByLabelText<HTMLTextAreaElement>('Description');
     fireEvent.change(description, { target: { value: 'Amended description' } });
-    fireEvent.click(screen.getByRole('button', { name: publishedSaveLabel }));
+    fireEvent.click(screen.getByRole('button', { name: saveLabel }));
 
     expect(within(await screen.findByRole('alert')).getByText(message)).toBeTruthy();
     expect(description.value).toBe('Amended description');
-    expect(screen.getByRole<HTMLButtonElement>('button', { name: publishedSaveLabel }).disabled).toBe(false);
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: saveLabel }).disabled).toBe(false);
     expect(listingsApi.updateListing).toHaveBeenCalledExactlyOnceWith(
-      'listing-1', { ...basePatch, ...unchangedPricing, description: 'Amended description' },
+      'listing-1', { ...basePatch, ...expectedPricing, description: 'Amended description' },
     );
   });
 
-  it.each(['Unpublish', 'Publish', publishedSaveLabel])('maps %s readiness failures to a readable toast and setup link', async action => {
+  it.each([
+    { action: 'Unpublish', flag: 'true' },
+    { action: 'Publish', flag: 'true' },
+    ...publishedSaveModes.map(({ saveLabel, flag }) => ({ action: saveLabel, flag })),
+  ])('maps $action readiness failures to a readable toast and setup link', async ({ action, flag }) => {
+    vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', flag);
     const error = { response: { data: { detail: {
       error: 'capability_required', capability: 'seller', persisted_status: 'active',
       missing_steps: ['stripe_payouts_live'], reason: 'readiness_gap',
@@ -522,7 +533,8 @@ describe('EditListingPage', () => {
     expect(screen.getByText('unlisted')).toBeTruthy();
   });
 
-  it('keeps compliance and the fallback row count on a metadata-only save at the unchanged $25 price', async () => {
+  it.each(publishedSaveModes)('keeps compliance and the fallback row count on a metadata-only save at the unchanged $25 price with flag $flag', async ({ flag, saveLabel, expectedPricing }) => {
+    vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', flag);
     listingsApi.getListing.mockResolvedValue(baseListing);
     render(<EditListingPage />);
 
@@ -531,7 +543,7 @@ describe('EditListingPage', () => {
     const price = screen.getByLabelText<HTMLInputElement>('Price (USD)', { exact: true });
     expect(price.value).toBe('25');
     fireEvent.change(screen.getByLabelText('Description'), { target: { value: 'Updated metadata' } });
-    fireEvent.click(screen.getByRole('button', { name: publishedSaveLabel }));
+    fireEvent.click(screen.getByRole('button', { name: saveLabel }));
 
     await waitFor(() => expect(toast).toHaveBeenCalledWith('Listing saved', 'success'));
     expect(listingsApi.updateListing.mock.calls).toStrictEqual([['listing-1', {
@@ -539,7 +551,7 @@ describe('EditListingPage', () => {
       description: 'Updated metadata',
       category: 'Technology',
       tags: ['finance'],
-      ...(floorEnabled ? {} : { price: 25, pricing_type: 'one_time' }),
+      ...expectedPricing,
       data_format: 'csv',
       source_row_count: 100,
       compliance_frameworks: ['GDPR'],
@@ -556,10 +568,10 @@ describe('EditListingPage', () => {
     expect(within(initialFormat).getByRole('option', { name: 'No common table format' })).toBeTruthy();
     expect(initialFormat.value).toBe('');
     fireEvent.change(title, { target: { value: 'Updated title only' } });
-    fireEvent.click(screen.getByRole('button', { name: publishedSaveLabel }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
     const { data_format: _format, ...patchWithoutFormat } = basePatch;
     await waitFor(() => expect(listingsApi.updateListing).toHaveBeenCalledExactlyOnceWith('listing-1', {
-      ...patchWithoutFormat, ...unchangedPricing, title: 'Updated title only',
+      ...patchWithoutFormat, title: 'Updated title only',
     }));
     expect(listingsApi.updateListing.mock.calls[0][1]).not.toHaveProperty('data_format');
     const format = screen.getAllByRole('combobox').find(select => within(select).queryByRole('option', { name: 'CSV' })) as HTMLSelectElement;
@@ -572,9 +584,9 @@ describe('EditListingPage', () => {
     render(<EditListingPage />);
     const title = await screen.findByDisplayValue(baseListing.title);
     fireEvent.change(title, { target: { value: 'Updated title only' } });
-    fireEvent.click(screen.getByRole('button', { name: publishedSaveLabel }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
     await waitFor(() => expect(listingsApi.updateListing).toHaveBeenCalledExactlyOnceWith('listing-1', {
-      ...basePatch, ...unchangedPricing, title: 'Updated title only',
+      ...basePatch, title: 'Updated title only',
     }));
   });
 
@@ -593,9 +605,9 @@ describe('EditListingPage', () => {
     await screen.findByDisplayValue(baseListing.title);
     const format = screen.getAllByRole('combobox').find(select => within(select).queryByRole('option', { name: 'CSV' })) as HTMLSelectElement;
     fireEvent.change(format, { target: { value: 'parquet' } });
-    fireEvent.click(screen.getByRole('button', { name: publishedSaveLabel }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
     await waitFor(() => expect(listingsApi.updateListing).toHaveBeenCalledExactlyOnceWith('listing-1', {
-      ...basePatch, ...unchangedPricing, data_format: 'parquet',
+      ...basePatch, data_format: 'parquet',
     }));
     await waitFor(() => expect(Array.from(format.options).map(option => option.value)).not.toContain(''));
     expect(format.value).toBe('parquet');
@@ -613,9 +625,9 @@ describe('EditListingPage', () => {
     expect(within(format).getByRole('option', { name: 'No common table format' })).toBeTruthy();
 
     fireEvent.change(format, { target: { value: 'parquet' } });
-    fireEvent.click(screen.getByRole('button', { name: publishedSaveLabel }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
     expect(listingsApi.updateListing).toHaveBeenNthCalledWith(1, 'listing-1', {
-      ...basePatch, ...unchangedPricing, data_format: 'parquet',
+      ...basePatch, data_format: 'parquet',
     });
     expect(format.disabled).toBe(true);
     expect(toast).not.toHaveBeenCalledWith('Listing saved', 'success');
@@ -628,9 +640,9 @@ describe('EditListingPage', () => {
     expect(toast).toHaveBeenCalledWith('Listing saved', 'success');
 
     fireEvent.change(title, { target: { value: 'Updated title after format save' } });
-    fireEvent.click(screen.getByRole('button', { name: publishedSaveLabel }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
     await waitFor(() => expect(listingsApi.updateListing).toHaveBeenNthCalledWith(2, 'listing-1', {
-      ...basePatch, ...unchangedPricing, title: 'Updated title after format save', data_format: 'parquet',
+      ...basePatch, title: 'Updated title after format save', data_format: 'parquet',
     }));
     await waitFor(() => expect(toast).toHaveBeenCalledTimes(2));
     expect(format.value).toBe('parquet');
@@ -647,11 +659,11 @@ describe('EditListingPage', () => {
 
     expect(await screen.findByDisplayValue('75')).toBeTruthy();
 
-    fireEvent.click(screen.getByRole('button', { name: publishedSaveLabel }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
 
     await waitFor(() => {
       expect(listingsApi.updateListing).toHaveBeenCalledExactlyOnceWith('listing-1', {
-        ...basePatch, ...unchangedPricing, source_row_count: 75,
+        ...basePatch, source_row_count: 75,
       });
     });
   });
@@ -666,11 +678,11 @@ describe('EditListingPage', () => {
 
     expect(await screen.findByDisplayValue('0')).toBeTruthy();
 
-    fireEvent.click(screen.getByRole('button', { name: publishedSaveLabel }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
 
     await waitFor(() => {
       expect(listingsApi.updateListing).toHaveBeenCalledExactlyOnceWith('listing-1', {
-        ...basePatch, ...unchangedPricing, source_row_count: 0,
+        ...basePatch, source_row_count: 0,
       });
     });
   });
@@ -683,25 +695,31 @@ describe('EditListingPage', () => {
 
     expect(await screen.findByDisplayValue('0')).toBeTruthy();
 
-    fireEvent.click(screen.getByRole('button', { name: publishedSaveLabel }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
 
     await waitFor(() => {
       expect(listingsApi.updateListing).toHaveBeenCalledExactlyOnceWith('listing-1', {
-        ...basePatch, ...unchangedPricing, source_row_count: 0,
+        ...basePatch, source_row_count: 0,
       });
     });
   });
-});
 
-it('loads and pastes over-limit descriptions intact while blocking save',async()=>{
- listingsApi.getListing.mockResolvedValue({...baseListing,description:'x'.repeat(11000)});
- listingsApi.updateListing.mockClear();
- render(<EditListingPage/>);
- const field=await screen.findByLabelText('Description') as HTMLTextAreaElement;
- expect(field.value).toHaveLength(11000);expect(field.hasAttribute('maxlength')).toBe(false);
- expect(screen.getByText('Shorten the description to 10,000 characters to save.')).toBeTruthy();
- const save=screen.getByRole('button',{name: publishedSaveLabel}) as HTMLButtonElement;
- expect(save.disabled).toBe(true);fireEvent.click(save);expect(listingsApi.updateListing).not.toHaveBeenCalled();
- fireEvent.change(field,{target:{value:'😀'.repeat(11000)}});expect([...field.value]).toHaveLength(11000);expect(save.disabled).toBe(true);
- fireEvent.change(field,{target:{value:'😀'.repeat(10000)}});expect(save.disabled).toBe(false);
+  it.each(publishedSaveModes)('loads and pastes over-limit descriptions intact while blocking save with flag $flag', async ({ flag, saveLabel }) => {
+    vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', flag);
+    listingsApi.getListing.mockResolvedValue({ ...baseListing, description: 'x'.repeat(11000) });
+    render(<EditListingPage />);
+    const field = await screen.findByLabelText<HTMLTextAreaElement>('Description');
+    expect(field.value).toHaveLength(11000);
+    expect(field.hasAttribute('maxlength')).toBe(false);
+    expect(screen.getByText('Shorten the description to 10,000 characters to save.')).toBeTruthy();
+    const save = screen.getByRole<HTMLButtonElement>('button', { name: saveLabel });
+    expect(save.disabled).toBe(true);
+    fireEvent.click(save);
+    expect(listingsApi.updateListing).not.toHaveBeenCalled();
+    fireEvent.change(field, { target: { value: '😀'.repeat(11000) } });
+    expect([...field.value]).toHaveLength(11000);
+    expect(save.disabled).toBe(true);
+    fireEvent.change(field, { target: { value: '😀'.repeat(10000) } });
+    expect(save.disabled).toBe(false);
+  });
 });
