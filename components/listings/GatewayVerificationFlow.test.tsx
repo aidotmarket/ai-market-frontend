@@ -1068,4 +1068,23 @@ describe('Cloudflare verifier in the shared seller flow', () => {
     await screen.findByText('These findings have been withdrawn.');
     expect(gateway.gatewayVerificationLifecycle).toHaveBeenCalledWith('listing', { verification_id: 'epoch', listing_id: 'listing', source_handle_id: 'source', requested_action: 'withdraw', confirm: true });
   });
+  it('clears malformed saved localStorage JSON and remains usable instead of dead-ending (J5-05)', async () => {
+    window.localStorage.setItem(key, '{not-valid-json');
+    render(<GatewayVerificationFlow listingId="listing" sellerId="seller" />);
+    expect((await screen.findByRole('alert')).textContent).toMatch(/could not be read and was cleared/i);
+    expect(window.localStorage.getItem(key)).toBeNull();
+    const checkBtn = screen.getByRole('button', { name: 'Check data and get quote' }) as HTMLButtonElement;
+    expect(checkBtn.disabled).toBe(false);
+  });
+  it('recovers active epoch_id when probe returns 409 verification_in_progress across browsers (J5-05)', async () => {
+    vi.mocked(gateway.probeGatewayVerification).mockRejectedValueOnce({
+      response: { status: 409, data: { detail: { code: 'verification_in_progress', epoch_id: 'epoch' } } },
+    });
+    vi.mocked(gateway.getGatewayVerificationEpoch).mockResolvedValueOnce({ data: epoch, retryAfter: 2 });
+    render(<GatewayVerificationFlow listingId="listing" sellerId="seller" />);
+    fireEvent.click(screen.getByRole('button', { name: 'Check data and get quote' }));
+    await waitFor(() => expect(gateway.getGatewayVerificationEpoch).toHaveBeenCalledWith('listing', 'epoch'));
+    const saved = JSON.parse(window.localStorage.getItem(key)!);
+    expect(saved.epochId).toBe('epoch');
+  });
 });

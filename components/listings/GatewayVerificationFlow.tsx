@@ -212,7 +212,10 @@ export default function GatewayVerificationFlow({ listingId, sellerId, verifier,
       }
       setReady(true);
     } catch {
-      setError('We could not restore your verification request. Please contact support before starting again.');
+      try { window.localStorage.removeItem(storageKey); } catch { /* ignore */ }
+      attempt.current = null;
+      setReady(true);
+      setError('Your saved browser state for this verification could not be read and was cleared. You can check status or start again.');
     }
     return () => { mounted.current = false; };
   }, [storageKey]);
@@ -278,7 +281,18 @@ export default function GatewayVerificationFlow({ listingId, sellerId, verifier,
       if (attempt.current?.epochId) { await checkStatus(); return; }
       const saved = (attempt.current?.quoteRefused ? null : attempt.current) ?? { probeCommand: { confirm: true as const, preview_requested: preview, idempotency_key: crypto.randomUUID() } };
       save(saved);
-      const response = await probeGatewayVerification(listingId, saved.probeCommand);
+      let response;
+      try { response = await probeGatewayVerification(listingId, saved.probeCommand); }
+      catch (cause) {
+        const refusal = gatewayVerificationError(cause);
+        if (refusal.status === 409 && refusal.code === 'verification_in_progress' && refusal.epochId) {
+          save({ ...saved, epochId: refusal.epochId });
+          setProbe(null); setSetup(false);
+          await checkStatus();
+          return;
+        }
+        throw cause;
+      }
       if (!mounted.current) return;
       // Even a POST reporting complete needs GET to retrieve its quote/refusal.
       save({ ...saved, probeId: response.data.probe_id });
