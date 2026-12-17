@@ -55,6 +55,13 @@ const baseListing = {
   status: 'published',
 };
 
+const floorEnabled = process.env.NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED === 'true';
+const publishedSaveLabel = floorEnabled ? 'Save changes' : 'Save Draft';
+const { pricing, status: _status, row_count, ...listingMetadata } = baseListing;
+const basePatch = { ...listingMetadata, source_row_count: row_count };
+const unchangedPricing = floorEnabled ? {} : pricing;
+const amountFormat = 'Enter a USD amount. Use a dot or comma for up to two decimal places and omit thousands separators.';
+
 describe('EditListingPage', () => {
   beforeEach(() => {
     gatewaySource.mockReset().mockReturnValue(null);
@@ -111,7 +118,7 @@ describe('EditListingPage', () => {
         await waitFor(() => expect(toast).toHaveBeenCalledWith('Listing saved', 'success'));
       }
       expect(listingsApi.updateListing).toHaveBeenCalledExactlyOnceWith(
-        'listing-1', expect.objectContaining({ price: Number(value.replace(',', '.')) }),
+        'listing-1', { ...basePatch, price: Number(value.replace(',', '.')) },
       );
       expect(price.value).toBe(value);
     });
@@ -130,6 +137,9 @@ describe('EditListingPage', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Save Draft' }));
     await waitFor(() => expect(toast).toHaveBeenCalledWith('Check the listing details and try again.', 'error'));
     expect(screen.queryByText(publicListingPriceCopy.en.storageMinimum)).toBeNull();
+    expect(listingsApi.updateListing).toHaveBeenCalledExactlyOnceWith(
+      'listing-1', { ...basePatch, ...pricing, price: 24.99 },
+    );
   });
 
   describe.each([
@@ -163,9 +173,12 @@ describe('EditListingPage', () => {
       fireEvent.change(price, { target: { value: price.value + lastDigit } });
       expect(price.value).toBe(whole + '.0' + lastDigit);
       const save = flag === 'true' && status === 'published' ? 'Save changes' : 'Save Draft';
+      expect(screen.queryByRole('button', {
+        name: save === 'Save Draft' ? 'Save changes' : 'Save Draft',
+      })).toBeNull();
       fireEvent.click(screen.getByRole('button', { name: save }));
       await waitFor(() => expect(listingsApi.updateListing).toHaveBeenCalledExactlyOnceWith(
-        'listing-1', expect.objectContaining({ price: amount }),
+        'listing-1', { ...basePatch, ...(flag === 'true' ? {} : pricing), price: amount },
       ));
       expect(price.value).toBe(whole + '.0' + lastDigit);
     });
@@ -184,20 +197,19 @@ describe('EditListingPage', () => {
         expect(price.getAttribute('aria-invalid')).toBe('true');
         const guidance = screen.getByRole('alert');
         expect(price.getAttribute('aria-describedby')).toBe(guidance.id);
-        expect(guidance.textContent).toContain('Use a dot or comma');
-        expect(guidance.textContent).not.toContain('$999,999.99');
+        expect(guidance.textContent).toBe(flag === 'true' ? amountFormat : amountFormat + ' Enter 0 for a free listing.');
       }
       fireEvent.change(price, { target: { value: '0' } });
       fireEvent.click(save);
       await waitFor(() => expect(listingsApi.updateListing).toHaveBeenCalledExactlyOnceWith(
-        'listing-1', expect.objectContaining({ price: 0 }),
+        'listing-1', { ...basePatch, ...(flag === 'true' ? {} : pricing), price: 0 },
       ));
       expect(price.getAttribute('aria-invalid')).toBe('false');
 
       fireEvent.change(price, { target: { value: '99,05' } });
       fireEvent.click(save);
       await waitFor(() => expect(listingsApi.updateListing).toHaveBeenLastCalledWith(
-        'listing-1', expect.objectContaining({ price: 99.05 }),
+        'listing-1', { ...basePatch, ...(flag === 'true' ? {} : pricing), price: 99.05 },
       ));
       expect(price.value).toBe('99,05');
     });
@@ -210,7 +222,7 @@ describe('EditListingPage', () => {
       fireEvent.change(price, { target: { value: '1000000.00' } });
       fireEvent.click(screen.getByRole('button', { name: flag === 'true' && status === 'published' ? 'Save changes' : 'Save Draft' }));
       await waitFor(() => expect(listingsApi.updateListing).toHaveBeenCalledExactlyOnceWith(
-        'listing-1', expect.objectContaining({ price: 1_000_000 }),
+        'listing-1', { ...basePatch, ...(flag === 'true' ? {} : pricing), price: 1_000_000 },
       ));
       expect(price.value).toBe('1000000.00');
     });
@@ -226,16 +238,11 @@ describe('EditListingPage', () => {
       fireEvent.change(screen.getByDisplayValue(baseListing.title), { target: { value: 'Updated listing title' } });
       fireEvent.click(screen.getByRole('button', { name: flag === 'true' && status === 'published' ? 'Save changes' : 'Save Draft' }));
       await waitFor(() => expect(toast).toHaveBeenCalledWith('Listing saved', 'success'));
-      expect(listingsApi.updateListing).toHaveBeenCalledExactlyOnceWith(
-        'listing-1', expect.objectContaining({ title: 'Updated listing title' }),
-      );
-      const patch = listingsApi.updateListing.mock.calls[0][1];
-      if (flag === 'true') {
-        expect(patch).not.toHaveProperty('price');
-        expect(patch).not.toHaveProperty('pricing_type');
-      } else {
-        expect(patch).toMatchObject({ price: 24.999, pricing_type: 'one_time' });
-      }
+      expect(listingsApi.updateListing.mock.calls).toStrictEqual([['listing-1', {
+        ...basePatch,
+        title: 'Updated listing title',
+        ...(flag === 'true' ? {} : { ...pricing, price: 24.999 }),
+      }]]);
       expect(price.value).toBe('24.999');
     });
   });
@@ -264,10 +271,7 @@ describe('EditListingPage', () => {
     expect(publish.disabled).toBe(true);
     fireEvent.click(screen.getByRole('button', {name:'Save changes'}));
     await waitFor(() => expect(publish.disabled).toBe(false));
-    const patch = listingsApi.updateListing.mock.calls[0][1];
-    expect(patch.price).toBe(250);
-    expect(patch).not.toHaveProperty('subscription_price_monthly');
-    expect(patch).not.toHaveProperty('pricing_type');
+    expect(listingsApi.updateListing.mock.calls).toStrictEqual([['listing-1', { ...basePatch, price: 250 }]]);
     fireEvent.click(publish);
     await waitFor(() => expect(listingsApi.publishListing).toHaveBeenCalledTimes(2));
   });
@@ -282,11 +286,9 @@ describe('EditListingPage', () => {
     expect(mixed?.checked).toBe(pricing_type === 'both' ? true : undefined);
     fireEvent.click(screen.getByRole('button', {name:'Save changes'}));
     await waitFor(() => expect(listingsApi.updateListing).toHaveBeenCalledOnce());
-    const patch = listingsApi.updateListing.mock.calls[0][1];
-    expect(patch.description).toBe('Changed copy');
-    expect(patch).not.toHaveProperty('price');
-    expect(patch).not.toHaveProperty('pricing_type');
-    expect(patch).not.toHaveProperty('subscription_price_monthly');
+    expect(listingsApi.updateListing.mock.calls).toStrictEqual([['listing-1', {
+      ...basePatch, description: 'Changed copy',
+    }]]);
   });
 
   it('keeps the proposed price and label after a server reprice refusal', async () => {
@@ -305,7 +307,9 @@ describe('EditListingPage', () => {
     expect((await screen.findByRole('alert')).textContent).toContain('US$250');
     expect(price.value).toBe('0');
     expect(subscription.checked).toBe(true);
-    expect(listingsApi.updateListing.mock.calls[0][1]).toMatchObject({price:0, pricing_type:'subscription'});
+    expect(listingsApi.updateListing).toHaveBeenCalledExactlyOnceWith('listing-1', {
+      ...basePatch, price: 0, pricing_type: 'subscription',
+    });
   });
 
   it('leaves eligibility to the writer for a zero-priced display-only listing', async () => {
@@ -330,9 +334,9 @@ describe('EditListingPage', () => {
     fireEvent.click(await screen.findByRole('radio', {name:'Subscription'}));
     fireEvent.click(screen.getByRole('button', {name:'Save changes'}));
     await waitFor(() => expect(listingsApi.updateListing).toHaveBeenCalledOnce());
-    const patch = listingsApi.updateListing.mock.calls[0][1];
-    expect(patch.pricing_type).toBe('subscription');
-    expect(patch).not.toHaveProperty('price');
+    expect(listingsApi.updateListing.mock.calls).toStrictEqual([['listing-1', {
+      ...basePatch, pricing_type: 'subscription',
+    }]]);
   });
 
   it('shows the unchanged DRAFT_IN_PROGRESS sentence when updating a published description is refused',async()=>{
@@ -341,9 +345,11 @@ describe('EditListingPage', () => {
     listingsApi.updateListing.mockRejectedValueOnce({response:{status:409,data:{detail:{code:'DRAFT_IN_PROGRESS',message}}}});
     render(<EditListingPage/>);
     fireEvent.change(await screen.findByLabelText('Description'),{target:{value:'Amended description'}});
-    fireEvent.click(screen.getByRole('button',{name:'Save Draft'}));
+    fireEvent.click(screen.getByRole('button',{name: publishedSaveLabel}));
     await waitFor(()=>expect(toast).toHaveBeenCalledWith('You already have a listing draft in progress. Open Seller Workspace to finish it before starting another.','error'));
-    expect(listingsApi.updateListing).toHaveBeenCalledOnce();
+    expect(listingsApi.updateListing).toHaveBeenCalledExactlyOnceWith('listing-1', {
+      ...basePatch, ...unchangedPricing, description: 'Amended description',
+    });
     expect((screen.getByLabelText('Description') as HTMLTextAreaElement).value).toBe('Amended description');
   });
 
@@ -351,7 +357,7 @@ describe('EditListingPage', () => {
     [422, [{ loc: ['body', 'description'], msg: 'Synthetic description validation diagnostic', type: 'value_error' }],
       'Check the listing details and try again.'],
     [401, 'Synthetic authentication diagnostic', ACTION_AUTH_REFRESH],
-  ])('shows fixed Save Draft guidance for HTTP %i and keeps the edit available', async (status, detail, message) => {
+  ])('shows fixed save guidance for HTTP %i and keeps the edit available', async (status, detail, message) => {
     const { useToast: useActualToast } = await vi.importActual<typeof import('@/components/Toast')>('@/components/Toast');
     vi.mocked(useToast).mockImplementation(useActualToast);
     listingsApi.getListing.mockResolvedValue(baseListing);
@@ -360,17 +366,17 @@ describe('EditListingPage', () => {
 
     const description = await screen.findByLabelText<HTMLTextAreaElement>('Description');
     fireEvent.change(description, { target: { value: 'Amended description' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Save Draft' }));
+    fireEvent.click(screen.getByRole('button', { name: publishedSaveLabel }));
 
     expect(within(await screen.findByRole('alert')).getByText(message)).toBeTruthy();
     expect(description.value).toBe('Amended description');
-    expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Save Draft' }).disabled).toBe(false);
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: publishedSaveLabel }).disabled).toBe(false);
     expect(listingsApi.updateListing).toHaveBeenCalledExactlyOnceWith(
-      'listing-1', expect.objectContaining({ description: 'Amended description' }),
+      'listing-1', { ...basePatch, ...unchangedPricing, description: 'Amended description' },
     );
   });
 
-  it.each(['Unpublish', 'Publish', 'Save Draft'])('maps %s readiness failures to a readable toast and setup link', async action => {
+  it.each(['Unpublish', 'Publish', publishedSaveLabel])('maps %s readiness failures to a readable toast and setup link', async action => {
     const error = { response: { data: { detail: {
       error: 'capability_required', capability: 'seller', persisted_status: 'active',
       missing_steps: ['stripe_payouts_live'], reason: 'readiness_gap',
@@ -516,30 +522,30 @@ describe('EditListingPage', () => {
     expect(screen.getByText('unlisted')).toBeTruthy();
   });
 
-  it('falls back to row_count and saves it with the compliance fields', async () => {
+  it('keeps compliance and the fallback row count on a metadata-only save at the unchanged $25 price', async () => {
     listingsApi.getListing.mockResolvedValue(baseListing);
-
     render(<EditListingPage />);
 
     expect(await screen.findByDisplayValue('Reviewed by legal.')).toBeTruthy();
     expect(screen.getByDisplayValue('100')).toBeTruthy();
+    const price = screen.getByLabelText<HTMLInputElement>('Price (USD)', { exact: true });
+    expect(price.value).toBe('25');
+    fireEvent.change(screen.getByLabelText('Description'), { target: { value: 'Updated metadata' } });
+    fireEvent.click(screen.getByRole('button', { name: publishedSaveLabel }));
 
-    fireEvent.click(screen.getByRole('button', { name: 'Save Draft' }));
-
-    await waitFor(() => {
-      expect(listingsApi.updateListing).toHaveBeenCalledWith('listing-1', {
-        title: 'Example listing',
-        description: 'Useful dataset',
-        category: 'Technology',
-        tags: ['finance'],
-        price: 25,
-        pricing_type: 'one_time',
-        data_format: 'csv',
-        source_row_count: 100,
-        compliance_frameworks: ['GDPR'],
-        compliance_notes: 'Reviewed by legal.',
-      });
-    });
+    await waitFor(() => expect(toast).toHaveBeenCalledWith('Listing saved', 'success'));
+    expect(listingsApi.updateListing.mock.calls).toStrictEqual([['listing-1', {
+      title: 'Example listing',
+      description: 'Updated metadata',
+      category: 'Technology',
+      tags: ['finance'],
+      ...(floorEnabled ? {} : { price: 25, pricing_type: 'one_time' }),
+      data_format: 'csv',
+      source_row_count: 100,
+      compliance_frameworks: ['GDPR'],
+      compliance_notes: 'Reviewed by legal.',
+    }]]);
+    expect(price.value).toBe('25');
   });
 
   it.each(['', null, undefined])('omits an empty stored format on a title-only save (%s)', async (data_format) => {
@@ -550,10 +556,11 @@ describe('EditListingPage', () => {
     expect(within(initialFormat).getByRole('option', { name: 'No common table format' })).toBeTruthy();
     expect(initialFormat.value).toBe('');
     fireEvent.change(title, { target: { value: 'Updated title only' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Save Draft' }));
-    await waitFor(() => expect(listingsApi.updateListing).toHaveBeenCalledWith('listing-1', expect.objectContaining({
-      title: 'Updated title only',
-    })));
+    fireEvent.click(screen.getByRole('button', { name: publishedSaveLabel }));
+    const { data_format: _format, ...patchWithoutFormat } = basePatch;
+    await waitFor(() => expect(listingsApi.updateListing).toHaveBeenCalledExactlyOnceWith('listing-1', {
+      ...patchWithoutFormat, ...unchangedPricing, title: 'Updated title only',
+    }));
     expect(listingsApi.updateListing.mock.calls[0][1]).not.toHaveProperty('data_format');
     const format = screen.getAllByRole('combobox').find(select => within(select).queryByRole('option', { name: 'CSV' })) as HTMLSelectElement;
     expect(format.value).toBe('');
@@ -565,10 +572,10 @@ describe('EditListingPage', () => {
     render(<EditListingPage />);
     const title = await screen.findByDisplayValue(baseListing.title);
     fireEvent.change(title, { target: { value: 'Updated title only' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Save Draft' }));
-    await waitFor(() => expect(listingsApi.updateListing).toHaveBeenCalledWith('listing-1', expect.objectContaining({
-      title: 'Updated title only', data_format: 'csv',
-    })));
+    fireEvent.click(screen.getByRole('button', { name: publishedSaveLabel }));
+    await waitFor(() => expect(listingsApi.updateListing).toHaveBeenCalledExactlyOnceWith('listing-1', {
+      ...basePatch, ...unchangedPricing, title: 'Updated title only',
+    }));
   });
 
   it('does not offer an empty option for a stored CSV format', async () => {
@@ -586,10 +593,10 @@ describe('EditListingPage', () => {
     await screen.findByDisplayValue(baseListing.title);
     const format = screen.getAllByRole('combobox').find(select => within(select).queryByRole('option', { name: 'CSV' })) as HTMLSelectElement;
     fireEvent.change(format, { target: { value: 'parquet' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Save Draft' }));
-    await waitFor(() => expect(listingsApi.updateListing).toHaveBeenCalledWith('listing-1', expect.objectContaining({
-      data_format: 'parquet',
-    })));
+    fireEvent.click(screen.getByRole('button', { name: publishedSaveLabel }));
+    await waitFor(() => expect(listingsApi.updateListing).toHaveBeenCalledExactlyOnceWith('listing-1', {
+      ...basePatch, ...unchangedPricing, data_format: 'parquet',
+    }));
     await waitFor(() => expect(Array.from(format.options).map(option => option.value)).not.toContain(''));
     expect(format.value).toBe('parquet');
   });
@@ -606,8 +613,10 @@ describe('EditListingPage', () => {
     expect(within(format).getByRole('option', { name: 'No common table format' })).toBeTruthy();
 
     fireEvent.change(format, { target: { value: 'parquet' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Save Draft' }));
-    expect(listingsApi.updateListing).toHaveBeenNthCalledWith(1, 'listing-1', expect.objectContaining({ data_format: 'parquet' }));
+    fireEvent.click(screen.getByRole('button', { name: publishedSaveLabel }));
+    expect(listingsApi.updateListing).toHaveBeenNthCalledWith(1, 'listing-1', {
+      ...basePatch, ...unchangedPricing, data_format: 'parquet',
+    });
     expect(format.disabled).toBe(true);
     expect(toast).not.toHaveBeenCalledWith('Listing saved', 'success');
 
@@ -619,10 +628,10 @@ describe('EditListingPage', () => {
     expect(toast).toHaveBeenCalledWith('Listing saved', 'success');
 
     fireEvent.change(title, { target: { value: 'Updated title after format save' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Save Draft' }));
-    await waitFor(() => expect(listingsApi.updateListing).toHaveBeenNthCalledWith(2, 'listing-1', expect.objectContaining({
-      title: 'Updated title after format save', data_format: 'parquet',
-    })));
+    fireEvent.click(screen.getByRole('button', { name: publishedSaveLabel }));
+    await waitFor(() => expect(listingsApi.updateListing).toHaveBeenNthCalledWith(2, 'listing-1', {
+      ...basePatch, ...unchangedPricing, title: 'Updated title after format save', data_format: 'parquet',
+    }));
     await waitFor(() => expect(toast).toHaveBeenCalledTimes(2));
     expect(format.value).toBe('parquet');
     expect(Array.from(format.options).map(option => option.value)).not.toContain('');
@@ -638,13 +647,12 @@ describe('EditListingPage', () => {
 
     expect(await screen.findByDisplayValue('75')).toBeTruthy();
 
-    fireEvent.click(screen.getByRole('button', { name: 'Save Draft' }));
+    fireEvent.click(screen.getByRole('button', { name: publishedSaveLabel }));
 
     await waitFor(() => {
-      expect(listingsApi.updateListing).toHaveBeenCalledWith(
-        'listing-1',
-        expect.objectContaining({ source_row_count: 75 }),
-      );
+      expect(listingsApi.updateListing).toHaveBeenCalledExactlyOnceWith('listing-1', {
+        ...basePatch, ...unchangedPricing, source_row_count: 75,
+      });
     });
   });
 
@@ -658,13 +666,12 @@ describe('EditListingPage', () => {
 
     expect(await screen.findByDisplayValue('0')).toBeTruthy();
 
-    fireEvent.click(screen.getByRole('button', { name: 'Save Draft' }));
+    fireEvent.click(screen.getByRole('button', { name: publishedSaveLabel }));
 
     await waitFor(() => {
-      expect(listingsApi.updateListing).toHaveBeenCalledWith(
-        'listing-1',
-        expect.objectContaining({ source_row_count: 0 }),
-      );
+      expect(listingsApi.updateListing).toHaveBeenCalledExactlyOnceWith('listing-1', {
+        ...basePatch, ...unchangedPricing, source_row_count: 0,
+      });
     });
   });
 
@@ -676,25 +683,24 @@ describe('EditListingPage', () => {
 
     expect(await screen.findByDisplayValue('0')).toBeTruthy();
 
-    fireEvent.click(screen.getByRole('button', { name: 'Save Draft' }));
+    fireEvent.click(screen.getByRole('button', { name: publishedSaveLabel }));
 
     await waitFor(() => {
-      expect(listingsApi.updateListing).toHaveBeenCalledWith(
-        'listing-1',
-        expect.objectContaining({ source_row_count: 0 }),
-      );
+      expect(listingsApi.updateListing).toHaveBeenCalledExactlyOnceWith('listing-1', {
+        ...basePatch, ...unchangedPricing, source_row_count: 0,
+      });
     });
   });
 });
 
-it('loads and pastes over-limit descriptions intact while blocking Save Draft',async()=>{
+it('loads and pastes over-limit descriptions intact while blocking save',async()=>{
  listingsApi.getListing.mockResolvedValue({...baseListing,description:'x'.repeat(11000)});
  listingsApi.updateListing.mockClear();
  render(<EditListingPage/>);
  const field=await screen.findByLabelText('Description') as HTMLTextAreaElement;
  expect(field.value).toHaveLength(11000);expect(field.hasAttribute('maxlength')).toBe(false);
  expect(screen.getByText('Shorten the description to 10,000 characters to save.')).toBeTruthy();
- const save=screen.getByRole('button',{name:'Save Draft'}) as HTMLButtonElement;
+ const save=screen.getByRole('button',{name: publishedSaveLabel}) as HTMLButtonElement;
  expect(save.disabled).toBe(true);fireEvent.click(save);expect(listingsApi.updateListing).not.toHaveBeenCalled();
  fireEvent.change(field,{target:{value:'😀'.repeat(11000)}});expect([...field.value]).toHaveLength(11000);expect(save.disabled).toBe(true);
  fireEvent.change(field,{target:{value:'😀'.repeat(10000)}});expect(save.disabled).toBe(false);
