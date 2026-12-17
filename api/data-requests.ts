@@ -10,11 +10,6 @@ import type {
   RequestPublicationBinding,
 } from '@/types';
 
-export async function getDataRequests(): Promise<DataRequestListItem[]> {
-  const res = await api.get<{ items: DataRequestListItem[] } | DataRequestListItem[]>('/data-requests');
-  return Array.isArray(res.data) ? res.data : res.data.items;
-}
-
 export async function getDataRequest(slugOrId: string): Promise<DataRequestDetail> {
   const res = await api.get<DataRequestDetail>(`/data-requests/${encodeURIComponent(slugOrId)}`);
   return res.data;
@@ -99,13 +94,6 @@ export async function getDataRequestResponses(requestId: string, signal?: AbortS
 
 interface MyDataRequestListItem extends DataRequestListItem {
   draft_fields?: Pick<DataRequestListItem, 'title'> | null;
-}
-
-export async function getMyDataRequests(): Promise<MyDataRequestListItem[]> {
-  const res = await api.get<{ items: MyDataRequestListItem[] } | MyDataRequestListItem[]>('/data-requests', {
-    params: { mine: true },
-  });
-  return Array.isArray(res.data) ? res.data : res.data.items;
 }
 
 export interface MyDataRequestsPage {

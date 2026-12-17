@@ -9,7 +9,7 @@ import { privateReadOptions } from './privateReads';
 import type {LicenseSelection} from './listingLicenses';
 import type { ListingAuthorityReferences } from './listingAuthority';
 
-import type { FacetInfo, FulfillmentType, ListingListItem, ListingDetail, ListingVersion, SearchResponse, SellerListingItem } from '@/types';
+import type { FacetInfo, FulfillmentType, ListingListItem, ListingDetail, SearchResponse, SellerListingItem } from '@/types';
 import type { TableFormat } from '@/components/gateways/fileMetadata';
 
 export type SellerListingSummary = Pick<SellerListingItem, 'id' | 'title'> & ListingAuthorityReferences & {
@@ -98,11 +98,6 @@ export async function createDraftListing(body: CreateDraftListingInput): Promise
   return (await api.post<{ id: string; status: 'draft' }>('/listings/', body)).data;
 }
 
-export async function getListingVersions(id: string): Promise<ListingVersion[]> {
-  const res = await api.get<ListingVersion[]>(`/listings/${id}/versions`);
-  return res.data;
-}
-
 const handoffSearchFields = ['buyer_request_handoff', 'search_assessment', 'suggested_action'] as const;
 
 function publicSearchPayload<T>(payload: T): T {
@@ -171,11 +166,6 @@ export async function getMarketplaceFacets(listing_language?: ListingLanguage): 
   return response.data;
 }
 
-export async function getMarketplaceCategoryFacets(): Promise<Record<string, number>> {
-  return (await getMarketplaceFacets()).categories;
-}
-
-export const getListings = () => api.get('/listings/');
 export interface MyListingsPaging {
   skip?: number;
   limit?: number;
@@ -202,9 +192,6 @@ export const getPendingSellerTermsListings = (options?: Pick<AxiosRequestConfig,
     params: { license_status: 'pending_seller_terms' },
   });
 export const updateListing = (id: string, data: any) => api.patch(`/listings/${id}`, data);
-export const getListingBySlug = (slug: string) => api.get(`/listings/${slug}`);
-
-export const getListingPreview = (id: string) => api.get(`/listings/${id}/preview`);
 export const publishListing = (id: string, licenseSelection?: LicenseSelection) => licenseSelection
   ? api.post(`/listings/${id}/publish`, {license_selection: licenseSelection})
   : api.post(`/listings/${id}/publish`);

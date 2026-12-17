@@ -1,7 +1,7 @@
 import {createHash} from 'node:crypto';
 import {readFileSync} from 'node:fs';
 import {expect, it, vi} from 'vitest';
-import {LEGACY_POLICY, requirePolicyVersion, SELLER_ATTESTED_POLICY} from './policy';
+import {requirePolicyVersion} from './policy';
 import {makePreview, testSign} from '@/tests/previewFixture';
 import {checkpointBytes, commitmentBytes, disclosureBytes, platformBytes, proofBytes, verifyManifest, verifySample, verifyScanAttestation} from './verifier';
 import {b64, hex, jcs, sha, utf8} from './primitives';
@@ -21,16 +21,16 @@ it('pins the canonical producer v2 seller-attested fixture and its real shape', 
   const pin = pins.find(candidate => candidate.path.endsWith('/aim_preview_policy_v2.json'));
   expect(createHash('sha256').update(fixtureBytes).digest('hex')).toBe(pin?.sha256);
   expect(pin?.sha256).toBe('6efb7dbe71f1c0b05c5fec3eff56646a9eb0143c172b9dc8eb5084024f6423dc');
-  expect([fixture.scan_policy, fixture.scan_policy_version]).toEqual([SELLER_ATTESTED_POLICY, '2.0.0']);
+  expect([fixture.scan_policy, fixture.scan_policy_version]).toEqual(['aim-preview-policy-v2', '2.0.0']);
   expect(fixture).toMatchObject({scan_verdict: 'passed', rules: [], reason_codes: [],
-    legacy_accepted: {scan_policy: LEGACY_POLICY, scan_policy_version: '1.0.0'}});
+    legacy_accepted: {scan_policy: 'aim-preview-policy-v1', scan_policy_version: '1.0.0'}});
 });
 
 it.each([
-  [LEGACY_POLICY, '1.0.0', true],
-  [SELLER_ATTESTED_POLICY, '2.0.0', true],
-  [LEGACY_POLICY, '2.0.0', false],
-  [SELLER_ATTESTED_POLICY, '1.0.0', false],
+  ['aim-preview-policy-v1', '1.0.0', true],
+  ['aim-preview-policy-v2', '2.0.0', true],
+  ['aim-preview-policy-v1', '2.0.0', false],
+  ['aim-preview-policy-v2', '1.0.0', false],
   ['aim-preview-policy-v3', '3.0.0', false],
 ] as const)('accepts only the exact known policy/version pair %s %s', (policy, version, accepted) => {
   const result = () => requirePolicyVersion(policy, version);

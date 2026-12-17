@@ -65,14 +65,6 @@ export interface TOTPVerifySetupResponse {
   backup_codes: string[];
 }
 
-export interface ReauthResponse {
-  token: string | null;
-  expires_in: number | null;
-  token_type: 'reauth' | null;
-  message: string | null;
-  method: 'password' | 'totp' | 'magic_link' | null;
-}
-
 // ============================================================================
 // Data-verification pay-in onboarding types — exact S1646 v1 server contracts
 // ============================================================================
@@ -125,7 +117,6 @@ export type PricingType = 'one_time' | 'subscription' | 'both';
 export type ComplianceStatus = 'not_checked' | 'low_risk' | 'medium_risk' | 'high_risk';
 export type ModelProvider = 'openai' | 'anthropic' | 'google' | 'mistral' | 'local';
 export type TrustLevel = 'L0' | 'L1' | 'L2' | 'L3';
-export type VerificationStatus = 'unverified' | 'verified' | 'premium';
 export type ListingType = 'queryable' | 'raw';
 export type FulfillmentType = 'ai_queryable' | 'file_download' | 'pipeline_invocation' | 'model_access' | 'reference';
 
@@ -490,18 +481,6 @@ export interface ListingDetail extends GeneratedSampleFields {
 // Search types — matches backend app/api/v1/endpoints/search.py
 // ============================================================================
 
-export interface SearchRequest {
-  query: string;
-  category?: string;
-  min_price?: number;
-  max_price?: number;
-  min_privacy_score?: number;
-  compliance_status?: string;
-  fulfillment_type?: FulfillmentType | FulfillmentType[];
-  limit?: number;
-  offset?: number;
-}
-
 export interface SearchResultItem extends GeneratedSampleFields {
   license_display?: import('@/lib/publicPresentation').LicenseDisplay | null;
   license_status?: ListingDetail['license_status'] | null;
@@ -548,24 +527,6 @@ export interface SearchResponse {
 }
 
 // ============================================================================
-// Stripe Connect types — matches backend app/api/v1/endpoints/connect.py
-// ============================================================================
-
-export interface StripeOnboardingResponse {
-  url: string;
-}
-
-export interface StripeConnectStatus {
-  payouts_enabled: boolean;
-  details_submitted: boolean;
-  charges_enabled?: boolean;
-}
-
-export interface StripeLoginLinkResponse {
-  url: string;
-}
-
-// ============================================================================
 // Seller dashboard types — matches backend app/api/v1/endpoints/seller.py
 // ============================================================================
 
@@ -595,12 +556,6 @@ export interface SellerStats {
   conversion_rate: number;
 }
 
-export interface SellerFinancials {
-  total_revenue: number;
-  pending_payouts: number;
-  completed_payouts: number;
-}
-
 export interface SellerOrder {
   id: string;
   order_number: string;
@@ -616,53 +571,6 @@ export interface SellerOrder {
   delivered_at: string | null;
   completed_at: string | null;
   license_record_available?: boolean;
-}
-
-// ============================================================================
-// Listing creation types
-// ============================================================================
-
-export interface CreateListingRequest {
-  title?: string;
-  description: string;
-  short_description?: string;
-  category: string;
-  tags?: string[];
-  price: number;
-  pricing_type: PricingType;
-  data_format?: string;
-  source_row_count?: number;
-  schema_info?: Record<string, string>;
-  license?: string;
-}
-
-export interface UpdateListingRequest {
-  status?: ListingStatus;
-  title?: string;
-  description?: string;
-  short_description?: string;
-  category?: string;
-  tags?: string[];
-  price?: number;
-  pricing_type?: PricingType;
-  data_format?: string;
-  source_row_count?: number;
-  schema_info?: Record<string, string>;
-  license?: string;
-}
-
-// ============================================================================
-// Seller Wizard types — AI enhancement & preview
-// ============================================================================
-
-export interface EnhanceResponse {
-  title?: string;
-  description?: string;
-  short_description?: string;
-  tags?: string[];
-  category?: string;
-  suggested_price?: number;
-  pricing_type?: PricingType;
 }
 
 export interface SchemaColumn {
@@ -704,24 +612,6 @@ export interface SellerListingItem {
 // ============================================================================
 // Checkout types — matches backend app/api/v1/endpoints/checkout.py
 // ============================================================================
-
-export interface CheckoutCreateRequest {
-  listing_id: string;
-  version_id?: string;
-  success_url?: string;
-  cancel_url?: string;
-  accept_license_sha256?: string;
-  accept_covenant_sha256?: string;
-  accept_rider_sha256?: string | null;
-  authority_confirmed?: boolean;
-  typed_name?: string;
-  signer_title?: string;
-  business_legal_name?: string;
-  jurisdiction?: string;
-  checkout_request_id?: string;
-  handoff_token?: string;
-  csrf?: string;
-}
 
 export interface LicenseAcceptanceFields {
   held_agreement_version?: string;

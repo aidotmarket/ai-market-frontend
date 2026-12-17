@@ -24,7 +24,6 @@ const authApi = vi.hoisted(() => ({
   login: vi.fn(),
   getMe: vi.fn(),
   setup2FA: vi.fn(),
-  verifyReauthMagicLink: vi.fn(),
   verify2FASetup: vi.fn(),
 }));
 
@@ -637,7 +636,6 @@ describe('DashboardOverview seller setup 2FA state', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Enable 2FA' }));
     expect(screen.queryByRole('dialog', { name: 'Re-authenticate' })).toBeNull();
 
-    expect(authApi.verifyReauthMagicLink).not.toHaveBeenCalled();
     expect(await screen.findByText('setup-secret')).toBeTruthy();
     expect(authApi.setup2FA).toHaveBeenCalledWith();
     fireEvent.change(screen.getByRole('textbox', { name: '6-digit code' }), { target: { value: '123456' } });

@@ -5,7 +5,6 @@ import { postSessionMutation } from './session-mutation';
 import type {
   LoginResult,
   PreAuthRequiredResponse,
-  ReauthResponse,
   TokenResponse,
   User,
   LoginRequest,
@@ -13,14 +12,8 @@ import type {
   TOTPSetupResponse,
   TOTPVerifySetupResponse,
 } from '@/types';
-import { AxiosError } from 'axios';
 
 export const SSO_MANAGED_2FA_MESSAGE = "Two-factor authentication for your account is managed by your organization's single sign-on.";
-
-export function isSsoManaged2FAError(error: unknown): boolean {
-  return error instanceof AxiosError && error.response?.status === 409 &&
-    error.response.data?.detail === 'two_factor_managed_by_sso';
-}
 
 export function isTwoFactorChallenge(r: LoginResult): r is PreAuthRequiredResponse {
   return (r as PreAuthRequiredResponse).requires_2fa === true;
@@ -82,11 +75,6 @@ export async function oauthCallback(provider: string, code: string, state: strin
 
 export async function magicLinkVerify(token: string): Promise<LoginResult> {
   const res = await api.post<LoginResult>('/auth/magic-link/verify', { token });
-  return res.data;
-}
-
-export async function verifyReauthMagicLink(token: string): Promise<ReauthResponse> {
-  const res = await api.post<ReauthResponse>('/auth/magic-link/verify', { token });
   return res.data;
 }
 

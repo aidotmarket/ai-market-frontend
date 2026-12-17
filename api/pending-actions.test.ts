@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const mocks = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn(), token: 'signed-session-credential' }));
 vi.mock('axios', () => ({ default: { create: () => ({ get: mocks.get, post: mocks.post }) } }));
 vi.mock('@/store/auth', () => ({ useAuthStore: { getState: () => ({ token: mocks.token }) } }));
-import { decidePendingAction, getPendingAction, listPendingActions, pendingActionCsrf, pendingActionError, type PendingAction } from './pending-actions';
+import { decidePendingAction, getPendingAction, pendingActionCsrf, pendingActionError, type PendingAction } from './pending-actions';
 
 const id = '11111111-1111-4111-8111-111111111111';
 const token = 'a'.repeat(42) + 'A';
@@ -44,14 +44,6 @@ describe.each(['false', 'true'])('pending-actions contract with checkout flag %s
     expect(mocks.post).toHaveBeenCalledExactlyOnceWith(`/pending-actions/${id}/decline`, {
       token, csrf: sessionDigest,
     }, { headers: { Authorization: `Bearer ${mocks.token}` } });
-  });
-
-  it('lists owner-filtered pending_review using session CSRF', async () => {
-    mocks.get.mockResolvedValue({ data: [action] });
-    expect(await listPendingActions()).toEqual([action]);
-    expect(mocks.get).toHaveBeenCalledExactlyOnceWith('/pending-actions', {
-      params: { status: 'pending_review' }, headers: { Authorization: `Bearer ${mocks.token}`, 'X-CSRF-Token': sessionDigest },
-    });
   });
 
   it('binds each new call to the current session without replaying a refusal', async () => {

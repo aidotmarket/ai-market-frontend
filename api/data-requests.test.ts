@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import fixture from '@/tests/fixtures/buyer-request-anonymization-chunk1.json';
 import type { DataRequestUrgency } from '@/types';
-import { confirmDataRequestPublication, createDataRequest, getDataRequestResponses, getMyDataRequests, getMyDataRequestsPage, renewDataRequest, submitDataRequestResponse } from './data-requests';
+import { confirmDataRequestPublication, createDataRequest, getDataRequestResponses, getMyDataRequestsPage, renewDataRequest, submitDataRequestResponse } from './data-requests';
 import { privateReadOptions } from './privateReads';
 
 const mocks = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn(), put: vi.fn() }));
@@ -58,17 +58,6 @@ describe('owned request API contracts', () => {
       ['/data-requests/request-1/publication-consent', { public_content_hash: 'hash', policy_version: 'consent-1' }],
       ['/data-requests/request-1/publication-consent', fixture.confirmation],
     ]);
-  });
-
-  it('keeps the existing array-only helper compatible with array and envelope responses', async () => {
-    const items = [{ id: 'private-draft', status: 'draft' }];
-    for (const data of [items, { items, total: 82, page: 1, per_page: 20 }]) {
-      mocks.get.mockResolvedValueOnce({ data });
-      expect(await getMyDataRequests()).toEqual(items);
-    }
-    expect(mocks.get.mock.calls).toEqual(Array.from({ length: 2 }, () => [
-      '/data-requests', { params: { mine: true } },
-    ]));
   });
 
   it('retains server metadata and uses only page-mode parameters', async () => {
