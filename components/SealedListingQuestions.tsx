@@ -1,6 +1,6 @@
 'use client';
 
-import { useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { useContext, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import Link from 'next/link';
 import { createInquiry } from '@/api/conversations';
 import { registerListingWidgetDraft, takeListingSellerDraft } from '@/lib/continuity/listing-seller-draft';
@@ -11,6 +11,7 @@ import AllAIMarkdown from '@/components/allai/AllAIMarkdown';
 import { authSessionOwner, isAuthSessionOwner, subscribeAuthSessionOwner } from '@/lib/auth-session-owner';
 import { MAX_CHECKPOINT_BYTES } from '@/lib/continuity/checkpoint';
 import { openListingCheckpoint, selectedListingQuestion, type ListingAdmission } from '@/lib/continuity/listing';
+import { ListingAdmissionInput } from '@/lib/continuity/listing-admission';
 import type { Action, Snapshot } from '@/lib/continuity/state';
 import { anonymousAllAIResources, isAnonymousSafeOutcome, isListingSellerFallback, type AnonymousAllAILocale } from '@/lib/i18n/anonymous-allai';
 import { authSessionIdentity, useAuthStore } from '@/store/auth';
@@ -56,6 +57,9 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
   const resources = anonymousAllAIResources(locale);
   const copy = resources.listingRecovery;
   const destination = `/listings/${encodeURIComponent(listingSlug)}`;
+  const admissionInput = useContext(ListingAdmissionInput);
+  const entry = admissionInput?.entry;
+  const initialInput = entry?.listingId === listingId && entry.destination === destination ? entry : undefined;
   const [view, setView] = useState<View>({ snapshot: null });
   const returnedDraft = useRef<{ admission: ListingAdmission; question: string }>(null);
   const suspendedAdmissions = useRef(new WeakSet<ListingAdmission>());
@@ -110,7 +114,8 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
     let sellerChoice = returnedSelection?.revision === opened.snapshot.revision
       ? selectedListingQuestion(opened.snapshot, returnedSelection.selection) : undefined;
     let sellerOrdinal = sellerChoice && returnedSelection?.selection.kind === 'turn' ? returnedSelection.selection.ordinal : undefined;
-    const restored = !recovery && returnedDraft.current?.admission !== admission ? takeListingSellerDraft(scope) : undefined;
+    const restored = !recovery && !admission.requirePreparedReturn && returnedDraft.current?.admission !== admission
+      ? takeListingSellerDraft(scope) : undefined;
     if (returnedDraft.current?.admission !== admission) {
       returnedDraft.current = restored?.question !== undefined ? { admission, question: restored.question } : null;
     }
@@ -406,7 +411,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
     if (restored?.independentQuestion && snapshot?.draftRevision === 0) {
       accept({ type: 'edit-question', question: restored.independentQuestion });
     }
-    const stopWidgetDraft = recovery ? undefined : registerListingWidgetDraft(() =>
+    const stopWidgetDraft = recovery || admission.requirePreparedReturn ? undefined : registerListingWidgetDraft(() =>
       active && bindingIsCurrent() && snapshot?.draft.question && !privateQuestions.has(snapshot.draft.question.trim())
         && (!abort || snapshot.turns.at(-1)?.question.trim() !== snapshot.draft.question.trim())
         ? { scope, question: snapshot.draft.question } : undefined);
@@ -429,7 +434,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
 
   const { snapshot, draft, writeFailed, unsavedTurn, sellerChoice, restoredQuestion, sellerPending, sellerUnconfirmed,
     sellerConflict, sellerError, inquiryId, privateQuestions } = view;
-  const question = snapshot?.draft.question ?? draft ?? '';
+  const question = snapshot?.draft.question ?? draft ?? initialInput?.question ?? '';
   const pending = snapshot?.turns.at(-1)?.result.kind === 'pending';
   const sellerButton = (text: string, ordinal?: number, sourceRevision?: number) => {
     if (admission?.recovery || privateQuestions?.has(text.trim())) return null;
@@ -481,9 +486,16 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
           ))}
         </ol>
       )}
-      {!snapshot && <p role="status" className="mb-3 text-sm text-gray-700">Listing Q&A is unavailable for this session.</p>}
-      <textarea aria-label="Your question" autoComplete="off" rows={3} value={question} readOnly={!snapshot}
-        onChange={(event) => controls.current?.accept({ type: 'edit-question', question: event.target.value })}
+      {!snapshot && (!admissionInput || initialInput || admissionInput.closed) && <p role="status" className="mb-3 text-sm text-gray-700">
+        {initialInput?.pending ? 'Opening Listing Q&A…' : 'Listing Q&A is unavailable for this session.'}
+      </p>}
+      <textarea aria-label="Your question" autoComplete="off" rows={3} value={question}
+        readOnly={!snapshot && (!admissionInput || admissionInput.closed || Boolean(entry && !initialInput))}
+        onChange={(event) => {
+          const current = controls.current;
+          if (current && current.admission === admission) current.accept({ type: 'edit-question', question: event.target.value });
+          else admissionInput?.edit({ listingId, destination }, event.target.value);
+        }}
         placeholder="What would you like to know about this dataset?"
         className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#3F51B5]"
       />
@@ -507,7 +519,8 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
         <SellerQuestionChoice scope={{ listingId, destination, ...listingVisit(admission) }}
           question={sellerChoice} independentQuestion={question === sellerChoice || privateQuestions?.has(question.trim()) ? undefined : question} copy={copy}
           current={() => controls.current?.canStageSeller(sellerChoice) ?? false}
-          prepareReturn={admission.prepareReturn && (entry => controls.current?.prepareReturn(entry) ?? false)}
+          prepareReturn={(admission.prepareReturn || admission.requirePreparedReturn)
+            ? entry => controls.current?.prepareReturn(entry) ?? false : undefined}
           onCancel={() => controls.current?.chooseSeller()} />
       )}
       {sellerError !== undefined && <p role="alert">{sellerError || copy.sellerSendFailed}</p>}

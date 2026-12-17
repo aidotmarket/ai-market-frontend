@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+// @vitest-environment-options {"url":"https://market.example.test/"}
 
 import { StrictMode, type AnchorHTMLAttributes, type ReactNode } from 'react';
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
@@ -10,6 +11,7 @@ import RegisterForm from '@/app/register/RegisterForm';
 import { TermsVersionProvider } from '@/components/legal/VersionedTermsCopy';
 import { advanceAuthSessionOwner, authSessionOwner } from '@/lib/auth-session-owner';
 import type { CheckpointOptions } from '@/lib/continuity/checkpoint';
+import { createListingAdmissionProvider, type ListingAdmissionDependencies } from '@/lib/continuity/listing-admission';
 import type { ListingAdmission, ListingReturnIntent } from '@/lib/continuity/listing';
 import { anonymousAllAIResources } from '@/lib/i18n/anonymous-allai';
 import { useAuthStore } from '@/store/auth';
@@ -141,6 +143,89 @@ function deferred<T>() {
 const edit = (value: string) => fireEvent.change(screen.getByRole('textbox', { name: 'Your question' }), { target: { value } });
 const question = () => screen.getByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' }).value;
 const lifecycle = (name: string, target: EventTarget = window) => act(async () => { target.dispatchEvent(new Event(name)); });
+
+it('admits only on the first edit and retains it through StrictMode and a widget remount with send disarmed', async () => {
+  const f = fixture();
+  const apiOrigin = 'https://api.example.test';
+  const listingId = '01234567-aaaa-bbbb-cccc-0123456789ab';
+  const flowId = '01234567-abcd-4abc-8abc-0123456789ab';
+  const key = Array(32).fill(11);
+  const startedAt = 100_000;
+  const scope = { kind: 'listing', resourceId: listingId, destination, visitId: 'aa'.repeat(32), generation: '1', flowId };
+  const authorization = {
+    status: 'active', scope, accountId: null, credential: 'bb'.repeat(32), sessionGeneration: '1',
+    startedAt, expiresAt: startedAt + 60_000, minimumRevision: 0,
+  };
+  const bootstrap = deferred<Response>();
+  const response = (endpoint: string, status: number, body?: object) => {
+    const result = new Response(body ? JSON.stringify(body) : null, { status, headers: {
+      'Cache-Control': 'no-store', ...(body && { 'Content-Type': 'application/json' }),
+    } });
+    Object.defineProperty(result, 'url', { value: apiOrigin + '/listing-continuity/' + endpoint });
+    return result;
+  };
+  const fetcher = vi.fn<(url: string) => Promise<Response>>()
+    .mockReturnValueOnce(bootstrap.promise)
+    .mockResolvedValueOnce(response('checkpoint', 200, { operation: 'start', authorization, key }));
+  vi.stubGlobal('fetch', fetcher);
+  const locks = Object.getOwnPropertyDescriptor(navigator, 'locks');
+  Object.defineProperty(navigator, 'locks', { configurable: true, value: {
+    request: (_name: string, work: () => Promise<unknown>) => work(),
+  } });
+  const stream = vi.fn<ListingAdmissionDependencies['stream']>(async () => ({ outcome: 'retrieval_unavailable' }));
+  const initialProvider = createListingAdmissionProvider(document, {
+    deployment: { apiOrigin, marketplaceOrigin: location.origin },
+    now: () => startedAt + 100,
+    canStart: () => true,
+    revalidate: async (_origin, grant) => grant,
+    isCurrent: () => true,
+    subscribe: () => () => undefined,
+    abandon: async () => {},
+    stream,
+  });
+  const listing = (instance: string) => <StrictMode>
+    <SupportPrivateBoundary listingReturnAdapter={f.adapter} listingAdmissionProvider={initialProvider}>
+      <ListingInquiry key={instance} listingId={listingId} listingSlug="alpha" listingTitle="Fixture"
+        showSample={false} schemaHref="#listing-schema" />
+    </SupportPrivateBoundary>
+  </StrictMode>;
+  try {
+    useAuthStore.setState({ isLoading: false });
+    const view = render(listing('one'));
+    await screen.findByRole('textbox', { name: 'Your question' });
+    expect(fetcher).not.toHaveBeenCalled();
+    edit(first);
+    view.rerender(listing('two'));
+    expect(question()).toBe(first);
+    edit(independent);
+    await act(async () => { bootstrap.resolve(response('visit', 204)); });
+    expect(await screen.findByRole('button', { name: 'Ask allAI' })).toBeTruthy();
+    expect(question()).toBe(independent);
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(stream).not.toHaveBeenCalled();
+    const sealed = sessionStorage.getItem('ai-market:continuity:' + flowId);
+    expect(sealed).toBeTruthy();
+    view.rerender(listing('three'));
+    expect(question()).toBe(independent);
+    expect(sessionStorage.getItem('ai-market:continuity:' + flowId)).toBe(sealed);
+    expect(stream).not.toHaveBeenCalled();
+    expect(writes.createInquiry).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: copy.askSeller }));
+    fireEvent.click(screen.getByRole('link', { name: copy.sellerSignIn }));
+    expect(f.adapter.prepare).toHaveBeenCalledExactlyOnceWith(
+      { scope, revision: 1, selection: { kind: 'draft', draftRevision: 1 } }, 'login', { document, pathname: destination },
+    );
+    await lifecycle('pagehide');
+    expect(question()).toBe('');
+    expect(screen.queryByRole('button', { name: 'Ask allAI' })).toBeNull();
+    expect(writes.createInquiry).not.toHaveBeenCalled();
+  } finally {
+    await lifecycle('pagehide');
+    if (locks) Object.defineProperty(navigator, 'locks', locks);
+    else Reflect.deleteProperty(navigator, 'locks');
+    vi.stubGlobal('fetch', vi.fn(() => { throw new Error('Unexpected network request'); }));
+  }
+});
 
 function tree(f?: ReturnType<typeof fixture>, listingKey = 'initial', realLogin = false) {
   const slug = location.pathname.startsWith('/listings/') ? location.pathname.split('/')[2] : undefined;

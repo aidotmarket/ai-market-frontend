@@ -1,0 +1,332 @@
+// @vitest-environment jsdom
+
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { advanceAuthSessionOwner } from '@/lib/auth-session-owner';
+import { useAuthStore } from '@/store/auth';
+import { openCheckpoint } from './checkpoint';
+import { createListingAdmissionProvider, type ListingAdmissionDependencies } from './listing-admission';
+
+const apiOrigin = 'https://api.example.test';
+const marketplaceOrigin = 'https://market.example.test';
+const resource = { listingId: '01234567-aaaa-bbbb-cccc-0123456789ab', destination: '/listings/Exact-Slug' };
+const now = 1_800_000_000_000;
+const grant = {
+  status: 'active', accountId: null, credential: 'ab'.repeat(32), sessionGeneration: '1',
+  startedAt: now - 1000, expiresAt: now + 59_000, minimumRevision: 0,
+  scope: {
+    kind: 'listing', visitId: 'cd'.repeat(32), generation: '1', flowId: '01234567-abcd-4abc-8abc-0123456789ab',
+    resourceId: resource.listingId, destination: resource.destination,
+  },
+} as const;
+const slot = 'ai-market:continuity:' + grant.scope.flowId;
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+function http(status: number, body?: unknown, endpoint = status === 204 ? 'visit' : 'checkpoint') {
+  const headers = { 'Cache-Control': 'no-store', ...(body !== undefined && { 'Content-Type': 'application/json' }) };
+  const response = new Response(body === undefined ? null : JSON.stringify(body), { status, headers });
+  Object.defineProperty(response, 'url', { value: `${apiOrigin}/listing-continuity/${endpoint}` });
+  return response;
+}
+
+function delivery(authorization: object = grant, key: unknown = Array(32).fill(91)) {
+  return http(200, { operation: 'start', authorization, key });
+}
+
+function storage() {
+  const entries = new Map<string, string>();
+  return {
+    entries,
+    getItem: vi.fn((name: string) => entries.get(name) ?? null),
+    setItem: vi.fn((name: string, value: string) => { entries.set(name, value); }),
+    removeItem: vi.fn((name: string) => { entries.delete(name); }),
+  };
+}
+
+function browser() {
+  let tail: Promise<unknown> = Promise.resolve();
+  const locks = {
+    request: vi.fn((_name: string, work: () => Promise<unknown>) => {
+      const current = tail.then(work);
+      tail = current.catch(() => undefined);
+      return current;
+    }),
+  };
+  return { locks, localStorage: storage() };
+}
+
+const documents: EventTarget[] = [];
+
+function tab(shared = browser(), sessionStorage = storage(), api = apiOrigin) {
+  const fetch = vi.fn<(url: string, init?: RequestInit) => Promise<Response>>(async url =>
+    url.endsWith('/visit') ? http(204) : delivery());
+  let visible = true;
+  const pathname = { origin: marketplaceOrigin, pathname: resource.destination };
+  const doc = new EventTarget();
+  Object.defineProperty(doc, 'visibilityState', { get: () => visible ? 'visible' : 'hidden' });
+  const win = Object.assign(new EventTarget(), {
+    navigator: { locks: shared.locks }, location: pathname, document: doc, sessionStorage,
+    localStorage: shared.localStorage, fetch, crypto,
+  });
+  const document = Object.assign(doc, { defaultView: win }) as unknown as Document;
+  documents.push(win);
+  let invalidate = () => {};
+  const deps = {
+    deployment: { apiOrigin: api, marketplaceOrigin },
+    canStart: vi.fn(() => true),
+    now: vi.fn<() => number | undefined>(() => now),
+    revalidate: vi.fn<ListingAdmissionDependencies['revalidate']>(async (_origin, issued) => issued),
+    isCurrent: vi.fn(() => true),
+    subscribe: vi.fn<ListingAdmissionDependencies['subscribe']>(listener => {
+      invalidate = listener;
+      return () => { invalidate = () => {}; };
+    }),
+    abandon: vi.fn<ListingAdmissionDependencies['abandon']>(async () => {}),
+    stream: vi.fn<ListingAdmissionDependencies['stream']>(async () => ({ outcome: 'retrieval_unavailable' })),
+  };
+  const provider = createListingAdmissionProvider(document, deps);
+  return { provider, document, win, deps, fetch, sessionStorage, pathname, invalidate: () => invalidate(),
+    visible(value: boolean) { visible = value; doc.dispatchEvent(new Event('visibilitychange')); } };
+}
+
+async function flushUntil(check: () => boolean) {
+  for (let i = 0; i < 80 && !check(); i++) await Promise.resolve();
+  expect(check()).toBe(true);
+}
+
+beforeEach(() => {
+  useAuthStore.setState({ hydrated: true, isLoading: false, isAuthenticated: false, user: null, token: null, pendingTwoFactor: null });
+});
+
+afterEach(() => {
+  for (const win of documents.splice(0)) win.dispatchEvent(new Event('pagehide'));
+  vi.useRealTimers();
+});
+
+describe('dormant listing admission', () => {
+  it('uses the exact credentialed HTTP contract and seals the latest input before exposing an admission', async () => {
+    const t = tab();
+    expect(t.provider.snapshot()).toEqual({});
+    expect(t.fetch).not.toHaveBeenCalled();
+    const waiting = deferred<Response>();
+    t.fetch.mockImplementationOnce(() => waiting.promise);
+    t.provider.edit(resource, 'First');
+    t.provider.edit(resource, '  Latest question 🧪\n ');
+    await flushUntil(() => t.fetch.mock.calls.length === 1);
+    expect(t.provider.snapshot().entry).toMatchObject({ question: '  Latest question 🧪\n ', pending: true });
+    expect(t.sessionStorage.entries.size).toBe(0);
+    waiting.resolve(http(204));
+    await flushUntil(() => !!t.provider.snapshot().admission);
+    const [visit, checkpoint] = t.fetch.mock.calls;
+    const init = { method: 'POST', credentials: 'include', mode: 'cors', redirect: 'error', cache: 'no-store', referrerPolicy: 'no-referrer' };
+    expect(visit).toEqual([apiOrigin + '/listing-continuity/visit', init]);
+    const selector = JSON.parse(checkpoint[1]!.body as string);
+    expect(selector).toEqual({ admissionId: expect.stringMatching(/^[a-f0-9-]{36}$/), ...resource });
+    expect(checkpoint).toEqual([apiOrigin + '/listing-continuity/checkpoint', {
+      ...init, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(selector),
+    }]);
+    const writes = t.sessionStorage.setItem.mock.calls.filter(([name]) => name === slot);
+    expect(writes).toHaveLength(2);
+    expect(writes[1][1]).not.toContain('Latest question');
+    expect(JSON.stringify([...t.sessionStorage.entries])).not.toContain('[91,91');
+    const admission = t.provider.snapshot().admission!;
+    const restored = openCheckpoint(admission.options, admission.operation, admission.credential, admission.key);
+    expect(restored.status).toBe('ready');
+    if (restored.status !== 'ready') throw new Error('Missing sealed checkpoint');
+    expect(restored.checkpoint.read()).toMatchObject({
+      status: 'active', snapshot: { revision: 1, draft: { question: '  Latest question 🧪\n ' } }, automaticSend: 'disarmed',
+    });
+    restored.checkpoint.release();
+    expect(t.deps.stream).not.toHaveBeenCalled();
+    expect(t.provider.snapshot().entry).toBeUndefined();
+  });
+
+  it('serializes bootstrap across tabs and keeps independent admission IDs', async () => {
+    const shared = browser();
+    const a = tab(shared);
+    const b = tab(shared);
+    const waiting = deferred<Response>();
+    a.fetch.mockImplementationOnce(() => waiting.promise);
+    a.provider.edit(resource, 'a');
+    b.provider.edit(resource, 'b');
+    await flushUntil(() => a.fetch.mock.calls.length === 1);
+    expect(b.fetch).not.toHaveBeenCalled();
+    waiting.resolve(http(204));
+    await flushUntil(() => !!a.provider.snapshot().admission && !!b.provider.snapshot().admission);
+    expect(JSON.parse(a.fetch.mock.calls[1][1]!.body as string).admissionId)
+      .not.toBe(JSON.parse(b.fetch.mock.calls[1][1]!.body as string).admissionId);
+  });
+
+  it('retains the shared bootstrap fence when Set-Cookie acknowledgement is uncertain', async () => {
+    const shared = browser();
+    const a = tab(shared);
+    const b = tab(shared);
+    a.fetch.mockRejectedValueOnce(new Error('synthetic bootstrap loss'));
+    a.provider.edit(resource, 'a');
+    b.provider.edit(resource, 'b');
+    await flushUntil(() => b.provider.snapshot().entry?.pending === false);
+    expect(a.fetch).toHaveBeenCalledTimes(1);
+    expect(b.fetch).not.toHaveBeenCalled();
+  });
+
+  it.each(['lost reply', 'seal failure', 'denial', 'bad scope', 'bad credential', 'bad bytes', 'bad generation', 'expired', 'future start', 'redirect'] as const)(
+    'withholds and fences replacement after %s', async fault => {
+      const t = tab();
+      t.fetch.mockResolvedValueOnce(http(204));
+      switch (fault) {
+        case 'lost reply': t.fetch.mockRejectedValueOnce(new Error('synthetic checkpoint loss')); break;
+        case 'denial': t.fetch.mockResolvedValueOnce(http(403, { error: 'unavailable' })); break;
+        case 'bad scope': t.fetch.mockResolvedValueOnce(delivery({ ...grant, scope: { ...grant.scope, destination: '/listings/exact-slug' } })); break;
+        case 'bad credential': t.fetch.mockResolvedValueOnce(delivery({ ...grant, credential: 'A'.repeat(64) })); break;
+        case 'bad bytes': t.fetch.mockResolvedValueOnce(delivery(grant, Array(32).fill(256))); break;
+        case 'bad generation': t.fetch.mockResolvedValueOnce(delivery({ ...grant, sessionGeneration: '2' })); break;
+        case 'expired': t.fetch.mockResolvedValueOnce(delivery({ ...grant, expiresAt: now })); break;
+        case 'future start': t.fetch.mockResolvedValueOnce(delivery({ ...grant, startedAt: now + 1 })); break;
+        case 'redirect': {
+          const redirected = delivery();
+          Object.defineProperty(redirected, 'redirected', { value: true });
+          t.fetch.mockResolvedValueOnce(redirected);
+          break;
+        }
+        case 'seal failure': {
+          const write = t.sessionStorage.setItem.getMockImplementation()!;
+          t.sessionStorage.setItem.mockImplementation((name, value) => {
+            if (name === slot) throw new Error('synthetic quota failure');
+            write(name, value);
+          });
+          break;
+        }
+      }
+      t.provider.edit(resource, 'Input retained for this document');
+      await flushUntil(() => t.provider.snapshot().entry?.pending === false);
+      expect(t.provider.snapshot().entry?.question).toBe('Input retained for this document');
+      expect(t.provider.snapshot().admission).toBeUndefined();
+      expect(t.deps.abandon).toHaveBeenCalledWith(
+        expect.objectContaining({ document: t.document }),
+        JSON.parse(t.fetch.mock.calls[1][1]!.body as string),
+      );
+      t.provider.edit(resource, 'second try');
+      const reloaded = tab(browser(), t.sessionStorage);
+      reloaded.provider.edit(resource, 'reload try');
+      await flushUntil(() => reloaded.provider.snapshot().entry?.pending === false);
+      expect(reloaded.fetch).not.toHaveBeenCalled();
+      expect(t.fetch).toHaveBeenCalledTimes(2);
+      expect(t.sessionStorage.getItem(slot)).toBeNull();
+    },
+  );
+
+  it('fails closed without locks, a trusted clock, current authority or exact deployment', async () => {
+    const noLocks = tab();
+    Reflect.deleteProperty(noLocks.win.navigator, 'locks');
+    const noClock = tab();
+    noClock.deps.now.mockReturnValue(undefined);
+    const noAuthority = tab();
+    noAuthority.deps.canStart.mockReturnValue(false);
+    const wrongOrigin = tab(browser(), storage(), 'https://api.example.test/other');
+    for (const t of [noLocks, noClock, noAuthority, wrongOrigin]) {
+      t.provider.edit(resource, 'draft');
+      await flushUntil(() => t.provider.snapshot().entry?.pending === false);
+      expect(t.fetch).not.toHaveBeenCalled();
+    }
+  });
+
+  it('fences A→B→A even before a lost or late grant reaches the tab', async () => {
+    const t = tab();
+    const response = deferred<Response>();
+    t.fetch.mockResolvedValueOnce(http(204)).mockImplementationOnce(() => response.promise);
+    t.provider.edit(resource, 'private');
+    await flushUntil(() => t.fetch.mock.calls.length === 2);
+    advanceAuthSessionOwner(false);
+    advanceAuthSessionOwner(false);
+    expect(t.provider.snapshot()).toEqual({ closed: true });
+    expect(t.deps.abandon).not.toHaveBeenCalled();
+    response.resolve(delivery());
+    await flushUntil(() => t.deps.abandon.mock.calls.length === 1);
+    expect(t.sessionStorage.getItem(slot)).toBeNull();
+    expect(t.deps.revalidate).not.toHaveBeenCalled();
+  });
+
+  it('rejects a pending grant after navigation away and back to the exact listing path', async () => {
+    const t = tab();
+    const checked = deferred<typeof grant>();
+    t.deps.revalidate.mockImplementationOnce(() => checked.promise);
+    t.provider.edit(resource, 'private');
+    await flushUntil(() => t.deps.revalidate.mock.calls.length === 1);
+    t.pathname.pathname = '/listings/other';
+    t.provider.observeRoute();
+    t.pathname.pathname = resource.destination;
+    t.provider.observeRoute();
+    checked.resolve(grant);
+    await flushUntil(() => t.deps.abandon.mock.calls.length === 1);
+    expect(t.provider.snapshot()).toEqual({ closed: true });
+    expect(t.sessionStorage.getItem(slot)).toBeNull();
+  });
+
+  it('denies access immediately when the current decision loses authority', async () => {
+    const t = tab();
+    t.provider.edit(resource, 'private');
+    await flushUntil(() => !!t.provider.snapshot().admission);
+    const active = t.provider.snapshot().admission!;
+    t.deps.isCurrent.mockReturnValue(false);
+    expect(active.options.authorization(grant.scope, grant.credential)).toEqual({ status: 'unavailable' });
+    await expect(active.streamQuestion('private', 'en', new AbortController().signal))
+      .rejects.toThrow('Listing Q&A unavailable');
+    expect(t.deps.stream).not.toHaveBeenCalled();
+  });
+
+  it('fences old revalidations, aborts a pending stream and never extends a shortened deadline', async () => {
+    vi.useFakeTimers();
+    const t = tab();
+    t.provider.edit(resource, 'private');
+    await flushUntil(() => !!t.provider.snapshot().admission);
+    const initial = t.provider.snapshot().admission!;
+    const stream = deferred<Awaited<ReturnType<ListingAdmissionDependencies['stream']>>>();
+    t.deps.stream.mockImplementationOnce(() => stream.promise);
+    const asking = initial.streamQuestion('private', 'en', new AbortController().signal);
+    const refused = expect(asking).rejects.toThrow('Listing Q&A unavailable');
+    const old = deferred<typeof grant>();
+    t.deps.revalidate.mockImplementationOnce(() => old.promise);
+    t.invalidate();
+    expect(t.deps.stream.mock.calls[0][4].aborted).toBe(true);
+    expect(initial.options.authorization(grant.scope, grant.credential).status).toBe('unavailable');
+    const shortened = { ...grant, expiresAt: now + 300 };
+    t.deps.revalidate.mockResolvedValueOnce(shortened);
+    t.invalidate();
+    await flushUntil(() => !!t.provider.snapshot().admission);
+    const refreshed = t.provider.snapshot().admission!;
+    expect(refreshed).not.toBe(initial);
+    expect(refreshed.options.authorization(grant.scope, grant.credential)).toEqual(shortened);
+    old.resolve(grant);
+    stream.resolve({ outcome: 'retrieval_unavailable' });
+    await refused;
+    expect(t.provider.snapshot().admission).toBe(refreshed);
+    t.invalidate();
+    await flushUntil(() => t.deps.revalidate.mock.calls.length === 4);
+    expect(t.provider.snapshot().admission).toBeUndefined();
+    t.deps.now.mockReturnValue(now + 300);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(t.sessionStorage.getItem(slot)).toBeNull();
+    expect([...initial.key]).toEqual(Array(32).fill(0));
+  });
+
+  it('clears only the matching sealed slot on authoritative revocation', async () => {
+    const t = tab();
+    t.provider.edit(resource, 'private');
+    await flushUntil(() => !!t.provider.snapshot().admission);
+    const initial = t.provider.snapshot().admission!;
+    t.deps.revalidate.mockResolvedValueOnce({ ...grant, credential: 'cc'.repeat(32), status: 'revoked' });
+    t.invalidate();
+    await flushUntil(() => t.deps.revalidate.mock.calls.length === 2);
+    expect(t.sessionStorage.getItem(slot)).toBeTruthy();
+    t.deps.revalidate.mockResolvedValueOnce({ ...grant, status: 'revoked' });
+    t.invalidate();
+    await flushUntil(() => t.sessionStorage.getItem(slot) === null);
+    expect(t.provider.snapshot().admission).toBeUndefined();
+    expect([...initial.key]).toEqual(Array(32).fill(0));
+    expect(t.sessionStorage.entries.size).toBe(1);
+  });
+});
