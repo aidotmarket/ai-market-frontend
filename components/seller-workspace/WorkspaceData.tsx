@@ -322,9 +322,11 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
           return;
         }
         const draftFailure = listingDraftError(failure);
-        const fallback = afterUpload && !amendment
-          ? 'Your sample choice could not be saved. Select the sample if needed, then upload the local copy again to retry.'
-          : 'Your sample choice could not be saved. Your last saved choice was restored and the uploaded copy remains private. Choose the sample again to retry.';
+        const fallback = amendment
+          ? 'Your sample choice could not be saved. Your last saved choice was restored and the uploaded copy remains private. Choose the sample again to retry.'
+          : afterUpload
+            ? 'Your sample choice could not be saved. Select the sample if needed, then upload the local copy again to retry.'
+            : 'Your sample choice could not be saved. Your last saved choice was restored. Clear the checkbox again to retry.';
         setSampleAlreadyPublished(!amendment && (draftFailure?.alreadyPublished ?? false));
         rollbackSampleIndices();
         setSampleError(amendment ? sampleAmendmentError(failure, fallback) : draftFailure?.message ?? fallback);
@@ -368,10 +370,10 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
   const persistableSampleIndices = (indices: number[], uploadedIndex?: number) => indices.filter(index =>
     index === uploadedIndex || sampleRowsRef.current[index]?.uploaded ||
     (amendment && confirmedSampleIndices.current.includes(index)));
-  const saveAmendmentSelection = (indices: number[]) => {
-    if (amendment) setSampleOperationBusy(true);
+  const saveToggledSampleSelection = (indices: number[]) => {
+    setSampleOperationBusy(true);
     void saveSampleIndices(persistableSampleIndices(indices))
-      .catch(() => undefined).finally(() => { if (amendment) setSampleOperationBusy(false); });
+      .catch(() => undefined).finally(() => setSampleOperationBusy(false));
   };
   const toggleSample=(index:number)=>{
     if (sampleBusyRef.current) return;
@@ -379,7 +381,7 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
     if(active){
       const next=sampleIndicesRef.current.filter(value=>value!==index);
       sampleIndicesRef.current=next;setSampleIndices(next);
-      saveAmendmentSelection(next);
+      saveToggledSampleSelection(next);
       return;
     }
     const item=initialSelection![index];
@@ -391,7 +393,7 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
     const next=[...sampleIndicesRef.current,index].sort((a,b)=>a-b);sampleIndicesRef.current=next;
     setSampleError(null);setSampleIndices(next);
     if (amendment && (sampleRowsRef.current[index]?.uploaded || confirmedSampleIndices.current.includes(index))) {
-      saveAmendmentSelection(next);
+      saveToggledSampleSelection(next);
     } else {
       setSampleRows(rows=>({...rows,[index]:{progress:0,uploaded:false,error:null}}));
     }
@@ -401,7 +403,7 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
     if(uploadEpoch===undefined || sampleBusyRef.current || !sampleIndicesRef.current.includes(index))return;
     const previouslySaved = !!sampleRowsRef.current[index]?.uploaded;
     setSampleOperationBusy(true);
-    setSampleError(null);
+    if (!amendment) setSampleError(null);
     setSampleRows(rows=>({...rows,[index]:{progress:0,uploaded:false,error:null}}));
     let uploadConfirmed = false;
     try{
@@ -422,7 +424,10 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
       if (!amendment && saved && mounted.current && sourceVersionRef.current===uploadEpoch) markUploaded();
     }catch(failure){
       if(!mounted.current||sourceVersionRef.current!==uploadEpoch)return;
-      if (failure instanceof Error && failure.message === 'sample_selection_save_failed') return;
+      if (failure instanceof Error && failure.message === 'sample_selection_save_failed') {
+        if (!amendment) setSampleRows(rows=>rows[index] ? {...rows,[index]:{...rows[index],progress:0}} : rows);
+        return;
+      }
       const response = axios.isAxiosError(failure) ? failure.response : undefined;
       const detail = response?.data?.detail;
       const refusal = sampleUploadRefusal(detail);

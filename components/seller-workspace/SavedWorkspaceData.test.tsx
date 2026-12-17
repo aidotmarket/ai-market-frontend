@@ -4,6 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { SellerWorkspaceConnection } from '@/api/sellerWorkspace';
 import SavedWorkspaceData from './SavedWorkspaceData';
 import SavedListingEditor from './SavedListingEditor';
+import { WorkspaceData } from './WorkspaceData';
 import {createStandardSelection} from '@/api/listingLicenses';
 import {DraftNotLoadedError,resetSellerListingDraftOwnerForTests,SellerListingDraftProvider,useSellerListingDraft,useSellerListingDraftStatus} from './SellerListingDraftStore';
 const api = vi.hoisted(() => ({readListingSource:vi.fn(), saveListingSource:vi.fn(), listWorkspaceObjects:vi.fn(),readListingDraft:vi.fn(),saveListingDraft:vi.fn(),
@@ -305,7 +306,10 @@ it.each([false,true])('shows a failed draft PUT and permits re-upload (replaceme
     sample_decision:replacement?'member_files':'none',sample_object_indices:replacement?[0]:[]},updated_at:'2026-09-18T12:00:00Z'};
   const success='Uploaded and saved for review.';
   api.readListingSource.mockResolvedValue({version:2,content,connection_current:true});api.readListingDraft.mockResolvedValue(draft);
-  api.uploadWorkspaceSample.mockResolvedValue({index:0,size:42,sha256:'a'.repeat(64),binding:'size_only'});
+  api.uploadWorkspaceSample.mockImplementation(async (_connection,_version,_index,_file,_key,onProgress)=>{
+    onProgress(42,42);
+    return {index:0,size:42,sha256:'a'.repeat(64),binding:'size_only'};
+  });
   let failSave!:(failure:Error)=>void;
   api.saveListingDraft.mockImplementationOnce(()=>new Promise((_resolve,reject)=>{failSave=reject;}))
     .mockImplementationOnce(async saved=>({...draft,version:5,content:saved}));
@@ -317,9 +321,11 @@ it.each([false,true])('shows a failed draft PUT and permits re-upload (replaceme
   upload();
   expect(screen.queryByText(success)).toBeNull();
   await waitFor(()=>expect(api.saveListingDraft).toHaveBeenCalledOnce());
+  expect(screen.getByRole('progressbar',{name:/Upload progress example.csv/}).getAttribute('value')).toBe('100');
   expect(screen.queryByText(success)).toBeNull();
   await act(async()=>failSave(new Error('network')));
-  expect(screen.getByRole('alert').textContent).toContain('upload the local copy again to retry');
+  expect(screen.getByRole('alert').textContent).toBe('Your sample choice could not be saved. Select the sample if needed, then upload the local copy again to retry.');
+  expect(screen.queryByRole('progressbar',{name:/Upload progress example.csv/})).toBeNull();
   expect(screen.queryByText(success)).toBeNull();
   expect(tick.disabled).toBe(false);
   expect(tick.checked).toBe(replacement);
@@ -385,6 +391,64 @@ it('blocks sample callbacks across rows through the upload and draft PUT',async(
   fireEvent.click(firstTick);
   await waitFor(()=>expect(api.saveListingDraft).toHaveBeenCalledTimes(2));
   expect(api.saveListingDraft.mock.calls[1].slice(0,2)).toEqual([draft.content,5]);
+});
+it.each([true,false])('blocks cross-row callbacks through an untick PUT (success: %s)',async succeeds=>{
+  const second={...object,key:'data/second.csv',etag:'second'};
+  const sourceContent={...content,version_mode:'current' as const,objects:[...content.objects,{key:second.key,version_id:null,etag:second.etag,size:42}]};
+  const draft={draft_id:'same-draft',version:4,content:{brief:'brief',title:'Offer',description:'Description',category:'Retail',tags:'retail',price:'25',license:'Research',sample_decision:'member_files',sample_object_indices:[0]},updated_at:'2026-09-18T12:00:00Z'};
+  const unticked={...draft.content,sample_decision:'none',sample_object_indices:[]};
+  api.readListingDraft.mockResolvedValue(draft);
+  api.listWorkspaceObjects.mockResolvedValue({objects:[object,second],next_cursor:null});
+  let settleUntick!:()=>void;
+  const untickSave=new Promise((resolve,reject)=>{
+    settleUntick=()=>succeeds ? resolve({...draft,version:5,content:unticked}) : reject(new Error('network'));
+  });
+  api.saveListingDraft.mockReturnValueOnce(untickSave)
+    .mockImplementationOnce(async (saved,version)=>({...draft,version:version+1,content:saved}));
+  api.uploadWorkspaceSample.mockResolvedValue({index:1,size:42,sha256:'a'.repeat(64),binding:'size_only'});
+  let onUntickSave:(()=>void)|undefined;
+  function Data(){
+    const {loaded,sampleIndices,saveSamples}=useSellerListingDraft();
+    return <WorkspaceData enabled connections={[connection]} savedSource={{version:2,content:sourceContent,connection_current:true}}
+      sampleFilesAvailable={loaded} initialSampleIndices={sampleIndices} onSaveSampleSelection={indices=>{
+        onUntickSave?.();
+        return saveSamples(indices);
+      }}/>;
+  }
+  render(<SellerListingDraftProvider enabled sampleCapability><Data/></SellerListingDraftProvider>);
+  const firstTick=await screen.findByRole<HTMLInputElement>('checkbox',{name:/Offer example.csv.*free sample/});
+  const secondTick=screen.getByRole<HTMLInputElement>('checkbox',{name:/Offer second.csv.*free sample/});
+  fireEvent.click(secondTick);
+  const file=new File([new Uint8Array(42)],'second.csv');
+  const uploadSecond=(input:HTMLInputElement)=>fireEvent.change(input,{target:{files:[file]}});
+  const secondUpload=screen.getByLabelText<HTMLInputElement>(/Upload sample second.csv/);
+  onUntickSave=()=>{
+    expect(secondUpload.disabled).toBe(false);
+    uploadSecond(secondUpload);
+  };
+  fireEvent.click(firstTick);
+  onUntickSave=undefined;
+  expect(api.uploadWorkspaceSample).not.toHaveBeenCalled();
+  await waitFor(()=>expect(api.saveListingDraft).toHaveBeenCalledExactlyOnceWith(unticked,4,expect.any(String)));
+  expect([firstTick,secondTick,secondUpload].every(control=>control.disabled)).toBe(true);
+  fireEvent.click(secondTick);
+  uploadSecond(secondUpload);
+  expect(secondTick.checked).toBe(true);
+  expect(api.uploadWorkspaceSample).not.toHaveBeenCalled();
+  await act(async()=>settleUntick());
+  expect([firstTick,secondTick].every(control=>!control.disabled)).toBe(true);
+  expect(firstTick.checked).toBe(!succeeds);
+  expect(secondTick.checked).toBe(false);
+  if(!succeeds) expect(screen.getByRole('alert').textContent).toBe('Your sample choice could not be saved. Your last saved choice was restored. Clear the checkbox again to retry.');
+  fireEvent.click(secondTick);
+  uploadSecond(screen.getByLabelText<HTMLInputElement>(/Upload sample second.csv/));
+  await waitFor(()=>expect(api.saveListingDraft).toHaveBeenCalledTimes(2));
+  expect(api.uploadWorkspaceSample).toHaveBeenCalledExactlyOnceWith(connection.id,2,1,file,'sample-key',expect.any(Function),undefined);
+  expect(api.saveListingDraft.mock.calls[1]).toEqual([
+    {...draft.content,sample_object_indices:succeeds?[1]:[0,1]},succeeds?5:4,expect.any(String),
+  ]);
+  expect(screen.getAllByText('Uploaded and saved for review.')).toHaveLength(succeeds?1:2);
+  expect(screen.queryByRole('alert')).toBeNull();
 });
 it('fences an upload completion when a source save advances the transaction epoch',async()=>{
   const second={...object,key:'data/second.csv',etag:'second'};
