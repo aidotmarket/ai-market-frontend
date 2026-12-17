@@ -591,6 +591,100 @@ describe('marketplace document owner and HTTP admission', () => {
     },
   );
 
+  it.each(['return', 'route change', 'account change', 'owner change'] as const)(
+    'bounds repeated clock loss during sealed widget reopening before %s', async next => {
+      const h = httpListing({ withDocumentOwner: true });
+      const { provider, win, current } = h.original;
+      const publications: ListingAdmission[] = [];
+      let loseClock = false;
+      const view = render(h.listing(h.original));
+      await screen.findByRole('textbox', { name: 'Your question' });
+      const slot = `ai-market:continuity:${h.scope.flowId}`;
+      const admitted = ['clock', 'visit', 'checkpoint', 'revalidate'];
+
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      // The controller has authenticated and decrypted the readback. Move the wall
+      // clock before the widget's layout effect opens that publication.
+      const unsubscribe = provider.subscribe(() => {
+        const admission = provider.snapshot().admission;
+        if (!admission) return;
+        publications.push(admission);
+        if (loseClock) h.clock.wall += 100;
+      });
+      try {
+        await act(async () => edit(first));
+        edit(independent);
+        const initial = provider.snapshot().admission!;
+        const sealed = sessionStorage.getItem(slot);
+        expect(sealed).not.toBeNull();
+        expect(h.snapshot().draft.question).toBe(independent);
+
+        loseClock = true;
+        await lifecycle('focus', win);
+        expect(h.endpoints()).toEqual([...admitted, 'restore']);
+        expect(question()).toBe('');
+        await act(async () => vi.advanceTimersByTimeAsync(0));
+        expect(h.endpoints()).toEqual([...admitted, 'restore', 'restore']);
+        expect(publications).toHaveLength(3);
+        await act(async () => vi.advanceTimersByTimeAsync(5));
+        const bounded = [...admitted, 'restore', 'restore'];
+        expect(h.endpoints()).toEqual(bounded);
+        expect(provider.snapshot().admission).toBeUndefined();
+        expect(question()).toBe('');
+        expect(publications[0]).toBe(initial);
+        for (const admission of publications) {
+          expect(admission.key.every(byte => byte === 0)).toBe(true);
+          expect(admission.options.authorization(h.scope, h.authorization.credential)).toEqual({ status: 'unavailable' });
+        }
+        expect(sessionStorage.getItem(slot)).toBe(sealed);
+
+        loseClock = false;
+        if (next === 'return') {
+          const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+          await lifecycle('visibilitychange', current);
+          expect(h.endpoints()).toEqual(bounded);
+          visibility.mockReturnValue('visible');
+          await lifecycle('visibilitychange', current);
+          expect(h.endpoints()).toEqual([...bounded, 'restore']);
+          expect(question()).toBe(independent);
+          expect(provider.snapshot().admission).toBeDefined();
+          expect(publications).toHaveLength(4);
+        } else {
+          const late = deferred<Response>();
+          h.held.set('restore', late.promise);
+          await lifecycle('focus', win);
+          expect(h.endpoints()).toEqual([...bounded, 'restore']);
+          const signal = h.fetcher.mock.calls.at(-1)?.[1]?.signal;
+          if (next === 'route change') {
+            route('/listings');
+            await lifecycle('popstate', win);
+            view.rerender(h.listing(h.original));
+          } else if (next === 'account change') {
+            act(() => auth(buyer));
+          } else {
+            h.setAuthority('restore', undefined, false);
+            act(() => advanceAuthSessionOwner(false));
+          }
+          expect(signal?.aborted).toBe(true);
+          await act(async () => late.resolve(h.restore()));
+          await act(async () => vi.advanceTimersByTimeAsync(100));
+          expect(provider.snapshot().admission).toBeUndefined();
+          expect(publications).toHaveLength(3);
+          expect(h.endpoints()).toEqual([...bounded, 'restore']);
+        }
+        expect(sessionStorage.getItem(slot)).toBe(sealed);
+        expect(h.returnRequests).toEqual([]);
+        expect(h.f.adapter.prepare).not.toHaveBeenCalled();
+        expect(screen.queryByRole('button', { name: copy.sendSeller })).toBeNull();
+        expect(router.push).not.toHaveBeenCalled();
+      } finally {
+        unsubscribe();
+        await h.close();
+        vi.useRealTimers();
+      }
+    },
+  );
+
   it('fences hidden tabs, mismatched resources, route visits, account switches and disposal', async () => {
     const h = httpListing({ withDocumentOwner: true });
     try {
