@@ -240,7 +240,17 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
         return value;
       }
     } catch { /* The clock owner is unavailable. */ }
-    if (marketplaceOwner && advanceClock && view.admission) suspend();
+    if (marketplaceOwner && advanceClock && view.admission) {
+      const expected = origin;
+      suspend();
+      if (deps.clock && expected && sealed && !stopped) {
+        // The clock loss can cancel the expiry timer from inside a checkpoint operation.
+        // Let that operation unwind before restoring with a fresh server sample.
+        timer = setTimeout(() => {
+          if (origin === expected && !request && !returnUnresolved()) void resume(expected);
+        }, 0);
+      }
+    }
     if (advanceClock && !deps.clock) clockFailed = true;
     return undefined;
   }
@@ -594,9 +604,12 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
         const current = () => !documentRetired && invalidatedLaunch !== prepared && journalCurrent(preparedRaw);
         if (returnRequest !== controller || controller.signal.aborted || !current()) return;
         const launchTime = time();
-        if (launchTime !== undefined && launchTime < receipt.expiresAt && launchTime < deadline
-          && returnAllowed(expected, prepared, 'prepare') && !controller.signal.aborted
-          && exactReturnSelection(expected, grant, intent) && current()) launch(receipt, current);
+        if (launchTime === undefined || launchTime >= receipt.expiresAt || launchTime >= deadline
+          || !returnAllowed(expected, prepared, 'prepare') || controller.signal.aborted
+          || !exactReturnSelection(expected, grant, intent) || !current()) return;
+        const commitTime = time();
+        if (commitTime !== undefined && commitTime < receipt.expiresAt && commitTime < deadline
+          && returnRequest === controller && !controller.signal.aborted) launch(receipt, current);
       } catch { /* The same operation remains available for cancellation. */ }
       finally {
         if (returnRequest === controller) returnRequest = undefined;

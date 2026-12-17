@@ -541,6 +541,56 @@ describe('marketplace document owner and HTTP admission', () => {
     } finally { await h.close(); }
   });
 
+  it.each(['clock divergence', 'aged sample', 'expired flow', 'ineligible owner', 'retired document'] as const)(
+    'handles %s detected during an edit before the expiry timer runs', async timing => {
+      vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+      useAuthStore.setState({ isLoading: false });
+      const h = httpListing({ withDocumentOwner: true });
+      try {
+        render(h.listing(h.original));
+        await screen.findByRole('textbox', { name: 'Your question' });
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+        await act(async () => edit(first));
+        expect(question()).toBe(first);
+        const { provider } = h.original;
+        const initial = provider.snapshot().admission!;
+        const slot = `ai-market:continuity:${h.scope.flowId}`;
+        const sealed = sessionStorage.getItem(slot);
+        expect(sealed).not.toBeNull();
+        expect(h.endpoints()).toEqual(['clock', 'visit', 'checkpoint', 'revalidate']);
+
+        // Move the browser clocks independently of the queued expiry timer.
+        if (timing === 'expired flow' || timing === 'aged sample') {
+          h.clock.monotonic = h.clock.wall = timing === 'expired flow' ? 60_000 : 55_000;
+        } else {
+          h.clock.wall = 100;
+        }
+        act(() => edit(independent));
+        expect(provider.snapshot().admission).toBeUndefined();
+        expect(initial.key.every(byte => byte === 0)).toBe(true);
+        expect(sessionStorage.getItem(slot)).toBe(sealed);
+
+        if (timing === 'ineligible owner') h.setAuthority('restore', undefined, false);
+        if (timing === 'retired document') act(() => provider.dispose());
+        await act(async () => vi.advanceTimersByTimeAsync(0));
+
+        const recovers = timing === 'clock divergence' || timing === 'aged sample';
+        const attempts = recovers || timing === 'expired flow' ? ['restore'] : [];
+        expect(h.endpoints()).toEqual(['clock', 'visit', 'checkpoint', 'revalidate', ...attempts]);
+        if (recovers) expect(provider.snapshot().admission).toBeDefined();
+        else expect(provider.snapshot().admission).toBeUndefined();
+        expect(question()).toBe(recovers ? first : '');
+        expect(sessionStorage.getItem(slot)).toBe(sealed);
+        expect(screen.queryByRole('button', { name: copy.sendSeller })).toBeNull();
+        expect(screen.queryByText(copy.sellerDraft)).toBeNull();
+        expect(router.push).not.toHaveBeenCalled();
+      } finally {
+        await h.close();
+        vi.useRealTimers();
+      }
+    },
+  );
+
   it('fences hidden tabs, mismatched resources, route visits, account switches and disposal', async () => {
     const h = httpListing({ withDocumentOwner: true });
     try {
@@ -855,21 +905,39 @@ describe('HTTP listing return navigation', () => {
     } finally { await h.close(); }
   });
 
-  it.each(['expires', 'loses clock assurance'] as const)(
-    'keeps the seal and allows cancellation when preparation %s during the journal write', async timing => {
+  it.each([
+    { event: 'expiry', during: 'journal write' },
+    { event: 'clock loss', during: 'journal write' },
+    { event: 'expiry', during: 'final sealed read' },
+  ] as const)(
+    'keeps the seal and allows cancellation after $event during the $during', async ({ event, during }) => {
+      useAuthStore.setState({ isLoading: false });
       vi.useFakeTimers({ toFake: ['Date'] });
       const h = httpListing();
-      const cutoff = timing === 'expires' ? 100_600 : 110_000;
+      const cutoff = event === 'expiry' ? 100_600 : 110_000;
       const slot = `ai-market:continuity:${h.scope.flowId}`;
       try {
         await h.admit();
         const sealed = sessionStorage.getItem(slot);
         expect(sealed).not.toBeNull();
+        let prepared = false;
+        let sealedReads = 0;
+        const getItem = Storage.prototype.getItem;
+        vi.spyOn(Storage.prototype, 'getItem').mockImplementation(function (this: Storage, name) {
+          const value = getItem.call(this, name);
+          if (prepared && name === slot && during === 'final sealed read' && ++sealedReads === 2) {
+            // The first read opens the checkpoint. The second verifies the selection's sealed revision.
+            vi.setSystemTime(Date.now() + 200);
+          }
+          return value;
+        });
         const setItem = Storage.prototype.setItem;
         vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, name, value) {
           setItem.call(this, name, value);
           if (name === LISTING_RETURN_JOURNAL && JSON.parse(value).phase === 'prepared') {
-            if (timing === 'loses clock assurance') {
+            prepared = true;
+            if (during !== 'journal write') return;
+            if (event === 'clock loss') {
               const monotonic = h.original.win.performance.now();
               vi.spyOn(h.original.win.performance, 'now').mockReturnValueOnce(monotonic);
             }
@@ -879,6 +947,7 @@ describe('HTTP listing return navigation', () => {
         h.setFloor(1);
         h.held.set('prepare', Promise.resolve(h.receipt('prepare', 'c1'.repeat(32), cutoff)));
         await chooseHttpReturn('login');
+        if (during === 'final sealed read') expect(sealedReads).toBe(2);
         expect(router.push).not.toHaveBeenCalled();
         expect(sessionStorage.getItem(slot)).toBe(sealed);
         expect(JSON.parse(sessionStorage.getItem(LISTING_RETURN_JOURNAL)!)).toMatchObject({
@@ -890,6 +959,8 @@ describe('HTTP listing return navigation', () => {
         expect(h.returnRequests[1].init.body).toBe(h.returnRequests[0].init.body);
         expect(question()).toBe(first);
         expect(sessionStorage.getItem(slot)).toBe(sealed);
+        expect(screen.queryByRole('button', { name: copy.sendSeller })).toBeNull();
+        expect(router.push).not.toHaveBeenCalled();
       } finally {
         await h.close();
         vi.useRealTimers();
