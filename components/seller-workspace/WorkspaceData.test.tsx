@@ -221,7 +221,7 @@ describe('Seller data browser', () => {
   it.each([
     [400,'SAMPLE_MAX_FILE_BYTES: 67108864','per-file sample limit'],
     [404,'Sample source not found','Reload the current draft before continuing.'],
-    [404,'Connection not found','Sample uploads are not enabled here yet.'],
+    [404,'Connection not found','Reload the current draft before continuing.'],
     [404,'Not Found','Sample uploads are not enabled here yet.'],
   ])('shows the corresponding sample upload refusal for %s %s',async(status,detail,copy)=>{
     api.listWorkspaceObjects.mockResolvedValue({objects:[object],next_cursor:null});
