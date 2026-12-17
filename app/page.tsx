@@ -54,7 +54,7 @@ const LANDING_JSONLD = [
     name: 'ai.market',
     url: 'https://ai.market',
     description: marketplaceSummary,
-    sameAs: ['https://github.com/maxrobbins'],
+    sameAs: ['https://github.com/aidotmarket'],
   },
   {
     '@context': 'https://schema.org',

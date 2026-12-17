@@ -73,6 +73,7 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
     : getListingAvailability(listing).kind === 'public-source-reference' ? listing.description?.slice(0, 200) || ''
     : listing.short_description || listing.description?.slice(0, 200) || '';
   const descriptionMetadata = description === undefined ? {} : { description };
+  const ogImage = listing.share_card_url || '/og/home.png';
 
   return {
     title,
@@ -84,11 +85,13 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
       url: `https://ai.market/listings/${listing.slug}`,
       type: 'website',
       siteName: 'ai.market',
+      images: [{ url: ogImage, width: 1200, height: 630, alt: title }],
     },
     twitter: {
       card: 'summary_large_image',
       title,
       ...descriptionMetadata,
+      images: [ogImage],
     },
     robots:
       listing.noindex

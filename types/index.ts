@@ -286,6 +286,7 @@ export interface ListingListItem extends GeneratedSampleFields {
   purchase_hold_reason?: string | null;
   id: string;
   slug: string;
+  share_card_url?: string | null;
   title: string;
   short_description: string | null;
   summary?: string | null;
@@ -311,6 +312,7 @@ export interface ListingPublicListItem extends GeneratedSampleFields {
   public_reference?: PublicSourceReference | null;
   id: string;
   slug: string;
+  share_card_url?: string | null;
   title: string;
   short_description: string | null;
   summary?: string | null;
@@ -433,6 +435,7 @@ export interface ListingDetail extends GeneratedSampleFields {
   approved_presentation?: import('@/lib/publicPresentation').PublicPresentation;
   id: string;
   slug: string;
+  share_card_url?: string | null;
   title: string;
   description: string;
   description_html?: string | null;
