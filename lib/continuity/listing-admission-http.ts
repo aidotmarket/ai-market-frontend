@@ -1,6 +1,6 @@
 import { scopeMatches, type CheckpointOptions } from './checkpoint';
 import type { AnonymousAllAILocale } from '@/lib/i18n/anonymous-allai';
-import type { ListingQuestionResponse, ListingScope } from './listing';
+import type { ListingQuestionResponse, ListingQuestionSelection, ListingScope } from './listing';
 
 export type ListingInitialGrant = Extract<ReturnType<CheckpointOptions['authorization']>, { status: 'active' }>
   & { scope: ListingScope; accountId: null };
@@ -10,6 +10,8 @@ export type ListingAdmissionSelector = Readonly<{ admissionId: string; listingId
 export const canonicalUUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const uuid4 = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const hex = /^[a-f0-9]{64}$/;
+const listingDestination = /^\/listings\/[a-zA-Z0-9](?:[a-zA-Z0-9._~-]*[a-zA-Z0-9])?$/;
+const maxReturnRevision = 99_999_999_999_999;
 const lifetime = 60 * 60 * 1000;
 const requestTimeout = 10_000;
 const maxJsonBytes = 4096;
@@ -17,6 +19,14 @@ const maxQuestionBytes = 64 * 1024;
 export const LISTING_TURN_TIMEOUT_MS = 45_000;
 type ReadbackSelector = Readonly<{ flowId: string; listingId: string; destination: string }>;
 type QuestionSelector = ReadbackSelector & { question: string; locale: AnonymousAllAILocale };
+export type ListingReturnOperation = ReadbackSelector & Readonly<{
+  requestId: string;
+  previousAttemptId: string | null;
+  entry: 'login' | 'register';
+  revision: number;
+  selection: Readonly<ListingQuestionSelection>;
+}>;
+export type ListingReturnReceipt = Readonly<{ attemptId: string; expiresAt: number }>;
 
 export function httpsOrigin(value: string) {
   try {
@@ -60,7 +70,8 @@ function parseKey(key: unknown) {
 }
 
 async function post(fetcher: typeof fetch, url: string, signal: AbortSignal,
-  selector?: ListingAdmissionSelector | ReadbackSelector | QuestionSelector, credential?: string, attemptId?: string) {
+  selector?: ListingAdmissionSelector | ReadbackSelector | QuestionSelector | ListingReturnOperation,
+  credential?: string, attemptId?: string) {
   signal.throwIfAborted();
   const body = selector && JSON.stringify(selector);
   if (body && new TextEncoder().encode(body).length > (attemptId ? maxQuestionBytes : maxJsonBytes)) return;
@@ -216,6 +227,82 @@ export async function readListingClock(fetcher: typeof fetch, origin: string, pa
 }
 
 export type ListingReadbackFence = Pick<ListingInitialGrant, 'scope' | 'startedAt' | 'expiresAt'>;
+
+export function validListingReturnOperation(value: unknown): value is ListingReturnOperation {
+  if (!exact(value, ['flowId', 'listingId', 'destination', 'requestId', 'previousAttemptId', 'entry', 'revision', 'selection'])
+    || !matches(value.flowId, uuid4) || !matches(value.listingId, canonicalUUID)
+    || !matches(value.requestId, canonicalUUID) || !matches(value.destination, listingDestination)
+    || (value.previousAttemptId !== null && !matches(value.previousAttemptId, hex))
+    || (value.entry !== 'login' && value.entry !== 'register') || !integer(value.revision)
+    || value.revision < 1 || value.revision > maxReturnRevision) return false;
+  const { selection } = value;
+  const position = exact(selection, ['kind', 'ordinal']) && selection.kind === 'turn' ? selection.ordinal
+    : exact(selection, ['kind', 'draftRevision']) && selection.kind === 'draft' ? selection.draftRevision : undefined;
+  return integer(position) && position > 0 && position <= value.revision;
+}
+
+export function listingReturnMatchesFence(operation: ListingReturnOperation, fence: ListingReadbackFence) {
+  return fence.scope.kind === 'listing' && fence.scope.generation === '1' && matches(fence.scope.visitId, hex)
+    && operation.flowId === fence.scope.flowId && operation.listingId === fence.scope.resourceId
+    && operation.destination === fence.scope.destination
+    && integer(fence.startedAt) && integer(fence.expiresAt) && fence.expiresAt > fence.startedAt
+    && fence.expiresAt - fence.startedAt <= lifetime;
+}
+
+export function validListingReturnReceipt(value: unknown, operation: ListingReturnOperation, startedAt: number, cutoff: number):
+  value is ListingReturnReceipt {
+  return exact(value, ['attemptId', 'expiresAt']) && matches(value.attemptId, hex)
+    && value.attemptId !== operation.previousAttemptId && integer(value.expiresAt)
+    && value.expiresAt > startedAt && value.expiresAt <= cutoff;
+}
+
+type ListingReturnRequestOptions = {
+  monotonicNow: () => number;
+  authorizationTime: () => number | undefined;
+  preparedReceipt?: ListingReturnReceipt;
+};
+
+/** Callers supply the qualified server clock and the exact operation saved in the tab journal. */
+export async function listingReturnRequest(fetcher: typeof fetch, origin: string, action: 'prepare' | 'cancel',
+  operation: ListingReturnOperation, fence: ListingReadbackFence, credential: string, parent: AbortSignal,
+  { monotonicNow, authorizationTime, preparedReceipt }: ListingReturnRequestOptions) {
+  if (!httpsOrigin(origin) || !matches(credential, hex) || (action !== 'prepare' && action !== 'cancel')
+    || !validListingReturnOperation(operation) || !listingReturnMatchesFence(operation, fence)) return;
+  const { startedAt, expiresAt } = fence;
+  if (preparedReceipt && (action !== 'cancel' || !validListingReturnReceipt(preparedReceipt, operation, startedAt, expiresAt))) return;
+  const expectedAttempt = preparedReceipt?.attemptId;
+  const cutoff = preparedReceipt?.expiresAt ?? expiresAt;
+  const { flowId, listingId, destination, requestId, previousAttemptId, entry, revision, selection } = operation;
+  const payload = {
+    flowId, listingId, destination, requestId, previousAttemptId, entry, revision,
+    selection: selection.kind === 'turn' ? { kind: 'turn', ordinal: selection.ordinal }
+      : { kind: 'draft', draftRevision: selection.draftRevision },
+  } satisfies ListingReturnOperation;
+  try {
+    if (parent.aborted) return;
+    const started = monotonicNow();
+    const before = authorizationTime();
+    if (!Number.isFinite(started) || started < 0 || before === undefined
+      || !Number.isFinite(before) || before < startedAt || before >= expiresAt) return;
+    const receipt = await boundedRequest(async signal => {
+      const response = await post(fetcher, origin + '/listing-continuity/return/' + action, signal, payload, credential);
+      if (signal.aborted) {
+        void response?.body?.cancel().catch(() => undefined);
+        signal.throwIfAborted();
+      }
+      const value = await readJson(response, signal);
+      if (!validListingReturnReceipt(value, payload, startedAt, cutoff)
+        || (expectedAttempt !== undefined && value.attemptId !== expectedAttempt)) return;
+      const now = authorizationTime();
+      const elapsed = monotonicNow() - started;
+      signal.throwIfAborted();
+      // Cancellation can acknowledge an expired reservation while the flow is still live.
+      if (now !== undefined && now >= before && now < (action === 'prepare' ? value.expiresAt : expiresAt)
+        && elapsed >= 0 && elapsed < requestTimeout) return value;
+    }, parent);
+    if (!parent.aborted) return receipt;
+  } catch { /* The same persisted operation can be canceled after an uncertain result. */ }
+}
 
 export async function readListingCheckpoint(fetcher: typeof fetch, origin: string, operation: 'restore' | 'revalidate',
   fence: ListingReadbackFence, credential: string, parent: AbortSignal) {
