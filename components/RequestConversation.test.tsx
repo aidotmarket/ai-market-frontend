@@ -174,12 +174,22 @@ describe('private request conversation', () => {
     await screen.findByText(/We could not confirm/); expect(screen.queryByText('Approved safe text')).toBeNull();
     expect(screen.getByRole('textbox')).toHaveProperty('value', 'Private original draft');
   });
-  it.each(['held', 'clarification_requested', 'refused', 'unusable'])('shows completed %s nondelivery, drops the original and allows a distinct new command', async state => {
+  it.each(['held', 'clarification_requested', 'refused', 'unusable'])('shows completed %s nondelivery, preserves the draft for revision and allows a distinct new command', async state => {
     mocks.send.mockImplementation((_r, c) => Promise.resolve(result(c, state)));
     await mount(); await select(); write('First original'); await screen.findByText(/^Message not sent/);
-    expect(screen.getByRole('textbox')).toHaveProperty('value', ''); expect(screen.queryByText('Approved safe text')).toBeNull();
+    expect(screen.getByRole('textbox')).toHaveProperty('value', 'First original'); expect(screen.queryByText('Approved safe text')).toBeNull();
     write('Second original'); await waitFor(() => expect(mocks.send).toHaveBeenCalledTimes(2));
     expect(mocks.send.mock.calls[1][1].client_message_nonce).not.toBe(mocks.send.mock.calls[0][1].client_message_nonce);
+  });
+  it('renders human-readable price and timeline context instead of raw UUID when responseSummaries are provided', async () => {
+    render(
+      <RequestConversation
+        requestId="request"
+        requestStatus="responses_received"
+        responseSummaries={{ one: { price: 1500, timeline: '7 days', status: 'submitted' } }}
+      />
+    );
+    await screen.findByRole('option', { name: 'Response 1 · $1,500 · 7 days · submitted' });
   });
   it.each(['processing', 'processing_failed', 'unknown'])('keeps %s separate from sent and retains local draft only', async state => {
     mocks.send.mockImplementation((_r, c) => Promise.resolve(result(c, state)));
