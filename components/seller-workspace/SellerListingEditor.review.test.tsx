@@ -150,8 +150,10 @@ it('retains the backed copy and requires confirmed upload for a connector propos
     };
   }));
 
-  render(<SampleAmendmentEditor draftId="sample-draft" connections={[guidedConnection]} refreshConnections={async () => [guidedConnection]}
-    onReturn={vi.fn()} onDisabled={vi.fn()} />);
+  await act(async () => {
+    render(<SampleAmendmentEditor draftId="sample-draft" connections={[guidedConnection]} refreshConnections={async () => [guidedConnection]}
+      onReturn={vi.fn()} onDisabled={vi.fn()} />);
+  });
   const review = await screen.findByRole<HTMLButtonElement>('button', {name: 'Review sample change'});
   expect(screen.queryByText('Replace sample copy')).toBeNull();
   expect(screen.getAllByText('Upload local copy')).toHaveLength(2);
@@ -159,10 +161,10 @@ it('retains the backed copy and requires confirmed upload for a connector propos
   expect(review.disabled).toBe(true);
 
   const retained = screen.getByRole<HTMLInputElement>('checkbox', {name: /Offer sales.csv/});
-  fireEvent.click(retained);
-  await waitFor(() => expect(retained.disabled).toBe(false));
-  fireEvent.click(retained);
-  await waitFor(() => expect(retained.disabled).toBe(false));
+  await act(async () => { fireEvent.click(retained); });
+  expect(retained.disabled).toBe(false);
+  await act(async () => { fireEvent.click(retained); });
+  expect(retained.disabled).toBe(false);
   expect(mocks.amendmentSave.mock.calls.map(call => call[1])).toEqual([[1], [0, 1]]);
   expect(screen.queryByText('Replace sample copy')).toBeNull();
   expect(mocks.upload).not.toHaveBeenCalled();
@@ -440,6 +442,47 @@ function existingDraftSample() {
   return {saved, open, advanceVersion, onDisabled, grant, preview, ownerReview, member, selectExisting, review, optIn, install};
 }
 
+it('keeps the first enabled amendment checkbox click before passive effects', async () => {
+  const {saved, open, member, review, optIn, grant} = existingDraftSample();
+  let releaseConsent!: () => void;
+  mocks.preview.mockReturnValueOnce(new Promise(resolve => {
+    releaseConsent = () => resolve({version: 5, publication_version_id: 'base-version', eligible_grant_ids: [grant]});
+  }));
+
+  let observer!: MutationObserver;
+  const firstClick = new Promise<{checked: boolean; consentVisible: boolean}>(resolve => {
+    // Observe the DOM commit directly so the native click can precede React's passive effects.
+    observer = new MutationObserver(() => {
+      const input = screen.queryByRole<HTMLInputElement>('checkbox', {name: 'Offer stores.csv (file 3) as free sample'});
+      if (!input || input.matches(':disabled')) return;
+      observer.disconnect();
+      const checked = input.checked;
+      const consentVisible = !!screen.queryByRole('checkbox', {name: /Allow AI preview/});
+      input.click();
+      resolve({checked, consentVisible});
+    });
+  });
+  try {
+    observer.observe(document.body, {subtree: true, childList: true, attributes: true, attributeFilter: ['disabled']});
+    open();
+    expect(await firstClick).toEqual({checked: false, consentVisible: false});
+    await act(async () => {});
+    const checkedBeforeConsent = member('stores.csv').checked;
+    await act(async () => releaseConsent());
+    await optIn();
+
+    expect({
+      checkedBeforeConsent,
+      checkedAfterConsent: member('stores.csv').checked,
+      savedIndices: saved().content.sample_object_indices,
+      saves: mocks.amendmentSave.mock.calls.length,
+      reviewDisabled: review().disabled,
+    }).toEqual({checkedBeforeConsent: true, checkedAfterConsent: true, savedIndices: [0], saves: 0, reviewDisabled: true});
+  } finally {
+    observer.disconnect();
+  }
+});
+
 it.each([502, 504, 'deselection'])('selects an existing draft file on remount after %s', async outcome => {
   const {saved, open, grant, preview, ownerReview, member, selectExisting, review, optIn, install} = existingDraftSample();
   if (outcome === 'deselection') {
@@ -447,7 +490,8 @@ it.each([502, 504, 'deselection'])('selects an existing draft file on remount af
     await mocks.amendmentSave(saved(), [0, 1]);
     mocks.amendmentSave.mockClear();
   }
-  const first = open();
+  let first!: ReturnType<typeof open>;
+  await act(async () => { first = open(); });
   await optIn();
   if (outcome === 'deselection') {
     fireEvent.click(member());
@@ -469,7 +513,7 @@ it.each([502, 504, 'deselection'])('selects an existing draft file on remount af
   const baseline = saved().version;
   expect(saved().content.sample_object_indices).toEqual([0]);
 
-  open();
+  await act(async () => { open(); });
   fireEvent.click(await optIn());
   fireEvent.click(screen.getByRole('checkbox', {name: grant}));
   expect(member().checked).toBe(false);
@@ -479,14 +523,15 @@ it.each([502, 504, 'deselection'])('selects an existing draft file on remount af
   expect(mocks.amendmentSave).not.toHaveBeenCalled();
   expect(mocks.amendmentReview).not.toHaveBeenCalled();
 
-  let releaseReview: () => void = () => undefined;
+  let releaseReview!: () => void;
   mocks.readAmendmentReview.mockImplementationOnce(async () => {
     await new Promise<void>(resolve => {releaseReview = resolve;});
     return ownerReview();
   });
   preview(6);
   fireEvent.click(selectExisting());
-  await waitFor(() => expect(saved().content.sample_object_indices).toEqual([0, 1]));
+  await waitFor(() => expect(releaseReview).toBeTypeOf('function'));
+  expect(saved().content.sample_object_indices).toEqual([0, 1]);
   expect(selectExisting().disabled).toBe(true);
   fireEvent.click(selectExisting());
   expect(mocks.amendmentSave).toHaveBeenCalledExactlyOnceWith(
@@ -516,7 +561,7 @@ it.each([502, 504, 'deselection'])('selects an existing draft file on remount af
 it.each(['missing', 'stale', 'disabled'])('preserves local sample choices when selecting an existing file is refused (%s)', async failure => {
   const {saved, open, advanceVersion, onDisabled, member, selectExisting, review, optIn, install} = existingDraftSample();
   if (failure !== 'missing') install();
-  open();
+  await act(async () => { open(); });
   await optIn();
   fireEvent.click(member('stores.csv'));
   fireEvent.click(member());
@@ -543,7 +588,7 @@ it.each(['missing', 'stale', 'disabled'])('preserves local sample choices when s
 it.each([false, true])('preserves a separate unsaved choice after selecting an existing file (intervening edit: %s)', async stale => {
   const {saved, open, advanceVersion, ownerReview, member, selectExisting, review, optIn, install} = existingDraftSample();
   install();
-  open();
+  await act(async () => { open(); });
   await optIn();
   fireEvent.click(member('stores.csv'));
   fireEvent.click(member());
@@ -552,8 +597,8 @@ it.each([false, true])('preserves a separate unsaved choice after selecting an e
     return ownerReview();
   });
 
-  fireEvent.click(selectExisting());
-  await waitFor(() => expect(member().disabled).toBe(false));
+  await act(async () => { fireEvent.click(selectExisting()); });
+  expect(member().disabled).toBe(false);
   expect(saved().content.sample_object_indices).toEqual([0, 1]);
   expect(member().checked).toBe(true);
   expect(member('stores.csv').checked).toBe(true);
