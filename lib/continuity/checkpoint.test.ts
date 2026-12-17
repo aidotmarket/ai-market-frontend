@@ -65,6 +65,30 @@ function read(checkpoint: ReturnType<typeof ready>) {
 }
 
 describe('sealed continuity checkpoint', () => {
+  it('withholds readback and stops a mutation when the clock loses authority during storage access', () => {
+    const f = fixture(listing);
+    const cp = ready(f.open());
+    const saved = accept(cp, question);
+    cp.release();
+    let current: number | undefined = startedAt;
+    const live = ready(openCheckpoint({ ...f.options, authorizationTime: () => current }, 'restore', credential, key));
+    const get = f.storage.getItem.getMockImplementation()!;
+    const failClockOnRead = (slot: string) => {
+      current = undefined;
+      return get(slot);
+    };
+    f.storage.getItem.mockImplementationOnce(failClockOnRead);
+    expect(live.read()).toEqual({ status: 'unavailable' });
+    expect(f.storage.removeItem).not.toHaveBeenCalled();
+    current = startedAt;
+    f.storage.getItem.mockImplementationOnce(failClockOnRead);
+    expect(live.accept({ type: 'edit-question', question: 'Unconfirmed edit' })).toEqual({ status: 'unavailable' });
+    expect(f.storage.setItem).toHaveBeenCalledTimes(2);
+    current = startedAt;
+    expect(read(live)).toEqual(saved);
+    live.release();
+  });
+
   it.each([
     { turn: 'pending', revision: 2, result: { kind: 'interrupted' } },
     { turn: 'completed', revision: 3, result: { kind: 'answered', answer: '完成' } },

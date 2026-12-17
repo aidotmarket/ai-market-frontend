@@ -11,7 +11,8 @@ import RegisterForm from '@/app/register/RegisterForm';
 import { TermsVersionProvider } from '@/components/legal/VersionedTermsCopy';
 import { advanceAuthSessionOwner, authSessionOwner } from '@/lib/auth-session-owner';
 import type { CheckpointOptions } from '@/lib/continuity/checkpoint';
-import { createListingAdmissionProvider, type ListingAdmissionDependencies } from '@/lib/continuity/listing-admission';
+import { createHttpListingAdmissionProvider, createListingAdmissionProvider,
+  type ListingAdmissionDependencies } from '@/lib/continuity/listing-admission';
 import type { ListingAdmission, ListingReturnIntent } from '@/lib/continuity/listing';
 import { anonymousAllAIResources } from '@/lib/i18n/anonymous-allai';
 import { useAuthStore } from '@/store/auth';
@@ -272,6 +273,88 @@ it('admits only on the first edit and retains it through StrictMode and a widget
     if (locks) Object.defineProperty(navigator, 'locks', locks);
     else Reflect.deleteProperty(navigator, 'locks');
     vi.stubGlobal('fetch', vi.fn(() => { throw new Error('Unexpected network request'); }));
+  }
+});
+
+it('revalidates an immediate anonymous document replacement before the widget paints or accepts edits', async () => {
+  const f = fixture();
+  const listingId = '01234567-aaaa-bbbb-cccc-0123456789ab';
+  const apiOrigin = 'https://api.example.test';
+  const scope = { kind: 'listing', resourceId: listingId, destination, visitId: 'aa'.repeat(32), generation: '1',
+    flowId: '01234567-abcd-4abc-8abc-0123456789ab' };
+  const authorization = {
+    status: 'active', scope, accountId: null, credential: 'bb'.repeat(32), sessionGeneration: '1',
+    startedAt: 100_000, expiresAt: 160_000, minimumRevision: 0,
+  };
+  const key = Array(32).fill(11);
+  const response = (endpoint: string, body?: object) => {
+    const result = new Response(body ? JSON.stringify(body) : null, { status: body ? 200 : 204, headers: {
+      'Cache-Control': 'no-store', ...(body && { 'Content-Type': 'application/json' }),
+    } });
+    Object.defineProperty(result, 'url', { value: apiOrigin + '/listing-continuity/' + endpoint });
+    return result;
+  };
+  const pending = deferred<Response>();
+  const stream = vi.fn<ListingAdmissionDependencies['stream']>();
+  const started = performance.now();
+  const serverTime = () => 100_500 + Math.ceil(performance.now() - started);
+  const fetcher = vi.fn<(url: string) => Promise<Response>>(async url => {
+    switch (url.split('/').at(-1)) {
+      case 'clock': return response('clock', { serverTime: serverTime() });
+      case 'visit': return response('visit');
+      case 'checkpoint': return response('checkpoint', { operation: 'start', authorization, key });
+      case 'revalidate': return response('revalidate', { authorization, serverTime: serverTime() });
+      case 'restore': return pending.promise;
+      default: throw new Error('Unexpected mocked route');
+    }
+  });
+  const makeDocument = () => {
+    const current = document.implementation.createHTMLDocument();
+    const win = Object.assign(new EventTarget(), {
+      document: current, location: window.location, fetch: fetcher, performance, Date, crypto, sessionStorage,
+      localStorage, navigator: { locks: { request: (_name: string, work: () => Promise<unknown>) => work() } },
+    });
+    Object.defineProperties(current, { defaultView: { value: win }, visibilityState: { value: 'visible' } });
+    const provider = createHttpListingAdmissionProvider(current, {
+      deployment: { apiOrigin, marketplaceOrigin: location.origin, clock: {
+        maxRoundTripMs: 2000, maxSampleAgeMs: 30_000, maxWallDivergenceMs: 20,
+        maxElapsedErrorMs: 1, maxElapsedDriftPpm: 100, maxServerSkewMs: 2,
+      } },
+      canStart: () => true, canRestore: () => true, isCurrent: () => true, subscribe: () => () => {},
+      abandon: async () => {}, stream,
+    });
+    return { win, provider };
+  };
+  const original = makeDocument();
+  const replacement = makeDocument();
+  const listing = ({ provider }: ReturnType<typeof makeDocument>) => <StrictMode>
+    <SupportPrivateBoundary listingReturnAdapter={f.adapter} listingAdmissionProvider={provider}>
+      <ListingInquiry listingId={listingId} listingSlug="alpha" listingTitle="Fixture" showSample={false} schemaHref="#listing-schema" />
+    </SupportPrivateBoundary>
+  </StrictMode>;
+  try {
+    const view = render(listing(original));
+    await screen.findByRole('textbox', { name: 'Your question' });
+    edit(first);
+    await screen.findByRole('button', { name: 'Ask allAI' });
+    edit(independent);
+    view.unmount();
+    render(listing(replacement));
+    const textarea = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' });
+    expect(textarea.value).toBe('');
+    expect(textarea.readOnly).toBe(true);
+    expect(fetcher.mock.calls.map(([url]) => url.split('/').at(-1))).toEqual([
+      'clock', 'visit', 'checkpoint', 'revalidate', 'restore',
+    ]);
+    await act(async () => { pending.resolve(response('restore', { operation: 'restore', authorization, serverTime: serverTime(), key })); });
+    expect(question()).toBe(independent);
+    expect(textarea.readOnly).toBe(false);
+    expect(screen.queryByRole('button', { name: copy.sendSeller })).toBeNull();
+    expect(stream).not.toHaveBeenCalled();
+    expect(f.adapter.prepare).not.toHaveBeenCalled();
+  } finally {
+    await lifecycle('pagehide', original.win);
+    await lifecycle('pagehide', replacement.win);
   }
 });
 

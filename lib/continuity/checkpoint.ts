@@ -51,6 +51,8 @@ export type CheckpointOptions = {
    * with its elapsed cutoff. A bare expired decision cannot authorize disclosure. */
   authorization: (scope: FlowScope, credential: string) => Authorization;
   now?: () => number;
+  /** A clock whose authority is uncertain returns undefined without expiring the sealed copy. */
+  authorizationTime?: () => number | undefined;
 };
 
 type Failure = 'missing' | 'exists' | 'denied' | 'expired' | 'revoked' | 'unavailable'
@@ -187,13 +189,13 @@ type CleanupResult = { status: 'cleared' | 'denied' | 'storage-failed' | 'invali
 
 /** Remove a retired scope on boot without opening the sealed checkpoint. */
 export function clearRetiredCheckpoint(options: CheckpointOptions, credential: string): CleanupResult {
-  const { storage, scope, authorization, now = Date.now } = options;
+  const { storage, scope, authorization, authorizationTime = options.now ?? Date.now } = options;
   if (!validScope(scope) || !hexCredential.test(credential)) return { status: 'denied' };
   try {
     const decision = authorization({ ...scope }, credential);
     if (decision.status !== 'expired' && decision.status !== 'revoked'
       && !(decision.status === 'active' && validGrant(decision, scope, credential)
-        && now() >= grantDeadline(decision))) return { status: 'denied' };
+        && (authorizationTime() ?? -Infinity) >= grantDeadline(decision))) return { status: 'denied' };
   } catch {
     return { status: 'denied' };
   }
@@ -221,7 +223,7 @@ export function openCheckpoint(
   credential: string,
   serverKey: Uint8Array,
 ): { status: 'ready'; checkpoint: Checkpoint } | { status: Failure } {
-  const { storage, now = Date.now, authorization } = options;
+  const { storage, authorizationTime = options.now ?? Date.now, authorization } = options;
   const scope = { ...options.scope };
   if (!validScope(scope) || !hexCredential.test(credential) || serverKey.byteLength !== 32) {
     return { status: 'denied' };
@@ -241,7 +243,13 @@ export function openCheckpoint(
   // Capture primitive bindings. The adapter may replace its current decision after open.
   const initialGrant = { ...grant, scope };
   let deadline = grantDeadline(grant);
-  if (now() >= deadline) return { status: 'expired' };
+  function deadlineStatus() {
+    const time = authorizationTime();
+    if (time === undefined) return 'unavailable' as const;
+    if (time >= deadline) return 'expired' as const;
+  }
+  const openingStatus = deadlineStatus();
+  if (openingStatus) return { status: openingStatus };
 
   const slot = storageKey(scope);
   let raw: string | null;
@@ -274,7 +282,8 @@ export function openCheckpoint(
         return { status: 'denied' };
       }
       if (decoded.revision < grant.minimumRevision) return { status: 'conflict' };
-      if (now() >= deadline) return { status: 'expired' };
+      const status = deadlineStatus();
+      if (status) return { status };
       state = interruptOnRestore(decoded);
     } catch {
       return { status: 'invalid-checkpoint' };
@@ -290,7 +299,8 @@ export function openCheckpoint(
     const sealed = seal(state, initialGrant, serverKey);
     if (sealed.status !== 'sealed') return { status: sealed.status };
     try {
-      if (now() >= deadline) return { status: 'expired' };
+      const status = deadlineStatus();
+      if (status) return { status };
       storage.setItem(slot, sealed.raw);
       raw = sealed.raw;
     } catch {
@@ -404,11 +414,12 @@ export function openCheckpoint(
       // A retry can wait for binding confirmation when revalidation is unresolved.
       return { status: 'revoked', cleanupPending: true };
     }
-    if (decision.status === 'expired' || now() >= deadline || retirement === 'expired') {
+    const timing = deadlineStatus();
+    if (decision.status === 'expired' || timing === 'expired' || retirement === 'expired') {
       return expire(authorized);
     }
     if (retirement === 'conflict') return { status: 'conflict' };
-    if (!authorized) return { status: 'unavailable' };
+    if (!authorized || timing === 'unavailable') return { status: 'unavailable' };
     if (discardRequested) {
       retire('discarded');
       return { status: 'revoked', cleanupPending: discardOwnedCopy() };
@@ -427,7 +438,9 @@ export function openCheckpoint(
       // Check the deadline even if retrieval fails.
     }
     const published = raw === stored ? structuredClone(snapshot) : undefined;
-    if (now() >= deadline) return expire(true);
+    const timing = deadlineStatus();
+    if (timing === 'expired') return expire(true);
+    if (timing) return { status: timing };
     if (raw === undefined) return { status: 'unavailable' };
     if (published === undefined) {
       retire('conflict');
@@ -453,9 +466,10 @@ export function openCheckpoint(
         return { status: 'conflict' };
       }
       const sealed = next === snapshot ? undefined : seal(next, initialGrant, key);
-      if (now() >= deadline) {
-        expire(true);
-        return { status: 'expired' };
+      const timing = deadlineStatus();
+      if (timing) {
+        if (timing === 'expired') expire(true);
+        return { status: timing };
       }
       if (sealed) {
         if (sealed.status !== 'sealed') return { status: sealed.status };
@@ -469,9 +483,10 @@ export function openCheckpoint(
       return { status: 'storage-failed' };
     }
     const published = structuredClone(snapshot);
-    if (now() >= deadline) {
-      expire(true);
-      return { status: 'expired' };
+    const timing = deadlineStatus();
+    if (timing) {
+      if (timing === 'expired') expire(true);
+      return { status: timing };
     }
     return { status: 'accepted', snapshot: published };
   }
