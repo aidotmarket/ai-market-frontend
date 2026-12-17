@@ -7,10 +7,16 @@ function browseHref(page: number, category?: string) {
   const query = new URLSearchParams();
   if (category) query.set('category', category);
   if (page > 1) query.set('page', String(page));
-  return query.size ? `/listings?${query}` : '/listings';
+  if (!query.has('page')) query.set('page', '1');
+  return `/listings?${query}`;
 }
 
 const INDEX_DEADLINE_MS = 2500;
+const unavailable = (
+  <p role="status" className="mx-auto max-w-7xl px-4 py-6 text-sm text-slate-600 sm:px-6 lg:px-8">
+    The listings directory is temporarily unavailable.
+  </p>
+);
 
 export default async function AllListingsIndex({ params }: { params: MarketplaceSearchParams }) {
   const rawPage = Array.isArray(params.page) ? params.page[0] : params.page;
@@ -28,10 +34,10 @@ export default async function AllListingsIndex({ params }: { params: Marketplace
     fetchPublicListings({ page, category, fulfillmentTypes: [], signal }),
     fetchPublicListingSitemapSlugs(signal),
   ]).catch(() => null)]);
-  if (!feeds?.[0] || !feeds[1]) return null;
+  if (!feeds?.[0] || !feeds[1]) return unavailable;
   const [listings, sitemapSlugs] = feeds;
   const { pagination } = listings;
-  if (!Array.isArray(listings.items) || !pagination) return null;
+  if (!Array.isArray(listings.items) || !pagination) return unavailable;
 
   const items = listings.items.flatMap((item) => {
     if (!item || !sitemapSlugs.has(item.slug)) return [];
