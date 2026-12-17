@@ -42,9 +42,20 @@ export function validateWorkspaceFileGrant(value:unknown):WorkspaceFileGrant {
         url.searchParams.get('X-Amz-SignedHeaders') !== 'host;if-match') throw new Error('Invalid download response');
   return file;
 }
-export async function requestWorkspaceDownload(orderId:string,signal:AbortSignal,requestId=crypto.randomUUID()):Promise<WorkspaceDownload> {
-  const response=await api.post(`/seller-workspace/orders/${encodeURIComponent(orderId)}/download`,{request_id:requestId},{signal});
-  signal.throwIfAborted();return validateWorkspaceDownload(response.data);
+export class WorkspaceDownloadRequiresDirectoryError extends Error {}
+
+export async function requestWorkspaceDownload(orderId:string,signal:AbortSignal,requestId=crypto.randomUUID(),browserFallback?:true):Promise<WorkspaceDownload> {
+  const body=browserFallback === true ? {request_id:requestId,browser_fallback:true} : {request_id:requestId};
+  try {
+    const response=await api.post(`/seller-workspace/orders/${encodeURIComponent(orderId)}/download`,body,{signal});
+    signal.throwIfAborted();return validateWorkspaceDownload(response.data);
+  } catch (failure) {
+    if (browserFallback === true && axios.isAxiosError(failure) && failure.response?.status === 409 &&
+        failure.response.data?.detail?.code === 'WORKSPACE_DOWNLOAD_REQUIRES_DIRECTORY') {
+      throw new WorkspaceDownloadRequiresDirectoryError('A folder-capable browser is required');
+    }
+    throw failure;
+  }
 }
 function waitForDelivery(milliseconds:number, signal:AbortSignal):Promise<void> {
   signal.throwIfAborted();

@@ -3,13 +3,13 @@
 import {useEffect,useRef,useState} from 'react';
 import axios from 'axios';
 import {deliveryNotice,deliveryPermitted} from '@/lib/order-purchase-evidence';
-import {requestWorkspaceDownload,requestWorkspaceFile,validateWorkspaceDownload, type WorkspaceDownload as DownloadBundle} from '@/api/sellerWorkspaceDownload';
+import {requestWorkspaceDownload,requestWorkspaceFile,validateWorkspaceDownload,WorkspaceDownloadRequiresDirectoryError, type WorkspaceDownload as DownloadBundle} from '@/api/sellerWorkspaceDownload';
 import {saveWorkspaceFile,streamWorkspaceDownload,WorkspaceDownloadError,type DownloadDirectory} from './workspaceDownloadStream';
 
 type PickerWindow = Window & {showDirectoryPicker?: (options:{mode:'readwrite'}) => Promise<DownloadDirectory>};
 const FALLBACK_MAX_BYTES=1_000_000_000;
 export default function WorkspaceDownload({orderId,deliveryAccessState,requestGrant=requestWorkspaceDownload}: {
-  orderId:string;deliveryAccessState?:string|null;requestGrant?: (orderId:string,signal:AbortSignal,requestId?:string) => Promise<DownloadBundle>;
+  orderId:string;deliveryAccessState?:string|null;requestGrant?: typeof requestWorkspaceDownload;
 }) {
   const [supported,setSupported]=useState<boolean|null>(null);
   const [busy,setBusy]=useState(false);
@@ -46,8 +46,10 @@ export default function WorkspaceDownload({orderId,deliveryAccessState,requestGr
       choosingFolder=false;
       operation.signal.throwIfAborted();
       setMessage('Checking access to your purchase…');
-      pendingStart.current ??= crypto.randomUUID();
-      const bundle=validateWorkspaceDownload(await requestGrant(orderId,operation.signal,pendingStart.current));
+      const requestId=pendingStart.current ??= crypto.randomUUID();
+      const bundle=validateWorkspaceDownload(await (directory
+        ? requestGrant(orderId,operation.signal,requestId)
+        : requestGrant(orderId,operation.signal,requestId,true)));
       pendingStart.current=null;
       operation.signal.throwIfAborted();
       const progress=(file:string,bytes:number,size:number,fileNumber:number) => {
@@ -99,7 +101,7 @@ export default function WorkspaceDownload({orderId,deliveryAccessState,requestGr
         setMessage('');
         if (operation.signal.aborted || (choosingFolder && failure instanceof DOMException && failure.name === 'AbortError')) setMessage(`Download cancelled. Any completed files remain in ${picker ? 'your selected folder' : 'your Downloads location'}.`);
         else if (failure instanceof WorkspaceDownloadError && failure.code === 'file_changed') setError('The seller’s file has changed since approval. Contact the seller before downloading it again.');
-        else if (failure instanceof WorkspaceDownloadError && failure.code === 'memory') setError('This file is too large for your browser to hold in memory. Use Chrome, Edge, or another browser that can save to a folder to download large files.');
+        else if (failure instanceof WorkspaceDownloadRequiresDirectoryError || (failure instanceof WorkspaceDownloadError && failure.code === 'memory')) setError('This file is too large for your browser to hold in memory. Use Chrome, Edge, or another browser that can save to a folder to download large files.');
         else if (axios.isAxiosError(failure) && [403,404].includes(failure.response?.status ?? 0)) setError('This purchase does not currently include download access. Check your order details, or contact support for help.');
         else setError(`The download could not be completed. Any completed files remain in ${picker ? 'your selected folder' : 'your Downloads location'}. Check your purchase before trying again.`);
       }
