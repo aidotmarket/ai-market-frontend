@@ -8,6 +8,7 @@ import { getListingAvailability } from '@/lib/listingAvailability';
 import { buildListingSummary } from '@/lib/listingSummary';
 import SchemaTable from '@/components/listings/SchemaTable';
 import PublisherCard from '@/components/listings/PublisherCard';
+import PublicListingShareButton from '@/components/listings/PublicListingShareButton';
 import {verifyCurrentListing, readPublicLicenseDisplay, CORRECTION_NOTICE} from '@/lib/publicPresentation';
 import { notFound, permanentRedirect } from 'next/navigation';
 import { headers } from 'next/headers';
@@ -223,6 +224,7 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
               <span>{listing.view_count} views</span>
               <span>&middot;</span>
               <span>{listing.inquiry_count} inquiries</span>
+              <PublicListingShareButton url={`https://ai.market/listings/${encodeURIComponent(listing.slug)}`} title={listing.title} />
             </div>
             {(schemaHref || documentationHref) && (
               <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-sm font-medium text-indigo-700">
