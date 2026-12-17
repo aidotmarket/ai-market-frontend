@@ -7,6 +7,7 @@ import { headers } from 'next/headers';
 import type { ListingDetail, PublicSourceReference } from '@/types';
 import { renderListingMetadataHead } from '@/tests/listingMetadataHead';
 import { listingSummaryCases } from '@/tests/listingSummaryFixture';
+import { listingMetaDescription } from '@/lib/listingSeo';
 import PublicSourceReferencePage from './PublicSourceReferencePage';
 
 vi.mock('next/headers', () => ({ headers: vi.fn(async () => new Headers()) }));
@@ -282,7 +283,8 @@ describe('public-source reference route', () => {
     const metadata = await generateMetadata({ params: Promise.resolve({ slug: listing.slug }) });
     const { metadata: root } = await import('../../layout');
     const jsonld = JSON.parse(document.querySelector('script[type="application/ld+json"]')!.textContent!);
-    const expected = summary === undefined ? listing.description.slice(0, 200) : summary;
+    // References only get Markdown cleanup + word-boundary truncation (no purchase padding).
+    const expected = summary === undefined ? listingMetaDescription(listing.description, { pad: false }) : summary;
 
     for (const fields of [metadata, metadata.openGraph, metadata.twitter]) {
       if (expected === null) expect(fields).not.toHaveProperty('description');

@@ -828,4 +828,31 @@ describe('AI referral landing middleware', () => {
     expect(response.headers.has('set-cookie')).toBe(false);
     expect(fetchMock.mock.calls[1][1].signal.aborted).toBe(true);
   });
+
+  it('sets no-store and preserves valid BCP-47 lang on 308 canonical redirects', async () => {
+    fetchMock
+      .mockResolvedValueOnce(new Response(null, {status: 204}))
+      .mockResolvedValueOnce(Response.json({id: listing, slug: 'canonical-keyword-12345678'}));
+    const response = await visit(`seller-${listing}?version=v2&lang=pt-BR&utm_source=chatgpt`);
+    expect(response.status).toBe(308);
+    expect(response.headers.get('location')).toBe(`${listenerOrigin}/listings/canonical-keyword-12345678?version=v2&lang=pt-BR&utm_source=chatgpt`);
+    expect(response.headers.get('cache-control')).toBe('no-store');
+    expect(response.headers.get('x-robots-tag')).toBeNull();
+  });
+
+  it('sets private, no-store and X-Robots-Tag: noindex on 308 redirects for noindex listings', async () => {
+    fetchMock.mockResolvedValueOnce(Response.json({id: listing, slug: 'unlisted-keyword-12345678', noindex: true}));
+    const response = await visit(`seller-${listing}?lang=bad_lang!`);
+    expect(response.status).toBe(308);
+    expect(response.headers.get('location')).toBe(`${listenerOrigin}/listings/unlisted-keyword-12345678`);
+    expect(response.headers.get('cache-control')).toBe('private, no-store');
+    expect(response.headers.get('x-robots-tag')).toBe('noindex');
+  });
+
+  it('refuses dot-segment canonical slugs in 308 redirects', async () => {
+    fetchMock.mockResolvedValueOnce(Response.json({id: listing, slug: '..'}));
+    const response = await visit(`seller-${listing}`);
+    expect(response.status).toBe(200);
+    expect(response.headers.get('location')).toBeNull();
+  });
 });
