@@ -3,11 +3,13 @@ import {act,cleanup,fireEvent,render,screen,waitFor} from '@testing-library/reac
 import {afterEach,expect,it,vi} from 'vitest';
 import {AxiosError} from 'axios';
 import {createHash, webcrypto} from 'node:crypto';
+import {useState} from 'react';
 import {GuidedListingFlow} from './GuidedListingFlow';
 import SavedListingEditor from './SavedListingEditor';
 import SellerReview from './SellerReview';
 import SampleAmendmentEditor from './SampleAmendmentEditor';
 import {SellerListingDraftProvider,resetSellerListingDraftOwnerForTests} from './SellerListingDraftStore';
+import type {WorkspaceView} from './WorkspaceOverview';
 import {categoryRows,guidedCapabilities,guidedConnection,emptyGuidedDraft} from '@/tests/guidedListingFixture';
 import type {SavedListingDraft} from '@/api/sellerListingDraft';
 import {nativeClient} from '@/api/connector-seller-settings';
@@ -38,23 +40,40 @@ it.each([false,true])('shows an accepted and saved title in Review; repeated sta
  const old=review('Old title',1);
  let release!:(value:typeof saved)=>void;
  mocks.review.mockResolvedValue(old);
- render(<SellerListingDraftProvider enabled sampleCapability={false}><GuidedListingFlow capabilities={{...guidedCapabilities,listing_licenses:false}} connections={[guidedConnection]} view="listing" navigate={vi.fn()}><SavedListingEditor active assistant={async()=>({source_version:1,message:'New suggestion',proposals:[{field:'title',value:'Accepted title',reasoning:''}]})}/><SellerReview active enabled/></GuidedListingFlow></SellerListingDraftProvider>);
- await screen.findByTitle('Saved original seller review');
- fireEvent.click(screen.getByRole('button',{name:'Ask allAI to draft my listing'}));await screen.findByText('New suggestion');fireEvent.click(screen.getByRole('button',{name:'Use suggestion'}));
+ function EditorFlow() {
+  const [view, setView] = useState<WorkspaceView>('review');
+  return <SellerListingDraftProvider enabled sampleCapability={false}>
+   <GuidedListingFlow capabilities={{...guidedCapabilities,listing_licenses:false}} connections={[guidedConnection]} view={view} navigate={setView}>
+    <div hidden={view !== 'listing'}>
+     <SavedListingEditor active={view === 'listing'} assistant={async()=>({source_version:1,message:'New suggestion',proposals:[{field:'title',value:'Accepted title',reasoning:''}]})}/>
+    </div>
+    <div hidden={view !== 'review'}><SellerReview active={view === 'review'} enabled/></div>
+   </GuidedListingFlow>
+  </SellerListingDraftProvider>;
+ }
+ await act(async()=>{render(<EditorFlow/>);});
+ expect(screen.getByTitle('Saved original seller review')).toBeTruthy();
+ fireEvent.click(screen.getByRole('button',{name:/^\d+\. Describe and price\b/}));
+ await act(async()=>{fireEvent.click(screen.getByRole('button',{name:'Ask allAI to draft my listing'}));});
+ expect(screen.getByText('New suggestion')).toBeTruthy();
+ fireEvent.click(screen.getByRole('button',{name:'Use suggestion'}));
  mocks.read.mockImplementationOnce(()=>new Promise(resolve=>{release=resolve;}));
- fireEvent.click(screen.getByRole('button',{name:'Save private draft'}));
- await waitFor(()=>expect(saved.content.title).toBe('Accepted title'));
- await waitFor(()=>expect(mocks.read).toHaveBeenCalledTimes(2));
+ await act(async()=>{fireEvent.click(screen.getByRole('button',{name:'Save private draft'}));});
+ expect(saved.content.title).toBe('Accepted title');
+ expect(mocks.read).toHaveBeenCalledTimes(2);
  expect(screen.queryByTitle('Saved original seller review')).toBeNull();
  if(!repeated)mocks.review.mockResolvedValue(review('Accepted title',2));
  await act(async()=>release({...saved}));
+ expect(screen.queryByRole('alert')).toBeNull();
+ fireEvent.click(screen.getByRole('button',{name:/^\d+\. Review\b/}));
  if(repeated){
-  expect(await screen.findByRole('alert')).toHaveProperty('textContent', 'Your saved draft changed. Save your listing in Describe and price, then try again. Retry review');
+  expect(screen.getByRole('alert')).toHaveProperty('textContent', 'Your saved draft changed. Save your listing in Describe and price, then try again. Retry review');
   expect(screen.queryByTitle('Saved original seller review')).toBeNull();
   expect(screen.queryByRole('button',{name:'Choose files'})).toBeNull();
-  mocks.review.mockResolvedValue(review('Accepted title',2));fireEvent.click(screen.getByRole('button',{name:'Refresh saved review'}));
+  mocks.review.mockResolvedValue(review('Accepted title',2));
+  await act(async()=>{fireEvent.click(screen.getByRole('button',{name:'Refresh saved review'}));});
  }
- await waitFor(()=>expect(screen.getByTitle('Saved original seller review').getAttribute('srcdoc')).toBe('<h1>Accepted title</h1>'));
+ expect(screen.getByTitle('Saved original seller review').getAttribute('srcdoc')).toBe('<h1>Accepted title</h1>');
  expect(mocks.save.mock.calls[0][0].title).toBe('Accepted title');
 });
 
