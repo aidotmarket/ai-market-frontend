@@ -506,7 +506,8 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
       const refusal = sampleUploadRefusal(detail);
       const removed = !uploadConfirmed && refusal.removed;
       const uploadNotFound = !uploadConfirmed && response?.status === 404;
-      if (!amendment && (failure instanceof SampleSourceChangedError || (uploadNotFound && detail === 'Sample source not found'))) {
+      if (!amendment && (failure instanceof SampleSourceChangedError ||
+        (uploadStarted && uploadNotFound && (detail === 'Sample source not found' || detail === 'Connection not found')))) {
         loseSampleSource();
         return;
       }
@@ -520,7 +521,7 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
         amendment.onDisabled(removed);
         return;
       }
-      if (!amendment && unconfirmedReplacement.current === null && !removed && uploadNotFound && detail !== 'Sample source not found') {
+      if (!amendment && unconfirmedReplacement.current === null && !removed && uploadStarted && uploadNotFound) {
         setSampleError('Sample uploads are not enabled here yet. Your selected files are saved privately. Continue preparing your listing without a sample.');return;
       }
       if (!amendment) {

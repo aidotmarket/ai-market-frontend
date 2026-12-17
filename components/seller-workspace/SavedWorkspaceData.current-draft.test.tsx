@@ -2,7 +2,7 @@
 import {act,cleanup,fireEvent,render,screen,waitFor,within} from '@testing-library/react';
 import {useState} from 'react';
 import {afterEach,beforeEach,expect,it,vi} from 'vitest';
-import {AxiosError,type AxiosAdapter} from 'axios';
+import {AxiosError,AxiosHeaders,type AxiosAdapter} from 'axios';
 import {api} from '@/api/client';
 import {nativeClient} from '@/api/connector-seller-settings';
 import {EMPTY_LISTING_DRAFT,saveListingDraft,type SavedListingDraft} from '@/api/sellerListingDraft';
@@ -250,6 +250,13 @@ it.each([false,true])('preserves B samples with zero writes through disagreement
 
 const sampleSuccess='Uploaded and saved for review.';
 const reviewFailure="We couldn't load your saved review. Try again.";
+const sampleSourceLost='Your saved file selection changed or is no longer available.';
+
+function sampleRefusal(status:number,detail:string){
+  const config={headers:new AxiosHeaders()};
+  return new AxiosError(detail,'ERR_BAD_REQUEST',config,undefined,
+    {status,statusText:'Refused',headers:{},config,data:{detail}});
+}
 
 function SampleFlow(){
   const [view,setView]=useState<WorkspaceView>('data');
@@ -270,8 +277,6 @@ function sampleBackend(){
   const uploadPath=/\/samples\/(\d+)$/;
   api.defaults.adapter=async config=>{
     const upload=uploadPath.exec(config.url??'');
-    const refuse=(status:number,detail:string)=>new AxiosError(detail,'ERR_BAD_REQUEST',config,undefined,
-      {status,statusText:'Refused',headers:{},config,data:{detail}});
     let data:unknown;
     if(upload){
       const index=Number(upload[1]);
@@ -279,7 +284,7 @@ function sampleBackend(){
       config.onUploadProgress?.({loaded:total/2,total,bytes:total/2,lengthComputable:true,upload:true});
       await uploads(index);
       if(!model.sources.get(a)||!config.url?.includes('/'+model.sources.get(a)?.version+'/samples/')){
-        throw refuse(404,'Sample source not found');
+        throw sampleRefusal(404,'Sample source not found');
       }
       data={index,size:guidedObjects[0].size,sha256:'a'.repeat(64),binding:'size_only'};
     }else if(config.url?.endsWith('/listing-draft')&&config.method==='put'){
@@ -290,11 +295,11 @@ function sampleBackend(){
       return response;
     }else if(config.url?.endsWith('/listing-review')){
       readReview(config.params?.draft_id);
-      throw refuse(503,'Review unavailable');
+      throw sampleRefusal(503,'Review unavailable');
     }else return baseAdapter(config);
     return {data,status:200,statusText:'OK',headers:{},config};
   };
-  return {...model,uploads,readReview,beforePut};
+  return Object.assign(model,{uploads,readReview,beforePut});
 }
 
 async function saveTwoFiles(){
@@ -371,7 +376,14 @@ it('shows staged, uploading, saving and verified feedback on a fresh draft, then
   expect(model.writes).toHaveLength(4);
 });
 
-it.each(['preflight pointer mismatch','upload 404'] as const)('clears every confirmed sample on %s and sends no stale draft PUT',async loss=>{
+it.each([
+  ['preflight pointer mismatch',0,0],
+  ['preflight lineage refusal',0,0],
+  ['Sample source not found',1,0],
+  ['Connection not found',1,0],
+  ['queued preflight lineage refusal',1,0],
+  ['verification lineage refusal',1,1],
+] as const)('clears every confirmed sample on %s and reloads without a stale draft PUT',async(loss,additionalUploads,additionalPuts)=>{
   const model=sampleBackend();
   render(<SampleFlow/>);
   await saveTwoFiles();
@@ -385,21 +397,73 @@ it.each(['preflight pointer mismatch','upload 404'] as const)('clears every conf
   expect(putsBeforeLoss).toBe(1);
   const readsBeforeLoss=model.sourceReads.length;
 
+  const refuseNextSourceRead=()=>{
+    model.onSourceRead(id=>{
+      model.onSourceRead(()=>{});
+      expect(id).toBe(a);
+      throw sampleRefusal(404,'Not Found');
+    });
+  };
   if(loss==='preflight pointer mismatch')model.createOrdinary(b);
+  else if(loss==='preflight lineage refusal')refuseNextSourceRead();
+  else if(loss==='verification lineage refusal')model.beforePut.mockImplementationOnce(refuseNextSourceRead);
   else model.uploads.mockImplementationOnce(async index=>{
     expect(index).toBe(1);
     expect(model.sourceReads.slice(readsBeforeLoss)).toEqual([a]);
-    const oldSource=model.sources.get(a)!;
-    model.sources.set(a,{...oldSource,version:oldSource.version+1});
+    if(loss==='queued preflight lineage refusal')refuseNextSourceRead();
+    else if(loss==='Connection not found')throw sampleRefusal(404,loss);
+    else{
+      const oldSource=model.sources.get(a)!;
+      model.sources.set(a,{...oldSource,version:oldSource.version+1});
+    }
   });
   fireEvent.click(sampleChoice('extra.csv'));
   uploadCopy('extra.csv');
-  await screen.findByRole('button',{name:'Reload current draft'});
+  const reload=await screen.findByRole('button',{name:'Reload current draft'});
+  expect(screen.getByRole('alert').textContent).toContain(sampleSourceLost);
   expect(rowFor('sales.csv').queryByText(sampleSuccess)).toBeNull();
   expect(rowFor('extra.csv').queryByText(sampleSuccess)).toBeNull();
   expect(summary.textContent).not.toContain(sampleSuccess);
-  expect(model.beforePut).toHaveBeenCalledTimes(putsBeforeLoss);
-  expect(model.uploads.mock.calls.map(([index])=>index)).toEqual(loss==='upload 404'?[0,1]:[0]);
+  expect(model.beforePut).toHaveBeenCalledTimes(putsBeforeLoss+additionalPuts);
+  expect(model.uploads.mock.calls.map(([index])=>index)).toEqual(additionalUploads?[0,1]:[0]);
+
+  const readsBeforeReload=model.sourceReads.length;
+  const draftReadsBeforeReload=model.draftReads;
+  fireEvent.click(reload);
+  const reloadedDraft=loss==='preflight pointer mismatch'?b:a;
+  await waitFor(()=>expect(model.sourceReads.slice(readsBeforeReload)).toContain(reloadedDraft));
+  if(reloadedDraft===a)await waitFor(()=>expect(sampleChoice('sales.csv').disabled).toBe(false));
+  else expect((await screen.findByRole<HTMLInputElement>('checkbox',{name:'Select weekly/sales.csv'})).checked).toBe(false);
+  expect(screen.queryByRole('button',{name:'Reload current draft'})).toBeNull();
+  expect(model.draftReads).toBeGreaterThan(draftReadsBeforeReload);
+  expect(model.beforePut).toHaveBeenCalledTimes(putsBeforeLoss+additionalPuts);
+  expect(screen.queryByText(new RegExp(sampleSuccess))).toBeNull();
+});
+
+it.each(['disabled upload','unavailable preflight','preflight network failure'] as const)('keeps earlier confirmation after %s',async failure=>{
+  const model=sampleBackend();
+  render(<SampleFlow/>);
+  await saveTwoFiles();
+  await waitFor(()=>expect(sampleChoice('sales.csv').disabled).toBe(false));
+  fireEvent.click(sampleChoice('sales.csv'));
+  uploadCopy('sales.csv');
+  await rowFor('sales.csv').findByText(sampleSuccess);
+
+  const disabled=failure==='disabled upload';
+  if(disabled)model.uploads.mockRejectedValueOnce(sampleRefusal(404,'Not Found'));
+  else model.onSourceRead(()=>{
+    throw failure==='unavailable preflight'?sampleRefusal(503,'Saved source selection could not be loaded')
+      :new AxiosError('Network Error','ERR_NETWORK');
+  });
+  fireEvent.click(sampleChoice('extra.csv'));
+  uploadCopy('extra.csv');
+  await screen.findByText(disabled?/Sample uploads are not enabled here yet/:/The sample upload was refused/);
+  expect(rowFor('sales.csv').getByText(sampleSuccess)).toBeTruthy();
+  expect(screen.getByRole('status',{name:'Sample upload summary'}).textContent).toContain(sampleSuccess);
+  expect(screen.queryByText(new RegExp(sampleSourceLost))).toBeNull();
+  expect(screen.queryByRole('button',{name:'Reload current draft'})).toBeNull();
+  expect(model.beforePut).toHaveBeenCalledTimes(1);
+  expect(model.uploads.mock.calls.map(([index])=>index)).toEqual(disabled?[0,1]:[0]);
 });
 
 it('keeps a lost sample read-back uncertain and lets the seller clear it without saving another staged choice',async()=>{

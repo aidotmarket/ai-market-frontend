@@ -72,7 +72,8 @@ export default function SavedWorkspaceData({connections, enabled,sampleLimits,li
     draftId:draft?.draft_id??null,
     async check(draftId){
       const current=await readListingSource(draftId).catch(failure=>{
-        if(axios.isAxiosError(failure)&&failure.response?.status===404&&failure.response.data?.detail==='Sample source not found')
+        // The source GET returns 404 when the draft lineage is unavailable.
+        if(axios.isAxiosError(failure)&&failure.response?.status===404)
           throw new SampleSourceChangedError();
         throw failure;
       });
