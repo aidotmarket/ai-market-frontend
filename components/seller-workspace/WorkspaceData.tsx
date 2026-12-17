@@ -299,13 +299,14 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
       : current.length < MAX_SELECTION_FILES ? [...current, object] : current);
   };
   const rollbackSampleIndices=()=>{const confirmed=[...confirmedSampleIndices.current];sampleIndicesRef.current=confirmed;setSampleIndices(confirmed);if (!frozen) setSampleRows(rows=>Object.fromEntries(Object.entries(rows).filter(([index])=>confirmed.includes(Number(index)))));};
-  const saveSampleIndices=async(indices:number[])=>{
+  const saveSampleIndices=async(indices:number[],afterUpload=false)=>{
     const save=saveSampleSelectionRef.current;if(!save)return;
     setSampleError(null);
     try {
       await (draftId && !amendment ? save(indices, draftId) : save(indices));
       if (amendment) confirmedSampleIndices.current = indices;
       setSampleSaveDeferred(false);
+      return true;
     }
     catch (failure) {
       if (mounted.current) {
@@ -321,7 +322,9 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
           return;
         }
         const draftFailure = listingDraftError(failure);
-        const fallback = 'Your sample choice could not be saved. Your last saved choice was restored and the uploaded copy remains private. Choose the sample again to retry.';
+        const fallback = afterUpload && !amendment
+          ? 'Your sample choice could not be saved. Select the sample if needed, then upload the local copy again to retry.'
+          : 'Your sample choice could not be saved. Your last saved choice was restored and the uploaded copy remains private. Choose the sample again to retry.';
         setSampleAlreadyPublished(!amendment && (draftFailure?.alreadyPublished ?? false));
         rollbackSampleIndices();
         setSampleError(amendment ? sampleAmendmentError(failure, fallback) : draftFailure?.message ?? fallback);
@@ -330,11 +333,12 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
       throw new Error('sample_selection_save_failed');
     }
   };
-  const setAmendmentBusy=(busy:boolean)=>{
-    if (!amendment) return;
+  const setSampleOperationBusy=(busy:boolean)=>{
     sampleBusyRef.current=busy;
-    setSampleBusy(busy);
-    amendment.onBusyChange(busy);
+    if (mounted.current) {
+      setSampleBusy(busy);
+      amendment?.onBusyChange(busy);
+    }
   };
   const selectExistingSample = async (index: number) => {
     if (!amendment || sampleBusyRef.current || confirmedSampleIndices.current.includes(index) ||
@@ -342,7 +346,7 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
     // Validate this file alongside the saved members. Other local choices
     // stay in the editor until the seller explicitly saves them.
     const next = [...confirmedSampleIndices.current, index].sort((a, b) => a - b);
-    setAmendmentBusy(true);
+    setSampleOperationBusy(true);
     setSampleError(null);
     try {
       await amendment.onSelectExisting(next);
@@ -355,19 +359,19 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
       setSampleError(code === 'sample_selection_changed' ? fallback : sampleAmendmentError(failure, fallback));
       if (code === 'sample_amendment_disabled') amendment.onDisabled();
     } finally {
-      if (mounted.current) setAmendmentBusy(false);
+      if (mounted.current) setSampleOperationBusy(false);
     }
   };
   // Keep selected draft indices until the seller explicitly removes them.
   // The backend can verify retained assets even when the owner review cannot
   // resolve a connector proposal as a whole.
-  const persistableSampleIndices = (indices: number[]) => indices.filter(index =>
-    sampleRowsRef.current[index]?.uploaded ||
+  const persistableSampleIndices = (indices: number[], uploadedIndex?: number) => indices.filter(index =>
+    index === uploadedIndex || sampleRowsRef.current[index]?.uploaded ||
     (amendment && confirmedSampleIndices.current.includes(index)));
   const saveAmendmentSelection = (indices: number[]) => {
-    setAmendmentBusy(true);
+    if (amendment) setSampleOperationBusy(true);
     void saveSampleIndices(persistableSampleIndices(indices))
-      .catch(() => undefined).finally(() => { if (mounted.current) setAmendmentBusy(false); });
+      .catch(() => undefined).finally(() => { if (amendment) setSampleOperationBusy(false); });
   };
   const toggleSample=(index:number)=>{
     if (sampleBusyRef.current) return;
@@ -394,9 +398,10 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
   };
   const uploadSample=async(index:number,file:File)=>{
     const uploadEpoch=sourceVersionRef.current;
-    if(uploadEpoch===undefined || sampleBusyRef.current)return;
+    if(uploadEpoch===undefined || sampleBusyRef.current || !sampleIndicesRef.current.includes(index))return;
     const previouslySaved = !!sampleRowsRef.current[index]?.uploaded;
-    setAmendmentBusy(true);
+    setSampleOperationBusy(true);
+    setSampleError(null);
     setSampleRows(rows=>({...rows,[index]:{progress:0,uploaded:false,error:null}}));
     let uploadConfirmed = false;
     try{
@@ -407,18 +412,24 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
       if(!mounted.current||sourceVersionRef.current!==uploadEpoch)return;
       await amendment?.onUploaded(index);
       if(!mounted.current)return;
-      const uploaded={progress:100,uploaded:true,error:null};sampleRowsRef.current={...sampleRowsRef.current,[index]:uploaded};setSampleRows(sampleRowsRef.current);
-      const persisted=persistableSampleIndices(sampleIndicesRef.current).sort((a,b)=>a-b);
-      await saveSampleIndices(persisted);
+      const markUploaded = () => {
+        sampleRowsRef.current={...sampleRowsRef.current,[index]:{progress:100,uploaded:true,error:null}};
+        setSampleRows(sampleRowsRef.current);
+      };
+      if (amendment) markUploaded();
+      const persisted=persistableSampleIndices(sampleIndicesRef.current,index).sort((a,b)=>a-b);
+      const saved=await saveSampleIndices(persisted,true);
+      if (!amendment && saved && mounted.current && sourceVersionRef.current===uploadEpoch) markUploaded();
     }catch(failure){
       if(!mounted.current||sourceVersionRef.current!==uploadEpoch)return;
+      if (failure instanceof Error && failure.message === 'sample_selection_save_failed') return;
       const response = axios.isAxiosError(failure) ? failure.response : undefined;
       const detail = response?.data?.detail;
       const refusal = sampleUploadRefusal(detail);
       const removed = !uploadConfirmed && refusal.removed;
       const uploadNotFound = !uploadConfirmed && response?.status === 404;
       if (amendment && uploadNotFound && detail === 'Sample source not found') {
-        setAmendmentBusy(false);
+        setSampleOperationBusy(false);
         amendment.onSourceChanged();
         return;
       }
@@ -439,7 +450,6 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
           route: '/seller-workspace/listing-source/{connection_id}/{source_version}/samples/{index}',
         });
       }
-      if (amendment && failure instanceof Error && failure.message === 'sample_selection_save_failed') return;
       const uncertain = !!amendment && !uploadConfirmed && axios.isAxiosError(failure) &&
         (!response || response.status === 408 || response.status >= 500);
       const refreshFailed = !!amendment && uploadConfirmed;
@@ -457,7 +467,7 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
         amendment.onUploadNeedsReload(index);
       }
       setSampleRows(rows=>({...rows,[index]:{progress:0,uploaded:frozen && previouslySaved && !needsReload,error:copy}}));
-    } finally { if (mounted.current) setAmendmentBusy(false); }
+    } finally { setSampleOperationBusy(false); }
 
   };
   return (
@@ -479,7 +489,7 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
           <button type="button" className={buttonClass} disabled={sampleBusy}
             aria-label={`Use existing file for ${sampleName} (file ${sampleIndex+1})`}
             onClick={() => void selectExistingSample(sampleIndex)}>Use existing file</button>}
-        {row&&row.progress>0&&<progress aria-label={`Upload progress ${sampleName} (file ${sampleIndex+1})`} value={row.progress} max={100}>{row.progress}%</progress>}{row?.uploaded&&<p role="status" className="text-xs text-green-800">{frozen ? 'Selected for review.' : 'Uploaded and saved for review.'}</p>}{row?.error&&<p role="alert" className="text-xs text-red-800">{row.error}</p>}</>}</div>}</td>}</tr>;})}</tbody></table></div>}
+        {row&&row.progress>0&&<progress aria-label={`Upload progress ${sampleName} (file ${sampleIndex+1})`} value={row.progress} max={100}>{row.progress}%</progress>}{row?.uploaded&&(frozen||!sampleBusy)&&<p role="status" className="text-xs text-green-800">{frozen ? 'Selected for review.' : 'Uploaded and saved for review.'}</p>}{row?.error&&<p role="alert" className="text-xs text-red-800">{row.error}</p>}</>}</div>}</td>}</tr>;})}</tbody></table></div>}
       {!loading && !error && filtered.length === 0 && <p className="p-8 text-center text-sm text-gray-500">{query ? 'No loaded files match your search.' : 'No files found in this connected folder.'}</p>}
       {loading && <p role="status" className="p-5 text-sm text-gray-600">Loading files…</p>}
       {cursor && !error && <div className="border-t border-gray-200 p-4 text-center"><button type="button" disabled={loading} onClick={loadMore} className={buttonClass}>Load more files</button></div>}
