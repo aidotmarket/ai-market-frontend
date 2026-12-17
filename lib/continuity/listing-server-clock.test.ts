@@ -39,6 +39,18 @@ describe('conservative Redis epoch clock', () => {
     expect(clock.begin()!(Number.MAX_SAFE_INTEGER)).toBe(false);
   });
 
+  it('uses the earliest defensible Redis time when observing expiry', () => {
+    const { clock, reading } = fixture();
+    const accept = clock.begin()!;
+    Object.assign(reading, { monotonic: 20, wall: 1020 });
+    expect(accept(serverTime)).toBe(true);
+    expect(clock.lowerBound()).toBe(serverTime - 4);
+    Object.assign(reading, { monotonic: 40, wall: 1040 });
+    expect(clock.lowerBound()).toBe(serverTime + 13);
+    clock.invalidate();
+    expect(clock.lowerBound()).toBeUndefined();
+  });
+
   it('rejects a repeated server sample after a reliably measured gap', () => {
     const { clock, reading } = fixture();
     expect(clock.begin()!(serverTime)).toBe(true);

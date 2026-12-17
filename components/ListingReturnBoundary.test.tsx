@@ -13,6 +13,8 @@ import { advanceAuthSessionOwner, authSessionOwner } from '@/lib/auth-session-ow
 import { openCheckpoint, type CheckpointOptions } from '@/lib/continuity/checkpoint';
 import { createHttpListingAdmissionProvider, createListingAdmissionProvider,
   type ListingAdmissionDependencies } from '@/lib/continuity/listing-admission';
+import { LISTING_RETURN_JOURNAL } from '@/lib/continuity/listing-return-journal';
+import type { ListingReturnOperation } from '@/lib/continuity/listing-admission-http';
 import type { ListingAdmission, ListingReturnIntent } from '@/lib/continuity/listing';
 import { anonymousAllAIResources } from '@/lib/i18n/anonymous-allai';
 import { useAuthStore } from '@/store/auth';
@@ -20,7 +22,7 @@ import type { User } from '@/types';
 import type { ListingReturnAdapter } from './ListingReturnBoundary';
 import { SupportPrivateBoundary } from './SupportPrivateBoundary';
 
-const router = vi.hoisted(() => ({ replace: vi.fn(), link: vi.fn() }));
+const router = vi.hoisted(() => ({ replace: vi.fn(), link: vi.fn(), push: vi.fn() }));
 const writes = vi.hoisted(() => ({ createInquiry: vi.fn(), replyToConversation: vi.fn(), getConversation: vi.fn() }));
 vi.mock('next/navigation', () => ({
   usePathname: () => location.pathname,
@@ -298,9 +300,19 @@ function httpListing() {
   const held = new Map<string, Promise<Response>>();
   const started = Date.now();
   const serverTime = () => 100_500 + Date.now() - started;
-  const restore = () => response('restore', { operation: 'restore', authorization, serverTime: serverTime(), key });
-  const fetcher = vi.fn<(url: string, init?: RequestInit) => Promise<Response>>(async url => {
+  let minimumRevision = 0;
+  const restore = () => response('restore', {
+    operation: 'restore', authorization: { ...authorization, minimumRevision }, serverTime: serverTime(), key,
+  });
+  const returnRequests: Array<{ endpoint: string; operation: ListingReturnOperation; init: RequestInit }> = [];
+  const receipt = (endpoint: string, attemptId = 'c1'.repeat(32), expiresAt: number = authorization.expiresAt) =>
+    response('return/' + endpoint, { attemptId, expiresAt });
+  const returnAuthority = vi.fn<NonNullable<Parameters<typeof createHttpListingAdmissionProvider>[1]['returnAuthority']>>(() => 'active');
+  const fetcher = vi.fn<(url: string, init?: RequestInit) => Promise<Response>>(async (url, init) => {
     const endpoint = url.split('/').at(-1)!;
+    if (endpoint === 'prepare' || endpoint === 'cancel') {
+      returnRequests.push({ endpoint, operation: JSON.parse(String(init?.body)), init: init! });
+    }
     const next = held.get(endpoint);
     if (next) {
       held.delete(endpoint);
@@ -310,8 +322,13 @@ function httpListing() {
       case 'clock': return response('clock', { serverTime: serverTime() });
       case 'visit': return response('visit');
       case 'checkpoint': return response('checkpoint', { operation: 'start', authorization, key });
-      case 'revalidate': return response('revalidate', { authorization, serverTime: serverTime() });
+      case 'revalidate': return response('revalidate', { authorization: { ...authorization, minimumRevision }, serverTime: serverTime() });
       case 'restore': return restore();
+      case 'prepare': {
+        minimumRevision = returnRequests.at(-1)!.operation.revision;
+        return receipt(endpoint);
+      }
+      case 'cancel': return receipt(endpoint);
       default: throw new Error('Unexpected mocked route');
     }
   });
@@ -335,6 +352,7 @@ function httpListing() {
         maxElapsedErrorMs: 1, maxElapsedDriftPpm: 100, maxServerSkewMs: 2,
       } },
       canStart: () => true, canRestore: () => true, isCurrent: () => true,
+      returnAuthority,
       subscribe(listener) {
         invalidate = listener;
         return () => { invalidate = () => {}; };
@@ -346,7 +364,9 @@ function httpListing() {
   const original = makeDocument();
   const listing = ({ provider }: ReturnType<typeof makeDocument>) => <StrictMode>
     <SupportPrivateBoundary listingReturnAdapter={f.adapter} listingAdmissionProvider={provider}>
-      <ListingInquiry listingId={listingId} listingSlug="alpha" listingTitle="Fixture" showSample={false} schemaHref="#listing-schema" />
+      {location.pathname === '/login' ? <LoginForm />
+        : location.pathname === '/register' ? <TermsVersionProvider initialVersion="1.2"><RegisterForm /></TermsVersionProvider>
+          : <ListingInquiry listingId={listingId} listingSlug="alpha" listingTitle="Fixture" showSample={false} schemaHref="#listing-schema" />}
     </SupportPrivateBoundary>
   </StrictMode>;
   const endpoints = () => fetcher.mock.calls.map(([url]) => url.split('/').at(-1));
@@ -373,7 +393,8 @@ function httpListing() {
     } finally { opened.checkpoint.release(); }
   }
   return { f, original, makeDocument, listing, admit, ask, close, response, restore, held, endpoints, turns,
-    abandonedBootstrap, scope, authorization, apiOrigin, snapshot };
+    abandonedBootstrap, scope, authorization, apiOrigin, snapshot, returnRequests, receipt, returnAuthority,
+    setFloor: (revision: number) => { minimumRevision = revision; } };
 }
 
 function expectProtectedHttpTurn(h: ReturnType<typeof httpListing>, revision: number) {
@@ -409,6 +430,358 @@ function questionStream() {
     source_revision_set: 'c'.repeat(64), next_step: null });
   return { body, cancel, bytes, chunk, frame, answer, close: () => controller.close() };
 }
+
+async function chooseHttpReturn(entry: 'login' | 'register') {
+  fireEvent.click(screen.getByRole('button', { name: copy.askSeller }));
+  await act(async () => fireEvent.click(screen.getByRole('button', { name: entry === 'login' ? copy.sellerSignIn : copy.sellerSignUp })));
+}
+
+describe('HTTP listing return navigation', () => {
+  it.each(['login', 'register'] as const)('waits for the durable prepare receipt before opening %s, then cancels on Back', async entry => {
+    const h = httpListing();
+    const prepare = deferred<Response>();
+    const canceled = deferred<Response>();
+    const restore = deferred<Response>();
+    try {
+      const view = await h.admit();
+      h.held.set('prepare', prepare.promise);
+      await chooseHttpReturn(entry);
+      const [{ operation, init }] = h.returnRequests;
+      expect(operation).toEqual({ flowId: h.scope.flowId, listingId: h.scope.resourceId, destination,
+        requestId: expect.any(String), previousAttemptId: null, entry, revision: 1, selection: { kind: 'draft', draftRevision: 1 } });
+      expect(init).toMatchObject({ method: 'POST', credentials: 'include', mode: 'cors', redirect: 'error',
+        cache: 'no-store', referrerPolicy: 'no-referrer', headers: {
+          'Content-Type': 'application/json', 'X-Listing-Flow-Grant': h.authorization.credential,
+        } });
+      const stored = sessionStorage.getItem(LISTING_RETURN_JOURNAL)!;
+      expect(JSON.parse(stored)).toMatchObject({ phase: 'pending', operation, scope: h.scope, expiresAt: h.authorization.expiresAt });
+      expect(stored).not.toContain(h.authorization.credential);
+      expect(stored).not.toContain(first);
+      expect(router.push).not.toHaveBeenCalled();
+      expect(screen.queryByRole('button', { name: 'Ask allAI' })).toBeNull();
+      edit(independent);
+      expect(h.snapshot().draft.question).toBe(first);
+      h.setFloor(1);
+      router.push.mockImplementationOnce(() => {
+        expect(JSON.parse(sessionStorage.getItem(LISTING_RETURN_JOURNAL)!)).toMatchObject({
+          phase: 'prepared', receipt: { attemptId: 'c1'.repeat(32), expiresAt: 160_000 },
+        });
+      });
+      await act(async () => prepare.resolve(h.receipt('prepare')));
+      const href = entry === 'login' ? authURL : registrationURL;
+      expect(router.push).toHaveBeenCalledExactlyOnceWith(href);
+      expect(h.f.adapter.prepare).not.toHaveBeenCalled();
+      route(href);
+      view.rerender(h.listing(h.original));
+      expect(screen.getByRole('heading', { name: entry === 'login' ? 'Log in to ai.market' : 'Create your account' })).toBeTruthy();
+      expect(h.returnRequests).toHaveLength(1);
+      h.held.set('cancel', canceled.promise);
+      h.held.set('restore', restore.promise);
+      route(destination);
+      await act(async () => view.rerender(h.listing(h.original)));
+      expect(h.returnRequests[1].operation).toEqual(operation);
+      expect(h.endpoints()).not.toContain('restore');
+      expect(question()).toBe('');
+      await act(async () => canceled.resolve(h.receipt('cancel')));
+      expect(h.endpoints().slice(-2)).toEqual(['cancel', 'restore']);
+      expect(question()).toBe('');
+      await act(async () => restore.resolve(h.restore()));
+      expect(question()).toBe(first);
+      expect(screen.getByText(copy.sellerDraft)).toBeTruthy();
+      expect(screen.queryByRole('button', { name: copy.sendSeller })).toBeNull();
+      expect(h.endpoints().filter(value => value === 'checkpoint')).toHaveLength(1);
+      expect(h.turns()).toHaveLength(0);
+      await lifecycle('focus', h.original.win);
+      expect(h.endpoints().at(-1)).toBe('revalidate');
+      expect(question()).toBe(first);
+    } finally { await h.close(); }
+  });
+
+  it('cancels before preparation completes, ignores the late reply and uses the acknowledged predecessor for a fresh revision', async () => {
+    const h = httpListing();
+    const late = deferred<Response>();
+    try {
+      await h.admit();
+      h.held.set('prepare', late.promise);
+      await chooseHttpReturn('register');
+      const old = h.returnRequests[0];
+      await act(async () => fireEvent.click(screen.getByRole('button', { name: copy.cancel })));
+      expect(h.returnRequests[1].operation).toEqual(old.operation);
+      expect(old.init.signal?.aborted).toBe(true);
+      await act(async () => late.resolve(h.receipt('prepare')));
+      expect(router.push).not.toHaveBeenCalled();
+      expect(question()).toBe(first);
+      edit(independent);
+      h.held.set('prepare', Promise.resolve(h.receipt('prepare', 'd2'.repeat(32))));
+      await chooseHttpReturn('login');
+      expect(h.returnRequests[2].operation).toMatchObject({
+        previousAttemptId: 'c1'.repeat(32), revision: 2, selection: { kind: 'draft', draftRevision: 2 }, entry: 'login',
+      });
+      expect(h.returnRequests[2].operation.requestId).not.toBe(old.operation.requestId);
+      expect(router.push).toHaveBeenCalledExactlyOnceWith(authURL);
+    } finally { await h.close(); }
+  });
+
+  it('replays an unresolved cancellation after reload and withholds a local seal below the server floor', async () => {
+    const h = httpListing();
+    const lateCancel = deferred<Response>();
+    try {
+      const view = await h.admit();
+      await chooseHttpReturn('login');
+      const original = h.returnRequests[0].operation;
+      h.held.set('cancel', lateCancel.promise);
+      await act(async () => fireEvent.click(screen.getByRole('button', { name: copy.cancel })));
+      await lifecycle('pagehide', h.original.win);
+      h.setFloor(2);
+      await reloadHttpListing(h, view);
+      expect(h.returnRequests.map(({ endpoint, operation }) => [endpoint, operation])).toEqual([
+        ['prepare', original], ['cancel', original], ['cancel', original],
+      ]);
+      expect(h.endpoints().slice(-2)).toEqual(['cancel', 'restore']);
+      expect(screen.getByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' }).readOnly).toBe(true);
+      expect(question()).toBe('');
+      expect(h.snapshot().draft.question).toBe(first);
+      await act(async () => lateCancel.resolve(h.receipt('cancel')));
+      expect(h.endpoints().filter(value => value === 'restore')).toHaveLength(1);
+      expect(router.push).toHaveBeenCalledTimes(1);
+    } finally { await h.close(); }
+  });
+
+  it('rejects a crossed cancellation ID and retries the identical request before restoring', async () => {
+    const h = httpListing();
+    try {
+      await h.admit();
+      await chooseHttpReturn('login');
+      h.held.set('cancel', Promise.resolve(h.receipt('cancel', 'ff'.repeat(32))));
+      await act(async () => fireEvent.click(screen.getByRole('button', { name: copy.cancel })));
+      expect(h.endpoints()).not.toContain('restore');
+      expect(question()).toBe('');
+      await act(async () => fireEvent.click(screen.getByRole('button', { name: copy.cancel })));
+      expect(h.returnRequests[2].operation).toEqual(h.returnRequests[1].operation);
+      expect(question()).toBe(first);
+    } finally { await h.close(); }
+  });
+
+  it('requires trusted completion for the prepared ID and deadline before a disarmed authenticated return', async () => {
+    const h = httpListing();
+    try {
+      const view = await h.admit();
+      await chooseHttpReturn('register');
+      route(registrationURL);
+      h.f.at(registrationURL);
+      view.rerender(h.listing(h.original));
+      await act(async () => auth(buyer));
+      const grant = { ...h.authorization, accountId: buyer, sessionGeneration: 'authenticated', minimumRevision: 1 };
+      let authorizedTime = 100_501;
+      const result: Completion = {
+        status: 'completed', id: 'c1'.repeat(32), accountId: buyer, method: 'verified-email-sign-in',
+        intent: { scope: h.scope, revision: 1, selection: { kind: 'draft', draftRevision: 1 } },
+        admission: {
+          ...h.f.start, operation: 'restore', authOwner: authSessionOwner(), credential: grant.credential, key: new Uint8Array(32).fill(11),
+          options: { scope: h.scope, storage: sessionStorage, authorization: () => grant, now: () => authorizedTime,
+            authorizationTime: () => authorizedTime },
+        },
+      };
+      h.f.verdict({ ...result, id: 'ef'.repeat(32) });
+      await act(async () => h.f.invalidation());
+      expect(router.replace).not.toHaveBeenCalled();
+      h.f.verdict(result);
+      authorizedTime = grant.expiresAt;
+      await act(async () => h.f.invalidation());
+      expect(router.replace).not.toHaveBeenCalled();
+      authorizedTime = 100_502;
+      await act(async () => h.f.invalidation());
+      expect(router.replace).toHaveBeenCalledExactlyOnceWith(destination);
+      route(destination);
+      await act(async () => view.rerender(h.listing(h.original)));
+      expect(question()).toBe(first);
+      expect(screen.queryByRole('button', { name: copy.sendSeller })).toBeNull();
+      expect(h.returnRequests).toHaveLength(1);
+    } finally { await h.close(); }
+  });
+
+  it('reserves the exact sealed turn and restores it alongside the independent draft without replaying the turn', async () => {
+    const h = httpListing();
+    try {
+      await h.admit();
+      const completed = questionStream();
+      h.held.set('stream', Promise.resolve(h.response('stream', completed.body)));
+      await h.ask();
+      await act(async () => {
+        completed.chunk(completed.answer('Verified answer'));
+        completed.chunk(completed.frame('done', { outcome: 'answer', elapsed_ms: 20 }));
+        completed.close();
+      });
+      edit(independent);
+      const before = h.snapshot();
+      fireEvent.click(within(screen.getByRole('listitem')).getByRole('button', { name: copy.askSeller }));
+      await act(async () => fireEvent.click(screen.getByRole('button', { name: copy.sellerSignIn })));
+      expect(h.returnRequests[0].operation).toMatchObject({
+        revision: before.revision, selection: { kind: 'turn', ordinal: 1 },
+      });
+      await act(async () => fireEvent.click(screen.getByRole('button', { name: copy.cancel })));
+      expect(question()).toBe(independent);
+      expect(screen.getByText(copy.sellerDraft).parentElement?.textContent).toContain(first);
+      expect(h.snapshot()).toEqual(before);
+      expect(h.turns()).toHaveLength(1);
+    } finally { await h.close(); }
+  });
+
+  it('requires independent replacement-document cancellation authority before sending any replay', async () => {
+    const h = httpListing();
+    const lost = deferred<Response>();
+    try {
+      const view = await h.admit();
+      h.held.set('prepare', lost.promise);
+      await chooseHttpReturn('register');
+      await lifecycle('pagehide', h.original.win);
+      h.returnAuthority.mockReturnValue(undefined);
+      view.unmount();
+      const replacement = h.makeDocument();
+      await act(async () => { render(h.listing(replacement)); });
+      expect(h.returnRequests).toHaveLength(1);
+      expect(question()).toBe('');
+      expect(h.endpoints()).not.toContain('restore');
+      h.returnAuthority.mockReturnValue('active');
+      await act(async () => replacement.invalidate());
+      expect(h.returnRequests[1].operation).toEqual(h.returnRequests[0].operation);
+      expect(question()).toBe(first);
+      await act(async () => lost.resolve(h.receipt('prepare')));
+      expect(router.push).not.toHaveBeenCalled();
+      expect(h.endpoints().filter(value => value === 'checkpoint')).toHaveLength(1);
+    } finally { await h.close(); }
+  });
+
+  it('reconciles an unresolved attempt after reloading on registration and returning to the listing', async () => {
+    const h = httpListing();
+    try {
+      const view = await h.admit();
+      await chooseHttpReturn('register');
+      route(registrationURL);
+      view.rerender(h.listing(h.original));
+      await lifecycle('pagehide', h.original.win);
+      view.unmount();
+      const replacement = h.makeDocument();
+      const authView = render(h.listing(replacement));
+      await screen.findByRole('heading', { name: 'Create your account' });
+      expect(h.returnRequests).toHaveLength(1);
+      route(destination);
+      await act(async () => authView.rerender(h.listing(replacement)));
+      expect(h.returnRequests[1].operation).toEqual(h.returnRequests[0].operation);
+      expect(h.returnRequests[1].endpoint).toBe('cancel');
+      expect(question()).toBe(first);
+      expect(router.push).toHaveBeenCalledTimes(1);
+    } finally { await h.close(); }
+  });
+
+  it('keeps the existing seal editable when the pending journal cannot be written', async () => {
+    const h = httpListing();
+    try {
+      await h.admit();
+      const setItem = Storage.prototype.setItem;
+      vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, name, value) {
+        if (name === LISTING_RETURN_JOURNAL) throw new Error('Storage unavailable');
+        setItem.call(this, name, value);
+      });
+      await chooseHttpReturn('login');
+      expect(h.returnRequests).toHaveLength(0);
+      expect(router.push).not.toHaveBeenCalled();
+      edit(independent);
+      expect(h.snapshot().draft.question).toBe(independent);
+    } finally { await h.close(); }
+  });
+
+  it.each(['malformed', 'extended deadline', 'timeout', 'body timeout', 'storage failure'] as const)(
+    'keeps work sealed after a %s and allows only cancellation before retry', async failure => {
+      const h = httpListing();
+      try {
+        await h.admit();
+        const late = deferred<Response>();
+        const cancelBody = vi.fn();
+        if (failure === 'malformed') h.held.set('prepare', Promise.resolve(h.response('return/prepare', { attemptId: 'invalid' })));
+        if (failure === 'extended deadline') h.held.set('prepare', Promise.resolve(h.receipt('prepare', 'c1'.repeat(32), 160_001)));
+        if (failure === 'timeout' || failure === 'body timeout') {
+          vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+          h.held.set('prepare', late.promise);
+        }
+        if (failure === 'body timeout') {
+          const response = h.response('return/prepare', new ReadableStream({ cancel: cancelBody }));
+          response.headers.set('content-type', 'application/json');
+          late.resolve(response);
+        }
+        if (failure === 'storage failure') {
+          const setItem = Storage.prototype.setItem;
+          vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, name, value) {
+            if (name === LISTING_RETURN_JOURNAL && JSON.parse(value).phase === 'prepared') throw new Error('Storage unavailable');
+            setItem.call(this, name, value);
+          });
+        }
+        await chooseHttpReturn('login');
+        if (failure === 'timeout' || failure === 'body timeout') {
+          await act(async () => vi.advanceTimersByTimeAsync(10_000));
+          expect(h.returnRequests[0].init.signal?.aborted).toBe(true);
+          if (failure === 'body timeout') expect(cancelBody).toHaveBeenCalledOnce();
+          else await act(async () => late.resolve(h.receipt('prepare')));
+        }
+        expect(router.push).not.toHaveBeenCalled();
+        expect(question()).toBe('');
+        expect(h.snapshot().draft.question).toBe(first);
+        await act(async () => fireEvent.click(screen.getByRole('button', { name: copy.cancel })));
+        expect(h.returnRequests[1].operation).toEqual(h.returnRequests[0].operation);
+        expect(question()).toBe(first);
+      } finally {
+        await h.close();
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it('cancels a hidden-tab prepare on foreground return and disregards its late response', async () => {
+    const h = httpListing();
+    const late = deferred<Response>();
+    const visibility = vi.spyOn(document, 'visibilityState', 'get');
+    try {
+      await h.admit();
+      h.held.set('prepare', late.promise);
+      await chooseHttpReturn('register');
+      visibility.mockReturnValue('hidden');
+      await lifecycle('visibilitychange', h.original.current);
+      expect(h.returnRequests[0].init.signal?.aborted).toBe(true);
+      await act(async () => late.resolve(h.receipt('prepare')));
+      expect(router.push).not.toHaveBeenCalled();
+      expect(h.returnRequests).toHaveLength(1);
+      visibility.mockReturnValue('visible');
+      await lifecycle('visibilitychange', h.original.current);
+      expect(h.returnRequests[1].operation).toEqual(h.returnRequests[0].operation);
+      expect(question()).toBe(first);
+    } finally { await h.close(); }
+  });
+
+  it('discards the previous owner’s prepare response and reconciles only on independently authorized reentry', async () => {
+    const h = httpListing();
+    const late = deferred<Response>();
+    try {
+      const view = await h.admit();
+      h.held.set('prepare', late.promise);
+      await chooseHttpReturn('register');
+      await act(async () => { advanceAuthSessionOwner(false); });
+      expect(h.returnRequests[0].init.signal?.aborted).toBe(true);
+      await act(async () => late.resolve(h.receipt('prepare')));
+      expect(router.push).not.toHaveBeenCalled();
+      expect(question()).toBe('');
+      route(registrationURL);
+      view.rerender(h.listing(h.original));
+      route(destination);
+      await act(async () => view.rerender(h.listing(h.original)));
+      const [, canceled] = h.returnRequests;
+      expect(canceled.operation).toEqual(h.returnRequests[0].operation);
+      expect(h.returnAuthority).toHaveBeenLastCalledWith(expect.objectContaining({
+        document: h.original.current, authOwner: authSessionOwner(),
+      }), h.scope, 'cancel');
+      expect(question()).toBe(first);
+    } finally { await h.close(); }
+  });
+});
 
 it('round trips ordered HTTP turns and an independent draft across immediate disarmed reload', async () => {
   const h = httpListing();

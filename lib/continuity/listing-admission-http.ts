@@ -1,6 +1,6 @@
 import { scopeMatches, type CheckpointOptions } from './checkpoint';
 import type { AnonymousAllAILocale } from '@/lib/i18n/anonymous-allai';
-import type { ListingQuestionResponse, ListingScope } from './listing';
+import type { ListingQuestionResponse, ListingQuestionSelection, ListingScope } from './listing';
 
 export type ListingInitialGrant = Extract<ReturnType<CheckpointOptions['authorization']>, { status: 'active' }>
   & { scope: ListingScope; accountId: null };
@@ -10,6 +10,7 @@ export type ListingAdmissionSelector = Readonly<{ admissionId: string; listingId
 export const canonicalUUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const uuid4 = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const hex = /^[a-f0-9]{64}$/;
+export const MAX_RETURN_REVISION = 99_999_999_999_999;
 const lifetime = 60 * 60 * 1000;
 const requestTimeout = 10_000;
 const maxJsonBytes = 4096;
@@ -17,6 +18,15 @@ const maxQuestionBytes = 64 * 1024;
 export const LISTING_TURN_TIMEOUT_MS = 45_000;
 type ReadbackSelector = Readonly<{ flowId: string; listingId: string; destination: string }>;
 type QuestionSelector = ReadbackSelector & { question: string; locale: AnonymousAllAILocale };
+export type ListingReturnEntry = 'login' | 'register';
+export type ListingReturnOperation = ReadbackSelector & Readonly<{
+  requestId: string;
+  previousAttemptId: string | null;
+  entry: ListingReturnEntry;
+  revision: number;
+  selection: ListingQuestionSelection;
+}>;
+export type ListingReturnReceipt = Readonly<{ attemptId: string; expiresAt: number }>;
 
 export function httpsOrigin(value: string) {
   try {
@@ -40,9 +50,10 @@ function matches(value: unknown, pattern: RegExp): value is string {
   return typeof value === 'string' && pattern.test(value) && !value.endsWith('\n') && !value.endsWith('\r');
 }
 
-function parseGrant(grant: unknown, selector: Pick<ListingAdmissionSelector, 'listingId' | 'destination'>) {
+function parseGrant(grant: unknown, selector: Pick<ListingAdmissionSelector, 'listingId' | 'destination'>, initial: boolean) {
   if (!exact(grant, ['status', 'scope', 'credential', 'accountId', 'sessionGeneration', 'startedAt', 'expiresAt', 'minimumRevision'])
-    || grant.status !== 'active' || grant.accountId !== null || grant.minimumRevision !== 0
+    || grant.status !== 'active' || grant.accountId !== null || !integer(grant.minimumRevision)
+    || (initial && grant.minimumRevision !== 0)
     || !matches(grant.credential, hex) || !integer(grant.startedAt) || !integer(grant.expiresAt)
     || grant.expiresAt <= grant.startedAt || grant.expiresAt - grant.startedAt > lifetime) return;
   const { scope } = grant;
@@ -60,7 +71,7 @@ function parseKey(key: unknown) {
 }
 
 async function post(fetcher: typeof fetch, url: string, signal: AbortSignal,
-  selector?: ListingAdmissionSelector | ReadbackSelector | QuestionSelector, credential?: string, attemptId?: string) {
+  selector?: ListingAdmissionSelector | ReadbackSelector | QuestionSelector | ListingReturnOperation, credential?: string, attemptId?: string) {
   signal.throwIfAborted();
   const body = selector && JSON.stringify(selector);
   if (body && new TextEncoder().encode(body).length > (attemptId ? maxQuestionBytes : maxJsonBytes)) return;
@@ -132,7 +143,7 @@ export function deliverListingCheckpoint(fetcher: typeof fetch, origin: string, 
     const value = await readJson(await post(fetcher, origin + '/listing-continuity/checkpoint', signal, selector), signal);
     signal.throwIfAborted();
     if (!exact(value, ['operation', 'authorization', 'key']) || value.operation !== 'start') return;
-    const grant = parseGrant(value.authorization, selector);
+    const grant = parseGrant(value.authorization, selector, true);
     const key = grant && parseKey(value.key);
     if (grant && key) return { grant, key };
   });
@@ -217,6 +228,39 @@ export async function readListingClock(fetcher: typeof fetch, origin: string, pa
 
 export type ListingReadbackFence = Pick<ListingInitialGrant, 'scope' | 'startedAt' | 'expiresAt'>;
 
+export function validListingReturnOperation(value: unknown): value is ListingReturnOperation {
+  if (!exact(value, ['flowId', 'listingId', 'destination', 'requestId', 'previousAttemptId', 'entry', 'revision', 'selection'])
+    || !matches(value.flowId, uuid4) || !matches(value.listingId, canonicalUUID) || !matches(value.requestId, canonicalUUID)
+    || typeof value.destination !== 'string' || (value.previousAttemptId !== null && !matches(value.previousAttemptId, hex))
+    || (value.entry !== 'login' && value.entry !== 'register') || !integer(value.revision)
+    || value.revision < 1 || value.revision > MAX_RETURN_REVISION) return false;
+  const { selection } = value;
+  const position = exact(selection, ['kind', 'ordinal']) && selection.kind === 'turn' ? selection.ordinal
+    : exact(selection, ['kind', 'draftRevision']) && selection.kind === 'draft' ? selection.draftRevision : undefined;
+  return integer(position) && position > 0 && position <= value.revision;
+}
+
+export function validListingReturnReceipt(value: unknown, operation: ListingReturnOperation, startedAt: number, cutoff: number):
+  value is ListingReturnReceipt {
+  return exact(value, ['attemptId', 'expiresAt']) && matches(value.attemptId, hex)
+    && value.attemptId !== operation.previousAttemptId && integer(value.expiresAt)
+    && value.expiresAt > startedAt && value.expiresAt <= cutoff;
+}
+
+export async function listingReturnRequest(fetcher: typeof fetch, origin: string, action: 'prepare' | 'cancel',
+  operation: ListingReturnOperation, fence: ListingReadbackFence, credential: string, parent: AbortSignal) {
+  if (!httpsOrigin(origin) || !matches(credential, hex) || !validListingReturnOperation(operation)
+    || operation.flowId !== fence.scope.flowId || operation.listingId !== fence.scope.resourceId
+    || operation.destination !== fence.scope.destination) return;
+  try {
+    return await boundedRequest(async signal => {
+      const response = await post(fetcher, origin + '/listing-continuity/return/' + action, signal, operation, credential);
+      const value = await readJson(response, signal);
+      if (validListingReturnReceipt(value, operation, fence.startedAt, fence.expiresAt)) return value;
+    }, parent);
+  } catch { /* Replay cancellation against the durable operation on uncertainty. */ }
+}
+
 export async function readListingCheckpoint(fetcher: typeof fetch, origin: string, operation: 'restore' | 'revalidate',
   fence: ListingReadbackFence, credential: string, parent: AbortSignal) {
   if (!httpsOrigin(origin) || !matches(credential, hex)) return;
@@ -227,7 +271,7 @@ export async function readListingCheckpoint(fetcher: typeof fetch, origin: strin
       signal.throwIfAborted();
       const fields = operation === 'restore' ? ['operation', 'authorization', 'serverTime', 'key'] : ['authorization', 'serverTime'];
       if (!exact(value, fields) || (operation === 'restore' && value.operation !== 'restore') || !integer(value.serverTime)) return;
-      const grant = parseGrant(value.authorization, selector);
+      const grant = parseGrant(value.authorization, selector, false);
       if (!grant || !scopeMatches(grant.scope, fence.scope) || grant.credential !== credential
         || grant.startedAt !== fence.startedAt || grant.expiresAt > fence.expiresAt
         || value.serverTime < grant.startedAt || value.serverTime >= grant.expiresAt) return;

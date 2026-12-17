@@ -860,7 +860,8 @@ describe('dormant listing admission', () => {
     },
   );
 
-  it.each(['lost reply', 'seal failure', 'denial', 'bad scope', 'bad credential', 'bad bytes', 'bad generation', 'expired', 'future start', 'redirect'] as const)(
+  it.each(['lost reply', 'seal failure', 'denial', 'bad scope', 'bad credential', 'bad bytes', 'bad generation',
+    'nonzero initial floor', 'expired', 'future start', 'redirect'] as const)(
     'withholds and fences replacement after %s', async fault => {
       const t = tab();
       t.fetch.mockResolvedValueOnce(http(204));
@@ -871,6 +872,7 @@ describe('dormant listing admission', () => {
         case 'bad credential': t.fetch.mockResolvedValueOnce(delivery({ ...grant, credential: 'A'.repeat(64) })); break;
         case 'bad bytes': t.fetch.mockResolvedValueOnce(delivery(grant, Array(32).fill(256))); break;
         case 'bad generation': t.fetch.mockResolvedValueOnce(delivery({ ...grant, sessionGeneration: '2' })); break;
+        case 'nonzero initial floor': t.fetch.mockResolvedValueOnce(delivery({ ...grant, minimumRevision: 1 })); break;
         case 'expired': t.fetch.mockResolvedValueOnce(delivery({ ...grant, expiresAt: now })); break;
         case 'future start': t.fetch.mockResolvedValueOnce(delivery({ ...grant, startedAt: now + 1 })); break;
         case 'redirect': {

@@ -12,6 +12,7 @@ import { authSessionOwner, isAuthSessionOwner, subscribeAuthSessionOwner } from 
 import { MAX_CHECKPOINT_BYTES } from '@/lib/continuity/checkpoint';
 import { isListingQuestionProtected, openListingCheckpoint, selectedListingQuestion, type ListingAdmission } from '@/lib/continuity/listing';
 import { ListingAdmissionInput } from '@/lib/continuity/listing-admission';
+import type { ListingReturnEntry } from '@/lib/continuity/listing-admission-http';
 import { LISTING_TURN_TIMEOUT_MS } from '@/lib/continuity/listing-admission-http';
 import type { Action, Snapshot } from '@/lib/continuity/state';
 import { anonymousAllAIResources, isAnonymousSafeOutcome, isListingSellerFallback, type AnonymousAllAILocale, type AnonymousSafeOutcome } from '@/lib/i18n/anonymous-allai';
@@ -110,6 +111,8 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
   const initialEditable = visible && admissionInput?.canEdit(resource);
   const entry = visible ? admissionInput?.entry : undefined;
   const initialInput = entry?.listingId === listingId && entry.destination === destination ? entry : undefined;
+  const hold = visible ? admissionInput?.returnHold : undefined;
+  const returnHold = hold?.listingId === listingId && hold.destination === destination ? hold : undefined;
   const [view, setView] = useState<View>({ snapshot: null });
   const returnedDraft = useRef<{ admission: ListingAdmission; question: string }>(null);
   const suspendedAdmissions = useRef(new WeakSet<ListingAdmission>());
@@ -120,6 +123,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
     retry: (interrupt: boolean) => void;
     chooseSeller: (question?: string, ordinal?: number) => void;
     prepareReturn: (entry: 'login' | 'register') => boolean;
+    navigateReturn: (entry: ListingReturnEntry) => void;
     discardRestored: () => void;
     canStageSeller: (question: string) => boolean;
     sendSeller: (copy: ListingQuestionResources, expectedText: string, ordinal?: number, sourceRevision?: number) => void;
@@ -426,6 +430,16 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
       }
     }
 
+    function returnIntent() {
+      if (!revalidate() || !snapshot || !sellerChoice || !sellerEligible(sellerChoice)) return;
+      const selection = sellerOrdinal === undefined
+        ? { kind: 'draft', draftRevision: snapshot.draftRevision } as const
+        : { kind: 'turn', ordinal: sellerOrdinal } as const;
+      if (selectedListingQuestion(snapshot, selection) === sellerChoice) {
+        return { scope: admission!.options.scope, revision: snapshot.revision, selection };
+      }
+    }
+
     controls.current = {
       admission,
       accept,
@@ -438,12 +452,13 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
         publish();
       },
       prepareReturn: (entry) => {
-        if (!revalidate() || !snapshot || !sellerChoice || !sellerEligible(sellerChoice)) return false;
-        const selection = sellerOrdinal === undefined
-          ? { kind: 'draft', draftRevision: snapshot.draftRevision } as const
-          : { kind: 'turn', ordinal: sellerOrdinal } as const;
-        if (selectedListingQuestion(snapshot, selection) !== sellerChoice) return false;
-        return admission.prepareReturn?.({ scope: admission.options.scope, revision: snapshot.revision, selection }, entry) ?? false;
+        const intent = returnIntent();
+        return !!intent && (admission.prepareReturn?.(intent, entry) ?? false);
+      },
+      navigateReturn: entry => {
+        if (abort || unsaved) return;
+        const intent = returnIntent();
+        if (intent) admission.navigateReturn?.(intent, entry);
       },
       discardRestored: () => {
         if (!revalidate()) return;
@@ -550,7 +565,13 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
           ))}
         </ol>
       )}
-      {!snapshot && (!initialEditable || initialInput) && <p role="status" className="mb-3 text-sm text-gray-700">
+      {returnHold && <div className="mb-3 text-sm">
+        <p role="status">{returnHold.canceling ? copy.sellerAuthCanceling : copy.sellerAuthPending}</p>
+        <button type="button" disabled={returnHold.canceling} onClick={returnHold.cancel} className="min-h-11 underline">
+          {copy.cancel}
+        </button>
+      </div>}
+      {!returnHold && !snapshot && (!initialEditable || initialInput) && <p role="status" className="mb-3 text-sm text-gray-700">
         {initialInput?.pending ? 'Opening Listing Q&A…' : 'Listing Q&A is unavailable for this session.'}
       </p>}
       <textarea aria-label="Your question" autoComplete="off" rows={3} value={question}
@@ -584,6 +605,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
         <SellerQuestionChoice scope={{ listingId, destination, ...listingVisit(admission) }}
           question={sellerChoice} independentQuestion={question === sellerChoice || isListingQuestionProtected(snapshot, question) ? undefined : question} copy={copy}
           current={() => controls.current?.canStageSeller(sellerChoice) ?? false}
+          navigateReturn={admission.navigateReturn ? entry => controls.current?.navigateReturn(entry) : undefined}
           prepareReturn={(admission.prepareReturn || admission.requirePreparedReturn)
             ? entry => controls.current?.prepareReturn(entry) ?? false : undefined}
           onCancel={() => controls.current?.chooseSeller()} />

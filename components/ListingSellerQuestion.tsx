@@ -29,7 +29,7 @@ export function sellerQuestionLengthIssue(question: string) {
 }
 
 export function SellerQuestionChoice({ scope, question, independentQuestion, copy, onCancel, current, onAuthNavigation,
-  prepareReturn, surface = 'widget' }: {
+  prepareReturn, navigateReturn, surface = 'widget' }: {
   scope: ListingDraftScope;
   surface?: 'widget' | 'panel';
   question: string;
@@ -38,6 +38,7 @@ export function SellerQuestionChoice({ scope, question, independentQuestion, cop
   onCancel: () => void;
   current: () => boolean;
   prepareReturn?: (entry: 'login' | 'register') => boolean;
+  navigateReturn?: (entry: 'login' | 'register') => void;
   onAuthNavigation?: () => void;
 }) {
   const titleId = useId();
@@ -57,7 +58,13 @@ export function SellerQuestionChoice({ scope, question, independentQuestion, cop
       <p className="my-1 whitespace-pre-wrap break-words">{question}</p>
       <p>{canNavigate ? copy.sellerAuth : copy.sellerAuthUnavailable}</p>
       <div className="flex flex-wrap gap-x-4 text-[#3F51B5]">
-        {canNavigate && (['register', 'login'] as const).map(entry => (
+        {canNavigate && (['register', 'login'] as const).map(entry => navigateReturn ? (
+          <button key={entry} type="button" className="inline-flex min-h-11 items-center underline" onClick={() => {
+            if (current() && !sellerQuestionLengthIssue(question)) navigateReturn(entry);
+          }}>
+            {entry === 'register' ? copy.sellerSignUp : copy.sellerSignIn}
+          </button>
+        ) : (
           <Link key={entry} href={`/${entry}?redirect=${redirect}`} prefetch={false}
             onNavigate={event => {
               if (!current() || sellerQuestionLengthIssue(question)
