@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import {isDeepStrictEqual} from 'node:util';
 import {act,cleanup,fireEvent,render,screen,waitFor,within} from '@testing-library/react';
 import {afterEach,beforeEach,expect,it,vi} from 'vitest';
 import {AxiosError,type AxiosAdapter} from 'axios';
@@ -23,7 +24,7 @@ const org='00000000-0000-4000-8000-000000000003';
 const token=`header.${btoa(JSON.stringify({sub:a,org_id:org,exp:4102444800}))}.signature`;
 const originalApiAdapter=api.defaults.adapter,originalNativeAdapter=nativeClient.defaults.adapter;
 beforeEach(()=>{useAuthStore.setState({token,user:{id:a} as never});resetSellerListingDraftOwnerForTests();});
-afterEach(()=>{cleanup();api.defaults.adapter=originalApiAdapter;nativeClient.defaults.adapter=originalNativeAdapter;vi.restoreAllMocks();});
+afterEach(()=>{cleanup();sessionStorage.clear();api.defaults.adapter=originalApiAdapter;nativeClient.defaults.adapter=originalNativeAdapter;vi.restoreAllMocks();});
 
 function backend(){
   // Model bf46896b: pointer precondition precedes creation/mutation, while
@@ -31,11 +32,14 @@ function backend(){
   const drafts=new Map<string,SavedListingDraft & {organization_id:string|null}>();
   const sources=new Map<string,SourceRead>();
   const receipts=new Map<string,{source:SourceRead;current_draft_id:string}>();
+  const draftRequestIds=new Map<string,string>();
   let loseResponse=false;let draftReads=0;
+  let loseDraftResponse=false;
   let beforeSourceRead:((id:string|null)=>void)|undefined;
   let afterSourceSave:(()=>void)|undefined;
   let readDraft:(()=>Promise<SavedListingDraft|null>)|undefined;
   let saveDraft:((draft:SavedListingDraft)=>Promise<SavedListingDraft>)|undefined;
+  let replayDraft:((draft:SavedListingDraft)=>Promise<SavedListingDraft>)|undefined;
   const sourceReads:Array<string|null>=[];
   const writes:Array<Record<string,unknown>>=[];
   let current:string|null=null;
@@ -57,16 +61,28 @@ function backend(){
       else throw new Error(`Unexpected GET ${config.url}`);
     }else{
       const body=JSON.parse(config.data);writes.push(body);
+      const conflict=(code:string,message:string):never=>{throw new AxiosError('conflict','ERR_BAD_REQUEST',config,undefined,
+        {status:409,statusText:'Conflict',headers:{},config,data:{detail:{code,message}}});};
       if(config.url?.endsWith('/listing-draft')){
         expect(body.draft_id).toBeUndefined();
-        const row=current?drafts.get(current)!:createOrdinary(a);
-        const next={...row,version:body.expected_version+1,content:body.content};
-        const saved=saveDraft?await saveDraft(next):next;
-        if(saved===next && row.draft_id)drafts.set(row.draft_id,next);
-        data={draft:saved};
+        const row=current?drafts.get(current)!:null;
+        const versionConflict=()=>conflict('DRAFT_CONFLICT','Draft changed. Reload the saved draft before saving again.');
+        if(row?.draft_id&&draftRequestIds.get(row.draft_id)===body.request_id){
+          if(row.version!==body.expected_version+1||!isDeepStrictEqual(row.content,body.content))versionConflict();
+          data={draft:replayDraft?await replayDraft(row):row};
+        }else{
+          if((row?.version??0)!==body.expected_version)versionConflict();
+          const previous=row??createOrdinary(a);
+          const next={...previous,version:body.expected_version+1,content:body.content};
+          const saved=saveDraft?await saveDraft(next):next;
+          if(saved===next && previous.draft_id){
+            drafts.set(previous.draft_id,next);
+            draftRequestIds.set(previous.draft_id,body.request_id);
+            if(loseDraftResponse){loseDraftResponse=false;throw new Error('lost draft response');}
+          }
+          data={draft:saved};
+        }
       }else if(config.url?.endsWith('/listing-source')){
-        const conflict=(code:string,message:string):never=>{throw new AxiosError('conflict','ERR_BAD_REQUEST',config,undefined,
-          {status:409,statusText:'Conflict',headers:{},config,data:{detail:{code,message}}});};
         const receipt=receipts.get(body.request_id);
         if(receipt&&receipt.current_draft_id===current&&receipt.source===sources.get(current!))return {data:receipt,status:200,statusText:'OK',headers:{},config};
         if(Object.hasOwn(body,'expected_current_draft_id')&&body.expected_current_draft_id!==current)
@@ -88,12 +104,14 @@ function backend(){
     return {data,status:200,statusText:'OK',headers:{},config};
   };
   api.defaults.adapter=adapter;nativeClient.defaults.adapter=adapter;
-  return {drafts,sources,writes,sourceReads,createOrdinary,onSourceSave:(callback:()=>void)=>{afterSourceSave=callback;},onDraftRead:(callback:()=>Promise<SavedListingDraft|null>)=>{readDraft=callback;},onDraftSave:(callback:typeof saveDraft)=>{saveDraft=callback;},onSourceRead:(callback:(id:string|null)=>void)=>{beforeSourceRead=callback;},get draftReads(){return draftReads;},loseNextResponse:()=>{loseResponse=true;}};
+  return {drafts,sources,writes,sourceReads,createOrdinary,onSourceSave:(callback:()=>void)=>{afterSourceSave=callback;},onDraftRead:(callback:()=>Promise<SavedListingDraft|null>)=>{readDraft=callback;},onDraftSave:(callback:typeof saveDraft)=>{saveDraft=callback;},onDraftReplay:(callback:typeof replayDraft)=>{replayDraft=callback;},onSourceRead:(callback:(id:string|null)=>void)=>{beforeSourceRead=callback;},get draftReads(){return draftReads;},loseNextResponse:()=>{loseResponse=true;},loseNextDraftResponse:()=>{loseDraftResponse=true;}};
 }
-function DraftStatus(){const {draft,sampleIndices,selectionSavePending,selectionSaveFailed}=useSellerListingDraft();return <output data-testid="draft-id" data-sample-decision={draft?.content.sample_decision} data-sample-indices={JSON.stringify(sampleIndices)} data-samples-blocked={selectionSavePending||selectionSaveFailed}>{draft?.draft_id??"empty"}</output>;}
+function DraftStatus(){const {draft,sampleIndices,selectionSavePending,selectionSaveFailed,retry,sampleCapability}=useSellerListingDraft();return <><output data-testid="draft-id" data-sample-decision={draft?.content.sample_decision} data-sample-indices={JSON.stringify(sampleIndices)} data-samples-blocked={selectionSavePending||selectionSaveFailed}>{draft?.draft_id??"empty"}</output>{sampleCapability&&<button onClick={retry}>Retry draft read</button>}</>;}
+const otherConnection={...guidedConnection,id:'other-connection',bucket:'other-bucket'};
 function mount(enabled=true,guided=false,sampleCapability=false){
-  const editor=<><DraftStatus/><SavedWorkspaceData enabled connections={[guidedConnection]}/></>;
-  return render(<SellerListingDraftProvider enabled={enabled} sampleCapability={sampleCapability}>{guided?<GuidedListingFlow capabilities={{...guidedCapabilities,review:{enabled:false,status:'unavailable',reason:'disabled'},listing_licenses:false}} connections={[guidedConnection]} view="data" navigate={vi.fn()}>{editor}</GuidedListingFlow>:editor}</SellerListingDraftProvider>);
+  const connections=sampleCapability?[guidedConnection,otherConnection]:[guidedConnection];
+  const editor=<><DraftStatus/><SavedWorkspaceData enabled connections={connections}/></>;
+  return render(<SellerListingDraftProvider enabled={enabled} sampleCapability={sampleCapability}>{guided?<GuidedListingFlow capabilities={{...guidedCapabilities,review:{enabled:false,status:'unavailable',reason:'disabled'},listing_licenses:false}} connections={connections} view="data" navigate={vi.fn()}>{editor}</GuidedListingFlow>:editor}</SellerListingDraftProvider>);
 }
 async function select(){fireEvent.click(await screen.findByRole('checkbox',{name:'Select weekly/sales.csv'}));}
 function save(){fireEvent.click(screen.getByRole('button',{name:'Save selected files'}));fireEvent.click(screen.getByRole('button',{name:'Confirm selection'}));}
@@ -102,12 +120,13 @@ const sampleSuccess='Uploaded and saved for review.';
 const sampleCheckbox=()=>screen.findByRole<HTMLInputElement>('checkbox',{name:'Offer sales.csv (file 1) as free sample'});
 const sampleNext=()=>within(screen.getByRole('region',{name:'Choose your files'}))
   .getByRole<HTMLButtonElement>('button',{name:'Next: Describe and price →'});
-function mountSampleEditor(persisted:boolean){
+const secondObject={...guidedObjects[0],key:'weekly/extra.csv'};
+function mountSampleEditor(persisted:boolean,withSecondObject=false){
   const model=backend();
   const draft=model.createOrdinary(a);
   draft.content={...draft.content,sample_decision:persisted?'member_files':'none',sample_object_indices:persisted?[0]:[]};
   model.sources.set(a,{version:2,connection_current:true,content:{
-    connection_id:guidedConnection.id,connection_version:guidedConnection.version,version_mode:'current',objects:guidedObjects,
+    connection_id:guidedConnection.id,connection_version:guidedConnection.version,version_mode:'current',objects:withSecondObject?[...guidedObjects,secondObject]:guidedObjects,
   }});
   vi.mocked(uploadWorkspaceSample).mockReset().mockResolvedValue({index:0,size:2048,sha256:'a'.repeat(64),binding:'size_only'});
   mount(true,true,true);
@@ -118,6 +137,9 @@ function uploadSample(){
     target:{files:[new File([new Uint8Array(2048)],'sales.csv')]},
   });
 }
+const uploadInput=()=>screen.getByLabelText<HTMLInputElement>('Upload sample sales.csv (file 1)');
+const secondSampleCheckbox=()=>screen.findByRole<HTMLInputElement>('checkbox',{name:'Offer extra.csv (file 2) as free sample'});
+const connectionPicker=()=>screen.getByRole<HTMLSelectElement>('combobox',{name:'Storage connection'});
 
 it.each([false,true])('waits for the matching ordinary selection PUT with a persisted copy=%s',async persisted=>{
   const model=mountSampleEditor(persisted);
@@ -159,19 +181,194 @@ it.each(['indices','decision','draft','version','error'])('keeps an unconfirmed 
   expect(model.writes).toHaveLength(1);
 });
 
-it('requests a fresh selection receipt when retrying with a new upload after a lost response',async()=>{
+it('replays a committed selection whose response was lost, and waits for the replay receipt',async()=>{
   const model=mountSampleEditor(true);
-  model.onDraftSave(async()=>{throw new Error('lost response');});
+  model.loseNextDraftResponse();
   await sampleCheckbox();
   uploadSample();
   await screen.findByText(/Your sample choice could not be saved/);
+  const committed=model.drafts.get(a)!;
+  expect(committed.version).toBe(2);
+  expect(committed.content.sample_object_indices).toEqual([0]);
+  // The actual endpoint refuses a new request ID with the old version.
+  await expect(saveListingDraft(committed.content,1,crypto.randomUUID())).rejects.toMatchObject({response:{status:409}});
+  let releaseReplay!:()=>void;
+  model.onDraftReplay(row=>new Promise(resolve=>{releaseReplay=()=>resolve(row);}));
+  uploadSample();
+  await screen.findByText('Saving sample choice…');
+  await waitFor(()=>expect(model.writes).toHaveLength(3));
+  expect(model.writes[2]).toEqual(model.writes[0]);
+  expect(screen.queryByText(sampleSuccess)).toBeNull();
+  expect(sampleNext().disabled).toBe(true);
+  await act(async()=>releaseReplay());
+  await screen.findByText(sampleSuccess);
+  expect(model.drafts.get(a)).toBe(committed);
+  await waitFor(()=>expect(sampleNext().disabled).toBe(false));
+});
+
+it.each(['upload','selection PUT'])('serializes sample edits and switches during a delayed %s, then allows retry',async phase=>{
+  const model=mountSampleEditor(true,true);
+  const tick=await sampleCheckbox();
+  const second=await secondSampleCheckbox();
+  fireEvent.click(second);
+  let reject!:()=>void;
+  if(phase==='upload')vi.mocked(uploadWorkspaceSample).mockImplementationOnce(()=>new Promise((_,fail)=>{reject=()=>fail(new Error('upload rejected'));}));
+  else model.onDraftSave(()=>new Promise((_,fail)=>{reject=()=>fail(new Error('selection rejected'));}));
+  uploadSample();
+  await screen.findByText(phase==='upload'?'Uploading local copy…':'Saving sample choice…');
+  await waitFor(()=>expect(reject).toBeTypeOf('function'));
+  expect(connectionPicker().disabled).toBe(true);
+  expect(tick.disabled).toBe(true);
+  expect(second.disabled).toBe(true);
+  const secondUpload=screen.getByLabelText<HTMLInputElement>('Upload sample extra.csv (file 2)');
+  expect(secondUpload.disabled).toBe(true);
+  fireEvent.change(secondUpload,{target:{files:[new File(['test'],'extra.csv')]}});
+  expect(uploadWorkspaceSample).toHaveBeenCalledTimes(1);
+  fireEvent.change(connectionPicker(),{target:{value:otherConnection.id}});
+  expect(connectionPicker().value).toBe(guidedConnection.id);
+  expect(screen.queryByText(sampleSuccess)).toBeNull();
+  expect(sampleNext().disabled).toBe(true);
+  await act(async()=>reject());
+  expect(tick.checked).toBe(true);
+  expect(second.checked).toBe(true);
+  expect(uploadInput().disabled).toBe(false);
+  expect(connectionPicker().disabled).toBe(false);
+  fireEvent.change(connectionPicker(),{target:{value:otherConnection.id}});
+  expect(connectionPicker().value).toBe(otherConnection.id);
+  fireEvent.change(connectionPicker(),{target:{value:guidedConnection.id}});
+  expect((await sampleCheckbox()).checked).toBe(true);
+  expect(screen.queryByText(sampleSuccess)).toBeNull();
+  expect(sampleNext().disabled).toBe(true);
+  model.onDraftSave(undefined);
+  uploadSample();
+  expect(await screen.findByText(sampleSuccess)).toBeTruthy();
+  await waitFor(()=>expect(sampleNext().disabled).toBe(false));
+  expect(model.writes).toHaveLength(phase==='upload'?1:2);
+});
+
+it('allows a clear only after a replacement settles and restores its retry input when the clear fails',async()=>{
+  const model=mountSampleEditor(true);
+  const tick=await sampleCheckbox();
+  let finishUpload!:()=>void;
+  vi.mocked(uploadWorkspaceSample).mockImplementationOnce(()=>new Promise(resolve=>{
+    finishUpload=()=>resolve({index:0,size:2048,sha256:'a'.repeat(64),binding:'size_only'});
+  }));
+  let rejectReplacement!:()=>void;
+  let rejectClear!:()=>void;
+  model.onDraftSave(next=>new Promise((_,reject)=>{
+    if(next.content.sample_decision==='member_files')rejectReplacement=()=>reject(new Error('replacement refused'));
+    else rejectClear=()=>reject(new Error('clear refused'));
+  }));
+  uploadSample();
+  fireEvent.click(tick);
+  expect(tick.checked).toBe(true);
+  expect(model.writes).toHaveLength(0);
+  await act(async()=>finishUpload());
+  await screen.findByText('Saving sample choice…');
+  await waitFor(()=>expect(rejectReplacement).toBeTypeOf('function'));
+  await act(async()=>rejectReplacement());
+
+  fireEvent.click(tick);
+  await waitFor(()=>expect(rejectClear).toBeTypeOf('function'));
+  expect(tick.checked).toBe(false);
+  expect(tick.disabled).toBe(true);
+  expect(connectionPicker().disabled).toBe(true);
+  expect(sampleNext().disabled).toBe(true);
+  await act(async()=>rejectClear());
+  expect(tick.checked).toBe(true);
+  expect(uploadInput().disabled).toBe(false);
+  expect(screen.queryByText(sampleSuccess)).toBeNull();
+  expect(screen.getByText(/could not be cleared/)).toBeTruthy();
+  model.onDraftSave(undefined);
+  fireEvent.click(tick);
+  await waitFor(()=>expect(sampleNext().disabled).toBe(false));
+  expect(model.writes[2]).toEqual(model.writes[1]);
+  expect(model.drafts.get(a)?.content.sample_object_indices).toEqual([]);
+});
+
+it.each(['upload','selection PUT'])('retires the local pending marker when a draft reload interrupts a %s',async phase=>{
+  const model=mountSampleEditor(true);
+  await sampleCheckbox();
+  let finishUpload!:()=>void;
+  let finishSave!:()=>void;
+  let finishRead!:()=>void;
+  if(phase==='upload')vi.mocked(uploadWorkspaceSample).mockImplementationOnce(()=>new Promise(resolve=>{
+    finishUpload=()=>resolve({index:0,size:2048,sha256:'a'.repeat(64),binding:'size_only'});
+  }));
+  else model.onDraftSave(next=>new Promise(resolve=>{finishSave=()=>resolve(next);}));
+  model.onDraftRead(()=>new Promise(resolve=>{finishRead=()=>resolve(model.drafts.get(a)!);}));
+  uploadSample();
+  await screen.findByText(phase==='upload'?'Uploading local copy…':'Saving sample choice…');
+  if(phase==='selection PUT')await waitFor(()=>expect(finishSave).toBeTypeOf('function'));
+  fireEvent.click(screen.getByRole('button',{name:'Retry draft read'}));
+  await screen.findByText('Loading your saved draft…');
+  await act(async()=>phase==='upload'?finishUpload():finishSave());
+  await waitFor(()=>expect(finishRead).toBeTypeOf('function'));
+  await act(async()=>finishRead());
+
+  expect((await sampleCheckbox()).checked).toBe(true);
+  expect(uploadInput().disabled).toBe(false);
+  expect(screen.queryByText(sampleSuccess)).toBeNull();
+  expect(screen.queryByText(/^(Saving sample choice|Uploading local copy)/)).toBeNull();
+  expect(model.writes).toHaveLength(phase==='upload'?0:1);
   model.onDraftSave(undefined);
   uploadSample();
   await screen.findByText(sampleSuccess);
-  expect(model.writes).toHaveLength(2);
-  expect(model.writes[1].expected_version).toBe(model.writes[0].expected_version);
-  expect(model.writes[1].request_id).not.toBe(model.writes[0].request_id);
   await waitFor(()=>expect(sampleNext().disabled).toBe(false));
+});
+
+it('resyncs store indices without discarding a locally ticked, unuploaded row',async()=>{
+  const model=mountSampleEditor(false,true);
+  await sampleCheckbox();
+  fireEvent.click(await secondSampleCheckbox());
+  const row=model.drafts.get(a)!;
+  model.drafts.set(a,{...row,version:2,content:{...row.content,sample_decision:'member_files',sample_object_indices:[0]}});
+  fireEvent.click(screen.getByRole('button',{name:'Retry draft read'}));
+  await waitFor(()=>expect(screen.getByTestId('draft-id').getAttribute('data-sample-indices')).toBe('[0]'));
+  expect((await sampleCheckbox()).checked).toBe(true);
+  expect((await secondSampleCheckbox()).checked).toBe(true);
+  expect(screen.getAllByText(sampleSuccess)).toHaveLength(1);
+  expect(sampleNext().disabled).toBe(true);
+  expect(model.writes).toHaveLength(0);
+});
+
+it('requires explicit retry after a reload of the tab with an unconfirmed replacement',async()=>{
+  const model=mountSampleEditor(true);
+  await sampleCheckbox();
+  model.loseNextDraftResponse();
+  uploadSample();
+  await screen.findByText(/Your sample choice could not be saved/);
+  cleanup();
+  resetSellerListingDraftOwnerForTests();
+  mount(true,true,true);
+
+  expect((await sampleCheckbox()).checked).toBe(true);
+  expect(screen.queryByText(sampleSuccess)).toBeNull();
+  expect(sampleNext().disabled).toBe(true);
+  expect(model.writes).toHaveLength(1);
+  uploadSample();
+  await screen.findByText(sampleSuccess);
+  await waitFor(()=>expect(sampleNext().disabled).toBe(false));
+  expect(model.writes[1].expected_version).toBe(2);
+});
+
+it('reloads a version conflict and retries against the current draft without confirming the copy from the read',async()=>{
+  const model=mountSampleEditor(true);
+  await sampleCheckbox();
+  const row=model.drafts.get(a)!;
+  model.drafts.set(a,{...row,version:2,content:{...row.content,title:'Title saved in another tab'}});
+  uploadSample();
+  fireEvent.click(await screen.findByRole('button',{name:'Reload saved draft'}));
+  expect((await sampleCheckbox()).checked).toBe(true);
+  expect(uploadInput().disabled).toBe(false);
+  expect(screen.queryByText(sampleSuccess)).toBeNull();
+  expect(sampleNext().disabled).toBe(true);
+  expect(model.writes).toHaveLength(1);
+  uploadSample();
+  expect(await screen.findByText(sampleSuccess)).toBeTruthy();
+  await waitFor(()=>expect(sampleNext().disabled).toBe(false));
+  expect(model.writes).toHaveLength(2);
+  expect(model.writes[1]).toMatchObject({expected_version:2,content:{title:'Title saved in another tab',sample_object_indices:[0]}});
 });
 
 it('requires a new local copy or unticking after clearing and rechecking a saved sample',async()=>{

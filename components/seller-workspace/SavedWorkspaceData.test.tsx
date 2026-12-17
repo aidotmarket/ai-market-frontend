@@ -16,7 +16,7 @@ vi.mock('@/api/sellerLegalIdentity',async(importOriginal)=>({...await importOrig
 const connection = {id:'connection-1',version:1,status:'verified',bucket:'synthetic',prefix:'data'} as SellerWorkspaceConnection;
 const object = {key:'data/example.csv',version_id:null,etag:'synthetic',size:42,last_modified:null,format_candidate:'csv'};
 const content = {connection_id:connection.id,connection_version:1,version_mode:'current',objects:[{key:object.key,version_id:null,etag:object.etag,size:42}]};
-afterEach(()=>{cleanup();resetSellerListingDraftOwnerForTests();});
+afterEach(()=>{cleanup();sessionStorage.clear();resetSellerListingDraftOwnerForTests();});
 beforeEach(() => {vi.resetAllMocks(); api.listWorkspaceObjects.mockResolvedValue({objects:[object],next_cursor:null});api.readListingDraft.mockResolvedValue(null);
   const known={status:'known',source:'stripe_connect',legal_name:'Seller Ltd',jurisdiction:'GB',version:1};
   legal.refreshSellerLegalIdentity.mockResolvedValue(known);legal.getSellerLegalIdentity.mockResolvedValue(known);
@@ -300,15 +300,18 @@ it.each([{}, {base_listing_version_id:'published-version'}])('uses the editor dr
   expect(rows.get(draft.draft_id)).toMatchObject({version:5,content:savedContent});
   expect(rows.get(other.draft_id)).toEqual(other);
 });
-it('rolls a tick back with the named alert when the draft PUT fails',async()=>{
+it('keeps the tick and a usable upload retry when the draft PUT fails',async()=>{
   const draft={version:4,content:{brief:'brief',title:'Offer',description:'Description',category:'Retail',tags:'retail',price:'25',license:'Research'},updated_at:'2026-09-18T12:00:00Z'};
   api.readListingSource.mockResolvedValue({version:2,content,connection_current:true});api.readListingDraft.mockResolvedValue(draft);
   api.uploadWorkspaceSample.mockResolvedValue({index:0,size:42,sha256:'a'.repeat(64),binding:'size_only'});api.saveListingDraft.mockRejectedValue(new Error('network'));
   renderData([connection],true);
   const tick=await screen.findByRole('checkbox',{name:/Offer example.csv.*free sample/});fireEvent.click(tick);
   fireEvent.change(screen.getByLabelText(/Upload sample example.csv/),{target:{files:[new File([new Uint8Array(42)],'example.csv')]}});
-  expect((await screen.findByRole('alert')).textContent).toContain('Choose the sample again to retry.');
-  expect((tick as HTMLInputElement).checked).toBe(false);
+  expect((await screen.findByRole('alert')).textContent).toContain('Upload the local copy again to retry, or untick the sample.');
+  expect((tick as HTMLInputElement).checked).toBe(true);
+  expect(screen.getByLabelText<HTMLInputElement>(/Upload sample example.csv/).disabled).toBe(false);
+  expect(screen.queryByText('Uploaded and saved for review.')).toBeNull();
+  expect(api.saveListingDraft).toHaveBeenCalledTimes(1);
 });
 it('does not write the draft after a source save when no persisted sample selection exists',async()=>{
   api.readListingSource.mockResolvedValue(null);api.saveListingSource.mockResolvedValue({version:1,content,connection_current:true});
@@ -317,7 +320,7 @@ it('does not write the draft after a source save when no persisted sample select
   await screen.findByText(/File selection saved to your account/);
   expect(api.saveListingDraft).not.toHaveBeenCalled();
 });
-it('persists a rapid sample select then untick with the latest version and no retry or failure',async()=>{
+it('allows an explicit untick after the sample receipt and clears with the latest version',async()=>{
   const draft={draft_id:'same-draft',version:4,content:{brief:'brief',title:'Offer',description:'Description',category:'Retail',tags:'retail',price:'25',license:'Research'},updated_at:'2026-09-18T12:00:00Z'};
   api.readListingSource.mockResolvedValue({version:2,content,connection_current:true});api.readListingDraft.mockResolvedValue(draft);
   api.uploadWorkspaceSample.mockResolvedValue({index:0,size:42,sha256:'a'.repeat(64),binding:'size_only'});
@@ -330,11 +333,16 @@ it('persists a rapid sample select then untick with the latest version and no re
   fireEvent.click(tick);
   fireEvent.change(screen.getByLabelText(/Upload sample example.csv/),{target:{files:[new File([new Uint8Array(42)],'example.csv')]}});
   await waitFor(()=>expect(api.saveListingDraft).toHaveBeenCalledTimes(1));
+  expect((tick as HTMLInputElement).disabled).toBe(true);
   fireEvent.click(tick);
-  expect((tick as HTMLInputElement).checked).toBe(false);
+  expect((tick as HTMLInputElement).checked).toBe(true);
   expect(api.saveListingDraft).toHaveBeenCalledTimes(1);
   expect(screen.getByTestId('draft-status').textContent).toMatch(/^pending/);
   await act(async()=>finishFirst({...draft,version:5,content:{...draft.content,sample_decision:'member_files',sample_object_indices:[0]}}));
+  expect(screen.getByText('Uploaded and saved for review.')).toBeTruthy();
+  expect((tick as HTMLInputElement).disabled).toBe(false);
+  expect(api.saveListingDraft).toHaveBeenCalledTimes(1);
+  fireEvent.click(tick);
   await waitFor(()=>expect(api.saveListingDraft).toHaveBeenCalledTimes(2));
   expect(api.saveListingDraft.mock.calls[1][0]).toEqual({...draft.content,sample_decision:'none',sample_object_indices:[]});
   expect(api.saveListingDraft.mock.calls[1][1]).toBe(5);

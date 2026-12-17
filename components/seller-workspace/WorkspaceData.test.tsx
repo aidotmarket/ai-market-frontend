@@ -26,7 +26,7 @@ const job: WorkspaceProfileJob = {
 };
 const object = { key: 'datasets/one.csv', version_id: null, etag: 'etag-1', size: 1024, last_modified: '2026-09-07T12:00:00Z', format_candidate: 'csv' };
 beforeEach(() => { vi.resetAllMocks(); api.createIdempotencyKey.mockReturnValue('synthetic-cancel-key'); });
-afterEach(cleanup);
+afterEach(()=>{cleanup();sessionStorage.clear();});
 
 describe('Seller data browser', () => {
   const savedSource={version:3,connection_current:true,content:{connection_id:connection.id,connection_version:connection.version,version_mode:'current' as const,objects:[{key:object.key,version_id:object.version_id,etag:object.etag,size:object.size}]}};
@@ -193,7 +193,8 @@ describe('Seller data browser', () => {
     fireEvent.change(screen.getByLabelText(/Upload sample one.csv/),{target:{files:[file]}});
     expect(await screen.findByText('Uploaded and saved for review.')).toBeTruthy();
     expect(api.uploadWorkspaceSample).toHaveBeenCalledWith(connection.id,3,0,file,'synthetic-cancel-key',expect.any(Function),draftId);
-    expect(saveSamples).toHaveBeenCalledExactlyOnceWith([0],draftId,expect.any(Symbol));
+    if(draftId)expect(saveSamples).toHaveBeenCalledExactlyOnceWith([0],draftId);
+    else expect(saveSamples).toHaveBeenCalledExactlyOnceWith([0]);
     expect(screen.getByRole('progressbar').getAttribute('value')).toBe('100');
   });
 

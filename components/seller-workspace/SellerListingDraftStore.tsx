@@ -17,7 +17,7 @@ type DraftStore={importDraft:(request:AuthorityImportRequest)=>Promise<Authority
   selectionSavePending:boolean;selectionSaveFailed:boolean;requestLoad:()=>void;reload:ReloadListingDraft;retry:()=>void;startNewDraft:(requestId:string)=>Promise<SavedListingDraft>;
   stageDescription:(publication:PublicationReceipt,description:string,requestId:string)=>Promise<SavedListingDraft>;
   beginSelectionSave:()=>void;finishSelectionSave:(succeeded:boolean)=>void;setVisibleSampleIndices:(indices:number[]|null,ready?:boolean)=>void;
-  saveListingFields:(fields:ListingDraftContent,baselineVersion?:number,descriptionOnly?:boolean)=>Promise<number>;saveLicenseSelection:(selection:LicenseSelection)=>Promise<void>;saveSamples:(indices:number[],targetId?:string,uploadAttempt?:symbol)=>Promise<void>};
+  saveListingFields:(fields:ListingDraftContent,baselineVersion?:number,descriptionOnly?:boolean)=>Promise<number>;saveLicenseSelection:(selection:LicenseSelection)=>Promise<void>;saveSamples:(indices:number[],targetId?:string)=>Promise<void>};
 const DraftContext=createContext<DraftStore|null>(null);
 // Imports and publication successors already use explicit targets and native session proof.
 export function nativeListingDraftTarget(draft:SavedListingDraft|null):string|undefined {
@@ -32,7 +32,7 @@ const createOwner=(session:number)=>({
   session,recoveryRevision:0,
   draft:null as SavedListingDraft|null,draftGeneration:0,version:0,saveRevision:0,saveAttempt:0,reconciliationRevision:0,loaded:false,queue:Promise.resolve() as Promise<unknown>,
   readSequence:0,latestAppliedRead:0,
-  pending:null as {serialized:string;version:number;id:string;targetId?:string;uploadAttempt?:symbol}|null,
+  pending:null as {serialized:string;version:number;id:string;targetId?:string;confirmSamples?:boolean}|null,
   selectionSaveCount:0,selectionSaveFailed:false,listeners:new Set<(snapshot:OwnerSnapshot)=>void>(),
 });
 let currentOwner=createOwner(authSessionOwner());
@@ -41,7 +41,7 @@ const snapshot=(owner:Owner):OwnerSnapshot=>({recoveryRevision:owner.recoveryRev
 const publish=(owner:Owner)=>{if(!isAuthSessionOwner(owner.session))return;const value=snapshot(owner);owner.listeners.forEach(listener=>listener(value));};
 const beginOwnerSelectionSave=(owner:Owner)=>{if(!isAuthSessionOwner(owner.session))return;if(owner.selectionSaveCount===0)owner.selectionSaveFailed=false;owner.selectionSaveCount+=1;publish(owner);};
 const finishOwnerSelectionSave=(owner:Owner,succeeded:boolean)=>{if(!isAuthSessionOwner(owner.session))return;owner.selectionSaveCount=Math.max(0,owner.selectionSaveCount-1);if(!succeeded)owner.selectionSaveFailed=true;else if(owner.selectionSaveCount===0)owner.selectionSaveFailed=false;publish(owner);};
-type DraftBinding={draftGeneration:number;baselineVersion?:number;targetId?:string;confirmSamples?:boolean;uploadAttempt?:symbol};
+type DraftBinding={draftGeneration:number;baselineVersion?:number;targetId?:string;confirmSamples?:boolean};
 const matchesDraft=(owner:Owner,draftId:string|null)=>(owner.draft?.draft_id??null)===draftId;
 type BeginDraftRead=()=> (draft:SavedListingDraft|null)=>void;
 const persist=(owner:Owner,binding:DraftBinding,beginDraftRead:BeginDraftRead,build:(base:ListingDraftContent)=>ListingDraftContent)=>{
@@ -59,11 +59,9 @@ const persist=(owner:Owner,binding:DraftBinding,beginDraftRead:BeginDraftRead,bu
     const version=binding.baselineVersion??owner.version;
     const targetId=binding.targetId??nativeListingDraftTarget(owner.draft);
     const expectedDraftId=owner.draft?.draft_id;
-    // A replacement upload needs its own selection receipt, even when its
-    // indices match a previous request whose response was lost.
-    if(!owner.pending||owner.pending.serialized!==serialized||owner.pending.version!==version||owner.pending.targetId!==targetId||
-      owner.pending.uploadAttempt!==binding.uploadAttempt)
-      owner.pending={serialized,version,id:crypto.randomUUID(),targetId,uploadAttempt:binding.uploadAttempt};
+    // The draft endpoint replays a committed save by request ID.
+    if(!owner.pending||owner.pending.serialized!==serialized||owner.pending.version!==version||owner.pending.targetId!==targetId)
+      owner.pending={serialized,version,id:crypto.randomUUID(),targetId,confirmSamples:binding.confirmSamples};
     // Count every attempt, including identical retries that reuse pending.
     owner.saveAttempt+=1;
     const checkCrashDraft=checkSellerWorkspaceCrashDraft();
@@ -113,10 +111,13 @@ const reconcileRead=(owner:Owner,value:SavedListingDraft|null,checkpoint:ReadChe
   // activity, an intentional reset (including null/lower versions) is valid.
   if(owner.saveRevision!==checkpoint.saveRevision&&(!value||value.draft_id!==owner.draft?.draft_id||value.version<owner.version))return false;
   verify?.(value);
-  if(!matchesDraft(owner,value?.draft_id??null)){
+  const sameDraft=matchesDraft(owner,value?.draft_id??null);
+  if(!sameDraft){
     owner.draftGeneration+=1;owner.selectionSaveCount=0;owner.selectionSaveFailed=false;
   }
-  owner.draft=value;owner.version=value?.version??0;owner.loaded=true;owner.pending=null;owner.latestAppliedRead=checkpoint.id;
+  const version=value?.version??0;
+  if(!sameDraft||!owner.pending?.confirmSamples||owner.pending.version!==version)owner.pending=null;
+  owner.draft=value;owner.version=version;owner.loaded=true;owner.latestAppliedRead=checkpoint.id;
   return true;
 };
 
@@ -271,7 +272,7 @@ function OwnedSellerListingDraftProvider({owner,enabled,sampleCapability,childre
       return result.version;
     },
     saveLicenseSelection:async(selection)=>{if(!loaded)throw new DraftNotLoadedError();await persist(owner,{draftGeneration},beginDraftRead,base=>({...base,license_selection:selection}));},
-    saveSamples:async(indices,targetId,uploadAttempt)=>{if(!loaded)throw new DraftNotLoadedError();beginSelectionSave();try{await persist(owner,{draftGeneration,targetId,confirmSamples:sampleCapability,uploadAttempt},beginDraftRead,base=>sampleCapability
+    saveSamples:async(indices,targetId)=>{if(!loaded)throw new DraftNotLoadedError();beginSelectionSave();try{await persist(owner,{draftGeneration,targetId,confirmSamples:sampleCapability},beginDraftRead,base=>sampleCapability
       ?{...base,sample_decision:indices.length?'member_files':'none',sample_object_indices:[...indices]}
       :base);finishSelectionSave(true);}
       catch(failure){finishSelectionSave(false);throw failure;}},
