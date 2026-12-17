@@ -447,7 +447,8 @@ it('blocks sample callbacks across rows through the upload and draft PUT',async(
     uploadSecond();
     expect(secondTick.checked).toBe(true);
     expect(api.uploadWorkspaceSample).toHaveBeenCalledOnce();
-    expect(screen.queryByText('Uploaded and saved for review.')).toBeNull();
+    expect(screen.getAllByText('Uploaded and saved for review.')).toHaveLength(1);
+    expect(secondTick.closest('tr')?.textContent).toContain('Uploaded and saved for review.');
     expect(screen.getByTestId('draft-status').textContent).toMatch(/^pending/);
   };
   expectBusy();

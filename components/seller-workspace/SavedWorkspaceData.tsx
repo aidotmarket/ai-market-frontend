@@ -2,7 +2,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { readListingSource, saveListingSource, type SourceRead, type SourceContent } from '@/api/sellerListingSource';
 import type {SampleLimits,SellerWorkspaceConnection,WorkspaceObject} from '@/api/sellerWorkspace';
-import {StartAnotherListingAction,useListingFlow} from './GuidedListingFlow';
+import {DescribeListingAction,StartAnotherListingAction,useListingFlow} from './GuidedListingFlow';
 import { WorkspaceData } from './WorkspaceData';
 import {DraftNotLoadedError,nativeListingDraftTarget,useSellerListingDraft} from './SellerListingDraftStore';
 import {createStandardSelection,type LicenseSelection} from '@/api/listingLicenses';
@@ -114,13 +114,16 @@ export default function SavedWorkspaceData({connections, enabled,sampleLimits,li
     return succeeded;
   }
 
+  const savedSource=flow?flow.source:source;
+  const sampleBinding=flow&&draft?.draft_id&&!nativeListingDraftTarget(draft)&&savedSource ? {draftId:draft.draft_id,source:savedSource} : undefined;
   const draftBlocked=available&&!loaded;
+  const samplesNeedDraft=!!flow&&sampleCapability&&loaded&&!draft?.draft_id;
   if(sourceDraftChanged||draftChanged)return <div role="alert" className="text-sm text-red-800">Your listing draft changed. Reload the current draft before saving your files again. <button type="button" disabled={reloading} className="underline" onClick={()=>void reloadCurrentSource()}>Reload current draft</button></div>;
-  if(flow&&!flow.sourceLoaded&&!(draftBlocked&&draftError))return <p role="status">{flow.sourceError||'Loading your saved file selection…'}</p>;
+  if(flow&&!flow.sourceLoaded&&!(draftBlocked&&draftError))return flow.sourceError?null:<p role="status">Loading your saved file selection…</p>;
   if (failed) return <div role="alert" className="rounded-xl border border-red-200 p-5 text-sm text-red-800">Your saved file selection could not be loaded.<button className="ml-3 underline" onClick={() => setRetry(value => value + 1)}>Try loading again</button></div>;
   if (!sourceReady&&!flow) return <>{saveNotice&&<p role="alert">{saveNotice}</p>}<p role="status" className="p-5 text-sm text-gray-600">Loading your saved file selection…</p></>;
-  return <>{saveNotice&&<p role="alert" className="text-sm text-red-800">{saveNotice}</p>}{draftBlocked&&(<div role={draftError?'alert':'status'}>{draftError?'Your saved draft could not be loaded. Retry before saving files.':'Loading your saved draft…'}{draftError&&<button type="button" onClick={retryDraft}>Try loading draft again</button>}</div>)}{(licenseReady||!draftBlocked)&&<fieldset hidden={draftBlocked} disabled={draftBlocked} className="min-w-0 border-0 p-0"><WorkspaceData key={draft?.draft_id??'empty'} connections={connections} enabled={enabled} savedSource={flow?flow.source:source} onSaveSelection={save} saving={saving}
-    draftId={nativeListingDraftTarget(draft)} sampleFilesAvailable={sampleCapability&&loaded} initialSampleIndices={sampleIndices} onSaveSampleSelection={saveSamples} onVisibleSampleSelectionChange={setVisibleSampleIndices} sampleLimits={sampleLimits}
+  return <>{samplesNeedDraft&&savedSource&&<p role="status" className="text-sm text-gray-700">Save a listing draft before adding sample files. <DescribeListingAction/></p>}{saveNotice&&<p role="alert" className="text-sm text-red-800">{saveNotice}</p>}{draftBlocked&&(<div role={draftError?'alert':'status'}>{draftError?'Your saved draft could not be loaded. Retry before saving files.':'Loading your saved draft…'}{draftError&&<button type="button" onClick={retryDraft}>Try loading draft again</button>}</div>)}{(licenseReady||!draftBlocked)&&<fieldset hidden={draftBlocked} disabled={draftBlocked} className="min-w-0 border-0 p-0"><WorkspaceData key={draft?.draft_id??'empty'} connections={connections} enabled={enabled} savedSource={savedSource} onSaveSelection={save} saving={saving}
+    sampleBinding={sampleBinding} onReloadSampleDraft={reloadCurrentSource} draftId={nativeListingDraftTarget(draft)} sampleFilesAvailable={sampleCapability&&loaded&&!samplesNeedDraft} initialSampleIndices={sampleIndices} onSaveSampleSelection={saveSamples} onVisibleSampleSelectionChange={setVisibleSampleIndices} sampleLimits={sampleLimits}
     licenseSelection={listingLicensesEnabled?licenseSelection:undefined} onLicenseSelectionChange={listingLicensesEnabled?value=>{licenseChanged.current=true;setLicenseSelection(value);setLicenseSaveMessage('');}:undefined} licenseSaving={licenseSaving} licenseSaveMessage={licenseSaveMessage}
     licenseDraftAvailable={available} licenseDraftLoaded={loaded&&licenseReady} licenseDraftError={draftError} onRetryLicenseDraft={retryDraft} licenseSelectionSaved={draft?.content.license_selection}
     onSaveLicenseSelection={listingLicensesEnabled?async()=>{setLicenseSaving(true);setLicenseSaveMessage('');try{

@@ -9,6 +9,7 @@ import {useAuthStore} from '@/store/auth';
 import {importAuthorityDraft,type AuthorityImportRequest,type AuthorityImportReceipt} from '@/api/sellerWorkspace';
 import { stageDescriptionSuccessor, type PublicationReceipt } from '@/api/sellerListingPublication';
 import type {LicenseSelection} from '@/api/listingLicenses';
+import {assertCurrentSampleSource,SampleSelectionUnverified,type SampleSelectionBinding} from './sampleSelectionBinding';
 
 const EMPTY_DRAFT:ListingDraftContent={brief:'',title:'',description:'',category:'',tags:'',price:'',license:''};
 export class DraftNotLoadedError extends Error { constructor(){super('Load your saved draft before saving.');this.name='DraftNotLoadedError';} }
@@ -16,8 +17,8 @@ export class DraftChangedError extends Error { constructor(){super('Your saved d
 type DraftStore={importDraft:(request:AuthorityImportRequest)=>Promise<AuthorityImportReceipt>;draft:SavedListingDraft|null;available:boolean;loaded:boolean;error:boolean;sampleCapability:boolean;sampleIndices:number[];
   selectionSavePending:boolean;selectionSaveFailed:boolean;requestLoad:()=>void;reload:ReloadListingDraft;retry:()=>void;startNewDraft:(requestId:string)=>Promise<SavedListingDraft>;
   stageDescription:(publication:PublicationReceipt,description:string,requestId:string)=>Promise<SavedListingDraft>;
-  beginSelectionSave:()=>void;finishSelectionSave:(succeeded:boolean)=>void;setVisibleSampleIndices:(indices:number[]|null)=>void;
-  saveListingFields:(fields:ListingDraftContent,baselineVersion?:number,descriptionOnly?:boolean)=>Promise<number>;saveLicenseSelection:(selection:LicenseSelection)=>Promise<void>;saveSamples:(indices:number[],targetId?:string)=>Promise<void>};
+  beginSelectionSave:()=>void;finishSelectionSave:(succeeded:boolean)=>void;setVisibleSampleIndices:(indices:number[]|null,unresolved?:boolean)=>void;
+  saveListingFields:(fields:ListingDraftContent,baselineVersion?:number,descriptionOnly?:boolean)=>Promise<number>;saveLicenseSelection:(selection:LicenseSelection)=>Promise<void>;saveSamples:(indices:number[],targetId?:string,binding?:SampleSelectionBinding)=>Promise<void>};
 const DraftContext=createContext<DraftStore|null>(null);
 // Imports and publication successors already use explicit targets and native session proof.
 export function nativeListingDraftTarget(draft:SavedListingDraft|null):string|undefined {
@@ -41,7 +42,7 @@ const snapshot=(owner:Owner):OwnerSnapshot=>({recoveryRevision:owner.recoveryRev
 const publish=(owner:Owner)=>{if(!isAuthSessionOwner(owner.session))return;const value=snapshot(owner);owner.listeners.forEach(listener=>listener(value));};
 const beginOwnerSelectionSave=(owner:Owner)=>{if(!isAuthSessionOwner(owner.session))return;if(owner.selectionSaveCount===0)owner.selectionSaveFailed=false;owner.selectionSaveCount+=1;publish(owner);};
 const finishOwnerSelectionSave=(owner:Owner,succeeded:boolean)=>{if(!isAuthSessionOwner(owner.session))return;owner.selectionSaveCount=Math.max(0,owner.selectionSaveCount-1);if(!succeeded)owner.selectionSaveFailed=true;else if(owner.selectionSaveCount===0)owner.selectionSaveFailed=false;publish(owner);};
-type DraftBinding={draftGeneration:number;baselineVersion?:number;targetId?:string};
+type DraftBinding={draftGeneration:number;baselineVersion?:number;targetId?:string;sampleSource?:SampleSelectionBinding};
 const matchesDraft=(owner:Owner,draftId:string|null)=>(owner.draft?.draft_id??null)===draftId;
 type BeginDraftRead=()=> (draft:SavedListingDraft|null)=>void;
 const persist=(owner:Owner,binding:DraftBinding,beginDraftRead:BeginDraftRead,build:(base:ListingDraftContent)=>ListingDraftContent)=>{
@@ -52,6 +53,13 @@ const persist=(owner:Owner,binding:DraftBinding,beginDraftRead:BeginDraftRead,bu
     // while this store's first save assigning an ID keeps the same generation.
     if(owner.draftGeneration!==binding.draftGeneration||
       (binding.targetId&&!matchesDraft(owner,binding.targetId)))throw new DraftChangedError();
+    const sampleSource=binding.sampleSource;
+    if(sampleSource){
+      if(!matchesDraft(owner,sampleSource.draftId))throw new DraftChangedError();
+      await assertCurrentSampleSource(sampleSource);
+      assertAuthSessionOwner(owner.session);
+      if(owner.draftGeneration!==binding.draftGeneration)throw new DraftChangedError();
+    }
     const content=build(owner.draft?.content??EMPTY_DRAFT);
     const serialized=JSON.stringify(content);
     // Same-draft saves merge over the preceding commit. Explicit editor
@@ -81,6 +89,17 @@ const persist=(owner:Owner,binding:DraftBinding,beginDraftRead:BeginDraftRead,bu
     }
     assertAuthSessionOwner(owner.session);
     if(owner.draftGeneration!==binding.draftGeneration)throw new DraftChangedError();
+    if(sampleSource){
+      const matchesChoice=(saved:SavedListingDraft|null)=>saved?.draft_id===sampleSource.draftId&&
+        saved.content?.sample_decision===content.sample_decision&&
+        JSON.stringify(saved.content.sample_object_indices)===JSON.stringify(content.sample_object_indices);
+      if(!matchesChoice(result))throw new SampleSelectionUnverified();
+      const [saved]=await Promise.all([readListingDraft(),assertCurrentSampleSource(sampleSource)]);
+      assertAuthSessionOwner(owner.session);
+      if(owner.draftGeneration!==binding.draftGeneration)throw new DraftChangedError();
+      if(!saved||saved.version!==result.version||!matchesChoice(saved))throw new SampleSelectionUnverified();
+      result=saved;
+    }
     checkCrashDraft(result.draft_id);
     owner.pending=null;owner.draft=result;owner.version=result.version;owner.saveRevision+=1;publish(owner);
     return result;
@@ -131,7 +150,7 @@ function OwnedSellerListingDraftProvider({owner,enabled,sampleCapability,childre
   const [requested,setRequested]=useState(enabled);
   const [selectionSaveCount,setSelectionSaveCount]=useState(initial.selectionSaveCount);
   const [selectionSaveFailed,setSelectionSaveFailed]=useState(initial.selectionSaveFailed);
-  const [visibleSamples,setVisibleSamples]=useState<{draftGeneration:number;indices:number[]}|null>(null);
+  const [visibleSamples,setVisibleSamples]=useState<{draftGeneration:number;indices:number[];unresolved:boolean}|null>(null);
   const [retryKey,setRetryKey]=useState(0);
   const draftVisit=useRef<object|null>(null);
   useLayoutEffect(()=>{
@@ -185,13 +204,14 @@ function OwnedSellerListingDraftProvider({owner,enabled,sampleCapability,childre
   // transition retires its selection callbacks.
   const beginSelectionSave=useCallback(()=>{if(owner.draftGeneration===draftGeneration)beginOwnerSelectionSave(owner);},[owner,draftGeneration]);
   const finishSelectionSave=useCallback((succeeded:boolean)=>{if(owner.draftGeneration===draftGeneration)finishOwnerSelectionSave(owner,succeeded);},[owner,draftGeneration]);
-  const setVisibleSampleIndices=useCallback((indices:number[]|null)=>{
+  const setVisibleSampleIndices=useCallback((indices:number[]|null,unresolved=false)=>{
     if(owner.draftGeneration!==draftGeneration)return;
-    setVisibleSamples(indices===null?null:{draftGeneration,indices});
+    setVisibleSamples(indices===null?null:{draftGeneration,indices,unresolved});
   },[owner,draftGeneration]);
   const sampleIndices=sampleCapability&&draft?.content.sample_decision==='member_files'?(draft.content.sample_object_indices??[]):[];
-  const visibleSampleIndices=visibleSamples?.draftGeneration===draftGeneration?visibleSamples.indices:null;
-  const selectionMismatch=visibleSampleIndices!==null&&JSON.stringify(visibleSampleIndices)!==JSON.stringify(sampleIndices);
+  const visibleSelection=visibleSamples?.draftGeneration===draftGeneration?visibleSamples:null;
+  const selectionMismatch=!!visibleSelection&&(visibleSelection.unresolved||
+    JSON.stringify(visibleSelection.indices)!==JSON.stringify(sampleIndices));
   const value=useMemo<DraftStore>(()=>({draft,available:enabled,loaded,error,sampleCapability,sampleIndices,
     selectionSavePending:selectionSaveCount>0||selectionMismatch,selectionSaveFailed,reload,requestLoad:()=>setRequested(true),retry:()=>{if(draftVisit.current)clearSellerWorkspaceCrashDraft();setRequested(true);setRetryKey(value=>value+1);},
     importDraft:async(request)=>{
@@ -261,7 +281,7 @@ function OwnedSellerListingDraftProvider({owner,enabled,sampleCapability,childre
       return result.version;
     },
     saveLicenseSelection:async(selection)=>{if(!loaded)throw new DraftNotLoadedError();await persist(owner,{draftGeneration},beginDraftRead,base=>({...base,license_selection:selection}));},
-    saveSamples:async(indices,targetId)=>{if(!loaded)throw new DraftNotLoadedError();beginSelectionSave();try{await persist(owner,{draftGeneration,targetId},beginDraftRead,base=>sampleCapability
+    saveSamples:async(indices,targetId,sampleSource)=>{if(!loaded)throw new DraftNotLoadedError();beginSelectionSave();try{await persist(owner,{draftGeneration,targetId,sampleSource},beginDraftRead,base=>sampleCapability
       ?{...base,sample_decision:indices.length?'member_files':'none',sample_object_indices:[...indices]}
       :base);finishSelectionSave(true);}
       catch(failure){finishSelectionSave(false);throw failure;}},
