@@ -7,6 +7,7 @@ import { afterEach, expect, it } from 'vitest';
 import { api } from '@/api/client';
 import type { SavedListingDraft } from '@/api/sellerListingDraft';
 import type { SourceRead } from '@/api/sellerListingSource';
+import { uploadWorkspaceSample } from '@/api/sellerWorkspace';
 import { categoryRows, emptyGuidedDraft, guidedCapabilities, guidedConnection, guidedObjects } from '@/tests/guidedListingFixture';
 import { GuidedListingFlow } from './GuidedListingFlow';
 import SavedWorkspaceData from './SavedWorkspaceData';
@@ -79,6 +80,7 @@ function fixture(version: number, hasSample = false, loseWrite = false) {
       uploadCount++;
       config.onUploadProgress?.({loaded:sample.size/2,total:sample.size,bytes:sample.size/2,lengthComputable:true});
       await upload.promise;
+      if (uploadFailure?.status === 500) uploaded.delete(0);
       if(uploadFailure)throw fail(config,uploadFailure.detail,uploadFailure.status);
       uploaded.add(0);
       data = {index:0,size:sample.size,sha256:'a'.repeat(64),binding:'size_only'};
@@ -106,7 +108,8 @@ function fixture(version: number, hasSample = false, loseWrite = false) {
   };
   api.defaults.adapter = adapter;
   return {
-    upload,save,writes,sourceWrites,uploaded,draft:()=>draft,reviewReads:()=>reviewReads,uploadCount:()=>uploadCount,
+    upload,save,writes,sourceWrites,uploaded,draft:()=>draft,source:()=>savedSource,reviewReads:()=>reviewReads,uploadCount:()=>uploadCount,
+    advanceSource:()=>{savedSource={...savedSource,version:savedSource.version+1};uploaded.clear();},
     switchDraft:()=>{currentDraftId=otherDraftId;},
     sourceUnavailable:(value:boolean)=>{failSource=value;},
     setReviewCode:(code:string)=>{reviewCode=code;},
@@ -128,7 +131,7 @@ const checkbox = () => screen.findByRole('checkbox', {name:'Offer sales.csv (fil
 const input = () => screen.getByLabelText('Upload sample sales.csv (file 1)');
 const guidance = () => within(screen.getByRole('region', {name:'Workspace sample files'}));
 
-it.each([[1,false],[4,true]] as const)('shows upload, save, and durable confirmation for an ordinary v%s draft', async (version, hasSample) => {
+it.each([[1,false],[4,true]] as const)('shows upload and save confirmation in the mounted ordinary v%s draft', async (version, hasSample) => {
   signIn();
   const backend = fixture(version, hasSample);
   const mounted = mount();
@@ -155,14 +158,82 @@ it.each([[1,false],[4,true]] as const)('shows upload, save, and durable confirma
   await waitFor(() => expect(backend.writes).toHaveLength(2));
   expect(backend.writes[1]).toMatchObject({expected_version:version+1,content:{sample_decision:'member_files',sample_object_indices:[0]}});
   await row.findByText('Uploaded and saved for review.');
-  mounted.unmount();
-  resetSellerListingDraftOwnerForTests();
-  mount();
-  expect((await checkbox() as HTMLInputElement).checked).toBe(true);
-  await guidance().findByText(/Uploaded and saved for review/);
+  expect(sessionStorage.length).toBe(0);
+  fireEvent.click(screen.getByRole('checkbox',{name:'Offer returns.csv (file 2) as free sample'}));
+  expect(guidance().getByText(/returns.csv.*Selected. Upload a local copy/)).toBeTruthy();
   fireEvent.change(screen.getByRole('searchbox'), {target:{value:'no matching rows'}});
   expect(screen.queryByRole('checkbox', {name:'Offer sales.csv (file 1) as free sample'})).toBeNull();
   expect(guidance().getByText(/Uploaded and saved for review/)).toBeTruthy();
+  mounted.unmount();
+  resetSellerListingDraftOwnerForTests();
+  mount();
+  const restored = await checkbox() as HTMLInputElement;
+  expect(restored.checked).toBe(true);
+  expect(within(restored.closest('tr')!).getByText('Sample choice saved. Upload availability unverified.')).toBeTruthy();
+  expect(screen.queryAllByText(/Uploaded and saved for review/)).toHaveLength(0);
+});
+
+it.each([false,true])('shows a saved choice after an independent replacement retires the copy (legacy cache: %s)', async legacyCache => {
+  signIn();
+  const backend = fixture(4,true);
+  const files = mount();
+  await checkbox();
+  fireEvent.change(input(), {target:{files:[sample]}});
+  await act(async () => { backend.upload.release(); backend.save.release(); });
+  await guidance().findByText(/sales.csv.*Uploaded and saved for review/);
+  expect([...backend.uploaded]).toEqual([0]);
+  const savedDraft = backend.draft();
+
+  // The replacement came from another tab, bypassing this editor's attempt tracking.
+  backend.setUploadFailure({detail:'sample_store_unavailable',status:500});
+  await expect(uploadWorkspaceSample(guidedConnection.id,source.version,0,sample,'independent-replacement',()=>{}))
+    .rejects.toMatchObject({response:{status:500}});
+  expect(backend.uploaded.size).toBe(0);
+  expect(backend.source()).toEqual(source);
+  expect(backend.draft()).toEqual(savedDraft);
+  if (legacyCache) {
+    const key = JSON.stringify(['seller-sample-attempt','synthetic-seller',draftId,
+      source.content.connection_id,source.content.connection_version,source.version]);
+    sessionStorage.setItem(key,JSON.stringify({attempt:null,verified:[0]}));
+  }
+  files.unmount();
+  resetSellerListingDraftOwnerForTests();
+
+  mount();
+  const restored = await checkbox() as HTMLInputElement;
+  expect(restored.checked).toBe(true);
+  expect(within(restored.closest('tr')!).getByText('Sample choice saved. Upload availability unverified.')).toBeTruthy();
+  expect(guidance().getByText(/sales.csv.*Upload availability unverified/)).toBeTruthy();
+  expect(screen.queryAllByText(/Uploaded and saved for review/)).toHaveLength(0);
+  const nextButtons = screen.getAllByRole<HTMLButtonElement>('button',{name:'Next: Choose a licence →'});
+  expect(nextButtons.every(button => !button.disabled)).toBe(true);
+  expect(backend.uploadCount()).toBe(2);
+  expect(backend.writes).toHaveLength(1);
+  expect(backend.sourceWrites).toHaveLength(0);
+  expect(sessionStorage.length).toBe(legacyCache?1:0);
+});
+
+it.each(['source','pointer'])('invalidates mounted confirmation when replacement preflight detects a changed %s', async changed => {
+  signIn();
+  const backend = fixture(4,true);
+  mount();
+  const box = await checkbox() as HTMLInputElement;
+  const row = within(box.closest('tr')!);
+  fireEvent.change(input(), {target:{files:[sample]}});
+  await act(async () => { backend.upload.release(); backend.save.release(); });
+  await row.findByText('Uploaded and saved for review.');
+  if (changed === 'source') backend.advanceSource();
+  else backend.switchDraft();
+
+  fireEvent.change(input(), {target:{files:[sample]}});
+  await guidance().findByText(/check your saved files before uploading/);
+  expect(box.checked).toBe(true);
+  expect(row.getByText('Sample choice saved. Upload availability unverified.')).toBeTruthy();
+  expect(guidance().getByText(/sales.csv.*Upload availability unverified/)).toBeTruthy();
+  expect(screen.queryAllByText(/Uploaded and saved for review/)).toHaveLength(0);
+  expect(backend.uploadCount()).toBe(1);
+  expect(backend.writes).toHaveLength(1);
+  expect(sessionStorage.length).toBe(0);
 });
 
 it.each([[1,false],[4,true]] as const)('keeps upload verification bound to the source after a failed clear and full v%s draft remount', async (version, hasSample) => {
@@ -318,6 +389,7 @@ it('carries a failed replacement across reload and accepts an explicit retry', a
   await guidance().findByText(/We could not confirm the sample upload/);
   expect(screen.queryAllByText(/Uploaded and saved for review/)).toHaveLength(0);
   expect(backend.writes).toHaveLength(0);
+  expect(sessionStorage.length).toBe(1);
   mounted.unmount();
 
   resetSellerListingDraftOwnerForTests();
@@ -336,7 +408,7 @@ it('carries a failed replacement across reload and accepts an explicit retry', a
   await guidance().findByText(/Uploaded and saved for review/);
   expect(backend.uploadCount()).toBe(2);
   expect(backend.writes).toHaveLength(1);
-  expect(sessionStorage.length).toBe(1);
+  expect(sessionStorage.length).toBe(0);
 });
 
 it('holds the draft write if the current pointer moves during the upload', async () => {
