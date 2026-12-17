@@ -19,10 +19,11 @@ const maxQuestionBytes = 64 * 1024;
 export const LISTING_TURN_TIMEOUT_MS = 45_000;
 type ReadbackSelector = Readonly<{ flowId: string; listingId: string; destination: string }>;
 type QuestionSelector = ReadbackSelector & { question: string; locale: AnonymousAllAILocale };
+export type ListingReturnEntry = 'login' | 'register';
 export type ListingReturnOperation = ReadbackSelector & Readonly<{
   requestId: string;
   previousAttemptId: string | null;
-  entry: 'login' | 'register';
+  entry: ListingReturnEntry;
   revision: number;
   selection: Readonly<ListingQuestionSelection>;
 }>;
@@ -52,7 +53,7 @@ function matches(value: unknown, pattern: RegExp): value is string {
 
 function parseGrant(grant: unknown, selector: Pick<ListingAdmissionSelector, 'listingId' | 'destination'>) {
   if (!exact(grant, ['status', 'scope', 'credential', 'accountId', 'sessionGeneration', 'startedAt', 'expiresAt', 'minimumRevision'])
-    || grant.status !== 'active' || grant.accountId !== null || grant.minimumRevision !== 0
+    || grant.status !== 'active' || grant.accountId !== null || !integer(grant.minimumRevision) || grant.minimumRevision > maxReturnRevision
     || !matches(grant.credential, hex) || !integer(grant.startedAt) || !integer(grant.expiresAt)
     || grant.expiresAt <= grant.startedAt || grant.expiresAt - grant.startedAt > lifetime) return;
   const { scope } = grant;
@@ -144,8 +145,9 @@ export function deliverListingCheckpoint(fetcher: typeof fetch, origin: string, 
     signal.throwIfAborted();
     if (!exact(value, ['operation', 'authorization', 'key']) || value.operation !== 'start') return;
     const grant = parseGrant(value.authorization, selector);
-    const key = grant && parseKey(value.key);
-    if (grant && key) return { grant, key };
+    if (grant?.minimumRevision !== 0) return;
+    const key = parseKey(value.key);
+    if (key) return { grant, key };
   });
 }
 
@@ -260,16 +262,20 @@ type ListingReturnRequestOptions = {
   monotonicNow: () => number;
   authorizationTime: () => number | undefined;
   preparedReceipt?: ListingReturnReceipt;
+  /** A shortened live cutoff can coexist with the original cancellation receipt. */
+  liveCutoff?: number;
 };
 
 /** Callers supply the qualified server clock and the exact operation saved in the tab journal. */
 export async function listingReturnRequest(fetcher: typeof fetch, origin: string, action: 'prepare' | 'cancel',
   operation: ListingReturnOperation, fence: ListingReadbackFence, credential: string, parent: AbortSignal,
-  { monotonicNow, authorizationTime, preparedReceipt }: ListingReturnRequestOptions) {
+  { monotonicNow, authorizationTime, preparedReceipt, liveCutoff }: ListingReturnRequestOptions) {
   if (!httpsOrigin(origin) || !matches(credential, hex) || (action !== 'prepare' && action !== 'cancel')
     || !validListingReturnOperation(operation) || !listingReturnMatchesFence(operation, fence)) return;
   const { startedAt, expiresAt } = fence;
   if (preparedReceipt && (action !== 'cancel' || !validListingReturnReceipt(preparedReceipt, operation, startedAt, expiresAt))) return;
+  const deadline = liveCutoff ?? expiresAt;
+  if (!integer(deadline) || deadline <= startedAt || deadline > expiresAt) return;
   const expectedAttempt = preparedReceipt?.attemptId;
   const cutoff = preparedReceipt?.expiresAt ?? expiresAt;
   const { flowId, listingId, destination, requestId, previousAttemptId, entry, revision, selection } = operation;
@@ -283,7 +289,7 @@ export async function listingReturnRequest(fetcher: typeof fetch, origin: string
     const started = monotonicNow();
     const before = authorizationTime();
     if (!Number.isFinite(started) || started < 0 || before === undefined
-      || !Number.isFinite(before) || before < startedAt || before >= expiresAt) return;
+      || !Number.isFinite(before) || before < startedAt || before >= deadline) return;
     const receipt = await boundedRequest(async signal => {
       const response = await post(fetcher, origin + '/listing-continuity/return/' + action, signal, payload, credential);
       if (signal.aborted) {
@@ -297,8 +303,8 @@ export async function listingReturnRequest(fetcher: typeof fetch, origin: string
       const elapsed = monotonicNow() - started;
       signal.throwIfAborted();
       // Cancellation can acknowledge an expired reservation while the flow is still live.
-      if (now !== undefined && now >= before && now < (action === 'prepare' ? value.expiresAt : expiresAt)
-        && elapsed >= 0 && elapsed < requestTimeout) return value;
+      const responseDeadline = action === 'prepare' ? Math.min(deadline, value.expiresAt) : deadline;
+      if (now !== undefined && now >= before && now < responseDeadline && elapsed >= 0 && elapsed < requestTimeout) return value;
     }, parent);
     if (!parent.aborted) return receipt;
   } catch { /* The same persisted operation can be canceled after an uncertain result. */ }

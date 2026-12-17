@@ -2,7 +2,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ListingReadbackFence } from './listing-admission-http';
 import {
-  LISTING_RETURN_JOURNAL, loadListingReturnJournal, readListingReturnJournal, saveListingReturnJournal,
+  LISTING_RETURN_JOURNAL, loadListingReturnJournal, readListingReturnJournal, retireListingReturnJournal, saveListingReturnJournal,
   type ListingReturnJournal,
 } from './listing-return-journal';
 
@@ -22,7 +22,7 @@ const pending = {
   version: 1, phase: 'pending', ...fence,
   operation: {
     flowId: fence.scope.flowId, listingId: fence.scope.resourceId, destination: fence.scope.destination,
-    requestId: '00000000-0000-4000-8000-000000000003', previousAttemptId: 'c'.repeat(64),
+    requestId: '00000000-0000-4000-8000-000000000003', previousAttemptId: null,
     entry: 'register', revision: 99_999_999_999_999, selection: { kind: 'draft', draftRevision: 7 },
   },
 } satisfies ListingReturnJournal;
@@ -113,6 +113,38 @@ describe('listing return operation journal', () => {
     expect(saveListingReturnJournal({ getItem: () => null, setItem: blocked }, fence, null, pending)).toBeUndefined();
     expect(saveListingReturnJournal({ getItem: () => null, setItem }, fence, null, pending)).toBeUndefined();
     expect(setItem).toHaveBeenCalledOnce();
+  });
+
+  it('rejects phase skips, operation changes, forged acknowledgement, and a broken predecessor chain', () => {
+    expect(saveListingReturnJournal(sessionStorage, fence, null, prepared)).toBeUndefined();
+    const raw = saveListingReturnJournal(sessionStorage, fence, null, pending)!;
+    expect(saveListingReturnJournal(sessionStorage, fence, raw, { ...canceled, prepared: true })).toBeUndefined();
+    expect(saveListingReturnJournal(sessionStorage, fence, raw, {
+      ...prepared, operation: { ...pending.operation, selection: { kind: 'draft', draftRevision: 8 } },
+    })).toBeUndefined();
+    const preparedRaw = saveListingReturnJournal(sessionStorage, fence, raw, prepared)!;
+    expect(saveListingReturnJournal(sessionStorage, fence, preparedRaw, canceled)).toBeUndefined();
+    expect(saveListingReturnJournal(sessionStorage, fence, preparedRaw, {
+      ...canceled, prepared: true, receipt: { ...receipt, attemptId: 'f'.repeat(64) },
+    })).toBeUndefined();
+    const canceledRaw = saveListingReturnJournal(sessionStorage, fence, preparedRaw, { ...canceled, prepared: true })!;
+    const next = { ...pending, operation: { ...pending.operation, requestId: '00000000-0000-4000-8000-000000000004' } };
+    expect(saveListingReturnJournal(sessionStorage, fence, canceledRaw, next)).toBeUndefined();
+    const shorter = { ...fence, expiresAt: fence.expiresAt - 10_000 };
+    const chained = { ...next, expiresAt: shorter.expiresAt, operation: { ...next.operation, previousAttemptId: receipt.attemptId } };
+    expect(saveListingReturnJournal(sessionStorage, shorter, canceledRaw, chained)).toBe(JSON.stringify(chained));
+  });
+
+  it('retires only the exact validated record when removal is acknowledged', () => {
+    const raw = saveListingReturnJournal(sessionStorage, fence, null, pending)!;
+    const removeItem = vi.fn();
+    expect(retireListingReturnJournal({ getItem: () => raw, removeItem }, fence, raw)).toBe(false);
+    expect(removeItem).toHaveBeenCalledOnce();
+    removeItem.mockClear();
+    expect(retireListingReturnJournal({ getItem: () => 'foreign', removeItem }, fence, raw)).toBe(false);
+    expect(removeItem).not.toHaveBeenCalled();
+    expect(retireListingReturnJournal(sessionStorage, fence, raw)).toBe(true);
+    expect(loadListingReturnJournal(sessionStorage, fence)).toEqual({ status: 'missing' });
   });
 
   it('leaves a replacement operation in storage when the expected journal is stale', () => {
