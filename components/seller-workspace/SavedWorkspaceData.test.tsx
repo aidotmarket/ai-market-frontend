@@ -362,10 +362,12 @@ it.each([
   {order:'before', restored:true},
   {order:'after', restored:true},
   {order:'before', restored:false},
-])('withholds success when an overlapping upload reports removal $order the newer PUT (restored: $restored)', async ({order, restored})=>{
+  {order:'after', restored:false},
+])('keeps removal guidance $order the newer PUT until a replacement succeeds (restored: $restored)', async ({order, restored})=>{
   let rejectEarlier!:(failure:unknown)=>void;
   let resolveSave!:(value:SavedListingDraft)=>void;
   const draft=restored ? selectedSampleDraft : sampleDraft;
+  const guide='Upload a local copy or untick this sample.';
   loadSampleDraft(draft);
   api.uploadWorkspaceSample.mockImplementationOnce(()=>new Promise((_resolve,reject)=>{rejectEarlier=reject;}));
   api.saveListingDraft.mockImplementationOnce(()=>new Promise(resolve=>{resolveSave=resolve;}));
@@ -373,6 +375,7 @@ it.each([
   if (!restored) fireEvent.click(tick);
 
   uploadSampleCopy();
+  expect(screen.queryByText(guide)).toBeNull();
   uploadSampleCopy();
   await waitFor(()=>expect(api.saveListingDraft).toHaveBeenCalledOnce());
   expect(api.uploadWorkspaceSample).toHaveBeenCalledTimes(2);
@@ -387,14 +390,76 @@ it.each([
   await act(async()=>rejectEarlier({isAxiosError:true,response:{status:409,data:{
     detail:'sample_upload_refused. The earlier sample file was removed.',
   }}}));
-  expect(screen.getByRole('alert').textContent).toContain('Your previous draft copy was removed.');
-  if (order==='before') {
-    await finishSave();
-    if (restored) expect(screen.getByRole('alert').textContent).toContain('Your previous draft copy was removed.');
-  }
+  const expectMissingCopy=()=>{
+    expect(screen.getByRole('alert').textContent).toContain('Your previous draft copy was removed.');
+    expect(screen.getByText(guide)).toBeTruthy();
+    expect(screen.getByText('Upload local copy')).toBeTruthy();
+    expect(screen.queryByText(uploadSuccess)).toBeNull();
+    expect(screen.queryByText('Replace uploaded copy')).toBeNull();
+    expect(screen.queryByRole('progressbar')).toBeNull();
+  };
+  expectMissingCopy();
+  if (order==='before') await finishSave();
+  expectMissingCopy();
   expect(screen.getByText('Selected in draft')).toBeTruthy();
+
+  let rejectReplacement!:(failure:Error)=>void;
+  api.uploadWorkspaceSample.mockImplementationOnce(()=>new Promise((_resolve,reject)=>{rejectReplacement=reject;}));
+  uploadSampleCopy();
+  expect(screen.queryByText(guide)).toBeNull();
+  expect(screen.getByRole('alert').textContent).toContain('Your previous draft copy was removed.');
+  await act(async()=>rejectReplacement(new Error('offline')));
+  expectMissingCopy();
+  expect(api.saveListingDraft).toHaveBeenCalledOnce();
+
+  api.saveListingDraft.mockImplementationOnce(()=>new Promise(resolve=>{resolveSave=resolve;}));
+  uploadSampleCopy();
+  await waitFor(()=>expect(api.saveListingDraft).toHaveBeenCalledTimes(2));
+  expect(screen.queryByRole('alert')).toBeNull();
   expect(screen.queryByText(uploadSuccess)).toBeNull();
-  expect(screen.queryByText('Replace uploaded copy')).toBeNull();
+  await act(async()=>resolveSave({...selectedSampleDraft,version:draft.version+2}));
+  expect(screen.getByText(uploadSuccess)).toBeTruthy();
+  expect(screen.getByText('Replace uploaded copy')).toBeTruthy();
+  expect(screen.queryByText(guide)).toBeNull();
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(api.saveListingDraft.mock.calls.map(call=>call[1])).toEqual([draft.version,draft.version+1]);
+});
+
+it('keeps removal evidence when a superseded upload finishes after the removal',async()=>{
+  let rejectEarlier!:(failure:unknown)=>void;
+  let finishSuperseded!:()=>void;
+  let rejectReplacement!:(failure:Error)=>void;
+  loadSampleDraft(selectedSampleDraft);
+  api.uploadWorkspaceSample
+    .mockImplementationOnce(()=>new Promise((_resolve,reject)=>{rejectEarlier=reject;}))
+    .mockImplementationOnce(()=>new Promise(resolve=>{
+      finishSuperseded=()=>resolve({index:0,size:42,sha256:'a'.repeat(64),binding:'size_only'});
+    }))
+    .mockImplementationOnce(()=>new Promise((_resolve,reject)=>{rejectReplacement=reject;}));
+  api.saveListingDraft.mockResolvedValueOnce({...selectedSampleDraft,version:6});
+  await screen.findByRole('checkbox',{name:/Offer example.csv.*free sample/});
+  uploadSampleCopy();
+  uploadSampleCopy();
+  await act(async()=>rejectEarlier({isAxiosError:true,response:{status:409,data:{
+    detail:'sample_upload_refused. The earlier sample file was removed.',
+  }}}));
+  expect(screen.queryByText('Upload a local copy or untick this sample.')).toBeNull();
+
+  uploadSampleCopy();
+  await act(async()=>{
+    api.uploadWorkspaceSample.mock.calls[1][5](42,42);
+    finishSuperseded();
+  });
+  expect(api.saveListingDraft).toHaveBeenCalledOnce();
+  expect(screen.getByRole('alert').textContent).toContain('Your previous draft copy was removed.');
+  expect(screen.queryByText(uploadSuccess)).toBeNull();
+  expect(screen.queryByText('Sample copy')).toBeNull();
+  expect(screen.queryByRole('progressbar')).toBeNull();
+  expect(screen.queryByText('Upload a local copy or untick this sample.')).toBeNull();
+
+  await act(async()=>rejectReplacement(new Error('offline')));
+  expect(screen.getByRole('alert').textContent).toContain('Your previous draft copy was removed.');
+  expect(screen.getByText('Upload a local copy or untick this sample.')).toBeTruthy();
 });
 
 it.each([
