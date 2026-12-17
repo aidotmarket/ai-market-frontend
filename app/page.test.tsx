@@ -377,7 +377,7 @@ describe('homepage hero and descriptions', () => {
         name: 'ai.market',
         url: 'https://ai.market',
         description: summary,
-        sameAs: ['https://github.com/maxrobbins'],
+        sameAs: ['https://github.com/aidotmarket'],
       },
       {
         '@context': 'https://schema.org',
