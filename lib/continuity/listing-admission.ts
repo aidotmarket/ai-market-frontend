@@ -179,6 +179,7 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
   let discovery: ListingDiscovery | undefined;
   let fenceRaw: string | undefined;
   let restoringDocument = false;
+  let needsReentryAuthority = false;
   let samplingClock = false;
   let clockRetry: 'available' | 'pending' | 'used' = 'available';
   let returnRecord: ListingReturnJournal | undefined;
@@ -190,6 +191,7 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
   let returnRetired = false;
   let documentRetired = false;
   let dismissedReturn: ListingReturnJournal | undefined;
+  const monotonicNow = () => win!.performance.now();
 
   function publish(next: View) {
     view = next;
@@ -519,7 +521,8 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
     publishReturnHold(expected);
     const acknowledge = async () => {
       try {
-        const receipt = await listingReturnRequest(win!.fetch.bind(win), api, 'prepare', operation, record, grant.credential, controller.signal);
+        const receipt = await listingReturnRequest(win!.fetch.bind(win), api, 'prepare', operation, record,
+          grant.credential, controller.signal, monotonicNow);
         const now = time();
         if (returnRequest !== controller || controller.signal.aborted || returnRecord !== record || !receipt
           || now === undefined || now >= receipt.expiresAt || !returnAllowed(expected, record, 'prepare')
@@ -542,15 +545,14 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
 
   async function cancelReturn(expected: Origin) {
     const record = returnRecord;
-    if (!record || record.phase === 'canceled' || cancelingReturn || !deps.clock) return;
-    if (!returnAllowed(expected, record, 'cancel')) {
+    if (!record || record.phase === 'canceled' || cancelingReturn) return;
+    invalidatedLaunch = record;
+    interruptReturn();
+    if (!deps.clock || !returnAllowed(expected, record, 'cancel')) {
       publishReturnHold(expected);
       return;
     }
-    // Replace a pending prepare. The server serializes both requests by the same persisted body.
-    interruptReturn();
     withdraw();
-    invalidatedLaunch = record;
     const controller = new AbortController();
     returnRequest = controller;
     cancelingReturn = true;
@@ -566,7 +568,7 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
       const credential = readRestoreCredential(win!.sessionStorage, record.scope);
       if (credential.status !== 'found') return;
       const receipt = await listingReturnRequest(win!.fetch.bind(win), api, 'cancel', record.operation,
-        { ...record, expiresAt: cutoff }, credential.credential, controller.signal);
+        { ...record, expiresAt: cutoff }, credential.credential, controller.signal, monotonicNow);
       const now = time();
       if (returnRequest !== controller || controller.signal.aborted || returnRecord !== record || !receipt
         || (record.receipt && record.receipt.attemptId !== receipt.attemptId)
@@ -650,6 +652,10 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
 
   function resume(expected: Origin) {
     if (stopped || !isVisible() || !bindingIsCurrent(expected)) return;
+    if (needsReentryAuthority) {
+      if (!returnRecord || !returnAllowed(expected, returnRecord, 'cancel')) return;
+      needsReentryAuthority = false;
+    }
     if (returnUnresolved()) {
       publishReturnHold(expected, cancelingReturn);
       if (!returnRequest) return cancelReturn(expected);
@@ -936,9 +942,9 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
       const journal = journalRaw === null ? undefined : readListingReturnJournal(journalRaw, found);
       if (journalRaw !== null && !journal) return stop();
       // A replacement may boot on auth and only later reenter the listing. The
-      // ordinary boot-visit fence still applies to readback without a journal.
-      if (!bootListing && (!journal || !canRestore(expected, found.scope)
-        || returnAuthority?.(expected, found.scope, 'cancel') !== 'active')) return;
+      // journal lets authority notifications retry reentry before readback.
+      if (!bootListing && !journal) return;
+      needsReentryAuthority = !bootListing;
       origin = expected;
       discovery = found;
       fenceRaw = raw;

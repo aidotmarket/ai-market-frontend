@@ -248,15 +248,20 @@ export function validListingReturnReceipt(value: unknown, operation: ListingRetu
 }
 
 export async function listingReturnRequest(fetcher: typeof fetch, origin: string, action: 'prepare' | 'cancel',
-  operation: ListingReturnOperation, fence: ListingReadbackFence, credential: string, parent: AbortSignal) {
+  operation: ListingReturnOperation, fence: ListingReadbackFence, credential: string, parent: AbortSignal, monotonicNow: () => number) {
   if (!httpsOrigin(origin) || !matches(credential, hex) || !validListingReturnOperation(operation)
     || operation.flowId !== fence.scope.flowId || operation.listingId !== fence.scope.resourceId
     || operation.destination !== fence.scope.destination) return;
   try {
+    const started = monotonicNow();
+    if (!Number.isFinite(started) || started < 0) return;
     return await boundedRequest(async signal => {
       const response = await post(fetcher, origin + '/listing-continuity/return/' + action, signal, operation, credential);
       const value = await readJson(response, signal);
-      if (validListingReturnReceipt(value, operation, fence.startedAt, fence.expiresAt)) return value;
+      if (!validListingReturnReceipt(value, operation, fence.startedAt, fence.expiresAt)) return;
+      // The timer can be delayed while fetch and validation finish.
+      const elapsed = monotonicNow() - started;
+      if (elapsed >= 0 && elapsed < requestTimeout) return value;
     }, parent);
   } catch { /* Replay cancellation against the durable operation on uncertainty. */ }
 }
