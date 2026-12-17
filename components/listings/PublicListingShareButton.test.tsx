@@ -49,6 +49,7 @@ describe('PublicListingShareButton', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Share' }));
     fireEvent.click(screen.getByRole('button', { name: 'Copy link' }));
     expect(await screen.findByRole('button', { name: 'Could not copy link' })).toBeTruthy();
+    expect(screen.getByRole('status').textContent).toBe('Could not copy link to clipboard');
   });
 
   it('closes on Escape and outside clicks', () => {

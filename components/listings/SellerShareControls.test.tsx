@@ -505,9 +505,10 @@ describe('SellerShareControls 1-click X & LinkedIn', () => {
   });
 
   function fakeTab() {
-    const composer = { href: '', rel: '', click: vi.fn() };
-    const tab = { opener: window, closed: false, document: { createElement: () => composer }, close: vi.fn() };
-    return { composer, tab };
+    const composer = { href: '', rel: '', click: vi.fn(), remove: vi.fn() };
+    const body = { appendChild: vi.fn() };
+    const tab = { opener: window, closed: false, document: { createElement: () => composer, body }, close: vi.fn() };
+    return { composer, body, tab };
   }
 
   it('renders Share on X, Share on LinkedIn and More channels without fetching or nesting', () => {
@@ -522,7 +523,7 @@ describe('SellerShareControls 1-click X & LinkedIn', () => {
   it('opens the attributed X composer in one click after a cold fetch, without copying', async () => {
     const share = makeShare();
     fetchListingShare.mockResolvedValueOnce(share);
-    const { composer, tab } = fakeTab();
+    const { composer, body, tab } = fakeTab();
     const open = vi.spyOn(window, 'open').mockReturnValue(tab as unknown as Window);
     render(<SellerShareControls listingId="listing-1" compact />);
 
@@ -531,9 +532,38 @@ describe('SellerShareControls 1-click X & LinkedIn', () => {
     expect(tab.opener).toBeNull();
     await waitFor(() => expect(composer.click).toHaveBeenCalledTimes(1));
     expect(composer.href).toBe(share.promote!.links.x!.compose_url);
-    expect(composer.rel).toBe('noreferrer');
+    expect(composer.rel).toBe('noopener noreferrer');
+    expect(body.appendChild).toHaveBeenCalledWith(composer);
+    expect(composer.remove).toHaveBeenCalledTimes(1);
     expect(navigator.clipboard.writeText).not.toHaveBeenCalled();
     expect(fetchListingShare).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects non-https promote composer URLs and falls back to safe https intent URLs', async () => {
+    const base = makeShare();
+    const poisoned = makeShare({
+      promote: {
+        ...base.promote!,
+        links: {
+          ...base.promote!.links,
+          x: { ...base.promote!.links.x!, compose_url: 'javascript:alert(1)', prefilled: false },
+          li: { ...base.promote!.links.li!, compose_url: 'data:text/html,evil' },
+        },
+      },
+    });
+    fetchListingShare.mockResolvedValueOnce(poisoned);
+    vi.mocked(navigator.clipboard.writeText).mockRejectedValueOnce(new Error('denied'));
+    const { composer, tab } = fakeTab();
+    vi.spyOn(window, 'open').mockReturnValue(tab as unknown as Window);
+    render(<SellerShareControls listingId="listing-1" compact />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Share on X' }));
+    await waitFor(() => expect(composer.click).toHaveBeenCalledTimes(1));
+    expect(composer.href).toMatch(/^https:\/\/x\.com\/intent\/post\?/);
+    expect(await screen.findByText('Copy this caption to paste into your X post.')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Copy caption' }));
+    expect(await screen.findByText('Caption copied — paste into your X post')).toBeTruthy();
   });
 
   it('copies caption_text, shows the toast and opens LinkedIn share-offsite when the payload is warm', async () => {

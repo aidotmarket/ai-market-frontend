@@ -81,7 +81,9 @@ export default function PublicListingShareButton({ url, title }: PublicListingSh
           <a href={links.linkedin} target="_blank" rel="noopener noreferrer" className={itemClass} onClick={() => setOpen(false)}>
             Share on LinkedIn
           </a>
-          <span role="status" className="sr-only">{copied === 'copied' ? 'Link copied to clipboard' : ''}</span>
+          <span role="status" className="sr-only">
+            {copied === 'copied' ? 'Link copied to clipboard' : copied === 'failed' ? 'Could not copy link to clipboard' : ''}
+          </span>
         </div>
       )}
     </div>

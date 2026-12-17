@@ -221,7 +221,7 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
               <span>{listing.view_count} views</span>
               <span>&middot;</span>
               <span>{listing.inquiry_count} inquiries</span>
-              <PublicListingShareButton url={`https://ai.market/listings/${listing.slug}`} title={listing.title} />
+              <PublicListingShareButton url={`https://ai.market/listings/${encodeURIComponent(listing.slug)}`} title={listing.title} />
             </div>
             {(schemaHref || documentationHref) && (
               <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-sm font-medium text-indigo-700">

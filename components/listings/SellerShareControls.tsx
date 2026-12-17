@@ -31,7 +31,8 @@ export function shareCaptionText(share: ListingShareResponse, promote: PromoteOu
 /** Attributed composer URL from the promote payload, with a plain fallback for older payloads. */
 export function quickShareUrl(network: QuickNetwork, share: ListingShareResponse, promote: PromoteOut) {
   const link = promote.links[network];
-  if (link) return link.compose_url || link.share_url;
+  const candidate = link ? (link.compose_url || link.share_url) : '';
+  if (candidate && /^https:\/\//i.test(candidate)) return candidate;
   const url = encodeURIComponent(share.share_url);
   if (network === 'li') return `https://www.linkedin.com/sharing/share-offsite/?url=${url}`;
   return `https://x.com/intent/post?url=${url}&text=${encodeURIComponent(promote.copy_text || promote.share_title)}`;
@@ -233,14 +234,19 @@ function ListingShareControls({
     copyQuickCaption(network, response, response.promote);
     const composer = tab.document.createElement('a');
     composer.href = quickShareUrl(network, response, response.promote);
-    composer.rel = 'noreferrer';
+    composer.rel = 'noopener noreferrer';
+    tab.document.body?.appendChild(composer);
     composer.click();
+    composer.remove?.();
   }
 
-  async function copyManualCaption(caption: string) {
+  async function copyManualCaption(network: QuickNetwork, caption: string) {
     try {
       await navigator.clipboard.writeText(caption);
-      showQuickToast({ kind: 'copied', text: LINKEDIN_CAPTION_COPIED });
+      showQuickToast({
+        kind: 'copied',
+        text: network === 'li' ? LINKEDIN_CAPTION_COPIED : `Caption copied — paste into your ${PROMOTE_NETWORKS[network]} post`,
+      });
     } catch {
       // Leave the caption visible so the seller can select it by hand.
     }
@@ -397,7 +403,7 @@ function ListingShareControls({
             <>
               <p>Copy this caption to paste into your {PROMOTE_NETWORKS[quickToast.network]} post.</p>
               <p className="mt-1 whitespace-pre-line [overflow-wrap:anywhere]">{quickToast.caption}</p>
-              <button type="button" className="mt-1 underline" onClick={() => void copyManualCaption(quickToast.caption)}>
+              <button type="button" className="mt-1 underline" onClick={() => void copyManualCaption(quickToast.network, quickToast.caption)}>
                 Copy caption
               </button>
             </>
