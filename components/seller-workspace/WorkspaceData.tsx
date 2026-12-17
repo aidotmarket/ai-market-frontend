@@ -3,7 +3,7 @@ import {DescribeListingAction} from './GuidedListingFlow';
 import {listingDraftError,sampleAmendmentError,sampleAmendmentErrorCode,LIVE_SAMPLE_UNCHANGED_MESSAGE,SAMPLE_DRAFT_COPY_REMOVED_MESSAGE} from '@/lib/listing-action-error';
 import {authorityCode} from '@/lib/vectoraizHandoff';
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import axios from 'axios';
 import {StartAnotherListingAction,useListingFlow} from './GuidedListingFlow';
 import {MAX_SELECTION_FILES,FolderRequestError,FolderSelectionError,mergeSelection,resolveFolder} from './folderSelection';
@@ -192,10 +192,11 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
   const [sampleAlreadyPublished,setSampleAlreadyPublished]=useState(false);
   const [sampleError,setSampleError]=useState<string|null>(null);
   const [sampleSaveDeferred, setSampleSaveDeferred] = useState(false);
-  useEffect(()=>{sampleIndicesRef.current=sampleIndices;},[sampleIndices]);
-  useEffect(()=>{sampleRowsRef.current=sampleRows;},[sampleRows]);
-  useEffect(()=>{saveSampleSelectionRef.current=onSaveSampleSelection;},[onSaveSampleSelection]);
-  useEffect(() => {
+  // Synchronize the sample choices and their event-facing refs before the controls can receive input.
+  useLayoutEffect(()=>{sampleIndicesRef.current=sampleIndices;},[sampleIndices]);
+  useLayoutEffect(()=>{sampleRowsRef.current=sampleRows;},[sampleRows]);
+  useLayoutEffect(()=>{saveSampleSelectionRef.current=onSaveSampleSelection;},[onSaveSampleSelection]);
+  useLayoutEffect(() => {
     if (!frozen) return;
     setSampleRows(rows => {
       const verified = initialUploadedIndices.filter(index => !rows[index]?.uploaded);
@@ -203,18 +204,18 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
       return {...rows, ...Object.fromEntries(verified.map(index => [index, {progress: 100, uploaded: true, error: null}]))};
     });
   }, [frozen, initialUploadedIndices]);
-  const selectionReady = !amendment || sampleIndices.every(index => sampleRows[index]?.uploaded);
-  useEffect(() => {
-    onVisibleSampleSelectionChange?.(selectionReady ? sampleIndices : null);
-    return () => onVisibleSampleSelectionChange?.(null);
-  }, [sampleIndices, selectionReady, onVisibleSampleSelectionChange]);
-  useEffect(()=>{const next=(JSON.parse(initialSampleSignature) as number[]).filter(index=>index>=0&&index<initialSelectionLength);confirmedSampleIndices.current=next;sampleIndicesRef.current=next;setSampleIndices(next);if (!frozen) setSampleRows(rows=>({...rows,...Object.fromEntries(next.map(index=>[index,{progress:100,uploaded:true,error:null}]))}));},[initialSampleSignature,initialSelectionLength,frozen]);
-  useEffect(()=>{
+  useLayoutEffect(()=>{const next=(JSON.parse(initialSampleSignature) as number[]).filter(index=>index>=0&&index<initialSelectionLength);confirmedSampleIndices.current=next;sampleIndicesRef.current=next;setSampleIndices(next);if (!frozen) setSampleRows(rows=>({...rows,...Object.fromEntries(next.map(index=>[index,{progress:100,uploaded:true,error:null}]))}));},[initialSampleSignature,initialSelectionLength,frozen]);
+  useLayoutEffect(()=>{
     const previous=sourceVersionRef.current;sourceVersionRef.current=sourceVersion;
     if(previous===undefined||sourceVersion===undefined||previous===sourceVersion)return;
     unconfirmedReplacement.current=null;
     confirmedSampleIndices.current=[];sampleIndicesRef.current=[];sampleRowsRef.current={};setSampleIndices([]);setSampleRows({});setSampleError(null);
   },[sourceVersion]);
+  const selectionReady = !amendment || sampleIndices.every(index => sampleRows[index]?.uploaded);
+  useEffect(() => {
+    onVisibleSampleSelectionChange?.(selectionReady ? sampleIndices : null);
+    return () => onVisibleSampleSelectionChange?.(null);
+  }, [sampleIndices, selectionReady, onVisibleSampleSelectionChange]);
 
   useEffect(() => {
     let cancelled = false;
