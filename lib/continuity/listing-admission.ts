@@ -192,6 +192,7 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
   let restoringDocument = false;
   let samplingClock = false;
   let clockRetry: 'available' | 'pending' | 'used' = 'available';
+  let sealedClockRetryUsed = false;
   let returnRecord: ListingReturnJournal | undefined;
   let journalLoaded = false;
   let returnRaw: string | null = null;
@@ -243,8 +244,9 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
     if (marketplaceOwner && advanceClock && view.admission) {
       const expected = origin;
       suspend();
-      if (deps.clock && expected && sealed && !stopped) {
-        // The clock loss can cancel the expiry timer from inside a checkpoint operation.
+      if (deps.clock && expected && sealed && !stopped && !sealedClockRetryUsed) {
+        // Spend the retry here so reopening a successful readback cannot restart the cycle.
+        sealedClockRetryUsed = true;
         // Let that operation unwind before restoring with a fresh server sample.
         timer = setTimeout(() => {
           if (origin === expected && !request && !returnUnresolved()) void resume(expected);
@@ -726,8 +728,9 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
     }
   }
 
-  function resume(expected: Origin) {
+  function resume(expected: Origin, renewClockRetry = false) {
     if (stopped || !isVisible() || !bindingIsCurrent(expected)) return;
+    if (renewClockRetry) sealedClockRetryUsed = false;
     if (returnAuthority !== undefined && discovery && !loadReturn()) return;
     if (returnUnresolved()) {
       publishReturnHold(expected, cancelingReturn);
@@ -909,7 +912,7 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
       if (!sealed) return stop(true);
       suspend();
     }
-    if (authority?.unsubscribe) void resume(expected);
+    if (authority?.unsubscribe) void resume(expected, true);
   }
 
   function releaseAuthority(unsubscribe?: () => void) {
@@ -957,7 +960,7 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
         clockRetry = 'used';
         return void deliver(expected);
       }
-      if (!request || returnUnresolved()) void resume(expected);
+      if (!request || returnUnresolved()) void resume(expected, true);
     };
     const stopAuth = marketplaceOwner ? undefined : useAuthStore.subscribe(observeRoute);
     const stopOwner = marketplaceOwner ? undefined : subscribeAuthSessionOwner(() => {
