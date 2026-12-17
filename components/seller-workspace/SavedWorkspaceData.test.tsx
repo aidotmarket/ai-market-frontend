@@ -337,6 +337,79 @@ it.each([false,true])('shows a failed draft PUT and permits re-upload (replaceme
   expect(api.saveListingDraft).toHaveBeenCalledTimes(2);
   expect(api.saveListingDraft.mock.calls[1][0]).toMatchObject({sample_decision:'member_files',sample_object_indices:[0]});
 });
+it.each([
+  ['PUT','retry'],
+  ['PUT','remove'],
+  ['POST','retry'],
+  ['POST','remove'],
+] as const)('blocks unrelated sample writes after a replacement %s fails until explicit %s',async (failure,resolution)=>{
+  const second={...object,key:'data/second.csv',etag:'second'};
+  const third={...object,key:'data/third.csv',etag:'third'};
+  const sourceContent={...content,objects:[object,second,third]};
+  const draft={version:4,content:{brief:'brief',title:'Offer',description:'Description',category:'Retail',tags:'retail',price:'25',license:'Research',
+    sample_decision:'member_files',sample_object_indices:[0,1]},updated_at:'2026-09-18T12:00:00Z'};
+  api.readListingSource.mockResolvedValue({version:2,content:sourceContent,connection_current:true});
+  api.readListingDraft.mockResolvedValue(draft);
+  api.listWorkspaceObjects.mockResolvedValue({objects:[object,second,third],next_cursor:null});
+  if(failure==='POST') api.uploadWorkspaceSample.mockRejectedValueOnce(new Error('Replacement response lost'));
+  if(failure==='PUT') api.saveListingDraft.mockRejectedValueOnce(new Error('Replacement draft save failed'));
+  api.uploadWorkspaceSample.mockImplementation(async (_connection,_version,index)=>({index,size:42,sha256:'a'.repeat(64),binding:'size_only'}));
+  api.saveListingDraft.mockImplementation(async (saved,version)=>({...draft,version:version+1,content:saved}));
+  renderData([connection],true);
+  const firstTick=await screen.findByRole<HTMLInputElement>('checkbox',{name:/Offer example.csv.*free sample/});
+  const secondTick=screen.getByRole<HTMLInputElement>('checkbox',{name:/Offer second.csv.*free sample/});
+  const thirdTick=screen.getByRole<HTMLInputElement>('checkbox',{name:/Offer third.csv.*free sample/});
+  const upload=(name:RegExp)=>fireEvent.change(screen.getByLabelText(name),{target:{files:[new File([new Uint8Array(42)],'sample.csv')]}});
+  const success='Uploaded and saved for review.';
+  const guidance='Retry uploading data/example.csv or clear its sample checkbox before saving other sample changes.';
+  expect(screen.getAllByText(success)).toHaveLength(2);
+  upload(/Upload sample example.csv/);
+  await screen.findByText(guidance);
+  expect(firstTick.checked).toBe(true);
+  expect(firstTick.disabled).toBe(false);
+  expect(screen.getAllByText(success)).toHaveLength(1);
+  expect(screen.queryByRole('progressbar',{name:/Upload progress example.csv/})).toBeNull();
+  const failedSaves=failure==='PUT'?1:0;
+  expect(api.saveListingDraft).toHaveBeenCalledTimes(failedSaves);
+
+  fireEvent.click(thirdTick);
+  upload(/Upload sample third.csv/);
+  fireEvent.click(secondTick);
+  expect(api.uploadWorkspaceSample).toHaveBeenCalledOnce();
+  expect(api.saveListingDraft).toHaveBeenCalledTimes(failedSaves);
+  expect(firstTick.checked).toBe(true);
+  expect(secondTick.checked).toBe(true);
+  expect(screen.getByText(guidance)).toBeTruthy();
+
+  if(resolution==='remove'){
+    api.saveListingDraft.mockRejectedValueOnce(new Error('Removal draft save failed'));
+    fireEvent.click(firstTick);
+    await waitFor(()=>expect(firstTick.disabled).toBe(false));
+    expect(api.saveListingDraft.mock.calls[failedSaves].slice(0,2)).toEqual([
+      {...draft.content,sample_object_indices:[1]},4,
+    ]);
+    expect(firstTick.checked).toBe(true);
+    expect(screen.getByText(guidance)).toBeTruthy();
+    fireEvent.click(firstTick);
+  }else{
+    upload(/Upload sample example.csv/);
+  }
+  await waitFor(()=>expect(firstTick.disabled).toBe(false));
+  expect(screen.queryByText(guidance)).toBeNull();
+  expect(firstTick.checked).toBe(resolution==='retry');
+  const resolvedIndices=resolution==='retry'?[0,1]:[1];
+  const resolutionSave=failedSaves+(resolution==='remove'?1:0);
+  expect(api.saveListingDraft.mock.calls[resolutionSave].slice(0,2)).toEqual([
+    {...draft.content,sample_object_indices:resolvedIndices},4,
+  ]);
+  expect(screen.getAllByText(success)).toHaveLength(resolvedIndices.length);
+  if(!thirdTick.checked) fireEvent.click(thirdTick);
+  upload(/Upload sample third.csv/);
+  await waitFor(()=>expect(screen.getAllByText(success)).toHaveLength(resolvedIndices.length+1));
+  expect(api.saveListingDraft.mock.calls[resolutionSave+1].slice(0,2)).toEqual([
+    {...draft.content,sample_object_indices:[...resolvedIndices,2]},5,
+  ]);
+});
 it('does not write the draft after a source save when no persisted sample selection exists',async()=>{
   api.readListingSource.mockResolvedValue(null);api.saveListingSource.mockResolvedValue({version:1,content,connection_current:true});
   renderData([connection],true);
