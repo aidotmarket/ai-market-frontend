@@ -14,9 +14,12 @@ import { bootstrapListingVisit, canonicalUUID, deliverListingCheckpoint, httpsOr
   type ListingAdmissionSelector, type ListingInitialGrant, type ListingReadbackFence, type ListingReturnReceipt } from './listing-admission-http';
 import { createListingServerClock, type ListingClockBounds } from './listing-server-clock';
 
-type Resource = Pick<ListingAdmissionSelector, 'listingId' | 'destination'>;
-type Origin = Resource & Readonly<{ document: Document; authOwner: number }>;
-type ReturnAuthority = (origin: Origin, scope: ListingScope, action: 'prepare' | 'cancel') => 'active' | 'revoked' | undefined;
+export type ListingAdmissionResource = Pick<ListingAdmissionSelector, 'listingId' | 'destination'>;
+type Resource = ListingAdmissionResource;
+export type ListingAdmissionOrigin = Resource & Readonly<{ document: Document; authOwner: number }>;
+type Origin = ListingAdmissionOrigin;
+type ReturnAuthority = (origin: Origin, scope: ListingScope, action: 'prepare' | 'cancel',
+  operation: ListingReturnJournal['operation']) => 'active' | 'revoked' | undefined;
 type Launch = (receipt: ListingReturnReceipt, current: () => boolean) => void;
 type Stream = ListingAdmission['streamQuestion'];
 type RetiredGrant = Pick<ListingInitialGrant, 'scope' | 'credential' | 'startedAt' | 'sessionGeneration' | 'accountId'>
@@ -65,13 +68,16 @@ export const ListingAdmissionInput = createContext<{
   entry?: Entry;
   returnHold?: ReturnHold;
 } | null>(null);
+export const ListingAdmissionResourceOwner = createContext<((resource: Resource) => () => void) | undefined>(undefined);
 export type ListingAdmissionProvider = {
   subscribe: (listener: () => void) => () => void;
   snapshot: () => View;
   canEdit: (resource: Resource) => boolean;
   edit: (resource: Resource, question: string) => void;
-  observeRoute: () => void;
+  observeRoute: (pathname?: string | null) => void;
   observeResource: (resource: Resource) => void;
+  bindResource?: (resource: Resource) => () => void;
+  dispose: () => void;
   /** Null means an HTTP return is unavailable. Omission allows the synchronous adapter. */
   navigateReturn?: ((admission: ListingAdmission, intent: ListingReturnIntent, entry: ListingReturnEntry, launch: Launch) => boolean) | null;
 };
@@ -93,6 +99,8 @@ export type HttpListingAdmissionDependencies = Omit<ListingAdmissionDependencies
   canRestore: NonNullable<ListingAdmissionDependencies['canRestore']>;
   /** Independent mutation authority, including for cancellation after document replacement. */
   returnAuthority?: ReturnAuthority;
+  /** The marketplace owner synchronously fences mounted resource and auth changes. */
+  marketplaceOwner?: Required<Pick<ListingAdmissionProvider, 'bindResource'>>;
 };
 
 /** Dormant HTTP adapter. The caller supplies independent owner and freshness decisions. */
@@ -143,13 +151,16 @@ export function createHttpListingAdmissionProvider(document: Document, deps: Htt
     stream(origin, grant, question, locale, signal) {
       return streamListingQuestion(fetcher, apiOrigin, origin, grant, question, locale, signal, () => win!.crypto.randomUUID());
     },
-  }, enabled ? deps.returnAuthority ?? null : null);
+  }, enabled ? deps.returnAuthority ?? null : null, deps.marketplaceOwner);
 }
 
 export function createListingAdmissionProvider(document: Document, deps: ListingAdmissionDependencies,
-  returnAuthority?: ReturnAuthority | null): ListingAdmissionProvider {
+  returnAuthority?: ReturnAuthority | null, marketplaceOwner?: HttpListingAdmissionDependencies['marketplaceOwner']): ListingAdmissionProvider {
   const existing = providers.get(document);
-  if (existing) return existing;
+  if (existing) {
+    if (marketplaceOwner) throw new Error('Listing admission already belongs to this document');
+    return existing;
+  }
   const win = document.defaultView;
   const deployment = deps.deployment;
   const api = deployment?.apiOrigin;
@@ -222,9 +233,11 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
       const value = deps.now();
       if (typeof value === 'number' && Number.isSafeInteger(value) && value >= latestTime && !clockFailed) {
         if (advanceClock) latestTime = value;
+        if (marketplaceOwner && advanceClock && view.admission && value >= deadline) suspend();
         return value;
       }
     } catch { /* The clock owner is unavailable. */ }
+    if (marketplaceOwner && advanceClock && view.admission) suspend();
     if (advanceClock && !deps.clock) clockFailed = true;
     return undefined;
   }
@@ -245,7 +258,10 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
 
   function suspend() {
     interruptReturn();
-    withdraw();
+    if (marketplaceOwner && sealed) {
+      readbackFailed();
+      restoringDocument = true;
+    } else withdraw();
     if (deps.clock) {
       clearTimeout(timer);
       deps.clock.invalidate();
@@ -459,10 +475,10 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
     } catch { return false; }
   }
 
-  function returnAllowed(expected: Origin, record: ListingReadbackFence, action: 'prepare' | 'cancel') {
+  function returnAllowed(expected: Origin, record: Pick<ListingReturnJournal, 'scope' | 'operation'>, action: 'prepare' | 'cancel') {
     if (stopped || !isVisible() || !bindingIsCurrent(expected) || !canRestore(expected, record.scope) || !journalCurrent()) return false;
     try {
-      const authority = returnAuthority?.(expected, record.scope, action);
+      const authority = returnAuthority?.(expected, record.scope, action, record.operation);
       if (authority === 'revoked') retireReturn();
       return authority === 'active';
     } catch { return false; }
@@ -506,7 +522,7 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
     const expected = origin;
     const grant = decision;
     if (!expected || !grant || !discovery || view.admission !== admission || returnUnresolved()
-      || !returnAllowed(expected, grant, 'prepare') || !exactReturnSelection(expected, grant, intent)) return false;
+      || !exactReturnSelection(expected, grant, intent)) return false;
     const operation = {
       flowId: grant.scope.flowId, listingId: expected.listingId, destination: expected.destination,
       requestId: win!.crypto.randomUUID(), previousAttemptId: returnRecord?.receipt?.attemptId ?? null,
@@ -515,7 +531,7 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
     if (!validListingReturnOperation(operation) || operation.requestId === returnRecord?.operation.requestId) return false;
     const record = { version: 1, scope: grant.scope, startedAt: grant.startedAt, expiresAt: deadline,
       operation, phase: 'pending' } as const;
-    if (!saveReturn(record)) return false;
+    if (!returnAllowed(expected, record, 'prepare') || !saveReturn(record)) return false;
     const controller = new AbortController();
     returnRequest = controller;
     publishReturnHold(expected);
@@ -530,10 +546,11 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
         const prepared = { ...record, phase: 'prepared', receipt } as const;
         if (!saveReturn(prepared)) return;
         const preparedRaw = returnRaw;
-        const current = () => invalidatedLaunch !== prepared && journalCurrent(preparedRaw);
+        const current = () => !documentRetired && invalidatedLaunch !== prepared && journalCurrent(preparedRaw);
         if (returnRequest !== controller || controller.signal.aborted || !current()) return;
         const launchTime = time();
-        if (launchTime !== undefined && launchTime < receipt.expiresAt) launch(receipt, current);
+        if (launchTime !== undefined && launchTime < receipt.expiresAt
+          && returnAllowed(expected, prepared, 'prepare') && !controller.signal.aborted) launch(receipt, current);
       } catch { /* The same operation remains available for cancellation. */ }
       finally {
         if (returnRequest === controller) returnRequest = undefined;
@@ -747,7 +764,8 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
         sharedStorage.setItem(VISIT_FENCE, 'pending');
         let acknowledged = false;
         try {
-          if (!await bootstrapListingVisit(fetcher, api) || !bindingIsCurrent(expected) || (stopped && !entry)) return;
+          if (!await bootstrapListingVisit(fetcher, api) || !bindingIsCurrent(expected)
+            || (marketplaceOwner ? stopped || !eligibleToStart(expected) : stopped && !entry)) return;
           sharedStorage.removeItem(VISIT_FENCE);
           acknowledged = true;
         } finally {
@@ -803,12 +821,27 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
         void resume(origin);
       }
     }
+    if (marketplaceOwner && origin && sealed && canSuspendBinding(origin)) {
+      if (!bindingIsCurrent(origin)) suspend();
+      return;
+    }
     if (origin && !bindingIsCurrent(origin)) stop();
+  }
+
+  function canSuspendBinding(expected: Origin) {
+    const auth = useAuthStore.getState();
+    return win?.document === document && win.location.origin === market && authSessionOwner() === expected.authOwner
+      && !auth.isAuthenticated && !auth.token && !auth.user && !auth.pendingTwoFactor;
   }
 
   function invalidate(expected: Origin) {
     if (stopped) {
       if (entry && !eligibleToStart(expected)) stop();
+      return;
+    }
+    if (marketplaceOwner && sealed && canSuspendBinding(expected)) {
+      suspend();
+      if (authority?.unsubscribe && bindingIsCurrent(expected)) void resume(expected);
       return;
     }
     if (!bindingIsCurrent(expected)) return stop();
@@ -873,7 +906,7 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
     const focus = (event: Event) => {
       if (event.target !== win) return;
       if (returnSuspended) return observeRoute();
-      if (returnRequest) return;
+      if (returnRequest && !marketplaceOwner) return;
       if (sealed && (deps.clock || !request || decision)) invalidate(expected);
       else observeRoute();
     };
@@ -910,6 +943,7 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
   function observeResource(resource: Resource) {
     observeRoute();
     if (origin && (origin.listingId !== resource.listingId || origin.destination !== resource.destination)) {
+      if (marketplaceOwner && sealed) return suspend();
       return stop();
     }
     // Reentry after auth changed the page-local owner requires fresh external
@@ -918,7 +952,7 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
       const expected = Object.freeze({ ...resource, document, authOwner: authSessionOwner() });
       if (!bindingIsCurrent(expected) || !canRestore(expected, returnRecord.scope) || !journalCurrent()) return;
       try {
-        const authority = returnAuthority?.(expected, returnRecord.scope, 'cancel');
+        const authority = returnAuthority?.(expected, returnRecord.scope, 'cancel', returnRecord.operation);
         if (authority === 'revoked') return retireReturn();
         if (authority !== 'active') return;
       } catch { return; }
@@ -932,7 +966,7 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
     }
     const bootListing = bootPathCurrent && initialPath === resource.destination;
     if (origin || stopped || !deps.restore || !capable() || (!bootListing && !returnAuthority) || !validResource(resource)) return;
-    const expected = Object.freeze({ ...resource, document, authOwner: bootListing ? initialOwner : authSessionOwner() });
+    const expected = Object.freeze({ ...resource, document, authOwner: bootListing && !marketplaceOwner ? initialOwner : authSessionOwner() });
     if (!bindingIsCurrent(expected)) return;
     try {
       const raw = win!.sessionStorage.getItem(LISTING_TAB_FENCE);
@@ -943,8 +977,8 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
       if (journalRaw !== null && !journal) return stop();
       // A replacement may boot on auth and only later reenter the listing. The
       // journal lets authority notifications retry reentry before readback.
-      if (!bootListing && !journal) return;
-      needsReentryAuthority = !bootListing;
+      if (!bootListing && !journal && !marketplaceOwner) return;
+      needsReentryAuthority = !bootListing && (!marketplaceOwner || Boolean(journal && journal.phase !== 'canceled'));
       origin = expected;
       discovery = found;
       fenceRaw = raw;
@@ -992,6 +1026,8 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
     canEdit,
     observeRoute,
     observeResource,
+    bindResource: marketplaceOwner?.bindResource,
+    dispose: retire,
     navigateReturn: returnAuthority ? (admission, intent, entry, launch) => {
       try { return prepareReturn(admission, intent, entry, launch); } catch { return false; }
     } : returnAuthority,

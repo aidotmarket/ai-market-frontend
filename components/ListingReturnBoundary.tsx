@@ -10,7 +10,7 @@ import { ListingContinuity, listingQuestionSelectionText, selectedListingQuestio
 import { isRevision, type Snapshot } from '@/lib/continuity/state';
 import { validateListingRedirect } from '@/lib/redirect';
 import { authSessionIdentity, useAuthStore } from '@/store/auth';
-import { emptyListingAdmission, ListingAdmissionInput, settledAnonymousListingOwner,
+import { emptyListingAdmission, ListingAdmissionInput, ListingAdmissionResourceOwner, settledAnonymousListingOwner,
   type ListingAdmissionProvider } from '@/lib/continuity/listing-admission';
 
 type Completion = Readonly<{
@@ -155,7 +155,7 @@ export function ListingReturnBoundary({ adapter, initialAdmission, initialProvid
     initialProvider?.snapshot ?? emptyListingAdmission, emptyListingAdmission);
   // An installed admission provider owns initial admission exclusively.
   const admissionAtEntry = initialProvider ? providerView.admission : initialAdmission;
-  useLayoutEffect(() => initialProvider?.observeRoute(), [initialProvider, pathname]);
+  useLayoutEffect(() => initialProvider?.observeRoute(pathname), [initialProvider, pathname]);
   const liveOrigin = useRef<object | null>(null);
   useLayoutEffect(() => {
     liveOrigin.current = {};
@@ -470,7 +470,9 @@ export function ListingReturnBoundary({ adapter, initialAdmission, initialProvid
     <ListingAdmissionInput.Provider value={initialProvider && !admission && anonymousOwnerSettled
       ? { canEdit: initialProvider.canEdit, edit: initialProvider.edit,
         observeResource: initialProvider.observeResource, entry: providerView.entry, returnHold: providerView.returnHold } : null}>
-      <ListingContinuity.Provider value={admission}>{children}</ListingContinuity.Provider>
+      <ListingAdmissionResourceOwner.Provider value={initialProvider?.bindResource}>
+        <ListingContinuity.Provider value={admission}>{children}</ListingContinuity.Provider>
+      </ListingAdmissionResourceOwner.Provider>
     </ListingAdmissionInput.Provider>
   </ListingSignupNavigation.Provider>;
 }
