@@ -3,14 +3,14 @@
 import { customerRefusal, TWO_FACTOR_REFUSALS, customerActionError } from '@/lib/customerMessages';
 import { useSectionRecoveryRead } from '@/hooks/useSectionRecoveryRead';
 import { sessionMutationError } from '@/api/session-mutation';
-import { setupRestriction, setupRefusal } from '@/lib/two-factor-policy';
+import { setupRestriction } from '@/lib/two-factor-policy';
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 import { PENDING_ACTION_CONTINUATION } from '@/lib/redirect';
 import { useAuthStore } from '@/store/auth';
-import { disable2FA, regenerateBackupCodes, setup2FA, SSO_MANAGED_2FA_MESSAGE, updateProfile, verify2FASetup } from '@/api/auth';
+import { disable2FA, regenerateBackupCodes, SSO_MANAGED_2FA_MESSAGE, updateProfile } from '@/api/auth';
 import { getCapabilities, type CapabilityStatus } from '@/api/capabilities';
 import { notifyCapabilitiesChanged } from '@/components/onboarding/SellerSetupProgressBar';
 import { useToast } from '@/components/Toast';
@@ -21,11 +21,10 @@ import SellerPublicName from './SellerPublicName';
 import SellerOperationContinuation from './SellerOperationContinuation';
 import { companySignInEnabled } from '@/lib/company-sign-in';
 import CompanyAuthenticator, { companyEnrollmentOffered } from '@/components/CompanyAuthenticator';
-import TotpQrCode from '@/components/TotpQrCode';
+import TotpEnrollmentPanel from '@/components/TotpEnrollmentPanel';
+import { useTotpEnrollment } from '@/hooks/useTotpEnrollment';
 
 import { authSessionOwner, subscribeAuthSessionOwner } from '@/lib/auth-session-owner';
-
-type TwoFactorFlow = 'idle' | 'showing_qr' | 'verifying' | 'showing_backup_codes';
 
 // A token refresh keeps the visit; even a transient identity loss retires it.
 const settingsIdentity = (state: ReturnType<typeof useAuthStore.getState>) =>
@@ -81,18 +80,34 @@ function SettingsVisit({ accountId, retireVisit }: {
   const [conversationLocaleDraft, setConversationLocaleDraft] = useState<string | null>(null);
   const conversationLocale = conversationLocaleDraft ?? savedConversationLocale;
   const [savingConversationLocale, setSavingConversationLocale] = useState(false);
-  const [twoFactorFlow, setTwoFactorFlow] = useState<TwoFactorFlow>('idle');
-  const [securityLoading, setSecurityLoading] = useState(false);
-  const [verifyingSetup, setVerifyingSetup] = useState(false);
-  const [securityError, setSecurityError] = useState('');
-  const [totpSecret, setTotpSecret] = useState('');
-  const [totpQrUri, setTotpQrUri] = useState('');
-  const [setupExpiresIn, setSetupExpiresIn] = useState<number | null>(null);
-  const [totpCode, setTotpCode] = useState('');
-  const [backupCodes, setBackupCodes] = useState<string[]>([]);
-  const [backupCodesLabel, setBackupCodesLabel] = useState('Save these backup codes before you continue.');
-  const [copiedBackupCodes, setCopiedBackupCodes] = useState(false);
-  const [enrolledForContinuation, setEnrolledForContinuation] = useState(false);
+  const {
+    twoFactorFlow,
+    securityLoading,
+    setSecurityLoading,
+    verifyingSetup,
+    securityError,
+    setSecurityError,
+    totpSecret,
+    totpQrUri,
+    setupExpiresIn,
+    totpCode,
+    backupCodes,
+    backupCodesLabel,
+    copiedBackupCodes,
+    enrolledForContinuation,
+    resetTwoFactorState,
+    handleSetup2FA,
+    handleVerify2FASetup,
+    handleCopyBackupCodes,
+    handleCodeChange,
+    showBackupCodes,
+  } = useTotpEnrollment({
+    user,
+    beginOperation: ownOperation,
+    toast,
+    onVerified: notifyCapabilitiesChanged,
+    trackCopied: true,
+  });
   const [sellerStatus, setSellerStatus] = useState<CapabilityStatus | null>(null);
   const [capabilitiesError, setCapabilitiesError] = useState(false);
   const settingsHeadingRef = useRef<HTMLHeadingElement>(null);
@@ -116,13 +131,6 @@ function SettingsVisit({ accountId, retireVisit }: {
       companyName !== (user.company_name || '');
     setDirty(changed);
   }, [firstName, lastName, companyName, user, ownOperation]);
-
-  useEffect(() => {
-    if (!copiedBackupCodes) return;
-    const isCurrent = ownOperation();
-    const timer = window.setTimeout(() => { if (isCurrent()) setCopiedBackupCodes(false); }, 2000);
-    return () => window.clearTimeout(timer);
-  }, [copiedBackupCodes, ownOperation]);
 
   const retryCapabilities = useSectionRecoveryRead(useCallback(async (current: () => boolean) => {
     const isCurrent = ownOperation();
@@ -199,107 +207,6 @@ function SettingsVisit({ accountId, retireVisit }: {
     }
   };
 
-  const resetTwoFactorState = () => {
-    const isCurrent = ownOperation();
-    if (!isCurrent()) return;
-    setTwoFactorFlow('idle');
-    setSecurityError('');
-    setVerifyingSetup(false);
-    setTotpSecret('');
-    setTotpQrUri('');
-    setSetupExpiresIn(null);
-    setTotpCode('');
-    setBackupCodes([]);
-    setBackupCodesLabel('Save these backup codes before you continue.');
-    setCopiedBackupCodes(false);
-    setEnrolledForContinuation(false);
-  };
-
-  const handleSetup2FA = async () => {
-    const isCurrent = ownOperation();
-    if (!isCurrent()) return;
-    if (setupRestriction(user)) { setSecurityError(setupRestriction(user)!); return; }
-    setSecurityLoading(true);
-    setVerifyingSetup(false);
-    setSecurityError('');
-
-    try {
-      const res = await setup2FA();
-      if (!isCurrent()) return;
-      setTotpSecret(res.secret);
-      setTotpQrUri(res.qr_uri);
-      setSetupExpiresIn(res.expires_in);
-      setTotpCode('');
-      setBackupCodes([]);
-      setBackupCodesLabel('Save these backup codes before you continue.');
-      setTwoFactorFlow('showing_qr');
-    } catch (err) {
-      if (!isCurrent()) return;
-      if (setupRefusal(err, user)) {
-        setSecurityError(setupRefusal(err, user)!);
-        setTwoFactorFlow('idle');
-      } else if (err instanceof AxiosError) {
-        setSecurityError(customerActionError("set up two-factor authentication"));
-      } else {
-        setSecurityError(customerActionError("set up two-factor authentication"));
-      }
-    } finally {
-      if (isCurrent()) setSecurityLoading(false);
-    }
-  };
-
-  const handleVerify2FASetup = async () => {
-    const isCurrent = ownOperation();
-    if (!isCurrent()) return;
-    if (setupRestriction(user)) { setSecurityError(setupRestriction(user)!); setTwoFactorFlow('idle'); return; }
-    setSecurityLoading(true);
-    setSecurityError('');
-    setVerifyingSetup(true);
-    setTwoFactorFlow('verifying');
-
-    try {
-      const res = await verify2FASetup(totpCode.trim());
-      if (!isCurrent()) return;
-      setEnrolledForContinuation(true);
-      setBackupCodes(res.backup_codes);
-      setBackupCodesLabel('Save these backup codes now. You will need them if you lose access to your authenticator app.');
-      setTwoFactorFlow('showing_backup_codes');
-      notifyCapabilitiesChanged();
-      if (!isCurrent()) return;
-      toast('Two-factor authentication enabled', 'success');
-    } catch (err) {
-      if (!isCurrent()) return;
-      setTwoFactorFlow('showing_qr');
-      if (setupRefusal(err, user)) {
-        setSecurityError(setupRefusal(err, user)!);
-        setTwoFactorFlow('idle');
-      } else if (err instanceof AxiosError) {
-        setSecurityError(customerRefusal(err, TWO_FACTOR_REFUSALS, customerActionError("verify the code")));
-      } else {
-        setSecurityError(customerRefusal(err, TWO_FACTOR_REFUSALS, customerActionError("verify the code")));
-      }
-    } finally {
-      if (isCurrent()) {
-        setVerifyingSetup(false);
-        setSecurityLoading(false);
-      }
-    }
-  };
-
-  const handleCopyBackupCodes = async () => {
-    const isCurrent = ownOperation();
-    if (!isCurrent()) return;
-    try {
-      await navigator.clipboard.writeText(backupCodes.join('\n'));
-      if (!isCurrent()) return;
-      setCopiedBackupCodes(true);
-      toast('Backup codes copied', 'success');
-    } catch {
-      if (!isCurrent()) return;
-      toast(customerActionError("copy backup codes"), 'error');
-    }
-  };
-
   const handleTwoFactorDone = async () => {
     const isCurrent = ownOperation();
     if (!isCurrent()) return;
@@ -340,10 +247,7 @@ function SettingsVisit({ accountId, retireVisit }: {
 
       const res = await regenerateBackupCodes();
       if (!isCurrent()) return;
-      setBackupCodes(res.backup_codes);
-      setBackupCodesLabel('Your backup codes were regenerated. Store this new set securely; older codes are no longer valid.');
-      setTwoFactorFlow('showing_backup_codes');
-      setTotpCode('');
+      showBackupCodes(res.backup_codes, 'Your backup codes were regenerated. Store this new set securely; older codes are no longer valid.');
       toast('Backup codes regenerated', 'success');
     } catch (err) {
       if (!isCurrent()) return;
@@ -559,99 +463,27 @@ function SettingsVisit({ accountId, retireVisit }: {
             </div>
           )}
 
-          {!ssoManaged2FA && twoFactorFlow === 'showing_qr' && (
-            <div className="rounded-lg border border-gray-200 p-4">
-              <h3 className="text-sm font-semibold text-gray-900 mb-3">Set up your authenticator app</h3>
-              <div className="flex flex-col gap-4 sm:flex-row sm:items-start">
-                <TotpQrCode
-                  uri={totpQrUri}
-                  className="h-40 w-40 rounded-lg border border-gray-200 bg-white p-2"
-                />
-                <div className="flex-1 space-y-3">
-                  <p className="text-sm text-gray-600">
-                    Scan the QR code in your authenticator app, or enter the secret manually.
-                  </p>
-                  <div>
-                    <p className="text-xs font-medium uppercase tracking-wide text-gray-500 mb-1">Manual entry secret</p>
-                    <code className="block rounded-lg bg-gray-50 px-3 py-2 text-sm text-gray-900 break-all">{totpSecret}</code>
-                  </div>
-                  {setupExpiresIn !== null && (
-                    <p className="text-xs text-gray-500">Setup expires in {setupExpiresIn} seconds.</p>
-                  )}
-                </div>
-              </div>
-
-              <div className="mt-4 flex flex-col gap-3 sm:flex-row sm:items-end">
-                <div className="flex-1">
-                  <label htmlFor="totpCode" className="block text-sm font-medium text-gray-700 mb-1">
-                    6-digit code
-                  </label>
-                  <input
-                    id="totpCode"
-                    type="text"
-                    inputMode="numeric"
-                    autoComplete="one-time-code"
-                    maxLength={6}
-                    value={totpCode}
-                    onChange={(e) => { if (ownOperation()()) setTotpCode(e.target.value.replace(/\D/g, '').slice(0, 6)); }}
-                    className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#3F51B5] focus:border-transparent"
-                    placeholder="123456"
-                  />
-                </div>
-                <div className="flex gap-3">
-                  <button
-                    onClick={() => handleVerify2FASetup()}
-                    disabled={securityLoading || totpCode.trim().length !== 6}
-                    className="rounded-lg bg-[#3F51B5] px-4 py-2 text-sm font-medium text-white hover:bg-[#3545a0] disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
-                  >
-                    {securityLoading && verifyingSetup ? 'Verifying...' : 'Verify and enable'}
-                  </button>
-                  <button
-                    onClick={resetTwoFactorState}
-                    disabled={securityLoading}
-                    className="rounded-lg border border-gray-300 px-4 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-50"
-                  >
-                    Cancel
-                  </button>
-                </div>
-              </div>
-            </div>
-          )}
-
-          {twoFactorFlow === 'showing_backup_codes' && backupCodes.length > 0 && (
-            <div className="rounded-lg border border-amber-200 bg-amber-50 p-4">
-              <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-                <div>
-                  <h3 className="text-sm font-semibold text-amber-900">Backup codes</h3>
-                  <p className="mt-1 text-sm text-amber-800">{backupCodesLabel}</p>
-                </div>
-                <button
-                  onClick={handleCopyBackupCodes}
-                  className="rounded-lg border border-amber-300 bg-white px-3 py-2 text-sm font-medium text-amber-900 hover:bg-amber-100 transition-colors"
-                >
-                  {copiedBackupCodes ? 'Copied!' : 'Copy all'}
-                </button>
-              </div>
-
-              <div className="mt-4 grid grid-cols-2 gap-2 sm:grid-cols-3">
-                {backupCodes.map((code) => (
-                  <div key={code} className="rounded-lg border border-amber-200 bg-white px-3 py-2 text-sm font-medium text-gray-900">
-                    {code}
-                  </div>
-                ))}
-              </div>
-
-              <div className="mt-4">
-                <button
-                  onClick={handleTwoFactorDone}
-                  disabled={securityLoading}
-                  className="rounded-lg bg-[#3F51B5] px-4 py-2 text-sm font-medium text-white hover:bg-[#3545a0] disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
-                >
-                  {securityLoading ? 'Refreshing...' : 'Done'}
-                </button>
-              </div>
-            </div>
-          )}
+          <TotpEnrollmentPanel
+            showQr={!ssoManaged2FA && twoFactorFlow === 'showing_qr'}
+            showBackupCodes={twoFactorFlow === 'showing_backup_codes'}
+            totpQrUri={totpQrUri}
+            totpSecret={totpSecret}
+            setupExpiresIn={setupExpiresIn}
+            totpCode={totpCode}
+            onCodeChange={handleCodeChange}
+            onVerify={() => void handleVerify2FASetup()}
+            onCancel={() => resetTwoFactorState()}
+            backupCodes={backupCodes}
+            backupCodesLabel={backupCodesLabel}
+            onCopyBackupCodes={() => void handleCopyBackupCodes()}
+            copiedBackupCodes={copiedBackupCodes}
+            onDone={() => void handleTwoFactorDone()}
+            securityLoading={securityLoading}
+            verifyingLabel={securityLoading && verifyingSetup ? 'Verifying...' : 'Verify and enable'}
+            doneLabel={securityLoading ? 'Refreshing...' : 'Done'}
+            codeInputId="totpCode"
+            variant="settings"
+          />
 
           {user.totp_enabled && (
             <div className="flex flex-wrap gap-3">

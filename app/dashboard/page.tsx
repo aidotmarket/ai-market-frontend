@@ -1,7 +1,7 @@
 'use client';
 
-import { customerRefusal, TWO_FACTOR_REFUSALS, customerActionError, customerLoadError } from '@/lib/customerMessages';
-import { setupRestriction, setupRefusal, sellerSecuritySatisfied } from '@/lib/two-factor-policy';
+import { customerActionError, customerLoadError } from '@/lib/customerMessages';
+import { setupRestriction, sellerSecuritySatisfied } from '@/lib/two-factor-policy';
 import { companyEnrollmentOffered } from '@/components/CompanyAuthenticator';
 
 import { useEffect, useLayoutEffect, useState, useCallback, useRef } from 'react';
@@ -14,7 +14,7 @@ import {
   isConnectOnboardingTwoFactorRequired,
   redirectToConnectOnboarding,
 } from '@/api/connect';
-import { setup2FA, SSO_MANAGED_2FA_MESSAGE, verify2FASetup } from '@/api/auth';
+import { SSO_MANAGED_2FA_MESSAGE } from '@/api/auth';
 import { getSellerStats } from '@/api/seller';
 import { getMyListings } from '@/api/listings';
 import { getMyOrders } from '@/api/orders';
@@ -29,10 +29,9 @@ import { formatDate, formatPrice } from '@/lib/format';
 import type { BuyerOrder, SellerStats } from '@/types';
 import { orderStatusPresentation } from '@/lib/order-status';
 import { AxiosError } from 'axios';
-import TotpQrCode from '@/components/TotpQrCode';
+import TotpEnrollmentPanel from '@/components/TotpEnrollmentPanel';
+import { useTotpEnrollment } from '@/hooks/useTotpEnrollment';
 import InternationalPayoutRequest from './InternationalPayoutRequest';
-
-type TwoFactorFlow = 'idle' | 'showing_qr' | 'verifying' | 'showing_backup_codes';
 
 type PayoutStatusFailure = { kind: 'test-account' } | { kind: 'retryable'; request: number };
 
@@ -95,14 +94,24 @@ function OverviewVisit({ identity, retireVisit }: { identity: string; retireVisi
   const purchaseRequest = useRef(0);
   const dataRequest = useRef(0);
   const [requestingSeller, setRequestingSeller] = useState(false);
-  const [twoFactorFlow, setTwoFactorFlow] = useState<TwoFactorFlow>('idle');
-  const [securityLoading, setSecurityLoading] = useState(false);
-  const [securityError, setSecurityError] = useState('');
-  const [totpSecret, setTotpSecret] = useState('');
-  const [totpQrUri, setTotpQrUri] = useState('');
-  const [setupExpiresIn, setSetupExpiresIn] = useState<number | null>(null);
-  const [totpCode, setTotpCode] = useState('');
-  const [backupCodes, setBackupCodes] = useState<string[]>([]);
+  const beginTotpOperation = useCallback(() => isOwner, [isOwner]);
+  const {
+    twoFactorFlow,
+    securityLoading,
+    setSecurityLoading,
+    securityError,
+    totpSecret,
+    totpQrUri,
+    setupExpiresIn,
+    totpCode,
+    backupCodes,
+    backupCodesLabel,
+    resetTwoFactorState,
+    handleSetup2FA,
+    handleVerify2FASetup,
+    handleCopyBackupCodes,
+    handleCodeChange,
+  } = useTotpEnrollment({ user, beginOperation: beginTotpOperation, toast });
   const dashboardHeadingRef = useRef<HTMLHeadingElement>(null);
   const twoFactorDoneInFlight = useRef(false);
 
@@ -250,77 +259,6 @@ function OverviewVisit({ identity, retireVisit }: { identity: string; retireVisi
     }
   };
 
-  const resetTwoFactorState = () => {
-    if (!isOwner()) return;
-    setTwoFactorFlow('idle');
-    setSecurityError('');
-    setSecurityLoading(false);
-    setTotpSecret('');
-    setTotpQrUri('');
-    setSetupExpiresIn(null);
-    setTotpCode('');
-    setBackupCodes([]);
-  };
-
-  const handleSetup2FA = async () => {
-    if (!isOwner()) return;
-    if (setupRestriction(user)) { setSecurityError(setupRestriction(user)!); return; }
-    setSecurityLoading(true);
-    setSecurityError('');
-    try {
-      const res = await setup2FA();
-      if (!isOwner()) return;
-      setTotpSecret(res.secret);
-      setTotpQrUri(res.qr_uri);
-      setSetupExpiresIn(res.expires_in);
-      setTotpCode('');
-      setBackupCodes([]);
-      setTwoFactorFlow('showing_qr');
-    } catch (err) {
-      if (!isOwner()) return;
-      if (setupRefusal(err, user)) {
-        setSecurityError(setupRefusal(err, user)!);
-        setTwoFactorFlow('idle');
-      } else if (err instanceof AxiosError) {
-        setSecurityError(customerActionError("set up two-factor authentication"));
-      } else {
-        setSecurityError(customerActionError("set up two-factor authentication"));
-      }
-    } finally {
-      if (!isOwner()) return;
-      setSecurityLoading(false);
-    }
-  };
-
-  const handleVerify2FASetup = async () => {
-    if (!isOwner()) return;
-    if (setupRestriction(user)) { setSecurityError(setupRestriction(user)!); setTwoFactorFlow('idle'); return; }
-    setSecurityLoading(true);
-    setSecurityError('');
-    setTwoFactorFlow('verifying');
-    try {
-      const res = await verify2FASetup(totpCode.trim());
-      if (!isOwner()) return;
-      setBackupCodes(res.backup_codes);
-      setTwoFactorFlow('showing_backup_codes');
-      toast('Two-factor authentication enabled', 'success');
-    } catch (err) {
-      if (!isOwner()) return;
-      setTwoFactorFlow('showing_qr');
-      if (setupRefusal(err, user)) {
-        setSecurityError(setupRefusal(err, user)!);
-        setTwoFactorFlow('idle');
-      } else if (err instanceof AxiosError) {
-        setSecurityError(customerRefusal(err, TWO_FACTOR_REFUSALS, customerActionError("verify the code")));
-      } else {
-        setSecurityError(customerRefusal(err, TWO_FACTOR_REFUSALS, customerActionError("verify the code")));
-      }
-    } finally {
-      if (!isOwner()) return;
-      setSecurityLoading(false);
-    }
-  };
-
   const handleTwoFactorDone = async () => {
     if (!isOwner()) return;
     if (twoFactorDoneInFlight.current) return;
@@ -335,7 +273,7 @@ function OverviewVisit({ identity, retireVisit }: { identity: string; retireVisi
       toast(customerActionError("refresh your account"), 'error');
     } finally {
       if (!isOwner()) return;
-      resetTwoFactorState();
+      resetTwoFactorState(true);
       twoFactorDoneInFlight.current = false;
     }
   };
@@ -522,103 +460,26 @@ function OverviewVisit({ identity, retireVisit }: { identity: string; retireVisi
                 </div>
               )}
 
-              {!twoFactorEnabled && !ssoManaged2FA && twoFactorFlow === 'showing_qr' && (
-                <div className="mt-4 rounded-lg border border-gray-200 bg-white p-4">
-                  <h3 className="text-sm font-semibold text-gray-900 mb-3">Set up your authenticator app</h3>
-                  <div className="flex flex-col gap-4 sm:flex-row sm:items-start">
-                    <TotpQrCode
-                      uri={totpQrUri}
-                      className="h-36 w-36 rounded-lg border border-gray-200 bg-white p-2"
-                    />
-                    <div className="flex-1 space-y-3">
-                      <p className="text-sm text-gray-600">
-                        Scan the QR code in your authenticator app, or enter the secret manually.
-                      </p>
-                      <div>
-                        <p className="text-xs font-medium uppercase tracking-wide text-gray-500 mb-1">Manual entry secret</p>
-                        <code className="block rounded-lg bg-gray-50 px-3 py-2 text-sm text-gray-900 break-all">{totpSecret}</code>
-                      </div>
-                      {setupExpiresIn !== null && (
-                        <p className="text-xs text-gray-500">Setup expires in {setupExpiresIn} seconds.</p>
-                      )}
-                    </div>
-                  </div>
-
-                  <div className="mt-4 flex flex-col gap-3 sm:flex-row sm:items-end">
-                    <div className="flex-1">
-                      <label htmlFor="dashboardTotpCode" className="block text-sm font-medium text-gray-700 mb-1">
-                        6-digit code
-                      </label>
-                      <input
-                        id="dashboardTotpCode"
-                        type="text"
-                        inputMode="numeric"
-                        autoComplete="one-time-code"
-                        maxLength={6}
-                        value={totpCode}
-                        onChange={(e) => { if (isOwner()) setTotpCode(e.target.value.replace(/\D/g, '').slice(0, 6)); }}
-                        className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#3F51B5] focus:border-transparent"
-                        placeholder="123456"
-                      />
-                    </div>
-                    <div className="flex gap-3">
-                      <button
-                        onClick={() => handleVerify2FASetup()}
-                        disabled={securityLoading || totpCode.trim().length !== 6}
-                        className="rounded-lg bg-[#3F51B5] px-4 py-2 text-sm font-medium text-white hover:bg-[#3545a0] disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
-                      >
-                        {securityLoading ? 'Verifying...' : 'Verify and enable'}
-                      </button>
-                      <button
-                        onClick={resetTwoFactorState}
-                        disabled={securityLoading}
-                        className="rounded-lg border border-gray-300 px-4 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-50"
-                      >
-                        Cancel
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              )}
-
-              {twoFactorFlow === 'showing_backup_codes' && backupCodes.length > 0 && (
-                <div className="mt-4 rounded-lg border border-amber-200 bg-amber-50 p-4">
-                  <h3 className="text-sm font-semibold text-amber-900">Backup codes</h3>
-                  <p className="mt-1 text-sm text-amber-800">
-                    Save these backup codes now. You will need them if you lose access to your authenticator app.
-                  </p>
-                  <div className="mt-4 grid grid-cols-2 gap-2">
-                    {backupCodes.map((code) => (
-                      <div key={code} className="rounded-lg border border-amber-200 bg-white px-3 py-2 text-sm font-medium text-gray-900">
-                        {code}
-                      </div>
-                    ))}
-                  </div>
-                  <button
-                    onClick={async () => {
-                      if (!isOwner()) return;
-                      try {
-                        await navigator.clipboard.writeText(backupCodes.join('\n'));
-                        if (!isOwner()) return;
-                        toast('Backup codes copied', 'success');
-                      } catch {
-                        if (!isOwner()) return;
-                        toast(customerActionError("copy backup codes"), 'error');
-                      }
-                    }}
-                    className="mt-4 rounded-lg border border-amber-300 bg-white px-3 py-2 text-sm font-medium text-amber-900 hover:bg-amber-100"
-                  >
-                    Copy all
-                  </button>
-                  <button
-                    onClick={handleTwoFactorDone}
-                    disabled={securityLoading}
-                    className="mt-4 rounded-lg bg-[#3F51B5] px-4 py-2 text-sm font-medium text-white hover:bg-[#3545a0] disabled:opacity-50"
-                  >
-                    Done
-                  </button>
-                </div>
-              )}
+              <TotpEnrollmentPanel
+                showQr={!twoFactorEnabled && !ssoManaged2FA && twoFactorFlow === 'showing_qr'}
+                showBackupCodes={twoFactorFlow === 'showing_backup_codes'}
+                totpQrUri={totpQrUri}
+                totpSecret={totpSecret}
+                setupExpiresIn={setupExpiresIn}
+                totpCode={totpCode}
+                onCodeChange={handleCodeChange}
+                onVerify={() => void handleVerify2FASetup()}
+                onCancel={() => resetTwoFactorState(true)}
+                backupCodes={backupCodes}
+                backupCodesLabel={backupCodesLabel}
+                onCopyBackupCodes={() => void handleCopyBackupCodes()}
+                onDone={() => void handleTwoFactorDone()}
+                securityLoading={securityLoading}
+                verifyingLabel={securityLoading ? 'Verifying...' : 'Verify and enable'}
+                doneLabel="Done"
+                codeInputId="dashboardTotpCode"
+                variant="dashboard"
+              />
             </div>
 
             <div className={`rounded-lg border p-4 ${payoutsEnabled ? 'border-green-200 bg-green-50' : sellerSecurityReady ? 'border-[#C5CAE9] bg-[#F8F9FF]' : 'border-gray-200 bg-gray-50'}`}>

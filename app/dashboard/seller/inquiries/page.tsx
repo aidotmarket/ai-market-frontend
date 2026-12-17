@@ -1,36 +1,16 @@
 'use client';
 
 import { customerRefusal, INQUIRY_REFUSALS, customerActionError } from '@/lib/customerMessages';
-import { useState, useEffect, useRef, useCallback } from 'react';
+import { useState } from 'react';
 import Link from 'next/link';
 import InquiryListPager from '@/components/InquiryListPager';
+import { InquiryListFailure, InquiryStatusBadge } from '@/components/inquiries/InquiryStatusBadge';
 import { useInquiryList } from '@/hooks/useInquiryList';
-import { replyToConversation, getConversation } from '@/api/conversations';
-import { useConversationPoll } from '@/hooks/useConversationPoll';
+import { useInquiryThreadState } from '@/hooks/useInquiryThreadState';
+import { replyToConversation } from '@/api/conversations';
 import ConversationThread from '@/components/ConversationThread';
 import { formatDate } from '@/lib/format';
-import type { ConversationListItem, ConversationDetail, ConversationMessage, ConversationStatus } from '@/types';
-import { AxiosError } from 'axios';
-import { mergeConversationMessages } from '@/lib/conversationMessages';
-
-const STATUS_BADGE: Record<ConversationStatus, { css: string; label: string }> = {
-  auto_answered: { css: 'bg-green-100 text-green-800', label: 'Auto-answered' },
-  escalated: { css: 'bg-red-100 text-red-800', label: 'Needs reply' },
-  awaiting_seller: { css: 'bg-red-100 text-red-800', label: 'Awaiting your reply' },
-  seller_replied: { css: 'bg-[#E8EAF6] text-[#303F9F]', label: 'Replied' },
-  awaiting_buyer: { css: 'bg-[#E8EAF6] text-[#303F9F]', label: 'Awaiting buyer' },
-  closed: { css: 'bg-gray-100 text-gray-600', label: 'Closed' },
-  resolved: { css: 'bg-gray-100 text-gray-600', label: 'Resolved' },
-};
-
-function statusBadge(status: ConversationStatus) {
-  const s = STATUS_BADGE[status] || { css: 'bg-gray-100 text-gray-600', label: status };
-  return (
-    <span className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-medium ${s.css}`}>
-      {s.label}
-    </span>
-  );
-}
+import type { ConversationListItem } from '@/types';
 
 function sortInquiries(items: ConversationListItem[]): ConversationListItem[] {
   return [...items].sort((a, b) => {
@@ -53,11 +33,7 @@ export default function SellerInquiriesPage() {
   };
   const pager = <InquiryListPager page={page} hasNext={hasNext} loading={loading}
     onPageChange={navigate} />;
-  const failure = error && (
-    <div role="alert" className="rounded-lg bg-red-50 border border-red-200 px-4 py-3 text-sm text-red-700">
-      {error} <button type="button" onClick={() => void refetch()}>Retry inquiries</button>
-    </div>
-  );
+  const failure = error && <InquiryListFailure error={error} onRetry={() => void refetch()} />;
 
   if (loading) {
     return <div><p role="status">Loading inquiries...</p>{pager}</div>;
@@ -132,7 +108,7 @@ function SellerInquiryCard({
               {inquiry.unread_by_seller}
             </span>
           )}
-          {statusBadge(inquiry.status)}
+          <InquiryStatusBadge status={inquiry.status} role="seller" />
         </div>
         <div className="flex items-center gap-3 shrink-0 ml-4">
           <span className="text-xs text-gray-500">{formatDate(inquiry.last_message_at)}</span>
@@ -157,70 +133,25 @@ function SellerInquiryCard({
 }
 
 function SellerInquiryThread({ id, onReplied, isCurrent }: { id: string; onReplied: () => void; isCurrent: () => boolean }) {
-  const [conversation, setConversation] = useState<ConversationDetail | null>(null);
-  const [messages, setMessages] = useState<ConversationMessage[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState('');
-  const [replyText, setReplyText] = useState('');
-  const [replying, setReplying] = useState(false);
-
   const viewerRole = 'seller';
-
-  const [replyError, setReplyError] = useState('');
-  const [accepted, setAccepted] = useState<string | null>(null);
-  const [refreshing, setRefreshing] = useState(false);
-  const active = useRef(false);
-  const sending = useRef(false);
-  const readVersion = useRef(0);
-  const statusVersion = useRef(0);
-
-  const handleNewMessages = useCallback((newMsgs: ConversationMessage[], status: ConversationDetail['status']) => {
-    if (!active.current || !isCurrent()) return;
-    statusVersion.current += 1;
-    setMessages((prev) => mergeConversationMessages(prev, newMsgs));
-    setConversation((prev) => prev ? { ...prev, status } : prev);
-  }, [isCurrent]);
-
-  const lastMsgTime = messages.length > 0 ? messages[messages.length - 1].created_at : null;
-  const { updateSince } = useConversationPoll(conversation ? id : null, lastMsgTime, handleNewMessages, isCurrent);
-
-  const refresh = useCallback(async () => {
-    if (!active.current || !isCurrent()) return;
-    const version = ++readVersion.current;
-    const statusAtStart = statusVersion.current;
-    setRefreshing(true);
-    try {
-      const data = await getConversation(id);
-      if (!active.current || !isCurrent() || version !== readVersion.current) return;
-      setConversation((prev) => statusAtStart === statusVersion.current || !prev
-        ? data : { ...data, status: prev.status });
-      setMessages((prev) => mergeConversationMessages(prev, data.messages ?? []));
-      const latest = (data.messages ?? []).at(-1)?.created_at;
-      if (latest) updateSince(latest);
-      setError('');
-      setAccepted((pending) => pending && !(data.messages ?? []).some((msg) => msg.id === pending) ? pending : null);
-    } catch {
-      if (active.current && isCurrent() && version === readVersion.current) setError(customerActionError("refresh your conversation"));
-    } finally {
-      if (active.current && isCurrent() && version === readVersion.current) {
-        setRefreshing(false);
-        setLoading(false);
-      }
-    }
-  }, [id, updateSince, isCurrent]);
-
-  useEffect(() => {
-    active.current = true;
-    void refresh();
-    return () => { active.current = false; readVersion.current += 1; };
-  }, [refresh]);
-
-  useEffect(() => {
-    if (accepted && messages.some((message) => message.id === accepted)) {
-      setAccepted(null);
-      setError('');
-    }
-  }, [accepted, messages]);
+  const {
+    conversation,
+    messages,
+    loading,
+    error,
+    replyText,
+    setReplyText,
+    replying,
+    setReplying,
+    replyError,
+    setReplyError,
+    accepted,
+    setAccepted,
+    refreshing,
+    active,
+    sending,
+    refresh,
+  } = useInquiryThreadState({ id, isCurrent });
 
   const handleReply = async () => {
     if (!active.current || !isCurrent() || sending.current || accepted || !replyText.trim() || !conversation) return;
@@ -233,7 +164,6 @@ function SellerInquiryThread({ id, onReplied, isCurrent }: { id: string; onRepli
       if (!ack.success) throw new Error('Reply not accepted');
     } catch (err) {
       if (active.current && isCurrent()) {
-
         setReplyError(customerRefusal(err, INQUIRY_REFUSALS, customerActionError("send your reply")));
         sending.current = false;
         setReplying(false);
@@ -255,7 +185,7 @@ function SellerInquiryThread({ id, onReplied, isCurrent }: { id: string; onRepli
   if (loading) return <p>Loading conversation...</p>;
   return (
     <>
-      {conversation && <p className="mb-2">{statusBadge(conversation.status)}</p>}
+      {conversation && <p className="mb-2"><InquiryStatusBadge status={conversation.status} role="seller" /></p>}
       <div className="max-h-80 overflow-y-auto mb-4">
         <ConversationThread messages={messages} viewerRole="seller" />
       </div>
