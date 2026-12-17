@@ -205,8 +205,8 @@ export function GuidedListingFlow({connections, capabilities, view, navigate, ch
         {startError&&<p role="alert" className="text-sm text-red-800">{startError.message} <button disabled={startingListing} onClick={()=>void startAnotherListing(startError.draftId===(draft?.draft_id??null)?startError.recovery:undefined)} className="underline">Retry</button></p>}
         {readError&&<p role="alert" className="text-sm text-red-800">{readError} <button onClick={()=>setReadRetry(n=>n+1)} className="underline">Retry</button></p>}
       </div>
-        {reviewStatus&&<p role="status" className="text-sm text-gray-600">{reviewStatus}</p>}
-        {reviewError&&<p role="alert" className="text-sm text-red-800">{reviewError} {reviewNeedsFiles?<button onClick={()=>navigate('data')} className="min-h-11 underline">Choose files</button>:<button onClick={()=>setReviewRetry(n=>n+1)} className="min-h-11 underline">Retry review</button>}</p>}
+        {view==='review'&&reviewStatus&&<p role="status" className="text-sm text-gray-600">{reviewStatus}</p>}
+        {view==='review'&&reviewError&&<p role="alert" className="text-sm text-red-800">{reviewError} {reviewNeedsFiles?<button onClick={()=>navigate('data')} className="min-h-11 underline">Choose files</button>:<button onClick={()=>setReviewRetry(n=>n+1)} className="min-h-11 underline">Retry review</button>}</p>}
     </aside><fieldset disabled={startingListing} aria-busy={startingListing} className="min-w-0 space-y-6 border-0 p-0 xl:col-start-1 xl:row-start-1">
       {sourceSaveNotice&&<p role="alert" className="text-sm text-red-800">{sourceSaveNotice}</p>}
       {draftEditNotice && listingDirty && <p role="alert" className="text-sm text-amber-900">{draftEditNotice} {view !== 'listing' && <DescribeListingAction/>}</p>}
