@@ -42,6 +42,7 @@ export type ListingAdmissionDependencies = {
   subscribe: (invalidate: () => void) => () => void;
   /** Source-mapped transport. The owner fences writer generation and revisions on the server. */
   stream: (origin: Origin, grant: ListingInitialGrant, ...args: Parameters<Stream>) => ReturnType<Stream>;
+  managedStream?: ListingAdmission['managedStream'];
   /** Reconcile and retire only this original action. Must work when delivery never revealed a grant. */
   abandon: (origin: Origin, selector: ListingAdmissionSelector) => Promise<void>;
   /** Notify the bootstrap cleanup owner while the shared uncertainty marker is still present. */
@@ -78,7 +79,7 @@ export function settledAnonymousListingOwner(auth: ReturnType<typeof useAuthStor
 }
 
 export type HttpListingAdmissionDependencies = Omit<ListingAdmissionDependencies,
-  'deployment' | 'now' | 'clock' | 'revalidate' | 'restore' | 'canRestore' | 'stream'> & {
+  'deployment' | 'now' | 'clock' | 'revalidate' | 'restore' | 'canRestore' | 'stream' | 'managedStream'> & {
   deployment: ListingAdmissionDependencies['deployment'] & { clock: ListingClockBounds };
   canRestore: NonNullable<ListingAdmissionDependencies['canRestore']>;
 };
@@ -106,6 +107,7 @@ export function createHttpListingAdmissionProvider(document: Document, deps: Htt
 
   return createListingAdmissionProvider(document, {
     ...deps,
+    managedStream: true,
     canStart: origin => enabled && deps.canStart(origin),
     canRestore: (origin, scope) => enabled && deps.canRestore(origin, scope),
     now: () => enabled ? clock.now() : undefined,
@@ -324,6 +326,7 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
       credential: grant.credential,
       key: material,
       requirePreparedReturn: true,
+      managedStream: deps.managedStream,
       options: {
         scope: grant.scope,
         storage: win!.sessionStorage,

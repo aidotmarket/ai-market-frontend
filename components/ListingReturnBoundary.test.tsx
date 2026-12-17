@@ -10,7 +10,7 @@ import LoginForm from '@/app/login/LoginForm';
 import RegisterForm from '@/app/register/RegisterForm';
 import { TermsVersionProvider } from '@/components/legal/VersionedTermsCopy';
 import { advanceAuthSessionOwner, authSessionOwner } from '@/lib/auth-session-owner';
-import type { CheckpointOptions } from '@/lib/continuity/checkpoint';
+import { openCheckpoint, type CheckpointOptions } from '@/lib/continuity/checkpoint';
 import { createHttpListingAdmissionProvider, createListingAdmissionProvider,
   type ListingAdmissionDependencies } from '@/lib/continuity/listing-admission';
 import type { ListingAdmission, ListingReturnIntent } from '@/lib/continuity/listing';
@@ -280,12 +280,12 @@ function httpListing() {
   const f = fixture();
   const listingId = '01234567-aaaa-bbbb-cccc-0123456789ab';
   const apiOrigin = 'https://api.example.test';
-  const scope = { kind: 'listing', resourceId: listingId, destination, visitId: 'aa'.repeat(32), generation: '1',
+  const scope = { kind: 'listing' as const, resourceId: listingId, destination, visitId: 'aa'.repeat(32), generation: '1',
     flowId: '01234567-abcd-4abc-8abc-0123456789ab' };
   const authorization = {
     status: 'active', scope, accountId: null, credential: 'bb'.repeat(32), sessionGeneration: '1',
     startedAt: 100_000, expiresAt: 160_000, minimumRevision: 0,
-  };
+  } as const;
   const key = Array(32).fill(11);
   const response = (endpoint: string, body?: object, status = body ? 200 : 204) => {
     const stream = body instanceof ReadableStream;
@@ -361,8 +361,41 @@ function httpListing() {
   async function close() {
     for (const win of documents) await lifecycle('pagehide', win);
   }
+  function snapshot() {
+    const opened = openCheckpoint({
+      scope, storage: sessionStorage, now: serverTime, authorization: () => authorization,
+    }, 'restore', authorization.credential, Uint8Array.from(key));
+    if (opened.status !== 'ready') throw new Error('Expected a sealed HTTP checkpoint');
+    try {
+      const read = opened.checkpoint.read();
+      if (read.status !== 'active' || read.snapshot.kind !== 'listing') throw new Error('Expected a listing snapshot');
+      return read.snapshot;
+    } finally { opened.checkpoint.release(); }
+  }
   return { f, original, makeDocument, listing, admit, ask, close, response, restore, held, endpoints, turns,
-    abandonedBootstrap, scope, authorization, apiOrigin };
+    abandonedBootstrap, scope, authorization, apiOrigin, snapshot };
+}
+
+function expectProtectedHttpTurn(h: ReturnType<typeof httpListing>, revision: number) {
+  const turn = screen.getByRole('listitem');
+  expect(within(turn).getByText(first)).toBeTruthy();
+  expect(within(turn).getByText('allAI did not finish answering this question.')).toBeTruthy();
+  expect(within(turn).queryByRole('button', { name: copy.askSeller })).toBeNull();
+  expect(screen.getByRole<HTMLButtonElement>('button', { name: copy.askSeller }).disabled).toBe(false);
+  expect(screen.queryByRole('link', { name: copy.sellerSignIn })).toBeNull();
+  expect(question()).toBe(independent);
+  expect(h.snapshot()).toMatchObject({
+    revision, draft: { question: independent },
+    turns: [{ ordinal: 1, question: first, result: { kind: 'interrupted' }, privateReply: true }],
+  });
+  expect(h.turns()).toHaveLength(1);
+  expect(h.f.adapter.prepare).not.toHaveBeenCalled();
+  expect(writes.createInquiry).not.toHaveBeenCalled();
+}
+
+async function reloadHttpListing(h: ReturnType<typeof httpListing>, view: ReturnType<typeof render>) {
+  view.unmount();
+  await act(async () => { render(h.listing(h.makeDocument())); });
 }
 
 function questionStream() {
@@ -401,6 +434,7 @@ it('round trips ordered HTTP turns and an independent draft across immediate dis
       completed.close();
     });
     expect(screen.getByText('Verified answer 🧪')).toBeTruthy();
+    expect(within(screen.getByRole('listitem')).getByRole<HTMLButtonElement>('button', { name: copy.askSeller }).disabled).toBe(false);
 
     edit(selected);
     const refused = questionStream();
@@ -413,6 +447,8 @@ it('round trips ordered HTTP turns and an independent draft across immediate dis
       refused.close();
     });
     expect(screen.getByText(copy.noAnswer)).toBeTruthy();
+    expect(within(screen.getAllByRole('listitem')[1]).getByRole<HTMLButtonElement>('button', { name: copy.askSeller }).disabled)
+      .toBe(false);
 
     edit('Interrupt this third question');
     const crossed = deferred<Response>();
@@ -450,6 +486,9 @@ it('round trips ordered HTTP turns and an independent draft across immediate dis
     expect(within(items[0]).getByText('Verified answer 🧪')).toBeTruthy();
     expect(within(items[1]).getByText(copy.noAnswer)).toBeTruthy();
     expect(within(items[2]).getByText('allAI did not finish answering this question.')).toBeTruthy();
+    expect(within(items[0]).getByRole<HTMLButtonElement>('button', { name: copy.askSeller }).disabled).toBe(false);
+    expect(within(items[1]).getByRole<HTMLButtonElement>('button', { name: copy.askSeller }).disabled).toBe(false);
+    expect(within(items[2]).queryByRole('button', { name: copy.askSeller })).toBeNull();
     expect(screen.queryByRole('button', { name: copy.sendSeller })).toBeNull();
     expect(h.turns()).toHaveLength(3);
     expect(h.f.adapter.prepare).not.toHaveBeenCalled();
@@ -469,74 +508,120 @@ it.each([
 ] as const)('maps %s without a retry or server-copy disclosure', async (kind, status, value, typed) => {
   const h = httpListing();
   try {
-    await h.admit();
+    const view = await h.admit();
+    const pending = deferred<Response>();
     const response = h.response(kind === '429 at another URL' ? 'restore' : 'stream', value, status);
     if (kind === '429 without no-store') response.headers.delete('cache-control');
     if (kind === 'redirected 429') Object.defineProperty(response, 'redirected', { value: true });
-    h.held.set('stream', Promise.resolve(response));
+    h.held.set('stream', pending.promise);
     await h.ask();
+    edit(independent);
+    await act(async () => { pending.resolve(response); });
     expect(screen.getByText(typed ? anonymousAllAIResources('en').safeOutcomes.rate_limited
       : 'allAI did not finish answering this question.')).toBeTruthy();
     expect(screen.queryByText('Private refusal')).toBeNull();
     expect(h.turns()).toHaveLength(1);
     expect(response.body?.locked).toBe(false);
+    if (typed) {
+      expect(within(screen.getByRole('listitem')).getByRole<HTMLButtonElement>('button', { name: copy.askSeller }).disabled).toBe(false);
+    } else {
+      expectProtectedHttpTurn(h, 4);
+      await reloadHttpListing(h, view);
+      expectProtectedHttpTurn(h, 4);
+    }
   } finally { await h.close(); }
 });
 
-it.each(['partial refusal', 'mismatched done', 'invalid JSON', 'trailing event', 'oversized'] as const)(
+it.each(['partial refusal', 'truncated answer', 'mismatched answer outcome', 'mismatched refusal outcome',
+  'invalid JSON', 'trailing event', 'oversized'] as const)(
   'interrupts a %s stream without publishing its tentative result', async fault => {
     const h = httpListing();
     try {
-      await h.admit();
+      const view = await h.admit();
       const s = questionStream();
       h.held.set('stream', Promise.resolve(h.response('stream', s.body)));
       await h.ask();
       edit(independent);
       await act(async () => {
-        if (fault === 'partial refusal') {
+        if (fault === 'partial refusal' || fault === 'mismatched refusal outcome') {
           s.chunk(s.frame('safe_failure', { type: 'safe_failure', outcome: 'answer_unverified',
             locale: 'en', text: 'Tentative copy', message: 'Tentative copy' }));
+          if (fault === 'mismatched refusal outcome') s.chunk(s.frame('done', { outcome: 'no_matches' }));
         } else if (fault === 'oversized') {
           s.bytes(new Uint8Array(256 * 1024 + 1));
         } else {
           s.chunk(s.answer('Tentative copy'));
           if (fault === 'invalid JSON') s.chunk('event: done\ndata: {\n\n');
-          else s.chunk(s.frame('done', { outcome: fault === 'mismatched done' ? 'no_matches' : 'answer' }));
+          else if (fault !== 'truncated answer') {
+            s.chunk(s.frame('done', { outcome: fault === 'mismatched answer outcome' ? 'no_matches' : 'answer' }));
+          }
           if (fault === 'trailing event') s.chunk(s.frame('done', { outcome: 'answer' }));
         }
         s.close();
       });
       expect(screen.queryByText('Tentative copy')).toBeNull();
       expect(screen.queryByText(copy.noAnswer)).toBeNull();
-      expect(screen.getByText('allAI did not finish answering this question.')).toBeTruthy();
-      expect(question()).toBe(independent);
-      expect(h.turns()).toHaveLength(1);
+      expectProtectedHttpTurn(h, 4);
+      await reloadHttpListing(h, view);
+      expectProtectedHttpTurn(h, 4);
     } finally { await h.close(); }
   },
 );
 
-it.each([200, 429])('aborts a stalled %s body at the turn deadline without retrying', async status => {
+it.each(['fetch', 200, 429] as const)('protects a stalled %s response at the turn deadline without retrying', async status => {
   const h = httpListing();
   try {
-    await h.admit();
+    const view = await h.admit();
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     const s = questionStream();
-    const response = h.response('stream', s.body, status);
+    const response = h.response('stream', s.body, status === 'fetch' ? 200 : status);
     if (status === 429) response.headers.set('content-type', 'application/json');
-    h.held.set('stream', Promise.resolve(response));
+    const headers = deferred<Response>();
+    h.held.set('stream', status === 'fetch' ? headers.promise : Promise.resolve(response));
     await h.ask();
     edit(independent);
     await act(() => vi.advanceTimersByTimeAsync(45_000));
     expect(h.turns()[0][1]?.signal?.aborted).toBe(true);
+    if (status === 'fetch') await act(async () => { headers.resolve(response); });
     expect(s.cancel).toHaveBeenCalledOnce();
     expect(s.body.locked).toBe(false);
-    expect(screen.getByText('allAI did not finish answering this question.')).toBeTruthy();
-    expect(question()).toBe(independent);
-    expect(h.turns()).toHaveLength(1);
+    expectProtectedHttpTurn(h, 4);
+    await reloadHttpListing(h, view);
+    expectProtectedHttpTurn(h, 4);
   } finally {
     vi.useRealTimers();
     await h.close();
   }
+});
+
+it('keeps a network failure protected after restoring the question for a new ask', async () => {
+  const h = httpListing();
+  try {
+    const view = await h.admit();
+    let reject!: (reason: Error) => void;
+    h.held.set('stream', new Promise<Response>((_resolve, fail) => { reject = fail; }));
+    await h.ask();
+    edit(independent);
+    await act(async () => { reject(new Error('Synthetic connection loss')); });
+    expectProtectedHttpTurn(h, 4);
+    await reloadHttpListing(h, view);
+    expectProtectedHttpTurn(h, 4);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Use this question' }));
+    expect(question()).toBe(first);
+    edit(`  ${first}  `);
+    expect(screen.queryByRole('button', { name: copy.askSeller })).toBeNull();
+    const s = questionStream();
+    s.chunk(s.answer('Confirmed retry answer'));
+    s.chunk(s.frame('done', { outcome: 'answer' }));
+    s.close();
+    h.held.set('stream', Promise.resolve(h.response('stream', s.body)));
+    await h.ask();
+    expect(screen.getByText('Confirmed retry answer')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: copy.askSeller })).toBeNull();
+    expect(h.f.adapter.prepare).not.toHaveBeenCalled();
+    expect(writes.createInquiry).not.toHaveBeenCalled();
+  } finally { await h.close(); }
 });
 
 it.each(['invalidation', 'hidden', 'route change', 'owner change'] as const)(
@@ -554,10 +639,15 @@ it.each(['invalidation', 'hidden', 'route change', 'owner change'] as const)(
         expect(question()).toBe(independent);
         expect(screen.getByText('allAI did not finish answering this question.')).toBeTruthy();
       } else if (fault === 'hidden') {
-        vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+        const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
         await lifecycle('visibilitychange', h.original.current);
         await lifecycle('visibilitychange', document);
         expect(question()).toBe('');
+        expect(screen.queryByRole('listitem')).toBeNull();
+        visibility.mockReturnValue('visible');
+        await lifecycle('visibilitychange', h.original.current);
+        await lifecycle('visibilitychange', document);
+        expectProtectedHttpTurn(h, 3);
       } else if (fault === 'route change') {
         route('/listings/different');
         await act(async () => { view.rerender(h.listing(h.original)); });

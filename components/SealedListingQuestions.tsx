@@ -10,7 +10,7 @@ import { useAllAILocale } from '@/components/allai/AllAIContext';
 import AllAIMarkdown from '@/components/allai/AllAIMarkdown';
 import { authSessionOwner, isAuthSessionOwner, subscribeAuthSessionOwner } from '@/lib/auth-session-owner';
 import { MAX_CHECKPOINT_BYTES } from '@/lib/continuity/checkpoint';
-import { openListingCheckpoint, selectedListingQuestion, type ListingAdmission } from '@/lib/continuity/listing';
+import { isListingQuestionProtected, openListingCheckpoint, selectedListingQuestion, type ListingAdmission } from '@/lib/continuity/listing';
 import { ListingAdmissionInput } from '@/lib/continuity/listing-admission';
 import { LISTING_TURN_TIMEOUT_MS } from '@/lib/continuity/listing-admission-http';
 import type { Action, Snapshot } from '@/lib/continuity/state';
@@ -30,7 +30,6 @@ type View = {
   sellerUnconfirmed?: boolean;
   sellerConflict?: boolean;
   sellerError?: string;
-  privateQuestions?: ReadonlySet<string>;
   inquiryId?: string;
 };
 
@@ -152,7 +151,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
     }
     const { checkpoint } = opened;
     const scope = { listingId, destination, ...listingVisit(admission) };
-    const { streamQuestion, recovery, anonymousReturn } = admission;
+    const { streamQuestion, managedStream, recovery, anonymousReturn } = admission;
     const suspendAdmission = () => {
       suspendedAdmissions.current.add(admission);
       returnedDraft.current = null;
@@ -182,12 +181,10 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
     let sellerConflict = false;
     let sellerError: string | undefined;
     let inquiryId: string | undefined;
-    const privateQuestions = new Set(snapshot?.turns.filter(turn => turn.privateReply).map(turn => turn.question.trim()));
 
     function publish() {
       setView({ snapshot, writeFailed, unsavedTurn: Boolean(unsaved), sellerChoice,
-        restoredQuestion, sellerPending: Boolean(sellerRequest), sellerUnconfirmed, sellerConflict, sellerError, inquiryId,
-        privateQuestions });
+        restoredQuestion, sellerPending: Boolean(sellerRequest), sellerUnconfirmed, sellerConflict, sellerError, inquiryId });
     }
 
     function release() {
@@ -292,7 +289,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
       let oversized = false;
       let receivedAnswer = false;
       let correctingAnswer = false;
-      let privateReply: true | undefined;
+      let privateReply = managedStream;
       let result: Extract<TerminalAction, { type: 'finish-turn' }>['result'] | undefined;
       let timer: ReturnType<typeof setTimeout>;
       const stop = () => {
@@ -324,6 +321,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
         }
         if ('outcome' in response) {
           result = isAnonymousSafeOutcome(response.outcome) ? { kind: 'fallback', outcome: response.outcome } : { kind: 'failed' };
+          if (result.kind === 'fallback') privateReply = undefined;
           complete();
           return;
         }
@@ -342,7 +340,6 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
           if (isTicketStatusEvent(event, name)) {
             if (!privateReply) {
               privateReply = true;
-              privateQuestions.add(turn.question.trim());
               if (sellerChoice?.trim() === turn.question.trim()) sellerChoice = undefined;
             }
             return;
@@ -381,7 +378,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
         }, LISTING_TURN_TIMEOUT_MS + 1, controller.signal);
         complete();
       } catch {
-        if (!reading) result = { kind: 'failed' };
+        if (!reading && !managedStream) result = { kind: 'failed' };
         complete();
       }
     }
@@ -394,7 +391,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
 
     function sellerEligible(text: string) {
       return Boolean(text.trim()) && !sellerQuestionLengthIssue(text) && !abort && !unsaved
-        && !privateQuestions.has(text.trim()) && !sellerQuestionTooLong(snapshot, text);
+        && !isListingQuestionProtected(snapshot, text) && !sellerQuestionTooLong(snapshot, text);
     }
 
     async function sendSeller(copy: ListingQuestionResources, exactQuestion: string, ordinal?: number, sourceRevision?: number) {
@@ -480,8 +477,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
       accept({ type: 'edit-question', question: restored.independentQuestion });
     }
     const stopWidgetDraft = recovery || admission.requirePreparedReturn ? undefined : registerListingWidgetDraft(() =>
-      active && bindingIsCurrent() && snapshot?.draft.question && !privateQuestions.has(snapshot.draft.question.trim())
-        && (!abort || snapshot.turns.at(-1)?.question.trim() !== snapshot.draft.question.trim())
+      active && bindingIsCurrent() && snapshot?.draft.question && !isListingQuestionProtected(snapshot, snapshot.draft.question)
         ? { scope, question: snapshot.draft.question } : undefined);
     scheduleExpiry();
     publish();
@@ -501,11 +497,11 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
   }, [admission, accountId, destination, hydrated, isAuthenticated, listingId, owner]);
 
   const { snapshot, draft, writeFailed, unsavedTurn, sellerChoice, restoredQuestion, sellerPending, sellerUnconfirmed,
-    sellerConflict, sellerError, inquiryId, privateQuestions } = view;
+    sellerConflict, sellerError, inquiryId } = view;
   const question = snapshot?.draft.question ?? draft ?? initialInput?.question ?? '';
   const pending = snapshot?.turns.at(-1)?.result.kind === 'pending';
   const sellerButton = (text: string, ordinal?: number, sourceRevision?: number) => {
-    if (admission?.recovery || privateQuestions?.has(text.trim())) return null;
+    if (admission?.recovery || isListingQuestionProtected(snapshot, text)) return null;
     const lengthIssue = sellerQuestionLengthIssue(text);
     if (lengthIssue) return <p className="mt-2 text-sm">{copy[lengthIssue]}</p>;
     const tooLong = sellerQuestionTooLong(snapshot, text);
@@ -583,9 +579,10 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
           <button type="button" className="ml-3 min-h-11 underline" onClick={() => controls.current?.discardRestored()}>{copy.cancel}</button>
         </div>
       )}
-      {snapshot && admission && sellerChoice !== undefined && !isAuthenticated && !pending && !unsavedTurn && (
+      {snapshot && admission && sellerChoice !== undefined && !isAuthenticated && !pending && !unsavedTurn
+        && !isListingQuestionProtected(snapshot, sellerChoice) && (
         <SellerQuestionChoice scope={{ listingId, destination, ...listingVisit(admission) }}
-          question={sellerChoice} independentQuestion={question === sellerChoice || privateQuestions?.has(question.trim()) ? undefined : question} copy={copy}
+          question={sellerChoice} independentQuestion={question === sellerChoice || isListingQuestionProtected(snapshot, question) ? undefined : question} copy={copy}
           current={() => controls.current?.canStageSeller(sellerChoice) ?? false}
           prepareReturn={(admission.prepareReturn || admission.requirePreparedReturn)
             ? entry => controls.current?.prepareReturn(entry) ?? false : undefined}
