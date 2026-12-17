@@ -88,13 +88,22 @@ function safeDecode(value: string): string {
   }
 }
 
+export function isSafeCanonicalSlug(slug: unknown): slug is string {
+  return typeof slug === 'string' && slug.length > 0 && slug !== '.' && slug !== '..'
+    && !/[\x00-\x1f\x7f/\\]/.test(slug);
+}
+
 /**
  * Path to permanently redirect to when the requested slug is not the
  * listing's canonical slug (e.g. a legacy `seller-<uuid>` link), else null.
  */
 export function canonicalListingRedirect(requestedSlug: string, canonicalSlug: string | null | undefined,
-  version: string | null = null): string | null {
-  if (!canonicalSlug || safeDecode(requestedSlug) === canonicalSlug) return null;
-  const query = version === null ? '' : `?${new URLSearchParams({version})}`;
+  version: string | null = null, lang: string | null = null): string | null {
+  if (!isSafeCanonicalSlug(canonicalSlug) || safeDecode(requestedSlug) === canonicalSlug) return null;
+  const params = new URLSearchParams();
+  if (version !== null) params.set('version', version);
+  if (lang !== null && /^[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8})*$/.test(lang)) params.set('lang', lang);
+  const serialized = params.toString();
+  const query = serialized ? `?${serialized}` : '';
   return `/listings/${encodeURIComponent(canonicalSlug)}${query}`;
 }

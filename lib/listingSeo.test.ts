@@ -5,6 +5,7 @@ import {
   META_DESCRIPTION_MIN_LENGTH,
   TITLE_TEMPLATE_SUFFIX,
   canonicalListingRedirect,
+  isSafeCanonicalSlug,
   listingMetaDescription,
   listingSeoTitle,
   truncateOnWordBoundary,
@@ -110,5 +111,22 @@ describe('canonicalListingRedirect', () => {
     expect(canonicalListingRedirect(encodeURIComponent(canonical), canonical)).toBeNull();
     expect(canonicalListingRedirect(legacy, undefined)).toBeNull();
     expect(canonicalListingRedirect('%E0%A4%A', 'x')).toBe('/listings/x');
+  });
+
+  it('rejects dot-segments, slashes and control characters in canonical slugs', () => {
+    expect(isSafeCanonicalSlug('.')).toBe(false);
+    expect(isSafeCanonicalSlug('..')).toBe(false);
+    expect(isSafeCanonicalSlug('a/b')).toBe(false);
+    expect(isSafeCanonicalSlug('a\\b')).toBe(false);
+    expect(isSafeCanonicalSlug('bad\nslug')).toBe(false);
+    expect(canonicalListingRedirect(legacy, '..')).toBeNull();
+    expect(canonicalListingRedirect(legacy, '.')).toBeNull();
+    expect(canonicalListingRedirect(legacy, '../admin')).toBeNull();
+  });
+
+  it('preserves valid BCP-47 lang alongside version and drops invalid lang values', () => {
+    expect(canonicalListingRedirect(legacy, canonical, null, 'es')).toBe(`/listings/${canonical}?lang=es`);
+    expect(canonicalListingRedirect(legacy, canonical, 'v2', 'zh-Hans')).toBe(`/listings/${canonical}?version=v2&lang=zh-Hans`);
+    expect(canonicalListingRedirect(legacy, canonical, 'v2', 'not valid!')).toBe(`/listings/${canonical}?version=v2`);
   });
 });

@@ -4,6 +4,7 @@ import { requestPublicListing } from './lib/public-listing-read';
 import { detectAiBot } from './lib/aiBot';
 import { attributeAIVisit, carryAIReferralTag } from './lib/ai-referral';
 import { detectPreviewBot } from './lib/previewBot';
+import { isSafeCanonicalSlug } from './lib/listingSeo';
 import { trustedClientIp } from './lib/trustedClientIp';
 import { isSupportPrivatePath, supportAccountCsp, SUPPORT_ACCOUNT_PATH } from './lib/support-private-policy';
 
@@ -143,6 +144,7 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
   let listingData: string | undefined;
   let listingId: unknown;
   let targetUrl: URL | undefined;
+  let targetNoindex = false;
   if (listingRef) {
     // Both reads, their response bodies, and any retries share a worst-case wait of about 15 s.
     const deadline = performance.now() + LISTING_DEADLINE_MS;
@@ -197,10 +199,15 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
           const slug = 'slug' in payload ? payload.slug : undefined;
           // Id-form and legacy/historical slugs (e.g. seller-<uuid> after the keyword-slug
           // upgrade) 308 to the canonical slug before any streaming starts.
-          if (typeof slug === 'string' && slug && slug !== decodedRef) {
+          if (isSafeCanonicalSlug(slug) && slug !== decodedRef) {
             targetUrl = new URL(`/listings/${encodeURIComponent(slug)}`, request.url);
             if (version !== null) targetUrl.searchParams.set('version', version);
+            const lang = request.nextUrl.searchParams.get('lang')?.trim();
+            if (lang && /^[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8})*$/.test(lang)) {
+              targetUrl.searchParams.set('lang', lang);
+            }
             carryAIReferralTag(request, targetUrl);
+            targetNoindex = 'noindex' in payload && payload.noindex === true;
           } else {
             listingData = encodeURIComponent(JSON.stringify(payload));
             listingId = 'id' in payload ? payload.id : undefined;
@@ -241,7 +248,12 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
   }
 
   // Return the HTTP redirect before the listing loading boundary can start streaming.
-  if (targetUrl) return NextResponse.redirect(targetUrl, 308);
+  if (targetUrl) {
+    const redirectResponse = NextResponse.redirect(targetUrl, 308);
+    redirectResponse.headers.set('Cache-Control', targetNoindex ? 'private, no-store' : 'no-store');
+    if (targetNoindex) redirectResponse.headers.set('X-Robots-Tag', 'noindex');
+    return redirectResponse;
+  }
 
   if (listingRef) {
     // The framework's unmatched-route response sets 404 before rendering,
