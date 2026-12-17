@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
-import {cleanup,fireEvent,render,screen,waitFor} from '@testing-library/react';
+import {act,cleanup,fireEvent,render,screen,waitFor,within} from '@testing-library/react';
+import {useState} from 'react';
 import {afterEach,beforeEach,expect,it,vi} from 'vitest';
 import {AxiosError,type AxiosAdapter} from 'axios';
 import {api} from '@/api/client';
@@ -11,6 +12,9 @@ import {categoryRows,guidedCapabilities,guidedConnection,guidedObjects} from '@/
 import {SellerListingDraftProvider,resetSellerListingDraftOwnerForTests,useSellerListingDraft} from './SellerListingDraftStore';
 import SavedWorkspaceData from './SavedWorkspaceData';
 import {GuidedListingFlow} from './GuidedListingFlow';
+import SellerReview from './SellerReview';
+import {WorkspacePanel} from './WorkspacePanel';
+import type {WorkspaceView} from './WorkspaceOverview';
 vi.mock('@/api/capabilities',()=>({getCapabilities:vi.fn(async()=>({}))}));
 
 vi.mock('@/api/sellerWorkspace',async original=>({...await original<typeof import('@/api/sellerWorkspace')>(),
@@ -242,4 +246,188 @@ it.each([false,true])('preserves B samples with zero writes through disagreement
   expect(model.sourceReads).toContain(b);expect(model.writes).toHaveLength(0);
   expect(model.drafts.get(b)).toEqual(replacement);expect(model.sources.get(b)).toEqual(bSource);
   expect(model.drafts.get(a)).toEqual(original);
+});
+
+const sampleSuccess='Uploaded and saved for review.';
+const reviewFailure="We couldn't load your saved review. Try again.";
+
+function SampleFlow(){
+  const [view,setView]=useState<WorkspaceView>('data');
+  return <SellerListingDraftProvider enabled sampleCapability>
+    <GuidedListingFlow capabilities={{...guidedCapabilities,listing_licenses:false}} connections={[guidedConnection]} view={view} navigate={setView}>
+      <WorkspacePanel active={view==='data'}><SavedWorkspaceData enabled connections={[guidedConnection]}/></WorkspacePanel>
+      <WorkspacePanel active={view==='review'}><SellerReview active={view==='review'} enabled/></WorkspacePanel>
+    </GuidedListingFlow>
+  </SellerListingDraftProvider>;
+}
+
+function sampleBackend(){
+  const model=backend();
+  const baseAdapter=api.defaults.adapter as AxiosAdapter;
+  const uploads=vi.fn<(index:number)=>Promise<void>>().mockResolvedValue(undefined);
+  const readReview=vi.fn();
+  const beforePut=vi.fn();
+  const uploadPath=/\/samples\/(\d+)$/;
+  api.defaults.adapter=async config=>{
+    const upload=uploadPath.exec(config.url??'');
+    const refuse=(status:number,detail:string)=>new AxiosError(detail,'ERR_BAD_REQUEST',config,undefined,
+      {status,statusText:'Refused',headers:{},config,data:{detail}});
+    let data:unknown;
+    if(upload){
+      const index=Number(upload[1]);
+      const total=guidedObjects[0].size;
+      config.onUploadProgress?.({loaded:total/2,total,bytes:total/2,lengthComputable:true,upload:true});
+      await uploads(index);
+      if(!model.sources.get(a)||!config.url?.includes('/'+model.sources.get(a)?.version+'/samples/')){
+        throw refuse(404,'Sample source not found');
+      }
+      data={index,size:guidedObjects[0].size,sha256:'a'.repeat(64),binding:'size_only'};
+    }else if(config.url?.endsWith('/listing-draft')&&config.method==='put'){
+      const body=JSON.parse(config.data);
+      await beforePut(body);
+      const response=await baseAdapter(config);
+      model.drafts.get(a)!.version++;
+      return response;
+    }else if(config.url?.endsWith('/listing-review')){
+      readReview(config.params?.draft_id);
+      throw refuse(503,'Review unavailable');
+    }else return baseAdapter(config);
+    return {data,status:200,statusText:'OK',headers:{},config};
+  };
+  return {...model,uploads,readReview,beforePut};
+}
+
+async function saveTwoFiles(){
+  await select();
+  fireEvent.click(screen.getByRole('checkbox',{name:'Select weekly/extra.csv'}));
+  save();
+  await screen.findByText(/File selection saved to your account/);
+}
+
+const rowFor=(name:string)=>within(screen.getByRole('row',{name:new RegExp('weekly/'+name)}));
+const sampleChoice=(name:string)=>rowFor(name).getByRole<HTMLInputElement>('checkbox',{name:/as free sample/});
+const uploadCopy=(name:string)=>fireEvent.change(rowFor(name).getByLabelText(/Upload sample/),
+  {target:{files:[new File([new Uint8Array(guidedObjects[0].size)],name)]}});
+
+it('shows staged, uploading, saving and verified feedback on a fresh draft, then preserves choices on remount',async()=>{
+  const model=sampleBackend();
+  const fresh=render(<SampleFlow/>);
+  await saveTwoFiles();
+  await waitFor(()=>expect(model.readReview).toHaveBeenCalledWith(a));
+  expect(screen.queryByText(reviewFailure)).toBeNull();
+
+  fireEvent.click(sampleChoice('sales.csv'));
+  fireEvent.click(sampleChoice('extra.csv'));
+  const first=rowFor('sales.csv');
+  expect(first.getByText('Selected. Upload a local copy to save this choice.')).toBeTruthy();
+  expect(model.beforePut).not.toHaveBeenCalled();
+  let finishUpload!:()=>void;
+  let finishSave!:()=>void;
+  model.uploads.mockImplementationOnce(()=>new Promise<void>(resolve=>{finishUpload=resolve;}));
+  model.beforePut.mockImplementationOnce(()=>new Promise<void>(resolve=>{finishSave=resolve;}));
+
+  uploadCopy('sales.csv');
+  await first.findByText('Uploading sample…');
+  await waitFor(()=>expect(first.getByRole('progressbar').getAttribute('value')).toBe('50'));
+  await waitFor(()=>expect(finishUpload).toBeTypeOf('function'));
+  await act(async()=>finishUpload());
+  await first.findByText('Saving sample choice…');
+  expect(first.queryByText(sampleSuccess)).toBeNull();
+  await waitFor(()=>expect(finishSave).toBeTypeOf('function'));
+  await act(async()=>finishSave());
+  await first.findByText(sampleSuccess);
+  expect(sampleChoice('extra.csv').checked).toBe(true);
+  expect(model.beforePut.mock.calls[0][0].content.sample_object_indices).toEqual([0]);
+  uploadCopy('extra.csv');
+  await rowFor('extra.csv').findByText(sampleSuccess);
+  expect(first.getByText(sampleSuccess)).toBeTruthy();
+  expect(model.beforePut.mock.calls[1][0].content.sample_object_indices).toEqual([0,1]);
+
+  fresh.unmount();
+  resetSellerListingDraftOwnerForTests();
+  render(<SampleFlow/>);
+  await waitFor(()=>expect(sampleChoice('sales.csv').checked).toBe(true));
+  expect(sampleChoice('extra.csv').checked).toBe(true);
+  expect(rowFor('sales.csv').getByText('Saved sample choice. Check its status in Review.')).toBeTruthy();
+  expect(screen.queryByText(new RegExp(sampleSuccess))).toBeNull();
+  expect(screen.queryByText(reviewFailure)).toBeNull();
+  const next=within(screen.getByRole('region',{name:'Choose your files'}))
+    .getByRole<HTMLButtonElement>('button',{name:/Next: Describe and price/});
+  await waitFor(()=>expect(next.disabled).toBe(false));
+  uploadCopy('extra.csv');
+  await rowFor('extra.csv').findByText(sampleSuccess);
+  expect(rowFor('sales.csv').queryByText(sampleSuccess)).toBeNull();
+  fireEvent.click(next);
+  expect(screen.queryByText(reviewFailure)).toBeNull();
+  fireEvent.click(screen.getByRole('button',{name:/5\. Review/}));
+  await screen.findByText(reviewFailure);
+  const reviewReads=model.readReview.mock.calls.length;
+  fireEvent.click(screen.getByRole('button',{name:'Retry review'}));
+  await waitFor(()=>expect(model.readReview).toHaveBeenCalledTimes(reviewReads+1));
+  await screen.findByText(reviewFailure);
+  fireEvent.click(screen.getByRole('button',{name:/2\. Choose your files/}));
+  expect(screen.queryByText(reviewFailure)).toBeNull();
+  expect(rowFor('extra.csv').getByText(sampleSuccess)).toBeTruthy();
+  expect(model.writes).toHaveLength(4);
+});
+
+it.each(['preflight pointer mismatch','upload 404'] as const)('clears every confirmed sample on %s and sends no stale draft PUT',async loss=>{
+  const model=sampleBackend();
+  render(<SampleFlow/>);
+  await saveTwoFiles();
+  await waitFor(()=>expect(sampleChoice('sales.csv').disabled).toBe(false));
+  fireEvent.click(sampleChoice('sales.csv'));
+  uploadCopy('sales.csv');
+  await rowFor('sales.csv').findByText(sampleSuccess);
+  const summary=screen.getByRole('status',{name:'Sample upload summary'});
+  expect(summary.textContent).toContain(sampleSuccess);
+  const putsBeforeLoss=model.beforePut.mock.calls.length;
+  expect(putsBeforeLoss).toBe(1);
+  const readsBeforeLoss=model.sourceReads.length;
+
+  if(loss==='preflight pointer mismatch')model.createOrdinary(b);
+  else model.uploads.mockImplementationOnce(async index=>{
+    expect(index).toBe(1);
+    expect(model.sourceReads.slice(readsBeforeLoss)).toEqual([a]);
+    const oldSource=model.sources.get(a)!;
+    model.sources.set(a,{...oldSource,version:oldSource.version+1});
+  });
+  fireEvent.click(sampleChoice('extra.csv'));
+  uploadCopy('extra.csv');
+  await screen.findByRole('button',{name:'Reload current draft'});
+  expect(rowFor('sales.csv').queryByText(sampleSuccess)).toBeNull();
+  expect(rowFor('extra.csv').queryByText(sampleSuccess)).toBeNull();
+  expect(summary.textContent).not.toContain(sampleSuccess);
+  expect(model.beforePut).toHaveBeenCalledTimes(putsBeforeLoss);
+  expect(model.uploads.mock.calls.map(([index])=>index)).toEqual(loss==='upload 404'?[0,1]:[0]);
+});
+
+it('keeps a lost sample read-back uncertain and lets the seller clear it without saving another staged choice',async()=>{
+  const model=sampleBackend();
+  render(<SampleFlow/>);
+  await saveTwoFiles();
+  await waitFor(()=>expect(sampleChoice('sales.csv').disabled).toBe(false));
+  fireEvent.click(sampleChoice('sales.csv'));
+  fireEvent.click(sampleChoice('extra.csv'));
+  model.beforePut.mockImplementationOnce(()=>{
+    let loseRead=true;
+    model.onDraftRead(async()=>{
+      if(loseRead){loseRead=false;throw new Error('Read-back lost');}
+      return model.drafts.get(a)!;
+    });
+  });
+  uploadCopy('sales.csv');
+  await rowFor('sales.csv').findByText('Sample outcome uncertain.');
+  expect(screen.queryByText(new RegExp(sampleSuccess))).toBeNull();
+  expect(sampleChoice('extra.csv').checked).toBe(true);
+  expect(model.drafts.get(a)?.content.sample_object_indices).toEqual([0]);
+
+  fireEvent.change(screen.getByRole('searchbox'),{target:{value:'extra.csv'}});
+  fireEvent.click(screen.getByRole('button',{name:'Clear pending sample choice'}));
+  await waitFor(()=>expect(model.drafts.get(a)?.content.sample_object_indices).toEqual([]));
+  await waitFor(()=>expect(sampleChoice('extra.csv').disabled).toBe(false));
+  expect(sampleChoice('extra.csv').checked).toBe(true);
+  fireEvent.change(screen.getByRole('searchbox'),{target:{value:''}});
+  expect(sampleChoice('sales.csv').checked).toBe(false);
+  expect(model.beforePut.mock.calls[1][0].expected_version).toBe(2);
 });

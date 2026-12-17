@@ -184,17 +184,21 @@ describe('Seller data browser', () => {
   it.each([undefined,'draft-1'])('uploads a saved sample with progress and carries its target (%s) into the index save',async draftId=>{
     api.listWorkspaceObjects.mockResolvedValue({objects:[object],next_cursor:null});
     api.uploadWorkspaceSample.mockImplementation(async(_connection:string,_version:number,_index:number,_file:File,_key:string,progress:(loaded:number,total:number)=>void)=>{progress(512,1024);progress(1024,1024);return {index:0,size:1024,sha256:'a'.repeat(64),binding:'size_only'};});
-    const saveSamples=vi.fn().mockResolvedValue(undefined);
+    let finishSave!:()=>void;
+    const saveSamples=vi.fn(()=>new Promise<void>(resolve=>{finishSave=resolve;}));
     render(<WorkspaceData enabled connections={[connection]} savedSource={savedSource} draftId={draftId} sampleFilesAvailable initialSampleIndices={[]} onSaveSampleSelection={saveSamples}/>);
     expect((await screen.findByText(/Tick up to 10 saved objects/)).textContent).toContain('64 MB');
     expect(screen.getByText(/Tick up to 10 saved objects/).textContent).toContain('256 MB');
     fireEvent.click(screen.getByRole('checkbox',{name:/Offer one.csv.*free sample/}));
     const file=new File([new Uint8Array(1024)],'one.csv');
     fireEvent.change(screen.getByLabelText(/Upload sample one.csv/),{target:{files:[file]}});
+    await waitFor(()=>expect(saveSamples).toHaveBeenCalledOnce());
+    expect(screen.getByRole('progressbar').getAttribute('value')).toBe('100');
+    await act(async()=>finishSave());
     expect(await screen.findByText('Uploaded and saved for review.')).toBeTruthy();
     expect(api.uploadWorkspaceSample).toHaveBeenCalledWith(connection.id,3,0,file,'synthetic-cancel-key',expect.any(Function),draftId);
     expect(saveSamples).toHaveBeenCalledExactlyOnceWith([0],...(draftId?[draftId]:[]));
-    expect(screen.getByRole('progressbar').getAttribute('value')).toBe('100');
+    expect(screen.queryByRole('progressbar')).toBeNull();
   });
 
   it('renders every backend sample refusal by its safe name',()=>{
@@ -216,7 +220,7 @@ describe('Seller data browser', () => {
 
   it.each([
     [400,'SAMPLE_MAX_FILE_BYTES: 67108864','per-file sample limit'],
-    [404,'Sample source not found','The saved file selection could not be found. Save the current selection and try again.'],
+    [404,'Sample source not found','Reload the current draft before continuing.'],
     [404,'Connection not found','Sample uploads are not enabled here yet.'],
     [404,'Not Found','Sample uploads are not enabled here yet.'],
   ])('shows the corresponding sample upload refusal for %s %s',async(status,detail,copy)=>{
@@ -298,13 +302,13 @@ describe('Seller data browser', () => {
     const matching=[...container.querySelectorAll('*')].flatMap(node=>[...node.attributes].map(attribute=>attribute.value)).filter(value=>value.includes(object.key));
     expect(matching).toEqual([`Select ${object.key}`]);
   });
-  it('persists only uploaded ticks and restores the replace affordance from persisted state',async()=>{
+  it('restores a saved sample choice and excludes staged choices when clearing it',async()=>{
     const second={...object,key:'datasets/two.csv',etag:'etag-2'};
     api.listWorkspaceObjects.mockResolvedValue({objects:[object,second],next_cursor:null});
     const source={...savedSource,content:{...savedSource.content,objects:[...savedSource.content.objects,{key:second.key,version_id:null,etag:second.etag,size:second.size}]}};
     const saveSamples=vi.fn().mockResolvedValue(undefined);
     render(<WorkspaceData enabled connections={[connection]} savedSource={source} sampleFilesAvailable initialSampleIndices={[0]} onSaveSampleSelection={saveSamples}/>);
-    expect(await screen.findByText('Replace uploaded copy')).toBeTruthy();
+    expect(await screen.findByText('Saved sample choice. Check its status in Review.')).toBeTruthy();
     fireEvent.click(screen.getByRole('checkbox',{name:/Offer two.csv.*free sample/}));
     fireEvent.click(screen.getByRole('checkbox',{name:/Offer one.csv.*free sample/}));
     await waitFor(()=>expect(saveSamples).toHaveBeenCalledWith([]));
