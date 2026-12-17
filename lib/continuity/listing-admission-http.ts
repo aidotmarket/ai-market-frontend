@@ -1,5 +1,6 @@
 import { scopeMatches, type CheckpointOptions } from './checkpoint';
-import type { ListingScope } from './listing';
+import type { AnonymousAllAILocale } from '@/lib/i18n/anonymous-allai';
+import type { ListingQuestionResponse, ListingScope } from './listing';
 
 export type ListingInitialGrant = Extract<ReturnType<CheckpointOptions['authorization']>, { status: 'active' }>
   & { scope: ListingScope; accountId: null };
@@ -12,7 +13,10 @@ const hex = /^[a-f0-9]{64}$/;
 const lifetime = 60 * 60 * 1000;
 const requestTimeout = 10_000;
 const maxJsonBytes = 4096;
+const maxQuestionBytes = 64 * 1024;
+export const LISTING_TURN_TIMEOUT_MS = 45_000;
 type ReadbackSelector = Readonly<{ flowId: string; listingId: string; destination: string }>;
+type QuestionSelector = ReadbackSelector & { question: string; locale: AnonymousAllAILocale };
 
 export function httpsOrigin(value: string) {
   try {
@@ -56,9 +60,10 @@ function parseKey(key: unknown) {
 }
 
 async function post(fetcher: typeof fetch, url: string, signal: AbortSignal,
-  selector?: ListingAdmissionSelector | ReadbackSelector, credential?: string) {
+  selector?: ListingAdmissionSelector | ReadbackSelector | QuestionSelector, credential?: string, attemptId?: string) {
+  signal.throwIfAborted();
   const body = selector && JSON.stringify(selector);
-  if (body && new TextEncoder().encode(body).length > maxJsonBytes) return;
+  if (body && new TextEncoder().encode(body).length > (attemptId ? maxQuestionBytes : maxJsonBytes)) return;
   const response = await fetcher(url, {
     method: 'POST',
     mode: 'cors',
@@ -68,7 +73,11 @@ async function post(fetcher: typeof fetch, url: string, signal: AbortSignal,
     referrerPolicy: 'no-referrer',
     signal,
     ...(body && {
-      headers: { 'Content-Type': 'application/json', ...(credential && { 'X-Listing-Flow-Grant': credential }) },
+      headers: {
+        'Content-Type': 'application/json',
+        ...(credential && { 'X-Listing-Flow-Grant': credential }),
+        ...(attemptId && { 'Idempotency-Key': attemptId }),
+      },
       body,
     }),
   });
@@ -83,17 +92,28 @@ async function post(fetcher: typeof fetch, url: string, signal: AbortSignal,
   return response;
 }
 
+async function untilAborted<T>(signal: AbortSignal, run: () => Promise<T>) {
+  signal.throwIfAborted();
+  let abort!: () => void;
+  const canceled = new Promise<never>((_, reject) => {
+    abort = () => reject(signal.reason);
+    signal.addEventListener('abort', abort, { once: true });
+  });
+  try {
+    return await Promise.race([canceled, run()]);
+  } finally {
+    signal.removeEventListener('abort', abort);
+  }
+}
+
 async function boundedRequest<T>(run: (signal: AbortSignal) => Promise<T>, parent?: AbortSignal) {
   const controller = new AbortController();
   const abort = () => controller.abort();
-  const canceled = new Promise<never>((_, reject) => {
-    controller.signal.addEventListener('abort', () => reject(controller.signal.reason), { once: true });
-  });
   parent?.addEventListener('abort', abort, { once: true });
   const timer = setTimeout(abort, requestTimeout);
   try {
     if (parent?.aborted) abort();
-    return await Promise.race([canceled, controller.signal.aborted ? canceled : run(controller.signal)]);
+    return await untilAborted(controller.signal, () => run(controller.signal));
   } finally {
     clearTimeout(timer);
     parent?.removeEventListener('abort', abort);
@@ -118,9 +138,9 @@ export function deliverListingCheckpoint(fetcher: typeof fetch, origin: string, 
   });
 }
 
-async function readJson(response: Response | undefined, signal: AbortSignal): Promise<unknown> {
+async function readJson(response: Response | undefined, signal: AbortSignal, status = 200): Promise<unknown> {
   signal.throwIfAborted();
-  if (response?.status !== 200 || response.headers.get('content-type') !== 'application/json') {
+  if (response?.status !== status || response.headers.get('content-type') !== 'application/json') {
     void response?.body?.cancel().catch(() => undefined);
     return;
   }
@@ -148,6 +168,41 @@ async function readJson(response: Response | undefined, signal: AbortSignal): Pr
     buffer.fill(0);
     reader.releaseLock();
   }
+}
+
+export async function streamListingQuestion(fetcher: typeof fetch, apiOrigin: string,
+  resource: Pick<ListingAdmissionSelector, 'listingId' | 'destination'>, grant: ListingInitialGrant,
+  question: string, locale: AnonymousAllAILocale, parent: AbortSignal,
+  newAttemptId: () => string): Promise<ListingQuestionResponse> {
+  if (parent.aborted || !httpsOrigin(apiOrigin) || grant.accountId !== null || !matches(grant.credential, hex)
+    || !matches(grant.scope.flowId, uuid4) || !matches(resource.listingId, canonicalUUID)
+    || grant.scope.resourceId !== resource.listingId || grant.scope.destination !== resource.destination
+    || !question.trim() || !['en', 'es', 'zh-Hans'].includes(locale)) return { interrupted: true };
+  // Python's message schema counts Unicode code points.
+  if (question.length > 8000 || (question.length > 4000 && [...question].length > 4000)) {
+    return { outcome: 'message_too_long' };
+  }
+  const signal = AbortSignal.any([parent, AbortSignal.timeout(LISTING_TURN_TIMEOUT_MS)]);
+  try {
+    const attemptId = newAttemptId();
+    if (!matches(attemptId, canonicalUUID)) return { interrupted: true };
+    const selector = { flowId: grant.scope.flowId, listingId: resource.listingId, destination: resource.destination, question, locale };
+    const response = await untilAborted(signal, () =>
+      post(fetcher, apiOrigin + '/listing-continuity/stream', signal, selector, grant.credential, attemptId));
+    if (signal.aborted) {
+      void response?.body?.cancel().catch(() => undefined);
+      return { interrupted: true };
+    }
+    if (response?.status === 200) {
+      const type = response.headers.get('content-type');
+      if (response.body && (type === 'text/event-stream' || type === 'text/event-stream; charset=utf-8')) {
+        return { body: response.body, managedSignal: signal };
+      }
+    }
+    const refusal = await untilAborted(signal, () => readJson(response, signal, 429));
+    if (exact(refusal, ['error']) && refusal.error === 'rate_limited') return { outcome: 'rate_limited' };
+  } catch { /* The delivery or writer result can be uncertain. */ }
+  return { interrupted: true };
 }
 
 export async function readListingClock(fetcher: typeof fetch, origin: string, parent: AbortSignal) {

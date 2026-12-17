@@ -6,7 +6,10 @@ import { clearRetiredCheckpoint, openCheckpoint, type CheckpointOptions, type Fl
 import type { Snapshot } from './state';
 
 export type ListingScope = Extract<FlowScope, { kind: 'listing' }>;
-type ListingQuestionResponse = { body: ReadableStream<Uint8Array> } | { outcome: AnonymousSafeOutcome };
+export type ListingQuestionResponse =
+  | { body: ReadableStream<Uint8Array>; managedSignal?: AbortSignal }
+  | { outcome: AnonymousSafeOutcome }
+  | { interrupted: true };
 
 export type ListingQuestionSelection = { kind: 'turn'; ordinal: number } | { kind: 'draft'; draftRevision: number };
 export type ListingReturnIntent = {
@@ -23,6 +26,8 @@ export type ListingAdmission = {
   authOwner: number;
   /** Initial HTTP admission may enter auth only through a prepared return attempt. */
   requirePreparedReturn?: true;
+  /** Managed transport protects uncertain turns even before a response arrives. */
+  managedStream?: true;
   /** Map recognized pre-stream refusals to safe outcome codes. The provider owns server-side writer fencing. */
   streamQuestion: (question: string, locale: AnonymousAllAILocale, signal: AbortSignal) => Promise<ListingQuestionResponse>;
   prepareReturn?: (intent: ListingReturnIntent, entry: 'login' | 'register') => boolean;
@@ -51,7 +56,12 @@ export function listingQuestionSelectionText(snapshot: Snapshot<'listing'>, sele
 
 export function selectedListingQuestion(snapshot: Snapshot<'listing'>, selection: ListingQuestionSelection) {
   const text = listingQuestionSelectionText(snapshot, selection);
-  return text && !snapshot.turns.some(turn => turn.privateReply && turn.question.trim() === text.trim()) ? text : undefined;
+  return text && !isListingQuestionProtected(snapshot, text) ? text : undefined;
+}
+
+export function isListingQuestionProtected(snapshot: Snapshot<'listing'> | null, text: string) {
+  const question = text.trim();
+  return snapshot?.turns.some(turn => turn.privateReply && turn.question.trim() === question) ?? false;
 }
 
 export function openListingCheckpoint(admission: ListingAdmission, accountId: string | null, isCurrentBinding: () => boolean) {

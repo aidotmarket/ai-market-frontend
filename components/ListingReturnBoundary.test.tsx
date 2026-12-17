@@ -10,7 +10,7 @@ import LoginForm from '@/app/login/LoginForm';
 import RegisterForm from '@/app/register/RegisterForm';
 import { TermsVersionProvider } from '@/components/legal/VersionedTermsCopy';
 import { advanceAuthSessionOwner, authSessionOwner } from '@/lib/auth-session-owner';
-import type { CheckpointOptions } from '@/lib/continuity/checkpoint';
+import { openCheckpoint, type CheckpointOptions } from '@/lib/continuity/checkpoint';
 import { createHttpListingAdmissionProvider, createListingAdmissionProvider,
   type ListingAdmissionDependencies } from '@/lib/continuity/listing-admission';
 import type { ListingAdmission, ListingReturnIntent } from '@/lib/continuity/listing';
@@ -276,85 +276,440 @@ it('admits only on the first edit and retains it through StrictMode and a widget
   }
 });
 
-it('revalidates an immediate anonymous document replacement before the widget paints or accepts edits', async () => {
+function httpListing() {
   const f = fixture();
   const listingId = '01234567-aaaa-bbbb-cccc-0123456789ab';
   const apiOrigin = 'https://api.example.test';
-  const scope = { kind: 'listing', resourceId: listingId, destination, visitId: 'aa'.repeat(32), generation: '1',
+  const scope = { kind: 'listing' as const, resourceId: listingId, destination, visitId: 'aa'.repeat(32), generation: '1',
     flowId: '01234567-abcd-4abc-8abc-0123456789ab' };
   const authorization = {
     status: 'active', scope, accountId: null, credential: 'bb'.repeat(32), sessionGeneration: '1',
     startedAt: 100_000, expiresAt: 160_000, minimumRevision: 0,
-  };
+  } as const;
   const key = Array(32).fill(11);
-  const response = (endpoint: string, body?: object) => {
-    const result = new Response(body ? JSON.stringify(body) : null, { status: body ? 200 : 204, headers: {
-      'Cache-Control': 'no-store', ...(body && { 'Content-Type': 'application/json' }),
+  const response = (endpoint: string, body?: object, status = body ? 200 : 204) => {
+    const stream = body instanceof ReadableStream;
+    const result = new Response(stream ? body : body ? JSON.stringify(body) : null, { status, headers: {
+      'Cache-Control': 'no-store', ...(body && { 'Content-Type': stream ? 'text/event-stream; charset=utf-8' : 'application/json' }),
     } });
     Object.defineProperty(result, 'url', { value: apiOrigin + '/listing-continuity/' + endpoint });
     return result;
   };
-  const pending = deferred<Response>();
-  const stream = vi.fn<ListingAdmissionDependencies['stream']>();
-  const started = performance.now();
-  const serverTime = () => 100_500 + Math.ceil(performance.now() - started);
-  const fetcher = vi.fn<(url: string) => Promise<Response>>(async url => {
-    switch (url.split('/').at(-1)) {
+  const held = new Map<string, Promise<Response>>();
+  const started = Date.now();
+  const serverTime = () => 100_500 + Date.now() - started;
+  const restore = () => response('restore', { operation: 'restore', authorization, serverTime: serverTime(), key });
+  const fetcher = vi.fn<(url: string, init?: RequestInit) => Promise<Response>>(async url => {
+    const endpoint = url.split('/').at(-1)!;
+    const next = held.get(endpoint);
+    if (next) {
+      held.delete(endpoint);
+      return next;
+    }
+    switch (endpoint) {
       case 'clock': return response('clock', { serverTime: serverTime() });
       case 'visit': return response('visit');
       case 'checkpoint': return response('checkpoint', { operation: 'start', authorization, key });
       case 'revalidate': return response('revalidate', { authorization, serverTime: serverTime() });
-      case 'restore': return pending.promise;
+      case 'restore': return restore();
       default: throw new Error('Unexpected mocked route');
     }
   });
+  const documents: EventTarget[] = [];
+  let nextId = 0;
+  const abandonedBootstrap = vi.fn(async () => {});
   const makeDocument = () => {
     const current = document.implementation.createHTMLDocument();
     const win = Object.assign(new EventTarget(), {
-      document: current, location: window.location, fetch: fetcher, performance, Date, crypto, sessionStorage,
+      document: current, location: window.location, fetch: fetcher, Date, sessionStorage,
+      performance: { now: () => Date.now() - started },
+      crypto: { randomUUID: () => `01234567-abcd-4abc-8abc-${String(++nextId).padStart(12, '0')}` },
       localStorage, navigator: { locks: { request: (_name: string, work: () => Promise<unknown>) => work() } },
     });
-    Object.defineProperties(current, { defaultView: { value: win }, visibilityState: { value: 'visible' } });
+    Object.defineProperties(current, { defaultView: { value: win }, visibilityState: { get: () => document.visibilityState } });
+    documents.push(win);
+    let invalidate = () => {};
     const provider = createHttpListingAdmissionProvider(current, {
       deployment: { apiOrigin, marketplaceOrigin: location.origin, clock: {
-        maxRoundTripMs: 2000, maxSampleAgeMs: 30_000, maxWallDivergenceMs: 20,
+        maxRoundTripMs: 2000, maxSampleAgeMs: 55_000, maxWallDivergenceMs: 20,
         maxElapsedErrorMs: 1, maxElapsedDriftPpm: 100, maxServerSkewMs: 2,
       } },
-      canStart: () => true, canRestore: () => true, isCurrent: () => true, subscribe: () => () => {},
-      abandon: async () => {}, stream,
+      canStart: () => true, canRestore: () => true, isCurrent: () => true,
+      subscribe(listener) {
+        invalidate = listener;
+        return () => { invalidate = () => {}; };
+      },
+      abandon: async () => {}, abandonBootstrap: abandonedBootstrap,
     });
-    return { win, provider };
+    return { win, current, provider, invalidate: () => invalidate() };
   };
   const original = makeDocument();
-  const replacement = makeDocument();
   const listing = ({ provider }: ReturnType<typeof makeDocument>) => <StrictMode>
     <SupportPrivateBoundary listingReturnAdapter={f.adapter} listingAdmissionProvider={provider}>
       <ListingInquiry listingId={listingId} listingSlug="alpha" listingTitle="Fixture" showSample={false} schemaHref="#listing-schema" />
     </SupportPrivateBoundary>
   </StrictMode>;
-  try {
+  const endpoints = () => fetcher.mock.calls.map(([url]) => url.split('/').at(-1));
+  const turns = () => fetcher.mock.calls.filter(([url]) => url === apiOrigin + '/listing-continuity/stream');
+  const ask = () => act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Ask allAI' })); });
+  async function admit() {
     const view = render(listing(original));
-    await screen.findByRole('textbox', { name: 'Your question' });
     edit(first);
     await screen.findByRole('button', { name: 'Ask allAI' });
+    return view;
+  }
+  async function close() {
+    for (const win of documents) await lifecycle('pagehide', win);
+  }
+  function snapshot() {
+    const opened = openCheckpoint({
+      scope, storage: sessionStorage, now: serverTime, authorization: () => authorization,
+    }, 'restore', authorization.credential, Uint8Array.from(key));
+    if (opened.status !== 'ready') throw new Error('Expected a sealed HTTP checkpoint');
+    try {
+      const read = opened.checkpoint.read();
+      if (read.status !== 'active' || read.snapshot.kind !== 'listing') throw new Error('Expected a listing snapshot');
+      return read.snapshot;
+    } finally { opened.checkpoint.release(); }
+  }
+  return { f, original, makeDocument, listing, admit, ask, close, response, restore, held, endpoints, turns,
+    abandonedBootstrap, scope, authorization, apiOrigin, snapshot };
+}
+
+function expectProtectedHttpTurn(h: ReturnType<typeof httpListing>, revision: number) {
+  const turn = screen.getByRole('listitem');
+  expect(within(turn).getByText(first)).toBeTruthy();
+  expect(within(turn).getByText('allAI did not finish answering this question.')).toBeTruthy();
+  expect(within(turn).queryByRole('button', { name: copy.askSeller })).toBeNull();
+  expect(screen.getByRole<HTMLButtonElement>('button', { name: copy.askSeller }).disabled).toBe(false);
+  expect(screen.queryByRole('link', { name: copy.sellerSignIn })).toBeNull();
+  expect(question()).toBe(independent);
+  expect(h.snapshot()).toMatchObject({
+    revision, draft: { question: independent },
+    turns: [{ ordinal: 1, question: first, result: { kind: 'interrupted' }, privateReply: true }],
+  });
+  expect(h.turns()).toHaveLength(1);
+  expect(h.f.adapter.prepare).not.toHaveBeenCalled();
+  expect(writes.createInquiry).not.toHaveBeenCalled();
+}
+
+async function reloadHttpListing(h: ReturnType<typeof httpListing>, view: ReturnType<typeof render>) {
+  view.unmount();
+  await act(async () => { render(h.listing(h.makeDocument())); });
+}
+
+function questionStream() {
+  let controller!: ReadableStreamDefaultController<Uint8Array>;
+  const cancel = vi.fn();
+  const body = new ReadableStream<Uint8Array>({ start: value => { controller = value; }, cancel });
+  const bytes = (value: Uint8Array) => controller.enqueue(value);
+  const chunk = (value: string) => bytes(new TextEncoder().encode(value));
+  const frame = (name: string, value: object) => `event: ${name}\ndata: ${JSON.stringify(value)}\n\n`;
+  const answer = (text: string) => frame('answer', { type: 'answer', outcome: 'answer', text, locale: 'en',
+    source_revision_set: 'c'.repeat(64), next_step: null });
+  return { body, cancel, bytes, chunk, frame, answer, close: () => controller.close() };
+}
+
+it('round trips ordered HTTP turns and an independent draft across immediate disarmed reload', async () => {
+  const h = httpListing();
+  const pending = deferred<Response>();
+  const replacement = h.makeDocument();
+  try {
+    const view = await h.admit();
+    expect(h.turns()).toHaveLength(0);
+    const completed = questionStream();
+    h.held.set('stream', Promise.resolve(h.response('stream', completed.body)));
+    await h.ask();
+    const wire = new TextEncoder().encode(completed.answer('Verified answer 🧪'));
+    const split = wire.indexOf(0xf0) + 1;
+    await act(async () => {
+      completed.chunk(completed.frame('progress', { type: 'progress', stage: 'working' }));
+      completed.bytes(wire.slice(0, split));
+      completed.bytes(wire.slice(split));
+      completed.chunk(completed.frame('usage', { token_usage: { output_tokens: 8 } }));
+    });
+    expect(screen.queryByText('Verified answer 🧪')).toBeNull();
+    await act(async () => {
+      completed.chunk(completed.frame('done', { outcome: 'answer', elapsed_ms: 20 }));
+      completed.close();
+    });
+    expect(screen.getByText('Verified answer 🧪')).toBeTruthy();
+    expect(within(screen.getByRole('listitem')).getByRole<HTMLButtonElement>('button', { name: copy.askSeller }).disabled).toBe(false);
+
+    edit(selected);
+    const refused = questionStream();
+    h.held.set('stream', Promise.resolve(h.response('stream', refused.body)));
+    await h.ask();
+    await act(async () => {
+      refused.chunk(refused.frame('safe_failure', { type: 'safe_failure', outcome: 'answer_unverified',
+        locale: 'en', text: 'Server copy', message: 'Server copy' }));
+      refused.chunk(refused.frame('done', { outcome: 'answer_unverified' }));
+      refused.close();
+    });
+    expect(screen.getByText(copy.noAnswer)).toBeTruthy();
+    expect(within(screen.getAllByRole('listitem')[1]).getByRole<HTMLButtonElement>('button', { name: copy.askSeller }).disabled)
+      .toBe(false);
+
+    edit('Interrupt this third question');
+    const crossed = deferred<Response>();
+    h.held.set('stream', crossed.promise);
+    await h.ask();
     edit(independent);
+    const expectedHeaders = { 'Content-Type': 'application/json', 'X-Listing-Flow-Grant': h.authorization.credential };
+    expect(h.turns()).toEqual([first, selected, 'Interrupt this third question'].map((question, index) => [
+      h.apiOrigin + '/listing-continuity/stream', {
+        method: 'POST', mode: 'cors', credentials: 'include', redirect: 'error', cache: 'no-store', referrerPolicy: 'no-referrer',
+        headers: { ...expectedHeaders, 'Idempotency-Key': `01234567-abcd-4abc-8abc-${String(index + 2).padStart(12, '0')}` },
+        signal: expect.any(AbortSignal),
+        body: JSON.stringify({ flowId: h.scope.flowId, listingId: h.scope.resourceId, destination, question, locale: 'en' }),
+      },
+    ]));
+    const oldSignal = h.turns()[2][1]!.signal!;
     view.unmount();
-    render(listing(replacement));
+    expect(oldSignal.aborted).toBe(true);
+    h.held.set('restore', pending.promise);
+    render(h.listing(replacement));
     const textarea = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' });
     expect(textarea.value).toBe('');
     expect(textarea.readOnly).toBe(true);
-    expect(fetcher.mock.calls.map(([url]) => url.split('/').at(-1))).toEqual([
-      'clock', 'visit', 'checkpoint', 'revalidate', 'restore',
+    expect(h.endpoints()).toEqual([
+      'clock', 'visit', 'checkpoint', 'revalidate', 'stream', 'stream', 'stream', 'restore',
     ]);
-    await act(async () => { pending.resolve(response('restore', { operation: 'restore', authorization, serverTime: serverTime(), key })); });
+    await act(async () => { pending.resolve(h.restore()); });
+    const late = questionStream();
+    await act(async () => { crossed.resolve(h.response('stream', late.body)); });
+    expect(late.cancel).toHaveBeenCalledOnce();
     expect(question()).toBe(independent);
     expect(textarea.readOnly).toBe(false);
+    const items = within(screen.getByRole('list', { name: 'Private listing Q&A' })).getAllByRole('listitem');
+    expect(items.map(item => item.querySelector('p')?.textContent)).toEqual([first, selected, 'Interrupt this third question']);
+    expect(within(items[0]).getByText('Verified answer 🧪')).toBeTruthy();
+    expect(within(items[1]).getByText(copy.noAnswer)).toBeTruthy();
+    expect(within(items[2]).getByText('allAI did not finish answering this question.')).toBeTruthy();
+    expect(within(items[0]).getByRole<HTMLButtonElement>('button', { name: copy.askSeller }).disabled).toBe(false);
+    expect(within(items[1]).getByRole<HTMLButtonElement>('button', { name: copy.askSeller }).disabled).toBe(false);
+    expect(within(items[2]).queryByRole('button', { name: copy.askSeller })).toBeNull();
     expect(screen.queryByRole('button', { name: copy.sendSeller })).toBeNull();
-    expect(stream).not.toHaveBeenCalled();
-    expect(f.adapter.prepare).not.toHaveBeenCalled();
+    expect(h.turns()).toHaveLength(3);
+    expect(h.f.adapter.prepare).not.toHaveBeenCalled();
   } finally {
-    await lifecycle('pagehide', original.win);
-    await lifecycle('pagehide', replacement.win);
+    await h.close();
+  }
+});
+
+it.each([
+  ['typed 429', 429, { error: 'rate_limited' }, true],
+  ['generic 403', 403, { error: 'unavailable' }, false],
+  ['429 with extra fields', 429, { error: 'rate_limited', detail: 'Private refusal' }, false],
+  ['429 at another URL', 429, { error: 'rate_limited' }, false],
+  ['429 without no-store', 429, { error: 'rate_limited' }, false],
+  ['redirected 429', 429, { error: 'rate_limited' }, false],
+  ['unexpected 200 JSON', 200, { error: 'rate_limited' }, false],
+] as const)('maps %s without a retry or server-copy disclosure', async (kind, status, value, typed) => {
+  const h = httpListing();
+  try {
+    const view = await h.admit();
+    const pending = deferred<Response>();
+    const response = h.response(kind === '429 at another URL' ? 'restore' : 'stream', value, status);
+    if (kind === '429 without no-store') response.headers.delete('cache-control');
+    if (kind === 'redirected 429') Object.defineProperty(response, 'redirected', { value: true });
+    h.held.set('stream', pending.promise);
+    await h.ask();
+    edit(independent);
+    await act(async () => { pending.resolve(response); });
+    expect(screen.getByText(typed ? anonymousAllAIResources('en').safeOutcomes.rate_limited
+      : 'allAI did not finish answering this question.')).toBeTruthy();
+    expect(screen.queryByText('Private refusal')).toBeNull();
+    expect(h.turns()).toHaveLength(1);
+    expect(response.body?.locked).toBe(false);
+    if (typed) {
+      expect(within(screen.getByRole('listitem')).getByRole<HTMLButtonElement>('button', { name: copy.askSeller }).disabled).toBe(false);
+    } else {
+      expectProtectedHttpTurn(h, 4);
+      await reloadHttpListing(h, view);
+      expectProtectedHttpTurn(h, 4);
+    }
+  } finally { await h.close(); }
+});
+
+it.each(['partial refusal', 'truncated answer', 'mismatched answer outcome', 'mismatched refusal outcome',
+  'invalid JSON', 'trailing event', 'oversized'] as const)(
+  'interrupts a %s stream without publishing its tentative result', async fault => {
+    const h = httpListing();
+    try {
+      const view = await h.admit();
+      const s = questionStream();
+      h.held.set('stream', Promise.resolve(h.response('stream', s.body)));
+      await h.ask();
+      edit(independent);
+      await act(async () => {
+        if (fault === 'partial refusal' || fault === 'mismatched refusal outcome') {
+          s.chunk(s.frame('safe_failure', { type: 'safe_failure', outcome: 'answer_unverified',
+            locale: 'en', text: 'Tentative copy', message: 'Tentative copy' }));
+          if (fault === 'mismatched refusal outcome') s.chunk(s.frame('done', { outcome: 'no_matches' }));
+        } else if (fault === 'oversized') {
+          s.bytes(new Uint8Array(256 * 1024 + 1));
+        } else {
+          s.chunk(s.answer('Tentative copy'));
+          if (fault === 'invalid JSON') s.chunk('event: done\ndata: {\n\n');
+          else if (fault !== 'truncated answer') {
+            s.chunk(s.frame('done', { outcome: fault === 'mismatched answer outcome' ? 'no_matches' : 'answer' }));
+          }
+          if (fault === 'trailing event') s.chunk(s.frame('done', { outcome: 'answer' }));
+        }
+        s.close();
+      });
+      expect(screen.queryByText('Tentative copy')).toBeNull();
+      expect(screen.queryByText(copy.noAnswer)).toBeNull();
+      expectProtectedHttpTurn(h, 4);
+      await reloadHttpListing(h, view);
+      expectProtectedHttpTurn(h, 4);
+    } finally { await h.close(); }
+  },
+);
+
+it.each(['fetch', 200, 429] as const)('protects a stalled %s response at the turn deadline without retrying', async status => {
+  const h = httpListing();
+  try {
+    const view = await h.admit();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const s = questionStream();
+    const response = h.response('stream', s.body, status === 'fetch' ? 200 : status);
+    if (status === 429) response.headers.set('content-type', 'application/json');
+    const headers = deferred<Response>();
+    h.held.set('stream', status === 'fetch' ? headers.promise : Promise.resolve(response));
+    await h.ask();
+    edit(independent);
+    await act(() => vi.advanceTimersByTimeAsync(45_000));
+    expect(h.turns()[0][1]?.signal?.aborted).toBe(true);
+    if (status === 'fetch') await act(async () => { headers.resolve(response); });
+    expect(s.cancel).toHaveBeenCalledOnce();
+    expect(s.body.locked).toBe(false);
+    expectProtectedHttpTurn(h, 4);
+    await reloadHttpListing(h, view);
+    expectProtectedHttpTurn(h, 4);
+  } finally {
+    vi.useRealTimers();
+    await h.close();
+  }
+});
+
+it('keeps a network failure protected after restoring the question for a new ask', async () => {
+  const h = httpListing();
+  try {
+    const view = await h.admit();
+    let reject!: (reason: Error) => void;
+    h.held.set('stream', new Promise<Response>((_resolve, fail) => { reject = fail; }));
+    await h.ask();
+    edit(independent);
+    await act(async () => { reject(new Error('Synthetic connection loss')); });
+    expectProtectedHttpTurn(h, 4);
+    await reloadHttpListing(h, view);
+    expectProtectedHttpTurn(h, 4);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Use this question' }));
+    expect(question()).toBe(first);
+    edit(`  ${first}  `);
+    expect(screen.queryByRole('button', { name: copy.askSeller })).toBeNull();
+    const s = questionStream();
+    s.chunk(s.answer('Confirmed retry answer'));
+    s.chunk(s.frame('done', { outcome: 'answer' }));
+    s.close();
+    h.held.set('stream', Promise.resolve(h.response('stream', s.body)));
+    await h.ask();
+    expect(screen.getByText('Confirmed retry answer')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: copy.askSeller })).toBeNull();
+    expect(h.f.adapter.prepare).not.toHaveBeenCalled();
+    expect(writes.createInquiry).not.toHaveBeenCalled();
+  } finally { await h.close(); }
+});
+
+it.each(['invalidation', 'hidden', 'route change', 'owner change'] as const)(
+  'fences an in-flight HTTP body across %s', async fault => {
+    const h = httpListing();
+    try {
+      const view = await h.admit();
+      const s = questionStream();
+      h.held.set('stream', Promise.resolve(h.response('stream', s.body)));
+      await h.ask();
+      edit(independent);
+      await act(async () => { s.chunk(s.answer('Crossed answer')); });
+      if (fault === 'invalidation') {
+        await act(async () => h.original.invalidate());
+        expect(question()).toBe(independent);
+        expect(screen.getByText('allAI did not finish answering this question.')).toBeTruthy();
+      } else if (fault === 'hidden') {
+        const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+        await lifecycle('visibilitychange', h.original.current);
+        await lifecycle('visibilitychange', document);
+        expect(question()).toBe('');
+        expect(screen.queryByRole('listitem')).toBeNull();
+        visibility.mockReturnValue('visible');
+        await lifecycle('visibilitychange', h.original.current);
+        await lifecycle('visibilitychange', document);
+        expectProtectedHttpTurn(h, 3);
+      } else if (fault === 'route change') {
+        route('/listings/different');
+        await act(async () => { view.rerender(h.listing(h.original)); });
+        expect(question()).toBe('');
+      } else {
+        await act(async () => { advanceAuthSessionOwner(); });
+        expect(question()).toBe('');
+      }
+      expect(s.cancel).toHaveBeenCalledOnce();
+      expect(h.turns()[0][1]?.signal?.aborted).toBe(true);
+      expect(screen.queryByText('Crossed answer')).toBeNull();
+      expect(h.turns()).toHaveLength(1);
+    } finally { await h.close(); }
+  },
+);
+
+it('resamples an interrupted first clock read before bootstrap and keeps the original edit', async () => {
+  const h = httpListing();
+  const visibility = vi.spyOn(document, 'visibilityState', 'get');
+  const pending = deferred<Response>();
+  const stalled = questionStream();
+  const response = h.response('clock', stalled.body);
+  response.headers.set('content-type', 'application/json');
+  h.held.set('clock', pending.promise);
+  try {
+    render(h.listing(h.original));
+    edit(first);
+    await act(async () => { pending.resolve(response); });
+    expect(h.endpoints()).toEqual(['clock']);
+    visibility.mockReturnValue('hidden');
+    await lifecycle('visibilitychange', h.original.current);
+    await lifecycle('visibilitychange', document);
+    expect(stalled.cancel).toHaveBeenCalledOnce();
+    expect(question()).toBe('');
+    visibility.mockReturnValue('visible');
+    await lifecycle('visibilitychange', h.original.current);
+    await lifecycle('visibilitychange', document);
+    expect(question()).toBe(first);
+    expect(h.endpoints()).toEqual(['clock', 'clock', 'visit', 'checkpoint', 'revalidate']);
+  } finally { await h.close(); }
+});
+
+it('leaves a lost bootstrap fenced for the external cleanup owner after replacement', async () => {
+  const h = httpListing();
+  const pending = deferred<Response>();
+  h.held.set('visit', pending.promise);
+  try {
+    const view = render(h.listing(h.original));
+    edit(first);
+    await act(async () => {});
+    expect(h.endpoints()).toEqual(['clock', 'visit']);
+    await lifecycle('pagehide', h.original.win);
+    view.unmount();
+    render(h.listing(h.makeDocument()));
+    await act(async () => { pending.resolve(h.response('visit')); });
+    expect(h.abandonedBootstrap).toHaveBeenCalledOnce();
+    expect(question()).toBe('');
+    expect(localStorage.getItem('ai-market:listing-visit-bootstrap:v1')).toBe('pending');
+    expect(h.endpoints()).toEqual(['clock', 'visit']);
+  } finally {
+    await h.close();
+    localStorage.removeItem('ai-market:listing-visit-bootstrap:v1');
   }
 });
 

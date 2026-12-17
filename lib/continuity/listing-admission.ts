@@ -8,7 +8,7 @@ import { useAuthStore } from '@/store/auth';
 import { clearRetiredCheckpoint, openCheckpoint, readRestoreCredential, scopeMatches } from './checkpoint';
 import type { ListingAdmission, ListingScope } from './listing';
 import { encodeListingDiscovery, LISTING_TAB_FENCE, readListingDiscovery, type ListingDiscovery } from './listing-admission-discovery';
-import { bootstrapListingVisit, canonicalUUID, deliverListingCheckpoint, httpsOrigin, readListingCheckpoint, readListingClock,
+import { bootstrapListingVisit, canonicalUUID, deliverListingCheckpoint, httpsOrigin, readListingCheckpoint, readListingClock, streamListingQuestion,
   type ListingAdmissionSelector, type ListingInitialGrant, type ListingReadbackFence } from './listing-admission-http';
 import { createListingServerClock, type ListingClockBounds } from './listing-server-clock';
 
@@ -42,6 +42,7 @@ export type ListingAdmissionDependencies = {
   subscribe: (invalidate: () => void) => () => void;
   /** Source-mapped transport. The owner fences writer generation and revisions on the server. */
   stream: (origin: Origin, grant: ListingInitialGrant, ...args: Parameters<Stream>) => ReturnType<Stream>;
+  managedStream?: ListingAdmission['managedStream'];
   /** Reconcile and retire only this original action. Must work when delivery never revealed a grant. */
   abandon: (origin: Origin, selector: ListingAdmissionSelector) => Promise<void>;
   /** Notify the bootstrap cleanup owner while the shared uncertainty marker is still present. */
@@ -78,12 +79,12 @@ export function settledAnonymousListingOwner(auth: ReturnType<typeof useAuthStor
 }
 
 export type HttpListingAdmissionDependencies = Omit<ListingAdmissionDependencies,
-  'deployment' | 'now' | 'clock' | 'revalidate' | 'restore' | 'canRestore'> & {
+  'deployment' | 'now' | 'clock' | 'revalidate' | 'restore' | 'canRestore' | 'stream' | 'managedStream'> & {
   deployment: ListingAdmissionDependencies['deployment'] & { clock: ListingClockBounds };
   canRestore: NonNullable<ListingAdmissionDependencies['canRestore']>;
 };
 
-/** Dormant #1546 adapter. The caller supplies the independent owner and writer decisions. */
+/** Dormant #1547 adapter. The caller supplies independent owner and freshness decisions. */
 export function createHttpListingAdmissionProvider(document: Document, deps: HttpListingAdmissionDependencies) {
   const win = document.defaultView;
   const { apiOrigin, marketplaceOrigin, clock: bounds } = deps.deployment;
@@ -106,6 +107,7 @@ export function createHttpListingAdmissionProvider(document: Document, deps: Htt
 
   return createListingAdmissionProvider(document, {
     ...deps,
+    managedStream: true,
     canStart: origin => enabled && deps.canStart(origin),
     canRestore: (origin, scope) => enabled && deps.canRestore(origin, scope),
     now: () => enabled ? clock.now() : undefined,
@@ -125,6 +127,9 @@ export function createHttpListingAdmissionProvider(document: Document, deps: Htt
     async restore(_origin, fence, credential, signal) {
       const restored = await read('restore', fence, credential, signal);
       if (restored?.key) return { grant: restored.grant, key: restored.key };
+    },
+    stream(origin, grant, question, locale, signal) {
+      return streamListingQuestion(fetcher, apiOrigin, origin, grant, question, locale, signal, () => win!.crypto.randomUUID());
     },
   });
 }
@@ -283,7 +288,8 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
       || !decision || decision.credential !== binding.credential || !scopeMatches(decision.scope, binding.scope)
       || (restoringDocument && !canRestore(expected, binding.scope))) return;
     try {
-      if (deps.isCurrent(expected, decision) === true) return decision;
+      if (win!.sessionStorage.getItem(LISTING_TAB_FENCE) === fenceRaw
+        && deps.isCurrent(expected, decision) === true) return decision;
     } catch { /* The grant owner is unavailable. */ }
   }
 
@@ -320,6 +326,7 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
       credential: grant.credential,
       key: material,
       requirePreparedReturn: true,
+      managedStream: deps.managedStream,
       options: {
         scope: grant.scope,
         storage: win!.sessionStorage,
@@ -677,6 +684,9 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
 
   function observeResource(resource: Resource) {
     observeRoute();
+    if (origin && (origin.listingId !== resource.listingId || origin.destination !== resource.destination)) {
+      return stop();
+    }
     if (origin || stopped || !deps.restore || !capable() || !bootPathCurrent || initialPath !== resource.destination
       || !validResource(resource)) return;
     const expected = Object.freeze({ ...resource, document, authOwner: initialOwner });
