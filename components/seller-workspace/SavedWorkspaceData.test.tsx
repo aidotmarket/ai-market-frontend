@@ -2,6 +2,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { SellerWorkspaceConnection } from '@/api/sellerWorkspace';
+import type { SavedListingDraft } from '@/api/sellerListingDraft';
 import SavedWorkspaceData from './SavedWorkspaceData';
 import SavedListingEditor from './SavedListingEditor';
 import {createStandardSelection} from '@/api/listingLicenses';
@@ -83,7 +84,7 @@ it('persists a queued untick after the first save assigns a draft ID without ret
  render(<SellerListingDraftProvider enabled sampleCapability><Capture/></SellerListingDraftProvider>);
  await waitFor(()=>expect(store.loaded).toBe(true));
  expect(store.draft).toBeNull();
- let queued!:Promise<PromiseSettledResult<void>[]>;
+ let queued!:Promise<PromiseSettledResult<Awaited<ReturnType<typeof store.saveSamples>>>[]>;
  await act(async()=>{
    queued=Promise.allSettled([store.saveSamples([0]),store.saveSamples([])]);
    await waitFor(()=>expect(api.saveListingDraft).toHaveBeenCalledOnce());
@@ -300,6 +301,99 @@ it.each([{}, {base_listing_version_id:'published-version'}])('uses the editor dr
   expect(rows.get(draft.draft_id)).toMatchObject({version:5,content:savedContent});
   expect(rows.get(other.draft_id)).toEqual(other);
 });
+
+const sampleDraft: SavedListingDraft = {
+  draft_id: 'sample-draft', version: 4, updated_at: '',
+  content: {brief:'',title:'Offer',description:'',category:'',tags:'',price:'',license:'',
+    sample_decision:'none',sample_object_indices:[]},
+};
+const selectedSampleDraft: SavedListingDraft = {
+  ...sampleDraft, version: 5, content: {...sampleDraft.content,sample_decision:'member_files',sample_object_indices:[0]},
+};
+const uploadSuccess = 'Uploaded and saved for review.';
+function loadSampleDraft(draft=sampleDraft) {
+  api.readListingSource.mockResolvedValue({version:2,content,connection_current:true});
+  api.readListingDraft.mockResolvedValue(draft);
+  api.uploadWorkspaceSample.mockResolvedValue({index:0,size:42,sha256:'a'.repeat(64),binding:'size_only'});
+  return render(<SellerListingDraftProvider enabled sampleCapability><SavedWorkspaceData enabled connections={[connection]}/><DraftStatus/></SellerListingDraftProvider>);
+}
+function uploadSampleCopy() {
+  const file=new File([new Uint8Array(42)],'example.csv');
+  fireEvent.change(screen.getByLabelText(/Upload sample example.csv/),{target:{files:[file]}});
+}
+
+it('waits for the selection PUT for the latest upload at the same index',async()=>{
+  let resolveFirst!:(value:SavedListingDraft)=>void;
+  let resolveSecond!:(value:SavedListingDraft)=>void;
+  api.saveListingDraft.mockImplementationOnce(()=>new Promise(resolve=>{resolveFirst=resolve;}))
+    .mockImplementationOnce(()=>new Promise(resolve=>{resolveSecond=resolve;}));
+  loadSampleDraft();
+  fireEvent.click(await screen.findByRole('checkbox',{name:/Offer example.csv.*free sample/}));
+  expect(screen.getByText('Upload a local copy or untick this sample.')).toBeTruthy();
+  expect(screen.getByTestId('draft-status').textContent).toBe('pending:');
+  uploadSampleCopy();
+  await waitFor(()=>expect(api.saveListingDraft).toHaveBeenCalledTimes(1));
+  expect(screen.queryByText(uploadSuccess)).toBeNull();
+
+  uploadSampleCopy();
+  await waitFor(()=>expect(api.uploadWorkspaceSample).toHaveBeenCalledTimes(2));
+  await act(async()=>resolveFirst(selectedSampleDraft));
+  await waitFor(()=>expect(api.saveListingDraft).toHaveBeenCalledTimes(2));
+  expect(api.saveListingDraft.mock.calls.map(call=>call[1])).toEqual([4,5]);
+  expect(screen.getByTestId('draft-status').textContent).toBe('pending:0');
+  expect(screen.queryByText(uploadSuccess)).toBeNull();
+
+  await act(async()=>resolveSecond({...selectedSampleDraft,version:6}));
+  expect(screen.getByText(uploadSuccess)).toBeTruthy();
+  expect(screen.getByTestId('draft-status').textContent).toBe('ready');
+
+  api.saveListingDraft.mockResolvedValueOnce({...sampleDraft,version:7});
+  const tick=screen.getByRole('checkbox',{name:/Offer example.csv.*free sample/});
+  fireEvent.click(tick);
+  await waitFor(()=>expect(screen.getByTestId('draft-status').textContent).toBe('ready'));
+  fireEvent.click(tick);
+  expect(screen.queryByText(uploadSuccess)).toBeNull();
+  expect(screen.getByText('Upload a local copy or untick this sample.')).toBeTruthy();
+  expect(api.uploadWorkspaceSample).toHaveBeenCalledTimes(2);
+  expect(api.saveListingDraft).toHaveBeenCalledTimes(3);
+});
+
+it.each([
+  ['different draft', {...selectedSampleDraft,draft_id:'other-draft'}],
+  ['missing draft ID', {...selectedSampleDraft,draft_id:undefined}],
+  ['wrong version', {...selectedSampleDraft,version:4}],
+  ['wrong decision', {...selectedSampleDraft,content:{...selectedSampleDraft.content,sample_decision:'none'}}],
+  ['wrong indices', {...selectedSampleDraft,content:{...selectedSampleDraft.content,sample_object_indices:[0,1]}}],
+])('withholds success when the selection PUT returns a %s',async(_name,response)=>{
+  let resolveSave!:(value:unknown)=>void;
+  api.saveListingDraft.mockImplementationOnce(()=>new Promise(resolve=>{resolveSave=resolve;}));
+  loadSampleDraft();
+  fireEvent.click(await screen.findByRole('checkbox',{name:/Offer example.csv.*free sample/}));
+  uploadSampleCopy();
+  await waitFor(()=>expect(api.saveListingDraft).toHaveBeenCalledTimes(1));
+  await act(async()=>resolveSave(response));
+  expect(screen.queryByText(uploadSuccess)).toBeNull();
+  expect(api.saveListingDraft).toHaveBeenCalledTimes(1);
+});
+
+it('treats a replayed selection request as unconfirmed for a replacement upload',async()=>{
+  api.saveListingDraft.mockRejectedValueOnce(new Error('response lost')).mockResolvedValueOnce(selectedSampleDraft);
+  loadSampleDraft();
+  const tick=await screen.findByRole('checkbox',{name:/Offer example.csv.*free sample/});
+  fireEvent.click(tick);
+  uploadSampleCopy();
+  await screen.findByText(/Choose the sample again to retry/);
+  expect((tick as HTMLInputElement).checked).toBe(false);
+
+  fireEvent.click(tick);
+  uploadSampleCopy();
+  await screen.findByText('Selected in draft');
+  expect(api.uploadWorkspaceSample).toHaveBeenCalledTimes(2);
+  expect(api.saveListingDraft).toHaveBeenCalledTimes(2);
+  expect(api.saveListingDraft.mock.calls[1]).toEqual(api.saveListingDraft.mock.calls[0]);
+  expect(screen.queryByText(uploadSuccess)).toBeNull();
+});
+
 it('rolls a tick back with the named alert when the draft PUT fails',async()=>{
   const draft={version:4,content:{brief:'brief',title:'Offer',description:'Description',category:'Retail',tags:'retail',price:'25',license:'Research'},updated_at:'2026-09-18T12:00:00Z'};
   api.readListingSource.mockResolvedValue({version:2,content,connection_current:true});api.readListingDraft.mockResolvedValue(draft);
@@ -309,6 +403,7 @@ it('rolls a tick back with the named alert when the draft PUT fails',async()=>{
   fireEvent.change(screen.getByLabelText(/Upload sample example.csv/),{target:{files:[new File([new Uint8Array(42)],'example.csv')]}});
   expect((await screen.findByRole('alert')).textContent).toContain('Choose the sample again to retry.');
   expect((tick as HTMLInputElement).checked).toBe(false);
+  expect(screen.queryByText(uploadSuccess)).toBeNull();
 });
 it('does not write the draft after a source save when no persisted sample selection exists',async()=>{
   api.readListingSource.mockResolvedValue(null);api.saveListingSource.mockResolvedValue({version:1,content,connection_current:true});
@@ -335,6 +430,7 @@ it('persists a rapid sample select then untick with the latest version and no re
   expect(api.saveListingDraft).toHaveBeenCalledTimes(1);
   expect(screen.getByTestId('draft-status').textContent).toMatch(/^pending/);
   await act(async()=>finishFirst({...draft,version:5,content:{...draft.content,sample_decision:'member_files',sample_object_indices:[0]}}));
+  expect(screen.queryByText(uploadSuccess)).toBeNull();
   await waitFor(()=>expect(api.saveListingDraft).toHaveBeenCalledTimes(2));
   expect(api.saveListingDraft.mock.calls[1][0]).toEqual({...draft.content,sample_decision:'none',sample_object_indices:[]});
   expect(api.saveListingDraft.mock.calls[1][1]).toBe(5);
@@ -342,6 +438,8 @@ it('persists a rapid sample select then untick with the latest version and no re
   expect((tick as HTMLInputElement).checked).toBe(false);
   expect(screen.queryByRole('alert')).toBeNull();
   fireEvent.click(tick);
+  expect(screen.queryByText(uploadSuccess)).toBeNull();
+  expect(screen.getByText('Upload a local copy or untick this sample.')).toBeTruthy();
   fireEvent.change(screen.getByLabelText(/Upload sample example.csv/),{target:{files:[new File([new Uint8Array(42)],'example.csv')]}});
   await waitFor(()=>expect(api.saveListingDraft).toHaveBeenCalledTimes(3));
   expect(api.saveListingDraft.mock.calls[2][0]).toEqual({...draft.content,sample_decision:'member_files',sample_object_indices:[0]});

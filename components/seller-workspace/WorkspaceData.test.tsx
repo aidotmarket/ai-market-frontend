@@ -181,20 +181,50 @@ describe('Seller data browser', () => {
     } finally { vi.useRealTimers(); }
   });
 
-  it.each([undefined,'draft-1'])('uploads a saved sample with progress and carries its target (%s) into the index save',async draftId=>{
+  it.each([
+    {draftId:undefined,receipt:'confirmed'},
+    {draftId:'draft-1',receipt:'confirmed'},
+    {draftId:'draft-1',receipt:undefined},
+  ])('uploads with progress for target $draftId and receipt $receipt',async ({draftId,receipt})=>{
     api.listWorkspaceObjects.mockResolvedValue({objects:[object],next_cursor:null});
     api.uploadWorkspaceSample.mockImplementation(async(_connection:string,_version:number,_index:number,_file:File,_key:string,progress:(loaded:number,total:number)=>void)=>{progress(512,1024);progress(1024,1024);return {index:0,size:1024,sha256:'a'.repeat(64),binding:'size_only'};});
-    const saveSamples=vi.fn().mockResolvedValue(undefined);
+    const saveSamples=vi.fn().mockResolvedValue(receipt);
     render(<WorkspaceData enabled connections={[connection]} savedSource={savedSource} draftId={draftId} sampleFilesAvailable initialSampleIndices={[]} onSaveSampleSelection={saveSamples}/>);
     expect((await screen.findByText(/Tick up to 10 saved objects/)).textContent).toContain('64 MB');
     expect(screen.getByText(/Tick up to 10 saved objects/).textContent).toContain('256 MB');
     fireEvent.click(screen.getByRole('checkbox',{name:/Offer one.csv.*free sample/}));
     const file=new File([new Uint8Array(1024)],'one.csv');
     fireEvent.change(screen.getByLabelText(/Upload sample one.csv/),{target:{files:[file]}});
-    expect(await screen.findByText('Uploaded and saved for review.')).toBeTruthy();
+    await waitFor(()=>expect(saveSamples).toHaveBeenCalledTimes(1));
+    if (receipt) expect(await screen.findByText('Uploaded and saved for review.')).toBeTruthy();
+    else expect(screen.queryByText('Uploaded and saved for review.')).toBeNull();
     expect(api.uploadWorkspaceSample).toHaveBeenCalledWith(connection.id,3,0,file,'synthetic-cancel-key',expect.any(Function),draftId);
     expect(saveSamples).toHaveBeenCalledExactlyOnceWith([0],...(draftId?[draftId]:[]));
     expect(screen.getByRole('progressbar').getAttribute('value')).toBe('100');
+  });
+
+  it.each(['source change','remount'])('ignores a pending confirmation after a %s',async change=>{
+    api.listWorkspaceObjects.mockResolvedValue({objects:[object],next_cursor:null});
+    api.uploadWorkspaceSample.mockResolvedValue({index:0,size:1024,sha256:'a'.repeat(64),binding:'size_only'});
+    let resolveSave!:(receipt:'confirmed')=>void;
+    const onSaveSampleSelection=vi.fn(()=>new Promise<'confirmed'>(resolve=>{resolveSave=resolve;}));
+    const props={enabled:true,connections:[connection],savedSource,sampleFilesAvailable:true,onSaveSampleSelection};
+    const view=render(<WorkspaceData {...props}/>);
+    fireEvent.click(await screen.findByRole('checkbox',{name:/Offer one.csv.*free sample/}));
+    fireEvent.change(screen.getByLabelText(/Upload sample one.csv/),{
+      target:{files:[new File([new Uint8Array(1024)],'one.csv')]},
+    });
+    await waitFor(()=>expect(onSaveSampleSelection).toHaveBeenCalledOnce());
+    if (change==='source change') {
+      view.rerender(<WorkspaceData {...props} savedSource={{...savedSource,version:savedSource.version+1}}/>);
+      fireEvent.click(screen.getByRole('checkbox',{name:/Offer one.csv.*free sample/}));
+    } else {
+      view.unmount();
+      render(<WorkspaceData {...props} initialSampleIndices={[0]}/>);
+      expect(await screen.findByText('Selected in draft')).toBeTruthy();
+    }
+    await act(async()=>resolveSave('confirmed'));
+    expect(screen.queryByText('Uploaded and saved for review.')).toBeNull();
   });
 
   it('renders every backend sample refusal by its safe name',()=>{
@@ -298,15 +328,19 @@ describe('Seller data browser', () => {
     const matching=[...container.querySelectorAll('*')].flatMap(node=>[...node.attributes].map(attribute=>attribute.value)).filter(value=>value.includes(object.key));
     expect(matching).toEqual([`Select ${object.key}`]);
   });
-  it('persists only uploaded ticks and restores the replace affordance from persisted state',async()=>{
+  it('shows restored choices neutrally and persists only uploaded ticks',async()=>{
     const second={...object,key:'datasets/two.csv',etag:'etag-2'};
     api.listWorkspaceObjects.mockResolvedValue({objects:[object,second],next_cursor:null});
     const source={...savedSource,content:{...savedSource.content,objects:[...savedSource.content.objects,{key:second.key,version_id:null,etag:second.etag,size:second.size}]}};
     const saveSamples=vi.fn().mockResolvedValue(undefined);
     render(<WorkspaceData enabled connections={[connection]} savedSource={source} sampleFilesAvailable initialSampleIndices={[0]} onSaveSampleSelection={saveSamples}/>);
-    expect(await screen.findByText('Replace uploaded copy')).toBeTruthy();
+    expect(await screen.findByText('Selected in draft')).toBeTruthy();
+    expect(screen.queryByText('Uploaded and saved for review.')).toBeNull();
+    expect(screen.queryByText('Replace uploaded copy')).toBeNull();
+    expect(screen.queryByRole('progressbar')).toBeNull();
     fireEvent.click(screen.getByRole('checkbox',{name:/Offer two.csv.*free sample/}));
     fireEvent.click(screen.getByRole('checkbox',{name:/Offer one.csv.*free sample/}));
+    expect(screen.getByText('Upload a local copy or untick this sample.')).toBeTruthy();
     await waitFor(()=>expect(saveSamples).toHaveBeenCalledWith([]));
     expect(saveSamples).not.toHaveBeenCalledWith([1]);
   });
