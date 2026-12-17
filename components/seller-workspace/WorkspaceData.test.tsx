@@ -298,13 +298,15 @@ describe('Seller data browser', () => {
     const matching=[...container.querySelectorAll('*')].flatMap(node=>[...node.attributes].map(attribute=>attribute.value)).filter(value=>value.includes(object.key));
     expect(matching).toEqual([`Select ${object.key}`]);
   });
-  it('persists only uploaded ticks and restores the replace affordance from persisted state',async()=>{
+  it('keeps saved choices distinct from verified uploads and leaves staged ticks out of the save',async()=>{
     const second={...object,key:'datasets/two.csv',etag:'etag-2'};
     api.listWorkspaceObjects.mockResolvedValue({objects:[object,second],next_cursor:null});
     const source={...savedSource,content:{...savedSource.content,objects:[...savedSource.content.objects,{key:second.key,version_id:null,etag:second.etag,size:second.size}]}};
     const saveSamples=vi.fn().mockResolvedValue(undefined);
     render(<WorkspaceData enabled connections={[connection]} savedSource={source} sampleFilesAvailable initialSampleIndices={[0]} onSaveSampleSelection={saveSamples}/>);
-    expect(await screen.findByText('Replace uploaded copy')).toBeTruthy();
+    expect(await screen.findByText('Sample choice saved. Upload availability unverified.')).toBeTruthy();
+    expect(screen.getByLabelText(/Upload sample one.csv/)).toBeTruthy();
+    expect(screen.queryByText('Replace uploaded copy')).toBeNull();
     fireEvent.click(screen.getByRole('checkbox',{name:/Offer two.csv.*free sample/}));
     fireEvent.click(screen.getByRole('checkbox',{name:/Offer one.csv.*free sample/}));
     await waitFor(()=>expect(saveSamples).toHaveBeenCalledWith([]));

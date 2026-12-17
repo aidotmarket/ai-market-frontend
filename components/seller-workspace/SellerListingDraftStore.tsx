@@ -89,19 +89,24 @@ const persist=(owner:Owner,binding:DraftBinding,beginDraftRead:BeginDraftRead,bu
     }
     assertAuthSessionOwner(owner.session);
     if(owner.draftGeneration!==binding.draftGeneration)throw new DraftChangedError();
-    if(sampleSource){
-      const matchesChoice=(saved:SavedListingDraft|null)=>saved?.draft_id===sampleSource.draftId&&
-        saved.content?.sample_decision===content.sample_decision&&
-        JSON.stringify(saved.content.sample_object_indices)===JSON.stringify(content.sample_object_indices);
-      if(!matchesChoice(result))throw new SampleSelectionUnverified();
-      const [saved]=await Promise.all([readListingDraft(),assertCurrentSampleSource(sampleSource)]);
+    const matchesChoice=(saved:SavedListingDraft|null)=>saved?.draft_id===sampleSource?.draftId&&
+        saved?.content?.sample_decision===content.sample_decision&&
+        JSON.stringify(saved?.content.sample_object_indices)===JSON.stringify(content.sample_object_indices);
+    if(sampleSource&&!matchesChoice(result))throw new SampleSelectionUnverified();
+    try {
+      if(sampleSource){
+        const [saved]=await Promise.all([readListingDraft(),assertCurrentSampleSource(sampleSource)]);
+        if(!saved||saved.version!==result.version||!matchesChoice(saved))throw new SampleSelectionUnverified();
+        result=saved;
+      }
+    } finally {
+      // The PUT receipt advances the write baseline even when read-back fails.
+      // The verification error still reaches the sample editor.
       assertAuthSessionOwner(owner.session);
       if(owner.draftGeneration!==binding.draftGeneration)throw new DraftChangedError();
-      if(!saved||saved.version!==result.version||!matchesChoice(saved))throw new SampleSelectionUnverified();
-      result=saved;
+      checkCrashDraft(result.draft_id);
+      owner.pending=null;owner.draft=result;owner.version=result.version;owner.saveRevision+=1;publish(owner);
     }
-    checkCrashDraft(result.draft_id);
-    owner.pending=null;owner.draft=result;owner.version=result.version;owner.saveRevision+=1;publish(owner);
     return result;
   });
   owner.queue=operation;

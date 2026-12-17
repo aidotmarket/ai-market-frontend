@@ -315,7 +315,7 @@ it.each([false,true])('shows a failed draft PUT and permits re-upload (replaceme
     .mockImplementationOnce(async saved=>({...draft,version:5,content:saved}));
   renderData([connection],true);
   const tick=await screen.findByRole<HTMLInputElement>('checkbox',{name:/Offer example.csv.*free sample/});
-  if(replacement) expect(screen.getByText(success)).toBeTruthy();
+  if(replacement) expect(screen.getByText('Sample choice saved. Upload availability unverified.')).toBeTruthy();
   else fireEvent.click(tick);
   const upload=()=>fireEvent.change(screen.getByLabelText(/Upload sample example.csv/),{target:{files:[new File([new Uint8Array(42)],'example.csv')]}});
   upload();
@@ -361,13 +361,16 @@ it.each([
   const thirdTick=screen.getByRole<HTMLInputElement>('checkbox',{name:/Offer third.csv.*free sample/});
   const upload=(name:RegExp)=>fireEvent.change(screen.getByLabelText(name),{target:{files:[new File([new Uint8Array(42)],'sample.csv')]}});
   const success='Uploaded and saved for review.';
+  const savedChoice='Sample choice saved. Upload availability unverified.';
   const guidance='Retry uploading data/example.csv or clear its sample checkbox before saving other sample changes.';
-  expect(screen.getAllByText(success)).toHaveLength(2);
+  expect(screen.getAllByText(savedChoice)).toHaveLength(2);
+  expect(screen.queryAllByText(success)).toHaveLength(0);
   upload(/Upload sample example.csv/);
   await screen.findByText(guidance);
   expect(firstTick.checked).toBe(true);
   expect(firstTick.disabled).toBe(false);
-  expect(screen.getAllByText(success)).toHaveLength(1);
+  expect(screen.getAllByText(savedChoice)).toHaveLength(1);
+  expect(screen.queryAllByText(success)).toHaveLength(0);
   expect(screen.queryByRole('progressbar',{name:/Upload progress example.csv/})).toBeNull();
   const failedSaves=failure==='PUT'?1:0;
   expect(api.saveListingDraft).toHaveBeenCalledTimes(failedSaves);
@@ -402,10 +405,11 @@ it.each([
   expect(api.saveListingDraft.mock.calls[resolutionSave].slice(0,2)).toEqual([
     {...draft.content,sample_object_indices:resolvedIndices},4,
   ]);
-  expect(screen.getAllByText(success)).toHaveLength(resolvedIndices.length);
+  const verifiedCount=resolution==='retry'?1:0;
+  expect(screen.queryAllByText(success)).toHaveLength(verifiedCount);
   if(!thirdTick.checked) fireEvent.click(thirdTick);
   upload(/Upload sample third.csv/);
-  await waitFor(()=>expect(screen.getAllByText(success)).toHaveLength(resolvedIndices.length+1));
+  await waitFor(()=>expect(screen.getAllByText(success)).toHaveLength(verifiedCount+1));
   expect(api.saveListingDraft.mock.calls[resolutionSave+1].slice(0,2)).toEqual([
     {...draft.content,sample_object_indices:[...resolvedIndices,2]},5,
   ]);
@@ -447,8 +451,8 @@ it('blocks sample callbacks across rows through the upload and draft PUT',async(
     uploadSecond();
     expect(secondTick.checked).toBe(true);
     expect(api.uploadWorkspaceSample).toHaveBeenCalledOnce();
-    expect(screen.getAllByText('Uploaded and saved for review.')).toHaveLength(1);
-    expect(secondTick.closest('tr')?.textContent).toContain('Uploaded and saved for review.');
+    expect(screen.queryAllByText('Uploaded and saved for review.')).toHaveLength(0);
+    expect(secondTick.closest('tr')?.textContent).toContain('Sample choice saved. Upload availability unverified.');
     expect(screen.getByTestId('draft-status').textContent).toMatch(/^pending/);
   };
   expectBusy();
@@ -459,7 +463,7 @@ it('blocks sample callbacks across rows through the upload and draft PUT',async(
   const savedContent={...draft.content,sample_object_indices:[0,1]};
   expect(api.saveListingDraft.mock.calls[0][0]).toEqual(savedContent);
   await act(async()=>finishSave({...draft,version:5,content:savedContent}));
-  expect(screen.getAllByText('Uploaded and saved for review.')).toHaveLength(2);
+  expect(screen.getAllByText('Uploaded and saved for review.')).toHaveLength(1);
   expect(controls.every(control=>!control.disabled)).toBe(true);
   expect(screen.getByTestId('draft-status').textContent).toBe('ready');
   fireEvent.click(firstTick);
@@ -512,16 +516,15 @@ it.each([true,false])('blocks cross-row callbacks through an untick PUT (success
   await act(async()=>settleUntick());
   expect([firstTick,secondTick].every(control=>!control.disabled)).toBe(true);
   expect(firstTick.checked).toBe(!succeeds);
-  expect(secondTick.checked).toBe(false);
+  expect(secondTick.checked).toBe(true);
   if(!succeeds) expect(screen.getByRole('alert').textContent).toBe('Your sample choice could not be saved. Your last saved choice was restored. Clear the checkbox again to retry.');
-  fireEvent.click(secondTick);
   uploadSecond(screen.getByLabelText<HTMLInputElement>(/Upload sample second.csv/));
   await waitFor(()=>expect(api.saveListingDraft).toHaveBeenCalledTimes(2));
   expect(api.uploadWorkspaceSample).toHaveBeenCalledExactlyOnceWith(connection.id,2,1,file,'sample-key',expect.any(Function),undefined);
   expect(api.saveListingDraft.mock.calls[1]).toEqual([
     {...draft.content,sample_object_indices:succeeds?[1]:[0,1]},succeeds?5:4,expect.any(String),
   ]);
-  expect(screen.getAllByText('Uploaded and saved for review.')).toHaveLength(succeeds?1:2);
+  expect(screen.getAllByText('Uploaded and saved for review.')).toHaveLength(1);
   expect(screen.queryByRole('alert')).toBeNull();
 });
 it('fences an upload completion when a source save advances the transaction epoch',async()=>{

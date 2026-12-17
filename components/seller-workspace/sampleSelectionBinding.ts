@@ -19,34 +19,50 @@ export async function assertCurrentSampleSource({draftId, source}: SampleSelecti
     throw new SampleSelectionUnverified();
 }
 
-// Retain only the unresolved row number across a same-tab reload. Scope it to
-// the signed-in seller and saved source. The local file stays in the picker.
-function attemptKey({draftId, source}: SampleSelectionBinding) {
+// Tab storage contains row numbers only, scoped to the seller and saved source.
+function sampleKey({draftId, source}: SampleSelectionBinding) {
   const seller = useAuthStore.getState().user?.id;
   return seller && JSON.stringify(['seller-sample-attempt', seller, draftId,
     source.content.connection_id, source.content.connection_version, source.version]);
 }
 
-export function readSampleAttempt(binding: SampleSelectionBinding | undefined): number | null {
-  if (!binding?.source.connection_current) return null;
+type SampleState = {attempt: number | null; verified: number[]};
+export function readSampleState(binding?: SampleSelectionBinding): SampleState {
+  const empty = {attempt:null, verified:[]};
+  if (!binding?.source.connection_current) return empty;
   try {
-    const key = attemptKey(binding);
-    const raw = key ? sessionStorage.getItem(key) : null;
-    const index = Number(raw);
-    return raw !== null && Number.isInteger(index) && index >= 0 &&
-      index < binding.source.content.objects.length ? index : null;
+    const key = sampleKey(binding);
+    const state = key ? JSON.parse(sessionStorage.getItem(key) ?? 'null') : null;
+    const validIndex = (index: number) => Number.isInteger(index) && index >= 0 &&
+      index < binding.source.content.objects.length;
+    // Older tabs retain an unresolved attempt as a single number.
+    const attempt = typeof state === 'number' ? state : state?.attempt;
+    return {
+      attempt:validIndex(attempt) ? attempt : null,
+      verified:Array.isArray(state?.verified) ? state.verified.filter(validIndex) : [],
+    };
   } catch {
-    return null;
+    return empty;
   }
 }
 
-export function writeSampleAttempt(binding: SampleSelectionBinding, index: number | null) {
+export function readSampleAttempt(binding: SampleSelectionBinding): number | null {
+  return readSampleState(binding).attempt;
+}
+
+export function recordSampleOutcome(binding: SampleSelectionBinding, index: number,
+  outcome: 'uploading' | 'removing' | 'verified' | 'cleared' | 'refused') {
   try {
-    const key = attemptKey(binding);
+    const key = sampleKey(binding);
     if (!key) return;
-    if (index === null) sessionStorage.removeItem(key);
-    else sessionStorage.setItem(key, String(index));
+    const verified = new Set(readSampleState(binding).verified);
+    if (outcome === 'verified') verified.add(index);
+    if (outcome === 'uploading' || outcome === 'cleared') verified.delete(index);
+    const attempt = outcome === 'uploading' || outcome === 'removing' ? index : null;
+    // Persist verification and retire its pending attempt in the same update.
+    if (attempt !== null || verified.size) sessionStorage.setItem(key, JSON.stringify({attempt, verified:[...verified]}));
+    else sessionStorage.removeItem(key);
   } catch {
-    // The row still reports the outcome when tab storage is unavailable.
+    // The mounted row still reports a verified upload if tab storage is unavailable.
   }
 }

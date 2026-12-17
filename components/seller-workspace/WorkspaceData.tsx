@@ -9,7 +9,7 @@ import {StartAnotherListingAction,useListingFlow} from './GuidedListingFlow';
 import {MAX_SELECTION_FILES,FolderRequestError,FolderSelectionError,mergeSelection,resolveFolder} from './folderSelection';
 import type { SourceRead } from '@/api/sellerListingSource';
 import { authSessionOwner, isAuthSessionOwner } from '@/lib/auth-session-owner';
-import {assertCurrentSampleSource,readSampleAttempt,writeSampleAttempt,SampleSelectionUnverified,type SampleSelectionBinding} from './sampleSelectionBinding';
+import {assertCurrentSampleSource,readSampleState,recordSampleOutcome,SampleSelectionUnverified,type SampleSelectionBinding} from './sampleSelectionBinding';
 import {isSignableLicenseSelection,type LicenseSelection} from '@/api/listingLicenses';
 import {sameLicenseSelection} from '@/api/sellerListingReview';
 import SellerLicenseSelection,{type IdentityState} from './SellerLicenseSelection';
@@ -152,7 +152,7 @@ export function FrozenWorkspaceSampleSelection({connection, source, indices, upl
 }
 
 function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVersion,draftId,sampleBinding,onReloadSampleDraft,onSampleBusyChange,sampleFilesAvailable,initialSampleIndices,
-  onSaveSampleSelection,onVisibleSampleSelectionChange,sampleLimits,amendment,initialUploadedIndices=initialSampleIndices }: { connection: SellerWorkspaceConnection; initialSelection?: WorkspaceObject[]; onSaveSelection?: SaveSelection;
+  onSaveSampleSelection,onVisibleSampleSelectionChange,sampleLimits,amendment,initialUploadedIndices }: { connection: SellerWorkspaceConnection; initialSelection?: WorkspaceObject[]; onSaveSelection?: SaveSelection;
   sourceVersion?:number;draftId?:string;sampleBinding?:SampleSelectionBinding;onReloadSampleDraft?:()=>Promise<void>;onSampleBusyChange?:(busy:boolean)=>void;sampleFilesAvailable:boolean;initialSampleIndices:number[];initialUploadedIndices?:number[];onSaveSampleSelection?:SaveSampleSelection;onVisibleSampleSelectionChange?:(indices:number[]|null,unresolved?:boolean)=>void;sampleLimits:SampleLimits;amendment?:AmendmentSampleControls }) {
   const flow=useListingFlow();
   const initial = useRef(initialSelection ?? []);
@@ -180,16 +180,16 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
   const pending = useRef(false);
   const sampleEnabled=sampleFilesAvailable && sourceVersion!==undefined && !!initialSelection && !!onSaveSampleSelection;
   const sampleIndexByIdentity=useMemo(()=>new Map((initialSelection??[]).map((item,index)=>[objectIdentity(item),index])),[initialSelection]);
-  const [restoredAttempt] = useState(() => readSampleAttempt(sampleBinding));
-  const preserveStagedSamples=!!sampleBinding;
+  const [{attempt:restoredAttempt,verified:restoredUploads}] = useState(() => readSampleState(sampleBinding));
   const [sampleIndices,setSampleIndices]=useState<number[]>(()=>[...new Set([
     ...initialSampleIndices, ...(restoredAttempt===null?[]:[restoredAttempt]),
   ])].filter(index=>index>=0&&index<(initialSelection?.length??0)).sort((a,b)=>a-b));
   const sampleIndicesRef=useRef(sampleIndices);
   const initialSampleSignature=JSON.stringify(initialSampleIndices);
   const initialSelectionLength=initialSelection?.length??0;
-  const persistedRows=()=>Object.fromEntries(initialUploadedIndices.map(index=>[index,{progress:100,uploaded:true,error:null}]));
-  const [sampleRows,setSampleRows]=useState<Record<number,SampleRow>>(persistedRows);
+  const [sampleRows,setSampleRows]=useState<Record<number,SampleRow>>(()=>Object.fromEntries(
+    (initialUploadedIndices??restoredUploads.filter(index=>initialSampleIndices.includes(index)))
+      .map(index=>[index,{progress:100,uploaded:true,error:null}])));
   const sampleRowsRef=useRef(sampleRows);
   const confirmedSampleIndices=useRef(initialSampleIndices);
   const unconfirmedSampleIndex=useRef<number|null>(restoredAttempt);
@@ -209,29 +209,27 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
   useLayoutEffect(() => {
     if (!frozen) return;
     setSampleRows(rows => {
-      const verified = initialUploadedIndices.filter(index => !rows[index]?.uploaded);
+      const verified = initialUploadedIndices?.filter(index => !rows[index]?.uploaded) ?? [];
       if (!verified.length) return rows;
       return {...rows, ...Object.fromEntries(verified.map(index => [index, {progress: 100, uploaded: true, error: null}]))};
     });
   }, [frozen, initialUploadedIndices]);
   useLayoutEffect(()=>{
     const next=(JSON.parse(initialSampleSignature) as number[]).filter(index=>index>=0&&index<initialSelectionLength);
-    const staged=preserveStagedSamples?sampleIndicesRef.current.filter(index=>!confirmedSampleIndices.current.includes(index)):[];
-    if(preserveStagedSamples&&unconfirmedSampleIndex.current!==null)staged.push(unconfirmedSampleIndex.current);
+    const staged=frozen?[]:sampleIndicesRef.current.filter(index=>
+      index===unconfirmedSampleIndex.current||!confirmedSampleIndices.current.includes(index));
     confirmedSampleIndices.current=next;
     const visible=[...new Set([...next,...staged])].sort((a,b)=>a-b);
     sampleIndicesRef.current=visible;
     setSampleIndices(visible);
-    if(!frozen)setSampleRows(rows=>({...rows,...Object.fromEntries(next
-      .filter(index=>index!==unconfirmedSampleIndex.current)
-      .map(index=>[index,{progress:100,uploaded:true,error:null}]))}));
-  },[initialSampleSignature,initialSelectionLength,frozen,preserveStagedSamples]);
+  },[initialSampleSignature,initialSelectionLength,frozen]);
   useLayoutEffect(()=>{
     const previous=sourceVersionRef.current;sourceVersionRef.current=sourceVersion;
     if(previous===undefined||sourceVersion===undefined||previous===sourceVersion)return;
     unconfirmedSampleIndex.current=null;
-    confirmedSampleIndices.current=[];sampleIndicesRef.current=[];sampleRowsRef.current={};setSampleIndices([]);setSampleRows({});setSampleError(null);setSampleOperation(null);
-  },[sourceVersion]);
+    const saved=sampleBinding?(JSON.parse(initialSampleSignature) as number[]).filter(index=>index>=0&&index<initialSelectionLength):[];
+    confirmedSampleIndices.current=saved;sampleIndicesRef.current=saved;sampleRowsRef.current={};setSampleIndices(saved);setSampleRows({});setSampleError(null);setSampleOperation(null);
+  },[sourceVersion,initialSampleSignature,initialSelectionLength,sampleBinding]);
   const selectionReady = !amendment || sampleIndices.every(index => sampleRows[index]?.uploaded);
   const sampleUnresolved=!!sampleBinding&&(sampleBusy||unconfirmedSampleIndex.current!==null);
   useLayoutEffect(() => {
@@ -326,7 +324,7 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
       : current.length < MAX_SELECTION_FILES ? [...current, object] : current);
   };
   const rollbackSampleIndices=()=>{const confirmed=[...confirmedSampleIndices.current];sampleIndicesRef.current=confirmed;setSampleIndices(confirmed);if (!frozen) setSampleRows(rows=>Object.fromEntries(Object.entries(rows).filter(([index])=>confirmed.includes(Number(index)))));};
-  const saveSampleIndices=async(indices:number[],afterUpload=false)=>{
+  const saveSampleIndices=async(indices:number[],afterUpload=false,removedIndex?:number)=>{
     const epoch=sourceVersionRef.current;
     const owner=authSessionOwner();
     const isCurrent=()=>mounted.current&&isAuthSessionOwner(owner)&&sourceVersionRef.current===epoch;
@@ -361,12 +359,12 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
             ? 'Your sample choice could not be saved. Select the sample if needed, then upload the local copy again to retry.'
             : 'Your sample choice could not be saved. Your last saved choice was restored. Clear the checkbox again to retry.';
         setSampleAlreadyPublished(!amendment && (draftFailure?.alreadyPublished ?? false));
-        if(!sampleBinding||!afterUpload)rollbackSampleIndices();
-        if(sampleBinding&&unconfirmedSampleIndex.current!==null){
-          const visible=[...new Set([...sampleIndicesRef.current,unconfirmedSampleIndex.current])].sort((a,b)=>a-b);
+        const restoreIndex=frozen?undefined:removedIndex??(sampleBinding?unconfirmedSampleIndex.current:undefined);
+        if(restoreIndex!=null){
+          const visible=[...new Set([...sampleIndicesRef.current,restoreIndex])].sort((a,b)=>a-b);
           sampleIndicesRef.current=visible;
           setSampleIndices(visible);
-        }
+        }else if(!sampleBinding)rollbackSampleIndices();
         setSampleError(amendment ? sampleAmendmentError(failure, fallback) :
           draftFailure?.message ?? (sampleBinding
             ? 'We could not verify the saved sample choice. Reload the current draft or try the sample choice again.'
@@ -411,19 +409,20 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
   // resolve a connector proposal as a whole.
   const persistableSampleIndices = (indices: number[], uploadedIndex?: number) => indices.filter(index =>
     index === uploadedIndex || sampleRowsRef.current[index]?.uploaded ||
-    (amendment && confirmedSampleIndices.current.includes(index)));
+    confirmedSampleIndices.current.includes(index));
   const saveToggledSampleSelection = (indices: number[], removedIndex?: number) => {
     setSampleOperationBusy(true);
     if(sampleBinding&&removedIndex!==undefined){
       unconfirmedSampleIndex.current=removedIndex;
-      writeSampleAttempt(sampleBinding,removedIndex);
+      recordSampleOutcome(sampleBinding,removedIndex,'removing');
       setSampleOperation({index:removedIndex,phase:'saving'});
     }
-    void saveSampleIndices(persistableSampleIndices(indices))
+    void saveSampleIndices(persistableSampleIndices(indices),false,removedIndex)
       .then(saved => {
-        if(saved&&unconfirmedSampleIndex.current===removedIndex){
-          unconfirmedSampleIndex.current=null;
-          if(sampleBinding)writeSampleAttempt(sampleBinding,null);
+        if(saved&&removedIndex!==undefined){
+          if(!frozen)setSampleRows(({[removedIndex]:_,...rows})=>rows);
+          if(unconfirmedSampleIndex.current===removedIndex)unconfirmedSampleIndex.current=null;
+          if(sampleBinding)recordSampleOutcome(sampleBinding,removedIndex,'cleared');
         }
       }, () => undefined).finally(() => {
         if(mounted.current)setSampleOperation(null);
@@ -468,20 +467,23 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
     // Only saving this replacement or explicitly removing it can resolve that.
     const owner=authSessionOwner();
     const isCurrent=()=>mounted.current&&isAuthSessionOwner(owner)&&sourceVersionRef.current===uploadEpoch;
-    if(sampleBinding){
-      unconfirmedSampleIndex.current=index;
-      writeSampleAttempt(sampleBinding,index);
-    }else if(!amendment&&confirmedSampleIndices.current.includes(index)){
+    if(!sampleBinding&&!amendment&&confirmedSampleIndices.current.includes(index)){
       unconfirmedSampleIndex.current=index;
     }
     setSampleOperationBusy(true);
     if(!frozen)setSampleOperation({index,phase:'uploading'});
     if (!amendment) setSampleError(null);
-    setSampleRows(rows=>({...rows,[index]:{progress:0,uploaded:false,error:null}}));
+    let uploadDispatched = false;
     let uploadConfirmed = false;
     try{
       if(sampleBinding)await assertCurrentSampleSource(sampleBinding);
       if(!isCurrent())return;
+      if(sampleBinding){
+        unconfirmedSampleIndex.current=index;
+        recordSampleOutcome(sampleBinding,index,'uploading');
+      }
+      setSampleRows(rows=>({...rows,[index]:{progress:0,uploaded:false,error:null}}));
+      uploadDispatched = true;
       const receipt=await uploadWorkspaceSample(connection.id,uploadEpoch,index,file,createIdempotencyKey('sample-upload'),(loaded,total)=>{
         if(isCurrent())setSampleRows(rows=>({...rows,[index]:{...rows[index],progress:total?Math.min(100,Math.round(loaded/total*100)):0}}));
       }, amendment?.draftId ?? draftId);
@@ -503,11 +505,15 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
       const saved=await saveSampleIndices(persisted,true);
       if (!amendment && saved && isCurrent()) {
         unconfirmedSampleIndex.current = null;
-        if(sampleBinding)writeSampleAttempt(sampleBinding,null);
+        if(sampleBinding)recordSampleOutcome(sampleBinding,index,'verified');
         markUploaded();
       }
     }catch(failure){
       if(!isCurrent())return;
+      if(sampleBinding&&!uploadDispatched){
+        setSampleError('Reload the current draft to check your saved files before uploading a sample.');
+        return;
+      }
       if (failure instanceof Error && failure.message === 'sample_selection_save_failed') {
         if (!amendment) setSampleRows(rows=>rows[index] ? {...rows,[index]:{...rows[index],progress:0}} : rows);
         return;
@@ -529,7 +535,7 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
       }
       if (!amendment && !hadUnconfirmedAttempt && !confirmedSampleIndices.current.includes(index) && !removed && uploadNotFound && detail !== 'Sample source not found') {
         unconfirmedSampleIndex.current=null;
-        if(sampleBinding)writeSampleAttempt(sampleBinding,null);
+        if(sampleBinding)recordSampleOutcome(sampleBinding,index,'refused');
         setSampleError(sampleBinding
           ? 'Sample uploads are not enabled here yet. Clear this sample choice to continue without a sample.'
           : 'Sample uploads are not enabled here yet. Your selected files are saved privately. Continue preparing your listing without a sample.');
@@ -544,8 +550,13 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
           route: '/seller-workspace/listing-source/{connection_id}/{source_version}/samples/{index}',
         });
       }
-      const uncertain = (!!amendment||!!sampleBinding) && !uploadConfirmed &&
+      const uncertain = (!!sampleBinding||!!amendment&&axios.isAxiosError(failure)) && !uploadConfirmed &&
         (!response || response.status === 408 || response.status >= 500);
+      if(sampleBinding&&!hadUnconfirmedAttempt&&!confirmedSampleIndices.current.includes(index)&&
+        !removed&&response&&response.status>=400&&response.status<500&&response.status!==408&&response.status!==409){
+        unconfirmedSampleIndex.current=null;
+        recordSampleOutcome(sampleBinding,index,'refused');
+      }
       const refreshFailed = !!amendment && uploadConfirmed;
       const needsReload = removed || uncertain || refreshFailed;
       let copy = sampleAmendmentError(failure, refusal.copy);
@@ -574,7 +585,9 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
       return sampleOperation.phase==='uploading'?'Uploading sample…':'Saving sample choice…';
     if(sampleRows[index]?.error&&!sampleRows[index].uncertain)return 'Sample upload failed. Try again.';
     if(unconfirmedSampleIndex.current===index)return 'Sample outcome unconfirmed. Retry or clear this choice.';
-    return sampleRows[index]?.uploaded?'Uploaded and saved for review.':'Selected. Upload a local copy to save this sample.';
+    if(sampleRows[index]?.uploaded)return 'Uploaded and saved for review.';
+    if(confirmedSampleIndices.current.includes(index))return 'Sample choice saved. Upload availability unverified.';
+    return 'Selected. Upload a local copy to save this sample.';
   };
   const sampleStatusIndices=sampleOperation
     ? [...new Set([...sampleIndices,sampleOperation.index])]
@@ -635,7 +648,10 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
             return name&&<p key={index} className="break-all">{`${name} (file ${index+1}) · ${sampleStatus(index)}`}</p>;
           })}
         </div>}
-        {!sampleBusy && unconfirmedSampleIndex.current !== null && <p className="text-sm text-red-800">Retry uploading {initialSelection?.[unconfirmedSampleIndex.current]?.key} or clear its sample checkbox before saving other sample changes.{sampleBinding&&onReloadSampleDraft&&<> <button type="button" className="underline" onClick={()=>void onReloadSampleDraft()}>Reload current draft</button></>}</p>}
+        {!sampleBusy&&sampleError&&unconfirmedSampleIndex.current===null&&sampleBinding&&onReloadSampleDraft&&<button type="button" className="underline" onClick={()=>void onReloadSampleDraft()}>Reload current draft</button>}
+        {!sampleBusy && unconfirmedSampleIndex.current !== null && <p role="status" className="text-sm text-red-800">Retry uploading {initialSelection?.[unconfirmedSampleIndex.current]?.key} or clear its sample checkbox before saving other sample changes.{sampleBinding&&onReloadSampleDraft&&<> <button type="button" className="underline" onClick={()=>void onReloadSampleDraft()}>Reload current draft</button></>}
+          {sampleBinding&&!filtered.some(object=>sampleIndexByIdentity.get(objectIdentity(object))===unconfirmedSampleIndex.current)&&<> <button type="button" disabled={savingSelection} className="underline" onClick={()=>{const index=unconfirmedSampleIndex.current;if(index!==null)toggleSample(index);}}>Clear pending sample choice</button></>}
+        </p>}
       </section>}
       {error && <div role="alert" className="m-5 rounded-lg bg-red-50 p-4 text-sm text-red-800">Files could not be loaded. Check that the connection is still available.<button type="button" disabled={loading} onClick={() => cursor ? void loadMore() : setRetry((value) => value + 1)} className={`${buttonClass} ml-3`}>Try again</button></div>}
       {filtered.length > 0 && <div className="overflow-x-auto"><table className="w-full text-left text-sm"><caption className="sr-only">Files in the selected storage connection</caption><thead className="bg-gray-50 text-xs text-gray-500"><tr><th scope="col" className="px-5 py-3">File</th><th scope="col" className="px-5 py-3">Format</th><th scope="col" className="px-5 py-3 text-right">Size</th>{sampleEnabled&&<th scope="col" className="px-5 py-3">Free sample</th>}</tr></thead><tbody className="divide-y divide-gray-100">{filtered.map((object) => <tr key={objectIdentity(object)}><th scope="row" className="max-w-md break-all px-5 py-4 font-medium text-gray-900">{frozen ? object.key : <label className="flex items-start gap-3"><input type="checkbox" aria-label={`Select ${object.key}`} disabled={resolving || (selected.length >= MAX_SELECTION_FILES && !selectedIdentities.has(objectIdentity(object)))} checked={selectedIdentities.has(objectIdentity(object))} onChange={() => toggleSelection(object)} className="mt-0.5 h-4 w-4 shrink-0 accent-[#3F51B5]" /><span>{object.key}</span></label>}</th><td className="px-5 py-4 text-xs uppercase text-gray-600">{objectFormatLabel(object)}</td><td className="whitespace-nowrap px-5 py-4 text-right text-gray-600">{formatBytes(object.size)}</td>{sampleEnabled&&<td className="px-5 py-4">{renderSampleControls(object)}</td>}</tr>)}</tbody></table></div>}
