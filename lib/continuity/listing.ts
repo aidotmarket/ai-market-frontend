@@ -6,7 +6,10 @@ import { clearRetiredCheckpoint, openCheckpoint, type CheckpointOptions, type Fl
 import type { Snapshot } from './state';
 
 export type ListingScope = Extract<FlowScope, { kind: 'listing' }>;
-type ListingQuestionResponse = { body: ReadableStream<Uint8Array> } | { outcome: AnonymousSafeOutcome };
+export type ListingQuestionResponse =
+  | { body: ReadableStream<Uint8Array>; managedSignal?: AbortSignal }
+  | { outcome: AnonymousSafeOutcome }
+  | { interrupted: true };
 
 export type ListingQuestionSelection = { kind: 'turn'; ordinal: number } | { kind: 'draft'; draftRevision: number };
 export type ListingReturnIntent = {

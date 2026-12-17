@@ -157,13 +157,37 @@ export async function readAnonymousMessageStream(
   body: ReadableStream<Uint8Array>,
   onEvent: (event: AnonymousChatEvent, eventName?: string) => void,
   readTimeoutMs = 30_000,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  strict?: { maxBytes: number; isCurrent: () => boolean }
 ): Promise<void> {
   const reader = body.getReader();
-  const decoder = new TextDecoder();
+  const decoder = new TextDecoder('utf-8', { fatal: Boolean(strict) });
   let buffer = '';
   let eventName = '';
   let incompleteTicketHeader = false;
+  let bytes = 0;
+  let payload: AnonymousChatEvent | undefined;
+
+  function invalidFrame(): never {
+    throw new Error('Invalid listing question stream');
+  }
+
+  function readStrictLine(line: string) {
+    if (!line) {
+      if (!eventName || !payload || !strict!.isCurrent()) invalidFrame();
+      onEvent(payload, eventName);
+      eventName = '';
+      payload = undefined;
+    } else if (!eventName && /^event: [a-z_]+$/.test(line)) {
+      eventName = line.slice(7);
+    } else if (eventName && !payload && line.startsWith('data: ')) {
+      const value: unknown = JSON.parse(line.slice(6));
+      if (!value || typeof value !== 'object' || Array.isArray(value)) invalidFrame();
+      payload = value as AnonymousChatEvent;
+    } else {
+      invalidFrame();
+    }
+  }
 
   function reportBufferedTicketStatus() {
     const line = buffer.trimEnd();
@@ -177,9 +201,13 @@ export async function readAnonymousMessageStream(
   }
 
   // An owner can retire the attempt immediately after calling abort().
-  signal?.addEventListener('abort', reportBufferedTicketStatus, { once: true });
+  if (!strict) signal?.addEventListener('abort', reportBufferedTicketStatus, { once: true });
   try {
     while (true) {
+      if (strict) {
+        signal?.throwIfAborted();
+        if (!strict.isCurrent()) invalidFrame();
+      }
       let timeoutId: ReturnType<typeof setTimeout> | undefined;
       let handleAbort: (() => void) | undefined;
       const timeoutPromise = new Promise<never>((_, reject) => {
@@ -214,6 +242,16 @@ export async function readAnonymousMessageStream(
         if (handleAbort) signal?.removeEventListener('abort', handleAbort);
       }
 
+      if (strict) {
+        signal?.throwIfAborted();
+        if (!strict.isCurrent()) invalidFrame();
+        if (result.done) {
+          if (decoder.decode() || buffer || eventName) invalidFrame();
+          break;
+        }
+        bytes += result.value.byteLength;
+        if (bytes > strict.maxBytes) invalidFrame();
+      }
       if (result.done) break;
 
       buffer += decoder.decode(result.value, { stream: true });
@@ -221,6 +259,10 @@ export async function readAnonymousMessageStream(
       buffer = lines.pop() || '';
 
       for (const line of lines) {
+        if (strict) {
+          readStrictLine(line.replace(/\r$/, ''));
+          continue;
+        }
         if (!line.trim()) {
           eventName = '';
           incompleteTicketHeader = false;
@@ -255,10 +297,12 @@ export async function readAnonymousMessageStream(
   } finally {
     try {
       signal?.removeEventListener('abort', reportBufferedTicketStatus);
-      reportBufferedTicketStatus();
+      if (!strict) reportBufferedTicketStatus();
     } finally {
       try {
-        await reader.cancel();
+        const cancellation = reader.cancel();
+        if (strict) void cancellation.catch(() => undefined);
+        else await cancellation;
       } catch {
         // The stream may already be closed.
       }

@@ -12,8 +12,9 @@ import { authSessionOwner, isAuthSessionOwner, subscribeAuthSessionOwner } from 
 import { MAX_CHECKPOINT_BYTES } from '@/lib/continuity/checkpoint';
 import { openListingCheckpoint, selectedListingQuestion, type ListingAdmission } from '@/lib/continuity/listing';
 import { ListingAdmissionInput } from '@/lib/continuity/listing-admission';
+import { LISTING_TURN_TIMEOUT_MS } from '@/lib/continuity/listing-admission-http';
 import type { Action, Snapshot } from '@/lib/continuity/state';
-import { anonymousAllAIResources, isAnonymousSafeOutcome, isListingSellerFallback, type AnonymousAllAILocale } from '@/lib/i18n/anonymous-allai';
+import { anonymousAllAIResources, isAnonymousSafeOutcome, isListingSellerFallback, type AnonymousAllAILocale, type AnonymousSafeOutcome } from '@/lib/i18n/anonymous-allai';
 import { authSessionIdentity, useAuthStore } from '@/store/auth';
 
 type ListingSnapshot = Snapshot<'listing'>;
@@ -43,7 +44,45 @@ function listingVisit(admission: ListingAdmission) {
   return { flowId, visitId, generation };
 }
 
-const ATTEMPT_TIMEOUT_MS = 45_000;
+const MAX_MANAGED_STREAM_BYTES = 256 * 1024;
+
+async function readManagedTurn(body: ReadableStream<Uint8Array>, signal: AbortSignal,
+  locale: AnonymousAllAILocale, isCurrent: () => boolean) {
+  let release: { kind: 'answered'; answer: string } | { kind: 'fallback'; outcome: AnonymousSafeOutcome } | undefined;
+  let progress = false;
+  let usage = false;
+  let done = false;
+  await readAnonymousMessageStream(body, (event, name) => {
+    if (!done && !isTicketStatusEvent(event, name) && !Object.hasOwn(event, 'error')
+      && (event.type === undefined || event.type === name)) {
+      if (name === 'progress' && event.type === name && !progress && !release && event.stage === 'working') {
+        progress = true;
+        return;
+      }
+      if (name === 'answer' && event.type === name && !release && event.outcome === 'answer' && event.locale === locale
+        && typeof event.text === 'string' && event.text.trim()) {
+        release = { kind: 'answered', answer: event.text };
+        return;
+      }
+      if (name === 'safe_failure' && event.type === name && !release && isAnonymousSafeOutcome(event.outcome) && event.locale === locale
+        && typeof event.text === 'string' && event.text.trim()) {
+        release = { kind: 'fallback', outcome: event.outcome };
+        return;
+      }
+      if (name === 'usage' && release && !usage && event.token_usage && typeof event.token_usage === 'object'
+        && !Array.isArray(event.token_usage)) {
+        usage = true;
+        return;
+      }
+      if (name === 'done' && release && event.outcome === (release.kind === 'answered' ? 'answer' : release.outcome)) {
+        done = true;
+        return;
+      }
+    }
+    throw new Error('Invalid listing question event');
+  }, LISTING_TURN_TIMEOUT_MS, signal, { maxBytes: MAX_MANAGED_STREAM_BYTES, isCurrent });
+  if (done) return release;
+}
 
 function subscribeVisibility(listener: () => void) {
   document.addEventListener('visibilitychange', listener);
@@ -270,12 +309,17 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
         saveTerminal(terminal ? { type: 'finish-turn', ordinal, result: terminal, privateReply } : { type: 'interrupt-turn', ordinal, privateReply });
       };
       abort = stop;
-      timer = setTimeout(() => complete(), ATTEMPT_TIMEOUT_MS);
+      timer = setTimeout(() => complete(), LISTING_TURN_TIMEOUT_MS);
       let reading = false;
       try {
         const response = await streamQuestion(turn.question.trim(), questionLocale, controller.signal);
         if (!current()) {
-          if ('body' in response) await response.body.cancel();
+          if ('body' in response) void response.body.cancel().catch(() => undefined);
+          return;
+        }
+        if ('interrupted' in response) {
+          privateReply = true;
+          complete();
           return;
         }
         if ('outcome' in response) {
@@ -284,6 +328,14 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
           return;
         }
         reading = true;
+        if (response.managedSignal) {
+          privateReply = true;
+          result = await readManagedTurn(response.body, response.managedSignal, questionLocale,
+            () => current() && isVisible() && revalidate());
+          if (result) privateReply = undefined;
+          complete();
+          return;
+        }
         await readAnonymousMessageStream(response.body, (event, name) => {
           if (!current()) return;
           const type = name ?? event.type;
@@ -326,7 +378,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
             oversized = (type === 'delta' && oversized) || next.length > MAX_CHECKPOINT_BYTES;
             answer = oversized ? '' : next;
           }
-        }, ATTEMPT_TIMEOUT_MS + 1, controller.signal);
+        }, LISTING_TURN_TIMEOUT_MS + 1, controller.signal);
         complete();
       } catch {
         if (!reading) result = { kind: 'failed' };
