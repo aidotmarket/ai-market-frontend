@@ -123,7 +123,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
     retry: (interrupt: boolean) => void;
     chooseSeller: (question?: string, ordinal?: number) => void;
     prepareReturn: (entry: 'login' | 'register') => boolean;
-    navigateReturn: (entry: ListingReturnEntry) => void;
+    navigateReturn: (entry: ListingReturnEntry) => boolean;
     discardRestored: () => void;
     canStageSeller: (question: string) => boolean;
     sendSeller: (copy: ListingQuestionResources, expectedText: string, ordinal?: number, sourceRevision?: number) => void;
@@ -456,9 +456,9 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
         return !!intent && (admission.prepareReturn?.(intent, entry) ?? false);
       },
       navigateReturn: entry => {
-        if (abort || unsaved) return;
+        if (abort || unsaved) return false;
         const intent = returnIntent();
-        if (intent) admission.navigateReturn?.(intent, entry);
+        return !!intent && (admission.navigateReturn?.(intent, entry) ?? false);
       },
       discardRestored: () => {
         if (!revalidate()) return;
@@ -605,9 +605,9 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
         <SellerQuestionChoice scope={{ listingId, destination, ...listingVisit(admission) }}
           question={sellerChoice} independentQuestion={question === sellerChoice || isListingQuestionProtected(snapshot, question) ? undefined : question} copy={copy}
           current={() => controls.current?.canStageSeller(sellerChoice) ?? false}
-          navigateReturn={admission.navigateReturn ? entry => controls.current?.navigateReturn(entry) : undefined}
-          prepareReturn={(admission.prepareReturn || admission.requirePreparedReturn)
-            ? entry => controls.current?.prepareReturn(entry) ?? false : undefined}
+          authUnavailable={admission.requirePreparedReturn && !admission.prepareReturn && !admission.navigateReturn}
+          navigateReturn={admission.navigateReturn ? entry => controls.current?.navigateReturn(entry) ?? false : undefined}
+          prepareReturn={admission.prepareReturn ? entry => controls.current?.prepareReturn(entry) ?? false : undefined}
           onCancel={() => controls.current?.chooseSeller()} />
       )}
       {sellerError !== undefined && <p role="alert">{sellerError || copy.sellerSendFailed}</p>}

@@ -72,7 +72,8 @@ export type ListingAdmissionProvider = {
   edit: (resource: Resource, question: string) => void;
   observeRoute: () => void;
   observeResource: (resource: Resource) => void;
-  navigateReturn?: (admission: ListingAdmission, intent: ListingReturnIntent, entry: ListingReturnEntry, launch: Launch) => void;
+  /** Null means an HTTP return is unavailable. Omission allows the synchronous adapter. */
+  navigateReturn?: ((admission: ListingAdmission, intent: ListingReturnIntent, entry: ListingReturnEntry, launch: Launch) => boolean) | null;
 };
 
 const VISIT_FENCE = 'ai-market:listing-visit-bootstrap:v1';
@@ -142,11 +143,11 @@ export function createHttpListingAdmissionProvider(document: Document, deps: Htt
     stream(origin, grant, question, locale, signal) {
       return streamListingQuestion(fetcher, apiOrigin, origin, grant, question, locale, signal, () => win!.crypto.randomUUID());
     },
-  }, enabled && deps.returnAuthority ? deps.returnAuthority : () => undefined);
+  }, enabled ? deps.returnAuthority ?? null : null);
 }
 
 export function createListingAdmissionProvider(document: Document, deps: ListingAdmissionDependencies,
-  returnAuthority?: ReturnAuthority): ListingAdmissionProvider {
+  returnAuthority?: ReturnAuthority | null): ListingAdmissionProvider {
   const existing = providers.get(document);
   if (existing) return existing;
   const win = document.defaultView;
@@ -185,7 +186,7 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
   let returnRequest: AbortController | undefined;
   let cancelingReturn = false;
   let invalidatedLaunch: ListingReturnJournal | undefined;
-  let returnAway = false;
+  let returnSuspended = false;
   let returnRetired = false;
   let documentRetired = false;
   let dismissedReturn: ListingReturnJournal | undefined;
@@ -318,7 +319,7 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
       || !decision || decision.credential !== binding.credential || !scopeMatches(decision.scope, binding.scope)
       || (restoringDocument && !canRestore(expected, binding.scope))) return;
     try {
-      if ((returnAuthority ? journalCurrent() : win!.sessionStorage.getItem(LISTING_TAB_FENCE) === fenceRaw)
+      if ((returnAuthority !== undefined ? journalCurrent() : win!.sessionStorage.getItem(LISTING_TAB_FENCE) === fenceRaw)
         && deps.isCurrent(expected, decision) === true) return decision;
     } catch { /* The grant owner is unavailable. */ }
   }
@@ -494,41 +495,49 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
     try {
       const read = opened.checkpoint.read();
       return read.status === 'active' && read.snapshot.kind === 'listing' && read.snapshot.accountId === null
-        && read.snapshot.revision === intent.revision && !read.snapshot.turns.some(turn => turn.result.kind === 'pending')
+        && read.snapshot.revision === intent.revision
         && Boolean(selectedListingQuestion(read.snapshot, intent.selection));
     } finally { opened.checkpoint.release(); }
   }
 
-  async function prepareReturn(admission: ListingAdmission, intent: ListingReturnIntent, entry: ListingReturnEntry, launch: Launch) {
+  function prepareReturn(admission: ListingAdmission, intent: ListingReturnIntent, entry: ListingReturnEntry, launch: Launch) {
     const expected = origin;
     const grant = decision;
     if (!expected || !grant || !discovery || view.admission !== admission || returnUnresolved()
-      || !returnAllowed(expected, grant, 'prepare') || !exactReturnSelection(expected, grant, intent)) return;
+      || !returnAllowed(expected, grant, 'prepare') || !exactReturnSelection(expected, grant, intent)) return false;
     const operation = {
       flowId: grant.scope.flowId, listingId: expected.listingId, destination: expected.destination,
       requestId: win!.crypto.randomUUID(), previousAttemptId: returnRecord?.receipt?.attemptId ?? null,
       entry, revision: intent.revision, selection: { ...intent.selection },
     };
-    if (!validListingReturnOperation(operation) || operation.requestId === returnRecord?.operation.requestId) return;
+    if (!validListingReturnOperation(operation) || operation.requestId === returnRecord?.operation.requestId) return false;
     const record = { version: 1, scope: grant.scope, startedAt: grant.startedAt, expiresAt: deadline,
       operation, phase: 'pending' } as const;
-    if (!saveReturn(record)) return;
+    if (!saveReturn(record)) return false;
     const controller = new AbortController();
     returnRequest = controller;
     publishReturnHold(expected);
-    try {
-      const receipt = await listingReturnRequest(win!.fetch.bind(win), api, 'prepare', operation, record, grant.credential, controller.signal);
-      const now = time();
-      if (returnRequest !== controller || controller.signal.aborted || returnRecord !== record || !receipt
-        || now === undefined || now >= receipt.expiresAt || !returnAllowed(expected, record, 'prepare')
-        || !exactReturnSelection(expected, grant, intent)) return;
-      const prepared = { ...record, phase: 'prepared', receipt } as const;
-      if (!saveReturn(prepared)) return;
-      const preparedRaw = returnRaw;
-      launch(receipt, () => invalidatedLaunch !== prepared && journalCurrent(preparedRaw));
-    } finally {
-      if (returnRequest === controller) returnRequest = undefined;
-    }
+    const acknowledge = async () => {
+      try {
+        const receipt = await listingReturnRequest(win!.fetch.bind(win), api, 'prepare', operation, record, grant.credential, controller.signal);
+        const now = time();
+        if (returnRequest !== controller || controller.signal.aborted || returnRecord !== record || !receipt
+          || now === undefined || now >= receipt.expiresAt || !returnAllowed(expected, record, 'prepare')
+          || !exactReturnSelection(expected, grant, intent)) return;
+        const prepared = { ...record, phase: 'prepared', receipt } as const;
+        if (!saveReturn(prepared)) return;
+        const preparedRaw = returnRaw;
+        const current = () => invalidatedLaunch !== prepared && journalCurrent(preparedRaw);
+        if (returnRequest !== controller || controller.signal.aborted || !current()) return;
+        const launchTime = time();
+        if (launchTime !== undefined && launchTime < receipt.expiresAt) launch(receipt, current);
+      } catch { /* The same operation remains available for cancellation. */ }
+      finally {
+        if (returnRequest === controller) returnRequest = undefined;
+      }
+    };
+    void acknowledge();
+    return true;
   }
 
   async function cancelReturn(expected: Origin) {
@@ -778,14 +787,13 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
   function observeRoute() {
     if (win?.location.pathname !== initialPath) bootPathCurrent = false;
     if (origin && returnUnresolved() && authSessionOwner() === origin.authOwner && !useAuthStore.getState().isAuthenticated) {
-      if (win?.location.pathname !== origin.destination) {
-        if (!returnAway) suspend();
-        returnAway = true;
-        return;
+      if (win?.location.pathname !== origin.destination || !settledAnonymousListingOwner(useAuthStore.getState())) {
+        if (returnSuspended) return;
+        returnSuspended = true;
+        return suspend();
       }
-      if (!settledAnonymousListingOwner(useAuthStore.getState())) return suspend();
-      if (returnAway) {
-        returnAway = false;
+      if (returnSuspended) {
+        returnSuspended = false;
         void resume(origin);
       }
     }
@@ -838,7 +846,7 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
 
   function watch(expected: Origin) {
     const visibility = () => {
-      if (returnAway && returnUnresolved()) return observeRoute();
+      if (returnSuspended && returnUnresolved()) return observeRoute();
       if (!bindingIsCurrent(expected)) return stop();
       if (!isVisible()) return samplingClock && !stopped ? pauseClockSample() : suspend();
       if (entry) {
@@ -858,7 +866,7 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
     const stopOwner = subscribeAuthSessionOwner(() => stop());
     const focus = (event: Event) => {
       if (event.target !== win) return;
-      if (returnAway) return observeRoute();
+      if (returnSuspended) return observeRoute();
       if (returnRequest) return;
       if (sealed && (deps.clock || !request || decision)) invalidate(expected);
       else observeRoute();
@@ -910,7 +918,7 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
       } catch { return; }
       origin = expected;
       stopped = false;
-      returnAway = false;
+      returnSuspended = false;
       watch(expected);
       if (!watchAuthority()) return stop();
       void resume(expected);
@@ -979,8 +987,8 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
     observeRoute,
     observeResource,
     navigateReturn: returnAuthority ? (admission, intent, entry, launch) => {
-      void prepareReturn(admission, intent, entry, launch).catch(() => undefined);
-    } : undefined,
+      try { return prepareReturn(admission, intent, entry, launch); } catch { return false; }
+    } : returnAuthority,
     edit(resource, question) {
       observeRoute();
       if ((!origin && !question) || !canEdit(resource)) return;

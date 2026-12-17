@@ -278,7 +278,7 @@ it('admits only on the first edit and retains it through StrictMode and a widget
   }
 });
 
-function httpListing() {
+function httpListing({ withReturnAuthority = true } = {}) {
   const f = fixture();
   const listingId = '01234567-aaaa-bbbb-cccc-0123456789ab';
   const apiOrigin = 'https://api.example.test';
@@ -352,7 +352,7 @@ function httpListing() {
         maxElapsedErrorMs: 1, maxElapsedDriftPpm: 100, maxServerSkewMs: 2,
       } },
       canStart: () => true, canRestore: () => true, isCurrent: () => true,
-      returnAuthority,
+      ...(withReturnAuthority && { returnAuthority }),
       subscribe(listener) {
         invalidate = listener;
         return () => { invalidate = () => {}; };
@@ -437,6 +437,96 @@ async function chooseHttpReturn(entry: 'login' | 'register') {
 }
 
 describe('HTTP listing return navigation', () => {
+  it.each(['missing', 'refused'] as const)('shows unavailable auth actions for %s HTTP return authority', async authority => {
+    const h = httpListing({ withReturnAuthority: authority !== 'missing' });
+    try {
+      await h.admit();
+      if (authority === 'refused') {
+        h.returnAuthority.mockReturnValue(undefined);
+        await chooseHttpReturn('login');
+      } else {
+        fireEvent.click(screen.getByRole('button', { name: copy.askSeller }));
+      }
+      expect(screen.getByText(copy.sellerAuthUnavailable)).toBeTruthy();
+      for (const name of [copy.sellerSignIn, copy.sellerSignUp]) {
+        expect(screen.queryByRole('button', { name })).toBeNull();
+        expect(screen.queryByRole('link', { name })).toBeNull();
+      }
+      expect(question()).toBe(first);
+      expect(sessionStorage.getItem(LISTING_RETURN_JOURNAL)).toBeNull();
+      expect(h.returnRequests).toHaveLength(0);
+      expect(h.f.adapter.prepare).not.toHaveBeenCalled();
+    } finally { await h.close(); }
+  });
+
+  it.each(['expires', 'loses clock assurance'] as const)(
+    'keeps the seal and allows cancellation when preparation %s during the journal write', async timing => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      const h = httpListing();
+      const cutoff = timing === 'expires' ? 100_600 : 110_000;
+      const slot = `ai-market:continuity:${h.scope.flowId}`;
+      try {
+        await h.admit();
+        const sealed = sessionStorage.getItem(slot);
+        expect(sealed).not.toBeNull();
+        const setItem = Storage.prototype.setItem;
+        vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, name, value) {
+          setItem.call(this, name, value);
+          if (name === LISTING_RETURN_JOURNAL && JSON.parse(value).phase === 'prepared') {
+            if (timing === 'loses clock assurance') {
+              const monotonic = h.original.win.performance.now();
+              vi.spyOn(h.original.win.performance, 'now').mockReturnValueOnce(monotonic);
+            }
+            vi.setSystemTime(Date.now() + 200);
+          }
+        });
+        h.setFloor(1);
+        h.held.set('prepare', Promise.resolve(h.receipt('prepare', 'c1'.repeat(32), cutoff)));
+        await chooseHttpReturn('login');
+        expect(router.push).not.toHaveBeenCalled();
+        expect(sessionStorage.getItem(slot)).toBe(sealed);
+        expect(JSON.parse(sessionStorage.getItem(LISTING_RETURN_JOURNAL)!)).toMatchObject({
+          phase: 'prepared', receipt: { expiresAt: cutoff },
+        });
+        h.held.set('cancel', Promise.resolve(h.receipt('cancel', 'c1'.repeat(32), cutoff)));
+        await act(async () => fireEvent.click(screen.getByRole('button', { name: copy.cancel })));
+        expect(h.returnRequests.map(({ endpoint }) => endpoint)).toEqual(['prepare', 'cancel']);
+        expect(h.returnRequests[1].init.body).toBe(h.returnRequests[0].init.body);
+        expect(question()).toBe(first);
+        expect(sessionStorage.getItem(slot)).toBe(sealed);
+      } finally {
+        await h.close();
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it('restores the hold and reconciles the identical operation when anonymous auth settles on the listing', async () => {
+    const h = httpListing();
+    const latePrepare = deferred<Response>();
+    const lateCancel = deferred<Response>();
+    try {
+      await h.admit();
+      h.held.set('prepare', latePrepare.promise);
+      await chooseHttpReturn('login');
+      expect(screen.getByRole('button', { name: copy.cancel })).toBeTruthy();
+      await act(async () => useAuthStore.setState({ isLoading: true }));
+      expect(h.returnRequests[0].init.signal?.aborted).toBe(true);
+      expect(screen.queryByRole('button', { name: copy.cancel })).toBeNull();
+      h.held.set('cancel', lateCancel.promise);
+      await act(async () => useAuthStore.setState({ isLoading: false }));
+      expect(h.returnRequests.map(({ endpoint }) => endpoint)).toEqual(['prepare', 'cancel']);
+      expect(h.returnRequests[1].init.body).toBe(h.returnRequests[0].init.body);
+      await act(async () => lateCancel.resolve(h.response('return/cancel', undefined, 503)));
+      expect(screen.getByRole<HTMLButtonElement>('button', { name: copy.cancel }).disabled).toBe(false);
+      await act(async () => fireEvent.click(screen.getByRole('button', { name: copy.cancel })));
+      expect(h.returnRequests[2].init.body).toBe(h.returnRequests[0].init.body);
+      expect(question()).toBe(first);
+      await act(async () => latePrepare.resolve(h.receipt('prepare')));
+      expect(router.push).not.toHaveBeenCalled();
+    } finally { await h.close(); }
+  });
+
   it.each(['login', 'register'] as const)('waits for the durable prepare receipt before opening %s, then cancels on Back', async entry => {
     const h = httpListing();
     const prepare = deferred<Response>();
@@ -562,10 +652,13 @@ describe('HTTP listing return navigation', () => {
     } finally { await h.close(); }
   });
 
-  it('requires trusted completion for the prepared ID and deadline before a disarmed authenticated return', async () => {
+  it.each(['authorizationTime', 'now'] as const)('requires trusted completion for the prepared ID and deadline with %s', async clock => {
     const h = httpListing();
     try {
       const view = await h.admit();
+      const cutoff = 110_000;
+      h.setFloor(1);
+      h.held.set('prepare', Promise.resolve(h.receipt('prepare', 'c1'.repeat(32), cutoff)));
       await chooseHttpReturn('register');
       route(registrationURL);
       h.f.at(registrationURL);
@@ -578,15 +671,18 @@ describe('HTTP listing return navigation', () => {
         intent: { scope: h.scope, revision: 1, selection: { kind: 'draft', draftRevision: 1 } },
         admission: {
           ...h.f.start, operation: 'restore', authOwner: authSessionOwner(), credential: grant.credential, key: new Uint8Array(32).fill(11),
-          options: { scope: h.scope, storage: sessionStorage, authorization: () => grant, now: () => authorizedTime,
-            authorizationTime: () => authorizedTime },
+          options: { scope: h.scope, storage: sessionStorage, authorization: () => grant, [clock]: () => authorizedTime },
         },
       };
       h.f.verdict({ ...result, id: 'ef'.repeat(32) });
       await act(async () => h.f.invalidation());
       expect(router.replace).not.toHaveBeenCalled();
       h.f.verdict(result);
-      authorizedTime = grant.expiresAt;
+      delete result.admission.options[clock];
+      await act(async () => h.f.invalidation());
+      expect(router.replace).not.toHaveBeenCalled();
+      result.admission.options[clock] = () => authorizedTime;
+      authorizedTime = cutoff;
       await act(async () => h.f.invalidation());
       expect(router.replace).not.toHaveBeenCalled();
       authorizedTime = 100_502;

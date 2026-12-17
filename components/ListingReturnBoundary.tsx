@@ -165,6 +165,7 @@ export function ListingReturnBoundary({ adapter, initialAdmission, initialProvid
   const initial = useMemo(() => {
     const initialAdmission = admissionAtEntry;
     if (!initialAdmission || initialAdmission.options.scope.destination !== pathname) return null;
+    const navigateReturn = initialProvider?.navigateReturn;
     function trackLaunch(id: string, intent: ListingReturnIntent, entry: 'login' | 'register',
       receipt?: { current: () => boolean; expiresAt: number }) {
       const state = documentAttempts(adapter);
@@ -177,18 +178,18 @@ export function ListingReturnBoundary({ adapter, initialAdmission, initialProvid
     }
     return {
       ...initialAdmission,
-      navigateReturn: initialProvider?.navigateReturn ? (intent, entry) => {
+      navigateReturn: navigateReturn ? (intent, entry) => {
         const origin = liveOrigin.current;
         if (!origin || document.visibilityState !== 'visible' || location.pathname !== pathname
-          || !scopeMatches(intent.scope, initialAdmission.options.scope)) return;
-        initialProvider.navigateReturn?.(initialAdmission, intent, entry, ({ attemptId, expiresAt }, current) => {
-          if (liveOrigin.current !== origin || !current() || document.visibilityState !== 'visible' || location.pathname !== pathname) return;
+          || !scopeMatches(intent.scope, initialAdmission.options.scope)) return false;
+        return navigateReturn(initialAdmission, intent, entry, ({ attemptId, expiresAt }, current) => {
+          if (liveOrigin.current !== origin || document.visibilityState !== 'visible' || location.pathname !== pathname) return;
           if (trackLaunch(attemptId, intent, entry, { current, expiresAt })) {
             router.push(`/${entry}?${new URLSearchParams({ redirect: pathname })}`);
           }
         });
       } : undefined,
-      prepareReturn: initialProvider?.navigateReturn ? undefined : (intent, entry) => {
+      prepareReturn: navigateReturn !== undefined ? undefined : (intent, entry) => {
         if (document.visibilityState !== 'visible' || window.location.pathname !== pathname
           || !scopeMatches(intent.scope, initialAdmission.options.scope)) return false;
         try {
@@ -200,13 +201,13 @@ export function ListingReturnBoundary({ adapter, initialAdmission, initialProvid
       },
       anonymousReturn: {
         selection() {
-          if (initialProvider?.navigateReturn) return initialAdmission.anonymousReturn?.selection();
+          if (navigateReturn !== undefined) return initialAdmission.anonymousReturn?.selection();
           const { launch } = documentAttempts(adapter);
           return launch?.resumeAnonymousSelection && !launch.accountId && scopeMatches(launch.intent.scope, initialAdmission.options.scope)
             ? launch.intent : undefined;
         },
         dismiss() {
-          if (initialProvider?.navigateReturn) return initialAdmission.anonymousReturn?.dismiss();
+          if (navigateReturn !== undefined) return initialAdmission.anonymousReturn?.dismiss();
           const { launch } = documentAttempts(adapter);
           if (launch?.resumeAnonymousSelection && scopeMatches(launch.intent.scope, initialAdmission.options.scope)) {
             launch.resumeAnonymousSelection = false;
@@ -308,9 +309,9 @@ export function ListingReturnBoundary({ adapter, initialAdmission, initialProvid
             && (!observed.verified || !now.verified))) return false;
         try {
           const cutoff = state.launch?.expiresAt;
-          const authorizedTime = completion.admission.options.authorizationTime;
-          if (cutoff !== undefined && authorizedTime) {
-            const now = authorizedTime();
+          const { authorizationTime, now: admissionTime } = completion.admission.options;
+          if (cutoff !== undefined) {
+            const now = (authorizationTime ?? admissionTime)?.();
             if (now === undefined || !Number.isSafeInteger(now) || now >= cutoff) return false;
           }
           return adapter.isCurrent(completion, origin);
