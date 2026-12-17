@@ -11,7 +11,7 @@ import {useAuthStore} from '@/store/auth';
 import {categoryRows,guidedCapabilities,guidedConnection,guidedObjects} from '@/tests/guidedListingFixture';
 import {SellerListingDraftProvider,resetSellerListingDraftOwnerForTests,useSellerListingDraft} from './SellerListingDraftStore';
 import SavedWorkspaceData from './SavedWorkspaceData';
-import {GuidedListingFlow} from './GuidedListingFlow';
+import {GuidedListingFlow,useListingFlow} from './GuidedListingFlow';
 import {uploadWorkspaceSample} from '@/api/sellerWorkspace';
 vi.mock('@/api/capabilities',()=>({getCapabilities:vi.fn(async()=>({}))}));
 
@@ -37,6 +37,7 @@ function backend(){
   let loseDraftResponse=false;
   let beforeSourceRead:((id:string|null)=>void)|undefined;
   let afterSourceSave:(()=>void)|undefined;
+  let holdSourceResponse:(()=>Promise<void>)|undefined;
   let readDraft:(()=>Promise<SavedListingDraft|null>)|undefined;
   let saveDraft:((draft:SavedListingDraft)=>Promise<SavedListingDraft>)|undefined;
   let replayDraft:((draft:SavedListingDraft)=>Promise<SavedListingDraft>)|undefined;
@@ -98,20 +99,21 @@ function backend(){
         sources.set(current!,source);
         receipts.set(body.request_id,{source,current_draft_id:current!});
         afterSourceSave?.();data={source,current_draft_id:current};
+        await holdSourceResponse?.();
         if(loseResponse){loseResponse=false;throw new Error("lost response");}
       }else throw new Error(`Unexpected write ${config.url}`);
     }
     return {data,status:200,statusText:'OK',headers:{},config};
   };
   api.defaults.adapter=adapter;nativeClient.defaults.adapter=adapter;
-  return {drafts,sources,writes,sourceReads,createOrdinary,onSourceSave:(callback:()=>void)=>{afterSourceSave=callback;},onDraftRead:(callback:()=>Promise<SavedListingDraft|null>)=>{readDraft=callback;},onDraftSave:(callback:typeof saveDraft)=>{saveDraft=callback;},onDraftReplay:(callback:typeof replayDraft)=>{replayDraft=callback;},onSourceRead:(callback:(id:string|null)=>void)=>{beforeSourceRead=callback;},get draftReads(){return draftReads;},loseNextResponse:()=>{loseResponse=true;},loseNextDraftResponse:()=>{loseDraftResponse=true;}};
+  return {drafts,sources,writes,sourceReads,createOrdinary,onSourceSave:(callback:()=>void)=>{afterSourceSave=callback;},holdSourceResponse:(callback:()=>Promise<void>)=>{holdSourceResponse=callback;},onDraftRead:(callback:()=>Promise<SavedListingDraft|null>)=>{readDraft=callback;},onDraftSave:(callback:typeof saveDraft)=>{saveDraft=callback;},onDraftReplay:(callback:typeof replayDraft)=>{replayDraft=callback;},onSourceRead:(callback:(id:string|null)=>void)=>{beforeSourceRead=callback;},get draftReads(){return draftReads;},loseNextResponse:()=>{loseResponse=true;},loseNextDraftResponse:()=>{loseDraftResponse=true;}};
 }
-function DraftStatus(){const {draft,sampleIndices,selectionSavePending,selectionSaveFailed,retry,sampleCapability}=useSellerListingDraft();return <><output data-testid="draft-id" data-sample-decision={draft?.content.sample_decision} data-sample-indices={JSON.stringify(sampleIndices)} data-samples-blocked={selectionSavePending||selectionSaveFailed}>{draft?.draft_id??"empty"}</output>{sampleCapability&&<button onClick={retry}>Retry draft read</button>}</>;}
+function DraftStatus(){const {draft,sampleIndices,selectionSavePending,selectionSaveFailed,retry,sampleCapability}=useSellerListingDraft();const flow=useListingFlow();return <><output data-testid="draft-id" data-sample-decision={draft?.content.sample_decision} data-sample-indices={JSON.stringify(sampleIndices)} data-samples-blocked={flow?.samplesBlocked??(selectionSavePending||selectionSaveFailed)}>{draft?.draft_id??"empty"}</output>{sampleCapability&&<button onClick={retry}>Retry draft read</button>}</>;}
 const otherConnection={...guidedConnection,id:'other-connection',bucket:'other-bucket'};
-function mount(enabled=true,guided=false,sampleCapability=false){
+function mount(enabled=true,guided=false,sampleCapability=false,navigate=vi.fn()){
   const connections=sampleCapability?[guidedConnection,otherConnection]:[guidedConnection];
   const editor=<><DraftStatus/><SavedWorkspaceData enabled connections={connections}/></>;
-  return render(<SellerListingDraftProvider enabled={enabled} sampleCapability={sampleCapability}>{guided?<GuidedListingFlow capabilities={{...guidedCapabilities,review:{enabled:false,status:'unavailable',reason:'disabled'},listing_licenses:false}} connections={connections} view="data" navigate={vi.fn()}>{editor}</GuidedListingFlow>:editor}</SellerListingDraftProvider>);
+  return render(<SellerListingDraftProvider enabled={enabled} sampleCapability={sampleCapability}>{guided?<GuidedListingFlow capabilities={{...guidedCapabilities,review:{enabled:false,status:'unavailable',reason:'disabled'},listing_licenses:false}} connections={connections} view="data" navigate={navigate}>{editor}</GuidedListingFlow>:editor}</SellerListingDraftProvider>);
 }
 async function select(){fireEvent.click(await screen.findByRole('checkbox',{name:'Select weekly/sales.csv'}));}
 function save(){fireEvent.click(screen.getByRole('button',{name:'Save selected files'}));fireEvent.click(screen.getByRole('button',{name:'Confirm selection'}));}
@@ -121,7 +123,7 @@ const sampleCheckbox=()=>screen.findByRole<HTMLInputElement>('checkbox',{name:'O
 const sampleNext=()=>within(screen.getByRole('region',{name:'Choose your files'}))
   .getByRole<HTMLButtonElement>('button',{name:'Next: Describe and price →'});
 const secondObject={...guidedObjects[0],key:'weekly/extra.csv'};
-function mountSampleEditor(persisted:boolean,withSecondObject=false){
+function mountSampleEditor(persisted:boolean,withSecondObject=false,navigate=vi.fn()){
   const model=backend();
   const draft=model.createOrdinary(a);
   draft.content={...draft.content,sample_decision:persisted?'member_files':'none',sample_object_indices:persisted?[0]:[]};
@@ -129,7 +131,7 @@ function mountSampleEditor(persisted:boolean,withSecondObject=false){
     connection_id:guidedConnection.id,connection_version:guidedConnection.version,version_mode:'current',objects:withSecondObject?[...guidedObjects,secondObject]:guidedObjects,
   }});
   vi.mocked(uploadWorkspaceSample).mockReset().mockResolvedValue({index:0,size:2048,sha256:'a'.repeat(64),binding:'size_only'});
-  mount(true,true,true);
+  mount(true,true,true,navigate);
   return model;
 }
 function uploadSample(){
@@ -415,6 +417,170 @@ it('ignores a matching sample receipt after the saved source changes',async()=>{
   expect(model.writes[2]).toMatchObject({expected_version:2,content:{sample_decision:'none',sample_object_indices:[]}});
   await act(async()=>confirmClear());
   expect(screen.queryByText(sampleSuccess)).toBeNull();
+});
+
+const retryClear=()=>screen.findByRole('button',{name:'Retry clearing sample choice'});
+const samplesBlocked=()=>screen.getByTestId('draft-id').getAttribute('data-samples-blocked');
+
+it.each(['manual','Next'])('blocks sample admission throughout a deferred %s source save from an empty sample selection',async entry=>{
+  const navigate=vi.fn();
+  const model=mountSampleEditor(false,false,navigate);
+  let respond!:()=>void;
+  model.holdSourceResponse(()=>new Promise(resolve=>{respond=resolve;}));
+  const tick=await sampleCheckbox();
+  fireEvent.click(screen.getByRole('checkbox',{name:'Select weekly/extra.csv'}));
+  if(entry==='manual')save();
+  else fireEvent.click(sampleNext());
+
+  await waitFor(()=>expect(respond).toBeTypeOf('function'));
+  expect(tick.disabled).toBe(true);
+  fireEvent.click(tick);
+  expect(tick.checked).toBe(false);
+  expect(screen.queryByLabelText('Upload sample sales.csv (file 1)')).toBeNull();
+  expect(sampleNext().disabled).toBe(true);
+  expect(navigate).not.toHaveBeenCalled();
+  expect(model.writes).toHaveLength(1);
+
+  await act(async()=>respond());
+  await waitFor(()=>expect(sampleNext().disabled).toBe(false));
+  expect(tick.disabled).toBe(false);
+  expect(tick.checked).toBe(false);
+  expect(uploadWorkspaceSample).not.toHaveBeenCalled();
+  expect(model.writes).toHaveLength(1);
+  if(entry==='Next')expect(navigate).toHaveBeenCalledExactlyOnceWith('listing');
+  else expect(navigate).not.toHaveBeenCalled();
+});
+
+it.each(['rejection','lost response','version conflict'])('retries a source-change clear after %s with zero visible ticks and verifies the new receipt',async failure=>{
+  const navigate=vi.fn();
+  const model=mountSampleEditor(true,false,navigate);
+  let respond!:()=>void;
+  model.holdSourceResponse(()=>new Promise(resolve=>{respond=resolve;}));
+  if(failure==='lost response')model.loseNextDraftResponse();
+  else if(failure==='rejection')model.onDraftSave(async()=>{throw new Error('clear rejected');});
+  else model.onSourceSave(()=>{
+    const row=model.drafts.get(a)!;
+    model.drafts.set(a,{...row,version:row.version+1,content:{...row.content,title:'Concurrent draft title'}});
+  });
+  const tick=await sampleCheckbox();
+  expect(tick.checked).toBe(true);
+  fireEvent.click(screen.getByRole('checkbox',{name:'Select weekly/extra.csv'}));
+  fireEvent.click(sampleNext());
+  await waitFor(()=>expect(respond).toBeTypeOf('function'));
+  expect(tick.disabled).toBe(true);
+  expect(uploadInput().disabled).toBe(true);
+  uploadSample();
+  expect(uploadWorkspaceSample).not.toHaveBeenCalled();
+  expect(model.writes).toHaveLength(1);
+
+  await act(async()=>respond());
+  const retry=await retryClear();
+  expect(tick.checked).toBe(false);
+  expect(screen.queryByText(sampleSuccess)).toBeNull();
+  expect(sampleNext().disabled).toBe(true);
+  expect(samplesBlocked()).toBe('true');
+  expect(navigate).not.toHaveBeenCalled();
+  expect(model.writes).toHaveLength(2);
+  const current=model.drafts.get(a)!;
+  expect(current.content.sample_object_indices).toEqual(failure==='lost response'?[]:[0]);
+
+  let confirm!:()=>void;
+  model.onDraftSave(next=>new Promise(resolve=>{confirm=()=>resolve(next);}));
+  fireEvent.click(retry);
+  fireEvent.click(retry);
+  await waitFor(()=>expect(confirm).toBeTypeOf('function'));
+  expect(model.writes).toHaveLength(3);
+  expect(model.writes[2]).toMatchObject({expected_version:current.version,content:{...current.content,sample_decision:'none',sample_object_indices:[]}});
+  expect(sampleNext().disabled).toBe(true);
+  expect(samplesBlocked()).toBe('true');
+
+  await act(async()=>confirm());
+  await waitFor(()=>expect(sampleNext().disabled).toBe(false));
+  expect(samplesBlocked()).toBe('false');
+  expect(model.drafts.get(a)).toMatchObject({version:current.version+1,content:{title:current.content.title,sample_decision:'none',sample_object_indices:[]}});
+  fireEvent.click(sampleNext());
+  expect(navigate).toHaveBeenCalledExactlyOnceWith('listing');
+  expect(model.writes).toHaveLength(3);
+});
+
+it('keeps the source reconciliation guard when an explicit clear retry returns a mismatched receipt',async()=>{
+  const model=mountSampleEditor(true);
+  await sampleCheckbox();
+  model.onDraftSave(async()=>{throw new Error('clear rejected');});
+  fireEvent.click(screen.getByRole('checkbox',{name:'Select weekly/extra.csv'}));
+  save();
+  const retry=await retryClear();
+  model.onDraftSave(async next=>({...next,draft_id:b}));
+  await act(async()=>fireEvent.click(retry));
+  await retryClear();
+  expect(model.writes).toHaveLength(3);
+  expect((await sampleCheckbox()).checked).toBe(false);
+  expect(screen.queryByText(sampleSuccess)).toBeNull();
+  expect(sampleNext().disabled).toBe(true);
+  expect(samplesBlocked()).toBe('true');
+
+  model.onDraftSave(undefined);
+  fireEvent.click(await retryClear());
+  await waitFor(()=>expect(sampleNext().disabled).toBe(false));
+  expect(model.writes).toHaveLength(4);
+  expect(model.writes[3]).toEqual(model.writes[2]);
+  expect(samplesBlocked()).toBe('false');
+});
+
+it('keeps an old sample receipt unverified after the queued clear fails, the draft reloads, and connections remount',async()=>{
+  const model=mountSampleEditor(false);
+  let confirmSample!:()=>void;
+  let rejectClear!:()=>void;
+  model.onDraftSave(next=>new Promise((resolve,reject)=>{
+    if(next.content.sample_decision==='member_files')confirmSample=()=>resolve(next);
+    else rejectClear=()=>reject(new Error('clear rejected'));
+  }));
+  fireEvent.click(await sampleCheckbox());
+  uploadSample();
+  await screen.findByText('Saving sample choice…');
+  fireEvent.click(screen.getByRole('checkbox',{name:'Select weekly/extra.csv'}));
+  save();
+  await screen.findByText('Clearing the sample choice for your saved files…');
+  await act(async()=>confirmSample());
+  expect(rejectClear).toBeTypeOf('function');
+  expect(model.writes).toHaveLength(3);
+  expect(model.drafts.get(a)?.content.sample_object_indices).toEqual([0]);
+  expect(screen.queryByText(sampleSuccess)).toBeNull();
+  expect(sampleNext().disabled).toBe(true);
+  expect(samplesBlocked()).toBe('true');
+  await act(async()=>rejectClear());
+  await retryClear();
+
+  const reads=model.draftReads;
+  fireEvent.click(screen.getByRole('button',{name:'Retry draft read'}));
+  await waitFor(()=>expect(model.draftReads).toBeGreaterThan(reads));
+  expect((await sampleCheckbox()).checked).toBe(false);
+  fireEvent.change(connectionPicker(),{target:{value:otherConnection.id}});
+  expect(connectionPicker().value).toBe(otherConnection.id);
+  expect(samplesBlocked()).toBe('true');
+  fireEvent.change(connectionPicker(),{target:{value:guidedConnection.id}});
+  expect((await sampleCheckbox()).checked).toBe(false);
+  expect(screen.queryByText(sampleSuccess)).toBeNull();
+  expect(sampleNext().disabled).toBe(true);
+  expect(samplesBlocked()).toBe('true');
+  expect(model.writes).toHaveLength(3);
+
+  cleanup();
+  resetSellerListingDraftOwnerForTests();
+  mount(true,true,true);
+  expect((await sampleCheckbox()).checked).toBe(false);
+  expect(screen.queryByText(sampleSuccess)).toBeNull();
+  expect(sampleNext().disabled).toBe(true);
+  expect(samplesBlocked()).toBe('true');
+  expect(model.writes).toHaveLength(3);
+
+  model.onDraftSave(undefined);
+  fireEvent.click(await retryClear());
+  await waitFor(()=>expect(sampleNext().disabled).toBe(false));
+  expect(samplesBlocked()).toBe('false');
+  expect(model.writes).toHaveLength(4);
+  expect(model.writes[3]).toMatchObject({expected_version:2,content:{sample_decision:'none',sample_object_indices:[]}});
+  expect(model.drafts.get(a)?.content.sample_object_indices).toEqual([]);
 });
 
 it('saves an uncontended first selection with an explicit null current-draft precondition',async()=>{
