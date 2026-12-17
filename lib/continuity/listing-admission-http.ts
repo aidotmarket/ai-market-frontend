@@ -1,4 +1,4 @@
-import type { CheckpointOptions } from './checkpoint';
+import { scopeMatches, type CheckpointOptions } from './checkpoint';
 import type { ListingScope } from './listing';
 
 export type ListingInitialGrant = Extract<ReturnType<CheckpointOptions['authorization']>, { status: 'active' }>
@@ -11,6 +11,8 @@ const uuid4 = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{
 const hex = /^[a-f0-9]{64}$/;
 const lifetime = 60 * 60 * 1000;
 const requestTimeout = 10_000;
+const maxJsonBytes = 4096;
+type ReadbackSelector = Readonly<{ flowId: string; listingId: string; destination: string }>;
 
 export function httpsOrigin(value: string) {
   try {
@@ -34,9 +36,7 @@ function matches(value: unknown, pattern: RegExp): value is string {
   return typeof value === 'string' && pattern.test(value) && !value.endsWith('\n') && !value.endsWith('\r');
 }
 
-function parseDelivery(value: unknown, selector: ListingAdmissionSelector) {
-  if (!exact(value, ['operation', 'authorization', 'key']) || value.operation !== 'start') return;
-  const { authorization: grant, key } = value;
+function parseGrant(grant: unknown, selector: Pick<ListingAdmissionSelector, 'listingId' | 'destination'>) {
   if (!exact(grant, ['status', 'scope', 'credential', 'accountId', 'sessionGeneration', 'startedAt', 'expiresAt', 'minimumRevision'])
     || grant.status !== 'active' || grant.accountId !== null || grant.minimumRevision !== 0
     || !matches(grant.credential, hex) || !integer(grant.startedAt) || !integer(grant.expiresAt)
@@ -44,14 +44,21 @@ function parseDelivery(value: unknown, selector: ListingAdmissionSelector) {
   const { scope } = grant;
   if (!exact(scope, ['kind', 'visitId', 'generation', 'flowId', 'resourceId', 'destination'])
     || scope.kind !== 'listing' || !matches(scope.visitId, hex) || scope.generation !== '1' || grant.sessionGeneration !== scope.generation
-    || !matches(scope.flowId, uuid4) || scope.resourceId !== selector.listingId || scope.destination !== selector.destination
-    || !Array.isArray(key) || key.length !== 32 || !key.every(byte => integer(byte) && byte <= 255)) return;
-  const serverKey = Uint8Array.from(key);
-  key.fill(0);
-  return { grant: Object.freeze({ ...grant, scope: Object.freeze(scope) }) as ListingInitialGrant, key: serverKey };
+    || !matches(scope.flowId, uuid4) || scope.resourceId !== selector.listingId || scope.destination !== selector.destination) return;
+  return Object.freeze({ ...grant, scope: Object.freeze(scope) }) as ListingInitialGrant;
 }
 
-async function post(fetcher: typeof fetch, url: string, signal: AbortSignal, selector?: ListingAdmissionSelector) {
+function parseKey(key: unknown) {
+  if (!Array.isArray(key) || key.length !== 32 || !key.every(byte => integer(byte) && byte <= 255)) return;
+  const serverKey = Uint8Array.from(key);
+  key.fill(0);
+  return serverKey;
+}
+
+async function post(fetcher: typeof fetch, url: string, signal: AbortSignal,
+  selector?: ListingAdmissionSelector | ReadbackSelector, credential?: string) {
+  const body = selector && JSON.stringify(selector);
+  if (body && new TextEncoder().encode(body).length > maxJsonBytes) return;
   const response = await fetcher(url, {
     method: 'POST',
     mode: 'cors',
@@ -60,29 +67,36 @@ async function post(fetcher: typeof fetch, url: string, signal: AbortSignal, sel
     cache: 'no-store',
     referrerPolicy: 'no-referrer',
     signal,
-    ...(selector && { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(selector) }),
+    ...(body && {
+      headers: { 'Content-Type': 'application/json', ...(credential && { 'X-Listing-Flow-Grant': credential }) },
+      body,
+    }),
   });
   if (signal.aborted) {
     void response.body?.cancel().catch(() => undefined);
     signal.throwIfAborted();
   }
-  if (response.redirected || response.url !== url || response.headers.get('cache-control') !== 'no-store') return;
+  if (response.redirected || response.url !== url || response.headers.get('cache-control') !== 'no-store') {
+    void response.body?.cancel().catch(() => undefined);
+    return;
+  }
   return response;
 }
 
-async function boundedRequest<T>(run: (signal: AbortSignal) => Promise<T>) {
+async function boundedRequest<T>(run: (signal: AbortSignal) => Promise<T>, parent?: AbortSignal) {
   const controller = new AbortController();
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const expired = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => {
-      controller.abort();
-      reject(controller.signal.reason);
-    }, requestTimeout);
+  const abort = () => controller.abort();
+  const canceled = new Promise<never>((_, reject) => {
+    controller.signal.addEventListener('abort', () => reject(controller.signal.reason), { once: true });
   });
+  parent?.addEventListener('abort', abort, { once: true });
+  const timer = setTimeout(abort, requestTimeout);
   try {
-    return await Promise.race([run(controller.signal), expired]);
+    if (parent?.aborted) abort();
+    return await Promise.race([canceled, controller.signal.aborted ? canceled : run(controller.signal)]);
   } finally {
     clearTimeout(timer);
+    parent?.removeEventListener('abort', abort);
   }
 }
 
@@ -94,17 +108,26 @@ export function bootstrapListingVisit(fetcher: typeof fetch, origin: string) {
 }
 
 export function deliverListingCheckpoint(fetcher: typeof fetch, origin: string, selector: ListingAdmissionSelector) {
-  return boundedRequest(signal => receiveCheckpoint(fetcher, origin, selector, signal));
+  return boundedRequest(async signal => {
+    const value = await readJson(await post(fetcher, origin + '/listing-continuity/checkpoint', signal, selector), signal);
+    signal.throwIfAborted();
+    if (!exact(value, ['operation', 'authorization', 'key']) || value.operation !== 'start') return;
+    const grant = parseGrant(value.authorization, selector);
+    const key = grant && parseKey(value.key);
+    if (grant && key) return { grant, key };
+  });
 }
 
-async function receiveCheckpoint(fetcher: typeof fetch, origin: string, selector: ListingAdmissionSelector, signal: AbortSignal) {
-  const response = await post(fetcher, origin + '/listing-continuity/checkpoint', signal, selector);
+async function readJson(response: Response | undefined, signal: AbortSignal): Promise<unknown> {
   signal.throwIfAborted();
-  if (response?.status !== 200 || response.headers.get('content-type') !== 'application/json') return;
-  // The initial grant is small. Bound the bytes before parsing, including on a misconfigured origin.
+  if (response?.status !== 200 || response.headers.get('content-type') !== 'application/json') {
+    void response?.body?.cancel().catch(() => undefined);
+    return;
+  }
+  // Bound the bytes before parsing, including on a misconfigured origin.
   const reader = response.body?.getReader();
   if (!reader) return;
-  const buffer = new Uint8Array(4096);
+  const buffer = new Uint8Array(maxJsonBytes);
   let length = 0;
   const cancel = () => { void reader.cancel().catch(() => undefined); };
   signal.addEventListener('abort', cancel, { once: true });
@@ -112,7 +135,7 @@ async function receiveCheckpoint(fetcher: typeof fetch, origin: string, selector
     for (;;) {
       const { done, value } = await reader.read();
       signal.throwIfAborted();
-      if (done) return parseDelivery(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(buffer.subarray(0, length))), selector);
+      if (done) return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(buffer.subarray(0, length)));
       if (length + value.length > buffer.length) {
         void reader.cancel().catch(() => undefined);
         return;
@@ -125,4 +148,37 @@ async function receiveCheckpoint(fetcher: typeof fetch, origin: string, selector
     buffer.fill(0);
     reader.releaseLock();
   }
+}
+
+export async function readListingClock(fetcher: typeof fetch, origin: string, parent: AbortSignal) {
+  if (!httpsOrigin(origin)) return;
+  try {
+    return await boundedRequest(async signal => {
+      const value = await readJson(await post(fetcher, origin + '/listing-continuity/clock', signal), signal);
+      if (exact(value, ['serverTime']) && integer(value.serverTime) && value.serverTime > 0) return value.serverTime;
+    }, parent);
+  } catch { /* Unavailable, including a refused or interrupted sample. */ }
+}
+
+export type ListingReadbackFence = Pick<ListingInitialGrant, 'scope' | 'startedAt' | 'expiresAt'>;
+
+export async function readListingCheckpoint(fetcher: typeof fetch, origin: string, operation: 'restore' | 'revalidate',
+  fence: ListingReadbackFence, credential: string, parent: AbortSignal) {
+  if (!httpsOrigin(origin) || !matches(credential, hex)) return;
+  const selector = { flowId: fence.scope.flowId, listingId: fence.scope.resourceId, destination: fence.scope.destination };
+  try {
+    return await boundedRequest(async signal => {
+      const value = await readJson(await post(fetcher, origin + '/listing-continuity/' + operation, signal, selector, credential), signal);
+      signal.throwIfAborted();
+      const fields = operation === 'restore' ? ['operation', 'authorization', 'serverTime', 'key'] : ['authorization', 'serverTime'];
+      if (!exact(value, fields) || (operation === 'restore' && value.operation !== 'restore') || !integer(value.serverTime)) return;
+      const grant = parseGrant(value.authorization, selector);
+      if (!grant || !scopeMatches(grant.scope, fence.scope) || grant.credential !== credential
+        || grant.startedAt !== fence.startedAt || grant.expiresAt > fence.expiresAt
+        || value.serverTime < grant.startedAt || value.serverTime >= grant.expiresAt) return;
+      const key = operation === 'restore' ? parseKey(value.key) : undefined;
+      if (operation === 'restore' && !key) return;
+      return { serverTime: value.serverTime, grant, key };
+    }, parent);
+  } catch { /* A generic refusal conveys no authoritative retirement. */ }
 }

@@ -67,6 +67,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
   const copy = resources.listingRecovery;
   const destination = `/listings/${encodeURIComponent(listingSlug)}`;
   const admissionInput = useContext(ListingAdmissionInput);
+  const observeResource = admissionInput?.observeResource;
   const resource = { listingId, destination };
   const initialEditable = visible && admissionInput?.canEdit(resource);
   const entry = visible ? admissionInput?.entry : undefined;
@@ -85,6 +86,10 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
     canStageSeller: (question: string) => boolean;
     sendSeller: (copy: ListingQuestionResources, expectedText: string, ordinal?: number, sourceRevision?: number) => void;
   }>(null);
+
+  useLayoutEffect(() => {
+    observeResource?.({ listingId, destination });
+  }, [observeResource, listingId, destination]);
 
   useLayoutEffect(() => {
     const bindingIsCurrent = () => {

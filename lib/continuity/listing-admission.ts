@@ -5,10 +5,12 @@ import { authSessionOwner, subscribeAuthSessionOwner } from '@/lib/auth-session-
 import { LISTING_UUID } from '@/lib/listing-http-status';
 import { validateListingRedirect } from '@/lib/redirect';
 import { useAuthStore } from '@/store/auth';
-import { clearRetiredCheckpoint, openCheckpoint, scopeMatches } from './checkpoint';
-import type { ListingAdmission } from './listing';
-import { bootstrapListingVisit, canonicalUUID, deliverListingCheckpoint, httpsOrigin,
-  type ListingAdmissionSelector, type ListingInitialGrant } from './listing-admission-http';
+import { clearRetiredCheckpoint, openCheckpoint, readRestoreCredential, scopeMatches } from './checkpoint';
+import type { ListingAdmission, ListingScope } from './listing';
+import { encodeListingDiscovery, LISTING_TAB_FENCE, readListingDiscovery, type ListingDiscovery } from './listing-admission-discovery';
+import { bootstrapListingVisit, canonicalUUID, deliverListingCheckpoint, httpsOrigin, readListingCheckpoint, readListingClock,
+  type ListingAdmissionSelector, type ListingInitialGrant, type ListingReadbackFence } from './listing-admission-http';
+import { createListingServerClock, type ListingClockBounds } from './listing-server-clock';
 
 type Resource = Pick<ListingAdmissionSelector, 'listingId' | 'destination'>;
 type Origin = Resource & Readonly<{ document: Document; authOwner: number }>;
@@ -25,8 +27,17 @@ export type ListingAdmissionDependencies = {
   canStart: (origin: Origin) => boolean;
   /** Independently check the exact grant, current resource, visit and document. Report unavailable on uncertainty. */
   revalidate: (origin: Origin, grant: ListingInitialGrant, signal: AbortSignal) => Promise<ListingInitialGrant | RetiredGrant | undefined>;
+  canRestore?: (origin: Origin, scope: ListingScope) => boolean;
+  restore?: (origin: Origin, fence: ListingReadbackFence, credential: string, signal: AbortSignal)
+    => Promise<{ grant: ListingInitialGrant; key: Uint8Array } | undefined>;
+  clock?: {
+    refresh: (signal: AbortSignal) => Promise<boolean>;
+    invalidate: () => void;
+    remaining: () => number;
+  };
   /** Synchronously verify freshness of a published decision before every checkpoint or stream operation. */
   isCurrent: (origin: Origin, grant: ListingInitialGrant) => boolean;
+  /** Notify synchronously when owner, resource, grant or clock assurance may change. Return a cleanup function. */
   subscribe: (invalidate: () => void) => () => void;
   /** Source-mapped transport. The owner fences writer generation and revisions on the server. */
   stream: (origin: Origin, grant: ListingInitialGrant, ...args: Parameters<Stream>) => ReturnType<Stream>;
@@ -42,6 +53,7 @@ type AuthorityWatch = { unsubscribe?: () => void };
 export const ListingAdmissionInput = createContext<{
   canEdit: (resource: Resource) => boolean;
   edit: (resource: Resource, question: string) => void;
+  observeResource: (resource: Resource) => void;
   entry?: Entry;
 } | null>(null);
 export type ListingAdmissionProvider = {
@@ -50,9 +62,9 @@ export type ListingAdmissionProvider = {
   canEdit: (resource: Resource) => boolean;
   edit: (resource: Resource, question: string) => void;
   observeRoute: () => void;
+  observeResource: (resource: Resource) => void;
 };
 
-const TAB_FENCE = 'ai-market:listing-admission:v1';
 const VISIT_FENCE = 'ai-market:listing-visit-bootstrap:v1';
 const EMPTY: View = Object.freeze({});
 const CLOSED: View = Object.freeze({ closed: true });
@@ -64,6 +76,58 @@ export function settledAnonymousListingOwner(auth: ReturnType<typeof useAuthStor
   return auth.hydrated && !auth.isLoading && !auth.isAuthenticated && !auth.user && !auth.token && !auth.pendingTwoFactor;
 }
 
+export type HttpListingAdmissionDependencies = Omit<ListingAdmissionDependencies,
+  'deployment' | 'now' | 'clock' | 'revalidate' | 'restore' | 'canRestore'> & {
+  deployment: ListingAdmissionDependencies['deployment'] & { clock: ListingClockBounds };
+  canRestore: NonNullable<ListingAdmissionDependencies['canRestore']>;
+};
+
+/** Dormant #1546 adapter. The caller supplies the independent owner and writer decisions. */
+export function createHttpListingAdmissionProvider(document: Document, deps: HttpListingAdmissionDependencies) {
+  const win = document.defaultView;
+  const { apiOrigin, marketplaceOrigin, clock: bounds } = deps.deployment;
+  const clock = bounds && createListingServerClock(bounds, () => ({
+    monotonic: win!.performance.now(), wall: win!.Date.now(),
+  }));
+  const enabled = !!(clock?.valid && win && httpsOrigin(apiOrigin) && httpsOrigin(marketplaceOrigin)
+    && typeof win.fetch === 'function' && typeof win.performance?.now === 'function'
+    && typeof deps.canRestore === 'function');
+  const fetcher: typeof fetch = (input, init) => win!.fetch(input, init);
+
+  async function read(operation: 'revalidate' | 'restore', fence: ListingReadbackFence, credential: string, signal: AbortSignal) {
+    const accept = enabled && !signal.aborted && clock.begin();
+    if (!accept) return;
+    const result = await readListingCheckpoint(fetcher, apiOrigin, operation, fence, credential, signal);
+    if (!result) return;
+    if (!signal.aborted && accept(result.serverTime)) return result;
+    result.key?.fill(0);
+  }
+
+  return createListingAdmissionProvider(document, {
+    ...deps,
+    canStart: origin => enabled && deps.canStart(origin),
+    canRestore: (origin, scope) => enabled && deps.canRestore(origin, scope),
+    now: () => enabled ? clock.now() : undefined,
+    clock: {
+      async refresh(signal) {
+        const accept = enabled && !signal.aborted && clock.begin();
+        if (!accept) return false;
+        const serverTime = await readListingClock(fetcher, apiOrigin, signal);
+        return serverTime !== undefined && !signal.aborted && accept(serverTime);
+      },
+      invalidate: () => clock?.invalidate(),
+      remaining: () => clock?.remaining() ?? 0,
+    },
+    async revalidate(_origin, grant, signal) {
+      return (await read('revalidate', grant, grant.credential, signal))?.grant;
+    },
+    async restore(_origin, fence, credential, signal) {
+      const restored = await read('restore', fence, credential, signal);
+      if (restored?.key) return { grant: restored.grant, key: restored.key };
+    },
+  });
+}
+
 export function createListingAdmissionProvider(document: Document, deps: ListingAdmissionDependencies): ListingAdmissionProvider {
   const existing = providers.get(document);
   if (existing) return existing;
@@ -71,6 +135,9 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
   const deployment = deps.deployment;
   const api = deployment?.apiOrigin;
   const market = deployment?.marketplaceOrigin;
+  const initialPath = win?.location.pathname;
+  const initialOwner = authSessionOwner();
+  let bootPathCurrent = true;
   const listeners = new Set<() => void>();
   let view = EMPTY;
   let origin: Origin | undefined;
@@ -90,6 +157,9 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
   let delivering = false;
   let stopWatching: (() => void) | undefined;
   let authority: AuthorityWatch | undefined;
+  let discovery: ListingDiscovery | undefined;
+  let fenceRaw: string | undefined;
+  let restoringDocument = false;
 
   function publish(next: View) {
     view = next;
@@ -107,7 +177,12 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
   }
 
   function publishEntry() {
-    publish(entry && isVisible() ? { entry, ...(stopped && { closed: true }) } : CLOSED);
+    publish(entry && isVisible() && origin && eligibleToStart(origin) ? { entry, ...(stopped && { closed: true }) } : CLOSED);
+  }
+
+  function eligibleToStart(expected: Origin) {
+    try { return bindingIsCurrent(expected) && deps.canStart(expected) === true; }
+    catch { return false; }
   }
 
   function time(advanceClock = true) {
@@ -118,7 +193,7 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
         return value;
       }
     } catch { /* The clock owner is unavailable. */ }
-    if (advanceClock) clockFailed = true;
+    if (advanceClock && !deps.clock) clockFailed = true;
     return undefined;
   }
 
@@ -131,6 +206,10 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
 
   function suspend() {
     withdraw();
+    if (deps.clock) {
+      clearTimeout(timer);
+      deps.clock.invalidate();
+    }
     publish(CLOSED);
   }
 
@@ -143,10 +222,11 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
   }
 
   function stop(retainInput = false) {
-    const keep = retainInput && origin && bindingIsCurrent(origin);
+    const keep = retainInput && origin && eligibleToStart(origin);
     if (stopped) {
       if (entry && !keep) {
         entry = undefined;
+        unwatchAuthority();
         stopWatching?.();
         publish(CLOSED);
       }
@@ -155,12 +235,15 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
     stopped = true;
     withdraw();
     clearTimeout(timer);
+    deps.clock?.invalidate();
     key?.fill(0);
     key = undefined;
     issued = undefined;
     entry = keep && entry ? { ...entry, pending: false } : undefined;
-    unwatchAuthority();
-    if (!entry) stopWatching?.();
+    if (!entry) {
+      unwatchAuthority();
+      stopWatching?.();
+    }
     publishEntry();
     abandon();
   }
@@ -176,24 +259,32 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
   function scheduleExpiry(grant: ListingInitialGrant, now: number) {
     clearTimeout(timer);
     timer = setTimeout(() => {
+      if (!origin || !bindingIsCurrent(origin)) return stop();
       const observed = time();
-      if (observed !== undefined && observed < deadline) return scheduleExpiry(grant, observed);
+      if (observed !== undefined && observed < deadline && (!deps.clock || deps.clock.remaining() > 0)) {
+        return scheduleExpiry(grant, observed);
+      }
+      if (deps.clock && (observed === undefined || observed < deadline) && origin && sealed) {
+        suspend();
+        return void resume(origin);
+      }
       if (observed !== undefined) clearSlot(grant, 'expired');
       stop(!sealed);
-    }, Math.max(0, deadline - now));
+    }, Math.max(0, Math.min(deadline - now, deps.clock?.remaining() ?? Infinity)));
   }
 
   function currentGrant(expected: Origin, binding: ListingInitialGrant) {
     const now = time();
     if (stopped || !isVisible() || !bindingIsCurrent(expected) || now === undefined || now < binding.startedAt || now >= deadline
-      || !decision || decision.credential !== binding.credential || !scopeMatches(decision.scope, binding.scope)) return;
+      || !decision || decision.credential !== binding.credential || !scopeMatches(decision.scope, binding.scope)
+      || (restoringDocument && !canRestore(expected, binding.scope))) return;
     try {
       if (deps.isCurrent(expected, decision) === true) return decision;
     } catch { /* The grant owner is unavailable. */ }
   }
 
   async function authorize(expected: Origin, grant: ListingInitialGrant, controller: AbortController) {
-    const checked = await deps.revalidate(expected, grant, controller.signal);
+    const checked = await deps.revalidate(expected, { ...grant, expiresAt: deadline, minimumRevision }, controller.signal);
     if (request !== controller || controller.signal.aborted || stopped || !isVisible() || !bindingIsCurrent(expected)
       || !checked || checked.credential !== grant.credential || !scopeMatches(checked.scope, grant.scope)
       || checked.accountId !== null || checked.sessionGeneration !== grant.sessionGeneration
@@ -207,6 +298,7 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
     if (checked.status !== 'active' || now === undefined || now < grant.startedAt || !Number.isSafeInteger(checked.expiresAt)
       || checked.expiresAt <= now || checked.expiresAt > deadline || !Number.isSafeInteger(checked.minimumRevision)
       || checked.minimumRevision < minimumRevision || (!sealed && checked.minimumRevision !== 0)) return false;
+    if (sealed && discovery && checked.expiresAt < deadline && !remember({ ...discovery, expiresAt: checked.expiresAt })) return false;
     deadline = checked.expiresAt;
     minimumRevision = checked.minimumRevision;
     decision = Object.freeze({ ...grant, expiresAt: deadline, minimumRevision });
@@ -227,9 +319,14 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
         scope: grant.scope,
         storage: win!.sessionStorage,
         now: () => time() ?? latestTime,
+        authorizationTime: () => time(),
         authorization(scope, credential) {
-          return request === publication && credential === grant.credential && scopeMatches(scope, grant.scope)
-            ? currentGrant(expected, grant) ?? { status: 'unavailable' } : { status: 'unavailable' };
+          if (request !== publication || credential !== grant.credential || !scopeMatches(scope, grant.scope)) {
+            return { status: 'unavailable' };
+          }
+          const current = currentGrant(expected, grant);
+          if (!current) return { status: 'unavailable' };
+          return restoringDocument ? { ...current, minimumRevision: Math.max(1, current.minimumRevision) } : current;
         },
       },
       async streamQuestion(question, locale, signal) {
@@ -252,18 +349,92 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
   }
 
   function stillStarting(expected: Origin, advanceClock = true) {
-    try {
-      return !stopped && bindingIsCurrent(expected) && time(advanceClock) !== undefined && deps.canStart(expected) === true;
-    } catch {
-      return false;
-    }
+    return !stopped && eligibleToStart(expected) && time(advanceClock) !== undefined;
   }
 
   function capable() {
-    return !!win && httpsOrigin(api) && httpsOrigin(market) && typeof win.navigator.locks?.request === 'function'
-      && typeof win.fetch === 'function' && typeof win.crypto?.randomUUID === 'function'
+    return !!win && httpsOrigin(api) && httpsOrigin(market) && typeof win.fetch === 'function'
       && typeof deps.revalidate === 'function' && typeof deps.isCurrent === 'function'
       && typeof deps.stream === 'function' && typeof deps.abandon === 'function' && typeof deps.subscribe === 'function';
+  }
+
+  function remember(next: ListingDiscovery) {
+    try {
+      if (win!.sessionStorage.getItem(LISTING_TAB_FENCE) !== fenceRaw) return false;
+      const raw = encodeListingDiscovery(next);
+      win!.sessionStorage.setItem(LISTING_TAB_FENCE, raw);
+      fenceRaw = raw;
+      discovery = next;
+      return true;
+    } catch { return false; }
+  }
+
+  function canRestore(expected: Origin, scope: ListingScope) {
+    try { return bindingIsCurrent(expected) && deps.canRestore?.(expected, scope) === true; }
+    catch { return false; }
+  }
+
+  function readbackFailed() {
+    withdraw();
+    if (deps.clock && sealed) {
+      key?.fill(0);
+      key = undefined;
+      issued = undefined;
+    }
+  }
+
+  async function restore(expected: Origin, fence: ListingDiscovery) {
+    if (!deps.restore || !canRestore(expected, fence.scope) || !win) return;
+    const controller = new AbortController();
+    request = controller;
+    let material: Uint8Array | undefined;
+    try {
+      const storage = win.sessionStorage;
+      if (storage.getItem(LISTING_TAB_FENCE) !== fenceRaw) return;
+      const candidate = readRestoreCredential(storage, fence.scope);
+      if (candidate.status !== 'found') return;
+      const result = await deps.restore(expected, fence, candidate.credential, controller.signal);
+      if (!result) return;
+      material = result.key;
+      const grant = result.grant;
+      if (request !== controller || controller.signal.aborted || stopped || !isVisible() || !canRestore(expected, fence.scope)
+        || storage.getItem(LISTING_TAB_FENCE) !== fenceRaw || grant.status !== 'active' || grant.accountId !== null
+        || !scopeMatches(grant.scope, fence.scope) || grant.sessionGeneration !== fence.scope.generation
+        || grant.credential !== candidate.credential || grant.startedAt !== fence.startedAt
+        || !Number.isSafeInteger(grant.expiresAt) || grant.expiresAt > fence.expiresAt
+        || !Number.isSafeInteger(grant.minimumRevision) || grant.minimumRevision < minimumRevision) return;
+      const now = time();
+      if (now === undefined || now < grant.startedAt || now >= grant.expiresAt) return;
+      deadline = grant.expiresAt;
+      decision = grant;
+      const admission = admissionFor(expected, grant, material);
+      const opened = openCheckpoint(admission.options, 'restore', grant.credential, material);
+      if (opened.status !== 'ready') return;
+      try {
+        const checked = opened.checkpoint.read();
+        if (checked.status !== 'active' || checked.snapshot.kind !== 'listing' || checked.snapshot.accountId !== null
+          || checked.snapshot.revision < 1 || !currentGrant(expected, grant)) return;
+        if (deadline < fence.expiresAt && !remember({ ...fence, expiresAt: deadline })) return;
+      } finally {
+        opened.checkpoint.release();
+      }
+      minimumRevision = grant.minimumRevision;
+      issued = grant;
+      key = material;
+      material = undefined;
+      scheduleExpiry(grant, now);
+      publish({ admission });
+    } catch { /* Missing, crossed and unresolved restores withhold the checkpoint. */ }
+    finally {
+      material?.fill(0);
+      if (request === controller && !issued) readbackFailed();
+    }
+  }
+
+  function resume(expected: Origin) {
+    if (stopped || !isVisible() || !bindingIsCurrent(expected)) return;
+    if (issued && key) return revalidate(expected);
+    if (discovery) return restore(expected, discovery);
   }
 
   async function revalidate(expected: Origin) {
@@ -283,7 +454,10 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
         if (created.status !== 'ready') return stop(true);
         try {
           const saved = created.checkpoint.accept({ type: 'edit-question', question: entry.question });
-          if (saved.status !== 'accepted' || !currentGrant(expected, grant)) return stop(true);
+          if (saved.status !== 'accepted' || saved.snapshot.revision < 1 || !currentGrant(expected, grant)
+            || !selector || !remember({ admission: selector, scope: grant.scope, startedAt: grant.startedAt, expiresAt: deadline })) {
+            return stop(true);
+          }
           sealed = true;
           entry = undefined;
         } finally {
@@ -291,12 +465,12 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
         }
       }
       if (authorized && key) publish({ admission: admissionFor(expected, grant, key) });
-      else withdraw();
+      else readbackFailed();
     } catch {
       if (request === controller) {
         if (!bindingIsCurrent(expected)) return stop();
         if (!isVisible()) return suspend();
-        if (sealed) withdraw();
+        if (sealed) readbackFailed();
         else stop(true);
       }
     }
@@ -305,14 +479,24 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
   async function start(expected: Origin) {
     try {
       watch(expected);
-      if (!watchAuthority() || !stillStarting(expected) || !win) return stop(true);
+      if (!watchAuthority()) return stop();
+      if (stopped || !eligibleToStart(expected) || !win) return stop(true);
       publishEntry();
+      if (deps.clock) {
+        const controller = new AbortController();
+        request = controller;
+        const ready = await deps.clock.refresh(controller.signal);
+        if (stopped) return;
+        if (request !== controller || !ready || !stillStarting(expected)) return stop(true);
+        request = undefined;
+      }
+      if (!stillStarting(expected)) return stop(true);
 
       const fetcher = win.fetch.bind(win);
       const tabStorage = win.sessionStorage;
       const sharedStorage = win.localStorage;
       const delivered = await win.navigator.locks.request(VISIT_FENCE, async () => {
-        if (!stillStarting(expected) || tabStorage.getItem(TAB_FENCE) !== null || sharedStorage.getItem(VISIT_FENCE) !== null) return;
+        if (!stillStarting(expected) || tabStorage.getItem(LISTING_TAB_FENCE) !== null || sharedStorage.getItem(VISIT_FENCE) !== null) return;
         // Hold the origin-wide lock until Set-Cookie processing and this admission have settled.
         // Leave the marker if the bootstrap acknowledgement is uncertain, even across a crash.
         sharedStorage.setItem(VISIT_FENCE, 'pending');
@@ -333,7 +517,9 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
           admissionId: win.crypto.randomUUID(), listingId: expected.listingId, destination: expected.destination,
         });
         // A non-bearer selector lets a trusted owner discover the exact old action after reload.
-        tabStorage.setItem(TAB_FENCE, JSON.stringify(candidate));
+        const raw = JSON.stringify(candidate);
+        tabStorage.setItem(LISTING_TAB_FENCE, raw);
+        fenceRaw = raw;
         selector = candidate;
         delivering = true;
         try {
@@ -351,8 +537,8 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
       ({ key, grant: issued } = delivered);
       deadline = issued.expiresAt;
       const now = time();
-      if (now === undefined || now < issued.startedAt || now >= deadline) return stop(true);
-      scheduleExpiry(issued, now);
+      if (now !== undefined && ((!deps.clock && now < issued.startedAt) || now >= deadline)) return stop(true);
+      if (!deps.clock && now === undefined) return stop(true);
       await revalidate(expected);
     } catch {
       stop(true);
@@ -360,15 +546,20 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
   }
 
   function observeRoute() {
+    if (win?.location.pathname !== initialPath) bootPathCurrent = false;
     if (origin && !bindingIsCurrent(origin)) stop();
   }
 
   function invalidate(expected: Origin) {
-    if (stopped) return;
+    if (stopped) {
+      if (entry && !eligibleToStart(expected)) stop();
+      return;
+    }
     if (!bindingIsCurrent(expected)) return stop();
     if (!sealed) return stop(true);
     suspend();
-    void revalidate(expected);
+    // Install and verify the owner subscription before making a new request.
+    if (authority?.unsubscribe) void resume(expected);
   }
 
   function releaseAuthority(unsubscribe?: () => void) {
@@ -407,8 +598,11 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
     const visibility = () => {
       if (!bindingIsCurrent(expected)) return stop();
       if (!isVisible()) return suspend();
-      if (entry) publishEntry();
-      if (!request) void revalidate(expected);
+      if (entry) {
+        if (!eligibleToStart(expected)) return stop();
+        publishEntry();
+      }
+      if (!request) void resume(expected);
     };
     const stopAuth = useAuthStore.subscribe(() => {
       // Auth changes while hidden still retire the original owner.
@@ -417,7 +611,7 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
     const stopOwner = subscribeAuthSessionOwner(() => stop());
     const focus = (event: Event) => {
       if (event.target !== win) return;
-      if (sealed && (!request || decision)) invalidate(expected);
+      if (sealed && (deps.clock || !request || decision)) invalidate(expected);
       else observeRoute();
     };
     const pageshow = (event: PageTransitionEvent) => { if (event.persisted) retire(); };
@@ -439,16 +633,45 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
 
   function retire() { stop(); }
 
+  function validResource(resource: Resource) {
+    return resource.listingId.length === 36 && canonicalUUID.test(resource.listingId)
+      && !!resource.destination && !/[?#]/.test(resource.destination)
+      && validateListingRedirect(resource.destination) === resource.destination
+      && !LISTING_UUID.test(resource.destination.slice('/listings/'.length))
+      && !resource.destination.toLowerCase().endsWith('.md');
+  }
+
+  function observeResource(resource: Resource) {
+    observeRoute();
+    if (origin || stopped || !deps.restore || !capable() || !bootPathCurrent || initialPath !== resource.destination
+      || !validResource(resource)) return;
+    const expected = Object.freeze({ ...resource, document, authOwner: initialOwner });
+    if (!bindingIsCurrent(expected)) return;
+    try {
+      const raw = win!.sessionStorage.getItem(LISTING_TAB_FENCE);
+      const found = readListingDiscovery(raw);
+      if (!raw || !found || found.scope.resourceId !== resource.listingId || found.scope.destination !== resource.destination) return;
+      origin = expected;
+      discovery = found;
+      fenceRaw = raw;
+      restoringDocument = true;
+      sealed = true;
+      watch(expected);
+      if (!watchAuthority()) return stop();
+      publish(CLOSED);
+      void resume(expected);
+    } catch { stop(); }
+  }
+
   function canEdit(resource: Resource) {
-    if (stopped || sealed || (authority && !authority.unsubscribe) || !isVisible()
-      || !canonicalUUID.test(resource.listingId) || resource.listingId.length !== 36
-      || !resource.destination || /[?#]/.test(resource.destination)
-      || validateListingRedirect(resource.destination) !== resource.destination
-      || LISTING_UUID.test(resource.destination.slice('/listings/'.length))
-      || resource.destination.toLowerCase().endsWith('.md')
+    if (stopped || sealed || (authority && !authority.unsubscribe) || !isVisible() || !validResource(resource)
       || (origin && (origin.listingId !== resource.listingId || origin.destination !== resource.destination))) return false;
+    if (!capable() || typeof win!.navigator.locks?.request !== 'function' || typeof win!.crypto?.randomUUID !== 'function') return false;
+    try {
+      if (!origin && deps.restore && win!.sessionStorage.getItem(LISTING_TAB_FENCE) !== null) return false;
+    } catch { return false; }
     const expected = origin ?? { ...resource, document, authOwner: authSessionOwner() };
-    return capable() && stillStarting(expected, false);
+    return deps.clock ? eligibleToStart(expected) : stillStarting(expected, false);
   }
 
   const provider: ListingAdmissionProvider = {
@@ -467,6 +690,7 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
     snapshot: () => view,
     canEdit,
     observeRoute,
+    observeResource,
     edit(resource, question) {
       observeRoute();
       if ((!origin && !question) || !canEdit(resource)) return;
