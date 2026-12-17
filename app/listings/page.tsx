@@ -12,7 +12,7 @@ export const metadata: Metadata = {
 };
 
 const interactiveParams = [
-  'q', 'data_type', 'listing_language', 'min_price', 'max_price',
+  'q', 'data_type', 'listing_language', 'min_price', 'max_price', 'sort',
   'per_page', 'offset', 'cursor',
 ];
 

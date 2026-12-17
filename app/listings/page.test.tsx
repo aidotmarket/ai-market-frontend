@@ -24,6 +24,9 @@ function mockPublicFeeds({ sitemapAvailable = true, hangingFeed }: { sitemapAvai
     }
     if (pathname === '/api/v1/public/listings') {
       const page = Number(searchParams.get('page'));
+      if (page > 3) {
+        return Response.json({ items: [], pagination: { page, has_prev: true, has_next: false } });
+      }
       return Response.json({
         items: page === 2 ? [
           { slug: 'non-public', title: 'Non-public Dataset' },
@@ -131,6 +134,14 @@ describe('/listings server HTML', () => {
     expect(lastPage).not.toContain('rel="next"');
   });
 
+  it('links back to the first directory page when the API returns an empty page', async () => {
+    mockPublicFeeds();
+    const html = await serverHtml({ page: '4', category: 'technology-web' });
+
+    expect(html).toContain('No listings on this page.');
+    expect(html).toMatch(/href="\/listings\?page=1"[^>]*>Go to the first page<\/a>/);
+  });
+
   it('keeps the interactive browse page available when sitemap visibility cannot be checked', async () => {
     const fetchMock = mockPublicFeeds({ sitemapAvailable: false });
     const browse = await serverHtml();
@@ -141,7 +152,7 @@ describe('/listings server HTML', () => {
     expect(directory).not.toContain('/listings/public-dataset');
   });
 
-  it.each([{ listing_language: 'es' }, { per_page: '12', offset: '12', cursor: 'old' }])(
+  it.each([{ sort: 'price-asc' }, { listing_language: 'es' }, { per_page: '12', offset: '12', cursor: 'old' }])(
     'keeps interactive browse for paged URLs with %o',
     async params => {
       const fetchMock = mockPublicFeeds();

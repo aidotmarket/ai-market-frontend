@@ -54,6 +54,9 @@ export default async function AllListingsIndex({ params }: { params: Marketplace
           <li key={value}><a href={browseHref(1, value)} className="underline">{name}</a></li>
         ))}
       </ul>
+      {listings.items.length === 0 && (
+        <p>No listings on this page. <a href={browseHref(1)} className="underline">Go to the first page</a></p>
+      )}
       {items.length > 0 && <ul className="list-inside list-disc sm:columns-2 lg:columns-3">
         {items.map(({ slug, title }) => (
           <li key={slug} className="break-inside-avoid py-0.5">
