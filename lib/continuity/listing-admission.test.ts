@@ -347,6 +347,119 @@ describe('HTTP listing replacement document', () => {
     expect(original.sessionStorage.entries.has(slot)).toBe(true);
   });
 
+  it.each(['revalidate', 'restore'] as const)('holds a shorter cutoff after a failed discovery write during %s', async operation => {
+    vi.useFakeTimers();
+    const original = await admit();
+    const t = operation === 'restore' ? httpTab(original.sessionStorage) : original;
+    const { sessionStorage } = t;
+    const oldFence = sessionStorage.entries.get(LISTING_TAB_FENCE);
+    const sealed = sessionStorage.entries.get(slot);
+    const shortened = { ...grant, expiresAt: now + 800 };
+    const failedWrite = vi.fn((name: string) => {
+      expect(name).toBe(LISTING_TAB_FENCE);
+      throw new Error('synthetic discovery write failure');
+    });
+    sessionStorage.setItem.mockImplementationOnce(failedWrite);
+    const publications = vi.fn(() => t.provider.snapshot());
+    t.provider.subscribe(publications);
+    t.fetch.mockResolvedValueOnce(readback(operation, shortened));
+    if (operation === 'restore') t.provider.observeResource(resource);
+    else t.invalidate();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(failedWrite).toHaveBeenCalledOnce();
+    expect(t.provider.snapshot()).toEqual({ closed: true });
+    expect(sessionStorage.entries.get(LISTING_TAB_FENCE)).toBe(oldFence);
+
+    t.win.dispatchEvent(new Event('focus'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(t.fetch.mock.lastCall![0]).toMatch(/\/restore$/);
+    expect(t.provider.snapshot()).toEqual({ closed: true });
+    expect(publications.mock.results.every(({ value }) => !value.admission)).toBe(true);
+    expect(sessionStorage.entries.get(LISTING_TAB_FENCE)).toBe(oldFence);
+    expect(sessionStorage.entries.get(slot)).toBe(sealed);
+
+    t.fetch.mockResolvedValueOnce(readback('restore', shortened));
+    t.win.dispatchEvent(new Event('focus'));
+    await flushUntil(() => !!t.provider.snapshot().admission);
+    const recovered = openAdmission(t.provider.snapshot().admission!);
+    expect(recovered.deadline()).toBe(shortened.expiresAt);
+    expect(recovered.read()).toMatchObject({ status: 'active', automaticSend: 'disarmed', snapshot: { revision: 1 } });
+    expect(JSON.parse(sessionStorage.entries.get(LISTING_TAB_FENCE)!).expiresAt).toBe(shortened.expiresAt);
+    expect(sessionStorage.entries.get(slot)).toBe(sealed);
+    expect(t.deps.stream).not.toHaveBeenCalled();
+    recovered.release();
+  });
+
+  it.each(['read', 'before write', 'after write'] as const)('withholds checkpoint results at the upper cutoff during %s', async operation => {
+    vi.useFakeTimers();
+    const original = httpTab();
+    const { fetch, provider, sessionStorage, time } = original;
+    const delayed = deferred<Response>();
+    const shortened = { ...grant, expiresAt: now + 3500 };
+    const roundTrip = 1500;
+    fetch.mockResolvedValueOnce(http(200, { serverTime: now }, 'clock'))
+      .mockResolvedValueOnce(http(204)).mockResolvedValueOnce(delivery()).mockReturnValueOnce(delayed.promise);
+    provider.edit(resource, 'Accepted before the cutoff');
+    await flushUntil(() => fetch.mock.calls.length === 4);
+    time.monotonic += roundTrip;
+    time.wall += roundTrip;
+    delayed.resolve(readback('revalidate', shortened, time.wall)); // The server samples at the end of the round trip.
+    await flushUntil(() => !!provider.snapshot().admission);
+    const admission = provider.snapshot().admission!;
+    const checkpoint = openAdmission(admission);
+    const untilCutoff = shortened.expiresAt - admission.options.now!();
+    expect(untilCutoff).toBeGreaterThan(0);
+    const moveToCutoff = () => {
+      time.monotonic += untilCutoff;
+      time.wall += untilCutoff;
+    };
+    const originalEntries = [...sessionStorage.entries];
+    const writeCount = sessionStorage.setItem.mock.calls.length;
+    const landed = operation === 'after write';
+    const question = 'Edit during the cutoff';
+    if (landed) {
+      const write = sessionStorage.setItem.getMockImplementation()!;
+      sessionStorage.setItem.mockImplementationOnce((name, value) => {
+        write(name, value);
+        moveToCutoff();
+      });
+    } else {
+      const read = sessionStorage.getItem.getMockImplementation()!;
+      sessionStorage.getItem.mockImplementationOnce(name => {
+        moveToCutoff();
+        return read(name);
+      });
+    }
+    const result = operation === 'read' ? checkpoint.read()
+      : checkpoint.accept({ type: 'edit-question', question });
+    expect(result).toEqual({ status: 'unavailable' });
+    expect(time.wall).toBeLessThan(shortened.expiresAt);
+    const sealedEntries = [...sessionStorage.entries];
+    if (!landed) expect(sealedEntries).toEqual(originalEntries);
+    await expect(admission.streamQuestion('Refused at the cutoff', 'en', new AbortController().signal))
+      .rejects.toThrow('Listing Q&A unavailable');
+    await vi.advanceTimersByTimeAsync(untilCutoff);
+    expect(provider.snapshot()).toEqual({ closed: true });
+    expect(checkpoint.read()).toEqual({ status: 'unavailable' });
+    expect(sessionStorage.setItem).toHaveBeenCalledTimes(writeCount + Number(landed));
+    expect(sessionStorage.removeItem).not.toHaveBeenCalled();
+    expect([...sessionStorage.entries]).toEqual(sealedEntries);
+    expect(original.deps.stream).not.toHaveBeenCalled();
+
+    const replacement = httpTab(sessionStorage);
+    replacement.time.wall = time.wall;
+    replacement.fetch.mockResolvedValueOnce(readback('restore', shortened, time.wall));
+    replacement.provider.observeResource(resource);
+    await flushUntil(() => !!replacement.provider.snapshot().admission);
+    const restored = openAdmission(replacement.provider.snapshot().admission!);
+    expect(restored.read()).toMatchObject({ status: 'active', automaticSend: 'disarmed',
+      snapshot: { revision: landed ? 2 : 1, draft: { question: landed ? question : 'Accepted before the cutoff' } } });
+    expect(sessionStorage.setItem).toHaveBeenCalledTimes(writeCount + Number(landed));
+    expect(replacement.deps.stream).not.toHaveBeenCalled();
+    restored.release();
+    checkpoint.release();
+  });
+
   it.each(['headers', 'body'] as const)('times out a restore waiting for %s and permits read-only retry', async phase => {
     vi.useFakeTimers();
     const original = await admit();
@@ -382,6 +495,45 @@ describe('HTTP listing replacement document', () => {
     t.invalidate();
     expect(t.provider.snapshot()).toEqual({ closed: true });
     waiting.resolve(http(200, { serverTime: now }, 'clock'));
+  });
+
+  it.each(['visible', 'hidden again', 'owner changed'] as const)('gives a hidden pre-admission clock sample one retry, then handles %s', async state => {
+    const t = httpTab();
+    const first = deferred<Response>();
+    const second = deferred<Response>();
+    t.fetch.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+    t.provider.edit(resource, 'Kept while hidden');
+    t.visible(false);
+    expect(t.fetch.mock.calls[0][1]!.signal!.aborted).toBe(true);
+    expect(t.provider.snapshot()).toEqual({ closed: true });
+    expect(t.sessionStorage.entries.size).toBe(0);
+    expect(t.win.localStorage.entries.size).toBe(0);
+    if (state === 'owner changed') {
+      advanceAuthSessionOwner(false);
+      advanceAuthSessionOwner(false);
+    }
+    t.visible(true);
+    if (state === 'hidden again') {
+      t.visible(false);
+      expect(t.fetch.mock.calls[1][1]!.signal!.aborted).toBe(true);
+      t.visible(true);
+    }
+    first.resolve(http(200, { serverTime: now }, 'clock'));
+    second.resolve(http(200, { serverTime: now }, 'clock'));
+    if (state === 'visible') {
+      await flushUntil(() => !!t.provider.snapshot().admission);
+      expect(t.fetch.mock.calls.map(([url]) => url.split('/').at(-1)))
+        .toEqual(['clock', 'clock', 'visit', 'checkpoint', 'revalidate']);
+    } else {
+      vi.useFakeTimers();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(t.fetch).toHaveBeenCalledTimes(state === 'hidden again' ? 2 : 1);
+      expect(t.sessionStorage.entries.size).toBe(0);
+      expect(t.provider.snapshot()).toEqual(state === 'hidden again' ? {
+        entry: { ...resource, question: 'Kept while hidden', pending: false }, closed: true,
+      } : { closed: true });
+    }
+    expect(t.deps.stream).not.toHaveBeenCalled();
   });
 
   it('requires explicit usable deployment bounds before admitting or restoring', () => {

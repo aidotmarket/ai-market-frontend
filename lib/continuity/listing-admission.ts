@@ -21,7 +21,8 @@ type RetiredGrant = Pick<ListingInitialGrant, 'scope' | 'credential' | 'startedA
 export type ListingAdmissionDependencies = {
   /** Exact origins supplied by trusted deployment configuration. */
   deployment: Readonly<{ marketplaceOrigin: string; apiOrigin: string }>;
-  /** Conservative server epoch time, advanced by a trusted monotonic clock. Uncertainty returns undefined. */
+  /** Server epoch time, advanced by a trusted monotonic clock. Uncertainty returns undefined.
+   * With a clock sampler, this is an upper bound and cannot authorize retirement. */
   now: () => number | undefined;
   /** Current anonymous document/resource authority, including admission eligibility after replacement. */
   canStart: (origin: Origin) => boolean;
@@ -160,6 +161,8 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
   let discovery: ListingDiscovery | undefined;
   let fenceRaw: string | undefined;
   let restoringDocument = false;
+  let samplingClock = false;
+  let clockRetry: 'available' | 'pending' | 'used' = 'available';
 
   function publish(next: View) {
     view = next;
@@ -268,7 +271,8 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
         suspend();
         return void resume(origin);
       }
-      if (observed !== undefined) clearSlot(grant, 'expired');
+      // The HTTP clock's upper bound can withdraw access before server expiry.
+      if (!deps.clock && observed !== undefined) clearSlot(grant, 'expired');
       stop(!sealed);
     }, Math.max(0, Math.min(deadline - now, deps.clock?.remaining() ?? Infinity)));
   }
@@ -294,12 +298,13 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
       stop();
       return false;
     }
-    const now = time();
-    if (checked.status !== 'active' || now === undefined || now < grant.startedAt || !Number.isSafeInteger(checked.expiresAt)
-      || checked.expiresAt <= now || checked.expiresAt > deadline || !Number.isSafeInteger(checked.minimumRevision)
+    if (checked.status !== 'active' || !Number.isSafeInteger(checked.expiresAt)
+      || checked.expiresAt <= grant.startedAt || checked.expiresAt > deadline || !Number.isSafeInteger(checked.minimumRevision)
       || checked.minimumRevision < minimumRevision || (!sealed && checked.minimumRevision !== 0)) return false;
-    if (sealed && discovery && checked.expiresAt < deadline && !remember({ ...discovery, expiresAt: checked.expiresAt })) return false;
+    // Keep the validated cutoff even if sealing the discovery update fails.
     deadline = checked.expiresAt;
+    const now = time();
+    if (now === undefined || now < grant.startedAt || now >= deadline || !rememberDeadline()) return false;
     minimumRevision = checked.minimumRevision;
     decision = Object.freeze({ ...grant, expiresAt: deadline, minimumRevision });
     scheduleExpiry(grant, now);
@@ -319,7 +324,11 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
         scope: grant.scope,
         storage: win!.sessionStorage,
         now: () => time() ?? latestTime,
-        authorizationTime: () => time(),
+        authorizationTime() {
+          const now = time();
+          // Withhold checkpoint operations at the upper cutoff without inferring retirement.
+          return deps.clock && now !== undefined && now >= deadline ? undefined : now;
+        },
         authorization(scope, credential) {
           if (request !== publication || credential !== grant.credential || !scopeMatches(scope, grant.scope)) {
             return { status: 'unavailable' };
@@ -369,6 +378,10 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
     } catch { return false; }
   }
 
+  function rememberDeadline() {
+    return !discovery || deadline === discovery.expiresAt || remember({ ...discovery, expiresAt: deadline });
+  }
+
   function canRestore(expected: Origin, scope: ListingScope) {
     try { return bindingIsCurrent(expected) && deps.canRestore?.(expected, scope) === true; }
     catch { return false; }
@@ -393,7 +406,7 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
       if (storage.getItem(LISTING_TAB_FENCE) !== fenceRaw) return;
       const candidate = readRestoreCredential(storage, fence.scope);
       if (candidate.status !== 'found') return;
-      const result = await deps.restore(expected, fence, candidate.credential, controller.signal);
+      const result = await deps.restore(expected, { ...fence, expiresAt: deadline }, candidate.credential, controller.signal);
       if (!result) return;
       material = result.key;
       const grant = result.grant;
@@ -401,11 +414,11 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
         || storage.getItem(LISTING_TAB_FENCE) !== fenceRaw || grant.status !== 'active' || grant.accountId !== null
         || !scopeMatches(grant.scope, fence.scope) || grant.sessionGeneration !== fence.scope.generation
         || grant.credential !== candidate.credential || grant.startedAt !== fence.startedAt
-        || !Number.isSafeInteger(grant.expiresAt) || grant.expiresAt > fence.expiresAt
+        || !Number.isSafeInteger(grant.expiresAt) || grant.expiresAt <= grant.startedAt || grant.expiresAt > deadline
         || !Number.isSafeInteger(grant.minimumRevision) || grant.minimumRevision < minimumRevision) return;
-      const now = time();
-      if (now === undefined || now < grant.startedAt || now >= grant.expiresAt) return;
       deadline = grant.expiresAt;
+      const now = time();
+      if (now === undefined || now < grant.startedAt || now >= deadline) return;
       decision = grant;
       const admission = admissionFor(expected, grant, material);
       const opened = openCheckpoint(admission.options, 'restore', grant.credential, material);
@@ -414,7 +427,7 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
         const checked = opened.checkpoint.read();
         if (checked.status !== 'active' || checked.snapshot.kind !== 'listing' || checked.snapshot.accountId !== null
           || checked.snapshot.revision < 1 || !currentGrant(expected, grant)) return;
-        if (deadline < fence.expiresAt && !remember({ ...fence, expiresAt: deadline })) return;
+        if (!rememberDeadline()) return;
       } finally {
         opened.checkpoint.release();
       }
@@ -476,18 +489,35 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
     }
   }
 
+  function pauseClockSample() {
+    samplingClock = false;
+    if (clockRetry === 'used') return stop(true);
+    clockRetry = 'pending';
+    suspend();
+  }
+
   async function start(expected: Origin) {
     try {
       watch(expected);
       if (!watchAuthority()) return stop();
-      if (stopped || !eligibleToStart(expected) || !win) return stop(true);
       publishEntry();
+      await deliver(expected);
+    } catch { stop(true); }
+  }
+
+  async function deliver(expected: Origin) {
+    try {
+      if (stopped || !eligibleToStart(expected) || !win) return stop(true);
       if (deps.clock) {
+        if (!isVisible()) return pauseClockSample();
         const controller = new AbortController();
+        samplingClock = true;
         request = controller;
-        const ready = await deps.clock.refresh(controller.signal);
-        if (stopped) return;
-        if (request !== controller || !ready || !stillStarting(expected)) return stop(true);
+        const ready = await deps.clock.refresh(controller.signal).catch(() => false);
+        if (request !== controller || stopped) return;
+        if (!isVisible()) return pauseClockSample();
+        samplingClock = false;
+        if (!ready) return stop(true);
         request = undefined;
       }
       if (!stillStarting(expected)) return stop(true);
@@ -597,10 +627,14 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
   function watch(expected: Origin) {
     const visibility = () => {
       if (!bindingIsCurrent(expected)) return stop();
-      if (!isVisible()) return suspend();
+      if (!isVisible()) return samplingClock && !stopped ? pauseClockSample() : suspend();
       if (entry) {
         if (!eligibleToStart(expected)) return stop();
         publishEntry();
+      }
+      if (clockRetry === 'pending' && !stopped && isVisible()) {
+        clockRetry = 'used';
+        return void deliver(expected);
       }
       if (!request) void resume(expected);
     };
@@ -654,6 +688,7 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
       origin = expected;
       discovery = found;
       fenceRaw = raw;
+      deadline = found.expiresAt;
       restoringDocument = true;
       sealed = true;
       watch(expected);
