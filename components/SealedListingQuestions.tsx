@@ -11,7 +11,7 @@ import AllAIMarkdown from '@/components/allai/AllAIMarkdown';
 import { authSessionOwner, isAuthSessionOwner, subscribeAuthSessionOwner } from '@/lib/auth-session-owner';
 import { MAX_CHECKPOINT_BYTES } from '@/lib/continuity/checkpoint';
 import { isListingQuestionProtected, openListingCheckpoint, selectedListingQuestion, type ListingAdmission } from '@/lib/continuity/listing';
-import { ListingAdmissionInput } from '@/lib/continuity/listing-admission';
+import { ListingAdmissionInput, ListingAdmissionResourceOwner } from '@/lib/continuity/listing-admission';
 import type { ListingReturnEntry } from '@/lib/continuity/listing-admission-http';
 import { LISTING_TURN_TIMEOUT_MS } from '@/lib/continuity/listing-admission-http';
 import type { Action, Snapshot } from '@/lib/continuity/state';
@@ -106,6 +106,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
   const copy = resources.listingRecovery;
   const destination = `/listings/${encodeURIComponent(listingSlug)}`;
   const admissionInput = useContext(ListingAdmissionInput);
+  const bindResource = useContext(ListingAdmissionResourceOwner);
   const observeResource = admissionInput?.observeResource;
   const resource = { listingId, destination };
   const initialEditable = visible && admissionInput?.canEdit(resource);
@@ -130,8 +131,11 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
   }>(null);
 
   useLayoutEffect(() => {
+    if (bindResource) return;
     observeResource?.({ listingId, destination });
-  }, [observeResource, listingId, destination]);
+  }, [bindResource, observeResource, listingId, destination]);
+
+  useLayoutEffect(() => bindResource?.({ listingId, destination }), [bindResource, listingId, destination]);
 
   useLayoutEffect(() => {
     const bindingIsCurrent = () => {

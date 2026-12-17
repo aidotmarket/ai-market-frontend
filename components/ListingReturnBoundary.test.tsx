@@ -14,6 +14,7 @@ import { openCheckpoint, type CheckpointOptions } from '@/lib/continuity/checkpo
 import { createHttpListingAdmissionProvider, createListingAdmissionProvider,
   type ListingAdmissionDependencies } from '@/lib/continuity/listing-admission';
 import { LISTING_RETURN_JOURNAL } from '@/lib/continuity/listing-return-journal';
+import { createMarketplaceListingDocumentOwner, type ListingDocumentDecision } from '@/lib/continuity/listing-document-owner';
 import type { ListingReturnOperation } from '@/lib/continuity/listing-admission-http';
 import type { ListingAdmission, ListingReturnIntent } from '@/lib/continuity/listing';
 import { anonymousAllAIResources } from '@/lib/i18n/anonymous-allai';
@@ -278,7 +279,7 @@ it('admits only on the first edit and retains it through StrictMode and a widget
   }
 });
 
-function httpListing({ withReturnAuthority = true } = {}) {
+function httpListing({ withReturnAuthority = true, withDocumentOwner = false } = {}) {
   const f = fixture();
   const listingId = '01234567-aaaa-bbbb-cccc-0123456789ab';
   const apiOrigin = 'https://api.example.test';
@@ -299,7 +300,9 @@ function httpListing({ withReturnAuthority = true } = {}) {
   };
   const held = new Map<string, Promise<Response>>();
   const started = Date.now();
-  const serverTime = () => 100_500 + Date.now() - started;
+  const clock = { monotonic: 0, wall: 0 };
+  const elapsed = () => withDocumentOwner ? clock.monotonic : Date.now() - started;
+  const serverTime = () => 100_500 + elapsed();
   let minimumRevision = 0;
   const restore = () => response('restore', {
     operation: 'restore', authorization: { ...authorization, minimumRevision }, serverTime: serverTime(), key,
@@ -333,40 +336,64 @@ function httpListing({ withReturnAuthority = true } = {}) {
     }
   });
   const documents: EventTarget[] = [];
+  const authorityListeners = new Set<() => void>();
+  const authority = new Map<ListingDocumentDecision['action'], 'active' | 'revoked'>([
+    ['start', 'active'], ['restore', 'active'], ['current', 'active'],
+  ]);
+  const decisions = vi.fn((request: ListingDocumentDecision) => {
+    if (request.listingId !== listingId || request.destination !== destination) return;
+    if ('scope' in request && (request.scope.flowId !== scope.flowId || request.scope.visitId !== scope.visitId)) return;
+    return authority.get(request.action);
+  });
+  function setAuthority(action: ListingDocumentDecision['action'], decision?: 'active' | 'revoked') {
+    if (decision) authority.set(action, decision);
+    else authority.delete(action);
+    authorityListeners.forEach(listener => listener());
+  }
   let nextId = 0;
+  const abandon = vi.fn(async () => {});
   const abandonedBootstrap = vi.fn(async () => {});
   const makeDocument = () => {
     const current = document.implementation.createHTMLDocument();
     const win = Object.assign(new EventTarget(), {
-      document: current, location: window.location, fetch: fetcher, Date, sessionStorage,
-      performance: { now: () => Date.now() - started },
+      document: current, location: window.location, fetch: fetcher, sessionStorage,
+      Date: withDocumentOwner ? { now: () => started + clock.wall } : Date,
+      performance: { now: elapsed },
       crypto: { randomUUID: () => `01234567-abcd-4abc-8abc-${String(++nextId).padStart(12, '0')}` },
       localStorage, navigator: { locks: { request: (_name: string, work: () => Promise<unknown>) => work() } },
     });
     Object.defineProperties(current, { defaultView: { value: win }, visibilityState: { get: () => document.visibilityState } });
     documents.push(win);
     let invalidate = () => {};
-    const provider = createHttpListingAdmissionProvider(current, {
-      deployment: { apiOrigin, marketplaceOrigin: location.origin, clock: {
-        maxRoundTripMs: 2000, maxSampleAgeMs: 55_000, maxWallDivergenceMs: 20,
-        maxElapsedErrorMs: 1, maxElapsedDriftPpm: 100, maxServerSkewMs: 2,
-      } },
+    const deployment = { apiOrigin, marketplaceOrigin: location.origin, clock: {
+      maxRoundTripMs: 2000, maxSampleAgeMs: 55_000, maxWallDivergenceMs: 20,
+      maxElapsedErrorMs: 1, maxElapsedDriftPpm: 100, maxServerSkewMs: 2,
+    } };
+    const provider = withDocumentOwner ? createMarketplaceListingDocumentOwner(current, {
+      deployment, abandon, abandonBootstrap: abandonedBootstrap, decide: decisions,
+      subscribe(listener) {
+        authorityListeners.add(listener);
+        return () => { authorityListeners.delete(listener); };
+      },
+    }) : createHttpListingAdmissionProvider(current, {
+      deployment,
       canStart: () => true, canRestore: () => true, isCurrent: () => true,
       ...(withReturnAuthority && { returnAuthority }),
       subscribe(listener) {
         invalidate = listener;
         return () => { invalidate = () => {}; };
       },
-      abandon: async () => {}, abandonBootstrap: abandonedBootstrap,
+      abandon, abandonBootstrap: abandonedBootstrap,
     });
     return { win, current, provider, invalidate: () => invalidate() };
   };
   const original = makeDocument();
-  const listing = ({ provider }: ReturnType<typeof makeDocument>) => <StrictMode>
+  const listing = ({ provider }: ReturnType<typeof makeDocument>, resourceId = listingId) => <StrictMode>
     <SupportPrivateBoundary listingReturnAdapter={f.adapter} listingAdmissionProvider={provider}>
       {location.pathname === '/login' ? <LoginForm />
         : location.pathname === '/register' ? <TermsVersionProvider initialVersion="1.2"><RegisterForm /></TermsVersionProvider>
-          : <ListingInquiry listingId={listingId} listingSlug="alpha" listingTitle="Fixture" showSample={false} schemaHref="#listing-schema" />}
+          : (!withDocumentOwner || location.pathname === destination)
+            && <ListingInquiry listingId={resourceId} listingSlug="alpha" listingTitle="Fixture" showSample={false} schemaHref="#listing-schema" />}
     </SupportPrivateBoundary>
   </StrictMode>;
   const endpoints = () => fetcher.mock.calls.map(([url]) => url.split('/').at(-1));
@@ -394,7 +421,8 @@ function httpListing({ withReturnAuthority = true } = {}) {
     } finally { opened.checkpoint.release(); }
   }
   return { f, original, makeDocument, listing, admit, ask, close, response, restore, held, endpoints, turns,
-    abandonedBootstrap, scope, authorization, apiOrigin, snapshot, returnRequests, receipt, returnAuthority,
+    abandon, abandonedBootstrap, scope, authorization, apiOrigin, snapshot, returnRequests, receipt, returnAuthority,
+    authorityListeners, clock, decisions, setAuthority, fetcher, listingId,
     setFloor: (revision: number) => { minimumRevision = revision; } };
 }
 
@@ -436,6 +464,184 @@ async function chooseHttpReturn(entry: 'login' | 'register') {
   fireEvent.click(screen.getByRole('button', { name: copy.askSeller }));
   await act(async () => fireEvent.click(screen.getByRole('button', { name: entry === 'login' ? copy.sellerSignIn : copy.sellerSignUp })));
 }
+
+describe('marketplace document owner and HTTP admission', () => {
+  it('waits for the mounted listing and settled auth, then rejects a late delivery after an owner change', async () => {
+    useAuthStore.setState({ hydrated: false, isLoading: true });
+    const h = httpListing({ withDocumentOwner: true });
+    const held = deferred<Response>();
+    try {
+      render(h.listing(h.original));
+      const input = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' });
+      expect(input.readOnly).toBe(true);
+      expect(h.endpoints()).toEqual([]);
+      act(() => useAuthStore.setState({ hydrated: true, isLoading: false }));
+      expect(input.readOnly).toBe(false);
+      expect(h.endpoints()).toEqual([]);
+      h.held.set('checkpoint', held.promise);
+      await act(async () => edit(first));
+      expect(h.endpoints()).toEqual(['clock', 'visit', 'checkpoint']);
+      act(() => advanceAuthSessionOwner(false));
+      expect(question()).toBe('');
+      await act(async () => held.resolve(h.response('checkpoint', {
+        operation: 'start', authorization: h.authorization, key: Array(32).fill(11),
+      })));
+      expect(h.abandon).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ document: h.original.current }),
+        expect.objectContaining({ listingId: h.listingId, destination }));
+      expect(h.original.provider.snapshot().admission).toBeUndefined();
+      expect(h.endpoints()).not.toContain('revalidate');
+    } finally { await h.close(); }
+  });
+
+  it('withdraws synchronously on loss, rejects an aborted restore and recovers only with fresh permission and clock', async () => {
+    const h = httpListing({ withDocumentOwner: true });
+    try {
+      await h.admit();
+      const { provider } = h.original;
+      const initial = provider.snapshot().admission!;
+      const slot = 'ai-market:continuity:' + h.scope.flowId;
+      const sealed = sessionStorage.getItem(slot);
+      act(() => h.setAuthority('restore'));
+      expect(question()).toBe('');
+      expect(initial.key.every(byte => byte === 0)).toBe(true);
+      expect(h.endpoints()).not.toContain('restore');
+
+      const late = deferred<Response>();
+      h.held.set('restore', late.promise);
+      await act(async () => h.setAuthority('restore', 'active'));
+      const signal = h.fetcher.mock.calls.at(-1)?.[1]?.signal;
+      expect(h.endpoints().at(-1)).toBe('restore');
+      act(() => useAuthStore.setState({ isLoading: true }));
+      expect(signal?.aborted).toBe(true);
+      await act(async () => late.resolve(h.restore()));
+      expect(question()).toBe('');
+      await act(async () => useAuthStore.setState({ isLoading: false }));
+      expect(question()).toBe(first);
+      const recovered = provider.snapshot().admission!;
+      expect(recovered).not.toBe(initial);
+      h.clock.wall = 100;
+      act(() => expect(recovered.options.authorizationTime?.()).toBeUndefined());
+      expect(question()).toBe('');
+      expect(recovered.key.every(byte => byte === 0)).toBe(true);
+      expect(sessionStorage.getItem(slot)).toBe(sealed);
+
+      h.clock.monotonic = 100;
+      await lifecycle('focus', h.original.win);
+      expect(question()).toBe(first);
+      await act(async () => h.setAuthority('restore', 'revoked'));
+      expect(question()).toBe('');
+      const requests = h.endpoints().length;
+      await act(async () => h.setAuthority('restore', 'active'));
+      expect(h.endpoints()).toHaveLength(requests);
+      expect(sessionStorage.getItem(slot)).toBe(sealed);
+      expect(h.abandon).not.toHaveBeenCalled();
+    } finally { await h.close(); }
+  });
+
+  it('fences hidden tabs, mismatched resources, route visits, account switches and disposal', async () => {
+    const h = httpListing({ withDocumentOwner: true });
+    try {
+      const view = await h.admit();
+      const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+      await lifecycle('visibilitychange', h.original.current);
+      expect(question()).toBe('');
+      const before = h.endpoints().length;
+      await act(async () => h.setAuthority('restore', 'active'));
+      expect(h.endpoints()).toHaveLength(before);
+      visibility.mockReturnValue('visible');
+      await lifecycle('visibilitychange', h.original.current);
+      expect(question()).toBe(first);
+      const previous = h.decisions.mock.calls.filter(([decision]) => decision.action === 'restore').at(-1)?.[0];
+
+      await act(async () => view.rerender(h.listing(h.original, buyer)));
+      expect(question()).toBe('');
+      route('/listings');
+      await lifecycle('popstate', h.original.win);
+      view.rerender(h.listing(h.original));
+      route(destination);
+      await act(async () => view.rerender(h.listing(h.original)));
+      expect(question()).toBe(first);
+      const current = h.decisions.mock.calls.filter(([decision]) => decision.action === 'restore').at(-1)?.[0];
+      expect(current?.routeVisit).not.toBe(previous?.routeVisit);
+
+      act(() => { auth(buyer); auth('different-account'); auth(null); });
+      expect(question()).toBe('');
+      const requests = h.endpoints().length;
+      await lifecycle('focus', h.original.win);
+      expect(h.endpoints()).toHaveLength(requests);
+      act(() => h.original.provider.dispose());
+      expect(h.authorityListeners.size).toBe(0);
+      expect(h.original.provider.canEdit({ listingId: h.listingId, destination })).toBe(false);
+    } finally { await h.close(); }
+  });
+
+  it('requires separate prepare and replacement cancel decisions and preserves the exact journal on a late reply', async () => {
+    const h = httpListing({ withDocumentOwner: true });
+    try {
+      const view = await h.admit();
+      await chooseHttpReturn('register');
+      expect(h.returnRequests).toHaveLength(0);
+      const lost = deferred<Response>();
+      h.held.set('prepare', lost.promise);
+      await act(async () => h.setAuthority('prepare', 'active'));
+      await chooseHttpReturn('register');
+      expect(h.returnRequests.map(({ endpoint }) => endpoint)).toEqual(['prepare']);
+      const initial = h.returnRequests[0];
+      const endpointsBeforeReplacement = h.endpoints();
+      const journal = sessionStorage.getItem(LISTING_RETURN_JOURNAL);
+      await lifecycle('pagehide', h.original.win);
+      expect(initial.init.signal?.aborted).toBe(true);
+      expect(h.authorityListeners.size).toBe(0);
+      view.unmount();
+      const replacement = h.makeDocument();
+      await act(async () => { render(h.listing(replacement)); });
+      expect(question()).toBe('');
+      expect(h.returnRequests).toHaveLength(1);
+      expect(h.endpoints()).toEqual(endpointsBeforeReplacement);
+      await act(async () => lost.resolve(h.receipt('prepare')));
+      expect(sessionStorage.getItem(LISTING_RETURN_JOURNAL)).toBe(journal);
+      expect(router.push).not.toHaveBeenCalled();
+      await act(async () => h.setAuthority('cancel', 'active'));
+      expect(h.returnRequests.map(({ endpoint }) => endpoint)).toEqual(['prepare', 'cancel']);
+      expect(h.returnRequests[1].init.body).toBe(initial.init.body);
+      expect(h.endpoints().slice(-2)).toEqual(['cancel', 'restore']);
+      expect(h.endpoints().filter(value => value === 'checkpoint')).toHaveLength(1);
+      expect(question()).toBe(first);
+      expect(h.turns()).toHaveLength(0);
+      expect(screen.queryByRole('button', { name: copy.sendSeller })).toBeNull();
+    } finally { await h.close(); }
+  });
+
+  it('uses the replacement’s committed listing route for non-consuming restore and preserves a seal on opaque refusal', async () => {
+    const h = httpListing({ withDocumentOwner: true });
+    try {
+      const view = await h.admit();
+      edit(independent);
+      const tabBefore = Object.entries(sessionStorage);
+      await lifecycle('pagehide', h.original.win);
+      view.unmount();
+
+      route('/listings');
+      const replacement = h.makeDocument();
+      const replacementView = render(h.listing(replacement));
+      expect(h.endpoints()).toEqual(['clock', 'visit', 'checkpoint', 'revalidate']);
+      h.held.set('restore', Promise.resolve(h.response('restore', undefined, 403)));
+      route(destination);
+      await lifecycle('popstate', replacement.win);
+      expect(h.endpoints()).not.toContain('restore');
+      await act(async () => replacementView.rerender(h.listing(replacement)));
+      expect(h.endpoints().at(-1)).toBe('restore');
+      expect(question()).toBe('');
+      expect(Object.entries(sessionStorage)).toEqual(tabBefore);
+      await lifecycle('focus', replacement.win);
+      expect(question()).toBe(independent);
+      expect(Object.entries(sessionStorage)).toEqual(tabBefore);
+      expect(h.returnRequests).toEqual([]);
+      expect(h.abandon).not.toHaveBeenCalled();
+      expect(h.turns()).toHaveLength(0);
+    } finally { await h.close(); }
+  });
+});
 
 describe('HTTP listing return navigation', () => {
   it.each(['missing', 'refused'] as const)('shows unavailable auth actions for %s HTTP return authority', async authority => {
@@ -965,7 +1171,7 @@ describe('HTTP listing return navigation', () => {
       expect(canceled.operation).toEqual(h.returnRequests[0].operation);
       expect(h.returnAuthority).toHaveBeenLastCalledWith(expect.objectContaining({
         document: h.original.current, authOwner: authSessionOwner(),
-      }), h.scope, 'cancel');
+      }), h.scope, 'cancel', canceled.operation);
       expect(question()).toBe(first);
     } finally { await h.close(); }
   });
