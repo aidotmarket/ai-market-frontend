@@ -2,13 +2,12 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AxiosError, AxiosHeaders } from 'axios';
-import { FrozenWorkspaceSampleSelection, SAMPLE_REFUSALS, sampleUploadRefusal, WorkspaceActivity, WorkspaceData, objectFormatLabel } from './WorkspaceData';
-import { SellerWorkspaceApiError, type SellerWorkspaceConnection, type WorkspaceProfileJob } from '@/api/sellerWorkspace';
+import { FrozenWorkspaceSampleSelection, SAMPLE_REFUSALS, sampleUploadRefusal, WorkspaceData, objectFormatLabel } from './WorkspaceData';
+import { SellerWorkspaceApiError, type SellerWorkspaceConnection } from '@/api/sellerWorkspace';
 import {createStandardSelection} from '@/api/listingLicenses';
 
 const api = vi.hoisted(() => ({
-  listWorkspaceObjects: vi.fn(), listWorkspaceProfileJobs: vi.fn(),
-  cancelWorkspaceProfileJob: vi.fn(), getWorkspaceProfileEvidence: vi.fn(),
+  listWorkspaceObjects: vi.fn(),
   createIdempotencyKey: vi.fn(() => 'synthetic-cancel-key'),
   uploadWorkspaceSample:vi.fn(),SAMPLE_MAX_FILES:10,SAMPLE_MAX_FILE_BYTES:64*1024*1024,SAMPLE_MAX_TOTAL_BYTES:256*1024*1024,
 }));
@@ -19,11 +18,6 @@ vi.mock('@/api/sellerWorkspace', async importOriginal => ({
 const connection = {
   id: 'connection-1', bucket: 'seller-data', prefix: 'datasets/', version: 1, status: 'verified',
 } as SellerWorkspaceConnection;
-const job: WorkspaceProfileJob = {
-  id: 'job-1', connection_id: connection.id, runtime_id: 'runtime-1', state: 'running', version: 3,
-  attempt: 1, objects_completed: 1, source_bytes_read: 1024, rows_examined: 20,
-  field_records_emitted: 3, safe_failure_code: null, evidence_ref: null,
-};
 const object = { key: 'datasets/one.csv', version_id: null, etag: 'etag-1', size: 1024, last_modified: '2026-09-07T12:00:00Z', format_candidate: 'csv' };
 beforeEach(() => { vi.resetAllMocks(); api.createIdempotencyKey.mockReturnValue('synthetic-cancel-key'); });
 afterEach(cleanup);
@@ -81,10 +75,9 @@ describe('Seller data browser', () => {
     expect(screen.getByText(/Choose at least one file before saving a selection/)).toBeTruthy();
   });
 
-  it('does not call profile APIs while the profile stage is unavailable', () => {
-    render(<><WorkspaceData enabled={false} connections={[connection]} /><WorkspaceActivity enabled={false} connections={[connection]} /></>);
+  it('does not call discovery APIs while the browse stage is unavailable', () => {
+    render(<WorkspaceData enabled={false} connections={[connection]} />);
     expect(api.listWorkspaceObjects).not.toHaveBeenCalled();
-    expect(api.listWorkspaceProfileJobs).not.toHaveBeenCalled();
     expect(screen.getByText("Choose another way to prepare your listing")).toBeTruthy();
   });
 
@@ -99,8 +92,6 @@ describe('Seller data browser', () => {
     render(<WorkspaceData enabled connections={[connection, { ...connection, id: 'connection-2' }]} />);
     fireEvent.click(await screen.findByRole('checkbox', { name: `Select ${object.key}` }));
     expect(screen.getByText('1 file selected · 1 KB')).toBeTruthy();
-    expect(api.listWorkspaceProfileJobs).not.toHaveBeenCalled();
-    expect(api.getWorkspaceProfileEvidence).not.toHaveBeenCalled();
     fireEvent.change(screen.getByRole('combobox'), { target: { value: 'connection-2' } });
     await screen.findByRole('checkbox', { name: `Select ${object.key}` });
     expect(screen.getByText('0 files selected · 0 B')).toBeTruthy();
@@ -309,36 +300,6 @@ describe('Seller data browser', () => {
     fireEvent.click(screen.getByRole('checkbox',{name:/Offer one.csv.*free sample/}));
     await waitFor(()=>expect(saveSamples).toHaveBeenCalledWith([]));
     expect(saveSamples).not.toHaveBeenCalledWith([1]);
-  });
-});
-
-describe('Seller profiling activity', () => {
-  it('requires a seller confirmation and keeps cancellation requested distinct from cancelled', async () => {
-    api.listWorkspaceProfileJobs.mockResolvedValue({ jobs: [job], next_cursor: null });
-    api.cancelWorkspaceProfileJob.mockResolvedValue({ ...job, state: 'cancel_requested', version: 4 });
-    render(<WorkspaceActivity enabled connections={[connection]} />);
-    fireEvent.click(await screen.findByRole('button', { name: 'Cancel profile' }));
-    expect(api.cancelWorkspaceProfileJob).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole('button', { name: 'Confirm cancellation' }));
-    await screen.findByText('Cancellation requested');
-    expect(api.cancelWorkspaceProfileJob).toHaveBeenCalledWith(job, 'synthetic-cancel-key');
-    expect(screen.queryByRole('button', { name: 'Cancel profile' })).toBeNull();
-  });
-
-  it('shows partial evidence and sensitive-data findings without raw field names or rows', async () => {
-    api.listWorkspaceProfileJobs.mockResolvedValue({ jobs: [{ ...job, state: 'succeeded', evidence_ref: 'evidence-1' }], next_cursor: null });
-    api.getWorkspaceProfileEvidence.mockResolvedValue({ id: 'evidence-1', result: { semantic_evidence: {
-      observed: { rows_examined: 20, objects_completed: 1, source_bytes_read: 1024, truncated: true, truncation_reasons: ['field_record_count'] },
-      objects: [{ object_ref: 'o0001', format: 'csv', size: 1024, warning_codes: [], fields: [{ position: 'f0001', physical_type: 'string', non_null_count: 18, null_count: 2, pii_classes: ['email'], quality_flags: [] }] }],
-    } } });
-    render(<WorkspaceActivity enabled connections={[connection]} />);
-    fireEvent.click(await screen.findByRole('button', { name: 'View result' }));
-    const result = await screen.findByRole('region', { name: 'Profile result' });
-    expect(within(result).getByText(/This result is partial/)).toBeTruthy();
-    expect(within(result).getByText('Possible email')).toBeTruthy();
-    expect(within(result).getByText('f0001')).toBeTruthy();
-    fireEvent.click(within(result).getByRole('button', { name: 'Close result' }));
-    expect(screen.queryByRole('region', { name: 'Profile result' })).toBeNull();
   });
 });
 
