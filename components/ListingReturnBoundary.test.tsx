@@ -560,12 +560,14 @@ describe('HTTP listing return navigation', () => {
   });
 
   it.each(['prepare', 'cancel'] as const)('leaves a late %s receipt unresolved even when the abort timer has not run', async action => {
+    // The fixture uses Date.now for both its wall clock and its elapsed time.
+    const now = vi.spyOn(Date, 'now').mockReturnValue(Date.now());
     const h = httpListing();
     const response = deferred<Response>();
     const slot = `ai-market:continuity:${h.scope.flowId}`;
     try {
       await h.admit();
-      vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
       const sealed = sessionStorage.getItem(slot);
       h.held.set(action, response.promise);
       await chooseHttpReturn('register');
@@ -582,7 +584,7 @@ describe('HTTP listing return navigation', () => {
       expect(request.endpoint).toBe(action);
       const journal = sessionStorage.getItem(LISTING_RETURN_JOURNAL);
       // Move both qualified clock readings without delivering the abort timer.
-      vi.setSystemTime(Date.now() + 10_001);
+      now.mockReturnValue(Date.now() + 10_001);
       expect(request.init.signal?.aborted).toBe(false);
       await act(async () => {
         if (action === 'prepare') response.resolve(h.receipt(action));
@@ -591,6 +593,7 @@ describe('HTTP listing return navigation', () => {
           body.close();
         }
       });
+      expect(request.init.signal?.aborted).toBe(false);
       expect(router.push).toHaveBeenCalledTimes(action === 'cancel' ? 1 : 0);
       expect(h.endpoints()).not.toContain('restore');
       expect(sessionStorage.getItem(LISTING_RETURN_JOURNAL)).toBe(journal);
