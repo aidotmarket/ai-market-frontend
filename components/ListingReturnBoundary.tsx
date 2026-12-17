@@ -1,6 +1,6 @@
 'use client';
 
-import { useLayoutEffect, useMemo, useState, type ReactNode } from 'react';
+import { useLayoutEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { flushSync } from 'react-dom';
 import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import { authSessionOwner, subscribeAuthSessionOwner } from '@/lib/auth-session-owner';
@@ -10,6 +10,8 @@ import { ListingContinuity, listingQuestionSelectionText, selectedListingQuestio
 import { isRevision, type Snapshot } from '@/lib/continuity/state';
 import { validateListingRedirect } from '@/lib/redirect';
 import { authSessionIdentity, useAuthStore } from '@/store/auth';
+import { emptyListingAdmission, ListingAdmissionInput, settledAnonymousListingOwner,
+  type ListingAdmissionProvider } from '@/lib/continuity/listing-admission';
 
 type Completion = Readonly<{
   status: 'completed';
@@ -132,9 +134,12 @@ function canReadSelection(snapshot: Snapshot<'listing'>, intent: ListingReturnIn
     turn.ordinal > selection.ordinal && turn.privateReply && turn.question.trim() === original.trim()));
 }
 
-export function ListingReturnBoundary({ adapter, initialAdmission, children }: {
+const subscribeAbsent = () => () => undefined;
+
+export function ListingReturnBoundary({ adapter, initialAdmission, initialProvider, children }: {
   adapter: ListingReturnAdapter;
   initialAdmission?: ListingAdmission;
+  initialProvider?: ListingAdmissionProvider;
   children: ReactNode;
 }) {
   const pathname = usePathname();
@@ -142,9 +147,16 @@ export function ListingReturnBoundary({ adapter, initialAdmission, children }: {
   const searchParams = useSearchParams();
   const authSearch = pathname === '/login' || pathname === '/register' ? searchParams?.toString() : undefined;
   const isAuthenticated = useAuthStore(auth => auth.isAuthenticated);
+  const anonymousOwnerSettled = useAuthStore(settledAnonymousListingOwner);
   const [delivery, setDelivery] = useState<{ path: string; adapter: ListingReturnAdapter; admission: ListingAdmission } | null>(null);
+  const providerView = useSyncExternalStore(initialProvider?.subscribe ?? subscribeAbsent,
+    initialProvider?.snapshot ?? emptyListingAdmission, emptyListingAdmission);
+  // An installed admission provider owns initial admission exclusively.
+  const admissionAtEntry = initialProvider ? providerView.admission : initialAdmission;
+  useLayoutEffect(() => initialProvider?.observeRoute(), [initialProvider, pathname]);
 
   const initial = useMemo(() => {
+    const initialAdmission = admissionAtEntry;
     if (!initialAdmission || initialAdmission.options.scope.destination !== pathname) return null;
     return {
       ...initialAdmission,
@@ -178,7 +190,7 @@ export function ListingReturnBoundary({ adapter, initialAdmission, children }: {
         },
       },
     } satisfies ListingAdmission;
-  }, [adapter, initialAdmission, pathname]);
+  }, [adapter, admissionAtEntry, pathname]);
 
   const observeSignup = useMemo(() => (destination: string | null) => {
     const { launch } = documentAttempts(adapter);
@@ -422,6 +434,9 @@ export function ListingReturnBoundary({ adapter, initialAdmission, children }: {
   );
   const admission = delivery?.path === pathname && delivery.adapter === adapter ? delivery.admission : withholdInitial ? null : initial;
   return <ListingSignupNavigation.Provider value={observeSignup}>
-    <ListingContinuity.Provider value={admission}>{children}</ListingContinuity.Provider>
+    <ListingAdmissionInput.Provider value={initialProvider && !admission && anonymousOwnerSettled
+      ? { canEdit: initialProvider.canEdit, edit: initialProvider.edit, entry: providerView.entry } : null}>
+      <ListingContinuity.Provider value={admission}>{children}</ListingContinuity.Provider>
+    </ListingAdmissionInput.Provider>
   </ListingSignupNavigation.Provider>;
 }

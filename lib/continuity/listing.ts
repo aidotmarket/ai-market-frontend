@@ -21,6 +21,8 @@ export type ListingAdmission = {
   credential: string;
   key: Uint8Array;
   authOwner: number;
+  /** Initial HTTP admission may enter auth only through a prepared return attempt. */
+  requirePreparedReturn?: true;
   /** Map recognized pre-stream refusals to safe outcome codes. The provider owns server-side writer fencing. */
   streamQuestion: (question: string, locale: AnonymousAllAILocale, signal: AbortSignal) => Promise<ListingQuestionResponse>;
   prepareReturn?: (intent: ListingReturnIntent, entry: 'login' | 'register') => boolean;
