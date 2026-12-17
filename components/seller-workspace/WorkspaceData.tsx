@@ -194,7 +194,7 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
   const saveSampleSelectionRef=useRef(onSaveSampleSelection);
   const [sampleBusy,setSampleBusy]=useState(false);
   const sampleBusyRef=useRef(false);
-  const [sampleOperation,setSampleOperation]=useState<{index:number;phase:'uploading'|'saving'}|null>(null);
+  const [sampleOperation,setSampleOperation]=useState<{index:number;phase:'checking'|'uploading'|'saving'}|null>(null);
   const [sampleSourceLost,setSampleSourceLost]=useState(false);
   const frozen=!!amendment;
   const [sampleAlreadyPublished,setSampleAlreadyPublished]=useState(false);
@@ -457,19 +457,20 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
     const previouslySaved = !!sampleRowsRef.current[index]?.uploaded;
     const owner=authSessionOwner();
     const current=()=>mounted.current&&sourceVersionRef.current===uploadEpoch&&(!!amendment||isAuthSessionOwner(owner));
-    // Either request can leave a confirmed sample's stored copy uncertain.
-    // Only saving this replacement or explicitly removing it can resolve that.
-    if (!amendment && confirmedSampleIndices.current.includes(index)) unconfirmedReplacement.current = index;
     setSampleOperationBusy(true);
-    if (!amendment) {setSampleError(null);setSampleOperation({index,phase:'uploading'});}
-    setSampleRows(rows=>({...rows,[index]:{progress:0,uploaded:false,error:null}}));
+    if (!amendment) setSampleError(null);
     let uploadConfirmed = false;
     let uploadStarted = false;
     try{
       if(!amendment&&sampleSource){
+        setSampleOperation({index,phase:'checking'});
         await sampleSource.check(sampleSource.draftId);
         if(!current())return;
       }
+      // Uploading can make the stored copy uncertain until the new choice is saved or cleared.
+      if (!amendment && confirmedSampleIndices.current.includes(index)) unconfirmedReplacement.current = index;
+      if (!amendment) setSampleOperation({index,phase:'uploading'});
+      setSampleRows(rows=>({...rows,[index]:{progress:0,uploaded:false,error:null}}));
       uploadStarted = true;
       const receipt=await uploadWorkspaceSample(connection.id,uploadEpoch,index,file,createIdempotencyKey('sample-upload'),(loaded,total)=>{
         if(current())setSampleRows(rows=>({...rows,[index]:{...rows[index],progress:total?Math.min(100,Math.round(loaded/total*100)):0}}));
@@ -494,6 +495,15 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
       }
     }catch(failure){
       if(!current())return;
+      if (!amendment && failure instanceof SampleSourceChangedError) {
+        loseSampleSource();
+        return;
+      }
+      if (!amendment && !uploadStarted) {
+        setSampleAlreadyPublished(false);
+        setSampleError('We could not check your saved file selection. Choose the local file again to retry.');
+        return;
+      }
       if (failure instanceof Error && failure.message === 'sample_selection_save_failed') {
         if (!amendment) {
           unconfirmedReplacement.current=index;
@@ -506,8 +516,7 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
       const refusal = sampleUploadRefusal(detail);
       const removed = !uploadConfirmed && refusal.removed;
       const uploadNotFound = !uploadConfirmed && response?.status === 404;
-      if (!amendment && (failure instanceof SampleSourceChangedError ||
-        (uploadStarted && uploadNotFound && (detail === 'Sample source not found' || detail === 'Connection not found')))) {
+      if (!amendment && uploadNotFound && (detail === 'Sample source not found' || detail === 'Connection not found')) {
         loseSampleSource();
         return;
       }
@@ -521,7 +530,7 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
         amendment.onDisabled(removed);
         return;
       }
-      if (!amendment && unconfirmedReplacement.current === null && !removed && uploadStarted && uploadNotFound) {
+      if (!amendment && unconfirmedReplacement.current === null && !removed && uploadNotFound) {
         setSampleError('Sample uploads are not enabled here yet. Your selected files are saved privately. Continue preparing your listing without a sample.');return;
       }
       if (!amendment) {
@@ -549,7 +558,7 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
         copy += ' Reload sample draft before continuing.';
         amendment.onUploadNeedsReload(index);
       }
-      const ordinaryUncertain=!amendment&&uploadStarted&&(!response||response.status===408||response.status>=500);
+      const ordinaryUncertain=!amendment&&(!response||response.status===408||response.status>=500);
       if(ordinaryUncertain){
         unconfirmedReplacement.current=index;
         copy='We could not confirm the sample upload outcome. Retry the upload or clear the sample checkbox.';
@@ -563,7 +572,10 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
   };
   const sampleControlsDisabled=sampleBusy||sampleSourceLost||(!frozen&&savingSelection);
   const sampleStatus=(index:number)=>{
-    if(sampleOperation?.index===index)return sampleOperation.phase==='uploading'?'Uploading sample…':'Saving sample choice…';
+    if(sampleOperation?.index===index){
+      if(sampleOperation.phase==='checking')return 'Checking saved file selection…';
+      return sampleOperation.phase==='uploading'?'Uploading sample…':'Saving sample choice…';
+    }
     const row=sampleRows[index];
     if(row?.uploaded)return SAMPLE_SAVED;
     if(row?.uncertain)return 'Sample outcome uncertain.';
@@ -607,7 +619,7 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
             aria-label={`Use existing file for ${sampleName} (file ${sampleIndex+1})`}
             onClick={() => void selectExistingSample(sampleIndex)}>Use existing file</button>}
         {frozen&&row&&row.progress>0&&<progress aria-label={`Upload progress ${sampleName} (file ${sampleIndex+1})`} value={row.progress} max={100}>{row.progress}%</progress>}
-        {!frozen&&sampleOperation?.index===sampleIndex&&
+        {!frozen&&sampleOperation?.index===sampleIndex&&sampleOperation.phase!=='checking'&&
           <progress aria-label={`Upload progress ${sampleName} (file ${sampleIndex+1})`}
             value={sampleOperation?.phase==='saving'?100:row?.progress||undefined} max={100}/>}
         {frozen&&row?.uploaded&&<p role="status" className="text-xs text-green-800">Selected for review.</p>}

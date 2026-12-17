@@ -34,7 +34,7 @@ function backend(){
   const sources=new Map<string,SourceRead>();
   const receipts=new Map<string,{source:SourceRead;current_draft_id:string}>();
   let loseResponse=false;let draftReads=0;
-  let beforeSourceRead:((id:string|null)=>void)|undefined;
+  let beforeSourceRead:((id:string|null)=>void|Promise<void>)|undefined;
   let afterSourceSave:(()=>void)|undefined;
   let readDraft:(()=>Promise<SavedListingDraft|null>)|undefined;
   const sourceReads:Array<string|null>=[];
@@ -51,7 +51,8 @@ function backend(){
       if(config.url?.endsWith('/listing-draft')){draftReads++;data={draft:readDraft?await readDraft():current?drafts.get(current):null};}
       else if(config.url?.endsWith('/categories'))data=categoryRows;
       else if(config.url?.endsWith('/listing-source')){
-        const requested=config.params?.draft_id??null;sourceReads.push(requested);beforeSourceRead?.(requested);
+        const requested=config.params?.draft_id??null;sourceReads.push(requested);
+        if(beforeSourceRead)await beforeSourceRead(requested);
         const target=requested??current;
         data={source:target?sources.get(target)??null:null,current_draft_id:current};
       }
@@ -85,7 +86,7 @@ function backend(){
     return {data,status:200,statusText:'OK',headers:{},config};
   };
   api.defaults.adapter=adapter;nativeClient.defaults.adapter=adapter;
-  return {drafts,sources,writes,sourceReads,createOrdinary,onSourceSave:(callback:()=>void)=>{afterSourceSave=callback;},onDraftRead:(callback:()=>Promise<SavedListingDraft|null>)=>{readDraft=callback;},onSourceRead:(callback:(id:string|null)=>void)=>{beforeSourceRead=callback;},get draftReads(){return draftReads;},loseNextResponse:()=>{loseResponse=true;}};
+  return {drafts,sources,writes,sourceReads,createOrdinary,onSourceSave:(callback:()=>void)=>{afterSourceSave=callback;},onDraftRead:(callback:()=>Promise<SavedListingDraft|null>)=>{readDraft=callback;},onSourceRead:(callback:typeof beforeSourceRead)=>{beforeSourceRead=callback;},get draftReads(){return draftReads;},loseNextResponse:()=>{loseResponse=true;}};
 }
 function DraftStatus(){const {draft,sampleIndices,selectionSavePending,selectionSaveFailed}=useSellerListingDraft();return <output data-testid="draft-id" data-sample-decision={draft?.content.sample_decision} data-sample-indices={JSON.stringify(sampleIndices)} data-samples-blocked={selectionSavePending||selectionSaveFailed}>{draft?.draft_id??"empty"}</output>;}
 function mount(enabled=true,guided=false,sampleCapability=false){
@@ -251,6 +252,7 @@ it.each([false,true])('preserves B samples with zero writes through disagreement
 const sampleSuccess='Uploaded and saved for review.';
 const reviewFailure="We couldn't load your saved review. Try again.";
 const sampleSourceLost='Your saved file selection changed or is no longer available.';
+const sampleSourceCheckFailed='We could not check your saved file selection. Choose the local file again to retry.';
 
 function sampleRefusal(status:number,detail:string){
   const config={headers:new AxiosHeaders()};
@@ -311,7 +313,8 @@ async function saveTwoFiles(){
 
 const rowFor=(name:string)=>within(screen.getByRole('row',{name:new RegExp('weekly/'+name)}));
 const sampleChoice=(name:string)=>rowFor(name).getByRole<HTMLInputElement>('checkbox',{name:/as free sample/});
-const uploadCopy=(name:string)=>fireEvent.change(rowFor(name).getByLabelText(/Upload sample/),
+const sampleInput=(name:string)=>rowFor(name).getByLabelText<HTMLInputElement>(/Upload sample/);
+const uploadCopy=(name:string)=>fireEvent.change(sampleInput(name),
   {target:{files:[new File([new Uint8Array(guidedObjects[0].size)],name)]}});
 
 it('shows staged, uploading, saving and verified feedback on a fresh draft, then preserves choices on remount',async()=>{
@@ -418,7 +421,7 @@ it.each([
     }
   });
   fireEvent.click(sampleChoice('extra.csv'));
-  uploadCopy('extra.csv');
+  uploadCopy(additionalUploads?'extra.csv':'sales.csv');
   const reload=await screen.findByRole('button',{name:'Reload current draft'});
   expect(screen.getByRole('alert').textContent).toContain(sampleSourceLost);
   expect(rowFor('sales.csv').queryByText(sampleSuccess)).toBeNull();
@@ -457,13 +460,70 @@ it.each(['disabled upload','unavailable preflight','preflight network failure'] 
   });
   fireEvent.click(sampleChoice('extra.csv'));
   uploadCopy('extra.csv');
-  await screen.findByText(disabled?/Sample uploads are not enabled here yet/:/The sample upload was refused/);
+  await screen.findByText(disabled?/Sample uploads are not enabled here yet/:sampleSourceCheckFailed);
   expect(rowFor('sales.csv').getByText(sampleSuccess)).toBeTruthy();
   expect(screen.getByRole('status',{name:'Sample upload summary'}).textContent).toContain(sampleSuccess);
   expect(screen.queryByText(new RegExp(sampleSourceLost))).toBeNull();
   expect(screen.queryByRole('button',{name:'Reload current draft'})).toBeNull();
   expect(model.beforePut).toHaveBeenCalledTimes(1);
   expect(model.uploads.mock.calls.map(([index])=>index)).toEqual(disabled?[0,1]:[0]);
+});
+
+it.each([
+  ['503',()=>sampleRefusal(503,'Saved source selection could not be loaded')],
+  ['network failure',()=>new AxiosError('Network Error','ERR_NETWORK')],
+] as const)('keeps a confirmed sample and a staged choice when replacement preflight fails with %s',async(_failure,sourceError)=>{
+  const model=sampleBackend();
+  render(<SampleFlow/>);
+  await saveTwoFiles();
+  await waitFor(()=>expect(sampleChoice('sales.csv').disabled).toBe(false));
+  fireEvent.click(sampleChoice('sales.csv'));
+  uploadCopy('sales.csv');
+  const first=rowFor('sales.csv');
+  await first.findByText(sampleSuccess);
+  fireEvent.click(sampleChoice('extra.csv'));
+  const reviewReads=model.readReview.mock.calls.length;
+  const consoleError=vi.spyOn(console,'error');
+
+  let rejectCheck!:(error:Error)=>void;
+  model.onSourceRead(id=>{
+    expect(id).toBe(a);
+    model.onSourceRead(undefined);
+    return new Promise<void>((_resolve,reject)=>{rejectCheck=reject;});
+  });
+  uploadCopy('sales.csv');
+  await waitFor(()=>expect(rejectCheck).toBeTypeOf('function'));
+  expect(first.getByText('Checking saved file selection…')).toBeTruthy();
+  expect(first.queryByRole('progressbar')).toBeNull();
+  expect(sampleChoice('extra.csv').disabled).toBe(true);
+  expect(sampleInput('extra.csv').disabled).toBe(true);
+  await act(async()=>rejectCheck(sourceError()));
+
+  expect((await screen.findByRole('alert')).textContent).toBe(sampleSourceCheckFailed);
+  expect(first.getByText(sampleSuccess)).toBeTruthy();
+  expect(first.getByText('Replace uploaded copy')).toBeTruthy();
+  expect(sampleChoice('sales.csv').checked).toBe(true);
+  expect(sampleChoice('extra.csv').checked).toBe(true);
+  expect(sampleChoice('extra.csv').disabled).toBe(false);
+  expect(sampleInput('extra.csv').disabled).toBe(false);
+  expect(screen.queryByRole('button',{name:'Reload current draft'})).toBeNull();
+  expect(consoleError.mock.calls.some(([message])=>message==='Sample upload failed')).toBe(false);
+  expect(model.uploads.mock.calls.map(([index])=>index)).toEqual([0]);
+  expect(model.beforePut).toHaveBeenCalledTimes(1);
+  expect(model.drafts.get(a)?.content.sample_object_indices).toEqual([0]);
+  fireEvent.click(sampleChoice('extra.csv'));
+  expect(sampleChoice('extra.csv').checked).toBe(false);
+  expect(model.beforePut).toHaveBeenCalledTimes(1);
+  await waitFor(()=>expect(model.readReview.mock.calls.length).toBeGreaterThan(reviewReads));
+  fireEvent.click(sampleChoice('extra.csv'));
+  uploadCopy('sales.csv');
+  await waitFor(()=>expect(model.beforePut).toHaveBeenCalledTimes(2));
+  await waitFor(()=>expect(first.getByText(sampleSuccess)).toBeTruthy());
+  expect(sampleChoice('extra.csv').checked).toBe(true);
+  uploadCopy('extra.csv');
+  await rowFor('extra.csv').findByText(sampleSuccess);
+  expect(model.uploads.mock.calls.map(([index])=>index)).toEqual([0,0,1]);
+  expect(model.drafts.get(a)?.content.sample_object_indices).toEqual([0,1]);
 });
 
 it('keeps a lost sample read-back uncertain and lets the seller clear it without saving another staged choice',async()=>{
@@ -485,6 +545,17 @@ it('keeps a lost sample read-back uncertain and lets the seller clear it without
   expect(screen.queryByText(new RegExp(sampleSuccess))).toBeNull();
   expect(sampleChoice('extra.csv').checked).toBe(true);
   expect(model.drafts.get(a)?.content.sample_object_indices).toEqual([0]);
+
+  model.onSourceRead(()=>{
+    model.onSourceRead(undefined);
+    throw sampleRefusal(503,'Saved source selection could not be loaded');
+  });
+  uploadCopy('sales.csv');
+  await screen.findByText(sampleSourceCheckFailed);
+  expect(rowFor('sales.csv').getByText('Sample outcome uncertain.')).toBeTruthy();
+  expect(screen.getByRole('button',{name:'Reload current draft'})).toBeTruthy();
+  expect(model.uploads.mock.calls.map(([index])=>index)).toEqual([0]);
+  expect(model.beforePut).toHaveBeenCalledTimes(1);
 
   fireEvent.change(screen.getByRole('searchbox'),{target:{value:'extra.csv'}});
   fireEvent.click(screen.getByRole('button',{name:'Clear pending sample choice'}));
