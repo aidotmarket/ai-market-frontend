@@ -359,6 +359,45 @@ it('waits for the selection PUT for the latest upload at the same index',async()
 });
 
 it.each([
+  {order:'before', restored:true},
+  {order:'after', restored:true},
+  {order:'before', restored:false},
+])('withholds success when an overlapping upload reports removal $order the newer PUT (restored: $restored)', async ({order, restored})=>{
+  let rejectEarlier!:(failure:unknown)=>void;
+  let resolveSave!:(value:SavedListingDraft)=>void;
+  const draft=restored ? selectedSampleDraft : sampleDraft;
+  loadSampleDraft(draft);
+  api.uploadWorkspaceSample.mockImplementationOnce(()=>new Promise((_resolve,reject)=>{rejectEarlier=reject;}));
+  api.saveListingDraft.mockImplementationOnce(()=>new Promise(resolve=>{resolveSave=resolve;}));
+  const tick=await screen.findByRole('checkbox',{name:/Offer example.csv.*free sample/});
+  if (!restored) fireEvent.click(tick);
+
+  uploadSampleCopy();
+  uploadSampleCopy();
+  await waitFor(()=>expect(api.saveListingDraft).toHaveBeenCalledOnce());
+  expect(api.uploadWorkspaceSample).toHaveBeenCalledTimes(2);
+  expect(api.saveListingDraft.mock.calls[0][1]).toBe(draft.version);
+
+  const finishSave=()=>act(async()=>resolveSave({...selectedSampleDraft,version:draft.version+1}));
+  if (order==='after') {
+    await finishSave();
+    expect(screen.getByText(uploadSuccess)).toBeTruthy();
+    expect(screen.getByText('Replace uploaded copy')).toBeTruthy();
+  }
+  await act(async()=>rejectEarlier({isAxiosError:true,response:{status:409,data:{
+    detail:'sample_upload_refused. The earlier sample file was removed.',
+  }}}));
+  expect(screen.getByRole('alert').textContent).toContain('Your previous draft copy was removed.');
+  if (order==='before') {
+    await finishSave();
+    if (restored) expect(screen.getByRole('alert').textContent).toContain('Your previous draft copy was removed.');
+  }
+  expect(screen.getByText('Selected in draft')).toBeTruthy();
+  expect(screen.queryByText(uploadSuccess)).toBeNull();
+  expect(screen.queryByText('Replace uploaded copy')).toBeNull();
+});
+
+it.each([
   ['different draft', {...selectedSampleDraft,draft_id:'other-draft'}],
   ['missing draft ID', {...selectedSampleDraft,draft_id:undefined}],
   ['wrong version', {...selectedSampleDraft,version:4}],

@@ -337,10 +337,12 @@ describe('Seller data browser', () => {
     expect(await screen.findByText('Selected in draft')).toBeTruthy();
     expect(screen.queryByText('Uploaded and saved for review.')).toBeNull();
     expect(screen.queryByText('Replace uploaded copy')).toBeNull();
+    expect(screen.queryByText('Upload local copy')).toBeNull();
+    expect(screen.queryByText('Upload a local copy or untick this sample.')).toBeNull();
     expect(screen.queryByRole('progressbar')).toBeNull();
     fireEvent.click(screen.getByRole('checkbox',{name:/Offer two.csv.*free sample/}));
-    fireEvent.click(screen.getByRole('checkbox',{name:/Offer one.csv.*free sample/}));
     expect(screen.getByText('Upload a local copy or untick this sample.')).toBeTruthy();
+    fireEvent.click(screen.getByRole('checkbox',{name:/Offer one.csv.*free sample/}));
     await waitFor(()=>expect(saveSamples).toHaveBeenCalledWith([]));
     expect(saveSamples).not.toHaveBeenCalledWith([1]);
   });
