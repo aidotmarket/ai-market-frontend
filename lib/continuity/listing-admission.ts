@@ -38,6 +38,7 @@ export type ListingAdmissionDependencies = {
 
 type Entry = Readonly<Resource & { question: string; pending: boolean }>;
 type View = Readonly<{ admission?: ListingAdmission; entry?: Entry; closed?: true }>;
+type AuthorityWatch = { unsubscribe?: () => void };
 export const ListingAdmissionInput = createContext<{
   canEdit: (resource: Resource) => boolean;
   edit: (resource: Resource, question: string) => void;
@@ -88,6 +89,7 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
   let stopped = false;
   let delivering = false;
   let stopWatching: (() => void) | undefined;
+  let authority: AuthorityWatch | undefined;
 
   function publish(next: View) {
     view = next;
@@ -127,6 +129,11 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
     previous?.abort();
   }
 
+  function suspend() {
+    withdraw();
+    publish(CLOSED);
+  }
+
   function abandon() {
     if (sealed || delivering || !origin || !selector) return;
     const action = selector;
@@ -152,6 +159,7 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
     key = undefined;
     issued = undefined;
     entry = keep && entry ? { ...entry, pending: false } : undefined;
+    unwatchAuthority();
     if (!entry) stopWatching?.();
     publishEntry();
     abandon();
@@ -266,6 +274,8 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
     try {
       const authorized = await authorize(expected, grant, controller);
       if (request !== controller) return;
+      if (!bindingIsCurrent(expected)) return stop();
+      if (!isVisible()) return suspend();
       if (!sealed) {
         if (!authorized || !stillStarting(expected) || !key || !entry) return stop(true);
         const admission = admissionFor(expected, grant, key);
@@ -284,6 +294,8 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
       else withdraw();
     } catch {
       if (request === controller) {
+        if (!bindingIsCurrent(expected)) return stop();
+        if (!isVisible()) return suspend();
         if (sealed) withdraw();
         else stop(true);
       }
@@ -292,7 +304,9 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
 
   async function start(expected: Origin) {
     try {
-      if (!watch(expected) || !stillStarting(expected) || !win) return stop(true);
+      watch(expected);
+      if (!watchAuthority() || !stillStarting(expected) || !win) return stop(true);
+      publishEntry();
 
       const fetcher = win.fetch.bind(win);
       const tabStorage = win.sessionStorage;
@@ -332,7 +346,7 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
       if (!delivered) return stop(true);
       if (stopped || !bindingIsCurrent(expected)) {
         delivered.key.fill(0);
-        return stop();
+        return stop(true);
       }
       ({ key, grant: issued } = delivered);
       deadline = issued.expiresAt;
@@ -349,21 +363,50 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
     if (origin && !bindingIsCurrent(origin)) stop();
   }
 
+  function invalidate(expected: Origin) {
+    if (stopped) return;
+    if (!bindingIsCurrent(expected)) return stop();
+    if (!sealed) return stop(true);
+    suspend();
+    void revalidate(expected);
+  }
+
+  function releaseAuthority(unsubscribe?: () => void) {
+    try { unsubscribe?.(); } catch { /* Local authority is already withdrawn. */ }
+  }
+
+  function unwatchAuthority() {
+    const unsubscribe = authority?.unsubscribe;
+    authority = undefined;
+    releaseAuthority(unsubscribe);
+  }
+
+  function watchAuthority() {
+    if (authority) return !!authority.unsubscribe;
+    // Install the identity first so synchronous notifications and stale callbacks can be fenced.
+    const watcher: AuthorityWatch = {};
+    authority = watcher;
+    try {
+      const unsubscribe = deps.subscribe(() => {
+        if (authority !== watcher) return;
+        if (origin) invalidate(origin);
+        else if (watcher.unsubscribe) publish({});
+      });
+      if (typeof unsubscribe === 'function') {
+        if (authority === watcher) {
+          watcher.unsubscribe = unsubscribe;
+          return true;
+        }
+        releaseAuthority(unsubscribe);
+      }
+    } catch { /* The authority owner is unavailable. */ }
+    return false;
+  }
+
   function watch(expected: Origin) {
-    const invalidate = () => {
-      if (stopped) return;
-      if (!bindingIsCurrent(expected)) return stop();
-      if (!sealed) return stop(true);
-      withdraw();
-      publish(CLOSED);
-      void revalidate(expected);
-    };
     const visibility = () => {
       if (!bindingIsCurrent(expected)) return stop();
-      if (!isVisible()) {
-        withdraw();
-        return publish(CLOSED);
-      }
+      if (!isVisible()) return suspend();
       if (entry) publishEntry();
       if (!request) void revalidate(expected);
     };
@@ -374,7 +417,7 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
     const stopOwner = subscribeAuthSessionOwner(() => stop());
     const focus = (event: Event) => {
       if (event.target !== win) return;
-      if (sealed && (!request || decision)) invalidate();
+      if (sealed && (!request || decision)) invalidate(expected);
       else observeRoute();
     };
     const pageshow = (event: PageTransitionEvent) => { if (event.persisted) retire(); };
@@ -392,23 +435,13 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
       win!.removeEventListener('popstate', observeRoute, true);
       document.removeEventListener('visibilitychange', visibility, true);
     };
-    const stopAuthority = deps.subscribe(invalidate);
-    if (typeof stopAuthority !== 'function') return false;
-    if (stopped) stopAuthority();
-    else {
-      const unsubscribe = stopWatching;
-      stopWatching = () => {
-        unsubscribe?.();
-        try { stopAuthority(); } catch { /* Local authority is already withdrawn. */ }
-      };
-    }
-    return true;
   }
 
   function retire() { stop(); }
 
   function canEdit(resource: Resource) {
-    if (stopped || sealed || !isVisible() || !canonicalUUID.test(resource.listingId) || resource.listingId.length !== 36
+    if (stopped || sealed || (authority && !authority.unsubscribe) || !isVisible()
+      || !canonicalUUID.test(resource.listingId) || resource.listingId.length !== 36
       || !resource.destination || /[?#]/.test(resource.destination)
       || validateListingRedirect(resource.destination) !== resource.destination
       || LISTING_UUID.test(resource.destination.slice('/listings/'.length))
@@ -421,7 +454,15 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
   const provider: ListingAdmissionProvider = {
     subscribe(listener) {
       listeners.add(listener);
-      return () => { listeners.delete(listener); };
+      if (!origin && !stopped && !authority && capable()) {
+        watchAuthority();
+        // Recheck eligibility after attaching, including changes since the last render.
+        publish({});
+      }
+      return () => {
+        listeners.delete(listener);
+        if (!listeners.size && !origin) unwatchAuthority();
+      };
     },
     snapshot: () => view,
     canEdit,
@@ -432,8 +473,8 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
       const starting = !origin;
       origin ??= Object.freeze({ ...resource, document, authOwner: authSessionOwner() });
       entry = { ...resource, question, pending: true };
-      publishEntry();
       if (starting) void start(origin);
+      else publishEntry();
     },
   };
   providers.set(document, provider);

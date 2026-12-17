@@ -91,7 +91,10 @@ function tab(shared = browser(), sessionStorage = storage(), api = apiOrigin) {
   };
   const provider = createListingAdmissionProvider(document, deps);
   return { provider, document, win, deps, fetch, sessionStorage, pathname, invalidate: () => invalidate(),
-    visible(value: boolean) { visible = value; doc.dispatchEvent(new Event('visibilitychange')); } };
+    visible(value: boolean, notify = true) {
+      visible = value;
+      if (notify) doc.dispatchEvent(new Event('visibilitychange'));
+    } };
 }
 
 async function flushUntil(check: () => boolean) {
@@ -225,6 +228,120 @@ describe('dormant listing admission', () => {
     expect(t.provider.canEdit(resource)).toBe(false);
     expect(t.fetch).toHaveBeenCalledTimes(2);
     expect(t.deps.stream).not.toHaveBeenCalled();
+  });
+
+  it.each(['visible', 'hidden', 'owner retired', 'route retired', 'document retired'] as const)(
+    'discards a successful late delivery after invalidation with the input %s', async state => {
+      const shared = browser();
+      const t = tab(shared);
+      const waiting = deferred<Response>();
+      const publish = vi.fn(() => t.provider.snapshot());
+      const unsubscribe = t.provider.subscribe(publish);
+      t.fetch.mockResolvedValueOnce(http(204)).mockReturnValueOnce(waiting.promise);
+      t.provider.edit(resource, 'Original draft');
+      await flushUntil(() => t.fetch.mock.calls.length === 2);
+      if (state === 'hidden') t.visible(false);
+      t.invalidate();
+      expect(t.provider.canEdit(resource)).toBe(false);
+      if (state === 'owner retired') advanceAuthSessionOwner(false);
+      if (state === 'document retired') t.win.dispatchEvent(new Event('pagehide'));
+      if (state === 'route retired') {
+        t.pathname.pathname = '/listings/other';
+        t.provider.observeRoute();
+        t.pathname.pathname = resource.destination;
+        t.provider.observeRoute();
+      }
+
+      waiting.resolve(delivery());
+      await shared.whenIdle();
+      if (state === 'hidden') {
+        expect(t.provider.snapshot()).toEqual({ closed: true });
+        t.visible(true);
+      }
+      if (state === 'visible' || state === 'hidden') {
+        expect(t.provider.snapshot()).toMatchObject({ closed: true, entry: { question: 'Original draft', pending: false } });
+        expect(t.provider.canEdit(resource)).toBe(false);
+        t.provider.edit(resource, 'Rejected edit');
+        expect(t.provider.snapshot().entry?.question).toBe('Original draft');
+        advanceAuthSessionOwner(false);
+      }
+      expect(t.provider.snapshot()).toEqual({ closed: true });
+      expect(t.deps.abandon).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ document: t.document }), JSON.parse(t.fetch.mock.calls[1][1]!.body as string),
+      );
+      expect(publish.mock.results.every(({ value }) => !value.admission)).toBe(true);
+      expect(t.sessionStorage.setItem.mock.calls.filter(([name]) => name === slot)).toHaveLength(0);
+      expect(t.deps.revalidate).not.toHaveBeenCalled();
+      expect(t.deps.stream).not.toHaveBeenCalled();
+      expect(t.fetch).toHaveBeenCalledTimes(2);
+      unsubscribe();
+    },
+  );
+
+  it.each(['before', 'after'] as const)('resumes when hide occurs %s authorization settles but before visibility withdrawal', async order => {
+    const t = tab();
+    const checked = deferred<typeof grant>();
+    t.deps.revalidate.mockReturnValueOnce(checked.promise);
+    t.provider.edit(resource, 'Original draft');
+    await flushUntil(() => t.deps.revalidate.mock.calls.length === 1);
+    if (order === 'before') t.visible(false, false);
+    checked.resolve(grant);
+    if (order === 'after') queueMicrotask(() => t.visible(false, false));
+    await flushUntil(() => t.provider.snapshot().closed === true);
+    expect(t.sessionStorage.entries.has(slot)).toBe(false);
+    t.visible(false);
+    t.visible(true);
+    expect(t.provider.snapshot().entry).toMatchObject({ question: 'Original draft', pending: true });
+    await flushUntil(() => !!t.provider.snapshot().admission);
+    expect(t.deps.revalidate).toHaveBeenCalledTimes(2);
+    expect(t.deps.abandon).not.toHaveBeenCalled();
+    expect(t.deps.stream).not.toHaveBeenCalled();
+  });
+
+  it('keeps the active authority watch across unmount and fences callbacks from the prior watch', async () => {
+    const t = tab();
+    const waiting = deferred<Response>();
+    t.fetch.mockReturnValueOnce(waiting.promise);
+    const stale = vi.fn();
+    let invalidateStale = () => {};
+    t.deps.subscribe.mockImplementationOnce(invalidate => {
+      invalidateStale = invalidate;
+      return () => { stale(); invalidate(); };
+    });
+    const unmount = t.provider.subscribe(vi.fn());
+    unmount();
+    expect(stale).toHaveBeenCalledOnce();
+    const remount = t.provider.subscribe(vi.fn());
+    t.provider.edit(resource, 'Original draft');
+    expect(t.deps.subscribe).toHaveBeenCalledTimes(2);
+    remount();
+    invalidateStale();
+    expect(t.provider.snapshot().entry?.pending).toBe(true);
+    await flushUntil(() => t.fetch.mock.calls.length === 1);
+    t.invalidate();
+    const unsubscribe = t.provider.subscribe(vi.fn());
+    expect(t.provider.snapshot().entry).toMatchObject({ question: 'Original draft', pending: false });
+    waiting.resolve(http(204));
+    await flushUntil(() => t.win.localStorage.entries.size === 0);
+    expect(t.fetch).toHaveBeenCalledTimes(1);
+    expect(t.deps.subscribe).toHaveBeenCalledTimes(2);
+    unsubscribe();
+  });
+
+  it('handles synchronous invalidation during direct subscription and its cleanup', () => {
+    const t = tab();
+    const unsubscribe = vi.fn();
+    t.deps.subscribe.mockImplementationOnce(invalidate => {
+      invalidate();
+      return () => { unsubscribe(); invalidate(); };
+    });
+    t.provider.edit(resource, 'Original draft');
+    expect(t.provider.snapshot().entry).toMatchObject({ question: 'Original draft', pending: false });
+    expect(t.provider.canEdit(resource)).toBe(false);
+    expect(unsubscribe).toHaveBeenCalledOnce();
+    expect(t.fetch).not.toHaveBeenCalled();
+    advanceAuthSessionOwner(false);
+    expect(t.provider.snapshot()).toEqual({ closed: true });
   });
 
   it('serializes bootstrap across tabs and keeps independent admission IDs', async () => {

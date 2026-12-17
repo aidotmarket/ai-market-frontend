@@ -173,13 +173,26 @@ it('admits only on the first edit and retains it through StrictMode and a widget
     request: (_name: string, work: () => Promise<unknown>) => work(),
   } });
   const stream = vi.fn<ListingAdmissionDependencies['stream']>(async () => ({ outcome: 'retrieval_unavailable' }));
+  let eligible = true;
+  const authorityListeners = new Set<() => void>();
+  let peakAuthoritySubscriptions = 0;
+  const subscribe = vi.fn<ListingAdmissionDependencies['subscribe']>(invalidate => {
+    authorityListeners.add(invalidate);
+    peakAuthoritySubscriptions = Math.max(peakAuthoritySubscriptions, authorityListeners.size);
+    invalidate();
+    return () => { authorityListeners.delete(invalidate); invalidate(); };
+  });
+  const setEligible = (value: boolean) => act(() => {
+    eligible = value;
+    authorityListeners.forEach(invalidate => invalidate());
+  });
   const initialProvider = createListingAdmissionProvider(document, {
     deployment: { apiOrigin, marketplaceOrigin: location.origin },
     now: () => startedAt + 100,
-    canStart: () => true,
+    canStart: () => eligible,
     revalidate: async (_origin, grant) => grant,
     isCurrent: () => true,
-    subscribe: () => () => undefined,
+    subscribe,
     abandon: async () => {},
     stream,
   });
@@ -202,11 +215,24 @@ it('admits only on the first edit and retains it through StrictMode and a widget
     edit('Edit during session loading');
     expect(question()).toBe('');
     expect(fetcher).not.toHaveBeenCalled();
+    setEligible(false);
     act(() => useAuthStore.setState({ isLoading: false }));
+    expect(textarea.readOnly).toBe(true);
+    setEligible(true);
     expect(textarea.readOnly).toBe(false);
+    expect(authorityListeners.size).toBe(1);
+    setEligible(false);
+    expect(textarea.readOnly).toBe(true);
+    edit('Edit while authority is unavailable');
+    expect(question()).toBe('');
+    setEligible(true);
+    expect(textarea.readOnly).toBe(false);
+    expect(fetcher).not.toHaveBeenCalled();
+    const subscriptionsBeforeEdit = subscribe.mock.calls.length;
     edit(first);
     expect(fetcher).toHaveBeenCalledTimes(1);
     view.rerender(listing('two'));
+    expect(subscribe).toHaveBeenCalledTimes(subscriptionsBeforeEdit);
     expect(question()).toBe(first);
     edit(independent);
     const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
@@ -236,6 +262,8 @@ it('admits only on the first edit and retains it through StrictMode and a widget
       { scope, revision: 1, selection: { kind: 'draft', draftRevision: 1 } }, 'login', { document, pathname: destination },
     );
     await lifecycle('pagehide');
+    expect(peakAuthoritySubscriptions).toBe(1);
+    expect(authorityListeners.size).toBe(0);
     expect(question()).toBe('');
     expect(screen.queryByRole('button', { name: 'Ask allAI' })).toBeNull();
     expect(writes.createInquiry).not.toHaveBeenCalled();
