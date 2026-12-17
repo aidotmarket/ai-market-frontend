@@ -6,28 +6,30 @@ import { useRouter } from 'next/navigation';
 import { useAuthStore } from '@/store/auth';
 import { useToast } from '@/components/Toast';
 import { createDataRequest } from '@/api/data-requests';
-import { buyerRequestAnonymizationEnabled, ownerRequestHref } from '@/lib/buyer-request-publication';
+import { ownerRequestHref } from '@/lib/buyer-request-publication';
 import { parseRequestCategories, REQUEST_CATEGORY_HINT } from '@/lib/marketplaceCategories';
-import { REQUEST_FORM_PATH, readRequestPrefill } from '@/lib/request-prefill';
+import { REQUEST_FORM_PATH, readRequestPrefill, requestPrefillHref } from '@/lib/request-prefill';
 import { AxiosError } from 'axios';
 import type { DataRequestUrgency } from '@/types';
 
 const SIGN_IN_HREF = '/login?redirect=%2Frequests%2Fnew';
 
 function SignInInvitation({ query }: { query?: string }) {
+  const returnTarget = query ? requestPrefillHref(query) : REQUEST_FORM_PATH;
+  const encodedReturn = encodeURIComponent(returnTarget);
   return (
     <div className="mx-auto max-w-2xl px-4 py-12 sm:px-6 lg:px-8">
       <h1 className="text-2xl font-bold text-gray-900">Post a data request</h1>
       <p className="mt-3 text-gray-600">Tell sellers what data you need. It's free, and sellers who have it come to you.</p>
       {query && (
         <>
-          <p className="mt-3 text-gray-600">After signing in, you can paste or retype what you were looking for.</p>
+          <p className="mt-3 text-gray-600">We will prefill your draft with what you were looking for after you sign in:</p>
           <p className="mt-2 break-words text-gray-900">{query}</p>
         </>
       )}
       <div className="mt-6 flex flex-col items-start gap-4">
-        <Link href={SIGN_IN_HREF} className="rounded-lg bg-[#3F51B5] px-4 py-2.5 text-sm font-medium text-white hover:bg-[#3545a0]">Sign in to post your request</Link>
-        <Link href="/register?redirect=%2Frequests%2Fnew" className="text-sm font-medium text-[#3F51B5] underline">Create a free account</Link>
+        <Link href={`/login?redirect=${encodedReturn}`} className="rounded-lg bg-[#3F51B5] px-4 py-2.5 text-sm font-medium text-white hover:bg-[#3545a0]">Sign in to post your request</Link>
+        <Link href={`/register?redirect=${encodedReturn}`} className="text-sm font-medium text-[#3F51B5] underline">Create a free account</Link>
       </div>
     </div>
   );
@@ -177,9 +179,7 @@ function RequestForm({ accountId, retireVisit, pendingFragment }: {
       router.push(ownerRequestHref(result));
     } catch (err) {
       if (!isCurrent()) return;
-      if (buyerRequestAnonymizationEnabled()) {
-        toast('Could not save your draft. Try again.', 'error');
-      } else if (err instanceof AxiosError) {
+      if (err instanceof AxiosError) {
         const detail = err.response?.data?.detail;
         let message = 'Failed to create data request.';
         if (typeof detail === 'string') {
@@ -193,7 +193,8 @@ function RequestForm({ accountId, retireVisit, pendingFragment }: {
             })
             .join('; ');
         } else if (detail && typeof detail === 'object') {
-          message = JSON.stringify(detail);
+          const detailObj = detail as { message?: unknown };
+          message = typeof detailObj.message === 'string' ? detailObj.message : JSON.stringify(detail);
         }
         toast(message, 'error');
       } else {

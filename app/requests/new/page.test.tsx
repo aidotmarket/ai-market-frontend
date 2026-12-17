@@ -155,3 +155,42 @@ it.each([
   act(() => useAuthStore.setState({ user: { id: 'buyer-2' } as User }));
   expect(screen.getByLabelText('Description')).toHaveProperty('value', '');
 });
+
+it('preserves #q= fragment across Sign-In and Sign-Up redirect links for signed-out guests (J3-04)', () => {
+  window.history.replaceState({}, '', '/requests/new#q=satellite%20imagery%20for%20agriculture');
+  useAuthStore.setState({ user: null, isAuthenticated: false, hydrated: true, isLoading: false });
+  render(<NewDataRequestPage />);
+
+  const signIn = screen.getByRole('link', { name: 'Sign in to post your request' });
+  const signUp = screen.getByRole('link', { name: 'Create a free account' });
+  const expectedRedirect = encodeURIComponent('/requests/new#q=satellite%20imagery%20for%20agriculture');
+  expect(signIn.getAttribute('href')).toBe(`/login?redirect=${expectedRedirect}`);
+  expect(signUp.getAttribute('href')).toBe(`/register?redirect=${expectedRedirect}`);
+  expect(screen.getByText('satellite imagery for agriculture')).toBeTruthy();
+  expect(mocks.router.replace).not.toHaveBeenCalled();
+});
+
+it('surfaces actionable API error details even when anonymization flag is enabled (J3-04)', async () => {
+  vi.stubEnv('NEXT_PUBLIC_BUYER_REQUEST_ANONYMIZATION_ENABLED', 'true');
+  useAuthStore.setState({ user: { id: 'buyer-1' } as User, isAuthenticated: true });
+  const { AxiosError } = await import('axios');
+  const err = new AxiosError('Forbidden', 'ERR_BAD_REQUEST', undefined, undefined, {
+    status: 403,
+    statusText: 'Forbidden',
+    headers: {},
+    config: {} as never,
+    data: { detail: 'Verify your email address before posting a data request.' },
+  });
+  mocks.createDataRequest.mockRejectedValueOnce(err);
+
+  render(<NewDataRequestPage />);
+  fireEvent.change(screen.getByLabelText('Description'), {
+    target: { value: 'Looking for verified agricultural yield datasets for 2024.' },
+  });
+  fireEvent.click(screen.getByRole('button', { name: 'Save draft' }));
+
+  await waitFor(() =>
+    expect(mocks.toast).toHaveBeenCalledWith('Verify your email address before posting a data request.', 'error'),
+  );
+  vi.unstubAllEnvs();
+});

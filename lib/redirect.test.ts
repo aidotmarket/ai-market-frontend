@@ -56,3 +56,30 @@ describe('validateListingRedirect', () => {
     expect(validateListingRedirect(redirect)).toBe('');
   });
 });
+
+describe('validateRedirect request prefill targets (HIGH-492-1)', () => {
+  it.each([
+    '95% confidence interval',
+    'similar to https://physionet.org',
+    'CSV/Parquet, 2023+ SKU: daily & weekly',
+    'a=b?c#d@e',
+  ])('returns a single-encoded /requests/new#q= target verbatim for %s', async (query) => {
+    const { requestPrefillHref, readRequestPrefillTarget } = await import('./request-prefill');
+    const target = requestPrefillHref(query);
+    expect(validateRedirect(target, '/listings')).toBe(target);
+    expect(readRequestPrefillTarget(validateRedirect(target, '/listings'))).toBe(query);
+  });
+
+  it.each([
+    '/requests/new#q=x//evil.example',
+    '/requests/new#q=https://evil.example',
+    '/requests/new#q=ok&next=//evil.example',
+    '/requests/new#q=%ZZ',
+    '/requests/newer#q=x',
+  ])('does not short-circuit malformed prefill target %s', (target) => {
+    const result = validateRedirect(target, '/listings');
+    expect(result.includes('evil.example') && !result.startsWith('/requests/')).toBe(false);
+    expect(result.startsWith('//')).toBe(false);
+    expect(result.includes('://')).toBe(false);
+  });
+});
