@@ -2,7 +2,7 @@
 
 import { createContext } from 'react';
 import type { AnonymousAllAILocale, AnonymousSafeOutcome } from '@/lib/i18n/anonymous-allai';
-import { clearRetiredCheckpoint, openCheckpoint, openLiveCheckpoint, type CheckpointOptions, type FlowScope } from './checkpoint';
+import { bindCheckpoint, clearRetiredCheckpoint, openCheckpoint, openLiveCheckpoint, type CheckpointOptions, type FlowScope } from './checkpoint';
 import type { Snapshot } from './state';
 
 export type ListingScope = Extract<FlowScope, { kind: 'listing' }>;
@@ -102,11 +102,12 @@ export function openListingCheckpoint(admission: ListingAdmission, accountId: st
       return { checkpoint, snapshot: restored.snapshot };
     }
     if (restored.snapshot.accountId === null && accountId !== null) {
-      const bound = checkpoint.accept({ type: 'bind-listing', accountId });
-      if (bound.status === 'accepted' && bound.snapshot.kind === 'listing') {
-        admission.recovery?.acceptRevision(bound.snapshot.revision);
+      const bound = bindCheckpoint(checkpoint, { type: 'bind-listing', accountId });
+      if (bound?.kind === 'listing' && bound.accountId === accountId
+        && bound.revision === restored.snapshot.revision + 1 && isCurrentBinding()) {
+        admission.recovery?.acceptRevision(bound.revision);
         opening = false;
-        return { checkpoint, snapshot: bound.snapshot };
+        return { checkpoint, snapshot: bound };
       }
     }
   }

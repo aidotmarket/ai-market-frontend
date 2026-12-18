@@ -584,6 +584,94 @@ describe('admitted listing Q&A through InquiryWidget', () => {
     await settle();
   });
 
+  it('shows only a read-only draft and an unconfirmed notice when a seller send crosses cutoff', async () => {
+    vi.useFakeTimers();
+    auth('buyer-a');
+    const f = fixture('buyer-a');
+    f.streamQuestion.mockResolvedValueOnce({ outcome: 'retrieval_unavailable' });
+    let acknowledge!: (inquiry: { id: string }) => void;
+    conversations.createInquiry.mockReturnValueOnce(new Promise(resolve => { acknowledge = resolve; }));
+    render(widget(f.admission));
+    edit('Earlier question kept in private history');
+    ask();
+    await settle();
+    const draft = 'Can I get a full data set from the seller?';
+    edit(draft);
+    const send = screen.getAllByRole('button', { name: 'Send to seller' }).at(-1)!;
+    fireEvent.click(send);
+    expect(conversations.createInquiry).toHaveBeenCalledExactlyOnceWith('listing-a', draft, true, expect.any(AbortSignal));
+    const signal = conversations.createInquiry.mock.calls[0][3];
+    expect(signal.aborted).toBe(false);
+
+    act(() => vi.advanceTimersByTime(f.grant.expiresAt - f.grant.startedAt));
+    const assertFallback = () => {
+      expect(question()).toBe(draft);
+      expect(screen.getByRole('textbox', { name: 'Your question' })).toHaveProperty('readOnly', true);
+      expect(screen.getByText('Listing Q&A expired. Your draft is available to copy.')).toBeTruthy();
+      expect(screen.getByText(anonymousAllAIResources('en').listingRecovery.sellerUnconfirmed)).toBeTruthy();
+      expect(screen.queryByText(/unsent/i)).toBeNull();
+      expect(screen.queryByRole('list', { name: 'Private listing Q&A' })).toBeNull();
+      expect(screen.queryByRole('button')).toBeNull();
+      expect(screen.queryByRole('link')).toBeNull();
+    };
+    expect(signal.aborted).toBe(true);
+    expect(sessionStorage.getItem(f.slot)).toBeNull();
+    assertFallback();
+    await act(async () => acknowledge({ id: 'late-inquiry' }));
+    assertFallback();
+    expect(conversations.createInquiry).toHaveBeenCalledTimes(1);
+    expect(f.streamQuestion).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['one missed sample', 'persistent clock uncertainty', 'bare expiry'] as const)(
+    'reconciles an authenticated Listing handoff after binding with %s',
+    transition => {
+      const f = fixture();
+      const clock = vi.fn<() => number | undefined>(() => f.grant.startedAt);
+      f.admission.options.authorizationTime = clock;
+      const view = render(widget(f.admission));
+      const draft = 'Anonymous Listing draft carried through sign-in';
+      edit(draft);
+      const { revision } = f.snapshot();
+      const anonymousSeal = sessionStorage.getItem(f.slot);
+      view.unmount();
+
+      const boundGrant = { ...f.grant, accountId: 'buyer-a', sessionGeneration: 'bound' };
+      advanceAuthSessionOwner(false);
+      auth(boundGrant.accountId);
+      f.authorization.mockReturnValue(boundGrant);
+      const store = f.storage.setItem.mockImplementationOnce((name, value) => {
+        sessionStorage.setItem(name, value);
+        if (transition === 'persistent clock uncertainty') clock.mockReturnValue(undefined);
+        else clock.mockReturnValueOnce(undefined);
+        if (transition === 'bare expiry') f.authorization.mockReturnValueOnce({ status: 'expired' });
+      });
+      const boundView = render(widget(f.restore()));
+      const [writtenSlot, boundSeal] = store.mock.lastCall!;
+      expect(writtenSlot).toBe(f.slot);
+      expect(boundSeal).not.toBe(anonymousSeal);
+      expect(question()).toBe(transition === 'one missed sample' ? draft : '');
+      expect(screen.queryByRole('button', { name: 'Ask allAI' }) !== null).toBe(transition === 'one missed sample');
+      expect(sessionStorage.getItem(f.slot)).toBe(transition === 'bare expiry' ? null : boundSeal);
+      fireEvent.focus(window);
+      expect(question()).toBe(transition === 'one missed sample' ? draft : '');
+      boundView.unmount();
+
+      if (transition !== 'bare expiry') {
+        clock.mockReturnValue(f.grant.startedAt);
+        expect(f.snapshot()).toMatchObject({ accountId: boundGrant.accountId, revision: revision + 1, draft: { question: draft } });
+        advanceAuthSessionOwner(false);
+        auth('buyer-b');
+        f.authorization.mockReturnValue({ ...boundGrant, accountId: 'buyer-b', sessionGeneration: 'other' });
+        render(widget(f.restore()));
+        expect(question()).toBe('');
+        expect(sessionStorage.getItem(f.slot)).toBe(boundSeal);
+      }
+      expect(f.streamQuestion).not.toHaveBeenCalled();
+      expect(conversations.createInquiry).not.toHaveBeenCalled();
+    },
+  );
+
   it('leaves a sealed begin-turn interrupted and recoverable when its post-write clock sample is unavailable', () => {
     const f = fixture();
     const clock = vi.fn<() => number | undefined>(() => f.grant.startedAt);

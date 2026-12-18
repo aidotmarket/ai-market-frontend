@@ -75,6 +75,16 @@ type Checkpoint = {
   release: () => void;
 };
 
+export function bindCheckpoint(checkpoint: Checkpoint, action: Extract<Action, { type: 'bind-listing' | 'bind-response' }>) {
+  const result = checkpoint.accept(action);
+  if (result.status === 'accepted') return result.snapshot;
+  if (result.committed) {
+    // Reuse the live handle's authorization and exact-copy checks.
+    const read = checkpoint.read();
+    if (read.status === 'active') return read.snapshot;
+  }
+}
+
 type Envelope = { version: typeof VERSION; credential: string; nonce: string; ciphertext: string };
 
 const encoder = new TextEncoder();

@@ -1,7 +1,7 @@
 'use client';
 
 import { createContext } from 'react';
-import { clearRetiredCheckpoint, openLiveCheckpoint, type CheckpointOptions, type FlowScope } from './checkpoint';
+import { bindCheckpoint, clearRetiredCheckpoint, openLiveCheckpoint, type CheckpointOptions, type FlowScope } from './checkpoint';
 
 export type RespondAdmission = {
   options: CheckpointOptions & { scope: Extract<FlowScope, { kind: 'respond' }> };
@@ -35,7 +35,6 @@ export function openRespondCheckpoint(admission: RespondAdmission, accountId: st
     result = openLiveCheckpoint(scopedOptions, 'restore', credential, key);
   }
   if (result.status === 'expired' || result.status === 'revoked') clearRetiredCheckpoint(scopedOptions, credential);
-  opening = false;
   if (result.status !== 'ready') return result;
   const { checkpoint } = result;
   const restored = checkpoint.read();
@@ -50,13 +49,16 @@ export function openRespondCheckpoint(admission: RespondAdmission, accountId: st
     return { status: 'unavailable' } as const;
   }
   if (snapshot.accountId == null && snapshot.accountId !== accountId) {
-    const bound = checkpoint.accept({ type: 'bind-response', accountId });
-    if (bound.status !== 'accepted' || bound.snapshot.kind !== 'respond') {
+    const bound = bindCheckpoint(checkpoint, { type: 'bind-response', accountId });
+    if (bound?.kind !== 'respond' || bound.accountId !== accountId
+      || bound.revision !== snapshot.revision + 1 || !isCurrentBinding()) {
       checkpoint.release();
       return { status: 'unavailable' } as const;
     }
-    return { ...result, snapshot: bound.snapshot };
+    opening = false;
+    return { ...result, snapshot: bound };
   }
+  opening = false;
   return { ...result, snapshot };
 }
 

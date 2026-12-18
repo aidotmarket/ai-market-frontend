@@ -998,6 +998,79 @@ describe('DataRequestDetailClient authenticated fallback loading', () => {
       expect(mocks.submitDataRequestResponse).not.toHaveBeenCalled();
     });
 
+    it.each(['one missed sample', 'persistent clock uncertainty', 'bare expiry'] as const)(
+      'reconciles an authenticated Respond handoff after binding with %s',
+      async transition => {
+        mocks.auth.user = null;
+        mocks.auth.isAuthenticated = false;
+        const f = admitted(null);
+        const { options, credential, key } = f.admission;
+        const clock = vi.fn<() => number | undefined>(() => f.grant.startedAt);
+        options.authorizationTime = clock;
+        const readSnapshot = () => {
+          const opened = openCheckpoint(options, 'restore', credential, key);
+          if (opened.status !== 'ready') throw new Error(opened.status);
+          const read = opened.checkpoint.read();
+          opened.checkpoint.release();
+          if (read.status !== 'active' || read.snapshot.kind !== 'respond') throw new Error(read.status);
+          return read.snapshot;
+        };
+        const first = await f.mount();
+        fireEvent.click(screen.getByRole('button', { name: 'Respond' }));
+        fillQuote();
+        const { revision, draft } = readSnapshot();
+        const anonymousSeal = sessionStorage.getItem(slot);
+        first.unmount();
+
+        mocks.auth.user = seller;
+        mocks.auth.isAuthenticated = true;
+        f.grant.accountId = seller.id;
+        f.grant.sessionGeneration = 'bound';
+        f.admission.authOwner = advanceAuthSessionOwner(false);
+        const setItem = Storage.prototype.setItem;
+        const bindWrite = vi.spyOn(Storage.prototype, 'setItem').mockImplementationOnce(function (this: Storage, name, value) {
+          setItem.call(this, name, value);
+          if (transition === 'persistent clock uncertainty') clock.mockReturnValue(undefined);
+          else clock.mockReturnValueOnce(undefined);
+          if (transition === 'bare expiry') f.authorization.mockReturnValueOnce({ status: 'expired' });
+        });
+        const bound = await f.mount('restore');
+        expect(bindWrite).toHaveBeenCalledExactlyOnceWith(slot, expect.any(String));
+        const boundSeal = bindWrite.mock.calls[0][1];
+        bindWrite.mockRestore();
+        expect(boundSeal).not.toBe(anonymousSeal);
+        const assertVisibility = () => {
+          if (transition === 'one missed sample') {
+            expect(field('Proposal')).toHaveProperty('value', draft.proposal);
+            expect(field('Proposed Price (USD)')).toHaveProperty('value', draft.proposedPrice);
+            expect(field('Timeline')).toHaveProperty('value', draft.timeline);
+          } else {
+            expect(screen.queryByRole('textbox', { name: 'Proposal' })).toBeNull();
+            expect(screen.queryByText(draft.proposal)).toBeNull();
+            expect(screen.queryByRole('button', { name: 'Submit Response' })).toBeNull();
+          }
+        };
+        assertVisibility();
+        expect(sessionStorage.getItem(slot)).toBe(transition === 'bare expiry' ? null : boundSeal);
+        fireEvent.focus(window);
+        assertVisibility();
+        bound.unmount();
+
+        if (transition !== 'bare expiry') {
+          clock.mockReturnValue(f.grant.startedAt);
+          expect(readSnapshot()).toMatchObject({ accountId: seller.id, revision: revision + 1, draft });
+          mocks.auth.user = { ...seller, id: 'supplier-2' };
+          f.grant.accountId = mocks.auth.user.id;
+          f.grant.sessionGeneration = 'other';
+          f.admission.authOwner = advanceAuthSessionOwner(false);
+          await f.mount('restore');
+          expect(screen.queryByRole('textbox', { name: 'Proposal' })).toBeNull();
+          expect(sessionStorage.getItem(slot)).toBe(boundSeal);
+        }
+        expect(mocks.submitDataRequestResponse).not.toHaveBeenCalled();
+      },
+    );
+
     it('withholds a legacy edited draft with ambiguous ownership', async () => {
       const f = admitted(null);
       const { options, credential, key } = f.admission;
@@ -1195,6 +1268,34 @@ describe('DataRequestDetailClient authenticated fallback loading', () => {
       expect(screen.queryByText('Available dataset for review')).toBeNull();
       expect(sessionStorage.getItem(slot)).toBeNull();
       expect(mocks.submitDataRequestResponse).not.toHaveBeenCalled();
+    });
+
+    it('shows the acknowledged receipt after one unavailable post-resolve clock sample', async () => {
+      const f = admitted();
+      const clock = vi.fn<() => number | undefined>(() => f.grant.startedAt);
+      f.admission.options.authorizationTime = clock;
+      await f.mount();
+      fireEvent.click(screen.getByRole('button', { name: 'Respond' }));
+      fillQuote();
+      const pending = deferred<DataRequestResponse>();
+      mocks.submitDataRequestResponse.mockReturnValueOnce(pending.promise);
+      fireEvent.click(submit());
+      const sent = sessionStorage.getItem(slot);
+      const receipt = { ...keyedQuote(), request_id: requestId };
+      const setItem = Storage.prototype.setItem;
+      const resolveWrite = vi.spyOn(Storage.prototype, 'setItem').mockImplementationOnce(function (this: Storage, name, value) {
+        setItem.call(this, name, value);
+        clock.mockReturnValueOnce(undefined);
+      });
+      await act(async () => pending.resolve(receipt));
+      expect(resolveWrite).toHaveBeenCalledExactlyOnceWith(slot, expect.any(String));
+      resolveWrite.mockRestore();
+      expect(sessionStorage.getItem(slot)).not.toBe(sent);
+      expect(screen.getByText('Quote recorded')).toBeTruthy();
+      expect(screen.getByText(`Response ID: ${receipt.id} · Status: submitted`)).toBeTruthy();
+      expect(screen.queryByRole('button', { name: 'Check saved quotes' })).toBeNull();
+      expect(screen.queryByRole('button', { name: 'Submit Response' })).toBeNull();
+      expect(mocks.submitDataRequestResponse).toHaveBeenCalledTimes(1);
     });
 
     it.each(['expiry', 'revocation', 'owner change', 'other resource'] as const)('retires the form after %s', async loss => {

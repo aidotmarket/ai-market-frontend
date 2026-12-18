@@ -256,7 +256,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
         sellerRequest = undefined;
         clearTimeout(expiryTimer);
         scheduledDeadline = undefined;
-        setView({ snapshot: null, draft });
+        setView({ snapshot: null, draft, sellerUnconfirmed: draft !== undefined && sellerUnconfirmed });
         if (clockUnavailable) onClockUnavailable?.();
       } else {
         suspend();
@@ -603,7 +603,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
         </button>
       </div>}
       {!returnHold && !snapshot && (!initialEditable || initialInput) && <p role="status" className="mb-3 text-sm text-gray-700">
-        {draft && visible ? 'Listing Q&A expired. Your unsent draft is available to copy.'
+        {draft && visible ? 'Listing Q&A expired. Your draft is available to copy.'
           : initialInput?.pending ? 'Opening Listing Q&A…' : 'Listing Q&A is unavailable for this session.'}
       </p>}
       <textarea aria-label="Your question" autoComplete="off" rows={3} value={question}
@@ -646,8 +646,8 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
       {sellerConflict && <p role="alert">{copy.sellerAlreadyExists}{' '}
         <Link href="/dashboard/inquiries" className="underline">{copy.viewInquiries}</Link>
       </p>}
-      {sellerUnconfirmed && <p role="status">{copy.sellerUnconfirmed}{' '}
-        <Link href="/dashboard/inquiries" className="underline">{copy.viewInquiries}</Link>
+      {sellerUnconfirmed && (snapshot || visible) && <p role="status">{copy.sellerUnconfirmed}
+        {snapshot && <> <Link href="/dashboard/inquiries" className="underline">{copy.viewInquiries}</Link></>}
       </p>}
       {inquiryId && <p role="status">{copy.sellerSent}{' '}
         <Link href={`/dashboard/inquiries/${encodeURIComponent(inquiryId)}`} className="underline">{copy.viewInquiry}</Link>

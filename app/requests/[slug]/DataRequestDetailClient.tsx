@@ -622,8 +622,12 @@ export default function DataRequestDetailClient({
   const recordResponse = useCallback((requestId: string, attempt: ResponseAttempt, response: DataRequestResponse) => {
     const key = attempt.payload.client_response_id;
     if (needsCheckpoint) {
-      const saved = acceptCheckpoint({ type: 'resolve-response', key, outcome: 'confirmed', responseId: response.id });
       if (responseAttempt.current !== attempt) return;
+      const saved = acceptCheckpoint({ type: 'resolve-response', key, outcome: 'confirmed', responseId: response.id });
+      // Reconciliation can clear the attempt and restore this confirmation before merging the receipt.
+      const confirmation = confirmedResponse.current;
+      if (responseAttempt.current !== attempt && (confirmation?.requestId !== requestId
+        || confirmation.key !== key || confirmation.responseId !== response.id)) return;
       if (saved) setResponseDraft(saved.draft);
     } else {
       setResponseDraft(draft => sameResponseDraft(draft, attempt.draft) ? EMPTY_RESPONSE_DRAFT : draft);
