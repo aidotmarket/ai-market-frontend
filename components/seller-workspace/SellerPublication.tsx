@@ -16,7 +16,9 @@ import {readPublication,publishListing,type PublicationReceipt,type PublicationS
 import {belowPublicListingFloor,publicListingPriceCopy,publicPriceRefusal} from '@/lib/public-listing-price';
 import {useAllAILocale} from '@/components/allai/AllAIContext';
 import type {ApprovalReceipt} from '@/api/sellerListingReview';
-import {isCompleteLicenseSelection} from '@/api/listingLicenses';
+import {aiUseModeDisplaySummary,hasEvaluationOnlySelection,isCompleteLicenseSelection,licenseSelectionInvalid,LICENSE_SELECTION_INVALID} from '@/api/listingLicenses';
+import {useEvaluationOnlyLicenceCapability,useEvaluationOnlyStockVerification} from '@/hooks/useEvaluationOnlyStockVerification';
+import {EVALUATION_ONLY_SELLER_SUMMARY} from '@/lib/evaluationOnlyLicenceCopy';
 import {legalIdentityFailure,LEGAL_IDENTITY_SUPPORT_PATH} from '@/api/sellerLegalIdentity';
 export default function SellerPublication({approval,firstPublicationPrice,active,rendered,standalone=false,showSample,onPublished,onDisabled}:{approval:ApprovalReceipt;firstPublicationPrice?:string;active:boolean;rendered:boolean;standalone?:boolean;showSample?:boolean;onPublished?:(receipt:PublicationReceipt)=>void;onDisabled?:()=>void}) {
   const workspaceFlow=useListingFlow();
@@ -46,6 +48,11 @@ export default function SellerPublication({approval,firstPublicationPrice,active
   const identity=useRef<string|null>(null);
   const action=useRef<AbortController|null>(null);
   const state=flow?flow.publication:localState;
+  const selection = approval.license_selection;
+  const evaluationOnly = hasEvaluationOnlySelection(selection);
+  const standaloneCapability = useEvaluationOnlyLicenceCapability(active && evaluationOnly && !flow && !state?.publication);
+  const evaluationOnlyEnabled = flow?.evaluationOnlyEnabled ?? standaloneCapability;
+  const stock = useEvaluationOnlyStockVerification(selection, active && !state?.publication && evaluationOnlyEnabled);
   const flowPublication=flow?.publication;
   useEffect(()=>{
     // The provider clears publication while loading and leaves it null on failure.
@@ -75,7 +82,7 @@ export default function SellerPublication({approval,firstPublicationPrice,active
   useEffect(()=>()=>{action.current?.abort();action.current=null;setBusy(false);},[sessionIdentity]);
   useEffect(()=>{if (!active) {action.current?.abort();action.current=null;setBusy(false);}},[active]);
   async function publish() {
-    if (!active || !rendered || !state?.publication_available || state.publication || priceBlocked || stale || licenceRefusal || action.current || !preparationReady ||
+    if (!stock.ready || !active || !rendered || !state?.publication_available || state.publication || priceBlocked || stale || licenceRefusal || action.current || !preparationReady ||
       (approval.license_selection && (!isCompleteLicenseSelection(approval.license_selection)||!Number.isSafeInteger(approval.license_selection.identity_version)))) return;
     const request=new AbortController();action.current=request;
     if (!identity.current) {
@@ -99,7 +106,9 @@ export default function SellerPublication({approval,firstPublicationPrice,active
       const refusal=amendment ? sampleAmendmentLicenceRefusal(failure) : undefined;
       const identityFailure=legalIdentityFailure(failure);
       const priceRefusal=publicPriceRefusal(failure,priceCopy,priceReadOnly ? 'readOnly' : 'editable');
-      if(priceRefusal) {
+      if (licenseSelectionInvalid(failure)) {
+        setPublicationUnresolved(false);setError(LICENSE_SELECTION_INVALID);
+      } else if(priceRefusal) {
         setPublicationUnresolved(false);
         setPriceError(priceRefusal);
       }
@@ -116,16 +125,19 @@ export default function SellerPublication({approval,firstPublicationPrice,active
   const licenseReady=!approval.license_selection||isCompleteLicenseSelection(approval.license_selection)&&Number.isSafeInteger(approval.license_selection.identity_version);
   return <section aria-label="Publish approved listing" className="space-y-4 rounded-xl border border-indigo-200 bg-white p-5">
     <h3 className="text-lg font-semibold text-gray-900">{amendment ? 'Publish your sample change' : 'Publish your listing'}</h3>
-    {resolvePreparation&&!displayedLicenceRefusal&&<SellerPreparation key={approval.id} approval={approval} active={active} allowPreparation={amendment || !requiresSignedPreparation || !!approval.license_selection} onDisabled={onDisabled} onChange={setPreparation} onLoaded={setPreparationResolved} published={!!publication} publicationBlocked={!state||busy||publicationUnresolved||priceBlocked}/>}
+    {resolvePreparation&&!displayedLicenceRefusal&&<SellerPreparation key={approval.id} approval={approval} active={active} allowPreparation={amendment || !requiresSignedPreparation || !!approval.license_selection} onDisabled={onDisabled} onChange={setPreparation} onLoaded={setPreparationResolved} published={!!publication} publicationBlocked={!state||busy||publicationUnresolved||priceBlocked||!stock.ready}/>}
     {!state && !error && <p role="status" className="text-sm text-gray-600">Checking publication status…</p>}
     {publication ? <><p role="status" className="text-sm text-green-900">{publication.status==='published' && publication.is_listed?'Your listing is published and available in the marketplace.':'This review has been published, but the listing is hidden from search. Open Your listings to manage its availability.'}</p>
       <a href={`/listings/${encodeURIComponent(publication.slug)}`} className="inline-block text-sm font-medium text-indigo-700 underline">View separately attributed current public display: {publication.title}</a>
       {approval.license_selection?.kind==='custom'&&<a href={`/listings/${encodeURIComponent(publication.slug)}`} className="text-sm text-indigo-700 underline">Open verified custom licence on listing</a>}
       {publication.listing_id && <SellerAtAGlance listingId={publication.listing_id} slug={publication.slug} active={active} workspace showSample={showSample ?? amendment} showSampleCount />}</> : state && <>
       <p className="text-sm leading-6 text-gray-700">{amendment ? 'Publishing applies the approved free sample to this listing.' : 'Your approved listing is private. Publishing makes the approved description, tags, price and licence public. The files stay in your storage.'}</p>
-      {approval.license_selection&&<p className="text-sm text-gray-700">{approval.license_selection.kind==='standard'?'Standard (recommended)':'My own licence'} · AI/ML training {approval.license_selection.ai_training?'allowed':'not allowed'} · covenant and authority {approval.license_selection.seller_acceptance.authority_confirmed?'confirmed':'not confirmed'}</p>}
+      {approval.license_selection&&<p className="text-sm text-gray-700">{approval.license_selection.kind==='standard'?'Standard (recommended)':'My own licence'} · {aiUseModeDisplaySummary(approval.license_selection)} · covenant and authority {approval.license_selection.seller_acceptance.authority_confirmed?'confirmed':'not confirmed'}</p>}
+      {evaluationOnly && <p className="text-sm leading-6 text-gray-700">{EVALUATION_ONLY_SELLER_SUMMARY}</p>}
+      {evaluationOnly && !evaluationOnlyEnabled && <p role="alert" className="text-sm text-red-800">{LICENSE_SELECTION_INVALID}</p>}
+      {stock.failed && <p role="alert" className="text-sm text-red-800">The licence documents could not be verified.</p>}
       {priceBlocked && <p role="status" className="text-sm text-amber-900">{priceCopy.publish} <DescribeListingAction/></p>}
-      {state.publication_available ? <button type="button" onClick={publish} disabled={busy || !active || !rendered || priceBlocked || stale || !!licenceRefusal || !licenseReady || !preparationReady} className="rounded-lg bg-indigo-700 px-4 py-2.5 text-sm font-semibold text-white disabled:opacity-50">{busy?'Publishing…':amendment?'Publish sample change':'Publish this listing'}</button>:
+      {state.publication_available ? <button type="button" onClick={publish} disabled={busy || !active || !rendered || priceBlocked || stale || !!licenceRefusal || !licenseReady || !preparationReady || !stock.ready} className="rounded-lg bg-indigo-700 px-4 py-2.5 text-sm font-semibold text-white disabled:opacity-50">{busy?'Publishing…':amendment?'Publish sample change':'Publish this listing'}</button>:
         <p className="text-sm text-gray-600">Publishing is not enabled in this workspace yet. Your approval is saved. Open Your listings to manage your listings. <Link href="/dashboard/listings" className="underline">Your listings</Link></p>}
       {state.publication_available && !amendment && requiresSignedPreparation && !signedPreparation && <p role="status" className="text-sm text-amber-900">
         {approval.license_selection ? 'Prepare and sign the licence for this approved change before publishing.'

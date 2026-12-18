@@ -6,7 +6,9 @@ import { primaryButtonClass } from './ui/button-styles';
 import LicenseReadingDialog from './LicenseReadingDialog';
 import type { ListingLicenseDetails } from '@/types';
 import { api } from '@/api/client';
-import { LICENSE_HASHES_1_0 } from '@/api/listingLicenses';
+import { AI_USE_MODE_EVALUATION_ONLY, LICENSE_HASHES_1_0, aiUseParams, licenseDocumentPath } from '@/lib/licenseStock';
+import { EVALUATION_ONLY_BUYER_SUMMARY, EVALUATION_ONLY_CUSTOM_ADDENDUM } from '@/lib/evaluationOnlyLicenceCopy';
+import {hasEvaluationOnlyBinding, isListingLicenseDetails, validEvaluationOnlyBinding} from '@/lib/listingLicense';
 import {hashLicenseComponentBytes, sha256, verifyCustomText} from '@/lib/customLicenseVerification';
 export {hashLicenseComponentBytes} from '@/lib/customLicenseVerification';
 
@@ -31,6 +33,7 @@ interface DocumentReference {
   code: string;
   version: string;
   params: Record<string, string | boolean>;
+  requireDigestHeader?: boolean;
 }
 
 interface LoadedDocument extends DocumentReference {
@@ -70,15 +73,17 @@ export async function fetchedBytesMatch(
   let canonicalBytes = bytes;
   const mediaType = contentType.split(';')[0].trim().toLowerCase();
   const sourceSha256 = reference.params.source_sha256;
+  if ((reference.requireDigestHeader || reference.params.ai_use_mode === AI_USE_MODE_EVALUATION_ONLY) && mediaType !== 'text/plain') return false;
   if (reference.kind === 'license' && reference.code === 'custom' && mediaType === 'text/plain') {
+    const aiUseMode = reference.params.ai_use_mode === AI_USE_MODE_EVALUATION_ONLY ? AI_USE_MODE_EVALUATION_ONLY : undefined;
     return typeof sourceSha256 === 'string' && typeof reference.params.ai_training === 'boolean' &&
-      await verifyCustomText(bytes, sourceSha256, reference.sha256, reference.params.ai_training) !== null;
+      await verifyCustomText(bytes, sourceSha256, reference.sha256, reference.params.ai_training, aiUseMode) !== null;
   }
   const pdfCanonicalBytes = typeof sourceSha256 === 'string' && /^[a-f0-9]{64}$/.test(sourceSha256)
     ? new TextEncoder().encode(`${canonicalJson({content_type: 'application/pdf', source_sha256: sourceSha256})}\n`)
     : null;
   const expectsPdf = reference.kind === 'license' && reference.code === 'custom' && pdfCanonicalBytes !== null &&
-    await hashLicenseComponentBytes(pdfCanonicalBytes, reference) === reference.sha256;
+    await hashLicenseComponentBytes(pdfCanonicalBytes, {...reference, version: '1'}) === reference.sha256;
   if (expectsPdf && mediaType === 'application/pdf') {
     if (typeof sourceSha256 !== 'string' ||
       await sha256(bytes) !== sourceSha256) return false;
@@ -86,7 +91,8 @@ export async function fetchedBytesMatch(
   } else if (expectsPdf || mediaType === 'application/pdf') {
     return false;
   }
-  return await hashLicenseComponentBytes(canonicalBytes, reference) === reference.sha256;
+  const hashReference = reference.code === 'custom' ? {...reference, version: '1'} : reference;
+  return await hashLicenseComponentBytes(canonicalBytes, hashReference) === reference.sha256;
 }
 
 function documentLocation(url: string): { href: string; apiPath?: string } {
@@ -108,7 +114,8 @@ function documentLocation(url: string): { href: string; apiPath?: string } {
 }
 
 function referencesFor(license: ListingLicenseDetails): DocumentReference[] {
-  const aiTraining = license.params.ai_training;
+  const {ai_training: aiTraining, ai_use_mode: mode} = license.params;
+  const evaluationOnly = mode === AI_USE_MODE_EVALUATION_ONLY;
   // Only the pinned historical hash identifies a covenant whose version was omitted.
   const covenantVersion = license.covenant_version ??
     (license.covenant_sha256 === LICENSE_HASHES_1_0.covenant ? '1.0' : '');
@@ -133,19 +140,20 @@ function referencesFor(license: ListingLicenseDetails): DocumentReference[] {
     params: {},
   }];
   if (license.rider_sha256) {
-    const variant = aiTraining ? 'permitted' : 'not-permitted';
+    const path = licenseDocumentPath('rider', aiTraining, '1.0', mode);
+    const riderLabel = evaluationOnly ? 'Evaluation only' : aiTraining ? 'Permitted' : 'Not permitted';
     references.push({
       kind: 'rider',
-      label: `ai.market AI-Training Rider v1.0 — ${aiTraining ? 'Permitted' : 'Not permitted'}`,
-      canonicalUrl: `/licenses/ai-training-rider/1.0/${variant}`,
-      downloadUrl: `/licenses/ai-training-rider/1.0/${variant}?download=1`,
+      label: `ai.market AI-Training Rider v1.0 — ${riderLabel}`,
+      canonicalUrl: path,
+      downloadUrl: `${path}?download=1`,
       sha256: license.rider_sha256,
       code: 'ai-training',
       version: '1.0',
-      params: { ai_training: aiTraining },
+      params: aiUseParams(aiTraining, mode),
     });
   }
-  return references;
+  return evaluationOnly ? references.map(reference => ({...reference, requireDigestHeader: true})) : references;
 }
 
 function VerifiedLicenceBadge() {
@@ -209,22 +217,27 @@ function VerifiedLicenceBadge() {
 export default function ListingLicenseDisclosure({
   license,
   compact = false,
+  listingId,
   onVerificationChange,
 }: {
   license: ListingLicenseDetails;
   compact?: boolean;
+  listingId?: string;
   onVerificationChange?: (verified: boolean) => void;
 }) {
-  const references = useMemo(() => referencesFor(license), [license]);
-  const [documents, setDocuments] = useState<LoadedDocument[]>(() => references.map((reference) => ({
-    ...reference, state: 'loading', text: null,
-  })));
+  const evaluationOnly = hasEvaluationOnlyBinding(license);
+  const references = useMemo(() => isListingLicenseDetails(license) &&
+    (!hasEvaluationOnlyBinding(license) || validEvaluationOnlyBinding(license, listingId))
+    ? referencesFor(license) : [], [license, listingId]);
+  const [verification, setVerification] = useState<{references: DocumentReference[]; documents: LoadedDocument[]}>();
+  const documents: LoadedDocument[] = verification?.references === references ? verification.documents :
+    references.map(reference => ({...reference, state: 'loading', text: null}));
 
   useEffect(() => {
+    onVerificationChange?.(false);
+    if (!references.length) return;
     let cancelled = false;
     const objectUrls: string[] = [];
-    setDocuments(references.map((reference) => ({ ...reference, state: 'loading', text: null })));
-    onVerificationChange?.(false);
     void Promise.all(references.map(async (reference): Promise<LoadedDocument> => {
       try {
         if (!reference.version) return { ...reference, state: 'error', text: null };
@@ -234,6 +247,7 @@ export default function ListingLicenseDisclosure({
         let responseHeaders: Record<string, unknown>;
         if (location.apiPath) {
           const response = await api.get<ArrayBuffer>(location.apiPath, { responseType: 'arraybuffer', headers: { 'Cache-Control': 'no-store' } });
+          if (reference.requireDigestHeader && response.status !== 200) throw new Error('document fetch failed');
           bytes = new Uint8Array(response.data);
           responseHeaders = response.headers as Record<string, unknown>;
           contentType = String(responseHeaders['content-type'] ?? '');
@@ -242,13 +256,15 @@ export default function ListingLicenseDisclosure({
           if (response.status === 401 || response.status === 403) {
             return { ...reference, state: 'sign_in', text: null };
           }
-          if (!response.ok) throw new Error('document fetch failed');
+          if (!response.ok || (reference.requireDigestHeader && response.status !== 200)) throw new Error('document fetch failed');
           bytes = new Uint8Array(await response.arrayBuffer());
           responseHeaders = Object.fromEntries(response.headers.entries());
           contentType = String(responseHeaders['content-type'] ?? '');
         }
         const customText = reference.kind === 'license' && reference.code === 'custom' && contentType !== 'application/pdf';
-        const matched = (!customText || customTextMetadataMatches(responseHeaders, reference)) &&
+        const digestHeader = responseHeaders['x-license-sha256'];
+        const headerMatches = (!reference.requireDigestHeader && digestHeader === undefined) || digestHeader === reference.sha256;
+        const matched = headerMatches && (!customText || customTextMetadataMatches(responseHeaders, reference)) &&
           await fetchedBytesMatch(bytes, contentType, reference);
         const verifiedMediaType = matched && reference.kind === 'license' && reference.code === 'custom'
           ? contentType.split(';')[0].trim().toLowerCase() as 'text/plain' | 'application/pdf'
@@ -270,7 +286,7 @@ export default function ListingLicenseDisclosure({
       }
     })).then((loaded) => {
       if (cancelled) return;
-      setDocuments(loaded);
+      setVerification({references, documents: loaded});
       onVerificationChange?.(loaded.every((document) => document.state === 'matched'));
     });
     return () => {
@@ -279,21 +295,28 @@ export default function ListingLicenseDisclosure({
     };
   }, [onVerificationChange, references]);
 
-  const standard = license.code === 'standard';
-  const trainingNotice = `AI/ML training is ${license.params.ai_training ? 'permitted' : 'not permitted'} for this listing.`;
-  const summary = [...new Set(license.summary.map((line) => line.trim()))].filter((line) => line && line !== trainingNotice);
   const [primary, ...related] = documents;
+  if (!primary) return (
+    <section aria-label="Licence terms" className="rounded-xl border border-gray-200 p-4">
+      <p role="status" className="text-sm text-red-800">{VERIFICATION_MESSAGES.mismatch}</p>
+    </section>
+  );
+  const standard = license.code === 'standard';
+  const trainingNotice = evaluationOnly ? EVALUATION_ONLY_BUYER_SUMMARY :
+    `AI/ML training is ${license.params.ai_training ? 'permitted' : 'not permitted'} for this listing.`;
+  const summary = evaluationOnly ? [] :
+    [...new Set(license.summary.map(line => line.trim()))].filter(line => line && line !== trainingNotice);
   const customDocument = primary.code === 'custom';
   const canonicalHref = customDocument ? primary.objectUrl : documentLocation(primary.canonicalUrl).href;
   const downloadHref = customDocument ? primary.objectUrl : documentLocation(primary.downloadUrl).href;
   const pendingStates = [...new Set(documents.map(({ state }) => state))].filter((state) => state !== 'matched');
-
   return (
     <section aria-label="Licence terms" className={`flex flex-col gap-3 rounded-xl border border-gray-200 ${compact ? 'p-4' : 'p-5'}`}>
       <h2 className={`${compact ? 'text-base' : 'text-lg'} font-semibold text-gray-900`}>{primary.label}</h2>
-      <p className={`text-sm font-medium ${license.params.ai_training ? 'text-green-900' : 'text-amber-950'}`}>
+      <p className={`text-sm ${evaluationOnly ? 'text-gray-700' : license.params.ai_training ? 'font-medium text-green-900' : 'font-medium text-amber-950'}`}>
         {trainingNotice}
       </p>
+      {evaluationOnly && !standard && <p className="text-sm text-gray-700">{EVALUATION_ONLY_CUSTOM_ADDENDUM}</p>}
       {pendingStates.length === 0 ? <VerifiedLicenceBadge /> : (
         <div role="status" className="space-y-1 text-sm">
           {pendingStates.map((state) => (

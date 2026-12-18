@@ -221,7 +221,10 @@ export default function SellerWorkspacePage() {
     try {
       const current = await getSellerWorkspaceCapabilities();
       if (mountedRef.current && revision === sampleCapabilitiesRead.current && isAuthSessionOwner(owner)) setCapabilities(current);
-    } catch { /* The existing capability report remains authoritative until the next successful read. */ }
+    } catch {
+      if (mountedRef.current && revision === sampleCapabilitiesRead.current && isAuthSessionOwner(owner))
+        setCapabilities(current => current ? {...current, license_ai_evaluation_only: false} : current);
+    }
   }, []);
   const hideSampleAmendments = (draftCopyRemoved = false) => {
     if (sampleDraftId) returnFromAmendment();

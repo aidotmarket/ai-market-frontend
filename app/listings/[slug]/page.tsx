@@ -166,7 +166,9 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
   const legacyLicense = typeof listing.license === 'string' ? listing.license : null;
   const pendingSellerTerms = availability.kind === 'pending-seller-terms';
   const hidePurchasePanel = availability.kind === 'unavailable' && availability.hidePurchasePanel;
-  const purchaseDisabledReason = availability.kind === 'unavailable' ? availability.disabledReason : undefined;
+  const purchaseDisabledReason = availability.kind === 'unavailable' ? availability.disabledReason :
+    listing.license && typeof listing.license === 'object' && !licenseDetails
+      ? 'The current licence could not be verified.' : undefined;
   const atAGlanceSummary = pendingSellerTerms && listing.at_a_glance
     ? {...listing.at_a_glance, sample_availability: undefined}
     : listing.at_a_glance;
@@ -296,7 +298,7 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
             {licenseDetails?.code === 'standard' ? 'ai.market standard terms' : "Seller's own licence"}
           </Link>}
           {licenseDetails && !pendingSellerTerms && <PrePurchaseLicensor />}
-          {licenseDetails && (pendingSellerTerms || hidePurchasePanel) && <ListingLicenseDisclosure license={licenseDetails} />}
+          {licenseDetails && (pendingSellerTerms || hidePurchasePanel) && <ListingLicenseDisclosure license={licenseDetails} listingId={listing.id} />}
           {pendingSellerTerms && <div role="status" className="rounded-lg border border-amber-200 bg-amber-50 p-4 text-sm text-amber-950">
             <p className="font-medium">Not yet available to buy. The seller needs to accept the current terms.</p>
           </div>}

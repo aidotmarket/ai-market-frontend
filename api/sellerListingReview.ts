@@ -125,7 +125,9 @@ export function sameLicenseSelection(left?: LicenseSelection, right?: LicenseSel
   if (!left || !right) return !left && !right;
   return left.kind === right.kind && left.version === right.version &&
     left.identity_version === right.identity_version &&
-    left.ai_training === right.ai_training && left.license_document_id === right.license_document_id &&
+    left.ai_training === right.ai_training &&
+    Object.hasOwn(left, 'ai_use_mode') === Object.hasOwn(right, 'ai_use_mode') && left.ai_use_mode === right.ai_use_mode &&
+    left.license_document_id === right.license_document_id &&
     left.license_sha256 === right.license_sha256 && left.rider_sha256 === right.rider_sha256 &&
     left.covenant_code === right.covenant_code && left.covenant_version === right.covenant_version &&
     left.covenant_sha256 === right.covenant_sha256 &&

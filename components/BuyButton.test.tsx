@@ -16,6 +16,8 @@ import { hashLicenseComponentBytes } from './ListingLicenseDisclosure';
 import { checkoutReplayKey } from '@/lib/checkout-replay';
 import {sha256} from '@/lib/customLicenseVerification';
 import { readFileSync } from 'node:fs';
+import {AI_USE_MODE_EVALUATION_ONLY, LICENSE_HASHES_1_0, LICENSE_HASHES_EVALUATION_ONLY} from '@/lib/licenseStock';
+import {covenantText as covenantFixtures, standardEvaluationText} from '@/tests/fixtures/i1-licence-vectors';
 import { syntheticHeldAgreement } from '@/tests/fixtures/held-checkout-agreement';
 
 const listingsApi = vi.hoisted(() => ({ getListingOwnership: vi.fn() }));
@@ -333,6 +335,39 @@ describe('BuyButton licence acceptance', () => {
     await screen.findByText('We couldn’t verify the licence.');
     expect((screen.getByRole('checkbox', {name:'Confirm licence authority'}) as HTMLInputElement).disabled).toBe(true);
     expect((screen.getByRole('button', {name:'Accept and continue to payment'}) as HTMLButtonElement).disabled).toBe(true);
+    expect(createCheckout).not.toHaveBeenCalled();
+  });
+
+  it('reverifies evaluation-only terms on a version change before letting the buyer accept again', async () => {
+    const path = '/licenses/standard/1.1/ai-evaluation-only';
+    const license = {
+      ...structuredLicense, version: '1.1', params: {ai_training: false, ai_use_mode: AI_USE_MODE_EVALUATION_ONLY},
+      covenant_code: 'marketplace-listing', covenant_sha256: LICENSE_HASHES_1_0.covenant,
+      sha256: LICENSE_HASHES_EVALUATION_ONLY.standard_1_1, full_text_url: path, download_url: `${path}?download=1`,
+    };
+    let available = true;
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url === license.download_url && !available) return new Response(null, {status: 404});
+      const isStandard = url === license.download_url;
+      const response = documentResponse(isStandard ? standardEvaluationText : covenantFixtures['1.0']);
+      response.headers.set('X-License-Sha256', isStandard ? license.sha256 : license.covenant_sha256);
+      return {...response, status: 200};
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const ui = (versionId: string) => <ToastProvider><BuyButton listingId="listing-1" slug="listing" price={20}
+      pricingType="one_time" licenseDetails={license} versionId={versionId} /></ToastProvider>;
+    const view = await renderBuyer(ui('first'));
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([license.download_url, '/licenses/marketplace-listing/1.0?download=1']);
+    await screen.findByText('Verified licence');
+    completeAcceptanceForm();
+    const button = () => screen.getByRole<HTMLButtonElement>('button', {name: 'Accept and continue to payment'});
+    expect(button().disabled).toBe(false);
+    available = false;
+    view.rerender(ui('second'));
+    expect(button().disabled).toBe(true);
+    await screen.findByText('We couldn’t verify the licence.');
+    expect(fetchMock.mock.calls.filter(([url]) => url === license.download_url)).toHaveLength(2);
+    fireEvent.click(button());
     expect(createCheckout).not.toHaveBeenCalled();
   });
 

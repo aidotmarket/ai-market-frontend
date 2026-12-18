@@ -2,7 +2,22 @@
 
 import {useEffect,useId,useRef,useState} from 'react';
 import {
-  LICENSE_HASHES, licenseHashesFor, isCurrentLicenseSelection, CURRENT_COVENANT_VERSION, COVENANT_CONFIRMATION, createStandardSelection, submitCustomLicenseText, licenseDocumentPath,
+  AI_USE_MODE_EVALUATION_ONLY,
+  LICENSE_HASHES,
+  LICENSE_SELECTION_INVALID,
+  hasEvaluationOnlySelection,
+  licenseSelectionInvalid,
+  CURRENT_STANDARD_VERSION,
+  CURRENT_COVENANT_VERSION,
+  COVENANT_CONFIRMATION,
+  aiUseModeFromSelection,
+  createStandardSelection,
+  isCurrentLicenseSelection,
+  licenseDocumentPath,
+  riderLicenseHash,
+  standardLicenseHash,
+  submitCustomLicenseText,
+  type AiUseMode,
   type LicenseSelection,
 } from '@/api/listingLicenses';
 import {MAX_CUSTOM_LICENSE_CODEPOINTS,canonicalizeCustomText} from '@/lib/customLicenseVerification';
@@ -13,6 +28,14 @@ import LicenseReadingDialog from '@/components/LicenseReadingDialog';
 import CustomLicenseMarkdown from '@/components/CustomLicenseMarkdown';
 import CustomLicenseEditor from './CustomLicenseEditor';
 import CountrySelect from '@/components/CountrySelect';
+import {EVALUATION_ONLY_LABEL, EVALUATION_ONLY_SELLER_SUMMARY} from '@/lib/evaluationOnlyLicenceCopy';
+import {useEvaluationOnlyStockVerification} from '@/hooks/useEvaluationOnlyStockVerification';
+
+const AI_USE_OPTIONS: {mode: AiUseMode; label: string}[] = [
+  {mode: 'ai_training_allowed', label: 'Full AI use'},
+  {mode: AI_USE_MODE_EVALUATION_ONLY, label: EVALUATION_ONLY_LABEL},
+  {mode: 'no_ai_training', label: 'No AI use'},
+];
 
 export type IdentityState = {kind:'checking'|'conflict'|'unavailable'} | {kind:'known'|'required';value:SellerLegalIdentity};
 
@@ -26,9 +49,9 @@ ai.market is not a party and gives no legal advice; New York law governs.`;
 
 export const CUSTOM_NOTICE = "The seller's own terms. ai.market did not write these; review them before you accept. The separate ai.market AI-Training Rider and Marketplace Listing Covenant also form part of your record. ai.market is not a party and gives no legal advice.";
 
-export default function SellerLicenseSelection({value, onChange, disabled = false,onIdentityStateChange,onLegalDirtyChange,legalIdentityEnabled=false}: {
+export default function SellerLicenseSelection({value, onChange, disabled = false,onIdentityStateChange,onLegalDirtyChange,legalIdentityEnabled=false,evaluationOnlyEnabled=false}: {
   value: LicenseSelection; onChange: (value: LicenseSelection) => void; disabled?: boolean;
-  onIdentityStateChange?:(state:IdentityState)=>void;onLegalDirtyChange?:(dirty:boolean)=>void;legalIdentityEnabled?:boolean;
+  onIdentityStateChange?:(state:IdentityState)=>void;onLegalDirtyChange?:(dirty:boolean)=>void;legalIdentityEnabled?:boolean; evaluationOnlyEnabled?:boolean;
 }) {
   const [legalState,setLegalState]=useState<IdentityState>({kind:'checking'});
   const [legalName,setLegalName]=useState('');
@@ -109,6 +132,11 @@ export default function SellerLicenseSelection({value, onChange, disabled = fals
   const submissionVersion = useRef(0);
   const identity = value.seller_acceptance;
   const stale = !isCurrentLicenseSelection(value);
+  const evaluationOnly = value.ai_use_mode === AI_USE_MODE_EVALUATION_ONLY;
+  const invalidMode = hasEvaluationOnlySelection(value) && (!evaluationOnlyEnabled || !evaluationOnly ||
+    value.ai_training !== false || (value.kind === 'standard' ? value.version !== '1.1' : value.version !== '1'));
+  const stock = useEvaluationOnlyStockVerification(value, evaluationOnlyEnabled && !invalidMode);
+  const evaluationOnlyUnavailable = hasEvaluationOnlySelection(value) && !evaluationOnlyEnabled;
   const updateIdentity = (field: 'signer_name' | 'signer_title' | 'authority_confirmed', next: string | boolean) => {
     if(field!=='authority_confirmed')signerEdited.current=true;
     onChange({...value, seller_acceptance: {...identity, [field]: next}});
@@ -120,41 +148,80 @@ export default function SellerLicenseSelection({value, onChange, disabled = fals
     onChange({...value, ...changes, license_document_id: null, license_sha256: '',
       seller_acceptance: {...identity, authority_confirmed: false}});
   };
+  const currentAiUseMode: AiUseMode = aiUseModeFromSelection(value);
   const chooseKind = (kind: LicenseSelection['kind']) => {
+    if (invalidMode) return;
     submissionVersion.current += 1;
     setCustomPreview(null);
     setSubmitError('');
     const invalidatedIdentity={...identity,authority_confirmed:false};
     // Keep the verified legal identity version across licence-kind changes; only authority is re-confirmed.
-    if (kind === 'standard') onChange({...createStandardSelection(value.ai_training), seller_acceptance: invalidatedIdentity,
+    if (kind === 'standard') onChange({...createStandardSelection(value.ai_training, value.ai_use_mode), seller_acceptance: invalidatedIdentity,
       ...(value.identity_version === undefined ? {} : {identity_version: value.identity_version})});
-    else onChange({...value, kind: 'custom', version: '1.0', covenant_version: CURRENT_COVENANT_VERSION, covenant_sha256: LICENSE_HASHES.covenant, license_document_id: null, license_sha256: '',
-      rider_sha256: LICENSE_HASHES.rider[String(value.ai_training) as 'true' | 'false'],seller_acceptance:invalidatedIdentity});
+    else onChange({...value, kind: 'custom', version: evaluationOnly ? '1' : '1.0', covenant_version: CURRENT_COVENANT_VERSION, covenant_sha256: LICENSE_HASHES.covenant, license_document_id: null, license_sha256: '',
+      rider_sha256: riderLicenseHash(value.ai_training, value.ai_use_mode),seller_acceptance:invalidatedIdentity});
   };
-  const setAiTraining = (aiTraining: boolean) => {
-    if (value.kind === 'standard') onChange({...value, ai_training: aiTraining,
-      license_sha256: licenseHashesFor(value.version).standard[String(aiTraining) as 'true' | 'false'],seller_acceptance:{...identity,authority_confirmed:false}});
-    else invalidateCustom({ai_training: aiTraining, rider_sha256: LICENSE_HASHES.rider[String(aiTraining) as 'true' | 'false']});
+  const setAiUseMode = (mode: AiUseMode) => {
+    if (mode === AI_USE_MODE_EVALUATION_ONLY && !evaluationOnlyEnabled) {
+      setSubmitError(LICENSE_SELECTION_INVALID);
+      return;
+    }
+    const aiTraining = mode === 'ai_training_allowed';
+    const nextAiUseMode = mode === AI_USE_MODE_EVALUATION_ONLY ? AI_USE_MODE_EVALUATION_ONLY : undefined;
+    const baseWithoutMode: LicenseSelection = {...value};
+    delete baseWithoutMode.ai_use_mode;
+    const modePatch = nextAiUseMode ? {ai_use_mode: nextAiUseMode} : {};
+    if (value.kind === 'standard') {
+      const targetVersion = nextAiUseMode ? CURRENT_STANDARD_VERSION : value.version;
+      onChange({
+        ...baseWithoutMode,
+        ...modePatch,
+        version: targetVersion,
+        ...(nextAiUseMode ? {
+          covenant_code: 'marketplace-listing' as const, covenant_version: CURRENT_COVENANT_VERSION,
+          covenant_sha256: LICENSE_HASHES.covenant, license_document_id: null, rider_sha256: null,
+        } : {}),
+        ai_training: aiTraining,
+        license_sha256: standardLicenseHash(targetVersion, aiTraining, nextAiUseMode),
+        seller_acceptance: {...identity, authority_confirmed: false},
+      });
+    } else {
+      submissionVersion.current += 1;
+      setCustomPreview(null);
+      setSubmitError('');
+      onChange({
+        ...baseWithoutMode,
+        ...modePatch,
+        ai_training: aiTraining,
+        version: nextAiUseMode ? '1' : '1.0',
+        license_document_id: null,
+        license_sha256: '',
+        rider_sha256: riderLicenseHash(aiTraining, nextAiUseMode),
+        seller_acceptance: {...identity, authority_confirmed: false},
+      });
+    }
   };
   async function submit() {
+    if (invalidMode) return;
     const version = ++submissionVersion.current;
     setSubmitting(true); setSubmitError(''); setCustomPreview(null);
     const submittedTitle = title;
     const submittedText = text;
     const submittedTraining = value.ai_training;
+    const submittedMode = value.ai_use_mode;
     try {
-      const result = await submitCustomLicenseText(submittedTitle, submittedText, submittedTraining);
+      const result = await submitCustomLicenseText(submittedTitle, submittedText, submittedTraining, submittedMode);
       if (version !== submissionVersion.current) return;
       setCustomPreview({id:result.id,title:result.title,text:result.text});
-      verifiedTitles.current.set(JSON.stringify([result.text, submittedTraining]), result.title);
-      onChange({...value, kind: 'custom', version: '1.0', license_document_id: result.id,
-        license_sha256: result.license_sha256, rider_sha256: LICENSE_HASHES.rider[String(value.ai_training) as 'true' | 'false'],
+      verifiedTitles.current.set(JSON.stringify([result.text, submittedTraining, submittedMode ?? null]), result.title);
+      onChange({...value, kind: 'custom', version: submittedMode ? '1' : '1.0', license_document_id: result.id,
+        license_sha256: result.license_sha256, rider_sha256: riderLicenseHash(submittedTraining, submittedMode),
         covenant_version: CURRENT_COVENANT_VERSION, covenant_sha256: LICENSE_HASHES.covenant, seller_acceptance: {...identity, authority_confirmed: false}});
     } catch (error) {
       if (version !== submissionVersion.current) return;
       const code = (error as {response?: {data?: {detail?: {code?: string}}}})?.response?.data?.detail?.code ??
         (error instanceof Error ? error.message : undefined);
-      const storedTitle = verifiedTitles.current.get(JSON.stringify([canonicalizeCustomText(submittedText), submittedTraining]));
+      const storedTitle = verifiedTitles.current.get(JSON.stringify([canonicalizeCustomText(submittedText), submittedTraining, submittedMode ?? null]));
       const messages: Record<string,string> = {
         LICENSE_SIZE_INVALID: 'Enter nonempty terms of at most 65,536 Unicode characters.',
         LICENSE_DOCUMENT_INVALID: `The licence was refused. Check the title and characters.${storedTitle && storedTitle !== submittedTitle.trim() ? ` A previously verified submission used title “${storedTitle}” for the same terms and training choice.` : ''}`,
@@ -163,7 +230,7 @@ export default function SellerLicenseSelection({value, onChange, disabled = fals
         LICENSE_PROHIBITED_TERMS: 'Remove terms that conflict with marketplace rules.',
         LICENSE_TEXT_INVALID_UTF8: 'The licence text is not valid UTF-8.',
       };
-      setSubmitError(messages[code ?? ''] ?? 'The custom licence could not be submitted or verified. Please try again.');
+      setSubmitError(licenseSelectionInvalid(error) ? LICENSE_SELECTION_INVALID : messages[code ?? ''] ?? 'The custom licence could not be submitted or verified. Please try again.');
     } finally { if (version === submissionVersion.current) setSubmitting(false); }
   }
   const [customPreviewUrl,setCustomPreviewUrl]=useState('');
@@ -179,6 +246,9 @@ export default function SellerLicenseSelection({value, onChange, disabled = fals
   const legalChanged=legalState.kind==='required'?Boolean(legalName.trim()||country):Boolean(knownLegal&&(legalName.trim()!==knownLegal.legal_name||country!==knownLegal.jurisdiction));
   const legalDirty=Boolean(knownLegal&&editingLegal&&legalChanged);
   useEffect(()=>{onLegalDirtyChange?.(legalDirty);},[legalDirty,onLegalDirtyChange]);
+  const standardPath = invalidMode ? undefined : licenseDocumentPath('standard', value.ai_training,
+    value.kind === 'standard' ? value.version : CURRENT_STANDARD_VERSION, value.ai_use_mode);
+  const riderPath = invalidMode ? undefined : licenseDocumentPath('rider', value.ai_training, '1.0', value.ai_use_mode);
   return <div className="space-y-4">
     {legalIdentityEnabled&&<section aria-label="Legal details for the licence" className="space-y-3 rounded-xl border border-gray-200 bg-white p-5">
       {legalState.kind==='checking'&&<p role="status">Checking your legal details…</p>}
@@ -194,24 +264,35 @@ export default function SellerLicenseSelection({value, onChange, disabled = fals
       {legalState.kind==='unavailable'&&<p role="alert">We could not check your legal details right now. <button type="button" className="underline" onClick={()=>void checkIdentity()}>Retry</button></p>}
       {legalError&&<p role="alert" className="text-sm text-red-800">{legalError}</p>}
     </section>}
-  <fieldset disabled={disabled || submitting || !known} aria-describedby={showLegalIdentityHint ? legalIdentityHintId : undefined} className="space-y-5 rounded-xl border border-gray-200 bg-white p-5 disabled:[&_:is(input,select,textarea,button):disabled]:cursor-not-allowed disabled:[&_:is(input,select,textarea,button):disabled]:opacity-50">
+  <fieldset disabled={disabled || submitting || !known || evaluationOnlyUnavailable} aria-describedby={showLegalIdentityHint ? legalIdentityHintId : undefined} className="space-y-5 rounded-xl border border-gray-200 bg-white p-5 disabled:[&_:is(input,select,textarea,button):disabled]:cursor-not-allowed disabled:[&_:is(input,select,textarea,button):disabled]:opacity-50">
     <legend className="px-1 text-lg font-semibold text-gray-900">How can buyers use this data?</legend>
     {showLegalIdentityHint&&<p id={legalIdentityHintId} className="text-sm text-amber-900">Save your legal name and country first to sign a licence</p>}
-    {stale && <p role="alert">This saved licence selection is out of date. Re-select the licence and covenant at the current version, then sign again. <button type="button" onClick={() => chooseKind(value.kind)}>Re-select at current version</button></p>}
+    {invalidMode && <p role="alert" className="text-sm text-red-800">{LICENSE_SELECTION_INVALID}</p>}
+    {stock.failed && <p role="alert" className="text-sm text-red-800">The licence documents could not be verified.</p>}
+    {stale && !invalidMode && <p role="alert">This saved licence selection is out of date. Re-select the licence and covenant at the current version, then sign again. <button type="button" onClick={() => chooseKind(value.kind)}>Re-select at current version</button></p>}
     <div className="grid gap-4 sm:grid-cols-2">
       <label className={`rounded-xl border p-4 ${value.kind === 'standard' ? 'border-indigo-500 bg-indigo-50' : 'border-gray-200'}`}>
-        <span className="flex items-center gap-2 font-semibold"><input type="radio" name="listing-license-kind" checked={value.kind === 'standard'} onChange={() => chooseKind('standard')} />Standard <span className="text-xs font-medium text-indigo-700">Recommended</span><a className="text-sm font-medium text-indigo-700 underline" href={licenseDocumentPath('standard',value.ai_training,value.kind==='standard'?value.version:undefined)} target="_blank" rel="noopener noreferrer" onClick={event=>event.stopPropagation()}>Read licence</a></span>
+        <span className="flex items-center gap-2 font-semibold"><input type="radio" disabled={invalidMode} name="listing-license-kind" checked={value.kind === 'standard'} onChange={() => chooseKind('standard')} />Standard <span className="text-xs font-medium text-indigo-700">Recommended</span>{standardPath && <a className="text-sm font-medium text-indigo-700 underline" href={standardPath} target="_blank" rel="noopener noreferrer" onClick={event=>event.stopPropagation()}>Read licence</a>}</span>
         <span className="mt-2 block text-sm text-gray-600">Balanced ai.market terms. Buyers may not redistribute or resell the dataset.</span>
       </label>
       <label className={`rounded-xl border p-4 ${value.kind === 'custom' ? 'border-indigo-500 bg-indigo-50' : 'border-gray-200'}`}>
-        <span className="flex items-center gap-2 font-semibold"><input type="radio" name="listing-license-kind" checked={value.kind === 'custom'} onChange={() => chooseKind('custom')} />My own licence</span>
+        <span className="flex items-center gap-2 font-semibold"><input type="radio" disabled={invalidMode} name="listing-license-kind" checked={value.kind === 'custom'} onChange={() => chooseKind('custom')} />My own licence</span>
         <span className="mt-2 block text-sm text-gray-600">Type or paste your own English licence terms.</span>
       </label>
     </div>
-    <label className="flex items-center justify-between gap-4 rounded-lg border border-gray-200 p-4 text-sm font-medium text-gray-900">
+    {evaluationOnlyEnabled ? <fieldset className="space-y-2 rounded-lg border border-gray-200 p-4">
+      <legend className="px-1 text-sm font-semibold text-gray-900">AI and machine learning use</legend>
+      {AI_USE_OPTIONS.map(({mode, label}) => <label key={mode} className="flex items-center gap-3 text-sm text-gray-900">
+        <input type="radio" name="listing-ai-use-mode" checked={!invalidMode && currentAiUseMode === mode}
+          onChange={() => setAiUseMode(mode)} className="h-4 w-4 accent-indigo-700" />
+        {label}
+      </label>)}
+    </fieldset> : !evaluationOnlyUnavailable && <label className="flex items-center justify-between gap-4 rounded-lg border border-gray-200 p-4 text-sm font-medium text-gray-900">
       <span>Allow AI/ML training <span className="block text-xs font-normal text-gray-500">{value.ai_training ? 'Allow' : 'Do not allow'}</span></span>
-      <input aria-label="Allow AI/ML training" type="checkbox" checked={value.ai_training} onChange={event => setAiTraining(event.target.checked)} className="h-5 w-5 accent-indigo-700" />
-    </label>
+      <input aria-label="Allow AI/ML training" type="checkbox" checked={value.ai_training}
+        onChange={event => setAiUseMode(event.target.checked ? 'ai_training_allowed' : 'no_ai_training')} className="h-5 w-5 accent-indigo-700" />
+    </label>}
+    {evaluationOnly && <p className="text-sm leading-6 text-gray-700">{EVALUATION_ONLY_SELLER_SUMMARY}</p>}
     {value.kind === 'custom' && <div className="space-y-3">
       <p className="rounded-lg bg-amber-50 p-4 text-sm text-amber-900">{CUSTOM_NOTICE}</p>
       <label className="block text-sm font-medium text-gray-900">Licence title
@@ -225,19 +306,19 @@ export default function SellerLicenseSelection({value, onChange, disabled = fals
       {customPreview?.id === value.license_document_id && <section aria-label="Verified custom licence preview" className="rounded-lg border border-green-300 p-4"><h3 className="font-medium">{customPreview.title}</h3><p role="status" className="text-sm text-green-800">Custom licence text saved and verified.</p><div className="mt-3 max-h-96 overflow-auto"><CustomLicenseMarkdown text={customPreview.text}/></div></section>}
       {submitError && <p role="alert" className="text-sm text-red-800">{submitError}</p>}
     </div>}
-    <details className="rounded-lg border border-gray-200 p-4">
+    {!evaluationOnly && <details className="rounded-lg border border-gray-200 p-4">
       <summary className="cursor-pointer font-medium text-indigo-700">Read the summary and full terms</summary>
       <p className="mt-3 whitespace-pre-line text-sm leading-6 text-gray-700">{value.kind === 'standard' ? STANDARD_SELLER_SUMMARY : CUSTOM_NOTICE}</p>
       {value.kind==='custom'&&customPreview?.id===value.license_document_id&&<div className="mt-3 max-h-96 overflow-auto"><CustomLicenseMarkdown text={customPreview.text}/></div>}
-    </details>
-    <div className="flex flex-wrap gap-4 text-sm">{value.kind==='standard'?<LicenseReadingDialog label="Read full licence" href={licenseDocumentPath('standard',value.ai_training,value.kind==='standard'?value.version:undefined)}/>:customPreview?.id===value.license_document_id?<LicenseReadingDialog label="Read full licence" href={customPreviewUrl} text={customPreview.text} customMarkdown/>:<span>Save your custom licence text first to read the verified full licence.</span>}
-      {value.kind==='custom'&&<LicenseReadingDialog label="Read AI-Training Rider" href={licenseDocumentPath('rider',value.ai_training)} />}
+    </details>}
+    <div className="flex flex-wrap gap-4 text-sm">{value.kind==='standard'?<LicenseReadingDialog label="Read full licence" href={standardPath} text={standardPath ? stock.texts?.[standardPath] : undefined}/>:customPreview?.id===value.license_document_id?<LicenseReadingDialog label="Read full licence" href={customPreviewUrl} text={customPreview.text} customMarkdown/>:<span>Save your custom licence text first to read the verified full licence.</span>}
+      {value.kind==='custom'&&<LicenseReadingDialog label="Read AI-Training Rider" href={riderPath} text={riderPath ? stock.texts?.[riderPath] : undefined} />}
       <LicenseReadingDialog label="Read Marketplace Listing Covenant" href={licenseDocumentPath('covenant',undefined,value.covenant_version)} /></div>
     <div className="grid gap-4 sm:grid-cols-2">
       <label className="text-sm font-medium text-gray-900">Signer full name<input aria-label="Signer full name" value={identity.signer_name} onChange={event => updateIdentity('signer_name', event.target.value)} className="mt-2 block w-full rounded-lg border border-gray-300 px-3 py-2" /></label>
       <label className="text-sm font-medium text-gray-900">Signer title<input aria-label="Signer title" value={identity.signer_title} onChange={event => updateIdentity('signer_title', event.target.value)} className="mt-2 block w-full rounded-lg border border-gray-300 px-3 py-2" /></label>
     </div>
-    <label className="flex items-start gap-3 text-sm leading-6 text-gray-700"><input aria-label="Confirm covenant and authority" type="checkbox" checked={identity.authority_confirmed && !stale} disabled={stale || value.kind === 'custom' && !value.license_document_id} onChange={event => updateIdentity('authority_confirmed', event.target.checked)} className="mt-1 h-4 w-4 accent-indigo-700" /><span>{COVENANT_CONFIRMATION}</span></label>
+    <label className="flex items-start gap-3 text-sm leading-6 text-gray-700"><input aria-label="Confirm covenant and authority" type="checkbox" checked={identity.authority_confirmed && !stale} disabled={stale || invalidMode || !stock.ready || value.kind === 'custom' && !value.license_document_id} onChange={event => updateIdentity('authority_confirmed', event.target.checked)} className="mt-1 h-4 w-4 accent-indigo-700" /><span>{COVENANT_CONFIRMATION}</span></label>
     {value.kind==='custom'&&!value.license_document_id&&<p className="text-xs text-gray-600">Save your custom licence text before confirming.</p>}
   </fieldset></div>;
 }

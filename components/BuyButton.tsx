@@ -20,6 +20,7 @@ import CountrySelect from '@/components/CountrySelect';
 import type { BuyerOrder, LicenseAcceptanceFields, ListingLicenseDetails } from '@/types';
 import { AxiosError } from 'axios';
 import ListingLicenseDisclosure from '@/components/ListingLicenseDisclosure';
+import {hasEvaluationOnlyBinding} from '@/lib/listingLicense';
 import { checkoutReplayKey, readCheckoutReplay, saveCheckoutReplay, clearCheckoutReplay, replayMatchesHeldAgreement, type CheckoutReplay } from '@/lib/checkout-replay';
 import { checkoutTextHash, heldAgreementRefusal, readHeldAgreement, type HeldAgreement } from '@/lib/checkout-held-agreement';
 import { useListingOwnership } from '@/hooks/useListingOwnership';
@@ -78,7 +79,13 @@ export default function BuyButton({
   const [businessLegalName, setBusinessLegalName] = useState('');
   const [jurisdiction, setJurisdiction] = useState('');
   const [authorityConfirmed, setAuthorityConfirmed] = useState(false);
-  const [licenseVerified, setLicenseVerified] = useState(false);
+  const evaluationOnly = hasEvaluationOnlyBinding(licenseDetails);
+  const componentHashes = [licenseDetails?.sha256, licenseDetails?.covenant_sha256, licenseDetails?.rider_sha256];
+  const licenceScope = JSON.stringify(evaluationOnly ? [listingId, versionId, licenseDetails?.code, licenseDetails?.version,
+    licenseDetails?.variant, licenseDetails?.params, licenseDetails?.covenant_code, licenseDetails?.covenant_version,
+    licenseDetails?.full_text_url, licenseDetails?.download_url, ...componentHashes] : componentHashes);
+  const [verifiedScope, setVerifiedScope] = useState<string | null>(null);
+  const licenseVerified = verifiedScope === licenceScope;
   const [checkoutRefusal, setCheckoutRefusal] = useState<CheckoutRefusal | null>(null);
   const domainEnabled = checkoutDomainEnabled();
   const openInspection = handoffReview?.openInspection;
@@ -88,7 +95,8 @@ export default function BuyButton({
     ? JSON.stringify([inspectedAgreement.version, inspectedAgreement.sha256, inspectedAgreement.checkbox])
     : handoffReview && handoffReview.agreement !== null ? 'invalid' : null;
   // Only committed context changes retire work; object/token refresh and field edits do not.
-  const visitContext = JSON.stringify([requestIdentity, isAuthenticated, isOwner, domainEnabled, getTermsPartyContext(user), inspectionKey]);
+  const visitContext = JSON.stringify([requestIdentity, isAuthenticated, isOwner, domainEnabled, getTermsPartyContext(user), inspectionKey,
+    evaluationOnly ? licenceScope : null]);
   const checkoutVisit = useRef<{ context: string } | null>(null);
   const acceptedRequest = useRef<(CheckoutReplay & { identity: string; options: DomainCheckoutOptions }) | null>(null);
   const [processingIdentity, setProcessingIdentity] = useState<string | null>(null);
@@ -101,7 +109,7 @@ export default function BuyButton({
   const heldUnavailable = !agreement && (!!heldRefusal || inspectionKey === 'invalid');
   const heldScope = JSON.stringify([visitContext, price, licenseDetails?.sha256, licenseDetails?.covenant_sha256, licenseDetails?.rider_sha256,
     agreement?.version, agreement?.sha256, agreement?.checkbox]);
-  const reviewAction = agreement || handoffReview ? JSON.stringify([heldScope, heldConfirmed, authorityConfirmed, licenseVerified, disabledReason,
+  const reviewAction = agreement || handoffReview || evaluationOnly ? JSON.stringify([heldScope, heldConfirmed, authorityConfirmed, licenseVerified, disabledReason,
     typedName, signerTitle, businessLegalName, jurisdiction]) : null;
   const currentReviewAction = useRef<string | null>(null);
 
@@ -118,13 +126,12 @@ export default function BuyButton({
     setHeldRefusal(null);
     return () => { checkoutVisit.current = null; };
   }, [visitContext]);
-  const handleVerificationChange = useCallback((verified: boolean) => setLicenseVerified(verified), []);
+  const handleVerificationChange = useCallback((verified: boolean) => setVerifiedScope(verified ? licenceScope : null), [licenceScope]);
 
   useEffect(() => {
     setAuthorityConfirmed(false);
-    setLicenseVerified(false);
     setCheckoutRefusal(previous => domainEnabled && previous?.blocked ? previous : null);
-  }, [domainEnabled, licenseDetails?.sha256, licenseDetails?.covenant_sha256, licenseDetails?.rider_sha256]);
+  }, [domainEnabled, licenceScope]);
 
   useEffect(() => {
     const handoffToken = checkoutContext?.handoffToken;
@@ -186,12 +193,12 @@ export default function BuyButton({
   // Unauthenticated: redirect to login
   if (!isAuthenticated) {
     if (disabledReason) {
-      return <>{licenseDetails && <ListingLicenseDisclosure license={licenseDetails} />}<DisabledBuyButton price={price} reason={disabledReason} /></>;
+      return <>{licenseDetails && <ListingLicenseDisclosure key={licenceScope} license={licenseDetails} listingId={listingId} />}<DisabledBuyButton price={price} reason={disabledReason} /></>;
     }
 
     return (
       <>
-      {licenseDetails && <ListingLicenseDisclosure license={licenseDetails} />}
+      {licenseDetails && <ListingLicenseDisclosure key={licenceScope} license={licenseDetails} listingId={listingId} />}
       <SignedOutPurchase
         slug={slug}
         price={price}
@@ -221,7 +228,12 @@ export default function BuyButton({
   }
 
   const replay = acceptedRequest.current?.identity === requestIdentity ? acceptedRequest.current : null;
-  const replayBlocked = !!replay && (replay.heldReviewBlocked || replay.handoffClaimChanged || handoffReview?.checking || (handoffReview && (
+  const replayLicenseBlocked = !!replay && evaluationOnly && !recoveryOnly && (
+    !licenseVerified || replay.acceptance.accept_license_sha256 !== licenseDetails?.sha256 ||
+    replay.acceptance.accept_covenant_sha256 !== licenseDetails?.covenant_sha256 ||
+    replay.acceptance.accept_rider_sha256 !== licenseDetails?.rider_sha256
+  );
+  const replayBlocked = !!replay && (replayLicenseBlocked || replay.heldReviewBlocked || replay.handoffClaimChanged || handoffReview?.checking || (handoffReview && (
     handoffReview.agreement !== null
       ? !inspectedAgreement || !replayMatchesHeldAgreement(replay, inspectedAgreement)
       // Consumed but not yet admitted attempts can have no frozen instrument.
@@ -392,6 +404,8 @@ export default function BuyButton({
       </div>;
 
   if (domainEnabled && processingIdentity === requestIdentity) return <div className="space-y-4">
+    {evaluationOnly && licenseDetails && !recoveryOnly && <ListingLicenseDisclosure key={licenceScope}
+      license={licenseDetails} listingId={listingId} compact onVerificationChange={handleVerificationChange} />}
     {replayBlocked
       ? <div role="alert"><p>Checkout recovery is blocked. Check the status of the original purchase.</p>
         {handoffReview
@@ -408,7 +422,7 @@ export default function BuyButton({
   if (purchasedOrder) {
     return (
       <>
-      {licenseDetails && <ListingLicenseDisclosure license={licenseDetails} />}
+      {licenseDetails && <ListingLicenseDisclosure key={licenceScope} license={licenseDetails} listingId={listingId} />}
       <Link
         href={`/dashboard/orders/${purchasedOrder.id}`}
         className="block w-full rounded-lg bg-green-600 px-4 py-2.5 text-sm font-medium text-white text-center hover:bg-green-700"
@@ -426,7 +440,7 @@ export default function BuyButton({
       <div className="space-y-5">
         <TermsGatePrompt />
         {usesCardProceedsTerms(termsVersion) && <p className="text-sm text-gray-600">{CARD_BUYER_TOTAL}</p>}
-        <ListingLicenseDisclosure license={licenseDetails} compact onVerificationChange={handleVerificationChange} />
+        <ListingLicenseDisclosure key={licenceScope} license={licenseDetails} listingId={listingId} compact onVerificationChange={handleVerificationChange} />
         <div className="grid gap-4 sm:grid-cols-2">
           <label className="text-sm font-medium text-gray-900">Typed full name
             <input value={typedName} onChange={(event) => { setTypedName(event.target.value); setAuthorityConfirmed(false); }} maxLength={255} autoComplete="name" className="mt-2 block w-full rounded-lg border border-gray-300 px-3 py-2" />

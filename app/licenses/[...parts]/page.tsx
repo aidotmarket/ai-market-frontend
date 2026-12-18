@@ -2,6 +2,9 @@ import type { Metadata } from 'next';
 import Link from 'next/link';
 import { notFound } from 'next/navigation';
 import PrePurchaseLicensor from '@/components/PrePurchaseLicensor';
+import {EVALUATION_ONLY_BUYER_SUMMARY} from '@/lib/evaluationOnlyLicenceCopy';
+import {AI_USE_MODE_EVALUATION_ONLY, LICENSE_HASHES_EVALUATION_ONLY, aiUseParams} from '@/lib/licenseStock';
+import {hashLicenseComponentBytes} from '@/lib/customLicenseVerification';
 
 type Props = { params: Promise<{ parts: string[] }> };
 type StockDocument = {
@@ -18,12 +21,15 @@ const hashPattern = /^[a-f0-9]{64}$/;
 const termsReference = 'ai.market marketplace terms';
 const stockPaths = new Set([
   'standard/1.1/ai-training',
+  'standard/1.1/ai-evaluation-only',
   'standard/1.1/no-ai-training',
   'marketplace-listing/1.1',
+  'marketplace-listing/1.2',
   'standard/1.0/ai-training',
   'standard/1.0/no-ai-training',
   'marketplace-listing/1.0',
   'ai-training-rider/1.0/permitted',
+  'ai-training-rider/1.0/evaluation-only',
   'ai-training-rider/1.0/not-permitted',
 ]);
 
@@ -39,7 +45,11 @@ async function getDocument(parts: string[]): Promise<StockDocument | CustomNotic
   if (!custom && !stockPaths.has(path)) notFound();
   const apiBase = getApiBase();
   const suffix = custom ? '' : '?format=json';
-  const response = await fetch(`${apiBase}/api/v1/licenses/${path}${suffix}`, { next: { revalidate: 3600 } });
+  const standardEvaluation = path === 'standard/1.1/ai-evaluation-only';
+  const riderEvaluation = path === 'ai-training-rider/1.0/evaluation-only';
+  const evaluationOnly = standardEvaluation || riderEvaluation;
+  const response = await fetch(`${apiBase}/api/v1/licenses/${path}${suffix}`,
+    evaluationOnly ? {cache: 'no-store'} : {next: {revalidate: 3600}});
   if (response.status === 404) notFound();
   if (!response.ok) throw new Error('The licence document is unavailable');
   const data: unknown = await response.json();
@@ -54,6 +64,18 @@ async function getDocument(parts: string[]): Promise<StockDocument | CustomNotic
       !data.summary.every((line: unknown) => typeof line === 'string') ||
       typeof data.full_text !== 'string' || typeof data.sha256 !== 'string' || !hashPattern.test(data.sha256)) {
     throw new Error('Invalid licence document response');
+  }
+  if (evaluationOnly) {
+    const expected = standardEvaluation ? LICENSE_HASHES_EVALUATION_ONLY.standard_1_1 : LICENSE_HASHES_EVALUATION_ONLY.rider_1_0;
+    const params = aiUseParams(false, AI_USE_MODE_EVALUATION_ONLY);
+    if (response.status !== 200 || data.sha256 !== expected || response.headers.get('x-license-sha256') !== expected ||
+        !isRecord(data.parameters) || Object.keys(data.parameters).length !== 2 ||
+        data.parameters.ai_training !== false || data.parameters.ai_use_mode !== AI_USE_MODE_EVALUATION_ONLY ||
+        await hashLicenseComponentBytes(new TextEncoder().encode(data.full_text), {
+          kind: standardEvaluation ? 'license' : 'rider',
+          code: standardEvaluation ? 'standard' : 'ai-training', version: parts[1], params,
+        }) !== expected) throw new Error('Invalid licence document response');
+    return {...data, summary: [EVALUATION_ONLY_BUYER_SUMMARY]} as StockDocument;
   }
   return data as StockDocument;
 }
