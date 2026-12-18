@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { isAxiosError } from 'axios';
 import { primaryButtonClass } from './ui/button-styles';
 import LicenseReadingDialog from './LicenseReadingDialog';
@@ -239,6 +239,11 @@ export default function ListingLicenseDisclosure({
   const documents: LoadedDocument[] = verification?.references === references ? verification.documents :
     references.map(reference => ({...reference, state: 'loading', text: null}));
 
+  // Retire the previous heading and badge together before painting an invalid binding.
+  useLayoutEffect(() => {
+    if (!references.length) setVerification(undefined);
+  }, [references, verification]);
+
   useEffect(() => {
     onVerificationChange?.(false);
     if (!references.length) return;
@@ -302,12 +307,15 @@ export default function ListingLicenseDisclosure({
   }, [onVerificationChange, references]);
 
   const [primary, ...related] = documents;
-  if (!primary) return (
-    <section aria-label="Licence terms" className="rounded-xl border border-gray-200 p-4">
-      <h2 className={`${compact ? 'text-base' : 'text-lg'} font-semibold text-gray-900`}>{licenceHeading(license)}</h2>
-      <p role="status" className="text-sm text-red-800">{VERIFICATION_MESSAGES.mismatch}</p>
-    </section>
-  );
+  if (!primary) {
+    const previous = verification?.documents.every(document => document.state === 'matched') ? verification.documents[0] : undefined;
+    return (
+      <section aria-label="Licence terms" className="rounded-xl border border-gray-200 p-4">
+        <h2 className={`${compact ? 'text-base' : 'text-lg'} font-semibold text-gray-900`}>{previous?.label ?? licenceHeading(license)}</h2>
+        {previous ? <VerifiedLicenceBadge /> : <p role="status" className="text-sm text-red-800">{VERIFICATION_MESSAGES.mismatch}</p>}
+      </section>
+    );
+  }
   const standard = license.code === 'standard';
   const trainingNotice = evaluationOnly ? (standard ? EVALUATION_ONLY_BUYER_SUMMARY : EVALUATION_ONLY_CUSTOM_BUYER_SUMMARY) :
     `AI/ML training is ${license.params.ai_training ? 'permitted' : 'not permitted'} for this listing.`;
