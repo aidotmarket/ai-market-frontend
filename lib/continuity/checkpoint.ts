@@ -42,6 +42,8 @@ type Authorization = Grant | { status: 'expired' | 'revoked' | 'unavailable' };
 type TabStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
 
 export type CheckpointOptions = {
+  /** The current tab's native sessionStorage. Slot operations are synchronous
+   * and do not call application code. Storage adapters are unsupported. */
   storage: TabStorage;
   scope: FlowScope;
   /** Read the current server decision for this scope and credential. The adapter
@@ -330,7 +332,7 @@ export function openCheckpoint(
     dropSnapshot();
   }
 
-  function discardOwnedCopy(retainLiveDraft = false): boolean {
+  function discardOwnedCopy(retainLiveDraft = false, observedCopy?: string): boolean {
     if (stored === null && unsentDraft === undefined) return false;
     let raw: string | null;
     try {
@@ -339,8 +341,13 @@ export function openCheckpoint(
       unsentDraft = undefined;
       return stored !== null;
     }
-    if (stored !== null && raw === stored) {
-      if (retainLiveDraft && snapshot) unsentDraft = snapshot.draft;
+    const ownsCopy = stored !== null && raw === stored;
+    // At cutoff the same check may have seen our copy before reentrant cleanup
+    // removed it. A vacant slot can retain that draft but needs no removal.
+    if (retainLiveDraft && snapshot && (ownsCopy || (raw === null && stored === observedCopy))) {
+      unsentDraft = snapshot.draft;
+    }
+    if (ownsCopy) {
       try {
         storage.removeItem(slot);
       } catch {
@@ -373,11 +380,12 @@ export function openCheckpoint(
     return discardOwnedCopy();
   }
 
-  function expire(authorized: boolean): Extract<ReadResult, { status: 'expired' | 'revoked' }> {
+  function expire(authorized: boolean, observedCopy?: string): Extract<ReadResult, { status: 'expired' | 'revoked' }> {
     if (discardRequested || revision < minimumRevision) unsentDraft = undefined;
     // A stale revision must leave the current handle's sealed copy available
     // for that handle to verify and retire at the cutoff.
-    const cleanupPending = discardOwnedCopy(!discardRequested && revision >= minimumRevision);
+    const cleanupPending = discardOwnedCopy(!discardRequested && revision >= minimumRevision,
+      authorized ? observedCopy : undefined);
     retire('expired');
     if (discardRequested) return { status: 'revoked', cleanupPending };
     return authorized && unsentDraft !== undefined
@@ -385,13 +393,24 @@ export function openCheckpoint(
       : { status: 'expired', cleanupPending };
   }
 
-  function check(): Exclude<ReadResult, { status: 'active' }> | { status: 'active' } {
-    if (retirement === 'revoked') return { status: 'revoked', cleanupPending: cleanupRevokedCopy() };
+  function settledRetirement(retryRevocation = false): Exclude<ReadResult, { status: 'active' }> | undefined {
+    if (retirement === 'revoked') {
+      const cleanupPending = retryRevocation ? cleanupRevokedCopy() : revocationNeedsLookup || stored !== null;
+      return { status: 'revoked', cleanupPending };
+    }
     if (retirement === 'released') return { status: 'unavailable' };
     if (discardRequested && stored === null && (retirement === 'discarded' || retirement === 'expired')) {
       return { status: 'revoked', cleanupPending: false };
     }
+  }
+
+  function check(observedCopy?: string): Exclude<ReadResult, { status: 'active' }> | { status: 'active' } {
+    const settled = settledRetirement(true);
+    if (settled) return settled;
+    const checkedRevision = revision;
     const decision = current();
+    const afterAuthorization = settledRetirement();
+    if (afterAuthorization) return afterAuthorization;
     const matching = decision.status === 'active' && scopeMatches(scope, decision.scope)
       && decision.credential === credential && decision.startedAt === initialGrant.startedAt;
     if (decision.status === 'revoked' || (decision.status === 'active' && matching
@@ -415,8 +434,11 @@ export function openCheckpoint(
       return { status: 'revoked', cleanupPending: true };
     }
     const timing = deadlineStatus();
+    const afterTiming = settledRetirement();
+    if (afterTiming) return afterTiming;
+    if (revision !== checkedRevision) return { status: 'conflict' };
     if (decision.status === 'expired' || timing === 'expired' || retirement === 'expired') {
-      return expire(authorized);
+      return expire(authorized && timing !== 'unavailable', observedCopy);
     }
     if (retirement === 'conflict') return { status: 'conflict' };
     if (!authorized || timing === 'unavailable') return { status: 'unavailable' };
@@ -434,16 +456,17 @@ export function openCheckpoint(
     } catch {
       // Recheck authority even if retrieval fails so retirement can still run.
     }
-    const result = check();
+    const result = check(raw === expected ? expected : undefined);
     if (result.status !== 'active') return result;
-    if (retirement === 'released') return { status: 'unavailable' };
     if (raw === undefined) return { status: 'unavailable' };
     if (stored !== expected) return { status: 'conflict' };
-    if (raw !== expected) {
-      retire('conflict');
-      return { status: 'conflict' };
+    try {
+      if (raw === expected && storage.getItem(slot) === expected) return result;
+    } catch {
+      return { status: 'unavailable' };
     }
-    return result;
+    retire('conflict');
+    return { status: 'conflict' };
   }
 
   function read(): ReadResult {
