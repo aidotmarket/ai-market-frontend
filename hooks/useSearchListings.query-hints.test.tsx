@@ -3,7 +3,7 @@
 import { QueryClient, QueryClientProvider, keepPreviousData } from '@tanstack/react-query';
 import { act, cleanup, renderHook, waitFor } from '@testing-library/react';
 import type { ReactNode } from 'react';
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { useSearchListings } from './useSearchListings';
 
 const api = vi.hoisted(() => ({ listListings: vi.fn(), searchListings: vi.fn() }));
@@ -25,8 +25,13 @@ function setup() {
   });
 }
 
+beforeEach(() => {
+  vi.stubEnv('NEXT_PUBLIC_CATALOG_CURATION_V2', 'false');
+});
+
 afterEach(() => {
   cleanup();
+  vi.unstubAllEnvs();
   vi.resetAllMocks();
 });
 

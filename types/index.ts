@@ -523,6 +523,24 @@ export interface SearchResultItem extends GeneratedSampleFields {
   tags: string[] | null;
 }
 
+export interface ReviewedCatalogListing {
+  id: string;
+  slug: string;
+  canonical_url: string;
+  presentation_version: 'seller-listing-review-v3-authority-vector-v1';
+  inventory_version: 'public-surface-inventory-v2';
+  public_fields: {
+    title?: string | null;
+    description?: string | null;
+    category?: string | null;
+    price?: string | null;
+    tags?: string | null;
+    formats_available?: string[];
+  };
+  rendered_html: string;
+  render_hash: string;
+}
+
 export interface PriceFacet {
   min: number;
   max: number;
@@ -532,12 +550,13 @@ export interface PriceFacet {
 export interface FacetInfo {
   categories: Record<string, number>;
   price: PriceFacet;
+  formats?: Record<string, number>;
 }
 
 export interface SearchResponse {
   has_more?: boolean;
   next_cursor?: string | null;
-  results: SearchResultItem[];
+  results: (SearchResultItem | ReviewedCatalogListing)[];
   total: number;
   query: string;
   facets: FacetInfo;

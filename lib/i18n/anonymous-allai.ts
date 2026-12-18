@@ -37,6 +37,8 @@ interface AnonymousAllAIResources {
     sellerAuth: string;
     sellerSignUp: string;
     sellerSignIn: string;
+    sellerAuthPending: string;
+    sellerAuthCanceling: string;
     cancel: string;
     sellerDraft: string;
     sellerAuthUnavailable: string;
@@ -101,6 +103,8 @@ export const ANONYMOUS_ALLAI_RESOURCES: Record<
       sellerAuth: "Sign in with a password in this tab to keep your question. If you create a free account, verify your email in another tab, then return here to sign in. You can then review the question and choose to send it to the seller.",
       sellerSignUp: "Create a free account",
       sellerSignIn: "Sign in",
+      sellerAuthPending: "Sign-in or registration is pending.",
+      sellerAuthCanceling: "Canceling sign-in or registration…",
       cancel: "Cancel",
       sellerDraft: "Question for the seller",
       sellerAuthUnavailable: "Sign-in from this listing is unavailable. You can keep editing your question here.",
@@ -168,6 +172,8 @@ export const ANONYMOUS_ALLAI_RESOURCES: Record<
       sellerAuth: "Inicia sesión con contraseña en esta pestaña para conservar tu pregunta. Si creas una cuenta gratuita, verifica tu correo en otra pestaña y vuelve aquí para iniciar sesión. Después podrás revisar la pregunta y decidir si se la envías al vendedor.",
       sellerSignUp: "Crear una cuenta gratuita",
       sellerSignIn: "Iniciar sesión",
+      sellerAuthPending: "El inicio de sesión o el registro está pendiente.",
+      sellerAuthCanceling: "Cancelando el inicio de sesión o el registro…",
       cancel: "Cancelar",
       sellerDraft: "Pregunta para el vendedor",
       sellerAuthUnavailable: "No puedes iniciar sesión desde este anuncio en este momento. Puedes seguir editando tu pregunta aquí.",
@@ -235,6 +241,8 @@ export const ANONYMOUS_ALLAI_RESOURCES: Record<
       sellerAuth: "请在此标签页使用密码登录，以保留你的问题。如果你创建免费账户，请在另一个标签页验证邮箱，然后回到此处登录。登录后，你可以查看问题，再决定是否发送给卖家。",
       sellerSignUp: "创建免费账户",
       sellerSignIn: "登录",
+      sellerAuthPending: "正在等待登录或注册。",
+      sellerAuthCanceling: "正在取消登录或注册…",
       cancel: "取消",
       sellerDraft: "发给卖家的问题",
       sellerAuthUnavailable: "暂时无法从此商品页面登录。你可以在这里继续编辑问题。",

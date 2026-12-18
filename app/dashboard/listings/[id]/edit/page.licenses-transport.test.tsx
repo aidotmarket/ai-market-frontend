@@ -17,7 +17,7 @@ vi.mock('@/components/listings/SellerShareControls',()=>({default:()=>null}));
 
 const listing={title:'Example listing',description:'Useful data',category:'Technology',tags:[],price:25,
   pricing_type:'one_time',status:'unlisted',listing_licenses_enabled:true};
-afterEach(()=>{cleanup();useAuthStore.setState({user:null,token:null});navigation.id='listing-1';vi.resetAllMocks();});
+afterEach(()=>{cleanup();vi.unstubAllEnvs();useAuthStore.setState({user:null,token:null});navigation.id='listing-1';vi.resetAllMocks();});
 const identity={status:'known',source:'stripe_connect',legal_name:'Sam Seller Ltd',jurisdiction:'US',version:2,seller_editable:false};
 const getFor=(capability:unknown)=>async(path:string)=>({data:path==='/seller-workspace/capabilities'?capability:path==='/seller-workspace/legal-identity'?identity:listing});
 
@@ -39,11 +39,15 @@ it.each(['account','listing'])('restarts prefill when the %s changes after signe
   expect(screen.getByLabelText<HTMLInputElement>('Signer title').value).toBe('');
 });
 
-it('omits the unpublished licence choice from the edit-page draft PATCH',async()=>{
+it.each([
+  { flag: 'true', saveLabel: 'Save changes' },
+  { flag: 'false', saveLabel: 'Save Draft' },
+])('omits the unpublished licence choice from the edit-page PATCH with floor=$flag', async ({ flag, saveLabel }) => {
+  vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', flag);
   transport.get.mockImplementation(async(path:string)=>({data:path==='/seller-workspace/capabilities'?enabled:listing}));
   transport.patch.mockResolvedValue({data:{}});
   render(<EditListingPage/>);
-  const save=await screen.findByRole('button',{name:'Save Draft'});
+  const save=await screen.findByRole('button',{name:saveLabel});
   fireEvent.click(save);
   await waitFor(()=>expect(transport.patch).toHaveBeenCalledOnce());
   expect(transport.patch.mock.calls[0][0]).toBe('/listings/listing-1');

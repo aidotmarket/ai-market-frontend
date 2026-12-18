@@ -13,6 +13,7 @@ const listing = { id: 'retained', slug: 'retained', status: 'published' };
 let client: QueryClient;
 
 beforeEach(() => {
+  vi.stubEnv('NEXT_PUBLIC_CATALOG_CURATION_V2', 'false');
   vi.useFakeTimers({ toFake: ['Date', 'performance', 'setInterval', 'clearInterval'] });
   vi.setSystemTime(10_000_000);
   notifyManager.setScheduler(queueMicrotask);
@@ -23,6 +24,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  vi.unstubAllEnvs();
   client.clear();
   notifyManager.setScheduler(callback => setTimeout(callback, 0));
   vi.restoreAllMocks();

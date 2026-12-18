@@ -69,7 +69,10 @@ async function serverHtml(params: Record<string, string | undefined> = {}, onShe
   });
 }
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
+});
 
 function linkedParams(html: string, label: string) {
   const href = html.match(new RegExp(`<a [^>]*href="([^"]+)"[^>]*>${label}</a>`))?.[1];
@@ -121,9 +124,11 @@ describe('/listings server HTML', () => {
     expect(metadata.alternates?.canonical).toBe('/listings');
   });
 
-  it('keeps category and both pagination links even when every item on the page is excluded', async () => {
+  it('shows the empty state and keeps both pagination links when every item is excluded', async () => {
     const fetchMock = mockPublicFeeds();
     const html = await serverHtml({ page: '2', category: 'technology-web' });
+    expect(html).toContain('No listings on this page.');
+    expect(html).toMatch(/href="\/listings\?page=1"[^>]*>Go to the first page<\/a>/);
     expect(html).toContain('rel="prev" href="/listings?category=technology-web&amp;page=1"');
     expect(html).toContain('rel="next" href="/listings?category=technology-web&amp;page=3"');
     expect(html).not.toContain('/listings/non-public');
@@ -131,6 +136,7 @@ describe('/listings server HTML', () => {
 
     const lastPage = await serverHtml({ page: '3', category: 'technology-web' });
     expect(lastPage).toContain('href="/listings/last-dataset"');
+    expect(lastPage).not.toContain('No listings on this page.');
     expect(lastPage).not.toContain('rel="next"');
   });
 
@@ -140,6 +146,41 @@ describe('/listings server HTML', () => {
 
     expect(html).toContain('No listings on this page.');
     expect(html).toMatch(/href="\/listings\?page=1"[^>]*>Go to the first page<\/a>/);
+  });
+
+  it('routes paged sort URLs to interactive browse when catalog curation is off', async () => {
+    vi.stubEnv('NEXT_PUBLIC_CATALOG_CURATION_V2', 'false');
+    const fetchMock = mockPublicFeeds();
+    const html = await serverHtml({ page: '2', sort: 'price-asc' });
+    expect(html).toContain('data-experience="browse"');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('forwards sort and keeps sorted pagination in the directory when catalog curation is on', async () => {
+    vi.stubEnv('NEXT_PUBLIC_CATALOG_CURATION_V2', 'true');
+    const fetchMock = mockPublicFeeds();
+    const html = await serverHtml({ page: '2', category: 'technology-web', sort: 'price_desc' });
+    expect(html).not.toContain('data-experience="browse"');
+    expect(fetchMock).toHaveBeenCalledWith(
+      expect.stringMatching(/\/api\/v1\/public\/listings\?page=2&category=technology-web&sort=price-desc$/),
+      expect.anything(),
+    );
+    expect(linkedParams(html, 'Previous page')).toEqual({ category: 'technology-web', sort: 'price-desc', page: '1' });
+    const nextParams = linkedParams(html, 'Next page');
+    expect(nextParams).toEqual({ category: 'technology-web', sort: 'price-desc', page: '3' });
+
+    const next = await serverHtml(nextParams);
+    expect(next).toContain('href="/listings/last-dataset"');
+    expect(next).not.toContain('data-experience="browse"');
+  });
+
+  it('lets the flagged feed supply its default ranking and renders both sitemap-eligible shard links', async () => {
+    vi.stubEnv('NEXT_PUBLIC_CATALOG_CURATION_V2', 'true');
+    const fetchMock = mockPublicFeeds();
+    const html = await serverHtml({ page: '1' });
+    expect(fetchMock).toHaveBeenCalledWith(expect.stringMatching(/\/api\/v1\/public\/listings\?page=1$/), expect.anything());
+    expect(html).toContain('href="/listings/public-dataset"');
+    expect(html).toContain('href="/listings/reviewed-dataset"');
   });
 
   it('keeps the interactive browse page available when sitemap visibility cannot be checked', async () => {
@@ -152,11 +193,12 @@ describe('/listings server HTML', () => {
     expect(directory).not.toContain('/listings/public-dataset');
   });
 
-  it.each([{ sort: 'price-asc' }, { listing_language: 'es' }, { per_page: '12', offset: '12', cursor: 'old' }])(
+  it.each([{ listing_language: 'es' }, { per_page: '12', offset: '12', cursor: 'old' }])(
     'keeps interactive browse for paged URLs with %o',
     async params => {
+      vi.stubEnv('NEXT_PUBLIC_CATALOG_CURATION_V2', 'true');
       const fetchMock = mockPublicFeeds();
-      const html = await serverHtml({ page: '2', ...params });
+      const html = await serverHtml({ page: '2', sort: 'price-asc', ...params });
       expect(html).toContain('data-experience="browse"');
       expect(fetchMock).not.toHaveBeenCalled();
     },
