@@ -281,7 +281,7 @@ it('admits only on the first edit and retains it through StrictMode and a widget
 });
 
 function httpListing({ withReturnAuthority = true, withDocumentOwner = false,
-  maxSampleAgeMs = 55_000, maxElapsedDriftPpm = 100 } = {}) {
+  withNavigationResolver = true, maxSampleAgeMs = 55_000, maxElapsedDriftPpm = 100 } = {}) {
   const f = fixture();
   const listingId = '01234567-aaaa-bbbb-cccc-0123456789ab';
   const apiOrigin = 'https://api.example.test';
@@ -374,7 +374,8 @@ function httpListing({ withReturnAuthority = true, withDocumentOwner = false,
       maxElapsedErrorMs: 1, maxElapsedDriftPpm, maxServerSkewMs: 2,
     } };
     const provider = withDocumentOwner ? createMarketplaceListingDocumentOwner(current, {
-      deployment, abandon, abandonBootstrap: abandonedBootstrap, decide: decisions, resolveNavigation,
+      deployment, abandon, abandonBootstrap: abandonedBootstrap, decide: decisions,
+      ...(withNavigationResolver && { resolveNavigation }),
       subscribe(listener) {
         authorityListeners.add(listener);
         return () => { authorityListeners.delete(listener); };
@@ -971,7 +972,6 @@ describe('marketplace document owner and HTTP admission', () => {
       h.setAuthority('cancel', 'active', false);
       const get = Storage.prototype.getItem;
       const set = Storage.prototype.setItem;
-      if (phase === 'pending') h.resolveNavigation.mockResolvedValue('never-sent');
       let failWrite = true;
       let failRead = false;
       vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, name, value) {
@@ -997,11 +997,22 @@ describe('marketplace document owner and HTTP admission', () => {
       });
       try {
         if (phase === 'canceled') h.held.set('prepare', latePrepare.promise);
-        await chooseHttpReturn('register');
+        if (phase === 'pending') {
+          const { provider } = h.original;
+          const launch = vi.fn();
+          await act(async () => {
+            expect(provider.navigateReturn!(provider.snapshot().admission!, {
+              scope: h.scope, revision: 1, selection: { kind: 'draft', draftRevision: 1 },
+            }, 'register', launch)).toBe(false);
+          });
+          expect(launch).not.toHaveBeenCalled();
+        } else {
+          await chooseHttpReturn('register');
+        }
         if (phase === 'canceled') await act(async () => fireEvent.click(screen.getByRole('button', { name: copy.cancel })));
         expect(failWrite).toBe(false);
         expect(held).toHaveBeenCalled();
-        expect(h.resolveNavigation).toHaveBeenCalledOnce();
+        expect(h.resolveNavigation).not.toHaveBeenCalled();
         expect(router.push).not.toHaveBeenCalled();
         const raw = sessionStorage.getItem(LISTING_RETURN_JOURNAL);
         expect(raw && JSON.parse(raw).phase).toBe(persisted ? phase : phase === 'pending' ? null : 'pending');
@@ -1049,7 +1060,7 @@ describe('marketplace document owner and HTTP admission', () => {
         set.call(this, name, value);
       });
       await act(async () => fireEvent.click(screen.getByRole('button', { name: copy.cancel })));
-      expect(h.resolveNavigation).toHaveBeenCalledOnce();
+      expect(h.resolveNavigation).not.toHaveBeenCalled();
       expect(JSON.parse(sessionStorage.getItem(LISTING_RETURN_JOURNAL)!)).toMatchObject({ phase: 'prepared' });
       expect(current()).toBe(false);
       expect(h.endpoints()).not.toContain('restore');
@@ -1069,16 +1080,28 @@ describe('marketplace document owner and HTTP admission', () => {
       h.held.set('prepare', prepare.promise);
       await chooseHttpReturn('register');
       const set = Storage.prototype.setItem;
+      let failRead = false;
       const loseAck = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, name, value) {
         set.call(this, name, value);
-        if (name === LISTING_RETURN_JOURNAL) throw new Error('Journal acknowledgement lost');
+        if (name === LISTING_RETURN_JOURNAL) {
+          failRead = true;
+          throw new Error('Journal acknowledgement lost');
+        }
       });
-      h.resolveNavigation.mockResolvedValue('unknown');
+      const get = Storage.prototype.getItem;
+      const loseRead = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(function (this: Storage, name) {
+        if (failRead && name === LISTING_RETURN_JOURNAL) {
+          failRead = false;
+          throw new Error('Journal reconciliation read unavailable');
+        }
+        return get.call(this, name);
+      });
       await act(async () => fireEvent.click(screen.getByRole('button', { name: copy.cancel })));
       expect(screen.getByRole('button', { name: copy.cancel })).toBeTruthy();
       expect(h.endpoints()).not.toContain('restore');
       expect(JSON.parse(sessionStorage.getItem(LISTING_RETURN_JOURNAL)!)).toMatchObject({ phase: 'canceled', prepared: false });
       loseAck.mockRestore();
+      loseRead.mockRestore();
       await lifecycle('pagehide', h.original.win);
       await reloadHttpListing(h, view);
       expect(h.returnRequests.map(({ endpoint }) => endpoint)).toEqual(['prepare', 'cancel']);
@@ -1133,6 +1156,167 @@ describe('marketplace document owner and HTTP admission', () => {
     },
   );
 
+  it.each((['applied', 'stale', 'never-sent'] as const).flatMap(resolution =>
+    [10_000, 10_001, -1, NaN, Infinity].map(elapsed => ({ resolution, elapsed })),
+  ))('holds a cold departure when $resolution settles after $elapsed monotonic ms', async ({ resolution, elapsed }) => {
+    const h = httpListing({ withDocumentOwner: true });
+    const late = deferred<ListingNavigationResolution>();
+    const prepare = deferred<Response>();
+    try {
+      const view = await h.admit();
+      h.setAuthority('prepare', 'active', false);
+      h.setAuthority('cancel', 'active', false);
+      h.held.set('prepare', prepare.promise);
+      await chooseHttpReturn('register');
+      const raw = sessionStorage.getItem(LISTING_RETURN_JOURNAL);
+      const slot = 'ai-market:continuity:' + h.scope.flowId;
+      const sealed = sessionStorage.getItem(slot);
+      await lifecycle('pagehide', h.original.win);
+      h.clock.monotonic = h.clock.wall = 1_000;
+      h.resolveNavigation.mockReturnValue(late.promise);
+      await reloadHttpListing(h, view);
+      expect(h.resolveNavigation).toHaveBeenCalledOnce();
+      const [, signal] = h.resolveNavigation.mock.calls[0];
+      // Advance the injected reading without running the request's timeout callback.
+      h.clock.monotonic += elapsed;
+      h.clock.wall += elapsed;
+      await act(async () => {
+        late.resolve(resolution);
+        prepare.resolve(h.receipt('prepare'));
+      });
+      expect(signal.aborted).toBe(false);
+      expect(screen.getByRole<HTMLButtonElement>('button', { name: copy.cancel }).disabled).toBe(false);
+      expect(sessionStorage.getItem(LISTING_RETURN_JOURNAL)).toBe(raw);
+      expect(sessionStorage.getItem(slot)).toBe(sealed);
+      expect(h.returnRequests.map(({ endpoint }) => endpoint)).toEqual(['prepare']);
+      expect(h.endpoints()).not.toContain('restore');
+      expect(question()).toBe('');
+      expect(router.push).not.toHaveBeenCalled();
+      expect(router.replace).not.toHaveBeenCalled();
+    } finally { await h.close(); }
+  });
+
+  it.each([
+    ['pending', false], ['pending', true], ['prepared', false], ['prepared', true],
+  ] as const)('keeps an acknowledged %s hold retryable after one read fails, changed fence=%s', async (phase, changedFence) => {
+    const h = httpListing({ withDocumentOwner: true });
+    const prepare = deferred<Response>();
+    try {
+      await h.admit();
+      h.setAuthority('prepare', 'active', false);
+      h.setAuthority('cancel', 'active', false);
+      if (phase === 'pending') h.held.set('prepare', prepare.promise);
+      const { provider } = h.original;
+      const launch = vi.fn();
+      await act(async () => {
+        expect(provider.navigateReturn!(provider.snapshot().admission!, {
+          scope: h.scope, revision: 1, selection: { kind: 'draft', draftRevision: 1 },
+        }, 'login', launch)).toBe(true);
+      });
+      expect(launch).toHaveBeenCalledTimes(phase === 'prepared' ? 1 : 0);
+      const raw = sessionStorage.getItem(LISTING_RETURN_JOURNAL)!;
+      expect(JSON.parse(raw).phase).toBe(phase);
+      const slot = 'ai-market:continuity:' + h.scope.flowId;
+      const sealed = sessionStorage.getItem(slot);
+
+      const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+      await lifecycle('visibilitychange', h.original.current);
+      expect(provider.snapshot().returnHold).toBeUndefined();
+      const get = Storage.prototype.getItem;
+      const readCheckpoint = vi.fn();
+      const failure = vi.fn();
+      const read = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(function (this: Storage, name) {
+        if (name === slot) readCheckpoint();
+        if (name === LISTING_RETURN_JOURNAL && !failure.mock.calls.length) {
+          failure();
+          throw new Error('Transient journal read failure');
+        }
+        return get.call(this, name);
+      });
+      const write = vi.spyOn(Storage.prototype, 'setItem');
+      const remove = vi.spyOn(Storage.prototype, 'removeItem');
+      visibility.mockReturnValue('visible');
+      await lifecycle('visibilitychange', h.original.current);
+      const cancel = screen.getByRole<HTMLButtonElement>('button', { name: copy.cancel });
+      expect(cancel.disabled).toBe(false);
+      expect(failure).toHaveBeenCalledOnce();
+      expect(h.resolveNavigation).not.toHaveBeenCalled();
+      expect(readCheckpoint).not.toHaveBeenCalled();
+      expect(write).not.toHaveBeenCalled();
+      expect(remove).not.toHaveBeenCalled();
+      expect(question()).toBe('');
+      expect(h.endpoints()).not.toContain('restore');
+      expect(h.returnRequests.map(({ endpoint }) => endpoint)).toEqual(['prepare']);
+      if (changedFence) {
+        sessionStorage.setItem(LISTING_TAB_FENCE, 'replaced');
+        write.mockClear();
+      }
+      await act(async () => fireEvent.click(cancel));
+      await act(async () => prepare.resolve(h.receipt('prepare')));
+      if (changedFence) {
+        expect(screen.getByRole<HTMLButtonElement>('button', { name: copy.cancel }).disabled).toBe(false);
+        expect(h.resolveNavigation).not.toHaveBeenCalled();
+        expect(readCheckpoint).not.toHaveBeenCalled();
+        expect(write).not.toHaveBeenCalled();
+        expect(remove).not.toHaveBeenCalled();
+        expect(h.endpoints()).not.toContain('restore');
+        expect(h.returnRequests.map(({ endpoint }) => endpoint)).toEqual(['prepare']);
+        expect(sessionStorage.getItem(LISTING_RETURN_JOURNAL)).toBe(raw);
+        expect(question()).toBe('');
+      } else {
+        expect(h.resolveNavigation).toHaveBeenCalledOnce();
+        expect(h.returnRequests.map(({ endpoint }) => endpoint)).toEqual(['prepare', 'cancel']);
+        expect(h.returnRequests[0].init.body).toBe(h.returnRequests[1].init.body);
+        expect(h.endpoints().at(-1)).toBe('restore');
+        expect(question()).toBe(first);
+      }
+      read.mockRestore();
+      expect(sessionStorage.getItem(slot)).toBe(sealed);
+      expect(launch).toHaveBeenCalledTimes(phase === 'prepared' ? 1 : 0);
+      expect(router.push).not.toHaveBeenCalled();
+      expect(router.replace).not.toHaveBeenCalled();
+    } finally { await h.close(); }
+  });
+
+  it.each(['absent', 'unknown'] as const)('retires an exact cold journal at confirmed cutoff with resolver %s', async resolver => {
+    const h = httpListing({ withDocumentOwner: true, withNavigationResolver: resolver !== 'absent' });
+    const prepare = deferred<Response>();
+    const navigation = deferred<ListingNavigationResolution>();
+    try {
+      const view = await h.admit();
+      h.setAuthority('prepare', 'active', false);
+      h.setAuthority('cancel', 'active', false);
+      h.held.set('prepare', prepare.promise);
+      await chooseHttpReturn('login');
+      expect(JSON.parse(sessionStorage.getItem(LISTING_RETURN_JOURNAL)!).phase).toBe('pending');
+      const slot = 'ai-market:continuity:' + h.scope.flowId;
+      const sealed = sessionStorage.getItem(slot);
+      const fence = sessionStorage.getItem(LISTING_TAB_FENCE);
+      await lifecycle('pagehide', h.original.win);
+      if (resolver === 'unknown') {
+        h.clock.monotonic = h.clock.wall = 59_000;
+        h.resolveNavigation.mockReturnValue(navigation.promise);
+        await reloadHttpListing(h, view);
+        expect(h.resolveNavigation).toHaveBeenCalledOnce();
+        expect(screen.getByRole('button', { name: copy.cancel })).toBeTruthy();
+      }
+      h.clock.monotonic = h.clock.wall = 60_000;
+      if (resolver === 'absent') await reloadHttpListing(h, view);
+      else await act(async () => navigation.resolve('unknown'));
+      expect(h.resolveNavigation).toHaveBeenCalledTimes(resolver === 'unknown' ? 1 : 0);
+      await act(async () => prepare.resolve(h.receipt('prepare')));
+      expect(sessionStorage.getItem(LISTING_RETURN_JOURNAL)).toBeNull();
+      expect(sessionStorage.getItem(slot)).toBe(sealed);
+      expect(sessionStorage.getItem(LISTING_TAB_FENCE)).toBe(fence);
+      expect(screen.queryByRole('button', { name: copy.cancel })).toBeNull();
+      expect(h.returnRequests.map(({ endpoint }) => endpoint)).toEqual(['prepare']);
+      expect(h.endpoints()).not.toContain('restore');
+      expect(question()).toBe('');
+      expect(router.push).not.toHaveBeenCalled();
+      expect(router.replace).not.toHaveBeenCalled();
+    } finally { await h.close(); }
+  });
+
   it.each(['hidden', 'resource', 'account', 'tab fence', 'clock'] as const)(
     'fences a late owner resolution when the %s changes', async crossing => {
       const h = httpListing({ withDocumentOwner: true });
@@ -1158,6 +1342,7 @@ describe('marketplace document owner and HTTP admission', () => {
         if (crossing === 'account') act(() => auth(buyer));
         if (crossing === 'tab fence') sessionStorage.setItem(LISTING_TAB_FENCE, 'replaced');
         if (crossing === 'clock') {
+          h.clock.wall += 100;
           h.held.set('clock', Promise.resolve(h.response('clock', undefined, 503)));
         }
         await act(async () => {
