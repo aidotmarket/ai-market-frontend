@@ -512,6 +512,15 @@ describe('sealed continuity checkpoint', () => {
         return { ...f, cp, draft, slot, raw };
       }
 
+      function sealSuccessor(slot: string) {
+        const f = fixture(scope);
+        f.grant.accountId = 'account-a';
+        accept(ready(f.open()), edit);
+        const raw = f.entries.get(slot);
+        if (raw === undefined) throw new Error('Missing sealed successor');
+        return raw;
+      }
+
       const expired = { status: 'expired', cleanupPending: false };
 
       it.each(['cached copy', 'empty slot'])('keeps the draft after nested expiry returns the %s', observation => {
@@ -565,6 +574,24 @@ describe('sealed continuity checkpoint', () => {
         expect(f.storage.removeItem).not.toHaveBeenCalled();
       });
 
+      it.each(['confirmation', 'verification'] as const)(
+        'ends recovery when the %s lookup releases the handle', boundary => {
+          const f = atCutoff();
+          f.authorization.mockClear();
+          f.storage.getItem.mockImplementationOnce(() => f.raw);
+          if (boundary === 'verification') f.storage.getItem.mockImplementationOnce(() => f.raw);
+          f.storage.getItem.mockImplementationOnce(() => {
+            f.cp.release();
+            expect(f.cp.read()).toEqual({ status: 'unavailable' });
+            return f.raw;
+          });
+          expect(f.cp.read()).toEqual({ status: 'unavailable' });
+          expect(f.authorization).toHaveBeenCalledTimes(boundary === 'confirmation' ? 1 : 2);
+          expect(f.entries.get(f.slot)).toBe(f.raw);
+          expect(f.storage.removeItem).not.toHaveBeenCalled();
+        },
+      );
+
       it.each(['unavailable', 'expired'] as const)('honors a nested %s decision', status => {
         const f = atCutoff();
         f.storage.getItem.mockImplementationOnce(() => {
@@ -581,6 +608,20 @@ describe('sealed continuity checkpoint', () => {
       it('waits to remove the exact copy when authorization is withdrawn during lookup', () => {
         const f = atCutoff();
         f.storage.getItem.mockImplementationOnce(() => {
+          f.authorization.mockReturnValue({ status: 'unavailable' });
+          return f.raw;
+        });
+        expect(f.cp.read()).toEqual({ ...expired, cleanupPending: true });
+        expect(f.entries.get(f.slot)).toBe(f.raw);
+        expect(f.storage.removeItem).not.toHaveBeenCalled();
+        f.authorization.mockReturnValue(f.grant);
+        expect(f.cp.read()).toEqual({ ...expired, unsentDraft: f.draft });
+        expect(f.storage.removeItem).toHaveBeenCalledTimes(1);
+      });
+
+      it('defers cleanup when the second lookup withdraws authorization', () => {
+        const f = atCutoff();
+        f.storage.getItem.mockImplementationOnce(() => f.raw).mockImplementationOnce(() => {
           f.authorization.mockReturnValue({ status: 'unavailable' });
           return f.raw;
         });
@@ -609,6 +650,41 @@ describe('sealed continuity checkpoint', () => {
         expect(f.cp.read()).toEqual(revoked);
         expect(f.storage.removeItem).toHaveBeenCalledTimes(1);
       });
+
+      it('keeps failed nested revocation pinned when the same credential gets a successor', () => {
+        const f = atCutoff();
+        const revoked = { status: 'revoked', cleanupPending: false };
+        const successor = sealSuccessor(f.slot);
+        f.storage.removeItem.mockImplementationOnce(() => { throw new Error('Removal failed'); });
+        f.storage.getItem.mockImplementationOnce(() => {
+          f.authorization.mockReturnValue({ status: 'revoked' });
+          expect(f.cp.read()).toEqual({ ...revoked, cleanupPending: true });
+          f.entries.set(f.slot, successor);
+          return f.raw;
+        });
+        expect(f.cp.read()).toEqual(revoked);
+        f.authorization.mockReturnValue(f.grant);
+        expect(f.cp.read()).toEqual(revoked);
+        expect(f.entries.get(f.slot)).toBe(successor);
+        expect(f.storage.removeItem).toHaveBeenCalledTimes(1);
+      });
+
+      it.each(['after lookup', 'after removal'] as const)(
+        'withholds the draft and preserves a successor installed by authorization %s', boundary => {
+          const f = atCutoff();
+          const successor = sealSuccessor(f.slot);
+          f.authorization.mockReturnValueOnce(f.grant);
+          if (boundary === 'after removal') f.authorization.mockReturnValueOnce(f.grant);
+          f.authorization.mockImplementationOnce(() => {
+            f.entries.set(f.slot, successor);
+            return f.grant;
+          });
+          expect(f.cp.read()).toEqual(expired);
+          expect(f.cp.read()).toEqual(expired);
+          expect(f.entries.get(f.slot)).toBe(successor);
+          expect(f.storage.removeItem).toHaveBeenCalledTimes(boundary === 'after lookup' ? 0 : 1);
+        },
+      );
 
       it('keeps verified ownership when removal lands but its acknowledgement fails', () => {
         const f = atCutoff();

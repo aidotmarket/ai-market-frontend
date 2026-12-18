@@ -427,6 +427,25 @@ export function openCheckpoint(
       : { status: 'expired' as const, cleanupPending };
   }
 
+  function readSettledExpiryCopy() {
+    settlingExpiry = true;
+    try {
+      return storage.getItem(slot);
+    } catch {
+      return undefined;
+    } finally {
+      settlingExpiry = false;
+    }
+  }
+
+  function reconcileExpiryCopy(raw: string | null | undefined) {
+    if (raw === stored) return true;
+    // An empty slot can be the result of a removal whose acknowledgement failed.
+    if (raw !== null || !expiryDraft?.verified) expiryDraft = undefined;
+    if (raw !== undefined) stored = null;
+    return false;
+  }
+
   function expire(authorized: boolean): Exclude<ReadResult, { status: 'active' }> {
     const terminal = terminalResult();
     if (terminal) return terminal;
@@ -439,55 +458,62 @@ export function openCheckpoint(
     try {
       const expected = stored;
       let observed: string | null | undefined;
-      let raw: string | null | undefined;
       try {
         observed = storage.getItem(slot);
-        if (isReleased()) return { status: 'unavailable' };
-        // Confirm observations that may predate a nested retirement or replacement.
-        // Any nested expiry can finish during the first lookup.
-        settlingExpiry = true;
-        raw = storage.getItem(slot);
       } catch {
         // Recheck authority even when storage is inaccessible.
-      } finally {
-        settlingExpiry = false;
       }
+      const afterObservation = terminalResult();
+      if (afterObservation) return afterObservation;
+      // The first lookup can return bytes captured before a nested expiry finished.
+      const confirmed = observed === undefined ? undefined : readSettledExpiryCopy();
+      const afterConfirmation = terminalResult();
+      if (afterConfirmation) return afterConfirmation;
       const fresh = refreshAuthorization();
-      const afterLookup = terminalResult();
-      if (afterLookup) return afterLookup;
+      const afterAuthorization = terminalResult();
+      if (afterAuthorization) return afterAuthorization;
       if (observed !== null && observed !== expected && observed !== undefined) {
         expiryDraft = undefined;
         stored = null;
         return expiryResult(false);
       }
-      if (raw === undefined || raw !== stored) {
-        // A failed removal may have landed. Only an already verified draft
-        // can survive finding the slot empty on retry.
-        if (raw !== null || !expiryDraft?.verified) expiryDraft = undefined;
-        if (raw !== undefined) stored = null;
-        return expiryResult(authorized && fresh.authorized);
-      }
-      // Reentrant expiry can already have removed the copy and retained its draft.
+      reconcileExpiryCopy(confirmed);
+      if (stored === null && expiryDraft === undefined) return expiryResult(false);
       // A withdrawal during lookup leaves any outstanding removal for a later check.
       if (stored !== null && authorized && !fresh.authorized && !fresh.bareExpiry) return expiryResult(false);
-      if (stored !== null) {
-        if (expiryDraft) expiryDraft.verified = true;
-        settlingExpiry = true;
-        try {
-          storage.removeItem(slot);
-          stored = null;
-        } catch {
-          // A retry can only remove the same sealed copy.
-        } finally {
-          settlingExpiry = false;
-        }
-        if (isReleased()) return { status: 'unavailable' };
-        if (authorized && fresh.authorized && expiryDraft) {
-          const afterRemoval = refreshAuthorization();
-          return terminalResult() ?? expiryResult(afterRemoval.authorized);
-        }
+      if (confirmed === undefined) return expiryResult(false);
+
+      // Authorization can replace the slot. Keep this check adjacent to removal.
+      const verified = readSettledExpiryCopy();
+      if (isReleased()) return { status: 'unavailable' };
+      if (verified === undefined) return expiryResult(false);
+      const canRecover = authorized && fresh.authorized;
+      if (!reconcileExpiryCopy(verified) || stored === null) return expiryResult(canRecover);
+
+      if (expiryDraft) expiryDraft.verified = true;
+      settlingExpiry = true;
+      try {
+        storage.removeItem(slot);
+        stored = null;
+      } catch {
+        // A retry can only remove the same sealed copy.
+      } finally {
+        settlingExpiry = false;
       }
-      return expiryResult(authorized && fresh.authorized);
+      if (isReleased()) return { status: 'unavailable' };
+      if (!canRecover || !expiryDraft) return expiryResult(false);
+      const afterRemoval = refreshAuthorization();
+      const afterRemovalAuthorization = terminalResult();
+      if (afterRemovalAuthorization) return afterRemovalAuthorization;
+      if (!afterRemoval.authorized || !expiryDraft) return expiryResult(false);
+
+      // The final authorization can also install a successor. An empty slot
+      // still permits recovery, even when removal reported failure.
+      const remaining = readSettledExpiryCopy();
+      if (isReleased()) return { status: 'unavailable' };
+      if (remaining === undefined) return expiryResult(false);
+      if (remaining !== null) reconcileExpiryCopy(remaining);
+      return expiryResult(true);
     } finally {
       expiryDepth--;
     }
