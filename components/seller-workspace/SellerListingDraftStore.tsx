@@ -18,7 +18,7 @@ export class SampleSourceChangedError extends Error {}
 export class SampleSaveUnverifiedError extends Error {}
 export type SampleSourceBinding={draftId:string|null;check:(draftId:string|null)=>Promise<void>};
 type DraftStore={importDraft:(request:AuthorityImportRequest)=>Promise<AuthorityImportReceipt>;draft:SavedListingDraft|null;available:boolean;loaded:boolean;error:boolean;sampleCapability:boolean;sampleIndices:number[];
-  discardUncertain:boolean;selectionSavePending:boolean;selectionSaveInFlight:boolean;selectionSaveFailed:boolean;requestLoad:()=>void;reload:ReloadListingDraft;retry:()=>void;startNewDraft:(requestId:string)=>Promise<SavedListingDraft>;discardDraft:(draftId:string,reason?:string)=>Promise<SavedListingDraft|null>;
+  draftRecovery:DraftRecovery;reconcileCurrentDraft:()=>Promise<SavedListingDraft|null>;selectionSavePending:boolean;selectionSaveInFlight:boolean;selectionSaveFailed:boolean;requestLoad:()=>void;reload:ReloadListingDraft;retry:()=>void;startNewDraft:(requestId:string)=>Promise<SavedListingDraft>;discardDraft:(draftId:string,reason?:string)=>Promise<SavedListingDraft|null>;
   stageDescription:(publication:PublicationReceipt,description:string,requestId:string)=>Promise<SavedListingDraft>;
   beginSelectionSave:()=>void;finishSelectionSave:(succeeded:boolean)=>void;setVisibleSampleIndices:(indices:number[]|null,unresolved?:boolean)=>void;
   saveListingFields:(fields:ListingDraftContent,baselineVersion?:number,descriptionOnly?:boolean)=>Promise<number>;saveLicenseSelection:(selection:LicenseSelection)=>Promise<void>;saveSamples:(indices:number[],targetId?:string,sampleSource?:SampleSourceBinding)=>Promise<void>};
@@ -31,17 +31,18 @@ export type ReloadListingDraft = (
   signal?: AbortSignal, onLoaded?: () => void, verify?: (draft: SavedListingDraft | null) => void
 ) => Promise<SavedListingDraft | null>;
 
-type OwnerSnapshot={discardUncertain:boolean;recoveryRevision:number;loaded:boolean;draft:SavedListingDraft|null;selectionSaveCount:number;selectionSaveFailed:boolean};
+type DraftRecovery='discard-uncertain'|'discard-retry-refused'|'discard-refused'|'draft-changed'|null;
+type OwnerSnapshot={draftRecovery:DraftRecovery;recoveryRevision:number;loaded:boolean;draft:SavedListingDraft|null;selectionSaveCount:number;selectionSaveFailed:boolean};
 const createOwner=(session:number)=>({
-  session,recoveryRevision:0,discardUncertain:false,discardedDraftAwaitingRead:null as string|null,
+  session,recoveryRevision:0,draftRecovery:null as DraftRecovery,discardedDraftAwaitingRead:null as string|null,
   draft:null as SavedListingDraft|null,draftGeneration:0,version:0,saveRevision:0,saveAttempt:0,reconciliationRevision:0,loaded:false,queue:Promise.resolve() as Promise<unknown>,
   readSequence:0,latestAppliedRead:0,
-  pending:null as {serialized:string;version:number;id:string;targetId?:string}|null,
+  pending:null as {serialized:string;version:number;id:string;targetId?:string;expectedCurrentDraftId?:string}|null,
   selectionSaveCount:0,selectionSaveFailed:false,listeners:new Set<(snapshot:OwnerSnapshot)=>void>(),
 });
 let currentOwner=createOwner(authSessionOwner());
 type Owner=ReturnType<typeof createOwner>;
-const snapshot=(owner:Owner):OwnerSnapshot=>({discardUncertain:owner.discardUncertain,recoveryRevision:owner.recoveryRevision,loaded:owner.loaded,draft:owner.draft,selectionSaveCount:owner.selectionSaveCount,selectionSaveFailed:owner.selectionSaveFailed});
+const snapshot=(owner:Owner):OwnerSnapshot=>({draftRecovery:owner.draftRecovery,recoveryRevision:owner.recoveryRevision,loaded:owner.loaded,draft:owner.draft,selectionSaveCount:owner.selectionSaveCount,selectionSaveFailed:owner.selectionSaveFailed});
 const publish=(owner:Owner)=>{if(!isAuthSessionOwner(owner.session))return;const value=snapshot(owner);owner.listeners.forEach(listener=>listener(value));};
 const beginOwnerSelectionSave=(owner:Owner)=>{if(!isAuthSessionOwner(owner.session))return;if(owner.selectionSaveCount===0)owner.selectionSaveFailed=false;owner.selectionSaveCount+=1;publish(owner);};
 const finishOwnerSelectionSave=(owner:Owner,succeeded:boolean)=>{if(!isAuthSessionOwner(owner.session))return;owner.selectionSaveCount=Math.max(0,owner.selectionSaveCount-1);if(!succeeded)owner.selectionSaveFailed=true;else if(owner.selectionSaveCount===0)owner.selectionSaveFailed=false;publish(owner);};
@@ -51,7 +52,7 @@ type BeginDraftRead=()=> (draft:SavedListingDraft|null)=>void;
 const persist=(owner:Owner,binding:DraftBinding,beginDraftRead:BeginDraftRead,build:(base:ListingDraftContent)=>ListingDraftContent)=>{
   const operation=owner.queue.catch(()=>undefined).then(async()=>{
     assertAuthSessionOwner(owner.session);
-    if(owner.discardUncertain)throw new DraftChangedError();
+    if(owner.draftRecovery)throw new DraftChangedError();
     if(!owner.loaded)throw new DraftNotLoadedError();
     // Bind before enqueueing: a real draft transition retires old callbacks,
     // while this store's first save assigning an ID keeps the same generation.
@@ -70,15 +71,29 @@ const persist=(owner:Owner,binding:DraftBinding,beginDraftRead:BeginDraftRead,bu
     // baselines still reach the backend unchanged for conflict handling.
     const version=binding.baselineVersion??owner.version;
     const targetId=binding.targetId??nativeListingDraftTarget(owner.draft);
-    if(!owner.pending||owner.pending.serialized!==serialized||owner.pending.version!==version||owner.pending.targetId!==targetId)
-      owner.pending={serialized,version,id:crypto.randomUUID(),targetId};
+    const expectedCurrentDraftId=targetId?undefined:owner.draft?.draft_id??undefined;
+    if(!owner.pending||owner.pending.serialized!==serialized||owner.pending.version!==version||
+      owner.pending.targetId!==targetId||owner.pending.expectedCurrentDraftId!==expectedCurrentDraftId)
+      owner.pending={serialized,version,id:crypto.randomUUID(),targetId,expectedCurrentDraftId};
     // Count every attempt, including identical retries that reuse pending.
     owner.saveAttempt+=1;
+    const pending=owner.pending;
     const checkCrashDraft=checkSellerWorkspaceCrashDraft();
     let result:SavedListingDraft;
-    try{result=await saveListingDraft(content,owner.pending.version,owner.pending.id,...(targetId?[targetId]:[]));}
-    catch(failure){
-      if(authorityCode(failure)==='DRAFT_SUPERSEDED'){
+    try{
+      result=targetId ? await saveListingDraft(content,pending.version,pending.id,targetId)
+        : expectedCurrentDraftId ? await saveListingDraft(content,pending.version,pending.id,undefined,expectedCurrentDraftId)
+          : await saveListingDraft(content,pending.version,pending.id);
+    }catch(failure){
+      const code=authorityCode(failure);
+      if(expectedCurrentDraftId&&(code==='CURRENT_DRAFT_CHANGED'||code==='DRAFT_SUPERSEDED')){
+        assertAuthSessionOwner(owner.session);
+        checkCrashDraft(null);
+        owner.reconciliationRevision+=1;
+        owner.draftRecovery='draft-changed';
+        owner.pending=null;
+        publish(owner);
+      }else if(code==='DRAFT_SUPERSEDED'){
         assertAuthSessionOwner(owner.session);
         checkCrashDraft(null);
         const observeDraft=beginDraftRead();
@@ -94,7 +109,10 @@ const persist=(owner:Owner,binding:DraftBinding,beginDraftRead:BeginDraftRead,bu
     assertAuthSessionOwner(owner.session);
     if(owner.draftGeneration!==binding.draftGeneration)throw sampleSource?new SampleSourceChangedError():new DraftChangedError();
     checkCrashDraft(result.draft_id);
-    owner.pending=null;owner.draft=result;owner.version=result.version;owner.saveRevision+=1;publish(owner);
+    // GET supplies history that PUT may omit. It belongs to this draft only.
+    const history=result.draft_id&&matchesDraft(owner,result.draft_id)?owner.draft?.history:undefined;
+    owner.pending=null;owner.draft=history&&!result.history?{...result,history}:result;
+    owner.version=result.version;owner.saveRevision+=1;publish(owner);
     // Keep the accepted PUT as the write baseline even if verification fails.
     if(sampleSource){
       const savedId=result.draft_id??null;
@@ -158,7 +176,7 @@ export function SellerListingDraftProvider({enabled,sampleCapability,children}:{
 
 function OwnedSellerListingDraftProvider({owner,enabled,sampleCapability,children}:{owner:Owner;enabled:boolean;sampleCapability:boolean;children:React.ReactNode}) {
   const initial=snapshot(owner);
-  const [discardUncertain,setDiscardUncertain]=useState(initial.discardUncertain);
+  const [draftRecovery,setDraftRecovery]=useState(initial.draftRecovery);
   const [draft,setDraft]=useState<SavedListingDraft|null>(initial.draft);
   const [loaded,setLoaded]=useState(false);
   const [error,setError]=useState(false);
@@ -180,20 +198,20 @@ function OwnedSellerListingDraftProvider({owner,enabled,sampleCapability,childre
     const observe=visit&&beginSellerWorkspaceDraftObservation();
     return current=>{if(draftVisit.current===visit)observe?.(current?.draft_id);};
   },[]);
-  useEffect(()=>{let recoveryRevision=owner.recoveryRevision;const listener=(value:OwnerSnapshot)=>{setDraft(value.draft);setDiscardUncertain(value.discardUncertain);if(value.recoveryRevision!==recoveryRevision){recoveryRevision=value.recoveryRevision;setLoaded(value.loaded);setError(!value.loaded);setVisibleSamples(null);}setSelectionSaveCount(value.selectionSaveCount);setSelectionSaveFailed(value.selectionSaveFailed);};owner.listeners.add(listener);listener(snapshot(owner));return()=>{owner.listeners.delete(listener);};},[owner]);
+  useEffect(()=>{let recoveryRevision=owner.recoveryRevision;const listener=(value:OwnerSnapshot)=>{setDraft(value.draft);setDraftRecovery(value.draftRecovery);if(value.recoveryRevision!==recoveryRevision){recoveryRevision=value.recoveryRevision;setLoaded(value.loaded);setError(!value.loaded);setVisibleSamples(null);}setSelectionSaveCount(value.selectionSaveCount);setSelectionSaveFailed(value.selectionSaveFailed);};owner.listeners.add(listener);listener(snapshot(owner));return()=>{owner.listeners.delete(listener);};},[owner]);
   useEffect(()=>{if(sampleCapability)setRequested(true);},[sampleCapability]);
   useEffect(()=>{
     if(!enabled){owner.loaded=false;setDraft(null);setVisibleSamples(null);setLoaded(false);setError(false);return;}
     if(!requested)return;
-    if(owner.discardUncertain){setLoaded(true);return;}
+    if(owner.draftRecovery){setDraft(owner.draft);setLoaded(true);return;}
     // A remount must not revoke saves already admitted by this lifecycle.
     // The local loaded flag still gates new edits until this visit has loaded.
     const controller=new AbortController();setLoaded(false);setError(false);
     let checkpoint:ReadCheckpoint|undefined;
     let observeDraft:ReturnType<BeginDraftRead>|undefined;
-    owner.queue.catch(()=>undefined).then(()=>{assertAuthSessionOwner(owner.session);if(controller.signal.aborted||owner.discardUncertain)return null;checkpoint=readCheckpoint(owner);observeDraft=beginDraftRead();return readListingDraft(controller.signal);}).then(value=>{
+    owner.queue.catch(()=>undefined).then(()=>{assertAuthSessionOwner(owner.session);if(controller.signal.aborted||owner.draftRecovery)return null;checkpoint=readCheckpoint(owner);observeDraft=beginDraftRead();return readListingDraft(controller.signal);}).then(value=>{
       if(controller.signal.aborted||!isAuthSessionOwner(owner.session))return;
-      if(!checkpoint){setLoaded(owner.discardUncertain || owner.loaded);return;}
+      if(!checkpoint){setLoaded(!!owner.draftRecovery || owner.loaded);return;}
       const accepted=reconcileRead(owner,value,checkpoint);
       if(accepted){observeDraft?.(value);if(owner.selectionSaveCount===0)owner.selectionSaveFailed=false;}
       publish(owner);setLoaded(owner.loaded);
@@ -204,7 +222,7 @@ function OwnedSellerListingDraftProvider({owner,enabled,sampleCapability,childre
     const observeDraft=beginDraftRead();
     await owner.queue.catch(()=>undefined);
     assertAuthSessionOwner(owner.session);
-    if(owner.discardUncertain)throw new DraftChangedError();
+    if(owner.draftRecovery)throw new DraftChangedError();
     const checkpoint=readCheckpoint(owner);
     let value:SavedListingDraft|null;
     try{value=await readListingDraft(signal);}
@@ -229,13 +247,36 @@ function OwnedSellerListingDraftProvider({owner,enabled,sampleCapability,childre
   const sampleIndices=sampleCapability&&draft?.content.sample_decision==='member_files'?(draft.content.sample_object_indices??[]):[];
   const visibleSelection=visibleSamples?.draftGeneration===draftGeneration?visibleSamples:null;
   const selectionMismatch=!!visibleSelection&&(visibleSelection.unresolved||JSON.stringify(visibleSelection.indices)!==JSON.stringify(sampleIndices));
-  const value=useMemo<DraftStore>(()=>({draft,available:enabled,loaded,error,sampleCapability,sampleIndices,discardUncertain,
+  const value=useMemo<DraftStore>(()=>({draft,available:enabled,loaded,error,sampleCapability,sampleIndices,draftRecovery,
     selectionSavePending:selectionSaveCount>0||selectionMismatch,selectionSaveInFlight:selectionSaveCount>0,selectionSaveFailed,reload,requestLoad:()=>setRequested(true),retry:()=>{if(draftVisit.current)clearSellerWorkspaceCrashDraft();setRequested(true);setRetryKey(value=>value+1);},
+    reconcileCurrentDraft:()=>{
+      const operation=owner.queue.catch(()=>undefined).then(async()=>{
+        assertAuthSessionOwner(owner.session);
+        const recovery=owner.draftRecovery;
+        if(!enabled||owner.draftGeneration!==draftGeneration||!recovery||recovery==='discard-uncertain')throw new DraftChangedError();
+        const observeDraft=beginDraftRead();
+        const current=await readListingDraft();
+        assertAuthSessionOwner(owner.session);
+        // A scope refusal can leave the first discard in flight. A read of
+        // the same draft cannot settle it or release its write fence.
+        if(recovery==='discard-retry-refused'&&(!current?.draft_id||matchesDraft(owner,current.draft_id)))throw new DraftChangedError();
+        if(current?.status==='superseded')throw new DraftChangedError();
+        owner.draft=current;owner.version=current?.version??0;owner.loaded=true;
+        owner.draftGeneration+=1;owner.pending=null;owner.saveRevision+=1;owner.reconciliationRevision+=1;
+        owner.selectionSaveCount=0;owner.selectionSaveFailed=false;
+        owner.draftRecovery=null;owner.recoveryRevision+=1;
+        observeDraft(current);publish(owner);
+        return current;
+      });
+      owner.queue=operation;
+      return operation;
+    },
     importDraft:async(request)=>{
+      if(owner.draftRecovery)throw new DraftChangedError();
       if(draftVisit.current)clearSellerWorkspaceCrashDraft();
       const operation=owner.queue.catch(()=>undefined).then(async()=>{
         assertAuthSessionOwner(owner.session);
-        if(owner.discardUncertain)throw new DraftChangedError();
+        if(owner.draftRecovery)throw new DraftChangedError();
         if(draftVisit.current)clearSellerWorkspaceCrashDraft();
         const receipt=await importAuthorityDraft(request);
         assertAuthSessionOwner(owner.session);
@@ -251,10 +292,11 @@ function OwnedSellerListingDraftProvider({owner,enabled,sampleCapability,childre
       owner.queue=operation;return operation;
     },
     startNewDraft:async(requestId)=>{
+      if(owner.draftRecovery)throw new DraftChangedError();
       if(draftVisit.current)clearSellerWorkspaceCrashDraft();
       const operation=owner.queue.catch(()=>undefined).then(async()=>{
         assertAuthSessionOwner(owner.session);
-        if(owner.discardUncertain)throw new DraftChangedError();
+        if(owner.draftRecovery)throw new DraftChangedError();
         if(draftVisit.current)clearSellerWorkspaceCrashDraft();
         const result=await createListingDraft(requestId);
         assertAuthSessionOwner(owner.session);
@@ -267,7 +309,9 @@ function OwnedSellerListingDraftProvider({owner,enabled,sampleCapability,childre
     discardDraft:async(draftId,reason)=>{
       const operation=owner.queue.catch(()=>undefined).then(async()=>{
         assertAuthSessionOwner(owner.session);
-        if(!enabled||!loaded||(!owner.loaded&&!owner.discardUncertain)||owner.draftGeneration!==draftGeneration||!matchesDraft(owner,draftId))throw new DraftChangedError();
+        const recovery=owner.draftRecovery;
+        if(!enabled||!loaded||(!owner.loaded&&!recovery)||recovery==='discard-refused'||recovery==='draft-changed'||
+          owner.draftGeneration!==draftGeneration||!matchesDraft(owner,draftId))throw new DraftChangedError();
         // Reads already in flight cannot replace the draft while the discard
         // is unresolved. Reads queued behind it wait for the outcome.
         owner.reconciliationRevision+=1;
@@ -281,7 +325,16 @@ function OwnedSellerListingDraftProvider({owner,enabled,sampleCapability,childre
           if(status===undefined||status<400||status>=500||status===408){
             // Even a GET returning this draft cannot rule out a late commit.
             // Keep the draft and edits mounted until an idempotent retry settles it.
-            owner.discardUncertain=true;
+            if(owner.draftRecovery!=='discard-retry-refused')owner.draftRecovery='discard-uncertain';
+            publish(owner);
+          }else if(owner.draftRecovery){
+            const code=authorityCode(failure);
+            // These refusals come from the discard service under the owner lock.
+            if(status===409&&(code==='DRAFT_ALREADY_PUBLISHED'||code==='DRAFT_HAS_LIVE_PUBLICATION'||code==='DRAFT_HAS_ACTIVE_ORDERS')){
+              owner.draftRecovery='discard-refused';
+            }else if(status===403||status===404){
+              owner.draftRecovery='discard-retry-refused';
+            }
             publish(owner);
           }
           throw failure;
@@ -305,7 +358,7 @@ function OwnedSellerListingDraftProvider({owner,enabled,sampleCapability,childre
           assertAuthSessionOwner(owner.session);
         }
         owner.discardedDraftAwaitingRead=nextLoaded?null:draftId;
-        owner.draft=next;owner.version=next?.version??0;owner.loaded=nextLoaded;owner.discardUncertain=false;
+        owner.draft=next;owner.version=next?.version??0;owner.loaded=nextLoaded;owner.draftRecovery=null;
         owner.draftGeneration+=1;owner.pending=null;owner.saveRevision+=1;
         owner.selectionSaveCount=0;owner.selectionSaveFailed=false;setVisibleSamples(null);
         owner.recoveryRevision+=1;publish(owner);
@@ -316,7 +369,7 @@ function OwnedSellerListingDraftProvider({owner,enabled,sampleCapability,childre
     stageDescription:(publication,description,requestId)=>{
       const operation=owner.queue.catch(()=>undefined).then(async()=>{
         assertAuthSessionOwner(owner.session);
-        if (owner.discardUncertain || !owner.loaded || owner.draftGeneration !== draftGeneration) throw new DraftChangedError();
+        if (owner.draftRecovery || !owner.loaded || owner.draftGeneration !== draftGeneration) throw new DraftChangedError();
         const result=await stageDescriptionSuccessor(publication,description,requestId);
         assertAuthSessionOwner(owner.session);
         if (!result.draft_id || result.base_listing_version_id !== publication.listing_version_id) throw new DraftChangedError();
@@ -353,7 +406,7 @@ function OwnedSellerListingDraftProvider({owner,enabled,sampleCapability,childre
       ?{...base,sample_decision:indices.length?'member_files':'none',sample_object_indices:[...indices]}
       :base);finishSelectionSave(true);}
       catch(failure){finishSelectionSave(false);throw failure;}},
-  }),[owner,draft,draftGeneration,enabled,loaded,error,sampleCapability,sampleIndices,discardUncertain,selectionSaveCount,selectionSaveFailed,selectionMismatch,reload,beginDraftRead,beginSelectionSave,finishSelectionSave,setVisibleSampleIndices]);
+  }),[owner,draft,draftGeneration,enabled,loaded,error,sampleCapability,sampleIndices,draftRecovery,selectionSaveCount,selectionSaveFailed,selectionMismatch,reload,beginDraftRead,beginSelectionSave,finishSelectionSave,setVisibleSampleIndices]);
   return <DraftContext.Provider value={value}>{children}</DraftContext.Provider>;
 }
 

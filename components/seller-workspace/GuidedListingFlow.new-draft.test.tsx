@@ -155,7 +155,7 @@ it.each([1,oldDraft.version])('discards queued old licence, signer, samples and 
  put.mockResolvedValue({data:{draft:{...newDraft,version:version+1,content}}});
  await act(async()=>{await store.saveListingFields(content);});
  expect(put).toHaveBeenCalledExactlyOnceWith('/seller-workspace/listing-draft',{
-   content,expected_version:version,request_id:expect.any(String),
+   content,expected_version:version,expected_current_draft_id:newDraft.draft_id,request_id:expect.any(String),
  });
  expect(store.selectionSavePending).toBe(false);expect(store.selectionSaveFailed).toBe(false);
 });

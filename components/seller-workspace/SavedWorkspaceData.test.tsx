@@ -278,8 +278,8 @@ it.each([{}, {base_listing_version_id:'published-version'}])('uses the editor dr
   const pinned=Object.keys(lineage).length>0;
   api.readListingSource.mockResolvedValue({version:2,content,connection_current:true});api.readListingDraft.mockImplementation(async()=>rows.get(draft.draft_id));
   api.uploadWorkspaceSample.mockResolvedValue({index:0,size:42,sha256:'a'.repeat(64),binding:'size_only'});
-  api.saveListingDraft.mockImplementation(async(saved,version,_requestId,targetId)=>{
-    const id=targetId??draft.draft_id;
+  api.saveListingDraft.mockImplementation(async(saved,version,_requestId,targetId,expectedCurrentDraftId)=>{
+    const id=targetId??expectedCurrentDraftId??draft.draft_id;
     const row=rows.get(id)!;
     expect(version).toBe(row.version);
     const result={...row,version:version+1,content:saved};
@@ -293,7 +293,7 @@ it.each([{}, {base_listing_version_id:'published-version'}])('uses the editor dr
   await screen.findByText('Uploaded and saved for review.');
   const savedContent={...draft.content,sample_decision:'member_files',sample_object_indices:[0]};
   expect(api.uploadWorkspaceSample).toHaveBeenCalledExactlyOnceWith(connection.id,2,0,file,'sample-key',expect.any(Function),pinned?draft.draft_id:undefined);
-  expect(api.saveListingDraft).toHaveBeenCalledExactlyOnceWith(savedContent,4,expect.any(String),...(pinned?[draft.draft_id]:[]));
+  expect(api.saveListingDraft).toHaveBeenCalledExactlyOnceWith(savedContent,4,expect.any(String),...(pinned?[draft.draft_id]:[undefined,draft.draft_id]));
   expect(rows.get(draft.draft_id)).toMatchObject({version:5,content:savedContent});
   expect(rows.get(other.draft_id)).toEqual(other);
 });
@@ -508,7 +508,7 @@ it.each([true,false])('blocks cross-row callbacks through an untick PUT (success
   fireEvent.click(firstTick);
   onUntickSave=undefined;
   expect(api.uploadWorkspaceSample).not.toHaveBeenCalled();
-  await waitFor(()=>expect(api.saveListingDraft).toHaveBeenCalledExactlyOnceWith(unticked,4,expect.any(String)));
+  await waitFor(()=>expect(api.saveListingDraft).toHaveBeenCalledExactlyOnceWith(unticked,4,expect.any(String),undefined,draft.draft_id));
   expect([firstTick,secondTick,secondUpload].every(control=>control.disabled)).toBe(true);
   fireEvent.click(secondTick);
   uploadSecond(secondUpload);
@@ -523,7 +523,7 @@ it.each([true,false])('blocks cross-row callbacks through an untick PUT (success
   await waitFor(()=>expect(api.saveListingDraft).toHaveBeenCalledTimes(2));
   expect(api.uploadWorkspaceSample).toHaveBeenCalledExactlyOnceWith(connection.id,2,1,file,'sample-key',expect.any(Function),undefined);
   expect(api.saveListingDraft.mock.calls[1]).toEqual([
-    {...draft.content,sample_object_indices:succeeds?[1]:[0,1]},succeeds?5:4,expect.any(String),
+    {...draft.content,sample_object_indices:succeeds?[1]:[0,1]},succeeds?5:4,expect.any(String),undefined,draft.draft_id,
   ]);
   expect(screen.getAllByText('Uploaded and saved for review.')).toHaveLength(1);
   expect(screen.queryByRole('alert')).toBeNull();

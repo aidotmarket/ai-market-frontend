@@ -96,11 +96,11 @@ export function discardListingDraftError(error: unknown): string {
   if (code === 'DRAFT_HAS_ACTIVE_ORDERS') {
     return 'This listing has active orders and cannot be discarded.';
   }
-  if (status === 404 || code === 'NOT_FOUND') {
-    return 'This draft is no longer available. Refresh the workspace to load your current draft.';
-  }
-  if (status === 503) {
+  if (status === 503 || code === 'UNAVAILABLE') {
     return 'Discarding drafts is temporarily unavailable. Try again shortly.';
+  }
+  if (status === 404 || code === 'NOT_FOUND') {
+    return 'This draft is no longer available.';
   }
   return "We couldn't discard this draft. Try again.";
 }

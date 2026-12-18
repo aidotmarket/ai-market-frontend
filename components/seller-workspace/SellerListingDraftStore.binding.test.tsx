@@ -4,6 +4,7 @@ import {afterEach,beforeEach,expect,it,vi} from 'vitest';
 import {AxiosError,type AxiosAdapter} from 'axios';
 import {api} from '@/api/client';
 import {nativeClient,nativeSession} from '@/api/connector-seller-settings';
+import {createStandardSelection} from '@/api/listingLicenses';
 import {EMPTY_LISTING_DRAFT,type SavedListingDraft} from '@/api/sellerListingDraft';
 import type {SellerWorkspaceConnection,WorkspaceObject} from '@/api/sellerWorkspace';
 import {useAuthStore} from '@/store/auth';
@@ -17,6 +18,82 @@ const draftB={draft_id:b,version:1,content:{...EMPTY_LISTING_DRAFT,title:'New B'
 let store:ReturnType<typeof useSellerListingDraft>;
 function Capture(){store=useSellerListingDraft();return null;}
 const oldApiAdapter=api.defaults.adapter,oldNativeAdapter=nativeClient.defaults.adapter;
+
+function mountIndependentEditor() {
+ resetSellerListingDraftOwnerForTests();
+ let editor:ReturnType<typeof useSellerListingDraft>;
+ function Editor(){editor=useSellerListingDraft();return null;}
+ return {...render(<SellerListingDraftProvider enabled sampleCapability><Editor/></SellerListingDraftProvider>),get store(){return editor;}};
+}
+
+it.each(['listing','licence','sample'] as const)('fences stale ordinary %s saves across independent editors and a reload', async kind=>{
+ const original={...draftA,authority_version_id:null};
+ let current:SavedListingDraft=original;
+ const writes:Array<Record<string,unknown>>=[];
+ const adapter:AxiosAdapter=async config=>{
+   if(config.method==='put'){
+     const body=JSON.parse(config.data);
+     writes.push(body);
+     if(body.expected_current_draft_id&&body.expected_current_draft_id!==current.draft_id){
+       throw new AxiosError('current draft changed','ERR_BAD_REQUEST',config,undefined,{
+         status:409,statusText:'Conflict',headers:{},config,data:{detail:{code:'CURRENT_DRAFT_CHANGED'}},
+       });
+     }
+     if(body.expected_version!==current.version)throw new Error('version conflict');
+     current={...current,version:current.version+1,content:body.content};
+   }
+   return {data:{draft:structuredClone(current)},status:200,statusText:'OK',headers:{},config};
+ };
+ api.defaults.adapter=adapter;
+ nativeClient.defaults.adapter=async()=>{throw new Error('Unexpected native write');};
+ const first=mountIndependentEditor();
+ const second=mountIndependentEditor();
+ await waitFor(()=>expect([first.store.draft,second.store.draft]).toEqual([original,original]));
+ second.unmount();
+ const reloaded=mountIndependentEditor();
+ await waitFor(()=>expect(reloaded.store.draft).toEqual(original));
+ // A discard whose response was lost completes after both reads of A at v1.
+ current=structuredClone(draftB);
+ for(const editor of [first,reloaded]){
+   const old=editor.store;
+   await act(async()=>{
+     const saving=kind==='listing' ? old.saveListingFields({...original.content,title:'Local listing'},1)
+       : kind==='licence' ? old.saveLicenseSelection(createStandardSelection()) : old.saveSamples([0]);
+     await expect(saving).rejects.toMatchObject({response:{status:409,data:{detail:{code:'CURRENT_DRAFT_CHANGED'}}}});
+   });
+   expect(editor.store.draftRecovery).toBe('draft-changed');
+   expect(editor.store.draft).toEqual(original);
+   await expect(editor.store.reload()).rejects.toThrow('changed');
+   await act(async()=>{await editor.store.reconcileCurrentDraft();});
+   expect(editor.store.draft).toEqual(draftB);
+   await expect(old.saveListingFields(original.content,1)).rejects.toThrow('changed');
+ }
+ expect(writes).toHaveLength(2);
+ for(const write of writes){
+   expect(write).toMatchObject({expected_current_draft_id:a,expected_version:1,request_id:expect.any(String)});
+   expect(write).not.toHaveProperty('draft_id');
+   expect(write).not.toHaveProperty('csrf');
+ }
+ expect(current).toEqual(draftB);
+});
+
+it.each([null,draftB])('keeps the ordinary PUT body identical after a lost response (initial draft %j)',async initial=>{
+ const read=vi.spyOn(api,'get').mockResolvedValue({data:{draft:initial}});
+ const content={...EMPTY_LISTING_DRAFT,title:'Saved title',description_source_version:null};
+ const saved={...draftB,version:(initial?.version??0)+1,content};
+ const put=vi.spyOn(api,'put').mockRejectedValueOnce(new Error('response lost')).mockResolvedValueOnce({data:{draft:saved}});
+ const editor=mountIndependentEditor();
+ await waitFor(()=>expect(editor.store.loaded).toBe(true));
+ await act(async()=>{
+   await expect(editor.store.saveListingFields(content)).rejects.toThrow('response lost');
+   await expect(editor.store.saveListingFields(content)).resolves.toBe(saved.version);
+ });
+ const body={content,expected_version:initial?.version??0,request_id:expect.any(String),
+   ...(initial&&{expected_current_draft_id:b})};
+ expect(put).toHaveBeenNthCalledWith(1,'/seller-workspace/listing-draft',body);
+ expect(put.mock.calls[1]).toEqual(put.mock.calls[0]);
+ expect(read).toHaveBeenCalledOnce();
+});
 afterEach(()=>{cleanup();api.defaults.adapter=oldApiAdapter;nativeClient.defaults.adapter=oldNativeAdapter;vi.restoreAllMocks();});
 beforeEach(()=>{useAuthStore.setState({token:'token',user:{id:a} as never});resetSellerListingDraftOwnerForTests();});
 it.each(['content','source'] as const)('binds stale imported %s writes at the serialized HTTP boundary; B survives and the editor reloads B',async kind=>{

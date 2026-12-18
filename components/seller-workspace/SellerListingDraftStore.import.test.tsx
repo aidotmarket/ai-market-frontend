@@ -8,6 +8,7 @@ vi.mock('@/api/sellerListingDraft',()=>({readListingDraft:api.read,saveListingDr
 vi.mock('@/api/sellerWorkspace',()=>({importAuthorityDraft:api.import}));
 const fields={brief:'',title:'Existing',description:'Description',category:'Technology',tags:'',price:'',license:''};
 const initial={draft_id:'original',version:1,content:fields,updated_at:''};
+const boundOriginal={...initial,authority_version_id:'original-version'};
 const imported={draft_id:'imported',version:1,content:{...fields,title:'Imported'},updated_at:''};
 const receipt={import_id:'marker',draft_id:'imported',authority_version_id:'version',listing_id:null};
 let store:ReturnType<typeof useSellerListingDraft>,result:Promise<unknown>;
@@ -63,6 +64,7 @@ it('#1172 unpublished imported current draft allows a later import and Start ano
 async function mountImported(){render(<SellerListingDraftProvider enabled sampleCapability={false}><Consumer/></SellerListingDraftProvider>);await screen.findByText('Imported');}
 
 it('DRAFT_SUPERSEDED on save adopts current draft and retires old callbacks',async()=>{
+ api.read.mockResolvedValue(boundOriginal);
  await mount();const oldSave=store.saveListingFields;
  const failure={response:{status:409,data:{detail:{code:'DRAFT_SUPERSEDED',message:'This draft was replaced by a newer listing draft'}}}};
  api.save.mockRejectedValueOnce(failure);api.read.mockResolvedValueOnce({...imported,authority_version_id:'durable'});
@@ -72,6 +74,7 @@ it('DRAFT_SUPERSEDED on save adopts current draft and retires old callbacks',asy
 });
 
 it('failed current-draft recovery after DRAFT_SUPERSEDED fences saves until load retry',async()=>{
+ api.read.mockResolvedValue(boundOriginal);
  await mount();const failure={response:{status:409,data:{detail:{code:'DRAFT_SUPERSEDED'}}}};
  api.save.mockRejectedValueOnce(failure);api.read.mockRejectedValueOnce(new Error('offline'));
  await act(async()=>{await expect(store.saveListingFields({...fields,title:'Old edit'})).rejects.toEqual(failure);});
@@ -82,6 +85,7 @@ it('failed current-draft recovery after DRAFT_SUPERSEDED fences saves until load
 });
 
 it('superseded sample save clears old selection bookkeeping after current-draft reload',async()=>{
+ api.read.mockResolvedValue(boundOriginal);
  await mount();const failure={response:{status:409,data:{detail:{code:'DRAFT_SUPERSEDED'}}}};
  api.save.mockRejectedValueOnce(failure);api.read.mockResolvedValueOnce(imported);
  await act(async()=>{store.setVisibleSampleIndices([1]);await expect(store.saveSamples([1])).rejects.toEqual(failure);});

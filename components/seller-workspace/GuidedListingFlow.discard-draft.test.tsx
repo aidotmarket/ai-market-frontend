@@ -382,11 +382,102 @@ describe('Discard private workspace draft in GuidedListingFlow', () => {
     const newContent = {...replacementDraft.content, title: 'New listing edits'};
     vi.mocked(api.put).mockResolvedValueOnce({data: {draft: {...current, version: 2, content: newContent}}});
     await act(async () => { await store.saveListingFields(newContent, 1); });
-    expect(screen.queryByText('Private draft discarded.')).toBeNull();
+    expect(screen.queryByText(/Private draft discarded/)).toBeNull();
     expect(api.put).toHaveBeenCalledWith('/seller-workspace/listing-draft', {
-      expected_version: 1, request_id: expect.any(String),
+      expected_version: 1, expected_current_draft_id: replacementDraft.draft_id, request_id: expect.any(String),
       content: {...newContent, description_source_version: null},
     });
+  });
+
+  it('shows recovery after a narrow checklist remount and stays fenced if a scope refusal leaves the same draft current', async () => {
+    const post=vi.mocked(nativeClient.post).mockRejectedValueOnce(new Error('Response lost')).mockRejectedValueOnce({
+      isAxiosError:true,response:{status:404,data:{detail:'NOT_FOUND'}},
+    });
+    const first=render(<Harness />);
+    fireEvent.click(await screen.findByRole('button',{name:'Discard draft'}));
+    fireEvent.click(screen.getByRole('button',{name:'Confirm discard'}));
+    await screen.findByRole('button',{name:'Retry discard'});
+    first.unmount();
+
+    render(<Harness />);
+    const trigger=await screen.findByRole('button',{name:'Discard draft'});
+    expect(screen.getByRole('button',{name:/Listing checklist/}).getAttribute('aria-expanded')).toBe('false');
+    expect(trigger.closest('.xl\\:block')?.classList.contains('hidden')).toBe(false);
+    fireEvent.click(trigger);
+    fireEvent.click(screen.getByRole('button',{name:'Retry discard'}));
+    fireEvent.click(await screen.findByRole('button',{name:'Load current draft and replace unsaved edits'}));
+    await screen.findByText('The discard is still unconfirmed. Retry the discard or check for a newer draft again.');
+    expect(store.draft).toEqual(wipDraft);
+    expect(screen.getByLabelText('Title').matches(':disabled')).toBe(true);
+    expect(api.put).not.toHaveBeenCalled();
+    expect(post).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['collapsed','expanded'])('reconciles a permanent discard refusal with the checklist %s', async checklist => {
+    const refusal={isAxiosError:true,response:{status:409,data:{detail:{code:'DRAFT_ALREADY_PUBLISHED'}}}};
+    const post=vi.mocked(nativeClient.post).mockRejectedValueOnce(new Error('Response lost')).mockRejectedValue(refusal);
+    const get=vi.mocked(api.get);
+    render(<Harness license />);
+    const trigger=await screen.findByRole('button',{name:'Discard draft'});
+    const toggle=screen.getByRole('button',{name:/Listing checklist/});
+    if(checklist==='expanded')fireEvent.click(toggle);
+    fireEvent.change(screen.getByLabelText('Title'),{target:{value:'Local listing edit'}});
+    fireEvent.change(await screen.findByLabelText('Signer title'),{target:{value:'Local licence edit'}});
+    fireEvent.change(screen.getByLabelText('Local file choice'),{target:{value:'Local file edit'}});
+
+    fireEvent.click(trigger);
+    fireEvent.click(screen.getByRole('button',{name:'Confirm discard'}));
+    const retry=await screen.findByRole('button',{name:'Retry discard'});
+    expect(retry.closest('.xl\\:block')?.classList.contains('hidden')).toBe(false);
+    fireEvent.click(retry);
+    const load=await screen.findByRole('button',{name:'Load current draft and replace unsaved edits'});
+    const recent=store;
+    expect(toggle.getAttribute('aria-expanded')).toBe(String(checklist==='expanded'));
+    expect(load.closest('.xl\\:block')?.classList.contains('hidden')).toBe(false);
+    expect(screen.getByText('The discard was refused. Loading the current draft replaces any unsaved edits.')).toBe(document.activeElement);
+    expect(screen.queryByRole('button',{name:'Retry discard'})).toBeNull();
+    await expect(recent.discardDraft(wipDraft.draft_id!)).rejects.toBeInstanceOf(DraftChangedError);
+    expect(post).toHaveBeenCalledTimes(2);
+    expect(screen.getByLabelText('Title')).toHaveProperty('value','Local listing edit');
+    expect(screen.getByLabelText('Signer title')).toHaveProperty('value','Local licence edit');
+    expect(screen.getByLabelText('Local file choice')).toHaveProperty('value','Local file edit');
+    await expect(recent.reload()).rejects.toBeInstanceOf(DraftChangedError);
+    await expect(recent.saveSamples([0])).rejects.toBeInstanceOf(DraftChangedError);
+
+    get.mockRejectedValueOnce(new Error('Read failed'));
+    fireEvent.click(load);
+    await screen.findByText('The current draft could not be loaded. Try again.');
+    expect(screen.getByLabelText('Title')).toHaveProperty('value','Local listing edit');
+    expect(screen.getByLabelText('Signer title')).toHaveProperty('value','Local licence edit');
+    expect(screen.getByLabelText('Local file choice')).toHaveProperty('value','Local file edit');
+    expect(api.put).not.toHaveBeenCalled();
+
+    const published={...wipDraft,status:'published',history:{ever_approved:true,ever_published:true}};
+    get.mockResolvedValue({data:{draft:published}});
+    fireEvent.click(load);
+    await waitFor(()=>expect(store.draft).toEqual(published));
+    expect(screen.getByLabelText('Title')).toHaveProperty('value',wipDraft.content.title);
+    expect(screen.getByLabelText('Signer title')).toHaveProperty('value','Owner');
+    expect(screen.getByLabelText('Local file choice')).toHaveProperty('value','');
+    expect(screen.queryByRole('button',{name:'Discard draft'})).toBeNull();
+    expect(screen.queryByText(/Private draft discarded/)).toBeNull();
+    expect(screen.getByText('Current draft loaded.')).toBe(document.activeElement);
+    await expect(recent.saveListingFields(wipDraft.content)).rejects.toBeInstanceOf(DraftChangedError);
+    expect(post).toHaveBeenCalledTimes(2);
+    expect(api.put).not.toHaveBeenCalled();
+  });
+
+  it('keeps discard hidden when a same-draft save omits publication history', async () => {
+    const publishedHistory={ever_approved:true,ever_published:true};
+    vi.mocked(api.get).mockResolvedValue({data:{draft:{...wipDraft,history:publishedHistory}}});
+    const {status: _status,history: _history,...withoutHistory}=wipDraft;
+    vi.mocked(api.put).mockResolvedValue({data:{draft:{...withoutHistory,version:4}}});
+    mocks.review.mockRejectedValue(new Error('Review unavailable'));
+    render(<Harness />);
+    await waitFor(()=>expect(store.loaded).toBe(true));
+    await act(async()=>{await store.saveListingFields(wipDraft.content);});
+    expect(store.draft?.history).toEqual(publishedHistory);
+    expect(screen.queryByRole('button',{name:'Discard draft'})).toBeNull();
   });
 
   it('reports discard success when an overlapping reload returns the replacement first', async () => {
@@ -530,7 +621,12 @@ describe('Discard private workspace draft in GuidedListingFlow', () => {
     [
       'missing draft',
       {isAxiosError: true, response: {status: 404, data: {detail: 'NOT_FOUND'}}},
-      'This draft is no longer available. Refresh the workspace to load your current draft.',
+      'This draft is no longer available.',
+    ],
+    [
+      'unavailable route',
+      {isAxiosError: true, response: {status: 404, data: {detail: 'UNAVAILABLE'}}},
+      'Discarding drafts is temporarily unavailable. Try again shortly.',
     ],
     [
       'unavailable service',
