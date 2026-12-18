@@ -58,13 +58,17 @@ export default async function AllListingsIndex({ params }: { params: Marketplace
           <li key={value}><a href={browseHref(1, value, sort)} className="underline">{name}</a></li>
         ))}
       </ul>
-      {items.length > 0 && <ul className="list-inside list-disc sm:columns-2 lg:columns-3">
-        {items.map(({ slug, title }) => (
-          <li key={slug} className="break-inside-avoid py-0.5">
-            <a href={`/listings/${encodeURIComponent(slug)}`} className="underline">{title}</a>
-          </li>
-        ))}
-      </ul>}
+      {items.length === 0 ? (
+        <p>No listings on this page. <a href={browseHref(1)} className="underline">Go to the first page</a></p>
+      ) : (
+        <ul className="list-inside list-disc sm:columns-2 lg:columns-3">
+          {items.map(({ slug, title }) => (
+            <li key={slug} className="break-inside-avoid py-0.5">
+              <a href={`/listings/${encodeURIComponent(slug)}`} className="underline">{title}</a>
+            </li>
+          ))}
+        </ul>
+      )}
       {(pagination.has_prev || pagination.has_next) && (
         <nav aria-label="All listings pagination" className="flex gap-4">
           {pagination.has_prev && <a rel="prev" href={browseHref(pagination.page - 1, category, sort)} className="underline">Previous page</a>}
