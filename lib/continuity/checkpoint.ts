@@ -570,7 +570,7 @@ export function openCheckpoint(
       if (failed) return { status: failed };
       snapshot = next;
       interruptedOnOpen = false;
-      writer.sealed();
+      writer.drain();
       const result = read();
       return result.status === 'active' ? { status: 'accepted', snapshot: result.snapshot } : { status: result.status };
     } catch {
@@ -589,6 +589,7 @@ export function openCheckpoint(
     }
     const next = applyAction(snapshot, action);
     if (!next || !isSnapshot(next, scope.kind)) return { status: 'invalid-transition' };
+    if (next === snapshot && (writer?.recovering() ?? !!dispatch?.events.length)) return { status: 'unavailable' };
     if (next !== snapshot && next.kind === 'listing' && (writerOptions || dispatch)) {
       if (interruptedOnOpen || action.type === 'bind-listing') return { status: 'invalid-transition' };
       return acceptListing(next, action);
@@ -636,7 +637,7 @@ export function openCheckpoint(
       accountId: initialGrant.accountId,
       sessionGeneration: initialGrant.sessionGeneration,
     }), writerOptions.signal, writerFence, () => dispatch?.events[0], acknowledge);
-    writer.recover();
+    writer.drain();
   }
 
   return {

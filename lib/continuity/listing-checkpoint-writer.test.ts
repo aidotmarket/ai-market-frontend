@@ -1,3 +1,5 @@
+import { xchacha20poly1305 } from '@noble/ciphers/chacha.js';
+import { bytesToHex } from '@noble/ciphers/utils.js';
 import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -157,25 +159,132 @@ describe('sealed listing checkpoint dispatch', () => {
     expect(f.report).not.toHaveBeenCalled();
   });
 
-  it.each(['pending', 'applied'] as const)('recovers the exact sealed head under fresh authority when it is %s', async observed => {
+  it.each(['applied', 'pending', 'stale', 'denied', 'unavailable'] as const)
+  ('fences restored edits while an exact recovery returns %s', async observed => {
     const f = fixture();
     const checkpoint = f.open();
     f.report.mockResolvedValueOnce('unavailable');
     expect(checkpoint.accept(edit('first')).status).toBe('accepted');
-    expect(checkpoint.accept(edit('queued')).status).toBe('accepted');
     await settle();
-    expect(checkpoint.accept(edit('refused')).status).toBe('unavailable');
-    expect(f.report).toHaveBeenCalledTimes(1);
     const original = f.report.mock.calls[0][2];
     checkpoint.release();
-    f.report.mockResolvedValueOnce(observed);
+    f.binding.lease = {};
+    const recovery = delayed();
+    const submission = delayed();
+    f.report.mockReturnValueOnce(recovery.result);
+    if (observed === 'pending') f.report.mockReturnValueOnce(submission.result);
+    const [[slot, ciphertext]] = f.entries;
     const fresh = f.open('restore');
+    const unchanged = () => {
+      expect(fresh.accept(edit('blocked edit'))).toEqual({ status: 'unavailable' });
+      expect(fresh.accept(edit('first'))).toEqual({ status: 'unavailable' });
+      expect(f.entries.get(slot)).toBe(ciphertext);
+      expect(fresh.read()).toMatchObject({ status: 'active', automaticSend: 'disarmed',
+        snapshot: { revision: 1, draft: { question: 'first' } } });
+    };
+    unchanged();
     await settle();
-    expect(f.report.mock.calls.slice(1).map(([, , event, recover]) => [event.revision, recover])).toEqual(
-      observed === 'pending' ? [[1, true], [1, false], [2, false]] : [[1, true], [2, false]]);
-    expect(f.report.mock.calls[1][2]).toEqual(original);
-    if (observed === 'pending') expect(f.report.mock.calls[2][2]).toBe(f.report.mock.calls[1][2]);
-    expect(fresh.read()).toMatchObject({ status: 'active', snapshot: { revision: 2, draft: { question: 'queued' } } });
+    expect(f.report).toHaveBeenNthCalledWith(2, expect.anything(), f.binding.lease, original, true);
+    unchanged();
+    recovery.reply(observed);
+    await settle();
+    if (observed === 'stale' || observed === 'denied') {
+      unchanged();
+      expect(await fresh.retryListingReport?.()).toBe(false);
+      expect(f.report).toHaveBeenCalledTimes(2);
+      return;
+    }
+    if (observed === 'pending') {
+      expect(f.report.mock.calls[2][2]).toBe(f.report.mock.calls[1][2]);
+      expect(f.report.mock.calls[2][3]).toBe(false);
+      unchanged();
+      submission.reply('applied');
+      await settle();
+    }
+    if (observed === 'unavailable') {
+      unchanged();
+      expect(await fresh.retryListingReport?.()).toBe(true);
+      expect(f.report).toHaveBeenNthCalledWith(3, expect.anything(), f.binding.lease, original, true);
+    }
+    expect(f.entries.get(slot)).not.toBe(ciphertext);
+    expect(fresh.accept(edit('reconciled'))).toMatchObject({ status: 'accepted', snapshot: { revision: 2 } });
+    await settle();
+    expect(f.report.mock.lastCall?.slice(2)).toEqual([expect.objectContaining({ revision: 2 }), false]);
+  });
+
+  it('keeps restored successors fenced through a failed acknowledgement and delayed reconciliation', async () => {
+    const f = fixture();
+    const original = f.open();
+    f.report.mockResolvedValueOnce('unavailable');
+    original.accept(edit('first'));
+    original.accept(edit('second'));
+    await settle();
+    original.release();
+
+    const [[slot, ciphertext]] = f.entries;
+    const head = delayed();
+    f.report.mockReturnValueOnce(head.result);
+    const restored = f.open('restore');
+    await settle();
+    f.storage.setItem.mockImplementationOnce(() => { throw new Error('ack storage failed'); });
+    head.reply('applied');
+    await settle();
+    expect(f.report).toHaveBeenCalledTimes(2);
+    expect(restored.accept(edit('blocked after failed acknowledgement')).status).toBe('unavailable');
+    expect(f.entries.get(slot)).toBe(ciphertext);
+
+    const successor = delayed();
+    f.report.mockResolvedValueOnce('applied').mockReturnValueOnce(successor.result);
+    expect(await restored.retryListingReport?.()).toBe(true);
+    await settle();
+    expect(f.report.mock.calls.map(([, , event, recover]) => [event.revision, recover])).toEqual(
+      [[1, false], [1, true], [1, true], [2, true]]);
+    expect(f.report.mock.calls[2][2]).toBe(f.report.mock.calls[1][2]);
+    const afterFirstAck = f.entries.get(slot);
+    expect(afterFirstAck).not.toBe(ciphertext);
+    expect(restored.accept(edit('blocked during successor recovery')).status).toBe('unavailable');
+    expect(f.entries.get(slot)).toBe(afterFirstAck);
+    expect(restored.read()).toMatchObject({ status: 'active', automaticSend: 'disarmed',
+      snapshot: { revision: 2, draft: { question: 'second' } } });
+    successor.reply('pending');
+    await settle();
+    expect(f.report.mock.lastCall?.slice(2)).toEqual([f.report.mock.calls[3][2], false]);
+    expect(restored.accept(edit('after both acknowledgements')))
+      .toMatchObject({ status: 'accepted', snapshot: { revision: 3 } });
+    await settle();
+  });
+
+  it.each(['clock loss', 'ignored acknowledgement'] as const)
+  ('resumes from fresh authority after %s prevents verified acknowledgement', async failure => {
+    const f = fixture();
+    const original = f.open();
+    f.report.mockResolvedValueOnce('unavailable');
+    original.accept(edit('first'));
+    await settle();
+    original.release();
+
+    const [[slot, ciphertext]] = f.entries;
+    const response = delayed();
+    f.report.mockReturnValueOnce(response.result);
+    const restored = f.open('restore');
+    await settle();
+    if (failure === 'clock loss') f.time.value = undefined;
+    else f.storage.setItem.mockImplementationOnce(() => {});
+    response.reply('applied');
+    await settle();
+    f.time.value = start;
+    expect(await restored.retryListingReport?.()).toBe(false);
+    expect(restored.accept(edit('blocked')).status).toBe(failure === 'clock loss' ? 'unavailable' : 'conflict');
+    expect(f.entries.get(slot)).toBe(ciphertext);
+    restored.release();
+
+    f.binding.lease = {};
+    const fresh = f.open('restore');
+    expect(fresh.accept(edit('still recovering')).status).toBe('unavailable');
+    await settle();
+    expect(f.report).toHaveBeenNthCalledWith(3, expect.anything(), f.binding.lease, f.report.mock.calls[0][2], true);
+    expect(fresh.accept(edit('recovered'))).toMatchObject({ status: 'accepted', snapshot: { revision: 2 } });
+    await settle();
   });
 
   it('projects a pending turn locally and reports its interruption only after a new verified seal', async () => {
@@ -208,7 +317,18 @@ describe('sealed listing checkpoint dispatch', () => {
     first.accept({ type: 'begin-turn' });
     await settle();
     first.release();
+    const response = delayed();
+    f.report.mockReturnValueOnce(response.result);
+    const [[slot, ciphertext]] = f.entries;
     const recovered = f.open('restore');
+    expect(recovered.recoverInterruption?.()).toEqual({ status: 'unavailable' });
+    await settle();
+    expect(recovered.recoverInterruption?.()).toEqual({ status: 'unavailable' });
+    expect(recovered.read()).toMatchObject({ status: 'active', automaticSend: 'disarmed', snapshot: {
+      revision: 2, turns: [{ result: { kind: 'interrupted' } }],
+    } });
+    expect(f.entries.get(slot)).toBe(ciphertext);
+    response.reply('applied');
     await settle();
     expect(f.report.mock.calls.map(([, , event, recover]) => [event.revision, recover])).toEqual(
       [[1, false], [2, false], [2, true]]);
@@ -219,6 +339,34 @@ describe('sealed listing checkpoint dispatch', () => {
     expect(restored.recoverInterruption?.().status).toBe('accepted');
     await settle();
     expect(f.report.mock.calls[3][2]).toMatchObject({ kind: 'interrupted-recovery', revision: 3 });
+  });
+
+  it.each([
+    { events: [{ kind: 'edit', id: '00000000-0000-0000-0000-000000000001', previousRevision: 1, revision: 2 }] },
+    { events: [], pendingTurn: { ordinal: 1, turnId: '00000000-0000-0000-0000-000000000001' } },
+  ])('rejects invalid encrypted dispatch metadata %# before attempting recovery', async metadata => {
+    const f = fixture();
+    const checkpoint = f.open();
+    checkpoint.accept(edit('draft'));
+    const read = checkpoint.read();
+    if (read.status !== 'active') throw new Error(read.status);
+    checkpoint.release();
+    const [[slot]] = f.entries;
+    const nonce = crypto.getRandomValues(new Uint8Array(24));
+    const aad = new TextEncoder().encode(JSON.stringify([
+      1, scope.visitId, scope.generation, scope.flowId, scope.kind, scope.resourceId, scope.destination, credential, start,
+    ]));
+    const payload = new TextEncoder().encode(JSON.stringify({
+      ...read.snapshot, listingDispatch: { deadline: cutoff, ...metadata },
+    }));
+    const ciphertext = xchacha20poly1305(key, nonce, aad).encrypt(payload);
+    const raw = JSON.stringify({ version: 1, credential, nonce: bytesToHex(nonce),
+      ciphertext: Buffer.from(ciphertext).toString('base64') });
+    f.entries.set(slot, raw);
+    expect(openCheckpoint(f.options, 'restore', credential, key)).toEqual({ status: 'invalid-checkpoint' });
+    await settle();
+    expect(f.report).not.toHaveBeenCalled();
+    expect(f.entries.get(slot)).toBe(raw);
   });
 
   it('withholds the queued successor if recording an acknowledgement fails', async () => {

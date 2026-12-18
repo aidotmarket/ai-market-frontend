@@ -90,8 +90,9 @@ export function attachListingWriter(
   let retired = false;
   let blocked = false;
   let stale = false;
+  // Every entry present on attach must be reconciled before the restored copy can seal.
+  let recovering = !!head();
   let running: Promise<boolean> | undefined;
-  let observed: ListingSealEvent | undefined;
   let cancelReport: (() => void) | undefined;
 
   function release() {
@@ -149,7 +150,7 @@ export function attachListingWriter(
     const event = head();
     if (retired || stale || !event || (blocked && !retry)) return Promise.resolve(false);
     // Restored and retried events always begin with exact read-only recovery.
-    const recover = retry || observed === event;
+    const recover = retry || recovering;
     running = Promise.resolve().then(async () => {
       let result = await report(event, recover);
       if (recover && result === 'pending') result = await report(event, false);
@@ -160,7 +161,7 @@ export function attachListingWriter(
         return false;
       }
       blocked = false;
-      observed = undefined;
+      if (!head()) recovering = false;
       return true;
     }).catch(() => {
       blocked = true;
@@ -174,9 +175,9 @@ export function attachListingWriter(
 
   return {
     live: () => !retired,
-    canSeal: () => !blocked && !!authorize(),
-    sealed: () => { void pump(); },
-    recover: () => { observed = head(); void pump(); },
+    recovering: () => recovering,
+    canSeal: () => !recovering && !blocked && !!authorize(),
+    drain: () => { void pump(); },
     retry: () => pump(true),
     release,
   };
