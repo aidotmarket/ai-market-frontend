@@ -66,6 +66,28 @@ function read(checkpoint: ReturnType<typeof ready>) {
 }
 
 describe('sealed continuity checkpoint', () => {
+  it.each([
+    [2, 'undefined'], [2, 'throws'], [3, 'undefined'], [3, 'throws'],
+  ] as const)('preserves unmanaged unchanged acceptance when clock read %i %s', (observation, failure) => {
+    const f = fixture(listing);
+    const authorizationTime = vi.fn<() => number | undefined>(() => startedAt);
+    const cp = ready(openCheckpoint({ ...f.options, authorizationTime }, 'start', credential, key));
+    const saved = accept(cp, question);
+    for (let read = 1; read < observation; read++) authorizationTime.mockReturnValueOnce(startedAt);
+    authorizationTime.mockImplementationOnce(() => {
+      if (failure === 'throws') throw new Error('clock unavailable');
+      return undefined;
+    });
+    if (failure === 'throws' && observation === 3) {
+      expect(() => cp.accept(question)).toThrow('clock unavailable');
+    } else {
+      expect(cp.accept(question)).toEqual({ status: failure === 'throws' ? 'storage-failed' : 'unavailable' });
+    }
+    expect(accept(cp, question)).toEqual(saved);
+    expect(f.storage.setItem).toHaveBeenCalledTimes(2);
+    cp.release();
+  });
+
   it('withholds readback and stops a mutation when the clock loses authority during storage access', () => {
     const f = fixture(listing);
     const cp = ready(f.open());

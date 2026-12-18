@@ -4,6 +4,10 @@ import type { DataRequestDetail, ListingDetail } from '@/types';
 import { isRequestId } from '../buyer-request-publication';
 import { validateListingRedirect } from '../redirect';
 import {
+  appendListingSeal, attachListingWriter, validListingDispatch, type ListingDispatchState, type ListingSealEvent,
+  type ListingWriterOptions,
+} from './listing-checkpoint-writer';
+import {
   applyAction, initialSnapshot, interruptOnRestore, isRevision, isSnapshot,
   type Action, type Snapshot,
 } from './state';
@@ -53,6 +57,7 @@ export type CheckpointOptions = {
   now?: () => number;
   /** A clock whose authority is uncertain returns undefined without expiring the sealed copy. */
   authorizationTime?: () => number | undefined;
+  listingWriter?: ListingWriterOptions;
 };
 
 type Failure = 'missing' | 'exists' | 'denied' | 'expired' | 'revoked' | 'unavailable'
@@ -68,6 +73,8 @@ type Checkpoint = {
   deadline: () => number;
   read: () => ReadResult;
   accept: (action: Action) => { status: 'accepted'; snapshot: Snapshot } | { status: Failure };
+  recoverInterruption?: () => ReturnType<Checkpoint['accept']>;
+  retryListingReport?: () => Promise<boolean>;
   discard: () => ReadResult;
   /** Drop live state. Any sealed copy left behind is handled by the current owner or boot cleanup. */
   release: () => void;
@@ -153,9 +160,9 @@ export function readRestoreCredential(storage: TabStorage, scope: FlowScope):
   }
 }
 
-function seal(snapshot: Snapshot, grant: Grant, key: Uint8Array):
+function seal(snapshot: Snapshot, grant: Grant, key: Uint8Array, dispatch?: ListingDispatchState):
   { status: 'sealed'; raw: string } | { status: 'capacity' | 'storage-failed' } {
-  const bytes = encoder.encode(JSON.stringify(snapshot));
+  const bytes = encoder.encode(JSON.stringify(dispatch ? { ...snapshot, listingDispatch: dispatch } : snapshot));
   try {
     let requiredBytes = bytes.length;
     if (snapshot.kind === 'listing') {
@@ -168,6 +175,8 @@ function seal(snapshot: Snapshot, grant: Grant, key: Uint8Array):
       requiredBytes += String(requiredRevision).length - String(snapshot.revision).length;
       if (needsBinding) requiredBytes += LISTING_BIND_BYTES;
       if (pending) requiredBytes += 'interrupted'.length - 'pending'.length;
+      // Leave space for the identifier-only interruption event on a managed restore.
+      if (pending && dispatch) requiredBytes += 256;
     }
     if (requiredBytes > MAX_CHECKPOINT_BYTES) return { status: 'capacity' };
     const nonce = crypto.getRandomValues(new Uint8Array(24));
@@ -223,8 +232,12 @@ export function openCheckpoint(
   credential: string,
   serverKey: Uint8Array,
 ): { status: 'ready'; checkpoint: Checkpoint } | { status: Failure } {
-  const { storage, authorizationTime = options.now ?? Date.now, authorization } = options;
+  const { storage, authorization } = options;
   const scope = { ...options.scope };
+  const writerOptions = scope.kind === 'listing' ? options.listingWriter : undefined;
+  const checkpointTime = writerOptions ? options.authorizationTime : options.authorizationTime ?? options.now ?? Date.now;
+  let dispatch: ListingDispatchState | undefined;
+  let writer: ReturnType<typeof attachListingWriter> | undefined;
   if (!validScope(scope) || !hexCredential.test(credential) || serverKey.byteLength !== 32) {
     return { status: 'denied' };
   }
@@ -244,8 +257,12 @@ export function openCheckpoint(
   const initialGrant = { ...grant, scope };
   let deadline = grantDeadline(grant);
   function deadlineStatus() {
-    const time = authorizationTime();
-    if (time === undefined) return 'unavailable' as const;
+    let time: number | undefined;
+    try { time = checkpointTime?.(); } catch (error) { if (!writerOptions) throw error; }
+    if (time === undefined || (writerOptions && (!isRevision(time) || time < initialGrant.startedAt))) {
+      writer?.release();
+      return 'unavailable' as const;
+    }
     if (time >= deadline) return 'expired' as const;
   }
   const openingStatus = deadlineStatus();
@@ -259,6 +276,8 @@ export function openCheckpoint(
     return { status: 'storage-failed' };
   }
   let state: Snapshot;
+  let sealedSnapshot: Snapshot;
+  let interruptedOnOpen = false;
   if (operation === 'restore') {
     if (raw === null) return { status: 'missing' };
     try {
@@ -275,6 +294,27 @@ export function openCheckpoint(
         bytes.fill(0);
       }
       if (!isSnapshot(decoded, scope.kind)) return { status: 'invalid-checkpoint' };
+      if (decoded.kind === 'listing' && 'listingDispatch' in decoded) {
+        const { listingDispatch, ...saved } = decoded;
+        const metadata = listingDispatch as ListingDispatchState;
+        if (!validListingDispatch(metadata, decoded.revision)) return { status: 'invalid-checkpoint' };
+        const last = decoded.turns.at(-1);
+        if (metadata.pendingTurn?.ordinal !== (last?.result.kind === 'pending' ? last.ordinal : undefined)) {
+          return { status: 'invalid-checkpoint' };
+        }
+        dispatch = {
+          deadline: metadata.deadline,
+          pendingTurn: metadata.pendingTurn && { ordinal: metadata.pendingTurn.ordinal, turnId: metadata.pendingTurn.turnId },
+          events: metadata.events.map(({ id, previousRevision, revision, ...kind }) => Object.freeze({
+            id, previousRevision, revision, ...(kind.kind === 'edit' ? { kind: kind.kind }
+              : { kind: kind.kind, ordinal: kind.ordinal, turnId: kind.turnId }),
+          })),
+        };
+        deadline = Math.min(deadline, metadata.deadline);
+        sealedSnapshot = saved;
+      } else {
+        sealedSnapshot = decoded;
+      }
       if (decoded.kind === 'respond') {
         const accountId = decoded.accountId ?? decoded.submission?.accountId;
         if (accountId !== undefined && accountId !== initialGrant.accountId) return { status: 'denied' };
@@ -284,7 +324,8 @@ export function openCheckpoint(
       if (decoded.revision < grant.minimumRevision) return { status: 'conflict' };
       const status = deadlineStatus();
       if (status) return { status };
-      state = interruptOnRestore(decoded);
+      state = interruptOnRestore(sealedSnapshot);
+      interruptedOnOpen = state !== sealedSnapshot;
     } catch {
       return { status: 'invalid-checkpoint' };
     }
@@ -296,12 +337,15 @@ export function openCheckpoint(
     if (state.kind === 'respond' && initialGrant.accountId !== null) {
       state = { ...state, accountId: initialGrant.accountId };
     }
-    const sealed = seal(state, initialGrant, serverKey);
+    sealedSnapshot = state;
+    if (writerOptions) dispatch = { deadline, events: [] };
+    const sealed = seal(state, initialGrant, serverKey, dispatch);
     if (sealed.status !== 'sealed') return { status: sealed.status };
     try {
       const status = deadlineStatus();
       if (status) return { status };
       storage.setItem(slot, sealed.raw);
+      if (dispatch && storage.getItem(slot) !== sealed.raw) return { status: 'storage-failed' };
       raw = sealed.raw;
     } catch {
       return { status: 'storage-failed' };
@@ -310,6 +354,7 @@ export function openCheckpoint(
 
   let stored: string | null = raw;
   let snapshot: Snapshot | undefined = state;
+  let durableSnapshot: Snapshot | undefined = dispatch && sealedSnapshot;
   const key = new Uint8Array(serverKey);
   let minimumRevision = grant.minimumRevision;
   let revision = state.revision;
@@ -320,10 +365,12 @@ export function openCheckpoint(
 
   function dropSnapshot() {
     snapshot = undefined;
+    durableSnapshot = undefined;
     key.fill(0);
   }
 
   function retire(reason: NonNullable<typeof retirement>) {
+    writer?.release();
     if (reason !== 'expired') unsentDraft = undefined;
     if (reason === 'conflict' || reason === 'released') stored = null;
     retirement = reason;
@@ -419,7 +466,11 @@ export function openCheckpoint(
       return expire(authorized);
     }
     if (retirement === 'conflict') return { status: 'conflict' };
-    if (!authorized || timing === 'unavailable') return { status: 'unavailable' };
+    if (!authorized) {
+      writer?.release();
+      return { status: 'unavailable' };
+    }
+    if (timing === 'unavailable') return { status: timing };
     if (discardRequested) {
       retire('discarded');
       return { status: 'revoked', cleanupPending: discardOwnedCopy() };
@@ -460,6 +511,76 @@ export function openCheckpoint(
     return { status: 'active', snapshot: published, automaticSend: 'disarmed' };
   }
 
+  function writerFence() {
+    const expected = stored;
+    if (!snapshot || expected === null || verifyReadCopy(expected).status !== 'active') return;
+    return { revision, deadline };
+  }
+
+  function replaceListing(next: Snapshot, metadata: ListingDispatchState): Failure | undefined {
+    const expected = stored;
+    const sealed = seal(next, initialGrant, key, metadata);
+    if (sealed.status !== 'sealed') return sealed.status;
+    if (expected === null) return 'conflict';
+    const confirmed = verifyReadCopy(expected);
+    if (confirmed.status !== 'active') return confirmed.status;
+    // Retry with the tightened cutoff so a restore cannot reintroduce the old deadline.
+    if (metadata.deadline !== deadline) return 'unavailable';
+    try {
+      if (storage.getItem(slot) !== expected) {
+        retire('conflict');
+        return 'conflict';
+      }
+      if (!writer?.live() || stored !== expected) return 'unavailable';
+      const timing = deadlineStatus();
+      if (timing) {
+        if (timing === 'expired') expire(true);
+        return timing;
+      }
+      storage.setItem(slot, sealed.raw);
+      if (storage.getItem(slot) !== sealed.raw) {
+        retire('conflict');
+        return 'storage-failed';
+      }
+    } catch {
+      return 'storage-failed';
+    }
+    if (retirement || !snapshot || stored !== expected) return 'conflict';
+    stored = sealed.raw;
+    durableSnapshot = next;
+    revision = next.revision;
+    dispatch = metadata;
+  }
+
+  function acknowledge(event: ListingSealEvent) {
+    return !!durableSnapshot && !!dispatch && dispatch.events[0] === event
+      && !replaceListing(durableSnapshot, { ...dispatch, deadline, events: dispatch.events.slice(1) });
+  }
+
+  function acceptListing(next: Snapshot<'listing'>, action?: Action): ReturnType<Checkpoint['accept']> {
+    if (!writer?.canSeal()) return { status: 'unavailable' };
+    if (next.revision !== revision + 1) return { status: 'conflict' };
+    try {
+      const metadata: ListingDispatchState = { events: [], ...dispatch, deadline };
+      const pending = metadata.pendingTurn;
+      const event = action?.type === 'begin-turn'
+        ? { kind: 'pending-turn' as const, ordinal: next.turns.length, turnId: crypto.randomUUID() }
+        : !action || action.type === 'finish-turn' || action.type === 'interrupt-turn'
+          ? pending && { ...pending, kind: action ? 'terminal-turn' as const : 'interrupted-recovery' as const }
+          : { kind: 'edit' as const };
+      if (!event) return { status: 'invalid-transition' };
+      const failed = replaceListing(next, appendListingSeal(metadata, revision, event));
+      if (failed) return { status: failed };
+      snapshot = next;
+      interruptedOnOpen = false;
+      writer.drain();
+      const result = read();
+      return result.status === 'active' ? { status: 'accepted', snapshot: result.snapshot } : { status: result.status };
+    } catch {
+      return { status: 'storage-failed' };
+    }
+  }
+
   function accept(action: Action): ReturnType<Checkpoint['accept']> {
     const { status } = check();
     if (status !== 'active' || !snapshot) {
@@ -471,6 +592,11 @@ export function openCheckpoint(
     }
     const next = applyAction(snapshot, action);
     if (!next || !isSnapshot(next, scope.kind)) return { status: 'invalid-transition' };
+    if (next === snapshot && (writer?.recovering() ?? !!dispatch?.events.length)) return { status: 'unavailable' };
+    if (next !== snapshot && next.kind === 'listing' && (writerOptions || dispatch)) {
+      if (interruptedOnOpen || action.type === 'bind-listing') return { status: 'invalid-transition' };
+      return acceptListing(next, action);
+    }
     try {
       if (storage.getItem(slot) !== stored) {
         retire('conflict');
@@ -502,14 +628,39 @@ export function openCheckpoint(
     return { status: 'accepted', snapshot: published };
   }
 
+  if (writerOptions && scope.kind === 'listing' && state.kind === 'listing'
+    && state.accountId === initialGrant.accountId) {
+    writer = attachListingWriter(writerOptions.owner, Object.freeze({
+      document: writerOptions.document,
+      publication: writerOptions.publication,
+      scope: Object.freeze({
+        kind: scope.kind, resourceId: scope.resourceId, destination: scope.destination,
+        visitId: scope.visitId, generation: scope.generation, flowId: scope.flowId,
+      }),
+      accountId: initialGrant.accountId,
+      sessionGeneration: initialGrant.sessionGeneration,
+    }), writerOptions.signal, writerFence, () => dispatch?.events[0], acknowledge);
+    writer.drain();
+  }
+
   return {
     status: 'ready',
     checkpoint: {
       deadline: () => deadline,
       read,
       accept,
+      ...(writer && {
+        recoverInterruption: (): ReturnType<Checkpoint['accept']> => {
+          if (!interruptedOnOpen || snapshot?.kind !== 'listing' || !isRevision(revision + 1)) {
+            return { status: 'invalid-transition' };
+          }
+          return acceptListing({ ...snapshot, revision: revision + 1 });
+        },
+        retryListingReport: writer.retry,
+      }),
       release: () => retire('released'),
       discard: () => {
+        writer?.release();
         discardRequested = true;
         unsentDraft = undefined;
         dropSnapshot();
