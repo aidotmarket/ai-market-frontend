@@ -475,7 +475,10 @@ describe('marketplace document owner and HTTP admission', () => {
     const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
     const slot = 'ai-market:continuity:' + h.scope.flowId;
     try {
-      const view = await h.admit();
+      const view = render(h.listing(h.original));
+      await screen.findByRole('textbox', { name: 'Your question' });
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      await act(async () => edit(first));
       const completed = questionStream();
       h.held.set('stream', Promise.resolve(h.response('stream', completed.body)));
       await h.ask();
@@ -534,10 +537,57 @@ describe('marketplace document owner and HTTP admission', () => {
       expect(question()).toBe(independent);
       expect(h.endpoints()).toEqual(endpoints);
       expect(writes.createInquiry).not.toHaveBeenCalled();
+      const clockReads = vi.spyOn(h.original.win.performance, 'now');
+      h.clock.monotonic = h.clock.wall = 50_000;
+      await act(async () => vi.advanceTimersByTimeAsync(50_000 - 510));
+      expect(question()).toBe(independent);
+      h.clock.monotonic = h.clock.wall = 55_001;
+      await act(async () => vi.advanceTimersByTimeAsync(55_001 - 50_000));
+      expect(question()).toBe('');
+      expect(screen.queryByText(/available to copy/)).toBeNull();
+      expect(screen.queryByRole('list', { name: 'Private listing Q&A' })).toBeNull();
+      expect(screen.queryByRole('button', { name: 'Ask allAI' })).toBeNull();
+      expect(screen.queryByRole('button', { name: copy.askSeller })).toBeNull();
+      expect(screen.queryByText('Earlier answer')).toBeNull();
+      expect(sessionStorage.getItem(slot)).toBeNull();
+      expect(h.endpoints()).toEqual(endpoints);
+      expect(writes.createInquiry).not.toHaveBeenCalled();
+      expect(clockReads).not.toHaveBeenCalled();
+      clockReads.mockRestore();
+
+      h.clock.monotonic = h.clock.wall = 100;
+      await lifecycle('focus', h.original.win);
+      await lifecycle('focus');
+      expect(question()).toBe('');
+      expect(publication.options.authorizationTime?.()).toBeUndefined();
+      expect(h.endpoints()).toEqual(endpoints);
       view.unmount();
       render(h.listing(h.original));
       expect(question()).toBe('');
       expect(sessionStorage.getItem(slot)).toBeNull();
+    } finally {
+      await h.close();
+      vi.useRealTimers();
+    }
+  });
+
+  it('honors a narrower checkpoint deadline in the HTTP clock adapter', async () => {
+    const h = httpListing({ withDocumentOwner: true });
+    try {
+      await h.admit();
+      const publication = h.original.provider.snapshot().admission!;
+      const timing = publication.qualifiedClock!;
+      const endpoints = h.endpoints();
+      expect(timing(101_000)).toBe('active');
+      h.clock.monotonic = h.clock.wall = 497;
+      expect(timing(101_000)).toBe('uncertain');
+      h.clock.monotonic = h.clock.wall = 510;
+      expect(timing(101_000)).toBe('expired');
+      expect(publication.key.every(byte => byte === 0)).toBe(true);
+      h.clock.monotonic = h.clock.wall = 100;
+      expect(timing(101_000)).toBe('retired');
+      expect(publication.options.authorizationTime?.()).toBeUndefined();
+      expect(h.endpoints()).toEqual(endpoints);
     } finally { await h.close(); }
   });
 
@@ -1050,6 +1100,21 @@ describe('marketplace document owner and HTTP admission', () => {
 
       h.clock.monotonic = h.clock.wall = expiresAt - 100_500;
       act(() => expect(replacement.provider.snapshot().admission?.options.authorizationTime?.()).toBeUndefined());
+      await lifecycle('focus', replacement.win);
+      await lifecycle('focus');
+      const journal = sessionStorage.getItem(LISTING_RETURN_JOURNAL);
+      const fence = sessionStorage.getItem(LISTING_TAB_FENCE);
+      const endpoints = h.endpoints();
+      expect(journal).not.toBeNull();
+      expect(question()).toBe('');
+
+      h.clock.monotonic = h.clock.wall = expiresAt - 100_500 + 10;
+      await lifecycle('focus', replacement.win);
+      await lifecycle('focus');
+      expect(sessionStorage.getItem(LISTING_RETURN_JOURNAL)).toBeNull();
+      expect(sessionStorage.getItem(LISTING_TAB_FENCE)).toBe(fence);
+      expect(question()).toBe(first);
+      expect(h.endpoints()).toEqual(endpoints);
       expect(h.returnRequests).toHaveLength(2);
       expect(router.push).toHaveBeenCalledTimes(1);
     } finally { await h.close(); }

@@ -25,6 +25,17 @@ describe('conservative Redis epoch clock', () => {
     expect(clock.now()).toBeUndefined();
   });
 
+  it('bounds remaining validity from dispatch, including elapsed-time rounding and drift', () => {
+    const { clock, reading } = fixture();
+    const accept = clock.begin()!;
+    Object.assign(reading, { monotonic: 20.25, wall: 1020 });
+    expect(accept(serverTime)).toBe(true);
+    expect(clock.remaining()).toBe(476);
+    Object.assign(reading, { monotonic: 497, wall: 1497 });
+    expect(clock.remaining()).toBe(0);
+    expect(clock.now()).toBeUndefined();
+  });
+
   it('rejects slow, regressing, unsafe and superseded samples', () => {
     const { clock, reading } = fixture();
     const slow = clock.begin()!;

@@ -337,14 +337,15 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
     } catch { /* Boot cleanup owns any remaining sealed copy. */ }
   }
 
-  function observePublishedCutoff() {
+  function observePublishedCutoff(cutoff = deadline) {
     const lower = qualifiedLowerBound?.();
-    if (lower === undefined || lower < deadline) return false;
+    if (lower === undefined || lower < cutoff) return false;
     if (!confirmedCutoff) {
       confirmedCutoff = true;
       clearTimeout(timer);
       key?.fill(0);
       request?.abort();
+      retireReturnJournal();
     }
     return true;
   }
@@ -426,16 +427,17 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
     const publication = request;
     const canceled = returnRecord?.phase === 'canceled' ? returnRecord : undefined;
     const currentCancellation = () => canceled && request === publication && returnRecord === canceled && journalCurrent();
-    const qualifiedClock: QualifiedListingClock | undefined = qualifiedLowerBound && (() => {
+    const qualifiedClock: QualifiedListingClock | undefined = qualifiedLowerBound && (checkpointDeadline => {
+      const cutoff = Math.min(checkpointDeadline, deadline);
       if (request !== publication) return confirmedCutoff ? 'retired' : 'uncertain';
-      if (observePublishedCutoff()) return 'expired';
+      if (observePublishedCutoff(cutoff)) return 'expired';
       if (confirmedCutoff) return 'retired';
       const upper = time(false);
       if (upper === undefined) {
         time(); // Keep the existing clock-loss withdrawal and bounded restore.
         return 'uncertain';
       }
-      return isVisible() && upper >= grant.startedAt && upper < deadline ? 'active' : 'uncertain';
+      return isVisible() && upper >= grant.startedAt && upper < cutoff ? 'active' : 'uncertain';
     });
     return {
       operation: 'restore',
@@ -443,6 +445,7 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
       credential: grant.credential,
       key: material,
       qualifiedClock,
+      qualifiedSampleRemaining: qualifiedClock ? deps.clock?.remaining : undefined,
       attachLiveReader: qualifiedClock ? () => {
         if (!publication || publication !== request || confirmedCutoff) return () => {};
         if (mountedPublication !== publication) {
@@ -588,7 +591,7 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
     } catch { return false; }
   }
 
-  function retireReturn() {
+  function retireReturnJournal() {
     invalidatedLaunch = returnRecord;
     try {
       if (discovery && returnRaw !== null && journalCurrent()
@@ -597,7 +600,11 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
         returnRecord = undefined;
       }
     } catch { /* An inaccessible journal remains unresolved. */ }
-    finally { stop(); }
+  }
+
+  function retireReturn() {
+    retireReturnJournal();
+    stop();
   }
 
   function publishReturnHold(expected: Origin, canceling = false) {

@@ -74,8 +74,9 @@ export function createListingServerClock(bounds: ListingClockBounds, read: () =>
   }
 
   function remaining() {
+    // now() rounds elapsed time up before comparing it to the sample age limit.
     return now() === undefined || !sample || !previous ? 0
-      : Math.max(0, Math.floor((maxSampleAgeMs - maxElapsedErrorMs) * rate - (previous.monotonic - sample.dispatched.monotonic)));
+      : Math.max(0, Math.floor((maxSampleAgeMs - maxElapsedErrorMs - 1) * rate - (previous.monotonic - sample.dispatched.monotonic)));
   }
 
   function lowerBound() {

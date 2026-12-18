@@ -9,6 +9,7 @@ import { advanceAuthSessionOwner, authSessionOwner } from '@/lib/auth-session-ow
 import { MAX_CHECKPOINT_BYTES, openCheckpoint, type CheckpointOptions } from '@/lib/continuity/checkpoint';
 import { beginListingSellerLogin, completeListingSellerAuth, stageListingSellerDraft } from '@/lib/continuity/listing-seller-draft';
 import { ListingContinuity, type ListingAdmission } from '@/lib/continuity/listing';
+import { LISTING_TURN_TIMEOUT_MS } from '@/lib/continuity/listing-admission-http';
 import { anonymousAllAIResources } from '@/lib/i18n/anonymous-allai';
 import { useAuthStore } from '@/store/auth';
 import { ListingInquiry } from '@/app/listings/[slug]/CurrentSampleFiles';
@@ -65,8 +66,9 @@ function qualifiedFixture(accountId: string | null = null) {
       clock.mockReturnValueOnce('uncertain');
     });
   };
-  const admission = { ...f.admission, qualifiedClock: clock };
-  return { ...f, clock, admission, missPostCommit, restore: () => ({ ...f.restore(), qualifiedClock: clock }) };
+  const timing = { qualifiedClock: clock, qualifiedSampleRemaining: () => 60_000 };
+  const admission = { ...f.admission, ...timing };
+  return { ...f, clock, admission, missPostCommit, restore: () => ({ ...f.restore(), ...timing }) };
 }
 
 function widget(admission: ListingAdmission | null | undefined, listingId = 'listing-a', listingSlug = 'alpha') {
@@ -290,6 +292,46 @@ describe('qualified mounted Listing', () => {
     expect(screen.queryByText(/available to copy/)).toBeNull();
     expect(screen.queryByText(anonymousAllAIResources('en').listingRecovery.sellerUnconfirmed)).toBeNull();
     expect(sessionStorage.getItem(f.slot)).toBeNull();
+  });
+
+  it.each([
+    { outcome: 'failed', newerDraft: '' },
+    { outcome: 'failed', newerDraft: 'Independent edit during the send' },
+    { outcome: 'fallback', newerDraft: '' },
+    { outcome: 'fallback', newerDraft: 'Independent edit during the send' },
+  ] as const)('handles acknowledgement and expiry for a recovered $outcome turn with newer draft "$newerDraft"', async ({ outcome, newerDraft }) => {
+    auth('buyer-a');
+    const f = qualifiedFixture('buyer-a');
+    const exact = 'An eligible recovered seller question';
+    if (outcome === 'failed') f.streamQuestion.mockRejectedValueOnce(new Error('Transport failed'));
+    else f.streamQuestion.mockResolvedValueOnce({ outcome: 'retrieval_unavailable' });
+    let acknowledge!: (value: { id: string }) => void;
+    conversations.createInquiry.mockReturnValueOnce(new Promise(resolve => { acknowledge = resolve; }));
+    render(widget(f.admission));
+    edit(exact);
+    ask();
+    await settle();
+    expect(f.snapshot().turns[0].result.kind).toBe(outcome);
+
+    const turn = screen.getByRole('listitem');
+    fireEvent.click(within(turn).getByRole('button', { name: 'Use this question' }));
+    expect(question()).toBe(exact);
+    fireEvent.click(within(turn).getByRole('button', { name: 'Send to seller' }));
+    expect(conversations.createInquiry).toHaveBeenCalledExactlyOnceWith('listing-a', exact, true, expect.any(AbortSignal));
+    if (newerDraft) edit(newerDraft);
+    await act(async () => acknowledge({ id: 'acknowledged-recovered-question' }));
+    expect(question()).toBe(newerDraft);
+    expect(screen.getByText(anonymousAllAIResources('en').listingRecovery.sellerSent)).toBeTruthy();
+
+    f.clock.mockReturnValue('expired');
+    fireEvent.focus(window);
+    expect(question()).toBe(newerDraft);
+    expect(Boolean(screen.queryByText(/available to copy/))).toBe(Boolean(newerDraft));
+    expect(screen.queryByRole('list')).toBeNull();
+    expect(screen.queryByRole('button')).toBeNull();
+    expect(screen.queryByRole('link')).toBeNull();
+    expect(sessionStorage.getItem(f.slot)).toBeNull();
+    expect(conversations.createInquiry).toHaveBeenCalledTimes(1);
   });
 
   it('does not expose the legacy clock draft at expiry', () => {
@@ -998,6 +1040,29 @@ it('shows recoverable 401 feedback and waits for another explicit sealed seller 
   await settle();
   expect(conversations.createInquiry).toHaveBeenCalledTimes(2);
   expect(screen.getByRole('link', { name: 'View full conversation' })).toBeTruthy();
+});
+
+it('preserves a partial ticket privacy marker when a non-managed turn times out', async () => {
+  vi.useFakeTimers();
+  const f = fixture();
+  const reply = stream(false);
+  f.streamQuestion.mockResolvedValueOnce({ body: reply.body });
+  const view = render(widget(f.admission));
+  const exact = 'A private question interrupted by timeout';
+  edit(exact);
+  ask();
+  await act(async () => reply.chunk('event: ticket_status_car'));
+  await act(async () => vi.advanceTimersByTimeAsync(LISTING_TURN_TIMEOUT_MS));
+  expect(f.streamQuestion.mock.calls[0][2].aborted).toBe(true);
+  expect(reply.cancel).toHaveBeenCalledOnce();
+  expect(f.snapshot().turns[0]).toMatchObject({ question: exact, privateReply: true, result: { kind: 'interrupted' } });
+  expect(screen.queryByRole('button', { name: 'Ask the seller' })).toBeNull();
+  view.unmount();
+  render(widget(f.restore()));
+  fireEvent.click(screen.getByRole('button', { name: 'Use this question' }));
+  expect(question()).toBe(exact);
+  expect(screen.queryByRole('button', { name: 'Ask the seller' })).toBeNull();
+  expect(conversations.createInquiry).not.toHaveBeenCalled();
 });
 
 it.each(['EOF', 'replacement', 'correction'] as const)('preserves sealed ticket privacy through %s and restore', async ending => {

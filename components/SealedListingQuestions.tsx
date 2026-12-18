@@ -128,7 +128,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
     navigateReturn: (entry: ListingReturnEntry) => boolean;
     discardRestored: () => void;
     canStageSeller: (question: string) => boolean;
-    sendSeller: (copy: ListingQuestionResources, expectedText: string, ordinal?: number, sourceRevision?: number) => void;
+    sendSeller: (copy: ListingQuestionResources, expectedText: string, ordinal?: number) => void;
   }>(null);
 
   useLayoutEffect(() => {
@@ -193,7 +193,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
     let sellerConflict = false;
     let sellerError: string | undefined;
     let inquiryId: string | undefined;
-    let sentDraftRevision: number | undefined;
+    let acknowledgedDraft: { question: string; revision: number } | undefined;
 
     function publish() {
       setView({ snapshot, writeFailed, unsavedTurn: Boolean(unsaved), sellerChoice,
@@ -266,9 +266,18 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
         unsaved = undefined;
         abortPending();
         clearTimeout(expiryTimer);
-        const draft = result.unsentDraft && 'question' in result.unsentDraft
-          && (sentDraftRevision === undefined || result.draftRevision !== sentDraftRevision) ? result.unsentDraft.question : undefined;
+        const question = result.unsentDraft && 'question' in result.unsentDraft ? result.unsentDraft.question : undefined;
+        const matchingAcknowledgement = acknowledgedDraft && acknowledgedDraft.question === question
+          && acknowledgedDraft.revision === result.draftRevision;
+        const remaining = question && !matchingAcknowledgement ? (admission?.qualifiedSampleRemaining?.() ?? 0) : 0;
+        const draft = remaining > 0 ? question : undefined;
         setView({ snapshot: null, expired: true, draft, sellerUnconfirmed });
+        if (draft) {
+          expiryTimer = setTimeout(() => {
+            release();
+            setView({ snapshot: null, expired: true, sellerUnconfirmed });
+          }, remaining);
+        }
       } else {
         suspend();
       }
@@ -362,9 +371,9 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
       let timer: ReturnType<typeof setTimeout>;
       const stop = () => {
         clearTimeout(timer);
-        abort = undefined;
         // Aborting can report a buffered privacy marker synchronously.
         controller.abort();
+        abort = undefined;
       };
       const current = () => active && abort === stop && bindingIsCurrent();
       const complete = () => {
@@ -412,6 +421,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
             }
             return;
           }
+          if (controller.signal.aborted) return;
           if (correctingAnswer) {
             if (type === 'done') {
               result = event.outcome === 'answer_unverified'
@@ -462,9 +472,10 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
         && !isListingQuestionProtected(snapshot, text) && !sellerQuestionTooLong(snapshot, text);
     }
 
-    async function sendSeller(copy: ListingQuestionResources, exactQuestion: string, ordinal?: number, sourceRevision?: number) {
+    async function sendSeller(copy: ListingQuestionResources, exactQuestion: string, ordinal?: number) {
       if (recovery || !revalidate() || !isAuthenticated || !accountId || sellerRequest || sellerUnconfirmed || sellerConflict || inquiryId
         || !canSelectSellerQuestion(exactQuestion, ordinal)) return;
+      const sourceRevision = snapshot?.draft.question === exactQuestion ? snapshot.draftRevision : undefined;
       const controller = new AbortController();
       sellerRequest = controller;
       sellerError = undefined;
@@ -478,8 +489,8 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
           restoredQuestion = undefined;
           returnedDraft.current = null;
         }
-        if (snapshot?.draft.question === exactQuestion && snapshot.draftRevision === sourceRevision) {
-          sentDraftRevision = sourceRevision;
+        if (sourceRevision !== undefined && snapshot?.draft.question === exactQuestion && snapshot.draftRevision === sourceRevision) {
+          acknowledgedDraft = { question: exactQuestion, revision: sourceRevision };
           accept({ type: 'edit-question', question: '' });
         }
         if (active && snapshot) publish();
@@ -534,7 +545,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
         returnedDraft.current = null;
         publish();
       },
-      sendSeller: (copy, expectedText, ordinal, sourceRevision) => void sendSeller(copy, expectedText, ordinal, sourceRevision),
+      sendSeller: (copy, expectedText, ordinal) => void sendSeller(copy, expectedText, ordinal),
       ask: questionLocale => void ask(questionLocale),
       retry: (interrupt) => {
         if (!unsaved) return;
@@ -586,7 +597,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
     ? { snapshot: null, expired: view.expired } : view;
   const question = snapshot?.draft.question ?? (expired ? (visible ? draft ?? '' : '') : initialInput?.question ?? '');
   const pending = snapshot?.turns.at(-1)?.result.kind === 'pending';
-  const sellerButton = (text: string, ordinal?: number, sourceRevision?: number) => {
+  const sellerButton = (text: string, ordinal?: number) => {
     if (admission?.recovery || isListingQuestionProtected(snapshot, text)) return null;
     const lengthIssue = sellerQuestionLengthIssue(text);
     if (lengthIssue) return <p className="mt-2 text-sm">{copy[lengthIssue]}</p>;
@@ -597,7 +608,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
         onClick={() => {
           const currentControls = controls.current;
           if (!currentControls || currentControls.admission !== admission) return;
-          if (isAuthenticated) currentControls.sendSeller(copy, text, ordinal, sourceRevision);
+          if (isAuthenticated) currentControls.sendSeller(copy, text, ordinal);
           else currentControls.chooseSeller(text, ordinal);
         }} />
     </>;
@@ -663,7 +674,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
         </button>
       )}
       {snapshot && question.trim() && !snapshot.turns.some(turn => turn.question === question && turn.result.kind !== 'pending')
-        && sellerButton(question, undefined, snapshot.draftRevision)}
+        && sellerButton(question)}
       {snapshot && restoredQuestion !== undefined && (
         <div className="mt-3 rounded-lg border border-gray-200 p-3 text-sm">
           <p className="font-medium">{copy.sellerDraft}</p>

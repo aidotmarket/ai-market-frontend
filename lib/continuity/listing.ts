@@ -26,6 +26,8 @@ export type ListingAdmission = {
   authOwner: number;
   /** Qualified server time for the mounted live reader. */
   qualifiedClock?: QualifiedListingClock;
+  /** Bounded time left for a mounted expired draft, in milliseconds. */
+  qualifiedSampleRemaining?: () => number;
   attachLiveReader?: () => () => void;
   /** Initial HTTP admission may enter auth only through a prepared return attempt. */
   requirePreparedReturn?: true;
