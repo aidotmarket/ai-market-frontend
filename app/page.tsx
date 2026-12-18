@@ -1,5 +1,7 @@
 import { plainTextExcerpt } from '@/lib/plainTextExcerpt';
 import { formatMarketplaceCategoryName } from '@/lib/marketplaceCategories';
+import { getListingAvailability } from '@/lib/listingAvailability';
+import { ANONYMOUS_PUBLISHER_NAME, resolveListingProvenance } from '@/lib/provenanceAttribution';
 import GeneratedSampleCard from '@/components/listings/GeneratedSampleCard';
 import { generatedSampleState } from '@/lib/generatedSample';
 import { formatPrice } from '@/lib/format';
@@ -74,10 +76,6 @@ const FEATURED_CARDS = 4;
 // Fetch a full page so exclusions, duplicate removal and the outside-seller
 // preference still have every eligible listing to choose from.
 const FEATURED_CANDIDATES = 50;
-// Max 28 Nov: outside sellers come first (newest first); listings from the
-// house account only fill the remaining slots. The public payload names the
-// seller only by display name, so any seller shown under this name sorts last.
-const HOUSE_PUBLISHER_NAME = 'ai.market Seller';
 // Held back from the homepage until Mars clears them (T-2026-001227 duplicate pair).
 const FEATURED_EXCLUDED_LISTING_IDS = new Set([
   'a4d5cff6-fb1c-4906-8450-e719a5048b13',
@@ -241,12 +239,17 @@ export default async function LandingPage() {
       fetchDataRequests({ per_page: 3 }).catch(() => null),
     ]);
   const seenFeaturedPairs = new Set<string>();
+  const usesFallbackPublisher = (listing: NonNullable<typeof listingsData>['items'][number]) =>
+    listing.publisher?.display_name?.trim() === ANONYMOUS_PUBLISHER_NAME;
   const featuredCandidates = (listingsData?.items ?? []).filter((listing) => {
     if (FEATURED_EXCLUDED_LISTING_IDS.has(listing.id)) return false;
-    // Public-source references have no label on this card; the catalog shows them.
-    if (listing.fulfillment_type === 'reference' || listing.purchase_hold_reason === 'public_source_reference') return false;
-    const { publisher, title } = listing;
-    const displayName = publisher?.display_name;
+    const availability = getListingAvailability(listing);
+    const reference = availability.kind === 'public-source-reference' ? availability.reference : undefined;
+    const provenance = resolveListingProvenance(listing, reference);
+    if ((reference !== undefined || listing.fulfillment_type === 'reference') &&
+      (!reference || provenance?.kind !== 'public_source')) return false;
+    const { title } = listing;
+    const displayName = provenance?.publisherName ?? (usesFallbackPublisher(listing) ? ANONYMOUS_PUBLISHER_NAME : undefined);
     if (!displayName?.trim() || !title?.trim()) return true;
 
     const pair = JSON.stringify([displayName, title]);
@@ -254,12 +257,11 @@ export default async function LandingPage() {
     seenFeaturedPairs.add(pair);
     return true;
   });
-  const isHouseListing = (listing: (typeof featuredCandidates)[number]) =>
-    listing.publisher?.display_name?.trim() === HOUSE_PUBLISHER_NAME;
-  // Response order is newest first; a stable partition keeps it within each group.
+  // Max 28 Nov: outside sellers first. Fill remaining slots with listings using
+  // the fallback name, keeping newest first within each group.
   const featuredListings = [
-    ...featuredCandidates.filter((listing) => !isHouseListing(listing)),
-    ...featuredCandidates.filter(isHouseListing),
+    ...featuredCandidates.filter((listing) => !usesFallbackPublisher(listing)),
+    ...featuredCandidates.filter(usesFallbackPublisher),
   ].slice(0, FEATURED_CARDS);
   const catalogHasListings = (listingsData?.items ?? []).length > 0;
   const feedItems = featuredFeed?.items ?? [];
@@ -333,33 +335,47 @@ export default async function LandingPage() {
 
             <div className="mt-10 grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-4">
               {featuredListings.length > 0 ? (
-                featuredListings.map((l) => generatedSampleState(l) !== 'ordinary' ? (
-                  <GeneratedSampleCard key={l.id} listing={l} />
-                ) : (
-                  <Link
-                    key={l.id}
-                    href={`/listings/${l.slug}`}
-                    prefetch={false}
-                    className="card-texture rounded-2xl border border-[#E8E8E8] bg-white p-5 flex flex-col hover:border-[#3F51B5] hover:shadow-sm transition-all"
-                  >
-                    <span className={`inline-flex w-fit rounded-md px-2 py-0.5 text-[11px] font-bold uppercase tracking-wide ${categoryBadge[l.category] ?? defaultBadge}`}>
-                      {formatMarketplaceCategoryName(l.category)}
-                    </span>
-                    <h3 className="mt-4 text-base font-bold leading-snug text-[#1A1A1A]">{l.title ?? 'Untitled'}</h3>
-                    <p className="mt-2 text-sm leading-6 text-[#666666] line-clamp-2">
-                      {'summary' in l ? l.summary ?? '' : l.short_description ?? ''}
-                    </p>
-                    <div className="flex-1" />
-                    <div className="mt-5 pt-4 border-t border-[#F0F0F0] flex items-center justify-between text-xs">
-                      <span className="text-[#888888]">{formatMarketplaceCategoryName(l.category)}</span>
-                      {l.price != null && (
-                        <span className="font-semibold text-[#1A1A1A]">
-                          {l.price === 0 ? 'Free' : formatPrice(l.price, { omitTrailingZeros: true })}
+                featuredListings.map((l) => {
+                  if (generatedSampleState(l) !== 'ordinary') {
+                    return <GeneratedSampleCard key={l.id} listing={l} />;
+                  }
+                  const provenance = resolveListingProvenance(l);
+                  return (
+                    <Link
+                      key={l.id}
+                      href={`/listings/${l.slug}`}
+                      prefetch={false}
+                      className="card-texture rounded-2xl border border-[#E8E8E8] bg-white p-5 flex flex-col hover:border-[#3F51B5] hover:shadow-sm transition-all"
+                    >
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className={`inline-flex w-fit rounded-md px-2 py-0.5 text-[11px] font-bold uppercase tracking-wide ${categoryBadge[l.category] ?? defaultBadge}`}>
+                          {formatMarketplaceCategoryName(l.category)}
                         </span>
-                      )}
-                    </div>
-                  </Link>
-                ))
+                        {provenance?.badgeLabel && (
+                          <span className="inline-flex w-fit rounded-md bg-green-50 px-2 py-0.5 text-[11px] font-medium text-green-900">
+                            {provenance.badgeLabel}
+                          </span>
+                        )}
+                      </div>
+                      <h3 className="mt-4 text-base font-bold leading-snug text-[#1A1A1A]">{l.title ?? 'Untitled'}</h3>
+                      <p className="mt-2 text-sm leading-6 text-[#666666] line-clamp-2">
+                        {'summary' in l ? l.summary ?? '' : l.short_description ?? ''}
+                      </p>
+                      <div className="flex-1" />
+                      <div className="mt-5 pt-4 border-t border-[#F0F0F0] flex items-center justify-between gap-2 text-xs">
+                        <span className="min-w-0 wrap-anywhere text-[#888888]">
+                          {provenance?.kind === 'public_source' ? `Source: ${provenance.publisherName}`
+                            : provenance?.publisherName ?? formatMarketplaceCategoryName(l.category)}
+                        </span>
+                        {l.price != null && (
+                          <span className="shrink-0 font-semibold text-[#1A1A1A]">
+                            {l.price === 0 ? 'Free' : formatPrice(l.price, { omitTrailingZeros: true })}
+                          </span>
+                        )}
+                      </div>
+                    </Link>
+                  );
+                })
               ) : catalogHasListings ? null : (
                 <p className="col-span-full text-center text-sm text-[#888888]">
                   No listings yet.{' '}

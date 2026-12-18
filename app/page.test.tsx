@@ -143,14 +143,25 @@ describe('homepage listing grid', () => {
       .toEqual(['/listings/first', '/listings/second']);
   });
 
-  it('requests newest data listings and leaves unlabelled public source references off the homepage', async () => {
-    const listing = {
-      ...browseResponse.items[0], slug: 'synthetic-reference', title: 'Synthetic public source dataset',
+  it('requests newest data listings and labels verified homepage references', async () => {
+    const unverified = {
+      ...browseResponse.items[0], id: 'unverified', slug: 'unverified', title: 'Unverified source dataset',
       fulfillment_type: 'reference', price: 0,
+    };
+    const verified = {
+      ...unverified, id: 'verified', slug: 'verified', title: 'Verified source dataset',
+      pricing: { ...unverified.pricing, price: 0 },
+      purchasable: false, purchase_hold_reason: 'public_source_reference',
+      publisher: { display_name: 'ai.market Seller' }, quality_score: 0,
+      public_reference: {
+        publisher: 'European Environment Agency (EEA)', label: 'Download',
+        url: 'https://example.test/data', license_url: 'https://example.test/licence',
+        metadata_url: 'https://example.test/metadata',
+      },
     };
     const fetchMock = vi.fn(async (url: string) => {
       const params = new URL(url, 'https://example.test').searchParams;
-      const items = params.getAll('fulfillment_type').includes(listing.fulfillment_type) ? [listing] : [];
+      const items = params.getAll('fulfillment_type').includes('reference') ? [unverified, verified] : [];
       return Response.json({ ...browseResponse, items });
     });
     const api = await vi.importActual<typeof import('@/lib/api')>('@/lib/api');
@@ -164,7 +175,11 @@ describe('homepage listing grid', () => {
       expect(fetchMock).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(
         /\/api\/v1\/public\/listings\?per_page=50&sort=newest&fulfillment_type=ai_queryable&fulfillment_type=file_download&fulfillment_type=reference$/,
       ), { cache: 'no-store' });
-      expect(screen.queryByRole('heading', { name: listing.title })).toBeNull();
+      expect(screen.queryByRole('heading', { name: unverified.title })).toBeNull();
+      const card = within(screen.getByRole('heading', { name: verified.title }).closest('a')!);
+      expect(card.getByText('Indexed public source')).toBeTruthy();
+      expect(card.getByText('Source: European Environment Agency (EEA)')).toBeTruthy();
+      expect(card.queryByText(/ai\.market Seller|Quality Score|0\/100|Not yet rated/i)).toBeNull();
     } finally {
       vi.unstubAllGlobals();
     }

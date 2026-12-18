@@ -6,6 +6,7 @@ import { listingLanguageCopy, listingLanguageNames, parseListingLanguage } from 
 import GeneratedSampleCard from '@/components/listings/GeneratedSampleCard';
 import { generatedSampleState } from '@/lib/generatedSample';
 import { getListingAvailability } from '@/lib/listingAvailability';
+import { resolveListingProvenance } from '@/lib/provenanceAttribution';
 import Link from 'next/link';
 import { fetchPublicListings } from '@/lib/api';
 import { formatPrice, privacyScoreColor } from '@/lib/format';
@@ -86,6 +87,7 @@ export function MarketplaceListingCard({ listing }: { listing: CardListing }) {
   const availability = getListingAvailability(reviewed ? {} : listing);
   const label = purchaseLabel(availability);
   const price = reviewed ? parseReviewedPrice(listing.public_fields.price) : listing.price;
+  const provenance = reviewed ? null : resolveListingProvenance(listing);
   return (
     <Link
       href={`/listings/${listing.slug}`}
@@ -108,6 +110,20 @@ export function MarketplaceListingCard({ listing }: { listing: CardListing }) {
         <p className="mt-3 line-clamp-3 text-sm leading-6 text-gray-500">
           {description}
         </p>
+      )}
+
+      {provenance && (
+        <div className="mt-3 flex flex-wrap items-center gap-2 text-xs text-gray-600">
+          {provenance.badgeLabel && (
+            <span className="inline-flex items-center rounded-full bg-green-50 px-2.5 py-0.5 font-medium text-green-900">
+              {provenance.badgeLabel}
+            </span>
+          )}
+          <span className="min-w-0 wrap-anywhere">
+            {provenance.kind === 'public_source' ? 'Source: ' : 'Publisher: '}
+            <span className="font-medium text-gray-800">{provenance.publisherName}</span>
+          </span>
+        </div>
       )}
 
       {'listing_language' in listing && <ListingLanguageBadge value={listing.listing_language} />}

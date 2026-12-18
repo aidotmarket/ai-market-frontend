@@ -1,15 +1,25 @@
 import type { PublisherPublicInfo } from '@/types';
+import { resolveListingProvenance } from '@/lib/provenanceAttribution';
 import { VERIFIED_DOMAIN_CHIP, VERIFIED_DOMAIN_EXPLANATION, verifiedDomainAriaLabel, NO_RATINGS_YET, SELLER_RATINGS_UNAVAILABLE, SELLER_RATINGS_LABEL, sellerRatingText } from './publisherStrings';
 
 export default function PublisherCard({ publisher }: { publisher?: PublisherPublicInfo | null }) {
   if (!publisher || publisher.kind === 'generated_sample') return null;
-
-  // Legacy and source publishers keep name-only presentation. Missing fields
+  const provenance = resolveListingProvenance({ publisher });
+  if (provenance?.kind === 'public_source') {
+    return (
+      <div className="rounded-xl border border-gray-200 p-6">
+        <h3 className="font-semibold text-gray-900 mb-3">Publisher</h3>
+        <p className="text-sm text-gray-600">Source: {provenance.publisherName}</p>
+        <p className="mt-1 text-xs text-gray-500">{provenance.badgeLabel}</p>
+      </div>
+    );
+  }
+  // Legacy publishers keep name-only presentation. Missing fields
   // are unknown, so they must never become zero purchases or zero ratings.
   const seller = publisher.kind === 'marketplace' && publisher.schema_version === 'seller-presentation-v1'
     ? publisher : null;
-  const name = seller ? publisher.display_name?.trim() || 'ai.market Seller' : publisher.display_name;
-  if (!name) return null;
+  const name = provenance?.publisherName;
+  if (!name && !seller) return null;
   const stripeChip = seller?.stripe_connected === true ? <span
     className="inline-flex rounded-full bg-gray-100 px-2.5 py-1 text-xs font-medium text-gray-700">
     Stripe connected
@@ -17,8 +27,8 @@ export default function PublisherCard({ publisher }: { publisher?: PublisherPubl
   return (
     <div className="rounded-xl border border-gray-200 p-6">
       <h3 className="font-semibold text-gray-900 mb-3">Publisher</h3>
-      <p className={seller ? 'text-sm text-gray-600 break-words' : 'text-sm text-gray-600'}>{name}</p>
-      {seller?.name_source === 'seller_supplied' && <p className="mt-1 text-xs text-gray-500">Business name supplied by the seller.</p>}
+      {name && <p className={seller ? 'text-sm text-gray-600 break-words' : 'text-sm text-gray-600'}>{name}</p>}
+      {name && seller?.name_source === 'seller_supplied' && <p className="mt-1 text-xs text-gray-500">Business name supplied by the seller.</p>}
       {seller && <div className="mt-3 space-y-2 border-t border-gray-100 pt-3">
         <p className="text-sm text-gray-600">ai.market mediates sales and shows the seller&apos;s available verification signals here.</p>
         {seller.seller_domain_verified === true ? <div className="flex flex-wrap gap-2">

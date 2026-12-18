@@ -5,6 +5,7 @@ import AtAGlance from '@/components/listings/AtAGlance';
 import type {ListingDocument} from '@/types/listingDocuments';
 import { formatPublishedDate } from '@/lib/format';
 import { buildListingSummary } from '@/lib/listingSummary';
+import { resolveListingProvenance } from '@/lib/provenanceAttribution';
 import type { ListingDetail, PublicSourceReference } from '@/types';
 
 export default function PublicSourceReferencePage({ listing, reference, emitJsonLd, breadcrumbHref, documents = [] }: {
@@ -15,12 +16,16 @@ export default function PublicSourceReferencePage({ listing, reference, emitJson
   documents?: ListingDocument[];
 }) {
   const description = 'summary' in listing ? listing.summary ?? undefined : listing.description;
+  const provenance = resolveListingProvenance(listing, reference);
+  const sourceName = provenance?.publisherName;
   const jsonld = reference && emitJsonLd && !listing.noindex ? {
     '@context': 'https://schema.org', '@type': 'Dataset',
     name: listing.title, description,
     url: `https://ai.market/listings/${listing.slug}`,
-    publisher: { '@type': 'Organization', name: reference.publisher },
-    creator: { '@type': 'Organization', name: reference.publisher },
+    ...(sourceName && {
+      publisher: { '@type': 'Organization', name: sourceName },
+      creator: { '@type': 'Organization', name: sourceName },
+    }),
     license: reference.license_url, isAccessibleForFree: true,
     sameAs: reference.metadata_url,
   } : null;
@@ -35,8 +40,9 @@ export default function PublicSourceReferencePage({ listing, reference, emitJson
         <div className="lg:col-span-2 space-y-6">
           <h1 className="text-3xl font-bold text-gray-900">{listing.title}</h1>
           {reference && <>
-            <span className="inline-flex rounded-full bg-green-50 px-3 py-1 text-sm font-medium text-green-900">Indexed from public source</span>
+            {provenance && <span className="inline-flex rounded-full bg-green-50 px-3 py-1 text-sm font-medium text-green-900">{provenance.badgeLabel}</span>}
             <div className="flex flex-wrap gap-3 text-sm text-gray-500">
+              {sourceName && <span className="font-medium text-gray-700">Source: {sourceName}</span>}
               <span>Published {listing.published_at ? formatPublishedDate(listing.published_at) : 'N/A'}</span>
               <span>{listing.view_count} views</span>
             </div>
@@ -51,8 +57,10 @@ export default function PublicSourceReferencePage({ listing, reference, emitJson
         </div>
         {reference && <aside className="rounded-xl border border-gray-200 p-6 space-y-4 self-start">
           <p className="text-3xl font-bold text-gray-900">Free</p>
-          <h2 className="font-semibold text-gray-900">Publisher</h2>
-          <p className="text-sm text-gray-600">{reference.publisher}</p>
+          {sourceName && <>
+            <h2 className="font-semibold text-gray-900">Publisher</h2>
+            <p className="text-sm text-gray-600">{sourceName}</p>
+          </>}
           <p className="text-sm text-gray-600">{reference.access_kind === 'instructions'
             ? 'ai.market indexes this public source. Follow the publisher’s access instructions; ai.market does not host or relay the dataset. No purchase or checkout is required.'
             : 'ai.market indexes this public source. Access files directly from the publisher; no purchase or checkout is required.'}</p>
