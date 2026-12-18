@@ -9,6 +9,7 @@ import https from 'node:https';
 import fixture from '@/tests/fixtures/buyer-request-anonymization-chunk1.json';
 import { resumeAuthContinuation } from '@/lib/aim-data-continuation';
 import { advanceAuthSessionOwner, authSessionOwner } from '@/lib/auth-session-owner';
+import type { CapabilityReadiness } from '@/api/capabilities';
 import { openCheckpoint } from '@/lib/continuity/checkpoint';
 import { openRespondCheckpoint, RespondContinuity, type RespondAdmission } from '@/lib/continuity/respond';
 import type { DataRequestDetail, DataRequestResponse, RequestPublicationPreparation, User } from '@/types';
@@ -23,6 +24,7 @@ const mocks = vi.hoisted(() => ({
     token: null as string | null,
   },
   routerPush: vi.fn(),
+  getCapabilities: vi.fn(),
   toast: vi.fn(),
   getDataRequest: vi.fn(),
   getRequestThreadSelector: vi.fn(),
@@ -37,8 +39,15 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock('@/store/auth', () => ({
-  useAuthStore: Object.assign(() => mocks.auth, { getState: () => mocks.auth }),
+  useAuthStore: Object.assign((select?: (auth: typeof mocks.auth) => unknown) => select ? select(mocks.auth) : mocks.auth, { getState: () => mocks.auth }),
 }));
+
+vi.mock('@/api/capabilities', () => ({ getCapabilities: mocks.getCapabilities }));
+
+const activeCapability: CapabilityReadiness = { persisted_status: 'active', effective_status: 'active', missing_steps: [], reason: null };
+function capabilities(seller = activeCapability) {
+  return { buyer: activeCapability, seller, next_action: null };
+}
 
 vi.mock('next/navigation', () => ({
   useRouter: () => ({ push: mocks.routerPush }),
@@ -728,6 +737,7 @@ describe('DataRequestDetailClient authenticated fallback loading', () => {
       localStorage.clear();
       mocks.auth.user = seller;
       mocks.auth.token = 'synthetic-session';
+      mocks.getCapabilities.mockReset().mockResolvedValue(capabilities());
     });
 
     afterEach(() => {
@@ -898,18 +908,19 @@ describe('DataRequestDetailClient authenticated fallback loading', () => {
       expect(screen.queryByRole('textbox', { name: 'Proposal' })).toBeNull();
     });
 
-    it('recovers a buyer-only draft through refusal without issuing a command', async () => {
+    it('recovers a buyer-only draft with the seller capability refusal without issuing a command', async () => {
       mocks.auth.user = { ...seller, role: 'buyer' };
+      mocks.getCapabilities.mockResolvedValue(capabilities({
+        ...activeCapability, persisted_status: 'not_requested', effective_status: 'not_requested', reason: 'not_requested',
+      }));
       const f = admitted();
-      const restricted = { ...f.request, response_refusal: 'Complete basic seller setup to send a quote.' };
-      mocks.getDataRequest.mockResolvedValue(restricted);
-      const first = await f.mount('start', restricted);
+      const first = await f.mount();
       fireEvent.click(screen.getByRole('button', { name: 'Respond' }));
       fillQuote();
       edit('Proposed Price (USD)', '.');
       first.unmount();
-      await f.mount('restore', restricted);
-      expect(screen.getByText(restricted.response_refusal)).toBeTruthy();
+      await f.mount('restore');
+      expect(screen.getByText('Complete basic seller setup to send a quote.')).toBeTruthy();
       expect(field('Proposal')).toHaveProperty('value', 'Available dataset for review');
       expect(field('Proposed Price (USD)')).toHaveProperty('value', '.');
       expect(submit().disabled).toBe(true);

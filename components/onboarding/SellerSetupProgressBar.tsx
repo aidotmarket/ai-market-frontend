@@ -16,10 +16,8 @@ import {
 import { useAuthStore } from '@/store/auth';
 import { setupRestriction, providerSecurityMessage } from '@/lib/two-factor-policy';
 import { useToast } from '@/components/Toast';
-import { SELLER_SETUP_STEPS } from '@/lib/seller-setup-steps';
+import { CAPABILITIES_CHANGED_EVENT, SELLER_SETUP_STEPS } from '@/lib/seller-setup-steps';
 export { SELLER_SETUP_STEPS } from '@/lib/seller-setup-steps';
-
-const CAPABILITIES_CHANGED_EVENT = 'capabilities:changed';
 
 export function notifyCapabilitiesChanged() {
   if (typeof window !== 'undefined') {

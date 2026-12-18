@@ -1,23 +1,62 @@
 'use client';
 
 import { createContext } from 'react';
-import { clearRetiredCheckpoint, openCheckpoint, type CheckpointOptions, type FlowScope } from './checkpoint';
+import { clearRetiredCheckpoint, openCheckpoint, scopeMatches, type CheckpointOptions, type FlowScope } from './checkpoint';
+
+type RespondScope = Extract<FlowScope, { kind: 'respond' }>;
+
+export type RespondSetupIntent = {
+  scope: RespondScope;
+  accountId: string;
+  revision: number;
+};
+
+export type RespondSetupNavigation = {
+  /** Acknowledge a deliberate departure under current authority for this exact revision. */
+  prepare: (intent: RespondSetupIntent, from: string, to: string) => boolean;
+  /** Independent, current authorization for this document and route visit. */
+  isCurrent: (intent: RespondSetupIntent, route: string) => boolean;
+  subscribe: (invalidate: () => void) => () => void;
+};
 
 export type RespondAdmission = {
-  options: CheckpointOptions & { scope: Extract<FlowScope, { kind: 'respond' }> };
+  options: CheckpointOptions & { scope: RespondScope };
   operation: 'start' | 'restore';
   credential: string;
   key: Uint8Array;
   /** Page-local owner at admission. A new owner needs a fresh server decision. */
   authOwner: number;
+  sellerSetup?: {
+    navigation: RespondSetupNavigation;
+    /** Present on independently authorized setup and return admissions. */
+    intent?: RespondSetupIntent;
+  };
 };
 
 /** Mount an authorized adapter above routes after server lifecycle support lands.
  * The default route has no provider, storage access, or key source. */
 export const RespondContinuity = createContext<RespondAdmission | null>(null);
 
-export function openRespondCheckpoint(admission: RespondAdmission, accountId: string | null, isCurrentBinding: () => boolean) {
-  const { options, operation, credential, key } = admission;
+export function isCurrentRespondSetup(navigation: RespondSetupNavigation, intent: RespondSetupIntent, route: string) {
+  try {
+    return navigation.isCurrent(intent, route) === true;
+  } catch {
+    return false;
+  }
+}
+
+export function prepareRespondSetup(navigation: RespondSetupNavigation, intent: RespondSetupIntent, from: string, to: string) {
+  try {
+    return navigation.prepare(intent, from, to) === true;
+  } catch {
+    return false;
+  }
+}
+
+export function openRespondCheckpoint(admission: RespondAdmission, accountId: string | null, isCurrentBinding: () => boolean, setupRoute?: string) {
+  const { options, operation, credential, key, sellerSetup } = admission;
+  if (sellerSetup?.intent && (operation !== 'restore' || !setupRoute
+    || !scopeMatches(options.scope, sellerSetup.intent.scope))) return { status: 'unavailable' } as const;
   let opening = true;
   const scopedOptions: CheckpointOptions = {
     ...options,
@@ -44,6 +83,12 @@ export function openRespondCheckpoint(admission: RespondAdmission, accountId: st
     return { status: 'unavailable' } as const;
   }
   const { snapshot } = restored;
+  if (sellerSetup?.intent && (!setupRoute || accountId !== sellerSetup.intent.accountId
+    || snapshot.accountId !== accountId || !snapshot.draft.open || snapshot.revision !== sellerSetup.intent.revision
+    || !isCurrentRespondSetup(sellerSetup.navigation, sellerSetup.intent, setupRoute) || !isCurrentBinding())) {
+    checkpoint.release();
+    return { status: 'unavailable' } as const;
+  }
   // An older draft without a submission cannot establish who originally edited it.
   if (snapshot.accountId === undefined && !snapshot.submission && snapshot.draftRevision > 0) {
     checkpoint.release();

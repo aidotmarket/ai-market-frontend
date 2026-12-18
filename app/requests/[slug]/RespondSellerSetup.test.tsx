@@ -1,0 +1,489 @@
+// @vitest-environment jsdom
+
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { ComponentProps } from 'react';
+import type { CapabilityReadiness, CapabilitySetResponse, CapabilityStatus, CapabilityStep } from '@/api/capabilities';
+import DashboardOverview from '@/app/dashboard/page';
+import SettingsPage from '@/app/dashboard/settings/page';
+import { advanceAuthSessionOwner, authSessionOwner } from '@/lib/auth-session-owner';
+import { RespondContinuity, type RespondAdmission, type RespondSetupIntent } from '@/lib/continuity/respond';
+import { CAPABILITIES_CHANGED_EVENT } from '@/lib/seller-setup-steps';
+import { useAuthStore } from '@/store/auth';
+import type { DataRequestDetail, User } from '@/types';
+import DataRequestDetailClient from './DataRequestDetailClient';
+
+const api = vi.hoisted(() => ({
+  getCapabilities: vi.fn(),
+  requestSellerCapability: vi.fn(),
+  getDataRequest: vi.fn(),
+  getDataRequestResponses: vi.fn(),
+  submitDataRequestResponse: vi.fn(),
+  getConnectOnboarding: vi.fn(),
+  getMyOrders: vi.fn(),
+  getMe: vi.fn(),
+  setupCompanyAuthenticator: vi.fn(),
+  verifyCompanyAuthenticator: vi.fn(),
+  setup2FA: vi.fn(),
+  push: vi.fn(),
+  toast: vi.fn(),
+}));
+
+vi.mock('next/navigation', () => ({
+  useRouter: () => ({ push: api.push }),
+  usePathname: () => window.location.pathname,
+  useSearchParams: () => new URLSearchParams(window.location.search),
+}));
+vi.mock('@/components/Toast', () => ({ useToast: () => ({ toast: api.toast }) }));
+vi.mock('@/api/capabilities', () => ({
+  getCapabilities: api.getCapabilities, requestSellerCapability: api.requestSellerCapability,
+}));
+vi.mock('@/api/data-requests', async original => ({
+  ...await original<typeof import('@/api/data-requests')>(),
+  getDataRequest: api.getDataRequest,
+  getDataRequestResponses: api.getDataRequestResponses,
+  submitDataRequestResponse: api.submitDataRequestResponse,
+}));
+vi.mock('@/api/connect', async original => ({
+  ...await original<typeof import('@/api/connect')>(), getConnectOnboarding: api.getConnectOnboarding,
+}));
+vi.mock('@/api/orders', () => ({ getMyOrders: api.getMyOrders }));
+vi.mock('@/api/auth', async original => ({
+  ...await original<typeof import('@/api/auth')>(), getMe: api.getMe, setup2FA: api.setup2FA,
+}));
+vi.mock('@/api/company-authenticator', async original => ({
+  ...await original<typeof import('@/api/company-authenticator')>(),
+  setupCompanyAuthenticator: api.setupCompanyAuthenticator, verifyCompanyAuthenticator: api.verifyCompanyAuthenticator,
+}));
+vi.mock('@/api/connector-oauth', () => ({
+  getConnectorStatus: async () => false, getConnectorGrants: async () => [], revokeConnectorGrant: vi.fn(),
+}));
+vi.mock('qrcode', () => ({ default: { toDataURL: async () => 'data:image/png;base64,cG5n' } }));
+
+const user: User = {
+  id: 'synthetic-supplier', email: 'supplier@example.test', first_name: 'Synthetic', last_name: 'Supplier',
+  company_name: 'Synthetic Co', role: 'buyer', status: 'active', created_at: '2026-07-01T00:00:00Z',
+  email_verified_at: '2026-07-01T00:00:00Z', totp_enabled: false, auth_methods: ['google'],
+  primary_auth: 'google', sso_enforced: true, two_factor_setup_eligible: true,
+};
+const request: DataRequestDetail = {
+  id: '316af13d-59ad-48bb-b910-8da8e70f7740', slug: 'synthetic-data-request',
+  title: 'Synthetic data request', description: 'Synthetic data for testing',
+  categories: [], urgency: 'normal', price_range_min: null, price_range_max: null, currency: 'USD',
+  status: 'open', response_count: 0, buyer_display_name: 'Synthetic Buyer',
+  created_at: '2026-07-01T00:00:00Z', published_at: '2026-07-01T00:00:00Z', updated_at: null,
+  format_preferences: [], provenance_requirements: null, buyer_id: 'synthetic-buyer',
+};
+const destination = `/requests/${request.id}`;
+const slugPath = `/requests/${request.slug}`;
+const securityPath = '/dashboard/settings#security';
+const slot = 'ai-market:continuity:synthetic-setup-flow';
+const proposal = '  Synthetic dataset with exact Unicode 🧪\n';
+const timeline = '  in two weeks  ';
+const price = '00125.';
+const active: CapabilityReadiness = { persisted_status: 'active', effective_status: 'active', missing_steps: [], reason: null };
+function capabilities(
+  persisted_status: CapabilityStatus, effective_status: CapabilityStatus, missing_steps: CapabilityStep[], reason: string | null,
+): CapabilitySetResponse {
+  return {
+    buyer: active, seller: { persisted_status, effective_status, missing_steps, reason },
+    next_action: effective_status === 'provisioning' && missing_steps[0]
+      ? { capability: 'seller', step: missing_steps[0] } : null,
+  };
+}
+const buyerOnly = capabilities('not_requested', 'not_requested', [], 'not_requested');
+const securityRequired = capabilities('provisioning', 'provisioning', ['totp_enabled', 'stripe_payouts_live'], 'readiness_gap');
+const stripeOnly = capabilities('provisioning', 'provisioning', ['stripe_payouts_live'], 'readiness_gap');
+const realRefreshAuth = useAuthStore.getState().refreshAuth;
+const button = (name: string) => screen.getByRole<HTMLButtonElement>('button', { name });
+const setupButton = () => button('Open seller setup');
+const returnLabel = 'Return to your response draft';
+const edit = (name: string, value: string) => fireEvent.change(screen.getByRole('textbox', { name }), { target: { value } });
+
+function deferredReadiness() {
+  let resolve!: (value: CapabilitySetResponse) => void;
+  const promise = new Promise<CapabilitySetResponse>(accept => { resolve = accept; });
+  return { promise, resolve };
+}
+
+// Intercept jsdom's Location implementation while still exercising the public assign call.
+function observeFullNavigation() {
+  const implementation = Object.getOwnPropertySymbols(window.location).find(symbol => symbol.description === 'impl')!;
+  const location = Reflect.get(window.location, implementation) as { assign: (path: string) => void };
+  return vi.spyOn(location, 'assign').mockImplementation(() => {});
+}
+
+function signIn() {
+  advanceAuthSessionOwner(false);
+  useAuthStore.setState({ user, token: 'synthetic-signed-in', hydrated: true, isAuthenticated: true });
+}
+
+function fixture() {
+  const scope = {
+    kind: 'respond' as const, resourceId: request.id, destination,
+    visitId: 'synthetic-visit', generation: 'synthetic-generation', flowId: 'synthetic-setup-flow',
+  };
+  const credential = '7c'.repeat(32);
+  const key = new Uint8Array(32).fill(61);
+  const startedAt = Date.now();
+  const listeners = new Set<() => void>();
+  let intent: RespondSetupIntent | undefined;
+  let nextRoute: string | undefined;
+  const prepared = vi.fn((selection: RespondSetupIntent, from: string, to: string) => {
+    if (from !== window.location.pathname + window.location.hash) return false;
+    intent = selection;
+    nextRoute = to;
+    return true;
+  });
+  const setup = (route: string, restoredIntent?: RespondSetupIntent) => {
+    const binding = useAuthStore.getState();
+    const owner = authSessionOwner();
+    const grant = {
+      status: 'active' as const, scope, credential, accountId: binding.user?.id ?? null,
+      sessionGeneration: binding.token ?? 'anonymous', startedAt, expiresAt: startedAt + 60_000, minimumRevision: 0,
+    };
+    const authority = vi.fn<RespondAdmission['options']['authorization']>(() =>
+      authSessionOwner() === owner && useAuthStore.getState().token === binding.token ? grant : { status: 'unavailable' });
+    const admission: RespondAdmission = {
+      options: { scope, authorization: authority, storage: sessionStorage },
+      operation: sessionStorage.getItem(slot) ? 'restore' : 'start', credential, key: key.slice(), authOwner: owner,
+      sellerSetup: {
+        intent: restoredIntent,
+        navigation: {
+          prepare: prepared,
+          isCurrent: (selection, path) => selection === restoredIntent && path === route && nextRoute !== undefined
+            && authSessionOwner() === owner && useAuthStore.getState().token === binding.token
+            && useAuthStore.getState().user?.id === selection.accountId,
+          subscribe(invalidate) {
+            listeners.add(invalidate);
+            return () => { listeners.delete(invalidate); };
+          },
+        },
+      },
+    };
+    return { admission, authority, grant };
+  };
+  const shell = (admission: RespondAdmission, child: React.ReactNode) =>
+    <RespondContinuity.Provider value={admission}>{child}</RespondContinuity.Provider>;
+  function detail(admission: RespondAdmission, slug = request.id, initialRequest: ComponentProps<typeof DataRequestDetailClient>['initialRequest'] = request) {
+    return shell(admission, <DataRequestDetailClient slug={slug} initialRequest={initialRequest} />);
+  }
+  async function begin() {
+    signIn();
+    const source = setup(slugPath);
+    const view = render(detail(source.admission, request.slug!));
+    if (!screen.queryByRole('textbox', { name: 'Proposal' })) fireEvent.click(await screen.findByRole('button', { name: 'Respond' }));
+    await screen.findByRole('button', { name: 'Open seller setup' });
+    return { ...source, view };
+  }
+  function restore(route: string) {
+    expect(nextRoute).toBe(route);
+    window.history.replaceState(null, '', route);
+    return setup(route, intent);
+  }
+  return {
+    begin, detail, prepared, restore, setup, shell, invalidate: () => listeners.forEach(fn => fn()),
+  };
+}
+
+describe('admitted Respond seller setup return', () => {
+  beforeEach(() => {
+    vi.resetAllMocks();
+    window.history.replaceState(null, '', slugPath);
+    sessionStorage.clear();
+    localStorage.clear();
+    useAuthStore.setState({ user: null, token: null, hydrated: true, isLoading: false, isAuthenticated: false });
+    api.getCapabilities.mockResolvedValue(buyerOnly);
+    api.getDataRequest.mockResolvedValue(request);
+    api.getDataRequestResponses.mockResolvedValue([]);
+    api.getMyOrders.mockResolvedValue([]);
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+    useAuthStore.setState({ refreshAuth: realRefreshAuth });
+    window.history.replaceState(null, '', '/');
+    sessionStorage.clear();
+    localStorage.clear();
+  });
+
+  it('keeps the same draft through explicit Dashboard, company security replacement and rotated return', async () => {
+    const assign = observeFullNavigation();
+    const f = fixture();
+    const anonymous = render(f.detail(f.setup(slugPath).admission, request.slug!));
+    fireEvent.click(await screen.findByRole('button', { name: 'Respond' }));
+    edit('Proposal', proposal);
+    edit('Proposed Price (USD)', price);
+    edit('Timeline', timeline);
+    expect(api.getCapabilities).not.toHaveBeenCalled();
+    anonymous.unmount();
+
+    const { view: source } = await f.begin();
+    expect(screen.getByRole('textbox', { name: 'Proposal' })).toHaveProperty('value', proposal);
+    expect(button('Submit Response').disabled).toBe(true);
+    const sealed = sessionStorage.getItem(slot);
+    fireEvent.click(setupButton());
+    expect(api.push).toHaveBeenLastCalledWith('/dashboard');
+    expect(api.requestSellerCapability).not.toHaveBeenCalled();
+    source.unmount();
+
+    const dashboard = render(f.shell(f.restore('/dashboard').admission, <DashboardOverview />));
+    const start = await screen.findByRole('button', { name: 'Start selling' });
+    expect(button(returnLabel)).toBeTruthy();
+    expect(api.requestSellerCapability).not.toHaveBeenCalled();
+    api.requestSellerCapability.mockResolvedValue(securityRequired);
+    api.getCapabilities.mockResolvedValue(securityRequired);
+    fireEvent.click(start);
+    const enable = await screen.findByRole('button', { name: 'Enable 2FA' });
+    expect(assign).not.toHaveBeenCalled();
+    fireEvent.click(enable);
+    expect(assign).toHaveBeenCalledExactlyOnceWith(securityPath);
+    expect(api.setup2FA).not.toHaveBeenCalled();
+    expect(api.setupCompanyAuthenticator).not.toHaveBeenCalled();
+    dashboard.unmount();
+
+    advanceAuthSessionOwner(false);
+    const replacement = f.restore(securityPath);
+    const settings = render(f.shell(replacement.admission, <SettingsPage />));
+    expect(button(returnLabel)).toBeTruthy();
+    expect(screen.queryByText(proposal)).toBeNull();
+    api.setupCompanyAuthenticator.mockResolvedValue({ secret: 'SYNTHETICSECRET', qr_uri: 'otpauth://totp/synthetic', expires_in: 60 });
+    api.verifyCompanyAuthenticator.mockResolvedValue({ backup_codes: ['synthetic-code'] });
+    fireEvent.click(button('Set up company authenticator'));
+    const company = await screen.findByRole('region', { name: 'Company authenticator' });
+    fireEvent.change(within(company).getByLabelText('Authenticator code'), { target: { value: '123456' } });
+    fireEvent.click(within(company).getByRole('button', { name: 'Verify and enable' }));
+    const done = await within(company).findByRole('button', { name: 'I saved my backup codes' });
+    const owner = authSessionOwner();
+    api.getMe.mockResolvedValue({ ...user, totp_enabled: true });
+    useAuthStore.setState({ refreshAuth: () => useAuthStore.getState().rotateSession({ access_token: 'synthetic-rotated', token_type: 'bearer' }) });
+    await act(async () => fireEvent.click(done));
+    expect(authSessionOwner()).toBe(owner);
+    expect(useAuthStore.getState().token).toBe('synthetic-rotated');
+    expect(screen.queryByRole('button', { name: returnLabel })).toBeNull();
+    expect(api.push).toHaveBeenCalledExactlyOnceWith('/dashboard');
+    api.getCapabilities.mockResolvedValue(stripeOnly);
+    settings.rerender(f.shell(f.restore(securityPath).admission, <SettingsPage />));
+    fireEvent.click(await screen.findByRole('button', { name: returnLabel }));
+    expect(api.push).toHaveBeenLastCalledWith(destination);
+    settings.unmount();
+
+    expect(sessionStorage.getItem(slot)).toBe(sealed);
+    expect(sealed).not.toMatch(/Synthetic dataset|00125\.|two weeks|SYNTHETICSECRET|synthetic-rotated/);
+    expect(sessionStorage.length).toBe(1);
+    expect(localStorage.length).toBe(0);
+    expect(api.getConnectOnboarding).not.toHaveBeenCalled();
+    expect(api.submitDataRequestResponse).not.toHaveBeenCalled();
+    const heldReadiness = deferredReadiness();
+    api.getCapabilities.mockReturnValue(heldReadiness.promise);
+    render(f.detail(f.restore(destination).admission));
+    const submit = await screen.findByRole<HTMLButtonElement>('button', { name: 'Submit Response' });
+    expect(submit.disabled).toBe(true);
+    expect(screen.getByRole('textbox', { name: 'Proposal' })).toHaveProperty('value', proposal);
+    expect(screen.getByRole('textbox', { name: 'Proposed Price (USD)' })).toHaveProperty('value', price);
+    expect(screen.getByRole('textbox', { name: 'Timeline' })).toHaveProperty('value', timeline);
+    await act(async () => heldReadiness.resolve(stripeOnly));
+    await waitFor(() => expect(submit.disabled).toBe(false));
+    expect(api.submitDataRequestResponse).not.toHaveBeenCalled();
+    edit('Proposed Price (USD)', '00125.00');
+    api.submitDataRequestResponse.mockImplementation(async (id, command) => ({
+      ...command, id: '5942e6a3-4fef-46ee-affe-cc1e671c9f96', request_id: id, responder_id: user.id,
+      status: 'submitted', created_at: '2026-07-01T00:00:00Z', updated_at: null,
+    }));
+    fireEvent.click(submit);
+    await screen.findByText('Quote recorded');
+    expect(api.submitDataRequestResponse).toHaveBeenCalledExactlyOnceWith(request.id, {
+      client_response_id: expect.any(String), proposal: proposal.trim(), proposed_price: 125, proposed_timeline: timeline.trim(),
+    }, expect.any(AbortSignal));
+    expect(api.requestSellerCapability).toHaveBeenCalledOnce();
+  });
+
+  it('reconciles an unconfirmed quote through setup without replaying it or clearing independent edits', async () => {
+    signIn();
+    api.getCapabilities.mockResolvedValue(stripeOnly);
+    const f = fixture();
+    const first = render(f.detail(f.setup(slugPath).admission, request.slug!));
+    fireEvent.click(await screen.findByRole('button', { name: 'Respond' }));
+    edit('Proposal', proposal);
+    api.submitDataRequestResponse.mockRejectedValue(new Error('Synthetic lost acknowledgement'));
+    await waitFor(() => expect(button('Submit Response').disabled).toBe(false));
+    fireEvent.click(button('Submit Response'));
+    await screen.findByText(/Could not confirm whether your quote was recorded/);
+    const command = api.submitDataRequestResponse.mock.calls[0][1];
+    edit('Proposal', '  A separate unsent synthetic proposal  ');
+    edit('Proposed Price (USD)', price);
+    api.getCapabilities.mockResolvedValue(buyerOnly);
+    act(() => window.dispatchEvent(new Event(CAPABILITIES_CHANGED_EVENT)));
+    fireEvent.click(await screen.findByRole('button', { name: 'Open seller setup' }));
+    first.unmount();
+    const dashboard = render(f.shell(f.restore('/dashboard').admission, <DashboardOverview />));
+    fireEvent.click(await screen.findByRole('button', { name: returnLabel }));
+    dashboard.unmount();
+
+    api.getDataRequestResponses.mockResolvedValue([{
+      ...command, id: '5942e6a3-4fef-46ee-affe-cc1e671c9f96', request_id: request.id, responder_id: user.id,
+      proposed_price: null, proposal: 'Mediated synthetic quote', status: 'submitted',
+      created_at: '2026-07-01T00:00:00Z', updated_at: null,
+    }]);
+    render(f.detail(f.restore(destination).admission));
+    await screen.findByText('Quote recorded');
+    expect(screen.getByText('Mediated synthetic quote')).toBeTruthy();
+    expect(screen.getByRole('textbox', { name: 'Proposal' })).toHaveProperty('value', '  A separate unsent synthetic proposal  ');
+    expect(screen.getByRole('textbox', { name: 'Proposed Price (USD)' })).toHaveProperty('value', price);
+    expect(button('Submit Response').disabled).toBe(true);
+    expect(api.submitDataRequestResponse).toHaveBeenCalledOnce();
+    expect(api.requestSellerCapability).not.toHaveBeenCalled();
+  });
+
+  it('returns an opened empty draft from Dashboard while seller setup is still required', async () => {
+    const f = fixture();
+    const { view } = await f.begin();
+    const sealed = sessionStorage.getItem(slot);
+    fireEvent.click(setupButton());
+    view.unmount();
+    const dashboard = render(f.shell(f.restore('/dashboard').admission, <DashboardOverview />));
+    fireEvent.click(await screen.findByRole('button', { name: returnLabel }));
+    dashboard.unmount();
+    render(f.detail(f.restore(destination).admission));
+    await screen.findByText('Complete basic seller setup to send a quote.');
+    expect(screen.getByRole('textbox', { name: 'Proposal' })).toHaveProperty('value', '');
+    expect(button('Submit Response').disabled).toBe(true);
+    expect(sessionStorage.getItem(slot)).toBe(sealed);
+    expect(api.requestSellerCapability).not.toHaveBeenCalled();
+    expect(api.submitDataRequestResponse).not.toHaveBeenCalled();
+  });
+
+  it('keeps sample refusal independent of the signed-in capability read', async () => {
+    signIn();
+    const sample = { ...request, is_sample: true, response_refusal: 'Cannot respond to this sample request.' };
+    api.getDataRequest.mockResolvedValue(sample);
+    const f = fixture();
+    render(f.detail(f.setup(slugPath).admission, request.slug!, sample));
+    fireEvent.click(await screen.findByRole('button', { name: 'Respond' }));
+    edit('Proposal', proposal);
+    expect(await screen.findByText(sample.response_refusal)).toBeTruthy();
+    expect(button('Submit Response').disabled).toBe(true);
+    expect(screen.queryByRole('button', { name: 'Open seller setup' })).toBeNull();
+    expect(api.getCapabilities).not.toHaveBeenCalled();
+    expect(api.submitDataRequestResponse).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['buyer', buyerOnly, 'Complete basic seller setup to send a quote.', false],
+    ['provisioning', securityRequired, 'Complete basic seller setup to send a quote.', false],
+    ['suspended', capabilities('suspended', 'suspended', [], 'suspended'), 'Seller access is suspended. Your draft is preserved.', false],
+    ['active', capabilities('provisioning', 'active', [], null), null, true],
+    ['Stripe only', stripeOnly, null, true],
+    ['active row with unavailable Stripe signal', capabilities('active', 'provisioning', ['stripe_payouts_live'], 'durable_signal_unavailable'), null, true],
+    ['malformed readiness', capabilities('active', 'provisioning', [], 'readiness_gap'), 'Seller readiness could not be checked. Your draft is preserved.', false],
+  ] as const)('uses the %s server readiness shape', async (_label, result, message, enabled) => {
+    signIn();
+    api.getCapabilities.mockResolvedValue(result);
+    const f = fixture();
+    render(f.detail(f.setup(slugPath).admission, request.slug!));
+    fireEvent.click(await screen.findByRole('button', { name: 'Respond' }));
+    edit('Proposal', proposal);
+    if (message) await screen.findByText(message);
+    const submit = button('Submit Response');
+    await waitFor(() => expect(submit.disabled).toBe(!enabled));
+    if (!enabled) fireEvent.submit(submit.form!);
+    expect(api.submitDataRequestResponse).not.toHaveBeenCalled();
+    expect(api.requestSellerCapability).not.toHaveBeenCalled();
+  });
+
+  it('withholds on readiness failure and ignores a late result across a token change', async () => {
+    const first = deferredReadiness();
+    api.getCapabilities.mockReturnValueOnce(first.promise).mockRejectedValue(new Error('Unavailable'));
+    signIn();
+    const f = fixture();
+    const source = f.setup(slugPath);
+    // This fixture retains the live grant through rotation. The GET still needs the latest credential.
+    source.authority.mockReturnValue(source.grant);
+    render(f.detail(source.admission, request.slug!));
+    fireEvent.click(await screen.findByRole('button', { name: 'Respond' }));
+    edit('Proposal', proposal);
+    act(() => useAuthStore.setState({ token: 'synthetic-rotated' }));
+    await screen.findByText('Seller readiness could not be checked. Your draft is preserved.');
+    await act(async () => first.resolve(stripeOnly));
+    expect(button('Submit Response').disabled).toBe(true);
+    api.getCapabilities.mockResolvedValue(stripeOnly);
+    fireEvent.click(button('Check seller readiness again'));
+    await waitFor(() => expect(button('Submit Response').disabled).toBe(false));
+    expect(api.submitDataRequestResponse).not.toHaveBeenCalled();
+  });
+
+  it.each(['unavailable', 'revoked', 'expired', 'account change'] as const)('fences setup departure when authority changes to %s', async loss => {
+    const f = fixture();
+    const source = await f.begin();
+    edit('Proposal', proposal);
+    const sealed = sessionStorage.getItem(slot);
+    f.prepared.mockImplementationOnce(() => {
+      if (loss === 'account change') useAuthStore.setState({ user: { ...user, id: 'another-synthetic-user' } });
+      else source.authority.mockReturnValue({ status: loss });
+      return true;
+    });
+    fireEvent.click(setupButton());
+    expect(api.push).not.toHaveBeenCalled();
+    expect(api.requestSellerCapability).not.toHaveBeenCalled();
+    expect(api.submitDataRequestResponse).not.toHaveBeenCalled();
+    expect(sessionStorage.getItem(slot)).toBe(loss === 'revoked' || loss === 'expired' ? null : sealed);
+  });
+
+  it.each(['unavailable', 'revoked', 'expired'] as const)('withdraws Dashboard return on %s and keeps the existing setup controls', async loss => {
+    const f = fixture();
+    const { view } = await f.begin();
+    fireEvent.click(setupButton());
+    view.unmount();
+    const dashboard = f.restore('/dashboard');
+    render(f.shell(dashboard.admission, <DashboardOverview />));
+    const back = await screen.findByRole('button', { name: returnLabel });
+    dashboard.authority.mockReturnValue({ status: loss });
+    act(f.invalidate);
+    fireEvent.click(back);
+    expect(screen.queryByRole('button', { name: returnLabel })).toBeNull();
+    expect(await screen.findByRole('button', { name: 'Start selling' })).toBeTruthy();
+    expect(api.push).toHaveBeenCalledExactlyOnceWith('/dashboard');
+    expect(api.requestSellerCapability).not.toHaveBeenCalled();
+  });
+
+  it('checks current setup authority again before full-document company navigation', async () => {
+    const assign = observeFullNavigation();
+    const f = fixture();
+    const { view } = await f.begin();
+    fireEvent.click(setupButton());
+    view.unmount();
+    api.getCapabilities.mockResolvedValue(securityRequired);
+    const dashboard = f.restore('/dashboard');
+    render(f.shell(dashboard.admission, <DashboardOverview />));
+    const enable = await screen.findByRole('button', { name: 'Enable 2FA' });
+    expect(button(returnLabel)).toBeTruthy();
+    dashboard.authority.mockReturnValue({ status: 'unavailable' });
+    fireEvent.click(enable);
+    expect(assign).not.toHaveBeenCalled();
+    expect(f.prepared).toHaveBeenCalledOnce();
+    expect(screen.queryByRole('button', { name: returnLabel })).toBeNull();
+    expect(api.setupCompanyAuthenticator).not.toHaveBeenCalled();
+  });
+
+  it.each(['no new grant', 'wrong revision', 'wrong route', 'request owner'] as const)('withholds replacement readback for %s', async denial => {
+    const f = fixture();
+    const { view } = await f.begin();
+    edit('Proposal', proposal);
+    fireEvent.click(setupButton());
+    view.unmount();
+    const dashboard = render(f.shell(f.restore('/dashboard').admission, <DashboardOverview />));
+    fireEvent.click(await screen.findByRole('button', { name: returnLabel }));
+    dashboard.unmount();
+
+    const replacement = f.restore(destination);
+    if (denial === 'no new grant') replacement.authority.mockReturnValue({ status: 'unavailable' });
+    if (denial === 'wrong revision') replacement.admission.sellerSetup!.intent!.revision++;
+    if (denial === 'wrong route') window.history.replaceState(null, '', slugPath);
+    if (denial === 'request owner') api.getDataRequest.mockResolvedValue({ ...request, buyer_id: user.id });
+    await act(async () => { render(f.detail(replacement.admission)); });
+    expect(screen.queryByRole('textbox', { name: 'Proposal' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Submit Response' })).toBeNull();
+    expect(api.submitDataRequestResponse).not.toHaveBeenCalled();
+  });
+});
