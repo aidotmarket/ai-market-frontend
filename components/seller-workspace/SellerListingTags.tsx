@@ -1,7 +1,5 @@
 import GrowingTextarea from './GrowingTextarea';
-import { MAX_TAG_LENGTH, tagSeparators, tagTooLong } from '@/lib/listing-tags';
-
-const limitHint = `Tags can be up to ${MAX_TAG_LENGTH} characters — split long phrases into separate tags`;
+import { TAG_LENGTH_HINT, tagSeparators, tagTooLong } from '@/lib/listing-tags';
 
 export default function SellerListingTags({ id, tags, input, onInput, onTags, onFocus, className, tooManyCharacters, overlong }: {
   id: string;
@@ -56,7 +54,7 @@ export default function SellerListingTags({ id, tags, input, onInput, onTags, on
       />
       <div id={hintId} className="mt-2 space-y-1 text-xs">
         <p className="text-gray-500">Separate tags with commas, semicolons or new lines.</p>
-        <p className={overlong ? 'font-medium text-amber-900' : 'text-gray-500'}>{limitHint}</p>
+        <p className={overlong ? 'font-medium text-amber-900' : 'text-gray-500'}>{TAG_LENGTH_HINT}</p>
         <div aria-live="polite">
           {overlong && <p className="font-medium text-amber-900">Shorten or remove tags over the limit to save.</p>}
         </div>

@@ -21,8 +21,11 @@ describe('MarketplaceListingCard', () => {
     const oversizedTag = 'Glucose outcomes for Type 2 diabetes in a long-term virtual cohort';
     const tags = [oversizedTag, 'second', 'third', 'fourth', 'fifth', 'sixth'];
     const html = renderToStaticMarkup(<MarketplaceListingCard listing={{ ...searchItem, tags, price: 42 }} />);
-    const pill = html.match(/<span title="Glucose outcomes[^"]*" class="([^"]*)">/)?.[1].split(' ');
-    expect(pill).toEqual(expect.arrayContaining(['whitespace-nowrap', 'truncate', 'max-w-[200px]']));
+    const pill = html.match(/<span title="Glucose outcomes[^"]*" tabindex="0" class="([^"]*)">/)?.[1].split(' ');
+    expect(pill).toEqual(expect.arrayContaining([
+      'whitespace-nowrap', 'truncate', 'max-w-[200px]', 'focus:whitespace-normal',
+      '[@media(hover:none)]:whitespace-normal',
+    ]));
     expect(html).toContain(`title="${oversizedTag}"`);
     for (const tag of tags.slice(1, 4)) expect(html).toContain(`title="${tag}"`);
     for (const tag of tags.slice(4)) expect(html).not.toContain(tag);
@@ -35,7 +38,7 @@ describe('MarketplaceListingCard', () => {
       ' glp-1 ; DIABETES   MELLITUS ; ; Follow-up ',
     ];
     const html = renderToStaticMarkup(<MarketplaceListingCard listing={{ ...searchItem, tags, price: 42 }} />);
-    const pillTitles = [...html.matchAll(/<span title="([^"]*)" class="[^"]*\btruncate\b/g)]
+    const pillTitles = [...html.matchAll(/<span title="([^"]*)" tabindex="0" class="[^"]*\btruncate\b/g)]
       .map(([, title]) => title);
 
     expect(pillTitles).toEqual(['GLP-1', 'semaglutide', 'Diabetes Mellitus', 'Type 2 virtual cohort']);

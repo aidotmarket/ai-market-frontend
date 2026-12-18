@@ -3,6 +3,7 @@ import { caseFold } from './unicode-case-fold';
 // Keep in sync with app/schemas/listing_tags.py in ai-market-backend.
 export const tagSeparators = /[,;\r\n\u0085\u2028\u2029]/;
 export const MAX_TAG_LENGTH = 40;
+export const TAG_LENGTH_HINT = `Tags can be up to ${MAX_TAG_LENGTH} characters — split long phrases into separate tags`;
 export const MAX_DRAFT_TAGS_TEXT_LENGTH = 1000;
 
 // Python str.split() also treats U+001C–U+001F as whitespace.

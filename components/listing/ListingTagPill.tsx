@@ -27,7 +27,7 @@ export default function ListingTagPill({ tag, as: Element = 'span', className }:
   className: string;
 }) {
   return (
-    <Element title={tag} className={`min-w-0 max-w-[200px] truncate rounded-full whitespace-nowrap ${className}`}>
+    <Element title={tag} tabIndex={0} className={`min-w-0 max-w-[200px] truncate rounded-full whitespace-nowrap focus:wrap-anywhere focus:whitespace-normal [@media(hover:none)]:wrap-anywhere [@media(hover:none)]:whitespace-normal ${className}`}>
       {tag}
     </Element>
   );

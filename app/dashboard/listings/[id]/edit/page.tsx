@@ -6,14 +6,15 @@ import ListingDocumentsEditor from '@/components/listing/ListingDocumentsEditor'
 
 import MarkdownTextField,{descriptionTooLong} from '@/components/listing/MarkdownTextField';
 
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { useRouter, useParams } from 'next/navigation';
 import { getListingAccessWindow, getListing, updateListing, unpublishListing, publishListing } from '@/api/listings';
 import { notifyCapabilitiesChanged } from '@/components/onboarding/SellerSetupProgressBar';
 import { useToast } from '@/components/Toast';
 import { belowListingStorageMinimum, belowPublicListingFloor, listingPriceCents, publicListingFloorEnabled, publicListingPriceCopy, publicPriceRefusal } from '@/lib/public-listing-price';
 import { useAllAILocale } from '@/components/allai/AllAIContext';
-import { formatListingActionError } from '@/lib/listing-action-error';
+import { formatListingActionError, listingTagValidationError } from '@/lib/listing-action-error';
+import { normalizeListingTags, TAG_LENGTH_HINT, tagSeparators, tagTooLong } from '@/lib/listing-tags';
 import SellerAtAGlance from '@/components/listings/SellerAtAGlance';
 import SellerShareControls from '@/components/listings/SellerShareControls';
 import SellerLicenseSelection from '@/components/seller-workspace/SellerLicenseSelection';
@@ -93,6 +94,12 @@ export default function EditListingPage() {
     status: 'draft',
   });
   const [tagInput, setTagInput] = useState('');
+  const tagInputRef = useRef<HTMLInputElement>(null);
+  const [editingTag, setEditingTag] = useState<string | null>(null);
+  const [rejectedTags, setRejectedTags] = useState<Set<string> | null>(null);
+  const tagInputOverlong = normalizeListingTags([tagInput], { keepOverlong: true }).some(tagTooLong);
+  const tagsOverlong = data.tags.some(tagTooLong) || tagInputOverlong;
+  const tagsInvalid = tagsOverlong || Boolean(rejectedTags?.size);
   const [listingLicensesEnabled, setListingLicensesEnabled] = useState(false);
   const [licenceEdit, setLicenceEdit] = useState<{account:string|undefined;id:string;selection:LicenseSelection}>();
   const licenseSelection = licenceEdit?.account===account&&licenceEdit?.id===id ? licenceEdit.selection : createStandardSelection();
@@ -145,11 +152,14 @@ export default function EditListingPage() {
       const pricingType = l.pricing?.pricing_type ?? l.pricing_type ?? 'one_time';
       const price = String(storedPrice ?? '');
       setSavedPricing({price, pricing_type: pricingType, storedPrice});
+      setTagInput('');
+      setEditingTag(null);
+      setRejectedTags(null);
       setData({
         title: l.title || '',
         description: l.description || '',
         category: l.category || 'Technology',
-        tags: l.tags || [],
+        tags: normalizeListingTags(l.tags ?? [], { keepOverlong: true }),
         price,
         pricing_type: pricingType,
         data_format: l.data_format ?? '',
@@ -172,16 +182,30 @@ export default function EditListingPage() {
 
   const update = (fields: Partial<EditData>) => setData((prev) => ({ ...prev, ...fields }));
 
-  const addTag = () => {
-    const tag = tagInput.trim();
-    if (tag && !data.tags.includes(tag)) {
-      update({ tags: [...data.tags, tag] });
-    }
-    setTagInput('');
+  const updateTags = (tags: string[]) => {
+    update({ tags });
+    setRejectedTags(previous => {
+      const remaining = tags.filter(tag => previous?.has(tag));
+      return remaining.length ? new Set(remaining) : null;
+    });
   };
 
-  const removeTag = (idx: number) => {
-    update({ tags: data.tags.filter((_, i) => i !== idx) });
+  const clearTagInput = () => {
+    setTagInput('');
+    setEditingTag(null);
+  };
+
+  const commitTag = (text: string) => {
+    const tags = editingTag === null
+      ? [...data.tags, text]
+      : data.tags.map(tag => tag === editingTag ? text : tag);
+    updateTags(normalizeListingTags(tags, { keepOverlong: true }));
+    clearTagInput();
+  };
+
+  const removeTag = (tag: string) => {
+    updateTags(data.tags.filter(value => value !== tag));
+    if (editingTag === tag) clearTagInput();
   };
 
   const toggleFramework = (fw: string) => {
@@ -193,7 +217,7 @@ export default function EditListingPage() {
   };
 
   const handleSave = async () => {
-    if (descriptionTooLong(data.description)) return;
+    if (descriptionTooLong(data.description) || tagsInvalid || editingTag !== null) return;
     setPriceError(null);
     if (cents === undefined && data.price !== savedPricing?.price) {
       setPriceError(floorEnabled ? priceCopy.amountFormat : priceCopy.legacyAmountFormat);
@@ -201,6 +225,7 @@ export default function EditListingPage() {
     }
     const price = cents === undefined ? savedPricing?.storedPrice : cents / 100;
     setActionError(null);
+    setRejectedTags(null);
     setSaving(true);
     const submittedFormat = data.data_format;
     try {
@@ -226,7 +251,9 @@ export default function EditListingPage() {
       toast('Listing saved', 'success');
     } catch (err: unknown) {
       const refusal = publicPriceRefusal(err, priceCopy);
+      const invalidTags = listingTagValidationError(err, data.tags);
       if (refusal) setPriceError(refusal);
+      else if (invalidTags) setRejectedTags(invalidTags);
       else showActionError(err);
     } finally {
       setSaving(false);
@@ -329,8 +356,9 @@ export default function EditListingPage() {
         {/* Title & Description */}
         <div className="space-y-4">
           <div>
-            <label className="block text-sm font-medium text-gray-700 mb-1">Title</label>
+            <label htmlFor="listing-title" className="block text-sm font-medium text-gray-700 mb-1">Title</label>
             <input
+              id="listing-title"
               type="text"
               value={data.title}
               onChange={(e) => update({ title: e.target.value })}
@@ -358,33 +386,63 @@ export default function EditListingPage() {
 
           {/* Tags */}
           <div>
-            <label className="block text-sm font-medium text-gray-700 mb-1">Tags</label>
+            <label htmlFor="listing-tags" className="block text-sm font-medium text-gray-700 mb-1">Tags</label>
             <div className="flex gap-2 mb-2">
               <input
+                id="listing-tags"
+                ref={tagInputRef}
                 type="text"
                 value={tagInput}
+                disabled={saving}
+                aria-invalid={tagsInvalid || rejectedTags !== null}
+                aria-describedby="listing-tags-hint"
                 onChange={(e) => setTagInput(e.target.value)}
                 onKeyDown={(e) => {
                   if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
-                  if (e.key === 'Enter') { e.preventDefault(); addTag(); }
+                  if (e.key === 'Enter') { e.preventDefault(); commitTag(tagInput); }
                 }}
-                className="flex-1 rounded-lg border border-gray-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#3F51B5]"
+                onPaste={(e) => {
+                  const text = e.clipboardData.getData('text/plain');
+                  if (!tagSeparators.test(text)) return;
+                  e.preventDefault();
+                  const { selectionStart, selectionEnd } = e.currentTarget;
+                  commitTag(tagInput.slice(0, selectionStart ?? tagInput.length) + text + tagInput.slice(selectionEnd ?? tagInput.length));
+                }}
+                className="min-w-0 flex-1 rounded-lg border border-gray-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#3F51B5]"
                 placeholder="Add a tag"
               />
-              <button onClick={addTag} className="rounded-lg border border-gray-300 px-3 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50">
-                Add
+              <button type="button" disabled={saving} onClick={() => commitTag(tagInput)} className="rounded-lg border border-gray-300 px-3 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50">
+                {editingTag === null ? 'Add' : 'Update tag'}
               </button>
+              {editingTag !== null && <button type="button" disabled={saving} onClick={clearTagInput} className="text-sm text-gray-700">Cancel</button>}
             </div>
             {data.tags.length > 0 && (
-              <div className="flex flex-wrap gap-2">
-                {data.tags.map((tag, idx) => (
-                  <span key={idx} className="inline-flex min-w-0 max-w-[200px] items-center gap-1 rounded-full bg-[#E8EAF6] px-3 py-1 text-xs font-medium text-[#3F51B5]">
-                    <span title={tag} className="truncate whitespace-nowrap">{tag}</span>
-                    <button type="button" aria-label={`Remove tag ${tag}`} onClick={() => removeTag(idx)} className="shrink-0 text-blue-500 hover:text-[#3F51B5]">&times;</button>
-                  </span>
-                ))}
-              </div>
+              <ul aria-label="Listing tags" className="flex flex-wrap gap-2">
+                {data.tags.map(tag => {
+                  const tooLong = tagTooLong(tag);
+                  const invalid = tooLong || rejectedTags?.has(tag);
+                  return (
+                    <li key={tag} className={`inline-flex min-w-0 items-center gap-2 rounded-full px-3 py-1 text-xs font-medium ${invalid ? 'max-w-full bg-amber-100 text-amber-950' : 'max-w-[200px] bg-[#E8EAF6] text-[#3F51B5]'}`}>
+                      <span title={tag} className={invalid ? 'min-w-0 wrap-anywhere' : 'truncate whitespace-nowrap'}>{tag}</span>
+                      {invalid && <>
+                        <span className="shrink-0">{tooLong ? 'Too long' : 'Invalid tag'}</span>
+                        <button type="button" disabled={saving || editingTag !== null} aria-label={`Edit tag ${tag}`} className="shrink-0 underline"
+                          onClick={() => { setEditingTag(tag); setTagInput(tag); tagInputRef.current?.focus(); }}>Edit</button>
+                      </>}
+                      <button type="button" disabled={saving} aria-label={`Remove tag ${tag}`} onClick={() => removeTag(tag)} className="shrink-0 hover:underline">&times;</button>
+                    </li>
+                  );
+                })}
+              </ul>
             )}
+            <div id="listing-tags-hint" className="mt-2 space-y-1 text-xs">
+              <p className={tagsOverlong ? 'font-medium text-amber-900' : 'text-gray-500'}>{TAG_LENGTH_HINT}</p>
+              <div aria-live="polite" className="font-medium text-amber-900">
+                {tagsOverlong && <p>Shorten or remove tags over the limit to save.</p>}
+                {rejectedTags !== null && <p>{rejectedTags.size ? 'Edit or remove the marked tags to save.' : 'Review your tags and try saving again.'}</p>}
+                {editingTag !== null && <p>Update or cancel the tag edit before saving.</p>}
+              </div>
+            </div>
           </div>
         </div>
 
@@ -555,7 +613,7 @@ export default function EditListingPage() {
           )}
           <button
             onClick={handleSave}
-            disabled={saving || descriptionTooLong(data.description)}
+            disabled={saving || descriptionTooLong(data.description) || tagsInvalid || editingTag !== null}
             className="rounded-lg border border-gray-300 px-4 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-50"
           >
             {saving ? 'Saving...' : floorEnabled && data.status !== 'draft' ? priceCopy.saveChanges : 'Save Draft'}
