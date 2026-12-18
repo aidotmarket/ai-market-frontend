@@ -85,6 +85,31 @@ function storageKey(scope: FlowScope) {
   return `ai-market:continuity:${scope.flowId}`;
 }
 
+// Observations exist only while synchronous validation is on the stack. A
+// nested checkpoint mutation invalidates every outstanding observation of the slot.
+const slotObservations = new Map<string, object>();
+
+function observeSlot<T>(slot: string, verify: (changed: () => boolean) => T): T {
+  const outer = slotObservations.get(slot);
+  const observation = outer ?? {};
+  if (!outer) slotObservations.set(slot, observation);
+  const changed = () => slotObservations.get(slot) !== observation;
+  try {
+    return verify(changed);
+  } finally {
+    if (!outer && !changed()) slotObservations.delete(slot);
+  }
+}
+
+function mutateSlot(slot: string, mutate: () => void) {
+  slotObservations.delete(slot);
+  try {
+    mutate();
+  } finally {
+    slotObservations.delete(slot);
+  }
+}
+
 function validScope(scope: FlowScope) {
   if (!scope.visitId || !scope.generation || !scope.flowId || !scope.resourceId) return false;
   if (scope.kind === 'listing') {
@@ -207,8 +232,9 @@ function removeByCredential(storage: TabStorage, scope: FlowScope, credential: s
   if (candidate.status === 'missing') return { status: 'cleared' };
   if (candidate.status !== 'found') return { status: candidate.status };
   if (candidate.credential !== credential) return { status: 'denied' };
+  const slot = storageKey(scope);
   try {
-    storage.removeItem(storageKey(scope));
+    mutateSlot(slot, () => storage.removeItem(slot));
     return { status: 'cleared' };
   } catch {
     return { status: 'storage-failed' };
@@ -252,7 +278,7 @@ export function openCheckpoint(
   if (openingStatus) return { status: openingStatus };
 
   const slot = storageKey(scope);
-  function verifyOpening(expected: string | null, revision: number): Failure | undefined {
+  function checkOpening(revision: number): Failure | undefined {
     const time = authorizationTime();
     const decision = current();
     if (decision.status !== 'active') return decision.status;
@@ -264,11 +290,23 @@ export function openCheckpoint(
     const timing = deadlineStatus(time);
     if (timing) return timing;
     if (revision < minimumRevision) return 'conflict';
-    try {
-      if (storage.getItem(slot) !== expected) return expected === null ? 'exists' : 'conflict';
-    } catch {
-      return 'storage-failed';
-    }
+  }
+
+  function verifyOpening(expected: string | null, revision: number): Failure | undefined {
+    return observeSlot(slot, changed => {
+      const before = checkOpening(revision);
+      if (before) return before;
+      let raw: string | null | undefined;
+      try {
+        raw = storage.getItem(slot);
+      } catch {
+        // A failed retrieval can also outlast the grant.
+      }
+      const after = checkOpening(revision);
+      if (after) return after;
+      if (raw === undefined) return 'storage-failed';
+      if (raw !== expected || changed()) return expected === null ? 'exists' : 'conflict';
+    });
   }
 
   let raw: string | null;
@@ -301,9 +339,9 @@ export function openCheckpoint(
         return { status: 'denied' };
       }
       if (decoded.revision < minimumRevision) return { status: 'conflict' };
-      const status = verifyOpening(raw, decoded.revision);
-      if (status) return { status };
       state = interruptOnRestore(decoded);
+      const status = verifyOpening(raw, state.revision);
+      if (status) return { status };
     } catch {
       return { status: 'invalid-checkpoint' };
     }
@@ -320,8 +358,10 @@ export function openCheckpoint(
     try {
       const status = verifyOpening(raw, state.revision);
       if (status) return { status };
-      storage.setItem(slot, sealed.raw);
+      mutateSlot(slot, () => storage.setItem(slot, sealed.raw));
       raw = sealed.raw;
+      const readback = verifyOpening(raw, state.revision);
+      if (readback) return { status: readback };
     } catch {
       return { status: 'storage-failed' };
     }
@@ -360,7 +400,7 @@ export function openCheckpoint(
     if (stored !== null && raw === stored) {
       if (retainLiveDraft && snapshot) unsentDraft = snapshot.draft;
       try {
-        storage.removeItem(slot);
+        mutateSlot(slot, () => storage.removeItem(slot));
       } catch {
         return true;
       }
@@ -462,6 +502,18 @@ export function openCheckpoint(
   }
 
   function verifyCopy(expected: string): ReturnType<typeof check> | { status: 'storage-failed' } {
+    return observeSlot(slot, changed => {
+      const first = retrieveCopy(expected);
+      if (first.status !== 'active') return first;
+      // Confirm bytes after the first callbacks, then refresh authority after
+      // that retrieval. Observed writes and handle state fence the last callbacks.
+      const final = retrieveCopy(expected);
+      if (final.status === 'active' && changed()) return { status: 'conflict' };
+      return final;
+    });
+  }
+
+  function retrieveCopy(expected: string): ReturnType<typeof check> | { status: 'storage-failed' } {
     let raw: string | null | undefined;
     try {
       raw = storage.getItem(slot);
@@ -473,16 +525,6 @@ export function openCheckpoint(
     const loss = ownershipLoss(expected);
     if (loss) return { status: loss };
     if (raw === undefined) return { status: 'storage-failed' };
-    if (raw === expected) {
-      // The clock and authorization callbacks can run a competing operation.
-      try {
-        raw = storage.getItem(slot);
-      } catch {
-        return { status: 'storage-failed' };
-      }
-      const lossAfterRetrieval = ownershipLoss(expected);
-      if (lossAfterRetrieval) return { status: lossAfterRetrieval };
-    }
     if (raw !== expected) {
       retire('conflict');
       return { status: 'conflict' };
@@ -527,7 +569,7 @@ export function openCheckpoint(
       if (sealed.status !== 'sealed') return { status: sealed.status };
       // The final comparison and replacement use synchronous tab storage.
       try {
-        storage.setItem(slot, sealed.raw);
+        mutateSlot(slot, () => storage.setItem(slot, sealed.raw));
       } catch {
         return { status: 'storage-failed' };
       }

@@ -1003,6 +1003,7 @@ describe('HTTP listing return navigation', () => {
     { event: 'expiry', during: 'journal write' },
     { event: 'clock loss', during: 'journal write' },
     { event: 'expiry', during: 'final sealed read' },
+    { event: 'clock loss', during: 'final sealed read' },
   ] as const)(
     'keeps the seal and allows cancellation after $event during the $during', async ({ event, during }) => {
       useAuthStore.setState({ isLoading: false });
@@ -1015,22 +1016,29 @@ describe('HTTP listing return navigation', () => {
         const sealed = sessionStorage.getItem(slot);
         expect(sealed).not.toBeNull();
         let prepared = false;
-        let copied = false;
+        let postCopyReads: number | undefined;
         let crossedDuringRead = false;
+        const advanceClock = () => {
+          if (event === 'clock loss') {
+            const monotonic = h.original.win.performance.now();
+            vi.spyOn(h.original.win.performance, 'now').mockReturnValueOnce(monotonic);
+          }
+          vi.setSystemTime(Date.now() + 200);
+        };
         if (during === 'final sealed read') {
           const clone = globalThis.structuredClone;
           vi.spyOn(globalThis, 'structuredClone').mockImplementation(value => {
             const result = clone(value);
-            if (prepared) copied = true;
+            if (prepared) postCopyReads = 0;
             return result;
           });
         }
         const getItem = Storage.prototype.getItem;
         vi.spyOn(Storage.prototype, 'getItem').mockImplementation(function (this: Storage, name) {
           const value = getItem.call(this, name);
-          if (copied && name === slot && !crossedDuringRead) {
+          if (postCopyReads !== undefined && name === slot && ++postCopyReads === 2 && !crossedDuringRead) {
             crossedDuringRead = true;
-            vi.setSystemTime(Date.now() + 200);
+            advanceClock();
           }
           return value;
         });
@@ -1039,12 +1047,7 @@ describe('HTTP listing return navigation', () => {
           setItem.call(this, name, value);
           if (name === LISTING_RETURN_JOURNAL && JSON.parse(value).phase === 'prepared') {
             prepared = true;
-            if (during !== 'journal write') return;
-            if (event === 'clock loss') {
-              const monotonic = h.original.win.performance.now();
-              vi.spyOn(h.original.win.performance, 'now').mockReturnValueOnce(monotonic);
-            }
-            vi.setSystemTime(Date.now() + 200);
+            if (during === 'journal write') advanceClock();
           }
         });
         h.setFloor(1);
