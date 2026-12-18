@@ -1540,6 +1540,15 @@ describe('USDC request placement on the public listing', () => {
     expect(buyButtonProps.mock.calls[0][0].disabledReason).toBe('This listing is currently unavailable for new purchases.');
   });
 
+  it.each([false, true])('passes an invalid structured licence through checkout with version panel=%s', async versioned => {
+    const listing = makeListing({license: {code: 'standard', params: {ai_use_mode: 'ai_evaluation_only'}} as ListingDetail['license']});
+    const versions: ListingVersion[] = versioned ? [{ version_id: 'v1', version_label: 'v1', published_at: '2026-06-01T00:00:00Z', object_count: 1, total_size_bytes: 100, status: 'active' }] : [];
+    await renderPage(listing, versions);
+    expect(buyButtonProps).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      licenseDetails: null, disabledReason: 'The current licence could not be verified.',
+    }));
+  });
+
   it('omits the request while seller terms are pending', async () => {
     await renderPage(makeListing({ license_status: 'pending_seller_terms', pricing: { price: 10000, pricing_type: 'one_time', subscription_price_monthly: null } }));
     expect(usdcRequestProps).not.toHaveBeenCalled();

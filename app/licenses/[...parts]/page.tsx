@@ -2,7 +2,7 @@ import type { Metadata } from 'next';
 import Link from 'next/link';
 import { notFound } from 'next/navigation';
 import PrePurchaseLicensor from '@/components/PrePurchaseLicensor';
-import {EVALUATION_ONLY_BUYER_SUMMARY} from '@/lib/evaluationOnlyLicenceCopy';
+import {EVALUATION_ONLY_BUYER_SUMMARY, EVALUATION_ONLY_CUSTOM_ADDENDUM, EVALUATION_ONLY_CUSTOM_BUYER_SUMMARY} from '@/lib/evaluationOnlyLicenceCopy';
 import {AI_USE_MODE_EVALUATION_ONLY, LICENSE_HASHES_EVALUATION_ONLY, aiUseParams} from '@/lib/licenseStock';
 import {hashLicenseComponentBytes} from '@/lib/customLicenseVerification';
 
@@ -75,7 +75,9 @@ async function getDocument(parts: string[]): Promise<StockDocument | CustomNotic
           kind: standardEvaluation ? 'license' : 'rider',
           code: standardEvaluation ? 'standard' : 'ai-training', version: parts[1], params,
         }) !== expected) throw new Error('Invalid licence document response');
-    return {...data, summary: [EVALUATION_ONLY_BUYER_SUMMARY]} as StockDocument;
+    const summary = riderEvaluation ? [EVALUATION_ONLY_CUSTOM_ADDENDUM, EVALUATION_ONLY_CUSTOM_BUYER_SUMMARY] :
+      [EVALUATION_ONLY_BUYER_SUMMARY];
+    return {...data, summary} as StockDocument;
   }
   return data as StockDocument;
 }

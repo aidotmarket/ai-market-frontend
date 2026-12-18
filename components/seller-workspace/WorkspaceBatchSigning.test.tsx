@@ -305,6 +305,24 @@ it.each(['LOGIN_REQUIRED', 'SECOND_FACTOR_REQUIRED', 'TOTP_REQUIRED'])('never st
 });
 
 
+it('blocks a malformed evaluation-only selection while the capability is loading', async () => {
+  let resolveCapability!: (response: {data: {listing_licenses: boolean; license_ai_evaluation_only: boolean}}) => void;
+  vi.spyOn(api, 'get').mockImplementationOnce(() => new Promise(resolve => { resolveCapability = resolve; }));
+  const row = instrument(1);
+  row.license_selection = {
+    ...createStandardSelection(false, AI_USE_MODE_EVALUATION_ONLY),
+    ai_training: true,
+    seller_acceptance: row.license_selection.seller_acceptance,
+  };
+  render(<WorkspaceBatchSigning preparation={row} />);
+  const sign = screen.getByRole<HTMLButtonElement>('button', {name: 'Sign licence'});
+  expect(sign.disabled).toBe(true);
+  resolveCapability({data: {listing_licenses: true, license_ai_evaluation_only: true}});
+  expect(await screen.findByRole('alert')).toBeTruthy();
+  expect(sign.disabled).toBe(true);
+  expect(signInstruments).not.toHaveBeenCalled();
+});
+
 it('requires the exact saved Custom text and pinned evaluation-only Rider before signing', async () => {
   vi.stubGlobal('crypto', webcrypto);
   vi.spyOn(api, 'get').mockResolvedValue({data: {listing_licenses: true, license_ai_evaluation_only: true}});
@@ -337,7 +355,7 @@ it('requires the exact saved Custom text and pinned evaluation-only Rider before
   expect(sign.disabled).toBe(true);
   fireEvent.change(input, {target: {value: text}});
   fireEvent.click(screen.getByRole('button', {name: 'Verify saved Custom licence text'}));
-  await screen.findByText(text.trim());
+  expect((await screen.findByLabelText('Verified Custom licence text')).textContent).toContain(text.trim());
   expect(sign.disabled).toBe(false);
   fireEvent.click(sign);
   await screen.findByText(/Licence signed. Your listing is not published yet/);

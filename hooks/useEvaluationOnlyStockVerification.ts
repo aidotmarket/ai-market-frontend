@@ -5,7 +5,7 @@ import {evaluationOnlyStockDocuments, hasEvaluationOnlySelection, type LicenseSe
 import {evaluationOnlyLicenceEnabled, fetchVerifiedStockLicense, type StockLicenseDocument} from '@/lib/licenseStock';
 import {getSellerWorkspaceCapabilities} from '@/api/sellerWorkspace';
 
-export function useEvaluationOnlyStockVerification(selection: LicenseSelection | undefined, enabled: boolean) {
+export function useEvaluationOnlyStockVerification(selection: LicenseSelection | null | undefined, enabled: boolean) {
   const evaluationOnly = hasEvaluationOnlySelection(selection);
   const documents = enabled && evaluationOnly && selection ? evaluationOnlyStockDocuments(selection) : null;
   const key = documents && JSON.stringify(documents);

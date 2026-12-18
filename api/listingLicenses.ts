@@ -115,8 +115,8 @@ export function isCurrentLicenseSelection(value: LicenseSelection): boolean {
     (value.kind !== 'standard' || value.version === CURRENT_STANDARD_VERSION);
 }
 
-export function hasEvaluationOnlySelection(value: LicenseSelection | undefined): boolean {
-  return value !== undefined && (Object.hasOwn(value, 'ai_use_mode') ||
+export function hasEvaluationOnlySelection(value: LicenseSelection | null | undefined): boolean {
+  return value != null && (Object.hasOwn(value, 'ai_use_mode') ||
     value.license_sha256 === LICENSE_HASHES_EVALUATION_ONLY.standard_1_1 ||
     value.rider_sha256 === LICENSE_HASHES_EVALUATION_ONLY.rider_1_0);
 }

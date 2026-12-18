@@ -163,6 +163,12 @@ it.each([
   expect(html).toContain(sha256);
   expect(html).toContain('You may use the dataset for ordinary non-AI analysis');
   expect(html).not.toContain('Commercialise AI models.');
+  if (parts[0] === 'ai-training-rider') {
+    expect(html).toContain('The seller&#x27;s own licence and the Marketplace Listing Covenant also apply. More restrictive use terms control.');
+    expect(html).toContain('The seller&#x27;s own licence must also expressly authorise access by any affiliates and contractors.');
+  } else {
+    expect(html).not.toContain('must also expressly authorise access by any affiliates and contractors');
+  }
   fetchMock.mockResolvedValueOnce(Response.json(data));
   await expect(LicencePage(props)).rejects.toThrow('Invalid licence document response');
 });

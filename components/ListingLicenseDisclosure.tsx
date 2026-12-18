@@ -7,7 +7,7 @@ import LicenseReadingDialog from './LicenseReadingDialog';
 import type { ListingLicenseDetails } from '@/types';
 import { api } from '@/api/client';
 import { AI_USE_MODE_EVALUATION_ONLY, LICENSE_HASHES_1_0, aiUseParams, licenseDocumentPath } from '@/lib/licenseStock';
-import { EVALUATION_ONLY_BUYER_SUMMARY, EVALUATION_ONLY_CUSTOM_ADDENDUM } from '@/lib/evaluationOnlyLicenceCopy';
+import { EVALUATION_ONLY_BUYER_SUMMARY, EVALUATION_ONLY_CUSTOM_ADDENDUM, EVALUATION_ONLY_CUSTOM_BUYER_SUMMARY } from '@/lib/evaluationOnlyLicenceCopy';
 import {hasEvaluationOnlyBinding, isListingLicenseDetails, validEvaluationOnlyBinding} from '@/lib/listingLicense';
 import {hashLicenseComponentBytes, sha256, verifyCustomText} from '@/lib/customLicenseVerification';
 export {hashLicenseComponentBytes} from '@/lib/customLicenseVerification';
@@ -113,6 +113,12 @@ function documentLocation(url: string): { href: string; apiPath?: string } {
   return { href: url };
 }
 
+function licenceHeading(license: ListingLicenseDetails): string {
+  if (license.code === 'custom') return "Seller's own licence";
+  if (license.code === 'standard' && typeof license.version === 'string') return `ai.market Standard Data Licence v${license.version}`;
+  return 'Licence terms';
+}
+
 function referencesFor(license: ListingLicenseDetails): DocumentReference[] {
   const {ai_training: aiTraining, ai_use_mode: mode} = license.params;
   const evaluationOnly = mode === AI_USE_MODE_EVALUATION_ONLY;
@@ -122,7 +128,7 @@ function referencesFor(license: ListingLicenseDetails): DocumentReference[] {
   const covenantCode = license.covenant_code ?? 'marketplace-listing';
   const references: DocumentReference[] = [{
     kind: 'license',
-    label: license.code === 'standard' ? `ai.market Standard Data Licence v${license.version}` : "Seller's own licence",
+    label: licenceHeading(license),
     canonicalUrl: license.full_text_url,
     downloadUrl: license.download_url,
     sha256: license.sha256,
@@ -225,10 +231,10 @@ export default function ListingLicenseDisclosure({
   listingId?: string;
   onVerificationChange?: (verified: boolean) => void;
 }) {
-  const evaluationOnly = hasEvaluationOnlyBinding(license);
-  const references = useMemo(() => isListingLicenseDetails(license) &&
-    (!hasEvaluationOnlyBinding(license) || validEvaluationOnlyBinding(license, listingId))
-    ? referencesFor(license) : [], [license, listingId]);
+  const valid = isListingLicenseDetails(license);
+  const evaluationOnly = valid && hasEvaluationOnlyBinding(license);
+  const references = useMemo(() => valid && (!evaluationOnly || validEvaluationOnlyBinding(license, listingId))
+    ? referencesFor(license) : [], [license, listingId, valid, evaluationOnly]);
   const [verification, setVerification] = useState<{references: DocumentReference[]; documents: LoadedDocument[]}>();
   const documents: LoadedDocument[] = verification?.references === references ? verification.documents :
     references.map(reference => ({...reference, state: 'loading', text: null}));
@@ -298,11 +304,12 @@ export default function ListingLicenseDisclosure({
   const [primary, ...related] = documents;
   if (!primary) return (
     <section aria-label="Licence terms" className="rounded-xl border border-gray-200 p-4">
+      <h2 className={`${compact ? 'text-base' : 'text-lg'} font-semibold text-gray-900`}>{licenceHeading(license)}</h2>
       <p role="status" className="text-sm text-red-800">{VERIFICATION_MESSAGES.mismatch}</p>
     </section>
   );
   const standard = license.code === 'standard';
-  const trainingNotice = evaluationOnly ? EVALUATION_ONLY_BUYER_SUMMARY :
+  const trainingNotice = evaluationOnly ? (standard ? EVALUATION_ONLY_BUYER_SUMMARY : EVALUATION_ONLY_CUSTOM_BUYER_SUMMARY) :
     `AI/ML training is ${license.params.ai_training ? 'permitted' : 'not permitted'} for this listing.`;
   const summary = evaluationOnly ? [] :
     [...new Set(license.summary.map(line => line.trim()))].filter(line => line && line !== trainingNotice);

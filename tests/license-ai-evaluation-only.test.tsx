@@ -32,7 +32,7 @@ const standard: ListingLicenseDetails = {
   rider_sha256: null, covenant_code: 'marketplace-listing', covenant_version: '1.0',
   covenant_sha256: LICENSE_HASHES_1_0.covenant,
 };
-const customText = 'Seller terms permitting fixed-configuration evaluation.\n';
+const customText = 'Fixed-configuration evaluation is permitted. Sharing with affiliates or contractors is prohibited.\n';
 const customBytes = new TextEncoder().encode(customText);
 
 function textResponse(text: string, digest?: string, status = 200) {
@@ -188,6 +188,8 @@ it('verifies the authenticated Custom text, exact Rider and Covenant before mark
   render(<ListingLicenseDisclosure license={license} listingId={listingId} />);
   expect(await screen.findByText('Verified licence')).toBeTruthy();
   expect(screen.getByText(EVALUATION_ONLY_CUSTOM_ADDENDUM)).toBeTruthy();
+  expect(screen.getByText(/seller's own licence must also expressly authorise access by any affiliates and contractors/)).toBeTruthy();
+  expect(screen.queryByText(EVALUATION_ONLY_BUYER_SUMMARY)).toBeNull();
   expect(get).toHaveBeenCalledWith(`/listings/${listingId}/license-document?download=1`, expect.anything());
   expect(fetch).toHaveBeenCalledWith('/licenses/ai-training-rider/1.0/evaluation-only?download=1', expect.anything());
 });

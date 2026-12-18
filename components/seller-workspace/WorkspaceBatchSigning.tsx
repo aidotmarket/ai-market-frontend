@@ -16,11 +16,14 @@ import { readSigningInstruments, signInstruments, type SigningInstrument, type S
 import NativeSellerAuth from '@/components/NativeSellerAuth';
 import CustomLicenseMarkdown from '@/components/CustomLicenseMarkdown';
 
-function stockPaths(selection: LicenseSelection): [string, string] {
-  const {kind, version, ai_training, ai_use_mode, covenant_version} = selection;
+function stockPaths(selection: LicenseSelection): string[] | undefined {
+  if (hasEvaluationOnlySelection(selection)) {
+    return evaluationOnlyStockDocuments(selection)?.map(document => document.path);
+  }
+  const {kind, version, ai_training, covenant_version} = selection;
   return [
-    kind === 'standard' ? licenseDocumentPath('standard', ai_training, version, ai_use_mode) :
-      licenseDocumentPath('rider', ai_training, '1.0', ai_use_mode),
+    kind === 'standard' ? licenseDocumentPath('standard', ai_training, version) :
+      licenseDocumentPath('rider', ai_training, '1.0'),
     licenseDocumentPath('covenant', undefined, covenant_version),
   ];
 }
@@ -66,9 +69,9 @@ export function BatchSigningScreen({ switches, preparation, onSigned }: { switch
               selection.covenant_sha256 !== covenantLicenseHash(selection.covenant_version)) {
             throw new Error('FULL_INSTRUMENT_UNAVAILABLE');
           }
-          for (const path of stockPaths(selection)) {
-            if (!paths.has(path)) paths.set(path, null);
-          }
+          const documents = stockPaths(selection);
+          if (!documents) throw new Error('FULL_INSTRUMENT_UNAVAILABLE');
+          for (const path of documents) if (!paths.has(path)) paths.set(path, null);
         }
       }
       const loaded = await Promise.all([...paths].map(async ([path, document]) => {
@@ -96,7 +99,7 @@ export function BatchSigningScreen({ switches, preparation, onSigned }: { switch
       status === 'prepared' && signing_required && isCurrentLicenseSelection(selection) &&
       selection.seller_acceptance.authority_confirmed &&
       (selection.kind === 'standard' || !!verifiedCustom[id]) &&
-      stockPaths(selection).every(path => !!texts[path]));
+      stockPaths(selection)?.every(path => !!texts[path]));
   const detail = (error as {response?: {data?: {detail?: string | {code?: string}}}})?.response?.data?.detail;
   const stale = instruments.some(i => !isCurrentLicenseSelection(i.license_selection)) ||
     (error instanceof Error && error.message === 'LICENSE_ACCEPTANCE_STALE') ||
@@ -131,9 +134,7 @@ export function BatchSigningScreen({ switches, preparation, onSigned }: { switch
     {instruments.map((instrument, index) => {
       const selection = instrument.license_selection;
       const isEvaluationOnly = hasEvaluationOnlySelection(selection);
-      const documents = isEvaluationOnly ? evaluationOnlyStockDocuments(selection) : null;
-      const paths = isEvaluationOnly ? documents?.map(document => document.path) : stockPaths(selection);
-      const [instrumentPath, covenantPath] = paths ?? [];
+      const [instrumentPath, covenantPath] = stockPaths(selection) ?? [];
       return <section key={instrument.id} aria-label={`Licence ${index + 1}`} className="space-y-3 border-t pt-4">
         <h3>{selection.kind === 'standard' ? 'Standard licence' : 'Custom licence'}</h3>
         <p>Signer: {selection.seller_acceptance.signer_name} · {selection.seller_acceptance.signer_title}</p>

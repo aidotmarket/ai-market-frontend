@@ -159,7 +159,8 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
   const schemaColumns = Array.isArray(schemaSummary?.columns) ? schemaSummary.columns : [];
   const rowCount = listing.row_count;
   const shouldEmitJsonLd = shouldEmitDatasetJsonLd(listing);
-  const licenseDetails = isListingLicenseDetails(listing.license) ? listing.license : undefined;
+  const licenseDetails = isListingLicenseDetails(listing.license) ? listing.license :
+    listing.license != null && typeof listing.license !== 'string' ? null : undefined;
   const publicLicenseUrl = licenseDetails && typeof listing.jsonld?.license === 'string' &&
     listing.jsonld.license.startsWith('https://ai.market/licenses/')
     ? listing.jsonld.license : null;
@@ -167,7 +168,7 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
   const pendingSellerTerms = availability.kind === 'pending-seller-terms';
   const hidePurchasePanel = availability.kind === 'unavailable' && availability.hidePurchasePanel;
   const purchaseDisabledReason = availability.kind === 'unavailable' ? availability.disabledReason :
-    listing.license && typeof listing.license === 'object' && !licenseDetails
+    licenseDetails === null
       ? 'The current licence could not be verified.' : undefined;
   const atAGlanceSummary = pendingSellerTerms && listing.at_a_glance
     ? {...listing.at_a_glance, sample_availability: undefined}

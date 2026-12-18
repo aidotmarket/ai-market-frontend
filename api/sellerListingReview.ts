@@ -121,7 +121,7 @@ export interface ReviewSourcePage {
   files: Array<{key: string; size: number; etag: string; version_id: string | null}>;
   next_cursor: string | null;
 }
-export function sameLicenseSelection(left?: LicenseSelection, right?: LicenseSelection): boolean {
+export function sameLicenseSelection(left?: LicenseSelection | null, right?: LicenseSelection | null): boolean {
   if (!left || !right) return !left && !right;
   return left.kind === right.kind && left.version === right.version &&
     left.identity_version === right.identity_version &&

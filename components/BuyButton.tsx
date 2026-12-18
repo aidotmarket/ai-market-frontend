@@ -20,7 +20,8 @@ import CountrySelect from '@/components/CountrySelect';
 import type { BuyerOrder, LicenseAcceptanceFields, ListingLicenseDetails } from '@/types';
 import { AxiosError } from 'axios';
 import ListingLicenseDisclosure from '@/components/ListingLicenseDisclosure';
-import {hasEvaluationOnlyBinding} from '@/lib/listingLicense';
+import {hasEvaluationOnlyBinding, isListingLicenseDetails} from '@/lib/listingLicense';
+import {LICENSE_HASHES_EVALUATION_ONLY} from '@/lib/licenseStock';
 import { checkoutReplayKey, readCheckoutReplay, saveCheckoutReplay, clearCheckoutReplay, replayMatchesHeldAgreement, type CheckoutReplay } from '@/lib/checkout-replay';
 import { checkoutTextHash, heldAgreementRefusal, readHeldAgreement, type HeldAgreement } from '@/lib/checkout-held-agreement';
 import { useListingOwnership } from '@/hooks/useListingOwnership';
@@ -36,7 +37,8 @@ interface BuyButtonProps {
   versionLabel?: string;
   accessWindowDays?: number | null;
   license?: string | null;
-  licenseDetails?: ListingLicenseDetails;
+  // Null marks a structured binding that failed validation on the listing page.
+  licenseDetails?: ListingLicenseDetails | null;
   dataFormat?: string | null;
   fulfillmentType?: string | null;
   downloadDescription?: string;
@@ -61,7 +63,7 @@ export default function BuyButton({
   dataFormat,
   fulfillmentType,
   downloadDescription,
-  disabledReason,
+  disabledReason: purchaseDisabledReason,
   checkoutContext,
   onCheckoutStarted,
   recoveryOnly = false,
@@ -79,7 +81,9 @@ export default function BuyButton({
   const [businessLegalName, setBusinessLegalName] = useState('');
   const [jurisdiction, setJurisdiction] = useState('');
   const [authorityConfirmed, setAuthorityConfirmed] = useState(false);
-  const evaluationOnly = hasEvaluationOnlyBinding(licenseDetails);
+  const invalidLicense = licenseDetails !== undefined && !isListingLicenseDetails(licenseDetails);
+  const disabledReason = purchaseDisabledReason || (invalidLicense ? 'The current licence could not be verified.' : undefined);
+  const evaluationOnly = !invalidLicense && hasEvaluationOnlyBinding(licenseDetails ?? undefined);
   const componentHashes = [licenseDetails?.sha256, licenseDetails?.covenant_sha256, licenseDetails?.rider_sha256];
   const licenceScope = JSON.stringify(evaluationOnly ? [listingId, versionId, licenseDetails?.code, licenseDetails?.version,
     licenseDetails?.variant, licenseDetails?.params, licenseDetails?.covenant_code, licenseDetails?.covenant_version,
@@ -96,7 +100,7 @@ export default function BuyButton({
     : handoffReview && handoffReview.agreement !== null ? 'invalid' : null;
   // Only committed context changes retire work; object/token refresh and field edits do not.
   const visitContext = JSON.stringify([requestIdentity, isAuthenticated, isOwner, domainEnabled, getTermsPartyContext(user), inspectionKey,
-    evaluationOnly ? licenceScope : null]);
+    recoveryOnly, invalidLicense, evaluationOnly ? licenceScope : null]);
   const checkoutVisit = useRef<{ context: string } | null>(null);
   const acceptedRequest = useRef<(CheckoutReplay & { identity: string; options: DomainCheckoutOptions }) | null>(null);
   const [processingIdentity, setProcessingIdentity] = useState<string | null>(null);
@@ -115,6 +119,7 @@ export default function BuyButton({
 
   useLayoutEffect(() => { setHeldConfirmed(false); }, [heldScope, typedName, signerTitle, businessLegalName, jurisdiction]);
   useLayoutEffect(() => { currentReviewAction.current = reviewAction; }, [reviewAction]);
+  useLayoutEffect(() => { setVerifiedScope(null); }, [licenceScope, recoveryOnly]);
 
   useLayoutEffect(() => {
     // A fresh object on every setup prevents StrictMode cleanup/setup from reviving work.
@@ -228,11 +233,14 @@ export default function BuyButton({
   }
 
   const replay = acceptedRequest.current?.identity === requestIdentity ? acceptedRequest.current : null;
-  const replayLicenseBlocked = !!replay && evaluationOnly && !recoveryOnly && (
-    !licenseVerified || replay.acceptance.accept_license_sha256 !== licenseDetails?.sha256 ||
+  const evaluationOnlyReplay = replay?.acceptance.accept_license_sha256 === LICENSE_HASHES_EVALUATION_ONLY.standard_1_1 ||
+    replay?.acceptance.accept_rider_sha256 === LICENSE_HASHES_EVALUATION_ONLY.rider_1_0;
+  // Evaluation-only retries can resume without the current binding after server confirmation of a reservation.
+  const replayLicenseBlocked = !!replay && !recoveryOnly && (invalidLicense || ((evaluationOnly || evaluationOnlyReplay) && (
+    !!disabledReason || !evaluationOnly || !licenseVerified || replay.acceptance.accept_license_sha256 !== licenseDetails?.sha256 ||
     replay.acceptance.accept_covenant_sha256 !== licenseDetails?.covenant_sha256 ||
     replay.acceptance.accept_rider_sha256 !== licenseDetails?.rider_sha256
-  );
+  )));
   const replayBlocked = !!replay && (replayLicenseBlocked || replay.heldReviewBlocked || replay.handoffClaimChanged || handoffReview?.checking || (handoffReview && (
     handoffReview.agreement !== null
       ? !inspectedAgreement || !replayMatchesHeldAgreement(replay, inspectedAgreement)
@@ -404,7 +412,7 @@ export default function BuyButton({
       </div>;
 
   if (domainEnabled && processingIdentity === requestIdentity) return <div className="space-y-4">
-    {evaluationOnly && licenseDetails && !recoveryOnly && <ListingLicenseDisclosure key={licenceScope}
+    {(evaluationOnly || invalidLicense) && licenseDetails && !recoveryOnly && <ListingLicenseDisclosure key={licenceScope}
       license={licenseDetails} listingId={listingId} compact onVerificationChange={handleVerificationChange} />}
     {replayBlocked
       ? <div role="alert"><p>Checkout recovery is blocked. Check the status of the original purchase.</p>
