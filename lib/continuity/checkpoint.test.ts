@@ -66,6 +66,172 @@ function read(checkpoint: ReturnType<typeof ready>) {
 }
 
 describe('sealed continuity checkpoint', () => {
+  describe.each([listing, respond])('$kind ownership during validation', scope => {
+    const edit = scope.kind === 'listing' ? question : response;
+    const laterEdit: Action = scope.kind === 'listing'
+      ? { type: 'edit-question', question: 'A later question' }
+      : { type: 'edit-response', draft: { ...response.draft, proposal: 'A later response' } };
+
+    it.each(['release', 'withdrawal', 'same-slot replacement'] as const)(
+      'fences %s during acceptance at revision zero even when the clock returns a valid time', loss => {
+        const f = fixture(scope);
+        const replacement = fixture(scope);
+        ready(replacement.open());
+        const [slot, replacementRaw] = [...replacement.entries][0];
+        let duringTime: (() => void) | undefined;
+        const cp = ready(openCheckpoint({
+          ...f.options,
+          authorizationTime() {
+            const effect = duringTime;
+            duringTime = undefined;
+            effect?.();
+            return startedAt;
+          },
+        }, 'start', credential, key));
+        const original = f.entries.get(slot);
+        const get = f.storage.getItem.getMockImplementation()!;
+        f.storage.getItem.mockImplementationOnce(item => {
+          duringTime = () => {
+            if (loss === 'release') cp.release();
+            if (loss === 'withdrawal') f.authorization.mockReturnValue({ status: 'unavailable' });
+            if (loss === 'same-slot replacement') f.entries.set(slot, replacementRaw);
+          };
+          return get(item);
+        });
+
+        expect(cp.accept(edit)).toEqual({ status: loss === 'same-slot replacement' ? 'conflict' : 'unavailable' });
+        expect(f.storage.setItem).toHaveBeenCalledTimes(1);
+        expect(f.storage.removeItem).not.toHaveBeenCalled();
+        expect(f.entries.get(slot)).toBe(loss === 'same-slot replacement' ? replacementRaw : original);
+        f.authorization.mockReturnValue(f.grant);
+        expect(read(ready(f.open('restore')))).toMatchObject({ revision: 0, draftRevision: 0 });
+      },
+    );
+
+    it.each([
+      ['a competing handle', 'before replacement', 'changed draft'],
+      ['the same handle', 'before replacement', 'changed draft'],
+      ['a competing handle', 'before replacement', 'same draft'],
+      ['the same handle', 'before replacement', 'same draft'],
+      ['a competing handle', 'on the final pre-write clock', 'changed draft'],
+      ['the same handle', 'on the final pre-write clock', 'same draft'],
+      ['a competing handle', 'after copying', 'same draft'],
+      ['the same handle', 'after copying', 'same draft'],
+    ] as const)('preserves acceptance by %s %s with a %s', (writer, phase, action) => {
+      const f = fixture(scope);
+      let duringTime: (() => void) | undefined;
+      const cp = ready(openCheckpoint({
+        ...f.options,
+        authorizationTime() {
+          const effect = duringTime;
+          duringTime = undefined;
+          effect?.();
+          return startedAt;
+        },
+      }, 'start', credential, key));
+      const original = accept(cp, edit);
+      const competitor = writer === 'the same handle' ? cp : ready(f.open('restore'));
+      const win = vi.fn(() => competitor.accept(laterEdit));
+      const get = f.storage.getItem.getMockImplementation()!;
+      const clone = globalThis.structuredClone;
+      const copy = phase === 'after copying' ? vi.spyOn(globalThis, 'structuredClone').mockImplementationOnce(value => {
+        const result = clone(value);
+        duringTime = win;
+        return result;
+      }) : undefined;
+      if (phase !== 'after copying') {
+        if (phase === 'on the final pre-write clock') f.storage.getItem.mockImplementationOnce(get);
+        f.storage.getItem.mockImplementationOnce(slot => {
+          duringTime = win;
+          return get(slot);
+        });
+      }
+
+      const result = cp.accept(action === 'same draft' ? edit : laterEdit);
+      copy?.mockRestore();
+      expect(result).toEqual({ status: 'conflict' });
+      expect(win).toHaveReturnedWith({ status: 'accepted', snapshot: expect.objectContaining({
+        revision: original.revision + 1, draftRevision: original.draftRevision + 1,
+      }) });
+      expect(f.storage.setItem).toHaveBeenCalledTimes(3);
+      expect(f.storage.removeItem).not.toHaveBeenCalled();
+      expect(read(ready(f.open('restore')))).toEqual(read(competitor));
+      expect(read(competitor).draft).toEqual(laterEdit.type === 'edit-question'
+        ? { question: laterEdit.question } : laterEdit.draft);
+    });
+
+    it.each([
+      ['read', 'release', 'first'],
+      ['read', 'replacement', 'first'],
+      ['accept', 'release', 'first'],
+      ['accept', 'replacement', 'first'],
+      ['read', 'release', 'final'],
+      ['read', 'competing writer', 'final'],
+      ['accept', 'release', 'final'],
+      ['accept', 'competing writer', 'final'],
+    ] as const)('withholds %s after %s by the %s post-copy clock', (operation, loss, clock) => {
+      const f = fixture(scope);
+      const replacement = fixture(scope);
+      const winner = accept(ready(replacement.open()), laterEdit);
+      const [slot, replacementRaw] = [...replacement.entries][0];
+      let duringTime: (() => void) | undefined;
+      const cp = ready(openCheckpoint({
+        ...f.options,
+        authorizationTime() {
+          const effect = duringTime;
+          duringTime = undefined;
+          effect?.();
+          return startedAt;
+        },
+      }, 'start', credential, key));
+      const displace = () => {
+        if (loss === 'release') cp.release();
+        else if (loss === 'competing writer') accept(ready(f.open('restore')), laterEdit);
+        else f.entries.set(slot, replacementRaw);
+      };
+      const clone = globalThis.structuredClone;
+      const spy = vi.spyOn(globalThis, 'structuredClone').mockImplementationOnce(value => {
+        const result = clone(value);
+        if (clock === 'first') duringTime = displace;
+        else {
+          const get = f.storage.getItem.getMockImplementation()!;
+          f.storage.getItem.mockImplementationOnce(get).mockImplementationOnce(item => {
+            duringTime = displace;
+            return get(item);
+          });
+        }
+        return result;
+      });
+
+      const result = operation === 'read' ? cp.read() : cp.accept(edit);
+      spy.mockRestore();
+      expect(result).toEqual({ status: loss === 'release' ? 'unavailable' : 'conflict' });
+      expect(f.storage.removeItem).not.toHaveBeenCalled();
+      const restored = read(ready(f.open('restore')));
+      if (loss === 'replacement') expect(restored).toEqual(winner);
+      else if (loss === 'competing writer') expect(restored).toMatchObject({
+        revision: operation === 'read' ? 1 : 2, draft: winner.draft,
+      });
+      else expect(restored.revision).toBe(operation === 'read' ? 0 : 1);
+    });
+
+    it.each([2, 3])('does not replace a competing revision-zero checkpoint created by opening clock %i', clock => {
+      const f = fixture(scope);
+      let calls = 0;
+      const start = openCheckpoint({
+        ...f.options,
+        authorizationTime() {
+          if (++calls === clock) ready(f.open());
+          return startedAt;
+        },
+      }, 'start', credential, key);
+
+      expect(start).toEqual({ status: 'exists' });
+      expect(f.storage.setItem).toHaveBeenCalledTimes(1);
+      expect(read(ready(f.open('restore')))).toMatchObject({ revision: 0, draftRevision: 0 });
+    });
+  });
+
   it('withholds readback and stops a mutation when the clock loses authority during storage access', () => {
     const f = fixture(listing);
     const cp = ready(f.open());
@@ -430,6 +596,136 @@ describe('sealed continuity checkpoint', () => {
       ? { type: 'finish-turn', ordinal: 1, result: { kind: 'answered', answer: 'Delayed result' } }
       : edit;
 
+    describe.each(['cutoff', 'clock loss', 'withdrawal'] as const)('final retrieval at %s', loss => {
+      function finalRetrieval(f: ReturnType<typeof fixture>) {
+        let time: number | undefined = startedAt + hour - 1;
+        const get = f.storage.getItem.getMockImplementation()!;
+        return {
+          options: { ...f.options, authorizationTime: () => time },
+          interrupt: () => f.storage.getItem.mockImplementationOnce(get).mockImplementationOnce(slot => {
+            if (loss === 'cutoff') time = startedAt + hour;
+            if (loss === 'clock loss') time = undefined;
+            if (loss === 'withdrawal') f.authorization.mockReturnValue({ status: 'unavailable' });
+            return get(slot);
+          }),
+          status: loss === 'cutoff' ? 'expired' : 'unavailable',
+        };
+      }
+
+      it.each(['start', 'restore'] as const)('fences revision zero on %s', operation => {
+        const f = fixture(scope);
+        if (operation === 'restore') ready(f.open()).release();
+        const saved = [...f.entries];
+        const final = finalRetrieval(f);
+        final.interrupt();
+
+        expect(openCheckpoint(final.options, operation, credential, key)).toEqual({ status: final.status });
+        expect([...f.entries]).toEqual(saved);
+        expect(f.storage.setItem).toHaveBeenCalledTimes(operation === 'start' ? 0 : 1);
+        f.authorization.mockReturnValue(f.grant);
+        expect(read(ready(f.open(operation)))).toMatchObject({ revision: 0 });
+      });
+
+      it('withholds a new checkpoint after its revision-zero write lands', () => {
+        const f = fixture(scope);
+        const final = finalRetrieval(f);
+        const get = f.storage.getItem.getMockImplementation()!;
+        f.storage.getItem.mockImplementationOnce(get);
+        final.interrupt();
+
+        expect(openCheckpoint(final.options, 'start', credential, key)).toEqual({ status: final.status });
+        expect(f.storage.setItem).toHaveBeenCalledTimes(1);
+        expect(f.entries.size).toBe(1);
+        f.authorization.mockReturnValue(f.grant);
+        if (loss === 'cutoff') {
+          expect(clearRetiredCheckpoint(final.options, credential)).toEqual({ status: 'cleared' });
+          expect(f.entries.size).toBe(0);
+        } else {
+          expect(read(ready(f.open('restore')))).toMatchObject({ revision: 0 });
+        }
+      });
+
+      it('does not replace revision zero after the last pre-write retrieval', () => {
+        const f = fixture(scope);
+        const final = finalRetrieval(f);
+        const cp = ready(openCheckpoint(final.options, 'start', credential, key));
+        const previous = read(cp);
+        final.interrupt();
+
+        expect(cp.accept(edit)).toEqual({ status: final.status });
+        expect(f.storage.setItem).toHaveBeenCalledTimes(1);
+        if (loss === 'cutoff') {
+          expect(cp.read()).toEqual({ status: 'expired', unsentDraft: previous.draft, cleanupPending: false });
+          expect(f.entries.size).toBe(0);
+        } else {
+          f.authorization.mockReturnValue(f.grant);
+          expect(read(ready(f.open('restore')))).toEqual(previous);
+        }
+      });
+
+      it.each(['read', 'same draft', 'changed draft'] as const)('withholds %s after the second post-clone retrieval', operation => {
+        const f = fixture(scope);
+        const final = finalRetrieval(f);
+        const cp = ready(openCheckpoint(final.options, 'start', credential, key));
+        const previous = accept(cp, edit);
+        const clone = globalThis.structuredClone;
+        const spy = vi.spyOn(globalThis, 'structuredClone').mockImplementationOnce(value => {
+          const result = clone(value);
+          final.interrupt();
+          return result;
+        });
+        const result = operation === 'read' ? cp.read() : cp.accept(operation === 'same draft' ? edit : laterEdit);
+        spy.mockRestore();
+        const changed = operation === 'changed draft';
+        const draft = laterEdit.type === 'edit-question' ? { question: laterEdit.question } : laterEdit.draft;
+
+        expect(f.storage.setItem).toHaveBeenCalledTimes(changed ? 3 : 2);
+        if (loss === 'cutoff') {
+          const expiry = { status: 'expired', unsentDraft: changed ? draft : previous.draft, cleanupPending: false };
+          expect(result).toEqual(operation === 'read' ? expiry : { status: 'expired' });
+          expect(cp.read()).toEqual(expiry);
+          expect(f.entries.size).toBe(0);
+          expect(f.storage.removeItem).toHaveBeenCalledTimes(1);
+        } else {
+          expect(result).toEqual({ status: 'unavailable' });
+          expect(f.storage.removeItem).not.toHaveBeenCalled();
+          f.authorization.mockReturnValue(f.grant);
+          expect(read(ready(f.open('restore')))).toMatchObject({
+            revision: changed ? 2 : 1, draft: changed ? draft : previous.draft,
+          });
+        }
+      });
+    });
+
+    it.each(['ordinary failure', 'failure at cutoff'] as const)('recovers or cleans up after readback %s following a write', failure => {
+      const f = fixture(scope);
+      const cp = ready(f.open());
+      const get = f.storage.getItem.getMockImplementation()!;
+      const set = f.storage.setItem.getMockImplementation()!;
+      const expires = failure === 'failure at cutoff';
+      f.storage.setItem.mockImplementationOnce((slot, raw) => {
+        set(slot, raw);
+        f.storage.getItem.mockImplementationOnce(get).mockImplementationOnce(() => {
+          if (expires) f.setTime(startedAt + hour);
+          throw new Error('Storage off');
+        });
+      });
+      if (expires) f.storage.removeItem.mockImplementationOnce(() => { throw new Error('Storage off'); });
+
+      expect(cp.accept(edit)).toEqual({ status: expires ? 'expired' : 'storage-failed' });
+      expect(f.storage.setItem).toHaveBeenCalledTimes(2);
+      expect(f.entries.size).toBe(1);
+      const draft = edit.type === 'edit-question' ? { question: edit.question } : edit.draft;
+      if (expires) {
+        expect(f.storage.removeItem).toHaveBeenCalledTimes(1);
+        expect(cp.read()).toEqual({ status: 'expired', unsentDraft: draft, cleanupPending: false });
+        expect(f.entries.size).toBe(0);
+      } else {
+        expect(f.storage.removeItem).not.toHaveBeenCalled();
+        expect(read(ready(f.open('restore')))).toMatchObject({ revision: 1, draft });
+      }
+    });
+
     it.each(['old handle first', 'restore first'])('keeps accepted state through handoff and lost acknowledgement (%s)', order => {
       const f = fixture(scope);
       const anonymous = ready(f.open());
@@ -680,6 +976,58 @@ describe('sealed continuity checkpoint', () => {
         expect(f.open('restore')).toEqual({ status: 'expired' });
       });
     });
+
+    it.each(['withdrawal', 'revocation', 'binding advance', 'release', 'replacement'] as const)(
+      'fences %s during expiry ownership retrieval', transition => {
+        const f = fixture(scope);
+        f.grant.accountId = 'account-a';
+        const old = ready(f.open());
+        const latest = accept(old, edit);
+        const [slot, sealed] = [...f.entries][0];
+        const rotatedGrant = { ...f.grant, sessionGeneration: 'rotated', minimumRevision: latest.revision };
+        const get = f.storage.getItem.getMockImplementation()!;
+        let currentTime = startedAt + hour - 1;
+        const current = ready(openCheckpoint({
+          ...f.options,
+          now: () => currentTime,
+          authorization: transition === 'binding advance' ? () => rotatedGrant : f.authorization,
+        }, 'restore', credential, key));
+        f.setTime(startedAt + hour);
+        let replacement: typeof latest | undefined;
+        f.storage.getItem.mockImplementationOnce(item => {
+          const raw = get(item);
+          switch (transition) {
+            case 'withdrawal': f.authorization.mockReturnValue({ status: 'unavailable' }); break;
+            case 'revocation': f.authorization.mockReturnValue({ status: 'revoked' }); break;
+            case 'binding advance': f.authorization.mockReturnValue(rotatedGrant); break;
+            case 'release': old.release(); break;
+            case 'replacement': replacement = accept(current, laterEdit); break;
+          }
+          return raw;
+        });
+
+        const expired = { status: 'expired', cleanupPending: false };
+        expect(old.read()).toEqual(transition === 'revocation' ? { ...expired, status: 'revoked' }
+          : transition === 'release' ? { status: 'unavailable' }
+          : { ...expired, cleanupPending: transition === 'replacement' });
+        if (transition === 'binding advance' || transition === 'replacement') {
+          expect(old.read()).toEqual(expired);
+          expect(f.storage.removeItem).not.toHaveBeenCalled();
+          if (transition === 'binding advance') expect(f.entries.get(slot)).toBe(sealed);
+          currentTime = startedAt + hour;
+          expect(current.read()).toEqual({ ...expired, unsentDraft: (replacement ?? latest).draft });
+          expect(f.entries.size).toBe(0);
+        } else if (transition === 'release') {
+          expect(f.entries.get(slot)).toBe(sealed);
+          expect(old.read()).toEqual({ status: 'unavailable' });
+        } else {
+          expect(f.entries.size).toBe(0);
+          f.authorization.mockReturnValue(f.grant);
+          expect(old.read()).toEqual(transition === 'revocation' ? { ...expired, status: 'revoked' }
+            : { ...expired, unsentDraft: latest.draft });
+        }
+      },
+    );
 
     it.each(['read first', 'discard first'])('keeps failed expiry cleanup through discard (%s)', order => {
       const f = fixture(scope);
