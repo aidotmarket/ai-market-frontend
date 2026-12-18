@@ -356,6 +356,81 @@ describe('EditListingPage', () => {
     expect((screen.getByLabelText('Description') as HTMLTextAreaElement).value).toBe('Amended description');
   });
 
+  it.each(['remove', 'edit'])('requires the seller to %s an overlong legacy tag before saving a title change', async (action) => {
+    const invalidTag = '🌱'.repeat(41);
+    const correctedTag = '🌱'.repeat(40);
+    listingsApi.getListing.mockResolvedValue({
+      ...baseListing,
+      tags: [` finance ; ${invalidTag}\nCrop   yield`, 'FINANCE'],
+    });
+    render(<EditListingPage />);
+
+    fireEvent.change(await screen.findByLabelText('Title'), { target: { value: 'Updated listing' } });
+    const chips = within(screen.getByRole('list', { name: 'Listing tags' })).getAllByRole('listitem');
+    expect(chips).toHaveLength(3);
+    expect(within(chips[1]).getByText(invalidTag)).toBeTruthy();
+    expect(within(chips[1]).getByText('Too long')).toBeTruthy();
+    expect(screen.getByLabelText('Tags').getAttribute('aria-invalid')).toBe('true');
+    expect(screen.getByText('Shorten or remove tags over the limit to save.')).toBeTruthy();
+    const save = screen.getByRole<HTMLButtonElement>('button', { name: 'Save changes' });
+    expect(save.disabled).toBe(true);
+    fireEvent.click(save);
+    expect(listingsApi.updateListing).not.toHaveBeenCalled();
+
+    if (action === 'edit') {
+      fireEvent.click(within(chips[1]).getByRole('button', { name: `Edit tag ${invalidTag}` }));
+      const input = screen.getByLabelText<HTMLInputElement>('Tags');
+      expect(input.value).toBe(invalidTag);
+      fireEvent.change(input, { target: { value: correctedTag } });
+      fireEvent.click(screen.getByRole('button', { name: 'Update tag' }));
+    } else {
+      fireEvent.click(within(chips[1]).getByRole('button', { name: `Remove tag ${invalidTag}` }));
+    }
+
+    expect(save.disabled).toBe(false);
+    fireEvent.click(save);
+    await waitFor(() => expect(toast).toHaveBeenCalledWith('Listing saved', 'success'));
+    expect(listingsApi.updateListing).toHaveBeenCalledExactlyOnceWith('listing-1', {
+      ...basePatch,
+      title: 'Updated listing',
+      tags: action === 'edit' ? ['finance', correctedTag, 'Crop yield'] : ['finance', 'Crop yield'],
+    });
+  });
+
+  it('marks the chip named by an indexed backend tag validation error', async () => {
+    listingsApi.getListing.mockResolvedValue({ ...baseListing, tags: ['finance', 'Crop yield'] });
+    listingsApi.updateListing.mockRejectedValueOnce({
+      response: { status: 422, data: { detail: [{ loc: ['body', 'tags', 1], msg: 'Validation diagnostic' }] } },
+    });
+    render(<EditListingPage />);
+    const save = await screen.findByRole<HTMLButtonElement>('button', { name: 'Save changes' });
+    fireEvent.click(save);
+
+    await screen.findByText('Edit or remove the marked tags to save.');
+    const chips = within(screen.getByRole('list', { name: 'Listing tags' })).getAllByRole('listitem');
+    expect(within(chips[0]).queryByText('Invalid tag')).toBeNull();
+    expect(within(chips[1]).getByText('Invalid tag')).toBeTruthy();
+    expect(save.disabled).toBe(true);
+    fireEvent.click(within(chips[1]).getByRole('button', { name: 'Remove tag Crop yield' }));
+    expect(save.disabled).toBe(false);
+    fireEvent.click(save);
+    await waitFor(() => expect(toast).toHaveBeenCalledWith('Listing saved', 'success'));
+    expect(listingsApi.updateListing).toHaveBeenLastCalledWith('listing-1', basePatch);
+  });
+
+  it('shows inline guidance for a field-level tag rejection without an identifiable chip', async () => {
+    const tags = ['finance', 'Crop yield'];
+    listingsApi.getListing.mockResolvedValue({ ...baseListing, tags });
+    listingsApi.updateListing.mockRejectedValueOnce({
+      response: { status: 422, data: { detail: [{ loc: ['body', 'tags'], type: 'value_error', input: tags }] } },
+    });
+    render(<EditListingPage />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Save changes' }));
+    expect(await screen.findByText('Review your tags and try saving again.')).toBeTruthy();
+    expect(screen.getByLabelText('Tags').getAttribute('aria-invalid')).toBe('true');
+    expect(screen.queryByText('Invalid tag')).toBeNull();
+  });
+
   it.each(publishedSaveModes.flatMap(mode => [
     { status: 422, detail: [{ loc: ['body', 'description'], msg: 'Synthetic description validation diagnostic', type: 'value_error' }],
       message: 'Check the listing details and try again.' },
