@@ -21,6 +21,9 @@ type WriterEvent = Readonly<
   | { type: 'navigation'; operation: Readonly<ListingReturnOperation>; attemptId: string }
 >;
 type Status = 'applied' | 'pending' | 'stale' | 'denied' | 'unavailable';
+export type ListingNavigationEvent = Extract<WriterEvent, { type: 'navigation' }>;
+/** A pending journal may identify the original operation before its receipt has been acknowledged. */
+export type ListingNavigationLookup = Readonly<Omit<ListingNavigationEvent, 'attemptId'> & { attemptId: string | null }>;
 
 /** The dependency retains the server document ID, epoch, event comparisons and source fence.
  * The opaque lease must be stable for exactly that activation and must never carry secrets. */
@@ -30,6 +33,10 @@ export type ListingCheckpointOwner = {
    * An existing lease can cover its own locally sealed revisions awaiting acknowledgement. */
   authorize: (context: ListingWriterContext, localRevision: number) => object | undefined;
   report: (context: ListingWriterContext, lease: object, event: WriterEvent, recover: boolean) => Promise<Status>;
+  /** Resolve the exact original event under fresh authority, even after its writer or document is gone.
+   * Never-sent requires positive proof that the original event cannot still be dispatched or committed. */
+  resolveNavigation?: (context: ListingWriterContext, event: ListingNavigationLookup, signal: AbortSignal)
+    => Promise<Status | 'unknown' | 'never-sent'>;
 };
 
 export type ListingCheckpointWriter = {
@@ -39,9 +46,10 @@ export type ListingCheckpointWriter = {
   beforeStream: (revision: number, signal: AbortSignal) => Promise<boolean>;
   takeStream: (revision?: number) => string | undefined;
   depart: (operation: ListingReturnOperation, receipt: ListingReturnReceipt, current: () => boolean) => Promise<boolean>;
-  reconcileNavigation: () => Promise<boolean>;
+  canRetryDeparture: () => boolean;
   canceled: () => void;
   subscribe: (listener: () => void) => () => void;
+  canRetry: () => boolean;
   retry: () => void;
 };
 
@@ -59,6 +67,11 @@ type Activation = {
   streamPermit?: { revision: number; id: string };
   listeners: Set<() => void>;
 };
+
+export function listingNavigationEvent<Attempt extends string | null>(operation: ListingReturnOperation, attemptId: Attempt) {
+  return Object.freeze({ type: 'navigation' as const, attemptId,
+    operation: Object.freeze({ ...operation, selection: Object.freeze({ ...operation.selection }) }) });
+}
 
 /** One queue per live writer. A replacement needs the independent owner's resolved authorization. */
 export function createListingCheckpointWriters(owner: ListingCheckpointOwner, id: () => string) {
@@ -90,7 +103,7 @@ export function createListingCheckpointWriters(owner: ListingCheckpointOwner, id
     const notify = () => activation.listeners.forEach(listener => listener());
     const canSeal = () => !activation.navigation && !activation.work[0]?.blocked && valid();
 
-    async function report(work: Work, readOnly: boolean, stillRequested?: () => boolean) {
+    async function report(work: Work, stillRequested?: () => boolean) {
       const before = generation();
       const live = () => before === generation() && valid() && (stillRequested?.() ?? true) && before === generation();
       async function invoke(recover: boolean): Promise<Status> {
@@ -104,8 +117,8 @@ export function createListingCheckpointWriters(owner: ListingCheckpointOwner, id
         catch { return 'unavailable'; }
         finally { clearTimeout(timeout); }
       }
-      let result = await invoke(readOnly || work.sent);
-      if (!readOnly && live() && result !== 'applied') {
+      let result = await invoke(work.sent);
+      if (live() && result !== 'applied') {
         work.blocked = true;
         notify();
         if (result === 'unavailable') result = await invoke(true);
@@ -119,18 +132,20 @@ export function createListingCheckpointWriters(owner: ListingCheckpointOwner, id
       return true;
     }
 
-    function pump(readOnly = false, stillRequested?: () => boolean): Promise<boolean> {
+    function pump(stillRequested?: () => boolean): Promise<boolean> {
       if (activation.running) return activation.running;
       const work = activation.work[0];
       if (!work || activation.dispatchingTurn || work.stale || !valid()) return Promise.resolve(false);
       // Install the in-flight fence before calling the external dependency.
       const running = Promise.resolve().then(async () => {
-        if (!valid()) return false;
-        if (!await report(work, readOnly, stillRequested)) return false;
+        if (activation.work[0] !== work || !valid()) return false;
+        if (!await report(work, stillRequested)) return false;
+        if (activation.work[0] !== work) return false;
         activation.work.shift();
         if (work.event.type === 'seal') activation.accepted = work.event.revision;
         return true;
       }).finally(() => {
+        if (activation.running !== running) return;
         activation.running = undefined;
         notify();
         const next = activation.work[0];
@@ -140,9 +155,10 @@ export function createListingCheckpointWriters(owner: ListingCheckpointOwner, id
       return running;
     }
 
-    // Reconcile unacknowledged edits after a publication is replaced. Navigation needs
-    // the still-live original departure callback and is reconciled by that caller.
+    // A replacement may resume edits under the same lease. Only the original departure can launch.
     if (!activation.navigation) void pump();
+    const canRetry = () => !activation.navigation && !activation.running && !activation.dispatchingTurn
+      && !!activation.work[0] && !activation.work[0].stale && valid();
     return {
       canSeal,
       sealed(seal) {
@@ -185,27 +201,24 @@ export function createListingCheckpointWriters(owner: ListingCheckpointOwner, id
           || operation.revision !== activation.tail) return false;
         if (!activation.navigation) {
           if (activation.work.length) return false;
-          const event = Object.freeze({ type: 'navigation' as const, attemptId: receipt.attemptId,
-            operation: Object.freeze({ ...operation, selection: Object.freeze({ ...operation.selection }) }) });
+          const event = listingNavigationEvent(operation, receipt.attemptId);
           activation.navigation = { event, sent: false, blocked: false };
           activation.work.push(activation.navigation);
         }
         const work = activation.navigation;
         if (work.event.type !== 'navigation' || JSON.stringify(work.event.operation) !== JSON.stringify(operation)
           || work.event.attemptId !== receipt.attemptId) return false;
-        return activation.work[0] === work && await pump(false, stillRequested) && valid() && stillRequested();
+        return activation.work[0] === work && await pump(stillRequested) && valid() && stillRequested();
       },
-      async reconcileNavigation() {
-        const work = activation.navigation;
-        if (!work || !activation.work.includes(work)) return true;
-        if (activation.running) await activation.running;
-        if (!work.sent) return valid();
-        if (!activation.work.includes(work) || work.stale) return valid();
-        return await pump(true) || (Boolean(work.stale) && valid());
-      },
+      canRetryDeparture: () => !!activation.navigation && activation.work[0] === activation.navigation
+        && !activation.navigation.stale && !activation.running && valid(),
       canceled() {
         if (activation.navigation) {
-          if (activation.work[0] === activation.navigation) activation.work.shift();
+          if (activation.work[0] === activation.navigation) {
+            activation.work.shift();
+            // The independently resolved and canceled navigation no longer owns the queue.
+            activation.running = undefined;
+          }
           activation.navigation = undefined;
           notify();
         }
@@ -214,7 +227,8 @@ export function createListingCheckpointWriters(owner: ListingCheckpointOwner, id
         activation.listeners.add(listener);
         return () => { activation.listeners.delete(listener); };
       },
-      retry: () => { if (!activation.navigation) void pump(); },
+      canRetry,
+      retry: () => { if (canRetry()) void pump(); },
     };
   };
 }

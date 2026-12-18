@@ -408,9 +408,10 @@ export function ListingReturnBoundary({ adapter, initialAdmission, initialProvid
                 && authorize(scope, admission.credential).status === 'active');
               return writer;
             },
-            async streamQuestion(...args: Parameters<ListingAdmission['streamQuestion']>) {
-              if (!writer?.takeStream(args[3])) throw new Error('Listing Q&A unavailable');
-              return admission.streamQuestion(...args);
+            async streamQuestion(question, locale, signal, revision) {
+              const attemptId = writer?.takeStream(revision);
+              if (!attemptId || signal.aborted) throw new Error('Listing Q&A unavailable');
+              return admission.streamQuestion(question, locale, signal, revision, attemptId);
             },
           }),
           recovery: {

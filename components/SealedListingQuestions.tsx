@@ -10,7 +10,7 @@ import { useAllAILocale } from '@/components/allai/AllAIContext';
 import AllAIMarkdown from '@/components/allai/AllAIMarkdown';
 import { authSessionOwner, isAuthSessionOwner, subscribeAuthSessionOwner } from '@/lib/auth-session-owner';
 import { MAX_CHECKPOINT_BYTES } from '@/lib/continuity/checkpoint';
-import { isListingQuestionProtected, openListingCheckpoint, selectedListingQuestion, type ListingAdmission } from '@/lib/continuity/listing';
+import { isListingQuestionProtected, openListingCheckpoint, readListingRecovery, selectedListingQuestion, type ListingAdmission } from '@/lib/continuity/listing';
 import { ListingAdmissionInput, ListingAdmissionResourceOwner } from '@/lib/continuity/listing-admission';
 import type { ListingReturnEntry } from '@/lib/continuity/listing-admission-http';
 import { LISTING_TURN_TIMEOUT_MS } from '@/lib/continuity/listing-admission-http';
@@ -160,8 +160,9 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
       return;
     }
     const { checkpoint, writer } = opened;
-    const writable = () => !admission.checkpointWriter || writer?.canSeal() === true;
-    const recoveryPending = () => !!admission.checkpointWriter && checkpoint.recoveryPending();
+    const managedWriter = Boolean(admission.checkpointWriter);
+    const writable = () => !managedWriter || writer?.canSeal() === true;
+    const recoveryPending = () => managedWriter && checkpoint.recoveryPending();
     const scope = { listingId, destination, ...listingVisit(admission) };
     const { streamQuestion, managedStream, recovery, anonymousReturn } = admission;
     const suspendAdmission = () => {
@@ -196,16 +197,27 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
 
     function publish() {
       if (!active) return;
+      const canWrite = writable();
+      const pendingRecovery = recoveryPending();
+      const canRetry = writer && ((pendingRecovery && canWrite) || writer.canRetry());
+      if (managedWriter) {
+        const readable = readListingRecovery(checkpoint);
+        if (!readable) return suspend();
+        // A synchronous writer notification can arrive before accept updates the widget.
+        if (readable.revision !== snapshot?.revision) return;
+      }
       setView({ snapshot, writeFailed, unsavedTurn: Boolean(unsaved), sellerChoice,
-        writerBlocked: !writable() || recoveryPending(),
-        retryCheckpoint: writer ? () => {
-          writer.retry();
-          if (recoveryPending() && writable()) {
-            const result = checkpoint.recoverInterruption();
-            if (result.status === 'accepted' && result.snapshot.kind === 'listing') {
-              snapshot = result.snapshot;
-              recovery?.acceptRevision(snapshot.revision);
-            }
+        writerBlocked: !canWrite || pendingRecovery,
+        retryCheckpoint: canRetry ? () => {
+          if (!active) return;
+          if (!readListingRecovery(checkpoint)) return suspend();
+          if (writer.canRetry()) {
+            writer.retry();
+          } else if (recoveryPending()) {
+            const recovered = readListingRecovery(checkpoint, recovery, true);
+            if (!recovered) return suspend();
+            snapshot = recovered;
+            scheduleExpiry();
           }
           publish();
         } : undefined,

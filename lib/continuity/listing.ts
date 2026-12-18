@@ -2,7 +2,7 @@
 
 import { createContext } from 'react';
 import type { AnonymousAllAILocale, AnonymousSafeOutcome } from '@/lib/i18n/anonymous-allai';
-import { clearRetiredCheckpoint, openCheckpoint, type CheckpointOptions, type FlowScope } from './checkpoint';
+import { clearRetiredCheckpoint, openCheckpoint, type Checkpoint, type CheckpointOptions, type FlowScope } from './checkpoint';
 import type { Snapshot } from './state';
 import type { ListingCheckpointWriter } from './listing-checkpoint-writer';
 
@@ -32,7 +32,8 @@ export type ListingAdmission = {
   /** Presence opts into independent writer checks. A missing lease gives readback only. */
   checkpointWriter?: (revision: number) => ListingCheckpointWriter | undefined;
   /** Map recognized pre-stream refusals to safe outcome codes. The provider owns server-side writer fencing. */
-  streamQuestion: (question: string, locale: AnonymousAllAILocale, signal: AbortSignal, revision?: number) => Promise<ListingQuestionResponse>;
+  streamQuestion: (question: string, locale: AnonymousAllAILocale, signal: AbortSignal, revision?: number,
+    attemptId?: string) => Promise<ListingQuestionResponse>;
   prepareReturn?: (intent: ListingReturnIntent, entry: 'login' | 'register') => boolean;
   navigateReturn?: (intent: ListingReturnIntent, entry: 'login' | 'register') => boolean;
   anonymousReturn?: {
@@ -68,6 +69,16 @@ export function isListingQuestionProtected(snapshot: Snapshot<'listing'> | null,
   return snapshot?.turns.some(turn => turn.privateReply && turn.question.trim() === question) ?? false;
 }
 
+export function readListingRecovery(checkpoint: Checkpoint, recovery?: ListingAdmission['recovery'], attempt = false) {
+  const result = attempt ? checkpoint.recoverInterruption() : undefined;
+  if (result && result.status !== 'accepted' && result.status !== 'writer-unavailable'
+    && result.status !== 'storage-failed' && result.status !== 'capacity') return null;
+  const read = checkpoint.read();
+  if (read.status !== 'active' || read.snapshot.kind !== 'listing') return null;
+  if (result?.status === 'accepted') recovery?.acceptRevision(read.snapshot.revision);
+  return read.snapshot;
+}
+
 export function openListingCheckpoint(admission: ListingAdmission, accountId: string | null, isCurrentBinding: () => boolean) {
   const { options, operation, credential, key } = admission;
   let writer: ListingCheckpointWriter | undefined;
@@ -100,24 +111,22 @@ export function openListingCheckpoint(admission: ListingAdmission, accountId: st
   if (restored.status === 'active' && restored.snapshot.kind === 'listing' && restored.snapshot.accountId !== undefined
     && (!admission.recovery || admission.recovery.matchesRevision(restored.snapshot.revision))) {
     writer = admission.checkpointWriter?.(restored.snapshot.revision);
-    let snapshot = restored.snapshot;
-    if (writer && checkpoint.recoveryPending()) {
-      const recovered = checkpoint.recoverInterruption();
-      if (recovered.status === 'accepted' && recovered.snapshot.kind === 'listing') {
-        snapshot = recovered.snapshot;
-        admission.recovery?.acceptRevision(snapshot.revision);
-      }
-    }
-    if (restored.snapshot.accountId === accountId) {
+    const snapshot = admission.checkpointWriter
+      ? readListingRecovery(checkpoint, admission.recovery, !!writer && checkpoint.recoveryPending())
+      : restored.snapshot;
+    if (snapshot?.accountId === accountId) {
       opening = false;
       return { checkpoint, snapshot, writer };
     }
-    if (restored.snapshot.accountId === null && accountId !== null) {
+    if (snapshot?.accountId === null && accountId !== null) {
       const bound = checkpoint.accept({ type: 'bind-listing', accountId });
       if (bound.status === 'accepted' && bound.snapshot.kind === 'listing') {
-        admission.recovery?.acceptRevision(bound.snapshot.revision);
-        opening = false;
-        return { checkpoint, snapshot: bound.snapshot, writer };
+        const confirmed = readListingRecovery(checkpoint);
+        if (confirmed?.accountId === accountId) {
+          admission.recovery?.acceptRevision(confirmed.revision);
+          opening = false;
+          return { checkpoint, snapshot: confirmed, writer };
+        }
       }
     }
   }

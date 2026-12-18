@@ -58,7 +58,7 @@ export type CheckpointOptions = {
 };
 
 type Failure = 'missing' | 'exists' | 'denied' | 'expired' | 'revoked' | 'unavailable'
-  | 'invalid-checkpoint' | 'storage-failed' | 'capacity' | 'conflict' | 'invalid-transition';
+  | 'invalid-checkpoint' | 'storage-failed' | 'capacity' | 'conflict' | 'invalid-transition' | 'writer-unavailable';
 
 type ReadResult =
   | { status: 'active'; snapshot: Snapshot; automaticSend: 'disarmed' }
@@ -66,7 +66,7 @@ type ReadResult =
   | { status: 'revoked'; cleanupPending: boolean }
   | { status: 'conflict' | 'unavailable' };
 
-type Checkpoint = {
+export type Checkpoint = {
   deadline: () => number;
   read: () => ReadResult;
   accept: (action: Action) => { status: 'accepted'; snapshot: Snapshot } | { status: Failure };
@@ -446,16 +446,14 @@ export function openCheckpoint(
     } catch {
       // Check the deadline even if retrieval fails.
     }
-    const published = raw === stored ? structuredClone(snapshot) : undefined;
-    const timing = deadlineStatus();
-    if (timing === 'expired') return expire(true);
-    if (timing) return { status: timing };
+    const confirmed = check();
+    if (confirmed.status !== 'active') return confirmed;
     if (raw === undefined) return { status: 'unavailable' };
-    if (published === undefined) {
+    if (raw !== stored || !snapshot) {
       retire('conflict');
       return { status: 'conflict' };
     }
-    return { status: 'active', snapshot: published, automaticSend: 'disarmed' };
+    return { status: 'active', snapshot: structuredClone(snapshot), automaticSend: 'disarmed' };
   }
 
   function accept(action?: Action): ReturnType<Checkpoint['accept']> {
@@ -470,7 +468,7 @@ export function openCheckpoint(
     if ((!action && (!listingWrite || !interruptedOnOpen)) || (action && listingWrite && interruptedOnOpen)) {
       return { status: 'invalid-transition' };
     }
-    if (listingWrite && !listingWrite.canSeal()) return { status: 'unavailable' };
+    if (listingWrite && !listingWrite.canSeal()) return { status: action ? 'unavailable' : 'writer-unavailable' };
     const next = action ? applyAction(snapshot, action) : { ...snapshot, revision: snapshot.revision + 1 };
     if (!next || !isSnapshot(next, scope.kind)) return { status: 'invalid-transition' };
     const changed = next !== snapshot;
@@ -487,16 +485,18 @@ export function openCheckpoint(
       }
       if (sealed) {
         if (sealed.status !== 'sealed') return { status: sealed.status };
-        if (listingWrite && !listingWrite.canSeal()) return { status: 'unavailable' };
+        if (listingWrite && !listingWrite.canSeal()) return { status: action ? 'unavailable' : 'writer-unavailable' };
         if (listingWrite) {
+          const beforeReplacement = check();
+          if (beforeReplacement.status !== 'active') return beforeReplacement;
           if (storage.getItem(slot) !== stored) {
             retire('conflict');
             return { status: 'conflict' };
           }
-          const beforeReplacement = deadlineStatus();
-          if (beforeReplacement) {
-            if (beforeReplacement === 'expired') expire(true);
-            return { status: beforeReplacement };
+          const cutoff = deadlineStatus();
+          if (cutoff) {
+            if (cutoff === 'expired') expire(true);
+            return { status: cutoff };
           }
         }
         // One synchronous replacement. Publish the new revision only after it succeeds.
@@ -515,6 +515,10 @@ export function openCheckpoint(
         : action.type === 'finish-turn' || action.type === 'interrupt-turn' ? 'terminal-turn' : 'edit';
       listingWrite.sealed({ previousRevision: next.revision - 1, revision: next.revision, kind,
         ...(kind !== 'edit' && { ordinal: next.turns.at(-1)?.ordinal }) });
+    }
+    if (listingWrite) {
+      const confirmed = check();
+      if (confirmed.status !== 'active') return confirmed;
     }
     const published = structuredClone(snapshot);
     const timing = deadlineStatus();

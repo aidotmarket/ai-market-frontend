@@ -138,6 +138,24 @@ export function createMarketplaceListingDocumentOwner(document: Document, deps: 
           () => routeVisit === visit && document.visibilityState === 'visible' && matches(origin, accountId)
             && !revoked.some(previous => scopeMatches(previous, scope)) && current(), () => version);
       },
+      async resolveNavigation(origin, scope, event, signal) {
+        const resolve = deps.checkpointOwner?.resolveNavigation;
+        const before = version;
+        const current = () => !signal.aborted && before === version && document.visibilityState === 'visible'
+          && matches(origin) && !revoked.some(previous => scopeMatches(previous, scope));
+        if (!resolve || !current()) return false;
+        const context = Object.freeze({ ...origin, routeVisit, scope: Object.freeze({ ...scope }), accountId: null });
+        let abort: (() => void) | undefined;
+        try {
+          const interrupted = new Promise<undefined>(done => {
+            abort = () => done(undefined);
+            signal.addEventListener('abort', abort, { once: true });
+          });
+          const result = await Promise.race([resolve(context, event, signal), interrupted]);
+          return current() && (result === 'applied' || result === 'stale' || result === 'never-sent');
+        } catch { return false; }
+        finally { if (abort) signal.removeEventListener('abort', abort); }
+      },
     },
     canStart: origin => !!openWriter && decide(origin, { action: 'start' }) === 'active',
     canRestore: (origin, scope) => decide(origin, { action: 'restore', scope }) === 'active',

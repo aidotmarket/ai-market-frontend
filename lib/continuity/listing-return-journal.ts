@@ -6,7 +6,7 @@ import {
 
 export const LISTING_RETURN_JOURNAL = 'ai-market:listing-return:v1';
 
-type RecordScope = Readonly<ListingReadbackFence & { version: 1; operation: ListingReturnOperation }>;
+type RecordScope = Readonly<ListingReadbackFence & { version: 1; operation: ListingReturnOperation; ownerNavigation?: true }>;
 export type ListingReturnJournal = RecordScope & Readonly<
   | { phase: 'pending' }
   | { phase: 'prepared'; receipt: ListingReturnReceipt }
@@ -29,12 +29,14 @@ function exactFields(value: unknown, fields: string[]) {
 function validJournal(record: unknown, fence: ListingReadbackFence, historical = false): record is ListingReturnJournal {
   if (typeof record !== 'object' || record === null || !('phase' in record)) return false;
   const { phase } = record;
-  const fields = phase === 'pending' ? recordFields
-    : phase === 'prepared' ? [...recordFields, 'receipt']
-      : phase === 'canceled' ? [...recordFields, 'receipt', 'prepared'] : undefined;
+  const base = 'ownerNavigation' in record ? [...recordFields, 'ownerNavigation'] : recordFields;
+  const fields = phase === 'pending' ? base
+    : phase === 'prepared' ? [...base, 'receipt']
+      : phase === 'canceled' ? [...base, 'receipt', 'prepared'] : undefined;
   if (!fields || !exactFields(record, fields)) return false;
   const candidate = record as ListingReturnJournal;
-  if (candidate.version !== 1 || !exactFields(candidate.scope, scopeFields)
+  if (candidate.version !== 1 || ('ownerNavigation' in candidate && candidate.ownerNavigation !== true)
+    || !exactFields(candidate.scope, scopeFields)
     || !validListingReturnOperation(candidate.operation) || !listingReturnMatchesFence(candidate.operation, fence)
     || !scopeMatches(candidate.scope, fence.scope) || candidate.startedAt !== fence.startedAt
     || !Number.isSafeInteger(candidate.expiresAt) || candidate.expiresAt <= candidate.startedAt
@@ -78,7 +80,8 @@ function canAdvance(previous: ListingReturnJournal | undefined, next: ListingRet
       && next.operation.previousAttemptId === previous.receipt.attemptId
       && next.expiresAt <= previous.expiresAt;
   }
-  if (!sameOperation(previous.operation, next.operation) || next.expiresAt !== previous.expiresAt) return false;
+  if (!sameOperation(previous.operation, next.operation) || next.expiresAt !== previous.expiresAt
+    || next.ownerNavigation !== previous.ownerNavigation) return false;
   if (previous.phase === 'pending') return next.phase === 'prepared' || (next.phase === 'canceled' && !next.prepared);
   return next.phase === 'canceled' && next.prepared && next.receipt.attemptId === previous.receipt.attemptId
     && next.receipt.expiresAt <= previous.receipt.expiresAt;

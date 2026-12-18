@@ -13,7 +13,7 @@ import { bootstrapListingVisit, canonicalUUID, deliverListingCheckpoint, httpsOr
   readListingClock, streamListingQuestion, validListingReturnOperation, type ListingReturnEntry,
   type ListingAdmissionSelector, type ListingInitialGrant, type ListingReadbackFence, type ListingReturnReceipt } from './listing-admission-http';
 import { createListingServerClock, type ListingClockBounds } from './listing-server-clock';
-import type { ListingCheckpointWriter, ListingSeal } from './listing-checkpoint-writer';
+import { listingNavigationEvent, type ListingCheckpointWriter, type ListingNavigationLookup, type ListingSeal } from './listing-checkpoint-writer';
 
 export type ListingAdmissionResource = Pick<ListingAdmissionSelector, 'listingId' | 'destination'>;
 type Resource = ListingAdmissionResource;
@@ -104,7 +104,9 @@ export type HttpListingAdmissionDependencies = Omit<ListingAdmissionDependencies
   /** Independent mutation authority, including for cancellation after document replacement. */
   returnAuthority?: ReturnAuthority;
   /** The marketplace owner synchronously fences mounted resource and auth changes. */
-  marketplaceOwner?: Required<Pick<ListingAdmissionProvider, 'bindResource' | 'checkpointWriter'>>;
+  marketplaceOwner?: Required<Pick<ListingAdmissionProvider, 'bindResource' | 'checkpointWriter'>> & {
+    resolveNavigation: (origin: Origin, scope: ListingScope, event: ListingNavigationLookup, signal: AbortSignal) => Promise<boolean>;
+  };
 };
 
 /** Dormant HTTP adapter. The caller supplies independent owner and freshness decisions. */
@@ -538,7 +540,8 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
   }
 
   function returnAllowed(expected: Origin, record: Pick<ListingReturnJournal, 'scope' | 'operation'>, action: 'prepare' | 'cancel') {
-    if (stopped || origin !== expected || !isVisible() || !canRestore(expected, record.scope) || !journalCurrent()) return false;
+    if (stopped || origin !== expected || !isVisible() || !bindingIsCurrent(expected) || !journalCurrent()
+      || (action === 'prepare' && !canRestore(expected, record.scope))) return false;
     try {
       const result = returnAuthority?.(expected, record.scope, action, record.operation);
       if (result === 'revoked') retireReturn();
@@ -561,7 +564,8 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
   function publishReturnHold(expected: Origin, canceling = false) {
     const record = returnRecord;
     if (!stopped && record && origin === expected && isVisible() && bindingIsCurrent(expected)) {
-      const retryDeparture = departure?.record === record ? departure.retry : undefined;
+      const retryDeparture = !returnRequest && departure?.record === record && departure.retry && departure.writer.canRetryDeparture()
+        ? departure.retry : undefined;
       if (view.returnHold?.canceling === canceling && heldOrigin === expected && heldRecord === record
         && view.returnHold?.retryDeparture === retryDeparture) return;
       heldOrigin = expected;
@@ -608,11 +612,16 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
     });
     if (!validListingReturnOperation(operation) || operation.requestId === returnRecord?.operation.requestId) return false;
     const record = { version: 1, scope: grant.scope, startedAt: grant.startedAt, expiresAt: deadline,
-      operation, phase: 'pending' } as const;
+      operation, phase: 'pending', ...(writer && { ownerNavigation: true as const }) } as const;
     if (!returnAllowed(expected, record, 'prepare') || !saveReturn(record)) return false;
     const controller = new AbortController();
     returnRequest = controller;
     publishReturnHold(expected);
+    const finishDeparture = () => {
+      if (returnRequest !== controller) return;
+      returnRequest = undefined;
+      publishReturnHold(expected);
+    };
     const acknowledge = async () => {
       try {
         const receipt = await listingReturnRequest(win!.fetch.bind(win), api, 'prepare', operation, record,
@@ -644,17 +653,16 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
         }
         if (writer) {
           departure = { record: prepared, writer, retry: () => {
-            if (returnRequest || controller.signal.aborted) return;
+            if (returnRequest || controller.signal.aborted || !writer.canRetryDeparture()) return;
             returnRequest = controller;
-            void depart().finally(() => { if (returnRequest === controller) returnRequest = undefined; });
+            publishReturnHold(expected);
+            void depart().finally(finishDeparture);
           } };
         }
         publishReturnHold(expected);
         if (returnRequest === controller) await depart();
       } catch { /* The same operation remains available for cancellation. */ }
-      finally {
-        if (returnRequest === controller) returnRequest = undefined;
-      }
+      finally { finishDeparture(); }
     };
     void acknowledge();
     return true;
@@ -674,30 +682,31 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
     cancelingReturn = true;
     publishReturnHold(expected, true);
     try {
-      if (departure?.record === record) {
-        // Disarm before resolving. A pending recovery read leaves the reservation fenced.
-        const currentDeparture = departure;
-        if (!await currentDeparture.writer.reconcileNavigation() || departure !== currentDeparture
-          || returnRequest !== controller || controller.signal.aborted || returnRecord !== record
-          || !returnAllowed(expected, record, 'cancel')) return;
-      }
       withdraw();
       if (time() === undefined && !await deps.clock.refresh(controller.signal)) return;
-      const before = time();
-      if (returnRequest !== controller || !returnAllowed(expected, record, 'cancel')) return;
+      const current = () => returnRequest === controller && !controller.signal.aborted && returnRecord === record
+        && returnAllowed(expected, record, 'cancel') && returnRequest === controller;
+      if (!current()) return;
       const observed = deps.clock.lowerBound?.();
       if (observed !== undefined && observed >= deadline) return retireReturn();
+      // The journal survives reload. A pending copy may lack an acknowledgement known to the original owner.
+      if (record.ownerNavigation || marketplaceOwner) {
+        const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]);
+        const event = listingNavigationEvent(record.operation, record.phase === 'prepared' ? record.receipt.attemptId : null);
+        if (!await marketplaceOwner?.resolveNavigation(expected, record.scope, event, signal)
+          || signal.aborted || !current()) return;
+      }
+      const before = time();
       if (before === undefined || before >= deadline) return;
       const credential = readRestoreCredential(win!.sessionStorage, record.scope);
-      if (credential.status !== 'found') return;
+      if (credential.status !== 'found' || !current()) return;
       const receipt = await listingReturnRequest(win!.fetch.bind(win), api, 'cancel', record.operation,
         record, credential.credential, controller.signal, {
           monotonicNow, authorizationTime: () => time(), liveCutoff: Math.min(deadline, record.expiresAt),
           preparedReceipt: record.phase === 'prepared' ? record.receipt : undefined,
         });
       const now = time();
-      if (returnRequest !== controller || controller.signal.aborted || returnRecord !== record || !receipt
-        || now === undefined || now >= deadline || !returnAllowed(expected, record, 'cancel')
+      if (!receipt || now === undefined || now >= deadline || !current()
         || !saveReturn({ ...record, phase: 'canceled', receipt, prepared: record.phase === 'prepared' })) return;
       if (departure?.record === record) {
         departure.writer.canceled();
@@ -781,7 +790,7 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
   function resume(expected: Origin, renewClockRetry = false) {
     if (stopped || !isVisible() || !bindingIsCurrent(expected)) return;
     if (renewClockRetry) sealedClockRetryUsed = false;
-    if (returnAuthority !== undefined && discovery && !loadReturn()) return;
+    if (discovery && !loadReturn()) return;
     if (returnUnresolved()) {
       publishReturnHold(expected, cancelingReturn);
       if (!returnRequest) return cancelReturn(expected);
