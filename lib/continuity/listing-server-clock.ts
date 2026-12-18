@@ -17,7 +17,8 @@ export function createListingServerClock(bounds: ListingClockBounds, read: () =>
     && maxRoundTripMs > 0 && maxRoundTripMs <= 10_000 && maxSampleAgeMs > maxRoundTripMs
     && maxSampleAgeMs <= 3_600_000 && maxElapsedDriftPpm < 1_000_000 && maxElapsedErrorMs < maxRoundTripMs;
   const rate = 1 - maxElapsedDriftPpm / 1_000_000;
-  let sample: { dispatched: Reading; received: Reading; serverTime: number } | undefined;
+  const sampleAgeBoundary = (maxSampleAgeMs - maxElapsedErrorMs - 1) * rate;
+  let sample: { dispatched: Reading; received: Reading; serverTime: number; upperAtReceipt: number } | undefined;
   let previous: Reading | undefined;
   let generation = 0;
   let lastServerTime = 0;
@@ -62,9 +63,7 @@ export function createListingServerClock(bounds: ListingClockBounds, read: () =>
       invalidate();
       return;
     }
-    const roundTrip = sample.received.monotonic - sample.dispatched.monotonic;
-    const estimate = sample.serverTime + maxServerSkewMs + maxElapsedErrorMs
-      + Math.ceil(roundTrip / rate) + Math.ceil(sinceReceipt / rate);
+    const estimate = sample.upperAtReceipt + Math.ceil(sinceReceipt / rate);
     if (!Number.isSafeInteger(estimate)) {
       invalidate();
       return;
@@ -76,7 +75,17 @@ export function createListingServerClock(bounds: ListingClockBounds, read: () =>
   function remaining() {
     // now() rounds elapsed time up before comparing it to the sample age limit.
     return now() === undefined || !sample || !previous ? 0
-      : Math.max(0, Math.floor((maxSampleAgeMs - maxElapsedErrorMs - 1) * rate - (previous.monotonic - sample.dispatched.monotonic)));
+      : Math.max(0, Math.floor(sampleAgeBoundary - (previous.monotonic - sample.dispatched.monotonic)));
+  }
+
+  function upperCutoffDelay(cutoff: number) {
+    const upper = now();
+    if (!Number.isSafeInteger(cutoff) || upper === undefined || upper >= cutoff || !sample || !previous) return 0;
+    // ceil(elapsed / rate) reaches N just after (N - 1) * rate.
+    // Arm at the first whole timer millisecond past either boundary.
+    const cutoffBoundary = (cutoff - sample.upperAtReceipt - 1) * rate - (previous.monotonic - sample.received.monotonic);
+    const sampleBoundary = sampleAgeBoundary - (previous.monotonic - sample.dispatched.monotonic);
+    return Math.max(1, Math.floor(Math.min(cutoffBoundary, sampleBoundary)) + 1);
   }
 
   function lowerBound() {
@@ -108,7 +117,8 @@ export function createListingServerClock(bounds: ListingClockBounds, read: () =>
         invalidate();
         return false;
       }
-      sample = { dispatched, received, serverTime };
+      const upperAtReceipt = serverTime + maxServerSkewMs + maxElapsedErrorMs + Math.ceil(roundTrip / rate);
+      sample = { dispatched, received, serverTime, upperAtReceipt };
       if (now() === undefined) return false;
       lastServerTime = serverTime;
       lastReceipt = received;
@@ -116,5 +126,5 @@ export function createListingServerClock(bounds: ListingClockBounds, read: () =>
     };
   }
 
-  return { valid, now, lowerBound, remaining, begin, invalidate };
+  return { valid, now, lowerBound, remaining, upperCutoffDelay, begin, invalidate };
 }

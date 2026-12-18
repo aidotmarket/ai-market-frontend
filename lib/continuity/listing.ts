@@ -26,6 +26,8 @@ export type ListingAdmission = {
   authOwner: number;
   /** Qualified server time for the mounted live reader. */
   qualifiedClock?: QualifiedListingClock;
+  /** Monotonic delay to the mounted reader's upper cutoff or sample lapse. */
+  qualifiedUpperCutoffDelay?: (deadline: number) => number;
   /** Bounded time left for a mounted expired draft, in milliseconds. */
   qualifiedSampleRemaining?: () => number;
   attachLiveReader?: () => () => void;

@@ -280,7 +280,8 @@ it('admits only on the first edit and retains it through StrictMode and a widget
   }
 });
 
-function httpListing({ withReturnAuthority = true, withDocumentOwner = false } = {}) {
+function httpListing({ withReturnAuthority = true, withDocumentOwner = false,
+  maxSampleAgeMs = 55_000, maxElapsedDriftPpm = 100 } = {}) {
   const f = fixture();
   const listingId = '01234567-aaaa-bbbb-cccc-0123456789ab';
   const apiOrigin = 'https://api.example.test';
@@ -368,8 +369,8 @@ function httpListing({ withReturnAuthority = true, withDocumentOwner = false } =
     documents.push(win);
     let invalidate = () => {};
     const deployment = { apiOrigin, marketplaceOrigin: location.origin, clock: {
-      maxRoundTripMs: 2000, maxSampleAgeMs: 55_000, maxWallDivergenceMs: 20,
-      maxElapsedErrorMs: 1, maxElapsedDriftPpm: 100, maxServerSkewMs: 2,
+      maxRoundTripMs: 2000, maxSampleAgeMs, maxWallDivergenceMs: 20,
+      maxElapsedErrorMs: 1, maxElapsedDriftPpm, maxServerSkewMs: 2,
     } };
     const provider = withDocumentOwner ? createMarketplaceListingDocumentOwner(current, {
       deployment, abandon, abandonBootstrap: abandonedBootstrap, decide: decisions,
@@ -469,6 +470,74 @@ async function chooseHttpReturn(entry: 'login' | 'register') {
 }
 
 describe('marketplace document owner and HTTP admission', () => {
+  it('withdraws idle history, controls and pending HTTP transport at the drift-adjusted upper cutoff', async () => {
+    const h = httpListing({ withDocumentOwner: true, maxSampleAgeMs: 120_000, maxElapsedDriftPpm: 1000 });
+    const slot = 'ai-market:continuity:' + h.scope.flowId;
+    try {
+      render(h.listing(h.original));
+      await screen.findByRole('textbox', { name: 'Your question' });
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+      const start = Date.now();
+      const elapsed = () => Date.now() - start;
+      vi.spyOn(h.original.win.performance, 'now').mockImplementation(elapsed);
+      vi.spyOn(h.original.win.Date, 'now').mockImplementation(() => start + elapsed());
+      await act(async () => edit(first));
+      const completed = questionStream();
+      h.held.set('stream', Promise.resolve(h.response('stream', completed.body)));
+      await h.ask();
+      await act(async () => {
+        completed.chunk(completed.answer('Earlier answer'));
+        completed.chunk(completed.frame('done', { outcome: 'answer' }));
+        completed.close();
+      });
+      await act(async () => vi.advanceTimersByTimeAsync(50_000));
+      const late = deferred<Response>();
+      h.held.set('stream', late.promise);
+      edit('A pending question');
+      await h.ask();
+      edit(independent);
+      const seal = sessionStorage.getItem(slot);
+      expect(seal).toBeTruthy();
+      const signal = h.turns().at(-1)?.[1]?.signal;
+      const endpoints = h.endpoints();
+
+      // The upper estimate starts at 100503 and first reaches 160000 at
+      // 59437 ms, before the unadjusted 59497 ms and the transport timeout.
+      await act(async () => vi.advanceTimersByTimeAsync(9_436));
+      expect(question()).toBe(independent);
+      expect(screen.getByText('Earlier answer')).toBeTruthy();
+      expect(screen.getByRole('button', { name: 'Ask allAI' })).toBeTruthy();
+      expect(signal?.aborted).toBe(false);
+      await act(async () => vi.advanceTimersByTimeAsync(1));
+      expect(signal?.aborted).toBe(true);
+      expect(question()).toBe('');
+      expect(screen.queryByText('Earlier answer')).toBeNull();
+      expect(screen.queryByRole('list')).toBeNull();
+      expect(screen.queryByRole('button', { name: 'Ask allAI' })).toBeNull();
+      expect(screen.queryByRole('button', { name: copy.askSeller })).toBeNull();
+      expect(sessionStorage.getItem(slot)).toBe(seal);
+
+      await act(async () => vi.advanceTimersByTimeAsync(126));
+      expect(question()).toBe('');
+      expect(sessionStorage.getItem(slot)).toBe(seal);
+      // The lower bound crosses at 59564 ms. Existing confirmation checks
+      // observe it at 59587 ms and expose only the read-only draft.
+      await act(async () => vi.advanceTimersByTimeAsync(24));
+      expect(question()).toBe(independent);
+      expect(screen.getByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' }).readOnly).toBe(true);
+      expect(screen.queryByRole('list')).toBeNull();
+      expect(screen.queryByRole('button', { name: 'Ask allAI' })).toBeNull();
+      expect(sessionStorage.getItem(slot)).toBeNull();
+      await act(async () => late.resolve(h.response('stream', questionStream().body)));
+      expect(question()).toBe(independent);
+      expect(h.endpoints()).toEqual(endpoints);
+      expect(writes.createInquiry).not.toHaveBeenCalled();
+    } finally {
+      await h.close();
+      vi.useRealTimers();
+    }
+  });
+
   it('withholds at the qualified upper bound and copies only the mounted draft at the lower bound', async () => {
     const h = httpListing({ withDocumentOwner: true });
     h.setCutoff(101_000);
@@ -579,6 +648,12 @@ describe('marketplace document owner and HTTP admission', () => {
       const timing = publication.qualifiedClock!;
       const endpoints = h.endpoints();
       expect(timing(101_000)).toBe('active');
+      for (const invalid of [NaN, Infinity, 100_000, 99_999, 100_500.5]) {
+        expect(timing(invalid)).toBe('uncertain');
+        expect(publication.qualifiedUpperCutoffDelay?.(invalid)).toBe(0);
+      }
+      expect(timing(101_000)).toBe('active');
+      expect(publication.key.some(byte => byte !== 0)).toBe(true);
       h.clock.monotonic = h.clock.wall = 497;
       expect(timing(101_000)).toBe('uncertain');
       h.clock.monotonic = h.clock.wall = 510;

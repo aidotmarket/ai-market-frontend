@@ -292,7 +292,8 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
       expiryTimer = setTimeout(() => {
         scheduledDeadline = undefined;
         revalidate();
-      }, uncertain ? 25 : Math.max(0, deadline - now()));
+      }, uncertain ? 25 : (qualified ? admission?.qualifiedUpperCutoffDelay?.(deadline) : undefined)
+        ?? Math.max(0, deadline - now()));
     }
 
     function adopt(next: ListingSnapshot, action: Action) {
@@ -482,15 +483,16 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
       publish();
       try {
         const inquiry = await createInquiry(listingId, exactQuestion, true, controller.signal);
-        if (sellerRequest !== controller || !revalidate()) return;
+        if (sellerRequest !== controller || controller.signal.aborted) return;
+        if (sourceRevision !== undefined) acknowledgedDraft = { question: exactQuestion, revision: sourceRevision };
         sellerRequest = undefined;
+        if (!revalidate()) return;
         inquiryId = inquiry.id;
         if (restoredQuestion === exactQuestion) {
           restoredQuestion = undefined;
           returnedDraft.current = null;
         }
         if (sourceRevision !== undefined && snapshot?.draft.question === exactQuestion && snapshot.draftRevision === sourceRevision) {
-          acknowledgedDraft = { question: exactQuestion, revision: sourceRevision };
           accept({ type: 'edit-question', question: '' });
         }
         if (active && snapshot) publish();

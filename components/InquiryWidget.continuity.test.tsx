@@ -261,6 +261,8 @@ describe('qualified mounted Listing', () => {
     expect(screen.queryByRole('link')).toBeNull();
     await act(async () => acknowledge({ id: 'late-inquiry' }));
     expect(question()).toBe('Question dispatched to seller');
+    expect(screen.getByText(anonymousAllAIResources('en').listingRecovery.sellerUnconfirmed)).toBeTruthy();
+    expect(screen.queryByText(anonymousAllAIResources('en').listingRecovery.sellerSent)).toBeNull();
     expect(sessionStorage.getItem(f.slot)).toBeNull();
     expect(conversations.createInquiry).toHaveBeenCalledTimes(1);
   });
@@ -278,20 +280,86 @@ describe('qualified mounted Listing', () => {
     expect(screen.getByText(anonymousAllAIResources('en').listingRecovery.sellerSent)).toBeTruthy();
   });
 
-  it('withholds the acknowledged seller question when cutoff prevents clearing its seal', async () => {
+  it.each(['draft', 'recovered turn'] as const)('handles a current %s acknowledgement whose first clock read is expired', async source => {
     auth('buyer-a');
     const f = qualifiedFixture('buyer-a');
+    const exact = 'Confirmed question at cutoff';
     let acknowledge!: (value: { id: string }) => void;
     conversations.createInquiry.mockReturnValueOnce(new Promise(resolve => { acknowledge = resolve; }));
     render(widget(f.admission));
-    edit('Confirmed question at cutoff');
-    fireEvent.click(screen.getByRole('button', { name: anonymousAllAIResources('en').listingRecovery.sendSeller }));
-    f.clock.mockReturnValueOnce('active').mockReturnValueOnce('active').mockReturnValueOnce('active').mockReturnValue('expired');
+    edit(exact);
+    if (source === 'recovered turn') {
+      f.streamQuestion.mockResolvedValueOnce({ outcome: 'retrieval_unavailable' });
+      ask();
+      await settle();
+      const turn = within(screen.getByRole('listitem'));
+      fireEvent.click(turn.getByRole('button', { name: 'Use this question' }));
+      fireEvent.click(turn.getByRole('button', { name: 'Send to seller' }));
+    } else {
+      fireEvent.click(screen.getByRole('button', { name: anonymousAllAIResources('en').listingRecovery.sendSeller }));
+    }
+    expect(conversations.createInquiry).toHaveBeenCalledExactlyOnceWith('listing-a', exact, true, expect.any(AbortSignal));
+    const signal = conversations.createInquiry.mock.calls[0][3] as AbortSignal;
+    f.storage.setItem.mockClear();
+    f.clock.mockClear().mockReturnValue('expired');
     await act(async () => acknowledge({ id: 'confirmed-at-cutoff' }));
+    expect(f.clock.mock.results[0]?.value).toBe('expired');
+    expect(signal.aborted).toBe(false);
     expect(question()).toBe('');
     expect(screen.queryByText(/available to copy/)).toBeNull();
     expect(screen.queryByText(anonymousAllAIResources('en').listingRecovery.sellerUnconfirmed)).toBeNull();
+    expect(screen.queryByText(anonymousAllAIResources('en').listingRecovery.sellerSent)).toBeNull();
+    expect(f.storage.setItem).not.toHaveBeenCalled();
     expect(sessionStorage.getItem(f.slot)).toBeNull();
+  });
+
+  it('keeps a newer revision of the same question when acknowledgement first observes expiry', async () => {
+    auth('buyer-a');
+    const f = qualifiedFixture('buyer-a');
+    const exact = 'Question edited again while pending';
+    let acknowledge!: (value: { id: string }) => void;
+    conversations.createInquiry.mockReturnValueOnce(new Promise(resolve => { acknowledge = resolve; }));
+    render(widget(f.admission));
+    edit(exact);
+    f.streamQuestion.mockResolvedValueOnce({ outcome: 'retrieval_unavailable' });
+    ask();
+    await settle();
+    const turn = within(screen.getByRole('listitem'));
+    fireEvent.click(turn.getByRole('button', { name: 'Use this question' }));
+    fireEvent.click(turn.getByRole('button', { name: 'Send to seller' }));
+    edit('An intervening edit');
+    edit(exact);
+    f.storage.setItem.mockClear();
+    f.clock.mockReturnValue('expired');
+    await act(async () => acknowledge({ id: 'confirmed-at-cutoff' }));
+    expect(question()).toBe(exact);
+    expect(screen.getByText(/available to copy/)).toBeTruthy();
+    expect(screen.queryByText(anonymousAllAIResources('en').listingRecovery.sellerUnconfirmed)).toBeNull();
+    expect(screen.queryByText(anonymousAllAIResources('en').listingRecovery.sellerSent)).toBeNull();
+    expect(f.storage.setItem).not.toHaveBeenCalled();
+  });
+
+  it('ignores a stale acknowledgement after the reader is replaced', async () => {
+    auth('buyer-a');
+    const f = qualifiedFixture('buyer-a');
+    const exact = 'Draft kept by the replacement reader';
+    let acknowledge!: (value: { id: string }) => void;
+    conversations.createInquiry.mockReturnValueOnce(new Promise(resolve => { acknowledge = resolve; }));
+    const view = render(widget(f.admission));
+    edit(exact);
+    fireEvent.click(screen.getByRole('button', { name: anonymousAllAIResources('en').listingRecovery.sendSeller }));
+    view.rerender(widget(f.restore()));
+    expect((conversations.createInquiry.mock.calls[0][3] as AbortSignal).aborted).toBe(true);
+    const seal = sessionStorage.getItem(f.slot);
+    f.clock.mockClear();
+    await act(async () => acknowledge({ id: 'stale-inquiry' }));
+    expect(f.clock).not.toHaveBeenCalled();
+    expect(sessionStorage.getItem(f.slot)).toBe(seal);
+    expect(screen.queryByText(anonymousAllAIResources('en').listingRecovery.sellerSent)).toBeNull();
+    f.clock.mockReturnValue('expired');
+    fireEvent.focus(window);
+    expect(question()).toBe(exact);
+    expect(screen.getByText(/available to copy/)).toBeTruthy();
   });
 
   it.each([

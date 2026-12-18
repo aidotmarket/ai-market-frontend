@@ -36,6 +36,28 @@ describe('conservative Redis epoch clock', () => {
     expect(clock.now()).toBeUndefined();
   });
 
+  it('schedules the first timer millisecond at the rounded upper cutoff or sample lapse', () => {
+    const { clock, reading } = fixture();
+    const accept = clock.begin()!;
+    Object.assign(reading, { monotonic: 20.25, wall: 1020 });
+    expect(accept(serverTime)).toBe(true);
+    Object.assign(reading, { monotonic: 21.5, wall: 1022 });
+    const cutoff = serverTime + 100;
+    expect(clock.upperCutoffDelay(cutoff)).toBe(72);
+    expect(clock.upperCutoffDelay(serverTime + 1_000)).toBe(476);
+    Object.assign(reading, { monotonic: 92.5, wall: 1093 });
+    expect(clock.now()).toBe(cutoff - 1);
+    expect(clock.upperCutoffDelay(cutoff)).toBe(1);
+    Object.assign(reading, { monotonic: 93.5, wall: 1094 });
+    expect(clock.now()).toBe(cutoff);
+    expect(clock.upperCutoffDelay(cutoff)).toBe(0);
+    Object.assign(reading, { monotonic: 496.5, wall: 1497 });
+    expect(clock.upperCutoffDelay(serverTime + 1_000)).toBe(1);
+    Object.assign(reading, { monotonic: 497.5, wall: 1498 });
+    expect(clock.upperCutoffDelay(serverTime + 1_000)).toBe(0);
+    expect(clock.now()).toBeUndefined();
+  });
+
   it('rejects slow, regressing, unsafe and superseded samples', () => {
     const { clock, reading } = fixture();
     const slow = clock.begin()!;

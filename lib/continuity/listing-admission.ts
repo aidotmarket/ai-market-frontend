@@ -42,6 +42,7 @@ export type ListingAdmissionDependencies = {
     refresh: (signal: AbortSignal) => Promise<boolean>;
     invalidate: () => void;
     remaining: () => number;
+    upperCutoffDelay?: (deadline: number) => number;
     lowerBound?: () => number | undefined;
   };
   /** Synchronously verify freshness of a published decision before every checkpoint or stream operation. */
@@ -139,6 +140,7 @@ export function createHttpListingAdmissionProvider(document: Document, deps: Htt
       },
       invalidate: () => clock?.invalidate(),
       remaining: () => clock?.remaining() ?? 0,
+      upperCutoffDelay: cutoff => clock?.upperCutoffDelay(cutoff) ?? 0,
       lowerBound: () => clock?.lowerBound(),
     },
     async revalidate(_origin, grant, signal) {
@@ -377,7 +379,8 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
       }
       stop(!sealed);
     }, qualifiedLowerBound && hasLiveReader() && now >= deadline ? 25
-      : Math.max(0, Math.min(deadline - now, deps.clock?.remaining() ?? Infinity)));
+      : deps.clock?.upperCutoffDelay?.(deadline)
+        ?? Math.max(0, Math.min(deadline - now, deps.clock?.remaining() ?? Infinity)));
   }
 
   function publishedGrant(expected: Origin, binding: ListingInitialGrant) {
@@ -427,8 +430,11 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
     const publication = request;
     const canceled = returnRecord?.phase === 'canceled' ? returnRecord : undefined;
     const currentCancellation = () => canceled && request === publication && returnRecord === canceled && journalCurrent();
+    const effectiveCutoff = (checkpointDeadline: number) => Number.isSafeInteger(checkpointDeadline)
+      && checkpointDeadline > grant.startedAt ? Math.min(checkpointDeadline, deadline) : undefined;
     const qualifiedClock: QualifiedListingClock | undefined = qualifiedLowerBound && (checkpointDeadline => {
-      const cutoff = Math.min(checkpointDeadline, deadline);
+      const cutoff = effectiveCutoff(checkpointDeadline);
+      if (cutoff === undefined) return 'uncertain';
       if (request !== publication) return confirmedCutoff ? 'retired' : 'uncertain';
       if (observePublishedCutoff(cutoff)) return 'expired';
       if (confirmedCutoff) return 'retired';
@@ -445,6 +451,10 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
       credential: grant.credential,
       key: material,
       qualifiedClock,
+      qualifiedUpperCutoffDelay: qualifiedClock ? checkpointDeadline => {
+        const cutoff = effectiveCutoff(checkpointDeadline);
+        return cutoff === undefined ? 0 : (deps.clock?.upperCutoffDelay?.(cutoff) ?? 0);
+      } : undefined,
       qualifiedSampleRemaining: qualifiedClock ? deps.clock?.remaining : undefined,
       attachLiveReader: qualifiedClock ? () => {
         if (!publication || publication !== request || confirmedCutoff) return () => {};
