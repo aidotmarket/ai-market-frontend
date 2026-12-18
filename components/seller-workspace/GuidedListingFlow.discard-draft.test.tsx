@@ -5,6 +5,9 @@ import {afterEach,beforeEach,describe,expect,it,vi} from 'vitest';
 import {GuidedListingFlow,useListingFlow} from './GuidedListingFlow';
 import {DraftChangedError,SellerListingDraftProvider,resetSellerListingDraftOwnerForTests,useSellerListingDraft} from './SellerListingDraftStore';
 import SavedListingEditor from './SavedListingEditor';
+import SavedLicenseStep from './SavedLicenseStep';
+import GuidedPublishStep from './GuidedPublishStep';
+import type {PublicationReceipt} from '@/api/sellerListingPublication';
 import {api} from '@/api/client';
 import {nativeClient} from '@/api/connector-seller-settings';
 import {useAuthStore} from '@/store/auth';
@@ -18,6 +21,7 @@ const mocks = vi.hoisted(() => ({
   source: vi.fn(),
   review: vi.fn(),
   publication: vi.fn(),
+  publish: vi.fn(),
   categories: vi.fn(),
   account: vi.fn(),
 }));
@@ -37,6 +41,7 @@ vi.mock('@/api/sellerWorkspace', async original => ({
 }));
 vi.mock('@/api/sellerLegalIdentity', async original => ({
   ...await original<object>(),
+  readLatestSellerSigner: vi.fn(async () => null),
   getSellerLegalIdentity: vi.fn(async () => ({
     status: 'known',
     source: 'stripe_connect',
@@ -59,6 +64,7 @@ vi.mock('@/api/sellerListingReview', async original => ({
 }));
 vi.mock('@/api/sellerListingPublication', () => ({
   readPublication: mocks.publication,
+  publishListing: mocks.publish,
 }));
 vi.mock('@/api/capabilities', () => ({
   getCapabilities: mocks.account,
@@ -127,6 +133,10 @@ function Probe() {
           flow?.setFilesDirty(true);
         }}
       />
+      <button onClick={() => flow?.openPublicationPolish({
+        listing_id: 'published-listing', listing_version_id: 'published-version', title: 'Published dataset',
+      } as PublicationReceipt, true)}>Edit published description</button>
+      <output aria-label="Licence with saved selection">{flow?.stepsForContent(wipDraft.content)[2].state}</output>
       <output aria-label="Draft identity">{store.draft?.draft_id ?? ''}</output>
       <output aria-label="Source saved">{flow?.source ? 'yes' : 'no'}</output>
       <output aria-label="Review saved">{flow?.review ? 'yes' : 'no'}</output>
@@ -134,7 +144,7 @@ function Probe() {
   );
 }
 
-function Harness() {
+function Harness({license = false, publish = false} = {}) {
   return (
     <SellerListingDraftProvider enabled sampleCapability>
       <GuidedListingFlow
@@ -145,6 +155,8 @@ function Harness() {
       >
         <Probe />
         <SavedListingEditor active />
+        {license && <SavedLicenseStep />}
+        {publish && <GuidedPublishStep active showSample={false} />}
       </GuidedListingFlow>
     </SellerListingDraftProvider>
   );
@@ -199,7 +211,10 @@ describe('Discard private workspace draft in GuidedListingFlow', () => {
     expect(dialog.textContent).toContain('Discard this unpublished private draft?');
     expect(post).not.toHaveBeenCalled();
 
-    fireEvent.click(within(dialog).getByRole('button', {name: 'Keep draft'}));
+    const keep = within(dialog).getByRole('button', {name: 'Keep draft'});
+    expect(document.activeElement).toBe(keep);
+    fireEvent.click(keep);
+    expect(document.activeElement).toBe(screen.getByRole('button', {name: 'Discard draft'}));
     expect(screen.queryByRole('region', {name: 'Confirm discard private draft'})).toBeNull();
     expect(post).not.toHaveBeenCalled();
     expect(navigate).not.toHaveBeenCalled();
@@ -248,6 +263,7 @@ describe('Discard private workspace draft in GuidedListingFlow', () => {
     expect(body).toEqual({csrf: sessionCsrf('native-discard-session')});
     expect(config?.headers).toMatchObject({'X-CSRF-Token': sessionCsrf('native-discard-session')});
     expect(screen.getByLabelText('Title').matches(':disabled')).toBe(true);
+    expect(document.activeElement?.textContent).toBe('Discard this unpublished private draft?');
 
     // Queued stale save from old draft generation is rejected cleanly.
     const staleSave = oldStore.saveListingFields(wipDraft.content);
@@ -265,7 +281,9 @@ describe('Discard private workspace draft in GuidedListingFlow', () => {
     expect(screen.getByLabelText('Review saved').textContent).toBe('no');
     expect(screen.queryByRole('button', {name: 'Discard draft'})).toBeNull();
     const checklist = screen.getByRole('complementary', {name: 'Listing checklist'});
-    expect(within(checklist).getByRole('status').textContent).toContain('Private draft discarded');
+    const status = within(checklist).getByRole('status');
+    expect(status.textContent).toContain('Private draft discarded');
+    expect(document.activeElement).toBe(status);
     expect(screen.getByLabelText('Title').matches(':disabled')).toBe(false);
     expect(post).toHaveBeenCalledOnce();
   });
@@ -301,6 +319,143 @@ describe('Discard private workspace draft in GuidedListingFlow', () => {
     expect(screen.getByLabelText('Draft identity').textContent).toBe(advancedDraft.draft_id);
     expect(screen.getByLabelText('Title')).toHaveProperty('value', advancedDraft.content.title);
     expect(post).toHaveBeenCalledOnce();
+  });
+
+  it.each(['before', 'after'])('fences saves when discard commits %s the response is lost, then retries the same draft', async commitTiming => {
+    const original = {...wipDraft, version: 1};
+    let current = original;
+    const get = vi.mocked(api.get).mockImplementation(async () => ({data: {draft: current}}));
+    mocks.review.mockResolvedValue({draft_version: 1, source_version: 1, missing_fields: [], approval: null});
+    let loseResponse!: (failure: Error) => void;
+    const post = vi.mocked(nativeClient.post).mockImplementationOnce(() => new Promise((_, reject) => {
+      loseResponse = reject;
+    })).mockRejectedValueOnce({isAxiosError: true, response: {status: 404}})
+      .mockResolvedValueOnce({data: {...discardReceipt, already_discarded: true, replacement_draft: null}});
+    render(<Harness license />);
+    const trigger = await screen.findByRole('button', {name: 'Discard draft'});
+    const oldStore = store;
+    const edits = {...original.content, title: 'Unsaved listing'};
+    fireEvent.change(screen.getByLabelText('Title'), {target: {value: edits.title}});
+    fireEvent.change(await screen.findByLabelText('Signer title'), {target: {value: 'Unsaved role'}});
+    const selection = {...original.content.license_selection!, ai_training: true};
+    fireEvent.click(trigger);
+    fireEvent.click(screen.getByRole('button', {name: 'Confirm discard'}));
+    await waitFor(() => expect(post).toHaveBeenCalledOnce());
+
+    const queuedSaves = Promise.allSettled([
+      oldStore.saveListingFields(edits, 1), oldStore.saveLicenseSelection(selection), oldStore.saveSamples([0]),
+    ]);
+    await act(async () => {
+      if (commitTiming === 'before') current = replacementDraft;
+      loseResponse(new Error('Discard response lost'));
+      const results = await queuedSaves;
+      expect(results).toEqual(Array(3).fill({status: 'rejected', reason: expect.any(DraftChangedError)}));
+    });
+    expect(screen.getByLabelText('Title')).toHaveProperty('value', edits.title);
+    expect(screen.getByLabelText('Signer title')).toHaveProperty('value', 'Unsaved role');
+    const readsBeforeReload = get.mock.calls.length;
+    await expect(store.reload()).rejects.toBeInstanceOf(DraftChangedError);
+    expect(get).toHaveBeenCalledTimes(readsBeforeReload);
+    current = replacementDraft;
+    await expect(store.saveListingFields(edits, 1)).rejects.toBeInstanceOf(DraftChangedError);
+    await expect(store.saveLicenseSelection(selection)).rejects.toBeInstanceOf(DraftChangedError);
+    expect(api.put).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole('button', {name: 'Close confirmation'}));
+    expect(screen.getByLabelText('Title')).toHaveProperty('value', edits.title);
+    fireEvent.click(screen.getByRole('button', {name: 'Discard draft'}));
+    fireEvent.click(screen.getByRole('button', {name: 'Retry discard'}));
+    await screen.findByText(/This draft is no longer available/);
+    await expect(store.saveListingFields(edits, 1)).rejects.toBeInstanceOf(DraftChangedError);
+    fireEvent.click(screen.getByRole('button', {name: 'Retry discard'}));
+    await waitFor(() => expect(navigate).toHaveBeenCalledWith('data'));
+    expect(post.mock.calls.map(([path]) => path)).toEqual(Array(3).fill(
+      `/seller-workspace/listing-drafts/${original.draft_id}/discard`,
+    ));
+    expect(screen.getByLabelText('Draft identity').textContent).toBe(replacementDraft.draft_id);
+    expect(screen.getByLabelText('Title')).toHaveProperty('value', '');
+    expect(screen.getByLabelText('Signer title')).toHaveProperty('value', '');
+    expect(screen.getByLabelText('Licence with saved selection').textContent).toBe('done');
+    await expect(oldStore.saveListingFields(edits, 1)).rejects.toBeInstanceOf(DraftChangedError);
+    expect(api.put).not.toHaveBeenCalled();
+
+    const newContent = {...replacementDraft.content, title: 'New listing edits'};
+    vi.mocked(api.put).mockResolvedValueOnce({data: {draft: {...current, version: 2, content: newContent}}});
+    await act(async () => { await store.saveListingFields(newContent, 1); });
+    expect(screen.queryByText('Private draft discarded.')).toBeNull();
+    expect(api.put).toHaveBeenCalledWith('/seller-workspace/listing-draft', {
+      expected_version: 1, request_id: expect.any(String),
+      content: {...newContent, description_source_version: null},
+    });
+  });
+
+  it('reports discard success when an overlapping reload returns the replacement first', async () => {
+    let finishRead!: (value: unknown) => void;
+    let finishDiscard!: (value: unknown) => void;
+    vi.mocked(nativeClient.post).mockImplementationOnce(() => new Promise(resolve => { finishDiscard = resolve; }));
+    render(<Harness />);
+    const trigger = await screen.findByRole('button', {name: 'Discard draft'});
+    vi.mocked(api.get).mockImplementationOnce(() => new Promise(resolve => { finishRead = resolve; }));
+    const overlappingRead = store.reload();
+    await waitFor(() => expect(finishRead).toBeDefined());
+    fireEvent.click(trigger);
+    fireEvent.click(screen.getByRole('button', {name: 'Confirm discard'}));
+    await waitFor(() => expect(finishDiscard).toBeDefined());
+    await act(async () => {
+      finishRead({data: {draft: replacementDraft}});
+      await expect(overlappingRead).resolves.toEqual(wipDraft);
+      finishDiscard({data: discardReceipt});
+    });
+    expect(await screen.findByText(/Private draft discarded/)).toBeTruthy();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.getByLabelText('Draft identity').textContent).toBe(replacementDraft.draft_id);
+  });
+
+  it('fences writes if a committed discard needs a current-draft read that fails', async () => {
+    vi.mocked(nativeClient.post).mockResolvedValueOnce({data: {...discardReceipt, replacement_draft: null}});
+    render(<Harness />);
+    fireEvent.click(await screen.findByRole('button', {name: 'Discard draft'}));
+    vi.mocked(api.get).mockRejectedValueOnce(new Error('Draft read failed'));
+    fireEvent.click(screen.getByRole('button', {name: 'Confirm discard'}));
+    const retry = await screen.findByRole('button', {name: 'Try loading draft again'});
+    expect(store.loaded).toBe(false);
+    await expect(store.saveListingFields(wipDraft.content)).rejects.toThrow('Load your saved draft');
+    expect(api.put).not.toHaveBeenCalled();
+    await expect(store.reload()).rejects.toBeInstanceOf(DraftChangedError);
+    expect(store.loaded).toBe(false);
+    vi.mocked(api.get).mockResolvedValue({data: {draft: advancedDraft}});
+    fireEvent.click(retry);
+    await waitFor(() => expect(screen.getByLabelText('Title')).toHaveProperty('value', advancedDraft.content.title));
+  });
+
+  it('closes confirmation while a published description hides the private draft', async () => {
+    render(<Harness />);
+    fireEvent.click(await screen.findByRole('button', {name: 'Discard draft'}));
+    fireEvent.click(screen.getByRole('button', {name: 'Edit published description'}));
+    expect(screen.queryByRole('button', {name: 'Discard draft'})).toBeNull();
+    expect(screen.queryByRole('region', {name: 'Confirm discard private draft'})).toBeNull();
+    expect(nativeClient.post).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', {name: /return to.*draft/i}));
+    expect(screen.getByRole('button', {name: 'Discard draft'})).toBeTruthy();
+    expect(screen.queryByRole('button', {name: 'Confirm discard'})).toBeNull();
+  });
+
+  it('disables discard confirmation while publication is in flight', async () => {
+    mocks.review.mockResolvedValue({
+      draft_version: 3, source_version: 1, missing_fields: [], fields: {price: '49'}, approval: {id: 'approval'},
+    });
+    let failPublish!: (failure: Error) => void;
+    mocks.publish.mockImplementationOnce(() => new Promise((_, reject) => { failPublish = reject; }));
+    render(<Harness publish />);
+    const publish = await screen.findByRole('button', {name: 'Publish this listing'});
+    fireEvent.click(screen.getByRole('button', {name: 'Discard draft'}));
+    const confirm = screen.getByRole('button', {name: 'Confirm discard'});
+    fireEvent.click(publish);
+    expect(confirm.matches(':disabled')).toBe(true);
+    fireEvent.click(confirm);
+    expect(nativeClient.post).not.toHaveBeenCalled();
+    await act(async () => { failPublish(new Error('Publish response lost')); });
+    expect(confirm.matches(':disabled')).toBe(false);
   });
 
   it('ignores a discard response after the authentication owner changes', async () => {
@@ -364,7 +519,7 @@ describe('Discard private workspace draft in GuidedListingFlow', () => {
     ],
     [
       'DRAFT_HAS_LIVE_PUBLICATION',
-      {isAxiosError: true, response: {status: 409, data: {detail: {code: 'DRAFT_HAS_LIVE_PUBLICATION', message: 'Live'}}}},
+      {isAxiosError: true, response: {status: 409, data: {detail: 'DRAFT_HAS_LIVE_PUBLICATION'}}},
       'This draft has already been published and cannot be discarded.',
     ],
     [
@@ -373,11 +528,21 @@ describe('Discard private workspace draft in GuidedListingFlow', () => {
       'This listing has active orders and cannot be discarded.',
     ],
     [
+      'missing draft',
+      {isAxiosError: true, response: {status: 404, data: {detail: 'NOT_FOUND'}}},
+      'This draft is no longer available. Refresh the workspace to load your current draft.',
+    ],
+    [
+      'unavailable service',
+      {isAxiosError: true, response: {status: 503}},
+      'Discarding drafts is temporarily unavailable. Try again shortly.',
+    ],
+    [
       'network error',
       new Error('offline'),
-      "We couldn't discard this draft. Refresh and try again.",
+      "We couldn't discard this draft. Try again.",
     ],
-  ])('handles %s gracefully and leaves the draft intact', async (_label, failure, expectedMessage) => {
+  ])('handles %s gracefully and leaves the draft intact', async (label, failure, expectedMessage) => {
     vi.spyOn(nativeClient, 'post').mockRejectedValueOnce(failure);
     render(<Harness />);
 
@@ -391,6 +556,6 @@ describe('Discard private workspace draft in GuidedListingFlow', () => {
     expect(navigate).not.toHaveBeenCalled();
     expect(screen.getByLabelText('Draft identity').textContent).toBe(wipDraft.draft_id);
     expect(screen.getByLabelText('Title')).toHaveProperty('value', 'Unsaved private edit');
-    expect(screen.getByLabelText('Title').matches(':disabled')).toBe(false);
+    expect(screen.getByLabelText('Title').matches(':disabled')).toBe(['network error', 'unavailable service'].includes(label));
   });
 });

@@ -18,7 +18,8 @@ export default function SavedLicenseStep(){
   const [legalDirty,setLegalDirty]=useState(false);const [busy,setBusy]=useState(false);const [error,setError]=useState('');
   const changed=!sameLicenseSelection(value,store.draft?.content.license_selection);
   const flowRef=useRef(flow);flowRef.current=flow;
-  useEffect(()=>{flowRef.current?.setLicenceDirty(changed);},[changed]);
+  const dirty=edited!==null&&changed;
+  useEffect(()=>{flowRef.current?.setLicenceDirty(dirty);},[dirty]);
   const ready=store.loaded&&store.available&&identity.kind==='known'&&!legalDirty&&isSignableLicenseSelection(value);
   async function save(next=false){
     if(busy||!ready)return;

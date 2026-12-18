@@ -77,6 +77,8 @@ export default function SellerPublication({approval,firstPublicationPrice,active
   async function publish() {
     if (!active || !rendered || !state?.publication_available || state.publication || priceBlocked || stale || licenceRefusal || action.current || !preparationReady ||
       (approval.license_selection && (!isCompleteLicenseSelection(approval.license_selection)||!Number.isSafeInteger(approval.license_selection.identity_version)))) return;
+    const finishPublish=flow?.beginPublish();
+    if (flow && !finishPublish) return;
     const request=new AbortController();action.current=request;
     if (!identity.current) {
       identity.current = crypto.randomUUID();
@@ -110,7 +112,10 @@ export default function SellerPublication({approval,firstPublicationPrice,active
       else if (axios.isAxiosError(failure) && failure.response?.status===409) {
         setStale(true);setError(amendment ? sampleAmendmentError(failure, 'Return to sample choices and review again.') : 'The listing or files changed. Refresh the saved review and approve it again.');
       } else setError('Publication could not be confirmed. Try again to check this same publication; a retry will not create a second listing.');
-    } finally {if (action.current===request) {action.current=null;setBusy(false);}}
+    } finally {
+      finishPublish?.();
+      if (action.current===request) {action.current=null;setBusy(false);}
+    }
   }
   const publication=state?.publication;
   const licenseReady=!approval.license_selection||isCompleteLicenseSelection(approval.license_selection)&&Number.isSafeInteger(approval.license_selection.identity_version);

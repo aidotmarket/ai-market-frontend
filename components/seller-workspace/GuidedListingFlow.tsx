@@ -1,5 +1,5 @@
 'use client';
-import {Fragment, createContext, useContext, useEffect, useState, useRef, type ReactNode} from 'react';
+import {Fragment, createContext, useContext, useEffect, useLayoutEffect, useState, useRef, type ReactNode} from 'react';
 import axios from 'axios';
 import {discardListingDraftError,listingDraftError} from '@/lib/listing-action-error';
 import {authSessionOwner,isAuthSessionOwner} from '@/lib/auth-session-owner';
@@ -29,7 +29,7 @@ type StartListingRecovery = 'published-refusal';
 type Flow = {samplesBlocked:boolean; stepsForContent:(content:ListingDraftContent)=>ListingStep[]; sourceCurrentDraftId:string|null; sourceLoaded:boolean; sourceDraftChanged:boolean; reloadSource:()=>Promise<void>; sourceError:string; fileRevision:number; setFilesDirty:(dirty:boolean)=>void; setListingDirty:(dirty:boolean)=>void; setLicenceDirty:(dirty:boolean)=>void; source: SourceRead|null; categories: SellerCategory[]; steps: ListingStep[]; review: ListingReview|null;
   reviewError: string; reviewLoading: boolean; publication: PublicationState|null; publicationError: string;
   refreshReview: ()=>void; refreshPublication: ()=>void; sourceSaved: (response:SourceSaveResponse)=>void; sourceSaveRefused:(message:string)=>void;
-  approved: (approval:ApprovalReceipt)=>void; published: (state:PublicationState)=>void;
+  approved: (approval:ApprovalReceipt)=>void; published: (state:PublicationState)=>void; beginPublish:()=> (()=>void)|undefined;
   startAnotherListing:(recovery?:StartListingRecovery)=>void; startingListing:boolean; navigate: (view:WorkspaceView)=>void; licensesEnabled: boolean;
   polishLock: React.RefObject<boolean>; polishBusy: boolean; setPolishBusy:(busy:boolean)=>void;
   polishNotice: string; setPolishNotice:(notice:string)=>void; listingDirty:boolean;
@@ -40,13 +40,22 @@ export function useListingFlow(){return useContext(Context);}
 
 export function GuidedListingFlow({connections, capabilities, view, navigate, children}: {connections:SellerWorkspaceConnection[]; capabilities:SellerWorkspaceCapabilities|null; view:WorkspaceView; navigate:(view:WorkspaceView)=>void; children:ReactNode}) {
   const locale=useAllAILocale();
-  const {draft, available, loaded, requestLoad, reload, selectionSavePending, selectionSaveInFlight, selectionSaveFailed, startNewDraft, discardDraft} = useSellerListingDraft();
+  const {draft, available, loaded, requestLoad, reload, selectionSavePending, selectionSaveInFlight, selectionSaveFailed, startNewDraft, discardDraft, discardUncertain} = useSellerListingDraft();
   const [startingListing,setStartingListing]=useState(false);
   const [startError,setStartError]=useState<{message:string;draftId:string|null;recovery?:StartListingRecovery}|null>(null);
   const [discardTarget,setDiscardTarget]=useState<string|null>(null);
   const [discardingDraft,setDiscardingDraft]=useState(false);
   const [discardError,setDiscardError]=useState('');
-  const [discardNotice,setDiscardNotice]=useState('');
+  const [discardOutcome,setDiscardOutcome]=useState<{draftId?:string|null;version?:number}|null>(null);
+  const showDiscardNotice=discardOutcome!==null && discardOutcome.draftId===draft?.draft_id
+    && discardOutcome.version===draft?.version;
+  const discardButton=useRef<HTMLButtonElement>(null);
+  const keepDraftButton=useRef<HTMLButtonElement>(null);
+  const discardHeading=useRef<HTMLParagraphElement>(null);
+  const discardStatus=useRef<HTMLParagraphElement>(null);
+  const restoreDiscardFocus=useRef(false);
+  const publishPending=useRef(false);
+  const [publishing,setPublishing]=useState(false);
   const [sourceSaveNotice,setSourceSaveNotice]=useState('');
   const polishLock = useRef(false);
   const [polishActionBusy, setPolishBusy] = useState(false);
@@ -60,12 +69,12 @@ export function GuidedListingFlow({connections, capabilities, view, navigate, ch
   const startPending=useRef(false);
   const discardPending=useRef(false);
   const startAnotherListing=async(recovery?:StartListingRecovery)=>{
-    if(startPending.current||discardPending.current||polishLock.current||polishEnabled&&pendingPolishAccept())return;
+    if(startPending.current||discardPending.current||discardUncertain||polishLock.current||polishEnabled&&pendingPolishAccept())return;
     if(polishEnabled&&listingDirty){
       if(recovery!=='published-refusal'){setDraftEditNotice(polishCopy.dirtyStartAnother);return;}
       if(!window.confirm(polishCopy.discardPublishedEdits))return;
     }
-    startPending.current=true;setStartingListing(true);setStartError(null);
+    startPending.current=true;setStartingListing(true);setStartError(null);setDiscardOutcome(null);
     startAttempt.current??=crypto.randomUUID();
     try {
       await startNewDraft(startAttempt.current);
@@ -215,24 +224,36 @@ export function GuidedListingFlow({connections, capabilities, view, navigate, ch
     && draft?.draft_id
     && draft.purpose !== 'sample_amendment'
     && draft.status !== 'superseded'
-    && !isPublishedDraft
-    && hasDraftProgress
+    && !polishPublication
+    && (discardUncertain || (!isPublishedDraft && hasDraftProgress))
   );
   const confirmDiscardOpen = canDiscardDraft && discardTarget === draft?.draft_id;
-  const discardBlocked = startingListing || discardingDraft || selectionSaveInFlight || polishBusy;
+  const discardBlocked = startingListing || discardingDraft || selectionSaveInFlight || polishBusy || publishing;
   useEffect(() => {
     if (!confirmDiscardOpen) setDiscardTarget(null);
   }, [confirmDiscardOpen]);
+  useLayoutEffect(() => {
+    if (confirmDiscardOpen) {
+      (discardingDraft ? discardHeading : keepDraftButton).current?.focus();
+    } else if (restoreDiscardFocus.current) {
+      restoreDiscardFocus.current = false;
+      discardButton.current?.focus();
+    }
+  }, [confirmDiscardOpen, discardingDraft]);
+  useLayoutEffect(() => {
+    if (showDiscardNotice) discardStatus.current?.focus();
+  }, [showDiscardNotice]);
+  useEffect(() => { setDiscardError(''); }, [draft?.draft_id, draft?.version]);
   const confirmDiscardDraft = async () => {
     if (!confirmDiscardOpen || !discardTarget || discardBlocked) return;
-    if (discardPending.current || startPending.current || polishLock.current || (polishEnabled && pendingPolishAccept())) return;
+    if (discardPending.current || startPending.current || publishPending.current || polishLock.current || (polishEnabled && pendingPolishAccept())) return;
     const owner = authSessionOwner();
     discardPending.current = true;
     setDiscardingDraft(true);
     setDiscardError('');
-    setDiscardNotice('');
+    setDiscardOutcome(null);
     try {
-      const result = await discardDraft(discardTarget);
+      const currentDraft = await discardDraft(discardTarget);
       if (!isAuthSessionOwner(owner)) return;
       setDiscardTarget(null);
       setStartError(null);
@@ -264,9 +285,7 @@ export function GuidedListingFlow({connections, capabilities, view, navigate, ch
           window.history.replaceState(window.history.state, '', url);
         }
       }
-      setDiscardNotice(result.replacement_draft
-        ? 'Private draft discarded. You can start a new listing.'
-        : 'Private draft discarded.');
+      setDiscardOutcome({draftId:currentDraft?.draft_id,version:currentDraft?.version});
       navigate('data');
     } catch (error) {
       if (isAuthSessionOwner(owner)) {
@@ -280,11 +299,17 @@ export function GuidedListingFlow({connections, capabilities, view, navigate, ch
     }
   };
   const flow:Flow={startAnotherListing:recovery=>void startAnotherListing(recovery),startingListing,samplesBlocked:selectionSavePending||selectionSaveFailed,stepsForContent:content=>listingSteps({connections,source,draft:{base_listing_version_id:draft?.base_listing_version_id,version:draft?.version??0,updated_at:draft?.updated_at??'',content:{...draft?.content,...content}},categories,licensesEnabled,review:null,publication:null,pending,licenceDirty,locale}),sourceCurrentDraftId,sourceLoaded:sourceLoaded&&sourceMatchesDraft&&pointerMatchesDraft,sourceDraftChanged,reloadSource,sourceError:readError,fileRevision,setFilesDirty:dirty=>{setFilesDirty(dirty);if(dirty)setFileRevision(n=>n+1);},setListingDirty,setLicenceDirty,source,categories,steps,review,reviewError,reviewLoading,publication,publicationError,licensesEnabled,navigate,
-    refreshReview:()=>setReviewRetry(n=>n+1),refreshPublication:()=>setPublicationRetry(n=>n+1),sourceSaveRefused:setSourceSaveNotice,sourceSaved:value=>{setSourceSaveNotice('');setDiscardNotice('');setSource(value.source);setSourceCurrentDraftId(value.current_draft_id);setFilesDirty(false);},
+    refreshReview:()=>setReviewRetry(n=>n+1),refreshPublication:()=>setPublicationRetry(n=>n+1),sourceSaveRefused:setSourceSaveNotice,sourceSaved:value=>{setSourceSaveNotice('');setDiscardOutcome(null);setSource(value.source);setSourceCurrentDraftId(value.current_draft_id);setFilesDirty(false);},
     approved:a=>setReview(r=>r?{...r,approval:a}:r),published:setPublication,
+    beginPublish:()=>{
+      if (publishPending.current || discardPending.current || discardUncertain) return;
+      publishPending.current=true;
+      setPublishing(true);
+      return ()=>{publishPending.current=false;setPublishing(false);};
+    },
     polishLock,polishBusy,setPolishBusy,polishPublication,polishNotice,setPolishNotice,listingDirty,
     openPublicationPolish:(item,manual)=>{
-      if ((!polishEnabled && !manual) || polishLock.current || pendingPolishAccept()) return;
+      if ((!polishEnabled && !manual) || discardPending.current || discardUncertain || polishLock.current || pendingPolishAccept()) return;
       if (listingDirty) { setDraftEditNotice(polishCopy.dirtyPublication); return; }
       setPolishPublication({item,workspaceDraftId:draft?.draft_id});
       navigate('listing');
@@ -307,6 +332,7 @@ export function GuidedListingFlow({connections, capabilities, view, navigate, ch
           <div className="border-t border-gray-100 pt-3">
             <button
               type="button"
+              ref={discardButton}
               disabled={discardBlocked}
               onClick={() => { setDiscardError(''); setDiscardTarget(draft?.draft_id ?? null); }}
               className="text-sm font-medium text-red-700 underline hover:text-red-800 disabled:opacity-50"
@@ -317,7 +343,7 @@ export function GuidedListingFlow({connections, capabilities, view, navigate, ch
         )}
         {canDiscardDraft && confirmDiscardOpen && (
           <div role="region" aria-label="Confirm discard private draft" aria-busy={discardingDraft} className="space-y-2 rounded-lg border border-red-200 bg-red-50 p-3 text-xs text-red-950">
-            <p className="font-semibold">Discard this unpublished private draft?</p>
+            <p ref={discardHeading} tabIndex={-1} className="font-semibold">Discard this unpublished private draft?</p>
             <p>
               Discarding removes this unpublished private draft, its file selection, and any unpublished review approval so you can start a fresh listing. Published listings are not affected.
             </p>
@@ -328,27 +354,30 @@ export function GuidedListingFlow({connections, capabilities, view, navigate, ch
                 onClick={() => void confirmDiscardDraft()}
                 className="rounded-md bg-red-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-red-800 disabled:opacity-50"
               >
-                {discardingDraft ? 'Discarding…' : 'Confirm discard'}
+                {discardingDraft ? 'Discarding…' : discardUncertain ? 'Retry discard' : 'Confirm discard'}
               </button>
               <button
                 type="button"
+                ref={keepDraftButton}
                 disabled={discardingDraft}
-                onClick={() => { setDiscardTarget(null); setDiscardError(''); }}
+                onClick={() => { restoreDiscardFocus.current = true; setDiscardTarget(null); setDiscardError(''); }}
                 className="rounded-md border border-gray-300 bg-white px-3 py-1.5 text-xs font-medium text-gray-800 hover:bg-gray-50 disabled:opacity-50"
               >
-                Keep draft
+                {discardUncertain ? 'Close confirmation' : 'Keep draft'}
               </button>
             </div>
           </div>
         )}
-        {discardError && <p role="alert" className="text-sm text-red-800">{discardError}</p>}
-        {discardNotice && <p role="status" className="text-sm text-green-900">{discardNotice}</p>}
+        {(discardError || discardUncertain) && <p role="alert" className="text-sm text-red-800">
+          {discardError}{discardUncertain && ' The discard outcome is unconfirmed. Retry discarding this draft to resume saving.'}
+        </p>}
+        {showDiscardNotice && <p ref={discardStatus} tabIndex={-1} role="status" className="text-sm text-green-900">Private draft discarded.</p>}
         {startError&&<p role="alert" className="text-sm text-red-800">{startError.message} <button disabled={startingListing} onClick={()=>void startAnotherListing(startError.draftId===(draft?.draft_id??null)?startError.recovery:undefined)} className="underline">Retry</button></p>}
         {readError&&<p role="alert" className="text-sm text-red-800">{readError} <button onClick={()=>setReadRetry(n=>n+1)} className="underline">Retry</button></p>}
       </div>
         {view==='review'&&reviewStatus&&<p role="status" className="text-sm text-gray-600">{reviewStatus}</p>}
         {view==='review'&&reviewError&&<p role="alert" className="text-sm text-red-800">{reviewError} {reviewNeedsFiles?<button onClick={()=>navigate('data')} className="min-h-11 underline">Choose files</button>:<button onClick={()=>setReviewRetry(n=>n+1)} className="min-h-11 underline">Retry review</button>}</p>}
-    </aside><fieldset disabled={startingListing || discardingDraft} aria-busy={startingListing || discardingDraft} className="min-w-0 space-y-6 border-0 p-0 xl:col-start-1 xl:row-start-1">
+    </aside><fieldset disabled={startingListing || discardingDraft || discardUncertain} aria-busy={startingListing || discardingDraft} className="min-w-0 space-y-6 border-0 p-0 xl:col-start-1 xl:row-start-1">
       {sourceSaveNotice&&<p role="alert" className="text-sm text-red-800">{sourceSaveNotice}</p>}
       {draftEditNotice && listingDirty && <p role="alert" className="text-sm text-amber-900">{draftEditNotice} {view !== 'listing' && <DescribeListingAction/>}</p>}
       {pendingAccept && view !== 'listing' && <p role="status" className="text-sm text-indigo-900">{polishCopy.acceptPendingElsewhere} <DescribeListingAction/></p>}

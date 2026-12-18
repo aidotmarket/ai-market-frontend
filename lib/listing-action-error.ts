@@ -102,7 +102,7 @@ export function discardListingDraftError(error: unknown): string {
   if (status === 503) {
     return 'Discarding drafts is temporarily unavailable. Try again shortly.';
   }
-  return "We couldn't discard this draft. Refresh and try again.";
+  return "We couldn't discard this draft. Try again.";
 }
 
 export function sampleAmendmentErrorCode(error: unknown): string | undefined {
