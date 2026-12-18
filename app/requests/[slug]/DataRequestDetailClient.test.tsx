@@ -10,7 +10,7 @@ import fixture from '@/tests/fixtures/buyer-request-anonymization-chunk1.json';
 import { resumeAuthContinuation } from '@/lib/aim-data-continuation';
 import { advanceAuthSessionOwner, authSessionOwner } from '@/lib/auth-session-owner';
 import { openCheckpoint } from '@/lib/continuity/checkpoint';
-import { RespondContinuity, type RespondAdmission } from '@/lib/continuity/respond';
+import { openRespondCheckpoint, RespondContinuity, type RespondAdmission } from '@/lib/continuity/respond';
 import type { DataRequestDetail, DataRequestResponse, RequestPublicationPreparation, User } from '@/types';
 import { AxiosError, AxiosHeaders } from 'axios';
 import DataRequestDetailClient from './DataRequestDetailClient';
@@ -769,6 +769,92 @@ describe('DataRequestDetailClient authenticated fallback loading', () => {
       return { request, grant, admission, authorization, mount, element, expire: () => { now = grant.expiresAt; } };
     }
 
+    function expectNoSubmission(admission: RespondAdmission) {
+      const restored = openRespondCheckpoint({ ...admission, operation: 'restore' }, seller.id, () => true);
+      if (restored.status !== 'ready') throw new Error(restored.status);
+      expect(restored.snapshot).not.toHaveProperty('confirmation');
+      expect(restored.snapshot).not.toHaveProperty('submission');
+      restored.checkpoint.release();
+    }
+
+    it.each(['empty', 'opened empty', 'edited'] as const)('shows a previously saved own quote with an %s checkpoint draft', async draft => {
+      const f = admitted();
+      const earlier = { ...savedQuote, request_id: requestId, responder_id: seller.id, client_response_id: crypto.randomUUID() };
+      const proposal = '  An independently edited proposal 🧪\n';
+      let sealed: string | null = null;
+      if (draft !== 'empty') {
+        const first = await f.mount();
+        fireEvent.click(screen.getByRole('button', { name: 'Respond' }));
+        if (draft === 'edited') {
+          edit('Proposal', proposal);
+          edit('Proposed Price (USD)', '00125.');
+          edit('Timeline', '  next week  ');
+        }
+        sealed = sessionStorage.getItem(slot);
+        first.unmount();
+      }
+
+      mocks.getDataRequestResponses.mockResolvedValue([earlier]);
+      const view = await f.mount(draft === 'empty' ? 'start' : 'restore');
+      expect(screen.getByText('Quote recorded')).toBeTruthy();
+      expect(screen.getByText(earlier.proposal)).toBeTruthy();
+      expect(screen.queryByRole('button', { name: 'Respond' })).toBeNull();
+      expect(screen.queryByRole('button', { name: 'Retry saving receipt' })).toBeNull();
+      expect(screen.getByText('0 responses')).toBeTruthy();
+      if (draft === 'edited') {
+        expect(screen.getByText(/Your draft is preserved and remains unsent/)).toBeTruthy();
+        expect(field('Proposal')).toHaveProperty('value', proposal);
+        expect(field('Proposed Price (USD)')).toHaveProperty('value', '00125.');
+        expect(field('Timeline')).toHaveProperty('value', '  next week  ');
+        expect(submit().disabled).toBe(true);
+        fireEvent.submit(submit().form!);
+      } else {
+        expect(screen.queryByRole('button', { name: 'Submit Response' })).toBeNull();
+      }
+      expect(mocks.submitDataRequestResponse).not.toHaveBeenCalled();
+      if (sealed) expect(sessionStorage.getItem(slot)).toBe(sealed);
+
+      view.unmount();
+      expectNoSubmission(f.admission);
+    });
+
+    it.each(['unavailable', 'revoked', 'account changed'] as const)('hides an earlier own quote when authority is %s', async loss => {
+      const f = admitted();
+      const earlier = { ...savedQuote, request_id: requestId, responder_id: seller.id };
+      mocks.getDataRequestResponses.mockResolvedValue([earlier]);
+      await f.mount();
+      expect(screen.getByText(earlier.proposal)).toBeTruthy();
+
+      await act(async () => {
+        if (loss === 'account changed') {
+          mocks.auth.user = { ...seller, id: 'supplier-2' };
+          advanceAuthSessionOwner(false);
+        } else {
+          f.authorization.mockReturnValue({ status: loss });
+          document.dispatchEvent(new Event('visibilitychange'));
+        }
+      });
+      expect(screen.queryByText(earlier.proposal)).toBeNull();
+      expect(screen.queryByText(earlier.id, { exact: false })).toBeNull();
+      expect(screen.getByText('Draft recovery is unavailable for this visit.')).toBeTruthy();
+      expect(screen.queryByRole('button', { name: 'Respond' })).toBeNull();
+      expect(mocks.submitDataRequestResponse).not.toHaveBeenCalled();
+    });
+
+    it('rechecks admission authority before displaying a late own quote read', async () => {
+      const f = admitted();
+      const read = deferred<DataRequestResponse[]>();
+      mocks.getDataRequestResponses.mockReturnValue(read.promise);
+      await f.mount();
+      expect(mocks.getDataRequestResponses).toHaveBeenCalledWith(requestId);
+      f.authorization.mockReturnValue({ status: 'unavailable' });
+      await act(async () => read.resolve([{ ...savedQuote, request_id: requestId, responder_id: seller.id }]));
+      expect(screen.queryByText(savedQuote.proposal)).toBeNull();
+      expect(screen.getByText('Draft recovery is unavailable for this visit.')).toBeTruthy();
+      expect(screen.queryByRole('button', { name: 'Respond' })).toBeNull();
+      expect(mocks.submitDataRequestResponse).not.toHaveBeenCalled();
+    });
+
     it('reopens an empty anonymous form and restores exact edits on same-tab replacement and eligible handoff', async () => {
       mocks.auth.user = null;
       mocks.auth.isAuthenticated = false;
@@ -891,6 +977,276 @@ describe('DataRequestDetailClient authenticated fallback loading', () => {
       expect(document.documentElement.outerHTML).not.toContain(original.client_response_id);
       expect(sessionStorage.getItem(slot)).not.toContain(original.client_response_id);
       await act(async () => lost.reject(new Error('Lost original acknowledgement')));
+    });
+
+    it.each(['POST', 'own read'] as const)('retries local receipt settlement after quota failure on %s confirmation', async source => {
+      const f = admitted();
+      const first = await f.mount();
+      fireEvent.click(screen.getByRole('button', { name: 'Respond' }));
+      fillQuote();
+      const pending = deferred<DataRequestResponse>();
+      mocks.submitDataRequestResponse.mockReturnValueOnce(pending.promise);
+      fireEvent.click(submit());
+      const exact = { ...keyedQuote(), request_id: requestId };
+      const dispatched = sessionStorage.getItem(slot);
+      const quota = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+        throw new DOMException('Storage quota reached', 'QuotaExceededError');
+      });
+      if (source === 'POST') {
+        await act(async () => pending.resolve(exact));
+      } else {
+        mocks.getDataRequestResponses.mockResolvedValueOnce([exact]);
+        await act(async () => pending.reject(new Error('Lost POST acknowledgement')));
+      }
+      expect(screen.getByText('Quote recorded')).toBeTruthy();
+      expect(screen.getByText(/checkpoint could not be updated/)).toBeTruthy();
+      expect(Boolean(screen.queryByText('1 response'))).toBe(source === 'POST');
+      expect(sessionStorage.getItem(slot)).toBe(dispatched);
+      expect(submit().disabled).toBe(true);
+      fireEvent.submit(submit().form!);
+      const readCount = mocks.getDataRequestResponses.mock.calls.length;
+      fireEvent.click(screen.getByRole('button', { name: 'Retry saving receipt' }));
+      expect(sessionStorage.getItem(slot)).toBe(dispatched);
+
+      quota.mockRestore();
+      if (source === 'own read') {
+        edit('Proposal', '  A separate unsent proposal 🧪\n');
+        edit('Proposed Price (USD)', '00125.');
+        edit('Timeline', '  later  ');
+      }
+      fireEvent.click(screen.getByRole('button', { name: 'Retry saving receipt' }));
+      expect(mocks.getDataRequestResponses).toHaveBeenCalledTimes(readCount);
+      expect(screen.queryByText(/checkpoint could not be updated/)).toBeNull();
+      expect(Boolean(screen.queryByText('1 response'))).toBe(source === 'POST');
+      expect(sessionStorage.getItem(slot)).not.toBe(dispatched);
+
+      first.unmount();
+      await f.mount('restore');
+      expect(screen.getByText('Quote recorded')).toBeTruthy();
+      if (source === 'POST') {
+        expect(screen.queryByRole('textbox', { name: 'Proposal' })).toBeNull();
+      } else {
+        expect(field('Proposal')).toHaveProperty('value', '  A separate unsent proposal 🧪\n');
+        expect(field('Proposed Price (USD)')).toHaveProperty('value', '00125.');
+        expect(field('Timeline')).toHaveProperty('value', '  later  ');
+      }
+      expect(mocks.submitDataRequestResponse).toHaveBeenCalledTimes(1);
+    });
+
+    it('acknowledges the exact sealed receipt when storage commits and then throws', async () => {
+      const f = admitted();
+      const first = await f.mount();
+      fireEvent.click(screen.getByRole('button', { name: 'Respond' }));
+      fillQuote();
+      const pending = deferred<DataRequestResponse>();
+      mocks.submitDataRequestResponse.mockReturnValueOnce(pending.promise);
+      fireEvent.click(submit());
+      edit('Proposed Price (USD)', '.');
+      const before = sessionStorage.getItem(slot);
+      const setItem = Storage.prototype.setItem;
+      const missedAck = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, key, value) {
+        setItem.call(this, key, value);
+        throw new Error('Lost storage acknowledgement');
+      });
+      await act(async () => pending.resolve({ ...keyedQuote(), request_id: requestId }));
+      expect(missedAck).toHaveBeenCalledTimes(1);
+      const sealed = sessionStorage.getItem(slot);
+      expect(sealed).not.toBe(before);
+      expect(screen.getByText('Quote recorded')).toBeTruthy();
+      expect(screen.queryByRole('button', { name: 'Retry saving receipt' })).toBeNull();
+      expect(field('Proposed Price (USD)')).toHaveProperty('value', '.');
+      missedAck.mockRestore();
+      act(() => window.dispatchEvent(new Event('pageshow')));
+      expect(screen.getByText('Quote recorded')).toBeTruthy();
+      first.unmount();
+      await f.mount('restore');
+      expect(sessionStorage.getItem(slot)).toBe(sealed);
+      expect(screen.getByText('Quote recorded')).toBeTruthy();
+      expect(field('Proposed Price (USD)')).toHaveProperty('value', '.');
+      expect(mocks.submitDataRequestResponse).toHaveBeenCalledTimes(1);
+    });
+
+    it.each(['unavailable', 'revoked'] as const)('suspends a pending local receipt when the admission is %s', async status => {
+      const f = admitted();
+      await f.mount();
+      fireEvent.click(screen.getByRole('button', { name: 'Respond' }));
+      fillQuote();
+      const pending = deferred<DataRequestResponse>();
+      mocks.submitDataRequestResponse.mockReturnValueOnce(pending.promise);
+      fireEvent.click(submit());
+      const sealed = sessionStorage.getItem(slot);
+      const storage = vi.spyOn(Storage.prototype, 'setItem').mockImplementationOnce(() => {
+        throw new DOMException('Storage quota reached', 'QuotaExceededError');
+      });
+      const exact = { ...keyedQuote(), request_id: requestId, proposal: 'The exact saved quote' };
+      await act(async () => pending.resolve(exact));
+      expect(screen.getByText('Quote recorded')).toBeTruthy();
+
+      f.authorization.mockReturnValue({ status });
+      fireEvent.click(screen.getByRole('button', { name: 'Retry saving receipt' }));
+      expect(screen.queryByText('Quote recorded')).toBeNull();
+      expect(screen.queryByText(exact.proposal)).toBeNull();
+      expect(screen.queryByText(exact.id, { exact: false })).toBeNull();
+      expect(screen.queryByRole('button', { name: 'Retry saving receipt' })).toBeNull();
+      expect(screen.queryByRole('button', { name: 'Submit Response' })).toBeNull();
+      const success = 'The submitted quote is saved. Draft recovery is unavailable for this visit.';
+      expect(screen.getByText(status === 'unavailable' ? success : 'Draft recovery is unavailable for this visit.')).toBeTruthy();
+      expect(storage).toHaveBeenCalledTimes(1);
+      expect(sessionStorage.getItem(slot)).toBe(status === 'unavailable' ? sealed : null);
+      expect(mocks.submitDataRequestResponse).toHaveBeenCalledTimes(1);
+
+      if (status === 'unavailable') {
+        await act(async () => {
+          mocks.auth.user = { ...seller, id: 'supplier-2' };
+          advanceAuthSessionOwner(false);
+        });
+        expect(screen.queryByText(success)).toBeNull();
+        expect(screen.queryByText(exact.proposal)).toBeNull();
+      }
+    });
+
+    it('shows the saved quote on a new admission after a pending receipt expires', async () => {
+      const f = admitted();
+      const first = await f.mount();
+      fireEvent.click(screen.getByRole('button', { name: 'Respond' }));
+      fillQuote();
+      const pending = deferred<DataRequestResponse>();
+      mocks.submitDataRequestResponse.mockReturnValueOnce(pending.promise);
+      fireEvent.click(submit());
+      const exact = { ...keyedQuote(), request_id: requestId, proposal: 'The quote saved before expiry' };
+      const quota = vi.spyOn(Storage.prototype, 'setItem').mockImplementationOnce(() => {
+        throw new DOMException('Storage quota reached', 'QuotaExceededError');
+      });
+      await act(async () => pending.resolve(exact));
+      expect(screen.getByRole('button', { name: 'Retry saving receipt' })).toBeTruthy();
+      f.expire();
+      act(() => document.dispatchEvent(new Event('visibilitychange')));
+      expect(sessionStorage.getItem(slot)).toBeNull();
+      expect(screen.queryByText(exact.proposal)).toBeNull();
+      quota.mockRestore();
+      first.unmount();
+
+      mocks.getDataRequestResponses.mockResolvedValue([exact]);
+      const expired = await f.mount('restore');
+      expect(screen.queryByText(exact.proposal)).toBeNull();
+      expired.unmount();
+
+      const next = admitted();
+      next.grant.scope.flowId = 'next-respond-admission';
+      const nextView = await next.mount();
+      expect(screen.getByText('Quote recorded')).toBeTruthy();
+      expect(screen.getByText(exact.proposal)).toBeTruthy();
+      expect(screen.queryByRole('button', { name: 'Respond' })).toBeNull();
+      expect(screen.queryByRole('button', { name: 'Retry saving receipt' })).toBeNull();
+      expect(mocks.submitDataRequestResponse).toHaveBeenCalledTimes(1);
+      nextView.unmount();
+      expectNoSubmission(next.admission);
+    });
+
+    it('leaves the count unchanged when a committed receipt cannot be read back on the live handle', async () => {
+      const f = admitted();
+      const first = await f.mount();
+      fireEvent.click(screen.getByRole('button', { name: 'Respond' }));
+      fillQuote();
+      const pending = deferred<DataRequestResponse>();
+      mocks.submitDataRequestResponse.mockReturnValueOnce(pending.promise);
+      fireEvent.click(submit());
+      const exact = { ...keyedQuote(), request_id: requestId, proposal: 'A saved synthetic quote' };
+      const setItem = Storage.prototype.setItem;
+      const getItem = vi.spyOn(Storage.prototype, 'getItem');
+      const missedAck = vi.spyOn(Storage.prototype, 'setItem').mockImplementationOnce(function (this: Storage, key, value) {
+        setItem.call(this, key, value);
+        getItem.mockImplementationOnce(() => { throw new Error('Storage readback failed'); });
+        throw new Error('Lost storage acknowledgement');
+      });
+      await act(async () => pending.resolve(exact));
+      expect(screen.getByText('The submitted quote is saved. Draft recovery is unavailable for this visit.')).toBeTruthy();
+      expect(screen.getByText('0 responses')).toBeTruthy();
+      expect(screen.queryByText(exact.proposal)).toBeNull();
+      expect(screen.queryByRole('button', { name: 'Retry saving receipt' })).toBeNull();
+      getItem.mockRestore();
+      missedAck.mockRestore();
+      first.unmount();
+
+      mocks.getDataRequestResponses.mockResolvedValue([exact]);
+      await f.mount('restore');
+      expect(screen.getByText(exact.proposal)).toBeTruthy();
+      expect(screen.queryByRole('button', { name: 'Retry saving receipt' })).toBeNull();
+      expect(mocks.submitDataRequestResponse).toHaveBeenCalledTimes(1);
+    });
+
+    it('uses the exact own response to settle after remount with an unresolved local receipt', async () => {
+      const f = admitted();
+      const first = await f.mount();
+      fireEvent.click(screen.getByRole('button', { name: 'Respond' }));
+      fillQuote();
+      const pending = deferred<DataRequestResponse>();
+      mocks.submitDataRequestResponse.mockReturnValueOnce(pending.promise);
+      fireEvent.click(submit());
+      edit('Proposed Price (USD)', '125.');
+      edit('Timeline', '  later  ');
+      const exact = { ...keyedQuote(), request_id: requestId };
+      const sealed = sessionStorage.getItem(slot);
+      const quota = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+        throw new DOMException('Storage quota reached', 'QuotaExceededError');
+      });
+      await act(async () => pending.resolve(exact));
+      expect(screen.getByText('Quote recorded')).toBeTruthy();
+      first.unmount();
+      quota.mockRestore();
+
+      mocks.getDataRequestResponses.mockRejectedValue(new Error('Read failed'));
+      const restored = await f.mount('restore');
+      expect(screen.queryByText('Quote recorded')).toBeNull();
+      expect(submit().disabled).toBe(true);
+      expect(sessionStorage.getItem(slot)).toBe(sealed);
+      const check = () => fireEvent.click(screen.getByRole('button', { name: 'Check saved quotes' }));
+      mocks.getDataRequestResponses.mockResolvedValue([{ ...exact, client_response_id: crypto.randomUUID() }]);
+      await act(async () => { check(); });
+      expect(screen.queryByText('Quote recorded')).toBeNull();
+      expect(screen.getByText('A saved quote already exists for this request.')).toBeTruthy();
+      expect(sessionStorage.getItem(slot)).toBe(sealed);
+      expect(submit().disabled).toBe(true);
+
+      mocks.getDataRequestResponses.mockResolvedValue([exact]);
+      await act(async () => { check(); });
+      expect(screen.getByText('Quote recorded')).toBeTruthy();
+      expect(sessionStorage.getItem(slot)).not.toBe(sealed);
+      expect(field('Proposed Price (USD)')).toHaveProperty('value', '125.');
+      expect(field('Timeline')).toHaveProperty('value', '  later  ');
+      fireEvent.submit(submit().form!);
+      expect(mocks.submitDataRequestResponse).toHaveBeenCalledTimes(1);
+      restored.unmount();
+    });
+
+    it.each(['same seller with stale owner', 'different seller'] as const)('rejects late receipt readback for a %s', async account => {
+      const f = admitted();
+      const first = await f.mount();
+      fireEvent.click(screen.getByRole('button', { name: 'Respond' }));
+      fillQuote();
+      mocks.submitDataRequestResponse.mockRejectedValueOnce(new Error('Lost POST acknowledgement'));
+      await act(async () => { fireEvent.click(submit()); });
+      first.unmount();
+
+      const restored = await f.mount('restore');
+      const saved = deferred<DataRequestResponse[]>();
+      mocks.getDataRequestResponses.mockReturnValueOnce(saved.promise);
+      fireEvent.click(screen.getByRole('button', { name: 'Check saved quotes' }));
+      const sealed = sessionStorage.getItem(slot);
+      const exact = { ...keyedQuote(), request_id: requestId, responder_id: seller.id };
+      await act(async () => {
+        if (account === 'different seller') {
+          mocks.auth.user = { ...seller, id: 'supplier-2' };
+          f.grant.accountId = mocks.auth.user.id;
+        }
+        advanceAuthSessionOwner(false);
+        saved.resolve([exact]);
+      });
+      expect(screen.queryByText('Quote recorded')).toBeNull();
+      expect(screen.queryByRole('button', { name: 'Retry saving receipt' })).toBeNull();
+      expect(sessionStorage.getItem(slot)).toBe(sealed);
+      expect(mocks.submitDataRequestResponse).toHaveBeenCalledTimes(1);
+      restored.unmount();
     });
 
     it.each([
@@ -1094,8 +1450,9 @@ describe('DataRequestDetailClient authenticated fallback loading', () => {
       await act(async () => { fireEvent.click(submit()); });
       const original = mocks.submitDataRequestResponse.mock.calls[0][1];
       view.unmount();
+      const exact = { ...keyedQuote(), request_id: requestId, proposal: 'The exact conflicting quote' };
       if (outcome === 'conflict') {
-        mocks.getDataRequestResponses.mockResolvedValue([{ ...keyedQuote(), request_id: requestId }]);
+        mocks.getDataRequestResponses.mockResolvedValue([exact]);
       }
       await f.mount('restore');
       expect(field('Proposal')).toHaveProperty('value', original.proposal);
@@ -1103,6 +1460,14 @@ describe('DataRequestDetailClient authenticated fallback loading', () => {
       expect(mocks.submitDataRequestResponse).toHaveBeenCalledTimes(1);
       edit('Proposal', 'A corrected synthetic quote with more detail');
       if (outcome === 'conflict') {
+        expect(screen.getByText(exact.proposal)).toBeTruthy();
+        const unrelated = { ...exact, client_response_id: crypto.randomUUID(), proposal: 'A quote with an unrelated key' };
+        mocks.getDataRequestResponses.mockResolvedValue([unrelated]);
+        await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Check saved quotes' })); });
+        expect(screen.getByText(exact.proposal)).toBeTruthy();
+        expect(screen.queryByText(unrelated.proposal)).toBeNull();
+        expect(screen.queryByText('Quote recorded')).toBeNull();
+        expect(screen.getByText('0 responses')).toBeTruthy();
         expect(submit().disabled).toBe(true);
         fireEvent.submit(submit().form!);
         expect(mocks.submitDataRequestResponse).toHaveBeenCalledTimes(1);
