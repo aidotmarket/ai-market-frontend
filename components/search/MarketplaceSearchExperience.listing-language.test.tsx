@@ -278,7 +278,7 @@ const reviewed = {
   inventory_version: 'public-surface-inventory-v2',
   public_fields: {
     title: 'Reviewed retail archive', description: 'Approved coverage', category: 'finance',
-    price: '180.00', tags: 'retail, sales, , retail, history, fourth', formats_available: ['json', 'parquet'],
+    price: '180.00', tags: 'retail, sales, , retail, history, fourth, hidden tag', formats_available: ['json', 'parquet'],
   },
   rendered_html: '<p>Approved coverage</p>', render_hash: 'fixture',
 } satisfies ReviewedCatalogListing;
@@ -315,10 +315,10 @@ it.each([
   expect(screen.queryByText('Counts reflect loaded results only')).toBeNull();
   const card = screen.getByRole('link', { name: /Reviewed retail archive \$180\.00/ });
   expect(card.getAttribute('href')).toBe('/listings/reviewed');
-  for (const chip of ['retail', 'sales', 'history', 'json', 'parquet']) {
+  for (const chip of ['retail', 'sales', 'history', 'fourth', '+1', 'json', 'parquet']) {
     expect(within(card).getByText(chip)).toBeTruthy();
   }
-  expect(within(card).queryByText('fourth')).toBeNull();
+  expect(within(card).queryByText('hidden tag')).toBeNull();
   expect(screen.getAllByRole('heading', { level: 3 }).map(node => node.textContent)).toEqual([
     'Reviewed retail archive', 'Retail data',
   ]);

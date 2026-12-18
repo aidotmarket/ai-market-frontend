@@ -1474,6 +1474,19 @@ it.each([undefined,null,'<script>bad</script>'])('renders escaped pre-wrap buyer
   expect(description?.querySelector('script, strong')).toBeNull();
 });
 
+it('keeps all listing detail tags in single-line pills with their full titles', async () => {
+  fetchPublicListing.mockReset(); fetchListingVersions.mockReset();
+  const oversizedTag = 'Glucose outcomes for Type 2 diabetes\n'.repeat(4).trim();
+  const tags = [oversizedTag, 'second', 'third', 'fourth', 'fifth'];
+  const buyer = document.createElement('div');
+  buyer.innerHTML = await renderPage(makeListing({ tags }));
+  for (const tag of tags) {
+    const pill = [...buyer.querySelectorAll('span[title]')].find(element => element.getAttribute('title') === tag);
+    expect(pill?.textContent).toBe(tag);
+    expect(Array.from(pill?.classList ?? [])).toEqual(expect.arrayContaining(['whitespace-nowrap', 'truncate', 'max-w-[200px]']));
+  }
+});
+
 it('renders human category labels for primary, secondary and unknown categories', async () => {
   fetchPublicListing.mockReset(); fetchListingVersions.mockReset();
   document.body.innerHTML = await renderPage(makeListing({

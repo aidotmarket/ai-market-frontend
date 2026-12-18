@@ -1,9 +1,71 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import SellerListingEditor from './SellerListingEditor';
 import { AxiosError } from 'axios';
 afterEach(cleanup);
+
+describe('Seller Workspace tags', () => {
+  const paste = (input: HTMLElement, text: string) => {
+    fireEvent.paste(input, { clipboardData: { getData: () => text } });
+  };
+
+  it('creates removable chips from typing and pasting, then saves unique trimmed tags', async () => {
+    const onSave = vi.fn().mockResolvedValue(undefined);
+    render(<SellerListingEditor onSave={onSave} />);
+    const input = screen.getByLabelText('Tags');
+    paste(input, ' GLP-1 receptors\r\n Diabetes Mellitus, Type 2;  ; glp-1 RECEPTORS\n Outcomes ');
+    fireEvent.change(input, { target: { value: 'Obesity;' } });
+    fireEvent.change(input, { target: { value: 'Longitudinal data' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    fireEvent.click(screen.getByRole('button', { name: 'Remove tag Outcomes' }));
+
+    const chips = within(screen.getByRole('list', { name: 'Listing tags' })).getAllByRole('listitem');
+    expect(chips.map(chip => chip.querySelector('[title]')?.textContent)).toEqual([
+      'GLP-1 receptors', 'Diabetes Mellitus', 'Type 2', 'Obesity', 'Longitudinal data',
+    ]);
+
+    fireEvent.change(input, { target: { value: ' Final tag ' } });
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Save private draft' })));
+    expect(onSave).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      tags: 'GLP-1 receptors, Diabetes Mellitus, Type 2, Obesity, Longitudinal data, Final tag',
+    }), undefined);
+  });
+
+  it('blocks Save and Review for overlong tags and accepts exactly 40 characters', async () => {
+    const onSave = vi.fn().mockResolvedValue(undefined);
+    const onNext = vi.fn();
+    const maxLengthTag = 'a'.repeat(40);
+    const pastedOverlong = 'b'.repeat(41);
+    const oldOverlong = 'Legacy keyword '.repeat(6).trim();
+    render(<SellerListingEditor onSave={onSave} onNext={onNext} initialContent={{
+      title: 'Listing', description: '', category: '', tags: oldOverlong, price: '', license: '', brief: '',
+    }} />);
+    const input = screen.getByLabelText('Tags');
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Next: Review →' }).disabled).toBe(true);
+    expect(screen.getByText('Tags can be up to 40 characters — split long phrases into separate tags')).toBeTruthy();
+
+    paste(input, `${maxLengthTag};${pastedOverlong}`);
+    const save = screen.getByRole<HTMLButtonElement>('button', { name: 'Save private draft' });
+    const next = screen.getByRole<HTMLButtonElement>('button', { name: 'Next: Review →' });
+    expect(input.getAttribute('aria-invalid')).toBe('true');
+    expect(save.disabled).toBe(true);
+    fireEvent.click(save);
+    fireEvent.click(next);
+    expect(onSave).not.toHaveBeenCalled();
+    expect(onNext).not.toHaveBeenCalled();
+
+    for (const tag of [oldOverlong, pastedOverlong]) fireEvent.click(screen.getByRole('button', { name: `Remove tag ${tag}` }));
+    fireEvent.change(input, { target: { value: 'c'.repeat(41) } });
+    expect(save.disabled).toBe(true);
+    expect(next.disabled).toBe(true);
+    fireEvent.change(input, { target: { value: '' } });
+    expect(input.getAttribute('aria-invalid')).toBe('false');
+    await act(async () => fireEvent.click(next));
+    expect(onSave).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ tags: maxLengthTag }), undefined);
+    expect(onNext).toHaveBeenCalledOnce();
+  });
+});
 
 it('uses allAI casing throughout the listing assistant text and accessible labels', () => {
   render(<SellerListingEditor assistant={vi.fn()} />);
@@ -196,7 +258,8 @@ describe('allAI seller listing review', () => {
     expect((screen.getByLabelText('Title') as HTMLInputElement).value).toBe('');
     fireEvent.click(screen.getByRole('button', { name: 'Use all allAI suggestions' }));
     expect((screen.getByLabelText('Title') as HTMLInputElement).value).toBe('Regional retail sales');
-    expect((screen.getByLabelText('Tags') as HTMLInputElement).value).toBe('retail, sales, regions');
+    const chips = within(screen.getByRole('list', { name: 'Listing tags' }));
+    for (const tag of ['retail', 'sales', 'regions']) expect(chips.getByText(tag)).toBeTruthy();
     expect((screen.getByLabelText('Your price (USD)') as HTMLInputElement).value).toBe('');
     expect(assistant.mock.calls[0][0]).not.toHaveProperty('price');
   });

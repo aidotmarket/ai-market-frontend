@@ -378,9 +378,9 @@ export default function EditListingPage() {
             {data.tags.length > 0 && (
               <div className="flex flex-wrap gap-2">
                 {data.tags.map((tag, idx) => (
-                  <span key={idx} className="inline-flex items-center gap-1 rounded-full bg-[#E8EAF6] px-3 py-1 text-xs font-medium text-[#3F51B5]">
-                    {tag}
-                    <button type="button" onClick={() => removeTag(idx)} className="text-blue-500 hover:text-[#3F51B5]">&times;</button>
+                  <span key={idx} className="inline-flex min-w-0 max-w-[200px] items-center gap-1 rounded-full bg-[#E8EAF6] px-3 py-1 text-xs font-medium text-[#3F51B5]">
+                    <span title={tag} className="truncate whitespace-nowrap">{tag}</span>
+                    <button type="button" aria-label={`Remove tag ${tag}`} onClick={() => removeTag(idx)} className="shrink-0 text-blue-500 hover:text-[#3F51B5]">&times;</button>
                   </span>
                 ))}
               </div>

@@ -14,8 +14,20 @@ describe('MarketplaceListingCard', () => {
     id: browseItem.id, slug: browseItem.slug, title: browseItem.title,
     description: markdownDescription, short_description: conflictingShortDescription,
     category: browseItem.category, price: browseItem.price, privacy_score: null,
-    data_format: 'csv', source_row_count: 10, tags: [],
+    compliance_status: null, data_format: 'csv', source_row_count: 10, tags: [],
   };
+
+  it('truncates oversized legacy tag pills and shows the remaining tag count', () => {
+    const oversizedTag = 'Glucose outcomes for Type 2 diabetes\n'.repeat(4).trim();
+    const tags = [oversizedTag, 'second', 'third', 'fourth', 'fifth', 'sixth'];
+    const html = renderToStaticMarkup(<MarketplaceListingCard listing={{ ...searchItem, tags, price: 42 }} />);
+    const pill = html.match(/<span title="Glucose outcomes[^"]*" class="([^"]*)">/)?.[1].split(' ');
+    expect(pill).toEqual(expect.arrayContaining(['whitespace-nowrap', 'truncate', 'max-w-[200px]']));
+    expect(html).toContain(`title="${oversizedTag}"`);
+    for (const tag of tags.slice(1, 4)) expect(html).toContain(`title="${tag}"`);
+    for (const tag of tags.slice(4)) expect(html).not.toContain(tag);
+    expect(html).toMatch(/title="2 more tags"[^>]*>\+2<\/span>/);
+  });
 
   it('links to the dataset with touch handling and a hover-only lift', async () => {
     const listing: ListingListItem = await Response.json({ ...browseItem, category: 'consumer-retail' }).json();
