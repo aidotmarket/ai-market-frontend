@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+// @vitest-environment-options {"url":"https://market.example.test/"}
 
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -37,6 +38,21 @@ vi.mock('@/api/auth', async (importOriginal) => ({ ...await importOriginal<typeo
 vi.mock('@/api/company-authenticator', async original => ({ ...await original<typeof import('@/api/company-authenticator')>(), setupCompanyAuthenticator: authApi.companySetup, verifyCompanyAuthenticator: authApi.companyVerify, recoverCompanyAuthenticator: authApi.companyRecover }));
 vi.mock('@/api/capabilities', () => capabilitiesApi);
 vi.mock('@/api/connector-oauth', () => ({ getConnectorStatus: vi.fn(), getConnectorGrants: vi.fn(), revokeConnectorGrant: vi.fn() }));
+vi.mock('@/api/pending-actions', async original => ({
+  ...await original<typeof import('@/api/pending-actions')>(),
+  getSellerCapability: async () => null,
+}));
+vi.mock('@/api/connector-seller-settings', async original => {
+  const settings = await original<typeof import('@/api/connector-seller-settings')>();
+  return {
+    ...settings,
+    nativeClient: {
+      ...settings.nativeClient,
+      get: async () => ({ status: 200, data: { seller: false, bulk: false, floors: false } }),
+    },
+    readAuthority: async () => ({ version: 0, enabled: false, limits: null, utc_day: '2026-07-01', usage: [] }),
+  };
+});
 vi.mock('@/components/Toast', () => ({
   useToast: () => ({ toast }),
 }));

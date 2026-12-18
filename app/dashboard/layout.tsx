@@ -16,6 +16,7 @@ import {
   isAWSConnectionAvailable,
 } from '@/api/sellerWorkspace';
 import SellerSetupProgressBar from '@/components/onboarding/SellerSetupProgressBar';
+import { RespondSettingsDeparture, useRespondSetupReturn } from '@/components/onboarding/RespondSetupReturn';
 import { gatewayErrorCode } from '@/api/gatewayDelivery';
 import { listSellerGateways } from '@/api/sellerGateways';
 
@@ -39,6 +40,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
   const { user, token, isAuthenticated, isLoading, hydrated } = useAuthStore();
   const router = useRouter();
   const pathname = usePathname();
+  const { returnControl, notice, openSettings } = useRespondSetupReturn(pathname);
   const owner = user?.id;
   const request = useRef(0);
   const [snapshot, setSnapshot] = useState<CapabilitySnapshot | null>(null);
@@ -269,17 +271,21 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
         </nav>
       </aside>
 
-      {/* Main content */}
-      <main className="flex-1 flex flex-col min-w-0 overflow-hidden">
-        <div className="flex-1 overflow-y-auto p-4 sm:p-6 lg:p-8">
-          <div className="max-w-6xl mx-auto">
-            <SellerWorkspaceCrashAccess.Provider value={getCrashProof}>
-              {children}
-            </SellerWorkspaceCrashAccess.Provider>
+      <RespondSettingsDeparture.Provider value={openSettings}>
+        {/* Main content */}
+        <main className="flex-1 flex flex-col min-w-0 overflow-hidden">
+          <div className="flex-1 overflow-y-auto p-4 sm:p-6 lg:p-8">
+            <div className="max-w-6xl mx-auto">
+              <SellerWorkspaceCrashAccess.Provider value={getCrashProof}>
+                {returnControl}
+                {children}
+              </SellerWorkspaceCrashAccess.Provider>
+            </div>
           </div>
-        </div>
-      </main>
-      {!usesBuyerActivityContext && isSeller && <SellerSetupProgressBar />}
+        </main>
+        {!usesBuyerActivityContext && isSeller && <SellerSetupProgressBar />}
+        {notice}
+      </RespondSettingsDeparture.Provider>
     </div>
   );
 }
