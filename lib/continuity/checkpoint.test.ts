@@ -977,6 +977,58 @@ describe('sealed continuity checkpoint', () => {
       });
     });
 
+    it.each(['withdrawal', 'revocation', 'binding advance', 'release', 'replacement'] as const)(
+      'fences %s during expiry ownership retrieval', transition => {
+        const f = fixture(scope);
+        f.grant.accountId = 'account-a';
+        const old = ready(f.open());
+        const latest = accept(old, edit);
+        const [slot, sealed] = [...f.entries][0];
+        const rotatedGrant = { ...f.grant, sessionGeneration: 'rotated', minimumRevision: latest.revision };
+        const get = f.storage.getItem.getMockImplementation()!;
+        let currentTime = startedAt + hour - 1;
+        const current = ready(openCheckpoint({
+          ...f.options,
+          now: () => currentTime,
+          authorization: transition === 'binding advance' ? () => rotatedGrant : f.authorization,
+        }, 'restore', credential, key));
+        f.setTime(startedAt + hour);
+        let replacement: typeof latest | undefined;
+        f.storage.getItem.mockImplementationOnce(item => {
+          const raw = get(item);
+          switch (transition) {
+            case 'withdrawal': f.authorization.mockReturnValue({ status: 'unavailable' }); break;
+            case 'revocation': f.authorization.mockReturnValue({ status: 'revoked' }); break;
+            case 'binding advance': f.authorization.mockReturnValue(rotatedGrant); break;
+            case 'release': old.release(); break;
+            case 'replacement': replacement = accept(current, laterEdit); break;
+          }
+          return raw;
+        });
+
+        const expired = { status: 'expired', cleanupPending: false };
+        expect(old.read()).toEqual(transition === 'revocation' ? { ...expired, status: 'revoked' }
+          : transition === 'release' ? { status: 'unavailable' }
+          : { ...expired, cleanupPending: transition === 'replacement' });
+        if (transition === 'binding advance' || transition === 'replacement') {
+          expect(old.read()).toEqual(expired);
+          expect(f.storage.removeItem).not.toHaveBeenCalled();
+          if (transition === 'binding advance') expect(f.entries.get(slot)).toBe(sealed);
+          currentTime = startedAt + hour;
+          expect(current.read()).toEqual({ ...expired, unsentDraft: (replacement ?? latest).draft });
+          expect(f.entries.size).toBe(0);
+        } else if (transition === 'release') {
+          expect(f.entries.get(slot)).toBe(sealed);
+          expect(old.read()).toEqual({ status: 'unavailable' });
+        } else {
+          expect(f.entries.size).toBe(0);
+          f.authorization.mockReturnValue(f.grant);
+          expect(old.read()).toEqual(transition === 'revocation' ? { ...expired, status: 'revoked' }
+            : { ...expired, unsentDraft: latest.draft });
+        }
+      },
+    );
+
     it.each(['read first', 'discard first'])('keeps failed expiry cleanup through discard (%s)', order => {
       const f = fixture(scope);
       const cp = ready(f.open());

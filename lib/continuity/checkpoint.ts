@@ -388,17 +388,20 @@ export function openCheckpoint(
     dropSnapshot();
   }
 
-  function discardOwnedCopy(retainLiveDraft = false): boolean {
-    if (stored === null && unsentDraft === undefined) return false;
-    let raw: string | null;
+  function retrieveForCleanup(): string | null | undefined {
     try {
-      raw = storage.getItem(slot);
+      return storage.getItem(slot);
     } catch {
+      return undefined;
+    }
+  }
+
+  function removeOwnedCopy(raw: string | null | undefined): boolean {
+    if (raw === undefined) {
       unsentDraft = undefined;
       return stored !== null;
     }
     if (stored !== null && raw === stored) {
-      if (retainLiveDraft && snapshot) unsentDraft = snapshot.draft;
       try {
         mutateSlot(slot, () => storage.removeItem(slot));
       } catch {
@@ -409,6 +412,10 @@ export function openCheckpoint(
     }
     stored = null;
     return false;
+  }
+
+  function discardOwnedCopy(): boolean {
+    return stored !== null && removeOwnedCopy(retrieveForCleanup());
   }
 
   function cleanupRevokedCopy(): boolean {
@@ -431,16 +438,39 @@ export function openCheckpoint(
     return discardOwnedCopy();
   }
 
-  function expire(authorized: boolean): Extract<ReadResult, { status: 'expired' | 'revoked' }> {
-    if (discardRequested || revision < minimumRevision) unsentDraft = undefined;
-    // A stale revision must leave the current handle's sealed copy available
-    // for that handle to verify and retire at the cutoff.
-    const cleanupPending = discardOwnedCopy(!discardRequested && revision >= minimumRevision);
-    retire('expired');
-    if (discardRequested) return { status: 'revoked', cleanupPending };
-    return authorized && unsentDraft !== undefined
-      ? { status: 'expired', unsentDraft: structuredClone(unsentDraft), cleanupPending }
-      : { status: 'expired', cleanupPending };
+  function expire(authorized: boolean): Exclude<ReadResult, { status: 'active' }> {
+    if (stored === null && unsentDraft === undefined) {
+      retire('expired');
+      return { status: discardRequested ? 'revoked' : 'expired', cleanupPending: false };
+    }
+
+    return observeSlot(slot, changed => {
+      const expected = stored;
+      const raw = retrieveForCleanup();
+      const retiredDuringRetrieval = retiredResult();
+      if (retiredDuringRetrieval) return retiredDuringRetrieval;
+      const decision = current();
+      const retiredDuringAuthorization = retiredResult();
+      if (retiredDuringAuthorization) return retiredDuringAuthorization;
+      const refreshed = checkAuthorization(decision);
+      if (refreshed === 'revoked') return { status: 'revoked', cleanupPending: cleanupRevokedCopy() };
+
+      // Supersession clears ownership in checkAuthorization. A reentrant
+      // mutation also invalidates the bytes returned by this retrieval.
+      const owned = changed() || stored !== expected ? undefined : raw;
+      if (!discardRequested && stored !== null && owned === stored && snapshot) unsentDraft = snapshot.draft;
+      retire('expired');
+      if (discardRequested && !refreshed && decision.status !== 'expired') {
+        return { status: 'revoked', cleanupPending: stored !== null };
+      }
+      const cleanupPending = removeOwnedCopy(owned);
+      const retiredDuringRemoval = retiredResult();
+      if (retiredDuringRemoval) return retiredDuringRemoval;
+      if (discardRequested) return { status: 'revoked', cleanupPending };
+      return authorized && refreshed && unsentDraft !== undefined
+        ? { status: 'expired', unsentDraft: { ...unsentDraft }, cleanupPending }
+        : { status: 'expired', cleanupPending };
+    });
   }
 
   function retiredResult(): Exclude<ReadResult, { status: 'active' }> | undefined {
@@ -449,6 +479,32 @@ export function openCheckpoint(
     if (discardRequested && stored === null && (retirement === 'discarded' || retirement === 'expired')) {
       return { status: 'revoked', cleanupPending: false };
     }
+  }
+
+  function checkAuthorization(decision: Authorization): boolean | 'revoked' {
+    const matching = decision.status === 'active' && scopeMatches(scope, decision.scope)
+      && decision.credential === credential && decision.startedAt === initialGrant.startedAt;
+    if (decision.status === 'revoked' || (matching
+      && initialGrant.accountId !== null && decision.accountId !== initialGrant.accountId)) {
+      revocationNeedsLookup = true;
+      retire('revoked');
+      return 'revoked';
+    }
+    if (decision.status !== 'active') return false;
+    if (!matching) {
+      retire('conflict');
+      return false;
+    }
+    if (!validGrant(decision, scope, credential)) return false;
+    deadline = Math.min(deadline, grantDeadline(decision));
+    minimumRevision = Math.max(minimumRevision, decision.minimumRevision);
+    if (decision.accountId !== initialGrant.accountId
+      || decision.sessionGeneration !== initialGrant.sessionGeneration
+      || revision < minimumRevision) {
+      retire('conflict');
+      return false;
+    }
+    return true;
   }
 
   function check(): Exclude<ReadResult, { status: 'active' }> | { status: 'active' } {
@@ -461,23 +517,8 @@ export function openCheckpoint(
     const decision = current();
     const retiredDuringAuthorization = retiredResult();
     if (retiredDuringAuthorization) return retiredDuringAuthorization;
-    const matching = decision.status === 'active' && scopeMatches(scope, decision.scope)
-      && decision.credential === credential && decision.startedAt === initialGrant.startedAt;
-    if (decision.status === 'revoked' || (decision.status === 'active' && matching
-      && initialGrant.accountId !== null && decision.accountId !== initialGrant.accountId)) {
-      revocationNeedsLookup = true;
-      retire('revoked');
-      return { status: 'revoked', cleanupPending: cleanupRevokedCopy() };
-    }
-    if (decision.status === 'active' && !matching) retire('conflict');
-    const authorized = decision.status === 'active' && matching && validGrant(decision, scope, credential);
-    if (authorized) {
-      deadline = Math.min(deadline, grantDeadline(decision));
-      minimumRevision = Math.max(minimumRevision, decision.minimumRevision);
-      if (decision.accountId !== initialGrant.accountId
-        || decision.sessionGeneration !== initialGrant.sessionGeneration
-        || revision < minimumRevision) retire('conflict');
-    }
+    const authorized = checkAuthorization(decision);
+    if (authorized === 'revoked') return { status: 'revoked', cleanupPending: cleanupRevokedCopy() };
     if (discardRequested && !authorized && decision.status !== 'expired'
       && (retirement === 'discarded' || retirement === 'expired')) {
       // A retry can wait for binding confirmation when revalidation is unresolved.
