@@ -3,7 +3,9 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ComponentProps } from 'react';
+import { AxiosError } from 'axios';
 import type { CapabilityReadiness, CapabilitySetResponse, CapabilityStatus, CapabilityStep } from '@/api/capabilities';
+import DashboardLayout from '@/app/dashboard/layout';
 import DashboardOverview from '@/app/dashboard/page';
 import SettingsPage from '@/app/dashboard/settings/page';
 import { advanceAuthSessionOwner, authSessionOwner } from '@/lib/auth-session-owner';
@@ -47,6 +49,7 @@ vi.mock('@/api/data-requests', async original => ({
 vi.mock('@/api/connect', async original => ({
   ...await original<typeof import('@/api/connect')>(), getConnectOnboarding: api.getConnectOnboarding,
 }));
+vi.mock('@/api/sellerGateways', () => ({ listSellerGateways: async () => [] }));
 vi.mock('@/api/orders', () => ({ getMyOrders: api.getMyOrders }));
 vi.mock('@/api/auth', async original => ({
   ...await original<typeof import('@/api/auth')>(), getMe: api.getMe, setup2FA: api.setup2FA,
@@ -98,6 +101,7 @@ const realRefreshAuth = useAuthStore.getState().refreshAuth;
 const button = (name: string) => screen.getByRole<HTMLButtonElement>('button', { name });
 const setupButton = () => button('Open seller setup');
 const returnLabel = 'Return to your response draft';
+const ordinaryLabel = 'Continue setup without draft return';
 const edit = (name: string, value: string) => fireEvent.change(screen.getByRole('textbox', { name }), { target: { value } });
 
 function deferredReadiness() {
@@ -135,6 +139,13 @@ function fixture() {
     nextRoute = to;
     return true;
   });
+  const abandoned = vi.fn((selection: RespondSetupIntent) => {
+    if (selection === intent) {
+      intent = undefined;
+      nextRoute = undefined;
+      listeners.forEach(invalidate => invalidate());
+    }
+  });
   const setup = (route: string, restoredIntent?: RespondSetupIntent) => {
     const binding = useAuthStore.getState();
     const owner = authSessionOwner();
@@ -151,6 +162,7 @@ function fixture() {
         intent: restoredIntent,
         navigation: {
           prepare: prepared,
+          abandon: abandoned,
           isCurrent: (selection, path) => selection === restoredIntent && path === route && nextRoute !== undefined
             && authSessionOwner() === owner && useAuthStore.getState().token === binding.token
             && useAuthStore.getState().user?.id === selection.accountId,
@@ -163,7 +175,7 @@ function fixture() {
     };
     return { admission, authority, grant };
   };
-  const shell = (admission: RespondAdmission, child: React.ReactNode) =>
+  const shell = (admission: RespondAdmission | null, child: React.ReactNode) =>
     <RespondContinuity.Provider value={admission}>{child}</RespondContinuity.Provider>;
   function detail(admission: RespondAdmission, slug = request.id, initialRequest: ComponentProps<typeof DataRequestDetailClient>['initialRequest'] = request) {
     return shell(admission, <DataRequestDetailClient slug={slug} initialRequest={initialRequest} />);
@@ -182,7 +194,11 @@ function fixture() {
     return setup(route, intent);
   }
   return {
-    begin, detail, prepared, restore, setup, shell, invalidate: () => listeners.forEach(fn => fn()),
+    begin, detail, prepared, abandoned, restore, setup,
+    pendingRoute: () => nextRoute,
+    dashboard: (admission: RespondAdmission | null, child = <DashboardOverview />) =>
+      shell(admission, <DashboardLayout>{child}</DashboardLayout>),
+    invalidate: () => listeners.forEach(fn => fn()),
   };
 }
 
@@ -228,7 +244,7 @@ describe('admitted Respond seller setup return', () => {
     expect(api.requestSellerCapability).not.toHaveBeenCalled();
     source.unmount();
 
-    const dashboard = render(f.shell(f.restore('/dashboard').admission, <DashboardOverview />));
+    const dashboard = render(f.dashboard(f.restore('/dashboard').admission));
     const start = await screen.findByRole('button', { name: 'Start selling' });
     expect(button(returnLabel)).toBeTruthy();
     expect(api.requestSellerCapability).not.toHaveBeenCalled();
@@ -245,7 +261,7 @@ describe('admitted Respond seller setup return', () => {
 
     advanceAuthSessionOwner(false);
     const replacement = f.restore(securityPath);
-    const settings = render(f.shell(replacement.admission, <SettingsPage />));
+    const settings = render(f.dashboard(replacement.admission, <SettingsPage />));
     expect(button(returnLabel)).toBeTruthy();
     expect(screen.queryByText(proposal)).toBeNull();
     api.setupCompanyAuthenticator.mockResolvedValue({ secret: 'SYNTHETICSECRET', qr_uri: 'otpauth://totp/synthetic', expires_in: 60 });
@@ -264,7 +280,7 @@ describe('admitted Respond seller setup return', () => {
     expect(screen.queryByRole('button', { name: returnLabel })).toBeNull();
     expect(api.push).toHaveBeenCalledExactlyOnceWith('/dashboard');
     api.getCapabilities.mockResolvedValue(stripeOnly);
-    settings.rerender(f.shell(f.restore(securityPath).admission, <SettingsPage />));
+    settings.rerender(f.dashboard(f.restore(securityPath).admission, <SettingsPage />));
     fireEvent.click(await screen.findByRole('button', { name: returnLabel }));
     expect(api.push).toHaveBeenLastCalledWith(destination);
     settings.unmount();
@@ -317,7 +333,7 @@ describe('admitted Respond seller setup return', () => {
     act(() => window.dispatchEvent(new Event(CAPABILITIES_CHANGED_EVENT)));
     fireEvent.click(await screen.findByRole('button', { name: 'Open seller setup' }));
     first.unmount();
-    const dashboard = render(f.shell(f.restore('/dashboard').admission, <DashboardOverview />));
+    const dashboard = render(f.dashboard(f.restore('/dashboard').admission));
     fireEvent.click(await screen.findByRole('button', { name: returnLabel }));
     dashboard.unmount();
 
@@ -342,7 +358,7 @@ describe('admitted Respond seller setup return', () => {
     const sealed = sessionStorage.getItem(slot);
     fireEvent.click(setupButton());
     view.unmount();
-    const dashboard = render(f.shell(f.restore('/dashboard').admission, <DashboardOverview />));
+    const dashboard = render(f.dashboard(f.restore('/dashboard').admission));
     fireEvent.click(await screen.findByRole('button', { name: returnLabel }));
     dashboard.unmount();
     render(f.detail(f.restore(destination).admission));
@@ -436,7 +452,7 @@ describe('admitted Respond seller setup return', () => {
     fireEvent.click(setupButton());
     view.unmount();
     const dashboard = f.restore('/dashboard');
-    render(f.shell(dashboard.admission, <DashboardOverview />));
+    render(f.dashboard(dashboard.admission));
     const back = await screen.findByRole('button', { name: returnLabel });
     dashboard.authority.mockReturnValue({ status: loss });
     act(f.invalidate);
@@ -455,7 +471,7 @@ describe('admitted Respond seller setup return', () => {
     view.unmount();
     api.getCapabilities.mockResolvedValue(securityRequired);
     const dashboard = f.restore('/dashboard');
-    render(f.shell(dashboard.admission, <DashboardOverview />));
+    render(f.dashboard(dashboard.admission));
     const enable = await screen.findByRole('button', { name: 'Enable 2FA' });
     expect(button(returnLabel)).toBeTruthy();
     dashboard.authority.mockReturnValue({ status: 'unavailable' });
@@ -464,6 +480,210 @@ describe('admitted Respond seller setup return', () => {
     expect(f.prepared).toHaveBeenCalledOnce();
     expect(screen.queryByRole('button', { name: returnLabel })).toBeNull();
     expect(api.setupCompanyAuthenticator).not.toHaveBeenCalled();
+    expect(screen.getByText('Return to your response draft is unavailable.')).toBeTruthy();
+    fireEvent.click(button(ordinaryLabel));
+    expect(f.abandoned).toHaveBeenCalledOnce();
+    expect(f.pendingRoute()).toBeUndefined();
+    expect(assign).toHaveBeenCalledExactlyOnceWith(securityPath);
+  });
+
+  it.each(['intent withdrawn', 'admission withdrawn'] as const)('uses ordinary company enrollment on the same visit with %s', async withdrawal => {
+    const assign = observeFullNavigation();
+    const f = fixture();
+    const { view } = await f.begin();
+    fireEvent.click(setupButton());
+    view.unmount();
+    api.getCapabilities.mockResolvedValue(securityRequired);
+    const dashboard = f.restore('/dashboard');
+    const mounted = render(f.dashboard(dashboard.admission));
+    await screen.findByRole('button', { name: returnLabel });
+    const admission = withdrawal === 'intent withdrawn'
+      ? { ...dashboard.admission, sellerSetup: { ...dashboard.admission.sellerSetup!, intent: undefined } }
+      : null;
+    mounted.rerender(f.dashboard(admission));
+    expect(screen.queryByRole('button', { name: returnLabel })).toBeNull();
+    fireEvent.click(await screen.findByRole('button', { name: 'Enable 2FA' }));
+    expect(assign).toHaveBeenCalledExactlyOnceWith(securityPath);
+    expect(f.prepared).toHaveBeenCalledOnce();
+    expect(screen.queryByRole('button', { name: ordinaryLabel })).toBeNull();
+  });
+
+  it('uses ordinary setup on A → B → A with the original admission still mounted', async () => {
+    const assign = observeFullNavigation();
+    const f = fixture();
+    const { view } = await f.begin();
+    fireEvent.click(setupButton());
+    view.unmount();
+    api.getCapabilities.mockResolvedValue(securityRequired);
+    render(f.dashboard(f.restore('/dashboard').admission));
+    await screen.findByRole('button', { name: returnLabel });
+
+    for (const account of [{ ...user, id: 'synthetic-second-account' }, user]) {
+      act(() => {
+        advanceAuthSessionOwner(false);
+        useAuthStore.setState({ user: account, token: 'synthetic-replacement' });
+      });
+      expect(screen.queryByRole('button', { name: returnLabel })).toBeNull();
+      fireEvent.click(await screen.findByRole('button', { name: 'Enable 2FA' }));
+      fireEvent.click(await screen.findByRole('button', { name: 'Continue: 2FA' }));
+    }
+    expect(assign.mock.calls).toEqual([[securityPath], [securityPath]]);
+    expect(api.push.mock.calls).toEqual([['/dashboard'], [securityPath], [securityPath]]);
+    expect(f.prepared).toHaveBeenCalledOnce();
+    expect(f.abandoned).not.toHaveBeenCalled();
+    expect(api.requestSellerCapability).not.toHaveBeenCalled();
+    expect(api.submitDataRequestResponse).not.toHaveBeenCalled();
+  });
+
+  it('requires a new current admission after same-account credential rotation on Dashboard', async () => {
+    const assign = observeFullNavigation();
+    const f = fixture();
+    const { view } = await f.begin();
+    fireEvent.click(setupButton());
+    view.unmount();
+    api.getCapabilities.mockResolvedValue(securityRequired);
+    const mounted = render(f.dashboard(f.restore('/dashboard').admission));
+    await screen.findByRole('button', { name: returnLabel });
+    act(() => useAuthStore.setState({ token: 'synthetic-rotated' }));
+    expect(screen.queryByRole('button', { name: returnLabel })).toBeNull();
+    fireEvent.click(await screen.findByRole('button', { name: 'Enable 2FA' }));
+    expect(assign).not.toHaveBeenCalled();
+    expect(button(ordinaryLabel)).toBeTruthy();
+    mounted.rerender(f.dashboard(f.restore('/dashboard').admission));
+    await screen.findByRole('button', { name: returnLabel });
+    expect(screen.queryByRole('button', { name: ordinaryLabel })).toBeNull();
+    fireEvent.click(await screen.findByRole('button', { name: 'Enable 2FA' }));
+    expect(assign).toHaveBeenCalledExactlyOnceWith(securityPath);
+    expect(f.prepared).toHaveBeenLastCalledWith(expect.anything(), '/dashboard', securityPath);
+  });
+
+  it.each([
+    ['profile_name', 'Profile name', 'profile'],
+    ['company_name', 'Company name', 'company'],
+    ['totp_enabled', '2FA', 'security'],
+  ] as const)('acknowledges the real %s step and Continue, including within Settings', async (step, label, fragment) => {
+    const f = fixture();
+    const { view } = await f.begin();
+    edit('Proposal', proposal);
+    edit('Proposed Price (USD)', price);
+    edit('Timeline', timeline);
+    const sealed = sessionStorage.getItem(slot);
+    fireEvent.click(setupButton());
+    view.unmount();
+    useAuthStore.setState({
+      user: {
+        ...user,
+        first_name: fragment === 'profile' ? '' : user.first_name,
+        last_name: fragment === 'profile' ? '' : user.last_name,
+        company_name: fragment === 'company' ? '' : user.company_name,
+      },
+    });
+    api.getCapabilities.mockResolvedValue(capabilities('provisioning', 'provisioning', [step, 'stripe_payouts_live'], 'readiness_gap'));
+    const layout = render(f.dashboard(f.restore('/dashboard').admission));
+    const stepPath = `/dashboard/settings#${fragment}`;
+    fireEvent.click(await screen.findByRole('button', { name: new RegExp(`^○.*${label}.*Next$`) }));
+    expect(f.prepared).toHaveBeenLastCalledWith(expect.anything(), '/dashboard', stepPath);
+    expect(api.push).toHaveBeenLastCalledWith(stepPath);
+    layout.rerender(f.dashboard(f.restore(stepPath).admission, <SettingsPage />));
+    expect(await screen.findByRole('button', { name: returnLabel })).toBeTruthy();
+
+    const next = {
+      profile: { step: 'company_name', label: 'Company name', path: '/dashboard/settings#company' },
+      company: { step: 'totp_enabled', label: '2FA', path: securityPath },
+      security: { step: 'profile_name', label: 'Profile name', path: '/dashboard/settings#profile' },
+    }[fragment] as { step: CapabilityStep; label: string; path: string };
+    api.getCapabilities.mockResolvedValue(capabilities('provisioning', 'provisioning', [next.step, 'stripe_payouts_live'], 'readiness_gap'));
+    act(() => window.dispatchEvent(new Event(CAPABILITIES_CHANGED_EVENT)));
+    fireEvent.click(await screen.findByRole('button', { name: `Continue: ${next.label}` }));
+    expect(f.prepared).toHaveBeenLastCalledWith(expect.anything(), stepPath, next.path);
+    expect(api.push).toHaveBeenLastCalledWith(next.path);
+    window.history.replaceState(null, '', next.path);
+    act(() => window.dispatchEvent(new Event('hashchange')));
+    expect(screen.queryByRole('button', { name: returnLabel })).toBeNull();
+    layout.rerender(f.dashboard(f.restore(next.path).admission, <SettingsPage />));
+    fireEvent.click(await screen.findByRole('button', { name: returnLabel }));
+    expect(f.prepared).toHaveBeenLastCalledWith(expect.anything(), next.path, destination);
+    expect(api.push.mock.calls).toEqual([['/dashboard'], [stepPath], [next.path], [destination]]);
+    layout.unmount();
+
+    render(f.detail(f.restore(destination).admission));
+    expect(await screen.findByRole('textbox', { name: 'Proposal' })).toHaveProperty('value', proposal);
+    expect(screen.getByRole('textbox', { name: 'Proposed Price (USD)' })).toHaveProperty('value', price);
+    expect(screen.getByRole('textbox', { name: 'Timeline' })).toHaveProperty('value', timeline);
+    expect(button('Submit Response').disabled).toBe(true);
+    expect(sessionStorage.getItem(slot)).toBe(sealed);
+    expect(api.requestSellerCapability).not.toHaveBeenCalled();
+    expect(api.submitDataRequestResponse).not.toHaveBeenCalled();
+    expect(api.setupCompanyAuthenticator).not.toHaveBeenCalled();
+  });
+
+  it('requires an ordinary setup choice if authority is lost after acknowledging a progress step', async () => {
+    const f = fixture();
+    const { view } = await f.begin();
+    edit('Proposal', proposal);
+    const sealed = sessionStorage.getItem(slot);
+    fireEvent.click(setupButton());
+    view.unmount();
+    api.getCapabilities.mockResolvedValue(securityRequired);
+    const dashboard = f.restore('/dashboard');
+    const layout = render(f.dashboard(dashboard.admission));
+    const prepare = f.prepared.getMockImplementation()!;
+    f.prepared.mockImplementationOnce((intent, from, to) => {
+      const acknowledged = prepare(intent, from, to);
+      dashboard.authority.mockReturnValue({ status: 'unavailable' });
+      return acknowledged;
+    });
+    fireEvent.click(await screen.findByRole('button', { name: 'Continue: 2FA' }));
+    expect(f.pendingRoute()).toBe(securityPath);
+    expect(api.push).toHaveBeenCalledExactlyOnceWith('/dashboard');
+    expect(screen.getByText('Return to your response draft is unavailable.')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: returnLabel })).toBeNull();
+    fireEvent.click(button(ordinaryLabel));
+    expect(f.pendingRoute()).toBeUndefined();
+    expect(f.prepared).toHaveBeenCalledTimes(2);
+    expect(api.push).toHaveBeenLastCalledWith(securityPath);
+
+    window.history.replaceState(null, '', securityPath);
+    layout.rerender(f.dashboard(f.setup(securityPath).admission, <SettingsPage />));
+    expect(screen.queryByRole('button', { name: returnLabel })).toBeNull();
+    expect(sessionStorage.getItem(slot)).toBe(sealed);
+    expect(api.requestSellerCapability).not.toHaveBeenCalled();
+    expect(api.submitDataRequestResponse).not.toHaveBeenCalled();
+  });
+
+  it.each(['transient failure', '403 denial'] as const)('handles a %s after editing the returned draft', async failure => {
+    const f = fixture();
+    const { view } = await f.begin();
+    edit('Proposal', proposal);
+    fireEvent.click(setupButton());
+    view.unmount();
+    const dashboard = render(f.dashboard(f.restore('/dashboard').admission));
+    fireEvent.click(await screen.findByRole('button', { name: returnLabel }));
+    dashboard.unmount();
+    render(f.detail(f.restore(destination).admission));
+    await screen.findByRole('textbox', { name: 'Proposal' });
+    edit('Proposed Price (USD)', price);
+    const editedSeal = sessionStorage.getItem(slot);
+    const denied = failure === '403 denial';
+    const error = new AxiosError('Synthetic detail reload failure');
+    if (denied) error.response = { status: 403 } as NonNullable<AxiosError['response']>;
+    api.getDataRequest.mockRejectedValue(error);
+    act(() => useAuthStore.setState({ user: { ...user } }));
+    await screen.findByRole('heading', { name: denied ? 'Request not found' : 'Request could not be loaded' });
+    expect(screen.queryByRole('textbox', { name: 'Proposal' })).toBeNull();
+    api.getDataRequest.mockResolvedValue(request);
+    if (denied) {
+      act(() => useAuthStore.setState({ user: { ...user } }));
+      await screen.findByText('Draft recovery is unavailable for this visit.');
+      expect(screen.queryByRole('textbox', { name: 'Proposal' })).toBeNull();
+    } else {
+      fireEvent.click(button('Retry'));
+      expect(await screen.findByRole('textbox', { name: 'Proposal' })).toHaveProperty('value', proposal);
+      expect(screen.getByRole('textbox', { name: 'Proposed Price (USD)' })).toHaveProperty('value', price);
+      expect(button('Submit Response').disabled).toBe(true);
+    }
+    expect(sessionStorage.getItem(slot)).toBe(editedSeal);
+    expect(api.submitDataRequestResponse).not.toHaveBeenCalled();
   });
 
   it.each(['no new grant', 'wrong revision', 'wrong route', 'request owner'] as const)('withholds replacement readback for %s', async denial => {
@@ -472,7 +692,7 @@ describe('admitted Respond seller setup return', () => {
     edit('Proposal', proposal);
     fireEvent.click(setupButton());
     view.unmount();
-    const dashboard = render(f.shell(f.restore('/dashboard').admission, <DashboardOverview />));
+    const dashboard = render(f.dashboard(f.restore('/dashboard').admission));
     fireEvent.click(await screen.findByRole('button', { name: returnLabel }));
     dashboard.unmount();
 

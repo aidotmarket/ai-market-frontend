@@ -4,7 +4,7 @@ import { customerRefusal, TWO_FACTOR_REFUSALS, customerActionError, customerLoad
 import { setupRestriction, setupRefusal, sellerSecuritySatisfied } from '@/lib/two-factor-policy';
 import { companyEnrollmentOffered } from '@/components/CompanyAuthenticator';
 
-import { useEffect, useLayoutEffect, useState, useCallback, useRef } from 'react';
+import { useEffect, useLayoutEffect, useState, useCallback, useContext, useRef } from 'react';
 import Link from 'next/link';
 import { useAuthStore } from '@/store/auth';
 import { authSessionOwner, subscribeAuthSessionOwner } from '@/lib/auth-session-owner';
@@ -24,7 +24,7 @@ import {
   type CapabilitySetResponse,
 } from '@/api/capabilities';
 import { notifyCapabilitiesChanged } from '@/components/onboarding/SellerSetupProgressBar';
-import { useRespondSetupReturn } from '@/components/onboarding/RespondSetupReturn';
+import { RespondSettingsDeparture } from '@/components/onboarding/RespondSetupReturn';
 import { useToast } from '@/components/Toast';
 import { formatDate, formatPrice } from '@/lib/format';
 import type { BuyerOrder, SellerStats } from '@/types';
@@ -45,19 +45,14 @@ export default function DashboardOverview() {
   const identity = useAuthStore(overviewIdentity);
   const [visit, setVisit] = useState(0);
   const retireVisit = useCallback(() => setVisit(value => value + 1), []);
-  const { returnControl, openCompanySecurity } = useRespondSetupReturn('/dashboard');
-  return <>
-    {returnControl}
-    <OverviewVisit key={JSON.stringify([identity, visit])} identity={identity} retireVisit={retireVisit}
-      openCompanySecurity={openCompanySecurity} />
-  </>;
+  return <OverviewVisit key={JSON.stringify([identity, visit])} identity={identity} retireVisit={retireVisit} />;
 }
 
-function OverviewVisit({ identity, retireVisit, openCompanySecurity }: {
+function OverviewVisit({ identity, retireVisit }: {
   identity: string;
   retireVisit: () => void;
-  openCompanySecurity: () => void;
 }) {
+  const openSettings = useContext(RespondSettingsDeparture);
   const lifetime = useRef<{ active: boolean } | null>(null);
   const [owner, setOwner] = useState<{ active: boolean } | null>(null);
   useLayoutEffect(() => {
@@ -516,7 +511,14 @@ function OverviewVisit({ identity, retireVisit, openCompanySecurity }: {
                   </p>
                   {!sellerSecurityReady && !ssoManaged2FA && twoFactorFlow === 'idle' && (
                     <button
-                      onClick={() => { if (isOwner()) { companyEnrollmentOffered(user) ? openCompanySecurity() : void handleSetup2FA(); } }}
+                      onClick={() => {
+                        if (!isOwner()) return;
+                        if (companyEnrollmentOffered(user)) {
+                          openSettings('/dashboard/settings#security', href => window.location.assign(href));
+                        } else {
+                          void handleSetup2FA();
+                        }
+                      }}
                       disabled={securityLoading}
                       className="mt-3 rounded-lg bg-[#3F51B5] px-4 py-2 text-sm font-medium text-white hover:bg-[#3545a0] disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
                     >

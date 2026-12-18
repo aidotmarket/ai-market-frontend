@@ -14,6 +14,8 @@ export type RespondSetupIntent = {
 export type RespondSetupNavigation = {
   /** Acknowledge a deliberate departure under current authority for this exact revision. */
   prepare: (intent: RespondSetupIntent, from: string, to: string) => boolean;
+  /** Discard this visit's handoff synchronously, including any pending acknowledgement. */
+  abandon: (intent: RespondSetupIntent) => void;
   /** Independent, current authorization for this document and route visit. */
   isCurrent: (intent: RespondSetupIntent, route: string) => boolean;
   subscribe: (invalidate: () => void) => () => void;

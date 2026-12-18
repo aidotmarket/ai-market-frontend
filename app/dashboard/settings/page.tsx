@@ -13,7 +13,6 @@ import { useAuthStore } from '@/store/auth';
 import { disable2FA, regenerateBackupCodes, setup2FA, SSO_MANAGED_2FA_MESSAGE, updateProfile, verify2FASetup } from '@/api/auth';
 import { getCapabilities, type CapabilityStatus } from '@/api/capabilities';
 import { notifyCapabilitiesChanged } from '@/components/onboarding/SellerSetupProgressBar';
-import { useRespondSetupReturn } from '@/components/onboarding/RespondSetupReturn';
 import { useToast } from '@/components/Toast';
 import { AxiosError } from 'axios';
 import ConnectedApps from './ConnectedApps';
@@ -47,7 +46,6 @@ function SettingsVisit({ accountId, retireVisit }: {
 }) {
   const router = useRouter();
   const { user, refreshAuth } = useAuthStore();
-  const { returnControl } = useRespondSetupReturn('/dashboard/settings');
   const { toast } = useToast();
 
   const lifetime = useRef<{ active: boolean } | null>(null);
@@ -389,7 +387,6 @@ function SettingsVisit({ accountId, retireVisit }: {
       >
         Settings
       </h1>
-      {returnControl}
 
       <p className="mb-6"><Link className="text-[#3F51B5] underline" href="/dashboard/settings/wallet">Marketplace wallet</Link></p>
 

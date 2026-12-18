@@ -1,93 +1,152 @@
 'use client';
 
-import { useCallback, useContext, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { createContext, useCallback, useContext, useLayoutEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import { useRouter } from 'next/navigation';
 import { authSessionOwner, subscribeAuthSessionOwner } from '@/lib/auth-session-owner';
 import { openRespondCheckpoint, prepareRespondSetup, RespondContinuity } from '@/lib/continuity/respond';
 import { useAuthStore } from '@/store/auth';
 
-export function useRespondSetupReturn(path: '/dashboard' | '/dashboard/settings') {
+type Navigate = (href: string) => void;
+
+export const RespondSettingsDeparture = createContext<(href: string, navigate: Navigate) => void>(
+  (href, navigate) => navigate(href),
+);
+
+const currentRoute = () => window.location.pathname + window.location.hash;
+
+export function useRespondSetupReturn(pathname: string) {
   const admission = useContext(RespondContinuity);
   const setup = admission?.sellerSetup;
-  const intent = setup?.intent;
   const token = useAuthStore(state => state.token);
   const accountId = useAuthStore(state => state.user?.id);
   const owner = useSyncExternalStore(subscribeAuthSessionOwner, authSessionOwner, authSessionOwner);
-  const [available, setAvailable] = useState(false);
-  const mounted = useRef(false);
-  const setupVisit = useRef(false);
+  const intent = admission?.authOwner === owner && setup?.intent?.accountId === accountId ? setup?.intent : undefined;
+  const visit = useMemo(() => ({
+    watching: false, hidden: false, departedFrom: null as string | null, abandoned: false,
+  }), [admission, accountId, owner, pathname, token]);
+  const [availableVisit, setAvailableVisit] = useState<typeof visit | null>(null);
+  const [failure, setFailure] = useState<{
+    visit: typeof visit;
+    from: string;
+    ordinary?: () => void;
+  } | null>(null);
 
   const read = useCallback(() => {
-    if (!mounted.current || !admission || !intent || !token || accountId !== intent.accountId
-      || owner !== admission.authOwner) return null;
-    const route = () => window.location.pathname + window.location.hash;
-    const from = route();
+    if (!visit.watching || visit.hidden || visit.abandoned || !admission || !intent || !token) return null;
+    const from = currentRoute();
     const current = () => {
       const auth = useAuthStore.getState();
-      return mounted.current && document.visibilityState !== 'hidden'
-        && window.location.pathname === path && !window.location.search && route() === from
-        && authSessionOwner() === admission.authOwner && auth.hydrated && auth.isAuthenticated
-        && auth.user?.id === intent.accountId && auth.token === token;
+      return visit.watching && !visit.hidden && !visit.abandoned && visit.departedFrom !== from
+        && document.visibilityState !== 'hidden' && !window.location.search
+        && (pathname === '/dashboard' || pathname === '/dashboard/settings')
+        && window.location.pathname === pathname && currentRoute() === from
+        && authSessionOwner() === owner && auth.hydrated && auth.isAuthenticated
+        && auth.user?.id === accountId && auth.token === token;
     };
     if (!current()) return null;
     const opened = openRespondCheckpoint(admission, intent.accountId, current, from);
     if (opened.status !== 'ready') return null;
     opened.checkpoint.release();
     return current() ? from : null;
-  }, [accountId, admission, intent, owner, path, token]);
+  }, [accountId, admission, intent, owner, pathname, token, visit]);
 
   useLayoutEffect(() => {
     if (!intent || !setup) return;
-    setupVisit.current = true;
-    mounted.current = true;
-    const refresh = () => setAvailable(Boolean(read()));
+    const refresh = () => setAvailableVisit(read() ? visit : null);
+    const routeChanged = () => {
+      setFailure(previous => previous?.from === currentRoute() ? previous : null);
+      refresh();
+    };
     const hide = () => {
-      mounted.current = false;
-      setAvailable(false);
+      visit.hidden = true;
+      setFailure(null);
+      setAvailableVisit(null);
+    };
+    const show = () => {
+      visit.hidden = false;
+      refresh();
     };
     let unsubscribe: () => void;
     try {
       unsubscribe = setup.navigation.subscribe(refresh);
     } catch {
-      hide();
       return;
     }
-    const events = ['focus', 'pageshow', 'popstate', 'hashchange'] as const;
-    events.forEach(event => window.addEventListener(event, refresh));
+    visit.watching = true;
+    window.addEventListener('focus', refresh);
+    window.addEventListener('pageshow', show);
+    window.addEventListener('popstate', routeChanged);
+    window.addEventListener('hashchange', routeChanged);
     window.addEventListener('pagehide', hide);
     document.addEventListener('visibilitychange', refresh);
     refresh();
     return () => {
-      mounted.current = false;
+      visit.watching = false;
       unsubscribe();
-      events.forEach(event => window.removeEventListener(event, refresh));
+      window.removeEventListener('focus', refresh);
+      window.removeEventListener('pageshow', show);
+      window.removeEventListener('popstate', routeChanged);
+      window.removeEventListener('hashchange', routeChanged);
       window.removeEventListener('pagehide', hide);
       document.removeEventListener('visibilitychange', refresh);
     };
-  }, [intent, read, setup]);
+  }, [intent, read, setup, visit]);
 
-  function depart(navigate: (path: string) => void, security = false) {
-    const from = read();
-    const to = security ? '/dashboard/settings#security' : intent?.scope.destination;
-    if (!setup || !intent || !from || !to || !prepareRespondSetup(setup.navigation, intent, from, to) || read() !== from) {
-      setAvailable(false);
+  function depart(to: string, navigate: Navigate, allowOrdinary: boolean) {
+    if (!setup || !intent || visit.abandoned) {
+      if (allowOrdinary) navigate(to);
       return;
     }
-    mounted.current = false;
-    setAvailable(false);
-    navigate(to);
+    const route = currentRoute();
+    const from = read();
+    const revision = intent.revision;
+    if (from && prepareRespondSetup(setup.navigation, intent, from, to) && read() === from && intent.revision === revision) {
+      // The exact destination may already be the current Settings fragment.
+      if (from !== to) {
+        visit.departedFrom = from;
+        setAvailableVisit(null);
+      }
+      setFailure(null);
+      navigate(to);
+      return;
+    }
+    setAvailableVisit(null);
+    setFailure({
+      visit,
+      from: route,
+      ordinary: allowOrdinary ? () => {
+        const auth = useAuthStore.getState();
+        if (visit.hidden || document.visibilityState === 'hidden' || currentRoute() !== route
+          || authSessionOwner() !== owner || !auth.isAuthenticated || !auth.hydrated
+          || auth.user?.id !== accountId || auth.token !== token) return;
+        // Fence the current visit and discard any prepared handoff before ordinary navigation.
+        setup.navigation.abandon(intent);
+        visit.abandoned = true;
+        setAvailableVisit(null);
+        setFailure(null);
+        navigate(to);
+      } : undefined,
+    });
   }
 
   return {
-    returnControl: intent && available ? <RespondSetupReturn depart={depart} /> : null,
-    openCompanySecurity() {
-      if (setupVisit.current) depart(href => window.location.assign(href), true);
-      else window.location.assign('/dashboard/settings#security');
-    },
+    returnControl: intent && availableVisit === visit
+      ? <RespondSetupReturn depart={navigate => depart(intent.scope.destination, navigate, false)} /> : null,
+    notice: failure?.visit === visit && (
+      <div className="fixed left-5 top-5 z-50 max-w-xs rounded-lg border border-amber-200 bg-white p-3 text-sm shadow-lg">
+        <p role="status">Return to your response draft is unavailable.</p>
+        {failure.ordinary && (
+          <button type="button" className="mt-2 font-semibold text-[#3F51B5] underline" onClick={failure.ordinary}>
+            Continue setup without draft return
+          </button>
+        )}
+      </div>
+    ),
+    openSettings: (href: string, navigate: Navigate) => depart(href, navigate, true),
   };
 }
 
-function RespondSetupReturn({ depart }: { depart: (navigate: (path: string) => void) => void }) {
+function RespondSetupReturn({ depart }: { depart: (navigate: Navigate) => void }) {
   const router = useRouter();
   return (
     <button type="button" className="mb-4 text-sm text-[#3F51B5] underline" onClick={() => depart(href => router.push(href))}>

@@ -19,7 +19,7 @@ import {
 import { authSessionOwner, isAuthSessionOwner, subscribeAuthSessionOwner } from '@/lib/auth-session-owner';
 import { buyerRequestAnonymizationEnabled, exactPublicationPreview, hasPrivatePublication, isRequestId, ownerRequestHref } from '@/lib/buyer-request-publication';
 import { emptyRespondDraft, sameRespondDraft as sameResponseDraft, type Action, type RespondDraft, type RespondSubmission } from '@/lib/continuity/state';
-import { isCurrentRespondSetup, openRespondCheckpoint, prepareRespondSetup, RespondContinuity, type RespondCheckpoint } from '@/lib/continuity/respond';
+import { isCurrentRespondSetup, openRespondCheckpoint, prepareRespondSetup, RespondContinuity, type RespondAdmission, type RespondCheckpoint } from '@/lib/continuity/respond';
 import { useRespondReadiness } from '@/lib/continuity/respond-readiness';
 import RequestConversation, { PRIVATE_CONVERSATION_HEADING_ID } from '@/components/RequestConversation';
 import { formatDate } from '@/lib/format';
@@ -190,7 +190,13 @@ export default function DataRequestDetailClient({
   const owner = useSyncExternalStore(subscribeAuthSessionOwner, authSessionOwner, authSessionOwner);
   const userId = user?.id;
   const context = `${slug}\0${isAuthenticated}\0${userId ?? ''}\0${owner}`;
-  const [requestRecord, setRequestRecord] = useState({ context, value: initialRequest, resourceId: initialRequest?.id, verified: false });
+  const [requestRecord, setRequestRecord] = useState<{
+    context: string;
+    value: DataRequestDetail | null;
+    resourceId?: string;
+    verified: boolean;
+    heldFor?: RespondAdmission;
+  }>({ context, value: initialRequest, resourceId: initialRequest?.id, verified: false });
   const currentRecord = requestRecord.context === context ? requestRecord.value : null;
   const request = currentRecord && hasPrivatePublication(currentRecord) && (!isAuthenticated || userId !== currentRecord.buyer_id)
     ? null : currentRecord;
@@ -341,7 +347,9 @@ export default function DataRequestDetailClient({
   const [wasConnected, setWasConnected] = useState(false);
   const needsCheckpoint = Boolean(admission) || wasConnected;
   const setup = admission?.sellerSetup;
-  const waitingForSetupProjection = Boolean(setup?.intent && !requestRecord.verified);
+  const setupAdmission = setup?.intent ? admission : null;
+  const waitingForSetupProjection = Boolean(setupAdmission &&
+    (!requestRecord.verified || (requestRecord.heldFor && requestRecord.heldFor !== setupAdmission)));
   const admissionTarget = admission && hydrated && requestRecord.context === context && !isOwner
     && !waitingForSetupProjection && (!setup?.intent || request)
     ? requestRecord.resourceId : undefined;
@@ -552,7 +560,7 @@ export default function DataRequestDetailClient({
   const responseRefusal = request?.response_refusal || null;
   const isOpenForResponses = request?.status === 'open' || request?.status === 'responses_received';
   const readiness = useRespondReadiness(admission, Boolean(checkpointReady && isAuthenticated && !isOwner
-    && isOpenForResponses && !responseRefusal && requestRecord.verified), userId);
+    && isOpenForResponses && !responseRefusal && !readError && requestRecord.verified), userId);
   const listStatus = responseRead?.context === context && responseRead.user === user && responseRead.requestId === requestId
     ? responseRead.status : null;
   const canCheckResponse = hydrated && isAuthenticated && userId && !isOwner && !responseRefusal
@@ -702,8 +710,8 @@ export default function DataRequestDetailClient({
       setBuyerResponsesLoaded(false);
       setResponseRead(null);
     }
+    const requestToken = useAuthStore.getState().token;
     try {
-      const requestToken = useAuthStore.getState().token;
       const result = await getDataRequest(slug);
       if (!isCurrent()) return;
       const data = result && hasPrivatePublication(result) && (!isAuthenticated || userId !== result.buyer_id) ? null : result;
@@ -748,13 +756,21 @@ export default function DataRequestDetailClient({
       if (isCurrent()) {
         const status = err instanceof AxiosError ? err.response?.status : undefined;
         const unavailable = status !== 410 && status !== 404 && status !== 403;
-        setRequest(null, unavailable);
+        // Keep the already verified projection for the live handle only. The error
+        // view hides it until a successful retry, which can retain an edited revision.
+        const transient = status === undefined || status === 429 || status >= 500;
+        if (transient && setupAdmission && checkpoint.current && useAuthStore.getState().token === requestToken) {
+          setRequestRecord(previous => previous.context === context && previous.verified
+            ? { ...previous, heldFor: setupAdmission } : { context, value: null, verified: false });
+        } else {
+          setRequest(null, unavailable);
+        }
         setReadError(status === 410 ? 'gone' : status === 404 || status === 403 ? null : 'unavailable');
       }
     } finally {
       if (isCurrent()) setLoading(false);
     }
-  }, [slug, context, user, userId, isAuthenticated, needsCheckpoint, applySupplierResponses]);
+  }, [slug, context, user, userId, isAuthenticated, needsCheckpoint, setupAdmission, applySupplierResponses]);
 
   useEffect(() => {
     if (!waitForResponseAuth) loadData();
@@ -1171,7 +1187,7 @@ export default function DataRequestDetailClient({
     );
   }
 
-  if (!request) {
+  if (!request || readError === 'unavailable') {
     const loginHref = responseSignInHref ?? `/login?redirect=${encodeURIComponent(ownerRequestHref({ id: slug, slug: null }))}`;
     return (
       <div className="mx-auto max-w-3xl px-4 sm:px-6 lg:px-8 py-16 text-center">
