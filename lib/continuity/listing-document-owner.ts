@@ -8,7 +8,7 @@ import { scopeMatches } from './checkpoint';
 import type { ListingScope } from './listing';
 import {
   createHttpListingAdmissionProvider, settledAnonymousListingOwner, type HttpListingAdmissionDependencies,
-  type ListingAdmissionOrigin, type ListingAdmissionProvider, type ListingAdmissionResource,
+  type ListingAdmissionOrigin, type ListingAdmissionProvider, type ListingAdmissionResource, type ListingNavigationResolution,
 } from './listing-admission';
 import type { ListingInitialGrant, ListingReturnOperation } from './listing-admission-http';
 
@@ -20,10 +20,18 @@ type ListingDocumentAction =
 
 export type ListingDocumentDecision = ListingAdmissionOrigin & { routeVisit: symbol } & ListingDocumentAction;
 
+type NavigationResolutionRequest = ListingAdmissionOrigin & {
+  routeVisit: symbol;
+  scope: ListingScope;
+  operation: ListingReturnOperation;
+};
+
 export type ListingDocumentDependencies = Required<Pick<HttpListingAdmissionDependencies,
   'deployment' | 'abandon' | 'abandonBootstrap'>> & {
   /** Independently establish visit, resource and operation authority. 'revoked' is a final scope decision. */
   decide: (request: ListingDocumentDecision) => 'active' | 'revoked' | undefined;
+  /** Independently resolve this exact departure for the current visit, including after replacement. */
+  resolveNavigation?: (request: NavigationResolutionRequest, signal: AbortSignal) => Promise<ListingNavigationResolution>;
   /** Notify synchronously before an old decision can be observed again. Includes loss as well as recovery. */
   subscribe: (invalidate: () => void) => () => void;
 };
@@ -121,7 +129,18 @@ export function createMarketplaceListingDocumentOwner(document: Document, deps: 
 
   const provider = createHttpListingAdmissionProvider(document, {
     deployment: deps.deployment,
-    marketplaceOwner: { bindResource },
+    marketplaceOwner: {
+      bindResource,
+      async resolveNavigation(origin, scope, operation, signal) {
+        const before = version;
+        const current = () => !signal.aborted && before === version && document.visibilityState === 'visible'
+          && matches(origin) && scope.resourceId === origin.listingId && scope.destination === origin.destination
+          && !revoked.some(previous => scopeMatches(previous, scope));
+        if (!current()) return;
+        const result = await deps.resolveNavigation?.({ ...origin, scope, operation, routeVisit }, signal);
+        if (current()) return result;
+      },
+    },
     canStart: origin => decide(origin, { action: 'start' }) === 'active',
     canRestore: (origin, scope) => decide(origin, { action: 'restore', scope }) === 'active',
     isCurrent(origin, { credential: _credential, ...grant }) {

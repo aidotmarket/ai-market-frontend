@@ -118,7 +118,7 @@ async function untilAborted<T>(signal: AbortSignal, run: () => Promise<T>) {
   }
 }
 
-async function boundedRequest<T>(run: (signal: AbortSignal) => Promise<T>, parent?: AbortSignal) {
+export async function boundedRequest<T>(run: (signal: AbortSignal) => Promise<T>, parent?: AbortSignal) {
   const controller = new AbortController();
   const abort = () => controller.abort();
   parent?.addEventListener('abort', abort, { once: true });
