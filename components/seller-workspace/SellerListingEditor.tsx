@@ -14,7 +14,8 @@ import {useAllAILocale} from '@/components/allai/AllAIContext';
 import {admissiblePrice,draftPriceReason} from './listingSteps';
 import type {SellerCategory} from '@/api/sellerListingSource';
 import GrowingTextarea from './GrowingTextarea';
-import SellerListingTags, { parseSellerTags, tagTooLong } from './SellerListingTags';
+import SellerListingTags from './SellerListingTags';
+import { MAX_DRAFT_TAGS_TEXT_LENGTH, normalizeListingTags, tagTooLong } from '@/lib/listing-tags';
 import ListingPreview from './ListingPreview';
 import ListingMarkdown from '@/components/ListingMarkdown';
 import MarkdownTextField,{descriptionTooLong} from '@/components/listing/MarkdownTextField';
@@ -36,13 +37,17 @@ export type ListingAssistant = (request: {
 function savedBaseline(content: ListingDraftContent | undefined, descriptionOnly: boolean) {
   const tags = content?.tags ?? '';
   return JSON.stringify({ brief: content?.brief ?? '', title: content?.title ?? '', description: content?.description ?? '',
-    category: content?.category ?? '', tags: descriptionOnly ? tags : parseSellerTags(tags).join(', '), price: content?.price ?? '', license: content?.license ?? '',
+    category: content?.category ?? '', tags: descriptionOnly ? tags : normalizeDraftTags([tags]).join(', '), price: content?.price ?? '', license: content?.license ?? '',
     description_source_version: content?.description_source_version ?? null,
     listing_language: parseListingLanguage(content?.listing_language) });
 }
 
+function normalizeDraftTags(values: readonly string[]) {
+  return normalizeListingTags(values, { keepOverlong: true });
+}
+
 const emptyDraft: Draft = { title: '', description: '', category: '', tags: '' };
-const limits: Record<DraftField, number> = { title: 255, description: 10000, category: 200, tags: 1000 };
+const limits: Record<DraftField, number> = { title: 255, description: 10000, category: 200, tags: MAX_DRAFT_TAGS_TEXT_LENGTH };
 const fieldClass = 'mt-2 block w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm text-gray-900 focus:border-[#3F51B5] focus:outline-none focus:ring-1 focus:ring-[#3F51B5]';
 const buttonClass = 'rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-50';
 
@@ -67,11 +72,12 @@ export default function SellerListingEditor({ assistant: providedAssistant, acti
   const [draft, setDraft] = useState<Draft>(initialContent ? { title: initialContent.title, description: initialContent.description, category: initialContent.category, tags: initialContent.tags } :
     { ...emptyDraft, title: listingPolish?.publishedTitle ?? '' });
   const [tagInput, setTagInput] = useState('');
-  const tags = parseSellerTags(draft.tags);
-  const currentTags = parseSellerTags([draft.tags, tagInput].join(','));
+  const tags = normalizeDraftTags([draft.tags]);
+  const currentTags = normalizeDraftTags([...tags, tagInput]);
   const tagsForSave = descriptionOnly ? draft.tags : currentTags.join(', ');
-  const tagsOverTotalLimit = !descriptionOnly && tagsForSave.length > limits.tags;
-  const tagsInvalid = !descriptionOnly && (currentTags.some(tagTooLong) || tagsOverTotalLimit);
+  const tagsOverTotalLimit = !descriptionOnly && [...tagsForSave].length > limits.tags;
+  const hasOverlongTag = !descriptionOnly && currentTags.some(tagTooLong);
+  const tagsInvalid = hasOverlongTag || tagsOverTotalLimit;
   const [languageChoice, setLanguageChoice] = useState<{ code?: ListingLanguage; title: string; description: string }>();
   const [activeField, setActiveField] = useState<DraftField>('title');
   const activeFieldEditor = useRef<HTMLDivElement>(null);
@@ -275,8 +281,8 @@ export default function SellerListingEditor({ assistant: providedAssistant, acti
             {field === 'category' ? <div className="relative mt-2 rounded-lg border border-gray-300 bg-white focus-within:ring-1 focus-within:ring-indigo-500"><span aria-hidden="true" className="pointer-events-none flex items-start justify-between gap-3 px-3 py-2 text-sm text-gray-900"><span className="min-w-0 whitespace-normal break-words">{categories.find(c=>c.slug===draft.category)?.name??(descriptionOnly ? draft.category : 'Choose a category from the list')}</span><span>⌄</span></span><select disabled={descriptionOnly} id={`seller-listing-${field}${idSuffix}`} value={categories.some(c=>c.slug===draft.category)?draft.category:''} onFocus={()=>setActiveField(field)} onChange={event=>update(field,event.target.value)} className="absolute inset-0 h-full w-full opacity-0"><option value="">Choose a category from the list</option>{categories.map(c=><option key={c.slug} value={c.slug}>{c.name}</option>)}</select></div> : field === 'description' ? <MarkdownTextField readOnly={editorReadOnly} id={`seller-listing-${field}${idSuffix}`} value={draft[field]} onFocus={() => setActiveField(field)} onChange={value => update(field, value)} /> : field === 'tags' && !descriptionOnly ? (
               <SellerListingTags id={`seller-listing-${field}${idSuffix}`} tags={tags} input={tagInput}
                 onInput={value => { if (!editBlocked()) setTagInput(value); }}
-                onTags={value => update('tags', value.join(', '))} onFocus={() => setActiveField(field)}
-                className={fieldClass} tooManyCharacters={tagsOverTotalLimit} />
+                onTags={value => update('tags', normalizeDraftTags(value).join(', '))} onFocus={() => setActiveField(field)}
+                className={fieldClass} tooManyCharacters={tagsOverTotalLimit} overlong={hasOverlongTag} />
             ) : <GrowingTextarea readOnly={descriptionOnly} id={`seller-listing-${field}${idSuffix}`} maxLength={limits[field]} value={draft[field]} onFocus={() => setActiveField(field)} onChange={(event) => update(field, event.target.value)} className={fieldClass} />}
             {field === 'description' && <p className="mt-2 text-xs text-gray-500">Anything you keep here, including file names, will be public.</p>}
             {proposals[field] && <div className="mt-3 rounded-lg border border-indigo-200 bg-white p-3"><p className="text-xs font-semibold text-indigo-800">allAI suggests</p>{field==='description'?<ListingMarkdown text={proposals[field]!.value}/>:<p className="mt-2 whitespace-pre-wrap break-words text-sm text-gray-800">{proposals[field]!.value}</p>}{proposals[field]!.reasoning && <p className="mt-2 text-xs text-gray-500">{proposals[field]!.reasoning}</p>}<div className="mt-3 flex gap-2"><button type="button" onClick={() => accept(field)} className={buttonClass}>Use suggestion</button><button type="button" onClick={() => setProposals((current) => { const next = { ...current }; delete next[field]; return next; })} className={buttonClass}>Keep mine</button></div></div>}

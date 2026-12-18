@@ -10,7 +10,7 @@ describe('Seller Workspace tags', () => {
     fireEvent.paste(input, { clipboardData: { getData: () => text } });
   };
 
-  it('creates removable chips from typing and pasting, then saves unique trimmed tags', async () => {
+  it('creates removable chips from typing and pasting, then saves normalized tags', async () => {
     const onSave = vi.fn().mockResolvedValue(undefined);
     render(<SellerListingEditor onSave={onSave} />);
     const input = screen.getByLabelText('Tags');
@@ -30,6 +30,62 @@ describe('Seller Workspace tags', () => {
     expect(onSave).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
       tags: 'GLP-1 receptors, Diabetes Mellitus, Type 2, Obesity, Longitudinal data, Final tag',
     }), undefined);
+  });
+
+  it.each([
+    ['listing write', `  Alpha\t Beta ; ; ${'a'.repeat(40)} ,\r\n Straße ,alpha beta,STRASSE; Gamma   Delta\n`,
+      `Alpha Beta, ${'a'.repeat(40)}, Straße, Gamma Delta`],
+    ['draft write', '  Data\t quality ; ; bioinformatics, Data Quality\r\n imaging ',
+      'Data quality, bioinformatics, imaging'],
+    ['Unicode line separators', `${'a'.repeat(25)}\u2028${'b'.repeat(25)}\u2029Straße\u0085STRASSE`,
+      `${'a'.repeat(25)}, ${'b'.repeat(25)}, Straße`],
+    ['Python whitespace and code point lengths', `a${' '.repeat(60)}b\u001cc; ${'😀'.repeat(40)}`,
+      `a b c, ${'😀'.repeat(40)}`],
+  ])('normalizes %s tags before saving', async (_name, text, expected) => {
+    const onSave = vi.fn().mockResolvedValue(undefined);
+    const onNext = vi.fn();
+    render(<SellerListingEditor onSave={onSave} onNext={onNext} />);
+    const input = screen.getByLabelText('Tags');
+    fireEvent.change(input, { target: { value: text } });
+    expect(input.getAttribute('aria-invalid')).toBe('false');
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Next: Review →' })));
+    expect(onSave).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ tags: expected }), undefined);
+    expect(onNext).toHaveBeenCalledOnce();
+  });
+
+  it('keeps an overlong tag available to remove when it folds to a valid tag', async () => {
+    const onSave = vi.fn().mockResolvedValue(undefined);
+    const valid = 'ß'.repeat(21);
+    const overlong = 's'.repeat(42);
+    render(<SellerListingEditor onSave={onSave} />);
+    const input = screen.getByLabelText('Tags');
+    paste(input, `${valid}; ${overlong}`);
+    const save = screen.getByRole<HTMLButtonElement>('button', { name: 'Save private draft' });
+    expect(input.getAttribute('aria-invalid')).toBe('true');
+    expect(save.disabled).toBe(true);
+    fireEvent.click(screen.getByRole('button', { name: `Remove tag ${overlong}` }));
+    await act(async () => fireEvent.click(save));
+    expect(onSave).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ tags: valid }), undefined);
+  });
+
+  it('ignores delimiter-only input and counts code points in the normalized draft total', async () => {
+    const onSave = vi.fn().mockResolvedValue(undefined);
+    render(<SellerListingEditor onSave={onSave} />);
+    const input = screen.getByLabelText('Tags');
+    paste(input, ' ; \r\n,');
+    expect(screen.queryByRole('list', { name: 'Listing tags' })).toBeNull();
+
+    const tags = Array.from({ length: 23 }, (_, index) => `${String(index).padStart(2, '0')}${'😀'.repeat(38)}`);
+    const lastTag = '😀'.repeat(34);
+    paste(input, [...tags, lastTag].join(';'));
+    const save = screen.getByRole<HTMLButtonElement>('button', { name: 'Save private draft' });
+    expect(save.disabled).toBe(false);
+    fireEvent.change(input, { target: { value: 'extra' } });
+    expect(save.disabled).toBe(true);
+    expect(screen.getByText('Shorten your tags to 1,000 characters in total.')).toBeTruthy();
+    fireEvent.change(input, { target: { value: '' } });
+    await act(async () => fireEvent.click(save));
+    expect(onSave).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ tags: [...tags, lastTag].join(', ') }), undefined);
   });
 
   it('blocks Save and Review for overlong tags and accepts exactly 40 characters', async () => {

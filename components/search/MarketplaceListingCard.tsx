@@ -123,7 +123,7 @@ export function MarketplaceListingCard({ listing }: { listing: CardListing }) {
             {format}
           </span>
         ))}
-        <ListingTagPills tags={tags} className={tagClass} />
+        <ListingTagPills tags={tags} className={tagClass} maxVisible={4} />
       </div>
 
       <div className="mt-auto flex flex-wrap items-center gap-2 pt-5 text-xs">

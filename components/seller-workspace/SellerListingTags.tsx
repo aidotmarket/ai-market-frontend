@@ -1,23 +1,9 @@
 import GrowingTextarea from './GrowingTextarea';
+import { MAX_TAG_LENGTH, tagSeparators, tagTooLong } from '@/lib/listing-tags';
 
-const separators = /[,;\r\n]/;
-const limitHint = 'Tags can be up to 40 characters — split long phrases into separate tags';
+const limitHint = `Tags can be up to ${MAX_TAG_LENGTH} characters — split long phrases into separate tags`;
 
-export function parseSellerTags(value: string) {
-  const tags = new Map<string, string>();
-  for (const part of value.split(separators)) {
-    const tag = part.trim();
-    const key = tag.toLowerCase();
-    if (tag && !tags.has(key)) tags.set(key, tag);
-  }
-  return [...tags.values()];
-}
-
-export function tagTooLong(tag: string) {
-  return [...tag].length > 40;
-}
-
-export default function SellerListingTags({ id, tags, input, onInput, onTags, onFocus, className, tooManyCharacters }: {
+export default function SellerListingTags({ id, tags, input, onInput, onTags, onFocus, className, tooManyCharacters, overlong }: {
   id: string;
   tags: string[];
   input: string;
@@ -26,11 +12,11 @@ export default function SellerListingTags({ id, tags, input, onInput, onTags, on
   onFocus: () => void;
   className: string;
   tooManyCharacters: boolean;
+  overlong: boolean;
 }) {
-  const overlong = tags.some(tagTooLong) || tagTooLong(input.trim());
   const hintId = `${id}-hint`;
   const commit = (text: string) => {
-    onTags(parseSellerTags([...tags, text].join(',')));
+    onTags([...tags, text]);
     onInput('');
   };
 
@@ -51,7 +37,7 @@ export default function SellerListingTags({ id, tags, input, onInput, onTags, on
         aria-invalid={overlong || tooManyCharacters} aria-describedby={hintId}
         onChange={event => {
           const text = event.currentTarget.value;
-          if (separators.test(text) && !(event.nativeEvent as InputEvent).isComposing) commit(text);
+          if (tagSeparators.test(text) && !(event.nativeEvent as InputEvent).isComposing) commit(text);
           else onInput(text);
         }}
         onBlur={() => { if (input) commit(input); }}

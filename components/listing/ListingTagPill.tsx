@@ -1,16 +1,13 @@
-const VISIBLE_TAG_LIMIT = 4;
+import { normalizeListingTags } from '@/lib/listing-tags';
 
-export function ListingTagPills({ tags, className }: { tags: readonly string[]; className: string }) {
-  const uniqueTags = new Map<string, string>();
-  for (const storedTag of tags) {
-    for (const part of storedTag.split(/[,;\r\n]/)) {
-      const tag = part.trim().replace(/\s+/g, ' ');
-      const key = tag.toLowerCase();
-      if (tag && !uniqueTags.has(key)) uniqueTags.set(key, tag);
-    }
-  }
-  const visibleTags = Array.from(uniqueTags.values()).slice(0, VISIBLE_TAG_LIMIT);
-  const hiddenTagCount = uniqueTags.size - visibleTags.length;
+export function ListingTagPills({ tags, className, maxVisible }: {
+  tags: readonly string[];
+  className: string;
+  maxVisible?: number;
+}) {
+  const uniqueTags = normalizeListingTags(tags);
+  const visibleTags = uniqueTags.slice(0, maxVisible);
+  const hiddenTagCount = uniqueTags.length - visibleTags.length;
 
   return (
     <>
