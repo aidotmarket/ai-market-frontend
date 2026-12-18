@@ -497,10 +497,18 @@ describe('sealed continuity checkpoint', () => {
     });
 
     describe('expiry ownership lookup', () => {
-      function atCutoff() {
+      function atCutoff(witnessed = false) {
         const f = fixture(scope);
         f.grant.accountId = 'account-a';
-        const cp = ready(f.open());
+        let token = Symbol();
+        const invalidate = () => { token = Symbol(); };
+        if (witnessed) {
+          f.storage.setItem.mockImplementation((slot, raw) => { f.entries.set(slot, raw); invalidate(); });
+          f.storage.removeItem.mockImplementation(slot => { if (f.entries.delete(slot)) invalidate(); });
+        }
+        const cp = ready(witnessed
+          ? openCheckpoint({ ...f.options, expiryInvalidationToken: () => token }, 'start', credential, key)
+          : f.open());
         if (scope.kind === 'listing') {
           accept(cp, question);
           accept(cp, { type: 'begin-turn' });
@@ -509,7 +517,7 @@ describe('sealed continuity checkpoint', () => {
         const draft = accept(cp, laterEdit).draft;
         const [slot, raw] = [...f.entries][0];
         f.setTime(startedAt + hour);
-        return { ...f, cp, draft, slot, raw };
+        return { ...f, cp, draft, slot, raw, invalidate };
       }
 
       function sealSuccessor(slot: string) {
@@ -524,7 +532,7 @@ describe('sealed continuity checkpoint', () => {
       const expired = { status: 'expired', cleanupPending: false };
 
       it.each(['cached copy', 'empty slot'])('keeps the draft after nested expiry returns the %s', observation => {
-        const f = atCutoff();
+        const f = atCutoff(observation === 'empty slot');
         const recovered = { ...expired, unsentDraft: f.draft };
         f.storage.getItem.mockImplementationOnce(slot => {
           expect(f.cp.read()).toEqual(recovered);
@@ -633,6 +641,23 @@ describe('sealed continuity checkpoint', () => {
         expect(f.storage.removeItem).toHaveBeenCalledTimes(1);
       });
 
+      it('defers cleanup when the ownership verification withdraws authorization', () => {
+        const f = atCutoff(true);
+        f.storage.getItem.mockImplementationOnce(() => f.raw).mockImplementationOnce(() => f.raw);
+        f.storage.getItem.mockImplementationOnce(slot => {
+          f.authorization.mockReturnValue({ status: 'unavailable' });
+          f.invalidate();
+          return f.entries.get(slot) ?? null;
+        });
+        expect(f.cp.read()).toEqual({ ...expired, cleanupPending: true });
+        expect(f.entries.get(f.slot)).toBe(f.raw);
+        expect(f.storage.removeItem).not.toHaveBeenCalled();
+        f.authorization.mockReturnValue(f.grant);
+        f.invalidate();
+        expect(f.cp.read()).toEqual({ ...expired, unsentDraft: f.draft });
+        expect(f.storage.removeItem).toHaveBeenCalledTimes(1);
+      });
+
       it.each(['discard', 'revocation'])('keeps nested %s terminal across expiry', operation => {
         const f = atCutoff();
         const revoked = { status: 'revoked', cleanupPending: false };
@@ -685,6 +710,88 @@ describe('sealed continuity checkpoint', () => {
           expect(f.storage.removeItem).toHaveBeenCalledTimes(boundary === 'after lookup' ? 0 : 1);
         },
       );
+
+      describe.each(['immediately after removal', 'during later recovery'] as const)('final disclosure %s', phase => {
+        function atDisclosure() {
+          const f = atCutoff(true);
+          const recovered = { ...expired, unsentDraft: f.draft };
+          const afterRemoval = phase === 'immediately after removal';
+          if (!afterRemoval) expect(f.cp.read()).toEqual(recovered);
+
+          function onFinalLookup(lookup: (slot: string) => string | null) {
+            for (let i = 0; i < (afterRemoval ? 3 : 2); i++) {
+              f.storage.getItem.mockImplementationOnce(slot => f.entries.get(slot) ?? null);
+            }
+            f.storage.getItem.mockImplementationOnce(lookup);
+          }
+
+          function onFinalAuthorization(authorize: () => typeof f.grant) {
+            f.authorization.mockReturnValueOnce(f.grant);
+            if (afterRemoval) f.authorization.mockReturnValueOnce(f.grant);
+            f.authorization.mockImplementationOnce(authorize);
+          }
+
+          return { ...f, recovered, onFinalLookup, onFinalAuthorization };
+        }
+
+        it('withholds the draft when the final lookup returns the empty slot after withdrawing authorization', () => {
+          const f = atDisclosure();
+          const nested: ReturnType<typeof f.cp.read>[] = [];
+          const slots: (string | null)[] = [];
+          f.onFinalLookup(slot => {
+            f.authorization.mockReturnValue({ status: 'unavailable' });
+            f.invalidate();
+            nested.push(f.cp.read());
+            const raw = f.entries.get(slot) ?? null;
+            slots.push(raw);
+            return raw;
+          });
+          expect(f.cp.read()).toEqual(expired);
+          expect(nested).toEqual([expired]);
+          expect(slots).toEqual([null]);
+          expect(f.cp.read()).toEqual(expired);
+          f.authorization.mockReturnValue(f.grant);
+          f.invalidate();
+          expect(f.cp.read()).toEqual(f.recovered);
+          expect(f.storage.removeItem).toHaveBeenCalledTimes(1);
+        });
+
+        it.each(['current', 'cached empty'])('preserves a successor installed by final authorization with a %s lookup', lookup => {
+          const f = atDisclosure();
+          const successor = sealSuccessor(f.slot);
+          f.onFinalAuthorization(() => {
+            f.entries.set(f.slot, successor);
+            f.invalidate();
+            return f.grant;
+          });
+          if (lookup === 'cached empty') f.onFinalLookup(() => null);
+          expect(f.cp.read()).toEqual(expired);
+          expect(f.cp.read()).toEqual(expired);
+          expect(f.entries.get(f.slot)).toBe(successor);
+          expect(f.storage.removeItem).toHaveBeenCalledTimes(1);
+          f.storage.removeItem(f.slot);
+          expect(f.cp.read()).toEqual(expired);
+        });
+
+        it.each(['authorization', 'lookup'])('makes release terminal during final %s', boundary => {
+          const f = atDisclosure();
+          const nested: ReturnType<typeof f.cp.read>[] = [];
+          const release = () => {
+            f.cp.release();
+            nested.push(f.cp.read());
+          };
+          if (boundary === 'authorization') {
+            f.onFinalAuthorization(() => { release(); return f.grant; });
+          } else {
+            f.onFinalLookup(slot => { release(); return f.entries.get(slot) ?? null; });
+          }
+          const released = { status: 'unavailable' };
+          expect(f.cp.read()).toEqual(released);
+          expect(nested).toEqual([released]);
+          expect(f.cp.discard()).toEqual(released);
+          expect(f.storage.removeItem).toHaveBeenCalledTimes(1);
+        });
+      });
 
       it('keeps verified ownership when removal lands but its acknowledgement fails', () => {
         const f = atCutoff();

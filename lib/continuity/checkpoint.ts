@@ -50,6 +50,12 @@ export type CheckpointOptions = {
    * To authorize only a live unsent draft after expiry, report the same binding
    * with its elapsed cutoff. A bare expired decision cannot authorize disclosure. */
   authorization: (scope: FlowScope, credential: string) => Authorization;
+  /** Side-effect-free witness for expiry's final authorization and slot lookup.
+   * Without it, authorization must return the current decision and getItem must
+   * observe the current slot without changing either. Otherwise supply a token
+   * and replace it with a fresh symbol synchronously on every change to effective
+   * authorization or the slot, even if the previous state is restored. */
+  expiryInvalidationToken?: () => symbol;
   now?: () => number;
   /** A clock whose authority is uncertain returns undefined without expiring the sealed copy. */
   authorizationTime?: () => number | undefined;
@@ -223,7 +229,7 @@ export function openCheckpoint(
   credential: string,
   serverKey: Uint8Array,
 ): { status: 'ready'; checkpoint: Checkpoint } | { status: Failure } {
-  const { storage, authorizationTime = options.now ?? Date.now, authorization } = options;
+  const { storage, authorizationTime = options.now ?? Date.now, authorization, expiryInvalidationToken } = options;
   const scope = { ...options.scope };
   if (!validScope(scope) || !hexCredential.test(credential) || serverKey.byteLength !== 32) {
     return { status: 'denied' };
@@ -446,6 +452,24 @@ export function openCheckpoint(
     return false;
   }
 
+  function readExpiryToken() {
+    try {
+      return expiryInvalidationToken ? expiryInvalidationToken() : null;
+    } catch {
+      return undefined;
+    }
+  }
+
+  function verifyExpiryObservation(token: ReturnType<typeof readExpiryToken>) {
+    const raw = readSettledExpiryCopy();
+    if (isReleased() || raw === undefined) return undefined;
+    if (token !== undefined && token === readExpiryToken()) return raw;
+    // An observed successor is enough to give up ownership. Otherwise leave
+    // the removal obligation and any verified draft for a later stable check.
+    if (raw !== null) reconcileExpiryCopy(raw);
+    return undefined;
+  }
+
   function expire(authorized: boolean): Exclude<ReadResult, { status: 'active' }> {
     const terminal = terminalResult();
     if (terminal) return terminal;
@@ -469,6 +493,7 @@ export function openCheckpoint(
       const confirmed = observed === undefined ? undefined : readSettledExpiryCopy();
       const afterConfirmation = terminalResult();
       if (afterConfirmation) return afterConfirmation;
+      const beforeAuthorization = readExpiryToken();
       const fresh = refreshAuthorization();
       const afterAuthorization = terminalResult();
       if (afterAuthorization) return afterAuthorization;
@@ -484,7 +509,7 @@ export function openCheckpoint(
       if (confirmed === undefined) return expiryResult(false);
 
       // Authorization can replace the slot. Keep this check adjacent to removal.
-      const verified = readSettledExpiryCopy();
+      const verified = verifyExpiryObservation(beforeAuthorization);
       if (isReleased()) return { status: 'unavailable' };
       if (verified === undefined) return expiryResult(false);
       const canRecover = authorized && fresh.authorized;
@@ -502,6 +527,7 @@ export function openCheckpoint(
       }
       if (isReleased()) return { status: 'unavailable' };
       if (!canRecover || !expiryDraft) return expiryResult(false);
+      const afterRemovalToken = readExpiryToken();
       const afterRemoval = refreshAuthorization();
       const afterRemovalAuthorization = terminalResult();
       if (afterRemovalAuthorization) return afterRemovalAuthorization;
@@ -509,7 +535,7 @@ export function openCheckpoint(
 
       // The final authorization can also install a successor. An empty slot
       // still permits recovery, even when removal reported failure.
-      const remaining = readSettledExpiryCopy();
+      const remaining = verifyExpiryObservation(afterRemovalToken);
       if (isReleased()) return { status: 'unavailable' };
       if (remaining === undefined) return expiryResult(false);
       if (remaining !== null) reconcileExpiryCopy(remaining);
