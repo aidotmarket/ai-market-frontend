@@ -56,6 +56,19 @@ function fixture(accountId: string | null = null) {
   return { admission, restore, snapshot, grant, authorization, storage, streamQuestion, slot: 'ai-market:continuity:flow' };
 }
 
+function qualifiedFixture(accountId: string | null = null) {
+  const f = fixture(accountId);
+  const clock = vi.fn<NonNullable<ListingAdmission['qualifiedClock']>>(deadline => Date.now() >= deadline ? 'expired' : 'active');
+  const missPostCommit = () => {
+    f.storage.setItem.mockImplementationOnce((name, value) => {
+      sessionStorage.setItem(name, value);
+      clock.mockReturnValueOnce('uncertain');
+    });
+  };
+  const admission = { ...f.admission, qualifiedClock: clock };
+  return { ...f, clock, admission, missPostCommit, restore: () => ({ ...f.restore(), qualifiedClock: clock }) };
+}
+
 function widget(admission: ListingAdmission | null | undefined, listingId = 'listing-a', listingSlug = 'alpha') {
   return (
     <ListingContinuity.Provider value={admission}>
@@ -93,6 +106,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   sessionStorage.clear();
   auth(null);
+  window.history.replaceState(null, '', '/listings/alpha');
   vi.stubGlobal('fetch', vi.fn(() => { throw new Error('Unexpected network request'); }));
 });
 
@@ -103,6 +117,190 @@ afterEach(() => {
   expect(conversations.replyToConversation).not.toHaveBeenCalled();
   expect(fetch).not.toHaveBeenCalled();
   vi.unstubAllGlobals();
+});
+
+describe('qualified mounted Listing', () => {
+  it('adopts the same seal after missed start, edit, terminal and question recovery samples', async () => {
+    const f = qualifiedFixture();
+    f.missPostCommit();
+    render(widget(f.admission));
+    f.missPostCommit();
+    edit('Sealed question');
+    expect(question()).toBe('Sealed question');
+    const reply = stream();
+    f.streamQuestion.mockResolvedValueOnce({ body: reply.body });
+    ask();
+    f.missPostCommit();
+    await act(async () => reply.event('safe_failure', { outcome: 'retrieval_unavailable' }));
+    expect(f.snapshot().turns[0].result).toEqual({ kind: 'fallback', outcome: 'retrieval_unavailable' });
+    expect(screen.queryByRole('button', { name: 'Retry saving result' })).toBeNull();
+    f.missPostCommit();
+    fireEvent.click(screen.getByRole('button', { name: 'Use this question' }));
+    expect(question()).toBe('Sealed question');
+    expect(f.snapshot().draft.question).toBe(question());
+    expect(f.streamQuestion).toHaveBeenCalledTimes(1);
+  });
+
+  it('adopts a committed begin-turn as interrupted without dispatch and reconciles an interrupt write', async () => {
+    const f = qualifiedFixture();
+    render(widget(f.admission));
+    edit('Question before dispatch');
+    f.missPostCommit();
+    ask();
+    expect(f.streamQuestion).not.toHaveBeenCalled();
+    expect(f.snapshot().turns[0].result.kind).toBe('interrupted');
+    expect(screen.getByRole('button', { name: 'Use this question' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Use this question' }));
+    f.streamQuestion.mockResolvedValueOnce({ interrupted: true });
+    ask();
+    f.missPostCommit();
+    await settle();
+    expect(f.snapshot().turns.at(-1)?.result.kind).toBe('interrupted');
+    expect(screen.queryByRole('button', { name: 'Retry saving result' })).toBeNull();
+    expect(f.streamQuestion).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([false, true])('binds the exact anonymous seal with post-bind clock loss persistent=%s', persistent => {
+    const f = qualifiedFixture();
+    const view = render(widget(f.admission));
+    edit('Draft at handoff');
+    act(() => auth('buyer-a'));
+    f.authorization.mockReturnValue({ ...f.grant, accountId: 'buyer-a', sessionGeneration: 'bound' });
+    if (persistent) {
+      f.storage.setItem.mockImplementationOnce((name, value) => {
+        sessionStorage.setItem(name, value);
+        f.clock.mockReturnValue('uncertain');
+      });
+    } else f.missPostCommit();
+    view.rerender(widget(f.restore()));
+    expect(question()).toBe(persistent ? '' : 'Draft at handoff');
+    expect(f.snapshot()).toMatchObject({ accountId: 'buyer-a', revision: 2, draft: { question: 'Draft at handoff' } });
+    expect(f.streamQuestion).not.toHaveBeenCalled();
+    if (persistent) {
+      f.clock.mockReturnValue('active');
+      fireEvent.focus(window);
+      expect(question()).toBe('');
+      view.rerender(widget(f.restore()));
+      expect(question()).toBe('Draft at handoff');
+    }
+    act(() => auth('buyer-b'));
+    f.authorization.mockReturnValue({ ...f.grant, accountId: 'buyer-b', sessionGeneration: 'other' });
+    view.rerender(widget(f.restore()));
+    expect(question()).toBe('');
+  });
+
+  it('withholds on clock loss, regains the sealed draft, and never regains active access after expiry', () => {
+    const f = qualifiedFixture();
+    render(widget(f.admission));
+    edit('Copy across clock observations');
+    const seal = sessionStorage.getItem(f.slot);
+    f.clock.mockReturnValue('uncertain');
+    fireEvent.focus(window);
+    expect(question()).toBe('');
+    expect(sessionStorage.getItem(f.slot)).toBe(seal);
+    f.clock.mockReturnValue('active');
+    fireEvent.focus(window);
+    expect(question()).toBe('Copy across clock observations');
+    f.clock.mockReturnValue('expired');
+    fireEvent.focus(window);
+    expect(question()).toBe('Copy across clock observations');
+    expect(sessionStorage.getItem(f.slot)).toBeNull();
+    f.clock.mockReturnValue('active');
+    fireEvent.focus(window);
+    expect(question()).toBe('');
+    expect(screen.queryByRole('button', { name: 'Ask allAI' })).toBeNull();
+    f.clock.mockReturnValue('expired');
+    fireEvent.focus(window);
+    expect(question()).toBe('Copy across clock observations');
+    f.authorization.mockReturnValue({ status: 'revoked' });
+    fireEvent.focus(window);
+    expect(question()).toBe('');
+  });
+
+  it.each(['route', 'account', 'admission'] as const)('drops a copy-only draft when the %s changes', boundary => {
+    const f = qualifiedFixture();
+    const view = render(widget(f.admission));
+    edit('Only the original live widget can copy');
+    f.clock.mockReturnValue('expired');
+    fireEvent.focus(window);
+    expect(question()).toBe('Only the original live widget can copy');
+    if (boundary === 'route') {
+      window.history.replaceState(null, '', '/listings/elsewhere');
+      fireEvent.popState(window);
+      window.history.replaceState(null, '', '/listings/alpha');
+    } else if (boundary === 'account') {
+      act(() => auth('other-account'));
+      act(() => auth(null));
+    } else {
+      view.rerender(widget(f.restore()));
+    }
+    fireEvent.focus(window);
+    expect(question()).toBe('');
+    expect(screen.queryByRole('button', { name: 'Ask allAI' })).toBeNull();
+    expect(sessionStorage.getItem(f.slot)).toBeNull();
+  });
+
+  it('aborts a seller request at cutoff and keeps delivery uncertainty beside neutral copy text', async () => {
+    auth('buyer-a');
+    const f = qualifiedFixture('buyer-a');
+    let acknowledge!: (value: { id: string }) => void;
+    conversations.createInquiry.mockReturnValueOnce(new Promise(resolve => { acknowledge = resolve; }));
+    render(widget(f.admission));
+    edit('Question dispatched to seller');
+    fireEvent.click(screen.getByRole('button', { name: anonymousAllAIResources('en').listingRecovery.sendSeller }));
+    const signal = conversations.createInquiry.mock.calls[0][3] as AbortSignal;
+    f.clock.mockReturnValue('expired');
+    fireEvent.focus(window);
+    expect(signal.aborted).toBe(true);
+    expect(question()).toBe('Question dispatched to seller');
+    expect(screen.getByText('Listing Q&A expired. Your draft is available to copy.')).toBeTruthy();
+    expect(screen.getByText(anonymousAllAIResources('en').listingRecovery.sellerUnconfirmed)).toBeTruthy();
+    expect(screen.queryByRole('button')).toBeNull();
+    expect(screen.queryByRole('link')).toBeNull();
+    await act(async () => acknowledge({ id: 'late-inquiry' }));
+    expect(question()).toBe('Question dispatched to seller');
+    expect(sessionStorage.getItem(f.slot)).toBeNull();
+    expect(conversations.createInquiry).toHaveBeenCalledTimes(1);
+  });
+
+  it('adopts the draft clear after a confirmed seller send despite a missed post-commit sample', async () => {
+    auth('buyer-a');
+    const f = qualifiedFixture('buyer-a');
+    conversations.createInquiry.mockResolvedValueOnce({ id: 'confirmed-inquiry' });
+    render(widget(f.admission));
+    edit('Question sent to seller');
+    f.missPostCommit();
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: anonymousAllAIResources('en').listingRecovery.sendSeller })));
+    expect(question()).toBe('');
+    expect(f.snapshot().draft.question).toBe('');
+    expect(screen.getByText(anonymousAllAIResources('en').listingRecovery.sellerSent)).toBeTruthy();
+  });
+
+  it('withholds the acknowledged seller question when cutoff prevents clearing its seal', async () => {
+    auth('buyer-a');
+    const f = qualifiedFixture('buyer-a');
+    let acknowledge!: (value: { id: string }) => void;
+    conversations.createInquiry.mockReturnValueOnce(new Promise(resolve => { acknowledge = resolve; }));
+    render(widget(f.admission));
+    edit('Confirmed question at cutoff');
+    fireEvent.click(screen.getByRole('button', { name: anonymousAllAIResources('en').listingRecovery.sendSeller }));
+    f.clock.mockReturnValueOnce('active').mockReturnValueOnce('active').mockReturnValueOnce('active').mockReturnValue('expired');
+    await act(async () => acknowledge({ id: 'confirmed-at-cutoff' }));
+    expect(question()).toBe('');
+    expect(screen.queryByText(/available to copy/)).toBeNull();
+    expect(screen.queryByText(anonymousAllAIResources('en').listingRecovery.sellerUnconfirmed)).toBeNull();
+    expect(sessionStorage.getItem(f.slot)).toBeNull();
+  });
+
+  it('does not expose the legacy clock draft at expiry', () => {
+    vi.useFakeTimers();
+    const f = fixture();
+    render(widget(f.admission));
+    edit('Legacy sealed draft');
+    act(() => vi.advanceTimersByTime(60_000));
+    expect(question()).toBe('');
+    expect(screen.queryByText(/available to copy/)).toBeNull();
+  });
 });
 
 describe('admitted listing Q&A through InquiryWidget', () => {
@@ -489,7 +687,7 @@ describe('admitted listing Q&A through InquiryWidget', () => {
 
   it('rechecks shortened expiry even if the operation that observes it cannot seal', async () => {
     vi.useFakeTimers();
-    const f = fixture();
+    const f = qualifiedFixture();
     render(widget(f.admission));
     const s = stream();
     f.streamQuestion.mockResolvedValueOnce({ body: s.body });

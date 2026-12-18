@@ -2,7 +2,7 @@
 
 import { createContext } from 'react';
 import type { AnonymousAllAILocale, AnonymousSafeOutcome } from '@/lib/i18n/anonymous-allai';
-import { clearRetiredCheckpoint, openCheckpoint, type CheckpointOptions, type FlowScope } from './checkpoint';
+import { clearRetiredCheckpoint, openCheckpoint, type CheckpointOptions, type FlowScope, type QualifiedListingClock } from './checkpoint';
 import type { Snapshot } from './state';
 
 export type ListingScope = Extract<FlowScope, { kind: 'listing' }>;
@@ -24,6 +24,9 @@ export type ListingAdmission = {
   credential: string;
   key: Uint8Array;
   authOwner: number;
+  /** Qualified server time for the mounted live reader. */
+  qualifiedClock?: QualifiedListingClock;
+  attachLiveReader?: () => () => void;
   /** Initial HTTP admission may enter auth only through a prepared return attempt. */
   requirePreparedReturn?: true;
   /** Managed transport protects uncertain turns even before a response arrives. */
@@ -67,6 +70,7 @@ export function isListingQuestionProtected(snapshot: Snapshot<'listing'> | null,
 
 export function openListingCheckpoint(admission: ListingAdmission, accountId: string | null, isCurrentBinding: () => boolean) {
   const { options, operation, credential, key } = admission;
+  const liveClock = admission.recovery ? undefined : admission.qualifiedClock;
   let opening = true;
   const scopedOptions: CheckpointOptions = {
     ...options,
@@ -79,16 +83,19 @@ export function openListingCheckpoint(admission: ListingAdmission, accountId: st
       return decision;
     },
   };
-  let opened = openCheckpoint(scopedOptions, operation, credential, key);
+  let opened = openCheckpoint(scopedOptions, operation, credential, key, liveClock);
   if (operation === 'start' && opened.status === 'exists') {
     // The same admission may encounter its own sealed slot during a React effect remount.
-    opened = openCheckpoint(scopedOptions, 'restore', credential, key);
+    opened = openCheckpoint(scopedOptions, 'restore', credential, key, liveClock);
   }
-  if (opened.status === 'expired' || opened.status === 'revoked') clearRetiredCheckpoint(scopedOptions, credential);
+  if ((!liveClock && opened.status === 'expired') || opened.status === 'revoked') clearRetiredCheckpoint(scopedOptions, credential);
   if (opened.status !== 'ready') return null;
 
   const { checkpoint } = opened;
-  const restored = checkpoint.read();
+  let restored = checkpoint.read();
+  if (liveClock && operation === 'start' && restored.status === 'unavailable' && restored.clockUnavailable) {
+    restored = checkpoint.read();
+  }
   if (restored.status === 'active' && restored.snapshot.kind === 'listing' && restored.snapshot.accountId !== undefined
     && (!admission.recovery || admission.recovery.matchesRevision(restored.snapshot.revision))) {
     if (restored.snapshot.accountId === accountId) {
@@ -97,10 +104,13 @@ export function openListingCheckpoint(admission: ListingAdmission, accountId: st
     }
     if (restored.snapshot.accountId === null && accountId !== null) {
       const bound = checkpoint.accept({ type: 'bind-listing', accountId });
-      if (bound.status === 'accepted' && bound.snapshot.kind === 'listing') {
-        admission.recovery?.acceptRevision(bound.snapshot.revision);
+      const readback = bound.status !== 'accepted' && bound.committed ? checkpoint.read() : undefined;
+      const snapshot = bound.status === 'accepted' ? bound.snapshot : readback?.status === 'active' ? readback.snapshot : undefined;
+      if (snapshot?.kind === 'listing' && snapshot.accountId === accountId
+        && snapshot.revision === restored.snapshot.revision + 1 && (!liveClock || isCurrentBinding())) {
+        admission.recovery?.acceptRevision(snapshot.revision);
         opening = false;
-        return { checkpoint, snapshot: bound.snapshot };
+        return { checkpoint, snapshot };
       }
     }
   }

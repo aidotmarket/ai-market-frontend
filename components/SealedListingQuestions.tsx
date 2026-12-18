@@ -29,6 +29,7 @@ type View = {
   restoredQuestion?: string;
   sellerPending?: boolean;
   sellerUnconfirmed?: boolean;
+  expired?: boolean;
   sellerConflict?: boolean;
   sellerError?: string;
   inquiryId?: string;
@@ -138,10 +139,11 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
   useLayoutEffect(() => bindResource?.({ listingId, destination }), [bindResource, listingId, destination]);
 
   useLayoutEffect(() => {
+    const qualified = Boolean(admission?.qualifiedClock && !admission.recovery);
     const bindingIsCurrent = () => {
       const auth = useAuthStore.getState();
       return auth.hydrated && isAuthSessionOwner(owner) && auth.isAuthenticated === isAuthenticated
-        && authSessionIdentity(auth) === accountId;
+        && authSessionIdentity(auth) === accountId && (!qualified || window.location.pathname === destination);
     };
     if (!admission || suspendedAdmissions.current.has(admission) || !hydrated
       || accountId === undefined || admission.authOwner !== owner
@@ -158,6 +160,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
       return;
     }
     const { checkpoint } = opened;
+    const detachReader = qualified ? admission.attachLiveReader?.() : undefined;
     const scope = { listingId, destination, ...listingVisit(admission) };
     const { streamQuestion, managedStream, recovery, anonymousReturn } = admission;
     const suspendAdmission = () => {
@@ -169,6 +172,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
     let expiryTimer: ReturnType<typeof setTimeout>;
     let scheduledDeadline: number | undefined;
     let snapshot: ListingSnapshot | null = opened.snapshot;
+    let waitingForClock = false;
     let abort: (() => void) | undefined;
     let unsaved: TerminalAction | undefined;
     let writeFailed = false;
@@ -189,10 +193,21 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
     let sellerConflict = false;
     let sellerError: string | undefined;
     let inquiryId: string | undefined;
+    let sentDraftRevision: number | undefined;
 
     function publish() {
       setView({ snapshot, writeFailed, unsavedTurn: Boolean(unsaved), sellerChoice,
         restoredQuestion, sellerPending: Boolean(sellerRequest), sellerUnconfirmed, sellerConflict, sellerError, inquiryId });
+    }
+
+    function abortPending() {
+      abort?.();
+      const request = sellerRequest;
+      if (request) {
+        sellerUnconfirmed = true;
+        sellerRequest = undefined;
+        request.abort();
+      }
     }
 
     function release() {
@@ -202,10 +217,10 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
       sellerChoice = undefined;
       restoredQuestion = undefined;
       unsaved = undefined;
-      abort?.();
-      sellerRequest?.abort();
+      abortPending();
       clearTimeout(expiryTimer);
       checkpoint.release();
+      detachReader?.();
     }
 
     function suspend() {
@@ -215,57 +230,101 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
       setView({ snapshot: null });
     }
 
-    function revalidate() {
+    function revalidate(readback?: ReturnType<typeof checkpoint.read>) {
       if (!active) return false;
-      const result = checkpoint.read();
+      const result = readback ?? checkpoint.read();
       const sameBinding = bindingIsCurrent();
-      if (result.status === 'active' && sameBinding) {
+      const hidden = qualified && !isVisible();
+      if (result.status === 'active' && sameBinding && !hidden) {
+        if (waitingForClock && result.snapshot.kind === 'listing') {
+          waitingForClock = false;
+          if (snapshot === null) {
+            snapshot = result.snapshot;
+            recoverPending();
+            publish();
+          }
+        }
         scheduleExpiry();
         return true;
       }
-      const draft = !recovery && sameBinding && result.status === 'expired' && result.unsentDraft && 'question' in result.unsentDraft
-        ? result.unsentDraft.question : undefined;
-      if (draft !== undefined) {
-        // The expired handle has dropped its history and key. Keep checking
-        // the binding while its live-only draft is visible.
+      if (qualified && sameBinding && ((result.status === 'unavailable' && result.clockUnavailable)
+        || (result.status === 'active' && hidden))) {
+        waitingForClock = true;
+        snapshot = null;
+        sellerChoice = undefined;
+        restoredQuestion = undefined;
+        unsaved = undefined;
+        abortPending();
+        setView({ snapshot: null });
+        scheduleExpiry(true);
+      } else if (qualified && sameBinding && result.status === 'expired') {
         suspendAdmission();
         controls.current = null;
         snapshot = null;
+        sellerChoice = undefined;
+        restoredQuestion = undefined;
         unsaved = undefined;
-        abort?.();
+        abortPending();
         clearTimeout(expiryTimer);
-        setView({ snapshot: null, draft });
+        const draft = result.unsentDraft && 'question' in result.unsentDraft
+          && (sentDraftRevision === undefined || result.draftRevision !== sentDraftRevision) ? result.unsentDraft.question : undefined;
+        setView({ snapshot: null, expired: true, draft, sellerUnconfirmed });
       } else {
         suspend();
       }
       return false;
     }
 
-    function scheduleExpiry() {
+    function scheduleExpiry(uncertain = false) {
       const deadline = checkpoint.deadline();
-      if (scheduledDeadline === deadline) return;
+      if (scheduledDeadline === deadline && !uncertain) return;
       clearTimeout(expiryTimer);
       scheduledDeadline = deadline;
       expiryTimer = setTimeout(() => {
         scheduledDeadline = undefined;
         revalidate();
-      }, Math.max(0, deadline - now()));
+      }, uncertain ? 25 : Math.max(0, deadline - now()));
+    }
+
+    function adopt(next: ListingSnapshot, action: Action) {
+      snapshot = next;
+      recovery?.acceptRevision(next.revision);
+      if (recovery && restoredQuestion !== undefined) restoredQuestion = selectedListingQuestion(next, recovery.selection);
+      if (action.type === 'edit-question') sellerChoice = undefined;
+      writeFailed = false;
+      publish();
+      return next;
+    }
+
+    function recoverPending() {
+      const turn = snapshot?.turns.at(-1);
+      if (!abort && turn?.result.kind === 'pending') {
+        unsaved = { type: 'interrupt-turn', ordinal: turn.ordinal, privateReply: turn.privateReply };
+      }
     }
 
     function accept(action: Action) {
-      if (!active || !bindingIsCurrent()) return null;
+      if (!active || !bindingIsCurrent() || (qualified && !isVisible())) return null;
+      if (waitingForClock) {
+        revalidate();
+        return null;
+      }
       const result = checkpoint.accept(action);
       scheduleExpiry();
       if (result.status === 'accepted' && result.snapshot.kind === 'listing') {
-        snapshot = result.snapshot;
-        recovery?.acceptRevision(result.snapshot.revision);
-        if (recovery && restoredQuestion !== undefined) {
-          restoredQuestion = selectedListingQuestion(result.snapshot, recovery.selection);
+        return adopt(result.snapshot, action);
+      }
+      if (result.status !== 'accepted' && result.committed) {
+        const readback = checkpoint.read();
+        if (readback.status === 'active' && readback.snapshot.kind === 'listing' && bindingIsCurrent()) {
+          const next = adopt(readback.snapshot, action);
+          if (action.type !== 'begin-turn') return next;
+          const turn = next.turns.at(-1);
+          if (turn?.result.kind === 'pending') saveTerminal({ type: 'interrupt-turn', ordinal: turn.ordinal, privateReply: turn.privateReply });
+          return null;
         }
-        if (action.type === 'edit-question') sellerChoice = undefined;
-        writeFailed = false;
-        publish();
-        return snapshot;
+        revalidate(readback);
+        return null;
       }
       if (result.status === 'storage-failed' || result.status === 'capacity' || result.status === 'invalid-transition') {
         writeFailed = true;
@@ -285,7 +344,8 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
     }
 
     async function ask(questionLocale: AnonymousAllAILocale) {
-      if (abort || unsaved || !revalidate()) return;
+      const wasWaiting = waitingForClock;
+      if (abort || unsaved || !revalidate() || wasWaiting) return;
       // A restored pending turn must stay ineligible if the stream or its
       // terminal checkpoint write was interrupted before privacy was known.
       const begun = accept({ type: 'begin-turn', protectUntilTerminal: true });
@@ -302,9 +362,9 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
       let timer: ReturnType<typeof setTimeout>;
       const stop = () => {
         clearTimeout(timer);
+        abort = undefined;
         // Aborting can report a buffered privacy marker synchronously.
         controller.abort();
-        abort = undefined;
       };
       const current = () => active && abort === stop && bindingIsCurrent();
       const complete = () => {
@@ -411,23 +471,26 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
       publish();
       try {
         const inquiry = await createInquiry(listingId, exactQuestion, true, controller.signal);
-        if (!revalidate()) return;
+        if (sellerRequest !== controller || !revalidate()) return;
+        sellerRequest = undefined;
         inquiryId = inquiry.id;
         if (restoredQuestion === exactQuestion) {
           restoredQuestion = undefined;
           returnedDraft.current = null;
         }
         if (snapshot?.draft.question === exactQuestion && snapshot.draftRevision === sourceRevision) {
+          sentDraftRevision = sourceRevision;
           accept({ type: 'edit-question', question: '' });
         }
+        if (active && snapshot) publish();
       } catch (error) {
-        if (!revalidate()) return;
+        if (sellerRequest !== controller || !revalidate()) return;
         const failure = sellerQuestionFailure(error, copy);
         if (failure.kind === 'unconfirmed') sellerUnconfirmed = true;
         else if (failure.kind === 'conflict') sellerConflict = true;
         else sellerError = failure.message;
       } finally {
-        if (active && snapshot) {
+        if (active && snapshot && sellerRequest === controller) {
           sellerRequest = undefined;
           publish();
         }
@@ -488,10 +551,12 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
         hide();
       }
     });
-    window.addEventListener('focus', revalidate);
-    window.addEventListener('pageshow', revalidate);
+    const checkLifecycle = () => { revalidate(); };
+    window.addEventListener('focus', checkLifecycle);
+    if (qualified) window.addEventListener('popstate', checkLifecycle);
+    window.addEventListener('pageshow', checkLifecycle);
     window.addEventListener('pagehide', hide);
-    document.addEventListener('visibilitychange', revalidate);
+    document.addEventListener('visibilitychange', checkLifecycle);
     if (restored?.independentQuestion && snapshot?.draftRevision === 0) {
       accept({ type: 'edit-question', question: restored.independentQuestion });
     }
@@ -503,10 +568,11 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
     return () => {
       stopWidgetDraft?.();
       unsubscribe();
-      window.removeEventListener('focus', revalidate);
-      window.removeEventListener('pageshow', revalidate);
+      window.removeEventListener('focus', checkLifecycle);
+      if (qualified) window.removeEventListener('popstate', checkLifecycle);
+      window.removeEventListener('pageshow', checkLifecycle);
       window.removeEventListener('pagehide', hide);
-      document.removeEventListener('visibilitychange', revalidate);
+      document.removeEventListener('visibilitychange', checkLifecycle);
       if (active) {
         // Give an authoritative retirement observed during replacement a chance to clean up.
         checkpoint.read();
@@ -515,9 +581,10 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
     };
   }, [admission, accountId, destination, hydrated, isAuthenticated, listingId, owner]);
 
-  const { snapshot, draft, writeFailed, unsavedTurn, sellerChoice, restoredQuestion, sellerPending, sellerUnconfirmed,
-    sellerConflict, sellerError, inquiryId } = view;
-  const question = snapshot?.draft.question ?? draft ?? initialInput?.question ?? '';
+  const { snapshot, draft, expired, writeFailed, unsavedTurn, sellerChoice, restoredQuestion, sellerPending, sellerUnconfirmed,
+    sellerConflict, sellerError, inquiryId } = admission?.qualifiedClock && !admission.recovery && !visible
+    ? { snapshot: null, expired: view.expired } : view;
+  const question = snapshot?.draft.question ?? (expired ? (visible ? draft ?? '' : '') : initialInput?.question ?? '');
   const pending = snapshot?.turns.at(-1)?.result.kind === 'pending';
   const sellerButton = (text: string, ordinal?: number, sourceRevision?: number) => {
     if (admission?.recovery || isListingQuestionProtected(snapshot, text)) return null;
@@ -576,14 +643,15 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
         </button>
       </div>}
       {!returnHold && !snapshot && (!initialEditable || initialInput) && <p role="status" className="mb-3 text-sm text-gray-700">
-        {initialInput?.pending ? 'Opening Listing Q&A…' : 'Listing Q&A is unavailable for this session.'}
+        {expired && visible && draft ? 'Listing Q&A expired. Your draft is available to copy.'
+          : initialInput?.pending ? 'Opening Listing Q&A…' : 'Listing Q&A is unavailable for this session.'}
       </p>}
       <textarea aria-label="Your question" autoComplete="off" rows={3} value={question}
-        readOnly={!snapshot && !initialEditable}
+        readOnly={expired || (!snapshot && !initialEditable)}
         onChange={(event) => {
           const current = controls.current;
           if (current && current.admission === admission) current.accept({ type: 'edit-question', question: event.target.value });
-          else if (initialEditable) admissionInput?.edit(resource, event.target.value);
+          else if (!expired && initialEditable) admissionInput?.edit(resource, event.target.value);
         }}
         placeholder="What would you like to know about this dataset?"
         className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#3F51B5]"
@@ -618,8 +686,8 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
       {sellerConflict && <p role="alert">{copy.sellerAlreadyExists}{' '}
         <Link href="/dashboard/inquiries" className="underline">{copy.viewInquiries}</Link>
       </p>}
-      {sellerUnconfirmed && <p role="status">{copy.sellerUnconfirmed}{' '}
-        <Link href="/dashboard/inquiries" className="underline">{copy.viewInquiries}</Link>
+      {sellerUnconfirmed && (!expired || visible) && <p role="status">{copy.sellerUnconfirmed}{' '}
+        {!expired && <Link href="/dashboard/inquiries" className="underline">{copy.viewInquiries}</Link>}
       </p>}
       {inquiryId && <p role="status">{copy.sellerSent}{' '}
         <Link href={`/dashboard/inquiries/${encodeURIComponent(inquiryId)}`} className="underline">{copy.viewInquiry}</Link>

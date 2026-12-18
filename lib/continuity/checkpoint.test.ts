@@ -65,6 +65,83 @@ function read(checkpoint: ReturnType<typeof ready>) {
   return result.snapshot;
 }
 
+describe('qualified mounted Listing checkpoint', () => {
+  it('lets only the current reader take the draft and removes only its own seal', () => {
+    const f = fixture(listing);
+    const clock = vi.fn<NonNullable<Parameters<typeof openCheckpoint>[4]>>(() => 'active');
+    const stale = ready(openCheckpoint(f.options, 'start', credential, key, clock));
+    accept(stale, question);
+    const current = ready(openCheckpoint(f.options, 'restore', credential, key, clock));
+    accept(current, { type: 'edit-question', question: 'Current draft' });
+    const sealed = [...f.entries];
+    clock.mockReturnValue('expired');
+    expect(stale.read()).toEqual({ status: 'expired', cleanupPending: false });
+    expect([...f.entries]).toEqual(sealed);
+    expect(current.accept(question)).toMatchObject({ status: 'expired' });
+    expect([...f.entries]).toEqual(sealed);
+    expect(current.read()).toEqual({
+      status: 'expired', cleanupPending: false, unsentDraft: { question: 'Current draft' }, draftRevision: 2,
+    });
+    expect(f.entries.size).toBe(0);
+    const successor = ready(f.open());
+    accept(successor, { type: 'edit-question', question: 'Successor seal' });
+    expect(current.read()).toEqual({ status: 'expired', cleanupPending: false });
+    expect(read(successor).draft).toEqual({ question: 'Successor seal' });
+  });
+
+  it.each(['bare expiry', 'revocation', 'discard'] as const)('ends draft eligibility on %s and preserves a successor', event => {
+    const f = fixture(listing);
+    const clock = vi.fn<NonNullable<Parameters<typeof openCheckpoint>[4]>>(() => 'active');
+    const retired = ready(openCheckpoint(f.options, 'start', credential, key, clock));
+    accept(retired, question);
+    const successor = ready(f.open('restore'));
+    accept(successor, { type: 'edit-question', question: 'Successor draft' });
+    const sealed = [...f.entries];
+    if (event === 'bare expiry') {
+      f.authorization.mockReturnValueOnce({ status: 'expired' });
+      expect(retired.accept(question)).toMatchObject({ status: 'expired' });
+      expect(retired.read()).toEqual({ status: 'expired', cleanupPending: false });
+    } else if (event === 'revocation') {
+      f.authorization.mockReturnValueOnce({ status: 'revoked' });
+      expect(retired.read()).toEqual({ status: 'revoked', cleanupPending: false });
+    } else {
+      expect(retired.discard()).toEqual({ status: 'revoked', cleanupPending: false });
+    }
+    clock.mockReturnValue('expired');
+    expect(retired.read()).not.toHaveProperty('unsentDraft');
+    expect([...f.entries]).toEqual(sealed);
+  });
+
+  it('withholds at the final clock sample and checks a failed cleanup against its exact original seal', () => {
+    const f = fixture(listing);
+    const clock = vi.fn<NonNullable<Parameters<typeof openCheckpoint>[4]>>(() => 'active');
+    const checkpoint = ready(openCheckpoint(f.options, 'start', credential, key, clock));
+    accept(checkpoint, question);
+    f.storage.removeItem.mockImplementationOnce(() => { throw new Error('Storage unavailable'); });
+    clock.mockReturnValueOnce('expired').mockReturnValueOnce('uncertain').mockReturnValue('expired');
+    expect(checkpoint.read()).toEqual({ status: 'expired', cleanupPending: true });
+    expect(f.entries.size).toBe(1);
+    const successor = ready(f.open('restore'));
+    accept(successor, { type: 'edit-question', question: 'Replacement' });
+    expect(checkpoint.read()).toEqual({ status: 'expired', cleanupPending: false });
+    expect(read(successor).draft).toEqual({ question: 'Replacement' });
+  });
+
+  it.each(['session generation', 'revision floor'] as const)('checks the %s again before returning expired copy text', binding => {
+    const f = fixture(listing);
+    const clock = vi.fn<NonNullable<Parameters<typeof openCheckpoint>[4]>>(() => 'active');
+    const checkpoint = ready(openCheckpoint(f.options, 'start', credential, key, clock));
+    accept(checkpoint, question);
+    clock.mockReturnValue('expired');
+    f.authorization.mockReturnValueOnce(f.grant).mockReturnValue({
+      ...f.grant, ...(binding === 'session generation' ? { sessionGeneration: 'successor' } : { minimumRevision: 2 }),
+    });
+    expect(checkpoint.read()).toEqual({ status: 'expired', cleanupPending: false });
+    f.authorization.mockReturnValue(f.grant);
+    expect(checkpoint.read()).toEqual({ status: 'expired', cleanupPending: false });
+  });
+});
+
 describe('sealed continuity checkpoint', () => {
   it('withholds readback and stops a mutation when the clock loses authority during storage access', () => {
     const f = fixture(listing);

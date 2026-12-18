@@ -5,7 +5,7 @@ import { authSessionOwner, subscribeAuthSessionOwner } from '@/lib/auth-session-
 import { LISTING_UUID } from '@/lib/listing-http-status';
 import { validateListingRedirect } from '@/lib/redirect';
 import { useAuthStore } from '@/store/auth';
-import { clearRetiredCheckpoint, openCheckpoint, readRestoreCredential, scopeMatches } from './checkpoint';
+import { clearRetiredCheckpoint, openCheckpoint, readRestoreCredential, scopeMatches, type QualifiedListingClock } from './checkpoint';
 import { selectedListingQuestion, type ListingAdmission, type ListingReturnIntent, type ListingScope } from './listing';
 import { LISTING_RETURN_JOURNAL, loadListingReturnJournal, retireListingReturnJournal, saveListingReturnJournal, type ListingReturnJournal } from './listing-return-journal';
 import { encodeListingDiscovery, LISTING_TAB_FENCE, readListingDiscovery, type ListingDiscovery } from './listing-admission-discovery';
@@ -124,7 +124,7 @@ export function createHttpListingAdmissionProvider(document: Document, deps: Htt
     result.key?.fill(0);
   }
 
-  return createListingAdmissionProvider(document, {
+  return createProvider(document, {
     ...deps,
     managedStream: true,
     canStart: origin => enabled && deps.canStart(origin),
@@ -151,11 +151,17 @@ export function createHttpListingAdmissionProvider(document: Document, deps: Htt
     stream(origin, grant, question, locale, signal) {
       return streamListingQuestion(fetcher, apiOrigin, origin, grant, question, locale, signal, () => win!.crypto.randomUUID());
     },
-  }, enabled ? deps.returnAuthority ?? null : null, deps.marketplaceOwner);
+  }, enabled ? deps.returnAuthority ?? null : null, deps.marketplaceOwner, enabled ? clock.lowerBound : undefined);
 }
 
 export function createListingAdmissionProvider(document: Document, deps: ListingAdmissionDependencies,
   returnAuthority?: ReturnAuthority | null, marketplaceOwner?: HttpListingAdmissionDependencies['marketplaceOwner']): ListingAdmissionProvider {
+  return createProvider(document, deps, returnAuthority, marketplaceOwner);
+}
+
+function createProvider(document: Document, deps: ListingAdmissionDependencies,
+  returnAuthority?: ReturnAuthority | null, marketplaceOwner?: HttpListingAdmissionDependencies['marketplaceOwner'],
+  qualifiedLowerBound?: () => number | undefined): ListingAdmissionProvider {
   const existing = providers.get(document);
   if (existing) {
     if (marketplaceOwner) throw new Error('Listing admission already belongs to this document');
@@ -177,10 +183,13 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
   let issued: ListingInitialGrant | undefined;
   let decision: ListingInitialGrant | undefined;
   let deadline = 0;
+  let confirmedCutoff = false;
   let minimumRevision = 0;
   let latestTime = 0;
   let clockFailed = false;
   let request: AbortController | undefined;
+  let mountedPublication: AbortController | undefined;
+  let mountedReaders = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let sealed = false;
   let stopped = false;
@@ -328,11 +337,29 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
     } catch { /* Boot cleanup owns any remaining sealed copy. */ }
   }
 
+  function observePublishedCutoff() {
+    const lower = qualifiedLowerBound?.();
+    if (lower === undefined || lower < deadline) return false;
+    if (!confirmedCutoff) {
+      confirmedCutoff = true;
+      clearTimeout(timer);
+      key?.fill(0);
+      request?.abort();
+    }
+    return true;
+  }
+
+  const hasLiveReader = () => mountedReaders > 0 && mountedPublication === request;
+
   function scheduleExpiry(grant: ListingInitialGrant, now: number) {
     clearTimeout(timer);
     timer = setTimeout(() => {
       if (!origin || !bindingIsCurrent(origin)) return marketplaceOwner && sealed ? suspend() : stop();
       const observed = time(false);
+      if (qualifiedLowerBound && hasLiveReader()) {
+        if (observePublishedCutoff() || confirmedCutoff) return;
+        if (observed !== undefined && observed >= deadline) return scheduleExpiry(grant, observed);
+      }
       if (observed !== undefined && observed < deadline && (!deps.clock || deps.clock.remaining() > 0)) {
         return scheduleExpiry(grant, observed);
       }
@@ -348,18 +375,25 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
         return suspend();
       }
       stop(!sealed);
-    }, Math.max(0, Math.min(deadline - now, deps.clock?.remaining() ?? Infinity)));
+    }, qualifiedLowerBound && hasLiveReader() && now >= deadline ? 25
+      : Math.max(0, Math.min(deadline - now, deps.clock?.remaining() ?? Infinity)));
   }
 
-  function currentGrant(expected: Origin, binding: ListingInitialGrant) {
-    const now = time();
-    if (stopped || !isVisible() || !bindingIsCurrent(expected) || now === undefined || now < binding.startedAt || now >= deadline
-      || !decision || decision.credential !== binding.credential || !scopeMatches(decision.scope, binding.scope)
+  function publishedGrant(expected: Origin, binding: ListingInitialGrant) {
+    if (stopped || !bindingIsCurrent(expected) || !decision
+      || decision.credential !== binding.credential || !scopeMatches(decision.scope, binding.scope)
       || (restoringDocument && !canRestore(expected, binding.scope))) return;
     try {
       if ((returnAuthority !== undefined ? journalCurrent() : win!.sessionStorage.getItem(LISTING_TAB_FENCE) === fenceRaw)
         && deps.isCurrent(expected, decision) === true) return decision;
     } catch { /* The grant owner is unavailable. */ }
+  }
+
+  function currentGrant(expected: Origin, binding: ListingInitialGrant) {
+    if (confirmedCutoff || (hasLiveReader() && observePublishedCutoff())) return;
+    const now = hasLiveReader() ? time(false) : time();
+    if (!isVisible() || now === undefined || now < binding.startedAt || now >= deadline) return;
+    return publishedGrant(expected, binding);
   }
 
   async function authorize(expected: Origin, grant: ListingInitialGrant, controller: AbortController) {
@@ -392,11 +426,32 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
     const publication = request;
     const canceled = returnRecord?.phase === 'canceled' ? returnRecord : undefined;
     const currentCancellation = () => canceled && request === publication && returnRecord === canceled && journalCurrent();
+    const qualifiedClock: QualifiedListingClock | undefined = qualifiedLowerBound && (() => {
+      if (request !== publication) return confirmedCutoff ? 'retired' : 'uncertain';
+      if (observePublishedCutoff()) return 'expired';
+      if (confirmedCutoff) return 'retired';
+      const upper = time(false);
+      if (upper === undefined) {
+        time(); // Keep the existing clock-loss withdrawal and bounded restore.
+        return 'uncertain';
+      }
+      return isVisible() && upper >= grant.startedAt && upper < deadline ? 'active' : 'uncertain';
+    });
     return {
       operation: 'restore',
       authOwner: expected.authOwner,
       credential: grant.credential,
       key: material,
+      qualifiedClock,
+      attachLiveReader: qualifiedClock ? () => {
+        if (!publication || publication !== request || confirmedCutoff) return () => {};
+        if (mountedPublication !== publication) {
+          mountedPublication = publication;
+          mountedReaders = 0;
+        }
+        ++mountedReaders;
+        return () => { if (mountedPublication === publication) --mountedReaders; };
+      } : undefined,
       requirePreparedReturn: true,
       managedStream: deps.managedStream,
       anonymousReturn: canceled ? {
@@ -410,17 +465,20 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
       options: {
         scope: grant.scope,
         storage: win!.sessionStorage,
-        now: () => time() ?? latestTime,
+        now: () => time(!qualifiedClock) ?? latestTime,
         authorizationTime() {
-          const now = time();
+          if (confirmedCutoff || !isVisible()) return;
+          const observed = qualifiedClock ? time(false) : undefined;
+          const now = observed ?? time();
           // Withhold checkpoint operations at the upper cutoff without inferring retirement.
-          return deps.clock && now !== undefined && now >= deadline ? undefined : now;
+          return now !== undefined && (now < grant.startedAt || (deps.clock && now >= deadline)) ? undefined : now;
         },
         authorization(scope, credential) {
-          if (!journalPermitsReadback() || request !== publication || credential !== grant.credential || !scopeMatches(scope, grant.scope)) {
+          if ((!qualifiedClock && !isVisible()) || !journalPermitsReadback() || request !== publication
+            || credential !== grant.credential || !scopeMatches(scope, grant.scope)) {
             return { status: 'unavailable' };
           }
-          const current = currentGrant(expected, grant);
+          const current = publishedGrant(expected, grant);
           if (!current) return { status: 'unavailable' };
           return restoringDocument ? { ...current, minimumRevision: Math.max(1, current.minimumRevision) } : current;
         },
@@ -729,7 +787,7 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
   }
 
   function resume(expected: Origin, renewClockRetry = false) {
-    if (stopped || !isVisible() || !bindingIsCurrent(expected)) return;
+    if (stopped || confirmedCutoff || !isVisible() || !bindingIsCurrent(expected)) return;
     if (renewClockRetry) sealedClockRetryUsed = false;
     if (returnAuthority !== undefined && discovery && !loadReturn()) return;
     if (returnUnresolved()) {
@@ -893,6 +951,7 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
       if (entry && !eligibleToStart(expected)) stop();
       return;
     }
+    if (confirmedCutoff) return retireReturn();
     if (recoverSealed && sealed) {
       if (useAuthStore.getState().isAuthenticated) return stop();
       suspend();
@@ -951,6 +1010,7 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
     const visibility = () => {
       if (origin !== expected) return;
       if (!bindingIsCurrent(expected)) return recoverSealed && sealed && !stopped ? suspend() : stop();
+      if (hasLiveReader() && (observePublishedCutoff() || confirmedCutoff)) return;
       if (!isVisible()) return samplingClock && !stopped ? pauseClockSample() : suspend();
       if (entry) {
         if (!eligibleToStart(expected)) return stop();
@@ -969,6 +1029,8 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
     const focus = (event: Event) => {
       if (event.target !== win || origin !== expected) return;
       if (returnRequest && !marketplaceOwner) return;
+      if (hasLiveReader() && bindingIsCurrent(expected)
+        && (observePublishedCutoff() || confirmedCutoff || (time(false) ?? -Infinity) >= deadline)) return;
       if (sealed && (deps.clock || !request || decision)) invalidate(expected);
       else observeRoute();
     };
