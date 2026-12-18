@@ -473,7 +473,10 @@ describe('sealed continuity checkpoint', () => {
       expect(f.open('restore')).toEqual({ status: 'missing' });
     });
 
-    it.each(['removed', 'already missing', 'replaced', 'replaced before cutoff', 'revised', 'withdrawn', 'released', 'revoked'] as const)(
+    it.each([
+      'removed', 'removed before verification', 'already missing', 'replaced', 'replaced before cutoff',
+      'revised', 'withdrawn', 'rotated at the same revision', 'released', 'discarded', 'revoked', 'nested expiry',
+    ] as const)(
       'fences draft recovery when the native slot or binding is %s', outcome => {
         const f = fixture(scope);
         const storage = window.sessionStorage;
@@ -503,8 +506,11 @@ describe('sealed continuity checkpoint', () => {
 
           let successor: string | null = null;
           let nestedRead: ReturnType<typeof checkpoint.read> | undefined;
-          // Reenter on the final ownership check, after it reads the sealed copy.
-          f.authorization.mockReturnValueOnce(f.grant).mockReturnValueOnce(f.grant).mockImplementationOnce(() => {
+          if (outcome !== 'removed before verification') {
+            // Reenter on the final ownership check, after it reads the sealed copy.
+            f.authorization.mockReturnValueOnce(f.grant).mockReturnValueOnce(f.grant);
+          }
+          f.authorization.mockImplementationOnce(() => {
             if (outcome === 'replaced' || outcome === 'replaced before cutoff') {
               const next = ready(openCheckpoint(options, 'restore', credential, key));
               accept(next, laterEdit);
@@ -515,12 +521,15 @@ describe('sealed continuity checkpoint', () => {
               successor = storage.getItem(slot);
             } else if (outcome === 'released') {
               checkpoint.release();
+            } else if (outcome === 'discarded') {
+              expect(checkpoint.discard()).toEqual({ status: 'revoked', cleanupPending: false });
             } else if (outcome === 'revoked') {
               f.authorization.mockReturnValueOnce({ status: 'revoked' });
               nestedRead = checkpoint.read();
             } else {
               storage.removeItem(slot);
               if (outcome === 'withdrawn') bindingCurrent = false;
+              if (outcome === 'rotated at the same revision') f.grant.sessionGeneration = 'rotated';
             }
             if (outcome === 'withdrawn') {
               f.setTime(startedAt + hour);
@@ -528,19 +537,28 @@ describe('sealed continuity checkpoint', () => {
               f.grant.expiresAt = startedAt + 1;
               f.setTime(f.grant.expiresAt);
             }
+            if (outcome === 'nested expiry' || outcome === 'withdrawn'
+              || outcome === 'rotated at the same revision' || outcome === 'replaced') {
+              nestedRead = checkpoint.read();
+            }
             return f.grant;
           });
 
           const expired = { status: 'expired', cleanupPending: false };
+          const expiredDraft = { ...expired, unsentDraft: draft };
           expect(checkpoint.read()).toEqual({
-            removed: { ...expired, unsentDraft: draft },
+            removed: expiredDraft,
+            'removed before verification': expired,
             'already missing': expired,
             replaced: expired,
             'replaced before cutoff': { status: 'conflict' },
             revised: { status: 'conflict' },
             withdrawn: expired,
+            'rotated at the same revision': expired,
             released: { status: 'unavailable' },
+            discarded: { status: 'revoked', cleanupPending: false },
             revoked: { status: 'revoked', cleanupPending: false },
+            'nested expiry': expiredDraft,
           }[outcome]);
           expect(storage.getItem(slot)).toBe(outcome === 'released' ? sealed : successor);
           if (outcome === 'revised') {
@@ -549,6 +567,10 @@ describe('sealed continuity checkpoint', () => {
             expect(checkpoint.read()).toEqual({ ...expired, unsentDraft: draft });
           }
           if (outcome === 'revoked') expect(nestedRead).toEqual({ status: 'revoked', cleanupPending: false });
+          if (outcome === 'nested expiry') expect(nestedRead).toEqual(expiredDraft);
+          if (outcome === 'withdrawn' || outcome === 'rotated at the same revision' || outcome === 'replaced') {
+            expect(nestedRead).toEqual(expired);
+          }
           if (outcome === 'removed') {
             expect(openCheckpoint(options, 'restore', credential, key)).toEqual({ status: 'expired' });
             expect(checkpoint.accept(laterEdit)).toEqual({ status: 'expired' });
@@ -563,6 +585,62 @@ describe('sealed continuity checkpoint', () => {
         }
       },
     );
+
+    it.each(['cutoff', 'clock loss'] as const)('checks for %s after the final native ownership read', event => {
+      const f = fixture(scope);
+      const storage = window.sessionStorage;
+      const slot = `ai-market:continuity:${scope.flowId}`;
+      const getItem = Storage.prototype.getItem;
+      let time: number | undefined = startedAt;
+      storage.removeItem(slot);
+      const checkpoint = ready(openCheckpoint(
+        { ...f.options, storage, authorizationTime: () => time }, 'start', credential, key,
+      ));
+      if (scope.kind === 'listing') {
+        accept(checkpoint, question);
+        accept(checkpoint, { type: 'begin-turn' });
+        accept(checkpoint, { type: 'finish-turn', ordinal: 1, result: { kind: 'answered', answer: 'Private history' } });
+      }
+      const live = accept(checkpoint, edit);
+      const sealed = storage.getItem(slot);
+      const cutoff = startedAt + hour;
+      time = cutoff - 1;
+      let reads = 0;
+      const spy = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(function (this: Storage, name) {
+        const value = getItem.call(this, name);
+        if (this === storage && name === slot && ++reads === 4) {
+          time = event === 'cutoff' ? cutoff : undefined;
+        }
+        return value;
+      });
+      try {
+        const expired = { status: 'expired', cleanupPending: false };
+        const expiredDraft = { ...expired, unsentDraft: live.draft };
+        const result = checkpoint.read();
+        spy.mockRestore();
+        if (event === 'clock loss') {
+          expect(reads).toBe(4);
+          expect(result).toEqual({ status: 'unavailable' });
+          expect(storage.getItem(slot)).toBe(sealed);
+          time = cutoff - 1;
+          expect(read(checkpoint)).toEqual(live);
+          time = cutoff;
+          expect(checkpoint.read()).toEqual(expiredDraft);
+        } else {
+          expect(reads).toBe(5); // Four verification reads and expiry cleanup.
+          expect(result).toEqual(expiredDraft);
+        }
+        expect(storage.getItem(slot)).toBeNull();
+        time = undefined;
+        expect(checkpoint.read()).toEqual(expired);
+        time = cutoff;
+        expect(checkpoint.read()).toEqual(expiredDraft);
+      } finally {
+        spy.mockRestore();
+        checkpoint.release();
+        storage.removeItem(slot);
+      }
+    });
 
     it.each(['current', 'stale', 'retrieval fails'] as const)('rechecks the cutoff after retrieving a %s copy', scenario => {
       const f = fixture(scope);

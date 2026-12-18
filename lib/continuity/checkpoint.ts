@@ -319,6 +319,7 @@ export function openCheckpoint(
   let discardRequested = false;
   let revocationNeedsLookup = false;
   let unsentDraft: Snapshot['draft'] | undefined;
+  let observedReadCopy: string | undefined;
 
   function dropSnapshot() {
     snapshot = undefined;
@@ -326,6 +327,7 @@ export function openCheckpoint(
   }
 
   function retire(reason: NonNullable<typeof retirement>) {
+    observedReadCopy = undefined;
     if (reason !== 'expired') unsentDraft = undefined;
     if (reason === 'conflict' || reason === 'released') stored = null;
     retirement = reason;
@@ -342,7 +344,7 @@ export function openCheckpoint(
       return stored !== null;
     }
     const ownsCopy = stored !== null && raw === stored;
-    // At cutoff the same check may have seen our copy before reentrant cleanup
+    // At cutoff an in-progress read may have seen our copy before reentrant cleanup
     // removed it. A vacant slot can retain that draft but needs no removal.
     if (retainLiveDraft && snapshot && (ownsCopy || (raw === null && stored === observedCopy))) {
       unsentDraft = snapshot.draft;
@@ -404,7 +406,28 @@ export function openCheckpoint(
     }
   }
 
-  function check(observedCopy?: string): Exclude<ReadResult, { status: 'active' }> | { status: 'active' } {
+  function finishCheck(
+    checkedRevision: number,
+    authorized: boolean,
+    decisionExpired = false,
+  ): Exclude<ReadResult, { status: 'active' }> | { status: 'active' } {
+    const timing = deadlineStatus();
+    const afterTiming = settledRetirement();
+    if (afterTiming) return afterTiming;
+    if (revision !== checkedRevision) return { status: 'conflict' };
+    if (decisionExpired || timing === 'expired' || retirement === 'expired') {
+      return expire(authorized && timing !== 'unavailable', observedReadCopy);
+    }
+    if (retirement === 'conflict') return { status: 'conflict' };
+    if (!authorized || timing === 'unavailable') return { status: 'unavailable' };
+    if (discardRequested) {
+      retire('discarded');
+      return { status: 'revoked', cleanupPending: discardOwnedCopy() };
+    }
+    return { status: 'active' };
+  }
+
+  function check(): ReturnType<typeof finishCheck> {
     const settled = settledRetirement(true);
     if (settled) return settled;
     const checkedRevision = revision;
@@ -421,6 +444,7 @@ export function openCheckpoint(
     }
     if (decision.status === 'active' && !matching) retire('conflict');
     const authorized = decision.status === 'active' && matching && validGrant(decision, scope, credential);
+    if (!authorized) observedReadCopy = undefined;
     if (authorized) {
       deadline = Math.min(deadline, grantDeadline(decision));
       minimumRevision = Math.max(minimumRevision, decision.minimumRevision);
@@ -433,40 +457,38 @@ export function openCheckpoint(
       // A retry can wait for binding confirmation when revalidation is unresolved.
       return { status: 'revoked', cleanupPending: true };
     }
-    const timing = deadlineStatus();
-    const afterTiming = settledRetirement();
-    if (afterTiming) return afterTiming;
-    if (revision !== checkedRevision) return { status: 'conflict' };
-    if (decision.status === 'expired' || timing === 'expired' || retirement === 'expired') {
-      return expire(authorized && timing !== 'unavailable', observedCopy);
-    }
-    if (retirement === 'conflict') return { status: 'conflict' };
-    if (!authorized || timing === 'unavailable') return { status: 'unavailable' };
-    if (discardRequested) {
-      retire('discarded');
-      return { status: 'revoked', cleanupPending: discardOwnedCopy() };
-    }
-    return { status: 'active' };
+    return finishCheck(checkedRevision, authorized, decision.status === 'expired');
   }
 
-  function verifyReadCopy(expected: string): ReturnType<typeof check> {
+  function verifyReadCopy(expected: string, final = false): ReturnType<typeof check> {
     let raw: string | null | undefined;
     try {
       raw = storage.getItem(slot);
     } catch {
       // Recheck authority even if retrieval fails so retirement can still run.
     }
-    const result = check(raw === expected ? expected : undefined);
-    if (result.status !== 'active') return result;
-    if (raw === undefined) return { status: 'unavailable' };
-    if (stored !== expected) return { status: 'conflict' };
+    if (raw != null && raw !== expected) observedReadCopy = undefined;
+    const previousObservation = observedReadCopy;
+    // Let synchronous reentry use this observation. The sealed copy also
+    // identifies the revision, so an edit cannot inherit its evidence.
+    if (raw === expected && stored === expected) observedReadCopy = expected;
     try {
-      if (raw === expected && storage.getItem(slot) === expected) return result;
-    } catch {
-      return { status: 'unavailable' };
+      const result = check();
+      if (result.status !== 'active') return result;
+      if (raw === undefined) return { status: 'unavailable' };
+      if (stored !== expected) return { status: 'conflict' };
+      let confirmed: boolean;
+      try {
+        confirmed = raw === expected && storage.getItem(slot) === expected;
+      } catch {
+        return { status: 'unavailable' };
+      }
+      if (confirmed) return final ? finishCheck(revision, true) : result;
+      retire('conflict');
+      return { status: 'conflict' };
+    } finally {
+      if (observedReadCopy === expected) observedReadCopy = previousObservation;
     }
-    retire('conflict');
-    return { status: 'conflict' };
   }
 
   function read(): ReadResult {
@@ -478,7 +500,7 @@ export function openCheckpoint(
     const retrieved = verifyReadCopy(expected);
     if (retrieved.status !== 'active') return retrieved;
     const published = structuredClone(live);
-    const final = verifyReadCopy(expected);
+    const final = verifyReadCopy(expected, true);
     if (final.status !== 'active') return final;
     return { status: 'active', snapshot: published, automaticSend: 'disarmed' };
   }

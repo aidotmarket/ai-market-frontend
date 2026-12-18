@@ -1003,6 +1003,7 @@ describe('HTTP listing return navigation', () => {
     { event: 'expiry', during: 'journal write' },
     { event: 'clock loss', during: 'journal write' },
     { event: 'expiry', during: 'final sealed read' },
+    { event: 'clock loss', during: 'final sealed read' },
   ] as const)(
     'keeps the seal and allows cancellation after $event during the $during', async ({ event, during }) => {
       useAuthStore.setState({ isLoading: false });
@@ -1016,14 +1017,19 @@ describe('HTTP listing return navigation', () => {
         expect(sealed).not.toBeNull();
         let prepared = false;
         let sealedReads = 0;
-        let crossedDuringReadback = false;
+        const advanceClock = () => {
+          if (event === 'clock loss') {
+            const monotonic = h.original.win.performance.now();
+            vi.spyOn(h.original.win.performance, 'now').mockReturnValueOnce(monotonic);
+          }
+          vi.setSystemTime(Date.now() + 200);
+        };
         const getItem = Storage.prototype.getItem;
         vi.spyOn(Storage.prototype, 'getItem').mockImplementation(function (this: Storage, name) {
           const value = getItem.call(this, name);
-          if (prepared && name === slot && during === 'final sealed read' && ++sealedReads === 4) {
-            // Restore reads once, the first check brackets authorization, then the final check reads before authorization.
-            crossedDuringReadback = true;
-            vi.setSystemTime(Date.now() + 200);
+          if (prepared && name === slot && during === 'final sealed read' && ++sealedReads === 5) {
+            // Restore reads once and both ownership checks bracket authorization.
+            advanceClock();
           }
           return value;
         });
@@ -1032,18 +1038,13 @@ describe('HTTP listing return navigation', () => {
           setItem.call(this, name, value);
           if (name === LISTING_RETURN_JOURNAL && JSON.parse(value).phase === 'prepared') {
             prepared = true;
-            if (during !== 'journal write') return;
-            if (event === 'clock loss') {
-              const monotonic = h.original.win.performance.now();
-              vi.spyOn(h.original.win.performance, 'now').mockReturnValueOnce(monotonic);
-            }
-            vi.setSystemTime(Date.now() + 200);
+            if (during === 'journal write') advanceClock();
           }
         });
         h.setFloor(1);
         h.held.set('prepare', Promise.resolve(h.receipt('prepare', 'c1'.repeat(32), cutoff)));
         await chooseHttpReturn('login');
-        if (during === 'final sealed read') expect(crossedDuringReadback).toBe(true);
+        if (during === 'final sealed read') expect(sealedReads).toBe(5);
         expect(router.push).not.toHaveBeenCalled();
         expect(sessionStorage.getItem(slot)).toBe(sealed);
         expect(JSON.parse(sessionStorage.getItem(LISTING_RETURN_JOURNAL)!)).toMatchObject({
