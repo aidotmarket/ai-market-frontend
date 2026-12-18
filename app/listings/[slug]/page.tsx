@@ -26,7 +26,7 @@ import ListingPurchasePanel from '@/components/ListingPurchasePanel';
 import UsdcLargePurchaseRequest from '@/components/UsdcLargePurchaseRequest';
 import ScanFindingsBadge from '@/components/listings/ScanFindingsBadge';
 import BackendListingHtml from '@/components/BackendListingHtml';
-import ListingTagPill from '@/components/listing/ListingTagPill';
+import { ListingTagPills } from '@/components/listing/ListingTagPill';
 import ListingDocumentation from '@/components/listing/ListingDocumentation';
 import { selectListingDocumentation } from '@/lib/listingDocumentation';
 import FileBreakdown from './FileBreakdown';
@@ -275,9 +275,7 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
                 {formatMarketplaceCategoryName(cat)}
               </span>
             ))}
-            {listing.tags.map((tag, index) => (
-              <ListingTagPill key={index} tag={tag} className="bg-[#E8EAF6] px-3 py-1 text-sm text-[#3F51B5]" />
-            ))}
+            <ListingTagPills tags={listing.tags} className="bg-[#E8EAF6] px-3 py-1 text-sm text-[#3F51B5]" />
           </div>
 
           </>}

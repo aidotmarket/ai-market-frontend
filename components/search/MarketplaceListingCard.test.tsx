@@ -18,7 +18,7 @@ describe('MarketplaceListingCard', () => {
   };
 
   it('truncates oversized legacy tag pills and shows the remaining tag count', () => {
-    const oversizedTag = 'Glucose outcomes for Type 2 diabetes\n'.repeat(4).trim();
+    const oversizedTag = 'Glucose outcomes for Type 2 diabetes in a long-term virtual cohort';
     const tags = [oversizedTag, 'second', 'third', 'fourth', 'fifth', 'sixth'];
     const html = renderToStaticMarkup(<MarketplaceListingCard listing={{ ...searchItem, tags, price: 42 }} />);
     const pill = html.match(/<span title="Glucose outcomes[^"]*" class="([^"]*)">/)?.[1].split(' ');
@@ -27,6 +27,19 @@ describe('MarketplaceListingCard', () => {
     for (const tag of tags.slice(1, 4)) expect(html).toContain(`title="${tag}"`);
     for (const tag of tags.slice(4)) expect(html).not.toContain(tag);
     expect(html).toMatch(/title="2 more tags"[^>]*>\+2<\/span>/);
+  });
+
+  it('splits stored tags into distinct pills before counting overflow', () => {
+    const tags = [
+      'GLP-1\nsemaglutide\nDiabetes Mellitus, Type 2 virtual cohort',
+      ' glp-1 ; DIABETES   MELLITUS ; ; Follow-up ',
+    ];
+    const html = renderToStaticMarkup(<MarketplaceListingCard listing={{ ...searchItem, tags, price: 42 }} />);
+    const pillTitles = [...html.matchAll(/<span title="([^"]*)" class="[^"]*\btruncate\b/g)]
+      .map(([, title]) => title);
+
+    expect(pillTitles).toEqual(['GLP-1', 'semaglutide', 'Diabetes Mellitus', 'Type 2 virtual cohort']);
+    expect(html).toMatch(/title="1 more tags"[^>]*>\+1<\/span>/);
   });
 
   it('links to the dataset with touch handling and a hover-only lift', async () => {

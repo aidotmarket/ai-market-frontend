@@ -1474,17 +1474,19 @@ it.each([undefined,null,'<script>bad</script>'])('renders escaped pre-wrap buyer
   expect(description?.querySelector('script, strong')).toBeNull();
 });
 
-it('keeps all listing detail tags in single-line pills with their full titles', async () => {
+it('normalizes and caps listing detail tags in single-line pills with their full titles', async () => {
   fetchPublicListing.mockReset(); fetchListingVersions.mockReset();
-  const oversizedTag = 'Glucose outcomes for Type 2 diabetes\n'.repeat(4).trim();
-  const tags = [oversizedTag, 'second', 'third', 'fourth', 'fifth'];
+  const longTag = 'Glucose outcomes for Type 2 diabetes in a long-term virtual cohort';
+  const tags = [` GLP-1\r\nsemaglutide; Diabetes   Mellitus,${longTag}\n`, 'diabetes mellitus', 'Follow-up'];
   const buyer = document.createElement('div');
   buyer.innerHTML = await renderPage(makeListing({ tags }));
-  for (const tag of tags) {
-    const pill = [...buyer.querySelectorAll('span[title]')].find(element => element.getAttribute('title') === tag);
-    expect(pill?.textContent).toBe(tag);
-    expect(Array.from(pill?.classList ?? [])).toEqual(expect.arrayContaining(['whitespace-nowrap', 'truncate', 'max-w-[200px]']));
+  const pills = [...buyer.querySelectorAll<HTMLSpanElement>('span.truncate[title]')];
+  expect(pills.map(pill => pill.title)).toEqual(['GLP-1', 'semaglutide', 'Diabetes Mellitus', longTag]);
+  for (const pill of pills) {
+    expect(pill.textContent).toBe(pill.title);
+    expect([...pill.classList]).toEqual(expect.arrayContaining(['whitespace-nowrap', 'max-w-[200px]']));
   }
+  expect(buyer.querySelector('span[title="1 more tags"]')?.textContent).toBe('+1');
 });
 
 it('renders human category labels for primary, secondary and unknown categories', async () => {
