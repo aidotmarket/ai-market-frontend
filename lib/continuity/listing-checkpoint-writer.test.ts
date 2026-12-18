@@ -1,0 +1,354 @@
+import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, expect, it, vi } from 'vitest';
+import { openCheckpoint, type CheckpointOptions, type FlowScope } from './checkpoint';
+import type { ListingCheckpointOwner } from './listing-checkpoint-writer';
+
+const scope: Extract<FlowScope, { kind: 'listing' }> = {
+  kind: 'listing', resourceId: 'listing', destination: '/listings/listing',
+  flowId: 'flow', visitId: 'visit', generation: 'generation',
+};
+const credential = '4a'.repeat(32);
+const key = new Uint8Array(32).fill(42);
+const start = 10_000;
+const cutoff = 20_000;
+const edit = (question: string) => ({ type: 'edit-question' as const, question });
+
+function fixture(accountId: string | null = null) {
+  const grant = {
+    status: 'active' as const, scope, credential, accountId, sessionGeneration: 'session',
+    startedAt: start, expiresAt: cutoff, minimumRevision: 0,
+  };
+  const time: { value: number | undefined } = { value: start };
+  const entries = new Map<string, string>();
+  const storage = {
+    getItem: vi.fn((slot: string) => entries.get(slot) ?? null),
+    setItem: vi.fn((slot: string, value: string) => { entries.set(slot, value); }),
+    removeItem: vi.fn((slot: string) => { entries.delete(slot); }),
+  };
+  const binding = { document: Symbol(), publication: Symbol(), accountId, lease: {}, deadline: cutoff };
+  const lifetime = new AbortController();
+  const report = vi.fn<ListingCheckpointOwner['report']>(async () => 'applied');
+  const owner: ListingCheckpointOwner = {
+    authorize(context, revision) {
+      if (context.document === binding.document && context.publication === binding.publication
+        && context.accountId === binding.accountId && context.sessionGeneration === 'session') {
+        return { publication: binding.publication, lease: binding.lease, revision, deadline: binding.deadline };
+      }
+    },
+    report,
+  };
+  const options = {
+    storage, scope, authorization: () => grant, authorizationTime: () => time.value,
+    listingWriter: { owner, document: binding.document, publication: binding.publication, signal: lifetime.signal },
+  };
+  function open(mode: 'start' | 'restore' = 'start', overrides?: Partial<CheckpointOptions>) {
+    const result = openCheckpoint({ ...options, ...overrides }, mode, credential, key);
+    if (result.status !== 'ready') throw new Error(result.status);
+    return result.checkpoint;
+  }
+  return { entries, storage, grant, time, binding, lifetime, report, options, open };
+}
+
+type Reply = Awaited<ReturnType<ListingCheckpointOwner['report']>>;
+
+function delayed() {
+  let reply!: (result: Reply) => void;
+  const result = new Promise<Reply>(resolve => { reply = resolve; });
+  return { result, reply };
+}
+
+async function settle() {
+  await new Promise<void>(resolve => setImmediate(resolve));
+}
+
+describe('sealed listing checkpoint dispatch', () => {
+  it('recovers the exact observation from a persisted encrypted replacement with a fresh owner interface', async () => {
+    const f = fixture();
+    const directory = mkdtempSync(join(tmpdir(), 'listing-seal-'));
+    const file = join(directory, 'checkpoint');
+    function diskStorage(): CheckpointOptions['storage'] {
+      return {
+        getItem: () => existsSync(file) ? readFileSync(file, 'utf8') : null,
+        setItem: (_slot, raw) => {
+          writeFileSync(file + '.new', raw, { flush: true });
+          renameSync(file + '.new', file);
+        },
+        removeItem: () => rmSync(file, { force: true }),
+      };
+    }
+    try {
+      const original = f.open('start', { storage: diskStorage() });
+      f.report.mockResolvedValueOnce('unavailable');
+      expect(original.accept(edit('persisted private draft')).status).toBe('accepted');
+      await settle();
+      expect(readFileSync(file, 'utf8')).not.toContain('persisted private draft');
+      expect(f.report).toHaveBeenCalledTimes(1);
+      original.release();
+      const event = f.report.mock.calls[0][2];
+      f.binding.lease = {};
+      const recoverReport = vi.fn<ListingCheckpointOwner['report']>(async () => 'applied');
+      const fresh = f.open('restore', { storage: diskStorage(), listingWriter: {
+        ...f.options.listingWriter,
+        owner: { authorize: f.options.listingWriter.owner.authorize, report: recoverReport },
+      } });
+      await settle();
+      expect(recoverReport).toHaveBeenCalledExactlyOnceWith(expect.anything(), f.binding.lease, event, true);
+      expect(fresh.read()).toMatchObject({ status: 'active', snapshot: { revision: 1,
+        draft: { question: 'persisted private draft' } } });
+      fresh.release();
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it('uses the verified revision-zero baseline and serializes durable edits and correlated turns', async () => {
+    const f = fixture();
+    const first = delayed();
+    const checkpoint = f.open();
+    const baseline = [...f.entries.values()][0];
+    expect(checkpoint.read()).toMatchObject({ status: 'active', snapshot: { revision: 0 } });
+    expect(f.report).not.toHaveBeenCalled();
+    f.report.mockImplementationOnce(async (_binding, _lease, event) => {
+      expect([...f.entries.values()][0]).not.toBe(baseline);
+      expect(Object.isFrozen(event)).toBe(true);
+      return first.result;
+    });
+    expect(checkpoint.accept(edit('private draft'))).toMatchObject({ status: 'accepted', snapshot: { revision: 1 } });
+    await settle();
+    expect(checkpoint.accept(edit('private question')).status).toBe('accepted');
+    expect(checkpoint.accept({ type: 'begin-turn', protectUntilTerminal: true }).status).toBe('accepted');
+    expect(checkpoint.accept({ type: 'finish-turn', ordinal: 1, privateReply: true,
+      result: { kind: 'answered', answer: 'private answer' } }).status).toBe('accepted');
+    expect(f.report).toHaveBeenCalledTimes(1);
+    first.reply('applied');
+    await settle();
+    const events = f.report.mock.calls.map(([, , event]) => event);
+    expect(events).toEqual([
+      { id: expect.any(String), kind: 'edit', previousRevision: 0, revision: 1 },
+      { id: expect.any(String), kind: 'edit', previousRevision: 1, revision: 2 },
+      { id: expect.any(String), kind: 'pending-turn', previousRevision: 2, revision: 3, ordinal: 1, turnId: expect.any(String) },
+      { id: expect.any(String), kind: 'terminal-turn', previousRevision: 3, revision: 4, ordinal: 1, turnId: expect.any(String) },
+    ]);
+    expect(events[2]).toMatchObject({ turnId: (events[3] as { turnId: string }).turnId });
+    expect(new Set(events.map(event => event.id)).size).toBe(4);
+    for (const [binding, lease, event] of f.report.mock.calls) {
+      expect(binding).toEqual({ document: f.binding.document, publication: f.binding.publication,
+        scope, accountId: null, sessionGeneration: 'session' });
+      expect(lease).toBe(f.binding.lease);
+      expect(JSON.stringify(event)).not.toContain('private');
+    }
+    expect(JSON.stringify([...f.entries.values()])).not.toContain('private');
+    const restored = f.open('restore');
+    expect(restored.read()).toMatchObject({ status: 'active', automaticSend: 'disarmed',
+      snapshot: { revision: 4, turns: [{ result: { kind: 'answered', answer: 'private answer' } }] } });
+  });
+
+  it.each(['ignored', 'throws', 'displaced'] as const)('withholds reports when a replacement is %s', async mode => {
+    const f = fixture();
+    const checkpoint = f.open();
+    f.storage.setItem.mockImplementationOnce((slot) => {
+      if (mode === 'throws') throw new Error('write failed');
+      if (mode === 'displaced') f.entries.set(slot, 'replacement');
+    });
+    expect(checkpoint.accept(edit('private draft')).status).toBe('storage-failed');
+    await settle();
+    expect(f.report).not.toHaveBeenCalled();
+  });
+
+  it.each(['pending', 'applied'] as const)('recovers the exact sealed head under fresh authority when it is %s', async observed => {
+    const f = fixture();
+    const checkpoint = f.open();
+    f.report.mockResolvedValueOnce('unavailable');
+    expect(checkpoint.accept(edit('first')).status).toBe('accepted');
+    expect(checkpoint.accept(edit('queued')).status).toBe('accepted');
+    await settle();
+    expect(checkpoint.accept(edit('refused')).status).toBe('unavailable');
+    expect(f.report).toHaveBeenCalledTimes(1);
+    const original = f.report.mock.calls[0][2];
+    checkpoint.release();
+    f.report.mockResolvedValueOnce(observed);
+    const fresh = f.open('restore');
+    await settle();
+    expect(f.report.mock.calls.slice(1).map(([, , event, recover]) => [event.revision, recover])).toEqual(
+      observed === 'pending' ? [[1, true], [1, false], [2, false]] : [[1, true], [2, false]]);
+    expect(f.report.mock.calls[1][2]).toEqual(original);
+    if (observed === 'pending') expect(f.report.mock.calls[2][2]).toBe(f.report.mock.calls[1][2]);
+    expect(fresh.read()).toMatchObject({ status: 'active', snapshot: { revision: 2, draft: { question: 'queued' } } });
+  });
+
+  it('projects a pending turn locally and reports its interruption only after a new verified seal', async () => {
+    const f = fixture();
+    const first = f.open();
+    first.accept(edit('question'));
+    first.accept({ type: 'begin-turn', protectUntilTerminal: true });
+    await settle();
+    const pending = f.report.mock.calls[1][2];
+    first.release();
+    const checkpoint = f.open('restore');
+    expect(checkpoint.read()).toMatchObject({ status: 'active', automaticSend: 'disarmed',
+      snapshot: { revision: 2, turns: [{ result: { kind: 'interrupted' }, privateReply: true }] } });
+    expect(f.report).toHaveBeenCalledTimes(2);
+    expect(checkpoint.accept(edit('blocked until interruption seals')).status).toBe('invalid-transition');
+    expect(checkpoint.recoverInterruption?.()).toMatchObject({ status: 'accepted', snapshot: { revision: 3 } });
+    await settle();
+    expect(f.report.mock.calls[2][2]).toMatchObject({
+      kind: 'interrupted-recovery', previousRevision: 2, revision: 3, ordinal: 1,
+      turnId: (pending as { turnId: string }).turnId,
+    });
+  });
+
+  it('keeps projected interruption out of acknowledgement rewrites', async () => {
+    const f = fixture();
+    const first = f.open();
+    first.accept(edit('question'));
+    await settle();
+    f.report.mockResolvedValueOnce('unavailable');
+    first.accept({ type: 'begin-turn' });
+    await settle();
+    first.release();
+    const recovered = f.open('restore');
+    await settle();
+    expect(f.report.mock.calls.map(([, , event, recover]) => [event.revision, recover])).toEqual(
+      [[1, false], [2, false], [2, true]]);
+    recovered.release();
+    const restored = f.open('restore');
+    expect(restored.read()).toMatchObject({ status: 'active', snapshot: { revision: 2,
+      turns: [{ result: { kind: 'interrupted' } }] } });
+    expect(restored.recoverInterruption?.().status).toBe('accepted');
+    await settle();
+    expect(f.report.mock.calls[3][2]).toMatchObject({ kind: 'interrupted-recovery', revision: 3 });
+  });
+
+  it('withholds the queued successor if recording an acknowledgement fails', async () => {
+    const f = fixture();
+    const checkpoint = f.open();
+    const first = delayed();
+    f.report.mockReturnValueOnce(first.result);
+    checkpoint.accept(edit('first'));
+    checkpoint.accept(edit('second'));
+    await settle();
+    f.storage.setItem.mockImplementationOnce(() => { throw new Error('ack storage failed'); });
+    first.reply('applied');
+    await settle();
+    expect(f.report).toHaveBeenCalledTimes(1);
+    expect(checkpoint.accept(edit('blocked')).status).toBe('unavailable');
+    expect(await checkpoint.retryListingReport?.()).toBe(true);
+    await settle();
+    expect(f.report.mock.calls.map(([, , event, recover]) => [event.revision, recover])).toEqual(
+      [[1, false], [1, true], [2, false]]);
+  });
+
+  it.each(['expired', 'clock unavailable', 'clock throws', 'release', 'publication', 'document', 'account', 'lease', 'displacement'] as const)
+  ('stops all later owner calls after %s with a report already in flight', async loss => {
+    const f = fixture('authenticated-account');
+    const checkpoint = f.open();
+    const first = delayed();
+    f.report.mockReturnValueOnce(first.result);
+    checkpoint.accept(edit('first'));
+    await settle();
+    checkpoint.accept(edit('live local draft'));
+    switch (loss) {
+      case 'expired': f.time.value = cutoff; break;
+      case 'clock unavailable': f.time.value = undefined; break;
+      case 'clock throws': Object.defineProperty(f.time, 'value', { get() { throw new Error('uncertain'); } }); break;
+      case 'release': checkpoint.release(); break;
+      case 'publication': f.lifetime.abort(); break;
+      case 'document': f.binding.document = Symbol(); break;
+      case 'account': f.grant.accountId = 'other-account'; break;
+      case 'lease': f.binding.lease = {}; break;
+      case 'displacement': f.entries.set([...f.entries.keys()][0], 'other sealed copy'); break;
+    }
+    first.reply('applied');
+    await settle();
+    if (loss === 'clock unavailable') f.time.value = start;
+    expect(await checkpoint.retryListingReport?.()).toBe(false);
+    expect(f.report).toHaveBeenCalledTimes(1);
+    if (loss === 'expired') {
+      expect(checkpoint.read()).toMatchObject({ status: 'expired', unsentDraft: { question: 'live local draft' } });
+    }
+  });
+
+  it('requires a current clock before first dispatch and before submitting a recovered pending event', async () => {
+    const f = fixture('authenticated-account');
+    const now = vi.fn(() => start);
+    expect(openCheckpoint({ ...f.options, authorizationTime: undefined, now }, 'start', credential, key))
+      .toEqual({ status: 'unavailable' });
+    expect(now).not.toHaveBeenCalled();
+    const initial = f.open();
+    initial.accept(edit('private draft'));
+    f.time.value = undefined;
+    await settle();
+    expect(f.report).not.toHaveBeenCalled();
+    initial.release();
+    f.time.value = start;
+    f.report.mockImplementationOnce(async () => { f.time.value = cutoff; return 'pending'; });
+    const checkpoint = f.open('restore');
+    await settle();
+    expect(f.report.mock.calls.map(([, , , recover]) => recover)).toEqual([true]);
+    expect(await checkpoint.retryListingReport?.()).toBe(false);
+  });
+
+  it('preserves a tightened deadline through an acknowledged replacement and fresh restore', async () => {
+    const f = fixture();
+    const checkpoint = f.open();
+    f.binding.deadline = f.grant.expiresAt = cutoff - 100;
+    checkpoint.accept(edit('private draft'));
+    await settle();
+    checkpoint.release();
+    f.grant.expiresAt = cutoff;
+    const fresh = f.open('restore');
+    expect(fresh.deadline()).toBe(cutoff - 100);
+    f.time.value = cutoff - 100;
+    expect(fresh.accept(edit('too late')).status).toBe('expired');
+    expect(f.report).toHaveBeenCalledTimes(1);
+  });
+
+  it('requires the current publication to agree with the checkpoint revision and effective cutoff', async () => {
+    const f = fixture();
+    const checkpoint = f.open();
+    f.binding.deadline = cutoff + 1;
+    expect(checkpoint.accept(edit('deadline mismatch')).status).toBe('unavailable');
+    f.binding.deadline = cutoff;
+    const authorize = vi.spyOn(f.options.listingWriter.owner, 'authorize');
+    authorize.mockReturnValueOnce({ lease: f.binding.lease, publication: f.binding.publication, revision: 1, deadline: cutoff });
+    expect(checkpoint.accept(edit('revision mismatch')).status).toBe('unavailable');
+    authorize.mockReturnValueOnce({ lease: f.binding.lease, publication: Symbol(), revision: 0, deadline: cutoff });
+    expect(checkpoint.accept(edit('publication mismatch')).status).toBe('unavailable');
+    await settle();
+    expect(f.report).not.toHaveBeenCalled();
+    expect(f.storage.setItem).toHaveBeenCalledTimes(1);
+  });
+
+  it('permits disarmed readback from a clone while withholding edits and recovery reports', async () => {
+    const f = fixture();
+    const original = f.open();
+    f.report.mockResolvedValueOnce('unavailable');
+    original.accept(edit('question'));
+    await settle();
+    const copy = new Map(f.entries);
+    const clone = f.open('restore', {
+      storage: { getItem: slot => copy.get(slot) ?? null, setItem: (slot, raw) => { copy.set(slot, raw); },
+        removeItem: slot => { copy.delete(slot); } },
+      listingWriter: { ...f.options.listingWriter, document: Symbol() },
+    });
+    expect(clone.read()).toMatchObject({ status: 'active', automaticSend: 'disarmed', snapshot: { revision: 1 } });
+    expect(clone.accept(edit('clone edit')).status).toBe('unavailable');
+    expect(await clone.retryListingReport?.()).toBe(false);
+    expect(f.report).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['stale', 'denied', 'unavailable', 'pending'] as const)('blocks successors after a %s reply', async status => {
+    const f = fixture();
+    const checkpoint = f.open();
+    f.report.mockResolvedValue(status);
+    checkpoint.accept(edit('first'));
+    checkpoint.accept(edit('queued'));
+    await settle();
+    expect(checkpoint.accept(edit('later')).status).toBe('unavailable');
+    expect(await checkpoint.retryListingReport?.()).toBe(false);
+    expect(new Set(f.report.mock.calls.map(([, , event]) => event.revision))).toEqual(new Set([1]));
+    expect(f.report).toHaveBeenCalledTimes(status === 'stale' || status === 'denied' ? 1 : status === 'pending' ? 3 : 2);
+  });
+});
