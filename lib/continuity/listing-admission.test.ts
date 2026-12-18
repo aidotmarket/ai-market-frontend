@@ -157,6 +157,25 @@ function accept(checkpoint: ReturnType<typeof openAdmission>, action: Action) {
 }
 
 describe('HTTP listing replacement document', () => {
+  it('withdraws provider authority at the drift-adjusted upper cutoff without a mounted reader', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const t = await admit(httpTab(storage(), { ...clockBounds, maxSampleAgeMs: 120_000, maxElapsedDriftPpm: 1000 }));
+    const started = Date.now();
+    t.win.performance.now = () => Date.now() - started;
+    t.win.Date.now = () => now + (Date.now() - started);
+    const admission = t.provider.snapshot().admission!;
+    const seal = t.sessionStorage.entries.get(slot);
+    const requests = t.fetch.mock.calls.length;
+    // The sample starts at now + 3. With ceil and 1000 ppm drift, the
+    // upper estimate first reaches now + 59000 at 58938 ms.
+    await vi.advanceTimersByTimeAsync(58_937);
+    expect(t.provider.snapshot().admission).toBe(admission);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(t.provider.snapshot()).toEqual({ closed: true });
+    expect(t.sessionStorage.entries.get(slot)).toBe(seal);
+    expect(t.fetch).toHaveBeenCalledTimes(requests);
+  });
+
   it('reopens the exact last synchronous seal disarmed, with no writes or sends on reload', async () => {
     const original = await admit();
     const initial = original.provider.snapshot().admission!;
@@ -319,7 +338,8 @@ describe('HTTP listing replacement document', () => {
     const original = await admit();
     const active = original.provider.snapshot().admission!;
     original.time.wall += 10_000; // Wall clock advanced while the monotonic counter was suspended.
-    expect(active.options.authorization(grant.scope, grant.credential).status).toBe('unavailable');
+    expect(active.options.authorization(grant.scope, grant.credential).status).toBe('active');
+    expect(active.options.authorizationTime?.()).toBeUndefined();
     original.visible(false);
     original.visible(true);
     expect(original.provider.snapshot()).toEqual({ closed: true });
