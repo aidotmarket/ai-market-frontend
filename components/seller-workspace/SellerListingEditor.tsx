@@ -155,7 +155,9 @@ export default function SellerListingEditor({ assistant: providedAssistant, acti
     if(savedVersion===undefined||savedVersion===baselineVersion&&draftId===baselineDraftId||saving||polish.ownBusy)return;
     const content=initialContent;
     if(snapshot!==savedSnapshot){
-      if(draftId===baselineDraftId&&savedBaseline(content)===savedSnapshot)setBaselineVersion(savedVersion);
+      if((baselineDraftId==null||draftId===baselineDraftId)&&savedBaseline(content)===savedSnapshot){
+        setBaselineVersion(savedVersion);setBaselineDraftId(draftId);
+      }
       return;
     }
     adoptContent(content,savedVersion,draftId);

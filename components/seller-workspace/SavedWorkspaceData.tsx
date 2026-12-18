@@ -106,7 +106,7 @@ export default function SavedWorkspaceData({connections, enabled,sampleLimits,li
     }
     const sampleState=draftState.current;
     if(flow)version.current=flow.source?.version??0;
-    inFlight.current = true; setSaving(true);beginSelectionSave();let succeeded=false;
+    beginSelectionSave();inFlight.current = true; setSaving(true);let succeeded=false;
     try {
       const content: SourceContent = {connection_id:connection.id, connection_version:connection.version, version_mode:'current',
         objects: objects.map(({key, version_id, etag, size}) => ({key, version_id, etag, size}))};

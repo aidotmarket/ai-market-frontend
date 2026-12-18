@@ -77,6 +77,8 @@ export default function SellerPublication({approval,firstPublicationPrice,active
   async function publish() {
     if (!active || !rendered || !state?.publication_available || state.publication || priceBlocked || stale || licenceRefusal || action.current || !preparationReady ||
       (approval.license_selection && (!isCompleteLicenseSelection(approval.license_selection)||!Number.isSafeInteger(approval.license_selection.identity_version)))) return;
+    const release=flow?.beginDraftStatusWrite?.();
+    if(release===null)return;
     const request=new AbortController();action.current=request;
     if (!identity.current) {
       identity.current = crypto.randomUUID();
@@ -110,13 +112,13 @@ export default function SellerPublication({approval,firstPublicationPrice,active
       else if (axios.isAxiosError(failure) && failure.response?.status===409) {
         setStale(true);setError(amendment ? sampleAmendmentError(failure, 'Return to sample choices and review again.') : 'The listing or files changed. Refresh the saved review and approve it again.');
       } else setError('Publication could not be confirmed. Try again to check this same publication; a retry will not create a second listing.');
-    } finally {if (action.current===request) {action.current=null;setBusy(false);}}
+    } finally {release?.();if (action.current===request) {action.current=null;setBusy(false);}}
   }
   const publication=state?.publication;
   const licenseReady=!approval.license_selection||isCompleteLicenseSelection(approval.license_selection)&&Number.isSafeInteger(approval.license_selection.identity_version);
   return <section aria-label="Publish approved listing" className="space-y-4 rounded-xl border border-indigo-200 bg-white p-5">
     <h3 className="text-lg font-semibold text-gray-900">{amendment ? 'Publish your sample change' : 'Publish your listing'}</h3>
-    {resolvePreparation&&!displayedLicenceRefusal&&<SellerPreparation key={approval.id} approval={approval} active={active} allowPreparation={amendment || !requiresSignedPreparation || !!approval.license_selection} onDisabled={onDisabled} onChange={setPreparation} onLoaded={setPreparationResolved} published={!!publication} publicationBlocked={!state||busy||publicationUnresolved||priceBlocked}/>}
+    {resolvePreparation&&!displayedLicenceRefusal&&<SellerPreparation key={approval.id} approval={approval} active={active} allowPreparation={amendment || !requiresSignedPreparation || !!approval.license_selection} onDisabled={onDisabled} onChange={value=>{setPreparation(value);flow?.refreshDraftEligibility?.();}} beginStatusWrite={flow?.beginDraftStatusWrite} onLoaded={setPreparationResolved} published={!!publication} publicationBlocked={!state||busy||publicationUnresolved||priceBlocked}/>}
     {!state && !error && <p role="status" className="text-sm text-gray-600">Checking publication status…</p>}
     {publication ? <><p role="status" className="text-sm text-green-900">{publication.status==='published' && publication.is_listed?'Your listing is published and available in the marketplace.':'This review has been published, but the listing is hidden from search. Open Your listings to manage its availability.'}</p>
       <a href={`/listings/${encodeURIComponent(publication.slug)}`} className="inline-block text-sm font-medium text-indigo-700 underline">View separately attributed current public display: {publication.title}</a>

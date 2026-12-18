@@ -1,13 +1,17 @@
 // @vitest-environment jsdom
 import {act,cleanup,fireEvent,render,screen,waitFor} from "@testing-library/react";
+import {useState} from "react";
 import {afterEach,beforeEach,expect,it,vi} from "vitest";
 import {GuidedListingFlow,useListingFlow} from "./GuidedListingFlow";
 import SavedWorkspaceData from "./SavedWorkspaceData";
-import {SellerListingDraftProvider,resetSellerListingDraftOwnerForTests} from "./SellerListingDraftStore";
+import {SellerListingDraftProvider,resetSellerListingDraftOwnerForTests,useSellerListingDraft} from "./SellerListingDraftStore";
+import SavedListingEditor from "./SavedListingEditor";
+import {WorkspacePanel} from "./WorkspacePanel";
+import type {WorkspaceView} from "./WorkspaceOverview";
 import {categoryRows,emptyGuidedDraft,guidedCapabilities,guidedConnection,guidedObjects} from "@/tests/guidedListingFixture";
-const api=vi.hoisted(()=>({draft:vi.fn(),source:vi.fn(),save:vi.fn(),objects:vi.fn(),currentDraftId:null as string|null}));
-vi.mock("@/api/sellerListingDraft",()=>({readListingDraft:api.draft}));
-vi.mock("@/api/sellerListingSource",()=>({readListingSource:async(id?:string)=>({source:await api.source(id),current_draft_id:id??api.currentDraftId}),saveListingSource:async(...args:unknown[])=>({source:await api.save(...args),current_draft_id:args[3]??"created"}),readSellerCategories:vi.fn(async()=>categoryRows)}));
+const api=vi.hoisted(()=>({draft:vi.fn(),saveDraft:vi.fn(),source:vi.fn(),save:vi.fn(),objects:vi.fn(),currentDraftId:null as string|null}));
+vi.mock("@/api/sellerListingDraft",async original=>({...await original<typeof import("@/api/sellerListingDraft")>(),readListingDraft:api.draft,saveListingDraft:api.saveDraft}));
+vi.mock("@/api/sellerListingSource",()=>({readListingSource:async(id?:string)=>({source:await api.source(id),current_draft_id:id??api.currentDraftId}),saveListingSource:async(...args:unknown[])=>({source:await api.save(...args),current_draft_id:args[3]??api.currentDraftId}),readSellerCategories:vi.fn(async()=>categoryRows)}));
 vi.mock("@/api/sellerWorkspace",async original=>({...await original<typeof import("@/api/sellerWorkspace")>(),listWorkspaceObjects:api.objects}));
 vi.mock("@/api/capabilities",()=>({getCapabilities:vi.fn().mockResolvedValue({})}));
 const a={draft_id:"A",authority_version_id:"authority-a",version:1,content:emptyGuidedDraft,updated_at:""};
@@ -17,8 +21,8 @@ const source=(objects=guidedObjects)=>({version:4,connection_current:true,conten
 const caps={...guidedCapabilities,review:{enabled:false,status:"unavailable" as const,reason:"disabled"},listing_licenses:false};
 function SourceStatus(){const flow=useListingFlow()!;return <output data-testid="source-state">{flow.sourceLoaded?JSON.stringify(flow.source):"loading"}</output>;}
 function mount(){render(<SellerListingDraftProvider enabled sampleCapability={false}><GuidedListingFlow capabilities={caps} connections={[guidedConnection]} view="data" navigate={vi.fn()}><SourceStatus/><SavedWorkspaceData enabled connections={[guidedConnection]}/></GuidedListingFlow></SellerListingDraftProvider>);}
-beforeEach(()=>{api.currentDraftId=null;resetSellerListingDraftOwnerForTests();api.draft.mockReset().mockResolvedValue(a);api.source.mockReset().mockImplementation(async id=>source((id??api.currentDraftId)==="B"?[extra]:guidedObjects));api.objects.mockReset().mockResolvedValue({objects:[...guidedObjects,extra],next_cursor:null});api.save.mockReset();});
-afterEach(()=>{cleanup();vi.restoreAllMocks();});
+beforeEach(()=>{api.currentDraftId=null;resetSellerListingDraftOwnerForTests();api.draft.mockReset().mockResolvedValue(a);api.source.mockReset().mockImplementation(async id=>source((id??api.currentDraftId)==="B"?[extra]:guidedObjects));api.objects.mockReset().mockResolvedValue({objects:[...guidedObjects,extra],next_cursor:null});api.save.mockReset();api.saveDraft.mockReset();});
+afterEach(()=>{cleanup();vi.restoreAllMocks();vi.unstubAllEnvs();});
 it.each([["pending",null],["failed",null],["pending","B"],["failed","B"]] as const)("admits no source PUT while the draft GET is %s and the source pointer is %s",async(state,pointer)=>{
  api.currentDraftId=pointer;
  let reject!:(reason:Error)=>void;
@@ -63,4 +67,52 @@ it("keeps superseded source guidance above the keyed editor after B files load a
  await waitFor(()=>expect(api.save).toHaveBeenCalledTimes(2));
  expect(api.save.mock.calls[1][3]).toBe("B");
  await waitFor(()=>expect(screen.queryByRole("alert")).toBeNull());
+});
+
+it.each(["", "true"])("keeps unsaved listing text mounted when the first source establishes the draft (polish flag %j)",async flag=>{
+ vi.stubEnv("NEXT_PUBLIC_LISTING_REVIEW_ENABLED",flag);
+ const establishedId="00000000-0000-4000-8000-000000000003";
+ const established={draft_id:establishedId,version:1,content:emptyGuidedDraft,updated_at:""};
+ let savedSource:ReturnType<typeof source>|null=null;
+ api.draft.mockResolvedValue(null);
+ api.source.mockImplementation(async()=>savedSource);
+ api.save.mockImplementation(async(content,version,_requestId,expectedId)=>{
+  expect(version).toBe(0);
+  expect(expectedId).toBeNull();
+  api.currentDraftId=establishedId;
+  api.draft.mockResolvedValue(established);
+  savedSource={...source(),version:1,content};
+  return savedSource;
+ });
+ api.saveDraft.mockImplementation(async content=>({...established,version:2,content}));
+ let beforeAssignment:ReturnType<typeof useSellerListingDraft>["saveListingFields"];
+ function Harness(){
+  const [view,setView]=useState<WorkspaceView>("listing");
+  const store=useSellerListingDraft();
+  if(store.loaded&&!store.draft)beforeAssignment=store.saveListingFields;
+  return <GuidedListingFlow capabilities={caps} connections={[guidedConnection]} view={view} navigate={setView}>
+   <WorkspacePanel active={view==="listing"}><SavedListingEditor active={view==="listing"}/></WorkspacePanel>
+   <WorkspacePanel active={view==="data"}><SavedWorkspaceData enabled connections={[guidedConnection]}/></WorkspacePanel>
+  </GuidedListingFlow>;
+ }
+ render(<SellerListingDraftProvider enabled sampleCapability={false}><Harness/></SellerListingDraftProvider>);
+ const title=await screen.findByLabelText("Title");
+ const description=screen.getByLabelText("Description");
+ fireEvent.change(title,{target:{value:"Unsaved listing title"}});
+ fireEvent.change(description,{target:{value:"Unsaved listing description"}});
+ fireEvent.click(screen.getByRole("button",{name:/^2\. Choose your files/}));
+ fireEvent.click(await screen.findByRole("checkbox",{name:"Select weekly/sales.csv"}));
+ fireEvent.click(screen.getByRole("button",{name:"Next: Describe and price →"}));
+ await waitFor(()=>expect(api.source).toHaveBeenCalledWith(establishedId));
+ await waitFor(()=>expect(title.closest("[hidden]")).toBeNull());
+ expect(screen.getByLabelText("Title")).toBe(title);
+ expect(title).toHaveProperty("value","Unsaved listing title");
+ expect(description).toHaveProperty("value","Unsaved listing description");
+ await expect(beforeAssignment!(emptyGuidedDraft)).rejects.toThrow("changed");
+ expect(api.saveDraft).not.toHaveBeenCalled();
+ fireEvent.click(screen.getByRole("button",{name:"Save private draft"}));
+ await waitFor(()=>expect(api.saveDraft).toHaveBeenCalledOnce());
+ expect(api.saveDraft).toHaveBeenCalledWith(expect.objectContaining({
+  title:"Unsaved listing title",description:"Unsaved listing description",
+ }),1,expect.any(String),undefined,establishedId);
 });
