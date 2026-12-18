@@ -12,7 +12,7 @@ import NativeSellerAuth from '@/components/NativeSellerAuth';
 import WorkspaceBatchSigning from './WorkspaceBatchSigning';
 import CovenantConfirmationStatus from './CovenantConfirmationStatus';
 
-export default function SellerPreparation({approval,active,onChange,onLoaded,published=false,publicationBlocked=false,allowPreparation=true,onDisabled}:{approval:ApprovalReceipt;active:boolean;published?:boolean;publicationBlocked?:boolean;allowPreparation?:boolean;onDisabled?:()=>void;onChange:(value:PreparedListing|null)=>void;onLoaded:(ready:boolean)=>void}) {
+export default function SellerPreparation({approval,active,onChange,onLoaded,published=false,publicationBlocked=false,allowPreparation=true,onDisabled,beginStatusWrite}:{approval:ApprovalReceipt;active:boolean;published?:boolean;publicationBlocked?:boolean;allowPreparation?:boolean;onDisabled?:()=>void;onChange:(value:PreparedListing|null)=>void;onLoaded:(ready:boolean)=>void;beginStatusWrite?:()=> (()=>void)|null}) {
   const sessionIdentity=useAuthStore(authSessionIdentity);
   const [value,setValue]=useState<PreparedListing|null>(null);
   const [loaded,setLoaded]=useState(false);
@@ -38,6 +38,8 @@ export default function SellerPreparation({approval,active,onChange,onLoaded,pub
   },[approval,active,retry,sessionIdentity]);
   async function prepare() {
     if(!allowPreparation||!active||!loaded||value||published||publicationBlocked||unavailable||action.current)return;
+    const release=beginStatusWrite?.();
+    if(release===null)return;
     // Publication must wait until this create has a confirmed outcome or B2 recovers it.
     const controller=new AbortController();action.current=controller;setBusy(true);setError(null);loadedChanged.current(false);
     try {
@@ -53,7 +55,7 @@ export default function SellerPreparation({approval,active,onChange,onLoaded,pub
         if (approval.sample_amendment && sampleAmendmentErrorCode(e) === "sample_amendment_disabled") onDisabled?.();
         setError(e);
       }
-    } finally {if(action.current===controller){action.current=null;setBusy(false);}}
+    } finally {release?.();if(action.current===controller){action.current=null;setBusy(false);}}
   }
   const authError=nativeAuthError(error);
   const licenceRefusal=approval.sample_amendment ? sampleAmendmentLicenceRefusal(error) : undefined;
@@ -69,6 +71,6 @@ export default function SellerPreparation({approval,active,onChange,onLoaded,pub
     {!!error&&!authError&&<p role="alert">{licenceRefusal ? <>{licenceRefusal} <Link href="/support" className="underline">Contact support</Link> for help with this listing.</> : approval.sample_amendment ? sampleAmendmentError(error, preparationError(error)) : preparationError(error)}</p>}
     {!!authError&&<NativeSellerAuth error={authError} />}
     {!busy&&<button disabled={!active} onClick={()=>setRetry(n=>n+1)}>Refresh preparation status</button>}
-    {!published&&active&&value?.status==='prepared'&&value.license_selection&&<WorkspaceBatchSigning preparation={value as SigningInstrument} onSigned={rows=>{const signed=rows.find(row=>row.id===value.id);if(signed){const next={...value,...signed};setValue(next);setJustSigned(true);changed.current(next);}}}/>}
+    {!published&&active&&value?.status==='prepared'&&value.license_selection&&<WorkspaceBatchSigning preparation={value as SigningInstrument} beginStatusWrite={beginStatusWrite} onSigned={rows=>{const signed=rows.find(row=>row.id===value.id);if(signed){const next={...value,...signed};setValue(next);setJustSigned(true);changed.current(next);}}}/>}
   </section>;
 }

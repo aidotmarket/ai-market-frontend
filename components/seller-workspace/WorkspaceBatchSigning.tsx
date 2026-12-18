@@ -7,16 +7,17 @@ import { COVENANT_CONFIRMATION, licenseHashesFor, licenseDocumentPath, isCurrent
 import { readSigningInstruments, signInstruments, type SigningInstrument, type SigningRequest, type PreparationView } from '@/api/seller-batch-signing';
 import NativeSellerAuth from '@/components/NativeSellerAuth';
 
-export default function WorkspaceBatchSigning({preparation,onSigned}:{preparation?: SigningInstrument;onSigned?:(rows:PreparationView[])=>void}) {
+type SigningProps={preparation?:SigningInstrument;onSigned?:(rows:PreparationView[])=>void;beginStatusWrite?:()=> (()=>void)|null};
+export default function WorkspaceBatchSigning({preparation,onSigned,beginStatusWrite}:SigningProps) {
   const switches = useSellerSwitches(); const sessionIdentity = useAuthStore(authSessionIdentity);
   if (!sessionIdentity) return <p role="status">Licence signing is currently unavailable.</p>;
   const mode = switches?.profiles?.openai?.seller_mode;
   return <>
     {mode && <p>ChatGPT seller tools: {mode === 'full' ? 'Full.' : `${mode === 'fallback' ? 'Limited mode' : 'Paused'} (publishing and signing stay available here on ai.market).`}</p>}
-    <BatchSigningScreen key={JSON.stringify([sessionIdentity,preparation?.id,preparation?.coverage_hash])} switches={switches ?? {seller:false,bulk:false,effects:false}} preparation={preparation} onSigned={onSigned} />
+    <BatchSigningScreen key={JSON.stringify([sessionIdentity,preparation?.id,preparation?.coverage_hash])} switches={switches ?? {seller:false,bulk:false,effects:false}} preparation={preparation} onSigned={onSigned} beginStatusWrite={beginStatusWrite} />
   </>;
 }
-export function BatchSigningScreen({ switches, preparation, onSigned }: { switches: SellerSwitchReport; preparation?: SigningInstrument; onSigned?:(rows:PreparationView[])=>void }) {
+export function BatchSigningScreen({ switches, preparation, onSigned, beginStatusWrite }: SigningProps & { switches: SellerSwitchReport }) {
   const [ids, setIds] = useState(''); const [instruments, setInstruments] = useState<SigningInstrument[]>([]);
   const [texts, setTexts] = useState<Record<string, string>>({}); const [consent, setConsent] = useState(false);
   const [busy, setBusy] = useState(false); const [error, setError] = useState<unknown>(null); const [done, setDone] = useState(false);
@@ -70,6 +71,8 @@ export function BatchSigningScreen({ switches, preparation, onSigned }: { switch
     (typeof detail === 'string' ? detail : detail?.code) === 'LICENSE_ACCEPTANCE_STALE';
   const sign = async () => {
     if (stale || !ready || busy || done || !switches.effects) return;
+    const release=beginStatusWrite?.();
+    if(release===null)return;
     setBusy(true); setError(null);
     const controller = new AbortController(); action.current = controller;
     try {
@@ -77,7 +80,7 @@ export function BatchSigningScreen({ switches, preparation, onSigned }: { switch
         instruments: instruments.map(i => ({ preparation_id: i.id, coverage_hash: i.coverage_hash, selection: i.license_selection })) };
       request.current.csrf = nativeSession().csrf;
       const rows = await signInstruments(request.current, controller.signal); if (active.current) {setDone(true);onSigned?.(rows);}
-    } catch(e) { if (active.current) setError(e); } finally { if (active.current) setBusy(false); }
+    } catch(e) { if (active.current) setError(e); } finally { release?.();if (active.current) setBusy(false); }
   };
   if (!enabled) return <><p role="status">Licence signing is currently unavailable.</p>{!!error&&<p role="alert">Licence signing could not be confirmed. Refresh and review again before signing.</p>}</>;
   return <section aria-label="Workspace batch licence signing" className="space-y-4 rounded-xl border bg-white p-6">

@@ -42,6 +42,7 @@ beforeEach(()=>{
  vi.stubEnv('NEXT_PUBLIC_LISTING_REVIEW_ENABLED','');
  resetSellerListingDraftOwnerForTests();useAuthStore.setState({token:'native-test-session'});
  vi.spyOn(api,'get').mockResolvedValue({data:{draft:oldDraft}});
+ vi.spyOn(nativeClient,'get').mockResolvedValue({data:{draft:{...oldDraft,discard_eligible:false}}});
  mocks.source.mockImplementation(async(id?:string)=>id===newDraft.draft_id?null:{version:1,connection_current:true,content:{connection_id:guidedConnection.id,connection_version:1,objects:[sampleObject],version_mode:'current'}});
  mocks.categories.mockResolvedValue(categoryRows);mocks.account.mockResolvedValue({seller:{effective_status:'active'}});
  mocks.review.mockResolvedValue({draft_version:4,source_version:1,missing_fields:[],approval:{id:'approval'}});
@@ -155,7 +156,7 @@ it.each([1,oldDraft.version])('discards queued old licence, signer, samples and 
  put.mockResolvedValue({data:{draft:{...newDraft,version:version+1,content}}});
  await act(async()=>{await store.saveListingFields(content);});
  expect(put).toHaveBeenCalledExactlyOnceWith('/seller-workspace/listing-draft',{
-   content,expected_version:version,request_id:expect.any(String),
+   content,expected_version:version,expected_current_draft_id:newDraft.draft_id,request_id:expect.any(String),
  });
  expect(store.selectionSavePending).toBe(false);expect(store.selectionSaveFailed).toBe(false);
 });

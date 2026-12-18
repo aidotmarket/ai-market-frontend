@@ -54,6 +54,8 @@ export default function SellerApproval({review, active, rendered,disabled=false,
   async function approve(event: React.FormEvent) {
     event.preventDefault();
     if (!ready || controller.current || flow?.polishLock?.current || polishEnabled && pendingPolishAccept()) return;
+    const release=flow?.beginDraftStatusWrite?.();
+    if(release===null)return;
     const request = new AbortController();controller.current = request;
     if (!identity.current) {
       const storageKey = `workspace-sample-approval:${review.draft_id}:${review.review_hash}`;
@@ -89,6 +91,7 @@ export default function SellerApproval({review, active, rendered,disabled=false,
         }
       } else setError('Approval saving could not be confirmed. Your choices are still here. Try approving again.');
     } finally {
+      release?.();
       if (controller.current === request) {controller.current = null;setBusy(false);}
     }
   }

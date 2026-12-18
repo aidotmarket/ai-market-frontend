@@ -28,6 +28,8 @@ export interface SavedListingDraft {
   authority_version_id?: string | null;
   base_listing_version_id?: string | null;
   review_run_id?: string | null;
+  status?: 'draft' | 'prepared' | 'published' | 'superseded';
+  discard_eligible?: boolean;
   version: number;
   content: ListingDraftContent;
   updated_at: string;
@@ -36,10 +38,24 @@ const path = '/seller-workspace/listing-draft';
 export async function readListingDraft(signal?: AbortSignal): Promise<SavedListingDraft | null> {
   return (await api.get<{ draft: SavedListingDraft | null }>(path, { signal })).data.draft;
 }
-export async function saveListingDraft(content: ListingDraftContent, version: number, requestId: string, draft_id?: string | null): Promise<SavedListingDraft> {
+export async function readListingDraftEligibility(signal?: AbortSignal, draftId?: string): Promise<SavedListingDraft | null> {
+  const {draft} = await nativeRead<{draft: SavedListingDraft | null}>(path, {
+    signal, params: {include_discard_eligibility: true, ...(draftId && {draft_id: draftId})},
+  });
+  return draft;
+}
+
+export async function discardListingDraft(draftId: string) {
+  return nativeWrite<{discarded_draft_id: string; status: 'superseded'}>(
+    `/seller-workspace/listing-drafts/${encodeURIComponent(draftId)}/discard`, {},
+  );
+}
+
+export async function saveListingDraft(content: ListingDraftContent, version: number, requestId: string, draft_id?: string | null, expectedCurrentDraftId?: string | null): Promise<SavedListingDraft> {
   if(draft_id)return (await nativeWrite<{draft:SavedListingDraft}>(path,{content,expected_version:version,request_id:requestId,draft_id},undefined,'put')).draft;
   return (await api.put<{ draft: SavedListingDraft }>(path, {
     content, expected_version: version, request_id: requestId,
+    ...(expectedCurrentDraftId !== undefined && {expected_current_draft_id: expectedCurrentDraftId}),
   })).data.draft;
 }
 

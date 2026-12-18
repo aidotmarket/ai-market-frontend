@@ -72,6 +72,19 @@ export function isPlainListingMessage(message:unknown):message is string {
 
 export const DRAFT_SUPERSEDED_MESSAGE='This import was replaced by a newer import or a new listing. Reload the current draft in Seller Workspace.';
 
+export function discardDraftError(error:unknown):string {
+  const response=record(record(error)?.response);
+  const detail=record(response?.data)?.detail;
+  switch(record(detail)?.code??detail){
+    case 'DRAFT_ALREADY_PUBLISHED':return 'This draft has been published and cannot be discarded.';
+    case 'DRAFT_HAS_LIVE_PUBLICATION':return 'This draft is linked to a publication and cannot be discarded.';
+    case 'DRAFT_HAS_ACTIVE_ORDERS':return 'This draft is linked to orders and cannot be discarded.';
+  }
+  if(error instanceof Error&&error.message==='DRAFT_DISCARD_INELIGIBLE')return 'This draft is no longer eligible to discard.';
+  if(response?.status===404||response?.status===403)return 'This draft is unavailable to discard in your current session.';
+  return "We couldn't confirm the discard. Your local edits are still here.";
+}
+
 export function listingDraftError(error:unknown):{message:string;alreadyPublished:boolean}|null {
   const detail=record(record(record(record(error)?.response)?.data)?.detail);
   if(detail?.code==='CURRENT_DRAFT_CHANGED')return {message:'Your listing draft changed. Reload the current draft before saving your files again.',alreadyPublished:false};
