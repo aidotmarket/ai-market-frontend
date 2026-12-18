@@ -101,7 +101,7 @@ export async function nativeRead<T>(path: string, options: { signal?: AbortSigna
   }
 }
 // Only use for idempotent seller writes: retries retain the original action identity.
-export async function nativeWrite<T>(path: string, body: object, signal?: AbortSignal, method: 'post' | 'put' = 'post'): Promise<T> {
+export async function nativeWrite<T>(path: string, body: object, signal?: AbortSignal, method: 'post' | 'put' = 'post', retryUnauthorized = true): Promise<T> {
   const sameSession = sessionLifecycle();
   for (let attempt = 0; ; attempt++) {
     if (!sameSession()) throw new Error('SESSION_CHANGED');
@@ -120,6 +120,7 @@ export async function nativeWrite<T>(path: string, body: object, signal?: AbortS
     } catch (error) {
       if (!sameSession()) throw new Error('SESSION_CHANGED');
       signal?.throwIfAborted();
+      if (!retryUnauthorized) throw error;
       const retryable = attempt === 0 && axios.isAxiosError(error) && !(error.config as OwnedRequest | undefined)?._retry && error.response?.status === 401;
       if (useAuthStore.getState().token !== session.token) {
         if (retryable && useAuthStore.getState().token) continue;

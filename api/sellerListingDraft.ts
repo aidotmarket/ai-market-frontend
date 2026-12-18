@@ -30,6 +30,7 @@ export interface SavedListingDraft {
   review_run_id?: string | null;
   status?: 'draft' | 'prepared' | 'published' | 'superseded';
   discard_eligible?: boolean;
+  discard_revision?: string;
   version: number;
   content: ListingDraftContent;
   updated_at: string;
@@ -45,9 +46,10 @@ export async function readListingDraftEligibility(signal?: AbortSignal, draftId?
   return draft;
 }
 
-export async function discardListingDraft(draftId: string) {
-  return nativeWrite<{discarded_draft_id: string; status: 'superseded'}>(
-    `/seller-workspace/listing-drafts/${encodeURIComponent(draftId)}/discard`, {},
+export async function discardListingDraft(draftId: string, revision: string) {
+  return nativeWrite<{discarded_draft_id: string; status: 'superseded'; already_discarded: boolean}>(
+    `/seller-workspace/listing-drafts/${encodeURIComponent(draftId)}/discard`,
+    {discard_revision: revision}, undefined, 'post', false,
   );
 }
 

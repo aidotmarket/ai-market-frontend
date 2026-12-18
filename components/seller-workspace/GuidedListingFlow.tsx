@@ -2,7 +2,8 @@
 import {Fragment, createContext, useContext, useEffect, useMemo, useState, useRef, type ReactNode} from 'react';
 import axios from 'axios';
 import {discardDraftError, listingDraftError} from '@/lib/listing-action-error';
-import {readListingDraftEligibility, type ListingDraftContent} from '@/api/sellerListingDraft';
+import {readListingDraftEligibility, type ListingDraftContent, type SavedListingDraft} from '@/api/sellerListingDraft';
+import {digest} from '@/api/connector-seller-settings';
 import {authSessionOwner,isAuthSessionOwner} from '@/lib/auth-session-owner';
 import {readListingSource, readSellerCategories, type SourceRead, type SourceSaveResponse, type SellerCategory} from '@/api/sellerListingSource';
 import {readListingReview, listingReviewErrorReason, type ListingReview, type ApprovalReceipt} from '@/api/sellerListingReview';
@@ -10,7 +11,7 @@ import {readPublication, type PublicationState, type PublicationReceipt} from '@
 import {SELLER_SETUP_STEPS} from '@/components/onboarding/SellerSetupProgressBar';
 import {getCapabilities} from '@/api/capabilities';
 import type {SellerWorkspaceCapabilities, SellerWorkspaceConnection} from '@/api/sellerWorkspace';
-import {nativeListingDraftTarget,useSellerListingDraft} from './SellerListingDraftStore';
+import {DiscardNotSentError,nativeListingDraftTarget,useSellerListingDraft} from './SellerListingDraftStore';
 import {publicListingPriceCopy,publicPriceRefusal} from '@/lib/public-listing-price';
 import {useAllAILocale} from '@/components/allai/AllAIContext';
 import {listingSteps, type ListingStep} from './listingSteps';
@@ -21,7 +22,7 @@ import {pendingPolishAccept, usePendingPolishAccept} from './pendingPolishAccept
 
 type PublicationPolish = {
   item: PublicationReceipt;
-  workspaceDraftGeneration: number;
+  workspaceEditorResetGeneration: number;
   successorId?: string;
 };
 type StartListingRecovery = 'published-refusal';
@@ -41,7 +42,7 @@ export function useListingFlow(){return useContext(Context);}
 
 export function GuidedListingFlow({connections, capabilities, view, navigate, children}: {connections:SellerWorkspaceConnection[]; capabilities:SellerWorkspaceCapabilities|null; view:WorkspaceView; navigate:(view:WorkspaceView)=>void; children:ReactNode}) {
   const locale=useAllAILocale();
-  const {draft, draftGeneration, available, loaded, requestLoad, reload, selectionSavePending, selectionSaveFailed,
+  const {draft, editorResetGeneration, available, loaded, requestLoad, reload, selectionSavePending, selectionSaveFailed,
     startNewDraft, discardDraft, recovery, reconcileCurrentDraft} = useSellerListingDraft();
   const draftAction=useRef(false);
   const [draftActionBusy,setDraftActionBusy]=useState(false);
@@ -193,11 +194,12 @@ export function GuidedListingFlow({connections, capabilities, view, navigate, ch
   // Every changed input invalidates the previous answer, including source
   // and publication changes that leave the draft version unchanged.
   const eligibilityCheck=useMemo(()=>({draft}),[
-    draft,source,sourceDraftChanged,approval,publication?.publication,reviewRetry,publicationRetry,readRetry,available,loaded,
+    draft,source,sourceDraftChanged,approval,publication,reviewRetry,publicationRetry,readRetry,available,loaded,
     statusWriteBusy,polishBusy,polishPublication,selectionSavePending,startingListing,recovery,draftActionBusy,eligibilityRetry,
   ]);
-  const [eligibleCheck,setEligibleCheck]=useState<typeof eligibilityCheck|null>(null);
-  const [confirmation,setConfirmation]=useState<typeof eligibilityCheck|null>(null);
+  type EligibleDraft={check:typeof eligibilityCheck;baseline:SavedListingDraft;saved:SavedListingDraft};
+  const [eligibleDraft,setEligibleDraft]=useState<EligibleDraft|null>(null);
+  const [confirmation,setConfirmation]=useState<EligibleDraft|null>(null);
   const [discardError,setDiscardError]=useState('');
   const [discardNotice,setDiscardNotice]=useState('');
   const keepDraft=useRef<HTMLButtonElement>(null);
@@ -206,20 +208,22 @@ export function GuidedListingFlow({connections, capabilities, view, navigate, ch
     !draftActionBusy&&!statusWriteBusy&&!selectionSavePending&&!startingListing&&!polishBusy;
   useEffect(()=>{
     if(!eligibilityAvailable||!draft)return;
+    const baseline=draft;
     const controller=new AbortController();
     const session=authSessionOwner();
     async function check() {
       try {
-        const saved=await readListingDraftEligibility(controller.signal,nativeListingDraftTarget(draft??null));
-        if(!controller.signal.aborted&&isAuthSessionOwner(session)&&saved?.draft_id===draft?.draft_id&&
-          saved?.version===draft?.version&&saved?.discard_eligible===true)setEligibleCheck(eligibilityCheck);
+        const saved=await readListingDraftEligibility(controller.signal,nativeListingDraftTarget(baseline));
+        if(!controller.signal.aborted&&isAuthSessionOwner(session)&&saved?.draft_id===baseline.draft_id&&
+          saved?.version===baseline.version&&saved.discard_eligible===true&&digest(saved.discard_revision))
+          setEligibleDraft({check:eligibilityCheck,baseline,saved});
       } catch {/* The discard action requires a successful eligibility read. */}
     }
     void check();
     return()=>controller.abort();
   },[draft,eligibilityAvailable,eligibilityCheck]);
-  const canDiscard=eligibilityAvailable&&eligibleCheck===eligibilityCheck;
-  const confirming=canDiscard&&confirmation===eligibilityCheck;
+  const canDiscard=eligibilityAvailable&&eligibleDraft?.check===eligibilityCheck;
+  const confirming=canDiscard&&confirmation===eligibleDraft?confirmation:null;
   const discardBlocked=pending||listingDirty||licenceDirty||polishBusy;
   useEffect(()=>{if(confirming)keepDraft.current?.focus();},[confirming]);
 
@@ -240,18 +244,22 @@ export function GuidedListingFlow({connections, capabilities, view, navigate, ch
       (action==='reload'||!filesDirty&&!listingDirty&&!licenceDirty);
     draftAction.current=true;setDraftActionBusy(true);setConfirmation(null);setDiscardError('');setDiscardNotice('');
     try {
+      let alreadyDiscarded=false;
       if(action==='reload')await reconcileCurrentDraft(canReplaceEditor);
-      else await discardDraft(canReplaceEditor,action==='discard'?draft??undefined:undefined);
+      else alreadyDiscarded=await discardDraft(canReplaceEditor,action==='discard'?confirming??undefined:undefined);
       if(!isAuthSessionOwner(session))return;
       startAttempt.current=null;setStartError(null);
       setFilesDirty(false);setListingDirty(false);setLicenceDirty(false);
       setSource(null);setSourceLoaded(false);setSourceSaveNotice('');setReadRetry(n=>n+1);
       setReview(null);setPublication(null);setPolishPublication(null);setPolishNotice('');reconciled.current='';
       setFileRevision(n=>n+1);
-      setDiscardNotice(action==='reload'?'Current draft loaded.':'Private draft discarded. Current workspace loaded.');
+      setDiscardNotice(action==='reload'?'Current draft loaded.':alreadyDiscarded
+        ?'The previous draft was already superseded. Current workspace loaded.'
+        :'Private draft discarded. Current workspace loaded.');
       if(action!=='reload')navigate('data');
     } catch(failure) {
-      if(isAuthSessionOwner(session))setDiscardError(action==='reload'?"We couldn't load your current draft. Your edits are still here.":discardDraftError(failure));
+      if(isAuthSessionOwner(session))setDiscardError(action==='reload'?"We couldn't load your current draft. Your edits are still here."
+        :failure instanceof DiscardNotSentError?'No discard request was sent. Check your saved draft before confirming again.':discardDraftError(failure));
     } finally {
       draftAction.current=false;
       if(isAuthSessionOwner(session)){setDraftActionBusy(false);refreshEligibility(n=>n+1);}
@@ -269,7 +277,7 @@ export function GuidedListingFlow({connections, capabilities, view, navigate, ch
     openPublicationPolish:(item,manual)=>{
       if ((!polishEnabled && !manual) || draftAction.current || recovery || polishLock.current || pendingPolishAccept()) return;
       if (listingDirty) { setDraftEditNotice(polishCopy.dirtyPublication); return; }
-      setPolishPublication({item,workspaceDraftGeneration:draftGeneration});
+      setPolishPublication({item,workspaceEditorResetGeneration:editorResetGeneration});
       navigate('listing');
     },
     setPolishSuccessor:draftId=>setPolishPublication(current=>current?{...current,successorId:draftId}:null),
@@ -281,6 +289,7 @@ export function GuidedListingFlow({connections, capabilities, view, navigate, ch
   const published=steps[5].state==='done' ? publication?.publication : null;
   return <Context.Provider value={flow}><div className="grid items-start gap-6 xl:grid-cols-[minmax(0,1fr)_290px]">
     <aside aria-label="Listing checklist" className="rounded-xl border border-gray-200 bg-white p-4 xl:sticky xl:top-5 xl:col-start-2 xl:row-start-1">
+      <div hidden={!!confirming}>
       <button type="button" aria-expanded={expanded} aria-controls="listing-checklist-steps" onClick={()=>setExpanded(v=>!v)} className="w-full text-left font-semibold xl:hidden">Listing checklist · {published?'Published':`Next: ${next?.name??'Check publication'}`} {expanded?'−':'+'}</button>
       <h2 className="hidden font-semibold xl:block">Listing checklist</h2>
       <div id="listing-checklist-steps" className={`${expanded?'block':'hidden'} mt-4 space-y-4 xl:block`}>
@@ -293,30 +302,37 @@ export function GuidedListingFlow({connections, capabilities, view, navigate, ch
         {view==='review'&&reviewStatus&&<p role="status" className="text-sm text-gray-600">{reviewStatus}</p>}
         {view==='review'&&reviewError&&<p role="alert" className="text-sm text-red-800">{reviewError} {reviewNeedsFiles?<button onClick={()=>navigate('data')} className="min-h-11 underline">Choose files</button>:<button onClick={()=>setReviewRetry(n=>n+1)} className="min-h-11 underline">Retry review</button>}</p>}
         {canDiscard&&!confirming&&<div className="mt-4">
-          <button ref={discardButton} type="button" disabled={discardBlocked} onClick={()=>{setDiscardError('');setDiscardNotice('');setConfirmation(eligibilityCheck);}} className="text-sm text-red-800 underline disabled:opacity-50">Discard draft</button>
+          <button ref={discardButton} type="button" disabled={discardBlocked} onClick={()=>{setDiscardError('');setDiscardNotice('');setConfirmation(eligibleDraft);}} className="text-sm text-red-800 underline disabled:opacity-50">Discard draft</button>
           {(filesDirty||listingDirty||licenceDirty)&&<p className="text-xs text-gray-600">Finish your unsaved changes before discarding this draft.</p>}
         </div>}
+      </div>
         {confirming&&<section aria-label="Confirm discard private draft" className="mt-4 space-y-2 text-sm">
-          <p>Discard this private draft, its file selection, and any unpublished approval? This cannot be undone.</p>
+          {/* Only show saved details from the authorized read that supplied the revision. */}
+          <p className="font-semibold">{confirming.saved.content.title || 'Untitled private draft'}</p>
+          {confirming.saved.content.description&&<p className="whitespace-pre-wrap break-words">{confirming.saved.content.description}</p>}
+          <p>Saved draft version {confirming.saved.version}{confirming.saved.status==='prepared'?' · Prepared for publication':''}</p>
+          <p>Discard this private draft and its saved file selection, samples, and any unpublished approval or publication preparation? This cannot be undone.</p>
           <button ref={keepDraft} type="button" onClick={()=>{setConfirmation(null);requestAnimationFrame(()=>discardButton.current?.focus());}} className="mr-3 underline">Keep draft</button>
           <button type="button" disabled={discardBlocked} onClick={()=>void resolveDraft('discard')} className="text-red-800 underline">Confirm discard</button>
         </section>}
         {recovery?.kind==='discard'&&<div className="mt-4 space-y-2 text-sm">
-          <p role="status">The discard outcome is unconfirmed. Retry to check the same draft.</p>
-          <button type="button" disabled={draftActionBusy} onClick={()=>void resolveDraft('retry')} className="underline">Retry discard</button>
+          {recovery.alreadyDiscarded===undefined
+            ? <p role="status">The discard outcome is unconfirmed. Retrying resends the discard for the same draft state you confirmed.</p>
+            : <p role="status">{recovery.alreadyDiscarded?'The previous draft was already superseded.':'The private draft was discarded.'} Retry loading the current workspace.</p>}
+          <button type="button" disabled={draftActionBusy} onClick={()=>void resolveDraft('retry')} className="underline">{recovery.alreadyDiscarded===undefined?'Retry discard':'Retry loading current draft'}</button>
         </div>}
         {recovery?.kind==='changed'&&<div className="mt-4 space-y-2 text-sm">
-          <p role="status">Your saved draft changed. Your unsaved edits are still here.</p>
+          <p role="status">Load the current draft to continue. Any unsaved edits are still here.</p>
           <button type="button" disabled={draftActionBusy} onClick={()=>void resolveDraft('reload')} className="underline">Load current draft and replace unsaved edits</button>
         </div>}
         {discardError&&<p role="alert" className="mt-2 text-sm text-red-800">{discardError}</p>}
         {discardNotice&&<p role="status" className="mt-2 text-sm text-green-900">{discardNotice}</p>}
-    </aside><fieldset disabled={startingListing||draftActionBusy||!!recovery} aria-busy={startingListing||draftActionBusy} className="min-w-0 space-y-6 border-0 p-0 xl:col-start-1 xl:row-start-1">
+    </aside><fieldset hidden={!!confirming} disabled={!!confirming||startingListing||draftActionBusy||!!recovery} aria-busy={startingListing||draftActionBusy} className="min-w-0 space-y-6 border-0 p-0 xl:col-start-1 xl:row-start-1">
       {sourceSaveNotice&&<p role="alert" className="text-sm text-red-800">{sourceSaveNotice}</p>}
       {draftEditNotice && listingDirty && <p role="alert" className="text-sm text-amber-900">{draftEditNotice} {view !== 'listing' && <DescribeListingAction/>}</p>}
       {pendingAccept && view !== 'listing' && <p role="status" className="text-sm text-indigo-900">{polishCopy.acceptPendingElsewhere} <DescribeListingAction/></p>}
       {/* Keep the publication review mounted while its own successor is staged. */}
-      <Fragment key={polishPublication?.workspaceDraftGeneration??draftGeneration}>{children}</Fragment>
+      <Fragment key={polishPublication?.workspaceEditorResetGeneration??editorResetGeneration}>{children}</Fragment>
     </fieldset>
   </div></Context.Provider>;
 }

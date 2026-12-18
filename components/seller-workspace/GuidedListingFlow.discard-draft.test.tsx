@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import {useState} from 'react';
-import {act,cleanup,fireEvent,render,screen,waitFor} from '@testing-library/react';
+import {act,cleanup,fireEvent,render,screen,waitFor,within} from '@testing-library/react';
 import {AxiosError,type AxiosAdapter,type InternalAxiosRequestConfig} from 'axios';
 import {afterEach,beforeEach,expect,it,vi} from 'vitest';
 import {api} from '@/api/client';
@@ -22,13 +22,14 @@ const makeDraft=(draft_id:string,fields:Partial<SavedListingDraft>={}):SavedList
   draft_id,version:1,updated_at:'2026-12-18T10:00:00Z',content:EMPTY_LISTING_DRAFT,status:'draft',...fields,
 });
 const empty=makeDraft(b,{discard_eligible:false});
-const work=makeDraft(a,{discard_eligible:true,content:{...EMPTY_LISTING_DRAFT,listing_language:'en'}});
+const originalRevision='a'.repeat(64), changedRevision='b'.repeat(64);
+const work=makeDraft(a,{discard_eligible:true,discard_revision:originalRevision,content:{...EMPTY_LISTING_DRAFT,listing_language:'en'}});
 const ok=(config:InternalAxiosRequestConfig,data:unknown)=>({data,status:200,statusText:'OK',headers:{},config});
 const conflict=(config:InternalAxiosRequestConfig,code:string)=>new AxiosError('Conflict','ERR_BAD_REQUEST',config,undefined,{
   ...ok(config,{detail:{code}}),status:409,
 });
 const discardPath=`/seller-workspace/listing-drafts/${a}/discard`;
-const receipt={discarded_draft_id:a,status:'superseded',replacement_draft:empty};
+const receipt={discarded_draft_id:a,status:'superseded',already_discarded:false,replacement_draft:empty};
 const navigate=vi.fn();
 let store:ReturnType<typeof useSellerListingDraft>;
 let applyLocalEdit:(value:string)=>void;
@@ -111,6 +112,7 @@ it('confirms a language-only v1, re-reads the replacement, then creates a fresh 
   expect(hintReads()[0].headers.get('Authorization')).toBe(`Bearer ${token}`);
   expect(hintReads()[0].headers.get('X-CSRF-Token')).toBe(sessionCsrf(token));
   await act(async()=>{await store.saveListingFields(work.content,1);});
+  const saveBeforeDiscard=store.saveListingFields;
   fireEvent.click(await screen.findByRole('button',{name:'Discard draft'}));
   expect(document.activeElement).toBe(screen.getByRole('button',{name:'Keep draft'}));
   fireEvent.click(screen.getByRole('button',{name:'Keep draft'}));
@@ -118,9 +120,11 @@ it('confirms a language-only v1, re-reads the replacement, then creates a fresh 
   await confirmDiscard();
   await screen.findByText(/Private draft discarded/);
   expect(store.draft).toEqual(empty);
+  await expect(saveBeforeDiscard(work.content,1)).rejects.toThrow('changed');
+  expect(puts).toHaveLength(1);
   expect(discardButton()).toBeNull();
   expect(posts()[0].url).toBe(discardPath);
-  expect(JSON.parse(posts()[0].data)).toEqual({csrf:sessionCsrf(token)});
+  expect(JSON.parse(posts()[0].data)).toEqual({csrf:sessionCsrf(token),discard_revision:originalRevision});
   expect(posts()[0].headers.get('X-CSRF-Token')).toBe(sessionCsrf(token));
   expect(nativeCalls[nativeCalls.indexOf(posts()[0])+1].params).toEqual({include_discard_eligibility:true});
   fireEvent.click(screen.getByRole('button',{name:'Start from panel'}));
@@ -132,6 +136,7 @@ it.each([
   ['untouched v1', makeDraft(a,{discard_eligible:false})],
   ['protected references', {...work,status:'prepared',discard_eligible:false}],
   ['legacy response', {...work,discard_eligible:undefined}],
+  ['hint without a revision', {...work,discard_revision:undefined}],
   ['another draft', {...work,draft_id:b}],
   ['another version', {...work,version:2}],
 ] as const)('shows no discard action for %s',async(_name,hint)=>{
@@ -142,18 +147,21 @@ it.each([
   expect(discardButton()).toBeNull();
 });
 
-it('refreshes for approved/prepared status and source changes at the same draft version',async()=>{
+it.each(['approval','preparation','signing'])('refreshes the saved-state gate after %s at the same draft version',async change=>{
   current=makeDraft(a,{discard_eligible:false});
+  nativePost=async config=>{
+    expect(JSON.parse(config.data).discard_revision).toBe(originalRevision);
+    current=empty;
+    return ok(config,receipt);
+  };
   mount();
   await waitFor(()=>expect(hintReads()).toHaveLength(1));
   expect(discardButton()).toBeNull();
-  current={...current,status:'prepared',discard_eligible:true};
+  current={...current,status:change==='approval'?'draft':'prepared',discard_eligible:true,discard_revision:originalRevision};
   fireEvent.click(screen.getByRole('button',{name:'Status changed'}));
-  await screen.findByRole('button',{name:'Discard draft'});
-  current={...current,discard_eligible:false};
-  fireEvent.click(screen.getByRole('button',{name:'Source changed'}));
-  await waitFor(()=>expect(hintReads()).toHaveLength(3));
-  expect(discardButton()).toBeNull();
+  await confirmDiscard();
+  await screen.findByText(/Private draft discarded/);
+  expect(posts()).toHaveLength(1);
 });
 
 it('ignores a delayed positive answer after a source change and a failed refresh',async()=>{
@@ -169,7 +177,7 @@ it('ignores a delayed positive answer after a source change and a failed refresh
   expect(discardButton()).toBeNull();
 });
 
-it('fences pending source and unsaved editor work and rechecks the confirmed draft version',async()=>{
+it('fences pending source and unsaved editor work and guards the confirmed current pointer',async()=>{
   mount();
   await screen.findByRole('button',{name:'Discard draft'});
   act(()=>store.beginSelectionSave());
@@ -180,10 +188,11 @@ it('fences pending source and unsaved editor work and rechecks the confirmed dra
   expect(screen.getByRole('button',{name:'Confirm discard'}).matches(':disabled')).toBe(true);
   expect(posts()).toHaveLength(0);
   fireEvent.change(screen.getByLabelText('Title'),{target:{value:''}});
-  current={...work,version:2};
+  current=empty;
   fireEvent.click(screen.getByRole('button',{name:'Confirm discard'}));
   await screen.findByRole('button',{name:'Load current draft and replace unsaved edits'});
   expect(posts()).toHaveLength(0);
+  expect(screen.getByText(/No discard request was sent/)).toBeTruthy();
   expect(store.draft).toEqual(work);
 });
 
@@ -198,7 +207,114 @@ it('retains the editor on a protected discard refusal and invalidates the previo
   expect(discardButton()).toBeNull();
   expect(store.draft).toEqual(work);
   expect(navigate).not.toHaveBeenCalled();
-  expect(screen.getByLabelText('Title').matches(':disabled')).toBe(false);
+  expect(screen.getByLabelText('Title').matches(':disabled')).toBe(true);
+  expect(screen.getByRole('button',{name:'Load current draft and replace unsaved edits'})).toBeTruthy();
+});
+
+it.each(['draft save','source replacement','approval','preparation','signing','sample change'])(
+  'posts the shown revision and rejects a concurrent %s',async change=>{
+    const saved={...work,content:{...work.content,title:'Title from the authorized read',description:'Saved description'}};
+    current={...saved,content:{...saved.content,title:'Title from the earlier editor read'}};
+    eligibility=async config=>ok(config,{draft:hintReads().length===1?saved:current});
+    const changed={...saved,version:change==='draft save'?2:1,discard_revision:changedRevision};
+    nativePost=async config=>{
+      // Other concurrent writes win after the pointer check but before the atomic POST.
+      current=changed;
+      expect(JSON.parse(config.data).discard_revision).toBe(originalRevision);
+      throw conflict(config,'DISCARD_STATE_CHANGED');
+    };
+    mount();
+    const discard=await screen.findByRole('button',{name:'Discard draft'});
+    const oldDraft=store.draft;
+    if(change==='approval')current=changed;
+    fireEvent.click(discard);
+    const confirmation=screen.getByRole('region',{name:'Confirm discard private draft'});
+    expect(within(confirmation).getByText(saved.content.title)).toBeTruthy();
+    expect(within(confirmation).getByText(saved.content.description)).toBeTruthy();
+    expect(hintReads()).toHaveLength(1);
+    fireEvent.click(within(confirmation).getByRole('button',{name:'Confirm discard'}));
+    const load=await screen.findByRole('button',{name:'Load current draft and replace unsaved edits'});
+    expect(store.draft).toEqual(oldDraft);
+    expect(current).toEqual(changed);
+    expect(screen.queryByText(/Private draft discarded/)).toBeNull();
+    expect(discardButton()).toBeNull();
+    expect(posts()).toHaveLength(1);
+    fireEvent.click(load);
+    await screen.findByText('Current draft loaded.');
+    expect(store.draft).toEqual(changed);
+    expect(posts()).toHaveLength(1);
+    await screen.findByRole('button',{name:'Discard draft'});
+    expect(screen.queryByRole('button',{name:'Confirm discard'})).toBeNull();
+    if(change==='source replacement'){
+      nativePost=async config=>{
+        expect(JSON.parse(config.data).discard_revision).toBe(changedRevision);
+        current=empty;
+        return ok(config,receipt);
+      };
+      await confirmDiscard();
+      await screen.findByText(/Private draft discarded/);
+      expect(posts()).toHaveLength(2);
+    }
+  },
+);
+
+it.each(['draft save','source replacement','approval'])(
+  'reuses the initial revision after a lost request followed by a %s on the same ID',async change=>{
+    const changed={...work,version:change==='draft save'?2:1,discard_revision:changedRevision};
+    nativePost=async config=>{
+      expect(JSON.parse(config.data).discard_revision).toBe(originalRevision);
+      if(posts().length===1)throw new Error('Request lost before it reached the server');
+      expect(current).toEqual(changed);
+      throw conflict(config,'DISCARD_STATE_CHANGED');
+    };
+    mount();
+    await confirmDiscard();
+    const retry=await screen.findByRole('button',{name:'Retry discard'});
+    expect(screen.getByText(/Retrying resends the discard for the same draft state/)).toBeTruthy();
+    expect(current).toEqual(work);
+    current=changed;
+    act(()=>applyLocalEdit('Local work'));
+    fireEvent.click(retry);
+    await screen.findByRole('button',{name:'Load current draft and replace unsaved edits'});
+    expect(posts()).toHaveLength(2);
+    expect(posts()[1].data).toEqual(posts()[0].data);
+    expect(store.draft).toEqual(work);
+    expect(screen.getByLabelText('Local text')).toHaveProperty('value','Local work');
+    expect(screen.queryByText(/Private draft discarded/)).toBeNull();
+  },
+);
+
+it('switches to load-current recovery after a definitive retry 404',async()=>{
+  nativePost=async config=>{
+    if(posts().length===1)throw new Error('Request lost');
+    throw new AxiosError('Not found','ERR_BAD_REQUEST',config,undefined,{...ok(config,{detail:'NOT_FOUND'}),status:404});
+  };
+  mount();
+  await confirmDiscard();
+  fireEvent.click(await screen.findByRole('button',{name:'Retry discard'}));
+  const load=await screen.findByRole('button',{name:'Load current draft and replace unsaved edits'});
+  expect(screen.queryByRole('button',{name:'Retry discard'})).toBeNull();
+  expect(posts()).toHaveLength(2);
+  current=empty;
+  fireEvent.click(load);
+  await screen.findByText('Current draft loaded.');
+  expect(posts()).toHaveLength(2);
+});
+
+it('reports prior supersession when an import replacement wins before the discard POST',async()=>{
+  current={...work,authority_version_id:id(4)};
+  const successor=makeDraft(b,{content:{...EMPTY_LISTING_DRAFT,title:'Replacement import'},authority_version_id:id(5)});
+  nativePost=async config=>{
+    current=successor;
+    return ok(config,{...receipt,already_discarded:true,replacement_draft:null});
+  };
+  mount();
+  await confirmDiscard();
+  await screen.findByText(/previous draft was already superseded/);
+  expect(hintReads()[0].params).toEqual({include_discard_eligibility:true,draft_id:a});
+  expect(posts()).toHaveLength(1);
+  expect(store.draft).toEqual(successor);
+  expect(screen.queryByText(/Private draft discarded/)).toBeNull();
 });
 
 it.each([b,c])('retries the same discard after a lost response and keeps newer work on %s',async draftId=>{
@@ -217,25 +333,32 @@ it.each([b,c])('retries the same discard after a lost response and keeps newer w
   current=updated;
   fireEvent.click(retry);
   await screen.findByDisplayValue('Saved in another tab');
+  await screen.findByText(/previous draft was already superseded/);
   expect(posts().map(call=>[call.url,call.data])).toEqual([[discardPath,posts()[0].data],[discardPath,posts()[0].data]]);
   expect(store.draft).toEqual(updated);
   expect(screen.queryByText(/you can start a new listing/i)).toBeNull();
 });
 
 it('keeps the editor fenced if the post succeeds but the current pointer read fails',async()=>{
+  let failedRead=false;
   nativePost=async config=>{current=empty;return ok(config,receipt);};
   eligibility=async config=>{
-    if(posts().length===1)throw new Error('Current draft read failed');
+    if(posts().length===1&&!failedRead){
+      failedRead=true;
+      throw new AxiosError('Not found','ERR_BAD_REQUEST',config,undefined,{...ok(config,{detail:'NOT_FOUND'}),status:404});
+    }
     return ok(config,{draft:current});
   };
   mount();
   await confirmDiscard();
-  const retry=await screen.findByRole('button',{name:'Retry discard'});
+  const retry=await screen.findByRole('button',{name:'Retry loading current draft'});
   await waitFor(()=>expect(retry.matches(':disabled')).toBe(false));
   expect(store.draft).toEqual(work);
   expect(screen.getByLabelText('Title').matches(':disabled')).toBe(true);
+  expect(screen.queryByText(/unavailable to discard/)).toBeNull();
   fireEvent.click(retry);
   await screen.findByText(/Private draft discarded/);
+  expect(posts()).toHaveLength(1);
   expect(store.draft).toEqual(empty);
 });
 

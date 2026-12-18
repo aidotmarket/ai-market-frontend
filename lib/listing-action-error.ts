@@ -76,13 +76,16 @@ export function discardDraftError(error:unknown):string {
   const response=record(record(error)?.response);
   const detail=record(response?.data)?.detail;
   switch(record(detail)?.code??detail){
+    case 'DISCARD_STATE_CHANGED':return 'The saved draft state changed. Load it and confirm again to discard it.';
     case 'DRAFT_ALREADY_PUBLISHED':return 'This draft has been published and cannot be discarded.';
     case 'DRAFT_HAS_LIVE_PUBLICATION':return 'This draft is linked to a publication and cannot be discarded.';
     case 'DRAFT_HAS_ACTIVE_ORDERS':return 'This draft is linked to orders and cannot be discarded.';
   }
-  if(error instanceof Error&&error.message==='DRAFT_DISCARD_INELIGIBLE')return 'This draft is no longer eligible to discard.';
-  if(response?.status===404||response?.status===403)return 'This draft is unavailable to discard in your current session.';
-  return "We couldn't confirm the discard. Your local edits are still here.";
+  if(error instanceof Error&&error.message==='FIRST_PARTY_SESSION_REQUIRED')return 'A seller session is required. No discard request was sent on this attempt.';
+  if(response?.status===401||response?.status===403||response?.status===404)return 'This draft is unavailable to discard in your current session.';
+  if(typeof response?.status==='number'&&response.status>=400&&response.status<500&&response.status!==408&&response.status!==429)
+    return 'The discard request was rejected. Load the current draft before confirming again.';
+  return '';
 }
 
 export function listingDraftError(error:unknown):{message:string;alreadyPublished:boolean}|null {
