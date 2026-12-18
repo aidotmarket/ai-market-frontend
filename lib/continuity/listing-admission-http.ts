@@ -13,7 +13,7 @@ const hex = /^[a-f0-9]{64}$/;
 const listingDestination = /^\/listings\/[a-zA-Z0-9](?:[a-zA-Z0-9._~-]*[a-zA-Z0-9])?$/;
 const maxReturnRevision = 99_999_999_999_999;
 const lifetime = 60 * 60 * 1000;
-const requestTimeout = 10_000;
+export const requestTimeout = 10_000;
 const maxJsonBytes = 4096;
 const maxQuestionBytes = 64 * 1024;
 export const LISTING_TURN_TIMEOUT_MS = 45_000;
@@ -118,7 +118,7 @@ async function untilAborted<T>(signal: AbortSignal, run: () => Promise<T>) {
   }
 }
 
-async function boundedRequest<T>(run: (signal: AbortSignal) => Promise<T>, parent?: AbortSignal) {
+export async function boundedRequest<T>(run: (signal: AbortSignal) => Promise<T>, parent?: AbortSignal) {
   const controller = new AbortController();
   const abort = () => controller.abort();
   parent?.addEventListener('abort', abort, { once: true });

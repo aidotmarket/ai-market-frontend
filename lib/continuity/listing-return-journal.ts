@@ -85,9 +85,10 @@ function canAdvance(previous: ListingReturnJournal | undefined, next: ListingRet
 }
 
 /** Return the acknowledged storage value for the caller's next update. Historical bounds identify
- * an existing operation after readback shortens the live deadline. New operations use the live fence. */
+ * an existing operation after readback shortens the live deadline. New operations use the live fence.
+ * Expose the exact successor before the write so a caller can reconcile a lost acknowledgement. */
 export function saveListingReturnJournal(storage: JournalStorage, fence: ListingReadbackFence,
-  expectedRaw: string | null, record: ListingReturnJournal): string | undefined {
+  expectedRaw: string | null, record: ListingReturnJournal, beforeWrite?: (raw: string) => void): string | undefined {
   try {
     const historical = record.phase === 'canceled';
     if (!validJournal(record, fence, historical)) return;
@@ -97,6 +98,7 @@ export function saveListingReturnJournal(storage: JournalStorage, fence: Listing
     if (current !== expectedRaw) return;
     const previous = current === null ? undefined : readListingReturnJournal(current, fence, true);
     if ((current !== null && !previous) || !canAdvance(previous, record)) return;
+    beforeWrite?.(raw);
     storage.setItem(LISTING_RETURN_JOURNAL, raw);
     if (storage.getItem(LISTING_RETURN_JOURNAL) === raw) return raw;
   } catch { /* Keep the operation unresolved if storage cannot acknowledge it. */ }

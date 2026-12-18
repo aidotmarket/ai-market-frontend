@@ -7,10 +7,10 @@ import { validateListingRedirect } from '@/lib/redirect';
 import { useAuthStore } from '@/store/auth';
 import { clearRetiredCheckpoint, openCheckpoint, readRestoreCredential, scopeMatches, type QualifiedListingClock } from './checkpoint';
 import { selectedListingQuestion, type ListingAdmission, type ListingReturnIntent, type ListingScope } from './listing';
-import { LISTING_RETURN_JOURNAL, loadListingReturnJournal, retireListingReturnJournal, saveListingReturnJournal, type ListingReturnJournal } from './listing-return-journal';
+import { LISTING_RETURN_JOURNAL, loadListingReturnJournal, readListingReturnJournal, retireListingReturnJournal, saveListingReturnJournal, type ListingReturnJournal } from './listing-return-journal';
 import { encodeListingDiscovery, LISTING_TAB_FENCE, readListingDiscovery, type ListingDiscovery } from './listing-admission-discovery';
-import { bootstrapListingVisit, canonicalUUID, deliverListingCheckpoint, httpsOrigin, listingReturnRequest, readListingCheckpoint,
-  readListingClock, streamListingQuestion, validListingReturnOperation, type ListingReturnEntry,
+import { boundedRequest, bootstrapListingVisit, canonicalUUID, deliverListingCheckpoint, httpsOrigin, listingReturnRequest, readListingCheckpoint,
+  readListingClock, requestTimeout, streamListingQuestion, validListingReturnOperation, type ListingReturnEntry,
   type ListingAdmissionSelector, type ListingInitialGrant, type ListingReadbackFence, type ListingReturnReceipt } from './listing-admission-http';
 import { createListingServerClock, type ListingClockBounds } from './listing-server-clock';
 
@@ -20,6 +20,12 @@ export type ListingAdmissionOrigin = Resource & Readonly<{ document: Document; a
 type Origin = ListingAdmissionOrigin;
 type ReturnAuthority = (origin: Origin, scope: ListingScope, action: 'prepare' | 'cancel',
   operation: ListingReturnJournal['operation']) => 'active' | 'revoked' | undefined;
+export type ListingNavigationResolution = 'applied' | 'stale' | 'never-sent' | 'pending' | 'unknown' | 'denied' | undefined;
+type ResolveNavigation = (origin: Origin, scope: ListingScope, operation: ListingReturnJournal['operation'],
+  signal: AbortSignal) => Promise<ListingNavigationResolution>;
+type MarketplaceOwner = Required<Pick<ListingAdmissionProvider, 'bindResource'>> & {
+  resolveNavigation: ResolveNavigation;
+};
 type Launch = (receipt: ListingReturnReceipt, current: () => boolean) => void;
 type Stream = ListingAdmission['streamQuestion'];
 type RetiredGrant = Pick<ListingInitialGrant, 'scope' | 'credential' | 'startedAt' | 'sessionGeneration' | 'accountId'>
@@ -101,7 +107,7 @@ export type HttpListingAdmissionDependencies = Omit<ListingAdmissionDependencies
   /** Independent mutation authority, including for cancellation after document replacement. */
   returnAuthority?: ReturnAuthority;
   /** The marketplace owner synchronously fences mounted resource and auth changes. */
-  marketplaceOwner?: Required<Pick<ListingAdmissionProvider, 'bindResource'>>;
+  marketplaceOwner?: MarketplaceOwner;
 };
 
 /** Dormant HTTP adapter. The caller supplies independent owner and freshness decisions. */
@@ -207,9 +213,11 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
   let returnRecord: ListingReturnJournal | undefined;
   let journalLoaded = false;
   let returnRaw: string | null = null;
+  let proposedReturn: { raw: string; record: ListingReturnJournal } | undefined;
+  let returnWithdrawn = false;
   let returnRequest: AbortController | undefined;
   let cancelingReturn = false;
-  let invalidatedLaunch: ListingReturnJournal | undefined;
+  const invalidatedLaunches = new WeakSet<ListingReturnJournal>();
   let heldOrigin: Origin | undefined;
   let heldRecord: ListingReturnJournal | undefined;
   let documentRetired = false;
@@ -283,6 +291,7 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
   }
 
   function suspend() {
+    if (returnUnresolved()) returnWithdrawn = true;
     interruptReturn();
     if (marketplaceOwner && sealed) {
       readbackFailed();
@@ -429,7 +438,7 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
     // Capture this publication. A suspended/older object can never regain authority.
     const publication = request;
     const canceled = returnRecord?.phase === 'canceled' ? returnRecord : undefined;
-    const currentCancellation = () => canceled && request === publication && returnRecord === canceled && journalCurrent();
+    const currentCancellation = () => canceled && request === publication && returnRecord === canceled && journalPermitsReadback();
     const effectiveCutoff = (checkpointDeadline: number) => Number.isSafeInteger(checkpointDeadline)
       && checkpointDeadline > grant.startedAt ? Math.min(checkpointDeadline, deadline) : undefined;
     const qualifiedClock: QualifiedListingClock | undefined = qualifiedLowerBound && (checkpointDeadline => {
@@ -547,14 +556,18 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
   }
 
   function returnUnresolved() {
-    return !!returnRecord && returnRecord.phase !== 'canceled';
+    return !!proposedReturn || (!!returnRecord && returnRecord.phase !== 'canceled');
+  }
+
+  function readReturnRaw() {
+    try {
+      const raw = win!.sessionStorage.getItem(LISTING_RETURN_JOURNAL);
+      if (win!.sessionStorage.getItem(LISTING_TAB_FENCE) === (fenceRaw ?? null)) return raw;
+    } catch { /* An inaccessible tab or journal is unresolved. */ }
   }
 
   function journalCurrent(raw = returnRaw) {
-    try {
-      return win!.sessionStorage.getItem(LISTING_RETURN_JOURNAL) === raw
-        && win!.sessionStorage.getItem(LISTING_TAB_FENCE) === (fenceRaw ?? null);
-    } catch { return false; }
+    return readReturnRaw() === raw;
   }
 
   function loadReturn() {
@@ -565,11 +578,8 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
       const loaded = loadListingReturnJournal(win!.sessionStorage, discovery, true);
       if (loaded.status === 'unavailable') return false;
       if (loaded.status === 'found') {
-        returnRaw = loaded.raw;
-        returnRecord = loaded.record;
-        if (returnRecord.phase === 'prepared' || (returnRecord.phase === 'canceled' && returnRecord.prepared)) {
-          minimumRevision = Math.max(minimumRevision, returnRecord.operation.revision);
-        }
+        acceptReturn(loaded.raw, loaded.record);
+        returnWithdrawn = returnUnresolved();
       }
       journalLoaded = true;
       return true;
@@ -580,34 +590,70 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
     return returnAuthority === undefined || (!returnUnresolved() && journalCurrent());
   }
 
-  function saveReturn(record: ListingReturnJournal) {
-    if (!discovery || !journalCurrent()) return false;
-    try {
-      const raw = saveListingReturnJournal(win!.sessionStorage, { ...discovery, expiresAt: deadline }, returnRaw, record);
-      if (!raw || !journalCurrent(raw)) return false;
-      returnRaw = raw;
-      returnRecord = record;
-      journalLoaded = true;
+  function acceptReturn(raw: string, record: ListingReturnJournal) {
+    returnRaw = raw;
+    returnRecord = record;
+    journalLoaded = true;
+    if (record.phase === 'prepared' || (record.phase === 'canceled' && record.prepared)) {
+      minimumRevision = Math.max(minimumRevision, record.operation.revision);
+    }
+  }
+
+  function saveReturn(expected: Origin, record: ListingReturnJournal) {
+    if (!discovery || proposedReturn || !journalCurrent()) return false;
+    const raw = saveListingReturnJournal(win!.sessionStorage, { ...discovery, expiresAt: deadline }, returnRaw, record,
+      value => { proposedReturn = { raw: value, record }; });
+    if (raw && journalCurrent(raw)) {
+      acceptReturn(raw, record);
+      proposedReturn = undefined;
       return true;
-    } catch { return false; }
+    }
+    const proposal = proposedReturn;
+    if (proposal) {
+      publishReturnHold(expected, cancelingReturn);
+      // One local readback attempt after this write unwinds. Any remaining hold can be retried explicitly.
+      queueMicrotask(() => { if (proposedReturn === proposal) void cancelReturn(expected, true); });
+    }
+    return false;
   }
 
   function returnAllowed(expected: Origin, record: Pick<ListingReturnJournal, 'scope' | 'operation'>, action: 'prepare' | 'cancel') {
-    if (stopped || origin !== expected || !isVisible() || !canRestore(expected, record.scope) || !journalCurrent()) return false;
+    const current = () => {
+      if (stopped || origin !== expected || !isVisible() || !bindingIsCurrent(expected)) return false;
+      const raw = readReturnRaw();
+      return raw !== undefined && (raw === returnRaw || raw === proposedReturn?.raw);
+    };
+    if (!current() || !canRestore(expected, record.scope)) return false;
     try {
       const result = returnAuthority?.(expected, record.scope, action, record.operation);
       if (result === 'revoked') retireReturn();
-      return result === 'active' && !stopped && origin === expected && isVisible() && bindingIsCurrent(expected) && journalCurrent();
+      return result === 'active' && current();
     } catch { return false; }
   }
 
+  function reconcileReturnWrite() {
+    const proposal = proposedReturn;
+    if (!proposal || !discovery) return false;
+    const raw = readReturnRaw();
+    if (raw !== returnRaw) {
+      if (raw !== proposal.raw) return false;
+      const record = readListingReturnJournal(raw, discovery, true);
+      if (!record) return false;
+      acceptReturn(raw, record);
+    }
+    proposedReturn = undefined;
+    return true;
+  }
+
   function retireReturnJournal() {
-    invalidatedLaunch = returnRecord;
+    if (returnRecord) invalidatedLaunches.add(returnRecord);
     try {
-      if (discovery && returnRaw !== null && journalCurrent()
-        && retireListingReturnJournal(win!.sessionStorage, discovery, returnRaw)) {
+      const raw = readReturnRaw();
+      if (discovery && typeof raw === 'string' && (raw === returnRaw || raw === proposedReturn?.raw)
+        && retireListingReturnJournal(win!.sessionStorage, discovery, raw)) {
         returnRaw = null;
         returnRecord = undefined;
+        proposedReturn = undefined;
       }
     } catch { /* An inaccessible journal remains unresolved. */ }
   }
@@ -618,14 +664,14 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
   }
 
   function publishReturnHold(expected: Origin, canceling = false) {
-    const record = returnRecord;
-    if (!stopped && record && origin === expected && isVisible() && bindingIsCurrent(expected)) {
+    const record = proposedReturn?.record ?? returnRecord;
+    if (!stopped && record && returnUnresolved() && origin === expected && isVisible() && bindingIsCurrent(expected)) {
       if (view.returnHold?.canceling === canceling && heldOrigin === expected && heldRecord === record) return;
       heldOrigin = expected;
       heldRecord = record;
       publish({ closed: true, returnHold: {
         listingId: expected.listingId, destination: expected.destination, canceling,
-        cancel: () => { if (returnRecord === record) void cancelReturn(expected); },
+        cancel: () => { if ((proposedReturn?.record ?? returnRecord) === record) void cancelReturn(expected); },
       } });
     }
   }
@@ -652,6 +698,7 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
   function prepareReturn(admission: ListingAdmission, intent: ListingReturnIntent, entry: ListingReturnEntry, launch: Launch) {
     const expected = origin;
     const grant = decision;
+    const publication = request;
     if (!expected || !grant || !discovery || view.admission !== admission || returnUnresolved()
       || !exactReturnSelection(expected, grant, intent)) return false;
     const operation = {
@@ -662,7 +709,12 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
     if (!validListingReturnOperation(operation) || operation.requestId === returnRecord?.operation.requestId) return false;
     const record = { version: 1, scope: grant.scope, startedAt: grant.startedAt, expiresAt: deadline,
       operation, phase: 'pending' } as const;
-    if (!returnAllowed(expected, record, 'prepare') || !saveReturn(record)) return false;
+    if (!returnAllowed(expected, record, 'prepare')) return false;
+    if (!saveReturn(expected, record)) return false;
+    if (request !== publication || returnRequest || !returnAllowed(expected, record, 'prepare')) {
+      publishReturnHold(expected);
+      return true;
+    }
     const controller = new AbortController();
     returnRequest = controller;
     publishReturnHold(expected);
@@ -675,10 +727,10 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
           || now === undefined || now >= receipt.expiresAt || !returnAllowed(expected, record, 'prepare')
           || !exactReturnSelection(expected, grant, intent)) return;
         const prepared = { ...record, phase: 'prepared', receipt } as const;
-        if (!saveReturn(prepared)) return;
+        if (!saveReturn(expected, prepared)) return;
         publishReturnHold(expected);
         const preparedRaw = returnRaw;
-        const current = () => !documentRetired && invalidatedLaunch !== prepared && journalCurrent(preparedRaw);
+        const current = () => !documentRetired && !invalidatedLaunches.has(prepared) && journalCurrent(preparedRaw);
         if (returnRequest !== controller || controller.signal.aborted || !current()) return;
         const launchTime = time();
         if (launchTime === undefined || launchTime >= receipt.expiresAt || launchTime >= deadline
@@ -696,12 +748,13 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
     return true;
   }
 
-  async function cancelReturn(expected: Origin) {
-    const record = returnRecord;
-    if (origin !== expected || !record || record.phase === 'canceled' || cancelingReturn) return;
-    invalidatedLaunch = record;
+  async function cancelReturn(expected: Origin, recoverOnly = false) {
+    let record = proposedReturn?.record ?? returnRecord;
+    if (origin !== expected || !record || !returnUnresolved() || cancelingReturn) return;
+    if (returnRecord) invalidatedLaunches.add(returnRecord);
     interruptReturn();
-    if (!deps.clock || !returnAllowed(expected, record, 'cancel')) {
+    const clock = deps.clock;
+    if (!clock || !returnAllowed(expected, record, 'cancel')) {
       publishReturnHold(expected);
       return;
     }
@@ -711,14 +764,37 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
     cancelingReturn = true;
     publishReturnHold(expected, true);
     try {
-      if (time() === undefined && !await deps.clock.refresh(controller.signal)) return;
+      if (time() === undefined && !await clock.refresh(controller.signal)) return;
+      if (returnRequest !== controller || !returnAllowed(expected, record, 'cancel')) return;
+      if ((clock.lowerBound?.() ?? -Infinity) >= deadline) return retireReturn();
+
+      if (marketplaceOwner && returnWithdrawn) {
+        const { scope, operation } = record;
+        const started = monotonicNow();
+        if (!Number.isFinite(started) || started < 0) return;
+        const resolution = await boundedRequest(
+          signal => marketplaceOwner.resolveNavigation(expected, scope, operation, signal), controller.signal,
+        );
+        const elapsed = monotonicNow() - started;
+        if (!Number.isFinite(elapsed) || elapsed < 0 || elapsed >= requestTimeout) return;
+        if (returnRequest !== controller || !returnAllowed(expected, record, 'cancel')) return;
+        if ((clock.lowerBound?.() ?? -Infinity) >= deadline) return retireReturn();
+        if (resolution !== 'applied' && resolution !== 'stale' && resolution !== 'never-sent') return;
+        if (time() === undefined && !await clock.refresh(controller.signal)) return;
+      }
       const before = time();
       if (returnRequest !== controller || !returnAllowed(expected, record, 'cancel')) return;
-      const observed = deps.clock.lowerBound?.();
-      if (observed !== undefined && observed >= deadline) return retireReturn();
+      if ((clock.lowerBound?.() ?? -Infinity) >= deadline) return retireReturn();
       if (before === undefined || before >= deadline) return;
+      if (proposedReturn) {
+        if (!reconcileReturnWrite()) return;
+        record = returnRecord;
+        if (!record || record.phase === 'canceled') return await restoreAfterReturn(expected);
+        if (recoverOnly) return;
+      }
+      if (record.phase === 'canceled') return;
       const credential = readRestoreCredential(win!.sessionStorage, record.scope);
-      if (credential.status !== 'found') return;
+      if (credential.status !== 'found' || returnRequest !== controller || !returnAllowed(expected, record, 'cancel')) return;
       const receipt = await listingReturnRequest(win!.fetch.bind(win), api, 'cancel', record.operation,
         record, credential.credential, controller.signal, {
           monotonicNow, authorizationTime: () => time(), liveCutoff: Math.min(deadline, record.expiresAt),
@@ -727,15 +803,8 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
       const now = time();
       if (returnRequest !== controller || controller.signal.aborted || returnRecord !== record || !receipt
         || now === undefined || now >= deadline || !returnAllowed(expected, record, 'cancel')
-        || !saveReturn({ ...record, phase: 'canceled', receipt, prepared: record.phase === 'prepared' })) return;
-      minimumRevision = Math.max(minimumRevision, record.phase === 'prepared' ? record.operation.revision : 0);
-      returnRequest = undefined;
-      cancelingReturn = false;
-      // Reopen using a fresh restore decision for the original credential, including the committed floor.
-      publish(CLOSED);
-      readbackFailed();
-      restoringDocument = true;
-      if (discovery) await restore(expected, discovery);
+        || !saveReturn(expected, { ...record, phase: 'canceled', receipt, prepared: record.phase === 'prepared' })) return;
+      await restoreAfterReturn(expected);
     } catch { /* The same operation remains available for cancellation retry. */ }
     finally {
       if (returnRequest === controller) {
@@ -744,6 +813,17 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
         publishReturnHold(expected);
       }
     }
+  }
+
+  async function restoreAfterReturn(expected: Origin) {
+    returnRequest = undefined;
+    cancelingReturn = false;
+    returnWithdrawn = false;
+    // Reopen using a fresh restore decision for the original credential, including the committed floor.
+    readbackFailed();
+    restoringDocument = true;
+    publish(CLOSED);
+    if (discovery) await restore(expected, discovery);
   }
 
   function readbackFailed() {
@@ -806,7 +886,8 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
   function resume(expected: Origin, renewClockRetry = false) {
     if (stopped || confirmedCutoff || !isVisible() || !bindingIsCurrent(expected)) return;
     if (renewClockRetry) sealedClockRetryUsed = false;
-    if (returnAuthority !== undefined && discovery && !loadReturn()) return;
+    if (returnUnresolved()) publishReturnHold(expected, cancelingReturn);
+    if (returnAuthority !== undefined && discovery && !proposedReturn && !loadReturn()) return;
     if (returnUnresolved()) {
       publishReturnHold(expected, cancelingReturn);
       if (!returnRequest) return cancelReturn(expected);
