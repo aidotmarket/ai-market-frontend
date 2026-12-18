@@ -646,6 +646,80 @@ describe('admitted Respond seller setup return', () => {
     expect(assign).toHaveBeenCalledExactlyOnceWith(securityPath);
   });
 
+  it.each([
+    ['BFCache restore after company navigation', 'Enable 2FA', true],
+    ['interrupted client navigation', 'Continue: 2FA', false],
+  ] as const)('requires a fresh admission on the departed Dashboard after %s', async (_scenario, action, restoresFromBFCache) => {
+    const assign = observeFullNavigation();
+    const f = fixture();
+    const { view } = await f.begin();
+    edit('Proposal', proposal);
+    edit('Proposed Price (USD)', price);
+    edit('Timeline', timeline);
+    const sealed = sessionStorage.getItem(slot);
+    expect(sealed).not.toBeNull();
+    const writeStorage = vi.spyOn(Storage.prototype, 'setItem');
+    const removeStorage = vi.spyOn(Storage.prototype, 'removeItem');
+    fireEvent.click(setupButton());
+    view.unmount();
+
+    api.getCapabilities.mockResolvedValue(securityRequired);
+    const dashboard = f.restore('/dashboard');
+    const intent = dashboard.admission.sellerSetup?.intent;
+    expect(intent).toBeDefined();
+    const layout = render(f.dashboard(dashboard.admission));
+    const step = await screen.findByRole('button', { name: action });
+    expect(button(returnLabel)).toBeTruthy();
+    fireEvent.click(step);
+    expect(f.prepared).toHaveBeenLastCalledWith(intent, '/dashboard', securityPath);
+    expect(f.prepared).toHaveLastReturnedWith(true);
+    if (restoresFromBFCache) {
+      expect(assign).toHaveBeenCalledExactlyOnceWith(securityPath);
+      expect(api.push).toHaveBeenCalledExactlyOnceWith('/dashboard');
+      act(() => window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true })));
+      act(() => window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })));
+    } else {
+      expect(assign).not.toHaveBeenCalled();
+      expect(api.push.mock.calls).toEqual([['/dashboard'], [securityPath]]);
+    }
+    expect(window.location.pathname + window.location.hash).toBe('/dashboard');
+    expect(screen.queryByRole('button', { name: returnLabel })).toBeNull();
+    expect(f.pendingRoute()).toBe(securityPath);
+    assign.mockClear();
+    api.push.mockClear();
+
+    act(() => dashboard.authorize('/dashboard'));
+    expect(screen.queryByRole('button', { name: returnLabel })).toBeNull();
+
+    const fresh = f.setup('/dashboard', intent);
+    layout.rerender(f.dashboard(fresh.admission));
+    const back = await screen.findByRole('button', { name: returnLabel });
+    expect(fresh.authority).toHaveBeenCalled();
+    expect(f.prepared).toHaveBeenCalledTimes(2);
+    expect(assign).not.toHaveBeenCalled();
+    expect(api.push).not.toHaveBeenCalled();
+    fireEvent.click(back);
+    expect(f.prepared).toHaveBeenLastCalledWith(intent, '/dashboard', destination);
+    expect(api.push).toHaveBeenCalledExactlyOnceWith(destination);
+    layout.unmount();
+
+    render(f.detail(f.restore(destination).admission));
+    expect(await screen.findByRole('textbox', { name: 'Proposal' })).toHaveProperty('value', proposal);
+    expect(screen.getByRole('textbox', { name: 'Proposed Price (USD)' })).toHaveProperty('value', price);
+    expect(screen.getByRole('textbox', { name: 'Timeline' })).toHaveProperty('value', timeline);
+    expect(button('Submit Response').disabled).toBe(true);
+    expect(sessionStorage.getItem(slot)).toBe(sealed);
+    expect(writeStorage.mock.calls.some(([key]) => key === slot)).toBe(false);
+    expect(removeStorage.mock.calls.some(([key]) => key === slot)).toBe(false);
+    expect(f.abandoned).not.toHaveBeenCalled();
+    expect(api.requestSellerCapability).not.toHaveBeenCalled();
+    expect(api.submitDataRequestResponse).not.toHaveBeenCalled();
+    expect(api.setup2FA).not.toHaveBeenCalled();
+    expect(api.setupCompanyAuthenticator).not.toHaveBeenCalled();
+    expect(api.verifyCompanyAuthenticator).not.toHaveBeenCalled();
+    expect(api.getConnectOnboarding).not.toHaveBeenCalled();
+  });
+
   it.each(['intent withdrawn', 'admission withdrawn'] as const)('uses ordinary company enrollment on the same visit with %s', async withdrawal => {
     const assign = observeFullNavigation();
     const f = fixture();
