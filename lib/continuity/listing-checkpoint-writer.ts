@@ -56,13 +56,25 @@ function validTurn(value: TurnIdentity | undefined) {
 }
 
 export function validListingDispatch(value: ListingDispatchState, revision: number) {
-  return !!value && isRevision(value.deadline) && Array.isArray(value.events)
-    && (value.pendingTurn === undefined || validTurn(value.pendingTurn))
-    && value.events.every((event: ListingSealEvent, i) => !!event && typeof event.id === 'string' && opaqueId.test(event.id)
-      && isRevision(event.previousRevision) && event.revision === event.previousRevision + 1
-      && event.revision === revision - value.events.length + i + 1
-      && (event.kind === 'edit' || ((event.kind === 'pending-turn' || event.kind === 'terminal-turn'
-        || event.kind === 'interrupted-recovery') && validTurn(event))));
+  if (!value || !isRevision(value.deadline) || !Array.isArray(value.events)
+    || (value.pendingTurn !== undefined && !validTurn(value.pendingTurn))) return false;
+  const eventIds = new Set<string>();
+  const turnIds = new Map<number, string>();
+  // The pending seal may already have been acknowledged. Compare only identities still present.
+  if (value.pendingTurn) turnIds.set(value.pendingTurn.ordinal, value.pendingTurn.turnId);
+  return value.events.every((event: ListingSealEvent, i) => {
+    if (!event || typeof event.id !== 'string' || !opaqueId.test(event.id) || eventIds.has(event.id)
+      || !isRevision(event.previousRevision) || event.revision !== event.previousRevision + 1
+      || event.revision !== revision - value.events.length + i + 1) return false;
+    eventIds.add(event.id);
+    if (event.kind === 'edit') return true;
+    if ((event.kind !== 'pending-turn' && event.kind !== 'terminal-turn' && event.kind !== 'interrupted-recovery')
+      || !validTurn(event)) return false;
+    const turnId = turnIds.get(event.ordinal);
+    if (turnId !== undefined && turnId !== event.turnId) return false;
+    turnIds.set(event.ordinal, event.turnId);
+    return true;
+  });
 }
 
 export function appendListingSeal(state: ListingDispatchState, previousRevision: number, kind: SealKind) {

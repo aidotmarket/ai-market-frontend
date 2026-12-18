@@ -65,23 +65,24 @@ async function settle() {
   await new Promise<void>(resolve => setImmediate(resolve));
 }
 
+function diskCheckpoint(file: string): CheckpointOptions['storage'] {
+  return {
+    getItem: () => existsSync(file) ? readFileSync(file, 'utf8') : null,
+    setItem: (_slot, raw) => {
+      writeFileSync(file + '.new', raw, { flush: true });
+      renameSync(file + '.new', file);
+    },
+    removeItem: () => rmSync(file, { force: true }),
+  };
+}
+
 describe('sealed listing checkpoint dispatch', () => {
   it('recovers the exact observation from a persisted encrypted replacement with a fresh owner interface', async () => {
     const f = fixture();
     const directory = mkdtempSync(join(tmpdir(), 'listing-seal-'));
     const file = join(directory, 'checkpoint');
-    function diskStorage(): CheckpointOptions['storage'] {
-      return {
-        getItem: () => existsSync(file) ? readFileSync(file, 'utf8') : null,
-        setItem: (_slot, raw) => {
-          writeFileSync(file + '.new', raw, { flush: true });
-          renameSync(file + '.new', file);
-        },
-        removeItem: () => rmSync(file, { force: true }),
-      };
-    }
     try {
-      const original = f.open('start', { storage: diskStorage() });
+      const original = f.open('start', { storage: diskCheckpoint(file) });
       f.report.mockResolvedValueOnce('unavailable');
       expect(original.accept(edit('persisted private draft')).status).toBe('accepted');
       await settle();
@@ -91,7 +92,7 @@ describe('sealed listing checkpoint dispatch', () => {
       const event = f.report.mock.calls[0][2];
       f.binding.lease = {};
       const recoverReport = vi.fn<ListingCheckpointOwner['report']>(async () => 'applied');
-      const fresh = f.open('restore', { storage: diskStorage(), listingWriter: {
+      const fresh = f.open('restore', { storage: diskCheckpoint(file), listingWriter: {
         ...f.options.listingWriter,
         owner: { authorize: f.options.listingWriter.owner.authorize, report: recoverReport },
       } });
@@ -101,6 +102,69 @@ describe('sealed listing checkpoint dispatch', () => {
         draft: { question: 'persisted private draft' } } });
       fresh.release();
     } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    [2, 'undefined'], [2, 'throws'], [3, 'undefined'], [3, 'throws'],
+  ] as const)('retires the writer when unchanged acceptance clock read %i %s', async (observation, failure) => {
+    const f = fixture('authenticated-account');
+    const directory = mkdtempSync(join(tmpdir(), 'listing-seal-'));
+    const file = join(directory, 'checkpoint');
+    const authorizationTime = vi.fn<NonNullable<CheckpointOptions['authorizationTime']>>(() => start);
+    const first = delayed();
+    const original = f.open('start', { storage: diskCheckpoint(file), authorizationTime });
+    try {
+      f.report.mockReturnValueOnce(first.result);
+      expect(original.accept(edit('first')).status).toBe('accepted');
+      await settle();
+      expect(f.report).toHaveBeenCalledTimes(1);
+      const head = f.report.mock.calls[0][2];
+      expect(original.accept(edit('queued')).status).toBe('accepted');
+      const queued = readFileSync(file, 'utf8');
+
+      for (let read = 1; read < observation; read++) authorizationTime.mockReturnValueOnce(start);
+      authorizationTime.mockImplementationOnce(() => {
+        if (failure === 'throws') throw new Error('clock unavailable');
+        return undefined;
+      });
+      expect(original.accept(edit('queued'))).toEqual({ status: 'unavailable' });
+      first.reply('applied');
+      await settle();
+      expect(f.report).toHaveBeenCalledTimes(1);
+      expect(readFileSync(file, 'utf8')).toBe(queued);
+      expect(await original.retryListingReport?.()).toBe(false);
+      expect(original.accept(edit('retired')).status).toBe('unavailable');
+      expect(f.report).toHaveBeenCalledTimes(1);
+
+      original.release();
+      f.binding.document = Symbol();
+      f.binding.publication = Symbol();
+      f.binding.lease = {};
+      const fresh = f.open('restore', { storage: diskCheckpoint(file), listingWriter: {
+        ...f.options.listingWriter, document: f.binding.document, publication: f.binding.publication,
+        signal: new AbortController().signal,
+      } });
+      try {
+        expect(fresh.accept(edit('queued')).status).toBe('unavailable');
+        await settle();
+        expect(f.report).toHaveBeenCalledTimes(3);
+        expect(f.report).toHaveBeenNthCalledWith(2, expect.anything(), f.binding.lease, head, true);
+        expect(f.report).toHaveBeenNthCalledWith(3, expect.anything(), f.binding.lease,
+          expect.objectContaining({ previousRevision: 1, revision: 2 }), true);
+        expect(readFileSync(file, 'utf8')).not.toBe(queued);
+        expect(fresh.accept(edit('queued'))).toMatchObject({
+          status: 'accepted', snapshot: { revision: 2, draft: { question: 'queued' } },
+        });
+        expect(fresh.accept(edit('recovered'))).toMatchObject({ status: 'accepted', snapshot: { revision: 3 } });
+        await settle();
+        expect(f.report.mock.lastCall?.slice(2)).toEqual([expect.objectContaining({ revision: 3 }), false]);
+      } finally {
+        fresh.release();
+      }
+    } finally {
+      original.release();
       rmSync(directory, { recursive: true, force: true });
     }
   });
@@ -300,12 +364,18 @@ describe('sealed listing checkpoint dispatch', () => {
       snapshot: { revision: 2, turns: [{ result: { kind: 'interrupted' }, privateReply: true }] } });
     expect(f.report).toHaveBeenCalledTimes(2);
     expect(checkpoint.accept(edit('blocked until interruption seals')).status).toBe('invalid-transition');
+    f.report.mockResolvedValueOnce('unavailable');
     expect(checkpoint.recoverInterruption?.()).toMatchObject({ status: 'accepted', snapshot: { revision: 3 } });
     await settle();
     expect(f.report.mock.calls[2][2]).toMatchObject({
       kind: 'interrupted-recovery', previousRevision: 2, revision: 3, ordinal: 1,
       turnId: (pending as { turnId: string }).turnId,
     });
+    checkpoint.release();
+    const restored = f.open('restore');
+    await settle();
+    expect(f.report).toHaveBeenNthCalledWith(4, expect.anything(), f.binding.lease, f.report.mock.calls[2][2], true);
+    restored.release();
   });
 
   it('keeps projected interruption out of acknowledgement rewrites', async () => {
@@ -341,13 +411,30 @@ describe('sealed listing checkpoint dispatch', () => {
     expect(f.report.mock.calls[3][2]).toMatchObject({ kind: 'interrupted-recovery', revision: 3 });
   });
 
+  const firstId = '00000000-0000-0000-0000-000000000001';
+  const secondId = '00000000-0000-0000-0000-000000000002';
+  const turn = { ordinal: 1, turnId: '00000000-0000-0000-0000-000000000003' };
+  const otherTurnId = '00000000-0000-0000-0000-000000000004';
+  const pendingEvent = { kind: 'pending-turn', id: firstId, previousRevision: 1, revision: 2, ...turn };
+  const nextEvent = { id: secondId, previousRevision: 2, revision: 3 };
   it.each([
-    { events: [{ kind: 'edit', id: '00000000-0000-0000-0000-000000000001', previousRevision: 1, revision: 2 }] },
-    { events: [], pendingTurn: { ordinal: 1, turnId: '00000000-0000-0000-0000-000000000001' } },
-  ])('rejects invalid encrypted dispatch metadata %# before attempting recovery', async metadata => {
+    { reason: 'wrong revision', events: [pendingEvent] },
+    { reason: 'wrong pending ordinal', events: [], pendingTurn: { ...turn, ordinal: 2 } },
+    { reason: 'duplicate event IDs', events: [pendingEvent, { ...nextEvent, kind: 'edit', id: firstId }] },
+    { reason: 'mismatched terminal turn ID', terminal: true,
+      events: [pendingEvent, { ...nextEvent, kind: 'terminal-turn', ...turn, turnId: otherTurnId }] },
+    { reason: 'mismatched interruption turn ID', terminal: true,
+      events: [pendingEvent, { ...nextEvent, kind: 'interrupted-recovery', ...turn, turnId: otherTurnId }] },
+    { reason: 'mismatched pending turn ID', events: [pendingEvent, { ...nextEvent, kind: 'edit' }],
+      pendingTurn: { ...turn, turnId: otherTurnId } },
+  ])('rejects encrypted dispatch metadata with $reason before attempting recovery', async ({
+    events, terminal, pendingTurn = terminal ? undefined : turn,
+  }) => {
     const f = fixture();
-    const checkpoint = f.open();
+    const checkpoint = f.open('start', { listingWriter: undefined });
     checkpoint.accept(edit('draft'));
+    checkpoint.accept({ type: 'begin-turn' });
+    checkpoint.accept(terminal ? { type: 'interrupt-turn', ordinal: 1 } : edit('next draft'));
     const read = checkpoint.read();
     if (read.status !== 'active') throw new Error(read.status);
     checkpoint.release();
@@ -357,7 +444,7 @@ describe('sealed listing checkpoint dispatch', () => {
       1, scope.visitId, scope.generation, scope.flowId, scope.kind, scope.resourceId, scope.destination, credential, start,
     ]));
     const payload = new TextEncoder().encode(JSON.stringify({
-      ...read.snapshot, listingDispatch: { deadline: cutoff, ...metadata },
+      ...read.snapshot, listingDispatch: { deadline: cutoff, events, pendingTurn },
     }));
     const ciphertext = xchacha20poly1305(key, nonce, aad).encrypt(payload);
     const raw = JSON.stringify({ version: 1, credential, nonce: bytesToHex(nonce),
@@ -388,10 +475,14 @@ describe('sealed listing checkpoint dispatch', () => {
       [[1, false], [1, true], [2, false]]);
   });
 
-  it.each(['expired', 'clock unavailable', 'clock throws', 'release', 'publication', 'document', 'account', 'lease', 'displacement'] as const)
+  it.each([
+    'expired', 'clock unavailable', 'clock throws', 'grant unavailable', 'grant throws',
+    'release', 'publication', 'document', 'account', 'lease', 'displacement',
+  ] as const)
   ('stops all later owner calls after %s with a report already in flight', async loss => {
     const f = fixture('authenticated-account');
-    const checkpoint = f.open();
+    const authorization = vi.fn<CheckpointOptions['authorization']>(() => f.grant);
+    const checkpoint = f.open('start', { authorization });
     const first = delayed();
     f.report.mockReturnValueOnce(first.result);
     checkpoint.accept(edit('first'));
@@ -401,6 +492,14 @@ describe('sealed listing checkpoint dispatch', () => {
       case 'expired': f.time.value = cutoff; break;
       case 'clock unavailable': f.time.value = undefined; break;
       case 'clock throws': Object.defineProperty(f.time, 'value', { get() { throw new Error('uncertain'); } }); break;
+      case 'grant unavailable':
+        authorization.mockReturnValueOnce({ status: 'unavailable' });
+        expect(checkpoint.accept(edit('live local draft'))).toEqual({ status: 'unavailable' });
+        break;
+      case 'grant throws':
+        authorization.mockImplementationOnce(() => { throw new Error('grant unavailable'); });
+        expect(checkpoint.accept(edit('live local draft'))).toEqual({ status: 'unavailable' });
+        break;
       case 'release': checkpoint.release(); break;
       case 'publication': f.lifetime.abort(); break;
       case 'document': f.binding.document = Symbol(); break;

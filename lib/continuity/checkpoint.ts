@@ -237,6 +237,7 @@ export function openCheckpoint(
   const writerOptions = scope.kind === 'listing' ? options.listingWriter : undefined;
   const checkpointTime = writerOptions ? options.authorizationTime : options.authorizationTime ?? options.now ?? Date.now;
   let dispatch: ListingDispatchState | undefined;
+  let writer: ReturnType<typeof attachListingWriter> | undefined;
   if (!validScope(scope) || !hexCredential.test(credential) || serverKey.byteLength !== 32) {
     return { status: 'denied' };
   }
@@ -258,7 +259,10 @@ export function openCheckpoint(
   function deadlineStatus() {
     let time: number | undefined;
     try { time = checkpointTime?.(); } catch (error) { if (!writerOptions) throw error; }
-    if (time === undefined || (writerOptions && (!isRevision(time) || time < initialGrant.startedAt))) return 'unavailable' as const;
+    if (time === undefined || (writerOptions && (!isRevision(time) || time < initialGrant.startedAt))) {
+      writer?.release();
+      return 'unavailable' as const;
+    }
     if (time >= deadline) return 'expired' as const;
   }
   const openingStatus = deadlineStatus();
@@ -358,7 +362,6 @@ export function openCheckpoint(
   let discardRequested = false;
   let revocationNeedsLookup = false;
   let unsentDraft: Snapshot['draft'] | undefined;
-  let writer: ReturnType<typeof attachListingWriter> | undefined;
 
   function dropSnapshot() {
     snapshot = undefined;
@@ -463,10 +466,11 @@ export function openCheckpoint(
       return expire(authorized);
     }
     if (retirement === 'conflict') return { status: 'conflict' };
-    if (!authorized || timing === 'unavailable') {
+    if (!authorized) {
       writer?.release();
       return { status: 'unavailable' };
     }
+    if (timing === 'unavailable') return { status: timing };
     if (discardRequested) {
       retire('discarded');
       return { status: 'revoked', cleanupPending: discardOwnedCopy() };
@@ -531,7 +535,6 @@ export function openCheckpoint(
       const timing = deadlineStatus();
       if (timing) {
         if (timing === 'expired') expire(true);
-        else writer.release();
         return timing;
       }
       storage.setItem(slot, sealed.raw);
