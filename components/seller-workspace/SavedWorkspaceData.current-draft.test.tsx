@@ -10,6 +10,7 @@ import type {SourceRead} from '@/api/sellerListingSource';
 import {useAuthStore} from '@/store/auth';
 import {categoryRows,guidedCapabilities,guidedConnection,guidedObjects} from '@/tests/guidedListingFixture';
 import {SellerListingDraftProvider,resetSellerListingDraftOwnerForTests,useSellerListingDraft} from './SellerListingDraftStore';
+import SavedListingEditor from './SavedListingEditor';
 import SavedWorkspaceData from './SavedWorkspaceData';
 import {GuidedListingFlow} from './GuidedListingFlow';
 import SellerReview from './SellerReview';
@@ -61,7 +62,11 @@ function backend(){
       const body=JSON.parse(config.data);writes.push(body);
       if(config.url?.endsWith('/listing-draft')){
         expect(body.draft_id).toBeUndefined();
-        const row=current?drafts.get(current)!:createOrdinary(a);row.content=body.content;data={draft:row};
+        if(Object.hasOwn(body,'expected_current_draft_id'))expect(body.expected_current_draft_id).toBe(current);
+        const existing=current?drafts.get(current):undefined;
+        expect(body.expected_version).toBe(existing?.version??0);
+        const row=existing??createOrdinary(a);
+        row.version=body.expected_version+1;row.content=body.content;data={draft:row};
       }else if(config.url?.endsWith('/listing-source')){
         const conflict=(code:string,message:string):never=>{throw new AxiosError('conflict','ERR_BAD_REQUEST',config,undefined,
           {status:409,statusText:'Conflict',headers:{},config,data:{detail:{code,message}}});};
@@ -103,6 +108,27 @@ it('saves an uncontended first selection with an explicit null current-draft pre
   expect(model.writes[0]).toMatchObject({expected_current_draft_id:null,expected_version:0,request_id:expect.any(String)});
   expect(model.writes[0]).not.toHaveProperty('draft_id');
   expect(model.sources.get(a)?.content.objects).toEqual(guidedObjects.map(({key,etag,size,version_id})=>({key,etag,size,version_id})));
+});
+
+it('uses the reloaded draft ID and version for listing saves after source selection creates the draft',async()=>{
+  const model=backend();
+  render(<SellerListingDraftProvider enabled sampleCapability={false}>
+    <DraftStatus/><SavedWorkspaceData enabled connections={[guidedConnection]}/><SavedListingEditor active/>
+  </SellerListingDraftProvider>);
+  await select();save();
+  await waitFor(()=>expect(screen.getByTestId('draft-id').textContent).toBe(a));
+  fireEvent.click(await screen.findByRole('checkbox',{name:'Select weekly/extra.csv'}));save();
+  await screen.findByText(/File selection saved to your account/);
+  expect(model.sources.get(a)?.version).toBe(2);
+  expect(model.drafts.get(a)?.version).toBe(1);
+
+  fireEvent.change(screen.getByLabelText('Title'),{target:{value:'First listing edit'}});
+  fireEvent.click(screen.getByRole('button',{name:'Save private draft'}));
+  await screen.findByText('Draft saved to your account.',{exact:false});
+  expect(model.writes).toHaveLength(3);
+  expect(model.writes[2]).toMatchObject({expected_current_draft_id:a,expected_version:1});
+  expect(model.writes[2]).not.toHaveProperty('draft_id');
+  expect(model.drafts.get(a)).toMatchObject({version:2,content:{title:'First listing edit'}});
 });
 
 it('handles a draft created after the empty GET without touching it and offers a plain reload action',async()=>{
@@ -292,9 +318,7 @@ function sampleBackend(){
     }else if(config.url?.endsWith('/listing-draft')&&config.method==='put'){
       const body=JSON.parse(config.data);
       await beforePut(body);
-      const response=await baseAdapter(config);
-      model.drafts.get(a)!.version++;
-      return response;
+      return baseAdapter(config);
     }else if(config.url?.endsWith('/listing-review')){
       readReview(config.params?.draft_id);
       throw sampleRefusal(503,'Review unavailable');

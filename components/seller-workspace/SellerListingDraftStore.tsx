@@ -37,7 +37,7 @@ const createOwner=(session:number)=>({
   session,recoveryRevision:0,draftRecovery:null as DraftRecovery,discardedDraftAwaitingRead:null as string|null,
   draft:null as SavedListingDraft|null,draftGeneration:0,version:0,saveRevision:0,saveAttempt:0,reconciliationRevision:0,loaded:false,queue:Promise.resolve() as Promise<unknown>,
   readSequence:0,latestAppliedRead:0,
-  pending:null as {serialized:string;version:number;id:string;targetId?:string;expectedCurrentDraftId?:string}|null,
+  pending:null as {serialized:string;version:number;id:string;targetId?:string;expectedCurrentDraftId?:string|null}|null,
   selectionSaveCount:0,selectionSaveFailed:false,listeners:new Set<(snapshot:OwnerSnapshot)=>void>(),
 });
 let currentOwner=createOwner(authSessionOwner());
@@ -71,7 +71,8 @@ const persist=(owner:Owner,binding:DraftBinding,beginDraftRead:BeginDraftRead,bu
     // baselines still reach the backend unchanged for conflict handling.
     const version=binding.baselineVersion??owner.version;
     const targetId=binding.targetId??nativeListingDraftTarget(owner.draft);
-    const expectedCurrentDraftId=targetId?undefined:owner.draft?.draft_id??undefined;
+    // Only a loaded null draft establishes the empty-pointer precondition.
+    const expectedCurrentDraftId=targetId?undefined:owner.draft===null?null:owner.draft?.draft_id||undefined;
     if(!owner.pending||owner.pending.serialized!==serialized||owner.pending.version!==version||
       owner.pending.targetId!==targetId||owner.pending.expectedCurrentDraftId!==expectedCurrentDraftId)
       owner.pending={serialized,version,id:crypto.randomUUID(),targetId,expectedCurrentDraftId};
@@ -82,11 +83,11 @@ const persist=(owner:Owner,binding:DraftBinding,beginDraftRead:BeginDraftRead,bu
     let result:SavedListingDraft;
     try{
       result=targetId ? await saveListingDraft(content,pending.version,pending.id,targetId)
-        : expectedCurrentDraftId ? await saveListingDraft(content,pending.version,pending.id,undefined,expectedCurrentDraftId)
+        : expectedCurrentDraftId!==undefined ? await saveListingDraft(content,pending.version,pending.id,undefined,expectedCurrentDraftId)
           : await saveListingDraft(content,pending.version,pending.id);
     }catch(failure){
       const code=authorityCode(failure);
-      if(expectedCurrentDraftId&&(code==='CURRENT_DRAFT_CHANGED'||code==='DRAFT_SUPERSEDED')){
+      if(expectedCurrentDraftId!==undefined&&(code==='CURRENT_DRAFT_CHANGED'||code==='DRAFT_SUPERSEDED')){
         assertAuthSessionOwner(owner.session);
         checkCrashDraft(null);
         owner.reconciliationRevision+=1;

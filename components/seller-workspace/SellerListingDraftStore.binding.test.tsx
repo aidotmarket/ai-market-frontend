@@ -77,7 +77,11 @@ it.each(['listing','licence','sample'] as const)('fences stale ordinary %s saves
  expect(current).toEqual(draftB);
 });
 
-it.each([null,draftB])('keeps the ordinary PUT body identical after a lost response (initial draft %j)',async initial=>{
+it.each([
+ {initial:null,precondition:{expected_current_draft_id:null}},
+ {initial:draftB,precondition:{expected_current_draft_id:b}},
+ {initial:{...draftB,draft_id:null},precondition:{}},
+])('keeps the ordinary PUT body identical after a lost response (%j)',async ({initial,precondition})=>{
  const read=vi.spyOn(api,'get').mockResolvedValue({data:{draft:initial}});
  const content={...EMPTY_LISTING_DRAFT,title:'Saved title',description_source_version:null};
  const saved={...draftB,version:(initial?.version??0)+1,content};
@@ -88,9 +92,8 @@ it.each([null,draftB])('keeps the ordinary PUT body identical after a lost respo
    await expect(editor.store.saveListingFields(content)).rejects.toThrow('response lost');
    await expect(editor.store.saveListingFields(content)).resolves.toBe(saved.version);
  });
- const body={content,expected_version:initial?.version??0,request_id:expect.any(String),
-   ...(initial&&{expected_current_draft_id:b})};
- expect(put).toHaveBeenNthCalledWith(1,'/seller-workspace/listing-draft',body);
+ const body={content,expected_version:initial?.version??0,request_id:expect.any(String),...precondition};
+ expect(put.mock.calls[0]).toStrictEqual(['/seller-workspace/listing-draft',body]);
  expect(put.mock.calls[1]).toEqual(put.mock.calls[0]);
  expect(read).toHaveBeenCalledOnce();
 });

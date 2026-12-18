@@ -389,6 +389,53 @@ describe('Discard private workspace draft in GuidedListingFlow', () => {
     });
   });
 
+  it('fences a first save when another tab creates and discards a draft after the empty read', async () => {
+    let current: SavedListingDraft | null = null;
+    vi.mocked(api.get).mockImplementation(async () => ({data: {draft: current}}));
+    const put = vi.mocked(api.put).mockImplementation(async (_, body) => {
+      const request = body as {expected_current_draft_id?: string | null; expected_version: number; content: SavedListingDraft['content']};
+      if (Object.hasOwn(request, 'expected_current_draft_id') && request.expected_current_draft_id !== (current?.draft_id ?? null)) {
+        throw {isAxiosError: true, response: {status: 409, data: {detail: {code: 'CURRENT_DRAFT_CHANGED'}}}};
+      }
+      if (!current) throw new Error('Expected the replacement draft');
+      // The legacy version-zero path can initialize the empty v1 replacement.
+      expect([0, current.version]).toContain(request.expected_version);
+      current = {...current, version: current.version + 1, content: request.content};
+      return {data: {draft: current}};
+    });
+    render(<Harness />);
+    const title = await screen.findByLabelText('Title');
+    expect(store.draft).toBeNull();
+    fireEvent.change(title, {target: {value: 'First local edit'}});
+    // The other tab's create and discard leave a fresh, empty v1 draft current.
+    current = replacementDraft;
+    fireEvent.click(screen.getByRole('button', {name: 'Save private draft'}));
+
+    const reconcile = await screen.findByRole('button', {name: 'Load current draft and replace unsaved edits'});
+    expect(title).toHaveProperty('value', 'First local edit');
+    expect(store.draft).toBeNull();
+    expect(current).toEqual(replacementDraft);
+    expect(put).toHaveBeenCalledExactlyOnceWith('/seller-workspace/listing-draft', {
+      expected_current_draft_id: null, expected_version: 0, request_id: expect.any(String),
+      content: expect.objectContaining({title: 'First local edit'}),
+    });
+
+    fireEvent.click(reconcile);
+    await screen.findByText('Current draft loaded.');
+    expect(put).toHaveBeenCalledOnce();
+    expect(store.draft).toEqual(replacementDraft);
+    const reloadedTitle = screen.getByLabelText('Title');
+    expect(reloadedTitle).toHaveProperty('value', '');
+    fireEvent.change(reloadedTitle, {target: {value: 'New edit after reload'}});
+    fireEvent.click(screen.getByRole('button', {name: 'Save private draft'}));
+    await waitFor(() => expect(store.draft?.version).toBe(2));
+    expect(put).toHaveBeenNthCalledWith(2, '/seller-workspace/listing-draft', {
+      expected_current_draft_id: replacementDraft.draft_id, expected_version: 1, request_id: expect.any(String),
+      content: expect.objectContaining({title: 'New edit after reload'}),
+    });
+    expect((put.mock.calls[1][1] as {request_id: string}).request_id).not.toBe((put.mock.calls[0][1] as {request_id: string}).request_id);
+  });
+
   it('shows recovery after a narrow checklist remount and stays fenced if a scope refusal leaves the same draft current', async () => {
     const post=vi.mocked(nativeClient.post).mockRejectedValueOnce(new Error('Response lost')).mockRejectedValueOnce({
       isAxiosError:true,response:{status:404,data:{detail:'NOT_FOUND'}},
