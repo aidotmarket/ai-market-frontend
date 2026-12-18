@@ -280,7 +280,8 @@ it('admits only on the first edit and retains it through StrictMode and a widget
   }
 });
 
-function httpListing({ withReturnAuthority = true, withDocumentOwner = false } = {}) {
+function httpListing({ withReturnAuthority = true, withDocumentOwner = false,
+  maxSampleAgeMs = 55_000, maxElapsedDriftPpm = 100 } = {}) {
   const f = fixture();
   const listingId = '01234567-aaaa-bbbb-cccc-0123456789ab';
   const apiOrigin = 'https://api.example.test';
@@ -368,8 +369,8 @@ function httpListing({ withReturnAuthority = true, withDocumentOwner = false } =
     documents.push(win);
     let invalidate = () => {};
     const deployment = { apiOrigin, marketplaceOrigin: location.origin, clock: {
-      maxRoundTripMs: 2000, maxSampleAgeMs: 55_000, maxWallDivergenceMs: 20,
-      maxElapsedErrorMs: 1, maxElapsedDriftPpm: 100, maxServerSkewMs: 2,
+      maxRoundTripMs: 2000, maxSampleAgeMs, maxWallDivergenceMs: 20,
+      maxElapsedErrorMs: 1, maxElapsedDriftPpm, maxServerSkewMs: 2,
     } };
     const provider = withDocumentOwner ? createMarketplaceListingDocumentOwner(current, {
       deployment, abandon, abandonBootstrap: abandonedBootstrap, decide: decisions,
@@ -469,6 +470,240 @@ async function chooseHttpReturn(entry: 'login' | 'register') {
 }
 
 describe('marketplace document owner and HTTP admission', () => {
+  it('withdraws idle history, controls and pending HTTP transport at the drift-adjusted upper cutoff', async () => {
+    const h = httpListing({ withDocumentOwner: true, maxSampleAgeMs: 120_000, maxElapsedDriftPpm: 1000 });
+    const slot = 'ai-market:continuity:' + h.scope.flowId;
+    try {
+      render(h.listing(h.original));
+      await screen.findByRole('textbox', { name: 'Your question' });
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+      const start = Date.now();
+      const elapsed = () => Date.now() - start;
+      vi.spyOn(h.original.win.performance, 'now').mockImplementation(elapsed);
+      vi.spyOn(h.original.win.Date, 'now').mockImplementation(() => start + elapsed());
+      await act(async () => edit(first));
+      const completed = questionStream();
+      h.held.set('stream', Promise.resolve(h.response('stream', completed.body)));
+      await h.ask();
+      await act(async () => {
+        completed.chunk(completed.answer('Earlier answer'));
+        completed.chunk(completed.frame('done', { outcome: 'answer' }));
+        completed.close();
+      });
+      await act(async () => vi.advanceTimersByTimeAsync(50_000));
+      const late = deferred<Response>();
+      h.held.set('stream', late.promise);
+      edit('A pending question');
+      await h.ask();
+      edit(independent);
+      const seal = sessionStorage.getItem(slot);
+      expect(seal).toBeTruthy();
+      const signal = h.turns().at(-1)?.[1]?.signal;
+      const endpoints = h.endpoints();
+
+      // The upper estimate starts at 100503 and first reaches 160000 at
+      // 59437 ms, before the unadjusted 59497 ms and the transport timeout.
+      await act(async () => vi.advanceTimersByTimeAsync(9_436));
+      expect(question()).toBe(independent);
+      expect(screen.getByText('Earlier answer')).toBeTruthy();
+      expect(screen.getByRole('button', { name: 'Ask allAI' })).toBeTruthy();
+      expect(signal?.aborted).toBe(false);
+      await act(async () => vi.advanceTimersByTimeAsync(1));
+      expect(signal?.aborted).toBe(true);
+      expect(question()).toBe('');
+      expect(screen.queryByText('Earlier answer')).toBeNull();
+      expect(screen.queryByRole('list')).toBeNull();
+      expect(screen.queryByRole('button', { name: 'Ask allAI' })).toBeNull();
+      expect(screen.queryByRole('button', { name: copy.askSeller })).toBeNull();
+      expect(sessionStorage.getItem(slot)).toBe(seal);
+
+      await act(async () => vi.advanceTimersByTimeAsync(126));
+      expect(question()).toBe('');
+      expect(sessionStorage.getItem(slot)).toBe(seal);
+      // The lower bound crosses at 59564 ms. Existing confirmation checks
+      // observe it at 59587 ms and expose only the read-only draft.
+      await act(async () => vi.advanceTimersByTimeAsync(24));
+      expect(question()).toBe(independent);
+      expect(screen.getByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' }).readOnly).toBe(true);
+      expect(screen.queryByRole('list')).toBeNull();
+      expect(screen.queryByRole('button', { name: 'Ask allAI' })).toBeNull();
+      expect(sessionStorage.getItem(slot)).toBeNull();
+      await act(async () => late.resolve(h.response('stream', questionStream().body)));
+      expect(question()).toBe(independent);
+      expect(h.endpoints()).toEqual(endpoints);
+      expect(writes.createInquiry).not.toHaveBeenCalled();
+    } finally {
+      await h.close();
+      vi.useRealTimers();
+    }
+  });
+
+  it('withholds at the qualified upper bound and copies only the mounted draft at the lower bound', async () => {
+    const h = httpListing({ withDocumentOwner: true });
+    h.setCutoff(101_000);
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+    const slot = 'ai-market:continuity:' + h.scope.flowId;
+    try {
+      const view = render(h.listing(h.original));
+      await screen.findByRole('textbox', { name: 'Your question' });
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      await act(async () => edit(first));
+      const completed = questionStream();
+      h.held.set('stream', Promise.resolve(h.response('stream', completed.body)));
+      await h.ask();
+      await act(async () => {
+        completed.chunk(completed.answer('Earlier answer'));
+        completed.chunk(completed.frame('done', { outcome: 'answer' }));
+        completed.close();
+      });
+      expect(screen.getByText('Earlier answer')).toBeTruthy();
+
+      const late = deferred<Response>();
+      h.held.set('stream', late.promise);
+      edit('A pending question');
+      await h.ask();
+      edit(independent);
+      const publication = h.original.provider.snapshot().admission!;
+      const sealed = sessionStorage.getItem(slot);
+      expect(sealed).not.toContain(independent);
+      const signal = h.turns().at(-1)?.[1]?.signal;
+      const endpoints = h.endpoints();
+
+      h.clock.monotonic = h.clock.wall = 497;
+      const sample = vi.spyOn(h.original.win.performance, 'now');
+      expect(publication.options.authorization(h.scope, h.authorization.credential).status).toBe('active');
+      expect(sample).not.toHaveBeenCalled();
+      sample.mockRestore();
+      expect(signal?.aborted).toBe(false);
+      expect(sessionStorage.getItem(slot)).toBe(sealed);
+      await lifecycle('focus', h.original.win);
+      await lifecycle('focus');
+      expect(signal?.aborted).toBe(true);
+      expect(question()).toBe('');
+      expect(screen.queryByRole('list', { name: 'Private listing Q&A' })).toBeNull();
+      expect(sessionStorage.getItem(slot)).toBe(sealed);
+
+      h.clock.monotonic = h.clock.wall = 510;
+      await lifecycle('focus', h.original.win);
+      await lifecycle('focus');
+      expect(question()).toBe(independent);
+      expect(screen.getByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' }).readOnly).toBe(true);
+      expect(screen.queryByRole('button', { name: 'Ask allAI' })).toBeNull();
+      expect(screen.queryByRole('button', { name: copy.askSeller })).toBeNull();
+      expect(screen.queryByText('Earlier answer')).toBeNull();
+      expect(sessionStorage.getItem(slot)).toBeNull();
+      expect(publication.key.every(byte => byte === 0)).toBe(true);
+
+      visibility.mockReturnValue('hidden');
+      await lifecycle('visibilitychange', h.original.current);
+      await lifecycle('visibilitychange', document);
+      expect(question()).toBe('');
+      visibility.mockReturnValue('visible');
+      await lifecycle('visibilitychange', h.original.current);
+      await lifecycle('visibilitychange', document);
+      expect(question()).toBe(independent);
+      await act(async () => late.resolve(h.response('stream', questionStream().body)));
+      expect(question()).toBe(independent);
+      expect(h.endpoints()).toEqual(endpoints);
+      expect(writes.createInquiry).not.toHaveBeenCalled();
+      const clockReads = vi.spyOn(h.original.win.performance, 'now');
+      h.clock.monotonic = h.clock.wall = 50_000;
+      await act(async () => vi.advanceTimersByTimeAsync(50_000 - 510));
+      expect(question()).toBe(independent);
+      h.clock.monotonic = h.clock.wall = 55_001;
+      await act(async () => vi.advanceTimersByTimeAsync(55_001 - 50_000));
+      expect(question()).toBe('');
+      expect(screen.queryByText(/available to copy/)).toBeNull();
+      expect(screen.queryByRole('list', { name: 'Private listing Q&A' })).toBeNull();
+      expect(screen.queryByRole('button', { name: 'Ask allAI' })).toBeNull();
+      expect(screen.queryByRole('button', { name: copy.askSeller })).toBeNull();
+      expect(screen.queryByText('Earlier answer')).toBeNull();
+      expect(sessionStorage.getItem(slot)).toBeNull();
+      expect(h.endpoints()).toEqual(endpoints);
+      expect(writes.createInquiry).not.toHaveBeenCalled();
+      expect(clockReads).not.toHaveBeenCalled();
+      clockReads.mockRestore();
+
+      h.clock.monotonic = h.clock.wall = 100;
+      await lifecycle('focus', h.original.win);
+      await lifecycle('focus');
+      expect(question()).toBe('');
+      expect(publication.options.authorizationTime?.()).toBeUndefined();
+      expect(h.endpoints()).toEqual(endpoints);
+      view.unmount();
+      render(h.listing(h.original));
+      expect(question()).toBe('');
+      expect(sessionStorage.getItem(slot)).toBeNull();
+    } finally {
+      await h.close();
+      vi.useRealTimers();
+    }
+  });
+
+  it('honors a narrower checkpoint deadline in the HTTP clock adapter', async () => {
+    const h = httpListing({ withDocumentOwner: true });
+    try {
+      await h.admit();
+      const publication = h.original.provider.snapshot().admission!;
+      const timing = publication.qualifiedClock!;
+      const endpoints = h.endpoints();
+      expect(timing(101_000)).toBe('active');
+      for (const invalid of [NaN, Infinity, 100_000, 99_999, 100_500.5]) {
+        expect(timing(invalid)).toBe('uncertain');
+        expect(publication.qualifiedUpperCutoffDelay?.(invalid)).toBe(0);
+      }
+      expect(timing(101_000)).toBe('active');
+      expect(publication.key.some(byte => byte !== 0)).toBe(true);
+      h.clock.monotonic = h.clock.wall = 497;
+      expect(timing(101_000)).toBe('uncertain');
+      h.clock.monotonic = h.clock.wall = 510;
+      expect(timing(101_000)).toBe('expired');
+      expect(publication.key.every(byte => byte === 0)).toBe(true);
+      h.clock.monotonic = h.clock.wall = 100;
+      expect(timing(101_000)).toBe('retired');
+      expect(publication.options.authorizationTime?.()).toBeUndefined();
+      expect(h.endpoints()).toEqual(endpoints);
+    } finally { await h.close(); }
+  });
+
+  it.each(['timer', 'focus'] as const)('latches a qualified cutoff first observed by the provider %s', async event => {
+    const h = httpListing({ withDocumentOwner: true });
+    h.setCutoff(101_000);
+    const slot = 'ai-market:continuity:' + h.scope.flowId;
+    try {
+      render(h.listing(h.original));
+      await screen.findByRole('textbox', { name: 'Your question' });
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      await act(async () => edit(first));
+      const original = h.original.provider.snapshot().admission!;
+      const late = deferred<Response>();
+      h.held.set('stream', late.promise);
+      await h.ask();
+      edit(independent);
+      const signal = h.turns()[0][1]?.signal;
+      signal?.addEventListener('abort', () => {
+        // Regress the clocks before the mounted reader gets its first sample.
+        h.clock.monotonic = h.clock.wall = 100;
+      }, { once: true });
+      h.clock.monotonic = h.clock.wall = 510;
+      if (event === 'timer') await act(async () => vi.advanceTimersByTimeAsync(500));
+      else await lifecycle('focus', h.original.win);
+      expect(signal?.aborted).toBe(true);
+      expect(original.key.every(byte => byte === 0)).toBe(true);
+      expect(original.options.authorizationTime?.()).toBeUndefined();
+      await lifecycle('focus');
+      expect(question()).toBe('');
+      expect(screen.queryByRole('button', { name: 'Ask allAI' })).toBeNull();
+      expect(sessionStorage.getItem(slot)).toBeNull();
+      await act(async () => late.resolve(h.response('stream', questionStream().body)));
+      expect(h.endpoints()).toEqual(['clock', 'visit', 'checkpoint', 'revalidate', 'stream']);
+      expect(question()).toBe('');
+    } finally {
+      await h.close();
+      vi.useRealTimers();
+    }
+  });
+
   it('waits for the mounted listing and settled auth, then rejects a late delivery after an owner change', async () => {
     useAuthStore.setState({ hydrated: false, isLoading: true });
     const h = httpListing({ withDocumentOwner: true });
@@ -940,6 +1175,21 @@ describe('marketplace document owner and HTTP admission', () => {
 
       h.clock.monotonic = h.clock.wall = expiresAt - 100_500;
       act(() => expect(replacement.provider.snapshot().admission?.options.authorizationTime?.()).toBeUndefined());
+      await lifecycle('focus', replacement.win);
+      await lifecycle('focus');
+      const journal = sessionStorage.getItem(LISTING_RETURN_JOURNAL);
+      const fence = sessionStorage.getItem(LISTING_TAB_FENCE);
+      const endpoints = h.endpoints();
+      expect(journal).not.toBeNull();
+      expect(question()).toBe('');
+
+      h.clock.monotonic = h.clock.wall = expiresAt - 100_500 + 10;
+      await lifecycle('focus', replacement.win);
+      await lifecycle('focus');
+      expect(sessionStorage.getItem(LISTING_RETURN_JOURNAL)).toBeNull();
+      expect(sessionStorage.getItem(LISTING_TAB_FENCE)).toBe(fence);
+      expect(question()).toBe(first);
+      expect(h.endpoints()).toEqual(endpoints);
       expect(h.returnRequests).toHaveLength(2);
       expect(router.push).toHaveBeenCalledTimes(1);
     } finally { await h.close(); }
