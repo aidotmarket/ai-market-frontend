@@ -2,10 +2,11 @@
 
 import { useMemo, useSyncExternalStore } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import BrowseListingsPage from '@/app/listings/page';
 import SearchPage from '@/app/search/page';
+import type { FacetInfo, ReviewedCatalogListing } from '@/types';
 
 const mock = vi.hoisted(() => ({ get: vi.fn(), locale: 'en' }));
 vi.mock('@/api/client', async original => ({ ...await original<typeof import('@/api/client')>(), api: { get: mock.get } }));
@@ -58,11 +59,13 @@ async function setup(path: string) {
 }
 
 beforeEach(() => {
+  vi.stubEnv('NEXT_PUBLIC_CATALOG_CURATION_V2', 'false');
   mock.locale = 'en';
   mock.get.mockReset().mockImplementation(fixtureResponse);
 });
 afterEach(() => {
   cleanup();
+  vi.unstubAllEnvs();
   vi.unstubAllGlobals();
 });
 
@@ -112,7 +115,8 @@ it.each(['/listings?category=consumer-retail', '/search?q=retail'])('uses public
   expect(fetchCatalogue).not.toHaveBeenCalled();
 });
 
-it('shares bounded catalogue pages and uses confirmed availability and pricing for legacy zero-price cards', async () => {
+it.each(['false', 'true'])('shares bounded catalogue pages for legacy zero-price cards with curation flag %s', async flag => {
+  vi.stubEnv('NEXT_PUBLIC_CATALOG_CURATION_V2', flag);
   const rows = [
     { id: 'held', title: 'Held retail dataset' },
     { id: 'missing-reference', title: 'Retail source with missing details' },
@@ -121,7 +125,9 @@ it('shares bounded catalogue pages and uses confirmed availability and pricing f
     { id: 'free', title: 'Free retail dataset' },
     { id: 'unmatched', title: 'Unmatched retail dataset' },
   ].map(row => ({ ...row, slug: row.id, category: 'consumer-retail', price: 0 }));
-  mock.get.mockImplementation((url, options) => url === '/listings/' ? { data: rows } : fixtureResponse(url, options));
+  mock.get.mockImplementation((url, options) => url === '/listings/'
+    ? { data: flag === 'true' ? { items: rows, total: rows.length, facets: catalogFacets } : rows }
+    : fixtureResponse(url, options));
   const fetchCatalogue = vi.fn(async (url: string) => {
     const secondPage = new URL(url, 'http://localhost').searchParams.get('page') === '2';
     const items = secondPage ? [
@@ -149,6 +155,8 @@ it('shares bounded catalogue pages and uses confirmed availability and pricing f
   expect(screen.getByRole('link', { name: /Unmatched retail dataset See listing for availability/ })).toBeTruthy();
   expect(fetchCatalogue).toHaveBeenCalledTimes(2);
   for (const page of [1, 2]) {
+    const request = new URL(fetchCatalogue.mock.calls[page - 1][0], 'http://localhost');
+    expect(request.searchParams.getAll('fulfillment_type')).toEqual(['ai_queryable', 'file_download', 'reference']);
     expect(fetchCatalogue).toHaveBeenNthCalledWith(page,
       expect.stringContaining(`/api/v1/public/listings?page=${page}&per_page=50&category=consumer-retail`),
       expect.objectContaining({ cache: 'no-store' }),
@@ -257,4 +265,256 @@ it('honors Retry-After on load more and isolates the language cooldown', async (
   fireEvent.change(screen.getByLabelText('Original listing language'),{target:{value:'en'}});
   expect(await screen.findByText('Retail data')).toBeTruthy();
   expect(screen.queryByText(/Too many searches/)).toBeNull();
+});
+
+const catalogFacets = {
+  categories: { finance: 19, 'healthcare-life-sciences': 7 },
+  formats: { json: 19, parquet: 11 },
+  price: { min: 12, max: 900, avg: 210 },
+};
+const reviewed = {
+  id: 'reviewed', slug: 'reviewed', canonical_url: 'https://ai.market/listings/reviewed',
+  presentation_version: 'seller-listing-review-v3-authority-vector-v1',
+  inventory_version: 'public-surface-inventory-v2',
+  public_fields: {
+    title: 'Reviewed retail archive', description: 'Approved coverage', category: 'finance',
+    price: '180.00', tags: 'retail, sales, , retail, history, fourth', formats_available: ['json', 'parquet'],
+  },
+  rendered_html: '<p>Approved coverage</p>', render_hash: 'fixture',
+} satisfies ReviewedCatalogListing;
+const legacyJson = { ...listings[1], data_format: 'json', created_at: '2026-12-01', purchasable: true };
+const laterJson = { ...listings[2], data_format: 'json', created_at: '2026-12-15', purchasable: true };
+
+function catalogResponse(
+  path: string, rows: (ReviewedCatalogListing | typeof legacyJson)[], cursor?: string, total = 19,
+  facets: FacetInfo = catalogFacets,
+) {
+  if (path === '/search/facets') throw new Error('Unexpected legacy inventory request');
+  const headers = cursor ? { 'x-listing-continuation': cursor } : {};
+  return path === '/listings/'
+    ? { data: { items: rows, total, facets }, headers }
+    : { data: { results: rows, total, facets, has_more: !!cursor, match_state: 'direct_matches' }, headers };
+}
+
+it.each([
+  ['/listings?data_type=%20JsOn%20', '/listings/', 'Curated', 'skip', {}],
+  ['/search?q=retail&data_type=%20JsOn%20&listing_language=en', '/search/listings', 'Relevance', 'offset', { q: 'retail', listing_language: 'en' }],
+])('uses server order, totals and facets with v2 at %s', async (path, endpoint, sortLabel, offsetName, extraFilters) => {
+  vi.stubEnv('NEXT_PUBLIC_CATALOG_CURATION_V2', 'true');
+  mock.get.mockImplementation((url, { params }) => params.cursor
+    ? catalogResponse(url, [laterJson], 'v2.more', 18)
+    : catalogResponse(url, [reviewed, legacyJson], 'v2.opaque+/=')); // Search also exposes the token in next_cursor.
+
+  await setup(path);
+  expect(await screen.findByText('19 results filtered to JSON')).toBeTruthy();
+  expect(screen.getByRole('option', { name: sortLabel, selected: true })).toBeTruthy();
+  expect(screen.getByRole('option', { name: 'JSON (19)', selected: true })).toBeTruthy();
+  expect(screen.getByRole('option', { name: 'PARQUET (11)' })).toBeTruthy();
+  expect(screen.getByRole('option', { name: 'Healthcare & life sciences (7)' })).toBeTruthy();
+  expect(screen.getByText('Marketplace range: $12.00 to $900.00')).toBeTruthy();
+  expect(screen.queryByText('Counts reflect loaded results only')).toBeNull();
+  const card = screen.getByRole('link', { name: /Reviewed retail archive \$180\.00/ });
+  expect(card.getAttribute('href')).toBe('/listings/reviewed');
+  for (const chip of ['retail', 'sales', 'history', 'json', 'parquet']) {
+    expect(within(card).getByText(chip)).toBeTruthy();
+  }
+  expect(within(card).queryByText('fourth')).toBeNull();
+  expect(screen.getAllByRole('heading', { level: 3 }).map(node => node.textContent)).toEqual([
+    'Reviewed retail archive', 'Retail data',
+  ]);
+  expect(mock.get).toHaveBeenCalledTimes(1);
+  const params = { ...extraFilters, sort: 'relevance', data_type: 'json', pagination: 'cursor_v2', limit: 12 };
+  expect(mock.get).toHaveBeenLastCalledWith(endpoint, expect.objectContaining({
+    params: expect.objectContaining({ ...params, [offsetName]: 0 }),
+  }));
+  expect(mock.get.mock.lastCall?.[1].params).not.toHaveProperty('fulfillment_type');
+
+  fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
+  expect(await screen.findByText('18 results filtered to JSON')).toBeTruthy();
+  expect(screen.getAllByRole('heading', { level: 3 }).map(node => node.textContent)).toEqual([
+    'Reviewed retail archive', 'Retail data', 'Legacy inventory',
+  ]);
+  expect(mock.get).toHaveBeenCalledTimes(2);
+  expect(mock.get).toHaveBeenLastCalledWith(endpoint, expect.objectContaining({
+    params: expect.objectContaining({ ...params, cursor: 'v2.opaque+/=' }),
+  }));
+  expect(mock.get.mock.lastCall?.[1].params).not.toHaveProperty(offsetName);
+});
+
+it('uses the availability label for reviewed zero and empty prices', async () => {
+  vi.stubEnv('NEXT_PUBLIC_CATALOG_CURATION_V2', 'true');
+  const rows = ['0.00', ''].map((price, index) => ({
+    ...reviewed, id: `reviewed-${index}`, slug: `reviewed-${index}`,
+    public_fields: { ...reviewed.public_fields, title: `Reviewed archive ${index}`, price },
+  }));
+  mock.get.mockImplementation(url => catalogResponse(url, rows, undefined, rows.length));
+  const fetchCatalogue = vi.fn();
+  vi.stubGlobal('fetch', fetchCatalogue);
+
+  await setup('/listings');
+  expect(await screen.findAllByText('See listing for availability')).toHaveLength(2);
+  expect(fetchCatalogue).not.toHaveBeenCalled();
+});
+
+it.each(['/listings?data_type=csv&sort=price-asc', '/search?q=retail&data_type=csv&sort=price-asc'])(
+  'keeps legacy requests and local ordering and format filtering with the flag off at %s', async path => {
+    vi.stubEnv('NEXT_PUBLIC_CATALOG_CURATION_V2', 'false');
+    const rows = [listings[0], legacyJson, { ...listings[1], tags: ['legacy', 'array tag'] }];
+    mock.get.mockImplementation((url, options) => {
+      if (url === '/search/facets') return fixtureResponse(url, options);
+      return url === '/listings/' ? { data: rows }
+        : { data: { results: rows, total: rows.length, has_more: false, match_state: 'direct_matches' } };
+    });
+
+    await setup(path);
+    expect(await screen.findByText('2 results filtered to CSV')).toBeTruthy();
+    expect(screen.getAllByRole('heading', { level: 3 }).map(node => node.textContent)).toEqual(['Retail data', 'Datos de ventas']);
+    const card = screen.getByRole('link', { name: /Retail data \$15\.00/ });
+    expect(within(card).getByText('array tag')).toBeTruthy();
+    expect(within(card).getByText('csv')).toBeTruthy();
+    expect(screen.getByText('Counts reflect loaded results only')).toBeTruthy();
+    const request = mock.get.mock.calls.find(([url]) => url !== '/search/facets')?.[1].params;
+    expect(request.fulfillment_type).toEqual(['ai_queryable', 'file_download', 'reference']);
+    for (const field of ['sort', 'data_type', 'pagination']) expect(request).not.toHaveProperty(field);
+    expect(mock.get).toHaveBeenCalledWith('/search/facets');
+  },
+);
+
+it.each([
+  ['/listings?sort=price_asc', 'price-asc'],
+  ['/search?q=retail&sort=price_desc', 'price-desc'],
+])('normalizes the sort alias in %s', async (path, sort) => {
+  vi.stubEnv('NEXT_PUBLIC_CATALOG_CURATION_V2', 'true');
+  mock.get.mockImplementation(url => catalogResponse(url, [reviewed]));
+  await setup(path);
+  expect(await screen.findByText('Reviewed retail archive')).toBeTruthy();
+  expect((screen.getByLabelText('Sort') as HTMLSelectElement).value).toBe(sort);
+  expect(mock.get.mock.lastCall?.[1].params.sort).toBe(sort);
+});
+
+it('shows contextual facets once loaded and omits the pending counts', async () => {
+  vi.stubEnv('NEXT_PUBLIC_CATALOG_CURATION_V2', 'true');
+  let resolveResponse!: (page: ReturnType<typeof catalogResponse>) => void;
+  mock.get.mockImplementation(() => new Promise(resolve => { resolveResponse = resolve; }));
+  await setup('/listings?category=finance&data_type=json');
+  const category = within(screen.getByLabelText('Category'));
+  const format = within(screen.getByLabelText('Data type'));
+  expect(category.getByRole('option', { name: 'Finance', selected: true })).toBeTruthy();
+  expect(format.getByRole('option', { name: 'JSON', selected: true })).toBeTruthy();
+
+  resolveResponse(catalogResponse('/listings/', [legacyJson], undefined, 1, {
+    categories: { finance: 1 },
+    formats: { json: 1 },
+    price: { min: 15, max: 15, avg: 15 },
+  }));
+  expect(await category.findByRole('option', { name: 'Finance (1)', selected: true })).toBeTruthy();
+  expect(format.getByRole('option', { name: 'JSON (1)', selected: true })).toBeTruthy();
+  expect(category.getAllByRole('option')).toHaveLength(2);
+  expect(format.getAllByRole('option')).toHaveLength(2);
+});
+
+it('starts at page one on sort and format changes, including when returning to an earlier filter', async () => {
+  vi.stubEnv('NEXT_PUBLIC_CATALOG_CURATION_V2', 'true');
+  mock.get.mockImplementation((url, { params }) => params.cursor
+    ? catalogResponse(url, [laterJson])
+    : catalogResponse(url, [reviewed], 'v2.page-two'));
+  await setup('/listings?page=3&per_page=12&offset=24&cursor=old');
+  fireEvent.click(await screen.findByRole('button', { name: 'Load more' }));
+  expect(await screen.findByText('Legacy inventory')).toBeTruthy();
+
+  fireEvent.change(screen.getByLabelText('Sort'), { target: { value: 'price-asc' } });
+  await screen.findByRole('button', { name: 'Load more' });
+  expect(window.location.search).toBe('?sort=price-asc');
+  expect(screen.queryByText('Legacy inventory')).toBeNull();
+
+  fireEvent.change(screen.getByLabelText('Data type'), { target: { value: 'parquet' } });
+  await screen.findByRole('button', { name: 'Load more' });
+  expect(window.location.search).toBe('?sort=price-asc&data_type=parquet');
+
+  fireEvent.change(screen.getByLabelText('Data type'), { target: { value: '' } });
+  await screen.findByRole('button', { name: 'Load more' });
+  fireEvent.change(screen.getByLabelText('Sort'), { target: { value: 'relevance' } });
+  await screen.findByRole('button', { name: 'Load more' });
+  expect(screen.queryByText('Legacy inventory')).toBeNull();
+  expect(mock.get.mock.calls.map(([, { params }]) => [params.sort, params.data_type, params.skip, params.cursor])).toEqual([
+    ['relevance', undefined, 0, undefined],
+    ['relevance', undefined, undefined, 'v2.page-two'],
+    ['price-asc', undefined, 0, undefined],
+    ['price-asc', 'parquet', 0, undefined],
+    ['price-asc', undefined, 0, undefined],
+    ['relevance', undefined, 0, undefined],
+  ]);
+});
+
+it.each([
+  ['/listings?', 'skip'],
+  ['/search?q=retail&', 'offset'],
+])('discards all loaded pages and restarts automatically after the exact 422 at %s', async (route, offsetName) => {
+  vi.stubEnv('NEXT_PUBLIC_CATALOG_CURATION_V2', 'true');
+  let resolveRestart!: (page: ReturnType<typeof catalogResponse>) => void;
+  const restart = new Promise<ReturnType<typeof catalogResponse>>(resolve => { resolveRestart = resolve; });
+  let pageOneReads = 0;
+  mock.get.mockImplementation((url, { params }) => {
+    if (params.cursor === 'v2.expired') throw refusal(422, 'invalid_or_expired_listing_continuation');
+    if (params.cursor === 'v2.second') return catalogResponse(url, [legacyJson], 'v2.expired');
+    if (++pageOneReads === 1) return catalogResponse(url, [reviewed], 'v2.second');
+    return restart;
+  });
+  const { client } = await setup(`${route}sort=newest&data_type=json&listing_language=en&category=finance&min_price=10`);
+  fireEvent.click(await screen.findByRole('button', { name: 'Load more' }));
+  expect(await screen.findByText('Retail data')).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
+  await waitFor(() => expect(pageOneReads).toBe(2));
+  expect(screen.queryByText('Reviewed retail archive')).toBeNull();
+  expect(screen.queryByText('Retail data')).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Restart results' })).toBeNull();
+  const requests = mock.get.mock.calls.map(([, { params }]) => params);
+  expect(requests.map(params => params.cursor)).toEqual([undefined, 'v2.second', 'v2.expired', undefined]);
+  expect(requests[3]).toEqual(requests[0]);
+  expect(requests[3]).toMatchObject({
+    [offsetName]: 0, sort: 'newest', data_type: 'json', listing_language: 'en', category: 'finance',
+    min_price: 10, limit: 12, pagination: 'cursor_v2',
+  });
+  const endpoint = mock.get.mock.lastCall?.[0];
+  resolveRestart(catalogResponse(endpoint, [laterJson], undefined, 1));
+  expect(await screen.findByText('Legacy inventory')).toBeTruthy();
+  expect(screen.getByText('1 result filtered to JSON')).toBeTruthy();
+  expect(client.getQueriesData<{ pageParams: unknown[] }>({ queryKey: ['marketplace-results'] })[0][1]?.pageParams).toEqual([0]);
+});
+
+it.each([
+  [422, 'another_validation_error'],
+  [503, 'invalid_or_expired_listing_continuation'],
+])('keeps pages for unrelated continuation failures (%s, %s)', async (status, detail) => {
+  vi.stubEnv('NEXT_PUBLIC_CATALOG_CURATION_V2', 'true');
+  mock.get.mockImplementation((url, { params }) => {
+    if (params.cursor) throw refusal(status, detail);
+    return catalogResponse(url, [reviewed], 'v2.second');
+  });
+  await setup('/listings');
+  fireEvent.click(await screen.findByRole('button', { name: 'Load more' }));
+  expect(await screen.findByRole('button', { name: 'Retry' })).toBeTruthy();
+  expect(mock.get).toHaveBeenCalledTimes(2);
+  expect(screen.getByText('Reviewed retail archive')).toBeTruthy();
+});
+
+it('stops automatic restart attempts when page one keeps returning the exact 422', async () => {
+  vi.stubEnv('NEXT_PUBLIC_CATALOG_CURATION_V2', 'true');
+  let initialRequest = true;
+  mock.get.mockImplementation(url => {
+    if (initialRequest) {
+      initialRequest = false;
+      return catalogResponse(url, [reviewed], 'v2.expired');
+    }
+    throw refusal(422, 'invalid_or_expired_listing_continuation');
+  });
+
+  await setup('/listings?sort=newest');
+  fireEvent.click(await screen.findByRole('button', { name: 'Load more' }));
+  expect(await screen.findByRole('button', { name: 'Restart results' }, { timeout: 3000 })).toBeTruthy();
+  expect(screen.getByText('This results page expired. Restart to load current results.')).toBeTruthy();
+  expect(screen.queryByText('Reviewed retail archive')).toBeNull();
+  const requests = mock.get.mock.calls.map(([, { params }]) => params);
+  expect(requests.map(params => params.cursor)).toEqual([undefined, 'v2.expired', undefined, undefined]);
+  expect(requests.slice(2)).toEqual([requests[0], requests[0]]);
 });

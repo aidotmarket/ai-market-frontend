@@ -9,12 +9,18 @@ import { getListingAvailability } from '@/lib/listingAvailability';
 import Link from 'next/link';
 import { fetchPublicListings } from '@/lib/api';
 import { formatPrice, privacyScoreColor } from '@/lib/format';
-import type { ListingListItem, SearchResultItem } from '@/types';
+import type { ListingListItem, ReviewedCatalogListing, SearchResultItem } from '@/types';
 
-type CardListing = ListingListItem | SearchResultItem;
+type LegacyCardListing = ListingListItem | SearchResultItem;
+type CardListing = LegacyCardListing | ReviewedCatalogListing;
 
 const UNKNOWN_AVAILABILITY = 'See listing for availability';
 const LEGACY_CATALOGUE_PAGE_LIMIT = 2;
+
+function parseReviewedPrice(value: unknown) {
+  const isDecimal = typeof value === 'string' && /^[0-9]{1,12}(?:\.[0-9]{1,2})?$/.test(value);
+  return isDecimal ? Number(value) : Number.NaN;
+}
 
 function purchaseLabel(availability: ReturnType<typeof getListingAvailability>) {
   if (availability.kind === 'public-source-reference') return availability.reference ? 'Free' : UNKNOWN_AVAILABILITY;
@@ -22,7 +28,7 @@ function purchaseLabel(availability: ReturnType<typeof getListingAvailability>) 
   return null;
 }
 
-function LegacyZeroPrice({ listing, page = 1 }: { listing: CardListing; page?: number }) {
+function LegacyZeroPrice({ listing, page = 1 }: { listing: LegacyCardListing; page?: number }) {
   // The legacy discovery feeds can omit purchasable. The public catalogue
   // includes it and can be shared across cards without recording detail views.
   const { data } = useQuery({
@@ -57,21 +63,29 @@ function ListingLanguageBadge({ value }: { value: unknown }) {
 }
 
 export function MarketplaceListingCard({ listing }: { listing: CardListing }) {
-  if (generatedSampleState(listing) !== 'ordinary') return <GeneratedSampleCard listing={listing} />;
+  const reviewed = 'public_fields' in listing;
+  if (!reviewed && generatedSampleState(listing) !== 'ordinary') return <GeneratedSampleCard listing={listing} />;
   let display;
   try {
-    display = readPublicLicenseDisplay('license_display' in listing ? listing.license_display : null);
+    display = readPublicLicenseDisplay(!reviewed ? listing.license_display : null);
   } catch {
     // Contain invalid evidence to this card without emitting its licence line.
     display = null;
   }
-  const tags = Array.isArray(listing.tags) ? listing.tags.slice(0, 3) : [];
-  const views = 'view_count' in listing ? listing.view_count : undefined;
-  const description = 'summary' in listing
-    ? listing.summary ?? ''
-    : listing.short_description || ('description' in listing ? listing.description : null);
-  const availability = getListingAvailability(listing);
+  const fields = reviewed ? listing.public_fields : listing;
+  const tags = reviewed && typeof listing.public_fields.tags === 'string'
+    ? [...new Set(listing.public_fields.tags.split(',').map(tag => tag.trim()).filter(Boolean))].slice(0, 3)
+    : !reviewed && Array.isArray(listing.tags) ? listing.tags.slice(0, 3) : [];
+  const views = !reviewed && 'view_count' in listing ? listing.view_count : undefined;
+  const description = reviewed ? listing.public_fields.description
+    : 'summary' in listing ? listing.summary ?? ''
+      : listing.short_description || ('description' in listing ? listing.description : null);
+  const formats = reviewed ? listing.public_fields.formats_available ?? []
+    : listing.data_format ? [listing.data_format] : [];
+  const privacyScore = !reviewed ? listing.privacy_score : undefined;
+  const availability = getListingAvailability(reviewed ? {} : listing);
   const label = purchaseLabel(availability);
+  const price = reviewed ? parseReviewedPrice(listing.public_fields.price) : listing.price;
   return (
     <Link
       href={`/listings/${listing.slug}`}
@@ -80,12 +94,13 @@ export function MarketplaceListingCard({ listing }: { listing: CardListing }) {
     >
       <div className="flex flex-wrap items-start gap-x-3 gap-y-1">
         <h3 className="min-w-0 flex-[1_1_6rem] wrap-anywhere text-base font-semibold text-gray-900">
-          {listing.title || 'Untitled dataset'}
+          {fields.title || 'Untitled dataset'}
         </h3>
         <div className="ml-auto max-w-full shrink-0 wrap-anywhere text-right">
           {label ? <span className="text-xs font-medium text-gray-600">{label}</span>
-            : listing.price === 0 && availability.kind === 'unknown' ? <LegacyZeroPrice listing={listing} />
-            : <span className="text-lg font-bold text-gray-900">{formatPrice(listing.price)}</span>}
+            : !reviewed && price === 0 && availability.kind === 'unknown' ? <LegacyZeroPrice listing={listing} />
+            : reviewed && !(price > 0) ? <span className="text-xs font-medium text-gray-600">{UNKNOWN_AVAILABILITY}</span>
+            : <span className="text-lg font-bold text-gray-900">{formatPrice(price)}</span>}
         </div>
       </div>
 
@@ -99,13 +114,13 @@ export function MarketplaceListingCard({ listing }: { listing: CardListing }) {
       {display && <p className="mt-3 whitespace-normal wrap-normal text-xs text-gray-600">{display.license_label}. {CORRECTION_NOTICE_BUYER}</p>}
       <div className="mt-4 flex flex-wrap gap-1.5">
         <span className="inline-flex items-center rounded-full bg-gray-100 px-2.5 py-1 text-xs font-medium text-gray-700">
-          {formatMarketplaceCategoryName(listing.category)}
+          {formatMarketplaceCategoryName(reviewed ? listing.public_fields.category || 'uncategorized' : listing.category)}
         </span>
-        {'data_format' in listing && listing.data_format && (
-          <span className="inline-flex items-center rounded-full bg-emerald-50 px-2.5 py-1 text-xs font-medium uppercase tracking-wide text-emerald-700">
-            {listing.data_format}
+        {formats.map(format => (
+          <span key={format} className="inline-flex items-center rounded-full bg-emerald-50 px-2.5 py-1 text-xs font-medium uppercase tracking-wide text-emerald-700">
+            {format}
           </span>
-        )}
+        ))}
         {tags.map((tag) => (
           <span
             key={tag}
@@ -117,13 +132,13 @@ export function MarketplaceListingCard({ listing }: { listing: CardListing }) {
       </div>
 
       <div className="mt-auto flex flex-wrap items-center gap-2 pt-5 text-xs">
-        {listing.privacy_score != null && (
+        {privacyScore != null && (
           <span
             className={`inline-flex items-center rounded-full px-2 py-1 font-medium ${privacyScoreColor(
-              listing.privacy_score
+              privacyScore
             )}`}
           >
-            Privacy: {listing.privacy_score.toFixed(1)}
+            Privacy: {privacyScore.toFixed(1)}
           </span>
         )}
         {typeof views === 'number' && (

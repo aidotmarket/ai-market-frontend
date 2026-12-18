@@ -66,7 +66,10 @@ async function serverHtml(params: Record<string, string | undefined> = {}, onShe
   });
 }
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
+});
 
 function linkedParams(html: string, label: string) {
   const href = html.match(new RegExp(`<a [^>]*href="([^"]+)"[^>]*>${label}</a>`))?.[1];
@@ -129,6 +132,27 @@ describe('/listings server HTML', () => {
     const lastPage = await serverHtml({ page: '3', category: 'technology-web' });
     expect(lastPage).toContain('href="/listings/last-dataset"');
     expect(lastPage).not.toContain('rel="next"');
+  });
+
+  it.each(['true', 'false'])('forwards explicit SSR sort only with the FE flag on (%s)', async flag => {
+    vi.stubEnv('NEXT_PUBLIC_CATALOG_CURATION_V2', flag);
+    const fetchMock = mockPublicFeeds();
+    const html = await serverHtml({ page: '2', category: 'technology-web', sort: 'price_desc' });
+    const feed = new URL(fetchMock.mock.calls.find(([url]) => url.includes('/api/v1/public/listings'))![0]);
+    expect(feed.searchParams.get('sort')).toBe(flag === 'true' ? 'price-desc' : null);
+    expect(feed.searchParams.has('fulfillment_type')).toBe(false);
+    const explicitSort = flag === 'true' ? '&amp;sort=price-desc' : '';
+    expect(html).toContain(`rel="prev" href="/listings?category=technology-web${explicitSort}&amp;page=1"`);
+    expect(html).toContain(`rel="next" href="/listings?category=technology-web${explicitSort}&amp;page=3"`);
+  });
+
+  it('lets the flagged feed supply its default ranking and renders both sitemap-eligible shard links', async () => {
+    vi.stubEnv('NEXT_PUBLIC_CATALOG_CURATION_V2', 'true');
+    const fetchMock = mockPublicFeeds();
+    const html = await serverHtml({ page: '1' });
+    expect(fetchMock).toHaveBeenCalledWith(expect.stringMatching(/\/api\/v1\/public\/listings\?page=1$/), expect.anything());
+    expect(html).toContain('href="/listings/public-dataset"');
+    expect(html).toContain('href="/listings/reviewed-dataset"');
   });
 
   it('keeps the interactive browse page available when sitemap visibility cannot be checked', async () => {

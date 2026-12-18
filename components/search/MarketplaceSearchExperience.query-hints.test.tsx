@@ -82,11 +82,13 @@ function expectNoHints() {
 }
 
 beforeEach(() => {
+  vi.stubEnv('NEXT_PUBLIC_CATALOG_CURATION_V2', 'false');
   mocks.searchParams = new URLSearchParams('q=climte+data');
 });
 
 afterEach(() => {
   cleanup();
+  vi.unstubAllEnvs();
   vi.resetAllMocks();
   vi.unstubAllGlobals();
 });
