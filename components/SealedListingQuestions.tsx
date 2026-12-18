@@ -1,6 +1,6 @@
 'use client';
 
-import { useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { useContext, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import Link from 'next/link';
 import { createInquiry } from '@/api/conversations';
 import { registerListingWidgetDraft, takeListingSellerDraft } from '@/lib/continuity/listing-seller-draft';
@@ -10,9 +10,12 @@ import { useAllAILocale } from '@/components/allai/AllAIContext';
 import AllAIMarkdown from '@/components/allai/AllAIMarkdown';
 import { authSessionOwner, isAuthSessionOwner, subscribeAuthSessionOwner } from '@/lib/auth-session-owner';
 import { MAX_CHECKPOINT_BYTES } from '@/lib/continuity/checkpoint';
-import { openListingCheckpoint, selectedListingQuestion, type ListingAdmission } from '@/lib/continuity/listing';
+import { isListingQuestionProtected, openListingCheckpoint, selectedListingQuestion, type ListingAdmission } from '@/lib/continuity/listing';
+import { ListingAdmissionInput, ListingAdmissionResourceOwner } from '@/lib/continuity/listing-admission';
+import type { ListingReturnEntry } from '@/lib/continuity/listing-admission-http';
+import { LISTING_TURN_TIMEOUT_MS } from '@/lib/continuity/listing-admission-http';
 import type { Action, Snapshot } from '@/lib/continuity/state';
-import { anonymousAllAIResources, isAnonymousSafeOutcome, isListingSellerFallback, type AnonymousAllAILocale } from '@/lib/i18n/anonymous-allai';
+import { anonymousAllAIResources, isAnonymousSafeOutcome, isListingSellerFallback, type AnonymousAllAILocale, type AnonymousSafeOutcome } from '@/lib/i18n/anonymous-allai';
 import { authSessionIdentity, useAuthStore } from '@/store/auth';
 
 type ListingSnapshot = Snapshot<'listing'>;
@@ -28,7 +31,6 @@ type View = {
   sellerUnconfirmed?: boolean;
   sellerConflict?: boolean;
   sellerError?: string;
-  privateQuestions?: ReadonlySet<string>;
   inquiryId?: string;
 };
 
@@ -42,7 +44,53 @@ function listingVisit(admission: ListingAdmission) {
   return { flowId, visitId, generation };
 }
 
-const ATTEMPT_TIMEOUT_MS = 45_000;
+const MAX_MANAGED_STREAM_BYTES = 256 * 1024;
+
+async function readManagedTurn(body: ReadableStream<Uint8Array>, signal: AbortSignal,
+  locale: AnonymousAllAILocale, isCurrent: () => boolean) {
+  let release: { kind: 'answered'; answer: string } | { kind: 'fallback'; outcome: AnonymousSafeOutcome } | undefined;
+  let progress = false;
+  let usage = false;
+  let done = false;
+  await readAnonymousMessageStream(body, (event, name) => {
+    if (!done && !isTicketStatusEvent(event, name) && !Object.hasOwn(event, 'error')
+      && (event.type === undefined || event.type === name)) {
+      if (name === 'progress' && event.type === name && !progress && !release && event.stage === 'working') {
+        progress = true;
+        return;
+      }
+      if (name === 'answer' && event.type === name && !release && event.outcome === 'answer' && event.locale === locale
+        && typeof event.text === 'string' && event.text.trim()) {
+        release = { kind: 'answered', answer: event.text };
+        return;
+      }
+      if (name === 'safe_failure' && event.type === name && !release && isAnonymousSafeOutcome(event.outcome) && event.locale === locale
+        && typeof event.text === 'string' && event.text.trim()) {
+        release = { kind: 'fallback', outcome: event.outcome };
+        return;
+      }
+      if (name === 'usage' && release && !usage && event.token_usage && typeof event.token_usage === 'object'
+        && !Array.isArray(event.token_usage)) {
+        usage = true;
+        return;
+      }
+      if (name === 'done' && release && event.outcome === (release.kind === 'answered' ? 'answer' : release.outcome)) {
+        done = true;
+        return;
+      }
+    }
+    throw new Error('Invalid listing question event');
+  }, LISTING_TURN_TIMEOUT_MS, signal, { maxBytes: MAX_MANAGED_STREAM_BYTES, isCurrent });
+  if (done) return release;
+}
+
+function subscribeVisibility(listener: () => void) {
+  document.addEventListener('visibilitychange', listener);
+  return () => document.removeEventListener('visibilitychange', listener);
+}
+
+const isVisible = () => document.visibilityState === 'visible';
+const serverVisibility = () => false;
 
 export default function SealedListingQuestions({ admission, listingId, listingSlug, ...links }: ListingInformationLinks & {
   admission: ListingAdmission | null;
@@ -50,12 +98,22 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
   listingSlug: string;
 }) {
   const { hydrated, isAuthenticated, user } = useAuthStore();
+  const visible = useSyncExternalStore(subscribeVisibility, isVisible, serverVisibility);
   const accountId = isAuthenticated ? user?.id : null;
   const owner = useSyncExternalStore(subscribeAuthSessionOwner, authSessionOwner, authSessionOwner);
   const locale = useAllAILocale();
   const resources = anonymousAllAIResources(locale);
   const copy = resources.listingRecovery;
   const destination = `/listings/${encodeURIComponent(listingSlug)}`;
+  const admissionInput = useContext(ListingAdmissionInput);
+  const bindResource = useContext(ListingAdmissionResourceOwner);
+  const observeResource = admissionInput?.observeResource;
+  const resource = { listingId, destination };
+  const initialEditable = visible && admissionInput?.canEdit(resource);
+  const entry = visible ? admissionInput?.entry : undefined;
+  const initialInput = entry?.listingId === listingId && entry.destination === destination ? entry : undefined;
+  const hold = visible ? admissionInput?.returnHold : undefined;
+  const returnHold = hold?.listingId === listingId && hold.destination === destination ? hold : undefined;
   const [view, setView] = useState<View>({ snapshot: null });
   const returnedDraft = useRef<{ admission: ListingAdmission; question: string }>(null);
   const suspendedAdmissions = useRef(new WeakSet<ListingAdmission>());
@@ -66,10 +124,18 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
     retry: (interrupt: boolean) => void;
     chooseSeller: (question?: string, ordinal?: number) => void;
     prepareReturn: (entry: 'login' | 'register') => boolean;
+    navigateReturn: (entry: ListingReturnEntry) => boolean;
     discardRestored: () => void;
     canStageSeller: (question: string) => boolean;
     sendSeller: (copy: ListingQuestionResources, expectedText: string, ordinal?: number, sourceRevision?: number) => void;
   }>(null);
+
+  useLayoutEffect(() => {
+    if (bindResource) return;
+    observeResource?.({ listingId, destination });
+  }, [bindResource, observeResource, listingId, destination]);
+
+  useLayoutEffect(() => bindResource?.({ listingId, destination }), [bindResource, listingId, destination]);
 
   useLayoutEffect(() => {
     const bindingIsCurrent = () => {
@@ -93,7 +159,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
     }
     const { checkpoint } = opened;
     const scope = { listingId, destination, ...listingVisit(admission) };
-    const { streamQuestion, recovery, anonymousReturn } = admission;
+    const { streamQuestion, managedStream, recovery, anonymousReturn } = admission;
     const suspendAdmission = () => {
       suspendedAdmissions.current.add(admission);
       returnedDraft.current = null;
@@ -110,7 +176,8 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
     let sellerChoice = returnedSelection?.revision === opened.snapshot.revision
       ? selectedListingQuestion(opened.snapshot, returnedSelection.selection) : undefined;
     let sellerOrdinal = sellerChoice && returnedSelection?.selection.kind === 'turn' ? returnedSelection.selection.ordinal : undefined;
-    const restored = !recovery && returnedDraft.current?.admission !== admission ? takeListingSellerDraft(scope) : undefined;
+    const restored = !recovery && !admission.requirePreparedReturn && returnedDraft.current?.admission !== admission
+      ? takeListingSellerDraft(scope) : undefined;
     if (returnedDraft.current?.admission !== admission) {
       returnedDraft.current = restored?.question !== undefined ? { admission, question: restored.question } : null;
     }
@@ -122,12 +189,10 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
     let sellerConflict = false;
     let sellerError: string | undefined;
     let inquiryId: string | undefined;
-    const privateQuestions = new Set(snapshot?.turns.filter(turn => turn.privateReply).map(turn => turn.question.trim()));
 
     function publish() {
       setView({ snapshot, writeFailed, unsavedTurn: Boolean(unsaved), sellerChoice,
-        restoredQuestion, sellerPending: Boolean(sellerRequest), sellerUnconfirmed, sellerConflict, sellerError, inquiryId,
-        privateQuestions });
+        restoredQuestion, sellerPending: Boolean(sellerRequest), sellerUnconfirmed, sellerConflict, sellerError, inquiryId });
     }
 
     function release() {
@@ -232,7 +297,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
       let oversized = false;
       let receivedAnswer = false;
       let correctingAnswer = false;
-      let privateReply: true | undefined;
+      let privateReply = managedStream;
       let result: Extract<TerminalAction, { type: 'finish-turn' }>['result'] | undefined;
       let timer: ReturnType<typeof setTimeout>;
       const stop = () => {
@@ -249,27 +314,40 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
         saveTerminal(terminal ? { type: 'finish-turn', ordinal, result: terminal, privateReply } : { type: 'interrupt-turn', ordinal, privateReply });
       };
       abort = stop;
-      timer = setTimeout(() => complete(), ATTEMPT_TIMEOUT_MS);
+      timer = setTimeout(() => complete(), LISTING_TURN_TIMEOUT_MS);
       let reading = false;
       try {
         const response = await streamQuestion(turn.question.trim(), questionLocale, controller.signal);
         if (!current()) {
-          if ('body' in response) await response.body.cancel();
+          if ('body' in response) void response.body.cancel().catch(() => undefined);
+          return;
+        }
+        if ('interrupted' in response) {
+          privateReply = true;
+          complete();
           return;
         }
         if ('outcome' in response) {
           result = isAnonymousSafeOutcome(response.outcome) ? { kind: 'fallback', outcome: response.outcome } : { kind: 'failed' };
+          if (result.kind === 'fallback') privateReply = undefined;
           complete();
           return;
         }
         reading = true;
+        if (response.managedSignal) {
+          privateReply = true;
+          result = await readManagedTurn(response.body, response.managedSignal, questionLocale,
+            () => current() && isVisible() && revalidate());
+          if (result) privateReply = undefined;
+          complete();
+          return;
+        }
         await readAnonymousMessageStream(response.body, (event, name) => {
           if (!current()) return;
           const type = name ?? event.type;
           if (isTicketStatusEvent(event, name)) {
             if (!privateReply) {
               privateReply = true;
-              privateQuestions.add(turn.question.trim());
               if (sellerChoice?.trim() === turn.question.trim()) sellerChoice = undefined;
             }
             return;
@@ -305,10 +383,10 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
             oversized = (type === 'delta' && oversized) || next.length > MAX_CHECKPOINT_BYTES;
             answer = oversized ? '' : next;
           }
-        }, ATTEMPT_TIMEOUT_MS + 1, controller.signal);
+        }, LISTING_TURN_TIMEOUT_MS + 1, controller.signal);
         complete();
       } catch {
-        if (!reading) result = { kind: 'failed' };
+        if (!reading && !managedStream) result = { kind: 'failed' };
         complete();
       }
     }
@@ -321,7 +399,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
 
     function sellerEligible(text: string) {
       return Boolean(text.trim()) && !sellerQuestionLengthIssue(text) && !abort && !unsaved
-        && !privateQuestions.has(text.trim()) && !sellerQuestionTooLong(snapshot, text);
+        && !isListingQuestionProtected(snapshot, text) && !sellerQuestionTooLong(snapshot, text);
     }
 
     async function sendSeller(copy: ListingQuestionResources, exactQuestion: string, ordinal?: number, sourceRevision?: number) {
@@ -356,6 +434,16 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
       }
     }
 
+    function returnIntent() {
+      if (!revalidate() || !snapshot || !sellerChoice || !sellerEligible(sellerChoice)) return;
+      const selection = sellerOrdinal === undefined
+        ? { kind: 'draft', draftRevision: snapshot.draftRevision } as const
+        : { kind: 'turn', ordinal: sellerOrdinal } as const;
+      if (selectedListingQuestion(snapshot, selection) === sellerChoice) {
+        return { scope: admission!.options.scope, revision: snapshot.revision, selection };
+      }
+    }
+
     controls.current = {
       admission,
       accept,
@@ -368,12 +456,13 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
         publish();
       },
       prepareReturn: (entry) => {
-        if (!revalidate() || !snapshot || !sellerChoice || !sellerEligible(sellerChoice)) return false;
-        const selection = sellerOrdinal === undefined
-          ? { kind: 'draft', draftRevision: snapshot.draftRevision } as const
-          : { kind: 'turn', ordinal: sellerOrdinal } as const;
-        if (selectedListingQuestion(snapshot, selection) !== sellerChoice) return false;
-        return admission.prepareReturn?.({ scope: admission.options.scope, revision: snapshot.revision, selection }, entry) ?? false;
+        const intent = returnIntent();
+        return !!intent && (admission.prepareReturn?.(intent, entry) ?? false);
+      },
+      navigateReturn: entry => {
+        if (abort || unsaved) return false;
+        const intent = returnIntent();
+        return !!intent && (admission.navigateReturn?.(intent, entry) ?? false);
       },
       discardRestored: () => {
         if (!revalidate()) return;
@@ -406,9 +495,8 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
     if (restored?.independentQuestion && snapshot?.draftRevision === 0) {
       accept({ type: 'edit-question', question: restored.independentQuestion });
     }
-    const stopWidgetDraft = recovery ? undefined : registerListingWidgetDraft(() =>
-      active && bindingIsCurrent() && snapshot?.draft.question && !privateQuestions.has(snapshot.draft.question.trim())
-        && (!abort || snapshot.turns.at(-1)?.question.trim() !== snapshot.draft.question.trim())
+    const stopWidgetDraft = recovery || admission.requirePreparedReturn ? undefined : registerListingWidgetDraft(() =>
+      active && bindingIsCurrent() && snapshot?.draft.question && !isListingQuestionProtected(snapshot, snapshot.draft.question)
         ? { scope, question: snapshot.draft.question } : undefined);
     scheduleExpiry();
     publish();
@@ -428,11 +516,11 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
   }, [admission, accountId, destination, hydrated, isAuthenticated, listingId, owner]);
 
   const { snapshot, draft, writeFailed, unsavedTurn, sellerChoice, restoredQuestion, sellerPending, sellerUnconfirmed,
-    sellerConflict, sellerError, inquiryId, privateQuestions } = view;
-  const question = snapshot?.draft.question ?? draft ?? '';
+    sellerConflict, sellerError, inquiryId } = view;
+  const question = snapshot?.draft.question ?? draft ?? initialInput?.question ?? '';
   const pending = snapshot?.turns.at(-1)?.result.kind === 'pending';
   const sellerButton = (text: string, ordinal?: number, sourceRevision?: number) => {
-    if (admission?.recovery || privateQuestions?.has(text.trim())) return null;
+    if (admission?.recovery || isListingQuestionProtected(snapshot, text)) return null;
     const lengthIssue = sellerQuestionLengthIssue(text);
     if (lengthIssue) return <p className="mt-2 text-sm">{copy[lengthIssue]}</p>;
     const tooLong = sellerQuestionTooLong(snapshot, text);
@@ -481,9 +569,22 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
           ))}
         </ol>
       )}
-      {!snapshot && <p role="status" className="mb-3 text-sm text-gray-700">Listing Q&A is unavailable for this session.</p>}
-      <textarea aria-label="Your question" autoComplete="off" rows={3} value={question} readOnly={!snapshot}
-        onChange={(event) => controls.current?.accept({ type: 'edit-question', question: event.target.value })}
+      {returnHold && <div className="mb-3 text-sm">
+        <p role="status">{returnHold.canceling ? copy.sellerAuthCanceling : copy.sellerAuthPending}</p>
+        <button type="button" disabled={returnHold.canceling} onClick={returnHold.cancel} className="min-h-11 underline">
+          {copy.cancel}
+        </button>
+      </div>}
+      {!returnHold && !snapshot && (!initialEditable || initialInput) && <p role="status" className="mb-3 text-sm text-gray-700">
+        {initialInput?.pending ? 'Opening Listing Q&A…' : 'Listing Q&A is unavailable for this session.'}
+      </p>}
+      <textarea aria-label="Your question" autoComplete="off" rows={3} value={question}
+        readOnly={!snapshot && !initialEditable}
+        onChange={(event) => {
+          const current = controls.current;
+          if (current && current.admission === admission) current.accept({ type: 'edit-question', question: event.target.value });
+          else if (initialEditable) admissionInput?.edit(resource, event.target.value);
+        }}
         placeholder="What would you like to know about this dataset?"
         className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#3F51B5]"
       />
@@ -503,11 +604,14 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
           <button type="button" className="ml-3 min-h-11 underline" onClick={() => controls.current?.discardRestored()}>{copy.cancel}</button>
         </div>
       )}
-      {snapshot && admission && sellerChoice !== undefined && !isAuthenticated && !pending && !unsavedTurn && (
+      {snapshot && admission && sellerChoice !== undefined && !isAuthenticated && !pending && !unsavedTurn
+        && !isListingQuestionProtected(snapshot, sellerChoice) && (
         <SellerQuestionChoice scope={{ listingId, destination, ...listingVisit(admission) }}
-          question={sellerChoice} independentQuestion={question === sellerChoice || privateQuestions?.has(question.trim()) ? undefined : question} copy={copy}
+          question={sellerChoice} independentQuestion={question === sellerChoice || isListingQuestionProtected(snapshot, question) ? undefined : question} copy={copy}
           current={() => controls.current?.canStageSeller(sellerChoice) ?? false}
-          prepareReturn={admission.prepareReturn && (entry => controls.current?.prepareReturn(entry) ?? false)}
+          authUnavailable={admission.requirePreparedReturn && !admission.prepareReturn && !admission.navigateReturn}
+          navigateReturn={admission.navigateReturn ? entry => controls.current?.navigateReturn(entry) ?? false : undefined}
+          prepareReturn={admission.prepareReturn ? entry => controls.current?.prepareReturn(entry) ?? false : undefined}
           onCancel={() => controls.current?.chooseSeller()} />
       )}
       {sellerError !== undefined && <p role="alert">{sellerError || copy.sellerSendFailed}</p>}

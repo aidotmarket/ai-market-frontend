@@ -1,6 +1,8 @@
 import {readPublicLicenseDisplay, CORRECTION_NOTICE_BUYER} from '@/lib/publicPresentation';
 import { useQuery } from '@tanstack/react-query';
 import { formatMarketplaceCategoryName } from '@/lib/marketplaceCategories';
+import { useAllAILocale } from '@/components/allai/AllAIContext';
+import { listingLanguageCopy, listingLanguageNames, parseListingLanguage } from '@/lib/i18n/listing-language';
 import GeneratedSampleCard from '@/components/listings/GeneratedSampleCard';
 import { generatedSampleState } from '@/lib/generatedSample';
 import { getListingAvailability } from '@/lib/listingAvailability';
@@ -46,6 +48,18 @@ function LegacyZeroPrice({ listing, page = 1 }: { listing: LegacyCardListing; pa
     return <LegacyZeroPrice listing={listing} page={page + 1} />;
   }
   return <span className="text-xs font-medium text-gray-600">{UNKNOWN_AVAILABILITY}</span>;
+}
+
+function ListingLanguageBadge({ value }: { value: unknown }) {
+  const locale = useAllAILocale();
+  const language = parseListingLanguage(value);
+  if (!language) return null;
+
+  return (
+    <p lang={locale} className="mt-3 self-start rounded-md bg-gray-100 px-2.5 py-1 text-xs font-medium text-gray-700">
+      {listingLanguageCopy[locale].label}: <span lang={language}>{listingLanguageNames[language]}</span>
+    </p>
+  );
 }
 
 export function MarketplaceListingCard({ listing }: { listing: CardListing }) {
@@ -96,6 +110,7 @@ export function MarketplaceListingCard({ listing }: { listing: CardListing }) {
         </p>
       )}
 
+      {'listing_language' in listing && <ListingLanguageBadge value={listing.listing_language} />}
       {display && <p className="mt-3 whitespace-normal wrap-normal text-xs text-gray-600">{display.license_label}. {CORRECTION_NOTICE_BUYER}</p>}
       <div className="mt-4 flex flex-wrap gap-1.5">
         <span className="inline-flex items-center rounded-full bg-gray-100 px-2.5 py-1 text-xs font-medium text-gray-700">

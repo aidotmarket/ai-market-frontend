@@ -11,17 +11,19 @@ import { AllAIProvider } from '@/components/allai/AllAIContext';
 import AllAIFab from '@/components/allai/AllAIFab';
 import AllAIPanel from '@/components/allai/AllAIPanel';
 import type { ListingReturnAdapter } from '@/components/ListingReturnBoundary';
-import type { ListingAdmission } from '@/lib/continuity/listing';
+import { ListingContinuity, type ListingAdmission } from '@/lib/continuity/listing';
+import type { ListingAdmissionProvider } from '@/lib/continuity/listing-admission';
 
 const ListingReturnBoundary = lazy(() => import('@/components/ListingReturnBoundary')
   .then(module => ({ default: module.ListingReturnBoundary })));
 
 // Mailbox consumption has no allAI/history/analytics widgets. The normal tree
 // is preserved for every other route; auth uses its existing store directly.
-export function SupportPrivateBoundary({ children, listingReturnAdapter, listingAdmission }: {
+export function SupportPrivateBoundary({ children, listingReturnAdapter, listingAdmission, listingAdmissionProvider }: {
   children: React.ReactNode;
   listingReturnAdapter?: ListingReturnAdapter;
   listingAdmission?: ListingAdmission;
+  listingAdmissionProvider?: ListingAdmissionProvider;
 }) {
   useHandoffBoundary();
   const path = usePathname();
@@ -39,9 +41,10 @@ export function SupportPrivateBoundary({ children, listingReturnAdapter, listing
           <PendingProfileChanges />
           {listingReturnAdapter
             ? <Suspense fallback={null}>
-                <ListingReturnBoundary adapter={listingReturnAdapter} initialAdmission={listingAdmission}>{children}</ListingReturnBoundary>
+                <ListingReturnBoundary adapter={listingReturnAdapter} initialAdmission={listingAdmission}
+                  initialProvider={listingAdmissionProvider}>{children}</ListingReturnBoundary>
               </Suspense>
-            : children}
+            : listingAdmissionProvider ? <ListingContinuity.Provider value={null}>{children}</ListingContinuity.Provider> : children}
         </Layout>
         <AllAIFab />
         <AllAIPanel dockOnDesktop={dockOnDesktop} />

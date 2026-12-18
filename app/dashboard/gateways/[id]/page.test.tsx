@@ -26,6 +26,7 @@ vi.mock('@/api/sellerGateways', async (original) => ({
 }));
 
 beforeEach(() => {
+  vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', 'true');
   vi.clearAllMocks();
   route.id = 'gateway-1';
   api.capabilities.mockResolvedValue({ seller: { effective_status: 'active' } });
@@ -45,6 +46,19 @@ async function ready() { render(<GatewayPage />); await screen.findByText('Test 
 
 const describedFile = { ...file, offerable: true, description: { ...file.description, state: 'described' as const, row_count: 2, columns: [{ name: 'safe', type: 'integer', null_rate_pct: 0, distinct_bucket: '2-10' }] } };
 
+const amountFormat = 'Enter a USD amount. Use a dot or comma for up to two decimal places and omit thousands separators.';
+const privateDraftMinimum = 'Enter 0 or at least US$25 for this private draft.';
+const privateDraftNotice = 'You can save this price in a private draft. To publish a public commercial listing, set the price to at least US$250.';
+const publicationNotice = 'Publishing a public commercial listing requires at least US$250. You can save a lower draft price.';
+const legacyDraftNotice = 'Enter $0 for a free listing, or set a price of at least $25.';
+const draftAdmissionModes = [
+  { flag: 'true', priceLabel: 'Price (USD)', otherPriceLabel: 'Price', invalidPriceAlert: privateDraftMinimum },
+  { flag: 'false', priceLabel: 'Price', otherPriceLabel: 'Price (USD)',
+    invalidPriceAlert: 'Select 1 to 200 files that are ready to list. Enter a title of 3–255 characters, a description of at least 10 characters, and a price of $0 or at least $25.' },
+] as const;
+const draftFields = { title: 'Safe data', description: 'A useful data set', model_provider: 'anthropic', listing_type: 'raw' };
+const safeColumns = [{ name: 'safe', type: 'integer' }];
+
 it.each([undefined, 'false', 'true'].flatMap(flag => [
   { flag, entered: '99,50', amount: 99.5 },
   { flag, entered: '1000000.00', amount: 1_000_000 },
@@ -56,7 +70,7 @@ it.each([undefined, 'false', 'true'].flatMap(flag => [
   fireEvent.click(screen.getByRole('button', { name: 'Create listing' }));
   fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Safe data' } });
   fireEvent.change(screen.getByLabelText('Description'), { target: { value: 'A useful data set' } });
-  const price = screen.getByLabelText<HTMLInputElement>(/^Price/);
+  const price = screen.getByLabelText<HTMLInputElement>(flag === 'true' ? 'Price (USD)' : 'Price', { exact: true });
   const create = screen.getByRole('button', { name: 'Create draft' });
   for (const value of ['99,', '1,000', '1,000.00', '250.001']) {
     fireEvent.change(price, { target: { value } });
@@ -66,18 +80,19 @@ it.each([undefined, 'false', 'true'].flatMap(flag => [
     expect(price.getAttribute('aria-invalid')).toBe('true');
     const guidance = screen.getByRole('alert');
     expect(price.getAttribute('aria-describedby')).toBe(guidance.id);
-    expect(guidance.textContent).toContain('Use a dot or comma');
-    expect(guidance.textContent).not.toContain('$999,999.99');
-    expect(guidance.textContent?.includes('Enter 0 for a free listing.')).toBe(flag !== 'true');
+    expect(guidance.textContent).toBe(flag === 'true' ? amountFormat : amountFormat + ' Enter 0 for a free listing.');
   }
   fireEvent.change(price, { target: { value: entered } });
   fireEvent.click(create);
   await waitFor(() => expect(api.push).toHaveBeenCalledWith('/dashboard/listings/listing-1/edit'));
-  expect(api.createDraft).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ price: amount }));
+  expect(api.createDraft).toHaveBeenCalledExactlyOnceWith({
+    ...draftFields, price: amount, data_format: 'csv', schema_info: { row_count: 2, columns: safeColumns },
+  });
   expect(price.value).toBe(entered);
 });
 
-it('creates a raw draft from selected offerable files, saves its source, then opens the editor', async () => {
+it.each(draftAdmissionModes)('creates a raw draft from selected offerable files, saves its source, then opens the editor with flag $flag', async ({ flag, priceLabel }) => {
+  vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', flag);
   const second = { ...describedFile, file_id: 'second', display_name: 'second.csv', description: { ...describedFile.description, row_count: 3 } };
   api.files.mockResolvedValue({ files: [describedFile, second], next_cursor: null });
   await ready();
@@ -86,41 +101,59 @@ it('creates a raw draft from selected offerable files, saves its source, then op
   fireEvent.click(screen.getByRole('button', { name: 'Create listing' }));
   fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Safe data' } });
   fireEvent.change(screen.getByLabelText('Description'), { target: { value: 'A useful data set' } });
-  fireEvent.change(screen.getByLabelText('Price'), { target: { value: '25' } });
+  fireEvent.change(screen.getByLabelText(priceLabel, { exact: true }), { target: { value: '25' } });
   fireEvent.click(screen.getByRole('button', { name: 'Create draft' }));
   await waitFor(() => expect(api.push).toHaveBeenCalledWith('/dashboard/listings/listing-1/edit'));
-  expect(api.createDraft).toHaveBeenCalledWith({ title: 'Safe data', description: 'A useful data set', price: 25, model_provider: 'anthropic', listing_type: 'raw', data_format: 'csv', schema_info: { row_count: 5, columns: [{ name: 'safe', type: 'integer' }] } });
+  expect(api.createDraft).toHaveBeenCalledExactlyOnceWith({
+    ...draftFields, price: 25, data_format: 'csv', schema_info: { row_count: 5, columns: safeColumns },
+  });
   expect(api.saveSource).toHaveBeenCalledWith('listing-1', { type: 'gateway', gateway_id: 'gateway-1', file_ids: [describedFile.file_id, 'second'] });
   expect(api.createDraft.mock.invocationCallOrder[0]).toBeLessThan(api.saveSource.mock.invocationCallOrder[0]);
   expect(api.saveSource.mock.invocationCallOrder[0]).toBeLessThan(api.push.mock.invocationCallOrder[0]);
 });
 
-it.each([
-  { value: '0', price: 0, privateNotice: true },
-  { value: '10', price: undefined, privateNotice: false },
-  { value: '25', price: 25, privateNotice: true },
-  { value: '249.99', price: 249.99, privateNotice: true },
-  { value: '250', price: 250, privateNotice: false },
-])('uses draft admission for gateway guidance and submission at $$value', async ({ value, price, privateNotice }) => {
-  vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', 'true');
-  api.files.mockResolvedValue({files:[describedFile], next_cursor:null});
+it.each(draftAdmissionModes.flatMap(mode => [
+  { value: '0', price: 0, floorGuidance: privateDraftNotice },
+  { value: '10', price: undefined, floorGuidance: privateDraftMinimum },
+  { value: '24.99', price: undefined, floorGuidance: privateDraftMinimum },
+  { value: '25', price: 25, floorGuidance: privateDraftNotice },
+  { value: '249.99', price: 249.99, floorGuidance: privateDraftNotice },
+  { value: '250', price: 250, floorGuidance: publicationNotice },
+].map(amount => ({ ...mode, ...amount }))))('uses draft admission for gateway guidance and submission at USD $value with flag $flag', async ({
+  flag, priceLabel, otherPriceLabel, invalidPriceAlert, value, price, floorGuidance,
+}) => {
+  vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', flag);
+  api.files.mockResolvedValue({ files: [describedFile], next_cursor: null });
   await ready();
   fireEvent.click(screen.getByLabelText(`Select ${describedFile.display_name}`));
-  fireEvent.click(screen.getByRole('button', {name:'Create listing'}));
-  fireEvent.change(screen.getByLabelText('Title'), {target:{value:'Safe data'}});
-  fireEvent.change(screen.getByLabelText('Description'), {target:{value:'A useful data set'}});
-  const field = screen.getByLabelText<HTMLInputElement>('Price (USD)');
-  fireEvent.change(field, {target:{value}});
-  expect(!!screen.queryByText(/save this price in a private draft/)).toBe(privateNotice);
-  fireEvent.click(screen.getByRole('button', {name:'Create draft'}));
+  fireEvent.click(screen.getByRole('button', { name: 'Create listing' }));
+  fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Safe data' } });
+  fireEvent.change(screen.getByLabelText('Description'), { target: { value: 'A useful data set' } });
+  const field = screen.getByLabelText<HTMLInputElement>(priceLabel, { exact: true });
+  expect(screen.queryByLabelText(otherPriceLabel, { exact: true })).toBeNull();
+  fireEvent.change(field, { target: { value } });
+  const guidance = flag === 'true' ? floorGuidance : legacyDraftNotice;
+  expect(screen.getByText(guidance, { exact: true })).toBeTruthy();
+  for (const otherGuidance of [privateDraftNotice, privateDraftMinimum, publicationNotice, legacyDraftNotice]) {
+    if (otherGuidance !== guidance) expect(screen.queryByText(otherGuidance, { exact: true })).toBeNull();
+  }
+  fireEvent.click(screen.getByRole('button', { name: 'Create draft' }));
   if (price === undefined) {
-    expect(screen.getByRole('alert').textContent).toContain('Enter 0 or at least US$25 for this private draft');
+    const alert = screen.getByRole('alert');
+    expect(alert.textContent).toBe(invalidPriceAlert);
+    expect(field.getAttribute('aria-invalid')).toBe(flag === 'true' ? 'true' : null);
+    expect(field.getAttribute('aria-describedby')).toBe(flag === 'true' ? alert.id : null);
     expect(api.createDraft).not.toHaveBeenCalled();
+    expect(api.saveSource).not.toHaveBeenCalled();
+    expect(api.push).not.toHaveBeenCalled();
     expect(field.value).toBe(value);
     return;
   }
   await waitFor(() => expect(api.push).toHaveBeenCalledWith('/dashboard/listings/listing-1/edit'));
-  expect(api.createDraft).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ price }));
+  expect(api.createDraft).toHaveBeenCalledExactlyOnceWith({
+    ...draftFields, price, data_format: 'csv', schema_info: { row_count: 2, columns: safeColumns },
+  });
+  expect(field.value).toBe(value);
 });
 
 it('preserves the entered draft amount when the writer refuses an invalid USD price', async () => {
@@ -138,7 +171,10 @@ it('preserves the entered draft amount when the writer refuses an invalid USD pr
   const price = screen.getByLabelText<HTMLInputElement>('Price (USD)');
   fireEvent.change(price, { target: { value: '25,50' } });
   fireEvent.click(screen.getByRole('button', { name: 'Create draft' }));
-  expect((await screen.findByRole('alert')).textContent).toContain('Use a dot or comma');
+  expect((await screen.findByRole('alert')).textContent).toBe(amountFormat);
+  expect(api.createDraft).toHaveBeenCalledExactlyOnceWith({
+    ...draftFields, price: 25.5, data_format: 'csv', schema_info: { row_count: 2, columns: safeColumns },
+  });
   expect(price.value).toBe('25,50');
   expect(price.getAttribute('aria-invalid')).toBe('true');
   expect(api.saveSource).not.toHaveBeenCalled();
@@ -155,7 +191,9 @@ it.each([
   api.files.mockResolvedValue({ files: [table], next_cursor: null });
   await ready();
   await createFrom([table.display_name]);
-  expect(api.createDraft.mock.calls[0][0]).toHaveProperty('data_format', dataFormat);
+  expect(api.createDraft).toHaveBeenCalledExactlyOnceWith({
+    ...draftFields, price: 0, data_format: dataFormat, schema_info: { row_count: 2, columns: safeColumns },
+  });
 });
 
 async function createFrom(names: string[]) {
@@ -163,7 +201,7 @@ async function createFrom(names: string[]) {
   fireEvent.click(screen.getByRole('button', { name: 'Create listing' }));
   fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Safe data' } });
   fireEvent.change(screen.getByLabelText('Description'), { target: { value: 'A useful data set' } });
-  fireEvent.change(screen.getByLabelText('Price'), { target: { value: '0' } });
+  fireEvent.change(screen.getByLabelText('Price (USD)', { exact: true }), { target: { value: '0' } });
   fireEvent.click(screen.getByRole('button', { name: 'Create draft' }));
   await waitFor(() => expect(api.push).toHaveBeenCalledWith('/dashboard/listings/listing-1/edit'));
 }
@@ -173,7 +211,9 @@ it.each(['name', 'type'] as const)('accepts tables with different column %ss wit
   api.files.mockResolvedValue({ files: [describedFile, different], next_cursor: null });
   await ready();
   await createFrom([describedFile.display_name, different.display_name]);
-  expect(api.createDraft.mock.calls[0][0]).toMatchObject({ data_format: 'csv', schema_info: { row_count: 4, columns: [] } });
+  expect(api.createDraft).toHaveBeenCalledExactlyOnceWith({
+    ...draftFields, price: 0, data_format: 'csv', schema_info: { row_count: 4, columns: [] },
+  });
   expect(api.saveSource.mock.calls[0][1].file_ids).toEqual([describedFile.file_id, different.file_id]);
 });
 
@@ -183,7 +223,9 @@ it.each([false, true])('accepts mixed tables and other files (other first: %s)',
   api.files.mockResolvedValue({ files: [describedFile, opaqueFile], next_cursor: null });
   await ready();
   await createFrom(otherFirst ? [opaqueFile.display_name, describedFile.display_name] : [describedFile.display_name, opaqueFile.display_name]);
-  expect(api.createDraft.mock.calls[0][0]).toMatchObject({ data_format: 'csv', schema_info: { row_count: 2, columns: [{ name: 'safe', type: 'integer' }] } });
+  expect(api.createDraft).toHaveBeenCalledExactlyOnceWith({
+    ...draftFields, price: 0, data_format: 'csv', schema_info: { row_count: 2, columns: safeColumns },
+  });
   expect(api.saveSource.mock.calls[0][1].file_ids).toEqual(otherFirst ? [opaqueFile.file_id, describedFile.file_id] : [describedFile.file_id, opaqueFile.file_id]);
 });
 
@@ -191,8 +233,9 @@ it('creates an all-other-files listing without claiming a table format or rows',
   api.files.mockResolvedValue({ files: [opaqueFile], next_cursor: null });
   await ready();
   await createFrom([opaqueFile.display_name]);
-  expect(api.createDraft.mock.calls[0][0]).not.toHaveProperty('data_format');
-  expect(api.createDraft.mock.calls[0][0].schema_info).toEqual({ row_count: 0, columns: [] });
+  expect(api.createDraft.mock.calls).toStrictEqual([[{
+    ...draftFields, price: 0, schema_info: { row_count: 0, columns: [] },
+  }]]);
 });
 
 it('creates mixed table formats with shared columns and no single data_format', async () => {
@@ -200,8 +243,9 @@ it('creates mixed table formats with shared columns and no single data_format', 
   api.files.mockResolvedValue({ files: [opaqueFile, second, describedFile], next_cursor: null });
   await ready();
   await createFrom([opaqueFile.display_name, second.display_name, describedFile.display_name]);
-  expect(api.createDraft.mock.calls[0][0]).not.toHaveProperty('data_format');
-  expect(api.createDraft.mock.calls[0][0].schema_info).toEqual({ row_count: 4, columns: [{ name: 'safe', type: 'integer' }] });
+  expect(api.createDraft.mock.calls).toStrictEqual([[{
+    ...draftFields, price: 0, schema_info: { row_count: 4, columns: safeColumns },
+  }]]);
 });
 
 it('labels other files with their type and size without an empty column table', async () => {
@@ -243,7 +287,7 @@ it('shows backend errors and stays on the gateway page', async () => {
   fireEvent.click(screen.getByRole('button', { name: 'Create listing' }));
   fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Safe data' } });
   fireEvent.change(screen.getByLabelText('Description'), { target: { value: 'A useful data set' } });
-  fireEvent.change(screen.getByLabelText('Price'), { target: { value: '0' } });
+  fireEvent.change(screen.getByLabelText('Price (USD)', { exact: true }), { target: { value: '0' } });
   fireEvent.click(screen.getByRole('button', { name: 'Create draft' }));
   expect((await screen.findByRole('alert')).textContent).toContain('We could not save the draft.');
   expect(api.saveSource).not.toHaveBeenCalled();
@@ -262,7 +306,7 @@ it('shows a plain-string detail without crashing', async () => {
   fireEvent.click(screen.getByRole('button', { name: 'Create listing' }));
   fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Safe data' } });
   fireEvent.change(screen.getByLabelText('Description'), { target: { value: 'A useful data set' } });
-  fireEvent.change(screen.getByLabelText('Price'), { target: { value: '0' } });
+  fireEvent.change(screen.getByLabelText('Price (USD)', { exact: true }), { target: { value: '0' } });
   fireEvent.click(screen.getByRole('button', { name: 'Create draft' }));
   expect((await screen.findByRole('alert')).textContent).toContain('We could not save the draft.');
   expect(screen.queryByRole('link', { name: 'Review terms' })).toBeNull();
@@ -276,7 +320,7 @@ it('keeps the created draft for a retry when saving the source fails', async () 
   fireEvent.click(screen.getByRole('button', { name: 'Create listing' }));
   fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Safe data' } });
   fireEvent.change(screen.getByLabelText('Description'), { target: { value: 'A useful data set' } });
-  fireEvent.change(screen.getByLabelText('Price'), { target: { value: '0' } });
+  fireEvent.change(screen.getByLabelText('Price (USD)', { exact: true }), { target: { value: '0' } });
   fireEvent.click(screen.getByRole('button', { name: 'Create draft' }));
   expect((await screen.findByRole('alert')).textContent).toContain('We could not save the draft.');
   expect(api.push).not.toHaveBeenCalled();
