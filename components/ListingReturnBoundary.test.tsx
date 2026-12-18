@@ -1019,8 +1019,8 @@ describe('HTTP listing return navigation', () => {
         const getItem = Storage.prototype.getItem;
         vi.spyOn(Storage.prototype, 'getItem').mockImplementation(function (this: Storage, name) {
           const value = getItem.call(this, name);
-          if (prepared && name === slot && during === 'final sealed read' && ++sealedReads === 2) {
-            // The first read opens the checkpoint. The second verifies the selection's sealed revision.
+          if (prepared && name === slot && during === 'final sealed read' && ++sealedReads === 3) {
+            // Restore reads once, then readback verifies the sealed revision before and after cloning.
             vi.setSystemTime(Date.now() + 200);
           }
           return value;
@@ -1041,7 +1041,7 @@ describe('HTTP listing return navigation', () => {
         h.setFloor(1);
         h.held.set('prepare', Promise.resolve(h.receipt('prepare', 'c1'.repeat(32), cutoff)));
         await chooseHttpReturn('login');
-        if (during === 'final sealed read') expect(sealedReads).toBe(2);
+        if (during === 'final sealed read') expect(sealedReads).toBe(3);
         expect(router.push).not.toHaveBeenCalled();
         expect(sessionStorage.getItem(slot)).toBe(sealed);
         expect(JSON.parse(sessionStorage.getItem(LISTING_RETURN_JOURNAL)!)).toMatchObject({

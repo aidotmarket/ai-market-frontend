@@ -427,25 +427,36 @@ export function openCheckpoint(
     return { status: 'active' };
   }
 
-  function read(): ReadResult {
-    const result = check();
-    if (result.status !== 'active') return result;
-    if (!snapshot) return { status: 'conflict' };
+  function verifyReadCopy(expected: string): ReturnType<typeof check> {
     let raw: string | null | undefined;
     try {
       raw = storage.getItem(slot);
     } catch {
-      // Check the deadline even if retrieval fails.
+      // Recheck authority even if retrieval fails so retirement can still run.
     }
-    const published = raw === stored ? structuredClone(snapshot) : undefined;
-    const timing = deadlineStatus();
-    if (timing === 'expired') return expire(true);
-    if (timing) return { status: timing };
+    const result = check();
+    if (result.status !== 'active') return result;
+    if (retirement === 'released') return { status: 'unavailable' };
     if (raw === undefined) return { status: 'unavailable' };
-    if (published === undefined) {
+    if (stored !== expected) return { status: 'conflict' };
+    if (raw !== expected) {
       retire('conflict');
       return { status: 'conflict' };
     }
+    return result;
+  }
+
+  function read(): ReadResult {
+    const result = check();
+    if (result.status !== 'active') return result;
+    const live = snapshot;
+    const expected = stored;
+    if (!live || expected === null) return { status: 'conflict' };
+    const retrieved = verifyReadCopy(expected);
+    if (retrieved.status !== 'active') return retrieved;
+    const published = structuredClone(live);
+    const final = verifyReadCopy(expected);
+    if (final.status !== 'active') return final;
     return { status: 'active', snapshot: published, automaticSend: 'disarmed' };
   }
 

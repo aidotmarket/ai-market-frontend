@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   clearRetiredCheckpoint, MAX_CHECKPOINT_BYTES, openCheckpoint, readRestoreCredential, type FlowScope,
 } from './checkpoint';
+import { openListingCheckpoint } from './listing';
 import type { Action } from './state';
 
 const startedAt = 18_000_000;
@@ -109,6 +110,52 @@ describe('sealed continuity checkpoint', () => {
       },
     });
   });
+
+  it.each(['retrieving ciphertext', 'copying the projection'] as const)(
+    'withholds interrupted listing readback when the opening binding is lost while %s', phase => {
+      const f = fixture(listing);
+      const writer = ready(f.open());
+      accept(writer, question);
+      const pending = accept(writer, { type: 'begin-turn' });
+      writer.release();
+      const sealed = [...f.entries];
+      const admission = {
+        options: { ...f.options, scope: listing }, operation: 'restore' as const, credential, key,
+        authOwner: 0, streamQuestion: vi.fn(),
+      };
+      let bindingCurrent = true;
+      const clone = globalThis.structuredClone;
+      const copy = vi.spyOn(globalThis, 'structuredClone');
+      if (phase === 'retrieving ciphertext') {
+        const get = f.storage.getItem.getMockImplementation()!;
+        f.storage.getItem.mockImplementationOnce(get).mockImplementationOnce(slot => {
+          bindingCurrent = false;
+          return get(slot);
+        });
+      } else {
+        copy.mockImplementationOnce(value => {
+          bindingCurrent = false;
+          return clone(value);
+        });
+      }
+      const opened = openListingCheckpoint(admission, null, () => bindingCurrent);
+      const copies = copy.mock.calls.length;
+      copy.mockRestore();
+      expect(opened).toBeNull();
+      if (phase === 'retrieving ciphertext') expect(copies).toBe(0);
+
+      bindingCurrent = true;
+      const recovered = openListingCheckpoint(admission, null, () => bindingCurrent);
+      expect(recovered?.snapshot).toEqual({
+        ...pending, turns: [{ ordinal: 1, question: question.question, result: { kind: 'interrupted' } }],
+      });
+      expect(recovered?.checkpoint.read()).toMatchObject({ status: 'active', automaticSend: 'disarmed' });
+      expect([...f.entries]).toEqual(sealed);
+      expect(f.storage.setItem).toHaveBeenCalledTimes(3);
+      expect(f.storage.removeItem).not.toHaveBeenCalled();
+      expect(admission.streamQuestion).not.toHaveBeenCalled();
+    },
+  );
 
   it('restores every terminal outcome, order and the latest draft synchronously', () => {
     const f = fixture(listing);
@@ -447,6 +494,92 @@ describe('sealed continuity checkpoint', () => {
       expect(f.open('restore')).toEqual({ status: 'expired' });
       expect(current.read()).toEqual({ status: 'expired', unsentDraft: latest, cleanupPending: false });
       expect(f.entries.size).toBe(0);
+    });
+
+    describe.each(['retrieval', 'cloning'] as const)('authority changes during %s', phase => {
+      it.each([
+        ['revocation with failed cleanup', 'revoked'],
+        ['account switch', 'revoked'],
+        ['generation change', 'conflict'],
+        ['higher revision floor', 'conflict'],
+        ['displacement', 'conflict'],
+        ['unavailable authorization', 'unavailable'],
+        ['unavailable clock', 'unavailable'],
+        ['bare expiry', 'expired'],
+        ['shortened cutoff', 'expired'],
+      ] as const)('withholds the snapshot after %s', (transition, status) => {
+        const f = fixture(scope);
+        f.grant.accountId = 'account-a';
+        let time: number | undefined = startedAt;
+        const cp = ready(openCheckpoint({ ...f.options, authorizationTime: () => time }, 'start', credential, key));
+        if (scope.kind === 'listing') {
+          accept(cp, question);
+          accept(cp, { type: 'begin-turn' });
+          accept(cp, { type: 'finish-turn', ordinal: 1, result: { kind: 'answered', answer: 'Private history' } });
+        }
+        const latest = accept(cp, edit);
+        const [slot, raw] = [...f.entries][0];
+        // Change only the serialized bytes, preserving the credential and envelope fields.
+        const replacement = `${raw}\n`;
+        const change = () => {
+          switch (transition) {
+            case 'revocation with failed cleanup':
+              f.authorization.mockReturnValue({ status: 'revoked' });
+              f.storage.removeItem.mockImplementationOnce(() => { throw new Error('Storage off'); });
+              break;
+            case 'account switch': f.grant.accountId = 'account-b'; break;
+            case 'generation change': f.grant.sessionGeneration = 'rotated'; break;
+            case 'higher revision floor': f.grant.minimumRevision = latest.revision + 1; break;
+            case 'displacement': f.entries.set(slot, replacement); break;
+            case 'unavailable authorization': f.authorization.mockReturnValue({ status: 'unavailable' }); break;
+            case 'unavailable clock': time = undefined; break;
+            case 'bare expiry': f.authorization.mockReturnValue({ status: 'expired' }); break;
+            case 'shortened cutoff':
+              time = startedAt + 1;
+              f.grant.expiresAt = time;
+              break;
+          }
+        };
+        const clone = globalThis.structuredClone;
+        const copy = vi.spyOn(globalThis, 'structuredClone');
+        if (phase === 'retrieval') {
+          f.storage.getItem.mockImplementationOnce(() => {
+            change();
+            return raw;
+          });
+        } else {
+          copy.mockImplementationOnce(value => {
+            const published = clone(value);
+            change();
+            return published;
+          });
+        }
+        const result = cp.read();
+        copy.mockRestore();
+
+        if (transition === 'revocation with failed cleanup') {
+          expect(result).toEqual({ status, cleanupPending: true });
+          expect(f.entries.get(slot)).toBe(raw);
+          f.entries.set(slot, replacement);
+          expect(cp.read()).toEqual({ status, cleanupPending: false });
+          expect(f.entries.get(slot)).toBe(replacement);
+          expect(f.storage.removeItem).toHaveBeenCalledTimes(1);
+        } else if (status === 'expired' || status === 'revoked') {
+          expect(result).toEqual(transition === 'shortened cutoff'
+            ? { status, cleanupPending: false, unsentDraft: latest.draft }
+            : { status, cleanupPending: false });
+          expect(f.entries.has(slot)).toBe(false);
+        } else {
+          expect(result).toEqual({ status });
+          expect(f.entries.get(slot)).toBe(transition === 'displacement' ? replacement : raw);
+          expect(f.storage.removeItem).not.toHaveBeenCalled();
+          if (status === 'unavailable') {
+            time = startedAt;
+            f.authorization.mockReturnValue(f.grant);
+            expect(read(cp)).toEqual(latest);
+          }
+        }
+      });
     });
 
     describe.each([
