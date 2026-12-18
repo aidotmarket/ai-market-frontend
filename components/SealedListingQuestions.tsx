@@ -10,7 +10,7 @@ import { useAllAILocale } from '@/components/allai/AllAIContext';
 import AllAIMarkdown from '@/components/allai/AllAIMarkdown';
 import { authSessionOwner, isAuthSessionOwner, subscribeAuthSessionOwner } from '@/lib/auth-session-owner';
 import { MAX_CHECKPOINT_BYTES } from '@/lib/continuity/checkpoint';
-import { isListingQuestionProtected, openListingCheckpoint, selectedListingQuestion, type ListingAdmission } from '@/lib/continuity/listing';
+import { isListingQuestionProtected, openListingCheckpoint, readListingRecovery, selectedListingQuestion, type ListingAdmission } from '@/lib/continuity/listing';
 import { ListingAdmissionInput, ListingAdmissionResourceOwner } from '@/lib/continuity/listing-admission';
 import type { ListingReturnEntry } from '@/lib/continuity/listing-admission-http';
 import { LISTING_TURN_TIMEOUT_MS } from '@/lib/continuity/listing-admission-http';
@@ -21,6 +21,8 @@ import { authSessionIdentity, useAuthStore } from '@/store/auth';
 type ListingSnapshot = Snapshot<'listing'>;
 type TerminalAction = Extract<Action, { type: 'finish-turn' | 'interrupt-turn' }>;
 type View = {
+  writerBlocked?: boolean;
+  retryCheckpoint?: () => void;
   snapshot: ListingSnapshot | null;
   draft?: string;
   writeFailed?: boolean;
@@ -157,7 +159,10 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
       setView({ snapshot: null });
       return;
     }
-    const { checkpoint } = opened;
+    const { checkpoint, writer } = opened;
+    const managedWriter = Boolean(admission.checkpointWriter);
+    const writable = () => !managedWriter || writer?.canSeal() === true;
+    const recoveryPending = () => managedWriter && checkpoint.recoveryPending();
     const scope = { listingId, destination, ...listingVisit(admission) };
     const { streamQuestion, managedStream, recovery, anonymousReturn } = admission;
     const suspendAdmission = () => {
@@ -191,7 +196,31 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
     let inquiryId: string | undefined;
 
     function publish() {
+      if (!active) return;
+      const canWrite = writable();
+      const pendingRecovery = recoveryPending();
+      const canRetry = writer && ((pendingRecovery && canWrite) || writer.canRetry());
+      if (managedWriter) {
+        const readable = readListingRecovery(checkpoint);
+        if (!readable) return suspend();
+        // A synchronous writer notification can arrive before accept updates the widget.
+        if (readable.revision !== snapshot?.revision) return;
+      }
       setView({ snapshot, writeFailed, unsavedTurn: Boolean(unsaved), sellerChoice,
+        writerBlocked: !canWrite || pendingRecovery,
+        retryCheckpoint: canRetry ? () => {
+          if (!active) return;
+          if (!readListingRecovery(checkpoint)) return suspend();
+          if (writer.canRetry()) {
+            writer.retry();
+          } else if (recoveryPending()) {
+            const recovered = readListingRecovery(checkpoint, recovery, true);
+            if (!recovered) return suspend();
+            snapshot = recovered;
+            scheduleExpiry();
+          }
+          publish();
+        } : undefined,
         restoredQuestion, sellerPending: Boolean(sellerRequest), sellerUnconfirmed, sellerConflict, sellerError, inquiryId });
     }
 
@@ -253,7 +282,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
     }
 
     function accept(action: Action) {
-      if (!active || !bindingIsCurrent()) return null;
+      if (!active || !bindingIsCurrent() || !writable() || recoveryPending()) return null;
       const result = checkpoint.accept(action);
       scheduleExpiry();
       if (result.status === 'accepted' && result.snapshot.kind === 'listing') {
@@ -290,7 +319,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
       // terminal checkpoint write was interrupted before privacy was known.
       const begun = accept({ type: 'begin-turn', protectUntilTerminal: true });
       const turn = begun?.turns.at(-1);
-      if (!turn) return;
+      if (!begun || !turn) return;
       const { ordinal } = turn;
       const controller = new AbortController();
       let answer = '';
@@ -317,7 +346,14 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
       timer = setTimeout(() => complete(), LISTING_TURN_TIMEOUT_MS);
       let reading = false;
       try {
-        const response = await streamQuestion(turn.question.trim(), questionLocale, controller.signal);
+        if (writer && (!await writer.beforeStream(begun.revision, controller.signal) || !current() || !revalidate())) {
+          complete();
+          return;
+        }
+        const question = turn.question.trim();
+        const response = writer
+          ? await streamQuestion(question, questionLocale, controller.signal, begun.revision)
+          : await streamQuestion(question, questionLocale, controller.signal);
         if (!current()) {
           if ('body' in response) void response.body.cancel().catch(() => undefined);
           return;
@@ -399,6 +435,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
 
     function sellerEligible(text: string) {
       return Boolean(text.trim()) && !sellerQuestionLengthIssue(text) && !abort && !unsaved
+        && writable() && !recoveryPending() && (!writer || (!!snapshot && writer.ready(snapshot.revision)))
         && !isListingQuestionProtected(snapshot, text) && !sellerQuestionTooLong(snapshot, text);
     }
 
@@ -498,10 +535,12 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
     const stopWidgetDraft = recovery || admission.requirePreparedReturn ? undefined : registerListingWidgetDraft(() =>
       active && bindingIsCurrent() && snapshot?.draft.question && !isListingQuestionProtected(snapshot, snapshot.draft.question)
         ? { scope, question: snapshot.draft.question } : undefined);
+    const stopWriter = writer?.subscribe(publish);
     scheduleExpiry();
     publish();
     return () => {
       stopWidgetDraft?.();
+      stopWriter?.();
       unsubscribe();
       window.removeEventListener('focus', revalidate);
       window.removeEventListener('pageshow', revalidate);
@@ -516,7 +555,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
   }, [admission, accountId, destination, hydrated, isAuthenticated, listingId, owner]);
 
   const { snapshot, draft, writeFailed, unsavedTurn, sellerChoice, restoredQuestion, sellerPending, sellerUnconfirmed,
-    sellerConflict, sellerError, inquiryId } = view;
+    sellerConflict, sellerError, inquiryId, writerBlocked, retryCheckpoint } = view;
   const question = snapshot?.draft.question ?? draft ?? initialInput?.question ?? '';
   const pending = snapshot?.turns.at(-1)?.result.kind === 'pending';
   const sellerButton = (text: string, ordinal?: number, sourceRevision?: number) => {
@@ -526,7 +565,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
     const tooLong = sellerQuestionTooLong(snapshot, text);
     return <>{tooLong && <p className="mt-2 text-sm">{copy.sellerTooLong}</p>}
       <SellerQuestionButton copy={copy} signedIn={isAuthenticated}
-        disabled={!!(tooLong || sellerPending || sellerUnconfirmed || sellerConflict || inquiryId || pending || unsavedTurn)}
+        disabled={!!(tooLong || sellerPending || sellerUnconfirmed || sellerConflict || inquiryId || pending || unsavedTurn || writerBlocked)}
         onClick={() => {
           const currentControls = controls.current;
           if (!currentControls || currentControls.admission !== admission) return;
@@ -574,12 +613,15 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
         <button type="button" disabled={returnHold.canceling} onClick={returnHold.cancel} className="min-h-11 underline">
           {copy.cancel}
         </button>
+        {returnHold.retryDeparture && <button type="button" onClick={returnHold.retryDeparture} className="ml-3 min-h-11 underline">
+          Retry sign-in navigation
+        </button>}
       </div>}
       {!returnHold && !snapshot && (!initialEditable || initialInput) && <p role="status" className="mb-3 text-sm text-gray-700">
         {initialInput?.pending ? 'Opening Listing Q&A…' : 'Listing Q&A is unavailable for this session.'}
       </p>}
       <textarea aria-label="Your question" autoComplete="off" rows={3} value={question}
-        readOnly={!snapshot && !initialEditable}
+        readOnly={writerBlocked || (!snapshot && !initialEditable)}
         onChange={(event) => {
           const current = controls.current;
           if (current && current.admission === admission) current.accept({ type: 'edit-question', question: event.target.value });
@@ -589,7 +631,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
         className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#3F51B5]"
       />
       {snapshot && (
-        <button type="button" disabled={pending || !question.trim()} onClick={() => controls.current?.ask(locale)}
+        <button type="button" disabled={writerBlocked || pending || !question.trim()} onClick={() => controls.current?.ask(locale)}
           className="mt-3 w-full rounded-lg bg-[#3F51B5] px-4 py-2.5 text-sm font-medium text-white disabled:opacity-50">
           Ask allAI
         </button>
@@ -625,6 +667,9 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
         <Link href={`/dashboard/inquiries/${encodeURIComponent(inquiryId)}`} className="underline">{copy.viewInquiry}</Link>
       </p>}
       {writeFailed && <p role="alert" className="mt-2 text-sm text-gray-700">Your last change could not be saved.</p>}
+      {writerBlocked && retryCheckpoint && <button type="button" onClick={retryCheckpoint} className="min-h-11 underline">
+        Retry checkpoint confirmation
+      </button>}
       {unsavedTurn && (
         <div className="mt-2 flex gap-3 text-sm text-[#3F51B5]">
           <button type="button" onClick={() => controls.current?.retry(false)}>Retry saving result</button>

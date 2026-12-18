@@ -3,7 +3,7 @@
 import {
   authSessionOwner, authSessionOwnerSignalAvailable, installAuthSessionOwnerSignals, subscribeAuthSessionOwner,
 } from '@/lib/auth-session-owner';
-import { useAuthStore } from '@/store/auth';
+import { authSessionIdentity, useAuthStore } from '@/store/auth';
 import { scopeMatches } from './checkpoint';
 import type { ListingScope } from './listing';
 import {
@@ -11,6 +11,7 @@ import {
   type ListingAdmissionOrigin, type ListingAdmissionProvider, type ListingAdmissionResource,
 } from './listing-admission';
 import type { ListingInitialGrant, ListingReturnOperation } from './listing-admission-http';
+import { createListingCheckpointWriters, type ListingCheckpointOwner } from './listing-checkpoint-writer';
 
 type ListingDocumentAction =
   | { action: 'start' }
@@ -26,6 +27,8 @@ export type ListingDocumentDependencies = Required<Pick<HttpListingAdmissionDepe
   decide: (request: ListingDocumentDecision) => 'active' | 'revoked' | undefined;
   /** Notify synchronously before an old decision can be observed again. Includes loss as well as recovery. */
   subscribe: (invalidate: () => void) => () => void;
+  /** Independent, dormant owner. A readback decision supplies no writer lease. */
+  checkpointOwner?: ListingCheckpointOwner;
 };
 
 const owners = new WeakMap<Document, ListingAdmissionProvider>();
@@ -48,14 +51,17 @@ export function createMarketplaceListingDocumentOwner(document: Document, deps: 
     return resources.size === 1 ? resources.values().next().value : undefined;
   }
 
-  function matches(origin: ListingAdmissionOrigin) {
+  function matches(origin: ListingAdmissionOrigin, accountId: string | null = null) {
     const resource = currentResource();
+    const auth = useAuthStore.getState();
     return !disposed && !!authority?.unsubscribe && authSessionOwnerSignalAvailable() && win?.document === document
       && origin.document === document && win.location.origin === deps.deployment.marketplaceOrigin
       && pathname === origin.destination && win.location.pathname === pathname
       && resource?.listingId === origin.listingId
       && resource.destination === origin.destination && origin.authOwner === authSessionOwner()
-      && settledAnonymousListingOwner(useAuthStore.getState());
+      && (accountId === null ? settledAnonymousListingOwner(auth)
+        : auth.hydrated && !auth.isLoading && auth.isAuthenticated && !auth.pendingTwoFactor
+          && authSessionIdentity(auth) === accountId);
   }
 
   function decide(origin: ListingAdmissionOrigin, request: ListingDocumentAction) {
@@ -119,10 +125,39 @@ export function createMarketplaceListingDocumentOwner(document: Document, deps: 
     };
   }
 
+  const openWriter = deps.checkpointOwner && createListingCheckpointWriters(deps.checkpointOwner, () => win!.crypto.randomUUID());
   const provider = createHttpListingAdmissionProvider(document, {
     deployment: deps.deployment,
-    marketplaceOwner: { bindResource },
-    canStart: origin => decide(origin, { action: 'start' }) === 'active',
+    marketplaceOwner: {
+      bindResource,
+      checkpointWriter(authOwner, scope, accountId, revision, current) {
+        if (!openWriter) return;
+        const origin = { document, authOwner, listingId: scope.resourceId, destination: scope.destination };
+        const visit = routeVisit;
+        return openWriter(Object.freeze({ ...origin, routeVisit: visit, scope: Object.freeze({ ...scope }), accountId }), revision,
+          () => routeVisit === visit && document.visibilityState === 'visible' && matches(origin, accountId)
+            && !revoked.some(previous => scopeMatches(previous, scope)) && current(), () => version);
+      },
+      async resolveNavigation(origin, scope, event, signal) {
+        const resolve = deps.checkpointOwner?.resolveNavigation;
+        const before = version;
+        const current = () => !signal.aborted && before === version && document.visibilityState === 'visible'
+          && matches(origin) && !revoked.some(previous => scopeMatches(previous, scope));
+        if (!resolve || !current()) return false;
+        const context = Object.freeze({ ...origin, routeVisit, scope: Object.freeze({ ...scope }), accountId: null });
+        let abort: (() => void) | undefined;
+        try {
+          const interrupted = new Promise<undefined>(done => {
+            abort = () => done(undefined);
+            signal.addEventListener('abort', abort, { once: true });
+          });
+          const result = await Promise.race([resolve(context, event, signal), interrupted]);
+          return current() && (result === 'applied' || result === 'stale' || result === 'never-sent');
+        } catch { return false; }
+        finally { if (abort) signal.removeEventListener('abort', abort); }
+      },
+    },
+    canStart: origin => !!openWriter && decide(origin, { action: 'start' }) === 'active',
     canRestore: (origin, scope) => decide(origin, { action: 'restore', scope }) === 'active',
     isCurrent(origin, { credential: _credential, ...grant }) {
       return decide(origin, { action: 'current', scope: grant.scope, grant }) === 'active';
@@ -165,6 +200,9 @@ export function createMarketplaceListingDocumentOwner(document: Document, deps: 
     if (settledAnonymousListingOwner(auth) === settledAnonymousListingOwner(previous)
       && auth.isAuthenticated === previous.isAuthenticated && auth.user?.id === previous.user?.id
       && Boolean(auth.token) === Boolean(previous.token) && auth.pendingTwoFactor === previous.pendingTwoFactor) return;
+    if (auth.isAuthenticated !== previous.isAuthenticated || authSessionIdentity(auth) !== authSessionIdentity(previous)) {
+      routeVisit = Symbol();
+    }
     invalidate();
     observeMountedResource();
   });

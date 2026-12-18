@@ -18,10 +18,12 @@ import { LISTING_RETURN_JOURNAL } from '@/lib/continuity/listing-return-journal'
 import { createMarketplaceListingDocumentOwner, type ListingDocumentDecision } from '@/lib/continuity/listing-document-owner';
 import type { ListingReturnOperation } from '@/lib/continuity/listing-admission-http';
 import type { ListingAdmission, ListingReturnIntent } from '@/lib/continuity/listing';
+import { createListingCheckpointWriters, type ListingCheckpointOwner } from '@/lib/continuity/listing-checkpoint-writer';
 import { anonymousAllAIResources } from '@/lib/i18n/anonymous-allai';
 import { useAuthStore } from '@/store/auth';
 import type { User } from '@/types';
 import type { ListingReturnAdapter } from './ListingReturnBoundary';
+import SealedListingQuestions from './SealedListingQuestions';
 import { SupportPrivateBoundary } from './SupportPrivateBoundary';
 
 const router = vi.hoisted(() => ({ replace: vi.fn(), link: vi.fn(), push: vi.fn() }));
@@ -280,7 +282,7 @@ it('admits only on the first edit and retains it through StrictMode and a widget
   }
 });
 
-function httpListing({ withReturnAuthority = true, withDocumentOwner = false } = {}) {
+function httpListing({ withReturnAuthority = true, withDocumentOwner = false, withCheckpointOwner = true } = {}) {
   const f = fixture();
   const listingId = '01234567-aaaa-bbbb-cccc-0123456789ab';
   const apiOrigin = 'https://api.example.test';
@@ -339,6 +341,15 @@ function httpListing({ withReturnAuthority = true, withDocumentOwner = false } =
   });
   const documents: EventTarget[] = [];
   const authorityListeners = new Set<() => void>();
+  const leases = new Map<symbol, object>();
+  const writerEnabled = new Set<Document>();
+  const authorizeWriter = vi.fn<ListingCheckpointOwner['authorize']>(context => {
+    if (!writerEnabled.has(context.document)) return;
+    if (!leases.has(context.routeVisit)) leases.set(context.routeVisit, {});
+    return leases.get(context.routeVisit);
+  });
+  const report = vi.fn<ListingCheckpointOwner['report']>(async () => 'applied');
+  const resolveNavigation = vi.fn<NonNullable<ListingCheckpointOwner['resolveNavigation']>>(async () => 'applied');
   const authority = new Map<ListingDocumentDecision['action'], 'active' | 'revoked'>([
     ['start', 'active'], ['restore', 'active'], ['current', 'active'],
   ]);
@@ -373,6 +384,7 @@ function httpListing({ withReturnAuthority = true, withDocumentOwner = false } =
     } };
     const provider = withDocumentOwner ? createMarketplaceListingDocumentOwner(current, {
       deployment, abandon, abandonBootstrap: abandonedBootstrap, decide: decisions,
+      checkpointOwner: withCheckpointOwner ? { authorize: authorizeWriter, report, resolveNavigation } : undefined,
       subscribe(listener) {
         authorityListeners.add(listener);
         return () => { authorityListeners.delete(listener); };
@@ -390,6 +402,7 @@ function httpListing({ withReturnAuthority = true, withDocumentOwner = false } =
     return { win, current, provider, invalidate: () => invalidate() };
   };
   const original = makeDocument();
+  writerEnabled.add(original.current);
   const listing = ({ provider }: ReturnType<typeof makeDocument>, resourceId = listingId) => <StrictMode>
     <SupportPrivateBoundary listingReturnAdapter={f.adapter} listingAdmissionProvider={provider}>
       {location.pathname === '/login' ? <LoginForm />
@@ -411,9 +424,9 @@ function httpListing({ withReturnAuthority = true, withDocumentOwner = false } =
   async function close() {
     for (const win of documents) await lifecycle('pagehide', win);
   }
-  function snapshot() {
+  function snapshot(accountId: string | null = null) {
     const opened = openCheckpoint({
-      scope, storage: sessionStorage, now: serverTime, authorization: () => authorization,
+      scope, storage: sessionStorage, now: serverTime, authorization: () => ({ ...authorization, accountId }),
     }, 'restore', authorization.credential, Uint8Array.from(key));
     if (opened.status !== 'ready') throw new Error('Expected a sealed HTTP checkpoint');
     try {
@@ -424,7 +437,7 @@ function httpListing({ withReturnAuthority = true, withDocumentOwner = false } =
   }
   return { f, original, makeDocument, listing, admit, ask, close, response, restore, held, endpoints, turns,
     abandon, abandonedBootstrap, scope, authorization, apiOrigin, snapshot, returnRequests, receipt, returnAuthority,
-    authorityListeners, clock, decisions, setAuthority, fetcher, listingId,
+    authorityListeners, clock, decisions, setAuthority, fetcher, listingId, writerEnabled, authorizeWriter, report, resolveNavigation,
     setCutoff: (cutoff: number) => { expiresAt = cutoff; },
     setFloor: (revision: number) => { minimumRevision = revision; } };
 }
@@ -468,7 +481,657 @@ async function chooseHttpReturn(entry: 'login' | 'register') {
   await act(async () => fireEvent.click(screen.getByRole('button', { name: entry === 'login' ? copy.sellerSignIn : copy.sellerSignUp })));
 }
 
+describe('sealed listing interruption disclosure', () => {
+  it.each([
+    ...(['open', 'replacement', 'retry'] as const).flatMap(during =>
+      (['expiry', 'revocation', 'clock uncertainty', 'revision displacement'] as const).map(fault => ({ during, fault }))),
+    ...(['opening copy without writer', 'retry copy after failed write'] as const).flatMap(during =>
+      (['expiry', 'authority unavailable'] as const).map(fault => ({ during, fault }))),
+  ])('withholds the draft and transcript on $fault during $during', async ({ during, fault }) => {
+      const { start } = fixture();
+      const { options, credential, key } = start;
+      const checkpoint = openCheckpoint(options, 'start', credential, key);
+      if (checkpoint.status !== 'ready') throw new Error('Expected fixture checkpoint');
+      expect(checkpoint.checkpoint.accept({ type: 'edit-question', question: first }).status).toBe('accepted');
+      expect(checkpoint.checkpoint.accept({ type: 'begin-turn', protectUntilTerminal: true }).status).toBe('accepted');
+      expect(checkpoint.checkpoint.accept({ type: 'edit-question', question: independent }).status).toBe('accepted');
+      checkpoint.checkpoint.release();
+      const grant = options.authorization(options.scope, credential);
+      if (grant.status !== 'active') throw new Error('Expected fixture grant');
+      let decision: ReturnType<CheckpointOptions['authorization']> = grant;
+      let time: number | undefined = grant.startedAt;
+      const displace = () => {
+        switch (fault) {
+          case 'expiry': time = grant.expiresAt; break;
+          case 'authority unavailable': decision = { status: 'unavailable' }; break;
+          case 'revocation': decision = { status: 'revoked' }; break;
+          case 'clock uncertainty': time = undefined; break;
+          case 'revision displacement': decision = { ...grant, minimumRevision: 5 }; break;
+        }
+      };
+      const retrying = during === 'retry' || during === 'retry copy after failed write';
+      let failWrite = retrying;
+      let retryStarted = false;
+      const clone = globalThis.structuredClone;
+      const copyAndDisplace = vi.fn((value: unknown) => {
+        const copy = clone(value);
+        displace();
+        return copy;
+      });
+      const storage = {
+        ...options.storage,
+        setItem(slot: string, value: string) {
+          if (during === 'retry copy after failed write' && retryStarted) {
+            vi.spyOn(globalThis, 'structuredClone').mockImplementationOnce(copyAndDisplace);
+          }
+          if (failWrite) throw new Error('Synthetic storage failure');
+          options.storage.setItem(slot, value);
+          if (during !== 'open') displace();
+        },
+        removeItem(slot: string) {
+          if (copyAndDisplace.mock.calls.length) throw new Error('Synthetic cleanup failure');
+          options.storage.removeItem(slot);
+        },
+      };
+      const lease = {};
+      const openWriter = createListingCheckpointWriters({
+        authorize: () => lease, report: async () => 'applied',
+      }, () => 'synthetic-owner-event');
+      const admission: ListingAdmission = {
+        ...start, operation: 'restore',
+        options: { ...options, storage, authorization: () => decision, authorizationTime: () => time },
+        checkpointWriter(revision) {
+          if (during === 'open') displace();
+          const writer = openWriter({
+            document, authOwner: start.authOwner, listingId: options.scope.resourceId,
+            destination, routeVisit: Symbol(), scope: options.scope, accountId: null,
+          }, revision, () => true, () => 0);
+          if (writer && during === 'opening copy without writer') {
+            return { ...writer, canSeal() {
+              vi.spyOn(globalThis, 'structuredClone').mockImplementationOnce(copyAndDisplace);
+              return false;
+            } };
+          }
+          return writer;
+        },
+      };
+      const view = render(<SealedListingQuestions admission={admission} listingId={options.scope.resourceId} listingSlug="alpha" />);
+      if (retrying) {
+        expect(question()).toBe(independent);
+        expect(screen.getByText(first)).toBeTruthy();
+        expect(screen.getByText('allAI did not finish answering this question.')).toBeTruthy();
+        expect(screen.getByRole<HTMLTextAreaElement>('textbox').readOnly).toBe(true);
+        if (during === 'retry') failWrite = false;
+        retryStarted = true;
+        await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Retry checkpoint confirmation' })));
+      }
+      if (during === 'opening copy without writer' || during === 'retry copy after failed write') {
+        expect(copyAndDisplace).toHaveBeenCalledOnce();
+        expect(copyAndDisplace.mock.calls[0][0]).toMatchObject({
+          draft: { question: independent }, turns: [{ result: { kind: 'interrupted' } }],
+        });
+      }
+      expect(question()).toBe('');
+      expect(screen.queryByText(first)).toBeNull();
+      expect(screen.queryByRole('button', { name: 'Retry checkpoint confirmation' })).toBeNull();
+      view.unmount();
+    });
+});
+
 describe('marketplace document owner and HTTP admission', () => {
+  it('denies fresh admission when the checkpoint owner dependency is absent', async () => {
+    const h = httpListing({ withDocumentOwner: true, withCheckpointOwner: false });
+    try {
+      render(h.listing(h.original));
+      expect((await screen.findByRole<HTMLTextAreaElement>('textbox')).readOnly).toBe(true);
+      await act(async () => edit(first));
+      expect(h.endpoints()).toEqual([]);
+      expect(h.report).not.toHaveBeenCalled();
+    } finally { await h.close(); }
+  });
+
+  it('seals rapid input synchronously and reconciles the exact immutable edit before publishing its successor', async () => {
+    const h = httpListing({ withDocumentOwner: true });
+    const acknowledgement = deferred<'unavailable'>();
+    const recovery = deferred<'pending'>();
+    try {
+      await h.admit();
+      await act(async () => {});
+      h.report.mockClear();
+      h.report.mockImplementationOnce(async () => acknowledgement.promise);
+      h.report.mockImplementationOnce(async () => recovery.promise);
+      const rapid = '  Final e\u0301dit  🦉\n with whitespace  ';
+      await act(async () => {
+        edit(selected);
+        edit(rapid);
+        expect(h.snapshot()).toMatchObject({ revision: 3, draft: { question: rapid } });
+      });
+      expect(h.report).toHaveBeenCalledTimes(1);
+      const [context, lease, event] = h.report.mock.calls[0];
+      expect(context).toMatchObject({ document: h.original.current, scope: h.scope, accountId: null });
+      expect(event).toEqual({ type: 'seal', id: expect.any(String), kind: 'edit', previousRevision: 1, revision: 2 });
+      expect(Object.isFrozen(event)).toBe(true);
+      await act(async () => acknowledgement.resolve('unavailable'));
+      expect(screen.getByRole<HTMLTextAreaElement>('textbox').readOnly).toBe(true);
+      edit(independent);
+      expect(h.snapshot().draft.question).toBe(rapid);
+      expect(h.report.mock.calls[1]).toEqual([context, lease, event, true]);
+      await h.ask();
+      expect(h.turns()).toHaveLength(0);
+      expect(h.returnRequests).toEqual([]);
+      await act(async () => recovery.resolve('pending'));
+      expect(h.report.mock.calls[2][2]).toBe(event);
+      expect(h.report.mock.calls[2][3]).toBe(false);
+      expect(h.report.mock.calls[3][2]).toMatchObject({ previousRevision: 2, revision: 3 });
+      expect(question()).toBe(rapid);
+      expect(screen.getByRole<HTMLTextAreaElement>('textbox').readOnly).toBe(false);
+    } finally { await h.close(); }
+  });
+
+  it('reports the pending turn before dispatch and the terminal outcome after local replacement', async () => {
+    const h = httpListing({ withDocumentOwner: true });
+    const pending = deferred<'applied'>();
+    const stream = questionStream();
+    try {
+      await h.admit();
+      await act(async () => {});
+      h.report.mockClear();
+      h.report.mockImplementationOnce(async (_context, _lease, event) => {
+        expect(event).toMatchObject({ kind: 'pending-turn', ordinal: 1, previousRevision: 1, revision: 2 });
+        expect(h.snapshot().revision).toBe(2);
+        return pending.promise;
+      });
+      h.held.set('stream', Promise.resolve(h.response('stream', stream.body)));
+      await h.ask();
+      expect(h.turns()).toHaveLength(0);
+      await act(async () => pending.resolve('applied'));
+      expect(h.turns()).toHaveLength(1);
+      const turnId = new Headers(h.turns()[0][1]?.headers).get('Idempotency-Key');
+      expect(h.report.mock.calls[0][2]).toMatchObject({ turnId: expect.any(String) });
+      expect(h.report.mock.calls[0][2]).toMatchObject({ turnId });
+      await act(async () => edit(independent));
+      expect(h.report).toHaveBeenCalledTimes(1);
+      h.setAuthority('prepare', 'active', false);
+      const { provider } = h.original;
+      const launch = vi.fn();
+      expect(provider.navigateReturn?.(provider.snapshot().admission!, {
+        scope: h.scope, revision: 3, selection: { kind: 'draft', draftRevision: 3 },
+      }, 'login', launch)).toBe(false);
+      expect(h.returnRequests).toEqual([]);
+      expect(launch).not.toHaveBeenCalled();
+      await act(async () => {
+        stream.chunk(stream.answer('Synthetic public answer'));
+        stream.chunk(stream.frame('done', { outcome: 'answer' }));
+        stream.close();
+      });
+      expect(h.snapshot()).toMatchObject({ revision: 4, draft: { question: independent },
+        turns: [{ result: { kind: 'answered', answer: 'Synthetic public answer' } }] });
+      expect(h.report.mock.calls.map(call => call[2])).toMatchObject([
+        { kind: 'pending-turn', previousRevision: 1, revision: 2, ordinal: 1 },
+        { kind: 'edit', previousRevision: 2, revision: 3 },
+        { kind: 'terminal-turn', previousRevision: 3, revision: 4, ordinal: 1, turnId },
+      ]);
+    } finally { await h.close(); }
+  });
+
+  it('keeps failure and clone readback out of the writer, then seals recovery for an authorized successor', async () => {
+    const h = httpListing({ withDocumentOwner: true });
+    const stream = deferred<Response>();
+    try {
+      const view = await h.admit();
+      await act(async () => {});
+      h.report.mockClear();
+      const set = Storage.prototype.setItem;
+      const fail = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, key, value) {
+        if (key === 'ai-market:continuity:' + h.scope.flowId) throw new Error('Storage quota');
+        set.call(this, key, value);
+      });
+      await act(async () => edit(independent));
+      expect(h.report).not.toHaveBeenCalled();
+      expect(h.snapshot()).toMatchObject({ revision: 1, draft: { question: first } });
+      fail.mockRestore();
+      h.held.set('stream', stream.promise);
+      await h.ask();
+      const slot = 'ai-market:continuity:' + h.scope.flowId;
+      const sealed = sessionStorage.getItem(slot);
+      await lifecycle('pagehide', h.original.win);
+      view.unmount();
+      h.report.mockClear();
+      const clone = h.makeDocument();
+      const replacement = await act(async () => render(h.listing(clone)));
+      expect(screen.getByRole<HTMLTextAreaElement>('textbox').readOnly).toBe(true);
+      expect(screen.getByText('allAI did not finish answering this question.')).toBeTruthy();
+      await h.ask();
+      await act(async () => edit(independent));
+      expect(sessionStorage.getItem(slot)).toBe(sealed);
+      expect(h.report).not.toHaveBeenCalled();
+      expect(h.turns()).toHaveLength(1);
+      expect(h.returnRequests).toEqual([]);
+      replacement.unmount();
+      const successor = h.makeDocument();
+      h.writerEnabled.add(successor.current);
+      await act(async () => render(h.listing(successor)));
+      expect(h.report).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ document: successor.current }),
+        expect.anything(), expect.objectContaining({ kind: 'interrupted-recovery', previousRevision: 2, revision: 3, ordinal: 1 }), false);
+      expect(h.snapshot()).toMatchObject({ revision: 3, turns: [{ result: { kind: 'interrupted' }, privateReply: true }] });
+      expect(sessionStorage.getItem(slot)).not.toBe(sealed);
+      await act(async () => stream.resolve(h.response('stream', { error: 'rate_limited' }, 429)));
+      expect(h.report).toHaveBeenCalledTimes(1);
+      expect(writes.createInquiry).not.toHaveBeenCalled();
+    } finally { await h.close(); }
+  });
+
+  it('keeps queued edits with the withdrawn writer and leaves clone Retry disarmed until authorized replacement', async () => {
+    const h = httpListing({ withDocumentOwner: true });
+    const oldAcknowledgement = deferred<'applied'>();
+    try {
+      const view = await h.admit();
+      h.report.mockClear();
+      h.report.mockImplementationOnce(async () => oldAcknowledgement.promise);
+      await act(async () => {
+        edit(selected);
+        edit(independent);
+      });
+      expect(h.report.mock.calls[0][2]).toMatchObject({ kind: 'edit', previousRevision: 1, revision: 2 });
+      const previous = h.original.provider.snapshot().admission!;
+      await lifecycle('pagehide', h.original.win);
+      view.unmount();
+      const successor = h.makeDocument();
+      await act(async () => { render(h.listing(successor)); });
+      expect(question()).toBe(independent);
+      expect(screen.queryByRole('button', { name: 'Retry checkpoint confirmation' })).toBeNull();
+      await act(async () => edit(first));
+      expect(h.snapshot()).toMatchObject({ revision: 3, draft: { question: independent } });
+      expect(previous.checkpointWriter?.(3)).toBeUndefined();
+      await act(async () => oldAcknowledgement.resolve('applied'));
+      expect(h.report).toHaveBeenCalledTimes(1);
+
+      h.setFloor(3);
+      h.writerEnabled.add(successor.current);
+      await act(async () => h.setAuthority('current', 'active'));
+      await act(async () => edit(first));
+      expect(h.report.mock.calls[1]).toMatchObject([expect.objectContaining({ document: successor.current }),
+        expect.anything(), { kind: 'edit', previousRevision: 3, revision: 4 }, false]);
+      expect(h.report).toHaveBeenCalledTimes(2);
+      expect(h.snapshot()).toMatchObject({ revision: 4, draft: { question: first } });
+    } finally { await h.close(); }
+  });
+
+  it.each(['reconcile', 'withdraw'] as const)('requires exact owner departure and fences its reply on %s', async mode => {
+    const h = httpListing({ withDocumentOwner: true });
+    const departure = deferred<'applied'>();
+    try {
+      await h.admit();
+      await act(async () => {});
+      h.setAuthority('prepare', 'active', false);
+      h.report.mockClear();
+      if (mode === 'reconcile') h.report.mockResolvedValueOnce('unavailable');
+      h.report.mockImplementationOnce(async () => departure.promise);
+      await chooseHttpReturn('login');
+      expect(h.returnRequests).toHaveLength(1);
+      expect(h.report.mock.calls[0][2]).toMatchObject({ type: 'navigation', operation: h.returnRequests[0].operation });
+      expect(router.push).not.toHaveBeenCalled();
+      if (mode === 'withdraw') {
+        await act(async () => h.setAuthority('prepare', 'revoked'));
+      } else {
+        expect(h.report.mock.calls[1][2]).toBe(h.report.mock.calls[0][2]);
+        expect(h.report.mock.calls[1][3]).toBe(true);
+      }
+      await act(async () => departure.resolve('applied'));
+      if (mode === 'reconcile') expect(router.push).toHaveBeenCalledExactlyOnceWith(authURL);
+      else expect(router.push).not.toHaveBeenCalled();
+      expect(writes.createInquiry).not.toHaveBeenCalled();
+    } finally { await h.close(); }
+  });
+
+  it('disarms an in-flight departure on Cancel and uses read-only recovery before cancellation', async () => {
+    const h = httpListing({ withDocumentOwner: true });
+    const departure = deferred<'applied'>();
+    try {
+      await h.admit();
+      await act(async () => {});
+      h.setAuthority('prepare', 'active', false);
+      h.setAuthority('cancel', 'active', false);
+      h.report.mockClear();
+      h.report.mockImplementationOnce(async () => departure.promise);
+      h.resolveNavigation.mockResolvedValueOnce('pending').mockResolvedValueOnce('applied');
+      await chooseHttpReturn('register');
+      await act(async () => fireEvent.click(screen.getByRole('button', { name: copy.cancel })));
+      expect(h.returnRequests.map(request => request.endpoint)).toEqual(['prepare']);
+      expect(router.push).not.toHaveBeenCalled();
+      expect(h.resolveNavigation.mock.calls[0][1]).toEqual(h.report.mock.calls[0][2]);
+      expect(h.returnRequests.map(request => request.endpoint)).toEqual(['prepare']);
+      await act(async () => fireEvent.click(screen.getByRole('button', { name: copy.cancel })));
+      expect(h.resolveNavigation.mock.calls[1][1]).toEqual(h.report.mock.calls[0][2]);
+      expect(h.returnRequests.map(request => request.endpoint)).toEqual(['prepare', 'cancel']);
+      expect(router.push).not.toHaveBeenCalled();
+      expect(question()).toBe(first);
+      await act(async () => edit(independent));
+      expect(h.report.mock.calls[1][2]).toMatchObject({ kind: 'edit', previousRevision: 1, revision: 2 });
+      await act(async () => departure.resolve('applied'));
+      expect(h.report).toHaveBeenCalledTimes(2);
+      expect(question()).toBe(independent);
+      expect(router.push).not.toHaveBeenCalled();
+    } finally { await h.close(); }
+  });
+
+  it.each((['focus', 'hide', 'invalidation', 'reload'] as const).flatMap(withdrawal =>
+    (['unknown', 'pending', 'unavailable', 'denied', 'applied', 'stale', 'never-sent'] as const)
+      .map(result => ({ withdrawal, result }))))('resolves $result using the original navigation identity after $withdrawal', async ({
+    withdrawal, result,
+  }) => {
+    const h = httpListing({ withDocumentOwner: true });
+    const departure = deferred<'applied'>();
+    const resolution = deferred<typeof result>();
+    try {
+      const view = await h.admit();
+      h.setAuthority('prepare', 'active', false);
+      h.setAuthority('cancel', 'active', false);
+      h.report.mockClear();
+      h.report.mockImplementationOnce(async () => departure.promise);
+      h.resolveNavigation.mockImplementationOnce(async () => resolution.promise);
+      await chooseHttpReturn('register');
+      const [, , event] = h.report.mock.calls[0];
+      const journal = sessionStorage.getItem(LISTING_RETURN_JOURNAL);
+      expect(journal).not.toContain(first);
+      expect(journal).not.toContain(h.authorization.credential);
+      h.setAuthority('restore', undefined, false);
+      let owner = h.original;
+      if (withdrawal === 'reload') {
+        await lifecycle('pagehide', owner.win);
+        view.unmount();
+        owner = h.makeDocument();
+        await act(async () => { render(h.listing(owner)); });
+      } else if (withdrawal === 'hide') {
+        const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+        await lifecycle('visibilitychange', owner.current);
+        expect(h.resolveNavigation).not.toHaveBeenCalled();
+        visibility.mockReturnValue('visible');
+        await lifecycle('visibilitychange', owner.current);
+      } else if (withdrawal === 'focus') {
+        await lifecycle('focus', owner.win);
+      } else {
+        await act(async () => h.setAuthority('current'));
+      }
+
+      expect(h.resolveNavigation).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ document: owner.current, scope: h.scope }), event, expect.any(AbortSignal));
+      expect(h.returnRequests.map(request => request.endpoint)).toEqual(['prepare']);
+      expect(h.endpoints()).not.toContain('restore');
+      expect(question()).toBe('');
+      expect(screen.queryByRole('button', { name: 'Retry sign-in navigation' })).toBeNull();
+      await act(async () => resolution.resolve(result));
+      if (result === 'unknown' || result === 'pending' || result === 'unavailable' || result === 'denied') {
+        expect(sessionStorage.getItem(LISTING_RETURN_JOURNAL)).toBe(journal);
+        expect(h.returnRequests.map(request => request.endpoint)).toEqual(['prepare']);
+        expect(question()).toBe('');
+        h.resolveNavigation.mockResolvedValueOnce('applied');
+        await act(async () => fireEvent.click(screen.getByRole('button', { name: copy.cancel })));
+        expect(h.resolveNavigation.mock.calls[1][1]).toEqual(event);
+      }
+      expect(h.returnRequests.map(request => request.endpoint)).toEqual(['prepare', 'cancel']);
+      expect(h.returnRequests[1].operation).toEqual(h.returnRequests[0].operation);
+      expect(h.endpoints()).not.toContain('restore');
+      expect(question()).toBe('');
+      await act(async () => departure.resolve('applied'));
+      expect(router.push).not.toHaveBeenCalled();
+
+      h.setAuthority('current', 'active', false);
+      await act(async () => h.setAuthority('restore', 'active'));
+      expect(question()).toBe(first);
+      expect(h.report).toHaveBeenCalledTimes(1);
+      expect(h.turns()).toHaveLength(0);
+      if (withdrawal === 'reload') {
+        await act(async () => edit(independent));
+        expect(question()).toBe(first);
+      }
+    } finally { await h.close(); }
+  });
+
+  it('requires proof before canceling a managed prepare with no acknowledged attempt ID', async () => {
+    const h = httpListing({ withDocumentOwner: true });
+    const prepare = deferred<Response>();
+    try {
+      const view = await h.admit();
+      h.setAuthority('prepare', 'active', false);
+      h.setAuthority('cancel', 'active', false);
+      h.held.set('prepare', prepare.promise);
+      h.resolveNavigation.mockResolvedValueOnce('unknown').mockResolvedValueOnce('never-sent');
+      await chooseHttpReturn('login');
+      await lifecycle('pagehide', h.original.win);
+      await reloadHttpListing(h, view);
+      expect(h.resolveNavigation.mock.calls[0][1]).toEqual({
+        type: 'navigation', operation: h.returnRequests[0].operation, attemptId: null,
+      });
+      expect(h.returnRequests.map(request => request.endpoint)).toEqual(['prepare']);
+      expect(question()).toBe('');
+      await act(async () => fireEvent.click(screen.getByRole('button', { name: copy.cancel })));
+      expect(h.returnRequests.map(request => request.endpoint)).toEqual(['prepare', 'cancel']);
+      expect(question()).toBe(first);
+      await act(async () => prepare.resolve(h.receipt('prepare')));
+      expect(router.push).not.toHaveBeenCalled();
+    } finally { await h.close(); }
+  });
+
+  it.each([
+    { phase: 'prepared', resume: 'focus' },
+    { phase: 'prepared', resume: 'visibility' },
+    { phase: 'prepared', resume: 'reload' },
+    { phase: 'canceled', resume: 'authority' },
+    { phase: 'canceled', resume: 'reload' },
+    { phase: 'canceled', resume: 'Cancel' },
+  ] as const)('recovers a durable $phase record after a lost acknowledgement on $resume', async ({ phase, resume }) => {
+    const h = httpListing({ withDocumentOwner: true });
+    const departure = deferred<'applied'>();
+    try {
+      const view = await h.admit();
+      h.setAuthority('prepare', 'active', false);
+      h.setAuthority('cancel', 'active', false);
+      h.report.mockClear();
+      h.report.mockImplementationOnce(async () => departure.promise);
+      const get = Storage.prototype.getItem;
+      const set = Storage.prototype.setItem;
+      let written: string | undefined;
+      let loseAcknowledgement = false;
+      const lost = vi.fn();
+      vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, name, value) {
+        set.call(this, name, value);
+        if (name === LISTING_RETURN_JOURNAL && JSON.parse(value).phase === phase) {
+          written = value;
+          loseAcknowledgement = true;
+        }
+      });
+      vi.spyOn(Storage.prototype, 'getItem').mockImplementation(function (this: Storage, name) {
+        if (name === LISTING_RETURN_JOURNAL && loseAcknowledgement) {
+          loseAcknowledgement = false;
+          lost();
+          throw new Error('Lost journal acknowledgement');
+        }
+        return get.call(this, name);
+      });
+      await chooseHttpReturn('register');
+      h.setAuthority('restore', undefined, false);
+      const cancel = () => act(async () => fireEvent.click(screen.getByRole('button', { name: copy.cancel })));
+      if (phase === 'canceled') await cancel();
+      else h.resolveNavigation.mockResolvedValueOnce('pending');
+      expect(lost).toHaveBeenCalledOnce();
+      expect(written).toBeDefined();
+      expect(sessionStorage.getItem(LISTING_RETURN_JOURNAL)).toBe(written);
+      expect(question()).toBe('');
+      expect(router.push).not.toHaveBeenCalled();
+
+      if (resume === 'reload') {
+        await lifecycle('pagehide', h.original.win);
+        await reloadHttpListing(h, view);
+      } else if (resume === 'visibility') {
+        const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+        await lifecycle('visibilitychange', h.original.current);
+        expect(h.resolveNavigation).not.toHaveBeenCalled();
+        visibility.mockReturnValue('visible');
+        await lifecycle('visibilitychange', h.original.current);
+      } else if (resume === 'focus') {
+        await lifecycle('focus', h.original.win);
+      } else if (resume === 'Cancel') {
+        await cancel();
+      } else {
+        await act(async () => h.setAuthority('current', 'active'));
+      }
+
+      const event = { type: 'navigation', operation: h.returnRequests[0].operation, attemptId: 'c1'.repeat(32) };
+      expect(h.resolveNavigation).toHaveBeenCalledExactlyOnceWith(expect.anything(), event, expect.any(AbortSignal));
+      if (phase === 'prepared') {
+        expect(h.returnRequests.map(({ endpoint }) => endpoint)).toEqual(['prepare']);
+        expect(h.report).not.toHaveBeenCalled();
+        expect(sessionStorage.getItem(LISTING_RETURN_JOURNAL)).toBe(written);
+        await cancel();
+        expect(h.resolveNavigation.mock.calls[1][1]).toEqual(event);
+      }
+      expect(h.returnRequests.map(({ endpoint }) => endpoint)).toEqual(['prepare', 'cancel']);
+      expect(h.returnRequests[1].init.body).toBe(h.returnRequests[0].init.body);
+      expect(h.endpoints()).not.toContain('restore');
+      expect(question()).toBe('');
+
+      await act(async () => h.setAuthority('restore', 'active'));
+      expect(question()).toBe(first);
+      expect(h.endpoints().filter(value => value === 'restore')).toHaveLength(1);
+      await act(async () => departure.resolve('applied'));
+      expect(router.push).not.toHaveBeenCalled();
+      expect(h.turns()).toHaveLength(0);
+    } finally { await h.close(); }
+  });
+
+  it.each(['predecessor', 'malformed', 'foreign', 'unrelated'] as const)(
+    'keeps a lost prepare acknowledgement fenced while storage is unreachable or contains a %s record', async replacement => {
+      const h = httpListing({ withDocumentOwner: true });
+      try {
+        await h.admit();
+        h.setAuthority('prepare', 'active', false);
+        h.setAuthority('cancel', 'active', false);
+        h.report.mockClear();
+        const get = Storage.prototype.getItem;
+        const set = Storage.prototype.setItem;
+        let unreachable = false;
+        let predecessor: string | null = null;
+        let successor = '';
+        vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, name, value) {
+          if (name === LISTING_RETURN_JOURNAL && JSON.parse(value).phase === 'prepared') {
+            predecessor = get.call(this, name);
+            successor = value;
+            unreachable = true;
+          }
+          set.call(this, name, value);
+        });
+        vi.spyOn(Storage.prototype, 'getItem').mockImplementation(function (this: Storage, name) {
+          if (name === LISTING_RETURN_JOURNAL && unreachable) throw new Error('Journal unreachable');
+          return get.call(this, name);
+        });
+        await chooseHttpReturn('login');
+        await lifecycle('focus', h.original.win);
+        expect(h.resolveNavigation).not.toHaveBeenCalled();
+        expect(h.endpoints()).not.toContain('restore');
+        expect(question()).toBe('');
+        expect(predecessor).toBeTruthy();
+        expect(get.call(sessionStorage, LISTING_RETURN_JOURNAL)).toBe(successor);
+        const prepared = JSON.parse(successor);
+        const replacementRaw = replacement === 'predecessor' ? predecessor!
+          : replacement === 'malformed' ? '{'
+            : replacement === 'foreign' ? JSON.stringify({ ...prepared, scope: { ...h.scope, visitId: 'f'.repeat(64) } })
+              : JSON.stringify({ ...prepared, receipt: { ...prepared.receipt, attemptId: 'd2'.repeat(32) } });
+        set.call(sessionStorage, LISTING_RETURN_JOURNAL, replacementRaw);
+        unreachable = false;
+        h.resolveNavigation.mockResolvedValueOnce('pending');
+        await lifecycle('focus', h.original.win);
+        if (replacement === 'predecessor') {
+          expect(h.resolveNavigation.mock.calls[0][1].attemptId).toBeNull();
+        } else {
+          expect(h.resolveNavigation).not.toHaveBeenCalled();
+          set.call(sessionStorage, LISTING_RETURN_JOURNAL, successor);
+          await lifecycle('focus', h.original.win);
+          expect(h.resolveNavigation.mock.calls[0][1].attemptId).toBe(prepared.receipt.attemptId);
+        }
+        expect(h.returnRequests.map(({ endpoint }) => endpoint)).toEqual(['prepare']);
+        expect(question()).toBe('');
+        await act(async () => fireEvent.click(screen.getByRole('button', { name: copy.cancel })));
+        expect(h.returnRequests.map(({ endpoint }) => endpoint)).toEqual(['prepare', 'cancel']);
+        expect(question()).toBe(first);
+        expect(router.push).not.toHaveBeenCalled();
+      } finally { await h.close(); }
+    },
+  );
+
+  it('discards a resolved navigation when its recovery authority changes in flight', async () => {
+    const h = httpListing({ withDocumentOwner: true });
+    const departure = deferred<'applied'>();
+    const resolution = deferred<'stale'>();
+    try {
+      await h.admit();
+      h.setAuthority('prepare', 'active', false);
+      h.setAuthority('cancel', 'active', false);
+      h.report.mockImplementationOnce(async () => departure.promise);
+      h.resolveNavigation.mockImplementationOnce(async () => resolution.promise);
+      await chooseHttpReturn('login');
+      await lifecycle('focus', h.original.win);
+      const signal = h.resolveNavigation.mock.calls[0][2];
+      await act(async () => h.setAuthority('cancel'));
+      expect(signal.aborted).toBe(true);
+      await act(async () => resolution.resolve('stale'));
+      expect(h.returnRequests.map(request => request.endpoint)).toEqual(['prepare']);
+      h.resolveNavigation.mockResolvedValueOnce('pending');
+      await act(async () => h.setAuthority('cancel', 'active'));
+      expect(h.returnRequests.map(request => request.endpoint)).toEqual(['prepare']);
+      await act(async () => departure.resolve('applied'));
+      expect(router.push).not.toHaveBeenCalled();
+    } finally { await h.close(); }
+  });
+
+  it('uses the owner for account-bound seals on return and discards late authority after an account switch', async () => {
+    const h = httpListing({ withDocumentOwner: true });
+    const late = deferred<'applied'>();
+    try {
+      await h.admit();
+      await act(async () => {});
+      h.report.mockClear();
+      await act(async () => {
+        auth(buyer);
+        const admission: ListingAdmission = {
+          options: {
+            scope: h.scope, storage: sessionStorage, now: () => 101_000,
+            authorization: () => ({ ...h.authorization, accountId: buyer, sessionGeneration: 'authenticated' }),
+          },
+          credential: h.authorization.credential, key: new Uint8Array(32).fill(11), authOwner: authSessionOwner(),
+          operation: 'restore', streamQuestion: h.f.streamQuestion,
+        };
+        h.f.verdict({ status: 'completed', id: 'verified-fixture', method: 'password', accountId: buyer, admission,
+          intent: { scope: h.scope, revision: 1, selection: { kind: 'draft', draftRevision: 1 } } });
+        h.f.invalidation();
+      });
+      expect(h.f.adapter.isCurrent).toHaveBeenCalled();
+      expect(h.authorizeWriter).toHaveBeenCalledWith(expect.objectContaining({ accountId: buyer }), 1);
+      expect(question()).toBe(first);
+      expect(h.report).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ accountId: buyer, scope: h.scope }),
+        expect.anything(), expect.objectContaining({ type: 'seal', previousRevision: 1, revision: 2 }), false);
+      expect(h.snapshot(buyer)).toMatchObject({ accountId: buyer, revision: 2, draft: { question: first } });
+      h.report.mockClear();
+      await h.ask();
+      const pending = h.report.mock.calls[0][2];
+      expect(pending).toMatchObject({ kind: 'pending-turn', turnId: expect.any(String) });
+      expect(h.f.streamQuestion).toHaveBeenCalledExactlyOnceWith(first, 'en', expect.any(AbortSignal), 3,
+        'turnId' in pending ? pending.turnId : undefined);
+      h.report.mockClear();
+      h.report.mockImplementationOnce(async () => late.promise);
+      await act(async () => {
+        edit(selected);
+        edit(independent);
+      });
+      expect(h.snapshot(buyer)).toMatchObject({ revision: 6, draft: { question: independent } });
+      await act(async () => auth('0969faf8-079d-447c-9e83-2827a54aef29'));
+      await act(async () => late.resolve('applied'));
+      expect(h.report).toHaveBeenCalledTimes(1);
+      expect(question()).toBe('');
+      expect(writes.createInquiry).not.toHaveBeenCalled();
+    } finally { await h.close(); }
+  });
+
   it('waits for the mounted listing and settled auth, then rejects a late delivery after an owner change', async () => {
     useAuthStore.setState({ hydrated: false, isLoading: true });
     const h = httpListing({ withDocumentOwner: true });

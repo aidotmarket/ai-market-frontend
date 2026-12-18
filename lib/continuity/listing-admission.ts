@@ -13,6 +13,7 @@ import { bootstrapListingVisit, canonicalUUID, deliverListingCheckpoint, httpsOr
   readListingClock, streamListingQuestion, validListingReturnOperation, type ListingReturnEntry,
   type ListingAdmissionSelector, type ListingInitialGrant, type ListingReadbackFence, type ListingReturnReceipt } from './listing-admission-http';
 import { createListingServerClock, type ListingClockBounds } from './listing-server-clock';
+import { listingNavigationEvent, type ListingCheckpointWriter, type ListingNavigationLookup, type ListingSeal } from './listing-checkpoint-writer';
 
 export type ListingAdmissionResource = Pick<ListingAdmissionSelector, 'listingId' | 'destination'>;
 type Resource = ListingAdmissionResource;
@@ -49,7 +50,8 @@ export type ListingAdmissionDependencies = {
   /** Notify synchronously when owner, resource, grant or clock assurance may change. Return a cleanup function. */
   subscribe: (invalidate: () => void) => () => void;
   /** Source-mapped transport. The owner fences writer generation and revisions on the server. */
-  stream: (origin: Origin, grant: ListingInitialGrant, ...args: Parameters<Stream>) => ReturnType<Stream>;
+  stream: (origin: Origin, grant: ListingInitialGrant, question: Parameters<Stream>[0],
+    locale: Parameters<Stream>[1], signal: AbortSignal, attemptId?: string) => ReturnType<Stream>;
   managedStream?: ListingAdmission['managedStream'];
   /** Reconcile and retire only this original action. Must work when delivery never revealed a grant. */
   abandon: (origin: Origin, selector: ListingAdmissionSelector) => Promise<void>;
@@ -58,7 +60,7 @@ export type ListingAdmissionDependencies = {
 };
 
 type Entry = Readonly<Resource & { question: string; pending: boolean }>;
-type ReturnHold = Resource & { cancel: () => void; canceling: boolean };
+type ReturnHold = Resource & { cancel: () => void; canceling: boolean; retryDeparture?: () => void };
 type View = Readonly<{ admission?: ListingAdmission; entry?: Entry; returnHold?: ReturnHold; closed?: true }>;
 type AuthorityWatch = { unsubscribe?: () => void };
 export const ListingAdmissionInput = createContext<{
@@ -78,6 +80,8 @@ export type ListingAdmissionProvider = {
   observeResource: (resource: Resource) => void;
   bindResource?: (resource: Resource) => () => void;
   dispose: () => void;
+  checkpointWriter?: (authOwner: number, scope: ListingScope, accountId: string | null, revision: number,
+    current: () => boolean) => ListingCheckpointWriter | undefined;
   /** Null means an HTTP return is unavailable. Omission allows the synchronous adapter. */
   navigateReturn?: ((admission: ListingAdmission, intent: ListingReturnIntent, entry: ListingReturnEntry, launch: Launch) => boolean) | null;
 };
@@ -100,7 +104,9 @@ export type HttpListingAdmissionDependencies = Omit<ListingAdmissionDependencies
   /** Independent mutation authority, including for cancellation after document replacement. */
   returnAuthority?: ReturnAuthority;
   /** The marketplace owner synchronously fences mounted resource and auth changes. */
-  marketplaceOwner?: Required<Pick<ListingAdmissionProvider, 'bindResource'>>;
+  marketplaceOwner?: Required<Pick<ListingAdmissionProvider, 'bindResource' | 'checkpointWriter'>> & {
+    resolveNavigation: (origin: Origin, scope: ListingScope, event: ListingNavigationLookup, signal: AbortSignal) => Promise<boolean>;
+  };
 };
 
 /** Dormant HTTP adapter. The caller supplies independent owner and freshness decisions. */
@@ -148,8 +154,9 @@ export function createHttpListingAdmissionProvider(document: Document, deps: Htt
       const restored = await read('restore', fence, credential, signal);
       if (restored?.key) return { grant: restored.grant, key: restored.key };
     },
-    stream(origin, grant, question, locale, signal) {
-      return streamListingQuestion(fetcher, apiOrigin, origin, grant, question, locale, signal, () => win!.crypto.randomUUID());
+    stream(origin, grant, question, locale, signal, attemptId) {
+      return streamListingQuestion(fetcher, apiOrigin, origin, grant, question, locale, signal,
+        () => attemptId ?? win!.crypto.randomUUID());
     },
   }, enabled ? deps.returnAuthority ?? null : null, deps.marketplaceOwner);
 }
@@ -196,9 +203,11 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
   let returnRecord: ListingReturnJournal | undefined;
   let journalLoaded = false;
   let returnRaw: string | null = null;
+  let proposedReturnRaw: string | undefined;
   let returnRequest: AbortController | undefined;
   let cancelingReturn = false;
   let invalidatedLaunch: ListingReturnJournal | undefined;
+  let departure: { record: ListingReturnJournal; writer: ListingCheckpointWriter; retry?: () => void } | undefined;
   let heldOrigin: Origin | undefined;
   let heldRecord: ListingReturnJournal | undefined;
   let documentRetired = false;
@@ -269,6 +278,7 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
     returnRequest = undefined;
     cancelingReturn = false;
     previous?.abort();
+    if (departure) departure.retry = undefined;
   }
 
   function suspend() {
@@ -392,6 +402,7 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
     const publication = request;
     const canceled = returnRecord?.phase === 'canceled' ? returnRecord : undefined;
     const currentCancellation = () => canceled && request === publication && returnRecord === canceled && journalCurrent();
+    let writer: ListingCheckpointWriter | undefined;
     return {
       operation: 'restore',
       authOwner: expected.authOwner,
@@ -399,6 +410,11 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
       key: material,
       requirePreparedReturn: true,
       managedStream: deps.managedStream,
+      checkpointWriter: marketplaceOwner ? revision => {
+        writer = marketplaceOwner.checkpointWriter(expected.authOwner, grant.scope, null, revision,
+          () => request === publication && !!currentGrant(expected, grant));
+        return writer;
+      } : undefined,
       anonymousReturn: canceled ? {
         selection() {
           if (currentCancellation() && dismissedReturn !== canceled) {
@@ -425,13 +441,16 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
           return restoringDocument ? { ...current, minimumRevision: Math.max(1, current.minimumRevision) } : current;
         },
       },
-      async streamQuestion(question, locale, signal) {
+      async streamQuestion(question, locale, signal, revision) {
         const active = journalPermitsReadback() && request === publication && currentGrant(expected, grant);
         if (!active || signal.aborted || !publication) throw new Error('Listing Q&A unavailable');
+        const attemptId = writer?.takeStream(revision);
+        if (marketplaceOwner && !attemptId) throw new Error('Listing Q&A unavailable');
         const fenced = AbortSignal.any([signal, publication.signal]);
         let response: Awaited<ReturnType<Stream>>;
         try {
-          response = await deps.stream(expected, active, question, locale, fenced);
+          response = attemptId ? await deps.stream(expected, active, question, locale, fenced, attemptId)
+            : await deps.stream(expected, active, question, locale, fenced);
         } catch {
           throw new Error('Listing Q&A unavailable');
         }
@@ -476,7 +495,7 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
   }
 
   function returnUnresolved() {
-    return !!returnRecord && returnRecord.phase !== 'canceled';
+    return proposedReturnRaw !== undefined || (!!returnRecord && returnRecord.phase !== 'canceled');
   }
 
   function journalCurrent(raw = returnRaw) {
@@ -487,13 +506,25 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
   }
 
   function loadReturn() {
-    if (journalLoaded) return journalCurrent();
+    if (journalLoaded && proposedReturnRaw === undefined) return journalCurrent();
     if (!discovery) return false;
     try {
       if (win!.sessionStorage.getItem(LISTING_TAB_FENCE) !== fenceRaw) return false;
       const loaded = loadListingReturnJournal(win!.sessionStorage, discovery, true);
       if (loaded.status === 'unavailable') return false;
+      const predecessor = proposedReturnRaw === undefined ? undefined : returnRecord;
+      if (proposedReturnRaw !== undefined) {
+        const raw = loaded.status === 'found' ? loaded.raw : null;
+        if ((raw !== returnRaw && raw !== proposedReturnRaw)
+          || win!.sessionStorage.getItem(LISTING_TAB_FENCE) !== fenceRaw) return false;
+        proposedReturnRaw = undefined;
+        if (raw === returnRaw) {
+          journalLoaded = true;
+          return true;
+        }
+      }
       if (loaded.status === 'found') {
+        // A recovered prepare receipt can identify cancellation but cannot resume departure.
         returnRaw = loaded.raw;
         returnRecord = loaded.record;
         if (returnRecord.phase === 'prepared' || (returnRecord.phase === 'canceled' && returnRecord.prepared)) {
@@ -501,6 +532,7 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
         }
       }
       journalLoaded = true;
+      if (predecessor && returnRecord?.phase === 'canceled') acknowledgeCancellation(predecessor);
       return true;
     } catch { return false; }
   }
@@ -510,10 +542,12 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
   }
 
   function saveReturn(record: ListingReturnJournal) {
-    if (!discovery || !journalCurrent()) return false;
+    if (!discovery || proposedReturnRaw !== undefined || !journalCurrent()) return false;
     try {
-      const raw = saveListingReturnJournal(win!.sessionStorage, { ...discovery, expiresAt: deadline }, returnRaw, record);
+      const raw = saveListingReturnJournal(win!.sessionStorage, { ...discovery, expiresAt: deadline }, returnRaw, record,
+        proposed => { proposedReturnRaw = proposed; });
       if (!raw || !journalCurrent(raw)) return false;
+      proposedReturnRaw = undefined;
       returnRaw = raw;
       returnRecord = record;
       journalLoaded = true;
@@ -522,7 +556,8 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
   }
 
   function returnAllowed(expected: Origin, record: Pick<ListingReturnJournal, 'scope' | 'operation'>, action: 'prepare' | 'cancel') {
-    if (stopped || origin !== expected || !isVisible() || !canRestore(expected, record.scope) || !journalCurrent()) return false;
+    if (stopped || origin !== expected || !isVisible() || !bindingIsCurrent(expected) || !journalCurrent()
+      || (action === 'prepare' && !canRestore(expected, record.scope))) return false;
     try {
       const result = returnAuthority?.(expected, record.scope, action, record.operation);
       if (result === 'revoked') retireReturn();
@@ -545,12 +580,16 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
   function publishReturnHold(expected: Origin, canceling = false) {
     const record = returnRecord;
     if (!stopped && record && origin === expected && isVisible() && bindingIsCurrent(expected)) {
-      if (view.returnHold?.canceling === canceling && heldOrigin === expected && heldRecord === record) return;
+      const retryDeparture = !returnRequest && departure?.record === record && departure.retry && departure.writer.canRetryDeparture()
+        ? departure.retry : undefined;
+      if (view.returnHold?.canceling === canceling && heldOrigin === expected && heldRecord === record
+        && view.returnHold?.retryDeparture === retryDeparture) return;
       heldOrigin = expected;
       heldRecord = record;
       publish({ closed: true, returnHold: {
         listingId: expected.listingId, destination: expected.destination, canceling,
         cancel: () => { if (returnRecord === record) void cancelReturn(expected); },
+        retryDeparture,
       } });
     }
   }
@@ -569,6 +608,7 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
     try {
       const read = opened.checkpoint.read();
       return read.status === 'active' && read.snapshot.kind === 'listing' && read.snapshot.accountId === null
+        && (!marketplaceOwner || !opened.checkpoint.recoveryPending())
         && read.snapshot.revision === intent.revision
         && Boolean(selectedListingQuestion(read.snapshot, intent.selection));
     } finally { opened.checkpoint.release(); }
@@ -579,18 +619,25 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
     const grant = decision;
     if (!expected || !grant || !discovery || view.admission !== admission || returnUnresolved()
       || !exactReturnSelection(expected, grant, intent)) return false;
-    const operation = {
+    const writer = admission.checkpointWriter?.(intent.revision);
+    if (marketplaceOwner && !writer?.ready(intent.revision)) return false;
+    const operation = Object.freeze({
       flowId: grant.scope.flowId, listingId: expected.listingId, destination: expected.destination,
       requestId: win!.crypto.randomUUID(), previousAttemptId: returnRecord?.phase === 'canceled' ? returnRecord.receipt.attemptId : null,
-      entry, revision: intent.revision, selection: { ...intent.selection },
-    };
+      entry, revision: intent.revision, selection: Object.freeze({ ...intent.selection }),
+    });
     if (!validListingReturnOperation(operation) || operation.requestId === returnRecord?.operation.requestId) return false;
     const record = { version: 1, scope: grant.scope, startedAt: grant.startedAt, expiresAt: deadline,
-      operation, phase: 'pending' } as const;
+      operation, phase: 'pending', ...(writer && { ownerNavigation: true as const }) } as const;
     if (!returnAllowed(expected, record, 'prepare') || !saveReturn(record)) return false;
     const controller = new AbortController();
     returnRequest = controller;
     publishReturnHold(expected);
+    const finishDeparture = () => {
+      if (returnRequest !== controller) return;
+      returnRequest = undefined;
+      publishReturnHold(expected);
+    };
     const acknowledge = async () => {
       try {
         const receipt = await listingReturnRequest(win!.fetch.bind(win), api, 'prepare', operation, record,
@@ -601,27 +648,47 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
           || !exactReturnSelection(expected, grant, intent)) return;
         const prepared = { ...record, phase: 'prepared', receipt } as const;
         if (!saveReturn(prepared)) return;
-        publishReturnHold(expected);
+        const { receipt: preparedReceipt } = prepared;
         const preparedRaw = returnRaw;
         const current = () => !documentRetired && invalidatedLaunch !== prepared && journalCurrent(preparedRaw);
-        if (returnRequest !== controller || controller.signal.aborted || !current()) return;
-        const launchTime = time();
-        if (launchTime === undefined || launchTime >= receipt.expiresAt || launchTime >= deadline
-          || !returnAllowed(expected, prepared, 'prepare') || controller.signal.aborted
-          || !exactReturnSelection(expected, grant, intent) || !current()) return;
-        const commitTime = time();
-        if (commitTime !== undefined && commitTime < receipt.expiresAt && commitTime < deadline
-          && returnRequest === controller && !controller.signal.aborted) launch(receipt, current);
+        const stillDeparting = () => {
+          const now = time();
+          return now !== undefined && now < receipt.expiresAt && now < deadline && !controller.signal.aborted
+            && returnRequest === controller && returnRecord === prepared
+            && returnAllowed(expected, prepared, 'prepare') && current() && !controller.signal.aborted;
+        };
+        const eligible = () => stillDeparting() && exactReturnSelection(expected, grant, intent);
+        async function depart() {
+          if (!eligible()) return;
+          if (writer && (!await writer.depart(operation, preparedReceipt, stillDeparting) || !eligible())) return;
+          const commitTime = time();
+          if (commitTime === undefined || commitTime >= preparedReceipt.expiresAt || commitTime >= deadline
+            || controller.signal.aborted || !current()) return;
+          if (departure) departure.retry = undefined;
+          launch(preparedReceipt, current);
+        }
+        if (writer) {
+          departure = { record: prepared, writer, retry: () => {
+            if (returnRequest || controller.signal.aborted || !writer.canRetryDeparture()) return;
+            returnRequest = controller;
+            publishReturnHold(expected);
+            void depart().finally(finishDeparture);
+          } };
+        }
+        publishReturnHold(expected);
+        if (returnRequest === controller) await depart();
       } catch { /* The same operation remains available for cancellation. */ }
-      finally {
-        if (returnRequest === controller) returnRequest = undefined;
-      }
+      finally { finishDeparture(); }
     };
     void acknowledge();
     return true;
   }
 
-  async function cancelReturn(expected: Origin) {
+  async function cancelReturn(expected: Origin): Promise<void> {
+    if (proposedReturnRaw !== undefined) {
+      if (stopped || origin !== expected || !isVisible() || !bindingIsCurrent(expected) || !loadReturn()) return;
+      if (returnRecord?.phase === 'canceled') return resume(expected);
+    }
     const record = returnRecord;
     if (origin !== expected || !record || record.phase === 'canceled' || cancelingReturn) return;
     invalidatedLaunch = record;
@@ -630,36 +697,42 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
       publishReturnHold(expected);
       return;
     }
-    withdraw();
     const controller = new AbortController();
     returnRequest = controller;
     cancelingReturn = true;
     publishReturnHold(expected, true);
     try {
+      withdraw();
       if (time() === undefined && !await deps.clock.refresh(controller.signal)) return;
-      const before = time();
-      if (returnRequest !== controller || !returnAllowed(expected, record, 'cancel')) return;
+      const current = () => returnRequest === controller && !controller.signal.aborted && returnRecord === record
+        && returnAllowed(expected, record, 'cancel') && returnRequest === controller;
+      if (!current()) return;
       const observed = deps.clock.lowerBound?.();
       if (observed !== undefined && observed >= deadline) return retireReturn();
+      // The journal survives reload. A pending copy may lack an acknowledgement known to the original owner.
+      if (record.ownerNavigation || marketplaceOwner) {
+        const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]);
+        const event = listingNavigationEvent(record.operation, record.phase === 'prepared' ? record.receipt.attemptId : null);
+        if (!await marketplaceOwner?.resolveNavigation(expected, record.scope, event, signal)
+          || signal.aborted || !current()) return;
+      }
+      const before = time();
       if (before === undefined || before >= deadline) return;
       const credential = readRestoreCredential(win!.sessionStorage, record.scope);
-      if (credential.status !== 'found') return;
+      if (credential.status !== 'found' || !current()) return;
       const receipt = await listingReturnRequest(win!.fetch.bind(win), api, 'cancel', record.operation,
         record, credential.credential, controller.signal, {
           monotonicNow, authorizationTime: () => time(), liveCutoff: Math.min(deadline, record.expiresAt),
           preparedReceipt: record.phase === 'prepared' ? record.receipt : undefined,
         });
       const now = time();
-      if (returnRequest !== controller || controller.signal.aborted || returnRecord !== record || !receipt
-        || now === undefined || now >= deadline || !returnAllowed(expected, record, 'cancel')
+      if (!receipt || now === undefined || now >= deadline || !current()
         || !saveReturn({ ...record, phase: 'canceled', receipt, prepared: record.phase === 'prepared' })) return;
-      minimumRevision = Math.max(minimumRevision, record.phase === 'prepared' ? record.operation.revision : 0);
       returnRequest = undefined;
       cancelingReturn = false;
       // Reopen using a fresh restore decision for the original credential, including the committed floor.
+      acknowledgeCancellation(record);
       publish(CLOSED);
-      readbackFailed();
-      restoringDocument = true;
       if (discovery) await restore(expected, discovery);
     } catch { /* The same operation remains available for cancellation retry. */ }
     finally {
@@ -669,6 +742,16 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
         publishReturnHold(expected);
       }
     }
+  }
+
+  function acknowledgeCancellation(record: ListingReturnJournal) {
+    if (departure?.record === record) {
+      departure.writer.canceled();
+      departure = undefined;
+    }
+    if (record.phase === 'prepared') minimumRevision = Math.max(minimumRevision, record.operation.revision);
+    readbackFailed();
+    restoringDocument = true;
   }
 
   function readbackFailed() {
@@ -731,12 +814,13 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
   function resume(expected: Origin, renewClockRetry = false) {
     if (stopped || !isVisible() || !bindingIsCurrent(expected)) return;
     if (renewClockRetry) sealedClockRetryUsed = false;
-    if (returnAuthority !== undefined && discovery && !loadReturn()) return;
+    if (discovery && !loadReturn()) return;
     if (returnUnresolved()) {
       publishReturnHold(expected, cancelingReturn);
       if (!returnRequest) return cancelReturn(expected);
       return;
     }
+    if (view.returnHold) publish(CLOSED);
     if (issued && key) return revalidate(expected);
     if (discovery) return restore(expected, discovery);
   }
@@ -754,16 +838,28 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
       if (!sealed) {
         if (!authorized || !stillStarting(expected) || !key || !entry) return stop(true);
         const admission = admissionFor(expected, grant, key);
-        const created = openCheckpoint(admission.options, 'start', admission.credential, key);
+        const writer = admission.checkpointWriter?.(0);
+        if (marketplaceOwner && !writer?.canSeal()) return stop(true);
+        let acceptedSeal: ListingSeal | undefined;
+        const created = openCheckpoint({ ...admission.options, ...(writer && { listingWrite: {
+          canSeal: writer.canSeal,
+          sealed: (seal: ListingSeal) => { acceptedSeal = seal; },
+        } }) }, 'start', admission.credential, key);
         if (created.status !== 'ready') return stop(true);
         try {
           const saved = created.checkpoint.accept({ type: 'edit-question', question: entry.question });
-          if (saved.status !== 'accepted' || saved.snapshot.revision < 1 || !currentGrant(expected, grant)
+          const replaced = writer ? !!acceptedSeal : saved.status === 'accepted' && saved.snapshot.revision >= 1 && !!currentGrant(expected, grant);
+          if (!replaced
             || !selector || !remember({ admission: selector, scope: grant.scope, startedAt: grant.startedAt, expiresAt: deadline })) {
             return stop(true);
           }
           sealed = true;
           entry = undefined;
+          if (acceptedSeal) writer?.sealed(acceptedSeal);
+          if (writer && !currentGrant(expected, grant)) {
+            suspend();
+            return;
+          }
         } finally {
           created.checkpoint.release();
         }
@@ -1059,6 +1155,7 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
     observeRoute,
     observeResource,
     bindResource: marketplaceOwner?.bindResource,
+    checkpointWriter: marketplaceOwner?.checkpointWriter,
     dispose: retire,
     navigateReturn: returnAuthority ? (admission, intent, entry, launch) => {
       try { return prepareReturn(admission, intent, entry, launch); } catch { return false; }

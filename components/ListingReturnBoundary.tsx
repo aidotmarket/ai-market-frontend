@@ -6,6 +6,7 @@ import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import { authSessionOwner, subscribeAuthSessionOwner } from '@/lib/auth-session-owner';
 import { openCheckpoint, scopeMatches } from '@/lib/continuity/checkpoint';
 import { ListingSignupNavigation } from '@/lib/continuity/listing-auth-navigation';
+import type { ListingCheckpointWriter } from '@/lib/continuity/listing-checkpoint-writer';
 import { ListingContinuity, listingQuestionSelectionText, selectedListingQuestion, type ListingAdmission, type ListingReturnIntent } from '@/lib/continuity/listing';
 import { isRevision, type Snapshot } from '@/lib/continuity/state';
 import { validateListingRedirect } from '@/lib/redirect';
@@ -397,8 +398,22 @@ export function ListingReturnBoundary({ adapter, initialAdmission, initialProvid
         };
         visit.landed = true;
         delivered = grant;
+        let writer: ListingCheckpointWriter | undefined;
         setDelivery({ path: pathname, adapter, admission: {
           ...admission, options, prepareReturn: undefined, navigateReturn: undefined, anonymousReturn: undefined,
+          ...(initialProvider?.checkpointWriter && {
+            checkpointWriter(localRevision: number) {
+              writer = initialProvider.checkpointWriter?.(admission.authOwner, scope, accountId, localRevision,
+                () => delivered === grant && grant.usable && grant.current()
+                && authorize(scope, admission.credential).status === 'active');
+              return writer;
+            },
+            async streamQuestion(question, locale, signal, revision) {
+              const attemptId = writer?.takeStream(revision);
+              if (!attemptId || signal.aborted) throw new Error('Listing Q&A unavailable');
+              return admission.streamQuestion(question, locale, signal, revision, attemptId);
+            },
+          }),
           recovery: {
             matchesRevision: value => value === visit.revision,
             acceptRevision: value => { visit.revision = value; },
@@ -456,7 +471,7 @@ export function ListingReturnBoundary({ adapter, initialAdmission, initialProvid
       window.removeEventListener('hashchange', fragment, true);
       document.removeEventListener('visibilitychange', revalidate, true);
     };
-  }, [adapter, pathname, authSearch, router]);
+  }, [adapter, pathname, authSearch, initialProvider, router]);
 
   // An account-bound recovery fences the start admission. Canceling auth while
   // still anonymous leaves the start admission subject to its own authorization.
