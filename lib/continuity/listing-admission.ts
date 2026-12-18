@@ -203,6 +203,7 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
   let returnRecord: ListingReturnJournal | undefined;
   let journalLoaded = false;
   let returnRaw: string | null = null;
+  let proposedReturnRaw: string | undefined;
   let returnRequest: AbortController | undefined;
   let cancelingReturn = false;
   let invalidatedLaunch: ListingReturnJournal | undefined;
@@ -494,7 +495,7 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
   }
 
   function returnUnresolved() {
-    return !!returnRecord && returnRecord.phase !== 'canceled';
+    return proposedReturnRaw !== undefined || (!!returnRecord && returnRecord.phase !== 'canceled');
   }
 
   function journalCurrent(raw = returnRaw) {
@@ -505,13 +506,25 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
   }
 
   function loadReturn() {
-    if (journalLoaded) return journalCurrent();
+    if (journalLoaded && proposedReturnRaw === undefined) return journalCurrent();
     if (!discovery) return false;
     try {
       if (win!.sessionStorage.getItem(LISTING_TAB_FENCE) !== fenceRaw) return false;
       const loaded = loadListingReturnJournal(win!.sessionStorage, discovery, true);
       if (loaded.status === 'unavailable') return false;
+      const predecessor = proposedReturnRaw === undefined ? undefined : returnRecord;
+      if (proposedReturnRaw !== undefined) {
+        const raw = loaded.status === 'found' ? loaded.raw : null;
+        if ((raw !== returnRaw && raw !== proposedReturnRaw)
+          || win!.sessionStorage.getItem(LISTING_TAB_FENCE) !== fenceRaw) return false;
+        proposedReturnRaw = undefined;
+        if (raw === returnRaw) {
+          journalLoaded = true;
+          return true;
+        }
+      }
       if (loaded.status === 'found') {
+        // A recovered prepare receipt can identify cancellation but cannot resume departure.
         returnRaw = loaded.raw;
         returnRecord = loaded.record;
         if (returnRecord.phase === 'prepared' || (returnRecord.phase === 'canceled' && returnRecord.prepared)) {
@@ -519,6 +532,7 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
         }
       }
       journalLoaded = true;
+      if (predecessor && returnRecord?.phase === 'canceled') acknowledgeCancellation(predecessor);
       return true;
     } catch { return false; }
   }
@@ -528,10 +542,12 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
   }
 
   function saveReturn(record: ListingReturnJournal) {
-    if (!discovery || !journalCurrent()) return false;
+    if (!discovery || proposedReturnRaw !== undefined || !journalCurrent()) return false;
     try {
-      const raw = saveListingReturnJournal(win!.sessionStorage, { ...discovery, expiresAt: deadline }, returnRaw, record);
+      const raw = saveListingReturnJournal(win!.sessionStorage, { ...discovery, expiresAt: deadline }, returnRaw, record,
+        proposed => { proposedReturnRaw = proposed; });
       if (!raw || !journalCurrent(raw)) return false;
+      proposedReturnRaw = undefined;
       returnRaw = raw;
       returnRecord = record;
       journalLoaded = true;
@@ -668,7 +684,11 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
     return true;
   }
 
-  async function cancelReturn(expected: Origin) {
+  async function cancelReturn(expected: Origin): Promise<void> {
+    if (proposedReturnRaw !== undefined) {
+      if (stopped || origin !== expected || !isVisible() || !bindingIsCurrent(expected) || !loadReturn()) return;
+      if (returnRecord?.phase === 'canceled') return resume(expected);
+    }
     const record = returnRecord;
     if (origin !== expected || !record || record.phase === 'canceled' || cancelingReturn) return;
     invalidatedLaunch = record;
@@ -708,17 +728,11 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
       const now = time();
       if (!receipt || now === undefined || now >= deadline || !current()
         || !saveReturn({ ...record, phase: 'canceled', receipt, prepared: record.phase === 'prepared' })) return;
-      if (departure?.record === record) {
-        departure.writer.canceled();
-        departure = undefined;
-      }
-      minimumRevision = Math.max(minimumRevision, record.phase === 'prepared' ? record.operation.revision : 0);
       returnRequest = undefined;
       cancelingReturn = false;
       // Reopen using a fresh restore decision for the original credential, including the committed floor.
+      acknowledgeCancellation(record);
       publish(CLOSED);
-      readbackFailed();
-      restoringDocument = true;
       if (discovery) await restore(expected, discovery);
     } catch { /* The same operation remains available for cancellation retry. */ }
     finally {
@@ -728,6 +742,16 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
         publishReturnHold(expected);
       }
     }
+  }
+
+  function acknowledgeCancellation(record: ListingReturnJournal) {
+    if (departure?.record === record) {
+      departure.writer.canceled();
+      departure = undefined;
+    }
+    if (record.phase === 'prepared') minimumRevision = Math.max(minimumRevision, record.operation.revision);
+    readbackFailed();
+    restoringDocument = true;
   }
 
   function readbackFailed() {
@@ -796,6 +820,7 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
       if (!returnRequest) return cancelReturn(expected);
       return;
     }
+    if (view.returnHold) publish(CLOSED);
     if (issued && key) return revalidate(expected);
     if (discovery) return restore(expected, discovery);
   }

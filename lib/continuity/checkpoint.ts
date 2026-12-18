@@ -453,7 +453,9 @@ export function openCheckpoint(
       retire('conflict');
       return { status: 'conflict' };
     }
-    return { status: 'active', snapshot: structuredClone(snapshot), automaticSend: 'disarmed' };
+    const copy = structuredClone(snapshot);
+    const final = check();
+    return final.status === 'active' ? { status: 'active', snapshot: copy, automaticSend: 'disarmed' } : final;
   }
 
   function accept(action?: Action): ReturnType<Checkpoint['accept']> {

@@ -482,9 +482,12 @@ async function chooseHttpReturn(entry: 'login' | 'register') {
 }
 
 describe('sealed listing interruption disclosure', () => {
-  it.each((['open', 'replacement', 'retry'] as const).flatMap(during =>
-    (['expiry', 'revocation', 'clock uncertainty', 'revision displacement'] as const).map(fault => ({ during, fault }))))(
-    'withholds the draft and transcript on $fault during $during', async ({ during, fault }) => {
+  it.each([
+    ...(['open', 'replacement', 'retry'] as const).flatMap(during =>
+      (['expiry', 'revocation', 'clock uncertainty', 'revision displacement'] as const).map(fault => ({ during, fault }))),
+    ...(['opening copy without writer', 'retry copy after failed write'] as const).flatMap(during =>
+      (['expiry', 'authority unavailable'] as const).map(fault => ({ during, fault }))),
+  ])('withholds the draft and transcript on $fault during $during', async ({ during, fault }) => {
       const { start } = fixture();
       const { options, credential, key } = start;
       const checkpoint = openCheckpoint(options, 'start', credential, key);
@@ -500,18 +503,34 @@ describe('sealed listing interruption disclosure', () => {
       const displace = () => {
         switch (fault) {
           case 'expiry': time = grant.expiresAt; break;
+          case 'authority unavailable': decision = { status: 'unavailable' }; break;
           case 'revocation': decision = { status: 'revoked' }; break;
           case 'clock uncertainty': time = undefined; break;
           case 'revision displacement': decision = { ...grant, minimumRevision: 5 }; break;
         }
       };
-      let failWrite = during === 'retry';
+      const retrying = during === 'retry' || during === 'retry copy after failed write';
+      let failWrite = retrying;
+      let retryStarted = false;
+      const clone = globalThis.structuredClone;
+      const copyAndDisplace = vi.fn((value: unknown) => {
+        const copy = clone(value);
+        displace();
+        return copy;
+      });
       const storage = {
         ...options.storage,
         setItem(slot: string, value: string) {
+          if (during === 'retry copy after failed write' && retryStarted) {
+            vi.spyOn(globalThis, 'structuredClone').mockImplementationOnce(copyAndDisplace);
+          }
           if (failWrite) throw new Error('Synthetic storage failure');
           options.storage.setItem(slot, value);
           if (during !== 'open') displace();
+        },
+        removeItem(slot: string) {
+          if (copyAndDisplace.mock.calls.length) throw new Error('Synthetic cleanup failure');
+          options.storage.removeItem(slot);
         },
       };
       const lease = {};
@@ -523,20 +542,34 @@ describe('sealed listing interruption disclosure', () => {
         options: { ...options, storage, authorization: () => decision, authorizationTime: () => time },
         checkpointWriter(revision) {
           if (during === 'open') displace();
-          return openWriter({
+          const writer = openWriter({
             document, authOwner: start.authOwner, listingId: options.scope.resourceId,
             destination, routeVisit: Symbol(), scope: options.scope, accountId: null,
           }, revision, () => true, () => 0);
+          if (writer && during === 'opening copy without writer') {
+            return { ...writer, canSeal() {
+              vi.spyOn(globalThis, 'structuredClone').mockImplementationOnce(copyAndDisplace);
+              return false;
+            } };
+          }
+          return writer;
         },
       };
       const view = render(<SealedListingQuestions admission={admission} listingId={options.scope.resourceId} listingSlug="alpha" />);
-      if (during === 'retry') {
+      if (retrying) {
         expect(question()).toBe(independent);
         expect(screen.getByText(first)).toBeTruthy();
         expect(screen.getByText('allAI did not finish answering this question.')).toBeTruthy();
         expect(screen.getByRole<HTMLTextAreaElement>('textbox').readOnly).toBe(true);
-        failWrite = false;
+        if (during === 'retry') failWrite = false;
+        retryStarted = true;
         await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Retry checkpoint confirmation' })));
+      }
+      if (during === 'opening copy without writer' || during === 'retry copy after failed write') {
+        expect(copyAndDisplace).toHaveBeenCalledOnce();
+        expect(copyAndDisplace.mock.calls[0][0]).toMatchObject({
+          draft: { question: independent }, turns: [{ result: { kind: 'interrupted' } }],
+        });
       }
       expect(question()).toBe('');
       expect(screen.queryByText(first)).toBeNull();
@@ -879,6 +912,152 @@ describe('marketplace document owner and HTTP admission', () => {
       expect(router.push).not.toHaveBeenCalled();
     } finally { await h.close(); }
   });
+
+  it.each([
+    { phase: 'prepared', resume: 'focus' },
+    { phase: 'prepared', resume: 'visibility' },
+    { phase: 'prepared', resume: 'reload' },
+    { phase: 'canceled', resume: 'authority' },
+    { phase: 'canceled', resume: 'reload' },
+    { phase: 'canceled', resume: 'Cancel' },
+  ] as const)('recovers a durable $phase record after a lost acknowledgement on $resume', async ({ phase, resume }) => {
+    const h = httpListing({ withDocumentOwner: true });
+    const departure = deferred<'applied'>();
+    try {
+      const view = await h.admit();
+      h.setAuthority('prepare', 'active', false);
+      h.setAuthority('cancel', 'active', false);
+      h.report.mockClear();
+      h.report.mockImplementationOnce(async () => departure.promise);
+      const get = Storage.prototype.getItem;
+      const set = Storage.prototype.setItem;
+      let written: string | undefined;
+      let loseAcknowledgement = false;
+      const lost = vi.fn();
+      vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, name, value) {
+        set.call(this, name, value);
+        if (name === LISTING_RETURN_JOURNAL && JSON.parse(value).phase === phase) {
+          written = value;
+          loseAcknowledgement = true;
+        }
+      });
+      vi.spyOn(Storage.prototype, 'getItem').mockImplementation(function (this: Storage, name) {
+        if (name === LISTING_RETURN_JOURNAL && loseAcknowledgement) {
+          loseAcknowledgement = false;
+          lost();
+          throw new Error('Lost journal acknowledgement');
+        }
+        return get.call(this, name);
+      });
+      await chooseHttpReturn('register');
+      h.setAuthority('restore', undefined, false);
+      const cancel = () => act(async () => fireEvent.click(screen.getByRole('button', { name: copy.cancel })));
+      if (phase === 'canceled') await cancel();
+      else h.resolveNavigation.mockResolvedValueOnce('pending');
+      expect(lost).toHaveBeenCalledOnce();
+      expect(written).toBeDefined();
+      expect(sessionStorage.getItem(LISTING_RETURN_JOURNAL)).toBe(written);
+      expect(question()).toBe('');
+      expect(router.push).not.toHaveBeenCalled();
+
+      if (resume === 'reload') {
+        await lifecycle('pagehide', h.original.win);
+        await reloadHttpListing(h, view);
+      } else if (resume === 'visibility') {
+        const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+        await lifecycle('visibilitychange', h.original.current);
+        expect(h.resolveNavigation).not.toHaveBeenCalled();
+        visibility.mockReturnValue('visible');
+        await lifecycle('visibilitychange', h.original.current);
+      } else if (resume === 'focus') {
+        await lifecycle('focus', h.original.win);
+      } else if (resume === 'Cancel') {
+        await cancel();
+      } else {
+        await act(async () => h.setAuthority('current', 'active'));
+      }
+
+      const event = { type: 'navigation', operation: h.returnRequests[0].operation, attemptId: 'c1'.repeat(32) };
+      expect(h.resolveNavigation).toHaveBeenCalledExactlyOnceWith(expect.anything(), event, expect.any(AbortSignal));
+      if (phase === 'prepared') {
+        expect(h.returnRequests.map(({ endpoint }) => endpoint)).toEqual(['prepare']);
+        expect(h.report).not.toHaveBeenCalled();
+        expect(sessionStorage.getItem(LISTING_RETURN_JOURNAL)).toBe(written);
+        await cancel();
+        expect(h.resolveNavigation.mock.calls[1][1]).toEqual(event);
+      }
+      expect(h.returnRequests.map(({ endpoint }) => endpoint)).toEqual(['prepare', 'cancel']);
+      expect(h.returnRequests[1].init.body).toBe(h.returnRequests[0].init.body);
+      expect(h.endpoints()).not.toContain('restore');
+      expect(question()).toBe('');
+
+      await act(async () => h.setAuthority('restore', 'active'));
+      expect(question()).toBe(first);
+      expect(h.endpoints().filter(value => value === 'restore')).toHaveLength(1);
+      await act(async () => departure.resolve('applied'));
+      expect(router.push).not.toHaveBeenCalled();
+      expect(h.turns()).toHaveLength(0);
+    } finally { await h.close(); }
+  });
+
+  it.each(['predecessor', 'malformed', 'foreign', 'unrelated'] as const)(
+    'keeps a lost prepare acknowledgement fenced while storage is unreachable or contains a %s record', async replacement => {
+      const h = httpListing({ withDocumentOwner: true });
+      try {
+        await h.admit();
+        h.setAuthority('prepare', 'active', false);
+        h.setAuthority('cancel', 'active', false);
+        h.report.mockClear();
+        const get = Storage.prototype.getItem;
+        const set = Storage.prototype.setItem;
+        let unreachable = false;
+        let predecessor: string | null = null;
+        let successor = '';
+        vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, name, value) {
+          if (name === LISTING_RETURN_JOURNAL && JSON.parse(value).phase === 'prepared') {
+            predecessor = get.call(this, name);
+            successor = value;
+            unreachable = true;
+          }
+          set.call(this, name, value);
+        });
+        vi.spyOn(Storage.prototype, 'getItem').mockImplementation(function (this: Storage, name) {
+          if (name === LISTING_RETURN_JOURNAL && unreachable) throw new Error('Journal unreachable');
+          return get.call(this, name);
+        });
+        await chooseHttpReturn('login');
+        await lifecycle('focus', h.original.win);
+        expect(h.resolveNavigation).not.toHaveBeenCalled();
+        expect(h.endpoints()).not.toContain('restore');
+        expect(question()).toBe('');
+        expect(predecessor).toBeTruthy();
+        expect(get.call(sessionStorage, LISTING_RETURN_JOURNAL)).toBe(successor);
+        const prepared = JSON.parse(successor);
+        const replacementRaw = replacement === 'predecessor' ? predecessor!
+          : replacement === 'malformed' ? '{'
+            : replacement === 'foreign' ? JSON.stringify({ ...prepared, scope: { ...h.scope, visitId: 'f'.repeat(64) } })
+              : JSON.stringify({ ...prepared, receipt: { ...prepared.receipt, attemptId: 'd2'.repeat(32) } });
+        set.call(sessionStorage, LISTING_RETURN_JOURNAL, replacementRaw);
+        unreachable = false;
+        h.resolveNavigation.mockResolvedValueOnce('pending');
+        await lifecycle('focus', h.original.win);
+        if (replacement === 'predecessor') {
+          expect(h.resolveNavigation.mock.calls[0][1].attemptId).toBeNull();
+        } else {
+          expect(h.resolveNavigation).not.toHaveBeenCalled();
+          set.call(sessionStorage, LISTING_RETURN_JOURNAL, successor);
+          await lifecycle('focus', h.original.win);
+          expect(h.resolveNavigation.mock.calls[0][1].attemptId).toBe(prepared.receipt.attemptId);
+        }
+        expect(h.returnRequests.map(({ endpoint }) => endpoint)).toEqual(['prepare']);
+        expect(question()).toBe('');
+        await act(async () => fireEvent.click(screen.getByRole('button', { name: copy.cancel })));
+        expect(h.returnRequests.map(({ endpoint }) => endpoint)).toEqual(['prepare', 'cancel']);
+        expect(question()).toBe(first);
+        expect(router.push).not.toHaveBeenCalled();
+      } finally { await h.close(); }
+    },
+  );
 
   it('discards a resolved navigation when its recovery authority changes in flight', async () => {
     const h = httpListing({ withDocumentOwner: true });

@@ -449,6 +449,44 @@ describe('sealed continuity checkpoint', () => {
       expect(f.entries.size).toBe(0);
     });
 
+    it.each([
+      { authority: 'active', expires: true, cleanupPending: false },
+      { authority: 'active', expires: true, cleanupPending: true },
+      { authority: 'unavailable', expires: true, cleanupPending: true },
+      { authority: 'unavailable', expires: false, cleanupPending: false },
+    ] as const)('checks $authority authority after copying a snapshot (expiry $expires, failed cleanup $cleanupPending)', ({
+      authority, expires, cleanupPending,
+    }) => {
+      const f = fixture(scope);
+      const cp = ready(f.open());
+      if (scope.kind === 'listing') {
+        accept(cp, question);
+        accept(cp, { type: 'begin-turn' });
+        accept(cp, { type: 'finish-turn', ordinal: 1, result: { kind: 'answered', answer: 'Private history' } });
+      }
+      const { draft } = accept(cp, laterEdit);
+      f.setTime(startedAt + hour - 1);
+      if (cleanupPending) f.storage.removeItem.mockImplementation(() => { throw new Error('Storage off'); });
+      const clone = globalThis.structuredClone;
+      const crossing = vi.fn((value: unknown) => {
+        const copy = clone(value);
+        if (expires) f.setTime(startedAt + hour);
+        if (authority === 'unavailable') f.authorization.mockReturnValue({ status: 'unavailable' });
+        return copy;
+      });
+      const spy = vi.spyOn(globalThis, 'structuredClone').mockImplementationOnce(crossing);
+      try {
+        expect(cp.read()).toEqual(expires
+          ? { status: 'expired', cleanupPending, ...(authority === 'active' ? { unsentDraft: draft } : {}) }
+          : { status: 'unavailable' });
+        expect(crossing).toHaveBeenCalledOnce();
+        expect(f.entries.size).toBe(expires && !cleanupPending ? 0 : 1);
+      } finally {
+        spy.mockRestore();
+        cp.release();
+      }
+    });
+
     describe.each([
       { crossing: 'setItem', removal: 'succeeds' },
       { crossing: 'setItem', removal: 'fails' },
