@@ -66,6 +66,153 @@ function read(checkpoint: ReturnType<typeof ready>) {
 }
 
 describe('sealed continuity checkpoint', () => {
+  describe.each([listing, respond])('$kind ownership during validation', scope => {
+    const edit = scope.kind === 'listing' ? question : response;
+    const laterEdit: Action = scope.kind === 'listing'
+      ? { type: 'edit-question', question: 'A later question' }
+      : { type: 'edit-response', draft: { ...response.draft, proposal: 'A later response' } };
+
+    it.each(['release', 'withdrawal', 'same-slot replacement'] as const)(
+      'fences %s during acceptance at revision zero even when the clock returns a valid time', loss => {
+        const f = fixture(scope);
+        const replacement = fixture(scope);
+        ready(replacement.open());
+        const [slot, replacementRaw] = [...replacement.entries][0];
+        let duringTime: (() => void) | undefined;
+        const cp = ready(openCheckpoint({
+          ...f.options,
+          authorizationTime() {
+            const effect = duringTime;
+            duringTime = undefined;
+            effect?.();
+            return startedAt;
+          },
+        }, 'start', credential, key));
+        const original = f.entries.get(slot);
+        const get = f.storage.getItem.getMockImplementation()!;
+        f.storage.getItem.mockImplementationOnce(item => {
+          duringTime = () => {
+            if (loss === 'release') cp.release();
+            if (loss === 'withdrawal') f.authorization.mockReturnValue({ status: 'unavailable' });
+            if (loss === 'same-slot replacement') f.entries.set(slot, replacementRaw);
+          };
+          return get(item);
+        });
+
+        expect(cp.accept(edit)).toEqual({ status: loss === 'same-slot replacement' ? 'conflict' : 'unavailable' });
+        expect(f.storage.setItem).toHaveBeenCalledTimes(1);
+        expect(f.storage.removeItem).not.toHaveBeenCalled();
+        expect(f.entries.get(slot)).toBe(loss === 'same-slot replacement' ? replacementRaw : original);
+        f.authorization.mockReturnValue(f.grant);
+        expect(read(ready(f.open('restore')))).toMatchObject({ revision: 0, draftRevision: 0 });
+      },
+    );
+
+    it.each([
+      ['a competing handle', 'before replacement', 'changed draft'],
+      ['the same handle', 'before replacement', 'changed draft'],
+      ['a competing handle', 'before replacement', 'same draft'],
+      ['the same handle', 'before replacement', 'same draft'],
+      ['a competing handle', 'after copying', 'same draft'],
+      ['the same handle', 'after copying', 'same draft'],
+    ] as const)('preserves acceptance by %s %s with a %s', (writer, phase, action) => {
+      const f = fixture(scope);
+      let duringTime: (() => void) | undefined;
+      const cp = ready(openCheckpoint({
+        ...f.options,
+        authorizationTime() {
+          const effect = duringTime;
+          duringTime = undefined;
+          effect?.();
+          return startedAt;
+        },
+      }, 'start', credential, key));
+      const original = accept(cp, edit);
+      const competitor = writer === 'the same handle' ? cp : ready(f.open('restore'));
+      const win = vi.fn(() => competitor.accept(laterEdit));
+      const get = f.storage.getItem.getMockImplementation()!;
+      const clone = globalThis.structuredClone;
+      const copy = phase === 'after copying' ? vi.spyOn(globalThis, 'structuredClone').mockImplementationOnce(value => {
+        const result = clone(value);
+        duringTime = win;
+        return result;
+      }) : undefined;
+      if (phase === 'before replacement') {
+        f.storage.getItem.mockImplementationOnce(slot => {
+          duringTime = win;
+          return get(slot);
+        });
+      }
+
+      const result = cp.accept(action === 'same draft' ? edit : laterEdit);
+      copy?.mockRestore();
+      expect(result).toEqual({ status: 'conflict' });
+      expect(win).toHaveReturnedWith({ status: 'accepted', snapshot: expect.objectContaining({
+        revision: original.revision + 1, draftRevision: original.draftRevision + 1,
+      }) });
+      expect(f.storage.setItem).toHaveBeenCalledTimes(3);
+      expect(f.storage.removeItem).not.toHaveBeenCalled();
+      expect(read(ready(f.open('restore')))).toEqual(read(competitor));
+      expect(read(competitor).draft).toEqual(laterEdit.type === 'edit-question'
+        ? { question: laterEdit.question } : laterEdit.draft);
+    });
+
+    it.each([
+      ['read', 'release'],
+      ['read', 'replacement'],
+      ['accept', 'release'],
+      ['accept', 'replacement'],
+    ] as const)('withholds %s after %s by the post-copy clock', (operation, loss) => {
+      const f = fixture(scope);
+      const replacement = fixture(scope);
+      const winner = accept(ready(replacement.open()), laterEdit);
+      const [slot, replacementRaw] = [...replacement.entries][0];
+      let duringTime: (() => void) | undefined;
+      const cp = ready(openCheckpoint({
+        ...f.options,
+        authorizationTime() {
+          const effect = duringTime;
+          duringTime = undefined;
+          effect?.();
+          return startedAt;
+        },
+      }, 'start', credential, key));
+      const clone = globalThis.structuredClone;
+      const spy = vi.spyOn(globalThis, 'structuredClone').mockImplementationOnce(value => {
+        const result = clone(value);
+        duringTime = () => {
+          if (loss === 'release') cp.release();
+          else f.entries.set(slot, replacementRaw);
+        };
+        return result;
+      });
+
+      const result = operation === 'read' ? cp.read() : cp.accept(edit);
+      spy.mockRestore();
+      expect(result).toEqual({ status: loss === 'release' ? 'unavailable' : 'conflict' });
+      expect(f.storage.removeItem).not.toHaveBeenCalled();
+      const restored = read(ready(f.open('restore')));
+      if (loss === 'replacement') expect(restored).toEqual(winner);
+      else expect(restored.revision).toBe(operation === 'read' ? 0 : 1);
+    });
+
+    it('does not replace a competing revision-zero checkpoint created by the opening clock', () => {
+      const f = fixture(scope);
+      let calls = 0;
+      const start = openCheckpoint({
+        ...f.options,
+        authorizationTime() {
+          if (++calls === 2) ready(f.open());
+          return startedAt;
+        },
+      }, 'start', credential, key);
+
+      expect(start).toEqual({ status: 'exists' });
+      expect(f.storage.setItem).toHaveBeenCalledTimes(1);
+      expect(read(ready(f.open('restore')))).toMatchObject({ revision: 0, draftRevision: 0 });
+    });
+  });
+
   it('withholds readback and stops a mutation when the clock loses authority during storage access', () => {
     const f = fixture(listing);
     const cp = ready(f.open());

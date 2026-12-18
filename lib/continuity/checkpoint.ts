@@ -243,15 +243,34 @@ export function openCheckpoint(
   // Capture primitive bindings. The adapter may replace its current decision after open.
   const initialGrant = { ...grant, scope };
   let deadline = grantDeadline(grant);
-  function deadlineStatus() {
-    const time = authorizationTime();
+  let minimumRevision = grant.minimumRevision;
+  function deadlineStatus(time: number | undefined) {
     if (time === undefined) return 'unavailable' as const;
     if (time >= deadline) return 'expired' as const;
   }
-  const openingStatus = deadlineStatus();
+  const openingStatus = deadlineStatus(authorizationTime());
   if (openingStatus) return { status: openingStatus };
 
   const slot = storageKey(scope);
+  function verifyOpening(expected: string | null, revision: number): Failure | undefined {
+    const time = authorizationTime();
+    const decision = current();
+    if (decision.status !== 'active') return decision.status;
+    if (!validGrant(decision, scope, credential) || decision.startedAt !== initialGrant.startedAt
+      || decision.accountId !== initialGrant.accountId
+      || decision.sessionGeneration !== initialGrant.sessionGeneration) return 'conflict';
+    deadline = Math.min(deadline, grantDeadline(decision));
+    minimumRevision = Math.max(minimumRevision, decision.minimumRevision);
+    const timing = deadlineStatus(time);
+    if (timing) return timing;
+    if (revision < minimumRevision) return 'conflict';
+    try {
+      if (storage.getItem(slot) !== expected) return expected === null ? 'exists' : 'conflict';
+    } catch {
+      return 'storage-failed';
+    }
+  }
+
   let raw: string | null;
   try {
     raw = storage.getItem(slot);
@@ -281,8 +300,8 @@ export function openCheckpoint(
       } else if (decoded.accountId != null && decoded.accountId !== initialGrant.accountId) {
         return { status: 'denied' };
       }
-      if (decoded.revision < grant.minimumRevision) return { status: 'conflict' };
-      const status = deadlineStatus();
+      if (decoded.revision < minimumRevision) return { status: 'conflict' };
+      const status = verifyOpening(raw, decoded.revision);
       if (status) return { status };
       state = interruptOnRestore(decoded);
     } catch {
@@ -290,7 +309,7 @@ export function openCheckpoint(
     }
   } else {
     if (raw !== null) return { status: 'exists' };
-    if (grant.minimumRevision > 0) return { status: 'conflict' };
+    if (minimumRevision > 0) return { status: 'conflict' };
     state = initialSnapshot(scope.kind);
     if (state.kind === 'listing') state = { ...state, accountId: initialGrant.accountId };
     if (state.kind === 'respond' && initialGrant.accountId !== null) {
@@ -299,7 +318,7 @@ export function openCheckpoint(
     const sealed = seal(state, initialGrant, serverKey);
     if (sealed.status !== 'sealed') return { status: sealed.status };
     try {
-      const status = deadlineStatus();
+      const status = verifyOpening(raw, state.revision);
       if (status) return { status };
       storage.setItem(slot, sealed.raw);
       raw = sealed.raw;
@@ -311,7 +330,6 @@ export function openCheckpoint(
   let stored: string | null = raw;
   let snapshot: Snapshot | undefined = state;
   const key = new Uint8Array(serverKey);
-  let minimumRevision = grant.minimumRevision;
   let revision = state.revision;
   let retirement: 'revoked' | 'expired' | 'conflict' | 'released' | 'discarded' | undefined;
   let discardRequested = false;
@@ -385,13 +403,24 @@ export function openCheckpoint(
       : { status: 'expired', cleanupPending };
   }
 
-  function check(): Exclude<ReadResult, { status: 'active' }> | { status: 'active' } {
+  function retiredResult(): Exclude<ReadResult, { status: 'active' }> | undefined {
     if (retirement === 'revoked') return { status: 'revoked', cleanupPending: cleanupRevokedCopy() };
     if (retirement === 'released') return { status: 'unavailable' };
     if (discardRequested && stored === null && (retirement === 'discarded' || retirement === 'expired')) {
       return { status: 'revoked', cleanupPending: false };
     }
+  }
+
+  function check(): Exclude<ReadResult, { status: 'active' }> | { status: 'active' } {
+    const retired = retiredResult();
+    if (retired) return retired;
+    // The clock may synchronously withdraw authority. Read the decision after sampling it.
+    const time = authorizationTime();
+    const retiredDuringClock = retiredResult();
+    if (retiredDuringClock) return retiredDuringClock;
     const decision = current();
+    const retiredDuringAuthorization = retiredResult();
+    if (retiredDuringAuthorization) return retiredDuringAuthorization;
     const matching = decision.status === 'active' && scopeMatches(scope, decision.scope)
       && decision.credential === credential && decision.startedAt === initialGrant.startedAt;
     if (decision.status === 'revoked' || (decision.status === 'active' && matching
@@ -414,7 +443,7 @@ export function openCheckpoint(
       // A retry can wait for binding confirmation when revalidation is unresolved.
       return { status: 'revoked', cleanupPending: true };
     }
-    const timing = deadlineStatus();
+    const timing = deadlineStatus(time);
     if (decision.status === 'expired' || timing === 'expired' || retirement === 'expired') {
       return expire(authorized);
     }
@@ -427,7 +456,12 @@ export function openCheckpoint(
     return { status: 'active' };
   }
 
-  function verifyReadCopy(expected: string): ReturnType<typeof check> {
+  function ownershipLoss(expected: string): 'unavailable' | 'conflict' | undefined {
+    if (retirement === 'released') return 'unavailable';
+    if (stored !== expected || !snapshot) return 'conflict';
+  }
+
+  function verifyCopy(expected: string): ReturnType<typeof check> | { status: 'storage-failed' } {
     let raw: string | null | undefined;
     try {
       raw = storage.getItem(slot);
@@ -436,9 +470,19 @@ export function openCheckpoint(
     }
     const result = check();
     if (result.status !== 'active') return result;
-    if (retirement === 'released') return { status: 'unavailable' };
-    if (raw === undefined) return { status: 'unavailable' };
-    if (stored !== expected) return { status: 'conflict' };
+    const loss = ownershipLoss(expected);
+    if (loss) return { status: loss };
+    if (raw === undefined) return { status: 'storage-failed' };
+    if (raw === expected) {
+      // The clock and authorization callbacks can run a competing operation.
+      try {
+        raw = storage.getItem(slot);
+      } catch {
+        return { status: 'storage-failed' };
+      }
+      const lossAfterRetrieval = ownershipLoss(expected);
+      if (lossAfterRetrieval) return { status: lossAfterRetrieval };
+    }
     if (raw !== expected) {
       retire('conflict');
       return { status: 'conflict' };
@@ -452,53 +496,50 @@ export function openCheckpoint(
     const live = snapshot;
     const expected = stored;
     if (!live || expected === null) return { status: 'conflict' };
-    const retrieved = verifyReadCopy(expected);
+    const retrieved = verifyCopy(expected);
+    if (retrieved.status === 'storage-failed') return { status: 'unavailable' };
     if (retrieved.status !== 'active') return retrieved;
     const published = structuredClone(live);
-    const final = verifyReadCopy(expected);
+    const final = verifyCopy(expected);
+    if (final.status === 'storage-failed') return { status: 'unavailable' };
     if (final.status !== 'active') return final;
     return { status: 'active', snapshot: published, automaticSend: 'disarmed' };
   }
 
   function accept(action: Action): ReturnType<Checkpoint['accept']> {
+    const live = snapshot;
+    let expected = stored;
     const { status } = check();
-    if (status !== 'active' || !snapshot) {
-      return { status: status === 'active' ? 'conflict' : status };
-    }
+    if (status !== 'active') return { status };
+    if (!live || expected === null) return { status: 'conflict' };
+    const loss = ownershipLoss(expected);
+    if (loss) return { status: loss };
     if (((action.type === 'bind-response' || action.type === 'bind-listing') && action.accountId !== initialGrant.accountId)
       || (action.type === 'dispatch-response' && action.submission.accountId !== initialGrant.accountId)) {
       return { status: 'invalid-transition' };
     }
-    const next = applyAction(snapshot, action);
+    const next = applyAction(live, action);
     if (!next || !isSnapshot(next, scope.kind)) return { status: 'invalid-transition' };
-    try {
-      if (storage.getItem(slot) !== stored) {
-        retire('conflict');
-        return { status: 'conflict' };
-      }
-      const sealed = next === snapshot ? undefined : seal(next, initialGrant, key);
-      const timing = deadlineStatus();
-      if (timing) {
-        if (timing === 'expired') expire(true);
-        return { status: timing };
-      }
-      if (sealed) {
-        if (sealed.status !== 'sealed') return { status: sealed.status };
-        // One synchronous replacement. Publish the new revision only after it succeeds.
+    const sealed = next === live ? undefined : seal(next, initialGrant, key);
+    const beforeWrite = verifyCopy(expected);
+    if (beforeWrite.status !== 'active') return { status: beforeWrite.status };
+    if (sealed) {
+      if (sealed.status !== 'sealed') return { status: sealed.status };
+      // The final comparison and replacement use synchronous tab storage.
+      try {
         storage.setItem(slot, sealed.raw);
-        stored = sealed.raw;
-        snapshot = next;
-        revision = next.revision;
+      } catch {
+        return { status: 'storage-failed' };
       }
-    } catch {
-      return { status: 'storage-failed' };
+      const lossAfterWrite = ownershipLoss(expected);
+      if (lossAfterWrite) return { status: lossAfterWrite };
+      expected = stored = sealed.raw;
+      snapshot = next;
+      revision = next.revision;
     }
-    const published = structuredClone(snapshot);
-    const timing = deadlineStatus();
-    if (timing) {
-      if (timing === 'expired') expire(true);
-      return { status: timing };
-    }
+    const published = structuredClone(next);
+    const final = verifyCopy(expected);
+    if (final.status !== 'active') return { status: final.status };
     return { status: 'accepted', snapshot: published };
   }
 
