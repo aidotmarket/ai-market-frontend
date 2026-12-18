@@ -3,7 +3,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { advanceAuthSessionOwner } from '@/lib/auth-session-owner';
 import { useAuthStore } from '@/store/auth';
-import { openCheckpoint } from './checkpoint';
+import { openCheckpoint, openLiveCheckpoint } from './checkpoint';
 import { createHttpListingAdmissionProvider, createListingAdmissionProvider, type ListingAdmissionDependencies } from './listing-admission';
 import { LISTING_TAB_FENCE } from './listing-admission-discovery';
 import type { ListingAdmission } from './listing';
@@ -1039,6 +1039,62 @@ describe('dormant listing admission', () => {
     // The provider cannot remove a seal on behalf of an unopened widget.
     expect(t.sessionStorage.getItem(slot)).not.toBeNull();
     expect([...initial.key]).toEqual(Array(32).fill(0));
+  });
+
+  it.each(['live reader', 'unopened seal'] as const)('preserves a confirmed cutoff on focus with a %s', async mode => {
+    vi.useFakeTimers();
+    const t = httpTab();
+    const shortened = { ...grant, expiresAt: now + 3500 };
+    t.fetch.mockResolvedValueOnce(http(200, { serverTime: now }, 'clock'))
+      .mockResolvedValueOnce(http(204)).mockResolvedValueOnce(delivery()).mockResolvedValueOnce(readback('revalidate', shortened));
+    await admit(t, 'Copyable at confirmed cutoff');
+    const admission = t.provider.snapshot().admission!;
+    const opened = mode === 'live reader'
+      ? openLiveCheckpoint(admission.options, 'restore', admission.credential, admission.key) : undefined;
+    if (opened && opened.status !== 'ready') throw new Error(opened.status);
+    const checkpoint = opened?.checkpoint;
+    const sealed = t.sessionStorage.entries.get(slot);
+    const untilUpperCutoff = shortened.expiresAt - admission.options.now!();
+    t.time.wall += untilUpperCutoff;
+    t.time.monotonic += untilUpperCutoff;
+    if (checkpoint) expect(checkpoint.read()).toEqual({ status: 'unavailable', clockUnavailable: true });
+    expect(t.sessionStorage.entries.get(slot)).toBe(sealed);
+
+    t.time.wall += 30;
+    t.time.monotonic += 30;
+    await vi.advanceTimersByTimeAsync(untilUpperCutoff + 30);
+    expect([...admission.key]).toEqual(Array(32).fill(0));
+    t.win.dispatchEvent(new Event('focus'));
+    expect(t.provider.snapshot().admission).toBe(admission);
+    if (checkpoint) {
+      expect(checkpoint.read()).toEqual({
+        status: 'expired', unsentDraft: { question: 'Copyable at confirmed cutoff' }, cleanupPending: false,
+      });
+      expect(t.sessionStorage.entries.has(slot)).toBe(false);
+    } else {
+      expect(t.sessionStorage.entries.get(slot)).toBe(sealed);
+    }
+    t.win.dispatchEvent(new Event('focus'));
+    expect(t.fetch).toHaveBeenCalledTimes(4);
+    t.deps.isCurrent.mockReturnValue(false);
+    if (checkpoint) expect(checkpoint.read()).toEqual({ status: 'expired', cleanupPending: false });
+  });
+
+  it('uses the last live checkpoint sample to reject a local clock regression', async () => {
+    const t = await admit(tab());
+    const admission = t.provider.snapshot().admission!;
+    const opened = openLiveCheckpoint(admission.options, 'restore', admission.credential, admission.key);
+    if (opened.status !== 'ready') throw new Error(opened.status);
+    const { checkpoint } = opened;
+    const sealed = t.sessionStorage.entries.get(slot);
+    t.deps.now.mockReturnValue(now + 100);
+    expect(checkpoint.read().status).toBe('active');
+    t.deps.now.mockReturnValue(now + 50);
+    expect(checkpoint.accept({ type: 'edit-question', question: 'Rejected during regression' })).toEqual({ status: 'unavailable' });
+    expect(checkpoint.read()).toEqual({ status: 'unavailable', clockUnavailable: true });
+    expect(t.sessionStorage.entries.get(slot)).toBe(sealed);
+    t.deps.now.mockReturnValue(now + 100);
+    expect(checkpoint.read().status).toBe('active');
   });
 
   it('clears only the matching sealed slot on authoritative revocation', async () => {

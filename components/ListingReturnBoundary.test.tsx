@@ -970,6 +970,16 @@ describe('marketplace document owner and HTTP admission', () => {
 
       h.clock.monotonic = h.clock.wall = expiresAt - 100_500;
       act(() => expect(replacement.provider.snapshot().admission?.options.authorizationTime?.()).toBeUndefined());
+      const canceled = sessionStorage.getItem(LISTING_RETURN_JOURNAL);
+      const requests = h.endpoints();
+      h.clock.monotonic = h.clock.wall = expiresAt - 99_000;
+      await lifecycle('focus', replacement.win);
+      await lifecycle('focus');
+      expect(question()).toBe(first);
+      expect(screen.getByRole('textbox', { name: 'Your question' })).toHaveProperty('readOnly', true);
+      expect(sessionStorage.getItem(`ai-market:continuity:${h.scope.flowId}`)).toBeNull();
+      expect(sessionStorage.getItem(LISTING_RETURN_JOURNAL)).toBe(canceled);
+      expect(h.endpoints()).toEqual(requests);
       expect(h.returnRequests).toHaveLength(2);
       expect(router.push).toHaveBeenCalledTimes(1);
     } finally { await h.close(); }

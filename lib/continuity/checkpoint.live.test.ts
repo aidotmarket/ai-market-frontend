@@ -23,7 +23,8 @@ function fixture(scope: FlowScope) {
     startedAt: 100, expiresAt: 200, minimumRevision: 0 };
   let time: number | undefined = grant.startedAt;
   const authorization = vi.fn<CheckpointOptions['authorization']>(() => grant);
-  const options = { storage: sessionStorage, scope, authorization, authorizationTime: () => time };
+  const authorizationTime = vi.fn(() => time);
+  const options = { storage: sessionStorage, scope, authorization, authorizationTime };
   const open = (operation: 'start' | 'restore') => {
     const result = openLiveCheckpoint(options, operation, credential, key);
     if (result.status !== 'ready') throw new Error(result.status);
@@ -34,11 +35,50 @@ function fixture(scope: FlowScope) {
   const checkpoint = open('start');
   const result = checkpoint.accept(edit);
   if (result.status !== 'accepted') throw new Error(result.status);
-  return { slot, grant, authorization, checkpoint, edit, open, draft: result.snapshot.draft,
+  return { slot, grant, authorization, authorizationTime, checkpoint, edit, open, draft: result.snapshot.draft,
     setTime: (value: number | undefined) => { time = value; } };
 }
 
 describe.each(scopes)('$kind live expiry', scope => {
+  it('distinguishes a sealed change from a write withheld before replacement', () => {
+    const f = fixture(scope);
+    const sealed = sessionStorage.getItem(f.slot);
+    const edit = scope.kind === 'listing' ? { type: 'edit-question', question: 'New question' } as const
+      : { type: 'edit-response', draft: { proposal: 'New quote', proposedPrice: '', timeline: '', open: true } } as const;
+    f.authorizationTime.mockReturnValueOnce(f.grant.startedAt).mockReturnValueOnce(undefined);
+    expect(f.checkpoint.accept(edit)).toEqual({ status: 'unavailable' });
+    expect(sessionStorage.getItem(f.slot)).toBe(sealed);
+    f.authorizationTime.mockReturnValueOnce(f.grant.startedAt).mockReturnValueOnce(f.grant.startedAt).mockReturnValueOnce(undefined);
+    expect(f.checkpoint.accept(edit)).toEqual({ status: 'unavailable', committed: true });
+    expect(sessionStorage.getItem(f.slot)).not.toBe(sealed);
+    expect(f.checkpoint.read()).toMatchObject({
+      status: 'active', automaticSend: 'disarmed', snapshot: {
+        revision: 2, draft: scope.kind === 'listing' ? { question: 'New question' } : { proposal: 'New quote' },
+      },
+    });
+  });
+
+  it.each(['owned copy', 'successor'] as const)('latches bare expiry in the writer and leaves reader cleanup for the %s', copy => {
+    const f = fixture(scope);
+    const sealed = sessionStorage.getItem(f.slot);
+    f.authorization.mockReturnValueOnce({ status: 'expired' });
+    expect(f.checkpoint.accept(f.edit)).toEqual({ status: 'expired' });
+    expect(sessionStorage.getItem(f.slot)).toBe(sealed);
+    if (copy === 'successor') {
+      const successor = f.open('restore');
+      const edit = scope.kind === 'listing' ? { type: 'edit-question', question: 'Successor question' } as const
+        : { type: 'edit-response', draft: { proposal: 'Successor quote', proposedPrice: '', timeline: '', open: true } } as const;
+      expect(successor.accept(edit).status).toBe('accepted');
+      successor.release();
+    }
+    const currentSeal = sessionStorage.getItem(f.slot);
+    expect(f.checkpoint.accept(f.edit)).toEqual({ status: 'expired' });
+    expect(f.checkpoint.read()).toEqual({ status: 'expired', cleanupPending: false });
+    expect(sessionStorage.getItem(f.slot)).toBe(copy === 'successor' ? currentSeal : null);
+    f.setTime(f.grant.expiresAt);
+    expect(f.checkpoint.read()).toEqual({ status: 'expired', cleanupPending: false });
+  });
+
   it('lets the reader retire the exact seal after a writer reaches cutoff', () => {
     const f = fixture(scope);
     const sealed = sessionStorage.getItem(f.slot);

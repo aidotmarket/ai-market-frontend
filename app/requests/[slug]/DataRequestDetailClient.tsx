@@ -375,9 +375,7 @@ export default function DataRequestDetailClient({
     setCheckpointReady(true);
     setCheckpointError('');
     setResponseDraft(snapshot.draft);
-    if (snapshot.confirmation) {
-      confirmedResponse.current = { ...snapshot.confirmation, requestId };
-    }
+    confirmedResponse.current = snapshot.confirmation ? { ...snapshot.confirmation, requestId } : null;
     const submission = snapshot.submission;
     if (submission) {
       responseAttempt.current = {
@@ -386,28 +384,34 @@ export default function DataRequestDetailClient({
       };
       setResponseError(submission.outcome === 'conflict' ? QUOTE_CONFLICT
         : submission.outcome === 'unconfirmed' ? QUOTE_NOT_CONFIRMED : 'Quote not recorded. Your entered quote is preserved.');
+    } else {
+      responseAttempt.current = null;
+      setResponseError('');
     }
   }, []);
 
-  const readCheckpoint = useCallback(() => {
+  const readCheckpoint = useCallback((committedAction?: Action['type']) => {
     if (!checkpoint.current || !isAuthSessionOwner(owner)) return null;
     const result = checkpoint.current.read();
     if (result.status === 'active' && result.snapshot.kind === 'respond') {
-      if (waitingForClock.current && admissionTarget) {
+      if ((waitingForClock.current || (committedAction && committedAction !== 'edit-response')) && admissionTarget) {
         waitingForClock.current = false;
         showCheckpoint(result.snapshot, admissionTarget);
+      } else if (committedAction === 'edit-response') {
+        setResponseDraft(result.snapshot.draft);
+        setCheckpointError('');
       }
       expiryWatch.current?.schedule();
       return result.snapshot;
     }
-    const draft = result.status === 'expired' && result.unsentDraft && 'proposal' in result.unsentDraft
+    const expired = result.status === 'expired' && result.unsentDraft && 'proposal' in result.unsentDraft
       ? result.unsentDraft : undefined;
+    const draft = expired && (expired.proposal || expired.proposedPrice || expired.timeline) ? expired : undefined;
     const clockUnavailable = result.status === 'unavailable' && result.clockUnavailable;
     if (draft || clockUnavailable) {
       waitingForClock.current = Boolean(clockUnavailable);
       hideCheckpoint();
-      const visibleDraft = draft && document.visibilityState === 'visible'
-        && (draft.proposal || draft.proposedPrice || draft.timeline) ? draft : undefined;
+      const visibleDraft = document.visibilityState === 'visible' ? draft : undefined;
       setExpiredDraft(visibleDraft);
       if (visibleDraft) setCheckpointError('');
     } else {
@@ -430,7 +434,7 @@ export default function DataRequestDetailClient({
     if (result.status === 'storage-failed' || result.status === 'capacity' || result.status === 'invalid-transition') {
       setCheckpointError(CHECKPOINT_WRITE_FAILED);
     } else {
-      readCheckpoint();
+      readCheckpoint(result.status !== 'accepted' && result.committed ? action.type : undefined);
     }
     return null;
   }, [owner, readCheckpoint]);
@@ -1053,7 +1057,7 @@ export default function DataRequestDetailClient({
       const keyConflict = status === 409 && typeof detail === 'string' && detail.includes('client_response_id');
       if (keyConflict || previousOutcome === 'conflict') {
         if (needsCheckpoint) acceptCheckpoint({ type: 'resolve-response', key, outcome: 'conflict' });
-        if (!current()) return;
+        if (!current() || responseAttempt.current !== attempt) return;
         attempt.outcome = 'conflict';
         setResponseError(QUOTE_CONFLICT);
       } else {
@@ -1061,7 +1065,7 @@ export default function DataRequestDetailClient({
         const definitive = refused && previousOutcome === 'refused';
         attempt.outcome = definitive && (!needsCheckpoint || acceptCheckpoint({ type: 'resolve-response', key, outcome: 'refused' }))
           ? 'refused' : 'unconfirmed';
-        if (!current()) return;
+        if (!current() || responseAttempt.current !== attempt) return;
         if (refused && attempt.outcome === 'unconfirmed') {
           const retryStatus = definitive ? 'The service refused the submission.'
             : status === 401 ? 'The retry requires session verification.' : 'The service refused the retry.';
@@ -1527,7 +1531,7 @@ export default function DataRequestDetailClient({
       )}
       {!isOwner && expiredDraft && (
         <section className="rounded-xl border border-gray-200 p-6">
-          <h2 className="text-lg font-semibold">Unsent response draft</h2>
+          <h2 className="text-lg font-semibold">Expired response draft</h2>
           <p role="status" className="mb-4 text-sm">This response draft expired. You can copy your entered quote.</p>
           <dl className="space-y-2 break-words">
             <dt>Proposal</dt>

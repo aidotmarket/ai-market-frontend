@@ -68,7 +68,8 @@ type ReadResult =
 type Checkpoint = {
   deadline: () => number;
   read: () => ReadResult;
-  accept: (action: Action) => { status: 'accepted'; snapshot: Snapshot } | { status: Failure };
+  /** A live write can seal its change before losing clock authority to publish it. */
+  accept: (action: Action) => { status: 'accepted'; snapshot: Snapshot } | { status: Failure; committed?: true };
   discard: () => ReadResult;
   /** Drop live state. Any sealed copy left behind is handled by the current owner or boot cleanup. */
   release: () => void;
@@ -337,6 +338,7 @@ function open(
   let retirement: 'revoked' | 'expired' | 'conflict' | 'released' | 'discarded' | undefined;
   let discardRequested = false;
   let revocationNeedsLookup = false;
+  let authoritativeExpiry = false;
   let unsentDraft: Snapshot['draft'] | undefined;
   let canRecoverDraft = true;
 
@@ -428,7 +430,17 @@ function open(
     if (discardRequested && stored === null && (retirement === 'discarded' || retirement === 'expired')) {
       return { status: 'revoked', cleanupPending: false };
     }
+    if (authoritativeExpiry) {
+      return writing ? { status: 'expired', cleanupPending: false } : expire(false);
+    }
     const decision = current();
+    if (liveExpiry && decision.status === 'expired') {
+      // A later matching grant cannot reopen this handle. The reader still owns cleanup.
+      authoritativeExpiry = true;
+      unsentDraft = undefined;
+      retire('expired');
+      return writing ? { status: 'expired', cleanupPending: false } : expire(false);
+    }
     const matching = decision.status === 'active' && scopeMatches(scope, decision.scope)
       && decision.credential === credential && decision.startedAt === initialGrant.startedAt;
     if (decision.status === 'revoked' || (decision.status === 'active' && matching
@@ -528,12 +540,13 @@ function open(
     }
     const next = applyAction(snapshot, action);
     if (!next || !isSnapshot(next, scope.kind)) return { status: 'invalid-transition' };
+    const changed = next !== snapshot;
     try {
       if (storage.getItem(slot) !== stored) {
         retire('conflict');
         return { status: 'conflict' };
       }
-      const sealed = next === snapshot ? undefined : seal(next, initialGrant, key);
+      const sealed = changed ? seal(next, initialGrant, key) : undefined;
       const timing = deadlineStatus();
       if (timing) {
         if (timing === 'expired' && !liveExpiry) expire(true);
@@ -554,7 +567,7 @@ function open(
     const timing = deadlineStatus();
     if (timing) {
       if (timing === 'expired' && !liveExpiry) expire(true);
-      return { status: timing };
+      return liveExpiry && changed ? { status: timing, committed: true } : { status: timing };
     }
     return { status: 'accepted', snapshot: published };
   }

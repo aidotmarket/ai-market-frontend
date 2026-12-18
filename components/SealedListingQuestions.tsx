@@ -218,14 +218,24 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
     }
 
     function revalidate() {
+      return readCurrent();
+    }
+
+    function readCurrent(committedAction?: Action['type']) {
       if (!active) return false;
       const result = checkpoint.read();
       const sameBinding = bindingIsCurrent();
       if (result.status === 'active' && sameBinding) {
-        if (!snapshot && result.snapshot.kind === 'listing') {
+        if ((!snapshot || committedAction) && result.snapshot.kind === 'listing') {
           snapshot = result.snapshot;
+          if (committedAction) {
+            if (committedAction === 'edit-question') sellerChoice = undefined;
+            writeFailed = false;
+          }
           const pending = snapshot.turns.at(-1);
-          if (pending?.result.kind === 'pending') unsaved = { type: 'interrupt-turn', ordinal: pending.ordinal, privateReply: pending.privateReply };
+          if (!abort && !unsaved && pending?.result.kind === 'pending') {
+            unsaved = { type: 'interrupt-turn', ordinal: pending.ordinal, privateReply: pending.privateReply };
+          }
           publish();
         }
         scheduleExpiry();
@@ -284,14 +294,16 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
         writeFailed = true;
         publish();
       } else {
-        revalidate();
+        readCurrent(result.status !== 'accepted' && result.committed ? action.type : undefined);
       }
       return null;
     }
 
     function saveTerminal(action: TerminalAction) {
       unsaved = undefined;
-      if (!accept(action) && snapshot) {
+      if (accept(action)) return;
+      const last = snapshot?.turns.at(-1);
+      if (last?.ordinal === action.ordinal && last.result.kind === 'pending') {
         unsaved = action;
         publish();
       }

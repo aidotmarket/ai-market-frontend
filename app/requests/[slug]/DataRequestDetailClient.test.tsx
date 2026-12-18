@@ -1042,7 +1042,7 @@ describe('DataRequestDetailClient authenticated fallback loading', () => {
       expect(field('Proposal')).toHaveProperty('value', 'Available dataset for review');
       act(() => vi.advanceTimersByTime(1));
       expect(screen.queryByRole('textbox', { name: 'Proposal' })).toBeNull();
-      expect(screen.getByRole('heading', { name: 'Unsent response draft' })).toBeTruthy();
+      expect(screen.getByRole('heading', { name: 'Expired response draft' })).toBeTruthy();
       expect(screen.getByText('Available dataset for review')).toBeTruthy();
       expect(screen.getByText(operation === 'edit' ? 'Updated before expiry' : '2 weeks')).toBeTruthy();
       expect(sessionStorage.getItem(slot)).toBeNull();
@@ -1139,6 +1139,64 @@ describe('DataRequestDetailClient authenticated fallback loading', () => {
       expect(mocks.submitDataRequestResponse).not.toHaveBeenCalled();
     });
 
+    it.each(['edit', 'dispatch'] as const)('adopts a sealed %s after one unavailable post-write clock sample', async operation => {
+      const f = admitted();
+      const clock = vi.fn<() => number | undefined>(() => f.grant.startedAt);
+      f.admission.options.authorizationTime = clock;
+      await f.mount();
+      fireEvent.click(screen.getByRole('button', { name: 'Respond' }));
+      fillQuote();
+      const sealed = sessionStorage.getItem(slot);
+      // Three samples for the preceding read and two before the write.
+      for (let sample = 0; sample < 5; sample++) clock.mockReturnValueOnce(f.grant.startedAt);
+      clock.mockReturnValueOnce(undefined);
+      if (operation === 'edit') edit('Timeline', 'Updated visible timeline');
+      else fireEvent.submit(submit().form!);
+      expect(sessionStorage.getItem(slot)).not.toBe(sealed);
+      expect(mocks.submitDataRequestResponse).not.toHaveBeenCalled();
+
+      const { options, credential, key } = f.admission;
+      const opened = openCheckpoint(options, 'restore', credential, key);
+      if (opened.status !== 'ready') throw new Error(opened.status);
+      const read = opened.checkpoint.read();
+      opened.checkpoint.release();
+      if (read.status !== 'active' || read.snapshot.kind !== 'respond') throw new Error(read.status);
+      const { draft, submission } = read.snapshot;
+      expect(field('Proposal')).toHaveProperty('value', draft.proposal);
+      expect(field('Timeline')).toHaveProperty('value', operation === 'edit' ? 'Updated visible timeline' : '2 weeks');
+      expect(field('Timeline')).toHaveProperty('value', draft.timeline);
+      if (operation === 'dispatch') {
+        expect(submission?.outcome).toBe('unconfirmed');
+        expect(screen.getByText(/original submission remains unconfirmed/)).toBeTruthy();
+        await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Check saved quotes' })));
+        expect(mocks.submitDataRequestResponse).not.toHaveBeenCalled();
+      }
+
+      mocks.submitDataRequestResponse.mockImplementationOnce(async () => ({ ...keyedQuote(), request_id: requestId }));
+      fireEvent.click(submit());
+      await screen.findByText('Quote recorded');
+      expect(mocks.submitDataRequestResponse).toHaveBeenCalledTimes(1);
+      expect(mocks.submitDataRequestResponse.mock.calls[0][1]).toMatchObject({
+        proposal: draft.proposal, proposed_timeline: draft.timeline,
+      });
+      if (submission) expect(mocks.submitDataRequestResponse.mock.calls[0][1]).toEqual(submission.payload);
+    });
+
+    it('does not send after bare expiry during dispatch even if the next grant looks active', async () => {
+      const f = admitted();
+      await f.mount();
+      fireEvent.click(screen.getByRole('button', { name: 'Respond' }));
+      fillQuote();
+      for (let sample = 0; sample < 3; sample++) f.authorization.mockReturnValueOnce(f.grant);
+      f.authorization.mockReturnValueOnce({ status: 'expired' });
+      fireEvent.submit(submit().form!);
+      fireEvent.focus(window);
+      expect(screen.queryByRole('textbox', { name: 'Proposal' })).toBeNull();
+      expect(screen.queryByText('Available dataset for review')).toBeNull();
+      expect(sessionStorage.getItem(slot)).toBeNull();
+      expect(mocks.submitDataRequestResponse).not.toHaveBeenCalled();
+    });
+
     it.each(['expiry', 'revocation', 'owner change', 'other resource'] as const)('retires the form after %s', async loss => {
       const f = admitted();
       const view = await f.mount();
@@ -1164,8 +1222,9 @@ describe('DataRequestDetailClient authenticated fallback loading', () => {
 
     it.each([
       ['authorization', 'clock loss'], ['final read', 'clock loss'],
-      ['authorization', 'cutoff'], ['final read', 'cutoff'],
+      ['authorization', 'cutoff'], ['final read', 'cutoff'], ['timer', 'cutoff'],
     ] as const)('keeps only the live quote draft after %s observes %s', async (phase, transition) => {
+      if (phase === 'timer') vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
       const f = admitted();
       let time: number | undefined = f.grant.startedAt;
       f.admission.options.authorizationTime = () => time;
@@ -1182,7 +1241,7 @@ describe('DataRequestDetailClient authenticated fallback loading', () => {
       if (phase === 'authorization') {
         f.authorization.mockImplementationOnce(() => { time = changedTime; return f.grant; });
         fireEvent.focus(window);
-      } else {
+      } else if (phase === 'final read') {
         const getItem = Storage.prototype.getItem;
         let reads = 0;
         const read = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(function (this: Storage, key: string) {
@@ -1191,6 +1250,9 @@ describe('DataRequestDetailClient authenticated fallback loading', () => {
         });
         fireEvent.focus(window);
         read.mockRestore();
+      } else {
+        time = f.grant.expiresAt;
+        act(() => vi.advanceTimersByTime(f.grant.expiresAt - f.grant.startedAt));
       }
       expect(signal.aborted).toBe(true);
       expect(screen.queryByRole('textbox', { name: 'Proposal' })).toBeNull();
@@ -1202,6 +1264,8 @@ describe('DataRequestDetailClient authenticated fallback loading', () => {
         fireEvent.focus(window);
       }
       expect(screen.getByText('Available dataset for review')).toBeTruthy();
+      expect(screen.getByRole('heading', { name: 'Expired response draft' })).toBeTruthy();
+      expect(screen.queryByRole('heading', { name: 'Unsent response draft' })).toBeNull();
       expect(screen.queryByRole('button', { name: 'Submit Response' })).toBeNull();
       expect(screen.queryByRole('button', { name: 'Check saved quotes' })).toBeNull();
       expect(sessionStorage.getItem(slot)).toBeNull();

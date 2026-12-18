@@ -408,7 +408,7 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
     const publication = request;
     const canceled = returnRecord?.phase === 'canceled' ? returnRecord : undefined;
     const currentCancellation = () => canceled && request === publication && returnRecord === canceled && journalCurrent();
-    return {
+    const admission: ListingAdmission = {
       operation: 'restore',
       authOwner: expected.authOwner,
       credential: grant.credential,
@@ -433,7 +433,11 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
         authorizationTime() {
           const now = time(false);
           if (now === undefined || now < grant.startedAt) return;
-          if (!deps.clock || now < deadline) return now;
+          if (!deps.clock) {
+            if (view.admission === admission && request === publication && bindingIsCurrent(expected)) latestTime = now;
+            return now;
+          }
+          if (now < deadline) return now;
           // A qualified lower bound is required to infer expiry.
           const lower = deps.clock.lowerBound?.();
           return lower !== undefined && lower >= deadline ? lower : undefined;
@@ -464,6 +468,7 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
         return response;
       },
     };
+    return admission;
   }
 
   function stillStarting(expected: Origin, advanceClock = true) {
@@ -991,6 +996,11 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
     const focus = (event: Event) => {
       if (event.target !== win || origin !== expected) return;
       if (returnRequest && !marketplaceOwner) return;
+      if (view.admission && isVisible() && bindingIsCurrent(expected)) {
+        const observed = time(false);
+        // Let the mounted reader recheck its publication and exact seal at cutoff.
+        if (observed !== undefined && expiryConfirmed(observed)) return;
+      }
       if (sealed && (deps.clock || !request || decision)) invalidate(expected);
       else observeRoute();
     };

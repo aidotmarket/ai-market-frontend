@@ -567,6 +567,59 @@ describe('admitted listing Q&A through InquiryWidget', () => {
     expect(question()).toBe('');
   });
 
+  it('shows the sealed edit when only the post-write clock sample is unavailable', async () => {
+    const f = fixture();
+    const clock = vi.fn<() => number | undefined>(() => f.grant.startedAt);
+    f.admission.options.authorizationTime = clock;
+    render(widget(f.admission));
+    edit('Previous question');
+    clock.mockReturnValueOnce(f.grant.startedAt).mockReturnValueOnce(f.grant.startedAt).mockReturnValueOnce(undefined);
+    edit('Latest visible question');
+    expect(question()).toBe('Latest visible question');
+    expect(f.snapshot().draft.question).toBe(question());
+    expect(f.streamQuestion).not.toHaveBeenCalled();
+    f.streamQuestion.mockResolvedValueOnce({ outcome: 'retrieval_unavailable' });
+    ask();
+    expect(f.streamQuestion).toHaveBeenCalledExactlyOnceWith('Latest visible question', 'en', expect.any(AbortSignal));
+    await settle();
+  });
+
+  it('leaves a sealed begin-turn interrupted and recoverable when its post-write clock sample is unavailable', () => {
+    const f = fixture();
+    const clock = vi.fn<() => number | undefined>(() => f.grant.startedAt);
+    f.admission.options.authorizationTime = clock;
+    render(widget(f.admission));
+    edit('Question to recover');
+    // Three samples for Ask's read and two before the write.
+    for (let sample = 0; sample < 5; sample++) clock.mockReturnValueOnce(f.grant.startedAt);
+    clock.mockReturnValueOnce(undefined);
+    ask();
+    expect(question()).toBe('');
+    expect(f.snapshot().turns).toMatchObject([{ question: 'Question to recover', result: { kind: 'interrupted' } }]);
+    expect(screen.queryByText('Checking public information…')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Ask allAI' })).toHaveProperty('disabled', true);
+    fireEvent.focus(window);
+    expect(f.streamQuestion).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'Keep question as interrupted' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Use this question' }));
+    expect(question()).toBe('Question to recover');
+    expect(f.snapshot().draft.question).toBe(question());
+    expect(f.streamQuestion).not.toHaveBeenCalled();
+  });
+
+  it('retires after one bare expiry in an edit even if the next grant looks active', () => {
+    const f = fixture();
+    render(widget(f.admission));
+    edit('Previously active draft');
+    f.authorization.mockReturnValueOnce({ status: 'expired' });
+    edit('Edit rejected by expiry');
+    fireEvent.focus(window);
+    expect(question()).toBe('');
+    expect(screen.queryByRole('button', { name: 'Ask allAI' })).toBeNull();
+    expect(sessionStorage.getItem(f.slot)).toBeNull();
+    expect(f.streamQuestion).not.toHaveBeenCalled();
+  });
+
   it('suspends on transient authorization failure and needs a fresh matching admission to recover', () => {
     const f = fixture();
     const view = render(widget(f.admission));
