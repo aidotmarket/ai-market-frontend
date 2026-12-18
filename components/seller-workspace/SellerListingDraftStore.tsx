@@ -2,7 +2,7 @@
 
 import {authorityCode} from '@/lib/vectoraizHandoff';
 import {createContext,useCallback,useContext,useEffect,useLayoutEffect,useMemo,useRef,useState,useSyncExternalStore} from 'react';
-import {readListingDraft,saveListingDraft,createListingDraft,readSampleAmendment,saveSampleAmendment,type SampleAmendmentDraft,type ListingDraftContent,type SavedListingDraft} from '@/api/sellerListingDraft';
+import {readListingDraft,saveListingDraft,createListingDraft,discardListingDraft,readSampleAmendment,saveSampleAmendment,type ListingDraftDiscardResult,type SampleAmendmentDraft,type ListingDraftContent,type SavedListingDraft} from '@/api/sellerListingDraft';
 import {authSessionOwner,assertAuthSessionOwner,isAuthSessionOwner} from '@/lib/auth-session-owner';
 import {beginSellerWorkspaceDraftObservation,checkSellerWorkspaceCrashDraft,clearSellerWorkspaceCrashDraft} from '@/lib/seller-workspace-crash-access';
 import {useAuthStore} from '@/store/auth';
@@ -17,7 +17,7 @@ export class SampleSourceChangedError extends Error {}
 export class SampleSaveUnverifiedError extends Error {}
 export type SampleSourceBinding={draftId:string|null;check:(draftId:string|null)=>Promise<void>};
 type DraftStore={importDraft:(request:AuthorityImportRequest)=>Promise<AuthorityImportReceipt>;draft:SavedListingDraft|null;available:boolean;loaded:boolean;error:boolean;sampleCapability:boolean;sampleIndices:number[];
-  selectionSavePending:boolean;selectionSaveFailed:boolean;requestLoad:()=>void;reload:ReloadListingDraft;retry:()=>void;startNewDraft:(requestId:string)=>Promise<SavedListingDraft>;
+  selectionSavePending:boolean;selectionSaveInFlight:boolean;selectionSaveFailed:boolean;requestLoad:()=>void;reload:ReloadListingDraft;retry:()=>void;startNewDraft:(requestId:string)=>Promise<SavedListingDraft>;discardDraft:(draftId:string,reason?:string)=>Promise<ListingDraftDiscardResult>;
   stageDescription:(publication:PublicationReceipt,description:string,requestId:string)=>Promise<SavedListingDraft>;
   beginSelectionSave:()=>void;finishSelectionSave:(succeeded:boolean)=>void;setVisibleSampleIndices:(indices:number[]|null,unresolved?:boolean)=>void;
   saveListingFields:(fields:ListingDraftContent,baselineVersion?:number,descriptionOnly?:boolean)=>Promise<number>;saveLicenseSelection:(selection:LicenseSelection)=>Promise<void>;saveSamples:(indices:number[],targetId?:string,sampleSource?:SampleSourceBinding)=>Promise<void>};
@@ -222,7 +222,7 @@ function OwnedSellerListingDraftProvider({owner,enabled,sampleCapability,childre
   const visibleSelection=visibleSamples?.draftGeneration===draftGeneration?visibleSamples:null;
   const selectionMismatch=!!visibleSelection&&(visibleSelection.unresolved||JSON.stringify(visibleSelection.indices)!==JSON.stringify(sampleIndices));
   const value=useMemo<DraftStore>(()=>({draft,available:enabled,loaded,error,sampleCapability,sampleIndices,
-    selectionSavePending:selectionSaveCount>0||selectionMismatch,selectionSaveFailed,reload,requestLoad:()=>setRequested(true),retry:()=>{if(draftVisit.current)clearSellerWorkspaceCrashDraft();setRequested(true);setRetryKey(value=>value+1);},
+    selectionSavePending:selectionSaveCount>0||selectionMismatch,selectionSaveInFlight:selectionSaveCount>0,selectionSaveFailed,reload,requestLoad:()=>setRequested(true),retry:()=>{if(draftVisit.current)clearSellerWorkspaceCrashDraft();setRequested(true);setRetryKey(value=>value+1);},
     importDraft:async(request)=>{
       if(draftVisit.current)clearSellerWorkspaceCrashDraft();
       const operation=owner.queue.catch(()=>undefined).then(async()=>{
@@ -251,6 +251,42 @@ function OwnedSellerListingDraftProvider({owner,enabled,sampleCapability,childre
         owner.draft=result;owner.draftGeneration+=1;owner.version=result.version;owner.loaded=true;owner.pending=null;owner.saveRevision+=1;
         owner.selectionSaveCount=0;owner.selectionSaveFailed=false;setVisibleSamples(null);
         publish(owner);setLoaded(true);setError(false);return result;
+      });
+      owner.queue=operation;return operation;
+    },
+    discardDraft:async(draftId,reason)=>{
+      const operation=owner.queue.catch(()=>undefined).then(async()=>{
+        assertAuthSessionOwner(owner.session);
+        const stillCurrent=()=>owner.draftGeneration===draftGeneration&&matchesDraft(owner,draftId);
+        if(!enabled||!loaded||!owner.loaded||!stillCurrent())throw new DraftChangedError();
+        const result=await discardListingDraft(draftId,{reason});
+        assertAuthSessionOwner(owner.session);
+        if(!stillCurrent())throw new DraftChangedError();
+        // Retire reads that overlapped the write and prove the current pointer
+        // when an idempotent replay or a discard elsewhere returns no replacement.
+        owner.reconciliationRevision+=1;
+        let next=result.replacement_draft;
+        let nextLoaded=true;
+        if(next){
+          if(draftVisit.current)clearSellerWorkspaceCrashDraft();
+        }else{
+          const observeDraft=beginDraftRead();
+          try{
+            next=await readListingDraft();
+            assertAuthSessionOwner(owner.session);
+            if(next?.draft_id===draftId)throw new DraftChangedError();
+            observeDraft(next);
+          }catch{
+            next=null;
+            nextLoaded=false;
+          }
+          assertAuthSessionOwner(owner.session);
+        }
+        owner.draft=next;owner.version=next?.version??0;owner.loaded=nextLoaded;
+        owner.draftGeneration+=1;owner.pending=null;owner.saveRevision+=1;
+        owner.selectionSaveCount=0;owner.selectionSaveFailed=false;setVisibleSamples(null);
+        publish(owner);setLoaded(nextLoaded);setError(!nextLoaded);
+        return result;
       });
       owner.queue=operation;return operation;
     },

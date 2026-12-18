@@ -82,6 +82,29 @@ export function listingDraftError(error:unknown):{message:string;alreadyPublishe
   return {message:detail.code==='DRAFT_ALREADY_PUBLISHED'?'This draft has already been published. Start another listing to choose new files.':'You already have a listing draft in progress. Open Seller Workspace to finish it before starting another.',alreadyPublished:detail.code==='DRAFT_ALREADY_PUBLISHED'};
 }
 
+export function discardListingDraftError(error: unknown): string {
+  const response = record(record(error)?.response);
+  const status = typeof response?.status === 'number' ? response.status : undefined;
+  const rawDetail = record(response?.data)?.detail;
+  const detail = record(rawDetail);
+  const code = typeof detail?.code === 'string'
+    ? detail.code
+    : (typeof rawDetail === 'string' ? rawDetail : undefined);
+  if (code === 'DRAFT_ALREADY_PUBLISHED' || code === 'DRAFT_HAS_LIVE_PUBLICATION') {
+    return 'This draft has already been published and cannot be discarded.';
+  }
+  if (code === 'DRAFT_HAS_ACTIVE_ORDERS') {
+    return 'This listing has active orders and cannot be discarded.';
+  }
+  if (status === 404 || code === 'NOT_FOUND') {
+    return 'This draft is no longer available. Refresh the workspace to load your current draft.';
+  }
+  if (status === 503) {
+    return 'Discarding drafts is temporarily unavailable. Try again shortly.';
+  }
+  return "We couldn't discard this draft. Refresh and try again.";
+}
+
 export function sampleAmendmentErrorCode(error: unknown): string | undefined {
   const detail = record(record(record(error)?.response)?.data)?.detail;
   const code = typeof detail === 'string' ? detail : record(detail)?.code ?? (error instanceof Error ? error.message : undefined);

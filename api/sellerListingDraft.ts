@@ -28,9 +28,21 @@ export interface SavedListingDraft {
   authority_version_id?: string | null;
   base_listing_version_id?: string | null;
   review_run_id?: string | null;
+  status?: 'draft' | 'prepared' | 'published' | 'superseded';
+  history?: { ever_approved: boolean; ever_published: boolean };
   version: number;
   content: ListingDraftContent;
   updated_at: string;
+}
+
+export interface ListingDraftDiscardResult {
+  discarded_draft_id: string;
+  prior_status: 'draft' | 'prepared' | 'superseded';
+  status: 'superseded';
+  already_discarded: boolean;
+  current_draft_cleared: boolean;
+  replacement_draft: SavedListingDraft | null;
+  expired_sample_bindings: number;
 }
 const path = '/seller-workspace/listing-draft';
 export async function readListingDraft(signal?: AbortSignal): Promise<SavedListingDraft | null> {
@@ -45,6 +57,18 @@ export async function saveListingDraft(content: ListingDraftContent, version: nu
 
 export async function createListingDraft(requestId:string):Promise<SavedListingDraft> {
   return (await nativeWrite<{draft:SavedListingDraft}>('/seller-workspace/listing-drafts', {request_id:requestId,content:EMPTY_LISTING_DRAFT})).draft;
+}
+
+export async function discardListingDraft(
+  draftId: string,
+  options?: { reason?: string; signal?: AbortSignal },
+): Promise<ListingDraftDiscardResult> {
+  const body = options?.reason ? { reason: options.reason } : {};
+  return await nativeWrite<ListingDraftDiscardResult>(
+    `/seller-workspace/listing-drafts/${encodeURIComponent(draftId)}/discard`,
+    body,
+    options?.signal,
+  );
 }
 
 export type SampleAmendmentDraft = SavedListingDraft & {
