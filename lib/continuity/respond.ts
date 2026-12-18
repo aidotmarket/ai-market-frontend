@@ -14,10 +14,11 @@ export type RespondSetupIntent = {
 export type RespondSetupNavigation = {
   /** Acknowledge a deliberate departure under current authority for this exact revision. */
   prepare: (intent: RespondSetupIntent, from: string, to: string) => boolean;
-  /** Discard this visit's handoff synchronously, including any pending acknowledgement. */
+  /** Revoke the handoff and any pending acknowledgement synchronously, then withdraw its intent. */
   abandon: (intent: RespondSetupIntent) => void;
   /** Independent, current authorization for this document and route visit. */
   isCurrent: (intent: RespondSetupIntent, route: string) => boolean;
+  /** Notify after updating exact-route authority on arrival, history traversal, or revocation. */
   subscribe: (invalidate: () => void) => () => void;
 };
 
@@ -39,9 +40,25 @@ export type RespondAdmission = {
  * The default route has no provider, storage access, or key source. */
 export const RespondContinuity = createContext<RespondAdmission | null>(null);
 
+const abandonedSetupIntents = new WeakSet<RespondSetupIntent>();
+
+export function isAbandonedRespondSetup(intent: RespondSetupIntent) {
+  return abandonedSetupIntents.has(intent);
+}
+
+export function abandonRespondSetup(navigation: RespondSetupNavigation, intent: RespondSetupIntent) {
+  abandonedSetupIntents.add(intent);
+  try {
+    navigation.abandon(intent);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function isCurrentRespondSetup(navigation: RespondSetupNavigation, intent: RespondSetupIntent, route: string) {
   try {
-    return navigation.isCurrent(intent, route) === true;
+    return !isAbandonedRespondSetup(intent) && navigation.isCurrent(intent, route) === true;
   } catch {
     return false;
   }
@@ -49,7 +66,7 @@ export function isCurrentRespondSetup(navigation: RespondSetupNavigation, intent
 
 export function prepareRespondSetup(navigation: RespondSetupNavigation, intent: RespondSetupIntent, from: string, to: string) {
   try {
-    return navigation.prepare(intent, from, to) === true;
+    return !isAbandonedRespondSetup(intent) && navigation.prepare(intent, from, to) === true;
   } catch {
     return false;
   }
@@ -57,7 +74,7 @@ export function prepareRespondSetup(navigation: RespondSetupNavigation, intent: 
 
 export function openRespondCheckpoint(admission: RespondAdmission, accountId: string | null, isCurrentBinding: () => boolean, setupRoute?: string) {
   const { options, operation, credential, key, sellerSetup } = admission;
-  if (sellerSetup?.intent && (operation !== 'restore' || !setupRoute
+  if (sellerSetup?.intent && (isAbandonedRespondSetup(sellerSetup.intent) || operation !== 'restore' || !setupRoute
     || !scopeMatches(options.scope, sellerSetup.intent.scope))) return { status: 'unavailable' } as const;
   let opening = true;
   const scopedOptions: CheckpointOptions = {

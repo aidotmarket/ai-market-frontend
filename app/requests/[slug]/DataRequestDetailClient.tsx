@@ -1638,7 +1638,7 @@ export default function DataRequestDetailClient({
                 : readiness.status === 'unavailable' ? 'Seller readiness could not be checked. Your draft is preserved.'
                 : 'Checking seller readiness…'}</p>
               {readiness.status === 'setup' && setup && (
-                <button type="button" onClick={openSellerSetup} className="mt-2 text-[#3F51B5] underline">Open seller setup</button>
+                <button type="button" onClick={openSellerSetup} disabled={checkingResponse || submittingResponse} className="mt-2 text-[#3F51B5] underline disabled:opacity-50">Open seller setup</button>
               )}
               {readiness.status === 'unavailable' && (
                 <button type="button" onClick={readiness.refresh} className="mt-2 text-[#3F51B5] underline">Check seller readiness again</button>
