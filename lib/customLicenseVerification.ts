@@ -46,12 +46,22 @@ export async function hashLicenseComponentBytes(
   ]));
 }
 
-export async function verifyCustomText(bytes: Uint8Array, sourceSha256: string, licenseSha256: string, aiTraining: boolean): Promise<string | null> {
+export async function verifyCustomText(
+  bytes: Uint8Array,
+  sourceSha256: string,
+  licenseSha256: string,
+  aiTraining: boolean,
+  aiUseMode?: 'ai_evaluation_only',
+): Promise<string | null> {
   if (!/^[a-f0-9]{64}$/.test(sourceSha256) || !/^[a-f0-9]{64}$/.test(licenseSha256)) return null;
+  if (typeof aiTraining !== 'boolean' || (aiUseMode !== undefined && (aiUseMode !== 'ai_evaluation_only' || aiTraining !== false))) return null;
   let text: string;
   try { text = new TextDecoder('utf-8', {fatal: true}).decode(bytes); } catch { return null; }
   if (text !== canonicalizeCustomText(text) || !text.trim() || Array.from(text).length > MAX_CUSTOM_LICENSE_CODEPOINTS) return null;
   if (await sha256(bytes) !== sourceSha256) return null;
-  if (await hashLicenseComponentBytes(bytes, {kind: 'license', code: 'custom', version: '1', params: {ai_training: aiTraining, source_sha256: sourceSha256}}) !== licenseSha256) return null;
+  const params: Record<string, string | boolean> = aiUseMode === 'ai_evaluation_only'
+    ? {ai_training: false, ai_use_mode: 'ai_evaluation_only', source_sha256: sourceSha256}
+    : {ai_training: aiTraining, source_sha256: sourceSha256};
+  if (await hashLicenseComponentBytes(bytes, {kind: 'license', code: 'custom', version: '1', params}) !== licenseSha256) return null;
   return text;
 }

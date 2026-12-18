@@ -21,6 +21,13 @@ describe('guided editor source binding and saving',()=>{
   fireEvent.change(category,{target:{value:'ai-machine-learning'}});expect(category.value).toBe('ai-machine-learning');
  });
  it('hides the dead Review advance in an editor without draft saves',()=>{render(<SellerListingEditor initialContent={content} licensesEnabled onNext={vi.fn()}/>);expect(screen.queryByRole('button',{name:'Next: Review →'})).toBeNull();});
+ it('opens an existing draft with a null licence selection when listing licences are enabled',()=>{
+  render(<SellerListingEditor initialContent={{...content,license_selection:null}} savedVersion={4} licensesEnabled sourceVersion={7} categories={categories}/>);
+  expect((screen.getByLabelText('Title') as HTMLTextAreaElement).value).toBe('Sales');
+  expect(screen.queryByLabelText('Your license')).toBeNull();
+  fireEvent.click(screen.getByRole('button',{name:'Preview my listing'}));
+  expect(screen.getByText('Choose a licence')).toBeTruthy();
+ });
  it('removes the dead licence input only with licences on and previews the actual training choice',()=>{
   const view=render(<SellerListingEditor initialContent={content} licensesEnabled sourceVersion={7} categories={categories}/>);
   expect(screen.queryByLabelText('Your license')).toBeNull();fireEvent.click(screen.getByRole('button',{name:'Preview my listing'}));expect(screen.getByText(/ai.market Standard Data Licence v1.1.*training not allowed/)).toBeTruthy();
