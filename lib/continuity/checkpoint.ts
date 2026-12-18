@@ -468,7 +468,7 @@ export function openCheckpoint(
       // Recheck authority even if retrieval fails so retirement can still run.
     }
     if (raw != null && raw !== expected) observedReadCopy = undefined;
-    const previousObservation = observedReadCopy;
+    let previousObservation = observedReadCopy;
     // Let synchronous reentry use this observation. The sealed copy also
     // identifies the revision, so an edit cannot inherit its evidence.
     if (raw === expected && stored === expected) observedReadCopy = expected;
@@ -477,13 +477,23 @@ export function openCheckpoint(
       if (result.status !== 'active') return result;
       if (raw === undefined) return { status: 'unavailable' };
       if (stored !== expected) return { status: 'conflict' };
-      let confirmed: boolean;
-      try {
-        confirmed = raw === expected && storage.getItem(slot) === expected;
-      } catch {
-        return { status: 'unavailable' };
+      if (raw === expected) {
+        let confirmed: string | null;
+        try {
+          confirmed = storage.getItem(slot);
+        } catch {
+          return { status: 'unavailable' };
+        }
+        if (confirmed === expected) return final ? finishCheck(revision, true) : result;
+        if (confirmed === null) {
+          const afterLookup = finishCheck(revision, true);
+          // Keep the verified vacancy if cutoff authority is temporarily lost.
+          if (afterLookup.status === 'unavailable' && observedReadCopy === expected) {
+            previousObservation = expected;
+          }
+          if (afterLookup.status !== 'active') return afterLookup;
+        }
       }
-      if (confirmed) return final ? finishCheck(revision, true) : result;
       retire('conflict');
       return { status: 'conflict' };
     } finally {
