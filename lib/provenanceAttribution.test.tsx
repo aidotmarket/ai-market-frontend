@@ -1,7 +1,6 @@
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
-import PublisherCard from '@/components/listings/PublisherCard';
 import { MarketplaceListingCard } from '@/components/search/MarketplaceListingCard';
 import { buildListingSummary } from '@/lib/listingSummary';
 import { ANONYMOUS_PUBLISHER_NAME, resolveListingProvenance } from '@/lib/provenanceAttribution';
@@ -35,6 +34,7 @@ describe('K3 provenance attribution & Max Decision D7 (no Quality Score)', () =>
   it('resolves verified upstream public-source attribution without falling back to ai.market Seller', () => {
     const provenance = resolveListingProvenance({
       fulfillment_type: 'reference',
+      price: 0,
       publisher: {
         kind: 'marketplace',
         schema_version: 'seller-presentation-v1',
@@ -88,6 +88,28 @@ describe('K3 provenance attribution & Max Decision D7 (no Quality Score)', () =>
     expect(resolveListingProvenance({ ...result, fulfillment_type: 'file_download' })).toBeNull();
     expect(resolveListingProvenance({ ...result, public_reference: { ...alphaFoldReference, url: 'http://example.test' } })).toBeNull();
   });
+
+  it('rejects source attribution from a reference publisher on a commercial listing', () => {
+    const publisher = {
+      kind: 'reference',
+      schema_version: 'seller-presentation-v1',
+      display_name: 'Agency',
+    } as const;
+    const listing = { ...cardBase, publisher, price: 10, purchasable: true };
+
+    expect(resolveListingProvenance({ publisher })).toBeNull();
+    expect(resolveListingProvenance(listing)).toBeNull();
+    expect(resolveListingProvenance(listing, alphaFoldReference)).toBeNull();
+    expect(resolveListingProvenance({ ...listing, fulfillment_type: 'reference' }, alphaFoldReference)).toBeNull();
+    expect(renderToStaticMarkup(<MarketplaceListingCard listing={listing} />)).not.toContain('Indexed public source');
+  });
+
+  it.each(['ai.market\u200bSeller', 'ai.mar\u200dket Seller', '\u2060ai.market Seller\ufeff'])(
+    'omits generic seller labels containing invisible characters (%j)',
+    (display_name) => {
+      expect(resolveListingProvenance({ publisher: { display_name } })).toBeNull();
+    },
+  );
 
   it('never emits provenance for display-only generated samples', () => {
     expect(
@@ -169,20 +191,7 @@ describe('K3 provenance attribution & Max Decision D7 (no Quality Score)', () =>
     expect(anonHtml).toContain('100 views');
   });
 
-  it('displays reference publishers and skips anonymous names in summaries', () => {
-    const html = renderToStaticMarkup(
-      <PublisherCard
-        publisher={{
-          kind: 'reference',
-          schema_version: 'seller-presentation-v1',
-          display_name: 'European Environment Agency (EEA)',
-        }}
-      />,
-    );
-    expect(html).toContain('Source: European Environment Agency (EEA)');
-    expect(html).toContain('Indexed public source');
-    expect(html).not.toContain('ai.market Seller');
-
+  it('skips anonymous names in summaries', () => {
     expect(
       buildListingSummary({
         title: 'Synthetic Retail Sales',

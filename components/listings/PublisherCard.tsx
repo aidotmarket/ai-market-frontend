@@ -1,10 +1,14 @@
-import type { PublisherPublicInfo } from '@/types';
-import { resolveListingProvenance } from '@/lib/provenanceAttribution';
+import type { PublicSourceReference, PublisherPublicInfo } from '@/types';
+import { resolveListingProvenance, resolvePublicSourceProvenance } from '@/lib/provenanceAttribution';
 import { VERIFIED_DOMAIN_CHIP, VERIFIED_DOMAIN_EXPLANATION, verifiedDomainAriaLabel, NO_RATINGS_YET, SELLER_RATINGS_UNAVAILABLE, SELLER_RATINGS_LABEL, sellerRatingText } from './publisherStrings';
 
-export default function PublisherCard({ publisher }: { publisher?: PublisherPublicInfo | null }) {
+export default function PublisherCard({ publisher, verifiedReference }: {
+  publisher?: PublisherPublicInfo | null;
+  verifiedReference?: PublicSourceReference | null;
+}) {
   if (!publisher || publisher.kind === 'generated_sample') return null;
-  const provenance = resolveListingProvenance({ publisher });
+  const provenance = publisher.kind === 'reference'
+    ? resolvePublicSourceProvenance(verifiedReference) : resolveListingProvenance({ publisher });
   if (provenance?.kind === 'public_source') {
     return (
       <div className="rounded-xl border border-gray-200 p-6">

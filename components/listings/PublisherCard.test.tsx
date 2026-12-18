@@ -69,11 +69,17 @@ describe('publisher presentation', () => {
   it.each([null, undefined])('omits an absent flag-off publisher (%s)', (publisher) => {
     expect(renderToStaticMarkup(<PublisherCard publisher={publisher} />)).toBe('');
   });
-  it('shows only the source name even if a reference contains stray seller fields', () => {
-    render(<PublisherCard publisher={{ ...anonymous, kind: 'reference', display_name: 'Synthetic public agency', stripe_connected: true } as PublisherPublicInfo} />);
+  it('uses the verified projection for source attribution even if the publisher has stray seller fields', () => {
+    const publisher = { ...anonymous, kind: 'reference', display_name: 'Unverified name', stripe_connected: true } as const;
+    expect(renderToStaticMarkup(<PublisherCard publisher={publisher} />)).toBe('');
+    render(<PublisherCard publisher={publisher} verifiedReference={{
+      publisher: 'Synthetic public agency', label: 'Download',
+      url: 'https://example.test/data', license_url: 'https://example.test/licence',
+      metadata_url: 'https://example.test/metadata',
+    }} />);
     expect(screen.getByText('Source: Synthetic public agency')).toBeTruthy();
     expect(screen.getByText('Indexed public source')).toBeTruthy();
-    expect(screen.queryByText(/Stripe|purchases|ratings|ai.market Seller|supplied by the seller|mediates sales/)).toBeNull();
+    expect(screen.queryByText(/Unverified name|Stripe|purchases|ratings|ai.market Seller|supplied by the seller|mediates sales/)).toBeNull();
   });
   it('omits generated sample publishers entirely', () => {
     expect(renderToStaticMarkup(<PublisherCard publisher={{ ...anonymous, kind: 'generated_sample' }} />)).toBe('');

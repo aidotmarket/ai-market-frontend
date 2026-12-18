@@ -5,6 +5,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { browseResponse, conflictingShortDescription, listingSummaryCases, markdownDescription } from '@/tests/listingSummaryFixture';
+import type { ListingPublicListItem } from '@/types';
 
 const auth = vi.hoisted(() => ({ isAuthenticated: false }));
 vi.mock('@/store/auth', () => ({ useAuthStore: () => auth }));
@@ -62,7 +63,7 @@ describe('homepage listing grid', () => {
     };
   }
 
-  async function featuredCardLinks(items: ReturnType<typeof listing>[]) {
+  async function featuredCardLinks(items: ListingPublicListItem[]) {
     fetchPublicListings.mockResolvedValueOnce({ ...browseResponse, items });
     fetchFeaturedFeed.mockResolvedValueOnce(null);
     fetchDataRequests.mockResolvedValueOnce({ items: [] });
@@ -138,30 +139,45 @@ describe('homepage listing grid', () => {
     ]);
   });
 
-  it('keeps distinct pairs that would collide when joined with a delimiter', async () => {
-    expect(await featuredCardLinks([listing('first', 'A:B', 'C'), listing('second', 'A', 'B:C')]))
-      .toEqual(['/listings/first', '/listings/second']);
-  });
-
-  it('requests newest data listings and labels verified homepage references', async () => {
-    const unverified = {
-      ...browseResponse.items[0], id: 'unverified', slug: 'unverified', title: 'Unverified source dataset',
-      fulfillment_type: 'reference', price: 0,
-    };
-    const verified = {
-      ...unverified, id: 'verified', slug: 'verified', title: 'Verified source dataset',
-      pricing: { ...unverified.pricing, price: 0 },
-      purchasable: false, purchase_hold_reason: 'public_source_reference',
-      publisher: { display_name: 'ai.market Seller' }, quality_score: 0,
+  it('keeps verified references out of Featured and fills the row after the named sellers', async () => {
+    const anonymous = ['anon-1', 'anon-2', 'anon-3'].map((slug) => listing(slug, 'ai.market Seller', slug));
+    const references = ['ref-1', 'ref-2', 'ref-3', 'ref-4', 'ref-5'].map((slug): ListingPublicListItem => ({
+      ...listing(slug, 'European Environment Agency (EEA)', slug),
+      publisher: { kind: 'reference', schema_version: 'seller-presentation-v1', display_name: 'European Environment Agency (EEA)' },
+      fulfillment_type: 'reference',
+      price: 0,
+      pricing: { ...browseResponse.items[0].pricing, price: 0 },
+      purchasable: false,
+      purchase_hold_reason: 'public_source_reference',
       public_reference: {
         publisher: 'European Environment Agency (EEA)', label: 'Download',
         url: 'https://example.test/data', license_url: 'https://example.test/licence',
         metadata_url: 'https://example.test/metadata',
       },
+    }));
+    const named = [listing('veridyne', 'VERIDYNE', 'Dataset One'), listing('truetrace', 'TrueTrace', 'Dataset Two')];
+
+    expect(await featuredCardLinks([...anonymous, ...references, ...named])).toEqual([
+      '/listings/veridyne', '/listings/truetrace', '/listings/anon-1', '/listings/anon-2',
+    ]);
+    expect(screen.getByText('VERIDYNE')).toBeTruthy();
+    expect(screen.getByText('TrueTrace')).toBeTruthy();
+    expect(screen.queryByText(/Indexed public source|Quality Score|0\/100|Not yet rated/i)).toBeNull();
+  });
+
+  it('keeps distinct pairs that would collide when joined with a delimiter', async () => {
+    expect(await featuredCardLinks([listing('first', 'A:B', 'C'), listing('second', 'A', 'B:C')]))
+      .toEqual(['/listings/first', '/listings/second']);
+  });
+
+  it('requests newest data listings and leaves unlabelled public source references off the homepage', async () => {
+    const listing = {
+      ...browseResponse.items[0], slug: 'synthetic-reference', title: 'Synthetic public source dataset',
+      fulfillment_type: 'reference', price: 0,
     };
     const fetchMock = vi.fn(async (url: string) => {
       const params = new URL(url, 'https://example.test').searchParams;
-      const items = params.getAll('fulfillment_type').includes('reference') ? [unverified, verified] : [];
+      const items = params.getAll('fulfillment_type').includes(listing.fulfillment_type) ? [listing] : [];
       return Response.json({ ...browseResponse, items });
     });
     const api = await vi.importActual<typeof import('@/lib/api')>('@/lib/api');
@@ -175,11 +191,7 @@ describe('homepage listing grid', () => {
       expect(fetchMock).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(
         /\/api\/v1\/public\/listings\?per_page=50&sort=newest&fulfillment_type=ai_queryable&fulfillment_type=file_download&fulfillment_type=reference$/,
       ), { cache: 'no-store' });
-      expect(screen.queryByRole('heading', { name: unverified.title })).toBeNull();
-      const card = within(screen.getByRole('heading', { name: verified.title }).closest('a')!);
-      expect(card.getByText('Indexed public source')).toBeTruthy();
-      expect(card.getByText('Source: European Environment Agency (EEA)')).toBeTruthy();
-      expect(card.queryByText(/ai\.market Seller|Quality Score|0\/100|Not yet rated/i)).toBeNull();
+      expect(screen.queryByRole('heading', { name: listing.title })).toBeNull();
     } finally {
       vi.unstubAllGlobals();
     }
