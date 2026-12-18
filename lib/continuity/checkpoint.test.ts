@@ -496,6 +496,153 @@ describe('sealed continuity checkpoint', () => {
       expect(f.entries.size).toBe(0);
     });
 
+    describe('expiry ownership lookup', () => {
+      function atCutoff() {
+        const f = fixture(scope);
+        f.grant.accountId = 'account-a';
+        const cp = ready(f.open());
+        if (scope.kind === 'listing') {
+          accept(cp, question);
+          accept(cp, { type: 'begin-turn' });
+          accept(cp, { type: 'finish-turn', ordinal: 1, result: { kind: 'answered', answer: 'Private history' } });
+        }
+        const draft = accept(cp, laterEdit).draft;
+        const [slot, raw] = [...f.entries][0];
+        f.setTime(startedAt + hour);
+        return { ...f, cp, draft, slot, raw };
+      }
+
+      const expired = { status: 'expired', cleanupPending: false };
+
+      it.each(['cached copy', 'empty slot'])('keeps the draft after nested expiry returns the %s', observation => {
+        const f = atCutoff();
+        const recovered = { ...expired, unsentDraft: f.draft };
+        f.storage.getItem.mockImplementationOnce(slot => {
+          expect(f.cp.read()).toEqual(recovered);
+          return observation === 'cached copy' ? f.raw : f.entries.get(slot) ?? null;
+        });
+        expect(f.cp.read()).toEqual(recovered);
+        expect(f.cp.read()).toEqual(recovered);
+        expect(f.storage.removeItem).toHaveBeenCalledTimes(1);
+        expect(f.open('restore')).toEqual({ status: 'expired' });
+      });
+
+      it('bounds recursive ownership reads and keeps the draft', () => {
+        const f = atCutoff();
+        let lookups = 0;
+        f.storage.getItem.mockImplementation(slot => {
+          if (++lookups > 12) throw new Error('Unbounded lookup');
+          f.cp.read();
+          return f.entries.get(slot) ?? null;
+        });
+        expect(f.cp.read()).toEqual({ ...expired, unsentDraft: f.draft });
+        expect(lookups).toBeLessThanOrEqual(12);
+        expect(f.storage.removeItem).toHaveBeenCalledTimes(1);
+      });
+
+      it('bounds recursive reads from the authorization callback', () => {
+        const f = atCutoff();
+        let checks = 0;
+        f.authorization.mockImplementation(() => {
+          if (++checks > 6) throw new Error('Unbounded authorization');
+          expect(f.cp.read()).toEqual({ status: 'unavailable' });
+          return f.grant;
+        });
+        expect(f.cp.read()).toEqual({ ...expired, unsentDraft: f.draft });
+        expect(checks).toBeLessThanOrEqual(6);
+      });
+
+      it('honors a nested release before using the retrieved copy', () => {
+        const f = atCutoff();
+        f.storage.getItem.mockImplementationOnce(() => {
+          f.cp.release();
+          expect(f.cp.read()).toEqual({ status: 'unavailable' });
+          return f.raw;
+        });
+        expect(f.cp.read()).toEqual({ status: 'unavailable' });
+        expect(f.cp.discard()).toEqual({ status: 'unavailable' });
+        expect(f.entries.get(f.slot)).toBe(f.raw);
+        expect(f.storage.removeItem).not.toHaveBeenCalled();
+      });
+
+      it.each(['unavailable', 'expired'] as const)('honors a nested %s decision', status => {
+        const f = atCutoff();
+        f.storage.getItem.mockImplementationOnce(() => {
+          f.authorization.mockReturnValue({ status });
+          expect(f.cp.read()).toEqual(expired);
+          return f.raw;
+        });
+        expect(f.cp.read()).toEqual(expired);
+        f.authorization.mockReturnValue(f.grant);
+        expect(f.cp.read()).toEqual({ ...expired, unsentDraft: f.draft });
+        expect(f.storage.removeItem).toHaveBeenCalledTimes(1);
+      });
+
+      it('waits to remove the exact copy when authorization is withdrawn during lookup', () => {
+        const f = atCutoff();
+        f.storage.getItem.mockImplementationOnce(() => {
+          f.authorization.mockReturnValue({ status: 'unavailable' });
+          return f.raw;
+        });
+        expect(f.cp.read()).toEqual({ ...expired, cleanupPending: true });
+        expect(f.entries.get(f.slot)).toBe(f.raw);
+        expect(f.storage.removeItem).not.toHaveBeenCalled();
+        f.authorization.mockReturnValue(f.grant);
+        expect(f.cp.read()).toEqual({ ...expired, unsentDraft: f.draft });
+        expect(f.storage.removeItem).toHaveBeenCalledTimes(1);
+      });
+
+      it.each(['discard', 'revocation'])('keeps nested %s terminal across expiry', operation => {
+        const f = atCutoff();
+        const revoked = { status: 'revoked', cleanupPending: false };
+        f.storage.getItem.mockImplementationOnce(() => {
+          if (operation === 'discard') {
+            expect(f.cp.discard()).toEqual(revoked);
+          } else {
+            f.authorization.mockReturnValue({ status: 'revoked' });
+            expect(f.cp.read()).toEqual(revoked);
+          }
+          return f.raw;
+        });
+        expect(f.cp.read()).toEqual(revoked);
+        f.authorization.mockReturnValue(f.grant);
+        expect(f.cp.read()).toEqual(revoked);
+        expect(f.storage.removeItem).toHaveBeenCalledTimes(1);
+      });
+
+      it('keeps verified ownership when removal lands but its acknowledgement fails', () => {
+        const f = atCutoff();
+        const recovered = { ...expired, unsentDraft: f.draft };
+        f.storage.removeItem.mockImplementationOnce(slot => {
+          f.entries.delete(slot);
+          throw new Error('Removal acknowledgement lost');
+        });
+        expect(f.cp.read()).toEqual({ ...recovered, cleanupPending: true });
+        expect(f.cp.read()).toEqual(recovered);
+        expect(f.storage.removeItem).toHaveBeenCalledTimes(1);
+      });
+
+      it.each(['replaces the copy', 'rotates the binding', 'retires then replaces the copy'] as const)(
+        'withholds the draft and preserves the successor when lookup %s', transition => {
+          const f = atCutoff();
+          const successor = transition === 'rotates the binding' ? f.raw : `${f.raw}\n`;
+          f.storage.getItem.mockImplementationOnce(() => {
+            if (transition === 'retires then replaces the copy') {
+              expect(f.cp.read()).toEqual({ ...expired, unsentDraft: f.draft });
+            }
+            if (transition === 'rotates the binding') f.grant.sessionGeneration = 'successor';
+            f.entries.set(f.slot, successor);
+            return f.raw;
+          });
+          expect(f.cp.read()).toEqual(expired);
+          f.grant.sessionGeneration = 'session';
+          expect(f.cp.read()).toEqual(expired);
+          expect(f.entries.get(f.slot)).toBe(successor);
+          expect(f.storage.removeItem).toHaveBeenCalledTimes(transition === 'retires then replaces the copy' ? 1 : 0);
+        },
+      );
+    });
+
     describe.each(['retrieval', 'cloning'] as const)('authority changes during %s', phase => {
       it.each([
         ['revocation with failed cleanup', 'revoked'],
