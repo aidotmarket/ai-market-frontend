@@ -1,7 +1,7 @@
 'use client';
 
 import { createContext } from 'react';
-import { clearRetiredCheckpoint, openCheckpoint, type CheckpointOptions, type FlowScope } from './checkpoint';
+import { clearRetiredCheckpoint, openLiveCheckpoint, type CheckpointOptions, type FlowScope } from './checkpoint';
 
 export type RespondAdmission = {
   options: CheckpointOptions & { scope: Extract<FlowScope, { kind: 'respond' }> };
@@ -29,10 +29,10 @@ export function openRespondCheckpoint(admission: RespondAdmission, accountId: st
       return decision;
     },
   };
-  let result = openCheckpoint(scopedOptions, operation, credential, key);
+  let result = openLiveCheckpoint(scopedOptions, operation, credential, key);
   // Effect remounts may encounter the slot this admission already started.
   if (operation === 'start' && result.status === 'exists') {
-    result = openCheckpoint(scopedOptions, 'restore', credential, key);
+    result = openLiveCheckpoint(scopedOptions, 'restore', credential, key);
   }
   if (result.status === 'expired' || result.status === 'revoked') clearRetiredCheckpoint(scopedOptions, credential);
   opening = false;

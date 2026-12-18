@@ -18,7 +18,7 @@ import {
 } from '@/api/data-requests';
 import { authSessionOwner, isAuthSessionOwner, subscribeAuthSessionOwner } from '@/lib/auth-session-owner';
 import { buyerRequestAnonymizationEnabled, exactPublicationPreview, hasPrivatePublication, isRequestId, ownerRequestHref } from '@/lib/buyer-request-publication';
-import { emptyRespondDraft, sameRespondDraft as sameResponseDraft, type Action, type RespondDraft, type RespondSubmission } from '@/lib/continuity/state';
+import { emptyRespondDraft, sameRespondDraft as sameResponseDraft, type Action, type RespondDraft, type RespondSubmission, type Snapshot } from '@/lib/continuity/state';
 import { openRespondCheckpoint, RespondContinuity, type RespondCheckpoint } from '@/lib/continuity/respond';
 import RequestConversation, { PRIVATE_CONVERSATION_HEADING_ID } from '@/components/RequestConversation';
 import { formatDate } from '@/lib/format';
@@ -344,12 +344,10 @@ export default function DataRequestDetailClient({
   const expiryWatch = useRef<{ schedule: () => void; stop: () => void } | null>(null);
   const [checkpointReady, setCheckpointReady] = useState(false);
   const [checkpointError, setCheckpointError] = useState('');
+  const [expiredDraft, setExpiredDraft] = useState<RespondDraft>();
+  const waitingForClock = useRef(false);
 
-  const suspendCheckpoint = useCallback(() => {
-    expiryWatch.current?.stop();
-    expiryWatch.current = null;
-    checkpoint.current?.release();
-    checkpoint.current = null;
+  const hideCheckpoint = useCallback(() => {
     responseAttempt.current = null;
     confirmedResponse.current = null;
     responseOperation.current?.abort();
@@ -363,16 +361,60 @@ export default function DataRequestDetailClient({
     setResponseError('');
   }, []);
 
+  const suspendCheckpoint = useCallback(() => {
+    expiryWatch.current?.stop();
+    expiryWatch.current = null;
+    checkpoint.current?.release();
+    checkpoint.current = null;
+    waitingForClock.current = false;
+    setExpiredDraft(undefined);
+    hideCheckpoint();
+  }, [hideCheckpoint]);
+
+  const showCheckpoint = useCallback((snapshot: Snapshot<'respond'>, requestId: string) => {
+    setCheckpointReady(true);
+    setCheckpointError('');
+    setResponseDraft(snapshot.draft);
+    if (snapshot.confirmation) {
+      confirmedResponse.current = { ...snapshot.confirmation, requestId };
+    }
+    const submission = snapshot.submission;
+    if (submission) {
+      responseAttempt.current = {
+        ...submission, requestId,
+        payload: Object.freeze(submission.payload), draft: Object.freeze(submission.draft),
+      };
+      setResponseError(submission.outcome === 'conflict' ? QUOTE_CONFLICT
+        : submission.outcome === 'unconfirmed' ? QUOTE_NOT_CONFIRMED : 'Quote not recorded. Your entered quote is preserved.');
+    }
+  }, []);
+
   const readCheckpoint = useCallback(() => {
     if (!checkpoint.current || !isAuthSessionOwner(owner)) return null;
     const result = checkpoint.current.read();
     if (result.status === 'active' && result.snapshot.kind === 'respond') {
+      if (waitingForClock.current && admissionTarget) {
+        waitingForClock.current = false;
+        showCheckpoint(result.snapshot, admissionTarget);
+      }
       expiryWatch.current?.schedule();
       return result.snapshot;
     }
-    suspendCheckpoint();
+    const draft = result.status === 'expired' && result.unsentDraft && 'proposal' in result.unsentDraft
+      ? result.unsentDraft : undefined;
+    const clockUnavailable = result.status === 'unavailable' && result.clockUnavailable;
+    if (draft || clockUnavailable) {
+      waitingForClock.current = Boolean(clockUnavailable);
+      hideCheckpoint();
+      const visibleDraft = draft && document.visibilityState === 'visible'
+        && (draft.proposal || draft.proposedPrice || draft.timeline) ? draft : undefined;
+      setExpiredDraft(visibleDraft);
+      if (visibleDraft) setCheckpointError('');
+    } else {
+      suspendCheckpoint();
+    }
     return null;
-  }, [owner, suspendCheckpoint]);
+  }, [admissionTarget, hideCheckpoint, owner, showCheckpoint, suspendCheckpoint]);
 
   const checkCheckpoint = useCallback(() => !needsCheckpoint || readCheckpoint() !== null, [needsCheckpoint, readCheckpoint]);
 
@@ -388,10 +430,10 @@ export default function DataRequestDetailClient({
     if (result.status === 'storage-failed' || result.status === 'capacity' || result.status === 'invalid-transition') {
       setCheckpointError(CHECKPOINT_WRITE_FAILED);
     } else {
-      suspendCheckpoint();
+      readCheckpoint();
     }
     return null;
-  }, [owner, suspendCheckpoint]);
+  }, [owner, readCheckpoint]);
 
   useLayoutEffect(() => {
     responseAttempt.current = null;
@@ -403,35 +445,26 @@ export default function DataRequestDetailClient({
     setResponseError('');
     setCheckpointReady(false);
     setCheckpointError('');
+    setExpiredDraft(undefined);
+    waitingForClock.current = false;
     if (admission) {
       setWasConnected(true);
       const accountId = isAuthenticated ? userId : null;
       if (admissionTarget === admission.options.scope.resourceId && admission.authOwner === owner && accountId !== undefined) {
+        const path = location.pathname;
         const opened = openRespondCheckpoint(admission, accountId, () => {
           const auth = useAuthStore.getState();
           return auth.hydrated && isAuthSessionOwner(owner) && auth.isAuthenticated === isAuthenticated
-            && (!isAuthenticated || auth.user?.id === accountId);
+            && (!isAuthenticated || auth.user?.id === accountId)
+            && visitActive.current && currentContext.current === context && location.pathname === path;
         });
         if (opened.status === 'ready') {
           const { checkpoint: handle, snapshot } = opened;
           checkpoint.current = handle;
-          setCheckpointReady(true);
-          setResponseDraft(snapshot.draft);
+          showCheckpoint(snapshot, admissionTarget);
           setResponseRead(null);
           // A detail read that discovered the resource may already have read the list.
           setResponseReload(reload => reload + 1);
-          if (snapshot.confirmation) {
-            confirmedResponse.current = { ...snapshot.confirmation, requestId: admissionTarget };
-          }
-          const submission = snapshot.submission;
-          if (submission) {
-            responseAttempt.current = {
-              ...submission, requestId: admissionTarget,
-              payload: Object.freeze(submission.payload), draft: Object.freeze(submission.draft),
-            };
-            setResponseError(submission.outcome === 'conflict' ? QUOTE_CONFLICT
-              : submission.outcome === 'unconfirmed' ? QUOTE_NOT_CONFIRMED : 'Quote not recorded. Your entered quote is preserved.');
-          }
           const now = admission.options.now ?? Date.now;
           let timer: ReturnType<typeof setTimeout> | undefined;
           let scheduledDeadline: number | undefined;
@@ -451,6 +484,8 @@ export default function DataRequestDetailClient({
             }, Math.max(0, deadline - now()));
           };
           window.addEventListener('pageshow', revalidate);
+          window.addEventListener('focus', revalidate);
+          window.addEventListener('popstate', revalidate);
           window.addEventListener('pagehide', suspendCheckpoint);
           document.addEventListener('visibilitychange', revalidate);
           expiryWatch.current = {
@@ -458,6 +493,8 @@ export default function DataRequestDetailClient({
             stop: () => {
               clearTimeout(timer);
               window.removeEventListener('pageshow', revalidate);
+              window.removeEventListener('focus', revalidate);
+              window.removeEventListener('popstate', revalidate);
               window.removeEventListener('pagehide', suspendCheckpoint);
               document.removeEventListener('visibilitychange', revalidate);
             },
@@ -485,7 +522,8 @@ export default function DataRequestDetailClient({
         mutationPending.current = false;
       }
     };
-  }, [context, requestRecord.resourceId, admission, admissionTarget, needsCheckpoint, owner, userId, isAuthenticated, readCheckpoint, suspendCheckpoint]);
+  }, [context, requestRecord.resourceId, admission, admissionTarget, needsCheckpoint, owner, userId, isAuthenticated,
+    readCheckpoint, showCheckpoint, suspendCheckpoint]);
 
   const showOwnerResponseList = isOwner && responses.length > 0;
   const showPublicResponseCount = hasResponseCount && !showOwnerResponseList;
@@ -512,7 +550,7 @@ export default function DataRequestDetailClient({
   const conflictReceipt = attempt?.outcome === 'conflict' ? attempt.conflictingResponseId : undefined;
   const receipts = attempt ? ownResponses.filter(row => row.id === conflictReceipt)
     : ownResponses.filter(row => !confirmedResponse.current || row.id === confirmedResponse.current.responseId);
-  const showReceipt = !isOwner && (checkpointConfirmed || ((listStatus === 'ready' || listStatus === 'failed') && receipts.length > 0));
+  const showReceipt = !isOwner && !expiredDraft && (checkpointConfirmed || ((listStatus === 'ready' || listStatus === 'failed') && receipts.length > 0));
   const staleZeroResponseCount = responseCount === 0 && showReceipt && confirmedResponse.current?.requestId === requestId;
   const lastCheckTime = checkedTime(request?.publication_checked_at);
   const nextCheckTime = checkedTime(request?.publication_retry_at);
@@ -581,7 +619,7 @@ export default function DataRequestDetailClient({
     const key = attempt.payload.client_response_id;
     if (needsCheckpoint) {
       const saved = acceptCheckpoint({ type: 'resolve-response', key, outcome: 'confirmed', responseId: response.id });
-      if (!checkpoint.current) return;
+      if (responseAttempt.current !== attempt) return;
       if (saved) setResponseDraft(saved.draft);
     } else {
       setResponseDraft(draft => sameResponseDraft(draft, attempt.draft) ? EMPTY_RESPONSE_DRAFT : draft);
@@ -922,6 +960,7 @@ export default function DataRequestDetailClient({
       if (!current() || token !== auth.token || user !== auth.user) return;
       if (!Array.isArray(saved) || !saved.every(row => matchesResponseScope(row, requestId, userId))) return;
       applySupplierResponses(saved, requestId, userId, !responseRefusal);
+      if (!current()) return;
       setResponseRead({ ...read, status: 'ready' });
     } catch {
       if (current() && (listStatus === 'failed' || responseAttempt.current?.outcome === 'refused')) {
@@ -994,7 +1033,7 @@ export default function DataRequestDetailClient({
       const exact = exactResponse([response], key, request.id, userId);
       if (!exact) throw new Error('Unconfirmed response');
       recordResponse(request.id, attempt, exact);
-      if (previousOutcome === 'refused' && hasResponseCount) {
+      if (current() && previousOutcome === 'refused' && hasResponseCount) {
         setRequest({ ...request, response_count: responseCount + 1 });
       }
     } catch (err) {
@@ -1014,6 +1053,7 @@ export default function DataRequestDetailClient({
       const keyConflict = status === 409 && typeof detail === 'string' && detail.includes('client_response_id');
       if (keyConflict || previousOutcome === 'conflict') {
         if (needsCheckpoint) acceptCheckpoint({ type: 'resolve-response', key, outcome: 'conflict' });
+        if (!current()) return;
         attempt.outcome = 'conflict';
         setResponseError(QUOTE_CONFLICT);
       } else {
@@ -1021,6 +1061,7 @@ export default function DataRequestDetailClient({
         const definitive = refused && previousOutcome === 'refused';
         attempt.outcome = definitive && (!needsCheckpoint || acceptCheckpoint({ type: 'resolve-response', key, outcome: 'refused' }))
           ? 'refused' : 'unconfirmed';
+        if (!current()) return;
         if (refused && attempt.outcome === 'unconfirmed') {
           const retryStatus = definitive ? 'The service refused the submission.'
             : status === 401 ? 'The retry requires session verification.' : 'The service refused the retry.';
@@ -1483,6 +1524,20 @@ export default function DataRequestDetailClient({
 
       {!isOwner && checkpointError && (
         <p role="status" className="mb-4 text-sm text-amber-900">{checkpointError}</p>
+      )}
+      {!isOwner && expiredDraft && (
+        <section className="rounded-xl border border-gray-200 p-6">
+          <h2 className="text-lg font-semibold">Unsent response draft</h2>
+          <p role="status" className="mb-4 text-sm">This response draft expired. You can copy your entered quote.</p>
+          <dl className="space-y-2 break-words">
+            <dt>Proposal</dt>
+            <dd className="whitespace-pre-wrap">{expiredDraft.proposal}</dd>
+            <dt>Proposed Price (USD)</dt>
+            <dd className="whitespace-pre-wrap">{expiredDraft.proposedPrice}</dd>
+            <dt>Timeline</dt>
+            <dd className="whitespace-pre-wrap">{expiredDraft.timeline}</dd>
+          </dl>
+        </section>
       )}
       {!isOwner && checkpointReady && !responseDraft.open && isOpenForResponses && !showReceipt
         && (isAuthenticated || (request.slug && !responseRefusal)) && (

@@ -138,10 +138,11 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
   useLayoutEffect(() => bindResource?.({ listingId, destination }), [bindResource, listingId, destination]);
 
   useLayoutEffect(() => {
+    const path = location.pathname;
     const bindingIsCurrent = () => {
       const auth = useAuthStore.getState();
       return auth.hydrated && isAuthSessionOwner(owner) && auth.isAuthenticated === isAuthenticated
-        && authSessionIdentity(auth) === accountId;
+        && authSessionIdentity(auth) === accountId && location.pathname === path;
     };
     if (!admission || suspendedAdmissions.current.has(admission) || !hydrated
       || accountId === undefined || admission.authOwner !== owner
@@ -159,7 +160,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
     }
     const { checkpoint } = opened;
     const scope = { listingId, destination, ...listingVisit(admission) };
-    const { streamQuestion, managedStream, recovery, anonymousReturn } = admission;
+    const { streamQuestion, managedStream, recovery, anonymousReturn, onClockUnavailable } = admission;
     const suspendAdmission = () => {
       suspendedAdmissions.current.add(admission);
       returnedDraft.current = null;
@@ -191,6 +192,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
     let inquiryId: string | undefined;
 
     function publish() {
+      if (!snapshot) return;
       setView({ snapshot, writeFailed, unsavedTurn: Boolean(unsaved), sellerChoice,
         restoredQuestion, sellerPending: Boolean(sellerRequest), sellerUnconfirmed, sellerConflict, sellerError, inquiryId });
     }
@@ -220,21 +222,32 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
       const result = checkpoint.read();
       const sameBinding = bindingIsCurrent();
       if (result.status === 'active' && sameBinding) {
+        if (!snapshot && result.snapshot.kind === 'listing') {
+          snapshot = result.snapshot;
+          const pending = snapshot.turns.at(-1);
+          if (pending?.result.kind === 'pending') unsaved = { type: 'interrupt-turn', ordinal: pending.ordinal, privateReply: pending.privateReply };
+          publish();
+        }
         scheduleExpiry();
         return true;
       }
       const draft = !recovery && sameBinding && result.status === 'expired' && result.unsentDraft && 'question' in result.unsentDraft
         ? result.unsentDraft.question : undefined;
-      if (draft !== undefined) {
-        // The expired handle has dropped its history and key. Keep checking
-        // the binding while its live-only draft is visible.
-        suspendAdmission();
-        controls.current = null;
+      const clockUnavailable = sameBinding && result.status === 'unavailable' && result.clockUnavailable;
+      if (draft !== undefined || clockUnavailable) {
+        if (draft !== undefined) suspendAdmission();
         snapshot = null;
+        sellerChoice = undefined;
+        restoredQuestion = undefined;
         unsaved = undefined;
         abort?.();
+        if (sellerRequest) sellerUnconfirmed = true;
+        sellerRequest?.abort();
+        sellerRequest = undefined;
         clearTimeout(expiryTimer);
+        scheduledDeadline = undefined;
         setView({ snapshot: null, draft });
+        if (clockUnavailable) onClockUnavailable?.();
       } else {
         suspend();
       }
@@ -253,7 +266,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
     }
 
     function accept(action: Action) {
-      if (!active || !bindingIsCurrent()) return null;
+      if (!active || !snapshot || !bindingIsCurrent()) return null;
       const result = checkpoint.accept(action);
       scheduleExpiry();
       if (result.status === 'accepted' && result.snapshot.kind === 'listing') {
@@ -411,7 +424,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
       publish();
       try {
         const inquiry = await createInquiry(listingId, exactQuestion, true, controller.signal);
-        if (!revalidate()) return;
+        if (sellerRequest !== controller || !revalidate()) return;
         inquiryId = inquiry.id;
         if (restoredQuestion === exactQuestion) {
           restoredQuestion = undefined;
@@ -421,13 +434,13 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
           accept({ type: 'edit-question', question: '' });
         }
       } catch (error) {
-        if (!revalidate()) return;
+        if (sellerRequest !== controller || !revalidate()) return;
         const failure = sellerQuestionFailure(error, copy);
         if (failure.kind === 'unconfirmed') sellerUnconfirmed = true;
         else if (failure.kind === 'conflict') sellerConflict = true;
         else sellerError = failure.message;
       } finally {
-        if (active && snapshot) {
+        if (sellerRequest === controller && active && snapshot) {
           sellerRequest = undefined;
           publish();
         }
@@ -489,6 +502,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
       }
     });
     window.addEventListener('focus', revalidate);
+    window.addEventListener('popstate', revalidate);
     window.addEventListener('pageshow', revalidate);
     window.addEventListener('pagehide', hide);
     document.addEventListener('visibilitychange', revalidate);
@@ -498,12 +512,13 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
     const stopWidgetDraft = recovery || admission.requirePreparedReturn ? undefined : registerListingWidgetDraft(() =>
       active && bindingIsCurrent() && snapshot?.draft.question && !isListingQuestionProtected(snapshot, snapshot.draft.question)
         ? { scope, question: snapshot.draft.question } : undefined);
-    scheduleExpiry();
+    if (snapshot) scheduleExpiry();
     publish();
     return () => {
       stopWidgetDraft?.();
       unsubscribe();
       window.removeEventListener('focus', revalidate);
+      window.removeEventListener('popstate', revalidate);
       window.removeEventListener('pageshow', revalidate);
       window.removeEventListener('pagehide', hide);
       document.removeEventListener('visibilitychange', revalidate);
@@ -517,7 +532,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
 
   const { snapshot, draft, writeFailed, unsavedTurn, sellerChoice, restoredQuestion, sellerPending, sellerUnconfirmed,
     sellerConflict, sellerError, inquiryId } = view;
-  const question = snapshot?.draft.question ?? draft ?? initialInput?.question ?? '';
+  const question = snapshot?.draft.question ?? (visible ? draft : undefined) ?? initialInput?.question ?? '';
   const pending = snapshot?.turns.at(-1)?.result.kind === 'pending';
   const sellerButton = (text: string, ordinal?: number, sourceRevision?: number) => {
     if (admission?.recovery || isListingQuestionProtected(snapshot, text)) return null;
@@ -576,10 +591,11 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
         </button>
       </div>}
       {!returnHold && !snapshot && (!initialEditable || initialInput) && <p role="status" className="mb-3 text-sm text-gray-700">
-        {initialInput?.pending ? 'Opening Listing Q&A…' : 'Listing Q&A is unavailable for this session.'}
+        {draft && visible ? 'Listing Q&A expired. Your unsent draft is available to copy.'
+          : initialInput?.pending ? 'Opening Listing Q&A…' : 'Listing Q&A is unavailable for this session.'}
       </p>}
       <textarea aria-label="Your question" autoComplete="off" rows={3} value={question}
-        readOnly={!snapshot && !initialEditable}
+        readOnly={draft !== undefined || (!snapshot && !initialEditable)}
         onChange={(event) => {
           const current = controls.current;
           if (current && current.admission === admission) current.accept({ type: 'edit-question', question: event.target.value });

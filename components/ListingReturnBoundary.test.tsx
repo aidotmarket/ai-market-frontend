@@ -523,7 +523,9 @@ describe('marketplace document owner and HTTP admission', () => {
       const recovered = provider.snapshot().admission!;
       expect(recovered).not.toBe(initial);
       h.clock.wall = 100;
-      act(() => expect(recovered.options.authorizationTime?.()).toBeUndefined());
+      expect(recovered.options.authorizationTime?.()).toBeUndefined();
+      expect(question()).toBe(first);
+      edit(independent);
       expect(question()).toBe('');
       expect(recovered.key.every(byte => byte === 0)).toBe(true);
       expect(sessionStorage.getItem(slot)).toBe(sealed);
@@ -538,6 +540,34 @@ describe('marketplace document owner and HTTP admission', () => {
       expect(h.endpoints()).toHaveLength(requests);
       expect(sessionStorage.getItem(slot)).toBe(sealed);
       expect(h.abandon).not.toHaveBeenCalled();
+    } finally { await h.close(); }
+  });
+
+  it('uses the qualified lower clock bound for a draft-only expiry in the HTTP Listing UI', async () => {
+    const h = httpListing({ withDocumentOwner: true });
+    h.setCutoff(110_000);
+    try {
+      await h.admit();
+      await h.ask();
+      edit(independent);
+      const admission = h.original.provider.snapshot().admission!;
+      const slot = `ai-market:continuity:${h.scope.flowId}`;
+      const sealed = sessionStorage.getItem(slot);
+      h.clock.monotonic = h.clock.wall = 11_000;
+      expect(admission.options.authorization(h.scope, h.authorization.credential)).toMatchObject({ status: 'active' });
+      expect(h.original.provider.snapshot().admission).toBe(admission);
+      expect(sessionStorage.getItem(slot)).toBe(sealed);
+
+      edit('Too late to seal');
+      expect(question()).toBe(independent);
+      expect(screen.getByRole('textbox', { name: 'Your question' })).toHaveProperty('readOnly', true);
+      expect(screen.queryByRole('button', { name: 'Ask allAI' })).toBeNull();
+      expect(screen.queryByText(first)).toBeNull();
+      expect(sessionStorage.getItem(slot)).toBeNull();
+      expect(h.turns()).toHaveLength(1);
+      expect(router.push).not.toHaveBeenCalled();
+      act(() => h.setAuthority('current', 'revoked'));
+      expect(question()).toBe('');
     } finally { await h.close(); }
   });
 

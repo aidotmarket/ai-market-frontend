@@ -513,6 +513,60 @@ describe('admitted listing Q&A through InquiryWidget', () => {
     expect(question()).toBe('');
   });
 
+  it.each([
+    ['authorization', 'clock loss'], ['final read', 'clock loss'],
+    ['authorization', 'cutoff'], ['final read', 'cutoff'],
+  ] as const)('keeps only the live draft after %s observes %s', async (phase, transition) => {
+    const f = fixture();
+    let time: number | undefined = f.grant.startedAt;
+    f.admission.options.storage = sessionStorage;
+    f.admission.options.authorizationTime = () => time;
+    const view = render(widget(f.admission));
+    let complete!: (response: Awaited<ReturnType<ListingAdmission['streamQuestion']>>) => void;
+    f.streamQuestion.mockReturnValueOnce(new Promise(resolve => { complete = resolve; }));
+    edit('Pending private question');
+    ask();
+    edit('My independent live draft');
+    const sealed = sessionStorage.getItem(f.slot);
+    expect(sealed).not.toContain('My independent live draft');
+    const changedTime = transition === 'clock loss' ? undefined : f.grant.expiresAt;
+    if (phase === 'authorization') {
+      f.authorization.mockImplementationOnce(() => { time = changedTime; return f.grant; });
+      fireEvent.focus(window);
+    } else {
+      const getItem = Storage.prototype.getItem;
+      let reads = 0;
+      const read = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(function (this: Storage, key: string) {
+        if (key === f.slot && ++reads === 2) time = changedTime;
+        return getItem.call(this, key);
+      });
+      fireEvent.focus(window);
+      read.mockRestore();
+    }
+    if (transition === 'clock loss') {
+      fireEvent.focus(window);
+      expect(question()).toBe('');
+      expect(sessionStorage.getItem(f.slot)).toBe(sealed);
+      time = f.grant.expiresAt;
+      fireEvent.focus(window);
+    }
+    expect(screen.queryByText('Pending private question')).toBeNull();
+    expect(f.streamQuestion.mock.calls[0][2].aborted).toBe(true);
+    expect(question()).toBe('My independent live draft');
+    expect(screen.getByRole('textbox', { name: 'Your question' })).toHaveProperty('readOnly', true);
+    expect(screen.queryByRole('button', { name: 'Ask allAI' })).toBeNull();
+    expect(screen.queryByText('Pending private question')).toBeNull();
+    expect(sessionStorage.getItem(f.slot)).toBeNull();
+    await act(async () => complete({ outcome: 'retrieval_unavailable' }));
+    expect(question()).toBe('My independent live draft');
+    expect(f.streamQuestion).toHaveBeenCalledTimes(1);
+    expect(conversations.createInquiry).not.toHaveBeenCalled();
+
+    if (phase === 'authorization') act(() => auth('other-account'));
+    else view.rerender(widget(f.admission, 'listing-b', 'beta'));
+    expect(question()).toBe('');
+  });
+
   it('suspends on transient authorization failure and needs a fresh matching admission to recover', () => {
     const f = fixture();
     const view = render(widget(f.admission));

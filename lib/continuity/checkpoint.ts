@@ -62,7 +62,8 @@ type ReadResult =
   | { status: 'active'; snapshot: Snapshot; automaticSend: 'disarmed' }
   | { status: 'expired'; unsentDraft?: Snapshot['draft']; cleanupPending: boolean }
   | { status: 'revoked'; cleanupPending: boolean }
-  | { status: 'conflict' | 'unavailable' };
+  | { status: 'conflict' }
+  | { status: 'unavailable'; clockUnavailable?: true };
 
 type Checkpoint = {
   deadline: () => number;
@@ -218,10 +219,25 @@ function removeByCredential(storage: TabStorage, scope: FlowScope, credential: s
 /** The server must issue the per-flow key and a random 32-byte credential. This layer
  * consumes current server authorization and has no path that mints or renews it. */
 export function openCheckpoint(
+  options: CheckpointOptions, operation: 'start' | 'restore', credential: string, serverKey: Uint8Array,
+) {
+  return open(options, operation, credential, serverKey, false);
+}
+
+/** For mounted UI callers with synchronous native storage and read-only
+ * authorization. The live reader owns draft disclosure and expiry cleanup. */
+export function openLiveCheckpoint(
+  options: CheckpointOptions, operation: 'start' | 'restore', credential: string, serverKey: Uint8Array,
+) {
+  return open(options, operation, credential, serverKey, true);
+}
+
+function open(
   options: CheckpointOptions,
   operation: 'start' | 'restore',
   credential: string,
   serverKey: Uint8Array,
+  liveExpiry: boolean,
 ): { status: 'ready'; checkpoint: Checkpoint } | { status: Failure } {
   const { storage, authorizationTime = options.now ?? Date.now, authorization } = options;
   const scope = { ...options.scope };
@@ -244,9 +260,14 @@ export function openCheckpoint(
   const initialGrant = { ...grant, scope };
   let deadline = grantDeadline(grant);
   function deadlineStatus() {
-    const time = authorizationTime();
-    if (time === undefined) return 'unavailable' as const;
-    if (time >= deadline) return 'expired' as const;
+    try {
+      const time = authorizationTime();
+      if (time === undefined || (liveExpiry && !Number.isSafeInteger(time))) return 'unavailable' as const;
+      if (time >= deadline) return 'expired' as const;
+    } catch (error) {
+      if (!liveExpiry) throw error;
+      return 'unavailable' as const;
+    }
   }
   const openingStatus = deadlineStatus();
   if (openingStatus) return { status: openingStatus };
@@ -317,6 +338,7 @@ export function openCheckpoint(
   let discardRequested = false;
   let revocationNeedsLookup = false;
   let unsentDraft: Snapshot['draft'] | undefined;
+  let canRecoverDraft = true;
 
   function dropSnapshot() {
     snapshot = undefined;
@@ -330,12 +352,14 @@ export function openCheckpoint(
     dropSnapshot();
   }
 
-  function discardOwnedCopy(retainLiveDraft = false): boolean {
-    if (stored === null && unsentDraft === undefined) return false;
-    let raw: string | null;
+  function readCopy() {
     try {
-      raw = storage.getItem(slot);
-    } catch {
+      return storage.getItem(slot);
+    } catch { return undefined; }
+  }
+
+  function discardCopy(raw: string | null | undefined, retainLiveDraft = false): boolean {
+    if (raw === undefined) {
       unsentDraft = undefined;
       return stored !== null;
     }
@@ -351,6 +375,10 @@ export function openCheckpoint(
     }
     stored = null;
     return false;
+  }
+
+  function discardOwnedCopy() {
+    return stored !== null && discardCopy(readCopy());
   }
 
   function cleanupRevokedCopy(): boolean {
@@ -373,11 +401,20 @@ export function openCheckpoint(
     return discardOwnedCopy();
   }
 
-  function expire(authorized: boolean): Extract<ReadResult, { status: 'expired' | 'revoked' }> {
+  function expire(authorized: boolean): Exclude<ReadResult, { status: 'active' }> {
     if (discardRequested || revision < minimumRevision) unsentDraft = undefined;
     // A stale revision must leave the current handle's sealed copy available
     // for that handle to verify and retire at the cutoff.
-    const cleanupPending = discardOwnedCopy(!discardRequested && revision >= minimumRevision);
+    const retainDraft = !discardRequested && revision >= minimumRevision
+      && (!liveExpiry || (authorized && canRecoverDraft));
+    let cleanupPending = false;
+    if (stored !== null || unsentDraft !== undefined) {
+      const raw = readCopy();
+      if (liveExpiry && retainDraft && raw !== undefined && raw === stored && deadlineStatus() !== 'expired') {
+        return { status: 'unavailable', clockUnavailable: true };
+      }
+      cleanupPending = discardCopy(raw, retainDraft);
+    }
     retire('expired');
     if (discardRequested) return { status: 'revoked', cleanupPending };
     return authorized && unsentDraft !== undefined
@@ -385,7 +422,7 @@ export function openCheckpoint(
       : { status: 'expired', cleanupPending };
   }
 
-  function check(): Exclude<ReadResult, { status: 'active' }> | { status: 'active' } {
+  function check(writing = false): Exclude<ReadResult, { status: 'active' }> | { status: 'active' } {
     if (retirement === 'revoked') return { status: 'revoked', cleanupPending: cleanupRevokedCopy() };
     if (retirement === 'released') return { status: 'unavailable' };
     if (discardRequested && stored === null && (retirement === 'discarded' || retirement === 'expired')) {
@@ -396,12 +433,16 @@ export function openCheckpoint(
       && decision.credential === credential && decision.startedAt === initialGrant.startedAt;
     if (decision.status === 'revoked' || (decision.status === 'active' && matching
       && initialGrant.accountId !== null && decision.accountId !== initialGrant.accountId)) {
-      revocationNeedsLookup = true;
+      revocationNeedsLookup = !liveExpiry;
       retire('revoked');
       return { status: 'revoked', cleanupPending: cleanupRevokedCopy() };
     }
     if (decision.status === 'active' && !matching) retire('conflict');
     const authorized = decision.status === 'active' && matching && validGrant(decision, scope, credential);
+    if (liveExpiry && !authorized) {
+      canRecoverDraft = false;
+      unsentDraft = undefined;
+    }
     if (authorized) {
       deadline = Math.min(deadline, grantDeadline(decision));
       minimumRevision = Math.max(minimumRevision, decision.minimumRevision);
@@ -415,7 +456,23 @@ export function openCheckpoint(
       return { status: 'revoked', cleanupPending: true };
     }
     const timing = deadlineStatus();
+    if (liveExpiry && authorized && !discardRequested && retirement !== 'conflict') {
+      if (timing === 'unavailable') {
+        if (writing) return { status: 'unavailable' };
+        // A temporary clock failure is recoverable only while this handle still
+        // owns the exact copy, or while its own expired draft is held in memory.
+        const raw = readCopy();
+        if (raw === undefined) return { status: 'unavailable' };
+        if (raw !== stored) {
+          retire('conflict');
+          return { status: 'conflict' };
+        }
+        return { status: 'unavailable', clockUnavailable: true };
+      }
+      if (retirement === 'expired' && timing !== 'expired') return { status: 'unavailable' };
+    }
     if (decision.status === 'expired' || timing === 'expired' || retirement === 'expired') {
+      if (liveExpiry && writing) return { status: 'expired', cleanupPending: false };
       return expire(authorized);
     }
     if (retirement === 'conflict') return { status: 'conflict' };
@@ -461,7 +518,7 @@ export function openCheckpoint(
   }
 
   function accept(action: Action): ReturnType<Checkpoint['accept']> {
-    const { status } = check();
+    const { status } = check(true);
     if (status !== 'active' || !snapshot) {
       return { status: status === 'active' ? 'conflict' : status };
     }
@@ -479,7 +536,7 @@ export function openCheckpoint(
       const sealed = next === snapshot ? undefined : seal(next, initialGrant, key);
       const timing = deadlineStatus();
       if (timing) {
-        if (timing === 'expired') expire(true);
+        if (timing === 'expired' && !liveExpiry) expire(true);
         return { status: timing };
       }
       if (sealed) {
@@ -496,7 +553,7 @@ export function openCheckpoint(
     const published = structuredClone(snapshot);
     const timing = deadlineStatus();
     if (timing) {
-      if (timing === 'expired') expire(true);
+      if (timing === 'expired' && !liveExpiry) expire(true);
       return { status: timing };
     }
     return { status: 'accepted', snapshot: published };

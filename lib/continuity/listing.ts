@@ -2,7 +2,7 @@
 
 import { createContext } from 'react';
 import type { AnonymousAllAILocale, AnonymousSafeOutcome } from '@/lib/i18n/anonymous-allai';
-import { clearRetiredCheckpoint, openCheckpoint, type CheckpointOptions, type FlowScope } from './checkpoint';
+import { clearRetiredCheckpoint, openCheckpoint, openLiveCheckpoint, type CheckpointOptions, type FlowScope } from './checkpoint';
 import type { Snapshot } from './state';
 
 export type ListingScope = Extract<FlowScope, { kind: 'listing' }>;
@@ -28,6 +28,8 @@ export type ListingAdmission = {
   requirePreparedReturn?: true;
   /** Managed transport protects uncertain turns even before a response arrives. */
   managedStream?: true;
+  /** Existing HTTP clock reconciliation runs after the checkpoint operation. */
+  onClockUnavailable?: () => void;
   /** Map recognized pre-stream refusals to safe outcome codes. The provider owns server-side writer fencing. */
   streamQuestion: (question: string, locale: AnonymousAllAILocale, signal: AbortSignal) => Promise<ListingQuestionResponse>;
   prepareReturn?: (intent: ListingReturnIntent, entry: 'login' | 'register') => boolean;
@@ -79,13 +81,17 @@ export function openListingCheckpoint(admission: ListingAdmission, accountId: st
       return decision;
     },
   };
-  let opened = openCheckpoint(scopedOptions, operation, credential, key);
+  const open = admission.recovery ? openCheckpoint : openLiveCheckpoint;
+  let opened = open(scopedOptions, operation, credential, key);
   if (operation === 'start' && opened.status === 'exists') {
     // The same admission may encounter its own sealed slot during a React effect remount.
-    opened = openCheckpoint(scopedOptions, 'restore', credential, key);
+    opened = open(scopedOptions, 'restore', credential, key);
   }
   if (opened.status === 'expired' || opened.status === 'revoked') clearRetiredCheckpoint(scopedOptions, credential);
-  if (opened.status !== 'ready') return null;
+  if (opened.status !== 'ready') {
+    if (opened.status === 'unavailable') admission.onClockUnavailable?.();
+    return null;
+  }
 
   const { checkpoint } = opened;
   const restored = checkpoint.read();
@@ -105,5 +111,6 @@ export function openListingCheckpoint(admission: ListingAdmission, accountId: st
     }
   }
   checkpoint.release();
+  if (restored.status === 'unavailable' && restored.clockUnavailable) admission.onClockUnavailable?.();
   return null;
 }

@@ -319,7 +319,8 @@ describe('HTTP listing replacement document', () => {
     const original = await admit();
     const active = original.provider.snapshot().admission!;
     original.time.wall += 10_000; // Wall clock advanced while the monotonic counter was suspended.
-    expect(active.options.authorization(grant.scope, grant.credential).status).toBe('unavailable');
+    expect(active.options.authorization(grant.scope, grant.credential).status).toBe('active');
+    expect(active.options.authorizationTime?.()).toBeUndefined();
     original.visible(false);
     original.visible(true);
     expect(original.provider.snapshot()).toEqual({ closed: true });
@@ -1034,7 +1035,9 @@ describe('dormant listing admission', () => {
     expect(t.provider.snapshot().admission).toBeUndefined();
     t.deps.now.mockReturnValue(now + 300);
     await vi.advanceTimersByTimeAsync(300);
-    expect(t.sessionStorage.getItem(slot)).toBeNull();
+    // The publication keeps its grant for the widget's exact-copy expiry read.
+    // The provider cannot remove a seal on behalf of an unopened widget.
+    expect(t.sessionStorage.getItem(slot)).not.toBeNull();
     expect([...initial.key]).toEqual(Array(32).fill(0));
   });
 

@@ -44,7 +44,8 @@ export type ListingAdmissionDependencies = {
     remaining: () => number;
     lowerBound?: () => number | undefined;
   };
-  /** Synchronously verify freshness of a published decision before every checkpoint or stream operation. */
+  /** Read the current grant and binding without changing storage or the publication.
+   * Clock qualification is sampled separately, including at the cutoff. */
   isCurrent: (origin: Origin, grant: ListingInitialGrant) => boolean;
   /** Notify synchronously when owner, resource, grant or clock assurance may change. Return a cleanup function. */
   subscribe: (invalidate: () => void) => () => void;
@@ -237,7 +238,7 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
       const value = deps.now();
       if (typeof value === 'number' && Number.isSafeInteger(value) && value >= latestTime && !clockFailed) {
         if (advanceClock) latestTime = value;
-        if (marketplaceOwner && advanceClock && view.admission && value >= deadline) suspend();
+        if (marketplaceOwner && advanceClock && view.admission && value >= deadline && !expiryConfirmed(value)) suspend();
         return value;
       }
     } catch { /* The clock owner is unavailable. */ }
@@ -255,6 +256,10 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
     }
     if (advanceClock && !deps.clock) clockFailed = true;
     return undefined;
+  }
+
+  function expiryConfirmed(upper: number) {
+    return upper >= deadline && (!deps.clock || (deps.clock.lowerBound?.() ?? -Infinity) >= deadline);
   }
 
   function withdraw() {
@@ -341,9 +346,15 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
         return void resume(origin);
       }
       // The HTTP clock's upper bound can withdraw access before server expiry.
+      const lower = deps.clock?.lowerBound?.();
+      if (view.admission && observed !== undefined && (!deps.clock || (lower ?? -Infinity) >= deadline)) {
+        // The live widget owns exact-copy expiry. Keep this publication available
+        // for its deadline read and subsequent binding checks.
+        key?.fill(0);
+        return;
+      }
       if (!deps.clock && observed !== undefined) clearSlot(grant, 'expired');
       if (marketplaceOwner && sealed) {
-        const lower = deps.clock?.lowerBound?.();
         if (lower !== undefined && lower >= deadline) return retireReturn();
         return suspend();
       }
@@ -353,7 +364,12 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
 
   function currentGrant(expected: Origin, binding: ListingInitialGrant) {
     const now = time();
-    if (stopped || !isVisible() || !bindingIsCurrent(expected) || now === undefined || now < binding.startedAt || now >= deadline
+    if (now === undefined || now < binding.startedAt || now >= deadline) return;
+    return publishedGrant(expected, binding);
+  }
+
+  function publishedGrant(expected: Origin, binding: ListingInitialGrant) {
+    if (stopped || !isVisible() || !bindingIsCurrent(expected)
       || !decision || decision.credential !== binding.credential || !scopeMatches(decision.scope, binding.scope)
       || (restoringDocument && !canRestore(expected, binding.scope))) return;
     try {
@@ -399,6 +415,9 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
       key: material,
       requirePreparedReturn: true,
       managedStream: deps.managedStream,
+      onClockUnavailable: deps.clock ? () => {
+        if (request === publication) time();
+      } : undefined,
       anonymousReturn: canceled ? {
         selection() {
           if (currentCancellation() && dismissedReturn !== canceled) {
@@ -410,17 +429,20 @@ export function createListingAdmissionProvider(document: Document, deps: Listing
       options: {
         scope: grant.scope,
         storage: win!.sessionStorage,
-        now: () => time() ?? latestTime,
+        now: () => time(false) ?? latestTime,
         authorizationTime() {
-          const now = time();
-          // Withhold checkpoint operations at the upper cutoff without inferring retirement.
-          return deps.clock && now !== undefined && now >= deadline ? undefined : now;
+          const now = time(false);
+          if (now === undefined || now < grant.startedAt) return;
+          if (!deps.clock || now < deadline) return now;
+          // A qualified lower bound is required to infer expiry.
+          const lower = deps.clock.lowerBound?.();
+          return lower !== undefined && lower >= deadline ? lower : undefined;
         },
         authorization(scope, credential) {
           if (!journalPermitsReadback() || request !== publication || credential !== grant.credential || !scopeMatches(scope, grant.scope)) {
             return { status: 'unavailable' };
           }
-          const current = currentGrant(expected, grant);
+          const current = publishedGrant(expected, grant);
           if (!current) return { status: 'unavailable' };
           return restoringDocument ? { ...current, minimumRevision: Math.max(1, current.minimumRevision) } : current;
         },

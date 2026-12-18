@@ -1042,7 +1042,9 @@ describe('DataRequestDetailClient authenticated fallback loading', () => {
       expect(field('Proposal')).toHaveProperty('value', 'Available dataset for review');
       act(() => vi.advanceTimersByTime(1));
       expect(screen.queryByRole('textbox', { name: 'Proposal' })).toBeNull();
-      expect(screen.getByText('Draft recovery is unavailable for this visit.')).toBeTruthy();
+      expect(screen.getByRole('heading', { name: 'Unsent response draft' })).toBeTruthy();
+      expect(screen.getByText('Available dataset for review')).toBeTruthy();
+      expect(screen.getByText(operation === 'edit' ? 'Updated before expiry' : '2 weeks')).toBeTruthy();
       expect(sessionStorage.getItem(slot)).toBeNull();
       expect(mocks.submitDataRequestResponse).not.toHaveBeenCalled();
     });
@@ -1137,7 +1139,7 @@ describe('DataRequestDetailClient authenticated fallback loading', () => {
       expect(mocks.submitDataRequestResponse).not.toHaveBeenCalled();
     });
 
-    it.each(['expiry', 'revocation', 'owner change', 'other resource'] as const)('withholds private state after %s', async loss => {
+    it.each(['expiry', 'revocation', 'owner change', 'other resource'] as const)('retires the form after %s', async loss => {
       const f = admitted();
       const view = await f.mount();
       fireEvent.click(screen.getByRole('button', { name: 'Respond' }));
@@ -1151,12 +1153,65 @@ describe('DataRequestDetailClient authenticated fallback loading', () => {
         else document.dispatchEvent(new Event('visibilitychange'));
       });
       expect(screen.queryByRole('textbox', { name: 'Proposal' })).toBeNull();
-      expect(await screen.findByText('Draft recovery is unavailable for this visit.')).toBeTruthy();
+      if (loss === 'expiry') expect(screen.getByText('Available dataset for review')).toBeTruthy();
+      else expect(await screen.findByText('Draft recovery is unavailable for this visit.')).toBeTruthy();
       view.unmount();
       await f.mount('restore', loss === 'other resource' ? null : f.request);
       expect(screen.queryByRole('textbox', { name: 'Proposal' })).toBeNull();
       expect(mocks.submitDataRequestResponse).not.toHaveBeenCalled();
       if (loss === 'expiry' || loss === 'revocation') expect(sessionStorage.getItem(slot)).toBeNull();
+    });
+
+    it.each([
+      ['authorization', 'clock loss'], ['final read', 'clock loss'],
+      ['authorization', 'cutoff'], ['final read', 'cutoff'],
+    ] as const)('keeps only the live quote draft after %s observes %s', async (phase, transition) => {
+      const f = admitted();
+      let time: number | undefined = f.grant.startedAt;
+      f.admission.options.authorizationTime = () => time;
+      const view = await f.mount();
+      fireEvent.click(screen.getByRole('button', { name: 'Respond' }));
+      fillQuote();
+      const late = deferred<DataRequestResponse>();
+      mocks.submitDataRequestResponse.mockReturnValueOnce(late.promise);
+      fireEvent.click(submit());
+      const signal = mocks.submitDataRequestResponse.mock.calls[0][2];
+      const sealed = sessionStorage.getItem(slot);
+      expect(sealed).not.toContain('Available dataset');
+      const changedTime = transition === 'clock loss' ? undefined : f.grant.expiresAt;
+      if (phase === 'authorization') {
+        f.authorization.mockImplementationOnce(() => { time = changedTime; return f.grant; });
+        fireEvent.focus(window);
+      } else {
+        const getItem = Storage.prototype.getItem;
+        let reads = 0;
+        const read = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(function (this: Storage, key: string) {
+          if (key === slot && ++reads === 2) time = changedTime;
+          return getItem.call(this, key);
+        });
+        fireEvent.focus(window);
+        read.mockRestore();
+      }
+      expect(signal.aborted).toBe(true);
+      expect(screen.queryByRole('textbox', { name: 'Proposal' })).toBeNull();
+      if (transition === 'clock loss') {
+        fireEvent.focus(window);
+        expect(screen.queryByText('Available dataset for review')).toBeNull();
+        expect(sessionStorage.getItem(slot)).toBe(sealed);
+        time = f.grant.expiresAt;
+        fireEvent.focus(window);
+      }
+      expect(screen.getByText('Available dataset for review')).toBeTruthy();
+      expect(screen.queryByRole('button', { name: 'Submit Response' })).toBeNull();
+      expect(screen.queryByRole('button', { name: 'Check saved quotes' })).toBeNull();
+      expect(sessionStorage.getItem(slot)).toBeNull();
+      await act(async () => late.resolve({ ...keyedQuote(), request_id: requestId }));
+      expect(screen.queryByText('Quote recorded')).toBeNull();
+      expect(mocks.submitDataRequestResponse).toHaveBeenCalledTimes(1);
+
+      if (phase === 'authorization') act(() => { advanceAuthSessionOwner(false); });
+      else await act(async () => { view.rerender(f.element('restore', null, connectorDraftId)); });
+      expect(screen.queryByText('Available dataset for review')).toBeNull();
     });
   });
 
