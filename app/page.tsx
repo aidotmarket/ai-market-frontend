@@ -346,16 +346,9 @@ export default async function LandingPage() {
                       prefetch={false}
                       className="card-texture rounded-2xl border border-[#E8E8E8] bg-white p-5 flex flex-col hover:border-[#3F51B5] hover:shadow-sm transition-all"
                     >
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span className={`inline-flex w-fit rounded-md px-2 py-0.5 text-[11px] font-bold uppercase tracking-wide ${categoryBadge[l.category] ?? defaultBadge}`}>
-                          {formatMarketplaceCategoryName(l.category)}
-                        </span>
-                        {provenance?.badgeLabel && (
-                          <span className="inline-flex w-fit rounded-md bg-green-50 px-2 py-0.5 text-[11px] font-medium text-green-900">
-                            {provenance.badgeLabel}
-                          </span>
-                        )}
-                      </div>
+                      <span className={`inline-flex w-fit rounded-md px-2 py-0.5 text-[11px] font-bold uppercase tracking-wide ${categoryBadge[l.category] ?? defaultBadge}`}>
+                        {formatMarketplaceCategoryName(l.category)}
+                      </span>
                       <h3 className="mt-4 text-base font-bold leading-snug text-[#1A1A1A]">{l.title ?? 'Untitled'}</h3>
                       <p className="mt-2 text-sm leading-6 text-[#666666] line-clamp-2">
                         {'summary' in l ? l.summary ?? '' : l.short_description ?? ''}
@@ -363,8 +356,7 @@ export default async function LandingPage() {
                       <div className="flex-1" />
                       <div className="mt-5 pt-4 border-t border-[#F0F0F0] flex items-center justify-between gap-2 text-xs">
                         <span className="min-w-0 wrap-anywhere text-[#888888]">
-                          {provenance?.kind === 'public_source' ? `Source: ${provenance.publisherName}`
-                            : provenance?.publisherName ?? formatMarketplaceCategoryName(l.category)}
+                          {provenance?.publisherName ?? formatMarketplaceCategoryName(l.category)}
                         </span>
                         {l.price != null && (
                           <span className="shrink-0 font-semibold text-[#1A1A1A]">
