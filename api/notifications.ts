@@ -1,6 +1,6 @@
 import { api, type OwnedRequest } from './client';
+import { bindActorRequest, type ActorRequestScope } from './privateReads';
 import { sessionCsrf } from '@/lib/session-csrf';
-import { useAuthStore } from '@/store/auth';
 
 export interface NotificationItem {
   id: string;
@@ -63,22 +63,27 @@ function effectiveCarePreferences(data: Partial<CareEmailPreferences> | null): C
   return { onboarding_activation, ongoing_digests, transactional_enabled };
 }
 
-export async function getCareEmailPreferences(signal: AbortSignal) {
-  const { data } = await api.get<CareEmailPreferences>(carePreferencePath, { signal });
+export async function getCareEmailPreferences(scope: ActorRequestScope, signal: AbortSignal) {
+  const { assertActor, options } = bindActorRequest(scope, signal);
+  assertActor();
+  const { data } = await api.get<CareEmailPreferences>(carePreferencePath, options);
+  assertActor();
   return effectiveCarePreferences(data);
 }
 
-export async function updateCareEmailPreference(preference: CareEmailPreference, enabled: boolean, signal: AbortSignal) {
-  const token = useAuthStore.getState().token;
-  if (!token) throw new Error('FIRST_PARTY_SESSION_REQUIRED');
-
+export async function updateCareEmailPreference(
+  preference: CareEmailPreference, enabled: boolean, scope: ActorRequestScope, signal: AbortSignal,
+) {
+  const request = bindActorRequest(scope, signal);
+  const token = request.assertActor();
   const options = {
-    signal,
+    ...request.options,
     headers: { 'X-CSRF-Token': sessionCsrf(token) },
     skipAuthReplay: true,
     refreshAuthWithoutReplay: true,
-  } satisfies Pick<OwnedRequest, 'signal' | 'skipAuthReplay' | 'refreshAuthWithoutReplay'> & { headers: Record<string, string> };
+  } satisfies typeof request.options & Pick<OwnedRequest, 'skipAuthReplay' | 'refreshAuthWithoutReplay'> & { headers: Record<string, string> };
   // Omitting the sibling preference preserves any changes made through unsubscribe.
   const { data } = await api.put<CareEmailPreferences>(carePreferencePath, { [preference]: enabled }, options);
+  request.assertActor();
   return effectiveCarePreferences(data);
 }

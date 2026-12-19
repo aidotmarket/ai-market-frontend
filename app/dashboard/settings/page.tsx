@@ -514,7 +514,7 @@ function SettingsVisit({ accountId, retireVisit }: {
         </div>
       </section>
 
-      <CareEmailSettings ownOperation={ownOperation} />
+      <CareEmailSettings accountId={accountId} ownOperation={ownOperation} />
 
       <section id="security" className="scroll-mt-6 bg-white rounded-xl border border-gray-200 shadow-sm p-6 mt-6">
         <div className="flex items-start justify-between gap-4 mb-4">

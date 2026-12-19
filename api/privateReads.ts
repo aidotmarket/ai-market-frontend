@@ -10,16 +10,16 @@ export const privateReadOptions = {
 
 export type ActorRequestScope = { actor: string; isCurrent: () => boolean };
 
-export function actorBoundPrivateReadOptions({ actor, isCurrent }: ActorRequestScope, signal?: AbortSignal) {
+export function bindActorRequest({ actor, isCurrent }: ActorRequestScope, signal?: AbortSignal) {
   const owner = authSessionOwner();
   function assertActor() {
     assertAuthSessionOwner(owner);
     const state = useAuthStore.getState();
-    if (signal?.aborted || !isCurrent() || authSessionIdentity(state) !== actor
+    if (signal?.aborted || !isCurrent() || !actor || !state.token || authSessionIdentity(state) !== actor
       || accessTokenSessionClaims(state.token)?.sub !== actor) throw new axios.CanceledError();
     return state.token;
   }
-  return {
+  const options = {
     ...privateReadOptions,
     fetchOptions: { ...privateReadOptions.fetchOptions, referrerPolicy: 'no-referrer', redirect: 'error' },
     timeout: 30_000,
@@ -28,9 +28,17 @@ export function actorBoundPrivateReadOptions({ actor, isCurrent }: ActorRequestS
       // Session admission invokes this adapter with the final bearer, after
       // any in-progress refresh has settled and rebound the request.
       if (request.headers.get('Authorization') !== `Bearer ${assertActor()}`) throw new axios.CanceledError();
-      const response = await axios.getAdapter('fetch')(request);
-      assertActor();
-      return response;
+      try {
+        return await axios.getAdapter('fetch')(request);
+      } finally {
+        // A refusal from a retired request must never start session recovery.
+        assertActor();
+      }
     },
   } satisfies AxiosRequestConfig;
+  return { assertActor, options };
+}
+
+export function actorBoundPrivateReadOptions(scope: ActorRequestScope, signal?: AbortSignal) {
+  return bindActorRequest(scope, signal).options;
 }

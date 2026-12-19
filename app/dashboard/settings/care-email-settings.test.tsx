@@ -26,6 +26,7 @@ const bothOff = { ...initial, onboarding_activation: false };
 const section = () => within(screen.getByRole('region', { name: 'Email preferences' }));
 const activationSwitch = () => section().getByRole<HTMLInputElement>('switch', { name: 'Onboarding and activation emails' });
 const digestSwitch = () => section().getByRole<HTMLInputElement>('switch', { name: 'Ongoing digest emails' });
+const ownerScope = (actor = user.id) => expect.objectContaining({ actor, isCurrent: expect.any(Function) });
 function deferred() {
   let resolve!: (value: Awaited<ReturnType<typeof getCareEmailPreferences>>) => void;
   let reject!: (reason: unknown) => void;
@@ -80,8 +81,13 @@ it.each([
   expect(section().queryByText(/Backend detail/)).toBeNull();
   expect(put).not.toHaveBeenCalled();
 
-  fireEvent.click(section().getByRole('button', { name: 'Try again to load email preferences' }));
+  const status = section().getByRole('status');
+  const retry = section().getByRole('button', { name: 'Try again to load email preferences' });
+  retry.focus();
+  fireEvent.click(retry);
   await section().findByRole('switch', { name: 'Ongoing digest emails' });
+  expect(document.activeElement).toBe(status);
+  expect(status.textContent).toBe('Email preferences loaded.');
   expect(get).toHaveBeenCalledTimes(2);
   expect(activationSwitch().checked).toBe(false);
   expect(digestSwitch().checked).toBe(true);
@@ -93,23 +99,31 @@ it('serializes saves and honors an unsubscribe reflected in the effective respon
   put.mockReturnValueOnce(pending.promise).mockResolvedValueOnce({ ...bothOff, ongoing_digests: true });
   render(<SettingsPage />);
   await section().findByRole('switch', { name: 'Onboarding and activation emails' });
+  const status = section().getByRole('status');
+  const control = activationSwitch();
+  control.focus();
 
   act(() => {
-    fireEvent.click(activationSwitch());
-    fireEvent.click(activationSwitch());
+    fireEvent.click(control);
+    fireEvent.click(control);
     fireEvent.click(digestSwitch());
   });
-  expect(put).toHaveBeenCalledExactlyOnceWith('onboarding_activation', false, expect.any(AbortSignal));
-  expect(activationSwitch().matches(':disabled')).toBe(true);
-  expect(digestSwitch().matches(':disabled')).toBe(true);
-  expect(section().getByRole('status').textContent).toMatch(/Saving/);
+  expect(put).toHaveBeenCalledExactlyOnceWith('onboarding_activation', false, ownerScope(), expect.any(AbortSignal));
+  expect(control.disabled).toBe(false);
+  expect(control.getAttribute('aria-disabled')).toBe('true');
+  expect(digestSwitch().getAttribute('aria-disabled')).toBe('true');
+  expect(document.activeElement).toBe(control);
+  expect(status.textContent).toMatch(/Saving/);
 
   await act(async () => pending.resolve(bothOff));
+  expect(document.activeElement).toBe(control);
+  expect(section().getByRole('status')).toBe(status);
+  expect(status.textContent).toBe('Email preference confirmed.');
   expect(activationSwitch().checked).toBe(false);
   expect(digestSwitch().checked).toBe(false);
   fireEvent.click(digestSwitch());
   await section().findByText('Email preference confirmed.');
-  expect(put).toHaveBeenNthCalledWith(2, 'ongoing_digests', true, expect.any(AbortSignal));
+  expect(put).toHaveBeenNthCalledWith(2, 'ongoing_digests', true, ownerScope(), expect.any(AbortSignal));
   expect(activationSwitch().checked).toBe(false);
   expect(digestSwitch().checked).toBe(true);
 });
@@ -118,30 +132,49 @@ it.each([
   { error: new Error('Network failed'), copy: /couldn't save/i },
   { error: unavailable(), copy: /temporarily unavailable/i },
 ])('keeps a failed change unsaved and retries only that change ($copy)', async ({ error, copy }) => {
-  get.mockResolvedValueOnce(digestOnly).mockResolvedValueOnce(bothOff);
-  put.mockRejectedValueOnce(error).mockResolvedValueOnce(initial);
+  get.mockResolvedValueOnce({ ...initial, ongoing_digests: true }).mockResolvedValueOnce(initial);
+  put.mockRejectedValueOnce(error).mockResolvedValueOnce(bothOff);
   render(<SettingsPage />);
   await section().findByRole('switch', { name: 'Onboarding and activation emails' });
 
   fireEvent.click(activationSwitch());
   const alert = await section().findByRole('alert');
-  expect(alert.textContent).toMatch(/change to turn on onboarding and activation emails is unconfirmed/);
+  expect(alert.textContent).toMatch(/change to turn off onboarding and activation emails is unconfirmed/);
   expect(alert.textContent).toMatch(copy);
-  expect(activationSwitch().checked).toBe(false);
+  expect(activationSwitch().checked).toBe(true);
   expect(digestSwitch().checked).toBe(true);
   expect(put).toHaveBeenCalledTimes(1);
 
   const retry = section().getByRole('button', { name: 'Retry save' });
+  const status = section().getByRole('status');
+  retry.focus();
   act(() => {
     fireEvent.click(retry);
     fireEvent.click(retry);
   });
   await section().findByText('Email preference confirmed.');
+  expect(document.activeElement).toBe(status);
   expect(get).toHaveBeenCalledTimes(2);
   expect(put).toHaveBeenCalledTimes(2);
-  expect(put).toHaveBeenLastCalledWith('onboarding_activation', true, expect.any(AbortSignal));
-  expect(activationSwitch().checked).toBe(true);
+  expect(put).toHaveBeenLastCalledWith('onboarding_activation', false, ownerScope(), expect.any(AbortSignal));
+  expect(activationSwitch().checked).toBe(false);
   expect(digestSwitch().checked).toBe(false);
+});
+
+it('shows a later opt-out after an ambiguous turn-on and requires a fresh switch action to re-enable', async () => {
+  get.mockResolvedValue(bothOff);
+  put.mockRejectedValueOnce(new Error('Response lost')).mockResolvedValueOnce(initial);
+  render(<SettingsPage />);
+  fireEvent.click(await section().findByRole('switch', { name: 'Onboarding and activation emails' }));
+  fireEvent.click(await section().findByRole('button', { name: 'Check whether the change was saved' }));
+  await section().findByText('Onboarding and activation emails are currently off. Use the switch to turn them on.');
+
+  expect(activationSwitch().checked).toBe(false);
+  expect(put).toHaveBeenCalledTimes(1);
+  fireEvent.click(activationSwitch());
+  await section().findByText('Email preference confirmed.');
+  expect(put).toHaveBeenCalledTimes(2);
+  expect(put).toHaveBeenLastCalledWith('onboarding_activation', true, ownerScope(), expect.any(AbortSignal));
 });
 
 it('reconciles an unconfirmed save that was applied without sending it twice', async () => {
@@ -163,13 +196,32 @@ it('can discard an unsaved change and load the current preferences', async () =>
   render(<SettingsPage />);
   await section().findByRole('switch', { name: 'Onboarding and activation emails' });
   fireEvent.click(activationSwitch());
-  fireEvent.click(await section().findByRole('button', { name: 'Reload email preferences' }));
+  const reload = await section().findByRole('button', { name: 'Reload email preferences' });
+  const status = section().getByRole('status');
+  reload.focus();
+  fireEvent.click(reload);
   await section().findByRole('switch', { name: 'Ongoing digest emails' });
 
+  expect(document.activeElement).toBe(status);
   expect(put).toHaveBeenCalledTimes(1);
   expect(activationSwitch().checked).toBe(false);
   expect(digestSwitch().checked).toBe(true);
   expect(section().queryByRole('alert')).toBeNull();
+});
+
+it('leaves focus with the user when they move away while a reload is pending', async () => {
+  const pending = deferred();
+  get.mockRejectedValueOnce(unavailable()).mockReturnValueOnce(pending.promise);
+  render(<><button>Other settings action</button><SettingsPage /></>);
+  const reload = await section().findByRole('button', { name: 'Try again to load email preferences' });
+  reload.focus();
+  fireEvent.click(reload);
+  const other = screen.getByRole('button', { name: 'Other settings action' });
+  other.focus();
+  await act(async () => pending.resolve(initial));
+
+  expect(document.activeElement).toBe(other);
+  expect(section().getByRole('status').textContent).toBe('Email preferences loaded.');
 });
 
 it('shows effective values and flags a requested change that the response did not confirm', async () => {
@@ -193,7 +245,7 @@ it('drops stale hydration across coalesced account changes, even when the same a
     useAuthStore.setState({ user, token: 'returning' });
   });
   expect(get).toHaveBeenCalledTimes(2);
-  expect(get.mock.calls[0][0].aborted).toBe(true);
+  expect(get.mock.calls[0][1].aborted).toBe(true);
   expect(section().queryAllByRole('switch')).toHaveLength(0);
   await act(async () => fresh.resolve(digestOnly));
   await act(async () => stale.resolve(initial));
@@ -215,10 +267,10 @@ it.each(['fulfilled', 'rejected'])('ignores a retired account’s %s save after 
     advanceAuthSessionOwner();
     useAuthStore.setState({ user: secondUser, token: 'other' });
   });
-  expect(put.mock.calls[0][2].aborted).toBe(true);
+  expect(put.mock.calls[0][3].aborted).toBe(true);
   await section().findByRole('switch', { name: 'Ongoing digest emails' });
   fireEvent.click(digestSwitch());
-  expect(put).toHaveBeenNthCalledWith(2, 'ongoing_digests', false, expect.any(AbortSignal));
+  expect(put).toHaveBeenNthCalledWith(2, 'ongoing_digests', false, ownerScope(secondUser.id), expect.any(AbortSignal));
   await act(async () => currentSave.resolve(bothOff));
   await act(async () => {
     if (outcome === 'fulfilled') oldSave.resolve(digestOnly);
