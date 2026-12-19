@@ -6,6 +6,7 @@ import { generatedSampleState, samplePresentation } from '@/lib/generatedSample'
 import PublicSourceReferencePage from './PublicSourceReferencePage';
 import { getListingAvailability } from '@/lib/listingAvailability';
 import { buildListingSummary } from '@/lib/listingSummary';
+import { resolveListingProvenance } from '@/lib/provenanceAttribution';
 import SchemaTable from '@/components/listings/SchemaTable';
 import PublisherCard from '@/components/listings/PublisherCard';
 import {verifyCurrentListing, readPublicLicenseDisplay, CORRECTION_NOTICE} from '@/lib/publicPresentation';
@@ -191,6 +192,11 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
     : 'Want to check field names or whether a data dictionary is included? Use Ask a Question before you buy.';
   const hasVersionRows = versions.length > 0;
   const showVersionInventory = hasVersionRows && !pendingSellerTerms && !hidePurchasePanel;
+  const provenance = resolveListingProvenance(listing);
+  const showHeaderProvenance =
+    provenance != null &&
+    (provenance.kind === 'public_source' ||
+      (listing.publisher != null && 'schema_version' in listing.publisher && listing.publisher.schema_version === 'seller-presentation-v1'));
 
   return (
     <CurrentDisplayFreshness observedAt={Date.now()}>
@@ -219,6 +225,15 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
           <div>
             {(!approved || approved.approved_display_html != null) && <h1 className="text-3xl font-bold text-gray-900 mb-2">{listing.title}</h1>}
             <div className="flex flex-wrap items-center gap-3 text-sm text-gray-500">
+              {showHeaderProvenance && provenance && (
+                <>
+                  <span className="font-medium text-gray-700">
+                    {provenance.kind === 'public_source' ? `Source: ${provenance.publisherName}` : `By ${provenance.publisherName}`}
+                  </span>
+                  {provenance.badgeLabel && <span>{provenance.badgeLabel}</span>}
+                  <span>&middot;</span>
+                </>
+              )}
               <span>Published {listing.published_at ? formatPublishedDate(listing.published_at) : 'N/A'}</span>
               <span>&middot;</span>
               <span>{listing.view_count} views</span>

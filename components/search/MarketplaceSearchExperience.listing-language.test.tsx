@@ -110,7 +110,7 @@ it.each(['/listings?category=consumer-retail', '/search?q=retail'])('uses public
     expect(screen.getByRole('link', { name: `${title} See listing for availability Consumer & retail` })).toBeTruthy();
   }
   const verifiedLabel = path.startsWith('/search') ? 'See listing for availability' : 'Free';
-  expect(screen.getByRole('link', { name: `Verified retail source ${verifiedLabel} Consumer & retail` })).toBeTruthy();
+  expect(screen.getByRole('link', { name: `Verified retail source ${verifiedLabel} Indexed public sourceSource: Public agency Consumer & retail` })).toBeTruthy();
   expect(screen.queryByText('$0.00')).toBeNull();
   expect(fetchCatalogue).not.toHaveBeenCalled();
 });
