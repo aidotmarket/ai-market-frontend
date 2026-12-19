@@ -34,6 +34,9 @@ vi.mock('next/navigation', () => ({ useRouter: () => ({ push: mocks.push, replac
 vi.mock('next/link', () => ({ default: ({ children, href }: { children: React.ReactNode; href: string }) => <a href={href}>{children}</a> }));
 vi.mock('@/api/auth', () => ({ setup2FA: mocks.setup, verify2FASetup: mocks.verify, disable2FA: mocks.disable,
   regenerateBackupCodes: mocks.regenerate, updateProfile: mocks.profile, SSO_MANAGED_2FA_MESSAGE: 'Synthetic managed message' }));
+vi.mock('@/api/notifications', () => ({
+  getCareEmailPreferences: async () => ({ onboarding_activation: false, ongoing_digests: false, transactional_enabled: true }),
+}));
 vi.mock('@/api/capabilities', () => ({ getCapabilities: mocks.capabilities }));
 vi.mock('@/components/Toast', () => ({ useToast: () => ({ toast: mocks.toast }) }));
 vi.mock('@/components/onboarding/SellerSetupProgressBar', () => ({ default: () => null, notifyCapabilitiesChanged: mocks.notify }));

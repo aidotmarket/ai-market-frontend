@@ -75,6 +75,9 @@ vi.mock('next/navigation', () => ({
   useSearchParams: () => new URLSearchParams(window.location.search),
 }));
 vi.mock('@/components/Toast', () => ({ useToast: () => ({ toast: api.toast }) }));
+vi.mock('@/api/notifications', () => ({
+  getCareEmailPreferences: async () => ({ onboarding_activation: false, ongoing_digests: false, transactional_enabled: true }),
+}));
 vi.mock('@/api/capabilities', () => ({
   getCapabilities: api.getCapabilities, requestSellerCapability: api.requestSellerCapability,
 }));

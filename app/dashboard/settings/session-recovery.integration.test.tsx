@@ -10,6 +10,7 @@ import { api, refreshAccessToken } from '@/api/client';
 import { nativeClient } from '@/api/connector-seller-settings';
 import { useAuthStore } from '@/store/auth';
 import { advanceAuthSessionOwner } from '@/lib/auth-session-owner';
+import { sessionCsrf } from '@/lib/session-csrf';
 import { authority, id } from '@/tests/fixtures/seller-authority';
 import type { User } from '@/types';
 import { COMPANY_NAME_TOGGLE_LABEL } from '@/components/listings/publisherStrings';
@@ -22,12 +23,17 @@ vi.mock('./ConnectedApps', () => ({ default: () => null }));
 vi.mock('@/hooks/useSellerSwitches', () => ({ useSellerSwitches: () => null }));
 
 const user = { id: id(99), role: 'buyer', email: 'fixture@example.test', created_at: '2026-01-01T00:00:00Z' } as User;
-const token = (generation: number) => `e30.${btoa(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 3600, generation }))}.sig`;
+const tokenExpiry = Math.floor(Date.now() / 1000) + 3600;
+const token = (generation: number) => `e30.${btoa(JSON.stringify({ exp: tokenExpiry, generation }))}.sig`;
 const ownOperation = () => () => true;
 const row = { id: id(1), revision: 1, created_at: '2026-01-01T00:00:00Z', state: 'pending', ready_to_reconfirm: true, intent: { kind: 'profile_email', email: 'pending@example.test' } };
+const carePath = '/notifications/preferences/care';
+const care = { onboarding_activation: false, ongoing_digests: true, transactional_enabled: true };
+const capabilities = { seller: { effective_status: 'not_requested' } };
 const cases = [
   { name: 'public name', path: '/profiles/seller/me', view: () => <SellerPublicName ownOperation={ownOperation} />, data: { public_display_name: 'Recovered name', show_public_display_name: true }, success: () => expect((screen.getByLabelText('Public business name') as HTMLInputElement).value).toBe('Recovered name') },
-  { name: 'capabilities', path: '/auth/capabilities', view: () => <SettingsPage />, data: { seller: { effective_status: 'not_requested' } }, success: () => expect(screen.getByText('Buyer')).toBeTruthy() },
+  { name: 'capabilities', path: '/auth/capabilities', view: () => <SettingsPage />, data: capabilities, success: () => expect(screen.getByText('Buyer')).toBeTruthy() },
+  { name: 'care preferences', path: carePath, view: () => <SettingsPage />, data: care, success: () => expect((screen.getByRole('switch', { name: 'Ongoing digest emails' }) as HTMLInputElement).checked).toBe(true) },
   { name: 'authority', path: '/connector-seller-settings', view: () => <AuthorityScreen switches={null} />, data: authority, success: () => expect(screen.getByText(/Authority version 4/)).toBeTruthy() },
   { name: 'pending changes', path: '/support/pending-profile-changes', view: () => <PendingProfileChanges />, data: [row], success: () => expect(screen.getByText('pending@example.test')).toBeTruthy() },
 ];
@@ -49,8 +55,9 @@ function transport(path: string, data: unknown, status: (read: number) => number
   });
   const adapter = vi.fn(async (config: InternalAxiosRequestConfig) => {
     const response = { config, data, status: 200, statusText: 'OK', headers: {} };
-    // Settings also mounts authority; it must not add a failing sibling here.
-    if (config.url !== path) return { ...response, data: authority };
+    // Settings mounts sibling sections, which return healthy fixture data.
+    if (config.url !== path) return { ...response, data: config.url === carePath ? care
+      : config.url === '/auth/capabilities' ? capabilities : authority };
     const code = status(++reads);
     if (code !== 200) throw new AxiosError('Section refusal', 'ERR_BAD_RESPONSE', config, undefined, { ...response, status: code });
     return response;
@@ -141,4 +148,35 @@ it('reveals company consent from the same recovered profile read', async () => {
   expect(network.reads()).toBe(2);
   expect(network.refresh).toHaveBeenCalledTimes(1);
   expect(screen.queryByRole('button', { name: /Try again/ })).toBeNull();
+});
+
+
+it('refreshes a refused care write without replay and uses the refreshed session for an explicit retry', async () => {
+  const refresh = vi.spyOn(axios, 'post').mockResolvedValue({ data: { access_token: token(1) } });
+  const calls: string[] = [];
+  api.defaults.adapter = async config => {
+    const response = { config, status: 200, statusText: 'OK', headers: {}, data: capabilities };
+    if (config.url !== carePath) return response;
+    expect(config.baseURL).toMatch(/\/api\/v1$/);
+    const retried = calls.includes('put');
+    calls.push(config.method!);
+    const bearer = token(retried ? 1 : 0);
+    expect(config.headers.get('Authorization')).toBe(`Bearer ${bearer}`);
+    if (config.method === 'get') return { ...response, data: care };
+    expect(config.method).toBe('put');
+    expect(config.headers.get('X-CSRF-Token')).toBe(sessionCsrf(bearer));
+    expect(JSON.parse(config.data)).toEqual({ onboarding_activation: true });
+    if (!retried) throw new AxiosError('Refused', 'ERR_BAD_REQUEST', config, undefined, { ...response, status: 401 });
+    return { ...response, data: { ...care, onboarding_activation: true, ongoing_digests: false } };
+  };
+
+  render(<SettingsPage />);
+  fireEvent.click(await screen.findByRole('switch', { name: 'Onboarding and activation emails' }));
+  const retry = await screen.findByRole('button', { name: 'Retry save' });
+  expect(refresh).toHaveBeenCalledTimes(1);
+  expect(calls).toEqual(['get', 'put']);
+  fireEvent.click(retry);
+  await screen.findByText('Email preference confirmed.');
+  expect(calls).toEqual(['get', 'put', 'get', 'put']);
+  expect((screen.getByRole('switch', { name: 'Ongoing digest emails' }) as HTMLInputElement).checked).toBe(false);
 });
