@@ -5,6 +5,7 @@ import { authSessionOwner, advanceAuthSessionOwner, assertAuthSessionOwner, isAu
 import type { LoginResult, TokenResponse, User } from '@/types';
 import * as authApi from '@/api/auth';
 import { clearConnectorContinuation, setConnectorStatus } from '@/lib/aim-data-continuation';
+import { clearEnterpriseAttempts, retireEnterpriseAttempts } from '@/lib/enterprise-settlement-attempts';
 import { retireReplyCheckpoints } from '@/lib/inquiry-reply-checkpoint';
 
 export interface PendingTwoFactor {
@@ -208,6 +209,7 @@ export const useAuthStore = create<AuthState>((set, get) => {
       const owner = advanceAuthSessionOwner();
       const clear = () => {
         clearConnectorContinuation();
+        clearEnterpriseAttempts();
         setConnectorStatus(false);
         set({ user: null, token: null, isAuthenticated: false, pendingTwoFactor: null,
           isLoading: false, hydrated: true });
@@ -268,4 +270,6 @@ export const useAuthStore = create<AuthState>((set, get) => {
 // Retire tab checkpoints even when the inquiry route has not loaded.
 useAuthStore.subscribe((state, previous) => {
   retireReplyCheckpoints(authSessionIdentity(previous), authSessionIdentity(state));
+  // Attempts leave with their account, even after the listing page has unmounted.
+  retireEnterpriseAttempts(authSessionIdentity(previous), authSessionIdentity(state));
 });

@@ -102,9 +102,16 @@ export async function getSellerListing(id: string): Promise<SellerListingSummary
   return res.data;
 }
 
-export async function getListingOwnership(id: string): Promise<boolean> {
+// Default callers treat anything but literal true as nonownership. `strict`
+// callers that grant access on `false` get a rejection for any malformed reply.
+export async function getListingOwnership(id: string, options?: { strict?: boolean }): Promise<boolean> {
   const res = await api.get<{ is_owner?: unknown }>(`/listings/${encodeURIComponent(id)}/ownership`, privateReadOptions);
-  return res.data?.is_owner === true;
+  if (!options?.strict) return res.data?.is_owner === true;
+  const data: unknown = res.data;
+  if (!data || typeof data !== 'object' || Array.isArray(data) || typeof (data as { is_owner?: unknown }).is_owner !== 'boolean') {
+    throw new Error('Malformed listing ownership response');
+  }
+  return (data as { is_owner: boolean }).is_owner;
 }
 
 export interface CreateDraftListingInput {

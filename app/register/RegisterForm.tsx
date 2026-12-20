@@ -7,6 +7,7 @@ import { useAuthStore } from '@/store/auth';
 import { useToast } from '@/components/Toast';
 import { validateListingRedirect, validateRedirect } from '@/lib/redirect';
 import { connectorRequestPath, initiateConnectorContinuation, readConnectorContinuation } from '@/lib/aim-data-continuation';
+import { LISTING_LOGIN_CONTINUATION_PARAM, listingAuthContinuationHref } from '@/lib/request-auth-return';
 import {
   beginListingSellerRegistration, failListingSellerRegistration, noteListingSellerRegistration,
   observeListingSellerDraftRoute, switchListingSellerToLogin,
@@ -39,9 +40,11 @@ export default function RegisterForm() {
   useEffect(() => {
     initiateConnectorContinuation(continuationRedirect);
   }, [continuationRedirect]);
-  const loginHref = continuationRedirect
+  // An explicit listing-local marker from /login survives the sign-up hop (OAuth and the way back).
+  const listingContinuation = searchParams.get(LISTING_LOGIN_CONTINUATION_PARAM);
+  const loginHref = listingAuthContinuationHref('/login', rawRedirect, listingContinuation) || (continuationRedirect
     ? `/login?redirect=${encodeURIComponent(continuationRedirect)}`
-    : '/login';
+    : '/login');
 
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -132,7 +135,7 @@ export default function RegisterForm() {
           </div>
         )}
 
-        <OAuthButtons mode="register" redirect={rawRedirect} />
+        <OAuthButtons mode="register" redirect={rawRedirect} continuation={listingContinuation} />
 
         <form onSubmit={handleSubmit} className="space-y-4">
           {error && (

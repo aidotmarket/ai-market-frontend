@@ -1,6 +1,10 @@
 import {ListingUnavailable, listingHttpStatus} from './listing-http-status';
 import {requestPublicListing, syntheticListingFetchOptions} from './public-listing-read';
 import {verifyCurrentListing} from './publicPresentation';
+import {sessionCsrf} from './session-csrf';
+import {
+  ENTERPRISE_IDEMPOTENCY_KEY, ENTERPRISE_LISTING_ID, ENTERPRISE_REVIEW_REVISION, isEnterpriseSettlementCents,
+} from './enterprise-settlement';
 import { DATA_FULFILLMENT_TYPES, type CatalogSort } from './marketplaceListings';
 import type { FulfillmentType, ListingPublicListResponse } from '@/types';
 import type {ListingDocument} from '@/types/listingDocuments';
@@ -54,6 +58,162 @@ export async function requestUsdcPayment(listingId: string, slug: string, title:
     },
   });
   if (response.status !== 201) throw new Error('Ticket was not created');
+}
+
+// Enterprise Wire / Escrow.com preference (S2195 I3 AC7). Native first-party
+// session only: the bearer and its derived X-CSRF-Token travel together and the
+// shared client's refresh/replay is never used. No identifier goes in a URL
+// query; the idempotency key travels only in its header.
+export type EnterpriseSettlementRail = 'corporate_wire' | 'escrow_com';
+
+export interface EnterpriseSettlementReview {
+  listing_label: string;
+  active_version_label: string | null;
+  currency: 'USD';
+  price_cents: number;
+  review_revision: string;
+}
+
+export interface EnterpriseSettlementReceipt {
+  request_id: string;
+  reference: string;
+  status: 'received';
+}
+
+/** The immutable, non-contact input of one deliberate confirmation. */
+export interface EnterpriseSettlementAttempt {
+  listing_id: string;
+  idempotency_key: string;
+  rail: EnterpriseSettlementRail;
+  review_revision: string;
+  currency: 'USD';
+  price_cents: number;
+}
+
+export type EnterpriseSettlementFailure =
+  | 'session' | 'refused' | 'not_found' | 'listing_ineligible' | 'listing_changed' | 'idempotency_conflict'
+  | 'invalid' | 'throttled' | 'unavailable' | 'ambiguous';
+
+export type EnterpriseSettlementResult<T> =
+  | { ok: true; value: T }
+  | { ok: false; failure: EnterpriseSettlementFailure };
+
+const ENTERPRISE_RECEIPT_REFERENCE = /^ESR-[A-Z2-7]{16}$/;
+const ENTERPRISE_TIMEOUT_MS = 20_000;
+
+function plainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    && Object.getPrototypeOf(value) === Object.prototype;
+}
+
+export function parseEnterpriseSettlementReview(value: unknown): EnterpriseSettlementReview | null {
+  if (!plainRecord(value)) return null;
+  const allowed = ['listing_label', 'active_version_label', 'currency', 'price_cents', 'review_revision'];
+  if (Object.keys(value).some(key => !allowed.includes(key))) return null;
+  const label = value.listing_label;
+  const version = value.active_version_label ?? null;
+  if (typeof label !== 'string' || !label.trim() || (version !== null && (typeof version !== 'string' || !version.trim()))
+      || value.currency !== 'USD' || !isEnterpriseSettlementCents(value.price_cents)
+      || typeof value.review_revision !== 'string' || !ENTERPRISE_REVIEW_REVISION.test(value.review_revision)) return null;
+  return { listing_label: label, active_version_label: version, currency: 'USD',
+    price_cents: value.price_cents, review_revision: value.review_revision };
+}
+
+/** Exactly `request_id`, an `ESR-` buyer reference and `status: received`; anything else is not a receipt. */
+export function parseEnterpriseSettlementReceipt(value: unknown): EnterpriseSettlementReceipt | null {
+  if (!plainRecord(value)) return null;
+  if (Object.keys(value).sort().join() !== 'reference,request_id,status') return null;
+  if (typeof value.request_id !== 'string' || !ENTERPRISE_LISTING_ID.test(value.request_id)
+      || typeof value.reference !== 'string' || !ENTERPRISE_RECEIPT_REFERENCE.test(value.reference)
+      || value.status !== 'received') return null;
+  return { request_id: value.request_id, reference: value.reference, status: 'received' };
+}
+
+function enterpriseSettlementUrl(listingId: string): string {
+  if (!ENTERPRISE_LISTING_ID.test(listingId)) throw new Error('INVALID_LISTING');
+  return `${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'}/api/v1/listings/${listingId}/enterprise-settlement-request`;
+}
+
+function enterpriseSettlementSessionHeaders(token: string): Record<string, string> {
+  if (!token) throw new Error('FIRST_PARTY_SESSION_REQUIRED');
+  return { Authorization: `Bearer ${token}`, 'X-CSRF-Token': sessionCsrf(token) };
+}
+
+function enterpriseSettlementFailure(status: number, body: unknown): EnterpriseSettlementFailure {
+  const detail = plainRecord(body) ? body.detail : undefined;
+  // 401: the session needs recovery. 403: the account is refused; no sign-in or refresh helps.
+  if (status === 401) return 'session';
+  if (status === 403) return 'refused';
+  // Generic 404: intake shut down or the listing is no longer visible.
+  if (status === 404) return 'not_found';
+  if (status === 409) {
+    return detail === 'listing_changed' || detail === 'idempotency_conflict' || detail === 'listing_ineligible'
+      ? detail : 'ambiguous';
+  }
+  if (status === 422) return 'invalid';
+  if (status === 429) return 'throttled';
+  if (status === 503) return 'unavailable';
+  return 'ambiguous';
+}
+
+/** Throws only when the caller aborts; a timeout or network loss returns null (ambiguous). */
+async function enterpriseSettlementFetch(url: string, init: RequestInit, signal?: AbortSignal) {
+  signal?.throwIfAborted();
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  signal?.addEventListener('abort', abort, { once: true });
+  const timer = setTimeout(abort, ENTERPRISE_TIMEOUT_MS);
+  try {
+    const response = await fetch(url, { ...init, cache: 'no-store', credentials: 'include', signal: controller.signal });
+    let body: unknown;
+    try { body = await response.json(); } catch { body = undefined; }
+    signal?.throwIfAborted();
+    return { status: response.status, body };
+  } catch {
+    signal?.throwIfAborted();
+    return null;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', abort);
+  }
+}
+
+export async function getEnterpriseSettlementReview(
+  listingId: string, token: string, signal?: AbortSignal,
+): Promise<EnterpriseSettlementResult<EnterpriseSettlementReview>> {
+  const reply = await enterpriseSettlementFetch(enterpriseSettlementUrl(listingId), {
+    method: 'GET', headers: enterpriseSettlementSessionHeaders(token),
+  }, signal);
+  if (!reply) return { ok: false, failure: 'ambiguous' };
+  if (reply.status !== 200) return { ok: false, failure: enterpriseSettlementFailure(reply.status, reply.body) };
+  const review = parseEnterpriseSettlementReview(reply.body);
+  return review ? { ok: true, value: review } : { ok: false, failure: 'ambiguous' };
+}
+
+export async function submitEnterpriseSettlementRequest(
+  attempt: EnterpriseSettlementAttempt, token: string, signal?: AbortSignal,
+): Promise<EnterpriseSettlementResult<EnterpriseSettlementReceipt>> {
+  if (!ENTERPRISE_IDEMPOTENCY_KEY.test(attempt.idempotency_key)) throw new Error('INVALID_ATTEMPT');
+  const reply = await enterpriseSettlementFetch(enterpriseSettlementUrl(attempt.listing_id), {
+    method: 'POST',
+    headers: {
+      ...enterpriseSettlementSessionHeaders(token),
+      'Content-Type': 'application/json',
+      'Idempotency-Key': attempt.idempotency_key,
+    },
+    body: JSON.stringify({
+      rail: attempt.rail,
+      review_revision: attempt.review_revision,
+      currency: attempt.currency,
+      price_cents: attempt.price_cents,
+      confirmed: true,
+    }),
+  }, signal);
+  if (!reply) return { ok: false, failure: 'ambiguous' };
+  if (reply.status !== 200 && reply.status !== 201) return { ok: false, failure: enterpriseSettlementFailure(reply.status, reply.body) };
+  // Only a validated committed receipt counts as received.
+  const receipt = parseEnterpriseSettlementReceipt(reply.body);
+  return receipt ? { ok: true, value: receipt } : { ok: false, failure: 'ambiguous' };
 }
 
 export type FeaturedItemSource = 'just_listed' | 'recently_sold' | 'trending' | 'cold_start' | 'curated';

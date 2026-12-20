@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { consumeRequestAuthReturn, listingLoginContinuationHref, saveRequestAuthReturn } from './request-auth-return';
+import {
+  consumeRequestAuthReturn, listingAuthContinuationHref, listingLoginContinuationHref, saveRequestAuthReturn,
+} from './request-auth-return';
 
 const path = '/requests/i-need-an-entirely-synthetic-retail-sales-dataset-to-test-a-sales-292929f3?reply=1#respond';
 beforeEach(() => { sessionStorage.clear(); localStorage.clear(); });
@@ -160,5 +162,18 @@ describe('opt-in listing-local continuation', () => {
 
   it('builds the exact caller URL for initial sign-in and terminal refusal', () => {
     expect(listingLoginContinuationHref(listing)).toBe('/login?redirect=%2Flistings%2Fretail-sales-2026&continuation=listing');
+  });
+
+  it('carries only an explicit, canonical marker between sign-in and sign-up', () => {
+    expect(listingAuthContinuationHref('/register', listing, 'listing')).toBe('/register?redirect=%2Flistings%2Fretail-sales-2026&continuation=listing');
+    expect(listingAuthContinuationHref('/login', listing, 'listing')).toBe(listingLoginContinuationHref(listing));
+    for (const marker of [null, undefined, '', 'Listing', 'request']) {
+      expect(listingAuthContinuationHref('/register', listing, marker)).toBe('');
+    }
+    for (const target of [`${listing}?x=1`, `${listing}#buy`, '/listings/Retail', path, handoff, '//evil.test/listings/retail', null]) {
+      expect(listingAuthContinuationHref('/register', target, 'listing')).toBe('');
+    }
+    vi.stubEnv(FLAG, 'false');
+    expect(listingAuthContinuationHref('/register', listing, 'listing')).toBe('');
   });
 });

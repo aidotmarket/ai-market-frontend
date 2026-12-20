@@ -217,7 +217,7 @@ describe('opt-in listing-local login continuation', () => {
   const listingLogin = `/login?redirect=${encodeURIComponent(listing)}&continuation=listing`;
   const KEY = 'request_auth_return';
   let fresh: {
-    LoginForm: typeof LoginForm; OAuthCallbackPage: typeof OAuthCallbackPage;
+    LoginForm: typeof LoginForm; RegisterForm: typeof RegisterForm; OAuthCallbackPage: typeof OAuthCallbackPage;
     VerifyMagicLinkPage: typeof VerifyMagicLinkPage; useAuthStore: typeof useAuthStore;
   };
 
@@ -228,6 +228,7 @@ describe('opt-in listing-local login continuation', () => {
     client.api.defaults.adapter = fixtureAdapter;
     fresh = {
       LoginForm: (await import('@/app/login/LoginForm')).default,
+      RegisterForm: (await import('@/app/register/RegisterForm')).default,
       OAuthCallbackPage: (await import('./oauth/[provider]/callback/page')).default,
       VerifyMagicLinkPage: (await import('./verify/page')).default,
       useAuthStore: (await import('@/store/auth')).useAuthStore,
@@ -307,6 +308,32 @@ describe('opt-in listing-local login continuation', () => {
     expect(navigation.replace).toHaveBeenCalledTimes(1);
     expect(localStorage.getItem(KEY)).toBeNull();
     expectOnlyAuthRequests();
+  });
+
+  it.each([false, true])('keeps the marker through the sign-up hop for OAuth (2FA = %s) and on the way back to sign-in', async (twoFactor) => {
+    mount(listingLogin, <fresh.LoginForm />);
+    const signUp = screen.getByRole('link', { name: 'Sign up' }).getAttribute('href')!;
+    expect(signUp).toBe(`/register?redirect=${encodeURIComponent(listing)}&continuation=listing`);
+    mount(signUp, <fresh.RegisterForm />);
+    expect(screen.getByRole('link', { name: 'Sign in' }).getAttribute('href')).toBe(listingLogin);
+    fireEvent.click(screen.getByRole('button', { name: 'Continue with GitHub' }));
+    await waitFor(() => expect(window.location.hash).toBe('#provider-redirect'));
+    expect(JSON.parse(sessionStorage.getItem(KEY)!)).toMatchObject({ path: listing, scope: 'listing' });
+    await finishProvider('github', twoFactor);
+    await waitFor(() => expect(navigation.replace).toHaveBeenCalledWith(listing));
+    expect(navigation.replace).toHaveBeenCalledTimes(1);
+    expect(sessionStorage.getItem(KEY)).toBeNull();
+    expectOnlyAuthRequests();
+  });
+
+  it('keeps the existing sign-up links when the marker is absent or the flag is off', () => {
+    mount(`/login?redirect=${encodeURIComponent(listing)}`, <fresh.LoginForm />);
+    expect(screen.getByRole('link', { name: 'Sign up' }).getAttribute('href')).toBe(`/register?redirect=${encodeURIComponent(listing)}`);
+    mount(`/register?redirect=${encodeURIComponent(listing)}`, <fresh.RegisterForm />);
+    expect(screen.getByRole('link', { name: 'Sign in' }).getAttribute('href')).toBe(`/login?redirect=${encodeURIComponent(listing)}`);
+    vi.stubEnv('NEXT_PUBLIC_ENTERPRISE_SETTLEMENT_REQUESTS_ENABLED', 'false');
+    mount(listingLogin, <fresh.LoginForm />);
+    expect(screen.getByRole('link', { name: 'Sign up' }).getAttribute('href')).toBe(`/register?redirect=${encodeURIComponent(listing)}`);
   });
 
   it('keeps the existing password listing return without writing the continuation slot', async () => {

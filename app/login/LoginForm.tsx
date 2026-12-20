@@ -11,7 +11,7 @@ import OAuthButtons, { startProviderOAuth } from '@/components/OAuthButtons';
 import TwoFactorChallenge from '@/components/TwoFactorChallenge';
 import { requestMagicLink, resendVerification } from '@/api/auth';
 import { getConnectorStatus } from '@/api/connector-oauth';
-import { LISTING_LOGIN_CONTINUATION_PARAM, saveRequestAuthReturn } from '@/lib/request-auth-return';
+import { LISTING_LOGIN_CONTINUATION_PARAM, listingAuthContinuationHref, saveRequestAuthReturn } from '@/lib/request-auth-return';
 import {
   beginListingSellerLogin, cancelListingSellerLogin, completeListingSellerAuth,
   isListingSellerLoginInProgress, observeListingSellerDraftRoute,
@@ -339,7 +339,8 @@ export default function LoginForm() {
 
         <p className="mt-6 text-center text-sm text-gray-500">
           Don&apos;t have an account?{' '}
-          <Link href={rawRedirect ? `/register?redirect=${encodeURIComponent(rawRedirect)}` : '/register'}
+          <Link href={listingAuthContinuationHref('/register', rawRedirect, searchParams.get(LISTING_LOGIN_CONTINUATION_PARAM))
+            || (rawRedirect ? `/register?redirect=${encodeURIComponent(rawRedirect)}` : '/register')}
             onNavigate={observeListingSignup ? () => observeListingSignup(rawRedirect) : undefined}
             className="text-[#3F51B5] hover:underline">
             Sign up

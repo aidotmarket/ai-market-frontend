@@ -20,12 +20,21 @@ function safeListingPath(path?: string | null): string {
     && validateListingRedirect(path) === path ? path : '';
 }
 
-/** Build the listing-local login URL; returns '' when the flag is off or the path is not canonical. */
-export function listingLoginContinuationHref(path: string): string {
-  const target = safeListingPath(path);
-  return target ? `/login?${new URLSearchParams({
+/**
+ * Carry an explicit listing marker between `/login` and `/register` (sign-up
+ * hop and its way back). Returns '' unless the marker is exactly present and the
+ * path is canonical with the flag on; callers then keep their existing link.
+ */
+export function listingAuthContinuationHref(page: '/login' | '/register', path?: string | null, continuation?: string | null): string {
+  const target = continuation === LISTING_LOGIN_CONTINUATION_VALUE ? safeListingPath(path) : '';
+  return target ? `${page}?${new URLSearchParams({
     redirect: target, [LISTING_LOGIN_CONTINUATION_PARAM]: LISTING_LOGIN_CONTINUATION_VALUE,
   })}` : '';
+}
+
+/** Build the listing-local login URL; returns '' when the flag is off or the path is not canonical. */
+export function listingLoginContinuationHref(path: string): string {
+  return listingAuthContinuationHref('/login', path, LISTING_LOGIN_CONTINUATION_VALUE);
 }
 
 function safeRequestPath(path?: string | null): string {

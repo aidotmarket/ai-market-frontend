@@ -31,8 +31,9 @@ the existing fallback.
 
 ### Listing-local login continuation (S2199 I3 AC7, opt-in)
 
-A future listing caller (for example the AC7 enterprise settlement control) may
-return the buyer to one listing after OAuth or email-link sign-in. It is off
+The AC7 Enterprise Wire / Escrow.com control
+(`docs/runbooks/enterprise-settlement-request.md`) returns the buyer to one
+listing after OAuth or email-link sign-in. It is off
 unless `NEXT_PUBLIC_ENTERPRISE_SETTLEMENT_REQUESTS_ENABLED` is literally `true`
 at build time. The exact caller contract is:
 
@@ -46,6 +47,18 @@ at build time. The exact caller contract is:
 - Use the same URL for the initial sign-in and for a later terminal session
   refusal on that listing. Without the `continuation=listing` marker, listing
   redirects keep their previous behaviour.
+- Terminal refusal: while the control awaits its own `refreshAuth`, it holds the
+  listing path (`lib/listing-login-return.ts`). The shared refresh's sign-in
+  redirect (`api/client.ts`) uses `listingLoginContinuationHref` only for the
+  refused flight's own page-session owner while that exact listing is still the
+  current page. Every other caller, a stale owner or route, a non-canonical path
+  and the flag off keep the default bare `/login`.
+- Sign-up hop: with the marker present, the `/login` **Sign up** link becomes
+  `/register?redirect=%2Flistings%2F{slug}&continuation=listing`, and `/register`
+  passes the marker to its OAuth buttons and back to its **Sign in** links
+  (`listingAuthContinuationHref`). The same validation applies; without the exact
+  marker, with a non-canonical path or with the flag off, both pages keep their
+  existing links.
 
 On `/login`, the marker is passed to `saveRequestAuthReturn`. Both providers use
 the OAuth session-storage slot, and the email link uses the local-storage slot.
@@ -60,11 +73,19 @@ auth hydration and require a fresh explicit confirmation. It never auto-submits
 or grants access. Other request, handoff, pending-action, connector, checkout,
 2FA and mailbox returns are unchanged.
 
-Regression: `lib/request-auth-return.test.ts` and `app/auth/request-prefill.test.tsx`.
+The email slot is one shared same-origin `localStorage` entry, so it is
+last-write-wins across tabs: if two tabs request email links, the later request
+replaces the earlier return path, and the earlier link returns to that later
+path (or the fallback once it has been consumed). It carries only a path; no
+attempt, key, account or contact data moves between tabs through it.
 
+Regression: `lib/request-auth-return.test.ts`, `app/auth/request-prefill.test.tsx`
+and, for the listing caller, `app/listings/[slug]/enterprise-settlement-request.test.tsx`.
+
+Focused local regression command:
 
 ```sh
-rtk proxy npm test -- next.config.test.ts middleware.test.ts api/auth.test.ts lib/request-auth-return.test.ts app/login/LoginForm.test.tsx tests/connector-auth-callbacks.test.tsx tests/aim-data-oauth.test.tsx tests/aim-data-continuation.test.ts lib/redirect.test.ts store/auth.test.ts app/register/RegisterForm.test.tsx
+rtk proxy npm test -- next.config.test.ts middleware.test.ts api/auth.test.ts lib/request-auth-return.test.ts app/auth/request-prefill.test.tsx app/login/LoginForm.test.tsx tests/connector-auth-callbacks.test.tsx tests/aim-data-oauth.test.tsx tests/aim-data-continuation.test.ts lib/redirect.test.ts store/auth.test.ts app/register/RegisterForm.test.tsx
 ```
 
 For Node 25, run with `NODE_OPTIONS=--no-experimental-webstorage` so jsdom owns
