@@ -23,8 +23,12 @@ type ReturnAuthority = (origin: Origin, scope: ListingScope, action: 'prepare' |
 export type ListingNavigationResolution = 'applied' | 'stale' | 'never-sent' | 'pending' | 'unknown' | 'denied' | undefined;
 type ResolveNavigation = (origin: Origin, scope: ListingScope, operation: ListingReturnJournal['operation'],
   signal: AbortSignal) => Promise<ListingNavigationResolution>;
+/** Bounds a retired generation leaves for its successor. They can only narrow later access. */
+export type ListingGenerationBounds = Array<{ scope: ListingScope; expiresAt: number; minimumRevision: number }>;
 type MarketplaceOwner = Required<Pick<ListingAdmissionProvider, 'bindResource'>> & {
   resolveNavigation: ResolveNavigation;
+  /** Document-lifetime bounds shared by every generation of this owner. */
+  bounds?: ListingGenerationBounds;
 };
 type Launch = (receipt: ListingReturnReceipt, current: () => boolean) => void;
 type Stream = ListingAdmission['streamQuestion'];
@@ -93,6 +97,8 @@ const VISIT_FENCE = 'ai-market:listing-visit-bootstrap:v1';
 const EMPTY: View = Object.freeze({});
 const CLOSED: View = Object.freeze({ closed: true });
 const providers = new WeakMap<Document, ListingAdmissionProvider>();
+// A retired marketplace provider can be succeeded only by a fresh provider of the same resource owner.
+const lineage = new WeakMap<ListingAdmissionProvider, { owner: MarketplaceOwner['bindResource']; retired: () => boolean }>();
 
 export const emptyListingAdmission = () => EMPTY;
 
@@ -172,8 +178,11 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
   qualifiedLowerBound?: () => number | undefined): ListingAdmissionProvider {
   const existing = providers.get(document);
   if (existing) {
-    if (marketplaceOwner) throw new Error('Listing admission already belongs to this document');
-    return existing;
+    const previous = lineage.get(existing);
+    if (!marketplaceOwner) return existing;
+    if (previous?.owner !== marketplaceOwner.bindResource || !previous.retired()) {
+      throw new Error('Listing admission already belongs to this document');
+    }
   }
   const win = document.defaultView;
   const deployment = deps.deployment;
@@ -1150,6 +1159,14 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
   }
 
   function retire() {
+    if (!documentRetired && discovery && marketplaceOwner?.bounds) {
+      const { bounds } = marketplaceOwner;
+      const known = bounds.find(bound => scopeMatches(bound.scope, discovery!.scope));
+      if (known) {
+        known.expiresAt = Math.min(known.expiresAt, deadline);
+        known.minimumRevision = Math.max(known.minimumRevision, minimumRevision);
+      } else bounds.push({ scope: { ...discovery.scope }, expiresAt: deadline, minimumRevision });
+    }
     documentRetired = true;
     stop();
   }
@@ -1180,6 +1197,12 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
       discovery = found;
       fenceRaw = raw;
       deadline = found.expiresAt;
+      // A successor generation never widens the cutoff or lowers the floor its predecessor observed.
+      const inherited = marketplaceOwner?.bounds?.find(bound => scopeMatches(bound.scope, found.scope));
+      if (inherited) {
+        deadline = Math.min(deadline, inherited.expiresAt);
+        minimumRevision = Math.max(minimumRevision, inherited.minimumRevision);
+      }
       restoringDocument = true;
       sealed = true;
       watch(expected);
@@ -1234,5 +1257,6 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
     },
   };
   providers.set(document, provider);
+  if (marketplaceOwner) lineage.set(provider, { owner: marketplaceOwner.bindResource, retired: () => documentRetired });
   return provider;
 }

@@ -1075,3 +1075,35 @@ describe('dormant listing admission', () => {
     expect(t.sessionStorage.entries.size).toBe(1);
   });
 });
+
+describe('marketplace provider succession', () => {
+  it('starts a fresh successor only for the same retired resource owner and never revives the predecessor', () => {
+    const doc = document.implementation.createHTMLDocument();
+    const win = Object.assign(new EventTarget(), {
+      location: { origin: marketplaceOrigin, pathname: resource.destination }, document: doc, sessionStorage: storage(),
+      fetch: vi.fn(), crypto, Date: { now: () => now }, performance: { now: () => 0 },
+    });
+    Object.defineProperty(doc, 'defaultView', { value: win });
+    Object.defineProperty(doc, 'visibilityState', { get: () => 'visible' });
+    documents.push(win);
+    const owner = () => () => {};
+    const other = () => () => {};
+    const create = (bindResource: () => () => void) => createHttpListingAdmissionProvider(doc, {
+      deployment: { apiOrigin, marketplaceOrigin, clock: clockBounds },
+      canStart: () => true, canRestore: () => true, isCurrent: () => true,
+      subscribe: () => () => {}, abandon: async () => {},
+      marketplaceOwner: { bindResource, resolveNavigation: async () => undefined },
+    });
+    const predecessor = create(owner);
+    expect(() => create(owner)).toThrow('already belongs');
+    predecessor.dispose();
+    expect(() => create(other)).toThrow('already belongs');
+    const successor = create(owner);
+    expect(successor).not.toBe(predecessor);
+    expect(createListingAdmissionProvider(doc, {} as ListingAdmissionDependencies)).toBe(successor);
+    expect(predecessor.canEdit(resource)).toBe(false);
+    predecessor.edit(resource, 'A replacement question');
+    expect(predecessor.snapshot()).toEqual({ closed: true });
+    expect(win.fetch).not.toHaveBeenCalled();
+  });
+});

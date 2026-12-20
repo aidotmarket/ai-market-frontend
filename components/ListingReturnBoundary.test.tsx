@@ -1631,6 +1631,206 @@ describe('marketplace document owner and HTTP admission', () => {
   });
 });
 
+describe('marketplace document owner BFCache restoration', () => {
+  // The document owner listens on its own window. The page-local auth owner, the boundary and the widget listen on
+  // the global window. A real browser dispatches both to one window, capture listeners first.
+  const bfcache = (name: 'pagehide' | 'pageshow', win: EventTarget) => act(async () => {
+    win.dispatchEvent(new PageTransitionEvent(name, { persisted: true }));
+    window.dispatchEvent(new PageTransitionEvent(name, { persisted: true }));
+  });
+  const restoreVisits = (h: ReturnType<typeof httpListing>) => h.decisions.mock.calls
+    .filter(([decision]) => decision.action === 'restore').map(([decision]) => decision.routeVisit);
+  const admitted = ['clock', 'visit', 'checkpoint', 'revalidate'];
+
+  it('recovers the sealed question across repeated BFCache cycles only through a fresh generation', async () => {
+    const h = httpListing({ withDocumentOwner: true });
+    try {
+      await h.admit();
+      edit(independent);
+      const { provider, win } = h.original;
+      const initial = provider.snapshot().admission!;
+      const slot = 'ai-market:continuity:' + h.scope.flowId;
+      const sealed = sessionStorage.getItem(slot);
+      expect(h.snapshot().draft.question).toBe(independent);
+      expect(h.endpoints()).toEqual(admitted);
+      expect(h.authorityListeners.size).toBe(1);
+      const staleAuthority = [...h.authorityListeners][0];
+      const previousVisits = new Set(restoreVisits(h));
+      const owner = authSessionOwner();
+      let expected = [...admitted];
+      let previous = initial;
+
+      for (const _cycle of [1, 2]) {
+        await bfcache('pagehide', win);
+        expect(question()).toBe('');
+        expect(screen.queryByRole('button', { name: 'Ask allAI' })).toBeNull();
+        expect(provider.snapshot().admission).toBeUndefined();
+        expect(previous.key.every(byte => byte === 0)).toBe(true);
+        expect(previous.options.authorization(h.scope, h.authorization.credential)).toEqual({ status: 'unavailable' });
+        expect(h.authorityListeners.size).toBe(0);
+        expect(sessionStorage.getItem(slot)).toBe(sealed);
+        // A detached subscriber and focus while cached cannot reach the retired generation.
+        act(() => staleAuthority());
+        await lifecycle('focus', win);
+        expect(h.endpoints()).toEqual(expected);
+
+        await bfcache('pageshow', win);
+        expected = [...expected, 'restore'];
+        expect(h.endpoints()).toEqual(expected);
+        expect(question()).toBe(independent);
+        const recovered = provider.snapshot().admission!;
+        expect(recovered).not.toBe(previous);
+        expect(recovered.options.authorization(h.scope, h.authorization.credential).status).toBe('active');
+        expect(previous.options.authorization(h.scope, h.authorization.credential)).toEqual({ status: 'unavailable' });
+        expect(h.authorityListeners.size).toBe(1);
+        expect(h.authorityListeners.has(staleAuthority)).toBe(false);
+        const visit = restoreVisits(h).at(-1)!;
+        expect(previousVisits.has(visit)).toBe(false);
+        previousVisits.add(visit);
+        // The restoration advanced the page-local auth owner. The recovered admission binds the new owner.
+        expect(recovered.authOwner).toBe(authSessionOwner());
+        expect(recovered.authOwner).not.toBe(owner);
+        // Restored documents only recover existing sealed work.
+        expect(provider.canEdit({ listingId: h.listingId, destination })).toBe(false);
+        expect(h.decisions.mock.calls.some(([decision]) => decision.action === 'start' && previousVisits.has(decision.routeVisit)))
+          .toBe(false);
+        previous = recovered;
+      }
+
+      act(() => staleAuthority());
+      expect(h.endpoints()).toEqual(expected);
+      expect(question()).toBe(independent);
+      expect(sessionStorage.getItem(slot)).toBe(sealed);
+      expect(h.turns()).toHaveLength(0);
+      expect(h.returnRequests).toEqual([]);
+      expect(h.abandon).not.toHaveBeenCalled();
+      expect(h.f.adapter.prepare).not.toHaveBeenCalled();
+      expect(router.push).not.toHaveBeenCalled();
+      expect(router.replace).not.toHaveBeenCalled();
+    } finally { await h.close(); }
+  });
+
+  it('ignores a predecessor restore that settles after BFCache restoration', async () => {
+    const h = httpListing({ withDocumentOwner: true });
+    try {
+      await h.admit();
+      const { provider, win } = h.original;
+      act(() => h.setAuthority('restore'));
+      expect(question()).toBe('');
+      const late = deferred<Response>();
+      h.held.set('restore', late.promise);
+      await act(async () => h.setAuthority('restore', 'active'));
+      const signal = h.fetcher.mock.calls.at(-1)?.[1]?.signal;
+      expect(h.endpoints()).toEqual([...admitted, 'restore']);
+      await bfcache('pagehide', win);
+      expect(signal?.aborted).toBe(true);
+      await bfcache('pageshow', win);
+      expect(h.endpoints()).toEqual([...admitted, 'restore', 'restore']);
+      const recovered = provider.snapshot().admission!;
+      expect(question()).toBe(first);
+      await act(async () => late.resolve(h.restore()));
+      expect(provider.snapshot().admission).toBe(recovered);
+      expect(question()).toBe(first);
+      expect(h.endpoints()).toEqual([...admitted, 'restore', 'restore']);
+    } finally { await h.close(); }
+  });
+
+  it.each(['unavailable', 'revoked', 'account switch', 'owner loading', 'route change', 'extended deadline',
+    'expired flow', 'terminal departure'] as const)(
+    'withholds the sealed question after BFCache restoration with %s', async context => {
+      const h = httpListing({ withDocumentOwner: true });
+      try {
+        await h.admit();
+        edit(independent);
+        const { provider, win } = h.original;
+        const slot = 'ai-market:continuity:' + h.scope.flowId;
+        const sealed = sessionStorage.getItem(slot);
+        if (context === 'revoked') {
+          await act(async () => h.setAuthority('restore', 'revoked'));
+          expect(question()).toBe('');
+        }
+        if (context === 'terminal departure') await lifecycle('pagehide', win);
+        else await bfcache('pagehide', win);
+        if (context === 'unavailable') h.setAuthority('restore', undefined, false);
+        if (context === 'account switch') act(() => auth(buyer));
+        if (context === 'owner loading') act(() => useAuthStore.setState({ isLoading: true }));
+        if (context === 'route change') route('/listings');
+        if (context === 'extended deadline') h.setCutoff(200_000);
+        if (context === 'expired flow') h.clock.monotonic = h.clock.wall = 60_000;
+        await bfcache('pageshow', win);
+        // A later affirmative notification still cannot override a final or mismatched context.
+        await act(async () => h.setAuthority('restore', 'active'));
+        const attempted = context === 'extended deadline' || context === 'expired flow';
+
+        if (context === 'unavailable') {
+          // Fresh authority published to the successor's own subscription can reopen the same sealed work.
+          expect(h.endpoints()).toEqual([...admitted, 'restore']);
+          expect(question()).toBe(independent);
+        } else {
+          // Trusted readback is attempted on restoration and on the fresh notification, and refused each time.
+          expect(h.endpoints()).toEqual(attempted ? [...admitted, 'restore', 'restore'] : admitted);
+          expect(provider.snapshot().admission).toBeUndefined();
+          expect(question()).toBe('');
+          expect(screen.queryByRole('button', { name: 'Ask allAI' })).toBeNull();
+        }
+        if (context === 'terminal departure') {
+          expect(h.authorityListeners.size).toBe(0);
+          expect(provider.canEdit({ listingId: h.listingId, destination })).toBe(false);
+        }
+        expect(sessionStorage.getItem(slot)).toBe(sealed);
+        expect(h.turns()).toHaveLength(0);
+        expect(h.returnRequests).toEqual([]);
+        expect(h.abandon).not.toHaveBeenCalled();
+        expect(router.push).not.toHaveBeenCalled();
+        expect(router.replace).not.toHaveBeenCalled();
+      } finally {
+        await h.close();
+        useAuthStore.setState({ isLoading: false });
+      }
+    },
+  );
+
+  it('keeps an unresolved departure fenced across BFCache until the successor resolves and cancels it', async () => {
+    const h = httpListing({ withDocumentOwner: true });
+    const prepare = deferred<Response>();
+    const resolution = deferred<ListingNavigationResolution>();
+    try {
+      await h.admit();
+      const { win } = h.original;
+      const sealed = h.snapshot();
+      h.setAuthority('prepare', 'active', false);
+      h.setAuthority('cancel', 'active', false);
+      h.held.set('prepare', prepare.promise);
+      await chooseHttpReturn('login');
+      const raw = sessionStorage.getItem(LISTING_RETURN_JOURNAL);
+      expect(raw && JSON.parse(raw).phase).toBe('pending');
+
+      await bfcache('pagehide', win);
+      await act(async () => prepare.resolve(h.receipt('prepare')));
+      expect(router.push).not.toHaveBeenCalled();
+      expect(sessionStorage.getItem(LISTING_RETURN_JOURNAL)).toBe(raw);
+
+      h.resolveNavigation.mockReturnValue(resolution.promise);
+      await bfcache('pageshow', win);
+      expect(h.resolveNavigation).toHaveBeenCalledOnce();
+      const [request] = h.resolveNavigation.mock.calls[0];
+      expect(request.operation).toEqual(JSON.parse(raw!).operation);
+      expect(screen.getByRole('button', { name: copy.cancel })).toBeTruthy();
+      expect(h.endpoints()).not.toContain('restore');
+      expect(question()).toBe('');
+
+      await act(async () => resolution.resolve('applied'));
+      expect(h.returnRequests.map(({ endpoint }) => endpoint)).toEqual(['prepare', 'cancel']);
+      expect(h.endpoints().filter(endpoint => endpoint === 'restore')).toHaveLength(1);
+      expect(question()).toBe(first);
+      expect(h.snapshot()).toEqual(sealed);
+      expect(h.turns()).toHaveLength(0);
+      expect(router.push).not.toHaveBeenCalled();
+      expect(router.replace).not.toHaveBeenCalled();
+    } finally { await h.close(); }
+  });
+});
+
 describe('HTTP listing return navigation', () => {
   it.each(['missing', 'refused'] as const)('shows unavailable auth actions for %s HTTP return authority', async authority => {
     const h = httpListing({ withReturnAuthority: authority !== 'missing' });
