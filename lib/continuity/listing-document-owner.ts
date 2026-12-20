@@ -205,8 +205,14 @@ export function createMarketplaceListingDocumentOwner(document: Document, deps: 
   function settleRestore(next: 'reloading' | 'retired') {
     restore = next;
     // Remove in reverse of installation.
+    win?.removeEventListener('pagehide', retireOnPagehide, true);
     win?.removeEventListener('popstate', reloadWhenVisible, true);
     document.removeEventListener('visibilitychange', reloadWhenVisible, true);
+  }
+
+  // Leaving again before the first visible moment cancels the pending reload for good.
+  function retireOnPagehide() {
+    if (restore === 'awaiting-visible') settleRestore('retired');
   }
 
   function reloadWhenVisible() {
@@ -231,6 +237,7 @@ export function createMarketplaceListingDocumentOwner(document: Document, deps: 
     restore = 'awaiting-visible';
     document.addEventListener('visibilitychange', reloadWhenVisible, true);
     win?.addEventListener('popstate', reloadWhenVisible, true);
+    win?.addEventListener('pagehide', retireOnPagehide, true);
     reloadWhenVisible();
   };
 

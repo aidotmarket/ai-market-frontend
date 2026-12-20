@@ -31,6 +31,12 @@ export function SupportPrivateBoundary({ children, listingReturnAdapter, listing
     discardRootSellerCrashAccessOutside(path);
     if (path) observeListingSellerDraftRoute(path, window.location.search);
   }, [path]);
+  // While a restored listing document awaits its delayed reload, the inner boundary may be unmounted
+  // (private mailbox) or suspended. Report committed routes from here so a departure still cancels it.
+  // The disposed owner only checks the route against its engaged listing; it grants nothing.
+  useLayoutEffect(() => {
+    if (listingAdmissionProvider?.requiresFreshDocument?.() === true) listingAdmissionProvider.observeRoute(path);
+  }, [listingAdmissionProvider, path]);
   const route = path?.replace(/\/$/, '');
   if (path === null || route === '/support/mailbox-account') return <>{children}</>;
   const dockOnDesktop = route === '/support' || route === '/pricing' || route === '/sell-data';

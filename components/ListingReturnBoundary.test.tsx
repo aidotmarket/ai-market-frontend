@@ -1667,6 +1667,32 @@ describe('Back/Forward cache restoration of listing continuity', () => {
     await transition(target, 'pagehide', true);
     await transition(target, 'pageshow', true);
   }
+  // Records the owner's delayed-reload listeners on its own window and document from installation onward.
+  function restoreListeners(target: ListingDocument) {
+    const watched = ['visibilitychange', 'popstate', 'pagehide'];
+    const log: Array<{ op: 'add' | 'remove'; type: string; listener: unknown }> = [];
+    for (const node of [target.current, target.win] as EventTarget[]) {
+      const add = node.addEventListener.bind(node);
+      const remove = node.removeEventListener.bind(node);
+      vi.spyOn(node, 'addEventListener').mockImplementation((type, listener, options) => {
+        if (watched.includes(type)) log.push({ op: 'add', type, listener });
+        add(type, listener, options);
+      });
+      vi.spyOn(node, 'removeEventListener').mockImplementation((type, listener, options) => {
+        if (watched.includes(type)) log.push({ op: 'remove', type, listener });
+        remove(type, listener, options);
+      });
+    }
+    return {
+      /** Every armed listener is removed exactly once, in reverse of installation. */
+      expectSettled() {
+        const added = log.filter(entry => entry.op === 'add').map(({ type, listener }) => ({ type, listener }));
+        const removed = log.filter(entry => entry.op === 'remove').map(({ type, listener }) => ({ type, listener }));
+        expect(added.map(({ type }) => type)).toEqual(['visibilitychange', 'popstate', 'pagehide']);
+        expect(removed).toEqual([...added].reverse());
+      },
+    };
+  }
 
   it.each(['visible before pageshow', 'pageshow before visible'] as const)(
     'discards the cached view after hide and reloads once into server-authorized restore when %s', async order => {
@@ -1978,6 +2004,121 @@ describe('Back/Forward cache restoration of listing continuity', () => {
       expect(router.push).not.toHaveBeenCalled();
     } finally { await h.close(); }
   });
+
+  it.each(['visible before pageshow', 'pageshow before visible'] as const)(
+    'permanently cancels a hidden persisted restore that departs again on the same listing path before it is visible (%s)',
+    async order => {
+      const h = httpListing({ withDocumentOwner: true, reload: 'spy' });
+      const visibility = visibilityControl();
+      const slot = 'ai-market:continuity:' + h.scope.flowId;
+      try {
+        const view = await h.admit();
+        edit(independent);
+        const sealed = sessionStorage.getItem(slot);
+        expect(sealed).toBeTruthy();
+        const tab = Object.entries(sessionStorage);
+        const endpoints = [...h.endpoints()];
+
+        await visibility(h.original, 'hidden');
+        await transition(h.original, 'pagehide', true);
+        const listeners = restoreListeners(h.original);
+        await transition(h.original, 'pageshow', true);
+        expect(h.original.reload).not.toHaveBeenCalled();
+        expect(h.original.provider.requiresFreshDocument?.()).toBe(true);
+        const reconciles = h.f.adapter.reconcile.mock.calls.length;
+        const decided = h.decisions.mock.calls.length;
+
+        // A second departure, still hidden and still on the engaged listing path, cancels the pending reload.
+        await transition(h.original, 'pagehide', true);
+        listeners.expectSettled();
+        expect(location.pathname).toBe(destination);
+        if (order === 'visible before pageshow') {
+          await visibility(h.original, 'visible');
+          await transition(h.original, 'pageshow', true);
+        } else {
+          await transition(h.original, 'pageshow', true);
+          await visibility(h.original, 'visible');
+        }
+        expect(h.original.reload).not.toHaveBeenCalled();
+        expect(h.original.provider.requiresFreshDocument?.()).toBe(true);
+        expect(question()).toBe('');
+
+        // A remount of the route tree on the same retired document and later churn reopen nothing.
+        view.unmount();
+        await act(async () => { render(h.listing(h.original)); });
+        await churn(h, h.original);
+        await visibility(h.original, 'hidden');
+        await visibility(h.original, 'visible');
+        expect(h.original.reload).not.toHaveBeenCalled();
+        expect(h.original.provider.requiresFreshDocument?.()).toBe(true);
+        expect(h.original.provider.snapshot().admission).toBeUndefined();
+        expect(h.f.adapter.reconcile).toHaveBeenCalledTimes(reconciles);
+        expect(h.decisions).toHaveBeenCalledTimes(decided);
+        expect(h.endpoints()).toEqual(endpoints);
+        expect(question()).toBe('');
+        expect(screen.queryByRole('button', { name: 'Ask allAI' })).toBeNull();
+        expect(sessionStorage.getItem(slot)).toBe(sealed);
+        expect(Object.entries(sessionStorage)).toEqual(tab);
+        expect(h.returnRequests).toEqual([]);
+        expect(router.push).not.toHaveBeenCalled();
+      } finally { await h.close(); }
+    },
+  );
+
+  it.each(['/support/mailbox-account', '/support/mailbox-account/'])(
+    'permanently cancels a hidden persisted restore after committed routes through the private mailbox %s and back without popstate',
+    async mailbox => {
+      const h = httpListing({ withDocumentOwner: true, reload: 'spy' });
+      const visibility = visibilityControl();
+      const slot = 'ai-market:continuity:' + h.scope.flowId;
+      try {
+        const view = await h.admit();
+        edit(independent);
+        const sealed = sessionStorage.getItem(slot);
+        expect(sealed).toBeTruthy();
+        const tab = Object.entries(sessionStorage);
+        const endpoints = [...h.endpoints()];
+
+        await visibility(h.original, 'hidden');
+        await transition(h.original, 'pagehide', true);
+        const listeners = restoreListeners(h.original);
+        await transition(h.original, 'pageshow', true);
+        expect(h.original.reload).not.toHaveBeenCalled();
+        expect(h.original.provider.requiresFreshDocument?.()).toBe(true);
+        const reconciles = h.f.adapter.reconcile.mock.calls.length;
+        const decided = h.decisions.mock.calls.length;
+
+        // The private mailbox renders without the listing boundary; only the persistent wrapper sees this commit.
+        route(mailbox);
+        await act(async () => view.rerender(h.listing(h.original)));
+        expect(screen.queryByRole('textbox', { name: 'Your question' })).toBeNull();
+        listeners.expectSettled();
+        // The listing boundary remounts on the original path, still hidden and with no popstate.
+        route(destination);
+        await act(async () => view.rerender(h.listing(h.original)));
+        expect(question()).toBe('');
+        await visibility(h.original, 'visible');
+        expect(h.original.reload).not.toHaveBeenCalled();
+        expect(h.original.provider.requiresFreshDocument?.()).toBe(true);
+
+        await churn(h, h.original);
+        await visibility(h.original, 'hidden');
+        await visibility(h.original, 'visible');
+        expect(h.original.reload).not.toHaveBeenCalled();
+        expect(h.original.provider.requiresFreshDocument?.()).toBe(true);
+        expect(h.original.provider.snapshot().admission).toBeUndefined();
+        expect(h.f.adapter.reconcile).toHaveBeenCalledTimes(reconciles);
+        expect(h.decisions).toHaveBeenCalledTimes(decided);
+        expect(h.endpoints()).toEqual(endpoints);
+        expect(question()).toBe('');
+        expect(screen.queryByRole('button', { name: 'Ask allAI' })).toBeNull();
+        expect(sessionStorage.getItem(slot)).toBe(sealed);
+        expect(Object.entries(sessionStorage)).toEqual(tab);
+        expect(h.returnRequests).toEqual([]);
+        expect(router.push).not.toHaveBeenCalled();
+      } finally { await h.close(); }
+    },
+  );
 
   it.each(['initial clock', 'unsealed delivery'] as const)(
     'does not reload after a failed %s and leaves the account-bound return adapter working', async failure => {
