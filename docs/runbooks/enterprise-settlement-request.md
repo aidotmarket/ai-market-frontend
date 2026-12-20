@@ -18,7 +18,11 @@ deep-linked version: the server review names the active version.
 - **Neutral and passive.** Nothing renders during hydration, a pending 2FA
   challenge or before `/me` confirms the account. Signed out, the button only
   navigates to `listingLoginContinuationHref('/listings/{slug}')`. Signed in,
-  mounting reads this tab's stored attempt (no network). Ownership, orders and
+  mounting reads this tab's stored attempt (no network). If tab storage cannot
+  be read on mount, the ordinary button stays neutral; a click reads again and
+  shows storage-unavailable guidance (nothing sent, support by account) with no
+  network. A malformed record or orphaned permission is shown on mount and fails
+  closed. An empty mount is unchanged. Ownership, orders and
   the review are read only after a click, and they fail closed before a review
   is shown. There is no pre-auth draft, rail default or automatic send or retry.
 - **Scope generations.** Each signed-in generation is one frozen scope
@@ -34,7 +38,14 @@ deep-linked version: the server review names the active version.
 - **Guard and reviews.** A synchronous ref guard is taken in each click
   handler. Every confirmation uses a review fetched by that click. A
   `not_sent`, `not_eligible`, ineligible or changed outcome returns to a fresh
-  review. Retry passes the exact attempt the user was shown.
+  review. Retry passes the exact attempt the user was shown. After a retry
+  click, that attempt is never dropped for idle, a fresh review or a different
+  attempt: if it is gone, unreadable, malformed or replaced (`stored`), it is
+  held for support with its key ("can no longer read this request's saved
+  details"); any other `not_sent` except a session refusal holds it for support
+  as "Your retry wasn't sent" with its key. Nothing is sent or written. Reloading
+  after both entries are really gone shows an ordinary empty mount, since this
+  tab then holds nothing to show.
 - **States.** These are a receipt (**Request received** plus the `ESR-`
   reference, `role=status`), a pending attempt (exact rail, price and
   **Retry key (not a receipt)**, plus **Retry same request**), held or conflict
@@ -45,7 +56,11 @@ deep-linked version: the server review names the active version.
   any send shows **Sign in again**. A 401 after a POST or an explicit retry
   keeps the exact pending attempt and key, re-arms only the same-key retry, and
   offers **Sign in again** beside **Retry same request**. If arming fails, the
-  attempt is held for support and still offers **Sign in again**. A bearer that
+  attempt is held for support and still offers **Sign in again**, on both the
+  POST and the retry path. If the record cannot be read back after the 401, the
+  POST path shows unreadable support and the retry path holds the known key;
+  both still offer **Sign in again** with no retry. Where the slug has no
+  canonical listing path, no **Sign in again** control is rendered. A bearer that
   expires before an explicit retry sends nothing and keeps the shown attempt.
   Only this deliberate click navigates, to
   `listingReauthLoginHref('/listings/{slug}')`. That URL is the #547 listing

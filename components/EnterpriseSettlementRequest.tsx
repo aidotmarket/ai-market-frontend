@@ -30,7 +30,7 @@ import {
   restoreEnterpriseAttempt, retryEnterpriseSettlementRequest, submitEnterpriseSettlementRequest,
   type EnterpriseOutcome,
 } from '@/lib/enterprise-settlement-flow';
-import type { StoredEnterpriseAttempt } from '@/lib/enterprise-settlement-attempts';
+import { sameEnterpriseAttempt, type StoredEnterpriseAttempt } from '@/lib/enterprise-settlement-attempts';
 
 export const ENTERPRISE_REQUEST_LABEL = 'Request Enterprise Wire / Escrow.com';
 export const ENTERPRISE_REVIEW_COPY = 'Ask ai.market to review this payment preference. Submitting records your interest. ai.market will handle any follow-up through its mediated process.';
@@ -62,10 +62,17 @@ type View =
   | { kind: 'changed' }
   /** Retryable stored attempt, exactly as read back from storage. */
   | { kind: 'pending'; attempt: EnterpriseSettlementAttempt; failure?: EnterpriseFailure; retryAfter?: number }
-  /** Support only, with the stored retry key. */
-  | { kind: 'held'; attempt: EnterpriseSettlementAttempt; conflict?: boolean; signIn?: boolean }
-  /** Stored state that cannot be read: support by account identity and recent requests. */
-  | { kind: 'uncertain' };
+  /**
+   * Support only, with the known retry key. `missing`: the attempt this tab
+   * showed can no longer be read back as stored; `notSent`: an explicit retry of
+   * it was refused before sending. Neither ever offers a fresh confirmation.
+   */
+  | { kind: 'held'; attempt: EnterpriseSettlementAttempt; conflict?: boolean; signIn?: boolean; missing?: boolean; notSent?: boolean }
+  /**
+   * Stored state that cannot be read: support by account identity and recent
+   * requests. `unavailable`: tab storage could not be read when asked to start.
+   */
+  | { kind: 'uncertain'; unavailable?: boolean; signIn?: boolean };
 
 interface Props {
   listingId: string;
@@ -144,9 +151,11 @@ function SignedInControl({ listingId, slug, accountId, token, onRetired }: Props
     const opened = openGeneration(listingId, accountId, token);
     generationRef.current = opened;
     // Storage read only: show an interrupted attempt again, never send it. A
-    // local refusal (e.g. an expired bearer) stays neutral until a click.
+    // local refusal (e.g. an expired bearer) and storage that cannot be read
+    // stay neutral until a click, which reads again and explains (no network).
+    // A malformed record or an orphaned permission is shown and fails closed.
     const restored = restoreEnterpriseAttempt(opened.scope);
-    setView(restored.kind === 'stored' ? storedView(restored.stored) : { kind: 'idle' });
+    setView(restored.kind === 'stored' && restored.stored.kind !== 'unavailable' ? storedView(restored.stored) : { kind: 'idle' });
     return () => {
       opened.retire();
       if (generationRef.current === opened) generationRef.current = null;
@@ -227,12 +236,7 @@ function SignedInControl({ listingId, slug, accountId, token, onRetired }: Props
     if (!opened) return;
     try {
       const outcome = await retryEnterpriseSettlementRequest(opened.scope, shown);
-      // Refused locally for the session: nothing was sent, so keep the exact
-      // attempt shown and offer a deliberate sign-in; the stored record is
-      // compared again on the next explicit retry.
-      settle(opened, () => outcome.kind === 'not_sent' && needsSignIn(outcome.failure)
-        ? { kind: 'pending', attempt: shown, failure: outcome.failure }
-        : viewFor(outcome, opened.scope));
+      settle(opened, () => retryView(outcome, shown, opened.scope));
     } finally {
       release(opened);
     }
@@ -243,10 +247,9 @@ function SignedInControl({ listingId, slug, accountId, token, onRetired }: Props
    * marker lets the login form show even while this stale session is still
    * marked signed in. Nothing is sent or retried on return.
    */
-  function signIn() {
-    const href = listingReauthLoginHref(listingPath(slug));
-    if (href) router.push(href);
-  }
+  const reauthHref = listingReauthLoginHref(listingPath(slug));
+  // No sign-in control at all where no canonical listing return exists.
+  const signIn = reauthHref ? () => router.push(reauthHref) : undefined;
 
   if (!view) return null;
   return <section aria-label="Enterprise Wire / Escrow.com request" aria-busy={busy} className="mt-4 space-y-3 text-sm text-gray-600">
@@ -277,16 +280,15 @@ function SignedInControl({ listingId, slug, accountId, token, onRetired }: Props
       <p>Or <SupportLink /> while signed in to this account and quote the retry key.</p>
     </>}
     {view.kind === 'held' && <div role="alert" className="space-y-2 rounded-lg border border-amber-200 bg-amber-50 p-4 text-amber-950">
-      <p>{view.conflict
-        ? 'This request conflicts with one already recorded, so nothing new was sent. Please don\'t submit it again.'
-        : "We can't confirm whether your request was recorded. Please don't submit it again."}</p>
+      <p>{heldCopy(view)}</p>
       <p>Contact <SupportLink /> while signed in to this account and quote the retry key.</p>
       <AttemptSummary attempt={view.attempt} />
-      {view.signIn && <SignInAgainButton onSignIn={signIn} disabled={busy} />}
+      {view.signIn && <SignInAgainNotice onSignIn={signIn} disabled={busy} />}
     </div>}
     {view.kind === 'uncertain' && <div role="alert" className="space-y-2 rounded-lg border border-amber-200 bg-amber-50 p-4 text-amber-950">
-      <p>We can&apos;t read this tab&apos;s saved request details, so we can&apos;t tell whether a request was recorded. Please don&apos;t submit it again.</p>
+      <p>{view.unavailable ? UNAVAILABLE_STORAGE : UNREADABLE_STORAGE}</p>
       <p>Contact <SupportLink /> while signed in to this account. Support can look up your recent requests from your account.</p>
+      {view.signIn && <SignInAgainNotice onSignIn={signIn} disabled={busy} />}
     </div>}
   </section>;
 }
@@ -332,15 +334,24 @@ function SupportLink() {
   return <Link href="/support" prefetch={false} className="font-medium text-[#3F51B5] underline">ai.market support</Link>;
 }
 
-function NoticeLine({ notice, onSignIn }: { notice: Notice; onSignIn: () => void }) {
+function NoticeLine({ notice, onSignIn }: { notice: Notice; onSignIn?: () => void }) {
   return <div className="space-y-2">
     <p role={notice.tone}>{notice.text}</p>
     {notice.signIn && <SignInAgainButton onSignIn={onSignIn} />}
   </div>;
 }
 
-function SignInAgainButton({ onSignIn, disabled }: { onSignIn: () => void; disabled?: boolean }) {
+function SignInAgainButton({ onSignIn, disabled }: { onSignIn?: () => void; disabled?: boolean }) {
+  if (!onSignIn) return null;
   return <button type="button" onClick={onSignIn} disabled={disabled} className={SECONDARY}>Sign in again</button>;
+}
+
+/** Support only after a 401: a deliberate sign-in renews the session; nothing is sent again. */
+function SignInAgainNotice({ onSignIn, disabled }: { onSignIn?: () => void; disabled?: boolean }) {
+  return <>
+    <p>{SESSION_SUPPORT}</p>
+    <SignInAgainButton onSignIn={onSignIn} disabled={disabled} />
+  </>;
 }
 
 /** The session or bearer needs renewing; only a deliberate sign-in can help. */
@@ -380,44 +391,90 @@ function pendingCopy(failure?: EnterpriseFailure) {
   return "We couldn't confirm whether your request was recorded. You can retry the same request; retrying it never creates a second request.";
 }
 
+const UNREADABLE_STORAGE = "We can't read this tab's saved request details, so we can't tell whether a request was recorded. Please don't submit it again.";
+const UNAVAILABLE_STORAGE = "This tab's saved request details can't be read right now, so a request can't be started or checked here. Nothing was sent. If you already sent one from this tab, please don't submit it again.";
+const SESSION_SUPPORT = 'Your session also needs to be renewed. Sign in again before contacting support; nothing is sent again.';
+
+function heldCopy(view: Extract<View, { kind: 'held' }>) {
+  if (view.conflict) return 'This request conflicts with one already recorded, so nothing new was sent. Please don\'t submit it again.';
+  if (view.notSent) return "Your retry wasn't sent, and we still can't confirm whether your earlier request was recorded. Please don't submit it again.";
+  if (view.missing) return "This tab can no longer read this request's saved details, so it can't be retried here, and we can't confirm whether it was recorded. Please don't submit it again.";
+  return "We can't confirm whether your request was recorded. Please don't submit it again.";
+}
+
 function storedView(stored: StoredEnterpriseAttempt): View {
   switch (stored.kind) {
     case 'none': return { kind: 'idle' };
     case 'pending': return { kind: 'pending', attempt: stored.attempt };
     case 'held': return { kind: 'held', attempt: stored.attempt };
+    case 'unavailable': return { kind: 'uncertain', unavailable: true };
     default: return { kind: 'uncertain' };
   }
 }
 
-/** The stored attempt after a send, for support or an explicit retry. */
-function reread(scope: EnterpriseScope, conflict = false): View {
-  const restored = restoreEnterpriseAttempt(scope);
-  if (restored.kind !== 'stored') return { kind: 'uncertain' };
-  const view = storedView(restored.stored);
-  if (view.kind === 'held' && conflict) return { ...view, conflict };
-  // A stored attempt can no longer be read back: never treat that as nothing sent.
-  return view.kind === 'idle' ? { kind: 'uncertain' } : view;
+function showsAttempt(view: View, attempt: EnterpriseSettlementAttempt): boolean {
+  return (view.kind === 'pending' || view.kind === 'held') && sameEnterpriseAttempt(view.attempt, attempt);
 }
 
-function viewFor(outcome: EnterpriseOutcome, scope: EnterpriseScope): View {
+/**
+ * The stored attempt after a send, for support or an explicit retry. With a
+ * `known` attempt (one this tab showed), anything other than that exact attempt
+ * keeps it support only with its key, never another attempt or a fresh start.
+ */
+function reread(scope: EnterpriseScope, conflict = false, known?: EnterpriseSettlementAttempt): View {
+  const restored = restoreEnterpriseAttempt(scope);
+  const stored: View = restored.kind === 'stored' ? storedView(restored.stored) : { kind: 'uncertain' };
+  const view: View = known && !showsAttempt(stored, known) ? { kind: 'held', attempt: known, missing: true } : stored;
+  if (view.kind === 'held' && conflict) return { ...view, conflict };
+  // A stored attempt can no longer be read back: never treat that as nothing sent.
+  return view.kind === 'idle' || view.kind === 'uncertain' ? { kind: 'uncertain' } : view;
+}
+
+/**
+ * After an explicit retry of the `shown` attempt. Nothing here ever returns to
+ * idle or a fresh confirmation, or shows a different attempt in its place.
+ */
+function retryView(outcome: EnterpriseOutcome, shown: EnterpriseSettlementAttempt, scope: EnterpriseScope): View {
+  if (outcome.kind === 'not_sent') {
+    // Refused locally for the session: keep the exact attempt and offer a
+    // deliberate sign-in; it is compared again on the next explicit retry.
+    // Any other refusal keeps it support only with its key.
+    return needsSignIn(outcome.failure)
+      ? { kind: 'pending', attempt: shown, failure: outcome.failure }
+      : { kind: 'held', attempt: shown, notSent: true };
+  }
+  if (outcome.kind === 'stored') {
+    // Nothing was sent: the shown attempt is gone, unreadable or replaced.
+    const view = storedView(outcome.stored);
+    return showsAttempt(view, shown) ? view : { kind: 'held', attempt: shown, missing: true };
+  }
+  return viewFor(outcome, scope, shown);
+}
+
+function viewFor(outcome: EnterpriseOutcome, scope: EnterpriseScope, known?: EnterpriseSettlementAttempt): View {
   switch (outcome.kind) {
     // Nothing was sent; the review is spent, so a deliberate click starts a fresh one.
     case 'not_sent': return { kind: 'idle', notice: outcome.failure === 'unavailable' ? alertNotice(NOTICES.notSent) : noticeFor(outcome.failure) };
     case 'not_eligible': return { kind: 'idle', notice: ineligibleNotice(outcome.reason) };
     case 'stored': return storedView(outcome.stored);
     // Only reached while the generation is live; a retired one is replaced before this.
-    case 'stale': return reread(scope);
+    case 'stale': return reread(scope, false, known);
     case 'received': return { kind: 'received', reference: outcome.receipt.reference };
     case 'listing_changed':
-      return outcome.cleared ? { kind: 'changed' } : reread(scope);
+      return outcome.cleared ? { kind: 'changed' } : reread(scope, false, known);
     case 'listing_ineligible':
-      return outcome.cleared ? { kind: 'idle', notice: { tone: 'status', text: NOTICES.ineligible } } : reread(scope);
-    case 'support': return reread(scope, outcome.failure === 'idempotency_conflict');
+      return outcome.cleared ? { kind: 'idle', notice: { tone: 'status', text: NOTICES.ineligible } } : reread(scope, false, known);
+    case 'support': return reread(scope, outcome.failure === 'idempotency_conflict', known);
     case 'ambiguous': {
-      const view = reread(scope);
-      return view.kind === 'pending' && outcome.retryable
-        ? { ...view, failure: outcome.failure, ...(outcome.retryAfter === undefined ? {} : { retryAfter: outcome.retryAfter }) }
-        : view.kind === 'pending' ? { kind: 'held', attempt: view.attempt, ...(needsSignIn(outcome.failure) ? { signIn: true } : {}) } : view;
+      const view = reread(scope, false, known);
+      if (view.kind === 'pending' && outcome.retryable) {
+        return { ...view, failure: outcome.failure, ...(outcome.retryAfter === undefined ? {} : { retryAfter: outcome.retryAfter }) };
+      }
+      // A 401 whose retry permission could not be restored, or whose record
+      // cannot be read back, stays support only and still offers a sign-in.
+      const signIn = needsSignIn(outcome.failure) ? { signIn: true } : {};
+      if (view.kind === 'pending') return { kind: 'held', attempt: view.attempt, ...signIn };
+      return view.kind === 'held' || view.kind === 'uncertain' ? { ...view, ...signIn } : view;
     }
   }
 }

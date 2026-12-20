@@ -68,6 +68,10 @@ const TEXT = {
   reviewThrottled: 'Too many requests right now. Please wait a few minutes and try again.',
   reviewUnavailable: 'This service is temporarily unavailable. Please try again later.',
   notSent: "Your request wasn't sent. Please try again.",
+  unavailableStorage: "This tab's saved request details can't be read right now, so a request can't be started or checked here. Nothing was sent. If you already sent one from this tab, please don't submit it again.",
+  missing: "This tab can no longer read this request's saved details, so it can't be retried here, and we can't confirm whether it was recorded. Please don't submit it again.",
+  retryNotSent: "Your retry wasn't sent, and we still can't confirm whether your earlier request was recorded. Please don't submit it again.",
+  sessionSupport: 'Your session also needs to be renewed. Sign in again before contacting support; nothing is sent again.',
 };
 
 function jwt(sub: string, { exp = Math.floor(Date.now() / 1000) + 3600, session = 'session-a' } = {}) {
@@ -583,7 +587,6 @@ describe('interrupted and unreadable storage', () => {
   });
 
   it.each<[string, () => void]>([
-    ['unreadable', () => { refuse('getItem'); }],
     ['malformed', () => { sessionStorage.setItem(recordKey(), '{"v":1}'); }],
     ['an orphaned retry permission', () => { sessionStorage.setItem(permissionKey(), SHOWN.idempotency_key); }],
   ])('offers authenticated support by account and recent requests, without a key, when storage is %s', async (_label, arrange) => {
@@ -597,6 +600,33 @@ describe('interrupted and unreadable storage', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it.each<[string, boolean, (key: string) => boolean]>([
+    ['a stored attempt', true, key => key.startsWith(ENTERPRISE_STORAGE_PREFIX)],
+    ['an empty record beside its retry permission', false, key => key === permissionKey()],
+  ])('stays neutral on mount when %s cannot be read, then explains on click with no network', async (_label, stored, when) => {
+    if (stored) storeAttempt();
+    const denied = refuse('getItem', when);
+    renderControl();
+    // Neutral: the ordinary control, no warning, no key and nothing read from the network.
+    const button = await requestButton();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.queryByText(TEXT.unreadable)).toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    fireEvent.click(button);
+    await expectNotice(TEXT.unavailableStorage, 'alert');
+    expect(screen.getByText(TEXT.recent, { exact: false })).toBeTruthy();
+    expect(screen.queryByText(TEXT.retryKey, { exact: false })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Retry same request' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Submit request' })).toBeNull();
+    expect(screen.queryByRole('button', { name: ENTERPRISE_REQUEST_LABEL })).toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
+    denied.mockRestore();
+    // Nothing was written, removed or minted.
+    expect(enterpriseEntries()).toEqual(stored
+      ? { [recordKey()]: JSON.stringify({ v: 1, ...SHOWN }), [permissionKey()]: SHOWN.idempotency_key } : {});
+  });
+
   it('never sends when the attempt cannot be stored first', async () => {
     refuse('setItem');
     renderControl();
@@ -607,6 +637,154 @@ describe('interrupted and unreadable storage', () => {
     fireEvent.click(screen.getByRole('button', { name: ENTERPRISE_REQUEST_LABEL }));
     await screen.findByRole('button', { name: 'Submit request' });
     expect(reviewGets()).toHaveLength(2);
+  });
+});
+
+describe('a shown attempt is never lost (S2199 R1)', () => {
+  /** Mutate storage only, as another script or a storage fault might. */
+  const removeBoth = () => { sessionStorage.removeItem(recordKey()); sessionStorage.removeItem(permissionKey()); };
+  const OTHER_KEY = '88888888-8888-4888-8888-888888888888';
+
+  async function expectSupportOnly(key: string, copy: string, postCount: number) {
+    expect(await screen.findByText(copy)).toBeTruthy();
+    expect(screen.getByText(key)).toBeTruthy();
+    expect(screen.getByText(TEXT.retryKey, { exact: false })).toBeTruthy();
+    expect(screen.getByRole('link', { name: 'ai.market support' }).getAttribute('href')).toBe('/support');
+    expect(screen.queryByRole('button', { name: 'Retry same request' })).toBeNull();
+    expect(screen.queryByRole('button', { name: ENTERPRISE_REQUEST_LABEL })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Submit request' })).toBeNull();
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
+    expect(posts()).toHaveLength(postCount);
+  }
+
+  it('keeps a displayed ambiguous attempt for support when both entries disappear before Retry', async () => {
+    postReplies.push(() => reply(500));
+    renderControl();
+    await confirm();
+    await screen.findByText(TEXT.uncertainPost);
+    const key = posts()[0].headers['Idempotency-Key'];
+    removeBoth();
+    fireEvent.click(screen.getByRole('button', { name: 'Retry same request' }));
+    await expectSupportOnly(key, TEXT.missing, 1);
+    expect(reviewGets()).toHaveLength(1);
+    // Nothing is written back or minted.
+    expect(enterpriseEntries()).toEqual({});
+  });
+
+  it('keeps a restored attempt for support when both entries disappear before Retry', async () => {
+    storeAttempt();
+    renderControl();
+    const retryButton = await screen.findByRole('button', { name: 'Retry same request' });
+    removeBoth();
+    fireEvent.click(retryButton);
+    await expectSupportOnly(SHOWN.idempotency_key, TEXT.missing, 0);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it.each<[string, () => void]>([
+    ['replaced by a different attempt', () => { storeAttempt({ ...SHOWN, idempotency_key: OTHER_KEY }, OTHER_KEY); }],
+    ['malformed', () => { sessionStorage.setItem(recordKey(), '{"v":1}'); }],
+    ['unreadable', () => { refuse('getItem'); }],
+  ])('never substitutes another attempt or a fresh start when the shown record is %s', async (_label, arrange) => {
+    storeAttempt();
+    renderControl();
+    const retryButton = await screen.findByRole('button', { name: 'Retry same request' });
+    arrange();
+    fireEvent.click(retryButton);
+    await expectSupportOnly(SHOWN.idempotency_key, TEXT.missing, 0);
+    expect(screen.queryByText(OTHER_KEY)).toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('reports a retry refused before sending honestly, keeping the earlier uncertainty and key', async () => {
+    storeAttempt();
+    renderControl();
+    const retryButton = await screen.findByRole('button', { name: 'Retry same request' });
+    // The permission can be neither removed nor withdrawn, so the retry is never sent.
+    refuse('removeItem', key => key === permissionKey());
+    refuse('setItem', key => key === permissionKey());
+    fireEvent.click(retryButton);
+    await expectSupportOnly(SHOWN.idempotency_key, TEXT.retryNotSent, 0);
+    expect(screen.queryByText(TEXT.notSent)).toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('leaves an ordinary empty mount unchanged', async () => {
+    renderControl();
+    expect(await requestButton()).toBeTruthy();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+describe('401 sign-in without retry permission (S2199 R1)', () => {
+  let unreadable: boolean;
+  beforeEach(() => { unreadable = false; });
+
+  /** The retry permission cannot be re-armed; optionally storage becomes unreadable once the POST is answered. */
+  function deny(afterPost: 'held' | 'unreadable') {
+    refuse('setItem', key => key === permissionKey());
+    refuse('getItem', key => unreadable && key.startsWith(ENTERPRISE_STORAGE_PREFIX));
+    postReplies.push(() => { unreadable = afterPost === 'unreadable'; return reply(401); });
+  }
+
+  async function expectSignInSupport(copy: string, key: string | null) {
+    expect(await screen.findByText(copy)).toBeTruthy();
+    expect(screen.getByText(TEXT.sessionSupport)).toBeTruthy();
+    if (key) expect(screen.getByText(key)).toBeTruthy();
+    else expect(screen.queryByText(TEXT.retryKey, { exact: false })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Retry same request' })).toBeNull();
+    expect(screen.queryByRole('button', { name: ENTERPRISE_REQUEST_LABEL })).toBeNull();
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
+    expect(posts()).toHaveLength(1);
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in again' }));
+    expect(mocks.push).toHaveBeenCalledExactlyOnceWith(REAUTH_HREF);
+    expect(posts()).toHaveLength(1);
+    expect(reviewGets().length).toBeLessThanOrEqual(1);
+  }
+
+  it.each<['held' | 'unreadable', string, boolean]>([
+    ['held', TEXT.held, true],
+    ['unreadable', TEXT.unreadable, false],
+  ])('after the POST, a %s outcome still offers the marked sign-in, support only', async (fault, copy, keyShown) => {
+    deny(fault);
+    renderControl();
+    await confirm();
+    await waitFor(() => expect(posts()).toHaveLength(1));
+    const key = posts()[0].headers['Idempotency-Key'];
+    await expectSignInSupport(copy, keyShown ? key : null);
+    unreadable = false;
+    // The exact record is kept and never re-armed; no fresh key was minted.
+    expect(JSON.parse(sessionStorage.getItem(recordKey())!).idempotency_key).toBe(key);
+    expect(sessionStorage.getItem(permissionKey())).toBeNull();
+  });
+
+  it.each<['held' | 'unreadable', string]>([
+    ['held', TEXT.held],
+    ['unreadable', TEXT.missing],
+  ])('after an explicit retry, a %s outcome still offers the marked sign-in and keeps the known key', async (fault, copy) => {
+    storeAttempt();
+    deny(fault);
+    renderControl();
+    fireEvent.click(await screen.findByRole('button', { name: 'Retry same request' }));
+    await waitFor(() => expect(posts()).toHaveLength(1));
+    expect(posts()[0].headers['Idempotency-Key']).toBe(SHOWN.idempotency_key);
+    await expectSignInSupport(copy, SHOWN.idempotency_key);
+    unreadable = false;
+    expect(JSON.parse(sessionStorage.getItem(recordKey())!).idempotency_key).toBe(SHOWN.idempotency_key);
+    expect(sessionStorage.getItem(permissionKey())).toBeNull();
+  });
+
+  it('renders no dead sign-in control for a non-canonical listing path', async () => {
+    storeAttempt();
+    deny('held');
+    renderControl(LISTING, 'Test_Dataset');
+    fireEvent.click(await screen.findByRole('button', { name: 'Retry same request' }));
+    expect(await screen.findByText(TEXT.held)).toBeTruthy();
+    expect(screen.getByText(SHOWN.idempotency_key)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Sign in again' })).toBeNull();
+    expect(mocks.push).not.toHaveBeenCalled();
+    expect(posts()).toHaveLength(1);
   });
 });
 
