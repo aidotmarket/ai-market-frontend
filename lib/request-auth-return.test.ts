@@ -1,10 +1,10 @@
 // @vitest-environment jsdom
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { consumeRequestAuthReturn, saveRequestAuthReturn } from './request-auth-return';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { consumeRequestAuthReturn, listingLoginContinuationHref, saveRequestAuthReturn } from './request-auth-return';
 
 const path = '/requests/i-need-an-entirely-synthetic-retail-sales-dataset-to-test-a-sales-292929f3?reply=1#respond';
 beforeEach(() => { sessionStorage.clear(); localStorage.clear(); });
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); });
 
 it.each(['oauth', 'email'] as const)('preserves and consumes the customer request for %s', (method) => {
   saveRequestAuthReturn(method, path);
@@ -58,4 +58,107 @@ it.each([`${handoff}?x=1`, `${handoff}#fragment`, `${handoff}/`, `${handoff}\n`,
   handoff.replace('A', '%41'), '/checkout/h/../listings'])('rejects malformed handoff %s', target => {
   saveRequestAuthReturn('email', target);
   expect(consumeRequestAuthReturn('email', '/listings')).toBe('/listings');
+});
+
+describe('opt-in listing-local continuation', () => {
+  const listing = '/listings/retail-sales-2026';
+  const FLAG = 'NEXT_PUBLIC_ENTERPRISE_SETTLEMENT_REQUESTS_ENABLED';
+  beforeEach(() => vi.stubEnv(FLAG, 'true'));
+
+  it.each(['oauth', 'email'] as const)('stores only the canonical path, scope and expiry for %s and consumes once', (method) => {
+    saveRequestAuthReturn(method, listing, 'listing');
+    const saved = JSON.parse((method === 'email' ? localStorage : sessionStorage).getItem('request_auth_return')!);
+    expect(saved).toEqual({ path: listing, deadline: expect.any(Number), scope: 'listing' });
+    expect((method === 'email' ? sessionStorage : localStorage).length).toBe(0);
+    expect(consumeRequestAuthReturn(method, '/listings')).toBe(listing);
+    expect(consumeRequestAuthReturn(method, '/listings')).toBe('/listings');
+  });
+
+  it('resumes an email listing continuation in a new tab', () => {
+    saveRequestAuthReturn('email', listing, 'listing');
+    sessionStorage.clear();
+    expect(consumeRequestAuthReturn('email', '/listings')).toBe(listing);
+  });
+
+  it.each([undefined, 'false', 'TRUE', '1', ' true', ''])('is off unless the flag is literally "true" (%j)', (flag) => {
+    vi.stubEnv(FLAG, flag);
+    saveRequestAuthReturn('email', listing, 'listing');
+    expect(localStorage.getItem('request_auth_return')).toBeNull();
+    expect(consumeRequestAuthReturn('email', '/listings')).toBe('/listings');
+    expect(listingLoginContinuationHref(listing)).toBe('');
+  });
+
+  it('refuses a saved listing continuation when the flag is off at consumption', () => {
+    saveRequestAuthReturn('oauth', listing, 'listing');
+    vi.stubEnv(FLAG, 'false');
+    expect(consumeRequestAuthReturn('oauth', '/listings')).toBe('/listings');
+    expect(sessionStorage.getItem('request_auth_return')).toBeNull();
+  });
+
+  it.each([null, undefined, '', 'Listing', 'listings', 'request'])('requires the explicit marker (%j)', (marker) => {
+    saveRequestAuthReturn('email', listing, marker);
+    expect(consumeRequestAuthReturn('email', '/listings')).toBe('/listings');
+  });
+
+  it.each([
+    `${listing}?tab=pricing`, `${listing}?`, `${listing}#buy`, `${listing}#`, `${listing}/`, `${listing}/files`,
+    '/listings/retail%2Fsales', '/listings/retail%252Fsales', '/listings/%72etail', '/listings/retail%20sales',
+    '/listings/retail\\sales', '/listings/retail%5Csales', '/listings/retail%0d%0a', '/listings/retail\n', '/listings/retail\u0000',
+    '/listings/Retail-Sales', '/listings/retail.sales', '/listings/retail_sales', '/listings/retail~sales',
+    '/listings/-retail', '/listings/retail-', '/listings/..', '/listings/../dashboard', '/listings/./retail',
+    '/listings/', '/listings', '/listings//retail', `/listings/${'a'.repeat(201)}`,
+    'https://ai.market/listings/retail', '//evil.test/listings/retail', 'https://evil.test/listings/retail',
+    'javascript:/listings/retail', ' /listings/retail', '/listings/retail ', '/dashboard', '/checkout/listing',
+  ])('rejects malformed or unrelated listing continuation %j', (target) => {
+    saveRequestAuthReturn('email', target, 'listing');
+    expect(consumeRequestAuthReturn('email', '/listings')).toBe('/listings');
+    expect(listingLoginContinuationHref(target)).toBe('');
+  });
+
+  it('accepts the maximum single segment length', () => {
+    const longest = `/listings/${'a'.repeat(200)}`;
+    saveRequestAuthReturn('oauth', longest, 'listing');
+    expect(consumeRequestAuthReturn('oauth', '/listings')).toBe(longest);
+  });
+
+  it('re-validates scope and path when consuming', () => {
+    const deadline = Date.now() + 1000;
+    for (const saved of [
+      { path: listing, deadline },
+      { path: `${listing}?x=1`, deadline, scope: 'listing' },
+      { path: '/listings/retail%2Fsales', deadline, scope: 'listing' },
+      { path: '//evil.test/listings/retail', deadline, scope: 'listing' },
+      { path, deadline, scope: 'listing' },
+      { path: listing, deadline: Date.now() - 1, scope: 'listing' },
+      { path: listing, deadline: Date.now() + 31 * 60_000, scope: 'listing' },
+    ]) {
+      localStorage.setItem('request_auth_return', JSON.stringify(saved));
+      expect(consumeRequestAuthReturn('email', '/listings')).toBe('/listings');
+      expect(localStorage.getItem('request_auth_return')).toBeNull();
+    }
+  });
+
+  it('leaves unrelated returns and an unmarked listing redirect on their existing behavior', () => {
+    saveRequestAuthReturn('email', path, 'listing');
+    expect(JSON.parse(localStorage.getItem('request_auth_return')!)).toEqual({ path, deadline: expect.any(Number) });
+    expect(consumeRequestAuthReturn('email', '/listings')).toBe(path);
+    saveRequestAuthReturn('oauth', handoff, 'listing');
+    expect(consumeRequestAuthReturn('oauth', '/listings')).toBe(handoff);
+    saveRequestAuthReturn('oauth', listing);
+    expect(sessionStorage.getItem('request_auth_return')).toBeNull();
+    expect(consumeRequestAuthReturn('oauth', '/listings')).toBe('/listings');
+  });
+
+  it('replaces an earlier return slot with a listing continuation and vice versa', () => {
+    saveRequestAuthReturn('email', path);
+    saveRequestAuthReturn('email', listing, 'listing');
+    expect(consumeRequestAuthReturn('email', '/listings')).toBe(listing);
+    saveRequestAuthReturn('email', listing, 'listing');
+    saveRequestAuthReturn('email', `${listing}?x=1`, 'listing');
+    expect(consumeRequestAuthReturn('email', '/listings')).toBe('/listings');
+  });
+
+  it('builds the exact caller URL for initial sign-in and terminal refusal', () => {
+    expect(listingLoginContinuationHref(listing)).toBe('/login?redirect=%2Flistings%2Fretail-sales-2026&continuation=listing');
+  });
 });
