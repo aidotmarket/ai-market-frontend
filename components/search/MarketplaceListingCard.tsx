@@ -4,8 +4,10 @@ import { formatMarketplaceCategoryName } from '@/lib/marketplaceCategories';
 import { useAllAILocale } from '@/components/allai/AllAIContext';
 import { listingLanguageCopy, listingLanguageNames, parseListingLanguage } from '@/lib/i18n/listing-language';
 import GeneratedSampleCard from '@/components/listings/GeneratedSampleCard';
+import { ListingTagPills } from '@/components/listing/ListingTagPill';
 import { generatedSampleState } from '@/lib/generatedSample';
 import { getListingAvailability } from '@/lib/listingAvailability';
+import { resolveListingProvenance } from '@/lib/provenanceAttribution';
 import Link from 'next/link';
 import { fetchPublicListings } from '@/lib/api';
 import { formatPrice, privacyScoreColor } from '@/lib/format';
@@ -16,6 +18,7 @@ type CardListing = LegacyCardListing | ReviewedCatalogListing;
 
 const UNKNOWN_AVAILABILITY = 'See listing for availability';
 const LEGACY_CATALOGUE_PAGE_LIMIT = 2;
+const tagClass = 'bg-[#E8EAF6] px-2.5 py-1 text-xs text-[#3F51B5]';
 
 function parseReviewedPrice(value: unknown) {
   const isDecimal = typeof value === 'string' && /^[0-9]{1,12}(?:\.[0-9]{1,2})?$/.test(value);
@@ -74,8 +77,8 @@ export function MarketplaceListingCard({ listing }: { listing: CardListing }) {
   }
   const fields = reviewed ? listing.public_fields : listing;
   const tags = reviewed && typeof listing.public_fields.tags === 'string'
-    ? [...new Set(listing.public_fields.tags.split(',').map(tag => tag.trim()).filter(Boolean))].slice(0, 3)
-    : !reviewed && Array.isArray(listing.tags) ? listing.tags.slice(0, 3) : [];
+    ? [listing.public_fields.tags]
+    : !reviewed && Array.isArray(listing.tags) ? listing.tags : [];
   const views = !reviewed && 'view_count' in listing ? listing.view_count : undefined;
   const description = reviewed ? listing.public_fields.description
     : 'summary' in listing ? listing.summary ?? ''
@@ -86,6 +89,7 @@ export function MarketplaceListingCard({ listing }: { listing: CardListing }) {
   const availability = getListingAvailability(reviewed ? {} : listing);
   const label = purchaseLabel(availability);
   const price = reviewed ? parseReviewedPrice(listing.public_fields.price) : listing.price;
+  const provenance = reviewed ? null : resolveListingProvenance(listing);
   return (
     <Link
       href={`/listings/${listing.slug}`}
@@ -110,6 +114,20 @@ export function MarketplaceListingCard({ listing }: { listing: CardListing }) {
         </p>
       )}
 
+      {provenance && (
+        <div className="mt-3 flex flex-wrap items-center gap-2 text-xs text-gray-600">
+          {provenance.badgeLabel && (
+            <span className="inline-flex items-center rounded-full bg-green-50 px-2.5 py-0.5 font-medium text-green-900">
+              {provenance.badgeLabel}
+            </span>
+          )}
+          <span className="min-w-0 wrap-anywhere">
+            {provenance.kind === 'public_source' ? 'Source: ' : 'Publisher: '}
+            <span className="font-medium text-gray-800">{provenance.publisherName}</span>
+          </span>
+        </div>
+      )}
+
       {'listing_language' in listing && <ListingLanguageBadge value={listing.listing_language} />}
       {display && <p className="mt-3 whitespace-normal wrap-normal text-xs text-gray-600">{display.license_label}. {CORRECTION_NOTICE_BUYER}</p>}
       <div className="mt-4 flex flex-wrap gap-1.5">
@@ -121,14 +139,7 @@ export function MarketplaceListingCard({ listing }: { listing: CardListing }) {
             {format}
           </span>
         ))}
-        {tags.map((tag) => (
-          <span
-            key={tag}
-            className="inline-flex items-center rounded-full bg-[#E8EAF6] px-2.5 py-1 text-xs text-[#3F51B5]"
-          >
-            {tag}
-          </span>
-        ))}
+        <ListingTagPills tags={tags} className={tagClass} maxVisible={4} />
       </div>
 
       <div className="mt-auto flex flex-wrap items-center gap-2 pt-5 text-xs">

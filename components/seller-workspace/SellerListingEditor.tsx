@@ -17,6 +17,8 @@ import {useAllAILocale} from '@/components/allai/AllAIContext';
 import {admissiblePrice,draftPriceReason} from './listingSteps';
 import type {SellerCategory} from '@/api/sellerListingSource';
 import GrowingTextarea from './GrowingTextarea';
+import SellerListingTags from './SellerListingTags';
+import { MAX_DRAFT_TAGS_TEXT_LENGTH, normalizeListingTags, tagTooLong } from '@/lib/listing-tags';
 import ListingPreview from './ListingPreview';
 import ListingMarkdown from '@/components/ListingMarkdown';
 import MarkdownTextField,{descriptionTooLong} from '@/components/listing/MarkdownTextField';
@@ -35,15 +37,20 @@ export type ListingAssistant = (request: {
   brief: string; draft: Draft; reviewing: DraftField; instruction: string;
   history: Array<{ role: 'user' | 'assistant'; content: string }>;
 }, signal: AbortSignal) => Promise<{ source_version?: number | null; message: string; proposals: FieldProposalEvent[] }>;
-function savedBaseline(content?: ListingDraftContent) {
+function savedBaseline(content: ListingDraftContent | undefined, descriptionOnly: boolean) {
+  const tags = content?.tags ?? '';
   return JSON.stringify({ brief: content?.brief ?? '', title: content?.title ?? '', description: content?.description ?? '',
-    category: content?.category ?? '', tags: content?.tags ?? '', price: content?.price ?? '', license: content?.license ?? '',
+    category: content?.category ?? '', tags: descriptionOnly ? tags : normalizeDraftTags([tags]).join(', '), price: content?.price ?? '', license: content?.license ?? '',
     description_source_version: content?.description_source_version ?? null,
     listing_language: parseListingLanguage(content?.listing_language) });
 }
 
+function normalizeDraftTags(values: readonly string[]) {
+  return normalizeListingTags(values, { keepOverlong: true });
+}
+
 const emptyDraft: Draft = { title: '', description: '', category: '', tags: '' };
-const limits: Record<DraftField, number> = { title: 255, description: 10000, category: 200, tags: 1000 };
+const limits: Record<DraftField, number> = { title: 255, description: 10000, category: 200, tags: MAX_DRAFT_TAGS_TEXT_LENGTH };
 const fieldClass = 'mt-2 block w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm text-gray-900 focus:border-[#3F51B5] focus:outline-none focus:ring-1 focus:ring-[#3F51B5]';
 const buttonClass = 'rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-50';
 
@@ -70,11 +77,18 @@ export default function SellerListingEditor({ assistant: providedAssistant, acti
   const [isStreaming, setIsStreaming] = useState(false);
   const [draft, setDraft] = useState<Draft>(initialContent ? { title: initialContent.title, description: initialContent.description, category: initialContent.category, tags: initialContent.tags } :
     { ...emptyDraft, title: listingPolish?.publishedTitle ?? '' });
+  const [tagInput, setTagInput] = useState('');
+  const tags = normalizeDraftTags([draft.tags]);
+  const currentTags = normalizeDraftTags([...tags, tagInput]);
+  const tagsForSave = descriptionOnly ? draft.tags : currentTags.join(', ');
+  const tagsOverTotalLimit = !descriptionOnly && [...tagsForSave].length > limits.tags;
+  const hasOverlongTag = !descriptionOnly && currentTags.some(tagTooLong);
+  const tagsInvalid = hasOverlongTag || tagsOverTotalLimit;
   const [languageChoice, setLanguageChoice] = useState<{ code?: ListingLanguage; title: string; description: string }>();
   const [activeField, setActiveField] = useState<DraftField>('title');
   const activeFieldEditor = useRef<HTMLDivElement>(null);
   const reviewHintId = useId();
-  const activeFieldEmpty = !draft[activeField].trim();
+  const activeFieldEmpty = !(activeField === 'tags' ? tagsForSave : draft[activeField]).trim();
   const [brief, setBrief] = useState(initialContent?.brief ?? '');
   const [message, setMessage] = useState('');
   const [error, setError] = useState<string | null>(null);
@@ -87,7 +101,7 @@ export default function SellerListingEditor({ assistant: providedAssistant, acti
   const [license, setLicense] = useState(initialContent?.license ?? '');
   const [previewOpen, setPreviewOpen] = useState(false);
   const [savedSnapshot, setSavedSnapshot] = useState(() => savedBaseline(initialContent ??
-    (listingPolish?.publishedTitle ? { ...emptyDraft, title: listingPolish.publishedTitle, brief: '', price: '', license: '' } : undefined)));
+    (listingPolish?.publishedTitle ? { ...emptyDraft, title: listingPolish.publishedTitle, brief: '', price: '', license: '' } : undefined), descriptionOnly));
   const savedContent: ListingDraftContent = JSON.parse(savedSnapshot);
   const savedLanguage = parseListingLanguage(savedContent.listing_language);
   const isSavedCopy = draft.title === savedContent.title && draft.description === savedContent.description;
@@ -95,7 +109,7 @@ export default function SellerListingEditor({ assistant: providedAssistant, acti
     ? languageChoice.code ?? (isSavedCopy ? savedLanguage : undefined)
     : isSavedCopy ? savedLanguage : undefined;
   const draftPrice = descriptionOnly || priceInvalid ? price : price.replace(',', '.');
-  const snapshot = JSON.stringify({ brief, ...draft, price: draftPrice, license, description_source_version: descriptionSourceVersion,
+  const snapshot = JSON.stringify({ brief, ...draft, tags: tagsForSave, price: draftPrice, license, description_source_version: descriptionSourceVersion,
     listing_language: listingLanguage });
   const [baselineVersion,setBaselineVersion]=useState(savedVersion);
   const draftId = listingPolish?.draft?.draft_id;
@@ -114,7 +128,7 @@ export default function SellerListingEditor({ assistant: providedAssistant, acti
   const editorReadOnly = polish.busy || publicationOnly || adoptingDraft;
   const editBlocked = () => !!listingPolish && (!active || editorReadOnly || listingPolish.lock.current || !!pendingPolishAccept());
   const save = async () => {
-    if (!onSave || savingRef.current || editBlocked() || priceInvalid || descriptionInvalid) return false;
+    if (!onSave || savingRef.current || editBlocked() || priceInvalid || descriptionInvalid || tagsInvalid) return false;
     if(!dirty)return true;
     savingRef.current = true; setSaving(true); setSaveError(null);
     const submitted = snapshot;
@@ -155,8 +169,9 @@ export default function SellerListingEditor({ assistant: providedAssistant, acti
       { ...emptyDraft, title: listingPolish?.publishedTitle ?? '', description: publishedDescription ?? '' };
     const next = { ...content, ...nextDraft, brief: content?.brief ?? '', price: content?.price ?? '', license: content?.license ?? '' };
     setLanguageChoice(undefined);
+    setTagInput('');
     setDraft(nextDraft);setBrief(next.brief);setPrice(next.price);setLicense(next.license);setDescriptionSourceVersion(next.description_source_version ?? null);
-    setSavedSnapshot(savedBaseline(next));setBaselineVersion(version);setBaselineDraftId(id);setSaveError(null);
+    setSavedSnapshot(savedBaseline(next, descriptionOnly));setBaselineVersion(version);setBaselineDraftId(id);setSaveError(null);
     setProposals({});setReviewed([]);setMessages([]);completedHistory.current=[];setRequested(false);setProposalSourceVersion(null);
     controller.current?.abort();requesting.current=false;setIsStreaming(false);
   }
@@ -165,11 +180,11 @@ export default function SellerListingEditor({ assistant: providedAssistant, acti
     if(savedVersion===undefined||savedVersion===baselineVersion&&draftId===baselineDraftId||saving||polish.ownBusy)return;
     const content=initialContent;
     if(snapshot!==savedSnapshot){
-      if(draftId===baselineDraftId&&savedBaseline(content)===savedSnapshot)setBaselineVersion(savedVersion);
+      if(draftId===baselineDraftId&&savedBaseline(content, descriptionOnly)===savedSnapshot)setBaselineVersion(savedVersion);
       return;
     }
     adoptContent(content,savedVersion,draftId);
-  },[initialContent,savedVersion,baselineVersion,draftId,baselineDraftId,snapshot,savedSnapshot,saving,polish.ownBusy]);
+  },[initialContent,savedVersion,baselineVersion,draftId,baselineDraftId,snapshot,savedSnapshot,saving,polish.ownBusy,descriptionOnly]);
   const flowRef=useRef(flow);flowRef.current=flow;
   useEffect(()=>{
     if (reportListingDirty) flowRef.current?.setListingDirty(snapshot!==savedSnapshot);
@@ -215,7 +230,7 @@ export default function SellerListingEditor({ assistant: providedAssistant, acti
     const requestController = new AbortController();
     controller.current = requestController;
     try {
-      const result = await assistant({ brief, draft: { ...draft }, reviewing: activeField, instruction,
+      const result = await assistant({ brief, draft: { ...draft, tags: tagsForSave }, reviewing: activeField, instruction,
         history: completedHistory.current.slice(-6).map((item) => ({ role: item.role, content: item.content.slice(0, 4000) })),
       }, requestController.signal);
       if (!mounted.current || requestController.signal.aborted) return;
@@ -244,6 +259,7 @@ export default function SellerListingEditor({ assistant: providedAssistant, acti
     if (!proposal) return;
     if(sourceVersion!==undefined && proposalSourceVersion!==sourceVersion){setProposals({});setError('Your files changed while allAI was drafting. Ask again.');return;}
     if(field==='category'&&!categories.some(c=>c.slug===proposal.value)){setError('Choose a category from the list.');return;}
+    if (field === 'tags') setTagInput('');
     update(field, proposal.value);
     if(field==='description' && typeof sourceVersion==='number' && proposalSourceVersion===sourceVersion)setDescriptionSourceVersion(sourceVersion);
     setProposals((current) => { const next = { ...current }; delete next[field]; return next; });
@@ -272,9 +288,13 @@ export default function SellerListingEditor({ assistant: providedAssistant, acti
             className={`rounded-lg border p-4 ${activeField !== field ? 'border-gray-100' :
               activeFieldEmpty && !descriptionOnly ? 'border-amber-300 bg-amber-50' : 'border-indigo-200 bg-indigo-50/30'}`}>
             <label htmlFor={`seller-listing-${field}${idSuffix}`} className="text-sm font-semibold text-gray-900">{fieldLabel}</label>
-            {field === 'category' ? <div className="relative mt-2 rounded-lg border border-gray-300 bg-white focus-within:ring-1 focus-within:ring-indigo-500"><span aria-hidden="true" className="pointer-events-none flex items-start justify-between gap-3 px-3 py-2 text-sm text-gray-900"><span className="min-w-0 whitespace-normal break-words">{categories.find(c=>c.slug===draft.category)?.name??(descriptionOnly ? draft.category : 'Choose a category from the list')}</span><span>⌄</span></span><select disabled={descriptionOnly} id={`seller-listing-${field}${idSuffix}`} value={categories.some(c=>c.slug===draft.category)?draft.category:''} onFocus={()=>setActiveField(field)} onChange={event=>update(field,event.target.value)} className="absolute inset-0 h-full w-full opacity-0"><option value="">Choose a category from the list</option>{categories.map(c=><option key={c.slug} value={c.slug}>{c.name}</option>)}</select></div> : field === 'description' ? <MarkdownTextField readOnly={editorReadOnly} id={`seller-listing-${field}${idSuffix}`} value={draft[field]} onFocus={() => setActiveField(field)} onChange={value => update(field, value)} /> : <GrowingTextarea readOnly={descriptionOnly} id={`seller-listing-${field}${idSuffix}`} maxLength={limits[field]} value={draft[field]} onFocus={() => setActiveField(field)} onChange={(event) => update(field, event.target.value)} className={fieldClass} />}
+            {field === 'category' ? <div className="relative mt-2 rounded-lg border border-gray-300 bg-white focus-within:ring-1 focus-within:ring-indigo-500"><span aria-hidden="true" className="pointer-events-none flex items-start justify-between gap-3 px-3 py-2 text-sm text-gray-900"><span className="min-w-0 whitespace-normal break-words">{categories.find(c=>c.slug===draft.category)?.name??(descriptionOnly ? draft.category : 'Choose a category from the list')}</span><span>⌄</span></span><select disabled={descriptionOnly} id={`seller-listing-${field}${idSuffix}`} value={categories.some(c=>c.slug===draft.category)?draft.category:''} onFocus={()=>setActiveField(field)} onChange={event=>update(field,event.target.value)} className="absolute inset-0 h-full w-full opacity-0"><option value="">Choose a category from the list</option>{categories.map(c=><option key={c.slug} value={c.slug}>{c.name}</option>)}</select></div> : field === 'description' ? <MarkdownTextField readOnly={editorReadOnly} id={`seller-listing-${field}${idSuffix}`} value={draft[field]} onFocus={() => setActiveField(field)} onChange={value => update(field, value)} /> : field === 'tags' && !descriptionOnly ? (
+              <SellerListingTags id={`seller-listing-${field}${idSuffix}`} tags={tags} input={tagInput}
+                onInput={value => { if (!editBlocked()) setTagInput(value); }}
+                onTags={value => update('tags', normalizeDraftTags(value).join(', '))} onFocus={() => setActiveField(field)}
+                className={fieldClass} tooManyCharacters={tagsOverTotalLimit} overlong={hasOverlongTag} />
+            ) : <GrowingTextarea readOnly={descriptionOnly} id={`seller-listing-${field}${idSuffix}`} maxLength={limits[field]} value={draft[field]} onFocus={() => setActiveField(field)} onChange={(event) => update(field, event.target.value)} className={fieldClass} />}
             {field === 'description' && <p className="mt-2 text-xs text-gray-500">Anything you keep here, including file names, will be public.</p>}
-            {field === 'tags' && !descriptionOnly && <p className="mt-2 text-xs text-gray-500">Separate tags with commas.</p>}
             {proposals[field] && <div className="mt-3 rounded-lg border border-indigo-200 bg-white p-3"><p className="text-xs font-semibold text-indigo-800">allAI suggests</p>{field==='description'?<ListingMarkdown text={proposals[field]!.value}/>:<p className="mt-2 whitespace-pre-wrap break-words text-sm text-gray-800">{proposals[field]!.value}</p>}{proposals[field]!.reasoning && <p className="mt-2 text-xs text-gray-500">{proposals[field]!.reasoning}</p>}<div className="mt-3 flex gap-2"><button type="button" onClick={() => accept(field)} className={buttonClass}>Use suggestion</button><button type="button" onClick={() => setProposals((current) => { const next = { ...current }; delete next[field]; return next; })} className={buttonClass}>Keep mine</button></div></div>}
           </div>)}
           <ListingLanguageSelect value={listingLanguage} allowUnknown={!isSavedCopy || !savedLanguage} disabled={saving || editorReadOnly} className={fieldClass}
@@ -284,7 +304,7 @@ export default function SellerListingEditor({ assistant: providedAssistant, acti
           <div className="grid gap-4 sm:grid-cols-2"><label className="text-sm font-semibold text-gray-900">Your price (USD)<input type="text" inputMode="decimal" readOnly={descriptionOnly} aria-invalid={priceInvalid} aria-describedby={priceInvalid || priceDraftNotice ? priceErrorId : undefined} value={price} onChange={(event) => { if (!descriptionOnly && !editBlocked()) setPrice(event.target.value); }} className={fieldClass} /></label>{!licensesEnabled&&<label className="text-sm font-semibold text-gray-900">Your license<input readOnly={descriptionOnly} value={license} onChange={(event) => { if (!descriptionOnly && !editBlocked()) setLicense(event.target.value); }} maxLength={500} className={fieldClass} /></label>}</div>
           {priceInvalid && <p id={priceErrorId} role="alert" className="text-sm text-red-800">{priceReason}</p>}
           {!priceInvalid && priceDraftNotice && <p id={priceErrorId} className="text-sm text-amber-900">{priceCopy.draft}</p>}
-          {onSave ? <div className="space-y-3">{snapshot!==savedSnapshot&&<button type="button" disabled={saving || priceInvalid || descriptionInvalid || snapshot === savedSnapshot} onClick={()=>requestSave("save")} className={buttonClass}>{saving ? 'Saving draft…' : 'Save private draft'}</button>}<p role="status" className="text-sm text-gray-600">{snapshot === savedSnapshot ? 'Draft saved to your account.' : 'You have unsaved changes.'} Saving does not publish your listing.</p>{saveError && <p role="alert" className="text-sm text-red-800">{saveError}{alreadyPublished&&<> <StartAnotherListingAction/></>}</p>}<p className="text-xs text-gray-500">{descriptionOnly ? "Saves your description to your private draft." : "Saves your listing fields, brief, price and license. Chat and unaccepted suggestions stay in this Workspace only. Save your file choices separately in Choose your files."}</p></div> : <p className="text-xs leading-5 text-gray-500">Your edits stay here when you switch Workspace sections. They are not saved to your account yet and will be lost if you reload or leave the Workspace. Save your draft and file choices before reviewing and publishing.</p>}
+          {onSave ? <div className="space-y-3">{snapshot!==savedSnapshot&&<button type="button" disabled={saving || priceInvalid || descriptionInvalid || tagsInvalid || snapshot === savedSnapshot} onClick={()=>requestSave("save")} className={buttonClass}>{saving ? 'Saving draft…' : 'Save private draft'}</button>}<p role="status" className="text-sm text-gray-600">{snapshot === savedSnapshot ? 'Draft saved to your account.' : 'You have unsaved changes.'} Saving does not publish your listing.</p>{saveError && <p role="alert" className="text-sm text-red-800">{saveError}{alreadyPublished&&<> <StartAnotherListingAction/></>}</p>}<p className="text-xs text-gray-500">{descriptionOnly ? "Saves your description to your private draft." : "Saves your listing fields, brief, price and license. Chat and unaccepted suggestions stay in this Workspace only. Save your file choices separately in Choose your files."}</p></div> : <p className="text-xs leading-5 text-gray-500">Your edits stay here when you switch Workspace sections. They are not saved to your account yet and will be lost if you reload or leave the Workspace. Save your draft and file choices before reviewing and publishing.</p>}
         </div>
         {!descriptionOnly && <aside className="space-y-4 lg:sticky lg:top-5" aria-label="allAI listing assistant">
           <div className="rounded-xl border border-indigo-200 bg-indigo-50 p-4">
@@ -306,11 +326,11 @@ export default function SellerListingEditor({ assistant: providedAssistant, acti
         </aside>}
       </EditorFields>
       {!descriptionOnly && sourceVersion!==undefined && (sourceVersion===null || descriptionSourceVersion!==sourceVersion) && <div role="status" className="space-y-3 rounded-lg bg-amber-50 p-4 text-sm text-amber-900"><p>Your files changed after this description was written</p><div className="flex flex-wrap gap-3"><button type="button" disabled={editorReadOnly||!assistant||isStreaming||!brief.trim()||sourceVersion===null} onClick={()=>void ask('Update my description to match my current saved files.')} className={buttonClass}>Ask allAI to update it</button><button type="button" disabled={editorReadOnly||sourceVersion===null||!draft.description.trim()} onClick={()=>setDescriptionSourceVersion(sourceVersion??null)} className={buttonClass}>This description matches my files</button></div>{sourceVersion===null?<p>Choose and save your files before confirming this description.</p>:!draft.description.trim()?<p>Add a description before confirming it.</p>:!assistant?<p>allAI is unavailable. Edit the description and confirm it matches your files.</p>:!brief.trim()?<p>Add a brief above before asking allAI to update it.</p>:null}</div>}
-      {onSave&&(flow||onNext)&&<><button type="button" disabled={editorReadOnly||saving||priceInvalid||descriptionInvalid || !licenceStock.ready} onClick={()=>requestSave("next")} className="rounded-lg bg-indigo-700 px-4 py-2 text-sm font-semibold text-white">Next: Review →</button>{priceInvalid&&<p className="text-sm text-amber-900">{priceReason}</p>}</>}
+      {onSave&&(flow||onNext)&&<><button type="button" disabled={editorReadOnly||saving||priceInvalid||descriptionInvalid||tagsInvalid || !licenceStock.ready} onClick={()=>requestSave("next")} className="rounded-lg bg-indigo-700 px-4 py-2 text-sm font-semibold text-white">Next: Review →</button>{priceInvalid&&<p className="text-sm text-amber-900">{priceReason}</p>}</>}
       <button type="button" aria-expanded={previewOpen} aria-controls={previewId} onClick={() => setPreviewOpen(current => !current)} className={buttonClass}>{previewOpen ? 'Hide listing preview' : 'Preview my listing'}</button>
       {evaluationOnly && !evaluationOnlyEnabled && <p role="alert" className="text-sm text-red-800">{LICENSE_SELECTION_INVALID}</p>}
       {licenceStock.failed && <p role="alert" className="text-sm text-red-800">The licence documents could not be verified.</p>}
-      {previewOpen && <div id={previewId}>{evaluationOnly && <p className="mb-3 text-sm text-gray-700">{EVALUATION_ONLY_SELLER_SUMMARY}</p>}<ListingPreview draft={{ ...draft, price, license:licensesEnabled?(licenseSelection?`${licenseSelection.kind==='standard'?`ai.market Standard Data Licence v${licenseSelection.version}`:"Seller's own licence"} · ${aiUseModeDisplaySummary(licenseSelection)}`:'Choose a licence'):license }} /></div>}
+      {previewOpen && <div id={previewId}>{evaluationOnly && <p className="mb-3 text-sm text-gray-700">{EVALUATION_ONLY_SELLER_SUMMARY}</p>}<ListingPreview draft={{ ...draft, tags: tagsForSave, price, license:licensesEnabled?(licenseSelection?`${licenseSelection.kind==='standard'?`ai.market Standard Data Licence v${licenseSelection.version}`:"Seller's own licence"} · ${aiUseModeDisplaySummary(licenseSelection)}`:'Choose a licence'):license }} /></div>}
       {saveConfirmation && <WorkspaceConfirmation label={polishCopy.confirmSave}>
         <p>{polishCopy.confirmSave}</p>
         <div className="flex flex-wrap gap-2">

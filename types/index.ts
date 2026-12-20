@@ -279,6 +279,7 @@ export interface GeneratedSampleFields {
 }
 
 export interface ListingListItem extends GeneratedSampleFields {
+  publisher?: PublisherPublicInfo | null;
   license_display?: import('@/lib/publicPresentation').LicenseDisplay | null;
   license_status?: ListingDetail['license_status'] | null;
   public_reference?: PublicSourceReference | null;

@@ -19,6 +19,15 @@ it('does not present missing or invalid fields as a complete offer', () => {
   expect(screen.getByText('Choose your license')).toBeTruthy();
 });
 
+it('previews long saved tags in single-line pills with their full titles', () => {
+  const tag = 'Glucose outcomes for Type 2 diabetes\n'.repeat(4).trim();
+  render(<ListingPreview draft={{ title: 'Listing', description: '', category: '', tags: tag, price: '', license: '' }} />);
+  const pill = screen.getByRole('listitem');
+  expect(pill.getAttribute('title')).toBe(tag);
+  expect(pill.textContent).toBe(tag);
+  expect([...pill.classList]).toEqual(expect.arrayContaining(['whitespace-nowrap', 'truncate', 'max-w-[200px]']));
+});
+
 it.each([' \t\n', '\u0085', '\u001c\u001d\u001e\u001f'])('shows the description placeholder for Python whitespace %j', description => {
   render(<ListingPreview draft={{ title: '', description, category: '', tags: '', price: '', license: '' }} />);
   expect(screen.getByText('Add a description for buyers.')).toBeTruthy();

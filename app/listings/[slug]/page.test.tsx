@@ -1474,6 +1474,22 @@ it.each([undefined,null,'<script>bad</script>'])('renders escaped pre-wrap buyer
   expect(description?.querySelector('script, strong')).toBeNull();
 });
 
+it('renders all normalized listing detail tags in a wrapping row of single-line pills', async () => {
+  fetchPublicListing.mockReset(); fetchListingVersions.mockReset();
+  const longTag = 'Glucose outcomes for Type 2 diabetes in a long-term virtual cohort';
+  const tags = [` GLP-1\r\nsemaglutide; Diabetes   Mellitus,${longTag}\n`, 'diabetes mellitus', 'Follow-up'];
+  const buyer = document.createElement('div');
+  buyer.innerHTML = await renderPage(makeListing({ tags }));
+  const pills = [...buyer.querySelectorAll<HTMLSpanElement>('span.truncate[title]')];
+  expect(pills.map(pill => pill.title)).toEqual(['GLP-1', 'semaglutide', 'Diabetes Mellitus', longTag, 'Follow-up']);
+  for (const pill of pills) {
+    expect(pill.textContent).toBe(pill.title);
+    expect([...pill.classList]).toEqual(expect.arrayContaining(['whitespace-nowrap', 'max-w-[200px]']));
+    expect(pill.parentElement?.classList.contains('flex-wrap')).toBe(true);
+  }
+  expect(buyer.querySelector('span[title$="more tags"]')).toBeNull();
+});
+
 it('renders human category labels for primary, secondary and unknown categories', async () => {
   fetchPublicListing.mockReset(); fetchListingVersions.mockReset();
   document.body.innerHTML = await renderPage(makeListing({
