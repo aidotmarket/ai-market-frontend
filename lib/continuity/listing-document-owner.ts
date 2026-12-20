@@ -190,10 +190,26 @@ export function createMarketplaceListingDocumentOwner(document: Document, deps: 
   let restore: 'live' | 'awaiting-visible' | 'reloading' | 'closed' = 'live';
   let engaged: string | undefined;
 
-  function reloadWhenVisible() {
-    if (restore !== 'awaiting-visible' || document.visibilityState !== 'visible') return;
-    restore = 'reloading';
+  // Only this exact document, still showing its engaged listing on the marketplace origin, may be reloaded.
+  function stillEngaged() {
+    try {
+      return !!engaged && !!win && win.document === document && document.defaultView === win
+        && win.location.origin === deps.deployment.marketplaceOrigin && win.location.pathname === engaged;
+    } catch { return false; }
+  }
+
+  function settleRestore(next: 'reloading' | 'closed') {
+    restore = next;
     document.removeEventListener('visibilitychange', reloadWhenVisible, true);
+    win?.removeEventListener('popstate', reloadWhenVisible, true);
+  }
+
+  function reloadWhenVisible() {
+    if (restore !== 'awaiting-visible') return;
+    // A route or document change before the reload retires it for good, even if the listing route returns.
+    if (!stillEngaged()) return settleRestore('closed');
+    if (document.visibilityState !== 'visible') return;
+    settleRestore('reloading');
     // The replacement document must obtain its own server-authorized restore from sealed tab state.
     try { win?.location.reload(); } catch { /* Without reload the retired document stays closed. */ }
   }
@@ -202,12 +218,13 @@ export function createMarketplaceListingDocumentOwner(document: Document, deps: 
     if (!event.persisted || restore !== 'live') return;
     dispose();
     win?.removeEventListener('pageshow', restored, true);
-    if (!engaged || !win || win.location.origin !== deps.deployment.marketplaceOrigin || win.location.pathname !== engaged) {
+    if (!stillEngaged()) {
       restore = 'closed';
       return;
     }
     restore = 'awaiting-visible';
     document.addEventListener('visibilitychange', reloadWhenVisible, true);
+    win?.addEventListener('popstate', reloadWhenVisible, true);
     reloadWhenVisible();
   };
 

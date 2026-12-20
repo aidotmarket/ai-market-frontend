@@ -1881,6 +1881,53 @@ describe('Back/Forward cache restoration of listing continuity', () => {
       expect(departed.reload).not.toHaveBeenCalled();
     } finally { await h.close(); }
   });
+
+  it.each(['without', 'with'] as const)(
+    'retires a hidden persisted restore whose route leaves the listing %s popstate before it becomes visible', async signal => {
+      const h = httpListing({ withDocumentOwner: true, reload: 'spy' });
+      const visibility = visibilityControl();
+      try {
+        const view = await h.admit();
+        edit(independent);
+        const tab = Object.entries(sessionStorage);
+        const endpoints = [...h.endpoints()];
+
+        // Restored while hidden on the engaged listing: the reload waits for visibility.
+        await visibility(h.original, 'hidden');
+        await transition(h.original, 'pagehide', true);
+        await transition(h.original, 'pageshow', true);
+        expect(h.original.reload).not.toHaveBeenCalled();
+        expect(h.original.provider.requiresFreshDocument?.()).toBe(true);
+
+        // The same document moves to another route before it is first visible.
+        route('/listings');
+        if (signal === 'with') await lifecycle('popstate', h.original.win);
+        await visibility(h.original, 'visible');
+        expect(h.original.reload).not.toHaveBeenCalled();
+        expect(h.original.provider.requiresFreshDocument?.()).toBe(false);
+        expect(question()).toBe('');
+
+        // Returning to the listing and later churn cannot reactivate the retired reload or publish stale work.
+        route(destination);
+        await lifecycle('popstate', h.original.win);
+        await act(async () => view.rerender(h.listing(h.original)));
+        const reconciles = h.f.adapter.reconcile.mock.calls.length;
+        await churn(h, h.original);
+        await visibility(h.original, 'hidden');
+        await visibility(h.original, 'visible');
+        expect(h.original.reload).not.toHaveBeenCalled();
+        expect(h.original.provider.requiresFreshDocument?.()).toBe(false);
+        expect(h.original.provider.snapshot().admission).toBeUndefined();
+        expect(h.f.adapter.reconcile).toHaveBeenCalledTimes(reconciles);
+        expect(h.endpoints()).toEqual(endpoints);
+        expect(question()).toBe('');
+        expect(screen.queryByRole('button', { name: 'Ask allAI' })).toBeNull();
+        expect(Object.entries(sessionStorage)).toEqual(tab);
+        expect(h.returnRequests).toEqual([]);
+        expect(router.push).not.toHaveBeenCalled();
+      } finally { await h.close(); }
+    },
+  );
 });
 
 describe('HTTP listing return navigation', () => {
