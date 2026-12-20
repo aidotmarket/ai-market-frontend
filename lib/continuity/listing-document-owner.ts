@@ -171,7 +171,6 @@ export function createMarketplaceListingDocumentOwner(document: Document, deps: 
     // History can withdraw a route before Next commits it. The route boundary establishes the next path.
     if (win?.location.pathname !== pathname) observeRoute(null);
   };
-  const pageshow = (event: PageTransitionEvent) => { if (event.persisted) dispose(); };
   const stopSignals = installAuthSessionOwnerSignals(invalidate);
   const stopOwner = subscribeAuthSessionOwner(() => {
     if (disposed) return;
@@ -187,9 +186,35 @@ export function createMarketplaceListingDocumentOwner(document: Document, deps: 
     invalidate();
     observeMountedResource();
   });
+  // Survives disposal so a cached document restored after pagehide is still retired.
+  let restore: 'live' | 'awaiting-visible' | 'reloading' | 'closed' = 'live';
+  let engaged: string | undefined;
+
+  function reloadWhenVisible() {
+    if (restore !== 'awaiting-visible' || document.visibilityState !== 'visible') return;
+    restore = 'reloading';
+    document.removeEventListener('visibilitychange', reloadWhenVisible, true);
+    // The replacement document must obtain its own server-authorized restore from sealed tab state.
+    try { win?.location.reload(); } catch { /* Without reload the retired document stays closed. */ }
+  }
+
+  const restored = (event: PageTransitionEvent) => {
+    if (!event.persisted || restore !== 'live') return;
+    dispose();
+    win?.removeEventListener('pageshow', restored, true);
+    if (!engaged || !win || win.location.origin !== deps.deployment.marketplaceOrigin || win.location.pathname !== engaged) {
+      restore = 'closed';
+      return;
+    }
+    restore = 'awaiting-visible';
+    document.addEventListener('visibilitychange', reloadWhenVisible, true);
+    reloadWhenVisible();
+  };
+
   function dispose() {
     if (disposed) return;
     disposed = true;
+    try { engaged = provider.engagedDestination?.(); } catch { engaged = undefined; }
     provider.dispose();
     resources.clear();
     stopAuth();
@@ -197,16 +222,18 @@ export function createMarketplaceListingDocumentOwner(document: Document, deps: 
     stopSignals();
     win?.removeEventListener('popstate', popstate, true);
     win?.removeEventListener('pagehide', dispose, true);
-    win?.removeEventListener('pageshow', pageshow, true);
     unwatchAuthority();
   }
 
   win?.addEventListener('popstate', popstate, true);
   win?.addEventListener('pagehide', dispose, true);
-  win?.addEventListener('pageshow', pageshow, true);
+  win?.addEventListener('pageshow', restored, true);
   watchAuthority();
 
-  const owner = { ...provider, observeRoute, dispose };
+  const owner: ListingAdmissionProvider = {
+    ...provider, observeRoute, dispose,
+    requiresFreshDocument: () => restore === 'awaiting-visible' || restore === 'reloading',
+  };
   owners.set(document, owner);
   return owner;
 }

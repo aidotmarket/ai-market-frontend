@@ -85,6 +85,10 @@ export type ListingAdmissionProvider = {
   observeResource: (resource: Resource) => void;
   bindResource?: (resource: Resource) => () => void;
   dispose: () => void;
+  /** Listing path whose continuity this document admitted or recovered. Grants no authority. */
+  engagedDestination?: () => string | undefined;
+  /** True once a Back/Forward cache restoration retired this document for a fresh replacement. */
+  requiresFreshDocument?: () => boolean;
   /** Null means an HTTP return is unavailable. Omission allows the synchronous adapter. */
   navigateReturn?: ((admission: ListingAdmission, intent: ListingReturnIntent, entry: ListingReturnEntry, launch: Launch) => boolean) | null;
 };
@@ -1220,6 +1224,7 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
     observeResource,
     bindResource: marketplaceOwner?.bindResource,
     dispose: retire,
+    engagedDestination: () => origin?.destination,
     navigateReturn: returnAuthority ? (admission, intent, entry, launch) => {
       try { return prepareReturn(admission, intent, entry, launch); } catch { return false; }
     } : returnAuthority,

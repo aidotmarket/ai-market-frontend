@@ -280,8 +280,11 @@ it('admits only on the first edit and retains it through StrictMode and a widget
   }
 });
 
-function httpListing({ withReturnAuthority = true, withDocumentOwner = false,
-  withNavigationResolver = true, maxSampleAgeMs = 55_000, maxElapsedDriftPpm = 100 } = {}) {
+function httpListing({ withReturnAuthority = true, withDocumentOwner = false, withNavigationResolver = true,
+  maxSampleAgeMs = 55_000, maxElapsedDriftPpm = 100, reload: reloadMode }: {
+  withReturnAuthority?: boolean; withDocumentOwner?: boolean; withNavigationResolver?: boolean;
+  maxSampleAgeMs?: number; maxElapsedDriftPpm?: number; reload?: 'spy' | 'missing' | 'throws';
+} = {}) {
   const f = fixture();
   const listingId = '01234567-aaaa-bbbb-cccc-0123456789ab';
   const apiOrigin = 'https://api.example.test';
@@ -359,8 +362,15 @@ function httpListing({ withReturnAuthority = true, withDocumentOwner = false,
   const abandonedBootstrap = vi.fn(async () => {});
   const makeDocument = () => {
     const current = document.implementation.createHTMLDocument();
+    const reload = vi.fn(() => { if (reloadMode === 'throws') throw new Error('Reload unavailable'); });
+    // Restoration fixtures observe reload without navigating the shared jsdom window.
+    const ownLocation = reloadMode ? Object.defineProperties({}, {
+      origin: { get: () => window.location.origin },
+      pathname: { get: () => window.location.pathname },
+      ...(reloadMode !== 'missing' && { reload: { value: reload } }),
+    }) : window.location;
     const win = Object.assign(new EventTarget(), {
-      document: current, location: window.location, fetch: fetcher, sessionStorage,
+      document: current, location: ownLocation, fetch: fetcher, sessionStorage,
       Date: withDocumentOwner ? { now: () => started + clock.wall } : Date,
       performance: { now: elapsed },
       crypto: { randomUUID: () => `01234567-abcd-4abc-8abc-${String(++nextId).padStart(12, '0')}` },
@@ -390,7 +400,7 @@ function httpListing({ withReturnAuthority = true, withDocumentOwner = false,
       },
       abandon, abandonBootstrap: abandonedBootstrap,
     });
-    return { win, current, provider, invalidate: () => invalidate() };
+    return { win, current, provider, reload, invalidate: () => invalidate() };
   };
   const original = makeDocument();
   const listing = ({ provider }: ReturnType<typeof makeDocument>, resourceId = listingId) => <StrictMode>
@@ -1627,6 +1637,248 @@ describe('marketplace document owner and HTTP admission', () => {
       expect(h.returnRequests).toEqual([]);
       expect(h.abandon).not.toHaveBeenCalled();
       expect(h.turns()).toHaveLength(0);
+    } finally { await h.close(); }
+  });
+});
+
+describe('Back/Forward cache restoration of listing continuity', () => {
+  type ListingDocument = ReturnType<ReturnType<typeof httpListing>['makeDocument']>;
+  // The document owner registers before route components on the real window.
+  const transition = (target: ListingDocument, name: 'pagehide' | 'pageshow', persisted: boolean) => act(async () => {
+    for (const win of [target.win, window]) win.dispatchEvent(Object.defineProperty(new Event(name), 'persisted', { value: persisted }));
+  });
+  function visibilityControl() {
+    const state = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+    return (target: ListingDocument, next: DocumentVisibilityState) => act(async () => {
+      state.mockReturnValue(next);
+      for (const current of [target.current, document]) current.dispatchEvent(new Event('visibilitychange'));
+    });
+  }
+  async function churn(h: ReturnType<typeof httpListing>, target: ListingDocument) {
+    await lifecycle('focus', target.win);
+    await lifecycle('focus');
+    await lifecycle('popstate', target.win);
+    await lifecycle('popstate');
+    await lifecycle('hashchange');
+    await act(async () => useAuthStore.setState({ isLoading: true }));
+    await act(async () => useAuthStore.setState({ isLoading: false }));
+    await act(async () => h.setAuthority('restore', 'active'));
+    await act(async () => h.f.invalidation());
+    await transition(target, 'pagehide', true);
+    await transition(target, 'pageshow', true);
+  }
+
+  it.each(['visible before pageshow', 'pageshow before visible'] as const)(
+    'discards the cached view after hide and reloads once into server-authorized restore when %s', async order => {
+      const h = httpListing({ withDocumentOwner: true, reload: 'spy' });
+      const visibility = visibilityControl();
+      const slot = 'ai-market:continuity:' + h.scope.flowId;
+      try {
+        const view = await h.admit();
+        edit(independent);
+        const tab = Object.entries(sessionStorage);
+        const endpoints = [...h.endpoints()];
+        expect(sessionStorage.getItem(slot)).toBeTruthy();
+
+        // Ordinary page transitions keep the live document and its authority.
+        await transition(h.original, 'pageshow', false);
+        expect(question()).toBe(independent);
+        expect(h.original.provider.requiresFreshDocument?.()).toBe(false);
+
+        // Entering the cache: hidden first, then a persisted pagehide disposes the owner and its listeners.
+        await visibility(h.original, 'hidden');
+        await transition(h.original, 'pagehide', true);
+        expect(question()).toBe('');
+        expect(screen.queryByRole('button', { name: 'Ask allAI' })).toBeNull();
+        expect(h.original.reload).not.toHaveBeenCalled();
+
+        if (order === 'visible before pageshow') {
+          await visibility(h.original, 'visible');
+          await transition(h.original, 'pageshow', true);
+        } else {
+          await transition(h.original, 'pageshow', true);
+          expect(h.original.reload).not.toHaveBeenCalled();
+          expect(h.original.provider.requiresFreshDocument?.()).toBe(true);
+          expect(question()).toBe('');
+          await visibility(h.original, 'visible');
+        }
+        expect(h.original.reload).toHaveBeenCalledOnce();
+        expect(h.original.provider.requiresFreshDocument?.()).toBe(true);
+        expect(h.original.provider.snapshot().admission).toBeUndefined();
+        expect(question()).toBe('');
+        expect(screen.queryByRole('list')).toBeNull();
+        expect(h.endpoints()).toEqual(endpoints);
+        expect(Object.entries(sessionStorage)).toEqual(tab);
+
+        // Focus, route, auth and authority churn cannot reopen the retired document or reload again.
+        const reconciles = h.f.adapter.reconcile.mock.calls.length;
+        const decided = h.decisions.mock.calls.length;
+        await churn(h, h.original);
+        await visibility(h.original, 'hidden');
+        await visibility(h.original, 'visible');
+        expect(h.original.reload).toHaveBeenCalledOnce();
+        expect(h.f.adapter.reconcile).toHaveBeenCalledTimes(reconciles);
+        expect(h.endpoints()).toEqual(endpoints);
+        expect(question()).toBe('');
+        expect(Object.entries(sessionStorage)).toEqual(tab);
+
+        // The replacement document gets its own owner and authority from the sealed tab copy.
+        view.unmount();
+        const replacement = h.makeDocument();
+        await act(async () => { render(h.listing(replacement)); });
+        expect(h.endpoints().at(-1)).toBe('restore');
+        const later = h.decisions.mock.calls.slice(decided).map(([request]) => request);
+        expect(later).toContainEqual(expect.objectContaining({ action: 'restore', document: replacement.current }));
+        expect(later.every(request => request.document === replacement.current)).toBe(true);
+        expect(question()).toBe(independent);
+        expect(replacement.provider.requiresFreshDocument?.()).toBe(false);
+        expect(replacement.reload).not.toHaveBeenCalled();
+        expect(h.turns()).toHaveLength(0);
+        expect(router.push).not.toHaveBeenCalled();
+      } finally { await h.close(); }
+    },
+  );
+
+  it('retires live authority on a persisted show alone and ignores a late restore', async () => {
+    const h = httpListing({ withDocumentOwner: true, reload: 'spy' });
+    const slot = 'ai-market:continuity:' + h.scope.flowId;
+    try {
+      await h.admit();
+      const sealed = sessionStorage.getItem(slot);
+      act(() => h.setAuthority('restore'));
+      expect(question()).toBe('');
+      const late = deferred<Response>();
+      h.held.set('restore', late.promise);
+      await act(async () => h.setAuthority('restore', 'active'));
+      expect(h.endpoints().at(-1)).toBe('restore');
+      const signal = h.fetcher.mock.calls.at(-1)?.[1]?.signal;
+      const requests = h.endpoints().length;
+
+      await transition(h.original, 'pageshow', true);
+      expect(signal?.aborted).toBe(true);
+      expect(h.original.reload).toHaveBeenCalledOnce();
+      await act(async () => late.resolve(h.restore()));
+      expect(question()).toBe('');
+      expect(h.original.provider.snapshot().admission).toBeUndefined();
+      expect(screen.queryByRole('button', { name: 'Ask allAI' })).toBeNull();
+      expect(h.endpoints()).toHaveLength(requests);
+      expect(sessionStorage.getItem(slot)).toBe(sealed);
+
+      await transition(h.original, 'pageshow', true);
+      await churn(h, h.original);
+      expect(h.original.reload).toHaveBeenCalledOnce();
+      expect(h.endpoints()).toHaveLength(requests);
+      expect(question()).toBe('');
+    } finally { await h.close(); }
+  });
+
+  it('ignores a late prepared departure in the retired document and leaves its journal to the replacement', async () => {
+    const h = httpListing({ withDocumentOwner: true, reload: 'spy' });
+    const late = deferred<Response>();
+    try {
+      await h.admit();
+      h.setAuthority('prepare', 'active', false);
+      h.setAuthority('cancel', 'active', false);
+      h.held.set('prepare', late.promise);
+      await chooseHttpReturn('login');
+      expect(h.returnRequests.map(({ endpoint }) => endpoint)).toEqual(['prepare']);
+      const raw = sessionStorage.getItem(LISTING_RETURN_JOURNAL);
+      expect(raw).toBeTruthy();
+
+      await transition(h.original, 'pagehide', true);
+      await transition(h.original, 'pageshow', true);
+      expect(h.original.reload).toHaveBeenCalledOnce();
+      await act(async () => late.resolve(h.receipt('prepare')));
+      expect(router.push).not.toHaveBeenCalled();
+      expect(sessionStorage.getItem(LISTING_RETURN_JOURNAL)).toBe(raw);
+      expect(h.returnRequests.map(({ endpoint }) => endpoint)).toEqual(['prepare']);
+      expect(screen.queryByRole('button', { name: copy.cancel })).toBeNull();
+      await churn(h, h.original);
+      expect(h.returnRequests.map(({ endpoint }) => endpoint)).toEqual(['prepare']);
+      expect(h.original.reload).toHaveBeenCalledOnce();
+    } finally { await h.close(); }
+  });
+
+  it('reloads without consulting a missing tab journal and the replacement restores nothing', async () => {
+    const h = httpListing({ withDocumentOwner: true, reload: 'spy' });
+    const slot = 'ai-market:continuity:' + h.scope.flowId;
+    try {
+      const view = await h.admit();
+      const sealed = sessionStorage.getItem(slot);
+      await transition(h.original, 'pagehide', true);
+      sessionStorage.removeItem(LISTING_TAB_FENCE);
+      const endpoints = [...h.endpoints()];
+      await transition(h.original, 'pageshow', true);
+      expect(h.original.reload).toHaveBeenCalledOnce();
+      expect(h.endpoints()).toEqual(endpoints);
+
+      view.unmount();
+      const replacement = h.makeDocument();
+      await act(async () => { render(h.listing(replacement)); });
+      expect(h.endpoints()).toEqual(endpoints);
+      expect(question()).toBe('');
+      expect(screen.queryByRole('list')).toBeNull();
+      expect(sessionStorage.getItem(slot)).toBe(sealed);
+      expect(replacement.reload).not.toHaveBeenCalled();
+    } finally { await h.close(); }
+  });
+
+  it.each(['missing', 'throws'] as const)('fails closed in the retired document when reload %s', async mode => {
+    const h = httpListing({ withDocumentOwner: true, reload: mode });
+    try {
+      await h.admit();
+      edit(independent);
+      const tab = Object.entries(sessionStorage);
+      const requests = h.endpoints().length;
+      await transition(h.original, 'pageshow', true);
+      expect(h.original.reload).toHaveBeenCalledTimes(mode === 'throws' ? 1 : 0);
+      expect(h.original.provider.requiresFreshDocument?.()).toBe(true);
+      expect(question()).toBe('');
+      expect(screen.queryByRole('button', { name: 'Ask allAI' })).toBeNull();
+      await churn(h, h.original);
+      expect(h.original.reload).toHaveBeenCalledTimes(mode === 'throws' ? 1 : 0);
+      expect(h.endpoints()).toHaveLength(requests);
+      expect(Object.entries(sessionStorage)).toEqual(tab);
+      expect(question()).toBe('');
+    } finally { await h.close(); }
+  });
+
+  it('does not reload an unengaged listing or a document restored after leaving its listing', async () => {
+    const h = httpListing({ withDocumentOwner: true, reload: 'spy' });
+    try {
+      const idle = render(h.listing(h.original));
+      await screen.findByRole('textbox', { name: 'Your question' });
+      const before = h.endpoints().length;
+      await transition(h.original, 'pagehide', true);
+      await transition(h.original, 'pageshow', true);
+      expect(h.original.reload).not.toHaveBeenCalled();
+      expect(h.original.provider.requiresFreshDocument?.()).toBe(false);
+      expect(h.endpoints()).toHaveLength(before);
+      idle.unmount();
+
+      const departed = h.makeDocument();
+      const view = render(h.listing(departed));
+      await screen.findByRole('textbox', { name: 'Your question' });
+      edit(first);
+      await screen.findByRole('button', { name: 'Ask allAI' });
+      route('/listings');
+      await lifecycle('popstate', departed.win);
+      await act(async () => view.rerender(h.listing(departed)));
+      expect(screen.queryByRole('textbox', { name: 'Your question' })).toBeNull();
+      await transition(departed, 'pagehide', true);
+      await transition(departed, 'pageshow', true);
+      expect(departed.reload).not.toHaveBeenCalled();
+      expect(departed.provider.requiresFreshDocument?.()).toBe(false);
+
+      const requests = h.endpoints().length;
+      route(destination);
+      await lifecycle('popstate', departed.win);
+      await act(async () => view.rerender(h.listing(departed)));
+      await lifecycle('focus', departed.win);
+      await act(async () => h.setAuthority('restore', 'active'));
+      expect(h.endpoints()).toHaveLength(requests);
+      expect(question()).toBe('');
+      expect(departed.reload).not.toHaveBeenCalled();
     } finally { await h.close(); }
   });
 });
