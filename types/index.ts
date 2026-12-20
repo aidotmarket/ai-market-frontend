@@ -364,11 +364,15 @@ export interface ListingVersion {
   status: ListingVersionStatus;
 }
 
+export type AiUseMode = 'ai_training_allowed' | 'ai_evaluation_only' | 'no_ai_training';
+
 export interface ListingLicenseDetails {
   code: 'standard' | 'custom';
   version: string;
+  variant?: string | null;
   params: {
     ai_training: boolean;
+    ai_use_mode?: 'ai_evaluation_only';
     source_sha256?: string;
   };
   summary: string[];

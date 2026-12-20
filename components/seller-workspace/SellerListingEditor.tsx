@@ -8,6 +8,9 @@ import ListingDocumentsEditor from '@/components/listing/ListingDocumentsEditor'
 import { useEffect, useId, useRef, useState } from 'react';
 import axios from 'axios';
 import type { ListingDraftContent, SavedListingDraft } from '@/api/sellerListingDraft';
+import {EVALUATION_ONLY_SELLER_SUMMARY} from '@/lib/evaluationOnlyLicenceCopy';
+import {useEvaluationOnlyStockVerification} from '@/hooks/useEvaluationOnlyStockVerification';
+import { aiUseModeDisplaySummary, hasEvaluationOnlySelection, licenseSelectionInvalid, LICENSE_SELECTION_INVALID } from '@/api/listingLicenses';
 import {StartAnotherListingAction,useListingFlow} from './GuidedListingFlow';
 import {belowPublicListingFloor,publicListingPriceCopy} from '@/lib/public-listing-price';
 import {useAllAILocale} from '@/components/allai/AllAIContext';
@@ -64,6 +67,9 @@ export default function SellerListingEditor({ assistant: providedAssistant, acti
   const categories=providedCategories??flow?.categories??[];
   const licensesEnabled=flow?.licensesEnabled??providedLicensesEnabled;
   const licenseSelection=initialContent?.license_selection;
+  const evaluationOnly = hasEvaluationOnlySelection(licenseSelection);
+  const evaluationOnlyEnabled = flow?.evaluationOnlyEnabled === true;
+  const licenceStock = useEvaluationOnlyStockVerification(licenseSelection, active && evaluationOnlyEnabled);
   const [descriptionSourceVersion,setDescriptionSourceVersion]=useState(initialContent?.description_source_version??null);
   const [proposalSourceVersion,setProposalSourceVersion]=useState<number|null>(null);
   const [messages, setMessages] = useState<Array<{ role: 'user' | 'assistant'; content: string }>>([]);
@@ -136,12 +142,16 @@ export default function SellerListingEditor({ assistant: providedAssistant, acti
       return true;
     } catch (error) {
       const draftFailure=listingDraftError(error);setAlreadyPublished(draftFailure?.alreadyPublished??false);
-      if (mounted.current) setSaveError(draftFailure?.message??(axios.isAxiosError(error) && error.response?.status === 409
+      if (mounted.current) setSaveError(licenseSelectionInvalid(error) ? LICENSE_SELECTION_INVALID : draftFailure?.message??(axios.isAxiosError(error) && error.response?.status === 409
         ? 'This draft was saved elsewhere. Your edits are still here. Copy any changes you want to keep, then reload the Workspace to open the saved version.'
         : 'Saving could not be confirmed. Your edits are still here. Try saving again.'));
     } finally { savingRef.current = false; if (mounted.current) setSaving(false); }
   };
   const finishSave = async (destination: "save" | "next") => {
+    if (destination === 'next' && evaluationOnly && !licenceStock.ready) {
+      setSaveError(evaluationOnlyEnabled ? 'The licence documents could not be verified.' : LICENSE_SELECTION_INVALID);
+      return;
+    }
     if (!await save() || destination === "save") return;
     if (flow) {
       const missing = flow.stepsForContent(JSON.parse(snapshot)).slice(0,4).find(s=>s.state!=='done'&&s.state!=='skipped');
@@ -316,9 +326,11 @@ export default function SellerListingEditor({ assistant: providedAssistant, acti
         </aside>}
       </EditorFields>
       {!descriptionOnly && sourceVersion!==undefined && (sourceVersion===null || descriptionSourceVersion!==sourceVersion) && <div role="status" className="space-y-3 rounded-lg bg-amber-50 p-4 text-sm text-amber-900"><p>Your files changed after this description was written</p><div className="flex flex-wrap gap-3"><button type="button" disabled={editorReadOnly||!assistant||isStreaming||!brief.trim()||sourceVersion===null} onClick={()=>void ask('Update my description to match my current saved files.')} className={buttonClass}>Ask allAI to update it</button><button type="button" disabled={editorReadOnly||sourceVersion===null||!draft.description.trim()} onClick={()=>setDescriptionSourceVersion(sourceVersion??null)} className={buttonClass}>This description matches my files</button></div>{sourceVersion===null?<p>Choose and save your files before confirming this description.</p>:!draft.description.trim()?<p>Add a description before confirming it.</p>:!assistant?<p>allAI is unavailable. Edit the description and confirm it matches your files.</p>:!brief.trim()?<p>Add a brief above before asking allAI to update it.</p>:null}</div>}
-      {onSave&&(flow||onNext)&&<><button type="button" disabled={editorReadOnly||saving||priceInvalid||descriptionInvalid||tagsInvalid} onClick={()=>requestSave("next")} className="rounded-lg bg-indigo-700 px-4 py-2 text-sm font-semibold text-white">Next: Review →</button>{priceInvalid&&<p className="text-sm text-amber-900">{priceReason}</p>}</>}
+      {onSave&&(flow||onNext)&&<><button type="button" disabled={editorReadOnly||saving||priceInvalid||descriptionInvalid||tagsInvalid || !licenceStock.ready} onClick={()=>requestSave("next")} className="rounded-lg bg-indigo-700 px-4 py-2 text-sm font-semibold text-white">Next: Review →</button>{priceInvalid&&<p className="text-sm text-amber-900">{priceReason}</p>}</>}
       <button type="button" aria-expanded={previewOpen} aria-controls={previewId} onClick={() => setPreviewOpen(current => !current)} className={buttonClass}>{previewOpen ? 'Hide listing preview' : 'Preview my listing'}</button>
-      {previewOpen && <div id={previewId}><ListingPreview draft={{ ...draft, tags: tagsForSave, price, license:licensesEnabled?(licenseSelection?`${licenseSelection.kind==='standard'?`ai.market Standard Data Licence v${licenseSelection.version}`:"Seller's own licence"} · AI/ML training ${licenseSelection.ai_training?'allowed':'not allowed'}`:'Choose a licence'):license }} /></div>}
+      {evaluationOnly && !evaluationOnlyEnabled && <p role="alert" className="text-sm text-red-800">{LICENSE_SELECTION_INVALID}</p>}
+      {licenceStock.failed && <p role="alert" className="text-sm text-red-800">The licence documents could not be verified.</p>}
+      {previewOpen && <div id={previewId}>{evaluationOnly && <p className="mb-3 text-sm text-gray-700">{EVALUATION_ONLY_SELLER_SUMMARY}</p>}<ListingPreview draft={{ ...draft, tags: tagsForSave, price, license:licensesEnabled?(licenseSelection?`${licenseSelection.kind==='standard'?`ai.market Standard Data Licence v${licenseSelection.version}`:"Seller's own licence"} · ${aiUseModeDisplaySummary(licenseSelection)}`:'Choose a licence'):license }} /></div>}
       {saveConfirmation && <WorkspaceConfirmation label={polishCopy.confirmSave}>
         <p>{polishCopy.confirmSave}</p>
         <div className="flex flex-wrap gap-2">

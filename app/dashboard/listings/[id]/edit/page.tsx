@@ -17,8 +17,10 @@ import { formatListingActionError, listingTagValidationError } from '@/lib/listi
 import { normalizeListingTags, TAG_LENGTH_HINT, tagSeparators, tagTooLong } from '@/lib/listing-tags';
 import SellerAtAGlance from '@/components/listings/SellerAtAGlance';
 import SellerShareControls from '@/components/listings/SellerShareControls';
+import {useEvaluationOnlyStockVerification} from '@/hooks/useEvaluationOnlyStockVerification';
 import SellerLicenseSelection from '@/components/seller-workspace/SellerLicenseSelection';
-import {createStandardSelection,isCompleteLicenseSelection,type LicenseSelection} from '@/api/listingLicenses';
+import {createStandardSelection,hasEvaluationOnlySelection,isCompleteLicenseSelection,licenseSelectionInvalid,LICENSE_SELECTION_INVALID,type LicenseSelection} from '@/api/listingLicenses';
+import {evaluationOnlyLicenceEnabled} from '@/lib/licenseStock';
 import {authorityAvailable,getAuthorityCapabilities,getSellerWorkspaceCapabilities} from '@/api/sellerWorkspace';
 import {getSellerLegalIdentity,refreshSellerLegalIdentity,legalIdentityFailure,LEGAL_IDENTITY_SUPPORT_PATH} from '@/api/sellerLegalIdentity';
 import { gatewayErrorCode } from '@/api/gatewayDelivery';
@@ -101,8 +103,10 @@ export default function EditListingPage() {
   const tagsOverlong = data.tags.some(tagTooLong) || tagInputOverlong;
   const tagsInvalid = tagsOverlong || Boolean(rejectedTags?.size);
   const [listingLicensesEnabled, setListingLicensesEnabled] = useState(false);
+  const [evaluationOnlyEnabled, setEvaluationOnlyEnabled] = useState(false);
   const [licenceEdit, setLicenceEdit] = useState<{account:string|undefined;id:string;selection:LicenseSelection}>();
   const licenseSelection = licenceEdit?.account===account&&licenceEdit?.id===id ? licenceEdit.selection : createStandardSelection();
+  const licenceStock = useEvaluationOnlyStockVerification(licenseSelection, evaluationOnlyEnabled);
   const [savedGatewaySourceListingId, setSavedGatewaySourceListingId] = useState<string | null>(null);
   const [savedGateway, setSavedGateway] = useState<SellerGateway | null>(null);
   const [sourceFiles, setSourceFiles] = useState<GatewayFile[]>([]);
@@ -145,7 +149,8 @@ export default function EditListingPage() {
       const l = res as any;
       const licensesEnabled = capabilities?.listing_licenses === true;
       setListingLicensesEnabled(licensesEnabled);
-      if (licensesEnabled && l.license_selection) setLicenceEdit({account,id,selection:l.license_selection});
+      setEvaluationOnlyEnabled(evaluationOnlyLicenceEnabled(capabilities));
+      if (l.license_selection && (licensesEnabled || hasEvaluationOnlySelection(l.license_selection))) setLicenceEdit({account,id,selection:l.license_selection});
       setListingSlug(typeof l.slug === 'string' ? l.slug : undefined);
       setHasStoredFormat(Boolean(l.data_format));
       const storedPrice = l.pricing?.price ?? l.price ?? (floorEnabled ? undefined : 10);
@@ -289,7 +294,7 @@ export default function EditListingPage() {
   };
 
   const handlePublish = async () => {
-    if (savePriceBeforePublish) return;
+    if (savePriceBeforePublish || !licenceStock.ready) return;
     setActionError(null);
     setSaving(true);
     setPublishError(null); setPublishBlockers([]);
@@ -303,7 +308,8 @@ export default function EditListingPage() {
       const code = gatewayErrorCode(err);
       const identityFailure = listingLicensesEnabled ? legalIdentityFailure(err) : 'other';
       const priceRefusal = publicPriceRefusal(err, priceCopy);
-      if (priceRefusal) setPublishError(priceRefusal);
+      if (licenseSelectionInvalid(err)) setPublishError(LICENSE_SELECTION_INVALID);
+      else if (priceRefusal) setPublishError(priceRefusal);
       else if (identityFailure === 'required') setPublishError('Save your legal name and country before publishing a licensed listing. You can add them in the licence step of Seller Workspace.');
       else if (identityFailure === 'conflict') setPublishError(`Your legal details need a quick check by our support team before you can publish. Contact support: ${LEGAL_IDENTITY_SUPPORT_PATH}`);
       else if (code === 'gateway_not_publishable') {
@@ -577,7 +583,7 @@ export default function EditListingPage() {
 
       <ListingDocumentsEditor listingId={id}/>
 
-      {listingLicensesEnabled && <SellerLicenseSelection key={JSON.stringify([account,id])} value={licenseSelection} onChange={selection=>setLicenceEdit({account,id,selection})} disabled={saving} />}
+      {(listingLicensesEnabled || hasEvaluationOnlySelection(licenseSelection)) && <SellerLicenseSelection key={JSON.stringify([account,id])} value={licenseSelection} onChange={selection=>setLicenceEdit({account,id,selection})} disabled={saving} evaluationOnlyEnabled={evaluationOnlyEnabled} />}
 
       {data.status === 'draft' && <ListingGatewaySource listingId={id} onSourceDirty={onSourceDirty} onSourceSaved={onSourceSaved} />}
 
@@ -605,7 +611,7 @@ export default function EditListingPage() {
           {canPublish && (
             <button
               onClick={handlePublish}
-              disabled={saving || savePriceBeforePublish || (listingLicensesEnabled && !isCompleteLicenseSelection(licenseSelection))}
+              disabled={saving || savePriceBeforePublish || !licenceStock.ready || (listingLicensesEnabled && !isCompleteLicenseSelection(licenseSelection))}
               className="rounded-lg border border-yellow-300 px-4 py-2 text-sm font-medium text-yellow-700 hover:bg-yellow-50 disabled:opacity-50"
             >
               Publish
