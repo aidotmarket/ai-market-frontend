@@ -1904,7 +1904,8 @@ describe('Back/Forward cache restoration of listing continuity', () => {
         if (signal === 'with') await lifecycle('popstate', h.original.win);
         await visibility(h.original, 'visible');
         expect(h.original.reload).not.toHaveBeenCalled();
-        expect(h.original.provider.requiresFreshDocument?.()).toBe(false);
+        // Canceling the reload is not restored authority: the retired document stays fenced.
+        expect(h.original.provider.requiresFreshDocument?.()).toBe(true);
         expect(question()).toBe('');
 
         // Returning to the listing and later churn cannot reactivate the retired reload or publish stale work.
@@ -1916,7 +1917,7 @@ describe('Back/Forward cache restoration of listing continuity', () => {
         await visibility(h.original, 'hidden');
         await visibility(h.original, 'visible');
         expect(h.original.reload).not.toHaveBeenCalled();
-        expect(h.original.provider.requiresFreshDocument?.()).toBe(false);
+        expect(h.original.provider.requiresFreshDocument?.()).toBe(true);
         expect(h.original.provider.snapshot().admission).toBeUndefined();
         expect(h.f.adapter.reconcile).toHaveBeenCalledTimes(reconciles);
         expect(h.endpoints()).toEqual(endpoints);

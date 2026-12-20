@@ -187,7 +187,8 @@ export function createMarketplaceListingDocumentOwner(document: Document, deps: 
     observeMountedResource();
   });
   // Survives disposal so a cached document restored after pagehide is still retired.
-  let restore: 'live' | 'awaiting-visible' | 'reloading' | 'closed' = 'live';
+  // 'retired' is an engaged restoration whose pending reload was canceled: no reload, still fenced.
+  let restore: 'live' | 'awaiting-visible' | 'reloading' | 'retired' | 'closed' = 'live';
   let engaged: string | undefined;
 
   // Only this exact document, still showing its engaged listing on the marketplace origin, may be reloaded.
@@ -198,7 +199,7 @@ export function createMarketplaceListingDocumentOwner(document: Document, deps: 
     } catch { return false; }
   }
 
-  function settleRestore(next: 'reloading' | 'closed') {
+  function settleRestore(next: 'reloading' | 'retired') {
     restore = next;
     document.removeEventListener('visibilitychange', reloadWhenVisible, true);
     win?.removeEventListener('popstate', reloadWhenVisible, true);
@@ -206,8 +207,9 @@ export function createMarketplaceListingDocumentOwner(document: Document, deps: 
 
   function reloadWhenVisible() {
     if (restore !== 'awaiting-visible') return;
-    // A route or document change before the reload retires it for good, even if the listing route returns.
-    if (!stillEngaged()) return settleRestore('closed');
+    // A route or document change before the reload cancels it for good, even if the listing route returns.
+    // Canceling the reload restores no authority: the document still requires a fresh replacement.
+    if (!stillEngaged()) return settleRestore('retired');
     if (document.visibilityState !== 'visible') return;
     settleRestore('reloading');
     // The replacement document must obtain its own server-authorized restore from sealed tab state.
@@ -249,7 +251,7 @@ export function createMarketplaceListingDocumentOwner(document: Document, deps: 
 
   const owner: ListingAdmissionProvider = {
     ...provider, observeRoute, dispose,
-    requiresFreshDocument: () => restore === 'awaiting-visible' || restore === 'reloading',
+    requiresFreshDocument: () => restore === 'awaiting-visible' || restore === 'reloading' || restore === 'retired',
   };
   owners.set(document, owner);
   return owner;
