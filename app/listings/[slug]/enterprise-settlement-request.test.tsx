@@ -614,7 +614,8 @@ describe('interrupted and unreadable storage', () => {
     expect(fetchMock).not.toHaveBeenCalled();
 
     fireEvent.click(button);
-    await expectNotice(TEXT.unavailableStorage, 'alert');
+    // The copy is a paragraph inside the uncertain-state alert container.
+    expect(within(await screen.findByRole('alert')).getByText(TEXT.unavailableStorage)).toBeTruthy();
     expect(screen.getByText(TEXT.recent, { exact: false })).toBeTruthy();
     expect(screen.queryByText(TEXT.retryKey, { exact: false })).toBeNull();
     expect(screen.queryByRole('button', { name: 'Retry same request' })).toBeNull();
