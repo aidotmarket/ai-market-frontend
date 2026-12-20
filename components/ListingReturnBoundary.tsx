@@ -157,6 +157,8 @@ export function ListingReturnBoundary({ adapter, initialAdmission, initialProvid
   const admissionAtEntry = initialProvider ? providerView.admission : initialAdmission;
   useLayoutEffect(() => initialProvider?.observeRoute(pathname), [initialProvider, pathname]);
   const liveOrigin = useRef<object | null>(null);
+  const restoreFence = useRef(initialProvider);
+  useLayoutEffect(() => { restoreFence.current = initialProvider; }, [initialProvider]);
   useLayoutEffect(() => {
     liveOrigin.current = {};
     return () => { liveOrigin.current = null; };
@@ -275,9 +277,13 @@ export function ListingReturnBoundary({ adapter, initialAdmission, initialProvid
       setDelivery(null);
     };
 
+    // A cached listing document retired on restoration delivers nothing while its replacement loads.
+    const retiredForRestore = () => restoreFence.current?.requiresFreshDocument?.() === true;
+
     function reconcile(keepConfirmed = false, traversed = false) {
       if (!live) return;
       request?.abort();
+      if (retiredForRestore()) return withdraw();
       observeRoute(traversed);
       const observed = binding();
       const { launch, replacementRegistration } = state;
@@ -301,7 +307,7 @@ export function ListingReturnBoundary({ adapter, initialAdmission, initialProvid
       request = controller;
       function current(completion: Completion, destination: string) {
         const now = binding();
-        if (!live || suspended || !observed.hydrated || !observed.account
+        if (!live || suspended || retiredForRestore() || !observed.hydrated || !observed.account
           || document.visibilityState !== 'visible' || location.pathname !== pathname
           || (pathname !== destination && location.href !== href)
           || !now.hydrated || now.account !== observed.account || now.owner !== observed.owner
@@ -422,7 +428,16 @@ export function ListingReturnBoundary({ adapter, initialAdmission, initialProvid
       // Remove the recovered view before the browser can cache this document.
       flushSync(withdraw);
     };
-    const show = () => { suspended = false; reconcile(); };
+    const show = () => {
+      if (retiredForRestore()) {
+        suspended = true;
+        request?.abort();
+        flushSync(withdraw);
+        return;
+      }
+      suspended = false;
+      reconcile();
+    };
     const focus = (event: FocusEvent) => { if (event.eventPhase === Event.AT_TARGET) reconcile(true); };
     const pop = () => reconcile(true, true);
     const fragment = () => reconcile(true);
