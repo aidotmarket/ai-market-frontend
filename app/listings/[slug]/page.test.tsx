@@ -42,6 +42,7 @@ const resolveListingUUID = vi.fn();
 const renderRequestCache = new AsyncLocalStorage<Map<() => unknown, unknown>>();
 const buyButtonProps = vi.hoisted(() => vi.fn());
 const usdcRequestProps = vi.hoisted(() => vi.fn());
+const enterpriseRequestProps = vi.hoisted(() => vi.fn());
 const inquiry = vi.hoisted(() => ({showLink: false}));
 const composition = vi.hoisted(() => ({
   enabled: false,
@@ -115,6 +116,13 @@ vi.mock('@/components/UsdcLargePurchaseRequest', () => ({
   default: (props: Record<string, unknown>) => {
     usdcRequestProps(props);
     return null;
+  },
+}));
+
+vi.mock('@/components/EnterpriseSettlementRequest', () => ({
+  default: (props: Record<string, unknown>) => {
+    enterpriseRequestProps(props);
+    return <button type="button">Request Enterprise Wire / Escrow.com</button>;
   },
 }));
 
@@ -1584,6 +1592,88 @@ describe('USDC request placement on the public listing', () => {
     }));
     expect(usdcRequestProps).not.toHaveBeenCalled();
     expect(buyButtonProps).not.toHaveBeenCalled();
+  });
+});
+
+describe('Enterprise Wire / Escrow.com placement beside USDC (S2199 AC7)', () => {
+  const FLAG = 'NEXT_PUBLIC_ENTERPRISE_SETTLEMENT_REQUESTS_ENABLED';
+  const LABEL = 'Request Enterprise Wire / Escrow.com';
+  const id = '11111111-1111-4111-8111-111111111111';
+  const oneTime = (price: number) => ({ price, pricing_type: 'one_time', subscription_price_monthly: null });
+  const eligible = (overrides: Record<string, unknown> = {}) => makeListing({
+    id, is_accessible_for_free: false, free: false, buyer_approval_required: false, fulfillment_type: 'file_download',
+    pricing: oneTime(10000), ...overrides,
+  } as Partial<ListingWithSamples>);
+  const activeVersion: ListingVersion = { version_id: 'v2', version_label: 'v2', published_at: '2026-07-01T00:00:00Z', object_count: 1, total_size_bytes: 100, status: 'active' };
+  const oldVersion: ListingVersion = { version_id: 'v1', version_label: 'v1', published_at: '2026-06-01T00:00:00Z', object_count: 1, total_size_bytes: 100, status: 'superseded' };
+
+  beforeEach(() => {
+    fetchPublicListing.mockReset();
+    fetchListingVersions.mockReset();
+    buyButtonProps.mockClear();
+    usdcRequestProps.mockClear();
+    enterpriseRequestProps.mockClear();
+    fetchListingAccessWindowDays.mockResolvedValue(30);
+    vi.stubEnv(FLAG, 'true');
+  });
+  afterEach(() => vi.unstubAllEnvs());
+
+  it.each([undefined, 'false', 'TRUE'])('mounts nothing with the build switch %s', async (value) => {
+    vi.stubEnv(FLAG, value);
+    const html = await renderPage(eligible());
+    expect(enterpriseRequestProps).not.toHaveBeenCalled();
+    expect(html).not.toContain(LABEL);
+    expect(usdcRequestProps).toHaveBeenCalledOnce();
+  });
+
+  it.each([false, true])('mounts one secondary control with only the listing and its canonical slug, versions=%s', async (versioned) => {
+    const listing = eligible();
+    const html = await renderPage(listing, versioned ? [activeVersion, oldVersion] : []);
+    expect(enterpriseRequestProps).toHaveBeenCalledExactlyOnceWith({ listingId: id, slug: listing.slug });
+    expect(html.split(LABEL)).toHaveLength(2);
+    // Beside the USDC placement, inside the same price card.
+    expect(usdcRequestProps).toHaveBeenCalledOnce();
+    expect(html.indexOf(LABEL)).toBeGreaterThan(html.indexOf('>Buy</button>'));
+  });
+
+  it('carries no historical version from a deep link: the server reviews the active version', async () => {
+    const listing = eligible();
+    fetchPublicListing.mockResolvedValueOnce(listing);
+    fetchListingVersions.mockResolvedValueOnce([activeVersion, oldVersion]);
+    const element = await ListingDetailPage({
+      params: Promise.resolve({ slug: listing.slug }), searchParams: Promise.resolve({ version: 'v1' }),
+    });
+    renderToStaticMarkup(element);
+    expect(buyButtonProps.mock.calls[0][0]).toMatchObject({ disabledReason: 'This version has been superseded and is shown for provenance only.' });
+    expect(enterpriseRequestProps).toHaveBeenCalledExactlyOnceWith({ listingId: id, slug: listing.slug });
+  });
+
+  it.each([
+    ['a publication hold', { purchase_hold_reason: 'listing_publication_unavailable' }],
+    ['paused Workspace sales', { purchase_hold_reason: 'workspace_sales_paused' }],
+    ['pending seller terms', { license_status: 'pending_seller_terms' }],
+    ['an unverified licence', { license: { code: 'standard', params: { ai_use_mode: 'ai_evaluation_only' } } }],
+    ['an unavailable purchase panel', { purchasable: false }],
+    ['a price below $10,000', { pricing: oneTime(9999.99) }],
+    ['a fractional-cent price', { pricing: oneTime(10000.001) }],
+    ['a subscription', { pricing: { price: 10000, pricing_type: 'subscription', subscription_price_monthly: 10000 } }],
+    ['a non-USD price', { pricing: { ...oneTime(10000), currency: 'EUR' } }],
+    ['buyer approval', { buyer_approval_required: true }],
+    ['a test listing', { is_test: true }],
+    ['a test seller', { seller_is_test: true }],
+    ['free access', { is_accessible_for_free: true }],
+    ['a covered projection', { public_fields: { price: 10000 } }],
+    ['a non-UUID listing id', { id: 'listing-1' }],
+  ])('omits the control for %s', async (_label, overrides) => {
+    await renderPage(eligible(overrides));
+    expect(enterpriseRequestProps).not.toHaveBeenCalled();
+  });
+
+  it('omits the control for synthetic harness traffic', async () => {
+    vi.mocked(headers).mockResolvedValueOnce(new Headers({ 'user-agent': 'Mozilla/5.0 ai-market-e2e-harness' }));
+    await renderPage(eligible());
+    expect(enterpriseRequestProps).not.toHaveBeenCalled();
+    expect(usdcRequestProps).toHaveBeenCalledOnce();
   });
 });
 

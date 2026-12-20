@@ -25,6 +25,9 @@ import BuyButton from '@/components/BuyButton';
 import ListingPurchaseAdvisory from '@/components/ListingPurchaseAdvisory';
 import ListingPurchasePanel from '@/components/ListingPurchasePanel';
 import UsdcLargePurchaseRequest from '@/components/UsdcLargePurchaseRequest';
+import EnterpriseSettlementRequest from '@/components/EnterpriseSettlementRequest';
+import { enterpriseSettlementDisplayable } from '@/lib/enterprise-settlement';
+import { syntheticListingFetchOptions } from '@/lib/public-listing-read';
 import ScanFindingsBadge from '@/components/listings/ScanFindingsBadge';
 import BackendListingHtml from '@/components/BackendListingHtml';
 import { ListingTagPills } from '@/components/listing/ListingTagPill';
@@ -172,6 +175,12 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
   const purchaseDisabledReason = availability.kind === 'unavailable' ? availability.disabledReason :
     licenseDetails === null
       ? 'The current licence could not be verified.' : undefined;
+  // Advisory placement only (default off): the server review and write decide every request.
+  const showEnterpriseRequest = !pendingSellerTerms && !hidePurchasePanel && !listing.purchase_hold_reason
+    && enterpriseSettlementDisplayable(listing, {
+      disabledReason: purchaseDisabledReason,
+      syntheticTraffic: syntheticListingFetchOptions(userAgent) !== undefined,
+    });
   const atAGlanceSummary = pendingSellerTerms && listing.at_a_glance
     ? {...listing.at_a_glance, sample_availability: undefined}
     : listing.at_a_glance;
@@ -392,6 +401,7 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
                 pricing={listing.pricing}
               />
             )}
+            {showEnterpriseRequest && <EnterpriseSettlementRequest listingId={listing.id} slug={listing.slug} />}
           </div>
 
           {/* Legacy license */}
