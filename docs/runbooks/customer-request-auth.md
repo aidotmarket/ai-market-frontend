@@ -29,7 +29,39 @@ authentication and any required MFA, with existing AIM Data/connector fallbacks.
 An email link opened in another browser/device has no saved return path and uses
 the existing fallback.
 
-Focused local regression command:
+### Listing-local login continuation (S2199 I3 AC7, opt-in)
+
+A future listing caller (for example the AC7 enterprise settlement control) may
+return the buyer to one listing after OAuth or email-link sign-in. It is off
+unless `NEXT_PUBLIC_ENTERPRISE_SETTLEMENT_REQUESTS_ENABLED` is literally `true`
+at build time. The exact caller contract is:
+
+- Navigate to `listingLoginContinuationHref('/listings/{slug}')` from
+  `lib/request-auth-return.ts`, which yields
+  `/login?redirect=%2Flistings%2F{slug}&continuation=listing`. An empty string
+  means flag off or a non-canonical path; use the ordinary login link instead.
+- `{slug}` is one lowercase `[a-z0-9-]` segment (1–200 characters, no leading or
+  trailing hyphen). The path has no query, hash, percent-encoding, control
+  character, extra segment or origin. It must also pass `validateListingRedirect`.
+- Use the same URL for the initial sign-in and for a later terminal session
+  refusal on that listing. Without the `continuation=listing` marker, listing
+  redirects keep their previous behaviour.
+
+On `/login`, the marker is passed to `saveRequestAuthReturn`. Both providers use
+the OAuth session-storage slot, and the email link uses the local-storage slot.
+The same `request_auth_return` key and 30-minute expiry apply. Only
+`{path, deadline, scope: 'listing'}` is stored: no account, email, token, nonce,
+request, attempt or contact data. The path, scope and flag are re-validated on
+consumption. Consumption happens once, after callback or email-link 2FA, and
+falls back to the existing AIM Data/connector continuation. Password login
+already returns to the listing through `resumeAuthContinuation` and writes no
+slot. The continuation only navigates: the listing page must still wait for
+auth hydration and require a fresh explicit confirmation. It never auto-submits
+or grants access. Other request, handoff, pending-action, connector, checkout,
+2FA and mailbox returns are unchanged.
+
+Regression: `lib/request-auth-return.test.ts` and `app/auth/request-prefill.test.tsx`.
+
 
 ```sh
 rtk proxy npm test -- next.config.test.ts middleware.test.ts api/auth.test.ts lib/request-auth-return.test.ts app/login/LoginForm.test.tsx tests/connector-auth-callbacks.test.tsx tests/aim-data-oauth.test.tsx tests/aim-data-continuation.test.ts lib/redirect.test.ts store/auth.test.ts app/register/RegisterForm.test.tsx

@@ -11,7 +11,7 @@ import OAuthButtons, { startProviderOAuth } from '@/components/OAuthButtons';
 import TwoFactorChallenge from '@/components/TwoFactorChallenge';
 import { requestMagicLink, resendVerification } from '@/api/auth';
 import { getConnectorStatus } from '@/api/connector-oauth';
-import { saveRequestAuthReturn } from '@/lib/request-auth-return';
+import { LISTING_LOGIN_CONTINUATION_PARAM, saveRequestAuthReturn } from '@/lib/request-auth-return';
 import {
   beginListingSellerLogin, cancelListingSellerLogin, completeListingSellerAuth,
   isListingSellerLoginInProgress, observeListingSellerDraftRoute,
@@ -141,7 +141,7 @@ export default function LoginForm() {
     try {
       if (loginMode === 'magic-link') {
         setMagicLinkRequestedFor('');
-        saveRequestAuthReturn('email', searchParams.get('redirect'));
+        saveRequestAuthReturn('email', searchParams.get('redirect'), searchParams.get(LISTING_LOGIN_CONTINUATION_PARAM));
         await requestMagicLink(email, 'register');
         setMagicLinkRequestedFor(email);
         toast('Email link requested', 'success');
@@ -245,7 +245,7 @@ export default function LoginForm() {
           </div>
         )}
 
-        {awaitingProviderHydration ? <p role="status">Preparing sign-in…</p> : <OAuthButtons mode="login" redirect={searchParams.get('redirect')} />}
+        {awaitingProviderHydration ? <p role="status">Preparing sign-in…</p> : <OAuthButtons mode="login" redirect={searchParams.get('redirect')} continuation={searchParams.get(LISTING_LOGIN_CONTINUATION_PARAM)} />}
 
         <form onSubmit={handleSubmit} noValidate className="space-y-4">
           {error && (
