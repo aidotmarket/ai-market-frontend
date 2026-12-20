@@ -1126,7 +1126,8 @@ describe('authenticated session refusal and recovery', () => {
     const key = postKey(0);
     renewSession('renewed-session');
     fireEvent.click(await screen.findByRole('button', { name: 'Restore session' }));
-    expect((await screen.findByRole('status')).textContent).toBe('Your session is confirmed. Retry the same request to check it; it won’t create a duplicate.');
+    // 'Confirming your session…' is shown first; wait for the completed recovery state.
+    await waitFor(() => expect(screen.getByRole('status').textContent).toBe('Your session is confirmed. Retry the same request to check it; it won’t create a duplicate.'));
     expect(mocks.refreshAuth).toHaveBeenCalledTimes(1);
     await act(async () => {});
     expect(calls('POST')).toHaveLength(1);
@@ -1166,13 +1167,15 @@ describe('authenticated session refusal and recovery', () => {
       advanceAuthSessionOwner(false);
       throw new Error('refresh refused');
     });
-    await act(async () => fireEvent.click(await screen.findByRole('button', { name: 'Restore session' })));
+    // Find the button outside act so React can commit the pending phase it needs.
+    const restoreButton = await screen.findByRole('button', { name: 'Restore session' });
+    await act(async () => { fireEvent.click(restoreButton); });
     rerender(control());
     expect(await screen.findByRole('button', { name: ENTERPRISE_REQUEST_LABEL })).toBeTruthy();
     expect(mocks.push).not.toHaveBeenCalled();
     signIn();
     rerender(control());
-    expect((await screen.findByRole('status')).textContent).toContain('hasn’t been confirmed yet');
+    await waitFor(() => expect(screen.getByRole('status').textContent).toBe('Your earlier request on this listing hasn’t been confirmed yet. Retrying sends the same request and won’t create a duplicate.'));
     await act(async () => {});
     expect(calls('POST')).toHaveLength(1);
     expect(JSON.parse(sessionStorage.getItem(storageKey()) ?? 'null')?.idempotency_key).toBe(key);
