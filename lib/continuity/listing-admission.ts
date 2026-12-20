@@ -85,6 +85,10 @@ export type ListingAdmissionProvider = {
   observeResource: (resource: Resource) => void;
   bindResource?: (resource: Resource) => () => void;
   dispose: () => void;
+  /** Listing path this document sealed or restored with authorization. Survives later loss. Grants no authority. */
+  engagedDestination?: () => string | undefined;
+  /** True once a Back/Forward cache restoration retired this document for a fresh replacement. */
+  requiresFreshDocument?: () => boolean;
   /** Null means an HTTP return is unavailable. Omission allows the synchronous adapter. */
   navigateReturn?: ((admission: ListingAdmission, intent: ListingReturnIntent, entry: ListingReturnEntry, launch: Launch) => boolean) | null;
 };
@@ -224,6 +228,8 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
   let outsideListing = false;
   const recoverSealed = Boolean(marketplaceOwner || returnAuthority);
   let dismissedReturn: ListingReturnJournal | undefined;
+  // Latched only by a sealed admission or an authorized restore. Later loss keeps the history; it grants nothing.
+  let engagedDestination: string | undefined;
   const monotonicNow = () => win!.performance.now();
 
   function publish(next: View) {
@@ -875,6 +881,7 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
       key = material;
       material = undefined;
       scheduleExpiry(grant, now);
+      engagedDestination = expected.destination;
       publish({ admission });
     } catch { /* Missing, crossed and unresolved restores withhold the checkpoint. */ }
     finally {
@@ -919,6 +926,7 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
             return stop(true);
           }
           sealed = true;
+          engagedDestination = expected.destination;
           entry = undefined;
         } finally {
           created.checkpoint.release();
@@ -1220,6 +1228,7 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
     observeResource,
     bindResource: marketplaceOwner?.bindResource,
     dispose: retire,
+    engagedDestination: () => engagedDestination,
     navigateReturn: returnAuthority ? (admission, intent, entry, launch) => {
       try { return prepareReturn(admission, intent, entry, launch); } catch { return false; }
     } : returnAuthority,

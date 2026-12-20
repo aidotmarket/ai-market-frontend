@@ -16,6 +16,7 @@ import { SupportPrivateBoundary } from './SupportPrivateBoundary';
 import { useAuthStore } from '@/store/auth';
 import { principal } from '@/tests/support-fixtures';
 import { profileRecovery, pendingProfileChanges } from '@/api/support';
+import type { ListingAdmissionProvider } from '@/lib/continuity/listing-admission';
 const actualRecoveryRead=profileRecovery.read;
 const recoveryRead=vi.fn();
 beforeEach(() => {
@@ -91,4 +92,27 @@ it('normal Providers use the real recovery parser/client with fake Axios and ret
   expect(screen.queryByText('provider-100@example.test')).toBeNull();expect(screen.queryByText('provider-101@example.test')).toBeNull();
   expect(transport.adapter.mock.calls.every(([config])=>config.method==='get')).toBe(true);
   expect(transport.adapter).toHaveBeenCalledTimes(2);expect(document.querySelector('header')).toBeNull();
+});
+
+it('reports private-mailbox commits to an injected listing provider only while its delayed restore reload is armed', async () => {
+  // Only the existing optional injected provider is consulted; nothing is created or mounted for the mailbox.
+  let armed = false;
+  const provider = { requiresFreshDocument: vi.fn(() => armed), observeRoute: vi.fn() };
+  const injected = provider as unknown as ListingAdmissionProvider;
+  ports.path = '/support/mailbox-account';
+  const tree = render(<SupportPrivateBoundary listingAdmissionProvider={injected}><main>Private mailbox</main></SupportPrivateBoundary>);
+  await act(async () => {});
+  expect(provider.observeRoute).not.toHaveBeenCalled();
+  armed = true;
+  for (const path of ['/support/mailbox-account/', null]) {
+    ports.path = path;
+    tree.rerender(<SupportPrivateBoundary listingAdmissionProvider={injected}><main>Private mailbox</main></SupportPrivateBoundary>);
+    await act(async () => {});
+    expect(provider.observeRoute).toHaveBeenLastCalledWith(path);
+  }
+  expect(provider.observeRoute).toHaveBeenCalledTimes(2);
+  expect(screen.getByText('Private mailbox')).toBeTruthy();
+  expect(document.querySelector('header')).toBeNull(); expect(document.getElementById('allai-launcher')).toBeNull();
+  expect(ports.hydrate).not.toHaveBeenCalled(); expect(Storage.prototype.getItem).not.toHaveBeenCalled();
+  expect(ports.history).not.toHaveBeenCalled(); expect(ports.list).not.toHaveBeenCalled(); expect(recoveryRead).not.toHaveBeenCalled();
 });
