@@ -8,131 +8,52 @@ import { accessTokenSessionClaims, authSessionOwner, isAuthSessionOwner } from '
 import { getListingOwnership } from '@/api/listings';
 import { getMyOrders } from '@/api/orders';
 import { isExistingPurchaseStatus } from '@/lib/order-status';
-import { getListingAvailability } from '@/lib/listingAvailability';
-import { generatedSampleState } from '@/lib/generatedSample';
 import { formatPrice } from '@/lib/format';
 import {
-  ENTERPRISE_IDEMPOTENCY_KEY, ENTERPRISE_LISTING_ID, ENTERPRISE_REVIEW_REVISION,
-  getEnterpriseSettlementReview, isEnterpriseSettlementCents, submitEnterpriseSettlementRequest,
+  ENTERPRISE_IDEMPOTENCY_KEY, ENTERPRISE_LISTING_ID, enterpriseSettlementRequestsEnabled,
+} from '@/lib/enterprise-settlement';
+import {
+  markEnterpriseAttemptConflict, readEnterpriseAttempt, removeEnterpriseAttempt, sameEnterpriseAttempt,
+  writeNewEnterpriseAttempt, type StoredEnterpriseAttempt,
+} from '@/lib/enterprise-settlement-attempts';
+import {
+  getEnterpriseSettlementReview, submitEnterpriseSettlementRequest,
   type EnterpriseSettlementAttempt, type EnterpriseSettlementFailure, type EnterpriseSettlementRail,
   type EnterpriseSettlementReview,
 } from '@/lib/api';
 
 export const ENTERPRISE_REQUEST_LABEL = 'Request Enterprise Wire / Escrow.com';
 export const ENTERPRISE_PREFERENCE_COPY = 'Ask ai.market to review this payment preference. Submitting records your interest. ai.market will handle any follow-up through its mediated process.';
-export const ENTERPRISE_STORAGE_PREFIX = 'aim.enterprise-settlement.v1:';
 const RAIL_LABELS: Record<EnterpriseSettlementRail, string> = { corporate_wire: 'Corporate wire', escrow_com: 'Escrow.com' };
-const FULFILLMENT = ['ai_queryable', 'file_download', 'pipeline_invocation', 'model_access'];
 
-/** Build-time switch; Next.js inlines the literal. Off renders nothing and sends nothing. */
-export function enterpriseSettlementRequestsEnabled(): boolean {
-  return process.env.NEXT_PUBLIC_ENTERPRISE_SETTLEMENT_REQUESTS_ENABLED === 'true';
-}
-
-export interface EnterpriseSettlementCandidate {
-  id: string;
-  pricing?: { price: number; pricing_type: string; currency?: string } | null;
-  purchasable?: boolean;
-  purchase_hold_reason?: string | null;
-  license_status?: 'bound' | 'pending_seller_terms' | null;
-  approved_presentation?: unknown;
-  public_reference?: unknown;
-  fulfillment_type?: string;
-  is_accessible_for_free?: boolean;
-}
+// `/orders/mine` pages by offset (backend maximum 100) with no total; a short
+// page ends the list. Beyond the bound the evidence is incomplete.
+const ORDER_PAGE = 100;
+const ORDER_PAGES = 20;
 
 /**
- * Advisory display gate only: the USDC placement safeguards plus explicit
- * price, one-time, approval, covered-projection and synthetic checks. The server
- * review and write decide eligibility for every submission.
+ * True only when every page of the buyer's orders was read and well formed
+ * and none for this listing is outside `cancelled`/`refunded` (the server
+ * predicate, a superset of the order-status navigation exclusions). Any
+ * malformed, oversized or incomplete evidence throws and hides the entry.
  */
-export function enterpriseSettlementCandidate(
-  listing: EnterpriseSettlementCandidate,
-  context: { disabledReason?: string; syntheticTraffic?: boolean },
-): boolean {
-  const record = listing as unknown as Record<string, unknown>;
-  const publicFields = record.public_fields;
-  const pricing = listing.pricing;
-  if (!enterpriseSettlementRequestsEnabled() || context.syntheticTraffic || context.disabledReason) return false;
-  if (typeof listing.id !== 'string' || !ENTERPRISE_LISTING_ID.test(listing.id.toLowerCase())) return false;
-  if (generatedSampleState(listing) !== 'ordinary') return false;
-  if (listing.purchase_hold_reason || listing.purchasable !== true) return false;
-  if (getListingAvailability(listing as Parameters<typeof getListingAvailability>[0]).kind !== 'purchasable') return false;
-  // Authority-covered rows lack the purchase-panel projection; buyer approval is never self-serve.
-  if (publicFields !== undefined || record.buyer_approval_required === true || record.approval_required === true) return false;
-  if (listing.is_accessible_for_free === true || !FULFILLMENT.includes(listing.fulfillment_type ?? '')) return false;
-  if (!pricing || pricing.pricing_type !== 'one_time' || (pricing.currency ?? 'USD') !== 'USD') return false;
-  const cents = pricing.price * 100;
-  return Number.isFinite(cents) && Math.abs(cents - Math.round(cents)) < 1e-6 && isEnterpriseSettlementCents(Math.round(cents));
-}
-
-// ---------------------------------------------------------------------------
-// Same-tab attempt persistence. Only the immutable non-contact intent and its
-// key are kept, scoped to listing and account; no token, contact or receipt.
-
-function storageKey(listingId: string, userId: string) {
-  return `${ENTERPRISE_STORAGE_PREFIX}${listingId}:${userId}`;
-}
-
-function storage(): Storage | null {
-  try { return typeof window === 'undefined' ? null : window.sessionStorage; } catch { return null; }
-}
-
-function sameAttempt(a: EnterpriseSettlementAttempt, b: EnterpriseSettlementAttempt) {
-  return a.listing_id === b.listing_id && a.idempotency_key === b.idempotency_key && a.rail === b.rail
-    && a.review_revision === b.review_revision && a.currency === b.currency && a.price_cents === b.price_cents;
-}
-
-export function readEnterpriseAttempt(listingId: string, userId: string): EnterpriseSettlementAttempt | null {
-  const store = storage();
-  let raw: string | null = null;
-  try { raw = store?.getItem(storageKey(listingId, userId)) ?? null; } catch { return null; }
-  if (raw === null) return null;
-  try {
-    const value = JSON.parse(raw);
-    const keys = value && typeof value === 'object' && !Array.isArray(value) ? Object.keys(value).sort().join() : '';
-    if (keys === 'currency,idempotency_key,listing_id,price_cents,rail,review_revision,v' && value.v === 1
-        && value.listing_id === listingId && typeof value.idempotency_key === 'string'
-        && ENTERPRISE_IDEMPOTENCY_KEY.test(value.idempotency_key) && Object.hasOwn(RAIL_LABELS, value.rail)
-        && typeof value.review_revision === 'string' && ENTERPRISE_REVIEW_REVISION.test(value.review_revision)
-        && value.currency === 'USD' && isEnterpriseSettlementCents(value.price_cents)) {
-      return { listing_id: value.listing_id, idempotency_key: value.idempotency_key, rail: value.rail,
-        review_revision: value.review_revision, currency: 'USD', price_cents: value.price_cents };
+async function noBlockingOrder(listingId: string, active: () => boolean): Promise<boolean> {
+  for (let page = 0; page < ORDER_PAGES; page += 1) {
+    const orders: unknown = await getMyOrders({ limit: ORDER_PAGE, offset: page * ORDER_PAGE });
+    if (!active()) throw new Error('stale');
+    if (!Array.isArray(orders) || orders.length > ORDER_PAGE) throw new Error('Malformed orders');
+    for (const order of orders as unknown[]) {
+      const row = order && typeof order === 'object' && !Array.isArray(order) ? order as Record<string, unknown> : null;
+      const orderListing = row?.listing_id;
+      const status = row?.status;
+      if (typeof orderListing !== 'string' || !ENTERPRISE_LISTING_ID.test(orderListing.toLowerCase())
+          || typeof status !== 'string' || !status) throw new Error('Malformed order');
+      if (orderListing.toLowerCase() === listingId
+          && (isExistingPurchaseStatus(status) || !['cancelled', 'refunded'].includes(status))) return false;
     }
-  } catch { /* fall through */ }
-  // Unreadable state is not a usable attempt.
-  try { store?.removeItem(storageKey(listingId, userId)); } catch { /* ignore */ }
-  return null;
-}
-
-function writeAttempt(userId: string, attempt: EnterpriseSettlementAttempt): boolean {
-  const store = storage();
-  if (!store) return false;
-  try {
-    store.setItem(storageKey(attempt.listing_id, userId), JSON.stringify({ v: 1, ...attempt }));
-    const stored = readEnterpriseAttempt(attempt.listing_id, userId);
-    return !!stored && sameAttempt(stored, attempt);
-  } catch {
-    return false;
+    if (orders.length < ORDER_PAGE) return true;
   }
-}
-
-function removeAttempt(listingId: string, userId: string) {
-  try { storage()?.removeItem(storageKey(listingId, userId)); } catch { /* ignore */ }
-}
-
-/** Remove every stored attempt, or every one not owned by `keepUserId`. */
-export function clearEnterpriseAttempts(keepUserId?: string) {
-  const store = storage();
-  if (!store) return;
-  try {
-    const keys: string[] = [];
-    for (let index = 0; index < store.length; index += 1) {
-      const key = store.key(index);
-      if (key?.startsWith(ENTERPRISE_STORAGE_PREFIX) && (!keepUserId || !key.endsWith(`:${keepUserId}`))) keys.push(key);
-    }
-    keys.forEach(key => store.removeItem(key));
-  } catch { /* ignore */ }
+  throw new Error('Order history exceeds the lookup bound');
 }
 
 function newIdempotencyKey(): string | null {
@@ -151,27 +72,19 @@ interface Props {
   slug: string;
 }
 
+/**
+ * Attempts are cleared by the auth lifecycle (`store/auth.ts`): logout clears
+ * all of them and a newly signed-in account drops every other account's,
+ * including after this page has unmounted. A same-account session keeps its own.
+ */
 export default function EnterpriseSettlementRequest({ listingId, slug }: Props) {
   const { user, token, isAuthenticated, hydrated, isLoading } = useAuthStore();
-  const enabled = enterpriseSettlementRequestsEnabled();
-  const ready = enabled && hydrated && !isLoading;
+  if (!enterpriseSettlementRequestsEnabled()) return null;
   const identity = isAuthenticated && token ? user?.id : null;
-  const previous = useRef<string | null>(null);
-
-  // Logout or an account change clears this tab's attempts; a signed-in mount
-  // also drops attempts that belong to any other account.
-  useEffect(() => {
-    if (!ready || identity === undefined) return;
-    if (previous.current && previous.current !== identity) clearEnterpriseAttempts();
-    if (identity) clearEnterpriseAttempts(identity);
-    previous.current = identity;
-  }, [ready, identity]);
-
-  if (!enabled) return null;
   const id = listingId.toLowerCase();
   if (!ENTERPRISE_LISTING_ID.test(id)) return null;
   // Wait for auth hydration and for the signed-in account to load.
-  if (!ready || identity === undefined) return null;
+  if (!hydrated || isLoading || identity === undefined) return null;
   return <RequestControl key={`${id}:${identity ?? 'anonymous'}`} listingId={id} slug={slug} userId={identity ?? undefined} />;
 }
 
@@ -183,19 +96,25 @@ type Phase =
   | { name: 'submitting'; attempt: EnterpriseSettlementAttempt }
   | { name: 'pending'; attempt: EnterpriseSettlementAttempt; reason: 'restored' | 'ambiguous' | 'throttled' | 'unavailable' | 'closed' | 'session' | 'invalid' }
   | { name: 'conflict'; attempt: EnterpriseSettlementAttempt }
+  | { name: 'uncertain' }
   | { name: 'received'; reference: string }
   | { name: 'changed' }
   | { name: 'ineligible' }
   | { name: 'invalid' }
   | { name: 'storage-error' };
 
+/** What this tab already holds for the listing and account; only `none` admits a new request. */
+function storedPhase(stored: StoredEnterpriseAttempt): Phase {
+  // A restored attempt waits for an explicit retry; never auto-submit.
+  if (stored.kind === 'pending') return { name: 'pending', attempt: stored.attempt, reason: 'restored' };
+  if (stored.kind === 'conflict') return { name: 'conflict', attempt: stored.attempt };
+  if (stored.kind === 'unknown') return { name: 'uncertain' };
+  return { name: 'idle' };
+}
+
 function RequestControl({ listingId, slug, userId }: Props & { userId?: string }) {
   const router = useRouter();
-  const [phase, setPhase] = useState<Phase>(() => {
-    const attempt = userId ? readEnterpriseAttempt(listingId, userId) : null;
-    // A restored attempt waits for an explicit retry; never auto-submit.
-    return attempt ? { name: 'pending', attempt, reason: 'restored' } : { name: 'idle' };
-  });
+  const [phase, setPhase] = useState<Phase>(() => userId ? storedPhase(readEnterpriseAttempt(listingId, userId)) : { name: 'idle' });
   const [ownership, setOwnership] = useState<'checking' | 'not-owner' | 'excluded'>('checking');
   const [purchase, setPurchase] = useState<'checking' | 'none' | 'excluded'>('checking');
   const busy = useRef(false);
@@ -207,8 +126,8 @@ function RequestControl({ listingId, slug, userId }: Props & { userId?: string }
   useEffect(() => {
     if (!userId) return;
     let cancelled = false;
-    // A pending or failed lookup never grants a new submission.
-    getListingOwnership(listingId).then(isOwner => {
+    // A pending, failed or malformed lookup never grants a new submission.
+    getListingOwnership(listingId, { strict: true }).then(isOwner => {
       if (!cancelled) setOwnership(isOwner === false ? 'not-owner' : 'excluded');
     }).catch(() => { if (!cancelled) setOwnership('excluded'); });
     return () => { cancelled = true; };
@@ -217,12 +136,8 @@ function RequestControl({ listingId, slug, userId }: Props & { userId?: string }
   useEffect(() => {
     if (!userId || ownership !== 'not-owner') return;
     let cancelled = false;
-    getMyOrders().then(orders => {
-      if (cancelled) return;
-      // Any order outside cancelled/refunded blocks, matching the server predicate.
-      const blocked = orders.some(order => order.listing_id?.toLowerCase() === listingId
-        && (isExistingPurchaseStatus(order.status) || !['cancelled', 'refunded'].includes(order.status)));
-      setPurchase(blocked ? 'excluded' : 'none');
+    noBlockingOrder(listingId, () => !cancelled).then(none => {
+      if (!cancelled) setPurchase(none ? 'none' : 'excluded');
     }).catch(() => { if (!cancelled) setPurchase('excluded'); });
     return () => { cancelled = true; };
   }, [listingId, userId, ownership]);
@@ -251,8 +166,9 @@ function RequestControl({ listingId, slug, userId }: Props & { userId?: string }
       return;
     }
     if (busy.current || !eligible) return;
-    // An unresolved attempt is never replaced by a new review.
-    if (readEnterpriseAttempt(listingId, userId)) return;
+    // An unresolved, terminal or unreadable attempt is never replaced by a new review.
+    const stored = readEnterpriseAttempt(listingId, userId);
+    if (stored.kind !== 'none') { setPhase(storedPhase(stored)); return; }
     const token = sessionToken();
     if (!token) { setPhase({ name: 'review-error', reason: 'session' }); return; }
     busy.current = true;
@@ -289,16 +205,19 @@ function RequestControl({ listingId, slug, userId }: Props & { userId?: string }
       const result = await submitEnterpriseSettlementRequest(attempt, token, request.signal);
       if (!current(request)) return;
       if (result.ok) {
-        removeAttempt(listingId, userId);
+        // Removed only while the slot still holds this exact attempt.
+        removeEnterpriseAttempt(userId, attempt);
         setPhase({ name: 'received', reference: result.value.reference });
         return;
       }
       const failure: EnterpriseSettlementFailure = result.failure;
       // A new claim that failed admission is definitive: nothing was recorded.
       if (failure === 'listing_changed' || failure === 'listing_ineligible' || (failure === 'invalid' && fresh)) {
-        removeAttempt(listingId, userId);
+        removeEnterpriseAttempt(userId, attempt);
         setPhase(failure === 'listing_changed' ? { name: 'changed' } : failure === 'invalid' ? { name: 'invalid' } : { name: 'ineligible' });
       } else if (failure === 'idempotency_conflict') {
+        // Terminal across remounts and reloads: support only, never retry.
+        markEnterpriseAttemptConflict(userId, attempt);
         setPhase({ name: 'conflict', attempt });
       } else {
         const reason = failure === 'not_found' ? 'closed' : failure === 'throttled' ? 'throttled'
@@ -318,14 +237,20 @@ function RequestControl({ listingId, slug, userId }: Props & { userId?: string }
     if (busy.current || !userId || !rail || !eligible) return;
     busy.current = true;
     const key = newIdempotencyKey();
-    const attempt: EnterpriseSettlementAttempt | null = key ? {
-      listing_id: listingId, idempotency_key: key, rail, review_revision: selected.review_revision,
-      currency: selected.currency, price_cents: selected.price_cents,
-    } : null;
-    // Persist the exact attempt before the POST; without it, send nothing.
-    if (!attempt || !writeAttempt(userId, attempt)) {
+    if (!key) {
       busy.current = false;
       setPhase({ name: 'storage-error' });
+      return;
+    }
+    const attempt: EnterpriseSettlementAttempt = {
+      listing_id: listingId, idempotency_key: key, rail, review_revision: selected.review_revision,
+      currency: selected.currency, price_cents: selected.price_cents,
+    };
+    // Persist the exact attempt into an empty slot before the POST; otherwise send nothing.
+    const written = writeNewEnterpriseAttempt(userId, attempt);
+    if (!written.ok) {
+      busy.current = false;
+      setPhase(written.stored.kind === 'none' ? { name: 'storage-error' } : storedPhase(written.stored));
       return;
     }
     void send(attempt, true);
@@ -334,14 +259,18 @@ function RequestControl({ listingId, slug, userId }: Props & { userId?: string }
   const retry = (attempt: EnterpriseSettlementAttempt) => {
     if (busy.current || !userId) return;
     const stored = readEnterpriseAttempt(listingId, userId);
-    if (!stored || !sameAttempt(stored, attempt)) { setPhase({ name: 'idle' }); return; }
-    busy.current = true;
-    void send(stored, false);
+    if (stored.kind === 'pending' && sameEnterpriseAttempt(stored.attempt, attempt)) {
+      busy.current = true;
+      void send(stored.attempt, false);
+      return;
+    }
+    // A vanished, replaced or unreadable record is uncertain intent: support only.
+    setPhase(stored.kind === 'none' ? { name: 'uncertain' } : storedPhase(stored));
   };
 
-  const pendingAttempt = phase.name === 'pending' || phase.name === 'conflict' || phase.name === 'submitting';
+  const heldAttempt = phase.name === 'pending' || phase.name === 'conflict' || phase.name === 'submitting' || phase.name === 'uncertain';
   // Signed-in viewers see a new-request entry only after both lookups pass.
-  if (userId && !eligible && !pendingAttempt && phase.name !== 'received') return null;
+  if (userId && !eligible && !heldAttempt && phase.name !== 'received') return null;
 
   return <section aria-label="Enterprise Wire / Escrow.com request" className="mt-4 space-y-3 text-sm text-gray-600">
     {phase.name === 'idle' && <button type="button" onClick={() => void review()} className={secondaryButton}>
@@ -380,6 +309,11 @@ function RequestControl({ listingId, slug, userId }: Props & { userId?: string }
     {phase.name === 'conflict' && <>
       <AttemptSummary attempt={phase.attempt} />
       <p role="alert">This request doesn&apos;t match what we already have for it, so nothing new was sent.</p>
+      <SupportHint />
+    </>}
+
+    {phase.name === 'uncertain' && <>
+      <p role="alert">We can&apos;t confirm whether this tab holds an earlier request for this listing, so nothing new can be sent from here.</p>
       <SupportHint />
     </>}
 

@@ -2,6 +2,9 @@ import {ListingUnavailable, listingHttpStatus} from './listing-http-status';
 import {requestPublicListing, syntheticListingFetchOptions} from './public-listing-read';
 import {verifyCurrentListing} from './publicPresentation';
 import {sessionCsrf} from './session-csrf';
+import {
+  ENTERPRISE_IDEMPOTENCY_KEY, ENTERPRISE_LISTING_ID, ENTERPRISE_REVIEW_REVISION, isEnterpriseSettlementCents,
+} from './enterprise-settlement';
 import { DATA_FULFILLMENT_TYPES, type CatalogSort } from './marketplaceListings';
 import type { FulfillmentType, ListingPublicListResponse } from '@/types';
 import type {ListingDocument} from '@/types/listingDocuments';
@@ -95,18 +98,9 @@ export type EnterpriseSettlementResult<T> =
   | { ok: true; value: T }
   | { ok: false; failure: EnterpriseSettlementFailure };
 
-export const ENTERPRISE_LISTING_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-export const ENTERPRISE_IDEMPOTENCY_KEY = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
-export const ENTERPRISE_REVIEW_REVISION = /^v1\.[0-9a-f]{64}$/;
 const ENTERPRISE_RECEIPT_REFERENCE = /^ESR-[A-Z2-7]{16}$/;
 const ENTERPRISE_REQUEST_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-const ENTERPRISE_MIN_CENTS = 1_000_000;
-const ENTERPRISE_MAX_CENTS = 999_999_999_999;
 const ENTERPRISE_TIMEOUT_MS = 20_000;
-
-export function isEnterpriseSettlementCents(value: unknown): value is number {
-  return Number.isSafeInteger(value) && (value as number) >= ENTERPRISE_MIN_CENTS && (value as number) <= ENTERPRISE_MAX_CENTS;
-}
 
 function plainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -220,7 +214,7 @@ export async function submitEnterpriseSettlementRequest(
   return receipt ? { ok: true, value: receipt } : { ok: false, failure: 'ambiguous' };
 }
 
-export type FeaturedItemSource ='just_listed' | 'recently_sold' | 'trending' | 'cold_start' | 'curated';
+export type FeaturedItemSource = 'just_listed' | 'recently_sold' | 'trending' | 'cold_start' | 'curated';
 
 export interface FeaturedPriceDisplay {
   currency: string | null;

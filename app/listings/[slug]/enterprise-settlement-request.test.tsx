@@ -1,15 +1,20 @@
 // @vitest-environment jsdom
 import React from 'react';
 import { createHash } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
+import { dirname, join, normalize } from 'node:path';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import EnterpriseSettlementRequest, {
-  ENTERPRISE_PREFERENCE_COPY, ENTERPRISE_REQUEST_LABEL, ENTERPRISE_STORAGE_PREFIX, enterpriseSettlementCandidate,
-  type EnterpriseSettlementCandidate,
+  ENTERPRISE_PREFERENCE_COPY, ENTERPRISE_REQUEST_LABEL,
 } from '@/components/EnterpriseSettlementRequest';
+import {
+  ENTERPRISE_STORAGE_PREFIX, enterpriseSettlementCandidate, type EnterpriseSettlementCandidate,
+} from '@/lib/enterprise-settlement';
+import { clearEnterpriseAttempts, retireEnterpriseAttempts } from '@/lib/enterprise-settlement-attempts';
 import ListingPurchasePanel from '@/components/ListingPurchasePanel';
 import { advanceAuthSessionOwner } from '@/lib/auth-session-owner';
-import type { ListingVersion } from '@/types';
+import type { ListingVersion, User } from '@/types';
 
 type AuthState = {
   user: { id: string; email?: string } | null; token: string | null;
@@ -18,7 +23,7 @@ type AuthState = {
 
 const mocks = vi.hoisted(() => ({
   state: {} as AuthState,
-  push: vi.fn(), getMyOrders: vi.fn(), getListingOwnership: vi.fn(),
+  push: vi.fn(), getMyOrders: vi.fn(), getListingOwnership: vi.fn(), apiGet: vi.fn(), authLogout: vi.fn(),
 }));
 vi.mock('next/navigation', () => ({ useRouter: () => ({ push: mocks.push }) }));
 vi.mock('@/store/auth', () => ({
@@ -27,6 +32,9 @@ vi.mock('@/store/auth', () => ({
 }));
 vi.mock('@/api/orders', () => ({ getMyOrders: mocks.getMyOrders }));
 vi.mock('@/api/listings', () => ({ getListingOwnership: mocks.getListingOwnership }));
+// The real listings API and auth store are exercised below through importActual.
+vi.mock('@/api/client', () => ({ api: { get: mocks.apiGet } }));
+vi.mock('@/api/auth', () => ({ logout: mocks.authLogout }));
 vi.mock('@/components/BuyButton', () => ({
   default: (props: { versionId?: string }) => <button type="button" data-version={props.versionId ?? ''}>Buy</button>,
 }));
@@ -64,6 +72,9 @@ const storedEntries = () => Array.from({ length: sessionStorage.length }, (_, in
   return [key, sessionStorage.getItem(key)];
 });
 const storageKey = (listing = LISTING, account = BUYER) => `${ENTERPRISE_STORAGE_PREFIX}${listing}:${account}`;
+const storedAttempt = (overrides: Record<string, unknown> = {}) => ({ v: 1, listing_id: LISTING,
+  idempotency_key: '3f0e0d0c-0b0a-4908-8706-050403020100', rail: 'corporate_wire', review_revision: REVISION,
+  currency: 'USD', price_cents: 1_234_567, ...overrides });
 const calls = (method: 'GET' | 'POST') => fetchMock.mock.calls.filter(([, init]) => init.method === method);
 const postKey = (index: number) => (calls('POST')[index][1].headers as Record<string, string>)['Idempotency-Key'];
 const postBody = (index: number) => JSON.parse(calls('POST')[index][1].body as string);
@@ -112,9 +123,12 @@ afterEach(() => {
 });
 
 describe('display gate', () => {
+  // Production public listing shape (backend ListingPublicResponse): no pricing currency,
+  // explicit booleans for approval and free access, licence status only with licences on.
   const eligible = {
-    id: LISTING, pricing: { price: 10000, pricing_type: 'one_time' }, purchasable: true, purchase_hold_reason: null,
-    license_status: 'bound' as const, fulfillment_type: 'file_download', is_accessible_for_free: false,
+    id: LISTING, pricing: { price: 10000, pricing_type: 'one_time', subscription_price_monthly: null }, purchasable: true,
+    purchase_hold_reason: null, license_status: 'bound' as const, fulfillment_type: 'file_download',
+    is_accessible_for_free: false, buyer_approval_required: false, free: false, public_reference: null,
   };
 
   it('is default-off: no candidate, no control, no lookups, no requests and no storage', async () => {
@@ -126,6 +140,9 @@ describe('display gate', () => {
       await act(async () => {});
       expect(container.innerHTML).toBe('');
       unmount();
+      // The auth lifecycle hooks are inert while off.
+      clearEnterpriseAttempts();
+      retireEnterpriseAttempts(null, OTHER_BUYER);
     }
     expect(fetchMock).not.toHaveBeenCalled();
     expect(mocks.getListingOwnership).not.toHaveBeenCalled();
@@ -171,6 +188,28 @@ describe('display gate', () => {
     }
   });
 
+  it('fails closed on missing or malformed production evidence and unsupported fulfilment', () => {
+    const { license_status: _licence, ...licencesOff } = eligible;
+    expect(enterpriseSettlementCandidate(licencesOff, {})).toBe(true);
+    const excluded: Record<string, unknown>[] = [
+      // The deployed admission accepts only file_download and ai_queryable.
+      { fulfillment_type: 'pipeline_invocation' }, { fulfillment_type: 'model_access' }, { fulfillment_type: undefined },
+      { pricing: { price: '10000', pricing_type: 'one_time' } }, { pricing: { price: 10000, pricing_type: 'one_time', currency: 'usd' } },
+      { pricing: { pricing_type: 'one_time' } }, { pricing: 'one_time' },
+      { buyer_approval_required: undefined }, { buyer_approval_required: 'false' }, { buyer_approval_required: null },
+      { approval_required: false },
+      { free: true }, { free: undefined }, { is_accessible_for_free: undefined }, { is_accessible_for_free: 'false' },
+      { license_status: null }, { license_status: 'unbound' },
+      { purchase_hold_reason: undefined }, { purchase_hold_reason: '' }, { purchasable: 'true' },
+      { is_test: true }, { is_test: 'false' }, { seller_is_test: true },
+    ];
+    for (const overrides of excluded) {
+      expect(enterpriseSettlementCandidate({ ...eligible, ...overrides } as unknown as EnterpriseSettlementCandidate, {})).toBe(false);
+    }
+    expect(enterpriseSettlementCandidate({ ...eligible, is_test: false } as EnterpriseSettlementCandidate, {})).toBe(true);
+    expect(enterpriseSettlementCandidate({ ...eligible, fulfillment_type: 'ai_queryable' }, {})).toBe(true);
+  });
+
   it('waits for auth hydration and the signed-in account before any lookup or control', async () => {
     Object.assign(mocks.state, { hydrated: false });
     const { container, rerender } = render(control());
@@ -206,6 +245,116 @@ describe('display gate', () => {
     mocks.getMyOrders.mockResolvedValue([{ listing_id: LISTING, status: 'cancelled' }, { listing_id: LISTING, status: 'refunded' }]);
     render(control());
     expect(await screen.findByRole('button', { name: ENTERPRISE_REQUEST_LABEL })).toBeTruthy();
+    expect(mocks.getListingOwnership).toHaveBeenCalledExactlyOnceWith(LISTING, { strict: true });
+    expect(mocks.getMyOrders).toHaveBeenCalledExactlyOnceWith({ limit: 100, offset: 0 });
+  });
+
+  const unrelatedPage = () => Array.from({ length: 100 }, () => ({ listing_id: OTHER_LISTING, status: 'completed' }));
+
+  it('reads every order page before offering a request', async () => {
+    mocks.getMyOrders.mockResolvedValueOnce(unrelatedPage()).mockResolvedValueOnce([{ listing_id: OTHER_LISTING, status: 'paid' }]);
+    render(control());
+    expect(await screen.findByRole('button', { name: ENTERPRISE_REQUEST_LABEL })).toBeTruthy();
+    expect(mocks.getMyOrders.mock.calls).toEqual([[{ limit: 100, offset: 0 }], [{ limit: 100, offset: 100 }]]);
+  });
+
+  it('fails closed for a blocking order on a later page', async () => {
+    mocks.getMyOrders.mockResolvedValueOnce(unrelatedPage()).mockResolvedValueOnce([{ listing_id: LISTING, status: 'completed' }]);
+    const { container } = render(control());
+    await waitFor(() => expect(mocks.getMyOrders).toHaveBeenCalledTimes(2));
+    await act(async () => {});
+    expect(container.innerHTML).toBe('');
+  });
+
+  it('fails closed when the order history exceeds the lookup bound', async () => {
+    mocks.getMyOrders.mockImplementation(async () => unrelatedPage());
+    const { container } = render(control());
+    await waitFor(() => expect(mocks.getMyOrders).toHaveBeenCalledTimes(20));
+    await act(async () => {});
+    expect(mocks.getMyOrders).toHaveBeenCalledTimes(20);
+    expect(container.innerHTML).toBe('');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['a missing listing id', [{ status: 'cancelled' }]],
+    ['a non-UUID listing id', [{ listing_id: 'listing-1', status: 'cancelled' }]],
+    ['a missing status', [{ listing_id: OTHER_LISTING }]],
+    ['a non-string status', [{ listing_id: OTHER_LISTING, status: 3 }]],
+    ['a non-array reply', { items: [] }],
+    ['an oversized page', [...Array.from({ length: 100 }, () => ({ listing_id: OTHER_LISTING, status: 'cancelled' })), { listing_id: OTHER_LISTING, status: 'cancelled' }]],
+  ])('fails closed for malformed order evidence (%s)', async (_name, reply) => {
+    mocks.getMyOrders.mockResolvedValue(reply);
+    const { container } = render(control());
+    await waitFor(() => expect(mocks.getMyOrders).toHaveBeenCalled());
+    await act(async () => {});
+    expect(container.innerHTML).toBe('');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['an empty object', {}], ['a string flag', { is_owner: 'false' }], ['a null flag', { is_owner: null }],
+    ['a numeric flag', { is_owner: 0 }], ['a null payload', null], ['an array payload', [false]],
+  ])('strict ownership rejects %s while default callers keep their contract', async (_name, data) => {
+    const { getListingOwnership } = await vi.importActual<typeof import('@/api/listings')>('@/api/listings');
+    mocks.apiGet.mockResolvedValue({ data });
+    await expect(getListingOwnership(LISTING, { strict: true })).rejects.toThrow('Malformed listing ownership response');
+    await expect(getListingOwnership(LISTING)).resolves.toBe(false);
+    expect(mocks.apiGet).toHaveBeenCalledWith(`/listings/${LISTING}/ownership`, { adapter: 'fetch', fetchOptions: { cache: 'no-store' } });
+  });
+
+  it('strict ownership returns only an explicit boolean', async () => {
+    const { getListingOwnership } = await vi.importActual<typeof import('@/api/listings')>('@/api/listings');
+    mocks.apiGet.mockResolvedValueOnce({ data: { is_owner: false } }).mockResolvedValueOnce({ data: { is_owner: true } });
+    await expect(getListingOwnership(LISTING, { strict: true })).resolves.toBe(false);
+    await expect(getListingOwnership(LISTING, { strict: true })).resolves.toBe(true);
+  });
+
+  it('hides the entry when the strict ownership lookup rejects a malformed reply', async () => {
+    mocks.getListingOwnership.mockRejectedValue(new Error('Malformed listing ownership response'));
+    const { container } = render(control());
+    await waitFor(() => expect(mocks.getListingOwnership).toHaveBeenCalledWith(LISTING, { strict: true }));
+    await act(async () => {});
+    expect(container.innerHTML).toBe('');
+    expect(mocks.getMyOrders).not.toHaveBeenCalled();
+  });
+});
+
+describe('server boundary', () => {
+  const read = (file: string) => readFileSync(file, 'utf8');
+  const resolveModule = (from: string, specifier: string) => {
+    const base = specifier.startsWith('@/') ? specifier.slice(2) : normalize(join(dirname(from), specifier));
+    return [`${base}.ts`, `${base}.tsx`, `${base}/index.ts`].find(candidate => existsSync(candidate));
+  };
+
+  it('lets the async page call the display gate only through a server-safe module with no client graph', async () => {
+    const page = read('app/listings/[slug]/page.tsx');
+    const clientImports = [...page.matchAll(/^import\s+([^;\n]+?)\s+from\s+'@\/components\/EnterpriseSettlementRequest';$/gm)].map(match => match[1]);
+    expect(clientImports).toEqual(['EnterpriseSettlementRequest']);
+    expect(page).toMatch(/^import \{ enterpriseSettlementCandidate \} from '@\/lib\/enterprise-settlement';$/m);
+    expect(Object.keys(await import('@/components/EnterpriseSettlementRequest')).sort())
+      .toEqual(['ENTERPRISE_PREFERENCE_COPY', 'ENTERPRISE_REQUEST_LABEL', 'default']);
+
+    // Walk every runtime import reachable from the gate; type-only imports are erased.
+    const seen = new Set<string>();
+    const packages = new Set<string>();
+    const visit = (file: string) => {
+      if (seen.has(file)) return;
+      seen.add(file);
+      const source = read(file);
+      expect(source, file).not.toMatch(/^\s*['"]use client['"]/);
+      for (const [, typeOnly, specifier] of source.matchAll(/^(?:import|export)\s+(type\s+)?[^;]*?\s+from\s+'([^']+)';?$/gm)) {
+        if (typeOnly) continue;
+        if (!specifier.startsWith('.') && !specifier.startsWith('@/')) { packages.add(specifier); continue; }
+        const target = resolveModule(file, specifier);
+        expect(target, `${file} -> ${specifier}`).toBeDefined();
+        visit(target!);
+      }
+    };
+    visit('lib/enterprise-settlement.ts');
+    expect(packages).toEqual(new Set());
+    expect([...seen].filter(file => /^(components|store|api|hooks)\//.test(file))).toEqual([]);
+    expect(seen.has('lib/enterprise-settlement.ts') && seen.has('lib/listingAvailability.ts') && seen.has('lib/generatedSample.ts')).toBe(true);
   });
 });
 
@@ -471,6 +620,31 @@ describe('uncertain, stale and definitive outcomes', () => {
     expect(sessionStorage.getItem(storageKey())).not.toBeNull();
   });
 
+  it('keeps an idempotency conflict terminal across remount and reload without re-enabling retry', async () => {
+    server.get.push(json(200, REVIEW));
+    server.post.push(json(409, { detail: 'idempotency_conflict' }));
+    const first = render(control());
+    await confirm();
+    await screen.findByText(/nothing new was sent/);
+    const key = postKey(0);
+    expect(JSON.parse(sessionStorage.getItem(storageKey()) ?? 'null')).toEqual({ v: 1, listing_id: LISTING, idempotency_key: key,
+      rail: 'corporate_wire', review_revision: REVISION, currency: 'USD', price_cents: 1_234_567, state: 'conflict' });
+    expect(JSON.stringify(storedEntries())).not.toMatch(/native-session|example\.test|Bearer|ESR-/);
+    first.unmount();
+
+    for (let reload = 0; reload < 2; reload += 1) {
+      const view = render(control());
+      expect((await screen.findByRole('alert')).textContent).toContain('nothing new was sent');
+      expect(screen.getByText('Corporate wire · $12,345.67 USD')).toBeTruthy();
+      expect(screen.queryByRole('button')).toBeNull();
+      expect(screen.getByRole('link', { name: 'contact support' }).getAttribute('href')).toBe('/support');
+      view.unmount();
+    }
+    expect(calls('POST')).toHaveLength(1);
+    expect(calls('GET')).toHaveLength(1);
+    expect(JSON.parse(sessionStorage.getItem(storageKey()) ?? 'null')?.state).toBe('conflict');
+  });
+
   it('uses a fresh key for a separate confirmed intent after a receipt', async () => {
     server.get.push(json(200, REVIEW));
     server.post.push(json(201, RECEIPT));
@@ -508,6 +682,8 @@ describe('account and listing scope', () => {
     await waitFor(() => expect(calls('POST')).toHaveLength(1));
     expect(sessionStorage.getItem(storageKey())).not.toBeNull();
     signIn(OTHER_BUYER, 'other-session');
+    // The real auth subscriber runs this on the identity change (covered under 'auth lifecycle').
+    retireEnterpriseAttempts(null, OTHER_BUYER);
     rerender(control());
     await act(async () => post.resolve(201, RECEIPT));
     expect(screen.queryByText('Request received')).toBeNull();
@@ -530,33 +706,183 @@ describe('account and listing scope', () => {
   });
 
   it('clears attempts on logout and never restores them for another account', async () => {
-    sessionStorage.setItem(storageKey(), JSON.stringify({ v: 1, listing_id: LISTING, idempotency_key: '3f0e0d0c-0b0a-4908-8706-050403020100',
-      rail: 'corporate_wire', review_revision: REVISION, currency: 'USD', price_cents: 1_234_567 }));
+    sessionStorage.setItem(storageKey(), JSON.stringify(storedAttempt()));
     const { rerender } = render(control());
     expect(await screen.findByText('Corporate wire · $12,345.67 USD')).toBeTruthy();
     Object.assign(mocks.state, { user: null, token: null, isAuthenticated: false });
+    // Explicit logout clears through the auth lifecycle (covered under 'auth lifecycle').
+    clearEnterpriseAttempts();
     rerender(control());
     await act(async () => {});
     expect(sessionStorage.length).toBe(0);
     expect(screen.getByRole('button', { name: ENTERPRISE_REQUEST_LABEL })).toBeTruthy();
+    signIn(OTHER_BUYER, 'other-session');
+    rerender(control());
+    expect(await screen.findByRole('button', { name: ENTERPRISE_REQUEST_LABEL })).toBeTruthy();
+    expect(screen.queryByText(/Corporate wire ·/)).toBeNull();
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it('drops another account’s stored attempt on a signed-in mount and shows a fresh entry', async () => {
-    sessionStorage.setItem(storageKey(LISTING, OTHER_BUYER), JSON.stringify({ v: 1, listing_id: LISTING,
-      idempotency_key: '3f0e0d0c-0b0a-4908-8706-050403020100', rail: 'escrow_com', review_revision: REVISION, currency: 'USD', price_cents: 1_234_567 }));
+  it('never shows another account’s stored attempt and drops it when this account signs in', async () => {
+    sessionStorage.setItem(storageKey(LISTING, OTHER_BUYER), JSON.stringify(storedAttempt({ rail: 'escrow_com' })));
     render(control());
     expect(await screen.findByRole('button', { name: ENTERPRISE_REQUEST_LABEL })).toBeTruthy();
     expect(screen.queryByText(/Escrow\.com ·/)).toBeNull();
+    retireEnterpriseAttempts(null, BUYER);
     expect(sessionStorage.length).toBe(0);
   });
+});
 
-  it('discards a tampered stored attempt instead of submitting it', async () => {
-    sessionStorage.setItem(storageKey(), JSON.stringify({ v: 1, listing_id: LISTING, idempotency_key: 'not-a-key',
-      rail: 'corporate_wire', review_revision: REVISION, currency: 'USD', price_cents: 1_234_567, email: 'x@example.test' }));
+describe('uncertain stored intent fails closed', () => {
+  const UNCERTAIN = 'We can\'t confirm whether this tab holds an earlier request for this listing, so nothing new can be sent from here.';
+
+  async function expectSupportOnly() {
+    expect((await screen.findByRole('alert')).textContent).toBe(UNCERTAIN);
+    expect(screen.queryByRole('button')).toBeNull();
+    expect(screen.queryByRole('form')).toBeNull();
+    expect(screen.getByRole('link', { name: 'contact support' }).getAttribute('href')).toBe('/support');
+  }
+
+  it.each([
+    ['a tampered key with a contact field', JSON.stringify({ ...storedAttempt(), idempotency_key: 'not-a-key', email: 'x@example.test' })],
+    ['an unknown version', JSON.stringify({ ...storedAttempt(), v: 2 })],
+    ['an unknown terminal state', JSON.stringify({ ...storedAttempt(), state: 'closed' })],
+    ['another listing’s attempt', JSON.stringify(storedAttempt({ listing_id: OTHER_LISTING }))],
+    ['unparseable JSON', '{"v":1,'],
+  ])('keeps %s and offers support instead of a new request', async (_name, raw) => {
+    sessionStorage.setItem(storageKey(), raw);
     render(control());
-    expect(await screen.findByRole('button', { name: ENTERPRISE_REQUEST_LABEL })).toBeTruthy();
-    expect(sessionStorage.length).toBe(0);
+    await expectSupportOnly();
+    await act(async () => {});
+    expect(sessionStorage.getItem(storageKey())).toBe(raw);
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('treats an unreadable slot as uncertain without removing or overwriting it', async () => {
+    const getItem = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => { throw new Error('denied'); });
+    const setItem = vi.spyOn(Storage.prototype, 'setItem');
+    const removeItem = vi.spyOn(Storage.prototype, 'removeItem');
+    render(control());
+    await expectSupportOnly();
+    expect(setItem).not.toHaveBeenCalled();
+    expect(removeItem).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+    getItem.mockRestore();
+  });
+
+  it('refuses to persist or send a confirmation when the slot becomes unreadable after review', async () => {
+    server.get.push(json(200, REVIEW));
+    render(control());
+    const form = await openReview();
+    fireEvent.click(within(form).getByLabelText('Corporate wire'));
+    const getItem = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => { throw new Error('transient'); });
+    const setItem = vi.spyOn(Storage.prototype, 'setItem');
+    fireEvent.click(within(form).getByRole('button', { name: 'Submit request' }));
+    await expectSupportOnly();
+    expect(setItem).not.toHaveBeenCalled();
+    expect(calls('POST')).toHaveLength(0);
+    getItem.mockRestore();
+  });
+
+  it('never overwrites an attempt that appeared after review', async () => {
+    server.get.push(json(200, REVIEW));
+    render(control());
+    const form = await openReview();
+    const existing = JSON.stringify(storedAttempt({ rail: 'escrow_com' }));
+    sessionStorage.setItem(storageKey(), existing);
+    fireEvent.click(within(form).getByLabelText('Corporate wire'));
+    fireEvent.click(within(form).getByRole('button', { name: 'Submit request' }));
+    expect(await screen.findByText('Escrow.com · $12,345.67 USD')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Retry the same request' })).toBeTruthy();
+    expect(sessionStorage.getItem(storageKey())).toBe(existing);
+    expect(calls('POST')).toHaveLength(0);
+  });
+
+  it.each([
+    ['unreadable', () => sessionStorage.setItem(storageKey(), 'garbage')],
+    ['missing', () => sessionStorage.removeItem(storageKey())],
+  ])('stops a retry when the stored attempt became %s', async (_name, corrupt) => {
+    server.get.push(json(200, REVIEW));
+    server.post.push(networkError);
+    render(control());
+    await confirm();
+    await screen.findByRole('button', { name: 'Retry the same request' });
+    corrupt();
+    const before = sessionStorage.getItem(storageKey());
+    fireEvent.click(screen.getByRole('button', { name: 'Retry the same request' }));
+    await expectSupportOnly();
+    expect(calls('POST')).toHaveLength(1);
+    expect(sessionStorage.getItem(storageKey())).toBe(before);
+  });
+
+  it('removes a stored attempt after its receipt only while the slot still holds that exact attempt', async () => {
+    const post = held();
+    server.get.push(json(200, REVIEW));
+    server.post.push(post.reply);
+    render(control());
+    await confirm();
+    await waitFor(() => expect(calls('POST')).toHaveLength(1));
+    const replacement = JSON.stringify(storedAttempt({ rail: 'escrow_com' }));
+    sessionStorage.setItem(storageKey(), replacement);
+    await act(async () => post.resolve(201, RECEIPT));
+    expect(await screen.findByText('Request received')).toBeTruthy();
+    expect(sessionStorage.getItem(storageKey())).toBe(replacement);
+  });
+});
+
+describe('auth lifecycle', () => {
+  const seed = () => {
+    sessionStorage.setItem(storageKey(LISTING, BUYER), JSON.stringify(storedAttempt()));
+    sessionStorage.setItem(storageKey(OTHER_LISTING, BUYER), JSON.stringify(storedAttempt({ listing_id: OTHER_LISTING })));
+    sessionStorage.setItem(storageKey(LISTING, OTHER_BUYER), JSON.stringify(storedAttempt()));
+  };
+  const ours = () => storedEntries().map(([key]) => key).filter(key => key?.startsWith(ENTERPRISE_STORAGE_PREFIX)).sort();
+  const realStore = async () => {
+    const { useAuthStore } = await vi.importActual<typeof import('@/store/auth')>('@/store/auth');
+    useAuthStore.setState({ user: null, token: null, isAuthenticated: false, hydrated: true, isLoading: false, pendingTwoFactor: null });
+    sessionStorage.clear();
+    return useAuthStore;
+  };
+  const account = (id: string) => ({ id, email: 'buyer@example.test' }) as unknown as User;
+
+  it('keeps the same account’s attempts through hydration, refresh and re-authentication after expiry', async () => {
+    const store = await realStore();
+    seed();
+    store.setState({ token: TOKEN, user: null, isAuthenticated: true });
+    store.setState({ user: account(BUYER) });
+    expect(ours()).toEqual([storageKey(LISTING, BUYER), storageKey(OTHER_LISTING, BUYER)].sort());
+    store.setState({ token: 'rotated-session' });
+    // Expiry clears the session without logout; the same account can sign back in and retry.
+    store.setState({ token: null, user: null, isAuthenticated: false });
+    store.setState({ token: 'renewed-session', user: account(BUYER), isAuthenticated: true });
+    expect(ours()).toEqual([storageKey(LISTING, BUYER), storageKey(OTHER_LISTING, BUYER)].sort());
+  });
+
+  it('clears every attempt on logout even with no listing mounted', async () => {
+    const store = await realStore();
+    store.setState({ token: TOKEN, user: account(BUYER), isAuthenticated: true });
+    seed();
+    await store.getState().logout();
+    expect(ours()).toEqual([]);
+    expect(store.getState().token).toBeNull();
+  });
+
+  it('drops the previous account’s attempts on an account switch', async () => {
+    const store = await realStore();
+    store.setState({ token: TOKEN, user: account(BUYER), isAuthenticated: true });
+    seed();
+    store.setState({ token: 'other-session', user: null });
+    store.setState({ user: account(OTHER_BUYER) });
+    expect(ours()).toEqual([storageKey(LISTING, OTHER_BUYER)]);
+  });
+
+  it('reads and clears nothing while the switch is off', async () => {
+    const store = await realStore();
+    vi.stubEnv(FLAG, 'false');
+    seed();
+    const before = ours();
+    store.setState({ token: TOKEN, user: account(OTHER_BUYER), isAuthenticated: true });
+    await store.getState().logout();
+    expect(ours()).toEqual(before);
   });
 });
