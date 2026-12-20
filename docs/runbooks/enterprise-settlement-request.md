@@ -26,7 +26,9 @@ hidden panel or purchase hold), plus the production public listing shape:
 `purchasable: true`, `purchase_hold_reason: null`, `buyer_approval_required: false`,
 `is_accessible_for_free: false`, `free: false`, `license_status` absent (licences
 off) or `bound`, a verifiable licence, numeric `one_time` pricing (currency absent
-or `USD`) of at least $10,000.00 in whole cents, `file_download` or `ai_queryable`
+or `USD`) of at least $10,000.00 in whole cents (an exact cent round-trip, so a
+valid high price such as $134,217,728.02 passes up to $9,999,999,999.99 and a
+genuine sub-cent amount fails), `file_download` or `ai_queryable`
 fulfilment (the only types the backend admits), no covered (`public_fields`),
 generated-sample or reference projection, no test marker if one is present and no
 synthetic harness traffic. Missing or malformed evidence hides the control. The
@@ -59,9 +61,19 @@ must review and confirm again; nothing is submitted automatically.
 Signed-in viewers are never sent to `/login` (it would return them without
 re-authentication). Recovery uses the existing `refreshAuth` session recovery,
 unchanged; it counts only when it issues a new token for the same account under an
-unchanged page-session owner. A terminal refresh refusal is cleared by the shared
-refresh as before, which returns the listing signed out with the attempt kept for
-that account.
+unchanged page-session owner. A terminal refresh refusal (`401`/`403` from
+`/auth/refresh`) is cleared by the shared refresh as before (`api/client.ts`),
+whose full-page sign-in redirect keeps a listing-local return for this control
+only: while the control awaits its own refresh it holds `/listings/{slug}`
+(`lib/enterprise-settlement-login-return.ts`), and the shared redirect goes to
+`/login?redirect=%2Flistings%2F{slug}` only when the refused flight has the same
+page-session owner and that exact listing path is still the current page. Only the
+validated path is carried: no query, hash, key, attempt or token. Every other
+caller, a stale owner or route, an invalid path and the switch off keep the
+default bare `/login`. Owner and single-flight semantics are unchanged. After
+sign-in, the same account sees its kept attempt with **Retry the same request**
+(same key, nothing sent until chosen); a review needs a fresh explicit
+confirmation. Another account's sign-in or a logout clears the attempt.
 
 - Review `401`: one bounded refresh, then the `GET` is repeated once. If that does
   not succeed, the buyer gets **Try again** and support.
@@ -111,23 +123,37 @@ record, shows support only and offers neither retry nor a new request. Unreadabl
 storage proves no attempt, so it is shown only to a viewer who would otherwise see
 the new-request entry. It is never shown to the seller or a buyer with an order.
 
+After a receipt or a definitive stale response (`listing_changed`,
+`listing_ineligible`, first-send `422`), the permission and then the record are
+removed. If a removal is refused but storage still writes, the exact permission is
+overwritten with a non-key marker and the exact record with a `state: settled`
+marker (a conflict uses `state: conflict`); either ends retry durably, so a reload
+shows support only with no retry or new request. A replacement entry is never
+removed or overwritten. Logout clears each key separately: one refused key does not
+stop the others, and a refused retry permission is withdrawn by overwrite.
+
 This document also remembers conflicts and attempts it could not remove, so a
-remount shows support even when storage refuses the write. Residual: if storage
-refuses every mutation (setItem and removeItem), a reload can offer **Retry the
-same request** again after a conflict. The server answers the same key with the
-same `409 idempotency_conflict` and creates no intake.
+remount shows support even when storage refuses the write. Residual (genuine
+total refusal only): if storage refuses every mutation (setItem and removeItem)
+while reads work, a reload can offer **Retry the same request** again. For a
+conflict the server answers the same key with the same `409
+idempotency_conflict`; for a receipt it replays the receipt; for a stale response
+it re-evaluates the same immutable attempt, which is refused again unless the
+listing has returned to that exact reviewed snapshot (then the buyer's original
+confirmed intent is recorded once). None creates a replacement intent.
 
 | Outcome | Attempt | Buyer action |
 | --- | --- | --- |
 | Valid receipt | Cleared | None |
-| Valid receipt, removal refused | Kept, support only | Receipt shown with a note; support confirms |
+| Valid receipt, removal refused | Kept; permission withdrawn and/or marked `state: settled`; support only | Receipt shown with a note; support confirms |
 | Network loss, timeout, malformed `2xx`, unexpected status | Kept | Retry the same key or contact support |
 | `429`, `503`, `404` (shutdown/visibility) | Kept | Retry the same key or contact support |
 | `401` | Kept | **Restore session**, then explicit same-key retry |
+| Terminal refresh refusal | Kept for the same account | Sign in via the listing-local return, then explicit same-key retry |
 | `403` | Kept | Support, or retry the same key |
 | Owner change while submitting | Kept | Explicit same-key retry (after one refresh) or support |
 | `409 idempotency_conflict` | Kept; marked `state: conflict` and/or permission removed | Contact support; terminal across remount and reload (see residual), no retry or new submission |
-| `409 listing_changed` / `listing_ineligible` | Cleared (if removal is refused: kept, support only) | Fresh review, new confirmation, new key |
+| `409 listing_changed` / `listing_ineligible` | Cleared (if removal is refused: kept, permission withdrawn and/or marked `state: settled`, support only) | Fresh review, new confirmation, new key |
 | `422` on a first send / on a retry | Cleared / Kept | Fresh review / retry or support |
 | Unreadable, malformed, vanished or replaced record, or no retry permission | Kept as found | Contact support; no retry or new submission |
 
@@ -148,3 +174,13 @@ rtk proxy env NODE_OPTIONS=--no-experimental-webstorage npx vitest run \
   'app/listings/[slug]/page.test.tsx' 'app/listings/[slug]/usdc-request.test.tsx' \
   components/ListingPurchasePanel.test.tsx
 ```
+
+jsdom cannot perform a full-page navigation, so the tests observe the sign-in
+target through `loginNavigation` and resume it with the existing
+`resumeAuthContinuation`. Before enabling, verify in real Chrome (bundled headless
+or a staging profile, never production data): a terminal refresh refusal on review
+and on submit lands on `/login?redirect=%2Flistings%2F{slug}` and returns to the
+same listing with the kept attempt and no automatic `POST`; owner changes (sign-in
+or logout in another tab), Back/Forward and BFCache restore, and tab focus/refocus
+end spinners and keep the attempt for an explicit retry; another account sees no
+earlier attempt.

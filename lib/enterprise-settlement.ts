@@ -64,6 +64,17 @@ export function enterpriseSettlementCandidate(
   const pricing = listing.pricing;
   if (!pricing || typeof pricing !== 'object' || pricing.pricing_type !== 'one_time'
       || (pricing.currency !== undefined && pricing.currency !== 'USD') || typeof pricing.price !== 'number') return false;
-  const cents = pricing.price * 100;
-  return Number.isFinite(cents) && Math.abs(cents - Math.round(cents)) < 1e-6 && isEnterpriseSettlementCents(Math.round(cents));
+  return enterpriseSettlementPriceCents(pricing.price) !== null;
+}
+
+/**
+ * Whole USD cents for a decimal dollar price, or null. The cent round-trip is
+ * exact for every whole-cent price in range (a fixed tolerance is not: binary
+ * multiplication error grows with the amount, e.g. 134217728.02), and refuses a
+ * genuine sub-cent amount, a nonfinite value and anything outside the bounds.
+ */
+export function enterpriseSettlementPriceCents(price: unknown): number | null {
+  if (typeof price !== 'number' || !Number.isFinite(price)) return null;
+  const cents = Math.round(price * 100);
+  return cents / 100 === price && isEnterpriseSettlementCents(cents) ? cents : null;
 }

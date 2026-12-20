@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import React from 'react';
 import { createHash } from 'node:crypto';
+import axios, { AxiosError } from 'axios';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, normalize } from 'node:path';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
@@ -9,11 +10,15 @@ import EnterpriseSettlementRequest, {
   ENTERPRISE_PREFERENCE_COPY, ENTERPRISE_REQUEST_LABEL,
 } from '@/components/EnterpriseSettlementRequest';
 import {
-  ENTERPRISE_STORAGE_PREFIX, enterpriseSettlementCandidate, type EnterpriseSettlementCandidate,
+  ENTERPRISE_STORAGE_PREFIX, enterpriseSettlementCandidate, enterpriseSettlementPriceCents, type EnterpriseSettlementCandidate,
 } from '@/lib/enterprise-settlement';
-import { clearEnterpriseAttempts, retireEnterpriseAttempts } from '@/lib/enterprise-settlement-attempts';
+import {
+  clearEnterpriseAttempts, readEnterpriseAttempt, retireEnterpriseAttempts,
+} from '@/lib/enterprise-settlement-attempts';
+import { holdListingLoginReturn, loginNavigation } from '@/lib/enterprise-settlement-login-return';
+import { resumeAuthContinuation } from '@/lib/aim-data-continuation';
 import ListingPurchasePanel from '@/components/ListingPurchasePanel';
-import { advanceAuthSessionOwner } from '@/lib/auth-session-owner';
+import { advanceAuthSessionOwner, authSessionOwner } from '@/lib/auth-session-owner';
 import type { ListingVersion, User } from '@/types';
 
 type AuthState = {
@@ -28,7 +33,10 @@ const mocks = vi.hoisted(() => ({
 }));
 vi.mock('next/navigation', () => ({ useRouter: () => ({ push: mocks.push }) }));
 vi.mock('@/store/auth', () => ({
-  useAuthStore: Object.assign(() => mocks.state, { getState: () => mocks.state }),
+  // setState lets the real shared refresh (api/client) clear a refused session.
+  useAuthStore: Object.assign(() => mocks.state, {
+    getState: () => mocks.state, setState: (patch: Partial<AuthState>) => { Object.assign(mocks.state, patch); },
+  }),
   authSessionIdentity: (state: AuthState) => state.token ? state.user?.id ?? null : null,
 }));
 vi.mock('@/api/orders', () => ({ getMyOrders: mocks.getMyOrders }));
@@ -39,6 +47,10 @@ vi.mock('@/api/auth', () => ({ logout: mocks.authLogout }));
 vi.mock('@/components/BuyButton', () => ({
   default: (props: { versionId?: string }) => <button type="button" data-version={props.versionId ?? ''}>Buy</button>,
 }));
+
+// The real shared refresh, loaded once up front so it shares this file's module
+// instances (owner generation, listing return) with the control.
+const { refreshAccessToken } = await vi.importActual<typeof import('@/api/client')>('@/api/client');
 
 const FLAG = 'NEXT_PUBLIC_ENTERPRISE_SETTLEMENT_REQUESTS_ENABLED';
 const LISTING = 'a1b2c3d4-0000-4000-8000-000000000001';
@@ -203,6 +215,17 @@ describe('display gate', () => {
     expect(enterpriseSettlementCandidate(eligible, {})).toBe(true);
     expect(enterpriseSettlementCandidate({ ...eligible, pricing: { price: 12345.67, pricing_type: 'one_time', currency: 'USD' } }, {})).toBe(true);
     for (const price of [0, 9999.99, 9999.999, 10000.001, Number.NaN, Infinity, -10000, 1e13]) {
+      expect(enterpriseSettlementCandidate({ ...eligible, pricing: { price, pricing_type: 'one_time' } }, {})).toBe(false);
+    }
+    // Whole cents at any valid size, through the upper bound, by exact cent round-trip.
+    for (const [price, cents] of [[10000.01, 1_000_001], [134217728.02, 13_421_772_802], [21474836.47, 2_147_483_647],
+      [9999999999.99, 999_999_999_999]] as const) {
+      expect(enterpriseSettlementPriceCents(price)).toBe(cents);
+      expect(enterpriseSettlementCandidate({ ...eligible, pricing: { price, pricing_type: 'one_time' } }, {})).toBe(true);
+    }
+    // Genuine sub-cent amounts at every size, and anything above the bound.
+    for (const price of [10000.005, 134217728.025, 134217728.021, 9999999999.995, 10000000000, 10000000000.01]) {
+      expect(enterpriseSettlementPriceCents(price)).toBeNull();
       expect(enterpriseSettlementCandidate({ ...eligible, pricing: { price, pricing_type: 'one_time' } }, {})).toBe(false);
     }
     for (const pricing_type of ['subscription', 'both', 'free', '']) {
@@ -1054,6 +1077,73 @@ describe('persistence failures fail closed', () => {
     expect(calls('GET')).toHaveLength(1);
   });
 
+  it.each([
+    ['a committed receipt', json(201, RECEIPT), 'This tab couldn’t clear its saved copy of this request. If it appears again, support can confirm it was received.'],
+    ['listing_changed', json(409, { detail: 'listing_changed' }), 'This listing changed since you reviewed it. Nothing was recorded. This tab couldn’t clear the earlier attempt, so a new request can’t be started here.'],
+    ['listing_ineligible', json(409, { detail: 'listing_ineligible' }), "This listing isn't available for an Enterprise Wire / Escrow.com request right now."],
+  ])('ends retry durably after %s when removal is refused but storage still reads and writes', async (_name, outcome, message) => {
+    server.get.push(json(200, REVIEW));
+    server.post.push(outcome);
+    refuseStorage({ remove: () => true });
+    const view = render(control());
+    await confirm();
+    expect(await screen.findByText(message)).toBeTruthy();
+    expect(screen.queryByRole('button')).toBeNull();
+    const key = postKey(0);
+    // Storage itself records the end of retry: the exact permission is withdrawn
+    // and the exact record carries the settled marker. Nothing else was written.
+    expect(sessionStorage.getItem(permissionKey())).not.toBe(key);
+    expect(sessionStorage.getItem(permissionKey())).toBe('withdrawn');
+    expect(JSON.parse(sessionStorage.getItem(storageKey()) ?? 'null')).toEqual({ ...JSON.parse(storageAtPost[0] ?? 'null'), state: 'settled' });
+    expect(storedEntries()).toHaveLength(2);
+    // A reload loses this document's memory: a fresh module still finds support only.
+    vi.resetModules();
+    const fresh = await import('@/lib/enterprise-settlement-attempts');
+    expect(fresh.readEnterpriseAttempt(LISTING, BUYER)).toMatchObject({ kind: 'held', attempt: { idempotency_key: key } });
+    view.unmount();
+    render(control());
+    await expectHeldSupportOnly();
+    await act(async () => {});
+    expect(calls('POST')).toHaveLength(1);
+    expect(calls('GET')).toHaveLength(1);
+  });
+
+  it('never overwrites a replacement that appeared before a refused removal', async () => {
+    const post = held();
+    server.get.push(json(200, REVIEW));
+    server.post.push(post.reply);
+    render(control());
+    await confirm();
+    await waitFor(() => expect(calls('POST')).toHaveLength(1));
+    const replacement = storedAttempt({ idempotency_key: '4f0e0d0c-0b0a-4908-8706-050403020100', rail: 'escrow_com' });
+    sessionStorage.setItem(storageKey(), JSON.stringify(replacement));
+    sessionStorage.setItem(permissionKey(), replacement.idempotency_key);
+    refuseStorage({ remove: () => true });
+    await act(async () => post.resolve(201, RECEIPT));
+    expect(await screen.findByText('Request received')).toBeTruthy();
+    expect(sessionStorage.getItem(storageKey())).toBe(JSON.stringify(replacement));
+    expect(sessionStorage.getItem(permissionKey())).toBe(replacement.idempotency_key);
+  });
+
+  it('documents the total-refusal residual: only this document remembers a settled attempt', async () => {
+    server.get.push(json(200, REVIEW));
+    server.post.push(json(201, RECEIPT));
+    const view = render(control());
+    refuseStorage({ set: key => key.startsWith(ENTERPRISE_STORAGE_PREFIX) && calls('POST').length > 0, remove: () => true });
+    await confirm();
+    expect(await screen.findByText('Request received')).toBeTruthy();
+    const key = postKey(0);
+    expect(sessionStorage.getItem(permissionKey())).toBe(key);
+    view.unmount();
+    render(control());
+    await expectHeldSupportOnly();
+    // A reload would find the retryable pair; a same-key retry replays the receipt (no new intake).
+    vi.resetModules();
+    const fresh = await import('@/lib/enterprise-settlement-attempts');
+    expect(fresh.readEnterpriseAttempt(LISTING, BUYER).kind).toBe('pending');
+    expect(calls('POST')).toHaveLength(1);
+  });
+
   it('shows nothing to an excluded viewer when tab storage is unreadable', async () => {
     mocks.getListingOwnership.mockResolvedValue(true);
     vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => { throw new Error('denied'); });
@@ -1155,32 +1245,7 @@ describe('authenticated session refusal and recovery', () => {
     expect(JSON.parse(sessionStorage.getItem(storageKey()) ?? 'null')?.idempotency_key).toBe(postKey(0));
   });
 
-  it('returns to the listing signed out after a terminal refusal and restores the same account’s attempt without submitting', async () => {
-    server.get.push(json(200, REVIEW));
-    server.post.push(json(401, {}));
-    const { rerender } = render(control());
-    await confirm();
-    const key = postKey(0);
-    // The shared refresh clears a terminally refused session (a new owner, no identity).
-    mocks.refreshAuth.mockImplementation(async () => {
-      Object.assign(mocks.state, { user: null, token: null, isAuthenticated: false });
-      advanceAuthSessionOwner(false);
-      throw new Error('refresh refused');
-    });
-    // Find the button outside act so React can commit the pending phase it needs.
-    const restoreButton = await screen.findByRole('button', { name: 'Restore session' });
-    await act(async () => { fireEvent.click(restoreButton); });
-    rerender(control());
-    expect(await screen.findByRole('button', { name: ENTERPRISE_REQUEST_LABEL })).toBeTruthy();
-    expect(mocks.push).not.toHaveBeenCalled();
-    signIn();
-    rerender(control());
-    await waitFor(() => expect(screen.getByRole('status').textContent).toBe('Your earlier request on this listing hasn’t been confirmed yet. Retrying sends the same request and won’t create a duplicate.'));
-    await act(async () => {});
-    expect(calls('POST')).toHaveLength(1);
-    expect(JSON.parse(sessionStorage.getItem(storageKey()) ?? 'null')?.idempotency_key).toBe(key);
-    expect(sessionStorage.getItem(permissionKey())).toBe(key);
-  });
+  // Terminal refusal through the real shared refresh: 'terminal session refusal' below.
 
   it('answers a submission 403 with neutral support, keeps the attempt and offers no sign-in or refresh', async () => {
     server.get.push(json(200, REVIEW));
@@ -1312,6 +1377,20 @@ describe('auth lifecycle', () => {
     expect(store.getState().token).toBeNull();
   });
 
+  it('keeps clearing other keys on logout when one removal is refused and withdraws a refused retry permission', async () => {
+    const store = await realStore();
+    store.setState({ token: TOKEN, user: account(BUYER), isAuthenticated: true });
+    seed();
+    const key = storedAttempt().idempotency_key;
+    sessionStorage.setItem(permissionKey(LISTING, BUYER), key);
+    sessionStorage.setItem(permissionKey(OTHER_LISTING, BUYER), key);
+    refuseStorage({ remove: entry => entry === storageKey(LISTING, BUYER) || entry === permissionKey(LISTING, BUYER) });
+    await store.getState().logout();
+    expect(ours()).toEqual([permissionKey(LISTING, BUYER), storageKey(LISTING, BUYER)].sort());
+    expect(sessionStorage.getItem(permissionKey(LISTING, BUYER))).toBe('withdrawn');
+    expect(readEnterpriseAttempt(LISTING, BUYER)).toMatchObject({ kind: 'held' });
+  });
+
   it('drops the previous account’s attempts on an account switch', async () => {
     const store = await realStore();
     store.setState({ token: TOKEN, user: account(BUYER), isAuthenticated: true });
@@ -1329,5 +1408,159 @@ describe('auth lifecycle', () => {
     store.setState({ token: TOKEN, user: account(OTHER_BUYER), isAuthenticated: true });
     await store.getState().logout();
     expect(ours()).toEqual(before);
+  });
+});
+
+describe('terminal session refusal', () => {
+  const LISTING_PATH = '/listings/enterprise-dataset';
+  const LISTING_LOGIN = `/login?redirect=${encodeURIComponent(LISTING_PATH)}`;
+  const RESTORED = 'Your earlier request on this listing hasn’t been confirmed yet. Retrying sends the same request and won’t create a duplicate.';
+  const refusal = () => new AxiosError('refused', 'ERR_BAD_REQUEST', undefined, undefined,
+    { status: 401, statusText: 'Unauthorized', headers: {}, config: {}, data: {} } as never);
+  const navigations = () => vi.mocked(loginNavigation.assign).mock.calls.map(([target]) => target);
+
+  /** The real refresh endpoint terminally refuses the session once `refuse` runs. */
+  function refusingRefresh() {
+    let refuse!: () => void;
+    const pending = new Promise<never>((_, reject) => { refuse = () => reject(refusal()); });
+    pending.catch(() => {});
+    vi.spyOn(axios, 'post').mockReturnValue(pending);
+    return { refuse: () => act(async () => { refuse(); }) };
+  }
+
+  beforeEach(() => {
+    window.history.replaceState(null, '', LISTING_PATH);
+    vi.spyOn(loginNavigation, 'assign').mockImplementation(() => {});
+    // The store's refreshAuth delegates to the real shared single-flight refresh,
+    // which clears a refused session and performs the sign-in redirect.
+    mocks.refreshAuth.mockImplementation(async () => { await refreshAccessToken(mocks.state.token); });
+  });
+
+  afterEach(() => { window.history.replaceState(null, '', '/'); });
+
+  it('returns a refused submission recovery to this listing and restores the same account’s attempt only for an explicit retry', async () => {
+    server.get.push(json(200, REVIEW));
+    server.post.push(json(401, {}));
+    const view = render(control());
+    await confirm();
+    const key = postKey(0);
+    const body = postBody(0);
+    const refresh = refusingRefresh();
+    // Find the button outside act so React can commit the pending phase it needs.
+    const restoreButton = await screen.findByRole('button', { name: 'Restore session' });
+    await act(async () => { fireEvent.click(restoreButton); });
+    await refresh.refuse();
+    await waitFor(() => expect(navigations()).toEqual([LISTING_LOGIN]));
+    // The shared refresh cleared the refused session; no client-side push.
+    expect(mocks.state).toMatchObject({ user: null, token: null, isAuthenticated: false });
+    expect(mocks.push).not.toHaveBeenCalled();
+    // Sign-in resumes on this listing: only its path, no query, hash, key or token.
+    const redirect = new URL(LISTING_LOGIN, 'https://ai.market').searchParams.get('redirect');
+    expect(redirect).toBe(LISTING_PATH);
+    expect(resumeAuthContinuation(redirect, '/listings')).toBe(LISTING_PATH);
+    expect(LISTING_LOGIN).not.toContain(key);
+
+    // The listing loads again after the same account signs in.
+    view.unmount();
+    signIn(BUYER, 'signed-in-again');
+    render(control());
+    await waitFor(() => expect(screen.getByRole('status').textContent).toBe(RESTORED));
+    expect(screen.getByText('Corporate wire · $12,345.67 USD')).toBeTruthy();
+    await act(async () => {});
+    expect(calls('POST')).toHaveLength(1);
+    expect(sessionStorage.getItem(permissionKey())).toBe(key);
+    server.post.push(json(200, RECEIPT));
+    fireEvent.click(screen.getByRole('button', { name: 'Retry the same request' }));
+    expect(await screen.findByText('Request received')).toBeTruthy();
+    expect(postKey(1)).toBe(key);
+    expect(postBody(1)).toEqual(body);
+    expect(calls('POST')[1][1].headers).toMatchObject({ Authorization: 'Bearer signed-in-again' });
+    expect(calls('POST')).toHaveLength(2);
+  });
+
+  it('returns a refused review recovery to this listing and needs a fresh explicit confirmation', async () => {
+    server.get.push(json(401, {}));
+    const view = render(control());
+    const refresh = refusingRefresh();
+    fireEvent.click(await screen.findByRole('button', { name: ENTERPRISE_REQUEST_LABEL }));
+    await waitFor(() => expect(mocks.refreshAuth).toHaveBeenCalledTimes(1));
+    await refresh.refuse();
+    await waitFor(() => expect(navigations()).toEqual([LISTING_LOGIN]));
+    view.unmount();
+    signIn();
+    render(control());
+    expect(await screen.findByRole('button', { name: ENTERPRISE_REQUEST_LABEL })).toBeTruthy();
+    expect(screen.queryByRole('form')).toBeNull();
+    await act(async () => {});
+    expect(calls('GET')).toHaveLength(1);
+    expect(calls('POST')).toHaveLength(0);
+    expect(sessionStorage.getItem(storageKey())).toBeNull();
+  });
+
+  it.each([
+    ['another account signs in', () => { retireEnterpriseAttempts(null, OTHER_BUYER); signIn(OTHER_BUYER, 'other-session'); }],
+    ['the buyer logs out', () => { clearEnterpriseAttempts(); signIn(); }],
+  ])('drops the kept attempt when %s after the listing return', async (_name, next) => {
+    server.get.push(json(200, REVIEW));
+    server.post.push(json(401, {}));
+    const view = render(control());
+    await confirm();
+    const refresh = refusingRefresh();
+    const restoreButton = await screen.findByRole('button', { name: 'Restore session' });
+    await act(async () => { fireEvent.click(restoreButton); });
+    await refresh.refuse();
+    await waitFor(() => expect(navigations()).toEqual([LISTING_LOGIN]));
+    view.unmount();
+    next();
+    render(control());
+    expect(await screen.findByRole('button', { name: ENTERPRISE_REQUEST_LABEL })).toBeTruthy();
+    expect(screen.queryByText(/Corporate wire ·/)).toBeNull();
+    await act(async () => {});
+    expect(sessionStorage.getItem(storageKey())).toBeNull();
+    expect(sessionStorage.getItem(permissionKey())).toBeNull();
+    expect(calls('POST')).toHaveLength(1);
+  });
+
+  it('falls back to bare sign-in when the listing is no longer the current page', async () => {
+    server.get.push(json(200, REVIEW));
+    server.post.push(json(401, {}));
+    render(control());
+    await confirm();
+    const refresh = refusingRefresh();
+    const restoreButton = await screen.findByRole('button', { name: 'Restore session' });
+    await act(async () => { fireEvent.click(restoreButton); });
+    window.history.replaceState(null, '', '/listings/another-dataset');
+    await refresh.refuse();
+    await waitFor(() => expect(navigations()).toEqual(['/login']));
+    expect(calls('POST')).toHaveLength(1);
+  });
+
+  it('keeps bare sign-in for unrelated callers, a stale owner or route, decorated paths and the switch off', async () => {
+    vi.spyOn(axios, 'post').mockRejectedValue(refusal());
+    // Any other caller of the shared refresh on this page, after a fresh sign-in.
+    const unrelated = async () => { signIn(); await expect(refreshAccessToken(TOKEN)).rejects.toBeTruthy(); };
+    const holding = async (path: string, change?: () => void) => {
+      const release = holdListingLoginReturn(path, authSessionOwner());
+      change?.();
+      await unrelated();
+      release();
+    };
+    await unrelated();
+    await holding(LISTING_PATH, () => advanceAuthSessionOwner(false));
+    await holding(LISTING_PATH, () => window.history.replaceState(null, '', '/listings/another-dataset'));
+    window.history.replaceState(null, '', LISTING_PATH);
+    for (const path of [`${LISTING_PATH}?version=1`, `${LISTING_PATH}#key`, `https://evil.test${LISTING_PATH}`, '/dashboard', `${LISTING_PATH}/x`]) {
+      await holding(path);
+    }
+    vi.stubEnv(FLAG, 'false');
+    await holding(LISTING_PATH);
+    expect(navigations()).toEqual(Array(9).fill('/login'));
+    // Control: the same owner on the exact listing page.
+    vi.stubEnv(FLAG, 'true');
+    await holding(LISTING_PATH);
+    expect(navigations().at(-1)).toBe(LISTING_LOGIN);
+    // A released return is gone.
+    await unrelated();
+    expect(navigations().at(-1)).toBe('/login');
   });
 });

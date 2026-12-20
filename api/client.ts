@@ -5,6 +5,7 @@ import { useAuthStore } from '@/store/auth';
 import { authSessionOwner, advanceAuthSessionOwner, assertAuthSessionOwner, isAuthSessionOwner } from '@/lib/auth-session-owner';
 import { sessionCsrf } from '@/lib/session-csrf';
 import { PENDING_ACTION_CONTINUATION } from '@/lib/redirect';
+import { loginNavigation, loginRedirectTarget } from '@/lib/enterprise-settlement-login-return';
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000';
 
@@ -151,7 +152,7 @@ function isRefreshErrorStatus(error: unknown, statuses: readonly number[]): bool
   return axios.isAxiosError(error) && statuses.includes(error.response?.status ?? 0);
 }
 
-function redirectToLogin(): void {
+function redirectToLogin(owner: number): void {
   if (typeof window !== 'undefined') {
     const { pathname, search, hash } = window.location;
     if (pathname === '/login') return;
@@ -163,7 +164,9 @@ function redirectToLogin(): void {
     // Confirmation owns API admission: a flag-off 404 must stay inert, and an
     // enabled request offers login with its validated continuation intact.
     if (PENDING_ACTION_CONTINUATION.test(pathname + search + hash)) return;
-    window.location.href = '/login';
+    // Bare /login unless the refused flight's own owner holds a listing-local
+    // return for this exact page (Enterprise Wire / Escrow.com only).
+    loginNavigation.assign(loginRedirectTarget(owner, pathname));
   }
 }
 
@@ -235,7 +238,7 @@ export function refreshAccessToken(previousToken?: string | null): Promise<strin
       if (isAuthSessionOwner(owner) && isRefreshErrorStatus(error, [401, 403])) {
         const hadSession = useAuthStore.getState().isAuthenticated;
         const clearedOwner = clearAuthState();
-        if (hadSession && isAuthSessionOwner(clearedOwner)) redirectToLogin();
+        if (hadSession && isAuthSessionOwner(clearedOwner)) redirectToLogin(owner);
       }
       throw error;
     }));

@@ -14,6 +14,7 @@ import { formatPrice } from '@/lib/format';
 import {
   ENTERPRISE_IDEMPOTENCY_KEY, ENTERPRISE_LISTING_ID, enterpriseSettlementRequestsEnabled,
 } from '@/lib/enterprise-settlement';
+import { holdListingLoginReturn } from '@/lib/enterprise-settlement-login-return';
 import {
   readEnterpriseAttempt, revokeEnterpriseAttempt, sameEnterpriseAttempt, settleEnterpriseAttempt,
   writeNewEnterpriseAttempt, type StoredEnterpriseAttempt,
@@ -139,6 +140,7 @@ function RequestControl({ listingId, slug, userId }: Props & { userId?: string }
   // owner change until this account is re-established by a refresh.
   const owner = useRef<number | null>(authSessionOwner());
   const epoch = useRef(0);
+  const listingPath = `/listings/${encodeURIComponent(slug)}`;
 
   useEffect(() => {
     // Mounted only with the switch on. Owner changes (sign-in, logout, BFCache
@@ -215,12 +217,15 @@ function RequestControl({ listingId, slug, userId }: Props & { userId?: string }
    * One refresh through the existing session recovery (`refreshAuth`). It counts
    * only when it issues a new token for this account under an unchanged owner;
    * a superseded, skipped or failed refresh grants nothing. A terminal refusal
-   * is cleared by the shared refresh, which remounts this control signed out.
+   * is cleared by the shared refresh, whose sign-in redirect returns to this
+   * listing while it is still the current page under this owner. The kept
+   * attempt is restored only for the same account and is never auto-submitted.
    */
   const refreshSession = async (started: number): Promise<string | null> => {
     const generationAtStart = authSessionOwner();
     const before = useAuthStore.getState().token;
-    try { await useAuthStore.getState().refreshAuth(); } catch { return null; }
+    const release = holdListingLoginReturn(listingPath, generationAtStart);
+    try { await useAuthStore.getState().refreshAuth(); } catch { return null; } finally { release(); }
     const state = useAuthStore.getState();
     if (epoch.current !== started || !isAuthSessionOwner(generationAtStart)
         || authSessionIdentity(state) !== userId || !state.token || state.token === before) return null;
@@ -228,7 +233,7 @@ function RequestControl({ listingId, slug, userId }: Props & { userId?: string }
     return sessionToken();
   };
 
-  const loginHref = `/login?redirect=/listings/${encodeURIComponent(slug)}`;
+  const loginHref = `/login?redirect=${listingPath}`;
   const eligible = !!userId && ownership === 'not-owner' && purchase === 'none';
 
   const review = async () => {

@@ -14,8 +14,11 @@
 //   smallest transition that ends retry.
 // A record is retryable only while its permission holds its key. A record
 // without one (interrupted persistence, revoked retry or a record from an
-// earlier build) is support only. Every removal first compares the exact entry,
-// so a replacement is never removed.
+// earlier build) is support only. Every removal or overwrite first compares the
+// exact entry, so a replacement is never removed or overwritten. When a removal
+// is refused but writes still work, the exact permission is overwritten with a
+// non-key marker and the exact record with a terminal `settled` or `conflict`
+// marker, so the end of retry survives a reload.
 import {
   ENTERPRISE_IDEMPOTENCY_KEY, ENTERPRISE_REVIEW_REVISION, ENTERPRISE_STORAGE_PREFIX,
   enterpriseSettlementRequestsEnabled, isEnterpriseSettlementCents,
@@ -35,14 +38,16 @@ export type StoredEnterpriseAttempt =
   | { kind: 'unknown' }
   | { kind: 'unavailable' };
 
+type Marker = 'conflict' | 'settled';
 type SlotRecord =
   | { kind: 'empty' } | { kind: 'unknown' } | { kind: 'unavailable' }
-  | { kind: 'pending'; attempt: EnterpriseSettlementAttempt }
-  | { kind: 'conflict'; attempt: EnterpriseSettlementAttempt };
+  | { kind: 'pending' | Marker; attempt: EnterpriseSettlementAttempt };
 
 const RAILS = ['corporate_wire', 'escrow_com'];
 const FIELDS = 'currency,idempotency_key,listing_id,price_cents,rail,review_revision,v';
-const CONFLICT_FIELDS = 'currency,idempotency_key,listing_id,price_cents,rail,review_revision,state,v';
+const MARKER_FIELDS = 'currency,idempotency_key,listing_id,price_cents,rail,review_revision,state,v';
+// Never a valid key, so a permission holding it grants nothing.
+const WITHDRAWN = 'withdrawn';
 
 // In-document memory of attempts that must not be retried, for when storage
 // refuses to record that. It survives remounts, not reloads.
@@ -73,13 +78,14 @@ function parse(raw: string, listingId: string): SlotRecord {
   try {
     const value = JSON.parse(raw);
     const keys = value && typeof value === 'object' && !Array.isArray(value) ? Object.keys(value).sort().join() : '';
-    const conflict = keys === CONFLICT_FIELDS && value.state === 'conflict';
-    if ((keys === FIELDS || conflict) && value.v === 1
+    const marker: Marker | null = keys === MARKER_FIELDS && (value.state === 'conflict' || value.state === 'settled')
+      ? value.state : null;
+    if ((keys === FIELDS || marker) && value.v === 1
         && value.listing_id === listingId && typeof value.idempotency_key === 'string'
         && ENTERPRISE_IDEMPOTENCY_KEY.test(value.idempotency_key) && RAILS.includes(value.rail)
         && typeof value.review_revision === 'string' && ENTERPRISE_REVIEW_REVISION.test(value.review_revision)
         && value.currency === 'USD' && isEnterpriseSettlementCents(value.price_cents)) {
-      return { kind: conflict ? 'conflict' : 'pending', attempt: {
+      return { kind: marker ?? 'pending', attempt: {
         listing_id: value.listing_id, idempotency_key: value.idempotency_key, rail: value.rail,
         review_revision: value.review_revision, currency: 'USD', price_cents: value.price_cents,
       } };
@@ -103,7 +109,7 @@ function readPermission(listingId: string, userId: string): string | null | unde
   try { return store.getItem(permissionKey(listingId, userId)); } catch { return undefined; }
 }
 
-function recordHolds(userId: string, kind: 'pending' | 'conflict', attempt: EnterpriseSettlementAttempt) {
+function recordHolds(userId: string, kind: 'pending' | Marker, attempt: EnterpriseSettlementAttempt) {
   const record = readRecord(attempt.listing_id, userId);
   return record.kind === kind && sameEnterpriseAttempt(record.attempt, attempt);
 }
@@ -113,7 +119,9 @@ function readDurable(listingId: string, userId: string): StoredEnterpriseAttempt
   const record = readRecord(listingId, userId);
   if (record.kind === 'empty') return { kind: 'none' };
   if (record.kind === 'unknown' || record.kind === 'unavailable') return { kind: record.kind };
-  if (record.kind === 'conflict') return record;
+  if (record.kind === 'conflict') return { kind: 'conflict', attempt: record.attempt };
+  // A receipt or definitive stale response whose record could not be removed.
+  if (record.kind === 'settled') return { kind: 'held', attempt: record.attempt };
   // A missing, unreadable or different permission never grants a retry.
   return { kind: readPermission(listingId, userId) === record.attempt.idempotency_key ? 'pending' : 'held',
     attempt: record.attempt };
@@ -132,14 +140,37 @@ function dropRecord(userId: string, attempt: EnterpriseSettlementAttempt): boole
     try { storage()?.removeItem(recordKey(attempt.listing_id, userId)); } catch { /* verified below */ }
   }
   const record = readRecord(attempt.listing_id, userId);
-  return record.kind === 'empty' || ((record.kind === 'pending' || record.kind === 'conflict')
-    && !sameEnterpriseAttempt(record.attempt, attempt));
+  return record.kind === 'empty' || ('attempt' in record && !sameEnterpriseAttempt(record.attempt, attempt));
+}
+
+/** Overwrite the record only while it is exactly this pending attempt; true once it holds the marker. */
+function markRecord(userId: string, attempt: EnterpriseSettlementAttempt, state: Marker): boolean {
+  if (recordHolds(userId, 'pending', attempt)) {
+    try {
+      storage()?.setItem(recordKey(attempt.listing_id, userId), JSON.stringify({ v: 1, ...attempt, state }));
+    } catch { /* verified below */ }
+  }
+  return recordHolds(userId, state, attempt);
 }
 
 /** Remove the permission only while it is this attempt's; true once it no longer grants this attempt. */
 function dropPermission(userId: string, attempt: EnterpriseSettlementAttempt): boolean {
   if (readPermission(attempt.listing_id, userId) === attempt.idempotency_key) {
     try { storage()?.removeItem(permissionKey(attempt.listing_id, userId)); } catch { /* verified below */ }
+  }
+  const permission = readPermission(attempt.listing_id, userId);
+  return permission !== undefined && permission !== attempt.idempotency_key;
+}
+
+/**
+ * End retry when the permission cannot be removed: remove it, or else overwrite
+ * it with a non-key marker only while it is still exactly this attempt's key.
+ * True once storage no longer grants this attempt.
+ */
+function withdrawPermission(userId: string, attempt: EnterpriseSettlementAttempt): boolean {
+  if (dropPermission(userId, attempt)) return true;
+  if (readPermission(attempt.listing_id, userId) === attempt.idempotency_key) {
+    try { storage()?.setItem(permissionKey(attempt.listing_id, userId), WITHDRAWN); } catch { /* verified below */ }
   }
   const permission = readPermission(attempt.listing_id, userId);
   return permission !== undefined && permission !== attempt.idempotency_key;
@@ -176,13 +207,17 @@ export function writeNewEnterpriseAttempt(
 
 /**
  * End this attempt after a valid receipt or a definitive stale response, which
- * leaves nothing to retry. Removes its permission and then its record, each only
- * while it still belongs to this attempt. Returns false when this tab still holds
- * the record (removal refused); that record stays support only in this document.
+ * leaves nothing to retry. Withdraws its permission and then removes its record,
+ * each only while it still belongs to this attempt. Returns false when this tab
+ * still holds the record (removal refused). That record is then support only:
+ * durably, through the withdrawn permission or the `settled` marker, whichever
+ * storage accepts, and in this document through memory. Only when storage
+ * refuses every mutation can a reload offer the same-key retry again.
  */
 export function settleEnterpriseAttempt(userId: string, attempt: EnterpriseSettlementAttempt): boolean {
-  dropPermission(userId, attempt);
+  withdrawPermission(userId, attempt);
   if (dropRecord(userId, attempt)) return true;
+  markRecord(userId, attempt, 'settled');
   revoked.set(memoryKey(userId, attempt), { userId, kind: 'held' });
   return false;
 }
@@ -197,13 +232,8 @@ export function settleEnterpriseAttempt(userId: string, attempt: EnterpriseSettl
  */
 export function revokeEnterpriseAttempt(userId: string, attempt: EnterpriseSettlementAttempt): boolean {
   revoked.set(memoryKey(userId, attempt), { userId, kind: 'conflict' });
-  if (recordHolds(userId, 'pending', attempt)) {
-    try {
-      storage()?.setItem(recordKey(attempt.listing_id, userId), JSON.stringify({ v: 1, ...attempt, state: 'conflict' }));
-    } catch { /* verified below */ }
-  }
-  const marked = recordHolds(userId, 'conflict', attempt);
-  const withdrawn = dropPermission(userId, attempt);
+  const marked = markRecord(userId, attempt, 'conflict');
+  const withdrawn = withdrawPermission(userId, attempt);
   return marked || withdrawn;
 }
 
@@ -213,14 +243,22 @@ export function clearEnterpriseAttempts(keepUserId?: string) {
   revoked.forEach((entry, key) => { if (!keepUserId || entry.userId !== keepUserId) revoked.delete(key); });
   const store = storage();
   if (!store) return;
+  const keys: string[] = [];
   try {
-    const keys: string[] = [];
     for (let index = 0; index < store.length; index += 1) {
       const key = store.key(index);
       if (key?.startsWith(ENTERPRISE_STORAGE_PREFIX) && (!keepUserId || !key.endsWith(`:${keepUserId}`))) keys.push(key);
     }
-    keys.forEach(key => store.removeItem(key));
-  } catch { /* Tab storage can be unavailable. */ }
+  } catch { /* Tab storage can be unavailable; clear what was listed. */ }
+  // A refused key never stops the others. A permission that cannot be removed is
+  // withdrawn by overwrite, so a kept record is support only.
+  keys.forEach(key => {
+    try { store.removeItem(key); } catch {
+      if (key.startsWith(`${ENTERPRISE_STORAGE_PREFIX}retry:`)) {
+        try { store.setItem(key, WITHDRAWN); } catch { /* Total refusal: documented residual. */ }
+      }
+    }
+  });
 }
 
 /**
