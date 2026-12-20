@@ -102,13 +102,14 @@ const account = (id: string): User => ({
   created_at: '2026-06-17T00:00:00Z', email_verified_at: '2026-06-17T00:00:00Z', totp_enabled: false,
   auth_methods: ['password'], primary_auth: 'password',
 });
-const fixture = { me: BUYER, twoFactor: false };
+// `revocation`: holds the server's logout response (delayed revocation).
+const fixture = { me: BUYER, twoFactor: false, revocation: null as Promise<void> | null };
 // First-party auth endpoints on the shared Axios client.
 const authAdapter = async (config: InternalAxiosRequestConfig) => {
   let data: unknown;
   switch (config.url?.split('?')[0]) {
     case '/auth/me': data = account(fixture.me); break;
-    case '/auth/logout': data = {}; break;
+    case '/auth/logout': await fixture.revocation; data = {}; break;
     case '/auth/magic-link/request': data = { message: 'Magic link requested' }; break;
     case '/auth/oauth/google/authorize':
     case '/auth/oauth/github/authorize':
@@ -125,17 +126,28 @@ const authAdapter = async (config: InternalAxiosRequestConfig) => {
   return { data, status: 200, statusText: 'OK', headers: {}, config };
 };
 
+// The app-level owner signal of every loaded page (`AllAIProvider`), removed after each test.
+const appSignalUninstalls: Array<() => void> = [];
+
 async function loadModules() {
   vi.resetModules();
   const client = await import('@/api/client');
   client.api.defaults.adapter = authAdapter;
+  const owner = await import('@/lib/auth-session-owner');
+  // As in the application shell, the owner signal stays installed across
+  // listing mounts (components/allai/AllAIContext.tsx).
+  const uninstall = owner.installAuthSessionOwnerSignals();
+  let installed = true;
+  const uninstallAppSignals = () => { if (installed) { installed = false; uninstall(); } };
+  appSignalUninstalls.push(uninstallAppSignals);
   const loaded = {
+    uninstallAppSignals,
     client,
     axios: (await import('axios')).default,
     Control: (await import('@/components/EnterpriseSettlementRequest')).default,
     controlModule: await import('@/components/EnterpriseSettlementRequest'),
     useAuthStore: (await import('@/store/auth')).useAuthStore,
-    owner: await import('@/lib/auth-session-owner'),
+    owner,
     attempts: await import('@/lib/enterprise-settlement-attempts'),
     loginReturn: await import('@/lib/listing-login-return'),
   };
@@ -169,6 +181,16 @@ function signIn(id = BUYER, token = TOKEN) {
   act(() => {
     m.useAuthStore.setState({ user: account(id), token, isAuthenticated: true, hydrated: true, isLoading: false, pendingTwoFactor: null });
   });
+}
+
+/**
+ * A completed sign-in in this tab through the real auth store (the email-link
+ * verification path), which establishes the account for its new owner
+ * generation. `signIn` only installs a session state.
+ */
+async function completeSignIn(id = BUYER) {
+  fixture.me = id;
+  await act(async () => { await m.useAuthStore.getState().magicLinkVerify('link-token'); });
 }
 
 function signOut() {
@@ -279,6 +301,7 @@ beforeEach(async () => {
   lookupRequests.length = 0;
   fixture.me = BUYER;
   fixture.twoFactor = false;
+  fixture.revocation = null;
   mocks.params = new URLSearchParams();
   mocks.provider = 'google';
   window.history.replaceState(null, '', LISTING_PATH);
@@ -292,6 +315,7 @@ beforeEach(async () => {
 
 afterEach(() => {
   cleanup();
+  appSignalUninstalls.splice(0).forEach(uninstall => uninstall());
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
   vi.unstubAllGlobals();
@@ -310,6 +334,9 @@ describe('display gate', () => {
   };
 
   it('is default-off: no candidate, no control, no lookups, no requests and no storage', async () => {
+    // Without the application shell's signal, so the control is seen to open none.
+    m.uninstallAppSignals();
+    SyntheticChannel.current = null;
     for (const value of [undefined, 'false', '1', 'TRUE']) {
       vi.stubEnv(FLAG, value);
       expect(enterpriseSettlementCandidate(eligible, {})).toBe(false);
@@ -809,6 +836,40 @@ describe('uncertain, stale and definitive outcomes', () => {
     expect(await screen.findByText('Request received')).toBeTruthy();
     expect(postKey(1)).not.toBe(firstKey);
     expect(postBody(1)).toMatchObject({ review_revision: NEXT_REVISION, price_cents: 1_500_000 });
+  });
+
+  it.each([
+    ['listing_changed', 'excluded', json(409, { detail: 'listing_changed' }), `${CHANGED} Review the current details and confirm again.`],
+    ['listing_changed', 'admitted', json(409, { detail: 'listing_changed' }), `${CHANGED} Review the current details and confirm again.`],
+    ['listing_ineligible', 'excluded', json(409, { detail: 'listing_ineligible' }), INELIGIBLE],
+  ])('keeps a restored retry’s definitive %s outcome visible when the lookups end %s, offering review only to an admitted viewer', async (_failure, lookups, reply, message) => {
+    const attempt = storedAttempt();
+    sessionStorage.setItem(storageKey(), JSON.stringify(attempt));
+    sessionStorage.setItem(permissionKey(), attempt.idempotency_key);
+    let settleOwnership!: (owner: boolean) => void;
+    mocks.getListingOwnership.mockImplementation(() => new Promise<boolean>((resolve, reject) => {
+      settleOwnership = owner => (lookups === 'excluded' ? reject(new Error('ownership lookup failed')) : resolve(owner));
+    }));
+    render(control());
+    await waitFor(() => expect(screen.getByRole('status').textContent).toBe(RESTORED));
+    expect(mocks.getListingOwnership).not.toHaveBeenCalled();
+    server.post.push(reply);
+    fireEvent.click(screen.getByRole('button', { name: 'Retry the same request' }));
+    // Shown while the lookups for a fresh review are still outstanding, with no action yet.
+    expect(await screen.findByText(message)).toBeTruthy();
+    await waitFor(() => expect(mocks.getListingOwnership).toHaveBeenCalledTimes(1));
+    expect(screen.queryByRole('button')).toBeNull();
+    await act(async () => settleOwnership(false));
+    await act(async () => {});
+    expect(screen.getByText(message)).toBeTruthy();
+    if (lookups === 'admitted' && message !== INELIGIBLE) {
+      expect(await screen.findByRole('button', { name: 'Review current details' })).toBeTruthy();
+    } else {
+      expect(screen.queryByRole('button')).toBeNull();
+    }
+    expect(calls('POST')).toHaveLength(1);
+    expect(postKey(0)).toBe(attempt.idempotency_key);
+    expect(sessionStorage.length).toBe(0);
   });
 
   it.each([
@@ -1522,45 +1583,45 @@ describe('authenticated session refusal and recovery', () => {
   });
 });
 
+const CONFIRMING = 'Confirming your session…';
+
+/** The refresh endpoint stays pending until `issue` renews (or `refuse` refuses) the session. */
+function pendingRefresh() {
+  let settle!: (outcome: { data: { access_token: string } } | AxiosError) => void;
+  const pending = new Promise((resolve, reject) => {
+    settle = outcome => (outcome instanceof AxiosError ? reject(outcome) : resolve(outcome));
+  });
+  pending.catch(() => {});
+  vi.mocked(m.axios.post).mockReturnValue(pending as never);
+  return {
+    issue: async (token: string) => { await act(async () => settle({ data: { access_token: token } })); },
+    refuse: async () => {
+      await act(async () => settle(refusal()));
+      vi.mocked(m.axios.post).mockRejectedValue(new Error('refresh unavailable'));
+    },
+  };
+}
+
+/** Nothing account-specific is visible or requested while the account is unconfirmed. */
+function expectNeutral() {
+  expect(screen.queryByText(/Corporate wire ·|Escrow\.com ·/)).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Retry the same request' })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Restore session' })).toBeNull();
+  expect(screen.queryByRole('button', { name: LABEL })).toBeNull();
+  expect(screen.queryByRole('form')).toBeNull();
+}
+
+/** A retryable attempt after a lost response; returns its key. */
+async function retryableAttempt() {
+  server.get.push(json(200, REVIEW));
+  server.post.push(networkError);
+  render(control());
+  await confirm();
+  await screen.findByRole('button', { name: 'Retry the same request' });
+  return postKey(0);
+}
+
 describe('page-session owner lifecycle', () => {
-  const CONFIRMING = 'Confirming your session…';
-
-  /** The refresh endpoint stays pending until `issue` renews (or `refuse` refuses) the session. */
-  function pendingRefresh() {
-    let settle!: (outcome: { data: { access_token: string } } | AxiosError) => void;
-    const pending = new Promise((resolve, reject) => {
-      settle = outcome => (outcome instanceof AxiosError ? reject(outcome) : resolve(outcome));
-    });
-    pending.catch(() => {});
-    vi.mocked(m.axios.post).mockReturnValue(pending as never);
-    return {
-      issue: async (token: string) => { await act(async () => settle({ data: { access_token: token } })); },
-      refuse: async () => {
-        await act(async () => settle(refusal()));
-        vi.mocked(m.axios.post).mockRejectedValue(new Error('refresh unavailable'));
-      },
-    };
-  }
-
-  /** Nothing account-specific is visible or requested while the account is unconfirmed. */
-  function expectNeutral() {
-    expect(screen.queryByText(/Corporate wire ·|Escrow\.com ·/)).toBeNull();
-    expect(screen.queryByRole('button', { name: 'Retry the same request' })).toBeNull();
-    expect(screen.queryByRole('button', { name: 'Restore session' })).toBeNull();
-    expect(screen.queryByRole('button', { name: LABEL })).toBeNull();
-    expect(screen.queryByRole('form')).toBeNull();
-  }
-
-  /** A retryable attempt after a lost response; returns its key. */
-  async function retryableAttempt() {
-    server.get.push(json(200, REVIEW));
-    server.post.push(networkError);
-    render(control());
-    await confirm();
-    await screen.findByRole('button', { name: 'Retry the same request' });
-    return postKey(0);
-  }
-
   it.each(OWNER_SIGNALS)('retires the review spinner on a %s owner change, ignores the late review and confirms the account once before reviewing again', async signal => {
     const review = held();
     server.get.push(review.reply);
@@ -1684,7 +1745,7 @@ describe('page-session owner lifecycle', () => {
     expect(navigations()).toEqual([]);
   });
 
-  it('returns a cross-tab logout to this listing, keeps the attempt (expiry) and restores it only for the same account', async () => {
+  it('returns a cross-tab owner change ending in a refused refresh (expiry, no logout) to this listing, keeps the attempt and restores it only for the same account', async () => {
     const key = await retryableAttempt();
     const record = sessionStorage.getItem(storageKey());
     const refresh = pendingRefresh();
@@ -1784,6 +1845,258 @@ describe('auth lifecycle', () => {
   });
 });
 
+describe('session-level account establishment and explicit logout across tabs', () => {
+  /**
+   * BroadcastChannel between two page sessions with their own module state:
+   * delivered only to the other instances of the same name, later, as a copy.
+   */
+  class TabChannel {
+    static open = new Set<TabChannel>();
+    static queued: Array<() => void> = [];
+    onmessage: ((event: { data: unknown }) => void) | null = null;
+    onmessageerror: (() => void) | null = null;
+    posted: unknown[] = [];
+    readonly name: string;
+    constructor(name: string) { this.name = name; TabChannel.open.add(this); }
+    postMessage(data: unknown) {
+      this.posted.push(data);
+      const copy = JSON.parse(JSON.stringify(data));
+      for (const peer of TabChannel.open) {
+        if (peer !== this && peer.name === this.name) TabChannel.queued.push(() => peer.onmessage?.({ data: copy }));
+      }
+    }
+    close() { TabChannel.open.delete(this); }
+  }
+  const deliver = async () => { await act(async () => { for (const send of TabChannel.queued.splice(0)) send(); }); };
+
+  let other: Awaited<ReturnType<typeof loadModules>>;
+  let otherChannel: TabChannel;
+  let thisChannel: TabChannel;
+  let revoke: () => void;
+  let loggedOut: Promise<void> | null;
+
+  /** The other tab has its own sessionStorage, so its enterprise mutations never reach this tab's. */
+  async function inOtherTab(work: () => unknown) {
+    const ours = (key: string) => key.startsWith(ENTERPRISE_STORAGE_PREFIX);
+    refuseStorage({ set: ours, remove: ours });
+    try { await act(async () => { await work(); }); } finally { restoreStorage(); }
+  }
+
+  /** Explicit logout in the other tab; its server revocation stays pending until `revoke`. */
+  async function logoutElsewhere() {
+    fixture.revocation = new Promise<void>(done => { revoke = done; });
+    await inOtherTab(() => { loggedOut = other.useAuthStore.getState().logout(); });
+  }
+
+  const enterpriseEntries = () => storedEntries().filter(([key]) => key?.startsWith(ENTERPRISE_STORAGE_PREFIX));
+
+  beforeEach(async () => {
+    cleanup();
+    vi.stubGlobal('BroadcastChannel', TabChannel);
+    TabChannel.open.clear();
+    TabChannel.queued.length = 0;
+    loggedOut = null;
+    // The other tab loads first; this tab loads last, so the application's
+    // dynamic imports resolve to this tab's modules.
+    other = await loadModules();
+    [otherChannel] = TabChannel.open;
+    m = await loadModules();
+    [thisChannel] = [...TabChannel.open].filter(channel => channel !== otherChannel);
+    signIn();
+    await inOtherTab(() => other.useAuthStore.setState({
+      user: account(BUYER), token: 'other-tab-session', isAuthenticated: true, hydrated: true, isLoading: false,
+    }));
+    mocks.getListingOwnership.mockResolvedValue(false);
+  });
+
+  afterEach(async () => {
+    // Settle the other tab's revocation; its own clearing stays in its own storage.
+    if (loggedOut) await inOtherTab(async () => { revoke(); await loggedOut; });
+  });
+
+  it('clears every attempt and retry permission here on another tab’s explicit logout with no listing mounted, before revocation', async () => {
+    const attempt = storedAttempt();
+    sessionStorage.setItem(storageKey(), JSON.stringify(attempt));
+    sessionStorage.setItem(permissionKey(), attempt.idempotency_key);
+    sessionStorage.setItem(storageKey(OTHER_LISTING), JSON.stringify(storedAttempt({ listing_id: OTHER_LISTING })));
+    await logoutElsewhere();
+    // Only the invalidation crosses tabs: the same message type, no identity, token, key or attempt.
+    expect(otherChannel.posted).toEqual([{ type: 'owner_changed', reason: 'logout' }]);
+    expect(m.attempts.readEnterpriseAttempt(LISTING, BUYER)).toMatchObject({ kind: 'pending' });
+    await deliver();
+    expect(enterpriseEntries()).toEqual([]);
+    // Received changes are not rebroadcast.
+    expect(thisChannel.posted).toEqual([]);
+
+    // Back on the listing while the revocation is still pending: a refresh
+    // still succeeds for the logged-out account, but establishes nothing.
+    renewSession('stale-session');
+    render(control());
+    expect((await screen.findByRole('alert')).textContent).toBe(SESSION_ERROR);
+    expectNeutral();
+    expect(mocks.getListingOwnership).not.toHaveBeenCalled();
+    expect(enterpriseEntries()).toEqual([]);
+
+    // The same account signs in again in the other tab: confirmed here once,
+    // with a fresh entry and no retry of the pre-logout attempt.
+    await inOtherTab(async () => { revoke(); await loggedOut; });
+    loggedOut = null;
+    await inOtherTab(() => other.useAuthStore.getState().magicLinkVerify('link-token'));
+    const signInSignals = otherChannel.posted.slice(1);
+    expect(signInSignals.length).toBeGreaterThan(0);
+    expect(signInSignals).toEqual(signInSignals.map(() => ({ type: 'owner_changed' })));
+    renewSession('signed-in-again');
+    await deliver();
+    expect(await screen.findByRole('button', { name: LABEL })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Retry the same request' })).toBeNull();
+    expect(screen.queryByText(/Corporate wire ·|Escrow\.com ·/)).toBeNull();
+    expect(enterpriseEntries()).toEqual([]);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it.each(['renews', 'refuses'] as const)('clears a mounted retryable attempt on another tab’s explicit logout while a concurrent refresh %s', async outcome => {
+    await retryableAttempt();
+    // A refresh already in flight in this tab when the logout arrives.
+    const refresh = pendingRefresh();
+    let concurrent!: Promise<void>;
+    act(() => { concurrent = m.useAuthStore.getState().refreshAuth().catch(() => {}); });
+    await waitFor(() => expect(refreshCalls()).toBe(1));
+    await logoutElsewhere();
+    await deliver();
+    expect([sessionStorage.getItem(storageKey()), sessionStorage.getItem(permissionKey())]).toEqual([null, null]);
+    expect((await screen.findByRole('status')).textContent).toBe(CONFIRMING);
+    expectNeutral();
+
+    if (outcome === 'renews') await refresh.issue('stale-session');
+    else await refresh.refuse();
+    await act(async () => { await concurrent; });
+    // Stale work recreates nothing, establishes no one and shows no earlier control.
+    expect(enterpriseEntries()).toEqual([]);
+    expect(screen.queryByText(/Corporate wire ·|Escrow\.com ·/)).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Retry the same request' })).toBeNull();
+    if (outcome === 'renews') {
+      expect((await screen.findByRole('alert')).textContent).toBe(SESSION_ERROR);
+      expectNeutral();
+      expect(navigations()).toEqual([]);
+    } else {
+      await waitFor(() => expect(navigations()).toEqual([LISTING_LOGIN]));
+      expect(m.useAuthStore.getState()).toMatchObject({ user: null, token: null, isAuthenticated: false });
+      expect(await screen.findByRole('button', { name: LABEL })).toBeTruthy();
+    }
+    expect(mocks.getListingOwnership).toHaveBeenCalledTimes(1);
+    expect(calls('POST')).toHaveLength(1);
+  });
+
+  it('lets no submission outstanding at another tab’s explicit logout recreate a cleared entry', async () => {
+    await retryableAttempt();
+    const post = held();
+    server.post.push(post.reply);
+    fireEvent.click(screen.getByRole('button', { name: 'Retry the same request' }));
+    await waitFor(() => expect(calls('POST')).toHaveLength(2));
+    await logoutElsewhere();
+    await deliver();
+    expect(enterpriseEntries()).toEqual([]);
+    // An ambiguous answer would ordinarily restore the retry permission.
+    await act(async () => post.resolve(503, {}));
+    expect(enterpriseEntries()).toEqual([]);
+    expect(screen.queryByText(/Corporate wire ·|Escrow\.com ·/)).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Retry the same request' })).toBeNull();
+  });
+
+  it('keeps the exact original key through genuine expiry: another tab’s owner change and a refused refresh, no logout', async () => {
+    const key = await retryableAttempt();
+    const record = sessionStorage.getItem(storageKey());
+    const refresh = pendingRefresh();
+    await inOtherTab(() => { other.owner.advanceAuthSessionOwner(); });
+    expect(otherChannel.posted).toEqual([{ type: 'owner_changed' }]);
+    await deliver();
+    expect((await screen.findByRole('status')).textContent).toBe(CONFIRMING);
+    expectNeutral();
+    await refresh.refuse();
+    await waitFor(() => expect(navigations()).toEqual([LISTING_LOGIN]));
+    expect([sessionStorage.getItem(storageKey()), sessionStorage.getItem(permissionKey())]).toEqual([record, key]);
+
+    renewSession('signed-in-again');
+    signIn(BUYER, 'signed-in');
+    await waitFor(() => expect(screen.getByRole('status').textContent).toBe(RESTORED));
+    server.post.push(json(200, RECEIPT));
+    fireEvent.click(screen.getByRole('button', { name: 'Retry the same request' }));
+    expect(await screen.findByText('Request received')).toBeTruthy();
+    expect(postKey(1)).toBe(key);
+  });
+
+  it.each([
+    ['another account', OTHER_BUYER],
+    ['the same account', BUYER],
+  ])('confirms %s on a remount after a cross-tab sign-in made while the listing was unmounted', async (_name, next) => {
+    const key = await retryableAttempt();
+    // Client navigation away: the listing unmounts, the application shell stays.
+    cleanup();
+    fixture.me = next;
+    await inOtherTab(() => other.useAuthStore.getState().magicLinkVerify('link-token'));
+    await deliver();
+    const ownershipCalls = mocks.getListingOwnership.mock.calls.length;
+    const refresh = pendingRefresh();
+    // This tab's store still names the earlier account.
+    expect(m.useAuthStore.getState().user?.id).toBe(BUYER);
+    render(control());
+    expect((await screen.findByRole('status')).textContent).toBe(CONFIRMING);
+    expectNeutral();
+    await act(async () => {});
+    expect(mocks.getListingOwnership).toHaveBeenCalledTimes(ownershipCalls);
+    expect(calls('POST')).toHaveLength(1);
+
+    await refresh.issue(`${next}-session`);
+    if (next === OTHER_BUYER) {
+      expect(await screen.findByRole('button', { name: LABEL })).toBeTruthy();
+      expect(m.useAuthStore.getState().user?.id).toBe(OTHER_BUYER);
+      expect(screen.queryByText(/Corporate wire ·/)).toBeNull();
+      expect([sessionStorage.getItem(storageKey()), sessionStorage.getItem(permissionKey())]).toEqual([null, null]);
+      expect(mocks.getListingOwnership).toHaveBeenCalledTimes(ownershipCalls + 1);
+    } else {
+      await waitFor(() => expect(screen.getByRole('status').textContent).toBe(RESTORED));
+      server.post.push(json(200, RECEIPT));
+      fireEvent.click(screen.getByRole('button', { name: 'Retry the same request' }));
+      expect(await screen.findByText('Request received')).toBeTruthy();
+      expect(postKey(1)).toBe(key);
+    }
+  });
+
+  it('keeps confirming on a remount after navigating away from a failed renewal, then restores the same account’s key', async () => {
+    const key = await retryableAttempt();
+    await inOtherTab(() => { other.owner.advanceAuthSessionOwner(); });
+    await deliver();
+    // The refresh is unavailable: renewal fails.
+    expect((await screen.findByRole('alert')).textContent).toBe(SESSION_ERROR);
+    expectNeutral();
+    cleanup();
+    const ownershipCalls = mocks.getListingOwnership.mock.calls.length;
+    const refresh = pendingRefresh();
+    render(control());
+    expect((await screen.findByRole('status')).textContent).toBe(CONFIRMING);
+    expectNeutral();
+    expect(mocks.getListingOwnership).toHaveBeenCalledTimes(ownershipCalls);
+    await refresh.issue('renewed-session');
+    await waitFor(() => expect(screen.getByRole('status').textContent).toBe(RESTORED));
+    server.post.push(json(200, RECEIPT));
+    fireEvent.click(screen.getByRole('button', { name: 'Retry the same request' }));
+    expect(await screen.findByText('Request received')).toBeTruthy();
+    expect(postKey(1)).toBe(key);
+    expect(calls('POST')[1][1].headers).toMatchObject({ Authorization: 'Bearer renewed-session' });
+  });
+
+  it('withdraws a shown attempt and confirms the account again when the cross-tab signal is lost', async () => {
+    const key = await retryableAttempt();
+    const refresh = pendingRefresh();
+    act(() => { thisChannel.onmessageerror?.(); });
+    expect((await screen.findByRole('status')).textContent).toBe(CONFIRMING);
+    expectNeutral();
+    await refresh.issue('renewed-session');
+    await waitFor(() => expect(screen.getByRole('status').textContent).toBe(RESTORED));
+    expect(sessionStorage.getItem(permissionKey())).toBe(key);
+  });
+});
+
 describe('terminal session refusal (real shared refresh)', () => {
   it('returns a refused submission recovery to this listing and restores the same account’s attempt only for an explicit retry', async () => {
     server.get.push(json(200, REVIEW));
@@ -1809,7 +2122,7 @@ describe('terminal session refusal (real shared refresh)', () => {
     expect(sessionStorage.getItem(permissionKey())).toBe(key);
 
     cleanup();
-    signIn(BUYER, 'signed-in-again');
+    await completeSignIn();
     render(control());
     await waitFor(() => expect(screen.getByRole('status').textContent).toBe(RESTORED));
     expect(screen.getByText('Corporate wire · $12,345.67 USD')).toBeTruthy();
@@ -1820,7 +2133,7 @@ describe('terminal session refusal (real shared refresh)', () => {
     expect(await screen.findByText('Request received')).toBeTruthy();
     expect(postKey(1)).toBe(key);
     expect(postBody(1)).toEqual(body);
-    expect(calls('POST')[1][1].headers).toMatchObject({ Authorization: 'Bearer signed-in-again' });
+    expect(calls('POST')[1][1].headers).toMatchObject({ Authorization: 'Bearer fixture-token' });
     expect(calls('POST')).toHaveLength(2);
   });
 
@@ -1833,7 +2146,7 @@ describe('terminal session refusal (real shared refresh)', () => {
     await refresh.refuse();
     await waitFor(() => expect(navigations()).toEqual([LISTING_LOGIN]));
     cleanup();
-    signIn();
+    await completeSignIn();
     render(control());
     expect(await screen.findByRole('button', { name: LABEL })).toBeTruthy();
     expect(screen.queryByRole('form')).toBeNull();
@@ -1844,11 +2157,11 @@ describe('terminal session refusal (real shared refresh)', () => {
   });
 
   it.each([
-    ['another account signs in', () => signIn(OTHER_BUYER, 'other-session')],
+    ['another account signs in', () => completeSignIn(OTHER_BUYER)],
     ['the buyer signs in and actually logs out', async () => {
-      signIn();
+      await completeSignIn();
       await act(async () => { await m.useAuthStore.getState().logout(); });
-      signIn();
+      await completeSignIn();
     }],
   ])('drops the kept attempt when %s after the listing return', async (_name, next) => {
     server.get.push(json(200, REVIEW));

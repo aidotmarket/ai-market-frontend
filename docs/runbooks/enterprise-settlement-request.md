@@ -45,7 +45,9 @@ hides the entry. The server review and write decide eligibility for every
 submission. The lookups run once per mount and only for a state that can lead to
 a new review: a restored pending or support-only attempt is shown without them,
 and they start only if that attempt later ends in a fresh review (for example
-after `listing_changed`).
+after `listing_changed`). The definitive answer to that retry (`listing_changed`,
+`listing_ineligible`) stays visible whatever the lookups decide; only its
+**Review current details** action waits for them and appears only if they pass.
 
 ## Contract and session
 
@@ -67,14 +69,21 @@ email links, callback 2FA and the sign-up hop. After sign-in they review and
 confirm again; nothing is submitted automatically.
 
 Signed-in viewers are never sent to `/login` by the control. Recovery uses the
-existing `refreshAuth`, unchanged. A refresh counts only when it issues a new
-token for the same account under an unchanged page-session owner. A terminal
+existing `refreshAuth`. A refresh counts only when it issues a new token and
+reloads the account under an unchanged page-session owner; `refreshAuth` then
+records that account as established for the session (see below). A terminal
 refresh refusal is cleared by the shared refresh as before. Its sign-in redirect
 uses the same listing-local URL while the control awaits its own refresh, or
 while its strict ownership and paginated order lookups are outstanding (their
 `401` can start the shared refresh). This applies only under the same owner and
 on that exact listing page (`lib/listing-login-return.ts`). Holds are independent,
-so releasing one never drops another. Every other caller keeps bare `/login`.
+so releasing one never drops another. The hold is scoped by owner and pathname,
+not by the initiating caller: a different shared-refresh caller whose refusal
+lands on the same listing page, under the same owner, while a hold is
+outstanding also gets the listing-local URL. That overlap is intentional and
+bounded. It is a navigation to the same listing's sign-in, carries no attempt
+data and never submits. Outside a hold, on another page or under another owner,
+every caller keeps bare `/login`.
 
 - Review `401`: one bounded refresh, then the `GET` is repeated once. Otherwise
   **Try again** and support.
@@ -87,24 +96,55 @@ so releasing one never drops another. Every other caller keeps bare `/login`.
 
 Page-session owner changes (sign-in, logout, Back/Forward cache restore or a
 cross-tab signal) retire the control: outstanding work is aborted and late
-results are ignored. For a signed-in viewer the account is then unknown, so the
-control shows only a neutral **Confirming your session…** status. It shows no
-earlier intent, summary, rail or retry and makes no private lookup until one
-refresh (holding the listing return) issues a new token for whichever account
-now holds the session:
+results are ignored.
+
+Account establishment is session-level state (`lib/auth-session-owner.ts`), not
+component state, so it survives navigation and remounts. It binds the owner
+generation to the authenticated account. A signed-in viewer's stored attempt is
+read, and private lookups or the bearer are used, only while that account is
+established for the current generation:
+
+- the page session's first generation is established by ordinary hydration;
+- a later generation only by a completed sign-in (password, OAuth, email link,
+  2FA) or by `refreshAuth`, after a new token and a successful account reload
+  whose token subject, if present, is that account;
+- any owner change (including Back/Forward cache restore and a cross-tab
+  signal), loss of the cross-tab signal, or the last signal user leaving drops
+  it. The application shell keeps the signal installed across listing mounts
+  (`components/allai/AllAIContext.tsx`), so a change made in another tab while
+  the listing is unmounted still advances the generation here.
+
+Until then the control shows only a neutral **Confirming your session…** status,
+also on a remount after navigating away. It shows no earlier intent, summary,
+rail or retry and makes no private lookup until one refresh (holding the
+listing return) establishes whichever account now holds the session:
 
 - the same account: its stored attempt is read again (a pending attempt keeps
   its original key for an explicit retry) and the lookups run if needed;
 - another account: the store's identity change retires the previous account's
   attempts before anything is shown. A renewed credential naming another account
   also retires them;
-- a refresh that issues nothing new or fails transiently: a neutral **Try again**
-  with support, still without the attempt;
+- a refresh that issues nothing new, fails transiently or cannot reload the
+  account: a neutral **Try again** with support, still without the attempt;
 - a terminal refusal: the shared refresh clears the session and returns to this
-  listing. This is treated as expiry, so the attempt stays for the same account.
+  listing. Without an explicit logout this is expiry, so the attempt stays for
+  the same account.
 
 An interrupted submission (owner change while the `POST` is outstanding) has its
 permission disarmed, so after confirmation it is support only with its record.
+
+Explicit logout is announced on the existing owner signal as
+`{ type: 'owner_changed', reason: 'logout' }`: the same message type, so existing
+receivers treat it as an ordinary owner change, and no identity, token, key or
+attempt. Received changes are never rebroadcast. Every participating tab, with or
+without a listing mounted, clears all enterprise attempts and retry permissions
+on receipt (`store/auth.ts`), independently of the server revocation and of any
+refresh in flight. Nothing can be established under the generation that began
+with the received logout, so a refresh that succeeds before the revocation lands
+cannot restore the logged-out account here, and earlier work is fenced by the
+owner change, so it cannot recreate an entry. The next owner change (a sign-in
+here or in another tab) lifts that. The receiving tab's own session is otherwise
+handled as before: a refused refresh signs it out with the listing return.
 
 ## Attempt persistence and recovery
 
@@ -145,9 +185,10 @@ is left in place for support.
 - a record that vanished or changed before a retry.
 
 The auth lifecycle (`store/auth.ts`) owns clearing, also after the buyer has left
-the listing. Explicit logout clears every attempt, and one refused key does not
-stop the others (a refused permission is withdrawn by overwrite). A newly
-signed-in identity drops every other account's attempts. Same-account
+the listing. Explicit logout, in this tab or another participating tab, clears
+every attempt, and one refused key does not stop the others (a refused
+permission is withdrawn by overwrite). A newly signed-in identity drops every
+other account's attempts. Same-account
 hydration, token refresh and re-authentication after expiry or a terminal
 refusal keep that account's attempts for an explicit same-key retry. An email
 link that signs in from a new tab does not carry the attempt; it stays in its
@@ -160,7 +201,8 @@ own tab.
 | Network loss, timeout, malformed `2xx`, unexpected status | Kept, permission restored | Retry the same key or contact support |
 | `429`, `503`, `404` (shutdown or visibility) | Kept, permission restored | Retry the same key or contact support |
 | `401` | Kept, permission restored | **Restore session**, then explicit same-key retry |
-| Terminal refresh refusal | Kept for the same account | Listing-local sign-in, then explicit same-key retry |
+| Terminal refresh refusal (expiry) | Kept for the same account | Listing-local sign-in, then explicit same-key retry |
+| Explicit logout in this or another participating tab | Cleared | Fresh review and confirmation after signing in |
 | `403` | Kept, permission restored | Support, or retry the same key |
 | Permission cannot be restored after any of the above | Kept without permission | Contact support |
 | Owner change, abort or reload while submitting | Kept without permission | Contact support (after the account is confirmed) |
@@ -174,15 +216,16 @@ written first. There is no longer a total-refusal retry residual.
 
 Advisory residuals:
 
-- **Cross-tab logout (Fable L1).** Logout in another tab clears only that tab's
-  attempts. This tab sees an owner signal, withholds the attempt and confirms the
-  account. The resulting terminal refusal cannot be told apart from expiry, so
-  the account's attempts stay in this tab's `sessionStorage`. They are hidden
-  while signed out, restored only after the same account signs in here, and
-  dropped when another account signs in here. They hold no token or contact data.
+- **Tabs without the signal.** A tab that cannot open the cross-tab channel
+  (no `BroadcastChannel`) or loses it cannot hear another tab's logout; its
+  attempts then follow the expiry path. Loss also drops establishment, so the
+  account is confirmed again before anything is shown.
 - **Abandoned flight.** A same-key retry is lost after an interruption mid-flight
-  even when the server never received the request. Support reconciles by the
-  buyer's identity.
+  (reload, navigation or owner change while a request hangs, up to its 20-second
+  timeout) even when the server never received the request. That tab cannot
+  start a new request for the listing until the attempt is cleared by logout or
+  the tab closes. Support reconciles by the buyer's identity; Deal Desk and
+  support notes should cover it.
 - **A first-send `404`** keeps a retryable attempt even though the backend rolls
   back every `404` (Fable L2). This is the conservative direction.
 
@@ -214,5 +257,7 @@ through `loginNavigation`. Before enabling, verify in real Chrome (bundled
 headless or a staging profile, never production data): terminal refusal on
 review and on submit lands on the listing-local sign-in and returns with the kept
 attempt and no automatic `POST`; owner changes, Back/Forward cache restore and tab
-refocus end spinners and withhold the attempt until the account is confirmed;
-another account sees no earlier attempt.
+refocus end spinners and withhold the attempt until the account is confirmed,
+also after navigating away and back; logout in a second tab clears the first
+tab's attempt with and without the listing open; another account sees no earlier
+attempt.

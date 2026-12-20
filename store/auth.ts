@@ -1,7 +1,10 @@
 'use client';
 
 import { create } from 'zustand';
-import { authSessionOwner, advanceAuthSessionOwner, assertAuthSessionOwner, isAuthSessionOwner } from '@/lib/auth-session-owner';
+import {
+  accessTokenSessionClaims, authSessionOwner, advanceAuthSessionOwner, advanceAuthSessionOwnerForLogout, assertAuthSessionOwner,
+  establishAuthSessionAccount, isAuthSessionOwner, subscribeAuthSessionLogout,
+} from '@/lib/auth-session-owner';
 import type { LoginResult, TokenResponse, User } from '@/types';
 import * as authApi from '@/api/auth';
 import { clearConnectorContinuation, setConnectorStatus } from '@/lib/aim-data-continuation';
@@ -64,6 +67,18 @@ function isEmailVerificationRequiredError(error: unknown): boolean {
 export const authSessionIdentity = (state: Pick<AuthState, 'user' | 'token'>): string | null =>
   state.token ? state.user?.id ?? null : null;
 
+/**
+ * After a successful account reload under `owner`: the session-level account
+ * establishment (S2199 I3 AC7). Only a credential that changed from
+ * `previousToken` counts, and never one whose subject names another account.
+ */
+function establishLoadedAccount(state: Pick<AuthState, 'user' | 'token'>, owner: number, previousToken: string | null) {
+  const identity = authSessionIdentity(state);
+  if (!identity || !state.token || state.token === previousToken) return;
+  const subject = accessTokenSessionClaims(state.token)?.sub;
+  if (subject === undefined || subject === identity) establishAuthSessionAccount(owner, identity);
+}
+
 export const useAuthStore = create<AuthState>((set, get) => {
   // An admitted login takes precedence over background session restoration.
   // Keep its owner so an older completion cannot release a replacement login.
@@ -79,6 +94,7 @@ export const useAuthStore = create<AuthState>((set, get) => {
     const user = await authApi.getMe();
     assertAuthSessionOwner(session);
     set({ user });
+    establishLoadedAccount(get(), session, null);
   }
 
   async function acceptLogin(res: LoginResult, owner: number, attempt?: symbol): Promise<AuthFlowResult> {
@@ -206,7 +222,8 @@ export const useAuthStore = create<AuthState>((set, get) => {
     },
 
     logout: async () => {
-      const owner = advanceAuthSessionOwner();
+      // Announced to participating tabs as an explicit logout, not expiry.
+      const owner = advanceAuthSessionOwnerForLogout();
       const clear = () => {
         clearConnectorContinuation();
         clearEnterpriseAttempts();
@@ -238,6 +255,7 @@ export const useAuthStore = create<AuthState>((set, get) => {
         const user = await authApi.getMe();
         assertAuthSessionOwner(owner);
         set({ user, isAuthenticated: true, pendingTwoFactor: null });
+        establishLoadedAccount(get(), owner, previousToken);
       } catch {
         // Keep the current authenticated state if reloading the user fails transiently.
       }
@@ -258,6 +276,7 @@ export const useAuthStore = create<AuthState>((set, get) => {
         const user = await authApi.getMe();
         assertAuthSessionOwner(owner);
         set({ user, isAuthenticated: true, isLoading: false, hydrated: true, pendingTwoFactor: null });
+        establishLoadedAccount(get(), owner, previousToken);
       } catch {
         // refreshAccessToken owns terminal 401/403 clearing. Hydration must not
         // erase an existing session for a transient 429, network error, or 5xx.
@@ -273,3 +292,8 @@ useAuthStore.subscribe((state, previous) => {
   // Attempts leave with their account, even after the listing page has unmounted.
   retireEnterpriseAttempts(authSessionIdentity(previous), authSessionIdentity(state));
 });
+
+// An explicit logout in this or another participating tab clears every attempt
+// and retry permission here, with or without a listing mounted, before any
+// refresh outcome. Expiry is not a logout and keeps them for the same account.
+if (typeof window !== 'undefined') subscribeAuthSessionLogout(() => clearEnterpriseAttempts());

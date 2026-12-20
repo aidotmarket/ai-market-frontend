@@ -5,8 +5,11 @@
 // so releasing one never drops another. The shared redirect uses one only for
 // the refused flight's own page-session owner while that exact listing is still
 // the current page, and builds the URL with the landed opt-in
-// `listingLoginContinuationHref`. Every other caller, a stale owner or route, a
-// non-canonical path and the switch being off keep the default bare `/login`.
+// `listingLoginContinuationHref`. A hold is scoped by owner and pathname, not by
+// caller: another shared-refresh caller refused on that same page and owner while
+// it is outstanding gets the same listing-local URL (bounded: the same listing's
+// sign-in, no attempt data, never a submission). Outside a hold, a stale owner or
+// route, a non-canonical path and the switch being off keep bare `/login`.
 import { listingLoginContinuationHref } from './request-auth-return';
 
 const held = new Set<{ path: string; owner: number }>();

@@ -609,7 +609,7 @@ it('aborts and ignores a late offer after the actual frontend logout', async () 
   await waitFor(() => expect(fixture.opted).toHaveLength(1));
   await act(async () => useAuthStore.getState().logout());
   expect(useAuthStore.getState().isAuthenticated).toBe(false);
-  expect(ownerChanged).toHaveBeenCalledExactlyOnceWith({ data: { type: 'owner_changed' } });
+  expect(ownerChanged).toHaveBeenCalledExactlyOnceWith({ data: { type: 'owner_changed', reason: 'logout' } });
   expect(fixture.opted[0].init?.signal?.aborted).toBe(true);
   await act(async () => late.resolve(qualified()));
   await screen.findByRole('link', { name: 'Post a data request' });

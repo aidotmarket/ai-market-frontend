@@ -53,7 +53,10 @@ at build time. The exact caller contract is:
   (`lib/listing-login-return.ts`). The shared refresh's sign-in
   redirect (`api/client.ts`) uses `listingLoginContinuationHref` only for the
   refused flight's own page-session owner while that exact listing is still the
-  current page. Every other caller, a stale owner or route, a non-canonical path
+  current page. The hold is scoped by owner and pathname, not by caller, so
+  another shared-refresh caller refused on that same page and owner while a hold
+  is outstanding gets the same listing-local URL (bounded: same listing, no
+  attempt data). Outside a hold, a stale owner or route, a non-canonical path
   and the flag off keep the default bare `/login`.
 - Sign-up hop: with the marker present, the `/login` **Sign up** link becomes
   `/register?redirect=%2Flistings%2F{slug}&continuation=listing`, and `/register`

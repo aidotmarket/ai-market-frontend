@@ -89,7 +89,8 @@ it('publishes the shared owner change on real logout from the private mailbox pa
   render(<SupportMailboxAccount />);
   await act(async () => useAuthStore.getState().logout());
   expect(ports.adapter.mock.calls.map(([config]) => config.url)).toEqual(['/auth/logout']);
-  expect(postMessage).toHaveBeenCalledExactlyOnceWith({ type: 'owner_changed' });
+  // The same owner change, marked as an explicit logout; no identity, token or private data.
+  expect(postMessage).toHaveBeenCalledExactlyOnceWith({ type: 'owner_changed', reason: 'logout' });
   expect((button() as HTMLButtonElement).disabled).toBe(true);
   expect(consumption()).toHaveLength(0);
 });
