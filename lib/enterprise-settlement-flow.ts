@@ -4,7 +4,7 @@
 // automatically, retries on its own, refreshes, navigates or listens.
 //
 // - restore: reads this account's stored attempt for this listing (no network).
-// - submit: a fresh confirmed server review → fresh buyer eligibility → new
+// - submit: a fresh confirmed server review (single use) → fresh buyer eligibility → new
 //   UUIDv4 key → record persisted and disarm verified → POST.
 // - retry: only the exact `pending` attempt the user was shown and chose, with
 //   its exact key and input, re-read and compared immediately before the send.
@@ -18,7 +18,7 @@ import {
   ENTERPRISE_IDEMPOTENCY_KEY, ENTERPRISE_RAILS, type EnterpriseSettlementRail,
 } from './enterprise-settlement';
 import {
-  enterpriseReviewBelongsTo, enterpriseScopeRefusal, isEnterpriseSettlementAttempt, parseEnterpriseSettlementReview,
+  consumeEnterpriseReview, enterpriseReviewBelongsTo, enterpriseScopeRefusal, isEnterpriseSettlementAttempt, parseEnterpriseSettlementReview,
   postEnterpriseSettlementAttempt, readEnterpriseBuyerEligibility,
   type EnterpriseFailure, type EnterpriseScope, type EnterpriseSettlementAttempt, type EnterpriseSettlementReceipt,
 } from './enterprise-settlement-api';
@@ -96,43 +96,65 @@ async function sendStoredAttempt(scope: EnterpriseScope, attempt: EnterpriseSett
  * `invalid`, even for the same account and listing. Never reuses
  * or replaces a stored attempt: any stored or uncertain state is returned
  * instead, and no key is generated.
+ *
+ * The review is single use (`consumeEnterpriseReview`): once the confirmation
+ * is valid and nothing is stored, it is consumed synchronously before the first
+ * await, whatever the outcome, so it can never authorize an overlapping or later
+ * submission. A new intent needs a fresh review, reconfirmation and key.
+ *
+ * The confirmation (review, rail, `confirmed`) and the scope's listing, account,
+ * bearer, `isCurrent` and `signal` are each read once on entry; the attempt is
+ * built only from those captured values, so a caller mutating either object
+ * during the eligibility reads cannot change the persisted or sent intent.
  */
 export async function submitEnterpriseSettlementRequest(
   scope: EnterpriseScope,
   confirmation: { review: unknown; rail: EnterpriseSettlementRail; confirmed: true },
 ): Promise<EnterpriseOutcome> {
-  const refusal = enterpriseScopeRefusal(scope);
+  const offered: unknown = confirmation?.review;
+  const rail: unknown = confirmation?.rail;
+  const confirmed: unknown = confirmation?.confirmed;
+  const admitted: EnterpriseScope = {
+    listingId: scope.listingId, accountId: scope.accountId, token: scope.token,
+    isCurrent: scope.isCurrent, ...(scope.signal === undefined ? {} : { signal: scope.signal }),
+  };
+
+  const refusal = enterpriseScopeRefusal(admitted);
   if (refusal) {
     // Observing its own scope retired unbinds the review for good.
-    if (refusal === 'stale') enterpriseReviewBelongsTo(confirmation?.review, scope);
+    if (refusal === 'stale') enterpriseReviewBelongsTo(offered, admitted);
     return { kind: 'not_sent', failure: refusal };
   }
   // Only a review fetched under this live scope generation, never one from a previous scope.
-  const review = enterpriseReviewBelongsTo(confirmation?.review, scope)
-    ? parseEnterpriseSettlementReview({ ...(confirmation.review as object) }) : null;
-  if (!review || confirmation.confirmed !== true || !(ENTERPRISE_RAILS as readonly unknown[]).includes(confirmation.rail)) {
+  const review = enterpriseReviewBelongsTo(offered, admitted)
+    ? parseEnterpriseSettlementReview({ ...(offered as object) }) : null;
+  if (!review || confirmed !== true || typeof rail !== 'string'
+      || !(ENTERPRISE_RAILS as readonly unknown[]).includes(rail)) {
     return { kind: 'not_sent', failure: 'invalid' };
   }
-  const stored = readEnterpriseAttempt(scope.listingId, scope.accountId);
+  const confirmedRail = rail as EnterpriseSettlementRail;
+  const stored = readEnterpriseAttempt(admitted.listingId, admitted.accountId);
   if (stored.kind !== 'none') return { kind: 'stored', stored };
+  // Single use, consumed synchronously before the first await.
+  if (!consumeEnterpriseReview(offered, admitted)) return { kind: 'not_sent', failure: 'invalid' };
 
-  const eligibility = await readEnterpriseBuyerEligibility(scope);
+  const eligibility = await readEnterpriseBuyerEligibility(admitted);
   if (!eligibility.ok) return { kind: 'not_sent', failure: eligibility.failure };
   if (eligibility.value !== 'eligible') return { kind: 'not_eligible', reason: eligibility.value };
-  const current = enterpriseScopeRefusal(scope);
+  const current = enterpriseScopeRefusal(admitted);
   if (current) return { kind: 'not_sent', failure: current };
 
   const key = newIdempotencyKey();
   if (!key) return { kind: 'not_sent', failure: 'unavailable' };
   const attempt: EnterpriseSettlementAttempt = {
-    listing_id: scope.listingId, idempotency_key: key, rail: confirmation.rail,
+    listing_id: admitted.listingId, idempotency_key: key, rail: confirmedRail,
     review_revision: review.review_revision, currency: 'USD', price_cents: review.price_cents,
   };
-  const written = writeNewEnterpriseAttempt(scope.accountId, attempt);
+  const written = writeNewEnterpriseAttempt(admitted.accountId, attempt);
   if (!written.ok) {
     return written.stored.kind === 'none' ? { kind: 'not_sent', failure: 'unavailable' } : { kind: 'stored', stored: written.stored };
   }
-  return sendStoredAttempt(scope, attempt);
+  return sendStoredAttempt(admitted, attempt);
 }
 
 /**

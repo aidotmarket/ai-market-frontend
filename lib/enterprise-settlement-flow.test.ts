@@ -59,6 +59,11 @@ async function submit(rail: 'corporate_wire' | 'escrow_com' = 'corporate_wire', 
   return submitEnterpriseSettlementRequest(target, { review: await freshReview(target), rail, confirmed: true });
 }
 
+/** A deliberate confirmation of one specific review object, which may already be spent. */
+function confirmWith(target: EnterpriseScope, reviewed: unknown, rail: 'corporate_wire' | 'escrow_com' = 'corporate_wire') {
+  return submitEnterpriseSettlementRequest(target, { review: reviewed, rail, confirmed: true });
+}
+
 /** The stored attempt as restore would show it to the user. */
 function shown(): EnterpriseSettlementAttempt {
   const found = readEnterpriseAttempt(LISTING, ACCOUNT);
@@ -272,15 +277,87 @@ describe('enterprise settlement new submission', () => {
     ]);
   });
 
-  it('a separate confirmed intent after a receipt uses a fresh key', async () => {
+  it('a separate confirmed intent after a receipt needs a fresh review and uses a fresh key', async () => {
     queuePost(() => reply(201, receipt), () => reply(201, { ...receipt, request_id: '88888888-8888-4888-8888-888888888888' }));
-    await submit();
-    await submit();
+    const live = scope();
+    const first = await freshReview(live);
+    expect(await confirmWith(live, first)).toMatchObject({ kind: 'received' });
+    // The consumed review never authorizes another POST, even in the same live generation.
+    expect(await confirmWith(live, first)).toEqual({ kind: 'not_sent', failure: 'invalid' });
+    expect(posts).toHaveLength(1);
+    expect(await confirmWith(live, await freshReview(live))).toMatchObject({ kind: 'received' });
     expect(posts).toHaveLength(2);
     expect(posts[0].key).not.toBe(posts[1].key);
   });
 
+  it('one review authorizes at most one POST across overlapping confirmations', async () => {
+    queuePost(() => reply(201, receipt), () => reply(201, { ...receipt, request_id: '88888888-8888-4888-8888-888888888888' }));
+    const live = scope();
+    const reviewed = await freshReview(live);
+    fetchMock.mockClear();
+    // Both start before either settles; the first completes before the second's eligibility read would.
+    const first = confirmWith(live, reviewed);
+    const second = confirmWith(live, reviewed);
+    expect(await second).toEqual({ kind: 'not_sent', failure: 'invalid' });
+    expect(await first).toEqual({ kind: 'received', receipt, settled: true });
+    // After the receipt the same review is still spent.
+    expect(await confirmWith(live, reviewed)).toEqual({ kind: 'not_sent', failure: 'invalid' });
+    expect(posts).toHaveLength(1);
+    expect(fetchMock.mock.calls.map(([url, init]) => `${init.method} ${new URL(url).pathname}`)).toEqual([
+      `GET /api/v1/listings/${LISTING}/ownership`,
+      'GET /api/v1/orders/mine',
+      `POST /api/v1/listings/${LISTING}/enterprise-settlement-request`,
+    ]);
+    // A separately reviewed, reconfirmed intent succeeds with its own key.
+    expect(await confirmWith(live, await freshReview(live))).toMatchObject({ kind: 'received' });
+    expect(posts).toHaveLength(2);
+    expect(posts[1].key).not.toBe(posts[0].key);
+  });
+
+  it('persists and POSTs only the rail and scope captured at confirmation, whatever the caller mutates during eligibility', async () => {
+    const mutable = { ...scope() } as { -readonly [K in keyof EnterpriseScope]: EnterpriseScope[K] };
+    const reviewed = await freshReview(mutable);
+    const confirmation = { review: reviewed as unknown, rail: 'corporate_wire' as string, confirmed: true as boolean };
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const passthrough = fetchMock.getMockImplementation()!;
+    fetchMock.mockClear();
+    fetchMock.mockImplementationOnce(async (url: string, init: RequestInit) => { await gate; return passthrough(url, init); });
+    queuePost(() => reply(201, receipt));
+
+    const flight = submitEnterpriseSettlementRequest(mutable, confirmation as never);
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    // While ownership is outstanding the caller changes its confirmation and scope objects.
+    confirmation.rail = 'escrow_com';
+    confirmation.confirmed = false;
+    confirmation.review = { ...reviewBody, review_revision: NEW_REVISION, price_cents: 1 };
+    mutable.listingId = OTHER_LISTING;
+    mutable.accountId = OTHER_ACCOUNT;
+    mutable.token = jwt(OTHER_ACCOUNT);
+    release();
+
+    expect(await flight).toEqual({ kind: 'received', receipt, settled: true });
+    expect(posts).toHaveLength(1);
+    // Transmitted and persisted (the record as stored at send time) are the original confirmation.
+    expect(posts[0].body).toEqual({ rail: 'corporate_wire', review_revision: REVISION, currency: 'USD', price_cents: 1_250_000, confirmed: true });
+    expect(JSON.parse(posts[0].recordAtSend!)).toEqual({
+      v: 1, listing_id: LISTING, idempotency_key: posts[0].key, rail: 'corporate_wire', review_revision: REVISION,
+      currency: 'USD', price_cents: 1_250_000,
+    });
+    const last = fetchMock.mock.calls.at(-1)!;
+    expect(new URL(last[0]).pathname).toBe(`/api/v1/listings/${LISTING}/enterprise-settlement-request`);
+    expect((last[1].headers as Record<string, string>).Authorization).toBe(`Bearer ${token}`);
+    expect(readEnterpriseAttempt(OTHER_LISTING, OTHER_ACCOUNT)).toEqual({ kind: 'none' });
+  });
+
   it('fails closed on ownership, orders or lookup failure without storage or POST', async () => {
+    const live = scope();
+    const spent = await freshReview(live);
+    ownership = { is_owner: true };
+    expect(await confirmWith(live, spent)).toEqual({ kind: 'not_eligible', reason: 'owner' });
+    // A review consumed by a confirmation that ended ineligible is spent too.
+    ownership = { is_owner: false };
+    expect(await confirmWith(live, spent)).toEqual({ kind: 'not_sent', failure: 'invalid' });
     ownership = { is_owner: true };
     expect(await submit()).toEqual({ kind: 'not_eligible', reason: 'owner' });
     ownership = { is_owner: false };
@@ -298,9 +375,16 @@ describe('enterprise settlement new submission', () => {
     queuePost(() => reply(503, { detail: 'intake_unavailable' }));
     await submit();
     const before = posts.length;
-    const outcome = await submit('escrow_com');
+    const live = scope();
+    const reviewed = await freshReview(live);
+    const outcome = await confirmWith(live, reviewed, 'escrow_com');
     expect(outcome).toMatchObject({ kind: 'stored', stored: { kind: 'pending' } });
     expect(posts).toHaveLength(before);
+    // A confirmation refused for stored intent does not consume its review.
+    sessionStorage.clear();
+    queuePost(() => reply(201, receipt));
+    expect(await confirmWith(live, reviewed, 'escrow_com')).toMatchObject({ kind: 'received' });
+    expect(posts).toHaveLength(before + 1);
   });
 
   it('refuses to send when the record cannot be persisted', async () => {
@@ -510,20 +594,30 @@ describe('enterprise settlement ambiguity, retry and reconciliation', () => {
 });
 
 describe('enterprise settlement definitive stale listing', () => {
-  it('listing_changed clears the attempt; a fresh review and reconfirmation sends a new key', async () => {
+  it('listing_changed clears the attempt; the old review is spent and only a fresh review and reconfirmation sends a new key', async () => {
+    const live = scope();
+    const old = await freshReview(live);
     queuePost(() => reply(409, { detail: 'listing_changed' }));
-    expect(await submit()).toEqual({ kind: 'listing_changed', cleared: true });
+    expect(await confirmWith(live, old)).toEqual({ kind: 'listing_changed', cleared: true });
     expect(restoreEnterpriseAttempt(scope())).toEqual({ kind: 'stored', stored: { kind: 'none' } });
+    // Nothing is stored now, yet the old review can never produce another POST.
+    expect(await confirmWith(live, old, 'escrow_com')).toEqual({ kind: 'not_sent', failure: 'invalid' });
+    expect(posts).toHaveLength(1);
     review = { ...reviewBody, review_revision: NEW_REVISION, price_cents: 1_300_000 };
     queuePost(() => reply(201, receipt));
-    expect(await submit()).toMatchObject({ kind: 'received' });
+    expect(await confirmWith(live, await freshReview(live))).toMatchObject({ kind: 'received' });
+    expect(posts).toHaveLength(2);
     expect(posts[1].key).not.toBe(posts[0].key);
     expect(posts[1].body).toMatchObject({ review_revision: NEW_REVISION, price_cents: 1_300_000 });
   });
 
-  it('listing_ineligible clears; a refused clear keeps the record for support', async () => {
+  it('listing_ineligible clears; the old review is spent; a refused clear keeps the record for support', async () => {
+    const live = scope();
+    const old = await freshReview(live);
     queuePost(() => reply(409, { detail: 'listing_ineligible' }));
-    expect(await submit()).toEqual({ kind: 'listing_ineligible', cleared: true });
+    expect(await confirmWith(live, old)).toEqual({ kind: 'listing_ineligible', cleared: true });
+    expect(await confirmWith(live, old)).toEqual({ kind: 'not_sent', failure: 'invalid' });
+    expect(posts).toHaveLength(1);
     refuse('removeItem', key => key === recordKey());
     queuePost(() => reply(409, { detail: 'listing_changed' }));
     expect(await submit()).toEqual({ kind: 'listing_changed', cleared: false });

@@ -29,9 +29,22 @@ storage or network, even when called.
   been aborted or been replaced (including account A→B→A) is `invalid` under
   any new scope, even for the same account and listing, and once its own scope
   is seen stale it is unbound for good. It returns any stored or uncertain attempt instead of
-  making a new key. It rereads buyer eligibility, then writes the record and
+  making a new key, and that refusal leaves the review unconsumed. It rereads buyer eligibility, then writes the record and
   verifies the permission is disarmed before the POST. It never POSTs on a
   lookup alone.
+- **A review is single use.** Once the confirmation is valid and nothing is
+  stored, submit consumes the review synchronously, before its first await and
+  whatever the outcome (including an eligibility refusal or failure). The same
+  review can never authorize overlapping submissions, another POST after a
+  receipt, or another POST after a definitive stale response. Every later
+  separate intent needs a new server review, an explicit reconfirmation and a
+  fresh key. Stored same-key retries are unaffected.
+- **Confirmation inputs are captured once.** Submit reads the review, rail and
+  `confirmed`, and the scope's listing, account, bearer, `isCurrent` and
+  `signal`, once on entry. The persisted attempt and the POST use only those
+  captured values, so mutating the caller's confirmation or scope object while
+  eligibility is read cannot change the rail, review, account or listing sent.
+  `isCurrent()` and `signal` are still checked after every await.
 - **`received`** happens only for a validated 200/201 receipt. The record is
   then settled. A later separate intent uses a fresh key.
 - **`listing_changed` / `listing_ineligible`** are definitive. Once `cleared`,
@@ -42,7 +55,9 @@ storage or network, even when called.
 - **`ambiguous`** covers network loss, 401, 403, 404, 429, 503, a malformed
   success or an unknown status. An explicit same-key `retry` is offered only if
   the permission reads back armed (`retryable`). Throttling and unavailability
-  keep the attempt and return `retryAfter`.
+  keep the attempt and return `retryAfter` only when the `Retry-After` header is
+  readable. The backend does not expose it through CORS, so a cross-origin
+  deployment sees no value; `retryAfter` is optional guidance, never required.
 - **Retry** is `retryEnterpriseSettlementRequest(scope, shownAttempt)`. It
   re-reads the stored attempt immediately before sending and compares every
   field (listing, key, rail, review revision, currency, price) with the attempt
@@ -74,6 +89,21 @@ storage or network, even when called.
   closure that reads current again. Fetch a new review under each new scope and
   pass that scope's own review to submit. Rebuilding the scope object within one
   generation is fine as long as `isCurrent` and `signal` are the same.
+- Hold a synchronous in-flight guard on the click: disable the control and set
+  an in-memory flag in the same event handler, before calling submit or retry,
+  and keep it until the returned promise settles. Single-use reviews make a
+  double activation of one review harmless, but the guard is still mandatory
+  (it also covers retry and keeps the UI honest).
+- After `received`, `listing_changed`, `listing_ineligible`, `not_eligible` or
+  any `not_sent` following a valid confirmation, discard the review and fetch a
+  new one before offering another confirmation. Never resubmit a review object.
+- Treat `retryAfter` as optional. If it is missing, show generic wait-and-retry
+  copy and do not show a countdown. A countdown needs separately verified
+  browser exposure of `Retry-After`.
+- Copy for `held`, `stale` and `support` must be honest that the request may or
+  may not have been submitted (an interrupted flight, a refused disarm or a 422
+  can leave a record when nothing was created). Point the buyer to support with
+  the stored reference key, and never claim a request was received.
 - Offer retry only for a `pending` attempt the user is shown. Keep the shown
   attempt exactly as returned by restore and pass it to
   `retryEnterpriseSettlementRequest(scope, shownAttempt)` on that explicit
@@ -89,6 +119,9 @@ storage or network, even when called.
   (`docs/runbooks/customer-request-auth.md`). Restore after authenticating the
   same owner, and never auto-submit or auto-retry.
 - Keep pre-auth form state out of storage. Selecting a rail is not an attempt.
+- Keep `NEXT_PUBLIC_ENTERPRISE_SETTLEMENT_REQUESTS_ENABLED` off everywhere.
+  No live submission or activation in any environment until the staged proof
+  for AC7 has passed.
 - Use the AC7 copy and accessible status. The UI tests are the proposed
   `app/listings/[slug]/enterprise-settlement-request.test.tsx` plus the
   existing listing/USDC/purchase-panel suites.

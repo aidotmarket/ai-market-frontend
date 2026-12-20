@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
-  enterpriseCredentialBinding, enterpriseReviewBelongsTo, fetchEnterpriseSettlementReview, parseEnterpriseSettlementReceipt,
+  consumeEnterpriseReview, enterpriseCredentialBinding, enterpriseReviewBelongsTo, fetchEnterpriseSettlementReview, parseEnterpriseSettlementReceipt,
   postEnterpriseSettlementAttempt, readEnterpriseBuyerEligibility,
   type EnterpriseScope, type EnterpriseSettlementAttempt,
 } from './enterprise-settlement-api';
@@ -149,6 +149,21 @@ describe('enterprise settlement review', () => {
     controller.abort();
     expect(enterpriseReviewBelongsTo(aborted.value, departing)).toBe(false);
     expect(enterpriseReviewBelongsTo(aborted.value, { ...departing, signal: undefined })).toBe(false);
+  });
+
+  it('consumes a bound review exactly once and never one that does not belong', async () => {
+    const live = scope();
+    fetchMock.mockResolvedValueOnce(reply(200, review));
+    const result = await fetchEnterpriseSettlementReview(live);
+    if (!result.ok) throw new Error('expected review');
+    // A non-matching scope or a copy neither consumes nor unbinds it.
+    expect(consumeEnterpriseReview(result.value, { ...live, listingId: OTHER_LISTING })).toBe(false);
+    expect(consumeEnterpriseReview({ ...result.value }, live)).toBe(false);
+    expect(enterpriseReviewBelongsTo(result.value, live)).toBe(true);
+    expect(consumeEnterpriseReview(result.value, live)).toBe(true);
+    expect(consumeEnterpriseReview(result.value, live)).toBe(false);
+    expect(enterpriseReviewBelongsTo(result.value, live)).toBe(false);
+    expect(consumeEnterpriseReview(null, live)).toBe(false);
   });
 
   it('treats a malformed or extended review as ambiguous', async () => {

@@ -241,6 +241,23 @@ export function enterpriseReviewBelongsTo(
   return true;
 }
 
+/**
+ * Single use: a review authorizes at most one submission. Returns true, and
+ * unbinds the review for good, only if `enterpriseReviewBelongsTo` holds right
+ * now. The submit flow calls this synchronously, after checking the deliberate
+ * confirmation and that no attempt is stored, and before its first await, so
+ * the same review can never authorize overlapping submissions, another
+ * submission after a receipt, or another after a definitive stale response.
+ * Any later separate intent needs a freshly fetched review.
+ */
+export function consumeEnterpriseReview(
+  review: unknown, scope: Pick<EnterpriseScope, 'listingId' | 'accountId' | 'isCurrent' | 'signal'>,
+): boolean {
+  if (!enterpriseReviewBelongsTo(review, scope)) return false;
+  reviewScopes.delete(review as object);
+  return true;
+}
+
 /** GET the server review of the listing's current active version. Writes nothing. */
 export async function fetchEnterpriseSettlementReview(scope: EnterpriseScope): Promise<EnterpriseResult<Readonly<EnterpriseSettlementReview>>> {
   const refusal = enterpriseScopeRefusal(scope);
