@@ -135,6 +135,44 @@ describe('listing return operation journal', () => {
     expect(saveListingReturnJournal(sessionStorage, shorter, canceledRaw, chained)).toBe(JSON.stringify(chained));
   });
 
+  it('chains a new pending operation onto absent storage only from an exact validated cancellation', () => {
+    const next = { ...pending, operation: { ...pending.operation, requestId: '00000000-0000-4000-8000-000000000004',
+      previousAttemptId: receipt.attemptId } } satisfies ListingReturnJournal;
+    const other = '00000000-0000-4000-8000-000000000005';
+    // Ordinary first writes are unchanged. A chained operation needs its predecessor.
+    expect(saveListingReturnJournal(sessionStorage, fence, null, next)).toBeUndefined();
+    for (const [predecessor, record, expected] of [
+      [pending, next, null], [prepared, next, null], [{ ...canceled, extra: true }, next, null],
+      [{ ...canceled, startedAt: fence.startedAt + 1 }, next, null],
+      [{ ...canceled, scope: { ...fence.scope, flowId: '00000000-0000-4000-8000-000000000009' } }, next, null],
+      [canceled, { ...next, operation: { ...next.operation, previousAttemptId: 'f'.repeat(64) } }, null],
+      [canceled, { ...next, operation: { ...next.operation, previousAttemptId: null } }, null],
+      [canceled, { ...next, operation: { ...next.operation, requestId: pending.operation.requestId } }, null],
+      [{ ...canceled, expiresAt: fence.expiresAt - 1, receipt: { ...receipt, expiresAt: fence.expiresAt - 1 } }, next, null],
+      [canceled, { ...next, phase: 'prepared', receipt: { ...receipt, attemptId: 'e'.repeat(64) } }, null],
+      [canceled, { ...next, phase: 'canceled', prepared: false, receipt: { ...receipt, attemptId: 'e'.repeat(64) } }, null],
+      // The predecessor applies only while storage is confirmed absent.
+      [canceled, next, JSON.stringify(canceled)],
+      [canceled, next, JSON.stringify({ ...pending, operation: { ...pending.operation, requestId: other } })],
+    ] as Array<[ListingReturnJournal, ListingReturnJournal, string | null]>) {
+      sessionStorage.clear();
+      if (expected !== null) sessionStorage.setItem(LISTING_RETURN_JOURNAL, expected);
+      expect(saveListingReturnJournal(sessionStorage, fence, expected, record, undefined, predecessor)).toBeUndefined();
+      expect(sessionStorage.getItem(LISTING_RETURN_JOURNAL)).toBe(expected);
+    }
+    sessionStorage.clear();
+    const stale = { getItem: () => JSON.stringify(canceled), setItem: vi.fn() };
+    expect(saveListingReturnJournal(stale, fence, null, next, undefined, canceled)).toBeUndefined();
+    expect(stale.setItem).not.toHaveBeenCalled();
+    for (const predecessor of [canceled, { ...canceled, prepared: true }]) {
+      sessionStorage.clear();
+      const raw = saveListingReturnJournal(sessionStorage, fence, null, next, undefined, predecessor);
+      expect(raw).toBe(JSON.stringify(next));
+      // The canceled predecessor itself is never written back.
+      expect(loadListingReturnJournal(sessionStorage, fence)).toEqual({ status: 'found', raw, record: next });
+    }
+  });
+
   it('retires only the exact validated record when removal is acknowledged', () => {
     const raw = saveListingReturnJournal(sessionStorage, fence, null, pending)!;
     const removeItem = vi.fn();

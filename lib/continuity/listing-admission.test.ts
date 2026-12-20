@@ -4,7 +4,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { advanceAuthSessionOwner } from '@/lib/auth-session-owner';
 import { useAuthStore } from '@/store/auth';
 import { openCheckpoint } from './checkpoint';
-import { createHttpListingAdmissionProvider, createListingAdmissionProvider, type ListingAdmissionDependencies } from './listing-admission';
+import {
+  createHttpListingAdmissionProvider, createListingAdmissionProvider, type ListingAdmissionDependencies, type ListingScopeRestriction,
+} from './listing-admission';
 import { LISTING_TAB_FENCE } from './listing-admission-discovery';
 import type { ListingAdmission } from './listing';
 import type { Action } from './state';
@@ -75,7 +77,8 @@ function readback(endpoint: 'restore' | 'revalidate', authorization: object = gr
   }, endpoint);
 }
 
-function tab(shared = browser(), sessionStorage = storage(), api = apiOrigin, bounds?: typeof clockBounds) {
+function tab(shared = browser(), sessionStorage = storage(), api = apiOrigin, bounds?: typeof clockBounds,
+  marketplaceOwner?: Parameters<typeof createListingAdmissionProvider>[3]) {
   const fetch = vi.fn<(url: string, init?: RequestInit) => Promise<Response>>(async url =>
     url.endsWith('/visit') ? http(204) : delivery());
   let visible = true;
@@ -117,7 +120,7 @@ function tab(shared = browser(), sessionStorage = storage(), api = apiOrigin, bo
   });
   const provider = bounds ? createHttpListingAdmissionProvider(doc, {
     ...deps, canRestore, deployment: { ...deps.deployment, clock: bounds },
-  }) : createListingAdmissionProvider(doc, deps);
+  }) : createListingAdmissionProvider(doc, deps, undefined, marketplaceOwner);
   return { provider, document: doc, win, deps, fetch, sessionStorage, pathname, time, canRestore, invalidate: () => invalidate(),
     visible(value: boolean, notify = true) {
       visible = value;
@@ -1074,6 +1077,54 @@ describe('dormant listing admission', () => {
     expect([...initial.key]).toEqual(Array(32).fill(0));
     expect(t.sessionStorage.entries.size).toBe(1);
   });
+
+  it('carries a validated revalidation floor and cutoff forward when the clock check exits early', async () => {
+    const t = tab();
+    t.provider.edit(resource, 'private');
+    await flushUntil(() => !!t.provider.snapshot().admission);
+    // The response is valid, but the current time already reaches its narrowed cutoff.
+    t.deps.revalidate.mockResolvedValueOnce({ ...grant, expiresAt: now, minimumRevision: 1 });
+    t.invalidate();
+    await flushUntil(() => t.deps.revalidate.mock.calls.length === 2);
+    for (let i = 0; i < 30; i++) await Promise.resolve();
+    expect(t.provider.snapshot().admission).toBeUndefined();
+    t.invalidate();
+    await flushUntil(() => t.deps.revalidate.mock.calls.length === 3);
+    expect(t.deps.revalidate.mock.calls[2][1]).toMatchObject({ expiresAt: now, minimumRevision: 1 });
+    expect(t.sessionStorage.entries.has(slot)).toBe(true);
+  });
+
+  it.each(['expired', 'revoked'] as const)(
+    'latches a fully validated %s revalidation for later generations before any request', async status => {
+      const restrictions: ListingScopeRestriction[] = [];
+      const bindResource = () => () => {};
+      const owner = { bindResource, resolveNavigation: async () => undefined, restrictions };
+      const t = tab(browser(), storage(), apiOrigin, undefined, owner);
+      t.provider.edit(resource, 'private');
+      await flushUntil(() => !!t.provider.snapshot().admission);
+      // A mismatched credential is not authoritative for this scope.
+      t.deps.revalidate.mockResolvedValueOnce({ ...grant, credential: 'cc'.repeat(32), status });
+      t.invalidate();
+      await flushUntil(() => t.deps.revalidate.mock.calls.length === 2);
+      for (let i = 0; i < 30; i++) await Promise.resolve();
+      expect(restrictions.some(known => known.expired || known.revoked)).toBe(false);
+      t.deps.revalidate.mockResolvedValueOnce({ ...grant, status });
+      t.invalidate();
+      await flushUntil(() => t.sessionStorage.getItem(slot) === null);
+      expect(restrictions).toEqual([expect.objectContaining({ [status]: true })]);
+      // The restriction carries no credential, key or grant.
+      expect(JSON.stringify(restrictions)).not.toContain(grant.credential);
+      t.provider.dispose();
+      const canRestore = vi.fn(() => true);
+      const restore = vi.fn<NonNullable<ListingAdmissionDependencies['restore']>>(async () => undefined);
+      const successor = createListingAdmissionProvider(t.document, { ...t.deps, canRestore, restore }, undefined, owner);
+      successor.observeResource(resource);
+      for (let i = 0; i < 30; i++) await Promise.resolve();
+      expect(canRestore).not.toHaveBeenCalled();
+      expect(restore).not.toHaveBeenCalled();
+      expect(successor.snapshot().admission).toBeUndefined();
+    },
+  );
 });
 
 describe('marketplace provider succession', () => {

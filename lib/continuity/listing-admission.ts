@@ -24,7 +24,9 @@ export type ListingNavigationResolution = 'applied' | 'stale' | 'never-sent' | '
 type ResolveNavigation = (origin: Origin, scope: ListingScope, operation: ListingReturnJournal['operation'],
   signal: AbortSignal) => Promise<ListingNavigationResolution>;
 /** Document-lifetime restriction for one scope. It only narrows later generations and carries no key, credential,
- * plaintext or grant. `revoked` and `expired` are final. A departure is the unresolved journal state last known. */
+ * plaintext or grant. `revoked` and `expired` are final. A departure is the unresolved journal state last known.
+ * A predecessor is a validated cancellation settled in memory because its journal was missing. It is resolved, not
+ * held, and only lets the next explicit return chain from its receipt while the journal stays absent. */
 export type ListingScopeRestriction = {
   scope: ListingScope;
   expiresAt: number;
@@ -36,6 +38,7 @@ export type ListingScopeRestriction = {
     record?: ListingReturnJournal;
     proposed?: Readonly<{ raw: string; record: ListingReturnJournal }>;
   }>;
+  predecessor?: ListingReturnJournal;
 };
 
 /** Find or add the exact scope's restriction. */
@@ -244,8 +247,9 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
   let returnRaw: string | null = null;
   let proposedReturn: { raw: string; record: ListingReturnJournal } | undefined;
   let returnWithdrawn = false;
-  // The departure came from a retired generation. Its journal can disappear while the page is cached.
-  let inheritedReturn = false;
+  // The exact departure inherited from a retired generation. Its journal can disappear while the page is cached.
+  // The allowance covers only that operation and ends when it settles.
+  let inheritedOperation: string | undefined;
   let returnRequest: AbortController | undefined;
   let cancelingReturn = false;
   const invalidatedLaunches = new WeakSet<ListingReturnJournal>();
@@ -404,6 +408,18 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
     if (known) known.expired = true;
   }
 
+  /** Adopt a fully validated server cutoff and revision floor together, before any clock check can return early.
+   * Temporary clock uncertainty withholds publication but never discards a validated restriction. */
+  function adoptLimits(expiresAt: number, floor: number) {
+    deadline = Math.min(deadline, expiresAt);
+    minimumRevision = Math.max(minimumRevision, floor);
+    const known = restriction();
+    if (known) {
+      known.expiresAt = Math.min(known.expiresAt, deadline);
+      known.minimumRevision = Math.max(known.minimumRevision, minimumRevision);
+    }
+  }
+
   function expireReturn() {
     recordExpiry();
     retireReturn();
@@ -464,6 +480,12 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
       || checked.accountId !== null || checked.sessionGeneration !== grant.sessionGeneration
       || checked.startedAt !== grant.startedAt) return false;
     if (checked.status === 'revoked' || checked.status === 'expired') {
+      // The exact credential, scope, binding and start time matched. Later generations stop before any request.
+      if (checked.status === 'expired') recordExpiry();
+      else {
+        const known = restriction();
+        if (known) known.revoked = true;
+      }
       clearSlot(grant, checked.status);
       stop();
       return false;
@@ -471,11 +493,10 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
     if (checked.status !== 'active' || !Number.isSafeInteger(checked.expiresAt)
       || checked.expiresAt <= grant.startedAt || checked.expiresAt > deadline || !Number.isSafeInteger(checked.minimumRevision)
       || checked.minimumRevision < minimumRevision || (!sealed && checked.minimumRevision !== 0)) return false;
-    // Keep the validated cutoff even if sealing the discovery update fails.
-    deadline = checked.expiresAt;
+    // Keep the validated cutoff and floor even if the clock or the discovery update fails.
+    adoptLimits(checked.expiresAt, checked.minimumRevision);
     const now = time();
     if (now === undefined || now < grant.startedAt || now >= deadline) return false;
-    minimumRevision = checked.minimumRevision;
     if (!rememberDeadline()) return false;
     decision = Object.freeze({ ...grant, expiresAt: deadline, minimumRevision });
     scheduleExpiry(grant, now);
@@ -621,7 +642,17 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
   /** An inherited departure whose journal was removed while cached. It stays held for exact reconciliation in memory and
    * is never written back. A foreign, replaced or unreadable journal is never treated as missing. */
   function journalMissing() {
-    return inheritedReturn && readReturnRaw() === null;
+    return inheritedMissing(readReturnRaw());
+  }
+
+  function inheritedMissing(raw: string | null | undefined) {
+    return raw === null && inheritedOperation !== undefined && returnUnresolved()
+      && (proposedReturn?.record ?? returnRecord)?.operation.requestId === inheritedOperation;
+  }
+
+  /** A validated cancellation settled in memory while its journal is absent. Only an explicit new return chains from it. */
+  function absentPredecessor() {
+    return returnRaw === null && !proposedReturn && returnRecord?.phase === 'canceled' ? returnRecord : undefined;
   }
 
   function loadReturn() {
@@ -669,7 +700,7 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
   function saveReturn(expected: Origin, record: ListingReturnJournal) {
     if (!discovery || proposedReturn || !journalCurrent()) return false;
     const raw = saveListingReturnJournal(win!.sessionStorage, { ...discovery, expiresAt: deadline }, returnRaw, record,
-      value => { proposedReturn = { raw: value, record }; });
+      value => { proposedReturn = { raw: value, record }; }, absentPredecessor());
     if (raw && journalCurrent(raw)) {
       acceptReturn(raw, record);
       proposedReturn = undefined;
@@ -688,7 +719,7 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
     const current = () => {
       if (stopped || origin !== expected || !isVisible() || !bindingIsCurrent(expected)) return false;
       const raw = readReturnRaw();
-      return raw !== undefined && (raw === returnRaw || raw === proposedReturn?.raw || (raw === null && inheritedReturn));
+      return raw !== undefined && (raw === returnRaw || raw === proposedReturn?.raw || inheritedMissing(raw));
     };
     if (!current() || !canRestore(expected, record.scope)) return false;
     try {
@@ -702,7 +733,7 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
     const proposal = proposedReturn;
     if (!proposal || !discovery) return false;
     const raw = readReturnRaw();
-    if (raw === null && returnRaw !== null && inheritedReturn) {
+    if (returnRaw !== null && inheritedMissing(raw)) {
       // Neither journal value remains. Continue with the latest known state of the same acknowledged operation.
       returnRaw = null;
       returnRecord = proposal.record;
@@ -892,6 +923,8 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
     returnRequest = undefined;
     cancelingReturn = false;
     returnWithdrawn = false;
+    // The inherited operation is settled. A later departure never continues on a missing journal.
+    inheritedOperation = undefined;
     // Reopen using a fresh restore decision for the original credential, including the committed floor.
     readbackFailed();
     restoringDocument = true;
@@ -928,10 +961,10 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
         || grant.credential !== candidate.credential || grant.startedAt !== fence.startedAt
         || !Number.isSafeInteger(grant.expiresAt) || grant.expiresAt <= grant.startedAt || grant.expiresAt > deadline
         || !Number.isSafeInteger(grant.minimumRevision) || grant.minimumRevision < minimumRevision) return;
-      deadline = grant.expiresAt;
+      // Keep the validated cutoff and floor even if the clock or the discovery update fails.
+      adoptLimits(grant.expiresAt, grant.minimumRevision);
       const now = time();
       if (now === undefined || now < grant.startedAt || now >= deadline) return;
-      minimumRevision = grant.minimumRevision;
       if (!rememberDeadline()) return;
       decision = grant;
       const admission = admissionFor(expected, grant, material);
@@ -1233,6 +1266,7 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
         known.departure = returnUnresolved()
           ? Object.freeze({ raw: returnRaw, record: returnRecord, proposed: proposedReturn && { ...proposedReturn } })
           : undefined;
+        known.predecessor = absentPredecessor();
       }
     }
     documentRetired = true;
@@ -1277,7 +1311,13 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
           returnRaw = departure.raw;
           returnRecord = departure.record;
           proposedReturn = departure.proposed && { ...departure.proposed };
-          journalLoaded = inheritedReturn = returnWithdrawn = true;
+          inheritedOperation = (proposedReturn?.record ?? returnRecord)?.operation.requestId;
+          journalLoaded = returnWithdrawn = true;
+        } else if (inherited.predecessor) {
+          // Resolved, not held. Readback and the next explicit return still require the journal to stay absent.
+          returnRaw = null;
+          returnRecord = inherited.predecessor;
+          journalLoaded = true;
         }
       }
       restoringDocument = true;

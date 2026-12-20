@@ -2055,6 +2055,145 @@ describe('marketplace document owner BFCache restoration', () => {
       await h.close();
     }
   });
+
+  it.each(['next generation', 'after an unread generation'] as const)(
+    'keeps a validated revision floor observed under an ambiguous upper bound in the %s', async later => {
+      const h = httpListing({ withDocumentOwner: true });
+      try {
+        await h.admit();
+        const { provider, win } = h.original;
+        const slot = 'ai-market:continuity:' + h.scope.flowId;
+        const sealed = sessionStorage.getItem(slot);
+        expect(h.snapshot().revision).toBe(1);
+        await bfcache('pagehide', win);
+        // A valid readback raises the floor. The upper estimate reaches the cutoff while the lower bound stays below it.
+        h.setFloor(2);
+        h.clock.monotonic = h.clock.wall = 59_498;
+        await bfcache('pageshow', win);
+        expect(h.endpoints()).toEqual([...admitted, 'restore']);
+        expect(provider.snapshot().admission).toBeUndefined();
+        expect(question()).toBe('');
+        await bfcache('pagehide', win);
+        if (later === 'after an unread generation') {
+          h.setAuthority('restore', undefined, false);
+          await bfcache('pageshow', win);
+          expect(h.endpoints()).toEqual([...admitted, 'restore']);
+          await bfcache('pagehide', win);
+          h.setAuthority('restore', 'active', false);
+        }
+        // A later generation samples a regressed but qualified clock and receives the older floor.
+        h.setFloor(1);
+        h.clock.monotonic = h.clock.wall = 1_000;
+        await bfcache('pageshow', win);
+        await act(async () => h.setAuthority('restore', 'active'));
+        expect(h.endpoints()).toEqual([...admitted, 'restore', 'restore', 'restore']);
+        expect(provider.snapshot().admission).toBeUndefined();
+        expect(question()).toBe('');
+        expect(screen.queryByRole('button', { name: 'Ask allAI' })).toBeNull();
+        expect(sessionStorage.getItem(slot)).toBe(sealed);
+        expect(h.turns()).toHaveLength(0);
+        expect(h.returnRequests).toEqual([]);
+        expect(router.push).not.toHaveBeenCalled();
+      } finally { await h.close(); }
+    },
+  );
+
+  it.each((['immediately', 'after another persisted cycle'] as const).flatMap(timing =>
+    (['login', 'register'] as const).map(entry => ({ timing, entry })),
+  ))('chains an explicit $entry return $timing from a cancellation settled on a missing journal', async ({ timing, entry }) => {
+    const h = httpListing({ withDocumentOwner: true });
+    const prepare = deferred<Response>();
+    try {
+      await h.admit();
+      const { provider, win } = h.original;
+      h.setAuthority('prepare', 'active', false);
+      h.setAuthority('cancel', 'active', false);
+      h.held.set('prepare', prepare.promise);
+      await chooseHttpReturn('login');
+      const original = h.returnRequests[0].operation;
+      await bfcache('pagehide', win);
+      sessionStorage.removeItem(LISTING_RETURN_JOURNAL);
+      await bfcache('pageshow', win);
+      expect(h.returnRequests.map(({ endpoint }) => endpoint)).toEqual(['prepare', 'cancel']);
+      expect(question()).toBe(first);
+      expect(sessionStorage.getItem(LISTING_RETURN_JOURNAL)).toBeNull();
+      if (timing === 'after another persisted cycle') {
+        await bfcache('pagehide', win);
+        await bfcache('pageshow', win);
+        // The settled predecessor is carried in memory. Nothing is canceled again or written back.
+        expect(h.returnRequests.map(({ endpoint }) => endpoint)).toEqual(['prepare', 'cancel']);
+        expect(h.resolveNavigation).toHaveBeenCalledOnce();
+        expect(h.endpoints().filter(endpoint => endpoint === 'restore')).toHaveLength(2);
+        expect(question()).toBe(first);
+        expect(sessionStorage.getItem(LISTING_RETURN_JOURNAL)).toBeNull();
+      }
+      await act(async () => prepare.resolve(h.receipt('prepare')));
+      expect(router.push).not.toHaveBeenCalled();
+
+      edit(independent);
+      h.held.set('prepare', Promise.resolve(h.receipt('prepare', 'd2'.repeat(32))));
+      await chooseHttpReturn(entry);
+      expect(h.returnRequests.map(({ endpoint }) => endpoint)).toEqual(['prepare', 'cancel', 'prepare']);
+      const next = h.returnRequests[2].operation;
+      expect(next).toMatchObject({ previousAttemptId: 'c1'.repeat(32), entry, revision: 2 });
+      expect(next.requestId).not.toBe(original.requestId);
+      expect(JSON.parse(sessionStorage.getItem(LISTING_RETURN_JOURNAL)!)).toMatchObject({ phase: 'prepared', operation: next });
+      expect(router.push).toHaveBeenCalledExactlyOnceWith(entry === 'login' ? authURL : registrationURL);
+
+      // The missing-journal allowance ended with the inherited operation. A live departure stays held without cancel.
+      const resolved = h.resolveNavigation.mock.calls.length;
+      sessionStorage.removeItem(LISTING_RETURN_JOURNAL);
+      await lifecycle('focus', win);
+      await act(async () => fireEvent.click(screen.getByRole('button', { name: copy.cancel })));
+      expect(screen.getByRole('button', { name: copy.cancel })).toBeTruthy();
+      expect(h.returnRequests.map(({ endpoint }) => endpoint)).toEqual(['prepare', 'cancel', 'prepare']);
+      expect(h.resolveNavigation).toHaveBeenCalledTimes(resolved);
+      expect(provider.snapshot().admission).toBeUndefined();
+      expect(sessionStorage.getItem(LISTING_RETURN_JOURNAL)).toBeNull();
+      expect(h.turns()).toHaveLength(0);
+    } finally { await h.close(); }
+  });
+
+  it.each(['foreign journal', 'unresolved cancellation'] as const)(
+    'refuses a new return from a missing-journal departure with a %s', async state => {
+      const h = httpListing({ withDocumentOwner: true });
+      const prepare = deferred<Response>();
+      const resolution = deferred<ListingNavigationResolution>();
+      try {
+        await h.admit();
+        const { provider, win } = h.original;
+        h.setAuthority('prepare', 'active', false);
+        h.setAuthority('cancel', 'active', false);
+        h.held.set('prepare', prepare.promise);
+        await chooseHttpReturn('login');
+        const stored = JSON.parse(sessionStorage.getItem(LISTING_RETURN_JOURNAL)!);
+        await bfcache('pagehide', win);
+        sessionStorage.removeItem(LISTING_RETURN_JOURNAL);
+        if (state === 'unresolved cancellation') h.resolveNavigation.mockReturnValue(resolution.promise);
+        for (const _cycle of [1, 2]) {
+          await bfcache('pageshow', win);
+          if (state === 'foreign journal') break;
+          await bfcache('pagehide', win);
+        }
+        const foreign = JSON.stringify({ ...stored, operation: { ...stored.operation, requestId: '01234567-abcd-4abc-8abc-0000000000ff' } });
+        if (state === 'foreign journal') {
+          expect(question()).toBe(first);
+          await bfcache('pagehide', win);
+          sessionStorage.setItem(LISTING_RETURN_JOURNAL, foreign);
+          await bfcache('pageshow', win);
+        } else await bfcache('pageshow', win);
+        // Neither a replaced journal nor an unvalidated cancellation can serve as the chained predecessor.
+        expect(provider.snapshot().admission).toBeUndefined();
+        expect(question()).toBe('');
+        expect(screen.queryByRole('button', { name: copy.sellerSignIn })).toBeNull();
+        expect(screen.queryByRole('button', { name: copy.sellerSignUp })).toBeNull();
+        expect(h.returnRequests.map(({ endpoint }) => endpoint))
+          .toEqual(state === 'foreign journal' ? ['prepare', 'cancel'] : ['prepare']);
+        expect(sessionStorage.getItem(LISTING_RETURN_JOURNAL)).toBe(state === 'foreign journal' ? foreign : null);
+        expect(router.push).not.toHaveBeenCalled();
+      } finally { await h.close(); }
+    },
+  );
 });
 
 describe('HTTP listing return navigation', () => {

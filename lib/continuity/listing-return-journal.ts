@@ -86,17 +86,22 @@ function canAdvance(previous: ListingReturnJournal | undefined, next: ListingRet
 
 /** Return the acknowledged storage value for the caller's next update. Historical bounds identify
  * an existing operation after readback shortens the live deadline. New operations use the live fence.
- * Expose the exact successor before the write so a caller can reconcile a lost acknowledgement. */
+ * Expose the exact successor before the write so a caller can reconcile a lost acknowledgement.
+ * `absentPredecessor` is a validated cancellation settled in memory after its journal disappeared. It applies only
+ * while storage is confirmed absent, and only a new pending operation chained to its receipt can follow it. */
 export function saveListingReturnJournal(storage: JournalStorage, fence: ListingReadbackFence,
-  expectedRaw: string | null, record: ListingReturnJournal, beforeWrite?: (raw: string) => void): string | undefined {
+  expectedRaw: string | null, record: ListingReturnJournal, beforeWrite?: (raw: string) => void,
+  absentPredecessor?: ListingReturnJournal): string | undefined {
   try {
     const historical = record.phase === 'canceled';
     if (!validJournal(record, fence, historical)) return;
     const raw = JSON.stringify(record);
     if (!readListingReturnJournal(raw, fence, historical)) return;
+    if (absentPredecessor && (expectedRaw !== null || absentPredecessor.phase !== 'canceled'
+      || !readListingReturnJournal(JSON.stringify(absentPredecessor), fence, true))) return;
     const current = storage.getItem(LISTING_RETURN_JOURNAL);
     if (current !== expectedRaw) return;
-    const previous = current === null ? undefined : readListingReturnJournal(current, fence, true);
+    const previous = current === null ? absentPredecessor : readListingReturnJournal(current, fence, true);
     if ((current !== null && !previous) || !canAdvance(previous, record)) return;
     beforeWrite?.(raw);
     storage.setItem(LISTING_RETURN_JOURNAL, raw);
