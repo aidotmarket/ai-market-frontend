@@ -156,6 +156,9 @@ export function createMarketplaceListingDocumentOwner(document: Document, deps: 
   });
 
   function observeRoute(next?: string | null) {
+    // Disposal stops route discovery, not restoration: a committed departure while awaiting visibility
+    // cancels the reload for good, even when it arrives without popstate and the listing route returns.
+    if (restore === 'awaiting-visible' && next !== undefined && next !== engaged) settleRestore('retired');
     if (disposed) return;
     if (next !== undefined && pathname !== next) {
       pathname = next;
@@ -201,8 +204,9 @@ export function createMarketplaceListingDocumentOwner(document: Document, deps: 
 
   function settleRestore(next: 'reloading' | 'retired') {
     restore = next;
-    document.removeEventListener('visibilitychange', reloadWhenVisible, true);
+    // Remove in reverse of installation.
     win?.removeEventListener('popstate', reloadWhenVisible, true);
+    document.removeEventListener('visibilitychange', reloadWhenVisible, true);
   }
 
   function reloadWhenVisible() {

@@ -1929,6 +1929,84 @@ describe('Back/Forward cache restoration of listing continuity', () => {
       } finally { await h.close(); }
     },
   );
+
+  it('retires a hidden persisted restore after committed client route renders away and back without popstate', async () => {
+    const h = httpListing({ withDocumentOwner: true, reload: 'spy' });
+    const visibility = visibilityControl();
+    const slot = 'ai-market:continuity:' + h.scope.flowId;
+    try {
+      const view = await h.admit();
+      edit(independent);
+      const sealed = sessionStorage.getItem(slot);
+      expect(sealed).toBeTruthy();
+      const tab = Object.entries(sessionStorage);
+      const endpoints = [...h.endpoints()];
+
+      await visibility(h.original, 'hidden');
+      await transition(h.original, 'pagehide', true);
+      await transition(h.original, 'pageshow', true);
+      expect(h.original.reload).not.toHaveBeenCalled();
+      expect(h.original.provider.requiresFreshDocument?.()).toBe(true);
+      const reconciles = h.f.adapter.reconcile.mock.calls.length;
+      const decided = h.decisions.mock.calls.length;
+
+      // Client navigation commits /listings, then the listing again, while hidden and with no popstate.
+      route('/listings');
+      await act(async () => view.rerender(h.listing(h.original)));
+      expect(screen.queryByRole('textbox', { name: 'Your question' })).toBeNull();
+      route(destination);
+      await act(async () => view.rerender(h.listing(h.original)));
+      expect(question()).toBe('');
+      await visibility(h.original, 'visible');
+      expect(h.original.reload).not.toHaveBeenCalled();
+      expect(h.original.provider.requiresFreshDocument?.()).toBe(true);
+
+      await churn(h, h.original);
+      await visibility(h.original, 'hidden');
+      await visibility(h.original, 'visible');
+      expect(h.original.reload).not.toHaveBeenCalled();
+      expect(h.original.provider.requiresFreshDocument?.()).toBe(true);
+      expect(h.original.provider.snapshot().admission).toBeUndefined();
+      expect(h.f.adapter.reconcile).toHaveBeenCalledTimes(reconciles);
+      expect(h.decisions).toHaveBeenCalledTimes(decided);
+      expect(h.endpoints()).toEqual(endpoints);
+      expect(question()).toBe('');
+      expect(screen.queryByRole('button', { name: 'Ask allAI' })).toBeNull();
+      expect(sessionStorage.getItem(slot)).toBe(sealed);
+      expect(Object.entries(sessionStorage)).toEqual(tab);
+      expect(h.returnRequests).toEqual([]);
+      expect(router.push).not.toHaveBeenCalled();
+    } finally { await h.close(); }
+  });
+
+  it.each(['initial clock', 'unsealed delivery'] as const)(
+    'does not reload after a failed %s and leaves the account-bound return adapter working', async failure => {
+      const h = httpListing({ withDocumentOwner: true, reload: 'spy' });
+      try {
+        if (failure === 'initial clock') h.held.set('clock', Promise.resolve(h.response('clock', undefined, 503)));
+        else h.held.set('checkpoint', Promise.resolve(h.response('checkpoint', undefined, 503)));
+        render(h.listing(h.original));
+        await screen.findByRole('textbox', { name: 'Your question' });
+        await act(async () => edit(first));
+        expect(h.endpoints()).toEqual(failure === 'initial clock' ? ['clock'] : ['clock', 'visit', 'checkpoint']);
+        expect(h.original.provider.engagedDestination?.()).toBeUndefined();
+        const tab = Object.entries(sessionStorage);
+
+        await transition(h.original, 'pagehide', true);
+        await transition(h.original, 'pageshow', true);
+        expect(h.original.reload).not.toHaveBeenCalled();
+        expect(h.original.provider.requiresFreshDocument?.()).toBe(false);
+        expect(h.endpoints()).not.toContain('revalidate');
+        expect(Object.entries(sessionStorage)).toEqual(tab);
+
+        // The boundary's independent return adapter is not fenced by an unengaged restoration.
+        const reconciles = h.f.adapter.reconcile.mock.calls.length;
+        await lifecycle('focus');
+        expect(h.f.adapter.reconcile.mock.calls.length).toBeGreaterThan(reconciles);
+        expect(h.original.reload).not.toHaveBeenCalled();
+      } finally { await h.close(); }
+    },
+  );
 });
 
 describe('HTTP listing return navigation', () => {
