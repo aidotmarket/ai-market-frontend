@@ -8,12 +8,16 @@
 // Two entries per listing and account:
 // - the record `{prefix}{listing}:{account}`: the exact attempt, written once into
 //   an empty readable slot before the POST and never rewritten, only removed;
-// - the retry permission `{prefix}retry:{listing}:{account}`: the attempt's key,
-//   written after the record and read back before the POST.
-// A record is retryable only while its permission holds its key; any other
-// record (interrupted write, settled or conflicting attempt whose removal was
-// refused) is support only. Every removal or overwrite compares the exact entry
-// first, so a replacement is never removed or overwritten.
+// - the retry permission `{prefix}retry:{listing}:{account}`: the attempt's key.
+// Support only is the durable default. A record is written without a live
+// permission, and the permission is verified disarmed (absent or withdrawn)
+// immediately before every POST, first or retry. Only an ordinary ambiguous
+// response (network loss, 401, 403, 404, 429, 503, unknown) positively restores
+// the exact permission, verified by reading it back. So a known conflict, an
+// interrupted flight or storage that refuses the restore always leaves the exact
+// immutable record for authenticated support, never a retry or a fresh key.
+// Every removal or overwrite compares the exact entry first, so a replacement is
+// never removed or overwritten.
 import {
   ENTERPRISE_IDEMPOTENCY_KEY, ENTERPRISE_REVIEW_REVISION, ENTERPRISE_STORAGE_PREFIX,
   enterpriseSettlementRequestsEnabled, isEnterpriseSettlementCents,
@@ -22,8 +26,10 @@ import type { EnterpriseSettlementAttempt } from './api';
 
 /**
  * `pending` may be retried with its key; `held` is support only. `unknown` is a
- * malformed record and `unavailable` a slot that cannot be read; neither is
- * treated as absent. Only `none` (a readable, empty slot) admits a new attempt.
+ * malformed record or an orphaned permission beside an empty record, and
+ * `unavailable` an entry that cannot be read; neither is treated as absent. Only
+ * `none` (both entries readable, the record empty and the permission disarmed)
+ * admits a new attempt.
  */
 export type StoredEnterpriseAttempt =
   | { kind: 'none' }
@@ -92,59 +98,83 @@ function recordHolds(userId: string, target: EnterpriseSettlementAttempt) {
   return slot.kind === 'record' && sameEnterpriseAttempt(slot.attempt, target);
 }
 
+/**
+ * The single reader of both entries, used for initialization, confirmation,
+ * retry and recovery.
+ */
 export function readEnterpriseAttempt(listingId: string, userId: string): StoredEnterpriseAttempt {
   const slot = readRecord(listingId, userId);
-  if (slot.kind === 'empty') return { kind: 'none' };
-  if (slot.kind !== 'record') return slot;
+  if (slot.kind === 'unavailable' || slot.kind === 'unknown') return slot;
+  const permission = readPermission(listingId, userId);
+  if (slot.kind === 'empty') {
+    // A lost record beside a live (or any unrecognised) permission is uncertain
+    // intent, and an unreadable permission proves nothing: neither admits a new
+    // attempt, and the permission is kept for support.
+    if (permission === undefined) return { kind: 'unavailable' };
+    return permission === null || permission === WITHDRAWN ? { kind: 'none' } : { kind: 'unknown' };
+  }
   // A missing, unreadable, withdrawn or different permission never grants a retry.
-  return { kind: readPermission(listingId, userId) === slot.attempt.idempotency_key ? 'pending' : 'held', attempt: slot.attempt };
+  return { kind: permission === slot.attempt.idempotency_key ? 'pending' : 'held', attempt: slot.attempt };
 }
 
-/**
- * End retry of this attempt: remove its permission, or else overwrite it with a
- * non-key marker, each only while it is still exactly this attempt's key. True
- * once storage no longer grants a retry of this attempt.
- */
-export function withdrawEnterpriseRetry(userId: string, target: EnterpriseSettlementAttempt): boolean {
+/** Remove this attempt's permission, or else overwrite it with a non-key marker, each only while it is still exactly its key. */
+function withdrawRetry(userId: string, target: EnterpriseSettlementAttempt) {
   const key = permissionKey(target.listing_id, userId);
   const grants = () => readPermission(target.listing_id, userId) === target.idempotency_key;
   if (grants()) tryMutate(storage(), store => store.removeItem(key));
   if (grants()) tryMutate(storage(), store => store.setItem(key, WITHDRAWN));
-  const permission = readPermission(target.listing_id, userId);
-  return permission !== undefined && permission !== target.idempotency_key;
 }
 
 /**
- * Persist a fresh attempt only into an empty, readable slot: the record, then
- * its retry permission, each verified by reading it back. If the permission
- * cannot be written the record is rolled back; a record that cannot be rolled
- * back stays support only. Otherwise returns the slot as found.
+ * Required immediately before every POST: the exact record is stored and its
+ * permission is readable and no longer grants a retry (withdrawn here if it
+ * did). False means the POST must not be sent.
+ */
+export function disarmEnterpriseRetry(userId: string, target: EnterpriseSettlementAttempt): boolean {
+  withdrawRetry(userId, target);
+  const permission = readPermission(target.listing_id, userId);
+  return permission !== undefined && permission !== target.idempotency_key && recordHolds(userId, target);
+}
+
+/**
+ * After an ordinary ambiguous response only: restore the exact retry permission
+ * beside the exact record, never over another attempt's or an unreadable
+ * permission. True only once both read back; otherwise the attempt stays
+ * support only.
+ */
+export function armEnterpriseRetry(userId: string, target: EnterpriseSettlementAttempt): boolean {
+  if (!recordHolds(userId, target)) return false;
+  const found = readPermission(target.listing_id, userId);
+  if (found !== target.idempotency_key) {
+    if (found !== null && found !== WITHDRAWN) return false;
+    tryMutate(storage(), store => store.setItem(permissionKey(target.listing_id, userId), target.idempotency_key));
+  }
+  return readPermission(target.listing_id, userId) === target.idempotency_key && recordHolds(userId, target);
+}
+
+/**
+ * Persist a fresh attempt only when both entries are readable and empty (or the
+ * permission is withdrawn): the record alone, verified by reading it back. It
+ * carries no live permission, so it is support only until a response proves an
+ * ordinary ambiguity. Otherwise returns what was found.
  */
 export function writeNewEnterpriseAttempt(
   userId: string, target: EnterpriseSettlementAttempt,
 ): { ok: true } | { ok: false; stored: StoredEnterpriseAttempt } {
   const found = readEnterpriseAttempt(target.listing_id, userId);
   if (found.kind !== 'none') return { ok: false, stored: found };
-  const store = storage();
-  tryMutate(store, s => s.setItem(recordKey(target.listing_id, userId), JSON.stringify({ v: 1, ...target })));
-  if (recordHolds(userId, target)) {
-    tryMutate(store, s => s.setItem(permissionKey(target.listing_id, userId), target.idempotency_key));
-    if (readPermission(target.listing_id, userId) === target.idempotency_key && recordHolds(userId, target)) return { ok: true };
-    // Interrupted persistence: nothing is sent.
-    withdrawEnterpriseRetry(userId, target);
-    if (recordHolds(userId, target)) tryMutate(store, s => s.removeItem(recordKey(target.listing_id, userId)));
-  }
-  return { ok: false, stored: readEnterpriseAttempt(target.listing_id, userId) };
+  tryMutate(storage(), s => s.setItem(recordKey(target.listing_id, userId), JSON.stringify({ v: 1, ...target })));
+  return recordHolds(userId, target) ? { ok: true } : { ok: false, stored: readEnterpriseAttempt(target.listing_id, userId) };
 }
 
 /**
  * End this attempt after a valid receipt or a definitive stale response: withdraw
- * its permission, then remove its record, each only while it is still exactly
- * this attempt. Returns false while this tab still holds the record (removal
- * refused); with the permission withdrawn it is support only after a reload.
+ * any permission it still holds, then remove its record, each only while it is
+ * still exactly this attempt. Returns false while this tab still holds the
+ * record (removal refused); without a permission it is support only.
  */
 export function settleEnterpriseAttempt(userId: string, target: EnterpriseSettlementAttempt): boolean {
-  withdrawEnterpriseRetry(userId, target);
+  withdrawRetry(userId, target);
   if (recordHolds(userId, target)) tryMutate(storage(), store => store.removeItem(recordKey(target.listing_id, userId)));
   const slot = readRecord(target.listing_id, userId);
   return slot.kind === 'empty' || (slot.kind === 'record' && !sameEnterpriseAttempt(slot.attempt, target));

@@ -17,8 +17,8 @@ import {
 import { listingLoginContinuationHref } from '@/lib/request-auth-return';
 import { holdListingLoginReturn } from '@/lib/listing-login-return';
 import {
-  readEnterpriseAttempt, sameEnterpriseAttempt, settleEnterpriseAttempt, withdrawEnterpriseRetry, writeNewEnterpriseAttempt,
-  type StoredEnterpriseAttempt,
+  armEnterpriseRetry, disarmEnterpriseRetry, readEnterpriseAttempt, retireEnterpriseAttempts, sameEnterpriseAttempt,
+  settleEnterpriseAttempt, writeNewEnterpriseAttempt, type StoredEnterpriseAttempt,
 } from '@/lib/enterprise-settlement-attempts';
 import {
   getEnterpriseSettlementReview, submitEnterpriseSettlementRequest,
@@ -117,11 +117,12 @@ interface Props {
 export default function EnterpriseSettlementRequest({ listingId, slug }: Props) {
   const { user, token, isAuthenticated, hydrated, isLoading } = useAuthStore();
   // Every page-session owner change (sign-in, logout, BFCache restore, cross-tab
-  // signal) remounts the control: outstanding work is retired, lookups rerun and
-  // tab storage is read again. A remount after a change re-establishes the
-  // account by one refresh before its token is used.
+  // signal) retires the control: outstanding work is abandoned and late results
+  // are ignored. A signed-in viewer's account is then confirmed by one refresh
+  // before any stored attempt, private lookup or token is used again.
   const owner = useSyncExternalStore(subscribeAuthSessionOwner, authSessionOwner, authSessionOwner);
   const [mountedOwner] = useState(owner);
+  const [confirmedOwner, setConfirmedOwner] = useState<number | null>(null);
   useEffect(() => (enterpriseSettlementRequestsEnabled() ? installAuthSessionOwnerSignals() : undefined), []);
   if (!enterpriseSettlementRequestsEnabled()) return null;
   const identity = isAuthenticated && token ? user?.id : null;
@@ -129,8 +130,66 @@ export default function EnterpriseSettlementRequest({ listingId, slug }: Props) 
   if (!ENTERPRISE_LISTING_ID.test(id)) return null;
   // Wait for auth hydration and for the signed-in account to load.
   if (!hydrated || isLoading || identity === undefined) return null;
+  const established = owner === mountedOwner || owner === confirmedOwner;
+  if (identity && !established) {
+    return <ConfirmAccount key={owner} owner={owner} slug={slug} onConfirmed={() => setConfirmedOwner(owner)} />;
+  }
   return <RequestControl key={`${id}:${identity ?? 'anonymous'}:${owner}`} listingId={id} slug={slug}
-    userId={identity ?? undefined} owner={owner} established={owner === mountedOwner} />;
+    userId={identity ?? undefined} owner={owner} established={established} />;
+}
+
+const CONFIRMING = 'Confirming your session…';
+
+/**
+ * After an owner change, the account is unknown until one refresh issues a new
+ * token for whichever account now holds the session. Until then nothing
+ * account-specific is shown or looked up; a different account's attempts leave
+ * with the old identity (`store/auth.ts`), a confirmed same account keeps its
+ * own, and a terminal refusal returns to this listing (expiry, so they stay).
+ */
+function ConfirmAccount({ owner, slug, onConfirmed }: { owner: number; slug: string; onConfirmed: () => void }) {
+  const [failed, setFailed] = useState(false);
+  const busy = useRef(false);
+  const live = useRef(true);
+  const listingPath = `/listings/${encodeURIComponent(slug)}`;
+
+  const resolve = async () => {
+    if (busy.current) return;
+    busy.current = true;
+    setFailed(false);
+    const before = useAuthStore.getState().token;
+    const release = holdListingLoginReturn(listingPath, owner);
+    try { await useAuthStore.getState().refreshAuth(); } catch { /* reported below */ } finally { release(); }
+    busy.current = false;
+    if (!live.current || !isAuthSessionOwner(owner)) return;
+    const state = useAuthStore.getState();
+    const identity = authSessionIdentity(state);
+    const subject = accessTokenSessionClaims(state.token)?.sub;
+    if (identity && typeof subject === 'string' && subject !== identity) {
+      // The renewed credential names another account: a confirmed change.
+      retireEnterpriseAttempts(identity, subject);
+    } else if (identity && state.token && state.token !== before) {
+      onConfirmed();
+      return;
+    }
+    setFailed(true);
+  };
+
+  useEffect(() => {
+    live.current = true;
+    void resolve();
+    return () => { live.current = false; };
+    // One resolution per owner; this component is keyed by it.
+  }, []);
+
+  return <section aria-label="Enterprise Wire / Escrow.com request" aria-live="polite" aria-busy={!failed}
+    className="mt-4 space-y-3 text-sm text-gray-600">
+    {failed ? <>
+      <p role="alert">{SESSION_ERROR}</p>
+      <button type="button" onClick={() => void resolve()} className={secondaryButton}>Try again</button>
+      <SupportHint />
+    </> : <p role="status">{CONFIRMING}</p>}
+  </section>;
 }
 
 type Phase =
@@ -193,10 +252,25 @@ function RequestControl({ listingId, slug, userId, owner, established }: Props &
     };
   }, []);
 
+  // A refusal bound to an older session token is obsolete once the session changes.
+  const view: Phase = phase.name === 'support' && phase.refusedToken && phase.refusedToken !== currentToken ? { name: 'idle' } : phase;
+  // Signed-in viewers see a new-request entry only after both lookups pass. A
+  // kept attempt stays visible without them; unreadable storage proves no
+  // attempt, so it is shown only beside the entry.
+  const kept = view.name === 'pending' || view.name === 'working' || view.name === 'received'
+    || (view.name === 'support' && !view.unreadable);
+  const lookupWanted = !!userId && !kept;
+  const lookupStarted = useRef(false);
+
   useEffect(() => {
-    if (!userId) return;
-    let cancelled = false;
-    const active = () => !cancelled;
+    // Only a state that can lead to a new review needs the lookups, once per
+    // mount; a restored pending or support-only attempt never starts them.
+    if (!userId || !lookupWanted || lookupStarted.current) return;
+    lookupStarted.current = true;
+    const active = () => live.current;
+    // A 401 here can start the shared refresh; its terminal refusal returns to
+    // this listing while this owner's lookups are outstanding.
+    const release = holdListingLoginReturn(listingPath, owner);
     // A pending, failed or malformed lookup never grants a new submission.
     (async () => {
       const isOwner = await getListingOwnership(listingId, { strict: true });
@@ -204,9 +278,8 @@ function RequestControl({ listingId, slug, userId, owner, established }: Props &
       if (isOwner !== false) { setLookup('excluded'); return; }
       const none = await noBlockingOrder(listingId, active);
       if (active()) setLookup(none ? 'eligible' : 'excluded');
-    })().catch(() => { if (active()) setLookup('excluded'); });
-    return () => { cancelled = true; };
-  }, [listingId, userId]);
+    })().catch(() => { if (active()) setLookup('excluded'); }).finally(release);
+  }, [listingId, userId, lookupWanted, listingPath, owner]);
 
   /** The same mounted listing, account and owner still own this asynchronous result. */
   const current = (request: AbortController) => live.current && controller.current === request && !request.signal.aborted
@@ -299,7 +372,14 @@ function RequestControl({ listingId, slug, userId, owner, established }: Props &
         if (!current(request)) return;
       }
       if (!token) {
-        setPhase({ name: 'pending', attempt, reason: 'session' });
+        // Nothing was sent: keep the exact attempt retryable after recovery.
+        keepRetryable(attempt, 'session');
+        return;
+      }
+      // Support only is the durable default while the POST is outstanding: an
+      // interruption, a conflict or refused storage never leaves a retry behind.
+      if (!disarmEnterpriseRetry(userId, attempt)) {
+        setPhase({ name: 'support', message: HELD, attempt });
         return;
       }
       const result = await submitEnterpriseSettlementRequest(attempt, token, request.signal);
@@ -320,17 +400,23 @@ function RequestControl({ listingId, slug, userId, owner, established }: Props &
             : { name: 'notice', message: `${message} Review the current details and confirm again.`, alert: true, action: 'Review current details' });
         }
       } else if (failure === 'idempotency_conflict') {
-        // Stop: support reconciles. Never retried or replaced from this tab.
-        withdrawEnterpriseRetry(userId, attempt);
+        // Stop: support reconciles. The permission was disarmed before the POST
+        // and is never restored, so no retry or replacement is offered here.
         setPhase({ name: 'support', message: CONFLICT, attempt });
       } else {
-        setPhase({ name: 'pending', attempt, reason: pendingReason(failure) });
+        keepRetryable(attempt, pendingReason(failure));
       }
     } catch {
-      // Aborted by a scope change. The stored attempt stays for its own account.
+      // Aborted by a scope change. The stored attempt stays support only for its own account.
     } finally {
       if (controller.current === request) busy.current = false;
     }
+  };
+
+  /** Ordinary ambiguity only: restore the exact retry permission, or else support only. */
+  const keepRetryable = (attempt: EnterpriseSettlementAttempt, reason: PendingReason) => {
+    setPhase(userId && armEnterpriseRetry(userId, attempt) ? { name: 'pending', attempt, reason }
+      : { name: 'support', message: HELD, attempt });
   };
 
   const confirm = (selected: EnterpriseSettlementReview, rail: EnterpriseSettlementRail | null) => {
@@ -379,13 +465,6 @@ function RequestControl({ listingId, slug, userId, owner, established }: Props &
       : recheckedPhase(stored));
   };
 
-  // A refusal bound to an older session token is obsolete once the session changes.
-  const view: Phase = phase.name === 'support' && phase.refusedToken && phase.refusedToken !== currentToken ? { name: 'idle' } : phase;
-  // Signed-in viewers see a new-request entry only after both lookups pass. A
-  // kept attempt stays visible; unreadable storage proves no attempt, so it is
-  // shown only beside the entry.
-  const kept = view.name === 'pending' || view.name === 'working' || view.name === 'received'
-    || (view.name === 'support' && !view.unreadable);
   if (userId && !eligible && !kept) return null;
   const working = view.name === 'reviewing' || view.name === 'working';
 

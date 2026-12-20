@@ -42,7 +42,10 @@ After auth hydration, signed-in buyers also need a strict ownership lookup
 a UUID `listing_id` and a string `status`. Any order for the listing outside
 `cancelled`/`refunded` blocks. A failed, malformed, oversized or incomplete lookup
 hides the entry. The server review and write decide eligibility for every
-submission.
+submission. The lookups run once per mount and only for a state that can lead to
+a new review: a restored pending or support-only attempt is shown without them,
+and they start only if that attempt later ends in a fresh review (for example
+after `listing_changed`).
 
 ## Contract and session
 
@@ -66,10 +69,12 @@ confirm again; nothing is submitted automatically.
 Signed-in viewers are never sent to `/login` by the control. Recovery uses the
 existing `refreshAuth`, unchanged. A refresh counts only when it issues a new
 token for the same account under an unchanged page-session owner. A terminal
-refresh refusal is cleared by the shared refresh as before; its sign-in redirect
-uses the same listing-local URL while the control awaits its own refresh, under
-the same owner and on that exact listing page (`lib/listing-login-return.ts`).
-Every other caller keeps bare `/login`.
+refresh refusal is cleared by the shared refresh as before. Its sign-in redirect
+uses the same listing-local URL while the control awaits its own refresh, or
+while its strict ownership and paginated order lookups are outstanding (their
+`401` can start the shared refresh). This applies only under the same owner and
+on that exact listing page (`lib/listing-login-return.ts`). Holds are independent,
+so releasing one never drops another. Every other caller keeps bare `/login`.
 
 - Review `401`: one bounded refresh, then the `GET` is repeated once. Otherwise
   **Try again** and support.
@@ -81,31 +86,63 @@ Every other caller keeps bare `/login`.
   allows a fresh review.
 
 Page-session owner changes (sign-in, logout, Back/Forward cache restore or a
-cross-tab signal) remount the control: outstanding work is aborted and ignored,
-the lookups run again and tab storage is read again. The next explicit action
-first re-establishes the same account through one refresh.
+cross-tab signal) retire the control: outstanding work is aborted and late
+results are ignored. For a signed-in viewer the account is then unknown, so the
+control shows only a neutral **Confirming your session…** status. It shows no
+earlier intent, summary, rail or retry and makes no private lookup until one
+refresh (holding the listing return) issues a new token for whichever account
+now holds the session:
+
+- the same account: its stored attempt is read again (a pending attempt keeps
+  its original key for an explicit retry) and the lookups run if needed;
+- another account: the store's identity change retires the previous account's
+  attempts before anything is shown. A renewed credential naming another account
+  also retires them;
+- a refresh that issues nothing new or fails transiently: a neutral **Try again**
+  with support, still without the attempt;
+- a terminal refusal: the shared refresh clears the session and returns to this
+  listing. This is treated as expiry, so the attempt stays for the same account.
+
+An interrupted submission (owner change while the `POST` is outstanding) has its
+permission disarmed, so after confirmation it is support only with its record.
 
 ## Attempt persistence and recovery
 
-Before each `POST`, the control writes two `sessionStorage` entries
-(`lib/enterprise-settlement-attempts.ts`), neither holding a token, contact,
-receipt or case data, and never `localStorage`:
+Two `sessionStorage` entries per listing and account
+(`lib/enterprise-settlement-attempts.ts`). Neither holds a token, contact, receipt
+or case data, and `localStorage` is never used:
 
 - the record `aim.enterprise-settlement.v1:{listing}:{account}`: the immutable
   attempt (listing UUID, key, rail, revision, currency, cents), written only into
   an empty, readable slot and never rewritten;
 - the retry permission `aim.enterprise-settlement.v1:retry:{listing}:{account}`:
-  the attempt's key, written after the record.
+  the attempt's key, present only while a same-key retry is allowed.
 
-Both are read back before the `POST`, otherwise nothing is sent. A record is
-retryable only while its permission holds its key. If the permission cannot be
-written the record is rolled back, and a record whose rollback is refused is
-support only. Ending retry removes the permission, or else overwrites it with a
-non-key marker. Every removal or overwrite compares the exact entry first, so a
-replacement is never removed or overwritten. A readable empty slot is the only
-state that admits a new request. Unreadable storage, a malformed or unknown
-record, or a record that vanished or changed before a retry is uncertain intent:
-support only, never a retry or a new request.
+Support only is the durable default. A fresh confirmation writes and reads back
+the record alone, otherwise nothing is sent. Immediately before every `POST`
+(first send or retry), the exact record is read back and its permission must be
+readable and disarmed: removed, or else overwritten with a non-key marker.
+Otherwise nothing is sent and the attempt is support only. Only an ordinary
+ambiguous response (network loss, timeout, malformed `2xx`, unexpected status,
+`401`, `403`, `404`, `429`, `503`) restores the exact permission. It is never
+written over another attempt's or an unreadable permission, and is read back; if
+it cannot be restored the attempt is support only. As a result a known
+`409 idempotency_conflict`, an interrupted flight (abort, reload or owner change
+while the `POST` is outstanding) and storage that refuses writes all leave the
+exact record for authenticated support. None of them leaves a retry or allows a
+fresh key, across remounts and fresh-module reloads. Every removal or overwrite
+compares the exact entry first, so a replacement is never removed or overwritten.
+
+One reader interprets both entries for initialization, confirmation, retry and
+recovery. A new request is admitted only when both are readable, the record is
+empty and the permission is absent or withdrawn. The following are uncertain
+intent: support only, never a new review, a fresh key or a retry. The permission
+is left in place for support.
+
+- unreadable storage (either entry);
+- a malformed or unknown record;
+- a lost record beside a live or unrecognised permission (orphan);
+- a record that vanished or changed before a retry.
 
 The auth lifecycle (`store/auth.ts`) owns clearing, also after the buyer has left
 the listing. Explicit logout clears every attempt, and one refused key does not
@@ -119,25 +156,35 @@ own tab.
 | Outcome | Attempt | Buyer action |
 | --- | --- | --- |
 | Valid receipt | Cleared | None |
-| Valid receipt, removal refused | Kept, permission withdrawn: support only | Receipt shown with a note; support confirms |
-| Network loss, timeout, malformed `2xx`, unexpected status | Kept | Retry the same key or contact support |
-| `429`, `503`, `404` (shutdown or visibility) | Kept | Retry the same key or contact support |
-| `401` | Kept | **Restore session**, then explicit same-key retry |
+| Valid receipt, removal refused | Kept without permission: support only | Receipt shown with a note; support confirms |
+| Network loss, timeout, malformed `2xx`, unexpected status | Kept, permission restored | Retry the same key or contact support |
+| `429`, `503`, `404` (shutdown or visibility) | Kept, permission restored | Retry the same key or contact support |
+| `401` | Kept, permission restored | **Restore session**, then explicit same-key retry |
 | Terminal refresh refusal | Kept for the same account | Listing-local sign-in, then explicit same-key retry |
-| `403` | Kept | Support, or retry the same key |
-| Owner change while submitting | Kept | Explicit same-key retry (after one refresh) or support |
-| `409 idempotency_conflict` | Kept, permission withdrawn | Contact support; no retry or new submission |
-| `409 listing_changed` / `listing_ineligible`, first-send `422` | Cleared (if removal is refused: kept, permission withdrawn, support only) | Fresh review, new confirmation, new key |
-| Retry `422` | Kept | Retry or support |
-| Unreadable, malformed, vanished or replaced record, or no retry permission | Kept as found | Contact support |
+| `403` | Kept, permission restored | Support, or retry the same key |
+| Permission cannot be restored after any of the above | Kept without permission | Contact support |
+| Owner change, abort or reload while submitting | Kept without permission | Contact support (after the account is confirmed) |
+| `409 idempotency_conflict` | Kept without permission | Contact support; no retry or new submission |
+| `409 listing_changed` / `listing_ineligible`, first-send `422` | Cleared (if removal is refused: kept without permission, support only) | Fresh review, new confirmation, new key |
+| Retry `422` | Kept, permission restored | Retry or support |
+| Unreadable entry, malformed, vanished or replaced record, orphaned permission, or no retry permission | Kept as found | Contact support |
 
-Residual (genuine total refusal only): if storage refuses every mutation
-(`setItem` and `removeItem`) while reads work, a remount or reload can offer
-**Retry the same request** again for the same immutable attempt. The server
-answers that key with the same receipt or the same `409 idempotency_conflict`.
-A retried stale attempt is re-evaluated and refused again unless the listing has
-returned to that exact reviewed snapshot, in which case the buyer's original
-confirmed intent is recorded once. None creates a replacement intent.
+Storage that refuses every mutation sends nothing, because the record cannot be
+written first. There is no longer a total-refusal retry residual.
+
+Advisory residuals:
+
+- **Cross-tab logout (Fable L1).** Logout in another tab clears only that tab's
+  attempts. This tab sees an owner signal, withholds the attempt and confirms the
+  account. The resulting terminal refusal cannot be told apart from expiry, so
+  the account's attempts stay in this tab's `sessionStorage`. They are hidden
+  while signed out, restored only after the same account signs in here, and
+  dropped when another account signs in here. They hold no token or contact data.
+- **Abandoned flight.** A same-key retry is lost after an interruption mid-flight
+  even when the server never received the request. Support reconciles by the
+  buyer's identity.
+- **A first-send `404`** keeps a retryable attempt even though the backend rolls
+  back every `404` (Fable L2). This is the conservative direction.
 
 Support reconciliation runs through authenticated support with the buyer's
 identity (`/support`, no identifiers in the link). If the listing loses display
@@ -158,12 +205,14 @@ rtk proxy env NODE_OPTIONS=--no-experimental-webstorage npx vitest run \
 
 The AC7 suite uses the real auth store, shared refresh, page-session owner,
 attempt storage, sign-in form and OAuth/email callbacks (including callback 2FA).
-Only the network, the router and the two buyer lookups are replaced. Each test
+Only the network and the router are replaced. The two buyer lookups are
+replaced too, except in the real shared-refresh lookup cases, which send ownership
+and order `401`s through the real shared client. Each test
 loads fresh application modules, so a reload is real fresh module state. jsdom
 cannot perform a full-page navigation, so the tests observe the sign-in target
 through `loginNavigation`. Before enabling, verify in real Chrome (bundled
 headless or a staging profile, never production data): terminal refusal on
 review and on submit lands on the listing-local sign-in and returns with the kept
 attempt and no automatic `POST`; owner changes, Back/Forward cache restore and tab
-refocus end spinners and keep the attempt; another account sees no earlier
-attempt.
+refocus end spinners and withhold the attempt until the account is confirmed;
+another account sees no earlier attempt.

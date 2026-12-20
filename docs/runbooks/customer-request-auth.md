@@ -47,8 +47,10 @@ at build time. The exact caller contract is:
 - Use the same URL for the initial sign-in and for a later terminal session
   refusal on that listing. Without the `continuation=listing` marker, listing
   redirects keep their previous behaviour.
-- Terminal refusal: while the control awaits its own `refreshAuth`, it holds the
-  listing path (`lib/listing-login-return.ts`). The shared refresh's sign-in
+- Terminal refusal: while the control awaits its own `refreshAuth`, or while its
+  strict ownership and paginated order lookups (which can start the shared
+  refresh on a `401`) are outstanding, it holds the listing path
+  (`lib/listing-login-return.ts`). The shared refresh's sign-in
   redirect (`api/client.ts`) uses `listingLoginContinuationHref` only for the
   refused flight's own page-session owner while that exact listing is still the
   current page. Every other caller, a stale owner or route, a non-canonical path
