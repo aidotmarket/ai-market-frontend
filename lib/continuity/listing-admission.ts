@@ -23,12 +23,32 @@ type ReturnAuthority = (origin: Origin, scope: ListingScope, action: 'prepare' |
 export type ListingNavigationResolution = 'applied' | 'stale' | 'never-sent' | 'pending' | 'unknown' | 'denied' | undefined;
 type ResolveNavigation = (origin: Origin, scope: ListingScope, operation: ListingReturnJournal['operation'],
   signal: AbortSignal) => Promise<ListingNavigationResolution>;
-/** Bounds a retired generation leaves for its successor. They can only narrow later access. */
-export type ListingGenerationBounds = Array<{ scope: ListingScope; expiresAt: number; minimumRevision: number }>;
+/** Document-lifetime restriction for one scope. It only narrows later generations and carries no key, credential,
+ * plaintext or grant. `revoked` and `expired` are final. A departure is the unresolved journal state last known. */
+export type ListingScopeRestriction = {
+  scope: ListingScope;
+  expiresAt: number;
+  minimumRevision: number;
+  revoked?: true;
+  expired?: true;
+  departure?: Readonly<{
+    raw: string | null;
+    record?: ListingReturnJournal;
+    proposed?: Readonly<{ raw: string; record: ListingReturnJournal }>;
+  }>;
+};
+
+/** Find or add the exact scope's restriction. */
+export function listingScopeRestriction(restrictions: ListingScopeRestriction[], scope: ListingScope) {
+  let known = restrictions.find(restriction => scopeMatches(restriction.scope, scope));
+  if (!known) restrictions.push(known = { scope: { ...scope }, expiresAt: Infinity, minimumRevision: 0 });
+  return known;
+}
+
 type MarketplaceOwner = Required<Pick<ListingAdmissionProvider, 'bindResource'>> & {
   resolveNavigation: ResolveNavigation;
-  /** Document-lifetime bounds shared by every generation of this owner. */
-  bounds?: ListingGenerationBounds;
+  /** Restrictions shared by every generation of this owner. */
+  restrictions?: ListingScopeRestriction[];
 };
 type Launch = (receipt: ListingReturnReceipt, current: () => boolean) => void;
 type Stream = ListingAdmission['streamQuestion'];
@@ -224,6 +244,8 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
   let returnRaw: string | null = null;
   let proposedReturn: { raw: string; record: ListingReturnJournal } | undefined;
   let returnWithdrawn = false;
+  // The departure came from a retired generation. Its journal can disappear while the page is cached.
+  let inheritedReturn = false;
   let returnRequest: AbortController | undefined;
   let cancelingReturn = false;
   const invalidatedLaunches = new WeakSet<ListingReturnJournal>();
@@ -362,12 +384,29 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
     if (lower === undefined || lower < cutoff) return false;
     if (!confirmedCutoff) {
       confirmedCutoff = true;
+      recordExpiry();
       clearTimeout(timer);
       key?.fill(0);
       request?.abort();
       retireReturnJournal();
     }
     return true;
+  }
+
+  function restriction() {
+    return discovery && marketplaceOwner?.restrictions
+      ? listingScopeRestriction(marketplaceOwner.restrictions, discovery.scope) : undefined;
+  }
+
+  /** A qualified lower bound confirmed this flow's cutoff. No later generation of the document can reopen it. */
+  function recordExpiry() {
+    const known = restriction();
+    if (known) known.expired = true;
+  }
+
+  function expireReturn() {
+    recordExpiry();
+    retireReturn();
   }
 
   const hasLiveReader = () => mountedReaders > 0 && mountedPublication === request;
@@ -392,7 +431,7 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
       if (!deps.clock && observed !== undefined) clearSlot(grant, 'expired');
       if (marketplaceOwner && sealed) {
         const lower = deps.clock?.lowerBound?.();
-        if (lower !== undefined && lower >= deadline) return retireReturn();
+        if (lower !== undefined && lower >= deadline) return expireReturn();
         return suspend();
       }
       stop(!sealed);
@@ -579,8 +618,14 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
     return readReturnRaw() === raw;
   }
 
+  /** An inherited departure whose journal was removed while cached. It stays held for exact reconciliation in memory and
+   * is never written back. A foreign, replaced or unreadable journal is never treated as missing. */
+  function journalMissing() {
+    return inheritedReturn && readReturnRaw() === null;
+  }
+
   function loadReturn() {
-    if (journalLoaded) return journalCurrent();
+    if (journalLoaded) return journalCurrent() || journalMissing();
     if (!discovery) return false;
     try {
       if (win!.sessionStorage.getItem(LISTING_TAB_FENCE) !== fenceRaw) return false;
@@ -603,9 +648,22 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
     returnRaw = raw;
     returnRecord = record;
     journalLoaded = true;
+    acceptFloor(record);
+  }
+
+  function acceptFloor(record: ListingReturnJournal) {
     if (record.phase === 'prepared' || (record.phase === 'canceled' && record.prepared)) {
       minimumRevision = Math.max(minimumRevision, record.operation.revision);
     }
+  }
+
+  /** Settle an inherited departure with its validated cancellation receipt when its journal is still missing. */
+  function acceptMissingReturn(record: ListingReturnJournal) {
+    if (proposedReturn || !journalMissing()) return false;
+    returnRaw = null;
+    returnRecord = record;
+    acceptFloor(record);
+    return true;
   }
 
   function saveReturn(expected: Origin, record: ListingReturnJournal) {
@@ -630,7 +688,7 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
     const current = () => {
       if (stopped || origin !== expected || !isVisible() || !bindingIsCurrent(expected)) return false;
       const raw = readReturnRaw();
-      return raw !== undefined && (raw === returnRaw || raw === proposedReturn?.raw);
+      return raw !== undefined && (raw === returnRaw || raw === proposedReturn?.raw || (raw === null && inheritedReturn));
     };
     if (!current() || !canRestore(expected, record.scope)) return false;
     try {
@@ -644,7 +702,12 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
     const proposal = proposedReturn;
     if (!proposal || !discovery) return false;
     const raw = readReturnRaw();
-    if (raw !== returnRaw) {
+    if (raw === null && returnRaw !== null && inheritedReturn) {
+      // Neither journal value remains. Continue with the latest known state of the same acknowledged operation.
+      returnRaw = null;
+      returnRecord = proposal.record;
+      acceptFloor(proposal.record);
+    } else if (raw !== returnRaw) {
       if (raw !== proposal.raw) return false;
       const record = readListingReturnJournal(raw, discovery, true);
       if (!record) return false;
@@ -775,7 +838,7 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
     try {
       if (time() === undefined && !await clock.refresh(controller.signal)) return;
       if (returnRequest !== controller || !returnAllowed(expected, record, 'cancel')) return;
-      if ((clock.lowerBound?.() ?? -Infinity) >= deadline) return retireReturn();
+      if ((clock.lowerBound?.() ?? -Infinity) >= deadline) return expireReturn();
 
       if (marketplaceOwner && returnWithdrawn) {
         const { scope, operation } = record;
@@ -787,13 +850,13 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
         const elapsed = monotonicNow() - started;
         if (!Number.isFinite(elapsed) || elapsed < 0 || elapsed >= requestTimeout) return;
         if (returnRequest !== controller || !returnAllowed(expected, record, 'cancel')) return;
-        if ((clock.lowerBound?.() ?? -Infinity) >= deadline) return retireReturn();
+        if ((clock.lowerBound?.() ?? -Infinity) >= deadline) return expireReturn();
         if (resolution !== 'applied' && resolution !== 'stale' && resolution !== 'never-sent') return;
         if (time() === undefined && !await clock.refresh(controller.signal)) return;
       }
       const before = time();
       if (returnRequest !== controller || !returnAllowed(expected, record, 'cancel')) return;
-      if ((clock.lowerBound?.() ?? -Infinity) >= deadline) return retireReturn();
+      if ((clock.lowerBound?.() ?? -Infinity) >= deadline) return expireReturn();
       if (before === undefined || before >= deadline) return;
       if (proposedReturn) {
         if (!reconcileReturnWrite()) return;
@@ -810,9 +873,10 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
           preparedReceipt: record.phase === 'prepared' ? record.receipt : undefined,
         });
       const now = time();
-      if (returnRequest !== controller || controller.signal.aborted || returnRecord !== record || !receipt
+      const canceled = receipt && { ...record, phase: 'canceled', receipt, prepared: record.phase === 'prepared' } as const;
+      if (returnRequest !== controller || controller.signal.aborted || returnRecord !== record || !canceled
         || now === undefined || now >= deadline || !returnAllowed(expected, record, 'cancel')
-        || !saveReturn(expected, { ...record, phase: 'canceled', receipt, prepared: record.phase === 'prepared' })) return;
+        || !(saveReturn(expected, canceled) || acceptMissingReturn(canceled))) return;
       await restoreAfterReturn(expected);
     } catch { /* The same operation remains available for cancellation retry. */ }
     finally {
@@ -1143,7 +1207,8 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
     };
     const pageshow = (event: PageTransitionEvent) => { if (event.persisted) retire(); };
     win!.addEventListener('focus', focus, true);
-    win!.addEventListener('pageshow', pageshow, true);
+    // The marketplace owner retires each generation on a persisted pagehide. Its successor belongs to the restoration.
+    if (!marketplaceOwner) win!.addEventListener('pageshow', pageshow, true);
     win!.addEventListener('pagehide', retire, true);
     if (!marketplaceOwner) win!.addEventListener('popstate', observeRoute, true);
     document.addEventListener('visibilitychange', visibility, true);
@@ -1159,13 +1224,16 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
   }
 
   function retire() {
-    if (!documentRetired && discovery && marketplaceOwner?.bounds) {
-      const { bounds } = marketplaceOwner;
-      const known = bounds.find(bound => scopeMatches(bound.scope, discovery!.scope));
-      if (known) {
-        known.expiresAt = Math.min(known.expiresAt, deadline);
-        known.minimumRevision = Math.max(known.minimumRevision, minimumRevision);
-      } else bounds.push({ scope: { ...discovery.scope }, expiresAt: deadline, minimumRevision });
+    const known = documentRetired ? undefined : restriction();
+    if (known) {
+      known.expiresAt = Math.min(known.expiresAt, deadline);
+      known.minimumRevision = Math.max(known.minimumRevision, minimumRevision);
+      // Leave an earlier departure in place unless this generation knows the journal state.
+      if (journalLoaded || proposedReturn) {
+        known.departure = returnUnresolved()
+          ? Object.freeze({ raw: returnRaw, record: returnRecord, proposed: proposedReturn && { ...proposedReturn } })
+          : undefined;
+      }
     }
     documentRetired = true;
     stop();
@@ -1193,15 +1261,24 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
       const raw = win!.sessionStorage.getItem(LISTING_TAB_FENCE);
       const found = readListingDiscovery(raw);
       if (!raw || !found || found.scope.resourceId !== resource.listingId || found.scope.destination !== resource.destination) return;
+      const inherited = marketplaceOwner?.restrictions?.find(known => scopeMatches(known.scope, found.scope));
+      // Final revocation and confirmed expiry close the scope for every later generation, whatever the clock reports.
+      if (inherited?.revoked || inherited?.expired) return stop();
       origin = expected;
       discovery = found;
       fenceRaw = raw;
       deadline = found.expiresAt;
-      // A successor generation never widens the cutoff or lowers the floor its predecessor observed.
-      const inherited = marketplaceOwner?.bounds?.find(bound => scopeMatches(bound.scope, found.scope));
+      // A successor generation never widens the cutoff, lowers the floor or forgets a departure its predecessor observed.
       if (inherited) {
         deadline = Math.min(deadline, inherited.expiresAt);
         minimumRevision = Math.max(minimumRevision, inherited.minimumRevision);
+        const departure = inherited.departure;
+        if (departure) {
+          returnRaw = departure.raw;
+          returnRecord = departure.record;
+          proposedReturn = departure.proposed && { ...departure.proposed };
+          journalLoaded = inheritedReturn = returnWithdrawn = true;
+        }
       }
       restoringDocument = true;
       sealed = true;

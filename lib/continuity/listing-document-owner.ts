@@ -7,9 +7,9 @@ import { useAuthStore } from '@/store/auth';
 import { scopeMatches } from './checkpoint';
 import type { ListingScope } from './listing';
 import {
-  createHttpListingAdmissionProvider, settledAnonymousListingOwner, type HttpListingAdmissionDependencies,
-  type ListingAdmissionOrigin, type ListingAdmissionProvider, type ListingAdmissionResource, type ListingGenerationBounds,
-  type ListingNavigationResolution,
+  createHttpListingAdmissionProvider, listingScopeRestriction, settledAnonymousListingOwner, type HttpListingAdmissionDependencies,
+  type ListingAdmissionOrigin, type ListingAdmissionProvider, type ListingAdmissionResource, type ListingNavigationResolution,
+  type ListingScopeRestriction,
 } from './listing-admission';
 import type { ListingInitialGrant, ListingReturnOperation } from './listing-admission-http';
 
@@ -57,15 +57,19 @@ export function createMarketplaceListingDocumentOwner(document: Document, deps: 
   if (existing) return existing;
   const win = document.defaultView;
   const resources = new Map<symbol, ListingAdmissionResource>();
-  // Final decisions and narrowed bounds outlive every generation of this document.
-  const revoked: ListingScope[] = [];
-  const bounds: ListingGenerationBounds = [];
+  // One restriction record per scope outlives every generation of this document. It only narrows later access.
+  const restrictions: ListingScopeRestriction[] = [];
   const listeners = new Set<() => void>();
   let pathname: string | null = null;
   let disposed = false;
 
   function currentResource() {
     return resources.size === 1 ? resources.values().next().value : undefined;
+  }
+
+  // Confirmed expiry is enforced by each later generation at discovery. The live reader can still copy at cutoff.
+  function revoked(scope: ListingScope) {
+    return !!restrictions.find(restriction => scopeMatches(restriction.scope, scope))?.revoked;
   }
 
   function live(gen: Generation) {
@@ -87,12 +91,12 @@ export function createMarketplaceListingDocumentOwner(document: Document, deps: 
     // A restored document only recovers existing sealed work. It never starts a replacement question.
     if ((gen.successor && request.action === 'start') || !matches(gen, origin)
       || (scope && (scope.resourceId !== origin.listingId || scope.destination !== origin.destination))) return;
-    if (scope && revoked.some(previous => scopeMatches(previous, scope))) return 'revoked';
+    if (scope && revoked(scope)) return 'revoked';
     const before = gen.version;
     try {
       const decision = deps.decide({ ...origin, ...request, routeVisit: gen.routeVisit });
       if (before !== gen.version || !matches(gen, origin)) return;
-      if (decision === 'revoked' && scope) revoked.push({ ...scope });
+      if (decision === 'revoked' && scope) listingScopeRestriction(restrictions, scope).revoked = true;
       return decision;
     } catch { /* Missing or uncertain authority withholds access. */ }
   }
@@ -142,8 +146,11 @@ export function createMarketplaceListingDocumentOwner(document: Document, deps: 
     queueMicrotask(() => { if (resources.has(lease)) observeMountedResource(); });
     return () => {
       if (!resources.delete(lease)) return;
-      current.routeVisit = Symbol();
-      invalidate();
+      const gen = current;
+      gen.routeVisit = Symbol();
+      invalidate(gen);
+      // Removing a conflicting lease can leave one eligible resource. Discovery reads it once and never after disposal.
+      queueMicrotask(() => { if (resources.size === 1) observeMountedResource(gen); });
     };
   }
 
@@ -168,12 +175,12 @@ export function createMarketplaceListingDocumentOwner(document: Document, deps: 
       deployment: deps.deployment,
       marketplaceOwner: {
         bindResource,
-        bounds,
+        restrictions,
         async resolveNavigation(origin, scope, operation, signal) {
           const before = gen.version;
           const fresh = () => !signal.aborted && before === gen.version && document.visibilityState === 'visible'
             && matches(gen, origin) && scope.resourceId === origin.listingId && scope.destination === origin.destination
-            && !revoked.some(previous => scopeMatches(previous, scope));
+            && !revoked(scope);
           if (!fresh()) return;
           const result = await deps.resolveNavigation?.({ ...origin, scope, operation, routeVisit: gen.routeVisit }, signal);
           if (fresh()) return result;
@@ -210,15 +217,15 @@ export function createMarketplaceListingDocumentOwner(document: Document, deps: 
     emit(gen);
   }
 
+  /** Runs once per restoration from the page-local auth owner, after it advanced, in either listener order. */
   function restoreGeneration() {
-    retireGeneration(current);
     let gen: Generation;
     try { gen = createGeneration(true); } catch { return; }
     current = gen;
     watchAuthority(gen);
     relay(gen);
     emit(gen);
-    // The page-local auth owner advances for this restoration during the same event.
+    // Let the remaining listeners for this restoration run before discovery.
     queueMicrotask(() => observeMountedResource(gen));
   }
 
@@ -245,10 +252,11 @@ export function createMarketplaceListingDocumentOwner(document: Document, deps: 
     if ((event as PageTransitionEvent).persisted === true) retireGeneration(current);
     else dispose();
   };
-  const pageshow = (event: PageTransitionEvent) => { if (event.persisted && !disposed) restoreGeneration(); };
   const stopSignals = installAuthSessionOwnerSignals(() => invalidate());
-  const stopOwner = subscribeAuthSessionOwner(() => {
+  const stopOwner = subscribeAuthSessionOwner(change => {
     const gen = current;
+    // A persisted pageshow advances the owner. Only a generation retired by a persisted pagehide has a successor.
+    if (change === 'restore' && gen.retired && !disposed) return restoreGeneration();
     if (!live(gen)) return;
     gen.routeVisit = Symbol();
     watchAuthority(gen);
@@ -273,12 +281,10 @@ export function createMarketplaceListingDocumentOwner(document: Document, deps: 
     stopSignals();
     win?.removeEventListener('popstate', popstate, true);
     win?.removeEventListener('pagehide', pagehide, true);
-    win?.removeEventListener('pageshow', pageshow, true);
   }
 
   win?.addEventListener('popstate', popstate, true);
   win?.addEventListener('pagehide', pagehide, true);
-  win?.addEventListener('pageshow', pageshow, true);
   watchAuthority(current);
 
   const firstReturn = current.provider.navigateReturn;

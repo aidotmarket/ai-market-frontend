@@ -1829,6 +1829,232 @@ describe('marketplace document owner BFCache restoration', () => {
       expect(router.replace).not.toHaveBeenCalled();
     } finally { await h.close(); }
   });
+
+  it.each(['owner window', 'auth owner window'] as const)(
+    'restores exactly once under the advanced auth owner when microtasks run after the %s listener', async firstTarget => {
+      const h = httpListing({ withDocumentOwner: true });
+      try {
+        await h.admit();
+        const { provider, win } = h.original;
+        let expected = [...admitted];
+        for (const _cycle of [1, 2]) {
+          await bfcache('pagehide', win);
+          const hidden = authSessionOwner();
+          const decided = h.decisions.mock.calls.length;
+          const fetched = h.fetcher.mock.calls.length;
+          await act(async () => {
+            const [early, late] = firstTarget === 'owner window' ? [win, window] : [window, win];
+            early.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+            // A native dispatch runs a microtask checkpoint between listeners.
+            await Promise.resolve();
+            await Promise.resolve();
+            late.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+          });
+          expected = [...expected, 'restore'];
+          expect(h.endpoints()).toEqual(expected);
+          expect(authSessionOwner()).toBe(hidden + 1);
+          const restores = h.decisions.mock.calls.slice(decided).map(([decision]) => decision)
+            .filter(decision => decision.action === 'restore');
+          expect(restores.length).toBeGreaterThan(0);
+          expect(restores.every(decision => decision.authOwner === authSessionOwner())).toBe(true);
+          expect(new Set(restores.map(decision => decision.routeVisit)).size).toBe(1);
+          expect(h.fetcher.mock.calls[fetched][1]?.signal?.aborted).toBe(false);
+          expect(question()).toBe(first);
+          expect(provider.snapshot().admission?.authOwner).toBe(authSessionOwner());
+        }
+        expect(h.authorityListeners.size).toBe(1);
+      } finally { await h.close(); }
+    },
+  );
+
+  it.each(['exact', 'wrong'] as const)(
+    'rediscovers once when a conflicting lease is removed and the %s resource survives', async survivor => {
+      const h = httpListing({ withDocumentOwner: true });
+      try {
+        const view = await h.admit();
+        const { provider, win } = h.original;
+        await bfcache('pagehide', win);
+        const extra = provider.bindResource!(survivor === 'exact' ? { listingId: h.listingId, destination }
+          : { listingId: '01234567-aaaa-bbbb-cccc-0123456789ac', destination });
+        await bfcache('pageshow', win);
+        // Two leases make the mounted resource ambiguous. Discovery settles without a read.
+        expect(h.endpoints()).toEqual(admitted);
+        expect(question()).toBe('');
+        if (survivor === 'exact') await act(async () => extra());
+        else view.unmount();
+        const settled = survivor === 'exact' ? [...admitted, 'restore'] : admitted;
+        expect(h.endpoints()).toEqual(settled);
+        if (survivor === 'exact') {
+          expect(question()).toBe(first);
+          await act(async () => extra());
+          expect(provider.snapshot().admission).toBeTruthy();
+        }
+        await lifecycle('pagehide', win);
+        await act(async () => extra());
+        expect(h.endpoints()).toEqual(settled);
+        expect(h.decisions.mock.calls.some(([decision]) => decision.action === 'start' && decision.listingId !== h.listingId))
+          .toBe(false);
+      } finally { await h.close(); }
+    },
+  );
+
+  it('keeps a confirmed expiry closed after cold journal retirement and a regressed clock in later generations', async () => {
+    const h = httpListing({ withDocumentOwner: true });
+    const prepare = deferred<Response>();
+    const navigation = deferred<ListingNavigationResolution>();
+    try {
+      await h.admit();
+      const { provider, win } = h.original;
+      h.setAuthority('prepare', 'active', false);
+      h.setAuthority('cancel', 'active', false);
+      h.held.set('prepare', prepare.promise);
+      await chooseHttpReturn('login');
+      const slot = 'ai-market:continuity:' + h.scope.flowId;
+      const sealed = sessionStorage.getItem(slot);
+      const fence = sessionStorage.getItem(LISTING_TAB_FENCE);
+      await bfcache('pagehide', win);
+      h.clock.monotonic = h.clock.wall = 59_000;
+      h.resolveNavigation.mockReturnValue(navigation.promise);
+      await bfcache('pageshow', win);
+      // Uncertainty before the lower bound reaches the cutoff keeps the departure held, not expired.
+      expect(h.resolveNavigation).toHaveBeenCalledOnce();
+      expect(screen.getByRole('button', { name: copy.cancel })).toBeTruthy();
+      h.clock.monotonic = h.clock.wall = 60_000;
+      await act(async () => navigation.resolve('unknown'));
+      await act(async () => prepare.resolve(h.receipt('prepare')));
+      expect(sessionStorage.getItem(LISTING_RETURN_JOURNAL)).toBeNull();
+      expect(screen.queryByRole('button', { name: copy.cancel })).toBeNull();
+
+      for (const _cycle of [1, 2]) {
+        await bfcache('pagehide', win);
+        // A fresh generation's first sample regresses to a time when the original grant is still active.
+        h.clock.monotonic = h.clock.wall = 1_000;
+        await bfcache('pageshow', win);
+        await act(async () => h.setAuthority('restore', 'active'));
+        await lifecycle('focus', win);
+        expect(h.endpoints()).not.toContain('restore');
+        expect(provider.snapshot().admission).toBeUndefined();
+        expect(question()).toBe('');
+        expect(screen.queryByRole('button', { name: copy.cancel })).toBeNull();
+      }
+      expect(sessionStorage.getItem(slot)).toBe(sealed);
+      expect(sessionStorage.getItem(LISTING_TAB_FENCE)).toBe(fence);
+      expect(h.returnRequests.map(({ endpoint }) => endpoint)).toEqual(['prepare']);
+      expect(h.turns()).toHaveLength(0);
+      expect(router.push).not.toHaveBeenCalled();
+    } finally { await h.close(); }
+  });
+
+  it.each((['pending', 'prepared', 'lost acknowledgement'] as const).flatMap(phase =>
+    (['missing', 'unreadable', 'foreign', 'incompatible'] as const).map(journal => ({ phase, journal })),
+  ))('holds a $phase departure across persisted cycles when its journal is $journal', async ({ phase, journal }) => {
+    const h = httpListing({ withDocumentOwner: true });
+    const prepare = deferred<Response>();
+    const resolution = deferred<ListingNavigationResolution>();
+    const spies: Array<{ mockRestore: () => void }> = [];
+    try {
+      await h.admit();
+      const { provider, win } = h.original;
+      const sealed = h.snapshot();
+      const slot = 'ai-market:continuity:' + h.scope.flowId;
+      const ciphertext = sessionStorage.getItem(slot);
+      h.setAuthority('prepare', 'active', false);
+      if (phase === 'pending') h.held.set('prepare', prepare.promise);
+      const get = Storage.prototype.getItem;
+      const set = Storage.prototype.setItem;
+      let loseRead = false;
+      if (phase === 'lost acknowledgement') {
+        spies.push(vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, name, value) {
+          set.call(this, name, value);
+          if (name === LISTING_RETURN_JOURNAL && JSON.parse(value).phase === 'prepared') loseRead = true;
+        }), vi.spyOn(Storage.prototype, 'getItem').mockImplementation(function (this: Storage, name) {
+          if (loseRead && name === LISTING_RETURN_JOURNAL) {
+            loseRead = false;
+            throw new Error('Journal acknowledgement lost');
+          }
+          return get.call(this, name);
+        }));
+      }
+      const launch = vi.fn();
+      await act(async () => {
+        expect(provider.navigateReturn!(provider.snapshot().admission!, {
+          scope: h.scope, revision: 1, selection: { kind: 'draft', draftRevision: 1 },
+        }, 'login', launch)).toBe(true);
+      });
+      spies.splice(0).forEach(spy => spy.mockRestore());
+      const launches = launch.mock.calls.length;
+      expect(launches).toBe(phase === 'prepared' ? 1 : 0);
+      const raw = sessionStorage.getItem(LISTING_RETURN_JOURNAL)!;
+      expect(JSON.parse(raw).phase).toBe(phase === 'pending' ? 'pending' : 'prepared');
+      expect(screen.getByRole('button', { name: copy.cancel })).toBeTruthy();
+
+      await bfcache('pagehide', win);
+      const stored = JSON.parse(raw);
+      const foreign = journal === 'foreign'
+        ? JSON.stringify({ ...stored, operation: { ...stored.operation, requestId: '01234567-abcd-4abc-8abc-0000000000ff' } })
+        : '{"version":2}';
+      if (journal === 'missing') sessionStorage.removeItem(LISTING_RETURN_JOURNAL);
+      else if (journal === 'unreadable') {
+        spies.push(vi.spyOn(Storage.prototype, 'getItem').mockImplementation(function (this: Storage, name) {
+          if (name === LISTING_RETURN_JOURNAL) throw new Error('Journal unreadable');
+          return get.call(this, name);
+        }));
+      } else sessionStorage.setItem(LISTING_RETURN_JOURNAL, foreign);
+      h.setAuthority('cancel', 'active', false);
+      h.resolveNavigation.mockReturnValue(resolution.promise);
+
+      for (const cycle of [1, 2]) {
+        if (cycle === 2) await bfcache('pagehide', win);
+        await bfcache('pageshow', win);
+        // A missing journal's known operation is already canceling under independent resolution.
+        expect(screen.getByRole<HTMLButtonElement>('button', { name: copy.cancel }).disabled).toBe(journal === 'missing');
+        expect(question()).toBe('');
+        expect(provider.snapshot().admission).toBeUndefined();
+        expect(provider.canEdit({ listingId: h.listingId, destination })).toBe(false);
+        expect(h.endpoints()).not.toContain('restore');
+        // Only a missing journal lets the known operation proceed to independent navigation resolution.
+        expect(h.resolveNavigation).toHaveBeenCalledTimes(journal === 'missing' ? cycle : 0);
+      }
+      if (journal !== 'missing') await act(async () => fireEvent.click(screen.getByRole('button', { name: copy.cancel })));
+      if (journal === 'foreign' || journal === 'incompatible') {
+        // Another operation's or an incompatible record is never overwritten or reconciled locally.
+        expect(sessionStorage.getItem(LISTING_RETURN_JOURNAL)).toBe(foreign);
+        expect(h.resolveNavigation).not.toHaveBeenCalled();
+        expect(h.returnRequests.map(({ endpoint }) => endpoint)).toEqual(['prepare']);
+        expect(screen.getByRole<HTMLButtonElement>('button', { name: copy.cancel }).disabled).toBe(false);
+        expect(h.endpoints()).not.toContain('restore');
+        expect(question()).toBe('');
+      } else {
+        if (journal === 'unreadable') {
+          // The retained control stays actionable once the journal is readable again.
+          expect(h.resolveNavigation).not.toHaveBeenCalled();
+          spies.splice(0).forEach(spy => spy.mockRestore());
+          await act(async () => fireEvent.click(screen.getByRole('button', { name: copy.cancel })));
+        }
+        expect(h.endpoints()).not.toContain('restore');
+        await act(async () => resolution.resolve('applied'));
+        const requests = h.returnRequests.map(({ endpoint }) => endpoint);
+        expect(requests).toEqual(['prepare', 'cancel']);
+        expect(h.returnRequests[1].init.body).toBe(h.returnRequests[0].init.body);
+        expect(h.endpoints().filter(endpoint => endpoint === 'restore')).toHaveLength(1);
+        expect(question()).toBe(first);
+        expect(h.snapshot()).toEqual(sealed);
+        const settled = sessionStorage.getItem(LISTING_RETURN_JOURNAL);
+        // A missing journal is settled in memory and never written back.
+        if (journal === 'missing') expect(settled).toBeNull();
+        else expect(JSON.parse(settled!)).toMatchObject({ phase: 'canceled', prepared: phase !== 'pending' });
+      }
+      await act(async () => prepare.resolve(h.receipt('prepare')));
+      expect(launch).toHaveBeenCalledTimes(launches);
+      expect(sessionStorage.getItem(slot)).toBe(ciphertext);
+      expect(h.turns()).toHaveLength(0);
+      expect(router.push).not.toHaveBeenCalled();
+      expect(router.replace).not.toHaveBeenCalled();
+    } finally {
+      spies.forEach(spy => spy.mockRestore());
+      await h.close();
+    }
+  });
 });
 
 describe('HTTP listing return navigation', () => {
