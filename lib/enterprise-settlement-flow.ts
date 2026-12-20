@@ -6,7 +6,8 @@
 // - restore: reads this account's stored attempt for this listing (no network).
 // - submit: a fresh confirmed server review → fresh buyer eligibility → new
 //   UUIDv4 key → record persisted and disarm verified → POST.
-// - retry: only a `pending` attempt, with its exact key and input.
+// - retry: only the exact `pending` attempt the user was shown and chose, with
+//   its exact key and input, re-read and compared immediately before the send.
 //
 // After a send, a stale scope ignores the response and leaves the record
 // disarmed (support only). A validated receipt or a definitive stale listing
@@ -17,13 +18,13 @@ import {
   ENTERPRISE_IDEMPOTENCY_KEY, ENTERPRISE_RAILS, type EnterpriseSettlementRail,
 } from './enterprise-settlement';
 import {
-  enterpriseReviewBelongsTo, enterpriseScopeRefusal, parseEnterpriseSettlementReview, postEnterpriseSettlementAttempt,
-  readEnterpriseBuyerEligibility,
+  enterpriseReviewBelongsTo, enterpriseScopeRefusal, isEnterpriseSettlementAttempt, parseEnterpriseSettlementReview,
+  postEnterpriseSettlementAttempt, readEnterpriseBuyerEligibility,
   type EnterpriseFailure, type EnterpriseScope, type EnterpriseSettlementAttempt, type EnterpriseSettlementReceipt,
 } from './enterprise-settlement-api';
 import {
-  armEnterpriseRetry, disarmEnterpriseRetry, readEnterpriseAttempt, settleEnterpriseAttempt, writeNewEnterpriseAttempt,
-  type StoredEnterpriseAttempt,
+  armEnterpriseRetry, disarmEnterpriseRetry, readEnterpriseAttempt, sameEnterpriseAttempt, settleEnterpriseAttempt,
+  writeNewEnterpriseAttempt, type StoredEnterpriseAttempt,
 } from './enterprise-settlement-attempts';
 
 export type EnterpriseOutcome =
@@ -89,8 +90,10 @@ async function sendStoredAttempt(scope: EnterpriseScope, attempt: EnterpriseSett
 
 /**
  * Submit one deliberate confirmation of a server review. Requires the exact
- * review object `fetchEnterpriseSettlementReview` returned for this listing and
- * account, a rail and `confirmed: true`. Never reuses
+ * review object `fetchEnterpriseSettlementReview` returned under this same,
+ * still-current scope generation (see `enterpriseReviewBelongsTo`), a rail and
+ * `confirmed: true`. A review from a retired, aborted or replaced scope is
+ * `invalid`, even for the same account and listing. Never reuses
  * or replaces a stored attempt: any stored or uncertain state is returned
  * instead, and no key is generated.
  */
@@ -99,8 +102,12 @@ export async function submitEnterpriseSettlementRequest(
   confirmation: { review: unknown; rail: EnterpriseSettlementRail; confirmed: true },
 ): Promise<EnterpriseOutcome> {
   const refusal = enterpriseScopeRefusal(scope);
-  if (refusal) return { kind: 'not_sent', failure: refusal };
-  // Only a review fetched for this listing and account, never one from a previous scope.
+  if (refusal) {
+    // Observing its own scope retired unbinds the review for good.
+    if (refusal === 'stale') enterpriseReviewBelongsTo(confirmation?.review, scope);
+    return { kind: 'not_sent', failure: refusal };
+  }
+  // Only a review fetched under this live scope generation, never one from a previous scope.
   const review = enterpriseReviewBelongsTo(confirmation?.review, scope)
     ? parseEnterpriseSettlementReview({ ...(confirmation.review as object) }) : null;
   if (!review || confirmation.confirmed !== true || !(ENTERPRISE_RAILS as readonly unknown[]).includes(confirmation.rail)) {
@@ -128,11 +135,23 @@ export async function submitEnterpriseSettlementRequest(
   return sendStoredAttempt(scope, attempt);
 }
 
-/** Explicit same-key retry of a `pending` attempt only. Anything else is returned unchanged. */
-export async function retryEnterpriseSettlementRequest(scope: EnterpriseScope): Promise<EnterpriseOutcome> {
+/**
+ * Explicit same-key retry of the exact `pending` attempt the user was shown and
+ * chose to retry. `expected` is that attempt as returned by restore or a
+ * previous outcome. It is compared field by field with the attempt read back
+ * immediately before the send; a missing, unreadable, held, different-key or
+ * changed-input attempt is returned as `stored` (the current state, for a fresh
+ * display and a new deliberate choice) with nothing sent, cleared or rewritten.
+ */
+export async function retryEnterpriseSettlementRequest(
+  scope: EnterpriseScope, expected: EnterpriseSettlementAttempt,
+): Promise<EnterpriseOutcome> {
   const refusal = enterpriseScopeRefusal(scope);
   if (refusal) return { kind: 'not_sent', failure: refusal };
+  if (!isEnterpriseSettlementAttempt(expected) || expected.listing_id !== scope.listingId) {
+    return { kind: 'not_sent', failure: 'invalid' };
+  }
   const stored = readEnterpriseAttempt(scope.listingId, scope.accountId);
-  if (stored.kind !== 'pending') return { kind: 'stored', stored };
+  if (stored.kind !== 'pending' || !sameEnterpriseAttempt(stored.attempt, expected)) return { kind: 'stored', stored };
   return sendStoredAttempt(scope, stored.attempt);
 }

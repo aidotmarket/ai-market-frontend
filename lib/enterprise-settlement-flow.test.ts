@@ -3,7 +3,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ENTERPRISE_IDEMPOTENCY_KEY } from './enterprise-settlement';
 import {
-  fetchEnterpriseSettlementReview, type EnterpriseScope, type EnterpriseSettlementReview,
+  fetchEnterpriseSettlementReview, type EnterpriseScope, type EnterpriseSettlementAttempt, type EnterpriseSettlementReview,
 } from './enterprise-settlement-api';
 import {
   ENTERPRISE_STORAGE_PREFIX, clearEnterpriseAttemptsOnLogout, readEnterpriseAttempt, retireEnterpriseAttemptsForAccount,
@@ -59,6 +59,37 @@ async function submit(rail: 'corporate_wire' | 'escrow_com' = 'corporate_wire', 
   return submitEnterpriseSettlementRequest(target, { review: await freshReview(target), rail, confirmed: true });
 }
 
+/** The stored attempt as restore would show it to the user. */
+function shown(): EnterpriseSettlementAttempt {
+  const found = readEnterpriseAttempt(LISTING, ACCOUNT);
+  if (found.kind !== 'pending' && found.kind !== 'held') throw new Error(`no attempt to show: ${found.kind}`);
+  return found.attempt;
+}
+
+/** An explicit retry of the attempt shown (by default the one stored right now). */
+async function retry(expected: EnterpriseSettlementAttempt = shown(), target = scope()) {
+  return retryEnterpriseSettlementRequest(target, expected);
+}
+
+// An attempt shown to the user, never stored unless a test writes it.
+const SHOWN: EnterpriseSettlementAttempt = {
+  listing_id: LISTING, idempotency_key: '55555555-5555-4555-8555-555555555555', rail: 'corporate_wire',
+  review_revision: REVISION, currency: 'USD', price_cents: 1_250_000,
+};
+
+function storeAttempt(attempt: EnterpriseSettlementAttempt, permission: string | null = attempt.idempotency_key) {
+  sessionStorage.setItem(recordKey(), JSON.stringify({ v: 1, ...attempt }));
+  if (permission === null) sessionStorage.removeItem(permissionKey());
+  else sessionStorage.setItem(permissionKey(), permission);
+}
+
+function storageSnapshot() {
+  return Object.fromEntries(Array.from({ length: sessionStorage.length }, (_, index) => {
+    const key = sessionStorage.key(index)!;
+    return [key, sessionStorage.getItem(key)];
+  }));
+}
+
 function queuePost(...replies: ((init: RequestInit) => Response | Promise<Response>)[]) {
   postReplies.push(...replies);
 }
@@ -110,15 +141,16 @@ afterEach(() => {
 
 describe('enterprise settlement flow switch and scope', () => {
   it('with the switch off sends nothing and touches no storage, even when called', async () => {
-    const reviewed = await freshReview();
+    const live = scope();
+    const reviewed = await freshReview(live);
     fetchMock.mockClear();
     vi.stubEnv('NEXT_PUBLIC_ENTERPRISE_SETTLEMENT_REQUESTS_ENABLED', 'false');
     const get = vi.spyOn(Storage.prototype, 'getItem');
     const set = vi.spyOn(Storage.prototype, 'setItem');
-    expect(restoreEnterpriseAttempt(scope())).toEqual({ kind: 'not_sent', failure: 'disabled' });
-    expect(await submitEnterpriseSettlementRequest(scope(), { review: reviewed, rail: 'escrow_com', confirmed: true }))
+    expect(restoreEnterpriseAttempt(live)).toEqual({ kind: 'not_sent', failure: 'disabled' });
+    expect(await submitEnterpriseSettlementRequest(live, { review: reviewed, rail: 'escrow_com', confirmed: true }))
       .toEqual({ kind: 'not_sent', failure: 'disabled' });
-    expect(await retryEnterpriseSettlementRequest(scope())).toEqual({ kind: 'not_sent', failure: 'disabled' });
+    expect(await retry(SHOWN, live)).toEqual({ kind: 'not_sent', failure: 'disabled' });
     expect(fetchMock).not.toHaveBeenCalled();
     expect(get).not.toHaveBeenCalled();
     expect(set).not.toHaveBeenCalled();
@@ -139,8 +171,10 @@ describe('enterprise settlement flow switch and scope', () => {
   });
 
   it('requires an explicit confirmation of a review fetched for this listing and account', async () => {
-    const reviewed = await freshReview();
+    const live = scope();
+    const reviewed = await freshReview(live);
     const otherListing = await fetchEnterpriseSettlementReview(scope({ listingId: OTHER_LISTING }));
+    const otherGeneration = await freshReview(scope());
     fetchMock.mockClear();
     for (const confirmation of [
       { review: { ...reviewed }, rail: 'escrow_com', confirmed: true },
@@ -148,11 +182,71 @@ describe('enterprise settlement flow switch and scope', () => {
       { review: reviewed, rail: 'escrow_com', confirmed: false },
       { review: reviewed, rail: 'swift', confirmed: true },
       { review: otherListing.ok ? otherListing.value : null, rail: 'escrow_com', confirmed: true },
+      { review: otherGeneration, rail: 'escrow_com', confirmed: true },
     ]) {
-      expect(await submitEnterpriseSettlementRequest(scope(), confirmation as never)).toEqual({ kind: 'not_sent', failure: 'invalid' });
+      expect(await submitEnterpriseSettlementRequest(live, confirmation as never)).toEqual({ kind: 'not_sent', failure: 'invalid' });
     }
     expect(fetchMock).not.toHaveBeenCalled();
     expect(sessionStorage.length).toBe(0);
+  });
+
+  it('a review from a retired, aborted or A→B→A scope never authorizes a submission from a new live scope', async () => {
+    // A caller that builds one scope per generation, as the integration requires.
+    let generation = 0;
+    let owner = ACCOUNT;
+    const generationScope = (accountId = owner, signal?: AbortSignal): EnterpriseScope => {
+      const mine = ++generation;
+      return scope({ accountId, token: jwt(accountId), isCurrent: () => mine === generation && owner === accountId, signal });
+    };
+    const confirm = (target: EnterpriseScope, reviewed: unknown) =>
+      submitEnterpriseSettlementRequest(target, { review: reviewed, rail: 'escrow_com', confirmed: true });
+
+    // Retired: the same account and listing, a later generation.
+    const a1 = generationScope();
+    const fromA1 = await freshReview(a1);
+    const a2 = generationScope();
+    expect(a1.isCurrent()).toBe(false);
+    // A→B→A: the account switches away and back; the first review is still void.
+    owner = OTHER_ACCOUNT;
+    generationScope(OTHER_ACCOUNT);
+    owner = ACCOUNT;
+    const a3 = generationScope();
+    // Aborted: the page departed while its scope otherwise still reads current.
+    const departure = new AbortController();
+    const departing = generationScope(ACCOUNT, departure.signal);
+    const fromDeparting = await freshReview(departing);
+    departure.abort();
+    expect(departing.isCurrent()).toBe(true);
+    fetchMock.mockClear();
+    expect(await confirm(departing, fromDeparting)).toEqual({ kind: 'not_sent', failure: 'stale' });
+    expect(await confirm({ ...departing, signal: undefined }, fromDeparting)).toEqual({ kind: 'not_sent', failure: 'invalid' });
+    const a4 = generationScope();
+    expect([a1, a2, a3, departing].map(retired => retired.isCurrent())).toEqual([false, false, false, false]);
+    expect(a4.isCurrent()).toBe(true);
+    expect(await confirm(a1, fromA1)).toEqual({ kind: 'not_sent', failure: 'stale' });
+    for (const retired of [fromA1, fromDeparting]) {
+      expect(await confirm(a4, retired)).toEqual({ kind: 'not_sent', failure: 'invalid' });
+    }
+
+    // A non-latching isCurrent that reads current again does not revive a review once seen retired.
+    let flapping = true;
+    const flappingScope = scope({ isCurrent: () => flapping });
+    const fromFlapping = await freshReview(flappingScope);
+    fetchMock.mockClear();
+    flapping = false;
+    expect(await confirm(flappingScope, fromFlapping)).toEqual({ kind: 'not_sent', failure: 'stale' });
+    expect(await confirm({ ...flappingScope, isCurrent: () => true }, fromFlapping)).toEqual({ kind: 'not_sent', failure: 'invalid' });
+    flapping = true;
+    expect(await confirm(flappingScope, fromFlapping)).toEqual({ kind: 'not_sent', failure: 'invalid' });
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(posts).toHaveLength(0);
+    expect(sessionStorage.length).toBe(0);
+
+    // The same current owner's own fresh review is still an explicit confirmation.
+    queuePost(() => reply(201, receipt));
+    expect(await confirm(a4, await freshReview(a4))).toMatchObject({ kind: 'received' });
+    expect(posts).toHaveLength(1);
   });
 });
 
@@ -190,7 +284,7 @@ describe('enterprise settlement new submission', () => {
     ownership = { is_owner: true };
     expect(await submit()).toEqual({ kind: 'not_eligible', reason: 'owner' });
     ownership = { is_owner: false };
-    orders = [{ id: 'o1', listing_id: LISTING, status: 'pending_fulfillment' }];
+    orders = [{ id: '77777777-7777-4777-8777-000000000001', listing_id: LISTING, status: 'pending_fulfillment' }];
     expect(await submit()).toEqual({ kind: 'not_eligible', reason: 'existing_order' });
     orders = { detail: 'oops' };
     expect(await submit()).toEqual({ kind: 'not_sent', failure: 'unavailable' });
@@ -216,9 +310,10 @@ describe('enterprise settlement new submission', () => {
   });
 
   it('refuses to send under total storage refusal', async () => {
-    const reviewed = await freshReview();
+    const live = scope();
+    const reviewed = await freshReview(live);
     (['getItem', 'setItem', 'removeItem', 'key'] as Method[]).forEach(method => refuse(method));
-    expect(await submitEnterpriseSettlementRequest(scope(), { review: reviewed, rail: 'escrow_com', confirmed: true }))
+    expect(await submitEnterpriseSettlementRequest(live, { review: reviewed, rail: 'escrow_com', confirmed: true }))
       .toEqual({ kind: 'stored', stored: { kind: 'unavailable' } });
     expect(posts).toHaveLength(0);
   });
@@ -232,7 +327,7 @@ describe('enterprise settlement ambiguity, retry and reconciliation', () => {
     expect(restored).toMatchObject({ kind: 'stored', stored: { kind: 'pending' } });
 
     queuePost(() => reply(200, receipt));
-    expect(await retryEnterpriseSettlementRequest(scope())).toEqual({ kind: 'received', receipt, settled: true });
+    expect(await retry()).toEqual({ kind: 'received', receipt, settled: true });
     expect(posts).toHaveLength(2);
     expect(posts[1].key).toBe(posts[0].key);
     expect(posts[1].body).toEqual(posts[0].body);
@@ -244,9 +339,9 @@ describe('enterprise settlement ambiguity, retry and reconciliation', () => {
     queuePost(() => reply(429, { detail: 'rate_limited' }, { 'Retry-After': '42' }));
     expect(await submit()).toEqual({ kind: 'ambiguous', failure: 'throttled', retryable: true, retryAfter: 42 });
     queuePost(() => reply(503, { detail: 'intake_unavailable' }, { 'Retry-After': '7' }));
-    expect(await retryEnterpriseSettlementRequest(scope())).toEqual({ kind: 'ambiguous', failure: 'unavailable', retryable: true, retryAfter: 7 });
+    expect(await retry()).toEqual({ kind: 'ambiguous', failure: 'unavailable', retryable: true, retryAfter: 7 });
     queuePost(() => reply(201, receipt));
-    expect(await retryEnterpriseSettlementRequest(scope())).toMatchObject({ kind: 'received' });
+    expect(await retry()).toMatchObject({ kind: 'received' });
     expect(new Set(posts.map(post => post.key)).size).toBe(1);
   });
 
@@ -260,7 +355,7 @@ describe('enterprise settlement ambiguity, retry and reconciliation', () => {
     expect(restoreEnterpriseAttempt(scope())).toMatchObject({ kind: 'stored', stored: { kind: 'pending' } });
     expect(fetchMock.mock.calls.length).toBe(callsAfter);
     queuePost(() => reply(200, receipt));
-    expect(await retryEnterpriseSettlementRequest(scope())).toMatchObject({ kind: 'received' });
+    expect(await retry()).toMatchObject({ kind: 'received' });
     expect(posts.map(post => post.key)).toEqual([posts[0].key, posts[0].key]);
     expect((fetchMock.mock.calls.at(-1)![1].headers as Record<string, string>).Authorization).toBe(`Bearer ${token}`);
   });
@@ -269,9 +364,9 @@ describe('enterprise settlement ambiguity, retry and reconciliation', () => {
     queuePost(() => reply(403, { detail: 'review_forbidden' }));
     expect(await submit()).toMatchObject({ kind: 'ambiguous', failure: 'refused', retryable: true });
     queuePost(() => reply(404, { detail: 'Not Found' }));
-    expect(await retryEnterpriseSettlementRequest(scope())).toMatchObject({ kind: 'ambiguous', failure: 'not_found', retryable: true });
+    expect(await retry()).toMatchObject({ kind: 'ambiguous', failure: 'not_found', retryable: true });
     queuePost(() => reply(201, { ...receipt, ticket_ref: 'T-1' }));
-    expect(await retryEnterpriseSettlementRequest(scope())).toMatchObject({ kind: 'ambiguous', failure: 'ambiguous', retryable: true });
+    expect(await retry()).toMatchObject({ kind: 'ambiguous', failure: 'ambiguous', retryable: true });
     expect(new Set(posts.map(post => post.key)).size).toBe(1);
   });
 
@@ -279,15 +374,16 @@ describe('enterprise settlement ambiguity, retry and reconciliation', () => {
     queuePost(() => { throw new TypeError('offline'); });
     await submit();
     queuePost(() => reply(409, { detail: 'idempotency_conflict' }));
-    expect(await retryEnterpriseSettlementRequest(scope())).toEqual({ kind: 'support', failure: 'idempotency_conflict' });
+    expect(await retry()).toEqual({ kind: 'support', failure: 'idempotency_conflict' });
     expect(restoreEnterpriseAttempt(scope())).toMatchObject({ kind: 'stored', stored: { kind: 'held' } });
-    expect(await retryEnterpriseSettlementRequest(scope())).toMatchObject({ kind: 'stored', stored: { kind: 'held' } });
+    expect(await retry()).toMatchObject({ kind: 'stored', stored: { kind: 'held' } });
     expect(await submit()).toMatchObject({ kind: 'stored', stored: { kind: 'held' } });
 
     // Storage refuses everything, then the tab reloads: nothing becomes retryable or new.
+    const held = shown();
     const spies = (['getItem', 'setItem', 'removeItem', 'key'] as Method[]).map(method => refuse(method));
     expect(restoreEnterpriseAttempt(scope())).toEqual({ kind: 'stored', stored: { kind: 'unavailable' } });
-    expect(await retryEnterpriseSettlementRequest(scope())).toEqual({ kind: 'stored', stored: { kind: 'unavailable' } });
+    expect(await retry(held)).toEqual({ kind: 'stored', stored: { kind: 'unavailable' } });
     expect(await submit()).toEqual({ kind: 'stored', stored: { kind: 'unavailable' } });
     spies.forEach(spy => spy.mockRestore());
     expect(restoreEnterpriseAttempt(scope())).toMatchObject({ kind: 'stored', stored: { kind: 'held' } });
@@ -298,7 +394,7 @@ describe('enterprise settlement ambiguity, retry and reconciliation', () => {
     refuse('setItem', key => key === permissionKey());
     queuePost(() => reply(503, { detail: 'intake_unavailable' }));
     expect(await submit()).toEqual({ kind: 'ambiguous', failure: 'unavailable', retryable: false });
-    expect(await retryEnterpriseSettlementRequest(scope())).toMatchObject({ kind: 'stored', stored: { kind: 'held' } });
+    expect(await retry()).toMatchObject({ kind: 'stored', stored: { kind: 'held' } });
     expect(posts).toHaveLength(1);
   });
 
@@ -307,7 +403,7 @@ describe('enterprise settlement ambiguity, retry and reconciliation', () => {
     await submit();
     refuse('removeItem');
     refuse('setItem');
-    expect(await retryEnterpriseSettlementRequest(scope())).toEqual({ kind: 'not_sent', failure: 'unavailable' });
+    expect(await retry()).toEqual({ kind: 'not_sent', failure: 'unavailable' });
     expect(posts).toHaveLength(1);
   });
 
@@ -321,13 +417,89 @@ describe('enterprise settlement ambiguity, retry and reconciliation', () => {
     expect(posts[0].permissionAtSend).toBeNull();
     // Reload in the same tab: the record is present and its permission disarmed.
     expect(readEnterpriseAttempt(LISTING, ACCOUNT)).toMatchObject({ kind: 'held', attempt: { idempotency_key: posts[0].key } });
-    expect(await retryEnterpriseSettlementRequest(scope())).toMatchObject({ kind: 'stored', stored: { kind: 'held' } });
+    expect(await retry()).toMatchObject({ kind: 'stored', stored: { kind: 'held' } });
     expect(await submit()).toMatchObject({ kind: 'stored', stored: { kind: 'held' } });
     expect(posts).toHaveLength(1);
     // The departed page's flight ends stale and changes nothing.
     page.abort();
     expect(await flight).toEqual({ kind: 'stale' });
     expect(readEnterpriseAttempt(LISTING, ACCOUNT)).toMatchObject({ kind: 'held' });
+  });
+
+  it('retries only the exact attempt shown: a different attempt B now stored is returned, never sent or touched', async () => {
+    queuePost(() => reply(503));
+    await submit();
+    const a = shown();
+    expect(readEnterpriseAttempt(LISTING, ACCOUNT)).toEqual({ kind: 'pending', attempt: a });
+    const b: EnterpriseSettlementAttempt = { ...a, idempotency_key: '99999999-9999-4999-8999-999999999999', rail: 'escrow_com' };
+    storeAttempt(b);
+    const before = storageSnapshot();
+    expect(await retry(a)).toEqual({ kind: 'stored', stored: { kind: 'pending', attempt: b } });
+    expect(posts).toHaveLength(1);
+    expect(storageSnapshot()).toEqual(before);
+    // B is still B's own to retry, only once it is shown and chosen.
+    queuePost(() => reply(201, receipt));
+    expect(await retry(b)).toMatchObject({ kind: 'received', settled: true });
+    expect(posts.map(post => post.key)).toEqual([a.idempotency_key, b.idempotency_key]);
+  });
+
+  it('refuses a retry when the same key now carries changed input, without sending, clearing or rewriting', async () => {
+    queuePost(() => reply(503));
+    await submit('corporate_wire');
+    const a = shown();
+    for (const changed of [
+      { ...a, rail: 'escrow_com' as const },
+      { ...a, review_revision: NEW_REVISION },
+      { ...a, price_cents: a.price_cents + 1 },
+    ]) {
+      storeAttempt(changed);
+      const before = storageSnapshot();
+      expect(await retry(a)).toEqual({ kind: 'stored', stored: { kind: 'pending', attempt: changed } });
+      expect(storageSnapshot()).toEqual(before);
+    }
+    expect(posts).toHaveLength(1);
+  });
+
+  it('refuses a retry of the shown attempt when it is now missing or unreadable, and never writes', async () => {
+    queuePost(() => reply(503));
+    await submit();
+    const a = shown();
+    const armed = storageSnapshot();
+
+    const get = refuse('getItem');
+    const set = vi.spyOn(Storage.prototype, 'setItem');
+    const remove = vi.spyOn(Storage.prototype, 'removeItem');
+    expect(await retry(a)).toEqual({ kind: 'stored', stored: { kind: 'unavailable' } });
+    expect(set).not.toHaveBeenCalled();
+    expect(remove).not.toHaveBeenCalled();
+    get.mockRestore();
+    expect(storageSnapshot()).toEqual(armed);
+
+    sessionStorage.clear();
+    expect(await retry(a)).toEqual({ kind: 'stored', stored: { kind: 'none' } });
+    expect(sessionStorage.length).toBe(0);
+    expect(posts).toHaveLength(1);
+  });
+
+  it('refuses a malformed or other-listing expected attempt before reading storage', async () => {
+    queuePost(() => reply(503));
+    await submit();
+    const a = shown();
+    const get = vi.spyOn(Storage.prototype, 'getItem');
+    for (const expected of [
+      { ...a, listing_id: OTHER_LISTING },
+      { ...a, idempotency_key: 'not-a-key' },
+      { ...a, rail: 'swift' },
+      null,
+    ]) {
+      expect(await retry(expected as never)).toEqual({ kind: 'not_sent', failure: 'invalid' });
+    }
+    expect(get).not.toHaveBeenCalled();
+    expect(posts).toHaveLength(1);
+    // An equal copy of the shown attempt is the same attempt: the explicit retry proceeds.
+    queuePost(() => reply(201, receipt));
+    expect(await retry({ ...a })).toMatchObject({ kind: 'received' });
+    expect(posts[1].key).toBe(a.idempotency_key);
   });
 
   it('invalid input is terminal for support', async () => {
@@ -368,9 +540,10 @@ describe('enterprise settlement stale results and lifecycle', () => {
   });
 
   it('stops before writing or sending when the scope changes during eligibility reads', async () => {
-    const reviewed = await freshReview();
+    const live = scope();
+    const reviewed = await freshReview(live);
     fetchMock.mockImplementationOnce(async () => { current = false; return reply(200, { is_owner: false }); });
-    expect(await submitEnterpriseSettlementRequest(scope(), { review: reviewed, rail: 'escrow_com', confirmed: true }))
+    expect(await submitEnterpriseSettlementRequest(live, { review: reviewed, rail: 'escrow_com', confirmed: true }))
       .toEqual({ kind: 'not_sent', failure: 'stale' });
     expect(posts).toHaveLength(0);
     expect(sessionStorage.length).toBe(0);
@@ -395,9 +568,10 @@ describe('enterprise settlement stale results and lifecycle', () => {
 
     queuePost(() => reply(503));
     await submit();
+    const beforeLogout = shown();
     clearEnterpriseAttemptsOnLogout();
     expect(sessionStorage.length).toBe(0);
-    expect(await retryEnterpriseSettlementRequest(scope())).toEqual({ kind: 'stored', stored: { kind: 'none' } });
+    expect(await retry(beforeLogout)).toEqual({ kind: 'stored', stored: { kind: 'none' } });
   });
 
   it('expiry sends nothing and keeps the exact attempt for the same account', async () => {
@@ -406,7 +580,7 @@ describe('enterprise settlement stale results and lifecycle', () => {
     const key = posts[0].key;
     token = jwt(ACCOUNT, Math.floor(Date.now() / 1000) - 1);
     const calls = fetchMock.mock.calls.length;
-    expect(await retryEnterpriseSettlementRequest(scope())).toEqual({ kind: 'not_sent', failure: 'credential' });
+    expect(await retry()).toEqual({ kind: 'not_sent', failure: 'credential' });
     expect(fetchMock.mock.calls.length).toBe(calls);
     token = jwt(ACCOUNT);
     expect(restoreEnterpriseAttempt(scope())).toMatchObject({ kind: 'stored', stored: { kind: 'pending', attempt: { idempotency_key: key } } });

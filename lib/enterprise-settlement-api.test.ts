@@ -38,8 +38,13 @@ const attempt: EnterpriseSettlementAttempt = {
   listing_id: LISTING, idempotency_key: KEY, rail: 'escrow_com', review_revision: REVISION, currency: 'USD', price_cents: 1_000_000,
 };
 
+/** A realistic lowercase UUIDv4 order id, distinct per index. */
+function orderId(index: number) {
+  return `77777777-7777-4777-8777-${index.toString(16).padStart(12, '0')}`;
+}
+
 function orderRows(count: number, start = 0, listingId = OTHER_LISTING, status = 'paid') {
-  return Array.from({ length: count }, (_, index) => ({ id: `order-${start + index}`, listing_id: listingId, status }));
+  return Array.from({ length: count }, (_, index) => ({ id: orderId(start + index), listing_id: listingId, status }));
 }
 
 beforeEach(() => {
@@ -105,15 +110,45 @@ describe('enterprise settlement review', () => {
     expect(init.headers).toEqual({ Accept: 'application/json', Authorization: `Bearer ${TOKEN}`, 'X-CSRF-Token': sessionCsrf(TOKEN) });
   });
 
-  it('binds a fetched review to its listing and account only', async () => {
+  it('binds a fetched review to its listing, account and exact live scope generation only', async () => {
     fetchMock.mockResolvedValueOnce(reply(200, review));
-    const result = await fetchEnterpriseSettlementReview(scope());
+    const live = scope();
+    const result = await fetchEnterpriseSettlementReview(live);
     if (!result.ok) throw new Error('expected review');
-    expect(enterpriseReviewBelongsTo(result.value, { listingId: LISTING, accountId: ACCOUNT })).toBe(true);
-    expect(enterpriseReviewBelongsTo(result.value, { listingId: OTHER_LISTING, accountId: ACCOUNT })).toBe(false);
-    expect(enterpriseReviewBelongsTo(result.value, { listingId: LISTING, accountId: OTHER_ACCOUNT })).toBe(false);
-    expect(enterpriseReviewBelongsTo({ ...result.value }, { listingId: LISTING, accountId: ACCOUNT })).toBe(false);
+    expect(enterpriseReviewBelongsTo(result.value, live)).toBe(true);
+    // The same generation rebuilt as a new object (same isCurrent and signal) still matches.
+    expect(enterpriseReviewBelongsTo(result.value, { ...live })).toBe(true);
+    expect(enterpriseReviewBelongsTo(result.value, { ...live, listingId: OTHER_LISTING })).toBe(false);
+    expect(enterpriseReviewBelongsTo(result.value, { ...live, accountId: OTHER_ACCOUNT })).toBe(false);
+    expect(enterpriseReviewBelongsTo({ ...result.value }, live)).toBe(false);
+    // Same account and listing, another scope generation: never.
+    expect(enterpriseReviewBelongsTo(result.value, scope())).toBe(false);
+    expect(enterpriseReviewBelongsTo(result.value, { ...live, signal: new AbortController().signal })).toBe(false);
     expect(Object.isFrozen(result.value)).toBe(true);
+    // No credential is attached to the review itself.
+    expect(Object.keys(result.value).sort()).toEqual(Object.keys(review).sort());
+  });
+
+  it('a review whose scope retired or aborted stays unbound, even if that scope reads current again', async () => {
+    let live = true;
+    const retiring = scope({ isCurrent: () => live });
+    fetchMock.mockResolvedValueOnce(reply(200, review));
+    const retired = await fetchEnterpriseSettlementReview(retiring);
+    if (!retired.ok) throw new Error('expected review');
+    live = false;
+    expect(enterpriseReviewBelongsTo(retired.value, retiring)).toBe(false);
+    live = true;
+    expect(enterpriseReviewBelongsTo(retired.value, retiring)).toBe(false);
+
+    const controller = new AbortController();
+    const departing = scope({ signal: controller.signal });
+    fetchMock.mockResolvedValueOnce(reply(200, review));
+    const aborted = await fetchEnterpriseSettlementReview(departing);
+    if (!aborted.ok) throw new Error('expected review');
+    expect(enterpriseReviewBelongsTo(aborted.value, departing)).toBe(true);
+    controller.abort();
+    expect(enterpriseReviewBelongsTo(aborted.value, departing)).toBe(false);
+    expect(enterpriseReviewBelongsTo(aborted.value, { ...departing, signal: undefined })).toBe(false);
   });
 
   it('treats a malformed or extended review as ambiguous', async () => {
@@ -247,23 +282,28 @@ describe('enterprise buyer eligibility reads', () => {
   it('treats any order for this listing outside cancelled/refunded as existing, as the server does', async () => {
     for (const status of ['created', 'paid', 'pending_fulfillment', 'fulfilled', 'payment_failed', 'delivered']) {
       fetchMock.mockResolvedValueOnce(reply(200, { is_owner: false }));
-      fetchMock.mockResolvedValueOnce(reply(200, [...orderRows(2), { id: 'mine', listing_id: LISTING, status }]));
+      fetchMock.mockResolvedValueOnce(reply(200, [...orderRows(2), { id: orderId(900), listing_id: LISTING, status }]));
       expect(await readEnterpriseBuyerEligibility(scope())).toEqual({ ok: true, value: 'existing_order' });
     }
+    // An upper-case serialisation of this listing's UUID is still this listing.
+    fetchMock.mockResolvedValueOnce(reply(200, { is_owner: false }));
+    fetchMock.mockResolvedValueOnce(reply(200, [{ id: orderId(901).toUpperCase(), listing_id: LISTING.toUpperCase(), status: 'paid' }]));
+    expect(await readEnterpriseBuyerEligibility(scope())).toEqual({ ok: true, value: 'existing_order' });
     fetchMock.mockResolvedValueOnce(reply(200, { is_owner: false }));
     fetchMock.mockResolvedValueOnce(reply(200, [
-      { id: 'a', listing_id: LISTING, status: 'cancelled' }, { id: 'b', listing_id: LISTING, status: 'refunded' },
+      { id: orderId(902), listing_id: LISTING, status: 'cancelled' }, { id: orderId(903), listing_id: LISTING, status: 'refunded' },
     ]));
     expect(await readEnterpriseBuyerEligibility(scope())).toEqual({ ok: true, value: 'eligible' });
   });
 
   it('fails closed on malformed, foreign, duplicate or unknown order evidence', async () => {
+    const id = orderId(1);
     for (const page of [
-      [{ id: 'x', listing_id: LISTING, status: 'mystery' }],
-      [{ id: 'x', listing_id: OTHER_LISTING }],
+      [{ id, listing_id: LISTING, status: 'mystery' }],
+      [{ id, listing_id: OTHER_LISTING }],
       [{ id: '', listing_id: OTHER_LISTING, status: 'paid' }],
-      [{ id: 'x', listing_id: OTHER_LISTING, status: 'paid', buyer_id: OTHER_ACCOUNT }],
-      [{ id: 'x', listing_id: OTHER_LISTING, status: 'paid' }, { id: 'x', listing_id: OTHER_LISTING, status: 'paid' }],
+      [{ id, listing_id: OTHER_LISTING, status: 'paid', buyer_id: OTHER_ACCOUNT }],
+      [{ id, listing_id: OTHER_LISTING, status: 'paid' }, { id, listing_id: OTHER_LISTING, status: 'paid' }],
       [null],
       orderRows(101),
       { orders: [] },
@@ -272,6 +312,62 @@ describe('enterprise buyer eligibility reads', () => {
       fetchMock.mockResolvedValueOnce(reply(200, page));
       expect(await readEnterpriseBuyerEligibility(scope())).toEqual({ ok: false, failure: 'unavailable' });
     }
+  });
+
+  it('never skips a malformed row as unrelated: every row is validated before eligibility', async () => {
+    const id = orderId(2);
+    const valid = { id, listing_id: OTHER_LISTING, status: 'paid' };
+    for (const row of [
+      { ...valid, listing_id: '' },
+      { ...valid, listing_id: 'listing-1' },
+      { ...valid, listing_id: OTHER_LISTING.slice(0, -1) },
+      { ...valid, listing_id: null },
+      { id, status: 'paid' },
+      { ...valid, id: 'order-1' },
+      { ...valid, id: 42 },
+      { ...valid, status: 'mystery' },
+      { ...valid, status: '' },
+      { ...valid, status: 'PAID' },
+      { ...valid, buyer_id: '' },
+      { ...valid, buyer_id: null },
+      [valid],
+    ]) {
+      fetchMock.mockResolvedValueOnce(reply(200, { is_owner: false }));
+      fetchMock.mockResolvedValueOnce(reply(200, [...orderRows(3, 10), row]));
+      expect(await readEnterpriseBuyerEligibility(scope())).toEqual({ ok: false, failure: 'unavailable' });
+    }
+    // A malformed row anywhere in the page fails closed, even beside a blocking order.
+    fetchMock.mockResolvedValueOnce(reply(200, { is_owner: false }));
+    fetchMock.mockResolvedValueOnce(reply(200, [{ ...valid, listing_id: '' }, { id: orderId(3), listing_id: LISTING, status: 'paid' }]));
+    expect(await readEnterpriseBuyerEligibility(scope())).toEqual({ ok: false, failure: 'unavailable' });
+  });
+
+  it('treats case variants of one order id as duplicate evidence, within and across pages', async () => {
+    fetchMock.mockResolvedValueOnce(reply(200, { is_owner: false }));
+    fetchMock.mockResolvedValueOnce(reply(200, [
+      { id: orderId(0xabc), listing_id: OTHER_LISTING, status: 'paid' },
+      { id: orderId(0xabc).toUpperCase(), listing_id: OTHER_LISTING, status: 'paid' },
+    ]));
+    expect(await readEnterpriseBuyerEligibility(scope())).toEqual({ ok: false, failure: 'unavailable' });
+
+    fetchMock.mockResolvedValueOnce(reply(200, { is_owner: false }));
+    fetchMock.mockResolvedValueOnce(reply(200, orderRows(100, 0xa00)));
+    fetchMock.mockResolvedValueOnce(reply(200, [{ id: orderId(0xa05).toUpperCase(), listing_id: OTHER_LISTING, status: 'paid' }]));
+    expect(await readEnterpriseBuyerEligibility(scope())).toEqual({ ok: false, failure: 'unavailable' });
+  });
+
+  it('a complete, valid, multi-page history of unrelated or non-blocking orders is eligible', async () => {
+    fetchMock.mockResolvedValueOnce(reply(200, { is_owner: false }));
+    fetchMock.mockResolvedValueOnce(reply(200, orderRows(100, 0)));
+    fetchMock.mockResolvedValueOnce(reply(200, [
+      ...orderRows(30, 100, OTHER_LISTING, 'completed'),
+      ...orderRows(5, 130, LISTING, 'cancelled'),
+      { id: orderId(135), listing_id: LISTING, status: 'refunded', buyer_id: ACCOUNT },
+      { id: orderId(136).toUpperCase(), listing_id: OTHER_LISTING.toUpperCase(), status: 'paid', buyer_id: ACCOUNT.toUpperCase() },
+    ]));
+    expect(await readEnterpriseBuyerEligibility(scope())).toEqual({ ok: true, value: 'eligible' });
+    expect(fetchMock.mock.calls.slice(1).map(([url]) => new URL(url).searchParams.get('offset'))).toEqual(['0', '100']);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 
   it('pages to completion and fails closed at the bound', async () => {

@@ -13,8 +13,10 @@ import {
 
 /**
  * The caller's current scope. `isCurrent` must report false once the account,
- * bearer, owner generation or listing changes, or the caller departs. It is
- * checked before every send and after every await.
+ * bearer, owner generation or listing changes, or the caller departs, and never
+ * report true again: each generation gets a fresh scope with its own
+ * `isCurrent` closure and `signal`. It is checked before every send and after
+ * every await, and a fetched review is bound to that generation's identity.
  */
 export interface EnterpriseScope {
   readonly accountId: string;
@@ -210,13 +212,33 @@ function sessionHeaders(token: string): Record<string, string> {
   return { Accept: 'application/json', Authorization: `Bearer ${token}`, 'X-CSRF-Token': sessionCsrf(token) };
 }
 
-// Reviews fetched here, bound to the listing and account that fetched them.
-const reviewScopes = new WeakMap<object, { listingId: string; accountId: string }>();
+// Reviews fetched here, bound in memory to the exact scope generation that
+// fetched them: its listing, account and the identity of its `isCurrent` and
+// `signal`. No bearer or other credential is kept, and nothing is stored.
+type ReviewBinding = Pick<EnterpriseScope, 'listingId' | 'accountId' | 'isCurrent' | 'signal'>;
+const reviewScopes = new WeakMap<object, ReviewBinding>();
 
-/** True only for a review object this module fetched for the same listing and account. */
-export function enterpriseReviewBelongsTo(review: unknown, scope: Pick<EnterpriseScope, 'listingId' | 'accountId'>): boolean {
-  const bound = typeof review === 'object' && review !== null ? reviewScopes.get(review) : undefined;
-  return !!bound && bound.listingId === scope.listingId && bound.accountId === scope.accountId;
+/**
+ * True only for a review object this module fetched under this same scope
+ * generation (same listing, account, `isCurrent` and `signal`), while that
+ * generation is still current and unaborted. Once its generation is seen
+ * retired or aborted the review is unbound for good, so it can never authorize
+ * a submission again, even if a later scope for the same account and listing
+ * (A→B→A) is live. Callers must build a fresh scope (new `isCurrent` closure and
+ * `AbortController`) for every generation and fetch a fresh review under it.
+ */
+export function enterpriseReviewBelongsTo(
+  review: unknown, scope: Pick<EnterpriseScope, 'listingId' | 'accountId' | 'isCurrent' | 'signal'>,
+): boolean {
+  if (typeof review !== 'object' || review === null) return false;
+  const bound = reviewScopes.get(review);
+  if (!bound || bound.listingId !== scope.listingId || bound.accountId !== scope.accountId
+      || bound.isCurrent !== scope.isCurrent || bound.signal !== scope.signal) return false;
+  if (bound.signal?.aborted || !bound.isCurrent()) {
+    reviewScopes.delete(review);
+    return false;
+  }
+  return true;
 }
 
 /** GET the server review of the listing's current active version. Writes nothing. */
@@ -228,7 +250,9 @@ export async function fetchEnterpriseSettlementReview(scope: EnterpriseScope): P
   const parsed = parseEnterpriseSettlementReview(reply.body);
   if (!parsed) return { ok: false, failure: 'ambiguous' };
   const review = Object.freeze(parsed);
-  reviewScopes.set(review, { listingId: scope.listingId, accountId: scope.accountId });
+  reviewScopes.set(review, {
+    listingId: scope.listingId, accountId: scope.accountId, isCurrent: scope.isCurrent, signal: scope.signal,
+  });
   return { ok: true, value: review };
 }
 
@@ -260,6 +284,29 @@ function readHeaders(token: string): Record<string, string> {
   return { Accept: 'application/json', Authorization: `Bearer ${token}` };
 }
 
+type OrderEvidence = { id: string; listingId: string; status: string };
+
+/** Canonical lowercase UUID, or null. Case variants of one UUID are one value. */
+function canonicalUuid(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const lower = value.toLowerCase();
+  return ENTERPRISE_UUID.test(lower) ? lower : null;
+}
+
+/**
+ * One `/orders/mine` row as the backend `OrderListResponse` guarantees it: UUID
+ * `id` and `listing_id` and a known status, and no buyer other than this
+ * account. Anything else is malformed evidence (null), whichever listing it names.
+ */
+function orderEvidence(row: unknown, accountId: string): OrderEvidence | null {
+  if (!plainRecord(row)) return null;
+  const id = canonicalUuid(row.id);
+  const listingId = canonicalUuid(row.listing_id);
+  if (!id || !listingId || typeof row.status !== 'string' || !KNOWN_ORDER_STATUSES.includes(row.status)) return null;
+  if (Object.hasOwn(row, 'buyer_id') && canonicalUuid(row.buyer_id) !== accountId) return null;
+  return { id, listingId, status: row.status };
+}
+
 function eligibilityFailure<T>(reply: Reply | null | 'stale'): EnterpriseResult<T> {
   const result = failed<T>(reply);
   // A lookup never establishes eligibility on anything but a strict 200.
@@ -288,14 +335,17 @@ export async function readEnterpriseBuyerEligibility(scope: EnterpriseScope): Pr
     const reply = await send(scope, `/orders/mine?${query}`, { method: 'GET', headers: readHeaders(scope.token) });
     if (reply === 'stale' || !reply || reply.status !== 200) return eligibilityFailure(reply);
     if (!Array.isArray(reply.body) || reply.body.length > ORDER_PAGE_SIZE) return { ok: false, failure: 'unavailable' };
+    // Validate every row of the page before classifying any of them: an
+    // unrelated row is skipped only once it is itself well-formed evidence.
+    const rows: OrderEvidence[] = [];
     for (const row of reply.body) {
-      if (!plainRecord(row) || typeof row.id !== 'string' || !row.id || seen.has(row.id)
-          || typeof row.listing_id !== 'string' || typeof row.status !== 'string'
-          || (Object.hasOwn(row, 'buyer_id') && row.buyer_id !== scope.accountId)) return { ok: false, failure: 'unavailable' };
-      seen.add(row.id);
-      if (row.listing_id.toLowerCase() !== scope.listingId || NON_BLOCKING_ORDER_STATUSES.includes(row.status)) continue;
-      return KNOWN_ORDER_STATUSES.includes(row.status)
-        ? { ok: true, value: 'existing_order' } : { ok: false, failure: 'unavailable' };
+      const evidence = orderEvidence(row, scope.accountId);
+      if (!evidence || seen.has(evidence.id)) return { ok: false, failure: 'unavailable' };
+      seen.add(evidence.id);
+      rows.push(evidence);
+    }
+    if (rows.some(row => row.listingId === scope.listingId && !NON_BLOCKING_ORDER_STATUSES.includes(row.status))) {
+      return { ok: true, value: 'existing_order' };
     }
     if (reply.body.length < ORDER_PAGE_SIZE) return { ok: true, value: 'eligible' };
   }

@@ -22,8 +22,13 @@ storage or network, even when called.
 
 ### Outcomes
 
-- **Submit** requires a review object fetched for this listing and account,
-  plus `confirmed: true`. It returns any stored or uncertain attempt instead of
+- **Submit** requires the review object fetched under the same, still-current
+  scope generation, plus `confirmed: true`. The review is bound in memory to the
+  listing, account and the identity of that scope's `isCurrent` and `signal`;
+  no bearer is kept and nothing is stored. A review whose scope has expired,
+  been aborted or been replaced (including account A→B→A) is `invalid` under
+  any new scope, even for the same account and listing, and once its own scope
+  is seen stale it is unbound for good. It returns any stored or uncertain attempt instead of
   making a new key. It rereads buyer eligibility, then writes the record and
   verifies the permission is disarmed before the POST. It never POSTs on a
   lookup alone.
@@ -38,6 +43,16 @@ storage or network, even when called.
   success or an unknown status. An explicit same-key `retry` is offered only if
   the permission reads back armed (`retryable`). Throttling and unavailability
   keep the attempt and return `retryAfter`.
+- **Retry** is `retryEnterpriseSettlementRequest(scope, shownAttempt)`. It
+  re-reads the stored attempt immediately before sending and compares every
+  field (listing, key, rail, review revision, currency, price) with the attempt
+  the user was shown. A different key, changed input, `held`, missing or
+  unreadable attempt is returned as `stored` with nothing sent, cleared or
+  rewritten.
+- **Buyer eligibility** validates every `/orders/mine` row as the backend
+  `OrderListResponse` defines it (UUID `id` and `listing_id`, known status, no
+  other buyer) before skipping unrelated orders. A malformed row on any listing,
+  or a duplicate id including a case variant, fails closed as `unavailable`.
 - **`stale`** means the scope changed or the call was aborted after sending.
   The response is ignored and the attempt stays held. An interrupted flight
   also restores as `held`. Both are reconciled by authenticated support, using
@@ -51,7 +66,20 @@ storage or network, even when called.
   exists.
 - Wait for auth hydration. Build the scope from the current store account and
   bearer. `isCurrent` must turn false when the account, bearer, owner generation
-  or listing changes, or on unmount. Abort the `signal` on departure.
+  or listing changes, or on unmount, and must never turn true again. Abort the
+  `signal` on departure.
+- Build a fresh scope for every generation, with a new `isCurrent` closure (for
+  example over a generation counter) and a new `AbortController`. Never reuse
+  one closure across generations; the library cannot detect A→B→A through a
+  closure that reads current again. Fetch a new review under each new scope and
+  pass that scope's own review to submit. Rebuilding the scope object within one
+  generation is fine as long as `isCurrent` and `signal` are the same.
+- Offer retry only for a `pending` attempt the user is shown. Keep the shown
+  attempt exactly as returned by restore and pass it to
+  `retryEnterpriseSettlementRequest(scope, shownAttempt)` on that explicit
+  choice. If the outcome is `stored`, the stored state changed: display the
+  returned state and require a new deliberate choice. Never retry automatically
+  or substitute the newly read attempt.
 - Call the explicit cleanup from the existing lifecycle without adding
   listeners: `clearEnterpriseAttemptsOnLogout()` on explicit logout, and
   `retireEnterpriseAttemptsForAccount(accountId)` when a different account is
