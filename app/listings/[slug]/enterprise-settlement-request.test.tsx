@@ -36,6 +36,8 @@ const REVISION = `v1.${'c'.repeat(64)}`;
 const NEW_REVISION = `v1.${'d'.repeat(64)}`;
 const SLUG = 'test-dataset';
 const LOGIN_HREF = '/login?redirect=%2Flistings%2Ftest-dataset&continuation=listing';
+// Only a deliberate "Sign in again" adds the explicit listing re-authentication marker.
+const REAUTH_HREF = '/login?redirect=%2Flistings%2Ftest-dataset&continuation=listing&reauth=listing';
 const RECEIPT = { request_id: '66666666-6666-4666-8666-666666666666', reference: 'ESR-ABCDEFGHIJKLMNOP', status: 'received' };
 const REVIEW = { listing_label: 'Retail panel', active_version_label: 'Version 3', currency: 'USD', price_cents: 13_421_772_802, review_revision: REVISION };
 const SHOWN = {
@@ -49,6 +51,7 @@ const TEXT = {
   retryKey: 'Retry key (not a receipt):',
   uncertainPost: "We couldn't confirm whether your request was recorded. You can retry the same request; retrying it never creates a second request.",
   restoredPending: 'A request from this tab may not have been recorded. You can retry the same request; it is not sent again unless you choose to.',
+  sessionPending: "Your session needs to be renewed, so we couldn't confirm whether your request was recorded. Its details are kept in this tab. Sign in again, then retry the same request; it is not sent again unless you choose to.",
   throttled: "Too many requests right now, so we couldn't confirm whether your request was recorded. Its details are kept in this tab. Wait a few minutes, then retry the same request.",
   unavailable: "The service is temporarily unavailable, so we couldn't confirm whether your request was recorded. Its details are kept in this tab. Try the same request again later.",
   held: "We can't confirm whether your request was recorded. Please don't submit it again.",
@@ -334,7 +337,7 @@ describe('review', () => {
     fireEvent.click(await requestButton());
     await expectNotice(TEXT.signIn, 'alert');
     fireEvent.click(screen.getByRole('button', { name: 'Sign in again' }));
-    expect(mocks.push).toHaveBeenCalledExactlyOnceWith(LOGIN_HREF);
+    expect(mocks.push).toHaveBeenCalledExactlyOnceWith(REAUTH_HREF);
     expect(fetchMock).not.toHaveBeenCalled();
     setAuth(A, jwt(A, { session: 'session-b' }));
     expect(await screen.findByText(TEXT.restoredPending)).toBeTruthy();
@@ -378,7 +381,6 @@ describe('submit', () => {
   it.each<[string, Handler]>([
     ['network loss', () => Promise.reject(new TypeError('offline'))],
     ['a 500', () => reply(500)],
-    ['a 401 after sending', () => reply(401)],
     ['a malformed success', () => reply(201, { ...RECEIPT, reference: 'not-a-reference' })],
   ])('after %s keeps the exact attempt and offers an explicit same-key retry, never a receipt', async (_label, failure) => {
     postReplies.push(failure, () => reply(200, RECEIPT));
@@ -400,6 +402,72 @@ describe('submit', () => {
     expect(posts()[1].headers['Idempotency-Key']).toBe(key);
     expect(posts()[1].body).toEqual(posts()[0].body);
     expect(enterpriseEntries()).toEqual({});
+  });
+
+  it('after a 401 following the POST keeps the exact pending key and offers a deliberate sign-in, never an automatic send', async () => {
+    postReplies.push(() => reply(401));
+    renderControl();
+    await confirm();
+    expect(await screen.findByText(TEXT.sessionPending)).toBeTruthy();
+    const key = posts()[0].headers['Idempotency-Key'];
+    expect(screen.getByText(key)).toBeTruthy();
+    expect(screen.queryByText(TEXT.received)).toBeNull();
+    expect(sessionStorage.getItem(permissionKey())).toBe(key);
+    expect(screen.getByRole('button', { name: 'Retry same request' })).toBeTruthy();
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
+    expect(posts()).toHaveLength(1);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in again' }));
+    expect(mocks.push).toHaveBeenCalledExactlyOnceWith(REAUTH_HREF);
+    expect(posts()).toHaveLength(1);
+
+    // A fresh bearer for the same buyer: a new generation shows the same attempt, nothing sent.
+    setAuth(A, jwt(A, { session: 'session-renewed' }));
+    expect(await screen.findByText(TEXT.restoredPending)).toBeTruthy();
+    expect(screen.getByText(key)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Sign in again' })).toBeNull();
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
+    expect(posts()).toHaveLength(1);
+
+    postReplies.push(() => reply(200, RECEIPT));
+    fireEvent.click(screen.getByRole('button', { name: 'Retry same request' }));
+    expect(await screen.findByText(TEXT.received)).toBeTruthy();
+    expect(posts().map(call => call.headers['Idempotency-Key'])).toEqual([key, key]);
+    expect(posts()[1].headers.Authorization).not.toBe(posts()[0].headers.Authorization);
+    expect(enterpriseEntries()).toEqual({});
+  });
+
+  it('after a 401 following an explicit retry keeps the shown key and offers sign-in without resending', async () => {
+    storeAttempt();
+    postReplies.push(() => reply(401));
+    renderControl();
+    fireEvent.click(await screen.findByRole('button', { name: 'Retry same request' }));
+    expect(await screen.findByText(TEXT.sessionPending)).toBeTruthy();
+    expect(posts().map(call => call.headers['Idempotency-Key'])).toEqual([SHOWN.idempotency_key]);
+    expect(screen.getByText(SHOWN.idempotency_key)).toBeTruthy();
+    expect(sessionStorage.getItem(permissionKey())).toBe(SHOWN.idempotency_key);
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
+    expect(posts()).toHaveLength(1);
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in again' }));
+    expect(mocks.push).toHaveBeenCalledExactlyOnceWith(REAUTH_HREF);
+    expect(posts()).toHaveLength(1);
+  });
+
+  it('keeps the shown attempt and offers sign-in when the bearer expires before an explicit retry, sending nothing', async () => {
+    storeAttempt();
+    setAuth(A, jwt(A, { exp: Math.floor(Date.now() / 1000) + 60 }));
+    renderControl();
+    const retryButton = await screen.findByRole('button', { name: 'Retry same request' });
+    const later = Date.now() + 120_000;
+    vi.spyOn(Date, 'now').mockReturnValue(later);
+    fireEvent.click(retryButton);
+    expect(await screen.findByText(TEXT.sessionPending)).toBeTruthy();
+    expect(screen.getByText(SHOWN.idempotency_key)).toBeTruthy();
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(sessionStorage.getItem(permissionKey())).toBe(SHOWN.idempotency_key);
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in again' }));
+    expect(mocks.push).toHaveBeenCalledExactlyOnceWith(REAUTH_HREF);
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it.each<[number, string, Record<string, string>, string | null]>([
@@ -623,6 +691,38 @@ describe('scope races', () => {
     expect(await screen.findByText(TEXT.held)).toBeTruthy();
     expect(screen.getByText(key)).toBeTruthy();
     expect(screen.queryByText(TEXT.received)).toBeNull();
+  });
+
+  it('keys each generation by an opaque credential sequence, never the raw bearer, and never revives T1→T2→T1', async () => {
+    const first = jwt(A, { session: 'session-one' });
+    const second = jwt(A, { session: 'session-two' });
+    setAuth(A, first);
+    const review = gate();
+    reviews.push(review.handler);
+    const { container } = renderControl();
+    fireEvent.click(await requestButton());
+    await waitFor(() => expect(reviewGets()).toHaveLength(1));
+    setAuth(A, second);
+    setAuth(A, first);
+    await review.release(reply(200, REVIEW));
+    expect(await requestButton()).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Submit request' })).toBeNull();
+
+    const node = container.querySelector('section')!;
+    const fiberKey = Object.keys(node).find(name => name.startsWith('__reactFiber$'))!;
+    const keys: string[] = [];
+    for (let fiber = (node as unknown as Record<string, { key: string | null; return: unknown }>)[fiberKey];
+      fiber; fiber = fiber.return as typeof fiber) {
+      if (fiber.key !== null) keys.push(fiber.key);
+    }
+    expect(keys.length).toBeGreaterThan(0);
+    for (const key of keys) {
+      expect(key).not.toContain(first);
+      expect(key).not.toContain(first.split('.')[1]);
+      expect(key).not.toContain(second);
+    }
+    expect(container.innerHTML).not.toContain(first.split('.')[1]);
+    expect(posts()).toHaveLength(0);
   });
 
   it('ignores a review for a listing the page has left', async () => {

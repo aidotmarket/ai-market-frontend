@@ -11,7 +11,7 @@ import OAuthButtons, { startProviderOAuth } from '@/components/OAuthButtons';
 import TwoFactorChallenge from '@/components/TwoFactorChallenge';
 import { requestMagicLink, resendVerification } from '@/api/auth';
 import { getConnectorStatus } from '@/api/connector-oauth';
-import { LISTING_LOGIN_CONTINUATION_PARAM, saveRequestAuthReturn } from '@/lib/request-auth-return';
+import { LISTING_LOGIN_CONTINUATION_PARAM, isListingReauthLogin, saveRequestAuthReturn } from '@/lib/request-auth-return';
 import {
   beginListingSellerLogin, cancelListingSellerLogin, completeListingSellerAuth,
   isListingSellerLoginInProgress, observeListingSellerDraftRoute,
@@ -89,6 +89,8 @@ export default function LoginForm() {
     if (searchParams.get('reauth') === 'aim-data' && readContinuation()) return;
     if (searchParams.get('reauth') === 'connector' && readConnectorContinuation()) return;
     if (searchParams.get('reauth') === 'pending-action' && PENDING_ACTION_CONTINUATION.test(searchParams.get('redirect') || '')) return;
+    // A deliberate listing "Sign in again" reaches the form even while a stale session remains.
+    if (isListingReauthLogin(searchParams)) return;
 
     const redirectTo = resumeAuthContinuation(searchParams.get('redirect'), '/dashboard');
     redirecting.current = true;

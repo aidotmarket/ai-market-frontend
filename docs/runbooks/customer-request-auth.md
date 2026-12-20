@@ -43,9 +43,15 @@ at build time. The exact caller contract is:
 - `{slug}` is one lowercase `[a-z0-9-]` segment (1–200 characters, no leading or
   trailing hyphen). The path has no query, hash, percent-encoding, control
   character, extra segment or origin. It must also pass `validateListingRedirect`.
-- Use the same URL for the initial sign-in and for a later terminal session
-  refusal on that listing. Without the `continuation=listing` marker, listing
-  redirects keep their previous behaviour.
+- Use the same URL for the initial sign-in. Without the `continuation=listing`
+  marker, listing redirects keep their previous behaviour.
+- For a deliberate **Sign in again** after a session refusal on that listing,
+  navigate to `listingReauthLoginHref('/listings/{slug}')` instead. It adds
+  `reauth=listing`. `LoginForm` then skips its immediate authenticated redirect
+  only when `isListingReauthLogin` matches that marker, `continuation=listing`,
+  the canonical redirect and the flag. A stale but still signed-in session thus
+  reaches the form, and a successful sign-in returns to the listing. Any other
+  query keeps the ordinary authenticated redirect.
 
 On `/login`, the marker is passed to `saveRequestAuthReturn`. Both providers use
 the OAuth session-storage slot, and the email link uses the local-storage slot.

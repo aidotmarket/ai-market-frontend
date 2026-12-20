@@ -28,6 +28,35 @@ export function listingLoginContinuationHref(path: string): string {
   })}` : '';
 }
 
+/** Explicit, listing-only "Sign in again" marker; never added by any other caller. */
+export const LISTING_REAUTH_PARAM = 'reauth';
+export const LISTING_REAUTH_VALUE = 'listing';
+
+/**
+ * The listing login URL plus the explicit re-authentication marker, for a
+ * deliberate "Sign in again" click only. Returns '' when the flag is off or the
+ * path is not canonical.
+ */
+export function listingReauthLoginHref(path: string): string {
+  const target = safeListingPath(path);
+  return target ? `/login?${new URLSearchParams({
+    redirect: target, [LISTING_LOGIN_CONTINUATION_PARAM]: LISTING_LOGIN_CONTINUATION_VALUE,
+    [LISTING_REAUTH_PARAM]: LISTING_REAUTH_VALUE,
+  })}` : '';
+}
+
+/**
+ * True only for the exact marker set `listingReauthLoginHref` builds: the
+ * re-authentication marker, the listing continuation and one canonical listing
+ * redirect, with the flag on. Anything else keeps ordinary login handling.
+ */
+export function isListingReauthLogin(params: { get(name: string): string | null }): boolean {
+  const redirect = params.get('redirect');
+  return params.get(LISTING_REAUTH_PARAM) === LISTING_REAUTH_VALUE
+    && params.get(LISTING_LOGIN_CONTINUATION_PARAM) === LISTING_LOGIN_CONTINUATION_VALUE
+    && !!redirect && safeListingPath(redirect) === redirect;
+}
+
 function safeRequestPath(path?: string | null): string {
   if (path && (PENDING_ACTION_CONTINUATION.test(path) || CHECKOUT_HANDOFF_PATH.test(path))) return path;
   const validated = validateRedirect(path, '');

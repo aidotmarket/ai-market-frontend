@@ -20,7 +20,7 @@ import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { useAuthStore } from '@/store/auth';
 import { authSessionOwner } from '@/lib/auth-session-owner';
-import { listingLoginContinuationHref } from '@/lib/request-auth-return';
+import { listingLoginContinuationHref, listingReauthLoginHref } from '@/lib/request-auth-return';
 import type { EnterpriseSettlementRail } from '@/lib/enterprise-settlement';
 import {
   fetchEnterpriseSettlementReview, readEnterpriseBuyerEligibility,
@@ -63,7 +63,7 @@ type View =
   /** Retryable stored attempt, exactly as read back from storage. */
   | { kind: 'pending'; attempt: EnterpriseSettlementAttempt; failure?: EnterpriseFailure; retryAfter?: number }
   /** Support only, with the stored retry key. */
-  | { kind: 'held'; attempt: EnterpriseSettlementAttempt; conflict?: boolean }
+  | { kind: 'held'; attempt: EnterpriseSettlementAttempt; conflict?: boolean; signIn?: boolean }
   /** Stored state that cannot be read: support by account identity and recent requests. */
   | { kind: 'uncertain' };
 
@@ -76,11 +76,18 @@ export default function EnterpriseSettlementRequest({ listingId, slug }: Props) 
   const { user, token, isAuthenticated, hydrated, isLoading, pendingTwoFactor } = useAuthStore();
   // Bumped when a retired generation is seen while still mounted.
   const [generation, setGeneration] = useState(0);
+  // An opaque per-credential sequence: every bearer change (including A→B→A)
+  // gets a new number, so the bearer itself never appears in a React key.
+  const [credential, setCredential] = useState({ token, sequence: 0 });
+  if (credential.token !== token) {
+    setCredential({ token, sequence: credential.sequence + 1 });
+    return null;
+  }
   // Neutral through hydration, a pending sign-in and an unconfirmed account.
   if (!hydrated || isLoading || pendingTwoFactor) return null;
   if (!isAuthenticated && !token && !user) return <SignInControl slug={slug} />;
   if (!isAuthenticated || !token || !user?.id) return null;
-  return <SignedInControl key={`${listingId}:${user.id}:${token}:${generation}`} listingId={listingId} slug={slug}
+  return <SignedInControl key={`${listingId}:${user.id}:${credential.sequence}:${generation}`} listingId={listingId} slug={slug}
     accountId={user.id} token={token} onRetired={() => setGeneration(value => value + 1)} />;
 }
 
@@ -220,14 +227,24 @@ function SignedInControl({ listingId, slug, accountId, token, onRetired }: Props
     if (!opened) return;
     try {
       const outcome = await retryEnterpriseSettlementRequest(opened.scope, shown);
-      settle(opened, () => viewFor(outcome, opened.scope));
+      // Refused locally for the session: nothing was sent, so keep the exact
+      // attempt shown and offer a deliberate sign-in; the stored record is
+      // compared again on the next explicit retry.
+      settle(opened, () => outcome.kind === 'not_sent' && needsSignIn(outcome.failure)
+        ? { kind: 'pending', attempt: shown, failure: outcome.failure }
+        : viewFor(outcome, opened.scope));
     } finally {
       release(opened);
     }
   }
 
+  /**
+   * Deliberate "Sign in again" only: the explicit listing re-authentication
+   * marker lets the login form show even while this stale session is still
+   * marked signed in. Nothing is sent or retried on return.
+   */
   function signIn() {
-    const href = listingLoginContinuationHref(listingPath(slug));
+    const href = listingReauthLoginHref(listingPath(slug));
     if (href) router.push(href);
   }
 
@@ -254,6 +271,7 @@ function SignedInControl({ listingId, slug, accountId, token, onRetired }: Props
         {view.retryAfter !== undefined && <p>The service asked to wait about {view.retryAfter} seconds.</p>}
         <AttemptSummary attempt={view.attempt} />
       </div>
+      {needsSignIn(view.failure) && <SignInAgainButton onSignIn={signIn} disabled={busy} />}
       <button type="button" onClick={() => retry(view.attempt)} disabled={busy} className={SECONDARY}>Retry same request</button>
       {busy && <p role="status">Sending your request…</p>}
       <p>Or <SupportLink /> while signed in to this account and quote the retry key.</p>
@@ -264,6 +282,7 @@ function SignedInControl({ listingId, slug, accountId, token, onRetired }: Props
         : "We can't confirm whether your request was recorded. Please don't submit it again."}</p>
       <p>Contact <SupportLink /> while signed in to this account and quote the retry key.</p>
       <AttemptSummary attempt={view.attempt} />
+      {view.signIn && <SignInAgainButton onSignIn={signIn} disabled={busy} />}
     </div>}
     {view.kind === 'uncertain' && <div role="alert" className="space-y-2 rounded-lg border border-amber-200 bg-amber-50 p-4 text-amber-950">
       <p>We can&apos;t read this tab&apos;s saved request details, so we can&apos;t tell whether a request was recorded. Please don&apos;t submit it again.</p>
@@ -316,8 +335,17 @@ function SupportLink() {
 function NoticeLine({ notice, onSignIn }: { notice: Notice; onSignIn: () => void }) {
   return <div className="space-y-2">
     <p role={notice.tone}>{notice.text}</p>
-    {notice.signIn && <button type="button" onClick={onSignIn} className={SECONDARY}>Sign in again</button>}
+    {notice.signIn && <SignInAgainButton onSignIn={onSignIn} />}
   </div>;
+}
+
+function SignInAgainButton({ onSignIn, disabled }: { onSignIn: () => void; disabled?: boolean }) {
+  return <button type="button" onClick={onSignIn} disabled={disabled} className={SECONDARY}>Sign in again</button>;
+}
+
+/** The session or bearer needs renewing; only a deliberate sign-in can help. */
+function needsSignIn(failure?: EnterpriseFailure): boolean {
+  return failure === 'session' || failure === 'credential' || failure === 'account_mismatch';
 }
 
 const SECONDARY = 'w-full rounded-lg border border-gray-300 bg-white px-4 py-2.5 text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-50';
@@ -345,6 +373,7 @@ function ineligibleNotice(reason: 'eligible' | 'owner' | 'existing_order'): Noti
 }
 
 function pendingCopy(failure?: EnterpriseFailure) {
+  if (needsSignIn(failure)) return 'Your session needs to be renewed, so we couldn\'t confirm whether your request was recorded. Its details are kept in this tab. Sign in again, then retry the same request; it is not sent again unless you choose to.';
   if (failure === 'throttled') return 'Too many requests right now, so we couldn\'t confirm whether your request was recorded. Its details are kept in this tab. Wait a few minutes, then retry the same request.';
   if (failure === 'unavailable') return 'The service is temporarily unavailable, so we couldn\'t confirm whether your request was recorded. Its details are kept in this tab. Try the same request again later.';
   if (failure === undefined) return 'A request from this tab may not have been recorded. You can retry the same request; it is not sent again unless you choose to.';
@@ -388,7 +417,7 @@ function viewFor(outcome: EnterpriseOutcome, scope: EnterpriseScope): View {
       const view = reread(scope);
       return view.kind === 'pending' && outcome.retryable
         ? { ...view, failure: outcome.failure, ...(outcome.retryAfter === undefined ? {} : { retryAfter: outcome.retryAfter }) }
-        : view.kind === 'pending' ? { kind: 'held', attempt: view.attempt } : view;
+        : view.kind === 'pending' ? { kind: 'held', attempt: view.attempt, ...(needsSignIn(outcome.failure) ? { signIn: true } : {}) } : view;
     }
   }
 }

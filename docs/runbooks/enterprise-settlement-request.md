@@ -26,7 +26,9 @@ deep-linked version: the server review names the active version.
   `AbortController`). `isCurrent` compares the captured owner, account and
   bearer with the live owner and store on every use, and once false stays
   false. A change of listing, account or bearer remounts the control and aborts
-  the old generation. If a click finds its generation retired (an owner-only
+  the old generation. The React key uses an opaque per-credential sequence
+  that increases on every bearer change (T1→T2→T1 included), never the raw
+  bearer. If a click finds its generation retired (an owner-only
   change), it does not act and only opens a fresh generation. Late results are
   dropped.
 - **Guard and reviews.** A synchronous ref guard is taken in each click
@@ -39,6 +41,24 @@ deep-linked version: the server review names the active version.
   (key and authenticated support, no retry) and unreadable (authenticated
   support by account and recent requests, no key). Throttling copy never shows a
   countdown.
+- **Sign in again.** A credential, session or account-mismatch refusal before
+  any send shows **Sign in again**. A 401 after a POST or an explicit retry
+  keeps the exact pending attempt and key, re-arms only the same-key retry, and
+  offers **Sign in again** beside **Retry same request**. If arming fails, the
+  attempt is held for support and still offers **Sign in again**. A bearer that
+  expires before an explicit retry sends nothing and keeps the shown attempt.
+  Only this deliberate click navigates, to
+  `listingReauthLoginHref('/listings/{slug}')`. That URL is the #547 listing
+  login URL plus `reauth=listing`. `LoginForm` skips its immediate
+  authenticated redirect only when `isListingReauthLogin` finds that exact
+  marker, `continuation=listing`, a canonical `/listings/{slug}` redirect and
+  the flag on. A stale but still signed-in session therefore reaches the real
+  form. After a successful password, 2FA, OAuth or email-link sign-in, the
+  buyer returns to the listing with a fresh bearer. That remounts a new
+  generation, which shows the stored attempt again and sends nothing until an
+  explicit retry. Any other `reauth`, redirect or continuation keeps the
+  ordinary login handling. No refresh, listener, credential change or auth
+  state machine is added.
 - **Lifecycle.** `store/auth.ts` calls `clearEnterpriseAttemptsOnLogout()` in
   explicit logout. It calls `retireEnterpriseAttemptsForAccount(user.id)`
   whenever `/me` confirms an account: password, OAuth, email link, 2FA,
@@ -47,6 +67,7 @@ deep-linked version: the server review names the active version.
   clearing is not a logout and keeps it.
 
 Tests: `app/listings/[slug]/enterprise-settlement-request.test.tsx`,
+`app/login/listing-reauth.test.tsx` (real `LoginForm`),
 `store/auth.enterprise-attempts.test.ts` and the placement block in
 `app/listings/[slug]/page.test.tsx`.
 
@@ -162,8 +183,9 @@ storage or network, even when called.
   established. Same-account refresh or re-authentication after expiry keeps the
   attempt.
 - For sign-in, use the landed `listingLoginContinuationHref` from #547
-  (`docs/runbooks/customer-request-auth.md`). Restore after authenticating the
-  same owner, and never auto-submit or auto-retry.
+  (`docs/runbooks/customer-request-auth.md`). For a deliberate **Sign in
+  again** from a stale signed-in session, use `listingReauthLoginHref`. Restore
+  after authenticating the same owner, and never auto-submit or auto-retry.
 - Keep pre-auth form state out of storage. Selecting a rail is not an attempt.
 - Keep `NEXT_PUBLIC_ENTERPRISE_SETTLEMENT_REQUESTS_ENABLED` off everywhere.
   No live submission or activation in any environment until the staged proof
