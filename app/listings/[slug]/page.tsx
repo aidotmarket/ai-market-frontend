@@ -25,6 +25,8 @@ import BuyButton from '@/components/BuyButton';
 import ListingPurchaseAdvisory from '@/components/ListingPurchaseAdvisory';
 import ListingPurchasePanel from '@/components/ListingPurchasePanel';
 import UsdcLargePurchaseRequest from '@/components/UsdcLargePurchaseRequest';
+import EnterpriseSettlementRequest, { enterpriseSettlementCandidate } from '@/components/EnterpriseSettlementRequest';
+import { syntheticListingFetchOptions } from '@/lib/public-listing-read';
 import ScanFindingsBadge from '@/components/listings/ScanFindingsBadge';
 import BackendListingHtml from '@/components/BackendListingHtml';
 import { ListingTagPills } from '@/components/listing/ListingTagPill';
@@ -391,6 +393,13 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
                 title={listing.title}
                 pricing={listing.pricing}
               />
+            )}
+            {/* Secondary enterprise preference; default-off and server-reviewed (S2195 I3). */}
+            {!pendingSellerTerms && !hidePurchasePanel && !listing.purchase_hold_reason && enterpriseSettlementCandidate(listing, {
+              disabledReason: purchaseDisabledReason,
+              syntheticTraffic: syntheticListingFetchOptions(userAgent) !== undefined,
+            }) && (
+              <EnterpriseSettlementRequest listingId={listing.id} slug={listing.slug} />
             )}
           </div>
 
