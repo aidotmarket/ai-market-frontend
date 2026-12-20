@@ -6,6 +6,7 @@ import type { LoginResult, TokenResponse, User } from '@/types';
 import * as authApi from '@/api/auth';
 import { clearConnectorContinuation, setConnectorStatus } from '@/lib/aim-data-continuation';
 import { retireReplyCheckpoints } from '@/lib/inquiry-reply-checkpoint';
+import { clearEnterpriseAttemptsOnLogout, retireEnterpriseAttemptsForAccount } from '@/lib/enterprise-settlement-attempts';
 
 export interface PendingTwoFactor {
   preAuthToken: string;
@@ -63,6 +64,14 @@ function isEmailVerificationRequiredError(error: unknown): boolean {
 export const authSessionIdentity = (state: Pick<AuthState, 'user' | 'token'>): string | null =>
   state.token ? state.user?.id ?? null : null;
 
+// A confirmed account keeps its own tab-scoped enterprise attempts (including
+// through expiry and re-authentication) and retires every other account's.
+// Inert while the enterprise build switch is off.
+function confirmAccount(user: User): User {
+  retireEnterpriseAttemptsForAccount(user?.id);
+  return user;
+}
+
 export const useAuthStore = create<AuthState>((set, get) => {
   // An admitted login takes precedence over background session restoration.
   // Keep its owner so an older completion cannot release a replacement login.
@@ -77,7 +86,7 @@ export const useAuthStore = create<AuthState>((set, get) => {
       pendingTwoFactor: null, isLoading: false, hydrated: true });
     const user = await authApi.getMe();
     assertAuthSessionOwner(session);
-    set({ user });
+    set({ user: confirmAccount(user) });
   }
 
   async function acceptLogin(res: LoginResult, owner: number, attempt?: symbol): Promise<AuthFlowResult> {
@@ -125,7 +134,7 @@ export const useAuthStore = create<AuthState>((set, get) => {
       set({ token: tokenRes.access_token });
       const user = await authApi.getMe();
       assertAuthSessionOwner(owner);
-      set({ user });
+      set({ user: confirmAccount(user) });
     },
 
     completeSession: async (tokenRes) => {
@@ -209,6 +218,7 @@ export const useAuthStore = create<AuthState>((set, get) => {
       const clear = () => {
         clearConnectorContinuation();
         setConnectorStatus(false);
+        clearEnterpriseAttemptsOnLogout();
         set({ user: null, token: null, isAuthenticated: false, pendingTwoFactor: null,
           isLoading: false, hydrated: true });
       };
@@ -235,7 +245,7 @@ export const useAuthStore = create<AuthState>((set, get) => {
       try {
         const user = await authApi.getMe();
         assertAuthSessionOwner(owner);
-        set({ user, isAuthenticated: true, pendingTwoFactor: null });
+        set({ user: confirmAccount(user), isAuthenticated: true, pendingTwoFactor: null });
       } catch {
         // Keep the current authenticated state if reloading the user fails transiently.
       }
@@ -255,7 +265,7 @@ export const useAuthStore = create<AuthState>((set, get) => {
         assertAuthSessionOwner(owner);
         const user = await authApi.getMe();
         assertAuthSessionOwner(owner);
-        set({ user, isAuthenticated: true, isLoading: false, hydrated: true, pendingTwoFactor: null });
+        set({ user: confirmAccount(user), isAuthenticated: true, isLoading: false, hydrated: true, pendingTwoFactor: null });
       } catch {
         // refreshAccessToken owns terminal 401/403 clearing. Hydration must not
         // erase an existing session for a transient 429, network error, or 5xx.

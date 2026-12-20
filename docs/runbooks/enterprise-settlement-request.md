@@ -1,12 +1,58 @@
-# Enterprise Wire / Escrow.com request library (S2199 I3 AC7 prerequisite)
+# Enterprise Wire / Escrow.com request (S2199 I3 AC7)
 
-Dormant library for a later listing-only control. The approved spec is runbooks
+Listing-only control on the #549 library. The approved spec is runbooks
 `specs/BQ-ESCROW-COM-WHITE-GLOVE-AND-INTEGRATION-S2152-GATE2.md` (AC7). The wire
 contract follows backend `app/api/v1/endpoints/enterprise_settlement_requests.py`.
 
-## Scope of this change
+## Listing control (AC7)
 
-Nothing mounts, imports or calls these modules yet. They add no UI, store,
+`components/EnterpriseSettlementRequest.tsx` is mounted by
+`app/listings/[slug]/page.tsx` in the price card, after the USDC placement, only
+when the page shows a purchase panel with no purchase hold and
+`enterpriseSettlementDisplayable(listing, {disabledReason, syntheticTraffic})`
+holds. `disabledReason` is the panel's (publication hold or unverified licence)
+and `syntheticTraffic` is the e2e harness user agent. With the flag off nothing
+mounts. It receives only the listing UUID and slug, never a selected or
+deep-linked version: the server review names the active version.
+
+- **Neutral and passive.** Nothing renders during hydration, a pending 2FA
+  challenge or before `/me` confirms the account. Signed out, the button only
+  navigates to `listingLoginContinuationHref('/listings/{slug}')`. Signed in,
+  mounting reads this tab's stored attempt (no network). Ownership, orders and
+  the review are read only after a click, and they fail closed before a review
+  is shown. There is no pre-auth draft, rail default or automatic send or retry.
+- **Scope generations.** Each signed-in generation is one frozen scope
+  (listing, account, bearer, captured `authSessionOwner()`, its own
+  `AbortController`). `isCurrent` compares the captured owner, account and
+  bearer with the live owner and store on every use, and once false stays
+  false. A change of listing, account or bearer remounts the control and aborts
+  the old generation. If a click finds its generation retired (an owner-only
+  change), it does not act and only opens a fresh generation. Late results are
+  dropped.
+- **Guard and reviews.** A synchronous ref guard is taken in each click
+  handler. Every confirmation uses a review fetched by that click. A
+  `not_sent`, `not_eligible`, ineligible or changed outcome returns to a fresh
+  review. Retry passes the exact attempt the user was shown.
+- **States.** These are a receipt (**Request received** plus the `ESR-`
+  reference, `role=status`), a pending attempt (exact rail, price and
+  **Retry key (not a receipt)**, plus **Retry same request**), held or conflict
+  (key and authenticated support, no retry) and unreadable (authenticated
+  support by account and recent requests, no key). Throttling copy never shows a
+  countdown.
+- **Lifecycle.** `store/auth.ts` calls `clearEnterpriseAttemptsOnLogout()` in
+  explicit logout. It calls `retireEnterpriseAttemptsForAccount(user.id)`
+  whenever `/me` confirms an account: password, OAuth, email link, 2FA,
+  `completeSession`, hydration, refresh and rotation. The same account keeps
+  its attempt through expiry and re-authentication. Shared-client terminal
+  clearing is not a logout and keeps it.
+
+Tests: `app/listings/[slug]/enterprise-settlement-request.test.tsx`,
+`store/auth.enterprise-attempts.test.ts` and the placement block in
+`app/listings/[slug]/page.test.tsx`.
+
+## Library scope (#549)
+
+When #549 landed, nothing mounted, imported or called these modules. They add no UI, store,
 global state, shared-client interceptor, listener, background task or API.
 Nothing runs on import. `NEXT_PUBLIC_ENTERPRISE_SETTLEMENT_REQUESTS_ENABLED` is
 off by default, and only the literal `true` enables it at build time. While it
@@ -73,7 +119,7 @@ storage or network, even when called.
   also restores as `held`. Both are reconciled by authenticated support, using
   the stored `idempotency_key` and the buyer's identity.
 
-## Integration obligations for the next PR (listing UI)
+## Integration obligations (met by the listing control above)
 
 - Mount the control only where `enterpriseSettlementDisplayable` is true, beside
   the USDC placement in `app/listings/[slug]/page.tsx`. Pass the page's
