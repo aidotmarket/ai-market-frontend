@@ -91,7 +91,7 @@ export interface EnterpriseSettlementAttempt {
 }
 
 export type EnterpriseSettlementFailure =
-  | 'session' | 'not_found' | 'listing_ineligible' | 'listing_changed' | 'idempotency_conflict'
+  | 'session' | 'refused' | 'not_found' | 'listing_ineligible' | 'listing_changed' | 'idempotency_conflict'
   | 'invalid' | 'throttled' | 'unavailable' | 'ambiguous';
 
 export type EnterpriseSettlementResult<T> =
@@ -142,7 +142,9 @@ function enterpriseSettlementSessionHeaders(token: string): Record<string, strin
 
 function enterpriseSettlementFailure(status: number, body: unknown): EnterpriseSettlementFailure {
   const detail = plainRecord(body) ? body.detail : undefined;
-  if (status === 401 || status === 403) return 'session';
+  // 401: the session needs recovery. 403: the account is refused; no sign-in or refresh helps.
+  if (status === 401) return 'session';
+  if (status === 403) return 'refused';
   if (status === 404) return 'not_found';
   if (status === 409) {
     if (detail === 'listing_changed' || detail === 'idempotency_conflict' || detail === 'listing_ineligible') return detail;

@@ -18,12 +18,13 @@ import type { ListingVersion, User } from '@/types';
 
 type AuthState = {
   user: { id: string; email?: string } | null; token: string | null;
-  isAuthenticated: boolean; hydrated: boolean; isLoading: boolean;
+  isAuthenticated: boolean; hydrated: boolean; isLoading: boolean; refreshAuth: () => Promise<void>;
 };
 
 const mocks = vi.hoisted(() => ({
   state: {} as AuthState,
   push: vi.fn(), getMyOrders: vi.fn(), getListingOwnership: vi.fn(), apiGet: vi.fn(), authLogout: vi.fn(),
+  refreshAuth: vi.fn<() => Promise<void>>(),
 }));
 vi.mock('next/navigation', () => ({ useRouter: () => ({ push: mocks.push }) }));
 vi.mock('@/store/auth', () => ({
@@ -72,6 +73,8 @@ const storedEntries = () => Array.from({ length: sessionStorage.length }, (_, in
   return [key, sessionStorage.getItem(key)];
 });
 const storageKey = (listing = LISTING, account = BUYER) => `${ENTERPRISE_STORAGE_PREFIX}${listing}:${account}`;
+const permissionKey = (listing = LISTING, account = BUYER) => `${ENTERPRISE_STORAGE_PREFIX}retry:${listing}:${account}`;
+const isPermission = (key: string) => key.startsWith(`${ENTERPRISE_STORAGE_PREFIX}retry:`);
 const storedAttempt = (overrides: Record<string, unknown> = {}) => ({ v: 1, listing_id: LISTING,
   idempotency_key: '3f0e0d0c-0b0a-4908-8706-050403020100', rail: 'corporate_wire', review_revision: REVISION,
   currency: 'USD', price_cents: 1_234_567, ...overrides });
@@ -81,7 +84,45 @@ const postBody = (index: number) => JSON.parse(calls('POST')[index][1].body as s
 const control = (listingId = LISTING) => <EnterpriseSettlementRequest listingId={listingId} slug="enterprise-dataset" />;
 
 function signIn(id = BUYER, token = TOKEN) {
-  Object.assign(mocks.state, { user: { id, email: 'buyer@example.test' }, token, isAuthenticated: true, hydrated: true, isLoading: false });
+  Object.assign(mocks.state, { user: { id, email: 'buyer@example.test' }, token, isAuthenticated: true, hydrated: true,
+    isLoading: false, refreshAuth: mocks.refreshAuth });
+}
+
+/** The existing session recovery issues a new token for the same account. */
+function renewSession(token = 'renewed-session') {
+  mocks.refreshAuth.mockImplementation(async () => { mocks.state.token = token; });
+}
+
+class SyntheticChannel {
+  static current: SyntheticChannel | null = null;
+  onmessage: ((event: { data: unknown }) => void) | null = null;
+  onmessageerror: (() => void) | null = null;
+  postMessage = vi.fn(); close = vi.fn();
+  constructor() { SyntheticChannel.current = this; }
+}
+
+type OwnerSignal = 'same-tab' | 'cross-tab' | 'bfcache';
+const OWNER_SIGNALS: OwnerSignal[] = ['same-tab', 'cross-tab', 'bfcache'];
+function changeOwner(signal: OwnerSignal) {
+  act(() => {
+    if (signal === 'same-tab') advanceAuthSessionOwner(false);
+    else if (signal === 'cross-tab') SyntheticChannel.current?.onmessage?.({ data: { type: 'owner_changed' } });
+    else window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+  });
+}
+
+/** Make sessionStorage refuse some mutations; reads keep working. */
+function refuseStorage({ set, remove }: { set?: (key: string) => boolean; remove?: (key: string) => boolean }) {
+  const realSet = Storage.prototype.setItem;
+  const realRemove = Storage.prototype.removeItem;
+  vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, key: string, value: string) {
+    if (set?.(key)) throw new Error('quota');
+    return realSet.call(this, key, value);
+  });
+  vi.spyOn(Storage.prototype, 'removeItem').mockImplementation(function (this: Storage, key: string) {
+    if (remove?.(key)) throw new Error('denied');
+    return realRemove.call(this, key);
+  });
 }
 
 async function openReview() {
@@ -104,7 +145,11 @@ beforeEach(() => {
     return next();
   });
   vi.stubGlobal('fetch', fetchMock);
+  vi.stubGlobal('BroadcastChannel', SyntheticChannel);
+  SyntheticChannel.current = null;
   vi.stubEnv(FLAG, 'true');
+  // Also forgets this document's revoked attempts from earlier tests.
+  clearEnterpriseAttempts();
   server.get.length = 0;
   server.post.length = 0;
   storageAtPost.length = 0;
@@ -138,6 +183,8 @@ describe('display gate', () => {
       sessionStorage.setItem(storageKey(), 'unrelated');
       const { container, unmount } = render(control());
       await act(async () => {});
+      advanceAuthSessionOwner(false);
+      await act(async () => {});
       expect(container.innerHTML).toBe('');
       unmount();
       // The auth lifecycle hooks are inert while off.
@@ -148,6 +195,8 @@ describe('display gate', () => {
     expect(mocks.getListingOwnership).not.toHaveBeenCalled();
     expect(mocks.getMyOrders).not.toHaveBeenCalled();
     expect(sessionStorage.getItem(storageKey())).toBe('unrelated');
+    expect(SyntheticChannel.current).toBeNull();
+    expect(mocks.refreshAuth).not.toHaveBeenCalled();
   });
 
   it('accepts exactly $10,000.00 one-time USD and rejects every boundary below or beside it', () => {
@@ -449,13 +498,16 @@ describe('review and confirmation', () => {
   it.each([
     [404, undefined, "This listing isn't available for an Enterprise Wire / Escrow.com request right now."],
     [409, { detail: 'listing_ineligible' }, "This listing isn't available for an Enterprise Wire / Escrow.com request right now."],
-    [401, { detail: 'first_party_session_required' }, 'Sign in again to review this request.'],
+    [401, { detail: 'first_party_session_required' }, 'We couldn\'t confirm your session for this request. Please try again.'],
+    [403, { detail: 'account_not_eligible' }, 'This account can’t send an Enterprise Wire / Escrow.com request right now.'],
   ])('reports review status %s accurately', async (status, body, message) => {
     server.get.push(json(status, body));
     render(control());
     fireEvent.click(await screen.findByRole('button', { name: ENTERPRISE_REQUEST_LABEL }));
     expect(await screen.findByText(message)).toBeTruthy();
     expect(calls('POST')).toHaveLength(0);
+    expect(screen.queryByRole('link', { name: 'Sign in' })).toBeNull();
+    expect(mocks.push).not.toHaveBeenCalled();
   });
 
   it('refuses to use a credential issued to another account', async () => {
@@ -463,8 +515,10 @@ describe('review and confirmation', () => {
     signIn(BUYER, `header.${claims}.signature`);
     render(control());
     fireEvent.click(await screen.findByRole('button', { name: ENTERPRISE_REQUEST_LABEL }));
-    expect(await screen.findByText('Sign in again to review this request.')).toBeTruthy();
+    expect(await screen.findByText('We couldn\'t confirm your session for this request. Please try again.')).toBeTruthy();
     expect(fetchMock).not.toHaveBeenCalled();
+    // One bounded recovery attempt that issued no new token grants nothing.
+    expect(mocks.refreshAuth).toHaveBeenCalledTimes(1);
   });
 
   it('persists the exact minimal attempt before one POST and guards rapid submits synchronously', async () => {
@@ -480,7 +534,9 @@ describe('review and confirmation', () => {
     const stored = JSON.parse(storageAtPost[0] ?? 'null');
     expect(stored).toEqual({ v: 1, listing_id: LISTING, idempotency_key: postKey(0), rail: 'corporate_wire',
       review_revision: REVISION, currency: 'USD', price_cents: 1_234_567 });
-    expect(sessionStorage.length).toBe(1);
+    // The separately removable retry permission holds only the key.
+    expect(sessionStorage.getItem(permissionKey())).toBe(postKey(0));
+    expect(sessionStorage.length).toBe(2);
     expect(JSON.stringify(storedEntries())).not.toMatch(/native-session|example\.test|Bearer/);
     expect(localStorage.length).toBe(0);
     await act(async () => post.resolve(201, RECEIPT));
@@ -563,14 +619,17 @@ describe('uncertain, stale and definitive outcomes', () => {
     expect(postKey(1)).toBe(postKey(0));
   });
 
-  it('keeps a session refusal for the same owner and offers a listing-local sign-in', async () => {
+  it('keeps a session refusal for the same owner and offers explicit recovery, not a futile sign-in', async () => {
     server.get.push(json(200, REVIEW));
     server.post.push(json(401, { detail: 'first_party_session_required' }));
     render(control());
     await confirm();
-    expect((await screen.findByRole('alert')).textContent).toBe('Sign in again to this account to check this request.');
-    expect(screen.getByRole('link', { name: 'Sign in' }).getAttribute('href')).toBe('/login?redirect=/listings/enterprise-dataset');
+    expect((await screen.findByRole('alert')).textContent).toBe('We need to confirm your session before checking this request. Your request is kept in this tab.');
+    expect(screen.getByRole('button', { name: 'Restore session' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Retry the same request' })).toBeNull();
+    expect(screen.queryByRole('link', { name: 'Sign in' })).toBeNull();
     expect(sessionStorage.getItem(storageKey())).not.toBeNull();
+    expect(mocks.refreshAuth).not.toHaveBeenCalled();
   });
 
   it('requires fresh review, reconfirmation and a new key after listing_changed', async () => {
@@ -735,9 +794,10 @@ describe('account and listing scope', () => {
 
 describe('uncertain stored intent fails closed', () => {
   const UNCERTAIN = 'We can\'t confirm whether this tab holds an earlier request for this listing, so nothing new can be sent from here.';
+  const UNREADABLE = 'This browser tab can\'t read its saved requests right now, so nothing new can be sent from here.';
 
-  async function expectSupportOnly() {
-    expect((await screen.findByRole('alert')).textContent).toBe(UNCERTAIN);
+  async function expectSupportOnly(message = UNCERTAIN) {
+    expect((await screen.findByRole('alert')).textContent).toBe(message);
     expect(screen.queryByRole('button')).toBeNull();
     expect(screen.queryByRole('form')).toBeNull();
     expect(screen.getByRole('link', { name: 'contact support' }).getAttribute('href')).toBe('/support');
@@ -763,7 +823,7 @@ describe('uncertain stored intent fails closed', () => {
     const setItem = vi.spyOn(Storage.prototype, 'setItem');
     const removeItem = vi.spyOn(Storage.prototype, 'removeItem');
     render(control());
-    await expectSupportOnly();
+    await expectSupportOnly(UNREADABLE);
     expect(setItem).not.toHaveBeenCalled();
     expect(removeItem).not.toHaveBeenCalled();
     expect(fetchMock).not.toHaveBeenCalled();
@@ -778,7 +838,7 @@ describe('uncertain stored intent fails closed', () => {
     const getItem = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => { throw new Error('transient'); });
     const setItem = vi.spyOn(Storage.prototype, 'setItem');
     fireEvent.click(within(form).getByRole('button', { name: 'Submit request' }));
-    await expectSupportOnly();
+    await expectSupportOnly(UNREADABLE);
     expect(setItem).not.toHaveBeenCalled();
     expect(calls('POST')).toHaveLength(0);
     getItem.mockRestore();
@@ -793,8 +853,24 @@ describe('uncertain stored intent fails closed', () => {
     fireEvent.click(within(form).getByLabelText('Corporate wire'));
     fireEvent.click(within(form).getByRole('button', { name: 'Submit request' }));
     expect(await screen.findByText('Escrow.com · $12,345.67 USD')).toBeTruthy();
-    expect(screen.getByRole('button', { name: 'Retry the same request' })).toBeTruthy();
+    // Without its retry permission the found record is support only.
+    expect(screen.queryByRole('button')).toBeNull();
     expect(sessionStorage.getItem(storageKey())).toBe(existing);
+    expect(sessionStorage.getItem(permissionKey())).toBeNull();
+    expect(calls('POST')).toHaveLength(0);
+  });
+
+  it('restores a found record with its own retry permission for an explicit retry', async () => {
+    server.get.push(json(200, REVIEW));
+    render(control());
+    const form = await openReview();
+    const existing = storedAttempt({ rail: 'escrow_com' });
+    sessionStorage.setItem(storageKey(), JSON.stringify(existing));
+    sessionStorage.setItem(permissionKey(), existing.idempotency_key);
+    fireEvent.click(within(form).getByLabelText('Corporate wire'));
+    fireEvent.click(within(form).getByRole('button', { name: 'Submit request' }));
+    expect(await screen.findByText('Escrow.com · $12,345.67 USD')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Retry the same request' })).toBeTruthy();
     expect(calls('POST')).toHaveLength(0);
   });
 
@@ -827,6 +903,372 @@ describe('uncertain stored intent fails closed', () => {
     await act(async () => post.resolve(201, RECEIPT));
     expect(await screen.findByText('Request received')).toBeTruthy();
     expect(sessionStorage.getItem(storageKey())).toBe(replacement);
+  });
+});
+
+describe('persistence failures fail closed', () => {
+  const HELD = 'This tab can\'t confirm this request, so it can\'t be retried from here and nothing new can be sent.';
+  const CONFLICT = 'This request doesn\'t match what we already have for it, so nothing new was sent.';
+
+  async function expectHeldSupportOnly(message = HELD) {
+    expect((await screen.findByRole('alert')).textContent).toBe(message);
+    expect(screen.queryByRole('button')).toBeNull();
+    expect(screen.queryByRole('form')).toBeNull();
+    expect(screen.getByRole('link', { name: 'contact support' }).getAttribute('href')).toBe('/support');
+  }
+
+  async function conflictWithStorage(refuse: Parameters<typeof refuseStorage>[0]) {
+    const post = held();
+    server.get.push(json(200, REVIEW));
+    server.post.push(post.reply);
+    const view = render(control());
+    await confirm();
+    await waitFor(() => expect(calls('POST')).toHaveLength(1));
+    const original = sessionStorage.getItem(storageKey());
+    refuseStorage(refuse);
+    await act(async () => post.resolve(409, { detail: 'idempotency_conflict' }));
+    await expectHeldSupportOnly(CONFLICT);
+    return { view, original, key: postKey(0) };
+  }
+
+  it('ends retry durably when the conflict marker cannot be written but the permission can be revoked', async () => {
+    const { view, original } = await conflictWithStorage({ set: () => true });
+    // The original record is still readable, unchanged; only its retry permission is gone.
+    expect(sessionStorage.getItem(storageKey())).toBe(original);
+    expect(sessionStorage.getItem(permissionKey())).toBeNull();
+    view.unmount();
+    for (let remount = 0; remount < 2; remount += 1) {
+      const next = render(control());
+      await expectHeldSupportOnly(CONFLICT);
+      await act(async () => {});
+      next.unmount();
+    }
+    expect(calls('POST')).toHaveLength(1);
+    expect(calls('GET')).toHaveLength(1);
+  });
+
+  it('keeps support only in this document when storage refuses every mutation after a conflict', async () => {
+    const { view, original, key } = await conflictWithStorage({ set: () => true, remove: () => true });
+    // Residual (documented): storage still holds the retryable pair for a reload.
+    expect(sessionStorage.getItem(storageKey())).toBe(original);
+    expect(sessionStorage.getItem(permissionKey())).toBe(key);
+    view.unmount();
+    render(control());
+    await expectHeldSupportOnly(CONFLICT);
+    await act(async () => {});
+    expect(calls('POST')).toHaveLength(1);
+  });
+
+  it('treats a record without its retry permission as support only after a reload', async () => {
+    // An interrupted write, a revoked retry or a record from an earlier build.
+    sessionStorage.setItem(storageKey(), JSON.stringify(storedAttempt()));
+    render(control());
+    expect(await screen.findByText('Corporate wire · $12,345.67 USD')).toBeTruthy();
+    await expectHeldSupportOnly();
+    await act(async () => {});
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(sessionStorage.getItem(storageKey())).toBe(JSON.stringify(storedAttempt()));
+  });
+
+  it('treats an unreadable retry permission as support only, never as permission', async () => {
+    sessionStorage.setItem(storageKey(), JSON.stringify(storedAttempt()));
+    sessionStorage.setItem(permissionKey(), storedAttempt().idempotency_key);
+    const realGet = Storage.prototype.getItem;
+    vi.spyOn(Storage.prototype, 'getItem').mockImplementation(function (this: Storage, key: string) {
+      if (isPermission(key)) throw new Error('denied');
+      return realGet.call(this, key);
+    });
+    render(control());
+    await expectHeldSupportOnly();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('stops a retry whose permission was revoked', async () => {
+    server.get.push(json(200, REVIEW));
+    server.post.push(networkError);
+    render(control());
+    await confirm();
+    await screen.findByRole('button', { name: 'Retry the same request' });
+    sessionStorage.removeItem(permissionKey());
+    fireEvent.click(screen.getByRole('button', { name: 'Retry the same request' }));
+    await expectHeldSupportOnly();
+    expect(calls('POST')).toHaveLength(1);
+  });
+
+  it('sends nothing and rolls back when the retry permission cannot be written', async () => {
+    server.get.push(json(200, REVIEW));
+    refuseStorage({ set: isPermission });
+    const view = render(control());
+    await confirm();
+    expect((await screen.findByRole('alert')).textContent).toContain('nothing was sent');
+    expect(calls('POST')).toHaveLength(0);
+    expect(sessionStorage.length).toBe(0);
+    view.unmount();
+    render(control());
+    expect(await screen.findByRole('button', { name: ENTERPRISE_REQUEST_LABEL })).toBeTruthy();
+  });
+
+  it('keeps an interrupted write support only when its rollback is refused', async () => {
+    server.get.push(json(200, REVIEW));
+    refuseStorage({ set: isPermission, remove: () => true });
+    const view = render(control());
+    await confirm();
+    await expectHeldSupportOnly();
+    expect(calls('POST')).toHaveLength(0);
+    expect(sessionStorage.getItem(permissionKey())).toBeNull();
+    view.unmount();
+    render(control());
+    await expectHeldSupportOnly();
+    await act(async () => {});
+    expect(fetchMock.mock.calls.filter(([, init]) => init.method === 'POST')).toHaveLength(0);
+  });
+
+  it('reports a receipt whose saved copy could not be removed and offers no retry after remount', async () => {
+    server.get.push(json(200, REVIEW));
+    server.post.push(json(201, RECEIPT));
+    refuseStorage({ remove: () => true });
+    const view = render(control());
+    await confirm();
+    expect(await screen.findByText('Request received')).toBeTruthy();
+    expect(screen.getByText('This tab couldn’t clear its saved copy of this request. If it appears again, support can confirm it was received.')).toBeTruthy();
+    view.unmount();
+    render(control());
+    await expectHeldSupportOnly();
+    await act(async () => {});
+    expect(calls('POST')).toHaveLength(1);
+  });
+
+  it('reports a definitive stale response whose attempt could not be removed without offering a new review', async () => {
+    server.get.push(json(200, REVIEW));
+    server.post.push(json(409, { detail: 'listing_changed' }));
+    refuseStorage({ remove: () => true });
+    const view = render(control());
+    await confirm();
+    expect((await screen.findByRole('alert')).textContent).toBe('This listing changed since you reviewed it. Nothing was recorded. This tab couldn’t clear the earlier attempt, so a new request can’t be started here.');
+    expect(screen.queryByRole('button')).toBeNull();
+    view.unmount();
+    render(control());
+    await expectHeldSupportOnly();
+    await act(async () => {});
+    expect(calls('POST')).toHaveLength(1);
+    expect(calls('GET')).toHaveLength(1);
+  });
+
+  it('shows nothing to an excluded viewer when tab storage is unreadable', async () => {
+    mocks.getListingOwnership.mockResolvedValue(true);
+    vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => { throw new Error('denied'); });
+    const { container } = render(control());
+    await waitFor(() => expect(mocks.getListingOwnership).toHaveBeenCalled());
+    await act(async () => {});
+    expect(container.innerHTML).toBe('');
+  });
+});
+
+describe('authenticated session refusal and recovery', () => {
+  const SESSION_ERROR = 'We couldn\'t confirm your session for this request. Please try again.';
+  const REFUSED = 'This account can’t send an Enterprise Wire / Escrow.com request right now.';
+
+  it('refreshes once through the existing session recovery after a review 401 and repeats only the GET', async () => {
+    renewSession('refreshed-session');
+    server.get.push(json(401, { detail: 'first_party_session_required' }), json(200, REVIEW));
+    render(control());
+    await openReview();
+    expect(mocks.refreshAuth).toHaveBeenCalledTimes(1);
+    expect(calls('GET')).toHaveLength(2);
+    expect(calls('GET')[1][1].headers).toMatchObject({ Authorization: 'Bearer refreshed-session', 'X-CSRF-Token': csrf('refreshed-session') });
+    expect(calls('POST')).toHaveLength(0);
+    expect(mocks.push).not.toHaveBeenCalled();
+  });
+
+  it('bounds review recovery to one refresh and then offers an explicit retry on the listing', async () => {
+    renewSession('refreshed-session');
+    server.get.push(json(401, {}), json(401, {}));
+    render(control());
+    fireEvent.click(await screen.findByRole('button', { name: ENTERPRISE_REQUEST_LABEL }));
+    expect((await screen.findByRole('alert')).textContent).toBe(SESSION_ERROR);
+    expect(mocks.refreshAuth).toHaveBeenCalledTimes(1);
+    expect(calls('GET')).toHaveLength(2);
+    expect(screen.queryByRole('link', { name: 'Sign in' })).toBeNull();
+    server.get.push(json(200, REVIEW));
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+    expect(await screen.findByRole('form', { name: ENTERPRISE_REQUEST_LABEL })).toBeTruthy();
+    expect(calls('POST')).toHaveLength(0);
+    expect(mocks.push).not.toHaveBeenCalled();
+  });
+
+  it('reports a failed review recovery without sending the buyer to sign-in', async () => {
+    mocks.refreshAuth.mockRejectedValue(new Error('refresh unavailable'));
+    server.get.push(json(401, {}));
+    render(control());
+    fireEvent.click(await screen.findByRole('button', { name: ENTERPRISE_REQUEST_LABEL }));
+    expect((await screen.findByRole('alert')).textContent).toBe(SESSION_ERROR);
+    expect(calls('GET')).toHaveLength(1);
+    expect(mocks.push).not.toHaveBeenCalled();
+  });
+
+  it('answers a review 403 with neutral support and neither refresh nor sign-in', async () => {
+    server.get.push(json(403, { detail: 'account_not_eligible' }));
+    render(control());
+    fireEvent.click(await screen.findByRole('button', { name: ENTERPRISE_REQUEST_LABEL }));
+    expect((await screen.findByRole('alert')).textContent).toBe(REFUSED);
+    expect(screen.queryByRole('button')).toBeNull();
+    expect(screen.getByRole('link', { name: 'contact support' }).getAttribute('href')).toBe('/support');
+    expect(mocks.refreshAuth).not.toHaveBeenCalled();
+    expect(mocks.push).not.toHaveBeenCalled();
+    expect(calls('GET')).toHaveLength(1);
+  });
+
+  it('recovers a submission 401 explicitly and needs an explicit same-key retry; the POST is never replayed', async () => {
+    server.get.push(json(200, REVIEW));
+    server.post.push(json(401, { detail: 'first_party_session_required' }));
+    render(control());
+    await confirm();
+    const key = postKey(0);
+    renewSession('renewed-session');
+    fireEvent.click(await screen.findByRole('button', { name: 'Restore session' }));
+    expect((await screen.findByRole('status')).textContent).toBe('Your session is confirmed. Retry the same request to check it; it won’t create a duplicate.');
+    expect(mocks.refreshAuth).toHaveBeenCalledTimes(1);
+    await act(async () => {});
+    expect(calls('POST')).toHaveLength(1);
+    server.post.push(json(200, RECEIPT));
+    fireEvent.click(screen.getByRole('button', { name: 'Retry the same request' }));
+    expect(await screen.findByText('Request received')).toBeTruthy();
+    expect(postKey(1)).toBe(key);
+    expect(postBody(1)).toEqual(postBody(0));
+    expect(calls('POST')[1][1].headers).toMatchObject({ Authorization: 'Bearer renewed-session' });
+    expect(mocks.push).not.toHaveBeenCalled();
+  });
+
+  it('keeps the attempt when submission recovery fails and still never submits', async () => {
+    server.get.push(json(200, REVIEW));
+    server.post.push(json(401, {}));
+    render(control());
+    await confirm();
+    mocks.refreshAuth.mockRejectedValue(new Error('refresh unavailable'));
+    fireEvent.click(await screen.findByRole('button', { name: 'Restore session' }));
+    expect((await screen.findByRole('alert')).textContent).toBe('We couldn’t confirm your session. Your request is kept in this tab; try again in a moment.');
+    expect(screen.getByRole('button', { name: 'Restore session' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Retry the same request' })).toBeNull();
+    await act(async () => {});
+    expect(calls('POST')).toHaveLength(1);
+    expect(JSON.parse(sessionStorage.getItem(storageKey()) ?? 'null')?.idempotency_key).toBe(postKey(0));
+  });
+
+  it('returns to the listing signed out after a terminal refusal and restores the same account’s attempt without submitting', async () => {
+    server.get.push(json(200, REVIEW));
+    server.post.push(json(401, {}));
+    const { rerender } = render(control());
+    await confirm();
+    const key = postKey(0);
+    // The shared refresh clears a terminally refused session (a new owner, no identity).
+    mocks.refreshAuth.mockImplementation(async () => {
+      Object.assign(mocks.state, { user: null, token: null, isAuthenticated: false });
+      advanceAuthSessionOwner(false);
+      throw new Error('refresh refused');
+    });
+    await act(async () => fireEvent.click(await screen.findByRole('button', { name: 'Restore session' })));
+    rerender(control());
+    expect(await screen.findByRole('button', { name: ENTERPRISE_REQUEST_LABEL })).toBeTruthy();
+    expect(mocks.push).not.toHaveBeenCalled();
+    signIn();
+    rerender(control());
+    expect((await screen.findByRole('status')).textContent).toContain('hasn’t been confirmed yet');
+    await act(async () => {});
+    expect(calls('POST')).toHaveLength(1);
+    expect(JSON.parse(sessionStorage.getItem(storageKey()) ?? 'null')?.idempotency_key).toBe(key);
+    expect(sessionStorage.getItem(permissionKey())).toBe(key);
+  });
+
+  it('answers a submission 403 with neutral support, keeps the attempt and offers no sign-in or refresh', async () => {
+    server.get.push(json(200, REVIEW));
+    server.post.push(json(403, { detail: 'account_not_eligible' }));
+    render(control());
+    await confirm();
+    expect((await screen.findByRole('alert')).textContent).toBe(`${REFUSED} Your request is kept in this tab.`);
+    expect(screen.queryByRole('button', { name: 'Restore session' })).toBeNull();
+    expect(screen.queryByRole('link', { name: 'Sign in' })).toBeNull();
+    expect(screen.getByRole('link', { name: 'contact support' })).toBeTruthy();
+    expect(mocks.refreshAuth).not.toHaveBeenCalled();
+    expect(sessionStorage.getItem(permissionKey())).toBe(postKey(0));
+  });
+});
+
+describe('page-session owner lifecycle (same account)', () => {
+  it.each(OWNER_SIGNALS)('ends the review spinner on a %s owner change, ignores the late review and re-establishes before reviewing again', async signal => {
+    const review = held();
+    server.get.push(review.reply);
+    render(control());
+    fireEvent.click(await screen.findByRole('button', { name: ENTERPRISE_REQUEST_LABEL }));
+    expect(screen.getByRole('status').textContent).toBe('Checking the current listing details…');
+    changeOwner(signal);
+    expect(await screen.findByRole('button', { name: ENTERPRISE_REQUEST_LABEL })).toBeTruthy();
+    expect(screen.queryByRole('status')).toBeNull();
+    // The scoped lookups ran again under the new owner.
+    expect(mocks.getListingOwnership).toHaveBeenCalledTimes(2);
+    await act(async () => review.resolve(200, REVIEW));
+    expect(screen.queryByRole('form')).toBeNull();
+
+    // The old token gains no new authority: the next review first refreshes.
+    renewSession('renewed-session');
+    server.get.push(json(200, REVIEW));
+    await openReview();
+    expect(mocks.refreshAuth).toHaveBeenCalledTimes(1);
+    expect(calls('GET')[1][1].headers).toMatchObject({ Authorization: 'Bearer renewed-session' });
+    expect(calls('POST')).toHaveLength(0);
+  });
+
+  it.each(OWNER_SIGNALS)('ends the submission spinner on a %s owner change, keeps the key and needs an explicit retry', async signal => {
+    const post = held();
+    server.get.push(json(200, REVIEW));
+    server.post.push(post.reply);
+    render(control());
+    await confirm();
+    await waitFor(() => expect(calls('POST')).toHaveLength(1));
+    const key = postKey(0);
+    changeOwner(signal);
+    expect((await screen.findByRole('alert')).textContent).toBe('Your session changed before we could confirm this request. Retrying sends the same request and won’t create a duplicate.');
+    expect(screen.queryByText('Submitting request…')).toBeNull();
+    await act(async () => post.resolve(201, RECEIPT));
+    expect(screen.queryByText('Request received')).toBeNull();
+    await act(async () => {});
+    expect(calls('POST')).toHaveLength(1);
+    expect(sessionStorage.getItem(permissionKey())).toBe(key);
+
+    renewSession('renewed-session');
+    server.post.push(json(200, RECEIPT));
+    fireEvent.click(screen.getByRole('button', { name: 'Retry the same request' }));
+    expect(await screen.findByText('Request received')).toBeTruthy();
+    expect(postKey(1)).toBe(key);
+    expect(calls('POST')[1][1].headers).toMatchObject({ Authorization: 'Bearer renewed-session' });
+    expect(sessionStorage.length).toBe(0);
+  });
+
+  it('never sends a retry with a token that was not renewed after an owner change', async () => {
+    server.get.push(json(200, REVIEW));
+    server.post.push(networkError);
+    render(control());
+    await confirm();
+    await screen.findByRole('button', { name: 'Retry the same request' });
+    changeOwner('cross-tab');
+    // The refresh is skipped or issues nothing new.
+    mocks.refreshAuth.mockResolvedValue(undefined);
+    fireEvent.click(await screen.findByRole('button', { name: 'Retry the same request' }));
+    expect(await screen.findByRole('button', { name: 'Restore session' })).toBeTruthy();
+    expect(calls('POST')).toHaveLength(1);
+  });
+
+  it('ignores an ownership lookup that resolves after an owner change', async () => {
+    let resolveFirst!: (value: boolean) => void;
+    mocks.getListingOwnership
+      .mockImplementationOnce(() => new Promise<boolean>(done => { resolveFirst = done; }))
+      .mockResolvedValue(false);
+    render(control());
+    await waitFor(() => expect(mocks.getListingOwnership).toHaveBeenCalledTimes(1));
+    changeOwner('bfcache');
+    expect(await screen.findByRole('button', { name: ENTERPRISE_REQUEST_LABEL })).toBeTruthy();
+    await act(async () => resolveFirst(true));
+    expect(screen.getByRole('button', { name: ENTERPRISE_REQUEST_LABEL })).toBeTruthy();
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });
 

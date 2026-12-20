@@ -56,15 +56,48 @@ Only a validated `200`/`201` receipt (`request_id`, `ESR-` reference,
 Signed-out viewers go to `/login?redirect=/listings/{slug}`. After sign-in they
 must review and confirm again; nothing is submitted automatically.
 
+Signed-in viewers are never sent to `/login` (it would return them without
+re-authentication). Recovery uses the existing `refreshAuth` session recovery,
+unchanged; it counts only when it issues a new token for the same account under an
+unchanged page-session owner. A terminal refresh refusal is cleared by the shared
+refresh as before, which returns the listing signed out with the attempt kept for
+that account.
+
+- Review `401`: one bounded refresh, then the `GET` is repeated once. If that does
+  not succeed, the buyer gets **Try again** and support.
+- Submission `401`: the attempt is kept and the buyer gets **Restore session**. After
+  a successful recovery they must choose **Retry the same request** (same key). The
+  `POST` is never replayed automatically.
+- `403` (review or submission): neutral account refusal with support. No sign-in or
+  refresh. A kept attempt can still be retried with its key.
+
 ## Attempt persistence and recovery
 
-Before each `POST`, the control writes the immutable attempt (listing UUID, key,
-rail, revision, currency, cents) to `sessionStorage` under
-`aim.enterprise-settlement.v1:{listing}:{account}` (`lib/enterprise-settlement-attempts.ts`).
-It holds no token, contact or receipt. A new attempt is written only into an empty,
-readable slot and verified by reading it back; otherwise nothing is sent. Removal
-and the conflict marker first compare the exact stored attempt. Results arriving
-after a listing, account or page-session owner change are ignored.
+Before each `POST`, the control writes two `sessionStorage` entries
+(`lib/enterprise-settlement-attempts.ts`), neither holding a token, contact or receipt:
+
+- the record `aim.enterprise-settlement.v1:{listing}:{account}`: the immutable
+  attempt (listing UUID, key, rail, revision, currency, cents), written only into an
+  empty, readable slot;
+- the retry permission `aim.enterprise-settlement.v1:retry:{listing}:{account}`: the
+  attempt's key, written after the record.
+
+Both are read back before the `POST`; otherwise nothing is sent. If the permission
+cannot be written, the record is rolled back. If the rollback is also refused, the
+record stays support only. A record is retryable only while its permission holds
+its key. A record with a missing, unreadable or different permission is support only.
+That covers interrupted persistence, revoked retry and records written by the
+earlier build. A readable empty slot is the only state that admits a new request.
+Every removal and the conflict marker compare the exact entry first, so a
+replacement is never removed or overwritten.
+
+Page-session owner changes (sign-in, logout, BFCache restore or a cross-tab signal,
+via `subscribeAuthSessionOwner` and `installAuthSessionOwnerSignals`) immediately
+abort outstanding work and end the spinner. Late review, receipt and lookup results
+are ignored, the lookups run again and the slot is read again. An interrupted
+submission waits for an explicit same-key retry. The old token gains no new
+authority: the next explicit action first re-establishes the same account through
+one refresh. A true logout or account change also clears attempts as below.
 
 The auth lifecycle (`store/auth.ts`) owns clearing, also after the buyer has left
 the listing: explicit logout clears every attempt, and a newly signed-in identity
@@ -72,24 +105,38 @@ drops every other account's attempts. Same-account hydration, token refresh and
 re-authentication after session expiry keep that account's attempts. With the
 switch off these hooks read and clear nothing.
 
-An unreadable or unavailable slot, a malformed or unknown record, or a record that
+Unreadable or unavailable storage, a malformed or unknown record, or a record that
 vanished or changed before a retry is uncertain intent. The control keeps the
-record, shows support only and offers neither retry nor a new request.
+record, shows support only and offers neither retry nor a new request. Unreadable
+storage proves no attempt, so it is shown only to a viewer who would otherwise see
+the new-request entry. It is never shown to the seller or a buyer with an order.
+
+This document also remembers conflicts and attempts it could not remove, so a
+remount shows support even when storage refuses the write. Residual: if storage
+refuses every mutation (setItem and removeItem), a reload can offer **Retry the
+same request** again after a conflict. The server answers the same key with the
+same `409 idempotency_conflict` and creates no intake.
 
 | Outcome | Attempt | Buyer action |
 | --- | --- | --- |
 | Valid receipt | Cleared | None |
+| Valid receipt, removal refused | Kept, support only | Receipt shown with a note; support confirms |
 | Network loss, timeout, malformed `2xx`, unexpected status | Kept | Retry the same key or contact support |
 | `429`, `503`, `404` (shutdown/visibility) | Kept | Retry the same key or contact support |
-| `401`/`403` | Kept | Sign in to the same account, then retry |
-| `409 idempotency_conflict` | Kept, marked `state: conflict` | Contact support; terminal across remount and reload, no retry or new submission |
-| `409 listing_changed` / `listing_ineligible` | Cleared | Fresh review, new confirmation, new key |
+| `401` | Kept | **Restore session**, then explicit same-key retry |
+| `403` | Kept | Support, or retry the same key |
+| Owner change while submitting | Kept | Explicit same-key retry (after one refresh) or support |
+| `409 idempotency_conflict` | Kept; marked `state: conflict` and/or permission removed | Contact support; terminal across remount and reload (see residual), no retry or new submission |
+| `409 listing_changed` / `listing_ineligible` | Cleared (if removal is refused: kept, support only) | Fresh review, new confirmation, new key |
 | `422` on a first send / on a retry | Cleared / Kept | Fresh review / retry or support |
-| Unreadable, malformed, vanished or replaced record | Kept as found | Contact support; no retry or new submission |
+| Unreadable, malformed, vanished or replaced record, or no retry permission | Kept as found | Contact support; no retry or new submission |
 
 A reload with an unconfirmed attempt for the same account restores it and waits
 for an explicit retry. Support reconciliation runs through authenticated support
-with the buyer's identity (`/support`, no identifiers in the link).
+with the buyer's identity (`/support`, no identifiers in the link). The page mounts
+the control only while the listing passes the display gate. If the listing loses
+display eligibility (hold, price, withdrawal), a kept attempt is no longer shown
+and authenticated support is the fallback.
 
 ## Validation
 
