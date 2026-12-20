@@ -922,9 +922,40 @@ describe('account and listing scope', () => {
     await act(async () => { await m.useAuthStore.getState().logout(); });
     expect(sessionStorage.length).toBe(0);
     expect(await screen.findByRole('button', { name: LABEL })).toBeTruthy();
+    // Logout changed the page-session owner, so the next account is established
+    // by one refresh issuing a new credential for that account (OTHER_BUYER).
+    const otherToken = `header.${btoa(JSON.stringify({ sub: OTHER_BUYER })).replace(/=+$/, '')}.signature`;
+    renewSession(otherToken);
     signIn(OTHER_BUYER, 'other-session');
     expect(await screen.findByRole('button', { name: LABEL })).toBeTruthy();
-    expect(screen.queryByText(/Corporate wire ·/)).toBeNull();
+    expect(m.useAuthStore.getState()).toMatchObject({ token: otherToken, user: { id: OTHER_BUYER } });
+    expect(refreshCalls()).toBe(1);
+    // The new account's lookups ran only after it was established.
+    expect(mocks.getListingOwnership).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText(/Corporate wire ·|Escrow\.com ·/)).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Retry the same request' })).toBeNull();
+    expect(sessionStorage.length).toBe(0);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('keeps a neutral recovery, never the previous account’s attempt, when the account after logout cannot be established', async () => {
+    sessionStorage.setItem(storageKey(), JSON.stringify(storedAttempt()));
+    render(control());
+    expect(await screen.findByText('Corporate wire · $12,345.67 USD')).toBeTruthy();
+    await act(async () => { await m.useAuthStore.getState().logout(); });
+    expect(sessionStorage.length).toBe(0);
+    // The refresh stays unavailable: no credential is issued for the new account.
+    signIn(OTHER_BUYER, 'other-session');
+    expect((await screen.findByRole('alert')).textContent).toBe(SESSION_ERROR);
+    expect(screen.getByRole('button', { name: 'Try again' })).toBeTruthy();
+    expect(screen.getByRole('link', { name: 'contact support' }).getAttribute('href')).toBe('/support');
+    expect(screen.queryByRole('button', { name: LABEL })).toBeNull();
+    expect(screen.queryByRole('form')).toBeNull();
+    expect(screen.queryByText(/Corporate wire ·|Escrow\.com ·/)).toBeNull();
+    expect(refreshCalls()).toBe(1);
+    expect(mocks.getListingOwnership).not.toHaveBeenCalled();
+    expect(sessionStorage.length).toBe(0);
+    expect(navigations()).toEqual([]);
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
@@ -1067,9 +1098,18 @@ describe('uncertain stored intent fails closed', () => {
     render(control());
     await expectSupportOnly(UNREADABLE);
     await act(async () => {});
-    expect(setItem).not.toHaveBeenCalled();
-    expect(removeItem).not.toHaveBeenCalled();
-    expect(realGetItem.call(sessionStorage, permissionKey())).toBe(key);
+    // Every Enterprise attempt or permission key is untouched. The fresh-module
+    // sign-in may run unrelated features' own cleanup (inquiry reply checkpoints).
+    const enterpriseKeys = (mutations: readonly (readonly unknown[])[]) =>
+      mutations.map(([entry]) => String(entry)).filter(entry => entry.startsWith(ENTERPRISE_STORAGE_PREFIX));
+    expect(enterpriseKeys(setItem.mock.calls)).toEqual([]);
+    expect(enterpriseKeys(removeItem.mock.calls)).toEqual([]);
+    // The explicit original permission is unchanged and no record or key was minted.
+    const enterpriseEntries = Array.from({ length: sessionStorage.length }, (_, index) => sessionStorage.key(index) ?? '')
+      .filter(entry => entry.startsWith(ENTERPRISE_STORAGE_PREFIX))
+      .map(entry => [entry, realGetItem.call(sessionStorage, entry)]);
+    expect(enterpriseEntries).toEqual([[permissionKey(), key]]);
+    expect(realGetItem.call(sessionStorage, storageKey())).toBeNull();
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
