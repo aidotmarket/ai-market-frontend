@@ -5,6 +5,7 @@ import { authSessionOwner, advanceAuthSessionOwner, assertAuthSessionOwner, isAu
 import type { LoginResult, TokenResponse, User } from '@/types';
 import * as authApi from '@/api/auth';
 import { clearConnectorContinuation, setConnectorStatus } from '@/lib/aim-data-continuation';
+import { clearListingPasswordTwoFactorReturn } from '@/lib/continuity/listing-password-auth';
 import { retireReplyCheckpoints } from '@/lib/inquiry-reply-checkpoint';
 import { clearEnterpriseAttemptsOnLogout, retireEnterpriseAttemptsForAccount } from '@/lib/enterprise-settlement-attempts';
 
@@ -207,6 +208,7 @@ export const useAuthStore = create<AuthState>((set, get) => {
     },
 
     clearPendingTwoFactor: () => {
+      clearListingPasswordTwoFactorReturn();
       if (get().pendingTwoFactor) {
         advanceAuthSessionOwner();
         set({ pendingTwoFactor: null });
