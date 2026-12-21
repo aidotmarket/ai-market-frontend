@@ -33,6 +33,7 @@ import {
   LISTING_RETURN_FLOW_HEADER,
   LISTING_RETURN_LISTING_HEADER,
   LISTING_REVOKED_FLOWS,
+  LISTING_WRITER_JOURNAL,
 } from './listing-password-auth';
 import {
   LISTING_CHECKPOINT_ABANDON_PATH,
@@ -176,7 +177,13 @@ function createServerHarness() {
     previousRevision: number;
     nextRevision: number;
   }>();
-  const pendingFailures = new Map<string, Array<'network' | 403 | 500 | Promise<Response>>>();
+  type InjectedFault =
+    | 'network'
+    | 403
+    | 500
+    | Promise<Response>
+    | ((execute: () => Promise<Response>, body: unknown) => Promise<Response>);
+  const pendingFailures = new Map<string, Array<InjectedFault>>();
   const calls: Array<{ path: string; body?: unknown; headers?: HeadersInit }> = [];
   const scope = {
     kind: 'listing' as const,
@@ -208,16 +215,7 @@ function createServerHarness() {
     const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
     calls.push({ path, body, headers: init?.headers });
 
-    const injected = pendingFailures.get(path);
-    if (injected && injected.length > 0) {
-      const nextFault = injected.shift()!;
-      if (nextFault === 'network') throw new Error(`Synthetic lost reply on ${path}`);
-      if (typeof nextFault === 'number') {
-        return jsonNoStore(path, { error: 'unavailable' }, nextFault);
-      }
-      return await nextFault;
-    }
-
+    const executeNormal = async (): Promise<Response> => {
     if (returnEndpointsStatus !== 'mounted' && [
       LISTING_RETURN_HANDOFF_PATH,
       LISTING_RETURN_RECONCILE_PATH,
@@ -534,6 +532,22 @@ function createServerHarness() {
       default:
         return jsonNoStore(path, { detail: 'Not Found' }, 404);
     }
+    };
+
+    const injected = pendingFailures.get(path);
+    if (injected && injected.length > 0) {
+      const nextFault = injected.shift()!;
+      if (nextFault === 'network') throw new Error(`Synthetic lost reply on ${path}`);
+      if (typeof nextFault === 'number') {
+        return jsonNoStore(path, { error: 'unavailable' }, nextFault);
+      }
+      if (typeof nextFault === 'function') {
+        return await nextFault(executeNormal, body);
+      }
+      return await nextFault;
+    }
+
+    return await executeNormal();
   });
 
   let uuidCounter = 0;
@@ -596,7 +610,7 @@ function createServerHarness() {
     setReturnEndpointsStatus: (status: 'mounted' | 404 | 403) => { returnEndpointsStatus = status; },
     setMinimumRevision: (rev: number) => { minimumRevision = rev; },
     setReadbackRevision: (rev: number | undefined) => { readbackRevision = rev; },
-    injectFailure: (path: string, fault: 'network' | 403 | 500 | Promise<Response>) => {
+    injectFailure: (path: string, fault: InjectedFault) => {
       const list = pendingFailures.get(path) ?? [];
       list.push(fault);
       pendingFailures.set(path, list);
@@ -604,6 +618,8 @@ function createServerHarness() {
     isAnonymousSourceRetired: () => anonymousSourceRetired,
     isFlowRevoked: () => flowRevoked,
     getAcceptedEditRevision: () => acceptedEditRevision,
+    getMinimumRevision: () => minimumRevision,
+    getWriterEpoch: () => writerEpoch,
   };
 }
 
@@ -1995,5 +2011,475 @@ describe('listing-marketplace-continuity return adapter, document owner and flag
 
     viewB.unmount();
     serverB.disposeAll();
+  });
+
+  it.each([
+    'immediately-after-sealing-before-dispatch',
+    'during-dispatch-before-commit',
+    'after-commit-before-acknowledgement',
+    'rapid-multi-edit-while-ack-in-flight',
+  ] as const)(
+    'recovers accepted bound edits across immediate replacement (%s) with prior-event fencing, disarmed readback and subsequent edits',
+    async boundary => {
+      const server = createServerHarness();
+      server.setHandoff({ accountId: buyerA, method: 'password' });
+      vi.stubEnv('NEXT_PUBLIC_LISTING_CONTINUITY_ENABLED', 'true');
+      vi.stubEnv('NEXT_PUBLIC_LISTING_PASSWORD_RETURN_ENABLED', 'true');
+
+      const doc1 = server.makeDocumentContinuity();
+      let view = render(renderMarketplaceSurface(doc1.continuity, `orig-${boundary}`));
+      const textarea = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' });
+      await waitFor(() => expect(textarea.readOnly).toBe(false));
+
+      // Seed ordered completed Q&A turn plus unsent draft before handoff.
+      editQuestion('Which regions are covered in v3?');
+      await screen.findByRole('button', { name: 'Ask allAI' });
+      fireEvent.click(screen.getByRole('button', { name: 'Ask allAI' }));
+      await screen.findByText('Verified schema answer.');
+
+      editQuestion('Pre-handoff draft');
+      fireEvent.click(screen.getAllByRole('button', { name: copy.askSeller }).at(-1)!);
+      fireEvent.click(screen.getByRole('button', { name: copy.sellerSignIn }));
+      await waitFor(() => expect(router.push).toHaveBeenCalledExactlyOnceWith(loginHref));
+
+      await act(async () => { setAuth(buyerA, true); });
+      view.rerender(renderMarketplaceSurface(doc1.continuity, `authed-${boundary}`));
+      await waitFor(() => expect(currentQuestion()).toBe('Pre-handoff draft'));
+
+      // Wait for account-binding advance (3 -> 4) to commit so baseline bound state is settled.
+      await waitFor(() =>
+        expect(server.calls.filter(c => c.path === LISTING_RETURN_ADVANCE_PATH)).toHaveLength(1),
+      );
+      const baselineServerRev = server.getAcceptedEditRevision();
+      expect(baselineServerRev).toBeGreaterThanOrEqual(2);
+      expect(server.getWriterEpoch()).toBe(1);
+
+      let releaseInFlight: (() => void) | undefined;
+      if (boundary === 'during-dispatch-before-commit' || boundary === 'rapid-multi-edit-while-ack-in-flight') {
+        server.injectFailure(LISTING_RETURN_ADVANCE_PATH, () => new Promise<Response>(resolve => {
+          releaseInFlight = () => resolve(new Response(null, { status: 503 }));
+        }));
+      } else if (boundary === 'after-commit-before-acknowledgement') {
+        server.injectFailure(LISTING_RETURN_ADVANCE_PATH, async execute => {
+          // Commit the bound advance on the server, then hold/drop the HTTP acknowledgement.
+          const committedResponse = await execute();
+          await new Promise<void>(resolve => { releaseInFlight = resolve; });
+          return committedResponse;
+        });
+      }
+
+      const expectedRestoredDraft = boundary === 'rapid-multi-edit-while-ack-in-flight'
+        ? `Second rapid bound edit (${boundary})`
+        : `Accepted bound edit (${boundary})`;
+
+      editQuestion(`Accepted bound edit (${boundary})`);
+
+      const writerAfterFirstSeal = JSON.parse(sessionStorage.getItem(LISTING_WRITER_JOURNAL)!) as {
+        acceptedRevision: number;
+        pendingEdit?: { eventId: string; activationId: string; epoch: number; previousRevision: number; nextRevision: number };
+        pendingBoundRevision?: number;
+      };
+      expect(writerAfterFirstSeal.pendingEdit?.eventId).toBeTruthy();
+      const stagedEventId = writerAfterFirstSeal.pendingEdit!.eventId;
+      const priorActivationId = writerAfterFirstSeal.pendingEdit!.activationId;
+
+      if (boundary === 'immediately-after-sealing-before-dispatch') {
+        // Synchronous replacement before microtasks flush: doc1 has dispatched ZERO advance calls for this edit.
+        expect(server.calls.filter(c => c.path === LISTING_RETURN_ADVANCE_PATH)).toHaveLength(1);
+        expect(server.getAcceptedEditRevision()).toBe(baselineServerRev);
+      } else if (boundary === 'during-dispatch-before-commit') {
+        await waitFor(() =>
+          expect(server.calls.filter(c => c.path === LISTING_RETURN_ADVANCE_PATH)).toHaveLength(2),
+        );
+        expect(server.getAcceptedEditRevision()).toBe(baselineServerRev);
+      } else if (boundary === 'after-commit-before-acknowledgement') {
+        await waitFor(() =>
+          expect(server.calls.filter(c => c.path === LISTING_RETURN_ADVANCE_PATH)).toHaveLength(2),
+        );
+        // Server committed revision baselineServerRev + 1, while local writer journal still awaits acknowledgement.
+        expect(server.getAcceptedEditRevision()).toBe(baselineServerRev + 1);
+        const unackedJournal = JSON.parse(sessionStorage.getItem(LISTING_WRITER_JOURNAL)!) as {
+          acceptedRevision: number;
+          pendingEdit?: { eventId: string };
+        };
+        expect(unackedJournal.acceptedRevision).toBe(baselineServerRev);
+        expect(unackedJournal.pendingEdit?.eventId).toBe(stagedEventId);
+      } else if (boundary === 'rapid-multi-edit-while-ack-in-flight') {
+        await waitFor(() =>
+          expect(server.calls.filter(c => c.path === LISTING_RETURN_ADVANCE_PATH)).toHaveLength(2),
+        );
+        expect(server.getAcceptedEditRevision()).toBe(baselineServerRev);
+        // Seal a second accepted bound edit while the first advance is still in flight.
+        editQuestion(expectedRestoredDraft);
+        const writerAfterSecondSeal = JSON.parse(sessionStorage.getItem(LISTING_WRITER_JOURNAL)!) as {
+          pendingEdit?: { eventId: string; nextRevision: number };
+          pendingBoundRevision?: number;
+        };
+        expect(writerAfterSecondSeal.pendingEdit?.eventId).toBe(stagedEventId);
+        expect(writerAfterSecondSeal.pendingBoundRevision).toBe(baselineServerRev + 2);
+      }
+
+      const advanceCallCountBeforeReplacement = server.calls.filter(c => c.path === LISTING_RETURN_ADVANCE_PATH).length;
+
+      // Replace the document immediately.
+      view.unmount();
+      doc1.continuity.dispose();
+      releaseInFlight?.();
+      advanceAuthSessionOwner(false);
+
+      const doc2 = server.makeDocumentContinuity();
+      view = render(renderMarketplaceSurface(doc2.continuity, `replaced-${boundary}`));
+
+      await waitFor(() => expect(currentQuestion()).toBe(expectedRestoredDraft));
+      const list = screen.getByRole('list', { name: 'Private listing Q&A' });
+      expect(list.textContent).toContain('Which regions are covered in v3?');
+      expect(list.textContent).toContain('Verified schema answer.');
+      expect(writes.createInquiry).not.toHaveBeenCalled();
+
+      const replacementAdvanceCalls = server.calls
+        .filter(c => c.path === LISTING_RETURN_ADVANCE_PATH)
+        .slice(advanceCallCountBeforeReplacement)
+        .map(c => c.body as { eventId: string; epoch: number; nextRevision: number; recover?: boolean });
+
+      const expectedRestoredRevision = boundary === 'rapid-multi-edit-while-ack-in-flight'
+        ? baselineServerRev + 2
+        : baselineServerRev + 1;
+
+      if (boundary === 'after-commit-before-acknowledgement') {
+        // Committed operation whose ack was lost: recover=true confirms 'applied' with ZERO write replay.
+        expect(replacementAdvanceCalls).toHaveLength(1);
+        expect(replacementAdvanceCalls[0]).toMatchObject({
+          eventId: stagedEventId,
+          epoch: 1,
+          nextRevision: baselineServerRev + 1,
+          recover: true,
+        });
+      } else if (boundary === 'rapid-multi-edit-while-ack-in-flight') {
+        // Unapplied first edit probed + replayed with same eventId, then second edit delivered under rotated epoch 2.
+        expect(replacementAdvanceCalls.map(c => [c.eventId, Boolean(c.recover), c.epoch, c.nextRevision])).toEqual([
+          [stagedEventId, true, 1, baselineServerRev + 1],
+          [stagedEventId, false, 1, baselineServerRev + 1],
+          [replacementAdvanceCalls[2]!.eventId, false, 2, baselineServerRev + 2],
+        ]);
+      } else {
+        // Unapplied edit probed (recover=true -> 'pending') and replayed ONCE with the exact same eventId.
+        expect(replacementAdvanceCalls).toHaveLength(2);
+        expect(replacementAdvanceCalls[0]).toMatchObject({
+          eventId: stagedEventId,
+          epoch: 1,
+          nextRevision: baselineServerRev + 1,
+          recover: true,
+        });
+        expect(replacementAdvanceCalls[1]).toMatchObject({
+          eventId: stagedEventId,
+          epoch: 1,
+          nextRevision: baselineServerRev + 1,
+        });
+        expect(replacementAdvanceCalls[1]!.recover).toBeUndefined();
+      }
+
+      // Replacement rotated writer epoch to 2, fencing any late prior-epoch event from doc1.
+      expect(server.getWriterEpoch()).toBe(2);
+      expect(server.getAcceptedEditRevision()).toBe(expectedRestoredRevision);
+      const staleStragglerRes = await server.fetcher(apiOrigin + LISTING_RETURN_ADVANCE_PATH, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          flowId,
+          listingId,
+          destination,
+          attemptId,
+          eventId: '01234567-abcd-4abc-8abc-999999999999',
+          activationId: priorActivationId,
+          epoch: 1,
+          previousEventId: stagedEventId,
+          previousRevision: baselineServerRev + 1,
+          nextRevision: baselineServerRev + 2,
+        }),
+      });
+      expect(await staleStragglerRes.json()).toMatchObject({ status: 'stale' });
+
+      // Subsequent explicitly initiated edit in the replacement document chains cleanly under epoch 2.
+      editQuestion(`Subsequent explicit edit (${boundary})`);
+      await waitFor(() => expect(server.getAcceptedEditRevision()).toBe(expectedRestoredRevision + 1));
+      expect(currentQuestion()).toBe(`Subsequent explicit edit (${boundary})`);
+      expect(writes.createInquiry).not.toHaveBeenCalled();
+
+      view.unmount();
+      server.disposeAll();
+    },
+  );
+
+  it('recovers undelivered bound and account-binding advances across offline reloads without ever permanently withholding the checkpoint', async () => {
+    // Part A: Undelivered bound edit fails closed across repeated offline reloads, then replays the exact eventId and advances minimumRevision only after ack.
+    const server = createServerHarness();
+    server.setHandoff({ accountId: buyerA, method: 'password' });
+    vi.stubEnv('NEXT_PUBLIC_LISTING_CONTINUITY_ENABLED', 'true');
+    vi.stubEnv('NEXT_PUBLIC_LISTING_PASSWORD_RETURN_ENABLED', 'true');
+
+    const doc1 = server.makeDocumentContinuity();
+    let view = render(renderMarketplaceSurface(doc1.continuity, 'fe1-doc1'));
+    const textarea = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' });
+    await waitFor(() => expect(textarea.readOnly).toBe(false));
+
+    editQuestion('Ordered turn before reload');
+    await screen.findByRole('button', { name: 'Ask allAI' });
+    fireEvent.click(screen.getByRole('button', { name: 'Ask allAI' }));
+    await screen.findByText('Verified schema answer.');
+
+    editQuestion('Draft before auth');
+    fireEvent.click(screen.getAllByRole('button', { name: copy.askSeller }).at(-1)!);
+    fireEvent.click(screen.getByRole('button', { name: copy.sellerSignIn }));
+    await waitFor(() => expect(router.push).toHaveBeenCalledExactlyOnceWith(loginHref));
+
+    await act(async () => { setAuth(buyerA, true); });
+    view.rerender(renderMarketplaceSurface(doc1.continuity, 'fe1-authed'));
+    await waitFor(() => expect(currentQuestion()).toBe('Draft before auth'));
+    await waitFor(() =>
+      expect(server.calls.filter(c => c.path === LISTING_RETURN_ADVANCE_PATH)).toHaveLength(1),
+    );
+    const serverFloorBeforeEdit = server.getMinimumRevision();
+
+    // Lose the bound advance request in doc1 before it reaches the server.
+    server.injectFailure(LISTING_RETURN_ADVANCE_PATH, 'network');
+    editQuestion('Bound edit surviving offline reloads');
+    await waitFor(() =>
+      expect(server.calls.filter(c => c.path === LISTING_RETURN_ADVANCE_PATH)).toHaveLength(2),
+    );
+    const originalLostAdvance = server.calls.filter(c => c.path === LISTING_RETURN_ADVANCE_PATH)[1]!.body as {
+      eventId: string;
+      nextRevision: number;
+    };
+    expect(server.getMinimumRevision()).toBe(serverFloorBeforeEdit);
+
+    view.unmount();
+    doc1.continuity.dispose();
+
+    // Two successive reloads while /return/advance remains unreachable fail closed temporarily without dropping the pending eventId.
+    for (let round = 1; round <= 2; round++) {
+      advanceAuthSessionOwner(false);
+      server.injectFailure(LISTING_RETURN_ADVANCE_PATH, 'network');
+      const offlineDoc = server.makeDocumentContinuity();
+      view = render(renderMarketplaceSurface(offlineDoc.continuity, `fe1-offline-${round}`));
+      await waitFor(() =>
+        expect(
+          server.calls.some(
+            c => c.path === LISTING_RETURN_ADVANCE_PATH
+              && (c.body as { eventId?: string })?.eventId === originalLostAdvance.eventId
+              && (c.body as { recover?: boolean })?.recover === true,
+          ),
+        ).toBe(true),
+      );
+      expect(currentQuestion()).toBe('');
+      expect(screen.queryByRole('list', { name: 'Private listing Q&A' })).toBeNull();
+      expect(server.getMinimumRevision()).toBe(serverFloorBeforeEdit);
+
+      const preservedWriter = JSON.parse(sessionStorage.getItem(LISTING_WRITER_JOURNAL)!) as {
+        pendingEdit?: { eventId: string };
+      };
+      expect(preservedWriter.pendingEdit?.eventId).toBe(originalLostAdvance.eventId);
+
+      view.unmount();
+      offlineDoc.continuity.dispose();
+    }
+
+    // Third reload when network recovers: hold the non-recover replay ack to prove minimumRevision advances ONLY after server ack.
+    advanceAuthSessionOwner(false);
+    let releaseReplayAck!: () => void;
+    let replayObservedInFlight = false;
+    server.injectFailure(LISTING_RETURN_ADVANCE_PATH, async (execute, reqBody) => {
+      // Let the read-only recover=true probe run normally, and gate the actual write replay on the next call.
+      if ((reqBody as { recover?: boolean })?.recover === true) {
+        server.injectFailure(LISTING_RETURN_ADVANCE_PATH, async executeWrite => {
+          replayObservedInFlight = true;
+          await new Promise<void>(resolve => { releaseReplayAck = resolve; });
+          return await executeWrite();
+        });
+      }
+      return await execute();
+    });
+
+    const onlineDoc = server.makeDocumentContinuity();
+    view = render(renderMarketplaceSurface(onlineDoc.continuity, 'fe1-online'));
+    await waitFor(() => expect(replayObservedInFlight).toBe(true));
+    // While the replay ack is still unconfirmed, minimumRevision has NOT advanced and private data is still withheld.
+    expect(server.getMinimumRevision()).toBe(serverFloorBeforeEdit);
+    expect(currentQuestion()).toBe('');
+
+    const advancesBeforeRelease = server.calls.filter(
+      c => c.path === LISTING_RETURN_ADVANCE_PATH
+        && (c.body as { eventId?: string })?.eventId === originalLostAdvance.eventId
+        && !(c.body as { recover?: boolean })?.recover,
+    );
+    // One initial lost attempt in doc1 + ONE write replay of the exact same eventId in onlineDoc.
+    expect(advancesBeforeRelease).toHaveLength(2);
+
+    await act(async () => { releaseReplayAck(); });
+    await waitFor(() => expect(currentQuestion()).toBe('Bound edit surviving offline reloads'));
+    expect(server.getMinimumRevision()).toBe(originalLostAdvance.nextRevision);
+    const recoveredList = screen.getByRole('list', { name: 'Private listing Q&A' });
+    expect(recoveredList.textContent).toContain('Ordered turn before reload');
+    expect(recoveredList.textContent).toContain('Verified schema answer.');
+    expect(writes.createInquiry).not.toHaveBeenCalled();
+
+    const onlineCompletion = await onlineDoc.continuity.returnAdapter.reconcile(
+      { document, pathname: destination },
+      new AbortController().signal,
+    );
+    expect(onlineCompletion.status).toBe('completed');
+    if (onlineCompletion.status !== 'completed') throw new Error('Expected completed recovery');
+    const onlineGrant = onlineCompletion.admission.options.authorization(onlineCompletion.intent.scope, credential);
+    expect(onlineGrant).toMatchObject({
+      status: 'active',
+      minimumRevision: originalLostAdvance.nextRevision,
+    });
+
+    view.unmount();
+    server.disposeAll();
+
+    // Part B: Account-binding advance (1 -> 2) lost right after handoff also recovers cleanly across reload.
+    router.push.mockClear();
+    sessionStorage.clear();
+    localStorage.clear();
+    setAuth(null);
+    route(destination);
+
+    const bindServer = createServerHarness();
+    bindServer.setHandoff({ accountId: buyerA, method: 'password' });
+    const bindDoc1 = bindServer.makeDocumentContinuity();
+    let bindView = render(renderMarketplaceSurface(bindDoc1.continuity, 'bind-loss-1'));
+    const bindTextarea = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' });
+    await waitFor(() => expect(bindTextarea.readOnly).toBe(false));
+
+    editQuestion('Question whose account-bind advance (1 -> 2) is lost');
+    await screen.findByRole('button', { name: 'Ask allAI' });
+    fireEvent.click(screen.getByRole('button', { name: copy.askSeller }));
+    fireEvent.click(screen.getByRole('button', { name: copy.sellerSignIn }));
+    await waitFor(() => expect(router.push).toHaveBeenCalledExactlyOnceWith(loginHref));
+
+    // Lose the 1 -> 2 bind-listing advance right after handoff.
+    bindServer.injectFailure(LISTING_RETURN_ADVANCE_PATH, 'network');
+    await act(async () => { setAuth(buyerA, true); });
+    bindView.rerender(renderMarketplaceSurface(bindDoc1.continuity, 'bind-loss-authed'));
+    await waitFor(() => expect(currentQuestion()).toBe('Question whose account-bind advance (1 -> 2) is lost'));
+    await waitFor(() =>
+      expect(bindServer.calls.filter(c => c.path === LISTING_RETURN_ADVANCE_PATH)).toHaveLength(1),
+    );
+    // Server approved revision is still 1 (<= journal.operation.revision), while local bound snapshot is 2.
+    expect(bindServer.getAcceptedEditRevision()).toBe(1);
+    const lostBindBody = bindServer.calls.find(c => c.path === LISTING_RETURN_ADVANCE_PATH)!.body as {
+      eventId: string;
+    };
+    const lostBindEventId = lostBindBody.eventId;
+
+    bindView.unmount();
+    bindDoc1.continuity.dispose();
+    advanceAuthSessionOwner(false);
+
+    // Also exercise an in-flight straggler landing right after recover=true observes 'pending' and before replay runs.
+    bindServer.injectFailure(LISTING_RETURN_ADVANCE_PATH, async (execute, reqBody) => {
+      const probeRes = await execute();
+      if ((reqBody as { recover?: boolean })?.recover === true) {
+        await bindServer.fetcher(apiOrigin + LISTING_RETURN_ADVANCE_PATH, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(lostBindBody),
+        });
+      }
+      return probeRes;
+    });
+
+    const bindDoc2 = bindServer.makeDocumentContinuity();
+    bindView = render(renderMarketplaceSurface(bindDoc2.continuity, 'bind-loss-reloaded'));
+    await waitFor(() => expect(currentQuestion()).toBe('Question whose account-bind advance (1 -> 2) is lost'));
+    expect(bindServer.getAcceptedEditRevision()).toBe(2);
+    const replayedBindWrites = bindServer.calls.filter(
+      c => c.path === LISTING_RETURN_ADVANCE_PATH
+        && !(c.body as { recover?: boolean })?.recover,
+    );
+    expect(replayedBindWrites).toHaveLength(3);
+    expect((replayedBindWrites[2]!.body as { eventId: string }).eventId).toBe(lostBindEventId);
+    // Subsequent edit after straggler + epoch rotation chains cleanly without going stale.
+    editQuestion('Bound edit after straggler-safe reload');
+    await waitFor(() => expect(bindServer.getAcceptedEditRevision()).toBe(3));
+    expect(writes.createInquiry).not.toHaveBeenCalled();
+
+    bindView.unmount();
+    bindServer.disposeAll();
+  });
+
+  it('keeps passive clone focus non-disruptive to the original writer epoch across anonymous and bound states', async () => {
+    const server = createServerHarness();
+    server.setHandoff({ accountId: buyerA, method: 'password' });
+    vi.stubEnv('NEXT_PUBLIC_LISTING_CONTINUITY_ENABLED', 'true');
+    vi.stubEnv('NEXT_PUBLIC_LISTING_PASSWORD_RETURN_ENABLED', 'true');
+
+    const orig = server.makeDocumentContinuity();
+    const view = render(renderMarketplaceSurface(orig.continuity, 'orig-tab'));
+    const textarea = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' });
+    await waitFor(() => expect(textarea.readOnly).toBe(false));
+
+    editQuestion('Original tab draft v1');
+    await screen.findByRole('button', { name: 'Ask allAI' });
+    await waitFor(() => expect(server.getAcceptedEditRevision()).toBe(1));
+    expect(server.getWriterEpoch()).toBe(1);
+
+    // Simulate a passive native tab clone sharing sessionStorage that restores and receives focus without editing.
+    const passiveAnonClone = server.makeDocumentContinuity();
+    passiveAnonClone.continuity.admissionProvider.observeRoute(destination);
+    const unbindClone = passiveAnonClone.continuity.admissionProvider.bindResource!({ listingId, destination });
+    await waitFor(() =>
+      expect(passiveAnonClone.continuity.admissionProvider.snapshot().admission).toBeDefined(),
+    );
+    const restoreCountBeforeFocus = server.calls.filter(c => c.path === '/listing-continuity/restore').length;
+    expect(restoreCountBeforeFocus).toBeGreaterThanOrEqual(1);
+    await act(async () => {
+      passiveAnonClone.win.dispatchEvent(new FocusEvent('focus'));
+    });
+    await waitFor(() =>
+      expect(server.calls.filter(c => c.path === '/listing-continuity/restore').length).toBeGreaterThan(restoreCountBeforeFocus),
+    );
+    await waitFor(() =>
+      expect(passiveAnonClone.continuity.admissionProvider.snapshot().admission).toBeDefined(),
+    );
+    // Passive clone read + focus MUST NOT rotate writerEpoch or displace original tab's writer.
+    expect(server.getWriterEpoch()).toBe(1);
+    unbindClone();
+    passiveAnonClone.continuity.dispose();
+
+    // Original tab continues editing under epoch 1 without going stale.
+    editQuestion('Original tab draft v2');
+    await waitFor(() => expect(server.getAcceptedEditRevision()).toBe(2));
+    expect(server.getWriterEpoch()).toBe(1);
+
+    // Complete handoff in the original tab and verify a passive bound clone reconcile + focus also leaves writerEpoch untouched.
+    fireEvent.click(screen.getByRole('button', { name: copy.askSeller }));
+    fireEvent.click(screen.getByRole('button', { name: copy.sellerSignIn }));
+    await waitFor(() => expect(router.push).toHaveBeenCalledExactlyOnceWith(loginHref));
+    await act(async () => { setAuth(buyerA, true); });
+    view.rerender(renderMarketplaceSurface(orig.continuity, 'orig-tab-bound'));
+    await waitFor(() => expect(currentQuestion()).toBe('Original tab draft v2'));
+    await waitFor(() => expect(server.getAcceptedEditRevision()).toBe(3));
+    expect(server.getWriterEpoch()).toBe(1);
+
+    const passiveBoundClone = server.makeDocumentContinuity();
+    const cloneCompletion = await passiveBoundClone.continuity.returnAdapter.reconcile(
+      { document, pathname: destination },
+      new AbortController().signal,
+    );
+    expect(cloneCompletion.status).toBe('completed');
+    await act(async () => {
+      passiveBoundClone.win.dispatchEvent(new FocusEvent('focus'));
+    });
+    expect(server.getWriterEpoch()).toBe(1);
+    passiveBoundClone.continuity.dispose();
+
+    // Original bound tab continues editing under epoch 1 without going stale.
+    editQuestion('Original tab bound draft v3');
+    await waitFor(() => expect(server.getAcceptedEditRevision()).toBe(4));
+    expect(server.getWriterEpoch()).toBe(1);
+
+    view.unmount();
+    server.disposeAll();
   });
 });
