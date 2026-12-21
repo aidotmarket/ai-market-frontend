@@ -141,6 +141,24 @@ function sseResponse(urlPath: string, events: string) {
   return res;
 }
 
+/** Independent in-memory copy of a Storage area, modelling a native tab clone's copied sessionStorage. */
+function copyStorage(source: Storage): Storage {
+  const items = new Map<string, string>();
+  for (let i = 0; i < source.length; i++) {
+    const name = source.key(i)!;
+    items.set(name, source.getItem(name)!);
+  }
+  const copied = {
+    get length() { return items.size; },
+    clear: () => items.clear(),
+    getItem: (name: string) => items.get(name) ?? null,
+    key: (index: number) => [...items.keys()][index] ?? null,
+    removeItem: (name: string) => { items.delete(name); },
+    setItem: (name: string, value: string) => { items.set(name, String(value)); },
+  };
+  return copied as Storage;
+}
+
 function createServerHarness() {
   const startedAt = 1_000_000;
   const expiresAt = startedAt + 60_000;
@@ -553,7 +571,7 @@ function createServerHarness() {
   let uuidCounter = 0;
   const createdContinuities: MarketplaceListingContinuity[] = [];
 
-  function makeDocumentContinuity() {
+  function makeDocumentContinuity(storage: Storage = sessionStorage) {
     const doc = document.implementation.createHTMLDocument();
     const reload = vi.fn();
     const proxyLocation = Object.defineProperties({}, {
@@ -568,7 +586,7 @@ function createServerHarness() {
       document: doc,
       location: proxyLocation,
       fetch: fetcher,
-      sessionStorage,
+      sessionStorage: storage,
       localStorage,
       Date: { now: () => 1_700_000_000_000 + monotonic },
       performance: { now: () => monotonic },
@@ -2482,6 +2500,221 @@ describe('listing-marketplace-continuity return adapter, document owner and flag
     editQuestion('Original tab bound draft v3');
     await waitFor(() => expect(server.getAcceptedEditRevision()).toBe(4));
     expect(server.getWriterEpoch()).toBe(1);
+
+    view.unmount();
+    server.disposeAll();
+  });
+
+  it('settles a committed-but-unacknowledged event in an independent-storage clone without displacing the original writer (anonymous and bound)', async () => {
+    const server = createServerHarness();
+    server.setHandoff({ accountId: buyerA, method: 'password' });
+    vi.stubEnv('NEXT_PUBLIC_LISTING_CONTINUITY_ENABLED', 'true');
+    vi.stubEnv('NEXT_PUBLIC_LISTING_PASSWORD_RETURN_ENABLED', 'true');
+    type JournalShape = { epoch: number; acceptedRevision: number; pendingEdit?: { eventId: string; nextRevision: number } };
+    const readJournal = (storage: Storage) => JSON.parse(storage.getItem(LISTING_WRITER_JOURNAL)!) as JournalShape;
+    const pathCallsSince = (from: number, path: string) => server.calls.slice(from).filter(c => c.path === path);
+
+    let orig = server.makeDocumentContinuity();
+    let view = render(renderMarketplaceSurface(orig.continuity, 'clone-orig'));
+    const textarea = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' });
+    await waitFor(() => expect(textarea.readOnly).toBe(false));
+    editQuestion('Anonymous draft v1');
+    await screen.findByRole('button', { name: 'Ask allAI' });
+    await waitFor(() => expect(server.getAcceptedEditRevision()).toBe(1));
+    await waitFor(() => expect(readJournal(sessionStorage).pendingEdit).toBeUndefined());
+    expect(server.getWriterEpoch()).toBe(1);
+
+    // --- Anonymous: the server commits revision 2, but the original's acknowledgement is held.
+    let releaseAnonAck!: () => void;
+    server.injectFailure(LISTING_CHECKPOINT_EDIT_PATH, async execute => {
+      const committed = await execute();
+      await new Promise<void>(resolve => { releaseAnonAck = resolve; });
+      return committed;
+    });
+    editQuestion('Anonymous draft v2 committed, ack held');
+    await waitFor(() => expect(server.getAcceptedEditRevision()).toBe(2));
+    const anonPending = readJournal(sessionStorage).pendingEdit!;
+    expect(anonPending.nextRevision).toBe(2);
+
+    // Native clone receives an INDEPENDENT copy of sessionStorage, including the pending writer journal.
+    const anonCloneStorage = copyStorage(sessionStorage);
+    const anonCloneStart = server.calls.length;
+    const anonClone = server.makeDocumentContinuity(anonCloneStorage);
+    anonClone.continuity.admissionProvider.observeRoute(destination);
+    const unbindAnonClone = anonClone.continuity.admissionProvider.bindResource!({ listingId, destination });
+    await waitFor(() => expect(anonClone.continuity.admissionProvider.snapshot().admission).toBeDefined());
+    const restoresBeforeFocus = pathCallsSince(anonCloneStart, '/listing-continuity/restore').length;
+    await act(async () => { anonClone.win.dispatchEvent(new FocusEvent('focus')); });
+    await waitFor(() =>
+      expect(pathCallsSince(anonCloneStart, '/listing-continuity/restore').length).toBeGreaterThan(restoresBeforeFocus),
+    );
+    await waitFor(() => expect(anonClone.continuity.admissionProvider.snapshot().admission).toBeDefined());
+    await act(async () => { anonClone.doc.dispatchEvent(new Event('visibilitychange')); });
+    // Anonymous passive readback is restore-only: the clone neither settles nor activates, so it leaves its
+    // inherited journal untouched and issues no edit, navigation or document activation of its own.
+    expect(pathCallsSince(anonCloneStart, LISTING_CHECKPOINT_EDIT_PATH)).toHaveLength(0);
+    expect(pathCallsSince(anonCloneStart, LISTING_CHECKPOINT_NAVIGATION_PATH)).toHaveLength(0);
+    expect(pathCallsSince(anonCloneStart, LISTING_CHECKPOINT_DOCUMENT_PATH)).toHaveLength(0);
+    expect(readJournal(anonCloneStorage).pendingEdit?.eventId).toBe(anonPending.eventId);
+    expect(server.getWriterEpoch()).toBe(1);
+    unbindAnonClone();
+    anonClone.continuity.dispose();
+
+    // Release the original acknowledgement: the original keeps its epoch and remains writable.
+    await act(async () => { releaseAnonAck(); });
+    await waitFor(() => expect(readJournal(sessionStorage).pendingEdit).toBeUndefined());
+    editQuestion('Anonymous draft v3 after clone');
+    await waitFor(() => expect(server.getAcceptedEditRevision()).toBe(3));
+    expect(server.getWriterEpoch()).toBe(1);
+    expect(readJournal(sessionStorage)).toMatchObject({ epoch: 1, acceptedRevision: 3 });
+
+    // Original reload is complete.
+    view.unmount();
+    orig.continuity.dispose();
+    orig = server.makeDocumentContinuity();
+    view = render(renderMarketplaceSurface(orig.continuity, 'clone-orig-anon-reload'));
+    await waitFor(() => expect(currentQuestion()).toBe('Anonymous draft v3 after clone'));
+    expect(screen.getByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' }).readOnly).toBe(false);
+    editQuestion('Anonymous draft v4 after reload');
+    await waitFor(() => expect(server.getAcceptedEditRevision()).toBe(4));
+
+    // --- Bound: hand off in the original document, then hold a committed bound advance acknowledgement.
+    fireEvent.click(screen.getByRole('button', { name: copy.askSeller }));
+    fireEvent.click(screen.getByRole('button', { name: copy.sellerSignIn }));
+    await waitFor(() => expect(router.push).toHaveBeenCalledExactlyOnceWith(loginHref));
+    await act(async () => { setAuth(buyerA, true); });
+    view.rerender(renderMarketplaceSurface(orig.continuity, 'clone-orig-bound'));
+    await waitFor(() => expect(currentQuestion()).toBe('Anonymous draft v4 after reload'));
+    await waitFor(() => expect(server.calls.filter(c => c.path === LISTING_RETURN_ADVANCE_PATH)).toHaveLength(1));
+    await waitFor(() => expect(readJournal(sessionStorage).pendingEdit).toBeUndefined());
+    const boundBaseline = server.getAcceptedEditRevision();
+    const boundEpoch = server.getWriterEpoch();
+
+    let releaseBoundAck!: () => void;
+    server.injectFailure(LISTING_RETURN_ADVANCE_PATH, async execute => {
+      const committed = await execute();
+      await new Promise<void>(resolve => { releaseBoundAck = resolve; });
+      return committed;
+    });
+    editQuestion('Bound draft committed, ack held');
+    await waitFor(() => expect(server.getAcceptedEditRevision()).toBe(boundBaseline + 1));
+    const boundPending = readJournal(sessionStorage).pendingEdit!;
+    expect(boundPending.nextRevision).toBe(boundBaseline + 1);
+
+    const boundCloneStorage = copyStorage(sessionStorage);
+    const boundCloneStart = server.calls.length;
+    const boundClone = server.makeDocumentContinuity(boundCloneStorage);
+    const cloneCompletion = await boundClone.continuity.returnAdapter.reconcile(
+      { document, pathname: destination },
+      new AbortController().signal,
+    );
+    expect(cloneCompletion).toMatchObject({ status: 'completed', readbackRevision: boundBaseline + 1 });
+    await act(async () => { boundClone.win.dispatchEvent(new FocusEvent('focus')); });
+    await act(async () => { await Promise.resolve(); });
+    expect(readJournal(boundCloneStorage)).toMatchObject({ epoch: boundEpoch, acceptedRevision: boundBaseline + 1 });
+    expect(readJournal(boundCloneStorage).pendingEdit).toBeUndefined();
+    expect(pathCallsSince(boundCloneStart, LISTING_RETURN_ADVANCE_PATH).map(c => c.body)).toEqual([
+      expect.objectContaining({ eventId: boundPending.eventId, recover: true }),
+    ]);
+    expect(pathCallsSince(boundCloneStart, LISTING_CHECKPOINT_DOCUMENT_PATH)).toHaveLength(0);
+    expect(server.getWriterEpoch()).toBe(boundEpoch);
+    boundClone.continuity.dispose();
+
+    await act(async () => { releaseBoundAck(); });
+    await waitFor(() => expect(readJournal(sessionStorage).pendingEdit).toBeUndefined());
+    editQuestion('Bound draft after clone');
+    await waitFor(() => expect(server.getAcceptedEditRevision()).toBe(boundBaseline + 2));
+    expect(server.getWriterEpoch()).toBe(boundEpoch);
+
+    // Original bound reload is complete: draft, Q&A and a completed reconcile at the latest server revision.
+    view.unmount();
+    orig.continuity.dispose();
+    advanceAuthSessionOwner(false);
+    const reloadStart = server.calls.length;
+    orig = server.makeDocumentContinuity();
+    view = render(renderMarketplaceSurface(orig.continuity, 'clone-orig-bound-reload'));
+    await waitFor(() => expect(currentQuestion()).toBe('Bound draft after clone'));
+    const reloadCompletion = await orig.continuity.returnAdapter.reconcile(
+      { document, pathname: destination },
+      new AbortController().signal,
+    );
+    expect(reloadCompletion).toMatchObject({ status: 'completed', readbackRevision: boundBaseline + 2 });
+    expect(pathCallsSince(reloadStart, LISTING_CHECKPOINT_DOCUMENT_PATH)).toHaveLength(0);
+    expect(server.getWriterEpoch()).toBe(boundEpoch);
+
+    // Zero automatic seller writes throughout.
+    expect(writes.createInquiry).not.toHaveBeenCalled();
+    expect(writes.replyToConversation).not.toHaveBeenCalled();
+
+    view.unmount();
+    server.disposeAll();
+  });
+
+  it('refuses a bound edit whose writer-journal evidence cannot be made durable and keeps the previous checkpoint recoverable', async () => {
+    const server = createServerHarness();
+    server.setHandoff({ accountId: buyerA, method: 'password' });
+    vi.stubEnv('NEXT_PUBLIC_LISTING_CONTINUITY_ENABLED', 'true');
+    vi.stubEnv('NEXT_PUBLIC_LISTING_PASSWORD_RETURN_ENABLED', 'true');
+
+    const doc1 = server.makeDocumentContinuity();
+    let view = render(renderMarketplaceSurface(doc1.continuity, 'journal-fail-doc1'));
+    const textarea = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' });
+    await waitFor(() => expect(textarea.readOnly).toBe(false));
+    editQuestion('Durable bound draft');
+    await screen.findByRole('button', { name: 'Ask allAI' });
+    fireEvent.click(screen.getByRole('button', { name: copy.askSeller }));
+    fireEvent.click(screen.getByRole('button', { name: copy.sellerSignIn }));
+    await waitFor(() => expect(router.push).toHaveBeenCalledExactlyOnceWith(loginHref));
+    await act(async () => { setAuth(buyerA, true); });
+    view.rerender(renderMarketplaceSurface(doc1.continuity, 'journal-fail-authed'));
+    await waitFor(() => expect(currentQuestion()).toBe('Durable bound draft'));
+    await waitFor(() => expect(server.calls.filter(c => c.path === LISTING_RETURN_ADVANCE_PATH)).toHaveLength(1));
+    await waitFor(() => expect(
+      (JSON.parse(sessionStorage.getItem(LISTING_WRITER_JOURNAL)!) as { pendingEdit?: unknown }).pendingEdit,
+    ).toBeUndefined());
+    const serverRevision = server.getAcceptedEditRevision();
+    const slot = `ai-market:continuity:${flowId}`;
+    const previousEnvelope = sessionStorage.getItem(slot);
+    const previousJournal = sessionStorage.getItem(LISTING_WRITER_JOURNAL);
+    expect(previousEnvelope).toBeTruthy();
+
+    // The sealed envelope write succeeds; the expanded writer-journal write is rejected (quota).
+    const realSetItem = Storage.prototype.setItem;
+    let rejectedJournalWrites = 0;
+    let acceptedEnvelopeWrites = 0;
+    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, name, value) {
+      if (name === LISTING_WRITER_JOURNAL) {
+        rejectedJournalWrites += 1;
+        throw new DOMException('Quota exceeded', 'QuotaExceededError');
+      }
+      if (name === slot && value !== previousEnvelope) acceptedEnvelopeWrites += 1;
+      return realSetItem.call(this, name, value);
+    });
+    const callsBeforeEdit = server.calls.length;
+    editQuestion('Edit without durable recovery evidence');
+    expect(acceptedEnvelopeWrites).toBeGreaterThanOrEqual(1);
+    expect(rejectedJournalWrites).toBeGreaterThanOrEqual(1);
+    // Explicitly failed acceptance: the previous recoverable envelope and journal are intact.
+    expect(sessionStorage.getItem(slot)).toBe(previousEnvelope);
+    expect(sessionStorage.getItem(LISTING_WRITER_JOURNAL)).toBe(previousJournal);
+
+    // No network delivery, then immediate document replacement.
+    view.unmount();
+    doc1.continuity.dispose();
+    setItemSpy.mockRestore();
+    expect(server.calls.slice(callsBeforeEdit).filter(c => c.path === LISTING_RETURN_ADVANCE_PATH)).toHaveLength(0);
+    advanceAuthSessionOwner(false);
+
+    const doc2 = server.makeDocumentContinuity();
+    view = render(renderMarketplaceSurface(doc2.continuity, 'journal-fail-doc2'));
+    await waitFor(() => expect(currentQuestion()).toBe('Durable bound draft'));
+    const completion = await doc2.continuity.returnAdapter.reconcile(
+      { document, pathname: destination },
+      new AbortController().signal,
+    );
+    expect(completion).toMatchObject({ status: 'completed', readbackRevision: serverRevision });
+    expect(server.getAcceptedEditRevision()).toBe(serverRevision);
+    expect(writes.createInquiry).not.toHaveBeenCalled();
 
     view.unmount();
     server.disposeAll();
