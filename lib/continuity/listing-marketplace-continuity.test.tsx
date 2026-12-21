@@ -4,7 +4,9 @@
 import { StrictMode, type AnchorHTMLAttributes, type ReactNode } from 'react';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { AxiosAdapter, InternalAxiosRequestConfig } from 'axios';
 import * as authApi from '@/api/auth';
+import { api } from '@/api/client';
 import { ListingInquiry } from '@/app/listings/[slug]/CurrentSampleFiles';
 import LoginForm from '@/app/login/LoginForm';
 import RegisterForm from '@/app/register/RegisterForm';
@@ -21,8 +23,18 @@ import {
   peekMarketplaceListingContinuity,
   type MarketplaceListingContinuity,
 } from './listing-marketplace-continuity';
-import { DEFAULT_LISTING_CLOCK_BOUNDS, LISTING_REVOKED_FLOWS } from './listing-password-auth';
 import {
+  clearListingPasswordTwoFactorReturn,
+  DEFAULT_LISTING_CLOCK_BOUNDS,
+  LISTING_FLOW_GRANT_HEADER,
+  LISTING_RETURN_ATTEMPT_HEADER,
+  LISTING_RETURN_DESTINATION_HEADER,
+  LISTING_RETURN_FLOW_HEADER,
+  LISTING_RETURN_LISTING_HEADER,
+  LISTING_REVOKED_FLOWS,
+} from './listing-password-auth';
+import {
+  LISTING_CHECKPOINT_ABANDON_PATH,
   LISTING_CHECKPOINT_DOCUMENT_PATH,
   LISTING_CHECKPOINT_EDIT_PATH,
   LISTING_CHECKPOINT_NAVIGATION_PATH,
@@ -633,11 +645,14 @@ const currentQuestion = () => screen.getByRole<HTMLTextAreaElement>('textbox', {
 
 const originalHydrate = useAuthStore.getState().hydrate;
 const originalRefreshAuth = useAuthStore.getState().refreshAuth;
+const originalApiAdapter = api.defaults.adapter;
 let originalLocks: PropertyDescriptor | undefined;
 
 beforeEach(() => {
   vi.clearAllMocks();
   vi.unstubAllEnvs();
+  clearListingPasswordTwoFactorReturn();
+  api.defaults.adapter = originalApiAdapter;
   sessionStorage.clear();
   localStorage.clear();
   route(destination);
@@ -652,6 +667,9 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  peekMarketplaceListingContinuity(document)?.dispose();
+  clearListingPasswordTwoFactorReturn();
+  api.defaults.adapter = originalApiAdapter;
   if (originalLocks) Object.defineProperty(navigator, 'locks', originalLocks);
   else Reflect.deleteProperty(navigator, 'locks');
   vi.restoreAllMocks();
@@ -1114,8 +1132,644 @@ describe('listing-marketplace-continuity return adapter, document owner and flag
     await act(async () => { window.dispatchEvent(new FocusEvent('focus')); });
     expect(currentQuestion()).toBe('');
     expect(screen.getByText('Listing Q&A is unavailable for this session.')).toBeTruthy();
+    const revokeCalls = server.calls.filter(c => c.path === LISTING_FLOW_REVOKE_PATH);
+    expect(revokeCalls).toHaveLength(1);
+    expect(revokeCalls[0]!.body).toEqual({ flowId, listingId, destination });
+    const revokeHeaders = new Headers(revokeCalls[0]!.headers);
+    expect(revokeHeaders.get(LISTING_FLOW_GRANT_HEADER)).toBe(credential);
+    expect(revokeHeaders.get('authorization')).toBeNull();
+    expect(revokeHeaders.get('x-csrf-token')).toBeNull();
 
     view.unmount();
     server.disposeAll();
+  });
+
+  it('isolates continuity and password-return flags with HTTPS origins configured and keeps flag-off HTML unchanged', async () => {
+    vi.stubEnv('NEXT_PUBLIC_SITE_URL', marketOrigin);
+    vi.stubEnv('NEXT_PUBLIC_API_URL', apiOrigin);
+
+    const baseline = render(
+      <ListingInquiry
+        listingId={listingId}
+        listingSlug="alpha"
+        listingTitle="Alpha Dataset"
+        showSample={false}
+        schemaHref="#listing-schema"
+      />,
+    );
+    const baselineHtml = baseline.container.innerHTML;
+    baseline.unmount();
+
+    // OFF/OFF and OFF/ON with valid HTTPS origins stay completely dormant and match unwrapped HTML.
+    for (const passwordFlag of ['false', 'true']) {
+      vi.stubEnv('NEXT_PUBLIC_LISTING_CONTINUITY_ENABLED', 'false');
+      vi.stubEnv('NEXT_PUBLIC_LISTING_PASSWORD_RETURN_ENABLED', passwordFlag);
+      const unexpectedFetch = vi.fn<typeof fetch>(() => {
+        throw new Error('Unexpected fetch while continuity flag is OFF');
+      });
+      vi.stubGlobal('fetch', unexpectedFetch);
+      const getItemSpy = vi.spyOn(Storage.prototype, 'getItem');
+      const setItemSpy = vi.spyOn(Storage.prototype, 'setItem');
+
+      const wrapped = render(renderMarketplaceSurface(undefined, `off-${passwordFlag}`));
+      await act(async () => {});
+      expect(wrapped.container.innerHTML).toBe(baselineHtml);
+      expect(peekMarketplaceListingContinuity(document)).toBeUndefined();
+      expect(unexpectedFetch).not.toHaveBeenCalled();
+      expect(getItemSpy).not.toHaveBeenCalled();
+      expect(setItemSpy).not.toHaveBeenCalled();
+
+      wrapped.unmount();
+      getItemSpy.mockRestore();
+      setItemSpy.mockRestore();
+    }
+
+    // ON/OFF enables anonymous continuity delivery while isolating password return OFF.
+    const server = createServerHarness();
+    vi.stubGlobal('fetch', server.fetcher);
+    vi.stubEnv('NEXT_PUBLIC_LISTING_CONTINUITY_ENABLED', 'true');
+    vi.stubEnv('NEXT_PUBLIC_LISTING_PASSWORD_RETURN_ENABLED', 'false');
+
+    const doc = server.makeDocumentContinuity();
+    const view = render(renderMarketplaceSurface(doc.continuity, 'on-off'));
+    const textarea = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' });
+    await waitFor(() => expect(textarea.readOnly).toBe(false));
+
+    editQuestion('Anonymous continuity active while password return stays OFF');
+    await screen.findByRole('button', { name: 'Ask allAI' });
+    await waitFor(() => expect(server.getAcceptedEditRevision()).toBe(1));
+    expect(server.calls.some(c => c.path === LISTING_CHECKPOINT_DOCUMENT_PATH)).toBe(true);
+    expect(server.calls.some(c => c.path === LISTING_CHECKPOINT_EDIT_PATH)).toBe(true);
+
+    // Reconcile immediately reports unavailable when password return is OFF.
+    const reconcileOff = await doc.continuity.returnAdapter.reconcile(
+      { document, pathname: destination },
+      new AbortController().signal,
+    );
+    expect(reconcileOff).toEqual({ status: 'unavailable' });
+
+    view.unmount();
+    server.disposeAll();
+  });
+
+  it('gates bound revision advance on server acknowledgement and replays lost replies idempotently without advancing', async () => {
+    const server = createServerHarness();
+    server.setHandoff({ accountId: buyerA, method: 'password' });
+    vi.stubEnv('NEXT_PUBLIC_LISTING_CONTINUITY_ENABLED', 'true');
+    vi.stubEnv('NEXT_PUBLIC_LISTING_PASSWORD_RETURN_ENABLED', 'true');
+
+    const doc = server.makeDocumentContinuity();
+    const view = render(renderMarketplaceSurface(doc.continuity));
+    const textarea = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' });
+    await waitFor(() => expect(textarea.readOnly).toBe(false));
+
+    editQuestion('Question before handoff');
+    await screen.findByRole('button', { name: 'Ask allAI' });
+    await waitFor(() => expect(server.getAcceptedEditRevision()).toBe(1));
+    const anonEditCall = server.calls.find(c => c.path === LISTING_CHECKPOINT_EDIT_PATH)!;
+    const anonEventId = (anonEditCall.body as { eventId: string }).eventId;
+
+    fireEvent.click(screen.getByRole('button', { name: copy.askSeller }));
+    fireEvent.click(screen.getByRole('button', { name: copy.sellerSignIn }));
+    await waitFor(() => expect(router.push).toHaveBeenCalledExactlyOnceWith(loginHref));
+
+    await act(async () => { setAuth(buyerA, true); });
+    view.rerender(renderMarketplaceSurface(doc.continuity, 'authed-bound'));
+    await waitFor(() => expect(currentQuestion()).toBe('Question before handoff'));
+
+    const initialCompletion = await doc.continuity.returnAdapter.reconcile(
+      { document, pathname: destination },
+      new AbortController().signal,
+    );
+    expect(initialCompletion.status).toBe('completed');
+    if (initialCompletion.status !== 'completed') throw new Error('Expected completed handoff');
+
+    const scope = initialCompletion.intent.scope;
+    const currentMinimumRevision = () => {
+      const auth = initialCompletion.admission.options.authorization(scope, credential);
+      if (auth.status !== 'active') throw new Error(`Expected active bound grant, got ${auth.status}`);
+      return auth.minimumRevision;
+    };
+    // Handoff account-binding checkpoint advance (1 -> 2) completes first.
+    await waitFor(() =>
+      expect(server.calls.filter(c => c.path === LISTING_RETURN_ADVANCE_PATH)).toHaveLength(1),
+    );
+    await waitFor(() => expect(currentMinimumRevision()).toBe(2));
+    const bindAdvanceBody = server.calls.filter(c => c.path === LISTING_RETURN_ADVANCE_PATH)[0]!.body as Record<string, unknown>;
+    expect(bindAdvanceBody).toMatchObject({
+      flowId,
+      listingId,
+      destination,
+      attemptId,
+      epoch: 1,
+      previousEventId: anonEventId,
+      previousRevision: 1,
+      nextRevision: 2,
+    });
+
+    // 1. Hold /return/advance in flight on the user's bound edit (2 -> 3): floor/lastRevision MUST NOT advance before server ack.
+    let rejectHeldAdvance!: (reason?: unknown) => void;
+    const heldAdvance = new Promise<Response>((_, reject) => {
+      rejectHeldAdvance = reject;
+    });
+    server.injectFailure(LISTING_RETURN_ADVANCE_PATH, heldAdvance);
+
+    editQuestion('First bound edit while advance is held');
+    await waitFor(() =>
+      expect(server.calls.filter(c => c.path === LISTING_RETURN_ADVANCE_PATH)).toHaveLength(2),
+    );
+    const firstAdvanceCall = server.calls.filter(c => c.path === LISTING_RETURN_ADVANCE_PATH)[1]!;
+    const firstBody = firstAdvanceCall.body as Record<string, unknown>;
+    expect(Object.keys(firstBody).sort()).toEqual([
+      'activationId',
+      'attemptId',
+      'destination',
+      'epoch',
+      'eventId',
+      'flowId',
+      'listingId',
+      'nextRevision',
+      'previousEventId',
+      'previousRevision',
+    ]);
+    expect(firstBody).toMatchObject({
+      flowId,
+      listingId,
+      destination,
+      attemptId,
+      epoch: 1,
+      previousEventId: bindAdvanceBody.eventId,
+      previousRevision: 2,
+      nextRevision: 3,
+    });
+    // Still unacknowledged while in flight -> minimumRevision MUST stay 2!
+    expect(currentMinimumRevision()).toBe(2);
+
+    // Re-running reconcile while advance is unacknowledged also MUST NOT advance lastRevision from local storage.
+    // Queue a 500 fault for the background sync queued by reconcile so both lost-reply and 500 fail closed.
+    server.injectFailure(LISTING_RETURN_ADVANCE_PATH, 500);
+    const midFlightCompletion = await doc.continuity.returnAdapter.reconcile(
+      { document, pathname: destination },
+      new AbortController().signal,
+    );
+    expect(midFlightCompletion.status).toBe('completed');
+    expect(currentMinimumRevision()).toBe(2);
+
+    // 2. Simulate lost reply (network drop) on the in-flight advance, followed by the queued 500 replay -> never advances.
+    await act(async () => {
+      rejectHeldAdvance(new Error('Simulated lost reply'));
+    });
+    await waitFor(() =>
+      expect(server.calls.filter(c => c.path === LISTING_RETURN_ADVANCE_PATH)).toHaveLength(3),
+    );
+    const failedReplayBody = server.calls.filter(c => c.path === LISTING_RETURN_ADVANCE_PATH)[2]!.body;
+    expect(failedReplayBody).toEqual(firstBody);
+    expect(currentMinimumRevision()).toBe(2);
+
+    // 3. Simulate another lost reply ('network') on focus replay -> replays exact same eventId/payload and still never advances.
+    server.injectFailure(LISTING_RETURN_ADVANCE_PATH, 'network');
+    await act(async () => {
+      doc.win.dispatchEvent(new FocusEvent('focus'));
+    });
+    await waitFor(() =>
+      expect(server.calls.filter(c => c.path === LISTING_RETURN_ADVANCE_PATH)).toHaveLength(4),
+    );
+    const lostFocusReplayBody = server.calls.filter(c => c.path === LISTING_RETURN_ADVANCE_PATH)[3]!.body;
+    expect(lostFocusReplayBody).toEqual(firstBody);
+    expect(currentMinimumRevision()).toBe(2);
+
+    // 4. Next focus replay receives 200 JSON { status: 'applied', acceptedRevision: 3 } -> advances ONLY now!
+    await act(async () => {
+      doc.win.dispatchEvent(new FocusEvent('focus'));
+    });
+    await waitFor(() =>
+      expect(server.calls.filter(c => c.path === LISTING_RETURN_ADVANCE_PATH)).toHaveLength(5),
+    );
+    const succeededReplayBody = server.calls.filter(c => c.path === LISTING_RETURN_ADVANCE_PATH)[4]!.body;
+    expect(succeededReplayBody).toEqual(firstBody);
+    await waitFor(() => expect(currentMinimumRevision()).toBe(3));
+
+    // 5. Subsequent bound edit chains cleanly from the acknowledged eventId and acceptedRevision=3.
+    editQuestion('Second bound edit after acknowledgement');
+    await waitFor(() =>
+      expect(server.calls.filter(c => c.path === LISTING_RETURN_ADVANCE_PATH)).toHaveLength(6),
+    );
+    const secondBody = server.calls.filter(c => c.path === LISTING_RETURN_ADVANCE_PATH)[5]!.body as Record<string, unknown>;
+    expect(secondBody).toMatchObject({
+      flowId,
+      listingId,
+      destination,
+      attemptId,
+      epoch: 1,
+      previousEventId: firstBody.eventId,
+      previousRevision: 3,
+      nextRevision: 4,
+    });
+    expect(secondBody.eventId).not.toBe(firstBody.eventId);
+    await waitFor(() => expect(currentMinimumRevision()).toBe(4));
+
+    view.unmount();
+    server.disposeAll();
+  });
+
+  it('delivers accepted anonymous edits and navigation through BE ack gates, replays lost replies and fails closed on denial', async () => {
+    // Part A: Initial anonymous edit denied on /checkpoint/edit fails closed and abandons checkpoint delivery.
+    const deniedServer = createServerHarness();
+    deniedServer.injectFailure(LISTING_CHECKPOINT_EDIT_PATH, 403);
+    vi.stubEnv('NEXT_PUBLIC_LISTING_CONTINUITY_ENABLED', 'true');
+    vi.stubEnv('NEXT_PUBLIC_LISTING_PASSWORD_RETURN_ENABLED', 'true');
+
+    const deniedDoc = deniedServer.makeDocumentContinuity();
+    const deniedView = render(renderMarketplaceSurface(deniedDoc.continuity, 'denied-initial'));
+    const deniedTextarea = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' });
+    await waitFor(() => expect(deniedTextarea.readOnly).toBe(false));
+
+    editQuestion('Unacknowledged initial edit');
+    await waitFor(() =>
+      expect(deniedServer.calls.some(c => c.path === LISTING_CHECKPOINT_ABANDON_PATH)).toBe(true),
+    );
+    expect(sessionStorage.getItem(`ai-market:continuity:${flowId}`)).toBeNull();
+    deniedView.unmount();
+    deniedServer.disposeAll();
+
+    // Part B: Subsequent anonymous edit replays idempotently after a lost reply, and denied /checkpoint/navigation blocks departure.
+    sessionStorage.clear();
+    localStorage.clear();
+    const server = createServerHarness();
+    const doc = server.makeDocumentContinuity();
+    const view = render(renderMarketplaceSurface(doc.continuity, 'anon-replay'));
+    const textarea = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' });
+    await waitFor(() => expect(textarea.readOnly).toBe(false));
+
+    editQuestion('Initial accepted anonymous draft');
+    await screen.findByRole('button', { name: 'Ask allAI' });
+    await waitFor(() => expect(server.getAcceptedEditRevision()).toBe(1));
+    const firstEditBody = server.calls.filter(c => c.path === LISTING_CHECKPOINT_EDIT_PATH)[0]!.body as Record<string, unknown>;
+
+    // Inject lost reply on the second edit (1 -> 2).
+    server.injectFailure(LISTING_CHECKPOINT_EDIT_PATH, 'network');
+    editQuestion('Updated anonymous draft with lost reply');
+    await waitFor(() =>
+      expect(server.calls.filter(c => c.path === LISTING_CHECKPOINT_EDIT_PATH)).toHaveLength(2),
+    );
+    const lostEditBody = server.calls.filter(c => c.path === LISTING_CHECKPOINT_EDIT_PATH)[1]!.body as Record<string, unknown>;
+    expect(lostEditBody).toMatchObject({
+      flowId,
+      listingId,
+      destination,
+      epoch: 1,
+      previousEventId: firstEditBody.eventId,
+      previousRevision: 1,
+      nextRevision: 2,
+    });
+    expect(server.getAcceptedEditRevision()).toBe(1);
+
+    // Same-tab focus replays the exact immutable eventId idempotently until acknowledged.
+    await act(async () => {
+      doc.win.dispatchEvent(new FocusEvent('focus'));
+    });
+    await waitFor(() =>
+      expect(server.calls.filter(c => c.path === LISTING_CHECKPOINT_EDIT_PATH)).toHaveLength(3),
+    );
+    const replayedEditBody = server.calls.filter(c => c.path === LISTING_CHECKPOINT_EDIT_PATH)[2]!.body;
+    expect(replayedEditBody).toEqual(lostEditBody);
+    await waitFor(() => expect(server.getAcceptedEditRevision()).toBe(2));
+
+    // Inject 403 on /checkpoint/navigation -> departure fails closed without navigating to /login.
+    server.injectFailure(LISTING_CHECKPOINT_NAVIGATION_PATH, 403);
+    fireEvent.click(screen.getByRole('button', { name: copy.askSeller }));
+    fireEvent.click(screen.getByRole('button', { name: copy.sellerSignIn }));
+    await waitFor(() =>
+      expect(server.calls.some(c => c.path === LISTING_CHECKPOINT_NAVIGATION_PATH)).toBe(true),
+    );
+    expect(router.push).not.toHaveBeenCalled();
+
+    view.unmount();
+    server.disposeAll();
+  });
+
+  it('calls POST /listing-continuity/return/stream post-handoff, handles held 403 fail-closed and never touches retired anonymous endpoints', async () => {
+    const server = createServerHarness();
+    server.setHandoff({ accountId: buyerA, method: 'password' });
+    vi.stubEnv('NEXT_PUBLIC_LISTING_CONTINUITY_ENABLED', 'true');
+    vi.stubEnv('NEXT_PUBLIC_LISTING_PASSWORD_RETURN_ENABLED', 'true');
+
+    const doc = server.makeDocumentContinuity();
+    const view = render(renderMarketplaceSurface(doc.continuity));
+    const textarea = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' });
+    await waitFor(() => expect(textarea.readOnly).toBe(false));
+
+    editQuestion('Question carried across password handoff');
+    await screen.findByRole('button', { name: 'Ask allAI' });
+    fireEvent.click(screen.getByRole('button', { name: copy.askSeller }));
+    fireEvent.click(screen.getByRole('button', { name: copy.sellerSignIn }));
+    await waitFor(() => expect(router.push).toHaveBeenCalledExactlyOnceWith(loginHref));
+
+    await act(async () => { setAuth(buyerA, true); });
+    view.rerender(renderMarketplaceSurface(doc.continuity, 'bound-stream-surface'));
+    await waitFor(() => expect(currentQuestion()).toBe('Question carried across password handoff'));
+    expect(server.isAnonymousSourceRetired()).toBe(true);
+
+    const callIndexAfterHandoff = server.calls.length;
+
+    // Trigger Ask allAI while authenticated in the bound session.
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Ask allAI' }));
+    });
+    await waitFor(() =>
+      expect(server.calls.slice(callIndexAfterHandoff).some(c => c.path === LISTING_RETURN_STREAM_PATH)).toBe(true),
+    );
+
+    const postHandoffCalls = server.calls.slice(callIndexAfterHandoff);
+    const streamCall = postHandoffCalls.find(c => c.path === LISTING_RETURN_STREAM_PATH)!;
+    expect(streamCall.body).toEqual({
+      flowId,
+      listingId,
+      destination,
+      question: 'Question carried across password handoff',
+      locale: 'en',
+    });
+    const streamHeaders = new Headers(streamCall.headers);
+    expect(streamHeaders.get(LISTING_FLOW_GRANT_HEADER)).toBe(credential);
+    expect(streamHeaders.get('idempotency-key')).toMatch(
+      /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/,
+    );
+    expect(streamHeaders.get('authorization')).toBe(`Bearer ${useAuthStore.getState().token}`);
+    expect(streamHeaders.get('x-csrf-token')).toBeTruthy();
+
+    // Zero calls to any retired anonymous endpoint after handoff.
+    for (const retiredAnonPath of [
+      '/listing-continuity/stream',
+      '/listing-continuity/checkpoint',
+      '/listing-continuity/revalidate',
+      '/listing-continuity/restore',
+      LISTING_CHECKPOINT_EDIT_PATH,
+    ]) {
+      expect(postHandoffCalls.some(c => c.path === retiredAnonPath)).toBe(false);
+    }
+
+    // Held 403 fails closed into interrupted state in the UI while preserving the bound session.
+    await waitFor(() =>
+      expect(screen.getByText('allAI did not finish answering this question.')).toBeTruthy(),
+    );
+
+    // Explicit revoke dispatches POST /listing-continuity/revoke and marks the flow revoked on BE.
+    await act(async () => {
+      doc.continuity.revoke();
+    });
+    await waitFor(() => expect(server.isFlowRevoked()).toBe(true));
+
+    view.unmount();
+    server.disposeAll();
+  });
+
+  it('sends X-Listing-Return-* and X-Listing-Flow-Grant headers through real api/auth across login, 2FA and register while leaving normal auth unchanged', async () => {
+    const authRequests: Array<{ url: string; headers: Record<string, string>; data: unknown }> = [];
+    let failNext2FA = true;
+
+    const recordHeaders = (config: InternalAxiosRequestConfig): Record<string, string> => {
+      const json = typeof config.headers?.toJSON === 'function'
+        ? (config.headers.toJSON() as Record<string, unknown>)
+        : (config.headers as Record<string, unknown> ?? {});
+      const out: Record<string, string> = {};
+      for (const [k, v] of Object.entries(json)) {
+        if (typeof v === 'string') out[k.toLowerCase()] = v;
+      }
+      return out;
+    };
+
+    const mockAdapter: AxiosAdapter = async config => {
+      const url = config.url ?? '';
+      const headers = recordHeaders(config);
+      const data = typeof config.data === 'string' ? JSON.parse(config.data) : config.data;
+      authRequests.push({ url, headers, data });
+
+      if (url === '/auth/login') {
+        return {
+          data: {
+            requires_2fa: true,
+            pre_auth_token: 'pre-auth-token-2fa',
+            expires_in: 300,
+          },
+          status: 200,
+          statusText: 'OK',
+          headers: {},
+          config,
+        };
+      }
+      if (url === '/auth/2fa/verify') {
+        if (failNext2FA) {
+          failNext2FA = false;
+          const err = Object.assign(new Error('Invalid code'), {
+            isAxiosError: true,
+            config,
+            response: {
+              data: { detail: 'Invalid verification code' },
+              status: 400,
+              statusText: 'Bad Request',
+              headers: {},
+              config,
+            },
+          });
+          throw err;
+        }
+        return {
+          data: {
+            access_token: makeJwt(buyerA),
+            token_type: 'bearer',
+          },
+          status: 200,
+          statusText: 'OK',
+          headers: {},
+          config,
+        };
+      }
+      if (url === '/auth/me') {
+        return {
+          data: {
+            id: buyerA,
+            email: 'buyer-a@example.test',
+            email_verified_at: '2026-12-21T10:00:00Z',
+          },
+          status: 200,
+          statusText: 'OK',
+          headers: {},
+          config,
+        };
+      }
+      if (url === '/auth/register') {
+        return {
+          data: {
+            id: buyerA,
+            email: 'newbuyer@example.test',
+            email_verified_at: null,
+          },
+          status: 201,
+          statusText: 'Created',
+          headers: {},
+          config,
+        };
+      }
+      throw new Error(`Unexpected Axios request: ${url}`);
+    };
+    api.defaults.adapter = mockAdapter;
+
+    vi.stubEnv('NEXT_PUBLIC_LISTING_CONTINUITY_ENABLED', 'true');
+    vi.stubEnv('NEXT_PUBLIC_LISTING_PASSWORD_RETURN_ENABLED', 'true');
+    vi.stubEnv('NEXT_PUBLIC_SITE_URL', marketOrigin);
+    vi.stubEnv('NEXT_PUBLIC_API_URL', apiOrigin);
+
+    const hasAnyListingHeader = (headers: Record<string, string>) =>
+      Object.keys(headers).some(k => k.startsWith('x-listing-'));
+
+    // 1. Normal login + 2FA + register with NO active return attempt send zero X-Listing-* headers.
+    route('/login');
+    let normalView = render(
+      <StrictMode>
+        <LoginForm />
+      </StrictMode>,
+    );
+    fireEvent.change(await screen.findByLabelText('Email'), { target: { value: 'normal@example.test' } });
+    fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'password-1234' } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Log in' }));
+    });
+    const normalCodeInput = await screen.findByLabelText('Verification code');
+    failNext2FA = false;
+    fireEvent.change(normalCodeInput, { target: { value: '123456' } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Verify and continue' }));
+    });
+    normalView.unmount();
+    setAuth(null);
+
+    route('/register');
+    normalView = render(
+      <StrictMode>
+        <TermsVersionProvider initialVersion="1.2">
+          <RegisterForm />
+        </TermsVersionProvider>
+      </StrictMode>,
+    );
+    fireEvent.change(await screen.findByLabelText('Email'), { target: { value: 'normal-reg@example.test' } });
+    fireEvent.change(screen.getByLabelText('Password', { exact: true }), { target: { value: 'password-1234' } });
+    fireEvent.change(screen.getByLabelText('Confirm password', { exact: true }), { target: { value: 'password-1234' } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Create account' }));
+    });
+    normalView.unmount();
+
+    expect(authRequests.map(r => r.url)).toEqual([
+      '/auth/login',
+      '/auth/2fa/verify',
+      '/auth/me',
+      '/auth/register',
+    ]);
+    for (const req of authRequests) {
+      expect(hasAnyListingHeader(req.headers)).toBe(false);
+    }
+
+    // 2. Prepared listing return -> password login + 2FA (with 400 retry) -> correlated headers sent on both login and 2FA.
+    authRequests.length = 0;
+    failNext2FA = true;
+    sessionStorage.clear();
+    localStorage.clear();
+    setAuth(null);
+    route(destination);
+
+    const server = createServerHarness();
+    server.setHandoff({ accountId: buyerA, method: 'password-2fa' });
+    const doc = server.makeDocumentContinuity();
+    const view = render(renderMarketplaceSurface(doc.continuity, 'e2e-2fa'));
+    const textarea = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' });
+    await waitFor(() => expect(textarea.readOnly).toBe(false));
+
+    editQuestion('Correlated 2FA return question');
+    await screen.findByRole('button', { name: 'Ask allAI' });
+    fireEvent.click(screen.getByRole('button', { name: copy.askSeller }));
+    fireEvent.click(screen.getByRole('button', { name: copy.sellerSignIn }));
+    await waitFor(() => expect(router.push).toHaveBeenCalledExactlyOnceWith(loginHref));
+
+    route(loginHref);
+    view.rerender(renderMarketplaceSurface(doc.continuity, 'e2e-2fa-login'));
+    fireEvent.change(await screen.findByLabelText('Email'), { target: { value: 'buyer-a@example.test' } });
+    fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'password-1234' } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Log in' }));
+    });
+
+    // First 2FA attempt fails with 400; correlation stays staged for retry.
+    const twoFactorInput = await screen.findByLabelText('Verification code');
+    fireEvent.change(twoFactorInput, { target: { value: '000000' } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Verify and continue' }));
+    });
+    expect(await screen.findByText('Invalid verification code')).toBeTruthy();
+
+    // Second 2FA attempt succeeds and completes handoff on /listings/alpha.
+    fireEvent.change(screen.getByLabelText('Verification code'), { target: { value: '654321' } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Verify and continue' }));
+    });
+    await waitFor(() => expect(router.replace).toHaveBeenCalledWith(destination));
+
+    const expectedCorrelation = {
+      [LISTING_FLOW_GRANT_HEADER.toLowerCase()]: credential,
+      [LISTING_RETURN_FLOW_HEADER.toLowerCase()]: flowId,
+      [LISTING_RETURN_LISTING_HEADER.toLowerCase()]: listingId,
+      [LISTING_RETURN_DESTINATION_HEADER.toLowerCase()]: destination,
+      [LISTING_RETURN_ATTEMPT_HEADER.toLowerCase()]: attemptId,
+    };
+    expect(authRequests.map(r => r.url)).toEqual([
+      '/auth/login',
+      '/auth/2fa/verify',
+      '/auth/2fa/verify',
+      '/auth/me',
+    ]);
+    expect(authRequests[0]!.headers).toMatchObject(expectedCorrelation);
+    expect(authRequests[1]!.headers).toMatchObject(expectedCorrelation);
+    expect(authRequests[2]!.headers).toMatchObject(expectedCorrelation);
+    expect(hasAnyListingHeader(authRequests[3]!.headers)).toBe(false);
+
+    route(destination);
+    view.rerender(renderMarketplaceSurface(doc.continuity, 'e2e-2fa-returned'));
+    await waitFor(() => expect(currentQuestion()).toBe('Correlated 2FA return question'));
+    view.unmount();
+    server.disposeAll();
+
+    // 3. Prepared listing return -> registration sends correlated X-Listing-Return-* headers on /auth/register.
+    authRequests.length = 0;
+    router.push.mockClear();
+    sessionStorage.clear();
+    localStorage.clear();
+    setAuth(null);
+    route(destination);
+
+    const regServer = createServerHarness();
+    const regDoc = regServer.makeDocumentContinuity();
+    const regView = render(renderMarketplaceSurface(regDoc.continuity, 'e2e-reg'));
+    const regTextarea = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' });
+    await waitFor(() => expect(regTextarea.readOnly).toBe(false));
+
+    editQuestion('Correlated registration question');
+    await screen.findByRole('button', { name: 'Ask allAI' });
+    fireEvent.click(screen.getByRole('button', { name: copy.askSeller }));
+    fireEvent.click(screen.getByRole('button', { name: copy.sellerSignUp }));
+    await waitFor(() => expect(router.push).toHaveBeenCalledExactlyOnceWith(registerHref));
+
+    route(registerHref);
+    regView.rerender(renderMarketplaceSurface(regDoc.continuity, 'e2e-reg-form'));
+    fireEvent.change(await screen.findByLabelText('Email'), { target: { value: 'newbuyer@example.test' } });
+    fireEvent.change(screen.getByLabelText('Password', { exact: true }), { target: { value: 'password-1234' } });
+    fireEvent.change(screen.getByLabelText('Confirm password', { exact: true }), { target: { value: 'password-1234' } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Create account' }));
+    });
+
+    expect(authRequests.map(r => r.url)).toEqual(['/auth/register']);
+    expect(authRequests[0]!.headers).toMatchObject(expectedCorrelation);
+
+    regView.unmount();
+    regServer.disposeAll();
   });
 });

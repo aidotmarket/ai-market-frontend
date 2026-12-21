@@ -1534,6 +1534,9 @@ export function createMarketplaceListingContinuity(
   function dispose() {
     if (disposed) return;
     disposed = true;
+    if (continuities.get(document) === created) {
+      continuities.delete(document);
+    }
     replacementRegistrationHref = undefined;
     liveActivations.clear();
     withdrawBound();
