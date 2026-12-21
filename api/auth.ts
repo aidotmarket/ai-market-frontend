@@ -4,7 +4,9 @@ import { api } from './client';
 import { postSessionMutation } from './session-mutation';
 import {
   clearListingPasswordTwoFactorReturn,
+  isListingContinuityPrecommitRefusal,
   resolveListingPasswordAuthHeaders,
+  retireListingPasswordRegistrationAttempt,
   stageListingPasswordTwoFactorReturn,
 } from '@/lib/continuity/listing-password-auth';
 import { useAuthStore } from '@/store/auth';
@@ -55,9 +57,18 @@ export async function register(data: RegisterRequest): Promise<User> {
   const payload = { ...data, role: data.role ?? 'buyer' };
   const headers = resolveListingPasswordAuthHeaders('register', { anonymous: isAnonymousAuthState() });
   clearListingPasswordTwoFactorReturn();
-  const res = headers
-    ? await api.post<User>('/auth/register', payload, { headers })
-    : await api.post<User>('/auth/register', payload);
+  if (headers) {
+    try {
+      const res = await api.post<User>('/auth/register', payload, { headers });
+      return res.data;
+    } catch (error) {
+      // Only a definite pre-commit continuity refusal (no account created) is retried, exactly once,
+      // as a fresh uncorrelated registration after retiring the stale attempt.
+      if (!isListingContinuityPrecommitRefusal(error)) throw error;
+      retireListingPasswordRegistrationAttempt(headers);
+    }
+  }
+  const res = await api.post<User>('/auth/register', payload);
   return res.data;
 }
 

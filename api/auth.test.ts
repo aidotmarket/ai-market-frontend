@@ -8,6 +8,7 @@ import {
   clearListingPasswordSignupTransition,
   clearListingPasswordTwoFactorReturn,
   LISTING_FLOW_GRANT_HEADER,
+  LISTING_PASSWORD_SIGNUP_TRANSITION,
   LISTING_RETURN_ATTEMPT_HEADER,
   LISTING_RETURN_DESTINATION_HEADER,
   LISTING_RETURN_FLOW_HEADER,
@@ -15,7 +16,7 @@ import {
   stageListingPasswordSignupTransition,
   syncListingPasswordSignupTransition,
 } from '@/lib/continuity/listing-password-auth';
-import { saveListingReturnJournal } from '@/lib/continuity/listing-return-journal';
+import { LISTING_RETURN_JOURNAL, saveListingReturnJournal } from '@/lib/continuity/listing-return-journal';
 import { useAuthStore } from '@/store/auth';
 
 const apiPost = vi.hoisted(() => vi.fn());
@@ -362,5 +363,127 @@ describe('listing password return correlation headers in api/auth', () => {
       { pre_auth_token: 'pre-auth-login-reg', code: '654321' },
       { headers: expectedHeaders },
     );
+  });
+
+  describe('definite pre-commit continuity refusal on correlated registration', () => {
+    const refusal = (status = 403, data: unknown = { error: 'unavailable', code: 'continuity_precommit_refused' }) =>
+      Object.assign(new Error(`Request failed with status code ${status}`), {
+        isAxiosError: true,
+        response: { status, data, statusText: '', headers: {} },
+      });
+    const payload = { email: 'new@example.com', password: 'password123', role: 'buyer' };
+    const slot = `ai-market:continuity:${flowId}`;
+
+    function enable(entry: 'login' | 'register' = 'register') {
+      vi.stubEnv('NEXT_PUBLIC_LISTING_CONTINUITY_ENABLED', 'true');
+      vi.stubEnv('NEXT_PUBLIC_LISTING_PASSWORD_RETURN_ENABLED', 'true');
+      vi.stubEnv('NEXT_PUBLIC_SITE_URL', marketOrigin);
+      vi.stubEnv('NEXT_PUBLIC_API_URL', apiOrigin);
+      seedPreparedAttempt(entry);
+      history.replaceState(null, '', '/register?redirect=%2Flistings%2Falpha');
+    }
+
+    it('retires the stale attempt after an expired-reservation refusal and makes exactly one fresh uncorrelated registration', async () => {
+      enable();
+      const snapshotBefore = sessionStorage.getItem(slot);
+      expect(snapshotBefore).toBeTruthy();
+      apiPost.mockRejectedValueOnce(refusal());
+      apiPost.mockResolvedValueOnce({ data: { id: '00000000-0000-4000-8000-000000000077' } });
+
+      await expect(register({ email: 'new@example.com', password: 'password123' }))
+        .resolves.toMatchObject({ id: '00000000-0000-4000-8000-000000000077' });
+
+      expect(apiPost).toHaveBeenCalledTimes(2);
+      expect(apiPost).toHaveBeenNthCalledWith(1, '/auth/register', payload, { headers: expectedHeaders });
+      // The fresh request uses the original uncorrelated two-argument call shape.
+      expect(apiPost.mock.calls[1]).toEqual(['/auth/register', payload]);
+      // Stale attempt retired tab-locally; the sealed snapshot stays intact.
+      expect(sessionStorage.getItem(LISTING_RETURN_JOURNAL)).toBeNull();
+      expect(sessionStorage.getItem(slot)).toBe(snapshotBefore);
+
+      // Later auth calls from the same tab no longer correlate the retired attempt.
+      history.replaceState(null, '', '/login?redirect=%2Flistings%2Falpha');
+      apiPost.mockResolvedValueOnce({ data: { access_token: 'tok', token_type: 'bearer' } });
+      await login({ email: 'new@example.com', password: 'password123' });
+      expect(apiPost.mock.calls[2]).toEqual(['/auth/login', { email: 'new@example.com', password: 'password123' }]);
+    });
+
+    it('recovers a stuck-pending attempt after an uncertain send without ever replaying the uncertain request', async () => {
+      enable('login');
+      history.replaceState(null, '', '/login?redirect=%2Flistings%2Falpha');
+      expect(stageListingPasswordSignupTransition(destination)).toBe(true);
+      history.replaceState(null, '', '/register?redirect=%2Flistings%2Falpha');
+      syncListingPasswordSignupTransition({ mode: 'promote-open' });
+
+      // 1. Uncertain send (timeout, no response): surfaced as-is, never replayed, attempt untouched.
+      const journalBefore = sessionStorage.getItem(LISTING_RETURN_JOURNAL);
+      const timeout = Object.assign(new Error('timeout of 30000ms exceeded'), { isAxiosError: true, code: 'ECONNABORTED' });
+      apiPost.mockRejectedValueOnce(timeout);
+      await expect(register({ email: 'new@example.com', password: 'password123' })).rejects.toBe(timeout);
+      expect(apiPost).toHaveBeenCalledTimes(1);
+      expect(apiPost).toHaveBeenNthCalledWith(1, '/auth/register', payload, { headers: expectedHeaders });
+      expect(sessionStorage.getItem(LISTING_RETURN_JOURNAL)).toBe(journalBefore);
+      expect(sessionStorage.getItem(LISTING_PASSWORD_SIGNUP_TRANSITION)).not.toBeNull();
+
+      // 2. Network error: also never replayed.
+      const network = Object.assign(new Error('Network Error'), { isAxiosError: true, code: 'ERR_NETWORK' });
+      apiPost.mockRejectedValueOnce(network);
+      await expect(register({ email: 'new@example.com', password: 'password123' })).rejects.toBe(network);
+      expect(apiPost).toHaveBeenCalledTimes(2);
+      expect(sessionStorage.getItem(LISTING_RETURN_JOURNAL)).toBe(journalBefore);
+
+      // 3. User resubmits; the backend refuses because the earlier reservation is stuck pending.
+      apiPost.mockRejectedValueOnce(refusal());
+      apiPost.mockResolvedValueOnce({ data: { id: '00000000-0000-4000-8000-000000000078' } });
+      await expect(register({ email: 'new@example.com', password: 'password123' }))
+        .resolves.toMatchObject({ id: '00000000-0000-4000-8000-000000000078' });
+      expect(apiPost).toHaveBeenCalledTimes(4);
+      expect(apiPost).toHaveBeenNthCalledWith(3, '/auth/register', payload, { headers: expectedHeaders });
+      expect(apiPost.mock.calls[3]).toEqual(['/auth/register', payload]);
+      expect(sessionStorage.getItem(LISTING_RETURN_JOURNAL)).toBeNull();
+      expect(sessionStorage.getItem(LISTING_PASSWORD_SIGNUP_TRANSITION)).toBeNull();
+    });
+
+    it.each([
+      ['ordinary 403 without a code', 403, { error: 'unavailable' }],
+      ['403 with a different code', 403, { error: 'unavailable', code: 'continuity_denied' }],
+      ['403 with a different error', 403, { error: 'forbidden', code: 'continuity_precommit_refused' }],
+      ['403 detail denial', 403, { detail: 'Registration is disabled' }],
+      ['403 non-JSON body', 403, 'continuity_precommit_refused'],
+      ['409 conflict', 409, { detail: 'Email already registered' }],
+      ['422 validation', 422, { detail: [{ msg: 'invalid' }] }],
+      ['500 with the refusal body', 500, { error: 'unavailable', code: 'continuity_precommit_refused' }],
+      ['503 unavailable', 503, { error: 'unavailable' }],
+    ] as const)('never bypasses continuity on %s', async (_name, status, data) => {
+      enable();
+      const journalBefore = sessionStorage.getItem(LISTING_RETURN_JOURNAL);
+      const failure = refusal(status, data);
+      apiPost.mockRejectedValueOnce(failure);
+      await expect(register({ email: 'new@example.com', password: 'password123' })).rejects.toBe(failure);
+      expect(apiPost).toHaveBeenCalledExactlyOnceWith('/auth/register', payload, { headers: expectedHeaders });
+      expect(sessionStorage.getItem(LISTING_RETURN_JOURNAL)).toBe(journalBefore);
+    });
+
+    it('surfaces a failed fresh request without a further retry', async () => {
+      enable();
+      const freshFailure = refusal(500, { detail: 'boom' });
+      apiPost.mockRejectedValueOnce(refusal());
+      apiPost.mockRejectedValueOnce(freshFailure);
+      await expect(register({ email: 'new@example.com', password: 'password123' })).rejects.toBe(freshFailure);
+      expect(apiPost).toHaveBeenCalledTimes(2);
+      expect(apiPost.mock.calls[1]).toEqual(['/auth/register', payload]);
+    });
+
+    it('never retries an uncorrelated registration, even on the refusal body', async () => {
+      vi.stubEnv('NEXT_PUBLIC_LISTING_CONTINUITY_ENABLED', 'true');
+      vi.stubEnv('NEXT_PUBLIC_LISTING_PASSWORD_RETURN_ENABLED', 'true');
+      vi.stubEnv('NEXT_PUBLIC_SITE_URL', marketOrigin);
+      vi.stubEnv('NEXT_PUBLIC_API_URL', apiOrigin);
+      history.replaceState(null, '', '/register');
+      const failure = refusal();
+      apiPost.mockRejectedValueOnce(failure);
+      await expect(register({ email: 'new@example.com', password: 'password123' })).rejects.toBe(failure);
+      expect(apiPost).toHaveBeenCalledExactlyOnceWith('/auth/register', payload);
+    });
   });
 });

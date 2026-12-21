@@ -2719,4 +2719,124 @@ describe('listing-marketplace-continuity return adapter, document owner and flag
     view.unmount();
     server.disposeAll();
   });
+
+  it('retires a refused correlated registration, registers once uncorrelated, and lets the later 201 cause no handoff, key release or source retirement', async () => {
+    const authRequests: Array<{ url: string; headers: Record<string, string> }> = [];
+    const mockAdapter: AxiosAdapter = async config => {
+      const url = config.url ?? '';
+      const json = typeof config.headers?.toJSON === 'function'
+        ? (config.headers.toJSON() as Record<string, unknown>)
+        : (config.headers as Record<string, unknown> ?? {});
+      const headers: Record<string, string> = {};
+      for (const [k, v] of Object.entries(json)) if (typeof v === 'string') headers[k.toLowerCase()] = v;
+      authRequests.push({ url, headers });
+      const correlated = Object.keys(headers).some(k => k.startsWith('x-listing-'));
+      if (url === '/auth/register' && correlated) {
+        // Companion BE contract: definite pre-commit refusal (reservation expired / stuck pending), no account created.
+        throw Object.assign(new Error('Request failed with status code 403'), {
+          isAxiosError: true,
+          config,
+          response: {
+            data: { error: 'unavailable', code: 'continuity_precommit_refused' },
+            status: 403,
+            statusText: 'Forbidden',
+            headers: {},
+            config,
+          },
+        });
+      }
+      if (url === '/auth/register') {
+        return {
+          data: { id: buyerA, email: 'newbuyer@example.test', email_verified_at: null },
+          status: 201,
+          statusText: 'Created',
+          headers: {},
+          config,
+        };
+      }
+      if (url === '/auth/login') {
+        return { data: { access_token: makeJwt(buyerA), token_type: 'bearer' }, status: 200, statusText: 'OK', headers: {}, config };
+      }
+      if (url === '/auth/me') {
+        return {
+          data: { id: buyerA, email: 'newbuyer@example.test', email_verified_at: '2026-12-21T10:00:00Z' },
+          status: 200,
+          statusText: 'OK',
+          headers: {},
+          config,
+        };
+      }
+      throw new Error(`Unexpected Axios request: ${url}`);
+    };
+    api.defaults.adapter = mockAdapter;
+    vi.stubEnv('NEXT_PUBLIC_LISTING_CONTINUITY_ENABLED', 'true');
+    vi.stubEnv('NEXT_PUBLIC_LISTING_PASSWORD_RETURN_ENABLED', 'true');
+    vi.stubEnv('NEXT_PUBLIC_SITE_URL', marketOrigin);
+    vi.stubEnv('NEXT_PUBLIC_API_URL', apiOrigin);
+
+    const server = createServerHarness();
+    const doc = server.makeDocumentContinuity();
+    const view = render(renderMarketplaceSurface(doc.continuity, 'refused-reg'));
+    const textarea = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' });
+    await waitFor(() => expect(textarea.readOnly).toBe(false));
+    editQuestion('Question kept across a refused registration');
+    await screen.findByRole('button', { name: 'Ask allAI' });
+    fireEvent.click(screen.getByRole('button', { name: copy.askSeller }));
+    fireEvent.click(screen.getByRole('button', { name: copy.sellerSignUp }));
+    await waitFor(() => expect(router.push).toHaveBeenCalledExactlyOnceWith(registerHref));
+    const slot = `ai-market:continuity:${flowId}`;
+    const snapshotBefore = sessionStorage.getItem(slot);
+    expect(snapshotBefore).toBeTruthy();
+    expect(sessionStorage.getItem(LISTING_RETURN_JOURNAL)).toBeTruthy();
+
+    route(registerHref);
+    view.rerender(renderMarketplaceSurface(doc.continuity, 'refused-reg-form'));
+    fireEvent.change(await screen.findByLabelText('Email'), { target: { value: 'newbuyer@example.test' } });
+    fireEvent.change(screen.getByLabelText('Password', { exact: true }), { target: { value: 'password-1234' } });
+    fireEvent.change(screen.getByLabelText('Confirm password', { exact: true }), { target: { value: 'password-1234' } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Create account' }));
+    });
+    await waitFor(() => expect(authRequests.map(r => r.url)).toEqual(['/auth/register', '/auth/register']));
+    expect(authRequests[0]!.headers).toMatchObject({
+      [LISTING_RETURN_ATTEMPT_HEADER.toLowerCase()]: attemptId,
+      [LISTING_FLOW_GRANT_HEADER.toLowerCase()]: credential,
+    });
+    expect(Object.keys(authRequests[1]!.headers).some(k => k.startsWith('x-listing-'))).toBe(false);
+    expect(screen.queryByText('Registration failed.')).toBeNull();
+    // Stale attempt retired in this tab; the rightful snapshot is untouched.
+    expect(sessionStorage.getItem(LISTING_RETURN_JOURNAL)).toBeNull();
+    expect(sessionStorage.getItem(slot)).toBe(snapshotBefore);
+
+    // Later sign-in for the newly created account sends no continuity correlation.
+    route(loginHref);
+    await authApi.login({ email: 'newbuyer@example.test', password: 'password-1234' });
+    expect(authRequests.at(-1)!.url).toBe('/auth/login');
+    expect(Object.keys(authRequests.at(-1)!.headers).some(k => k.startsWith('x-listing-'))).toBe(false);
+
+    // Returning signed in to the listing never hands off, releases a key or retires the source of the old attempt.
+    await act(async () => { setAuth(buyerA, true); });
+    route(destination);
+    view.rerender(renderMarketplaceSurface(doc.continuity, 'refused-reg-returned'));
+    const completion = await doc.continuity.returnAdapter.reconcile(
+      { document, pathname: destination },
+      new AbortController().signal,
+    );
+    expect(completion.status).not.toBe('completed');
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 50)); });
+    const forbidden = [
+      LISTING_RETURN_HANDOFF_PATH,
+      LISTING_RETURN_RECONCILE_PATH,
+      LISTING_RETURN_RESTORE_PATH,
+      LISTING_RETURN_ADVANCE_PATH,
+      LISTING_FLOW_REVOKE_PATH,
+    ];
+    expect(server.calls.filter(c => forbidden.includes(c.path))).toEqual([]);
+    expect(server.isAnonymousSourceRetired()).toBe(false);
+    expect(server.isFlowRevoked()).toBe(false);
+    expect(writes.createInquiry).not.toHaveBeenCalled();
+
+    view.unmount();
+    server.disposeAll();
+  });
 });

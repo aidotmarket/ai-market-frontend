@@ -333,6 +333,51 @@ export function resolveListingPasswordAuthHeaders(
   }
 }
 
+/** Companion backend code: returned only with 403 when the correlated registration was refused before any account was created. */
+export const LISTING_CONTINUITY_PRECOMMIT_REFUSED = 'continuity_precommit_refused';
+
+/**
+ * True only for the definite pre-commit continuity refusal: HTTP 403 with JSON
+ * {"error":"unavailable","code":"continuity_precommit_refused"}. Timeouts, network errors, 5xx,
+ * other 403 bodies and every ordinary denial are not refusals and must never be retried.
+ */
+export function isListingContinuityPrecommitRefusal(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null || !('response' in error)) return false;
+  const response = (error as { response?: unknown }).response;
+  if (typeof response !== 'object' || response === null) return false;
+  const { status, data } = response as { status?: unknown; data?: unknown };
+  if (status !== 403 || typeof data !== 'object' || data === null || Array.isArray(data)) return false;
+  const body = data as Record<string, unknown>;
+  return body.error === 'unavailable' && body.code === LISTING_CONTINUITY_PRECOMMIT_REFUSED;
+}
+
+/**
+ * Retires the exact prepared attempt whose correlated registration the backend definitively refused
+ * before commit. Tab-local only: the sealed snapshot and the server source stay intact (no revoke call),
+ * so a later fresh attempt can still start, while the stale attempt can no longer correlate, hand off,
+ * or release a key.
+ */
+export function retireListingPasswordRegistrationAttempt(headers: ListingReturnAuthHeaders): void {
+  clearListingPasswordTwoFactorReturn();
+  if (typeof window === 'undefined') return;
+  try {
+    const storage = window.sessionStorage;
+    clearListingPasswordSignupTransition(storage);
+    const discovery = readListingDiscovery(storage.getItem(LISTING_TAB_FENCE));
+    if (!discovery) return;
+    const loaded = loadListingReturnJournal(storage, discovery, true);
+    if (loaded.status !== 'found' || loaded.record.phase !== 'prepared') return;
+    const { scope } = loaded.record;
+    if (scope.flowId !== headers[LISTING_RETURN_FLOW_HEADER]
+      || scope.resourceId !== headers[LISTING_RETURN_LISTING_HEADER]
+      || scope.destination !== headers[LISTING_RETURN_DESTINATION_HEADER]
+      || loaded.record.receipt.attemptId !== headers[LISTING_RETURN_ATTEMPT_HEADER]) return;
+    retireListingReturnJournal(storage, discovery, loaded.raw);
+  } catch {
+    // The uncorrelated retry carries no continuity headers whether or not tab storage is writable.
+  }
+}
+
 type RevokedLedger = {
   version: 1;
   flows: string[];
