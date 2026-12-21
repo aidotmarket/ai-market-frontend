@@ -2178,9 +2178,19 @@ describe('listing-marketplace-continuity return adapter, document owner and flag
         expect(replacementAdvanceCalls[1]!.recover).toBeUndefined();
       }
 
-      // Replacement rotated writer epoch to 2, fencing any late prior-epoch event from doc1.
-      expect(server.getWriterEpoch()).toBe(2);
+      // Settling the inherited event is readback only: the replacement acquires a writer epoch solely when
+      // a mutation needs it. Only the rapid case still has a sealed revision ahead of the server after settlement.
+      expect(server.getWriterEpoch()).toBe(boundary === 'rapid-multi-edit-while-ack-in-flight' ? 2 : 1);
       expect(server.getAcceptedEditRevision()).toBe(expectedRestoredRevision);
+
+      // Subsequent explicitly initiated edit in the replacement document acquires (or keeps) epoch 2 and chains cleanly.
+      editQuestion(`Subsequent explicit edit (${boundary})`);
+      await waitFor(() => expect(server.getAcceptedEditRevision()).toBe(expectedRestoredRevision + 1));
+      expect(currentQuestion()).toBe(`Subsequent explicit edit (${boundary})`);
+      expect(writes.createInquiry).not.toHaveBeenCalled();
+      expect(server.getWriterEpoch()).toBe(2);
+
+      // The rotated epoch fences any late prior-epoch event from doc1.
       const staleStragglerRes = await server.fetcher(apiOrigin + LISTING_RETURN_ADVANCE_PATH, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -2198,12 +2208,6 @@ describe('listing-marketplace-continuity return adapter, document owner and flag
         }),
       });
       expect(await staleStragglerRes.json()).toMatchObject({ status: 'stale' });
-
-      // Subsequent explicitly initiated edit in the replacement document chains cleanly under epoch 2.
-      editQuestion(`Subsequent explicit edit (${boundary})`);
-      await waitFor(() => expect(server.getAcceptedEditRevision()).toBe(expectedRestoredRevision + 1));
-      expect(currentQuestion()).toBe(`Subsequent explicit edit (${boundary})`);
-      expect(writes.createInquiry).not.toHaveBeenCalled();
 
       view.unmount();
       server.disposeAll();

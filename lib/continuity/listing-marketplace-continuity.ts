@@ -114,6 +114,10 @@ type LiveActivation = Readonly<{
   epoch: number;
 }>;
 
+type WriterReadiness =
+  | Readonly<{ live: LiveActivation; state: WriterRecord }>
+  | Readonly<{ live: undefined; state: WriterRecord }>;
+
 type ActivationRecoveryOptions = Readonly<{
   accessToken?: string;
   attemptId?: string;
@@ -490,8 +494,57 @@ export function createMarketplaceListingContinuity(
     if (currentLive && !state.pendingDocument) {
       return { live: currentLive, state };
     }
+    const settled = await settleReplacementWriter(flowSelector, credential, state, signal, recovery);
+    if (!settled) return;
+    return await acquireReplacementWriter(flowSelector, credential, settled.state, signal, recovery);
+  }
 
-    // Replacement document: resolve any uncertain pre-reload document or edit transition via recover=true first.
+  /**
+   * Settles the writer journal without acquiring a writer epoch whenever no mutation is required.
+   * A document that inherited an outstanding event (reload or passive clone) reads back and settles
+   * that exact event, leaving the server epoch and the original writer's activation untouched.
+   * A new epoch is acquired only when the settled server state is still behind the local target or
+   * the journal cannot be settled without fencing an unsealed event.
+   */
+  async function settleWriterForReadback(
+    flowSelector: ListingFlowSelector,
+    credential: string,
+    signal: AbortSignal,
+    recovery?: ActivationRecoveryOptions,
+  ): Promise<WriterReadiness | undefined> {
+    if (signal.aborted || disposed || !capable || !win) return;
+    const state = readWriterState(flowSelector.flowId);
+    if (!state) return;
+    const currentLive = liveActivations.get(flowSelector.flowId);
+    if (currentLive && !state.pendingDocument) {
+      return { live: currentLive, state };
+    }
+    const settled = await settleReplacementWriter(flowSelector, credential, state, signal, recovery);
+    if (!settled) return;
+    if (settled.confirmed && !settled.state.pendingDocument && !settled.state.pendingEdit
+      && recovery?.targetRevision !== undefined && settled.state.acceptedRevision >= recovery.targetRevision) {
+      return { live: undefined, state: settled.state };
+    }
+    return await acquireReplacementWriter(flowSelector, credential, settled.state, signal, recovery);
+  }
+
+  /**
+   * Resolves an uncertain pre-replacement document or edit transition via recover=true and same-event
+   * replay of the journaled event. Never mints a new document activation; `confirmed` reports whether the
+   * server confirmed an inherited journal transition during this settlement.
+   */
+  async function settleReplacementWriter(
+    flowSelector: ListingFlowSelector,
+    credential: string,
+    initial: WriterRecord,
+    signal: AbortSignal,
+    recovery?: ActivationRecoveryOptions,
+  ): Promise<{ state: WriterRecord; confirmed: boolean } | undefined> {
+    if (signal.aborted || disposed || !capable || !win) return;
+    const accessToken = recovery?.accessToken;
+    let state = initial;
+    const confirmed = Boolean(state.pendingDocument || state.pendingEdit);
+
     if (state.pendingDocument) {
       const pendingDoc = state.pendingDocument;
       const probeDoc = await deliverListingCheckpointDocument(
@@ -669,6 +722,20 @@ export function createMarketplaceListingContinuity(
       }
     }
 
+    return { state, confirmed };
+  }
+
+  async function acquireReplacementWriter(
+    flowSelector: ListingFlowSelector,
+    credential: string,
+    settled: WriterRecord,
+    signal: AbortSignal,
+    recovery?: ActivationRecoveryOptions,
+  ): Promise<{ live: LiveActivation; state: WriterRecord } | undefined> {
+    if (signal.aborted || disposed || !capable || !win) return;
+    const accessToken = recovery?.accessToken;
+    const { flowId } = flowSelector;
+    let state = settled;
     const replacementActivationId = win.crypto.randomUUID();
     const pendingReplacement: PendingDocumentRecord = {
       compareEpoch: state.epoch,
@@ -768,14 +835,19 @@ export function createMarketplaceListingContinuity(
           return existing.acceptedRevision;
         }
 
-        const ready = await ensureLiveWriterActivation(flowSelector, grant.credential, isInitial, signal, {
+        const activationOptions: ActivationRecoveryOptions = {
           startedAt: grant.startedAt,
           expiresAt: grant.expiresAt,
           targetRevision,
-        });
+        };
+        const ready: WriterReadiness | undefined = isInitial
+          ? await ensureLiveWriterActivation(flowSelector, grant.credential, true, signal, activationOptions)
+          : await settleWriterForReadback(flowSelector, grant.credential, signal, activationOptions);
         if (!ready) return;
         let { state } = ready;
         const { live } = ready;
+        // Settled readback of an already-applied event: no mutation is needed, so no writer epoch is acquired.
+        if (!live) return state.acceptedRevision >= targetRevision ? state.acceptedRevision : undefined;
 
         if (state.pendingEdit) {
           if (state.pendingEdit.bound) return;
@@ -1094,12 +1166,18 @@ export function createMarketplaceListingContinuity(
     }
   }
 
-  function recordAcceptedLocalBoundSeal(session: ActiveBoundSession) {
-    if (!win || disposed || activeBound !== session) return;
+  /**
+   * Records durable recovery evidence for a just-written bound envelope. Returns false only when evidence
+   * is required but could not be made durable, in which case the caller must refuse the acceptance.
+   */
+  function recordAcceptedLocalBoundSeal(session: ActiveBoundSession): boolean {
+    if (!win || disposed || activeBound !== session) return false;
     const localRevision = readLocalBoundRevision(session, true);
-    if (localRevision === undefined || localRevision <= session.lastRevision) return;
+    if (localRevision === undefined) return false;
+    if (localRevision <= session.lastRevision) return true;
     const state = readWriterState(session.scope.flowId);
-    if (!state || localRevision <= state.acceptedRevision) return;
+    if (!state) return false;
+    if (localRevision <= state.acceptedRevision) return true;
 
     const live = liveActivations.get(session.scope.flowId);
     if (!state.pendingDocument && !state.pendingEdit
@@ -1115,20 +1193,20 @@ export function createMarketplaceListingContinuity(
         previousRevision: state.acceptedRevision,
         nextRevision: localRevision,
       });
-      writeWriterState({
+      return writeWriterState({
         ...state,
         pendingEdit: nextPending,
         pendingBoundRevision: localRevision,
       });
-      return;
     }
 
     if ((state.pendingBoundRevision ?? 0) < localRevision) {
-      writeWriterState({
+      return writeWriterState({
         ...state,
         pendingBoundRevision: localRevision,
       });
     }
+    return true;
   }
 
   async function dispatchBoundAdvanceEvent(
@@ -1198,7 +1276,7 @@ export function createMarketplaceListingContinuity(
           ? AbortSignal.any([session.abortController.signal, callerSignal])
           : session.abortController.signal;
 
-        const ready = await ensureLiveWriterActivation(flowSelector, session.credential, false, signal, {
+        const ready = await settleWriterForReadback(flowSelector, session.credential, signal, {
           accessToken: token,
           attemptId: session.attemptId,
           startedAt: session.grant.startedAt,
@@ -1216,6 +1294,8 @@ export function createMarketplaceListingContinuity(
             minimumRevision: Math.max(session.grant.minimumRevision, state.acceptedRevision),
           });
         }
+        // Settled readback without a writer epoch: re-evaluate; a later local seal acquires ownership then.
+        if (!live) continue;
 
         if (state.pendingEdit) {
           const pending = state.pendingEdit;
@@ -1313,7 +1393,7 @@ export function createMarketplaceListingContinuity(
       const token = getToken();
       if (!token) return;
 
-      const ready = await ensureLiveWriterActivation(flowSelector, credential, false, signal, {
+      const ready = await settleWriterForReadback(flowSelector, credential, signal, {
         accessToken: token,
         attemptId: selection.attemptId,
         startedAt: grant.startedAt,
@@ -1327,7 +1407,7 @@ export function createMarketplaceListingContinuity(
       if (state.acceptedRevision < serverFloor || targetRevision < state.acceptedRevision) return;
 
       if (targetRevision > state.acceptedRevision) {
-        if (state.acceptedEventId === null) return;
+        if (state.acceptedEventId === null || !live) return;
         const nextPending: PendingEditRecord = Object.freeze({
           bound: true,
           attemptId: selection.attemptId,
@@ -1462,9 +1542,21 @@ export function createMarketplaceListingContinuity(
       getItem: name => win!.sessionStorage.getItem(name),
       removeItem: name => win!.sessionStorage.removeItem(name),
       setItem(name, value) {
+        if (name !== slotName) {
+          win!.sessionStorage.setItem(name, value);
+          return;
+        }
+        const previous = win!.sessionStorage.getItem(name);
         win!.sessionStorage.setItem(name, value);
-        if (name !== slotName) return;
-        recordAcceptedLocalBoundSeal(session);
+        if (!recordAcceptedLocalBoundSeal(session)) {
+          // Without durable recovery evidence the edit must not be reported accepted:
+          // restore the previous recoverable envelope and fail the checkpoint write.
+          try {
+            if (previous === null) win!.sessionStorage.removeItem(name);
+            else win!.sessionStorage.setItem(name, previous);
+          } catch { /* The checkpoint write still fails below. */ }
+          throw new Error('Listing writer journal unavailable');
+        }
         scheduleBoundSync(session);
       },
     };
