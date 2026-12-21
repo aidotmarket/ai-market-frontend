@@ -5,12 +5,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { openCheckpoint } from './checkpoint';
 import { encodeListingDiscovery, LISTING_TAB_FENCE } from './listing-admission-discovery';
 import {
+  clearListingPasswordSignupTransition,
   clearListingPasswordTwoFactorReturn,
   exactListingAuthRedirect,
   isListingContinuityEnabled,
   isListingFlowRevoked,
   isListingPasswordReturnEnabled,
   LISTING_FLOW_GRANT_HEADER,
+  LISTING_PASSWORD_SIGNUP_TRANSITION,
   LISTING_RETURN_ATTEMPT_HEADER,
   LISTING_RETURN_DESTINATION_HEADER,
   LISTING_RETURN_FLOW_HEADER,
@@ -20,7 +22,9 @@ import {
   readListingContinuityDeployment,
   resolveListingPasswordAuthHeaders,
   revokeListingTabContinuity,
+  stageListingPasswordSignupTransition,
   stageListingPasswordTwoFactorReturn,
+  syncListingPasswordSignupTransition,
 } from './listing-password-auth';
 import { LISTING_RETURN_JOURNAL, saveListingReturnJournal } from './listing-return-journal';
 
@@ -145,12 +149,14 @@ beforeEach(() => {
   sessionStorage.clear();
   localStorage.clear();
   clearListingPasswordTwoFactorReturn();
+  clearListingPasswordSignupTransition();
   history.replaceState(null, '', '/');
   isolateContinuityEnv();
 });
 
 afterEach(() => {
   clearListingPasswordTwoFactorReturn();
+  clearListingPasswordSignupTransition();
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
 });
@@ -299,12 +305,59 @@ describe('listing-password-auth flags, deployment isolation and revocation', () 
     expect(resolveListingPasswordAuthHeaders('login')).toBeUndefined();
   });
 
+  it('carries X-Listing-Return-* headers across an authorized login -> signup -> 2FA transition and clears on detour or revocation', () => {
+    enablePasswordReturnEnv();
+    seedPreparedReturn('login');
+
+    const expectedHeaders = {
+      [LISTING_FLOW_GRANT_HEADER]: credential,
+      [LISTING_RETURN_FLOW_HEADER]: flowId,
+      [LISTING_RETURN_LISTING_HEADER]: listingId,
+      [LISTING_RETURN_DESTINATION_HEADER]: destination,
+      [LISTING_RETURN_ATTEMPT_HEADER]: attemptId,
+    };
+
+    // Start on /login?redirect=%2Flistings%2Falpha and follow the authorized Sign up transition.
+    history.replaceState(null, '', '/login?redirect=%2Flistings%2Falpha');
+    expect(stageListingPasswordSignupTransition(destination)).toBe(true);
+    // Still 'expected' before /register opens -> /register headers not active unless promoted on /register.
+    syncListingPasswordSignupTransition({ mode: 'keep-expected' });
+    expect(sessionStorage.getItem(LISTING_PASSWORD_SIGNUP_TRANSITION)).toBeTruthy();
+
+    history.replaceState(null, '', '/register?redirect=%2Flistings%2Falpha');
+    expect(resolveListingPasswordAuthHeaders('register')).toBeUndefined();
+    syncListingPasswordSignupTransition({ mode: 'promote-open' });
+    expect(resolveListingPasswordAuthHeaders('register')).toEqual(expectedHeaders);
+
+    // Replacement /register document preserves already-open signup transition on matching redirect.
+    syncListingPasswordSignupTransition({ mode: 'keep-open' });
+    expect(resolveListingPasswordAuthHeaders('register')).toEqual(expectedHeaders);
+
+    // Returning to /login for post-verification sign-in + 2FA clears /register transition while keeping same attempt on login + 2FA.
+    history.replaceState(null, '', '/login?redirect=%2Flistings%2Falpha');
+    syncListingPasswordSignupTransition({ mode: 'clear' });
+    expect(sessionStorage.getItem(LISTING_PASSWORD_SIGNUP_TRANSITION)).toBeNull();
+    expect(resolveListingPasswordAuthHeaders('login')).toEqual(expectedHeaders);
+    stageListingPasswordTwoFactorReturn('pre-auth-after-signup', expectedHeaders);
+    expect(resolveListingPasswordAuthHeaders('2fa/verify', { preAuthToken: 'pre-auth-after-signup' })).toEqual(expectedHeaders);
+
+    // Changed redirect on /register immediately clears signup transition.
+    expect(stageListingPasswordSignupTransition(destination)).toBe(true);
+    history.replaceState(null, '', '/register?redirect=%2Flistings%2Fbeta');
+    syncListingPasswordSignupTransition({ mode: 'promote-open' });
+    expect(sessionStorage.getItem(LISTING_PASSWORD_SIGNUP_TRANSITION)).toBeNull();
+    history.replaceState(null, '', '/register?redirect=%2Flistings%2Falpha');
+    expect(resolveListingPasswordAuthHeaders('register')).toBeUndefined();
+  });
+
   it('revokes tab continuity by clearing sealed envelope, writer journal and return journal while recording tombstones', () => {
     const { scope } = seedPreparedReturn('register');
     sessionStorage.setItem(LISTING_WRITER_JOURNAL, JSON.stringify({ version: 1, flowId }));
+    sessionStorage.setItem(LISTING_PASSWORD_SIGNUP_TRANSITION, JSON.stringify({ version: 1, flowId }));
     expect(sessionStorage.getItem(`ai-market:continuity:${flowId}`)).toBeTruthy();
     expect(sessionStorage.getItem(LISTING_RETURN_JOURNAL)).toBeTruthy();
     expect(sessionStorage.getItem(LISTING_WRITER_JOURNAL)).toBeTruthy();
+    expect(sessionStorage.getItem(LISTING_PASSWORD_SIGNUP_TRANSITION)).toBeTruthy();
     expect(isListingFlowRevoked(sessionStorage, scope)).toBe(false);
 
     revokeListingTabContinuity(sessionStorage);
@@ -313,6 +366,7 @@ describe('listing-password-auth flags, deployment isolation and revocation', () 
     expect(sessionStorage.getItem(`ai-market:continuity:${flowId}`)).toBeNull();
     expect(sessionStorage.getItem(LISTING_RETURN_JOURNAL)).toBeNull();
     expect(sessionStorage.getItem(LISTING_WRITER_JOURNAL)).toBeNull();
+    expect(sessionStorage.getItem(LISTING_PASSWORD_SIGNUP_TRANSITION)).toBeNull();
     const ledger = sessionStorage.getItem(LISTING_REVOKED_FLOWS)!;
     expect(ledger).toBeTruthy();
     expect(ledger).not.toContain(credential);

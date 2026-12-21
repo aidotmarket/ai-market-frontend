@@ -10,6 +10,7 @@ import type { ListingClockBounds } from './listing-server-clock';
 
 export const LISTING_REVOKED_FLOWS = 'ai-market:listing-revoked:v1';
 export const LISTING_WRITER_JOURNAL = 'ai-market:listing-writer:v1';
+export const LISTING_PASSWORD_SIGNUP_TRANSITION = 'ai-market:listing-password-signup:v1';
 
 export const LISTING_FLOW_GRANT_HEADER = 'X-Listing-Flow-Grant';
 export const LISTING_RETURN_FLOW_HEADER = 'X-Listing-Return-Flow';
@@ -110,6 +111,168 @@ export function stageListingPasswordTwoFactorReturn(
   });
 }
 
+type SignupTransitionRecord = Readonly<{
+  version: 1;
+  flowId: string;
+  listingId: string;
+  destination: string;
+  attemptId: string;
+  phase: 'expected' | 'open';
+}>;
+
+function readSignupTransition(storage: Pick<Storage, 'getItem'>): SignupTransitionRecord | undefined {
+  try {
+    const raw = storage.getItem(LISTING_PASSWORD_SIGNUP_TRANSITION);
+    if (!raw || raw.length > 4096) return;
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== 'object' || parsed === null) return;
+    const rec = parsed as Record<string, unknown>;
+    if (Object.keys(rec).length !== 6
+      || rec.version !== 1
+      || typeof rec.flowId !== 'string' || !uuid4.test(rec.flowId)
+      || typeof rec.listingId !== 'string' || !canonicalUUID.test(rec.listingId)
+      || typeof rec.destination !== 'string' || !rec.destination || /[?#]/.test(rec.destination)
+      || validateListingRedirect(rec.destination) !== rec.destination
+      || typeof rec.attemptId !== 'string' || !hex64.test(rec.attemptId)
+      || (rec.phase !== 'expected' && rec.phase !== 'open')) {
+      return;
+    }
+    return {
+      version: 1,
+      flowId: rec.flowId,
+      listingId: rec.listingId,
+      destination: rec.destination,
+      attemptId: rec.attemptId,
+      phase: rec.phase,
+    };
+  } catch {
+    return;
+  }
+}
+
+export function clearListingPasswordSignupTransition(
+  storage?: Pick<Storage, 'removeItem'>,
+): void {
+  try {
+    const target = storage ?? (typeof window !== 'undefined' ? window.sessionStorage : undefined);
+    target?.removeItem(LISTING_PASSWORD_SIGNUP_TRANSITION);
+  } catch {
+    // Callers fail closed when transition state is unreadable or absent.
+  }
+}
+
+export function stageListingPasswordSignupTransition(destination: string | null): boolean {
+  if (!isListingPasswordReturnEnabled() || !destination || /[?#]/.test(destination)
+    || validateListingRedirect(destination) !== destination) return false;
+  const deployment = readListingContinuityDeployment();
+  if (!deployment || typeof window === 'undefined' || typeof document === 'undefined'
+    || document.visibilityState !== 'visible') return false;
+  const loc = window.location;
+  if (!loc || loc.origin !== deployment.marketplaceOrigin || loc.pathname !== '/login'
+    || !exactListingAuthRedirect(loc, destination)) return false;
+  try {
+    const storage = window.sessionStorage;
+    if (!storage || typeof storage.getItem !== 'function' || typeof storage.setItem !== 'function') return false;
+    const discovery = readListingDiscovery(storage.getItem(LISTING_TAB_FENCE));
+    if (!discovery || isListingFlowRevoked(storage, discovery.scope)) return false;
+    const loaded = loadListingReturnJournal(storage, discovery, true);
+    if (loaded.status !== 'found' || loaded.record.phase !== 'prepared'
+      || !scopeMatches(loaded.record.scope, discovery.scope)) return false;
+    const journal = loaded.record;
+    if (journal.operation.entry !== 'login' || journal.scope.destination !== destination) return false;
+    const { flowId, resourceId } = journal.scope;
+    const { attemptId } = journal.receipt;
+    if (!uuid4.test(flowId) || !canonicalUUID.test(resourceId) || !hex64.test(attemptId)) return false;
+    const encoded = JSON.stringify({
+      version: 1,
+      flowId,
+      listingId: resourceId,
+      destination,
+      attemptId,
+      phase: 'expected',
+    } satisfies SignupTransitionRecord);
+    storage.setItem(LISTING_PASSWORD_SIGNUP_TRANSITION, encoded);
+    return storage.getItem(LISTING_PASSWORD_SIGNUP_TRANSITION) === encoded;
+  } catch {
+    return false;
+  }
+}
+
+export function syncListingPasswordSignupTransition(options: {
+  mode: 'promote-open' | 'keep-open' | 'keep-expected' | 'clear';
+}): void {
+  if (!isListingPasswordReturnEnabled()) return;
+  if (typeof window === 'undefined') return;
+  if (options.mode === 'clear') {
+    clearListingPasswordSignupTransition();
+    return;
+  }
+  try {
+    const storage = window.sessionStorage;
+    if (!storage || typeof storage.getItem !== 'function') return;
+    const existing = readSignupTransition(storage);
+    if (!existing) return;
+    const deployment = readListingContinuityDeployment();
+    const loc = window.location;
+    const discovery = readListingDiscovery(storage.getItem(LISTING_TAB_FENCE));
+    if (!deployment || !loc || loc.origin !== deployment.marketplaceOrigin
+      || !discovery || isListingFlowRevoked(storage, discovery.scope)) {
+      clearListingPasswordSignupTransition(storage);
+      return;
+    }
+    const loaded = loadListingReturnJournal(storage, discovery, true);
+    if (loaded.status !== 'found' || loaded.record.phase !== 'prepared'
+      || !scopeMatches(loaded.record.scope, discovery.scope)
+      || loaded.record.operation.entry !== 'login'
+      || loaded.record.scope.flowId !== existing.flowId
+      || loaded.record.scope.resourceId !== existing.listingId
+      || loaded.record.scope.destination !== existing.destination
+      || loaded.record.receipt.attemptId !== existing.attemptId
+      || !exactListingAuthRedirect(loc, existing.destination)) {
+      clearListingPasswordSignupTransition(storage);
+      return;
+    }
+    if (options.mode === 'keep-expected') {
+      if (loc.pathname !== '/login' || existing.phase !== 'expected') {
+        clearListingPasswordSignupTransition(storage);
+      }
+      return;
+    }
+    if (loc.pathname !== '/register') {
+      clearListingPasswordSignupTransition(storage);
+      return;
+    }
+    if (options.mode === 'keep-open') {
+      if (existing.phase !== 'open') {
+        clearListingPasswordSignupTransition(storage);
+      }
+      return;
+    }
+    if (existing.phase === 'expected') {
+      const promoted = JSON.stringify({ ...existing, phase: 'open' } satisfies SignupTransitionRecord);
+      storage.setItem(LISTING_PASSWORD_SIGNUP_TRANSITION, promoted);
+    }
+  } catch {
+    clearListingPasswordSignupTransition();
+  }
+}
+
+export function isListingPasswordSignupTransitionOpen(
+  storage: Pick<Storage, 'getItem'>,
+  scope: Pick<ListingScope, 'flowId' | 'resourceId' | 'destination'>,
+  attemptId: string,
+): boolean {
+  const existing = readSignupTransition(storage);
+  return Boolean(
+    existing
+      && existing.phase === 'open'
+      && existing.flowId === scope.flowId
+      && existing.listingId === scope.resourceId
+      && existing.destination === scope.destination
+      && existing.attemptId === attemptId,
+  );
+}
+
 export function resolveListingPasswordAuthHeaders(
   route: ListingPasswordAuthRoute,
   options: { preAuthToken?: string; anonymous?: boolean } = {},
@@ -143,7 +306,11 @@ export function resolveListingPasswordAuthHeaders(
     const { attemptId } = journal.receipt;
     if (!destination || /[?#]/.test(destination) || validateListingRedirect(destination) !== destination
       || !exactListingAuthRedirect(loc, destination)) return;
-    if (route === 'register' && journal.operation.entry !== 'register') return;
+    if (route === 'register') {
+      const loginToRegisterAuthorized = journal.operation.entry === 'login'
+        && isListingPasswordSignupTransitionOpen(storage, journal.scope, attemptId);
+      if (journal.operation.entry !== 'register' && !loginToRegisterAuthorized) return;
+    }
     if (route === 'login' && journal.operation.entry !== 'login' && journal.operation.entry !== 'register') return;
     if (!uuid4.test(flowId) || !canonicalUUID.test(resourceId) || !hex64.test(attemptId)) return;
     if (route === '2fa/verify' && stagedPasswordTwoFactor && (
@@ -225,6 +392,7 @@ export function revokeListingTabContinuity(
   storage: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>,
 ): void {
   clearListingPasswordTwoFactorReturn();
+  clearListingPasswordSignupTransition(storage);
   try {
     storage.removeItem(LISTING_WRITER_JOURNAL);
   } catch { /* Storage unavailability still leaves the in-memory revocation fence active. */ }

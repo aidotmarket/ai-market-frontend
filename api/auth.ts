@@ -54,6 +54,7 @@ export async function login(data: LoginRequest): Promise<LoginResult> {
 export async function register(data: RegisterRequest): Promise<User> {
   const payload = { ...data, role: data.role ?? 'buyer' };
   const headers = resolveListingPasswordAuthHeaders('register', { anonymous: isAnonymousAuthState() });
+  clearListingPasswordTwoFactorReturn();
   const res = headers
     ? await api.post<User>('/auth/register', payload, { headers })
     : await api.post<User>('/auth/register', payload);

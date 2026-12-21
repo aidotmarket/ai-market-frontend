@@ -24,6 +24,7 @@ import {
   type MarketplaceListingContinuity,
 } from './listing-marketplace-continuity';
 import {
+  clearListingPasswordSignupTransition,
   clearListingPasswordTwoFactorReturn,
   DEFAULT_LISTING_CLOCK_BOUNDS,
   LISTING_FLOW_GRANT_HEADER,
@@ -652,6 +653,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   vi.unstubAllEnvs();
   clearListingPasswordTwoFactorReturn();
+  clearListingPasswordSignupTransition();
   api.defaults.adapter = originalApiAdapter;
   sessionStorage.clear();
   localStorage.clear();
@@ -669,6 +671,7 @@ afterEach(() => {
   cleanup();
   peekMarketplaceListingContinuity(document)?.dispose();
   clearListingPasswordTwoFactorReturn();
+  clearListingPasswordSignupTransition();
   api.defaults.adapter = originalApiAdapter;
   if (originalLocks) Object.defineProperty(navigator, 'locks', originalLocks);
   else Reflect.deleteProperty(navigator, 'locks');
@@ -1771,5 +1774,226 @@ describe('listing-marketplace-continuity return adapter, document owner and flag
 
     regView.unmount();
     regServer.disposeAll();
+  });
+
+  it('correlates login -> Sign up link -> registration -> independent verified sign-in and 2FA within the original attempt while refusing wrong accounts', async () => {
+    const authRequests: Array<{ url: string; headers: Record<string, string> }> = [];
+    let registeredCorrelatedAccount: string | null = null;
+
+    const recordHeaders = (config: InternalAxiosRequestConfig): Record<string, string> => {
+      const json = typeof config.headers?.toJSON === 'function'
+        ? (config.headers.toJSON() as Record<string, unknown>)
+        : (config.headers as Record<string, unknown> ?? {});
+      const out: Record<string, string> = {};
+      for (const [k, v] of Object.entries(json)) {
+        if (typeof v === 'string') out[k.toLowerCase()] = v;
+      }
+      return out;
+    };
+
+    const expectedCorrelation = {
+      [LISTING_FLOW_GRANT_HEADER.toLowerCase()]: credential,
+      [LISTING_RETURN_FLOW_HEADER.toLowerCase()]: flowId,
+      [LISTING_RETURN_LISTING_HEADER.toLowerCase()]: listingId,
+      [LISTING_RETURN_DESTINATION_HEADER.toLowerCase()]: destination,
+      [LISTING_RETURN_ATTEMPT_HEADER.toLowerCase()]: attemptId,
+    };
+
+    api.defaults.adapter = async config => {
+      const url = config.url ?? '';
+      const headers = recordHeaders(config);
+      authRequests.push({ url, headers });
+      if (url === '/auth/register') {
+        if (headers[LISTING_RETURN_ATTEMPT_HEADER.toLowerCase()] === attemptId) {
+          registeredCorrelatedAccount = buyerA;
+        }
+        return {
+          data: { id: buyerA, email: 'switched-buyer@example.test', email_verified_at: null },
+          status: 201,
+          statusText: 'Created',
+          headers: {},
+          config,
+        };
+      }
+      if (url === '/auth/login') {
+        return {
+          data: { requires_2fa: true, pre_auth_token: 'pre-auth-from-signup', expires_in: 300 },
+          status: 200,
+          statusText: 'OK',
+          headers: {},
+          config,
+        };
+      }
+      if (url === '/auth/2fa/verify') {
+        return {
+          data: { access_token: makeJwt(buyerA), token_type: 'bearer' },
+          status: 200,
+          statusText: 'OK',
+          headers: {},
+          config,
+        };
+      }
+      if (url === '/auth/me') {
+        return {
+          data: { id: buyerA, email: 'switched-buyer@example.test', email_verified_at: '2026-12-21T10:00:00Z' },
+          status: 200,
+          statusText: 'OK',
+          headers: {},
+          config,
+        };
+      }
+      throw new Error(`Unexpected Axios request: ${url}`);
+    };
+
+    vi.stubEnv('NEXT_PUBLIC_LISTING_CONTINUITY_ENABLED', 'true');
+    vi.stubEnv('NEXT_PUBLIC_LISTING_PASSWORD_RETURN_ENABLED', 'true');
+    vi.stubEnv('NEXT_PUBLIC_SITE_URL', marketOrigin);
+    vi.stubEnv('NEXT_PUBLIC_API_URL', apiOrigin);
+
+    // Part A: Start via listing Sign in -> follow actual Sign up link -> register -> verify & sign in independently.
+    const serverA = createServerHarness();
+    const docA = serverA.makeDocumentContinuity();
+    let viewA = render(renderMarketplaceSurface(docA.continuity, 'login-to-signup-a'));
+    const textareaA = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' });
+    await waitFor(() => expect(textareaA.readOnly).toBe(false));
+
+    editQuestion('Login-to-signup correlated question?');
+    await screen.findByRole('button', { name: 'Ask allAI' });
+    fireEvent.click(screen.getByRole('button', { name: copy.askSeller }));
+    fireEvent.click(screen.getByRole('button', { name: copy.sellerSignIn }));
+    await waitFor(() => expect(router.push).toHaveBeenCalledExactlyOnceWith(loginHref));
+
+    route(loginHref);
+    viewA.rerender(renderMarketplaceSurface(docA.continuity, 'on-login-a'));
+    const signupLink = await screen.findByRole('link', { name: 'Sign up' });
+    fireEvent.click(signupLink);
+    expect(router.link).toHaveBeenLastCalledWith(registerHref);
+
+    route(registerHref);
+    viewA.rerender(renderMarketplaceSurface(docA.continuity, 'on-register-a'));
+    fireEvent.change(await screen.findByLabelText('Email'), { target: { value: 'switched-buyer@example.test' } });
+    fireEvent.change(screen.getByLabelText('Password', { exact: true }), { target: { value: 'password-1234' } });
+    fireEvent.change(screen.getByLabelText('Confirm password', { exact: true }), { target: { value: 'password-1234' } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Create account' }));
+    });
+
+    expect(authRequests.map(r => r.url)).toEqual(['/auth/register']);
+    expect(authRequests[0]!.headers).toMatchObject(expectedCorrelation);
+    expect(registeredCorrelatedAccount).toBe(buyerA);
+    expect(screen.getByText(/We sent a verification link/)).toBeTruthy();
+
+    // Server correlates the attempt exclusively to registeredCorrelatedAccount (buyerA).
+    serverA.setHandoff({
+      accountId: registeredCorrelatedAccount!,
+      method: 'verified-email-sign-in',
+      registrationReplacement: true,
+    });
+
+    // Wrong verified account (buyerB) signing in independently is refused with zero disclosure or navigation.
+    const wrongAccountDoc = serverA.makeDocumentContinuity();
+    viewA.unmount();
+    docA.continuity.dispose();
+    advanceAuthSessionOwner(false);
+    setAuth(buyerB, true);
+    viewA = render(renderMarketplaceSurface(wrongAccountDoc.continuity, 'wrong-account-reg'));
+    await waitFor(() =>
+      expect(serverA.calls.some(c => c.path === LISTING_RETURN_HANDOFF_PATH)).toBe(true),
+    );
+    expect(router.replace).not.toHaveBeenCalled();
+    expect(serverA.calls.some(c => c.path === LISTING_RETURN_RESTORE_PATH)).toBe(false);
+    expect(screen.queryByRole('list', { name: 'Private listing Q&A' })).toBeNull();
+    viewA.unmount();
+    wrongAccountDoc.continuity.dispose();
+
+    // Expected verified account (buyerA) signing in independently recovers the original attempt disarmed.
+    advanceAuthSessionOwner(false);
+    setAuth(buyerA, true);
+    const expectedAccountDoc = serverA.makeDocumentContinuity();
+    viewA = render(renderMarketplaceSurface(expectedAccountDoc.continuity, 'expected-account-reg'));
+    await waitFor(() => expect(router.replace).toHaveBeenCalledExactlyOnceWith(destination));
+    route(destination);
+    await act(async () => {
+      viewA.rerender(renderMarketplaceSurface(expectedAccountDoc.continuity, 'landed-expected-a'));
+    });
+    await waitFor(() => expect(currentQuestion()).toBe('Login-to-signup correlated question?'));
+    expect(screen.getByText(copy.sellerDraft)).toBeTruthy();
+    expect(writes.createInquiry).not.toHaveBeenCalled();
+    viewA.unmount();
+    serverA.disposeAll();
+
+    // Part B: Login -> Sign up link -> register -> sign in link -> login -> 2FA carries same attempt headers throughout.
+    authRequests.length = 0;
+    router.push.mockClear();
+    router.replace.mockClear();
+    router.link.mockClear();
+    sessionStorage.clear();
+    localStorage.clear();
+    setAuth(null);
+    route(destination);
+
+    const serverB = createServerHarness();
+    serverB.setHandoff({ accountId: buyerA, method: 'password-2fa' });
+    const docB = serverB.makeDocumentContinuity();
+    const viewB = render(renderMarketplaceSurface(docB.continuity, 'login-to-signup-2fa'));
+    const textareaB = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' });
+    await waitFor(() => expect(textareaB.readOnly).toBe(false));
+
+    editQuestion('Login -> register -> login -> 2FA question');
+    await screen.findByRole('button', { name: 'Ask allAI' });
+    fireEvent.click(screen.getByRole('button', { name: copy.askSeller }));
+    fireEvent.click(screen.getByRole('button', { name: copy.sellerSignIn }));
+    await waitFor(() => expect(router.push).toHaveBeenCalledExactlyOnceWith(loginHref));
+
+    route(loginHref);
+    viewB.rerender(renderMarketplaceSurface(docB.continuity, 'on-login-b1'));
+    fireEvent.click(await screen.findByRole('link', { name: 'Sign up' }));
+    expect(router.link).toHaveBeenLastCalledWith(registerHref);
+
+    route(registerHref);
+    viewB.rerender(renderMarketplaceSurface(docB.continuity, 'on-register-b'));
+    fireEvent.change(await screen.findByLabelText('Email'), { target: { value: 'switched-buyer@example.test' } });
+    fireEvent.change(screen.getByLabelText('Password', { exact: true }), { target: { value: 'password-1234' } });
+    fireEvent.change(screen.getByLabelText('Confirm password', { exact: true }), { target: { value: 'password-1234' } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Create account' }));
+    });
+
+    // Follow RegisterForm's post-registration "sign in" link back to /login and complete password + 2FA.
+    fireEvent.click(screen.getByRole('link', { name: 'sign in' }));
+    expect(router.link).toHaveBeenLastCalledWith(loginHref);
+    route(loginHref);
+    viewB.rerender(renderMarketplaceSurface(docB.continuity, 'on-login-b2'));
+
+    fireEvent.change(await screen.findByLabelText('Email'), { target: { value: 'switched-buyer@example.test' } });
+    fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'password-1234' } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Log in' }));
+    });
+
+    fireEvent.change(await screen.findByLabelText('Verification code'), { target: { value: '654321' } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Verify and continue' }));
+    });
+    await waitFor(() => expect(router.replace).toHaveBeenCalledWith(destination));
+
+    expect(authRequests.map(r => r.url)).toEqual([
+      '/auth/register',
+      '/auth/login',
+      '/auth/2fa/verify',
+      '/auth/me',
+    ]);
+    expect(authRequests[0]!.headers).toMatchObject(expectedCorrelation);
+    expect(authRequests[1]!.headers).toMatchObject(expectedCorrelation);
+    expect(authRequests[2]!.headers).toMatchObject(expectedCorrelation);
+    expect(Object.keys(authRequests[3]!.headers).some(k => k.startsWith('x-listing-'))).toBe(false);
+
+    route(destination);
+    viewB.rerender(renderMarketplaceSurface(docB.continuity, 'landed-2fa-b'));
+    await waitFor(() => expect(currentQuestion()).toBe('Login -> register -> login -> 2FA question'));
+    expect(writes.createInquiry).not.toHaveBeenCalled();
+
+    viewB.unmount();
+    serverB.disposeAll();
   });
 });

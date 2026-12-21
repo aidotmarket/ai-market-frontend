@@ -5,12 +5,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { openCheckpoint } from '@/lib/continuity/checkpoint';
 import { encodeListingDiscovery, LISTING_TAB_FENCE } from '@/lib/continuity/listing-admission-discovery';
 import {
+  clearListingPasswordSignupTransition,
   clearListingPasswordTwoFactorReturn,
   LISTING_FLOW_GRANT_HEADER,
   LISTING_RETURN_ATTEMPT_HEADER,
   LISTING_RETURN_DESTINATION_HEADER,
   LISTING_RETURN_FLOW_HEADER,
   LISTING_RETURN_LISTING_HEADER,
+  stageListingPasswordSignupTransition,
+  syncListingPasswordSignupTransition,
 } from '@/lib/continuity/listing-password-auth';
 import { saveListingReturnJournal } from '@/lib/continuity/listing-return-journal';
 import { useAuthStore } from '@/store/auth';
@@ -118,6 +121,7 @@ beforeEach(() => {
   sessionStorage.clear();
   localStorage.clear();
   clearListingPasswordTwoFactorReturn();
+  clearListingPasswordSignupTransition();
   history.replaceState(null, '', '/');
   useAuthStore.setState({
     user: null,
@@ -136,6 +140,7 @@ beforeEach(() => {
 
 afterEach(() => {
   clearListingPasswordTwoFactorReturn();
+  clearListingPasswordSignupTransition();
   vi.unstubAllEnvs();
 });
 
@@ -311,5 +316,51 @@ describe('listing password return correlation headers in api/auth', () => {
       state: 's',
       nonce: 'n',
     });
+  });
+
+  it('carries identical X-Listing-Return-* headers for the same login-entry attempt across login -> registration -> login -> 2FA', async () => {
+    vi.stubEnv('NEXT_PUBLIC_LISTING_CONTINUITY_ENABLED', 'true');
+    vi.stubEnv('NEXT_PUBLIC_LISTING_PASSWORD_RETURN_ENABLED', 'true');
+    vi.stubEnv('NEXT_PUBLIC_SITE_URL', marketOrigin);
+    vi.stubEnv('NEXT_PUBLIC_API_URL', apiOrigin);
+    seedPreparedAttempt('login');
+
+    // 1. Visitor lands on /login?redirect=%2Flistings%2Falpha and clicks Sign up to /register?redirect=%2Flistings%2Falpha.
+    history.replaceState(null, '', '/login?redirect=%2Flistings%2Falpha');
+    expect(stageListingPasswordSignupTransition(destination)).toBe(true);
+    history.replaceState(null, '', '/register?redirect=%2Flistings%2Falpha');
+    syncListingPasswordSignupTransition({ mode: 'promote-open' });
+
+    apiPost.mockResolvedValueOnce({ data: { id: '00000000-0000-4000-8000-000000000088' } });
+    await register({ email: 'switched@example.com', password: 'password123' });
+    expect(apiPost).toHaveBeenNthCalledWith(
+      1,
+      '/auth/register',
+      { email: 'switched@example.com', password: 'password123', role: 'buyer' },
+      { headers: expectedHeaders },
+    );
+
+    // 2. After separate verification, visitor follows sign-in back to /login?redirect=%2Flistings%2Falpha and completes password + 2FA.
+    history.replaceState(null, '', '/login?redirect=%2Flistings%2Falpha');
+    syncListingPasswordSignupTransition({ mode: 'clear' });
+    apiPost.mockResolvedValueOnce({
+      data: { requires_2fa: true, pre_auth_token: 'pre-auth-login-reg', expires_in: 300 },
+    });
+    await login({ email: 'switched@example.com', password: 'password123' });
+    expect(apiPost).toHaveBeenNthCalledWith(
+      2,
+      '/auth/login',
+      { email: 'switched@example.com', password: 'password123' },
+      { headers: expectedHeaders },
+    );
+
+    apiPost.mockResolvedValueOnce({ data: { access_token: 'tok-final', token_type: 'bearer' } });
+    await verify2FALogin('pre-auth-login-reg', '654321');
+    expect(apiPost).toHaveBeenNthCalledWith(
+      3,
+      '/auth/2fa/verify',
+      { pre_auth_token: 'pre-auth-login-reg', code: '654321' },
+      { headers: expectedHeaders },
+    );
   });
 });
