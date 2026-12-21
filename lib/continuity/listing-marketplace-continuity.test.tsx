@@ -23,10 +23,15 @@ import {
 } from './listing-marketplace-continuity';
 import { DEFAULT_LISTING_CLOCK_BOUNDS, LISTING_REVOKED_FLOWS } from './listing-password-auth';
 import {
+  LISTING_CHECKPOINT_DOCUMENT_PATH,
+  LISTING_CHECKPOINT_EDIT_PATH,
+  LISTING_CHECKPOINT_NAVIGATION_PATH,
+  LISTING_FLOW_REVOKE_PATH,
   LISTING_RETURN_ADVANCE_PATH,
   LISTING_RETURN_HANDOFF_PATH,
   LISTING_RETURN_RECONCILE_PATH,
   LISTING_RETURN_RESTORE_PATH,
+  LISTING_RETURN_STREAM_PATH,
   type ListingPasswordMethod,
 } from './listing-password-http';
 import { LISTING_RETURN_JOURNAL } from './listing-return-journal';
@@ -141,6 +146,24 @@ function createServerHarness() {
     'event: done\ndata: {"outcome":"answer"}\n\n',
   ].join('');
   let preparedRevision = 0;
+  let anonymousSourceRetired = false;
+  let flowRevoked = false;
+  let writerEpoch = 0;
+  let activeActivationId: string | null = null;
+  let acceptedEditEventId: string | null = null;
+  let acceptedEditRevision = 0;
+  let acceptedNavigationAttemptId: string | null = null;
+  let acceptedNavigationRevision = 0;
+  const docBindings = new Map<string, number>();
+  const editRecords = new Map<string, {
+    bound: boolean;
+    activationId: string;
+    epoch: number;
+    previousEventId: string | null;
+    previousRevision: number;
+    nextRevision: number;
+  }>();
+  const pendingFailures = new Map<string, Array<'network' | 403 | 500 | Promise<Response>>>();
   const calls: Array<{ path: string; body?: unknown; headers?: HeadersInit }> = [];
   const scope = {
     kind: 'listing' as const,
@@ -172,17 +195,32 @@ function createServerHarness() {
     const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
     calls.push({ path, body, headers: init?.headers });
 
+    const injected = pendingFailures.get(path);
+    if (injected && injected.length > 0) {
+      const nextFault = injected.shift()!;
+      if (nextFault === 'network') throw new Error(`Synthetic lost reply on ${path}`);
+      if (typeof nextFault === 'number') {
+        return jsonNoStore(path, { error: 'unavailable' }, nextFault);
+      }
+      return await nextFault;
+    }
+
     if (returnEndpointsStatus !== 'mounted' && [
       LISTING_RETURN_HANDOFF_PATH,
       LISTING_RETURN_RECONCILE_PATH,
       LISTING_RETURN_RESTORE_PATH,
       LISTING_RETURN_ADVANCE_PATH,
+      LISTING_RETURN_STREAM_PATH,
     ].includes(path)) {
       return jsonNoStore(
         path,
         returnEndpointsStatus === 404 ? { detail: 'Not Found' } : { error: 'unavailable' },
         returnEndpointsStatus,
       );
+    }
+
+    if (flowRevoked && path !== '/listing-continuity/clock' && path !== LISTING_FLOW_REVOKE_PATH) {
+      return jsonNoStore(path, { error: 'unavailable' }, 403);
     }
 
     switch (path) {
@@ -205,7 +243,127 @@ function createServerHarness() {
           },
           key: keyBytes(),
         });
+      case LISTING_FLOW_REVOKE_PATH:
+        flowRevoked = true;
+        anonymousSourceRetired = true;
+        return jsonNoStore(path, null, 204);
+      case LISTING_CHECKPOINT_DOCUMENT_PATH: {
+        const docReq = body as { epoch: number; activationId: string | null; recover?: boolean };
+        const docKey = `${docReq.epoch}:${docReq.activationId ?? ''}`;
+        if (writerEpoch === docReq.epoch + 1 && activeActivationId === docReq.activationId && docBindings.has(docKey)) {
+          return jsonNoStore(path, { status: 'applied', epoch: writerEpoch, serverTime: serverTime() });
+        }
+        if (writerEpoch !== docReq.epoch) {
+          return jsonNoStore(path, { status: 'stale', serverTime: serverTime() });
+        }
+        if (docReq.recover === true) {
+          return jsonNoStore(path, { status: 'pending', serverTime: serverTime() });
+        }
+        writerEpoch += 1;
+        activeActivationId = docReq.activationId;
+        docBindings.set(docKey, writerEpoch);
+        if (!boundAccountId) {
+          acceptedNavigationAttemptId = null;
+        }
+        return jsonNoStore(path, { status: 'applied', epoch: writerEpoch, serverTime: serverTime() });
+      }
+      case LISTING_CHECKPOINT_EDIT_PATH: {
+        if (anonymousSourceRetired) return jsonNoStore(path, { error: 'unavailable' }, 403);
+        const editReq = body as {
+          eventId: string;
+          activationId: string;
+          epoch: number;
+          previousEventId: string | null;
+          previousRevision: number;
+          nextRevision: number;
+          recover?: boolean;
+        };
+        if (editReq.epoch !== writerEpoch || editReq.activationId !== activeActivationId) {
+          return jsonNoStore(path, { status: 'stale', serverTime: serverTime() });
+        }
+        const existing = editRecords.get(editReq.eventId);
+        if (existing) {
+          if (existing.bound
+            || existing.activationId !== editReq.activationId
+            || existing.epoch !== editReq.epoch
+            || existing.previousEventId !== editReq.previousEventId
+            || existing.previousRevision !== editReq.previousRevision
+            || existing.nextRevision !== editReq.nextRevision) {
+            return jsonNoStore(path, { error: 'unavailable' }, 403);
+          }
+          if (acceptedEditEventId === editReq.eventId && acceptedEditRevision === editReq.nextRevision) {
+            return jsonNoStore(path, {
+              status: 'applied',
+              acceptedRevision: editReq.nextRevision,
+              epoch: editReq.epoch,
+              serverTime: serverTime(),
+            });
+          }
+        }
+        if (editReq.previousRevision !== acceptedEditRevision || editReq.previousEventId !== acceptedEditEventId) {
+          return jsonNoStore(path, { status: 'stale', serverTime: serverTime() });
+        }
+        if (editReq.recover === true) {
+          return jsonNoStore(path, { status: 'pending', serverTime: serverTime() });
+        }
+        editRecords.set(editReq.eventId, {
+          bound: false,
+          activationId: editReq.activationId,
+          epoch: editReq.epoch,
+          previousEventId: editReq.previousEventId,
+          previousRevision: editReq.previousRevision,
+          nextRevision: editReq.nextRevision,
+        });
+        acceptedEditEventId = editReq.eventId;
+        acceptedEditRevision = editReq.nextRevision;
+        minimumRevision = Math.max(minimumRevision, editReq.nextRevision);
+        acceptedNavigationAttemptId = null;
+        return jsonNoStore(path, {
+          status: 'applied',
+          acceptedRevision: editReq.nextRevision,
+          epoch: editReq.epoch,
+          serverTime: serverTime(),
+        });
+      }
+      case LISTING_CHECKPOINT_NAVIGATION_PATH: {
+        if (anonymousSourceRetired) return jsonNoStore(path, { error: 'unavailable' }, 403);
+        const navReq = body as ListingReturnOperation & {
+          activationId: string;
+          epoch: number;
+          acceptedEventId: string;
+          recover?: boolean;
+        };
+        if (navReq.epoch !== writerEpoch
+          || navReq.activationId !== activeActivationId
+          || navReq.acceptedEventId !== acceptedEditEventId
+          || navReq.revision !== preparedRevision
+          || acceptedEditRevision !== preparedRevision) {
+          return jsonNoStore(path, { status: 'stale', serverTime: serverTime() });
+        }
+        if (acceptedNavigationAttemptId === attemptId && acceptedNavigationRevision === navReq.revision) {
+          return jsonNoStore(path, {
+            status: 'applied',
+            attemptId,
+            acceptedRevision: navReq.revision,
+            epoch: navReq.epoch,
+            serverTime: serverTime(),
+          });
+        }
+        if (navReq.recover === true) {
+          return jsonNoStore(path, { status: 'pending', serverTime: serverTime() });
+        }
+        acceptedNavigationAttemptId = attemptId;
+        acceptedNavigationRevision = navReq.revision;
+        return jsonNoStore(path, {
+          status: 'applied',
+          attemptId,
+          acceptedRevision: navReq.revision,
+          epoch: navReq.epoch,
+          serverTime: serverTime(),
+        });
+      }
       case '/listing-continuity/revalidate':
+        if (anonymousSourceRetired) return jsonNoStore(path, { error: 'unavailable' }, 403);
         return jsonNoStore(path, {
           authorization: {
             status: 'active',
@@ -220,6 +378,7 @@ function createServerHarness() {
           serverTime: serverTime(),
         });
       case '/listing-continuity/restore':
+        if (anonymousSourceRetired) return jsonNoStore(path, { error: 'unavailable' }, 403);
         return jsonNoStore(path, {
           operation: 'restore',
           authorization: {
@@ -236,6 +395,7 @@ function createServerHarness() {
           key: keyBytes(),
         });
       case '/listing-continuity/stream':
+        if (anonymousSourceRetired) return jsonNoStore(path, { error: 'unavailable' }, 403);
         if (pendingStream) {
           const held = pendingStream;
           pendingStream = undefined;
@@ -243,16 +403,23 @@ function createServerHarness() {
         }
         return sseResponse(path, nextStreamEvents);
       case '/listing-continuity/return/prepare': {
+        if (anonymousSourceRetired) return jsonNoStore(path, { error: 'unavailable' }, 403);
         const op = body as ListingReturnOperation;
         preparedRevision = op.revision;
         minimumRevision = Math.max(minimumRevision, op.revision);
+        acceptedNavigationAttemptId = null;
         return jsonNoStore(path, { attemptId, expiresAt: expiresAt - 5_000 });
       }
       case '/listing-continuity/return/cancel':
+        acceptedNavigationAttemptId = null;
         return jsonNoStore(path, { attemptId, expiresAt: expiresAt - 5_000 });
       case LISTING_RETURN_HANDOFF_PATH:
       case LISTING_RETURN_RECONCILE_PATH:
+        if (acceptedNavigationAttemptId !== attemptId || acceptedNavigationRevision !== preparedRevision) {
+          return jsonNoStore(path, { status: 'pending', serverTime: serverTime() });
+        }
         boundAccountId = handoffAccountId;
+        anonymousSourceRetired = true;
         return jsonNoStore(path, {
           status: 'completed',
           attemptId,
@@ -281,10 +448,76 @@ function createServerHarness() {
           ...(readbackRevision !== undefined && { readbackRevision }),
         });
       case LISTING_RETURN_ADVANCE_PATH: {
-        const advance = body as { nextRevision: number };
+        const advance = body as {
+          flowId?: string;
+          listingId?: string;
+          destination?: string;
+          attemptId?: string;
+          eventId?: string;
+          activationId?: string;
+          epoch?: number;
+          previousEventId?: string;
+          previousRevision?: number;
+          nextRevision?: number;
+          recover?: boolean;
+        };
+        if (!advance.eventId || !advance.activationId || typeof advance.epoch !== 'number'
+          || !advance.previousEventId || typeof advance.previousRevision !== 'number'
+          || typeof advance.nextRevision !== 'number') {
+          return jsonNoStore(path, { error: 'unavailable' }, 403);
+        }
+        if (advance.epoch !== writerEpoch || advance.activationId !== activeActivationId) {
+          return jsonNoStore(path, { status: 'stale', serverTime: serverTime() });
+        }
+        const existing = editRecords.get(advance.eventId);
+        if (existing) {
+          if (!existing.bound
+            || existing.activationId !== advance.activationId
+            || existing.epoch !== advance.epoch
+            || existing.previousEventId !== advance.previousEventId
+            || existing.previousRevision !== advance.previousRevision
+            || existing.nextRevision !== advance.nextRevision) {
+            return jsonNoStore(path, { error: 'unavailable' }, 403);
+          }
+          if (acceptedEditEventId === advance.eventId && acceptedEditRevision === advance.nextRevision) {
+            return jsonNoStore(path, {
+              status: 'applied',
+              acceptedRevision: advance.nextRevision,
+              epoch: advance.epoch,
+              serverTime: serverTime(),
+            });
+          }
+        }
+        if (advance.previousRevision !== acceptedEditRevision || advance.previousEventId !== acceptedEditEventId) {
+          return jsonNoStore(path, { status: 'stale', serverTime: serverTime() });
+        }
+        if (advance.recover === true) {
+          return jsonNoStore(path, { status: 'pending', serverTime: serverTime() });
+        }
+        editRecords.set(advance.eventId, {
+          bound: true,
+          activationId: advance.activationId,
+          epoch: advance.epoch,
+          previousEventId: advance.previousEventId,
+          previousRevision: advance.previousRevision,
+          nextRevision: advance.nextRevision,
+        });
+        acceptedEditEventId = advance.eventId;
+        acceptedEditRevision = advance.nextRevision;
         minimumRevision = Math.max(minimumRevision, advance.nextRevision);
-        return jsonNoStore(path, null, 204);
+        if (minimumRevision > preparedRevision) {
+          readbackRevision = minimumRevision;
+        }
+        return jsonNoStore(path, {
+          status: 'applied',
+          acceptedRevision: advance.nextRevision,
+          epoch: advance.epoch,
+          serverTime: serverTime(),
+        });
       }
+      case LISTING_RETURN_STREAM_PATH:
+        // Matches BE listing_checkpoint_delivery.py:1321 while bound stream is held.
+        return jsonNoStore(path, { error: 'unavailable' }, 403);
       default:
         return jsonNoStore(path, { detail: 'Not Found' }, 404);
     }
@@ -350,6 +583,14 @@ function createServerHarness() {
     setReturnEndpointsStatus: (status: 'mounted' | 404 | 403) => { returnEndpointsStatus = status; },
     setMinimumRevision: (rev: number) => { minimumRevision = rev; },
     setReadbackRevision: (rev: number | undefined) => { readbackRevision = rev; },
+    injectFailure: (path: string, fault: 'network' | 403 | 500 | Promise<Response>) => {
+      const list = pendingFailures.get(path) ?? [];
+      list.push(fault);
+      pendingFailures.set(path, list);
+    },
+    isAnonymousSourceRetired: () => anonymousSourceRetired,
+    isFlowRevoked: () => flowRevoked,
+    getAcceptedEditRevision: () => acceptedEditRevision,
   };
 }
 
@@ -508,6 +749,8 @@ describe('listing-marketplace-continuity return adapter, document owner and flag
       '/listing-continuity/visit',
       '/listing-continuity/checkpoint',
       '/listing-continuity/revalidate',
+      LISTING_CHECKPOINT_DOCUMENT_PATH,
+      LISTING_CHECKPOINT_EDIT_PATH,
     ]);
     peekMarketplaceListingContinuity(document)?.dispose();
   });

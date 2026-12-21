@@ -23,8 +23,32 @@ type ReturnAuthority = (origin: Origin, scope: ListingScope, action: 'prepare' |
 export type ListingNavigationResolution = 'applied' | 'stale' | 'never-sent' | 'pending' | 'unknown' | 'denied' | undefined;
 type ResolveNavigation = (origin: Origin, scope: ListingScope, operation: ListingReturnJournal['operation'],
   signal: AbortSignal) => Promise<ListingNavigationResolution>;
+export type ListingAnonymousCheckpointReservation = Readonly<{
+  attemptId: string | null;
+  canceled: boolean;
+}>;
+export type ListingAnonymousCheckpointWriter = {
+  hasLivePendingWork?: (flowId: string) => boolean;
+  deliverAcceptedEdit: (
+    origin: Origin,
+    grant: ListingInitialGrant,
+    targetRevision: number,
+    isInitial: boolean,
+    reservation: ListingAnonymousCheckpointReservation | undefined,
+    signal: AbortSignal,
+  ) => Promise<number | undefined>;
+  deliverAcceptedNavigation: (
+    origin: Origin,
+    fence: ListingReadbackFence,
+    credential: string,
+    operation: ListingReturnJournal['operation'],
+    receipt: ListingReturnReceipt,
+    signal: AbortSignal,
+  ) => Promise<boolean>;
+};
 type MarketplaceOwner = Required<Pick<ListingAdmissionProvider, 'bindResource'>> & {
   resolveNavigation: ResolveNavigation;
+  checkpointWriter?: ListingAnonymousCheckpointWriter;
 };
 type Launch = (receipt: ListingReturnReceipt, current: () => boolean) => void;
 type Stream = ListingAdmission['streamQuestion'];
@@ -197,6 +221,9 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
   let deadline = 0;
   let confirmedCutoff = false;
   let minimumRevision = 0;
+  let lastAcknowledgedRevision = 0;
+  let editSyncChain: Promise<void> = Promise.resolve();
+  let activeTurnHold: Promise<void> | undefined;
   let latestTime = 0;
   let clockFailed = false;
   let request: AbortController | undefined;
@@ -440,9 +467,89 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
     return !!currentGrant(expected, grant);
   }
 
+  function currentReservationPredecessor(): ListingAnonymousCheckpointReservation | undefined {
+    if (!returnRecord) return { attemptId: null, canceled: false };
+    if (returnRecord.phase === 'canceled') return { attemptId: returnRecord.receipt.attemptId, canceled: true };
+    if (returnRecord.phase === 'prepared') return { attemptId: returnRecord.receipt.attemptId, canceled: false };
+  }
+
+  function readLocalAnonymousRevision(expected: Origin, grant: ListingInitialGrant, material: Uint8Array): number | undefined {
+    const opened = openCheckpoint({
+      scope: grant.scope,
+      storage: win!.sessionStorage,
+      authorization: () => publishedGrant(expected, grant) ?? { status: 'unavailable' },
+      authorizationTime: () => time(false) ?? time(),
+    }, 'restore', grant.credential, material);
+    if (opened.status !== 'ready') return;
+    try {
+      const read = opened.checkpoint.read();
+      if (read.status === 'active' && read.snapshot.kind === 'listing' && read.snapshot.accountId === null) {
+        return read.snapshot.revision;
+      }
+    } finally {
+      opened.checkpoint.release();
+    }
+  }
+
+  function enqueueAnonymousEditSync(
+    expected: Origin,
+    grant: ListingInitialGrant,
+    material: Uint8Array,
+    publication: AbortController | undefined,
+    requiredRevision?: number,
+    callerSignal?: AbortSignal,
+  ): Promise<boolean> {
+    const checkpointWriter = marketplaceOwner?.checkpointWriter;
+    if (!checkpointWriter) return Promise.resolve(true);
+    let settled = false;
+    const task = editSyncChain.then(async () => {
+      if (activeTurnHold) {
+        await activeTurnHold.catch(() => undefined);
+      }
+      if (!publication || request !== publication || stopped || confirmedCutoff || !isVisible()
+        || !bindingIsCurrent(expected) || callerSignal?.aborted) return;
+      const targetRevision = requiredRevision ?? readLocalAnonymousRevision(expected, grant, material);
+      if (targetRevision === undefined || targetRevision < 1) return;
+      const signals = callerSignal ? [publication.signal, callerSignal] : [publication.signal];
+      const combinedSignal = AbortSignal.any(signals);
+      const accepted = await checkpointWriter.deliverAcceptedEdit(
+        expected,
+        grant,
+        targetRevision,
+        false,
+        currentReservationPredecessor(),
+        combinedSignal,
+      );
+      if (accepted === undefined || accepted < targetRevision || request !== publication || stopped || confirmedCutoff) return;
+      lastAcknowledgedRevision = Math.max(lastAcknowledgedRevision, accepted);
+      minimumRevision = Math.max(minimumRevision, accepted);
+      if (decision && decision.credential === grant.credential && scopeMatches(decision.scope, grant.scope)
+        && decision.minimumRevision < minimumRevision) {
+        decision = Object.freeze({ ...decision, minimumRevision });
+      }
+      settled = true;
+    }).catch(() => undefined);
+    editSyncChain = task;
+    return task.then(() => settled);
+  }
+
   function admissionFor(expected: Origin, grant: ListingInitialGrant, material: Uint8Array): ListingAdmission {
     // Capture this publication. A suspended/older object can never regain authority.
     const publication = request;
+    const slotName = `ai-market:continuity:${grant.scope.flowId}`;
+    const checkpointStorage = marketplaceOwner?.checkpointWriter ? {
+      getItem: (name: string) => win!.sessionStorage.getItem(name),
+      removeItem: (name: string) => win!.sessionStorage.removeItem(name),
+      setItem(name: string, value: string) {
+        win!.sessionStorage.setItem(name, value);
+        if (name !== slotName || !sealed) return;
+        queueMicrotask(() => {
+          if (request === publication && sealed && !stopped) {
+            void enqueueAnonymousEditSync(expected, grant, material, publication);
+          }
+        });
+      },
+    } : win!.sessionStorage;
     const canceled = returnRecord?.phase === 'canceled' ? returnRecord : undefined;
     const currentCancellation = () => canceled && request === publication && returnRecord === canceled && journalPermitsReadback();
     const effectiveCutoff = (checkpointDeadline: number) => Number.isSafeInteger(checkpointDeadline)
@@ -492,7 +599,7 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
       } : undefined,
       options: {
         scope: grant.scope,
-        storage: win!.sessionStorage,
+        storage: checkpointStorage,
         now: () => time(!qualifiedClock) ?? latestTime,
         authorizationTime() {
           if (confirmedCutoff || !isVisible()) return;
@@ -512,20 +619,69 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
         },
       },
       async streamQuestion(question, locale, signal) {
-        const active = journalPermitsReadback() && request === publication && currentGrant(expected, grant);
+        let active = journalPermitsReadback() && request === publication && currentGrant(expected, grant);
         if (!active || signal.aborted || !publication) throw new Error('Listing Q&A unavailable');
         const fenced = AbortSignal.any([signal, publication.signal]);
+        if (marketplaceOwner?.checkpointWriter) {
+          const synced = await enqueueAnonymousEditSync(expected, grant, material, publication, undefined, fenced);
+          active = journalPermitsReadback() && request === publication && currentGrant(expected, grant);
+          if (!synced || !active || fenced.aborted) throw new Error('Listing Q&A unavailable');
+        }
+        let releaseTurnHold!: () => void;
+        const turnHold = new Promise<void>(resolve => { releaseTurnHold = resolve; });
+        if (marketplaceOwner?.checkpointWriter) activeTurnHold = turnHold;
         let response: Awaited<ReturnType<Stream>>;
         try {
           response = await deps.stream(expected, active, question, locale, fenced);
         } catch {
+          releaseTurnHold();
+          if (activeTurnHold === turnHold) activeTurnHold = undefined;
           throw new Error('Listing Q&A unavailable');
         }
         if (fenced.aborted || !journalPermitsReadback() || request !== publication || !currentGrant(expected, grant)) {
           if ('body' in response) void response.body.cancel().catch(() => undefined);
+          releaseTurnHold();
+          if (activeTurnHold === turnHold) activeTurnHold = undefined;
           throw new Error('Listing Q&A unavailable');
         }
-        return response;
+        if (!('body' in response) || !marketplaceOwner?.checkpointWriter) {
+          releaseTurnHold();
+          if (activeTurnHold === turnHold) activeTurnHold = undefined;
+          return response;
+        }
+        const reader = response.body.getReader();
+        let released = false;
+        const finishHold = () => {
+          if (released) return;
+          released = true;
+          releaseTurnHold();
+          if (activeTurnHold === turnHold) activeTurnHold = undefined;
+        };
+        const wrappedBody = new ReadableStream<Uint8Array>({
+          async pull(controller) {
+            try {
+              const { done, value } = await reader.read();
+              if (done) {
+                reader.releaseLock();
+                finishHold();
+                controller.close();
+                return;
+              }
+              controller.enqueue(value);
+            } catch (err) {
+              try { reader.releaseLock(); } catch { /* Already released. */ }
+              finishHold();
+              throw err;
+            }
+          },
+          async cancel(reason) {
+            finishHold();
+            try { await reader.cancel(reason); } finally {
+              try { reader.releaseLock(); } catch { /* Already released. */ }
+            }
+          },
+        });
+        return { ...response, body: wrappedBody };
       },
     };
   }
@@ -726,12 +882,24 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
     publishReturnHold(expected);
     const acknowledge = async () => {
       try {
+        if (marketplaceOwner?.checkpointWriter) {
+          if (!key) return;
+          const synced = await enqueueAnonymousEditSync(expected, grant, key, publication, operation.revision, controller.signal);
+          if (!synced || returnRequest !== controller || controller.signal.aborted || returnRecord !== record
+            || lastAcknowledgedRevision < operation.revision) return;
+        }
         const receipt = await listingReturnRequest(win!.fetch.bind(win), api, 'prepare', operation, record,
           grant.credential, controller.signal, { monotonicNow, authorizationTime: () => time() });
         const now = time();
         if (returnRequest !== controller || controller.signal.aborted || returnRecord !== record || !receipt
           || now === undefined || now >= receipt.expiresAt || !returnAllowed(expected, record, 'prepare')
           || !exactReturnSelection(expected, grant, intent)) return;
+        if (marketplaceOwner?.checkpointWriter) {
+          const acceptedNavigation = await marketplaceOwner.checkpointWriter.deliverAcceptedNavigation(
+            expected, record, grant.credential, operation, receipt, controller.signal,
+          );
+          if (!acceptedNavigation || returnRequest !== controller || controller.signal.aborted || returnRecord !== record) return;
+        }
         const prepared = { ...record, phase: 'prepared', receipt } as const;
         if (!saveReturn(expected, prepared)) return;
         publishReturnHold(expected);
@@ -865,6 +1033,7 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
       const now = time();
       if (now === undefined || now < grant.startedAt || now >= deadline) return;
       minimumRevision = grant.minimumRevision;
+      lastAcknowledgedRevision = Math.max(lastAcknowledgedRevision, grant.minimumRevision);
       if (!rememberDeadline()) return;
       decision = grant;
       const admission = admissionFor(expected, grant, material);
@@ -883,6 +1052,9 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
       scheduleExpiry(grant, now);
       engagedDestination = expected.destination;
       publish({ admission });
+      if (key && marketplaceOwner?.checkpointWriter?.hasLivePendingWork?.(grant.scope.flowId)) {
+        void enqueueAnonymousEditSync(expected, grant, key, controller);
+      }
     } catch { /* Missing, crossed and unresolved restores withhold the checkpoint. */ }
     finally {
       material?.fill(0);
@@ -917,20 +1089,45 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
       if (!sealed) {
         if (!authorized || !stillStarting(expected) || !key || !entry) return stop(true);
         const admission = admissionFor(expected, grant, key);
-        const created = openCheckpoint(admission.options, 'start', admission.credential, key);
+        const created = openCheckpoint({ ...admission.options, storage: win!.sessionStorage }, 'start', admission.credential, key);
         if (created.status !== 'ready') return stop(true);
+        let initialRevision = 0;
         try {
           const saved = created.checkpoint.accept({ type: 'edit-question', question: entry.question });
           if (saved.status !== 'accepted' || saved.snapshot.revision < 1 || !currentGrant(expected, grant)
             || !selector || !remember({ admission: selector, scope: grant.scope, startedAt: grant.startedAt, expiresAt: deadline })) {
             return stop(true);
           }
-          sealed = true;
-          engagedDestination = expected.destination;
-          entry = undefined;
+          initialRevision = saved.snapshot.revision;
         } finally {
           created.checkpoint.release();
         }
+        if (marketplaceOwner?.checkpointWriter) {
+          const acceptedRevision = await marketplaceOwner.checkpointWriter.deliverAcceptedEdit(
+            expected, grant, initialRevision, true, undefined, controller.signal,
+          );
+          if (request !== controller || controller.signal.aborted) return;
+          if (!bindingIsCurrent(expected)) return stop();
+          if (!isVisible()) return suspend();
+          if (acceptedRevision !== initialRevision || !currentGrant(expected, grant)) {
+            try {
+              clearRetiredCheckpoint({
+                scope: grant.scope,
+                storage: win!.sessionStorage,
+                authorization: () => ({ status: 'revoked' }),
+              }, grant.credential);
+            } catch { /* Boot cleanup owns any remaining sealed copy. */ }
+            return stop(true);
+          }
+          lastAcknowledgedRevision = Math.max(lastAcknowledgedRevision, acceptedRevision);
+          minimumRevision = Math.max(minimumRevision, acceptedRevision);
+          decision = Object.freeze({ ...grant, expiresAt: deadline, minimumRevision });
+        }
+        sealed = true;
+        engagedDestination = expected.destination;
+        entry = undefined;
+      } else if (authorized && key && marketplaceOwner?.checkpointWriter) {
+        void enqueueAnonymousEditSync(expected, grant, key, controller);
       }
       if (authorized && key) publish({ admission: admissionFor(expected, grant, key) });
       else readbackFailed();

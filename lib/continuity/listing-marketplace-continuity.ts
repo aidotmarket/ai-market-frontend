@@ -13,7 +13,7 @@ import { validateListingRedirect } from '@/lib/redirect';
 import { authSessionIdentity, useAuthStore } from '@/store/auth';
 import { openCheckpoint, readRestoreCredential, scopeMatches } from './checkpoint';
 import type { ListingAdmission, ListingReturnIntent, ListingScope } from './listing';
-import type { ListingAdmissionProvider } from './listing-admission';
+import type { ListingAdmissionProvider, ListingAnonymousCheckpointWriter } from './listing-admission';
 import { LISTING_TAB_FENCE, readListingDiscovery } from './listing-admission-discovery';
 import { canonicalUUID, httpsOrigin, validListingReturnOperation } from './listing-admission-http';
 import { createMarketplaceListingDocumentOwner, type ListingDocumentDecision } from './listing-document-owner';
@@ -23,6 +23,7 @@ import {
   isListingContinuityEnabled,
   isListingFlowRevoked,
   isListingPasswordReturnEnabled,
+  LISTING_WRITER_JOURNAL,
   readListingContinuityDeployment,
   revokeListingTabContinuity,
   type ListingContinuityDeployment,
@@ -31,10 +32,17 @@ import {
   abandonListingCheckpointDelivery,
   abandonListingVisitBootstrap,
   advanceListingBoundCheckpoint,
+  deliverListingCheckpointDocument,
+  deliverListingCheckpointEdit,
+  deliverListingCheckpointNavigation,
   requestListingPasswordHandoff,
   requestListingPasswordRestore,
   resolveListingReturnNavigation,
+  revokeListingFlow,
+  streamBoundListingQuestion,
   type ListingBoundGrant,
+  type ListingCheckpointEditResult,
+  type ListingFlowSelector,
   type ListingPasswordMethod,
   type ListingPasswordSelection,
 } from './listing-password-http';
@@ -44,6 +52,7 @@ import { createListingServerClock } from './listing-server-clock';
 export type MarketplaceListingContinuity = Readonly<{
   admissionProvider: ListingAdmissionProvider;
   returnAdapter: ListingReturnAdapter;
+  revoke: () => void;
   dispose: () => void;
 }>;
 
@@ -55,6 +64,7 @@ export type MarketplaceListingContinuityOptions = Readonly<{
 type Completion = Extract<Awaited<ReturnType<ListingReturnAdapter['reconcile']>>, { status: 'completed' }>;
 
 type ActiveBoundSession = {
+  selection: ListingPasswordSelection;
   attemptId: string;
   accountId: string;
   authOwner: number;
@@ -66,7 +76,46 @@ type ActiveBoundSession = {
   fenceRaw: string;
   journalRaw: string;
   lastRevision: number;
+  abortController: AbortController;
 };
+
+type PendingDocumentRecord = Readonly<{
+  compareEpoch: number;
+  activationId: string | null;
+}>;
+
+type PendingEditRecord = Readonly<{
+  bound: boolean;
+  attemptId?: string;
+  eventId: string;
+  activationId: string;
+  epoch: number;
+  previousEventId: string | null;
+  previousRevision: number;
+  nextRevision: number;
+  previousAttemptId?: string | null;
+  previousCanceled?: boolean;
+}>;
+
+type WriterRecord = Readonly<{
+  version: 1;
+  flowId: string;
+  epoch: number;
+  activationId: string | null;
+  acceptedEventId: string | null;
+  acceptedRevision: number;
+  pendingDocument?: PendingDocumentRecord;
+  pendingEdit?: PendingEditRecord;
+}>;
+
+type LiveActivation = Readonly<{
+  activationId: string;
+  epoch: number;
+}>;
+
+const uuid4 = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
+const hex64 = /^[a-f0-9]{64}$/;
+const maxReturnRevision = 99_999_999_999_999;
 
 const DISABLED_DEPLOYMENT: ListingContinuityDeployment = Object.freeze({
   marketplaceOrigin: '',
@@ -81,6 +130,79 @@ function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
   let diff = 0;
   for (let i = 0; i < a.byteLength; i++) diff |= a[i] ^ b[i];
   return diff === 0;
+}
+
+function isNonNegativeInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= maxReturnRevision;
+}
+
+function validPendingDocumentRecord(value: unknown): value is PendingDocumentRecord {
+  if (typeof value !== 'object' || value === null) return false;
+  const rec = value as Record<string, unknown>;
+  return Object.keys(rec).length === 2
+    && isNonNegativeInt(rec.compareEpoch)
+    && rec.compareEpoch < maxReturnRevision
+    && (rec.activationId === null || (typeof rec.activationId === 'string' && canonicalUUID.test(rec.activationId)));
+}
+
+function validPendingEditRecord(value: unknown): value is PendingEditRecord {
+  if (typeof value !== 'object' || value === null) return false;
+  const rec = value as Record<string, unknown>;
+  if (typeof rec.bound !== 'boolean'
+    || typeof rec.eventId !== 'string' || !canonicalUUID.test(rec.eventId)
+    || typeof rec.activationId !== 'string' || !canonicalUUID.test(rec.activationId)
+    || !isNonNegativeInt(rec.epoch) || rec.epoch < 1
+    || (rec.previousEventId !== null && (typeof rec.previousEventId !== 'string' || !canonicalUUID.test(rec.previousEventId)))
+    || !isNonNegativeInt(rec.previousRevision)
+    || !isNonNegativeInt(rec.nextRevision)
+    || rec.nextRevision <= rec.previousRevision
+    || (rec.previousRevision === 0) !== (rec.previousEventId === null)) {
+    return false;
+  }
+  if (rec.bound) {
+    return rec.previousRevision >= 1
+      && typeof rec.attemptId === 'string'
+      && hex64.test(rec.attemptId);
+  }
+  if (rec.attemptId !== undefined) return false;
+  if (rec.previousAttemptId !== undefined && rec.previousAttemptId !== null
+    && (typeof rec.previousAttemptId !== 'string' || !hex64.test(rec.previousAttemptId))) return false;
+  if (rec.previousCanceled !== undefined && typeof rec.previousCanceled !== 'boolean') return false;
+  return true;
+}
+
+function parseWriterRecord(raw: string | null, expectedFlowId: string): WriterRecord | undefined {
+  if (!raw || raw.length > 8192) return;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== 'object' || parsed === null) return;
+    const rec = parsed as Record<string, unknown>;
+    if (rec.version !== 1
+      || rec.flowId !== expectedFlowId
+      || typeof rec.flowId !== 'string'
+      || !uuid4.test(rec.flowId)
+      || !isNonNegativeInt(rec.epoch)
+      || (rec.activationId !== null && (typeof rec.activationId !== 'string' || !canonicalUUID.test(rec.activationId)))
+      || (rec.acceptedEventId !== null && (typeof rec.acceptedEventId !== 'string' || !canonicalUUID.test(rec.acceptedEventId)))
+      || !isNonNegativeInt(rec.acceptedRevision)
+      || (rec.acceptedRevision === 0) !== (rec.acceptedEventId === null)) {
+      return;
+    }
+    if (rec.pendingDocument !== undefined && !validPendingDocumentRecord(rec.pendingDocument)) return;
+    if (rec.pendingEdit !== undefined && !validPendingEditRecord(rec.pendingEdit)) return;
+    return {
+      version: 1,
+      flowId: rec.flowId,
+      epoch: rec.epoch,
+      activationId: rec.activationId as string | null,
+      acceptedEventId: rec.acceptedEventId as string | null,
+      acceptedRevision: rec.acceptedRevision,
+      ...(rec.pendingDocument !== undefined && { pendingDocument: rec.pendingDocument as PendingDocumentRecord }),
+      ...(rec.pendingEdit !== undefined && { pendingEdit: rec.pendingEdit as PendingEditRecord }),
+    };
+  } catch {
+    return;
+  }
 }
 
 function isAuthLandingPath(pathname: string): boolean {
@@ -126,7 +248,8 @@ export function createMarketplaceListingContinuity(
   }));
   const capable = Boolean(
     win && clock.valid && httpsOrigin(deployment.marketplaceOrigin) && httpsOrigin(deployment.apiOrigin)
-      && typeof win.fetch === 'function' && typeof win.performance?.now === 'function',
+      && typeof win.fetch === 'function' && typeof win.performance?.now === 'function'
+      && typeof win.crypto?.randomUUID === 'function',
   );
   const fetcher: typeof fetch = (input, init) => win!.fetch(input, init);
 
@@ -136,6 +259,9 @@ export function createMarketplaceListingContinuity(
   const revokedVisits = new Set<string>();
   const confirmedReceipts = new Set<string>();
   const documentEntryReadback = new Map<string, { readbackRevision: number | undefined; floor: number }>();
+  const liveActivations = new Map<string, LiveActivation>();
+  const writerStates = new Map<string, WriterRecord>();
+  const flowQueues = new Map<string, Promise<void>>();
 
   let activeBound: ActiveBoundSession | undefined;
   let activeRequest: AbortController | undefined;
@@ -154,12 +280,466 @@ export function createMarketplaceListingContinuity(
   const notifyAdapter = () => adapterListeners.forEach(listener => listener());
   const notifyAll = () => { notifyOwner(); notifyAdapter(); };
 
+  function enqueueFlowOperation<T>(flowId: string, work: () => Promise<T>): Promise<T> {
+    const previous = flowQueues.get(flowId) ?? Promise.resolve();
+    const result = previous.then(work, work);
+    const settled = result.then(() => undefined, () => undefined);
+    flowQueues.set(flowId, settled);
+    return result;
+  }
+
+  function readWriterState(flowId: string): WriterRecord | undefined {
+    const cached = writerStates.get(flowId);
+    if (cached) return cached;
+    if (!win) return;
+    try {
+      const loaded = parseWriterRecord(win.sessionStorage.getItem(LISTING_WRITER_JOURNAL), flowId);
+      if (loaded) writerStates.set(flowId, loaded);
+      return loaded;
+    } catch {
+      return;
+    }
+  }
+
+  function writeWriterState(record: WriterRecord): boolean {
+    if (!win) return false;
+    try {
+      const encoded = JSON.stringify(record);
+      win.sessionStorage.setItem(LISTING_WRITER_JOURNAL, encoded);
+      if (win.sessionStorage.getItem(LISTING_WRITER_JOURNAL) !== encoded) return false;
+      writerStates.set(record.flowId, record);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function pauseBeforePendingRetry(signal: AbortSignal): Promise<boolean> {
+    if (signal.aborted) return false;
+    return await new Promise<boolean>(resolve => {
+      const onAbort = () => {
+        clearTimeout(timer);
+        resolve(false);
+      };
+      const timer = setTimeout(() => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(!signal.aborted);
+      }, 25);
+      signal.addEventListener('abort', onAbort, { once: true });
+    });
+  }
+
+  async function ensureLiveWriterActivation(
+    flowSelector: ListingFlowSelector,
+    credential: string,
+    isInitial: boolean,
+    signal: AbortSignal,
+    accessToken?: string,
+  ): Promise<{ live: LiveActivation; state: WriterRecord } | undefined> {
+    if (signal.aborted || disposed || !capable || !win) return;
+    const { flowId } = flowSelector;
+    let state = readWriterState(flowId);
+
+    if (isInitial) {
+      if (!state) {
+        const created: WriterRecord = {
+          version: 1,
+          flowId,
+          epoch: 0,
+          activationId: null,
+          acceptedEventId: null,
+          acceptedRevision: 0,
+        };
+        if (!writeWriterState(created)) return;
+        state = created;
+      }
+      const existingLive = liveActivations.get(flowId);
+      if (existingLive && !state.pendingDocument) {
+        return { live: existingLive, state };
+      }
+      const pendingDoc = state.pendingDocument ?? {
+        compareEpoch: state.epoch,
+        activationId: win.crypto.randomUUID(),
+      };
+      if (!state.pendingDocument) {
+        const staged: WriterRecord = { ...state, pendingDocument: pendingDoc };
+        if (!writeWriterState(staged)) return;
+        state = staged;
+      }
+      const docRes = await deliverListingCheckpointDocument(
+        fetcher,
+        deployment.apiOrigin,
+        {
+          ...flowSelector,
+          epoch: pendingDoc.compareEpoch,
+          activationId: pendingDoc.activationId,
+        },
+        credential,
+        signal,
+        accessToken,
+      );
+      if (docRes.status !== 'applied' || pendingDoc.activationId === null) return;
+      const live: LiveActivation = Object.freeze({ activationId: pendingDoc.activationId, epoch: docRes.epoch });
+      const committed: WriterRecord = {
+        version: 1,
+        flowId: state.flowId,
+        epoch: docRes.epoch,
+        activationId: pendingDoc.activationId,
+        acceptedEventId: state.acceptedEventId,
+        acceptedRevision: state.acceptedRevision,
+        ...(state.pendingEdit !== undefined && { pendingEdit: state.pendingEdit }),
+      };
+      if (!writeWriterState(committed)) return;
+      liveActivations.set(flowId, live);
+      return { live, state: committed };
+    }
+
+    if (!state) return;
+    const currentLive = liveActivations.get(flowId);
+    if (currentLive && !state.pendingDocument) {
+      return { live: currentLive, state };
+    }
+
+    // Replacement document: resolve any uncertain pre-reload document or edit transition via recover=true first.
+    if (state.pendingDocument) {
+      const probeDoc = await deliverListingCheckpointDocument(
+        fetcher,
+        deployment.apiOrigin,
+        {
+          ...flowSelector,
+          epoch: state.pendingDocument.compareEpoch,
+          activationId: state.pendingDocument.activationId,
+          recover: true,
+        },
+        credential,
+        signal,
+        accessToken,
+      );
+      if (probeDoc.status === 'applied') {
+        const resolved: WriterRecord = {
+          version: 1,
+          flowId: state.flowId,
+          epoch: probeDoc.epoch,
+          activationId: state.pendingDocument.activationId,
+          acceptedEventId: state.acceptedEventId,
+          acceptedRevision: state.acceptedRevision,
+          ...(state.pendingEdit !== undefined && { pendingEdit: state.pendingEdit }),
+        };
+        if (!writeWriterState(resolved)) return;
+        state = resolved;
+      } else if (probeDoc.status === 'pending') {
+        const cleared: WriterRecord = {
+          version: 1,
+          flowId: state.flowId,
+          epoch: state.epoch,
+          activationId: state.activationId,
+          acceptedEventId: state.acceptedEventId,
+          acceptedRevision: state.acceptedRevision,
+          ...(state.pendingEdit !== undefined && { pendingEdit: state.pendingEdit }),
+        };
+        if (!writeWriterState(cleared)) return;
+        state = cleared;
+      } else {
+        return;
+      }
+    }
+
+    if (state.pendingEdit) {
+      const pending = state.pendingEdit;
+      let probeEdit: ListingCheckpointEditResult | undefined;
+      if (pending.bound) {
+        if (!accessToken || !pending.attemptId || !pending.previousEventId) return;
+        probeEdit = await advanceListingBoundCheckpoint(
+          fetcher,
+          deployment.apiOrigin,
+          {
+            ...flowSelector,
+            attemptId: pending.attemptId,
+            eventId: pending.eventId,
+            activationId: pending.activationId,
+            epoch: pending.epoch,
+            previousEventId: pending.previousEventId,
+            previousRevision: pending.previousRevision,
+            nextRevision: pending.nextRevision,
+            recover: true,
+          },
+          credential,
+          accessToken,
+          signal,
+        );
+      } else if (accessToken === undefined) {
+        probeEdit = await deliverListingCheckpointEdit(
+          fetcher,
+          deployment.apiOrigin,
+          {
+            ...flowSelector,
+            eventId: pending.eventId,
+            activationId: pending.activationId,
+            epoch: pending.epoch,
+            previousEventId: pending.previousEventId,
+            previousRevision: pending.previousRevision,
+            nextRevision: pending.nextRevision,
+            ...(pending.previousAttemptId !== undefined && { previousAttemptId: pending.previousAttemptId }),
+            ...(pending.previousCanceled !== undefined && { previousCanceled: pending.previousCanceled }),
+            recover: true,
+          },
+          credential,
+          signal,
+        );
+      } else {
+        // Post-handoff replacement cannot have an uncommitted anonymous edit past the handoff receipt revision.
+        probeEdit = { status: 'stale', serverTime: 1 };
+      }
+
+      if (probeEdit.status === 'applied') {
+        const resolvedEdit: WriterRecord = {
+          version: 1,
+          flowId: state.flowId,
+          epoch: state.epoch,
+          activationId: state.activationId,
+          acceptedEventId: pending.eventId,
+          acceptedRevision: probeEdit.acceptedRevision,
+        };
+        if (!writeWriterState(resolvedEdit)) return;
+        state = resolvedEdit;
+      } else if (probeEdit.status === 'pending' || probeEdit.status === 'stale') {
+        const clearedEdit: WriterRecord = {
+          version: 1,
+          flowId: state.flowId,
+          epoch: state.epoch,
+          activationId: state.activationId,
+          acceptedEventId: state.acceptedEventId,
+          acceptedRevision: state.acceptedRevision,
+        };
+        if (!writeWriterState(clearedEdit)) return;
+        state = clearedEdit;
+      } else {
+        return;
+      }
+    }
+
+    const replacementActivationId = win.crypto.randomUUID();
+    const pendingReplacement: PendingDocumentRecord = {
+      compareEpoch: state.epoch,
+      activationId: replacementActivationId,
+    };
+    const stagedReplacement: WriterRecord = { ...state, pendingDocument: pendingReplacement };
+    if (!writeWriterState(stagedReplacement)) return;
+    state = stagedReplacement;
+
+    const rotRes = await deliverListingCheckpointDocument(
+      fetcher,
+      deployment.apiOrigin,
+      {
+        ...flowSelector,
+        epoch: pendingReplacement.compareEpoch,
+        activationId: replacementActivationId,
+      },
+      credential,
+      signal,
+      accessToken,
+    );
+    if (rotRes.status !== 'applied') return;
+
+    const live: LiveActivation = Object.freeze({ activationId: replacementActivationId, epoch: rotRes.epoch });
+    const committedReplacement: WriterRecord = {
+      version: 1,
+      flowId: state.flowId,
+      epoch: rotRes.epoch,
+      activationId: replacementActivationId,
+      acceptedEventId: state.acceptedEventId,
+      acceptedRevision: state.acceptedRevision,
+    };
+    if (!writeWriterState(committedReplacement)) return;
+    liveActivations.set(flowId, live);
+    return { live, state: committedReplacement };
+  }
+
+  async function dispatchAnonymousEditEvent(
+    flowSelector: ListingFlowSelector,
+    pending: PendingEditRecord,
+    credential: string,
+    startedAt: number,
+    expiresAt: number,
+    signal: AbortSignal,
+  ): Promise<number | undefined> {
+    for (let attempt = 0; attempt < 4; attempt++) {
+      if (signal.aborted || disposed) return;
+      const res = await deliverListingCheckpointEdit(
+        fetcher,
+        deployment.apiOrigin,
+        {
+          ...flowSelector,
+          eventId: pending.eventId,
+          activationId: pending.activationId,
+          epoch: pending.epoch,
+          previousEventId: pending.previousEventId,
+          previousRevision: pending.previousRevision,
+          nextRevision: pending.nextRevision,
+          ...(pending.previousAttemptId !== undefined && { previousAttemptId: pending.previousAttemptId }),
+          ...(pending.previousCanceled !== undefined && { previousCanceled: pending.previousCanceled }),
+        },
+        credential,
+        signal,
+      );
+      if (res.status === 'applied') {
+        if (res.serverTime < startedAt || res.serverTime >= expiresAt) return;
+        return res.acceptedRevision;
+      }
+      if (res.status !== 'pending' || attempt === 3 || !(await pauseBeforePendingRetry(signal))) {
+        return;
+      }
+    }
+  }
+
+  const checkpointWriter: ListingAnonymousCheckpointWriter = {
+    hasLivePendingWork(flowId) {
+      if (!liveActivations.has(flowId)) return false;
+      const state = readWriterState(flowId);
+      return Boolean(state?.pendingEdit || state?.pendingDocument);
+    },
+
+    deliverAcceptedEdit(origin, grant, targetRevision, isInitial, reservation, signal) {
+      const flowSelector: ListingFlowSelector = {
+        flowId: grant.scope.flowId,
+        listingId: origin.listingId,
+        destination: origin.destination,
+      };
+      return enqueueFlowOperation(flowSelector.flowId, async () => {
+        if (signal.aborted || disposed || !capable || !isListingContinuityEnabled() || !win
+          || scopeIsRevoked(grant.scope)) return;
+
+        const existing = !isInitial ? readWriterState(flowSelector.flowId) : undefined;
+        if (existing && !existing.pendingDocument && !existing.pendingEdit
+          && existing.acceptedRevision >= targetRevision && liveActivations.has(flowSelector.flowId)) {
+          return existing.acceptedRevision;
+        }
+
+        const ready = await ensureLiveWriterActivation(flowSelector, grant.credential, isInitial, signal);
+        if (!ready) return;
+        let { state } = ready;
+        const { live } = ready;
+
+        if (state.pendingEdit) {
+          if (state.pendingEdit.bound) return;
+          const replayedRevision = await dispatchAnonymousEditEvent(
+            flowSelector,
+            state.pendingEdit,
+            grant.credential,
+            grant.startedAt,
+            grant.expiresAt,
+            signal,
+          );
+          if (replayedRevision === undefined) return;
+          const afterReplay: WriterRecord = {
+            version: 1,
+            flowId: state.flowId,
+            epoch: state.epoch,
+            activationId: state.activationId,
+            acceptedEventId: state.pendingEdit.eventId,
+            acceptedRevision: replayedRevision,
+          };
+          if (!writeWriterState(afterReplay)) return;
+          state = afterReplay;
+        }
+
+        if (targetRevision <= state.acceptedRevision) {
+          return state.acceptedRevision;
+        }
+        if ((state.acceptedRevision === 0) !== (state.acceptedEventId === null)) return;
+
+        const nextPending: PendingEditRecord = Object.freeze({
+          bound: false,
+          eventId: win.crypto.randomUUID(),
+          activationId: live.activationId,
+          epoch: live.epoch,
+          previousEventId: state.acceptedRevision === 0 ? null : state.acceptedEventId,
+          previousRevision: state.acceptedRevision,
+          nextRevision: targetRevision,
+          ...(reservation !== undefined && {
+            previousAttemptId: reservation.attemptId,
+            previousCanceled: reservation.canceled,
+          }),
+        });
+        const staged: WriterRecord = { ...state, pendingEdit: nextPending };
+        if (!writeWriterState(staged)) return;
+
+        const acceptedRevision = await dispatchAnonymousEditEvent(
+          flowSelector,
+          nextPending,
+          grant.credential,
+          grant.startedAt,
+          grant.expiresAt,
+          signal,
+        );
+        if (acceptedRevision === undefined) return;
+
+        const committed: WriterRecord = {
+          version: 1,
+          flowId: state.flowId,
+          epoch: state.epoch,
+          activationId: state.activationId,
+          acceptedEventId: nextPending.eventId,
+          acceptedRevision,
+        };
+        if (!writeWriterState(committed)) return;
+        return acceptedRevision;
+      });
+    },
+
+    deliverAcceptedNavigation(origin, fence, credential, operation, receipt, signal) {
+      const flowSelector: ListingFlowSelector = {
+        flowId: fence.scope.flowId,
+        listingId: origin.listingId,
+        destination: origin.destination,
+      };
+      return enqueueFlowOperation(flowSelector.flowId, async () => {
+        if (signal.aborted || disposed || !capable || !isListingPasswordReturnEnabled() || !win
+          || scopeIsRevoked(fence.scope)) return false;
+        const ready = await ensureLiveWriterActivation(flowSelector, credential, false, signal);
+        if (!ready) return false;
+        const { live, state } = ready;
+        if (state.pendingEdit || state.acceptedEventId === null || state.acceptedRevision !== operation.revision) {
+          return false;
+        }
+        for (let attempt = 0; attempt < 4; attempt++) {
+          if (signal.aborted || disposed) return false;
+          const navRes = await deliverListingCheckpointNavigation(
+            fetcher,
+            deployment.apiOrigin,
+            {
+              ...operation,
+              activationId: live.activationId,
+              epoch: live.epoch,
+              acceptedEventId: state.acceptedEventId,
+            },
+            fence,
+            credential,
+            signal,
+          );
+          if (navRes.status === 'applied') {
+            return navRes.attemptId === receipt.attemptId
+              && navRes.acceptedRevision === operation.revision
+              && navRes.epoch === live.epoch
+              && navRes.serverTime >= fence.startedAt
+              && navRes.serverTime < Math.min(fence.expiresAt, receipt.expiresAt);
+          }
+          if (navRes.status !== 'pending' || attempt === 3 || !(await pauseBeforePendingRetry(signal))) {
+            return false;
+          }
+        }
+        return false;
+      });
+    },
+  };
+
   function withdrawBound() {
     clearTimeout(expiryTimer);
     expiryTimer = undefined;
     activeRequest?.abort();
     activeRequest = undefined;
     if (activeBound) {
+      activeBound.abortController.abort();
       activeBound.key.fill(0);
       activeBound = undefined;
     }
@@ -171,14 +751,25 @@ export function createMarketplaceListingContinuity(
   }
 
   function observeRevocation() {
+    let revokeTarget: { selector: ListingFlowSelector; credential: string } | undefined;
     if (activeBound) {
       revokedFlows.add(activeBound.scope.flowId);
       revokedVisits.add(activeBound.scope.visitId);
+      revokeTarget = {
+        selector: {
+          flowId: activeBound.scope.flowId,
+          listingId: activeBound.scope.resourceId,
+          destination: activeBound.scope.destination,
+        },
+        credential: activeBound.credential,
+      };
     }
     withdrawBound();
     clock.invalidate();
     confirmedReceipts.clear();
     documentEntryReadback.clear();
+    liveActivations.clear();
+    writerStates.clear();
     replacementRegistrationHref = undefined;
     if (win) {
       try {
@@ -186,9 +777,30 @@ export function createMarketplaceListingContinuity(
         if (discovery) {
           revokedFlows.add(discovery.scope.flowId);
           revokedVisits.add(discovery.scope.visitId);
+          if (!revokeTarget) {
+            const cred = readRestoreCredential(win.sessionStorage, discovery.scope);
+            if (cred.status === 'found') {
+              revokeTarget = {
+                selector: {
+                  flowId: discovery.scope.flowId,
+                  listingId: discovery.scope.resourceId,
+                  destination: discovery.scope.destination,
+                },
+                credential: cred.credential,
+              };
+            }
+          }
         }
       } catch { /* In-memory revocation stays active. */ }
       revokeListingTabContinuity(win.sessionStorage);
+    }
+    if (capable && !disposed && isListingContinuityEnabled() && revokeTarget) {
+      void revokeListingFlow(
+        fetcher,
+        deployment.apiOrigin,
+        revokeTarget.selector,
+        revokeTarget.credential,
+      );
     }
     notifyAll();
   }
@@ -241,6 +853,7 @@ export function createMarketplaceListingContinuity(
   const admissionProvider = createMarketplaceListingDocumentOwner(document, {
     deployment,
     decide: decideDocumentAuthority,
+    checkpointWriter,
     async resolveNavigation(request, signal) {
       if (disposed || !capable || !isListingContinuityEnabled() || !win) return;
       if (scopeIsRevoked(request.scope)) return 'denied';
@@ -257,10 +870,14 @@ export function createMarketplaceListingContinuity(
       }
     },
     async abandon(_origin, selector) {
-      if (capable) await abandonListingCheckpointDelivery(fetcher, deployment.apiOrigin, selector);
+      if (capable && isListingContinuityEnabled()) {
+        await abandonListingCheckpointDelivery(fetcher, deployment.apiOrigin, selector);
+      }
     },
     async abandonBootstrap() {
-      if (capable) await abandonListingVisitBootstrap(fetcher, deployment.apiOrigin);
+      if (capable && isListingContinuityEnabled()) {
+        await abandonListingVisitBootstrap(fetcher, deployment.apiOrigin);
+      }
     },
     subscribe(invalidate) {
       ownerListeners.add(invalidate);
@@ -297,6 +914,177 @@ export function createMarketplaceListingContinuity(
     }
   }
 
+  function readLocalBoundRevision(session: ActiveBoundSession): number | undefined {
+    if (!win) return;
+    const probe = openCheckpoint({
+      scope: session.scope,
+      storage: win.sessionStorage,
+      authorization: () => session.grant,
+      authorizationTime: () => clock.now(),
+    }, 'restore', session.credential, session.key);
+    if (probe.status !== 'ready') return;
+    try {
+      const read = probe.checkpoint.read();
+      if (read.status === 'active' && read.snapshot.kind === 'listing' && read.snapshot.accountId === session.accountId) {
+        return read.snapshot.revision;
+      }
+    } finally {
+      probe.checkpoint.release();
+    }
+  }
+
+  async function dispatchBoundAdvanceEvent(
+    session: ActiveBoundSession,
+    pending: PendingEditRecord,
+    signal: AbortSignal,
+  ): Promise<number | undefined> {
+    if (!pending.bound || pending.attemptId !== session.attemptId || !pending.previousEventId) return;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      if (signal.aborted || disposed || activeBound !== session || !boundSessionStillCurrent(session)) return;
+      const dispatchToken = useAuthStore.getState().token;
+      if (!dispatchToken) return;
+      const res = await advanceListingBoundCheckpoint(
+        fetcher,
+        deployment.apiOrigin,
+        {
+          ...session.selection,
+          eventId: pending.eventId,
+          activationId: pending.activationId,
+          epoch: pending.epoch,
+          previousEventId: pending.previousEventId,
+          previousRevision: pending.previousRevision,
+          nextRevision: pending.nextRevision,
+        },
+        session.credential,
+        dispatchToken,
+        signal,
+      );
+      if (res.status === 'applied') {
+        if (res.serverTime < session.grant.startedAt
+          || res.serverTime >= session.grant.expiresAt
+          || activeBound !== session
+          || !boundSessionStillCurrent(session)) {
+          return;
+        }
+        return res.acceptedRevision;
+      }
+      if (res.status !== 'pending' || attempt === 3 || !(await pauseBeforePendingRetry(signal))) {
+        return;
+      }
+    }
+  }
+
+  function syncBoundSession(session: ActiveBoundSession, callerSignal?: AbortSignal): Promise<boolean> {
+    const flowSelector: ListingFlowSelector = {
+      flowId: session.scope.flowId,
+      listingId: session.scope.resourceId,
+      destination: session.scope.destination,
+    };
+    return enqueueFlowOperation(flowSelector.flowId, async () => {
+      for (;;) {
+        if (callerSignal?.aborted || session.abortController.signal.aborted
+          || activeBound !== session || !boundSessionStillCurrent(session) || !win) {
+          return false;
+        }
+        const token = useAuthStore.getState().token;
+        if (!token) return false;
+
+        const existing = readWriterState(flowSelector.flowId);
+        const localBefore = readLocalBoundRevision(session);
+        if (existing && !existing.pendingDocument && !existing.pendingEdit
+          && (localBefore === undefined || localBefore <= session.lastRevision)) {
+          return localBefore !== undefined && localBefore <= session.lastRevision;
+        }
+
+        const signal = callerSignal
+          ? AbortSignal.any([session.abortController.signal, callerSignal])
+          : session.abortController.signal;
+
+        const ready = await ensureLiveWriterActivation(flowSelector, session.credential, false, signal, token);
+        if (!ready || activeBound !== session || !boundSessionStillCurrent(session)) return false;
+        let { state } = ready;
+        const { live } = ready;
+
+        if (state.acceptedRevision > session.lastRevision) {
+          session.lastRevision = state.acceptedRevision;
+          session.grant = Object.freeze({
+            ...session.grant,
+            minimumRevision: Math.max(session.grant.minimumRevision, state.acceptedRevision),
+          });
+        }
+
+        if (state.pendingEdit) {
+          const pending = state.pendingEdit;
+          const replayedRevision = await dispatchBoundAdvanceEvent(session, pending, signal);
+          if (replayedRevision === undefined) return false;
+          // Advance lastRevision ONLY to the server's acceptedRevision after acknowledgement.
+          session.lastRevision = replayedRevision;
+          session.grant = Object.freeze({
+            ...session.grant,
+            minimumRevision: Math.max(session.grant.minimumRevision, replayedRevision),
+          });
+          const afterReplay: WriterRecord = {
+            version: 1,
+            flowId: state.flowId,
+            epoch: state.epoch,
+            activationId: state.activationId,
+            acceptedEventId: pending.eventId,
+            acceptedRevision: replayedRevision,
+          };
+          if (!writeWriterState(afterReplay)) return false;
+          state = afterReplay;
+        }
+
+        const localRevision = readLocalBoundRevision(session);
+        if (localRevision === undefined) return false;
+        if (localRevision <= session.lastRevision) return true;
+        if (state.acceptedEventId === null || state.acceptedRevision !== session.lastRevision) {
+          return false;
+        }
+
+        const nextPending: PendingEditRecord = Object.freeze({
+          bound: true,
+          attemptId: session.attemptId,
+          eventId: win.crypto.randomUUID(),
+          activationId: live.activationId,
+          epoch: live.epoch,
+          previousEventId: state.acceptedEventId,
+          previousRevision: session.lastRevision,
+          nextRevision: localRevision,
+        });
+        const staged: WriterRecord = { ...state, pendingEdit: nextPending };
+        if (!writeWriterState(staged)) return false;
+
+        const acceptedRevision = await dispatchBoundAdvanceEvent(session, nextPending, signal);
+        if (acceptedRevision === undefined) return false;
+
+        // Advance lastRevision ONLY to the server's acceptedRevision after acknowledgement.
+        session.lastRevision = acceptedRevision;
+        session.grant = Object.freeze({
+          ...session.grant,
+          minimumRevision: Math.max(session.grant.minimumRevision, acceptedRevision),
+        });
+        const committed: WriterRecord = {
+          version: 1,
+          flowId: state.flowId,
+          epoch: state.epoch,
+          activationId: state.activationId,
+          acceptedEventId: nextPending.eventId,
+          acceptedRevision,
+        };
+        if (!writeWriterState(committed)) return false;
+      }
+    });
+  }
+
+  function scheduleBoundSync(session: ActiveBoundSession) {
+    queueMicrotask(() => {
+      if (activeBound === session && !disposed) {
+        void syncBoundSession(session);
+      }
+    });
+  }
+
   function ensureBoundAdmission(
     selection: ListingPasswordSelection,
     scope: ListingScope,
@@ -307,7 +1095,7 @@ export function createMarketplaceListingContinuity(
     key: Uint8Array,
     fenceRaw: string,
     journalRaw: string,
-    initialRevision: number,
+    serverApprovedRevision: number,
   ): ListingAdmission {
     if (activeBound && activeBound.attemptId === selection.attemptId && activeBound.accountId === accountId
       && activeBound.authOwner === owner && activeBound.credential === credential
@@ -321,12 +1109,14 @@ export function createMarketplaceListingContinuity(
       activeBound.grant = mergedGrant;
       activeBound.fenceRaw = fenceRaw;
       activeBound.journalRaw = journalRaw;
-      activeBound.lastRevision = Math.max(activeBound.lastRevision, initialRevision);
+      activeBound.lastRevision = Math.max(activeBound.lastRevision, serverApprovedRevision);
       scheduleBoundExpiry(mergedGrant.expiresAt);
+      scheduleBoundSync(activeBound);
       return activeBound.admission;
     }
 
     if (activeBound) {
+      activeBound.abortController.abort();
       activeBound.key.fill(0);
       activeBound = undefined;
     }
@@ -335,6 +1125,7 @@ export function createMarketplaceListingContinuity(
     key.fill(0);
     const slotName = `ai-market:continuity:${scope.flowId}`;
     const session: ActiveBoundSession = {
+      selection,
       attemptId: selection.attemptId,
       accountId,
       authOwner: owner,
@@ -344,7 +1135,8 @@ export function createMarketplaceListingContinuity(
       key: sessionKey,
       fenceRaw,
       journalRaw,
-      lastRevision: initialRevision,
+      lastRevision: serverApprovedRevision,
+      abortController: new AbortController(),
       admission: null as unknown as ListingAdmission,
     };
 
@@ -354,38 +1146,7 @@ export function createMarketplaceListingContinuity(
       setItem(name, value) {
         win!.sessionStorage.setItem(name, value);
         if (name !== slotName) return;
-        queueMicrotask(() => {
-          if (activeBound !== session || !boundSessionStillCurrent(session)) return;
-          const token = useAuthStore.getState().token;
-          if (!token) return;
-          const probe = openCheckpoint({
-            scope,
-            storage: win!.sessionStorage,
-            authorization: () => session.grant,
-            authorizationTime: () => clock.now(),
-          }, 'restore', credential, session.key);
-          if (probe.status !== 'ready') return;
-          let nextRevision: number | undefined;
-          try {
-            const read = probe.checkpoint.read();
-            if (read.status === 'active' && read.snapshot.kind === 'listing' && read.snapshot.accountId === accountId) {
-              nextRevision = read.snapshot.revision;
-            }
-          } finally {
-            probe.checkpoint.release();
-          }
-          if (nextRevision !== undefined && nextRevision > session.lastRevision) {
-            const previousRevision = session.lastRevision;
-            session.lastRevision = nextRevision;
-            session.grant = Object.freeze({
-              ...session.grant,
-              minimumRevision: Math.max(session.grant.minimumRevision, nextRevision),
-            });
-            void advanceListingBoundCheckpoint(
-              fetcher, deployment.apiOrigin, selection, credential, previousRevision, nextRevision, token,
-            );
-          }
-        });
+        scheduleBoundSync(session);
       },
     };
 
@@ -412,17 +1173,39 @@ export function createMarketplaceListingContinuity(
           return session.grant;
         },
       },
-      async streamQuestion(_question, _locale, signal) {
+      async streamQuestion(question, locale, signal) {
         if (activeBound !== session || signal.aborted || !boundSessionStillCurrent(session)) {
           throw new Error('Listing Q&A unavailable');
         }
-        return { interrupted: true };
+        const synced = await syncBoundSession(session, signal);
+        if (!synced || activeBound !== session || signal.aborted || !boundSessionStillCurrent(session)) {
+          throw new Error('Listing Q&A unavailable');
+        }
+        const token = useAuthStore.getState().token;
+        if (!token) throw new Error('Listing Q&A unavailable');
+        const response = await streamBoundListingQuestion(
+          fetcher,
+          deployment.apiOrigin,
+          { listingId: scope.resourceId, destination: scope.destination },
+          session.grant,
+          question,
+          locale,
+          token,
+          signal,
+          () => win!.crypto.randomUUID(),
+        );
+        if (activeBound !== session || signal.aborted || !boundSessionStillCurrent(session)) {
+          if ('body' in response) void response.body.cancel().catch(() => undefined);
+          throw new Error('Listing Q&A unavailable');
+        }
+        return response;
       },
     };
 
     session.admission = admission;
     activeBound = session;
     scheduleBoundExpiry(grant.expiresAt);
+    scheduleBoundSync(session);
     return admission;
   }
 
@@ -593,6 +1376,7 @@ export function createMarketplaceListingContinuity(
           return { status: 'unavailable' };
         }
 
+        const serverApprovedRevision = restored.readbackRevision ?? restored.grant.minimumRevision;
         let readbackRevision: number | undefined;
         const entryState = documentEntryReadback.get(receiptKey);
         if (checked.snapshot.accountId === null) {
@@ -615,12 +1399,11 @@ export function createMarketplaceListingContinuity(
             readbackRevision = entryState.readbackRevision;
             entryState.floor = checked.snapshot.revision;
           } else {
-            const approvedRevision = restored.readbackRevision ?? restored.grant.minimumRevision;
-            if (approvedRevision <= journal.operation.revision || checked.snapshot.revision !== approvedRevision) {
+            if (serverApprovedRevision <= journal.operation.revision || checked.snapshot.revision !== serverApprovedRevision) {
               restored.key.fill(0);
               return { status: 'unavailable' };
             }
-            readbackRevision = approvedRevision;
+            readbackRevision = serverApprovedRevision;
             documentEntryReadback.set(receiptKey, { readbackRevision, floor: checked.snapshot.revision });
           }
         } else {
@@ -630,7 +1413,7 @@ export function createMarketplaceListingContinuity(
 
         const admission = ensureBoundAdmission(
           selection, journal.scope, credential, accountId, observedOwner,
-          restored.grant, restored.key, fenceRaw, loaded.raw, checked.snapshot.revision,
+          restored.grant, restored.key, fenceRaw, loaded.raw, serverApprovedRevision,
         );
         const intent: ListingReturnIntent = {
           scope: journal.scope,
@@ -678,6 +1461,7 @@ export function createMarketplaceListingContinuity(
     if (disposed) return;
     if (change === 'restore') {
       replacementRegistrationHref = undefined;
+      liveActivations.clear();
       withdrawBound();
       clock.invalidate();
     } else if (!attempt) {
@@ -720,9 +1504,13 @@ export function createMarketplaceListingContinuity(
     if (replacementRegistrationHref && win?.location.href !== replacementRegistrationHref) {
       replacementRegistrationHref = undefined;
     }
+    if (activeBound && boundSessionStillCurrent(activeBound)) {
+      scheduleBoundSync(activeBound);
+    }
   };
   const onPopState = () => { replacementRegistrationHref = undefined; };
   const onPageHide = () => {
+    liveActivations.clear();
     withdrawBound();
     clock.invalidate();
     notifyAdapter();
@@ -730,6 +1518,7 @@ export function createMarketplaceListingContinuity(
   const onPageShow = (event: PageTransitionEvent) => {
     if (event.persisted) {
       replacementRegistrationHref = undefined;
+      liveActivations.clear();
       withdrawBound();
       clock.invalidate();
       notifyAll();
@@ -746,6 +1535,7 @@ export function createMarketplaceListingContinuity(
     if (disposed) return;
     disposed = true;
     replacementRegistrationHref = undefined;
+    liveActivations.clear();
     withdrawBound();
     clock.invalidate();
     admissionProvider.dispose();
@@ -760,7 +1550,12 @@ export function createMarketplaceListingContinuity(
     notifyAll();
   }
 
-  const created: MarketplaceListingContinuity = Object.freeze({ admissionProvider, returnAdapter, dispose });
+  const created: MarketplaceListingContinuity = Object.freeze({
+    admissionProvider,
+    returnAdapter,
+    revoke: observeRevocation,
+    dispose,
+  });
   if (!options) continuities.set(document, created);
   return created;
 }
