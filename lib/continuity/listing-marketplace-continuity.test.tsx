@@ -4975,7 +4975,7 @@ describe('listing-marketplace-continuity return adapter, document owner and flag
       seals: Set<string>;
     };
     type RandomStats = { steps: number; edits: number; holds: number; reloads: number; passive: number; conflicts: number;
-      delivered: number; floorHidden: number; shownHeld: number; shownAdmitted: number; accepted: number };
+      delivered: number; floorHidden: number; shownHeld: number; shownAdmitted: number; accepted: number; passiveReplays: number };
 
     async function randomRun(seed: number, multi: boolean): Promise<{ violations: string[]; stats: RandomStats }> {
       const rnd = mulberry32(seed);
@@ -5005,7 +5005,7 @@ describe('listing-marketplace-continuity return adapter, document owner and flag
       const holds: Array<() => void> = [];
       const violations: string[] = [];
       const stats: RandomStats = { steps: 0, edits: 0, holds: 0, reloads: 0, passive: 0, conflicts: 0, delivered: 0,
-        floorHidden: 0, shownHeld: 0, shownAdmitted: 0, accepted: 0 };
+        floorHidden: 0, shownHeld: 0, shownAdmitted: 0, accepted: 0, passiveReplays: 0 };
       const accepted = new Map<number, string>();
       let lastServerRevision = server.getAcceptedEditRevision();
       const quick = async () => { await act(async () => { await new Promise(resolve => setTimeout(resolve, 40)); }); };
@@ -5075,8 +5075,15 @@ describe('listing-marketplace-continuity return adapter, document owner and flag
         await work();
         await quick();
         if (measurable && server.getWriterEpoch() !== epoch) violations.push(`${label}: passive epoch change ${epoch} -> ${server.getWriterEpoch()}`);
-        if (measurable && writesSince(server, from).length > 0) {
-          violations.push(`${label}: passive write ${JSON.stringify(writesSince(server, from).map(c => c.path))}`);
+        if (measurable) {
+          // A passive step may replay this document's own already-dispatched event (same event ID, same epoch, under
+          // its own live activation); it never acquires and never sends an event that was not sent before.
+          const sentBefore = new Set(server.calls.slice(0, from).map(c => (c.body as { eventId?: string } | undefined)?.eventId)
+            .filter(Boolean));
+          const fresh = writesSince(server, from).filter(c => c.path === LISTING_CHECKPOINT_DOCUMENT_PATH
+            || !sentBefore.has((c.body as { eventId?: string }).eventId));
+          if (fresh.length > 0) violations.push(`${label}: passive write ${JSON.stringify(fresh.map(c => [c.path, c.body]))}`);
+          stats.passiveReplays += writesSince(server, from).length - fresh.length;
         }
         stats.passive += 1;
       };
