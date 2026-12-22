@@ -226,13 +226,19 @@ describe('DashboardOverview seller setup 2FA state', () => {
     expect(section.getByText(publishCopy, { exact: true })).toBeTruthy();
     expect(section.getByRole('link', { name: 'Connect cloud storage' }).getAttribute('href')).toBe('/dashboard/seller-workspace');
     expect(section.queryByRole('link', { name: 'Use your own server (gateway)' })).toBeNull();
-    expect(section.getAllByRole('link').map(link => link.getAttribute('href'))).toEqual(['/dashboard/seller-workspace']);
     expect(sellerApi.getSellerPayouts).toHaveBeenCalledOnce();
     expect(section.queryByText(internationalCopy)).toBeNull();
     expect(await section.findByText("Couldn't load international payout options.")).toBeTruthy();
+    // No request is possible while the options are unknown, so the country line gives the support address.
+    expect(section.getAllByRole('link').map(link => link.getAttribute('href'))).toEqual([
+      'mailto:support@ai.market', '/dashboard/seller-workspace',
+    ]);
     fireEvent.click(section.getByRole('button', { name: 'Reload payout options' }));
     expect(await section.findByRole('button', { name: requestButton })).toBeTruthy();
     expect(section.queryByText("Couldn't load international payout options.")).toBeNull();
+    expect(section.getAllByRole('link').map(link => link.getAttribute('href'))).toEqual([
+      '#international-payout-request', '/dashboard/seller-workspace',
+    ]);
     expect(sellerApi.getSellerPayouts).toHaveBeenCalledTimes(2);
   });
 
