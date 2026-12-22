@@ -440,6 +440,18 @@ describe('gateway seller verification flow', () => {
     expect(gateway.startGatewayVerification).toHaveBeenCalledTimes(1);
     expect(gateway.probeGatewayVerification).toHaveBeenCalledTimes(1);
   });
+  it('after clearing unreadable saved progress, a paid start follows the running epoch and charges once (J5-05)', async () => {
+    window.localStorage.setItem(key, '{not-valid-json');
+    vi.mocked(gateway.startGatewayVerification).mockRejectedValueOnce({ response: { status: 409, data: { detail: { code: 'verification_in_progress', epoch_id: 'running-epoch' } } } });
+    vi.mocked(gateway.getGatewayVerificationEpoch).mockResolvedValue({ data: { ...epoch, verification_id: 'running-epoch', state: 'SCANNING_LOCAL' }, retryAfter: 2 });
+    await getQuote(); acknowledge();
+    fireEvent.click(screen.getByRole('button', { name: 'Start paid verification' }));
+    await screen.findByText('Verification is in progress. You can return to this page to check it.');
+    expect(gateway.getGatewayVerificationEpoch).toHaveBeenCalledWith('listing', 'running-epoch');
+    expect(JSON.parse(window.localStorage.getItem(key)!).epochId).toBe('running-epoch');
+    expect(gateway.startGatewayVerification).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('button', { name: 'Start paid verification' })).toBeNull();
+  });
   it('does not offer renewal for a terminal status still awaiting payment reconciliation', async () => {
     window.localStorage.setItem(key, JSON.stringify({ probeCommand: { confirm: true, preview_requested: false, idempotency_key: 'key' }, epochId: 'epoch' }));
     vi.mocked(gateway.getGatewayVerificationEpoch).mockResolvedValue({ data: { ...epoch, state: 'DECLINED', reconciliation_required: true }, retryAfter: 2 });
@@ -1071,7 +1083,7 @@ describe('Cloudflare verifier in the shared seller flow', () => {
   it('clears malformed saved localStorage JSON and remains usable instead of dead-ending (J5-05)', async () => {
     window.localStorage.setItem(key, '{not-valid-json');
     render(<GatewayVerificationFlow listingId="listing" sellerId="seller" />);
-    expect((await screen.findByRole('alert')).textContent).toMatch(/could not be read and was cleared/i);
+    expect((await screen.findByRole('alert')).textContent).toBe('We could not read the saved progress for this verification, so we cleared it. You can start again. If a paid verification is already running, we will show it and not charge you again.');
     expect(window.localStorage.getItem(key)).toBeNull();
     const checkBtn = screen.getByRole('button', { name: 'Check data and get quote' }) as HTMLButtonElement;
     expect(checkBtn.disabled).toBe(false);

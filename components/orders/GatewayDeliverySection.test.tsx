@@ -231,4 +231,91 @@ describe('buyer gateway delivery', () => {
     expect(await screen.findByText('Restart download')).toBeTruthy();
     expect(screen.queryByText('Download file')).toBeNull();
   });
+
+  describe('start time of an unstarted link', () => {
+    const NOW = Date.parse('2026-12-22T12:00:00Z');
+    const link = (token: string, start: number) => ({
+      token, browser_url: `https://door.example/v1/files/ab12?t=${token}`, download_url: 'https://door.example/v1/files/ab12', jti: token,
+      start_deadline: new Date(start).toISOString(), transfer_deadline: new Date(start + 3_600_000).toISOString(), resume_offset: 0,
+    });
+    // Today's backend keeps returning the link with reissue.allowed false. A long
+    // Retry-After keeps the regular poll out of the way.
+    const served = (permission: ReturnType<typeof link> | null) => success({ ...delivery, files: [{ ...file, permission, reissue: { allowed: permission === null, remaining_24h: 5, blocked_code: null } }] }, '3600');
+
+    it('keeps a link whose start time passed less than the clock grace ago', async () => {
+      vi.useFakeTimers({ now: NOW });
+      api.get.mockResolvedValue(served(link('old', NOW - 60_000)));
+      render(<Section orderId="order-1" />);
+      await act(async () => { await Promise.resolve(); });
+      expect(screen.getByRole('link', { name: 'Download file' })).toBeTruthy();
+      expect(screen.queryByText('Restart download')).toBeNull();
+    });
+
+    it('replaces the link with Restart while the page stays open and asks the server again', async () => {
+      vi.useFakeTimers({ now: NOW });
+      api.get.mockResolvedValue(served(link('old', NOW + 60_000)));
+      render(<Section orderId="order-1" />);
+      await act(async () => { await Promise.resolve(); });
+      expect(screen.getByRole('link', { name: 'Download file' })).toBeTruthy();
+      expect(api.get).toHaveBeenCalledTimes(1);
+      await act(async () => { await vi.advanceTimersByTimeAsync(3 * 60_000 - 1); });
+      expect(screen.getByRole('link', { name: 'Download file' })).toBeTruthy();
+      await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+      expect(screen.queryByRole('link', { name: 'Download file' })).toBeNull();
+      expect(screen.getByText('Restart download')).toBeTruthy();
+      expect(api.get).toHaveBeenCalledTimes(2);
+    });
+
+    it('keeps the link if the server reports the download started before the start time', async () => {
+      vi.useFakeTimers({ now: NOW });
+      const old = link('old', NOW + 60_000);
+      api.get.mockResolvedValueOnce(served(old))
+        .mockResolvedValue(success({ ...delivery, files: [{ ...file, state: 'in_progress', transmitted_bytes: 4, permission: old, reissue: { allowed: false, remaining_24h: 5, blocked_code: null } }] }, '3600'));
+      render(<Section orderId="order-1" />);
+      await act(async () => { await Promise.resolve(); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(3 * 60_000); });
+      expect(api.get).toHaveBeenCalledTimes(2);
+      expect(screen.getByRole('link', { name: 'Download file' })).toBeTruthy();
+      expect(screen.queryByText('Restart download')).toBeNull();
+    });
+
+    it('follows the server when it drops the link itself (backend #1511)', async () => {
+      vi.useFakeTimers({ now: NOW });
+      api.get.mockResolvedValueOnce(served(link('old', NOW + 60_000))).mockResolvedValue(served(null));
+      render(<Section orderId="order-1" />);
+      await act(async () => { await Promise.resolve(); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(3 * 60_000); });
+      expect(screen.queryByRole('link', { name: 'Download file' })).toBeNull();
+      expect(screen.getAllByText('Restart download')).toHaveLength(1);
+    });
+
+    it('does not offer Restart for a passed start time when the server blocks re-issue', async () => {
+      vi.useFakeTimers({ now: NOW });
+      api.get.mockResolvedValue(success({ ...delivery, files: [{ ...file, permission: link('old', NOW - 3_600_000), reissue: { allowed: false, remaining_24h: 0, blocked_code: 'rate_limited' } }] }));
+      render(<Section orderId="order-1" />);
+      await act(async () => { await Promise.resolve(); });
+      expect(screen.getByText(BLOCKED_MESSAGES.rate_limited)).toBeTruthy();
+      expect(screen.queryByText('Restart download')).toBeNull();
+      expect(screen.queryByRole('link', { name: 'Download file' })).toBeNull();
+    });
+
+    it('keeps a new link when the buyer clock runs 20 minutes ahead of the server', async () => {
+      vi.useFakeTimers({ now: NOW });
+      const serverNow = NOW - 20 * 60_000;
+      const fresh = link('new', serverNow + 15 * 60_000);
+      api.get.mockResolvedValueOnce(served(link('old', serverNow - 60 * 60_000))).mockResolvedValue(served(fresh));
+      api.post.mockResolvedValueOnce({ data: fresh });
+      render(<Section orderId="order-1" />);
+      await act(async () => { await Promise.resolve(); });
+      await act(async () => { fireEvent.click(screen.getByText('Restart download')); await Promise.resolve(); });
+      expect(api.post).toHaveBeenCalledWith('/orders/order-1/gateway-delivery/files/ab12/permissions', { mode: 'restart' });
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      expect(screen.getByRole('link', { name: 'Download file' }).getAttribute('href')).toBe(fresh.browser_url);
+      expect(screen.queryByText('Restart download')).toBeNull();
+      // It still closes on the server's schedule: 15 minutes plus the grace.
+      await act(async () => { await vi.advanceTimersByTimeAsync(17 * 60_000 + 1000); });
+      expect(screen.queryByRole('link', { name: 'Download file' })).toBeNull();
+      expect(screen.getByText('Restart download')).toBeTruthy();
+    });
+  });
 });

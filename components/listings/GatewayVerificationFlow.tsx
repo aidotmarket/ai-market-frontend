@@ -70,8 +70,9 @@ export default function GatewayVerificationFlow({ listingId, sellerId, verifier,
   const aws = verifier?.kind === 'aws';
   const cloudflare = verifier?.kind === 'cloudflare';
   const cloud = aws || cloudflare;
-  // Recovery uses this browser’s localStorage only. Clearing it or switching
-  // browsers loses the attempt/epoch ID; this contract cannot discover it again.
+  // Recovery uses this browser’s localStorage. Clearing it or switching browsers
+  // loses the attempt/epoch ID. A paid start is still safe: the server refuses a
+  // second one with verification_in_progress and the running epoch ID.
   const storageKey = `gateway-verification:${sellerId}:${listingId}`;
   const attempt = useRef<Attempt | null>(null);
   const lock = useRef(false);
@@ -215,7 +216,9 @@ export default function GatewayVerificationFlow({ listingId, sellerId, verifier,
       try { window.localStorage.removeItem(storageKey); } catch { /* ignore */ }
       attempt.current = null;
       setReady(true);
-      setError('Your saved browser state for this verification could not be read and was cleared. You can check status or start again.');
+      // Safe to clear: the server checks for a running paid verification before it
+      // takes any payment, and answers with its epoch ID, which we then follow.
+      setError('We could not read the saved progress for this verification, so we cleared it. You can start again. If a paid verification is already running, we will show it and not charge you again.');
     }
     return () => { mounted.current = false; };
   }, [storageKey]);
@@ -284,6 +287,8 @@ export default function GatewayVerificationFlow({ listingId, sellerId, verifier,
       let response;
       try { response = await probeGatewayVerification(listingId, saved.probeCommand); }
       catch (cause) {
+        // The probe endpoint maps this refusal (backend #1511), but no backend
+        // raises it from a probe yet; the paid start below is the real guard.
         const refusal = gatewayVerificationError(cause);
         if (refusal.status === 409 && refusal.code === 'verification_in_progress' && refusal.epochId) {
           save({ ...saved, epochId: refusal.epochId });
