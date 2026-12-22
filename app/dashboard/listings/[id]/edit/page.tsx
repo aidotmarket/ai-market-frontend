@@ -111,6 +111,8 @@ export default function EditListingPage() {
   const unsavedChanges = !!savedData && (editableFields(data) !== editableFields(savedData) || tagInput.trim() !== '');
   const [termsRefusal, setTermsRefusal] = useState<SellerTermsRefusal | null>(null);
   const tagInputRef = useRef<HTMLInputElement>(null);
+  // The key of a licence choice stored on a Terms refusal, so later changes replace it.
+  const keptLicenceKey = useRef<string | null>(null);
   const [editingTag, setEditingTag] = useState<string | null>(null);
   const [rejectedTags, setRejectedTags] = useState<Set<string> | null>(null);
   const tagInputOverlong = normalizeListingTags([tagInput], { keepOverlong: true }).some(tagTooLong);
@@ -327,6 +329,7 @@ export default function EditListingPage() {
       else await publishListing(id);
       setTermsRefusal(null);
       if (account) discardTermsReturnStash(termsLicenceKey(account, id));
+      keptLicenceKey.current = null;
       toast('Listing published', 'success');
       notifyCapabilitiesChanged();
       setData((prev) => ({ ...prev, status: 'published' }));
@@ -336,7 +339,8 @@ export default function EditListingPage() {
       if (termsFailure) {
         // Nothing was published; keep the unsaved licence choice for the return from the Terms page.
         if (termsFailure === 'acceptance_required' && account && (listingLicensesEnabled || hasEvaluationOnlySelection(licenseSelection))) {
-          stashForTermsReturn(termsLicenceKey(account, id), licenseSelection);
+          keptLicenceKey.current = termsLicenceKey(account, id);
+          stashForTermsReturn(keptLicenceKey.current, licenseSelection);
         }
         setTermsRefusal(termsFailure);
         return;
@@ -621,8 +625,9 @@ export default function EditListingPage() {
       <ListingDocumentsEditor listingId={id}/>
 
       {(listingLicensesEnabled || hasEvaluationOnlySelection(licenseSelection)) && <SellerLicenseSelection key={JSON.stringify([account,id])} value={licenseSelection} onChange={selection=>{
-        // A choice kept for the Terms return is stale once the seller changes it.
-        if (termsRefusal && account) discardTermsReturnStash(termsLicenceKey(account, id));
+        // A choice kept for the Terms return is replaced by the seller's latest change.
+        const kept = account ? termsLicenceKey(account, id) : null;
+        if (kept && keptLicenceKey.current === kept) stashForTermsReturn(kept, selection);
         setLicenceEdit({account,id,selection});
       }} disabled={saving} evaluationOnlyEnabled={evaluationOnlyEnabled} />}
 

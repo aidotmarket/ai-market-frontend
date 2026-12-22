@@ -390,19 +390,48 @@ it('removes the kept draft input once the draft is created in the same tab', () 
 }));
 
 it.each([
-  ['title', () => fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Changed title' } })],
-  ['description', () => fireEvent.change(screen.getByLabelText('Description'), { target: { value: 'A changed data set' } })],
-  ['price', () => fireEvent.change(screen.getByLabelText('Price (USD)', { exact: true }), { target: { value: '30' } })],
-  ['file selection', () => fireEvent.click(screen.getByLabelText(`Select ${describedFile.display_name}`))],
-])('removes the kept draft input when the seller changes the %s after a Terms refusal', (_field, change) => asSeller(async () => {
+  ['title', () => fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Changed title' } }), { title: 'Changed title' }],
+  ['description', () => fireEvent.change(screen.getByLabelText('Description'), { target: { value: 'A changed data set' } }), { description: 'A changed data set' }],
+  ['price', () => fireEvent.change(screen.getByLabelText('Price (USD)', { exact: true }), { target: { value: '30' } }), { price: '30' }],
+  ['file selection', () => fireEvent.click(screen.getByLabelText(`Select ${describedFile.display_name}`)), { fileIds: [] }],
+])('stores the %s the seller changes after a Terms refusal in place of the kept one', (_field, change, changed) => asSeller(async () => {
   api.files.mockResolvedValue({ files: [describedFile], next_cursor: null });
   api.createDraft.mockRejectedValueOnce(termsRequired);
   await ready();
   await submitDraft('Kept title');
   await screen.findByRole('link', { name: 'Review and accept Terms' });
-  expect(sessionStorage.getItem(draftStashKey)).not.toBeNull();
+  const kept = { title: 'Kept title', description: 'A useful data set', price: '0', fileIds: [describedFile.file_id] };
+  expect(JSON.parse(sessionStorage.getItem(draftStashKey)!)).toEqual(kept);
   change();
-  expect(sessionStorage.getItem(draftStashKey)).toBeNull();
+  expect(JSON.parse(sessionStorage.getItem(draftStashKey)!)).toEqual({ ...kept, ...changed });
+}));
+
+it('brings back the input the seller edited after a Terms refusal', () => asSeller(async () => {
+  api.files.mockResolvedValue({ files: [describedFile], next_cursor: null });
+  api.createDraft.mockRejectedValueOnce(termsRequired);
+  await ready();
+  await submitDraft('Kept titel');
+  await screen.findByRole('link', { name: 'Review and accept Terms' });
+  fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Kept title' } });
+  fireEvent.change(screen.getByLabelText('Price (USD)', { exact: true }), { target: { value: '30' } });
+  cleanup();
+
+  // Back from the acceptance page: the latest edits are on the form.
+  await ready();
+  expect((screen.getByLabelText('Title') as HTMLInputElement).value).toBe('Kept title');
+  expect((screen.getByLabelText('Description') as HTMLTextAreaElement).value).toBe('A useful data set');
+  expect((screen.getByLabelText('Price (USD)', { exact: true }) as HTMLInputElement).value).toBe('30');
+  expect((screen.getByLabelText(`Select ${describedFile.display_name}`) as HTMLInputElement).checked).toBe(true);
+}));
+
+it('stores nothing when the seller edits after a Terms check outage', () => asSeller(async () => {
+  api.files.mockResolvedValue({ files: [describedFile], next_cursor: null });
+  api.createDraft.mockRejectedValueOnce(termsUnavailable);
+  await ready();
+  await submitDraft();
+  await screen.findByText("We couldn't check your Terms acceptance. Nothing is saved yet. Try again.");
+  fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Changed title' } });
+  expect(sessionStorage.length).toBe(0);
 }));
 
 it('says when some kept file selections could not be restored on return', () => asSeller(async () => {

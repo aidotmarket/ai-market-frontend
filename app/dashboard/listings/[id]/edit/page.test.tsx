@@ -926,10 +926,35 @@ describe('EditListingPage', () => {
       expect(sessionStorage.getItem(licenceKey)).toBeNull();
     });
 
-    it('removes the kept licence choice when the seller changes it after a Terms refusal', async () => {
+    it('stores the licence choice the seller changes after a Terms refusal in place of the kept one', async () => {
+      await refusedWithLicence();
+      expect(JSON.parse(sessionStorage.getItem(licenceKey)!).ai_training).toBe(true);
+      fireEvent.click(screen.getByLabelText('Allow AI/ML training'));
+      expect(JSON.parse(sessionStorage.getItem(licenceKey)!).ai_training).toBe(false);
+    });
+
+    it('brings back the licence choice the seller changed after a Terms refusal', async () => {
       await refusedWithLicence();
       fireEvent.click(screen.getByLabelText('Allow AI/ML training'));
-      expect(sessionStorage.getItem(licenceKey)).toBeNull();
+      cleanup();
+
+      // The acceptance page sends the seller back to the same editor.
+      render(<EditListingPage />);
+      await screen.findByRole('button', { name: 'Publish' });
+      expect((screen.getByLabelText('Allow AI/ML training') as HTMLInputElement).checked).toBe(false);
+      expect((screen.getByLabelText('Signer full name') as HTMLInputElement).value).toBe('Sam Seller');
+    });
+
+    it('stores no licence choice when the seller changes it after a Terms check outage', async () => {
+      useAuthStore.setState({ ...initialAuth, user: { id: 'seller-1' } as never, token: 'token', isAuthenticated: true, hydrated: true }, true);
+      listingsApi.getListing.mockResolvedValue({ ...baseListing, status: 'unlisted' });
+      capabilitiesApi.getSellerWorkspaceCapabilities.mockResolvedValue({ listing_licenses: true });
+      listingsApi.publishListing.mockRejectedValueOnce(unavailable);
+      render(<EditListingPage />);
+      fireEvent.click(await completeLicence());
+      await screen.findByText("We couldn't check your Terms acceptance. Your draft is saved. Try again.");
+      fireEvent.click(screen.getByLabelText('Allow AI/ML training'));
+      expect(sessionStorage.length).toBe(0);
     });
 
     it.each([
