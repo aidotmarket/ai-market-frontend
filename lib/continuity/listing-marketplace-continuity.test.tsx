@@ -2,6 +2,8 @@
 // @vitest-environment-options {"url":"https://market.example.test/"}
 
 import { StrictMode, type AnchorHTMLAttributes, type ReactNode } from 'react';
+import { sha256 } from '@noble/hashes/sha2.js';
+import { utf8ToBytes } from '@noble/hashes/utils.js';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AxiosAdapter, InternalAxiosRequestConfig } from 'axios';
@@ -144,6 +146,15 @@ function sseResponse(urlPath: string, events: string) {
   return res;
 }
 
+/** The event ID a seal carries under one writer epoch (the documented derivation, recomputed independently here). */
+function sealEventId(sealId: string, epoch: number, revision: number): string {
+  const digest = sha256(utf8ToBytes(`ai-market:listing-writer-event:v1:${sealId}:${epoch}:${revision}`));
+  digest[6] = (digest[6] & 0x0f) | 0x40;
+  digest[8] = (digest[8] & 0x3f) | 0x80;
+  const hex = Array.from(digest.subarray(0, 16), byte => byte.toString(16).padStart(2, '0')).join('');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
+
 /** Independent in-memory copy of a Storage area, modelling a native tab clone's copied sessionStorage. */
 function copyStorage(source: Storage): Storage {
   const items = new Map<string, string>();
@@ -173,8 +184,11 @@ function createServerHarness() {
   let registrationReplacement = false;
   let returnEndpointsStatus: 'mounted' | 404 | 403 = 'mounted';
   let readbackRevision: number | undefined;
-  /** Models the optional `readbackAcceptedEventId` the backend is adding to /return/restore (off by default). */
-  let reportAcceptedEvent = false;
+  /**
+   * Models the optional `readbackAcceptedEventId` on /return/restore. ON by default, matching the paired backend
+   * (ai-market-backend 1a5e2ed6, `bound_restore_metadata`); a small set of scenarios also runs with it off (older server).
+   */
+  let reportAcceptedEvent = true;
   let pendingStream: Promise<Response> | undefined;
   let nextStreamEvents = [
     'event: progress\ndata: {"type":"progress","stage":"working"}\n\n',
@@ -812,6 +826,25 @@ function createServerHarness() {
       acceptedEditRevision += 1;
       minimumRevision = Math.max(minimumRevision, acceptedEditRevision);
       if (prepared) prepared.revision = acceptedEditRevision;
+    },
+    /**
+     * Another signed-in tab of the same flow acquires (naming the current accepted edit) and advances with different
+     * text at the next revision: the bound custody path (document then /return/advance). The handoff attempt and its
+     * reservation are unchanged, as in the Lua once the grant is bound.
+     */
+    foreignBoundEdit: () => {
+      writerEpoch += 1;
+      custodyDocumentId = `foreign-doc-${writerEpoch}`;
+      activeActivationId = `0f0f0f0f-0000-4000-8000-${String(writerEpoch).padStart(12, '0')}`;
+      const eventId = `0b0b0b0b-0000-4000-8000-${String(acceptedEditRevision + 1).padStart(12, '0')}`;
+      editRecords.set(eventId, {
+        bound: true, activationId: activeActivationId, epoch: writerEpoch, previousEventId: acceptedEditEventId,
+        previousRevision: acceptedEditRevision, nextRevision: acceptedEditRevision + 1,
+      });
+      acceptedEditEventId = eventId;
+      acceptedEditRevision += 1;
+      minimumRevision = Math.max(minimumRevision, acceptedEditRevision);
+      if (minimumRevision > (prepared?.revision ?? 0)) readbackRevision = minimumRevision;
     },
     reservationLog,
     getCustody: () => ({
@@ -3237,10 +3270,13 @@ describe('listing-marketplace-continuity return adapter, document owner and flag
         || c.path === LISTING_CHECKPOINT_NAVIGATION_PATH || c.path === LISTING_CHECKPOINT_DOCUMENT_PATH)
         && (c.body as { recover?: boolean }).recover !== true);
 
-    it('keeps a passive clone read-only while the original delivers N+3 after its held E1 reply, with no false conflict', async () => {
+    it.each(['reported', 'absent'] as const)(
+      'keeps a passive clone read-only while the original delivers N+3 after its held E1 reply, with no false conflict (accepted event %s)',
+      async field => {
       const server = createServerHarness();
       server.setHandoff({ accountId: buyerA, method: 'password' });
-      let { orig, view, base, epoch, e1, cloneStorage, releaseE1 } = await heldE1WithCopiedN2(server, 'passive-n3');
+      server.setReportAcceptedEvent(field === 'reported');
+      let { orig, view, base, epoch, e1, cloneStorage, releaseE1 } = await heldE1WithCopiedN2(server, `passive-n3-${field}`);
       const custodyBefore = server.getCustody();
 
       // The passive clone reconciles, is focused, and reloads completely, all while E1's reply is held.
@@ -3279,7 +3315,7 @@ describe('listing-marketplace-continuity return adapter, document owner and flag
       editQuestion('Original after the passive clone');
       await waitFor(() => expect(server.getAcceptedEditRevision()).toBe(base + 4));
       expect(server.getWriterEpoch()).toBe(epoch);
-      ({ orig, view } = await reloadBound(server, 'passive-n3-reload', { orig, view }));
+      ({ orig, view } = await reloadBound(server, `passive-n3-${field}-reload`, { orig, view }));
       await waitFor(() => expect(currentQuestion()).toBe('Original after the passive clone'));
       const reload = await orig.continuity.returnAdapter.reconcile({ document, pathname: destination }, new AbortController().signal);
       expect(reload).toMatchObject({ status: 'completed', readbackRevision: base + 4 });
@@ -3287,7 +3323,8 @@ describe('listing-marketplace-continuity return adapter, document owner and flag
       expect(writes.createInquiry).not.toHaveBeenCalled();
       view.unmount();
       server.disposeAll();
-    });
+      },
+    );
 
     it('lets exactly one side continue when the customer edits in the clone: the other shows the conflict with its own text', async () => {
       const server = createServerHarness();
@@ -3673,12 +3710,15 @@ describe('listing-marketplace-continuity return adapter, document owner and flag
       server.disposeAll();
     });
 
-    it.each(['equal', 'ahead'] as const)(
-      "shows this tab's own sealed text after a reload of a divergent bound tab, not saved for sign-in (%s)",
-      async mode => {
+    it.each([
+      ['equal', 'reported'], ['ahead', 'reported'], ['equal', 'absent'], ['ahead', 'absent'],
+    ] as const)(
+      "shows this tab's own sealed text after a reload of a divergent bound tab, not saved for sign-in (%s, accepted event %s)",
+      async (mode, field) => {
         const server = createServerHarness();
         server.setHandoff({ accountId: buyerA, method: 'password' });
-        const conflict = await boundConflict(server, `bound-reload-${mode}`, mode);
+        server.setReportAcceptedEvent(field === 'reported');
+        const conflict = await boundConflict(server, `bound-reload-${mode}-${field}`, mode);
         const { base, clone, cloneStorage, cloneAdmission, own } = conflict;
         const custody = server.getCustody();
         const minimumRevision = server.getMinimumRevision();
@@ -3689,18 +3729,20 @@ describe('listing-marketplace-continuity return adapter, document owner and flag
         clone.continuity.dispose();
 
         const start = server.calls.length;
-        const { view } = await reloadBound(server, `bound-reload-${mode}-reload`, conflict);
+        const { view } = await reloadBound(server, `bound-reload-${mode}-${field}-reload`, conflict);
         await waitFor(() => expect(currentQuestion()).toBe(own));
-        const field = screen.getByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' });
-        if (mode === 'equal') {
-          // The seal is the server's revision: the existing verified admission shows it with the conflict.
+        const textbox = screen.getByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' });
+        if (mode === 'equal' && field === 'absent') {
+          // An older server does not say whose edit it holds at this revision: the existing verified admission shows
+          // the seal with the conflict this tab already recorded.
           expect(await screen.findByText(copy.writerConflictSignedIn)).toBeTruthy();
           expect(screen.queryByText(copy.writerConflictReloadedSignedIn)).toBeNull();
         } else {
-          // Ahead of the server: shown read-only, marked as not saved for sign-in, with no action that writes.
+          // Ahead of the server, or at its revision when the server says the edit there is another tab's: never an
+          // ordinary admission. Shown read-only, marked as not saved, with no action that writes.
           expect((await screen.findByText(copy.writerConflictReloadedSignedIn)).getAttribute('role')).toBe('alert');
           expect(screen.queryByText(copy.writerConflictSignedIn)).toBeNull();
-          expect(field.readOnly).toBe(true);
+          expect(textbox.readOnly).toBe(true);
           expect(screen.queryByRole('button', { name: 'Ask allAI' })).toBeNull();
           expect(screen.queryByRole('button', { name: copy.askSeller })).toBeNull();
           for (const line of [copy.qaUnavailable, copy.qaUnavailableWithText, copy.qaEnded, copy.qaEndedWithDraft]) expect(screen.queryByText(line)).toBeNull();
@@ -4425,6 +4467,513 @@ describe('listing-marketplace-continuity return adapter, document owner and flag
       view.unmount();
       server.disposeAll();
     });
+
+    type SealJournal = Journal & {
+      priorSeals?: Array<{ revision: number; sealId: string }>;
+      pendingDocument?: { compareEpoch: number; activationId: string | null };
+      sealFloor?: number;
+    };
+    const sealJournal = (storage: Storage = sessionStorage) => readJournal(storage) as SealJournal;
+    /** Every seal identity the journal remembers, ascending: the ancestry a copy of this tab can recognise. */
+    const ancestry = (journal: SealJournal) => [...(journal.priorSeals ?? []), ...(journal.unsentSeal ? [journal.unsentSeal] : [])];
+    const editable = async () => {
+      await waitFor(() => expect(screen.getByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' }).readOnly).toBe(false));
+    };
+
+    /**
+     * How a held reply behaves: `applied` commits on the server and its reply is held; `stale` is held before it reaches
+     * the server (so a foreign commit in between makes it stale); `lost` commits and its reply never arrives.
+     */
+    type HeldReply = 'applied' | 'stale' | 'lost';
+    function holdNext(server: ReturnType<typeof createServerHarness>, path: string, reply: HeldReply) {
+      let release: (() => void) | undefined;
+      const held = new Promise<void>(resolve => { release = resolve; });
+      let reached = false;
+      server.injectFailure(path, async execute => {
+        reached = true;
+        if (reply === 'stale') {
+          await held;
+          return await execute();
+        }
+        const committed = await execute();
+        await held;
+        if (reply === 'lost') throw new Error('Synthetic lost reply after commit');
+        return committed;
+      });
+      return { reached: () => reached, release: () => release!() };
+    }
+
+    /**
+     * The losing tab's complete reload shows its exact latest question, read-only, with a copy action that copies
+     * exactly that text, and writes nothing.
+     */
+    async function expectReloadShowsOwnLatest(server: ReturnType<typeof createServerHarness>, key: string,
+      previous: { orig: { continuity: MarketplaceListingContinuity }; view: ReturnType<typeof render> }, latest: string) {
+      const journal = sessionStorage.getItem(LISTING_WRITER_JOURNAL);
+      const start = server.calls.length;
+      const reloaded = await reloadBound(server, key, previous);
+      await waitFor(() => expect(currentQuestion()).toBe(latest));
+      expect(await screen.findByText(copy.writerConflictReloadedSignedIn)).toBeTruthy();
+      expect(reloaded.orig.continuity.returnAdapter.conflictText?.current()).toMatchObject({ listingId, destination, question: latest });
+      expect(reloaded.orig.continuity.returnAdapter.conflictText?.current()?.stillCurrent()).toBe(true);
+      const writeText = vi.fn(async (_text: string) => undefined);
+      const restoreClipboard = stubClipboard(writeText);
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: copy.copyOwnQuestion })); });
+      expect(writeText).toHaveBeenCalledExactlyOnceWith(latest);
+      expect(await screen.findByText(copy.ownQuestionCopied)).toBeTruthy();
+      restoreClipboard();
+      await settle();
+      expect(writesSince(server, start)).toHaveLength(0);
+      expect(sessionStorage.getItem(LISTING_WRITER_JOURNAL)).toBe(journal);
+      return reloaded;
+    }
+
+    /** Exactly one non-recover advance carried `revision`, under the identity recorded when that seal was made. */
+    function expectDeliveredOnceWithOriginalIdentity(server: ReturnType<typeof createServerHarness>, from: number,
+      seal: { revision: number; sealId: string }) {
+      const sent = server.calls.slice(from).filter(c => c.path === LISTING_RETURN_ADVANCE_PATH
+        && (c.body as { recover?: boolean }).recover !== true && (c.body as { nextRevision: number }).nextRevision === seal.revision)
+        .map(c => c.body as { eventId: string; epoch: number });
+      expect(sent).toHaveLength(1);
+      expect(sent[0].eventId).toBe(sealEventId(seal.sealId, sent[0].epoch, seal.revision));
+      expect(server.getAcceptedEditEventId()).toBe(sent[0].eventId);
+      expect(server.getAcceptedEditRevision()).toBe(seal.revision);
+    }
+
+    /** A bound tab reloaded completely: it holds the accepted base but no live writer, so its next edit must acquire. */
+    async function restoredWithoutWriter(server: ReturnType<typeof createServerHarness>, key: string) {
+      const first = await boundOriginal(server, key);
+      const base = server.getAcceptedEditRevision();
+      const baseEventId = server.getAcceptedEditEventId();
+      const reloaded = await reloadBound(server, `${key}-reload`, first);
+      await waitFor(() => expect(currentQuestion()).toBe('Shared base text'));
+      await editable();
+      await settle();
+      return { ...reloaded, base, baseEventId, epoch: server.getWriterEpoch() };
+    }
+
+    it.each<[HeldReply, boolean]>([
+      ['applied', false], ['applied', true], ['stale', true], ['lost', false], ['lost', true],
+    ])('keeps the latest seal, target and ancestry when a delayed %s acquisition reply lands after two more edits (other tab commits: %s)',
+      async (reply, foreign) => {
+        const server = createServerHarness();
+        server.setHandoff({ accountId: buyerA, method: 'password' });
+        let { orig, view, base, baseEventId, epoch } = await restoredWithoutWriter(server, `acq-${reply}-${foreign}`);
+        const start = server.calls.length;
+
+        // The first edit after the reload stages a replacement acquisition; its reply is held.
+        const hold = holdNext(server, LISTING_CHECKPOINT_DOCUMENT_PATH, reply);
+        editQuestion('Edit at N+1');
+        await waitFor(() => expect(hold.reached()).toBe(true));
+        expect(sealJournal().pendingDocument).toBeDefined();
+        // Two further edits while the reply is outstanding: recorded synchronously by the checkpoint hook.
+        editQuestion('Edit at N+2');
+        editQuestion('Latest edit at N+3');
+        const sealedJournal = sealJournal();
+        expect(sealedJournal.unsentSeal?.revision).toBe(base + 3);
+        expect(sealedJournal.pendingBoundRevision).toBe(base + 3);
+        const latestSeal = sealedJournal.unsentSeal!;
+        const sealedAncestry = ancestry(sealedJournal);
+        expect(sealedAncestry.map(seal => seal.revision)).toEqual([base + 1, base + 2, base + 3]);
+
+        let winner: ReturnType<typeof server.getCustody> | undefined;
+        if (foreign) {
+          // Another tab commits different text at N+1 while the reply is outstanding.
+          server.foreignBoundEdit();
+          winner = server.getCustody();
+        }
+        await act(async () => { hold.release(); });
+        await settle();
+        await settle();
+
+        if (foreign) {
+          // Conflict with the foreign winner, which is unchanged; the latest seal, its target and the whole ancestry
+          // survive with their original identities.
+          const journal = sealJournal();
+          expect(journal.conflict).toEqual({ acceptedRevision: base + 1, acceptedEventId: winner!.acceptedEventId });
+          expect(journal.acceptedRevision).toBe(base);
+          expect(journal.acceptedEventId).toBe(baseEventId);
+          expect(journal.unsentSeal).toEqual(latestSeal);
+          expect(journal.pendingBoundRevision).toBe(base + 3);
+          expect(ancestry(journal)).toEqual(sealedAncestry);
+          expect(server.getCustody()).toEqual(winner);
+          expect(server.calls.slice(start).filter(c => c.path === LISTING_RETURN_ADVANCE_PATH
+            && (c.body as { recover?: boolean }).recover !== true && server.getAcceptedEditEventId() === (c.body as { eventId: string }).eventId))
+            .toHaveLength(0);
+          ({ orig, view } = await expectReloadShowsOwnLatest(server, `acq-${reply}-${foreign}-final`, { orig, view }, 'Latest edit at N+3'));
+          expect(server.getCustody()).toEqual(winner);
+        } else {
+          // No other tab: the latest edit is delivered once, under the identity recorded when it was sealed.
+          await waitFor(() => expect(server.getAcceptedEditRevision()).toBe(base + 3));
+          expectDeliveredOnceWithOriginalIdentity(server, start, latestSeal);
+          expect(server.calls.slice(start).filter(c => c.path === LISTING_RETURN_ADVANCE_PATH
+            && (c.body as { recover?: boolean }).recover !== true)).toHaveLength(1);
+          const journal = sealJournal();
+          expect(journal.conflict).toBeUndefined();
+          expect(journal.acceptedRevision).toBe(base + 3);
+          expect(journal.unsentSeal).toBeUndefined();
+          expect(screen.queryByText(copy.writerConflictSignedIn)).toBeNull();
+          expect(server.getWriterEpoch()).toBeGreaterThan(epoch);
+          ({ orig, view } = await reloadBound(server, `acq-${reply}-final`, { orig, view }));
+          await waitFor(() => expect(currentQuestion()).toBe('Latest edit at N+3'));
+          const reload = await orig.continuity.returnAdapter.reconcile({ document, pathname: destination }, new AbortController().signal);
+          expect(reload).toMatchObject({ status: 'completed', readbackRevision: base + 3 });
+        }
+        expect(writes.createInquiry).not.toHaveBeenCalled();
+        view.unmount();
+        server.disposeAll();
+      });
+
+    it('fails closed when a conflict is recorded while an acquisition reply is held: the late reply replaces nothing', async () => {
+      const server = createServerHarness();
+      server.setHandoff({ accountId: buyerA, method: 'password' });
+      let { orig, view, base, baseEventId } = await restoredWithoutWriter(server, 'acq-identity');
+      const hold = holdNext(server, LISTING_CHECKPOINT_DOCUMENT_PATH, 'applied');
+      editQuestion('Edit at N+1');
+      await waitFor(() => expect(hold.reached()).toBe(true));
+      editQuestion('Latest edit at N+2');
+      const latestSeal = sealJournal().unsentSeal!;
+      // Another tab commits at N+1; this tab reconciles while its own acquisition reply is still outstanding and
+      // records the conflict (outside the writer queue).
+      server.foreignBoundEdit();
+      const winner = server.getCustody();
+      const reconciled = await orig.continuity.returnAdapter.reconcile({ document, pathname: destination }, new AbortController().signal);
+      expect(reconciled.status).not.toBe('completed');
+      const conflicted = sealJournal();
+      expect(conflicted.conflict).toEqual({ acceptedRevision: base + 1, acceptedEventId: winner.acceptedEventId });
+      const conflictedRaw = sessionStorage.getItem(LISTING_WRITER_JOURNAL);
+      const start = server.calls.length;
+      // The applied reply lands: the journal no longer records that acquisition, so it is not applied over the conflict.
+      await act(async () => { hold.release(); });
+      await settle();
+      await settle();
+      expect(sessionStorage.getItem(LISTING_WRITER_JOURNAL)).toBe(conflictedRaw);
+      expect(sealJournal()).toMatchObject({ acceptedRevision: base, acceptedEventId: baseEventId, unsentSeal: latestSeal });
+      expect(writesSince(server, start)).toHaveLength(0);
+      expect(server.getCustody()).toEqual(winner);
+      ({ orig, view } = await expectReloadShowsOwnLatest(server, 'acq-identity-final', { orig, view }, 'Latest edit at N+2'));
+      expect(server.getCustody()).toEqual(winner);
+      view.unmount();
+      server.disposeAll();
+    });
+
+    type Inherited = 'pending-document' | 'pending-edit';
+    /**
+     * Reloads a tab whose journal still holds an event that never reached the server (a staged acquisition or a
+     * bound edit), then makes the next edit. That edit settles the inherited event first; its reply is held.
+     */
+    async function inheritedEvent(server: ReturnType<typeof createServerHarness>, key: string, inherited: Inherited) {
+      let session: { orig: { continuity: MarketplaceListingContinuity }; view: ReturnType<typeof render> };
+      let base: number;
+      if (inherited === 'pending-document') {
+        const restored = await restoredWithoutWriter(server, key);
+        base = restored.base;
+        server.injectFailure(LISTING_CHECKPOINT_DOCUMENT_PATH, 'network');
+        editQuestion('Edit at N+1');
+        await waitFor(() => expect(sealJournal().pendingDocument).toBeDefined());
+        session = restored;
+      } else {
+        session = await boundOriginal(server, key);
+        base = server.getAcceptedEditRevision();
+        server.injectFailure(LISTING_RETURN_ADVANCE_PATH, 'network');
+        editQuestion('Edit at N+1');
+        await waitFor(() => expect(server.calls.filter(c => c.path === LISTING_RETURN_ADVANCE_PATH
+          && (c.body as { nextRevision: number }).nextRevision === base + 1)).toHaveLength(1));
+        expect(sealJournal().pendingEdit?.nextRevision).toBe(base + 1);
+      }
+      await settle();
+      expect(server.getAcceptedEditRevision()).toBe(base);
+      const inheritedJournal = sealJournal();
+      // Reload: the passive reconcile leaves the inherited event journaled and shows the tab's own text, unsent.
+      const epoch = server.getWriterEpoch();
+      const reloaded = await reloadBound(server, `${key}-reload`, session);
+      await waitFor(() => expect(currentQuestion()).toBe('Edit at N+1'));
+      await editable();
+      await settle();
+      expect(server.getWriterEpoch()).toBe(epoch);
+      expect(inherited === 'pending-document' ? sealJournal().pendingDocument : sealJournal().pendingEdit)
+        .toEqual(inherited === 'pending-document' ? inheritedJournal.pendingDocument : inheritedJournal.pendingEdit);
+      return { ...reloaded, base };
+    }
+
+    it.each<[Inherited, boolean]>([
+      ['pending-document', false], ['pending-document', true], ['pending-edit', false], ['pending-edit', true],
+    ])('keeps the latest seal through inherited %s settlement after a reload while two more edits are made (other tab commits: %s)',
+      async (inherited, foreign) => {
+        const server = createServerHarness();
+        server.setHandoff({ accountId: buyerA, method: 'password' });
+        let { orig, view, base } = await inheritedEvent(server, `inherited-${inherited}-${foreign}`, inherited);
+        const start = server.calls.length;
+
+        // The next edit first settles the inherited event; that settlement reply is held (before it reaches the server).
+        const hold = holdNext(server, inherited === 'pending-document' ? LISTING_CHECKPOINT_DOCUMENT_PATH : LISTING_RETURN_ADVANCE_PATH,
+          'stale');
+        editQuestion('Edit at N+2');
+        await waitFor(() => expect(hold.reached()).toBe(true));
+        editQuestion('Edit at N+3');
+        editQuestion('Latest edit at N+4');
+        const sealedJournal = sealJournal();
+        const latestSeal = sealedJournal.unsentSeal!;
+        expect(latestSeal.revision).toBe(base + 4);
+        expect(sealedJournal.pendingBoundRevision).toBe(base + 4);
+        const sealedAncestry = ancestry(sealedJournal);
+        expect(sealedAncestry.map(seal => seal.revision)).toEqual([base + 1, base + 2, base + 3, base + 4]);
+
+        let winner: ReturnType<typeof server.getCustody> | undefined;
+        if (foreign) {
+          server.foreignBoundEdit();
+          winner = server.getCustody();
+        }
+        await act(async () => { hold.release(); });
+        await settle();
+        await settle();
+
+        if (foreign) {
+          const journal = sealJournal();
+          expect(server.getCustody()).toEqual(winner);
+          expect(journal.unsentSeal).toEqual(latestSeal);
+          expect(journal.pendingBoundRevision).toBe(base + 4);
+          expect(ancestry(journal)).toEqual(sealedAncestry);
+          expect(journal.acceptedRevision).toBe(base);
+          ({ orig, view } = await expectReloadShowsOwnLatest(server, `inherited-${inherited}-final`, { orig, view }, 'Latest edit at N+4'));
+          const conflicted = sealJournal();
+          expect(conflicted.conflict).toEqual({ acceptedRevision: base + 1, acceptedEventId: winner!.acceptedEventId });
+          expect(conflicted.unsentSeal).toEqual(latestSeal);
+          expect(ancestry(conflicted)).toEqual(sealedAncestry);
+          expect(server.getCustody()).toEqual(winner);
+        } else {
+          await waitFor(() => expect(server.getAcceptedEditRevision()).toBe(base + 4));
+          expectDeliveredOnceWithOriginalIdentity(server, start, latestSeal);
+          const journal = sealJournal();
+          expect(journal.conflict).toBeUndefined();
+          expect(journal.acceptedRevision).toBe(base + 4);
+          expect(journal.pendingDocument).toBeUndefined();
+          expect(journal.pendingEdit).toBeUndefined();
+          if (inherited === 'pending-edit') {
+            // The inherited event itself was replayed unchanged (same event ID) before the latest seal was delivered.
+            const inheritedEvents = server.calls.filter(c => c.path === LISTING_RETURN_ADVANCE_PATH
+              && (c.body as { nextRevision: number }).nextRevision === base + 1).map(c => (c.body as { eventId: string }).eventId);
+            expect(new Set(inheritedEvents).size).toBe(1);
+          }
+          ({ orig, view } = await reloadBound(server, `inherited-${inherited}-final`, { orig, view }));
+          await waitFor(() => expect(currentQuestion()).toBe('Latest edit at N+4'));
+          expect(screen.queryByText(copy.writerConflictReloadedSignedIn)).toBeNull();
+        }
+        expect(writes.createInquiry).not.toHaveBeenCalled();
+        view.unmount();
+        server.disposeAll();
+      });
+
+    /**
+     * This tab (rendered) holds its own sealed text ahead of the server that it never delivered, and was admitted
+     * passively once; another tab of the same flow (a copy of the storage before that text) is ready to write.
+     */
+    async function aheadOfServer(server: ReturnType<typeof createServerHarness>, key: string, ownEdits: string[]) {
+      const first = await boundOriginal(server, key);
+      const base = server.getAcceptedEditRevision();
+      const baseEventId = server.getAcceptedEditEventId();
+      const otherStorage = copyStorage(sessionStorage);
+      const sealStorage = copyStorage(sessionStorage);
+      const sealer = server.makeDocumentContinuity(sealStorage);
+      const sealing = await sealer.continuity.returnAdapter.reconcile({ document, pathname: destination }, new AbortController().signal);
+      if (sealing.status !== 'completed') throw new Error('Expected the sealing copy to be admitted');
+      for (const text of ownEdits) editThrough(sealing.admission, buyerA, text);
+      // Replaced before its first delivery attempt: nothing reached the server.
+      sealer.continuity.dispose();
+      first.view.unmount();
+      first.orig.continuity.dispose();
+      sessionStorage.clear();
+      for (let i = 0; i < sealStorage.length; i++) sessionStorage.setItem(sealStorage.key(i)!, sealStorage.getItem(sealStorage.key(i)!)!);
+      advanceAuthSessionOwner(false);
+      const orig = server.makeDocumentContinuity();
+      const view = render(renderMarketplaceSurface(orig.continuity, `${key}-ahead`));
+      const own = ownEdits[ownEdits.length - 1];
+      await waitFor(() => expect(currentQuestion()).toBe(own));
+      await editable();
+      await settle();
+      const admitted = await orig.continuity.returnAdapter.reconcile({ document, pathname: destination }, new AbortController().signal);
+      // Passive recovery admits the tab's own text ahead of the server, unsent: the server is still at the base.
+      expect(admitted).toMatchObject({ status: 'completed', readbackRevision: base + ownEdits.length });
+      if (admitted.status !== 'completed') throw new Error('Expected passive admission');
+      expect(server.getAcceptedEditRevision()).toBe(base);
+      expect(sealJournal()).toMatchObject({ acceptedRevision: base, acceptedEventId: baseEventId });
+      const other = server.makeDocumentContinuity(otherStorage);
+      const otherCompletion = await other.continuity.returnAdapter.reconcile({ document, pathname: destination }, new AbortController().signal);
+      if (otherCompletion.status !== 'completed') throw new Error('Expected the other tab to be admitted');
+      const otherCommits = async (text: string) => {
+        const target = server.getAcceptedEditRevision() + 1;
+        expect(editThrough(otherCompletion.admission, buyerA, text)).toBe(target);
+        await waitFor(() => expect(server.getAcceptedEditRevision()).toBe(target));
+        await waitFor(() => expect(readJournal(otherStorage).pendingEdit).toBeUndefined());
+        return server.getAcceptedEditEventId()!;
+      };
+      return { orig, view, base, baseEventId, own, admission: admitted.admission, other, otherCommits };
+    }
+
+    /** The conflict is shown with the tab's own text and a working copy action, and nothing was written or adopted. */
+    async function expectOwnConflictHeld(server: ReturnType<typeof createServerHarness>, from: number, own: string,
+      continuity: MarketplaceListingContinuity, notice: string) {
+      await waitFor(() => expect(currentQuestion()).toBe(own));
+      expect((await screen.findByText(notice)).getAttribute('role')).toBe('alert');
+      expect(continuity.returnAdapter.conflictText?.current()?.question).toBe(own);
+      const writeText = vi.fn(async (_text: string) => undefined);
+      const restoreClipboard = stubClipboard(writeText);
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: copy.copyOwnQuestion })); });
+      expect(writeText).toHaveBeenCalledExactlyOnceWith(own);
+      restoreClipboard();
+      expect(writesSince(server, from)).toHaveLength(0);
+    }
+
+    type Reconciled = 'direct' | 'focus' | 'reload' | 'second foreign commit';
+    it.each<Reconciled>(['direct', 'focus', 'reload', 'second foreign commit'])(
+      'shows a conflict, never an acknowledgement, when this tab reconciles again after another tab commits at its revision (%s)',
+      async how => {
+        const server = createServerHarness();
+        server.setHandoff({ accountId: buyerA, method: 'password' });
+        const ownEdits = how === 'second foreign commit' ? ['Own text at N+1', 'Own latest text at N+2'] : ['Own text at N+1'];
+        let { orig, view, base, baseEventId, own, admission, other, otherCommits } = await aheadOfServer(server, `same-instance-${how}`, ownEdits);
+        // The other tab commits different text at this tab's revision.
+        const foreignAtN1 = await otherCommits('Other tab text at N+1');
+        let custody = server.getCustody();
+        const start = server.calls.length;
+
+        if (how === 'direct' || how === 'second foreign commit') {
+          const again = await orig.continuity.returnAdapter.reconcile({ document, pathname: destination }, new AbortController().signal);
+          expect(again.status).not.toBe('completed');
+        } else if (how === 'focus') {
+          await act(async () => { window.dispatchEvent(new FocusEvent('focus')); });
+          await settle();
+        } else {
+          ({ orig, view } = await reloadBound(server, `same-instance-${how}-reload`, { orig, view }));
+        }
+        await settle();
+        expect(sealJournal().conflict).toEqual({ acceptedRevision: base + 1, acceptedEventId: foreignAtN1 });
+        // Reconciled in place, the tab keeps its (now conflicted) view with the in-tab notice; through the boundary
+        // (focus) or a reload, its own text is held read-only with the reloaded notice. Both offer the copy action.
+        await expectOwnConflictHeld(server, start, own, orig.continuity,
+          how === 'direct' || how === 'second foreign commit' ? copy.writerConflictSignedIn : copy.writerConflictReloadedSignedIn);
+
+        if (how === 'second foreign commit') {
+          // A second foreign commit, at this tab's latest revision: reconciling again keeps the conflict and the text.
+          await otherCommits('Other tab text at N+2');
+          custody = server.getCustody();
+          const later = server.calls.length;
+          await act(async () => { window.dispatchEvent(new FocusEvent('focus')); });
+          await settle();
+          expect(sealJournal().conflict).toEqual({ acceptedRevision: base + 1, acceptedEventId: foreignAtN1 });
+          await expectOwnConflictHeld(server, later, own, orig.continuity, copy.writerConflictReloadedSignedIn);
+        }
+
+        // No mutation, no epoch change, and no acknowledgement adopted: the journal still names only this tab's own
+        // accepted base edit, and the bound sync never treats the local revision as server-held (no stream request).
+        expect(server.getCustody()).toEqual(custody);
+        expect(sealJournal()).toMatchObject({ acceptedRevision: base, acceptedEventId: baseEventId });
+        if (how !== 'reload') {
+          const before = server.calls.length;
+          await expect(admission.streamQuestion('Is this still mine?', 'en', new AbortController().signal)).rejects.toThrow();
+          expect(server.calls.slice(before).filter(c => c.path === LISTING_RETURN_STREAM_PATH)).toHaveLength(0);
+          expect(writesSince(server, before)).toHaveLength(0);
+        }
+        expect(server.getCustody()).toEqual(custody);
+        expect(writes.createInquiry).not.toHaveBeenCalled();
+        other.continuity.dispose();
+        view.unmount();
+        server.disposeAll();
+      },
+    );
+
+    it('acknowledges nothing it cannot show to be its own when an older server omits the accepted event, and finds the conflict on the next delivery', async () => {
+      const server = createServerHarness();
+      server.setHandoff({ accountId: buyerA, method: 'password' });
+      server.setReportAcceptedEvent(false);
+      const { orig, view, base, baseEventId, own, admission, other, otherCommits } = await aheadOfServer(server, 'absent-ahead', ['Own text at N+1']);
+      const foreignAtN1 = await otherCommits('Other tab text at N+1');
+      const custody = server.getCustody();
+      const start = server.calls.length;
+      // The same instance reconciles again. The server's identity is unknown here, so the tab's own text stays shown...
+      const again = await orig.continuity.returnAdapter.reconcile({ document, pathname: destination }, new AbortController().signal);
+      expect(again).toMatchObject({ status: 'completed', readbackRevision: base + 1 });
+      expect(currentQuestion()).toBe(own);
+      expect(writesSince(server, start)).toHaveLength(0);
+      expect(sealJournal()).toMatchObject({ acceptedRevision: base, acceptedEventId: baseEventId });
+      expect(sealJournal().conflict).toBeUndefined();
+      // ...but its revision is not acknowledged: a send must deliver first. That explicit delivery names this tab's own
+      // accepted edit, the server refuses it without effect, and the conflict is shown with the tab's text.
+      const before = server.calls.length;
+      await expect(admission.streamQuestion('Is this still mine?', 'en', new AbortController().signal)).rejects.toThrow();
+      expect(server.calls.slice(before).filter(c => c.path === LISTING_RETURN_STREAM_PATH)).toHaveLength(0);
+      expect(sealJournal().conflict).toEqual({ acceptedRevision: base + 1, acceptedEventId: foreignAtN1 });
+      expect(server.getCustody()).toEqual(custody);
+      expect(await screen.findByText(copy.writerConflictSignedIn)).toBeTruthy();
+      expect(currentQuestion()).toBe(own);
+      other.continuity.dispose();
+      view.unmount();
+      server.disposeAll();
+    });
+
+    it.each(['reported', 'absent'] as const)(
+      'shows no false conflict and keeps acknowledging only its own edits in ordinary single-tab use (accepted event %s)',
+      async field => {
+        const server = createServerHarness();
+        server.setHandoff({ accountId: buyerA, method: 'password' });
+        server.setReportAcceptedEvent(field === 'reported');
+        let { orig, view } = await boundOriginal(server, `single-${field}`);
+        const base = server.getAcceptedEditRevision();
+        const epoch = server.getWriterEpoch();
+        for (let round = 1; round <= 3; round++) {
+          editQuestion(`Single-tab edit ${round}`);
+          await waitFor(() => expect(server.getAcceptedEditRevision()).toBe(base + round));
+          await waitFor(() => expect(sealJournal().pendingEdit).toBeUndefined());
+          for (let i = 0; i < 2; i++) {
+            const completion = await orig.continuity.returnAdapter.reconcile({ document, pathname: destination }, new AbortController().signal);
+            expect(completion.status).toBe('completed');
+          }
+          await act(async () => { window.dispatchEvent(new FocusEvent('focus')); });
+          await settle();
+          expect(sealJournal().conflict).toBeUndefined();
+          expect(sealJournal().acceptedEventId).toBe(server.getAcceptedEditEventId());
+        }
+        expect(server.getWriterEpoch()).toBe(epoch);
+        ({ orig, view } = await reloadBound(server, `single-${field}-reload`, { orig, view }));
+        await waitFor(() => expect(currentQuestion()).toBe('Single-tab edit 3'));
+        for (let i = 0; i < 2; i++) {
+          const completion = await orig.continuity.returnAdapter.reconcile({ document, pathname: destination }, new AbortController().signal);
+          expect(completion).toMatchObject({ status: 'completed', readbackRevision: base + 3 });
+        }
+        editQuestion('Single-tab edit after reload');
+        await waitFor(() => expect(server.getAcceptedEditRevision()).toBe(base + 4));
+        expect(sealJournal().conflict).toBeUndefined();
+        expect(screen.queryByText(copy.writerConflictSignedIn)).toBeNull();
+        view.unmount();
+        server.disposeAll();
+      },
+    );
+
+    it.each(['reported', 'absent'] as const)(
+      'admits and acknowledges nothing on a bound readback without any writer record (accepted event %s)',
+      async field => {
+        const server = createServerHarness();
+        server.setHandoff({ accountId: buyerA, method: 'password' });
+        server.setReportAcceptedEvent(field === 'reported');
+        const first = await boundOriginal(server, `no-record-${field}`);
+        editQuestion('Text with no writer record');
+        await waitFor(() => expect(sealJournal().pendingEdit).toBeUndefined());
+        first.view.unmount();
+        first.orig.continuity.dispose();
+        sessionStorage.removeItem(LISTING_WRITER_JOURNAL);
+        const custody = server.getCustody();
+        const start = server.calls.length;
+        const tab = server.makeDocumentContinuity();
+        const result = await tab.continuity.returnAdapter.reconcile({ document, pathname: destination }, new AbortController().signal);
+        // No evidence that any edit is this tab's own: Q&A is not available in this tab; nothing is held or written.
+        expect(result.status).toBe('unavailable');
+        expect(tab.continuity.returnAdapter.conflictText?.current()).toBeUndefined();
+        expect(writesSince(server, start)).toHaveLength(0);
+        expect(server.getCustody()).toEqual(custody);
+        expect(sessionStorage.getItem(LISTING_WRITER_JOURNAL)).toBeNull();
+        server.disposeAll();
+      },
+    );
   });
 
   it('retires a refused correlated registration, registers once uncorrelated, and lets the later 201 cause no handoff, key release or source retirement', async () => {
