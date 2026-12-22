@@ -4949,6 +4949,236 @@ describe('listing-marketplace-continuity return adapter, document owner and flag
       },
     );
 
+    /**
+     * Seeded randomized interleavings over the Lua-matching harness: edits, held / applied / stale / lost replies on the
+     * acquisition and advance paths, releases, reloads, focus, same-instance reconciles, and (in multi-tab runs) a
+     * second real tab on copied storage plus foreign bound commits. Invariants are checked after every step.
+     * LISTING_RANDOM_RUNS raises the number of seeds per mode for a longer local run.
+     */
+    function mulberry32(seed: number) {
+      let state = seed >>> 0;
+      return () => {
+        state = (state + 0x6d2b79f5) >>> 0;
+        let t = state;
+        t = Math.imul(t ^ (t >>> 15), t | 1);
+        t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+    }
+
+    type RandomTab = {
+      storage: Storage;
+      doc?: ReturnType<ReturnType<typeof createServerHarness>['makeDocumentContinuity']>;
+      admission?: ListingAdmission;
+      lastText?: string;
+      lastRevision?: number;
+      seals: Set<string>;
+    };
+    type RandomStats = { steps: number; edits: number; holds: number; reloads: number; passive: number; conflicts: number;
+      delivered: number; floorHidden: number; shownHeld: number; shownAdmitted: number; accepted: number };
+
+    async function randomRun(seed: number, multi: boolean): Promise<{ violations: string[]; stats: RandomStats }> {
+      const rnd = mulberry32(seed);
+      const pick = <T,>(items: readonly T[]): T => items[Math.floor(rnd() * items.length)];
+      const server = createServerHarness();
+      server.setHandoff({ accountId: buyerA, method: 'password' });
+      const first = await boundOriginal(server, `random-${multi ? 'multi' : 'single'}-${seed}`);
+      first.view.unmount();
+      first.orig.continuity.dispose();
+      const owned = new Set<string>([server.getAcceptedEditEventId()!]);
+      /** Each tab's storage records every seal identity its journal ever holds, at the moment it is written. */
+      const recordingTab = (): RandomTab => {
+        const storage = copyStorage(sessionStorage);
+        const tab: RandomTab = { storage, seals: new Set() };
+        const setItem = storage.setItem.bind(storage);
+        storage.setItem = (name: string, value: string) => {
+          setItem(name, value);
+          if (name !== LISTING_WRITER_JOURNAL) return;
+          const journal = JSON.parse(value) as SealJournal;
+          for (const seal of ancestry(journal)) tab.seals.add(seal.sealId);
+          if (journal.pendingEdit?.sealId) tab.seals.add(journal.pendingEdit.sealId);
+        };
+        return tab;
+      };
+      const tabs: RandomTab[] = [recordingTab()];
+      if (multi) tabs.push(recordingTab());
+      const holds: Array<() => void> = [];
+      const violations: string[] = [];
+      const stats: RandomStats = { steps: 0, edits: 0, holds: 0, reloads: 0, passive: 0, conflicts: 0, delivered: 0,
+        floorHidden: 0, shownHeld: 0, shownAdmitted: 0, accepted: 0 };
+      const accepted = new Map<number, string>();
+      let lastServerRevision = server.getAcceptedEditRevision();
+      const quick = async () => { await act(async () => { await new Promise(resolve => setTimeout(resolve, 40)); }); };
+      const raced = async <T,>(work: Promise<T>) => await Promise.race([work, new Promise<undefined>(resolve => setTimeout(resolve, 120))]);
+      const journalOf = (tab: RandomTab) => {
+        const raw = tab.storage.getItem(LISTING_WRITER_JOURNAL);
+        return raw ? JSON.parse(raw) as SealJournal : undefined;
+      };
+      const ownedBy = (tab: RandomTab, eventId: string | null, revision: number) => {
+        if (eventId === null || owned.has(eventId)) return true;
+        for (const sealId of tab.seals) {
+          for (let epoch = 1; epoch <= server.getWriterEpoch(); epoch++) if (sealEventId(sealId, epoch, revision) === eventId) return true;
+        }
+        return false;
+      };
+      const record = (tab: RandomTab) => {
+        const journal = journalOf(tab);
+        if (!journal) return;
+        for (const seal of ancestry(journal)) tab.seals.add(seal.sealId);
+        if (journal.pendingEdit?.sealId) tab.seals.add(journal.pendingEdit.sealId);
+      };
+      const check = (label: string) => {
+        // 1. The server never loses an accepted edit: its accepted revision never falls and is never replaced in place.
+        const revision = server.getAcceptedEditRevision();
+        const eventId = server.getAcceptedEditEventId()!;
+        if (revision < lastServerRevision) violations.push(`${label}: server accepted revision fell ${lastServerRevision} -> ${revision}`);
+        if (accepted.has(revision) && accepted.get(revision) !== eventId) violations.push(`${label}: accepted edit at ${revision} replaced`);
+        accepted.set(revision, eventId);
+        lastServerRevision = Math.max(lastServerRevision, revision);
+        tabs.forEach((tab, index) => {
+          record(tab);
+          const journal = journalOf(tab);
+          if (!journal) {
+            violations.push(`${label}: tab ${index} lost its writer journal`);
+            return;
+          }
+          // 2. No acknowledgement for a foreign edit: the journal's accepted edit is always one of this tab's own.
+          if (!ownedBy(tab, journal.acceptedEventId, journal.acceptedRevision)) {
+            violations.push(`${label}: tab ${index} acknowledged foreign ${journal.acceptedEventId} at ${journal.acceptedRevision}`);
+          }
+          // 3. The latest local text is accepted, or its seal identity and bound target are still recorded.
+          if (tab.lastRevision !== undefined && journal.acceptedRevision < tab.lastRevision
+            && (journal.unsentSeal?.revision !== tab.lastRevision || (journal.pendingBoundRevision ?? 0) < tab.lastRevision)) {
+            violations.push(`${label}: tab ${index} latest seal ${tab.lastRevision} not recoverable (${JSON.stringify(journal)})`);
+          }
+          // 5. No false conflict when no other writer exists.
+          if (!multi && journal.conflict) violations.push(`${label}: single-tab conflict ${JSON.stringify(journal.conflict)}`);
+        });
+      };
+      const open = async (tab: RandomTab) => {
+        if (!tab.doc) tab.doc = server.makeDocumentContinuity(tab.storage);
+        const completion = await raced(tab.doc.continuity.returnAdapter.reconcile({ document, pathname: destination }, new AbortController().signal));
+        tab.admission = completion?.status === 'completed' ? completion.admission : undefined;
+      };
+      const reload = async (tab: RandomTab) => {
+        tab.doc?.continuity.dispose();
+        tab.doc = undefined;
+        tab.admission = undefined;
+        await open(tab);
+      };
+      const passive = async (label: string, work: () => Promise<void>) => {
+        // 4. No passive epoch change: only measured when no reply is held and nothing explicit is still settling.
+        const measurable = holds.length === 0;
+        if (measurable) await quick();
+        const epoch = server.getWriterEpoch();
+        const from = server.calls.length;
+        await work();
+        await quick();
+        if (measurable && server.getWriterEpoch() !== epoch) violations.push(`${label}: passive epoch change ${epoch} -> ${server.getWriterEpoch()}`);
+        if (measurable && writesSince(server, from).length > 0) {
+          violations.push(`${label}: passive write ${JSON.stringify(writesSince(server, from).map(c => c.path))}`);
+        }
+        stats.passive += 1;
+      };
+
+      for (const tab of tabs) await open(tab);
+      check('setup');
+      const steps = 18 + Math.floor(rnd() * 10);
+      for (let step = 0; step < steps; step++) {
+        stats.steps += 1;
+        const tabIndex = Math.floor(rnd() * tabs.length);
+        const tab = tabs[tabIndex];
+        const roll = rnd();
+        const label = `seed ${seed}${multi ? ' multi' : ''} step ${step}`;
+        if (roll < 0.36) {
+          if (!tab.admission) await open(tab);
+          if (tab.admission) {
+            const text = `Tab ${tabIndex} text ${step}`;
+            try {
+              const revision = editThrough(tab.admission, buyerA, text);
+              tab.lastText = text;
+              tab.lastRevision = revision;
+              stats.edits += 1;
+            } catch {
+              tab.admission = undefined;
+            }
+          }
+          await quick();
+        } else if (roll < 0.52) {
+          if (holds.length === 0) {
+            const hold = holdNext(server, pick([LISTING_CHECKPOINT_DOCUMENT_PATH, LISTING_RETURN_ADVANCE_PATH]), pick(['applied', 'stale', 'lost'] as const));
+            holds.push(hold.release);
+            stats.holds += 1;
+          }
+        } else if (roll < 0.66) {
+          const release = holds.shift();
+          if (release) await act(async () => { release(); });
+          await quick();
+        } else if (roll < 0.76) {
+          stats.reloads += 1;
+          await passive(`${label} reload`, () => reload(tab));
+        } else if (roll < 0.84) {
+          await passive(`${label} focus`, async () => {
+            if (tab.doc) await act(async () => { tab.doc!.win.dispatchEvent(new FocusEvent('focus')); });
+          });
+        } else if (roll < 0.92 || !multi) {
+          await passive(`${label} reconcile`, () => open(tab));
+        } else {
+          server.foreignBoundEdit();
+          owned.add('foreign-never-owned');
+          await quick();
+        }
+        check(label);
+      }
+
+      // Drain: release every held reply, then a complete reload of every tab must show its latest text (or it is
+      // already accepted). A server floor above an unsent seal hides it by design; that is counted, not shown.
+      while (holds.length > 0) await act(async () => { holds.shift()!(); });
+      await quick();
+      await quick();
+      check(`seed ${seed} drained`);
+      for (const [index, tab] of tabs.entries()) {
+        await passive(`seed ${seed} final reload ${index}`, () => reload(tab));
+        check(`seed ${seed} final reload ${index}`);
+        if (tab.lastText === undefined) continue;
+        const journal = journalOf(tab)!;
+        if (journal.conflict) stats.conflicts += 1;
+        const held = tab.doc!.continuity.returnAdapter.conflictText?.current();
+        const shown = tab.admission ? readThrough(tab.admission, buyerA)?.question : undefined;
+        if (held?.question === tab.lastText) {
+          stats.shownHeld += 1;
+          if (!held.stillCurrent()) violations.push(`seed ${seed}: tab ${index} held text has no working copy authority`);
+        } else if (shown === tab.lastText) {
+          stats.shownAdmitted += 1;
+        } else if (journal.acceptedRevision >= tab.lastRevision! && !journal.conflict) {
+          stats.accepted += 1;
+        } else if (server.getMinimumRevision() > tab.lastRevision!) {
+          stats.floorHidden += 1;
+        } else {
+          violations.push(`seed ${seed}: tab ${index} latest text "${tab.lastText}" (rev ${tab.lastRevision}) not shown after reload `
+            + `(held ${JSON.stringify(held?.question)}, shown ${JSON.stringify(shown)}, journal ${JSON.stringify(journal)}, `
+            + `server ${server.getAcceptedEditRevision()}/${server.getMinimumRevision()})`);
+        }
+        if (journal.acceptedRevision >= tab.lastRevision!) stats.delivered += 1;
+      }
+      for (const tab of tabs) tab.doc?.continuity.dispose();
+      server.disposeAll();
+      return { violations, stats };
+    }
+
+    const randomRuns = Number(process.env.LISTING_RANDOM_RUNS ?? '12');
+    const randomSeeds = Array.from({ length: randomRuns }, (_, i) => 0x5eed0 + i);
+    it.each(randomSeeds.flatMap(seed => [[seed, false], [seed, true]] as const))(
+      'keeps every recovery invariant across a seeded random interleaving (seed %i, second tab %s)',
+      async (seed, multi) => {
+        const { violations, stats } = await randomRun(seed, multi);
+        (globalThis as unknown as { process: { stderr: { write: (s: string) => void } } }).process.stderr
+          .write(`\nRANDOM ${JSON.stringify({ seed, multi, violations: violations.length, ...stats })}`);
+        expect(violations).toEqual([]);
+      },
+      60_000,
+    );
+
     it.each(['reported', 'absent'] as const)(
       'admits and acknowledges nothing on a bound readback without any writer record (accepted event %s)',
       async field => {
