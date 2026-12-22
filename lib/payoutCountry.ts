@@ -5,13 +5,9 @@ export interface PayoutCountry {
   country: string | null;
   supported: boolean | null;
   support: 'yes' | 'no' | 'unknown';
-  check_mode: 'off' | 'shadow' | 'enforce';
   code: 'STRIPE_COUNTRY_NOT_SUPPORTED' | null;
   action_code: 'REQUEST_INTERNATIONAL_PAYOUT' | null;
 }
-
-export const STRIPE_PAYOUT_COUNTRIES =
-  'Stripe can pay sellers with a Stripe account in the US, Canada, the UK, Switzerland, Australia, Singapore and most of Europe.';
 
 /** True only when the backend asks the seller to request an international payout. */
 export function needsInternationalPayout(field: unknown): boolean {
@@ -21,20 +17,25 @@ export function needsInternationalPayout(field: unknown): boolean {
 
 const regionNames = new Intl.DisplayNames(['en'], { type: 'region', style: 'short' });
 
-/** English country name for an ISO code, or null when it cannot be named. */
+// Countries whose English name takes "the" in a sentence ("in the Philippines").
+const WITH_ARTICLE = new Set([
+  'AE', 'BS', 'CF', 'CK', 'DO', 'FK', 'FO', 'GB', 'GM', 'KY', 'MH', 'MV', 'NL', 'PH', 'SB', 'US', 'VG',
+]);
+
+/** English country name for an ISO code, ready for "in …", or null when it cannot be named. */
 export function payoutCountryName(code: unknown): string | null {
   if (typeof code !== 'string' || !/^[A-Za-z]{2}$/.test(code.trim())) return null;
   const upper = code.trim().toUpperCase();
   try {
     const name = regionNames.of(upper);
-    return name && name !== upper && name !== 'Unknown Region' ? name : null;
+    if (!name || name === upper || name === 'Unknown Region') return null;
+    return WITH_ARTICLE.has(upper) ? `the ${name}` : name;
   } catch {
     return null;
   }
 }
 
 export const PAYOUT_COUNTRY_REQUEST = 'You can request an international payout instead.';
-export const PAYOUT_COUNTRY_SUPPORT = 'Contact support@ai.market and we will help you.';
 
 /** First sentence of the seller notice; the caller adds the request or support sentence. */
 export function payoutCountryNotice(field: unknown): string {

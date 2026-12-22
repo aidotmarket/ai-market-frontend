@@ -262,7 +262,8 @@ describe('DashboardOverview seller setup 2FA state', () => {
     expect(Boolean(section.queryByText(internationalCopy, { exact: true }))).toBe(enabled);
     expect(Boolean(section.queryByRole('button', { name: requestButton }))).toBe(showButton);
     expect(section.queryByRole('status')?.textContent).toBe(
-      enabled && statuses.length ? `International payout request status ${statuses[0]}` : undefined,
+      // An open request shows its status even while new requests are closed.
+      (enabled || (statuses as readonly string[]).includes('pending')) && statuses.length ? `International payout request status ${statuses[0]}` : undefined,
     );
   });
 
@@ -1331,14 +1332,16 @@ describe('dashboard purchase read recovery', () => {
 });
 
 describe('payout country notice', () => {
-  const countriesLine = 'Stripe can pay sellers with a Stripe account in the US, Canada, the UK, Switzerland, Australia, Singapore and most of Europe. If your business is registered elsewhere, request an international payout instead.';
+  const stripeCountries = 'Stripe pays sellers in the US, Canada, the UK, Switzerland, Norway, Liechtenstein, Australia, Singapore and the European Union.';
+  const countriesLine = `${stripeCountries} If your business is registered elsewhere, request an international payout instead.`;
+  const countriesSupport = `${stripeCountries} If your business is registered elsewhere, contact support@ai.market.`;
+  const paragraph = (text: string) => (_: string, node: Element | null) => node?.tagName === 'P' && node.textContent === text;
   const hongKongRequest = "Stripe can't send payouts from our US account to a Stripe account in Hong Kong. You can request an international payout instead.";
   const hongKongSupport = "Stripe can't send payouts from our US account to a Stripe account in Hong Kong. Contact support@ai.market and we will help you.";
   const country = (code: string | null, support: 'yes' | 'no' | 'unknown') => ({
     country: code,
     supported: support === 'unknown' ? null : support === 'yes',
     support,
-    check_mode: 'shadow' as const,
     code: support === 'no' ? 'STRIPE_COUNTRY_NOT_SUPPORTED' as const : null,
     action_code: support === 'no' ? 'REQUEST_INTERNATIONAL_PAYOUT' as const : null,
   });
@@ -1397,19 +1400,36 @@ describe('payout country notice', () => {
       expect(button.id).toBe('international-payout-request');
     });
 
-    it('keeps the countries line without a link when the request is closed', async () => {
+    it('points to support instead of a request when requests are closed', async () => {
       await loadPayouts(payouts({ request_enabled: false }));
       const section = within(screen.getByRole('region', { name: 'Where Stripe can pay you' }));
-      expect(section.getByText((_, node) => node?.tagName === 'P' && node.textContent === countriesLine)).toBeTruthy();
-      expect(section.queryByRole('link', { name: 'request an international payout' })).toBeNull();
+      const line = section.getByText(paragraph(countriesSupport));
+      expect(within(line).getByRole('link', { name: 'support@ai.market' }).getAttribute('href')).toBe('mailto:support@ai.market');
+      expect(section.queryByText(/request an international payout/i)).toBeNull();
       expect(section.queryByRole('button', { name: 'Request international payout' })).toBeNull();
+    });
+
+    it('points to support when the payout read fails', async () => {
+      sellerApi.getSellerPayouts.mockRejectedValue(new Error('payouts unavailable'));
+      render(<DashboardOverview />);
+      const section = within(await screen.findByRole('region', { name: 'Where Stripe can pay you' }));
+      expect(await section.findByText(paragraph(countriesSupport))).toBeTruthy();
+      expect(section.queryByText(/request an international payout/i)).toBeNull();
+      expect(section.getByRole('button', { name: 'Reload payout options' })).toBeTruthy();
+    });
+
+    it('adds no second sentence while the payout read is loading', async () => {
+      sellerApi.getSellerPayouts.mockReturnValue(new Promise(() => {}));
+      render(<DashboardOverview />);
+      const section = within(await screen.findByRole('region', { name: 'Where Stripe can pay you' }));
+      expect(section.getByText(paragraph(stripeCountries))).toBeTruthy();
     });
 
     it('replaces the countries line with the notice and request button', async () => {
       await loadPayouts(payouts(notSupported));
       const section = within(screen.getByRole('region', { name: 'Where Stripe can pay you' }));
       expect(section.getByText(hongKongRequest)).toBeTruthy();
-      expect(section.queryByText(/most of Europe/)).toBeNull();
+      expect(section.queryByText(/Stripe pays sellers/)).toBeNull();
       expect(section.getByRole('button', { name: 'Request international payout' })).toBeTruthy();
     });
 
@@ -1423,12 +1443,15 @@ describe('payout country notice', () => {
 
     it.each([
       ['a request is open', payouts({ ...notSupported, requests: [{ status: 'pending' }] })],
+      ['a request is open and requests are closed', payouts({ ...notSupported, request_enabled: false, requests: [{ status: 'pending' }] })],
       ['the seller is on international payout', payouts({ ...notSupported, seller_payout_method: 'held' })],
-    ])('hides the notice when %s', async (_, data) => {
+    ])('hides the notice and the second sentence when %s', async (_, data) => {
       await loadPayouts(data);
       const section = within(screen.getByRole('region', { name: 'Where Stripe can pay you' }));
       expect(section.queryByText(/can't send payouts/)).toBeNull();
-      expect(section.getByText(/most of Europe/)).toBeTruthy();
+      expect(section.getByText(paragraph(stripeCountries))).toBeTruthy();
+      expect(section.queryByText(/registered elsewhere/)).toBeNull();
+      expect(section.queryByRole('button', { name: 'Request international payout' })).toBeNull();
     });
 
     it('shows the notice again after a declined request', async () => {
@@ -1445,14 +1468,24 @@ describe('payout country notice', () => {
       ['field missing', {}],
       ['supported', { payout_country: country('US', 'yes') }],
       ['unknown', { payout_country: country('', 'unknown') }],
-      ['a request is open', { ...notSupported, requests: [{ status: 'pending' as const }] }],
       ['the seller is on international payout', { ...notSupported, seller_payout_method: 'held' as const }],
     ])('changes nothing when %s', async (_, overrides) => {
       await loadPayouts(payouts(overrides));
       expect(sellerApi.getSellerPayouts).toHaveBeenCalledOnce();
       expect(screen.queryByRole('region', { name: 'International payout' })).toBeNull();
       expect(screen.queryByText(/international payout/i)).toBeNull();
-      expect(screen.queryByText(/most of Europe/)).toBeNull();
+      expect(screen.queryByText(/Stripe pays sellers/)).toBeNull();
+    });
+
+    it.each([
+      ['requests are open', true],
+      ['requests are closed', false],
+    ])('shows an open request status after a reload when %s', async (_, request_enabled) => {
+      await loadPayouts(payouts({ ...notSupported, request_enabled, requests: [{ status: 'pending' }] }));
+      const region = within(screen.getByRole('region', { name: 'International payout' }));
+      expect(region.getByRole('status').textContent).toBe('International payout request status pending');
+      expect(region.queryByText(/can't send payouts/)).toBeNull();
+      expect(region.queryByRole('button')).toBeNull();
     });
 
     it('stays silent when the payout read fails', async () => {

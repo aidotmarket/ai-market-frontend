@@ -2,6 +2,7 @@ import type { ReactNode } from 'react';
 import { getPublicTermsVersion } from '@/lib/publicTermsVersion';
 import VersionedTermsCopy, { TermsVersionProvider } from '@/components/legal/VersionedTermsCopy';
 import { CARD_SELL_PAYOUT, CARD_SELL_SUMMARY } from '@/components/legal/terms12Copy';
+import { PUBLIC_PAYOUT_COUNTRIES } from '@/lib/stripeSellerCountries';
 import Link from 'next/link';
 import type { Metadata } from 'next';
 import SellDataCta from '@/components/SellDataCta';
@@ -81,6 +82,7 @@ const features = [
     title: 'Stripe payouts.',
     description:
       'When a buyer purchases, the payment flows through ai.market and Stripe pays you out. We take a marketplace fee and you get the rest.',
+    extra: PUBLIC_PAYOUT_COUNTRIES,
   },
 ];
 
@@ -111,14 +113,17 @@ function StepCard({
 function FeatureCard({
   title,
   description,
+  extra,
 }: {
   title: string;
   description: ReactNode;
+  extra?: string;
 }) {
   return (
     <div className="rounded-2xl border border-gray-200 bg-white p-6 shadow-sm">
       <h3 className="text-lg font-bold tracking-tight text-gray-900">{title}</h3>
       <p className="mt-3 text-sm leading-6 text-gray-600">{description}</p>
+      {extra && <p className="mt-2 text-sm leading-6 text-gray-600">{extra}</p>}
     </div>
   );
 }
@@ -240,6 +245,7 @@ export default async function SellDataPage() {
                 key={feature.title}
                 title={feature.title}
                 description={<VersionedTermsCopy legacy={feature.description} terms12={feature.title === 'Stripe payouts.' ? CARD_SELL_PAYOUT : feature.description} />}
+                extra={feature.extra}
               />
             ))}
           </div>

@@ -364,6 +364,10 @@ it.each(['1.1', '1.2'])('renders the cloud-first homepage copy under terms %s', 
     ? "Buyers find your listing wherever they search, on ai.market or through their AI assistant. You're paid through Stripe 48 hours after the buyer confirms delivery. Sellers on international payout (USDC on Solana) are paid at least 30 days after the buyer confirms delivery."
     : 'Buyers find your listing wherever they search, on ai.market or through their own AI assistant. Stripe pays you 48 hours after the buyer confirms delivery. Sellers paid internationally in USDC on Solana are paid at least 30 days after the buyer confirms delivery.')).toBeTruthy();
 
+  const payoutCountries = steps.getByText('Stripe pays sellers in the US, Canada, the UK, Switzerland, Norway, Liechtenstein, Australia, Singapore and the European Union. Sellers elsewhere can request an international payout.');
+  expect(payoutCountries.className).toBe('mt-2 text-sm leading-6 text-[#666666]');
+  expect(payoutCountries.parentElement?.querySelector('h3')?.textContent).toBe('Get paid.');
+
   const connect = steps.getByRole('link', { name: 'Connect' });
   expect(connect.getAttribute('href')).toBe('/docs/claude');
   expect(connect.className).toBe('text-[#3F51B5] hover:underline');
