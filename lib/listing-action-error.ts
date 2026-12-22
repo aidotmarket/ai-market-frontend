@@ -1,6 +1,7 @@
 import { customerRefusal } from './customerMessages';
 import { ACTION_AUTH_REFRESH, isLegacyActionAuthError } from './action-auth-error';
 import { SELLER_SETUP_STEPS } from './seller-setup-steps';
+import { tagTooLong } from './listing-tags';
 
 export const LISTING_ACTION_FALLBACK = "We couldn't update your listing just now. Try again, or contact support if it keeps happening.";
 export const LISTING_ACTION_WORKSPACE = 'Manage this listing in Seller Workspace.';
@@ -14,6 +15,29 @@ interface ListingActionError {
 function record(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
     ? value as Record<string, unknown> : undefined;
+}
+
+export function listingTagValidationError(error: unknown, submittedTags: readonly string[]): Set<string> | null {
+  const response = record(record(error)?.response);
+  const detail = record(response?.data)?.detail;
+  if (response?.status !== 422 || !Array.isArray(detail)) return null;
+
+  const tagIssues = detail.map(issue => record(issue)?.loc)
+    .filter((loc): loc is unknown[] => Array.isArray(loc) && loc[0] === 'body' && loc[1] === 'tags');
+  if (!tagIssues.length) return null;
+
+  const invalidTags = new Set<string>();
+  for (const [, , index] of tagIssues) {
+    if (typeof index === 'number' && submittedTags[index] !== undefined) {
+      invalidTags.add(submittedTags[index]);
+    } else if (submittedTags.length === 1) {
+      invalidTags.add(submittedTags[0]);
+    } else {
+      // The list-level length validator supplies no index.
+      submittedTags.filter(tagTooLong).forEach(tag => invalidTags.add(tag));
+    }
+  }
+  return invalidTags;
 }
 
 export function formatListingActionError(error: unknown, action: 'update' | 'delete' = 'update'): ListingActionError {

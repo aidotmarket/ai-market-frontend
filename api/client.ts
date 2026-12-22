@@ -69,6 +69,7 @@ export type OwnedRequest = InternalAxiosRequestConfig & {
   _retry?: boolean;
   skipAuthReplay?: boolean;
   refreshAuthWithoutReplay?: boolean;
+  _authRefreshedWithoutReplay?: boolean;
   onAuthRefreshWait?: () => void;
 };
 
@@ -339,7 +340,10 @@ api.interceptors.response.use(
         const newToken = currentToken && currentToken !== originalRequest._authToken
           ? currentToken : await refreshAccessToken();
         assertAuthSessionOwner(originalRequest._authOwner);
-        if (originalRequest.skipAuthReplay) return Promise.reject(error);
+        if (originalRequest.skipAuthReplay) {
+          originalRequest._authRefreshedWithoutReplay = true;
+          return Promise.reject(error);
+        }
 
         if (originalRequest.headers) {
           originalRequest.headers.Authorization = `Bearer ${newToken}`;

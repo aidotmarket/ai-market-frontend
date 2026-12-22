@@ -18,7 +18,7 @@ const stripeExplanation = 'Stripe connected means the seller has connected a Str
 describe('publisher presentation', () => {
   it('shows truthful anonymous newcomer states without a zero-star score', () => {
     render(<PublisherCard publisher={anonymous} />);
-    expect(screen.getByText('ai.market Seller')).toBeTruthy();
+    expect(screen.queryByText('ai.market Seller')).toBeNull();
     expect(screen.getByText("ai.market mediates sales and shows the seller's available verification signals here.")).toBeTruthy();
     expect(screen.queryByRole('link')).toBeNull();
     expect(screen.getByText('No completed purchases yet')).toBeTruthy();
@@ -45,8 +45,8 @@ describe('publisher presentation', () => {
     expect(screen.queryByText(stripeExplanation)).toBeNull();
   });
   it('keeps factual evidence visible after name opt-out', () => {
-    render(<PublisherCard publisher={{ ...anonymous, stripe_connected: true, completed_order_count: 2 }} />);
-    expect(screen.getByText('ai.market Seller')).toBeTruthy();
+    render(<PublisherCard publisher={{ ...anonymous, display_name: 'Private Seller Name', stripe_connected: true, completed_order_count: 2 }} />);
+    expect(screen.queryByText(/ai\.market Seller|Private Seller Name/)).toBeNull();
     expect(screen.getByText('Stripe connected')).toBeTruthy();
     expect(screen.getByText('2 completed purchases')).toBeTruthy();
   });
@@ -56,22 +56,30 @@ describe('publisher presentation', () => {
     expect(screen.getByText(purchaseScope)).toBeTruthy();
     expect(screen.queryByText(ratingScope)).toBeNull();
   });
-  it('falls back to the anonymous name and never fabricates missing aggregates', () => {
+  it('omits a missing name and missing aggregates', () => {
     render(<PublisherCard publisher={{ kind: 'marketplace', schema_version: 'seller-presentation-v1', display_name: '' }} />);
-    expect(screen.getByText('ai.market Seller')).toBeTruthy();
+    expect(screen.queryByText('ai.market Seller')).toBeNull();
     expect(screen.queryByText(/purchases|ratings/)).toBeNull();
   });
   it('preserves the exact legacy flag-off card markup', () => {
-    expect(renderToStaticMarkup(<PublisherCard publisher={{ display_name: 'ai.market Seller', trust_level: 'L1' }} />)).toBe(
-      '<div class="rounded-xl border border-gray-200 p-6"><h3 class="font-semibold text-gray-900 mb-3">Publisher</h3><p class="text-sm text-gray-600">ai.market Seller</p></div>');
+    expect(renderToStaticMarkup(<PublisherCard publisher={{ display_name: 'Legacy Seller', trust_level: 'L1' }} />)).toBe(
+      '<div class="rounded-xl border border-gray-200 p-6"><h3 class="font-semibold text-gray-900 mb-3">Publisher</h3><p class="text-sm text-gray-600">Legacy Seller</p></div>');
+    expect(renderToStaticMarkup(<PublisherCard publisher={{ display_name: 'ai.market Seller', trust_level: 'L1' }} />)).toBe('');
   });
   it.each([null, undefined])('omits an absent flag-off publisher (%s)', (publisher) => {
     expect(renderToStaticMarkup(<PublisherCard publisher={publisher} />)).toBe('');
   });
-  it('shows only the source name even if a reference contains stray seller fields', () => {
-    render(<PublisherCard publisher={{ ...anonymous, kind: 'reference', display_name: 'Synthetic public agency', stripe_connected: true } as PublisherPublicInfo} />);
-    expect(screen.getByText('Synthetic public agency')).toBeTruthy();
-    expect(screen.queryByText(/Stripe|purchases|ratings|ai.market Seller|supplied by the seller|mediates sales/)).toBeNull();
+  it('uses the verified projection for source attribution even if the publisher has stray seller fields', () => {
+    const publisher = { ...anonymous, kind: 'reference', display_name: 'Unverified name', stripe_connected: true } as const;
+    expect(renderToStaticMarkup(<PublisherCard publisher={publisher} />)).toBe('');
+    render(<PublisherCard publisher={publisher} verifiedReference={{
+      publisher: 'Synthetic public agency', label: 'Download',
+      url: 'https://example.test/data', license_url: 'https://example.test/licence',
+      metadata_url: 'https://example.test/metadata',
+    }} />);
+    expect(screen.getByText('Source: Synthetic public agency')).toBeTruthy();
+    expect(screen.getByText('Indexed public source')).toBeTruthy();
+    expect(screen.queryByText(/Unverified name|Stripe|purchases|ratings|ai.market Seller|supplied by the seller|mediates sales/)).toBeNull();
   });
   it('omits generated sample publishers entirely', () => {
     expect(renderToStaticMarkup(<PublisherCard publisher={{ ...anonymous, kind: 'generated_sample' }} />)).toBe('');

@@ -52,10 +52,13 @@ describe('buildListingSummary', () => {
   });
 
   it('uses the verified public source publisher and licence', () => {
-    expect(buildListingSummary({ title: 'Weather Observations', publisher: { display_name: 'Old Seller' }, license: 'Old License' }, {
+    expect(buildListingSummary({
+      title: 'Weather Observations', publisher: { display_name: 'Old Seller' }, license: 'Old License',
+      fulfillment_type: 'reference', pricing: { price: 0 },
+    }, {
       publisher: 'Weather Office', label: 'Download', url: 'https://example.test/data',
       license_url: 'https://example.test/licence', metadata_url: 'https://example.test/metadata',
-    })).toBe('“Weather Observations” is a dataset from Weather Office. The listing specifies licence terms at https://example.test/licence and free access.');
+    })).toBe('“Weather Observations” is a dataset. Indexed public source. Source: Weather Office. The listing specifies licence terms at https://example.test/licence and free access.');
   });
 
   it('omits the licence and avoids claiming free access when seller terms are pending', () => {

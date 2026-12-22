@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { useAuthStore } from '@/store/auth';
@@ -11,13 +11,15 @@ import OAuthButtons, { startProviderOAuth } from '@/components/OAuthButtons';
 import TwoFactorChallenge from '@/components/TwoFactorChallenge';
 import { requestMagicLink, resendVerification } from '@/api/auth';
 import { getConnectorStatus } from '@/api/connector-oauth';
-import { saveRequestAuthReturn } from '@/lib/request-auth-return';
+import { LISTING_LOGIN_CONTINUATION_PARAM, isListingReauthLogin, saveRequestAuthReturn } from '@/lib/request-auth-return';
 import {
   beginListingSellerLogin, cancelListingSellerLogin, completeListingSellerAuth,
   isListingSellerLoginInProgress, observeListingSellerDraftRoute,
 } from '@/lib/continuity/listing-seller-draft';
+import { clearListingPasswordTwoFactorReturn } from '@/lib/continuity/listing-password-auth';
 import { authSessionOwner, isAuthSessionOwner } from '@/lib/auth-session-owner';
 import { PENDING_ACTION_CONTINUATION } from '@/lib/redirect';
+import { ListingSignupNavigation } from '@/lib/continuity/listing-auth-navigation';
 
 export default function LoginForm() {
   const router = useRouter();
@@ -27,6 +29,7 @@ export default function LoginForm() {
   const isAuthenticated = useAuthStore((s) => s.isAuthenticated);
   const hydrated = useAuthStore((s) => s.hydrated);
   const { toast } = useToast();
+  const observeListingSignup = useContext(ListingSignupNavigation);
 
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -55,6 +58,7 @@ export default function LoginForm() {
     return () => {
       formVisit.current = null;
       submitting.current = false;
+      clearListingPasswordTwoFactorReturn();
       cancelListingSellerLogin(sellerAttempt.current);
       sellerAttempt.current = undefined;
     };
@@ -87,6 +91,8 @@ export default function LoginForm() {
     if (searchParams.get('reauth') === 'aim-data' && readContinuation()) return;
     if (searchParams.get('reauth') === 'connector' && readConnectorContinuation()) return;
     if (searchParams.get('reauth') === 'pending-action' && PENDING_ACTION_CONTINUATION.test(searchParams.get('redirect') || '')) return;
+    // A deliberate listing "Sign in again" reaches the form even while a stale session remains.
+    if (isListingReauthLogin(searchParams)) return;
 
     const redirectTo = resumeAuthContinuation(searchParams.get('redirect'), '/dashboard');
     redirecting.current = true;
@@ -139,7 +145,7 @@ export default function LoginForm() {
     try {
       if (loginMode === 'magic-link') {
         setMagicLinkRequestedFor('');
-        saveRequestAuthReturn('email', searchParams.get('redirect'));
+        saveRequestAuthReturn('email', searchParams.get('redirect'), searchParams.get(LISTING_LOGIN_CONTINUATION_PARAM));
         await requestMagicLink(email, 'register');
         setMagicLinkRequestedFor(email);
         toast('Email link requested', 'success');
@@ -198,6 +204,7 @@ export default function LoginForm() {
   };
 
   const switchToMagicLink = () => {
+    clearListingPasswordTwoFactorReturn();
     setLoginMode('magic-link');
     setPassword('');
     setError('');
@@ -243,7 +250,7 @@ export default function LoginForm() {
           </div>
         )}
 
-        {awaitingProviderHydration ? <p role="status">Preparing sign-in…</p> : <OAuthButtons mode="login" redirect={searchParams.get('redirect')} />}
+        {awaitingProviderHydration ? <p role="status">Preparing sign-in…</p> : <OAuthButtons mode="login" redirect={searchParams.get('redirect')} continuation={searchParams.get(LISTING_LOGIN_CONTINUATION_PARAM)} />}
 
         <form onSubmit={handleSubmit} noValidate className="space-y-4">
           {error && (
@@ -337,7 +344,9 @@ export default function LoginForm() {
 
         <p className="mt-6 text-center text-sm text-gray-500">
           Don&apos;t have an account?{' '}
-          <Link href={searchParams.get('redirect') ? `/register?redirect=${encodeURIComponent(searchParams.get('redirect')!)}` : '/register'} className="text-[#3F51B5] hover:underline">
+          <Link href={rawRedirect ? `/register?redirect=${encodeURIComponent(rawRedirect)}` : '/register'}
+            onNavigate={observeListingSignup ? () => observeListingSignup(rawRedirect) : undefined}
+            className="text-[#3F51B5] hover:underline">
             Sign up
           </Link>
         </p>

@@ -5,6 +5,7 @@ vi.mock('axios', () => ({ default: { create: () => ({ get: mocks.get, post: mock
 vi.mock('./client', () => ({ api: { post: mocks.legacyPost } }));
 vi.mock('@/store/auth', () => ({ useAuthStore: { getState: () => ({ token: mocks.token }) } }));
 import { checkoutCsrf, createCheckout, getCheckoutHandoff, type CheckoutHandoff } from './checkout';
+import { syntheticHeldAgreement } from '@/tests/fixtures/held-checkout-agreement';
 
 const token = 'a'.repeat(42) + 'A';
 const requestId = '11111111-1111-4111-8111-111111111111';
@@ -13,7 +14,7 @@ const acceptance = { accept_license_sha256: 'b'.repeat(64), accept_covenant_sha2
   authority_confirmed: true as const, typed_name: 'Ada Buyer', signer_title: 'Director', business_legal_name: 'Buyer Ltd', jurisdiction: 'GB' };
 const handoff: CheckoutHandoff = { handoff_id: requestId, listing_id: 'listing', version_id: 'version', status: 'open',
   expires_at: '2099-01-01T00:00:00Z', price_cents: 1200, currency: 'USD', license_sha256: acceptance.accept_license_sha256,
-  covenant_sha256: acceptance.accept_covenant_sha256, rider_sha256: null };
+  covenant_sha256: acceptance.accept_covenant_sha256, rider_sha256: null, held_agreement: null };
 beforeEach(() => {
   vi.clearAllMocks(); vi.stubEnv('NEXT_PUBLIC_CHECKOUT_DOMAIN_SERVICE_ENABLED', 'true'); mocks.token = 'web-session';
   mocks.get.mockResolvedValue({ data: handoff });
@@ -37,6 +38,18 @@ it('posts only the contract handoff and human acceptance fields with session CSR
     listing_id: 'listing', version_id: 'version', handoff_token: token, ...acceptance, csrf: sessionDigest,
   }, { headers: { Authorization: 'Bearer web-session' } });
   expect(mocks.legacyPost).not.toHaveBeenCalled();
+});
+it('inspects exact held text and submits only the explicit held fields with the handoff claim', async () => {
+  const agreement = syntheticHeldAgreement();
+  mocks.get.mockResolvedValue({ data: { ...handoff, held_agreement: agreement } });
+  expect((await getCheckoutHandoff(token)).held_agreement).toEqual(agreement);
+  expect(mocks.post).not.toHaveBeenCalled();
+  const heldAcceptance = { ...acceptance, held_agreement_version: agreement.version,
+    held_agreement_sha256: agreement.sha256, held_agreement_accepted: true as const };
+  await createCheckout('listing', 'version', heldAcceptance, { handoffToken: token });
+  expect(mocks.post).toHaveBeenCalledExactlyOnceWith('/checkout/create', {
+    listing_id: 'listing', version_id: 'version', handoff_token: token, ...heldAcceptance, csrf: sessionDigest,
+  }, { headers: { Authorization: 'Bearer web-session' } });
 });
 it('retries processing with the same direct request ID and accepted body without auto refresh', async () => {
   const processing = { response: { status: 503, data: { detail: 'CHECKOUT_PROCESSING' } } };
@@ -74,7 +87,8 @@ it('requires session, request identity and fresh explicit human acceptance', asy
   await expect(getCheckoutHandoff(token)).rejects.toThrow('FIRST_PARTY_SESSION_REQUIRED');
   expect(mocks.get).not.toHaveBeenCalled(); expect(mocks.post).not.toHaveBeenCalled();
 });
-it.each([{ status: 'unexpected' }, { price_cents: -1 }, { expires_at: 'bad' }, { license_sha256: '' }, { rider_sha256: 'bad' }])('refuses malformed handoff %j', async fields => {
+it.each([{ status: 'unexpected' }, { handoff_id: '' }, { price_cents: -1 }, { expires_at: 'bad' }, { license_sha256: '' },
+  { rider_sha256: 'bad' }, { checkout_status: 'reserved' }, { status: 'consumed' }])('refuses malformed handoff %j', async fields => {
   mocks.get.mockResolvedValue({ data: { ...handoff, ...fields } });
   await expect(getCheckoutHandoff(token)).rejects.toThrow('INVALID_RESPONSE'); expect(mocks.post).not.toHaveBeenCalled();
 });

@@ -8,8 +8,9 @@ import { isAxiosError, type AxiosRequestConfig } from 'axios';
 import { privateReadOptions } from './privateReads';
 import type {LicenseSelection} from './listingLicenses';
 import type { ListingAuthorityReferences } from './listingAuthority';
+import type { CatalogSort } from '@/lib/marketplaceListings';
 
-import type { FacetInfo, FulfillmentType, ListingListItem, ListingDetail, ListingVersion, SearchResponse, SellerListingItem } from '@/types';
+import type { FacetInfo, FulfillmentType, ListingListItem, ListingDetail, ListingVersion, ReviewedCatalogListing, SearchResponse, SellerListingItem } from '@/types';
 import type { TableFormat } from '@/components/gateways/fileMetadata';
 
 export type SellerListingSummary = Pick<SellerListingItem, 'id' | 'title'> & ListingAuthorityReferences & {
@@ -35,7 +36,22 @@ export async function updateListingAccessWindow(id: string, access_window_days: 
 
 type FulfillmentTypeParam = FulfillmentType | FulfillmentType[];
 
-export interface ListListingsParams {
+interface CatalogListingParams {
+  sort?: CatalogSort;
+  data_type?: string;
+  pagination?: 'cursor_v2';
+  signal?: AbortSignal;
+}
+
+type BrowseItems = (ListingListItem | ReviewedCatalogListing)[];
+
+interface CatalogBrowseResponse {
+  items: BrowseItems;
+  total: number;
+  facets: FacetInfo & { formats: Record<string, number> };
+}
+
+export interface ListListingsParams extends CatalogListingParams {
   skip?: number;
   cursor?: string;
   listing_language?: ListingLanguage;
@@ -49,22 +65,29 @@ export interface ListListingsParams {
   min_privacy_score?: number;
 }
 
-export async function listListings(params: ListListingsParams = {}): Promise<ListingListItem[]> {
+export async function listListings(params: ListListingsParams = {}): Promise<BrowseItems> {
   return (await listListingsPage(params)).items;
 }
 
-export async function listListingsPage(params: ListListingsParams) {
+export async function listListingsPage({ signal, ...params }: ListListingsParams): Promise<
+  ({ items: BrowseItems } | CatalogBrowseResponse) & { cursor?: string }
+> {
   const requestParams = params.fulfillment_type?.length === 0
     ? { ...params, fulfillment_type: undefined }
     : params;
   const browseKey = JSON.stringify(['browse', authSessionIdentity(useAuthStore.getState()), { ...requestParams, skip: undefined, cursor: undefined }]);
-  const res = await withMarketplaceCooldown(browseKey, () => api.get<ListingListItem[]>('/listings/', {
+  const res = await withMarketplaceCooldown(browseKey, () => api.get<BrowseItems | CatalogBrowseResponse>('/listings/', {
     adapter:'fetch', fetchOptions:{cache:'no-store'},
+    ...(signal && { signal }),
     params: requestParams,
     paramsSerializer: { indexes: null },
   }));
-  const cursor = res.headers?.['x-listing-continuation'];
-  return { items: res.data, cursor: typeof cursor === 'string' && cursor ? cursor : undefined };
+  const cursor = listingContinuation(res.headers?.['x-listing-continuation']);
+  return Array.isArray(res.data) ? { items: res.data, cursor } : { ...res.data, cursor };
+}
+
+function listingContinuation(header: unknown) {
+  return typeof header === 'string' && header ? header : undefined;
 }
 
 export async function getListing(id: string): Promise<ListingWithAuthority> {
@@ -114,7 +137,7 @@ function publicSearchPayload<T>(payload: T): T {
 
 export async function searchListings(
   q: string,
-  params: {
+  { signal, ...params }: CatalogListingParams & {
     category?: string;
     min_price?: number;
     max_price?: number;
@@ -136,6 +159,8 @@ export async function searchListings(
     q, requestParams.category, requestParams.min_price, requestParams.max_price,
     requestParams.min_privacy_score, requestParams.compliance_status,
     requestParams.fulfillment_type, requestParams.listing_language, authSessionIdentity(useAuthStore.getState()),
+    ...(requestParams.pagination || requestParams.sort || requestParams.data_type
+      ? [requestParams.pagination, requestParams.sort, requestParams.data_type] : []),
   ]);
   try {
     const firstAttempt: Pick<OwnedRequest, 'onAuthRefreshWait' | 'validateStatus'> | undefined = refuseFirstAttempt && {
@@ -148,11 +173,15 @@ export async function searchListings(
     };
     const res = await withMarketplaceCooldown(searchKey, () => api.get<SearchResponse>('/search/listings', {
       adapter:'fetch', fetchOptions:{cache:'no-store'},
+      ...(signal && { signal }),
       ...firstAttempt,
       params: { q, ...requestParams },
       paramsSerializer: { indexes: null },
     }));
-    return publicSearchPayload(res.data);
+    const data = publicSearchPayload(res.data);
+    const cursor = requestParams.pagination === 'cursor_v2'
+      ? listingContinuation(res.headers?.['x-listing-continuation']) : undefined;
+    return cursor ? { ...data, next_cursor: cursor } : data;
   } catch (error) {
     if (isAxiosError(error) && error.response) error.response.data = publicSearchPayload(error.response.data);
     throw error;

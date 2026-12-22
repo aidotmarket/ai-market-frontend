@@ -39,6 +39,7 @@ type TurnResult =
 type Turn = {
   ordinal: number;
   question: MessageText;
+  privateReply?: true;
   result: TurnResult | { kind: 'pending' };
 };
 
@@ -64,9 +65,9 @@ export type Snapshot<K extends Journey = Journey> = {
 export type Action =
   | { type: 'edit-question'; question: MessageText }
   | { type: 'bind-listing'; accountId: string }
-  | { type: 'begin-turn' }
-  | { type: 'finish-turn'; ordinal: number; result: Exclude<TurnResult, { kind: 'interrupted' }> }
-  | { type: 'interrupt-turn'; ordinal: number }
+  | { type: 'begin-turn'; protectUntilTerminal?: true }
+  | { type: 'finish-turn'; ordinal: number; privateReply?: true; result: Exclude<TurnResult, { kind: 'interrupted' }> }
+  | { type: 'interrupt-turn'; ordinal: number; privateReply?: true }
   | { type: 'recover-question'; ordinal: number; draftRevision: number }
   | { type: 'edit-response'; draft: RespondDraft }
   | { type: 'bind-response'; accountId: string | null }
@@ -100,7 +101,8 @@ function transition(state: Snapshot, action: Action): Snapshot | undefined {
     case 'begin-turn': {
       const question = state.draft.question;
       if (!question.trim() || last?.result.kind === 'pending') return;
-      const turn: Turn = { ordinal: state.turns.length + 1, question, result: { kind: 'pending' } };
+      const turn: Turn = { ordinal: state.turns.length + 1, question, result: { kind: 'pending' },
+        ...(action.protectUntilTerminal === true && { privateReply: true }) };
       return { ...editQuestion(state, ''), turns: [...state.turns, turn] };
     }
     case 'interrupt-turn':
@@ -112,7 +114,9 @@ function transition(state: Snapshot, action: Action): Snapshot | undefined {
       const terminal = result.kind === 'answered' ? { kind: result.kind, answer: result.answer }
         : result.kind === 'fallback' ? { kind: result.kind, outcome: result.outcome }
           : { kind: result.kind };
-      return { ...state, turns: [...state.turns.slice(0, -1), { ...last, result: terminal }] };
+      const turn: Turn = { ordinal: last.ordinal, question: last.question, result: terminal,
+        ...(action.privateReply === true && { privateReply: true }) };
+      return { ...state, turns: [...state.turns.slice(0, -1), turn] };
     }
     case 'recover-question': {
       if (state.draftRevision !== action.draftRevision || action.ordinal < 1) return;
@@ -256,5 +260,6 @@ export function isSnapshot(value: unknown, kind: Journey): value is Snapshot {
     && typeof value.draft.question === 'string' && Array.isArray(turns)
     && turns.length <= value.revision && turns.every((turn, i) => record(turn)
       && turn.ordinal === i + 1 && typeof turn.question === 'string' && turn.question.trim().length > 0
+      && (turn.privateReply === undefined || turn.privateReply === true)
       && validTurnResult(turn.result) && (turn.result.kind !== 'pending' || i === turns.length - 1));
 }

@@ -1,5 +1,6 @@
 import { plainTextExcerpt } from '@/lib/plainTextExcerpt';
 import { formatMarketplaceCategoryName } from '@/lib/marketplaceCategories';
+import { resolveListingProvenance } from '@/lib/provenanceAttribution';
 import GeneratedSampleCard from '@/components/listings/GeneratedSampleCard';
 import { generatedSampleState } from '@/lib/generatedSample';
 import { formatPrice } from '@/lib/format';
@@ -8,6 +9,7 @@ import SellDataCta from '@/components/SellDataCta';
 import { getPublicTermsVersion } from '@/lib/publicTermsVersion';
 import VersionedTermsCopy, { TermsVersionProvider } from '@/components/legal/VersionedTermsCopy';
 import { CARD_HOME_FEES, CARD_HOME_PAYOUT } from '@/components/legal/terms12Copy';
+import { PUBLIC_PAYOUT_COUNTRIES } from '@/lib/stripeSellerCountries';
 import type { Metadata } from 'next';
 import {
   fetchDataRequests,
@@ -54,7 +56,7 @@ const LANDING_JSONLD = [
     name: 'ai.market',
     url: 'https://ai.market',
     description: marketplaceSummary,
-    sameAs: ['https://github.com/maxrobbins'],
+    sameAs: ['https://github.com/aidotmarket'],
   },
   {
     '@context': 'https://schema.org',
@@ -222,6 +224,7 @@ const howItWorks = [
     title: 'Get paid.',
     description:
       'Buyers find your listing wherever they search, on ai.market or through their own AI assistant. Stripe pays you 48 hours after the buyer confirms delivery. Sellers paid internationally in USDC on Solana are paid at least 30 days after the buyer confirms delivery.',
+    extra: PUBLIC_PAYOUT_COUNTRIES,
   },
 ];
 
@@ -333,33 +336,39 @@ export default async function LandingPage() {
 
             <div className="mt-10 grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-4">
               {featuredListings.length > 0 ? (
-                featuredListings.map((l) => generatedSampleState(l) !== 'ordinary' ? (
-                  <GeneratedSampleCard key={l.id} listing={l} />
-                ) : (
-                  <Link
-                    key={l.id}
-                    href={`/listings/${l.slug}`}
-                    prefetch={false}
-                    className="card-texture rounded-2xl border border-[#E8E8E8] bg-white p-5 flex flex-col hover:border-[#3F51B5] hover:shadow-sm transition-all"
-                  >
-                    <span className={`inline-flex w-fit rounded-md px-2 py-0.5 text-[11px] font-bold uppercase tracking-wide ${categoryBadge[l.category] ?? defaultBadge}`}>
-                      {formatMarketplaceCategoryName(l.category)}
-                    </span>
-                    <h3 className="mt-4 text-base font-bold leading-snug text-[#1A1A1A]">{l.title ?? 'Untitled'}</h3>
-                    <p className="mt-2 text-sm leading-6 text-[#666666] line-clamp-2">
-                      {'summary' in l ? l.summary ?? '' : l.short_description ?? ''}
-                    </p>
-                    <div className="flex-1" />
-                    <div className="mt-5 pt-4 border-t border-[#F0F0F0] flex items-center justify-between text-xs">
-                      <span className="text-[#888888]">{formatMarketplaceCategoryName(l.category)}</span>
-                      {l.price != null && (
-                        <span className="font-semibold text-[#1A1A1A]">
-                          {l.price === 0 ? 'Free' : formatPrice(l.price, { omitTrailingZeros: true })}
+                featuredListings.map((l) => {
+                  if (generatedSampleState(l) !== 'ordinary') {
+                    return <GeneratedSampleCard key={l.id} listing={l} />;
+                  }
+                  const provenance = resolveListingProvenance(l);
+                  return (
+                    <Link
+                      key={l.id}
+                      href={`/listings/${l.slug}`}
+                      prefetch={false}
+                      className="card-texture rounded-2xl border border-[#E8E8E8] bg-white p-5 flex flex-col hover:border-[#3F51B5] hover:shadow-sm transition-all"
+                    >
+                      <span className={`inline-flex w-fit rounded-md px-2 py-0.5 text-[11px] font-bold uppercase tracking-wide ${categoryBadge[l.category] ?? defaultBadge}`}>
+                        {formatMarketplaceCategoryName(l.category)}
+                      </span>
+                      <h3 className="mt-4 text-base font-bold leading-snug text-[#1A1A1A]">{l.title ?? 'Untitled'}</h3>
+                      <p className="mt-2 text-sm leading-6 text-[#666666] line-clamp-2">
+                        {'summary' in l ? l.summary ?? '' : l.short_description ?? ''}
+                      </p>
+                      <div className="flex-1" />
+                      <div className="mt-5 pt-4 border-t border-[#F0F0F0] flex items-center justify-between gap-2 text-xs">
+                        <span className="min-w-0 wrap-anywhere text-[#888888]">
+                          {provenance?.publisherName ?? formatMarketplaceCategoryName(l.category)}
                         </span>
-                      )}
-                    </div>
-                  </Link>
-                ))
+                        {l.price != null && (
+                          <span className="shrink-0 font-semibold text-[#1A1A1A]">
+                            {l.price === 0 ? 'Free' : formatPrice(l.price, { omitTrailingZeros: true })}
+                          </span>
+                        )}
+                      </div>
+                    </Link>
+                  );
+                })
               ) : catalogHasListings ? null : (
                 <p className="col-span-full text-center text-sm text-[#888888]">
                   No listings yet.{' '}

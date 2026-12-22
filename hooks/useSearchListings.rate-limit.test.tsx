@@ -32,6 +32,7 @@ async function advance(ms = 10) {
 }
 
 beforeEach(() => {
+  vi.stubEnv('NEXT_PUBLIC_CATALOG_CURATION_V2', 'false');
   vi.useFakeTimers({ toFake: ['Date', 'performance', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
   vi.setSystemTime(start);
   get.mockReset().mockResolvedValue(empty);
@@ -40,6 +41,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  vi.unstubAllEnvs();
   client.clear();
   focusManager.setFocused(undefined);
   onlineManager.setOnline(true);

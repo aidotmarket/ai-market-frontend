@@ -1,6 +1,8 @@
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, expect, it, vi } from 'vitest';
+import {standardEvaluationText, riderEvaluationText} from '@/tests/fixtures/i1-licence-vectors';
+import {AI_USE_MODE_EVALUATION_ONLY, LICENSE_HASHES_EVALUATION_ONLY} from '@/lib/licenseStock';
 
 vi.mock('next/navigation', () => ({ notFound: () => { throw new Error('NEXT_NOT_FOUND'); } }));
 
@@ -141,4 +143,38 @@ it.each([
  expect(fetchMock).toHaveBeenCalledWith(`https://api.ai.market/api/v1/licenses/${parts.join('/')}?format=json`,expect.anything());
  expect(html).toContain(`/api/v1/licenses/${parts.join('/')}?download=1`);
  expect((await generateMetadata(props)).alternates?.canonical).toBe(`https://ai.market/licenses/${parts.join('/')}`);
+});
+
+
+it.each([
+  {parts: ['standard', '1.1', 'ai-evaluation-only'], text: standardEvaluationText, sha256: LICENSE_HASHES_EVALUATION_ONLY.standard_1_1},
+  {parts: ['ai-training-rider', '1.0', 'evaluation-only'], text: riderEvaluationText, sha256: LICENSE_HASHES_EVALUATION_ONLY.rider_1_0},
+])('uses the uncached backend gate and verifies the returned stock instrument at $parts', async ({parts, text, sha256}) => {
+  process.env.API_URL = 'https://api.example.invalid';
+  const fetchMock = vi.fn().mockResolvedValueOnce(new Response(null, {status: 404}));
+  globalThis.fetch = fetchMock;
+  const props = {params: Promise.resolve({parts})};
+  await expect(LicencePage(props)).rejects.toThrow('NEXT_NOT_FOUND');
+  expect(fetchMock).toHaveBeenCalledWith(`https://api.example.invalid/api/v1/licenses/${parts.join('/')}?format=json`, {cache: 'no-store'});
+  const data = {code: parts[0], version: parts[1], variant: parts[2], full_text: text, sha256,
+    parameters: {ai_training: false, ai_use_mode: AI_USE_MODE_EVALUATION_ONLY}, summary: ['Commercialise AI models.']};
+  fetchMock.mockResolvedValueOnce(Response.json(data, {headers: {'X-License-Sha256': sha256}}));
+  const html = renderToStaticMarkup(await LicencePage(props));
+  expect(html).toContain(sha256);
+  expect(html).toContain('You may use the dataset for ordinary non-AI analysis');
+  expect(html).not.toContain('Commercialise AI models.');
+  if (parts[0] === 'ai-training-rider') {
+    expect(html).toContain('The seller&#x27;s own licence and the Marketplace Listing Covenant also apply. More restrictive use terms control.');
+    expect(html).toContain('The seller&#x27;s own licence must also expressly authorise access by any affiliates and contractors.');
+  } else {
+    expect(html).not.toContain('must also expressly authorise access by any affiliates and contractors');
+  }
+  fetchMock.mockResolvedValueOnce(Response.json(data));
+  await expect(LicencePage(props)).rejects.toThrow('Invalid licence document response');
+});
+
+it('rejects the evaluation-only path for Standard v1.0 before it reaches the backend', async () => {
+  globalThis.fetch = vi.fn();
+  await expect(LicencePage({params: Promise.resolve({parts: ['standard', '1.0', 'ai-evaluation-only']})})).rejects.toThrow('NEXT_NOT_FOUND');
+  expect(fetch).not.toHaveBeenCalled();
 });

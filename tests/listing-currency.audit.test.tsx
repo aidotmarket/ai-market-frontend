@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import React from 'react';
 import { cleanup, createEvent, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import EditPage from '@/app/dashboard/listings/[id]/edit/page';
 
 const api = vi.hoisted(() => ({
@@ -36,6 +36,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   cleanup();
+  vi.unstubAllEnvs();
   expect(api.publishListing).not.toHaveBeenCalled();
   expect(api.unpublishListing).not.toHaveBeenCalled();
   expect(networkDenied).not.toHaveBeenCalled();
@@ -63,7 +64,8 @@ async function save() {
   expect(api.updateListing).toHaveBeenCalledOnce();
 }
 
-it('shows accessible fixed USD without unsupported choices before and after a normal changed-price save', async () => {
+it.each(['true', 'false'])('shows accessible fixed USD before and after a changed-price save with floor=%s', async flag => {
+  vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', flag);
   await mount();
   fixedUSD();
   const price = screen.getByRole<HTMLInputElement>('textbox', { name: 'Price (USD)' });
@@ -106,21 +108,31 @@ it('shows accessible fixed USD without unsupported choices before and after a no
   fixedUSD();
 });
 
-it.each([
-  { name: 'nested price takes precedence', pricing: { price: 25, pricing_type: 'subscription' }, price: 99, expected: 25, type: 'subscription' },
-  { name: 'flat price', pricing: undefined, price: 18.45, expected: 18.45, type: 'one_time' },
-  { name: 'zero is preserved', pricing: { price: 0, pricing_type: 'one_time' }, price: 99, expected: 0, type: 'one_time' },
-  { name: 'missing price uses existing default', pricing: undefined, price: undefined, expected: 10, type: 'one_time' },
-])('preserves $name on an ordinary Save Draft', async ({ pricing, price, expected, type }) => {
-  api.getListing.mockResolvedValue({ ...listing, pricing, price });
-  await mount();
-  fixedUSD();
-  expect(screen.getByDisplayValue<HTMLInputElement>(String(expected)).value).toBe(String(expected));
-  await save();
-  expect(api.updateListing).toHaveBeenCalledWith('listing', {
-    title: listing.title, description: listing.description, category: listing.category,
-    tags: ['existing tag'], price: expected, pricing_type: type, data_format: 'json',
-    source_row_count: 42, compliance_frameworks: ['GDPR'], compliance_notes: 'Synthetic notes',
+describe.each(['true', 'false'])('unchanged draft pricing with floor=%s', flag => {
+  it.each([
+    { name: 'nested price takes precedence', pricing: { price: 25, pricing_type: 'subscription' }, price: 99, storedPrice: 25, type: 'subscription' },
+    { name: 'flat price', pricing: undefined, price: 18.45, storedPrice: 18.45, type: 'one_time' },
+    { name: 'zero is preserved', pricing: { price: 0, pricing_type: 'one_time' }, price: 99, storedPrice: 0, type: 'one_time' },
+    { name: 'missing price', pricing: undefined, price: undefined, storedPrice: undefined, type: 'one_time' },
+  ])('$name on Save Draft', async ({ pricing, price, storedPrice, type }) => {
+    vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', flag);
+    api.getListing.mockResolvedValue({ ...listing, pricing, price });
+    const legacyPrice = storedPrice ?? 10;
+    const displayedPrice = flag === 'true' ? String(storedPrice ?? '') : String(legacyPrice);
+    const pricingLabel = type === 'subscription' ? 'Subscription' : 'One-time purchase';
+    await mount();
+    fixedUSD();
+    expect(screen.getByRole<HTMLInputElement>('textbox', { name: 'Price (USD)' }).value).toBe(displayedPrice);
+    expect(screen.getByRole<HTMLInputElement>('radio', { name: pricingLabel }).checked).toBe(true);
+    await save();
+    expect(api.updateListing.mock.lastCall).toStrictEqual(['listing', {
+      title: listing.title, description: listing.description, category: listing.category,
+      tags: ['existing tag'], data_format: 'json',
+      source_row_count: 42, compliance_frameworks: ['GDPR'], compliance_notes: 'Synthetic notes',
+      ...(flag === 'false' ? { price: legacyPrice, pricing_type: type } : {}),
+    }]);
+    fixedUSD();
+    expect(screen.getByRole<HTMLInputElement>('textbox', { name: 'Price (USD)' }).value).toBe(displayedPrice);
+    expect(screen.getByRole<HTMLInputElement>('radio', { name: pricingLabel }).checked).toBe(true);
   });
-  fixedUSD();
 });

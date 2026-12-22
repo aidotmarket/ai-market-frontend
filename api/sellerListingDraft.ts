@@ -16,7 +16,7 @@ export interface ListingDraftContent {
   tags: string;
   price: string;
   license: string;
-  license_selection?: LicenseSelection;
+  license_selection?: LicenseSelection | null;
   sample_decision?: 'none' | 'member_files';
   sample_object_indices?: number[];
 }
