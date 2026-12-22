@@ -29,6 +29,10 @@ export type ListingAnonymousCheckpointReservation = Readonly<{
 }>;
 export type ListingAnonymousCheckpointWriter = {
   hasLivePendingWork?: (flowId: string) => boolean;
+  writerConflict?: {
+    current: (flowId: string) => boolean;
+    subscribe: (listener: () => void) => () => void;
+  };
   deliverAcceptedEdit: (
     origin: Origin,
     grant: ListingInitialGrant,
@@ -589,6 +593,10 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
       } : undefined,
       requirePreparedReturn: true,
       managedStream: deps.managedStream,
+      writerConflict: marketplaceOwner?.checkpointWriter?.writerConflict ? (conflict => ({
+        current: () => conflict.current(grant.scope.flowId),
+        subscribe: conflict.subscribe,
+      }))(marketplaceOwner.checkpointWriter.writerConflict) : undefined,
       anonymousReturn: canceled ? {
         selection() {
           if (currentCancellation() && dismissedReturn !== canceled) {

@@ -50,6 +50,11 @@ export type ListingAdmission = {
     dismissed: () => boolean;
     dismiss: () => void;
   };
+  /** Fenced-writer conflict: another tab's edit is current, so this tab's text is kept here but no longer saved. */
+  writerConflict?: {
+    current: () => boolean;
+    subscribe: (listener: () => void) => () => void;
+  };
 };
 
 /** The listing route has no provider. An adapter uses null while admission is

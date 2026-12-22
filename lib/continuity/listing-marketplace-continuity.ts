@@ -1,5 +1,7 @@
 'use client';
 
+import { sha256 } from '@noble/hashes/sha2.js';
+import { utf8ToBytes } from '@noble/hashes/utils.js';
 import { currentSessionRefresh } from '@/api/client';
 import type { ListingReturnAdapter } from '@/components/ListingReturnBoundary';
 import {
@@ -45,6 +47,7 @@ import {
   type ListingFlowSelector,
   type ListingPasswordMethod,
   type ListingPasswordSelection,
+  type ListingWriterProjection,
 } from './listing-password-http';
 import { loadListingReturnJournal } from './listing-return-journal';
 import { createListingServerClock } from './listing-server-clock';
@@ -95,7 +98,15 @@ type PendingEditRecord = Readonly<{
   nextRevision: number;
   previousAttemptId?: string | null;
   previousCanceled?: boolean;
+  /** Identity of the local seal this event carries; its event ID under any epoch is derived from it. */
+  sealId?: string;
 }>;
+
+/** A local seal that has not been accepted yet, with its identity (copied with storage into a native clone). */
+type SealRecord = Readonly<{ revision: number; sealId: string }>;
+
+/** Persisted fenced-writer conflict: the server's accepted edit belongs to another tab. No automatic writes follow. */
+type ConflictRecord = Readonly<{ acceptedRevision: number; acceptedEventId: string | null }>;
 
 type WriterRecord = Readonly<{
   version: 1;
@@ -107,6 +118,8 @@ type WriterRecord = Readonly<{
   pendingDocument?: PendingDocumentRecord;
   pendingEdit?: PendingEditRecord;
   pendingBoundRevision?: number;
+  unsentSeal?: SealRecord;
+  conflict?: ConflictRecord;
 }>;
 
 type LiveActivation = Readonly<{
@@ -117,6 +130,10 @@ type LiveActivation = Readonly<{
 type WriterReadiness =
   | Readonly<{ live: LiveActivation; state: WriterRecord }>
   | Readonly<{ live: undefined; state: WriterRecord }>;
+
+type AdoptedFence =
+  | Readonly<{ kind: 'settled'; state: WriterRecord }>
+  | Readonly<{ kind: 'base'; state: WriterRecord }>;
 
 type ActivationRecoveryOptions = Readonly<{
   accessToken?: string;
@@ -136,7 +153,14 @@ const writerRecordAllowedKeys = new Set([
   'pendingDocument',
   'pendingEdit',
   'pendingBoundRevision',
+  'unsentSeal',
+  'conflict',
 ]);
+
+/** Per-operation bound on fenced-writer recoveries, so two tabs cannot fight in a loop. */
+const MAX_FENCE_RECOVERIES = 2;
+/** Bound on the epochs scanned when recognising a seal's derived event ID in a projection. */
+const MAX_EPOCH_SCAN = 64;
 
 const uuid4 = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const hex64 = /^[a-f0-9]{64}$/;
@@ -196,6 +220,68 @@ function validPendingEditRecord(value: unknown): value is PendingEditRecord {
   return true;
 }
 
+function validSealId(value: unknown): value is string {
+  return typeof value === 'string' && canonicalUUID.test(value);
+}
+
+function validSealRecord(value: unknown): value is SealRecord {
+  if (typeof value !== 'object' || value === null) return false;
+  const rec = value as Record<string, unknown>;
+  return Object.keys(rec).length === 2 && isNonNegativeInt(rec.revision) && rec.revision >= 1 && validSealId(rec.sealId);
+}
+
+function validConflictRecord(value: unknown): value is ConflictRecord {
+  if (typeof value !== 'object' || value === null) return false;
+  const rec = value as Record<string, unknown>;
+  return Object.keys(rec).length === 2
+    && isNonNegativeInt(rec.acceptedRevision)
+    && (rec.acceptedRevision === 0
+      ? rec.acceptedEventId === null
+      : typeof rec.acceptedEventId === 'string' && canonicalUUID.test(rec.acceptedEventId));
+}
+
+/**
+ * Event ID of a seal under one writer epoch. A re-send under a new epoch gets a NEW event ID, and any tab that
+ * holds the same seal record (the same copied local seal) can recognise it in a projection. Equal revision
+ * numbers alone never match: a different seal has a different identity.
+ */
+function deriveEventId(sealId: string, epoch: number, revision: number): string {
+  const digest = sha256(utf8ToBytes(`ai-market:listing-writer-event:v1:${sealId}:${epoch}:${revision}`));
+  digest[6] = (digest[6] & 0x0f) | 0x40;
+  digest[8] = (digest[8] & 0x3f) | 0x80;
+  const hex = Array.from(digest.subarray(0, 16), byte => byte.toString(16).padStart(2, '0')).join('');
+  digest.fill(0);
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
+
+/** Keeps the bound seal target and the unsent seal identity across a journal rewrite. */
+function carriedSeal(state: WriterRecord): Pick<WriterRecord, 'pendingBoundRevision' | 'unsentSeal'> {
+  return {
+    ...(state.pendingBoundRevision !== undefined && { pendingBoundRevision: state.pendingBoundRevision }),
+    ...(state.unsentSeal !== undefined && { unsentSeal: state.unsentSeal }),
+  };
+}
+
+/** True when the projection's accepted edit is one of this tab's own seals (same identity, not just revision). */
+function projectionNamesOwnSeal(state: WriterRecord, projection: ListingWriterProjection): boolean {
+  const { acceptedRevision, acceptedEventId, currentEpoch } = projection;
+  if (acceptedEventId === null) return false;
+  const seals: Array<{ sealId?: string; eventId?: string; epoch?: number }> = [];
+  if (state.pendingEdit && state.pendingEdit.nextRevision === acceptedRevision) {
+    seals.push({ sealId: state.pendingEdit.sealId, eventId: state.pendingEdit.eventId, epoch: state.pendingEdit.epoch });
+  }
+  if (state.unsentSeal && state.unsentSeal.revision === acceptedRevision) seals.push({ sealId: state.unsentSeal.sealId });
+  for (const seal of seals) {
+    if (seal.eventId === acceptedEventId) return true;
+    if (!seal.sealId) continue;
+    const floor = Math.max(1, Math.min(state.epoch, seal.epoch ?? state.epoch), currentEpoch - MAX_EPOCH_SCAN);
+    for (let epoch = currentEpoch; epoch >= floor; epoch--) {
+      if (deriveEventId(seal.sealId, epoch, acceptedRevision) === acceptedEventId) return true;
+    }
+  }
+  return false;
+}
+
 function parseWriterRecord(raw: string | null, expectedFlowId: string): WriterRecord | undefined {
   if (!raw || raw.length > 8192) return;
   try {
@@ -220,6 +306,13 @@ function parseWriterRecord(raw: string | null, expectedFlowId: string): WriterRe
       && (!isNonNegativeInt(rec.pendingBoundRevision) || rec.pendingBoundRevision < 1)) {
       return;
     }
+    if (rec.pendingEdit !== undefined && (rec.pendingEdit as Record<string, unknown>).sealId !== undefined
+      && !validSealId((rec.pendingEdit as Record<string, unknown>).sealId)) return;
+    if (rec.unsentSeal !== undefined && !validSealRecord(rec.unsentSeal)) return;
+    if (rec.conflict !== undefined && !validConflictRecord(rec.conflict)) return;
+    const unsentSeal = rec.unsentSeal !== undefined && (rec.unsentSeal as SealRecord).revision > (rec.acceptedRevision as number)
+      ? rec.unsentSeal as SealRecord
+      : undefined;
     const pendingBoundRevision = typeof rec.pendingBoundRevision === 'number' && rec.pendingBoundRevision > rec.acceptedRevision
       ? rec.pendingBoundRevision
       : undefined;
@@ -233,6 +326,8 @@ function parseWriterRecord(raw: string | null, expectedFlowId: string): WriterRe
       ...(rec.pendingDocument !== undefined && { pendingDocument: rec.pendingDocument as PendingDocumentRecord }),
       ...(rec.pendingEdit !== undefined && { pendingEdit: rec.pendingEdit as PendingEditRecord }),
       ...(pendingBoundRevision !== undefined && { pendingBoundRevision }),
+      ...(unsentSeal !== undefined && { unsentSeal }),
+      ...(rec.conflict !== undefined && { conflict: rec.conflict as ConflictRecord }),
     };
   } catch {
     return;
@@ -301,6 +396,7 @@ export function createMarketplaceListingContinuity(
   const liveActivations = new Map<string, LiveActivation>();
   const writerStates = new Map<string, WriterRecord>();
   const flowQueues = new Map<string, Promise<void>>();
+  const conflictListeners = new Set<() => void>();
 
   let activeBound: ActiveBoundSession | undefined;
   let activeRequest: AbortController | undefined;
@@ -318,6 +414,7 @@ export function createMarketplaceListingContinuity(
   const notifyOwner = () => ownerListeners.forEach(listener => listener());
   const notifyAdapter = () => adapterListeners.forEach(listener => listener());
   const notifyAll = () => { notifyOwner(); notifyAdapter(); };
+  const notifyConflict = () => conflictListeners.forEach(listener => listener());
 
   function enqueueFlowOperation<T>(flowId: string, work: () => Promise<T>): Promise<T> {
     const previous = flowQueues.get(flowId) ?? Promise.resolve();
@@ -344,6 +441,9 @@ export function createMarketplaceListingContinuity(
     const pendingBoundRevision = record.pendingBoundRevision !== undefined && record.pendingBoundRevision > record.acceptedRevision
       ? record.pendingBoundRevision
       : undefined;
+    const unsentSeal = record.unsentSeal !== undefined && record.unsentSeal.revision > record.acceptedRevision
+      ? record.unsentSeal
+      : undefined;
     const normalized: WriterRecord = {
       version: 1,
       flowId: record.flowId,
@@ -354,6 +454,8 @@ export function createMarketplaceListingContinuity(
       ...(record.pendingDocument !== undefined && { pendingDocument: record.pendingDocument }),
       ...(record.pendingEdit !== undefined && { pendingEdit: record.pendingEdit }),
       ...(pendingBoundRevision !== undefined && { pendingBoundRevision }),
+      ...(unsentSeal !== undefined && { unsentSeal }),
+      ...(record.conflict !== undefined && { conflict: record.conflict }),
     };
     try {
       const encoded = JSON.stringify(normalized);
@@ -436,6 +538,7 @@ export function createMarketplaceListingContinuity(
     const accessToken = recovery?.accessToken;
     const { flowId } = flowSelector;
     let state = readWriterState(flowId);
+    if (state?.conflict) return;
 
     if (isInitial) {
       if (!state) {
@@ -488,7 +591,7 @@ export function createMarketplaceListingContinuity(
         acceptedEventId: state.acceptedEventId,
         acceptedRevision: state.acceptedRevision,
         ...(state.pendingEdit !== undefined && { pendingEdit: state.pendingEdit }),
-        ...(state.pendingBoundRevision !== undefined && { pendingBoundRevision: state.pendingBoundRevision }),
+        ...carriedSeal(state),
       };
       if (!writeWriterState(committed)) return;
       liveActivations.set(flowId, live);
@@ -502,7 +605,133 @@ export function createMarketplaceListingContinuity(
     }
     const settled = await settleReplacementWriter(flowSelector, credential, state, signal, recovery);
     if (!settled) return;
-    return await acquireReplacementWriter(flowSelector, credential, settled.state, signal, recovery);
+    const acquired = await acquireWithRecovery(flowSelector, credential, settled.state, signal, recovery, true);
+    return acquired?.live ? { live: acquired.live, state: acquired.state } : undefined;
+  }
+
+  /**
+   * Fenced-writer recovery from a writer projection. The tab no longer holds an epoch afterwards.
+   * - `settled`: the server's accepted edit is one of this tab's own seals (same seal identity).
+   * - `base`: the server's accepted edit is the one this tab's unsent seal descends from.
+   * - `conflict`: the server names another tab's edit. It is never overwritten: the conflict is persisted,
+   *   automatic writes stop and the tab's own text stays in its local seal.
+   */
+  async function resolveFence(
+    flowId: string,
+    state: WriterRecord,
+    projection: ListingWriterProjection,
+    recovery?: ActivationRecoveryOptions,
+  ): Promise<AdoptedFence | Readonly<{ kind: 'conflict' }> | undefined> {
+    if (disposed || !serverTimeWithinBounds(projection.serverTime, recovery)) return;
+    liveActivations.delete(flowId);
+    const { acceptedRevision, acceptedEventId } = projection;
+    const pending = state.pendingEdit;
+    const kind = projectionNamesOwnSeal(state, projection)
+      ? 'settled'
+      : (acceptedRevision === state.acceptedRevision && acceptedEventId === state.acceptedEventId)
+        || (pending !== undefined && pending.previousRevision === acceptedRevision && pending.previousEventId === acceptedEventId)
+        ? 'base'
+        : 'conflict';
+    const seals: SealRecord[] = [];
+    if (state.unsentSeal) seals.push(state.unsentSeal);
+    if (pending?.sealId) seals.push({ revision: pending.nextRevision, sealId: pending.sealId });
+    const boundTarget = Math.max(state.pendingBoundRevision ?? 0, pending?.bound ? pending.nextRevision : 0);
+    if (kind === 'conflict') {
+      const unsent = seals.sort((a, b) => b.revision - a.revision)[0];
+      const conflicted: WriterRecord = {
+        version: 1,
+        flowId: state.flowId,
+        epoch: state.epoch,
+        activationId: null,
+        acceptedEventId: state.acceptedEventId,
+        acceptedRevision: state.acceptedRevision,
+        ...(boundTarget > state.acceptedRevision && { pendingBoundRevision: boundTarget }),
+        ...(unsent !== undefined && { unsentSeal: unsent }),
+        conflict: { acceptedRevision, acceptedEventId },
+      };
+      writeWriterState(conflicted);
+      notifyConflict();
+      return { kind };
+    }
+    const unsent = seals.filter(seal => seal.revision > acceptedRevision).sort((a, b) => b.revision - a.revision)[0];
+    const adopted: WriterRecord = {
+      version: 1,
+      flowId: state.flowId,
+      epoch: projection.currentEpoch,
+      activationId: null,
+      acceptedEventId,
+      acceptedRevision,
+      ...(boundTarget > acceptedRevision && { pendingBoundRevision: boundTarget }),
+      ...(unsent !== undefined && { unsentSeal: unsent }),
+    };
+    if (!writeWriterState(adopted)) return;
+    return { kind, state: adopted };
+  }
+
+  /**
+   * Re-sends this document's own activation unchanged with recover:true (a random never-bound activation when
+   * this document holds none, which can only read) and resolves the projection. Never mutates server custody.
+   */
+  async function probeAndResolveFence(
+    flowSelector: ListingFlowSelector,
+    credential: string,
+    signal: AbortSignal,
+    recovery?: ActivationRecoveryOptions,
+  ): Promise<AdoptedFence | Readonly<{ kind: 'conflict' }> | Readonly<{ kind: 'writer' }> | undefined> {
+    if (signal.aborted || disposed || !capable || !win) return;
+    const state = readWriterState(flowSelector.flowId);
+    if (!state || state.conflict) return;
+    const live = liveActivations.get(flowSelector.flowId);
+    const probe = await deliverListingCheckpointDocument(
+      fetcher,
+      deployment.apiOrigin,
+      {
+        ...flowSelector,
+        epoch: live ? live.epoch - 1 : state.epoch,
+        activationId: live ? live.activationId : win.crypto.randomUUID(),
+        recover: true,
+      },
+      credential,
+      signal,
+      recovery?.accessToken,
+    );
+    if (probe.status === 'applied') {
+      return live && probe.epoch === live.epoch && serverTimeWithinBounds(probe.serverTime, recovery)
+        ? { kind: 'writer' }
+        : undefined;
+    }
+    if (probe.status === 'unavailable' || signal.aborted) return;
+    const current = readWriterState(flowSelector.flowId);
+    if (!current || current.conflict) return;
+    return await resolveFence(flowSelector.flowId, current, probe, recovery);
+  }
+
+  /**
+   * Acquires an epoch by naming this tab's own last accepted edit. A `stale` reply changed nothing on the server;
+   * its projection is resolved and acquisition is retried at most MAX_FENCE_RECOVERIES times. Without `requireLive`,
+   * a projection that already settles the target returns without acquiring.
+   */
+  async function acquireWithRecovery(
+    flowSelector: ListingFlowSelector,
+    credential: string,
+    initial: WriterRecord,
+    signal: AbortSignal,
+    recovery: ActivationRecoveryOptions | undefined,
+    requireLive: boolean,
+  ): Promise<WriterReadiness | undefined> {
+    let state = initial;
+    for (let round = 0; ; round++) {
+      const res = await acquireReplacementWriter(flowSelector, credential, state, signal, recovery);
+      if (!res) return;
+      if (res.status === 'applied') return { live: res.live, state: res.state };
+      if (round >= MAX_FENCE_RECOVERIES) return;
+      const resolved = await resolveFence(flowSelector.flowId, res.state, res.projection, recovery);
+      if (!resolved || resolved.kind === 'conflict') return;
+      state = resolved.state;
+      if (!requireLive && recovery?.targetRevision !== undefined && state.acceptedRevision >= recovery.targetRevision) {
+        return { live: undefined, state };
+      }
+    }
   }
 
   /**
@@ -520,7 +749,7 @@ export function createMarketplaceListingContinuity(
   ): Promise<WriterReadiness | undefined> {
     if (signal.aborted || disposed || !capable || !win) return;
     const state = readWriterState(flowSelector.flowId);
-    if (!state) return;
+    if (!state || state.conflict) return;
     const currentLive = liveActivations.get(flowSelector.flowId);
     if (currentLive && !state.pendingDocument) {
       return { live: currentLive, state };
@@ -531,7 +760,7 @@ export function createMarketplaceListingContinuity(
       && recovery?.targetRevision !== undefined && settled.state.acceptedRevision >= recovery.targetRevision) {
       return { live: undefined, state: settled.state };
     }
-    return await acquireReplacementWriter(flowSelector, credential, settled.state, signal, recovery);
+    return await acquireWithRecovery(flowSelector, credential, settled.state, signal, recovery, false);
   }
 
   /**
@@ -576,7 +805,7 @@ export function createMarketplaceListingContinuity(
           acceptedEventId: state.acceptedEventId,
           acceptedRevision: state.acceptedRevision,
           ...(state.pendingEdit !== undefined && { pendingEdit: state.pendingEdit }),
-          ...(state.pendingBoundRevision !== undefined && { pendingBoundRevision: state.pendingBoundRevision }),
+          ...carriedSeal(state),
         };
         if (!writeWriterState(resolved)) return;
         state = resolved;
@@ -605,7 +834,7 @@ export function createMarketplaceListingContinuity(
             acceptedEventId: state.acceptedEventId,
             acceptedRevision: state.acceptedRevision,
             ...(state.pendingEdit !== undefined && { pendingEdit: state.pendingEdit }),
-            ...(state.pendingBoundRevision !== undefined && { pendingBoundRevision: state.pendingBoundRevision }),
+            ...carriedSeal(state),
           };
           if (!writeWriterState(resolved)) return;
           state = resolved;
@@ -618,11 +847,16 @@ export function createMarketplaceListingContinuity(
             acceptedEventId: state.acceptedEventId,
             acceptedRevision: state.acceptedRevision,
             ...(state.pendingEdit !== undefined && { pendingEdit: state.pendingEdit }),
-            ...(state.pendingBoundRevision !== undefined && { pendingBoundRevision: state.pendingBoundRevision }),
+            ...carriedSeal(state),
           };
           if (!writeWriterState(cleared)) return;
           state = cleared;
         }
+      } else if (probeDoc.status === 'stale') {
+        // The staged activation can no longer apply. Recover from the projection; never acquire on a foreign edit.
+        const resolved = await resolveFence(flowSelector.flowId, state, probeDoc, recovery);
+        if (!resolved || resolved.kind === 'conflict') return;
+        state = resolved.state;
       } else {
         return;
       }
@@ -689,7 +923,7 @@ export function createMarketplaceListingContinuity(
           activationId: state.activationId,
           acceptedEventId: pending.eventId,
           acceptedRevision: probeEdit.acceptedRevision,
-          ...(state.pendingBoundRevision !== undefined && { pendingBoundRevision: state.pendingBoundRevision }),
+          ...carriedSeal(state),
         };
         if (!writeWriterState(resolvedEdit)) return;
         state = resolvedEdit;
@@ -714,7 +948,7 @@ export function createMarketplaceListingContinuity(
             activationId: state.activationId,
             acceptedEventId: pending.eventId,
             acceptedRevision: replayedRevision,
-            ...(state.pendingBoundRevision !== undefined && { pendingBoundRevision: state.pendingBoundRevision }),
+            ...carriedSeal(state),
           };
           if (!writeWriterState(resolvedEdit)) return;
           state = resolvedEdit;
@@ -722,7 +956,11 @@ export function createMarketplaceListingContinuity(
         // When !mustPreservePending (unsealed pending edit), leave pendingEdit untouched until epoch rotation fences it below.
       } else if (probeEdit.status === 'stale') {
         if (recovery?.targetRevision !== undefined && recovery.targetRevision >= pending.nextRevision) {
-          return;
+          // A sealed event was fenced: settle it if the server holds this seal under any epoch, otherwise
+          // re-base onto this tab's own accepted edit, otherwise stop in conflict.
+          const resolved = await probeAndResolveFence(flowSelector, credential, signal, recovery);
+          if (!resolved || resolved.kind === 'conflict' || resolved.kind === 'writer') return;
+          state = resolved.state;
         }
       } else {
         return;
@@ -738,8 +976,12 @@ export function createMarketplaceListingContinuity(
     settled: WriterRecord,
     signal: AbortSignal,
     recovery?: ActivationRecoveryOptions,
-  ): Promise<{ live: LiveActivation; state: WriterRecord } | undefined> {
-    if (signal.aborted || disposed || !capable || !win) return;
+  ): Promise<
+    | Readonly<{ status: 'applied'; live: LiveActivation; state: WriterRecord }>
+    | Readonly<{ status: 'stale'; projection: ListingWriterProjection; state: WriterRecord }>
+    | undefined
+  > {
+    if (signal.aborted || disposed || !capable || !win || settled.conflict) return;
     const accessToken = recovery?.accessToken;
     const { flowId } = flowSelector;
     let state = settled;
@@ -765,6 +1007,10 @@ export function createMarketplaceListingContinuity(
       signal,
       accessToken,
     );
+    if (rotRes.status === 'stale') {
+      // Nothing changed on the server: the named accepted edit or the epoch is no longer current.
+      return { status: 'stale', projection: rotRes, state };
+    }
     if (rotRes.status !== 'applied' || !serverTimeWithinBounds(rotRes.serverTime, recovery)) return;
 
     const live: LiveActivation = Object.freeze({ activationId: replacementActivationId, epoch: rotRes.epoch });
@@ -775,11 +1021,11 @@ export function createMarketplaceListingContinuity(
       activationId: replacementActivationId,
       acceptedEventId: state.acceptedEventId,
       acceptedRevision: state.acceptedRevision,
-      ...(state.pendingBoundRevision !== undefined && { pendingBoundRevision: state.pendingBoundRevision }),
+      ...carriedSeal(state),
     };
     if (!writeWriterState(committedReplacement)) return;
     liveActivations.set(flowId, live);
-    return { live, state: committedReplacement };
+    return { status: 'applied', live, state: committedReplacement };
   }
 
   async function dispatchAnonymousEditEvent(
@@ -789,7 +1035,7 @@ export function createMarketplaceListingContinuity(
     startedAt: number,
     expiresAt: number,
     signal: AbortSignal,
-  ): Promise<number | undefined> {
+  ): Promise<number | 'stale' | undefined> {
     for (let attempt = 0; attempt < 4; attempt++) {
       if (signal.aborted || disposed) return;
       const res = await deliverListingCheckpointEdit(
@@ -813,10 +1059,35 @@ export function createMarketplaceListingContinuity(
         if (res.serverTime < startedAt || res.serverTime >= expiresAt) return;
         return res.acceptedRevision;
       }
+      if (res.status === 'stale') return 'stale';
       if (res.status !== 'pending' || attempt === 3 || !(await pauseBeforePendingRetry(signal))) {
         return;
       }
     }
+  }
+
+  /** Stages the next anonymous edit; its event ID derives from the seal identity under the live epoch. */
+  function stageAnonymousEdit(
+    state: WriterRecord,
+    live: LiveActivation,
+    targetRevision: number,
+    reservation: Parameters<ListingAnonymousCheckpointWriter['deliverAcceptedEdit']>[4],
+  ): PendingEditRecord {
+    const sealId = state.unsentSeal?.revision === targetRevision ? state.unsentSeal.sealId : win!.crypto.randomUUID();
+    return Object.freeze({
+      bound: false,
+      eventId: deriveEventId(sealId, live.epoch, targetRevision),
+      activationId: live.activationId,
+      epoch: live.epoch,
+      previousEventId: state.acceptedRevision === 0 ? null : state.acceptedEventId,
+      previousRevision: state.acceptedRevision,
+      nextRevision: targetRevision,
+      ...(reservation !== undefined && {
+        previousAttemptId: reservation.attemptId,
+        previousCanceled: reservation.canceled,
+      }),
+      sealId,
+    });
   }
 
   const checkpointWriter: ListingAnonymousCheckpointWriter = {
@@ -826,29 +1097,38 @@ export function createMarketplaceListingContinuity(
       return Boolean(state?.pendingEdit || state?.pendingDocument);
     },
 
+    writerConflict: {
+      current(flowId) {
+        return Boolean(readWriterState(flowId)?.conflict);
+      },
+      subscribe(listener) {
+        conflictListeners.add(listener);
+        return () => { conflictListeners.delete(listener); };
+      },
+    },
+
     deliverAcceptedEdit(origin, grant, targetRevision, isInitial, reservation, signal) {
       const flowSelector: ListingFlowSelector = {
         flowId: grant.scope.flowId,
         listingId: origin.listingId,
         destination: origin.destination,
       };
-      return enqueueFlowOperation(flowSelector.flowId, async () => {
-        if (signal.aborted || disposed || !capable || !isListingContinuityEnabled() || !win
-          || scopeIsRevoked(grant.scope)) return;
+      const activationOptions: ActivationRecoveryOptions = {
+        startedAt: grant.startedAt,
+        expiresAt: grant.expiresAt,
+        targetRevision,
+      };
 
-        const existing = !isInitial ? readWriterState(flowSelector.flowId) : undefined;
+      async function deliverOnce(initial: boolean): Promise<number | 'fenced' | undefined> {
+        const existing = !initial ? readWriterState(flowSelector.flowId) : undefined;
+        if (existing?.conflict) return;
         if (existing && !existing.pendingDocument && !existing.pendingEdit
           && existing.acceptedRevision >= targetRevision
           && (liveActivations.has(flowSelector.flowId) || grant.minimumRevision >= targetRevision)) {
           return existing.acceptedRevision;
         }
 
-        const activationOptions: ActivationRecoveryOptions = {
-          startedAt: grant.startedAt,
-          expiresAt: grant.expiresAt,
-          targetRevision,
-        };
-        const ready: WriterReadiness | undefined = isInitial
+        const ready: WriterReadiness | undefined = initial
           ? await ensureLiveWriterActivation(flowSelector, grant.credential, true, signal, activationOptions)
           : await settleWriterForReadback(flowSelector, grant.credential, signal, activationOptions);
         if (!ready) return;
@@ -867,6 +1147,7 @@ export function createMarketplaceListingContinuity(
             grant.expiresAt,
             signal,
           );
+          if (replayedRevision === 'stale') return 'fenced';
           if (replayedRevision === undefined) return;
           const afterReplay: WriterRecord = {
             version: 1,
@@ -875,6 +1156,7 @@ export function createMarketplaceListingContinuity(
             activationId: state.activationId,
             acceptedEventId: state.pendingEdit.eventId,
             acceptedRevision: replayedRevision,
+            ...carriedSeal(state),
           };
           if (!writeWriterState(afterReplay)) return;
           state = afterReplay;
@@ -885,19 +1167,7 @@ export function createMarketplaceListingContinuity(
         }
         if ((state.acceptedRevision === 0) !== (state.acceptedEventId === null)) return;
 
-        const nextPending: PendingEditRecord = Object.freeze({
-          bound: false,
-          eventId: win.crypto.randomUUID(),
-          activationId: live.activationId,
-          epoch: live.epoch,
-          previousEventId: state.acceptedRevision === 0 ? null : state.acceptedEventId,
-          previousRevision: state.acceptedRevision,
-          nextRevision: targetRevision,
-          ...(reservation !== undefined && {
-            previousAttemptId: reservation.attemptId,
-            previousCanceled: reservation.canceled,
-          }),
-        });
+        const nextPending = stageAnonymousEdit(state, live, targetRevision, reservation);
         const staged: WriterRecord = { ...state, pendingEdit: nextPending };
         if (!writeWriterState(staged)) return;
 
@@ -909,6 +1179,7 @@ export function createMarketplaceListingContinuity(
           grant.expiresAt,
           signal,
         );
+        if (acceptedRevision === 'stale') return 'fenced';
         if (acceptedRevision === undefined) return;
 
         const committed: WriterRecord = {
@@ -921,6 +1192,20 @@ export function createMarketplaceListingContinuity(
         };
         if (!writeWriterState(committed)) return;
         return acceptedRevision;
+      }
+
+      return enqueueFlowOperation(flowSelector.flowId, async () => {
+        for (let round = 0; ; round++) {
+          if (signal.aborted || disposed || !capable || !isListingContinuityEnabled() || !win
+            || scopeIsRevoked(grant.scope)) return;
+          const outcome = await deliverOnce(isInitial && round === 0);
+          if (outcome !== 'fenced') return outcome;
+          // Fenced-writer recovery: another tab holding the same credentials took the epoch.
+          if (round >= MAX_FENCE_RECOVERIES) return;
+          const resolved = await probeAndResolveFence(flowSelector, grant.credential, signal, activationOptions);
+          if (!resolved || resolved.kind === 'conflict' || resolved.kind === 'writer') return;
+          if (resolved.state.acceptedRevision >= targetRevision) return resolved.state.acceptedRevision;
+        }
       });
     },
 
@@ -930,46 +1215,59 @@ export function createMarketplaceListingContinuity(
         listingId: origin.listingId,
         destination: origin.destination,
       };
+      const recovery: ActivationRecoveryOptions = {
+        startedAt: fence.startedAt,
+        expiresAt: Math.min(fence.expiresAt, receipt.expiresAt),
+        targetRevision: operation.revision,
+      };
       return enqueueFlowOperation(flowSelector.flowId, async () => {
-        if (signal.aborted || disposed || !capable || !isListingPasswordReturnEnabled() || !win
-          || scopeIsRevoked(fence.scope)) return false;
-        const ready = await ensureLiveWriterActivation(flowSelector, credential, false, signal, {
-          startedAt: fence.startedAt,
-          expiresAt: Math.min(fence.expiresAt, receipt.expiresAt),
-          targetRevision: operation.revision,
-        });
-        if (!ready) return false;
-        const { live, state } = ready;
-        if (state.pendingEdit || state.acceptedEventId === null || state.acceptedRevision !== operation.revision) {
-          return false;
-        }
-        for (let attempt = 0; attempt < 4; attempt++) {
-          if (signal.aborted || disposed) return false;
-          const navRes = await deliverListingCheckpointNavigation(
-            fetcher,
-            deployment.apiOrigin,
-            {
-              ...operation,
-              activationId: live.activationId,
-              epoch: live.epoch,
-              acceptedEventId: state.acceptedEventId,
-            },
-            fence,
-            credential,
-            signal,
-          );
-          if (navRes.status === 'applied') {
-            return navRes.attemptId === receipt.attemptId
-              && navRes.acceptedRevision === operation.revision
-              && navRes.epoch === live.epoch
-              && navRes.serverTime >= fence.startedAt
-              && navRes.serverTime < Math.min(fence.expiresAt, receipt.expiresAt);
-          }
-          if (navRes.status !== 'pending' || attempt === 3 || !(await pauseBeforePendingRetry(signal))) {
+        for (let round = 0; ; round++) {
+          if (signal.aborted || disposed || !capable || !isListingPasswordReturnEnabled() || !win
+            || scopeIsRevoked(fence.scope)) return false;
+          const ready = await ensureLiveWriterActivation(flowSelector, credential, false, signal, recovery);
+          if (!ready) return false;
+          const { live, state } = ready;
+          if (state.pendingEdit || state.acceptedEventId === null || state.acceptedRevision !== operation.revision) {
             return false;
           }
+          let fenced = false;
+          for (let attempt = 0; attempt < 4; attempt++) {
+            if (signal.aborted || disposed) return false;
+            const navRes = await deliverListingCheckpointNavigation(
+              fetcher,
+              deployment.apiOrigin,
+              {
+                ...operation,
+                activationId: live.activationId,
+                epoch: live.epoch,
+                acceptedEventId: state.acceptedEventId,
+              },
+              fence,
+              credential,
+              signal,
+            );
+            if (navRes.status === 'applied') {
+              return navRes.attemptId === receipt.attemptId
+                && navRes.acceptedRevision === operation.revision
+                && navRes.epoch === live.epoch
+                && navRes.serverTime >= fence.startedAt
+                && navRes.serverTime < Math.min(fence.expiresAt, receipt.expiresAt);
+            }
+            if (navRes.status === 'stale') {
+              fenced = true;
+              break;
+            }
+            if (navRes.status !== 'pending' || attempt === 3 || !(await pauseBeforePendingRetry(signal))) {
+              return false;
+            }
+          }
+          if (!fenced || round >= MAX_FENCE_RECOVERIES) return false;
+          // Re-acquire for this explicit navigation only when the server still holds this tab's accepted edit
+          // at the operation revision; a still-current writer or any other edit refuses the navigation.
+          const resolved = await probeAndResolveFence(flowSelector, credential, signal, recovery);
+          if (!resolved || resolved.kind === 'conflict' || resolved.kind === 'writer'
+            || resolved.state.acceptedRevision !== operation.revision) return false;
         }
-        return false;
       });
     },
   };
@@ -1187,41 +1485,69 @@ export function createMarketplaceListingContinuity(
     if (!state) return false;
     if (localRevision <= state.acceptedRevision) return true;
 
+    // Every new local seal gets an identity in the same synchronous write as the envelope, so a native clone that
+    // copies storage carries both and either tab can recognise the seal's derived event ID in a projection.
+    const sealId = win.crypto.randomUUID();
     const live = liveActivations.get(session.scope.flowId);
-    if (!state.pendingDocument && !state.pendingEdit
+    if (!state.conflict && !state.pendingDocument && !state.pendingEdit
       && live && state.activationId === live.activationId && state.epoch === live.epoch
       && state.epoch >= 1 && state.acceptedEventId !== null) {
       const nextPending: PendingEditRecord = Object.freeze({
         bound: true,
         attemptId: session.attemptId,
-        eventId: win.crypto.randomUUID(),
+        eventId: deriveEventId(sealId, live.epoch, localRevision),
         activationId: live.activationId,
         epoch: live.epoch,
         previousEventId: state.acceptedEventId,
         previousRevision: state.acceptedRevision,
         nextRevision: localRevision,
+        sealId,
       });
       return writeWriterState({
         ...state,
         pendingEdit: nextPending,
         pendingBoundRevision: localRevision,
+        unsentSeal: { revision: localRevision, sealId },
       });
     }
 
-    if ((state.pendingBoundRevision ?? 0) < localRevision) {
+    if ((state.pendingBoundRevision ?? 0) < localRevision || (state.unsentSeal?.revision ?? 0) < localRevision) {
       return writeWriterState({
         ...state,
-        pendingBoundRevision: localRevision,
+        pendingBoundRevision: Math.max(state.pendingBoundRevision ?? 0, localRevision),
+        unsentSeal: { revision: localRevision, sealId },
       });
     }
     return true;
+  }
+
+  /** Stages the next bound advance; its event ID derives from the seal identity under the live epoch. */
+  function stageBoundAdvance(
+    state: WriterRecord,
+    live: LiveActivation,
+    attemptId: string,
+    targetRevision: number,
+  ): PendingEditRecord | undefined {
+    if (state.acceptedEventId === null) return;
+    const sealId = state.unsentSeal?.revision === targetRevision ? state.unsentSeal.sealId : win!.crypto.randomUUID();
+    return Object.freeze({
+      bound: true,
+      attemptId,
+      eventId: deriveEventId(sealId, live.epoch, targetRevision),
+      activationId: live.activationId,
+      epoch: live.epoch,
+      previousEventId: state.acceptedEventId,
+      previousRevision: state.acceptedRevision,
+      nextRevision: targetRevision,
+      sealId,
+    });
   }
 
   async function dispatchBoundAdvanceEvent(
     session: ActiveBoundSession,
     pending: PendingEditRecord,
     signal: AbortSignal,
-  ): Promise<number | undefined> {
+  ): Promise<number | 'stale' | undefined> {
     if (!pending.bound || pending.attemptId !== session.attemptId || !pending.previousEventId) return;
     for (let attempt = 0; attempt < 4; attempt++) {
       if (signal.aborted || disposed || activeBound !== session || !boundSessionStillCurrent(session)) return;
@@ -1252,10 +1578,20 @@ export function createMarketplaceListingContinuity(
         }
         return res.acceptedRevision;
       }
+      if (res.status === 'stale') return 'stale';
       if (res.status !== 'pending' || attempt === 3 || !(await pauseBeforePendingRetry(signal))) {
         return;
       }
     }
+  }
+
+  function acceptBoundRevision(session: ActiveBoundSession, revision: number) {
+    if (revision <= session.lastRevision) return;
+    session.lastRevision = revision;
+    session.grant = Object.freeze({
+      ...session.grant,
+      minimumRevision: Math.max(session.grant.minimumRevision, revision),
+    });
   }
 
   function syncBoundSession(session: ActiveBoundSession, callerSignal?: AbortSignal): Promise<boolean> {
@@ -1265,6 +1601,7 @@ export function createMarketplaceListingContinuity(
       destination: session.scope.destination,
     };
     return enqueueFlowOperation(flowSelector.flowId, async () => {
+      let fenceRecoveries = 0;
       for (;;) {
         if (callerSignal?.aborted || session.abortController.signal.aborted
           || activeBound !== session || !boundSessionStillCurrent(session) || !win) {
@@ -1274,6 +1611,7 @@ export function createMarketplaceListingContinuity(
         if (!token) return false;
 
         const existing = readWriterState(flowSelector.flowId);
+        if (existing?.conflict) return false;
         const localBefore = readLocalBoundRevision(session);
         if (existing && !existing.pendingDocument && !existing.pendingEdit
           && (localBefore === undefined || localBefore <= session.lastRevision)) {
@@ -1283,39 +1621,43 @@ export function createMarketplaceListingContinuity(
         const signal = callerSignal
           ? AbortSignal.any([session.abortController.signal, callerSignal])
           : session.abortController.signal;
-
-        const ready = await settleWriterForReadback(flowSelector, session.credential, signal, {
+        const recovery: ActivationRecoveryOptions = {
           accessToken: token,
           attemptId: session.attemptId,
           startedAt: session.grant.startedAt,
           expiresAt: session.grant.expiresAt,
           targetRevision: localBefore,
-        });
+        };
+        // Fenced-writer recovery: re-read the projection, settle or re-base, then re-evaluate from the journal.
+        const recoverFence = async (): Promise<boolean> => {
+          if (++fenceRecoveries > MAX_FENCE_RECOVERIES) return false;
+          const resolved = await probeAndResolveFence(flowSelector, session.credential, signal, recovery);
+          if (!resolved || resolved.kind === 'conflict' || resolved.kind === 'writer'
+            || activeBound !== session || !boundSessionStillCurrent(session)) return false;
+          acceptBoundRevision(session, resolved.state.acceptedRevision);
+          return true;
+        };
+
+        const ready = await settleWriterForReadback(flowSelector, session.credential, signal, recovery);
         if (!ready || activeBound !== session || !boundSessionStillCurrent(session)) return false;
         let { state } = ready;
         const { live } = ready;
 
-        if (state.acceptedRevision > session.lastRevision) {
-          session.lastRevision = state.acceptedRevision;
-          session.grant = Object.freeze({
-            ...session.grant,
-            minimumRevision: Math.max(session.grant.minimumRevision, state.acceptedRevision),
-          });
-        }
+        acceptBoundRevision(session, state.acceptedRevision);
         // Settled readback without a writer epoch: re-evaluate; a later local seal acquires ownership then.
         if (!live) continue;
 
         if (state.pendingEdit) {
           const pending = state.pendingEdit;
           const replayedRevision = await dispatchBoundAdvanceEvent(session, pending, signal);
+          if (replayedRevision === 'stale') {
+            if (await recoverFence()) continue;
+            return false;
+          }
           if (replayedRevision === undefined) return false;
           // Advance lastRevision ONLY to the server's acceptedRevision after acknowledgement.
-          session.lastRevision = replayedRevision;
-          session.grant = Object.freeze({
-            ...session.grant,
-            minimumRevision: Math.max(session.grant.minimumRevision, replayedRevision),
-          });
-          const latestPendingBound = readWriterState(state.flowId)?.pendingBoundRevision;
+          acceptBoundRevision(session, replayedRevision);
+          const latest = readWriterState(state.flowId);
           const afterReplay: WriterRecord = {
             version: 1,
             flowId: state.flowId,
@@ -1323,9 +1665,7 @@ export function createMarketplaceListingContinuity(
             activationId: state.activationId,
             acceptedEventId: pending.eventId,
             acceptedRevision: replayedRevision,
-            ...(latestPendingBound !== undefined && latestPendingBound > replayedRevision && {
-              pendingBoundRevision: latestPendingBound,
-            }),
+            ...(latest && carriedSeal(latest)),
           };
           if (!writeWriterState(afterReplay)) return false;
           state = afterReplay;
@@ -1338,16 +1678,8 @@ export function createMarketplaceListingContinuity(
           return false;
         }
 
-        const nextPending: PendingEditRecord = Object.freeze({
-          bound: true,
-          attemptId: session.attemptId,
-          eventId: win.crypto.randomUUID(),
-          activationId: live.activationId,
-          epoch: live.epoch,
-          previousEventId: state.acceptedEventId,
-          previousRevision: session.lastRevision,
-          nextRevision: localRevision,
-        });
+        const nextPending = stageBoundAdvance(state, live, session.attemptId, localRevision);
+        if (!nextPending) return false;
         const staged: WriterRecord = {
           ...state,
           pendingEdit: nextPending,
@@ -1356,15 +1688,15 @@ export function createMarketplaceListingContinuity(
         if (!writeWriterState(staged)) return false;
 
         const acceptedRevision = await dispatchBoundAdvanceEvent(session, nextPending, signal);
+        if (acceptedRevision === 'stale') {
+          if (await recoverFence()) continue;
+          return false;
+        }
         if (acceptedRevision === undefined) return false;
 
         // Advance lastRevision ONLY to the server's acceptedRevision after acknowledgement.
-        session.lastRevision = acceptedRevision;
-        session.grant = Object.freeze({
-          ...session.grant,
-          minimumRevision: Math.max(session.grant.minimumRevision, acceptedRevision),
-        });
-        const latestPendingBound = readWriterState(state.flowId)?.pendingBoundRevision;
+        acceptBoundRevision(session, acceptedRevision);
+        const latest = readWriterState(state.flowId);
         const committed: WriterRecord = {
           version: 1,
           flowId: state.flowId,
@@ -1372,9 +1704,7 @@ export function createMarketplaceListingContinuity(
           activationId: state.activationId,
           acceptedEventId: nextPending.eventId,
           acceptedRevision,
-          ...(latestPendingBound !== undefined && latestPendingBound > acceptedRevision && {
-            pendingBoundRevision: latestPendingBound,
-          }),
+          ...(latest && carriedSeal(latest)),
         };
         if (!writeWriterState(committed)) return false;
       }
@@ -1397,89 +1727,97 @@ export function createMarketplaceListingContinuity(
       destination: selection.destination,
     };
     return enqueueFlowOperation(selection.flowId, async () => {
-      if (signal.aborted || disposed || !stillValid() || !win) return;
-      const token = getToken();
-      if (!token) return;
-
-      const ready = await settleWriterForReadback(flowSelector, credential, signal, {
-        accessToken: token,
-        attemptId: selection.attemptId,
-        startedAt: grant.startedAt,
-        expiresAt: grant.expiresAt,
-        targetRevision,
-      });
-      if (!ready || !stillValid()) return;
-      let { state } = ready;
-      const { live } = ready;
-
-      if (state.acceptedRevision < serverFloor || targetRevision < state.acceptedRevision) return;
-
-      if (targetRevision > state.acceptedRevision) {
-        if (state.acceptedEventId === null || !live) return;
-        const nextPending: PendingEditRecord = Object.freeze({
-          bound: true,
+      for (let round = 0; ; round++) {
+        if (signal.aborted || disposed || !stillValid() || !win) return;
+        const token = getToken();
+        if (!token) return;
+        const recovery: ActivationRecoveryOptions = {
+          accessToken: token,
           attemptId: selection.attemptId,
-          eventId: win.crypto.randomUUID(),
-          activationId: live.activationId,
-          epoch: live.epoch,
-          previousEventId: state.acceptedEventId,
-          previousRevision: state.acceptedRevision,
-          nextRevision: targetRevision,
-        });
-        const staged: WriterRecord = {
-          ...state,
-          pendingEdit: nextPending,
-          pendingBoundRevision: targetRevision,
+          startedAt: grant.startedAt,
+          expiresAt: grant.expiresAt,
+          targetRevision,
         };
-        if (!writeWriterState(staged)) return;
 
-        let acceptedRevision: number | undefined;
-        for (let attempt = 0; attempt < 4; attempt++) {
-          if (signal.aborted || disposed || !stillValid()) return;
-          const dispatchToken = getToken();
-          if (!dispatchToken) return;
-          const res = await advanceListingBoundCheckpoint(
-            fetcher,
-            deployment.apiOrigin,
-            {
-              ...selection,
-              eventId: nextPending.eventId,
-              activationId: nextPending.activationId,
-              epoch: nextPending.epoch,
-              previousEventId: nextPending.previousEventId!,
-              previousRevision: nextPending.previousRevision,
-              nextRevision: nextPending.nextRevision,
-            },
-            credential,
-            dispatchToken,
-            signal,
-          );
-          if (res.status === 'applied') {
-            if (res.serverTime < grant.startedAt || res.serverTime >= grant.expiresAt || !stillValid()) {
+        const ready = await settleWriterForReadback(flowSelector, credential, signal, recovery);
+        if (!ready || !stillValid()) return;
+        let { state } = ready;
+        const { live } = ready;
+
+        if (state.acceptedRevision < serverFloor || targetRevision < state.acceptedRevision) return;
+
+        if (targetRevision > state.acceptedRevision) {
+          if (!live) return;
+          const nextPending = stageBoundAdvance(state, live, selection.attemptId, targetRevision);
+          if (!nextPending) return;
+          const staged: WriterRecord = {
+            ...state,
+            pendingEdit: nextPending,
+            pendingBoundRevision: Math.max(state.pendingBoundRevision ?? 0, targetRevision),
+          };
+          if (!writeWriterState(staged)) return;
+
+          let acceptedRevision: number | 'stale' | undefined;
+          for (let attempt = 0; attempt < 4; attempt++) {
+            if (signal.aborted || disposed || !stillValid()) return;
+            const dispatchToken = getToken();
+            if (!dispatchToken) return;
+            const res = await advanceListingBoundCheckpoint(
+              fetcher,
+              deployment.apiOrigin,
+              {
+                ...selection,
+                eventId: nextPending.eventId,
+                activationId: nextPending.activationId,
+                epoch: nextPending.epoch,
+                previousEventId: nextPending.previousEventId!,
+                previousRevision: nextPending.previousRevision,
+                nextRevision: nextPending.nextRevision,
+              },
+              credential,
+              dispatchToken,
+              signal,
+            );
+            if (res.status === 'applied') {
+              if (res.serverTime < grant.startedAt || res.serverTime >= grant.expiresAt || !stillValid()) {
+                return;
+              }
+              acceptedRevision = res.acceptedRevision;
+              break;
+            }
+            if (res.status === 'stale') {
+              acceptedRevision = 'stale';
+              break;
+            }
+            if (res.status !== 'pending' || attempt === 3 || !(await pauseBeforePendingRetry(signal))) {
               return;
             }
-            acceptedRevision = res.acceptedRevision;
-            break;
           }
-          if (res.status !== 'pending' || attempt === 3 || !(await pauseBeforePendingRetry(signal))) {
-            return;
+          if (acceptedRevision === 'stale') {
+            // Another tab took the epoch after this acquisition: recover from its projection, bounded.
+            if (round >= MAX_FENCE_RECOVERIES) return;
+            const resolved = await probeAndResolveFence(flowSelector, credential, signal, recovery);
+            if (!resolved || resolved.kind === 'conflict' || resolved.kind === 'writer' || !stillValid()) return;
+            continue;
           }
+          if (acceptedRevision !== targetRevision) return;
+
+          const latest = readWriterState(state.flowId);
+          const committed: WriterRecord = {
+            version: 1,
+            flowId: state.flowId,
+            epoch: state.epoch,
+            activationId: state.activationId,
+            acceptedEventId: nextPending.eventId,
+            acceptedRevision,
+            ...(latest && carriedSeal(latest)),
+          };
+          if (!writeWriterState(committed)) return;
+          state = committed;
         }
-        if (acceptedRevision !== targetRevision) return;
 
-        const committed: WriterRecord = {
-          version: 1,
-          flowId: state.flowId,
-          epoch: state.epoch,
-          activationId: state.activationId,
-          acceptedEventId: nextPending.eventId,
-          acceptedRevision,
-        };
-        if (!writeWriterState(committed)) return;
-        state = committed;
+        return state.acceptedRevision === targetRevision ? state.acceptedRevision : undefined;
       }
-
-      return state.acceptedRevision === targetRevision ? state.acceptedRevision : undefined;
     });
   }
 
@@ -1575,6 +1913,13 @@ export function createMarketplaceListingContinuity(
       credential,
       key: sessionKey,
       managedStream: true,
+      writerConflict: {
+        current: () => Boolean(readWriterState(scope.flowId)?.conflict),
+        subscribe(listener) {
+          conflictListeners.add(listener);
+          return () => { conflictListeners.delete(listener); };
+        },
+      },
       options: {
         scope,
         storage,
