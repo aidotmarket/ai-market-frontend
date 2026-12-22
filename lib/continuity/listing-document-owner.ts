@@ -8,7 +8,8 @@ import { scopeMatches } from './checkpoint';
 import type { ListingScope } from './listing';
 import {
   createHttpListingAdmissionProvider, settledAnonymousListingOwner, type HttpListingAdmissionDependencies,
-  type ListingAdmissionOrigin, type ListingAdmissionProvider, type ListingAdmissionResource, type ListingNavigationResolution,
+  type ListingAdmissionOrigin, type ListingAdmissionProvider, type ListingAdmissionResource,
+  type ListingAnonymousCheckpointWriter, type ListingNavigationResolution,
 } from './listing-admission';
 import type { ListingInitialGrant, ListingReturnOperation } from './listing-admission-http';
 
@@ -32,6 +33,8 @@ export type ListingDocumentDependencies = Required<Pick<HttpListingAdmissionDepe
   decide: (request: ListingDocumentDecision) => 'active' | 'revoked' | undefined;
   /** Independently resolve this exact departure for the current visit, including after replacement. */
   resolveNavigation?: (request: NavigationResolutionRequest, signal: AbortSignal) => Promise<ListingNavigationResolution>;
+  /** Server-acknowledged anonymous document, edit and departure custody delivery. */
+  checkpointWriter?: ListingAnonymousCheckpointWriter;
   /** Notify synchronously before an old decision can be observed again. Includes loss as well as recovery. */
   subscribe: (invalidate: () => void) => () => void;
 };
@@ -140,6 +143,48 @@ export function createMarketplaceListingDocumentOwner(document: Document, deps: 
         const result = await deps.resolveNavigation?.({ ...origin, scope, operation, routeVisit }, signal);
         if (current()) return result;
       },
+      ...(deps.checkpointWriter && {
+        checkpointWriter: {
+          hasLivePendingWork: flowId => deps.checkpointWriter?.hasLivePendingWork?.(flowId) === true,
+          ...(deps.checkpointWriter.writerConflict && { writerConflict: deps.checkpointWriter.writerConflict }),
+          async deliverAcceptedEdit(origin, grant, targetRevision, isInitial, reservation, signal) {
+            const before = version;
+            const current = () => !signal.aborted && before === version && document.visibilityState === 'visible'
+              && matches(origin) && grant.scope.resourceId === origin.listingId
+              && grant.scope.destination === origin.destination
+              && !revoked.some(previous => scopeMatches(previous, grant.scope));
+            if (!current()) return;
+            const accepted = await deps.checkpointWriter!.deliverAcceptedEdit(
+              origin, grant, targetRevision, isInitial, reservation, signal,
+            );
+            if (current()) return accepted;
+          },
+          ...(deps.checkpointWriter.establishNavigationWriter && {
+            async establishNavigationWriter(origin, grant, revision, signal) {
+              const before = version;
+              const current = () => !signal.aborted && before === version && document.visibilityState === 'visible'
+                && matches(origin) && grant.scope.resourceId === origin.listingId
+                && grant.scope.destination === origin.destination
+                && !revoked.some(previous => scopeMatches(previous, grant.scope));
+              if (!current()) return false;
+              const held = await deps.checkpointWriter!.establishNavigationWriter!(origin, grant, revision, signal);
+              return current() && held;
+            },
+          }),
+          async deliverAcceptedNavigation(origin, fence, credential, operation, receipt, signal) {
+            const before = version;
+            const current = () => !signal.aborted && before === version && document.visibilityState === 'visible'
+              && matches(origin) && fence.scope.resourceId === origin.listingId
+              && fence.scope.destination === origin.destination
+              && !revoked.some(previous => scopeMatches(previous, fence.scope));
+            if (!current()) return false;
+            const accepted = await deps.checkpointWriter!.deliverAcceptedNavigation(
+              origin, fence, credential, operation, receipt, signal,
+            );
+            return current() && accepted;
+          },
+        },
+      }),
     },
     canStart: origin => decide(origin, { action: 'start' }) === 'active',
     canRestore: (origin, scope) => decide(origin, { action: 'restore', scope }) === 'active',

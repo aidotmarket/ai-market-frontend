@@ -8,6 +8,7 @@ import { stageListingSellerDraft, type ListingDraftScope } from '@/lib/continuit
 import { validateListingRedirect } from '@/lib/redirect';
 import { anonymousAllAIResources } from '@/lib/i18n/anonymous-allai';
 import type { OwnedRequest } from '@/api/client';
+import { LISTING_DETAILS_ID } from '@/lib/listing-details-anchor';
 
 export type ListingQuestionResources = ReturnType<typeof anonymousAllAIResources>['listingRecovery'];
 
@@ -29,8 +30,10 @@ export function sellerQuestionLengthIssue(question: string) {
 }
 
 export function SellerQuestionChoice({ scope, question, independentQuestion, copy, onCancel, current, onAuthNavigation,
-  authUnavailable, prepareReturn, navigateReturn, surface = 'widget' }: {
+  authUnavailable, prepareReturn, navigateReturn, notice, surface = 'widget' }: {
   scope: ListingDraftScope;
+  /** Shown only while the sign-in choice it refers to is actually offered. */
+  notice?: string;
   surface?: 'widget' | 'panel';
   question: string;
   independentQuestion?: string;
@@ -58,6 +61,7 @@ export function SellerQuestionChoice({ scope, question, independentQuestion, cop
     <div role="group" aria-labelledby={titleId} className="mt-2 rounded-lg border border-gray-200 p-3 text-sm text-gray-800 bg-white">
       <p id={titleId} ref={heading} tabIndex={-1} className="font-medium">{copy.sellerDraft}</p>
       <p className="my-1 whitespace-pre-wrap break-words">{question}</p>
+      {notice && canNavigate && unavailableQuestion !== question && <p role="status" className="my-1">{notice}</p>}
       <p>{canNavigate && unavailableQuestion !== question ? copy.sellerAuth : copy.sellerAuthUnavailable}</p>
       <div className="flex flex-wrap gap-x-4 text-[#3F51B5]">
         {canNavigate && (['register', 'login'] as const).map(entry => navigateReturn ? (
@@ -115,6 +119,14 @@ export type ListingInformationLinks = {
   documentationHref?: '#technical-documentation' | '#listing-documentation';
   sampleHref?: '#listing-sample-files' | '#listing-sample-preview';
 };
+
+/** A link to the listing's public details that works in every listing configuration. */
+export function ListingDetailsLink({ copy }: { copy: ListingQuestionResources }) {
+  return <a href={`#${LISTING_DETAILS_ID}`} className="inline-flex min-h-11 items-center underline" onClick={() => {
+    // The fragment navigation scrolls (honouring scroll-margin); move keyboard focus to the same place.
+    document.getElementById(LISTING_DETAILS_ID)?.focus({ preventScroll: true });
+  }}>{copy.publicListingDetails}</a>;
+}
 
 export function PublicListingLinks({ copy, schemaHref, documentationHref, sampleHref }: ListingInformationLinks & {
   copy: ListingQuestionResources;

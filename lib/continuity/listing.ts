@@ -42,6 +42,10 @@ export type ListingAdmission = {
   anonymousReturn?: {
     selection: () => ListingReturnIntent | undefined;
     dismiss: () => void;
+    /** True while this restored cancellation came from a refused or exhausted sign-in departure, until cleared. */
+    notStarted?: () => boolean;
+    /** The customer moved past the notice (edited or tried again). Display only; grants and changes nothing else. */
+    clearNotice?: () => void;
   };
   recovery?: {
     matchesRevision: (revision: number) => boolean;
@@ -50,11 +54,28 @@ export type ListingAdmission = {
     dismissed: () => boolean;
     dismiss: () => void;
   };
+  /** Fenced-writer conflict: another tab's edit is current, so this tab's text is kept here but no longer saved. */
+  writerConflict?: {
+    current: () => boolean;
+    subscribe: (listener: () => void) => () => void;
+  };
 };
 
 /** The listing route has no provider. An adapter uses null while admission is
  * missing or pending, so the widget withholds all checkpoint and legacy data. */
 export const ListingContinuity = createContext<ListingAdmission | null | undefined>(undefined);
+
+/** This tab's own question held read-only after a reload in a two-tab conflict. Grants no authority. */
+export type ListingConflictTextValue = Readonly<{
+  listingId: string;
+  destination: string;
+  question: string;
+  /** Re-checks the authority the text is held under; withdraws it (and its copy action) when that fails. */
+  stillCurrent: () => boolean;
+}>;
+
+/** Provided only while no admission is delivered for the route. Display and copy only. */
+export const ListingConflictText = createContext<ListingConflictTextValue | undefined>(undefined);
 
 export function listingQuestionSelectionText(snapshot: Snapshot<'listing'>, selection: ListingQuestionSelection) {
   const turn = selection.kind === 'turn' ? snapshot.turns.find(turn => turn.ordinal === selection.ordinal) : undefined;

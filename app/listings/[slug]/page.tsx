@@ -41,6 +41,7 @@ import ListingLicenseDisclosure from '@/components/ListingLicenseDisclosure';
 import PrePurchaseLicensor from '@/components/PrePurchaseLicensor';
 import { isListingLicenseDetails } from '@/lib/listingLicense';
 import { fetchListingForRequest, forwardedListing } from './listingRequest';
+import { LISTING_DETAILS_ID } from '@/lib/listing-details-anchor';
 
 export const dynamic = 'force-dynamic';
 
@@ -234,7 +235,8 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
       <div className="group/listing grid grid-cols-1 lg:grid-cols-3 gap-8">
         {/* Main Content */}
         <div className="min-w-0 lg:col-span-2 space-y-8">
-          <div>
+          {/* Always rendered: the stable target for links to the public listing details. */}
+          <div id={LISTING_DETAILS_ID} tabIndex={-1} className="scroll-mt-24 focus:outline-none">
             {(!approved || approved.approved_display_html != null) && <h1 className="text-3xl font-bold text-gray-900 mb-2">{listing.title}</h1>}
             <div className="flex flex-wrap items-center gap-3 text-sm text-gray-500">
               {showHeaderProvenance && provenance && (
