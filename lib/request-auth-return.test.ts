@@ -33,6 +33,19 @@ it.each(['https://evil.test/requests/stolen', '//evil.test/requests/stolen', '%2
     expect(consumeRequestAuthReturn('email', '/listings')).toBe('/listings');
   });
 
+it.each(['oauth', 'email'] as const)('preserves the Terms acceptance return with its nested redirect for %s', (method) => {
+  const terms = '/legal/terms/accept?context=seller&redirect=%2Fdashboard%3Ftab%3Da%26b%3D1';
+  saveRequestAuthReturn(method, terms);
+  expect(consumeRequestAuthReturn(method, '/listings')).toBe(terms);
+});
+
+it.each(['/legal/terms', '/legal/terms/accept-other', '/legal/terms/accept/', '/legal/terms/accept/../../x', '/legal/terms/accept%2F..%2F..%2Fx',
+  '/legal/terms/accept#x', '/legal/terms/accept?x=%0A', '//evil.test/legal/terms/accept', '/legal/terms/accept?redirect=https%3A%2F%2Fevil.test'])
+  ('rejects a Terms near miss or hostile return %s', (target) => {
+    saveRequestAuthReturn('oauth', target);
+    expect(consumeRequestAuthReturn('oauth', '/listings')).toBe('/listings');
+  });
+
 it('rejects expired and tampered paths', () => {
   localStorage.setItem('request_auth_return', JSON.stringify({ path, deadline: Date.now() - 1 }));
   expect(consumeRequestAuthReturn('email', '/listings')).toBe('/listings');

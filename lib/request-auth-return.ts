@@ -57,6 +57,9 @@ export function isListingReauthLogin(params: { get(name: string): string | null 
     && !!redirect && safeListingPath(redirect) === redirect;
 }
 
+// Customer requests, plus the Terms acceptance page (whose own query is checked by validateRedirect).
+const RETURN_PATHNAME = /^\/(?:requests(?:\/|$)|legal\/terms\/accept$)/;
+
 function safeRequestPath(path?: string | null): string {
   if (path && (PENDING_ACTION_CONTINUATION.test(path) || CHECKOUT_HANDOFF_PATH.test(path))) return path;
   const validated = validateRedirect(path, '');
@@ -64,8 +67,8 @@ function safeRequestPath(path?: string | null): string {
   // Validate a decoded copy, but keep encoded query delimiters and values intact.
   const decodedUrl = new URL(validated, 'https://ai.market');
   const url = new URL(path, 'https://ai.market');
-  return url.origin === 'https://ai.market' && /^\/requests(?:\/|$)/.test(url.pathname)
-    && /^\/requests(?:\/|$)/.test(decodedUrl.pathname)
+  return url.origin === 'https://ai.market' && RETURN_PATHNAME.test(url.pathname)
+    && RETURN_PATHNAME.test(decodedUrl.pathname)
     ? `${url.pathname}${url.search}${url.hash}` : '';
 }
 
