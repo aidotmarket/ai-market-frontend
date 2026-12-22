@@ -1859,7 +1859,7 @@ describe('S1950 approved description display', () => {
 });
 
 describe('the public listing details link offered when listing Q&A has ended or is unavailable', () => {
-  const sampleFile = {index: 0, key_basename: 'sample.csv', size: 12, binding: 'manifest' as const, state: 'available' as const,
+  const sampleFile = {index: 0, key_basename: 'sample.csv', size: 12, state: 'available' as const,
     url: 'https://sample.example/sample.csv'};
   const cases = (['columns', 'none'] as const).flatMap(schema => (['technical', 'pdf', 'none'] as const).flatMap(docs =>
     (['files', 'none'] as const).flatMap(sample => (['plain', 'approved without display HTML'] as const)
@@ -1880,13 +1880,13 @@ describe('the public listing details link offered when listing Q&A has ended or 
     async ({schema, docs, sample, route}) => {
       const {createHash} = await import('node:crypto');
       const rendered_html = '<html><body><h1>Approved listing</h1></body></html>';
-      const sample_files = sample === 'files' ? [sampleFile] : [];
+      const approvedFiles = sample === 'files' ? [{...sampleFile, binding: 'etag_md5' as const}] : [];
       const listing = makeListing({
         schema_summary: schema === 'columns' ? {columns: ['region'], column_count: 1, sample_types: {region: 'string'}} : null,
         row_count: schema === 'columns' ? 10 : null,
-        sample_files,
+        sample_files: route === 'plain' ? (sample === 'files' ? [{...sampleFile, binding: 'manifest' as const}] : []) : approvedFiles,
         ...(route === 'approved without display HTML' && {approved_presentation: {
-          presentation_version: 'seller-listing-review-v2', rendered_html, sample_files,
+          presentation_version: 'seller-listing-review-v2', rendered_html, sample_files: approvedFiles,
           render_hash: createHash('sha256').update(rendered_html).digest('hex'),
         }}),
       });
