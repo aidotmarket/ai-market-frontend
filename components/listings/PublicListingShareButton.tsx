@@ -60,7 +60,15 @@ export default function PublicListingShareButton({ url, title }: PublicListingSh
   const itemClass = 'block w-full rounded-md px-3 py-2 text-left text-sm text-gray-700 hover:bg-gray-100 focus-visible:bg-gray-100 focus-visible:outline-none';
 
   return (
-    <div ref={root} className="relative inline-block">
+    <div
+      ref={root}
+      className="relative inline-block"
+      onBlur={(event) => {
+        // Tabbing out closes the menu. A click on an item that does not take focus has no related target.
+        const next = event.relatedTarget;
+        if (open && next instanceof Node && !root.current?.contains(next)) setOpen(false);
+      }}
+    >
       <button
         ref={trigger}
         type="button"

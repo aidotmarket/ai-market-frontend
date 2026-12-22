@@ -2,7 +2,7 @@
  * @vitest-environment jsdom
  */
 import React from 'react';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import PublicListingShareButton, { publicShareLinks } from './PublicListingShareButton';
@@ -71,5 +71,20 @@ describe('PublicListingShareButton', () => {
     fireEvent.keyDown(linkedIn, { key: 'Escape' });
     expect(screen.queryByRole('group', { name: 'Share this listing' })).toBeNull();
     expect(document.activeElement).toBe(toggle);
+  });
+
+  it('closes when keyboard focus leaves the menu, but not while it moves inside', () => {
+    render(<div><PublicListingShareButton url={url} title={title} /><a href="/next">Next link</a></div>);
+    fireEvent.click(screen.getByRole('button', { name: 'Share' }));
+    const copy = screen.getByRole('button', { name: 'Copy link' });
+    const linkedIn = screen.getByRole('link', { name: 'Share on LinkedIn' });
+    copy.focus();
+    linkedIn.focus();
+    expect(screen.getByRole('group', { name: 'Share this listing' })).toBeTruthy();
+    // A mouse press on an item that does not take focus (Safari) blurs with no related target.
+    fireEvent.blur(linkedIn, { relatedTarget: null });
+    expect(screen.getByRole('group', { name: 'Share this listing' })).toBeTruthy();
+    act(() => screen.getByRole('link', { name: 'Next link' }).focus());
+    expect(screen.queryByRole('group', { name: 'Share this listing' })).toBeNull();
   });
 });

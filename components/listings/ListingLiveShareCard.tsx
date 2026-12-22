@@ -1,6 +1,6 @@
 'use client';
 
-import { useRef } from 'react';
+import { useRef, useState } from 'react';
 import SellerShareControls from './SellerShareControls';
 
 interface ListingLiveShareCardProps {
@@ -12,6 +12,7 @@ interface ListingLiveShareCardProps {
 /** Prompt shown right after a seller publishes a listing, with 1-click X / LinkedIn sharing. */
 export default function ListingLiveShareCard({ listingId, title, onDismiss }: ListingLiveShareCardProps) {
   const card = useRef<HTMLElement>(null);
+  const [unavailable, setUnavailable] = useState(false);
 
   function dismiss() {
     // The card is removed with the focused button; continue from the next control.
@@ -19,6 +20,15 @@ export default function ListingLiveShareCard({ listingId, title, onDismiss }: Li
     onDismiss();
     if (next instanceof HTMLElement) next.focus();
   }
+
+  function hide(hadFocus: boolean) {
+    // Sharing turned out to be unavailable: an offer to share would be untrue, so the card goes.
+    const next = card.current?.nextElementSibling;
+    setUnavailable(true);
+    if (hadFocus && next instanceof HTMLElement) next.focus();
+  }
+
+  if (unavailable) return null;
 
   return (
     <section
@@ -33,7 +43,7 @@ export default function ListingLiveShareCard({ listingId, title, onDismiss }: Li
           </h4>
           <p className="mt-1 text-sm text-gray-700">
             {title ? <>Tell your network about <span className="font-medium">{title}</span>. </> : null}
-            Each button opens a new post with a link to your listing. For LinkedIn, we copy your caption for you to paste.
+            Each button opens a new post with a link to your listing. For LinkedIn, we copy your caption for you to paste, or show it here for you to copy.
           </p>
         </div>
         <button
@@ -44,7 +54,7 @@ export default function ListingLiveShareCard({ listingId, title, onDismiss }: Li
           Not now
         </button>
       </div>
-      <SellerShareControls listingId={listingId} compact />
+      <SellerShareControls listingId={listingId} compact prefetch onUnavailable={hide} />
     </section>
   );
 }
