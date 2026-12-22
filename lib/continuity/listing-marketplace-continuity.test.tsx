@@ -172,6 +172,8 @@ function createServerHarness() {
   let registrationReplacement = false;
   let returnEndpointsStatus: 'mounted' | 404 | 403 = 'mounted';
   let readbackRevision: number | undefined;
+  /** Models the optional `readbackAcceptedEventId` the backend is adding to /return/restore (off by default). */
+  let reportAcceptedEvent = false;
   let pendingStream: Promise<Response> | undefined;
   let nextStreamEvents = [
     'event: progress\ndata: {"type":"progress","stage":"working"}\n\n',
@@ -616,6 +618,8 @@ function createServerHarness() {
           serverTime: serverTime(),
           key: keyBytes(),
           ...(readbackRevision !== undefined && { readbackRevision }),
+          ...(reportAcceptedEvent && acceptedEditEventId !== null
+            && acceptedEditRevision === (readbackRevision ?? minimumRevision) && { readbackAcceptedEventId: acceptedEditEventId }),
         });
       case LISTING_RETURN_ADVANCE_PATH: {
         const advance = body as {
@@ -769,6 +773,7 @@ function createServerHarness() {
     setReturnEndpointsStatus: (status: 'mounted' | 404 | 403) => { returnEndpointsStatus = status; },
     setMinimumRevision: (rev: number) => { minimumRevision = rev; },
     setReadbackRevision: (rev: number | undefined) => { readbackRevision = rev; },
+    setReportAcceptedEvent: (report: boolean) => { reportAcceptedEvent = report; },
     injectFailure: (path: string, fault: InjectedFault) => {
       const list = pendingFailures.get(path) ?? [];
       list.push(fault);
@@ -2342,51 +2347,49 @@ describe('listing-marketplace-continuity return adapter, document owner and flag
       const expectedRestoredRevision = boundary === 'rapid-multi-edit-while-ack-in-flight'
         ? baselineServerRev + 2
         : baselineServerRev + 1;
+      const committedBeforeReplacement = boundary === 'after-commit-before-acknowledgement';
 
-      if (boundary === 'after-commit-before-acknowledgement') {
-        // Committed operation whose ack was lost: recover=true confirms 'applied' with ZERO write replay.
-        expect(replacementAdvanceCalls).toHaveLength(1);
-        expect(replacementAdvanceCalls[0]).toMatchObject({
-          eventId: stagedEventId,
-          epoch: 1,
-          nextRevision: baselineServerRev + 1,
-          recover: true,
-        });
-      } else if (boundary === 'rapid-multi-edit-while-ack-in-flight') {
-        // Unapplied first edit probed + replayed with same eventId, then second edit delivered under rotated epoch 2.
-        expect(replacementAdvanceCalls.map(c => [c.eventId, Boolean(c.recover), c.epoch, c.nextRevision])).toEqual([
-          [stagedEventId, true, 1, baselineServerRev + 1],
-          [stagedEventId, false, 1, baselineServerRev + 1],
-          [replacementAdvanceCalls[2]!.eventId, false, 2, baselineServerRev + 2],
-        ]);
+      // The replacement only reads: recover=true probes of the inherited event and ZERO write replay, in every case.
+      // A committed event is confirmed 'applied'; an unapplied one stays journaled, unsent, for an explicit mutation.
+      expect(replacementAdvanceCalls.length).toBeGreaterThanOrEqual(1);
+      expect(replacementAdvanceCalls.every(c => c.recover === true && c.eventId === stagedEventId)).toBe(true);
+      expect(replacementAdvanceCalls[0]).toMatchObject({
+        eventId: stagedEventId,
+        epoch: 1,
+        nextRevision: baselineServerRev + 1,
+        recover: true,
+      });
+      expect(server.getWriterEpoch()).toBe(1);
+      expect(server.getAcceptedEditRevision()).toBe(committedBeforeReplacement ? baselineServerRev + 1 : baselineServerRev);
+      // The customer's own local text is shown, ready to edit, and its unsent status is kept in the journal.
+      expect(screen.getByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' }).readOnly).toBe(false);
+      const replacementJournal = JSON.parse(sessionStorage.getItem(LISTING_WRITER_JOURNAL)!) as {
+        acceptedRevision: number; pendingEdit?: { eventId: string }; pendingBoundRevision?: number;
+      };
+      if (committedBeforeReplacement) {
+        expect(replacementJournal.acceptedRevision).toBe(baselineServerRev + 1);
+        expect(replacementJournal.pendingEdit).toBeUndefined();
       } else {
-        // Unapplied edit probed (recover=true -> 'pending') and replayed ONCE with the exact same eventId.
-        expect(replacementAdvanceCalls).toHaveLength(2);
-        expect(replacementAdvanceCalls[0]).toMatchObject({
-          eventId: stagedEventId,
-          epoch: 1,
-          nextRevision: baselineServerRev + 1,
-          recover: true,
-        });
-        expect(replacementAdvanceCalls[1]).toMatchObject({
-          eventId: stagedEventId,
-          epoch: 1,
-          nextRevision: baselineServerRev + 1,
-        });
-        expect(replacementAdvanceCalls[1]!.recover).toBeUndefined();
+        expect(replacementJournal.pendingEdit?.eventId).toBe(stagedEventId);
+        expect(replacementJournal.pendingBoundRevision).toBe(expectedRestoredRevision);
       }
 
-      // Settling the inherited event is readback only: the replacement acquires a writer epoch solely when
-      // a mutation needs it. Only the rapid case still has a sealed revision ahead of the server after settlement.
-      expect(server.getWriterEpoch()).toBe(boundary === 'rapid-multi-edit-while-ack-in-flight' ? 2 : 1);
-      expect(server.getAcceptedEditRevision()).toBe(expectedRestoredRevision);
-
-      // Subsequent explicitly initiated edit in the replacement document acquires (or keeps) epoch 2 and chains cleanly.
+      // The subsequent explicitly initiated edit replays the inherited event once (if unapplied), acquires epoch 2 by
+      // naming the real accepted edit, and delivers this edit; it chains cleanly.
+      const beforeExplicit = server.calls.filter(c => c.path === LISTING_RETURN_ADVANCE_PATH).length;
       editQuestion(`Subsequent explicit edit (${boundary})`);
       await waitFor(() => expect(server.getAcceptedEditRevision()).toBe(expectedRestoredRevision + 1));
       expect(currentQuestion()).toBe(`Subsequent explicit edit (${boundary})`);
       expect(writes.createInquiry).not.toHaveBeenCalled();
       expect(server.getWriterEpoch()).toBe(2);
+      const explicitWrites = server.calls.filter(c => c.path === LISTING_RETURN_ADVANCE_PATH).slice(beforeExplicit)
+        .map(c => c.body as { eventId: string; epoch: number; nextRevision: number; recover?: boolean })
+        .filter(c => !c.recover);
+      expect(explicitWrites.map(c => [c.epoch, c.nextRevision])).toEqual([
+        ...(committedBeforeReplacement ? [] : [[1, baselineServerRev + 1]]),
+        [2, expectedRestoredRevision + 1],
+      ]);
+      if (!committedBeforeReplacement) expect(explicitWrites[0].eventId).toBe(stagedEventId);
 
       // The rotated epoch fences any late prior-epoch event from doc1.
       const staleStragglerRes = await server.fetcher(apiOrigin + LISTING_RETURN_ADVANCE_PATH, {
@@ -2489,25 +2492,33 @@ describe('listing-marketplace-continuity return adapter, document owner and flag
     advanceAuthSessionOwner(false);
     let releaseReplayAck!: () => void;
     let replayObservedInFlight = false;
-    server.injectFailure(LISTING_RETURN_ADVANCE_PATH, async (execute, reqBody) => {
-      // Let the read-only recover=true probe run normally, and gate the actual write replay on the next call.
+    // Let read-only recover=true probes run normally, and gate the first actual write replay.
+    const gateFirstWrite: Parameters<typeof server.injectFailure>[1] = async (execute, reqBody) => {
       if ((reqBody as { recover?: boolean })?.recover === true) {
-        server.injectFailure(LISTING_RETURN_ADVANCE_PATH, async executeWrite => {
-          replayObservedInFlight = true;
-          await new Promise<void>(resolve => { releaseReplayAck = resolve; });
-          return await executeWrite();
-        });
+        server.injectFailure(LISTING_RETURN_ADVANCE_PATH, gateFirstWrite);
+        return await execute();
       }
+      replayObservedInFlight = true;
+      await new Promise<void>(resolve => { releaseReplayAck = resolve; });
       return await execute();
-    });
+    };
+    server.injectFailure(LISTING_RETURN_ADVANCE_PATH, gateFirstWrite);
 
     const onlineDoc = server.makeDocumentContinuity();
     view = render(renderMarketplaceSurface(onlineDoc.continuity, 'fe1-online'));
-    await waitFor(() => expect(replayObservedInFlight).toBe(true));
-    // While the replay ack is still unconfirmed, minimumRevision has NOT advanced and private data is still withheld.
+    // The online reload only reads: the customer's own text is back, ready to edit, still unsent.
+    await waitFor(() => expect(currentQuestion()).toBe('Bound edit surviving offline reloads'));
+    expect(screen.getByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' }).readOnly).toBe(false);
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)); });
+    expect(replayObservedInFlight).toBe(false);
     expect(server.getMinimumRevision()).toBe(serverFloorBeforeEdit);
-    expect(currentQuestion()).toBe('');
+    expect((JSON.parse(sessionStorage.getItem(LISTING_WRITER_JOURNAL)!) as { pendingEdit?: { eventId: string } })
+      .pendingEdit?.eventId).toBe(originalLostAdvance.eventId);
 
+    // An explicit edit replays the exact eventId once; minimumRevision advances only after the server's ack.
+    editQuestion('Bound edit surviving offline reloads, edited after reload');
+    await waitFor(() => expect(replayObservedInFlight).toBe(true));
+    expect(server.getMinimumRevision()).toBe(serverFloorBeforeEdit);
     const advancesBeforeRelease = server.calls.filter(
       c => c.path === LISTING_RETURN_ADVANCE_PATH
         && (c.body as { eventId?: string })?.eventId === originalLostAdvance.eventId
@@ -2517,8 +2528,8 @@ describe('listing-marketplace-continuity return adapter, document owner and flag
     expect(advancesBeforeRelease).toHaveLength(2);
 
     await act(async () => { releaseReplayAck(); });
-    await waitFor(() => expect(currentQuestion()).toBe('Bound edit surviving offline reloads'));
-    expect(server.getMinimumRevision()).toBe(originalLostAdvance.nextRevision);
+    await waitFor(() => expect(server.getMinimumRevision()).toBe(originalLostAdvance.nextRevision + 1));
+    expect(currentQuestion()).toBe('Bound edit surviving offline reloads, edited after reload');
     const recoveredList = screen.getByRole('list', { name: 'Private listing Q&A' });
     expect(recoveredList.textContent).toContain('Ordered turn before reload');
     expect(recoveredList.textContent).toContain('Verified schema answer.');
@@ -2533,7 +2544,7 @@ describe('listing-marketplace-continuity return adapter, document owner and flag
     const onlineGrant = onlineCompletion.admission.options.authorization(onlineCompletion.intent.scope, credential);
     expect(onlineGrant).toMatchObject({
       status: 'active',
-      minimumRevision: originalLostAdvance.nextRevision,
+      minimumRevision: originalLostAdvance.nextRevision + 1,
     });
 
     view.unmount();
@@ -2594,16 +2605,19 @@ describe('listing-marketplace-continuity return adapter, document owner and flag
     const bindDoc2 = bindServer.makeDocumentContinuity();
     bindView = render(renderMarketplaceSurface(bindDoc2.continuity, 'bind-loss-reloaded'));
     await waitFor(() => expect(currentQuestion()).toBe('Question whose account-bind advance (1 -> 2) is lost'));
+    // The straggler landed on its own; the reload itself wrote nothing (lost original + straggler only).
     expect(bindServer.getAcceptedEditRevision()).toBe(2);
-    const replayedBindWrites = bindServer.calls.filter(
+    const bindWrites = () => bindServer.calls.filter(
       c => c.path === LISTING_RETURN_ADVANCE_PATH
         && !(c.body as { recover?: boolean })?.recover,
     );
-    expect(replayedBindWrites).toHaveLength(3);
-    expect((replayedBindWrites[2]!.body as { eventId: string }).eventId).toBe(lostBindEventId);
-    // Subsequent edit after straggler + epoch rotation chains cleanly without going stale.
+    expect(bindWrites()).toHaveLength(2);
+    expect(bindWrites().every(c => (c.body as { eventId: string }).eventId === lostBindEventId)).toBe(true);
+    expect(bindServer.getWriterEpoch()).toBe(1);
+    // Subsequent explicit edit settles the straggler by readback (no replay), acquires and chains cleanly.
     editQuestion('Bound edit after straggler-safe reload');
     await waitFor(() => expect(bindServer.getAcceptedEditRevision()).toBe(3));
+    expect(bindWrites().filter(c => (c.body as { eventId: string }).eventId === lostBindEventId)).toHaveLength(2);
     expect(writes.createInquiry).not.toHaveBeenCalled();
 
     bindView.unmount();
@@ -3141,19 +3155,21 @@ describe('listing-marketplace-continuity return adapter, document owner and flag
           expect(nonRecoverDocumentsSince(server, cloneStart)).toHaveLength(0);
           expect(server.getWriterEpoch()).toBe(epoch);
         } else {
-          // The clone reconciles first and, like a reload, takes the epoch to deliver the copied seal.
+          // The clone reconciles first. It only reads: it shows its copied N+2 unsent and takes no epoch.
+          const cloneStart = server.calls.length;
           cloneCompletion = await reconcileClone();
           expect(cloneCompletion).toMatchObject({ status: 'completed', readbackRevision: base + 2 });
-          expect(server.getWriterEpoch()).toBe(epoch + 1);
+          expect(nonRecoverDocumentsSince(server, cloneStart)).toHaveLength(0);
+          expect(server.calls.slice(cloneStart).filter(c => c.path === LISTING_RETURN_ADVANCE_PATH
+            && (c.body as { recover?: boolean }).recover !== true)).toHaveLength(0);
+          expect(server.getWriterEpoch()).toBe(epoch);
+          expect(server.getAcceptedEditRevision()).toBe(base + 1);
           await act(async () => { releaseE1(); });
-          // The fenced original recognises its own seal under the new epoch and settles without writing.
-          await waitFor(() => expect(readJournal(sessionStorage)).toMatchObject({
-            epoch: epoch + 1,
-            activationId: null,
-            acceptedRevision: base + 2,
-          }));
+          // The undisturbed original delivers its own N+2 under its own epoch.
+          await waitFor(() => expect(server.getAcceptedEditRevision()).toBe(base + 2));
+          await waitFor(() => expect(readJournal(sessionStorage).pendingEdit).toBeUndefined());
           expect(readJournal(sessionStorage).conflict).toBeUndefined();
-          expect(server.getWriterEpoch()).toBe(epoch + 1);
+          expect(server.getWriterEpoch()).toBe(epoch);
         }
         expect(server.getAcceptedEditRevision()).toBe(base + 2);
 
@@ -3181,6 +3197,257 @@ describe('listing-marketplace-continuity return adapter, document owner and flag
         server.disposeAll();
       },
     );
+
+    /**
+     * E1 commits at N+1 with its reply held, N+2 is sealed behind it, a clone copies storage, then the original seals
+     * N+3 while E1 is still outstanding.
+     */
+    async function heldE1WithCopiedN2(server: ReturnType<typeof createServerHarness>, key: string) {
+      const { orig, view } = await boundOriginal(server, key);
+      const base = server.getAcceptedEditRevision();
+      const epoch = server.getWriterEpoch();
+      let releaseE1!: () => void;
+      server.injectFailure(LISTING_RETURN_ADVANCE_PATH, async execute => {
+        const committed = await execute();
+        await new Promise<void>(resolve => { releaseE1 = resolve; });
+        return committed;
+      });
+      editQuestion('E1 in flight');
+      await waitFor(() => expect(server.getAcceptedEditRevision()).toBe(base + 1));
+      const e1 = server.getAcceptedEditEventId();
+      editQuestion('N+2 sealed behind E1');
+      await waitFor(() => expect(readJournal(sessionStorage).unsentSeal?.revision).toBe(base + 2));
+      const cloneStorage = copyStorage(sessionStorage);
+      editQuestion('N+3 sealed by the original');
+      await waitFor(() => expect(readJournal(sessionStorage).unsentSeal?.revision).toBe(base + 3));
+      // Every earlier unsettled seal stays recognisable (E1's and N+2's), not only the latest.
+      expect(readJournal(sessionStorage).pendingEdit?.nextRevision).toBe(base + 1);
+      expect((readJournal(sessionStorage) as { priorSeals?: Array<{ revision: number }> }).priorSeals?.map(seal => seal.revision))
+        .toEqual([base + 1, base + 2]);
+      return { orig, view, base, epoch, e1, cloneStorage, releaseE1: () => releaseE1() };
+    }
+
+    const cloneWritesSince = (server: ReturnType<typeof createServerHarness>, from: number) =>
+      server.calls.slice(from).filter(c => (c.path === LISTING_RETURN_ADVANCE_PATH || c.path === LISTING_CHECKPOINT_EDIT_PATH
+        || c.path === LISTING_CHECKPOINT_NAVIGATION_PATH || c.path === LISTING_CHECKPOINT_DOCUMENT_PATH)
+        && (c.body as { recover?: boolean }).recover !== true);
+
+    it('keeps a passive clone read-only while the original delivers N+3 after its held E1 reply, with no false conflict', async () => {
+      const server = createServerHarness();
+      server.setHandoff({ accountId: buyerA, method: 'password' });
+      let { orig, view, base, epoch, e1, cloneStorage, releaseE1 } = await heldE1WithCopiedN2(server, 'passive-n3');
+      const custodyBefore = server.getCustody();
+
+      // The passive clone reconciles, is focused, and reloads completely, all while E1's reply is held.
+      const cloneStart = server.calls.length;
+      let clone = server.makeDocumentContinuity(cloneStorage);
+      const first = await clone.continuity.returnAdapter.reconcile({ document, pathname: destination }, new AbortController().signal);
+      // Its own copied text is shown at N+2, unsent: the server still holds E1 at N+1.
+      expect(first).toMatchObject({ status: 'completed', readbackRevision: base + 2 });
+      if (first.status !== 'completed') throw new Error('Expected the clone to show its own text');
+      expect(readThrough(first.admission, buyerA)).toEqual({ question: 'N+2 sealed behind E1', revision: base + 2 });
+      await act(async () => { clone.win.dispatchEvent(new FocusEvent('focus')); });
+      await settle();
+      clone.continuity.dispose();
+      clone = server.makeDocumentContinuity(cloneStorage);
+      const reloaded = await clone.continuity.returnAdapter.reconcile({ document, pathname: destination }, new AbortController().signal);
+      expect(reloaded).toMatchObject({ status: 'completed', readbackRevision: base + 2 });
+      await act(async () => { clone.win.dispatchEvent(new FocusEvent('focus')); });
+      await settle();
+      // Zero epoch changes, zero advances and zero acquisitions from the clone.
+      expect(cloneWritesSince(server, cloneStart)).toHaveLength(0);
+      expect(server.getCustody()).toEqual(custodyBefore);
+      expect(server.getAcceptedEditEventId()).toBe(e1);
+      expect(readJournal(cloneStorage)).toMatchObject({ acceptedRevision: base + 1, unsentSeal: { revision: base + 2 } });
+      expect(readJournal(cloneStorage).conflict).toBeUndefined();
+      clone.continuity.dispose();
+
+      // E1's reply arrives: the original delivers N+3 under its own epoch.
+      await act(async () => { releaseE1(); });
+      await waitFor(() => expect(server.getAcceptedEditRevision()).toBe(base + 3));
+      expect(server.getWriterEpoch()).toBe(epoch);
+      await waitFor(() => expect(readJournal(sessionStorage).pendingEdit).toBeUndefined());
+      expect(readJournal(sessionStorage).conflict).toBeUndefined();
+      expect(screen.queryByText(copy.writerConflict)).toBeNull();
+
+      // Further edits work, and a complete reload works.
+      editQuestion('Original after the passive clone');
+      await waitFor(() => expect(server.getAcceptedEditRevision()).toBe(base + 4));
+      expect(server.getWriterEpoch()).toBe(epoch);
+      ({ orig, view } = await reloadBound(server, 'passive-n3-reload', { orig, view }));
+      await waitFor(() => expect(currentQuestion()).toBe('Original after the passive clone'));
+      const reload = await orig.continuity.returnAdapter.reconcile({ document, pathname: destination }, new AbortController().signal);
+      expect(reload).toMatchObject({ status: 'completed', readbackRevision: base + 4 });
+      expect(screen.queryByText(copy.writerConflict)).toBeNull();
+      expect(writes.createInquiry).not.toHaveBeenCalled();
+      view.unmount();
+      server.disposeAll();
+    });
+
+    it('lets exactly one side continue when the customer edits in the clone: the other shows the conflict with its own text', async () => {
+      const server = createServerHarness();
+      server.setHandoff({ accountId: buyerA, method: 'password' });
+      const { view, base, epoch, cloneStorage, releaseE1 } = await heldE1WithCopiedN2(server, 'explicit-clone');
+      const clone = server.makeDocumentContinuity(cloneStorage);
+      const completion = await clone.continuity.returnAdapter.reconcile({ document, pathname: destination }, new AbortController().signal);
+      if (completion.status !== 'completed') throw new Error('Expected the clone to show its own text');
+      expect(server.getWriterEpoch()).toBe(epoch);
+
+      // An explicit edit in the clone: only now may it acquire, by naming the real accepted edit (E1 at N+1).
+      const cloneStart = server.calls.length;
+      expect(editThrough(completion.admission, buyerA, 'Clone explicit text')).toBe(base + 3);
+      await waitFor(() => expect(server.getAcceptedEditRevision()).toBe(base + 3));
+      expect(nonRecoverDocumentsSince(server, cloneStart).map(c => c.body)).toEqual([
+        expect.objectContaining({ epoch, acceptedRevision: base + 1 }),
+      ]);
+      const cloneEdit = server.getAcceptedEditEventId();
+
+      // The original's N+3 is fenced by the clone's different N+3: it stops in conflict and keeps its text.
+      await act(async () => { releaseE1(); });
+      await waitFor(() => expect(readJournal(sessionStorage).conflict).toEqual({ acceptedRevision: base + 3, acceptedEventId: cloneEdit }));
+      expect(await screen.findByText(copy.writerConflictSignedIn)).toBeTruthy();
+      expect(currentQuestion()).toBe('N+3 sealed by the original');
+      expect(server.getAcceptedEditEventId()).toBe(cloneEdit);
+      expect(readThrough(completion.admission, buyerA)).toEqual({ question: 'Clone explicit text', revision: base + 3 });
+
+      // The clone continues; the original writes nothing more.
+      const originalStart = server.calls.length;
+      editQuestion('Original text after the conflict');
+      expect(editThrough(completion.admission, buyerA, 'Clone continues')).toBe(base + 4);
+      await waitFor(() => expect(server.getAcceptedEditRevision()).toBe(base + 4));
+      await settle();
+      expect(readThrough(completion.admission, buyerA)?.question).toBe('Clone continues');
+      expect(currentQuestion()).toBe('Original text after the conflict');
+      expect(readJournal(cloneStorage).conflict).toBeUndefined();
+      expect(server.calls.slice(originalStart).filter(c => c.path === LISTING_RETURN_ADVANCE_PATH
+        && (c.body as { epoch: number }).epoch === epoch)).toHaveLength(0);
+      clone.continuity.dispose();
+      view.unmount();
+      server.disposeAll();
+    });
+
+    it('recognises its own earlier seal when a copy sends it, then delivers its later seal without a conflict', async () => {
+      const server = createServerHarness();
+      server.setHandoff({ accountId: buyerA, method: 'password' });
+      const { view, base, epoch, cloneStorage, releaseE1 } = await heldE1WithCopiedN2(server, 'copied-n2-sent');
+      const clone = server.makeDocumentContinuity(cloneStorage);
+      const completion = await clone.continuity.returnAdapter.reconcile({ document, pathname: destination }, new AbortController().signal);
+      if (completion.status !== 'completed') throw new Error('Expected the clone to show its own text');
+      // The customer sends from the clone without editing: it delivers the copied N+2 (the original's own seal).
+      await completion.admission.streamQuestion('Copied question', 'en', new AbortController().signal).catch(() => undefined);
+      await waitFor(() => expect(server.getAcceptedEditRevision()).toBe(base + 2));
+      expect(server.getWriterEpoch()).toBe(epoch + 1);
+      clone.continuity.dispose();
+
+      // The original names that N+2 as its own earlier seal, re-acquires from it and delivers N+3.
+      await act(async () => { releaseE1(); });
+      await waitFor(() => expect(server.getAcceptedEditRevision()).toBe(base + 3));
+      expect(readJournal(sessionStorage).conflict).toBeUndefined();
+      expect(screen.queryByText(copy.writerConflictSignedIn)).toBeNull();
+      expect(currentQuestion()).toBe('N+3 sealed by the original');
+      editQuestion('Original keeps going');
+      await waitFor(() => expect(server.getAcceptedEditRevision()).toBe(base + 4));
+      view.unmount();
+      server.disposeAll();
+    });
+
+    it.each(['reported', 'absent'] as const)(
+      'treats a copy with different content at the server revision as a conflict when the accepted event is %s',
+      async mode => {
+        const server = createServerHarness();
+        server.setHandoff({ accountId: buyerA, method: 'password' });
+        server.setReportAcceptedEvent(mode === 'reported');
+        const { view } = await boundOriginal(server, `same-rev-${mode}`);
+        const base = server.getAcceptedEditRevision();
+        const cloneStorage = copyStorage(sessionStorage);
+        let clone = server.makeDocumentContinuity(cloneStorage);
+        const first = await clone.continuity.returnAdapter.reconcile({ document, pathname: destination }, new AbortController().signal);
+        if (first.status !== 'completed') throw new Error('Expected the clone readback');
+        // The clone seals different text at N+1 and is replaced before its first delivery attempt.
+        expect(editThrough(first.admission, buyerA, 'Clone text at N+1')).toBe(base + 1);
+        clone.continuity.dispose();
+        expect(readJournal(cloneStorage).conflict).toBeUndefined();
+        // The original's own N+1 is accepted.
+        editQuestion('Original text at N+1');
+        await waitFor(() => expect(server.getAcceptedEditRevision()).toBe(base + 1));
+        const originalEdit = server.getAcceptedEditEventId();
+        const custody = server.getCustody();
+
+        const start = server.calls.length;
+        clone = server.makeDocumentContinuity(cloneStorage);
+        const reloaded = await clone.continuity.returnAdapter.reconcile({ document, pathname: destination }, new AbortController().signal);
+        if (mode === 'reported') {
+          // Same revision, different identity: a conflict with its own text, never a completed readback.
+          expect(reloaded.status).not.toBe('completed');
+          expect(readJournal(cloneStorage).conflict).toEqual({ acceptedRevision: base + 1, acceptedEventId: originalEdit });
+          expect(clone.continuity.returnAdapter.conflictText?.current()).toMatchObject({
+            listingId, destination, question: 'Clone text at N+1',
+          });
+        } else {
+          // Without the field the server's identity is unknown here: today's behaviour is kept.
+          expect(reloaded).toMatchObject({ status: 'completed', readbackRevision: base + 1 });
+          expect(readJournal(cloneStorage).conflict).toBeUndefined();
+        }
+        expect(writesSince(server, start)).toHaveLength(0);
+        expect(server.getCustody()).toEqual(custody);
+        clone.continuity.dispose();
+
+        // The original's own reload with the field present is still completed (its identity matches).
+        expect(currentQuestion()).toBe('Original text at N+1');
+        view.unmount();
+        server.disposeAll();
+      },
+    );
+
+    it('completes the original reload when the reported accepted event is its own', async () => {
+      const server = createServerHarness();
+      server.setHandoff({ accountId: buyerA, method: 'password' });
+      server.setReportAcceptedEvent(true);
+      let { orig, view } = await boundOriginal(server, 'own-event-reported');
+      editQuestion('Own accepted text');
+      const base = server.getAcceptedEditRevision();
+      await waitFor(() => expect(server.getAcceptedEditRevision()).toBe(base + 1));
+      await waitFor(() => expect(readJournal(sessionStorage).pendingEdit).toBeUndefined());
+      ({ orig, view } = await reloadBound(server, 'own-event-reported-reload', { orig, view }));
+      await waitFor(() => expect(currentQuestion()).toBe('Own accepted text'));
+      const reload = await orig.continuity.returnAdapter.reconcile({ document, pathname: destination }, new AbortController().signal);
+      expect(reload).toMatchObject({ status: 'completed', readbackRevision: base + 1 });
+      expect(readJournal(sessionStorage).conflict).toBeUndefined();
+      view.unmount();
+      server.disposeAll();
+    });
+
+    it('remembers a bounded, ordered set of unsettled seal identities and drops the oldest at the bound', async () => {
+      const server = createServerHarness();
+      server.setHandoff({ accountId: buyerA, method: 'password' });
+      const { view } = await boundOriginal(server, 'seal-bound');
+      const base = server.getAcceptedEditRevision();
+      let releaseE1!: () => void;
+      server.injectFailure(LISTING_RETURN_ADVANCE_PATH, async execute => {
+        const committed = await execute();
+        await new Promise<void>(resolve => { releaseE1 = resolve; });
+        return committed;
+      });
+      editQuestion('E1');
+      await waitFor(() => expect(server.getAcceptedEditRevision()).toBe(base + 1));
+      for (let i = 2; i <= 40; i++) editQuestion(`Seal ${i}`);
+      const journal = readJournal(sessionStorage) as Journal & { priorSeals?: Array<{ revision: number; sealId: string }>; sealFloor?: number };
+      expect(journal.unsentSeal?.revision).toBe(base + 40);
+      // 32 identities in total: the latest plus 31 earlier ones, ascending; identity only, no text.
+      expect(journal.priorSeals).toHaveLength(31);
+      expect(journal.priorSeals!.map(seal => seal.revision)).toEqual(Array.from({ length: 31 }, (_, i) => base + 9 + i));
+      expect(journal.sealFloor).toBe(base + 8);
+      expect(sessionStorage.getItem(LISTING_WRITER_JOURNAL)!.length).toBeLessThan(8192);
+      expect(sessionStorage.getItem(LISTING_WRITER_JOURNAL)).not.toContain('Seal ');
+      await act(async () => { releaseE1(); });
+      await waitFor(() => expect(server.getAcceptedEditRevision()).toBe(base + 40));
+      await waitFor(() => expect(readJournal(sessionStorage).pendingEdit).toBeUndefined());
+      const settled = readJournal(sessionStorage) as Journal & { priorSeals?: unknown; sealFloor?: unknown };
+      expect(settled.priorSeals).toBeUndefined();
+      expect(settled.sealFloor).toBeUndefined();
+      view.unmount();
+      server.disposeAll();
+    });
 
     it("re-acquires by naming the accepted edit its sealed edit descends from and re-sends it under a new eventId", async () => {
       const server = createServerHarness();
@@ -3422,12 +3689,12 @@ describe('listing-marketplace-continuity return adapter, document owner and flag
         const field = screen.getByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' });
         if (mode === 'equal') {
           // The seal is the server's revision: the existing verified admission shows it with the conflict.
-          expect(await screen.findByText(copy.writerConflict)).toBeTruthy();
-          expect(screen.queryByText(copy.writerConflictReloaded)).toBeNull();
+          expect(await screen.findByText(copy.writerConflictSignedIn)).toBeTruthy();
+          expect(screen.queryByText(copy.writerConflictReloadedSignedIn)).toBeNull();
         } else {
           // Ahead of the server: shown read-only, marked as not saved for sign-in, with no action that writes.
-          expect((await screen.findByText(copy.writerConflictReloaded)).getAttribute('role')).toBe('alert');
-          expect(screen.queryByText(copy.writerConflict)).toBeNull();
+          expect((await screen.findByText(copy.writerConflictReloadedSignedIn)).getAttribute('role')).toBe('alert');
+          expect(screen.queryByText(copy.writerConflictSignedIn)).toBeNull();
           expect(field.readOnly).toBe(true);
           expect(screen.queryByRole('button', { name: 'Ask allAI' })).toBeNull();
           expect(screen.queryByRole('button', { name: copy.askSeller })).toBeNull();
@@ -3546,12 +3813,12 @@ describe('listing-marketplace-continuity return adapter, document owner and flag
       const start = server.calls.length;
 
       // In the tab: the conflicted text is shown with its copy action until the session expires.
-      expect(screen.getByText(copy.writerConflict)).toBeTruthy();
+      expect(screen.getByText(copy.writerConflictSignedIn)).toBeTruthy();
       expect(screen.getByRole('button', { name: copy.copyOwnQuestion })).toBeTruthy();
       server.advanceTime(60_000);
       await act(async () => { window.dispatchEvent(new FocusEvent('focus')); });
       await waitFor(() => expect(currentQuestion()).toBe(''));
-      expect(screen.queryByText(copy.writerConflict)).toBeNull();
+      expect(screen.queryByText(copy.writerConflictSignedIn)).toBeNull();
       expect(screen.queryByRole('button', { name: copy.copyOwnQuestion })).toBeNull();
       expect(writesSince(server, start)).toHaveLength(0);
       conflict.view.unmount();
@@ -3566,11 +3833,11 @@ describe('listing-marketplace-continuity return adapter, document owner and flag
       const freshStart = fresh.calls.length;
       const { orig, view } = await reloadBound(fresh, 'bound-expiry-2-reload', second);
       await waitFor(() => expect(currentQuestion()).toBe(second.own));
-      expect(screen.getByText(copy.writerConflictReloaded)).toBeTruthy();
+      expect(screen.getByText(copy.writerConflictReloadedSignedIn)).toBeTruthy();
       fresh.advanceTime(60_000);
       await act(async () => { window.dispatchEvent(new FocusEvent('focus')); });
       await waitFor(() => expect(currentQuestion()).toBe(''));
-      expect(screen.queryByText(copy.writerConflictReloaded)).toBeNull();
+      expect(screen.queryByText(copy.writerConflictReloadedSignedIn)).toBeNull();
       expect(screen.queryByRole('button', { name: copy.copyOwnQuestion })).toBeNull();
       expect(orig.continuity.returnAdapter.conflictText?.current()).toBeUndefined();
       expect(writesSince(fresh, freshStart)).toHaveLength(0);

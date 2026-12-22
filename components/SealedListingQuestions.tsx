@@ -699,7 +699,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
         </button>
       </div>}
       {!returnHold && heldQuestion !== undefined && <div className="mb-3 text-sm text-gray-700">
-        <p role="alert">{copy.writerConflictReloaded}</p>
+        <p role="alert">{isAuthenticated ? copy.writerConflictReloadedSignedIn : copy.writerConflictReloaded}</p>
         {copyOwnQuestionAction}
       </div>}
       {!returnHold && !snapshot && heldQuestion === undefined && (!initialEditable || initialInput) && <p role="status" className="mb-3 text-sm text-gray-700">
@@ -754,7 +754,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
       </p>}
       {writeFailed && <p role="alert" className="mt-2 text-sm text-gray-700">Your last change could not be saved.</p>}
       {showWriterConflict && <div className="mt-2 text-sm text-gray-700">
-        <p role="alert">{copy.writerConflict}</p>
+        <p role="alert">{isAuthenticated ? copy.writerConflictSignedIn : copy.writerConflict}</p>
         {copyOwnQuestionAction}
       </div>}
       {unsavedTurn && (

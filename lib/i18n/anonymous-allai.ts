@@ -43,7 +43,9 @@ interface AnonymousAllAIResources {
     sellerDraft: string;
     sellerAuthUnavailable: string;
     writerConflict: string;
+    writerConflictSignedIn: string;
     writerConflictReloaded: string;
+    writerConflictReloadedSignedIn: string;
     copyOwnQuestion: string;
     ownQuestionCopied: string;
     ownQuestionSelected: string;
@@ -114,7 +116,9 @@ export const ANONYMOUS_ALLAI_RESOURCES: Record<
       sellerDraft: "Question for the seller",
       sellerAuthUnavailable: "Sign-in from this listing is unavailable. You can keep editing your question here.",
       writerConflict: "This question was changed in another tab, so changes here are no longer saved for sign-in. Your text stays in this tab: copy it before you close the tab, or continue in the other tab.",
+      writerConflictSignedIn: "This question was changed in another tab, so changes here are no longer saved. Your text stays in this tab: copy it before you close the tab, or continue in the other tab.",
       writerConflictReloaded: "This question was changed in another tab. The text below is what you wrote in this tab. It is not saved for sign-in, so copy it before you close the tab, or continue in the other tab.",
+      writerConflictReloadedSignedIn: "This question was changed in another tab. The text below is what you wrote in this tab. It is not saved, so copy it before you close the tab, or continue in the other tab.",
       copyOwnQuestion: "Copy my question",
       ownQuestionCopied: "Your question is copied.",
       ownQuestionSelected: "We could not copy your question automatically. It is selected now: press Ctrl+C, or Command+C on a Mac, to copy it.",
@@ -188,7 +192,9 @@ export const ANONYMOUS_ALLAI_RESOURCES: Record<
       sellerDraft: "Pregunta para el vendedor",
       sellerAuthUnavailable: "No puedes iniciar sesión desde este anuncio en este momento. Puedes seguir editando tu pregunta aquí.",
       writerConflict: "Esta pregunta se modificó en otra pestaña, así que los cambios de aquí ya no se guardan para iniciar sesión. Tu texto sigue en esta pestaña: cópialo antes de cerrarla o continúa en la otra pestaña.",
+      writerConflictSignedIn: "Esta pregunta se modificó en otra pestaña, así que los cambios de aquí ya no se guardan. Tu texto sigue en esta pestaña: cópialo antes de cerrarla o continúa en la otra pestaña.",
       writerConflictReloaded: "Esta pregunta se modificó en otra pestaña. El texto de abajo es lo que escribiste en esta pestaña. No se guarda para iniciar sesión, así que cópialo antes de cerrar la pestaña o continúa en la otra pestaña.",
+      writerConflictReloadedSignedIn: "Esta pregunta se modificó en otra pestaña. El texto de abajo es lo que escribiste en esta pestaña. No se guarda, así que cópialo antes de cerrar la pestaña o continúa en la otra pestaña.",
       copyOwnQuestion: "Copiar mi pregunta",
       ownQuestionCopied: "Tu pregunta está copiada.",
       ownQuestionSelected: "No pudimos copiar tu pregunta automáticamente. Ya está seleccionada: pulsa Ctrl+C, o Comando+C en un Mac, para copiarla.",
@@ -262,7 +268,9 @@ export const ANONYMOUS_ALLAI_RESOURCES: Record<
       sellerDraft: "发给卖家的问题",
       sellerAuthUnavailable: "暂时无法从此商品页面登录。你可以在这里继续编辑问题。",
       writerConflict: "此问题已在另一个标签页中更改，因此这里的更改不再为登录而保存。你的文字仍保留在此标签页中：关闭前请复制，或在另一个标签页中继续。",
+      writerConflictSignedIn: "此问题已在另一个标签页中更改，因此这里的更改不再保存。你的文字仍保留在此标签页中：关闭前请复制，或在另一个标签页中继续。",
       writerConflictReloaded: "此问题已在另一个标签页中更改。下面是你在此标签页中写的文字，它不会为登录而保存。请在关闭标签页前复制，或在另一个标签页中继续。",
+      writerConflictReloadedSignedIn: "此问题已在另一个标签页中更改。下面是你在此标签页中写的文字，它不会被保存。请在关闭标签页前复制，或在另一个标签页中继续。",
       copyOwnQuestion: "复制我的问题",
       ownQuestionCopied: "已复制你的问题。",
       ownQuestionSelected: "无法自动复制你的问题。问题现已选中，请按 Ctrl+C（Mac 上按 Command+C）进行复制。",
