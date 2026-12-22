@@ -663,11 +663,11 @@ function OverviewVisit({ identity, retireVisit }: {
                     </button>
                   )}
                   {sellerSecurityReady && !payoutsEnabled && (
-                    <section aria-labelledby="outside-stripe-countries" className="mt-4 border-t border-indigo-200 pt-4 text-sm">
-                      <h3 id="outside-stripe-countries" className="font-semibold text-gray-900">Outside Stripe-supported countries?</h3>
-                      <p className="mt-1 text-gray-600">You can publish now from your own cloud storage and set up payouts later. Published listings appear in search and can receive buyer inquiries. Checkout opens once payouts are set up.</p>
+                    <section aria-labelledby="where-stripe-pays" className="mt-4 border-t border-indigo-200 pt-4 text-sm">
+                      <h3 id="where-stripe-pays" className="font-semibold text-gray-900">Where Stripe can pay you</h3>
+                      <InternationalPayoutRequest isOwner={isOwner} className="mt-1" />
+                      <p className="mt-2 text-gray-600">You can publish now from your own cloud storage and set up payouts later. Published listings appear in search and can receive buyer inquiries. Checkout opens once payouts are set up.</p>
                       <Link href="/dashboard/seller-workspace" className="mt-1 inline-flex min-h-11 items-center text-indigo-700 underline">Connect cloud storage</Link>
-                      <InternationalPayoutRequest isOwner={isOwner} />
                     </section>
                   )}
                 </div>
@@ -675,6 +675,10 @@ function OverviewVisit({ identity, retireVisit }: {
             </div>
           </div>
         </div>
+      )}
+
+      {(isSellerActive || (isSellerProvisioning && !showSetupFlow)) && (
+        <InternationalPayoutRequest isOwner={isOwner} variant="notice" className="rounded-xl border border-amber-200 bg-white p-5 text-sm" />
       )}
 
       {isSellerActive && !listingsError && (

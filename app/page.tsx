@@ -9,6 +9,7 @@ import SellDataCta from '@/components/SellDataCta';
 import { getPublicTermsVersion } from '@/lib/publicTermsVersion';
 import VersionedTermsCopy, { TermsVersionProvider } from '@/components/legal/VersionedTermsCopy';
 import { CARD_HOME_FEES, CARD_HOME_PAYOUT } from '@/components/legal/terms12Copy';
+import { PUBLIC_PAYOUT_COUNTRIES } from '@/lib/stripeSellerCountries';
 import type { Metadata } from 'next';
 import {
   fetchDataRequests,
@@ -223,6 +224,7 @@ const howItWorks = [
     title: 'Get paid.',
     description:
       'Buyers find your listing wherever they search, on ai.market or through their own AI assistant. Stripe pays you 48 hours after the buyer confirms delivery. Sellers paid internationally in USDC on Solana are paid at least 30 days after the buyer confirms delivery.',
+    extra: PUBLIC_PAYOUT_COUNTRIES,
   },
 ];
 
