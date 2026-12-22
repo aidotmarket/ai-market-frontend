@@ -288,7 +288,7 @@ describe('listing password return correlation headers in api/auth', () => {
       1,
       '/auth/register',
       { email: 'new@example.com', password: 'password123', role: 'buyer' },
-      { headers: expectedHeaders },
+      { headers: expectedHeaders, skipAuthReplay: true },
     );
 
     // verify-email, magic-link and oauth callbacks remain completely untouched (2 args, zero X-Listing-* headers)
@@ -338,7 +338,7 @@ describe('listing password return correlation headers in api/auth', () => {
       1,
       '/auth/register',
       { email: 'switched@example.com', password: 'password123', role: 'buyer' },
-      { headers: expectedHeaders },
+      { headers: expectedHeaders, skipAuthReplay: true },
     );
 
     // 2. After separate verification, visitor follows sign-in back to /login?redirect=%2Flistings%2Falpha and completes password + 2FA.
@@ -394,9 +394,9 @@ describe('listing password return correlation headers in api/auth', () => {
         .resolves.toMatchObject({ id: '00000000-0000-4000-8000-000000000077' });
 
       expect(apiPost).toHaveBeenCalledTimes(2);
-      expect(apiPost).toHaveBeenNthCalledWith(1, '/auth/register', payload, { headers: expectedHeaders });
-      // The fresh request uses the original uncorrelated two-argument call shape.
-      expect(apiPost.mock.calls[1]).toEqual(['/auth/register', payload]);
+      expect(apiPost).toHaveBeenNthCalledWith(1, '/auth/register', payload, { headers: expectedHeaders, skipAuthReplay: true });
+      // The fresh request is uncorrelated and, like the correlated one, never replayed by the interceptor.
+      expect(apiPost.mock.calls[1]).toEqual(['/auth/register', payload, { skipAuthReplay: true }]);
       // Stale attempt retired tab-locally; the sealed snapshot stays intact.
       expect(sessionStorage.getItem(LISTING_RETURN_JOURNAL)).toBeNull();
       expect(sessionStorage.getItem(slot)).toBe(snapshotBefore);
@@ -421,7 +421,7 @@ describe('listing password return correlation headers in api/auth', () => {
       apiPost.mockRejectedValueOnce(timeout);
       await expect(register({ email: 'new@example.com', password: 'password123' })).rejects.toBe(timeout);
       expect(apiPost).toHaveBeenCalledTimes(1);
-      expect(apiPost).toHaveBeenNthCalledWith(1, '/auth/register', payload, { headers: expectedHeaders });
+      expect(apiPost).toHaveBeenNthCalledWith(1, '/auth/register', payload, { headers: expectedHeaders, skipAuthReplay: true });
       expect(sessionStorage.getItem(LISTING_RETURN_JOURNAL)).toBe(journalBefore);
       expect(sessionStorage.getItem(LISTING_PASSWORD_SIGNUP_TRANSITION)).not.toBeNull();
 
@@ -438,8 +438,8 @@ describe('listing password return correlation headers in api/auth', () => {
       await expect(register({ email: 'new@example.com', password: 'password123' }))
         .resolves.toMatchObject({ id: '00000000-0000-4000-8000-000000000078' });
       expect(apiPost).toHaveBeenCalledTimes(4);
-      expect(apiPost).toHaveBeenNthCalledWith(3, '/auth/register', payload, { headers: expectedHeaders });
-      expect(apiPost.mock.calls[3]).toEqual(['/auth/register', payload]);
+      expect(apiPost).toHaveBeenNthCalledWith(3, '/auth/register', payload, { headers: expectedHeaders, skipAuthReplay: true });
+      expect(apiPost.mock.calls[3]).toEqual(['/auth/register', payload, { skipAuthReplay: true }]);
       expect(sessionStorage.getItem(LISTING_RETURN_JOURNAL)).toBeNull();
       expect(sessionStorage.getItem(LISTING_PASSWORD_SIGNUP_TRANSITION)).toBeNull();
     });
@@ -448,6 +448,9 @@ describe('listing password return correlation headers in api/auth', () => {
       ['ordinary 403 without a code', 403, { error: 'unavailable' }],
       ['403 with a different code', 403, { error: 'unavailable', code: 'continuity_denied' }],
       ['403 with a different error', 403, { error: 'forbidden', code: 'continuity_precommit_refused' }],
+      ['403 refusal body with an extra field', 403, { error: 'unavailable', code: 'continuity_precommit_refused', detail: 'x' }],
+      ['403 refusal body with an extra undefined field', 403, { error: 'unavailable', code: 'continuity_precommit_refused', extra: undefined }],
+      ['403 array body', 403, ['unavailable', 'continuity_precommit_refused']],
       ['403 detail denial', 403, { detail: 'Registration is disabled' }],
       ['403 non-JSON body', 403, 'continuity_precommit_refused'],
       ['409 conflict', 409, { detail: 'Email already registered' }],
@@ -460,7 +463,7 @@ describe('listing password return correlation headers in api/auth', () => {
       const failure = refusal(status, data);
       apiPost.mockRejectedValueOnce(failure);
       await expect(register({ email: 'new@example.com', password: 'password123' })).rejects.toBe(failure);
-      expect(apiPost).toHaveBeenCalledExactlyOnceWith('/auth/register', payload, { headers: expectedHeaders });
+      expect(apiPost).toHaveBeenCalledExactlyOnceWith('/auth/register', payload, { headers: expectedHeaders, skipAuthReplay: true });
       expect(sessionStorage.getItem(LISTING_RETURN_JOURNAL)).toBe(journalBefore);
     });
 
@@ -471,7 +474,7 @@ describe('listing password return correlation headers in api/auth', () => {
       apiPost.mockRejectedValueOnce(freshFailure);
       await expect(register({ email: 'new@example.com', password: 'password123' })).rejects.toBe(freshFailure);
       expect(apiPost).toHaveBeenCalledTimes(2);
-      expect(apiPost.mock.calls[1]).toEqual(['/auth/register', payload]);
+      expect(apiPost.mock.calls[1]).toEqual(['/auth/register', payload, { skipAuthReplay: true }]);
     });
 
     it('never retries an uncorrelated registration, even on the refusal body', async () => {

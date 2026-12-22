@@ -1,6 +1,6 @@
 'use client';
 
-import { api } from './client';
+import { api, type OwnedRequest } from './client';
 import { postSessionMutation } from './session-mutation';
 import {
   clearListingPasswordTwoFactorReturn,
@@ -21,7 +21,7 @@ import type {
   TOTPSetupResponse,
   TOTPVerifySetupResponse,
 } from '@/types';
-import { AxiosError } from 'axios';
+import { AxiosError, type AxiosRequestConfig } from 'axios';
 
 export const SSO_MANAGED_2FA_MESSAGE = "Two-factor authentication for your account is managed by your organization's single sign-on.";
 
@@ -57,18 +57,24 @@ export async function register(data: RegisterRequest): Promise<User> {
   const payload = { ...data, role: data.role ?? 'buyer' };
   const headers = resolveListingPasswordAuthHeaders('register', { anonymous: isAnonymousAuthState() });
   clearListingPasswordTwoFactorReturn();
-  if (headers) {
-    try {
-      const res = await api.post<User>('/auth/register', payload, { headers });
-      return res.data;
-    } catch (error) {
-      // Only a definite pre-commit continuity refusal (no account created) is retried, exactly once,
-      // as a fresh uncorrelated registration after retiring the stale attempt.
-      if (!isListingContinuityPrecommitRefusal(error)) throw error;
-      retireListingPasswordRegistrationAttempt(headers);
-    }
+  if (!headers) {
+    const res = await api.post<User>('/auth/register', payload);
+    return res.data;
   }
-  const res = await api.post<User>('/auth/register', payload);
+  // The correlated sequence is at most two submissions: the correlated request and, only after a
+  // definite pre-commit refusal, one fresh uncorrelated fallback. Neither may be refreshed and
+  // resubmitted by the shared 401 interceptor.
+  const noReplay: AxiosRequestConfig & Pick<OwnedRequest, 'skipAuthReplay'> = { skipAuthReplay: true };
+  try {
+    const res = await api.post<User>('/auth/register', payload, { headers, ...noReplay });
+    return res.data;
+  } catch (error) {
+    // Only a definite pre-commit continuity refusal (no account created) is retried, exactly once,
+    // as a fresh uncorrelated registration after retiring the stale attempt.
+    if (!isListingContinuityPrecommitRefusal(error)) throw error;
+    retireListingPasswordRegistrationAttempt(headers);
+  }
+  const res = await api.post<User>('/auth/register', payload, { ...noReplay });
   return res.data;
 }
 

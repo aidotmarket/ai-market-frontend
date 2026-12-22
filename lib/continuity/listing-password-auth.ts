@@ -338,8 +338,9 @@ export const LISTING_CONTINUITY_PRECOMMIT_REFUSED = 'continuity_precommit_refuse
 
 /**
  * True only for the definite pre-commit continuity refusal: HTTP 403 with JSON
- * {"error":"unavailable","code":"continuity_precommit_refused"}. Timeouts, network errors, 5xx,
- * other 403 bodies and every ordinary denial are not refusals and must never be retried.
+ * {"error":"unavailable","code":"continuity_precommit_refused"} with exactly those two keys.
+ * Timeouts, network errors, 5xx, other 403 bodies (including that body with any extra field) and
+ * every ordinary denial are not refusals and must never be retried.
  */
 export function isListingContinuityPrecommitRefusal(error: unknown): boolean {
   if (typeof error !== 'object' || error === null || !('response' in error)) return false;
@@ -347,6 +348,10 @@ export function isListingContinuityPrecommitRefusal(error: unknown): boolean {
   if (typeof response !== 'object' || response === null) return false;
   const { status, data } = response as { status?: unknown; data?: unknown };
   if (status !== 403 || typeof data !== 'object' || data === null || Array.isArray(data)) return false;
+  const proto = Object.getPrototypeOf(data);
+  if (proto !== Object.prototype && proto !== null) return false;
+  const keys = Reflect.ownKeys(data);
+  if (keys.length !== 2 || !keys.includes('error') || !keys.includes('code')) return false;
   const body = data as Record<string, unknown>;
   return body.error === 'unavailable' && body.code === LISTING_CONTINUITY_PRECOMMIT_REFUSED;
 }
