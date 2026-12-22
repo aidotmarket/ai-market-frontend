@@ -3055,6 +3055,58 @@ describe('listing-marketplace-continuity return adapter, document owner and flag
       },
     );
 
+    it("re-acquires by naming the accepted edit its sealed edit descends from and re-sends it under a new eventId", async () => {
+      const server = createServerHarness();
+      server.setHandoff({ accountId: buyerA, method: 'password' });
+      const { view } = await anonymousOriginal(server, 'rebase');
+      const baseEventId = server.getAcceptedEditEventId();
+      const cloneStorage = copyStorage(sessionStorage);
+      const { clone, unbind, admission } = await anonymousClone(server, cloneStorage);
+
+      // The clone takes the epoch for an explicit edit whose delivery never reaches the server.
+      server.injectFailure(LISTING_CHECKPOINT_EDIT_PATH, 'network');
+      editThrough(admission(), null, 'Clone edit lost in transit');
+      await waitFor(() => expect(server.getWriterEpoch()).toBe(2));
+      await waitFor(() => expect(server.calls.filter(c => c.path === LISTING_CHECKPOINT_EDIT_PATH)).toHaveLength(2));
+      expect(server.getAcceptedEditRevision()).toBe(1);
+
+      // The original's next edit is fenced. The server still names the edit it descends from, so it acquires by
+      // naming that edit and re-sends the same seal under a NEW eventId.
+      const start = server.calls.length;
+      editQuestion('Original sealed edit');
+      await waitFor(() => expect(server.getAcceptedEditRevision()).toBe(2));
+      const edits = server.calls.slice(start).filter(c => c.path === LISTING_CHECKPOINT_EDIT_PATH)
+        .map(c => c.body as { eventId: string; epoch: number; previousEventId: string | null; nextRevision: number });
+      expect(edits).toHaveLength(2);
+      expect(edits[0]).toMatchObject({ epoch: 1, previousEventId: baseEventId, nextRevision: 2 });
+      expect(edits[1]).toMatchObject({ epoch: 3, previousEventId: baseEventId, nextRevision: 2 });
+      expect(edits[1].eventId).not.toBe(edits[0].eventId);
+      expect(server.getAcceptedEditEventId()).toBe(edits[1].eventId);
+      expect(server.calls.slice(start).filter(c => c.path === LISTING_CHECKPOINT_DOCUMENT_PATH).map(c => c.body)).toEqual([
+        expect.objectContaining({ epoch: 0, recover: true }),
+        expect.objectContaining({ epoch: 2, acceptedRevision: 1, acceptedEventId: baseEventId }),
+      ]);
+      expect(server.getWriterEpoch()).toBe(3);
+      expect(readJournal(sessionStorage).conflict).toBeUndefined();
+
+      // The clone's later attempt is fenced by a foreign edit and stops in conflict, keeping its text.
+      editThrough(admission(), null, 'Clone edit after the original re-acquired');
+      await waitFor(() => expect(readJournal(cloneStorage).conflict).toEqual({
+        acceptedRevision: 2,
+        acceptedEventId: edits[1].eventId,
+      }));
+      expect(server.getWriterEpoch()).toBe(3);
+      expect(server.getAcceptedEditEventId()).toBe(edits[1].eventId);
+      expect(readThrough(admission(), null)?.question).toBe('Clone edit after the original re-acquired');
+
+      editQuestion('Original continues');
+      await waitFor(() => expect(server.getAcceptedEditRevision()).toBe(3));
+      unbind();
+      clone.continuity.dispose();
+      view.unmount();
+      server.disposeAll();
+    });
+
     it('keeps both texts when two copies seal different content at the same revision, with a visible conflict', async () => {
       const server = createServerHarness();
       server.setHandoff({ accountId: buyerA, method: 'password' });
