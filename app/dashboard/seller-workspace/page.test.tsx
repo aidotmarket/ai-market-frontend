@@ -256,6 +256,25 @@ describe('SellerWorkspacePage safety boundaries', () => {
     vi.restoreAllMocks();
   });
 
+  it.each([
+    ['opens the publish step', '/dashboard/seller-workspace?view=publish', true],
+    ['ignores another view marker', '/dashboard/seller-workspace?view=manage', false],
+  ])('%s after a return from the seller Terms page', async (_name, address, publish) => {
+    window.history.replaceState(null, '', address);
+    try {
+      render(<SellerWorkspacePage />);
+      const steps = await screen.findAllByRole('button', { name: /^\d\. / });
+      const current = steps.find(step => step.getAttribute('aria-current') === 'step');
+      if (publish) {
+        expect(current?.textContent).toContain('Publish');
+        expect(window.location.search).toBe('');
+      } else {
+        expect(current?.textContent ?? '').not.toContain('Publish');
+        expect(window.location.search).toBe('?view=manage');
+      }
+    } finally { window.history.replaceState(null, '', '/'); }
+  });
+
   it('defaults AWS to folder scope and hides whole bucket when capabilities omit it', async () => {
     sellerWorkspaceApi.listSellerWorkspaceConnections.mockResolvedValue([pendingConnection]);
     sellerWorkspaceApi.getSellerWorkspaceAuthorization.mockResolvedValue(authorization);

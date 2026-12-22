@@ -26,6 +26,7 @@ import GuidedPublishStep from '@/components/seller-workspace/GuidedPublishStep';
 import { WorkspaceConfirmation, WorkspacePanel } from '@/components/seller-workspace/WorkspacePanel';
 import { createListingAssistant } from '@/api/sellerListingAssistant';
 import { denySellerWorkspaceCrashAccess } from '@/lib/seller-workspace-crash-access';
+import { WORKSPACE_VIEW_PARAM } from '@/lib/seller-terms-refusal';
 import {
   type AWSAuthorization,
   type ConnectionVerifyRequest,
@@ -187,9 +188,17 @@ export default function SellerWorkspacePage() {
   const [sampleNotice, setSampleNotice] = useState<'published' | 'disabled' | 'disabled-after-removal'>();
   useEffect(() => {
     const readLocation = () => {
-      const id = new URLSearchParams(window.location.search).get('draft_id');
+      const params = new URLSearchParams(window.location.search);
+      const id = params.get('draft_id');
       setSampleDraftId(id && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id) ? id : undefined);
       if (id) setView('manage');
+      else if (params.get(WORKSPACE_VIEW_PARAM) === 'publish') {
+        // Return from the seller Terms page to the publish step; drop the one-time marker.
+        setView('publish');
+        const url = new URL(window.location.href);
+        url.searchParams.delete(WORKSPACE_VIEW_PARAM);
+        window.history.replaceState(window.history.state, '', url);
+      }
     };
     readLocation();
     window.addEventListener('popstate', readLocation);

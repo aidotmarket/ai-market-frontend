@@ -298,3 +298,26 @@ it('renders publish blockers with known file names and handles other gateway pub
   });
   expect(await screen.findByText(/Only a draft listing can be published/)).toBeTruthy();
 });
+
+it.each([
+  [403, 'TERMS_ACCEPTANCE_REQUIRED', 'Accept the current Terms to publish this listing. Your draft is saved.'],
+  [503, 'TERMS_CHECK_UNAVAILABLE', "We couldn't check your Terms acceptance. Your draft is saved. Try again."],
+])('explains a %s %s on the first publication of a saved gateway draft and keeps the draft', async (status, code, text) => {
+  gatewayApi.getGatewayListingSource.mockResolvedValue({ type: 'gateway', gateway_id: gateway.gateway_id, file_ids: [file.file_id] });
+  listingApi.publishListing.mockRejectedValueOnce({ response: { status, data: { detail: { code, web_path: '/legal/terms/accept?context=seller' } } } });
+  render(<EditListingPage />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Publish' }));
+  const message = await screen.findByText(text);
+  const alert = message.closest('[role="alert"]') as HTMLElement;
+  expect(alert).toBeTruthy();
+  if (status === 403) {
+    expect(alert.querySelector('a')!.getAttribute('href')).toBe('/legal/terms/accept?context=seller&redirect=%2Fdashboard%2Flistings%2Flisting-1%2Fedit');
+    expect(screen.getByText('draft')).toBeTruthy();
+  } else {
+    expect(screen.getByText('draft')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+    await waitFor(() => expect(listingApi.publishListing).toHaveBeenCalledTimes(2));
+    expect(await screen.findByText('published')).toBeTruthy();
+  }
+  expect(toast).not.toHaveBeenCalledWith(expect.anything(), 'error');
+});

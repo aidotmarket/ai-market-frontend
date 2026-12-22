@@ -20,6 +20,8 @@ import {aiUseModeDisplaySummary,hasEvaluationOnlySelection,isCompleteLicenseSele
 import {useEvaluationOnlyLicenceCapability,useEvaluationOnlyStockVerification} from '@/hooks/useEvaluationOnlyStockVerification';
 import {EVALUATION_ONLY_SELLER_SUMMARY} from '@/lib/evaluationOnlyLicenceCopy';
 import {legalIdentityFailure,LEGAL_IDENTITY_SUPPORT_PATH} from '@/api/sellerLegalIdentity';
+import SellerTermsRefusalNotice from '@/components/legal/SellerTermsRefusalNotice';
+import {currentSellerTermsReturnPath,sellerTermsRefusal,WORKSPACE_PUBLISH_RETURN,type SellerTermsRefusal} from '@/lib/seller-terms-refusal';
 export default function SellerPublication({approval,firstPublicationPrice,active,rendered,standalone=false,showSample,onPublished,onDisabled}:{approval:ApprovalReceipt;firstPublicationPrice?:string;active:boolean;rendered:boolean;standalone?:boolean;showSample?:boolean;onPublished?:(receipt:PublicationReceipt)=>void;onDisabled?:()=>void}) {
   const workspaceFlow=useListingFlow();
   const flow=standalone ? null : workspaceFlow;
@@ -44,6 +46,7 @@ export default function SellerPublication({approval,firstPublicationPrice,active
   const [authError,setAuthError]=useState<unknown>(null);
   const [stale,setStale]=useState(false);
   const [licenceRefusal,setLicenceRefusal]=useState<string>();
+  const [termsRefusal,setTermsRefusal]=useState<{kind:SellerTermsRefusal;returnPath:string|null}|null>(null);
   const [retry,setRetry]=useState(0);
   const identity=useRef<string|null>(null);
   const action=useRef<AbortController|null>(null);
@@ -95,12 +98,19 @@ export default function SellerPublication({approval,firstPublicationPrice,active
         } catch { /* Reuse the in-memory key while this view is mounted. */ }
       }
     }
-    setBusy(true);setPublicationUnresolved(true);setError('');setPriceError(undefined);setAuthError(null);
+    setBusy(true);setPublicationUnresolved(true);setError('');setPriceError(undefined);setAuthError(null);setTermsRefusal(null);
     try {
       const publication=await publishListing(approval,identity.current,request.signal,signedPreparation?.id);
       if (!request.signal.aborted) {const saved={publication_available:state.publication_available,publication};setState(saved);flow?.published(saved);notifyCapabilitiesChanged();}
     } catch (failure) {
       if (request.signal.aborted) return;
+      const termsFailure=sellerTermsRefusal(failure);
+      if (termsFailure) {
+        // The Terms check runs before any publication write: the approved review stays saved and unpublished.
+        setPublicationUnresolved(false);
+        setTermsRefusal({kind:termsFailure,returnPath:flow?WORKSPACE_PUBLISH_RETURN:currentSellerTermsReturnPath()});
+        return;
+      }
       setAuthError(nativeAuthError(failure));
       if (amendment && sampleAmendmentErrorCode(failure) === "sample_amendment_disabled") onDisabled?.();
       const refusal=amendment ? sampleAmendmentLicenceRefusal(failure) : undefined;
@@ -145,6 +155,7 @@ export default function SellerPublication({approval,firstPublicationPrice,active
       </p>}
       {state.publication_available&&!busy&&!licenceRefusal&&(!rendered||stale||!licenseReady)&&<p role="status" className="text-sm text-amber-900">{stale?'Refresh the saved review and approve it again before publishing.':!licenseReady?(approval.license_selection&&!isCompleteLicenseSelection(approval.license_selection)?'Complete and save the licence choice in Choose a licence before publishing.':'Your legal identity and licence choice are not yet saved together. Return to Choose a licence before publishing.'):'Wait for the saved review to finish loading before publishing.'}</p>}
     </>}
+    {termsRefusal && !state?.publication && <SellerTermsRefusalNotice refusal={termsRefusal.kind} returnPath={termsRefusal.returnPath} onRetry={()=>void publish()} retryDisabled={busy||!active} className="text-sm text-red-800" />}
     {!!authError&&<NativeSellerAuth error={authError} />}
     {error && !authError && <p role="alert" className="text-sm text-red-800">{error}{priceError && priceReadOnly && <SellerListingPriceSupport/>}{canCorrectPrice && <> <DescribeListingAction/></>}{error===displayedLicenceRefusal&&<> <Link href="/support" className="underline">Contact support</Link> for help with this listing.</>}{error.startsWith('Your legal details need')&&<> <a className="underline" href={LEGAL_IDENTITY_SUPPORT_PATH}>Contact support</a></>}</p>}
     {!busy && <button type="button" disabled={!active} onClick={()=>flow?flow.refreshPublication():setRetry(value=>value+1)} className="block w-fit pt-2 text-sm text-indigo-700 underline">Refresh publication status</button>}
