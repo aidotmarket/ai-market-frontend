@@ -119,6 +119,8 @@ export const ListingAdmissionInput = createContext<{
   observeResource: (resource: Resource) => void;
   entry?: Entry;
   returnHold?: ReturnHold;
+  /** Fresh check that this exact entry text may still be shown here; republishes the withdrawal when it may not. */
+  entryCurrent?: (resource: Resource, question: string) => boolean;
 } | null>(null);
 export const ListingAdmissionResourceOwner = createContext<((resource: Resource) => () => void) | undefined>(undefined);
 export type ListingAdmissionProvider = {
@@ -129,6 +131,8 @@ export type ListingAdmissionProvider = {
   observeRoute: (pathname?: string | null) => void;
   observeResource: (resource: Resource) => void;
   bindResource?: (resource: Resource) => () => void;
+  /** This tab's own unsent entry text, for this resource and route, same owner, visible and still published. */
+  entryCurrent?: (resource: Resource, question: string) => boolean;
   dispose: () => void;
   /** Listing path this document sealed or restored with authorization. Survives later loss. Grants no authority. */
   engagedDestination?: () => string | undefined;
@@ -276,6 +280,10 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
   let outsideListing = false;
   const recoverSealed = Boolean(marketplaceOwner || returnAuthority);
   let dismissedReturn: ListingReturnJournal | undefined;
+  // Request id of a departure that was refused or ran out of replacements before sign-in started, and the
+  // canceled record whose notice the customer has since moved past (edit or new attempt). Display only.
+  let notStartedRequestId: string | undefined;
+  let notStartedNoticeCleared: ListingReturnJournal | undefined;
   // Latched only by a sealed admission or an authorized restore. Later loss keeps the history; it grants nothing.
   let engagedDestination: string | undefined;
   const monotonicNow = () => win!.performance.now();
@@ -573,6 +581,7 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
     } : win!.sessionStorage;
     const canceled = returnRecord?.phase === 'canceled' ? returnRecord : undefined;
     const currentCancellation = () => canceled && request === publication && returnRecord === canceled && journalPermitsReadback();
+    const notStarted = canceled && canceled.operation.requestId === notStartedRequestId ? canceled : undefined;
     const effectiveCutoff = (checkpointDeadline: number) => Number.isSafeInteger(checkpointDeadline)
       && checkpointDeadline > grant.startedAt ? Math.min(checkpointDeadline, deadline) : undefined;
     const qualifiedClock: QualifiedListingClock | undefined = qualifiedLowerBound && (checkpointDeadline => {
@@ -621,6 +630,8 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
           }
         },
         dismiss() { if (currentCancellation()) dismissedReturn = canceled; },
+        notStarted: () => Boolean(notStarted && currentCancellation() && notStartedNoticeCleared !== notStarted),
+        clearNotice() { if (notStarted) notStartedNoticeCleared = notStarted; },
       } : undefined,
       options: {
         scope: grant.scope,
@@ -952,7 +963,10 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
             expiresAt: Math.min(pendingRecord.expiresAt, deadline), operation: replacementOperation, phase: 'pending' } as const;
           if (!validListingReturnOperation(replacementOperation) || !saveReturn(expected, replacement)) {
             // Only the canceled reservation is recorded: reopen the document so the customer can start again.
-            if (returnRequest === controller && returnRecord === canceledRecord) void restoreAfterReturn(expected);
+            if (returnRequest === controller && returnRecord === canceledRecord) {
+              notStartedRequestId = canceledRecord.operation.requestId;
+              void restoreAfterReturn(expected);
+            }
             return;
           }
           pendingRecord = replacement;
@@ -975,7 +989,10 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
       finally {
         if (returnRequest === controller) {
           returnRequest = undefined;
-          if (refused) void cancelReturn(expected);
+          if (refused) {
+            notStartedRequestId = pendingRecord.operation.requestId;
+            void cancelReturn(expected);
+          }
         }
       }
     };
@@ -1482,6 +1499,14 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
     },
     snapshot: () => view,
     canEdit,
+    entryCurrent(resource, question) {
+      const shown = view.entry;
+      if (shown && shown === entry && shown.listingId === resource.listingId && shown.destination === resource.destination
+        && shown.question === question && origin && isVisible() && eligibleToStart(origin)) return true;
+      // Republish what may be shown now; a stale entry is withdrawn from every reader.
+      if (view.entry) publishEntry();
+      return false;
+    },
     observeRoute,
     observeResource,
     bindResource: marketplaceOwner?.bindResource,

@@ -229,6 +229,10 @@ export function ListingReturnBoundary({ adapter, initialAdmission, initialProvid
             launch.resumeAnonymousSelection = false;
           }
         },
+        notStarted: () => navigateReturn !== undefined && (initialAdmission.anonymousReturn?.notStarted?.() ?? false),
+        clearNotice() {
+          if (navigateReturn !== undefined) initialAdmission.anonymousReturn?.clearNotice?.();
+        },
       },
     } satisfies ListingAdmission;
   }, [adapter, admissionAtEntry, initialProvider, pathname, router]);
@@ -520,7 +524,8 @@ export function ListingReturnBoundary({ adapter, initialAdmission, initialProvid
   return <ListingSignupNavigation.Provider value={observeSignup}>
     <ListingAdmissionInput.Provider value={initialProvider && !admission && anonymousOwnerSettled
       ? { canEdit: initialProvider.canEdit, edit: initialProvider.edit,
-        observeResource: initialProvider.observeResource, entry: providerView.entry, returnHold: providerView.returnHold } : null}>
+        observeResource: initialProvider.observeResource, entry: providerView.entry, returnHold: providerView.returnHold,
+        entryCurrent: initialProvider.entryCurrent } : null}>
       <ListingAdmissionResourceOwner.Provider value={initialProvider?.bindResource}>
         <ListingContinuity.Provider value={admission}>
           <ListingConflictText.Provider value={admission || !conflictText || conflictText.destination !== pathname ? undefined

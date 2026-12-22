@@ -42,6 +42,10 @@ export type ListingAdmission = {
   anonymousReturn?: {
     selection: () => ListingReturnIntent | undefined;
     dismiss: () => void;
+    /** True while this restored cancellation came from a refused or exhausted sign-in departure, until cleared. */
+    notStarted?: () => boolean;
+    /** The customer moved past the notice (edited or tried again). Display only; grants and changes nothing else. */
+    clearNotice?: () => void;
   };
   recovery?: {
     matchesRevision: (revision: number) => boolean;

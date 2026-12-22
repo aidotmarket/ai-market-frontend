@@ -257,7 +257,9 @@ describe('qualified mounted Listing', () => {
     expect(question()).toBe('Question dispatched to seller');
     expect(screen.getByText(anonymousAllAIResources('en').listingRecovery.qaEndedWithDraft)).toBeTruthy();
     expect(screen.getByText(anonymousAllAIResources('en').listingRecovery.sellerUnconfirmed)).toBeTruthy();
-    expect(screen.queryByRole('button')).toBeNull();
+    // The only action is copying the customer's own visible text; nothing that sends, retries or links away.
+    expect(screen.getAllByRole('button').map(button => button.textContent))
+      .toEqual([anonymousAllAIResources('en').listingRecovery.copyOwnQuestion]);
     expect(screen.queryByRole('link')).toBeNull();
     await act(async () => acknowledge({ id: 'late-inquiry' }));
     expect(question()).toBe('Question dispatched to seller');
@@ -409,8 +411,10 @@ describe('qualified mounted Listing', () => {
     expect(question()).toBe(newerDraft);
     expect(Boolean(screen.queryByText(anonymousAllAIResources('en').listingRecovery.qaEndedWithDraft))).toBe(Boolean(newerDraft));
     expect(screen.queryByRole('list')).toBeNull();
-    expect(screen.queryByRole('button')).toBeNull();
-    expect(screen.queryByRole('link')).toBeNull();
+    // Own text visible: exactly one copy action. No text: exactly the link to the listing's public details.
+    expect(screen.queryAllByRole('button').map(button => button.textContent))
+      .toEqual(newerDraft ? [anonymousAllAIResources('en').listingRecovery.copyOwnQuestion] : []);
+    expect(screen.queryAllByRole('link').map(link => link.getAttribute('href'))).toEqual(newerDraft ? [] : ['#listing-details']);
     expect(sessionStorage.getItem(f.slot)).toBeNull();
     expect(conversations.createInquiry).toHaveBeenCalledTimes(1);
   });
