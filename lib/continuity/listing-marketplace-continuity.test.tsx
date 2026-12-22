@@ -4214,6 +4214,86 @@ describe('listing-marketplace-continuity return adapter, document owner and flag
       server.disposeAll();
     });
 
+    it('says sign-in did not start after the replacements run out, and clears that on the next edit', async () => {
+      const server = createServerHarness();
+      server.setHandoff({ accountId: buyerA, method: 'password' });
+      const { view } = await anonymousOriginal(server, 'nav-exhausted-notice');
+      for (let i = 0; i < 6; i++) {
+        server.injectFailure('/listing-continuity/return/prepare', async execute => {
+          const reply = await execute();
+          server.foreignAcquire();
+          return reply;
+        });
+      }
+      expect(screen.queryByText(copy.signInNotStarted)).toBeNull();
+      startSignIn();
+      await waitFor(() => expect(returnJournal().phase).toBe('canceled'));
+      await settle();
+      expect(router.push).not.toHaveBeenCalled();
+      await waitFor(() => expect(screen.getByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' }).readOnly).toBe(false));
+      // True here: nothing launched, the question is still shown, and the sign-in choice is offered again.
+      const notice = await screen.findByText(copy.signInNotStarted);
+      expect(notice.getAttribute('role')).toBe('status');
+      const group = screen.getByRole('group', { name: copy.sellerDraft });
+      expect(group.contains(notice)).toBe(true);
+      expect(within(group).getByText('Shared base text')).toBeTruthy();
+      expect(within(group).getByRole('button', { name: copy.sellerSignIn })).toBeTruthy();
+      expect(currentQuestion()).toBe('Shared base text');
+      editQuestion('Shared base text, edited after the notice');
+      expect(screen.queryByText(copy.signInNotStarted)).toBeNull();
+      // Clearing is remembered for this cancellation: a remount does not bring the notice back.
+      view.rerender(renderMarketplaceSurface(peekMarketplaceListingContinuity(document) ?? undefined, 'nav-exhausted-notice-again'));
+      await settle();
+      expect(screen.queryByText(copy.signInNotStarted)).toBeNull();
+      view.unmount();
+      server.disposeAll();
+    });
+
+    it('says sign-in did not start when the server refuses the navigation, and clears that on the next attempt', async () => {
+      const server = createServerHarness();
+      server.setHandoff({ accountId: buyerA, method: 'password' });
+      const { view } = await anonymousOriginal(server, 'nav-refused-notice');
+      server.injectFailure(LISTING_CHECKPOINT_NAVIGATION_PATH, 403);
+      startSignIn();
+      await waitFor(() => expect(returnJournal().phase).toBe('canceled'));
+      await settle();
+      expect(router.push).not.toHaveBeenCalled();
+      expect(await screen.findByText(copy.signInNotStarted)).toBeTruthy();
+      expect(currentQuestion()).toBe('Shared base text');
+      fireEvent.click(screen.getByRole('button', { name: copy.sellerSignIn }));
+      expect(screen.queryByText(copy.signInNotStarted)).toBeNull();
+      await settle();
+      expect(screen.queryByText(copy.signInNotStarted)).toBeNull();
+      view.unmount();
+      server.disposeAll();
+    });
+
+    it('does not say sign-in did not start after the customer canceled the departure themselves', async () => {
+      const server = createServerHarness();
+      server.setHandoff({ accountId: buyerA, method: 'password' });
+      const { view } = await anonymousOriginal(server, 'nav-own-cancel-notice');
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      let held = false;
+      server.injectFailure(LISTING_CHECKPOINT_NAVIGATION_PATH, async execute => {
+        held = true;
+        await gate;
+        return await execute();
+      });
+      startSignIn();
+      await waitFor(() => expect(held).toBe(true));
+      fireEvent.click(screen.getByRole('button', { name: copy.cancel }));
+      await waitFor(() => expect(returnJournal().phase).toBe('canceled'));
+      await act(async () => { release(); });
+      await settle();
+      await settle();
+      await waitFor(() => expect(screen.getByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' }).readOnly).toBe(false));
+      expect(screen.getByRole('button', { name: copy.sellerSignIn })).toBeTruthy();
+      expect(screen.queryByText(copy.signInNotStarted)).toBeNull();
+      view.unmount();
+      server.disposeAll();
+    });
+
     it('refuses and cancels a sign-in departure when the server holds another tab\'s edit', async () => {
       const server = createServerHarness();
       server.setHandoff({ accountId: buyerA, method: 'password' });
