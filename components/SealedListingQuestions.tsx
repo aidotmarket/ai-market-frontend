@@ -34,6 +34,8 @@ type View = {
   sellerError?: string;
   inquiryId?: string;
   signInNotStarted?: boolean;
+  /** Display only: why the server refused this interrupted turn. Never saved. */
+  turnNotice?: { ordinal: number; conflict: 'pending' | 'busy' };
 };
 
 /** The unsent draft shown after the private Q&A ended, held only for the bounded sample time. */
@@ -229,11 +231,12 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
     // A refused or exhausted sign-in departure brought the customer back here with the same choice offered.
     let signInNotStarted = Boolean(accountId === null && sellerChoice !== undefined && anonymousReturn?.notStarted?.());
     let heldDraft: ExpiredDraftHold | undefined;
+    let turnNotice: View['turnNotice'];
 
     function publish() {
       setView({ snapshot, writeFailed, unsavedTurn: Boolean(unsaved), sellerChoice,
         restoredQuestion, sellerPending: Boolean(sellerRequest), sellerUnconfirmed, sellerConflict, sellerError, inquiryId,
-        signInNotStarted: signInNotStarted && sellerChoice !== undefined });
+        signInNotStarted: signInNotStarted && sellerChoice !== undefined, turnNotice });
     }
 
     /** The customer edited or tried again: the sign-in notice no longer describes the current state. */
@@ -420,6 +423,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
     async function ask(questionLocale: AnonymousAllAILocale) {
       const wasWaiting = waitingForClock;
       if (abort || unsaved || !revalidate() || wasWaiting) return;
+      turnNotice = undefined;
       // A restored pending turn must stay ineligible if the stream or its
       // terminal checkpoint write was interrupted before privacy was known.
       const begun = accept({ type: 'begin-turn', protectUntilTerminal: true });
@@ -458,6 +462,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
         }
         if ('interrupted' in response) {
           privateReply = true;
+          if (response.turnConflict) turnNotice = { ordinal, conflict: response.turnConflict };
           complete();
           return;
         }
@@ -663,7 +668,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
   }, [admission, accountId, destination, hydrated, isAuthenticated, listingId, owner]);
 
   const { snapshot, draft, expired, writeFailed, unsavedTurn, sellerChoice, restoredQuestion, sellerPending, sellerUnconfirmed,
-    sellerConflict, sellerError, inquiryId, signInNotStarted } = admission?.qualifiedClock && !admission.recovery && !visible
+    sellerConflict, sellerError, inquiryId, signInNotStarted, turnNotice } = admission?.qualifiedClock && !admission.recovery && !visible
     ? { snapshot: null, expired: view.expired } : view;
   // This tab's own text after a reload in a two-tab conflict: read-only, never saved, shown only while visible.
   const heldQuestion = !snapshot && !admission && visible && held?.listingId === listingId && held.destination === destination
@@ -771,7 +776,8 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
                     <PublicListingLinks copy={copy} {...links} />
                   </>
                 : <p>{resources.safeOutcomes[result.outcome]}</p>)}
-              {result.kind === 'interrupted' && <p>{copy.turnInterrupted}</p>}
+              {result.kind === 'interrupted' && <p>{turnNotice?.ordinal !== ordinal ? copy.turnInterrupted
+                : turnNotice.conflict === 'pending' ? copy.turnStillAnswering : copy.turnBusy}</p>}
               {result.kind === 'failed' && <p>{resources.listingRecovery.retrievalUnavailable}</p>}
               {result.kind === 'pending' && !unsavedTurn && <p>{copy.checkingPublicInformation}</p>}
               {result.kind !== 'pending' && sellerButton(question, ordinal)}

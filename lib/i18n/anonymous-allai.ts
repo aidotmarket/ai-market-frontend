@@ -62,6 +62,8 @@ interface AnonymousAllAIResources {
     askAllAI: string;
     checkingPublicInformation: string;
     turnInterrupted: string;
+    turnStillAnswering: string;
+    turnBusy: string;
     useThisQuestion: string;
     openingQa: string;
     changeNotSaved: string;
@@ -153,6 +155,8 @@ export const ANONYMOUS_ALLAI_RESOURCES: Record<
       askAllAI: "Ask allAI",
       checkingPublicInformation: "Checking public information…",
       turnInterrupted: "allAI did not finish answering this question.",
+      turnStillAnswering: "allAI is still answering this question. Wait a moment, then ask it again.",
+      turnBusy: "allAI is answering another question for this listing. Wait a moment, then ask again.",
       useThisQuestion: "Use this question",
       openingQa: "Opening Listing Q&A…",
       changeNotSaved: "Your last change could not be saved.",
@@ -247,6 +251,8 @@ export const ANONYMOUS_ALLAI_RESOURCES: Record<
       askAllAI: "Preguntar a allAI",
       checkingPublicInformation: "Consultando la información pública…",
       turnInterrupted: "allAI no terminó de responder a esta pregunta.",
+      turnStillAnswering: "allAI todavía está respondiendo a esta pregunta. Espera un momento y vuelve a hacerla.",
+      turnBusy: "allAI está respondiendo a otra pregunta sobre este anuncio. Espera un momento y vuelve a intentarlo.",
       useThisQuestion: "Usar esta pregunta",
       openingQa: "Abriendo las preguntas sobre el anuncio…",
       changeNotSaved: "No se pudo guardar tu último cambio.",
@@ -341,6 +347,8 @@ export const ANONYMOUS_ALLAI_RESOURCES: Record<
       askAllAI: "询问 allAI",
       checkingPublicInformation: "正在查看公开信息…",
       turnInterrupted: "allAI 未能答完这个问题。",
+      turnStillAnswering: "allAI 仍在回答这个问题。请稍等片刻，然后再问一次。",
+      turnBusy: "allAI 正在回答关于此商品的另一个问题。请稍等片刻，然后重试。",
       useThisQuestion: "使用此问题",
       openingQa: "正在打开商品问答…",
       changeNotSaved: "未能保存你最近的更改。",
