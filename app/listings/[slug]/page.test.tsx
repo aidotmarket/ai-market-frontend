@@ -43,7 +43,7 @@ const renderRequestCache = new AsyncLocalStorage<Map<() => unknown, unknown>>();
 const buyButtonProps = vi.hoisted(() => vi.fn());
 const usdcRequestProps = vi.hoisted(() => vi.fn());
 const enterpriseRequestProps = vi.hoisted(() => vi.fn());
-const inquiry = vi.hoisted(() => ({showLink: false}));
+const inquiry = vi.hoisted(() => ({showLink: false, showEmptyStateLinks: false}));
 const composition = vi.hoisted(() => ({
   enabled: false,
   atAGlanceProps: vi.fn(),
@@ -108,9 +108,22 @@ vi.mock('@/components/BuyButton', () => ({
   },
 }));
 
-vi.mock('@/components/InquiryWidget', () => ({
-  default: ({sampleHref}: {sampleHref?: string}) => <div><h3>Ask a Question</h3>{inquiry.showLink && sampleHref && <a href={sampleHref}>View sample</a>}</div>,
-}));
+vi.mock('@/components/InquiryWidget', async () => {
+  // The real links the ended or unavailable Q&A state offers when there is no text to copy.
+  const {ListingDetailsLink, PublicListingLinks} = await import('@/components/ListingSellerQuestion');
+  const {anonymousAllAIResources} = await import('@/lib/i18n/anonymous-allai');
+  return {
+    default: ({sampleHref, schemaHref, documentationHref}: {sampleHref?: string; schemaHref?: '#listing-schema' | '#listing-key-fields';
+      documentationHref?: '#technical-documentation' | '#listing-documentation'}) => <div><h3>Ask a Question</h3>
+      {inquiry.showLink && sampleHref && <a href={sampleHref}>View sample</a>}
+      {inquiry.showEmptyStateLinks && <div data-qa-empty-state-links="">
+        <ListingDetailsLink copy={anonymousAllAIResources('en').listingRecovery} />
+        <PublicListingLinks copy={anonymousAllAIResources('en').listingRecovery} {...{schemaHref, documentationHref}}
+          sampleHref={sampleHref as '#listing-sample-files' | '#listing-sample-preview' | undefined} />
+      </div>}
+    </div>,
+  };
+});
 
 vi.mock('@/components/UsdcLargePurchaseRequest', () => ({
   default: (props: Record<string, unknown>) => {
@@ -1842,5 +1855,80 @@ describe('S1950 approved description display', () => {
     } as ListingDetail['approved_presentation']}));
     expect(container.querySelector('img')).toBeNull();
     expect(container.querySelector('.prose')?.textContent).toBe('Visible dataset description.');
+  });
+});
+
+describe('the public listing details link offered when listing Q&A has ended or is unavailable', () => {
+  const sampleFile = {index: 0, key_basename: 'sample.csv', size: 12, binding: 'manifest' as const, state: 'available' as const,
+    url: 'https://sample.example/sample.csv'};
+  const cases = (['columns', 'none'] as const).flatMap(schema => (['technical', 'pdf', 'none'] as const).flatMap(docs =>
+    (['files', 'none'] as const).flatMap(sample => (['plain', 'approved without display HTML'] as const)
+      .map(route => ({schema, docs, sample, route})))));
+
+  beforeEach(() => {
+    inquiry.showEmptyStateLinks = true;
+    fetchPublicListing.mockReset();
+    fetchListingVersions.mockReset();
+  });
+  afterEach(() => {
+    inquiry.showEmptyStateLinks = false;
+    fetchPublicListingDocuments.mockReset().mockResolvedValue([]);
+    document.body.innerHTML = '';
+  });
+
+  it.each(cases)('always has a target on the rendered page: schema $schema, documents $docs, sample $sample, $route',
+    async ({schema, docs, sample, route}) => {
+      const {createHash} = await import('node:crypto');
+      const rendered_html = '<html><body><h1>Approved listing</h1></body></html>';
+      const sample_files = sample === 'files' ? [sampleFile] : [];
+      const listing = makeListing({
+        schema_summary: schema === 'columns' ? {columns: ['region'], column_count: 1, sample_types: {region: 'string'}} : null,
+        row_count: schema === 'columns' ? 10 : null,
+        sample_files,
+        ...(route === 'approved without display HTML' && {approved_presentation: {
+          presentation_version: 'seller-listing-review-v2', rendered_html, sample_files,
+          render_hash: createHash('sha256').update(rendered_html).digest('hex'),
+        }}),
+      });
+      fetchPublicListingDocuments.mockResolvedValue(docs === 'none' ? [] : [documentFixture(docs === 'pdf' ? 'data_sheet_pdf' : 'technical_markdown')]);
+      document.body.innerHTML = await renderPage(listing);
+
+      const offered = document.querySelector('[data-qa-empty-state-links]')!;
+      const links = [...offered.querySelectorAll('a')];
+      const details = within(offered as HTMLElement).getByRole('link', {name: 'Read the public listing details'});
+      expect(links[0]).toBe(details);
+      expect(details.getAttribute('href')).toBe('#listing-details');
+      // The target is always rendered, focusable for the link, and offset below the sticky site header.
+      const target = document.getElementById('listing-details')!;
+      expect(target).not.toBeNull();
+      expect(document.querySelectorAll('#listing-details')).toHaveLength(1);
+      expect(target.getAttribute('tabindex')).toBe('-1');
+      expect(target.className.split(' ')).toContain('scroll-mt-24');
+      expect(target.textContent).toContain('Published');
+      // Present even when the approved presentation hides the title heading.
+      expect(target.querySelector('h1')?.textContent).toBe(route === 'plain' ? 'Test Dataset' : undefined);
+      // Every other offered link points at a section that exists, or is hidden while its section is absent.
+      for (const link of links.slice(1)) {
+        const id = link.getAttribute('href')!.slice(1);
+        if (document.getElementById(id) === null) expect(link.className.split(' ')).toContain('hidden');
+      }
+      if (schema === 'none' && docs === 'none' && sample === 'none') {
+        expect(links.filter(link => !link.className.split(' ').includes('hidden'))).toEqual([details]);
+      }
+    });
+
+  it('moves keyboard focus to the details when the link is followed', async () => {
+    fetchPublicListingDocuments.mockResolvedValue([]);
+    document.body.innerHTML = await renderPage(makeListing({schema_summary: null, row_count: null, sample_files: []}));
+    const {ListingDetailsLink} = await import('@/components/ListingSellerQuestion');
+    const {anonymousAllAIResources} = await import('@/lib/i18n/anonymous-allai');
+    const host = document.createElement('div');
+    document.body.append(host);
+    const {getByRole, unmount} = render(<ListingDetailsLink copy={anonymousAllAIResources('en').listingRecovery} />, {container: host});
+    const link = getByRole('link', {name: 'Read the public listing details'});
+    link.focus();
+    fireEvent.click(link);
+    expect(document.activeElement).toBe(document.getElementById('listing-details'));
+    unmount();
   });
 });
