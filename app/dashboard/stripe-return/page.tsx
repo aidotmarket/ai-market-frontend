@@ -1,7 +1,7 @@
 'use client';
 
 import { customerActionError } from '@/lib/customerMessages';
-import { useEffect, useState, useRef } from 'react';
+import { useCallback, useEffect, useState, useRef } from 'react';
 import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 import {
@@ -11,6 +11,9 @@ import {
   redirectToConnectOnboarding,
 } from '@/api/connect';
 import { useToast } from '@/components/Toast';
+import { needsInternationalPayout } from '@/lib/payoutCountry';
+import { useAuthStore } from '@/store/auth';
+import InternationalPayoutRequest from '../InternationalPayoutRequest';
 
 type ConnectStatus = {
   status?: string;
@@ -21,6 +24,7 @@ type ConnectStatus = {
     currently_due?: string[];
     pending_verification?: string[];
   };
+  payout_country?: unknown;
 };
 
 const REVIEWING_MESSAGE = 'Stripe is reviewing your details; this can take a few minutes.';
@@ -32,6 +36,10 @@ export default function StripeReturnPage() {
   const [status, setStatus] = useState<'loading' | 'success' | 'action' | 'reviewing' | 'timeout' | 'not_connected'>('loading');
   const [connecting, setConnecting] = useState(false);
   const [reviewingSuccess, setReviewingSuccess] = useState(false);
+  // Stripe finished, but cannot pay this seller's country from our US account.
+  const [countryBlocked, setCountryBlocked] = useState(false);
+  const userId = useAuthStore(state => state.user?.id ?? null);
+  const isOwner = useCallback(() => !!userId, [userId]);
   const [retryCount, setRetryCount] = useState(0);
   const statusRequestRef = useRef<ReturnType<typeof getConnectStatus> | null>(null);
   const connectingRef = useRef(false);
@@ -84,8 +92,11 @@ export default function StripeReturnPage() {
         }
         if (lastStatus?.details_submitted) {
           setReviewingSuccess(!lastStatus.charges_enabled || !lastStatus.payouts_enabled);
+          const blocked = needsInternationalPayout(lastStatus.payout_country);
+          setCountryBlocked(blocked);
           finish('success');
-          redirectTimer = setTimeout(() => router.push('/dashboard'), 3000);
+          // Stay here so the seller can read the international payout notice.
+          if (!blocked) redirectTimer = setTimeout(() => router.push('/dashboard'), 3000);
           return;
         }
         // Unsubmitted details alone are inconclusive while Stripe processes updates.
@@ -157,9 +168,19 @@ export default function StripeReturnPage() {
               </svg>
             </div>
             <h2 className="text-xl font-semibold text-gray-900 mb-2">Successfully Connected!</h2>
-            <p className="text-gray-500">
-              {reviewingSuccess ? REVIEWING_MESSAGE : 'Your Stripe account is ready. Redirecting to dashboard...'}
-            </p>
+            {(reviewingSuccess || !countryBlocked) && (
+              <p className="text-gray-500">
+                {reviewingSuccess ? REVIEWING_MESSAGE : 'Your Stripe account is ready. Redirecting to dashboard...'}
+              </p>
+            )}
+            {countryBlocked && (
+              <>
+                <InternationalPayoutRequest isOwner={isOwner} variant="notice" className="mt-4 text-left text-sm" />
+                <Link href="/dashboard" className="mt-4 block text-sm font-medium text-gray-500 hover:text-gray-700">
+                  Return to Dashboard
+                </Link>
+              </>
+            )}
           </>
         )}
 

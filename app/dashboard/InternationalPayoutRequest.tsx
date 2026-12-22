@@ -9,6 +9,12 @@ import type { TermsAcceptResponse } from '@/api/legal';
 import TermsAcceptanceForm from '@/components/legal/TermsAcceptanceForm';
 import { getTermsPartyContext } from '@/components/legal/termsContext';
 import { useAuthStore } from '@/store/auth';
+import {
+  needsInternationalPayout,
+  PAYOUT_COUNTRY_REQUEST,
+  payoutCountryNotice,
+  STRIPE_PAYOUT_COUNTRIES,
+} from '@/lib/payoutCountry';
 
 type RequestFlow =
   | { kind: 'idle' | 'checking' | 'identity-required' | 'submitting' | 'failed' }
@@ -22,7 +28,23 @@ function canRequestPayout(options: PayoutOptions) {
     !options.requests.some(request => request.status === 'pending');
 }
 
-export default function InternationalPayoutRequest({ isOwner }: { isOwner: () => boolean }) {
+// Shown only to the signed-in seller: never put this on buyer or public pages.
+function showCountryNotice(options: PayoutOptions | null, submittedStatus?: SellerPayoutRequestStatus) {
+  return !!options && options.seller_payout_method === 'connect' && needsInternationalPayout(options.payout_country) &&
+    submittedStatus !== 'pending' && !options.requests.some(request => request.status === 'pending');
+}
+
+const REQUEST_ANCHOR = 'international-payout-request';
+
+/**
+ * `setup`: the seller setup card, before and during Stripe setup.
+ * `notice`: elsewhere; renders only when Stripe cannot pay the seller's country.
+ */
+export default function InternationalPayoutRequest({ isOwner, variant = 'setup', className }: {
+  isOwner: () => boolean;
+  variant?: 'setup' | 'notice';
+  className?: string;
+}) {
   const user = useAuthStore(state => state.user);
   const context = getTermsPartyContext(user);
   const [options, setOptions] = useState<PayoutOptions | 'failed' | null>(null);
@@ -132,15 +154,48 @@ export default function InternationalPayoutRequest({ isOwner }: { isOwner: () =>
   const signal = lifetime.current?.signal;
   const canReload = signal && (options === 'failed' || (options !== null && flow.kind === 'retryable'));
 
-  if (!enabled && options !== 'failed' && !submittedStatus && flow.kind !== 'failed' && flow.kind !== 'retryable') return null;
+  const countryNotice = showCountryNotice(payoutOptions, submittedStatus);
+  const requestDetails = enabled || options === 'failed' || !!submittedStatus || flow.kind === 'failed' || flow.kind === 'retryable';
+  const requestLink = eligible && context && (flow.kind === 'idle' || flow.kind === 'failed');
+
+  if (variant === 'notice' && !countryNotice && !submittedStatus && flow.kind === 'idle') return null;
+
+  const notice = countryNotice && (
+    <p className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-amber-900">
+      {payoutCountryNotice(payoutOptions?.payout_country)}{' '}
+      {enabled
+        ? PAYOUT_COUNTRY_REQUEST
+        : <>Contact <a href="mailto:support@ai.market" className="underline">support@ai.market</a> and we will help you.</>}
+    </p>
+  );
+  const countriesLine = variant === 'setup' && !countryNotice && (
+    <p className="text-gray-600">
+      {STRIPE_PAYOUT_COUNTRIES} If your business is registered elsewhere,{' '}
+      {requestLink
+        ? <a href={`#${REQUEST_ANCHOR}`} className="text-indigo-700 underline">request an international payout</a>
+        : 'request an international payout'}{' '}
+      instead.
+    </p>
+  );
+
+  const Frame = variant === 'notice' ? 'section' : 'div';
+  const frame = {
+    'aria-label': variant === 'notice' ? 'International payout' : undefined,
+    className: ['space-y-2', className].filter(Boolean).join(' '),
+  };
+  if (!requestDetails) {
+    return notice || countriesLine ? <Frame {...frame}>{countriesLine}{notice}</Frame> : null;
+  }
 
   return (
-    <div className="space-y-2">
+    <Frame {...frame}>
+      {countriesLine}
+      {notice}
       {enabled && <p className="text-gray-600">International payout is for sellers Stripe can&apos;t pay. It is paid in USDC on Solana, with a 30-day hold.</p>}
       {options === 'failed' && <p role="status" className="text-gray-600">Couldn&apos;t load international payout options.</p>}
       {status && (enabled || submittedStatus) && <p role="status" className="text-gray-900">International payout request status <strong>{status}</strong></p>}
-      {eligible && context && (flow.kind === 'idle' || flow.kind === 'failed') && (
-        <button type="button" onClick={startRequest} className="min-h-11 rounded-lg border border-indigo-300 px-4 font-medium text-indigo-700 hover:bg-indigo-50">
+      {requestLink && (
+        <button id={REQUEST_ANCHOR} type="button" onClick={startRequest} className="min-h-11 rounded-lg border border-indigo-300 px-4 font-medium text-indigo-700 hover:bg-indigo-50">
           Request international payout
         </button>
       )}
@@ -171,6 +226,6 @@ export default function InternationalPayoutRequest({ isOwner }: { isOwner: () =>
           Reload payout options
         </button>
       )}
-    </div>
+    </Frame>
   );
 }
