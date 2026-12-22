@@ -8,7 +8,7 @@ vi.mock('./client', () => ({
   api: { get: apiGet, post: apiPost, patch: apiPatch },
 }));
 
-const { createDraftListing, getMarketplaceCategoryFacets, getListingOwnership, getMyListings, getListingAccessWindow, updateListingAccessWindow, searchListings } = await import('./listings');
+const { createDraftListing, getMarketplaceCategoryFacets, getListingOwnership, getMyListings, getListingAccessWindow, updateListingAccessWindow, listListingsPage, searchListings } = await import('./listings');
 
 it.each([
   { suggested_query: 'climate data' },
@@ -24,6 +24,27 @@ it.each([
   expect(apiGet).toHaveBeenLastCalledWith('/search/listings', expect.objectContaining({
     params: { q: 'climte data', offset: 0 },
   }));
+});
+
+it.each(['browse', 'search'])('shares a %s cooldown across pages and isolates sort and format', async route => {
+  apiGet.mockReset().mockResolvedValue({
+    data: route === 'browse' ? { items: [], total: 0, facets: {} } : { results: [], total: 0, facets: {} },
+  });
+  apiGet.mockRejectedValueOnce({
+    isAxiosError: true, response: { status: 429, headers: { 'retry-after': '30' }, data: {} },
+  });
+  const read = (sort: 'newest' | 'price-asc', format: string, cursor?: string) => {
+    const filters = { category: 'cooldown-fixture', sort, data_type: format, pagination: 'cursor_v2' as const };
+    return route === 'browse'
+      ? listListingsPage({ ...filters, ...(cursor ? { cursor } : { skip: 0 }) })
+      : searchListings('cooldown fixture', { ...filters, ...(cursor ? { cursor } : { offset: 0 }) });
+  };
+  await expect(read('newest', 'csv', 'v2.later')).rejects.toThrow('Too many searches');
+  await expect(read('newest', 'csv')).rejects.toThrow('Too many searches');
+  expect(apiGet).toHaveBeenCalledTimes(1);
+  await expect(read('price-asc', 'csv')).resolves.toMatchObject({ total: 0 });
+  await expect(read('newest', 'parquet')).resolves.toMatchObject({ total: 0 });
+  expect(apiGet).toHaveBeenCalledTimes(3);
 });
 
 it('keeps owner GET authority state separate from the original PATCH response',async()=>{

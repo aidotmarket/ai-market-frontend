@@ -24,7 +24,7 @@ const staticPages = [
 }));
 const listingPage = {
   url: 'https://ai.market/listings/test-listing',
-  lastModified: new Date('2026-06-01T00:00:00Z'),
+  lastModified: new Date('2026-06-02T00:00:00Z'),
   changeFrequency: 'weekly',
   priority: 0.8,
 };
@@ -95,14 +95,40 @@ describe('sitemap', () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
-  it('does not fetch when API_URL is missing', async () => {
+  it('does not fetch when both API_URL and NEXT_PUBLIC_API_URL are missing', async () => {
     vi.stubEnv('API_URL', undefined);
+    vi.stubEnv('NEXT_PUBLIC_API_URL', undefined);
     const fetchMock = vi.fn();
     vi.stubGlobal('fetch', fetchMock);
     const { default: sitemap } = await import('./sitemap');
 
     expect(await sitemap()).toEqual(staticPages);
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('falls back to NEXT_PUBLIC_API_URL and omits lastModified when published_at is null (J7-01)', async () => {
+    vi.stubEnv('API_URL', undefined);
+    vi.stubEnv('NEXT_PUBLIC_API_URL', 'https://api.example.test');
+    const fetchMock = vi.fn((url: string) => ({
+      ok: true,
+      json: async () => ({
+        entries: url === listingUrl
+          ? [{ slug: 'authority-listing', published_at: null }]
+          : [],
+      }),
+    }));
+    vi.stubGlobal('fetch', fetchMock);
+    const { default: sitemap, dynamic } = await import('./sitemap');
+
+    expect(dynamic).toBe('force-dynamic');
+    const result = await sitemap();
+    const entry = result.find((item) => item.url === 'https://ai.market/listings/authority-listing');
+    expect(entry).toEqual({
+      url: 'https://ai.market/listings/authority-listing',
+      changeFrequency: 'weekly',
+      priority: 0.8,
+    });
+    expect(entry).not.toHaveProperty('lastModified');
   });
 
   it('starts both feeds before either settles and keeps output order when requests finish first', async () => {
@@ -134,7 +160,7 @@ describe('sitemap', () => {
     const { default: sitemap } = await import('./sitemap');
 
     expect(await sitemap()).toEqual([...staticPages, {
-      ...requestPage, lastModified: listingPage.lastModified,
+      ...requestPage, lastModified: new Date('2026-06-01T00:00:00Z'),
     }]);
   });
 
@@ -160,7 +186,11 @@ describe('sitemap', () => {
     const { default: sitemap } = await import('./sitemap');
 
     const entries = await sitemap();
-    expect(entries).toEqual([...staticPages, listingPage, requestPage]);
+    expect(entries).toEqual([
+      ...staticPages,
+      { ...listingPage, lastModified: new Date('2026-06-01T00:00:00Z') },
+      requestPage,
+    ]);
     const urls = entries.map((entry) => entry.url);
     const retiredRoutes = [
       `https://ai.market/${['aim', 'federate'].join('-')}`,

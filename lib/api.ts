@@ -1,7 +1,7 @@
 import {ListingUnavailable, listingHttpStatus} from './listing-http-status';
 import {requestPublicListing, syntheticListingFetchOptions} from './public-listing-read';
 import {verifyCurrentListing} from './publicPresentation';
-import { DATA_FULFILLMENT_TYPES } from './marketplaceListings';
+import { DATA_FULFILLMENT_TYPES, type CatalogSort } from './marketplaceListings';
 import type { FulfillmentType, ListingPublicListResponse } from '@/types';
 import type {ListingDocument} from '@/types/listingDocuments';
 import type {PublicSampleFile} from '@/app/listings/[slug]/SampleFiles';
@@ -35,6 +35,7 @@ export type ShareMetadataFetchResult =
   | { status: 'error' };
 
 export type PaginatedListings = ListingPublicListResponse;
+export type PublicListingSort = CatalogSort | 'price_asc' | 'price_desc';
 
 export async function requestUsdcPayment(listingId: string, slug: string, title: string, amount: number): Promise<void> {
   const { api } = await import('@/api/client');
@@ -92,7 +93,7 @@ export async function fetchPublicListings(params?: {
   page?: number;
   per_page?: number;
   category?: string;
-  sort?: string;
+  sort?: PublicListingSort;
   fulfillmentTypes?: readonly FulfillmentType[];
   signal?: AbortSignal;
 }): Promise<PaginatedListings | null> {

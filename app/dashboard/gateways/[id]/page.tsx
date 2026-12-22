@@ -17,21 +17,28 @@ import { acknowledgeGatewayIdentity, describeGatewayFile, gatewayChecklistReques
 import { blockerMessage, dateLabel, DESCRIPTION_CONFIRMATION, GATEWAY_REMOVAL_EFFECT, doorCheckWaitMessage, doorFailure, fileSizeLabel, fileStatusLabel, fileTypeLabel, gatewaySummary } from '@/components/gateways/presentation';
 import { gatewayListingMetadata, isTableMember } from '@/components/gateways/fileMetadata';
 import type { GatewayFile, GatewayMessageType, ReceivedMessage, SellerGateway } from '@/types/sellerGateway';
+import SellerTermsRefusalNotice from '@/components/legal/SellerTermsRefusalNotice';
+import { discardTermsReturnStash, SELLER_TERMS_COPY, sellerTermsRefusal, stashForTermsReturn, takeTermsReturnStash, type SellerTermsRefusal } from '@/lib/seller-terms-refusal';
 
 const MESSAGE_TYPES: GatewayMessageType[] = ['hello', 'inventory', 'description', 'receipt', 'canary_result', 'offer_ack', 'prepare_ack', 'revocation_ack', 'error'];
 const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
-function listingFailure(cause: unknown): { message: string; terms: boolean } {
-  const record = (value: unknown): Record<string, unknown> | null =>
-    value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;
-  const response = record(record(cause)?.response);
-  const data = record(response?.data);
-  const detail = data?.detail;
-  const detailObject = record(detail);
-  const error = record(data?.error);
-  const rawCode = detailObject?.code ?? detailObject?.error ?? error?.code;
-  const terms = rawCode === 'TERMS_ACCEPTANCE_REQUIRED';
-  return { message: terms ? 'Review and accept the seller terms before creating a draft.' : 'We could not save the draft. Check your file selection and try again.', terms };
+type ListingError = { message: string; terms?: SellerTermsRefusal; price?: boolean };
+
+function listingFailure(cause: unknown): ListingError {
+  const terms = sellerTermsRefusal(cause);
+  if (terms) return { message: terms === 'acceptance_required' ? SELLER_TERMS_COPY.draftAcceptanceRequired : SELLER_TERMS_COPY.draftCheckUnavailable, terms };
+  return { message: 'We could not save the draft. Check your file selection and try again.' };
+}
+
+// The draft form is unsaved until the draft exists, so it survives the Terms round trip here.
+type GatewayDraftInput = { title: string; description: string; price: string; fileIds: string[] };
+const termsDraftKey = (account: string, gatewayId: string) => `seller-terms-gateway-draft:${account}:${gatewayId}`;
+function gatewayDraftInput(value: unknown): GatewayDraftInput | null {
+  const input = value !== null && typeof value === 'object' ? value as Record<string, unknown> : null;
+  return input && typeof input.title === 'string' && typeof input.description === 'string' && typeof input.price === 'string'
+    && Array.isArray(input.fileIds) && input.fileIds.every(fileId => typeof fileId === 'string')
+    ? { title: input.title, description: input.description, price: input.price, fileIds: input.fileIds as string[] } : null;
 }
 
 export default function GatewayPage() {
@@ -48,6 +55,10 @@ function GatewayDetail({ id }: { id: string }) {
   const locale = useAllAILocale();
   const priceCopy = publicListingPriceCopy[locale];
   const router = useRouter();
+  const account = useAuthStore(state => state.user?.id);
+  // Read at load time without restarting the load when the store re-renders.
+  const accountRef = useRef(account);
+  accountRef.current = account;
   const onboardingEnabled = useGatewayOnboardingExposure(id);
   const [exposureLost, setExposureLost] = useState(false);
   const [checklistRefresh, setChecklistRefresh] = useState(0);
@@ -70,6 +81,8 @@ function GatewayDetail({ id }: { id: string }) {
   const [ackChecked, setAckChecked] = useState(false);
   const [identityActionRequired, setIdentityActionRequired] = useState(false);
   const ackInFlight = useRef(false);
+  // The key of draft input stored on a Terms refusal, so later edits replace it.
+  const keptDraftKey = useRef<string | null>(null);
   const [confirmRevoke, setConfirmRevoke] = useState(false);
   const [openOrders, setOpenOrders] = useState<number | null>(null);
   const [confirmFile, setConfirmFile] = useState<GatewayFile | null>(null);
@@ -83,9 +96,11 @@ function GatewayDetail({ id }: { id: string }) {
   const [listingPrice, setListingPrice] = useState('');
   const cents = listingPriceCents(listingPrice);
   const admissibleDraftPrice = cents !== undefined && !belowListingStorageMinimum(cents);
-  const [listingError, setListingError] = useState<{ message: string; terms: boolean; price?: boolean } | null>(null);
+  const [listingError, setListingError] = useState<ListingError | null>(null);
   const [creatingListing, setCreatingListing] = useState(false);
   const [draftListingId, setDraftListingId] = useState<string | null>(null);
+  // Restored selections that were not in the first page of files on return.
+  const [filesNotRestored, setFilesNotRestored] = useState(false);
   const alive = useRef(true);
   const currentId = useRef(id);
   // A fresh read owns its rows, cursor, error and in-flight pagination.
@@ -172,7 +187,7 @@ function GatewayDetail({ id }: { id: string }) {
     setState('loading'); setGateway(null); setFiles([]); setFileCursor(null); setMessages([]); setMessageCursor(null);
     setName(''); setDoorUrl(''); setMessageType(''); setError(null); setDoorError(null); setFileError(null);
     setAckChecked(false); setConfirmRevoke(false); setOpenOrders(null); setConfirmFile(null);
-    setSelectedFileIds([]); setShowListingForm(false); setListingTitle(''); setListingDescription(''); setListingPrice(''); setListingError(null); setCreatingListing(false); setDraftListingId(null);
+    setSelectedFileIds([]); setShowListingForm(false); setListingTitle(''); setListingDescription(''); setListingPrice(''); setListingError(null); setCreatingListing(false); setDraftListingId(null); setFilesNotRestored(false);
     fileRetryDelay.current.clear();
     async function load() {
       try {
@@ -187,6 +202,16 @@ function GatewayDetail({ id }: { id: string }) {
         if (cancelled || !isCurrent(id)) return;
         setGateway(item); setName(item.name); setDoorUrl(item.door_url ?? '');
         setFiles(filePage.files); setFileCursor(filePage.next_cursor); setState('ready');
+        const owner = accountRef.current;
+        const returned = owner ? gatewayDraftInput(takeTermsReturnStash(termsDraftKey(owner, id))) : null;
+        if (returned) {
+          const loaded = new Set(filePage.files.filter(file => file.offerable).map(file => file.file_id));
+          setListingTitle(returned.title); setListingDescription(returned.description); setListingPrice(returned.price);
+          const restored = returned.fileIds.filter(fileId => loaded.has(fileId));
+          setSelectedFileIds(restored);
+          setFilesNotRestored(restored.length < returned.fileIds.length);
+          setShowListingForm(true);
+        }
         if (item.door_check.state === 'pending') pollDoor();
         await loadMessages();
       } catch (cause) {
@@ -325,39 +350,59 @@ function GatewayDetail({ id }: { id: string }) {
     }
   }
 
+  // Input kept for the Terms return is replaced by the seller's latest edit, so it comes back as last entered.
+  function keepEditedTermsInput(change: Partial<GatewayDraftInput>) {
+    const kept = account ? termsDraftKey(account, id) : null;
+    if (!kept || keptDraftKey.current !== kept) return;
+    stashForTermsReturn(kept, { title: listingTitle, description: listingDescription, price: listingPrice, fileIds: selectedFileIds, ...change } satisfies GatewayDraftInput);
+  }
+
   async function createListing(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    await submitListing();
+  }
+
+  async function submitListing() {
     if (creatingListing || gateway?.status === 'revoked') return;
     const selectedFiles = selectedFileIds.map(fileId => files.find(file => file.file_id === fileId)).filter((file): file is GatewayFile => !!file && file.offerable);
     const title = listingTitle.trim();
     const description = listingDescription.trim();
     if (cents === undefined) {
-      setListingError({ message: floorEnabled ? priceCopy.amountFormat : priceCopy.legacyAmountFormat, terms: false, price: true });
+      setListingError({ message: floorEnabled ? priceCopy.amountFormat : priceCopy.legacyAmountFormat, price: true });
       return;
     }
     if (floorEnabled && !admissibleDraftPrice) {
-      setListingError({ message: priceCopy.gatewayDraftPrice, terms: false, price: true });
+      setListingError({ message: priceCopy.gatewayDraftPrice, price: true });
       return;
     }
     if (selectedFiles.length < 1 || selectedFiles.length > 200 || title.length < 3 || title.length > 255 || description.length < 10 || !admissibleDraftPrice) {
-      setListingError({ message: 'Select 1 to 200 files that are ready to list. Enter a title of 3–255 characters, a description of at least 10 characters, and a price of $0 or at least $25.', terms: false });
+      setListingError({ message: 'Select 1 to 200 files that are ready to list. Enter a title of 3–255 characters, a description of at least 10 characters, and a price of $0 or at least $25.' });
       return;
     }
     const requestId = id;
-    setCreatingListing(true); setListingError(null);
+    // A Terms notice stays mounted, its retry disabled, until this attempt settles, so focus is kept.
+    setCreatingListing(true); setListingError(current => current?.terms ? current : null);
     try {
+      const created = !draftListingId;
       const listingId = draftListingId ?? (await createDraftListing({
         title, description, price: cents / 100, model_provider: 'anthropic', listing_type: 'raw',
         ...gatewayListingMetadata(selectedFiles),
       })).id;
+      if (created && account) { discardTermsReturnStash(termsDraftKey(account, requestId)); keptDraftKey.current = null; }
       if (!isCurrent(requestId)) return;
+      setListingError(null); setFilesNotRestored(false);
       setDraftListingId(listingId);
       await saveGatewayListingSource(listingId, { type: 'gateway', gateway_id: requestId, file_ids: selectedFiles.map(file => file.file_id) });
       if (isCurrent(requestId)) router.push(`/dashboard/listings/${encodeURIComponent(listingId)}/edit`);
     } catch (cause) {
       if (!isCurrent(requestId)) return;
       const refusal = publicPriceRefusal(cause, priceCopy);
-      setListingError(refusal ? {message: refusal, terms: false, price: true} : listingFailure(cause));
+      const failure = refusal ? {message: refusal, price: true} : listingFailure(cause);
+      if (failure.terms === 'acceptance_required' && account && !draftListingId) {
+        keptDraftKey.current = termsDraftKey(account, requestId);
+        stashForTermsReturn(keptDraftKey.current, { title: listingTitle, description: listingDescription, price: listingPrice, fileIds: selectedFileIds } satisfies GatewayDraftInput);
+      }
+      setListingError(failure);
     } finally { if (isCurrent(requestId)) setCreatingListing(false); }
   }
 
@@ -425,7 +470,10 @@ function GatewayDetail({ id }: { id: string }) {
         <p>{fileStatusLabel(file)}</p>
         {file.present && file.description.state !== 'described' && file.description.state !== 'requested' && gateway.status !== 'revoked' &&
           <button type="button" onClick={() => setConfirmFile(file)} className="text-indigo-700 underline">{file.description.state === 'stale' ? 'Describe again' : 'Describe'}</button>}
-        {gateway.status !== 'revoked' && <label className="ml-2 inline-flex gap-1"><input type="checkbox" aria-label={`Select ${file.display_name}`} checked={selectedFileIds.includes(file.file_id)} disabled={!file.offerable || creatingListing || !!draftListingId} onChange={event => setSelectedFileIds(current => event.target.checked ? [...current, file.file_id] : current.filter(fileId => fileId !== file.file_id))} /> Select</label>}
+        {gateway.status !== 'revoked' && <label className="ml-2 inline-flex gap-1"><input type="checkbox" aria-label={`Select ${file.display_name}`} checked={selectedFileIds.includes(file.file_id)} disabled={!file.offerable || creatingListing || !!draftListingId} onChange={event => {
+          const fileIds = event.target.checked ? [...selectedFileIds, file.file_id] : selectedFileIds.filter(fileId => fileId !== file.file_id);
+          keepEditedTermsInput({ fileIds }); setSelectedFileIds(fileIds);
+        }} /> Select</label>}
         {file.description.state === 'described' && <details>
           <summary>Show file details</summary>
           {isTableMember(file) && <><p>Rows: {file.description.row_count.toLocaleString()}</p>
@@ -440,9 +488,10 @@ function GatewayDetail({ id }: { id: string }) {
       {gateway.status !== 'revoked' && selectedFileIds.length > 0 && !showListingForm && <button type="button" className="rounded border px-3 py-2" onClick={() => setShowListingForm(true)}>Create listing</button>}
       {gateway.status !== 'revoked' && showListingForm && <form onSubmit={createListing} className="space-y-3 rounded border p-4">
         <h3 className="font-semibold">Create listing</h3>
-        <label className="block">Title <input className="block w-full rounded border p-2" required minLength={3} maxLength={255} disabled={!!draftListingId} value={listingTitle} onChange={event => setListingTitle(event.target.value)} /></label>
-        <label className="block">Description <textarea className="block w-full rounded border p-2" required minLength={10} disabled={!!draftListingId} value={listingDescription} onChange={event => setListingDescription(event.target.value)} /></label>
+        <label className="block">Title <input className="block w-full rounded border p-2" required minLength={3} maxLength={255} disabled={!!draftListingId} value={listingTitle} onChange={event => { keepEditedTermsInput({ title: event.target.value }); setListingTitle(event.target.value); }} /></label>
+        <label className="block">Description <textarea className="block w-full rounded border p-2" required minLength={10} disabled={!!draftListingId} value={listingDescription} onChange={event => { keepEditedTermsInput({ description: event.target.value }); setListingDescription(event.target.value); }} /></label>
         <label className="block">Price {floorEnabled && "(USD)"} <input className="block w-full rounded border p-2" type="text" inputMode="decimal" required disabled={!!draftListingId} value={listingPrice} aria-invalid={listingError?.price || undefined} aria-describedby={listingError?.price ? 'gateway-listing-error' : undefined} onChange={event => {
+          keepEditedTermsInput({ price: event.target.value });
           setListingPrice(event.target.value);
           if (listingError?.price) setListingError(null);
         }} /></label>
@@ -451,7 +500,11 @@ function GatewayDetail({ id }: { id: string }) {
             ? (belowPublicListingFloor(listingPrice) ? priceCopy.draft : priceCopy.changes)
             : priceCopy.gatewayDraftPrice
           : 'Enter $0 for a free listing, or set a price of at least $25.'}</p>
-        {listingError && <p id="gateway-listing-error" role="alert" className="text-red-700">{listingError.message}{listingError.terms && <> <Link href={`/legal/terms/accept?context=seller&redirect=${encodeURIComponent(`/dashboard/gateways/${encodeURIComponent(id)}`)}`} className="underline">Review terms</Link></>}</p>}
+        {filesNotRestored && <p role="status" className="text-amber-900">{SELLER_TERMS_COPY.draftFilesNotRestored}</p>}
+        {listingError && (listingError.terms
+          ? <SellerTermsRefusalNotice refusal={listingError.terms} message={listingError.message} returnPath={`/dashboard/gateways/${encodeURIComponent(id)}`}
+            onRetry={() => void submitListing()} retryDisabled={creatingListing} className="text-red-700" />
+          : <p id="gateway-listing-error" role="alert" className="text-red-700">{listingError.message}</p>)}
         {draftListingId && <p>Draft created. <Link href={`/dashboard/listings/${encodeURIComponent(draftListingId)}/edit`} className="text-indigo-700 underline">Open draft</Link> to change its details or source.</p>}
         <button type="submit" disabled={creatingListing} className="rounded bg-indigo-700 px-3 py-2 text-white disabled:opacity-50">{creatingListing ? 'Creating…' : 'Create draft'}</button>
       </form>}

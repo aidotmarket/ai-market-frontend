@@ -6,6 +6,7 @@ import { useSearchParams } from 'next/navigation';
 import { verifyEmail } from '@/api/auth';
 import { getConnectorStatus } from '@/api/connector-oauth';
 import { connectorRequestPath, initiateConnectorContinuation, readConnectorContinuation } from '@/lib/aim-data-continuation';
+import { clearListingPasswordTwoFactorReturn } from '@/lib/continuity/listing-password-auth';
 
 function VerifyEmailInner() {
   const params = useSearchParams();
@@ -15,6 +16,7 @@ function VerifyEmailInner() {
   const [continuation, setContinuation] = useState('');
 
   useEffect(() => {
+    clearListingPasswordTwoFactorReturn();
     if (!token) {
       setState('error');
       setMessage('This link is incomplete. Open the latest email from us, or request a new one from the sign-in page.');

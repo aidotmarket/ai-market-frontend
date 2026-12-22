@@ -11,9 +11,13 @@ const api = vi.hoisted(() => ({ listListings: vi.fn(), searchListings: vi.fn() }
 vi.mock('@tanstack/react-query', () => query);
 vi.mock('@/api/listings', () => api);
 
-beforeEach(() => { query.useQueryClient.mockReturnValue({ cancelQueries: vi.fn().mockResolvedValue(undefined), refetchQueries: vi.fn().mockResolvedValue(undefined) }); });
+beforeEach(() => {
+  vi.stubEnv('NEXT_PUBLIC_CATALOG_CURATION_V2', 'false');
+  query.useQueryClient.mockReturnValue({ cancelQueries: vi.fn().mockResolvedValue(undefined), refetchQueries: vi.fn().mockResolvedValue(undefined) });
+});
 afterEach(() => {
   cleanup();
+  vi.unstubAllEnvs();
   vi.restoreAllMocks();
   vi.useRealTimers();
   vi.resetAllMocks();

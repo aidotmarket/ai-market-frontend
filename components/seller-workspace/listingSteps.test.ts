@@ -1,5 +1,5 @@
 import {afterEach,describe,it,expect,vi} from 'vitest';
-import {listingSteps,PRICE_REASON} from './listingSteps';
+import {listingSteps} from './listingSteps';
 import {createStandardSelection} from '@/api/listingLicenses';
 import type {SellerWorkspaceConnection} from '@/api/sellerWorkspace';
 import type {ListingReview} from '@/api/sellerListingReview';
@@ -19,8 +19,6 @@ describe('guided listing saved progress',()=>{
  });
  it('distinguishes work available to do from blocked dependencies',()=>{const steps=listingSteps({...base,connections:[],source:null,draft:null});expect(steps[2].state).toBe('to do');expect(steps[1].state).toBe('blocked');});
  it('skips licence choice when off',()=>{expect(listingSteps({...base,licensesEnabled:false,draft:null})[2].state).toBe('skipped');});
- it.each(['0','25','25.00','999999.99','00025.01'])('accepts backend admissible price %s',price=>{expect(step4({price}).state).toBe('done');});
- it.each(['','24.99','-1','1000000','25.001','1e2','NaN'])('refuses backend invalid price %s',price=>{expect(step4({price}).reason).toBe(PRICE_REASON);});
  it('requires a title and description',()=>{expect(step4({title:' '}).reason).toContain('Add a title');expect(step4({description:''}).reason).toContain('Add a description');});
  it('requires a category slug and at least one comma-separated tag',()=>{expect(step4({category:'Financial Data'}).reason).toContain('Choose a category from the list');expect(step4({tags:' , , '}).reason).toContain('Add at least one tag');});
  it('requires the exact saved source stamp after change or manual editing',()=>{expect(step4({description_source_version:1}).state).not.toBe('done');expect(step4({description_source_version:null as never}).state).not.toBe('done');});
@@ -32,6 +30,29 @@ describe('guided listing saved progress',()=>{
  it('rejects a replaced connection even before the source is reloaded',()=>{expect(listingSteps({...base,connections:[{id:'c',version:2,status:'verified'} as SellerWorkspaceConnection]})[1].state).not.toBe('done');});
 });
 
+describe.each([
+  {
+    flag: 'false',
+    reason: 'Enter $0 for a free listing or $25 to $999,999.99 for a paid listing. Use a dot or comma for up to two decimal places and omit thousands separators.',
+  },
+  {
+    flag: 'true',
+    reason: 'Enter 0 or US$25 to US$999,999.99 for this private draft. Use a dot or comma for up to two decimal places and omit thousands separators.',
+  },
+])('private draft prices with the public floor flag set to $flag', ({flag, reason}) => {
+  it.each(['0', '25', '25.00', '249.99', '250', '999999.99', '00025.01'])('accepts private draft price %s', price => {
+    vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', flag);
+    expect(step4({price}).state).toBe('done');
+  });
+
+  it.each(['', '24.99', '-1', '1000000', '25.001', '1e2', 'NaN'])('refuses private draft price %s with exact guidance', price => {
+    vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', flag);
+    const step = step4({price});
+    expect(step.state).toBe('current');
+    expect(step.reason).toBe(reason);
+  });
+});
+
 it('keeps draft and review progress while gating first publication at the public floor', () => {
   vi.stubEnv('NEXT_PUBLIC_PUBLIC_LISTING_FLOOR_ENABLED', 'true');
   const steps = (price: string, baseVersion?: string, publication?: PublicationReceipt) => listingSteps({
@@ -41,7 +62,8 @@ it('keeps draft and review progress while gating first publication at the public
   const pending = steps('249.99');
   expect(pending[3].state).toBe('done');
   expect(pending[4].state).toBe('done');
-  expect(pending[5]).toMatchObject({state: 'blocked', reason: expect.stringContaining('US$250')});
+  expect(pending[5].state).toBe('blocked');
+  expect(pending[5].reason).toBe('To publish, set the price to at least US$250, save your changes and review the listing again.');
   expect(steps('250.00')[5].state).toBe('current');
   expect(steps('0')[4].state).toBe('done');
   expect(steps('0')[5].state).toBe('blocked');

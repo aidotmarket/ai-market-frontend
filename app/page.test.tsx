@@ -5,6 +5,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { browseResponse, conflictingShortDescription, listingSummaryCases, markdownDescription } from '@/tests/listingSummaryFixture';
+import type { ListingPublicListItem } from '@/types';
 
 const auth = vi.hoisted(() => ({ isAuthenticated: false }));
 vi.mock('@/store/auth', () => ({ useAuthStore: () => auth }));
@@ -62,7 +63,7 @@ describe('homepage listing grid', () => {
     };
   }
 
-  async function featuredCardLinks(items: ReturnType<typeof listing>[]) {
+  async function featuredCardLinks(items: ListingPublicListItem[]) {
     fetchPublicListings.mockResolvedValueOnce({ ...browseResponse, items });
     fetchFeaturedFeed.mockResolvedValueOnce(null);
     fetchDataRequests.mockResolvedValueOnce({ items: [] });
@@ -136,6 +137,32 @@ describe('homepage listing grid', () => {
     expect(await featuredCardLinks(items)).toEqual([
       '/listings/one', '/listings/two', '/listings/three', '/listings/four',
     ]);
+  });
+
+  it('keeps verified references out of Featured and fills the row after the named sellers', async () => {
+    const anonymous = ['anon-1', 'anon-2', 'anon-3'].map((slug) => listing(slug, 'ai.market Seller', slug));
+    const references = ['ref-1', 'ref-2', 'ref-3', 'ref-4', 'ref-5'].map((slug): ListingPublicListItem => ({
+      ...listing(slug, 'European Environment Agency (EEA)', slug),
+      publisher: { kind: 'reference', schema_version: 'seller-presentation-v1', display_name: 'European Environment Agency (EEA)' },
+      fulfillment_type: 'reference',
+      price: 0,
+      pricing: { ...browseResponse.items[0].pricing, price: 0 },
+      purchasable: false,
+      purchase_hold_reason: 'public_source_reference',
+      public_reference: {
+        publisher: 'European Environment Agency (EEA)', label: 'Download',
+        url: 'https://example.test/data', license_url: 'https://example.test/licence',
+        metadata_url: 'https://example.test/metadata',
+      },
+    }));
+    const named = [listing('veridyne', 'VERIDYNE', 'Dataset One'), listing('truetrace', 'TrueTrace', 'Dataset Two')];
+
+    expect(await featuredCardLinks([...anonymous, ...references, ...named])).toEqual([
+      '/listings/veridyne', '/listings/truetrace', '/listings/anon-1', '/listings/anon-2',
+    ]);
+    expect(screen.getByText('VERIDYNE')).toBeTruthy();
+    expect(screen.getByText('TrueTrace')).toBeTruthy();
+    expect(screen.queryByText(/Indexed public source|Quality Score|0\/100|Not yet rated/i)).toBeNull();
   });
 
   it('keeps distinct pairs that would collide when joined with a delimiter', async () => {
@@ -377,7 +404,7 @@ describe('homepage hero and descriptions', () => {
         name: 'ai.market',
         url: 'https://ai.market',
         description: summary,
-        sameAs: ['https://github.com/maxrobbins'],
+        sameAs: ['https://github.com/aidotmarket'],
       },
       {
         '@context': 'https://schema.org',
