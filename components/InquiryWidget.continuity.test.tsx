@@ -255,7 +255,7 @@ describe('qualified mounted Listing', () => {
     fireEvent.focus(window);
     expect(signal.aborted).toBe(true);
     expect(question()).toBe('Question dispatched to seller');
-    expect(screen.getByText('Listing Q&A expired. Your draft is available to copy.')).toBeTruthy();
+    expect(screen.getByText(anonymousAllAIResources('en').listingRecovery.qaEndedWithDraft)).toBeTruthy();
     expect(screen.getByText(anonymousAllAIResources('en').listingRecovery.sellerUnconfirmed)).toBeTruthy();
     expect(screen.queryByRole('button')).toBeNull();
     expect(screen.queryByRole('link')).toBeNull();
@@ -306,11 +306,24 @@ describe('qualified mounted Listing', () => {
     expect(f.clock.mock.results[0]?.value).toBe('expired');
     expect(signal.aborted).toBe(false);
     expect(question()).toBe('');
-    expect(screen.queryByText(/available to copy/)).toBeNull();
+    expect(screen.queryByText(anonymousAllAIResources('en').listingRecovery.qaEndedWithDraft)).toBeNull();
     expect(screen.queryByText(anonymousAllAIResources('en').listingRecovery.sellerUnconfirmed)).toBeNull();
     expect(screen.queryByText(anonymousAllAIResources('en').listingRecovery.sellerSent)).toBeNull();
     expect(f.storage.setItem).not.toHaveBeenCalled();
     expect(sessionStorage.getItem(f.slot)).toBeNull();
+  });
+
+  it('says the session ended with nothing to copy when no unsent question is left at expiry', async () => {
+    auth('buyer-a');
+    const f = qualifiedFixture('buyer-a');
+    render(widget(f.admission));
+    expect(question()).toBe('');
+    f.clock.mockReturnValue('expired');
+    fireEvent.focus(window);
+    expect(question()).toBe('');
+    expect(screen.getByText(anonymousAllAIResources('en').listingRecovery.qaEnded)).toBeTruthy();
+    expect(screen.queryByText(anonymousAllAIResources('en').listingRecovery.qaEndedWithDraft)).toBeNull();
+    expect(screen.queryByRole('button')).toBeNull();
   });
 
   it('keeps a newer revision of the same question when acknowledgement first observes expiry', async () => {
@@ -333,7 +346,7 @@ describe('qualified mounted Listing', () => {
     f.clock.mockReturnValue('expired');
     await act(async () => acknowledge({ id: 'confirmed-at-cutoff' }));
     expect(question()).toBe(exact);
-    expect(screen.getByText(/available to copy/)).toBeTruthy();
+    expect(screen.getByText(anonymousAllAIResources('en').listingRecovery.qaEndedWithDraft)).toBeTruthy();
     expect(screen.queryByText(anonymousAllAIResources('en').listingRecovery.sellerUnconfirmed)).toBeNull();
     expect(screen.queryByText(anonymousAllAIResources('en').listingRecovery.sellerSent)).toBeNull();
     expect(f.storage.setItem).not.toHaveBeenCalled();
@@ -359,7 +372,7 @@ describe('qualified mounted Listing', () => {
     f.clock.mockReturnValue('expired');
     fireEvent.focus(window);
     expect(question()).toBe(exact);
-    expect(screen.getByText(/available to copy/)).toBeTruthy();
+    expect(screen.getByText(anonymousAllAIResources('en').listingRecovery.qaEndedWithDraft)).toBeTruthy();
   });
 
   it.each([
@@ -394,7 +407,7 @@ describe('qualified mounted Listing', () => {
     f.clock.mockReturnValue('expired');
     fireEvent.focus(window);
     expect(question()).toBe(newerDraft);
-    expect(Boolean(screen.queryByText(/available to copy/))).toBe(Boolean(newerDraft));
+    expect(Boolean(screen.queryByText(anonymousAllAIResources('en').listingRecovery.qaEndedWithDraft))).toBe(Boolean(newerDraft));
     expect(screen.queryByRole('list')).toBeNull();
     expect(screen.queryByRole('button')).toBeNull();
     expect(screen.queryByRole('link')).toBeNull();
@@ -409,7 +422,7 @@ describe('qualified mounted Listing', () => {
     edit('Legacy sealed draft');
     act(() => vi.advanceTimersByTime(60_000));
     expect(question()).toBe('');
-    expect(screen.queryByText(/available to copy/)).toBeNull();
+    expect(screen.queryByText(anonymousAllAIResources('en').listingRecovery.qaEndedWithDraft)).toBeNull();
   });
 });
 

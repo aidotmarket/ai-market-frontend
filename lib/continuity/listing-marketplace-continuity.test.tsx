@@ -930,7 +930,7 @@ describe('listing-marketplace-continuity return adapter, document owner and flag
     expect(peekMarketplaceListingContinuity(document)).toBeUndefined();
     const textarea = screen.getByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' });
     expect(textarea.readOnly).toBe(false);
-    expect(screen.queryByText('Listing Q&A is unavailable for this session.')).toBeNull();
+    for (const line of [copy.qaUnavailable, copy.qaUnavailableWithText, copy.qaEnded, copy.qaEndedWithDraft]) expect(screen.queryByText(line)).toBeNull();
     expect(fetcher).not.toHaveBeenCalled();
     expect(getItemSpy).not.toHaveBeenCalled();
     expect(setItemSpy).not.toHaveBeenCalled();
@@ -964,7 +964,7 @@ describe('listing-marketplace-continuity return adapter, document owner and flag
     render(renderMarketplaceSurface(incapable));
     const textarea = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' });
     expect(textarea.readOnly).toBe(true);
-    expect(screen.getByText('Listing Q&A is unavailable for this session.')).toBeTruthy();
+    expect(screen.getByText(copy.qaUnavailable)).toBeTruthy();
     expect(fetcher).not.toHaveBeenCalled();
     incapable.dispose();
   });
@@ -1314,7 +1314,7 @@ describe('listing-marketplace-continuity return adapter, document owner and flag
       expect(server.calls.some(c => c.path === LISTING_RETURN_HANDOFF_PATH)).toBe(true),
     );
     expect(currentQuestion()).toBe('');
-    expect(screen.getByText('Listing Q&A is unavailable for this session.')).toBeTruthy();
+    expect(screen.getByText(copy.qaUnavailable)).toBeTruthy();
     expect(sessionStorage.getItem(`ai-market:continuity:${flowId}`)).toBe(sealedEnvelope);
     expect(writes.createInquiry).not.toHaveBeenCalled();
 
@@ -1354,7 +1354,7 @@ describe('listing-marketplace-continuity return adapter, document owner and flag
     await act(async () => { setAuth(buyerA, true); });
     await act(async () => { window.dispatchEvent(new FocusEvent('focus')); });
     expect(currentQuestion()).toBe('');
-    expect(screen.getByText('Listing Q&A is unavailable for this session.')).toBeTruthy();
+    expect(screen.getByText(copy.qaUnavailable)).toBeTruthy();
     const revokeCalls = server.calls.filter(c => c.path === LISTING_FLOW_REVOKE_PATH);
     expect(revokeCalls).toHaveLength(1);
     expect(revokeCalls[0]!.body).toEqual({ flowId, listingId, destination });
@@ -1612,6 +1612,10 @@ describe('listing-marketplace-continuity return adapter, document owner and flag
       expect(deniedServer.calls.some(c => c.path === LISTING_CHECKPOINT_ABANDON_PATH)).toBe(true),
     );
     expect(sessionStorage.getItem(`ai-market:continuity:${flowId}`)).toBeNull();
+    // The customer's typed text stays visible, and the notice says it is not saved and how to keep it.
+    await waitFor(() => expect(screen.getByText(copy.qaUnavailableWithText)).toBeTruthy());
+    expect(currentQuestion()).toBe('Unacknowledged initial edit');
+    expect(screen.getByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' }).readOnly).toBe(true);
     deniedView.unmount();
     deniedServer.disposeAll();
 
@@ -3699,7 +3703,7 @@ describe('listing-marketplace-continuity return adapter, document owner and flag
           expect(field.readOnly).toBe(true);
           expect(screen.queryByRole('button', { name: 'Ask allAI' })).toBeNull();
           expect(screen.queryByRole('button', { name: copy.askSeller })).toBeNull();
-          expect(screen.queryByText('Listing Q&A is unavailable for this session.')).toBeNull();
+          for (const line of [copy.qaUnavailable, copy.qaUnavailableWithText, copy.qaEnded, copy.qaEndedWithDraft]) expect(screen.queryByText(line)).toBeNull();
         }
         const writeText = vi.fn(async (_text: string) => undefined);
         const restoreClipboard = stubClipboard(writeText);
@@ -4231,8 +4235,11 @@ describe('listing-marketplace-continuity return adapter, document owner and flag
       expect(nonRecoverDocumentsSince(server, start)).toHaveLength(0);
       expect(server.getAcceptedEditRevision()).toBe(2);
       expect(readJournal(sessionStorage).conflict).toEqual({ acceptedRevision: 2, acceptedEventId: server.getAcceptedEditEventId() });
-      // The other tab's edit raised the server floor above this tab's checkpoint, so nothing is restored here.
+      // The other tab's edit raised the server floor above this tab's checkpoint, so nothing is restored here and
+      // the notice says so without claiming any text is available.
       await waitFor(() => expect(screen.queryByText(copy.sellerAuthPending)).toBeNull());
+      expect(await screen.findByText(copy.qaUnavailable)).toBeTruthy();
+      expect(currentQuestion()).toBe('');
       expect(server.reservationLog.filter(entry => entry.action === 'cancel')).toHaveLength(1);
       view.unmount();
       server.disposeAll();

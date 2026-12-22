@@ -719,8 +719,9 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
         {copyOwnQuestionAction}
       </div>}
       {!returnHold && !snapshot && heldQuestion === undefined && (!initialEditable || initialInput) && <p role="status" className="mb-3 text-sm text-gray-700">
-        {expired && visible && draft ? 'Listing Q&A expired. Your draft is available to copy.'
-          : initialInput?.pending ? 'Opening Listing Q&A…' : 'Listing Q&A is unavailable for this session.'}
+        {expired ? (draft ? copy.qaEndedWithDraft : copy.qaEnded)
+          : initialInput?.pending ? 'Opening Listing Q&A…'
+            : question.trim() ? copy.qaUnavailableWithText : copy.qaUnavailable}
       </p>}
       <textarea ref={questionField} aria-label="Your question" autoComplete="off" rows={3} value={question}
         readOnly={expired || heldQuestion !== undefined || (!snapshot && !initialEditable)}

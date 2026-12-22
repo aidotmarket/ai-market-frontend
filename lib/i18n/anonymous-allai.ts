@@ -48,6 +48,10 @@ interface AnonymousAllAIResources {
     writerConflictReloadedSignedIn: string;
     copyOwnQuestion: string;
     ownQuestionCopied: string;
+    qaEndedWithDraft: string;
+    qaEnded: string;
+    qaUnavailableWithText: string;
+    qaUnavailable: string;
     ownQuestionSelected: string;
     browseDataRequests: string;
     dataRequestsAccess: string;
@@ -120,6 +124,10 @@ export const ANONYMOUS_ALLAI_RESOURCES: Record<
       writerConflictReloaded: "This question was changed in another tab. The text below is what you wrote in this tab. It is not saved for sign-in, so copy it before you close the tab, or continue in the other tab.",
       writerConflictReloadedSignedIn: "This question was changed in another tab. The text below is what you wrote in this tab. It is not saved, so copy it before you close the tab, or continue in the other tab.",
       copyOwnQuestion: "Copy my question",
+      qaEndedWithDraft: "Your private Q&A for this listing has ended. Your unsent question is still in the box below for now. Copy it if you want to keep it, because it will not be saved.",
+      qaEnded: "Your private Q&A for this listing has ended, and there is no unsent question to copy. You can still read the public listing information on this page.",
+      qaUnavailableWithText: "Private Q&A for this listing is not available in this tab right now, so the text below is not saved. Copy it if you want to keep it.",
+      qaUnavailable: "Private Q&A for this listing is not available in this tab right now. You can still read the public listing information on this page.",
       ownQuestionCopied: "Your question is copied.",
       ownQuestionSelected: "We could not copy your question automatically. It is selected now: press Ctrl+C, or Command+C on a Mac, to copy it.",
       browseDataRequests: 'Browse Data Requests (new tab)',
@@ -196,6 +204,10 @@ export const ANONYMOUS_ALLAI_RESOURCES: Record<
       writerConflictReloaded: "Esta pregunta se modificó en otra pestaña. El texto de abajo es lo que escribiste en esta pestaña. No se guarda para iniciar sesión, así que cópialo antes de cerrar la pestaña o continúa en la otra pestaña.",
       writerConflictReloadedSignedIn: "Esta pregunta se modificó en otra pestaña. El texto de abajo es lo que escribiste en esta pestaña. No se guarda, así que cópialo antes de cerrar la pestaña o continúa en la otra pestaña.",
       copyOwnQuestion: "Copiar mi pregunta",
+      qaEndedWithDraft: "La sesión privada de preguntas sobre este anuncio ha terminado. Tu pregunta sin enviar sigue en el cuadro de abajo por ahora. Cópiala si quieres conservarla, porque no se guardará.",
+      qaEnded: "La sesión privada de preguntas sobre este anuncio ha terminado y no hay ninguna pregunta sin enviar que copiar. Puedes seguir consultando la información pública del anuncio en esta página.",
+      qaUnavailableWithText: "Las preguntas privadas sobre este anuncio no están disponibles en esta pestaña en este momento, así que el texto de abajo no se guarda. Cópialo si quieres conservarlo.",
+      qaUnavailable: "Las preguntas privadas sobre este anuncio no están disponibles en esta pestaña en este momento. Puedes seguir consultando la información pública del anuncio en esta página.",
       ownQuestionCopied: "Tu pregunta está copiada.",
       ownQuestionSelected: "No pudimos copiar tu pregunta automáticamente. Ya está seleccionada: pulsa Ctrl+C, o Comando+C en un Mac, para copiarla.",
       browseDataRequests: 'Ver solicitudes de datos (nueva pestaña)',
@@ -272,6 +284,10 @@ export const ANONYMOUS_ALLAI_RESOURCES: Record<
       writerConflictReloaded: "此问题已在另一个标签页中更改。下面是你在此标签页中写的文字，它不会为登录而保存。请在关闭标签页前复制，或在另一个标签页中继续。",
       writerConflictReloadedSignedIn: "此问题已在另一个标签页中更改。下面是你在此标签页中写的文字，它不会被保存。请在关闭标签页前复制，或在另一个标签页中继续。",
       copyOwnQuestion: "复制我的问题",
+      qaEndedWithDraft: "此商品的私密问答会话已结束。你未发送的问题暂时仍在下方的输入框中。如需保留，请复制，因为它不会被保存。",
+      qaEnded: "此商品的私密问答会话已结束，没有可复制的未发送问题。你仍可以在此页面查看商品的公开信息。",
+      qaUnavailableWithText: "此标签页目前无法使用此商品的私密问答，因此下方文字不会被保存。如需保留，请复制。",
+      qaUnavailable: "此标签页目前无法使用此商品的私密问答。你仍可以在此页面查看商品的公开信息。",
       ownQuestionCopied: "已复制你的问题。",
       ownQuestionSelected: "无法自动复制你的问题。问题现已选中，请按 Ctrl+C（Mac 上按 Command+C）进行复制。",
       browseDataRequests: '浏览数据需求（在新标签页打开）',

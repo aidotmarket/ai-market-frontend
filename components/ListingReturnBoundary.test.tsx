@@ -625,7 +625,7 @@ describe('marketplace document owner and HTTP admission', () => {
       h.clock.monotonic = h.clock.wall = 55_001;
       await act(async () => vi.advanceTimersByTimeAsync(55_001 - 50_000));
       expect(question()).toBe('');
-      expect(screen.queryByText(/available to copy/)).toBeNull();
+      expect(screen.queryByText(anonymousAllAIResources('en').listingRecovery.qaEndedWithDraft)).toBeNull();
       expect(screen.queryByRole('list', { name: 'Private listing Q&A' })).toBeNull();
       expect(screen.queryByRole('button', { name: 'Ask allAI' })).toBeNull();
       expect(screen.queryByRole('button', { name: copy.askSeller })).toBeNull();
