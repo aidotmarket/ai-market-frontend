@@ -39,9 +39,29 @@ describe('listing recovery copy changed in review round 2', () => {
     expect(anonymousAllAIResources(locale).listingRecovery.qaEnded).not.toMatch(nothingToCopy[locale]);
   });
 
-  it.each(ANONYMOUS_ALLAI_LOCALES)('names the same sign-in choice the button shows in the sign-in notice (%s)', locale => {
+  it.each(ANONYMOUS_ALLAI_LOCALES)('keeps the public details label non-empty (%s)', locale => {
+    expect(anonymousAllAIResources(locale).listingRecovery.publicListingDetails.trim()).not.toBe('');
+  });
+});
+
+describe('listing recovery copy changed in review round 3', () => {
+  const exact = {
+    en: 'Sign-in or registration did not start. Your question is still here. Choose an option below to try again.',
+    es: 'El inicio de sesión o el registro no ha comenzado. Tu pregunta sigue aquí. Elige una de las opciones de abajo para intentarlo de nuevo.',
+    'zh-Hans': '登录或注册未开始。你的问题仍在这里。请选择下方的一个选项重试。',
+  } as const;
+  const tryAgain = { en: /Choose an option below to try again\.$/, es: /Elige una de las opciones de abajo para intentarlo de nuevo\.$/,
+    'zh-Hans': /请选择下方的一个选项重试。$/ } as const;
+  const registration = { en: /registration/, es: /registro/, 'zh-Hans': /注册/ } as const;
+
+  it.each(ANONYMOUS_ALLAI_LOCALES)('says the sign-in notice truthfully for either entry the customer chose (%s)', locale => {
     const copy = anonymousAllAIResources(locale).listingRecovery;
-    expect(copy.signInNotStarted).toContain(copy.sellerSignIn);
-    expect(copy.publicListingDetails.trim()).not.toBe('');
+    expect(copy.signInNotStarted).toBe(exact[locale]);
+    // One neutral sentence for both buttons: it names neither label, so it is never wrong about the one pressed.
+    expect(copy.signInNotStarted).toMatch(tryAgain[locale]);
+    expect(copy.signInNotStarted).toMatch(signInWords[locale]);
+    expect(copy.signInNotStarted).toMatch(registration[locale]);
+    expect(copy.signInNotStarted).not.toContain(copy.sellerSignIn === '登录' ? '“登录”' : copy.sellerSignIn);
+    expect(copy.signInNotStarted).not.toContain(copy.sellerSignUp);
   });
 });

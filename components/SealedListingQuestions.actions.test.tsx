@@ -498,6 +498,13 @@ describe('sign-in did not start', () => {
     expect(notice.getAttribute('role')).toBe('status');
     expect(within(group).getByText(choice)).toBeTruthy();
     expect(within(group).getByRole('button', { name: copy.sellerSignIn })).toBeTruthy();
+    // The notice says "choose an option below": both entry buttons follow it in the same group.
+    const buttons = within(group).getAllByRole('button').map(button => button.textContent);
+    expect(buttons.indexOf(copy.sellerSignUp)).toBeGreaterThanOrEqual(0);
+    expect(notice.compareDocumentPosition(within(group).getByRole('button', { name: copy.sellerSignUp }))
+      & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(notice.compareDocumentPosition(within(group).getByRole('button', { name: copy.sellerSignIn }))
+      & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(field(copy).value).toBe(choice);
   });
 
