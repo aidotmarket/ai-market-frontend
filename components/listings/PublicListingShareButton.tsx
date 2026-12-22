@@ -21,6 +21,7 @@ export default function PublicListingShareButton({ url, title }: PublicListingSh
   const [copied, setCopied] = useState<'idle' | 'copied' | 'failed'>('idle');
   const menuId = useId();
   const root = useRef<HTMLDivElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
   const resetTimer = useRef<number | undefined>(undefined);
   const links = publicShareLinks(url, title);
 
@@ -32,7 +33,10 @@ export default function PublicListingShareButton({ url, title }: PublicListingSh
       if (root.current && !root.current.contains(event.target as Node)) setOpen(false);
     }
     function onKeyDown(event: KeyboardEvent) {
-      if (event.key === 'Escape') setOpen(false);
+      if (event.key !== 'Escape') return;
+      setOpen(false);
+      // Focus inside the menu would be lost when it closes.
+      if (root.current?.contains(document.activeElement)) trigger.current?.focus();
     }
     document.addEventListener('pointerdown', onPointerDown);
     document.addEventListener('keydown', onKeyDown);
@@ -58,6 +62,7 @@ export default function PublicListingShareButton({ url, title }: PublicListingSh
   return (
     <div ref={root} className="relative inline-block">
       <button
+        ref={trigger}
         type="button"
         aria-expanded={open}
         aria-controls={open ? menuId : undefined}
@@ -69,9 +74,10 @@ export default function PublicListingShareButton({ url, title }: PublicListingSh
         </svg>
         Share
       </button>
+      {/* Below sm the menu flows under the button so it cannot extend past the screen edge. */}
       {open && (
         <div id={menuId} role="group" aria-label="Share this listing"
-          className="absolute right-0 z-20 mt-2 w-52 rounded-lg border border-gray-200 bg-white p-1 shadow-lg">
+          className="z-20 mt-2 w-52 rounded-lg border border-gray-200 bg-white p-1 shadow-lg sm:absolute sm:right-0">
           <button type="button" onClick={() => void copyLink()} className={itemClass}>
             {copied === 'copied' ? 'Link copied' : copied === 'failed' ? 'Could not copy link' : 'Copy link'}
           </button>

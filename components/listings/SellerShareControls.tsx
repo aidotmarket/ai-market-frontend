@@ -11,8 +11,8 @@ import {
 import ShareKitModal, { PROMOTE_NETWORKS, PromoteNetworkLinks } from './ShareKitModal';
 import { primaryButtonClass, secondaryButtonClass } from '@/components/ui/button-styles';
 
-export const LINKEDIN_CAPTION_COPIED = 'Caption copied — paste into your LinkedIn post';
 const QUICK_TOAST_MS = 5000;
+const LOAD_ERROR = 'We could not load your sharing options just now. Try again.';
 
 type QuickNetwork = 'x' | 'li';
 
@@ -22,17 +22,33 @@ type QuickToast =
   | { kind: 'error'; text: string };
 
 /** Caption the seller approved; flagged captions fall back to the server-safe promote copy. */
-export function shareCaptionText(share: ListingShareResponse, promote: PromoteOut) {
+function shareCaptionText(share: ListingShareResponse, promote: PromoteOut) {
   const caption = share.caption;
   if (caption && caption.status !== 'flagged' && caption.caption_text.trim()) return caption.caption_text;
   return promote.copy_text;
 }
 
+const COMPOSER_HOSTS: Record<QuickNetwork, string[]> = {
+  x: ['x.com'],
+  li: ['www.linkedin.com'],
+};
+
+function httpsUrl(value: string | undefined) {
+  try {
+    const url = new URL(value ?? '');
+    return url.protocol === 'https:' && !url.username && !url.password ? url : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Attributed composer URL from the promote payload, with a plain fallback for older payloads. */
 export function quickShareUrl(network: QuickNetwork, share: ListingShareResponse, promote: PromoteOut) {
   const link = promote.links[network];
-  const candidate = link ? (link.compose_url || link.share_url) : '';
-  if (candidate && /^https:\/\//i.test(candidate)) return candidate;
+  const candidate = httpsUrl(link ? (link.compose_url || link.share_url) : '');
+  if (candidate && COMPOSER_HOSTS[network].includes(candidate.hostname)) return candidate.href;
+  // Only an ai.market link may be shared through the fallback composer.
+  if (httpsUrl(share.share_url)?.origin !== 'https://ai.market') return null;
   const url = encodeURIComponent(share.share_url);
   if (network === 'li') return `https://www.linkedin.com/sharing/share-offsite/?url=${url}`;
   return `https://x.com/intent/post?url=${url}&text=${encodeURIComponent(promote.copy_text || promote.share_title)}`;
@@ -126,6 +142,8 @@ function ListingShareControls({
   const [kitOpen, setKitOpen] = useState(false);
   const [quickToast, setQuickToast] = useState<QuickToast | null>(null);
   const quickToastTimer = useRef<number | undefined>(undefined);
+  // The tab reserved by a cold click, until it is navigated or closed.
+  const reservedTab = useRef<Window | null>(null);
   const toggle = useRef<HTMLButtonElement>(null);
   const unavailableMessage = useRef<HTMLParagraphElement>(null);
   const focusUnavailable = useRef(false);
@@ -168,6 +186,13 @@ function ListingShareControls({
 
   useEffect(() => () => window.clearTimeout(quickToastTimer.current), []);
 
+  useEffect(() => {
+    // Leaving the page before the share payload arrives would strand a blank tab.
+    const closeReserved = () => reservedTab.current?.close();
+    window.addEventListener('pagehide', closeReserved);
+    return () => window.removeEventListener('pagehide', closeReserved);
+  }, []);
+
   function showQuickToast(toast: QuickToast | null) {
     window.clearTimeout(quickToastTimer.current);
     setQuickToast(toast);
@@ -201,43 +226,59 @@ function ListingShareControls({
     void write.then(
       () => showQuickToast({
         kind: 'copied',
-        text: network === 'li' ? LINKEDIN_CAPTION_COPIED : `Caption copied — paste into your ${PROMOTE_NETWORKS[network]} post`,
+        text: `Caption copied — paste into your ${PROMOTE_NETWORKS[network]} post`,
       }),
       () => showQuickToast({ kind: 'manual', network, caption }),
     );
   }
 
-  async function quickShare(network: QuickNetwork) {
+  async function quickShare(network: QuickNetwork, clicks: number) {
+    // The second click of a double click, or any click while a reserved tab waits, opens nothing more.
+    if (clicks > 1 || reservedTab.current) return;
     showQuickToast(null);
     const current = freshShare();
     if (current) {
       if (!isSharingAvailable(current.promote)) return;
+      const url = quickShareUrl(network, current, current.promote);
+      if (!url) {
+        showQuickToast({ kind: 'error', text: LOAD_ERROR });
+        return;
+      }
       // Start the clipboard write while this page still has focus, then open the composer.
       copyQuickCaption(network, current, current.promote);
-      window.open(quickShareUrl(network, current, current.promote), '_blank', 'noopener,noreferrer');
+      window.open(url, '_blank', 'noopener,noreferrer');
       return;
     }
     if (saving) return;
     // Reserve the tab during the click so the share fetch can finish before navigation.
     const tab = window.open('about:blank', '_blank');
     if (tab) tab.opener = null;
-    const response = await loadShare(!share);
-    if (!tab || tab.closed || !response || !isSharingAvailable(response.promote)) {
-      tab?.close();
-      if (!response) {
-        showQuickToast({ kind: 'error', text: 'We could not load your sharing options just now. Try again.' });
-      } else if (!tab && isSharingAvailable(response.promote)) {
-        showQuickToast({ kind: 'error', text: 'Your browser blocked the share window. Try the button again.' });
+    reservedTab.current = tab;
+    try {
+      const response = await loadShare(!share);
+      const url = response && isSharingAvailable(response.promote) ? quickShareUrl(network, response, response.promote) : null;
+      if (!tab || tab.closed || !response || !url) {
+        tab?.close();
+        if (!response || (isSharingAvailable(response.promote) && !url)) {
+          showQuickToast({ kind: 'error', text: LOAD_ERROR });
+        } else if (!tab && url) {
+          showQuickToast({ kind: 'error', text: 'Your browser blocked the new tab. Allow pop-ups for ai.market, then try again.' });
+        }
+        return;
       }
-      return;
+      copyQuickCaption(network, response, response.promote!);
+      const composer = tab.document.createElement('a');
+      composer.href = url;
+      composer.rel = 'noopener noreferrer';
+      tab.document.body?.appendChild(composer);
+      composer.click();
+      composer.remove?.();
+    } catch {
+      tab?.close();
+      showQuickToast({ kind: 'error', text: LOAD_ERROR });
+    } finally {
+      reservedTab.current = null;
     }
-    copyQuickCaption(network, response, response.promote);
-    const composer = tab.document.createElement('a');
-    composer.href = quickShareUrl(network, response, response.promote);
-    composer.rel = 'noopener noreferrer';
-    tab.document.body?.appendChild(composer);
-    composer.click();
-    composer.remove?.();
   }
 
   async function copyManualCaption(network: QuickNetwork, caption: string) {
@@ -245,7 +286,7 @@ function ListingShareControls({
       await navigator.clipboard.writeText(caption);
       showQuickToast({
         kind: 'copied',
-        text: network === 'li' ? LINKEDIN_CAPTION_COPIED : `Caption copied — paste into your ${PROMOTE_NETWORKS[network]} post`,
+        text: `Caption copied — paste into your ${PROMOTE_NETWORKS[network]} post`,
       });
     } catch {
       // Leave the caption visible so the seller can select it by hand.
@@ -358,7 +399,7 @@ function ListingShareControls({
       <div className="flex flex-wrap items-center gap-2">
       <button
         type="button"
-        onClick={() => void quickShare('x')}
+        onClick={(event) => void quickShare('x', event.detail)}
         onPointerEnter={prefetchShare}
         onFocus={prefetchShare}
         disabled={saving}
@@ -368,7 +409,7 @@ function ListingShareControls({
       </button>
       <button
         type="button"
-        onClick={() => void quickShare('li')}
+        onClick={(event) => void quickShare('li', event.detail)}
         onPointerEnter={prefetchShare}
         onFocus={prefetchShare}
         disabled={saving}
@@ -394,9 +435,10 @@ function ListingShareControls({
       </button>
       </div>
 
+      {/* The live region stays mounted so screen readers announce each new message. */}
+      <div role="status">
       {quickToast && (
         <div
-          role="status"
           className={`mt-2 rounded-md border px-3 py-2 text-xs ${quickToast.kind === 'copied' ? 'border-green-200 bg-green-50 text-green-900' : quickToast.kind === 'error' ? 'border-red-200 bg-red-50 text-red-700' : 'border-amber-200 bg-amber-50 text-amber-900'}`}
         >
           {quickToast.kind === 'manual' ? (
@@ -410,6 +452,7 @@ function ListingShareControls({
           ) : quickToast.text}
         </div>
       )}
+      </div>
 
       {open && (
         <div id={panelId} className="mt-3 space-y-4">

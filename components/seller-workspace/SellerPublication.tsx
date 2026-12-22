@@ -49,6 +49,8 @@ export default function SellerPublication({approval,firstPublicationPrice,active
   const [licenceRefusal,setLicenceRefusal]=useState<string>();
   const [termsRefusal,setTermsRefusal]=useState<{kind:SellerTermsRefusal;returnPath:string|null}|null>(null);
   const [retry,setRetry]=useState(0);
+  // Set only when this view publishes; "Not now", a reload or another account clears it.
+  const [shareListingId,setShareListingId]=useState<string|null>(null);
   const identity=useRef<string|null>(null);
   const action=useRef<AbortController|null>(null);
   const state=flow?flow.publication:localState;
@@ -83,7 +85,7 @@ export default function SellerPublication({approval,firstPublicationPrice,active
   useEffect(() => {
     if (amendment && localState?.publication) publishedCallback.current?.(localState.publication);
   }, [amendment, localState]);
-  useEffect(()=>()=>{action.current?.abort();action.current=null;setBusy(false);setTermsRefusal(null);},[sessionIdentity]);
+  useEffect(()=>()=>{action.current?.abort();action.current=null;setBusy(false);setTermsRefusal(null);setShareListingId(null);},[sessionIdentity]);
   useEffect(()=>{if (!active) {action.current?.abort();action.current=null;setBusy(false);}},[active]);
   async function publish() {
     if (!stock.ready || !active || !rendered || !state?.publication_available || state.publication || priceBlocked || stale || licenceRefusal || action.current || !preparationReady ||
@@ -105,7 +107,7 @@ export default function SellerPublication({approval,firstPublicationPrice,active
     setBusy(true);setPublicationUnresolved(true);setError('');setPriceError(undefined);setAuthError(null);
     try {
       const publication=await publishListing(approval,identity.current,request.signal,signedPreparation?.id);
-      if (!request.signal.aborted) {setTermsRefusal(null);const saved={publication_available:state.publication_available,publication};setState(saved);flow?.published(saved);notifyCapabilitiesChanged();}
+      if (!request.signal.aborted) {setTermsRefusal(null);if (!amendment && publication.status==='published' && publication.is_listed && publication.listing_id) setShareListingId(publication.listing_id);const saved={publication_available:state.publication_available,publication};setState(saved);flow?.published(saved);notifyCapabilitiesChanged();}
     } catch (failure) {
       if (request.signal.aborted) return;
       const termsFailure=sellerTermsRefusal(failure);
@@ -143,7 +145,7 @@ export default function SellerPublication({approval,firstPublicationPrice,active
     {resolvePreparation&&!displayedLicenceRefusal&&<SellerPreparation key={approval.id} approval={approval} active={active} allowPreparation={amendment || !requiresSignedPreparation || !!approval.license_selection} onDisabled={onDisabled} onChange={setPreparation} onLoaded={setPreparationResolved} published={!!publication} publicationBlocked={!state||busy||publicationUnresolved||priceBlocked||!stock.ready}/>}
     {!state && !error && <p role="status" className="text-sm text-gray-600">Checking publication status…</p>}
     {publication ? <><p role="status" className="text-sm text-green-900">{publication.status==='published' && publication.is_listed?'Your listing is published and available in the marketplace.':'This review has been published, but the listing is hidden from search. Open Your listings to manage its availability.'}</p>
-      {!amendment && publication.status==='published' && publication.is_listed && publication.listing_id && <ListingLiveShareCard listingId={publication.listing_id} title={publication.title} />}
+      {shareListingId && publication.listing_id===shareListingId && publication.status==='published' && publication.is_listed && <ListingLiveShareCard listingId={shareListingId} title={publication.title} onDismiss={()=>setShareListingId(null)} />}
       <a href={`/listings/${encodeURIComponent(publication.slug)}`} className="inline-block text-sm font-medium text-indigo-700 underline">View separately attributed current public display: {publication.title}</a>
       {approval.license_selection?.kind==='custom'&&<a href={`/listings/${encodeURIComponent(publication.slug)}`} className="text-sm text-indigo-700 underline">Open verified custom licence on listing</a>}
       {publication.listing_id && <SellerAtAGlance listingId={publication.listing_id} slug={publication.slug} active={active} workspace showSample={showSample ?? amendment} showSampleCount />}</> : state && <>

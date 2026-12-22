@@ -6,7 +6,7 @@ import { fireEvent, render, screen, waitFor, within } from '@testing-library/rea
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { ListingShareResponse, PromoteNetwork } from '@/api/share';
-import SellerShareControls, { type ListingShareRequests } from './SellerShareControls';
+import SellerShareControls, { quickShareUrl, type ListingShareRequests } from './SellerShareControls';
 import ShareKitModal from './ShareKitModal';
 import { promoteShare } from '@/tests/fixtures/promote';
 
@@ -175,7 +175,7 @@ describe('SellerShareControls', () => {
     linkedIn.addEventListener('click', (event) => event.preventDefault(), { once: true });
     fireEvent.click(linkedIn);
     expect(await screen.findByText('Copy this caption to paste into LinkedIn.')).toBeTruthy();
-    expect(within(screen.getByRole('status')).getByText(share.promote!.copy_text)).toBeTruthy();
+    expect(screen.getByText(share.promote!.copy_text).closest('[role="status"]')).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Share kit' })).toBeTruthy();
   });
 
@@ -637,6 +637,96 @@ describe('SellerShareControls 1-click X & LinkedIn', () => {
     expect(await screen.findByText('We could not load your sharing options just now. Try again.')).toBeTruthy();
     expect(tab.close).toHaveBeenCalledTimes(1);
     expect(composer.click).not.toHaveBeenCalled();
+  });
+
+  it('opens only X and LinkedIn composer hosts, and only an ai.market link through the fallback', async () => {
+    const base = makeShare();
+    const lookalike = makeShare({
+      promote: {
+        ...base.promote!,
+        links: {
+          ...base.promote!.links,
+          x: { ...base.promote!.links.x!, compose_url: 'https://x.com.evil.test/intent/post?url=x' },
+          li: { ...base.promote!.links.li!, compose_url: 'https://evil.test/?u=https://www.linkedin.com/' },
+        },
+      },
+    });
+    expect(quickShareUrl('x', lookalike, lookalike.promote!)).toMatch(/^https:\/\/x\.com\/intent\/post\?url=https%3A%2F%2Fai\.market%2Fl%2F/);
+    expect(quickShareUrl('li', lookalike, lookalike.promote!)).toBe(
+      `https://www.linkedin.com/sharing/share-offsite/?url=${encodeURIComponent(base.share_url)}`,
+    );
+
+    const foreign = { ...lookalike, share_url: 'https://evil.test/l/AbC123xYz987' };
+    expect(quickShareUrl('li', foreign, foreign.promote!)).toBeNull();
+    fetchListingShare.mockResolvedValueOnce(foreign);
+    const { composer, tab } = fakeTab();
+    vi.spyOn(window, 'open').mockReturnValue(tab as unknown as Window);
+    render(<SellerShareControls listingId="listing-1" />);
+    fireEvent.click(screen.getByRole('button', { name: 'Share on LinkedIn' }));
+    expect(await screen.findByText('We could not load your sharing options just now. Try again.')).toBeTruthy();
+    expect(tab.close).toHaveBeenCalledTimes(1);
+    expect(composer.click).not.toHaveBeenCalled();
+    expect(navigator.clipboard.writeText).not.toHaveBeenCalled();
+  });
+
+  it('reserves one tab for a double click or repeated clicks while the payload loads', async () => {
+    let resolve!: (share: ListingShareResponse) => void;
+    fetchListingShare.mockReturnValueOnce(new Promise((done) => { resolve = done; }));
+    const { composer, tab } = fakeTab();
+    const open = vi.spyOn(window, 'open').mockReturnValue(tab as unknown as Window);
+    render(<SellerShareControls listingId="listing-1" />);
+
+    const x = screen.getByRole('button', { name: 'Share on X' });
+    fireEvent.click(x, { detail: 1 });
+    fireEvent.click(x, { detail: 2 });
+    fireEvent.click(x, { detail: 1 });
+    expect(open).toHaveBeenCalledTimes(1);
+    resolve(makeShare());
+    await waitFor(() => expect(composer.click).toHaveBeenCalledTimes(1));
+
+    fireEvent.click(x, { detail: 2 });
+    expect(open).toHaveBeenCalledTimes(1);
+    fireEvent.click(x, { detail: 1 });
+    expect(open).toHaveBeenCalledTimes(2);
+    expect(open).toHaveBeenLastCalledWith(makeShare().promote!.links.x!.compose_url, '_blank', 'noopener,noreferrer');
+  });
+
+  it('closes the reserved tab when the seller leaves the page before the payload arrives', async () => {
+    let resolve!: (share: ListingShareResponse) => void;
+    fetchListingShare.mockReturnValueOnce(new Promise((done) => { resolve = done; }));
+    const { composer, tab } = fakeTab();
+    vi.spyOn(window, 'open').mockReturnValue(tab as unknown as Window);
+    render(<SellerShareControls listingId="listing-1" />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Share on LinkedIn' }));
+    window.dispatchEvent(new Event('pagehide'));
+    expect(tab.close).toHaveBeenCalledTimes(1);
+    tab.closed = true;
+    resolve(makeShare());
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Share on LinkedIn' }).hasAttribute('disabled')).toBe(false));
+    expect(composer.click).not.toHaveBeenCalled();
+  });
+
+  it('closes the reserved tab if it cannot be navigated', async () => {
+    fetchListingShare.mockResolvedValueOnce(makeShare());
+    const { tab } = fakeTab();
+    tab.document.createElement = () => { throw new Error('blocked'); };
+    vi.spyOn(window, 'open').mockReturnValue(tab as unknown as Window);
+    render(<SellerShareControls listingId="listing-1" />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Share on X' }));
+    expect(await screen.findByText('We could not load your sharing options just now. Try again.')).toBeTruthy();
+    expect(tab.close).toHaveBeenCalledTimes(1);
+  });
+
+  it('explains a blocked pop-up without promising that a retry works', async () => {
+    fetchListingShare.mockResolvedValueOnce(makeShare());
+    vi.spyOn(window, 'open').mockReturnValue(null);
+    render(<SellerShareControls listingId="listing-1" />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Share on X' }));
+    const status = await screen.findByText('Your browser blocked the new tab. Allow pop-ups for ai.market, then try again.');
+    expect(status.closest('[role="status"]')).toBeTruthy();
   });
 
   it('keeps all seven channels and share activity one click away', async () => {

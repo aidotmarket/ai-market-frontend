@@ -61,4 +61,15 @@ describe('PublicListingShareButton', () => {
     fireEvent.pointerDown(screen.getByText('outside'));
     expect(screen.queryByRole('link', { name: 'Share on X' })).toBeNull();
   });
+
+  it('returns focus to Share when Escape closes the menu from inside', () => {
+    render(<PublicListingShareButton url={url} title={title} />);
+    const toggle = screen.getByRole('button', { name: 'Share' });
+    fireEvent.click(toggle);
+    const linkedIn = screen.getByRole('link', { name: 'Share on LinkedIn' });
+    linkedIn.focus();
+    fireEvent.keyDown(linkedIn, { key: 'Escape' });
+    expect(screen.queryByRole('group', { name: 'Share this listing' })).toBeNull();
+    expect(document.activeElement).toBe(toggle);
+  });
 });

@@ -1,44 +1,50 @@
 'use client';
 
-import { useState } from 'react';
-import SellerShareControls, { type ListingShareRequests } from './SellerShareControls';
+import { useRef } from 'react';
+import SellerShareControls from './SellerShareControls';
 
 interface ListingLiveShareCardProps {
   listingId: string;
   title?: string;
-  shareRequests?: ListingShareRequests;
+  onDismiss: () => void;
 }
 
-/** Celebration prompt shown once a seller's listing goes live, with 1-click X / LinkedIn sharing. */
-export default function ListingLiveShareCard({ listingId, title, shareRequests }: ListingLiveShareCardProps) {
-  const [dismissed, setDismissed] = useState(false);
-  if (dismissed) return null;
+/** Prompt shown right after a seller publishes a listing, with 1-click X / LinkedIn sharing. */
+export default function ListingLiveShareCard({ listingId, title, onDismiss }: ListingLiveShareCardProps) {
+  const card = useRef<HTMLElement>(null);
+
+  function dismiss() {
+    // The card is removed with the focused button; continue from the next control.
+    const next = card.current?.nextElementSibling;
+    onDismiss();
+    if (next instanceof HTMLElement) next.focus();
+  }
 
   return (
     <section
+      ref={card}
       aria-label="Share your live listing"
       className="space-y-3 rounded-xl border border-green-200 bg-gradient-to-br from-green-50 to-indigo-50 p-5"
     >
       <div className="flex items-start justify-between gap-3">
         <div>
           <h4 className="text-base font-semibold text-gray-900">
-            <span aria-hidden="true">🎉 </span>Your listing is live — share it on X or LinkedIn
+            Your listing is live. Share it on X or LinkedIn.
           </h4>
           <p className="mt-1 text-sm text-gray-700">
             {title ? <>Tell your network about <span className="font-medium">{title}</span>. </> : null}
-            One click opens the post — your caption and tracked link are ready.
+            Each button opens a new post with a link to your listing. For LinkedIn, we copy your caption for you to paste.
           </p>
         </div>
         <button
           type="button"
-          onClick={() => setDismissed(true)}
-          className="shrink-0 rounded-md px-2 py-1 text-xs text-gray-600 hover:bg-white/70"
-          aria-label="Dismiss share prompt"
+          onClick={dismiss}
+          className="min-h-11 shrink-0 rounded-md px-3 text-sm text-gray-600 hover:bg-white/70"
         >
           Not now
         </button>
       </div>
-      <SellerShareControls listingId={listingId} compact shareRequests={shareRequests} />
+      <SellerShareControls listingId={listingId} compact />
     </section>
   );
 }
