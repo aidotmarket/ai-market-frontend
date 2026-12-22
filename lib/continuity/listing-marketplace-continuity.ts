@@ -411,6 +411,8 @@ export function createMarketplaceListingContinuity(
   const confirmedReceipts = new Set<string>();
   const documentEntryReadback = new Map<string, { readbackRevision: number | undefined; floor: number }>();
   const liveActivations = new Map<string, LiveActivation>();
+  /** Writer epoch held when the current return reservation was prepared, per flow. */
+  const navigationAuthority = new Map<string, number>();
   const writerStates = new Map<string, WriterRecord>();
   const flowQueues = new Map<string, Promise<void>>();
   const conflictListeners = new Set<() => void>();
@@ -1230,6 +1232,25 @@ export function createMarketplaceListingContinuity(
       });
     },
 
+    establishNavigationWriter(origin, grant, revision, signal) {
+      const flowSelector: ListingFlowSelector = {
+        flowId: grant.scope.flowId,
+        listingId: origin.listingId,
+        destination: origin.destination,
+      };
+      const recovery: ActivationRecoveryOptions = {
+        startedAt: grant.startedAt,
+        expiresAt: grant.expiresAt,
+        targetRevision: revision,
+      };
+      return enqueueFlowOperation(flowSelector.flowId, async () => {
+        navigationAuthority.delete(flowSelector.flowId);
+        if (signal.aborted || disposed || !capable || !isListingPasswordReturnEnabled() || !win
+          || scopeIsRevoked(grant.scope)) return false;
+        return await holdNavigationWriter(flowSelector, grant.credential, revision, signal, recovery);
+      });
+    },
+
     deliverAcceptedNavigation(origin, fence, credential, operation, receipt, signal) {
       const flowSelector: ListingFlowSelector = {
         flowId: fence.scope.flowId,
@@ -1241,57 +1262,91 @@ export function createMarketplaceListingContinuity(
         expiresAt: Math.min(fence.expiresAt, receipt.expiresAt),
         targetRevision: operation.revision,
       };
-      return enqueueFlowOperation(flowSelector.flowId, async () => {
-        for (let round = 0; ; round++) {
-          if (signal.aborted || disposed || !capable || !isListingPasswordReturnEnabled() || !win
-            || scopeIsRevoked(fence.scope)) return false;
-          const ready = await ensureLiveWriterActivation(flowSelector, credential, false, signal, recovery);
-          if (!ready) return false;
-          const { live, state } = ready;
-          if (state.pendingEdit || state.acceptedEventId === null || state.acceptedRevision !== operation.revision) {
+      return enqueueFlowOperation(flowSelector.flowId, async (): Promise<boolean | 'replace'> => {
+        if (signal.aborted || disposed || !capable || !isListingPasswordReturnEnabled() || !win
+          || scopeIsRevoked(fence.scope)) return false;
+        const state = readWriterState(flowSelector.flowId);
+        if (!state || state.conflict) return false;
+        const live = liveActivations.get(flowSelector.flowId);
+        const authority = navigationAuthority.get(flowSelector.flowId);
+        // Any applied anonymous acquisition cancels the reservation in the same Redis script. Without the writer
+        // held when the reservation was made, this reservation cannot navigate: take the writer, then ask the
+        // caller for a replacement reservation that names this one as its predecessor.
+        if (!live || (authority !== undefined && authority !== live.epoch)) {
+          return await reacquireForReplacement(flowSelector, credential, operation.revision, signal, recovery);
+        }
+        if (state.pendingEdit || state.pendingDocument || state.acceptedEventId === null
+          || state.acceptedRevision !== operation.revision) {
+          return false;
+        }
+        for (let attempt = 0; attempt < 4; attempt++) {
+          if (signal.aborted || disposed) return false;
+          const navRes = await deliverListingCheckpointNavigation(
+            fetcher,
+            deployment.apiOrigin,
+            {
+              ...operation,
+              activationId: live.activationId,
+              epoch: live.epoch,
+              acceptedEventId: state.acceptedEventId,
+            },
+            fence,
+            credential,
+            signal,
+          );
+          if (navRes.status === 'applied') {
+            return navRes.attemptId === receipt.attemptId
+              && navRes.acceptedRevision === operation.revision
+              && navRes.epoch === live.epoch
+              && navRes.serverTime >= fence.startedAt
+              && navRes.serverTime < Math.min(fence.expiresAt, receipt.expiresAt);
+          }
+          if (navRes.status === 'stale') break;
+          if (navRes.status !== 'pending' || attempt === 3 || !(await pauseBeforePendingRetry(signal))) {
             return false;
           }
-          let fenced = false;
-          for (let attempt = 0; attempt < 4; attempt++) {
-            if (signal.aborted || disposed) return false;
-            const navRes = await deliverListingCheckpointNavigation(
-              fetcher,
-              deployment.apiOrigin,
-              {
-                ...operation,
-                activationId: live.activationId,
-                epoch: live.epoch,
-                acceptedEventId: state.acceptedEventId,
-              },
-              fence,
-              credential,
-              signal,
-            );
-            if (navRes.status === 'applied') {
-              return navRes.attemptId === receipt.attemptId
-                && navRes.acceptedRevision === operation.revision
-                && navRes.epoch === live.epoch
-                && navRes.serverTime >= fence.startedAt
-                && navRes.serverTime < Math.min(fence.expiresAt, receipt.expiresAt);
-            }
-            if (navRes.status === 'stale') {
-              fenced = true;
-              break;
-            }
-            if (navRes.status !== 'pending' || attempt === 3 || !(await pauseBeforePendingRetry(signal))) {
-              return false;
-            }
-          }
-          if (!fenced || round >= MAX_FENCE_RECOVERIES) return false;
-          // Re-acquire for this explicit navigation only when the server still holds this tab's accepted edit
-          // at the operation revision; a still-current writer or any other edit refuses the navigation.
-          const resolved = await probeAndResolveFence(flowSelector, credential, signal, recovery);
-          if (!resolved || resolved.kind === 'conflict' || resolved.kind === 'writer'
-            || resolved.state.acceptedRevision !== operation.revision) return false;
         }
+        // Re-acquire for this explicit navigation only when the server still holds this tab's accepted edit at the
+        // operation revision. A still-current writer (the reservation itself is stale) or any other edit refuses.
+        const resolved = await probeAndResolveFence(flowSelector, credential, signal, recovery);
+        if (!resolved || resolved.kind === 'conflict' || resolved.kind === 'writer'
+          || resolved.state.acceptedRevision !== operation.revision) return false;
+        return await reacquireForReplacement(flowSelector, credential, operation.revision, signal, recovery);
       });
     },
   };
+
+  /**
+   * Holds a live writer activation for an explicit navigation at exactly `revision`, acquiring one by naming this
+   * tab's accepted edit when none is held. Records the epoch so navigation can tell whether ownership changed
+   * after the reservation was made.
+   */
+  async function holdNavigationWriter(
+    flowSelector: ListingFlowSelector,
+    credential: string,
+    revision: number,
+    signal: AbortSignal,
+    recovery: ActivationRecoveryOptions,
+  ): Promise<boolean> {
+    const ready = await ensureLiveWriterActivation(flowSelector, credential, false, signal, recovery);
+    if (!ready || signal.aborted || disposed) return false;
+    const { live, state } = ready;
+    if (state.conflict || state.pendingEdit || state.pendingDocument || state.acceptedEventId === null
+      || state.acceptedRevision !== revision) return false;
+    navigationAuthority.set(flowSelector.flowId, live.epoch);
+    return true;
+  }
+
+  async function reacquireForReplacement(
+    flowSelector: ListingFlowSelector,
+    credential: string,
+    revision: number,
+    signal: AbortSignal,
+    recovery: ActivationRecoveryOptions,
+  ): Promise<'replace' | false> {
+    navigationAuthority.delete(flowSelector.flowId);
+    return await holdNavigationWriter(flowSelector, credential, revision, signal, recovery) ? 'replace' : false;
+  }
 
   function withdrawBound() {
     clearTimeout(expiryTimer);
@@ -1366,6 +1421,7 @@ export function createMarketplaceListingContinuity(
     confirmedReceipts.clear();
     documentEntryReadback.clear();
     liveActivations.clear();
+    navigationAuthority.clear();
     writerStates.clear();
     replacementRegistrationHref = undefined;
     if (win) {

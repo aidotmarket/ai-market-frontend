@@ -159,6 +159,18 @@ export function createMarketplaceListingDocumentOwner(document: Document, deps: 
             );
             if (current()) return accepted;
           },
+          ...(deps.checkpointWriter.establishNavigationWriter && {
+            async establishNavigationWriter(origin, grant, revision, signal) {
+              const before = version;
+              const current = () => !signal.aborted && before === version && document.visibilityState === 'visible'
+                && matches(origin) && grant.scope.resourceId === origin.listingId
+                && grant.scope.destination === origin.destination
+                && !revoked.some(previous => scopeMatches(previous, grant.scope));
+              if (!current()) return false;
+              const held = await deps.checkpointWriter!.establishNavigationWriter!(origin, grant, revision, signal);
+              return current() && held;
+            },
+          }),
           async deliverAcceptedNavigation(origin, fence, credential, operation, receipt, signal) {
             const before = version;
             const current = () => !signal.aborted && before === version && document.visibilityState === 'visible'

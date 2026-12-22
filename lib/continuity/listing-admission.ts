@@ -41,6 +41,21 @@ export type ListingAnonymousCheckpointWriter = {
     reservation: ListingAnonymousCheckpointReservation | undefined,
     signal: AbortSignal,
   ) => Promise<number | undefined>;
+  /**
+   * Holds the writer for an explicit navigation at exactly `revision` before its reservation is prepared, so that
+   * no acquisition (which cancels the reservation on the server) has to happen between prepare and navigation.
+   */
+  establishNavigationWriter?: (
+    origin: Origin,
+    grant: ListingInitialGrant,
+    revision: number,
+    signal: AbortSignal,
+  ) => Promise<boolean>;
+  /**
+   * `true` when the server accepted this exact navigation. `'replace'` when this tab had to take the writer again
+   * after the reservation was made, which canceled it: the caller must reconcile the canceled reservation and
+   * prepare a replacement naming it before navigating. `false` refuses.
+   */
   deliverAcceptedNavigation: (
     origin: Origin,
     fence: ListingReadbackFence,
@@ -48,8 +63,10 @@ export type ListingAnonymousCheckpointWriter = {
     operation: ListingReturnJournal['operation'],
     receipt: ListingReturnReceipt,
     signal: AbortSignal,
-  ) => Promise<boolean>;
+  ) => Promise<boolean | 'replace'>;
 };
+/** Bound on replacement reservations for one sign-in departure; afterwards the departure is canceled visibly. */
+export const MAX_NAVIGATION_REPLACEMENTS = 2;
 type MarketplaceOwner = Required<Pick<ListingAdmissionProvider, 'bindResource'>> & {
   resolveNavigation: ResolveNavigation;
   checkpointWriter?: ListingAnonymousCheckpointWriter;
@@ -888,27 +905,60 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
     const controller = new AbortController();
     returnRequest = controller;
     publishReturnHold(expected);
+    // A refused departure is canceled visibly instead of waiting forever; the customer can then sign in again.
+    let refused = false;
     const acknowledge = async () => {
+      const writer = marketplaceOwner?.checkpointWriter;
+      let pendingRecord: Extract<ListingReturnJournal, { phase: 'pending' }> = record;
+      const live = () => returnRequest === controller && !controller.signal.aborted && returnRecord === pendingRecord;
       try {
-        if (marketplaceOwner?.checkpointWriter) {
+        if (writer) {
           if (!key) return;
           const synced = await enqueueAnonymousEditSync(expected, grant, key, publication, operation.revision, controller.signal);
-          if (!synced || returnRequest !== controller || controller.signal.aborted || returnRecord !== record
-            || lastAcknowledgedRevision < operation.revision) return;
+          if (!synced || !live() || lastAcknowledgedRevision < operation.revision) return;
+          // Hold the writer before the reservation exists: an acquisition after prepare would cancel it.
+          if (writer.establishNavigationWriter
+            && !await writer.establishNavigationWriter(expected, grant, operation.revision, controller.signal)) {
+            refused = live();
+            return;
+          }
+          if (!live()) return;
         }
-        const receipt = await listingReturnRequest(win!.fetch.bind(win), api, 'prepare', operation, record,
-          grant.credential, controller.signal, { monotonicNow, authorizationTime: () => time() });
-        const now = time();
-        if (returnRequest !== controller || controller.signal.aborted || returnRecord !== record || !receipt
-          || now === undefined || now >= receipt.expiresAt || !returnAllowed(expected, record, 'prepare')
-          || !exactReturnSelection(expected, grant, intent)) return;
-        if (marketplaceOwner?.checkpointWriter) {
-          const acceptedNavigation = await marketplaceOwner.checkpointWriter.deliverAcceptedNavigation(
-            expected, record, grant.credential, operation, receipt, controller.signal,
+        let receipt: ListingReturnReceipt | undefined;
+        for (let replacements = 0; ; replacements++) {
+          receipt = await listingReturnRequest(win!.fetch.bind(win), api, 'prepare', pendingRecord.operation, pendingRecord,
+            grant.credential, controller.signal, { monotonicNow, authorizationTime: () => time() });
+          const now = time();
+          if (!live() || !receipt || now === undefined || now >= receipt.expiresAt
+            || !returnAllowed(expected, pendingRecord, 'prepare') || !exactReturnSelection(expected, grant, intent)) return;
+          if (!writer) break;
+          const acceptedNavigation = await writer.deliverAcceptedNavigation(
+            expected, pendingRecord, grant.credential, pendingRecord.operation, receipt, controller.signal,
           );
-          if (!acceptedNavigation || returnRequest !== controller || controller.signal.aborted || returnRecord !== record) return;
+          if (!live()) return;
+          if (acceptedNavigation === true) break;
+          if (acceptedNavigation !== 'replace' || replacements >= MAX_NAVIGATION_REPLACEMENTS) {
+            refused = true;
+            return;
+          }
+          // The server canceled this reservation when the writer was taken again. Record that, then a replacement
+          // that names it, before anything is sent: a cancellation in between always targets the newest request.
+          const canceledRecord = { ...pendingRecord, phase: 'canceled', receipt, prepared: false } as const;
+          if (!saveReturn(expected, canceledRecord)) return;
+          const replacementOperation = {
+            ...pendingRecord.operation, requestId: win!.crypto.randomUUID(), previousAttemptId: receipt.attemptId,
+          };
+          const replacement = { version: 1, scope: pendingRecord.scope, startedAt: pendingRecord.startedAt,
+            expiresAt: Math.min(pendingRecord.expiresAt, deadline), operation: replacementOperation, phase: 'pending' } as const;
+          if (!validListingReturnOperation(replacementOperation) || !saveReturn(expected, replacement)) {
+            // Only the canceled reservation is recorded: reopen the document so the customer can start again.
+            if (returnRequest === controller && returnRecord === canceledRecord) void restoreAfterReturn(expected);
+            return;
+          }
+          pendingRecord = replacement;
+          publishReturnHold(expected);
         }
-        const prepared = { ...record, phase: 'prepared', receipt } as const;
+        const prepared = { ...pendingRecord, phase: 'prepared', receipt } as const;
         if (!saveReturn(expected, prepared)) return;
         publishReturnHold(expected);
         const preparedRaw = returnRaw;
@@ -923,7 +973,10 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
           && returnRequest === controller && !controller.signal.aborted) launch(receipt, current);
       } catch { /* The same operation remains available for cancellation. */ }
       finally {
-        if (returnRequest === controller) returnRequest = undefined;
+        if (returnRequest === controller) {
+          returnRequest = undefined;
+          if (refused) void cancelReturn(expected);
+        }
       }
     };
     void acknowledge();

@@ -44,6 +44,7 @@ import {
   LISTING_RETURN_ADVANCE_PATH,
   LISTING_RETURN_HANDOFF_PATH,
   LISTING_RETURN_RECONCILE_PATH,
+  LISTING_RETURN_RESOLVE_PATH,
   LISTING_RETURN_RESTORE_PATH,
   LISTING_RETURN_STREAM_PATH,
   type ListingPasswordMethod,
@@ -178,7 +179,36 @@ function createServerHarness() {
     'event: usage\ndata: {"token_usage":{"total_tokens":12}}\n\n',
     'event: done\ndata: {"outcome":"answer"}\n\n',
   ].join('');
-  let preparedRevision = 0;
+  /**
+   * The return reservation, modelled on `grant.prepared` in the custody Lua
+   * (ai-market-backend app/services/listing_browser_credentials.py): an applied anonymous acquisition or edit
+   * cancels it, navigation needs it uncanceled with the accepted revision, and a new reservation must name the
+   * current one as its predecessor.
+   */
+  let prepared: { id: string; navigation: string; revision: number; canceled: boolean } | null = null;
+  const reservationIds = new Map<string, string>();
+  const reservationLog: Array<{ action: 'prepare' | 'cancel'; requestId: string; previousAttemptId: string | null;
+    result: string | number }> = [];
+  /** Real attempt IDs hash the whole navigation; the first one keeps the historical fixture value. */
+  const navigationKey = (op: ListingReturnOperation) => JSON.stringify([op.flowId, op.listingId, op.destination,
+    op.requestId, op.previousAttemptId, op.entry, op.revision, op.selection]);
+  const attemptFor = (op: ListingReturnOperation) => {
+    const key = navigationKey(op);
+    let id = reservationIds.get(key);
+    if (!id) {
+      id = reservationIds.size === 0 ? attemptId : (0xc1 + reservationIds.size).toString(16).repeat(32);
+      reservationIds.set(key, id);
+    }
+    return id;
+  };
+  const pendingReturn = () => prepared !== null && !prepared.canceled;
+  /** `invalidate_navigation()`: only while the grant is not bound to an account. */
+  const invalidateNavigation = () => {
+    if (boundAccountId) return;
+    acceptedNavigationAttemptId = null;
+    acceptedNavigationRevision = 0;
+    if (prepared) prepared.canceled = true;
+  };
   let anonymousSourceRetired = false;
   let flowRevoked = false;
   let writerEpoch = 0;
@@ -198,6 +228,8 @@ function createServerHarness() {
     previousEventId: string | null;
     previousRevision: number;
     nextRevision: number;
+    previousAttemptId?: string | null;
+    previousCanceled?: boolean;
   }>();
   type InjectedFault =
     | 'network'
@@ -331,10 +363,7 @@ function createServerHarness() {
         writerEpoch += 1;
         custodyDocumentId = boundDoc ?? null;
         activeActivationId = reqActivation as string | null;
-        if (!boundAccountId) {
-          acceptedNavigationAttemptId = null;
-          acceptedNavigationRevision = 0;
-        }
+        invalidateNavigation();
         return jsonNoStore(path, { status: 'applied', epoch: writerEpoch, serverTime: serverTime() });
       }
       case LISTING_CHECKPOINT_EDIT_PATH: {
@@ -346,8 +375,11 @@ function createServerHarness() {
           previousEventId: string | null;
           previousRevision: number;
           nextRevision: number;
+          previousAttemptId?: string | null;
+          previousCanceled?: boolean;
           recover?: boolean;
         };
+        const explicitAttempt = Object.hasOwn(editReq, 'previousAttemptId');
         if (editReq.epoch !== writerEpoch || editReq.activationId !== activeActivationId) {
           return jsonNoStore(path, { status: 'stale', serverTime: serverTime() });
         }
@@ -358,7 +390,9 @@ function createServerHarness() {
             || existing.epoch !== editReq.epoch
             || existing.previousEventId !== editReq.previousEventId
             || existing.previousRevision !== editReq.previousRevision
-            || existing.nextRevision !== editReq.nextRevision) {
+            || existing.nextRevision !== editReq.nextRevision
+            || (explicitAttempt && (existing.previousAttemptId !== (editReq.previousAttemptId ?? null)
+              || existing.previousCanceled !== (editReq.previousCanceled ?? false)))) {
             return jsonNoStore(path, { error: 'unavailable' }, 403);
           }
           if (acceptedEditEventId === editReq.eventId && acceptedEditRevision === editReq.nextRevision) {
@@ -370,7 +404,17 @@ function createServerHarness() {
             });
           }
         }
-        if (editReq.previousRevision !== acceptedEditRevision || editReq.previousEventId !== acceptedEditEventId) {
+        // Router: the lifecycle revision must satisfy previousRevision <= grant.revision < nextRevision.
+        if (!existing && !(editReq.previousRevision <= minimumRevision && minimumRevision < editReq.nextRevision)) {
+          return jsonNoStore(path, { status: 'stale', serverTime: serverTime() });
+        }
+        // The reservation predecessor is named explicitly, or taken from the live reservation on first record.
+        const recordedAttempt = existing?.previousAttemptId
+          ?? (explicitAttempt ? editReq.previousAttemptId ?? null : prepared?.id ?? null);
+        const recordedCanceled = existing?.previousCanceled
+          ?? (explicitAttempt ? editReq.previousCanceled ?? false : prepared?.canceled ?? false);
+        if (editReq.previousRevision !== acceptedEditRevision || editReq.previousEventId !== acceptedEditEventId
+          || recordedAttempt !== (prepared?.id ?? null) || recordedCanceled !== (prepared?.canceled ?? false)) {
           return jsonNoStore(path, { status: 'stale', serverTime: serverTime() });
         }
         if (editReq.recover === true) {
@@ -383,11 +427,14 @@ function createServerHarness() {
           previousEventId: editReq.previousEventId,
           previousRevision: editReq.previousRevision,
           nextRevision: editReq.nextRevision,
+          previousAttemptId: recordedAttempt,
+          previousCanceled: recordedCanceled,
         });
         acceptedEditEventId = editReq.eventId;
         acceptedEditRevision = editReq.nextRevision;
         minimumRevision = Math.max(minimumRevision, editReq.nextRevision);
-        acceptedNavigationAttemptId = null;
+        invalidateNavigation();
+        if (prepared) prepared.revision = editReq.nextRevision;
         return jsonNoStore(path, {
           status: 'applied',
           acceptedRevision: editReq.nextRevision,
@@ -403,30 +450,42 @@ function createServerHarness() {
           acceptedEventId: string;
           recover?: boolean;
         };
+        // Router: the named accepted event must be a recorded edit at the navigation revision, else denied.
+        const namedEdit = editRecords.get(navReq.acceptedEventId);
+        if (!namedEdit || namedEdit.nextRevision !== navReq.revision) {
+          return jsonNoStore(path, { error: 'unavailable' }, 403);
+        }
+        const navId = attemptFor(navReq);
         if (navReq.epoch !== writerEpoch
           || navReq.activationId !== activeActivationId
-          || navReq.acceptedEventId !== acceptedEditEventId
-          || navReq.revision !== preparedRevision
-          || acceptedEditRevision !== preparedRevision) {
+          || boundAccountId !== null
+          || !pendingReturn()
+          || prepared!.id !== navId
+          || prepared!.navigation !== navigationKey(navReq)
+          || prepared!.revision <= 0
+          || acceptedEditRevision !== prepared!.revision
+          || navReq.acceptedEventId !== acceptedEditEventId) {
           return jsonNoStore(path, { status: 'stale', serverTime: serverTime() });
         }
-        if (acceptedNavigationAttemptId === attemptId && acceptedNavigationRevision === navReq.revision) {
-          return jsonNoStore(path, {
-            status: 'applied',
-            attemptId,
-            acceptedRevision: navReq.revision,
-            epoch: navReq.epoch,
-            serverTime: serverTime(),
-          });
+        if (acceptedNavigationAttemptId !== null) {
+          return acceptedNavigationAttemptId === prepared!.id
+            ? jsonNoStore(path, {
+              status: 'applied',
+              attemptId: navId,
+              acceptedRevision: navReq.revision,
+              epoch: navReq.epoch,
+              serverTime: serverTime(),
+            })
+            : jsonNoStore(path, { status: 'stale', serverTime: serverTime() });
         }
         if (navReq.recover === true) {
           return jsonNoStore(path, { status: 'pending', serverTime: serverTime() });
         }
-        acceptedNavigationAttemptId = attemptId;
-        acceptedNavigationRevision = navReq.revision;
+        acceptedNavigationAttemptId = navId;
+        acceptedNavigationRevision = acceptedEditRevision;
         return jsonNoStore(path, {
           status: 'applied',
-          attemptId,
+          attemptId: navId,
           acceptedRevision: navReq.revision,
           epoch: navReq.epoch,
           serverTime: serverTime(),
@@ -465,41 +524,82 @@ function createServerHarness() {
           key: keyBytes(),
         });
       case '/listing-continuity/stream':
-        if (anonymousSourceRetired) return jsonNoStore(path, { error: 'unavailable' }, 403);
+        // `turn_begin` refuses while a reservation is pending or an attempt exists.
+        if (anonymousSourceRetired || pendingReturn()) return jsonNoStore(path, { error: 'unavailable' }, 403);
         if (pendingStream) {
           const held = pendingStream;
           pendingStream = undefined;
           return held;
         }
         return sseResponse(path, nextStreamEvents);
-      case '/listing-continuity/return/prepare': {
+      case '/listing-continuity/return/prepare':
+      case '/listing-continuity/return/cancel': {
+        // `return_prepare` / `return_cancel` in the custody Lua.
         if (anonymousSourceRetired) return jsonNoStore(path, { error: 'unavailable' }, 403);
         const op = body as ListingReturnOperation;
-        preparedRevision = op.revision;
-        minimumRevision = Math.max(minimumRevision, op.revision);
+        const cancel = path.endsWith('/cancel');
+        const id = attemptFor(op);
+        const navigation = navigationKey(op);
+        const refuse = () => {
+          reservationLog.push({ action: cancel ? 'cancel' : 'prepare', requestId: op.requestId,
+            previousAttemptId: op.previousAttemptId, result: 403 });
+          return jsonNoStore(path, { error: 'unavailable' }, 403);
+        };
+        const reply = () => {
+          reservationLog.push({ action: cancel ? 'cancel' : 'prepare', requestId: op.requestId,
+            previousAttemptId: op.previousAttemptId, result: id });
+          return jsonNoStore(path, { attemptId: id, expiresAt: expiresAt - 5_000 });
+        };
+        if (prepared && prepared.id === id) {
+          if (prepared.navigation !== navigation) return refuse();
+          if (cancel) {
+            prepared.canceled = true;
+            acceptedNavigationAttemptId = null;
+            acceptedNavigationRevision = 0;
+            return reply();
+          }
+          return pendingReturn() ? reply() : refuse();
+        }
+        if ((op.previousAttemptId ?? '') !== (prepared?.id ?? '') || op.revision < minimumRevision) return refuse();
+        if (!cancel && op.revision <= 0) return refuse();
+        if (!cancel) minimumRevision = op.revision;
+        prepared = { id, navigation, revision: minimumRevision, canceled: cancel };
         acceptedNavigationAttemptId = null;
-        return jsonNoStore(path, { attemptId, expiresAt: expiresAt - 5_000 });
+        acceptedNavigationRevision = 0;
+        return reply();
       }
-      case '/listing-continuity/return/cancel':
-        acceptedNavigationAttemptId = null;
-        return jsonNoStore(path, { attemptId, expiresAt: expiresAt - 5_000 });
+      case LISTING_RETURN_RESOLVE_PATH: {
+        // `return_resolve` in the delivery mount Lua.
+        const op = body as ListingReturnOperation;
+        const id = attemptFor(op);
+        let status: string;
+        if (prepared && prepared.id === id) {
+          status = prepared.navigation !== navigationKey(op) ? 'denied' : prepared.canceled ? 'stale' : 'applied';
+        } else {
+          status = (op.previousAttemptId ?? '') === (prepared?.id ?? '') ? 'never-sent' : 'stale';
+        }
+        return jsonNoStore(path, { status });
+      }
       case LISTING_RETURN_HANDOFF_PATH:
-      case LISTING_RETURN_RECONCILE_PATH:
-        if (acceptedNavigationAttemptId !== attemptId || acceptedNavigationRevision !== preparedRevision) {
+      case LISTING_RETURN_RECONCILE_PATH: {
+        const selected = (body as { attemptId?: string }).attemptId;
+        if (boundAccountId === null && (acceptedNavigationAttemptId === null || selected !== acceptedNavigationAttemptId
+          || prepared?.id !== selected || acceptedNavigationRevision !== prepared.revision)) {
           return jsonNoStore(path, { status: 'pending', serverTime: serverTime() });
         }
         boundAccountId = handoffAccountId;
         anonymousSourceRetired = true;
         return jsonNoStore(path, {
           status: 'completed',
-          attemptId,
+          attemptId: selected,
           accountId: handoffAccountId,
           method: handoffMethod,
-          checkpointRevision: preparedRevision,
+          checkpointRevision: prepared!.revision,
           attemptGeneration: 1,
           serverTime: serverTime(),
           ...(registrationReplacement && { registrationReplacement: true }),
         });
+      }
       case LISTING_RETURN_RESTORE_PATH:
         return jsonNoStore(path, {
           operation: 'restore',
@@ -575,7 +675,7 @@ function createServerHarness() {
         acceptedEditEventId = advance.eventId;
         acceptedEditRevision = advance.nextRevision;
         minimumRevision = Math.max(minimumRevision, advance.nextRevision);
-        if (minimumRevision > preparedRevision) {
+        if (minimumRevision > (prepared?.revision ?? 0)) {
           readbackRevision = minimumRevision;
         }
         return jsonNoStore(path, {
@@ -682,6 +782,32 @@ function createServerHarness() {
     getWriterEpoch: () => writerEpoch,
     getAcceptedEditEventId: () => acceptedEditEventId,
     getNavigation: () => ({ attemptId: acceptedNavigationAttemptId, revision: acceptedNavigationRevision }),
+    getReservation: () => (prepared ? { id: prepared.id, revision: prepared.revision, canceled: prepared.canceled } : null),
+    /** Another tab's applied acquisition that names the current accepted edit (Lua step 5, unbound grant). */
+    foreignAcquire: () => {
+      writerEpoch += 1;
+      custodyDocumentId = `foreign-doc-${writerEpoch}`;
+      activeActivationId = `0f0f0f0f-0000-4000-8000-${String(writerEpoch).padStart(12, '0')}`;
+      invalidateNavigation();
+    },
+    /** Another tab acquires and its edit is accepted at the next revision (Lua steps for document then edit). */
+    foreignEdit: () => {
+      writerEpoch += 1;
+      custodyDocumentId = `foreign-doc-${writerEpoch}`;
+      activeActivationId = `0f0f0f0f-0000-4000-8000-${String(writerEpoch).padStart(12, '0')}`;
+      invalidateNavigation();
+      const eventId = `0e0e0e0e-0000-4000-8000-${String(acceptedEditRevision + 1).padStart(12, '0')}`;
+      editRecords.set(eventId, {
+        bound: false, activationId: activeActivationId, epoch: writerEpoch, previousEventId: acceptedEditEventId,
+        previousRevision: acceptedEditRevision, nextRevision: acceptedEditRevision + 1,
+        previousAttemptId: prepared?.id ?? null, previousCanceled: true,
+      });
+      acceptedEditEventId = eventId;
+      acceptedEditRevision += 1;
+      minimumRevision = Math.max(minimumRevision, acceptedEditRevision);
+      if (prepared) prepared.revision = acceptedEditRevision;
+    },
+    reservationLog,
     getCustody: () => ({
       epoch: writerEpoch,
       activationId: activeActivationId,
@@ -3452,15 +3578,23 @@ describe('listing-marketplace-continuity return adapter, document owner and flag
       fresh.disposeAll();
     });
 
-    it('re-acquires and completes a sign-in navigation that went stale while the server still names its accepted edit', async () => {
-      const server = createServerHarness();
-      server.setHandoff({ accountId: buyerA, method: 'password' });
-      const { view } = await anonymousOriginal(server, 'nav-stale');
-      const baseEventId = server.getAcceptedEditEventId();
+    const returnJournal = () => JSON.parse(sessionStorage.getItem(LISTING_RETURN_JOURNAL)!) as {
+      phase: 'pending' | 'prepared' | 'canceled';
+      operation: { requestId: string; previousAttemptId: string | null; revision: number };
+      receipt?: { attemptId: string };
+    };
+    const callsSince = (server: ReturnType<typeof createServerHarness>, from: number, path: string) =>
+      server.calls.slice(from).filter(c => c.path === path);
+    const startSignIn = () => {
+      fireEvent.click(screen.getByRole('button', { name: copy.askSeller }));
+      fireEvent.click(screen.getByRole('button', { name: copy.sellerSignIn }));
+    };
+    const settle = async () => { await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)); }); };
+
+    /** Another copy of the tab takes the epoch for an edit that never reaches the server: the accepted edit is unchanged. */
+    async function epochTakenWithoutEdit(server: ReturnType<typeof createServerHarness>) {
       const cloneStorage = copyStorage(sessionStorage);
       const { clone, unbind, admission } = await anonymousClone(server, cloneStorage);
-
-      // The clone takes the epoch for an edit that never reaches the server: the accepted edit is unchanged.
       server.injectFailure(LISTING_CHECKPOINT_EDIT_PATH, 'network');
       editThrough(admission(), null, 'Clone edit lost in transit');
       await waitFor(() => expect(server.getWriterEpoch()).toBe(2));
@@ -3468,30 +3602,264 @@ describe('listing-marketplace-continuity return adapter, document owner and flag
       unbind();
       clone.continuity.dispose();
       expect(server.getAcceptedEditRevision()).toBe(1);
+    }
+
+    it('replaces the reservation the server canceled when a stale sign-in navigation re-acquires, then launches once', async () => {
+      const server = createServerHarness();
+      server.setHandoff({ accountId: buyerA, method: 'password' });
+      const { view } = await anonymousOriginal(server, 'nav-stale');
+      const baseEventId = server.getAcceptedEditEventId();
+      await epochTakenWithoutEdit(server);
 
       const start = server.calls.length;
-      fireEvent.click(screen.getByRole('button', { name: copy.askSeller }));
-      fireEvent.click(screen.getByRole('button', { name: copy.sellerSignIn }));
+      startSignIn();
       await waitFor(() => expect(router.push).toHaveBeenCalledExactlyOnceWith(loginHref));
-      const navigations = server.calls.slice(start).filter(c => c.path === LISTING_CHECKPOINT_NAVIGATION_PATH)
-        .map(c => c.body as { epoch: number; acceptedEventId: string });
+      const navigations = callsSince(server, start, LISTING_CHECKPOINT_NAVIGATION_PATH)
+        .map(c => c.body as { epoch: number; acceptedEventId: string; requestId: string; previousAttemptId: string | null });
       expect(navigations).toEqual([
-        expect.objectContaining({ epoch: 1, acceptedEventId: baseEventId }),
-        expect.objectContaining({ epoch: 3, acceptedEventId: baseEventId }),
+        expect.objectContaining({ epoch: 1, acceptedEventId: baseEventId, previousAttemptId: null }),
+        expect.objectContaining({ epoch: 3, acceptedEventId: baseEventId, previousAttemptId: attemptId }),
       ]);
-      expect(server.calls.slice(start).filter(c => c.path === LISTING_CHECKPOINT_DOCUMENT_PATH).map(c => c.body)).toEqual([
+      expect(navigations[1].requestId).not.toBe(navigations[0].requestId);
+      expect(callsSince(server, start, LISTING_CHECKPOINT_DOCUMENT_PATH).map(c => c.body)).toEqual([
         expect.objectContaining({ epoch: 0, recover: true }),
         expect.objectContaining({ epoch: 2, acceptedRevision: 1, acceptedEventId: baseEventId }),
       ]);
-      expect(server.calls.slice(start).filter(c => c.path === LISTING_CHECKPOINT_EDIT_PATH)).toHaveLength(0);
+      // The re-acquisition canceled the first reservation; a replacement naming it was prepared and navigated.
+      expect(server.reservationLog).toEqual([
+        { action: 'prepare', requestId: navigations[0].requestId, previousAttemptId: null, result: attemptId },
+        { action: 'prepare', requestId: navigations[1].requestId, previousAttemptId: attemptId, result: expect.any(String) },
+      ]);
+      const replacementId = server.reservationLog[1].result as string;
+      expect(replacementId).not.toBe(attemptId);
+      expect(server.getReservation()).toEqual({ id: replacementId, revision: 1, canceled: false });
+      expect(server.getNavigation()).toEqual({ attemptId: replacementId, revision: 1 });
+      expect(returnJournal()).toMatchObject({ phase: 'prepared', receipt: { attemptId: replacementId },
+        operation: { previousAttemptId: attemptId, revision: 1 } });
+      expect(callsSince(server, start, LISTING_CHECKPOINT_EDIT_PATH)).toHaveLength(0);
       expect(server.getWriterEpoch()).toBe(3);
       expect(server.getAcceptedEditRevision()).toBe(1);
-      expect(server.getNavigation()).toEqual({ attemptId, revision: 1 });
+      expect(server.getAcceptedEditEventId()).toBe(baseEventId);
       expect(readJournal(sessionStorage).conflict).toBeUndefined();
       expect(screen.queryByText(copy.writerConflict)).toBeNull();
+
+      // Sign-in completes with exactly one handoff for the replacement attempt.
+      await act(async () => { setAuth(buyerA, true); });
+      view.rerender(renderMarketplaceSurface(peekMarketplaceListingContinuity(document) ?? undefined, 'nav-stale-bound'));
+      await settle();
+      expect(router.push).toHaveBeenCalledTimes(1);
       view.unmount();
       server.disposeAll();
     });
+
+    it('takes the writer before preparing a sign-in after a plain reload, and navigates the reservation it made', async () => {
+      const server = createServerHarness();
+      server.setHandoff({ accountId: buyerA, method: 'password' });
+      let { orig, view } = await anonymousOriginal(server, 'reload-sign-in');
+      const acceptedEventId = server.getAcceptedEditEventId();
+      view.unmount();
+      orig.continuity.dispose();
+      orig = server.makeDocumentContinuity();
+      view = render(renderMarketplaceSurface(orig.continuity, 'reload-sign-in-reloaded'));
+      await waitFor(() => expect(currentQuestion()).toBe('Shared base text'));
+      // The reload alone takes nothing: the grant floor already covers the accepted revision.
+      await settle();
+      expect(server.getWriterEpoch()).toBe(1);
+
+      const start = server.calls.length;
+      startSignIn();
+      await waitFor(() => expect(router.push).toHaveBeenCalledExactlyOnceWith(loginHref));
+      const paths = server.calls.slice(start).map(c => c.path);
+      const acquisition = server.calls.slice(start).findIndex(c => c.path === LISTING_CHECKPOINT_DOCUMENT_PATH
+        && (c.body as { recover?: boolean }).recover !== true);
+      expect(acquisition).toBeGreaterThanOrEqual(0);
+      expect(acquisition).toBeLessThan(paths.indexOf('/listing-continuity/return/prepare'));
+      expect(server.calls[start + acquisition].body).toMatchObject({ epoch: 1, acceptedRevision: 1, acceptedEventId });
+      expect(paths.filter(p => p === '/listing-continuity/return/prepare')).toHaveLength(1);
+      expect(callsSince(server, start, LISTING_CHECKPOINT_NAVIGATION_PATH).map(c => c.body)).toEqual([
+        expect.objectContaining({ epoch: 2, acceptedEventId }),
+      ]);
+      expect(server.getReservation()).toEqual({ id: attemptId, revision: 1, canceled: false });
+      expect(server.getNavigation()).toEqual({ attemptId, revision: 1 });
+      expect(server.getAcceptedEditEventId()).toBe(acceptedEventId);
+      expect(callsSince(server, start, LISTING_CHECKPOINT_EDIT_PATH)).toHaveLength(0);
+
+      // Signing in completes the departure with exactly one handoff.
+      route(loginHref);
+      view.rerender(renderMarketplaceSurface(orig.continuity, 'reload-sign-in-login'));
+      await act(async () => { setAuth(buyerA, true); });
+      route(destination);
+      view.rerender(renderMarketplaceSurface(orig.continuity, 'reload-sign-in-bound'));
+      await waitFor(() => expect(currentQuestion()).toBe('Shared base text'));
+      expect(callsSince(server, start, LISTING_RETURN_HANDOFF_PATH).map(c => (c.body as { attemptId: string }).attemptId))
+        .toEqual([attemptId]);
+      expect(router.push).toHaveBeenCalledTimes(1);
+      expect(writes.createInquiry).not.toHaveBeenCalled();
+      view.unmount();
+      server.disposeAll();
+    });
+
+    it('replaces the reservation again when ownership is lost a second time during the replacement', async () => {
+      const server = createServerHarness();
+      server.setHandoff({ accountId: buyerA, method: 'password' });
+      const { view } = await anonymousOriginal(server, 'nav-second-loss');
+      const acceptedEventId = server.getAcceptedEditEventId();
+      await epochTakenWithoutEdit(server);
+      // The first prepare passes; right after the replacement is prepared another tab takes the writer again.
+      server.injectFailure('/listing-continuity/return/prepare', execute => execute());
+      server.injectFailure('/listing-continuity/return/prepare', async execute => {
+        const reply = await execute();
+        server.foreignAcquire();
+        return reply;
+      });
+
+      startSignIn();
+      await waitFor(() => expect(router.push).toHaveBeenCalledExactlyOnceWith(loginHref));
+      expect(server.reservationLog.map(entry => entry.action)).toEqual(['prepare', 'prepare', 'prepare']);
+      const [first, second, third] = server.reservationLog;
+      expect(second.previousAttemptId).toBe(first.result);
+      expect(third.previousAttemptId).toBe(second.result);
+      expect(new Set([first.result, second.result, third.result]).size).toBe(3);
+      expect(server.getReservation()).toEqual({ id: third.result, revision: 1, canceled: false });
+      expect(server.getNavigation()).toEqual({ attemptId: third.result, revision: 1 });
+      expect(returnJournal()).toMatchObject({ phase: 'prepared', receipt: { attemptId: third.result } });
+      expect(server.getAcceptedEditEventId()).toBe(acceptedEventId);
+      await settle();
+      expect(router.push).toHaveBeenCalledTimes(1);
+      view.unmount();
+      server.disposeAll();
+    });
+
+    it('stops after a bounded number of replacements and cancels the departure so the customer can try again', async () => {
+      const server = createServerHarness();
+      server.setHandoff({ accountId: buyerA, method: 'password' });
+      const { view } = await anonymousOriginal(server, 'nav-exhausted');
+      // Every reservation is lost to another tab's acquisition right after it is prepared.
+      for (let i = 0; i < 6; i++) {
+        server.injectFailure('/listing-continuity/return/prepare', async execute => {
+          const reply = await execute();
+          server.foreignAcquire();
+          return reply;
+        });
+      }
+      const start = server.calls.length;
+      startSignIn();
+      await waitFor(() => expect(returnJournal().phase).toBe('canceled'));
+      await settle();
+      expect(router.push).not.toHaveBeenCalled();
+      // Initial reservation plus MAX_NAVIGATION_REPLACEMENTS replacements, then one cancellation of the newest.
+      const prepares = server.reservationLog.filter(entry => entry.action === 'prepare');
+      expect(prepares).toHaveLength(3);
+      const cancels = server.reservationLog.filter(entry => entry.action === 'cancel');
+      expect(cancels).toEqual([expect.objectContaining({ requestId: prepares[2].requestId, result: prepares[2].result })]);
+      expect(server.getReservation()).toMatchObject({ id: prepares[2].result, canceled: true });
+      expect(server.getNavigation()).toEqual({ attemptId: null, revision: 0 });
+      expect(callsSince(server, start, LISTING_CHECKPOINT_NAVIGATION_PATH).length).toBeLessThanOrEqual(3);
+      expect(server.calls.slice(start).length).toBeLessThan(40);
+      // The customer is back in the editor with the sign-in choice and can try again.
+      await waitFor(() => expect(screen.getByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' }).readOnly).toBe(false));
+      expect(screen.queryByText(copy.sellerAuthPending)).toBeNull();
+      expect(screen.getByRole('button', { name: copy.sellerSignIn })).toBeTruthy();
+      expect(currentQuestion()).toBe('Shared base text');
+      view.unmount();
+      server.disposeAll();
+    });
+
+    it('refuses and cancels a sign-in departure when the server holds another tab\'s edit', async () => {
+      const server = createServerHarness();
+      server.setHandoff({ accountId: buyerA, method: 'password' });
+      const { view } = await anonymousOriginal(server, 'nav-foreign-edit');
+      // Another tab's edit is accepted between this tab's prepare and its navigation.
+      server.injectFailure('/listing-continuity/return/prepare', async execute => {
+        const reply = await execute();
+        server.foreignEdit();
+        return reply;
+      });
+      const start = server.calls.length;
+      startSignIn();
+      await waitFor(() => expect(returnJournal().phase).toBe('canceled'));
+      await settle();
+      expect(router.push).not.toHaveBeenCalled();
+      expect(server.reservationLog.filter(entry => entry.action === 'prepare')).toHaveLength(1);
+      expect(server.getNavigation()).toEqual({ attemptId: null, revision: 0 });
+      // No acquisition over another tab's edit: the projection was read with recover:true only.
+      expect(nonRecoverDocumentsSince(server, start)).toHaveLength(0);
+      expect(server.getAcceptedEditRevision()).toBe(2);
+      expect(readJournal(sessionStorage).conflict).toEqual({ acceptedRevision: 2, acceptedEventId: server.getAcceptedEditEventId() });
+      // The other tab's edit raised the server floor above this tab's checkpoint, so nothing is restored here.
+      await waitFor(() => expect(screen.queryByText(copy.sellerAuthPending)).toBeNull());
+      expect(server.reservationLog.filter(entry => entry.action === 'cancel')).toHaveLength(1);
+      view.unmount();
+      server.disposeAll();
+    });
+
+    type Step = 'acquire' | 'prepare' | 'navigation' | 'reacquire' | 'replacement-prepare' | 'replacement-navigation';
+    it.each<Step>(['acquire', 'prepare', 'navigation', 'reacquire', 'replacement-prepare', 'replacement-navigation'])(
+      'lets the customer cancel while the sign-in departure is at its %s step: nothing launches',
+      async step => {
+        const server = createServerHarness();
+        server.setHandoff({ accountId: buyerA, method: 'password' });
+        let { orig, view } = await anonymousOriginal(server, `nav-cancel-${step}`);
+        if (step === 'acquire') {
+          // A plain reload holds no writer, so the departure starts by acquiring one.
+          view.unmount();
+          orig.continuity.dispose();
+          orig = server.makeDocumentContinuity();
+          view = render(renderMarketplaceSurface(orig.continuity, `nav-cancel-${step}-reloaded`));
+          await waitFor(() => expect(currentQuestion()).toBe('Shared base text'));
+          await settle();
+        } else if (step !== 'prepare' && step !== 'navigation') {
+          await epochTakenWithoutEdit(server);
+        }
+        let release!: () => void;
+        const gate = new Promise<void>(resolve => { release = resolve; });
+        let held = false;
+        const hold: Parameters<typeof server.injectFailure>[1] = async execute => {
+          held = true;
+          await gate;
+          return await execute();
+        };
+        const pass: Parameters<typeof server.injectFailure>[1] = execute => execute();
+        if (step === 'acquire') server.injectFailure(LISTING_CHECKPOINT_DOCUMENT_PATH, hold);
+        if (step === 'prepare') server.injectFailure('/listing-continuity/return/prepare', hold);
+        if (step === 'navigation') server.injectFailure(LISTING_CHECKPOINT_NAVIGATION_PATH, hold);
+        if (step === 'reacquire') {
+          server.injectFailure(LISTING_CHECKPOINT_DOCUMENT_PATH, pass);
+          server.injectFailure(LISTING_CHECKPOINT_DOCUMENT_PATH, hold);
+        }
+        if (step === 'replacement-prepare') {
+          server.injectFailure('/listing-continuity/return/prepare', pass);
+          server.injectFailure('/listing-continuity/return/prepare', hold);
+        }
+        if (step === 'replacement-navigation') {
+          server.injectFailure(LISTING_CHECKPOINT_NAVIGATION_PATH, pass);
+          server.injectFailure(LISTING_CHECKPOINT_NAVIGATION_PATH, hold);
+        }
+
+        startSignIn();
+        await waitFor(() => expect(held).toBe(true));
+        expect(screen.getByText(copy.sellerAuthPending)).toBeTruthy();
+        fireEvent.click(screen.getByRole('button', { name: copy.cancel }));
+        await waitFor(() => expect(returnJournal().phase).toBe('canceled'));
+        await act(async () => { release(); });
+        await settle();
+        await settle();
+
+        expect(router.push).not.toHaveBeenCalled();
+        expect(returnJournal().phase).toBe('canceled');
+        // Whatever reached the server is canceled and no navigation stands for any reservation.
+        expect(server.getReservation()?.canceled ?? true).toBe(true);
+        expect(server.getNavigation()).toEqual({ attemptId: null, revision: 0 });
+        // The cancellation named the newest request, so no superseded reservation can be revived.
+        const cancels = server.reservationLog.filter(entry => entry.action === 'cancel');
+        expect(cancels).toHaveLength(1);
+        expect(cancels[0].requestId).toBe(returnJournal().operation.requestId);
+        await waitFor(() => expect(screen.getByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' }).readOnly).toBe(false));
+        expect(currentQuestion()).toBe('Shared base text');
+        view.unmount();
+        server.disposeAll();
+      },
+    );
 
     it('terminates alternating edits in two tabs with bounded requests and no automatic takeover', async () => {
       const server = createServerHarness();
