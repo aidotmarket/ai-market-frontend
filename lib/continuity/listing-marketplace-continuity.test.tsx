@@ -49,6 +49,7 @@ import {
   type ListingPasswordMethod,
 } from './listing-password-http';
 import { LISTING_RETURN_JOURNAL } from './listing-return-journal';
+import { openListingCheckpoint, type ListingAdmission } from './listing';
 
 const router = vi.hoisted(() => ({ replace: vi.fn(), link: vi.fn(), push: vi.fn() }));
 const writes = vi.hoisted(() => ({ createInquiry: vi.fn(), replyToConversation: vi.fn(), getConversation: vi.fn() }));
@@ -2770,6 +2771,374 @@ describe('listing-marketplace-continuity return adapter, document owner and flag
 
     view.unmount();
     server.disposeAll();
+  });
+
+  describe('writer epoch acquisition proof and fenced-writer recovery (independent copied storage)', () => {
+    type Journal = {
+      epoch: number;
+      activationId: string | null;
+      acceptedRevision: number;
+      acceptedEventId: string | null;
+      pendingEdit?: { eventId: string; nextRevision: number; sealId?: string };
+      pendingBoundRevision?: number;
+      unsentSeal?: { revision: number; sealId: string };
+      conflict?: { acceptedRevision: number; acceptedEventId: string | null };
+    };
+    const readJournal = (storage: Storage) => JSON.parse(storage.getItem(LISTING_WRITER_JOURNAL)!) as Journal;
+    const slot = `ai-market:continuity:${flowId}`;
+
+    function editThrough(admission: ListingAdmission, accountId: string | null, question: string): number {
+      const opened = openListingCheckpoint(admission, accountId, () => true);
+      if (!opened) throw new Error('checkpoint unavailable');
+      try {
+        const saved = opened.checkpoint.accept({ type: 'edit-question', question });
+        if (saved.status !== 'accepted') throw new Error(`edit refused: ${saved.status}`);
+        return saved.snapshot.revision;
+      } finally {
+        opened.checkpoint.release();
+      }
+    }
+
+    function readThrough(admission: ListingAdmission, accountId: string | null) {
+      const opened = openListingCheckpoint(admission, accountId, () => true);
+      if (!opened) return;
+      opened.checkpoint.release();
+      return { question: opened.snapshot.draft.question, revision: opened.snapshot.revision };
+    }
+
+    async function anonymousOriginal(server: ReturnType<typeof createServerHarness>, key: string) {
+      vi.stubEnv('NEXT_PUBLIC_LISTING_CONTINUITY_ENABLED', 'true');
+      vi.stubEnv('NEXT_PUBLIC_LISTING_PASSWORD_RETURN_ENABLED', 'true');
+      const orig = server.makeDocumentContinuity();
+      const view = render(renderMarketplaceSurface(orig.continuity, key));
+      const textarea = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' });
+      await waitFor(() => expect(textarea.readOnly).toBe(false));
+      editQuestion('Shared base text');
+      await screen.findByRole('button', { name: 'Ask allAI' });
+      await waitFor(() => expect(server.getAcceptedEditRevision()).toBe(1));
+      await waitFor(() => expect(readJournal(sessionStorage).pendingEdit).toBeUndefined());
+      return { orig, view };
+    }
+
+    async function anonymousClone(server: ReturnType<typeof createServerHarness>, storage: Storage) {
+      const clone = server.makeDocumentContinuity(storage);
+      clone.continuity.admissionProvider.observeRoute(destination);
+      const unbind = clone.continuity.admissionProvider.bindResource!({ listingId, destination });
+      await waitFor(() => expect(clone.continuity.admissionProvider.snapshot().admission).toBeDefined());
+      return { clone, unbind, admission: () => clone.continuity.admissionProvider.snapshot().admission! };
+    }
+
+    async function boundOriginal(server: ReturnType<typeof createServerHarness>, key: string) {
+      const { orig, view } = await anonymousOriginal(server, key);
+      fireEvent.click(screen.getByRole('button', { name: copy.askSeller }));
+      fireEvent.click(screen.getByRole('button', { name: copy.sellerSignIn }));
+      await waitFor(() => expect(router.push).toHaveBeenCalledExactlyOnceWith(loginHref));
+      await act(async () => { setAuth(buyerA, true); });
+      view.rerender(renderMarketplaceSurface(orig.continuity, `${key}-bound`));
+      await waitFor(() => expect(currentQuestion()).toBe('Shared base text'));
+      await waitFor(() => expect(server.calls.filter(c => c.path === LISTING_RETURN_ADVANCE_PATH)).toHaveLength(1));
+      await waitFor(() => expect(readJournal(sessionStorage).pendingEdit).toBeUndefined());
+      return { orig, view };
+    }
+
+    const nonRecoverDocumentsSince = (server: ReturnType<typeof createServerHarness>, from: number) =>
+      server.calls.slice(from).filter(c => c.path === LISTING_CHECKPOINT_DOCUMENT_PATH
+        && (c.body as { recover?: boolean }).recover !== true);
+
+    it("rejects a stale anonymous clone's acquisition without effect; the original keeps editing and reloads", async () => {
+      const server = createServerHarness();
+      server.setHandoff({ accountId: buyerA, method: 'password' });
+      let { orig, view } = await anonymousOriginal(server, 'astra-anon');
+      const baseEventId = server.getAcceptedEditEventId();
+
+      const cloneStorage = copyStorage(sessionStorage);
+      const { clone, unbind, admission } = await anonymousClone(server, cloneStorage);
+      expect(server.getWriterEpoch()).toBe(1);
+
+      // The original advances after cloning.
+      editQuestion('Original advanced after the clone');
+      await waitFor(() => expect(server.getAcceptedEditRevision()).toBe(2));
+      await waitFor(() => expect(readJournal(sessionStorage).pendingEdit).toBeUndefined());
+      const custodyBefore = server.getCustody();
+      const originalEdit = server.getAcceptedEditEventId();
+
+      // The stale clone makes an explicit edit at the same revision number with different text.
+      const cloneStart = server.calls.length;
+      expect(editThrough(admission(), null, 'Stale clone edit')).toBe(2);
+      await waitFor(() => expect(readJournal(cloneStorage).conflict).toEqual({
+        acceptedRevision: 2,
+        acceptedEventId: originalEdit,
+      }));
+      // It acquired only by naming its OWN last accepted edit, which the server rejected with no effect.
+      expect(nonRecoverDocumentsSince(server, cloneStart).map(c => c.body)).toEqual([
+        expect.objectContaining({ epoch: 1, acceptedRevision: 1, acceptedEventId: baseEventId }),
+      ]);
+      expect(server.calls.slice(cloneStart).filter(c => c.path === LISTING_CHECKPOINT_EDIT_PATH)).toHaveLength(0);
+      expect(server.calls.slice(cloneStart).filter(c => c.path === LISTING_CHECKPOINT_NAVIGATION_PATH)).toHaveLength(0);
+      expect(server.getCustody()).toEqual(custodyBefore);
+      // Explicit, visible and recoverable: the clone keeps its own text and reports the conflict.
+      expect(admission().writerConflict?.current()).toBe(true);
+      expect(readThrough(admission(), null)).toEqual({ question: 'Stale clone edit', revision: 2 });
+      // A further explicit clone edit performs no network write.
+      const afterConflict = server.calls.length;
+      editThrough(admission(), null, 'Stale clone edit, again');
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)); });
+      expect(server.calls.slice(afterConflict).filter(c => c.path.startsWith('/listing-continuity/checkpoint'))).toHaveLength(0);
+      unbind();
+      clone.continuity.dispose();
+
+      // The original keeps editing under its epoch and reloads completely.
+      editQuestion('Original keeps editing');
+      await waitFor(() => expect(server.getAcceptedEditRevision()).toBe(3));
+      expect(server.getWriterEpoch()).toBe(1);
+      view.unmount();
+      orig.continuity.dispose();
+      orig = server.makeDocumentContinuity();
+      view = render(renderMarketplaceSurface(orig.continuity, 'astra-anon-reload'));
+      await waitFor(() => expect(currentQuestion()).toBe('Original keeps editing'));
+      expect(screen.queryByText(copy.writerConflict)).toBeNull();
+      editQuestion('Original after reload');
+      await waitFor(() => expect(server.getAcceptedEditRevision()).toBe(4));
+      expect(writes.createInquiry).not.toHaveBeenCalled();
+      view.unmount();
+      server.disposeAll();
+    });
+
+    it("rejects a stale bound clone's acquisition without effect; the original keeps editing and reloads completed", async () => {
+      const server = createServerHarness();
+      server.setHandoff({ accountId: buyerA, method: 'password' });
+      let { orig, view } = await boundOriginal(server, 'astra-bound');
+      const boundBase = server.getAcceptedEditRevision();
+      const baseEventId = server.getAcceptedEditEventId();
+      const epoch = server.getWriterEpoch();
+
+      const cloneStorage = copyStorage(sessionStorage);
+      const clone = server.makeDocumentContinuity(cloneStorage);
+      const cloneCompletion = await clone.continuity.returnAdapter.reconcile(
+        { document, pathname: destination },
+        new AbortController().signal,
+      );
+      expect(cloneCompletion).toMatchObject({ status: 'completed', readbackRevision: boundBase });
+      if (cloneCompletion.status !== 'completed') throw new Error('Expected completed clone readback');
+      expect(server.getWriterEpoch()).toBe(epoch);
+
+      editQuestion('Original bound edit after the clone');
+      await waitFor(() => expect(server.getAcceptedEditRevision()).toBe(boundBase + 1));
+      await waitFor(() => expect(readJournal(sessionStorage).pendingEdit).toBeUndefined());
+      const custodyBefore = server.getCustody();
+      const originalEdit = server.getAcceptedEditEventId();
+
+      const cloneStart = server.calls.length;
+      expect(editThrough(cloneCompletion.admission, buyerA, 'Stale bound clone edit')).toBe(boundBase + 1);
+      await waitFor(() => expect(readJournal(cloneStorage).conflict).toEqual({
+        acceptedRevision: boundBase + 1,
+        acceptedEventId: originalEdit,
+      }));
+      expect(nonRecoverDocumentsSince(server, cloneStart).map(c => c.body)).toEqual([
+        expect.objectContaining({ epoch, acceptedRevision: boundBase, acceptedEventId: baseEventId }),
+      ]);
+      expect(server.calls.slice(cloneStart).filter(c => c.path === LISTING_RETURN_ADVANCE_PATH)).toHaveLength(0);
+      expect(server.getCustody()).toEqual(custodyBefore);
+      expect(cloneCompletion.admission.writerConflict?.current()).toBe(true);
+      expect(readThrough(cloneCompletion.admission, buyerA)).toEqual({
+        question: 'Stale bound clone edit',
+        revision: boundBase + 1,
+      });
+      clone.continuity.dispose();
+
+      editQuestion('Original bound keeps editing');
+      await waitFor(() => expect(server.getAcceptedEditRevision()).toBe(boundBase + 2));
+      expect(server.getWriterEpoch()).toBe(epoch);
+
+      view.unmount();
+      orig.continuity.dispose();
+      advanceAuthSessionOwner(false);
+      orig = server.makeDocumentContinuity();
+      view = render(renderMarketplaceSurface(orig.continuity, 'astra-bound-reload'));
+      await waitFor(() => expect(currentQuestion()).toBe('Original bound keeps editing'));
+      const reload = await orig.continuity.returnAdapter.reconcile(
+        { document, pathname: destination },
+        new AbortController().signal,
+      );
+      expect(reload).toMatchObject({ status: 'completed', readbackRevision: boundBase + 2 });
+      expect(server.getWriterEpoch()).toBe(epoch);
+      expect(writes.createInquiry).not.toHaveBeenCalled();
+      view.unmount();
+      server.disposeAll();
+    });
+
+    it.each(['original-first', 'clone-first'] as const)(
+      "recovers the original after a clone copies an in-flight edit plus a later sealed edit (%s)",
+      async order => {
+        const server = createServerHarness();
+        server.setHandoff({ accountId: buyerA, method: 'password' });
+        let { orig, view } = await boundOriginal(server, `fable-${order}`);
+        const base = server.getAcceptedEditRevision();
+        const epoch = server.getWriterEpoch();
+
+        // E1 (base+1) commits but its acknowledgement is held; base+2 is sealed locally behind it.
+        let releaseE1!: () => void;
+        server.injectFailure(LISTING_RETURN_ADVANCE_PATH, async execute => {
+          const committed = await execute();
+          await new Promise<void>(resolve => { releaseE1 = resolve; });
+          return committed;
+        });
+        editQuestion('Fable E1 in flight');
+        await waitFor(() => expect(server.getAcceptedEditRevision()).toBe(base + 1));
+        editQuestion('Fable N+2 sealed behind E1');
+        await waitFor(() => expect(readJournal(sessionStorage).pendingBoundRevision).toBe(base + 2));
+        const copied = readJournal(sessionStorage);
+        expect(copied.pendingEdit?.nextRevision).toBe(base + 1);
+        expect(copied.unsentSeal?.revision).toBe(base + 2);
+        const cloneStorage = copyStorage(sessionStorage);
+
+        const reconcileClone = async () => {
+          const clone = server.makeDocumentContinuity(cloneStorage);
+          const completion = await clone.continuity.returnAdapter.reconcile(
+            { document, pathname: destination },
+            new AbortController().signal,
+          );
+          clone.continuity.dispose();
+          return completion;
+        };
+
+        let cloneCompletion: Awaited<ReturnType<typeof reconcileClone>>;
+        if (order === 'original-first') {
+          await act(async () => { releaseE1(); });
+          await waitFor(() => expect(server.getAcceptedEditRevision()).toBe(base + 2));
+          await waitFor(() => expect(readJournal(sessionStorage).pendingEdit).toBeUndefined());
+          const cloneStart = server.calls.length;
+          cloneCompletion = await reconcileClone();
+          // The clone reads back the original's N+2 as its own copied seal: no acquisition, no epoch change.
+          expect(cloneCompletion).toMatchObject({ status: 'completed', readbackRevision: base + 2 });
+          expect(nonRecoverDocumentsSince(server, cloneStart)).toHaveLength(0);
+          expect(server.getWriterEpoch()).toBe(epoch);
+        } else {
+          // The clone reconciles first and, like a reload, takes the epoch to deliver the copied seal.
+          cloneCompletion = await reconcileClone();
+          expect(cloneCompletion).toMatchObject({ status: 'completed', readbackRevision: base + 2 });
+          expect(server.getWriterEpoch()).toBe(epoch + 1);
+          await act(async () => { releaseE1(); });
+          // The fenced original recognises its own seal under the new epoch and settles without writing.
+          await waitFor(() => expect(readJournal(sessionStorage)).toMatchObject({
+            epoch: epoch + 1,
+            activationId: null,
+            acceptedRevision: base + 2,
+          }));
+          expect(readJournal(sessionStorage).conflict).toBeUndefined();
+          expect(server.getWriterEpoch()).toBe(epoch + 1);
+        }
+        expect(server.getAcceptedEditRevision()).toBe(base + 2);
+
+        // The original's next edit reaches the server.
+        editQuestion('Fable original next edit');
+        await waitFor(() => expect(server.getAcceptedEditRevision()).toBe(base + 3));
+        expect(readJournal(sessionStorage).conflict).toBeUndefined();
+        expect(screen.queryByText(copy.writerConflict)).toBeNull();
+
+        // The original's reload returns completed at the latest revision.
+        view.unmount();
+        orig.continuity.dispose();
+        advanceAuthSessionOwner(false);
+        orig = server.makeDocumentContinuity();
+        view = render(renderMarketplaceSurface(orig.continuity, `fable-${order}-reload`));
+        await waitFor(() => expect(currentQuestion()).toBe('Fable original next edit'));
+        const reload = await orig.continuity.returnAdapter.reconcile(
+          { document, pathname: destination },
+          new AbortController().signal,
+        );
+        expect(reload).toMatchObject({ status: 'completed', readbackRevision: base + 3 });
+        expect(writes.createInquiry).not.toHaveBeenCalled();
+        expect(writes.replyToConversation).not.toHaveBeenCalled();
+        view.unmount();
+        server.disposeAll();
+      },
+    );
+
+    it('keeps both texts when two copies seal different content at the same revision, with a visible conflict', async () => {
+      const server = createServerHarness();
+      server.setHandoff({ accountId: buyerA, method: 'password' });
+      let { orig, view } = await anonymousOriginal(server, 'same-rev');
+      const cloneStorage = copyStorage(sessionStorage);
+      const { clone, unbind, admission } = await anonymousClone(server, cloneStorage);
+
+      // The clone edits first and legitimately acquires by naming the shared accepted edit.
+      expect(editThrough(admission(), null, 'Clone text B')).toBe(2);
+      await waitFor(() => expect(server.getAcceptedEditRevision()).toBe(2));
+      await waitFor(() => expect(readJournal(cloneStorage).pendingEdit).toBeUndefined());
+      const cloneEdit = server.getAcceptedEditEventId();
+      const custodyAfterClone = server.getCustody();
+      expect(custodyAfterClone.epoch).toBe(2);
+
+      // The original then seals different text at the same revision number; its edit is fenced.
+      const origStart = server.calls.length;
+      editQuestion('Original text A');
+      await waitFor(() => expect(readJournal(sessionStorage).conflict).toEqual({
+        acceptedRevision: 2,
+        acceptedEventId: cloneEdit,
+      }));
+      expect(await screen.findByText(copy.writerConflict)).toBeTruthy();
+      expect(currentQuestion()).toBe('Original text A');
+      // Recovery read the projection through recover:true only; no takeover of the clone's edit.
+      expect(nonRecoverDocumentsSince(server, origStart)).toHaveLength(0);
+      expect(server.calls.slice(origStart).filter(c => c.path === LISTING_CHECKPOINT_DOCUMENT_PATH).map(c => c.body))
+        .toEqual([expect.objectContaining({ epoch: 0, recover: true })]);
+      expect(server.getCustody()).toEqual(custodyAfterClone);
+
+      // Neither text is lost: the clone's text is current on the server and in the clone; the original keeps its own.
+      expect(readThrough(admission(), null)).toEqual({ question: 'Clone text B', revision: 2 });
+      editQuestion('Original text A, still local');
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)); });
+      expect(server.getCustody()).toEqual(custodyAfterClone);
+      unbind();
+      clone.continuity.dispose();
+
+      // The conflict and the original's own text survive its reload.
+      view.unmount();
+      orig.continuity.dispose();
+      orig = server.makeDocumentContinuity();
+      view = render(renderMarketplaceSurface(orig.continuity, 'same-rev-reload'));
+      await waitFor(() => expect(currentQuestion()).toBe('Original text A, still local'));
+      expect(await screen.findByText(copy.writerConflict)).toBeTruthy();
+      expect(server.getCustody()).toEqual(custodyAfterClone);
+      expect(sessionStorage.getItem(slot)).not.toBe(cloneStorage.getItem(slot));
+      expect(writes.createInquiry).not.toHaveBeenCalled();
+      view.unmount();
+      server.disposeAll();
+    });
+
+    it('terminates alternating edits in two tabs with bounded requests and no automatic takeover', async () => {
+      const server = createServerHarness();
+      server.setHandoff({ accountId: buyerA, method: 'password' });
+      const { view } = await anonymousOriginal(server, 'alternate');
+      const cloneStorage = copyStorage(sessionStorage);
+      const { clone, unbind, admission } = await anonymousClone(server, cloneStorage);
+      const start = server.calls.length;
+
+      for (let round = 0; round < 4; round++) {
+        editThrough(admission(), null, `Clone round ${round}`);
+        await waitFor(() => expect(readJournal(cloneStorage).pendingEdit).toBeUndefined());
+        editQuestion(`Original round ${round}`);
+        await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)); });
+      }
+      // The clone took the epoch once by naming the shared accepted edit and kept writing; the original was fenced
+      // once, read the projection once, stopped in conflict and never wrote again.
+      expect(server.getWriterEpoch()).toBe(2);
+      expect(server.getAcceptedEditRevision()).toBe(5);
+      expect(readJournal(sessionStorage).conflict).toBeDefined();
+      expect(readJournal(cloneStorage).conflict).toBeUndefined();
+      const documents = server.calls.slice(start).filter(c => c.path === LISTING_CHECKPOINT_DOCUMENT_PATH);
+      expect(documents.filter(c => (c.body as { recover?: boolean }).recover !== true)).toHaveLength(1);
+      expect(documents.filter(c => (c.body as { recover?: boolean }).recover === true)).toHaveLength(1);
+      expect(server.calls.slice(start).length).toBeLessThan(40);
+      expect(await screen.findByText(copy.writerConflict)).toBeTruthy();
+      expect(currentQuestion()).toBe('Original round 3');
+      expect(readThrough(admission(), null)?.question).toBe('Clone round 3');
+      unbind();
+      clone.continuity.dispose();
+      view.unmount();
+      server.disposeAll();
+    });
   });
 
   it('retires a refused correlated registration, registers once uncorrelated, and lets the later 201 cause no handoff, key release or source retirement', async () => {

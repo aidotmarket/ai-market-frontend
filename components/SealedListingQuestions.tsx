@@ -93,6 +93,8 @@ function subscribeVisibility(listener: () => void) {
 const isVisible = () => document.visibilityState === 'visible';
 const serverVisibility = () => false;
 
+const subscribeNothing = () => () => {};
+
 export default function SealedListingQuestions({ admission, listingId, listingSlug, ...links }: ListingInformationLinks & {
   admission: ListingAdmission | null;
   listingId: string;
@@ -116,6 +118,12 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
   const hold = visible ? admissionInput?.returnHold : undefined;
   const returnHold = hold?.listingId === listingId && hold.destination === destination ? hold : undefined;
   const [view, setView] = useState<View>({ snapshot: null });
+  const conflictSource = admission?.writerConflict;
+  const writerConflict = useSyncExternalStore(
+    conflictSource?.subscribe ?? subscribeNothing,
+    () => conflictSource?.current() ?? false,
+    () => false,
+  );
   const returnedDraft = useRef<{ admission: ListingAdmission; question: string }>(null);
   const suspendedAdmissions = useRef(new WeakSet<ListingAdmission>());
   const controls = useRef<{
@@ -706,6 +714,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
         <Link href={`/dashboard/inquiries/${encodeURIComponent(inquiryId)}`} className="underline">{copy.viewInquiry}</Link>
       </p>}
       {writeFailed && <p role="alert" className="mt-2 text-sm text-gray-700">Your last change could not be saved.</p>}
+      {writerConflict && <p role="alert" className="mt-2 text-sm text-gray-700">{copy.writerConflict}</p>}
       {unsavedTurn && (
         <div className="mt-2 flex gap-3 text-sm text-[#3F51B5]">
           <button type="button" onClick={() => controls.current?.retry(false)}>Retry saving result</button>

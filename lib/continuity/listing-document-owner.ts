@@ -146,6 +146,7 @@ export function createMarketplaceListingDocumentOwner(document: Document, deps: 
       ...(deps.checkpointWriter && {
         checkpointWriter: {
           hasLivePendingWork: flowId => deps.checkpointWriter?.hasLivePendingWork?.(flowId) === true,
+          ...(deps.checkpointWriter.writerConflict && { writerConflict: deps.checkpointWriter.writerConflict }),
           async deliverAcceptedEdit(origin, grant, targetRevision, isInitial, reservation, signal) {
             const before = version;
             const current = () => !signal.aborted && before === version && document.visibilityState === 'visible'

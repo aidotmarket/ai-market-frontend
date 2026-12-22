@@ -42,6 +42,7 @@ interface AnonymousAllAIResources {
     cancel: string;
     sellerDraft: string;
     sellerAuthUnavailable: string;
+    writerConflict: string;
     browseDataRequests: string;
     dataRequestsAccess: string;
     sellerTooLong: string;
@@ -108,6 +109,7 @@ export const ANONYMOUS_ALLAI_RESOURCES: Record<
       cancel: "Cancel",
       sellerDraft: "Question for the seller",
       sellerAuthUnavailable: "Sign-in from this listing is unavailable. You can keep editing your question here.",
+      writerConflict: "This question was changed in another tab, so changes here are no longer saved for sign-in. Your text stays in this tab: copy it before you close the tab, or continue in the other tab.",
       browseDataRequests: 'Browse Data Requests (new tab)',
       dataRequestsAccess: 'Public board. Sign in to post.',
       sellerTooLong: "Shorten this question before sending it to the seller.",
@@ -177,6 +179,7 @@ export const ANONYMOUS_ALLAI_RESOURCES: Record<
       cancel: "Cancelar",
       sellerDraft: "Pregunta para el vendedor",
       sellerAuthUnavailable: "No puedes iniciar sesión desde este anuncio en este momento. Puedes seguir editando tu pregunta aquí.",
+      writerConflict: "Esta pregunta se modificó en otra pestaña, así que los cambios de aquí ya no se guardan para iniciar sesión. Tu texto sigue en esta pestaña: cópialo antes de cerrarla o continúa en la otra pestaña.",
       browseDataRequests: 'Ver solicitudes de datos (nueva pestaña)',
       dataRequestsAccess: 'Tablón público. Inicia sesión para publicar.',
       sellerTooLong: "Acorta la pregunta antes de enviársela al vendedor.",
@@ -246,6 +249,7 @@ export const ANONYMOUS_ALLAI_RESOURCES: Record<
       cancel: "取消",
       sellerDraft: "发给卖家的问题",
       sellerAuthUnavailable: "暂时无法从此商品页面登录。你可以在这里继续编辑问题。",
+      writerConflict: "此问题已在另一个标签页中更改，因此这里的更改不再为登录而保存。你的文字仍保留在此标签页中：关闭前请复制，或在另一个标签页中继续。",
       browseDataRequests: '浏览数据需求（在新标签页打开）',
       dataRequestsAccess: '公开浏览，登录后可发布。',
       sellerTooLong: "请缩短问题后再发送给卖家。",
