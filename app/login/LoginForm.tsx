@@ -16,6 +16,7 @@ import {
   beginListingSellerLogin, cancelListingSellerLogin, completeListingSellerAuth,
   isListingSellerLoginInProgress, observeListingSellerDraftRoute,
 } from '@/lib/continuity/listing-seller-draft';
+import { clearListingPasswordTwoFactorReturn } from '@/lib/continuity/listing-password-auth';
 import { authSessionOwner, isAuthSessionOwner } from '@/lib/auth-session-owner';
 import { PENDING_ACTION_CONTINUATION } from '@/lib/redirect';
 import { ListingSignupNavigation } from '@/lib/continuity/listing-auth-navigation';
@@ -57,6 +58,7 @@ export default function LoginForm() {
     return () => {
       formVisit.current = null;
       submitting.current = false;
+      clearListingPasswordTwoFactorReturn();
       cancelListingSellerLogin(sellerAttempt.current);
       sellerAttempt.current = undefined;
     };
@@ -202,6 +204,7 @@ export default function LoginForm() {
   };
 
   const switchToMagicLink = () => {
+    clearListingPasswordTwoFactorReturn();
     setLoginMode('magic-link');
     setPassword('');
     setError('');

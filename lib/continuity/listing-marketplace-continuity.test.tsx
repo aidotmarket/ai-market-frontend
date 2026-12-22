@@ -1,0 +1,2842 @@
+// @vitest-environment jsdom
+// @vitest-environment-options {"url":"https://market.example.test/"}
+
+import { StrictMode, type AnchorHTMLAttributes, type ReactNode } from 'react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { AxiosAdapter, InternalAxiosRequestConfig } from 'axios';
+import * as authApi from '@/api/auth';
+import { api } from '@/api/client';
+import { ListingInquiry } from '@/app/listings/[slug]/CurrentSampleFiles';
+import LoginForm from '@/app/login/LoginForm';
+import RegisterForm from '@/app/register/RegisterForm';
+import { SupportPrivateBoundary } from '@/components/SupportPrivateBoundary';
+import { TermsVersionProvider } from '@/components/legal/VersionedTermsCopy';
+import { advanceAuthSessionOwner } from '@/lib/auth-session-owner';
+import { anonymousAllAIResources } from '@/lib/i18n/anonymous-allai';
+import { useAuthStore } from '@/store/auth';
+import type { User } from '@/types';
+import { LISTING_TAB_FENCE } from './listing-admission-discovery';
+import type { ListingReturnOperation } from './listing-admission-http';
+import {
+  createMarketplaceListingContinuity,
+  peekMarketplaceListingContinuity,
+  type MarketplaceListingContinuity,
+} from './listing-marketplace-continuity';
+import {
+  clearListingPasswordSignupTransition,
+  clearListingPasswordTwoFactorReturn,
+  DEFAULT_LISTING_CLOCK_BOUNDS,
+  LISTING_FLOW_GRANT_HEADER,
+  LISTING_RETURN_ATTEMPT_HEADER,
+  LISTING_RETURN_DESTINATION_HEADER,
+  LISTING_RETURN_FLOW_HEADER,
+  LISTING_RETURN_LISTING_HEADER,
+  LISTING_REVOKED_FLOWS,
+  LISTING_WRITER_JOURNAL,
+} from './listing-password-auth';
+import {
+  LISTING_CHECKPOINT_ABANDON_PATH,
+  LISTING_CHECKPOINT_DOCUMENT_PATH,
+  LISTING_CHECKPOINT_EDIT_PATH,
+  LISTING_CHECKPOINT_NAVIGATION_PATH,
+  LISTING_FLOW_REVOKE_PATH,
+  LISTING_RETURN_ADVANCE_PATH,
+  LISTING_RETURN_HANDOFF_PATH,
+  LISTING_RETURN_RECONCILE_PATH,
+  LISTING_RETURN_RESTORE_PATH,
+  LISTING_RETURN_STREAM_PATH,
+  type ListingPasswordMethod,
+} from './listing-password-http';
+import { LISTING_RETURN_JOURNAL } from './listing-return-journal';
+
+const router = vi.hoisted(() => ({ replace: vi.fn(), link: vi.fn(), push: vi.fn() }));
+const writes = vi.hoisted(() => ({ createInquiry: vi.fn(), replyToConversation: vi.fn(), getConversation: vi.fn() }));
+
+vi.mock('next/navigation', () => ({
+  usePathname: () => location.pathname,
+  useRouter: () => router,
+  useSearchParams: () => new URLSearchParams(location.search),
+}));
+vi.mock('next/link', () => ({
+  default: ({ onNavigate, prefetch: _prefetch, ...props }: AnchorHTMLAttributes<HTMLAnchorElement> & {
+    onNavigate?: (event: { preventDefault: () => void }) => void;
+    prefetch?: boolean;
+  }) => (
+    <a
+      {...props}
+      onClick={event => {
+        event.preventDefault();
+        let allowed = true;
+        onNavigate?.({ preventDefault: () => { allowed = false; } });
+        if (allowed) router.link(props.href);
+      }}
+    />
+  ),
+}));
+vi.mock('@/api/conversations', () => writes);
+vi.mock('@/api/connector-oauth', () => ({ getConnectorStatus: vi.fn().mockResolvedValue(false) }));
+vi.mock('@/components/Toast', () => ({ useToast: () => ({ toast: vi.fn() }) }));
+vi.mock('@/components/Providers', () => ({ Providers: ({ children }: { children: ReactNode }) => children }));
+vi.mock('@/components/Layout', () => ({ Layout: ({ children }: { children: ReactNode }) => children }));
+vi.mock('@/components/PendingProfileChanges', () => ({ PendingProfileChanges: () => null }));
+vi.mock('@/components/allai/AllAIContext', () => ({
+  AllAIProvider: ({ children }: { children: ReactNode }) => children,
+  useAllAILocale: () => 'en',
+  usePublicListingAllAI: () => {},
+}));
+vi.mock('@/components/allai/AllAIFab', () => ({ default: () => null }));
+vi.mock('@/components/allai/AllAIPanel', () => ({ default: () => null }));
+
+const marketOrigin = 'https://market.example.test';
+const apiOrigin = 'https://api.example.test';
+const listingId = '01234567-aaaa-bbbb-cccc-0123456789ab';
+const flowId = '01234567-abcd-4abc-8abc-0123456789ab';
+const visitId = 'aa'.repeat(32);
+const credential = 'bb'.repeat(32);
+const attemptId = 'c1'.repeat(32);
+const buyerA = '8a954578-e959-4675-95fc-d808e07d5a31';
+const buyerB = '9b954578-e959-4675-95fc-d808e07d5a32';
+const destination = '/listings/alpha';
+const loginHref = '/login?redirect=%2Flistings%2Falpha';
+const registerHref = '/register?redirect=%2Flistings%2Falpha';
+const copy = anonymousAllAIResources('en').listingRecovery;
+
+function makeJwt(sub: string): string {
+  const header = btoa(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).replace(/=+$/, '');
+  const payload = btoa(JSON.stringify({ sub, session_id: '00000000-0000-4000-8000-000000000099' })).replace(/=+$/, '');
+  return `${header}.${payload}.sig`;
+}
+
+function setAuth(accountId: string | null, verified = true) {
+  useAuthStore.setState({
+    user: accountId ? ({ id: accountId, email_verified_at: verified ? '2026-12-21T10:00:00Z' : null } as User) : null,
+    token: accountId ? makeJwt(accountId) : null,
+    isAuthenticated: Boolean(accountId),
+    isLoading: false,
+    hydrated: true,
+    pendingTwoFactor: null,
+  });
+}
+
+function route(href: string) {
+  history.replaceState(null, '', href);
+}
+
+function sseResponse(urlPath: string, events: string) {
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode(events));
+      controller.close();
+    },
+  });
+  const res = new Response(body, {
+    status: 200,
+    headers: {
+      'Cache-Control': 'no-store',
+      'Content-Type': 'text/event-stream; charset=utf-8',
+    },
+  });
+  Object.defineProperty(res, 'url', { value: apiOrigin + urlPath });
+  return res;
+}
+
+/** Independent in-memory copy of a Storage area, modelling a native tab clone's copied sessionStorage. */
+function copyStorage(source: Storage): Storage {
+  const items = new Map<string, string>();
+  for (let i = 0; i < source.length; i++) {
+    const name = source.key(i)!;
+    items.set(name, source.getItem(name)!);
+  }
+  const copied = {
+    get length() { return items.size; },
+    clear: () => items.clear(),
+    getItem: (name: string) => items.get(name) ?? null,
+    key: (index: number) => [...items.keys()][index] ?? null,
+    removeItem: (name: string) => { items.delete(name); },
+    setItem: (name: string, value: string) => { items.set(name, String(value)); },
+  };
+  return copied as Storage;
+}
+
+function createServerHarness() {
+  const startedAt = 1_000_000;
+  const expiresAt = startedAt + 60_000;
+  let monotonic = 0;
+  let minimumRevision = 0;
+  let boundAccountId: string | null = null;
+  let handoffMethod: ListingPasswordMethod = 'password';
+  let handoffAccountId = buyerA;
+  let registrationReplacement = false;
+  let returnEndpointsStatus: 'mounted' | 404 | 403 = 'mounted';
+  let readbackRevision: number | undefined;
+  let pendingStream: Promise<Response> | undefined;
+  let nextStreamEvents = [
+    'event: progress\ndata: {"type":"progress","stage":"working"}\n\n',
+    'event: answer\ndata: {"type":"answer","outcome":"answer","locale":"en","text":"Verified schema answer."}\n\n',
+    'event: usage\ndata: {"token_usage":{"total_tokens":12}}\n\n',
+    'event: done\ndata: {"outcome":"answer"}\n\n',
+  ].join('');
+  let preparedRevision = 0;
+  let anonymousSourceRetired = false;
+  let flowRevoked = false;
+  let writerEpoch = 0;
+  let activeActivationId: string | null = null;
+  let acceptedEditEventId: string | null = null;
+  let acceptedEditRevision = 0;
+  let acceptedNavigationAttemptId: string | null = null;
+  let acceptedNavigationRevision = 0;
+  const docBindings = new Map<string, number>();
+  const editRecords = new Map<string, {
+    bound: boolean;
+    activationId: string;
+    epoch: number;
+    previousEventId: string | null;
+    previousRevision: number;
+    nextRevision: number;
+  }>();
+  type InjectedFault =
+    | 'network'
+    | 403
+    | 500
+    | Promise<Response>
+    | ((execute: () => Promise<Response>, body: unknown) => Promise<Response>);
+  const pendingFailures = new Map<string, Array<InjectedFault>>();
+  const calls: Array<{ path: string; body?: unknown; headers?: HeadersInit }> = [];
+  const scope = {
+    kind: 'listing' as const,
+    resourceId: listingId,
+    destination,
+    visitId,
+    generation: '1',
+    flowId,
+  };
+  const serverTime = () => startedAt + 500 + monotonic;
+
+  const jsonNoStore = (urlPath: string, payload: object | null, status = payload ? 200 : 204) => {
+    const res = new Response(payload ? JSON.stringify(payload) : null, {
+      status,
+      headers: {
+        'Cache-Control': 'no-store',
+        ...(payload && { 'Content-Type': 'application/json' }),
+      },
+    });
+    Object.defineProperty(res, 'url', { value: apiOrigin + urlPath });
+    return res;
+  };
+
+  const keyBytes = () => Array(32).fill(23);
+
+  const fetcher = vi.fn<typeof fetch>(async (input, init) => {
+    const url = String(input);
+    const path = url.startsWith(apiOrigin) ? url.slice(apiOrigin.length) : url;
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
+    calls.push({ path, body, headers: init?.headers });
+
+    const executeNormal = async (): Promise<Response> => {
+    if (returnEndpointsStatus !== 'mounted' && [
+      LISTING_RETURN_HANDOFF_PATH,
+      LISTING_RETURN_RECONCILE_PATH,
+      LISTING_RETURN_RESTORE_PATH,
+      LISTING_RETURN_ADVANCE_PATH,
+      LISTING_RETURN_STREAM_PATH,
+    ].includes(path)) {
+      return jsonNoStore(
+        path,
+        returnEndpointsStatus === 404 ? { detail: 'Not Found' } : { error: 'unavailable' },
+        returnEndpointsStatus,
+      );
+    }
+
+    if (flowRevoked && path !== '/listing-continuity/clock' && path !== LISTING_FLOW_REVOKE_PATH) {
+      return jsonNoStore(path, { error: 'unavailable' }, 403);
+    }
+
+    switch (path) {
+      case '/listing-continuity/clock':
+        return jsonNoStore(path, { serverTime: serverTime() });
+      case '/listing-continuity/visit':
+        return jsonNoStore(path, null, 204);
+      case '/listing-continuity/checkpoint':
+        return jsonNoStore(path, {
+          operation: 'start',
+          authorization: {
+            status: 'active',
+            scope,
+            accountId: null,
+            credential,
+            sessionGeneration: '1',
+            startedAt,
+            expiresAt,
+            minimumRevision: 0,
+          },
+          key: keyBytes(),
+        });
+      case LISTING_FLOW_REVOKE_PATH:
+        flowRevoked = true;
+        anonymousSourceRetired = true;
+        return jsonNoStore(path, null, 204);
+      case LISTING_CHECKPOINT_DOCUMENT_PATH: {
+        const docReq = body as { epoch: number; activationId: string | null; recover?: boolean };
+        const docKey = `${docReq.epoch}:${docReq.activationId ?? ''}`;
+        if (writerEpoch === docReq.epoch + 1 && activeActivationId === docReq.activationId && docBindings.has(docKey)) {
+          return jsonNoStore(path, { status: 'applied', epoch: writerEpoch, serverTime: serverTime() });
+        }
+        if (writerEpoch !== docReq.epoch) {
+          return jsonNoStore(path, { status: 'stale', serverTime: serverTime() });
+        }
+        if (docReq.recover === true) {
+          return jsonNoStore(path, { status: 'pending', serverTime: serverTime() });
+        }
+        writerEpoch += 1;
+        activeActivationId = docReq.activationId;
+        docBindings.set(docKey, writerEpoch);
+        if (!boundAccountId) {
+          acceptedNavigationAttemptId = null;
+        }
+        return jsonNoStore(path, { status: 'applied', epoch: writerEpoch, serverTime: serverTime() });
+      }
+      case LISTING_CHECKPOINT_EDIT_PATH: {
+        if (anonymousSourceRetired) return jsonNoStore(path, { error: 'unavailable' }, 403);
+        const editReq = body as {
+          eventId: string;
+          activationId: string;
+          epoch: number;
+          previousEventId: string | null;
+          previousRevision: number;
+          nextRevision: number;
+          recover?: boolean;
+        };
+        if (editReq.epoch !== writerEpoch || editReq.activationId !== activeActivationId) {
+          return jsonNoStore(path, { status: 'stale', serverTime: serverTime() });
+        }
+        const existing = editRecords.get(editReq.eventId);
+        if (existing) {
+          if (existing.bound
+            || existing.activationId !== editReq.activationId
+            || existing.epoch !== editReq.epoch
+            || existing.previousEventId !== editReq.previousEventId
+            || existing.previousRevision !== editReq.previousRevision
+            || existing.nextRevision !== editReq.nextRevision) {
+            return jsonNoStore(path, { error: 'unavailable' }, 403);
+          }
+          if (acceptedEditEventId === editReq.eventId && acceptedEditRevision === editReq.nextRevision) {
+            return jsonNoStore(path, {
+              status: 'applied',
+              acceptedRevision: editReq.nextRevision,
+              epoch: editReq.epoch,
+              serverTime: serverTime(),
+            });
+          }
+        }
+        if (editReq.previousRevision !== acceptedEditRevision || editReq.previousEventId !== acceptedEditEventId) {
+          return jsonNoStore(path, { status: 'stale', serverTime: serverTime() });
+        }
+        if (editReq.recover === true) {
+          return jsonNoStore(path, { status: 'pending', serverTime: serverTime() });
+        }
+        editRecords.set(editReq.eventId, {
+          bound: false,
+          activationId: editReq.activationId,
+          epoch: editReq.epoch,
+          previousEventId: editReq.previousEventId,
+          previousRevision: editReq.previousRevision,
+          nextRevision: editReq.nextRevision,
+        });
+        acceptedEditEventId = editReq.eventId;
+        acceptedEditRevision = editReq.nextRevision;
+        minimumRevision = Math.max(minimumRevision, editReq.nextRevision);
+        acceptedNavigationAttemptId = null;
+        return jsonNoStore(path, {
+          status: 'applied',
+          acceptedRevision: editReq.nextRevision,
+          epoch: editReq.epoch,
+          serverTime: serverTime(),
+        });
+      }
+      case LISTING_CHECKPOINT_NAVIGATION_PATH: {
+        if (anonymousSourceRetired) return jsonNoStore(path, { error: 'unavailable' }, 403);
+        const navReq = body as ListingReturnOperation & {
+          activationId: string;
+          epoch: number;
+          acceptedEventId: string;
+          recover?: boolean;
+        };
+        if (navReq.epoch !== writerEpoch
+          || navReq.activationId !== activeActivationId
+          || navReq.acceptedEventId !== acceptedEditEventId
+          || navReq.revision !== preparedRevision
+          || acceptedEditRevision !== preparedRevision) {
+          return jsonNoStore(path, { status: 'stale', serverTime: serverTime() });
+        }
+        if (acceptedNavigationAttemptId === attemptId && acceptedNavigationRevision === navReq.revision) {
+          return jsonNoStore(path, {
+            status: 'applied',
+            attemptId,
+            acceptedRevision: navReq.revision,
+            epoch: navReq.epoch,
+            serverTime: serverTime(),
+          });
+        }
+        if (navReq.recover === true) {
+          return jsonNoStore(path, { status: 'pending', serverTime: serverTime() });
+        }
+        acceptedNavigationAttemptId = attemptId;
+        acceptedNavigationRevision = navReq.revision;
+        return jsonNoStore(path, {
+          status: 'applied',
+          attemptId,
+          acceptedRevision: navReq.revision,
+          epoch: navReq.epoch,
+          serverTime: serverTime(),
+        });
+      }
+      case '/listing-continuity/revalidate':
+        if (anonymousSourceRetired) return jsonNoStore(path, { error: 'unavailable' }, 403);
+        return jsonNoStore(path, {
+          authorization: {
+            status: 'active',
+            scope,
+            accountId: null,
+            credential,
+            sessionGeneration: '1',
+            startedAt,
+            expiresAt,
+            minimumRevision,
+          },
+          serverTime: serverTime(),
+        });
+      case '/listing-continuity/restore':
+        if (anonymousSourceRetired) return jsonNoStore(path, { error: 'unavailable' }, 403);
+        return jsonNoStore(path, {
+          operation: 'restore',
+          authorization: {
+            status: 'active',
+            scope,
+            accountId: null,
+            credential,
+            sessionGeneration: '1',
+            startedAt,
+            expiresAt,
+            minimumRevision,
+          },
+          serverTime: serverTime(),
+          key: keyBytes(),
+        });
+      case '/listing-continuity/stream':
+        if (anonymousSourceRetired) return jsonNoStore(path, { error: 'unavailable' }, 403);
+        if (pendingStream) {
+          const held = pendingStream;
+          pendingStream = undefined;
+          return held;
+        }
+        return sseResponse(path, nextStreamEvents);
+      case '/listing-continuity/return/prepare': {
+        if (anonymousSourceRetired) return jsonNoStore(path, { error: 'unavailable' }, 403);
+        const op = body as ListingReturnOperation;
+        preparedRevision = op.revision;
+        minimumRevision = Math.max(minimumRevision, op.revision);
+        acceptedNavigationAttemptId = null;
+        return jsonNoStore(path, { attemptId, expiresAt: expiresAt - 5_000 });
+      }
+      case '/listing-continuity/return/cancel':
+        acceptedNavigationAttemptId = null;
+        return jsonNoStore(path, { attemptId, expiresAt: expiresAt - 5_000 });
+      case LISTING_RETURN_HANDOFF_PATH:
+      case LISTING_RETURN_RECONCILE_PATH:
+        if (acceptedNavigationAttemptId !== attemptId || acceptedNavigationRevision !== preparedRevision) {
+          return jsonNoStore(path, { status: 'pending', serverTime: serverTime() });
+        }
+        boundAccountId = handoffAccountId;
+        anonymousSourceRetired = true;
+        return jsonNoStore(path, {
+          status: 'completed',
+          attemptId,
+          accountId: handoffAccountId,
+          method: handoffMethod,
+          checkpointRevision: preparedRevision,
+          attemptGeneration: 1,
+          serverTime: serverTime(),
+          ...(registrationReplacement && { registrationReplacement: true }),
+        });
+      case LISTING_RETURN_RESTORE_PATH:
+        return jsonNoStore(path, {
+          operation: 'restore',
+          authorization: {
+            status: 'active',
+            scope,
+            accountId: boundAccountId ?? handoffAccountId,
+            credential,
+            sessionGeneration: 'auth-gen-1',
+            startedAt,
+            expiresAt,
+            minimumRevision,
+          },
+          serverTime: serverTime(),
+          key: keyBytes(),
+          ...(readbackRevision !== undefined && { readbackRevision }),
+        });
+      case LISTING_RETURN_ADVANCE_PATH: {
+        const advance = body as {
+          flowId?: string;
+          listingId?: string;
+          destination?: string;
+          attemptId?: string;
+          eventId?: string;
+          activationId?: string;
+          epoch?: number;
+          previousEventId?: string;
+          previousRevision?: number;
+          nextRevision?: number;
+          recover?: boolean;
+        };
+        if (!advance.eventId || !advance.activationId || typeof advance.epoch !== 'number'
+          || !advance.previousEventId || typeof advance.previousRevision !== 'number'
+          || typeof advance.nextRevision !== 'number') {
+          return jsonNoStore(path, { error: 'unavailable' }, 403);
+        }
+        if (advance.epoch !== writerEpoch || advance.activationId !== activeActivationId) {
+          return jsonNoStore(path, { status: 'stale', serverTime: serverTime() });
+        }
+        const existing = editRecords.get(advance.eventId);
+        if (existing) {
+          if (!existing.bound
+            || existing.activationId !== advance.activationId
+            || existing.epoch !== advance.epoch
+            || existing.previousEventId !== advance.previousEventId
+            || existing.previousRevision !== advance.previousRevision
+            || existing.nextRevision !== advance.nextRevision) {
+            return jsonNoStore(path, { error: 'unavailable' }, 403);
+          }
+          if (acceptedEditEventId === advance.eventId && acceptedEditRevision === advance.nextRevision) {
+            return jsonNoStore(path, {
+              status: 'applied',
+              acceptedRevision: advance.nextRevision,
+              epoch: advance.epoch,
+              serverTime: serverTime(),
+            });
+          }
+        }
+        if (advance.previousRevision !== acceptedEditRevision || advance.previousEventId !== acceptedEditEventId) {
+          return jsonNoStore(path, { status: 'stale', serverTime: serverTime() });
+        }
+        if (advance.recover === true) {
+          return jsonNoStore(path, { status: 'pending', serverTime: serverTime() });
+        }
+        editRecords.set(advance.eventId, {
+          bound: true,
+          activationId: advance.activationId,
+          epoch: advance.epoch,
+          previousEventId: advance.previousEventId,
+          previousRevision: advance.previousRevision,
+          nextRevision: advance.nextRevision,
+        });
+        acceptedEditEventId = advance.eventId;
+        acceptedEditRevision = advance.nextRevision;
+        minimumRevision = Math.max(minimumRevision, advance.nextRevision);
+        if (minimumRevision > preparedRevision) {
+          readbackRevision = minimumRevision;
+        }
+        return jsonNoStore(path, {
+          status: 'applied',
+          acceptedRevision: advance.nextRevision,
+          epoch: advance.epoch,
+          serverTime: serverTime(),
+        });
+      }
+      case LISTING_RETURN_STREAM_PATH:
+        // Matches BE listing_checkpoint_delivery.py:1321 while bound stream is held.
+        return jsonNoStore(path, { error: 'unavailable' }, 403);
+      default:
+        return jsonNoStore(path, { detail: 'Not Found' }, 404);
+    }
+    };
+
+    const injected = pendingFailures.get(path);
+    if (injected && injected.length > 0) {
+      const nextFault = injected.shift()!;
+      if (nextFault === 'network') throw new Error(`Synthetic lost reply on ${path}`);
+      if (typeof nextFault === 'number') {
+        return jsonNoStore(path, { error: 'unavailable' }, nextFault);
+      }
+      if (typeof nextFault === 'function') {
+        return await nextFault(executeNormal, body);
+      }
+      return await nextFault;
+    }
+
+    return await executeNormal();
+  });
+
+  let uuidCounter = 0;
+  const createdContinuities: MarketplaceListingContinuity[] = [];
+
+  function makeDocumentContinuity(storage: Storage = sessionStorage) {
+    const doc = document.implementation.createHTMLDocument();
+    const reload = vi.fn();
+    const proxyLocation = Object.defineProperties({}, {
+      origin: { get: () => window.location.origin },
+      pathname: { get: () => window.location.pathname },
+      search: { get: () => window.location.search },
+      hash: { get: () => window.location.hash },
+      href: { get: () => window.location.href },
+      reload: { value: reload },
+    });
+    const win = Object.assign(new EventTarget(), {
+      document: doc,
+      location: proxyLocation,
+      fetch: fetcher,
+      sessionStorage: storage,
+      localStorage,
+      Date: { now: () => 1_700_000_000_000 + monotonic },
+      performance: { now: () => monotonic },
+      crypto: { randomUUID: () => `01234567-abcd-4abc-8abc-${String(++uuidCounter).padStart(12, '0')}` },
+      navigator: { locks: { request: (_name: string, work: () => Promise<unknown>) => work() } },
+    });
+    Object.defineProperties(doc, {
+      defaultView: { value: win },
+      visibilityState: { get: () => document.visibilityState },
+    });
+    const continuity = createMarketplaceListingContinuity(doc, {
+      deployment: {
+        marketplaceOrigin: marketOrigin,
+        apiOrigin,
+        clock: DEFAULT_LISTING_CLOCK_BOUNDS,
+      },
+      originDocument: document,
+    });
+    createdContinuities.push(continuity);
+    return { doc, win, reload, continuity };
+  }
+
+  return {
+    fetcher,
+    calls,
+    makeDocumentContinuity,
+    disposeAll: () => createdContinuities.forEach(c => c.dispose()),
+    setStreamEvents: (events: string) => { nextStreamEvents = events; },
+    holdNextStream: (promise: Promise<Response>) => { pendingStream = promise; },
+    setHandoff: (opts: {
+      accountId?: string;
+      method?: ListingPasswordMethod;
+      registrationReplacement?: boolean;
+    }) => {
+      if (opts.accountId !== undefined) handoffAccountId = opts.accountId;
+      if (opts.method !== undefined) handoffMethod = opts.method;
+      if (opts.registrationReplacement !== undefined) registrationReplacement = opts.registrationReplacement;
+    },
+    setReturnEndpointsStatus: (status: 'mounted' | 404 | 403) => { returnEndpointsStatus = status; },
+    setMinimumRevision: (rev: number) => { minimumRevision = rev; },
+    setReadbackRevision: (rev: number | undefined) => { readbackRevision = rev; },
+    injectFailure: (path: string, fault: InjectedFault) => {
+      const list = pendingFailures.get(path) ?? [];
+      list.push(fault);
+      pendingFailures.set(path, list);
+    },
+    isAnonymousSourceRetired: () => anonymousSourceRetired,
+    isFlowRevoked: () => flowRevoked,
+    getAcceptedEditRevision: () => acceptedEditRevision,
+    getMinimumRevision: () => minimumRevision,
+    getWriterEpoch: () => writerEpoch,
+  };
+}
+
+function renderMarketplaceSurface(continuity?: MarketplaceListingContinuity, key = 'surface') {
+  const props = continuity
+    ? {
+        listingAdmissionProvider: continuity.admissionProvider,
+        listingReturnAdapter: continuity.returnAdapter,
+      }
+    : {};
+  return (
+    <StrictMode>
+      <SupportPrivateBoundary {...props}>
+        {location.pathname === '/login' ? (
+          <LoginForm />
+        ) : location.pathname === '/register' ? (
+          <TermsVersionProvider initialVersion="1.2">
+            <RegisterForm />
+          </TermsVersionProvider>
+        ) : location.pathname === '/support/mailbox-account' ? (
+          <main>Private mailbox view</main>
+        ) : (
+          <ListingInquiry
+            key={key}
+            listingId={listingId}
+            listingSlug="alpha"
+            listingTitle="Alpha Dataset"
+            showSample={false}
+            schemaHref="#listing-schema"
+          />
+        )}
+      </SupportPrivateBoundary>
+    </StrictMode>
+  );
+}
+
+const editQuestion = (value: string) =>
+  fireEvent.change(screen.getByRole('textbox', { name: 'Your question' }), { target: { value } });
+const currentQuestion = () => screen.getByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' }).value;
+
+const originalHydrate = useAuthStore.getState().hydrate;
+const originalRefreshAuth = useAuthStore.getState().refreshAuth;
+const originalApiAdapter = api.defaults.adapter;
+let originalLocks: PropertyDescriptor | undefined;
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  vi.unstubAllEnvs();
+  clearListingPasswordTwoFactorReturn();
+  clearListingPasswordSignupTransition();
+  api.defaults.adapter = originalApiAdapter;
+  sessionStorage.clear();
+  localStorage.clear();
+  route(destination);
+  useAuthStore.setState({ hydrate: originalHydrate, refreshAuth: originalRefreshAuth });
+  setAuth(null);
+  originalLocks = Object.getOwnPropertyDescriptor(navigator, 'locks');
+  Object.defineProperty(navigator, 'locks', {
+    configurable: true,
+    value: { request: (_name: string, work: () => Promise<unknown>) => work() },
+  });
+});
+
+afterEach(() => {
+  cleanup();
+  peekMarketplaceListingContinuity(document)?.dispose();
+  clearListingPasswordTwoFactorReturn();
+  clearListingPasswordSignupTransition();
+  api.defaults.adapter = originalApiAdapter;
+  if (originalLocks) Object.defineProperty(navigator, 'locks', originalLocks);
+  else Reflect.deleteProperty(navigator, 'locks');
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
+});
+
+describe('listing-marketplace-continuity return adapter, document owner and flag-off parity', () => {
+  it('renders the flag-off path unchanged with zero continuity mounts, storage access or network calls', async () => {
+    const fetcher = vi.fn<typeof fetch>(() => {
+      throw new Error('Unexpected fetch while flags are OFF');
+    });
+    vi.stubGlobal('fetch', fetcher);
+    const getItemSpy = vi.spyOn(Storage.prototype, 'getItem');
+    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem');
+
+    const baseline = render(
+      <ListingInquiry
+        listingId={listingId}
+        listingSlug="alpha"
+        listingTitle="Alpha Dataset"
+        showSample={false}
+        schemaHref="#listing-schema"
+      />,
+    );
+    const baselineHtml = baseline.container.innerHTML;
+    baseline.unmount();
+    getItemSpy.mockClear();
+    setItemSpy.mockClear();
+
+    const wrapped = render(renderMarketplaceSurface());
+    await act(async () => {});
+
+    expect(wrapped.container.innerHTML).toBe(baselineHtml);
+    expect(peekMarketplaceListingContinuity(document)).toBeUndefined();
+    const textarea = screen.getByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' });
+    expect(textarea.readOnly).toBe(false);
+    expect(screen.queryByText('Listing Q&A is unavailable for this session.')).toBeNull();
+    expect(fetcher).not.toHaveBeenCalled();
+    expect(getItemSpy).not.toHaveBeenCalled();
+    expect(setItemSpy).not.toHaveBeenCalled();
+  });
+
+  it('stays dormant on private mailbox routes and fails closed when deployment origins are missing or non-HTTPS', async () => {
+    const fetcher = vi.fn<typeof fetch>();
+    vi.stubGlobal('fetch', fetcher);
+    vi.stubEnv('NEXT_PUBLIC_LISTING_CONTINUITY_ENABLED', 'true');
+    vi.stubEnv('NEXT_PUBLIC_LISTING_PASSWORD_RETURN_ENABLED', 'true');
+
+    // Private mailbox creates nothing and mounts neither provider.
+    route('/support/mailbox-account');
+    const view = render(renderMarketplaceSurface());
+    await act(async () => {});
+    expect(screen.getByText('Private mailbox view')).toBeTruthy();
+    expect(peekMarketplaceListingContinuity(document)).toBeUndefined();
+    expect(fetcher).not.toHaveBeenCalled();
+    view.unmount();
+
+    // Insecure origin configuration fails closed without network requests.
+    route(destination);
+    vi.stubEnv('NEXT_PUBLIC_SITE_URL', 'http://market.example.test');
+    vi.stubEnv('NEXT_PUBLIC_API_URL', apiOrigin);
+    const doc = document.implementation.createHTMLDocument();
+    Object.defineProperties(doc, {
+      defaultView: { value: window },
+      visibilityState: { get: () => document.visibilityState },
+    });
+    const incapable = createMarketplaceListingContinuity(doc, { originDocument: document });
+    render(renderMarketplaceSurface(incapable));
+    const textarea = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' });
+    expect(textarea.readOnly).toBe(true);
+    expect(screen.getByText('Listing Q&A is unavailable for this session.')).toBeTruthy();
+    expect(fetcher).not.toHaveBeenCalled();
+    incapable.dispose();
+  });
+
+  it('wires both FE providers automatically in SupportPrivateBoundary when enabled', async () => {
+    const server = createServerHarness();
+    vi.stubGlobal('fetch', server.fetcher);
+    vi.stubEnv('NEXT_PUBLIC_LISTING_CONTINUITY_ENABLED', 'true');
+    vi.stubEnv('NEXT_PUBLIC_LISTING_PASSWORD_RETURN_ENABLED', 'true');
+    vi.stubEnv('NEXT_PUBLIC_SITE_URL', marketOrigin);
+    vi.stubEnv('NEXT_PUBLIC_API_URL', apiOrigin);
+
+    render(renderMarketplaceSurface());
+    const textarea = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' });
+    await waitFor(() => expect(textarea.readOnly).toBe(false));
+    expect(peekMarketplaceListingContinuity(document)).toBeDefined();
+
+    editQuestion('Does default SupportPrivateBoundary seal this draft?');
+    expect(await screen.findByRole('button', { name: 'Ask allAI' })).toBeTruthy();
+    expect(currentQuestion()).toBe('Does default SupportPrivateBoundary seal this draft?');
+    expect(server.calls.map(c => c.path)).toEqual([
+      '/listing-continuity/clock',
+      '/listing-continuity/visit',
+      '/listing-continuity/checkpoint',
+      '/listing-continuity/revalidate',
+      LISTING_CHECKPOINT_DOCUMENT_PATH,
+      LISTING_CHECKPOINT_EDIT_PATH,
+    ]);
+    peekMarketplaceListingContinuity(document)?.dispose();
+  });
+
+  it('restores ordered Q&A and interrupted pending turns across same-tab reload while keeping password return disabled when password flag is OFF', async () => {
+    const server = createServerHarness();
+    vi.stubEnv('NEXT_PUBLIC_LISTING_CONTINUITY_ENABLED', 'true');
+    vi.stubEnv('NEXT_PUBLIC_LISTING_PASSWORD_RETURN_ENABLED', 'false');
+
+    const firstDoc = server.makeDocumentContinuity();
+    let view = render(renderMarketplaceSurface(firstDoc.continuity));
+    const textarea = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' });
+    await waitFor(() => expect(textarea.readOnly).toBe(false));
+
+    editQuestion('First answered question?');
+    await screen.findByRole('button', { name: 'Ask allAI' });
+    fireEvent.click(screen.getByRole('button', { name: 'Ask allAI' }));
+    await screen.findByText('Verified schema answer.');
+
+    // Password return flag is OFF: choosing seller and clicking Sign in refuses prepare and shows unavailable notice.
+    editQuestion('Draft before disabled auth');
+    fireEvent.click(screen.getAllByRole('button', { name: copy.askSeller }).at(-1)!);
+    fireEvent.click(screen.getByRole('button', { name: copy.sellerSignIn }));
+    expect(screen.getByText(copy.sellerAuthUnavailable)).toBeTruthy();
+    expect(router.push).not.toHaveBeenCalled();
+    expect(server.calls.some(c => c.path === '/listing-continuity/return/prepare')).toBe(false);
+    fireEvent.click(screen.getByRole('button', { name: copy.cancel }));
+
+    // Begin a second turn that stays in-flight across immediate reload.
+    let releasePending!: (res: Response) => void;
+    server.holdNextStream(new Promise<Response>(resolve => { releasePending = resolve; }));
+    editQuestion('Interrupted second question?');
+    fireEvent.click(screen.getByRole('button', { name: 'Ask allAI' }));
+    expect(await screen.findByText('Checking public information…')).toBeTruthy();
+    editQuestion('Unsent draft before reload');
+
+    // Simulate same-tab reload into a fresh document owner.
+    view.unmount();
+    firstDoc.continuity.dispose();
+    advanceAuthSessionOwner(false);
+
+    const reloadedDoc = server.makeDocumentContinuity();
+    view = render(renderMarketplaceSurface(reloadedDoc.continuity, 'reloaded'));
+    const list = await screen.findByRole('list', { name: 'Private listing Q&A' });
+    const items = within(list).getAllByRole('listitem');
+    expect(items).toHaveLength(2);
+    expect(items[0].textContent).toContain('First answered question?');
+    expect(items[0].textContent).toContain('Verified schema answer.');
+    expect(items[1].textContent).toContain('Interrupted second question?');
+    expect(items[1].textContent).toContain('allAI did not finish answering this question.');
+    expect(currentQuestion()).toBe('Unsent draft before reload');
+    expect(writes.createInquiry).not.toHaveBeenCalled();
+
+    // BFCache persisted pageshow retires live authority and triggers one reload when visible.
+    await act(async () => {
+      const persistedShow = new Event('pageshow') as PageTransitionEvent;
+      Object.defineProperty(persistedShow, 'persisted', { value: true });
+      reloadedDoc.win.dispatchEvent(persistedShow);
+    });
+    expect(reloadedDoc.continuity.admissionProvider.requiresFreshDocument?.()).toBe(true);
+    expect(reloadedDoc.reload).toHaveBeenCalledTimes(1);
+
+    releasePending(sseResponse('/listing-continuity/stream', ''));
+    view.unmount();
+    server.disposeAll();
+  });
+
+  it.each(['password', 'password-2fa'] as const)(
+    'completes %s return end-to-end with external ordering, disarmed restore and post-handoff reload floor checks',
+    async method => {
+      const server = createServerHarness();
+      server.setHandoff({ accountId: buyerA, method });
+      server.setStreamEvents([
+        'event: progress\ndata: {"type":"progress","stage":"working"}\n\n',
+        'event: safe_failure\ndata: {"type":"safe_failure","outcome":"no_matches","locale":"en","text":"No public match."}\n\n',
+        'event: done\ndata: {"outcome":"no_matches"}\n\n',
+      ].join(''));
+      vi.stubEnv('NEXT_PUBLIC_LISTING_CONTINUITY_ENABLED', 'true');
+      vi.stubEnv('NEXT_PUBLIC_LISTING_PASSWORD_RETURN_ENABLED', 'true');
+
+      const doc1 = server.makeDocumentContinuity();
+      let view = render(renderMarketplaceSurface(doc1.continuity));
+      const textarea = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' });
+      await waitFor(() => expect(textarea.readOnly).toBe(false));
+
+      editQuestion('Which regions are covered in v2?');
+      await screen.findByRole('button', { name: 'Ask allAI' });
+      fireEvent.click(screen.getByRole('button', { name: 'Ask allAI' }));
+      const list = await screen.findByRole('list', { name: 'Private listing Q&A' });
+      expect(within(list).getAllByRole('listitem')).toHaveLength(1);
+
+      editQuestion('Independent unsent draft');
+      fireEvent.click(within(list).getByRole('button', { name: copy.askSeller }));
+      fireEvent.click(screen.getByRole('button', { name: copy.sellerSignIn }));
+      await waitFor(() => expect(router.push).toHaveBeenCalledExactlyOnceWith(loginHref));
+
+      route(loginHref);
+      view.rerender(renderMarketplaceSurface(doc1.continuity));
+      const tokenResponse = { access_token: makeJwt(buyerA), token_type: 'bearer' };
+      vi.spyOn(authApi, 'getMe').mockResolvedValue({ id: buyerA, email_verified_at: '2026-12-21T10:00:00Z' } as User);
+      const loginSpy = vi.spyOn(authApi, 'login').mockResolvedValue(
+        method === 'password-2fa'
+          ? { requires_2fa: true, pre_auth_token: 'pre-auth-1', expires_in: 300 }
+          : tokenResponse,
+      );
+      const verify2FASpy = vi.spyOn(authApi, 'verify2FALogin').mockResolvedValue(tokenResponse);
+
+      fireEvent.change(await screen.findByLabelText('Email'), { target: { value: 'buyer@example.test' } });
+      fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'test-pass-1' } });
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Log in' }));
+      });
+      expect(loginSpy).toHaveBeenCalledExactlyOnceWith({
+        email: 'buyer@example.test',
+        password: 'test-pass-1',
+      });
+
+      if (method === 'password-2fa') {
+        expect(router.replace).not.toHaveBeenCalled();
+        fireEvent.change(await screen.findByLabelText('Verification code'), { target: { value: '123456' } });
+        await act(async () => {
+          fireEvent.click(screen.getByRole('button', { name: 'Verify and continue' }));
+        });
+        expect(verify2FASpy).toHaveBeenCalledExactlyOnceWith('pre-auth-1', '123456');
+      }
+
+      expect(router.replace).toHaveBeenCalledExactlyOnceWith(destination);
+      route(destination);
+      view.rerender(renderMarketplaceSurface(doc1.continuity));
+
+      // Verify restored ordered turn, independent draft, disarmed seller selection, and external ordering.
+      await waitFor(() => expect(currentQuestion()).toBe('Independent unsent draft'));
+      expect(screen.getByRole('list', { name: 'Private listing Q&A' }).textContent).toContain('Which regions are covered in v2?');
+      expect(screen.getByText(copy.sellerDraft)).toBeTruthy();
+      expect(writes.createInquiry).not.toHaveBeenCalled();
+
+      const returnCalls = server.calls
+        .map(c => c.path)
+        .filter(p => p.startsWith('/listing-continuity/return/'));
+      expect(returnCalls).toEqual([
+        '/listing-continuity/return/prepare',
+        LISTING_RETURN_HANDOFF_PATH,
+        LISTING_RETURN_RESTORE_PATH,
+        LISTING_RETURN_ADVANCE_PATH,
+      ]);
+
+      // Subsequent focus revalidates via reconcile (not handoff) and preserves post-auth edits.
+      editQuestion('Edited after authenticated handoff');
+      await act(async () => { window.dispatchEvent(new FocusEvent('focus')); });
+      await waitFor(() =>
+        expect(server.calls.some(c => c.path === LISTING_RETURN_RECONCILE_PATH)).toBe(true),
+      );
+      expect(currentQuestion()).toBe('Edited after authenticated handoff');
+      expect(writes.createInquiry).not.toHaveBeenCalled();
+
+      // Same-tab reload after bound edits requires server-approved revision floor.
+      const latestAdvance = [...server.calls].reverse().find(c => c.path === LISTING_RETURN_ADVANCE_PATH)
+        ?.body as { nextRevision: number } | undefined;
+      expect(latestAdvance?.nextRevision).toBeGreaterThan(0);
+      const approvedRevision = latestAdvance!.nextRevision;
+
+      view.unmount();
+      doc1.continuity.dispose();
+      advanceAuthSessionOwner(false);
+
+      // Unapproved stale server revision floor withholds private data on replacement.
+      server.setMinimumRevision(approvedRevision - 1);
+      server.setReadbackRevision(approvedRevision - 1);
+      const staleReloadDoc = server.makeDocumentContinuity();
+      view = render(renderMarketplaceSurface(staleReloadDoc.continuity, 'stale-reload'));
+      await act(async () => {});
+      expect(currentQuestion()).toBe('');
+      expect(screen.queryByRole('list', { name: 'Private listing Q&A' })).toBeNull();
+      view.unmount();
+      staleReloadDoc.continuity.dispose();
+
+      // Server-approved revision floor restores full bound checkpoint disarmed.
+      server.setMinimumRevision(approvedRevision);
+      server.setReadbackRevision(approvedRevision);
+      advanceAuthSessionOwner(false);
+      const validReloadDoc = server.makeDocumentContinuity();
+      view = render(renderMarketplaceSurface(validReloadDoc.continuity, 'valid-reload'));
+      await waitFor(() => expect(currentQuestion()).toBe('Edited after authenticated handoff'));
+      expect(screen.getByRole('list', { name: 'Private listing Q&A' }).textContent).toContain('Which regions are covered in v2?');
+      expect(writes.createInquiry).not.toHaveBeenCalled();
+
+      view.unmount();
+      server.disposeAll();
+    },
+  );
+
+  it('resumes mounted and replacement registration documents after verified sign-in and refuses wrong-account sessions', async () => {
+    const server = createServerHarness();
+    vi.stubEnv('NEXT_PUBLIC_LISTING_CONTINUITY_ENABLED', 'true');
+    vi.stubEnv('NEXT_PUBLIC_LISTING_PASSWORD_RETURN_ENABLED', 'true');
+
+    const doc1 = server.makeDocumentContinuity();
+    let view = render(renderMarketplaceSurface(doc1.continuity));
+    const textarea = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' });
+    await waitFor(() => expect(textarea.readOnly).toBe(false));
+
+    editQuestion('Registration handoff question?');
+    await screen.findByRole('button', { name: 'Ask allAI' });
+    fireEvent.click(screen.getByRole('button', { name: copy.askSeller }));
+    fireEvent.click(screen.getByRole('button', { name: copy.sellerSignUp }));
+    await waitFor(() => expect(router.push).toHaveBeenCalledExactlyOnceWith(registerHref));
+
+    route(registerHref);
+    view.rerender(renderMarketplaceSurface(doc1.continuity));
+
+    const registerSpy = vi.spyOn(authApi, 'register').mockResolvedValue({
+      id: buyerA,
+      email: 'newbuyer@example.test',
+      email_verified_at: null,
+    } as User);
+    fireEvent.change(await screen.findByLabelText('Email'), { target: { value: 'newbuyer@example.test' } });
+    fireEvent.change(screen.getByLabelText('Password', { exact: true }), { target: { value: 'password-1234' } });
+    fireEvent.change(screen.getByLabelText('Confirm password', { exact: true }), { target: { value: 'password-1234' } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Create account' }));
+    });
+    expect(registerSpy).toHaveBeenCalledOnce();
+    expect(screen.getByText(/We sent a verification link/)).toBeTruthy();
+
+    // Unverified session stays pending on /register with zero navigation or disclosure.
+    server.setHandoff({ accountId: buyerA, method: 'verified-email-sign-in', registrationReplacement: true });
+    const hydrateSpy = vi.fn(async () => {
+      setAuth(buyerA, true);
+    });
+    useAuthStore.setState({ hydrate: hydrateSpy });
+    await act(async () => {
+      doc1.win.dispatchEvent(new FocusEvent('focus'));
+      window.dispatchEvent(new FocusEvent('focus'));
+    });
+    expect(hydrateSpy).toHaveBeenCalledOnce();
+    await waitFor(() => expect(router.replace).toHaveBeenCalledExactlyOnceWith(destination));
+
+    // Replacement document on /register after fresh verified sign-in as correlated account buyerA.
+    router.replace.mockClear();
+    view.unmount();
+    doc1.continuity.dispose();
+    advanceAuthSessionOwner(false);
+    setAuth(buyerA, true);
+
+    const replacementRegDoc = server.makeDocumentContinuity();
+    view = render(renderMarketplaceSurface(replacementRegDoc.continuity, 'reg-replacement'));
+    await waitFor(() => expect(router.replace).toHaveBeenCalledExactlyOnceWith(destination));
+
+    route(destination);
+    await act(async () => {
+      view.rerender(renderMarketplaceSurface(replacementRegDoc.continuity, 'landed'));
+    });
+    await waitFor(() => expect(currentQuestion()).toBe('Registration handoff question?'));
+    expect(screen.getByText(copy.sellerDraft)).toBeTruthy();
+    expect(writes.createInquiry).not.toHaveBeenCalled();
+
+    view.unmount();
+    server.disposeAll();
+  });
+
+  it('refuses wrong-account sessions on registration return with zero disclosure or navigation', async () => {
+    const server = createServerHarness();
+    server.setHandoff({ accountId: buyerA, method: 'verified-email-sign-in', registrationReplacement: true });
+    vi.stubEnv('NEXT_PUBLIC_LISTING_CONTINUITY_ENABLED', 'true');
+    vi.stubEnv('NEXT_PUBLIC_LISTING_PASSWORD_RETURN_ENABLED', 'true');
+
+    const doc = server.makeDocumentContinuity();
+    const view = render(renderMarketplaceSurface(doc.continuity));
+    const textarea = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' });
+    await waitFor(() => expect(textarea.readOnly).toBe(false));
+
+    editQuestion('Confidential signup question');
+    await screen.findByRole('button', { name: 'Ask allAI' });
+    fireEvent.click(screen.getByRole('button', { name: copy.askSeller }));
+    fireEvent.click(screen.getByRole('button', { name: copy.sellerSignUp }));
+    await waitFor(() => expect(router.push).toHaveBeenCalledExactlyOnceWith(registerHref));
+
+    route(registerHref);
+    view.rerender(renderMarketplaceSurface(doc.continuity));
+    await screen.findByRole('heading', { name: 'Create your account' });
+
+    await act(async () => { setAuth(buyerB, true); });
+    await act(async () => { window.dispatchEvent(new FocusEvent('focus')); });
+    await waitFor(() =>
+      expect(server.calls.some(c => c.path === LISTING_RETURN_HANDOFF_PATH)).toBe(true),
+    );
+    expect(router.replace).not.toHaveBeenCalled();
+    expect(server.calls.some(c => c.path === LISTING_RETURN_RESTORE_PATH)).toBe(false);
+    expect(screen.queryByRole('list', { name: 'Private listing Q&A' })).toBeNull();
+
+    view.unmount();
+    server.disposeAll();
+  });
+
+  it('fails closed when parallel BE return endpoints are unmounted (404) or deny (403)', async () => {
+    const server = createServerHarness();
+    server.setReturnEndpointsStatus(404);
+    vi.stubEnv('NEXT_PUBLIC_LISTING_CONTINUITY_ENABLED', 'true');
+    vi.stubEnv('NEXT_PUBLIC_LISTING_PASSWORD_RETURN_ENABLED', 'true');
+
+    const doc = server.makeDocumentContinuity();
+    const view = render(renderMarketplaceSurface(doc.continuity));
+    const textarea = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' });
+    await waitFor(() => expect(textarea.readOnly).toBe(false));
+
+    editQuestion('Question sealed before unmounted handoff');
+    await screen.findByRole('button', { name: 'Ask allAI' });
+    const sealedEnvelope = sessionStorage.getItem(`ai-market:continuity:${flowId}`);
+    expect(sealedEnvelope).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: copy.askSeller }));
+    fireEvent.click(screen.getByRole('button', { name: copy.sellerSignIn }));
+    await waitFor(() => expect(router.push).toHaveBeenCalledExactlyOnceWith(loginHref));
+
+    // Authenticate and return to destination while BE handoff/restore mount returns 404.
+    setAuth(buyerA, true);
+    route(destination);
+    view.rerender(renderMarketplaceSurface(doc.continuity, 'after-404'));
+    await waitFor(() =>
+      expect(server.calls.some(c => c.path === LISTING_RETURN_HANDOFF_PATH)).toBe(true),
+    );
+    expect(currentQuestion()).toBe('');
+    expect(screen.getByText('Listing Q&A is unavailable for this session.')).toBeTruthy();
+    expect(sessionStorage.getItem(`ai-market:continuity:${flowId}`)).toBe(sealedEnvelope);
+    expect(writes.createInquiry).not.toHaveBeenCalled();
+
+    view.unmount();
+    server.disposeAll();
+  });
+
+  it('revokes access, clears sealed tab state and blocks A -> B -> A account switches and sign-out', async () => {
+    const server = createServerHarness();
+    server.setHandoff({ accountId: buyerA, method: 'password' });
+    vi.stubEnv('NEXT_PUBLIC_LISTING_CONTINUITY_ENABLED', 'true');
+    vi.stubEnv('NEXT_PUBLIC_LISTING_PASSWORD_RETURN_ENABLED', 'true');
+
+    const doc = server.makeDocumentContinuity();
+    const view = render(renderMarketplaceSurface(doc.continuity));
+    const textarea = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' });
+    await waitFor(() => expect(textarea.readOnly).toBe(false));
+
+    editQuestion('Private buyer A question');
+    await screen.findByRole('button', { name: 'Ask allAI' });
+    fireEvent.click(screen.getByRole('button', { name: copy.askSeller }));
+    fireEvent.click(screen.getByRole('button', { name: copy.sellerSignIn }));
+    await waitFor(() => expect(router.push).toHaveBeenCalledOnce());
+
+    await act(async () => { setAuth(buyerA, true); });
+    view.rerender(renderMarketplaceSurface(doc.continuity, 'authed-a'));
+    await waitFor(() => expect(currentQuestion()).toBe('Private buyer A question'));
+
+    // Switch A -> B -> A: revokes immediately, wipes local envelope & journal, and blocks A on return.
+    await act(async () => { setAuth(buyerB, true); });
+    expect(currentQuestion()).toBe('');
+    expect(sessionStorage.getItem(`ai-market:continuity:${flowId}`)).toBeNull();
+    expect(sessionStorage.getItem(LISTING_RETURN_JOURNAL)).toBeNull();
+    expect(sessionStorage.getItem(LISTING_REVOKED_FLOWS)).toBeTruthy();
+    expect(sessionStorage.getItem(LISTING_TAB_FENCE)).toBeTruthy();
+
+    await act(async () => { setAuth(buyerA, true); });
+    await act(async () => { window.dispatchEvent(new FocusEvent('focus')); });
+    expect(currentQuestion()).toBe('');
+    expect(screen.getByText('Listing Q&A is unavailable for this session.')).toBeTruthy();
+    const revokeCalls = server.calls.filter(c => c.path === LISTING_FLOW_REVOKE_PATH);
+    expect(revokeCalls).toHaveLength(1);
+    expect(revokeCalls[0]!.body).toEqual({ flowId, listingId, destination });
+    const revokeHeaders = new Headers(revokeCalls[0]!.headers);
+    expect(revokeHeaders.get(LISTING_FLOW_GRANT_HEADER)).toBe(credential);
+    expect(revokeHeaders.get('authorization')).toBeNull();
+    expect(revokeHeaders.get('x-csrf-token')).toBeNull();
+
+    view.unmount();
+    server.disposeAll();
+  });
+
+  it('isolates continuity and password-return flags with HTTPS origins configured and keeps flag-off HTML unchanged', async () => {
+    vi.stubEnv('NEXT_PUBLIC_SITE_URL', marketOrigin);
+    vi.stubEnv('NEXT_PUBLIC_API_URL', apiOrigin);
+
+    const baseline = render(
+      <ListingInquiry
+        listingId={listingId}
+        listingSlug="alpha"
+        listingTitle="Alpha Dataset"
+        showSample={false}
+        schemaHref="#listing-schema"
+      />,
+    );
+    const baselineHtml = baseline.container.innerHTML;
+    baseline.unmount();
+
+    // OFF/OFF and OFF/ON with valid HTTPS origins stay completely dormant and match unwrapped HTML.
+    for (const passwordFlag of ['false', 'true']) {
+      vi.stubEnv('NEXT_PUBLIC_LISTING_CONTINUITY_ENABLED', 'false');
+      vi.stubEnv('NEXT_PUBLIC_LISTING_PASSWORD_RETURN_ENABLED', passwordFlag);
+      const unexpectedFetch = vi.fn<typeof fetch>(() => {
+        throw new Error('Unexpected fetch while continuity flag is OFF');
+      });
+      vi.stubGlobal('fetch', unexpectedFetch);
+      const getItemSpy = vi.spyOn(Storage.prototype, 'getItem');
+      const setItemSpy = vi.spyOn(Storage.prototype, 'setItem');
+
+      const wrapped = render(renderMarketplaceSurface(undefined, `off-${passwordFlag}`));
+      await act(async () => {});
+      expect(wrapped.container.innerHTML).toBe(baselineHtml);
+      expect(peekMarketplaceListingContinuity(document)).toBeUndefined();
+      expect(unexpectedFetch).not.toHaveBeenCalled();
+      expect(getItemSpy).not.toHaveBeenCalled();
+      expect(setItemSpy).not.toHaveBeenCalled();
+
+      wrapped.unmount();
+      getItemSpy.mockRestore();
+      setItemSpy.mockRestore();
+    }
+
+    // ON/OFF enables anonymous continuity delivery while isolating password return OFF.
+    const server = createServerHarness();
+    vi.stubGlobal('fetch', server.fetcher);
+    vi.stubEnv('NEXT_PUBLIC_LISTING_CONTINUITY_ENABLED', 'true');
+    vi.stubEnv('NEXT_PUBLIC_LISTING_PASSWORD_RETURN_ENABLED', 'false');
+
+    const doc = server.makeDocumentContinuity();
+    const view = render(renderMarketplaceSurface(doc.continuity, 'on-off'));
+    const textarea = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' });
+    await waitFor(() => expect(textarea.readOnly).toBe(false));
+
+    editQuestion('Anonymous continuity active while password return stays OFF');
+    await screen.findByRole('button', { name: 'Ask allAI' });
+    await waitFor(() => expect(server.getAcceptedEditRevision()).toBe(1));
+    expect(server.calls.some(c => c.path === LISTING_CHECKPOINT_DOCUMENT_PATH)).toBe(true);
+    expect(server.calls.some(c => c.path === LISTING_CHECKPOINT_EDIT_PATH)).toBe(true);
+
+    // Reconcile immediately reports unavailable when password return is OFF.
+    const reconcileOff = await doc.continuity.returnAdapter.reconcile(
+      { document, pathname: destination },
+      new AbortController().signal,
+    );
+    expect(reconcileOff).toEqual({ status: 'unavailable' });
+
+    view.unmount();
+    server.disposeAll();
+  });
+
+  it('gates bound revision advance on server acknowledgement and replays lost replies idempotently without advancing', async () => {
+    const server = createServerHarness();
+    server.setHandoff({ accountId: buyerA, method: 'password' });
+    vi.stubEnv('NEXT_PUBLIC_LISTING_CONTINUITY_ENABLED', 'true');
+    vi.stubEnv('NEXT_PUBLIC_LISTING_PASSWORD_RETURN_ENABLED', 'true');
+
+    const doc = server.makeDocumentContinuity();
+    const view = render(renderMarketplaceSurface(doc.continuity));
+    const textarea = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' });
+    await waitFor(() => expect(textarea.readOnly).toBe(false));
+
+    editQuestion('Question before handoff');
+    await screen.findByRole('button', { name: 'Ask allAI' });
+    await waitFor(() => expect(server.getAcceptedEditRevision()).toBe(1));
+    const anonEditCall = server.calls.find(c => c.path === LISTING_CHECKPOINT_EDIT_PATH)!;
+    const anonEventId = (anonEditCall.body as { eventId: string }).eventId;
+
+    fireEvent.click(screen.getByRole('button', { name: copy.askSeller }));
+    fireEvent.click(screen.getByRole('button', { name: copy.sellerSignIn }));
+    await waitFor(() => expect(router.push).toHaveBeenCalledExactlyOnceWith(loginHref));
+
+    await act(async () => { setAuth(buyerA, true); });
+    view.rerender(renderMarketplaceSurface(doc.continuity, 'authed-bound'));
+    await waitFor(() => expect(currentQuestion()).toBe('Question before handoff'));
+
+    const initialCompletion = await doc.continuity.returnAdapter.reconcile(
+      { document, pathname: destination },
+      new AbortController().signal,
+    );
+    expect(initialCompletion.status).toBe('completed');
+    if (initialCompletion.status !== 'completed') throw new Error('Expected completed handoff');
+
+    const scope = initialCompletion.intent.scope;
+    const currentMinimumRevision = () => {
+      const auth = initialCompletion.admission.options.authorization(scope, credential);
+      if (auth.status !== 'active') throw new Error(`Expected active bound grant, got ${auth.status}`);
+      return auth.minimumRevision;
+    };
+    // Handoff account-binding checkpoint advance (1 -> 2) completes first.
+    await waitFor(() =>
+      expect(server.calls.filter(c => c.path === LISTING_RETURN_ADVANCE_PATH)).toHaveLength(1),
+    );
+    await waitFor(() => expect(currentMinimumRevision()).toBe(2));
+    const bindAdvanceBody = server.calls.filter(c => c.path === LISTING_RETURN_ADVANCE_PATH)[0]!.body as Record<string, unknown>;
+    expect(bindAdvanceBody).toMatchObject({
+      flowId,
+      listingId,
+      destination,
+      attemptId,
+      epoch: 1,
+      previousEventId: anonEventId,
+      previousRevision: 1,
+      nextRevision: 2,
+    });
+
+    // 1. Hold /return/advance in flight on the user's bound edit (2 -> 3): floor/lastRevision MUST NOT advance before server ack.
+    let rejectHeldAdvance!: (reason?: unknown) => void;
+    const heldAdvance = new Promise<Response>((_, reject) => {
+      rejectHeldAdvance = reject;
+    });
+    server.injectFailure(LISTING_RETURN_ADVANCE_PATH, heldAdvance);
+
+    editQuestion('First bound edit while advance is held');
+    await waitFor(() =>
+      expect(server.calls.filter(c => c.path === LISTING_RETURN_ADVANCE_PATH)).toHaveLength(2),
+    );
+    const firstAdvanceCall = server.calls.filter(c => c.path === LISTING_RETURN_ADVANCE_PATH)[1]!;
+    const firstBody = firstAdvanceCall.body as Record<string, unknown>;
+    expect(Object.keys(firstBody).sort()).toEqual([
+      'activationId',
+      'attemptId',
+      'destination',
+      'epoch',
+      'eventId',
+      'flowId',
+      'listingId',
+      'nextRevision',
+      'previousEventId',
+      'previousRevision',
+    ]);
+    expect(firstBody).toMatchObject({
+      flowId,
+      listingId,
+      destination,
+      attemptId,
+      epoch: 1,
+      previousEventId: bindAdvanceBody.eventId,
+      previousRevision: 2,
+      nextRevision: 3,
+    });
+    // Still unacknowledged while in flight -> minimumRevision MUST stay 2!
+    expect(currentMinimumRevision()).toBe(2);
+
+    // Re-running reconcile while advance is unacknowledged also MUST NOT advance lastRevision from local storage.
+    // Queue a 500 fault for the background sync queued by reconcile so both lost-reply and 500 fail closed.
+    server.injectFailure(LISTING_RETURN_ADVANCE_PATH, 500);
+    const midFlightCompletion = await doc.continuity.returnAdapter.reconcile(
+      { document, pathname: destination },
+      new AbortController().signal,
+    );
+    expect(midFlightCompletion.status).toBe('completed');
+    expect(currentMinimumRevision()).toBe(2);
+
+    // 2. Simulate lost reply (network drop) on the in-flight advance, followed by the queued 500 replay -> never advances.
+    await act(async () => {
+      rejectHeldAdvance(new Error('Simulated lost reply'));
+    });
+    await waitFor(() =>
+      expect(server.calls.filter(c => c.path === LISTING_RETURN_ADVANCE_PATH)).toHaveLength(3),
+    );
+    const failedReplayBody = server.calls.filter(c => c.path === LISTING_RETURN_ADVANCE_PATH)[2]!.body;
+    expect(failedReplayBody).toEqual(firstBody);
+    expect(currentMinimumRevision()).toBe(2);
+
+    // 3. Simulate another lost reply ('network') on focus replay -> replays exact same eventId/payload and still never advances.
+    server.injectFailure(LISTING_RETURN_ADVANCE_PATH, 'network');
+    await act(async () => {
+      doc.win.dispatchEvent(new FocusEvent('focus'));
+    });
+    await waitFor(() =>
+      expect(server.calls.filter(c => c.path === LISTING_RETURN_ADVANCE_PATH)).toHaveLength(4),
+    );
+    const lostFocusReplayBody = server.calls.filter(c => c.path === LISTING_RETURN_ADVANCE_PATH)[3]!.body;
+    expect(lostFocusReplayBody).toEqual(firstBody);
+    expect(currentMinimumRevision()).toBe(2);
+
+    // 4. Next focus replay receives 200 JSON { status: 'applied', acceptedRevision: 3 } -> advances ONLY now!
+    await act(async () => {
+      doc.win.dispatchEvent(new FocusEvent('focus'));
+    });
+    await waitFor(() =>
+      expect(server.calls.filter(c => c.path === LISTING_RETURN_ADVANCE_PATH)).toHaveLength(5),
+    );
+    const succeededReplayBody = server.calls.filter(c => c.path === LISTING_RETURN_ADVANCE_PATH)[4]!.body;
+    expect(succeededReplayBody).toEqual(firstBody);
+    await waitFor(() => expect(currentMinimumRevision()).toBe(3));
+
+    // 5. Subsequent bound edit chains cleanly from the acknowledged eventId and acceptedRevision=3.
+    editQuestion('Second bound edit after acknowledgement');
+    await waitFor(() =>
+      expect(server.calls.filter(c => c.path === LISTING_RETURN_ADVANCE_PATH)).toHaveLength(6),
+    );
+    const secondBody = server.calls.filter(c => c.path === LISTING_RETURN_ADVANCE_PATH)[5]!.body as Record<string, unknown>;
+    expect(secondBody).toMatchObject({
+      flowId,
+      listingId,
+      destination,
+      attemptId,
+      epoch: 1,
+      previousEventId: firstBody.eventId,
+      previousRevision: 3,
+      nextRevision: 4,
+    });
+    expect(secondBody.eventId).not.toBe(firstBody.eventId);
+    await waitFor(() => expect(currentMinimumRevision()).toBe(4));
+
+    view.unmount();
+    server.disposeAll();
+  });
+
+  it('delivers accepted anonymous edits and navigation through BE ack gates, replays lost replies and fails closed on denial', async () => {
+    // Part A: Initial anonymous edit denied on /checkpoint/edit fails closed and abandons checkpoint delivery.
+    const deniedServer = createServerHarness();
+    deniedServer.injectFailure(LISTING_CHECKPOINT_EDIT_PATH, 403);
+    vi.stubEnv('NEXT_PUBLIC_LISTING_CONTINUITY_ENABLED', 'true');
+    vi.stubEnv('NEXT_PUBLIC_LISTING_PASSWORD_RETURN_ENABLED', 'true');
+
+    const deniedDoc = deniedServer.makeDocumentContinuity();
+    const deniedView = render(renderMarketplaceSurface(deniedDoc.continuity, 'denied-initial'));
+    const deniedTextarea = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' });
+    await waitFor(() => expect(deniedTextarea.readOnly).toBe(false));
+
+    editQuestion('Unacknowledged initial edit');
+    await waitFor(() =>
+      expect(deniedServer.calls.some(c => c.path === LISTING_CHECKPOINT_ABANDON_PATH)).toBe(true),
+    );
+    expect(sessionStorage.getItem(`ai-market:continuity:${flowId}`)).toBeNull();
+    deniedView.unmount();
+    deniedServer.disposeAll();
+
+    // Part B: Subsequent anonymous edit replays idempotently after a lost reply, and denied /checkpoint/navigation blocks departure.
+    sessionStorage.clear();
+    localStorage.clear();
+    const server = createServerHarness();
+    const doc = server.makeDocumentContinuity();
+    const view = render(renderMarketplaceSurface(doc.continuity, 'anon-replay'));
+    const textarea = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' });
+    await waitFor(() => expect(textarea.readOnly).toBe(false));
+
+    editQuestion('Initial accepted anonymous draft');
+    await screen.findByRole('button', { name: 'Ask allAI' });
+    await waitFor(() => expect(server.getAcceptedEditRevision()).toBe(1));
+    const firstEditBody = server.calls.filter(c => c.path === LISTING_CHECKPOINT_EDIT_PATH)[0]!.body as Record<string, unknown>;
+
+    // Inject lost reply on the second edit (1 -> 2).
+    server.injectFailure(LISTING_CHECKPOINT_EDIT_PATH, 'network');
+    editQuestion('Updated anonymous draft with lost reply');
+    await waitFor(() =>
+      expect(server.calls.filter(c => c.path === LISTING_CHECKPOINT_EDIT_PATH)).toHaveLength(2),
+    );
+    const lostEditBody = server.calls.filter(c => c.path === LISTING_CHECKPOINT_EDIT_PATH)[1]!.body as Record<string, unknown>;
+    expect(lostEditBody).toMatchObject({
+      flowId,
+      listingId,
+      destination,
+      epoch: 1,
+      previousEventId: firstEditBody.eventId,
+      previousRevision: 1,
+      nextRevision: 2,
+    });
+    expect(server.getAcceptedEditRevision()).toBe(1);
+
+    // Same-tab focus replays the exact immutable eventId idempotently until acknowledged.
+    await act(async () => {
+      doc.win.dispatchEvent(new FocusEvent('focus'));
+    });
+    await waitFor(() =>
+      expect(server.calls.filter(c => c.path === LISTING_CHECKPOINT_EDIT_PATH)).toHaveLength(3),
+    );
+    const replayedEditBody = server.calls.filter(c => c.path === LISTING_CHECKPOINT_EDIT_PATH)[2]!.body;
+    expect(replayedEditBody).toEqual(lostEditBody);
+    await waitFor(() => expect(server.getAcceptedEditRevision()).toBe(2));
+
+    // Inject 403 on /checkpoint/navigation -> departure fails closed without navigating to /login.
+    server.injectFailure(LISTING_CHECKPOINT_NAVIGATION_PATH, 403);
+    fireEvent.click(screen.getByRole('button', { name: copy.askSeller }));
+    fireEvent.click(screen.getByRole('button', { name: copy.sellerSignIn }));
+    await waitFor(() =>
+      expect(server.calls.some(c => c.path === LISTING_CHECKPOINT_NAVIGATION_PATH)).toBe(true),
+    );
+    expect(router.push).not.toHaveBeenCalled();
+
+    view.unmount();
+    server.disposeAll();
+  });
+
+  it('calls POST /listing-continuity/return/stream post-handoff, handles held 403 fail-closed and never touches retired anonymous endpoints', async () => {
+    const server = createServerHarness();
+    server.setHandoff({ accountId: buyerA, method: 'password' });
+    vi.stubEnv('NEXT_PUBLIC_LISTING_CONTINUITY_ENABLED', 'true');
+    vi.stubEnv('NEXT_PUBLIC_LISTING_PASSWORD_RETURN_ENABLED', 'true');
+
+    const doc = server.makeDocumentContinuity();
+    const view = render(renderMarketplaceSurface(doc.continuity));
+    const textarea = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' });
+    await waitFor(() => expect(textarea.readOnly).toBe(false));
+
+    editQuestion('Question carried across password handoff');
+    await screen.findByRole('button', { name: 'Ask allAI' });
+    fireEvent.click(screen.getByRole('button', { name: copy.askSeller }));
+    fireEvent.click(screen.getByRole('button', { name: copy.sellerSignIn }));
+    await waitFor(() => expect(router.push).toHaveBeenCalledExactlyOnceWith(loginHref));
+
+    await act(async () => { setAuth(buyerA, true); });
+    view.rerender(renderMarketplaceSurface(doc.continuity, 'bound-stream-surface'));
+    await waitFor(() => expect(currentQuestion()).toBe('Question carried across password handoff'));
+    expect(server.isAnonymousSourceRetired()).toBe(true);
+
+    const callIndexAfterHandoff = server.calls.length;
+
+    // Trigger Ask allAI while authenticated in the bound session.
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Ask allAI' }));
+    });
+    await waitFor(() =>
+      expect(server.calls.slice(callIndexAfterHandoff).some(c => c.path === LISTING_RETURN_STREAM_PATH)).toBe(true),
+    );
+
+    const postHandoffCalls = server.calls.slice(callIndexAfterHandoff);
+    const streamCall = postHandoffCalls.find(c => c.path === LISTING_RETURN_STREAM_PATH)!;
+    expect(streamCall.body).toEqual({
+      flowId,
+      listingId,
+      destination,
+      question: 'Question carried across password handoff',
+      locale: 'en',
+    });
+    const streamHeaders = new Headers(streamCall.headers);
+    expect(streamHeaders.get(LISTING_FLOW_GRANT_HEADER)).toBe(credential);
+    expect(streamHeaders.get('idempotency-key')).toMatch(
+      /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/,
+    );
+    expect(streamHeaders.get('authorization')).toBe(`Bearer ${useAuthStore.getState().token}`);
+    expect(streamHeaders.get('x-csrf-token')).toBeTruthy();
+
+    // Zero calls to any retired anonymous endpoint after handoff.
+    for (const retiredAnonPath of [
+      '/listing-continuity/stream',
+      '/listing-continuity/checkpoint',
+      '/listing-continuity/revalidate',
+      '/listing-continuity/restore',
+      LISTING_CHECKPOINT_EDIT_PATH,
+    ]) {
+      expect(postHandoffCalls.some(c => c.path === retiredAnonPath)).toBe(false);
+    }
+
+    // Held 403 fails closed into interrupted state in the UI while preserving the bound session.
+    await waitFor(() =>
+      expect(screen.getByText('allAI did not finish answering this question.')).toBeTruthy(),
+    );
+
+    // Explicit revoke dispatches POST /listing-continuity/revoke and marks the flow revoked on BE.
+    await act(async () => {
+      doc.continuity.revoke();
+    });
+    await waitFor(() => expect(server.isFlowRevoked()).toBe(true));
+
+    view.unmount();
+    server.disposeAll();
+  });
+
+  it('sends X-Listing-Return-* and X-Listing-Flow-Grant headers through real api/auth across login, 2FA and register while leaving normal auth unchanged', async () => {
+    const authRequests: Array<{ url: string; headers: Record<string, string>; data: unknown }> = [];
+    let failNext2FA = true;
+
+    const recordHeaders = (config: InternalAxiosRequestConfig): Record<string, string> => {
+      const json = typeof config.headers?.toJSON === 'function'
+        ? (config.headers.toJSON() as Record<string, unknown>)
+        : (config.headers as Record<string, unknown> ?? {});
+      const out: Record<string, string> = {};
+      for (const [k, v] of Object.entries(json)) {
+        if (typeof v === 'string') out[k.toLowerCase()] = v;
+      }
+      return out;
+    };
+
+    const mockAdapter: AxiosAdapter = async config => {
+      const url = config.url ?? '';
+      const headers = recordHeaders(config);
+      const data = typeof config.data === 'string' ? JSON.parse(config.data) : config.data;
+      authRequests.push({ url, headers, data });
+
+      if (url === '/auth/login') {
+        return {
+          data: {
+            requires_2fa: true,
+            pre_auth_token: 'pre-auth-token-2fa',
+            expires_in: 300,
+          },
+          status: 200,
+          statusText: 'OK',
+          headers: {},
+          config,
+        };
+      }
+      if (url === '/auth/2fa/verify') {
+        if (failNext2FA) {
+          failNext2FA = false;
+          const err = Object.assign(new Error('Invalid code'), {
+            isAxiosError: true,
+            config,
+            response: {
+              data: { detail: 'Invalid verification code' },
+              status: 400,
+              statusText: 'Bad Request',
+              headers: {},
+              config,
+            },
+          });
+          throw err;
+        }
+        return {
+          data: {
+            access_token: makeJwt(buyerA),
+            token_type: 'bearer',
+          },
+          status: 200,
+          statusText: 'OK',
+          headers: {},
+          config,
+        };
+      }
+      if (url === '/auth/me') {
+        return {
+          data: {
+            id: buyerA,
+            email: 'buyer-a@example.test',
+            email_verified_at: '2026-12-21T10:00:00Z',
+          },
+          status: 200,
+          statusText: 'OK',
+          headers: {},
+          config,
+        };
+      }
+      if (url === '/auth/register') {
+        return {
+          data: {
+            id: buyerA,
+            email: 'newbuyer@example.test',
+            email_verified_at: null,
+          },
+          status: 201,
+          statusText: 'Created',
+          headers: {},
+          config,
+        };
+      }
+      throw new Error(`Unexpected Axios request: ${url}`);
+    };
+    api.defaults.adapter = mockAdapter;
+
+    vi.stubEnv('NEXT_PUBLIC_LISTING_CONTINUITY_ENABLED', 'true');
+    vi.stubEnv('NEXT_PUBLIC_LISTING_PASSWORD_RETURN_ENABLED', 'true');
+    vi.stubEnv('NEXT_PUBLIC_SITE_URL', marketOrigin);
+    vi.stubEnv('NEXT_PUBLIC_API_URL', apiOrigin);
+
+    const hasAnyListingHeader = (headers: Record<string, string>) =>
+      Object.keys(headers).some(k => k.startsWith('x-listing-'));
+
+    // 1. Normal login + 2FA + register with NO active return attempt send zero X-Listing-* headers.
+    route('/login');
+    let normalView = render(
+      <StrictMode>
+        <LoginForm />
+      </StrictMode>,
+    );
+    fireEvent.change(await screen.findByLabelText('Email'), { target: { value: 'normal@example.test' } });
+    fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'password-1234' } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Log in' }));
+    });
+    const normalCodeInput = await screen.findByLabelText('Verification code');
+    failNext2FA = false;
+    fireEvent.change(normalCodeInput, { target: { value: '123456' } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Verify and continue' }));
+    });
+    normalView.unmount();
+    setAuth(null);
+
+    route('/register');
+    normalView = render(
+      <StrictMode>
+        <TermsVersionProvider initialVersion="1.2">
+          <RegisterForm />
+        </TermsVersionProvider>
+      </StrictMode>,
+    );
+    fireEvent.change(await screen.findByLabelText('Email'), { target: { value: 'normal-reg@example.test' } });
+    fireEvent.change(screen.getByLabelText('Password', { exact: true }), { target: { value: 'password-1234' } });
+    fireEvent.change(screen.getByLabelText('Confirm password', { exact: true }), { target: { value: 'password-1234' } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Create account' }));
+    });
+    normalView.unmount();
+
+    expect(authRequests.map(r => r.url)).toEqual([
+      '/auth/login',
+      '/auth/2fa/verify',
+      '/auth/me',
+      '/auth/register',
+    ]);
+    for (const req of authRequests) {
+      expect(hasAnyListingHeader(req.headers)).toBe(false);
+    }
+
+    // 2. Prepared listing return -> password login + 2FA (with 400 retry) -> correlated headers sent on both login and 2FA.
+    authRequests.length = 0;
+    failNext2FA = true;
+    sessionStorage.clear();
+    localStorage.clear();
+    setAuth(null);
+    route(destination);
+
+    const server = createServerHarness();
+    server.setHandoff({ accountId: buyerA, method: 'password-2fa' });
+    const doc = server.makeDocumentContinuity();
+    const view = render(renderMarketplaceSurface(doc.continuity, 'e2e-2fa'));
+    const textarea = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' });
+    await waitFor(() => expect(textarea.readOnly).toBe(false));
+
+    editQuestion('Correlated 2FA return question');
+    await screen.findByRole('button', { name: 'Ask allAI' });
+    fireEvent.click(screen.getByRole('button', { name: copy.askSeller }));
+    fireEvent.click(screen.getByRole('button', { name: copy.sellerSignIn }));
+    await waitFor(() => expect(router.push).toHaveBeenCalledExactlyOnceWith(loginHref));
+
+    route(loginHref);
+    view.rerender(renderMarketplaceSurface(doc.continuity, 'e2e-2fa-login'));
+    fireEvent.change(await screen.findByLabelText('Email'), { target: { value: 'buyer-a@example.test' } });
+    fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'password-1234' } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Log in' }));
+    });
+
+    // First 2FA attempt fails with 400; correlation stays staged for retry.
+    const twoFactorInput = await screen.findByLabelText('Verification code');
+    fireEvent.change(twoFactorInput, { target: { value: '000000' } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Verify and continue' }));
+    });
+    expect(await screen.findByText('Invalid verification code')).toBeTruthy();
+
+    // Second 2FA attempt succeeds and completes handoff on /listings/alpha.
+    fireEvent.change(screen.getByLabelText('Verification code'), { target: { value: '654321' } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Verify and continue' }));
+    });
+    await waitFor(() => expect(router.replace).toHaveBeenCalledWith(destination));
+
+    const expectedCorrelation = {
+      [LISTING_FLOW_GRANT_HEADER.toLowerCase()]: credential,
+      [LISTING_RETURN_FLOW_HEADER.toLowerCase()]: flowId,
+      [LISTING_RETURN_LISTING_HEADER.toLowerCase()]: listingId,
+      [LISTING_RETURN_DESTINATION_HEADER.toLowerCase()]: destination,
+      [LISTING_RETURN_ATTEMPT_HEADER.toLowerCase()]: attemptId,
+    };
+    expect(authRequests.map(r => r.url)).toEqual([
+      '/auth/login',
+      '/auth/2fa/verify',
+      '/auth/2fa/verify',
+      '/auth/me',
+    ]);
+    expect(authRequests[0]!.headers).toMatchObject(expectedCorrelation);
+    expect(authRequests[1]!.headers).toMatchObject(expectedCorrelation);
+    expect(authRequests[2]!.headers).toMatchObject(expectedCorrelation);
+    expect(hasAnyListingHeader(authRequests[3]!.headers)).toBe(false);
+
+    route(destination);
+    view.rerender(renderMarketplaceSurface(doc.continuity, 'e2e-2fa-returned'));
+    await waitFor(() => expect(currentQuestion()).toBe('Correlated 2FA return question'));
+    view.unmount();
+    server.disposeAll();
+
+    // 3. Prepared listing return -> registration sends correlated X-Listing-Return-* headers on /auth/register.
+    authRequests.length = 0;
+    router.push.mockClear();
+    sessionStorage.clear();
+    localStorage.clear();
+    setAuth(null);
+    route(destination);
+
+    const regServer = createServerHarness();
+    const regDoc = regServer.makeDocumentContinuity();
+    const regView = render(renderMarketplaceSurface(regDoc.continuity, 'e2e-reg'));
+    const regTextarea = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' });
+    await waitFor(() => expect(regTextarea.readOnly).toBe(false));
+
+    editQuestion('Correlated registration question');
+    await screen.findByRole('button', { name: 'Ask allAI' });
+    fireEvent.click(screen.getByRole('button', { name: copy.askSeller }));
+    fireEvent.click(screen.getByRole('button', { name: copy.sellerSignUp }));
+    await waitFor(() => expect(router.push).toHaveBeenCalledExactlyOnceWith(registerHref));
+
+    route(registerHref);
+    regView.rerender(renderMarketplaceSurface(regDoc.continuity, 'e2e-reg-form'));
+    fireEvent.change(await screen.findByLabelText('Email'), { target: { value: 'newbuyer@example.test' } });
+    fireEvent.change(screen.getByLabelText('Password', { exact: true }), { target: { value: 'password-1234' } });
+    fireEvent.change(screen.getByLabelText('Confirm password', { exact: true }), { target: { value: 'password-1234' } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Create account' }));
+    });
+
+    expect(authRequests.map(r => r.url)).toEqual(['/auth/register']);
+    expect(authRequests[0]!.headers).toMatchObject(expectedCorrelation);
+
+    regView.unmount();
+    regServer.disposeAll();
+  });
+
+  it('correlates login -> Sign up link -> registration -> independent verified sign-in and 2FA within the original attempt while refusing wrong accounts', async () => {
+    const authRequests: Array<{ url: string; headers: Record<string, string> }> = [];
+    let registeredCorrelatedAccount: string | null = null;
+
+    const recordHeaders = (config: InternalAxiosRequestConfig): Record<string, string> => {
+      const json = typeof config.headers?.toJSON === 'function'
+        ? (config.headers.toJSON() as Record<string, unknown>)
+        : (config.headers as Record<string, unknown> ?? {});
+      const out: Record<string, string> = {};
+      for (const [k, v] of Object.entries(json)) {
+        if (typeof v === 'string') out[k.toLowerCase()] = v;
+      }
+      return out;
+    };
+
+    const expectedCorrelation = {
+      [LISTING_FLOW_GRANT_HEADER.toLowerCase()]: credential,
+      [LISTING_RETURN_FLOW_HEADER.toLowerCase()]: flowId,
+      [LISTING_RETURN_LISTING_HEADER.toLowerCase()]: listingId,
+      [LISTING_RETURN_DESTINATION_HEADER.toLowerCase()]: destination,
+      [LISTING_RETURN_ATTEMPT_HEADER.toLowerCase()]: attemptId,
+    };
+
+    api.defaults.adapter = async config => {
+      const url = config.url ?? '';
+      const headers = recordHeaders(config);
+      authRequests.push({ url, headers });
+      if (url === '/auth/register') {
+        if (headers[LISTING_RETURN_ATTEMPT_HEADER.toLowerCase()] === attemptId) {
+          registeredCorrelatedAccount = buyerA;
+        }
+        return {
+          data: { id: buyerA, email: 'switched-buyer@example.test', email_verified_at: null },
+          status: 201,
+          statusText: 'Created',
+          headers: {},
+          config,
+        };
+      }
+      if (url === '/auth/login') {
+        return {
+          data: { requires_2fa: true, pre_auth_token: 'pre-auth-from-signup', expires_in: 300 },
+          status: 200,
+          statusText: 'OK',
+          headers: {},
+          config,
+        };
+      }
+      if (url === '/auth/2fa/verify') {
+        return {
+          data: { access_token: makeJwt(buyerA), token_type: 'bearer' },
+          status: 200,
+          statusText: 'OK',
+          headers: {},
+          config,
+        };
+      }
+      if (url === '/auth/me') {
+        return {
+          data: { id: buyerA, email: 'switched-buyer@example.test', email_verified_at: '2026-12-21T10:00:00Z' },
+          status: 200,
+          statusText: 'OK',
+          headers: {},
+          config,
+        };
+      }
+      throw new Error(`Unexpected Axios request: ${url}`);
+    };
+
+    vi.stubEnv('NEXT_PUBLIC_LISTING_CONTINUITY_ENABLED', 'true');
+    vi.stubEnv('NEXT_PUBLIC_LISTING_PASSWORD_RETURN_ENABLED', 'true');
+    vi.stubEnv('NEXT_PUBLIC_SITE_URL', marketOrigin);
+    vi.stubEnv('NEXT_PUBLIC_API_URL', apiOrigin);
+
+    // Part A: Start via listing Sign in -> follow actual Sign up link -> register -> verify & sign in independently.
+    const serverA = createServerHarness();
+    const docA = serverA.makeDocumentContinuity();
+    let viewA = render(renderMarketplaceSurface(docA.continuity, 'login-to-signup-a'));
+    const textareaA = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' });
+    await waitFor(() => expect(textareaA.readOnly).toBe(false));
+
+    editQuestion('Login-to-signup correlated question?');
+    await screen.findByRole('button', { name: 'Ask allAI' });
+    fireEvent.click(screen.getByRole('button', { name: copy.askSeller }));
+    fireEvent.click(screen.getByRole('button', { name: copy.sellerSignIn }));
+    await waitFor(() => expect(router.push).toHaveBeenCalledExactlyOnceWith(loginHref));
+
+    route(loginHref);
+    viewA.rerender(renderMarketplaceSurface(docA.continuity, 'on-login-a'));
+    const signupLink = await screen.findByRole('link', { name: 'Sign up' });
+    fireEvent.click(signupLink);
+    expect(router.link).toHaveBeenLastCalledWith(registerHref);
+
+    route(registerHref);
+    viewA.rerender(renderMarketplaceSurface(docA.continuity, 'on-register-a'));
+    fireEvent.change(await screen.findByLabelText('Email'), { target: { value: 'switched-buyer@example.test' } });
+    fireEvent.change(screen.getByLabelText('Password', { exact: true }), { target: { value: 'password-1234' } });
+    fireEvent.change(screen.getByLabelText('Confirm password', { exact: true }), { target: { value: 'password-1234' } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Create account' }));
+    });
+
+    expect(authRequests.map(r => r.url)).toEqual(['/auth/register']);
+    expect(authRequests[0]!.headers).toMatchObject(expectedCorrelation);
+    expect(registeredCorrelatedAccount).toBe(buyerA);
+    expect(screen.getByText(/We sent a verification link/)).toBeTruthy();
+
+    // Server correlates the attempt exclusively to registeredCorrelatedAccount (buyerA).
+    serverA.setHandoff({
+      accountId: registeredCorrelatedAccount!,
+      method: 'verified-email-sign-in',
+      registrationReplacement: true,
+    });
+
+    // Wrong verified account (buyerB) signing in independently is refused with zero disclosure or navigation.
+    const wrongAccountDoc = serverA.makeDocumentContinuity();
+    viewA.unmount();
+    docA.continuity.dispose();
+    advanceAuthSessionOwner(false);
+    setAuth(buyerB, true);
+    viewA = render(renderMarketplaceSurface(wrongAccountDoc.continuity, 'wrong-account-reg'));
+    await waitFor(() =>
+      expect(serverA.calls.some(c => c.path === LISTING_RETURN_HANDOFF_PATH)).toBe(true),
+    );
+    expect(router.replace).not.toHaveBeenCalled();
+    expect(serverA.calls.some(c => c.path === LISTING_RETURN_RESTORE_PATH)).toBe(false);
+    expect(screen.queryByRole('list', { name: 'Private listing Q&A' })).toBeNull();
+    viewA.unmount();
+    wrongAccountDoc.continuity.dispose();
+
+    // Expected verified account (buyerA) signing in independently recovers the original attempt disarmed.
+    advanceAuthSessionOwner(false);
+    setAuth(buyerA, true);
+    const expectedAccountDoc = serverA.makeDocumentContinuity();
+    viewA = render(renderMarketplaceSurface(expectedAccountDoc.continuity, 'expected-account-reg'));
+    await waitFor(() => expect(router.replace).toHaveBeenCalledExactlyOnceWith(destination));
+    route(destination);
+    await act(async () => {
+      viewA.rerender(renderMarketplaceSurface(expectedAccountDoc.continuity, 'landed-expected-a'));
+    });
+    await waitFor(() => expect(currentQuestion()).toBe('Login-to-signup correlated question?'));
+    expect(screen.getByText(copy.sellerDraft)).toBeTruthy();
+    expect(writes.createInquiry).not.toHaveBeenCalled();
+    viewA.unmount();
+    serverA.disposeAll();
+
+    // Part B: Login -> Sign up link -> register -> sign in link -> login -> 2FA carries same attempt headers throughout.
+    authRequests.length = 0;
+    router.push.mockClear();
+    router.replace.mockClear();
+    router.link.mockClear();
+    sessionStorage.clear();
+    localStorage.clear();
+    setAuth(null);
+    route(destination);
+
+    const serverB = createServerHarness();
+    serverB.setHandoff({ accountId: buyerA, method: 'password-2fa' });
+    const docB = serverB.makeDocumentContinuity();
+    const viewB = render(renderMarketplaceSurface(docB.continuity, 'login-to-signup-2fa'));
+    const textareaB = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' });
+    await waitFor(() => expect(textareaB.readOnly).toBe(false));
+
+    editQuestion('Login -> register -> login -> 2FA question');
+    await screen.findByRole('button', { name: 'Ask allAI' });
+    fireEvent.click(screen.getByRole('button', { name: copy.askSeller }));
+    fireEvent.click(screen.getByRole('button', { name: copy.sellerSignIn }));
+    await waitFor(() => expect(router.push).toHaveBeenCalledExactlyOnceWith(loginHref));
+
+    route(loginHref);
+    viewB.rerender(renderMarketplaceSurface(docB.continuity, 'on-login-b1'));
+    fireEvent.click(await screen.findByRole('link', { name: 'Sign up' }));
+    expect(router.link).toHaveBeenLastCalledWith(registerHref);
+
+    route(registerHref);
+    viewB.rerender(renderMarketplaceSurface(docB.continuity, 'on-register-b'));
+    fireEvent.change(await screen.findByLabelText('Email'), { target: { value: 'switched-buyer@example.test' } });
+    fireEvent.change(screen.getByLabelText('Password', { exact: true }), { target: { value: 'password-1234' } });
+    fireEvent.change(screen.getByLabelText('Confirm password', { exact: true }), { target: { value: 'password-1234' } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Create account' }));
+    });
+
+    // Follow RegisterForm's post-registration "sign in" link back to /login and complete password + 2FA.
+    fireEvent.click(screen.getByRole('link', { name: 'sign in' }));
+    expect(router.link).toHaveBeenLastCalledWith(loginHref);
+    route(loginHref);
+    viewB.rerender(renderMarketplaceSurface(docB.continuity, 'on-login-b2'));
+
+    fireEvent.change(await screen.findByLabelText('Email'), { target: { value: 'switched-buyer@example.test' } });
+    fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'password-1234' } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Log in' }));
+    });
+
+    fireEvent.change(await screen.findByLabelText('Verification code'), { target: { value: '654321' } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Verify and continue' }));
+    });
+    await waitFor(() => expect(router.replace).toHaveBeenCalledWith(destination));
+
+    expect(authRequests.map(r => r.url)).toEqual([
+      '/auth/register',
+      '/auth/login',
+      '/auth/2fa/verify',
+      '/auth/me',
+    ]);
+    expect(authRequests[0]!.headers).toMatchObject(expectedCorrelation);
+    expect(authRequests[1]!.headers).toMatchObject(expectedCorrelation);
+    expect(authRequests[2]!.headers).toMatchObject(expectedCorrelation);
+    expect(Object.keys(authRequests[3]!.headers).some(k => k.startsWith('x-listing-'))).toBe(false);
+
+    route(destination);
+    viewB.rerender(renderMarketplaceSurface(docB.continuity, 'landed-2fa-b'));
+    await waitFor(() => expect(currentQuestion()).toBe('Login -> register -> login -> 2FA question'));
+    expect(writes.createInquiry).not.toHaveBeenCalled();
+
+    viewB.unmount();
+    serverB.disposeAll();
+  });
+
+  it.each([
+    'immediately-after-sealing-before-dispatch',
+    'during-dispatch-before-commit',
+    'after-commit-before-acknowledgement',
+    'rapid-multi-edit-while-ack-in-flight',
+  ] as const)(
+    'recovers accepted bound edits across immediate replacement (%s) with prior-event fencing, disarmed readback and subsequent edits',
+    async boundary => {
+      const server = createServerHarness();
+      server.setHandoff({ accountId: buyerA, method: 'password' });
+      vi.stubEnv('NEXT_PUBLIC_LISTING_CONTINUITY_ENABLED', 'true');
+      vi.stubEnv('NEXT_PUBLIC_LISTING_PASSWORD_RETURN_ENABLED', 'true');
+
+      const doc1 = server.makeDocumentContinuity();
+      let view = render(renderMarketplaceSurface(doc1.continuity, `orig-${boundary}`));
+      const textarea = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' });
+      await waitFor(() => expect(textarea.readOnly).toBe(false));
+
+      // Seed ordered completed Q&A turn plus unsent draft before handoff.
+      editQuestion('Which regions are covered in v3?');
+      await screen.findByRole('button', { name: 'Ask allAI' });
+      fireEvent.click(screen.getByRole('button', { name: 'Ask allAI' }));
+      await screen.findByText('Verified schema answer.');
+
+      editQuestion('Pre-handoff draft');
+      fireEvent.click(screen.getAllByRole('button', { name: copy.askSeller }).at(-1)!);
+      fireEvent.click(screen.getByRole('button', { name: copy.sellerSignIn }));
+      await waitFor(() => expect(router.push).toHaveBeenCalledExactlyOnceWith(loginHref));
+
+      await act(async () => { setAuth(buyerA, true); });
+      view.rerender(renderMarketplaceSurface(doc1.continuity, `authed-${boundary}`));
+      await waitFor(() => expect(currentQuestion()).toBe('Pre-handoff draft'));
+
+      // Wait for account-binding advance (3 -> 4) to commit so baseline bound state is settled.
+      await waitFor(() =>
+        expect(server.calls.filter(c => c.path === LISTING_RETURN_ADVANCE_PATH)).toHaveLength(1),
+      );
+      const baselineServerRev = server.getAcceptedEditRevision();
+      expect(baselineServerRev).toBeGreaterThanOrEqual(2);
+      expect(server.getWriterEpoch()).toBe(1);
+
+      let releaseInFlight: (() => void) | undefined;
+      if (boundary === 'during-dispatch-before-commit' || boundary === 'rapid-multi-edit-while-ack-in-flight') {
+        server.injectFailure(LISTING_RETURN_ADVANCE_PATH, () => new Promise<Response>(resolve => {
+          releaseInFlight = () => resolve(new Response(null, { status: 503 }));
+        }));
+      } else if (boundary === 'after-commit-before-acknowledgement') {
+        server.injectFailure(LISTING_RETURN_ADVANCE_PATH, async execute => {
+          // Commit the bound advance on the server, then hold/drop the HTTP acknowledgement.
+          const committedResponse = await execute();
+          await new Promise<void>(resolve => { releaseInFlight = resolve; });
+          return committedResponse;
+        });
+      }
+
+      const expectedRestoredDraft = boundary === 'rapid-multi-edit-while-ack-in-flight'
+        ? `Second rapid bound edit (${boundary})`
+        : `Accepted bound edit (${boundary})`;
+
+      editQuestion(`Accepted bound edit (${boundary})`);
+
+      const writerAfterFirstSeal = JSON.parse(sessionStorage.getItem(LISTING_WRITER_JOURNAL)!) as {
+        acceptedRevision: number;
+        pendingEdit?: { eventId: string; activationId: string; epoch: number; previousRevision: number; nextRevision: number };
+        pendingBoundRevision?: number;
+      };
+      expect(writerAfterFirstSeal.pendingEdit?.eventId).toBeTruthy();
+      const stagedEventId = writerAfterFirstSeal.pendingEdit!.eventId;
+      const priorActivationId = writerAfterFirstSeal.pendingEdit!.activationId;
+
+      if (boundary === 'immediately-after-sealing-before-dispatch') {
+        // Synchronous replacement before microtasks flush: doc1 has dispatched ZERO advance calls for this edit.
+        expect(server.calls.filter(c => c.path === LISTING_RETURN_ADVANCE_PATH)).toHaveLength(1);
+        expect(server.getAcceptedEditRevision()).toBe(baselineServerRev);
+      } else if (boundary === 'during-dispatch-before-commit') {
+        await waitFor(() =>
+          expect(server.calls.filter(c => c.path === LISTING_RETURN_ADVANCE_PATH)).toHaveLength(2),
+        );
+        expect(server.getAcceptedEditRevision()).toBe(baselineServerRev);
+      } else if (boundary === 'after-commit-before-acknowledgement') {
+        await waitFor(() =>
+          expect(server.calls.filter(c => c.path === LISTING_RETURN_ADVANCE_PATH)).toHaveLength(2),
+        );
+        // Server committed revision baselineServerRev + 1, while local writer journal still awaits acknowledgement.
+        expect(server.getAcceptedEditRevision()).toBe(baselineServerRev + 1);
+        const unackedJournal = JSON.parse(sessionStorage.getItem(LISTING_WRITER_JOURNAL)!) as {
+          acceptedRevision: number;
+          pendingEdit?: { eventId: string };
+        };
+        expect(unackedJournal.acceptedRevision).toBe(baselineServerRev);
+        expect(unackedJournal.pendingEdit?.eventId).toBe(stagedEventId);
+      } else if (boundary === 'rapid-multi-edit-while-ack-in-flight') {
+        await waitFor(() =>
+          expect(server.calls.filter(c => c.path === LISTING_RETURN_ADVANCE_PATH)).toHaveLength(2),
+        );
+        expect(server.getAcceptedEditRevision()).toBe(baselineServerRev);
+        // Seal a second accepted bound edit while the first advance is still in flight.
+        editQuestion(expectedRestoredDraft);
+        const writerAfterSecondSeal = JSON.parse(sessionStorage.getItem(LISTING_WRITER_JOURNAL)!) as {
+          pendingEdit?: { eventId: string; nextRevision: number };
+          pendingBoundRevision?: number;
+        };
+        expect(writerAfterSecondSeal.pendingEdit?.eventId).toBe(stagedEventId);
+        expect(writerAfterSecondSeal.pendingBoundRevision).toBe(baselineServerRev + 2);
+      }
+
+      const advanceCallCountBeforeReplacement = server.calls.filter(c => c.path === LISTING_RETURN_ADVANCE_PATH).length;
+
+      // Replace the document immediately.
+      view.unmount();
+      doc1.continuity.dispose();
+      releaseInFlight?.();
+      advanceAuthSessionOwner(false);
+
+      const doc2 = server.makeDocumentContinuity();
+      view = render(renderMarketplaceSurface(doc2.continuity, `replaced-${boundary}`));
+
+      await waitFor(() => expect(currentQuestion()).toBe(expectedRestoredDraft));
+      const list = screen.getByRole('list', { name: 'Private listing Q&A' });
+      expect(list.textContent).toContain('Which regions are covered in v3?');
+      expect(list.textContent).toContain('Verified schema answer.');
+      expect(writes.createInquiry).not.toHaveBeenCalled();
+
+      const replacementAdvanceCalls = server.calls
+        .filter(c => c.path === LISTING_RETURN_ADVANCE_PATH)
+        .slice(advanceCallCountBeforeReplacement)
+        .map(c => c.body as { eventId: string; epoch: number; nextRevision: number; recover?: boolean });
+
+      const expectedRestoredRevision = boundary === 'rapid-multi-edit-while-ack-in-flight'
+        ? baselineServerRev + 2
+        : baselineServerRev + 1;
+
+      if (boundary === 'after-commit-before-acknowledgement') {
+        // Committed operation whose ack was lost: recover=true confirms 'applied' with ZERO write replay.
+        expect(replacementAdvanceCalls).toHaveLength(1);
+        expect(replacementAdvanceCalls[0]).toMatchObject({
+          eventId: stagedEventId,
+          epoch: 1,
+          nextRevision: baselineServerRev + 1,
+          recover: true,
+        });
+      } else if (boundary === 'rapid-multi-edit-while-ack-in-flight') {
+        // Unapplied first edit probed + replayed with same eventId, then second edit delivered under rotated epoch 2.
+        expect(replacementAdvanceCalls.map(c => [c.eventId, Boolean(c.recover), c.epoch, c.nextRevision])).toEqual([
+          [stagedEventId, true, 1, baselineServerRev + 1],
+          [stagedEventId, false, 1, baselineServerRev + 1],
+          [replacementAdvanceCalls[2]!.eventId, false, 2, baselineServerRev + 2],
+        ]);
+      } else {
+        // Unapplied edit probed (recover=true -> 'pending') and replayed ONCE with the exact same eventId.
+        expect(replacementAdvanceCalls).toHaveLength(2);
+        expect(replacementAdvanceCalls[0]).toMatchObject({
+          eventId: stagedEventId,
+          epoch: 1,
+          nextRevision: baselineServerRev + 1,
+          recover: true,
+        });
+        expect(replacementAdvanceCalls[1]).toMatchObject({
+          eventId: stagedEventId,
+          epoch: 1,
+          nextRevision: baselineServerRev + 1,
+        });
+        expect(replacementAdvanceCalls[1]!.recover).toBeUndefined();
+      }
+
+      // Settling the inherited event is readback only: the replacement acquires a writer epoch solely when
+      // a mutation needs it. Only the rapid case still has a sealed revision ahead of the server after settlement.
+      expect(server.getWriterEpoch()).toBe(boundary === 'rapid-multi-edit-while-ack-in-flight' ? 2 : 1);
+      expect(server.getAcceptedEditRevision()).toBe(expectedRestoredRevision);
+
+      // Subsequent explicitly initiated edit in the replacement document acquires (or keeps) epoch 2 and chains cleanly.
+      editQuestion(`Subsequent explicit edit (${boundary})`);
+      await waitFor(() => expect(server.getAcceptedEditRevision()).toBe(expectedRestoredRevision + 1));
+      expect(currentQuestion()).toBe(`Subsequent explicit edit (${boundary})`);
+      expect(writes.createInquiry).not.toHaveBeenCalled();
+      expect(server.getWriterEpoch()).toBe(2);
+
+      // The rotated epoch fences any late prior-epoch event from doc1.
+      const staleStragglerRes = await server.fetcher(apiOrigin + LISTING_RETURN_ADVANCE_PATH, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          flowId,
+          listingId,
+          destination,
+          attemptId,
+          eventId: '01234567-abcd-4abc-8abc-999999999999',
+          activationId: priorActivationId,
+          epoch: 1,
+          previousEventId: stagedEventId,
+          previousRevision: baselineServerRev + 1,
+          nextRevision: baselineServerRev + 2,
+        }),
+      });
+      expect(await staleStragglerRes.json()).toMatchObject({ status: 'stale' });
+
+      view.unmount();
+      server.disposeAll();
+    },
+  );
+
+  it('recovers undelivered bound and account-binding advances across offline reloads without ever permanently withholding the checkpoint', async () => {
+    // Part A: Undelivered bound edit fails closed across repeated offline reloads, then replays the exact eventId and advances minimumRevision only after ack.
+    const server = createServerHarness();
+    server.setHandoff({ accountId: buyerA, method: 'password' });
+    vi.stubEnv('NEXT_PUBLIC_LISTING_CONTINUITY_ENABLED', 'true');
+    vi.stubEnv('NEXT_PUBLIC_LISTING_PASSWORD_RETURN_ENABLED', 'true');
+
+    const doc1 = server.makeDocumentContinuity();
+    let view = render(renderMarketplaceSurface(doc1.continuity, 'fe1-doc1'));
+    const textarea = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' });
+    await waitFor(() => expect(textarea.readOnly).toBe(false));
+
+    editQuestion('Ordered turn before reload');
+    await screen.findByRole('button', { name: 'Ask allAI' });
+    fireEvent.click(screen.getByRole('button', { name: 'Ask allAI' }));
+    await screen.findByText('Verified schema answer.');
+
+    editQuestion('Draft before auth');
+    fireEvent.click(screen.getAllByRole('button', { name: copy.askSeller }).at(-1)!);
+    fireEvent.click(screen.getByRole('button', { name: copy.sellerSignIn }));
+    await waitFor(() => expect(router.push).toHaveBeenCalledExactlyOnceWith(loginHref));
+
+    await act(async () => { setAuth(buyerA, true); });
+    view.rerender(renderMarketplaceSurface(doc1.continuity, 'fe1-authed'));
+    await waitFor(() => expect(currentQuestion()).toBe('Draft before auth'));
+    await waitFor(() =>
+      expect(server.calls.filter(c => c.path === LISTING_RETURN_ADVANCE_PATH)).toHaveLength(1),
+    );
+    const serverFloorBeforeEdit = server.getMinimumRevision();
+
+    // Lose the bound advance request in doc1 before it reaches the server.
+    server.injectFailure(LISTING_RETURN_ADVANCE_PATH, 'network');
+    editQuestion('Bound edit surviving offline reloads');
+    await waitFor(() =>
+      expect(server.calls.filter(c => c.path === LISTING_RETURN_ADVANCE_PATH)).toHaveLength(2),
+    );
+    const originalLostAdvance = server.calls.filter(c => c.path === LISTING_RETURN_ADVANCE_PATH)[1]!.body as {
+      eventId: string;
+      nextRevision: number;
+    };
+    expect(server.getMinimumRevision()).toBe(serverFloorBeforeEdit);
+
+    view.unmount();
+    doc1.continuity.dispose();
+
+    // Two successive reloads while /return/advance remains unreachable fail closed temporarily without dropping the pending eventId.
+    for (let round = 1; round <= 2; round++) {
+      advanceAuthSessionOwner(false);
+      server.injectFailure(LISTING_RETURN_ADVANCE_PATH, 'network');
+      const offlineDoc = server.makeDocumentContinuity();
+      view = render(renderMarketplaceSurface(offlineDoc.continuity, `fe1-offline-${round}`));
+      await waitFor(() =>
+        expect(
+          server.calls.some(
+            c => c.path === LISTING_RETURN_ADVANCE_PATH
+              && (c.body as { eventId?: string })?.eventId === originalLostAdvance.eventId
+              && (c.body as { recover?: boolean })?.recover === true,
+          ),
+        ).toBe(true),
+      );
+      expect(currentQuestion()).toBe('');
+      expect(screen.queryByRole('list', { name: 'Private listing Q&A' })).toBeNull();
+      expect(server.getMinimumRevision()).toBe(serverFloorBeforeEdit);
+
+      const preservedWriter = JSON.parse(sessionStorage.getItem(LISTING_WRITER_JOURNAL)!) as {
+        pendingEdit?: { eventId: string };
+      };
+      expect(preservedWriter.pendingEdit?.eventId).toBe(originalLostAdvance.eventId);
+
+      view.unmount();
+      offlineDoc.continuity.dispose();
+    }
+
+    // Third reload when network recovers: hold the non-recover replay ack to prove minimumRevision advances ONLY after server ack.
+    advanceAuthSessionOwner(false);
+    let releaseReplayAck!: () => void;
+    let replayObservedInFlight = false;
+    server.injectFailure(LISTING_RETURN_ADVANCE_PATH, async (execute, reqBody) => {
+      // Let the read-only recover=true probe run normally, and gate the actual write replay on the next call.
+      if ((reqBody as { recover?: boolean })?.recover === true) {
+        server.injectFailure(LISTING_RETURN_ADVANCE_PATH, async executeWrite => {
+          replayObservedInFlight = true;
+          await new Promise<void>(resolve => { releaseReplayAck = resolve; });
+          return await executeWrite();
+        });
+      }
+      return await execute();
+    });
+
+    const onlineDoc = server.makeDocumentContinuity();
+    view = render(renderMarketplaceSurface(onlineDoc.continuity, 'fe1-online'));
+    await waitFor(() => expect(replayObservedInFlight).toBe(true));
+    // While the replay ack is still unconfirmed, minimumRevision has NOT advanced and private data is still withheld.
+    expect(server.getMinimumRevision()).toBe(serverFloorBeforeEdit);
+    expect(currentQuestion()).toBe('');
+
+    const advancesBeforeRelease = server.calls.filter(
+      c => c.path === LISTING_RETURN_ADVANCE_PATH
+        && (c.body as { eventId?: string })?.eventId === originalLostAdvance.eventId
+        && !(c.body as { recover?: boolean })?.recover,
+    );
+    // One initial lost attempt in doc1 + ONE write replay of the exact same eventId in onlineDoc.
+    expect(advancesBeforeRelease).toHaveLength(2);
+
+    await act(async () => { releaseReplayAck(); });
+    await waitFor(() => expect(currentQuestion()).toBe('Bound edit surviving offline reloads'));
+    expect(server.getMinimumRevision()).toBe(originalLostAdvance.nextRevision);
+    const recoveredList = screen.getByRole('list', { name: 'Private listing Q&A' });
+    expect(recoveredList.textContent).toContain('Ordered turn before reload');
+    expect(recoveredList.textContent).toContain('Verified schema answer.');
+    expect(writes.createInquiry).not.toHaveBeenCalled();
+
+    const onlineCompletion = await onlineDoc.continuity.returnAdapter.reconcile(
+      { document, pathname: destination },
+      new AbortController().signal,
+    );
+    expect(onlineCompletion.status).toBe('completed');
+    if (onlineCompletion.status !== 'completed') throw new Error('Expected completed recovery');
+    const onlineGrant = onlineCompletion.admission.options.authorization(onlineCompletion.intent.scope, credential);
+    expect(onlineGrant).toMatchObject({
+      status: 'active',
+      minimumRevision: originalLostAdvance.nextRevision,
+    });
+
+    view.unmount();
+    server.disposeAll();
+
+    // Part B: Account-binding advance (1 -> 2) lost right after handoff also recovers cleanly across reload.
+    router.push.mockClear();
+    sessionStorage.clear();
+    localStorage.clear();
+    setAuth(null);
+    route(destination);
+
+    const bindServer = createServerHarness();
+    bindServer.setHandoff({ accountId: buyerA, method: 'password' });
+    const bindDoc1 = bindServer.makeDocumentContinuity();
+    let bindView = render(renderMarketplaceSurface(bindDoc1.continuity, 'bind-loss-1'));
+    const bindTextarea = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' });
+    await waitFor(() => expect(bindTextarea.readOnly).toBe(false));
+
+    editQuestion('Question whose account-bind advance (1 -> 2) is lost');
+    await screen.findByRole('button', { name: 'Ask allAI' });
+    fireEvent.click(screen.getByRole('button', { name: copy.askSeller }));
+    fireEvent.click(screen.getByRole('button', { name: copy.sellerSignIn }));
+    await waitFor(() => expect(router.push).toHaveBeenCalledExactlyOnceWith(loginHref));
+
+    // Lose the 1 -> 2 bind-listing advance right after handoff.
+    bindServer.injectFailure(LISTING_RETURN_ADVANCE_PATH, 'network');
+    await act(async () => { setAuth(buyerA, true); });
+    bindView.rerender(renderMarketplaceSurface(bindDoc1.continuity, 'bind-loss-authed'));
+    await waitFor(() => expect(currentQuestion()).toBe('Question whose account-bind advance (1 -> 2) is lost'));
+    await waitFor(() =>
+      expect(bindServer.calls.filter(c => c.path === LISTING_RETURN_ADVANCE_PATH)).toHaveLength(1),
+    );
+    // Server approved revision is still 1 (<= journal.operation.revision), while local bound snapshot is 2.
+    expect(bindServer.getAcceptedEditRevision()).toBe(1);
+    const lostBindBody = bindServer.calls.find(c => c.path === LISTING_RETURN_ADVANCE_PATH)!.body as {
+      eventId: string;
+    };
+    const lostBindEventId = lostBindBody.eventId;
+
+    bindView.unmount();
+    bindDoc1.continuity.dispose();
+    advanceAuthSessionOwner(false);
+
+    // Also exercise an in-flight straggler landing right after recover=true observes 'pending' and before replay runs.
+    bindServer.injectFailure(LISTING_RETURN_ADVANCE_PATH, async (execute, reqBody) => {
+      const probeRes = await execute();
+      if ((reqBody as { recover?: boolean })?.recover === true) {
+        await bindServer.fetcher(apiOrigin + LISTING_RETURN_ADVANCE_PATH, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(lostBindBody),
+        });
+      }
+      return probeRes;
+    });
+
+    const bindDoc2 = bindServer.makeDocumentContinuity();
+    bindView = render(renderMarketplaceSurface(bindDoc2.continuity, 'bind-loss-reloaded'));
+    await waitFor(() => expect(currentQuestion()).toBe('Question whose account-bind advance (1 -> 2) is lost'));
+    expect(bindServer.getAcceptedEditRevision()).toBe(2);
+    const replayedBindWrites = bindServer.calls.filter(
+      c => c.path === LISTING_RETURN_ADVANCE_PATH
+        && !(c.body as { recover?: boolean })?.recover,
+    );
+    expect(replayedBindWrites).toHaveLength(3);
+    expect((replayedBindWrites[2]!.body as { eventId: string }).eventId).toBe(lostBindEventId);
+    // Subsequent edit after straggler + epoch rotation chains cleanly without going stale.
+    editQuestion('Bound edit after straggler-safe reload');
+    await waitFor(() => expect(bindServer.getAcceptedEditRevision()).toBe(3));
+    expect(writes.createInquiry).not.toHaveBeenCalled();
+
+    bindView.unmount();
+    bindServer.disposeAll();
+  });
+
+  it('keeps passive clone focus non-disruptive to the original writer epoch across anonymous and bound states', async () => {
+    const server = createServerHarness();
+    server.setHandoff({ accountId: buyerA, method: 'password' });
+    vi.stubEnv('NEXT_PUBLIC_LISTING_CONTINUITY_ENABLED', 'true');
+    vi.stubEnv('NEXT_PUBLIC_LISTING_PASSWORD_RETURN_ENABLED', 'true');
+
+    const orig = server.makeDocumentContinuity();
+    const view = render(renderMarketplaceSurface(orig.continuity, 'orig-tab'));
+    const textarea = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' });
+    await waitFor(() => expect(textarea.readOnly).toBe(false));
+
+    editQuestion('Original tab draft v1');
+    await screen.findByRole('button', { name: 'Ask allAI' });
+    await waitFor(() => expect(server.getAcceptedEditRevision()).toBe(1));
+    expect(server.getWriterEpoch()).toBe(1);
+
+    // Simulate a passive native tab clone sharing sessionStorage that restores and receives focus without editing.
+    const passiveAnonClone = server.makeDocumentContinuity();
+    passiveAnonClone.continuity.admissionProvider.observeRoute(destination);
+    const unbindClone = passiveAnonClone.continuity.admissionProvider.bindResource!({ listingId, destination });
+    await waitFor(() =>
+      expect(passiveAnonClone.continuity.admissionProvider.snapshot().admission).toBeDefined(),
+    );
+    const restoreCountBeforeFocus = server.calls.filter(c => c.path === '/listing-continuity/restore').length;
+    expect(restoreCountBeforeFocus).toBeGreaterThanOrEqual(1);
+    await act(async () => {
+      passiveAnonClone.win.dispatchEvent(new FocusEvent('focus'));
+    });
+    await waitFor(() =>
+      expect(server.calls.filter(c => c.path === '/listing-continuity/restore').length).toBeGreaterThan(restoreCountBeforeFocus),
+    );
+    await waitFor(() =>
+      expect(passiveAnonClone.continuity.admissionProvider.snapshot().admission).toBeDefined(),
+    );
+    // Passive clone read + focus MUST NOT rotate writerEpoch or displace original tab's writer.
+    expect(server.getWriterEpoch()).toBe(1);
+    unbindClone();
+    passiveAnonClone.continuity.dispose();
+
+    // Original tab continues editing under epoch 1 without going stale.
+    editQuestion('Original tab draft v2');
+    await waitFor(() => expect(server.getAcceptedEditRevision()).toBe(2));
+    expect(server.getWriterEpoch()).toBe(1);
+
+    // Complete handoff in the original tab and verify a passive bound clone reconcile + focus also leaves writerEpoch untouched.
+    fireEvent.click(screen.getByRole('button', { name: copy.askSeller }));
+    fireEvent.click(screen.getByRole('button', { name: copy.sellerSignIn }));
+    await waitFor(() => expect(router.push).toHaveBeenCalledExactlyOnceWith(loginHref));
+    await act(async () => { setAuth(buyerA, true); });
+    view.rerender(renderMarketplaceSurface(orig.continuity, 'orig-tab-bound'));
+    await waitFor(() => expect(currentQuestion()).toBe('Original tab draft v2'));
+    await waitFor(() => expect(server.getAcceptedEditRevision()).toBe(3));
+    expect(server.getWriterEpoch()).toBe(1);
+
+    const passiveBoundClone = server.makeDocumentContinuity();
+    const cloneCompletion = await passiveBoundClone.continuity.returnAdapter.reconcile(
+      { document, pathname: destination },
+      new AbortController().signal,
+    );
+    expect(cloneCompletion.status).toBe('completed');
+    await act(async () => {
+      passiveBoundClone.win.dispatchEvent(new FocusEvent('focus'));
+    });
+    expect(server.getWriterEpoch()).toBe(1);
+    passiveBoundClone.continuity.dispose();
+
+    // Original bound tab continues editing under epoch 1 without going stale.
+    editQuestion('Original tab bound draft v3');
+    await waitFor(() => expect(server.getAcceptedEditRevision()).toBe(4));
+    expect(server.getWriterEpoch()).toBe(1);
+
+    view.unmount();
+    server.disposeAll();
+  });
+
+  it('settles a committed-but-unacknowledged event in an independent-storage clone without displacing the original writer (anonymous and bound)', async () => {
+    const server = createServerHarness();
+    server.setHandoff({ accountId: buyerA, method: 'password' });
+    vi.stubEnv('NEXT_PUBLIC_LISTING_CONTINUITY_ENABLED', 'true');
+    vi.stubEnv('NEXT_PUBLIC_LISTING_PASSWORD_RETURN_ENABLED', 'true');
+    type JournalShape = { epoch: number; acceptedRevision: number; pendingEdit?: { eventId: string; nextRevision: number } };
+    const readJournal = (storage: Storage) => JSON.parse(storage.getItem(LISTING_WRITER_JOURNAL)!) as JournalShape;
+    const pathCallsSince = (from: number, path: string) => server.calls.slice(from).filter(c => c.path === path);
+
+    let orig = server.makeDocumentContinuity();
+    let view = render(renderMarketplaceSurface(orig.continuity, 'clone-orig'));
+    const textarea = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' });
+    await waitFor(() => expect(textarea.readOnly).toBe(false));
+    editQuestion('Anonymous draft v1');
+    await screen.findByRole('button', { name: 'Ask allAI' });
+    await waitFor(() => expect(server.getAcceptedEditRevision()).toBe(1));
+    await waitFor(() => expect(readJournal(sessionStorage).pendingEdit).toBeUndefined());
+    expect(server.getWriterEpoch()).toBe(1);
+
+    // --- Anonymous: the server commits revision 2, but the original's acknowledgement is held.
+    let releaseAnonAck!: () => void;
+    server.injectFailure(LISTING_CHECKPOINT_EDIT_PATH, async execute => {
+      const committed = await execute();
+      await new Promise<void>(resolve => { releaseAnonAck = resolve; });
+      return committed;
+    });
+    editQuestion('Anonymous draft v2 committed, ack held');
+    await waitFor(() => expect(server.getAcceptedEditRevision()).toBe(2));
+    const anonPending = readJournal(sessionStorage).pendingEdit!;
+    expect(anonPending.nextRevision).toBe(2);
+
+    // Native clone receives an INDEPENDENT copy of sessionStorage, including the pending writer journal.
+    const anonCloneStorage = copyStorage(sessionStorage);
+    const anonCloneStart = server.calls.length;
+    const anonClone = server.makeDocumentContinuity(anonCloneStorage);
+    anonClone.continuity.admissionProvider.observeRoute(destination);
+    const unbindAnonClone = anonClone.continuity.admissionProvider.bindResource!({ listingId, destination });
+    await waitFor(() => expect(anonClone.continuity.admissionProvider.snapshot().admission).toBeDefined());
+    const restoresBeforeFocus = pathCallsSince(anonCloneStart, '/listing-continuity/restore').length;
+    await act(async () => { anonClone.win.dispatchEvent(new FocusEvent('focus')); });
+    await waitFor(() =>
+      expect(pathCallsSince(anonCloneStart, '/listing-continuity/restore').length).toBeGreaterThan(restoresBeforeFocus),
+    );
+    await waitFor(() => expect(anonClone.continuity.admissionProvider.snapshot().admission).toBeDefined());
+    await act(async () => { anonClone.doc.dispatchEvent(new Event('visibilitychange')); });
+    // Anonymous passive readback is restore-only: the clone neither settles nor activates, so it leaves its
+    // inherited journal untouched and issues no edit, navigation or document activation of its own.
+    expect(pathCallsSince(anonCloneStart, LISTING_CHECKPOINT_EDIT_PATH)).toHaveLength(0);
+    expect(pathCallsSince(anonCloneStart, LISTING_CHECKPOINT_NAVIGATION_PATH)).toHaveLength(0);
+    expect(pathCallsSince(anonCloneStart, LISTING_CHECKPOINT_DOCUMENT_PATH)).toHaveLength(0);
+    expect(readJournal(anonCloneStorage).pendingEdit?.eventId).toBe(anonPending.eventId);
+    expect(server.getWriterEpoch()).toBe(1);
+    unbindAnonClone();
+    anonClone.continuity.dispose();
+
+    // Release the original acknowledgement: the original keeps its epoch and remains writable.
+    await act(async () => { releaseAnonAck(); });
+    await waitFor(() => expect(readJournal(sessionStorage).pendingEdit).toBeUndefined());
+    editQuestion('Anonymous draft v3 after clone');
+    await waitFor(() => expect(server.getAcceptedEditRevision()).toBe(3));
+    expect(server.getWriterEpoch()).toBe(1);
+    expect(readJournal(sessionStorage)).toMatchObject({ epoch: 1, acceptedRevision: 3 });
+
+    // Original reload is complete.
+    view.unmount();
+    orig.continuity.dispose();
+    orig = server.makeDocumentContinuity();
+    view = render(renderMarketplaceSurface(orig.continuity, 'clone-orig-anon-reload'));
+    await waitFor(() => expect(currentQuestion()).toBe('Anonymous draft v3 after clone'));
+    expect(screen.getByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' }).readOnly).toBe(false);
+    editQuestion('Anonymous draft v4 after reload');
+    await waitFor(() => expect(server.getAcceptedEditRevision()).toBe(4));
+
+    // --- Bound: hand off in the original document, then hold a committed bound advance acknowledgement.
+    fireEvent.click(screen.getByRole('button', { name: copy.askSeller }));
+    fireEvent.click(screen.getByRole('button', { name: copy.sellerSignIn }));
+    await waitFor(() => expect(router.push).toHaveBeenCalledExactlyOnceWith(loginHref));
+    await act(async () => { setAuth(buyerA, true); });
+    view.rerender(renderMarketplaceSurface(orig.continuity, 'clone-orig-bound'));
+    await waitFor(() => expect(currentQuestion()).toBe('Anonymous draft v4 after reload'));
+    await waitFor(() => expect(server.calls.filter(c => c.path === LISTING_RETURN_ADVANCE_PATH)).toHaveLength(1));
+    await waitFor(() => expect(readJournal(sessionStorage).pendingEdit).toBeUndefined());
+    const boundBaseline = server.getAcceptedEditRevision();
+    const boundEpoch = server.getWriterEpoch();
+
+    let releaseBoundAck!: () => void;
+    server.injectFailure(LISTING_RETURN_ADVANCE_PATH, async execute => {
+      const committed = await execute();
+      await new Promise<void>(resolve => { releaseBoundAck = resolve; });
+      return committed;
+    });
+    editQuestion('Bound draft committed, ack held');
+    await waitFor(() => expect(server.getAcceptedEditRevision()).toBe(boundBaseline + 1));
+    const boundPending = readJournal(sessionStorage).pendingEdit!;
+    expect(boundPending.nextRevision).toBe(boundBaseline + 1);
+
+    const boundCloneStorage = copyStorage(sessionStorage);
+    const boundCloneStart = server.calls.length;
+    const boundClone = server.makeDocumentContinuity(boundCloneStorage);
+    const cloneCompletion = await boundClone.continuity.returnAdapter.reconcile(
+      { document, pathname: destination },
+      new AbortController().signal,
+    );
+    expect(cloneCompletion).toMatchObject({ status: 'completed', readbackRevision: boundBaseline + 1 });
+    await act(async () => { boundClone.win.dispatchEvent(new FocusEvent('focus')); });
+    await act(async () => { await Promise.resolve(); });
+    expect(readJournal(boundCloneStorage)).toMatchObject({ epoch: boundEpoch, acceptedRevision: boundBaseline + 1 });
+    expect(readJournal(boundCloneStorage).pendingEdit).toBeUndefined();
+    expect(pathCallsSince(boundCloneStart, LISTING_RETURN_ADVANCE_PATH).map(c => c.body)).toEqual([
+      expect.objectContaining({ eventId: boundPending.eventId, recover: true }),
+    ]);
+    expect(pathCallsSince(boundCloneStart, LISTING_CHECKPOINT_DOCUMENT_PATH)).toHaveLength(0);
+    expect(server.getWriterEpoch()).toBe(boundEpoch);
+    boundClone.continuity.dispose();
+
+    await act(async () => { releaseBoundAck(); });
+    await waitFor(() => expect(readJournal(sessionStorage).pendingEdit).toBeUndefined());
+    editQuestion('Bound draft after clone');
+    await waitFor(() => expect(server.getAcceptedEditRevision()).toBe(boundBaseline + 2));
+    expect(server.getWriterEpoch()).toBe(boundEpoch);
+
+    // Original bound reload is complete: draft, Q&A and a completed reconcile at the latest server revision.
+    view.unmount();
+    orig.continuity.dispose();
+    advanceAuthSessionOwner(false);
+    const reloadStart = server.calls.length;
+    orig = server.makeDocumentContinuity();
+    view = render(renderMarketplaceSurface(orig.continuity, 'clone-orig-bound-reload'));
+    await waitFor(() => expect(currentQuestion()).toBe('Bound draft after clone'));
+    const reloadCompletion = await orig.continuity.returnAdapter.reconcile(
+      { document, pathname: destination },
+      new AbortController().signal,
+    );
+    expect(reloadCompletion).toMatchObject({ status: 'completed', readbackRevision: boundBaseline + 2 });
+    expect(pathCallsSince(reloadStart, LISTING_CHECKPOINT_DOCUMENT_PATH)).toHaveLength(0);
+    expect(server.getWriterEpoch()).toBe(boundEpoch);
+
+    // Zero automatic seller writes throughout.
+    expect(writes.createInquiry).not.toHaveBeenCalled();
+    expect(writes.replyToConversation).not.toHaveBeenCalled();
+
+    view.unmount();
+    server.disposeAll();
+  });
+
+  it('refuses a bound edit whose writer-journal evidence cannot be made durable and keeps the previous checkpoint recoverable', async () => {
+    const server = createServerHarness();
+    server.setHandoff({ accountId: buyerA, method: 'password' });
+    vi.stubEnv('NEXT_PUBLIC_LISTING_CONTINUITY_ENABLED', 'true');
+    vi.stubEnv('NEXT_PUBLIC_LISTING_PASSWORD_RETURN_ENABLED', 'true');
+
+    const doc1 = server.makeDocumentContinuity();
+    let view = render(renderMarketplaceSurface(doc1.continuity, 'journal-fail-doc1'));
+    const textarea = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' });
+    await waitFor(() => expect(textarea.readOnly).toBe(false));
+    editQuestion('Durable bound draft');
+    await screen.findByRole('button', { name: 'Ask allAI' });
+    fireEvent.click(screen.getByRole('button', { name: copy.askSeller }));
+    fireEvent.click(screen.getByRole('button', { name: copy.sellerSignIn }));
+    await waitFor(() => expect(router.push).toHaveBeenCalledExactlyOnceWith(loginHref));
+    await act(async () => { setAuth(buyerA, true); });
+    view.rerender(renderMarketplaceSurface(doc1.continuity, 'journal-fail-authed'));
+    await waitFor(() => expect(currentQuestion()).toBe('Durable bound draft'));
+    await waitFor(() => expect(server.calls.filter(c => c.path === LISTING_RETURN_ADVANCE_PATH)).toHaveLength(1));
+    await waitFor(() => expect(
+      (JSON.parse(sessionStorage.getItem(LISTING_WRITER_JOURNAL)!) as { pendingEdit?: unknown }).pendingEdit,
+    ).toBeUndefined());
+    const serverRevision = server.getAcceptedEditRevision();
+    const slot = `ai-market:continuity:${flowId}`;
+    const previousEnvelope = sessionStorage.getItem(slot);
+    const previousJournal = sessionStorage.getItem(LISTING_WRITER_JOURNAL);
+    expect(previousEnvelope).toBeTruthy();
+
+    // The sealed envelope write succeeds; the expanded writer-journal write is rejected (quota).
+    const realSetItem = Storage.prototype.setItem;
+    let rejectedJournalWrites = 0;
+    let acceptedEnvelopeWrites = 0;
+    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, name, value) {
+      if (name === LISTING_WRITER_JOURNAL) {
+        rejectedJournalWrites += 1;
+        throw new DOMException('Quota exceeded', 'QuotaExceededError');
+      }
+      if (name === slot && value !== previousEnvelope) acceptedEnvelopeWrites += 1;
+      return realSetItem.call(this, name, value);
+    });
+    const callsBeforeEdit = server.calls.length;
+    editQuestion('Edit without durable recovery evidence');
+    expect(acceptedEnvelopeWrites).toBeGreaterThanOrEqual(1);
+    expect(rejectedJournalWrites).toBeGreaterThanOrEqual(1);
+    // Explicitly failed acceptance: the previous recoverable envelope and journal are intact.
+    expect(sessionStorage.getItem(slot)).toBe(previousEnvelope);
+    expect(sessionStorage.getItem(LISTING_WRITER_JOURNAL)).toBe(previousJournal);
+
+    // No network delivery, then immediate document replacement.
+    view.unmount();
+    doc1.continuity.dispose();
+    setItemSpy.mockRestore();
+    expect(server.calls.slice(callsBeforeEdit).filter(c => c.path === LISTING_RETURN_ADVANCE_PATH)).toHaveLength(0);
+    advanceAuthSessionOwner(false);
+
+    const doc2 = server.makeDocumentContinuity();
+    view = render(renderMarketplaceSurface(doc2.continuity, 'journal-fail-doc2'));
+    await waitFor(() => expect(currentQuestion()).toBe('Durable bound draft'));
+    const completion = await doc2.continuity.returnAdapter.reconcile(
+      { document, pathname: destination },
+      new AbortController().signal,
+    );
+    expect(completion).toMatchObject({ status: 'completed', readbackRevision: serverRevision });
+    expect(server.getAcceptedEditRevision()).toBe(serverRevision);
+    expect(writes.createInquiry).not.toHaveBeenCalled();
+
+    view.unmount();
+    server.disposeAll();
+  });
+
+  it('retires a refused correlated registration, registers once uncorrelated, and lets the later 201 cause no handoff, key release or source retirement', async () => {
+    const authRequests: Array<{ url: string; headers: Record<string, string> }> = [];
+    const mockAdapter: AxiosAdapter = async config => {
+      const url = config.url ?? '';
+      const json = typeof config.headers?.toJSON === 'function'
+        ? (config.headers.toJSON() as Record<string, unknown>)
+        : (config.headers as Record<string, unknown> ?? {});
+      const headers: Record<string, string> = {};
+      for (const [k, v] of Object.entries(json)) if (typeof v === 'string') headers[k.toLowerCase()] = v;
+      authRequests.push({ url, headers });
+      const correlated = Object.keys(headers).some(k => k.startsWith('x-listing-'));
+      if (url === '/auth/register' && correlated) {
+        // Companion BE contract: definite pre-commit refusal (reservation expired / stuck pending), no account created.
+        throw Object.assign(new Error('Request failed with status code 403'), {
+          isAxiosError: true,
+          config,
+          response: {
+            data: { error: 'unavailable', code: 'continuity_precommit_refused' },
+            status: 403,
+            statusText: 'Forbidden',
+            headers: {},
+            config,
+          },
+        });
+      }
+      if (url === '/auth/register') {
+        return {
+          data: { id: buyerA, email: 'newbuyer@example.test', email_verified_at: null },
+          status: 201,
+          statusText: 'Created',
+          headers: {},
+          config,
+        };
+      }
+      if (url === '/auth/login') {
+        return { data: { access_token: makeJwt(buyerA), token_type: 'bearer' }, status: 200, statusText: 'OK', headers: {}, config };
+      }
+      if (url === '/auth/me') {
+        return {
+          data: { id: buyerA, email: 'newbuyer@example.test', email_verified_at: '2026-12-21T10:00:00Z' },
+          status: 200,
+          statusText: 'OK',
+          headers: {},
+          config,
+        };
+      }
+      throw new Error(`Unexpected Axios request: ${url}`);
+    };
+    api.defaults.adapter = mockAdapter;
+    vi.stubEnv('NEXT_PUBLIC_LISTING_CONTINUITY_ENABLED', 'true');
+    vi.stubEnv('NEXT_PUBLIC_LISTING_PASSWORD_RETURN_ENABLED', 'true');
+    vi.stubEnv('NEXT_PUBLIC_SITE_URL', marketOrigin);
+    vi.stubEnv('NEXT_PUBLIC_API_URL', apiOrigin);
+
+    const server = createServerHarness();
+    const doc = server.makeDocumentContinuity();
+    const view = render(renderMarketplaceSurface(doc.continuity, 'refused-reg'));
+    const textarea = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' });
+    await waitFor(() => expect(textarea.readOnly).toBe(false));
+    editQuestion('Question kept across a refused registration');
+    await screen.findByRole('button', { name: 'Ask allAI' });
+    fireEvent.click(screen.getByRole('button', { name: copy.askSeller }));
+    fireEvent.click(screen.getByRole('button', { name: copy.sellerSignUp }));
+    await waitFor(() => expect(router.push).toHaveBeenCalledExactlyOnceWith(registerHref));
+    const slot = `ai-market:continuity:${flowId}`;
+    const snapshotBefore = sessionStorage.getItem(slot);
+    expect(snapshotBefore).toBeTruthy();
+    expect(sessionStorage.getItem(LISTING_RETURN_JOURNAL)).toBeTruthy();
+
+    route(registerHref);
+    view.rerender(renderMarketplaceSurface(doc.continuity, 'refused-reg-form'));
+    fireEvent.change(await screen.findByLabelText('Email'), { target: { value: 'newbuyer@example.test' } });
+    fireEvent.change(screen.getByLabelText('Password', { exact: true }), { target: { value: 'password-1234' } });
+    fireEvent.change(screen.getByLabelText('Confirm password', { exact: true }), { target: { value: 'password-1234' } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Create account' }));
+    });
+    await waitFor(() => expect(authRequests.map(r => r.url)).toEqual(['/auth/register', '/auth/register']));
+    expect(authRequests[0]!.headers).toMatchObject({
+      [LISTING_RETURN_ATTEMPT_HEADER.toLowerCase()]: attemptId,
+      [LISTING_FLOW_GRANT_HEADER.toLowerCase()]: credential,
+    });
+    expect(Object.keys(authRequests[1]!.headers).some(k => k.startsWith('x-listing-'))).toBe(false);
+    expect(screen.queryByText('Registration failed.')).toBeNull();
+    // Stale attempt retired in this tab; the rightful snapshot is untouched.
+    expect(sessionStorage.getItem(LISTING_RETURN_JOURNAL)).toBeNull();
+    expect(sessionStorage.getItem(slot)).toBe(snapshotBefore);
+
+    // Later sign-in for the newly created account sends no continuity correlation.
+    route(loginHref);
+    await authApi.login({ email: 'newbuyer@example.test', password: 'password-1234' });
+    expect(authRequests.at(-1)!.url).toBe('/auth/login');
+    expect(Object.keys(authRequests.at(-1)!.headers).some(k => k.startsWith('x-listing-'))).toBe(false);
+
+    // Returning signed in to the listing never hands off, releases a key or retires the source of the old attempt.
+    await act(async () => { setAuth(buyerA, true); });
+    route(destination);
+    view.rerender(renderMarketplaceSurface(doc.continuity, 'refused-reg-returned'));
+    const completion = await doc.continuity.returnAdapter.reconcile(
+      { document, pathname: destination },
+      new AbortController().signal,
+    );
+    expect(completion.status).not.toBe('completed');
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 50)); });
+    const forbidden = [
+      LISTING_RETURN_HANDOFF_PATH,
+      LISTING_RETURN_RECONCILE_PATH,
+      LISTING_RETURN_RESTORE_PATH,
+      LISTING_RETURN_ADVANCE_PATH,
+      LISTING_FLOW_REVOKE_PATH,
+    ];
+    expect(server.calls.filter(c => forbidden.includes(c.path))).toEqual([]);
+    expect(server.isAnonymousSourceRetired()).toBe(false);
+    expect(server.isFlowRevoked()).toBe(false);
+    expect(writes.createInquiry).not.toHaveBeenCalled();
+
+    view.unmount();
+    server.disposeAll();
+  });
+});

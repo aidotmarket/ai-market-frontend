@@ -6,6 +6,10 @@ import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import { authSessionOwner, subscribeAuthSessionOwner } from '@/lib/auth-session-owner';
 import { openCheckpoint, scopeMatches } from '@/lib/continuity/checkpoint';
 import { ListingSignupNavigation } from '@/lib/continuity/listing-auth-navigation';
+import {
+  stageListingPasswordSignupTransition,
+  syncListingPasswordSignupTransition,
+} from '@/lib/continuity/listing-password-auth';
 import { ListingContinuity, listingQuestionSelectionText, selectedListingQuestion, type ListingAdmission, type ListingReturnIntent } from '@/lib/continuity/listing';
 import { isRevision, type Snapshot } from '@/lib/continuity/state';
 import { validateListingRedirect } from '@/lib/redirect';
@@ -225,6 +229,7 @@ export function ListingReturnBoundary({ adapter, initialAdmission, initialProvid
       && pathname === '/login' && location.pathname === '/login' && destination === launch.destination
       && document.visibilityState === 'visible' && exactAuthRedirect(destination)) {
       launch.authRoute = 'register-expected';
+      stageListingPasswordSignupTransition(destination);
     }
   }, [adapter, pathname]);
 
@@ -263,6 +268,26 @@ export function ListingReturnBoundary({ adapter, initialAdmission, initialProvid
         }
         launch.lastPath = path;
       }
+      const liveRegisterOpen = Boolean(
+        launch && !launch.retired && launch.entry === 'login' && launch.authRoute === 'register-open'
+          && path === '/register' && exactAuthRedirect(launch.destination),
+      );
+      const keepExpectedOnLogin = Boolean(
+        launch && !launch.retired && launch.entry === 'login' && launch.authRoute === 'register-expected'
+          && path === '/login' && exactAuthRedirect(launch.destination),
+      );
+      const replacementRegisterOpen = Boolean(
+        !launch && !traversed && path === '/register' && state.replacementRegistration?.href === location.href,
+      );
+      syncListingPasswordSignupTransition({
+        mode: liveRegisterOpen
+          ? 'promote-open'
+          : replacementRegisterOpen
+            ? 'keep-open'
+            : keepExpectedOnLogin
+              ? 'keep-expected'
+              : 'clear',
+      });
       for (const visit of visits.values()) {
         if (path === visit.destination) visit.path = path;
         else if (path !== visit.path) visit.retired = true;
