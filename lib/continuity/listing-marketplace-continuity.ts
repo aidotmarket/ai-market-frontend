@@ -298,16 +298,6 @@ function deriveEventId(sealId: string, epoch: number, revision: number): string 
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
 }
 
-/** Keeps the bound seal target and the unsent seal identities across a journal rewrite. */
-function carriedSeal(state: WriterRecord): Pick<WriterRecord, 'pendingBoundRevision' | 'unsentSeal' | 'priorSeals' | 'sealFloor'> {
-  return {
-    ...(state.pendingBoundRevision !== undefined && { pendingBoundRevision: state.pendingBoundRevision }),
-    ...(state.unsentSeal !== undefined && { unsentSeal: state.unsentSeal }),
-    ...(state.priorSeals !== undefined && { priorSeals: state.priorSeals }),
-    ...(state.sealFloor !== undefined && { sealFloor: state.sealFloor }),
-  };
-}
-
 /** Every remembered own seal identity above `revision`, oldest first, the latest last. */
 function ownSeals(state: Pick<WriterRecord, 'unsentSeal' | 'priorSeals'>, above: number): SealRecord[] {
   return [...(state.priorSeals ?? []), ...(state.unsentSeal ? [state.unsentSeal] : [])]
@@ -326,6 +316,80 @@ function withNewSeal(state: WriterRecord, seal: SealRecord): Pick<WriterRecord, 
     unsentSeal: seal,
     ...(earlier.length > 0 && { priorSeals: earlier }),
     ...(sealFloor > state.acceptedRevision && { sealFloor }),
+  };
+}
+
+/** This tab's recorded identity for a local seal at `revision`, if it has one (latest or earlier, never invented). */
+function recordedSealAt(state: Pick<WriterRecord, 'unsentSeal' | 'priorSeals'>, revision: number): SealRecord | undefined {
+  return ownSeals(state, revision - 1).find(seal => seal.revision === revision);
+}
+
+/**
+ * Earlier seals plus the pending event's seal, for when that event is folded (fenced or resolved): its recorded
+ * identity stays recognisable, and it is never given a second one. Ordered and bounded by keepNewerEvidence.
+ */
+function priorSealsWithPending(state: WriterRecord): SealRecord[] {
+  const pending = state.pendingEdit;
+  const folded = pending?.sealId && !recordedSealAt(state, pending.nextRevision)
+    ? [{ revision: pending.nextRevision, sealId: pending.sealId }]
+    : [];
+  return [...(state.priorSeals ?? []), ...folded];
+}
+
+function samePendingDocument(a: PendingDocumentRecord | undefined, b: PendingDocumentRecord | undefined): boolean {
+  return a === b || (a !== undefined && b !== undefined && a.compareEpoch === b.compareEpoch && a.activationId === b.activationId);
+}
+
+function samePendingEdit(a: PendingEditRecord | undefined, b: PendingEditRecord | undefined): boolean {
+  return a === b || (a !== undefined && b !== undefined && a.eventId === b.eventId && a.bound === b.bound
+    && a.activationId === b.activationId && a.epoch === b.epoch && a.previousEventId === b.previousEventId
+    && a.previousRevision === b.previousRevision && a.nextRevision === b.nextRevision && a.sealId === b.sealId);
+}
+
+/**
+ * Identity of the writer operation a journal record describes: everything except the local seal evidence the
+ * synchronous checkpoint hook adds (seals, `sealFloor`, the pending bound target). A record that differs here was
+ * replaced by a different operation (or a conflict), so a completion captured against the old one must not apply.
+ */
+function sameWriterOperation(current: WriterRecord, expected: WriterRecord): boolean {
+  return current.flowId === expected.flowId
+    && current.epoch === expected.epoch
+    && current.activationId === expected.activationId
+    && current.acceptedRevision === expected.acceptedRevision
+    && current.acceptedEventId === expected.acceptedEventId
+    && samePendingDocument(current.pendingDocument, expected.pendingDocument)
+    && samePendingEdit(current.pendingEdit, expected.pendingEdit)
+    && (current.conflict === expected.conflict || (current.conflict !== undefined && expected.conflict !== undefined
+      && current.conflict.acceptedRevision === expected.conflict.acceptedRevision
+      && current.conflict.acceptedEventId === expected.conflict.acceptedEventId));
+}
+
+/**
+ * Merges a transition's result with the current journal so no newer recovery evidence is lost: one identity per
+ * revision (the current journal's recorded identity wins, so a seal never gets a second one), the newest seal as
+ * `unsentSeal`, the rest as prior seals within the bound (raising `sealFloor` for any dropped), the higher floor and
+ * bound target, and any conflict. Seals at or below the resulting accepted revision are dropped when persisted.
+ */
+function keepNewerEvidence(current: WriterRecord, next: WriterRecord): WriterRecord {
+  const byRevision = new Map<number, SealRecord>();
+  for (const seal of ownSeals(next, 0)) byRevision.set(seal.revision, seal);
+  for (const seal of ownSeals(current, 0)) byRevision.set(seal.revision, seal);
+  const seals = [...byRevision.values()]
+    .filter(seal => seal.revision > next.acceptedRevision)
+    .sort((a, b) => a.revision - b.revision);
+  let sealFloor = Math.max(current.sealFloor ?? 0, next.sealFloor ?? 0);
+  while (seals.length > MAX_UNSETTLED_SEALS) sealFloor = Math.max(sealFloor, seals.shift()!.revision);
+  const pendingBoundRevision = Math.max(current.pendingBoundRevision ?? 0, next.pendingBoundRevision ?? 0);
+  const conflict = next.conflict ?? current.conflict;
+  const { unsentSeal: _unsent, priorSeals: _prior, sealFloor: _floor, pendingBoundRevision: _target, conflict: _conflict,
+    ...rest } = next;
+  return {
+    ...rest,
+    ...(pendingBoundRevision > 0 && { pendingBoundRevision }),
+    ...(seals.length > 0 && { unsentSeal: seals[seals.length - 1] }),
+    ...(seals.length > 1 && { priorSeals: seals.slice(0, -1) }),
+    ...(sealFloor > 0 && { sealFloor }),
+    ...(conflict !== undefined && { conflict }),
   };
 }
 
@@ -537,7 +601,32 @@ export function createMarketplaceListingContinuity(
   }
 
   function writeWriterState(record: WriterRecord): boolean {
-    if (!win || disposed) return false;
+    return persistWriterState(record) !== undefined;
+  }
+
+  /**
+   * The ONE way to persist the outcome of an asynchronous writer operation (anything that captured the journal, then
+   * awaited). The synchronous checkpoint hook records new customer seals outside the per-flow queue, so the captured
+   * record can be out of date after any await. This reloads the current journal, checks that the completed
+   * operation's identity is still the one recorded (`expected`), applies only that operation's effect to the CURRENT
+   * record, and keeps every newer piece of recovery evidence: the newest unsent seal, earlier unsettled seals (one
+   * identity per revision, the recorded one wins), `sealFloor`, the pending bound target and any conflict. When the
+   * identity no longer matches it fails closed: nothing is written and the newer record stays.
+   */
+  function transitionWriterState(
+    expected: WriterRecord,
+    effect: (current: WriterRecord) => WriterRecord | undefined,
+  ): WriterRecord | undefined {
+    if (!win || disposed) return;
+    const current = readWriterState(expected.flowId);
+    if (!current || !sameWriterOperation(current, expected)) return;
+    const next = effect(current);
+    if (!next || next.flowId !== current.flowId) return;
+    return persistWriterState(keepNewerEvidence(current, next));
+  }
+
+  function persistWriterState(record: WriterRecord): WriterRecord | undefined {
+    if (!win || disposed) return;
     const pendingBoundRevision = record.pendingBoundRevision !== undefined && record.pendingBoundRevision > record.acceptedRevision
       ? record.pendingBoundRevision
       : undefined;
@@ -566,11 +655,11 @@ export function createMarketplaceListingContinuity(
     try {
       const encoded = JSON.stringify(normalized);
       win.sessionStorage.setItem(LISTING_WRITER_JOURNAL, encoded);
-      if (win.sessionStorage.getItem(LISTING_WRITER_JOURNAL) !== encoded) return false;
+      if (win.sessionStorage.getItem(LISTING_WRITER_JOURNAL) !== encoded) return;
       writerStates.set(normalized.flowId, normalized);
-      return true;
+      return normalized;
     } catch {
-      return false;
+      return;
     }
   }
 
@@ -689,17 +778,11 @@ export function createMarketplaceListingContinuity(
         return;
       }
       const live: LiveActivation = Object.freeze({ activationId: pendingDoc.activationId, epoch: docRes.epoch });
-      const committed: WriterRecord = {
-        version: 1,
-        flowId: state.flowId,
-        epoch: docRes.epoch,
-        activationId: pendingDoc.activationId,
-        acceptedEventId: state.acceptedEventId,
-        acceptedRevision: state.acceptedRevision,
-        ...(state.pendingEdit !== undefined && { pendingEdit: state.pendingEdit }),
-        ...carriedSeal(state),
-      };
-      if (!writeWriterState(committed)) return;
+      const activationId = pendingDoc.activationId;
+      const committed = transitionWriterState(state, current => ({
+        ...current, epoch: docRes.epoch, activationId, pendingDocument: undefined,
+      }));
+      if (!committed) return;
       liveActivations.set(flowId, live);
       return { live, state: committed };
     }
@@ -724,64 +807,48 @@ export function createMarketplaceListingContinuity(
    */
   async function resolveFence(
     flowId: string,
-    state: WriterRecord,
+    expected: WriterRecord,
     projection: ListingWriterProjection,
     recovery?: ActivationRecoveryOptions,
   ): Promise<AdoptedFence | Readonly<{ kind: 'conflict' }> | undefined> {
     if (disposed || !serverTimeWithinBounds(projection.serverTime, recovery)) return;
     liveActivations.delete(flowId);
     const { acceptedRevision, acceptedEventId } = projection;
-    const pending = state.pendingEdit;
-    const kind = projectionNamesOwnSeal(state, projection)
-      ? 'settled'
-      : (acceptedRevision === state.acceptedRevision && acceptedEventId === state.acceptedEventId)
-        || (pending !== undefined && pending.previousRevision === acceptedRevision && pending.previousEventId === acceptedEventId)
-        ? 'base'
-        : 'conflict';
-    // Every remembered own seal, ascending by revision with one identity per revision (the latest wins).
-    const byRevision = new Map<number, SealRecord>();
-    for (const seal of ownSeals(state, 0)) byRevision.set(seal.revision, seal);
-    if (pending?.sealId && !byRevision.has(pending.nextRevision)) {
-      byRevision.set(pending.nextRevision, { revision: pending.nextRevision, sealId: pending.sealId });
-    }
-    const seals = [...byRevision.values()].sort((a, b) => a.revision - b.revision);
-    const remembered = (above: number) => {
-      const kept = seals.filter(seal => seal.revision > above);
-      return {
-        ...(kept.length > 0 && { unsentSeal: kept[kept.length - 1] }),
-        ...(kept.length > 1 && { priorSeals: kept.slice(0, -1).slice(-(MAX_UNSETTLED_SEALS - 1)) }),
-        ...(state.sealFloor !== undefined && state.sealFloor > above && { sealFloor: state.sealFloor }),
-      };
-    };
-    const boundTarget = Math.max(state.pendingBoundRevision ?? 0, pending?.bound ? pending.nextRevision : 0);
-    if (kind === 'conflict') {
-      const conflicted: WriterRecord = {
+    let kind: 'settled' | 'base' | 'conflict' | undefined;
+    // Decided against the CURRENT journal (the operation that read the projection may have been captured before newer
+    // customer seals were recorded), only while it still records the same operation; otherwise nothing is written.
+    const resolved = transitionWriterState(expected, state => {
+      const pending = state.pendingEdit;
+      kind = projectionNamesOwnSeal(state, projection)
+        ? 'settled'
+        : (acceptedRevision === state.acceptedRevision && acceptedEventId === state.acceptedEventId)
+          || (pending !== undefined && pending.previousRevision === acceptedRevision && pending.previousEventId === acceptedEventId)
+          ? 'base'
+          : 'conflict';
+      const boundTarget = Math.max(state.pendingBoundRevision ?? 0, pending?.bound ? pending.nextRevision : 0);
+      const base: WriterRecord = {
         version: 1,
         flowId: state.flowId,
         epoch: state.epoch,
         activationId: null,
         acceptedEventId: state.acceptedEventId,
         acceptedRevision: state.acceptedRevision,
-        ...(boundTarget > state.acceptedRevision && { pendingBoundRevision: boundTarget }),
-        ...remembered(state.acceptedRevision),
-        conflict: { acceptedRevision, acceptedEventId },
+        ...(boundTarget > 0 && { pendingBoundRevision: boundTarget }),
+        ...(state.unsentSeal !== undefined && { unsentSeal: state.unsentSeal }),
+        // The pending event's seal stays recognisable when the event is folded (merged and ordered on persist).
+        priorSeals: priorSealsWithPending(state),
+        ...(state.sealFloor !== undefined && { sealFloor: state.sealFloor }),
       };
-      writeWriterState(conflicted);
+      return kind === 'conflict'
+        ? { ...base, conflict: { acceptedRevision, acceptedEventId } }
+        : { ...base, epoch: projection.currentEpoch, acceptedEventId, acceptedRevision };
+    });
+    if (!resolved || kind === undefined) return;
+    if (kind === 'conflict') {
       notifyConflict();
       return { kind };
     }
-    const adopted: WriterRecord = {
-      version: 1,
-      flowId: state.flowId,
-      epoch: projection.currentEpoch,
-      activationId: null,
-      acceptedEventId,
-      acceptedRevision,
-      ...(boundTarget > acceptedRevision && { pendingBoundRevision: boundTarget }),
-      ...remembered(acceptedRevision),
-    };
-    if (!writeWriterState(adopted)) return;
-    return { kind, state: adopted };
+    return { kind, state: resolved };
   }
 
   /** Persists a conflict with an edit the server accepts that is not this tab's. Nothing is written to the server. */
@@ -789,8 +856,10 @@ export function createMarketplaceListingContinuity(
     liveActivations.delete(flowId);
     navigationAuthority.delete(flowId);
     if (state.conflict) return;
-    writeWriterState({ ...state, activationId: null, conflict: { acceptedRevision: revision, acceptedEventId: eventId } });
-    notifyConflict();
+    const recorded = transitionWriterState(state, current => ({
+      ...current, activationId: null, conflict: { acceptedRevision: revision, acceptedEventId: eventId },
+    }));
+    if (recorded) notifyConflict();
   }
 
   /**
@@ -826,9 +895,9 @@ export function createMarketplaceListingContinuity(
         : undefined;
     }
     if (probe.status === 'unavailable' || signal.aborted) return;
-    const current = readWriterState(flowSelector.flowId);
-    if (!current || current.conflict) return;
-    return await resolveFence(flowSelector.flowId, current, probe, recovery);
+    // The projection describes the server when the probe was answered; it is resolved only against the journal this
+    // probe was started under (newer seals recorded meanwhile are kept; any other change fails closed).
+    return await resolveFence(flowSelector.flowId, state, probe, recovery);
   }
 
   /**
@@ -926,17 +995,10 @@ export function createMarketplaceListingContinuity(
       );
       if (probeDoc.status === 'applied') {
         if (!serverTimeWithinBounds(probeDoc.serverTime, recovery)) return;
-        const resolved: WriterRecord = {
-          version: 1,
-          flowId: state.flowId,
-          epoch: probeDoc.epoch,
-          activationId: pendingDoc.activationId,
-          acceptedEventId: state.acceptedEventId,
-          acceptedRevision: state.acceptedRevision,
-          ...(state.pendingEdit !== undefined && { pendingEdit: state.pendingEdit }),
-          ...carriedSeal(state),
-        };
-        if (!writeWriterState(resolved)) return;
+        const resolved = transitionWriterState(state, current => ({
+          ...current, epoch: probeDoc.epoch, activationId: pendingDoc.activationId, pendingDocument: undefined,
+        }));
+        if (!resolved) return;
         state = resolved;
       } else if (probeDoc.status === 'pending') {
         if (!serverTimeWithinBounds(probeDoc.serverTime, recovery)) return;
@@ -957,30 +1019,14 @@ export function createMarketplaceListingContinuity(
             accessToken,
           );
           if (completedDoc.status !== 'applied' || !serverTimeWithinBounds(completedDoc.serverTime, recovery)) return;
-          const resolved: WriterRecord = {
-            version: 1,
-            flowId: state.flowId,
-            epoch: completedDoc.epoch,
-            activationId: pendingDoc.activationId,
-            acceptedEventId: state.acceptedEventId,
-            acceptedRevision: state.acceptedRevision,
-            ...(state.pendingEdit !== undefined && { pendingEdit: state.pendingEdit }),
-            ...carriedSeal(state),
-          };
-          if (!writeWriterState(resolved)) return;
+          const resolved = transitionWriterState(state, current => ({
+            ...current, epoch: completedDoc.epoch, activationId: pendingDoc.activationId, pendingDocument: undefined,
+          }));
+          if (!resolved) return;
           state = resolved;
         } else {
-          const cleared: WriterRecord = {
-            version: 1,
-            flowId: state.flowId,
-            epoch: state.epoch,
-            activationId: state.activationId,
-            acceptedEventId: state.acceptedEventId,
-            acceptedRevision: state.acceptedRevision,
-            ...(state.pendingEdit !== undefined && { pendingEdit: state.pendingEdit }),
-            ...carriedSeal(state),
-          };
-          if (!writeWriterState(cleared)) return;
+          const cleared = transitionWriterState(state, current => ({ ...current, pendingDocument: undefined }));
+          if (!cleared) return;
           state = cleared;
         }
       } else if (probeDoc.status === 'stale') {
@@ -1047,16 +1093,11 @@ export function createMarketplaceListingContinuity(
 
       if (probeEdit.status === 'applied') {
         if (!serverTimeWithinBounds(probeEdit.serverTime, recovery)) return;
-        const resolvedEdit: WriterRecord = {
-          version: 1,
-          flowId: state.flowId,
-          epoch: state.epoch,
-          activationId: state.activationId,
-          acceptedEventId: pending.eventId,
-          acceptedRevision: probeEdit.acceptedRevision,
-          ...carriedSeal(state),
-        };
-        if (!writeWriterState(resolvedEdit)) return;
+        const acceptedRevision = probeEdit.acceptedRevision;
+        const resolvedEdit = transitionWriterState(state, current => ({
+          ...current, acceptedEventId: pending.eventId, acceptedRevision, pendingEdit: undefined,
+        }));
+        if (!resolvedEdit) return;
         state = resolvedEdit;
       } else if (probeEdit.status === 'pending') {
         if (!serverTimeWithinBounds(probeEdit.serverTime, recovery)) return;
@@ -1073,23 +1114,20 @@ export function createMarketplaceListingContinuity(
                 signal,
               );
           if (replayedRevision !== pending.nextRevision) return;
-          const resolvedEdit: WriterRecord = {
-            version: 1,
-            flowId: state.flowId,
-            epoch: state.epoch,
-            activationId: state.activationId,
-            acceptedEventId: pending.eventId,
-            acceptedRevision: replayedRevision,
-            ...carriedSeal(state),
-          };
-          if (!writeWriterState(resolvedEdit)) return;
+          const resolvedEdit = transitionWriterState(state, current => ({
+            ...current, acceptedEventId: pending.eventId, acceptedRevision: replayedRevision, pendingEdit: undefined,
+          }));
+          if (!resolvedEdit) return;
           state = resolvedEdit;
         }
         // When !mustPreservePending (unsealed pending edit), leave pendingEdit untouched until epoch rotation fences it below.
       } else if (probeEdit.status === 'stale') {
         if (recovery?.targetRevision !== undefined && recovery.targetRevision >= pending.nextRevision) {
           // A sealed event was fenced: settle it if the server holds this seal under any epoch, otherwise
-          // re-base onto this tab's own accepted edit, otherwise stop in conflict.
+          // re-base onto this tab's own accepted edit, otherwise stop in conflict. Only while the journal still records
+          // the event that was probed: a different operation in between fails closed.
+          const before = readWriterState(flowSelector.flowId);
+          if (!before || !sameWriterOperation(before, state)) return;
           const resolved = await probeAndResolveFence(flowSelector, credential, signal, recovery);
           if (!resolved || resolved.kind === 'conflict' || resolved.kind === 'writer') return;
           state = resolved.state;
@@ -1116,15 +1154,14 @@ export function createMarketplaceListingContinuity(
     if (signal.aborted || disposed || !capable || !win || settled.conflict) return;
     const accessToken = recovery?.accessToken;
     const { flowId } = flowSelector;
-    let state = settled;
     const replacementActivationId = win.crypto.randomUUID();
     const pendingReplacement: PendingDocumentRecord = {
-      compareEpoch: state.epoch,
+      compareEpoch: settled.epoch,
       activationId: replacementActivationId,
     };
-    const stagedReplacement: WriterRecord = { ...state, pendingDocument: pendingReplacement };
-    if (!writeWriterState(stagedReplacement)) return;
-    state = stagedReplacement;
+    // Staged on the current journal (the settled record may predate newer seals), only if it is still that record.
+    const state = transitionWriterState(settled, current => ({ ...current, pendingDocument: pendingReplacement }));
+    if (!state) return;
 
     const rotRes = await deliverListingCheckpointDocument(
       fetcher,
@@ -1146,16 +1183,12 @@ export function createMarketplaceListingContinuity(
     if (rotRes.status !== 'applied' || !serverTimeWithinBounds(rotRes.serverTime, recovery)) return;
 
     const live: LiveActivation = Object.freeze({ activationId: replacementActivationId, epoch: rotRes.epoch });
-    const committedReplacement: WriterRecord = {
-      version: 1,
-      flowId: state.flowId,
-      epoch: rotRes.epoch,
-      activationId: replacementActivationId,
-      acceptedEventId: state.acceptedEventId,
-      acceptedRevision: state.acceptedRevision,
-      ...carriedSeal(state),
-    };
-    if (!writeWriterState(committedReplacement)) return;
+    // The new epoch fences any earlier unsent event; its seal identity stays recorded.
+    const committedReplacement = transitionWriterState(state, current => ({
+      ...current, epoch: rotRes.epoch, activationId: replacementActivationId, pendingDocument: undefined,
+      pendingEdit: undefined, priorSeals: priorSealsWithPending(current),
+    }));
+    if (!committedReplacement) return;
     liveActivations.set(flowId, live);
     return { status: 'applied', live, state: committedReplacement };
   }
@@ -1205,7 +1238,8 @@ export function createMarketplaceListingContinuity(
     targetRevision: number,
     reservation: Parameters<ListingAnonymousCheckpointWriter['deliverAcceptedEdit']>[4],
   ): PendingEditRecord {
-    const sealId = state.unsentSeal?.revision === targetRevision ? state.unsentSeal.sealId : win!.crypto.randomUUID();
+    // A seal that already has an identity keeps it; only a never-recorded one gets its first.
+    const sealId = recordedSealAt(state, targetRevision)?.sealId ?? win!.crypto.randomUUID();
     return Object.freeze({
       bound: false,
       eventId: deriveEventId(sealId, live.epoch, targetRevision),
@@ -1281,16 +1315,11 @@ export function createMarketplaceListingContinuity(
           );
           if (replayedRevision === 'stale') return 'fenced';
           if (replayedRevision === undefined) return;
-          const afterReplay: WriterRecord = {
-            version: 1,
-            flowId: state.flowId,
-            epoch: state.epoch,
-            activationId: state.activationId,
-            acceptedEventId: state.pendingEdit.eventId,
-            acceptedRevision: replayedRevision,
-            ...carriedSeal(state),
-          };
-          if (!writeWriterState(afterReplay)) return;
+          const replayed = state.pendingEdit;
+          const afterReplay = transitionWriterState(state, current => ({
+            ...current, acceptedEventId: replayed.eventId, acceptedRevision: replayedRevision, pendingEdit: undefined,
+          }));
+          if (!afterReplay) return;
           state = afterReplay;
         }
 
@@ -1299,9 +1328,11 @@ export function createMarketplaceListingContinuity(
         }
         if ((state.acceptedRevision === 0) !== (state.acceptedEventId === null)) return;
 
-        const nextPending = stageAnonymousEdit(state, live, targetRevision, reservation);
-        const staged: WriterRecord = { ...state, pendingEdit: nextPending };
-        if (!writeWriterState(staged)) return;
+        const staged = transitionWriterState(state, current => ({
+          ...current, pendingEdit: stageAnonymousEdit(current, live, targetRevision, reservation),
+        }));
+        const nextPending = staged?.pendingEdit;
+        if (!staged || !nextPending) return;
 
         const acceptedRevision = await dispatchAnonymousEditEvent(
           flowSelector,
@@ -1314,15 +1345,10 @@ export function createMarketplaceListingContinuity(
         if (acceptedRevision === 'stale') return 'fenced';
         if (acceptedRevision === undefined) return;
 
-        const committed: WriterRecord = {
-          version: 1,
-          flowId: state.flowId,
-          epoch: state.epoch,
-          activationId: state.activationId,
-          acceptedEventId: nextPending.eventId,
-          acceptedRevision,
-        };
-        if (!writeWriterState(committed)) return;
+        const committed = transitionWriterState(staged, current => ({
+          ...current, acceptedEventId: nextPending.eventId, acceptedRevision, pendingEdit: undefined,
+        }));
+        if (!committed) return;
         return acceptedRevision;
       }
 
@@ -1761,8 +1787,9 @@ export function createMarketplaceListingContinuity(
     if (localRevision <= state.acceptedRevision) return true;
 
     // Every new local seal gets an identity in the same synchronous write as the envelope, so a native clone that
-    // copies storage carries both and either tab can recognise the seal's derived event ID in a projection.
-    const sealId = win.crypto.randomUUID();
+    // copies storage carries both and either tab can recognise the seal's derived event ID in a projection. A seal
+    // that already has a recorded identity keeps it: no seal ever gets a second one.
+    const sealId = recordedSealAt(state, localRevision)?.sealId ?? win.crypto.randomUUID();
     const live = liveActivations.get(session.scope.flowId);
     if (!state.conflict && !state.pendingDocument && !state.pendingEdit
       && live && state.activationId === live.activationId && state.epoch === live.epoch
@@ -1804,7 +1831,8 @@ export function createMarketplaceListingContinuity(
     targetRevision: number,
   ): PendingEditRecord | undefined {
     if (state.acceptedEventId === null) return;
-    const sealId = state.unsentSeal?.revision === targetRevision ? state.unsentSeal.sealId : win!.crypto.randomUUID();
+    // Delivered under the identity recorded when the customer sealed it; only a never-recorded seal gets its first.
+    const sealId = recordedSealAt(state, targetRevision)?.sealId ?? win!.crypto.randomUUID();
     return Object.freeze({
       bound: true,
       attemptId,
@@ -1883,6 +1911,7 @@ export function createMarketplaceListingContinuity(
     };
     return enqueueFlowOperation(flowSelector.flowId, async () => {
       let fenceRecoveries = 0;
+      let restaged = 0;
       for (;;) {
         if (callerSignal?.aborted || session.abortController.signal.aborted
           || activeBound !== session || !boundSessionStillCurrent(session) || !win) {
@@ -1939,19 +1968,12 @@ export function createMarketplaceListingContinuity(
             return false;
           }
           if (replayedRevision === undefined) return false;
-          // Advance lastRevision ONLY to the server's acceptedRevision after acknowledgement.
+          const afterReplay = transitionWriterState(state, current => ({
+            ...current, acceptedEventId: pending.eventId, acceptedRevision: replayedRevision, pendingEdit: undefined,
+          }));
+          if (!afterReplay) return false;
+          // Advance lastRevision ONLY to the server's acceptedRevision after acknowledgement of this tab's own event.
           acceptBoundRevision(session, replayedRevision);
-          const latest = readWriterState(state.flowId);
-          const afterReplay: WriterRecord = {
-            version: 1,
-            flowId: state.flowId,
-            epoch: state.epoch,
-            activationId: state.activationId,
-            acceptedEventId: pending.eventId,
-            acceptedRevision: replayedRevision,
-            ...(latest && carriedSeal(latest)),
-          };
-          if (!writeWriterState(afterReplay)) return false;
           state = afterReplay;
         }
 
@@ -1962,14 +1984,21 @@ export function createMarketplaceListingContinuity(
           return false;
         }
 
-        const nextPending = stageBoundAdvance(state, live, session.attemptId, localRevision);
-        if (!nextPending) return false;
-        const staged: WriterRecord = {
-          ...state,
-          pendingEdit: nextPending,
-          pendingBoundRevision: Math.max(state.pendingBoundRevision ?? 0, localRevision),
-        };
-        if (!writeWriterState(staged)) return false;
+        // Staged on the current journal, under the identity recorded when the customer sealed this revision.
+        const staged = transitionWriterState(state, current => {
+          const nextPending = stageBoundAdvance(current, live, session.attemptId, localRevision);
+          return nextPending && {
+            ...current,
+            pendingEdit: nextPending,
+            pendingBoundRevision: Math.max(current.pendingBoundRevision ?? 0, localRevision),
+          };
+        });
+        const nextPending = staged?.pendingEdit;
+        if (!staged || !nextPending) {
+          // The hook staged this tab's newer seal itself in the meantime: deliver that one, a bounded number of times.
+          if (readWriterState(flowSelector.flowId)?.pendingEdit && ++restaged <= MAX_FENCE_RECOVERIES) continue;
+          return false;
+        }
 
         const acceptedRevision = await dispatchBoundAdvanceEvent(session, nextPending, signal);
         if (acceptedRevision === 'stale') {
@@ -1978,19 +2007,12 @@ export function createMarketplaceListingContinuity(
         }
         if (acceptedRevision === undefined) return false;
 
-        // Advance lastRevision ONLY to the server's acceptedRevision after acknowledgement.
+        const committed = transitionWriterState(staged, current => ({
+          ...current, acceptedEventId: nextPending.eventId, acceptedRevision, pendingEdit: undefined,
+        }));
+        if (!committed) return false;
+        // Advance lastRevision ONLY to the server's acceptedRevision after acknowledgement of this tab's own event.
         acceptBoundRevision(session, acceptedRevision);
-        const latest = readWriterState(state.flowId);
-        const committed: WriterRecord = {
-          version: 1,
-          flowId: state.flowId,
-          epoch: state.epoch,
-          activationId: state.activationId,
-          acceptedEventId: nextPending.eventId,
-          acceptedRevision,
-          ...(latest && carriedSeal(latest)),
-        };
-        if (!writeWriterState(committed)) return false;
       }
     });
   }
@@ -2047,7 +2069,8 @@ export function createMarketplaceListingContinuity(
     key: Uint8Array,
     fenceRaw: string,
     journalRaw: string,
-    serverApprovedRevision: number,
+    /** This tab's own server-acknowledged revision (from its writer journal), never a bare server revision. */
+    acknowledgedRevision: number,
   ): ListingAdmission {
     holdConflictText(undefined);
     if (activeBound && activeBound.attemptId === selection.attemptId && activeBound.accountId === accountId
@@ -2062,7 +2085,7 @@ export function createMarketplaceListingContinuity(
       activeBound.grant = mergedGrant;
       activeBound.fenceRaw = fenceRaw;
       activeBound.journalRaw = journalRaw;
-      activeBound.lastRevision = Math.max(activeBound.lastRevision, serverApprovedRevision);
+      activeBound.lastRevision = Math.max(activeBound.lastRevision, acknowledgedRevision);
       scheduleBoundExpiry(mergedGrant.expiresAt);
       scheduleBoundSync(activeBound);
       return activeBound.admission;
@@ -2088,7 +2111,7 @@ export function createMarketplaceListingContinuity(
       key: sessionKey,
       fenceRaw,
       journalRaw,
-      lastRevision: serverApprovedRevision,
+      lastRevision: acknowledgedRevision,
       abortController: new AbortController(),
       admission: null as unknown as ListingAdmission,
     };
@@ -2460,6 +2483,40 @@ export function createMarketplaceListingContinuity(
           holdConflictText(held);
           markHeld();
         };
+        /**
+         * Acknowledgement on a bound readback. Runs on EVERY bound readback, for new and existing document entries alike,
+         * before admission and before `lastRevision`, the grant floor or the entry floor move. Revision numbers alone
+         * never acknowledge anything: only this tab's writer journal (its own server-acknowledged edit) does.
+         *
+         * - `readbackAcceptedEventId` present, writer record present: the edit the server accepts at
+         *   `describedRevision` must be this tab's own (its accepted edit, its in-flight event, or a remembered seal
+         *   under a recent epoch). If not, and this tab holds text at or ahead of that revision, it is a conflict: it
+         *   is recorded, nothing is written, and the customer sees the conflict notice with their own text, read-only,
+         *   and the copy action. If this tab is behind it, Q&A is not available in this tab and nothing is recorded.
+         * - Field absent (older server), writer record present: identity cannot be compared here. The tab's own
+         *   text is admitted as before, so ordinary single-tab use shows no false conflict, but only the journal's own
+         *   acknowledged edit counts as acknowledged (`acknowledgedRevision` below). The customer sees their text and
+         *   can edit it; a send first delivers it. A divergent edit from another tab is found by the next explicit
+         *   delivery (the server rejects its acquisition proof) and the conflict notice is shown then.
+         * - No writer record at all (field present or absent): this tab has no evidence that any edit is its own.
+         *   Nothing is admitted or acknowledged; the customer sees that private Q&A is not available in this tab.
+         */
+        const ownJournal = readWriterState(selection.flowId);
+        const describedRevision = restored.readbackRevision ?? restored.grant.minimumRevision;
+        if (!ownJournal || describedRevision < ownJournal.acceptedRevision) {
+          restored.key.fill(0);
+          return { status: 'unavailable' };
+        }
+        if (restored.readbackAcceptedEventId !== undefined
+          && !ownsAcceptedEvent(ownJournal, describedRevision, restored.readbackAcceptedEventId)) {
+          if (checked.snapshot.accountId === accountId && checked.snapshot.revision >= describedRevision) {
+            recordForeignAcceptedEdit(selection.flowId, ownJournal, describedRevision, restored.readbackAcceptedEventId);
+            holdOwnConflictText(checked.snapshot.revision === describedRevision);
+          }
+          restored.key.fill(0);
+          return { status: 'unavailable' };
+        }
+
         if (checked.snapshot.accountId === null) {
           if ((entryState !== undefined && entryState.readbackRevision !== undefined)
             || checked.snapshot.revision !== journal.operation.revision
@@ -2481,21 +2538,6 @@ export function createMarketplaceListingContinuity(
             entryState.floor = checked.snapshot.revision;
           } else {
             const writerState = readWriterState(selection.flowId);
-            if (writerState && serverApprovedRevision < writerState.acceptedRevision) {
-              restored.key.fill(0);
-              return { status: 'unavailable' };
-            }
-            // Same revision, different content: the server names an edit at this copy's revision that is not this
-            // tab's. It is a conflict, never a completed readback (absent from older servers: unchanged then).
-            const describedRevision = restored.readbackRevision ?? restored.grant.minimumRevision;
-            if (restored.readbackAcceptedEventId !== undefined && writerState
-              && checked.snapshot.revision === describedRevision
-              && !ownsAcceptedEvent(writerState, describedRevision, restored.readbackAcceptedEventId)) {
-              recordForeignAcceptedEdit(selection.flowId, writerState, describedRevision, restored.readbackAcceptedEventId);
-              holdOwnConflictText(true);
-              restored.key.fill(0);
-              return { status: 'unavailable' };
-            }
             const needsBoundRecovery = Boolean(
               writerState && (
                 writerState.pendingDocument !== undefined
@@ -2591,9 +2633,12 @@ export function createMarketplaceListingContinuity(
           return { status: 'wrong-flow' };
         }
 
+        // Only this tab's own server-acknowledged edit counts as acknowledged, never the server's revision number: a
+        // local seal ahead of it (passive recovery admits one) stays unsent until an explicit delivery is acknowledged.
+        const acknowledgedRevision = Math.min(serverApprovedRevision, readWriterState(selection.flowId)?.acceptedRevision ?? 0);
         const admission = ensureBoundAdmission(
           selection, journal.scope, credential, accountId, observedOwner,
-          approvedGrant, restored.key, fenceRaw, loaded.raw, serverApprovedRevision,
+          approvedGrant, restored.key, fenceRaw, loaded.raw, acknowledgedRevision,
         );
         const intent: ListingReturnIntent = {
           scope: journal.scope,

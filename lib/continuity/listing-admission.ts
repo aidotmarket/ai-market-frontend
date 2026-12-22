@@ -1110,8 +1110,9 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
       deadline = grant.expiresAt;
       const now = time();
       if (now === undefined || now < grant.startedAt || now >= deadline) return;
+      // A restored grant's floor is only a floor: it acknowledges no edit of this tab's. `lastAcknowledgedRevision` rises
+      // only on the writer's acknowledgement of this tab's own edit (deliverAcceptedEdit), never on a revision number.
       minimumRevision = grant.minimumRevision;
-      lastAcknowledgedRevision = Math.max(lastAcknowledgedRevision, grant.minimumRevision);
       if (!rememberDeadline()) return;
       decision = grant;
       const admission = admissionFor(expected, grant, material);
