@@ -186,7 +186,10 @@ function createServerHarness() {
   let acceptedEditRevision = 0;
   let acceptedNavigationAttemptId: string | null = null;
   let acceptedNavigationRevision = 0;
-  const docBindings = new Map<string, number>();
+  const docBindings = new Map<string, string>();
+  let internalDocCounter = 0;
+  let custodyDocumentId: string | null = null;
+  const documentRequests: Array<Record<string, unknown>> = [];
   const editRecords = new Map<string, {
     bound: boolean;
     activationId: string;
@@ -277,22 +280,59 @@ function createServerHarness() {
         anonymousSourceRetired = true;
         return jsonNoStore(path, null, 204);
       case LISTING_CHECKPOINT_DOCUMENT_PATH: {
-        const docReq = body as { epoch: number; activationId: string | null; recover?: boolean };
-        const docKey = `${docReq.epoch}:${docReq.activationId ?? ''}`;
-        if (writerEpoch === docReq.epoch + 1 && activeActivationId === docReq.activationId && docBindings.has(docKey)) {
+        // Writer epoch contract (lifecycle doc, "Writer epoch acquisition and fenced-writer recovery"):
+        // field validation, then the five decision steps in order. stale/pending change no custody state.
+        const docReq = body as Record<string, unknown>;
+        const allowed = new Set(['flowId', 'listingId', 'destination', 'epoch', 'activationId', 'acceptedRevision', 'acceptedEventId', 'recover']);
+        const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+        const recover = docReq.recover === true;
+        const hasRevision = Object.hasOwn(docReq, 'acceptedRevision');
+        const hasEventId = Object.hasOwn(docReq, 'acceptedEventId');
+        const reqEpoch = docReq.epoch;
+        const reqActivation = docReq.activationId;
+        if (!Object.keys(docReq).every(k => allowed.has(k))
+          || typeof reqEpoch !== 'number' || !Number.isSafeInteger(reqEpoch) || reqEpoch < 0 || reqEpoch >= 99_999_999_999_999
+          || (reqActivation !== null && (typeof reqActivation !== 'string' || !uuid.test(reqActivation)))
+          || (docReq.recover !== undefined && typeof docReq.recover !== 'boolean')
+          || hasRevision !== hasEventId
+          || (!hasRevision && !recover)
+          || (hasRevision && (typeof docReq.acceptedRevision !== 'number' || !Number.isSafeInteger(docReq.acceptedRevision)
+            || docReq.acceptedRevision < 0
+            || (docReq.acceptedRevision === 0
+              ? docReq.acceptedEventId !== null
+              : typeof docReq.acceptedEventId !== 'string' || !uuid.test(docReq.acceptedEventId))))) {
+          return jsonNoStore(path, { error: 'unavailable' }, 403);
+        }
+        documentRequests.push({ ...docReq, bound: boundAccountId !== null });
+        const docKey = `${reqEpoch}:${reqActivation ?? ''}`;
+        // A non-recover attempt records its internal document before the comparison; it stays inert unless custody names it.
+        if (!recover && reqActivation !== null && !docBindings.has(docKey)) docBindings.set(docKey, `doc-${++internalDocCounter}`);
+        const projection = () => ({
+          currentEpoch: writerEpoch,
+          acceptedRevision: acceptedEditRevision,
+          acceptedEventId: acceptedEditEventId,
+          serverTime: serverTime(),
+        });
+        // Step 1: already-applied activation.
+        const boundDoc = reqActivation === null ? null : docBindings.get(docKey);
+        if (writerEpoch === reqEpoch + 1 && boundDoc !== undefined && custodyDocumentId === boundDoc) {
           return jsonNoStore(path, { status: 'applied', epoch: writerEpoch, serverTime: serverTime() });
         }
-        if (writerEpoch !== docReq.epoch) {
-          return jsonNoStore(path, { status: 'stale', serverTime: serverTime() });
+        // Step 2: epoch mismatch.
+        if (writerEpoch !== reqEpoch) return jsonNoStore(path, { status: 'stale', ...projection() });
+        // Step 3: proof present and not the current accepted edit.
+        if (hasRevision && (docReq.acceptedRevision !== acceptedEditRevision || docReq.acceptedEventId !== acceptedEditEventId)) {
+          return jsonNoStore(path, { status: 'stale', ...projection() });
         }
-        if (docReq.recover === true) {
-          return jsonNoStore(path, { status: 'pending', serverTime: serverTime() });
-        }
+        // Step 4: read-only resolution.
+        if (recover) return jsonNoStore(path, { status: 'pending', ...projection() });
+        // Step 5: acquire.
         writerEpoch += 1;
-        activeActivationId = docReq.activationId;
-        docBindings.set(docKey, writerEpoch);
+        custodyDocumentId = boundDoc ?? null;
+        activeActivationId = reqActivation as string | null;
         if (!boundAccountId) {
           acceptedNavigationAttemptId = null;
+          acceptedNavigationRevision = 0;
         }
         return jsonNoStore(path, { status: 'applied', epoch: writerEpoch, serverTime: serverTime() });
       }
@@ -638,6 +678,18 @@ function createServerHarness() {
     getAcceptedEditRevision: () => acceptedEditRevision,
     getMinimumRevision: () => minimumRevision,
     getWriterEpoch: () => writerEpoch,
+    getAcceptedEditEventId: () => acceptedEditEventId,
+    getNavigation: () => ({ attemptId: acceptedNavigationAttemptId, revision: acceptedNavigationRevision }),
+    getCustody: () => ({
+      epoch: writerEpoch,
+      activationId: activeActivationId,
+      documentId: custodyDocumentId,
+      acceptedRevision: acceptedEditRevision,
+      acceptedEventId: acceptedEditEventId,
+      navigationAttemptId: acceptedNavigationAttemptId,
+      navigationRevision: acceptedNavigationRevision,
+    }),
+    documentRequests,
   };
 }
 

@@ -239,6 +239,11 @@ function parseWriterRecord(raw: string | null, expectedFlowId: string): WriterRe
   }
 }
 
+/** Names this tab's own last accepted edit, which every non-recover acquisition must prove. */
+function acceptedEditProof(state: WriterRecord): { acceptedRevision: number; acceptedEventId: string | null } {
+  return { acceptedRevision: state.acceptedRevision, acceptedEventId: state.acceptedEventId };
+}
+
 function isAuthLandingPath(pathname: string): boolean {
   return pathname === '/listings' || pathname === '/dashboard';
 }
@@ -465,6 +470,7 @@ export function createMarketplaceListingContinuity(
           ...flowSelector,
           epoch: pendingDoc.compareEpoch,
           activationId: pendingDoc.activationId,
+          ...acceptedEditProof(state),
         },
         credential,
         signal,
@@ -584,6 +590,7 @@ export function createMarketplaceListingContinuity(
               ...flowSelector,
               epoch: pendingDoc.compareEpoch,
               activationId: pendingDoc.activationId,
+              ...acceptedEditProof(state),
             },
             credential,
             signal,
@@ -752,6 +759,7 @@ export function createMarketplaceListingContinuity(
         ...flowSelector,
         epoch: pendingReplacement.compareEpoch,
         activationId: replacementActivationId,
+        ...acceptedEditProof(state),
       },
       credential,
       signal,

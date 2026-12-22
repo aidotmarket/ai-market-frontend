@@ -306,6 +306,8 @@ describe('listing-password-http offline request assertions across all nine mount
       destination,
       epoch: 0,
       activationId,
+      acceptedRevision: 0,
+      acceptedEventId: null,
     };
     const editInput = {
       flowId,
@@ -408,6 +410,78 @@ describe('listing-password-http offline request assertions across all nine mount
       },
       body: JSON.stringify(navInput),
     });
+  });
+
+  it('sends the accepted-edit proof on every acquisition and validates the exact stale/pending writer projection', async () => {
+    const signal = new AbortController().signal;
+    const base = { flowId, listingId, destination, epoch: 3, activationId };
+    const docResponse = (payload: object) => makeResponse(LISTING_CHECKPOINT_DOCUMENT_PATH, JSON.stringify(payload));
+    const projection = { currentEpoch: 4, acceptedRevision: 7, acceptedEventId: event2Id, serverTime: 1_004_000 };
+
+    // A non-recover request must carry both proof fields; a partial or malformed pair fails closed with zero I/O.
+    const refused = vi.fn<typeof fetch>();
+    for (const input of [
+      base,
+      { ...base, acceptedRevision: 7 },
+      { ...base, acceptedEventId: event1Id },
+      { ...base, acceptedRevision: 0, acceptedEventId: event1Id },
+      { ...base, acceptedRevision: 7, acceptedEventId: null },
+      { ...base, acceptedRevision: -1, acceptedEventId: null },
+      { ...base, acceptedRevision: 1.5, acceptedEventId: event1Id },
+      { ...base, acceptedRevision: 7, acceptedEventId: 'not-a-uuid' },
+      { ...base, acceptedRevision: 7, acceptedEventId: '00000000-0000-4000-8000-0000000000AA' },
+      { ...base, acceptedRevision: 7, acceptedEventId: undefined },
+      { ...base, acceptedRevision: 7, recover: true },
+      { ...base, acceptedRevision: 7, acceptedEventId: event1Id, extra: 1 },
+    ]) {
+      await expect(deliverListingCheckpointDocument(refused, apiOrigin, input as never, credential, signal))
+        .resolves.toEqual({ status: 'unavailable' });
+    }
+    expect(refused).not.toHaveBeenCalled();
+
+    const fetcher = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(docResponse({ status: 'stale', ...projection }))
+      .mockResolvedValueOnce(docResponse({ status: 'pending', currentEpoch: 3, acceptedRevision: 0, acceptedEventId: null, serverTime: 1_004_500 }));
+    const proofInput = { ...base, acceptedRevision: 6, acceptedEventId: event1Id };
+    await expect(deliverListingCheckpointDocument(fetcher, apiOrigin, proofInput, credential, signal))
+      .resolves.toEqual({ status: 'stale', ...projection });
+    expect(fetcher).toHaveBeenNthCalledWith(1, apiOrigin + LISTING_CHECKPOINT_DOCUMENT_PATH, {
+      ...baseFetchInit,
+      headers: { 'Content-Type': 'application/json', 'X-Listing-Flow-Grant': credential },
+      body: JSON.stringify({ ...base, acceptedRevision: 6, acceptedEventId: event1Id }),
+    });
+    // recover:true may omit the proof entirely.
+    const recoverInput = { ...base, recover: true };
+    await expect(deliverListingCheckpointDocument(fetcher, apiOrigin, recoverInput, credential, signal))
+      .resolves.toEqual({ status: 'pending', currentEpoch: 3, acceptedRevision: 0, acceptedEventId: null, serverTime: 1_004_500 });
+    expect(fetcher).toHaveBeenNthCalledWith(2, apiOrigin + LISTING_CHECKPOINT_DOCUMENT_PATH, {
+      ...baseFetchInit,
+      headers: { 'Content-Type': 'application/json', 'X-Listing-Flow-Grant': credential },
+      body: JSON.stringify(recoverInput),
+    });
+
+    // Any other stale/pending shape is unavailable, including the pre-projection {status, serverTime} reply.
+    for (const payload of [
+      { status: 'stale', serverTime: 1_004_000 },
+      { status: 'pending', serverTime: 1_004_000 },
+      { status: 'stale', ...projection, extra: true },
+      { status: 'stale', currentEpoch: 4, acceptedRevision: 7, serverTime: 1_004_000 },
+      { status: 'stale', ...projection, acceptedEventId: null },
+      { status: 'stale', ...projection, acceptedRevision: 0 },
+      { status: 'pending', ...projection, acceptedRevision: 0, acceptedEventId: undefined },
+      { status: 'stale', ...projection, acceptedEventId: 'nope' },
+      { status: 'stale', ...projection, currentEpoch: -1 },
+      { status: 'stale', ...projection, currentEpoch: 99_999_999_999_999 },
+      { status: 'stale', ...projection, acceptedRevision: 100_000_000_000_000 },
+      { status: 'stale', ...projection, serverTime: 0 },
+      { status: 'stale', ...projection, currentEpoch: '4' },
+      { status: 'applied', epoch: 4, serverTime: 1_004_000, acceptedRevision: 7 },
+      { status: 'denied', ...projection },
+    ]) {
+      const one = vi.fn<typeof fetch>().mockResolvedValueOnce(docResponse(payload));
+      await expect(deliverListingCheckpointDocument(one, apiOrigin, proofInput, credential, signal))
+        .resolves.toEqual({ status: 'unavailable' });
+    }
   });
 
   it.each([

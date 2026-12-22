@@ -62,12 +62,24 @@ export type ListingCheckpointDocumentInput = Readonly<{
   destination: string;
   epoch: number;
   activationId: string | null;
+  /** Revision of the last accepted edit this requester holds; required unless `recover` is true. */
+  acceptedRevision?: number;
+  /** `eventId` of that accepted edit; `null` exactly when `acceptedRevision` is 0. Sent together with it. */
+  acceptedEventId?: string | null;
   recover?: boolean;
+}>;
+
+/** Read-only writer projection returned with `stale` and `pending` (advisory; the next acquisition compares again). */
+export type ListingWriterProjection = Readonly<{
+  currentEpoch: number;
+  acceptedRevision: number;
+  acceptedEventId: string | null;
+  serverTime: number;
 }>;
 
 export type ListingCheckpointDocumentResult =
   | Readonly<{ status: 'applied'; epoch: number; serverTime: number }>
-  | Readonly<{ status: 'pending' | 'stale'; serverTime: number }>
+  | (Readonly<{ status: 'pending' | 'stale' }> & ListingWriterProjection)
   | Readonly<{ status: 'unavailable' }>;
 
 export type ListingAnonymousCheckpointEditInput = Readonly<{
@@ -316,6 +328,13 @@ async function readBoundedJson(response: Response | undefined, signal: AbortSign
   }
 }
 
+/** An accepted-edit identity: the event ID is `null` exactly when the revision is 0. */
+function validAcceptedEdit(revision: unknown, eventId: unknown): boolean {
+  return integer(revision)
+    && revision <= maxReturnRevision
+    && (revision === 0 ? eventId === null : matches(eventId, canonicalUUID));
+}
+
 function parseEditAck(value: unknown, expectedRevision: number, expectedEpoch: number): ListingCheckpointEditResult {
   if (typeof value !== 'object' || value === null || !Object.hasOwn(value, 'status')) {
     return { status: 'unavailable' };
@@ -422,7 +441,11 @@ export async function deliverListingCheckpointDocument(
     || !httpsOrigin(apiOrigin)
     || !matches(credential, hex64)
     || (accessToken !== undefined && !validBearer(accessToken))
-    || !allowedKeys(input, ['flowId', 'listingId', 'destination', 'epoch', 'activationId'], ['recover'])
+    || !allowedKeys(
+      input,
+      ['flowId', 'listingId', 'destination', 'epoch', 'activationId'],
+      ['acceptedRevision', 'acceptedEventId', 'recover'],
+    )
     || !matches(input.flowId, uuid4)
     || !matches(input.listingId, canonicalUUID)
     || !matches(input.destination, listingDestination)
@@ -432,12 +455,18 @@ export async function deliverListingCheckpointDocument(
     || (input.recover !== undefined && typeof input.recover !== 'boolean')) {
     return { status: 'unavailable' };
   }
+  const hasRevision = Object.hasOwn(input, 'acceptedRevision');
+  const hasEventId = Object.hasOwn(input, 'acceptedEventId');
+  // The accepted-edit proof is sent both or neither, and is mandatory on every non-recover acquisition.
+  if (hasRevision !== hasEventId || (!hasRevision && input.recover !== true)) return { status: 'unavailable' };
+  if (hasRevision && !validAcceptedEdit(input.acceptedRevision, input.acceptedEventId)) return { status: 'unavailable' };
   const body = {
     flowId: input.flowId,
     listingId: input.listingId,
     destination: input.destination,
     epoch: input.epoch,
     activationId: input.activationId,
+    ...(hasRevision && { acceptedRevision: input.acceptedRevision, acceptedEventId: input.acceptedEventId }),
     ...(input.recover !== undefined && { recover: input.recover }),
   };
   try {
@@ -456,10 +485,19 @@ export async function deliverListingCheckpointDocument(
       }
       const record = value as Record<string, unknown>;
       if ((record.status === 'pending' || record.status === 'stale')
-        && exact(record, ['status', 'serverTime'])
+        && exact(record, ['status', 'currentEpoch', 'acceptedRevision', 'acceptedEventId', 'serverTime'])
+        && integer(record.currentEpoch)
+        && record.currentEpoch < maxReturnRevision
+        && validAcceptedEdit(record.acceptedRevision, record.acceptedEventId)
         && integer(record.serverTime)
         && record.serverTime > 0) {
-        return { status: record.status, serverTime: record.serverTime };
+        return {
+          status: record.status,
+          currentEpoch: record.currentEpoch,
+          acceptedRevision: record.acceptedRevision as number,
+          acceptedEventId: record.acceptedEventId as string | null,
+          serverTime: record.serverTime,
+        };
       }
       if (record.status === 'applied'
         && exact(record, ['status', 'epoch', 'serverTime'])
