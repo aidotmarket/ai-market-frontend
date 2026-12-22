@@ -292,10 +292,183 @@ it('shows backend errors and stays on the gateway page', async () => {
   expect((await screen.findByRole('alert')).textContent).toContain('We could not save the draft.');
   expect(api.saveSource).not.toHaveBeenCalled();
   expect(api.push).not.toHaveBeenCalled();
-  api.createDraft.mockRejectedValueOnce({ response: { data: { detail: { code: 'TERMS_ACCEPTANCE_REQUIRED', terms_url: '/legal/terms', acceptance_url: '/legal/terms' } } } });
+  api.createDraft.mockRejectedValueOnce({ response: { status: 403, data: { detail: { code: 'TERMS_ACCEPTANCE_REQUIRED', terms_url: '/legal/terms', acceptance_url: '/legal/terms' } } } });
   fireEvent.click(screen.getByRole('button', { name: 'Create draft' }));
-  expect((await screen.findByRole('link', { name: 'Review terms' })).getAttribute('href')).toBe('/legal/terms/accept?context=seller&redirect=%2Fdashboard%2Fgateways%2Fgateway-1');
+  expect((await screen.findByRole('link', { name: 'Review and accept Terms' })).getAttribute('href')).toBe('/legal/terms/accept?context=seller&redirect=%2Fdashboard%2Fgateways%2Fgateway-1');
   expect(api.push).not.toHaveBeenCalled();
+});
+
+const termsRequired = { response: { status: 403, data: { detail: { code: 'TERMS_ACCEPTANCE_REQUIRED', terms_url: 'https://evil.test/terms',
+  acceptance_url: 'https://evil.test/accept', web_path: '//evil.test/legal/terms/accept?context=seller' } } } };
+const termsUnavailable = { response: { status: 503, data: { detail: { code: 'TERMS_CHECK_UNAVAILABLE', retryable: true } } } };
+async function submitDraft(title = 'Safe data') {
+  fireEvent.click(screen.getByLabelText(`Select ${describedFile.display_name}`));
+  fireEvent.click(screen.getByRole('button', { name: 'Create listing' }));
+  fireEvent.change(screen.getByLabelText('Title'), { target: { value: title } });
+  fireEvent.change(screen.getByLabelText('Description'), { target: { value: 'A useful data set' } });
+  fireEvent.change(screen.getByLabelText('Price (USD)', { exact: true }), { target: { value: '0' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Create draft' }));
+}
+
+it('says nothing is saved yet when Terms block draft creation, and keeps the form for the return', async () => {
+  const initialUser = useAuthStore.getState().user;
+  useAuthStore.setState({ user: { id: 'seller-1' } as never });
+  try {
+    api.files.mockResolvedValue({ files: [describedFile], next_cursor: null });
+    api.createDraft.mockRejectedValueOnce(termsRequired);
+    await ready();
+    await submitDraft('Kept title');
+    const message = await screen.findByText('Accept the current Terms to create this draft. Nothing is saved yet. What you entered here stays on this page for when you come back.');
+    const alert = message.closest('[role="alert"]') as HTMLElement;
+    expect(within(alert).getByRole('link', { name: 'Review and accept Terms' }).getAttribute('href'))
+      .toBe('/legal/terms/accept?context=seller&redirect=%2Fdashboard%2Fgateways%2Fgateway-1');
+    expect(document.body.innerHTML).not.toContain('evil.test');
+    expect(screen.queryByText(/Your draft is saved/)).toBeNull();
+    expect(api.saveSource).not.toHaveBeenCalled();
+    cleanup();
+
+    // Back from the acceptance page: the same form is filled in and the draft is created.
+    await ready();
+    expect((screen.getByLabelText('Title') as HTMLInputElement).value).toBe('Kept title');
+    expect((screen.getByLabelText('Description') as HTMLTextAreaElement).value).toBe('A useful data set');
+    expect((screen.getByLabelText('Price (USD)', { exact: true }) as HTMLInputElement).value).toBe('0');
+    expect((screen.getByLabelText(`Select ${describedFile.display_name}`) as HTMLInputElement).checked).toBe(true);
+    fireEvent.click(screen.getByRole('button', { name: 'Create draft' }));
+    await waitFor(() => expect(api.push).toHaveBeenCalledWith('/dashboard/listings/listing-1/edit'));
+    expect(api.createDraft).toHaveBeenLastCalledWith(expect.objectContaining({ title: 'Kept title', price: 0 }));
+    cleanup();
+    await ready();
+    expect(screen.queryByLabelText('Title')).toBeNull();
+  } finally { useAuthStore.setState({ user: initialUser }); sessionStorage.clear(); }
+});
+
+it('offers a retry when the Terms check is unavailable during draft creation', async () => {
+  api.files.mockResolvedValue({ files: [describedFile], next_cursor: null });
+  api.createDraft.mockRejectedValueOnce(termsUnavailable);
+  await ready();
+  await submitDraft();
+  const alert = (await screen.findByText("We couldn't check your Terms acceptance. Nothing is saved yet. Try again.")).closest('[role="alert"]') as HTMLElement;
+  expect(within(alert).queryByRole('link')).toBeNull();
+  fireEvent.click(within(alert).getByRole('button', { name: 'Try again' }));
+  await waitFor(() => expect(api.push).toHaveBeenCalledWith('/dashboard/listings/listing-1/edit'));
+  expect(api.createDraft).toHaveBeenCalledTimes(2);
+});
+
+it.each([
+  ['another 403', { response: { status: 403, data: { detail: { code: 'SELLER_SUSPENDED' } } } }],
+  ['the Terms code without a status', { response: { data: { detail: { code: 'TERMS_ACCEPTANCE_REQUIRED' } } } }],
+  ['another 503', { response: { status: 503, data: { detail: 'Listing publication is unavailable' } } }],
+  ['the outage code on a 403', { response: { status: 403, data: { detail: { code: 'TERMS_CHECK_UNAVAILABLE' } } } }],
+])('keeps the generic draft error for %s', async (_name, error) => {
+  api.files.mockResolvedValue({ files: [describedFile], next_cursor: null });
+  api.createDraft.mockRejectedValueOnce(error);
+  await ready();
+  await submitDraft();
+  expect((await screen.findByRole('alert')).textContent).toBe('We could not save the draft. Check your file selection and try again.');
+  expect(screen.queryByRole('link', { name: 'Review and accept Terms' })).toBeNull();
+  expect(sessionStorage.length).toBe(0);
+});
+
+const draftStashKey = 'seller-terms-gateway-draft:seller-1:gateway-1';
+async function asSeller(test: () => Promise<void>) {
+  const initialUser = useAuthStore.getState().user;
+  useAuthStore.setState({ user: { id: 'seller-1' } as never });
+  try { await test(); } finally { useAuthStore.setState({ user: initialUser }); sessionStorage.clear(); }
+}
+
+it('removes the kept draft input once the draft is created in the same tab', () => asSeller(async () => {
+  api.files.mockResolvedValue({ files: [describedFile], next_cursor: null });
+  api.createDraft.mockRejectedValueOnce(termsRequired);
+  await ready();
+  await submitDraft('Kept title');
+  await screen.findByRole('link', { name: 'Review and accept Terms' });
+  expect(sessionStorage.getItem(draftStashKey)).not.toBeNull();
+  // Terms accepted in another tab; the seller finishes here.
+  fireEvent.click(screen.getByRole('button', { name: 'Create draft' }));
+  await waitFor(() => expect(api.push).toHaveBeenCalledWith('/dashboard/listings/listing-1/edit'));
+  expect(sessionStorage.getItem(draftStashKey)).toBeNull();
+}));
+
+it.each([
+  ['title', () => fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Changed title' } }), { title: 'Changed title' }],
+  ['description', () => fireEvent.change(screen.getByLabelText('Description'), { target: { value: 'A changed data set' } }), { description: 'A changed data set' }],
+  ['price', () => fireEvent.change(screen.getByLabelText('Price (USD)', { exact: true }), { target: { value: '30' } }), { price: '30' }],
+  ['file selection', () => fireEvent.click(screen.getByLabelText(`Select ${describedFile.display_name}`)), { fileIds: [] }],
+])('stores the %s the seller changes after a Terms refusal in place of the kept one', (_field, change, changed) => asSeller(async () => {
+  api.files.mockResolvedValue({ files: [describedFile], next_cursor: null });
+  api.createDraft.mockRejectedValueOnce(termsRequired);
+  await ready();
+  await submitDraft('Kept title');
+  await screen.findByRole('link', { name: 'Review and accept Terms' });
+  const kept = { title: 'Kept title', description: 'A useful data set', price: '0', fileIds: [describedFile.file_id] };
+  expect(JSON.parse(sessionStorage.getItem(draftStashKey)!)).toEqual(kept);
+  change();
+  expect(JSON.parse(sessionStorage.getItem(draftStashKey)!)).toEqual({ ...kept, ...changed });
+}));
+
+it('brings back the input the seller edited after a Terms refusal', () => asSeller(async () => {
+  api.files.mockResolvedValue({ files: [describedFile], next_cursor: null });
+  api.createDraft.mockRejectedValueOnce(termsRequired);
+  await ready();
+  await submitDraft('Kept titel');
+  await screen.findByRole('link', { name: 'Review and accept Terms' });
+  fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Kept title' } });
+  fireEvent.change(screen.getByLabelText('Price (USD)', { exact: true }), { target: { value: '30' } });
+  cleanup();
+
+  // Back from the acceptance page: the latest edits are on the form.
+  await ready();
+  expect((screen.getByLabelText('Title') as HTMLInputElement).value).toBe('Kept title');
+  expect((screen.getByLabelText('Description') as HTMLTextAreaElement).value).toBe('A useful data set');
+  expect((screen.getByLabelText('Price (USD)', { exact: true }) as HTMLInputElement).value).toBe('30');
+  expect((screen.getByLabelText(`Select ${describedFile.display_name}`) as HTMLInputElement).checked).toBe(true);
+}));
+
+it('stores nothing when the seller edits after a Terms check outage', () => asSeller(async () => {
+  api.files.mockResolvedValue({ files: [describedFile], next_cursor: null });
+  api.createDraft.mockRejectedValueOnce(termsUnavailable);
+  await ready();
+  await submitDraft();
+  await screen.findByText("We couldn't check your Terms acceptance. Nothing is saved yet. Try again.");
+  fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Changed title' } });
+  expect(sessionStorage.length).toBe(0);
+}));
+
+it('says when some kept file selections could not be restored on return', () => asSeller(async () => {
+  const laterFile = { ...describedFile, file_id: 'later-file', display_name: 'later.csv' };
+  sessionStorage.setItem(draftStashKey, JSON.stringify({ title: 'Kept title', description: 'A useful data set', price: '0', fileIds: [describedFile.file_id, laterFile.file_id] }));
+  api.files.mockImplementation((_id: string, cursor?: string) => Promise.resolve(cursor ? { files: [laterFile], next_cursor: null } : { files: [describedFile], next_cursor: 'next' }));
+  await ready();
+  expect((screen.getByLabelText('Title') as HTMLInputElement).value).toBe('Kept title');
+  expect((screen.getByLabelText(`Select ${describedFile.display_name}`) as HTMLInputElement).checked).toBe(true);
+  expect(screen.getByText('Some of the files you selected need to be selected again.').getAttribute('role')).toBe('status');
+}));
+
+it('says nothing about file selections when all of them were restored', () => asSeller(async () => {
+  sessionStorage.setItem(draftStashKey, JSON.stringify({ title: 'Kept title', description: 'A useful data set', price: '0', fileIds: [describedFile.file_id] }));
+  api.files.mockResolvedValue({ files: [describedFile], next_cursor: null });
+  await ready();
+  expect((screen.getByLabelText(`Select ${describedFile.display_name}`) as HTMLInputElement).checked).toBe(true);
+  expect(screen.queryByText('Some of the files you selected need to be selected again.')).toBeNull();
+}));
+
+it('keeps the Terms notice and focus on its disabled retry while draft creation is retried', async () => {
+  let settle: (value: unknown) => void = () => {};
+  api.files.mockResolvedValue({ files: [describedFile], next_cursor: null });
+  api.createDraft.mockRejectedValueOnce(termsUnavailable).mockReturnValueOnce(new Promise(resolve => { settle = resolve; }));
+  await ready();
+  await submitDraft();
+  const alert = (await screen.findByText("We couldn't check your Terms acceptance. Nothing is saved yet. Try again.")).closest('[role="alert"]') as HTMLElement;
+  const retry = within(alert).getByRole('button', { name: 'Try again' }) as HTMLButtonElement;
+  retry.focus();
+  fireEvent.click(retry);
+  await waitFor(() => expect(api.createDraft).toHaveBeenCalledTimes(2));
+  expect(retry.isConnected).toBe(true);
+  expect(retry.disabled).toBe(true);
+  expect(document.activeElement).toBe(retry);
+  await act(async () => { settle({ id: 'listing-1' }); });
+  await waitFor(() => expect(api.push).toHaveBeenCalledWith('/dashboard/listings/listing-1/edit'));
+  expect(screen.queryByText(/Terms acceptance/)).toBeNull();
 });
 
 it('shows a plain-string detail without crashing', async () => {
@@ -309,7 +482,7 @@ it('shows a plain-string detail without crashing', async () => {
   fireEvent.change(screen.getByLabelText('Price (USD)', { exact: true }), { target: { value: '0' } });
   fireEvent.click(screen.getByRole('button', { name: 'Create draft' }));
   expect((await screen.findByRole('alert')).textContent).toContain('We could not save the draft.');
-  expect(screen.queryByRole('link', { name: 'Review terms' })).toBeNull();
+  expect(screen.queryByRole('link', { name: 'Review and accept Terms' })).toBeNull();
 });
 
 it('keeps the created draft for a retry when saving the source fails', async () => {
