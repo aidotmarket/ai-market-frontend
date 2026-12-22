@@ -62,7 +62,13 @@ export type ListingAdmission = {
 export const ListingContinuity = createContext<ListingAdmission | null | undefined>(undefined);
 
 /** This tab's own question held read-only after a reload in a two-tab conflict. Grants no authority. */
-export type ListingConflictTextValue = Readonly<{ listingId: string; destination: string; question: string }>;
+export type ListingConflictTextValue = Readonly<{
+  listingId: string;
+  destination: string;
+  question: string;
+  /** Re-checks the authority the text is held under; withdraws it (and its copy action) when that fails. */
+  stillCurrent: () => boolean;
+}>;
 
 /** Provided only while no admission is delivered for the route. Display and copy only. */
 export const ListingConflictText = createContext<ListingConflictTextValue | undefined>(undefined);

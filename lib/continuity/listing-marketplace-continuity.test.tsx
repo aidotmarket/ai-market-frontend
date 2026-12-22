@@ -34,6 +34,7 @@ import {
   LISTING_RETURN_LISTING_HEADER,
   LISTING_REVOKED_FLOWS,
   LISTING_WRITER_JOURNAL,
+  recordListingFlowRevoked,
 } from './listing-password-auth';
 import {
   LISTING_CHECKPOINT_ABANDON_PATH,
@@ -716,7 +717,7 @@ function createServerHarness() {
   let uuidCounter = 0;
   const createdContinuities: MarketplaceListingContinuity[] = [];
 
-  function makeDocumentContinuity(storage: Storage = sessionStorage) {
+  function makeDocumentContinuity(storage: Storage = sessionStorage, clockBounds = DEFAULT_LISTING_CLOCK_BOUNDS) {
     const doc = document.implementation.createHTMLDocument();
     const reload = vi.fn();
     const proxyLocation = Object.defineProperties({}, {
@@ -746,7 +747,7 @@ function createServerHarness() {
       deployment: {
         marketplaceOrigin: marketOrigin,
         apiOrigin,
-        clock: DEFAULT_LISTING_CLOCK_BOUNDS,
+        clock: clockBounds,
       },
       originDocument: document,
     });
@@ -3843,6 +3844,183 @@ describe('listing-marketplace-continuity return adapter, document owner and flag
       expect(writesSince(fresh, freshStart)).toHaveLength(0);
       view.unmount();
       fresh.disposeAll();
+    });
+
+    type HeldLoss =
+      | 'raised server floor' | 'denied restore' | 'network failure on restore' | 'revoked visit' | 'changed journal'
+      | 'changed fence' | 'same-revision replacement seal' | 'changed envelope' | 'account change' | 'hidden document'
+      | 'restored from the back/forward cache' | 'clock cutoff' | 'sample expiry' | 'lost during the clipboard write';
+    const shortSample = { ...DEFAULT_LISTING_CLOCK_BOUNDS, maxSampleAgeMs: 20_000 };
+
+    /** A divergent bound tab reloaded with its own text held read-only, visible with its copy action. */
+    async function heldConflictVisible(server: ReturnType<typeof createServerHarness>, key: string, bounds = DEFAULT_LISTING_CLOCK_BOUNDS) {
+      const conflict = await boundConflict(server, key, 'ahead');
+      conflict.clone.continuity.dispose();
+      conflict.view.unmount();
+      conflict.orig.continuity.dispose();
+      advanceAuthSessionOwner(false);
+      const orig = server.makeDocumentContinuity(sessionStorage, bounds);
+      const view = render(renderMarketplaceSurface(orig.continuity, `${key}-reload`));
+      await waitFor(() => expect(currentQuestion()).toBe(conflict.own));
+      expect(screen.getByText(copy.writerConflictReloadedSignedIn)).toBeTruthy();
+      return { ...conflict, orig, view, button: screen.getByRole<HTMLButtonElement>('button', { name: copy.copyOwnQuestion }) };
+    }
+
+    const heldGone = async (continuity: MarketplaceListingContinuity, own: string) => {
+      await waitFor(() => expect(screen.queryByText(copy.writerConflictReloadedSignedIn)).toBeNull());
+      expect(screen.queryByRole('button', { name: copy.copyOwnQuestion })).toBeNull();
+      expect(screen.queryByText(copy.ownQuestionCopied)).toBeNull();
+      expect(screen.queryByText(copy.ownQuestionSelected)).toBeNull();
+      expect(currentQuestion()).not.toBe(own);
+      expect(continuity.returnAdapter.conflictText?.current()).toBeUndefined();
+    };
+
+    it.each<HeldLoss>([
+      'raised server floor', 'denied restore', 'network failure on restore', 'revoked visit', 'changed journal',
+      'changed fence', 'same-revision replacement seal', 'changed envelope', 'account change', 'hidden document',
+      'restored from the back/forward cache', 'clock cutoff', 'sample expiry', 'lost during the clipboard write',
+    ])('withdraws held conflict text and its copy action at once on %s, and a copy click copies nothing', async loss => {
+      const server = createServerHarness();
+      server.setHandoff({ accountId: buyerA, method: 'password' });
+      const { orig, view, own, base, button } = await heldConflictVisible(server, `held-${loss.replace(/\W+/g, '-')}`,
+        loss === 'sample expiry' ? shortSample : DEFAULT_LISTING_CLOCK_BOUNDS);
+      const field = screen.getByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' });
+      const start = server.calls.length;
+      const writeText = vi.fn(async (_text: string) => {
+        if (loss === 'lost during the clipboard write') {
+          sessionStorage.setItem(LISTING_RETURN_JOURNAL, `${sessionStorage.getItem(LISTING_RETURN_JOURNAL)} `);
+          throw new DOMException('Denied', 'NotAllowedError');
+        }
+      });
+      const restoreClipboard = stubClipboard(writeText);
+      const focusReconcile = async () => {
+        await act(async () => { window.dispatchEvent(new FocusEvent('focus')); });
+        await settle();
+      };
+      const writerJournal = () => JSON.parse(sessionStorage.getItem(LISTING_WRITER_JOURNAL)!) as Journal;
+      let restoreVisibility: (() => void) | undefined;
+      let afterLoss: (() => Promise<void>) | undefined;
+
+      switch (loss) {
+        case 'raised server floor':
+          server.setMinimumRevision(base + 3);
+          await focusReconcile();
+          break;
+        case 'denied restore':
+          server.injectFailure(LISTING_RETURN_RESTORE_PATH, 403);
+          await focusReconcile();
+          break;
+        case 'network failure on restore':
+          server.injectFailure(LISTING_RETURN_RESTORE_PATH, 'network');
+          await focusReconcile();
+          break;
+        case 'revoked visit':
+          recordListingFlowRevoked(sessionStorage, { flowId, visitId });
+          break;
+        case 'changed journal':
+          sessionStorage.setItem(LISTING_RETURN_JOURNAL, `${sessionStorage.getItem(LISTING_RETURN_JOURNAL)} `);
+          break;
+        case 'changed fence':
+          sessionStorage.setItem(LISTING_TAB_FENCE, `${sessionStorage.getItem(LISTING_TAB_FENCE)} `);
+          break;
+        case 'same-revision replacement seal': {
+          const journal = writerJournal();
+          sessionStorage.setItem(LISTING_WRITER_JOURNAL, JSON.stringify({
+            ...journal, unsentSeal: { revision: journal.unsentSeal!.revision, sealId: '01234567-abcd-4abc-8abc-fffffffffff1' },
+          }));
+          break;
+        }
+        case 'changed envelope':
+          sessionStorage.setItem(slot, `${sessionStorage.getItem(slot)} `);
+          break;
+        case 'account change':
+          await act(async () => { setAuth(buyerB, true); });
+          break;
+        case 'hidden document': {
+          const original = Object.getOwnPropertyDescriptor(Document.prototype, 'visibilityState');
+          Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
+          restoreVisibility = () => { delete (document as { visibilityState?: unknown }).visibilityState; void original; };
+          await act(async () => {
+            orig.doc.dispatchEvent(new Event('visibilitychange'));
+            document.dispatchEvent(new Event('visibilitychange'));
+          });
+          break;
+        }
+        case 'restored from the back/forward cache': {
+          // Hold the fresh reauthorization the restored document starts, to observe the state before it answers.
+          let releaseRestore!: () => void;
+          server.injectFailure(LISTING_RETURN_RESTORE_PATH, async execute => {
+            await new Promise<void>(resolve => { releaseRestore = resolve; });
+            return await execute();
+          });
+          await act(async () => {
+            const persistedShow = new Event('pageshow') as PageTransitionEvent;
+            Object.defineProperty(persistedShow, 'persisted', { value: true });
+            orig.win.dispatchEvent(persistedShow);
+          });
+          afterLoss = async () => {
+            const restoresBefore = server.calls.filter(c => c.path === LISTING_RETURN_RESTORE_PATH).length;
+            await act(async () => { releaseRestore(); });
+            await settle();
+            // Only a fresh, successful server reauthorization holds the text again.
+            await waitFor(() => expect(currentQuestion()).toBe(own));
+            expect(server.calls.filter(c => c.path === LISTING_RETURN_RESTORE_PATH).length).toBeGreaterThanOrEqual(restoresBefore);
+          };
+          break;
+        }
+        case 'clock cutoff':
+          server.advanceTime(60_000);
+          break;
+        case 'sample expiry':
+          // Inside the grant window, past the qualified sample's age bound.
+          server.advanceTime(20_000);
+          break;
+        case 'lost during the clipboard write':
+          break;
+      }
+
+      // A click on the copy action (if it is still there) copies nothing, selects nothing and withdraws the text.
+      if (button.isConnected) await act(async () => { fireEvent.click(button); });
+      if (loss !== 'lost during the clipboard write') expect(writeText).not.toHaveBeenCalled();
+      expect(document.activeElement === field && field.selectionEnd > field.selectionStart).toBe(false);
+      await heldGone(orig.continuity, own);
+      expect(writesSince(server, start)).toHaveLength(0);
+      restoreClipboard();
+      restoreVisibility?.();
+      await afterLoss?.();
+
+      if (loss === 'network failure on restore') {
+        // The failure was temporary: the next successful reconcile shows the text and copy action again.
+        await focusReconcile();
+        await waitFor(() => expect(currentQuestion()).toBe(own));
+        expect(screen.getByText(copy.writerConflictReloadedSignedIn)).toBeTruthy();
+        const again = vi.fn(async (_text: string) => undefined);
+        const restoreAgain = stubClipboard(again);
+        await act(async () => { fireEvent.click(screen.getByRole('button', { name: copy.copyOwnQuestion })); });
+        expect(again).toHaveBeenCalledExactlyOnceWith(own);
+        restoreAgain();
+      }
+      view.unmount();
+      server.disposeAll();
+    });
+
+    it('arms held conflict text expiry at the qualified clock upper cutoff, not at a raw wall delay', async () => {
+      const server = createServerHarness();
+      server.setHandoff({ accountId: buyerA, method: 'password' });
+      const delays: number[] = [];
+      const realSetTimeout = globalThis.setTimeout;
+      const spy = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((handler: () => void, delay?: number, ...rest: unknown[]) => {
+        const stack = new Error().stack ?? '';
+        if (/HeldConflict|holdConflictText/.test(stack) && typeof delay === 'number') delays.push(delay);
+        return realSetTimeout(handler, delay, ...rest);
+      }) as typeof setTimeout);
+      const { view } = await heldConflictVisible(server, 'held-upper-cutoff', shortSample);
+      spy.mockRestore();
+      // The grant has ~59 s left; the qualified sample only ~20 s. The held text must not outlive the sample.
+      expect(delays.length).toBeGreaterThanOrEqual(1);
+      expect(Math.max(...delays)).toBeLessThanOrEqual(shortSample.maxSampleAgeMs);
+      view.unmount();
+      server.disposeAll();
     });
 
     const returnJournal = () => JSON.parse(sessionStorage.getItem(LISTING_RETURN_JOURNAL)!) as {

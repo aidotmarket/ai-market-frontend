@@ -14,7 +14,7 @@ import {
 import { validateListingRedirect } from '@/lib/redirect';
 import { authSessionIdentity, useAuthStore } from '@/store/auth';
 import { openCheckpoint, readRestoreCredential, scopeMatches } from './checkpoint';
-import type { ListingAdmission, ListingReturnIntent, ListingScope } from './listing';
+import type { ListingAdmission, ListingConflictTextValue, ListingReturnIntent, ListingScope } from './listing';
 import type { ListingAdmissionProvider, ListingAnonymousCheckpointWriter } from './listing-admission';
 import { LISTING_TAB_FENCE, readListingDiscovery } from './listing-admission-discovery';
 import { canonicalUUID, httpsOrigin, validListingReturnOperation } from './listing-admission-http';
@@ -129,20 +129,32 @@ type WriterRecord = Readonly<{
   conflict?: ConflictRecord;
 }>;
 
-/**
- * This tab's own sealed question after a reload in a writer conflict, when the seal is ahead of the server's
- * accepted edit. It was opened under the server-issued grant (authority and expiry) above every revision floor
- * and is the journal's own conflicted seal. Display and copy only: it is never written anywhere.
- */
-type HeldConflictText = Readonly<{
-  scope: Pick<ListingScope, 'flowId' | 'visitId'>;
-  listingId: string;
-  destination: string;
-  accountId: string;
+/** Everything a bound view in this document is authorized under; re-checked on every read. */
+type BoundAuthority = Readonly<{
   owner: number;
+  accountId: string;
+  scope: ListingScope;
+  fenceRaw: string;
+  journalRaw: string;
+  attemptId: string;
+  credential: string;
   startedAt: number;
   expiresAt: number;
+}>;
+
+/**
+ * This tab's own sealed question after a reload in a writer conflict. It was opened under the server-issued grant
+ * (authority and expiry) above every revision floor and is the journal's own conflicted seal. It stays bound to the
+ * exact authority it was opened under, the sealed envelope bytes and the seal identity, all re-checked on every
+ * read and before every copy. Display and copy only: it is never written anywhere.
+ */
+type HeldConflictText = Readonly<{
+  authority: BoundAuthority;
+  listingId: string;
+  destination: string;
   revision: number;
+  sealId: string;
+  envelopeRaw: string;
   question: string;
 }>;
 
@@ -499,7 +511,9 @@ export function createMarketplaceListingContinuity(
   const notifyConflict = () => conflictListeners.forEach(listener => listener());
   const conflictTextListeners = new Set<() => void>();
   const notifyConflictText = () => conflictTextListeners.forEach(listener => listener());
-  let heldConflict: HeldConflictText | undefined;
+  let heldConflict: { held: HeldConflictText; value: ListingConflictTextValue } | undefined;
+  /** Incremented by every reconcile; only the newest one may keep held conflict text. */
+  let reconcileGeneration = 0;
   let heldConflictTimer: ReturnType<typeof setTimeout> | undefined;
 
   function enqueueFlowOperation<T>(flowId: string, work: () => Promise<T>): Promise<T> {
@@ -1457,39 +1471,72 @@ export function createMarketplaceListingContinuity(
   }
 
   /**
-   * Replaces the read-only conflict text. Grants no authority: it is a plain string for display and copying,
-   * withdrawn with the bound session (owner change, sign-out, revocation, hidden page, dispose) and at expiry.
+   * Replaces the read-only conflict text. It grants no authority: a plain string for display and copying, withdrawn
+   * (text and copy action together) whenever its authority no longer holds, on any failed, refused or superseded
+   * reauthorization, with the bound session, and at the qualified clock's upper cutoff.
    */
   function holdConflictText(next: HeldConflictText | undefined) {
-    if (heldConflict === next || (heldConflict && next && JSON.stringify(heldConflict) === JSON.stringify(next))) return;
+    if (heldConflict?.held === next) return;
     clearTimeout(heldConflictTimer);
     heldConflictTimer = undefined;
-    heldConflict = next;
-    if (next) {
-      const now = clock.now();
-      if (now !== undefined) {
-        heldConflictTimer = setTimeout(() => {
-          heldConflictTimer = undefined;
-          notifyConflictText();
-        }, Math.max(0, next.expiresAt - now));
-      }
-    }
+    heldConflict = next && { held: next, value: Object.freeze({
+      listingId: next.listingId,
+      destination: next.destination,
+      question: next.question,
+      // Called by the copy handler immediately before writing to the clipboard and before selecting the field.
+      stillCurrent: () => heldConflict?.held === next && heldConflictAuthorized(next) ? true : (withdrawHeld(next), false),
+    }) };
+    if (next) scheduleHeldConflictExpiry(next);
     notifyConflictText();
   }
 
-  /** The held conflict text while the same owner, account, route, unexpired grant and conflicted seal still hold. */
-  function currentConflictText(): HeldConflictText | undefined {
-    const held = heldConflict;
-    if (!held || disposed || !capable || !win || !isListingPasswordReturnEnabled()) return;
-    const auth = useAuthStore.getState();
-    if (authSessionOwner() !== held.owner || !auth.hydrated || !auth.isAuthenticated
-      || authSessionIdentity(auth) !== held.accountId || win.location.pathname !== held.destination
-      || scopeIsRevoked(held.scope)) return;
-    const now = clock.now();
-    if (now === undefined || now < held.startedAt || now >= held.expiresAt) return;
-    const state = readWriterState(held.scope.flowId);
-    if (!state?.conflict || state.unsentSeal?.revision !== held.revision) return;
-    return held;
+  function withdrawHeld(held: HeldConflictText) {
+    if (heldConflict?.held === held) holdConflictText(undefined);
+  }
+
+  /** Same discipline as ordinary bound admission: arm at the clock's upper cutoff, never at a raw wall delay. */
+  function scheduleHeldConflictExpiry(held: HeldConflictText) {
+    clearTimeout(heldConflictTimer);
+    heldConflictTimer = undefined;
+    const delay = clock.upperCutoffDelay(held.authority.expiresAt);
+    if (delay <= 0) {
+      queueMicrotask(() => withdrawHeld(held));
+      return;
+    }
+    heldConflictTimer = setTimeout(() => {
+      heldConflictTimer = undefined;
+      const now = clock.now();
+      if (heldConflict?.held !== held) return;
+      if (now === undefined || now >= held.authority.expiresAt || clock.remaining() <= 0 || !heldConflictAuthorized(held)) {
+        withdrawHeld(held);
+        return;
+      }
+      scheduleHeldConflictExpiry(held);
+    }, delay);
+  }
+
+  /**
+   * The held text is current only under the shared bound authority, on its destination, while the writer journal
+   * still records this exact conflicted seal (revision and seal ID) and the sealed envelope is byte-for-byte the one
+   * the text was opened from.
+   */
+  function heldConflictAuthorized(held: HeldConflictText): boolean {
+    if (!win || !boundAuthorityHolds(held.authority) || win.location.pathname !== held.destination) return false;
+    const state = readWriterState(held.authority.scope.flowId);
+    if (!state?.conflict || state.unsentSeal?.revision !== held.revision || state.unsentSeal.sealId !== held.sealId) return false;
+    try {
+      return win.sessionStorage.getItem(`ai-market:continuity:${held.authority.scope.flowId}`) === held.envelopeRaw;
+    } catch {
+      return false;
+    }
+  }
+
+  function currentConflictText() {
+    const current = heldConflict;
+    if (!current) return;
+    if (heldConflictAuthorized(current.held)) return current.value;
+    // Read during render: withdraw right after, so every subscriber drops the text and its copy action together.
+    queueMicrotask(() => withdrawHeld(current.held));
   }
 
   function scopeIsRevoked(scope: Pick<ListingScope, 'flowId' | 'visitId'>): boolean {
@@ -1633,33 +1680,52 @@ export function createMarketplaceListingContinuity(
     },
   });
 
-  function boundSessionStillCurrent(session: ActiveBoundSession): boolean {
+  /**
+   * The one authority check for anything bound shown in this document: an ordinary bound admission and held
+   * conflict text both pass through it on every read. Document, visibility, origin, owner, account, revocation,
+   * server-clock window, tab fence, return journal and attempt, and the restore credential must all still match.
+   */
+  function boundAuthorityHolds(authority: BoundAuthority): boolean {
     if (disposed || !capable || !isListingPasswordReturnEnabled() || !win || win.document !== document
       || document.visibilityState !== 'visible' || win.location.origin !== deployment.marketplaceOrigin
       || admissionProvider.requiresFreshDocument?.() === true || !authSessionOwnerSignalAvailable()
-      || authSessionOwner() !== session.authOwner || scopeIsRevoked(session.scope)) return false;
+      || authSessionOwner() !== authority.owner || scopeIsRevoked(authority.scope)) return false;
 
     const auth = useAuthStore.getState();
     if (!auth.hydrated || auth.isLoading || !auth.isAuthenticated || auth.pendingTwoFactor
-      || authSessionIdentity(auth) !== session.accountId || !auth.user?.email_verified_at || !auth.token) return false;
+      || authSessionIdentity(auth) !== authority.accountId || !auth.user?.email_verified_at || !auth.token) return false;
     const tokenClaims = accessTokenSessionClaims(auth.token);
-    if (tokenClaims?.sub !== undefined && tokenClaims.sub !== session.accountId) return false;
+    if (tokenClaims?.sub !== undefined && tokenClaims.sub !== authority.accountId) return false;
 
     const now = clock.now();
-    if (now === undefined || now < session.grant.startedAt || now >= session.grant.expiresAt) return false;
+    if (now === undefined || now < authority.startedAt || now >= authority.expiresAt) return false;
 
     try {
-      if (win.sessionStorage.getItem(LISTING_TAB_FENCE) !== session.fenceRaw) return false;
-      const discovery = readListingDiscovery(session.fenceRaw);
-      if (!discovery || !scopeMatches(discovery.scope, session.scope)) return false;
+      if (win.sessionStorage.getItem(LISTING_TAB_FENCE) !== authority.fenceRaw) return false;
+      const discovery = readListingDiscovery(authority.fenceRaw);
+      if (!discovery || !scopeMatches(discovery.scope, authority.scope)) return false;
       const loaded = loadListingReturnJournal(win.sessionStorage, discovery, true);
-      if (loaded.status !== 'found' || loaded.raw !== session.journalRaw || loaded.record.phase !== 'prepared'
-        || loaded.record.receipt.attemptId !== session.attemptId) return false;
-      const credential = readRestoreCredential(win.sessionStorage, session.scope);
-      return credential.status === 'found' && credential.credential === session.credential;
+      if (loaded.status !== 'found' || loaded.raw !== authority.journalRaw || loaded.record.phase !== 'prepared'
+        || loaded.record.receipt.attemptId !== authority.attemptId) return false;
+      const credential = readRestoreCredential(win.sessionStorage, authority.scope);
+      return credential.status === 'found' && credential.credential === authority.credential;
     } catch {
       return false;
     }
+  }
+
+  function boundSessionStillCurrent(session: ActiveBoundSession): boolean {
+    return boundAuthorityHolds({
+      owner: session.authOwner,
+      accountId: session.accountId,
+      scope: session.scope,
+      fenceRaw: session.fenceRaw,
+      journalRaw: session.journalRaw,
+      attemptId: session.attemptId,
+      credential: session.credential,
+      startedAt: session.grant.startedAt,
+      expiresAt: session.grant.expiresAt,
+    });
   }
 
   function readLocalBoundRevision(session: ActiveBoundSession, allowFallbackTime = false): number | undefined {
@@ -2137,6 +2203,46 @@ export function createMarketplaceListingContinuity(
       return false;
     },
     async reconcile(origin, signal) {
+      const generation = ++reconcileGeneration;
+      let reheld = false;
+      try {
+        return await reconcileOnce(origin, signal, () => { reheld = true; });
+      } finally {
+        // A failed, refused or superseded reauthorization withdraws held text and its copy action at once. Only the
+        // newest reconcile decides; a later successful one holds the text again.
+        if (generation === reconcileGeneration && !reheld) holdConflictText(undefined);
+        notifyConflictText();
+      }
+    },
+    conflictText: {
+      current: currentConflictText,
+      subscribe(listener) {
+        conflictTextListeners.add(listener);
+        return () => { conflictTextListeners.delete(listener); };
+      },
+    },
+    isCurrent(completion, origin) {
+      if (!activeBound || completion.admission !== activeBound.admission
+        || completion.id !== activeBound.attemptId || completion.accountId !== activeBound.accountId
+        || !win || origin.document !== expectedOriginDocument || win.location.pathname !== origin.pathname
+        || isForbiddenReconcileRoute(origin.pathname)) return false;
+      const { destination } = completion.intent.scope;
+      const allowedRoute = origin.pathname === destination || isAuthLandingPath(origin.pathname)
+        || (origin.pathname === '/register' && exactListingAuthRedirect(win.location, destination));
+      return allowedRoute && boundSessionStillCurrent(activeBound);
+    },
+    subscribe(invalidate) {
+      adapterListeners.add(invalidate);
+      return () => { adapterListeners.delete(invalidate); };
+    },
+  };
+
+  async function reconcileOnce(
+    origin: Parameters<ListingReturnAdapter['reconcile']>[0],
+    signal: AbortSignal,
+    markHeld: () => void,
+  ): ReturnType<ListingReturnAdapter['reconcile']> {
+    {
       if (signal.aborted || disposed || !capable || !isListingPasswordReturnEnabled() || !win
         || origin.document !== expectedOriginDocument || win.document !== document
         || document.visibilityState !== 'visible' || win.location.origin !== deployment.marketplaceOrigin
@@ -2311,29 +2417,48 @@ export function createMarketplaceListingContinuity(
           } catch {
             return;
           }
+          let envelopeRaw: string | null;
+          try {
+            envelopeRaw = win.sessionStorage.getItem(`ai-market:continuity:${journal.scope.flowId}`);
+          } catch {
+            return;
+          }
           const reopened = openCheckpoint({
             scope: journal.scope,
             storage: win.sessionStorage,
             authorization: () => restored.grant,
             authorizationTime: () => clock.now(),
           }, 'restore', credential, restored.key);
-          if (reopened.status !== 'ready') return;
+          if (reopened.status !== 'ready' || envelopeRaw === null) return;
           const read = reopened.checkpoint.read();
           reopened.checkpoint.release();
           if (read.status !== 'active' || read.snapshot.kind !== 'listing' || read.snapshot.accountId !== accountId
             || read.snapshot.revision !== sealed.revision || !read.snapshot.draft.question.trim()
+            || win.sessionStorage.getItem(`ai-market:continuity:${journal.scope.flowId}`) !== envelopeRaw
             || !stillSameContext()) return;
-          holdConflictText(Object.freeze({
-            scope: Object.freeze({ flowId: journal.scope.flowId, visitId: journal.scope.visitId }),
+          const held: HeldConflictText = Object.freeze({
+            authority: Object.freeze({
+              owner: observedOwner,
+              accountId,
+              scope: journal.scope,
+              fenceRaw,
+              journalRaw: loaded.raw,
+              attemptId: selection.attemptId,
+              credential,
+              startedAt: restored.grant.startedAt,
+              expiresAt: restored.grant.expiresAt,
+            }),
             listingId: journal.scope.resourceId,
             destination: journal.scope.destination,
-            accountId,
-            owner: observedOwner,
-            startedAt: restored.grant.startedAt,
-            expiresAt: restored.grant.expiresAt,
             revision: sealed.revision,
+            sealId: conflicted.unsentSeal.sealId,
+            envelopeRaw,
             question: read.snapshot.draft.question,
-          }));
+          });
+          // Admitted only through the same validator every later read and copy uses.
+          if (!heldConflictAuthorized(held)) return;
+          holdConflictText(held);
+          markHeld();
         };
         if (checked.snapshot.accountId === null) {
           if ((entryState !== undefined && entryState.readbackRevision !== undefined)
@@ -2493,32 +2618,9 @@ export function createMarketplaceListingContinuity(
         } satisfies Completion;
       } finally {
         if (activeRequest === requestController) activeRequest = undefined;
-        // Every reconcile re-checks held conflict text (owner, account, route, expiry and seal).
-        notifyConflictText();
       }
-    },
-    conflictText: {
-      current: currentConflictText,
-      subscribe(listener) {
-        conflictTextListeners.add(listener);
-        return () => { conflictTextListeners.delete(listener); };
-      },
-    },
-    isCurrent(completion, origin) {
-      if (!activeBound || completion.admission !== activeBound.admission
-        || completion.id !== activeBound.attemptId || completion.accountId !== activeBound.accountId
-        || !win || origin.document !== expectedOriginDocument || win.location.pathname !== origin.pathname
-        || isForbiddenReconcileRoute(origin.pathname)) return false;
-      const { destination } = completion.intent.scope;
-      const allowedRoute = origin.pathname === destination || isAuthLandingPath(origin.pathname)
-        || (origin.pathname === '/register' && exactListingAuthRedirect(win.location, destination));
-      return allowedRoute && boundSessionStillCurrent(activeBound);
-    },
-    subscribe(invalidate) {
-      adapterListeners.add(invalidate);
-      return () => { adapterListeners.delete(invalidate); };
-    },
-  };
+    }
+  }
 
   const stopSignals = installAuthSessionOwnerSignals(notifyAll);
   const stopOwner = subscribeAuthSessionOwner((change, attempt) => {

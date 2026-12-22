@@ -140,6 +140,8 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
     discardRestored: () => void;
     canStageSeller: (question: string) => boolean;
     sendSeller: (copy: ListingQuestionResources, expectedText: string, ordinal?: number) => void;
+    /** Re-checks the admission this view shows; a lost authority withdraws the view. */
+    stillCurrent: () => boolean;
   }>(null);
 
   useLayoutEffect(() => {
@@ -559,6 +561,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
         publish();
       },
       sendSeller: (copy, expectedText, ordinal) => void sendSeller(copy, expectedText, ordinal),
+      stillCurrent: () => revalidate(),
       ask: questionLocale => void ask(questionLocale),
       retry: (interrupt) => {
         if (!unsaved) return;
@@ -616,14 +619,27 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
   const showWriterConflict = writerConflict && (snapshot !== null || Boolean(expired && question));
   const copyResult = copied?.text === question ? copied.result : undefined;
   // Copies only the text this tab shows in its question field. A refused clipboard selects it for the reader.
+  // Authority is checked again right before the clipboard write and right before selecting the field: when it is
+  // gone nothing is copied or selected, and the text and this action are withdrawn.
+  const heldSource = heldQuestion !== undefined ? held : undefined;
+  const shownAdmission = snapshot ? admission : null;
+  const copyAuthorized = (text: string) => {
+    if (heldSource) return heldSource.stillCurrent() && heldSource.question === text;
+    if (shownAdmission) {
+      const current = controls.current;
+      return Boolean(current && current.admission === shownAdmission && current.stillCurrent());
+    }
+    return Boolean(expired && visible && draft === text);
+  };
   const copyOwnQuestion = async () => {
     const text = question;
-    if (!text.trim()) return;
+    if (!text.trim() || !copyAuthorized(text)) return;
     try {
       if (!navigator.clipboard?.writeText) throw new Error('Clipboard unavailable');
       await navigator.clipboard.writeText(text);
       setCopied({ text, result: 'copied' });
     } catch {
+      if (!copyAuthorized(text)) return;
       const field = questionField.current;
       if (field && field.value === text) {
         field.focus();
