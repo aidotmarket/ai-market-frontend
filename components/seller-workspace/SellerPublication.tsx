@@ -82,7 +82,7 @@ export default function SellerPublication({approval,firstPublicationPrice,active
   useEffect(() => {
     if (amendment && localState?.publication) publishedCallback.current?.(localState.publication);
   }, [amendment, localState]);
-  useEffect(()=>()=>{action.current?.abort();action.current=null;setBusy(false);},[sessionIdentity]);
+  useEffect(()=>()=>{action.current?.abort();action.current=null;setBusy(false);setTermsRefusal(null);},[sessionIdentity]);
   useEffect(()=>{if (!active) {action.current?.abort();action.current=null;setBusy(false);}},[active]);
   async function publish() {
     if (!stock.ready || !active || !rendered || !state?.publication_available || state.publication || priceBlocked || stale || licenceRefusal || action.current || !preparationReady ||
@@ -98,19 +98,23 @@ export default function SellerPublication({approval,firstPublicationPrice,active
         } catch { /* Reuse the in-memory key while this view is mounted. */ }
       }
     }
-    setBusy(true);setPublicationUnresolved(true);setError('');setPriceError(undefined);setAuthError(null);setTermsRefusal(null);
+    // An earlier attempt that may still commit keeps the publication unresolved through a Terms refusal.
+    const unresolvedBefore=publicationUnresolved;
+    // A Terms notice stays mounted, its retry disabled, until this attempt settles, so focus is kept.
+    setBusy(true);setPublicationUnresolved(true);setError('');setPriceError(undefined);setAuthError(null);
     try {
       const publication=await publishListing(approval,identity.current,request.signal,signedPreparation?.id);
-      if (!request.signal.aborted) {const saved={publication_available:state.publication_available,publication};setState(saved);flow?.published(saved);notifyCapabilitiesChanged();}
+      if (!request.signal.aborted) {setTermsRefusal(null);const saved={publication_available:state.publication_available,publication};setState(saved);flow?.published(saved);notifyCapabilitiesChanged();}
     } catch (failure) {
       if (request.signal.aborted) return;
       const termsFailure=sellerTermsRefusal(failure);
       if (termsFailure) {
-        // The Terms check runs before any publication write: the approved review stays saved and unpublished.
-        setPublicationUnresolved(false);
+        // The Terms check runs before any publication write: this attempt published nothing.
+        if (!unresolvedBefore) setPublicationUnresolved(false);
         setTermsRefusal({kind:termsFailure,returnPath:flow?WORKSPACE_PUBLISH_RETURN:currentSellerTermsReturnPath()});
         return;
       }
+      setTermsRefusal(null);
       setAuthError(nativeAuthError(failure));
       if (amendment && sampleAmendmentErrorCode(failure) === "sample_amendment_disabled") onDisabled?.();
       const refusal=amendment ? sampleAmendmentLicenceRefusal(failure) : undefined;

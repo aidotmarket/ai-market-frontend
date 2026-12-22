@@ -31,7 +31,7 @@ import Link from 'next/link';
 import {sessionLifecycle} from '@/api/connector-seller-settings';
 import {useAuthStore} from '@/store/auth';
 import SellerTermsRefusalNotice from '@/components/legal/SellerTermsRefusalNotice';
-import {SELLER_TERMS_COPY,sellerTermsRefusal,stashForTermsReturn,takeTermsReturnStash,type SellerTermsRefusal} from '@/lib/seller-terms-refusal';
+import {discardTermsReturnStash,SELLER_TERMS_COPY,sellerTermsRefusal,stashForTermsReturn,takeTermsReturnStash,type SellerTermsRefusal} from '@/lib/seller-terms-refusal';
 
 const CATEGORIES = ['Finance', 'Healthcare', 'Technology', 'Real Estate', 'Government', 'Marketing'];
 const FORMATS = ['csv', 'tsv', 'jsonl', 'parquet', 'json', 'xlsx', 'other'];
@@ -39,6 +39,12 @@ const COMPLIANCE_FRAMEWORKS = ['GDPR', 'HIPAA', 'CCPA', 'SOC2', 'ISO27001'];
 // The licence choice is sent only with Publish, so it survives the Terms round trip here.
 const termsLicenceKey = (account: string, id: string) => `seller-terms-licence:${account}:${id}`;
 const editableFields = ({ status: _status, ...fields }: EditData) => JSON.stringify(fields);
+// The same rule admits a licence choice from the server and one kept for the Terms return.
+const restorableLicence = (value: unknown, licensesEnabled: boolean): LicenseSelection | undefined => {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const selection = value as LicenseSelection;
+  return licensesEnabled || hasEvaluationOnlySelection(selection) ? selection : undefined;
+};
 
 interface EditData {
   title: string;
@@ -159,11 +165,10 @@ export default function EditListingPage() {
       const licensesEnabled = capabilities?.listing_licenses === true;
       setListingLicensesEnabled(licensesEnabled);
       setEvaluationOnlyEnabled(evaluationOnlyLicenceEnabled(capabilities));
-      if (l.license_selection && (licensesEnabled || hasEvaluationOnlySelection(l.license_selection))) setLicenceEdit({account,id,selection:l.license_selection});
-      const stashedLicence = account ? takeTermsReturnStash(termsLicenceKey(account, id)) as LicenseSelection | undefined : undefined;
-      if (stashedLicence && typeof stashedLicence === 'object' && (licensesEnabled || hasEvaluationOnlySelection(stashedLicence))) {
-        setLicenceEdit({account,id,selection:stashedLicence});
-      }
+      const savedLicence = restorableLicence(l.license_selection, licensesEnabled);
+      if (savedLicence) setLicenceEdit({account,id,selection:savedLicence});
+      const stashedLicence = account ? restorableLicence(takeTermsReturnStash(termsLicenceKey(account, id)), licensesEnabled) : undefined;
+      if (stashedLicence) setLicenceEdit({account,id,selection:stashedLicence});
       setListingSlug(typeof l.slug === 'string' ? l.slug : undefined);
       setHasStoredFormat(Boolean(l.data_format));
       const storedPrice = l.pricing?.price ?? l.price ?? (floorEnabled ? undefined : 10);
@@ -311,13 +316,17 @@ export default function EditListingPage() {
   };
 
   const handlePublish = async () => {
-    if (savePriceBeforePublish || !licenceStock.ready) return;
+    // Publish is hidden while the gateway source is being changed; the Terms retry must not bypass that.
+    if (!canPublish || savePriceBeforePublish || !licenceStock.ready) return;
     setActionError(null);
     setSaving(true);
-    setPublishError(null); setPublishBlockers([]); setTermsRefusal(null);
+    // A Terms notice stays mounted, its retry disabled, until this attempt settles, so focus is kept.
+    setPublishError(null); setPublishBlockers([]);
     try {
       if (listingLicensesEnabled) await publishListing(id, await withLegalIdentityVersion(licenseSelection));
       else await publishListing(id);
+      setTermsRefusal(null);
+      if (account) discardTermsReturnStash(termsLicenceKey(account, id));
       toast('Listing published', 'success');
       notifyCapabilitiesChanged();
       setData((prev) => ({ ...prev, status: 'published' }));
@@ -332,6 +341,7 @@ export default function EditListingPage() {
         setTermsRefusal(termsFailure);
         return;
       }
+      setTermsRefusal(null);
       const code = gatewayErrorCode(err);
       const identityFailure = listingLicensesEnabled ? legalIdentityFailure(err) : 'other';
       const priceRefusal = publicPriceRefusal(err, priceCopy);
@@ -610,7 +620,11 @@ export default function EditListingPage() {
 
       <ListingDocumentsEditor listingId={id}/>
 
-      {(listingLicensesEnabled || hasEvaluationOnlySelection(licenseSelection)) && <SellerLicenseSelection key={JSON.stringify([account,id])} value={licenseSelection} onChange={selection=>setLicenceEdit({account,id,selection})} disabled={saving} evaluationOnlyEnabled={evaluationOnlyEnabled} />}
+      {(listingLicensesEnabled || hasEvaluationOnlySelection(licenseSelection)) && <SellerLicenseSelection key={JSON.stringify([account,id])} value={licenseSelection} onChange={selection=>{
+        // A choice kept for the Terms return is stale once the seller changes it.
+        if (termsRefusal && account) discardTermsReturnStash(termsLicenceKey(account, id));
+        setLicenceEdit({account,id,selection});
+      }} disabled={saving} evaluationOnlyEnabled={evaluationOnlyEnabled} />}
 
       {data.status === 'draft' && <ListingGatewaySource listingId={id} onSourceDirty={onSourceDirty} onSourceSaved={onSourceSaved} />}
 
@@ -621,7 +635,7 @@ export default function EditListingPage() {
       {publishPriceReason && <p role="status" className="text-sm text-amber-900">{publishPriceReason}</p>}
       {termsRefusal && <SellerTermsRefusalNotice refusal={termsRefusal} returnPath={`/dashboard/listings/${encodeURIComponent(id)}/edit`}
         message={unsavedChanges ? (termsRefusal === 'acceptance_required' ? SELLER_TERMS_COPY.acceptanceRequiredUnsaved : SELLER_TERMS_COPY.checkUnavailableUnsaved) : undefined}
-        onRetry={() => void handlePublish()} retryDisabled={publishDisabled} className="rounded border border-red-300 p-3 text-red-700" />}
+        onRetry={() => void handlePublish()} retryDisabled={publishDisabled || !canPublish} className="rounded border border-red-300 p-3 text-red-700" />}
       {publishError && <div role="alert" className="rounded border border-red-300 p-3 text-red-700"><p>{publishError}</p>{publishBlockers.length > 0 && <ul className="list-disc pl-6">{publishBlockers.map((blocker, index) => <li key={`${blocker.code}-${blocker.file_id ?? index}`}>{blockerMessage(blocker, sourceFiles)}</li>)}</ul>}</div>}
       {canPublish && savedGateway && !savedGateway.identity_ack_at && <p className="rounded border border-amber-300 p-3 text-sm">Before this listing goes live: after purchase, buyers learn your door hostname and certificate. Use a neutral hostname. <Link href={`/dashboard/gateways/${encodeURIComponent(savedGateway.gateway_id)}`} className="text-indigo-700 underline">Review and acknowledge the gateway identity notice</Link>.</p>}
       <div className="flex items-center justify-between bg-white rounded-xl border border-gray-200 shadow-sm px-6 py-4">

@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import EditListingPage from './page';
 import { file, gateway } from '@/app/dashboard/gateways/fixtures';
@@ -320,4 +320,20 @@ it.each([
     expect(await screen.findByText('published')).toBeTruthy();
   }
   expect(toast).not.toHaveBeenCalledWith(expect.anything(), 'error');
+});
+
+it('does not retry a Terms check outage while the seller is changing the gateway file selection', async () => {
+  gatewayApi.getGatewayListingSource.mockResolvedValue({ type: 'gateway', gateway_id: gateway.gateway_id, file_ids: [file.file_id] });
+  listingApi.publishListing.mockRejectedValueOnce({ response: { status: 503, data: { detail: { code: 'TERMS_CHECK_UNAVAILABLE' } } } });
+  render(<EditListingPage />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Publish' }));
+  const alert = (await screen.findByText("We couldn't check your Terms acceptance. Your draft is saved. Try again.")).closest('[role="alert"]') as HTMLElement;
+  act(() => {
+    fireEvent.click(screen.getByText(file.display_name).closest('label')!.querySelector('input')!);
+  });
+  expect(screen.queryByRole('button', { name: 'Publish' })).toBeNull();
+  const retry = within(alert).getByRole('button', { name: 'Try again' }) as HTMLButtonElement;
+  expect(retry.disabled).toBe(true);
+  await act(async () => { fireEvent.click(retry); });
+  expect(listingApi.publishListing).toHaveBeenCalledTimes(1);
 });

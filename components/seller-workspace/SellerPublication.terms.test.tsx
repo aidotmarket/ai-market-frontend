@@ -9,6 +9,13 @@ vi.mock('@/api/sellerListingPublication',()=>api);
 const guided=vi.hoisted(()=>({flow:null as null|Record<string,unknown>}));
 vi.mock('./GuidedListingFlow',async original=>({...await original<typeof import('./GuidedListingFlow')>(),useListingFlow:()=>guided.flow}));
 vi.mock('@/components/listings/SellerAtAGlance',()=>({default:()=>null}));
+vi.mock('./SellerPreparation',async()=>{
+  const {useEffect}=await import('react');
+  return {default:({onLoaded,publicationBlocked}:{onLoaded:(loaded:boolean)=>void;publicationBlocked:boolean})=>{
+    useEffect(()=>onLoaded(true),[onLoaded]);
+    return <p data-testid="preparation">{publicationBlocked?'preparation blocked':'preparation open'}</p>;
+  }};
+});
 
 const approval={id:'approval',review_hash:'a',render_hash:'b'} as ApprovalReceipt;
 const publication={title:'Retail',slug:'retail',status:'published',is_listed:true};
@@ -86,4 +93,44 @@ it.each([
   if (existing) expect((await screen.findByRole('alert')).textContent).toContain(existing);
   expect(screen.queryByText(/Terms acceptance|Accept the current Terms/)).toBeNull();
   expect(screen.queryByRole('link',{name:'Review and accept Terms'})).toBeNull();
+});
+
+it('keeps the Terms notice and focus on its disabled retry while the retry runs',async()=>{
+  let settle:(value:unknown)=>void=()=>{};
+  api.publishListing.mockRejectedValueOnce(unavailable).mockReturnValueOnce(new Promise(resolve=>{settle=resolve;}));
+  render(<SellerPublication approval={approval} active rendered/>);
+  fireEvent.click(await screen.findByRole('button',{name:'Publish this listing'}));
+  const alert=(await screen.findByText(UNAVAILABLE_TEXT)).closest('[role="alert"]') as HTMLElement;
+  const retry=within(alert).getByRole('button',{name:'Try again'}) as HTMLButtonElement;
+  retry.focus();
+  fireEvent.click(retry);
+  await waitFor(()=>expect(api.publishListing).toHaveBeenCalledTimes(2));
+  expect(retry.isConnected).toBe(true);
+  expect(retry.disabled).toBe(true);
+  expect(document.activeElement).toBe(retry);
+  settle(publication);
+  await screen.findByText(/published and available/);
+  expect(screen.queryByText(UNAVAILABLE_TEXT)).toBeNull();
+});
+
+const draftApproval={...approval,draft_id:'11111111-1111-4111-8111-111111111111'} as ApprovalReceipt;
+
+it('reopens preparation after a Terms refusal on a first attempt',async()=>{
+  api.publishListing.mockRejectedValueOnce(unavailable);
+  render(<SellerPublication approval={draftApproval} active rendered/>);
+  fireEvent.click(await screen.findByRole('button',{name:'Publish this listing'}));
+  await screen.findByText(UNAVAILABLE_TEXT);
+  expect(screen.getByTestId('preparation').textContent).toBe('preparation open');
+});
+
+it('keeps an earlier uncertain attempt unresolved through a later Terms refusal',async()=>{
+  api.publishListing.mockRejectedValueOnce({isAxiosError:true,response:{status:500,data:{}}}).mockRejectedValueOnce(unavailable);
+  render(<SellerPublication approval={draftApproval} active rendered/>);
+  fireEvent.click(await screen.findByRole('button',{name:'Publish this listing'}));
+  expect((await screen.findByRole('alert')).textContent).toContain('Publication could not be confirmed');
+  expect(screen.getByTestId('preparation').textContent).toBe('preparation blocked');
+  fireEvent.click(screen.getByRole('button',{name:'Publish this listing'}));
+  await screen.findByText(UNAVAILABLE_TEXT);
+  expect(api.publishListing).toHaveBeenCalledTimes(2);
+  expect(screen.getByTestId('preparation').textContent).toBe('preparation blocked');
 });

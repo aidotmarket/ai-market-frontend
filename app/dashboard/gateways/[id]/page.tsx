@@ -18,7 +18,7 @@ import { blockerMessage, dateLabel, DESCRIPTION_CONFIRMATION, GATEWAY_REMOVAL_EF
 import { gatewayListingMetadata, isTableMember } from '@/components/gateways/fileMetadata';
 import type { GatewayFile, GatewayMessageType, ReceivedMessage, SellerGateway } from '@/types/sellerGateway';
 import SellerTermsRefusalNotice from '@/components/legal/SellerTermsRefusalNotice';
-import { SELLER_TERMS_COPY, sellerTermsRefusal, stashForTermsReturn, takeTermsReturnStash, type SellerTermsRefusal } from '@/lib/seller-terms-refusal';
+import { discardTermsReturnStash, SELLER_TERMS_COPY, sellerTermsRefusal, stashForTermsReturn, takeTermsReturnStash, type SellerTermsRefusal } from '@/lib/seller-terms-refusal';
 
 const MESSAGE_TYPES: GatewayMessageType[] = ['hello', 'inventory', 'description', 'receipt', 'canary_result', 'offer_ack', 'prepare_ack', 'revocation_ack', 'error'];
 const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
@@ -97,6 +97,8 @@ function GatewayDetail({ id }: { id: string }) {
   const [listingError, setListingError] = useState<ListingError | null>(null);
   const [creatingListing, setCreatingListing] = useState(false);
   const [draftListingId, setDraftListingId] = useState<string | null>(null);
+  // Restored selections that were not in the first page of files on return.
+  const [filesNotRestored, setFilesNotRestored] = useState(false);
   const alive = useRef(true);
   const currentId = useRef(id);
   // A fresh read owns its rows, cursor, error and in-flight pagination.
@@ -183,7 +185,7 @@ function GatewayDetail({ id }: { id: string }) {
     setState('loading'); setGateway(null); setFiles([]); setFileCursor(null); setMessages([]); setMessageCursor(null);
     setName(''); setDoorUrl(''); setMessageType(''); setError(null); setDoorError(null); setFileError(null);
     setAckChecked(false); setConfirmRevoke(false); setOpenOrders(null); setConfirmFile(null);
-    setSelectedFileIds([]); setShowListingForm(false); setListingTitle(''); setListingDescription(''); setListingPrice(''); setListingError(null); setCreatingListing(false); setDraftListingId(null);
+    setSelectedFileIds([]); setShowListingForm(false); setListingTitle(''); setListingDescription(''); setListingPrice(''); setListingError(null); setCreatingListing(false); setDraftListingId(null); setFilesNotRestored(false);
     fileRetryDelay.current.clear();
     async function load() {
       try {
@@ -203,7 +205,9 @@ function GatewayDetail({ id }: { id: string }) {
         if (returned) {
           const loaded = new Set(filePage.files.filter(file => file.offerable).map(file => file.file_id));
           setListingTitle(returned.title); setListingDescription(returned.description); setListingPrice(returned.price);
-          setSelectedFileIds(returned.fileIds.filter(fileId => loaded.has(fileId)));
+          const restored = returned.fileIds.filter(fileId => loaded.has(fileId));
+          setSelectedFileIds(restored);
+          setFilesNotRestored(restored.length < returned.fileIds.length);
           setShowListingForm(true);
         }
         if (item.door_check.state === 'pending') pollDoor();
@@ -344,6 +348,11 @@ function GatewayDetail({ id }: { id: string }) {
     }
   }
 
+  // Input kept for the Terms return is stale once the seller changes it after the refusal.
+  function discardStaleTermsStash() {
+    if (listingError?.terms && account) discardTermsReturnStash(termsDraftKey(account, id));
+  }
+
   async function createListing(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     await submitListing();
@@ -367,13 +376,17 @@ function GatewayDetail({ id }: { id: string }) {
       return;
     }
     const requestId = id;
-    setCreatingListing(true); setListingError(null);
+    // A Terms notice stays mounted, its retry disabled, until this attempt settles, so focus is kept.
+    setCreatingListing(true); setListingError(current => current?.terms ? current : null);
     try {
+      const created = !draftListingId;
       const listingId = draftListingId ?? (await createDraftListing({
         title, description, price: cents / 100, model_provider: 'anthropic', listing_type: 'raw',
         ...gatewayListingMetadata(selectedFiles),
       })).id;
+      if (created && account) discardTermsReturnStash(termsDraftKey(account, requestId));
       if (!isCurrent(requestId)) return;
+      setListingError(null); setFilesNotRestored(false);
       setDraftListingId(listingId);
       await saveGatewayListingSource(listingId, { type: 'gateway', gateway_id: requestId, file_ids: selectedFiles.map(file => file.file_id) });
       if (isCurrent(requestId)) router.push(`/dashboard/listings/${encodeURIComponent(listingId)}/edit`);
@@ -452,7 +465,7 @@ function GatewayDetail({ id }: { id: string }) {
         <p>{fileStatusLabel(file)}</p>
         {file.present && file.description.state !== 'described' && file.description.state !== 'requested' && gateway.status !== 'revoked' &&
           <button type="button" onClick={() => setConfirmFile(file)} className="text-indigo-700 underline">{file.description.state === 'stale' ? 'Describe again' : 'Describe'}</button>}
-        {gateway.status !== 'revoked' && <label className="ml-2 inline-flex gap-1"><input type="checkbox" aria-label={`Select ${file.display_name}`} checked={selectedFileIds.includes(file.file_id)} disabled={!file.offerable || creatingListing || !!draftListingId} onChange={event => setSelectedFileIds(current => event.target.checked ? [...current, file.file_id] : current.filter(fileId => fileId !== file.file_id))} /> Select</label>}
+        {gateway.status !== 'revoked' && <label className="ml-2 inline-flex gap-1"><input type="checkbox" aria-label={`Select ${file.display_name}`} checked={selectedFileIds.includes(file.file_id)} disabled={!file.offerable || creatingListing || !!draftListingId} onChange={event => { discardStaleTermsStash(); setSelectedFileIds(current => event.target.checked ? [...current, file.file_id] : current.filter(fileId => fileId !== file.file_id)); }} /> Select</label>}
         {file.description.state === 'described' && <details>
           <summary>Show file details</summary>
           {isTableMember(file) && <><p>Rows: {file.description.row_count.toLocaleString()}</p>
@@ -467,9 +480,10 @@ function GatewayDetail({ id }: { id: string }) {
       {gateway.status !== 'revoked' && selectedFileIds.length > 0 && !showListingForm && <button type="button" className="rounded border px-3 py-2" onClick={() => setShowListingForm(true)}>Create listing</button>}
       {gateway.status !== 'revoked' && showListingForm && <form onSubmit={createListing} className="space-y-3 rounded border p-4">
         <h3 className="font-semibold">Create listing</h3>
-        <label className="block">Title <input className="block w-full rounded border p-2" required minLength={3} maxLength={255} disabled={!!draftListingId} value={listingTitle} onChange={event => setListingTitle(event.target.value)} /></label>
-        <label className="block">Description <textarea className="block w-full rounded border p-2" required minLength={10} disabled={!!draftListingId} value={listingDescription} onChange={event => setListingDescription(event.target.value)} /></label>
+        <label className="block">Title <input className="block w-full rounded border p-2" required minLength={3} maxLength={255} disabled={!!draftListingId} value={listingTitle} onChange={event => { discardStaleTermsStash(); setListingTitle(event.target.value); }} /></label>
+        <label className="block">Description <textarea className="block w-full rounded border p-2" required minLength={10} disabled={!!draftListingId} value={listingDescription} onChange={event => { discardStaleTermsStash(); setListingDescription(event.target.value); }} /></label>
         <label className="block">Price {floorEnabled && "(USD)"} <input className="block w-full rounded border p-2" type="text" inputMode="decimal" required disabled={!!draftListingId} value={listingPrice} aria-invalid={listingError?.price || undefined} aria-describedby={listingError?.price ? 'gateway-listing-error' : undefined} onChange={event => {
+          discardStaleTermsStash();
           setListingPrice(event.target.value);
           if (listingError?.price) setListingError(null);
         }} /></label>
@@ -478,6 +492,7 @@ function GatewayDetail({ id }: { id: string }) {
             ? (belowPublicListingFloor(listingPrice) ? priceCopy.draft : priceCopy.changes)
             : priceCopy.gatewayDraftPrice
           : 'Enter $0 for a free listing, or set a price of at least $25.'}</p>
+        {filesNotRestored && <p role="status" className="text-amber-900">{SELLER_TERMS_COPY.draftFilesNotRestored}</p>}
         {listingError && (listingError.terms
           ? <SellerTermsRefusalNotice refusal={listingError.terms} message={listingError.message} returnPath={`/dashboard/gateways/${encodeURIComponent(id)}`}
             onRetry={() => void submitListing()} retryDisabled={creatingListing} className="text-red-700" />

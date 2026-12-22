@@ -369,6 +369,79 @@ it.each([
   expect(sessionStorage.length).toBe(0);
 });
 
+const draftStashKey = 'seller-terms-gateway-draft:seller-1:gateway-1';
+async function asSeller(test: () => Promise<void>) {
+  const initialUser = useAuthStore.getState().user;
+  useAuthStore.setState({ user: { id: 'seller-1' } as never });
+  try { await test(); } finally { useAuthStore.setState({ user: initialUser }); sessionStorage.clear(); }
+}
+
+it('removes the kept draft input once the draft is created in the same tab', () => asSeller(async () => {
+  api.files.mockResolvedValue({ files: [describedFile], next_cursor: null });
+  api.createDraft.mockRejectedValueOnce(termsRequired);
+  await ready();
+  await submitDraft('Kept title');
+  await screen.findByRole('link', { name: 'Review and accept Terms' });
+  expect(sessionStorage.getItem(draftStashKey)).not.toBeNull();
+  // Terms accepted in another tab; the seller finishes here.
+  fireEvent.click(screen.getByRole('button', { name: 'Create draft' }));
+  await waitFor(() => expect(api.push).toHaveBeenCalledWith('/dashboard/listings/listing-1/edit'));
+  expect(sessionStorage.getItem(draftStashKey)).toBeNull();
+}));
+
+it.each([
+  ['title', () => fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Changed title' } })],
+  ['description', () => fireEvent.change(screen.getByLabelText('Description'), { target: { value: 'A changed data set' } })],
+  ['price', () => fireEvent.change(screen.getByLabelText('Price (USD)', { exact: true }), { target: { value: '30' } })],
+  ['file selection', () => fireEvent.click(screen.getByLabelText(`Select ${describedFile.display_name}`))],
+])('removes the kept draft input when the seller changes the %s after a Terms refusal', (_field, change) => asSeller(async () => {
+  api.files.mockResolvedValue({ files: [describedFile], next_cursor: null });
+  api.createDraft.mockRejectedValueOnce(termsRequired);
+  await ready();
+  await submitDraft('Kept title');
+  await screen.findByRole('link', { name: 'Review and accept Terms' });
+  expect(sessionStorage.getItem(draftStashKey)).not.toBeNull();
+  change();
+  expect(sessionStorage.getItem(draftStashKey)).toBeNull();
+}));
+
+it('says when some kept file selections could not be restored on return', () => asSeller(async () => {
+  const laterFile = { ...describedFile, file_id: 'later-file', display_name: 'later.csv' };
+  sessionStorage.setItem(draftStashKey, JSON.stringify({ title: 'Kept title', description: 'A useful data set', price: '0', fileIds: [describedFile.file_id, laterFile.file_id] }));
+  api.files.mockImplementation((_id: string, cursor?: string) => Promise.resolve(cursor ? { files: [laterFile], next_cursor: null } : { files: [describedFile], next_cursor: 'next' }));
+  await ready();
+  expect((screen.getByLabelText('Title') as HTMLInputElement).value).toBe('Kept title');
+  expect((screen.getByLabelText(`Select ${describedFile.display_name}`) as HTMLInputElement).checked).toBe(true);
+  expect(screen.getByText('Some of the files you selected need to be selected again.').getAttribute('role')).toBe('status');
+}));
+
+it('says nothing about file selections when all of them were restored', () => asSeller(async () => {
+  sessionStorage.setItem(draftStashKey, JSON.stringify({ title: 'Kept title', description: 'A useful data set', price: '0', fileIds: [describedFile.file_id] }));
+  api.files.mockResolvedValue({ files: [describedFile], next_cursor: null });
+  await ready();
+  expect((screen.getByLabelText(`Select ${describedFile.display_name}`) as HTMLInputElement).checked).toBe(true);
+  expect(screen.queryByText('Some of the files you selected need to be selected again.')).toBeNull();
+}));
+
+it('keeps the Terms notice and focus on its disabled retry while draft creation is retried', async () => {
+  let settle: (value: unknown) => void = () => {};
+  api.files.mockResolvedValue({ files: [describedFile], next_cursor: null });
+  api.createDraft.mockRejectedValueOnce(termsUnavailable).mockReturnValueOnce(new Promise(resolve => { settle = resolve; }));
+  await ready();
+  await submitDraft();
+  const alert = (await screen.findByText("We couldn't check your Terms acceptance. Nothing is saved yet. Try again.")).closest('[role="alert"]') as HTMLElement;
+  const retry = within(alert).getByRole('button', { name: 'Try again' }) as HTMLButtonElement;
+  retry.focus();
+  fireEvent.click(retry);
+  await waitFor(() => expect(api.createDraft).toHaveBeenCalledTimes(2));
+  expect(retry.isConnected).toBe(true);
+  expect(retry.disabled).toBe(true);
+  expect(document.activeElement).toBe(retry);
+  await act(async () => { settle({ id: 'listing-1' }); });
+  await waitFor(() => expect(api.push).toHaveBeenCalledWith('/dashboard/listings/listing-1/edit'));
+  expect(screen.queryByText(/Terms acceptance/)).toBeNull();
+});
+
 it('shows a plain-string detail without crashing', async () => {
   api.files.mockResolvedValue({ files: [describedFile], next_cursor: null });
   api.createDraft.mockRejectedValueOnce({ response: { data: { detail: 'Invalid listing details' } } });

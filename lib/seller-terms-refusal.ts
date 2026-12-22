@@ -20,6 +20,8 @@ export const SELLER_TERMS_COPY = {
   // Gateway draft creation is refused before anything is written.
   draftAcceptanceRequired: 'Accept the current Terms to create this draft. Nothing is saved yet. What you entered here stays on this page for when you come back.',
   draftCheckUnavailable: "We couldn't check your Terms acceptance. Nothing is saved yet. Try again.",
+  // Restored gateway selections cover only the files loaded on return.
+  draftFilesNotRestored: 'Some of the files you selected need to be selected again.',
   link: 'Review and accept Terms',
   retry: 'Try again',
 } as const;
@@ -27,6 +29,11 @@ export const SELLER_TERMS_COPY = {
 /** Keep unsaved screen input across the acceptance round trip in this tab only. */
 export function stashForTermsReturn(key: string, value: unknown): void {
   try { sessionStorage.setItem(key, JSON.stringify(value)); } catch { /* storage unavailable: the input is re-entered */ }
+}
+
+/** Remove stashed input that is no longer needed or no longer matches the screen. */
+export function discardTermsReturnStash(key: string): void {
+  try { sessionStorage.removeItem(key); } catch { /* storage unavailable: nothing was kept */ }
 }
 
 /** Read and remove input stashed before the acceptance round trip. */
