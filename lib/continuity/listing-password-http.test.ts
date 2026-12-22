@@ -299,6 +299,35 @@ describe('listing-password-http offline request assertions across all nine mount
     expect(fetcher).toHaveBeenCalledTimes(5);
   });
 
+  it('accepts an optional canonical readbackAcceptedEventId on /return/restore and rejects malformed or extra fields', async () => {
+    const authorization = {
+      status: 'active', scope: fence.scope, credential, accountId, sessionGeneration: 'auth-gen-1',
+      startedAt: fence.startedAt, expiresAt: fence.expiresAt - 1_000, minimumRevision: 4,
+    };
+    const restoreWith = async (extra: Record<string, unknown>) => {
+      const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(makeResponse(LISTING_RETURN_RESTORE_PATH, JSON.stringify({
+        operation: 'restore', authorization, serverTime: 1_006_500, key: Array(32).fill(7), ...extra,
+      })));
+      return await requestListingPasswordRestore(
+        fetcher, apiOrigin, selection, fence, credential, accountId, 4, accessToken, new AbortController().signal,
+      );
+    };
+    // Absent: unchanged behaviour.
+    const absent = await restoreWith({});
+    expect(absent).toBeDefined();
+    expect(absent && 'readbackAcceptedEventId' in absent).toBe(false);
+    // Present with and without readbackRevision.
+    expect((await restoreWith({ readbackAcceptedEventId: event1Id }))?.readbackAcceptedEventId).toBe(event1Id);
+    expect(await restoreWith({ readbackRevision: 6, readbackAcceptedEventId: event2Id }))
+      .toMatchObject({ readbackRevision: 6, readbackAcceptedEventId: event2Id });
+    // Malformed values are refused, never ignored.
+    for (const bad of [null, '', 'not-a-uuid', 'ABCDEF00-0000-4000-8000-000000000066',`${event1Id} `, 7, {}, [event1Id]]) {
+      await expect(restoreWith({ readbackAcceptedEventId: bad })).resolves.toBeUndefined();
+    }
+    // Any other unknown field is still refused.
+    await expect(restoreWith({ readbackAcceptedEventId: event1Id, acceptedEventId: event1Id })).resolves.toBeUndefined();
+  });
+
   it('asserts exact offline requests and responses for /checkpoint/document, /checkpoint/edit and /checkpoint/navigation', async () => {
     const docInput = {
       flowId,

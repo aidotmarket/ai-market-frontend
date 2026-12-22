@@ -54,6 +54,11 @@ export type ListingPasswordRestoreResult = Readonly<{
   serverTime: number;
   key: Uint8Array;
   readbackRevision?: number;
+  /**
+   * Event ID of the edit the server currently accepts, describing `readbackRevision` when present and otherwise the
+   * authorization's `minimumRevision`. Optional: absent from servers that do not report it.
+   */
+  readbackAcceptedEventId?: string;
 }>;
 
 export type ListingCheckpointDocumentInput = Readonly<{
@@ -821,10 +826,12 @@ export async function requestListingPasswordRestore(
       if (typeof value !== 'object' || value === null) return;
       const record = value as Record<string, unknown>;
       const hasReadback = Object.hasOwn(record, 'readbackRevision');
-      const expectedFields = hasReadback
-        ? ['operation', 'authorization', 'serverTime', 'key', 'readbackRevision']
-        : ['operation', 'authorization', 'serverTime', 'key'];
-      if (!exact(record, expectedFields) || record.operation !== 'restore' || !integer(record.serverTime)) {
+      const hasAcceptedEvent = Object.hasOwn(record, 'readbackAcceptedEventId');
+      const expectedFields = ['operation', 'authorization', 'serverTime', 'key',
+        ...(hasReadback ? ['readbackRevision'] : []),
+        ...(hasAcceptedEvent ? ['readbackAcceptedEventId'] : [])];
+      if (!exact(record, expectedFields) || record.operation !== 'restore' || !integer(record.serverTime)
+        || (hasAcceptedEvent && !matches(record.readbackAcceptedEventId, canonicalUUID))) {
         if (Array.isArray(record.key)) record.key.fill(0);
         return;
       }
@@ -844,6 +851,7 @@ export async function requestListingPasswordRestore(
         serverTime: record.serverTime,
         key,
         ...(hasReadback && { readbackRevision: readbackRevision as number }),
+        ...(hasAcceptedEvent && { readbackAcceptedEventId: record.readbackAcceptedEventId as string }),
       };
     }, parent);
   } catch {
