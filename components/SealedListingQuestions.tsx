@@ -4,13 +4,13 @@ import { useContext, useLayoutEffect, useRef, useState, useSyncExternalStore } f
 import Link from 'next/link';
 import { createInquiry } from '@/api/conversations';
 import { registerListingWidgetDraft, takeListingSellerDraft } from '@/lib/continuity/listing-seller-draft';
-import { PublicListingLinks, SellerQuestionButton, SellerQuestionChoice, sellerQuestionFailure, sellerQuestionLengthIssue, type ListingInformationLinks, type ListingQuestionResources } from '@/components/ListingSellerQuestion';
+import { ListingDetailsLink, PublicListingLinks, SellerQuestionButton, SellerQuestionChoice, sellerQuestionFailure, sellerQuestionLengthIssue, type ListingInformationLinks, type ListingQuestionResources } from '@/components/ListingSellerQuestion';
 import { isTicketStatusEvent, readAnonymousMessageStream } from '@/api/anonymousChat';
 import { useAllAILocale } from '@/components/allai/AllAIContext';
 import AllAIMarkdown from '@/components/allai/AllAIMarkdown';
 import { authSessionOwner, isAuthSessionOwner, subscribeAuthSessionOwner } from '@/lib/auth-session-owner';
 import { MAX_CHECKPOINT_BYTES } from '@/lib/continuity/checkpoint';
-import { isListingQuestionProtected, openListingCheckpoint, selectedListingQuestion, type ListingAdmission } from '@/lib/continuity/listing';
+import { isListingQuestionProtected, ListingConflictText, openListingCheckpoint, selectedListingQuestion, type ListingAdmission } from '@/lib/continuity/listing';
 import { ListingAdmissionInput, ListingAdmissionResourceOwner } from '@/lib/continuity/listing-admission';
 import type { ListingReturnEntry } from '@/lib/continuity/listing-admission-http';
 import { LISTING_TURN_TIMEOUT_MS } from '@/lib/continuity/listing-admission-http';
@@ -33,6 +33,16 @@ type View = {
   sellerConflict?: boolean;
   sellerError?: string;
   inquiryId?: string;
+  signInNotStarted?: boolean;
+};
+
+/** The unsent draft shown after the private Q&A ended, held only for the bounded sample time. */
+type ExpiredDraftHold = {
+  admission: ListingAdmission;
+  text: string;
+  /** Fresh, side-effect-free check: never re-reads the checkpoint, re-arms a timer or extends the hold. */
+  current: () => boolean;
+  withdraw: () => void;
 };
 
 function sellerQuestionTooLong(snapshot: ListingSnapshot | null, question: string) {
@@ -93,6 +103,8 @@ function subscribeVisibility(listener: () => void) {
 const isVisible = () => document.visibilityState === 'visible';
 const serverVisibility = () => false;
 
+const subscribeNothing = () => () => {};
+
 export default function SealedListingQuestions({ admission, listingId, listingSlug, ...links }: ListingInformationLinks & {
   admission: ListingAdmission | null;
   listingId: string;
@@ -116,6 +128,19 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
   const hold = visible ? admissionInput?.returnHold : undefined;
   const returnHold = hold?.listingId === listingId && hold.destination === destination ? hold : undefined;
   const [view, setView] = useState<View>({ snapshot: null });
+  const conflictSource = admission?.writerConflict;
+  const writerConflict = useSyncExternalStore(
+    conflictSource?.subscribe ?? subscribeNothing,
+    () => conflictSource?.current() ?? false,
+    () => false,
+  );
+  const held = useContext(ListingConflictText);
+  const questionField = useRef<HTMLTextAreaElement>(null);
+  const [copied, setCopied] = useState<{ text: string; result: 'copied' | 'selected' }>();
+  const expiredHold = useRef<ExpiredDraftHold>(null);
+  const deliveredAdmission = useRef(admission);
+  // Entry text withdrawn by a failed copy check stays hidden here even before the provider's republication renders.
+  const [withdrawnEntry, setWithdrawnEntry] = useState<{ entry: object; question: string }>();
   const returnedDraft = useRef<{ admission: ListingAdmission; question: string }>(null);
   const suspendedAdmissions = useRef(new WeakSet<ListingAdmission>());
   const controls = useRef<{
@@ -129,6 +154,8 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
     discardRestored: () => void;
     canStageSeller: (question: string) => boolean;
     sendSeller: (copy: ListingQuestionResources, expectedText: string, ordinal?: number) => void;
+    /** Re-checks the admission this view shows; a lost authority withdraws the view. */
+    stillCurrent: () => boolean;
   }>(null);
 
   useLayoutEffect(() => {
@@ -137,6 +164,10 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
   }, [bindResource, observeResource, listingId, destination]);
 
   useLayoutEffect(() => bindResource?.({ listingId, destination }), [bindResource, listingId, destination]);
+
+  useLayoutEffect(() => {
+    deliveredAdmission.current = admission;
+  }, [admission]);
 
   useLayoutEffect(() => {
     const qualified = Boolean(admission?.qualifiedClock && !admission.recovery);
@@ -160,6 +191,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
       return;
     }
     const { checkpoint } = opened;
+    const openedAdmission = admission;
     const detachReader = qualified ? admission.attachLiveReader?.() : undefined;
     const scope = { listingId, destination, ...listingVisit(admission) };
     const { streamQuestion, managedStream, recovery, anonymousReturn } = admission;
@@ -194,10 +226,27 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
     let sellerError: string | undefined;
     let inquiryId: string | undefined;
     let acknowledgedDraft: { question: string; revision: number } | undefined;
+    // A refused or exhausted sign-in departure brought the customer back here with the same choice offered.
+    let signInNotStarted = Boolean(accountId === null && sellerChoice !== undefined && anonymousReturn?.notStarted?.());
+    let heldDraft: ExpiredDraftHold | undefined;
 
     function publish() {
       setView({ snapshot, writeFailed, unsavedTurn: Boolean(unsaved), sellerChoice,
-        restoredQuestion, sellerPending: Boolean(sellerRequest), sellerUnconfirmed, sellerConflict, sellerError, inquiryId });
+        restoredQuestion, sellerPending: Boolean(sellerRequest), sellerUnconfirmed, sellerConflict, sellerError, inquiryId,
+        signInNotStarted: signInNotStarted && sellerChoice !== undefined });
+    }
+
+    /** The customer edited or tried again: the sign-in notice no longer describes the current state. */
+    function clearSignInNotice() {
+      if (!signInNotStarted) return false;
+      signInNotStarted = false;
+      anonymousReturn?.clearNotice?.();
+      return true;
+    }
+
+    function dropHeldDraft() {
+      if (heldDraft && expiredHold.current === heldDraft) expiredHold.current = null;
+      heldDraft = undefined;
     }
 
     function abortPending() {
@@ -212,6 +261,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
 
     function release() {
       active = false;
+      dropHeldDraft();
       controls.current = null;
       snapshot = null;
       sellerChoice = undefined;
@@ -271,12 +321,25 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
           && acknowledgedDraft.revision === result.draftRevision;
         const remaining = question && !matchingAcknowledgement ? (admission?.qualifiedSampleRemaining?.() ?? 0) : 0;
         const draft = remaining > 0 ? question : undefined;
+        dropHeldDraft();
         setView({ snapshot: null, expired: true, draft, sellerUnconfirmed });
         if (draft) {
-          expiryTimer = setTimeout(() => {
+          const withdrawDraft = () => {
             release();
             setView({ snapshot: null, expired: true, sellerUnconfirmed });
-          }, remaining);
+          };
+          const heldUntil = performance.now() + remaining;
+          const hold: ExpiredDraftHold = {
+            admission: openedAdmission,
+            text: draft,
+            current: () => active && heldDraft === hold && expiredHold.current === hold
+              && deliveredAdmission.current === openedAdmission
+              && isVisible() && bindingIsCurrent() && performance.now() < heldUntil,
+            withdraw: () => { if (heldDraft === hold) withdrawDraft(); },
+          };
+          heldDraft = hold;
+          expiredHold.current = hold;
+          expiryTimer = setTimeout(withdrawDraft, remaining);
         }
       } else {
         suspend();
@@ -301,6 +364,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
       recovery?.acceptRevision(next.revision);
       if (recovery && restoredQuestion !== undefined) restoredQuestion = selectedListingQuestion(next, recovery.selection);
       if (action.type === 'edit-question') sellerChoice = undefined;
+      if (action.type === 'edit-question' || action.type === 'recover-question' || action.type === 'begin-turn') clearSignInNotice();
       writeFailed = false;
       publish();
       return next;
@@ -527,15 +591,18 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
       chooseSeller: (question, ordinal) => {
         if (!revalidate() || (question !== undefined && !sellerEligible(question))) return;
         anonymousReturn?.dismiss();
+        clearSignInNotice();
         sellerChoice = question;
         sellerOrdinal = ordinal;
         publish();
       },
       prepareReturn: (entry) => {
+        if (clearSignInNotice() && active) publish();
         const intent = returnIntent();
         return !!intent && (admission.prepareReturn?.(intent, entry) ?? false);
       },
       navigateReturn: entry => {
+        if (clearSignInNotice() && active) publish();
         if (abort || unsaved) return false;
         const intent = returnIntent();
         return !!intent && (admission.navigateReturn?.(intent, entry) ?? false);
@@ -548,6 +615,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
         publish();
       },
       sendSeller: (copy, expectedText, ordinal) => void sendSeller(copy, expectedText, ordinal),
+      stillCurrent: () => revalidate(),
       ask: questionLocale => void ask(questionLocale),
       retry: (interrupt) => {
         if (!unsaved) return;
@@ -595,9 +663,77 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
   }, [admission, accountId, destination, hydrated, isAuthenticated, listingId, owner]);
 
   const { snapshot, draft, expired, writeFailed, unsavedTurn, sellerChoice, restoredQuestion, sellerPending, sellerUnconfirmed,
-    sellerConflict, sellerError, inquiryId } = admission?.qualifiedClock && !admission.recovery && !visible
+    sellerConflict, sellerError, inquiryId, signInNotStarted } = admission?.qualifiedClock && !admission.recovery && !visible
     ? { snapshot: null, expired: view.expired } : view;
-  const question = snapshot?.draft.question ?? (expired ? (visible ? draft ?? '' : '') : initialInput?.question ?? '');
+  // This tab's own text after a reload in a two-tab conflict: read-only, never saved, shown only while visible.
+  const heldQuestion = !snapshot && !admission && visible && held?.listingId === listingId && held.destination === destination
+    ? held.question : undefined;
+  const entryWithdrawn = Boolean(initialInput && withdrawnEntry?.entry === initialInput
+    && withdrawnEntry.question === initialInput.question);
+  const entryText = initialInput && !entryWithdrawn ? initialInput.question : '';
+  const question = snapshot?.draft.question ?? heldQuestion
+    ?? (expired ? (visible ? draft ?? '' : '') : entryText);
+  const showWriterConflict = writerConflict && (snapshot !== null || Boolean(expired && question));
+  const showStatus = !returnHold && !snapshot && heldQuestion === undefined && (!initialEditable || Boolean(initialInput));
+  // Ended, or unavailable in this tab (not merely opening): the customer either copies their own text or reads on.
+  const endedOrUnavailable = showStatus && (Boolean(expired) || !initialInput?.pending);
+  const copyResult = copied?.text === question ? copied.result : undefined;
+  // Copies only the text this tab shows in its question field. A refused clipboard selects it for the reader.
+  // Authority is checked again right before the clipboard write and right before selecting the field: when it is
+  // gone nothing is copied or selected, and the text and this action are withdrawn.
+  const heldSource = heldQuestion !== undefined ? held : undefined;
+  const shownAdmission = snapshot ? admission : null;
+  const shownEntry = !snapshot && heldQuestion === undefined && !expired && initialInput && !initialInput.pending
+    ? initialInput : undefined;
+  const copyAuthorized = (text: string) => {
+    if (heldSource) return heldSource.stillCurrent() && heldSource.question === text;
+    if (shownAdmission) {
+      const current = controls.current;
+      return Boolean(current && current.admission === shownAdmission && current.stillCurrent());
+    }
+    if (expired) {
+      const hold = expiredHold.current;
+      if (hold && hold.admission === admission && hold.text === text && draft === text && hold.current()) return true;
+      // Gone, stale or no longer visible: withdraw the text and its action without extending anything.
+      hold?.withdraw();
+      setView(current => current.expired && current.draft === text
+        ? { snapshot: null, expired: true, sellerUnconfirmed: current.sellerUnconfirmed } : current);
+      setCopied(undefined);
+      return false;
+    }
+    if (shownEntry) {
+      if (shownEntry.question === text && isVisible() && admissionInput?.entryCurrent?.(resource, text) === true) return true;
+      setWithdrawnEntry({ entry: shownEntry, question: shownEntry.question });
+      setCopied(undefined);
+    }
+    return false;
+  };
+  const copyOwnQuestion = async () => {
+    const text = question;
+    if (!text.trim() || !copyAuthorized(text)) return;
+    try {
+      if (!navigator.clipboard?.writeText) throw new Error('Clipboard unavailable');
+      await navigator.clipboard.writeText(text);
+      setCopied({ text, result: 'copied' });
+    } catch {
+      if (!copyAuthorized(text)) return;
+      const field = questionField.current;
+      if (field && field.value === text) {
+        field.focus();
+        field.select();
+      }
+      setCopied({ text, result: 'selected' });
+    }
+  };
+  const copyOwnQuestionAction = question.trim() ? <div className="mt-2">
+    <button type="button" onClick={() => void copyOwnQuestion()}
+      className="min-h-11 rounded-lg border border-[#3F51B5] px-3 py-2 text-sm font-medium text-[#3F51B5]">
+      {copy.copyOwnQuestion}
+    </button>
+    {copyResult && <p role="status" className="mt-1">
+      {copyResult === 'copied' ? copy.ownQuestionCopied : copy.ownQuestionSelected}
+    </p>}
+  </div> : null;
   const pending = snapshot?.turns.at(-1)?.result.kind === 'pending';
   const sellerButton = (text: string, ordinal?: number) => {
     if (admission?.recovery || isListingQuestionProtected(snapshot, text)) return null;
@@ -617,14 +753,14 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
   };
   return (
     <section className="rounded-xl border border-gray-200 p-6">
-      <h3 id="ask-a-question" tabIndex={-1} className="scroll-mt-24 font-semibold text-gray-900 mb-3">Ask a Question</h3>
+      <h3 id="ask-a-question" tabIndex={-1} className="scroll-mt-24 font-semibold text-gray-900 mb-3">{copy.askQuestionTitle}</h3>
       {snapshot && !isAuthenticated && (
         <p className="text-sm text-gray-500 mb-4">
           {copy.sellerGuidance}
         </p>
       )}
       {!!snapshot?.turns.length && (
-        <ol aria-label="Private listing Q&A" aria-live="polite" className="max-h-80 overflow-y-auto mb-4 space-y-3">
+        <ol aria-label={copy.privateQaLabel} aria-live="polite" className="max-h-80 overflow-y-auto mb-4 space-y-3">
           {snapshot.turns.map(({ ordinal, question, result }) => (
             <li key={ordinal} className="rounded-lg border border-gray-200 p-3 text-sm">
               <p className="mb-2 whitespace-pre-wrap">{question}</p>
@@ -635,14 +771,14 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
                     <PublicListingLinks copy={copy} {...links} />
                   </>
                 : <p>{resources.safeOutcomes[result.outcome]}</p>)}
-              {result.kind === 'interrupted' && <p>allAI did not finish answering this question.</p>}
+              {result.kind === 'interrupted' && <p>{copy.turnInterrupted}</p>}
               {result.kind === 'failed' && <p>{resources.listingRecovery.retrievalUnavailable}</p>}
-              {result.kind === 'pending' && !unsavedTurn && <p>{'Checking public information…'}</p>}
+              {result.kind === 'pending' && !unsavedTurn && <p>{copy.checkingPublicInformation}</p>}
               {result.kind !== 'pending' && sellerButton(question, ordinal)}
               {['fallback', 'failed', 'interrupted'].includes(result.kind) && (
                 <button type="button" className="mt-2 text-[#3F51B5] underline"
                   onClick={() => controls.current?.accept({ type: 'recover-question', ordinal, draftRevision: snapshot.draftRevision })}>
-                  Use this question
+                  {copy.useThisQuestion}
                 </button>
               )}
             </li>
@@ -655,26 +791,38 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
           {copy.cancel}
         </button>
       </div>}
-      {!returnHold && !snapshot && (!initialEditable || initialInput) && <p role="status" className="mb-3 text-sm text-gray-700">
-        {expired && visible && draft ? 'Listing Q&A expired. Your draft is available to copy.'
-          : initialInput?.pending ? 'Opening Listing Q&A…' : 'Listing Q&A is unavailable for this session.'}
-      </p>}
-      <textarea aria-label="Your question" autoComplete="off" rows={3} value={question}
-        readOnly={expired || (!snapshot && !initialEditable)}
+      {!returnHold && heldQuestion !== undefined && <div className="mb-3 text-sm text-gray-700">
+        <p role="alert">{isAuthenticated ? copy.writerConflictReloadedSignedIn : copy.writerConflictReloaded}</p>
+        {copyOwnQuestionAction}
+      </div>}
+      {showStatus && <div className="mb-3 text-sm text-gray-700">
+        <p role="status">
+          {expired ? (draft && question ? copy.qaEndedWithDraft : copy.qaEnded)
+            : initialInput?.pending ? copy.openingQa
+              : question.trim() ? copy.qaUnavailableWithText : copy.qaUnavailable}
+        </p>
+        {endedOrUnavailable && !question.trim() && <div className="mt-1 flex flex-wrap items-center gap-x-3">
+          <ListingDetailsLink copy={copy} />
+          <PublicListingLinks copy={copy} {...links} />
+        </div>}
+      </div>}
+      <textarea ref={questionField} aria-label={copy.questionLabel} autoComplete="off" rows={3} value={question}
+        readOnly={expired || heldQuestion !== undefined || (!snapshot && !initialEditable)}
         onChange={(event) => {
           const current = controls.current;
           if (current && current.admission === admission) current.accept({ type: 'edit-question', question: event.target.value });
           else if (!expired && initialEditable) admissionInput?.edit(resource, event.target.value);
         }}
-        placeholder="What would you like to know about this dataset?"
+        placeholder={copy.questionPlaceholder}
         className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#3F51B5]"
       />
       {snapshot && (
         <button type="button" disabled={pending || !question.trim()} onClick={() => controls.current?.ask(locale)}
           className="mt-3 w-full rounded-lg bg-[#3F51B5] px-4 py-2.5 text-sm font-medium text-white disabled:opacity-50">
-          Ask allAI
+          {copy.askAllAI}
         </button>
       )}
+      {endedOrUnavailable && !showWriterConflict && copyOwnQuestionAction}
       {snapshot && question.trim() && !snapshot.turns.some(turn => turn.question === question && turn.result.kind !== 'pending')
         && sellerButton(question)}
       {snapshot && restoredQuestion !== undefined && (
@@ -691,6 +839,7 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
           question={sellerChoice} independentQuestion={question === sellerChoice || isListingQuestionProtected(snapshot, question) ? undefined : question} copy={copy}
           current={() => controls.current?.canStageSeller(sellerChoice) ?? false}
           authUnavailable={admission.requirePreparedReturn && !admission.prepareReturn && !admission.navigateReturn}
+          notice={signInNotStarted ? copy.signInNotStarted : undefined}
           navigateReturn={admission.navigateReturn ? entry => controls.current?.navigateReturn(entry) ?? false : undefined}
           prepareReturn={admission.prepareReturn ? entry => controls.current?.prepareReturn(entry) ?? false : undefined}
           onCancel={() => controls.current?.chooseSeller()} />
@@ -705,11 +854,15 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
       {inquiryId && <p role="status">{copy.sellerSent}{' '}
         <Link href={`/dashboard/inquiries/${encodeURIComponent(inquiryId)}`} className="underline">{copy.viewInquiry}</Link>
       </p>}
-      {writeFailed && <p role="alert" className="mt-2 text-sm text-gray-700">Your last change could not be saved.</p>}
+      {writeFailed && <p role="alert" className="mt-2 text-sm text-gray-700">{copy.changeNotSaved}</p>}
+      {showWriterConflict && <div className="mt-2 text-sm text-gray-700">
+        <p role="alert">{isAuthenticated ? copy.writerConflictSignedIn : copy.writerConflict}</p>
+        {copyOwnQuestionAction}
+      </div>}
       {unsavedTurn && (
         <div className="mt-2 flex gap-3 text-sm text-[#3F51B5]">
-          <button type="button" onClick={() => controls.current?.retry(false)}>Retry saving result</button>
-          <button type="button" onClick={() => controls.current?.retry(true)}>Keep question as interrupted</button>
+          <button type="button" onClick={() => controls.current?.retry(false)}>{copy.retrySavingResult}</button>
+          <button type="button" onClick={() => controls.current?.retry(true)}>{copy.keepInterrupted}</button>
         </div>
       )}
     </section>
