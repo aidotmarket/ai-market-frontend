@@ -4,7 +4,7 @@ import { notFound } from 'next/navigation';
 import PrePurchaseLicensor from '@/components/PrePurchaseLicensor';
 import {EVALUATION_ONLY_BUYER_SUMMARY, EVALUATION_ONLY_CUSTOM_ADDENDUM, EVALUATION_ONLY_CUSTOM_BUYER_SUMMARY} from '@/lib/evaluationOnlyLicenceCopy';
 import {AI_USE_MODE_EVALUATION_ONLY, LICENSE_HASHES_EVALUATION_ONLY, aiUseParams} from '@/lib/licenseStock';
-import {hashLicenseComponentBytes} from '@/lib/customLicenseVerification';
+import {hashLicenseComponentBytes, sha256} from '@/lib/customLicenseVerification';
 
 type Props = { params: Promise<{ parts: string[] }> };
 type StockDocument = {
@@ -19,6 +19,8 @@ type CustomNotice = { code: 'custom'; sha256: string; notice: string };
 
 const hashPattern = /^[a-f0-9]{64}$/;
 const termsReference = 'ai.market marketplace terms';
+const FILE_HASH_EXPLANATION = 'This is the SHA-256 of the file you download. It is the value that shasum -a 256 gives for that file.';
+const RECORD_HASH_EXPLANATION = 'This is the value that ai.market stores when a buyer or seller accepts this licence. It also covers the licence version and options, so it is different from the file\'s value.';
 const stockPaths = new Set([
   'standard/1.1/ai-training',
   'standard/1.1/ai-evaluation-only',
@@ -140,6 +142,7 @@ export default async function LicencePage({ params }: Props) {
   }
   const title = document.code === 'standard' ? 'ai.market Standard Data Licence' : document.code === 'marketplace-listing' ? 'ai.market Marketplace Listing Covenant' : 'ai.market AI-Training Rider';
   const apiBase = getApiBase();
+  const fileSha256 = await sha256(new TextEncoder().encode(document.full_text));
   return <main className="mx-auto max-w-3xl px-6 py-16">
     <h1 className="text-3xl font-bold text-gray-900">{title}</h1>
     <p className="mt-2 text-sm text-gray-600">Version {document.version}{document.variant ? ` · ${document.variant.replaceAll('-', ' ')}` : ''}</p>
@@ -152,7 +155,18 @@ export default async function LicencePage({ params }: Props) {
       <h2 className="text-xl font-semibold text-gray-900">Full text</h2>
       <pre dir="auto" className="mt-4 whitespace-pre-wrap break-words [tab-size:4] font-sans leading-7 text-gray-700">{renderLicenceText(document)}</pre>
     </section>
-    <p className="mt-8 break-all text-sm text-gray-600">SHA-256: <code>{document.sha256}</code></p>
-    <a className="mt-4 inline-block text-indigo-700 underline" href={`${apiBase}/api/v1/licenses/${parts.join('/')}?download=1`}>Download exact document</a>
+    <a className="mt-8 inline-block text-indigo-700 underline" href={`${apiBase}/api/v1/licenses/${parts.join('/')}?download=1`}>Download exact document</a>
+    <dl className="mt-4 space-y-4 text-sm text-gray-600">
+      <div>
+        <dt className="font-medium text-gray-900">Downloaded file SHA-256</dt>
+        <dd className="break-all"><code>{fileSha256}</code></dd>
+        <dd>{FILE_HASH_EXPLANATION}</dd>
+      </div>
+      <div>
+        <dt className="font-medium text-gray-900">Licence record SHA-256</dt>
+        <dd className="break-all"><code>{document.sha256}</code></dd>
+        <dd>{RECORD_HASH_EXPLANATION}</dd>
+      </div>
+    </dl>
   </main>;
 }
