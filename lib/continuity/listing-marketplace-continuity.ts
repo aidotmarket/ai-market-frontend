@@ -2389,6 +2389,8 @@ export function createMarketplaceListingContinuity(
         } satisfies Completion;
       } finally {
         if (activeRequest === requestController) activeRequest = undefined;
+        // Every reconcile re-checks held conflict text (owner, account, route, expiry and seal).
+        notifyConflictText();
       }
     },
     conflictText: {

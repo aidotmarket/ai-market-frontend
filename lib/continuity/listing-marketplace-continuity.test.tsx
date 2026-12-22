@@ -676,6 +676,7 @@ function createServerHarness() {
     },
     isAnonymousSourceRetired: () => anonymousSourceRetired,
     isFlowRevoked: () => flowRevoked,
+    advanceTime: (ms: number) => { monotonic += ms; },
     getAcceptedEditRevision: () => acceptedEditRevision,
     getMinimumRevision: () => minimumRevision,
     getWriterEpoch: () => writerEpoch,
@@ -3155,6 +3156,339 @@ describe('listing-marketplace-continuity return adapter, document owner and flag
       expect(server.getCustody()).toEqual(custodyAfterClone);
       expect(sessionStorage.getItem(slot)).not.toBe(cloneStorage.getItem(slot));
       expect(writes.createInquiry).not.toHaveBeenCalled();
+      view.unmount();
+      server.disposeAll();
+    });
+
+    function stubClipboard(writeText: ((text: string) => Promise<void>) | undefined) {
+      const original = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: writeText ? { writeText } : undefined });
+      return () => {
+        if (original) Object.defineProperty(navigator, 'clipboard', original);
+        else delete (navigator as { clipboard?: unknown }).clipboard;
+      };
+    }
+
+    const writesSince = (server: ReturnType<typeof createServerHarness>, from: number) =>
+      server.calls.slice(from).filter(c => c.path === LISTING_CHECKPOINT_EDIT_PATH
+        || c.path === LISTING_RETURN_ADVANCE_PATH || c.path === LISTING_CHECKPOINT_NAVIGATION_PATH
+        || (c.path === LISTING_CHECKPOINT_DOCUMENT_PATH && (c.body as { recover?: boolean }).recover !== true));
+
+    /** Two independent copies of a bound tab; the clone's edit is accepted, then the original seals its own text. */
+    async function boundConflict(server: ReturnType<typeof createServerHarness>, key: string, mode: 'equal' | 'ahead') {
+      const { orig, view } = await boundOriginal(server, key);
+      const base = server.getAcceptedEditRevision();
+      const cloneStorage = copyStorage(sessionStorage);
+      const clone = server.makeDocumentContinuity(cloneStorage);
+      const cloneCompletion = await clone.continuity.returnAdapter.reconcile(
+        { document, pathname: destination },
+        new AbortController().signal,
+      );
+      if (cloneCompletion.status !== 'completed') throw new Error('Expected completed clone readback');
+      expect(editThrough(cloneCompletion.admission, buyerA, 'Clone bound text')).toBe(base + 1);
+      await waitFor(() => expect(server.getAcceptedEditRevision()).toBe(base + 1));
+      await waitFor(() => expect(readJournal(cloneStorage).pendingEdit).toBeUndefined());
+      editQuestion('Original bound text');
+      await waitFor(() => expect(readJournal(sessionStorage).conflict).toBeDefined());
+      if (mode === 'ahead') editQuestion('Original bound text, written later');
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)); });
+      const own = mode === 'ahead' ? 'Original bound text, written later' : 'Original bound text';
+      expect(readJournal(sessionStorage).unsentSeal?.revision).toBe(mode === 'ahead' ? base + 2 : base + 1);
+      return { orig, view, base, clone, cloneStorage, cloneAdmission: cloneCompletion.admission, own };
+    }
+
+    async function reloadBound(server: ReturnType<typeof createServerHarness>, key: string,
+      previous: { orig: { continuity: MarketplaceListingContinuity }; view: ReturnType<typeof render> }) {
+      previous.view.unmount();
+      previous.orig.continuity.dispose();
+      advanceAuthSessionOwner(false);
+      const orig = server.makeDocumentContinuity();
+      const view = render(renderMarketplaceSurface(orig.continuity, key));
+      return { orig, view };
+    }
+
+    it('copies only the text this tab shows, confirms it, selects it when the clipboard is refused and offers nothing when empty', async () => {
+      const server = createServerHarness();
+      server.setHandoff({ accountId: buyerA, method: 'password' });
+      const { view } = await anonymousOriginal(server, 'copy-own');
+      const cloneStorage = copyStorage(sessionStorage);
+      const { clone, unbind, admission } = await anonymousClone(server, cloneStorage);
+      expect(editThrough(admission(), null, 'Clone text B')).toBe(2);
+      await waitFor(() => expect(server.getAcceptedEditRevision()).toBe(2));
+      await waitFor(() => expect(readJournal(cloneStorage).pendingEdit).toBeUndefined());
+      editQuestion('My own text A');
+      await waitFor(() => expect(readJournal(sessionStorage).conflict).toBeDefined());
+      expect((await screen.findByText(copy.writerConflict)).getAttribute('role')).toBe('alert');
+      const start = server.calls.length;
+
+      // A native, enabled, focusable button whose accessible name says the result.
+      const button = screen.getByRole<HTMLButtonElement>('button', { name: copy.copyOwnQuestion });
+      expect(button.tagName).toBe('BUTTON');
+      expect(button.type).toBe('button');
+      expect(button.disabled).toBe(false);
+      expect(button.tabIndex).toBe(0);
+      button.focus();
+      expect(document.activeElement).toBe(button);
+
+      // Success: exactly the visible text, with a visible confirmation announced politely.
+      const writeText = vi.fn(async (_text: string) => undefined);
+      let restoreClipboard = stubClipboard(writeText);
+      await act(async () => { fireEvent.click(button); });
+      expect(writeText).toHaveBeenCalledExactlyOnceWith('My own text A');
+      expect((await screen.findByText(copy.ownQuestionCopied)).getAttribute('role')).toBe('status');
+      restoreClipboard();
+
+      // The confirmation belongs to the copied text only.
+      editQuestion('My own text A, edited');
+      expect(screen.queryByText(copy.ownQuestionCopied)).toBeNull();
+
+      // Refused clipboard: the visible text is selected in the question field for the reader to copy.
+      const refused = vi.fn(async (_text: string) => { throw new DOMException('Denied', 'NotAllowedError'); });
+      restoreClipboard = stubClipboard(refused);
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: copy.copyOwnQuestion })); });
+      expect(refused).toHaveBeenCalledExactlyOnceWith('My own text A, edited');
+      expect((await screen.findByText(copy.ownQuestionSelected)).getAttribute('role')).toBe('status');
+      const field = screen.getByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' });
+      expect(document.activeElement).toBe(field);
+      expect(field.value.slice(field.selectionStart, field.selectionEnd)).toBe('My own text A, edited');
+      restoreClipboard();
+
+      // No clipboard at all takes the same path.
+      editQuestion('My own text A, once more');
+      restoreClipboard = stubClipboard(undefined);
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: copy.copyOwnQuestion })); });
+      expect(await screen.findByText(copy.ownQuestionSelected)).toBeTruthy();
+      expect(field.value.slice(field.selectionStart, field.selectionEnd)).toBe('My own text A, once more');
+      restoreClipboard();
+
+      // Nothing to copy: no button, the conflict stays visible.
+      editQuestion('');
+      expect(screen.getByText(copy.writerConflict)).toBeTruthy();
+      expect(screen.queryByRole('button', { name: copy.copyOwnQuestion })).toBeNull();
+
+      // Copying never wrote anywhere and never touched the other tab.
+      expect(server.calls.slice(start).filter(c => c.path.startsWith('/listing-continuity/checkpoint'))).toHaveLength(0);
+      expect(readThrough(admission(), null)).toEqual({ question: 'Clone text B', revision: 2 });
+      unbind();
+      clone.continuity.dispose();
+      view.unmount();
+      server.disposeAll();
+    });
+
+    it.each(['equal', 'ahead'] as const)(
+      "shows this tab's own sealed text after a reload of a divergent bound tab, not saved for sign-in (%s)",
+      async mode => {
+        const server = createServerHarness();
+        server.setHandoff({ accountId: buyerA, method: 'password' });
+        const conflict = await boundConflict(server, `bound-reload-${mode}`, mode);
+        const { base, clone, cloneStorage, cloneAdmission, own } = conflict;
+        const custody = server.getCustody();
+        const minimumRevision = server.getMinimumRevision();
+        const journal = sessionStorage.getItem(LISTING_WRITER_JOURNAL);
+        const sealedSlot = sessionStorage.getItem(slot);
+        const cloneSlot = cloneStorage.getItem(slot);
+        const cloneJournal = cloneStorage.getItem(LISTING_WRITER_JOURNAL);
+        clone.continuity.dispose();
+
+        const start = server.calls.length;
+        const { view } = await reloadBound(server, `bound-reload-${mode}-reload`, conflict);
+        await waitFor(() => expect(currentQuestion()).toBe(own));
+        const field = screen.getByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' });
+        if (mode === 'equal') {
+          // The seal is the server's revision: the existing verified admission shows it with the conflict.
+          expect(await screen.findByText(copy.writerConflict)).toBeTruthy();
+          expect(screen.queryByText(copy.writerConflictReloaded)).toBeNull();
+        } else {
+          // Ahead of the server: shown read-only, marked as not saved for sign-in, with no action that writes.
+          expect((await screen.findByText(copy.writerConflictReloaded)).getAttribute('role')).toBe('alert');
+          expect(screen.queryByText(copy.writerConflict)).toBeNull();
+          expect(field.readOnly).toBe(true);
+          expect(screen.queryByRole('button', { name: 'Ask allAI' })).toBeNull();
+          expect(screen.queryByRole('button', { name: copy.askSeller })).toBeNull();
+          expect(screen.queryByText('Listing Q&A is unavailable for this session.')).toBeNull();
+        }
+        const writeText = vi.fn(async (_text: string) => undefined);
+        const restoreClipboard = stubClipboard(writeText);
+        await act(async () => { fireEvent.click(screen.getByRole('button', { name: copy.copyOwnQuestion })); });
+        expect(writeText).toHaveBeenCalledExactlyOnceWith(own);
+        expect(await screen.findByText(copy.ownQuestionCopied)).toBeTruthy();
+        restoreClipboard();
+        await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)); });
+
+        // Nothing was written, no floor moved, and the other tab's edit and text are untouched.
+        expect(writesSince(server, start)).toHaveLength(0);
+        expect(server.getCustody()).toEqual(custody);
+        expect(server.getAcceptedEditRevision()).toBe(base + 1);
+        expect(server.getMinimumRevision()).toBe(minimumRevision);
+        expect(sessionStorage.getItem(LISTING_WRITER_JOURNAL)).toBe(journal);
+        expect(sessionStorage.getItem(slot)).toBe(sealedSlot);
+        expect(cloneStorage.getItem(slot)).toBe(cloneSlot);
+        expect(cloneStorage.getItem(LISTING_WRITER_JOURNAL)).toBe(cloneJournal);
+        expect(readThrough(cloneAdmission, buyerA)).toBeUndefined();
+        const cloneAgain = server.makeDocumentContinuity(cloneStorage);
+        const cloneReload = await cloneAgain.continuity.returnAdapter.reconcile(
+          { document, pathname: destination },
+          new AbortController().signal,
+        );
+        if (cloneReload.status !== 'completed') throw new Error('Expected the other tab to reload completed');
+        expect(readThrough(cloneReload.admission, buyerA)).toEqual({ question: 'Clone bound text', revision: base + 1 });
+        cloneAgain.continuity.dispose();
+        expect(writes.createInquiry).not.toHaveBeenCalled();
+        view.unmount();
+        server.disposeAll();
+      },
+    );
+
+    it('shows nothing after a bound reload when a revision floor is above the conflicted seal', async () => {
+      const server = createServerHarness();
+      server.setHandoff({ accountId: buyerA, method: 'password' });
+      const conflict = await boundConflict(server, 'bound-floor', 'ahead');
+      conflict.clone.continuity.dispose();
+      server.setMinimumRevision(conflict.base + 3);
+      const journal = sessionStorage.getItem(LISTING_WRITER_JOURNAL);
+      const start = server.calls.length;
+      const { orig, view } = await reloadBound(server, 'bound-floor-reload', conflict);
+      const result = await orig.continuity.returnAdapter.reconcile(
+        { document, pathname: destination },
+        new AbortController().signal,
+      );
+      expect(result.status).not.toBe('completed');
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)); });
+      expect(currentQuestion()).toBe('');
+      expect(screen.queryByText(copy.writerConflictReloaded)).toBeNull();
+      expect(screen.queryByText(conflict.own)).toBeNull();
+      expect(screen.queryByRole('button', { name: copy.copyOwnQuestion })).toBeNull();
+      expect(orig.continuity.returnAdapter.conflictText?.current()).toBeUndefined();
+      expect(writesSince(server, start)).toHaveLength(0);
+      expect(sessionStorage.getItem(LISTING_WRITER_JOURNAL)).toBe(journal);
+      view.unmount();
+      server.disposeAll();
+    });
+
+    it.each(['equal', 'ahead'] as const)(
+      "shows this tab's own text after a reload of a divergent anonymous tab (%s)",
+      async mode => {
+        const server = createServerHarness();
+        server.setHandoff({ accountId: buyerA, method: 'password' });
+        const original = await anonymousOriginal(server, `anon-reload-${mode}`);
+        const cloneStorage = copyStorage(sessionStorage);
+        const { clone, unbind, admission } = await anonymousClone(server, cloneStorage);
+        expect(editThrough(admission(), null, 'Clone anonymous text')).toBe(2);
+        await waitFor(() => expect(server.getAcceptedEditRevision()).toBe(2));
+        await waitFor(() => expect(readJournal(cloneStorage).pendingEdit).toBeUndefined());
+        editQuestion('Original anonymous text');
+        await waitFor(() => expect(readJournal(sessionStorage).conflict).toBeDefined());
+        if (mode === 'ahead') editQuestion('Original anonymous text, written later');
+        await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)); });
+        const own = mode === 'ahead' ? 'Original anonymous text, written later' : 'Original anonymous text';
+        // The journal keeps the conflicted seal; a later anonymous edit is sealed in this tab's slot only.
+        expect(readJournal(sessionStorage).unsentSeal?.revision).toBe(2);
+        expect(server.getAcceptedEditRevision()).toBe(2);
+        const custody = server.getCustody();
+        const journal = sessionStorage.getItem(LISTING_WRITER_JOURNAL);
+        const cloneSlot = cloneStorage.getItem(slot);
+        unbind();
+        clone.continuity.dispose();
+
+        original.view.unmount();
+        original.orig.continuity.dispose();
+        const start = server.calls.length;
+        const orig = server.makeDocumentContinuity();
+        const view = render(renderMarketplaceSurface(orig.continuity, `anon-reload-${mode}-reload`));
+        await waitFor(() => expect(currentQuestion()).toBe(own));
+        expect(await screen.findByText(copy.writerConflict)).toBeTruthy();
+        const writeText = vi.fn(async (_text: string) => undefined);
+        const restoreClipboard = stubClipboard(writeText);
+        await act(async () => { fireEvent.click(screen.getByRole('button', { name: copy.copyOwnQuestion })); });
+        expect(writeText).toHaveBeenCalledExactlyOnceWith(own);
+        restoreClipboard();
+        await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)); });
+        expect(writesSince(server, start)).toHaveLength(0);
+        expect(server.getCustody()).toEqual(custody);
+        expect(sessionStorage.getItem(LISTING_WRITER_JOURNAL)).toBe(journal);
+        expect(cloneStorage.getItem(slot)).toBe(cloneSlot);
+        view.unmount();
+        server.disposeAll();
+      },
+    );
+
+    it('withdraws the conflict text and its copy action when the session expires in the tab', async () => {
+      const server = createServerHarness();
+      server.setHandoff({ accountId: buyerA, method: 'password' });
+      const conflict = await boundConflict(server, 'bound-expiry', 'ahead');
+      conflict.clone.continuity.dispose();
+      const start = server.calls.length;
+
+      // In the tab: the conflicted text is shown with its copy action until the session expires.
+      expect(screen.getByText(copy.writerConflict)).toBeTruthy();
+      expect(screen.getByRole('button', { name: copy.copyOwnQuestion })).toBeTruthy();
+      server.advanceTime(60_000);
+      await act(async () => { window.dispatchEvent(new FocusEvent('focus')); });
+      await waitFor(() => expect(currentQuestion()).toBe(''));
+      expect(screen.queryByText(copy.writerConflict)).toBeNull();
+      expect(screen.queryByRole('button', { name: copy.copyOwnQuestion })).toBeNull();
+      expect(writesSince(server, start)).toHaveLength(0);
+      conflict.view.unmount();
+      server.disposeAll();
+    });
+
+    it('withdraws the held conflict text and its copy action when the session expires after a bound reload', async () => {
+      const fresh = createServerHarness();
+      fresh.setHandoff({ accountId: buyerA, method: 'password' });
+      const second = await boundConflict(fresh, 'bound-expiry-2', 'ahead');
+      second.clone.continuity.dispose();
+      const freshStart = fresh.calls.length;
+      const { orig, view } = await reloadBound(fresh, 'bound-expiry-2-reload', second);
+      await waitFor(() => expect(currentQuestion()).toBe(second.own));
+      expect(screen.getByText(copy.writerConflictReloaded)).toBeTruthy();
+      fresh.advanceTime(60_000);
+      await act(async () => { window.dispatchEvent(new FocusEvent('focus')); });
+      await waitFor(() => expect(currentQuestion()).toBe(''));
+      expect(screen.queryByText(copy.writerConflictReloaded)).toBeNull();
+      expect(screen.queryByRole('button', { name: copy.copyOwnQuestion })).toBeNull();
+      expect(orig.continuity.returnAdapter.conflictText?.current()).toBeUndefined();
+      expect(writesSince(fresh, freshStart)).toHaveLength(0);
+      view.unmount();
+      fresh.disposeAll();
+    });
+
+    it('re-acquires and completes a sign-in navigation that went stale while the server still names its accepted edit', async () => {
+      const server = createServerHarness();
+      server.setHandoff({ accountId: buyerA, method: 'password' });
+      const { view } = await anonymousOriginal(server, 'nav-stale');
+      const baseEventId = server.getAcceptedEditEventId();
+      const cloneStorage = copyStorage(sessionStorage);
+      const { clone, unbind, admission } = await anonymousClone(server, cloneStorage);
+
+      // The clone takes the epoch for an edit that never reaches the server: the accepted edit is unchanged.
+      server.injectFailure(LISTING_CHECKPOINT_EDIT_PATH, 'network');
+      editThrough(admission(), null, 'Clone edit lost in transit');
+      await waitFor(() => expect(server.getWriterEpoch()).toBe(2));
+      await waitFor(() => expect(server.calls.filter(c => c.path === LISTING_CHECKPOINT_EDIT_PATH)).toHaveLength(2));
+      unbind();
+      clone.continuity.dispose();
+      expect(server.getAcceptedEditRevision()).toBe(1);
+
+      const start = server.calls.length;
+      fireEvent.click(screen.getByRole('button', { name: copy.askSeller }));
+      fireEvent.click(screen.getByRole('button', { name: copy.sellerSignIn }));
+      await waitFor(() => expect(router.push).toHaveBeenCalledExactlyOnceWith(loginHref));
+      const navigations = server.calls.slice(start).filter(c => c.path === LISTING_CHECKPOINT_NAVIGATION_PATH)
+        .map(c => c.body as { epoch: number; acceptedEventId: string });
+      expect(navigations).toEqual([
+        expect.objectContaining({ epoch: 1, acceptedEventId: baseEventId }),
+        expect.objectContaining({ epoch: 3, acceptedEventId: baseEventId }),
+      ]);
+      expect(server.calls.slice(start).filter(c => c.path === LISTING_CHECKPOINT_DOCUMENT_PATH).map(c => c.body)).toEqual([
+        expect.objectContaining({ epoch: 0, recover: true }),
+        expect.objectContaining({ epoch: 2, acceptedRevision: 1, acceptedEventId: baseEventId }),
+      ]);
+      expect(server.calls.slice(start).filter(c => c.path === LISTING_CHECKPOINT_EDIT_PATH)).toHaveLength(0);
+      expect(server.getWriterEpoch()).toBe(3);
+      expect(server.getAcceptedEditRevision()).toBe(1);
+      expect(server.getNavigation()).toEqual({ attemptId, revision: 1 });
+      expect(readJournal(sessionStorage).conflict).toBeUndefined();
+      expect(screen.queryByText(copy.writerConflict)).toBeNull();
       view.unmount();
       server.disposeAll();
     });
