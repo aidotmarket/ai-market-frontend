@@ -61,6 +61,12 @@ export type ListingAdmission = {
  * missing or pending, so the widget withholds all checkpoint and legacy data. */
 export const ListingContinuity = createContext<ListingAdmission | null | undefined>(undefined);
 
+/** This tab's own question held read-only after a reload in a two-tab conflict. Grants no authority. */
+export type ListingConflictTextValue = Readonly<{ listingId: string; destination: string; question: string }>;
+
+/** Provided only while no admission is delivered for the route. Display and copy only. */
+export const ListingConflictText = createContext<ListingConflictTextValue | undefined>(undefined);
+
 export function listingQuestionSelectionText(snapshot: Snapshot<'listing'>, selection: ListingQuestionSelection) {
   const turn = selection.kind === 'turn' ? snapshot.turns.find(turn => turn.ordinal === selection.ordinal) : undefined;
   return selection.kind === 'draft' && snapshot.draftRevision === selection.draftRevision

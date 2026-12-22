@@ -122,6 +122,23 @@ type WriterRecord = Readonly<{
   conflict?: ConflictRecord;
 }>;
 
+/**
+ * This tab's own sealed question after a reload in a writer conflict, when the seal is ahead of the server's
+ * accepted edit. It was opened under the server-issued grant (authority and expiry) above every revision floor
+ * and is the journal's own conflicted seal. Display and copy only: it is never written anywhere.
+ */
+type HeldConflictText = Readonly<{
+  scope: Pick<ListingScope, 'flowId' | 'visitId'>;
+  listingId: string;
+  destination: string;
+  accountId: string;
+  owner: number;
+  startedAt: number;
+  expiresAt: number;
+  revision: number;
+  question: string;
+}>;
+
 type LiveActivation = Readonly<{
   activationId: string;
   epoch: number;
@@ -415,6 +432,10 @@ export function createMarketplaceListingContinuity(
   const notifyAdapter = () => adapterListeners.forEach(listener => listener());
   const notifyAll = () => { notifyOwner(); notifyAdapter(); };
   const notifyConflict = () => conflictListeners.forEach(listener => listener());
+  const conflictTextListeners = new Set<() => void>();
+  const notifyConflictText = () => conflictTextListeners.forEach(listener => listener());
+  let heldConflict: HeldConflictText | undefined;
+  let heldConflictTimer: ReturnType<typeof setTimeout> | undefined;
 
   function enqueueFlowOperation<T>(flowId: string, work: () => Promise<T>): Promise<T> {
     const previous = flowQueues.get(flowId) ?? Promise.resolve();
@@ -1282,6 +1303,43 @@ export function createMarketplaceListingContinuity(
       activeBound.key.fill(0);
       activeBound = undefined;
     }
+    holdConflictText(undefined);
+  }
+
+  /**
+   * Replaces the read-only conflict text. Grants no authority: it is a plain string for display and copying,
+   * withdrawn with the bound session (owner change, sign-out, revocation, hidden page, dispose) and at expiry.
+   */
+  function holdConflictText(next: HeldConflictText | undefined) {
+    if (heldConflict === next || (heldConflict && next && JSON.stringify(heldConflict) === JSON.stringify(next))) return;
+    clearTimeout(heldConflictTimer);
+    heldConflictTimer = undefined;
+    heldConflict = next;
+    if (next) {
+      const now = clock.now();
+      if (now !== undefined) {
+        heldConflictTimer = setTimeout(() => {
+          heldConflictTimer = undefined;
+          notifyConflictText();
+        }, Math.max(0, next.expiresAt - now));
+      }
+    }
+    notifyConflictText();
+  }
+
+  /** The held conflict text while the same owner, account, route, unexpired grant and conflicted seal still hold. */
+  function currentConflictText(): HeldConflictText | undefined {
+    const held = heldConflict;
+    if (!held || disposed || !capable || !win || !isListingPasswordReturnEnabled()) return;
+    const auth = useAuthStore.getState();
+    if (authSessionOwner() !== held.owner || !auth.hydrated || !auth.isAuthenticated
+      || authSessionIdentity(auth) !== held.accountId || win.location.pathname !== held.destination
+      || scopeIsRevoked(held.scope)) return;
+    const now = clock.now();
+    if (now === undefined || now < held.startedAt || now >= held.expiresAt) return;
+    const state = readWriterState(held.scope.flowId);
+    if (!state?.conflict || state.unsentSeal?.revision !== held.revision) return;
+    return held;
   }
 
   function scopeIsRevoked(scope: Pick<ListingScope, 'flowId' | 'visitId'>): boolean {
@@ -1841,6 +1899,7 @@ export function createMarketplaceListingContinuity(
     journalRaw: string,
     serverApprovedRevision: number,
   ): ListingAdmission {
+    holdConflictText(undefined);
     if (activeBound && activeBound.attemptId === selection.attemptId && activeBound.accountId === accountId
       && activeBound.authOwner === owner && activeBound.credential === credential
       && scopeMatches(activeBound.scope, scope) && sameBytes(activeBound.key, key)) {
@@ -2144,6 +2203,52 @@ export function createMarketplaceListingContinuity(
         let serverApprovedRevision = restored.readbackRevision ?? approvedGrant.minimumRevision;
         let readbackRevision: number | undefined;
         const entryState = documentEntryReadback.get(receiptKey);
+        const sealed = checked.snapshot;
+        /**
+         * A writer conflict refuses recovery by design (another tab's edit is never overwritten), so no admission
+         * follows. This tab's own seal ahead of the server is held as read-only text only when it re-opens now under
+         * the same server grant, clock and revision floors, and is exactly the journal's conflicted seal. Nothing
+         * is written, no floor moves and the document readback entry is left unchanged.
+         */
+        const holdOwnConflictText = () => {
+          if (!onDestination || !stillSameContext() || sealed.accountId !== accountId
+            || sealed.revision <= serverApprovedRevision || sealed.revision < restored.grant.minimumRevision
+            || (entryState !== undefined && sealed.revision < entryState.floor)
+            || (restored.readbackRevision !== undefined && sealed.revision < restored.readbackRevision)) return;
+          const conflicted = readWriterState(selection.flowId);
+          if (!conflicted?.conflict || conflicted.unsentSeal?.revision !== sealed.revision
+            || serverApprovedRevision < conflicted.acceptedRevision) return;
+          try {
+            if (win.sessionStorage.getItem(LISTING_TAB_FENCE) !== fenceRaw) return;
+            const reloaded = loadListingReturnJournal(win.sessionStorage, discovery, true);
+            if (reloaded.status !== 'found' || reloaded.raw !== loaded.raw) return;
+          } catch {
+            return;
+          }
+          const reopened = openCheckpoint({
+            scope: journal.scope,
+            storage: win.sessionStorage,
+            authorization: () => restored.grant,
+            authorizationTime: () => clock.now(),
+          }, 'restore', credential, restored.key);
+          if (reopened.status !== 'ready') return;
+          const read = reopened.checkpoint.read();
+          reopened.checkpoint.release();
+          if (read.status !== 'active' || read.snapshot.kind !== 'listing' || read.snapshot.accountId !== accountId
+            || read.snapshot.revision !== sealed.revision || !read.snapshot.draft.question.trim()
+            || !stillSameContext()) return;
+          holdConflictText(Object.freeze({
+            scope: Object.freeze({ flowId: journal.scope.flowId, visitId: journal.scope.visitId }),
+            listingId: journal.scope.resourceId,
+            destination: journal.scope.destination,
+            accountId,
+            owner: observedOwner,
+            startedAt: restored.grant.startedAt,
+            expiresAt: restored.grant.expiresAt,
+            revision: sealed.revision,
+            question: read.snapshot.draft.question,
+          }));
+        };
         if (checked.snapshot.accountId === null) {
           if ((entryState !== undefined && entryState.readbackRevision !== undefined)
             || checked.snapshot.revision !== journal.operation.revision
@@ -2199,6 +2304,7 @@ export function createMarketplaceListingContinuity(
                 combinedSignal,
               );
               if (recoveredRevision === undefined || recoveredRevision !== checked.snapshot.revision || !stillSameContext()) {
+                if (recoveredRevision === undefined) holdOwnConflictText();
                 restored.key.fill(0);
                 return { status: 'unavailable' };
               }
@@ -2284,6 +2390,13 @@ export function createMarketplaceListingContinuity(
       } finally {
         if (activeRequest === requestController) activeRequest = undefined;
       }
+    },
+    conflictText: {
+      current: currentConflictText,
+      subscribe(listener) {
+        conflictTextListeners.add(listener);
+        return () => { conflictTextListeners.delete(listener); };
+      },
     },
     isCurrent(completion, origin) {
       if (!activeBound || completion.admission !== activeBound.admission

@@ -10,7 +10,7 @@ import { useAllAILocale } from '@/components/allai/AllAIContext';
 import AllAIMarkdown from '@/components/allai/AllAIMarkdown';
 import { authSessionOwner, isAuthSessionOwner, subscribeAuthSessionOwner } from '@/lib/auth-session-owner';
 import { MAX_CHECKPOINT_BYTES } from '@/lib/continuity/checkpoint';
-import { isListingQuestionProtected, openListingCheckpoint, selectedListingQuestion, type ListingAdmission } from '@/lib/continuity/listing';
+import { isListingQuestionProtected, ListingConflictText, openListingCheckpoint, selectedListingQuestion, type ListingAdmission } from '@/lib/continuity/listing';
 import { ListingAdmissionInput, ListingAdmissionResourceOwner } from '@/lib/continuity/listing-admission';
 import type { ListingReturnEntry } from '@/lib/continuity/listing-admission-http';
 import { LISTING_TURN_TIMEOUT_MS } from '@/lib/continuity/listing-admission-http';
@@ -124,6 +124,9 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
     () => conflictSource?.current() ?? false,
     () => false,
   );
+  const held = useContext(ListingConflictText);
+  const questionField = useRef<HTMLTextAreaElement>(null);
+  const [copied, setCopied] = useState<{ text: string; result: 'copied' | 'selected' }>();
   const returnedDraft = useRef<{ admission: ListingAdmission; question: string }>(null);
   const suspendedAdmissions = useRef(new WeakSet<ListingAdmission>());
   const controls = useRef<{
@@ -605,7 +608,39 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
   const { snapshot, draft, expired, writeFailed, unsavedTurn, sellerChoice, restoredQuestion, sellerPending, sellerUnconfirmed,
     sellerConflict, sellerError, inquiryId } = admission?.qualifiedClock && !admission.recovery && !visible
     ? { snapshot: null, expired: view.expired } : view;
-  const question = snapshot?.draft.question ?? (expired ? (visible ? draft ?? '' : '') : initialInput?.question ?? '');
+  // This tab's own text after a reload in a two-tab conflict: read-only, never saved, shown only while visible.
+  const heldQuestion = !snapshot && !admission && visible && held?.listingId === listingId && held.destination === destination
+    ? held.question : undefined;
+  const question = snapshot?.draft.question ?? heldQuestion
+    ?? (expired ? (visible ? draft ?? '' : '') : initialInput?.question ?? '');
+  const showWriterConflict = writerConflict && (snapshot !== null || Boolean(expired && question));
+  const copyResult = copied?.text === question ? copied.result : undefined;
+  // Copies only the text this tab shows in its question field. A refused clipboard selects it for the reader.
+  const copyOwnQuestion = async () => {
+    const text = question;
+    if (!text.trim()) return;
+    try {
+      if (!navigator.clipboard?.writeText) throw new Error('Clipboard unavailable');
+      await navigator.clipboard.writeText(text);
+      setCopied({ text, result: 'copied' });
+    } catch {
+      const field = questionField.current;
+      if (field && field.value === text) {
+        field.focus();
+        field.select();
+      }
+      setCopied({ text, result: 'selected' });
+    }
+  };
+  const copyOwnQuestionAction = question.trim() ? <div className="mt-2">
+    <button type="button" onClick={() => void copyOwnQuestion()}
+      className="min-h-11 rounded-lg border border-[#3F51B5] px-3 py-2 text-sm font-medium text-[#3F51B5]">
+      {copy.copyOwnQuestion}
+    </button>
+    {copyResult && <p role="status" className="mt-1">
+      {copyResult === 'copied' ? copy.ownQuestionCopied : copy.ownQuestionSelected}
+    </p>}
+  </div> : null;
   const pending = snapshot?.turns.at(-1)?.result.kind === 'pending';
   const sellerButton = (text: string, ordinal?: number) => {
     if (admission?.recovery || isListingQuestionProtected(snapshot, text)) return null;
@@ -663,12 +698,16 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
           {copy.cancel}
         </button>
       </div>}
-      {!returnHold && !snapshot && (!initialEditable || initialInput) && <p role="status" className="mb-3 text-sm text-gray-700">
+      {!returnHold && heldQuestion !== undefined && <div className="mb-3 text-sm text-gray-700">
+        <p role="alert">{copy.writerConflictReloaded}</p>
+        {copyOwnQuestionAction}
+      </div>}
+      {!returnHold && !snapshot && heldQuestion === undefined && (!initialEditable || initialInput) && <p role="status" className="mb-3 text-sm text-gray-700">
         {expired && visible && draft ? 'Listing Q&A expired. Your draft is available to copy.'
           : initialInput?.pending ? 'Opening Listing Q&A…' : 'Listing Q&A is unavailable for this session.'}
       </p>}
-      <textarea aria-label="Your question" autoComplete="off" rows={3} value={question}
-        readOnly={expired || (!snapshot && !initialEditable)}
+      <textarea ref={questionField} aria-label="Your question" autoComplete="off" rows={3} value={question}
+        readOnly={expired || heldQuestion !== undefined || (!snapshot && !initialEditable)}
         onChange={(event) => {
           const current = controls.current;
           if (current && current.admission === admission) current.accept({ type: 'edit-question', question: event.target.value });
@@ -714,7 +753,10 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
         <Link href={`/dashboard/inquiries/${encodeURIComponent(inquiryId)}`} className="underline">{copy.viewInquiry}</Link>
       </p>}
       {writeFailed && <p role="alert" className="mt-2 text-sm text-gray-700">Your last change could not be saved.</p>}
-      {writerConflict && <p role="alert" className="mt-2 text-sm text-gray-700">{copy.writerConflict}</p>}
+      {showWriterConflict && <div className="mt-2 text-sm text-gray-700">
+        <p role="alert">{copy.writerConflict}</p>
+        {copyOwnQuestionAction}
+      </div>}
       {unsavedTurn && (
         <div className="mt-2 flex gap-3 text-sm text-[#3F51B5]">
           <button type="button" onClick={() => controls.current?.retry(false)}>Retry saving result</button>

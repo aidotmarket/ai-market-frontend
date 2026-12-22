@@ -10,7 +10,7 @@ import {
   stageListingPasswordSignupTransition,
   syncListingPasswordSignupTransition,
 } from '@/lib/continuity/listing-password-auth';
-import { ListingContinuity, listingQuestionSelectionText, selectedListingQuestion, type ListingAdmission, type ListingReturnIntent } from '@/lib/continuity/listing';
+import { ListingConflictText, ListingContinuity, listingQuestionSelectionText, selectedListingQuestion, type ListingAdmission, type ListingConflictTextValue, type ListingReturnIntent } from '@/lib/continuity/listing';
 import { isRevision, type Snapshot } from '@/lib/continuity/state';
 import { validateListingRedirect } from '@/lib/redirect';
 import { authSessionIdentity, useAuthStore } from '@/store/auth';
@@ -42,6 +42,14 @@ export type ListingReturnAdapter = {
   isCurrent: (completion: Completion, origin: Origin) => boolean;
   /** Signal when the current decision may have changed, including while foregrounded. */
   subscribe: (invalidate: () => void) => () => void;
+  /**
+   * Read-only text of this tab's own question after a reload in a two-tab conflict, when no admission can be
+   * delivered. Display and copy only: it grants no authority and is never written.
+   */
+  conflictText?: {
+    current: () => ListingConflictTextValue | undefined;
+    subscribe: (listener: () => void) => () => void;
+  };
 };
 
 type ReturnVisit = {
@@ -157,6 +165,8 @@ export function ListingReturnBoundary({ adapter, initialAdmission, initialProvid
   const [delivery, setDelivery] = useState<{ path: string; adapter: ListingReturnAdapter; admission: ListingAdmission } | null>(null);
   const providerView = useSyncExternalStore(initialProvider?.subscribe ?? subscribeAbsent,
     initialProvider?.snapshot ?? emptyListingAdmission, emptyListingAdmission);
+  const conflictText = useSyncExternalStore(adapter.conflictText?.subscribe ?? subscribeAbsent,
+    () => adapter.conflictText?.current(), () => undefined);
   // An installed admission provider owns initial admission exclusively.
   const admissionAtEntry = initialProvider ? providerView.admission : initialAdmission;
   useLayoutEffect(() => initialProvider?.observeRoute(pathname), [initialProvider, pathname]);
@@ -512,7 +522,10 @@ export function ListingReturnBoundary({ adapter, initialAdmission, initialProvid
       ? { canEdit: initialProvider.canEdit, edit: initialProvider.edit,
         observeResource: initialProvider.observeResource, entry: providerView.entry, returnHold: providerView.returnHold } : null}>
       <ListingAdmissionResourceOwner.Provider value={initialProvider?.bindResource}>
-        <ListingContinuity.Provider value={admission}>{children}</ListingContinuity.Provider>
+        <ListingContinuity.Provider value={admission}>
+          <ListingConflictText.Provider value={admission || !conflictText || conflictText.destination !== pathname ? undefined
+            : conflictText}>{children}</ListingConflictText.Provider>
+        </ListingContinuity.Provider>
       </ListingAdmissionResourceOwner.Provider>
     </ListingAdmissionInput.Provider>
   </ListingSignupNavigation.Provider>;
