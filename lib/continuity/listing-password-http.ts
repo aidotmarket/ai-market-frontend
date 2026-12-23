@@ -930,8 +930,8 @@ export async function advanceListingBoundCheckpoint(
 export type ListingBoundQuestionResult = Readonly<{
   response: ListingQuestionResponse;
   /**
-   * True once the server is finished with this Idempotency-Key: the answer stream opened, or a 409 said the turn
-   * completed, was interrupted or did not match. Asking again then needs a fresh key. Otherwise the same question
+   * True once the server is finished with this Idempotency-Key: the answer stream opened, a 409 said the turn
+   * completed, was interrupted or did not match, or the server answered 429 or 403. Asking again then needs a fresh key. Otherwise the same question
    * may be retried with the same key.
    */
   keyConsumed: boolean;
@@ -1014,14 +1014,21 @@ export async function streamBoundListingQuestion(
       // fresh question from the customer, under a fresh key, may follow.
       return { response: { interrupted: true }, keyConsumed: true };
     }
+    // The server claims the key before it can answer 429, and may answer 403 after the claim; either way it then
+    // closes the key as interrupted, so only a fresh key may follow. A 403 before the claim looks the same, and a
+    // fresh key is harmless there because the server never stored the old one.
     if (response.status === 429) {
-      const refusal = await untilAborted(signal, () => readBoundedJson(response, signal, 429));
+      const refusal = await untilAborted(signal, () => readBoundedJson(response, signal, 429)).catch(() => undefined);
       if (exact(refusal, ['error']) && refusal.error === 'rate_limited') {
-        return { response: { outcome: 'rate_limited' }, keyConsumed: false };
+        return { response: { outcome: 'rate_limited' }, keyConsumed: true };
       }
-      return unavailable;
+      return { ...unavailable, keyConsumed: true };
     }
-    // 403 and any other status are unavailable.
+    if (response.status === 403) {
+      void response.body?.cancel().catch(() => undefined);
+      return { ...unavailable, keyConsumed: true };
+    }
+    // Any other status is unavailable.
     void response.body?.cancel().catch(() => undefined);
   } catch {
     // Transport failure, parse failure or cancellation fails closed without touching anonymous sessions.

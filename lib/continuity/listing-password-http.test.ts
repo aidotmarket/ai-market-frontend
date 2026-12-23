@@ -269,7 +269,7 @@ describe('listing-password-http offline request assertions across all nine mount
       body: JSON.stringify(advancePayload),
     });
 
-    // 9. /listing-continuity/return/stream (403 fails closed without touching anonymous stream)
+    // 9. /listing-continuity/return/stream (403 fails closed without touching anonymous stream, and needs a fresh key)
     await expect(
       streamBoundListingQuestion(
         fetcher,
@@ -282,7 +282,7 @@ describe('listing-password-http offline request assertions across all nine mount
         signal,
         turnId,
       ),
-    ).resolves.toEqual({ response: { interrupted: true }, keyConsumed: false });
+    ).resolves.toEqual({ response: { interrupted: true }, keyConsumed: true });
     expect(fetcher).toHaveBeenNthCalledWith(5, apiOrigin + LISTING_RETURN_STREAM_PATH, {
       ...baseFetchInit,
       headers: {
@@ -654,10 +654,8 @@ describe('POST /listing-continuity/return/stream (S2208 signed-in listing answer
     ['missing no-store', () => sse({ cache: 'private' })],
     ['JSON content-type on 200', () => sse({ type: 'application/json' })],
     ['text/plain content-type on 200', () => sse({ type: 'text/plain' })],
-    ['403 unavailable', () => json(403, { error: 'unavailable' })],
     ['404', () => json(404, { detail: 'Not Found' })],
     ['500', () => json(500, { error: 'internal' })],
-    ['429 with another error', () => json(429, { error: 'busy' })],
     ['409 with extra fields', () => json(409, { error: 'turn_conflict', status: 'pending', retryAfter: 1 })],
     ['409 with an unknown status', () => json(409, { error: 'turn_conflict', status: 'queued' })],
     ['409 with another error', () => json(409, { error: 'conflict', status: 'pending' })],
@@ -668,9 +666,21 @@ describe('POST /listing-continuity/return/stream (S2208 signed-in listing answer
     expect(fetcher).toHaveBeenCalledTimes(1);
   });
 
-  it('maps 429 rate_limited to the rate_limited outcome', async () => {
+  it('maps 429 rate_limited to the rate_limited outcome and consumes the key the server closed', async () => {
     const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(json(429, { error: 'rate_limited' }));
-    await expect(ask(fetcher)).resolves.toEqual({ response: { outcome: 'rate_limited' }, keyConsumed: false });
+    await expect(ask(fetcher)).resolves.toEqual({ response: { outcome: 'rate_limited' }, keyConsumed: true });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['403 unavailable', () => json(403, { error: 'unavailable' })],
+    ['403 with another body', () => makeResponse(LISTING_RETURN_STREAM_PATH, 'denied', { status: 403, type: 'text/plain' })],
+    ['429 with another error', () => json(429, { error: 'busy' })],
+    ['429 that is not JSON', () => makeResponse(LISTING_RETURN_STREAM_PATH, 'slow down', { status: 429, type: 'text/plain' })],
+  ])('maps %s to unavailable and consumes the key, which the server may have closed as interrupted', async (_case, reply) => {
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(reply());
+    await expect(ask(fetcher)).resolves.toEqual({ response: { interrupted: true }, keyConsumed: true });
+    expect(fetcher).toHaveBeenCalledTimes(1);
   });
 
   it.each([

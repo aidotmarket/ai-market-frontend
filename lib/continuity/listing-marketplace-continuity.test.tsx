@@ -1909,17 +1909,29 @@ describe('listing-marketplace-continuity return adapter, document owner and flag
       await waitFor(() => expect(s.latestTurnText()).toContain(
         anonymousAllAIResources('en').safeOutcomes.rate_limited));
 
-      // 403 is unavailable. The rate-limited key was never used by the server, so the exact retry keeps it.
+      // The server closed the rate-limited key as interrupted, so asking again uses a fresh key, not a 409.
+      // With nothing queued the server answers 403 unavailable, which may also come after the claim.
       await s.ask(true);
-      expect(s.keyOf(7)).toBe(s.keyOf(6));
+      expect(s.keyOf(7)).not.toBe(s.keyOf(6));
       await waitFor(() => expect(s.latestTurnText()).toContain(copy.turnInterrupted));
       expect(s.server.calls.some(c => c.path === '/listing-continuity/stream')).toBe(false);
+
+      // After that 403 the next try again uses a fresh key.
+      s.server.queueBoundStream({ status: 500, payload: { error: 'internal' } });
+      await s.ask(true);
+      expect(s.keyOf(8)).not.toBe(s.keyOf(7));
+      await waitFor(() => expect(s.latestTurnText()).toContain(copy.turnInterrupted));
+
+      // A 500 says nothing about the key, so the exact retry still keeps it.
+      await s.ask(true);
+      expect(s.keyOf(9)).toBe(s.keyOf(8));
+      await waitFor(() => expect(s.latestTurnText()).toContain(copy.turnInterrupted));
 
       // A different question never inherits a retained key.
       editQuestion('A different question about the license');
       await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Ask allAI' })); });
-      await waitFor(() => expect(s.streamCalls()).toHaveLength(9));
-      expect(s.keyOf(8)).not.toBe(s.keyOf(7));
+      await waitFor(() => expect(s.streamCalls()).toHaveLength(11));
+      expect(s.keyOf(10)).not.toBe(s.keyOf(9));
 
       s.view.unmount();
       s.server.disposeAll();
