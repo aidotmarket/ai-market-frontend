@@ -97,6 +97,25 @@ export async function getDataRequestResponses(requestId: string, signal?: AbortS
   return Array.isArray(res.data) ? res.data : res.data.items;
 }
 
+export interface UpdateDataRequestResponsePayload {
+  status?: 'under_review' | 'accepted' | 'rejected' | 'withdrawn';
+  proposal?: string;
+  proposed_price?: number;
+  proposed_currency?: string;
+  proposed_timeline?: string;
+}
+
+export async function updateDataRequestResponse(
+  responseId: string,
+  payload: UpdateDataRequestResponsePayload,
+): Promise<DataRequestResponse> {
+  const res = await api.patch<DataRequestResponse>(
+    `/responses/${encodeURIComponent(responseId)}`,
+    payload,
+  );
+  return res.data;
+}
+
 interface MyDataRequestListItem extends DataRequestListItem {
   draft_fields?: Pick<DataRequestListItem, 'title'> | null;
 }
