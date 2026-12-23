@@ -16,7 +16,7 @@ import { formatPrice, formatDate } from '@/lib/format';
 import { formatListingActionError } from '@/lib/listing-action-error';
 import { dangerSecondaryButtonClass, secondaryButtonClass } from '@/components/ui/button-styles';
 import type { SellerListingItem } from '@/types';
-import { heldStatus, ListingReadinessNote, listingReadiness, listingStatus, readPayoutsStatus, sellerTermsHref, type PayoutsStatus } from './listing-status';
+import { heldStatus, ListingReadinessNote, listingNote, listingReadiness, listingStatus, readPayoutsStatus, sellerTermsHref, type PayoutsStatus } from './listing-status';
 
 type ListingRow = SellerListingItem & { structured_metadata?: unknown };
 
@@ -200,6 +200,7 @@ function OwnerListings({ userId }: { userId: string }) {
             const href = `/dashboard/listings/${encodeURIComponent(listing.id)}`;
             const readiness = listingReadiness(listing, pendingTerms.ids.has(listing.id), payoutsStatus);
             const status = readiness?.href ? heldStatus : listingStatus(listing.status);
+            const note = listingNote(listing.status, readiness);
             return (
               <li key={listing.id} className="min-w-0 rounded-xl border border-gray-200 bg-white p-4 shadow-sm sm:p-5">
                 <div className="flex flex-wrap items-start justify-between gap-x-6 gap-y-3">
@@ -215,7 +216,7 @@ function OwnerListings({ userId }: { userId: string }) {
                   </div>
                   <div className="min-w-0 flex-[1_1_15rem] text-sm [overflow-wrap:anywhere]">
                     <span className={`inline-block rounded-full px-2.5 py-1 text-xs font-semibold ${status.style}`}>{status.label}</span>
-                    {readiness && <ListingReadinessNote readiness={readiness} className="mt-1.5 text-gray-700" />}
+                    {note && <ListingReadinessNote readiness={note} className="mt-1.5 text-gray-700" />}
                   </div>
                 </div>
                 <div className="mt-4 flex flex-wrap items-start gap-2">
