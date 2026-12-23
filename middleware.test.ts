@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { NextRequest, NextResponse, type NextFetchEvent } from 'next/server';
 import { unstable_doesMiddlewareMatch } from 'next/experimental/testing/server';
 import { config, middleware } from './middleware';
+import { LISTING_DATA_HEADER } from './lib/listing-http-status';
 
 describe('AI crawler middleware', () => {
   const fetchMock = vi.fn();
@@ -162,6 +163,83 @@ describe('AI crawler middleware', () => {
       `https://backend.example/api/v1/public/listing-disposition/${uuid}?version=2`,
       `https://backend.example/api/v1/public/listings/resolve/${uuid}`,
     ]);
+  });
+
+  describe('listing ?lang= (J7-03)', () => {
+    const plain = {id: 'listing-1', slug: 'some-slug', title: 'Sales data', available_locales: ['es', 'zh'], active_locale: null};
+    const translated = (locale: string) => ({...plain, title: `Sales data ${locale}`, active_locale: locale});
+    const snapshotOf = (response: Response) =>
+      JSON.parse(decodeURIComponent(response.headers.get(`x-middleware-request-${LISTING_DATA_HEADER}`)!));
+    beforeEach(() => {
+      fetchMock.mockImplementation(async (url: string) => {
+        const lang = /[?&]lang=([^&]*)/.exec(url)?.[1];
+        return url.includes('/public/listings/') ? Response.json(lang ? translated(lang) : plain) : new Response(null, {status: 204});
+      });
+    });
+    const readUrls = () => fetchMock.mock.calls.map(([url]) => url as string).filter(url => url.includes('/public/listings/'));
+
+    it.each([
+      ['an unknown language', '?lang=fr'],
+      ['a malformed value', '?lang=es%22%3E%3Cscript%3E'],
+      ['an over-long tag', `?lang=es-${'a'.repeat(20)}`],
+      ['a case variant', '?lang=ES'],
+      ['an empty value', '?lang='],
+      ['a repeated value', '?lang=es&lang=zh'],
+      ['a repeated identical value', '?lang=es&lang=es'],
+    ])('ignores %s and never sends it to the backend', async (_, query) => {
+      const response = await middleware(request(`/listings/some-slug${query}`, 'Chrome'), event);
+      expect(readUrls()).toEqual([fullReadUrl]);
+      expect(snapshotOf(response)).toEqual(plain);
+    });
+
+    it('sends a language the listing has and forwards that translation, uncached', async () => {
+      const response = await middleware(request('/listings/some-slug?lang=es', 'Chrome'), event);
+      expect(readUrls()).toEqual([fullReadUrl, `${fullReadUrl}?lang=es`]);
+      expect(snapshotOf(response)).toEqual(translated('es'));
+      expect(response.headers.get('cache-control')).toBe('no-store');
+    });
+
+    it('never serves one language for another across requests', async () => {
+      const snapshots = [];
+      for (const query of ['?lang=es', '?lang=zh', '', '?lang=es']) {
+        snapshots.push(snapshotOf(await middleware(request(`/listings/some-slug${query}`, 'Chrome'), event)).active_locale);
+      }
+      expect(snapshots).toEqual(['es', 'zh', null, 'es']);
+    });
+
+    it.each([
+      ['a failed read', () => new Response(null, {status: 503})],
+      ['a network error', () => { throw new TypeError('fetch failed'); }],
+      ['an untranslated answer', () => Response.json(plain)],
+      ['another listing', () => Response.json({...translated('es'), id: 'other'})],
+    ])('keeps the original-language page after %s on the translated read', async (_, answer) => {
+      fetchMock.mockImplementation(async (url: string) => url.includes('lang=') ? answer() : Response.json(plain));
+      const response = await middleware(request('/listings/some-slug?lang=es', 'Chrome'), event);
+      expect(response.status).toBe(200);
+      expect(snapshotOf(response)).toEqual(plain);
+    });
+
+    it('sends no ?lang= when the listing has no translations', async () => {
+      for (const available_locales of [undefined, null, []]) {
+        fetchMock.mockReset().mockImplementation(async () => Response.json({...plain, available_locales}));
+        await middleware(request('/listings/some-slug?lang=es', 'Chrome'), event);
+        expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([fullReadUrl]);
+      }
+    });
+
+    it('keeps a listed ?lang= and the version on the UUID redirect, and drops an unlisted one', async () => {
+      const uuid = 'edcae881-b66a-4d3e-abbe-1fb8984954ee';
+      for (const [lang, location] of [
+        ['es', 'https://ai.market/listings/some-slug?version=2&lang=es'],
+        ['fr', 'https://ai.market/listings/some-slug?version=2'],
+      ]) {
+        fetchMock.mockClear();
+        const response = await middleware(request(`/listings/${uuid}?version=2&lang=${lang}`, 'Chrome'), event);
+        expect(response.status).toBe(308);
+        expect(response.headers.get('location')).toBe(location);
+        expect(readUrls()).toEqual([`https://backend.example/api/v1/public/listings/resolve/${uuid}`]);
+      }
+    });
   });
 
   it.each(['/listings-private', '/requests-private'])('excludes %s even for GPTBot', async (path) => {

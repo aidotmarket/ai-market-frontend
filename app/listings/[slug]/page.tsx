@@ -28,7 +28,7 @@ import ListingPurchasePanel from '@/components/ListingPurchasePanel';
 import UsdcLargePurchaseRequest from '@/components/UsdcLargePurchaseRequest';
 import EnterpriseSettlementRequest from '@/components/EnterpriseSettlementRequest';
 import { enterpriseSettlementDisplayable } from '@/lib/enterprise-settlement';
-import { syntheticListingFetchOptions } from '@/lib/public-listing-read';
+import { listingLocales, syntheticListingFetchOptions } from '@/lib/public-listing-read';
 import ScanFindingsBadge from '@/components/listings/ScanFindingsBadge';
 import BackendListingHtml from '@/components/BackendListingHtml';
 import { ListingTagPills } from '@/components/listing/ListingTagPill';
@@ -50,18 +50,11 @@ const DATASET_JSONLD_ENABLED = process.env.NEXT_PUBLIC_ENABLE_DATASET_JSONLD !==
 
 interface Props {
   params: Promise<{ slug: string }>;
-  searchParams?: Promise<{ version?: string | string[]; lang?: string | string[] }>;
+  searchParams?: Promise<{ version?: string | string[] }>;
 }
 
-function readLangParam(value?: string | string[]): string | undefined {
-  const raw = Array.isArray(value) ? value[0] : value;
-  const trimmed = raw?.trim();
-  return trimmed && /^[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8})*$/.test(trimmed) ? trimmed : undefined;
-}
-
-export async function generateMetadata({ params, searchParams }: Props): Promise<Metadata> {
+export async function generateMetadata({ params }: Props): Promise<Metadata> {
   const { slug } = await params;
-  const lang = readLangParam((await searchParams)?.lang);
 
   const requestHeaders = await headers();
   if (LISTING_UUID.test(slug)) {
@@ -70,12 +63,9 @@ export async function generateMetadata({ params, searchParams }: Props): Promise
 
 
   const userAgent = requestHeaders.get('user-agent');
-  const snapshot = lang ? undefined : forwardedListing(requestHeaders);
+  const snapshot = forwardedListing(requestHeaders);
   if (snapshot) await verifyCurrentListing(snapshot);
-  const listing: ListingDetail | null = snapshot ?? await (lang
-    ? fetchListingForRequest(slug, userAgent, lang)
-    : fetchListingForRequest(slug, userAgent)
-  ).catch(error => {
+  const listing: ListingDetail | null = snapshot ?? await fetchListingForRequest(slug, userAgent).catch(error => {
     if (error instanceof ListingUnavailable) return null;
     throw error;
   });
@@ -91,23 +81,25 @@ export async function generateMetadata({ params, searchParams }: Props): Promise
     : listing.short_description || listing.description?.slice(0, 200) || '';
   const descriptionMetadata = description === undefined ? {} : { description };
   const ogImage = listing.share_card_url || '/og/home.png';
-
-  const canonicalUrl = `https://ai.market/listings/${listing.slug}`;
-  const languageAlternates = listing.available_locales?.length
-    ? Object.fromEntries([
-        ['x-default', canonicalUrl],
-        ...listing.available_locales.map((loc) => [loc, `${canonicalUrl}?lang=${encodeURIComponent(loc)}`]),
-      ])
+  // J7-03: a translated read (active_locale) is its own canonical; the plain address is x-default.
+  const plainUrl = `https://ai.market/listings/${listing.slug}`;
+  const locales = listingLocales(listing);
+  const localeUrl = (locale: string) => `${plainUrl}?${new URLSearchParams({lang: locale})}`;
+  const activeLocale = typeof listing.active_locale === 'string' && locales.includes(listing.active_locale)
+    ? listing.active_locale : undefined;
+  const canonical = activeLocale ? localeUrl(activeLocale) : plainUrl;
+  const languages = locales.length
+    ? {'x-default': plainUrl, ...Object.fromEntries(locales.map(locale => [locale, localeUrl(locale)]))}
     : undefined;
 
   return {
     title,
     ...descriptionMetadata,
-    alternates: { canonical: canonicalUrl, ...(languageAlternates ? { languages: languageAlternates } : {}) },
+    alternates: { canonical, ...(languages ? { languages } : {}) },
     openGraph: {
       title,
       ...descriptionMetadata,
-      url: `https://ai.market/listings/${listing.slug}`,
+      url: canonical,
       type: 'website',
       siteName: 'ai.market',
       images: [{ url: ogImage, width: 1200, height: 630, alt: title }],
@@ -140,13 +132,11 @@ function listingsBreadcrumbHref(referrer: string | null): string {
 
 export default async function ListingDetailPage({ params, searchParams }: Props) {
   const { slug } = await params;
-  const resolvedSearchParams = await searchParams;
-  const version = resolvedSearchParams?.version;
-  const lang = readLangParam(resolvedSearchParams?.lang);
+  const version = (await searchParams)?.version;
   const requestedVersionId = (Array.isArray(version) ? version[0] : version) ?? null;
 
   const requestHeaders = await headers();
-  const snapshot = lang ? undefined : forwardedListing(requestHeaders);
+  const snapshot = forwardedListing(requestHeaders);
 
   // UUID redirect: resolve UUID → slug, 308 redirect
   if (LISTING_UUID.test(slug)) {
@@ -160,10 +150,7 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
 
   const userAgent = requestHeaders.get('user-agent');
   if (snapshot) await verifyCurrentListing(snapshot);
-  const listing: ListingWithSamples | null = snapshot ?? await (lang
-    ? fetchListingForRequest(slug, userAgent, lang)
-    : fetchListingForRequest(slug, userAgent)
-  ).catch(failClosed);
+  const listing: ListingWithSamples | null = snapshot ?? await fetchListingForRequest(slug, userAgent).catch(failClosed);
   if (!listing) {
     notFound();
   }

@@ -20,3 +20,19 @@ export function requestPublicListing(apiBase: string | undefined, ref: string, u
     ...(signal ? {signal} : {}),
   });
 }
+
+// A language tag that fits the backend's 16-character ?lang= limit.
+const LISTING_LOCALE = /^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8}){0,3}$/;
+
+// The listing's own translations (J7-03); absent, null, empty or junk entries give none.
+export function listingLocales(listing: unknown): string[] {
+  const locales = (listing as {available_locales?: unknown} | null)?.available_locales;
+  if (!Array.isArray(locales)) return [];
+  return [...new Set(locales.filter((locale): locale is string =>
+    typeof locale === 'string' && locale.length <= 16 && LISTING_LOCALE.test(locale)))];
+}
+
+// A single ?lang= value naming one of the listing's translations; anything else is ignored.
+export function listedLocale(listing: unknown, requested: readonly string[]): string | undefined {
+  return requested.length === 1 && listingLocales(listing).includes(requested[0]) ? requested[0] : undefined;
+}

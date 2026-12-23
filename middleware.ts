@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse, type NextFetchEvent } from 'next/server';
 import { LISTING_DATA_HEADER, LISTING_UUID, listingHttpStatus, listingIsWithdrawn, listingUnavailableResponse } from './lib/listing-http-status';
-import { requestPublicListing } from './lib/public-listing-read';
+import { listedLocale, requestPublicListing } from './lib/public-listing-read';
 import { detectAiBot } from './lib/aiBot';
 import { attributeAIVisit, carryAIReferralTag } from './lib/ai-referral';
 import { detectPreviewBot } from './lib/previewBot';
@@ -195,12 +195,27 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
         if (status === 200) {
           if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return listingUnavailableResponse(503);
           const slug = 'slug' in payload ? payload.slug : undefined;
+          // Only a language the listing has reaches the backend or the redirect.
+          const lang = listedLocale(payload, request.nextUrl.searchParams.getAll('lang'));
           if (LISTING_UUID.test(decodedRef) && typeof slug === 'string' && slug && slug !== decodedRef) {
             targetUrl = new URL(`/listings/${encodeURIComponent(slug)}`, request.url);
             if (version !== null) targetUrl.searchParams.set('version', version);
+            if (lang) targetUrl.searchParams.set('lang', lang);
             carryAIReferralTag(request, targetUrl);
           } else {
-            listingData = encodeURIComponent(JSON.stringify(payload));
+            let snapshot: object = payload;
+            if (lang) {
+              // A failed translated read keeps the original-language page.
+              const translated: unknown = await readListingWithRetry(deadline, async signal => {
+                const response = await requestPublicListing(apiBase, decodedRef, userAgent, signal, lang);
+                return response.status === 200 ? response.json() : undefined;
+              }).catch(() => undefined);
+              if (translated && typeof translated === 'object' && 'id' in payload && 'id' in translated &&
+                  translated.id === payload.id && 'active_locale' in translated && translated.active_locale === lang) {
+                snapshot = translated;
+              }
+            }
+            listingData = encodeURIComponent(JSON.stringify(snapshot));
             listingId = 'id' in payload ? payload.id : undefined;
           }
         } else {
