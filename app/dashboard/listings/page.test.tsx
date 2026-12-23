@@ -9,7 +9,7 @@ import { LISTING_ACTION_FALLBACK, LISTING_ACTION_WORKSPACE } from '@/lib/listing
 
 const auth = vi.hoisted(() => ({ user: { id: 'seller-a' }, hydrated: true, isAuthenticated: true, isLoading: false }));
 vi.mock('@/store/auth', () => ({ useAuthStore: Object.assign(() => auth, { getState: () => auth }) }));
-const navigation = vi.hoisted(() => ({ push: vi.fn(), toast: vi.fn(), accept: vi.fn() }));
+const navigation = vi.hoisted(() => ({ push: vi.fn(), toast: vi.fn() }));
 const api = vi.hoisted(() => ({
   getMyListings: vi.fn(),
   getPendingSellerTermsListings: vi.fn(),
@@ -18,21 +18,18 @@ const api = vi.hoisted(() => ({
   publishListing: vi.fn(),
   deleteListing: vi.fn(),
 }));
-const legal = vi.hoisted(() => ({ getCurrentTerms: vi.fn() }));
+const legal = vi.hoisted(() => ({ getCurrentTerms: vi.fn(), getTermsAcceptanceStatus: vi.fn() }));
 vi.mock('@/api/legal', () => legal);
-const termsGate = vi.hoisted(() => vi.fn(() => ({ TermsGatePrompt: () => null, checkingTerms: false, ensureTermsAccepted: navigation.accept })));
 vi.mock('@/api/listings', () => api);
 vi.mock('@/api/connect', () => api);
 vi.mock('next/navigation', () => ({ useRouter: () => ({ push: navigation.push }) }));
 vi.mock('@/components/Toast', () => ({ useToast: () => ({ toast: navigation.toast }) }));
-vi.mock('@/components/legal/TermsGate', () => ({
-  useTermsGate: termsGate,
-}));
 vi.mock('@/components/listings/SellerShareControls', () => ({ default: ({ listingId }: { listingId: string }) => <button data-testid={`share-${listingId}`}>Share</button> }));
 
 beforeEach(() => {
   Object.assign(auth, { user: { id: 'seller-a' }, hydrated: true, isAuthenticated: true, isLoading: false });
-  navigation.accept.mockImplementation((action: () => void) => action());
+  // Not accepted: Edit must still open the editor, since opening it binds nothing.
+  legal.getTermsAcceptanceStatus.mockResolvedValue({ accepted: false });
   legal.getCurrentTerms.mockResolvedValue({ terms_version: '1.1' });
   api.getMyListings.mockResolvedValue({ data: [{
     id: 'listing-1', title: 'Seller dataset', status: 'published',
@@ -41,7 +38,7 @@ beforeEach(() => {
   api.getConnectStatus.mockResolvedValue({ data: { payouts_enabled: true } });
   api.getPendingSellerTermsListings.mockResolvedValue({ data: { count: 0, listings: [] } });
 });
-afterEach(() => { cleanup(); vi.resetAllMocks(); });
+afterEach(() => { cleanup(); vi.resetAllMocks(); vi.unstubAllEnvs(); });
 
 it('renders listings with enabled payouts on the happy path', async () => {
   render(<ListingsPage />);
@@ -162,7 +159,6 @@ it('prompts sellers with inherited listings to accept Terms 1.1', async () => {
   render(<ListingsPage />);
   const link = await screen.findByRole('link', { name: 'Fix seller Terms' });
   expect(link.getAttribute('href')).toBe('/legal/terms/accept?context=seller&redirect=%2Fdashboard%2Flistings');
-  expect(termsGate).toHaveBeenCalledWith('seller');
   expect(screen.getByText('Live — not buyable yet')).toBeTruthy();
   expect(screen.queryByRole('link', { name: 'Review and accept Terms 1.1' })).toBeNull();
 });
@@ -319,19 +315,42 @@ it.each(['unmount', 'signed out', 'admission loading'])('retires outstanding pag
   expect(api.getMyListings).toHaveBeenLastCalledWith({ skip: 0, limit: 21 });
 });
 
-it('clears confirmation on page change and retires a delayed TermsGate edit callback', async () => {
-  let accepted!: () => void;
-  navigation.accept.mockImplementation((action: () => void) => { accepted = action; });
+it('clears confirmation on page change', async () => {
   api.getMyListings.mockResolvedValueOnce({ data: rows(1, 21) }).mockResolvedValueOnce({ data: rows(21, 1) });
   render(<ListingsPage />); await screen.findByText('Owner row 1');
   const first = screen.getByText('Owner row 1').closest('li')!;
-  fireEvent.click(within(first).getByRole('button', { name: 'Edit' }));
   fireEvent.click(within(first).getByRole('button', { name: 'Delete' }));
   expect(button('Delete listing')).toBeTruthy();
   fireEvent.click(button('Next')); await screen.findByText('Owner row 21');
   expect(screen.queryByRole('button', { name: 'Delete listing' })).toBeNull();
-  accepted(); expect(navigation.push).not.toHaveBeenCalled();
   expect(api.deleteListing).not.toHaveBeenCalled();
+});
+
+it.each(['published', 'unlisted', 'draft'])('opens the editor of a %s listing at once, with no Terms check or prompt, when Terms are not accepted', async status => {
+  vi.stubEnv('NEXT_PUBLIC_TERMS_GATE_ENFORCE', 'true');
+  api.getMyListings.mockResolvedValue({ data: [{ ...rows(1, 1)[0], status }] });
+  render(<ListingsPage />);
+  const row = within((await screen.findByText('Owner row 1')).closest('li')!);
+  const edit = row.getByRole('button', { name: 'Edit' }) as HTMLButtonElement;
+  expect(edit.disabled).toBe(false);
+  fireEvent.click(edit);
+  // Synchronous: nothing is awaited between the click and the navigation.
+  expect(navigation.push).toHaveBeenCalledExactlyOnceWith('/dashboard/listings/id-1/edit');
+  await act(async () => {});
+  expect(legal.getTermsAcceptanceStatus).not.toHaveBeenCalled();
+  expect(screen.queryByText('Accept Terms and Conditions')).toBeNull();
+  expect(screen.queryByText(/Please review and accept the ai.market Terms/)).toBeNull();
+  expect(navigation.toast).not.toHaveBeenCalled();
+});
+
+it('keeps Edit away from the editor while a row action is running', async () => {
+  const mutation = deferred<unknown>(); api.unpublishListing.mockReturnValue(mutation.promise);
+  render(<ListingsPage />); await screen.findByText('Seller dataset');
+  fireEvent.click(button('Unlist'));
+  expect(button('Edit').disabled).toBe(true);
+  fireEvent.click(button('Edit'));
+  expect(navigation.push).not.toHaveBeenCalled();
+  await act(async () => mutation.resolve({}));
 });
 
 it.each(['delete', 'unpublish'])('holds paging through %s acknowledgement and refreshes the current offset', async kind => {
@@ -402,7 +421,7 @@ it('keeps a failed mutation refresh truthful and manually retryable without rest
   expect(screen.queryByRole('button', { name: 'Delete listing' })).toBeNull();
 });
 
-it('preserves all owner statuses, sharing eligibility, TermsGate editing and delete cancellation', async () => {
+it('preserves all owner statuses, sharing eligibility, direct editing and delete cancellation', async () => {
   const statuses = [
     ['draft', 'Draft'], ['enhanced', 'Enhanced'], ['published', 'Live'], ['unlisted', 'Not public'],
     ['pending_review', 'Pending review'], ['suspended', 'Suspended'], ['archived', 'Archived'],
@@ -423,7 +442,6 @@ it('preserves all owner statuses, sharing eligibility, TermsGate editing and del
   });
   const draft = screen.getByText('Owner row 1').closest('li')!;
   fireEvent.click(within(draft).getByRole('button', { name: 'Edit' }));
-  expect(navigation.accept).toHaveBeenCalledTimes(1);
   expect(navigation.push).toHaveBeenCalledExactlyOnceWith('/dashboard/listings/id-1/edit');
   fireEvent.click(within(draft).getByRole('button', { name: 'Delete' })); fireEvent.click(button('Cancel'));
   expect(api.deleteListing).not.toHaveBeenCalled();
