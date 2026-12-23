@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { getGatewayDelivery, gatewayErrorCode, refusedReplacesJti, reissueGatewayPermission, reportGatewayProblem, supersededDetails } from '@/api/gatewayDelivery';
+import TechnicalDetails from '@/components/TechnicalDetails';
 import type { GatewayBlockedCode, GatewayDelivery, GatewayDeliveryFile, GatewayPermission } from '@/types/gatewayDelivery';
 
 export const BLOCKED_MESSAGES: Record<GatewayBlockedCode, string> = {
@@ -47,6 +48,11 @@ const OUT_OF_DATE = 'Nothing changed and no new link was used. The page now show
 const LOAD_FAILED = 'Nothing changed and no new link was used. The current state did not load. The page will try again.';
 const LET_FINISH = 'If a download is still running, let it finish.';
 const QUOTA_NOTE = 'That uses one of the 5 new links you can get for this file in 24 hours.';
+// file.sha256 is the purchased version's record of this file. Downloads are not
+// checked automatically; Verify file compares a copy the buyer picks, in the browser.
+export const VERIFY_FILE_HINT = 'To check a copy you downloaded, choose it under Verify file. We compare it with the file in the version you bought.';
+export const VERIFY_MATCH = 'This file matches the file in the version you bought.';
+export const VERIFY_MISMATCH = 'This file does not match the file in the version you bought. Report a problem.';
 
 // clock.current is the buyer clock minus the server clock in ms, or null while
 // no answer has told us the server time. Without it the buyer clock alone never
@@ -199,7 +205,7 @@ function FileRow({ file, orderId, reload, report, disputable, clock }: { file: G
     next.onmessage = (event: MessageEvent<{ progress?: number; result?: string }>) => {
       if (event.data.progress !== undefined) setVerification(`Checking ${event.data.progress}%`);
       if (event.data.result) {
-        setVerification(event.data.result === 'match' ? 'File matches the committed SHA-256.' : event.data.result === 'mismatch' ? 'File does not match. Report a problem.' : 'Could not check this file.');
+        setVerification(event.data.result === 'match' ? VERIFY_MATCH : event.data.result === 'mismatch' ? VERIFY_MISMATCH : 'Could not check this file.');
         next.terminate();
         if (worker.current === next) worker.current = null;
       }
@@ -229,7 +235,7 @@ function FileRow({ file, orderId, reload, report, disputable, clock }: { file: G
   return <li className="border-t border-gray-200 py-4" data-testid="gateway-file">
     <p className="font-medium">{file.display_name}</p>
     <p className="text-sm text-gray-600">{file.state === 'delivered' ? 'Delivered' : file.state === 'in_progress' ? 'In progress' : 'Not started'} · {formatBytes(file.transmitted_bytes)} sent of {formatBytes(file.size_bytes)}</p>
-    <p className="break-all text-xs text-gray-600">SHA-256: {file.sha256}</p>
+    <TechnicalDetails className="mt-1" items={[{ label: 'SHA-256 of this file in the version you bought', value: file.sha256 }]} />
     {activePermission && file.state !== 'delivered' && <div className="mt-2 flex flex-wrap gap-2">
       <a href={activePermission.browser_url} referrerPolicy="no-referrer" className="rounded bg-indigo-700 px-3 py-2 text-sm text-white">Download file</a>
       {command && <button type="button" className="rounded border px-3 py-2 text-sm" onClick={() => { if (!navigator.clipboard) { setMessage('Could not copy command.'); return; } void navigator.clipboard.writeText(command).then(() => setMessage('Command copied.')).catch(() => setMessage('Could not copy command.')); }}>Copy resume command</button>}
@@ -243,7 +249,8 @@ function FileRow({ file, orderId, reload, report, disputable, clock }: { file: G
     {resumeAvailable && canReissue && !activePermission && <button type="button" disabled={busy || stale} className="mt-2 mr-2 rounded border px-3 py-2 text-sm disabled:opacity-50" onClick={() => reissue('resume')}>Resume download</button>}
     {canReissue && !activePermission && !restartRejected && <button type="button" disabled={busy || stale} className="mt-2 rounded border px-3 py-2 text-sm disabled:opacity-50" onClick={() => reissue('restart')}>Restart download</button>}
     {disputable && (file.reissue.blocked_code === 'coverage_exhausted' || resumeAvailable || file.reissue.blocked_code === 'gateway_revoked') && <button type="button" className="ml-2 text-sm text-indigo-700 underline" onClick={() => report(file.file_id)}>Report a problem</button>}
-    <label className="mt-3 block text-sm">Verify file <input type="file" className="mt-1 block text-sm" onChange={(event) => { const picked = event.currentTarget.files?.[0]; event.currentTarget.value = ''; verify(picked); }} /></label>
+    <p className="mt-3 text-sm text-gray-600">{VERIFY_FILE_HINT}</p>
+    <label className="mt-1 block text-sm">Verify file <input type="file" className="mt-1 block text-sm" onChange={(event) => { const picked = event.currentTarget.files?.[0]; event.currentTarget.value = ''; verify(picked); }} /></label>
     {verification && <p role="status" className="mt-1 text-sm">{verification}</p>}
     {notice && <p role="status" className="mt-1 text-sm">{notice}</p>}
     {message && <p role="alert" className="mt-1 text-sm text-red-700">{message}</p>}

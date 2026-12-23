@@ -5,8 +5,12 @@ import type {SamplePreviewChoice} from '@/api/sellerListingReview';
 import { useAuthStore } from '@/store/auth';
 import { newDecision, nativeSession, readPreview, reviewRevokePreview, revokePreview, type PreviewStatus, type PreviewRevoke, type DecisionReview } from '@/api/connector-seller-settings';
 import NativeSellerAuth from '@/components/NativeSellerAuth';
+import TechnicalDetails from '@/components/TechnicalDetails';
 
 export const PREVIEW_CONSENT_WORDING = 'Allow AI preview of this exact approved public sample for the selected grants and Claude profile (at most 5 rows / 2 KB).';
+// Saved consent names one publication version and one sample set. The status
+// line above (from the server) says whether it still applies to the current one.
+export const CONSENT_SCOPE = 'Consent applies to one exact publication and sample. If either changes, the saved consent no longer applies.';
 const buttonClass = 'rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm font-medium disabled:opacity-50';
 export default function SellerPreviewConsent({ listingId, amendmentAvailable = false }: { listingId: string; amendmentAvailable?: boolean }) {
   const { user, token } = useAuthStore();
@@ -56,11 +60,14 @@ export function PreviewConsentScreen({ listingId, amendmentAvailable = false }: 
     </div>
     </>}
     {status && <><p className="text-sm text-gray-600">Saved consent: {status.enabled ? 'On for the current sample' : 'Off, revoked or stale'} · Version {status.version}</p>
+      <p className="text-sm text-gray-600">{CONSENT_SCOPE}</p>
+      <TechnicalDetails items={[
+        { label: 'Publication version ID', value: status.publication_version_id },
+        { label: 'Current sample SHA-256', value: status.sample_set_hash ?? 'Unavailable' },
+        { label: 'Consented publication version ID', value: status.consent_publication_version_id ?? 'None' },
+        { label: 'Consented sample SHA-256', value: status.consent_sample_set_hash ?? 'None' },
+      ]} />
       <dl className="grid grid-cols-[minmax(0,1fr)_minmax(0,2fr)] gap-x-4 gap-y-2 text-sm">
-        <dt className="text-gray-600">Publication version</dt><dd className="break-all font-mono text-xs text-gray-900">{status.publication_version_id}</dd>
-        <dt className="text-gray-600">Current sample digest</dt><dd className="break-all font-mono text-xs text-gray-900">{status.sample_set_hash ?? 'Unavailable'}</dd>
-        <dt className="text-gray-600">Consented publication</dt><dd className="break-all font-mono text-xs text-gray-900">{status.consent_publication_version_id ?? 'None'}</dd>
-        <dt className="text-gray-600">Consented sample digest</dt><dd className="break-all font-mono text-xs text-gray-900">{status.consent_sample_set_hash ?? 'None'}</dd>
         <dt className="text-gray-600">Current grants</dt><dd className="break-all font-mono text-xs text-gray-900">{status.grant_ids.join(', ') || 'None reported'}</dd>
         <dt className="text-gray-600">Current profiles</dt><dd className="break-all text-gray-900">{status.profiles.join(', ') || 'None reported'}</dd>
       </dl></>}
@@ -68,7 +75,7 @@ export function PreviewConsentScreen({ listingId, amendmentAvailable = false }: 
       {status && <button className={buttonClass} disabled={busy || !status.consent_publication_version_id || !status.consent_sample_set_hash} onClick={() => void revoke()}>Revoke AI preview consent</button>}
       <button className={buttonClass} onClick={() => { decision.current = null; setRetry(n => n + 1); }}>Refresh consent status</button>
     </div>
-    {review && <section aria-label="Exact server preview withdrawal review" className="space-y-3 rounded-lg border border-indigo-200 p-4"><pre className="max-h-64 overflow-auto rounded-lg border border-gray-200 bg-gray-50 p-3 font-mono text-xs text-gray-900">{JSON.stringify(review.result, null, 2)}</pre><button className={buttonClass} disabled={busy} onClick={() => void confirmRevoke()}>Confirm revoke AI preview consent</button></section>}
+    {review && <section aria-label="Exact server preview withdrawal review" className="space-y-3 rounded-lg border border-indigo-200 p-4"><p className="text-sm text-gray-700">Confirm to revoke AI preview consent for the publication and sample you consented to. Confirm applies only to this exact review.</p><details><summary className="cursor-pointer text-sm font-medium text-gray-700">Technical details</summary><pre className="mt-2 max-h-64 overflow-auto rounded-lg border border-gray-200 bg-gray-50 p-3 font-mono text-xs text-gray-900">{JSON.stringify(review.result, null, 2)}</pre></details><button className={buttonClass} disabled={busy} onClick={() => void confirmRevoke()}>Confirm revoke AI preview consent</button></section>}
     <NativeSellerAuth error={error} />
   </section>;
 }

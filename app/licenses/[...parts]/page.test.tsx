@@ -53,7 +53,11 @@ it('shows only the backend custom notice and hash', async () => {
   globalThis.fetch = vi.fn().mockResolvedValue({ ok: true, json: async () => ({ code: 'custom', sha256: hash, notice: 'Backend amber notice' }) });
   const html = renderToStaticMarkup(await LicencePage({ params: Promise.resolve({ parts: ['custom', hash] }) }));
   expect(html).toContain('Backend amber notice');
-  expect(html).toContain(`<p class="mt-6 break-all text-sm text-gray-600">SHA-256: <code>${hash}</code></p>`);
+  expect(html).toContain('This notice is for one exact licence document.');
+  const details = html.match(/<details[^>]*><summary[^>]*>Technical details<\/summary>[\s\S]*?<\/details>/)?.[0];
+  expect(details).toContain(hash);
+  expect(details).not.toMatch(/<details[^>]*\sopen/);
+  expect(html.replace(details!, '')).not.toContain(hash);
   expect(html).not.toContain('Full text');
   expect(html).not.toContain('Downloaded file SHA-256');
   expect(html).not.toContain('Licence record SHA-256');

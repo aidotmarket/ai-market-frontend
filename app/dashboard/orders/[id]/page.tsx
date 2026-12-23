@@ -1,7 +1,8 @@
 'use client';
 import { customerLoadError, customerActionError } from '@/lib/customerMessages';
 import PurchasedLicenseDisplay from '@/components/orders/PurchasedLicenseDisplay';
-import PurchaseEvidence from '@/components/orders/PurchaseEvidence';
+import PurchaseEvidence, { DeliveryBlockedNotice, purchaseEvidenceTechnicalDetails } from '@/components/orders/PurchaseEvidence';
+import TechnicalDetails, { type TechnicalDetail } from '@/components/TechnicalDetails';
 import AcceptedLicenseDocument from '@/components/orders/AcceptedLicenseDocument';
 import { deliveryPermitted } from '@/lib/order-purchase-evidence';
 
@@ -105,6 +106,7 @@ function OrderDetailVisit({ orderId, txIdParam, userId, sessionGeneration, issue
   const handleGatewayPresence = useCallback((present: boolean) => {
     setNonGatewayOrderId(present ? null : orderId);
   }, [orderId]);
+  const [licenceTechnicalDetails, setLicenceTechnicalDetails] = useState<TechnicalDetail[]>([]);
   const [downloadLoading, setDownloadLoading] = useState(false);
   const [workspaceDownloadReady, setWorkspaceDownloadReady] = useState<string | null>(null);
   useEffect(() => {setWorkspaceDownloadReady(null);}, [orderId]);
@@ -220,33 +222,31 @@ function OrderDetailVisit({ orderId, txIdParam, userId, sessionGeneration, issue
 
   const { badge: statusCss, label: statusLabel } = orderStatusPresentation(order.status);
 
+  const party = isBuyerOfRecord || isSellerOfRecord;
+  const technicalDetails = party ? [...purchaseEvidenceTechnicalDetails(order), ...licenceTechnicalDetails] : [];
+
+  // Reading order: summary, download (a delivery block leads it), actions,
+  // licence bought, description at purchase, history, then technical details.
   return (
     <RecoveryDisplayBoundary attempt={recovery.attempt} display={recovery.progress?.display} installed={order}><div>
       <Link href="/dashboard/orders" className="text-sm text-[#3F51B5] hover:underline mb-4 inline-block">
         &larr; Back to Purchases
       </Link>
 
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-        {/* Main info */}
-        <div className="lg:col-span-2 space-y-6">
-          {(isBuyerOfRecord || isSellerOfRecord) && <PurchaseEvidence order={order} isBuyerOfRecord={isBuyerOfRecord} />}
-          {(isBuyerOfRecord || isSellerOfRecord) && order.purchased_presentation !== undefined && <AcceptedLicenseDocument key={`accepted:${order.id}`} orderId={order.id} />}
-          {isBuyerOfRecord && <PurchasedLicenseDisplay orderId={order.id} listingId={order.listing_id} omitOriginalEvidence />}
-          {isBuyerOfRecord && deliveryAllowed && <GatewayDeliverySection key={`gateway:${order.id}`} orderId={order.id} onPresenceChange={handleGatewayPresence} />}
+      <div className="space-y-6">
           <RecoveryRenderBoundary resetKey={order} onFailure={() => { setRenderFailed(true); if (recovery.attempt) void recovery.attempt.stop('failed'); }}>
-          <div className="rounded-lg border border-gray-200 p-6">
-            <div className="flex items-center justify-between mb-4">
-              <h1 className="text-xl font-bold text-gray-900">Order #{order.id.slice(0, 8)}</h1>
+          <div className="rounded-lg border border-gray-200 p-6" data-order-section="summary">
+            <div className="flex flex-wrap items-start justify-between gap-3 mb-4">
+              <div>
+                <h1 className="text-xl font-bold text-gray-900">{order.listing_title || `Order #${order.id.slice(0, 8)}`}</h1>
+                {order.listing_title && <p className="mt-1 text-sm text-gray-500">Order #{order.id.slice(0, 8)}</p>}
+              </div>
               <span className={`inline-flex items-center rounded-full px-3 py-1 text-sm font-medium ${statusCss}`}>
                 {statusLabel}
               </span>
             </div>
 
             <dl className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-sm">
-              <div>
-                <dt className="text-gray-500">Listing</dt>
-                <dd className="font-medium text-gray-900">{order.listing_title}</dd>
-              </div>
               <div>
                 <dt className="text-gray-500">Seller</dt>
                 <dd className="font-medium text-gray-900">Identified to ai.market for this order</dd>
@@ -266,10 +266,10 @@ function OrderDetailVisit({ orderId, txIdParam, userId, sessionGeneration, issue
           </div>
           </RecoveryRenderBoundary>
 
-          <OrderTransaction key={`transaction:${sessionGeneration}`} issueProposal={issueProposal} orderId={orderId} txIdParam={txIdParam}
-            isBuyerOfRecord={isBuyerOfRecord} isSellerOfRecord={isSellerOfRecord} />
+          {/* Access / Download section. A blocked delivery is said first. */}
+          <div className="space-y-6" data-order-section="download">
+          {party && <DeliveryBlockedNotice order={order} />}
 
-          {/* Access / Download section */}
           {order.status === 'fulfilled' && isSellerOfRecord && !isBuyerOfRecord && (
             <p>Downloads are available to the buyer of this order.</p>
           )}
@@ -282,6 +282,8 @@ function OrderDetailVisit({ orderId, txIdParam, userId, sessionGeneration, issue
               </p>
             </div>
           )}
+
+          {isBuyerOfRecord && deliveryAllowed && <GatewayDeliverySection key={`gateway:${order.id}`} orderId={order.id} onPresenceChange={handleGatewayPresence} />}
 
           {order.workspace_delivery && deliveryAllowed && isBuyerOfRecord && !order.access_expired && String(order.status)==='pending_delivery' && <WorkspacePurchaseRecovery key={`recovery:${order.id}`} orderId={order.id} onReady={setOrder} />}
           {order.workspace_delivery && isBuyerOfRecord && !order.access_expired && downloadEligible && (workspaceDownloadReady === `${orderId}:${userId}` ? <WorkspaceDownload key={`download:${order.id}`} orderId={order.id} deliveryAccessState={order.delivery_access_state} /> : <WorkspaceDownloadActivation key={`activation:${sessionGeneration}`} onReady={() => setWorkspaceDownloadReady(`${orderId}:${userId}`)} />)}
@@ -304,6 +306,34 @@ function OrderDetailVisit({ orderId, txIdParam, userId, sessionGeneration, issue
               )}
             </div>
           )}
+          </div>
+
+          {/* Actions */}
+          <div className="space-y-6" data-order-section="actions">
+          <OrderTransaction key={`transaction:${sessionGeneration}`} issueProposal={issueProposal} orderId={orderId} txIdParam={txIdParam}
+            isBuyerOfRecord={isBuyerOfRecord} isSellerOfRecord={isSellerOfRecord} />
+
+          <div className="rounded-lg border border-gray-200 p-6">
+            <h3 className="font-semibold text-gray-900 mb-3">Actions</h3>
+            {party && <Link href={`/dashboard/${isBuyerOfRecord ? 'orders' : 'sales'}/${encodeURIComponent(order.id)}/license-record`} className="mb-3 block text-sm text-indigo-700 underline">Original licence record</Link>}
+            <button
+              type="button"
+              onClick={() => renderFailed ? openReportIssue(orderId, undefined, 'order_detail:render_failed') : openReportIssue(orderId)}
+              className="block w-full rounded-lg border border-gray-300 px-4 py-2.5 text-sm font-medium text-gray-700 text-center hover:bg-gray-50 sm:w-auto"
+            >
+              Report Issue
+            </button>
+          </div>
+          </div>
+
+          {/* Licence bought */}
+          {party && <div className="space-y-6" data-order-section="licence">
+            {order.purchased_presentation !== undefined && <AcceptedLicenseDocument key={`accepted:${order.id}`} orderId={order.id} />}
+            {isBuyerOfRecord && <PurchasedLicenseDisplay orderId={order.id} listingId={order.listing_id} omitOriginalEvidence onTechnicalDetails={setLicenceTechnicalDetails} />}
+          </div>}
+
+          {/* Description at purchase */}
+          {party && <div data-order-section="description"><PurchaseEvidence order={order} isBuyerOfRecord={isBuyerOfRecord} withDeliveryNotice={false} withTechnicalDetails={false} /></div>}
 
           {/* Event Timeline */}
           {events.length > 0 && (
@@ -325,22 +355,11 @@ function OrderDetailVisit({ orderId, txIdParam, userId, sessionGeneration, issue
               </div>
             </div>
           )}
-        </div>
 
-        {/* Sidebar actions */}
-        <div className="space-y-4">
-          <div className="rounded-lg border border-gray-200 p-6">
-            <h3 className="font-semibold text-gray-900 mb-3">Actions</h3>
-            {(isBuyerOfRecord || isSellerOfRecord) && <Link href={`/dashboard/${isBuyerOfRecord ? 'orders' : 'sales'}/${encodeURIComponent(order.id)}/license-record`} className="mb-3 block text-sm text-indigo-700 underline">Original licence record</Link>}
-            <button
-              type="button"
-              onClick={() => renderFailed ? openReportIssue(orderId, undefined, 'order_detail:render_failed') : openReportIssue(orderId)}
-              className="block w-full rounded-lg border border-gray-300 px-4 py-2.5 text-sm font-medium text-gray-700 text-center hover:bg-gray-50"
-            >
-              Report Issue
-            </button>
-          </div>
-        </div>
+          {/* Technical details: exact values for support or a lawyer. */}
+          {technicalDetails.length > 0 && <section aria-label="Order technical details" className="rounded-lg border border-gray-200 p-6" data-order-section="technical">
+            <TechnicalDetails items={technicalDetails} />
+          </section>}
       </div>
     </div></RecoveryDisplayBoundary>
   );

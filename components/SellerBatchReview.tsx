@@ -2,6 +2,7 @@
 
 import { useState } from 'react';
 import Link from 'next/link';
+import TechnicalDetails from '@/components/TechnicalDetails';
 import { useAllAILocale } from '@/components/allai/AllAIContext';
 import { PUBLIC_LISTING_FLOOR_CENTS, publicListingFloorEnabled, publicListingPriceCopy, publicPriceReason } from '@/lib/public-listing-price';
 import type { SafeBatchValue, SellerSingleSummary, SellerBatchSummary } from '@/lib/seller-batch';
@@ -11,6 +12,16 @@ function Fields({ values }: { values: Record<string, SafeBatchValue> }) {
     <dt className="font-medium">{key.replaceAll('_', ' ')}</dt>
     <dd className="break-all whitespace-pre-wrap">{value === null ? 'None' : String(value)}</dd>
   </div>)}</dl>;
+}
+
+// Exact *_hash references stay reachable for support, one click away.
+const isHashKey = (key: string) => key.endsWith('_hash');
+function plainReferences(values: Record<string, SafeBatchValue>) {
+  return Object.fromEntries(Object.entries(values).filter(([key]) => !isHashKey(key)));
+}
+function hashReferences(values: Record<string, SafeBatchValue>) {
+  return Object.entries(values).filter(([key]) => isHashKey(key))
+    .map(([key, value]) => ({ label: key.replaceAll('_', ' ').replace(/ hash$/, ' SHA-256'), value: value === null ? 'None' : String(value) }));
 }
 
 export default function SellerBatchReview({ summary, expiresAt, reviewHash }: { summary: SellerBatchSummary | SellerSingleSummary; expiresAt: string; reviewHash?: string }) {
@@ -37,7 +48,8 @@ export default function SellerBatchReview({ summary, expiresAt, reviewHash }: { 
     <p>Review expires: <time dateTime={expiresAt}>{expiresAt}</time></p>
     <p>Execution deadline: <time dateTime={summary.execution_deadline}>{summary.execution_deadline}</time></p>
     <p>Absolute request ceiling: 50 items. Requests are never automatically split. Exact exceptions do not change standing limits.</p>
-    {reviewHash && <p className="break-all">Bound pending review hash: {reviewHash}</p>}
+    {reviewHash && <><p>Confirm applies only to this exact review.</p>
+      <TechnicalDetails items={[{ label: 'Pending review SHA-256', value: reviewHash }]} /></>}
     <p>Limit version {summary.limit_version} · Proposed usage {summary.proposed_usage}</p>
     <ol start={page * 10 + 1} className="space-y-6">{summary.items.slice(page * 10, (page + 1) * 10).map((item, index) => {
       const priceReason = priceReasons[page * 10 + index];
@@ -50,7 +62,8 @@ export default function SellerBatchReview({ summary, expiresAt, reviewHash }: { 
         <p>Action {item.action} · Version {item.action_version}</p>
         <div className="grid gap-4 sm:grid-cols-2"><section aria-label={`Before ${item.target_id}`}><h4 className="font-semibold">Before</h4><Fields values={item.before} /></section>
           <section aria-label={`After ${item.target_id}`}><h4 className="font-semibold">After</h4><Fields values={item.after} /></section></div>
-        <section aria-label={`References ${item.target_id}`}><h4 className="font-semibold">Target, version, price/currency, legal/signature, sample and presentation references</h4><Fields values={item.references} /></section>
+        <section aria-label={`References ${item.target_id}`}><h4 className="font-semibold">Target, version, price/currency, legal/signature, sample and presentation references</h4><Fields values={plainReferences(item.references)} />
+          <TechnicalDetails items={hashReferences(item.references)} /></section>
         <p>Policy reasons: {item.policy_reasons.join(' · ')}</p>
         <details><summary>Item binding details</summary><Fields values={{ item_id: item.item_id, args_hash: item.args_hash, facts_hash: item.facts_hash, binding_hash: item.binding_hash }} /></details>
       </li>;

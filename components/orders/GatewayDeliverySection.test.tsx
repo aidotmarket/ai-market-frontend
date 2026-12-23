@@ -2,7 +2,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { GatewayDelivery, GatewayPermission } from '@/types/gatewayDelivery';
-import { BLOCKED_MESSAGES } from './GatewayDeliverySection';
+import { BLOCKED_MESSAGES, VERIFY_FILE_HINT, VERIFY_MATCH, VERIFY_MISMATCH } from './GatewayDeliverySection';
 
 const api = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn() }));
 vi.mock('@/api/client', () => ({ api }));
@@ -753,5 +753,31 @@ describe('buyer gateway delivery', () => {
         });
       });
     });
+  });
+});
+
+describe('file reference wording', () => {
+  it('keeps the file SHA-256 inside closed Technical details with a plain line', async () => {
+    render(<Section orderId="order-1" />);
+    const row = await screen.findByTestId('gateway-file');
+    const value = within(row).getByText(file.sha256);
+    const details = value.closest('details')!;
+    expect(details.open).toBe(false);
+    expect(within(details).getByText('Technical details').tagName).toBe('SUMMARY');
+    expect(within(row).getByText(VERIFY_FILE_HINT)).toBeTruthy();
+    const visible = row.cloneNode(true) as HTMLElement;
+    visible.querySelectorAll('details').forEach((node) => node.remove());
+    expect(visible.textContent).not.toContain(file.sha256);
+    expect(visible.textContent).not.toMatch(/SHA-256|hash|digest/i);
+  });
+
+  it.each([['match', VERIFY_MATCH], ['mismatch', VERIFY_MISMATCH]] as const)('says what a %s result compares', async (result, text) => {
+    let worker: { onmessage?: (event: { data: unknown }) => void; posted?: unknown } = {};
+    vi.stubGlobal('Worker', class { constructor() { worker = this as never; } postMessage(data: unknown) { worker.posted = data; } terminate() {} });
+    render(<Section orderId="order-1" />);
+    fireEvent.change(await screen.findByLabelText('Verify file'), { target: { files: [new File(['x'], 'x.bin')] } });
+    expect(worker.posted).toMatchObject({ expected: file.sha256 });
+    act(() => worker.onmessage?.({ data: { result } }));
+    expect(screen.getByRole('status').textContent).toBe(text);
   });
 });

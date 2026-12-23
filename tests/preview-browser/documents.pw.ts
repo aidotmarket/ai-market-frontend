@@ -101,7 +101,8 @@ for (const mode of ['legacy', 'workspace']) for (const width of [1280, 390]) tes
   const pdf = documents.getByRole('region', {name: 'Data sheet', exact: true});
   const bytes = Buffer.from('%PDF-1.7\nSynthetic local data sheet');
   await pdf.getByLabel('Choose PDF (local check only)').setInputFiles({name: 'spec.pdf', mimeType: 'application/pdf', buffer: bytes});
-  await expect(pdf.getByText(`SHA-256: ${hash(bytes.toString())}`)).toBeVisible();
+  await pdf.getByText('Technical details', {exact: true}).click();
+  await expect(pdf.getByText(hash(bytes.toString()), {exact: true})).toBeVisible();
   await pdf.getByRole('textbox', {name: 'Data sheet title'}).fill('Data sheet');
   await pdf.getByRole('textbox', {name: 'Public PDF address'}).fill('https://cdn.example.com/spec.pdf');
   await pdf.getByRole('button', {name: 'Preview exactly what buyers see'}).click();

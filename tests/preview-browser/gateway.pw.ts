@@ -104,13 +104,13 @@ test('Verify file in the real component reports both a match and a mismatch', as
   const beforeWorkerLoad = navigations;
   await picker.setInputFiles({ name: 'file-ab12.bin', mimeType: 'application/octet-stream', buffer: body });
   try {
-    await expect(page.getByRole('status')).toHaveText('File matches the committed SHA-256.', { timeout: 30_000 });
+    await expect(page.getByRole('status')).toHaveText('This file matches the file in the version you bought.', { timeout: 30_000 });
   } catch (error) {
     if (navigations === beforeWorkerLoad) throw error;
     // Vite can reload the preview page while transforming a cold worker; select again on the new page.
     await picker.setInputFiles({ name: 'file-ab12.bin', mimeType: 'application/octet-stream', buffer: body });
-    await expect(page.getByRole('status')).toHaveText('File matches the committed SHA-256.', { timeout: 30_000 });
+    await expect(page.getByRole('status')).toHaveText('This file matches the file in the version you bought.', { timeout: 30_000 });
   }
   await picker.setInputFiles({ name: 'file-ab12.bin', mimeType: 'application/octet-stream', buffer: Buffer.from('different') });
-  await expect(page.getByRole('status')).toHaveText('File does not match. Report a problem.', { timeout: 30_000 });
+  await expect(page.getByRole('status')).toHaveText('This file does not match the file in the version you bought. Report a problem.', { timeout: 30_000 });
 });

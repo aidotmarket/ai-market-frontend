@@ -160,7 +160,7 @@ it('hashes a selected PDF locally and saves only metadata and its public address
   const bytes = '%PDF-1.7\nSynthetic data sheet';
   const file = new NodeFile([bytes], 'local.pdf', {type: 'application/pdf'});
   fireEvent.change(pdf.getByLabelText('Choose PDF (local check only)'), {target: {files: [file]}});
-  await pdf.findByText(`SHA-256: ${createHash('sha256').update(bytes).digest('hex')}`);
+  expect((await pdf.findByText(createHash('sha256').update(bytes).digest('hex'))).closest('details')?.open).toBe(false);
   fireEvent.change(pdf.getByRole('textbox', {name: 'Data sheet title'}), {target: {value: 'Specs'}});
   fireEvent.change(pdf.getByRole('textbox', {name: 'Public PDF address'}), {target: {value: 'https://cdn.example.com/local.pdf'}});
   fireEvent.click(pdf.getByRole('button', {name: 'Preview exactly what buyers see'}));

@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { User } from '@/types';
 import type { PendingAction, SellerBatchSummary } from '@/api/pending-actions';
@@ -343,4 +343,22 @@ it.each(['oidc', 'saml'])('confirms the complete batch directly for an enrolled 
   await review(); fireEvent.click(screen.getByRole('button', { name: 'Confirm' }));
   await waitFor(() => expect(mocks.decide).toHaveBeenCalledWith(mocks.id, token, 'confirm', pending().summary_hash));
   expect(mocks.reauth).not.toHaveBeenCalled(); expect(screen.queryByRole('dialog')).toBeNull();
+});
+
+it('keeps the bound review value inside closed Technical details', async () => {
+  await review();
+  const line = screen.getByText('Confirm applies only to this exact review.');
+  const value = screen.getByText('9'.repeat(64));
+  const details = value.closest('details')!;
+  expect(details.open).toBe(false);
+  expect(details.querySelector('summary')?.textContent).toBe('Technical details');
+  expect(line.textContent).not.toMatch(/hash/i);
+  expect(screen.queryByText(/Bound pending review hash/)).toBeNull();
+  const references = screen.getAllByRole('region', { name: /^References / })[0];
+  const sample = within(references).getByText('d'.repeat(64));
+  expect(sample.closest('details')?.open).toBe(false);
+  expect(within(references).getByText('12345').closest('details')).toBeNull();
+  const visible = document.body.cloneNode(true) as HTMLElement;
+  visible.querySelectorAll('details').forEach(node => node.remove());
+  expect(visible.textContent).not.toMatch(/hash|digest/i);
 });
