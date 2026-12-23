@@ -38,15 +38,22 @@ function purchaseNotices(order: BuyerOrderDetail, isBuyerOfRecord: boolean, with
   const presentationNotice = presentation?.notice ?? UNAVAILABLE_NOTICE;
   const unavailableNotice = presentation?.state !== 'redacted' && verifiedPurchasedHtml(presentation) === null
     && presentationNotice !== notice ? presentationNotice : null;
-  return { listingNotice, unavailableNotice };
+  // Red only when an approved description failed the check in this browser.
+  // An unavailable state (no record for an older order, an unpaid or refunded
+  // order) or a missing presentation is a normal state, so it stays amber.
+  const evidenceMismatch = presentation?.state === 'approved';
+  return { listingNotice, unavailableNotice, evidenceMismatch };
 }
 
-function NoticeLines({ listingNotice, unavailableNotice }: ReturnType<typeof purchaseNotices>) {
+const MISMATCH_TONE = 'border-red-200 bg-red-50 text-red-900';
+const NEUTRAL_TONE = 'border-amber-300 bg-amber-50 text-amber-900';
+
+function NoticeLines({ listingNotice, unavailableNotice, evidenceMismatch }: ReturnType<typeof purchaseNotices>) {
   return <>
     {listingNotice && <p role="status" className="rounded-lg border border-amber-300 bg-amber-50 p-4 text-sm font-medium text-amber-900">{listingNotice}</p>}
-    {/* Styled like the delivery block, but role="status": view recovery treats
-        any role="alert" in the order view as a failed render (visiblyRendered). */}
-    {unavailableNotice && <div role="status" className="rounded-lg border border-red-200 bg-red-50 p-6 text-red-900" data-notice="evidence-unavailable">
+    {/* A mismatch is styled like the delivery block, but role="status": view recovery
+        treats any role="alert" in the order view as a failed render (visiblyRendered). */}
+    {unavailableNotice && <div role="status" className={`rounded-lg border p-6 ${evidenceMismatch ? MISMATCH_TONE : NEUTRAL_TONE}`} data-notice="evidence-unavailable">
       <p className="text-sm font-medium">{unavailableNotice}</p>
     </div>}
   </>;
