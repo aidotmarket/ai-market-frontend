@@ -11,9 +11,10 @@ export function syntheticListingFetchOptions(userAgent?: string | null) {
   };
 }
 
-export function requestPublicListing(apiBase: string | undefined, ref: string, userAgent?: string | null, signal?: AbortSignal, lang?: string | null) {
+export function requestPublicListing(apiBase: string | undefined, ref: string, userAgent?: string | null, signal?: AbortSignal, lang?: string) {
   const path = LISTING_UUID.test(ref) ? 'resolve/' : '';
-  const query = lang ? `?lang=${encodeURIComponent(lang)}` : '';
+  // The UUID resolver returns only a slug, so ?lang= goes to the slug read alone.
+  const query = lang && !path ? `?lang=${encodeURIComponent(lang)}` : '';
   return fetch(`${apiBase}/api/v1/public/listings/${path}${encodeURIComponent(ref)}${query}`, {
     cache: 'no-store',
     ...syntheticListingFetchOptions(userAgent),
@@ -21,18 +22,17 @@ export function requestPublicListing(apiBase: string | undefined, ref: string, u
   });
 }
 
-// A language tag that fits the backend's 16-character ?lang= limit.
+// A language tag within the backend's 16-character ?lang= limit (a longer value gets 422).
 const LISTING_LOCALE = /^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8}){0,3}$/;
+const isLocaleTag = (value: unknown): value is string =>
+  typeof value === 'string' && value.length <= 16 && LISTING_LOCALE.test(value);
 
 // The listing's own translations (J7-03); absent, null, empty or junk entries give none.
 export function listingLocales(listing: unknown): string[] {
   const locales = (listing as {available_locales?: unknown} | null)?.available_locales;
-  if (!Array.isArray(locales)) return [];
-  return [...new Set(locales.filter((locale): locale is string =>
-    typeof locale === 'string' && locale.length <= 16 && LISTING_LOCALE.test(locale)))];
+  return Array.isArray(locales) ? [...new Set(locales.filter(isLocaleTag))] : [];
 }
 
-// A single ?lang= value naming one of the listing's translations; anything else is ignored.
-export function listedLocale(listing: unknown, requested: readonly string[]): string | undefined {
-  return requested.length === 1 && listingLocales(listing).includes(requested[0]) ? requested[0] : undefined;
-}
+// A single well-formed ?lang= value; the backend's answer decides whether the listing has it.
+export const requestedLocale = (requested: readonly string[]) =>
+  requested.length === 1 && isLocaleTag(requested[0]) ? requested[0] : undefined;

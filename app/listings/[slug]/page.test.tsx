@@ -293,7 +293,7 @@ describe('listing description metadata', () => {
       expect(Object.values(languages)).toContain(canonical);
     });
 
-    it.each([undefined, null, []])('gives no hreflang when available_locales is %j', async available_locales => {
+    it.each([[undefined], [null], [[]]])('gives no hreflang when available_locales is %j', async available_locales => {
       const overrides = available_locales === undefined ? {} : {available_locales};
       const metadata = await metadataFor({...overrides, active_locale: 'es'});
       expect(metadata.alternates).toEqual({canonical: plainUrl});
@@ -326,10 +326,11 @@ describe('listing description metadata', () => {
     it('carries a listed ?lang= from the middleware read into the page head, per request', async () => {
       vi.stubEnv('API_URL', 'https://backend.example');
       const base = makeListing({available_locales: ['es', 'zh'], active_locale: null});
-      vi.stubGlobal('fetch', vi.fn(async (url: string) => {
-        const lang = /[?&]lang=([^&]*)/.exec(url)?.[1];
+      const backend = vi.fn(async (url: string) => { // As PR #1513: an unlisted language gets the original.
+        const lang = /[?&]lang=(es|zh)$/.exec(url)?.[1];
         return Response.json(lang ? {...base, title: `Test Dataset ${lang}`, active_locale: lang} : base);
-      }));
+      });
+      vi.stubGlobal('fetch', backend);
       const params = Promise.resolve({slug: base.slug});
       try {
         for (const [query, title, canonical] of [
@@ -345,6 +346,8 @@ describe('listing description metadata', () => {
           vi.mocked(headers).mockResolvedValue(new Headers({[LISTING_DATA_HEADER]: snapshot}));
           expect(await generateMetadata({params})).toMatchObject({title, alternates: {canonical, languages}});
         }
+        // One backend read per page load, with or without ?lang=.
+        expect(backend.mock.calls.map(([url]) => url.split(base.slug)[1])).toEqual(['?lang=zh', '?lang=es', '', '?lang=fr']);
         expect(fetchPublicListing).not.toHaveBeenCalled();
       } finally {
         vi.mocked(headers).mockResolvedValue(new Headers());

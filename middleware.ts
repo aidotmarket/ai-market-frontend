@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse, type NextFetchEvent } from 'next/server';
 import { LISTING_DATA_HEADER, LISTING_UUID, listingHttpStatus, listingIsWithdrawn, listingUnavailableResponse } from './lib/listing-http-status';
-import { listedLocale, requestPublicListing } from './lib/public-listing-read';
+import { listingLocales, requestPublicListing, requestedLocale } from './lib/public-listing-read';
 import { detectAiBot } from './lib/aiBot';
 import { attributeAIVisit, carryAIReferralTag } from './lib/ai-referral';
 import { detectPreviewBot } from './lib/previewBot';
@@ -186,8 +186,10 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
       if (listingStatus === 204) {
         // Resolve the page's full read before App Router can commit response headers.
         // Pass only a successful snapshot to the renderer so metadata uses the same read.
+        // One read per page load: a well-formed ?lang= rides on it (J7-03).
+        const lang = requestedLocale(request.nextUrl.searchParams.getAll('lang'));
         const {status, payload, withdrawn} = await readListingWithRetry(deadline, async signal => {
-          const response = await requestPublicListing(apiBase, decodedRef, userAgent, signal);
+          const response = await requestPublicListing(apiBase, decodedRef, userAgent, signal, lang);
           const {status} = response;
           const payload: unknown = status === 200 ? await response.json() : undefined;
           return {status, payload, withdrawn: status === 410 && await listingIsWithdrawn(response)};
@@ -195,27 +197,19 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
         if (status === 200) {
           if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return listingUnavailableResponse(503);
           const slug = 'slug' in payload ? payload.slug : undefined;
-          // Only a language the listing has reaches the backend or the redirect.
-          const lang = listedLocale(payload, request.nextUrl.searchParams.getAll('lang'));
           if (LISTING_UUID.test(decodedRef) && typeof slug === 'string' && slug && slug !== decodedRef) {
             targetUrl = new URL(`/listings/${encodeURIComponent(slug)}`, request.url);
             if (version !== null) targetUrl.searchParams.set('version', version);
+            // Shape-checked only; the slug page's own read decides the language.
             if (lang) targetUrl.searchParams.set('lang', lang);
             carryAIReferralTag(request, targetUrl);
           } else {
-            let snapshot: object = payload;
-            if (lang) {
-              // A failed translated read keeps the original-language page.
-              const translated: unknown = await readListingWithRetry(deadline, async signal => {
-                const response = await requestPublicListing(apiBase, decodedRef, userAgent, signal, lang);
-                return response.status === 200 ? response.json() : undefined;
-              }).catch(() => undefined);
-              if (translated && typeof translated === 'object' && 'id' in payload && 'id' in translated &&
-                  translated.id === payload.id && 'active_locale' in translated && translated.active_locale === lang) {
-                snapshot = translated;
-              }
+            // Original content, or the requested translation that the listing itself lists.
+            const active = 'active_locale' in payload ? payload.active_locale : null;
+            if (active != null && !(typeof active === 'string' && active === lang && listingLocales(payload).includes(active))) {
+              return listingUnavailableResponse(503);
             }
-            listingData = encodeURIComponent(JSON.stringify(snapshot));
+            listingData = encodeURIComponent(JSON.stringify(payload));
             listingId = 'id' in payload ? payload.id : undefined;
           }
         } else {
