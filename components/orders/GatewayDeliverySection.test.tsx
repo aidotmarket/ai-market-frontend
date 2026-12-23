@@ -216,6 +216,9 @@ describe('buyer gateway delivery', () => {
   const QUOTA = 'That uses one of the 5 new links you can get for this file in 24 hours.';
   const NEW_LINK = 'Get a new link';
   const OUT_OF_DATE = 'Nothing changed and no new link was used. The page now shows the current state. You can try again.';
+  const LOADING = 'Nothing changed and no new link was used. The page is loading the current state.';
+  const LOAD_FAILED = 'Nothing changed and no new link was used. The current state did not load. The page will try again.';
+  const LET_FINISH = 'If a download is still running, let it finish.';
   const POST_URL = '/orders/order-1/gateway-delivery/files/ab12/permissions';
 
   it('keeps an expired unstarted link from today\'s backend and offers a quiet new link (J5-01)', async () => {
@@ -257,9 +260,10 @@ describe('buyer gateway delivery', () => {
       data: { ...delivery, files: [{ ...file, state: opts.state ?? 'not_started', transmitted_bytes: opts.state === 'in_progress' ? 4 : 0, permission, reissue: { allowed: permission === null && !opts.blocked, remaining_24h: opts.blocked ? 0 : 5, blocked_code: opts.blocked ?? null } }] },
       headers: { 'retry-after': '3600', ...(opts.date !== undefined ? { date: new Date(opts.date).toUTCString() } : {}) },
     });
-    // Backend #1511: server_time, latest_jti, and it drops an unbound link itself.
-    const servedNew = (serverNow: number, permission: Link | null, latest: string | null, state: FileState = 'not_started') => ({
-      data: { ...delivery, server_time: iso(serverNow), files: [{ ...file, state, transmitted_bytes: state === 'in_progress' ? 4 : 0, permission, latest_jti: latest, reissue: { allowed: permission === null && latest !== null, remaining_24h: 5, blocked_code: null } }] },
+    // Backend #1511: server_time, latest_jti, reissue.replaceable, and it drops an
+    // unbound link itself. replaceable is true when an earlier link exists, unless set.
+    const servedNew = (serverNow: number, permission: Link | null, latest: string | null, state: FileState = 'not_started', replaceable: boolean | null = latest !== null) => ({
+      data: { ...delivery, server_time: iso(serverNow), files: [{ ...file, state, transmitted_bytes: state === 'in_progress' ? 4 : 0, permission, latest_jti: latest, reissue: { allowed: permission === null && latest !== null, remaining_24h: 5, blocked_code: null, ...(replaceable === null ? {} : { replaceable }) } }] },
       headers: { 'retry-after': '3600' },
     });
     const settle = async () => { await act(async () => { await vi.advanceTimersByTimeAsync(0); }); };
@@ -595,6 +599,158 @@ describe('buyer gateway delivery', () => {
         expect(await screen.findByText('This link is in use by a download that is running. No new link was used.')).toBeTruthy();
         await waitFor(() => expect(api.get).toHaveBeenCalledTimes(2));
         expect(api.post).toHaveBeenCalledTimes(1);
+      });
+
+      describe('reissue.replaceable', () => {
+        it.each([['with', true], ['without', false]] as const)('withdrawn offer with a bound link: the link stays and no choice is shown, %s a server time', async (_, withTime) => {
+          vi.useFakeTimers({ now: NOW });
+          const bound = newLink('b', NOW - 10 * MIN, true);
+          const answer = servedNew(NOW, bound, 'b', 'in_progress', false);
+          if (!withTime) delete (answer.data as { server_time?: string }).server_time;
+          api.get.mockResolvedValue(answer);
+          render(<Section orderId="order-1" />);
+          await settle();
+          expect(downloadLink()?.getAttribute('href')).toBe(bound.browser_url);
+          expect(screen.getByRole('button', { name: 'Copy resume command' })).toBeTruthy();
+          expect(screen.queryByText(NEW_LINK)).toBeNull();
+          expect(screen.queryByText(/let it finish|If this link does not work/)).toBeNull();
+          expect(screen.queryByText('Resume download')).toBeNull();
+          expect(screen.queryByText('Restart download')).toBeNull();
+          await act(async () => { await vi.advanceTimersByTimeAsync(10 * MIN); });
+          expect(downloadLink()).toBeTruthy();
+          expect(screen.queryByText(NEW_LINK)).toBeNull();
+          expect(api.post).not.toHaveBeenCalled();
+        });
+
+        it('offers no new link for an unbound link past its start time when replaceable is false', async () => {
+          vi.useFakeTimers({ now: NOW });
+          // No server time: the page keeps the link past its start time.
+          const answer = servedNew(NOW, newLink('b', NOW - 10 * MIN), 'b', 'not_started', false);
+          delete (answer.data as { server_time?: string }).server_time;
+          api.get.mockResolvedValue(answer);
+          render(<Section orderId="order-1" />);
+          await settle();
+          expect(downloadLink()).toBeTruthy();
+          expect(screen.queryByText(NEW_LINK)).toBeNull();
+        });
+
+        it('offers the quiet choice for the same unbound link when replaceable is true', async () => {
+          vi.useFakeTimers({ now: NOW });
+          const answer = servedNew(NOW, newLink('b', NOW - 10 * MIN), 'b', 'not_started', true);
+          delete (answer.data as { server_time?: string }).server_time;
+          api.get.mockResolvedValue(answer);
+          render(<Section orderId="order-1" />);
+          await settle();
+          expect(downloadLink()).toBeTruthy();
+          expect(screen.getByText(NEW_LINK)).toBeTruthy();
+        });
+
+        it.each([['with', true], ['without', false]] as const)('never offers a new link for a bound link when the field is missing, %s a server time', async (_, withTime) => {
+          vi.useFakeTimers({ now: NOW });
+          const bound = newLink('b', NOW - 10 * MIN, true);
+          const answer = servedNew(NOW, bound, 'b', 'in_progress', null);
+          if (!withTime) delete (answer.data as { server_time?: string }).server_time;
+          api.get.mockResolvedValue(answer);
+          render(<Section orderId="order-1" />);
+          await settle();
+          expect(downloadLink()?.getAttribute('href')).toBe(bound.browser_url);
+          expect(screen.queryByText(NEW_LINK)).toBeNull();
+          await act(async () => { await vi.advanceTimersByTimeAsync(10 * MIN); });
+          expect(screen.queryByText(NEW_LINK)).toBeNull();
+          expect(api.post).not.toHaveBeenCalled();
+        });
+      });
+
+      describe('notice after a refused replaces_jti', () => {
+        it('says the page is loading, and that it shows the current state only after the answer arrived', async () => {
+          let answer: (value: unknown) => void = () => {};
+          api.get.mockResolvedValueOnce(servedNew(Date.now(), null, 'a')).mockImplementationOnce(() => new Promise((resolve) => { answer = resolve; })).mockResolvedValue(served(null));
+          api.post.mockRejectedValueOnce(failure('invalid_request', 422));
+          render(<Section orderId="order-1" />);
+          fireEvent.click(await screen.findByText('Restart download'));
+          expect(await screen.findByText(LOADING)).toBeTruthy();
+          expect(screen.queryByText(OUT_OF_DATE)).toBeNull();
+          expect((screen.getByText('Restart download') as HTMLButtonElement).disabled).toBe(true);
+          await act(async () => { answer(served(null)); await Promise.resolve(); });
+          expect(await screen.findByText(OUT_OF_DATE)).toBeTruthy();
+          expect(screen.queryByText(LOADING)).toBeNull();
+          expect((screen.getByText('Restart download') as HTMLButtonElement).disabled).toBe(false);
+        });
+
+        it('says the load did not work and the page tries again, then shows the current state', async () => {
+          vi.useFakeTimers({ now: NOW });
+          api.get.mockResolvedValueOnce(servedNew(NOW, null, 'a')).mockRejectedValueOnce(failure('gateway_unavailable', 502)).mockResolvedValue(served(null));
+          api.post.mockRejectedValueOnce(failure('invalid_request', 422));
+          render(<Section orderId="order-1" />);
+          await settle();
+          await act(async () => { fireEvent.click(screen.getByText('Restart download')); await Promise.resolve(); });
+          await settle();
+          expect(api.get).toHaveBeenCalledTimes(2);
+          expect(screen.getByText(LOAD_FAILED)).toBeTruthy();
+          expect(screen.queryByText(OUT_OF_DATE)).toBeNull();
+          expect((screen.getByText('Restart download') as HTMLButtonElement).disabled).toBe(true);
+          expect(api.post).toHaveBeenCalledTimes(1);
+          // The section tries again on its own.
+          await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+          expect(api.get).toHaveBeenCalledTimes(3);
+          expect(screen.getByText(OUT_OF_DATE)).toBeTruthy();
+          expect((screen.getByText('Restart download') as HTMLButtonElement).disabled).toBe(false);
+          expect(api.post).toHaveBeenCalledTimes(1);
+        });
+      });
+
+      describe('a download that may still be running', () => {
+        it.each(['in_progress', 'not_started'] as const)('keeps the sentence to let it finish after a failed replacement of a bound link (file %s)', async (state) => {
+          vi.useFakeTimers({ now: NOW });
+          const bound = newLink('b', NOW - 10 * MIN, true);
+          // After the failed try the server shows no link and lets the buyer try again.
+          api.get.mockResolvedValueOnce(servedNew(NOW, bound, 'b', state)).mockResolvedValue(servedNew(NOW, null, 'b', state));
+          api.post.mockRejectedValueOnce(failure('gateway_unavailable', 409));
+          render(<Section orderId="order-1" />);
+          await settle();
+          expect(screen.getByText(/If a download with this link is still running, let it finish\./)).toBeTruthy();
+          await act(async () => { fireEvent.click(screen.getByText(NEW_LINK)); await Promise.resolve(); });
+          await settle();
+          expect(screen.getByRole('alert').textContent).toBe(BLOCKED_MESSAGES.gateway_unavailable);
+          expect(downloadLink()).toBeNull();
+          expect(screen.getByText(LET_FINISH)).toBeTruthy();
+          // No bytes reported yet means no Resume, only Restart.
+          expect(screen.getByText(state === 'in_progress' ? 'Resume download' : 'Restart download')).toBeTruthy();
+          // It stays while the page waits.
+          await act(async () => { await vi.advanceTimersByTimeAsync(3600 * 1000); });
+          expect(screen.getByText(LET_FINISH)).toBeTruthy();
+        });
+
+        it('drops the sentence once a new link replaced the old one', async () => {
+          vi.useFakeTimers({ now: NOW });
+          const bound = newLink('b', NOW - 10 * MIN, true);
+          const c = newLink('c', NOW + 15 * MIN);
+          api.get.mockResolvedValueOnce(servedNew(NOW, bound, 'b', 'not_started')).mockResolvedValueOnce(servedNew(NOW, null, 'b', 'not_started')).mockResolvedValue(servedNew(NOW, c, 'c', 'not_started'));
+          api.post.mockRejectedValueOnce(failure('gateway_unavailable', 409)).mockResolvedValueOnce({ data: { ...c, server_time: iso(NOW) }, headers: {} });
+          render(<Section orderId="order-1" />);
+          await settle();
+          await act(async () => { fireEvent.click(screen.getByText(NEW_LINK)); await Promise.resolve(); });
+          await settle();
+          expect(screen.getByText(LET_FINISH)).toBeTruthy();
+          await act(async () => { fireEvent.click(screen.getByText('Restart download')); await Promise.resolve(); });
+          await settle();
+          expect(downloadLink()?.getAttribute('href')).toBe(c.browser_url);
+          expect(screen.queryByText(/let it finish/)).toBeNull();
+        });
+
+        it('shows the sentence next to Resume for a file in progress without a link', async () => {
+          api.get.mockResolvedValue(servedNew(Date.now(), null, 'a', 'in_progress'));
+          render(<Section orderId="order-1" />);
+          expect(await screen.findByText(LET_FINISH)).toBeTruthy();
+          expect(screen.getByText('Resume download')).toBeTruthy();
+        });
+
+        it('does not show it for a file not started without a link', async () => {
+          api.get.mockResolvedValue(servedNew(Date.now(), null, 'a'));
+          render(<Section orderId="order-1" />);
+          expect(await screen.findByText('Restart download')).toBeTruthy();
+          expect(screen.queryByText(LET_FINISH)).toBeNull();
+        });
       });
     });
   });

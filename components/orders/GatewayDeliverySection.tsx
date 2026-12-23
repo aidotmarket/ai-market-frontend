@@ -40,7 +40,12 @@ function shellQuote(value: string) {
 const START_WINDOW_MS = 15 * 60_000;
 // Small clock or network differences must not hide a link the server still honors.
 const START_GRACE_MS = 2 * 60_000;
+// After a refused replaces_jti: first LOADING, then OUT_OF_DATE once a GET
+// answer arrived, or LOAD_FAILED while the page waits to try again.
+const LOADING = 'Nothing changed and no new link was used. The page is loading the current state.';
 const OUT_OF_DATE = 'Nothing changed and no new link was used. The page now shows the current state. You can try again.';
+const LOAD_FAILED = 'Nothing changed and no new link was used. The current state did not load. The page will try again.';
+const LET_FINISH = 'If a download is still running, let it finish.';
 const QUOTA_NOTE = 'That uses one of the 5 new links you can get for this file in 24 hours.';
 
 // clock.current is the buyer clock minus the server clock in ms, or null while
@@ -48,6 +53,9 @@ const QUOTA_NOTE = 'That uses one of the 5 new links you can get for this file i
 // hides a link: the page shows the link and, after its start time, a quiet way
 // to get a new one.
 type Clock = { current: number | null };
+// Loads the delivery again: true when an answer arrived, false when the load
+// failed (the section tries again later), null when a newer load took over.
+type Reload = () => Promise<boolean | null>;
 
 // When a link stops being usable (buyer clock), and whether the page may then
 // hide it (hide) or should keep it and add the quiet choice (hide false).
@@ -72,7 +80,7 @@ function linkCloses(permission: GatewayPermission | null, file: GatewayDeliveryF
   return { at: start + START_GRACE_MS + (offset ?? 0), hide: offset !== null && file.state === 'not_started' };
 }
 
-function FileRow({ file, orderId, reload, report, disputable, clock }: { file: GatewayDeliveryFile; orderId: string; reload: () => void; report: (fileId: string) => void; disputable: boolean; clock: Clock }) {
+function FileRow({ file, orderId, reload, report, disputable, clock }: { file: GatewayDeliveryFile; orderId: string; reload: Reload; report: (fileId: string) => void; disputable: boolean; clock: Clock }) {
   const [permission, setPermission] = useState<GatewayPermission | null>(file.permission);
   const [latestJti, setLatestJti] = useState<string | null>(file.latest_jti ?? null);
   const [busy, setBusy] = useState(false);
@@ -84,6 +92,9 @@ function FileRow({ file, orderId, reload, report, disputable, clock }: { file: G
   // Set when a replacement stopped because the page was out of date: no click
   // acts until the next GET answer shows the current state.
   const [stale, setStale] = useState(false);
+  // Set when a replacement of a link that may carry a download failed: the old
+  // link may not have been stopped, so its download may still be running.
+  const [mayRun, setMayRun] = useState(false);
   const [now, setNow] = useState(() => Date.now());
   const worker = useRef<Worker | null>(null);
   // Every GET answer is the server's present view, also when it repeats null.
@@ -93,7 +104,10 @@ function FileRow({ file, orderId, reload, report, disputable, clock }: { file: G
     setSeenFile(file);
     setPermission(file.permission);
     setLatestJti(file.latest_jti ?? null);
-    setStale(false);
+    if (stale) {
+      setStale(false);
+      setNotice(OUT_OF_DATE);
+    }
   }
   const closes = linkCloses(permission, file, clock.current);
   const closesAt = closes?.at ?? null;
@@ -114,7 +128,7 @@ function FileRow({ file, orderId, reload, report, disputable, clock }: { file: G
     // ask the server again: it may report a started download or drop the link.
     if (closesAt === null) return;
     const wait = closesAt - Date.now();
-    const timer = setTimeout(() => { setNow(Date.now()); if (wait > 0) reload(); }, Math.min(Math.max(0, wait), 2_147_483_647));
+    const timer = setTimeout(() => { setNow(Date.now()); if (wait > 0) void reload(); }, Math.min(Math.max(0, wait), 2_147_483_647));
     return () => clearTimeout(timer);
   }, [closesAt, reload]);
 
@@ -132,8 +146,9 @@ function FileRow({ file, orderId, reload, report, disputable, clock }: { file: G
         // rollback). Nothing changed. Do not ask again without replaces_jti: that
         // could stop a newer download in another tab. Show the current state.
         setStale(true);
-        setNotice(OUT_OF_DATE);
-        reload();
+        setNotice(LOADING);
+        // Success is shown when the new answer arrives (see seenFile above).
+        void reload().then((loaded) => { if (loaded === false) setNotice((shown) => (shown === LOADING ? LOAD_FAILED : shown)); });
         return;
       }
       const { permission: next, offset } = result;
@@ -148,7 +163,8 @@ function FileRow({ file, orderId, reload, report, disputable, clock }: { file: G
       setLatestJti(next.jti);
       setResumeAvailable(false);
       setRestartRejected(false);
-      reload();
+      setMayRun(false);
+      void reload();
     } catch (error) {
       const code = gatewayErrorCode(error);
       if (code === 'permission_superseded' || code === 'permission_in_use') {
@@ -165,8 +181,10 @@ function FileRow({ file, orderId, reload, report, disputable, clock }: { file: G
           setRestartRejected(true);
         }
         setMessage(errorMessage(code));
+        // The old link may not have been stopped; a download on it may still run.
+        if (permission?.bound === true || file.state === 'in_progress') setMayRun(true);
       }
-      reload();
+      void reload();
     } finally { setBusy(false); }
   }
 
@@ -199,8 +217,14 @@ function FileRow({ file, orderId, reload, report, disputable, clock }: { file: G
   const canReissue = (file.reissue.allowed || (passed && closes.hide)) && !file.reissue.blocked_code;
   // A link the server reports as bound can still fail (a lost revoke), so it
   // also gets the quiet choice. It is never the main button and acts only on a click.
+  // reissue.replaceable false (for example a withdrawn offer with a bound link
+  // that still works) means a replacement would only lose that link: no choice.
+  // Without the field (today's backend) a bound link gets no choice either.
   const bound = permission?.bound === true;
-  const offerNewLink = ((passed && !closes.hide) || bound) && !file.reissue.blocked_code;
+  const replaceable = file.reissue.replaceable;
+  const offerNewLink = (replaceable === undefined ? passed && !closes.hide && !bound : replaceable && ((passed && !closes.hide) || bound)) && !file.reissue.blocked_code;
+  const showsReplace = canReissue && !activePermission && file.state !== 'delivered';
+  const mayStillRun = file.state === 'in_progress' || mayRun;
   const command = activePermission && `curl -C - -H ${shellQuote(`Authorization: Bearer ${activePermission.token}`)} -o ${shellQuote(file.display_name)} ${shellQuote(activePermission.download_url)}`;
   return <li className="border-t border-gray-200 py-4" data-testid="gateway-file">
     <p className="font-medium">{file.display_name}</p>
@@ -215,6 +239,7 @@ function FileRow({ file, orderId, reload, report, disputable, clock }: { file: G
       <button type="button" disabled={busy || stale} className="text-indigo-700 underline disabled:opacity-50" onClick={() => reissue('resume')}>Get a new link</button>
     </p>}
     {file.reissue.blocked_code && <p className="mt-2 text-sm">{BLOCKED_MESSAGES[file.reissue.blocked_code]}</p>}
+    {showsReplace && mayStillRun && <p className="mt-2 text-sm text-gray-600">{LET_FINISH}</p>}
     {resumeAvailable && canReissue && !activePermission && <button type="button" disabled={busy || stale} className="mt-2 mr-2 rounded border px-3 py-2 text-sm disabled:opacity-50" onClick={() => reissue('resume')}>Resume download</button>}
     {canReissue && !activePermission && !restartRejected && <button type="button" disabled={busy || stale} className="mt-2 rounded border px-3 py-2 text-sm disabled:opacity-50" onClick={() => reissue('restart')}>Restart download</button>}
     {disputable && (file.reissue.blocked_code === 'coverage_exhausted' || resumeAvailable || file.reissue.blocked_code === 'gateway_revoked') && <button type="button" className="ml-2 text-sm text-indigo-700 underline" onClick={() => report(file.file_id)}>Report a problem</button>}
@@ -234,7 +259,7 @@ export default function GatewayDeliverySection({ orderId, onPresenceChange }: { 
   const [note, setNote] = useState('');
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
-  const refresh = useRef<() => void>(() => {});
+  const refresh = useRef<Reload>(async () => null);
   // Stable, so a row's start-time timer is not reset on every render.
   const reload = useCallback(() => refresh.current(), []);
   const clock = useRef<number | null>(null);
@@ -244,36 +269,38 @@ export default function GatewayDeliverySection({ orderId, onPresenceChange }: { 
     let generation = 0;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let lastDelivery: GatewayDelivery | null = null;
-    async function load(current: number) {
+    async function load(current: number): Promise<boolean | null> {
       try {
         const { delivery: next, retryAfter, offset } = await getGatewayDelivery(orderId);
-        if (!active || current !== generation) return;
+        if (!active || current !== generation) return null;
         // Keep a server time learned earlier when this answer has none.
         if (offset != null) clock.current = offset;
         lastDelivery = next;
         setDelivery(next);
         const seconds = retryAfter ?? (next.files.some((file) => file.state === 'in_progress') ? 5 : 60);
         timer = setTimeout(() => { timer = undefined; void load(current); }, seconds * 1000);
+        return true;
       } catch (error) {
-        if (!active || current !== generation) return;
+        if (!active || current !== generation) return null;
         const response = (error as { response?: { status?: number; headers?: { get?: (name: string) => unknown; [name: string]: unknown } } })?.response;
         const code = gatewayErrorCode(error);
         if (response?.status === 401 || response?.status === 403 || (response?.status === 404 && ['gateway_disabled', 'not_a_gateway_order', 'order_not_found'].includes(code ?? ''))) {
           lastDelivery = null;
           setDelivery(null);
-          return;
+          return false;
         }
         const headers = response?.headers;
         const retry = Number(headers?.get?.('retry-after') ?? headers?.['retry-after']);
         const seconds = Number.isFinite(retry) && retry > 0 ? retry : lastDelivery?.files.some((file) => file.state === 'in_progress') ? 5 : 60;
         timer = setTimeout(() => { timer = undefined; void load(current); }, seconds * 1000);
+        return false;
       } finally {
         if (active && current === generation) setChecked(true);
       }
     }
-    refresh.current = () => { generation++; if (timer) clearTimeout(timer); timer = undefined; void load(generation); };
-    refresh.current();
-    return () => { active = false; generation++; if (timer) clearTimeout(timer); timer = undefined; refresh.current = () => {}; };
+    refresh.current = () => { generation++; if (timer) clearTimeout(timer); timer = undefined; return load(generation); };
+    void refresh.current();
+    return () => { active = false; generation++; if (timer) clearTimeout(timer); timer = undefined; refresh.current = async () => null; };
   }, [orderId]);
 
   // An unresolved request is not evidence that this is a non-gateway order.
@@ -292,7 +319,7 @@ export default function GatewayDeliverySection({ orderId, onPresenceChange }: { 
       setFormOpen(false);
       setSelected([]);
       setNote('');
-      refresh.current();
+      void refresh.current();
     } catch (error) { setMessage(errorMessage(gatewayErrorCode(error))); }
     finally { setBusy(false); }
   }

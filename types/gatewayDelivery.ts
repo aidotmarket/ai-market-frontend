@@ -24,7 +24,9 @@ export interface GatewayDeliveryFile {
   permission: GatewayPermission | null;
   // Backend #1511 only: the newest link's jti, null before the first link.
   latest_jti?: string | null;
-  reissue: { allowed: boolean; remaining_24h: number; blocked_code: GatewayBlockedCode | null };
+  // replaceable (backend #1511 only): a POST naming latest_jti would pass every
+  // check made before the current link is revoked. It controls "Get a new link".
+  reissue: { allowed: boolean; remaining_24h: number; blocked_code: GatewayBlockedCode | null; replaceable?: boolean };
 }
 
 export interface GatewayProblem {
