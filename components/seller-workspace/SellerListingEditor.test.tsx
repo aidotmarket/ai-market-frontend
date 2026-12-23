@@ -130,7 +130,7 @@ it('uses allAI casing throughout the listing assistant text and accessible label
     'allAI requests use your existing starter credits. Editing and saving your draft do not use credits.',
     'allAI reads your file names and sizes to write the draft. It never opens your files.',
     'Review title with allAI',
-    'See allAI’s suggested changes in the boxes on the left, under each field.',
+    'See allAI’s suggested changes in your listing form, under each field.',
   ]) expect(screen.getByText(text)).toBeTruthy();
   expect(screen.getByRole('complementary', { name: 'allAI listing assistant' })).toBeTruthy();
   expect(screen.getByRole('heading', { name: 'allAI' })).toBeTruthy();
