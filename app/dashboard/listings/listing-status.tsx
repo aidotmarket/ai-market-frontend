@@ -49,9 +49,11 @@ export function listingReadiness(
 type ListingNote = { reason: string; href?: string; fix?: string };
 
 // Only staff can place or lift a hold, and the seller API gives no reason, so
-// this says only what is true of every held listing.
+// this says only what is true of every held listing. A hold stops new buyers
+// but leaves delivery to earlier buyers as it was, so the note says that
+// rather than promising they keep access.
 export const heldListingNote = {
-  reason: 'ai.market has put this listing on hold. Buyers can’t find, open or buy it while it’s on hold, and editing it won’t lift the hold.',
+  reason: 'ai.market has put this listing on hold. New buyers can’t find, open or buy it while it’s on hold, and editing it won’t lift the hold. The hold doesn’t change access for people who already bought it.',
   href: '/support#email-support',
   fix: 'Contact support to find out why and what to do next',
 } as const satisfies ListingNote;

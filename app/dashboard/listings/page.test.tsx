@@ -430,7 +430,7 @@ it('preserves all owner statuses, sharing eligibility, TermsGate editing and del
   expect(screen.queryByRole('button', { name: 'Delete listing' })).toBeNull();
 });
 
-const HELD_REASON = 'ai.market has put this listing on hold. Buyers can’t find, open or buy it while it’s on hold, and editing it won’t lift the hold.';
+const HELD_REASON = 'ai.market has put this listing on hold. New buyers can’t find, open or buy it while it’s on hold, and editing it won’t lift the hold. The hold doesn’t change access for people who already bought it.';
 const HELD_FIX = 'Contact support to find out why and what to do next';
 
 it('explains a held listing on its row and leaves every other status without the hold note', async () => {
