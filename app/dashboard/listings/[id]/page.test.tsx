@@ -162,6 +162,50 @@ describe('seller listing verification entry', () => {
     expect(getSellerListing).toHaveBeenCalledWith('listing');
     expect(screen.queryByRole('heading', { name: 'Check verification availability' })).toBeNull();
   });
+  const HELD_REASON = 'ai.market has put this listing on hold. Buyers can’t find, open or buy it while it’s on hold, and editing it won’t lift the hold.';
+  const HELD_FIX = 'Contact support to find out why and what to do next';
+  it.each([
+    ['held', 'Held', null],
+    ['draft', 'Draft', 'Finish your draft in the editor.'],
+    ['unlisted', 'Not public', 'Open the editor to publish this listing.'],
+    ['published', 'Live', 'Open the editor to review your listing.'],
+    ['hidden', 'Not public', 'Open the editor to review your listing.'],
+    ['withdrawn', 'Withdrawn', 'Open the editor to review your listing.'],
+    ['pending_review', 'Pending review', 'Open the editor to review your listing.'],
+    ['suspended', 'Suspended', 'Open the editor to review your listing.'],
+    ['archived', 'Archived', 'Open the editor to review your listing.'],
+    ['future_state', 'future_state', 'Open the editor to review your listing.'],
+  ])('shows the %s status with its own next step', async (status, label, nextStep) => {
+    vi.mocked(getSellerListing).mockResolvedValue({ id: 'listing', title: 'My data', status } as Awaited<ReturnType<typeof getSellerListing>>);
+    await page(); await screen.findByRole('heading', { name: 'My data' });
+    expect(screen.getByText(label, { exact: true })).toBeTruthy();
+    const support = screen.queryByRole('link', { name: HELD_FIX });
+    if (nextStep === null) {
+      expect(screen.getByText(HELD_REASON, { exact: false })).toBeTruthy();
+      expect(support?.getAttribute('href')).toBe('/support#email-support');
+      expect(screen.queryByText(/Open the editor/)).toBeNull();
+    } else {
+      expect(screen.getByText(nextStep, { exact: true })).toBeTruthy();
+      expect(screen.queryByText(/on hold/)).toBeNull();
+      expect(support).toBeNull();
+    }
+    expectOwnerActions();
+  });
+  it('keeps the Terms fix, not the held note, on a live listing that is not buyable yet', async () => {
+    vi.mocked(getPendingSellerTermsListings).mockResolvedValue(pendingTermsResponse('listing'));
+    await page();
+    expect(await screen.findByText('Live — not buyable yet')).toBeTruthy();
+    expect(screen.getByRole('link', { name: 'Fix seller Terms' })).toBeTruthy();
+    expect(screen.queryByRole('link', { name: HELD_FIX })).toBeNull();
+    expect(screen.queryByText(/on hold/)).toBeNull();
+  });
+  it('does not read Terms or payouts for a held listing', async () => {
+    vi.mocked(getSellerListing).mockResolvedValue({ id: 'listing', title: 'My data', status: 'held' } as Awaited<ReturnType<typeof getSellerListing>>);
+    await page(); await screen.findByRole('link', { name: HELD_FIX });
+    expect(getPendingSellerTermsListings).not.toHaveBeenCalled();
+    expect(getConnectStatus).not.toHaveBeenCalled();
+    expect(screen.queryByRole('link', { name: /^Fix / })).toBeNull();
+  });
   beforeEach(() => {
     vi.resetAllMocks(); auth.user = { id: 'seller' }; auth.isAuthenticated = true; auth.hydrated = true;
     Object.defineProperty(window, 'localStorage', { configurable: true, value: { getItem: () => null } });

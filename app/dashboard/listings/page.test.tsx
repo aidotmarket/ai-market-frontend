@@ -430,6 +430,47 @@ it('preserves all owner statuses, sharing eligibility, TermsGate editing and del
   expect(screen.queryByRole('button', { name: 'Delete listing' })).toBeNull();
 });
 
+const HELD_REASON = 'ai.market has put this listing on hold. Buyers can’t find, open or buy it while it’s on hold, and editing it won’t lift the hold.';
+const HELD_FIX = 'Contact support to find out why and what to do next';
+
+it('explains a held listing on its row and leaves every other status without the hold note', async () => {
+  const statuses = ['draft', 'enhanced', 'published', 'unlisted', 'pending_review', 'suspended', 'archived',
+    'hidden', 'withdrawn', 'held', 'future_state'];
+  api.getMyListings.mockResolvedValue({ data: rows(1, statuses.length).map((row, i) => ({ ...row, status: statuses[i] })) });
+  render(<ListingsPage />); await screen.findByText('Owner row 1');
+  statuses.forEach((status, i) => {
+    const row = within(screen.getByText(`Owner row ${i + 1}`).closest('li')!);
+    const support = row.queryByRole('link', { name: HELD_FIX });
+    if (status === 'held') {
+      expect(row.getByText('Held', { exact: true })).toBeTruthy();
+      expect(row.getByText(HELD_REASON, { exact: false })).toBeTruthy();
+      expect(support?.getAttribute('href')).toBe('/support#email-support');
+      expect(row.queryByRole('link', { name: /^Fix / })).toBeNull();
+    } else {
+      expect(row.queryByText(/on hold/)).toBeNull();
+      expect(support).toBeNull();
+    }
+    expect(row.getByRole('button', { name: 'Edit' })).toBeTruthy();
+    expect(row.getByRole('button', { name: 'Delete' })).toBeTruthy();
+  });
+});
+
+it('keeps the held note when Terms and payouts would otherwise make a live listing not buyable', async () => {
+  api.getMyListings.mockResolvedValue({ data: [
+    { ...rows(1, 1)[0], status: 'held' }, { ...rows(2, 1)[0], status: 'published' },
+  ] });
+  api.getConnectStatus.mockResolvedValue({ data: { payouts_enabled: false } });
+  api.getPendingSellerTermsListings.mockResolvedValue({ data: { count: 2, listings: [{ id: 'id-1' }, { id: 'id-2' }] } });
+  render(<ListingsPage />);
+  const held = within((await screen.findByText('Owner row 1')).closest('li')!);
+  const live = within(screen.getByText('Owner row 2').closest('li')!);
+  await waitFor(() => expect(live.getByText('Live — not buyable yet')).toBeTruthy());
+  expect(held.getByText('Held', { exact: true })).toBeTruthy();
+  expect(held.getByRole('link', { name: HELD_FIX })).toBeTruthy();
+  expect(held.queryByRole('link', { name: /^Fix / })).toBeNull();
+  expect(live.getByRole('link', { name: 'Fix seller Terms' })).toBeTruthy();
+  expect(live.queryByRole('link', { name: HELD_FIX })).toBeNull();
+});
 
 it.each(['success', 'failure'])('retires an outstanding older page %s after a new principal has already loaded', async outcome => {
   const oldPage = deferred<{ data: ReturnType<typeof rows> }>();

@@ -46,8 +46,22 @@ export function listingReadiness(
   return null;
 }
 
+type ListingNote = { reason: string; href?: string; fix?: string };
+
+// Only staff can place or lift a hold, and the seller API gives no reason, so
+// this says only what is true of every held listing.
+export const heldListingNote = {
+  reason: 'ai.market has put this listing on hold. Buyers can’t find, open or buy it while it’s on hold, and editing it won’t lift the hold.',
+  href: '/support#email-support',
+  fix: 'Contact support to find out why and what to do next',
+} as const satisfies ListingNote;
+
+export function listingNote(status: string, readiness: ReturnType<typeof listingReadiness>): ListingNote | null {
+  return readiness ?? (status === 'held' ? heldListingNote : null);
+}
+
 export function ListingReadinessNote({ readiness, className }: {
-  readiness: NonNullable<ReturnType<typeof listingReadiness>>;
+  readiness: ListingNote;
   className: string;
 }) {
   return <p className={className}>
