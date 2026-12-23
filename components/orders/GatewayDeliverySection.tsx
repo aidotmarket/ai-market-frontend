@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { getGatewayDelivery, gatewayErrorCode, reissueGatewayPermission, reportGatewayProblem, supersededDetails } from '@/api/gatewayDelivery';
+import { getGatewayDelivery, gatewayErrorCode, refusedReplacesJti, reissueGatewayPermission, reportGatewayProblem, supersededDetails } from '@/api/gatewayDelivery';
 import type { GatewayBlockedCode, GatewayDelivery, GatewayDeliveryFile, GatewayPermission } from '@/types/gatewayDelivery';
 
 export const BLOCKED_MESSAGES: Record<GatewayBlockedCode, string> = {
@@ -40,6 +40,7 @@ function shellQuote(value: string) {
 const START_WINDOW_MS = 15 * 60_000;
 // Small clock or network differences must not hide a link the server still honors.
 const START_GRACE_MS = 2 * 60_000;
+const OUT_OF_DATE = 'Nothing changed and no new link was used. The page now shows the current state. You can try again.';
 const QUOTA_NOTE = 'That uses one of the 5 new links you can get for this file in 24 hours.';
 
 // clock.current is the buyer clock minus the server clock in ms, or null while
@@ -80,6 +81,9 @@ function FileRow({ file, orderId, reload, report, disputable, clock }: { file: G
   const [resumeAvailable, setResumeAvailable] = useState(file.state === 'in_progress' || file.transmitted_bytes > 0);
   const [restartRejected, setRestartRejected] = useState(false);
   const [verification, setVerification] = useState('');
+  // Set when a replacement stopped because the page was out of date: no click
+  // acts until the next GET answer shows the current state.
+  const [stale, setStale] = useState(false);
   const [now, setNow] = useState(() => Date.now());
   const worker = useRef<Worker | null>(null);
   // Every GET answer is the server's present view, also when it repeats null.
@@ -89,6 +93,7 @@ function FileRow({ file, orderId, reload, report, disputable, clock }: { file: G
     setSeenFile(file);
     setPermission(file.permission);
     setLatestJti(file.latest_jti ?? null);
+    setStale(false);
   }
   const closes = linkCloses(permission, file, clock.current);
   const closesAt = closes?.at ?? null;
@@ -118,7 +123,20 @@ function FileRow({ file, orderId, reload, report, disputable, clock }: { file: G
     setMessage('');
     setNotice('');
     try {
-      const { permission: next, offset } = await reissueGatewayPermission(orderId, file.file_id, mode, namesLink ? permission?.jti ?? latestJti : null);
+      const replacesJti = namesLink ? permission?.jti ?? latestJti : null;
+      let result;
+      try { result = await reissueGatewayPermission(orderId, file.file_id, mode, replacesJti); }
+      catch (error) {
+        if (!replacesJti || !refusedReplacesJti(error)) throw error;
+        // The GET came from backend #1511 and the POST from today's backend (a
+        // rollback). Nothing changed. Do not ask again without replaces_jti: that
+        // could stop a newer download in another tab. Show the current state.
+        setStale(true);
+        setNotice(OUT_OF_DATE);
+        reload();
+        return;
+      }
+      const { permission: next, offset } = result;
       if (offset !== null) clock.current = offset;
       else {
         // A fresh permission tells us roughly what the server clock read when
@@ -179,7 +197,10 @@ function FileRow({ file, orderId, reload, report, disputable, clock }: { file: G
   const passed = closes !== null && now >= closes.at;
   const activePermission = passed && closes.hide ? null : permission;
   const canReissue = (file.reissue.allowed || (passed && closes.hide)) && !file.reissue.blocked_code;
-  const offerNewLink = passed && !closes.hide && !file.reissue.blocked_code;
+  // A link the server reports as bound can still fail (a lost revoke), so it
+  // also gets the quiet choice. It is never the main button and acts only on a click.
+  const bound = permission?.bound === true;
+  const offerNewLink = ((passed && !closes.hide) || bound) && !file.reissue.blocked_code;
   const command = activePermission && `curl -C - -H ${shellQuote(`Authorization: Bearer ${activePermission.token}`)} -o ${shellQuote(file.display_name)} ${shellQuote(activePermission.download_url)}`;
   return <li className="border-t border-gray-200 py-4" data-testid="gateway-file">
     <p className="font-medium">{file.display_name}</p>
@@ -190,12 +211,12 @@ function FileRow({ file, orderId, reload, report, disputable, clock }: { file: G
       {command && <button type="button" className="rounded border px-3 py-2 text-sm" onClick={() => { if (!navigator.clipboard) { setMessage('Could not copy command.'); return; } void navigator.clipboard.writeText(command).then(() => setMessage('Command copied.')).catch(() => setMessage('Could not copy command.')); }}>Copy resume command</button>}
     </div>}
     {offerNewLink && activePermission && file.state !== 'delivered' && <p className="mt-2 text-sm text-gray-600">
-      {file.state === 'in_progress' ? 'If a download with this link is still running, let it finish. ' : ''}If this link does not work, get a new one. {QUOTA_NOTE}{' '}
-      <button type="button" disabled={busy} className="text-indigo-700 underline disabled:opacity-50" onClick={() => reissue('resume')}>Get a new link</button>
+      {file.state === 'in_progress' || bound ? 'If a download with this link is still running, let it finish. ' : ''}If this link does not work, get a new one. {QUOTA_NOTE}{' '}
+      <button type="button" disabled={busy || stale} className="text-indigo-700 underline disabled:opacity-50" onClick={() => reissue('resume')}>Get a new link</button>
     </p>}
     {file.reissue.blocked_code && <p className="mt-2 text-sm">{BLOCKED_MESSAGES[file.reissue.blocked_code]}</p>}
-    {resumeAvailable && canReissue && !activePermission && <button type="button" disabled={busy} className="mt-2 mr-2 rounded border px-3 py-2 text-sm disabled:opacity-50" onClick={() => reissue('resume')}>Resume download</button>}
-    {canReissue && !activePermission && !restartRejected && <button type="button" disabled={busy} className="mt-2 rounded border px-3 py-2 text-sm disabled:opacity-50" onClick={() => reissue('restart')}>Restart download</button>}
+    {resumeAvailable && canReissue && !activePermission && <button type="button" disabled={busy || stale} className="mt-2 mr-2 rounded border px-3 py-2 text-sm disabled:opacity-50" onClick={() => reissue('resume')}>Resume download</button>}
+    {canReissue && !activePermission && !restartRejected && <button type="button" disabled={busy || stale} className="mt-2 rounded border px-3 py-2 text-sm disabled:opacity-50" onClick={() => reissue('restart')}>Restart download</button>}
     {disputable && (file.reissue.blocked_code === 'coverage_exhausted' || resumeAvailable || file.reissue.blocked_code === 'gateway_revoked') && <button type="button" className="ml-2 text-sm text-indigo-700 underline" onClick={() => report(file.file_id)}>Report a problem</button>}
     <label className="mt-3 block text-sm">Verify file <input type="file" className="mt-1 block text-sm" onChange={(event) => { const picked = event.currentTarget.files?.[0]; event.currentTarget.value = ''; verify(picked); }} /></label>
     {verification && <p role="status" className="mt-1 text-sm">{verification}</p>}

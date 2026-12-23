@@ -37,17 +37,10 @@ export async function getGatewayDelivery(orderId: string): Promise<{ delivery: G
 
 export async function reissueGatewayPermission(orderId: string, fileId: string, mode: 'restart' | 'resume', replacesJti?: string | null): Promise<{ permission: GatewayPermission; offset: number | null }> {
   const url = `${path(orderId)}/files/${encodeURIComponent(fileId)}/permissions`;
-  let response;
-  try {
-    response = await api.post<GatewayPermission & { server_time?: string }>(url, replacesJti ? { mode, replaces_jti: replacesJti } : { mode });
-  } catch (error) {
-    // Today's backend refuses any field but mode with 422 before it acts, so
-    // a page that met backend #1511 on GET and today's backend on POST (a
-    // rollback in between) can safely ask once more without the field.
-    const status = (error as { response?: { status?: number } })?.response?.status;
-    if (!replacesJti || status !== 422 || gatewayErrorCode(error) !== 'invalid_request') throw error;
-    response = await api.post<GatewayPermission & { server_time?: string }>(url, { mode });
-  }
+  // No retry without replaces_jti: today's backend refuses the field with 422,
+  // and asking again without it could revoke a newer link from another tab.
+  // The page loads the state again and the buyer decides (refusedReplacesJti).
+  const response = await api.post<GatewayPermission & { server_time?: string }>(url, replacesJti ? { mode, replaces_jti: replacesJti } : { mode });
   const { server_time: serverTime, ...permission } = response.data;
   return { permission, offset: clockOffset(serverTime, response.headers as Headers) };
 }
@@ -55,6 +48,11 @@ export async function reissueGatewayPermission(orderId: string, fileId: string, 
 export async function reportGatewayProblem(orderId: string, body: { category: 'missing_data' | 'corrupted'; file_ids: string[]; note?: string }): Promise<GatewayProblem> {
   const response = await api.post<GatewayProblem>(`${path(orderId)}/problems`, body);
   return response.data;
+}
+
+/** Today's backend refused replaces_jti (422 before it acts): nothing changed. */
+export function refusedReplacesJti(error: unknown): boolean {
+  return (error as { response?: { status?: number } })?.response?.status === 422 && gatewayErrorCode(error) === 'invalid_request';
 }
 
 export function gatewayErrorCode(error: unknown): string | null {
