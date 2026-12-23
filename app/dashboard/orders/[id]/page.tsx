@@ -1,7 +1,7 @@
 'use client';
 import { customerLoadError, customerActionError } from '@/lib/customerMessages';
 import PurchasedLicenseDisplay from '@/components/orders/PurchasedLicenseDisplay';
-import PurchaseEvidence, { DeliveryBlockedNotice, purchaseEvidenceTechnicalDetails } from '@/components/orders/PurchaseEvidence';
+import PurchaseEvidence, { DeliveryBlockedNotice, PurchaseNotices, purchasedDescriptionShown, purchaseEvidenceTechnicalDetails } from '@/components/orders/PurchaseEvidence';
 import TechnicalDetails, { type TechnicalDetail } from '@/components/TechnicalDetails';
 import AcceptedLicenseDocument from '@/components/orders/AcceptedLicenseDocument';
 import { deliveryPermitted } from '@/lib/order-purchase-evidence';
@@ -223,10 +223,16 @@ function OrderDetailVisit({ orderId, txIdParam, userId, sessionGeneration, issue
   const { badge: statusCss, label: statusLabel } = orderStatusPresentation(order.status);
 
   const party = isBuyerOfRecord || isSellerOfRecord;
+  const sellerDownloadNote = order.status === 'fulfilled' && isSellerOfRecord && !isBuyerOfRecord;
+  const downloadExpired = (['fulfilled', 'delivered', 'completed'].includes(String(order.status)) || order.workspace_delivery) && isBuyerOfRecord && order.access_expired;
+  // Every child of the download area is gated on one of these. The gateway
+  // section can still render nothing, so the wrapper also hides when empty.
+  const downloadArea = (party && !deliveryAllowed) || sellerDownloadNote || downloadExpired || (isBuyerOfRecord && deliveryAllowed);
   const technicalDetails = party ? [...purchaseEvidenceTechnicalDetails(order), ...licenceTechnicalDetails] : [];
 
-  // Reading order: summary, download (a delivery block leads it), actions,
-  // licence bought, description at purchase, history, then technical details.
+  // Reading order: summary, listing and evidence notices, download (a delivery
+  // block leads it), actions, licence bought, description at purchase, history,
+  // then technical details.
   return (
     <RecoveryDisplayBoundary attempt={recovery.attempt} display={recovery.progress?.display} installed={order}><div>
       <Link href="/dashboard/orders" className="text-sm text-[#3F51B5] hover:underline mb-4 inline-block">
@@ -266,15 +272,18 @@ function OrderDetailVisit({ orderId, txIdParam, userId, sessionGeneration, issue
           </div>
           </RecoveryRenderBoundary>
 
+          {/* Listing notice and purchase evidence notice, once, before the download. */}
+          {party && <PurchaseNotices order={order} isBuyerOfRecord={isBuyerOfRecord} />}
+
           {/* Access / Download section. A blocked delivery is said first. */}
-          <div className="space-y-6" data-order-section="download">
+          {downloadArea && <div className="space-y-6 empty:hidden" data-order-section="download">
           {party && <DeliveryBlockedNotice order={order} />}
 
-          {order.status === 'fulfilled' && isSellerOfRecord && !isBuyerOfRecord && (
+          {sellerDownloadNote && (
             <p>Downloads are available to the buyer of this order.</p>
           )}
 
-          {(['fulfilled', 'delivered', 'completed'].includes(String(order.status)) || order.workspace_delivery) && isBuyerOfRecord && order.access_expired && (
+          {downloadExpired && (
             <div className="rounded-lg border border-red-200 bg-red-50 p-6">
               <h2 className="text-lg font-semibold text-red-900">Download window expired</h2>
               <p className="mt-2 text-sm text-red-700">
@@ -306,7 +315,7 @@ function OrderDetailVisit({ orderId, txIdParam, userId, sessionGeneration, issue
               )}
             </div>
           )}
-          </div>
+          </div>}
 
           {/* Actions */}
           <div className="space-y-6" data-order-section="actions">
@@ -314,7 +323,7 @@ function OrderDetailVisit({ orderId, txIdParam, userId, sessionGeneration, issue
             isBuyerOfRecord={isBuyerOfRecord} isSellerOfRecord={isSellerOfRecord} />
 
           <div className="rounded-lg border border-gray-200 p-6">
-            <h3 className="font-semibold text-gray-900 mb-3">Actions</h3>
+            <h2 className="text-lg font-semibold text-gray-900 mb-3">Actions</h2>
             {party && <Link href={`/dashboard/${isBuyerOfRecord ? 'orders' : 'sales'}/${encodeURIComponent(order.id)}/license-record`} className="mb-3 block text-sm text-indigo-700 underline">Original licence record</Link>}
             <button
               type="button"
@@ -333,7 +342,7 @@ function OrderDetailVisit({ orderId, txIdParam, userId, sessionGeneration, issue
           </div>}
 
           {/* Description at purchase */}
-          {party && <div data-order-section="description"><PurchaseEvidence order={order} isBuyerOfRecord={isBuyerOfRecord} withDeliveryNotice={false} withTechnicalDetails={false} /></div>}
+          {party && purchasedDescriptionShown(order) && <div data-order-section="description"><PurchaseEvidence order={order} isBuyerOfRecord={isBuyerOfRecord} withDeliveryNotice={false} withTechnicalDetails={false} withNotices={false} /></div>}
 
           {/* Event Timeline */}
           {events.length > 0 && (

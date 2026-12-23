@@ -14,14 +14,16 @@ function Fields({ values }: { values: Record<string, SafeBatchValue> }) {
   </div>)}</dl>;
 }
 
-// Exact *_hash references stay reachable for support, one click away.
+// Exact *_hash references stay reachable for support, one click away. The
+// manifest does not say how each reference was computed, so the label keeps
+// the key's own name rather than naming an algorithm.
 const isHashKey = (key: string) => key.endsWith('_hash');
 function plainReferences(values: Record<string, SafeBatchValue>) {
   return Object.fromEntries(Object.entries(values).filter(([key]) => !isHashKey(key)));
 }
 function hashReferences(values: Record<string, SafeBatchValue>) {
   return Object.entries(values).filter(([key]) => isHashKey(key))
-    .map(([key, value]) => ({ label: key.replaceAll('_', ' ').replace(/ hash$/, ' SHA-256'), value: value === null ? 'None' : String(value) }));
+    .map(([key, value]) => ({ label: key.replaceAll('_', ' '), value: value === null ? 'None' : String(value) }));
 }
 
 export default function SellerBatchReview({ summary, expiresAt, reviewHash }: { summary: SellerBatchSummary | SellerSingleSummary; expiresAt: string; reviewHash?: string }) {

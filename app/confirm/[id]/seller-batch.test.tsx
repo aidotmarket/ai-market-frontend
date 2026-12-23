@@ -357,6 +357,11 @@ it('keeps the bound review value inside closed Technical details', async () => {
   const references = screen.getAllByRole('region', { name: /^References / })[0];
   const sample = within(references).getByText('d'.repeat(64));
   expect(sample.closest('details')?.open).toBe(false);
+  // The manifest does not say which algorithm made these references.
+  for (const label of ['sample set hash', 'legal document hash', 'coverage hash', 'render hash', 'source hash', 'enrichment hash']) {
+    expect(within(references).getByText(label).closest('details')).toBe(sample.closest('details'));
+  }
+  expect(within(references).queryByText(/SHA-256/)).toBeNull();
   expect(within(references).getByText('12345').closest('details')).toBeNull();
   const visible = document.body.cloneNode(true) as HTMLElement;
   visible.querySelectorAll('details').forEach(node => node.remove());
