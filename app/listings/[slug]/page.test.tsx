@@ -275,6 +275,88 @@ describe('listing description metadata', () => {
       .toHaveProperty('description', description.slice(0, 200));
   });
 
+  describe('hreflang alternates and canonical (J7-03)', () => {
+    const plainUrl = 'https://ai.market/listings/test-dataset';
+    const languages = {'x-default': plainUrl, es: `${plainUrl}?lang=es`, zh: `${plainUrl}?lang=zh`};
+    const metadataFor = async (overrides: Partial<ListingWithSamples>) => {
+      fetchPublicListing.mockResolvedValueOnce(await Response.json(makeListing(overrides)).json());
+      return generateMetadata({params: Promise.resolve({slug: 'test-dataset'})});
+    };
+
+    it.each([
+      ['the plain address', null, plainUrl],
+      ['a translated read', 'es', `${plainUrl}?lang=es`],
+    ])('agrees on canonical, x-default and every alternate for %s, each alternate listing itself', async (_, active, canonical) => {
+      const metadata = await metadataFor({available_locales: ['es', 'zh'], active_locale: active});
+      expect(metadata.alternates).toEqual({canonical, languages});
+      expect(metadata.openGraph?.url).toBe(canonical);
+      expect(Object.values(languages)).toContain(canonical);
+    });
+
+    it.each([[undefined], [null], [[]]])('gives no hreflang when available_locales is %j', async available_locales => {
+      const overrides = available_locales === undefined ? {} : {available_locales};
+      const metadata = await metadataFor({...overrides, active_locale: 'es'});
+      expect(metadata.alternates).toEqual({canonical: plainUrl});
+      expect(metadata.openGraph?.url).toBe(plainUrl);
+    });
+
+    it('gives hreflang only for the listing languages and ignores an unlisted active locale', async () => {
+      const metadata = await metadataFor({
+        available_locales: ['es', 'es', 'zh', 'fr"><x', '', 'x'.repeat(17), 42 as unknown as string],
+        active_locale: 'fr',
+      });
+      expect(metadata.alternates).toEqual({canonical: plainUrl, languages});
+    });
+
+    it.each([
+      ['an unknown', 'fr'], ['a malformed', 'es"><script>'], ['a repeated', ['es', 'zh']],
+    ])('keeps %s ?lang= out of the backend read and the page links', async (_, lang) => {
+      const listing = makeListing({available_locales: ['es', 'zh'], active_locale: null});
+      const searchParams = Promise.resolve({lang} as {version?: string});
+      fetchPublicListing.mockResolvedValue(await Response.json(listing).json());
+      fetchListingVersions.mockResolvedValue([]);
+      const metadata = await generateMetadata({params: Promise.resolve({slug: listing.slug}), searchParams});
+      const html = renderToStaticMarkup(await ListingDetailPage({params: Promise.resolve({slug: listing.slug}), searchParams}));
+      expect(metadata.alternates).toEqual({canonical: plainUrl, languages});
+      for (const [, ...args] of fetchPublicListing.mock.calls) expect(args).toEqual([null]);
+      expect(html).not.toMatch(/[?&;]lang=/);
+      fetchListingVersions.mockReset();
+    });
+
+    it('carries a listed ?lang= from the middleware read into the page head, per request', async () => {
+      vi.stubEnv('API_URL', 'https://backend.example');
+      const base = makeListing({available_locales: ['es', 'zh'], active_locale: null});
+      const backend = vi.fn(async (url: string) => { // As PR #1513: an unlisted language gets the original.
+        const lang = /[?&]lang=(es|zh)$/.exec(url)?.[1];
+        return Response.json(lang ? {...base, title: `Test Dataset ${lang}`, active_locale: lang} : base);
+      });
+      vi.stubGlobal('fetch', backend);
+      const params = Promise.resolve({slug: base.slug});
+      try {
+        for (const [query, title, canonical] of [
+          ['?lang=zh', 'Test Dataset zh', `${plainUrl}?lang=zh`],
+          ['?lang=es', 'Test Dataset es', `${plainUrl}?lang=es`],
+          ['', 'Test Dataset', plainUrl],
+          ['?lang=fr', 'Test Dataset', plainUrl],
+        ]) {
+          const result = await middleware(new NextRequest(`https://ai.market/listings/${base.slug}${query}`),
+            {waitUntil: vi.fn()} as unknown as NextFetchEvent);
+          expect(result.headers.get('cache-control')).toBe('no-store');
+          const snapshot = result.headers.get(`x-middleware-request-${LISTING_DATA_HEADER}`)!;
+          vi.mocked(headers).mockResolvedValue(new Headers({[LISTING_DATA_HEADER]: snapshot}));
+          expect(await generateMetadata({params})).toMatchObject({title, alternates: {canonical, languages}});
+        }
+        // One backend read per page load, with or without ?lang=.
+        expect(backend.mock.calls.map(([url]) => url.split(base.slug)[1])).toEqual(['?lang=zh', '?lang=es', '', '?lang=fr']);
+        expect(fetchPublicListing).not.toHaveBeenCalled();
+      } finally {
+        vi.mocked(headers).mockResolvedValue(new Headers());
+        vi.unstubAllEnvs();
+        vi.unstubAllGlobals();
+      }
+    });
+  });
+
   it('wires listing.share_card_url into openGraph.images and twitter.images with /og/home.png fallback (J7-02)', async () => {
     const cardUrl = 'https://ai.market/l/abc123/card.png?v=deadbeef';
     const withCard = makeListing({ share_card_url: cardUrl });

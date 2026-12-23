@@ -28,7 +28,7 @@ import ListingPurchasePanel from '@/components/ListingPurchasePanel';
 import UsdcLargePurchaseRequest from '@/components/UsdcLargePurchaseRequest';
 import EnterpriseSettlementRequest from '@/components/EnterpriseSettlementRequest';
 import { enterpriseSettlementDisplayable } from '@/lib/enterprise-settlement';
-import { syntheticListingFetchOptions } from '@/lib/public-listing-read';
+import { listingLocales, syntheticListingFetchOptions } from '@/lib/public-listing-read';
 import ScanFindingsBadge from '@/components/listings/ScanFindingsBadge';
 import BackendListingHtml from '@/components/BackendListingHtml';
 import { ListingTagPills } from '@/components/listing/ListingTagPill';
@@ -81,15 +81,25 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
     : listing.short_description || listing.description?.slice(0, 200) || '';
   const descriptionMetadata = description === undefined ? {} : { description };
   const ogImage = listing.share_card_url || '/og/home.png';
+  // J7-03: a translated read (active_locale) is its own canonical; the plain address is x-default.
+  const plainUrl = `https://ai.market/listings/${listing.slug}`;
+  const locales = listingLocales(listing);
+  const localeUrl = (locale: string) => `${plainUrl}?${new URLSearchParams({lang: locale})}`;
+  const activeLocale = typeof listing.active_locale === 'string' && locales.includes(listing.active_locale)
+    ? listing.active_locale : undefined;
+  const canonical = activeLocale ? localeUrl(activeLocale) : plainUrl;
+  const languages = locales.length
+    ? {'x-default': plainUrl, ...Object.fromEntries(locales.map(locale => [locale, localeUrl(locale)]))}
+    : undefined;
 
   return {
     title,
     ...descriptionMetadata,
-    alternates: { canonical: `https://ai.market/listings/${listing.slug}` },
+    alternates: { canonical, ...(languages ? { languages } : {}) },
     openGraph: {
       title,
       ...descriptionMetadata,
-      url: `https://ai.market/listings/${listing.slug}`,
+      url: canonical,
       type: 'website',
       siteName: 'ai.market',
       images: [{ url: ogImage, width: 1200, height: 630, alt: title }],
