@@ -561,7 +561,10 @@ describe('gateway seller verification flow', () => {
     expect(screen.getByText('These findings are private. Buyers can see them only if you publish them.')).toBeTruthy();
     expect(screen.getByText('Charged: $2.00')).toBeTruthy();
     expect(screen.getByText(artifact.provenance_label!)).toBeTruthy();
-    expect(screen.getByText('Fingerprint hash').nextElementSibling?.textContent).toBe(artifact.fingerprint_hash);
+    const fingerprint = screen.getByText('Epoch fingerprint');
+    expect(fingerprint.nextElementSibling?.textContent).toBe(artifact.fingerprint_hash);
+    expect(fingerprint.closest('details')?.querySelector('summary')?.textContent).toBe('Technical details');
+    expect(screen.getByText('Exact references for this report are under Technical details.', { exact: false })).toBeTruthy();
     expect(screen.queryByText('Written findings')).toBeNull();
     expect(screen.queryByText('Listing comparison')).toBeNull();
     expect((screen.getByRole('button', { name: 'Publish all findings' }) as HTMLButtonElement).disabled).toBe(false);
