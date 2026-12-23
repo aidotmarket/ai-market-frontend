@@ -3,7 +3,7 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type React from 'react';
-import type { DataRequestDetail, DataRequestResponse, User } from '@/types';
+import type { DataRequestDetail, DataRequestResponse, DataRequestStatus, User } from '@/types';
 import DataRequestDetailClient from './DataRequestDetailClient';
 
 const mocks = vi.hoisted(() => ({
@@ -287,6 +287,79 @@ describe('DataRequestDetailClient proposal actions (J3-01 & J3-03)', () => {
     await waitFor(() => expect(screen.getByText('Rejected')).toBeTruthy());
     expect(screen.queryByRole('button', { name: 'Accept quote' })).toBeNull();
     expect(mocks.getDataRequestResponses).toHaveBeenCalledTimes(2);
+  });
+
+  it('says the change was not possible when the reload shows nothing changed', async () => {
+    const req = makeRequest();
+    signIn(buyer, 'buyer-token');
+    mocks.getDataRequest.mockResolvedValue(req);
+    mocks.getDataRequestResponses.mockResolvedValue([makeResponse({ status: 'under_review' })]);
+    mocks.updateDataRequestResponse.mockRejectedValueOnce(await axiosFailure(400, 'Not authorized to update this response'));
+
+    render(<DataRequestDetailClient initialRequest={req} slug="sample-data-request" />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Reject quote' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Yes, reject quote' }));
+
+    expect(await screen.findByText('That change was not possible. Try again or contact support.')).toBeTruthy();
+    await waitFor(() => expect(mocks.getDataRequestResponses).toHaveBeenCalledTimes(2));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.getByText('That change was not possible. Try again or contact support.')).toBeTruthy();
+    expect(screen.queryByText('This quote changed since the page loaded. The latest status is shown.')).toBeNull();
+    expect(screen.queryByText(/Not authorized/)).toBeNull();
+  });
+
+  it.each<[DataRequestStatus, string]>([
+    ['expired', 'To accept this quote, renew the request first.'],
+    ['closed', 'Quotes on this request can no longer be accepted.'],
+  ])('offers only reject on a quote under review when the request is %s', async (status, sentence) => {
+    const req = makeRequest({ status });
+    signIn(buyer, 'buyer-token');
+    mocks.getDataRequest.mockResolvedValue(req);
+    mocks.getDataRequestResponses.mockResolvedValue([makeResponse({ status: 'under_review' })]);
+
+    render(<DataRequestDetailClient initialRequest={req} slug="sample-data-request" />);
+    expect(await screen.findByText(sentence)).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Reject quote' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Accept quote' })).toBeNull();
+    expect(screen.queryByRole('group', { name: 'Accept this quote?' })).toBeNull();
+    if (status === 'expired') expect(screen.getByRole('button', { name: 'Renew request' })).toBeTruthy();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(mocks.updateDataRequestResponse).not.toHaveBeenCalled();
+  });
+
+  it('closes the accept confirmation when the request expires while it is open', async () => {
+    const req = makeRequest({ response_count: 2 });
+    const quotes = [
+      makeResponse({ status: 'under_review' }),
+      makeResponse({ id: 'resp-uuid-5678', proposal: 'A second supplier offers weekly regional extracts.', status: 'under_review' }),
+    ];
+    signIn(buyer, 'buyer-token');
+    mocks.getDataRequest.mockResolvedValue(req);
+    mocks.getDataRequestResponses.mockResolvedValue(quotes);
+    mocks.updateDataRequestResponse.mockRejectedValueOnce(
+      await axiosFailure(400, 'Cannot accept response: data request cannot transition to matched'),
+    );
+
+    render(<DataRequestDetailClient initialRequest={req} slug="sample-data-request" />);
+    await waitFor(() => expect(screen.getAllByRole('button', { name: 'Accept quote' })).toHaveLength(2));
+    let resolveReload: (value: DataRequestDetail) => void = () => {};
+    mocks.getDataRequest.mockReturnValue(new Promise<DataRequestDetail>((resolve) => { resolveReload = resolve; }));
+
+    // The second accept fails and starts a reload.
+    fireEvent.click(screen.getAllByRole('button', { name: 'Accept quote' })[1]);
+    fireEvent.click(screen.getByRole('button', { name: 'Yes, accept quote' }));
+    expect(await screen.findByText('That change was not possible. Try again or contact support.')).toBeTruthy();
+
+    // The buyer opens the first accept while the reload is still pending.
+    fireEvent.click(screen.getAllByRole('button', { name: 'Accept quote' })[0]);
+    expect(screen.getByRole('group', { name: 'Accept this quote?' })).toBeTruthy();
+
+    resolveReload(makeRequest({ response_count: 2, status: 'expired' }));
+    await waitFor(() => expect(screen.queryByRole('group', { name: 'Accept this quote?' })).toBeNull());
+    expect(screen.queryByRole('button', { name: 'Accept quote' })).toBeNull();
+    expect(screen.getAllByText('To accept this quote, renew the request first.')).toHaveLength(2);
+    expect(await screen.findByText('This quote changed since the page loaded. The latest status is shown.')).toBeTruthy();
+    expect(mocks.updateDataRequestResponse).toHaveBeenCalledTimes(1);
   });
 
   it('reloads and says the result is unknown after a network error', async () => {

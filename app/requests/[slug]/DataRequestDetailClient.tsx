@@ -154,6 +154,16 @@ const SELLER_STATUS_NOTES: Record<string, string> = {
 };
 const QUOTE_CHANGED = 'This quote changed since the page loaded. The latest status is shown.';
 const QUOTE_CHANGE_UNCONFIRMED = 'We could not confirm the change. The latest status is shown.';
+const QUOTE_CHANGE_REFUSED = 'That change was not possible. Try again or contact support.';
+
+// The service accepts a quote only while the request can become matched, which is from responses_received.
+function acceptUnavailableNote(requestStatus: string) {
+  if (requestStatus === 'expired') return 'To accept this quote, renew the request first.';
+  if (requestStatus === 'closed' || requestStatus === 'matched' || requestStatus === 'fulfilled') {
+    return 'Quotes on this request can no longer be accepted.';
+  }
+  return 'This quote cannot be accepted right now.';
+}
 
 // Maps a PATCH /responses failure to plain text. `block` hides seller controls the service refuses.
 function responseActionFailure(err: unknown): { message: string; reload: boolean; block: boolean } {
@@ -216,6 +226,11 @@ function exactResponse(rows: DataRequestResponse[], key: string, requestId: stri
     || rows.filter(item => item?.id === row.id).length !== 1 || typeof row.proposal !== 'string'
     || !['submitted', 'under_review', 'accepted', 'rejected', 'withdrawn'].includes(row.status)) return null;
   return visibleResponse(row);
+}
+
+function quoteState(row: DataRequestResponse | undefined) {
+  if (!row) return undefined;
+  return JSON.stringify([row.status, row.proposal, row.proposed_price ?? null, row.proposed_timeline ?? row.timeline ?? null, row.updated_at ?? null]);
 }
 
 function mergeSupplierResponses(existing: DataRequestResponse[], incoming: DataRequestResponse[]) {
@@ -355,6 +370,9 @@ export default function DataRequestDetailClient({
   const [editResponseTimeline, setEditResponseTimeline] = useState('');
   const [confirmingAction, setConfirmingAction] = useState<{ id: string; status: ConfirmableAction } | null>(null);
   const [blockedResponses, setBlockedResponses] = useState<Record<string, string>>({});
+  // A refused change says "changed" only when the reload shows a different quote or request.
+  const [staleCheck, setStaleCheck] = useState<{ responseId: string; quote?: string; request: string; generation: number } | null>(null);
+  const [settledLoad, setSettledLoad] = useState(0);
   const loadGeneration = useRef(0);
   const contextEpoch = useRef(0);
   const visitActive = useRef(false);
@@ -408,6 +426,7 @@ export default function DataRequestDetailClient({
     setEditResponseTimeline('');
     setConfirmingAction(null);
     setBlockedResponses({});
+    setStaleCheck(null);
   }, [context]);
 
   function beginMutation() {
@@ -828,6 +847,7 @@ export default function DataRequestDetailClient({
         const buyer = userId === resolved.buyer_id;
         if (resolved.id !== data.id || !Array.isArray(resps) || !resps.every(row => matchesResponseScope(row, resolved.id, buyer ? undefined : userId))) {
           setResponseRead({ ...read, requestId: resolved.id, status: 'failed' });
+          setSettledLoad(generation);
           return;
         }
         if (buyer) {
@@ -837,6 +857,7 @@ export default function DataRequestDetailClient({
           applySupplierResponses(resps, resolved.id, userId, !resolved.response_refusal);
         }
         setResponseRead({ ...read, status: 'ready' });
+        setSettledLoad(generation);
       }
     } catch (err) {
       if (isCurrent()) {
@@ -1250,6 +1271,27 @@ export default function DataRequestDetailClient({
     }
   }
 
+  const canAcceptQuotes = request?.status === 'responses_received';
+  const requestStatus = request?.status;
+  // An open accept confirmation closes as soon as the request leaves responses_received.
+  useEffect(() => {
+    if (requestStatus !== 'responses_received') setConfirmingAction(current => current?.status === 'accepted' ? null : current);
+  }, [requestStatus]);
+  // A buyer confirmation closes when its quote is no longer under review.
+  const confirmingQuoteStatus = confirmingAction && isOwner ? responses.find(item => item.id === confirmingAction.id)?.status : undefined;
+  useEffect(() => {
+    if (isOwner && confirmingQuoteStatus !== 'under_review') {
+      setConfirmingAction(current => current && current.status !== 'withdrawn' ? null : current);
+    }
+  }, [isOwner, confirmingQuoteStatus]);
+
+  useEffect(() => {
+    if (!staleCheck || !request || settledLoad <= staleCheck.generation) return;
+    const quote = responses.find(item => item.id === staleCheck.responseId);
+    if (quoteState(quote) !== staleCheck.quote || request.status !== staleCheck.request) setResponseActionError(QUOTE_CHANGED);
+    setStaleCheck(null);
+  }, [staleCheck, settledLoad, request, responses]);
+
   if (responseSignInHref && waitForResponseAuth && hydrated) {
     return (
       <div className="mx-auto max-w-3xl px-4 sm:px-6 lg:px-8 py-16 text-center">
@@ -1331,11 +1373,14 @@ export default function DataRequestDetailClient({
 
   async function handleResponseStatus(targetResponseId: string, nextStatus: ResponseAction) {
     if (!request || !userId || responseActionId || mutationPending.current || !isAuthSessionOwner(owner)) return;
+    if (nextStatus === 'accepted' && request.status !== 'responses_received') return;
     const acted = request;
+    const actedQuote = responses.find(item => item.id === targetResponseId);
     const epoch = beginMutation();
     setConfirmingAction(null);
     setResponseActionId(targetResponseId);
     setResponseActionError('');
+    setStaleCheck(null);
     let reload = false;
     try {
       const updated = await updateDataRequestResponse(targetResponseId, { status: nextStatus });
@@ -1356,7 +1401,10 @@ export default function DataRequestDetailClient({
       if (!isCurrentMutation(epoch)) return;
       const failure = responseActionFailure(err);
       if (failure.block) setBlockedResponses(previous => ({ ...previous, [targetResponseId]: failure.message }));
-      else setResponseActionError(failure.message);
+      else if (failure.message === QUOTE_CHANGED) {
+        setResponseActionError(QUOTE_CHANGE_REFUSED);
+        setStaleCheck({ responseId: targetResponseId, quote: quoteState(actedQuote), request: acted.status, generation: loadGeneration.current });
+      } else setResponseActionError(failure.message);
       reload = failure.reload;
     } finally {
       if (isCurrentMutation(epoch)) {
@@ -1412,9 +1460,11 @@ export default function DataRequestDetailClient({
       setResponseActionError('');
       return;
     }
+    const acted = request;
     const epoch = beginMutation();
     setResponseActionId(resp.id);
     setResponseActionError('');
+    setStaleCheck(null);
     let reload = false;
     try {
       const updated = await updateDataRequestResponse(resp.id, payload);
@@ -1429,6 +1479,9 @@ export default function DataRequestDetailClient({
       if (failure.block) {
         setEditingResponseId(null);
         setBlockedResponses(previous => ({ ...previous, [resp.id]: failure.message }));
+      } else if (failure.message === QUOTE_CHANGED) {
+        setResponseActionError(QUOTE_CHANGE_REFUSED);
+        setStaleCheck({ responseId: resp.id, quote: quoteState(resp), request: acted.status, generation: loadGeneration.current });
       } else {
         // Typed changes stay in the form unless the quote can no longer be edited.
         setResponseActionError(failure.message);
@@ -1842,24 +1895,29 @@ export default function DataRequestDetailClient({
                     <p className="mt-1 text-xs text-gray-500">To accept or reject this quote, mark it under review first. The supplier then can no longer edit or withdraw it.</p>
                   </div>
                 )}
-                {resp.status === 'under_review' && (confirmingAction?.id === resp.id ? confirmationPanel(resp.id) : (
-                  <div className="mt-3 flex flex-wrap gap-2">
-                    <button
-                      type="button"
-                      disabled={responseActionId !== null}
-                      onClick={() => setConfirmingAction({ id: resp.id, status: 'accepted' })}
-                      className="rounded-lg bg-green-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-green-800 disabled:opacity-50"
-                    >
-                      Accept quote
-                    </button>
-                    <button
-                      type="button"
-                      disabled={responseActionId !== null}
-                      onClick={() => setConfirmingAction({ id: resp.id, status: 'rejected' })}
-                      className="rounded-lg border border-red-300 px-3 py-1.5 text-xs font-medium text-red-700 hover:bg-red-50 disabled:opacity-50"
-                    >
-                      Reject quote
-                    </button>
+                {resp.status === 'under_review' && (confirmingAction?.id === resp.id && (confirmingAction.status !== 'accepted' || canAcceptQuotes) ? confirmationPanel(resp.id) : (
+                  <div className="mt-3">
+                    <div className="flex flex-wrap gap-2">
+                      {canAcceptQuotes && (
+                        <button
+                          type="button"
+                          disabled={responseActionId !== null}
+                          onClick={() => setConfirmingAction({ id: resp.id, status: 'accepted' })}
+                          className="rounded-lg bg-green-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-green-800 disabled:opacity-50"
+                        >
+                          Accept quote
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        disabled={responseActionId !== null}
+                        onClick={() => setConfirmingAction({ id: resp.id, status: 'rejected' })}
+                        className="rounded-lg border border-red-300 px-3 py-1.5 text-xs font-medium text-red-700 hover:bg-red-50 disabled:opacity-50"
+                      >
+                        Reject quote
+                      </button>
+                    </div>
+                    {!canAcceptQuotes && <p className="mt-1 text-xs text-gray-500">{acceptUnavailableNote(request.status)}</p>}
                   </div>
                 ))}
               </div>
