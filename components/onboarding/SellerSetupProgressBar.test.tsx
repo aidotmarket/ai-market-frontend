@@ -55,3 +55,27 @@ it('continues fresh company enrollment to fixed settings without inferring it fr
  render(<SellerSetupProgressBar/>);fireEvent.click(await screen.findByRole('button',{name:'Continue: 2FA'}));
  expect(mocks.push).toHaveBeenCalledWith('/dashboard/settings#security');expect(mocks.onboarding).not.toHaveBeenCalled();
 });
+
+const securityRow=(name:string|RegExp)=>screen.getByRole('button',{name});
+it('labels a done step for a password seller without 2FA as sign-in security, not 2FA',async()=>{
+ useAuthStore.setState({user:{totp_enabled:false,auth_methods:['password'],seller_two_factor_satisfied:true} as User});
+ render(<SellerSetupProgressBar/>);await screen.findByText('3 of 4 complete');
+ expect(securityRow(/Sign-in security/).textContent).toContain('✓');
+ expect(screen.queryByText('2FA')).toBeNull();expect(screen.queryByText(/2FA/)).toBeNull();
+});
+it('keeps the 2FA label while the step is still missing',async()=>{
+ useAuthStore.setState({user:{totp_enabled:false,auth_methods:['password']} as User});
+ mocks.getCapabilities.mockResolvedValue({seller:{effective_status:'provisioning',missing_steps:['totp_enabled','stripe_payouts_live']},next_action:{capability:'seller',step:'totp_enabled'}});
+ render(<SellerSetupProgressBar/>);await screen.findByText('2 of 4 complete');
+ const row=securityRow(/^○2FA/);expect(row.textContent).not.toContain('✓');expect(screen.queryByText('Sign-in security')).toBeNull();
+});
+it('keeps the 2FA label with a tick when 2FA is really on',async()=>{
+ useAuthStore.setState({user:{totp_enabled:true,auth_methods:['password']} as User});
+ render(<SellerSetupProgressBar/>);await screen.findByText('3 of 4 complete');
+ expect(securityRow(/^✓2FA/).textContent).toContain('✓');expect(screen.queryByText('Sign-in security')).toBeNull();
+});
+it('keeps provider-managed sign-in labelled as Provider sign-in',async()=>{
+ render(<SellerSetupProgressBar/>);await screen.findByText('3 of 4 complete');
+ expect(securityRow(/Provider sign-in/).textContent).toContain('✓');
+ expect(screen.queryByText('Sign-in security')).toBeNull();expect(screen.queryByText('2FA')).toBeNull();
+});
