@@ -122,4 +122,11 @@ after installing the repository dependencies.
 - [Browser session authentication](https://github.com/aidotmarket/runbooks/blob/main/browser-session-auth.md): same-site API configuration and reload verification.
 - [Secret management](https://github.com/aidotmarket/runbooks/blob/main/infisical-secrets.md): existing credential setup and ownership.
 
+For Browse Marketplace and Find Data card changes, run the focused non-browser
+checks with `npm test -- components/search/MarketplaceListingCard.test.tsx components/search/MarketplaceSearchExperience.test.tsx`.
+Keep the full title visible for prose, unbroken identifiers, and CJK text. On
+narrow cards, check that the price or availability can move below the title
+without horizontal overflow. Vitest checks the markup and wrapping classes.
+Viewport layout requires separate visual verification.
+
 This setup description was compared with the committed package scripts, API client, Next.js configuration and Nixpacks configuration in S1799 (2026-10-11). It is source evidence, not a new successful build or live browser verification.

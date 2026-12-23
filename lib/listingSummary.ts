@@ -3,10 +3,12 @@ import type { SummaryField } from './api';
 import { formatPrice } from './format';
 import { formatBytes } from './formatBytes';
 import { isListingLicenseDetails } from './listingLicense';
+import { resolveListingProvenance } from './provenanceAttribution';
 
 type SummaryListing = Partial<Pick<ListingDetail,
   'title' | 'publisher' | 'data_format' | 'row_count' | 'file_breakdown' | 'update_frequency' | 'fulfillment_type' |
-  'at_a_glance' | 'license' | 'license_status' | 'is_accessible_for_free' | 'purchasable'>> & {
+  'at_a_glance' | 'license' | 'license_status' | 'is_accessible_for_free' | 'purchasable' | 'public_reference' |
+  'purchase_hold_reason' | 'generated_sample'>> & {
   license_display?: { license_label?: unknown } | null;
   pricing?: Partial<ListingDetail['pricing']> | null;
 };
@@ -43,7 +45,9 @@ function listedPrice(listing: SummaryListing, reference?: PublicSourceReference)
 
 export function buildListingSummary(listing: SummaryListing, reference?: PublicSourceReference): string {
   const title = factText(listing.title);
-  const publisher = factText(reference?.publisher ?? listing.publisher?.display_name);
+  const { pricing, ...listingFacts } = listing;
+  const provenance = resolveListingProvenance({ ...listingFacts, price: pricing?.price }, reference);
+  const publisher = factText(provenance?.publisherName);
   const format = factText(listing.data_format) ?? factText(summaryValue(listing.at_a_glance?.format));
   const rows = listing.row_count ?? summaryValue(listing.at_a_glance?.row_count);
   const groups = listing.file_breakdown;
@@ -71,9 +75,12 @@ export function buildListingSummary(listing: SummaryListing, reference?: PublicS
 
   const offer = listing.fulfillment_type === 'model_access' ? 'offers model access'
     : listing.fulfillment_type === 'pipeline_invocation' ? 'offers pipeline access' : 'is a dataset';
+  const source = publisher && provenance?.kind === 'public_source'
+    ? `${provenance.badgeLabel}. Source: ${publisher}.` : '';
+  const namedPublisher = source ? undefined : publisher;
   const introduction = title
-    ? `“${title}” ${offer}${publisher ? ` from ${publisher}` : ''}.`
-    : publisher ? `This listing is from ${publisher}.` : '';
+    ? `“${title}” ${offer}${namedPublisher ? ` from ${namedPublisher}` : ''}.`
+    : namedPublisher ? `This listing is from ${namedPublisher}.` : '';
   const details = facts.length ? `The listing specifies ${new Intl.ListFormat('en-US').format(facts)}.` : '';
-  return [introduction, details].filter(Boolean).join(' ');
+  return [introduction, source, details].filter(Boolean).join(' ');
 }

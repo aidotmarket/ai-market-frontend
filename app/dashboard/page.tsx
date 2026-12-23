@@ -4,7 +4,7 @@ import { customerRefusal, TWO_FACTOR_REFUSALS, customerActionError, customerLoad
 import { setupRestriction, setupRefusal, sellerSecuritySatisfied } from '@/lib/two-factor-policy';
 import { companyEnrollmentOffered } from '@/components/CompanyAuthenticator';
 
-import { useEffect, useLayoutEffect, useState, useCallback, useRef } from 'react';
+import { useEffect, useLayoutEffect, useState, useCallback, useContext, useRef } from 'react';
 import Link from 'next/link';
 import { useAuthStore } from '@/store/auth';
 import { authSessionOwner, subscribeAuthSessionOwner } from '@/lib/auth-session-owner';
@@ -24,6 +24,7 @@ import {
   type CapabilitySetResponse,
 } from '@/api/capabilities';
 import { notifyCapabilitiesChanged } from '@/components/onboarding/SellerSetupProgressBar';
+import { RespondSettingsDeparture } from '@/components/onboarding/RespondSetupReturn';
 import { useToast } from '@/components/Toast';
 import { formatDate, formatPrice } from '@/lib/format';
 import type { BuyerOrder, SellerStats } from '@/types';
@@ -47,7 +48,11 @@ export default function DashboardOverview() {
   return <OverviewVisit key={JSON.stringify([identity, visit])} identity={identity} retireVisit={retireVisit} />;
 }
 
-function OverviewVisit({ identity, retireVisit }: { identity: string; retireVisit: () => void }) {
+function OverviewVisit({ identity, retireVisit }: {
+  identity: string;
+  retireVisit: () => void;
+}) {
+  const openSettings = useContext(RespondSettingsDeparture);
   const lifetime = useRef<{ active: boolean } | null>(null);
   const [owner, setOwner] = useState<{ active: boolean } | null>(null);
   useLayoutEffect(() => {
@@ -506,7 +511,14 @@ function OverviewVisit({ identity, retireVisit }: { identity: string; retireVisi
                   </p>
                   {!sellerSecurityReady && !ssoManaged2FA && twoFactorFlow === 'idle' && (
                     <button
-                      onClick={() => { if (isOwner()) { companyEnrollmentOffered(user) ? window.location.assign('/dashboard/settings#security') : void handleSetup2FA(); } }}
+                      onClick={() => {
+                        if (!isOwner()) return;
+                        if (companyEnrollmentOffered(user)) {
+                          openSettings('/dashboard/settings#security', href => window.location.assign(href));
+                        } else {
+                          void handleSetup2FA();
+                        }
+                      }}
                       disabled={securityLoading}
                       className="mt-3 rounded-lg bg-[#3F51B5] px-4 py-2 text-sm font-medium text-white hover:bg-[#3545a0] disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
                     >
@@ -651,11 +663,11 @@ function OverviewVisit({ identity, retireVisit }: { identity: string; retireVisi
                     </button>
                   )}
                   {sellerSecurityReady && !payoutsEnabled && (
-                    <section aria-labelledby="outside-stripe-countries" className="mt-4 border-t border-indigo-200 pt-4 text-sm">
-                      <h3 id="outside-stripe-countries" className="font-semibold text-gray-900">Outside Stripe-supported countries?</h3>
-                      <p className="mt-1 text-gray-600">You can publish now from your own cloud storage and set up payouts later. Published listings appear in search and can receive buyer inquiries. Checkout opens once payouts are set up.</p>
+                    <section aria-labelledby="where-stripe-pays" className="mt-4 border-t border-indigo-200 pt-4 text-sm">
+                      <h3 id="where-stripe-pays" className="font-semibold text-gray-900">Where Stripe can pay you</h3>
+                      <InternationalPayoutRequest isOwner={isOwner} className="mt-1" />
+                      <p className="mt-2 text-gray-600">You can publish now from your own cloud storage and set up payouts later. Published listings appear in search and can receive buyer inquiries. Checkout opens once payouts are set up.</p>
                       <Link href="/dashboard/seller-workspace" className="mt-1 inline-flex min-h-11 items-center text-indigo-700 underline">Connect cloud storage</Link>
-                      <InternationalPayoutRequest isOwner={isOwner} />
                     </section>
                   )}
                 </div>
@@ -663,6 +675,10 @@ function OverviewVisit({ identity, retireVisit }: { identity: string; retireVisi
             </div>
           </div>
         </div>
+      )}
+
+      {(isSellerActive || (isSellerProvisioning && !showSetupFlow)) && (
+        <InternationalPayoutRequest isOwner={isOwner} variant="notice" className="rounded-xl border border-amber-200 bg-white p-5 text-sm" />
       )}
 
       {isSellerActive && !listingsError && (

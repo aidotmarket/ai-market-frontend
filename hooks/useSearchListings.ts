@@ -1,20 +1,20 @@
 'use client';
 
-import {useEffect,useState,useSyncExternalStore} from 'react';
+import {useEffect,useMemo,useState,useSyncExternalStore} from 'react';
 import { useInfiniteQuery, useQueryClient, type InfiniteData, type QueryClient, type UseInfiniteQueryOptions } from '@tanstack/react-query';
 import { listListings, listListingsPage, searchListings } from '@/api/listings';
 import { MarketplaceRateLimitError, marketplaceRetry } from '@/api/marketplaceRateLimit';
-import { DATA_FULFILLMENT_TYPES } from '@/lib/marketplaceListings';
+import { catalogCurationV2Enabled, DATA_FULFILLMENT_TYPES, normalizeCatalogFormat, type CatalogSort } from '@/lib/marketplaceListings';
 import { isExactSearchZero } from '@/lib/buyer-request-handoff';
 import { authSessionIdentity, useAuthStore } from '@/store/auth';
 import { isAxiosError } from 'axios';
 import type { ListingLanguage } from '@/lib/i18n/listing-language';
-import type { ListingListItem, SearchResultItem } from '@/types';
+import type { FacetInfo, ListingListItem, ReviewedCatalogListing, SearchResultItem } from '@/types';
 
 const PAGE_SIZE = 12;
 let searchSequence = 0;
 
-export type ResultItem = ListingListItem | SearchResultItem;
+export type ResultItem = ListingListItem | SearchResultItem | ReviewedCatalogListing;
 
 export interface UseSearchListingsParams {
   q?: string;
@@ -23,6 +23,7 @@ export interface UseSearchListingsParams {
   maxPrice?: number;
   listingLanguage?: ListingLanguage;
   dataType?: string;
+  sort?: CatalogSort;
   enabled?: boolean;
 }
 
@@ -39,15 +40,21 @@ class ListingContinuationError extends Error {
   }
 }
 
-function continuationError(error: unknown) {
-  const code = isAxiosError(error) ? error.response?.data?.detail : undefined;
+function continuationError(error: unknown, curationV2: boolean) {
+  const response = isAxiosError(error) ? error.response : undefined;
+  const code = response?.data?.detail;
+  if (curationV2 && code === 'invalid_or_expired_listing_continuation' && response?.status !== 422) return error;
   return typeof code === 'string' && Object.hasOwn(continuationMessages, code)
     ? new ListingContinuationError(code as ContinuationCode)
     : error;
 }
 
 type PageParam = string | number;
-type ResultPage = { result: ListingListItem[] | Awaited<ReturnType<typeof searchListings>>; cursor?: string };
+type ResultPage = {
+  result: Awaited<ReturnType<typeof listListings>> | Awaited<ReturnType<typeof searchListings>>;
+  cursor?: string;
+  browseMetadata?: { total: number; facets: FacetInfo };
+};
 type SearchPage = ResultPage & {
   requestId: number;
   observedAt: number;
@@ -55,10 +62,10 @@ type SearchPage = ResultPage & {
   observationEpoch: symbol | undefined;
 };
 
-function invalidContinuation(page: ResultPage, pageParams: unknown[], listingLanguage?: ListingLanguage) {
+function invalidContinuation(page: ResultPage, pageParams: unknown[], cursorPaging: boolean) {
   return page.cursor
     ? pageParams.includes(page.cursor)
-    : (!!listingLanguage || pageParams.some(param => typeof param === 'string')) &&
+    : (cursorPaging || pageParams.some(param => typeof param === 'string')) &&
       !Array.isArray(page.result) && page.result.has_more === true;
 }
 
@@ -143,6 +150,7 @@ export function useSearchListings({
   maxPrice,
   listingLanguage,
   dataType,
+  sort = 'relevance',
   enabled = true,
 }: UseSearchListingsParams) {
   const client = useQueryClient();
@@ -157,7 +165,16 @@ export function useSearchListings({
     restorationClock.subscribe, restorationClock.getSnapshot, restorationClock.getSnapshot,
   );
   const semanticMode = q.length > 0;
-  const queryKey = ['marketplace-results', semanticMode ? 'semantic' : 'browse', q, category, minPrice, maxPrice, listingLanguage, dataType, audience];
+  const curationV2 = catalogCurationV2Enabled();
+  const format = curationV2 ? normalizeCatalogFormat(dataType) : dataType;
+  const serverSort = curationV2 ? sort : undefined;
+  const cursorPaging = curationV2 || !!listingLanguage;
+  const queryKey = useMemo(() => [
+    'marketplace-results', semanticMode ? 'semantic' : 'browse', q, category, minPrice, maxPrice, listingLanguage, format, audience,
+    ...(curationV2 ? ['cursor_v2', serverSort] : []),
+  ], [semanticMode, q, category, minPrice, maxPrice, listingLanguage, format, audience, curationV2, serverSort]);
+  const isExpiredCursor = (error: unknown) => curationV2 && error instanceof ListingContinuationError
+    && error.code === 'invalid_or_expired_listing_continuation';
 
   const retry = marketplaceRetry(client, queryKey);
   const options = {
@@ -165,11 +182,18 @@ export function useSearchListings({
     enabled: semanticMode ? q.length > 0 && enabled : enabled,
     initialPageParam: 0 as PageParam,
     staleTime: 0,
+    // Drop inactive cursor windows so returning to a filter starts at page one.
+    ...(curationV2 && { gcTime: 0 }),
     refetchInterval: 5 * 60_000,
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
-    retry: (count, error) => !(error instanceof ListingContinuationError) && retry(count, error),
-    queryFn: async ({ pageParam }, refuseFirstAttempt?: () => void) => {
+    retry: (count, error) => {
+      // Page one may race a curation edit. Retry it once when there are no pages to discard.
+      if (isExpiredCursor(error)) return count === 0 && !client.getQueryData(queryKey);
+      return !(error instanceof ListingContinuationError) && retry(count, error);
+    },
+    queryFn: async (context, refuseFirstAttempt?: () => void) => {
+      const { pageParam } = context;
       // A response started before restoration cannot certify the restored view.
       const observationEpoch = restorationClock.getSnapshot();
       const requestId = ++searchSequence;
@@ -177,7 +201,9 @@ export function useSearchListings({
         category: category || undefined,
         min_price: minPrice,
         max_price: maxPrice,
-        fulfillment_type: DATA_FULFILLMENT_TYPES,
+        ...(curationV2
+          ? { sort: serverSort, ...(format && { data_type: format }), pagination: 'cursor_v2' as const, signal: context.signal }
+          : { fulfillment_type: DATA_FULFILLMENT_TYPES }),
         limit: PAGE_SIZE,
         ...(listingLanguage && { listing_language: listingLanguage }),
       };
@@ -191,21 +217,22 @@ export function useSearchListings({
             ? searchListings(q, params, refuseFirstAttempt)
             : searchListings(q, params));
           page = { result, cursor: result.next_cursor || undefined };
-        } else if (listingLanguage || cursor) {
+        } else if (cursorPaging || cursor) {
           const result = await listListingsPage({ ...filters, ...(cursor ? { cursor } : { skip: offset }) });
           page = { result: result.items, cursor: result.cursor };
+          if ('total' in result) page.browseMetadata = { total: result.total, facets: result.facets };
         } else {
           page = { result: await listListings({ ...filters, skip: offset }) };
         }
         return { ...page, requestId, observedAt: Date.now(), observedAtMonotonic: performance.now(), observationEpoch };
       } catch (error) {
-        throw continuationError(error);
+        throw continuationError(error, curationV2);
       }
     },
     getNextPageParam: (lastPage, allPages, lastPageParam, pageParams) => {
-      if (invalidContinuation(lastPage, pageParams, listingLanguage)) return undefined;
+      if (invalidContinuation(lastPage, pageParams, cursorPaging)) return undefined;
       if (lastPage.cursor) return lastPage.cursor;
-      if (listingLanguage || typeof lastPageParam === 'string') return undefined;
+      if (cursorPaging || typeof lastPageParam === 'string') return undefined;
 
       const result = lastPage.result;
       // The unfiltered GET remains on offsets. Older servers lack has_more.
@@ -222,6 +249,15 @@ export function useSearchListings({
   } satisfies UseInfiniteQueryOptions<SearchPage, Error, InfiniteData<SearchPage>, readonly unknown[], PageParam>;
 
   const query = useInfiniteQuery(options);
+  const restarting = !query.isPlaceholderData && !!query.data && isExpiredCursor(query.error);
+  useEffect(() => {
+    const filter = { queryKey, exact: true };
+    // Only the first observer of this error should reset the shared query.
+    if (enabled && restarting && client.getQueryState(queryKey)?.error === query.error) {
+      void client.resetQueries(filter);
+    }
+  }, [client, enabled, queryKey, query.error, restarting]);
+
   const [,setClock] = useState(0);
   useEffect(() => {
     const recheck = () => {
@@ -240,17 +276,20 @@ export function useSearchListings({
     performance.now() - page.observedAtMonotonic,
     Date.now() - page.observedAt
   ) >= 10 * 60_000) ?? false;
-  const rawItems: ResultItem[] = expired || query.isPlaceholderData ? [] : filterDiscoverableItems(query.data?.pages.flatMap((page): ResultItem[] =>
+  const rawItems: ResultItem[] = expired || query.isPlaceholderData || restarting ? [] : filterDiscoverableItems(query.data?.pages.flatMap((page): ResultItem[] =>
     Array.isArray(page.result) ? page.result : page.result.results
   ) || []);
 
-  const firstPage = query.isPlaceholderData ? undefined : query.data?.pages[0]?.result;
+  const firstPage = query.isPlaceholderData || restarting ? undefined : query.data?.pages[0]?.result;
   const firstSearchPage = Array.isArray(firstPage) ? undefined : firstPage;
-  const facets = Array.isArray(firstPage) ? null : firstSearchPage?.facets;
-  const lastPage = query.data?.pages.at(-1);
+  const lastPage = restarting ? undefined : query.data?.pages.at(-1);
   const lastResult = query.isPlaceholderData ? undefined : lastPage?.result;
-  const total = semanticMode && lastResult && !Array.isArray(lastResult) ? lastResult.total : rawItems.length;
-  const stalled = !query.isPlaceholderData && lastPage && invalidContinuation(lastPage, query.data?.pageParams ?? [], listingLanguage);
+  const lastSearchPage = Array.isArray(lastResult) ? undefined : lastResult;
+  const browseMetadata = query.isPlaceholderData ? undefined : lastPage?.browseMetadata;
+  const facets = curationV2 ? (browseMetadata?.facets ?? lastSearchPage?.facets)
+    : Array.isArray(firstPage) ? null : firstSearchPage?.facets;
+  const total = browseMetadata?.total ?? lastSearchPage?.total ?? rawItems.length;
+  const stalled = !query.isPlaceholderData && lastPage && invalidContinuation(lastPage, query.data?.pageParams ?? [], cursorPaging);
   const pagingError = query.error instanceof ListingContinuationError ? query.error
     : stalled && !query.error ? new ListingContinuationError('listing_continuation_did_not_advance') : null;
   const restartRequired = !!pagingError && pagingError.code !== 'listing_continuation_unavailable';
@@ -263,10 +302,10 @@ export function useSearchListings({
   return {
     ...query,
     items: rawItems,
-    isLoading: query.isLoading || query.isPlaceholderData || refreshingExpired,
-    hasNextPage: !query.isPlaceholderData && query.hasNextPage,
-    isError: !refreshingExpired && (query.isError || expired || !!pagingError),
-    error: refreshingExpired ? null
+    isLoading: query.isLoading || query.isPlaceholderData || refreshingExpired || restarting,
+    hasNextPage: !query.isPlaceholderData && !restarting && query.hasNextPage,
+    isError: !refreshingExpired && !restarting && (query.isError || expired || !!pagingError),
+    error: refreshingExpired || restarting ? null
       : expired && !(query.error instanceof MarketplaceRateLimitError)
         ? new Error('Refresh to load current marketplace results.')
         : pagingError ?? query.error,

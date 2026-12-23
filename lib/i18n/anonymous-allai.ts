@@ -37,9 +37,36 @@ interface AnonymousAllAIResources {
     sellerAuth: string;
     sellerSignUp: string;
     sellerSignIn: string;
+    sellerAuthPending: string;
+    sellerAuthCanceling: string;
     cancel: string;
     sellerDraft: string;
     sellerAuthUnavailable: string;
+    writerConflict: string;
+    writerConflictSignedIn: string;
+    writerConflictReloaded: string;
+    writerConflictReloadedSignedIn: string;
+    copyOwnQuestion: string;
+    ownQuestionCopied: string;
+    qaEndedWithDraft: string;
+    qaEnded: string;
+    qaUnavailableWithText: string;
+    qaUnavailable: string;
+    ownQuestionSelected: string;
+    publicListingDetails: string;
+    signInNotStarted: string;
+    askQuestionTitle: string;
+    privateQaLabel: string;
+    questionLabel: string;
+    questionPlaceholder: string;
+    askAllAI: string;
+    checkingPublicInformation: string;
+    turnInterrupted: string;
+    useThisQuestion: string;
+    openingQa: string;
+    changeNotSaved: string;
+    retrySavingResult: string;
+    keepInterrupted: string;
     browseDataRequests: string;
     dataRequestsAccess: string;
     sellerTooLong: string;
@@ -101,9 +128,36 @@ export const ANONYMOUS_ALLAI_RESOURCES: Record<
       sellerAuth: "Sign in with a password in this tab to keep your question. If you create a free account, verify your email in another tab, then return here to sign in. You can then review the question and choose to send it to the seller.",
       sellerSignUp: "Create a free account",
       sellerSignIn: "Sign in",
+      sellerAuthPending: "Sign-in or registration is pending.",
+      sellerAuthCanceling: "Canceling sign-in or registration…",
       cancel: "Cancel",
       sellerDraft: "Question for the seller",
       sellerAuthUnavailable: "Sign-in from this listing is unavailable. You can keep editing your question here.",
+      writerConflict: "This question was changed in another tab, so changes here will not be kept when you sign in. Your text stays in this tab: copy it before you close the tab, or continue in the other tab.",
+      writerConflictSignedIn: "This question was changed in another tab, so changes here are no longer saved. Your text stays in this tab: copy it before you close the tab, or continue in the other tab.",
+      writerConflictReloaded: "This question was changed in another tab. The text below is what you wrote in this tab. It will not be kept when you sign in, so copy it before you close the tab, or continue in the other tab.",
+      writerConflictReloadedSignedIn: "This question was changed in another tab. The text below is what you wrote in this tab. It is not saved, so copy it before you close the tab, or continue in the other tab.",
+      copyOwnQuestion: "Copy my question",
+      qaEndedWithDraft: "Your private Q&A for this listing has ended. Your unsent question is still in the box below for now. Copy it if you want to keep it, because it will not be saved.",
+      qaEnded: "Your private Q&A for this listing has ended. You can still read the public listing information on this page.",
+      qaUnavailableWithText: "Private Q&A for this listing is not available in this tab right now, so the text below is not saved. Copy it if you want to keep it.",
+      qaUnavailable: "Private Q&A for this listing is not available in this tab right now. You can still read the public listing information on this page.",
+      ownQuestionCopied: "Your question is copied.",
+      ownQuestionSelected: "We could not copy your question automatically. It is selected now: press Ctrl+C, or Command+C on a Mac, to copy it.",
+      publicListingDetails: "Read the public listing details",
+      signInNotStarted: "Sign-in or registration did not start. Your question is still here. Choose an option below to try again.",
+      askQuestionTitle: "Ask a Question",
+      privateQaLabel: "Private listing Q&A",
+      questionLabel: "Your question",
+      questionPlaceholder: "What would you like to know about this dataset?",
+      askAllAI: "Ask allAI",
+      checkingPublicInformation: "Checking public information…",
+      turnInterrupted: "allAI did not finish answering this question.",
+      useThisQuestion: "Use this question",
+      openingQa: "Opening Listing Q&A…",
+      changeNotSaved: "Your last change could not be saved.",
+      retrySavingResult: "Retry saving result",
+      keepInterrupted: "Keep question as interrupted",
       browseDataRequests: 'Browse Data Requests (new tab)',
       dataRequestsAccess: 'Public board. Sign in to post.',
       sellerTooLong: "Shorten this question before sending it to the seller.",
@@ -168,9 +222,36 @@ export const ANONYMOUS_ALLAI_RESOURCES: Record<
       sellerAuth: "Inicia sesión con contraseña en esta pestaña para conservar tu pregunta. Si creas una cuenta gratuita, verifica tu correo en otra pestaña y vuelve aquí para iniciar sesión. Después podrás revisar la pregunta y decidir si se la envías al vendedor.",
       sellerSignUp: "Crear una cuenta gratuita",
       sellerSignIn: "Iniciar sesión",
+      sellerAuthPending: "El inicio de sesión o el registro está pendiente.",
+      sellerAuthCanceling: "Cancelando el inicio de sesión o el registro…",
       cancel: "Cancelar",
       sellerDraft: "Pregunta para el vendedor",
       sellerAuthUnavailable: "No puedes iniciar sesión desde este anuncio en este momento. Puedes seguir editando tu pregunta aquí.",
+      writerConflict: "Esta pregunta se modificó en otra pestaña, así que los cambios de aquí no se conservarán al iniciar sesión. Tu texto sigue en esta pestaña: cópialo antes de cerrarla o continúa en la otra pestaña.",
+      writerConflictSignedIn: "Esta pregunta se modificó en otra pestaña, así que los cambios de aquí ya no se guardan. Tu texto sigue en esta pestaña: cópialo antes de cerrarla o continúa en la otra pestaña.",
+      writerConflictReloaded: "Esta pregunta se modificó en otra pestaña. El texto de abajo es lo que escribiste en esta pestaña. No se conservará al iniciar sesión, así que cópialo antes de cerrar la pestaña o continúa en la otra pestaña.",
+      writerConflictReloadedSignedIn: "Esta pregunta se modificó en otra pestaña. El texto de abajo es lo que escribiste en esta pestaña. No se guarda, así que cópialo antes de cerrar la pestaña o continúa en la otra pestaña.",
+      copyOwnQuestion: "Copiar mi pregunta",
+      qaEndedWithDraft: "La sesión privada de preguntas sobre este anuncio ha terminado. Tu pregunta sin enviar sigue en el cuadro de abajo por ahora. Cópiala si quieres conservarla, porque no se guardará.",
+      qaEnded: "La sesión privada de preguntas sobre este anuncio ha terminado. Puedes seguir consultando la información pública del anuncio en esta página.",
+      qaUnavailableWithText: "Las preguntas privadas sobre este anuncio no están disponibles en esta pestaña en este momento, así que el texto de abajo no se guarda. Cópialo si quieres conservarlo.",
+      qaUnavailable: "Las preguntas privadas sobre este anuncio no están disponibles en esta pestaña en este momento. Puedes seguir consultando la información pública del anuncio en esta página.",
+      ownQuestionCopied: "Tu pregunta está copiada.",
+      ownQuestionSelected: "No pudimos copiar tu pregunta automáticamente. Ya está seleccionada: pulsa Ctrl+C, o Comando+C en un Mac, para copiarla.",
+      publicListingDetails: "Leer los detalles públicos del anuncio",
+      signInNotStarted: "El inicio de sesión o el registro no ha comenzado. Tu pregunta sigue aquí. Elige una de las opciones de abajo para intentarlo de nuevo.",
+      askQuestionTitle: "Haz una pregunta",
+      privateQaLabel: "Preguntas privadas sobre el anuncio",
+      questionLabel: "Tu pregunta",
+      questionPlaceholder: "¿Qué te gustaría saber sobre este conjunto de datos?",
+      askAllAI: "Preguntar a allAI",
+      checkingPublicInformation: "Consultando la información pública…",
+      turnInterrupted: "allAI no terminó de responder a esta pregunta.",
+      useThisQuestion: "Usar esta pregunta",
+      openingQa: "Abriendo las preguntas sobre el anuncio…",
+      changeNotSaved: "No se pudo guardar tu último cambio.",
+      retrySavingResult: "Reintentar guardar el resultado",
+      keepInterrupted: "Mantener la pregunta como interrumpida",
       browseDataRequests: 'Ver solicitudes de datos (nueva pestaña)',
       dataRequestsAccess: 'Tablón público. Inicia sesión para publicar.',
       sellerTooLong: "Acorta la pregunta antes de enviársela al vendedor.",
@@ -235,9 +316,36 @@ export const ANONYMOUS_ALLAI_RESOURCES: Record<
       sellerAuth: "请在此标签页使用密码登录，以保留你的问题。如果你创建免费账户，请在另一个标签页验证邮箱，然后回到此处登录。登录后，你可以查看问题，再决定是否发送给卖家。",
       sellerSignUp: "创建免费账户",
       sellerSignIn: "登录",
+      sellerAuthPending: "正在等待登录或注册。",
+      sellerAuthCanceling: "正在取消登录或注册…",
       cancel: "取消",
       sellerDraft: "发给卖家的问题",
       sellerAuthUnavailable: "暂时无法从此商品页面登录。你可以在这里继续编辑问题。",
+      writerConflict: "此问题已在另一个标签页中更改，因此这里的更改在你登录后不会保留。你的文字仍保留在此标签页中：关闭前请复制，或在另一个标签页中继续。",
+      writerConflictSignedIn: "此问题已在另一个标签页中更改，因此这里的更改不再保存。你的文字仍保留在此标签页中：关闭前请复制，或在另一个标签页中继续。",
+      writerConflictReloaded: "此问题已在另一个标签页中更改。下面是你在此标签页中写的文字，登录后不会保留。请在关闭标签页前复制，或在另一个标签页中继续。",
+      writerConflictReloadedSignedIn: "此问题已在另一个标签页中更改。下面是你在此标签页中写的文字，它不会被保存。请在关闭标签页前复制，或在另一个标签页中继续。",
+      copyOwnQuestion: "复制我的问题",
+      qaEndedWithDraft: "此商品的私密问答会话已结束。你未发送的问题暂时仍在下方的输入框中。如需保留，请复制，因为它不会被保存。",
+      qaEnded: "此商品的私密问答会话已结束。你仍可以在此页面查看商品的公开信息。",
+      qaUnavailableWithText: "此标签页目前无法使用此商品的私密问答，因此下方文字不会被保存。如需保留，请复制。",
+      qaUnavailable: "此标签页目前无法使用此商品的私密问答。你仍可以在此页面查看商品的公开信息。",
+      ownQuestionCopied: "已复制你的问题。",
+      ownQuestionSelected: "无法自动复制你的问题。问题现已选中，请按 Ctrl+C（Mac 上按 Command+C）进行复制。",
+      publicListingDetails: "查看商品的公开详情",
+      signInNotStarted: "登录或注册未开始。你的问题仍在这里。请选择下方的一个选项重试。",
+      askQuestionTitle: "提出问题",
+      privateQaLabel: "商品私密问答",
+      questionLabel: "你的问题",
+      questionPlaceholder: "你想了解这个数据集的哪些信息？",
+      askAllAI: "询问 allAI",
+      checkingPublicInformation: "正在查看公开信息…",
+      turnInterrupted: "allAI 未能答完这个问题。",
+      useThisQuestion: "使用此问题",
+      openingQa: "正在打开商品问答…",
+      changeNotSaved: "未能保存你最近的更改。",
+      retrySavingResult: "重试保存结果",
+      keepInterrupted: "将问题保留为已中断",
       browseDataRequests: '浏览数据需求（在新标签页打开）',
       dataRequestsAccess: '公开浏览，登录后可发布。',
       sellerTooLong: "请缩短问题后再发送给卖家。",

@@ -279,6 +279,7 @@ export interface GeneratedSampleFields {
 }
 
 export interface ListingListItem extends GeneratedSampleFields {
+  publisher?: PublisherPublicInfo | null;
   license_display?: import('@/lib/publicPresentation').LicenseDisplay | null;
   license_status?: ListingDetail['license_status'] | null;
   public_reference?: PublicSourceReference | null;
@@ -286,6 +287,7 @@ export interface ListingListItem extends GeneratedSampleFields {
   purchase_hold_reason?: string | null;
   id: string;
   slug: string;
+  share_card_url?: string | null;
   title: string;
   short_description: string | null;
   summary?: string | null;
@@ -311,6 +313,7 @@ export interface ListingPublicListItem extends GeneratedSampleFields {
   public_reference?: PublicSourceReference | null;
   id: string;
   slug: string;
+  share_card_url?: string | null;
   title: string;
   short_description: string | null;
   summary?: string | null;
@@ -361,11 +364,15 @@ export interface ListingVersion {
   status: ListingVersionStatus;
 }
 
+export type AiUseMode = 'ai_training_allowed' | 'ai_evaluation_only' | 'no_ai_training';
+
 export interface ListingLicenseDetails {
   code: 'standard' | 'custom';
   version: string;
+  variant?: string | null;
   params: {
     ai_training: boolean;
+    ai_use_mode?: 'ai_evaluation_only';
     source_sha256?: string;
   };
   summary: string[];
@@ -433,6 +440,7 @@ export interface ListingDetail extends GeneratedSampleFields {
   approved_presentation?: import('@/lib/publicPresentation').PublicPresentation;
   id: string;
   slug: string;
+  share_card_url?: string | null;
   title: string;
   description: string;
   description_html?: string | null;
@@ -520,6 +528,24 @@ export interface SearchResultItem extends GeneratedSampleFields {
   tags: string[] | null;
 }
 
+export interface ReviewedCatalogListing {
+  id: string;
+  slug: string;
+  canonical_url: string;
+  presentation_version: 'seller-listing-review-v3-authority-vector-v1';
+  inventory_version: 'public-surface-inventory-v2';
+  public_fields: {
+    title?: string | null;
+    description?: string | null;
+    category?: string | null;
+    price?: string | null;
+    tags?: string | null;
+    formats_available?: string[];
+  };
+  rendered_html: string;
+  render_hash: string;
+}
+
 export interface PriceFacet {
   min: number;
   max: number;
@@ -529,12 +555,13 @@ export interface PriceFacet {
 export interface FacetInfo {
   categories: Record<string, number>;
   price: PriceFacet;
+  formats?: Record<string, number>;
 }
 
 export interface SearchResponse {
   has_more?: boolean;
   next_cursor?: string | null;
-  results: SearchResultItem[];
+  results: (SearchResultItem | ReviewedCatalogListing)[];
   total: number;
   query: string;
   facets: FacetInfo;

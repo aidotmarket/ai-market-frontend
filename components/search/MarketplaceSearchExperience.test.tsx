@@ -51,6 +51,8 @@ vi.mock('@/components/search/MarketplaceListingCard', () => ({
 import { MarketplaceSearchExperience } from './MarketplaceSearchExperience';
 
 beforeEach(() => {
+  // These fixtures exercise local filtering and inventory facets on the legacy route.
+  vi.stubEnv('NEXT_PUBLIC_CATALOG_CURATION_V2', 'false');
   mocks.replace.mockReset();
   mocks.push.mockReset();
   mocks.permanentRedirect.mockClear();
@@ -62,6 +64,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  vi.unstubAllEnvs();
   vi.useRealTimers();
   mocks.useSearchListings.mockReset();
 });

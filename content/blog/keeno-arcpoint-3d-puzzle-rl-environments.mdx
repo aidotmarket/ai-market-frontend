@@ -1,0 +1,57 @@
+---
+title: >-
+  Inside Keeno Corp's Arcpoint: 10 Zero-Instruction 3D Puzzle RL Environments
+  Where Frontier AI Scores Under 14%
+description: >-
+  How Keeno Corp (paprika3d) built 10 mouse-only, ARC-style 3D puzzle games
+  with deterministic state graders, 20 Harbor containers, and 10 Prime
+  Intellect verifiers environments — and why blind frame-only evaluation leaves
+  wide frontier headroom on ai.market.
+date: 2026-12-17
+image: /blog/keeno-arcpoint-3d-puzzle-rl-environments/image.jpg
+author: Max Robbins
+tags:
+  - '#ReinforcementLearning #3DSpatialAI #ComputerUse #RLVR #DataMarketplace'
+---
+Computer-use and multimodal reasoning models have made rapid progress on static web forms and text-heavy benchmarks, yet they still break down sharply whenever an agent must learn unfamiliar physical or logical rules solely by interacting with a 3D visual scene.
+
+Existing training environments expose two structural gaps. First, classical game benchmarks (Atari, Minecraft, 2D gridworlds) are heavily saturated in public pretraining corpora and video transcripts, making it hard to separate genuine online rule induction from memorized walkthroughs. Second, building production-grade 3D RL environments from scratch is operationally expensive for AI labs: browser-based visual tasks often suffer from nondeterministic frame timing, flaky pixel-scraping reward heuristics, and mismatched harnesses that break when plugged into Harbor or Prime Intellect `verifiers` pipelines.
+
+What post-training teams need — and struggle to source commercially — are fresh, deterministic, zero-explanation 3D interactive environments where the rules cannot be guessed from text prompts, rewards are computed cleanly from internal game state, and current frontier models still exhibit wide measurable headroom.
+
+## Inside Arcpoint and how Keeno Corp built it
+
+**Keeno Corp** (`keeno.dev`), founded by CEO **Jessica Jung** (formerly Head of AI Innovation Lab at Supercell and Lead Producer on *Peridot* at Niantic; first-place winner out of 18 venture-backed startups in the inaugural *Devin for Gaming* cohort by Cognition and Talofa Games), builds interactive 3D game worlds as training and evaluation substrates for agentic intelligence. The team also maintains **paprika3d** (`github.com/Keeno-Corp/paprika3d`), an open-source Three.js Model Context Protocol (MCP) server and critic-builder toolkit that runs Three.js / WebGL scenes inside headless Chrome with deterministic step-clock interaction and direct scene-state observation.
+
+**Arcpoint** brings that game-engineering rigor directly to multimodal RL via **10 mouse-only, ARC-style 3D puzzle games**: `beam`, `domino`, `garden`, `gears`, `lifts`, `pile`, `roll`, `scales`, `sort`, and `wires`. Every game shares three core design properties:
+
+- **Zero-Instruction Rule Discovery:** Nothing in the UI explains the mechanics. An agent receives raw visual frames, acts exclusively through mouse interactions, observes how the 3D objects respond, and must induce the underlying causal rules through active experimentation.
+- **Deterministic Generators and State Graders:** Every game ships with seeded procedural level generators and a deterministic grader reading ground-truth Three.js game state — avoiding noisy pixel heuristics and enabling exact replayability.
+- **Turnkey RL Packaging:** The `$30,000` 10-game package delivers full source code for all ten games, **20 Harbor container tasks** (public levels 1 and 5 of each game — every container builds cleanly, passes its healthcheck, scores `1` on the verified reference solution, and `0` on a no-op baseline), plus **10 Prime Intellect `verifiers` environments**.
+
+Crucially, blind frame-only calibration on held-out levels confirms substantial frontier headroom across the entire suite:
+
+- **Claude Opus:** `4 / 30` solved (`13.3%`)
+- **Claude Sonnet:** `2 / 30` solved (`6.7%`)
+- **Claude Haiku:** `0 / 30` solved (`0.0%`)
+
+## Inside the dataset and environment suite
+
+- **Environment Suite:** [Arcpoint: 10 ARC-Style 3D Puzzle RL Environments](https://ai.market/listings/seller-4e9ec878-d1a7-4d99-9519-354f6505839e) (`beam`, `domino`, `garden`, `gears`, `lifts`, `pile`, `roll`, `scales`, `sort`, `wires`).
+- **Publisher:** Keeno Corp (`keeno.dev`, built with open-source `paprika3d` Three.js MCP tooling; founded by Jessica Jung).
+- **Modality and Scale:** Full source code for 10 browser/Three.js 3D puzzle games, `20` verified Harbor container tasks (public levels 1 and 5 per game), `10` Prime Intellect `verifiers` environments, seeded procedural level generators, and deterministic game-state graders.
+- **Commercial Access on ai.market:** [https://ai.market/listings/seller-4e9ec878-d1a7-4d99-9519-354f6505839e](https://ai.market/listings/seller-4e9ec878-d1a7-4d99-9519-354f6505839e) (`$30,000` non-exclusive 10-game bundle under the ai.market Standard Data Licence v1.1 permitting AI/ML training; hosted held-out scoring available via direct seller inquiry).
+
+Beyond Arcpoint, Keeno Corp also lists standalone verifiable environments on `ai.market` across complementary verticals — including *Backrooms* (3D clue-trail visual navigation with a live browser evaluation preview at [backrooms.paprika3d.app/eval](https://backrooms.paprika3d.app/eval/)), *Kaeru Flip* (~70 ms real-time rhythm pixel control), *Text-to-CAD & Drawing-to-CAD* (90 CadQuery STEP tasks with `0.08 mm` / `IoU >= 0.99` geometric grading), and *Finance-Ops Spreadsheet* (248 LibreOffice-verified Excel close tasks).
+
+## How AI teams use Arcpoint and license directly on ai.market
+
+Frontier labs, embodied-AI teams, and computer-use agent builders integrate Arcpoint across three primary workflows:
+
+1. **Interactive Visual-Induction RLVR:** Using the 20 Harbor containers and 10 Prime Intellect `verifiers` environments out of the box, RL teams train multimodal agents to form hypotheses, test actions via mouse clicks and drags, and update internal spatial beliefs under binary state-verified rewards.
+2. **Contamination-Free Curriculum Scaling:** Because all ten games include full source code and seeded level generators, engineering teams can synthesize fresh training layouts while reserving held-out evaluations as an uncontaminated benchmark gate.
+3. **Cross-Modal Spatial Diagnostic Benchmarking:** Running models across ten distinct physical and logical mechanics — from gear transmission (`gears`) and balance constraints (`scales`) to spatial routing (`wires`) and stacking (`pile`) — pinpoints whether a model fails on perception, causal hypothesis generation, or multi-step spatial planning.
+
+Think of `ai.market` as SEO for data: every listing is published in structured formats that search engines and AI assistants read, making environments and datasets discoverable on the web and directly inside tools like Claude and OpenAI through our MCP connector. Sellers keep their files in their own storage — listing is free, listings are non-exclusive, and we take 5% only when something sells.
+
+Visit Keeno Corp's live [Arcpoint listing on ai.market](https://ai.market/listings/seller-4e9ec878-d1a7-4d99-9519-354f6505839e) to inspect the package details or message the seller directly — or [post a free, anonymised data request](https://ai.market/requests) if your team is sourcing another interactive RL or evaluation suite.

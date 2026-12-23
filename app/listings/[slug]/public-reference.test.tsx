@@ -197,7 +197,8 @@ describe('public-source reference route', () => {
 
   it('renders factual source text, attribution and safe external access without purchase or inferred content', async () => {
     const page = await render();
-    expect(page.getByText('Indexed from public source')).toBeTruthy();
+    expect(page.getByText('Indexed public source')).toBeTruthy();
+    expect(page.getByText(`Source: ${reference.publisher}`)).toBeTruthy();
     expect(page.getByText('Free', { exact: true })).toBeTruthy();
     expect(page.getByText(reference.publisher)).toBeTruthy();
     const cta = page.getByRole('link', { name: reference.label });
@@ -248,7 +249,7 @@ describe('public-source reference route', () => {
 
   it.each(['seller-listing-review-v2','seller-listing-review-v3','seller-listing-review-v4','unknown-version'])('ignores stale %s seller-approved presentations on a reference', async presentation_version => {
     await render(fixture({ approved_presentation: { presentation_version, rendered_html: 'Old seller approved claims', render_hash: 'stale' } }));
-    expect(document.body.textContent).toContain('Indexed from public source');
+    expect(document.body.textContent).toContain('Indexed public source');
     expect(document.body.textContent).not.toContain('Old seller approved claims');
     expect(forbidden).not.toHaveBeenCalled();
   });
@@ -274,7 +275,7 @@ describe('public-source reference route', () => {
     await render(fixture({ fulfillment_type, pricing: { price, pricing_type: 'one_time', subscription_price_monthly: null }, public_reference: undefined, purchase_hold_reason: null, purchasable, license_status: 'bound', approved_presentation: undefined, jsonld: null }));
     expect(forbidden).toHaveBeenCalled();
     expect(api.fetchListingVersions).toHaveBeenCalledOnce();
-    expect(document.body.textContent).not.toContain('Indexed from public source');
+    expect(document.body.textContent).not.toContain('Indexed public source');
   });
 
   it.each(listingSummaryCases('Official aggregate data. Source record'))('uses the reference description contract for $state in discovery metadata and JSON-LD', async ({ summary }) => {

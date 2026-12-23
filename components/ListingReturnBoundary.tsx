@@ -1,15 +1,21 @@
 'use client';
 
-import { useLayoutEffect, useMemo, useState, type ReactNode } from 'react';
+import { useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { flushSync } from 'react-dom';
 import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import { authSessionOwner, subscribeAuthSessionOwner } from '@/lib/auth-session-owner';
 import { openCheckpoint, scopeMatches } from '@/lib/continuity/checkpoint';
 import { ListingSignupNavigation } from '@/lib/continuity/listing-auth-navigation';
-import { ListingContinuity, listingQuestionSelectionText, selectedListingQuestion, type ListingAdmission, type ListingReturnIntent } from '@/lib/continuity/listing';
+import {
+  stageListingPasswordSignupTransition,
+  syncListingPasswordSignupTransition,
+} from '@/lib/continuity/listing-password-auth';
+import { ListingConflictText, ListingContinuity, listingQuestionSelectionText, selectedListingQuestion, type ListingAdmission, type ListingConflictTextValue, type ListingReturnIntent } from '@/lib/continuity/listing';
 import { isRevision, type Snapshot } from '@/lib/continuity/state';
 import { validateListingRedirect } from '@/lib/redirect';
 import { authSessionIdentity, useAuthStore } from '@/store/auth';
+import { emptyListingAdmission, ListingAdmissionInput, ListingAdmissionResourceOwner, settledAnonymousListingOwner,
+  type ListingAdmissionProvider } from '@/lib/continuity/listing-admission';
 
 type Completion = Readonly<{
   status: 'completed';
@@ -36,6 +42,14 @@ export type ListingReturnAdapter = {
   isCurrent: (completion: Completion, origin: Origin) => boolean;
   /** Signal when the current decision may have changed, including while foregrounded. */
   subscribe: (invalidate: () => void) => () => void;
+  /**
+   * Read-only text of this tab's own question after a reload in a two-tab conflict, when no admission can be
+   * delivered. Display and copy only: it grants no authority and is never written.
+   */
+  conflictText?: {
+    current: () => ListingConflictTextValue | undefined;
+    subscribe: (listener: () => void) => () => void;
+  };
 };
 
 type ReturnVisit = {
@@ -64,6 +78,8 @@ type DocumentAttempts = {
     accountId?: string;
     retired: boolean;
     resumeAnonymousSelection?: boolean;
+    current?: () => boolean;
+    expiresAt?: number;
     authRoute: 'login-expected' | 'login-open' | 'register-expected' | 'register-open' | 'closed';
   };
 };
@@ -132,9 +148,12 @@ function canReadSelection(snapshot: Snapshot<'listing'>, intent: ListingReturnIn
     turn.ordinal > selection.ordinal && turn.privateReply && turn.question.trim() === original.trim()));
 }
 
-export function ListingReturnBoundary({ adapter, initialAdmission, children }: {
+const subscribeAbsent = () => () => undefined;
+
+export function ListingReturnBoundary({ adapter, initialAdmission, initialProvider, children }: {
   adapter: ListingReturnAdapter;
   initialAdmission?: ListingAdmission;
+  initialProvider?: ListingAdmissionProvider;
   children: ReactNode;
 }) {
   const pathname = usePathname();
@@ -142,50 +161,89 @@ export function ListingReturnBoundary({ adapter, initialAdmission, children }: {
   const searchParams = useSearchParams();
   const authSearch = pathname === '/login' || pathname === '/register' ? searchParams?.toString() : undefined;
   const isAuthenticated = useAuthStore(auth => auth.isAuthenticated);
+  const anonymousOwnerSettled = useAuthStore(settledAnonymousListingOwner);
   const [delivery, setDelivery] = useState<{ path: string; adapter: ListingReturnAdapter; admission: ListingAdmission } | null>(null);
+  const providerView = useSyncExternalStore(initialProvider?.subscribe ?? subscribeAbsent,
+    initialProvider?.snapshot ?? emptyListingAdmission, emptyListingAdmission);
+  const conflictText = useSyncExternalStore(adapter.conflictText?.subscribe ?? subscribeAbsent,
+    () => adapter.conflictText?.current(), () => undefined);
+  // An installed admission provider owns initial admission exclusively.
+  const admissionAtEntry = initialProvider ? providerView.admission : initialAdmission;
+  useLayoutEffect(() => initialProvider?.observeRoute(pathname), [initialProvider, pathname]);
+  const liveOrigin = useRef<object | null>(null);
+  const restoreFence = useRef(initialProvider);
+  useLayoutEffect(() => { restoreFence.current = initialProvider; }, [initialProvider]);
+  useLayoutEffect(() => {
+    liveOrigin.current = {};
+    return () => { liveOrigin.current = null; };
+  }, [adapter, initialProvider, pathname, router]);
 
   const initial = useMemo(() => {
+    const initialAdmission = admissionAtEntry;
     if (!initialAdmission || initialAdmission.options.scope.destination !== pathname) return null;
+    const navigateReturn = initialProvider?.navigateReturn;
+    function trackLaunch(id: string, intent: ListingReturnIntent, entry: 'login' | 'register',
+      receipt?: { current: () => boolean; expiresAt: number }) {
+      const state = documentAttempts(adapter);
+      if (!id || id === state.launch?.id || state.visits.has(id)) return false;
+      state.launch = {
+        id, identity: intentIdentity(intent), intent, entry, destination: pathname, lastPath: pathname,
+        retired: false, ...receipt, authRoute: entry === 'register' ? 'register-expected' : 'login-expected',
+      };
+      return true;
+    }
     return {
       ...initialAdmission,
-      prepareReturn(intent, entry) {
+      navigateReturn: navigateReturn ? (intent, entry) => {
+        const origin = liveOrigin.current;
+        if (!origin || document.visibilityState !== 'visible' || location.pathname !== pathname
+          || !scopeMatches(intent.scope, initialAdmission.options.scope)) return false;
+        return navigateReturn(initialAdmission, intent, entry, ({ attemptId, expiresAt }, current) => {
+          if (liveOrigin.current !== origin || document.visibilityState !== 'visible' || location.pathname !== pathname) return;
+          if (trackLaunch(attemptId, intent, entry, { current, expiresAt })) {
+            router.push(`/${entry}?${new URLSearchParams({ redirect: pathname })}`);
+          }
+        });
+      } : undefined,
+      prepareReturn: navigateReturn !== undefined ? undefined : (intent, entry) => {
         if (document.visibilityState !== 'visible' || window.location.pathname !== pathname
           || !scopeMatches(intent.scope, initialAdmission.options.scope)) return false;
         try {
-          const state = documentAttempts(adapter);
           const id = adapter.prepare(intent, entry, { document, pathname });
-          if (!id || id === state.launch?.id || state.visits.has(id)) return false;
-          state.launch = {
-            id, identity: intentIdentity(intent), intent, entry, destination: pathname, lastPath: pathname, retired: false,
-            authRoute: entry === 'register' ? 'register-expected' : 'login-expected',
-          };
-          return true;
+          return !!id && trackLaunch(id, intent, entry);
         } catch {
           return false;
         }
       },
       anonymousReturn: {
         selection() {
+          if (navigateReturn !== undefined) return initialAdmission.anonymousReturn?.selection();
           const { launch } = documentAttempts(adapter);
           return launch?.resumeAnonymousSelection && !launch.accountId && scopeMatches(launch.intent.scope, initialAdmission.options.scope)
             ? launch.intent : undefined;
         },
         dismiss() {
+          if (navigateReturn !== undefined) return initialAdmission.anonymousReturn?.dismiss();
           const { launch } = documentAttempts(adapter);
           if (launch?.resumeAnonymousSelection && scopeMatches(launch.intent.scope, initialAdmission.options.scope)) {
             launch.resumeAnonymousSelection = false;
           }
         },
+        notStarted: () => navigateReturn !== undefined && (initialAdmission.anonymousReturn?.notStarted?.() ?? false),
+        clearNotice() {
+          if (navigateReturn !== undefined) initialAdmission.anonymousReturn?.clearNotice?.();
+        },
       },
     } satisfies ListingAdmission;
-  }, [adapter, initialAdmission, pathname]);
+  }, [adapter, admissionAtEntry, initialProvider, pathname, router]);
 
   const observeSignup = useMemo(() => (destination: string | null) => {
     const { launch } = documentAttempts(adapter);
-    if (launch?.authRoute === 'login-open' && !launch.retired && !launch.accountId
+    if (launch?.authRoute === 'login-open' && !launch.retired && launch.current?.() !== false && !launch.accountId
       && pathname === '/login' && location.pathname === '/login' && destination === launch.destination
       && document.visibilityState === 'visible' && exactAuthRedirect(destination)) {
       launch.authRoute = 'register-expected';
+      stageListingPasswordSignupTransition(destination);
     }
   }, [adapter, pathname]);
 
@@ -198,6 +256,7 @@ export function ListingReturnBoundary({ adapter, initialAdmission, children }: {
       const path = location.pathname;
       if (traversed || state.replacementRegistration?.href !== location.href) state.replacementRegistration = undefined;
       const { launch } = state;
+      if (launch?.current?.() === false) launch.retired = true;
       if (launch && !launch.retired) {
         const anonymous = !launch.accountId && !binding().authenticated;
         const backToLogin = launch.entry === 'login' && launch.authRoute === 'register-open' && launch.lastPath === '/register'
@@ -223,6 +282,26 @@ export function ListingReturnBoundary({ adapter, initialAdmission, children }: {
         }
         launch.lastPath = path;
       }
+      const liveRegisterOpen = Boolean(
+        launch && !launch.retired && launch.entry === 'login' && launch.authRoute === 'register-open'
+          && path === '/register' && exactAuthRedirect(launch.destination),
+      );
+      const keepExpectedOnLogin = Boolean(
+        launch && !launch.retired && launch.entry === 'login' && launch.authRoute === 'register-expected'
+          && path === '/login' && exactAuthRedirect(launch.destination),
+      );
+      const replacementRegisterOpen = Boolean(
+        !launch && !traversed && path === '/register' && state.replacementRegistration?.href === location.href,
+      );
+      syncListingPasswordSignupTransition({
+        mode: liveRegisterOpen
+          ? 'promote-open'
+          : replacementRegisterOpen
+            ? 'keep-open'
+            : keepExpectedOnLogin
+              ? 'keep-expected'
+              : 'clear',
+      });
       for (const visit of visits.values()) {
         if (path === visit.destination) visit.path = path;
         else if (path !== visit.path) visit.retired = true;
@@ -237,9 +316,13 @@ export function ListingReturnBoundary({ adapter, initialAdmission, children }: {
       setDelivery(null);
     };
 
+    // A cached listing document retired on restoration delivers nothing while its replacement loads.
+    const retiredForRestore = () => restoreFence.current?.requiresFreshDocument?.() === true;
+
     function reconcile(keepConfirmed = false, traversed = false) {
       if (!live) return;
       request?.abort();
+      if (retiredForRestore()) return withdraw();
       observeRoute(traversed);
       const observed = binding();
       const { launch, replacementRegistration } = state;
@@ -263,13 +346,19 @@ export function ListingReturnBoundary({ adapter, initialAdmission, children }: {
       request = controller;
       function current(completion: Completion, destination: string) {
         const now = binding();
-        if (!live || suspended || !observed.hydrated || !observed.account
+        if (!live || suspended || retiredForRestore() || !observed.hydrated || !observed.account
           || document.visibilityState !== 'visible' || location.pathname !== pathname
           || (pathname !== destination && location.href !== href)
           || !now.hydrated || now.account !== observed.account || now.owner !== observed.owner
           || (['verified-email-sign-in', 'password', 'password-2fa'].includes(completion.method)
             && (!observed.verified || !now.verified))) return false;
         try {
+          const cutoff = state.launch?.expiresAt;
+          const { authorizationTime } = completion.admission.options;
+          if (cutoff !== undefined) {
+            const now = authorizationTime?.();
+            if (now === undefined || !Number.isSafeInteger(now) || now >= cutoff) return false;
+          }
           return adapter.isCurrent(completion, origin);
         } catch {
           return false;
@@ -300,13 +389,14 @@ export function ListingReturnBoundary({ adapter, initialAdmission, children }: {
         if (selection.kind !== 'turn' && selection.kind !== 'draft') return false;
 
         const intentKey = intentIdentity(intent);
-        if (launch && (launch.retired || launch.identity !== intentKey || launch.id !== id)) return false;
+        if (launch && (launch.retired || launch.current?.() === false || launch.identity !== intentKey || launch.id !== id)) return false;
         const identity = JSON.stringify([method, accountId, intentKey, readbackRevision]);
         const existing = visits.get(id);
         if (existing && (existing.identity !== identity || existing.retired || pathname !== destination)) return false;
         const visit = existing ?? { identity, scope, path: pathname, destination, accountId, revision: readbackRevision ?? revision,
           landed: false, retired: false, dismissed: false };
-        const authorized = () => !visit.retired && state.launch === launch && !launch?.retired && current(result, destination);
+        const authorized = () => !visit.retired && state.launch === launch && !launch?.retired
+          && launch?.current?.() !== false && current(result, destination);
         const authorize: ListingAdmission['options']['authorization'] = (checkedScope, credential) => {
           try {
             const decision = admission.options.authorization(checkedScope, credential);
@@ -325,7 +415,8 @@ export function ListingReturnBoundary({ adapter, initialAdmission, children }: {
           || (readbackRevision !== undefined && read.snapshot.accountId !== accountId)
           || read.snapshot.revision !== visit.revision
           || (!visit.landed && !canReadSelection(read.snapshot, intent, readbackRevision))
-          || controller.signal.aborted || !authorized()) return false;
+          || controller.signal.aborted) return false;
+        if (!authorized() || controller.signal.aborted) return false;
 
         visits.set(id, visit);
         if (pathname !== destination) {
@@ -352,7 +443,7 @@ export function ListingReturnBoundary({ adapter, initialAdmission, children }: {
         visit.landed = true;
         delivered = grant;
         setDelivery({ path: pathname, adapter, admission: {
-          ...admission, options, prepareReturn: undefined, anonymousReturn: undefined,
+          ...admission, options, prepareReturn: undefined, navigateReturn: undefined, anonymousReturn: undefined,
           recovery: {
             matchesRevision: value => value === visit.revision,
             acceptRevision: value => { visit.revision = value; },
@@ -376,7 +467,16 @@ export function ListingReturnBoundary({ adapter, initialAdmission, children }: {
       // Remove the recovered view before the browser can cache this document.
       flushSync(withdraw);
     };
-    const show = () => { suspended = false; reconcile(); };
+    const show = () => {
+      if (retiredForRestore()) {
+        suspended = true;
+        request?.abort();
+        flushSync(withdraw);
+        return;
+      }
+      suspended = false;
+      reconcile();
+    };
     const focus = (event: FocusEvent) => { if (event.eventPhase === Event.AT_TARGET) reconcile(true); };
     const pop = () => reconcile(true, true);
     const fragment = () => reconcile(true);
@@ -422,6 +522,16 @@ export function ListingReturnBoundary({ adapter, initialAdmission, children }: {
   );
   const admission = delivery?.path === pathname && delivery.adapter === adapter ? delivery.admission : withholdInitial ? null : initial;
   return <ListingSignupNavigation.Provider value={observeSignup}>
-    <ListingContinuity.Provider value={admission}>{children}</ListingContinuity.Provider>
+    <ListingAdmissionInput.Provider value={initialProvider && !admission && anonymousOwnerSettled
+      ? { canEdit: initialProvider.canEdit, edit: initialProvider.edit,
+        observeResource: initialProvider.observeResource, entry: providerView.entry, returnHold: providerView.returnHold,
+        entryCurrent: initialProvider.entryCurrent } : null}>
+      <ListingAdmissionResourceOwner.Provider value={initialProvider?.bindResource}>
+        <ListingContinuity.Provider value={admission}>
+          <ListingConflictText.Provider value={admission || !conflictText || conflictText.destination !== pathname ? undefined
+            : conflictText}>{children}</ListingConflictText.Provider>
+        </ListingContinuity.Provider>
+      </ListingAdmissionResourceOwner.Provider>
+    </ListingAdmissionInput.Provider>
   </ListingSignupNavigation.Provider>;
 }

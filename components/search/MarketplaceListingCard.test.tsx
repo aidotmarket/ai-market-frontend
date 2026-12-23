@@ -14,8 +14,36 @@ describe('MarketplaceListingCard', () => {
     id: browseItem.id, slug: browseItem.slug, title: browseItem.title,
     description: markdownDescription, short_description: conflictingShortDescription,
     category: browseItem.category, price: browseItem.price, privacy_score: null,
-    data_format: 'csv', source_row_count: 10, tags: [],
+    compliance_status: null, data_format: 'csv', source_row_count: 10, tags: [],
   };
+
+  it('truncates oversized legacy tag pills and shows the remaining tag count', () => {
+    const oversizedTag = 'Glucose outcomes for Type 2 diabetes in a long-term virtual cohort';
+    const tags = [oversizedTag, 'second', 'third', 'fourth', 'fifth', 'sixth'];
+    const html = renderToStaticMarkup(<MarketplaceListingCard listing={{ ...searchItem, tags, price: 42 }} />);
+    const pill = html.match(/<span title="Glucose outcomes[^"]*" tabindex="0" class="([^"]*)">/)?.[1].split(' ');
+    expect(pill).toEqual(expect.arrayContaining([
+      'whitespace-nowrap', 'truncate', 'max-w-[200px]', 'focus:whitespace-normal',
+      '[@media(hover:none)]:whitespace-normal',
+    ]));
+    expect(html).toContain(`title="${oversizedTag}"`);
+    for (const tag of tags.slice(1, 4)) expect(html).toContain(`title="${tag}"`);
+    for (const tag of tags.slice(4)) expect(html).not.toContain(tag);
+    expect(html).toMatch(/title="2 more tags"[^>]*>\+2<\/span>/);
+  });
+
+  it('splits stored tags into distinct pills before counting overflow', () => {
+    const tags = [
+      'GLP-1\nsemaglutide\nDiabetes Mellitus, Type 2 virtual cohort',
+      ' glp-1 ; DIABETES   MELLITUS ; ; Follow-up ',
+    ];
+    const html = renderToStaticMarkup(<MarketplaceListingCard listing={{ ...searchItem, tags, price: 42 }} />);
+    const pillTitles = [...html.matchAll(/<span title="([^"]*)" tabindex="0" class="[^"]*\btruncate\b/g)]
+      .map(([, title]) => title);
+
+    expect(pillTitles).toEqual(['GLP-1', 'semaglutide', 'Diabetes Mellitus', 'Type 2 virtual cohort']);
+    expect(html).toMatch(/title="1 more tags"[^>]*>\+1<\/span>/);
+  });
 
   it('links to the dataset with touch handling and a hover-only lift', async () => {
     const listing: ListingListItem = await Response.json({ ...browseItem, category: 'consumer-retail' }).json();
@@ -27,6 +55,45 @@ describe('MarketplaceListingCard', () => {
     expect(linkClasses).toContain('touch-manipulation');
     expect(linkClasses).toContain('[@media(hover:hover)]:hover:-translate-y-0.5');
     expect(linkClasses).not.toContain('hover:-translate-y-0.5');
+  });
+
+  it.each([
+    {
+      kind: 'long prose in Browse Marketplace',
+      title: 'Regional transport and infrastructure observations with monthly coverage from 2010 through 2025',
+      listing: browseItem, purchasable: true, label: '$1,234,567.89',
+    },
+    {
+      kind: 'an unbroken identifier in Find Data',
+      title: `DATASET_${'0123456789ABCDEF'.repeat(8)}`,
+      listing: searchItem, purchasable: true, label: '$1,234,567.89',
+    },
+    {
+      kind: 'CJK text in Find Data',
+      title: '日本全国の地域別交通量と公共交通機関の利用状況に関する月次統計資料',
+      listing: searchItem, purchasable: false, label: 'Unavailable for purchase',
+    },
+  ])('renders the full title and purchase information for $kind', async ({ title, listing, purchasable, label }) => {
+    const wireListing: ListingListItem | SearchResultItem = await Response.json({
+      ...listing, title, price: 1234567.89, purchasable,
+    }).json();
+    const html = renderToStaticMarkup(<MarketplaceListingCard listing={wireListing} />);
+
+    const header = html.match(/<div class="([^"]*)"><h3 class="([^"]*)">([^<]*)<\/h3><div class="([^"]*)"><span class="[^"]*">([^<]*)<\/span><\/div><\/div>/);
+    expect(header?.[1].split(' ')).toContain('flex-wrap');
+    expect(header?.[2].split(' ')).toEqual(expect.arrayContaining(['min-w-0', 'flex-[1_1_6rem]', 'wrap-anywhere']));
+    expect(header?.[2]).not.toMatch(/line-clamp|truncate|whitespace-nowrap|break-all/);
+    expect(header?.[3]).toBe(title);
+    expect(header?.[4].split(' ')).toEqual(expect.arrayContaining(['max-w-full', 'shrink-0', 'wrap-anywhere', 'text-right']));
+    expect(header?.[5]).toBe(label);
+    expect(html).toMatch(/<p class="[^"]*\bline-clamp-3\b/);
+  });
+
+  it('keeps the title fallback inside the listing link', async () => {
+    const listing: ListingListItem = await Response.json({ ...browseItem, title: '' }).json();
+    const html = renderToStaticMarkup(<MarketplaceListingCard listing={listing} />);
+
+    expect(html).toMatch(/^<a\b[^>]*>.*<h3\b[^>]*>Untitled dataset<\/h3>.*<\/a>$/s);
   });
 
   it('shows views without treating seller-wide counts as listing activity', async () => {
