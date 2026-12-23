@@ -31,6 +31,7 @@ import Link from 'next/link';
 import {sessionLifecycle} from '@/api/connector-seller-settings';
 import {useAuthStore} from '@/store/auth';
 import SellerTermsRefusalNotice from '@/components/legal/SellerTermsRefusalNotice';
+import AcceptedTermsCoverChange from '@/components/legal/AcceptedTermsCoverChange';
 import {discardTermsReturnStash,SELLER_TERMS_COPY,sellerTermsRefusal,stashForTermsReturn,takeTermsReturnStash,type SellerTermsRefusal} from '@/lib/seller-terms-refusal';
 
 const CATEGORIES = ['Finance', 'Healthcare', 'Technology', 'Real Estate', 'Government', 'Marketing'];
@@ -647,6 +648,7 @@ export default function EditListingPage() {
         <div className="text-sm text-gray-500">
           Status: <span className="font-medium text-gray-900 capitalize">{data.status.replace('_', ' ')}</span>
         </div>
+        <div className="flex flex-col items-end gap-2">
         <div className="flex items-center gap-3">
           {data.status === 'published' && (
             <button
@@ -673,6 +675,9 @@ export default function EditListingPage() {
           >
             {saving ? 'Saving...' : floorEnabled && data.status !== 'draft' ? priceCopy.saveChanges : 'Save Draft'}
           </button>
+        </div>
+        {/* Published or unlisted listings have been published before; a draft's first publication keeps its own Terms step. */}
+        {(data.status === 'published' || data.status === 'unlisted') && <AcceptedTermsCoverChange />}
         </div>
       </div>
     </div>
