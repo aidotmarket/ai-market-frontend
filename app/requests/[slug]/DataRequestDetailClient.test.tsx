@@ -1814,7 +1814,7 @@ describe('DataRequestDetailClient authenticated fallback loading', () => {
       proposal: 'Available dataset for review', proposed_price: 125, proposed_timeline: '2 weeks', client_response_id: expect.any(String),
     }, expect.any(AbortSignal));
     await act(async () => { post.resolve(keyedQuote()); });
-    expect(screen.getByRole('status').textContent).toContain(`Response ID: ${savedQuote.id} · Status: submitted`);
+    expect(screen.getByRole('status').textContent).toContain(`Response ID: ${savedQuote.id} · Status: Submitted`);
     expect(screen.getByRole('status').textContent).toContain('Timeline: 2 weeks');
     expect(screen.getByRole('button', { name: 'Submit Response' })).toHaveProperty('disabled', true);
     fireEvent.submit(screen.getByRole('button', { name: 'Submit Response' }).closest('form')!);
@@ -2334,7 +2334,7 @@ describe('DataRequestDetailClient authenticated fallback loading', () => {
     expect(screen.queryByRole('button', { name: 'Submit Response' })).toBeNull();
     await act(async () => { responsesRead.resolve([savedQuote]); });
     if (role === 'supplier') {
-      expect((await screen.findByRole('status')).textContent).toContain(`Response ID: ${savedQuote.id} · Status: submitted`);
+      expect((await screen.findByRole('status')).textContent).toContain(`Response ID: ${savedQuote.id} · Status: Submitted`);
       expect(screen.getByText('responses received')).toBeTruthy();
       expect(screen.queryByText(/^\d+ responses?$/)).toBeNull();
       fillQuote();
@@ -2346,7 +2346,7 @@ describe('DataRequestDetailClient authenticated fallback loading', () => {
       expect(screen.queryByText('responses received')).toBeNull();
       expect(screen.queryByText('Open for responses')).toBeNull();
       expect(screen.getByText(savedQuote.proposal)).not.toBeNull();
-      expect(screen.getByText('submitted')).not.toBeNull();
+      expect(screen.getByText('Submitted')).not.toBeNull();
     }
     expect(mocks.getDataRequest.mock.calls).toEqual([[request.slug], [request.slug]]);
     expectNoWrites();
