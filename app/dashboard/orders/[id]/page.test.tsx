@@ -3,7 +3,7 @@
 vi.mock('@/components/orders/PurchasedLicenseDisplay', () => ({default: () => <div data-purchased-evidence /> }));
 
 import { AxiosError } from 'axios';
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { BuyerOrderDetail, OrderEvent, Transaction } from '@/types';
 
@@ -130,14 +130,18 @@ describe('OrderDetailPage viewer relationship gating', () => {
     vi.unstubAllEnvs();
   });
 
-  it.each(['buyer', 'seller'] as const)('opens a private order report for the %s participant without a mail link', async role => {
+  it.each(['buyer', 'seller'] as const)('shows the plain problem report form to the %s participant instead of the allAI report', async role => {
     ordersApi.getOrder.mockResolvedValue(order(role === 'buyer'
       ? { buyer_id: auth.userId, seller_id: 'other' }
       : { seller_id: auth.userId, buyer_id: 'other' }));
     render(<OrderDetailPage />);
-    fireEvent.click(await screen.findByRole('button', { name: 'Report Issue' }));
-    expect(privateSupport.openReportIssue).toHaveBeenCalledWith('order-1');
-    expect(screen.queryByRole('link', { name: 'Report Issue' })).toBeNull();
+    const form = await screen.findByRole('region', { name: 'Report a problem' });
+    expect(within(form).getByRole('group', { name: 'What went wrong?' })).toBeTruthy();
+    expect(within(form).getAllByRole('radio')).toHaveLength(4);
+    expect(within(form).getByRole('textbox', { name: 'Tell us what happened' })).toBeTruthy();
+    expect(within(form).getByRole('button', { name: 'Send' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Report Issue' })).toBeNull();
+    expect(privateSupport.openReportIssue).not.toHaveBeenCalled();
   });
   it('recovers the original linked proposal under the current session without a new report create', async () => {
     navigation.issueProposal = 'original-proposal';
@@ -386,7 +390,7 @@ describe('OrderDetailPage viewer relationship gating', () => {
     await waitFor(() => expect(screen.queryByText('Preparing download access...')).toBeNull());
     expect(screen.queryByRole('link', { name: /^Download/ })).toBeNull();
     expect(screen.queryByRole('button', { name: /Download|Refresh/ })).toBeNull();
-    expect(screen.getByRole('button', { name: 'Report Issue' })).toBeTruthy();
+    expect(screen.getByRole('region', { name: 'Report a problem' })).toBeTruthy();
   });
 
   it('keeps order details available when retained access is refused', async () => {
