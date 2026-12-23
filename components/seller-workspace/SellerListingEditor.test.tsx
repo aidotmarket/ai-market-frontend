@@ -477,8 +477,8 @@ describe('allAI review card placement', () => {
       observe(target: Element) { if (target.tagName === 'SECTION') resize = this.callback; }
       disconnect() {}
     });
-    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
-      return { width: this.tagName === 'SECTION' ? width : 0 } as DOMRect;
+    vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockImplementation(function (this: HTMLElement) {
+      return this.tagName === 'SECTION' ? width : 0;
     });
   });
   afterEach(() => {
@@ -544,6 +544,59 @@ describe('allAI review card placement', () => {
     width = 1040;
     act(() => resize?.());
     expect(within(aside).getByText('Review title with allAI')).toBeTruthy();
+  });
+
+  it('keeps keyboard focus on Looks good when a resize moves the card', () => {
+    width = 1280;
+    render(<SellerListingEditor initialContent={content} />);
+    act(() => screen.getByRole('button', { name: 'Looks good' }).focus());
+    width = 1000;
+    act(() => resize?.());
+    expect(document.activeElement).toBe(within(fieldBox('Title')).getByRole('button', { name: 'Looks good' }));
+    width = 1280;
+    act(() => resize?.());
+    const aside = screen.getByRole('complementary', { name: 'allAI listing assistant' });
+    expect(document.activeElement).toBe(within(aside).getByRole('button', { name: 'Looks good' }));
+    // Focus elsewhere is left alone.
+    const title = screen.getByLabelText('Title');
+    act(() => title.focus());
+    width = 1000;
+    act(() => resize?.());
+    expect(document.activeElement).toBe(title);
+  });
+
+  it('keeps a clicked lower field where it was when the card leaves the field above it', () => {
+    width = 800;
+    // The page is scrolled 100 px; the card under Title is 170 px tall, so scrolling can take back only 100 px of it.
+    let scrollY = 100;
+    const scrollBy = vi.fn(({ top }: { top: number }) => { scrollY = Math.max(0, scrollY + top); });
+    vi.stubGlobal('scrollBy', scrollBy);
+    render(<SellerListingEditor initialContent={content} />);
+    const description = screen.getByLabelText('Description');
+    const space = () => fieldBox('Title').querySelector<HTMLElement>('div[aria-hidden="true"]');
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      const above = (within(fieldBox('Title')).queryByText('Review title with allAI') ? 170 : 0) + parseFloat(space()?.style.height ?? '0');
+      return { top: this === description ? 530 + above - scrollY : 0, width: 0 } as DOMRect;
+    });
+    expect(description.getBoundingClientRect().top).toBe(600);
+    scroll.mockClear();
+    fireEvent.pointerDown(description);
+    act(() => description.focus());
+    expect(within(fieldBox('Description')).getByText('Review description with allAI')).toBeTruthy();
+    expect(scrollBy).toHaveBeenCalledExactlyOnceWith({ top: -170, behavior: 'instant' });
+    expect(space()?.style.height).toBe('70px');
+    expect(description.getBoundingClientRect().top).toBe(600);
+    expect(document.activeElement).toBe(description);
+    // The card is revealed only after the button is released, so the field does not move while it is pressed.
+    expect(scroll).not.toHaveBeenCalled();
+    fireEvent.pointerUp(description);
+    expect(scroll).toHaveBeenCalledOnce();
+    expect(scroll.mock.contexts[0]).toBe(fieldBox('Description'));
+
+    // Keyboard focus reveals the next field and its card at once; the kept space goes with the move.
+    act(() => screen.getByLabelText('Tags').focus());
+    expect(scroll).toHaveBeenCalledTimes(2);
+    expect(space()).toBeNull();
   });
 
   it('does not move focus later after Looks good on the last field', () => {

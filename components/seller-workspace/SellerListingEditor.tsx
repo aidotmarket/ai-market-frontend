@@ -92,6 +92,11 @@ export default function SellerListingEditor({ assistant: providedAssistant, acti
   const looksGood = useRef<HTMLButtonElement>(null);
   const reviewCard = useRef<HTMLDivElement>(null);
   const refocusReview = useRef(false);
+  // Where the focused field sat before the card moved, so a press on a lower field does not move it under the pointer.
+  const focusAnchor = useRef<{ element: Element; top: number; from: DraftField } | null>(null);
+  const pointerHeld = useRef(false);
+  // Space kept where the card was when scrolling alone cannot hold the clicked field in place (the page is near its top).
+  const [cardSpace, setCardSpace] = useState<{ from: DraftField; to: DraftField; height: number } | null>(null);
   // Mirrors the @min-[65rem] container query: when allAI sits below the form, the review card follows the active field.
   const [stacked, setStacked] = useState(false);
   const activeFieldEmpty = !(activeField === 'tags' ? tagsForSave : draft[activeField]).trim();
@@ -211,14 +216,38 @@ export default function SellerListingEditor({ assistant: providedAssistant, acti
     return () => { mounted.current = false; controller.current?.abort(); };
   }, []);
   useEffect(() => {
+    const release = () => { pointerHeld.current = false; };
+    window.addEventListener('pointerup', release, true);
+    window.addEventListener('pointercancel', release, true);
+    return () => { window.removeEventListener('pointerup', release, true); window.removeEventListener('pointercancel', release, true); };
+  }, []);
+  useLayoutEffect(() => {
+    const anchor = focusAnchor.current;
+    focusAnchor.current = null;
+    const shift = () => anchor ? anchor.element.getBoundingClientRect().top - anchor.top : 0;
+    if (Math.abs(shift()) >= 0.5) window.scrollBy({ top: shift(), behavior: 'instant' });
+    const left = shift();
+    if (anchor && left <= -0.5) setCardSpace({ from: anchor.from, to: activeField, height: -left });
+  }, [activeField]);
+  useEffect(() => {
     if (!active || descriptionOnly) return;
     const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-    activeFieldEditor.current?.scrollIntoView?.({ block: 'nearest', behavior: reducedMotion ? 'instant' : 'smooth' });
+    const reveal = () => activeFieldEditor.current?.scrollIntoView?.({ block: 'nearest', behavior: reducedMotion ? 'instant' : 'smooth' });
+    if (!pointerHeld.current) { reveal(); return; }
+    // The field was focused by a press: reveal its card once the button is released, not under the pointer.
+    window.addEventListener('pointerup', reveal, { once: true });
+    return () => window.removeEventListener('pointerup', reveal);
   }, [active, activeField, descriptionOnly]);
   useLayoutEffect(() => {
     const section = editorSection.current;
     if (!section || descriptionOnly || typeof ResizeObserver === 'undefined') return;
-    const measure = () => setStacked(section.getBoundingClientRect().width < 65 * (parseFloat(getComputedStyle(document.documentElement).fontSize) || 16));
+    const measure = () => {
+      const next = section.clientWidth < 65 * (parseFloat(getComputedStyle(document.documentElement).fontSize) || 16);
+      const card = reviewCard.current;
+      // Crossing the breakpoint remounts the card in its other place; keep keyboard focus with it.
+      if (card?.contains(document.activeElement) && next === !!card.closest('aside')) refocusReview.current = true;
+      setStacked(next);
+    };
     measure();
     const observer = new ResizeObserver(measure);
     observer.observe(section);
@@ -229,7 +258,7 @@ export default function SellerListingEditor({ assistant: providedAssistant, acti
     refocusReview.current = false;
     const target = looksGood.current && !looksGood.current.disabled ? looksGood.current : reviewCard.current;
     target?.focus({ preventScroll: true });
-  }, [activeField]);
+  }, [activeField, stacked]);
 
   useEffect(()=>{
     setProposals({});setMessages([]);completedHistory.current=[];setRequested(false);setProposalSourceVersion(null);
@@ -285,6 +314,11 @@ export default function SellerListingEditor({ assistant: providedAssistant, acti
     if(field==='description' && typeof sourceVersion==='number' && proposalSourceVersion===sourceVersion)setDescriptionSourceVersion(sourceVersion);
     setProposals((current) => { const next = { ...current }; delete next[field]; return next; });
   };
+  const focusField = (field: DraftField) => {
+    const element = document.activeElement;
+    focusAnchor.current = stacked && field !== activeField && element ? { element, top: element.getBoundingClientRect().top, from: activeField } : null;
+    setActiveField(field);
+  };
   const EditorFields = listingPolish ? 'fieldset' : 'div';
   const idSuffix = listingPolish?.published ? '-publication' : '';
   const headingId = `listing-editor-title${idSuffix}`;
@@ -320,7 +354,7 @@ export default function SellerListingEditor({ assistant: providedAssistant, acti
       {assistant && <p className="text-sm text-gray-600">allAI requests use your existing starter credits. Editing and saving your draft do not use credits.</p>}
       {polish.panel}
       <EditorFields disabled={listingPolish ? editorReadOnly : undefined} className={descriptionOnly ? "grid gap-5" : "grid items-start gap-5 @min-[65rem]:grid-cols-[minmax(0,1fr)_360px]"}>
-        <div className="min-w-0 space-y-5 rounded-xl border border-gray-200 bg-white p-4 sm:p-6 [&_:is(input,select,textarea)]:text-base">
+        <div onPointerDownCapture={() => { pointerHeld.current = true; }} className="min-w-0 space-y-5 rounded-xl border border-gray-200 bg-white p-4 sm:p-6 [&_:is(input,select,textarea)]:text-base">
           {!descriptionOnly && <div className="rounded-lg bg-indigo-50 p-4"><label htmlFor={briefId} className="text-sm font-semibold text-indigo-950">Give allAI a starting point</label><p className="mt-1 text-xs leading-5 text-indigo-900">Tell her what the data covers and who it helps. Share information you want her to use for the listing.</p><textarea id={briefId} rows={3} maxLength={4000} value={brief} onChange={(event) => { if (!editBlocked()) setBrief(event.target.value); }} className={`${fieldClass} min-h-44`} placeholder="For example: weekly retail sales by region, covering 2024–2026…" /><p className="mt-3 text-xs text-indigo-900">allAI reads your file names and sizes to write the draft. It never opens your files.</p><button type="button" disabled={!assistant || isStreaming || !brief.trim()} onClick={() => ask('Draft my listing title, description, category and tags.')} className="mt-3 rounded-lg bg-[#3F51B5] px-4 py-2 text-sm font-semibold text-white disabled:opacity-50">{isStreaming ? 'allAI is working…' : 'Ask allAI to draft my listing'}</button>{assistant&&!brief.trim()&&<p className="mt-2 text-xs text-indigo-900">Describe your data above to ask allAI for a draft.</p>}</div>}
           {!descriptionOnly && <nav aria-label="Listing fields" className="flex flex-wrap gap-2">{fields.map(([field, fieldLabel]) => <button key={field} type="button" onClick={() => setActiveField(field)} aria-current={activeField === field ? 'step' : undefined} className={`${buttonClass} ${activeField === field ? 'border-indigo-300 bg-indigo-50 text-indigo-800' : ''}`}>{fieldLabel}{reviewed.includes(field) ? ' ✓' : ''}</button>)}</nav>}
           {Object.keys(proposals).length > 0 && <button type="button" onClick={() => fields.forEach(([field]) => accept(field))} className={buttonClass}>Use all allAI suggestions</button>}
@@ -328,15 +362,16 @@ export default function SellerListingEditor({ assistant: providedAssistant, acti
             className={`rounded-lg border p-4 ${activeField !== field ? 'border-gray-100' :
               activeFieldEmpty && !descriptionOnly ? 'border-amber-300 bg-amber-50' : 'border-indigo-200 bg-indigo-50/30'}`}>
             <label htmlFor={`seller-listing-${field}${idSuffix}`} className="text-sm font-semibold text-gray-900">{fieldLabel}</label>
-            {field === 'category' ? <div className="relative mt-2 rounded-lg border border-gray-300 bg-white focus-within:ring-1 focus-within:ring-indigo-500"><span aria-hidden="true" className="pointer-events-none flex items-start justify-between gap-3 px-3 py-2 text-base text-gray-900"><span className="min-w-0 whitespace-normal break-words">{categories.find(c=>c.slug===draft.category)?.name??(descriptionOnly ? draft.category : 'Choose a category from the list')}</span><span>⌄</span></span><select disabled={descriptionOnly} id={`seller-listing-${field}${idSuffix}`} value={categories.some(c=>c.slug===draft.category)?draft.category:''} onFocus={()=>setActiveField(field)} onChange={event=>update(field,event.target.value)} className="absolute inset-0 h-full w-full opacity-0"><option value="">Choose a category from the list</option>{categories.map(c=><option key={c.slug} value={c.slug}>{c.name}</option>)}</select></div> : field === 'description' ? <MarkdownTextField readOnly={editorReadOnly} id={`seller-listing-${field}${idSuffix}`} value={draft[field]} onFocus={() => setActiveField(field)} onChange={value => update(field, value)} /> : field === 'tags' && !descriptionOnly ? (
+            {field === 'category' ? <div className="relative mt-2 rounded-lg border border-gray-300 bg-white focus-within:ring-1 focus-within:ring-indigo-500"><span aria-hidden="true" className="pointer-events-none flex items-start justify-between gap-3 px-3 py-2 text-base text-gray-900"><span className="min-w-0 whitespace-normal break-words">{categories.find(c=>c.slug===draft.category)?.name??(descriptionOnly ? draft.category : 'Choose a category from the list')}</span><span>⌄</span></span><select disabled={descriptionOnly} id={`seller-listing-${field}${idSuffix}`} value={categories.some(c=>c.slug===draft.category)?draft.category:''} onFocus={()=>focusField(field)} onChange={event=>update(field,event.target.value)} className="absolute inset-0 h-full w-full opacity-0"><option value="">Choose a category from the list</option>{categories.map(c=><option key={c.slug} value={c.slug}>{c.name}</option>)}</select></div> : field === 'description' ? <MarkdownTextField readOnly={editorReadOnly} id={`seller-listing-${field}${idSuffix}`} value={draft[field]} onFocus={() => focusField(field)} onChange={value => update(field, value)} /> : field === 'tags' && !descriptionOnly ? (
               <SellerListingTags id={`seller-listing-${field}${idSuffix}`} tags={tags} input={tagInput}
                 onInput={value => { if (!editBlocked()) setTagInput(value); }}
-                onTags={value => update('tags', normalizeDraftTags(value).join(', '))} onFocus={() => setActiveField(field)}
+                onTags={value => update('tags', normalizeDraftTags(value).join(', '))} onFocus={() => focusField(field)}
                 className={fieldClass} tooManyCharacters={tagsOverTotalLimit} overlong={hasOverlongTag} />
-            ) : <GrowingTextarea readOnly={descriptionOnly} id={`seller-listing-${field}${idSuffix}`} maxLength={limits[field]} value={draft[field]} onFocus={() => setActiveField(field)} onChange={(event) => update(field, event.target.value)} className={fieldClass} />}
+            ) : <GrowingTextarea readOnly={descriptionOnly} id={`seller-listing-${field}${idSuffix}`} maxLength={limits[field]} value={draft[field]} onFocus={() => focusField(field)} onChange={(event) => update(field, event.target.value)} className={fieldClass} />}
             {field === 'description' && <p className="mt-2 text-xs text-gray-500">Anything you keep here, including file names, will be public.</p>}
             {proposals[field] && <div className="mt-3 rounded-lg border border-indigo-200 bg-white p-3"><p className="text-xs font-semibold text-indigo-800">allAI suggests</p>{field==='description'?<ListingMarkdown text={proposals[field]!.value}/>:<p className="mt-2 whitespace-pre-wrap break-words text-sm text-gray-800">{proposals[field]!.value}</p>}{proposals[field]!.reasoning && <p className="mt-2 text-xs text-gray-500">{proposals[field]!.reasoning}</p>}<div className="mt-3 flex gap-2"><button type="button" onClick={() => accept(field)} className={buttonClass}>Use suggestion</button><button type="button" onClick={() => setProposals((current) => { const next = { ...current }; delete next[field]; return next; })} className={buttonClass}>Keep mine</button></div></div>}
             {stacked && !descriptionOnly && activeField === field && <div className="mt-3">{reviewCardElement}</div>}
+            {stacked && cardSpace?.from === field && cardSpace.to === activeField && <div aria-hidden="true" style={{ height: cardSpace.height }} />}
           </div>)}
           <ListingLanguageSelect value={listingLanguage} allowUnknown={!isSavedCopy || !savedLanguage} disabled={saving || editorReadOnly} className={fieldClass}
             onChange={code => {
