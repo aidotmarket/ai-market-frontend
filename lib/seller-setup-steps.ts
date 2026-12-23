@@ -8,3 +8,15 @@ export const SELLER_SETUP_STEPS: Array<{ id: CapabilityStep; label: string; href
   { id: 'totp_enabled', label: '2FA', href: '/dashboard/settings#security' },
   { id: 'stripe_payouts_live', label: 'Stripe payouts' },
 ];
+
+type SellerSetupStep = (typeof SELLER_SETUP_STEPS)[number];
+type StepLabelUser = { totp_enabled?: boolean; two_factor_setup_reason?: string | null } | null | undefined;
+
+// The server marks `totp_enabled` done when the current session is ready for
+// seller actions, which does not always mean a second factor is on. Only call
+// the done step "2FA" when the account really has 2FA enabled.
+export function sellerSetupStepLabel(step: SellerSetupStep, done: boolean, user: StepLabelUser): string {
+  if (step.id !== 'totp_enabled' || user?.totp_enabled) return step.label;
+  if (user?.two_factor_setup_reason === 'two_factor_managed_by_provider') return 'Provider sign-in';
+  return done ? 'Sign-in security' : step.label;
+}
