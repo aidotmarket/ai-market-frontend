@@ -6,6 +6,7 @@ import { useAuthStore } from '@/store/auth';
 import { authSessionOwner, isAuthSessionOwner, subscribeAuthSessionOwner } from '@/lib/auth-session-owner';
 import { parseRequestCommandResult, getRequestThreadSelector, getRequestThreadMessages, sendRequestThreadMessage, reconcileRequestThreadMessage } from '@/api/data-requests';
 import { parseRequestThreadSelector, parseRequestThreadHistory } from '@/api/data-requests';
+import { formatQuotePrice, responseStatusLabel } from '@/lib/request-response-status';
 import { useViewRecovery, RecoveryDisplayBoundary, RecoveryRenderBoundary } from './SessionViewRecovery';
 import type { RequestThreadSelector, RequestThreadHistory, RequestMessageCommand, RequestCommandResult } from '@/api/data-requests';
 
@@ -17,10 +18,10 @@ const resultText = {
   sent: 'Message sent. The conversation shows the approved text.',
   processing: 'Your message is still being checked. Delivery is not confirmed.',
   processing_failed: 'The message check is unavailable. Your message was not sent. You can retry this same message.',
-  held: 'Message not sent — it was held by automated safety review. Your draft is preserved below so you can remove personal/contact details or external links and try again.',
-  clarification_requested: 'Message not sent — please clarify or revise your draft below before sending again.',
-  refused: 'Message not sent — please revise your draft below (remove contact info or off-platform details) and try again.',
-  unusable: 'Message not sent — a safe version could not be prepared. Your draft is preserved below so you can revise and resend.',
+  held: 'Message not sent. Our message check held it. Your draft is kept below so you can edit it and try again.',
+  clarification_requested: 'Message not sent. Please write a clearer message. Your draft is kept below.',
+  refused: 'Message not sent. Please revise your message. Your draft is kept below.',
+  unusable: 'Message not sent. A safe message could not be prepared. Your draft is kept below.',
   unknown: 'We could not confirm whether your message was sent. Check the result before writing another message.',
 };
 // Thrown only by our admission callback; transport has not dispatched.
@@ -29,14 +30,13 @@ type Attempt = { command: RequestMessageCommand; digest?: string; state: Request
 type SelectionSettled = (responseId: string, heading: HTMLHeadingElement | null) => void;
 export type ResponseThreadSummary = { price?: number | string | null; timeline?: string | null; status?: string };
 
-function formatResponseOptionLabel(index: number, responseId: string, summary?: ResponseThreadSummary): string {
-  if (!summary) return `Response ${index + 1} · ${responseId}`;
+function formatResponseOptionLabel(index: number, summary?: ResponseThreadSummary): string {
   const parts: string[] = [`Response ${index + 1}`];
-  const numericPrice = summary.price != null && summary.price !== '' ? Number(summary.price) : NaN;
-  if (Number.isFinite(numericPrice)) parts.push(`$${numericPrice.toLocaleString()}`);
-  if (summary.timeline) parts.push(summary.timeline);
-  if (summary.status) parts.push(summary.status.replace(/_/g, ' '));
-  return parts.length > 1 ? parts.join(' · ') : `Response ${index + 1}`;
+  const price = formatQuotePrice(summary?.price);
+  if (price) parts.push(price);
+  if (summary?.timeline) parts.push(summary.timeline);
+  if (summary?.status) parts.push(responseStatusLabel(summary.status));
+  return parts.join(' · ');
 }
 
 export default function RequestConversation({ requestId, requestStatus, buyerReplyCount, quoteRevision = 0, navigationRevision = 0, onSelectionSettled, responseSummaries }: { requestId: string; requestStatus: string; buyerReplyCount?: number; quoteRevision?: number; navigationRevision?: number; onSelectionSettled?: SelectionSettled; responseSummaries?: Record<string, ResponseThreadSummary> }) {
@@ -251,7 +251,7 @@ function OwnedConversation({ requestId, requestStatus, buyerReplyCount, quoteRev
       ) : <p role="status">This request is {requestStatus}. New private messages cannot be sent. No private conversation history is available to you.</p>
     ) : <>
       {selector.side === 'buyer' && selector.threads.length > 0 && <p className="text-sm text-gray-600">Choose a response to read its private conversation history.</p>}
-      {selector.side === 'buyer' ? <label className="block text-sm font-medium">Response for private conversation<select aria-label="Response for private conversation" className="block w-full rounded-lg border border-gray-300 p-2 mt-1" value={selection} onChange={e => changeThread(e.target.value)}><option value="">Choose a response</option>{selector.threads.map((t, i) => <option key={t.response_id} value={t.response_id}>{formatResponseOptionLabel(i, t.response_id, responseSummaries?.[t.response_id])}</option>)}</select></label> : <p className="text-sm">Your response conversation</p>}
+      {selector.side === 'buyer' ? <label className="block text-sm font-medium">Response for private conversation<select aria-label="Response for private conversation" className="block w-full rounded-lg border border-gray-300 p-2 mt-1" value={selection} onChange={e => changeThread(e.target.value)}><option value="">Choose a response</option>{selector.threads.map((t, i) => <option key={t.response_id} value={t.response_id}>{formatResponseOptionLabel(i, responseSummaries?.[t.response_id])}</option>)}</select></label> : <p className="text-sm">Your response conversation</p>}
       {!selecting && selector.threads.length === 0 && (
         <p role="status">
           No private conversations are available to you.

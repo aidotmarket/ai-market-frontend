@@ -45,7 +45,7 @@ describe('private request conversation', () => {
     expect(mocks.history).not.toHaveBeenCalled();
 
     view.rerender(<RequestConversation requestId="request" requestStatus="responses_received" quoteRevision={1} />);
-    await screen.findByRole('option', { name: 'Response 1 · one' });
+    await screen.findByRole('option', { name: 'Response 1' });
     expect(screen.queryByText(/No private conversations are available/)).toBeNull();
     await select();
     expect(mocks.history).toHaveBeenCalledExactlyOnceWith('request', 'one');
@@ -189,7 +189,32 @@ describe('private request conversation', () => {
         responseSummaries={{ one: { price: 1500, timeline: '7 days', status: 'submitted' } }}
       />
     );
-    await screen.findByRole('option', { name: 'Response 1 · $1,500 · 7 days · submitted' });
+    await screen.findByRole('option', { name: 'Response 1 · $1,500 · 7 days · Submitted' });
+    expect(screen.getByRole('option', { name: 'Response 2' })).toBeTruthy();
+    expect(screen.queryByText(/two/)).toBeNull();
+  });
+  it('never shows a kept draft in another conversation', async () => {
+    mocks.send.mockImplementation((_r, c) => Promise.resolve(result(c, 'held')));
+    await mount(); await select(); write('Draft for response one');
+    expect(await screen.findByText('Message not sent. Our message check held it. Your draft is kept below so you can edit it and try again.')).toBeTruthy();
+    expect(screen.getByRole('textbox')).toHaveProperty('value', 'Draft for response one');
+    await select('two');
+    expect(screen.getByRole('textbox')).toHaveProperty('value', '');
+    await select('one');
+    expect(screen.getByRole('textbox')).toHaveProperty('value', '');
+    expect(screen.queryByDisplayValue('Draft for response one')).toBeNull();
+  });
+  it('never shows a kept draft to another account', async () => {
+    mocks.send.mockImplementation((_r, c) => Promise.resolve(result(c, 'refused')));
+    await mount(); await select(); write('Draft from the first account');
+    await screen.findByText('Message not sent. Please revise your message. Your draft is kept below.');
+    expect(screen.getByRole('textbox')).toHaveProperty('value', 'Draft from the first account');
+    act(() => useAuthStore.setState({ user: { id: 'buyer-2', role: 'buyer' } as User, token: 'token-2', isAuthenticated: true }));
+    // The deep link reselects the same response for the new account.
+    await screen.findByText('No messages in this conversation.');
+    expect((screen.getByRole('combobox') as HTMLSelectElement).value).toBe('one');
+    expect(screen.getByRole('textbox')).toHaveProperty('value', '');
+    expect(screen.queryByDisplayValue('Draft from the first account')).toBeNull();
   });
   it.each(['processing', 'processing_failed', 'unknown'])('keeps %s separate from sent and retains local draft only', async state => {
     mocks.send.mockImplementation((_r, c) => Promise.resolve(result(c, state)));
