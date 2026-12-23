@@ -4,7 +4,7 @@ import { readListingSource, saveListingSource, type SourceRead, type SourceConte
 import type {SampleLimits,SellerWorkspaceConnection,WorkspaceObject} from '@/api/sellerWorkspace';
 import {StartAnotherListingAction,useListingFlow} from './GuidedListingFlow';
 import { WorkspaceData } from './WorkspaceData';
-import {DraftNotLoadedError,nativeListingDraftTarget,useSellerListingDraft} from './SellerListingDraftStore';
+import {DraftNotLoadedError,nativeListingDraftTarget,SampleSourceChangedError,useSellerListingDraft,type SampleSourceBinding} from './SellerListingDraftStore';
 import {createStandardSelection,type LicenseSelection} from '@/api/listingLicenses';
 import axios from 'axios';
 import {authorityCode} from '@/lib/vectoraizHandoff';
@@ -22,7 +22,7 @@ export default function SavedWorkspaceData({connections, enabled,sampleLimits,li
   const [reloading,setReloading]=useState(false);
   const [retry, setRetry] = useState(0);
   const [saving, setSaving] = useState(false);
-  const {draft,available,loaded,error:draftError,reload:reloadDraft,retry:retryDraft,requestLoad,sampleCapability,sampleIndices,selectionSavePending,saveLicenseSelection,saveSamples,beginSelectionSave,finishSelectionSave,setVisibleSampleIndices}=useSellerListingDraft();
+  const {draft,available,loaded,error:draftError,reload:reloadDraft,retry:retryDraft,requestLoad,sampleCapability,sampleIndices,selectionSavePending,selectionSaveFailed,saveLicenseSelection,saveSamples,beginSelectionSave,finishSelectionSave,setVisibleSampleIndices}=useSellerListingDraft();
   const [licenseSelection,setLicenseSelection]=useState<LicenseSelection>(()=>draft?.content.license_selection??createStandardSelection());
   const [licenseReady,setLicenseReady]=useState(false);
   const [licenseSaving,setLicenseSaving]=useState(false);
@@ -67,11 +67,32 @@ export default function SavedWorkspaceData({connections, enabled,sampleLimits,li
   }, [retry,flow?.source,flow?.sourceCurrentDraftId,flow?.sourceLoaded,draft?.draft_id]);
   const sourceDraftChanged=flow?flow.sourceDraftChanged:!loading&&available&&loaded&&sourceDraftId===(draft?.draft_id??null)&&currentDraftId.current!==(draft?.draft_id??null);
   const sourceReady=flow?flow.sourceLoaded:!loading&&sourceDraftId===(draft?.draft_id??null);
+  const savedSource=flow?flow.source:source;
+  const sampleSource:SampleSourceBinding|undefined=savedSource?.connection_current?{
+    draftId:draft?.draft_id??null,
+    async check(draftId){
+      const current=await readListingSource(draftId).catch(failure=>{
+        // The source GET returns 404 when the draft lineage is unavailable.
+        if(axios.isAxiosError(failure)&&failure.response?.status===404)
+          throw new SampleSourceChangedError();
+        throw failure;
+      });
+      if(current.current_draft_id!==draftId||!current.source?.connection_current||
+        current.source.version!==savedSource.version||
+        current.source.content.connection_id!==savedSource.content.connection_id||
+        current.source.content.connection_version!==savedSource.content.connection_version||
+        current.source.content.version_mode!==savedSource.content.version_mode)throw new SampleSourceChangedError();
+    },
+  }:undefined;
   async function reloadCurrentSource(){
     // Reload adopts the saved draft and samples; it never writes a sample decision.
     observedVersion.current=null;
     setReloading(true);setDraftChanged(true);pending.current=null;
-    try{if(flow)await flow.reloadSource();else{setLoading(true);await reloadDraft();setRetry(n=>n+1);}setDraftChanged(false);}
+    try{
+      if(flow)await flow.reloadSource();else{setLoading(true);await reloadDraft();setRetry(n=>n+1);}
+      if(sampleCapability&&selectionSaveFailed){beginSelectionSave();finishSelectionSave(true);}
+      setDraftChanged(false);
+    }
     catch{setDraftChanged(true);}
     finally{setReloading(false);}
   }
@@ -119,10 +140,11 @@ export default function SavedWorkspaceData({connections, enabled,sampleLimits,li
   if(flow&&!flow.sourceLoaded&&!(draftBlocked&&draftError))return <p role="status">{flow.sourceError||'Loading your saved file selection…'}</p>;
   if (failed) return <div role="alert" className="rounded-xl border border-red-200 p-5 text-sm text-red-800">Your saved file selection could not be loaded.<button className="ml-3 underline" onClick={() => setRetry(value => value + 1)}>Try loading again</button></div>;
   if (!sourceReady&&!flow) return <>{saveNotice&&<p role="alert">{saveNotice}</p>}<p role="status" className="p-5 text-sm text-gray-600">Loading your saved file selection…</p></>;
-  return <>{saveNotice&&<p role="alert" className="text-sm text-red-800">{saveNotice}</p>}{draftBlocked&&(<div role={draftError?'alert':'status'}>{draftError?'Your saved draft could not be loaded. Retry before saving files.':'Loading your saved draft…'}{draftError&&<button type="button" onClick={retryDraft}>Try loading draft again</button>}</div>)}{(licenseReady||!draftBlocked)&&<fieldset hidden={draftBlocked} disabled={draftBlocked} className="min-w-0 border-0 p-0"><WorkspaceData key={draft?.draft_id??'empty'} connections={connections} enabled={enabled} savedSource={flow?flow.source:source} onSaveSelection={save} saving={saving}
-    draftId={nativeListingDraftTarget(draft)} sampleFilesAvailable={sampleCapability&&loaded} initialSampleIndices={sampleIndices} onSaveSampleSelection={saveSamples} onVisibleSampleSelectionChange={setVisibleSampleIndices} sampleLimits={sampleLimits}
+  return <>{saveNotice&&<p role="alert" className="text-sm text-red-800">{saveNotice}</p>}{draftBlocked&&(<div role={draftError?'alert':'status'}>{draftError?'Your saved draft could not be loaded. Retry before saving files.':'Loading your saved draft…'}{draftError&&<button type="button" onClick={retryDraft}>Try loading draft again</button>}</div>)}{(licenseReady||!draftBlocked)&&<fieldset hidden={draftBlocked} disabled={draftBlocked} className="min-w-0 border-0 p-0"><WorkspaceData key={draft?.draft_id??'empty'} connections={connections} enabled={enabled} savedSource={savedSource} onSaveSelection={save} saving={saving}
+    draftId={nativeListingDraftTarget(draft)} sampleSource={sampleSource} onReloadSampleDraft={()=>void reloadCurrentSource()}
+    sampleFilesAvailable={sampleCapability&&loaded} initialSampleIndices={sampleIndices} onSaveSampleSelection={saveSamples} onVisibleSampleSelectionChange={setVisibleSampleIndices} sampleLimits={sampleLimits}
     licenseSelection={listingLicensesEnabled?licenseSelection:undefined} onLicenseSelectionChange={listingLicensesEnabled?value=>{licenseChanged.current=true;setLicenseSelection(value);setLicenseSaveMessage('');}:undefined} licenseSaving={licenseSaving} licenseSaveMessage={licenseSaveMessage}
-    licenseDraftAvailable={available} licenseDraftLoaded={loaded&&licenseReady} licenseDraftError={draftError} onRetryLicenseDraft={retryDraft} licenseSelectionSaved={draft?.content.license_selection}
+    licenseDraftAvailable={available} licenseDraftLoaded={loaded&&licenseReady} licenseDraftError={draftError} onRetryLicenseDraft={retryDraft} licenseSelectionSaved={draft?.content.license_selection??undefined}
     onSaveLicenseSelection={listingLicensesEnabled?async()=>{setLicenseSaving(true);setLicenseSaveMessage('');try{
       if(!loaded)throw new DraftNotLoadedError();
       await saveLicenseSelection(licenseSelection);

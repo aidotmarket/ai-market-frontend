@@ -9,6 +9,7 @@ import { advanceAuthSessionOwner, authSessionOwner } from '@/lib/auth-session-ow
 import { MAX_CHECKPOINT_BYTES, openCheckpoint, type CheckpointOptions } from '@/lib/continuity/checkpoint';
 import { beginListingSellerLogin, completeListingSellerAuth, stageListingSellerDraft } from '@/lib/continuity/listing-seller-draft';
 import { ListingContinuity, type ListingAdmission } from '@/lib/continuity/listing';
+import { LISTING_TURN_TIMEOUT_MS } from '@/lib/continuity/listing-admission-http';
 import { anonymousAllAIResources } from '@/lib/i18n/anonymous-allai';
 import { useAuthStore } from '@/store/auth';
 import { ListingInquiry } from '@/app/listings/[slug]/CurrentSampleFiles';
@@ -56,6 +57,20 @@ function fixture(accountId: string | null = null) {
   return { admission, restore, snapshot, grant, authorization, storage, streamQuestion, slot: 'ai-market:continuity:flow' };
 }
 
+function qualifiedFixture(accountId: string | null = null) {
+  const f = fixture(accountId);
+  const clock = vi.fn<NonNullable<ListingAdmission['qualifiedClock']>>(deadline => Date.now() >= deadline ? 'expired' : 'active');
+  const missPostCommit = () => {
+    f.storage.setItem.mockImplementationOnce((name, value) => {
+      sessionStorage.setItem(name, value);
+      clock.mockReturnValueOnce('uncertain');
+    });
+  };
+  const timing = { qualifiedClock: clock, qualifiedSampleRemaining: () => 60_000 };
+  const admission = { ...f.admission, ...timing };
+  return { ...f, clock, admission, missPostCommit, restore: () => ({ ...f.restore(), ...timing }) };
+}
+
 function widget(admission: ListingAdmission | null | undefined, listingId = 'listing-a', listingSlug = 'alpha') {
   return (
     <ListingContinuity.Provider value={admission}>
@@ -93,6 +108,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   sessionStorage.clear();
   auth(null);
+  window.history.replaceState(null, '', '/listings/alpha');
   vi.stubGlobal('fetch', vi.fn(() => { throw new Error('Unexpected network request'); }));
 });
 
@@ -103,6 +119,315 @@ afterEach(() => {
   expect(conversations.replyToConversation).not.toHaveBeenCalled();
   expect(fetch).not.toHaveBeenCalled();
   vi.unstubAllGlobals();
+});
+
+describe('qualified mounted Listing', () => {
+  it('adopts the same seal after missed start, edit, terminal and question recovery samples', async () => {
+    const f = qualifiedFixture();
+    f.missPostCommit();
+    render(widget(f.admission));
+    f.missPostCommit();
+    edit('Sealed question');
+    expect(question()).toBe('Sealed question');
+    const reply = stream();
+    f.streamQuestion.mockResolvedValueOnce({ body: reply.body });
+    ask();
+    f.missPostCommit();
+    await act(async () => reply.event('safe_failure', { outcome: 'retrieval_unavailable' }));
+    expect(f.snapshot().turns[0].result).toEqual({ kind: 'fallback', outcome: 'retrieval_unavailable' });
+    expect(screen.queryByRole('button', { name: 'Retry saving result' })).toBeNull();
+    f.missPostCommit();
+    fireEvent.click(screen.getByRole('button', { name: 'Use this question' }));
+    expect(question()).toBe('Sealed question');
+    expect(f.snapshot().draft.question).toBe(question());
+    expect(f.streamQuestion).toHaveBeenCalledTimes(1);
+  });
+
+  it('adopts a committed begin-turn as interrupted without dispatch and reconciles an interrupt write', async () => {
+    const f = qualifiedFixture();
+    render(widget(f.admission));
+    edit('Question before dispatch');
+    f.missPostCommit();
+    ask();
+    expect(f.streamQuestion).not.toHaveBeenCalled();
+    expect(f.snapshot().turns[0].result.kind).toBe('interrupted');
+    expect(screen.getByRole('button', { name: 'Use this question' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Use this question' }));
+    f.streamQuestion.mockResolvedValueOnce({ interrupted: true });
+    ask();
+    f.missPostCommit();
+    await settle();
+    expect(f.snapshot().turns.at(-1)?.result.kind).toBe('interrupted');
+    expect(screen.queryByRole('button', { name: 'Retry saving result' })).toBeNull();
+    expect(f.streamQuestion).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([false, true])('binds the exact anonymous seal with post-bind clock loss persistent=%s', persistent => {
+    const f = qualifiedFixture();
+    const view = render(widget(f.admission));
+    edit('Draft at handoff');
+    act(() => auth('buyer-a'));
+    f.authorization.mockReturnValue({ ...f.grant, accountId: 'buyer-a', sessionGeneration: 'bound' });
+    if (persistent) {
+      f.storage.setItem.mockImplementationOnce((name, value) => {
+        sessionStorage.setItem(name, value);
+        f.clock.mockReturnValue('uncertain');
+      });
+    } else f.missPostCommit();
+    view.rerender(widget(f.restore()));
+    expect(question()).toBe(persistent ? '' : 'Draft at handoff');
+    expect(f.snapshot()).toMatchObject({ accountId: 'buyer-a', revision: 2, draft: { question: 'Draft at handoff' } });
+    expect(f.streamQuestion).not.toHaveBeenCalled();
+    if (persistent) {
+      f.clock.mockReturnValue('active');
+      fireEvent.focus(window);
+      expect(question()).toBe('');
+      view.rerender(widget(f.restore()));
+      expect(question()).toBe('Draft at handoff');
+    }
+    act(() => auth('buyer-b'));
+    f.authorization.mockReturnValue({ ...f.grant, accountId: 'buyer-b', sessionGeneration: 'other' });
+    view.rerender(widget(f.restore()));
+    expect(question()).toBe('');
+  });
+
+  it('withholds on clock loss, regains the sealed draft, and never regains active access after expiry', () => {
+    const f = qualifiedFixture();
+    render(widget(f.admission));
+    edit('Copy across clock observations');
+    const seal = sessionStorage.getItem(f.slot);
+    f.clock.mockReturnValue('uncertain');
+    fireEvent.focus(window);
+    expect(question()).toBe('');
+    expect(sessionStorage.getItem(f.slot)).toBe(seal);
+    f.clock.mockReturnValue('active');
+    fireEvent.focus(window);
+    expect(question()).toBe('Copy across clock observations');
+    f.clock.mockReturnValue('expired');
+    fireEvent.focus(window);
+    expect(question()).toBe('Copy across clock observations');
+    expect(sessionStorage.getItem(f.slot)).toBeNull();
+    f.clock.mockReturnValue('active');
+    fireEvent.focus(window);
+    expect(question()).toBe('');
+    expect(screen.queryByRole('button', { name: 'Ask allAI' })).toBeNull();
+    f.clock.mockReturnValue('expired');
+    fireEvent.focus(window);
+    expect(question()).toBe('Copy across clock observations');
+    f.authorization.mockReturnValue({ status: 'revoked' });
+    fireEvent.focus(window);
+    expect(question()).toBe('');
+  });
+
+  it.each(['route', 'account', 'admission'] as const)('drops a copy-only draft when the %s changes', boundary => {
+    const f = qualifiedFixture();
+    const view = render(widget(f.admission));
+    edit('Only the original live widget can copy');
+    f.clock.mockReturnValue('expired');
+    fireEvent.focus(window);
+    expect(question()).toBe('Only the original live widget can copy');
+    if (boundary === 'route') {
+      window.history.replaceState(null, '', '/listings/elsewhere');
+      fireEvent.popState(window);
+      window.history.replaceState(null, '', '/listings/alpha');
+    } else if (boundary === 'account') {
+      act(() => auth('other-account'));
+      act(() => auth(null));
+    } else {
+      view.rerender(widget(f.restore()));
+    }
+    fireEvent.focus(window);
+    expect(question()).toBe('');
+    expect(screen.queryByRole('button', { name: 'Ask allAI' })).toBeNull();
+    expect(sessionStorage.getItem(f.slot)).toBeNull();
+  });
+
+  it('aborts a seller request at cutoff and keeps delivery uncertainty beside neutral copy text', async () => {
+    auth('buyer-a');
+    const f = qualifiedFixture('buyer-a');
+    let acknowledge!: (value: { id: string }) => void;
+    conversations.createInquiry.mockReturnValueOnce(new Promise(resolve => { acknowledge = resolve; }));
+    render(widget(f.admission));
+    edit('Question dispatched to seller');
+    fireEvent.click(screen.getByRole('button', { name: anonymousAllAIResources('en').listingRecovery.sendSeller }));
+    const signal = conversations.createInquiry.mock.calls[0][3] as AbortSignal;
+    f.clock.mockReturnValue('expired');
+    fireEvent.focus(window);
+    expect(signal.aborted).toBe(true);
+    expect(question()).toBe('Question dispatched to seller');
+    expect(screen.getByText(anonymousAllAIResources('en').listingRecovery.qaEndedWithDraft)).toBeTruthy();
+    expect(screen.getByText(anonymousAllAIResources('en').listingRecovery.sellerUnconfirmed)).toBeTruthy();
+    // The only action is copying the customer's own visible text; nothing that sends, retries or links away.
+    expect(screen.getAllByRole('button').map(button => button.textContent))
+      .toEqual([anonymousAllAIResources('en').listingRecovery.copyOwnQuestion]);
+    expect(screen.queryByRole('link')).toBeNull();
+    await act(async () => acknowledge({ id: 'late-inquiry' }));
+    expect(question()).toBe('Question dispatched to seller');
+    expect(screen.getByText(anonymousAllAIResources('en').listingRecovery.sellerUnconfirmed)).toBeTruthy();
+    expect(screen.queryByText(anonymousAllAIResources('en').listingRecovery.sellerSent)).toBeNull();
+    expect(sessionStorage.getItem(f.slot)).toBeNull();
+    expect(conversations.createInquiry).toHaveBeenCalledTimes(1);
+  });
+
+  it('adopts the draft clear after a confirmed seller send despite a missed post-commit sample', async () => {
+    auth('buyer-a');
+    const f = qualifiedFixture('buyer-a');
+    conversations.createInquiry.mockResolvedValueOnce({ id: 'confirmed-inquiry' });
+    render(widget(f.admission));
+    edit('Question sent to seller');
+    f.missPostCommit();
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: anonymousAllAIResources('en').listingRecovery.sendSeller })));
+    expect(question()).toBe('');
+    expect(f.snapshot().draft.question).toBe('');
+    expect(screen.getByText(anonymousAllAIResources('en').listingRecovery.sellerSent)).toBeTruthy();
+  });
+
+  it.each(['draft', 'recovered turn'] as const)('handles a current %s acknowledgement whose first clock read is expired', async source => {
+    auth('buyer-a');
+    const f = qualifiedFixture('buyer-a');
+    const exact = 'Confirmed question at cutoff';
+    let acknowledge!: (value: { id: string }) => void;
+    conversations.createInquiry.mockReturnValueOnce(new Promise(resolve => { acknowledge = resolve; }));
+    render(widget(f.admission));
+    edit(exact);
+    if (source === 'recovered turn') {
+      f.streamQuestion.mockResolvedValueOnce({ outcome: 'retrieval_unavailable' });
+      ask();
+      await settle();
+      const turn = within(screen.getByRole('listitem'));
+      fireEvent.click(turn.getByRole('button', { name: 'Use this question' }));
+      fireEvent.click(turn.getByRole('button', { name: 'Send to seller' }));
+    } else {
+      fireEvent.click(screen.getByRole('button', { name: anonymousAllAIResources('en').listingRecovery.sendSeller }));
+    }
+    expect(conversations.createInquiry).toHaveBeenCalledExactlyOnceWith('listing-a', exact, true, expect.any(AbortSignal));
+    const signal = conversations.createInquiry.mock.calls[0][3] as AbortSignal;
+    f.storage.setItem.mockClear();
+    f.clock.mockClear().mockReturnValue('expired');
+    await act(async () => acknowledge({ id: 'confirmed-at-cutoff' }));
+    expect(f.clock.mock.results[0]?.value).toBe('expired');
+    expect(signal.aborted).toBe(false);
+    expect(question()).toBe('');
+    expect(screen.queryByText(anonymousAllAIResources('en').listingRecovery.qaEndedWithDraft)).toBeNull();
+    expect(screen.queryByText(anonymousAllAIResources('en').listingRecovery.sellerUnconfirmed)).toBeNull();
+    expect(screen.queryByText(anonymousAllAIResources('en').listingRecovery.sellerSent)).toBeNull();
+    expect(f.storage.setItem).not.toHaveBeenCalled();
+    expect(sessionStorage.getItem(f.slot)).toBeNull();
+  });
+
+  it('says the session ended with nothing to copy when no unsent question is left at expiry', async () => {
+    auth('buyer-a');
+    const f = qualifiedFixture('buyer-a');
+    render(widget(f.admission));
+    expect(question()).toBe('');
+    f.clock.mockReturnValue('expired');
+    fireEvent.focus(window);
+    expect(question()).toBe('');
+    expect(screen.getByText(anonymousAllAIResources('en').listingRecovery.qaEnded)).toBeTruthy();
+    expect(screen.queryByText(anonymousAllAIResources('en').listingRecovery.qaEndedWithDraft)).toBeNull();
+    expect(screen.queryByRole('button')).toBeNull();
+  });
+
+  it('keeps a newer revision of the same question when acknowledgement first observes expiry', async () => {
+    auth('buyer-a');
+    const f = qualifiedFixture('buyer-a');
+    const exact = 'Question edited again while pending';
+    let acknowledge!: (value: { id: string }) => void;
+    conversations.createInquiry.mockReturnValueOnce(new Promise(resolve => { acknowledge = resolve; }));
+    render(widget(f.admission));
+    edit(exact);
+    f.streamQuestion.mockResolvedValueOnce({ outcome: 'retrieval_unavailable' });
+    ask();
+    await settle();
+    const turn = within(screen.getByRole('listitem'));
+    fireEvent.click(turn.getByRole('button', { name: 'Use this question' }));
+    fireEvent.click(turn.getByRole('button', { name: 'Send to seller' }));
+    edit('An intervening edit');
+    edit(exact);
+    f.storage.setItem.mockClear();
+    f.clock.mockReturnValue('expired');
+    await act(async () => acknowledge({ id: 'confirmed-at-cutoff' }));
+    expect(question()).toBe(exact);
+    expect(screen.getByText(anonymousAllAIResources('en').listingRecovery.qaEndedWithDraft)).toBeTruthy();
+    expect(screen.queryByText(anonymousAllAIResources('en').listingRecovery.sellerUnconfirmed)).toBeNull();
+    expect(screen.queryByText(anonymousAllAIResources('en').listingRecovery.sellerSent)).toBeNull();
+    expect(f.storage.setItem).not.toHaveBeenCalled();
+  });
+
+  it('ignores a stale acknowledgement after the reader is replaced', async () => {
+    auth('buyer-a');
+    const f = qualifiedFixture('buyer-a');
+    const exact = 'Draft kept by the replacement reader';
+    let acknowledge!: (value: { id: string }) => void;
+    conversations.createInquiry.mockReturnValueOnce(new Promise(resolve => { acknowledge = resolve; }));
+    const view = render(widget(f.admission));
+    edit(exact);
+    fireEvent.click(screen.getByRole('button', { name: anonymousAllAIResources('en').listingRecovery.sendSeller }));
+    view.rerender(widget(f.restore()));
+    expect((conversations.createInquiry.mock.calls[0][3] as AbortSignal).aborted).toBe(true);
+    const seal = sessionStorage.getItem(f.slot);
+    f.clock.mockClear();
+    await act(async () => acknowledge({ id: 'stale-inquiry' }));
+    expect(f.clock).not.toHaveBeenCalled();
+    expect(sessionStorage.getItem(f.slot)).toBe(seal);
+    expect(screen.queryByText(anonymousAllAIResources('en').listingRecovery.sellerSent)).toBeNull();
+    f.clock.mockReturnValue('expired');
+    fireEvent.focus(window);
+    expect(question()).toBe(exact);
+    expect(screen.getByText(anonymousAllAIResources('en').listingRecovery.qaEndedWithDraft)).toBeTruthy();
+  });
+
+  it.each([
+    { outcome: 'failed', newerDraft: '' },
+    { outcome: 'failed', newerDraft: 'Independent edit during the send' },
+    { outcome: 'fallback', newerDraft: '' },
+    { outcome: 'fallback', newerDraft: 'Independent edit during the send' },
+  ] as const)('handles acknowledgement and expiry for a recovered $outcome turn with newer draft "$newerDraft"', async ({ outcome, newerDraft }) => {
+    auth('buyer-a');
+    const f = qualifiedFixture('buyer-a');
+    const exact = 'An eligible recovered seller question';
+    if (outcome === 'failed') f.streamQuestion.mockRejectedValueOnce(new Error('Transport failed'));
+    else f.streamQuestion.mockResolvedValueOnce({ outcome: 'retrieval_unavailable' });
+    let acknowledge!: (value: { id: string }) => void;
+    conversations.createInquiry.mockReturnValueOnce(new Promise(resolve => { acknowledge = resolve; }));
+    render(widget(f.admission));
+    edit(exact);
+    ask();
+    await settle();
+    expect(f.snapshot().turns[0].result.kind).toBe(outcome);
+
+    const turn = screen.getByRole('listitem');
+    fireEvent.click(within(turn).getByRole('button', { name: 'Use this question' }));
+    expect(question()).toBe(exact);
+    fireEvent.click(within(turn).getByRole('button', { name: 'Send to seller' }));
+    expect(conversations.createInquiry).toHaveBeenCalledExactlyOnceWith('listing-a', exact, true, expect.any(AbortSignal));
+    if (newerDraft) edit(newerDraft);
+    await act(async () => acknowledge({ id: 'acknowledged-recovered-question' }));
+    expect(question()).toBe(newerDraft);
+    expect(screen.getByText(anonymousAllAIResources('en').listingRecovery.sellerSent)).toBeTruthy();
+
+    f.clock.mockReturnValue('expired');
+    fireEvent.focus(window);
+    expect(question()).toBe(newerDraft);
+    expect(Boolean(screen.queryByText(anonymousAllAIResources('en').listingRecovery.qaEndedWithDraft))).toBe(Boolean(newerDraft));
+    expect(screen.queryByRole('list')).toBeNull();
+    // Own text visible: exactly one copy action. No text: exactly the link to the listing's public details.
+    expect(screen.queryAllByRole('button').map(button => button.textContent))
+      .toEqual(newerDraft ? [anonymousAllAIResources('en').listingRecovery.copyOwnQuestion] : []);
+    expect(screen.queryAllByRole('link').map(link => link.getAttribute('href'))).toEqual(newerDraft ? [] : ['#listing-details']);
+    expect(sessionStorage.getItem(f.slot)).toBeNull();
+    expect(conversations.createInquiry).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not expose the legacy clock draft at expiry', () => {
+    vi.useFakeTimers();
+    const f = fixture();
+    render(widget(f.admission));
+    edit('Legacy sealed draft');
+    act(() => vi.advanceTimersByTime(60_000));
+    expect(question()).toBe('');
+    expect(screen.queryByText(anonymousAllAIResources('en').listingRecovery.qaEndedWithDraft)).toBeNull();
+  });
 });
 
 describe('admitted listing Q&A through InquiryWidget', () => {
@@ -489,7 +814,7 @@ describe('admitted listing Q&A through InquiryWidget', () => {
 
   it('rechecks shortened expiry even if the operation that observes it cannot seal', async () => {
     vi.useFakeTimers();
-    const f = fixture();
+    const f = qualifiedFixture();
     render(widget(f.admission));
     const s = stream();
     f.streamQuestion.mockResolvedValueOnce({ body: s.body });
@@ -800,6 +1125,29 @@ it('shows recoverable 401 feedback and waits for another explicit sealed seller 
   await settle();
   expect(conversations.createInquiry).toHaveBeenCalledTimes(2);
   expect(screen.getByRole('link', { name: 'View full conversation' })).toBeTruthy();
+});
+
+it('preserves a partial ticket privacy marker when a non-managed turn times out', async () => {
+  vi.useFakeTimers();
+  const f = fixture();
+  const reply = stream(false);
+  f.streamQuestion.mockResolvedValueOnce({ body: reply.body });
+  const view = render(widget(f.admission));
+  const exact = 'A private question interrupted by timeout';
+  edit(exact);
+  ask();
+  await act(async () => reply.chunk('event: ticket_status_car'));
+  await act(async () => vi.advanceTimersByTimeAsync(LISTING_TURN_TIMEOUT_MS));
+  expect(f.streamQuestion.mock.calls[0][2].aborted).toBe(true);
+  expect(reply.cancel).toHaveBeenCalledOnce();
+  expect(f.snapshot().turns[0]).toMatchObject({ question: exact, privateReply: true, result: { kind: 'interrupted' } });
+  expect(screen.queryByRole('button', { name: 'Ask the seller' })).toBeNull();
+  view.unmount();
+  render(widget(f.restore()));
+  fireEvent.click(screen.getByRole('button', { name: 'Use this question' }));
+  expect(question()).toBe(exact);
+  expect(screen.queryByRole('button', { name: 'Ask the seller' })).toBeNull();
+  expect(conversations.createInquiry).not.toHaveBeenCalled();
 });
 
 it.each(['EOF', 'replacement', 'correction'] as const)('preserves sealed ticket privacy through %s and restore', async ending => {

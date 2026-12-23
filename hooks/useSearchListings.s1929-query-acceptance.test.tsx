@@ -3,7 +3,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, cleanup, renderHook, waitFor } from '@testing-library/react';
 import type { ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { MarketplaceListingCard } from '@/components/search/MarketplaceListingCard';
 import wire from '@/tests/fixtures/s1922-backend-wire.json';
 import { useSearchListings } from './useSearchListings';
@@ -11,8 +11,13 @@ import { useSearchListings } from './useSearchListings';
 const api = vi.hoisted(() => ({ listListings: vi.fn(), searchListings: vi.fn() }));
 vi.mock('@/api/listings', () => api);
 
+beforeEach(() => {
+  vi.stubEnv('NEXT_PUBLIC_CATALOG_CURATION_V2', 'false');
+});
+
 afterEach(() => {
   cleanup();
+  vi.unstubAllEnvs();
   vi.useRealTimers();
   vi.resetAllMocks();
 });

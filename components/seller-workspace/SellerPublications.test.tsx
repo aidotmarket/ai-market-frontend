@@ -36,11 +36,13 @@ it('opens sharing by marketplace listing ID only for published, listed rows', as
   render(<SellerPublications active enabled />);
 
   const [published, paused, draft, hidden] = await screen.findAllByRole('listitem');
-  expect(within(paused).queryByRole('button', {name:'Share'})).toBeNull();
-  expect(within(draft).queryByRole('button', {name:'Share'})).toBeNull();
-  expect(within(hidden).queryByRole('button', {name:'Share'})).toBeNull();
+  expect(within(paused).queryByRole('button', {name:'More channels / Edit caption'})).toBeNull();
+  expect(within(draft).queryByRole('button', {name:'More channels / Edit caption'})).toBeNull();
+  expect(within(hidden).queryByRole('button', {name:'More channels / Edit caption'})).toBeNull();
+  expect(within(paused).queryByRole('button', {name:'Share on X'})).toBeNull();
+  expect(within(published).getByRole('button', {name:'Share on LinkedIn'})).toBeTruthy();
   expect(fetchListingShare).not.toHaveBeenCalled();
-  fireEvent.click(within(published).getByRole('button', {name:'Share'}));
+  fireEvent.click(within(published).getByRole('button', {name:'More channels / Edit caption'}));
 
   expect(await within(published).findByRole('button', {name:'Share kit'})).toBeTruthy();
   expect(fetchListingShare).toHaveBeenCalledExactlyOnceWith(publishedListing.listing_id, undefined);
@@ -51,12 +53,12 @@ it('keeps sharing unavailable across a Workspace refresh with one request', asyn
   vi.mocked(fetchListingShare).mockResolvedValue({...shareResponse, promote:null});
 
   render(<SellerPublications active enabled />);
-  fireEvent.click(await screen.findByRole('button', {name:'Share'}));
+  fireEvent.click(await screen.findByRole('button', {name:'More channels / Edit caption'}));
 
   const unavailable = await screen.findByText("Sharing isn't available yet.");
   fireEvent.click(screen.getByRole('button', {name:'Refresh listings'}));
   expect(await screen.findByText("Sharing isn't available yet.")).not.toBe(unavailable);
-  expect(screen.queryByRole('button', {name:'Share'})).toBeNull();
+  expect(screen.queryByRole('button', {name:'More channels / Edit caption'})).toBeNull();
   expect(fetchListingShare).toHaveBeenCalledTimes(1);
 });
 
@@ -66,7 +68,7 @@ it('removes open sharing controls when the seller pauses a listing', async () =>
   vi.mocked(fetchListingShare).mockResolvedValue(shareResponse);
 
   render(<SellerPublications active enabled />);
-  fireEvent.click(await screen.findByRole('button', {name:'Share'}));
+  fireEvent.click(await screen.findByRole('button', {name:'More channels / Edit caption'}));
   await screen.findByRole('heading', {name:'Promote your listing'});
 
   fireEvent.click(screen.getByRole('button', {name:'Pause new sales'}));

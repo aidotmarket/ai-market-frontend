@@ -171,6 +171,7 @@ it.each(['1.0','1.1'])('verifies and links the backend standard/covenant version
  expect(fingerprints.open).toBe(false);
  fireEvent.click(fingerprint);
  expect(fingerprints.open).toBe(true);
+ expect(within(fingerprints).getByText('These are the values of our licence records. They are different from the checksum of a downloaded file.')).toBeTruthy();
  expect(within(fingerprints).getByText(hash)).toBeTruthy();
  expect(within(fingerprints).getByText(covenantHash)).toBeTruthy();
  expect(fetched).toHaveBeenCalledWith(`/licenses/marketplace-listing/${version}?download=1`,expect.anything());
