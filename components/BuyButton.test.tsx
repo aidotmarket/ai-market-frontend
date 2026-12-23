@@ -16,6 +16,9 @@ import { hashLicenseComponentBytes } from './ListingLicenseDisclosure';
 import { checkoutReplayKey } from '@/lib/checkout-replay';
 import {sha256} from '@/lib/customLicenseVerification';
 import { readFileSync } from 'node:fs';
+import {AI_USE_MODE_EVALUATION_ONLY, LICENSE_HASHES_1_0, LICENSE_HASHES_EVALUATION_ONLY} from '@/lib/licenseStock';
+import {covenantText as covenantFixtures, riderEvaluationText, standardEvaluationText} from '@/tests/fixtures/i1-licence-vectors';
+import { syntheticHeldAgreement } from '@/tests/fixtures/held-checkout-agreement';
 
 const listingsApi = vi.hoisted(() => ({ getListingOwnership: vi.fn() }));
 vi.mock('@/api/listings', () => listingsApi);
@@ -50,6 +53,20 @@ const verifiedLicense = {
   sha256: 'f91f4e012a318e5e709e8fe0b830b903bf8fbc05f17beab7bba2bb329af104e8',
   covenant_sha256: '2d900715ffc29f256a556f44b3ecf2e0efa01916e4a467d8add9a3ff124ea17e',
 };
+
+const evaluationLicensePath = '/licenses/standard/1.1/ai-evaluation-only';
+const evaluationLicense = {
+  ...structuredLicense, version: '1.1', params: {ai_training: false, ai_use_mode: AI_USE_MODE_EVALUATION_ONLY},
+  covenant_code: 'marketplace-listing', covenant_sha256: LICENSE_HASHES_1_0.covenant,
+  sha256: LICENSE_HASHES_EVALUATION_ONLY.standard_1_1, full_text_url: evaluationLicensePath, download_url: `${evaluationLicensePath}?download=1`,
+};
+
+function evaluationDocumentResponse(url: string) {
+  const standard = url === evaluationLicense.download_url;
+  const text = standard ? standardEvaluationText : covenantFixtures['1.0'];
+  const digest = standard ? evaluationLicense.sha256 : evaluationLicense.covenant_sha256;
+  return new Response(text, {headers: {'Content-Type': 'text/plain', 'X-License-Sha256': digest}});
+}
 
 function documentResponse(text: string) {
   const bytes = new TextEncoder().encode(text);
@@ -333,6 +350,70 @@ describe('BuyButton licence acceptance', () => {
     expect((screen.getByRole('checkbox', {name:'Confirm licence authority'}) as HTMLInputElement).disabled).toBe(true);
     expect((screen.getByRole('button', {name:'Accept and continue to payment'}) as HTMLButtonElement).disabled).toBe(true);
     expect(createCheckout).not.toHaveBeenCalled();
+  });
+
+  it('reverifies evaluation-only terms on a version change before letting the buyer accept again', async () => {
+    const license = evaluationLicense;
+    let available = true;
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url === license.download_url && !available) return new Response(null, {status: 404});
+      return evaluationDocumentResponse(url);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const ui = (versionId: string) => <ToastProvider><BuyButton listingId="listing-1" slug="listing" price={20}
+      pricingType="one_time" licenseDetails={license} versionId={versionId} /></ToastProvider>;
+    const view = await renderBuyer(ui('first'));
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([license.download_url, '/licenses/marketplace-listing/1.0?download=1']);
+    await screen.findByText('Verified licence');
+    completeAcceptanceForm();
+    const button = () => screen.getByRole<HTMLButtonElement>('button', {name: 'Accept and continue to payment'});
+    expect(button().disabled).toBe(false);
+    available = false;
+    view.rerender(ui('second'));
+    expect(button().disabled).toBe(true);
+    await screen.findByText('We couldn’t verify the licence.');
+    expect(fetchMock.mock.calls.filter(([url]) => url === license.download_url)).toHaveLength(2);
+    fireEvent.click(button());
+    expect(createCheckout).not.toHaveBeenCalled();
+  });
+
+  it('shows both Custom qualifications while the buyer accepts verified evaluation-only terms', async () => {
+    const listingId = '33333333-3333-4333-8333-333333333333';
+    const bytes = new TextEncoder().encode('Fixed-configuration evaluation is permitted. Affiliate and contractor access is prohibited.\n');
+    const source_sha256 = await sha256(bytes);
+    const params = {...evaluationLicense.params, source_sha256};
+    const path = `/api/v1/listings/${listingId}/license-document`;
+    const licence = {
+      ...evaluationLicense, code: 'custom' as const, version: '1', params,
+      summary: ['You may share the dataset with all affiliates and contractors.'],
+      sha256: await hashLicenseComponentBytes(bytes, {kind: 'license', code: 'custom', version: '1', params}),
+      rider_sha256: LICENSE_HASHES_EVALUATION_ONLY.rider_1_0,
+      full_text_url: path, download_url: `${path}?download=1`,
+    };
+    vi.stubGlobal('URL', class extends URL {
+      static createObjectURL = vi.fn(() => 'blob:verified-licence');
+      static revokeObjectURL = vi.fn();
+    });
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => url.includes('ai-training-rider')
+      ? new Response(riderEvaluationText, {headers: {'Content-Type': 'text/plain', 'X-License-Sha256': licence.rider_sha256}})
+      : evaluationDocumentResponse(url)));
+    const get = vi.spyOn(api, 'get').mockResolvedValueOnce({status: 200, data: bytes.buffer, headers: {
+      'content-type': 'text/plain; charset=utf-8', 'x-content-type-options': 'nosniff', 'cache-control': 'private, no-store',
+      'content-disposition': `attachment; filename="listing-${listingId}-licence.txt"`,
+      'x-license-source-sha256': source_sha256, 'x-license-sha256': licence.sha256,
+    }});
+    try {
+      await renderBuyer(<ToastProvider><BuyButton listingId={listingId} slug="listing" price={20}
+        pricingType="one_time" licenseDetails={licence} /></ToastProvider>);
+      await screen.findByText('Verified licence');
+      expect(screen.getByText("The seller's own licence and the Marketplace Listing Covenant also apply. More restrictive use terms control.")).toBeTruthy();
+      expect(screen.getByText(/seller's own licence must also expressly authorise access by any affiliates and contractors/)).toBeTruthy();
+      expect(screen.queryByText(licence.summary[0])).toBeNull();
+      completeAcceptanceForm();
+      expect(screen.getByRole<HTMLButtonElement>('button', {name: 'Accept and continue to payment'}).disabled).toBe(false);
+    } finally {
+      get.mockRestore();
+    }
   });
 
   it('starts authority unchecked and shows the exact acceptance fields under flag-on data', async () => {
@@ -812,6 +893,166 @@ describe('connector checkout handoff and domain purchase', () => {
     return result;
   }
 
+  it.each(['true', 'false'])('held agreement is separate and unchecked with checkout domain flag %s', async flag => {
+    vi.stubEnv('NEXT_PUBLIC_CHECKOUT_DOMAIN_SERVICE_ENABLED', flag);
+    const agreement = syntheticHeldAgreement();
+    vi.mocked(createCheckout).mockRejectedValueOnce(error(422, { code: 'HELD_AGREEMENT_REQUIRED', agreement }))
+      .mockResolvedValueOnce({ checkout_url: 'https://checkout.stripe.com/c/pay/synthetic' } as never);
+    const view = await accept();
+    const checkbox = await screen.findByRole<HTMLInputElement>('checkbox', { name: agreement.checkbox });
+    const button = screen.getByRole<HTMLButtonElement>('button', { name: 'Accept and continue to payment' });
+    expect(view.container.querySelector('.whitespace-pre-wrap')?.textContent).toBe(agreement.text);
+    expect(view.container.querySelector('img[src="/fixture"]')).toBeNull();
+    expect(checkbox.checked).toBe(false);
+    expect(button.disabled).toBe(true);
+    expect(vi.mocked(createCheckout).mock.calls[0][2]).not.toHaveProperty('held_agreement_accepted');
+    fireEvent.click(checkbox);
+    view.rerender(<ToastProvider><BuyButton {...props} /></ToastProvider>);
+    expect(checkbox.checked).toBe(true);
+    expect(createCheckout).toHaveBeenCalledOnce();
+    expect(button.disabled).toBe(false);
+    fireEvent.click(button);
+    await waitFor(() => expect(createCheckout).toHaveBeenCalledTimes(2));
+    const [listing, version, acceptance, options] = vi.mocked(createCheckout).mock.calls[1];
+    expect([listing, version]).toEqual([props.listingId, undefined]);
+    expect(acceptance).toEqual({ ...vi.mocked(createCheckout).mock.calls[0][2],
+      held_agreement_version: agreement.version, held_agreement_sha256: agreement.sha256, held_agreement_accepted: true });
+    if (flag === 'true') expect(options).not.toEqual(vi.mocked(createCheckout).mock.calls[0][3]);
+    else expect(options).toBeUndefined();
+  });
+
+  it.each(['true', 'false'])('requires fresh held assent after any signer identity edit with checkout domain flag %s', async flag => {
+    vi.stubEnv('NEXT_PUBLIC_CHECKOUT_DOMAIN_SERVICE_ENABLED', flag);
+    const agreement = syntheticHeldAgreement();
+    vi.mocked(createCheckout).mockRejectedValueOnce(error(422, { code: 'HELD_AGREEMENT_REQUIRED', agreement }))
+      .mockResolvedValueOnce({ checkout_url: 'https://checkout.stripe.com/c/pay/synthetic' } as never);
+    await accept();
+    const consent = await screen.findByRole<HTMLInputElement>('checkbox', { name: agreement.checkbox });
+    const authority = screen.getByRole<HTMLInputElement>('checkbox', { name: 'Confirm licence authority' });
+    const submit = screen.getByRole<HTMLButtonElement>('button', { name: 'Accept and continue to payment' });
+    fireEvent.click(consent);
+    for (const [label, value] of [['Typed full name', 'Bea Buyer'], ['Signer title', 'Treasurer'],
+      ['Business legal name', 'New Buyer Ltd'], ['Country', 'FR']]) {
+      expect(submit.disabled).toBe(false);
+      fireEvent.change(screen.getByLabelText(label), { target: { value } });
+      expect(consent.checked).toBe(false);
+      expect(authority.checked).toBe(false);
+      fireEvent.click(authority);
+      expect(submit.disabled).toBe(true);
+      fireEvent.click(submit);
+      expect(createCheckout).toHaveBeenCalledOnce();
+      fireEvent.click(consent);
+    }
+    fireEvent.click(submit);
+    await waitFor(() => expect(createCheckout).toHaveBeenCalledTimes(2));
+    expect(vi.mocked(createCheckout).mock.calls[1][2]).toMatchObject({ typed_name: 'Bea Buyer', signer_title: 'Treasurer',
+      business_legal_name: 'New Buyer Ltd', jurisdiction: 'FR', held_agreement_accepted: true });
+  });
+
+  it.each(['true', 'false'])('stale agreement does not start payment with checkout domain flag %s', async flag => {
+    vi.stubEnv('NEXT_PUBLIC_CHECKOUT_DOMAIN_SERVICE_ENABLED', flag);
+    const old = syntheticHeldAgreement();
+    const latest = { ...old, checkbox: 'I accept the updated synthetic wording.' };
+    vi.mocked(createCheckout).mockRejectedValueOnce(error(422, { code: 'HELD_AGREEMENT_REQUIRED', agreement: old }))
+      .mockRejectedValueOnce(error(409, { code: 'HELD_AGREEMENT_STALE', agreement: latest }));
+    await accept();
+    fireEvent.click(await screen.findByRole('checkbox', { name: old.checkbox }));
+    fireEvent.click(screen.getByRole('button', { name: 'Accept and continue to payment' }));
+    const checkbox = await screen.findByRole<HTMLInputElement>('checkbox', { name: latest.checkbox });
+    expect(checkbox.checked).toBe(false);
+    const button = screen.getByRole<HTMLButtonElement>('button', { name: 'Accept and continue to payment' });
+    expect(button.disabled).toBe(true);
+    fireEvent.click(button);
+    expect(createCheckout).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole('button', { name: 'Retry checkout' })).toBeNull();
+    expect(sessionStorage.getItem(checkoutReplayKey('buyer-1', props.listingId))).toBeNull();
+    expect(window.location.pathname).toBe('/');
+  });
+
+  it.each([
+    [422, { code: 'HELD_AGREEMENT_REQUIRED', agreement: { ...syntheticHeldAgreement(), text: 'wrong bytes' } }],
+    [409, { code: 'HELD_AGREEMENT_STALE' }],
+  ])('blocks a malformed or bare held conflict through reload (HTTP %s)', async (status, detail) => {
+    vi.mocked(createCheckout).mockRejectedValueOnce(error(status, detail));
+    const view = await accept();
+    const retry = await screen.findByRole<HTMLButtonElement>('button', { name: 'Retry checkout' });
+    expect(retry.disabled).toBe(true);
+    fireEvent.click(retry);
+    view.unmount();
+    await renderBuyer(<ToastProvider><BuyButton {...props} /></ToastProvider>);
+    const restored = await screen.findByRole<HTMLButtonElement>('button', { name: 'Retry checkout' });
+    expect(restored.disabled).toBe(true);
+    expect(screen.queryByRole('checkbox')).toBeNull();
+    fireEvent.click(restored);
+    expect(createCheckout).toHaveBeenCalledOnce();
+  });
+
+  it('restores a held direct retry with the exact request and original ID after reload', async () => {
+    const agreement = syntheticHeldAgreement();
+    vi.mocked(createCheckout).mockRejectedValueOnce(error(422, { code: 'HELD_AGREEMENT_REQUIRED', agreement }))
+      .mockRejectedValue(new AxiosError('synthetic lost response', 'ERR_NETWORK'));
+    const view = await accept();
+    fireEvent.click(await screen.findByRole('checkbox', { name: agreement.checkbox }));
+    fireEvent.click(screen.getByRole('button', { name: 'Accept and continue to payment' }));
+    await screen.findByRole('button', { name: 'Retry checkout' });
+    const accepted = vi.mocked(createCheckout).mock.calls[1];
+    const saved = sessionStorage.getItem(checkoutReplayKey('buyer-1', props.listingId))!;
+    expect(saved).not.toContain(agreement.text);
+    expect(saved).not.toContain(agreement.checkbox);
+    view.unmount();
+    await renderBuyer(<ToastProvider><BuyButton {...props} /></ToastProvider>);
+    const retry = await screen.findByRole('button', { name: 'Retry checkout' });
+    expect(createCheckout).toHaveBeenCalledTimes(2);
+    fireEvent.click(retry);
+    await waitFor(() => expect(createCheckout).toHaveBeenCalledTimes(3));
+    expect(vi.mocked(createCheckout).mock.calls[2]).toEqual(accepted);
+  });
+
+  it('requires fresh held consent after the selected listing version changes', async () => {
+    const agreement = syntheticHeldAgreement();
+    vi.mocked(createCheckout).mockRejectedValue(error(422, { code: 'HELD_AGREEMENT_REQUIRED', agreement }));
+    const ui = (versionId: string) => <ToastProvider><BuyButton {...props} versionId={versionId} /></ToastProvider>;
+    const view = await renderBuyer(ui('first'));
+    await waitFor(() => expect((screen.getByRole('checkbox', { name: 'Confirm licence authority' }) as HTMLInputElement).disabled).toBe(false));
+    completeAcceptanceForm();
+    const purchase = () => fireEvent.click(screen.getByRole('button', { name: 'Accept and continue to payment' }));
+    purchase();
+    fireEvent.click(await screen.findByRole('checkbox', { name: agreement.checkbox }));
+    view.rerender(ui('second'));
+    expect(screen.queryByRole('checkbox', { name: agreement.checkbox })).toBeNull();
+    purchase();
+    const latest = await screen.findByRole('checkbox', { name: agreement.checkbox }) as HTMLInputElement;
+    expect(latest.checked).toBe(false);
+    expect(vi.mocked(createCheckout).mock.calls[1][1]).toBe('second');
+    expect(vi.mocked(createCheckout).mock.calls[1][2]).not.toHaveProperty('held_agreement_accepted');
+  });
+
+  it('blocks another legacy held POST after losing the response', async () => {
+    vi.stubEnv('NEXT_PUBLIC_CHECKOUT_DOMAIN_SERVICE_ENABLED', 'false');
+    const agreement = syntheticHeldAgreement();
+    vi.mocked(createCheckout).mockRejectedValueOnce(error(422, { code: 'HELD_AGREEMENT_REQUIRED', agreement }))
+      .mockRejectedValueOnce(new AxiosError('synthetic lost response', 'ERR_NETWORK'));
+    await accept();
+    fireEvent.click(await screen.findByRole('checkbox', { name: agreement.checkbox }));
+    fireEvent.click(screen.getByRole('button', { name: 'Accept and continue to payment' }));
+    expect((await screen.findByRole('link', { name: 'View purchases' })).getAttribute('href')).toBe('/dashboard/orders');
+    const purchase = screen.getByRole('button', { name: 'Accept and continue to payment' }) as HTMLButtonElement;
+    expect(purchase.disabled).toBe(true);
+    fireEvent.click(purchase);
+    expect(createCheckout).toHaveBeenCalledTimes(2);
+    expect(sessionStorage.getItem(checkoutReplayKey('buyer-1', props.listingId))).toBeNull();
+  });
+
+  it('keeps the paid ordinary seller request and price unchanged', async () => {
+    vi.mocked(createCheckout).mockResolvedValueOnce({ checkout_url: 'https://checkout.stripe.com/c/pay/ordinary' } as never);
+    await accept();
+    await waitFor(() => expect(createCheckout).toHaveBeenCalledOnce());
+    const acceptance = vi.mocked(createCheckout).mock.calls[0][2];
+    expect(acceptance).not.toHaveProperty('held_agreement_accepted');
+    expect(acceptance).not.toHaveProperty('price');
+    expect(screen.getAllByRole('checkbox')).toHaveLength(1);
+  });
+
   it.each([true, false])('submits a purchase directly for an enrolled company user (handoff %s)', async handoff => {
     useAuthStore.setState({ user: { id: 'buyer-1', sso_enforced: true, totp_enabled: true } as never });
     vi.mocked(createCheckout).mockRejectedValue(error(503, 'CHECKOUT_PROCESSING'));
@@ -924,6 +1165,46 @@ describe('connector checkout handoff and domain purchase', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Retry checkout' }));
     await waitFor(() => expect(sessionStorage.getItem(key)).toBeNull());
     expect((screen.getByRole('button', { name: 'Retry checkout' }) as HTMLButtonElement).disabled).toBe(true);
+  });
+  it('blocks a saved evaluation-only replay after the current binding becomes malformed', async () => {
+    const context = {handoffToken};
+    const ui = (licenseDetails: typeof evaluationLicense | null | undefined, recoveryOnly = false) => (
+      <ToastProvider><BuyButton {...props} licenseDetails={licenseDetails} checkoutContext={context} recoveryOnly={recoveryOnly}
+        disabledReason={licenseDetails === null ? 'The current licence could not be verified.' : undefined} /></ToastProvider>
+    );
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => evaluationDocumentResponse(url)));
+    vi.mocked(createCheckout).mockRejectedValue(new AxiosError('request lost before reservation', 'ERR_NETWORK'));
+    const original = await renderBuyer(ui(evaluationLicense));
+    await screen.findByText('Verified licence');
+    completeAcceptanceForm();
+    fireEvent.click(screen.getByRole('button', {name: 'Accept and continue to payment'}));
+    await screen.findByRole('button', {name: 'Retry checkout'});
+    const first = vi.mocked(createCheckout).mock.calls[0];
+    expect(sessionStorage.getItem(checkoutReplayKey('buyer-1', props.listingId, undefined, handoffToken))).not.toBeNull();
+    original.unmount();
+
+    const retry = () => screen.getByRole<HTMLButtonElement>('button', {name: 'Retry checkout'});
+    const view = await renderBuyer(ui(null));
+    expect(retry().disabled).toBe(true);
+    fireEvent.click(retry());
+    view.rerender(ui(undefined));
+    expect(retry().disabled).toBe(true);
+    fireEvent.click(retry());
+    expect(createCheckout).toHaveBeenCalledOnce();
+
+    view.rerender(ui(evaluationLicense));
+    await screen.findByText('Verified licence');
+    expect(retry().disabled).toBe(false);
+    fireEvent.click(retry());
+    await waitFor(() => expect(createCheckout).toHaveBeenCalledTimes(2));
+    expect(vi.mocked(createCheckout).mock.calls[1]).toEqual(first);
+
+    // The consumed handoff screen can recover a server-confirmed reservation without a listing binding.
+    view.rerender(ui(undefined, true));
+    expect(retry().disabled).toBe(false);
+    fireEvent.click(retry());
+    await waitFor(() => expect(createCheckout).toHaveBeenCalledTimes(3));
+    expect(vi.mocked(createCheckout).mock.calls[2]).toEqual(first);
   });
   it.each([error(502, undefined), new Error('Connection closed')])('keeps an unconfirmed transport outcome retryable: %s', async failure => {
     vi.mocked(createCheckout).mockRejectedValue(failure);

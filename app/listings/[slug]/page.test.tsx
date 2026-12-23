@@ -19,6 +19,7 @@ import { headers } from 'next/headers';
 import { NextRequest, type NextFetchEvent } from 'next/server';
 import {middleware} from '@/middleware';
 import {LISTING_DATA_HEADER} from '@/lib/listing-http-status';
+import { LISTING_DETAILS_ID } from '@/lib/listing-details-anchor';
 
 vi.mock('next/headers', () => ({ headers: vi.fn(async () => new Headers()) }));
 vi.mock('next/font/local', () => ({ default: () => ({ className: 'font' }) }));
@@ -42,7 +43,8 @@ const resolveListingUUID = vi.fn();
 const renderRequestCache = new AsyncLocalStorage<Map<() => unknown, unknown>>();
 const buyButtonProps = vi.hoisted(() => vi.fn());
 const usdcRequestProps = vi.hoisted(() => vi.fn());
-const inquiry = vi.hoisted(() => ({showLink: false}));
+const enterpriseRequestProps = vi.hoisted(() => vi.fn());
+const inquiry = vi.hoisted(() => ({showLink: false, showEmptyStateLinks: false}));
 const composition = vi.hoisted(() => ({
   enabled: false,
   atAGlanceProps: vi.fn(),
@@ -107,14 +109,34 @@ vi.mock('@/components/BuyButton', () => ({
   },
 }));
 
-vi.mock('@/components/InquiryWidget', () => ({
-  default: ({sampleHref}: {sampleHref?: string}) => <div><h3>Ask a Question</h3>{inquiry.showLink && sampleHref && <a href={sampleHref}>View sample</a>}</div>,
-}));
+vi.mock('@/components/InquiryWidget', async () => {
+  // The real links the ended or unavailable Q&A state offers when there is no text to copy.
+  const {ListingDetailsLink, PublicListingLinks} = await import('@/components/ListingSellerQuestion');
+  const {anonymousAllAIResources} = await import('@/lib/i18n/anonymous-allai');
+  return {
+    default: ({sampleHref, schemaHref, documentationHref}: {sampleHref?: string; schemaHref?: '#listing-schema' | '#listing-key-fields';
+      documentationHref?: '#technical-documentation' | '#listing-documentation'}) => <div><h3>Ask a Question</h3>
+      {inquiry.showLink && sampleHref && <a href={sampleHref}>View sample</a>}
+      {inquiry.showEmptyStateLinks && <div data-qa-empty-state-links="">
+        <ListingDetailsLink copy={anonymousAllAIResources('en').listingRecovery} />
+        <PublicListingLinks copy={anonymousAllAIResources('en').listingRecovery} {...{schemaHref, documentationHref}}
+          sampleHref={sampleHref as '#listing-sample-files' | '#listing-sample-preview' | undefined} />
+      </div>}
+    </div>,
+  };
+});
 
 vi.mock('@/components/UsdcLargePurchaseRequest', () => ({
   default: (props: Record<string, unknown>) => {
     usdcRequestProps(props);
     return null;
+  },
+}));
+
+vi.mock('@/components/EnterpriseSettlementRequest', () => ({
+  default: (props: Record<string, unknown>) => {
+    enterpriseRequestProps(props);
+    return <button type="button">Request Enterprise Wire / Escrow.com</button>;
   },
 }));
 
@@ -269,6 +291,21 @@ describe('listing description metadata', () => {
         zh: `https://ai.market/listings/${listing.slug}?lang=zh`,
       },
     });
+  });
+
+  it('wires listing.share_card_url into openGraph.images and twitter.images with /og/home.png fallback (J7-02)', async () => {
+    const cardUrl = 'https://ai.market/l/abc123/card.png?v=deadbeef';
+    const withCard = makeListing({ share_card_url: cardUrl });
+    fetchPublicListing.mockResolvedValueOnce(await Response.json(withCard).json());
+    const metaWithCard = await generateMetadata({ params: Promise.resolve({ slug: withCard.slug }) });
+    expect(metaWithCard.openGraph?.images).toEqual([{ url: cardUrl, width: 1200, height: 630, alt: withCard.title }]);
+    expect(metaWithCard.twitter?.images).toEqual([cardUrl]);
+
+    const withoutCard = makeListing({ share_card_url: null });
+    fetchPublicListing.mockResolvedValueOnce(await Response.json(withoutCard).json());
+    const metaFallback = await generateMetadata({ params: Promise.resolve({ slug: withoutCard.slug }) });
+    expect(metaFallback.openGraph?.images).toEqual([{ url: '/og/home.png', width: 1200, height: 630, alt: withoutCard.title }]);
+    expect(metaFallback.twitter?.images).toEqual(['/og/home.png']);
   });
 });
 
@@ -827,6 +864,21 @@ describe('ListingDetailPage Dataset JSON-LD', () => {
     const html = await renderPage(makeListing({ noindex: true }));
 
     expect(extractJsonLdScripts(html)).toHaveLength(0);
+  });
+
+  it('offers visitor sharing only on discoverable listings, outside the purchase panel', async () => {
+    const shareButton = /<button type="button" aria-expanded="false"[^>]*>(?:(?!<\/button>).)*Share<\/button>/;
+    const listed = await renderPage(makeListing());
+    expect(listed.match(new RegExp(shareButton, 'g'))).toHaveLength(1);
+    const doc = new DOMParser().parseFromString(listed, 'text/html');
+    const share = [...doc.querySelectorAll('button')].find((button) => button.textContent === 'Share');
+    // In the title stats row of the listing details, not in the purchase or inquiry column.
+    expect(share?.closest(`[id="${LISTING_DETAILS_ID}"]`)).toBeTruthy();
+    expect(share?.parentElement?.parentElement?.textContent).toContain('0 inquiries');
+    // Unlisted and paused workspace listings are noindex and are not offered for sharing.
+    const unlisted = await renderPage(makeListing({ noindex: true }));
+    expect(unlisted).not.toMatch(shareButton);
+    expect(unlisted).toContain('Published Jun 1, 2026');
   });
 
   it('calls notFound and emits no script when the listing is missing', async () => {
@@ -1477,6 +1529,22 @@ it.each([undefined,null,'<script>bad</script>'])('renders escaped pre-wrap buyer
   expect(description?.querySelector('script, strong')).toBeNull();
 });
 
+it('renders all normalized listing detail tags in a wrapping row of single-line pills', async () => {
+  fetchPublicListing.mockReset(); fetchListingVersions.mockReset();
+  const longTag = 'Glucose outcomes for Type 2 diabetes in a long-term virtual cohort';
+  const tags = [` GLP-1\r\nsemaglutide; Diabetes   Mellitus,${longTag}\n`, 'diabetes mellitus', 'Follow-up'];
+  const buyer = document.createElement('div');
+  buyer.innerHTML = await renderPage(makeListing({ tags }));
+  const pills = [...buyer.querySelectorAll<HTMLSpanElement>('span.truncate[title]')];
+  expect(pills.map(pill => pill.title)).toEqual(['GLP-1', 'semaglutide', 'Diabetes Mellitus', longTag, 'Follow-up']);
+  for (const pill of pills) {
+    expect(pill.textContent).toBe(pill.title);
+    expect([...pill.classList]).toEqual(expect.arrayContaining(['whitespace-nowrap', 'max-w-[200px]']));
+    expect(pill.parentElement?.classList.contains('flex-wrap')).toBe(true);
+  }
+  expect(buyer.querySelector('span[title$="more tags"]')).toBeNull();
+});
+
 it('renders human category labels for primary, secondary and unknown categories', async () => {
   fetchPublicListing.mockReset(); fetchListingVersions.mockReset();
   document.body.innerHTML = await renderPage(makeListing({
@@ -1543,6 +1611,15 @@ describe('USDC request placement on the public listing', () => {
     expect(buyButtonProps.mock.calls[0][0].disabledReason).toBe('This listing is currently unavailable for new purchases.');
   });
 
+  it.each([false, true])('passes an invalid structured licence through checkout with version panel=%s', async versioned => {
+    const listing = makeListing({license: {code: 'standard', params: {ai_use_mode: 'ai_evaluation_only'}} as ListingDetail['license']});
+    const versions: ListingVersion[] = versioned ? [{ version_id: 'v1', version_label: 'v1', published_at: '2026-06-01T00:00:00Z', object_count: 1, total_size_bytes: 100, status: 'active' }] : [];
+    await renderPage(listing, versions);
+    expect(buyButtonProps).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      licenseDetails: null, disabledReason: 'The current licence could not be verified.',
+    }));
+  });
+
   it('omits the request while seller terms are pending', async () => {
     await renderPage(makeListing({ license_status: 'pending_seller_terms', pricing: { price: 10000, pricing_type: 'one_time', subscription_price_monthly: null } }));
     expect(usdcRequestProps).not.toHaveBeenCalled();
@@ -1562,6 +1639,88 @@ describe('USDC request placement on the public listing', () => {
     }));
     expect(usdcRequestProps).not.toHaveBeenCalled();
     expect(buyButtonProps).not.toHaveBeenCalled();
+  });
+});
+
+describe('Enterprise Wire / Escrow.com placement beside USDC (S2199 AC7)', () => {
+  const FLAG = 'NEXT_PUBLIC_ENTERPRISE_SETTLEMENT_REQUESTS_ENABLED';
+  const LABEL = 'Request Enterprise Wire / Escrow.com';
+  const id = '11111111-1111-4111-8111-111111111111';
+  const oneTime = (price: number) => ({ price, pricing_type: 'one_time', subscription_price_monthly: null });
+  const eligible = (overrides: Record<string, unknown> = {}) => makeListing({
+    id, is_accessible_for_free: false, free: false, buyer_approval_required: false, fulfillment_type: 'file_download',
+    pricing: oneTime(10000), ...overrides,
+  } as Partial<ListingWithSamples>);
+  const activeVersion: ListingVersion = { version_id: 'v2', version_label: 'v2', published_at: '2026-07-01T00:00:00Z', object_count: 1, total_size_bytes: 100, status: 'active' };
+  const oldVersion: ListingVersion = { version_id: 'v1', version_label: 'v1', published_at: '2026-06-01T00:00:00Z', object_count: 1, total_size_bytes: 100, status: 'superseded' };
+
+  beforeEach(() => {
+    fetchPublicListing.mockReset();
+    fetchListingVersions.mockReset();
+    buyButtonProps.mockClear();
+    usdcRequestProps.mockClear();
+    enterpriseRequestProps.mockClear();
+    fetchListingAccessWindowDays.mockResolvedValue(30);
+    vi.stubEnv(FLAG, 'true');
+  });
+  afterEach(() => vi.unstubAllEnvs());
+
+  it.each([undefined, 'false', 'TRUE'])('mounts nothing with the build switch %s', async (value) => {
+    vi.stubEnv(FLAG, value);
+    const html = await renderPage(eligible());
+    expect(enterpriseRequestProps).not.toHaveBeenCalled();
+    expect(html).not.toContain(LABEL);
+    expect(usdcRequestProps).toHaveBeenCalledOnce();
+  });
+
+  it.each([false, true])('mounts one secondary control with only the listing and its canonical slug, versions=%s', async (versioned) => {
+    const listing = eligible();
+    const html = await renderPage(listing, versioned ? [activeVersion, oldVersion] : []);
+    expect(enterpriseRequestProps).toHaveBeenCalledExactlyOnceWith({ listingId: id, slug: listing.slug });
+    expect(html.split(LABEL)).toHaveLength(2);
+    // Beside the USDC placement, inside the same price card.
+    expect(usdcRequestProps).toHaveBeenCalledOnce();
+    expect(html.indexOf(LABEL)).toBeGreaterThan(html.indexOf('>Buy</button>'));
+  });
+
+  it('carries no historical version from a deep link: the server reviews the active version', async () => {
+    const listing = eligible();
+    fetchPublicListing.mockResolvedValueOnce(listing);
+    fetchListingVersions.mockResolvedValueOnce([activeVersion, oldVersion]);
+    const element = await ListingDetailPage({
+      params: Promise.resolve({ slug: listing.slug }), searchParams: Promise.resolve({ version: 'v1' }),
+    });
+    renderToStaticMarkup(element);
+    expect(buyButtonProps.mock.calls[0][0]).toMatchObject({ disabledReason: 'This version has been superseded and is shown for provenance only.' });
+    expect(enterpriseRequestProps).toHaveBeenCalledExactlyOnceWith({ listingId: id, slug: listing.slug });
+  });
+
+  it.each([
+    ['a publication hold', { purchase_hold_reason: 'listing_publication_unavailable' }],
+    ['paused Workspace sales', { purchase_hold_reason: 'workspace_sales_paused' }],
+    ['pending seller terms', { license_status: 'pending_seller_terms' }],
+    ['an unverified licence', { license: { code: 'standard', params: { ai_use_mode: 'ai_evaluation_only' } } }],
+    ['an unavailable purchase panel', { purchasable: false }],
+    ['a price below $10,000', { pricing: oneTime(9999.99) }],
+    ['a fractional-cent price', { pricing: oneTime(10000.001) }],
+    ['a subscription', { pricing: { price: 10000, pricing_type: 'subscription', subscription_price_monthly: 10000 } }],
+    ['a non-USD price', { pricing: { ...oneTime(10000), currency: 'EUR' } }],
+    ['buyer approval', { buyer_approval_required: true }],
+    ['a test listing', { is_test: true }],
+    ['a test seller', { seller_is_test: true }],
+    ['free access', { is_accessible_for_free: true }],
+    ['a covered projection', { public_fields: { price: 10000 } }],
+    ['a non-UUID listing id', { id: 'listing-1' }],
+  ])('omits the control for %s', async (_label, overrides) => {
+    await renderPage(eligible(overrides));
+    expect(enterpriseRequestProps).not.toHaveBeenCalled();
+  });
+
+  it('omits the control for synthetic harness traffic', async () => {
+    vi.mocked(headers).mockResolvedValueOnce(new Headers({ 'user-agent': 'Mozilla/5.0 ai-market-e2e-harness' }));
+    await renderPage(eligible());
+    expect(enterpriseRequestProps).not.toHaveBeenCalled();
+    expect(usdcRequestProps).toHaveBeenCalledOnce();
   });
 });
 
@@ -1730,5 +1889,80 @@ describe('S1950 approved description display', () => {
     } as ListingDetail['approved_presentation']}));
     expect(container.querySelector('img')).toBeNull();
     expect(container.querySelector('.prose')?.textContent).toBe('Visible dataset description.');
+  });
+});
+
+describe('the public listing details link offered when listing Q&A has ended or is unavailable', () => {
+  const sampleFile = {index: 0, key_basename: 'sample.csv', size: 12, state: 'available' as const,
+    url: 'https://sample.example/sample.csv'};
+  const cases = (['columns', 'none'] as const).flatMap(schema => (['technical', 'pdf', 'none'] as const).flatMap(docs =>
+    (['files', 'none'] as const).flatMap(sample => (['plain', 'approved without display HTML'] as const)
+      .map(route => ({schema, docs, sample, route})))));
+
+  beforeEach(() => {
+    inquiry.showEmptyStateLinks = true;
+    fetchPublicListing.mockReset();
+    fetchListingVersions.mockReset();
+  });
+  afterEach(() => {
+    inquiry.showEmptyStateLinks = false;
+    fetchPublicListingDocuments.mockReset().mockResolvedValue([]);
+    document.body.innerHTML = '';
+  });
+
+  it.each(cases)('always has a target on the rendered page: schema $schema, documents $docs, sample $sample, $route',
+    async ({schema, docs, sample, route}) => {
+      const {createHash} = await import('node:crypto');
+      const rendered_html = '<html><body><h1>Approved listing</h1></body></html>';
+      const approvedFiles = sample === 'files' ? [{...sampleFile, binding: 'etag_md5' as const}] : [];
+      const listing = makeListing({
+        schema_summary: schema === 'columns' ? {columns: ['region'], column_count: 1, sample_types: {region: 'string'}} : null,
+        row_count: schema === 'columns' ? 10 : null,
+        sample_files: route === 'plain' ? (sample === 'files' ? [{...sampleFile, binding: 'manifest' as const}] : []) : approvedFiles,
+        ...(route === 'approved without display HTML' && {approved_presentation: {
+          presentation_version: 'seller-listing-review-v2', rendered_html, sample_files: approvedFiles,
+          render_hash: createHash('sha256').update(rendered_html).digest('hex'),
+        }}),
+      });
+      fetchPublicListingDocuments.mockResolvedValue(docs === 'none' ? [] : [documentFixture(docs === 'pdf' ? 'data_sheet_pdf' : 'technical_markdown')]);
+      document.body.innerHTML = await renderPage(listing);
+
+      const offered = document.querySelector('[data-qa-empty-state-links]')!;
+      const links = [...offered.querySelectorAll('a')];
+      const details = within(offered as HTMLElement).getByRole('link', {name: 'Read the public listing details'});
+      expect(links[0]).toBe(details);
+      expect(details.getAttribute('href')).toBe('#listing-details');
+      // The target is always rendered, focusable for the link, and offset below the sticky site header.
+      const target = document.getElementById('listing-details')!;
+      expect(target).not.toBeNull();
+      expect(document.querySelectorAll('#listing-details')).toHaveLength(1);
+      expect(target.getAttribute('tabindex')).toBe('-1');
+      expect(target.className.split(' ')).toContain('scroll-mt-24');
+      expect(target.textContent).toContain('Published');
+      // Present even when the approved presentation hides the title heading.
+      expect(target.querySelector('h1')?.textContent).toBe(route === 'plain' ? 'Test Dataset' : undefined);
+      // Every other offered link points at a section that exists, or is hidden while its section is absent.
+      for (const link of links.slice(1)) {
+        const id = link.getAttribute('href')!.slice(1);
+        if (document.getElementById(id) === null) expect(link.className.split(' ')).toContain('hidden');
+      }
+      if (schema === 'none' && docs === 'none' && sample === 'none') {
+        expect(links.filter(link => !link.className.split(' ').includes('hidden'))).toEqual([details]);
+      }
+    });
+
+  it('moves keyboard focus to the details when the link is followed', async () => {
+    fetchPublicListingDocuments.mockResolvedValue([]);
+    document.body.innerHTML = await renderPage(makeListing({schema_summary: null, row_count: null, sample_files: []}));
+    const {ListingDetailsLink} = await import('@/components/ListingSellerQuestion');
+    const {anonymousAllAIResources} = await import('@/lib/i18n/anonymous-allai');
+    const host = document.createElement('div');
+    document.body.append(host);
+    const {getByRole, unmount} = render(<ListingDetailsLink copy={anonymousAllAIResources('en').listingRecovery} />, {container: host});
+    const link = getByRole('link', {name: 'Read the public listing details'});
+    link.focus();
+    fireEvent.click(link);
+    expect(document.activeElement).toBe(document.getElementById('listing-details'));
+    unmount();
   });
 });

@@ -241,6 +241,9 @@ export default function TermsAcceptanceForm({ context, acceptanceContext = 'buye
           label={heldSeller && context.scope === 'individual' ? 'I am authorized to accept this addendum' : 'I am authorized to bind this business'}
         />
       )}
+      {requiresAuthority && context.scope === 'organization' && !heldSeller && (
+        <p className="text-sm text-gray-600">If you can&apos;t sign for your company, ask your account administrator to open this page.</p>
+      )}
 
       <button
         type="submit"

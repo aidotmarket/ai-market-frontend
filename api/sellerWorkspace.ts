@@ -40,6 +40,7 @@ export interface SellerWorkspaceCapabilities {
   sample_amendments?: CapabilityStage | null;
   /** Present only when the backend LISTING_LICENSES_ENABLED capability is on. */
   listing_licenses?: boolean;
+  license_ai_evaluation_only?: boolean;
   providers: {
     aws: ProviderCapabilities;
     r2: ProviderCapabilities;

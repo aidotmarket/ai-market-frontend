@@ -18,6 +18,7 @@ const open: CheckoutHandoff = {
   license_sha256: 'a'.repeat(64),
   covenant_sha256: 'b'.repeat(64),
   rider_sha256: null,
+  held_agreement: null,
 };
 const ids = { order_id: 'order-one', transaction_id: 'transaction-one' };
 const reserved: CheckoutHandoff = { ...open, ...ids, status: 'consumed', checkout_status: 'reserved' };

@@ -2,11 +2,11 @@
  * @vitest-environment jsdom
  */
 import React from 'react';
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { ListingShareResponse, PromoteNetwork } from '@/api/share';
-import SellerShareControls, { type ListingShareRequests } from './SellerShareControls';
+import SellerShareControls, { quickShareUrl, type ListingShareRequests } from './SellerShareControls';
 import ShareKitModal from './ShareKitModal';
 import { promoteShare } from '@/tests/fixtures/promote';
 
@@ -75,7 +75,7 @@ describe('SellerShareControls', () => {
     fetchListingShare.mockResolvedValueOnce(share);
 
     render(<SellerShareControls listingId="listing-1" />);
-    fireEvent.click(screen.getByRole('button', { name: 'Share' }));
+    fireEvent.click(screen.getByRole('button', { name: 'More channels / Edit caption' }));
 
     expect(await screen.findByRole('button', { name: 'Copy link' })).toBeTruthy();
     expect(screen.getByAltText('Share card preview').getAttribute('src')).toBe(share.card_url);
@@ -88,7 +88,7 @@ describe('SellerShareControls', () => {
     fetchListingShare.mockResolvedValueOnce(makeShare({ short_code: 'FreshMint123' }));
 
     render(<SellerShareControls listingId="legacy-listing" />);
-    fireEvent.click(screen.getByRole('button', { name: 'Share' }));
+    fireEvent.click(screen.getByRole('button', { name: 'More channels / Edit caption' }));
 
     expect(await screen.findByText('Code: FreshMint123')).toBeTruthy();
     expect(fetchListingShare).toHaveBeenCalledWith('legacy-listing', undefined);
@@ -100,7 +100,7 @@ describe('SellerShareControls', () => {
     fetchListingShare.mockResolvedValueOnce(share);
     render(<SellerShareControls listingId="listing-1" compact />);
 
-    const toggle = screen.getByRole('button', { name: 'Share' });
+    const toggle = screen.getByRole('button', { name: 'More channels / Edit caption' });
     expect(toggle.getAttribute('aria-expanded')).toBe('false');
     expect(fetchListingShare).not.toHaveBeenCalled();
     fireEvent.click(toggle);
@@ -138,7 +138,7 @@ describe('SellerShareControls', () => {
     fetchListingShare.mockResolvedValueOnce(makeShare({ promote }));
     render(<SellerShareControls listingId="listing-1" />);
 
-    const toggle = screen.getByRole('button', { name: 'Share' });
+    const toggle = screen.getByRole('button', { name: 'More channels / Edit caption' });
     toggle.focus();
     fireEvent.click(toggle);
 
@@ -154,13 +154,13 @@ describe('SellerShareControls', () => {
     fetchListingShare.mockReturnValueOnce(new Promise<ListingShareResponse>(resolve => { resolveShare = resolve; }));
     render(<React.StrictMode><SellerShareControls listingId="listing-1" /></React.StrictMode>);
 
-    fireEvent.click(screen.getByRole('button', { name: 'Share' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Hide share' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Share' }));
+    fireEvent.click(screen.getByRole('button', { name: 'More channels / Edit caption' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Hide channels' }));
+    fireEvent.click(screen.getByRole('button', { name: 'More channels / Edit caption' }));
     resolveShare(makeShare());
     await screen.findByRole('heading', { name: 'Promote your listing' });
-    fireEvent.click(screen.getByRole('button', { name: 'Hide share' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Share' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Hide channels' }));
+    fireEvent.click(screen.getByRole('button', { name: 'More channels / Edit caption' }));
     expect(fetchListingShare).toHaveBeenCalledTimes(1);
   });
 
@@ -170,12 +170,12 @@ describe('SellerShareControls', () => {
     vi.mocked(navigator.clipboard.writeText).mockRejectedValueOnce(new Error('denied'));
     render(<SellerShareControls listingId="listing-1" />);
 
-    fireEvent.click(screen.getByRole('button', { name: 'Share' }));
+    fireEvent.click(screen.getByRole('button', { name: 'More channels / Edit caption' }));
     const linkedIn = await screen.findByRole('link', { name: 'LinkedIn' });
     linkedIn.addEventListener('click', (event) => event.preventDefault(), { once: true });
     fireEvent.click(linkedIn);
     expect(await screen.findByText('Copy this caption to paste into LinkedIn.')).toBeTruthy();
-    expect(within(screen.getByRole('status')).getByText(share.promote!.copy_text)).toBeTruthy();
+    expect(screen.getByText(share.promote!.copy_text).closest('[role="status"]')).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Share kit' })).toBeTruthy();
   });
 
@@ -213,7 +213,7 @@ describe('SellerShareControls', () => {
     const shareRequests: ListingShareRequests = new Map();
     const controls = <SellerShareControls listingId="listing-1" locale="en_US" shareRequests={shareRequests} />;
     const { unmount } = render(controls);
-    fireEvent.click(screen.getByRole('button', { name: 'Share' }));
+    fireEvent.click(screen.getByRole('button', { name: 'More channels / Edit caption' }));
     await screen.findByRole('button', { name: 'Regenerate' });
 
     fireEvent.click(screen.getByRole('button', { name: 'Regenerate' }));
@@ -260,7 +260,7 @@ describe('SellerShareControls', () => {
 
     unmount();
     render(controls);
-    fireEvent.click(screen.getByRole('button', { name: 'Share' }));
+    fireEvent.click(screen.getByRole('button', { name: 'More channels / Edit caption' }));
     await expectPromote(saved);
     expect(fetchListingShare).toHaveBeenCalledTimes(3);
   });
@@ -276,7 +276,7 @@ describe('SellerShareControls', () => {
     updateListingShareCaption.mockResolvedValueOnce({ status: 'accepted', caption });
 
     render(<SellerShareControls listingId="listing-1" />);
-    fireEvent.click(screen.getByRole('button', { name: 'Share' }));
+    fireEvent.click(screen.getByRole('button', { name: 'More channels / Edit caption' }));
     await screen.findByDisplayValue('Deutscher Text');
     expect(fetchListingShare).toHaveBeenCalledWith('listing-1', undefined);
     fireEvent.change(screen.getByLabelText('Caption'), { target: { value: 'Bearbeiteter Text' } });
@@ -309,7 +309,7 @@ describe('SellerShareControls', () => {
     });
 
     render(<SellerShareControls listingId="listing-1" />);
-    fireEvent.click(screen.getByRole('button', { name: 'Share' }));
+    fireEvent.click(screen.getByRole('button', { name: 'More channels / Edit caption' }));
     await screen.findByDisplayValue('Deutscher Text');
     expect(fetchListingShare).toHaveBeenCalledWith('listing-1', undefined);
     fireEvent.click(screen.getByRole('button', { name: 'Regenerate' }));
@@ -341,7 +341,7 @@ describe('SellerShareControls', () => {
       .mockResolvedValueOnce({ status: 'accepted', caption: selected });
 
     render(<SellerShareControls listingId="listing-1" locale={locale} />);
-    fireEvent.click(screen.getByRole('button', { name: 'Share' }));
+    fireEvent.click(screen.getByRole('button', { name: 'More channels / Edit caption' }));
     await screen.findByDisplayValue('Loaded caption');
     expect(fetchListingShare).toHaveBeenCalledWith('listing-1', locale);
     fireEvent.click(screen.getByRole('button', { name: 'Regenerate' }));
@@ -374,7 +374,7 @@ describe('SellerShareControls', () => {
     });
 
     render(<SellerShareControls listingId="listing-1" />);
-    fireEvent.click(screen.getByRole('button', { name: 'Share' }));
+    fireEvent.click(screen.getByRole('button', { name: 'More channels / Edit caption' }));
     await screen.findByDisplayValue(share.caption!.caption_text);
     fireEvent.click(screen.getByRole('button', { name: 'Regenerate' }));
 
@@ -390,7 +390,7 @@ describe('SellerShareControls', () => {
     fetchListingShare.mockResolvedValueOnce(share);
 
     render(<SellerShareControls listingId="listing-1" />);
-    fireEvent.click(screen.getByRole('button', { name: 'Share' }));
+    fireEvent.click(screen.getByRole('button', { name: 'More channels / Edit caption' }));
     fireEvent.click(await screen.findByRole('button', { name: 'Native share' }));
 
     await waitFor(() => {
@@ -403,7 +403,7 @@ describe('SellerShareControls', () => {
     const shareRequests: ListingShareRequests = new Map();
     const controls = <SellerShareControls listingId="listing-1" shareRequests={shareRequests} />;
     const { unmount } = render(controls);
-    fireEvent.click(screen.getByRole('button', { name: 'Share' }));
+    fireEvent.click(screen.getByRole('button', { name: 'More channels / Edit caption' }));
 
     expect((await screen.findByRole('alert')).textContent).toContain('We could not load your sharing options just now.');
     expect(screen.queryByRole('button', { name: 'Copy link' })).toBeNull();
@@ -414,7 +414,7 @@ describe('SellerShareControls', () => {
       unmount();
       render(controls);
       expect(fetchListingShare).toHaveBeenCalledTimes(1);
-      fireEvent.click(screen.getByRole('button', { name: 'Share' }));
+      fireEvent.click(screen.getByRole('button', { name: 'More channels / Edit caption' }));
     }
     expect(await screen.findByRole('button', { name: 'Copy link' })).toBeTruthy();
     expect(screen.queryByRole('alert')).toBeNull();
@@ -437,7 +437,7 @@ describe('SellerShareControls', () => {
       }),
     );
     render(<SellerShareControls listingId="listing-1" />);
-    fireEvent.click(screen.getByRole('button', { name: 'Share' }));
+    fireEvent.click(screen.getByRole('button', { name: 'More channels / Edit caption' }));
     let x = await screen.findByRole('link', { name: 'X' });
     if (mode === 'share kit') {
       fireEvent.click(screen.getByRole('button', { name: 'Share kit' }));
@@ -481,14 +481,387 @@ describe('SellerShareControls', () => {
     const refreshed = makeRefreshedShare('Fresh title', 'Fresh text');
     fetchListingShare.mockResolvedValueOnce(share).mockResolvedValueOnce(refreshed);
     render(<SellerShareControls listingId="listing-1" />);
-    fireEvent.click(screen.getByRole('button', { name: 'Share' }));
+    fireEvent.click(screen.getByRole('button', { name: 'More channels / Edit caption' }));
     await screen.findByRole('link', { name: 'X' });
-    fireEvent.click(screen.getByRole('button', { name: 'Hide share' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Hide channels' }));
     now.mockReturnValue(4000);
     expect(fetchListingShare).toHaveBeenCalledTimes(1);
-    fireEvent.click(screen.getByRole('button', { name: 'Share' }));
+    fireEvent.click(screen.getByRole('button', { name: 'More channels / Edit caption' }));
     await waitFor(() => expect(screen.getByRole('link', { name: 'X' }).getAttribute('href')).toBe(refreshed.promote!.links.x!.compose_url));
     expect(fetchListingShare).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('SellerShareControls 1-click X & LinkedIn', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  beforeEach(() => {
+    fetchListingShare.mockReset();
+    updateListingShareCaption.mockReset();
+    Object.assign(navigator, {
+      clipboard: { writeText: vi.fn().mockResolvedValue(undefined) },
+      share: undefined,
+    });
+  });
+
+  function fakeTab() {
+    const composer = { href: '', rel: '', click: vi.fn(), remove: vi.fn() };
+    const body = { appendChild: vi.fn() };
+    const tab = { opener: window, closed: false, document: { createElement: () => composer, body }, close: vi.fn() };
+    return { composer, body, tab };
+  }
+
+  // Warm the payload the way "More channels" always has, then close the panel again.
+  async function warm() {
+    fireEvent.click(screen.getByRole('button', { name: 'More channels / Edit caption' }));
+    await screen.findByRole('heading', { name: 'Promote your listing' });
+    fireEvent.click(screen.getByRole('button', { name: 'Hide channels' }));
+  }
+
+  // The fixture's caption differs from the server-cleaned copy_text the buttons must use.
+  function shareWithUncleanCaption() {
+    const share = makeShare({ caption: { ...makeShare().caption!, caption_text: 'Mail jo@example.com for a discount' } });
+    expect(share.caption!.caption_text).not.toBe(share.promote!.copy_text);
+    return share;
+  }
+
+  it('renders Share on X, Share on LinkedIn and More channels without fetching or nesting', () => {
+    render(<SellerShareControls listingId="listing-1" compact />);
+    expect(screen.getByRole('button', { name: 'Share on X' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Share on LinkedIn' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'More channels / Edit caption' }).getAttribute('aria-expanded')).toBe('false');
+    expect(screen.queryByRole('button', { name: 'Share kit' })).toBeNull();
+    expect(fetchListingShare).not.toHaveBeenCalled();
+  });
+
+  it('does not request the share data on hover, focus or pointer down, only on click', () => {
+    render(<SellerShareControls listingId="listing-1" compact />);
+    for (const name of ['Share on X', 'Share on LinkedIn', 'More channels / Edit caption']) {
+      const button = screen.getByRole('button', { name });
+      fireEvent.pointerEnter(button);
+      fireEvent.focus(button);
+      fireEvent.pointerDown(button);
+    }
+    expect(fetchListingShare).not.toHaveBeenCalled();
+  });
+
+  it('loads the share data when the controls appear if asked to, once under StrictMode', async () => {
+    fetchListingShare.mockResolvedValue(makeShare());
+    const open = vi.spyOn(window, 'open').mockReturnValue(null);
+    render(<React.StrictMode><SellerShareControls listingId="listing-1" compact prefetch /></React.StrictMode>);
+    await waitFor(() => expect(fetchListingShare).toHaveBeenCalledTimes(1));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    fireEvent.click(screen.getByRole('button', { name: 'Share on LinkedIn' }));
+    // Warm: the composer opens directly, with no reserved blank tab.
+    expect(open).toHaveBeenCalledTimes(1);
+    expect(open).toHaveBeenCalledWith(makeShare().promote!.links.li!.compose_url, '_blank', 'noopener,noreferrer');
+    expect(fetchListingShare).toHaveBeenCalledTimes(1);
+  });
+
+  it('opens the attributed X composer in one click after a cold fetch, without copying', async () => {
+    const share = makeShare();
+    fetchListingShare.mockResolvedValueOnce(share);
+    const { composer, body, tab } = fakeTab();
+    const open = vi.spyOn(window, 'open').mockReturnValue(tab as unknown as Window);
+    render(<SellerShareControls listingId="listing-1" compact />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Share on X' }));
+    expect(open).toHaveBeenCalledWith('about:blank', '_blank');
+    expect(tab.opener).toBeNull();
+    await waitFor(() => expect(composer.click).toHaveBeenCalledTimes(1));
+    expect(composer.href).toBe(share.promote!.links.x!.compose_url);
+    expect(composer.rel).toBe('noopener noreferrer');
+    expect(body.appendChild).toHaveBeenCalledWith(composer);
+    expect(composer.remove).toHaveBeenCalledTimes(1);
+    expect(navigator.clipboard.writeText).not.toHaveBeenCalled();
+    expect(fetchListingShare).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects non-https promote composer URLs and falls back to safe https intent URLs', async () => {
+    const base = makeShare();
+    const poisoned = makeShare({
+      promote: {
+        ...base.promote!,
+        links: {
+          ...base.promote!.links,
+          x: { ...base.promote!.links.x!, compose_url: 'javascript:alert(1)', prefilled: false },
+          li: { ...base.promote!.links.li!, compose_url: 'data:text/html,evil' },
+        },
+      },
+    });
+    fetchListingShare.mockResolvedValueOnce(poisoned);
+    const { composer, tab } = fakeTab();
+    vi.spyOn(window, 'open').mockReturnValue(tab as unknown as Window);
+    render(<SellerShareControls listingId="listing-1" compact />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Share on X' }));
+    await waitFor(() => expect(composer.click).toHaveBeenCalledTimes(1));
+    // The fallback composer still carries the tracked X link.
+    expect(composer.href).toBe(
+      `https://x.com/intent/post?url=${encodeURIComponent(base.promote!.links.x!.share_url)}&text=${encodeURIComponent(base.promote!.copy_text)}`,
+    );
+    expect(await screen.findByText('Copy this caption to paste into your X post.')).toBeTruthy();
+    expect(navigator.clipboard.writeText).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Copy caption' }));
+    expect(await screen.findByText('Caption copied — paste into your X post')).toBeTruthy();
+  });
+
+  it('copies the server-cleaned copy_text, not the raw caption, and opens LinkedIn when the payload is warm', async () => {
+    const share = shareWithUncleanCaption();
+    fetchListingShare.mockResolvedValueOnce(share);
+    const open = vi.spyOn(window, 'open').mockReturnValue(null);
+    render(<SellerShareControls listingId="listing-1" compact />);
+    await warm();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Share on LinkedIn' }));
+    expect(navigator.clipboard.writeText).toHaveBeenCalledTimes(1);
+    expect(navigator.clipboard.writeText).toHaveBeenCalledWith(share.promote!.copy_text);
+    expect(open).toHaveBeenCalledWith(share.promote!.links.li!.compose_url, '_blank', 'noopener,noreferrer');
+    expect(await screen.findByText('Caption copied — paste into your LinkedIn post')).toBeTruthy();
+    expect(screen.queryByText(share.caption!.caption_text)).toBeNull();
+    expect(fetchListingShare).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps "Caption copied" until the page has had focus again for a few seconds, or the next action', async () => {
+    fetchListingShare.mockResolvedValueOnce(makeShare());
+    vi.spyOn(window, 'open').mockReturnValue(null);
+    render(<SellerShareControls listingId="listing-1" compact />);
+    await warm();
+    const message = 'Caption copied — paste into your LinkedIn post';
+
+    fireEvent.click(screen.getByRole('button', { name: 'Share on LinkedIn' }));
+    await screen.findByText(message);
+    vi.useFakeTimers();
+    try {
+      act(() => { vi.advanceTimersByTime(60_000); });
+      expect(screen.getByText(message)).toBeTruthy();
+      act(() => { window.dispatchEvent(new Event('focus')); });
+      act(() => { vi.advanceTimersByTime(4_000); });
+      expect(screen.getByText(message)).toBeTruthy();
+      act(() => { vi.advanceTimersByTime(1_000); });
+      expect(screen.queryByText(message)).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+
+    fireEvent.click(screen.getByRole('button', { name: 'Share on LinkedIn' }));
+    await screen.findByText(message);
+    fireEvent.click(screen.getByRole('button', { name: 'Share on X' }));
+    expect(screen.queryByText(message)).toBeNull();
+  });
+
+  it('after a slow first click, shows copy_text with a copy button instead of copying from the unfocused page', async () => {
+    const share = shareWithUncleanCaption();
+    fetchListingShare.mockResolvedValueOnce(share);
+    const { composer, tab } = fakeTab();
+    vi.spyOn(window, 'open').mockReturnValue(tab as unknown as Window);
+    render(<SellerShareControls listingId="listing-1" />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Share on LinkedIn' }));
+    await waitFor(() => expect(composer.click).toHaveBeenCalledTimes(1));
+    expect(composer.href).toBe(share.promote!.links.li!.compose_url);
+    expect(await screen.findByText('Copy this caption to paste into your LinkedIn post.')).toBeTruthy();
+    expect(within(screen.getByRole('status')).getByText(share.promote!.copy_text)).toBeTruthy();
+    expect(screen.queryByText(share.caption!.caption_text)).toBeNull();
+    expect(screen.queryByText(/Caption copied/)).toBeNull();
+    expect(navigator.clipboard.writeText).not.toHaveBeenCalled();
+
+    // The box waits for the seller to come back.
+    act(() => { window.dispatchEvent(new Event('focus')); });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    fireEvent.click(screen.getByRole('button', { name: 'Copy caption' }));
+    expect(navigator.clipboard.writeText).toHaveBeenCalledWith(share.promote!.copy_text);
+    expect(await screen.findByText('Caption copied — paste into your LinkedIn post')).toBeTruthy();
+  });
+
+  it('shows copy_text for manual copy when clipboard access is denied on a warm click', async () => {
+    const share = shareWithUncleanCaption();
+    fetchListingShare.mockResolvedValueOnce(share);
+    vi.mocked(navigator.clipboard.writeText).mockRejectedValueOnce(new Error('denied'));
+    const open = vi.spyOn(window, 'open').mockReturnValue(null);
+    render(<SellerShareControls listingId="listing-1" />);
+    await warm();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Share on LinkedIn' }));
+    expect(open).toHaveBeenCalledWith(share.promote!.links.li!.compose_url, '_blank', 'noopener,noreferrer');
+    expect(await screen.findByText('Copy this caption to paste into your LinkedIn post.')).toBeTruthy();
+    expect(within(screen.getByRole('status')).getByText(share.promote!.copy_text)).toBeTruthy();
+    expect(screen.queryByText(share.caption!.caption_text)).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Copy caption' }));
+    expect(navigator.clipboard.writeText).toHaveBeenLastCalledWith(share.promote!.copy_text);
+    expect(await screen.findByText('Caption copied — paste into your LinkedIn post')).toBeTruthy();
+  });
+
+  it('says there is no caption to copy when copy_text is empty, and still opens LinkedIn', async () => {
+    const share = makeShare({ promote: { ...makeShare().promote!, copy_text: '' } });
+    fetchListingShare.mockResolvedValueOnce(share);
+    const open = vi.spyOn(window, 'open').mockReturnValue(null);
+    render(<SellerShareControls listingId="listing-1" />);
+    await warm();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Share on LinkedIn' }));
+    expect(open).toHaveBeenCalledWith(share.promote!.links.li!.compose_url, '_blank', 'noopener,noreferrer');
+    expect(navigator.clipboard.writeText).not.toHaveBeenCalled();
+    expect(screen.getByText('There is no caption to copy for this listing. Your LinkedIn post will include the link to your listing.')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Copy caption' })).toBeNull();
+  });
+
+  it.each(['Share on X', 'Share on LinkedIn'])('closes the reserved tab, reports unavailable sharing and keeps focus (%s)', async (name) => {
+    fetchListingShare.mockResolvedValueOnce(makeShare({ promote: promoteShare(false).promote }));
+    const { composer, tab } = fakeTab();
+    vi.spyOn(window, 'open').mockReturnValue(tab as unknown as Window);
+    render(<SellerShareControls listingId="listing-1" />);
+
+    const button = screen.getByRole('button', { name });
+    button.focus();
+    fireEvent.click(button);
+    const status = await screen.findByText("Sharing isn't available yet.");
+    expect(document.activeElement).toBe(status);
+    expect(tab.close).toHaveBeenCalledTimes(1);
+    expect(composer.click).not.toHaveBeenCalled();
+  });
+
+  it('closes the reserved tab and opens nothing when the controls are removed while a click waits', async () => {
+    let resolve!: (share: ListingShareResponse) => void;
+    fetchListingShare.mockReturnValueOnce(new Promise((done) => { resolve = done; }));
+    const { composer, tab } = fakeTab();
+    vi.spyOn(window, 'open').mockReturnValue(tab as unknown as Window);
+    const { unmount } = render(<SellerShareControls listingId="listing-1" />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Share on X' }));
+    unmount();
+    expect(tab.close).toHaveBeenCalled();
+    resolve(makeShare());
+    await new Promise((done) => setTimeout(done, 0));
+    expect(composer.click).not.toHaveBeenCalled();
+    expect(navigator.clipboard.writeText).not.toHaveBeenCalled();
+  });
+
+  it('closes the reserved tab and shows an error when the share fetch fails', async () => {
+    fetchListingShare.mockRejectedValueOnce(new Error('unavailable'));
+    const { composer, tab } = fakeTab();
+    vi.spyOn(window, 'open').mockReturnValue(tab as unknown as Window);
+    render(<SellerShareControls listingId="listing-1" />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Share on X' }));
+    expect(await screen.findByText('We could not load your sharing options just now. Try again.')).toBeTruthy();
+    expect(tab.close).toHaveBeenCalledTimes(1);
+    expect(composer.click).not.toHaveBeenCalled();
+  });
+
+  it('opens only X and LinkedIn composer hosts, and only an ai.market link through the fallback', async () => {
+    const base = makeShare();
+    const lookalike = makeShare({
+      promote: {
+        ...base.promote!,
+        links: {
+          ...base.promote!.links,
+          x: { ...base.promote!.links.x!, compose_url: 'https://x.com.evil.test/intent/post?url=x' },
+          li: { ...base.promote!.links.li!, compose_url: 'https://evil.test/?u=https://www.linkedin.com/' },
+        },
+      },
+    });
+    // A refused composer still shares the tracked network link when it is an ai.market link.
+    expect(quickShareUrl('x', lookalike, lookalike.promote!)).toMatch(
+      new RegExp(`^https://x\\.com/intent/post\\?url=${encodeURIComponent(base.promote!.links.x!.share_url)}&`),
+    );
+    expect(quickShareUrl('li', lookalike, lookalike.promote!)).toBe(
+      `https://www.linkedin.com/sharing/share-offsite/?url=${encodeURIComponent(base.promote!.links.li!.share_url)}`,
+    );
+
+    const foreignTracked = makeShare({
+      promote: { ...lookalike.promote!, links: { ...lookalike.promote!.links, li: { ...lookalike.promote!.links.li!, share_url: 'https://evil.test/l/li' } } },
+    });
+    expect(quickShareUrl('li', foreignTracked, foreignTracked.promote!)).toBe(
+      `https://www.linkedin.com/sharing/share-offsite/?url=${encodeURIComponent(base.share_url)}`,
+    );
+    const foreign = { ...foreignTracked, share_url: 'https://evil.test/l/AbC123xYz987' };
+    expect(quickShareUrl('li', foreign, foreign.promote!)).toBeNull();
+    fetchListingShare.mockResolvedValueOnce(foreign);
+    const { composer, tab } = fakeTab();
+    vi.spyOn(window, 'open').mockReturnValue(tab as unknown as Window);
+    render(<SellerShareControls listingId="listing-1" />);
+    fireEvent.click(screen.getByRole('button', { name: 'Share on LinkedIn' }));
+    // Retrying would get the same address back, so the message does not suggest it.
+    expect(await screen.findByText('We could not open LinkedIn for this listing.')).toBeTruthy();
+    expect(screen.queryByText(/Try again/)).toBeNull();
+    expect(tab.close).toHaveBeenCalledTimes(1);
+    expect(composer.click).not.toHaveBeenCalled();
+    expect(navigator.clipboard.writeText).not.toHaveBeenCalled();
+  });
+
+  it('reserves one tab for a double click or repeated clicks while the payload loads', async () => {
+    let resolve!: (share: ListingShareResponse) => void;
+    fetchListingShare.mockReturnValueOnce(new Promise((done) => { resolve = done; }));
+    const { composer, tab } = fakeTab();
+    const open = vi.spyOn(window, 'open').mockReturnValue(tab as unknown as Window);
+    render(<SellerShareControls listingId="listing-1" />);
+
+    const x = screen.getByRole('button', { name: 'Share on X' });
+    fireEvent.click(x, { detail: 1 });
+    fireEvent.click(x, { detail: 2 });
+    fireEvent.click(x, { detail: 1 });
+    expect(open).toHaveBeenCalledTimes(1);
+    resolve(makeShare());
+    await waitFor(() => expect(composer.click).toHaveBeenCalledTimes(1));
+
+    fireEvent.click(x, { detail: 2 });
+    expect(open).toHaveBeenCalledTimes(1);
+    fireEvent.click(x, { detail: 1 });
+    expect(open).toHaveBeenCalledTimes(2);
+    expect(open).toHaveBeenLastCalledWith(makeShare().promote!.links.x!.compose_url, '_blank', 'noopener,noreferrer');
+  });
+
+  it('closes the reserved tab when the seller leaves the page before the payload arrives', async () => {
+    let resolve!: (share: ListingShareResponse) => void;
+    fetchListingShare.mockReturnValueOnce(new Promise((done) => { resolve = done; }));
+    const { composer, tab } = fakeTab();
+    vi.spyOn(window, 'open').mockReturnValue(tab as unknown as Window);
+    render(<SellerShareControls listingId="listing-1" />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Share on LinkedIn' }));
+    window.dispatchEvent(new Event('pagehide'));
+    expect(tab.close).toHaveBeenCalledTimes(1);
+    tab.closed = true;
+    resolve(makeShare());
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Share on LinkedIn' }).hasAttribute('disabled')).toBe(false));
+    expect(composer.click).not.toHaveBeenCalled();
+  });
+
+  it('closes the reserved tab if it cannot be navigated', async () => {
+    fetchListingShare.mockResolvedValueOnce(makeShare());
+    const { tab } = fakeTab();
+    tab.document.createElement = () => { throw new Error('blocked'); };
+    vi.spyOn(window, 'open').mockReturnValue(tab as unknown as Window);
+    render(<SellerShareControls listingId="listing-1" />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Share on X' }));
+    expect(await screen.findByText('We could not load your sharing options just now. Try again.')).toBeTruthy();
+    expect(tab.close).toHaveBeenCalledTimes(1);
+  });
+
+  it('explains a blocked pop-up and how to allow it', async () => {
+    fetchListingShare.mockResolvedValueOnce(makeShare());
+    vi.spyOn(window, 'open').mockReturnValue(null);
+    render(<SellerShareControls listingId="listing-1" />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Share on X' }));
+    const status = await screen.findByText('Your browser blocked the new tab. Allow pop-ups for ai.market, then try again.');
+    expect(status.closest('[role="status"]')).toBeTruthy();
+  });
+
+  it('keeps all seven channels and share activity one click away', async () => {
+    fetchListingShare.mockResolvedValueOnce(makeShare());
+    render(<SellerShareControls listingId="listing-1" compact />);
+    fireEvent.click(screen.getByRole('button', { name: 'More channels / Edit caption' }));
+    await screen.findByRole('heading', { name: 'Promote your listing' });
+    for (const label of ['X', 'LinkedIn', 'Reddit', 'Bluesky', 'WhatsApp', 'Telegram', 'Email']) {
+      expect(screen.getByRole('link', { name: label })).toBeTruthy();
+    }
+    expect(screen.getByRole('table', { name: 'Share activity' })).toBeTruthy();
+    expect(screen.getByLabelText('Caption')).toBeTruthy();
   });
 });
 

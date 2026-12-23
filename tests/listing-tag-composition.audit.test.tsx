@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import React from 'react';
-import { cleanup, createEvent, fireEvent, render, screen } from '@testing-library/react';
+import { cleanup, createEvent, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import EditPage from '@/app/dashboard/listings/[id]/edit/page';
 
@@ -97,4 +97,18 @@ it('clears duplicate input without adding a duplicate for Enter or Add', async (
     expect(screen.getAllByText('candidate tag')).toHaveLength(1);
     expect(box.value).toBe('');
   }
+});
+
+it('splits pasted tags before the input strips newlines and marks overlong tags', async () => {
+  const box = await mount('');
+  const overlong = '🌱'.repeat(41);
+  fireEvent.paste(box, {
+    clipboardData: { getData: () => `Crop   yield\nFinance; FINANCE, ${overlong}` },
+  });
+  expect(screen.getByText('Crop yield')).toBeTruthy();
+  const chips = within(screen.getByRole('list', { name: 'Listing tags' })).getAllByRole('listitem');
+  expect(chips.map(chip => chip.querySelector('span')?.textContent)).toEqual(['Crop yield', 'Finance', overlong]);
+  expect(screen.getByText(overlong)).toBeTruthy();
+  expect(screen.getByText('Too long')).toBeTruthy();
+  expect(box.value).toBe('');
 });

@@ -641,8 +641,7 @@ describe('InquiryWidget', () => {
         'allAI is checking current public information. You may keep waiting'
       );
       expect(status.className).not.toContain('sr-only');
-      expect(openSellerChoice().textContent).toContain('  How often is it updated?  ');
-      fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+      expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Ask the seller' }).disabled).toBe(true);
       await act(async () => {
         stream.continue();
         await vi.advanceTimersByTimeAsync(0);
@@ -651,6 +650,7 @@ describe('InquiryWidget', () => {
       expect(screen.getByRole('button', { name: 'Ask allAI' })).toBeTruthy();
       expect(status.textContent).toBe('');
       expect(status.className).toBe('sr-only');
+      expect(openSellerChoice().textContent).toContain('  How often is it updated?  ');
     } finally {
       vi.useRealTimers();
     }
@@ -722,15 +722,15 @@ describe('InquiryWidget', () => {
 
     try {
       renderWidget();
-      typeQuestion('Q1');
+      typeQuestion('Original question before timeout');
       await act(async () => {
         await vi.advanceTimersByTimeAsync(45_000);
       });
 
-      fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Q2' } });
+      fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Revised question after timeout' } });
       const choice = openSellerChoice();
-      expect(choice.textContent).toContain('Q2');
-      expect(choice.textContent).not.toContain('Q1');
+      expect(choice.textContent).toContain('Revised question after timeout');
+      expect(choice.textContent).not.toContain('Original question before timeout');
       expect(within(choice).getByRole('link', { name: 'Sign in' }).getAttribute('href')).toBe(loginHref);
     } finally {
       vi.useRealTimers();
@@ -1083,20 +1083,32 @@ describe('InquiryWidget', () => {
       status: 422,
       data: {
         detail: [{
-          loc: ['body', 'question'],
-          msg: 'String should have at least 10 characters',
-          type: 'string_too_short',
+          loc: ['body', 'listing_id'],
+          msg: 'Input should be a valid UUID',
+          type: 'uuid_parsing',
         }],
       },
     } as typeof error.response;
     mocks.createInquiry.mockRejectedValue(error);
 
     renderWidget();
-    typeQuestion('short');
+    typeQuestion('What time zone is used?');
 
     expect((await screen.findByRole('alert')).textContent).toContain(
       "We couldn't send your question. Try sending it again."
     );
+    expect(screen.getByRole('button', { name: 'Send to seller' })).toBeTruthy();
+  });
+
+  it('asks for revision before exposing a seller send for a short draft', () => {
+    mocks.auth.isAuthenticated = true;
+    renderWidget();
+    const box = screen.getByRole('textbox');
+    fireEvent.change(box, { target: { value: 'CSV only?' } });
+    expect(screen.getByText(/Use at least 10 characters/)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Send to seller' })).toBeNull();
+    expect(mocks.createInquiry).not.toHaveBeenCalled();
+    fireEvent.change(box, { target: { value: 'CSV only?!' } });
     expect(screen.getByRole('button', { name: 'Send to seller' })).toBeTruthy();
   });
 

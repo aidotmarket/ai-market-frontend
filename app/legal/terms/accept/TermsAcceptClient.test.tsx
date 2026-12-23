@@ -2,6 +2,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import TermsAcceptClient from './TermsAcceptClient';
+import { sellerTermsAcceptHref } from '@/lib/seller-terms-refusal';
 
 const capabilities = vi.hoisted(() => ({ getCapabilities: vi.fn() }));
 const legal = vi.hoisted(() => ({ getCurrentTerms: vi.fn(), acceptTerms: vi.fn() }));
@@ -112,4 +113,17 @@ it('preserves buyer context and returns to the listing after acceptance', async 
   await submit();
   await waitFor(() => expect(legal.acceptTerms).toHaveBeenCalledWith(expect.objectContaining({ context: 'buyer' })));
   await waitFor(() => expect(navigation.push).toHaveBeenCalledWith('/listings/listing'));
+});
+
+it.each([
+  '/dashboard/listings/listing-1/edit',
+  '/dashboard/seller-workspace?view=publish',
+  '/dashboard/gateways/gateway-1',
+])('returns a seller refused at publication to %s after acceptance', async (screenPath) => {
+  navigation.search = new URL(sellerTermsAcceptHref(screenPath), 'https://ai.market').search.slice(1);
+  capabilities.getCapabilities.mockResolvedValue({ seller: { effective_status: 'active' } });
+  render(<TermsAcceptClient />);
+  await submit();
+  await waitFor(() => expect(legal.acceptTerms).toHaveBeenCalledWith(expect.objectContaining({ context: 'seller' })));
+  await waitFor(() => expect(navigation.push).toHaveBeenCalledWith(screenPath));
 });

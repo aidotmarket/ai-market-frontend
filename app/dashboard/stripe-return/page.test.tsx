@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
 
 import { StrictMode } from 'react';
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import StripeReturnPage from './page';
+import { useAuthStore } from '@/store/auth';
 
 const connectApi = vi.hoisted(() => ({
   getConnectStatus: vi.fn(),
@@ -16,6 +17,7 @@ const navigation = vi.hoisted(() => ({
   searchParams: new URLSearchParams(),
 }));
 const toast = vi.hoisted(() => vi.fn());
+const sellerApi = vi.hoisted(() => ({ getSellerPayouts: vi.fn() }));
 
 vi.mock('@/api/connect', () => connectApi);
 vi.mock('next/navigation', () => ({
@@ -23,6 +25,7 @@ vi.mock('next/navigation', () => ({
   useSearchParams: () => navigation.searchParams,
 }));
 vi.mock('@/components/Toast', () => ({ useToast: () => ({ toast }) }));
+vi.mock('@/api/seller', async (importOriginal) => ({ ...await importOriginal<typeof import('@/api/seller')>(), ...sellerApi }));
 
 const onboardingData = { onboarding_url: 'https://connect.stripe.com/setup/test' };
 
@@ -297,5 +300,113 @@ describe('Stripe return', () => {
     expect(connectApi.getConnectStatus).toHaveBeenCalledOnce();
     expect(vi.getTimerCount()).toBe(0);
     expectNoStripeRedirect();
+  });
+});
+
+describe('Stripe return payout country', () => {
+  const hongKong = { country: 'HK', supported: false, support: 'no',
+    code: 'STRIPE_COUNTRY_NOT_SUPPORTED', action_code: 'REQUEST_INTERNATIONAL_PAYOUT' };
+  const notice = "Stripe can't send payouts from our US account to a Stripe account in Hong Kong. You can request an international payout instead.";
+  const payouts = (overrides = {}) => ({ data: {
+    seller_payout_method: 'connect', request_enabled: true, requests: [], payout_country: hongKong, ...overrides,
+  } });
+
+  beforeEach(() => {
+    vi.resetAllMocks();
+    vi.useFakeTimers();
+    navigation.searchParams = new URLSearchParams();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    useAuthStore.setState({ user: { id: 'seller-1', email: 'seller@example.com' } as never, token: 'access-token', isAuthenticated: true });
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it.each([
+    ['missing', undefined],
+    ['supported', { ...hongKong, country: 'GB', supported: true, support: 'yes', code: null, action_code: null }],
+    ['unknown', { ...hongKong, country: null, supported: null, support: 'unknown', code: null, action_code: null }],
+  ])('keeps the ready message and redirect when the country is %s', async (_, payoutCountry) => {
+    connectApi.getConnectStatus.mockResolvedValue({ data: { ...ready, payout_country: payoutCountry } });
+    render(<StripeReturnPage />);
+    await advance();
+    expect(screen.getByText('Your Stripe account is ready. Redirecting to dashboard...')).not.toBeNull();
+    expect(sellerApi.getSellerPayouts).not.toHaveBeenCalled();
+    await advance(3000);
+    expect(navigation.router.push).toHaveBeenCalledWith('/dashboard');
+  });
+
+  it('stays on the page with the notice and request button', async () => {
+    connectApi.getConnectStatus.mockResolvedValue({ data: { ...ready, payout_country: hongKong } });
+    sellerApi.getSellerPayouts.mockResolvedValue(payouts());
+    render(<StripeReturnPage />);
+    await advance();
+    const region = screen.getByRole('region', { name: 'International payout' });
+    expect(region.textContent).toContain(notice);
+    // Neutral heading, no green tick, and the request flow sits outside the live status.
+    expect(screen.getByRole('heading', { name: 'Stripe is connected' })).not.toBeNull();
+    expect(screen.queryByText('Successfully Connected!')).toBeNull();
+    expect(document.querySelector('.bg-green-100')).toBeNull();
+    const live = document.querySelector('[aria-live="polite"]')!;
+    expect(live.textContent).toBe('Stripe is connected');
+    expect(live.contains(region)).toBe(false);
+    expect(region.closest('[role="status"]')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Request international payout' })).not.toBeNull();
+    expect(screen.queryByText(/Your Stripe account is ready/)).toBeNull();
+    expect(screen.getByRole('link', { name: 'Return to Dashboard' }).getAttribute('href')).toBe('/dashboard');
+    await advance(30000);
+    expect(navigation.router.push).not.toHaveBeenCalled();
+  });
+
+  it('points to support when the request is closed', async () => {
+    connectApi.getConnectStatus.mockResolvedValue({ data: { ...ready, payout_country: hongKong } });
+    sellerApi.getSellerPayouts.mockResolvedValue(payouts({ request_enabled: false }));
+    render(<StripeReturnPage />);
+    await advance();
+    expect(screen.getByRole('region', { name: 'International payout' }).textContent)
+      .toBe("Stripe can't send payouts from our US account to a Stripe account in Hong Kong. Contact support@ai.market and we will help you.");
+    expect(screen.queryByRole('button', { name: 'Request international payout' })).toBeNull();
+  });
+
+  it('still names the country with the support address when the payout read fails', async () => {
+    connectApi.getConnectStatus.mockResolvedValue({ data: { ...ready, payout_country: { ...hongKong, country: 'PH' } } });
+    sellerApi.getSellerPayouts.mockRejectedValue(new Error('payouts unavailable'));
+    render(<StripeReturnPage />);
+    await advance();
+    const region = screen.getByRole('region', { name: 'International payout' });
+    const sentence = within(region).getByText((_, node) => node?.tagName === 'P' &&
+      node.textContent === "Stripe can't send payouts from our US account to a Stripe account in the Philippines. Contact support@ai.market and we will help you.");
+    expect(within(sentence).getByRole('link', { name: 'support@ai.market' }).getAttribute('href')).toBe('mailto:support@ai.market');
+    expect(within(region).queryByRole('button', { name: 'Request international payout' })).toBeNull();
+    expect(screen.getByRole('heading', { name: 'Stripe is connected' })).not.toBeNull();
+    expect(navigation.router.push).not.toHaveBeenCalled();
+  });
+
+  it('shows the open request status instead of the notice', async () => {
+    connectApi.getConnectStatus.mockResolvedValue({ data: { ...ready, payout_country: hongKong } });
+    sellerApi.getSellerPayouts.mockResolvedValue(payouts({ requests: [{ status: 'pending' }] }));
+    render(<StripeReturnPage />);
+    await advance();
+    const region = screen.getByRole('region', { name: 'International payout' });
+    expect(within(region).getByRole('status').textContent).toBe('International payout request status pending');
+    expect(within(region).queryByRole('button')).toBeNull();
+    expect(screen.queryByText(/can't send payouts/)).toBeNull();
+    expect(screen.getByRole('link', { name: 'Return to Dashboard' })).not.toBeNull();
+  });
+
+  it.each([
+    ['the seller is on international payout', { seller_payout_method: 'held' }],
+  ])('shows no notice when %s', async (_, overrides) => {
+    connectApi.getConnectStatus.mockResolvedValue({ data: { ...ready, payout_country: hongKong } });
+    sellerApi.getSellerPayouts.mockResolvedValue(payouts(overrides));
+    render(<StripeReturnPage />);
+    await advance();
+    expect(sellerApi.getSellerPayouts).toHaveBeenCalledOnce();
+    expect(screen.queryByRole('region', { name: 'International payout' })).toBeNull();
+    expect(screen.queryByText(/can't send payouts/)).toBeNull();
+    expect(screen.getByRole('link', { name: 'Return to Dashboard' })).not.toBeNull();
   });
 });

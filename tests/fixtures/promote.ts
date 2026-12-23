@@ -2,6 +2,8 @@ import type { ListingShareResponse, PromoteNetwork } from '@/api/share';
 const networks: PromoteNetwork[] = ['x', 'li', 'rd', 'bs', 'wa', 'tg', 'em'];
 const copy = 'Safe server text';
 const title = 'Safe server title';
+// X and LinkedIn use the composer hosts the server emits; the quick-share buttons accept only these.
+const composers: Partial<Record<PromoteNetwork, string>> = { x: 'https://x.com/intent/post', li: 'https://www.linkedin.com/sharing/share-offsite/' };
 
 export function promoteShare(canShare = true): ListingShareResponse {
   return {
@@ -16,7 +18,7 @@ export function promoteShare(canShare = true): ListingShareResponse {
           : new URLSearchParams({ url: share_url, text: copy });
         return [net, {
           share_url,
-          compose_url: `${net === 'em' ? 'mailto:' : `https://compose.example/${net}`}?${query}`,
+          compose_url: `${net === 'em' ? 'mailto:' : composers[net] ?? `https://compose.example/${net}`}?${query}`,
           prefilled: net !== 'li' && net !== 'rd',
         }];
       })) : {},

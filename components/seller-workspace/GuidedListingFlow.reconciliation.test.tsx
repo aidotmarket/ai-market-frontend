@@ -154,6 +154,7 @@ it('keeps dirty mounted edits on their original baseline and conflicts instead o
  await refreshExternalTitle();
  expect((screen.getByLabelText('Title') as HTMLTextAreaElement).value).toBe('Sales');
  expect((screen.getByLabelText('Your price (USD)') as HTMLInputElement).value).toBe('30');
+ fireEvent.click(screen.getByRole('button',{name:'Remove tag sales'}));
  fireEvent.change(screen.getByLabelText('Tags'),{target:{value:'edited tags'}});
  fireEvent.click(screen.getByRole('button',{name:'Save private draft'}));
  await screen.findByText(/This draft was saved elsewhere\. Your edits are still here\./);

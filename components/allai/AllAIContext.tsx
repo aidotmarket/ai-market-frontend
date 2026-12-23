@@ -14,7 +14,8 @@ import {
 } from 'react';
 import { AllAISupportBridge } from './AllAISupportBridge';
 import { usePathname } from 'next/navigation';
-import { useAuthStore } from '@/store/auth';
+import { authSessionIdentity, useAuthStore } from '@/store/auth';
+import type { ListingDraftScope } from '@/lib/continuity/listing-seller-draft';
 import { authSessionOwner, subscribeAuthSessionOwner, installAuthSessionOwnerSignals } from '@/lib/auth-session-owner';
 import { OrderIssueSession } from '@/lib/order-issue-report';
 import { gatewayChatContext, isGatewayContextPage } from '@/types/sellerGateway';
@@ -27,6 +28,7 @@ import {
   readAnonymousMessageStream,
   sendAnonymousMessage,
   isGatewayOnboardingQuestion,
+  isTicketStatusEvent,
   type AnonymousMessagePayload,
 } from '@/api/anonymousChat';
 import type { TicketStatusCardData } from './TicketStatusCard';
@@ -35,6 +37,7 @@ import {
   ANONYMOUS_ALLAI_LOCALES,
   anonymousAllAIResources,
   isAnonymousSafeOutcome,
+  isListingSellerFallback,
   preferredAnonymousAllAILocale,
   type AnonymousAllAILocale,
   type AnonymousSafeOutcome,
@@ -58,6 +61,7 @@ export interface Message {
   safeOutcome?: AnonymousSafeOutcome;
   pricingRecoveryEligible?: boolean;
   nextStep?: AnonymousNextStep;
+  sellerQuestion?: string;
 }
 
 export interface AnonymousNextStep {
@@ -73,7 +77,17 @@ export interface FieldProposalEvent {
   reasoning: string;
 }
 
+export interface ListingChatVisit {
+  id: number;
+  scope: ListingDraftScope;
+  signedIn: boolean;
+  current: () => boolean;
+  sessionId?: string;
+}
+
 interface AllAIContextValue {
+  listingVisit?: ListingChatVisit | null;
+  registerPublicListing?: (scope: ListingDraftScope) => () => void;
   registerGatewayLocators?: (gatewayId?: string | null, attemptId?: string, listingId?: string) => () => void;
   supportSession?: OrderIssueSession | null;
   openSupportConversation?: (session: OrderIssueSession) => void;
@@ -90,7 +104,7 @@ interface AllAIContextValue {
   toggle: () => void;
   messages: Message[];
   isStreaming: boolean;
-  sendMessage: (text: string) => Promise<void>;
+  sendMessage: (text: string, source?: 'typed') => Promise<void>;
   page: string;
   isSignedIn: boolean;
   locale: AnonymousAllAILocale;
@@ -204,6 +218,12 @@ export function useGatewayAllAILocators(gatewayId?: string | null, attemptId?: s
   useLayoutEffect(() => active ? register?.(gatewayId, attemptId, listingId) : undefined, [active, register, gatewayId, attemptId, listingId]);
 }
 
+export function usePublicListingAllAI(listingId: string, slug: string) {
+  const register = useContext(AllAIContext)?.registerPublicListing;
+  useLayoutEffect(() => register?.({ listingId, destination: `/listings/${encodeURIComponent(slug)}` }),
+    [register, listingId, slug]);
+}
+
 export function useAllAILocale() {
   const context = useContext(AllAIContext);
   return context?.locale ?? preferredAnonymousAllAILocale(
@@ -298,7 +318,8 @@ export function AllAIProvider({ children }: { children: ReactNode }) {
     if (current && current !== session) previousRef.current.push(current);
     setPreviousReports(previousRef.current); reportRef.current = session; setReportSession(session);
   }, []);
-  const [messages, setMessages] = useState<Message[]>([]);
+  const [generalMessages, setGeneralMessages] = useState<Message[]>([]);
+  const [listingMessages, setListingMessages] = useState<Message[]>([]);
   const greetingSentRef = useRef(false);
   const [isStreaming, setIsStreaming] = useState(false);
   const [locale, setLocale] = useState<AnonymousAllAILocale>('en');
@@ -309,6 +330,69 @@ export function AllAIProvider({ children }: { children: ReactNode }) {
     (anonymousStatus.pathname === pathname && anonymousStatus.available);
   const sessionIdRef = useRef<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const listingRegistration = useRef<ListingDraftScope | null>(null);
+  const listingGreetingSent = useRef(false);
+  const [listingVisit, setListingVisit] = useState<ListingChatVisit | null>(null);
+  const listingVisitRef = useRef<ListingChatVisit | null>(null);
+  const nextId = useRef(0);
+  const localConversationStartedRef = useRef(false);
+  const listingLane = listingRegistration.current?.destination === pathname;
+  const messages = listingLane ? listingMessages : generalMessages;
+
+  const resetListingChat = useCallback((scope: ListingDraftScope | null) => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setIsStreaming(false);
+    setListingMessages([]);
+    listingGreetingSent.current = false;
+    const owner = authSessionOwner();
+    const auth = useAuthStore.getState();
+    const identity = authSessionIdentity(auth);
+    const signedIn = auth.isAuthenticated && Boolean(identity);
+    const visit: ListingChatVisit | null = scope && {
+      id: ++nextId.current, scope, signedIn,
+      current: () => {
+        const state = useAuthStore.getState();
+        return listingVisitRef.current === visit && reportPathRef.current === scope.destination &&
+          authSessionOwner() === owner && state.isAuthenticated === auth.isAuthenticated &&
+          authSessionIdentity(state) === identity;
+      },
+    };
+    listingVisitRef.current = visit;
+    setListingVisit(visit);
+  }, []);
+
+  const registerPublicListing = useCallback((scope: ListingDraftScope) => {
+    if (scope.destination !== pathname) return () => {};
+    listingRegistration.current = scope;
+    resetListingChat(scope);
+    return () => {
+      if (listingRegistration.current !== scope) return;
+      listingRegistration.current = null;
+      resetListingChat(null);
+    };
+  }, [pathname, resetListingChat]);
+
+  useLayoutEffect(() => {
+    const reset = () => {
+      if (listingRegistration.current) resetListingChat(listingRegistration.current);
+    };
+    const stopOwner = subscribeAuthSessionOwner(reset);
+    const stopStore = useAuthStore.subscribe((state, prior) => {
+      if (listingRegistration.current && (state.isAuthenticated !== prior.isAuthenticated ||
+        authSessionIdentity(state) !== authSessionIdentity(prior))) reset();
+    });
+    const hide = () => {
+      if (listingRegistration.current) resetListingChat(null);
+    };
+    window.addEventListener('pagehide', hide);
+    return () => {
+      stopOwner();
+      stopStore();
+      window.removeEventListener('pagehide', hide);
+    };
+  }, [resetListingChat]);
+
   const clearPrivateGatewayConversation = useCallback(() => {
     const pendingGatewayTurn = gatewayTurn.current;
     gatewayLocators.current = null;
@@ -321,7 +405,7 @@ export function AllAIProvider({ children }: { children: ReactNode }) {
     gatewayTurn.current = null;
     if (privateGatewayConversation.current || pendingGatewayTurn) {
       privateGatewayConversation.current = null;
-      setMessages([]);
+      setGeneralMessages([]);
       greetingSentRef.current = false;
     }
   }, []);
@@ -339,7 +423,6 @@ export function AllAIProvider({ children }: { children: ReactNode }) {
     }
   }), [clearPrivateGatewayConversation]);
   useLayoutEffect(() => () => gatewayTurn.current?.abort(), [pathname]);
-  const localConversationStartedRef = useRef(false);
   const returnFocusRef = useRef<HTMLElement | null>(null);
 
   // Wizard bridge callbacks
@@ -429,7 +512,7 @@ export function AllAIProvider({ children }: { children: ReactNode }) {
             return;
           }
           if (data.messages?.length) {
-            setMessages(
+            setGeneralMessages(
               data.messages.map((m: any, i: number) => ({
                 id: `restored-${i}`,
                 role: m.role,
@@ -455,8 +538,11 @@ export function AllAIProvider({ children }: { children: ReactNode }) {
 
   // Greeting for logged-in users (QA-5)
   useEffect(() => {
-    if (isOpen && !greetingSentRef.current && messages.length === 0 && user) {
-      greetingSentRef.current = true;
+    if (listingLane && !listingVisit?.current()) return;
+    const greeted = listingLane ? listingGreetingSent : greetingSentRef;
+    const setMessages = listingLane ? setListingMessages : setGeneralMessages;
+    if (isOpen && !greeted.current && messages.length === 0 && user) {
+      greeted.current = true;
       const name = user.first_name || user.email?.split('@')[0] || '';
       const greeting = user.role === 'seller'
         ? `Hey${name ? ' ' + name : ''}, would you like help with your listings, marketplace trends, or questions about ai.market?`
@@ -467,8 +553,8 @@ export function AllAIProvider({ children }: { children: ReactNode }) {
         content: greeting,
         timestamp: Date.now(),
       }]);
-    } else if (isOpen && !greetingSentRef.current && messages.length === 0 && !user) {
-      greetingSentRef.current = true;
+    } else if (isOpen && !greeted.current && messages.length === 0 && !user) {
+      greeted.current = true;
       setMessages([{
         id: 'greeting-0',
         role: 'assistant',
@@ -478,7 +564,7 @@ export function AllAIProvider({ children }: { children: ReactNode }) {
         timestamp: Date.now(),
       }]);
     }
-  }, [anonymousSurfaceActive, isOpen, locale, messages.length, user]);
+  }, [anonymousSurfaceActive, isOpen, listingLane, listingVisit, locale, messages.length, user]);
 
   const ensureSession = useCallback(async (): Promise<string> => {
     if (sessionIdRef.current) return sessionIdRef.current;
@@ -489,9 +575,14 @@ export function AllAIProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const sendMessage = useCallback(
-    async (text: string) => {
+    async (text: string, source?: 'typed') => {
       const trimmed = text.trim();
-      if (!trimmed || isStreaming) return;
+      if (!trimmed || isStreaming || abortRef.current) return;
+      const visit = listingVisitRef.current;
+      if (listingRegistration.current && !visit?.current()) return;
+      const setMessages = visit ? setListingMessages : setGeneralMessages;
+      const listingMatch = pathname.match(/^\/listings\/([^/]+)\/?$/);
+      const sellerQuestion = visit && source === 'typed' ? text : undefined;
       const resources = anonymousAllAIResources(locale);
       const showAimDataSetupGuide = !user && contextPath === '/aim-data';
       if (trimmed.length > 4000) {
@@ -527,24 +618,23 @@ export function AllAIProvider({ children }: { children: ReactNode }) {
         ]);
         return;
       }
-      localConversationStartedRef.current = true;
+      if (!visit) localConversationStartedRef.current = true;
 
       const userMsg: Message = {
-        id: `user-${Date.now()}`,
+        id: `user-${++nextId.current}`,
         role: 'user',
-        content: trimmed,
+        content: sellerQuestion ?? trimmed,
         timestamp: Date.now(),
       };
       setMessages((prev) => [...prev, userMsg]);
 
-      const assistantId = `assistant-${Date.now()}`;
+      const assistantId = `assistant-${++nextId.current}`;
       setMessages((prev) => [
         ...prev,
         { id: assistantId, role: 'assistant', content: '', timestamp: Date.now() },
       ]);
       setIsStreaming(true);
 
-      const listingMatch = pathname.match(/^\/listings\/([^/]+)/);
       const signedOutGatewayHelp = !user && (contextPath === '/aim-data' || contextPath === '/support');
       const sentFromSignedOutPricing = !user && !token && pathname === '/pricing';
 
@@ -560,8 +650,28 @@ export function AllAIProvider({ children }: { children: ReactNode }) {
       }
       let readingStream = false;
       let privateReply = false;
+      let listingOutcome: AnonymousSafeOutcome | undefined;
+      let listingAnswer = '';
+      let listingRevision: string | undefined;
+      let listingStreamFailed = false;
+      let listingRestricted = false;
+      let listingTerminal = false;
       const gatewayError = 'We could not check your gateway. Open the setup checklist and try again.';
-      function assertGatewayTurn() {
+      function updateListingTurn(update: Partial<Message>) {
+        setMessages(prev => prev.map(m => m.id === assistantId ? { ...m, ...update } : m));
+      }
+      function showListingOutcome(outcome: AnonymousSafeOutcome) {
+        listingOutcome = outcome;
+        updateListingTurn({
+          content: resources.safeOutcomes[outcome], safeOutcome: outcome, listingFailure: undefined,
+          factRevisionSet: undefined,
+          sellerQuestion: !privateReply && !listingRestricted && isListingSellerFallback(outcome) ? sellerQuestion : undefined,
+        });
+      }
+      function assertCurrentTurn() {
+        if (visit && (controller.signal.aborted || !visit.current())) {
+          throw new DOMException('Listing conversation ended', 'AbortError');
+        }
         const current = useAuthStore.getState();
         if (locators && (controller.signal.aborted || gatewayOwner !== authSessionOwner() ||
             reportPathRef.current !== pathname ||
@@ -570,20 +680,27 @@ export function AllAIProvider({ children }: { children: ReactNode }) {
         }
       }
       async function ensureTurnSession() {
+        if (visit) {
+          if (visit.sessionId) return visit.sessionId;
+          const session = await createAnonymousSession({ signal: controller.signal });
+          assertCurrentTurn();
+          visit.sessionId = session;
+          return session;
+        }
         if (!locators) return ensureSession();
         if (gatewaySession.current) return gatewaySession.current;
         const privateSession = await createAnonymousSession({ signal: controller.signal });
-        assertGatewayTurn();
+        assertCurrentTurn();
         gatewaySession.current = privateSession;
         return privateSession;
       }
 
       try {
         const sessionId = await ensureTurnSession();
-        assertGatewayTurn();
+        assertCurrentTurn();
         const context: AnonymousMessagePayload['context'] = locators?.context ??
           (gatewayPath ? gatewayChatContext() : { page: contextPath });
-        if (listingMatch) context.listing_id = listingMatch[1];
+        if (listingMatch) context.listing_id = visit?.scope.listingId ?? listingMatch[1];
 
         const bodyPayload: AnonymousMessagePayload = {
           session_id: sessionId,
@@ -594,7 +711,7 @@ export function AllAIProvider({ children }: { children: ReactNode }) {
         };
 
         const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-        const bearer = locators ? useAuthStore.getState().token : token;
+        const bearer = (visit || locators) ? useAuthStore.getState().token : token;
         if (bearer) headers['Authorization'] = `Bearer ${bearer}`;
 
         let res = await sendAnonymousMessage(bodyPayload, {
@@ -603,18 +720,16 @@ export function AllAIProvider({ children }: { children: ReactNode }) {
           gatewaySellerId: locators?.userId,
         });
 
-        assertGatewayTurn();
+        assertCurrentTurn();
         if (res.status === 404 && locators) gatewaySession.current = null;
         if (res.status === 404 && !locators) {
-          if (sessionIdRef.current === sessionId) {
-            sessionIdRef.current = null;
+          if (visit) visit.sessionId = undefined;
+          else {
+            if (sessionIdRef.current === sessionId) sessionIdRef.current = null;
+            if (sessionStorage.getItem(SESSION_KEY) === sessionId) sessionStorage.removeItem(SESSION_KEY);
           }
-          if (sessionStorage.getItem(SESSION_KEY) === sessionId) {
-            sessionStorage.removeItem(SESSION_KEY);
-          }
-
-          const replacementSessionId = await ensureSession();
-          assertGatewayTurn();
+          const replacementSessionId = await ensureTurnSession();
+          assertCurrentTurn();
           res = await sendAnonymousMessage({
             ...bodyPayload,
             session_id: replacementSessionId,
@@ -624,9 +739,25 @@ export function AllAIProvider({ children }: { children: ReactNode }) {
           });
         }
 
-        assertGatewayTurn();
+        assertCurrentTurn();
+        if (visit && !res.ok && res.status !== 422) {
+          const refused = await res.json().catch(() => null);
+          assertCurrentTurn();
+          const code = refused?.detail?.error;
+          const outcome = isAnonymousSafeOutcome(code) ? code
+            : res.status === 429 && refused?.detail?.dimension !== 'turn_input' ? 'rate_limited'
+            : res.status === 413 || res.status === 429 ? 'message_too_long'
+            : res.status === 403 || res.status === 503 || code === 'surface_unavailable' ? 'surface_disabled'
+            : undefined;
+          if (outcome) {
+            showListingOutcome(outcome);
+            return;
+          }
+        }
+        listingRestricted = Boolean(visit && res.status >= 400 && res.status < 500 && res.status !== 408);
         if (res.status === 422) {
           const validationBody = await res.json().catch(() => null);
+          assertCurrentTurn();
           const messageTooLong = Array.isArray(validationBody?.detail) &&
             validationBody.detail.some((issue: unknown) => {
               if (!issue || typeof issue !== 'object') return false;
@@ -678,20 +809,61 @@ export function AllAIProvider({ children }: { children: ReactNode }) {
 
         try {
           readingStream = true;
-          await readAnonymousMessageStream(res.body, (evt) => {
-            assertGatewayTurn();
-            if (evt.type === 'gateway_onboarding') {
+          await readAnonymousMessageStream(res.body, (evt, eventName) => {
+            if (visit) {
+              if (!visit.current()) return;
+              const type = eventName ?? evt.type;
+              const cards = extractTicketStatusCards(evt);
+              if (type === 'gateway_onboarding' || isTicketStatusEvent(evt, eventName) || cards) {
+                privateReply = true;
+                updateListingTurn({ sellerQuestion: undefined, ...(cards && { ticketStatusCards: cards }) });
+              }
+              if (controller.signal.aborted) return;
+              if (type === 'safe_failure' || type === 'done' || type === 'error') {
+                const outcome = evt.outcome;
+                if (isAnonymousSafeOutcome(outcome)) {
+                  if (!isListingSellerFallback(outcome)) listingRestricted = true;
+                  showListingOutcome(listingOutcome === 'answer_unverified' ? listingOutcome : outcome);
+                  return;
+                }
+                if (type === 'safe_failure' || (outcome !== undefined && outcome !== 'answer')) {
+                  listingRestricted = true;
+                  updateListingTurn({ sellerQuestion: undefined });
+                }
+              }
+              if (listingOutcome || listingTerminal) return;
+              if (type === 'error' || evt.error) {
+                listingStreamFailed = true;
+              } else if (type === 'done') {
+                listingTerminal = evt.outcome === 'answer' && Boolean(listingAnswer.trim()) && !listingStreamFailed && !listingRestricted;
+                if (listingTerminal) {
+                  updateListingTurn({ content: listingAnswer, factRevisionSet: listingRevision,
+                    sellerQuestion: privateReply ? undefined : sellerQuestion });
+                }
+              } else if (!listingStreamFailed && type === 'answer' && typeof evt.text === 'string') {
+                listingAnswer = evt.text;
+                listingRevision = typeof evt.source_revision_set === 'string' ? evt.source_revision_set : undefined;
+              } else if (!listingStreamFailed && (type === 'delta' || !type)) {
+                const delta = evt.text ?? evt.chunk;
+                if (typeof delta === 'string') listingAnswer += delta;
+              }
+              return;
+            }
+            if (controller.signal.aborted) return;
+            assertCurrentTurn();
+            const type = listingMatch ? eventName ?? evt.type : evt.type;
+            if (type === 'gateway_onboarding') {
               privateReply = true;
               return;
             }
-            if (evt.type === 'answer' && typeof evt.text === 'string') {
+            if (type === 'answer' && typeof evt.text === 'string') {
               const step = evt.next_step;
               const nextStep = isAnonymousNextStep(step) &&
                 (anonymousSurfaceActive || (signedOutGatewayHelp && step.action === 'view_aim_data'))
                 ? step : undefined;
               setMessages((prev) =>
                 prev.map((m) =>
-                  m.id === assistantId
+                  m.id === assistantId && !(listingMatch && m.safeOutcome)
                     ? {
                         ...m,
                         content: evt.text as string,
@@ -708,22 +880,22 @@ export function AllAIProvider({ children }: { children: ReactNode }) {
             }
             if (privateReply) return;
 
-            if (evt.type === 'safe_failure' && isAnonymousSafeOutcome(evt.outcome)) {
+            if ((type === 'safe_failure' || (listingMatch && type === 'done')) && isAnonymousSafeOutcome(evt.outcome)) {
               const outcome = evt.outcome;
               const fallback = resources.safeOutcomes[outcome];
               const step = evt.next_step;
               const nextStep = outcome === 'no_matches' && anonymousSurfaceActive
                 && isAnonymousNextStep(step) && step.action === 'post_request' && readRequestPrefillTarget(step.url)
                 ? step : undefined;
-              const surface = listingMatch ? 'listing' : contextPath === '/' ? 'homepage' : undefined;
-              const fallbackDestinations = !nextStep && surface ? anonymousFallbackDestinations(evt, surface) : undefined;
+              const fallbackDestinations = !nextStep && contextPath === '/' ? anonymousFallbackDestinations(evt) : undefined;
               setMessages((prev) =>
                 prev.map((m) =>
-                  m.id === assistantId
+                  m.id === assistantId && !(listingMatch && m.safeOutcome === 'answer_unverified')
                     ? {
                         ...m,
-                        content: !nextStep && !signedOutGatewayHelp && !fallbackDestinations && typeof evt.text === 'string' && evt.text ? evt.text : fallback,
+                        content: !listingMatch && !nextStep && !signedOutGatewayHelp && !fallbackDestinations && typeof evt.text === 'string' && evt.text ? evt.text : fallback,
                         safeOutcome: outcome,
+                        factRevisionSet: listingMatch ? undefined : m.factRevisionSet,
                         nextStep,
                         pricingRecoveryEligible: sentFromSignedOutPricing &&
                           (outcome === 'answer_unverified' || outcome === 'retrieval_unavailable'),
@@ -738,11 +910,11 @@ export function AllAIProvider({ children }: { children: ReactNode }) {
             }
 
             // Delta content: support both {"text":"..."} and {"type":"delta","chunk":"..."}
-            const delta = evt.text ?? (evt.type === 'delta' ? evt.chunk : undefined);
+            const delta = evt.text ?? (type === 'delta' ? evt.chunk : undefined);
             if (typeof delta === 'string' && delta) {
               setMessages((prev) =>
                 prev.map((m) =>
-                  m.id === assistantId ? { ...m, content: m.content + delta } : m
+                  m.id === assistantId && !(listingMatch && m.safeOutcome) ? { ...m, content: m.content + delta } : m
                 )
               );
             }
@@ -803,7 +975,15 @@ export function AllAIProvider({ children }: { children: ReactNode }) {
               );
             }
           }, undefined, controller.signal);
-          if ((listingMatch || signedOutGatewayHelp || gatewayPath || locators) && !controller.signal.aborted) {
+          if (visit) {
+            assertCurrentTurn();
+            if (!listingOutcome && !listingTerminal) {
+              updateListingTurn({
+                listingFailure: 'error',
+                sellerQuestion: privateReply || listingRestricted ? undefined : sellerQuestion,
+              });
+            }
+          } else if ((listingMatch || signedOutGatewayHelp || gatewayPath || locators) && !controller.signal.aborted) {
             setMessages((prev) => prev.map((m) => {
               if (m.id !== assistantId || m.content.trim() || m.ticketStatusCards?.length || m.nextStep) return m;
               if (privateReply) return { ...m, content: gatewayError };
@@ -820,8 +1000,17 @@ export function AllAIProvider({ children }: { children: ReactNode }) {
           throw readErr;
         }
       } catch (err: any) {
-        if (err?.name !== 'AbortError') {
-          const failure = err?.message === 'Stream read timeout' ? 'timeout' : 'error';
+        const failure = err?.message === 'Stream read timeout' ? 'timeout' : 'error';
+        if (visit) {
+          if (visit.current() && !listingOutcome && !listingTerminal) {
+            if (err?.name === 'AbortError') {
+              setMessages(prev => prev.filter(m => m.id !== assistantId || m.ticketStatusCards?.length));
+            } else {
+              updateListingTurn({ listingFailure: failure,
+                sellerQuestion: privateReply || listingRestricted ? undefined : sellerQuestion });
+            }
+          }
+        } else if (err?.name !== 'AbortError') {
           setMessages((prev) =>
             prev.map((m) => {
               if (m.id !== assistantId || m.safeOutcome) return m;
@@ -856,8 +1045,10 @@ export function AllAIProvider({ children }: { children: ReactNode }) {
   const close = useCallback(() => {
     setIsOpen(false);
     abortRef.current?.abort();
+    const path = reportPathRef.current;
+    const target = returnFocusRef.current;
     requestAnimationFrame(() => {
-      const target = returnFocusRef.current;
+      if (path !== reportPathRef.current) return;
       if (target?.isConnected) target.focus();
       else if (target?.id) document.getElementById(target.id)?.focus();
     });
@@ -872,6 +1063,7 @@ export function AllAIProvider({ children }: { children: ReactNode }) {
       value={{
         registerGatewayLocators, supportSession, openSupportConversation, leaveSupportConversation,
         reportSession, openReportIssue, leaveReportIssue, separateViewReport, previousReports, selectReport,
+        listingVisit, registerPublicListing,
         isOpen, open, close, toggle, messages, isStreaming, sendMessage, page: contextPath,
         isSignedIn: Boolean(user), locale, setLocale, anonymousSurfaceActive, anonymousAvailable,
         onFieldProposal: onFieldProposalState, setOnFieldProposal,

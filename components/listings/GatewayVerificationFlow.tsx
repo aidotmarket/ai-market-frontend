@@ -70,8 +70,9 @@ export default function GatewayVerificationFlow({ listingId, sellerId, verifier,
   const aws = verifier?.kind === 'aws';
   const cloudflare = verifier?.kind === 'cloudflare';
   const cloud = aws || cloudflare;
-  // Recovery uses this browser’s localStorage only. Clearing it or switching
-  // browsers loses the attempt/epoch ID; this contract cannot discover it again.
+  // Recovery uses this browser’s localStorage. Clearing it or switching browsers
+  // loses the attempt/epoch ID. A paid start is still safe: the server refuses a
+  // second one with verification_in_progress and the running epoch ID.
   const storageKey = `gateway-verification:${sellerId}:${listingId}`;
   const attempt = useRef<Attempt | null>(null);
   const lock = useRef(false);
@@ -212,7 +213,12 @@ export default function GatewayVerificationFlow({ listingId, sellerId, verifier,
       }
       setReady(true);
     } catch {
-      setError('We could not restore your verification request. Please contact support before starting again.');
+      try { window.localStorage.removeItem(storageKey); } catch { /* ignore */ }
+      attempt.current = null;
+      setReady(true);
+      // Safe to clear: the server checks for a running paid verification before it
+      // takes any payment, and answers with its epoch ID, which we then follow.
+      setError('We could not read the saved progress for this verification, so we cleared it. You can start again. If a paid verification is already running, we will show it and not charge you again.');
     }
     return () => { mounted.current = false; };
   }, [storageKey]);
@@ -278,7 +284,22 @@ export default function GatewayVerificationFlow({ listingId, sellerId, verifier,
       if (attempt.current?.epochId) { await checkStatus(); return; }
       const saved = (attempt.current?.quoteRefused ? null : attempt.current) ?? { probeCommand: { confirm: true as const, preview_requested: preview, idempotency_key: crypto.randomUUID() } };
       save(saved);
-      const response = await probeGatewayVerification(listingId, saved.probeCommand);
+      let response;
+      try { response = await probeGatewayVerification(listingId, saved.probeCommand); }
+      catch (cause) {
+        // Backend #1511 refuses a probe with this code while a scan for the
+        // listing is unresolved, also when a probe key is repeated. Follow the
+        // running epoch. Today's backend answers the probe; its paid start
+        // below raises the same refusal, which is handled there.
+        const refusal = gatewayVerificationError(cause);
+        if (refusal.status === 409 && refusal.code === 'verification_in_progress' && refusal.epochId) {
+          save({ ...saved, epochId: refusal.epochId });
+          setProbe(null); setSetup(false);
+          await checkStatus();
+          return;
+        }
+        throw cause;
+      }
       if (!mounted.current) return;
       // Even a POST reporting complete needs GET to retrieve its quote/refusal.
       save({ ...saved, probeId: response.data.probe_id });
