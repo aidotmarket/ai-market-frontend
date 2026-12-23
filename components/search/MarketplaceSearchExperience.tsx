@@ -19,6 +19,7 @@ import ListingLanguageSelect from '@/components/listing/ListingLanguageSelect';
 import { parseListingLanguage } from '@/lib/i18n/listing-language';
 import { SearchForm } from '@/components/search/SearchForm';
 import { BuyerRequestHandoff } from '@/components/search/BuyerRequestHandoff';
+import { catalogCurationV2Enabled, normalizeCatalogFormat, parseCatalogSort } from '@/lib/marketplaceListings';
 
 type SearchMode = 'browse' | 'search';
 
@@ -33,12 +34,12 @@ function sortItems(items: ResultItem[], sort: string, semanticMode: boolean) {
   const next = [...items];
 
   if (sort === 'price-asc') {
-    next.sort((a, b) => a.price - b.price);
+    next.sort((a, b) => ('price' in a ? a.price : 0) - ('price' in b ? b.price : 0));
     return next;
   }
 
   if (sort === 'price-desc') {
-    next.sort((a, b) => b.price - a.price);
+    next.sort((a, b) => ('price' in b ? b.price : 0) - ('price' in a ? a.price : 0));
     return next;
   }
 
@@ -53,13 +54,7 @@ function sortItems(items: ResultItem[], sort: string, semanticMode: boolean) {
   return next;
 }
 
-/*
- * Known limitation: data_type / data_format counts are computed client-side
- * from loaded items only. The backend does not currently return format facets.
- * Counts reflect only the items fetched so far, not the full result set.
- * If the backend adds format facets in the future, wire them in here.
- */
-function buildDataTypeCounts(items: ResultItem[]) {
+function buildLoadedFormatCounts(items: ResultItem[]) {
   const counts = new Map<string, number>();
 
   for (const item of items) {
@@ -89,9 +84,14 @@ export function MarketplaceSearchExperience({
   const router = useRouter();
   const searchParams = useSearchParams();
 
+  const curationV2 = catalogCurationV2Enabled();
   const q = (searchParams.get('q') || '').trim();
   const category = searchParams.get('category') || '';
-  const dataType = searchParams.get('data_type') || '';
+  const requestedFormat = searchParams.get('data_type');
+  const dataType = (curationV2 ? normalizeCatalogFormat(requestedFormat) : requestedFormat) || '';
+  const requestedSort = searchParams.get('sort');
+  const serverSort = parseCatalogSort(requestedSort) ?? 'relevance';
+  const sort = curationV2 ? serverSort : requestedSort || (q ? 'relevance' : 'newest');
   const listingLanguage = parseListingLanguage(searchParams.get('listing_language'));
   const minPrice = parseNumber(searchParams.get('min_price'));
   const maxPrice = parseNumber(searchParams.get('max_price'));
@@ -130,7 +130,12 @@ export function MarketplaceSearchExperience({
     refreshForHandoff,
     pageSize,
     searchObservation,
-  } = useSearchListings({ q, category, minPrice, maxPrice, ...(listingLanguage && { listingLanguage }), ...(dataType && { dataType }) });
+  } = useSearchListings({
+    q, category, minPrice, maxPrice,
+    ...(listingLanguage && { listingLanguage }),
+    ...(dataType && { dataType }),
+    ...(curationV2 && { sort: serverSort }),
+  });
   const handoffEnabled = mode === 'search' && handoffProfile === 'confidence_v1';
   const handoff = useBuyerRequestHandoff(
     handoffEnabled ? handoffProfile : undefined, `${pathname}?${searchParams}`, searchObservation, pageSize, refreshForHandoff,
@@ -151,31 +156,32 @@ export function MarketplaceSearchExperience({
     data: inventoryCategoryFacets,
     isError: areInventoryCategoryFacetsUnavailable,
     price: inventoryPrice,
-  } = useMarketplaceCategoryFacets(listingLanguage);
+  } = useMarketplaceCategoryFacets(listingLanguage, !curationV2);
 
-  const sort = searchParams.get('sort') || (semanticMode ? 'relevance' : 'newest');
-
-  const filteredItems = dataType
-    ? rawItems.filter((item) => 'data_format' in item && item.data_format === dataType)
-    : rawItems;
-
-  const items = sortItems(filteredItems, sort, semanticMode);
-
-  const availableCategoryFacets = inventoryCategoryFacets ?? (listingLanguage ? undefined : facets?.categories);
-  const categoryOptions = availableCategoryFacets
+  const items = curationV2 ? rawItems : sortItems(
+    dataType ? rawItems.filter((item) => 'data_format' in item && item.data_format === dataType) : rawItems,
+    sort,
+    semanticMode,
+  );
+  const availableCategoryFacets = curationV2 ? facets?.categories
+    : inventoryCategoryFacets ?? (listingLanguage ? undefined : facets?.categories);
+  const categoryOptions = availableCategoryFacets && (!curationV2 || Object.keys(availableCategoryFacets).length > 0)
     ? getMarketplaceCategories(availableCategoryFacets)
-    : areInventoryCategoryFacetsUnavailable
+    : !curationV2 && areInventoryCategoryFacetsUnavailable
       ? getMarketplaceCategories(null)
       : [];
   const selectedCategoryIsHidden = Boolean(
     category && !categoryOptions.some((option) => option.value === category),
   );
 
-  const dataTypeCounts = buildDataTypeCounts(rawItems);
-  const priceStats = inventoryPrice ?? (listingLanguage ? undefined : facets?.price);
+  const dataTypeCounts = curationV2
+    ? Object.entries(facets?.formats ?? {}).sort((a, b) => b[1] - a[1])
+    : buildLoadedFormatCounts(rawItems);
+  const priceStats = curationV2 ? facets?.price : inventoryPrice ?? (listingLanguage ? undefined : facets?.price);
+  const waitingForCatalogFacets = curationV2 && isLoading;
   const selectedDataTypeIsMissing = Boolean(dataType) && !dataTypeCounts.some(([value]) => value === dataType);
-  const usesSemanticTotal = semanticMode && !dataType;
-  const resultCount = usesSemanticTotal ? total : items.length;
+  const usesServerTotal = curationV2 || (semanticMode && !dataType);
+  const resultCount = usesServerTotal ? total : items.length;
   const resultsReady = !isLoading && !isError;
   const showQueryHints = resultsReady && Boolean(q);
   const hasQueryResults = showQueryHints && items.length > 0;
@@ -183,7 +189,7 @@ export function MarketplaceSearchExperience({
   const hasLegacySuggestions = hasQueryResults && semanticMode && matchState === undefined;
   const emptyResults = resultsReady && items.length === 0;
   const exhaustedEmptyResults = emptyResults && !hasNextPage;
-  const showRequestAction = suggestionsOnly || exhaustedEmptyResults || (emptyResults && Boolean(dataType));
+  const showRequestAction = suggestionsOnly || exhaustedEmptyResults || (!curationV2 && emptyResults && Boolean(dataType));
   const laterPage = ['offset', 'page'].some((key) =>
     Number(searchParams.get(key)) > (key === 'page' ? 1 : 0)) || Boolean(searchParams.get('cursor'));
   const emptyLabel = laterPage ? 'No data on this page'
@@ -235,17 +241,12 @@ export function MarketplaceSearchExperience({
     };
   }, []);
 
-  const sortOptions = semanticMode
-    ? [
-        { label: 'Relevance', value: 'relevance' },
-        { label: 'Price: Low to High', value: 'price-asc' },
-        { label: 'Price: High to Low', value: 'price-desc' },
-      ]
-    : [
-        { label: 'Newest', value: 'newest' },
-        { label: 'Price: Low to High', value: 'price-asc' },
-        { label: 'Price: High to Low', value: 'price-desc' },
-      ];
+  const sortOptions = [
+    ...(curationV2 || semanticMode ? [{ label: semanticMode ? 'Relevance' : 'Curated', value: 'relevance' }] : []),
+    ...(curationV2 || !semanticMode ? [{ label: 'Newest', value: 'newest' }] : []),
+    { label: 'Price: Low to High', value: 'price-asc' },
+    { label: 'Price: High to Low', value: 'price-desc' },
+  ];
 
   return (
     <div className="bg-gradient-to-b from-slate-50 to-white">
@@ -319,7 +320,7 @@ export function MarketplaceSearchExperience({
                 <option value="">All categories</option>
                 {selectedCategoryIsHidden && (
                   <option value={category} disabled>
-                    {formatMarketplaceCategoryName(category)} (0)
+                    {formatMarketplaceCategoryName(category)}{waitingForCatalogFacets ? '' : ' (0)'}
                   </option>
                 )}
                 {categoryOptions.map((option) => (
@@ -348,7 +349,7 @@ export function MarketplaceSearchExperience({
                 <option value="">All formats</option>
                 {selectedDataTypeIsMissing && (
                   <option value={dataType}>
-                    {dataType.toUpperCase()} (0 loaded)
+                    {dataType.toUpperCase()}{waitingForCatalogFacets ? '' : curationV2 ? ' (0)' : ' (0 loaded)'}
                   </option>
                 )}
                 {dataTypeCounts.map(([value, count]) => (
@@ -357,7 +358,7 @@ export function MarketplaceSearchExperience({
                   </option>
                 ))}
               </select>
-              {(dataTypeCounts.length > 0 || dataType) && (
+              {!curationV2 && (dataTypeCounts.length > 0 || dataType) && (
                 <p className="text-xs text-slate-400">Counts reflect loaded results only</p>
               )}
             </div>
@@ -424,7 +425,7 @@ export function MarketplaceSearchExperience({
                   <p className="mt-1 text-sm text-slate-500">
                     {isLoading ? 'Loading results...' : (
                       <>
-                        {!usesSemanticTotal && hasNextPage ? 'Showing ' : ''}
+                        {!usesServerTotal && hasNextPage ? 'Showing ' : ''}
                         {resultCount} {hasLegacySuggestions ? 'suggestion' : 'result'}{resultCount === 1 ? '' : 's'}
                         {dataType ? ` filtered to ${dataType.toUpperCase()}` : ''}
                       </>

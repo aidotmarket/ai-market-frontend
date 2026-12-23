@@ -15,6 +15,8 @@ import type {SourceRead} from "@/api/sellerListingSource";
 import type {PublicationReceipt} from "@/api/sellerListingPublication";
 import {formatBytes} from "@/lib/formatBytes";
 import {useSellerListingDraftStatus} from './SellerListingDraftStore';
+import {aiUseModeDisplaySummary,hasEvaluationOnlySelection} from '@/api/listingLicenses';
+import {EVALUATION_ONLY_SELLER_SUMMARY} from '@/lib/evaluationOnlyLicenceCopy';
 import {CUSTOM_NOTICE,STANDARD_SELLER_SUMMARY} from './SellerLicenseSelection';
 
 export default function SellerReview({active, enabled, showSample}: {active: boolean; enabled: boolean; showSample?: boolean}) {
@@ -96,7 +98,7 @@ function ReviewFields({review}:{review:ListingReview}) {
 function LicenseReview({review}:{review:ListingReview}) {
   const selection=review.license_selection;
   if(!selection)return null;
-  return <section aria-label="Licence selection in this review" className="rounded-xl border border-gray-200 bg-white p-5"><h3 className="font-semibold text-gray-900">Licence choice</h3><p className="mt-2 text-sm text-gray-700">{selection.kind==='standard'?'Standard (recommended)':'My own licence'} · AI/ML training {selection.ai_training?'allowed':'not allowed'}</p>{selection.kind==='custom'&&<p className="mt-3 rounded-lg bg-amber-50 p-3 text-sm text-amber-900">{CUSTOM_NOTICE}</p>}<details className="mt-3"><summary className="cursor-pointer text-sm text-indigo-700">Review licence summary</summary><p className="mt-2 whitespace-pre-line text-sm text-gray-700">{selection.kind==='standard'?STANDARD_SELLER_SUMMARY:CUSTOM_NOTICE}</p></details></section>;
+  return <section aria-label="Licence selection in this review" className="rounded-xl border border-gray-200 bg-white p-5"><h3 className="font-semibold text-gray-900">Licence choice</h3><p className="mt-2 text-sm text-gray-700">{selection.kind==='standard'?'Standard (recommended)':'My own licence'} · {aiUseModeDisplaySummary(selection)}</p>{selection.kind==='custom'&&<p className="mt-3 rounded-lg bg-amber-50 p-3 text-sm text-amber-900">{CUSTOM_NOTICE}</p>}<details className="mt-3"><summary className="cursor-pointer text-sm text-indigo-700">Review licence summary</summary><p className="mt-2 whitespace-pre-line text-sm text-gray-700">{hasEvaluationOnlySelection(selection)?EVALUATION_ONLY_SELLER_SUMMARY:selection.kind==='standard'?STANDARD_SELLER_SUMMARY:CUSTOM_NOTICE}</p></details></section>;
 }
 
 function SampleReview({review}:{review:ListingReview}) {

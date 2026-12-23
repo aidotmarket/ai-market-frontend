@@ -3,6 +3,7 @@
 import { Suspense, useEffect, useRef } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { resumeAuthContinuation } from '@/lib/aim-data-continuation';
+import { clearListingPasswordTwoFactorReturn } from '@/lib/continuity/listing-password-auth';
 import { consumeRequestAuthReturn } from '@/lib/request-auth-return';
 import TwoFactorChallenge from '@/components/TwoFactorChallenge';
 import { useAuthStore } from '@/store/auth';
@@ -17,6 +18,7 @@ function MagicLinkVerifyContent() {
   useEffect(() => {
     if (calledRef.current) return;
     calledRef.current = true;
+    clearListingPasswordTwoFactorReturn();
 
     const token = searchParams.get('token');
     const purpose = searchParams.get('purpose');

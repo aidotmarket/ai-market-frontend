@@ -69,6 +69,7 @@ it.each([initial,null])("preserves a committed save against an older in-flight r
   expect((screen.getByLabelText("Your price (USD)") as HTMLInputElement).value).toBe("30");expect(onLoaded).not.toHaveBeenCalled();
   expect(result).toEqual(saved);
   // The editor must keep the committed baseline for its next edit, too.
+  fireEvent.click(screen.getByRole("button",{name:"Remove tag sales"}));
   fireEvent.change(screen.getByLabelText("Tags"),{target:{value:"updated"}});
   fireEvent.click(screen.getByRole("button",{name:"Save private draft"}));
   await waitFor(()=>expect(api.save).toHaveBeenCalledTimes(2));

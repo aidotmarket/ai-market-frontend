@@ -26,6 +26,59 @@ describe('validateRedirect', () => {
   });
 });
 
+describe('validateRedirect Terms acceptance return', () => {
+  const FALLBACK = '/dashboard';
+
+  it.each([
+    ['/legal/terms/accept', '/legal/terms/accept'],
+    ['/legal/terms/accept?context=seller', '/legal/terms/accept?context=seller'],
+    // The login page receives the once-decoded value; the inner redirect is decoded once more.
+    ['/legal/terms/accept?context=seller&redirect=%2Fdashboard%2Flistings', '/legal/terms/accept?context=seller&redirect=/dashboard/listings'],
+    ['%2Flegal%2Fterms%2Faccept%3Fcontext%3Dseller', '/legal/terms/accept?context=seller'],
+    ['%252Flegal%252Fterms%252Faccept', '/legal/terms/accept'],
+  ])('allows %s', (input, expected) => {
+    expect(validateRedirect(input, FALLBACK)).toBe(expected);
+  });
+
+  it.each([
+    '/legal', '/legal/terms', '/legal/terms/', '/legal/privacy', '/legal/terms/accept/',
+    '/legal/terms/accept-other', '/legal/terms/acceptx', '/legal/terms/accept.json',
+    '/legal/terms/accept/../../x', '/legal/terms/accept/%2e%2e/%2e%2e/x', '/legal/terms/accept%2F..%2F..%2Fx',
+    '/legal/terms/accept#fragment', '/legal/terms/accept?context=seller#x', '/LEGAL/terms/accept',
+    '/x/legal/terms/accept', 'legal/terms/accept', '/legal//terms/accept',
+  ])('refuses near miss %s', (input) => {
+    expect(validateRedirect(input, FALLBACK)).toBe(FALLBACK);
+  });
+
+  it.each([
+    '//evil.example/legal/terms/accept', '%2F%2Fevil.example%2Flegal%2Fterms%2Faccept', '/\\evil.example/legal/terms/accept',
+    '/legal/terms/accept\\evil', '/legal/terms/accept?x=\\evil.example', 'https://evil.example/legal/terms/accept',
+    '/legal/terms/accept?redirect=https://evil.example', '/legal/terms/accept?redirect=https%3A%2F%2Fevil.example',
+    '/legal/terms/accept?redirect=https%25253A%25252F%25252Fevil.example', 'javascript:alert(1)//legal/terms/accept',
+    '/legal/terms/accept?x=%0A', '/legal/terms/accept?x=%0D%0ALocation:%20x', '/legal/terms/accept?x=%00',
+    '/legal/terms/accept?x=%7F', '/legal/terms/accept?x=%C2%85', '/legal/terms/accept?x=%E2%80%A8', '/legal/terms/accept\n',
+    '/legal/terms/accept?x=%E0%A4%A',
+  ])('refuses hostile %s', (input) => {
+    expect(validateRedirect(input, FALLBACK)).toBe(FALLBACK);
+  });
+
+  it('keeps a nested redirect usable and revalidated by the acceptance page', () => {
+    const outer = new URL(validateRedirect('/legal/terms/accept?context=seller&redirect=%2Fdashboard%2Flistings'), 'https://ai.market');
+    expect(outer.origin).toBe('https://ai.market');
+    expect(validateRedirect(outer.searchParams.get('redirect'))).toBe('/dashboard/listings');
+  });
+
+  it.each([
+    '/legal/terms/accept?redirect=%2F%2Fevil.example',
+    '/legal/terms/accept?redirect=%2Flegal%2Fprivacy', '/legal/terms/accept?redirect=evil.example',
+  ])('lets an unsafe nested redirect through only to fall back on the acceptance page: %s', (input) => {
+    const outer = new URL(validateRedirect(input), 'https://ai.market');
+    expect(outer.origin).toBe('https://ai.market');
+    expect(outer.pathname).toBe('/legal/terms/accept');
+    expect(validateRedirect(outer.searchParams.get('redirect'), FALLBACK)).toBe(FALLBACK);
+  });
+});
+
 describe('validateListingRedirect', () => {
   it('accepts a single listing detail with a query and fragment', () => {
     const redirect = '/listings/signed-out-dataset?offer=annual#section';

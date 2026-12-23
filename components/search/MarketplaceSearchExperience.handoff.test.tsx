@@ -197,7 +197,11 @@ it.each([
     expect(offerButton()).toBeNull();
     for (const request of fixture.ordinary) {
       const requestParams = new URL(request.url).searchParams;
-      expect(requestParams.getAll('fulfillment_type')).toEqual(['ai_queryable', 'file_download', 'reference']);
+      const curationEnabled = process.env.NEXT_PUBLIC_CATALOG_CURATION_V2 === 'true';
+      expect(requestParams.getAll('fulfillment_type')).toEqual(
+        curationEnabled ? [] : ['ai_queryable', 'file_download', 'reference'],
+      );
+      expect(requestParams.get('pagination')).toBe(curationEnabled ? 'cursor_v2' : null);
       expect(requestParams.get('listing_language')).toBe(language ?? null);
       expect(request.cache).toBe('no-store');
     }

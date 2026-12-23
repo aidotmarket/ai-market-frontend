@@ -51,21 +51,25 @@ export type CheckpointOptions = {
    * with its elapsed cutoff. A bare expired decision cannot authorize disclosure. */
   authorization: (scope: FlowScope, credential: string) => Authorization;
   now?: () => number;
+  /** A clock whose authority is uncertain returns undefined without expiring the sealed copy. */
+  authorizationTime?: () => number | undefined;
 };
 
 type Failure = 'missing' | 'exists' | 'denied' | 'expired' | 'revoked' | 'unavailable'
   | 'invalid-checkpoint' | 'storage-failed' | 'capacity' | 'conflict' | 'invalid-transition';
 
+export type QualifiedListingClock = (deadline: number) => 'active' | 'uncertain' | 'expired' | 'retired';
+
 type ReadResult =
   | { status: 'active'; snapshot: Snapshot; automaticSend: 'disarmed' }
-  | { status: 'expired'; unsentDraft?: Snapshot['draft']; cleanupPending: boolean }
+  | { status: 'expired'; unsentDraft?: Snapshot['draft']; draftRevision?: number; cleanupPending: boolean }
   | { status: 'revoked'; cleanupPending: boolean }
-  | { status: 'conflict' | 'unavailable' };
+  | { status: 'conflict' | 'unavailable'; clockUnavailable?: true };
 
 type Checkpoint = {
   deadline: () => number;
   read: () => ReadResult;
-  accept: (action: Action) => { status: 'accepted'; snapshot: Snapshot } | { status: Failure };
+  accept: (action: Action) => { status: 'accepted'; snapshot: Snapshot } | { status: Failure; committed?: true };
   discard: () => ReadResult;
   /** Drop live state. Any sealed copy left behind is handled by the current owner or boot cleanup. */
   release: () => void;
@@ -187,13 +191,13 @@ type CleanupResult = { status: 'cleared' | 'denied' | 'storage-failed' | 'invali
 
 /** Remove a retired scope on boot without opening the sealed checkpoint. */
 export function clearRetiredCheckpoint(options: CheckpointOptions, credential: string): CleanupResult {
-  const { storage, scope, authorization, now = Date.now } = options;
+  const { storage, scope, authorization, authorizationTime = options.now ?? Date.now } = options;
   if (!validScope(scope) || !hexCredential.test(credential)) return { status: 'denied' };
   try {
     const decision = authorization({ ...scope }, credential);
     if (decision.status !== 'expired' && decision.status !== 'revoked'
       && !(decision.status === 'active' && validGrant(decision, scope, credential)
-        && now() >= grantDeadline(decision))) return { status: 'denied' };
+        && (authorizationTime() ?? -Infinity) >= grantDeadline(decision))) return { status: 'denied' };
   } catch {
     return { status: 'denied' };
   }
@@ -220,8 +224,9 @@ export function openCheckpoint(
   operation: 'start' | 'restore',
   credential: string,
   serverKey: Uint8Array,
+  mountedListingClock?: QualifiedListingClock,
 ): { status: 'ready'; checkpoint: Checkpoint } | { status: Failure } {
-  const { storage, now = Date.now, authorization } = options;
+  const { storage, authorizationTime = options.now ?? Date.now, authorization } = options;
   const scope = { ...options.scope };
   if (!validScope(scope) || !hexCredential.test(credential) || serverKey.byteLength !== 32) {
     return { status: 'denied' };
@@ -240,8 +245,27 @@ export function openCheckpoint(
   if (!validGrant(grant, scope, credential)) return { status: 'denied' };
   // Capture primitive bindings. The adapter may replace its current decision after open.
   const initialGrant = { ...grant, scope };
+  const liveClock = scope.kind === 'listing' ? mountedListingClock : undefined;
   let deadline = grantDeadline(grant);
-  if (now() >= deadline) return { status: 'expired' };
+  let cutoffObserved = false;
+  let bareExpiry = false;
+  let timingConfirmed = false;
+  function deadlineStatus() {
+    if (liveClock) {
+      let timing: ReturnType<QualifiedListingClock> = 'uncertain';
+      try { timing = liveClock(deadline); } catch { /* Clock assurance is unavailable. */ }
+      timingConfirmed = timing === 'expired';
+      cutoffObserved ||= timingConfirmed || timing === 'retired';
+      if (cutoffObserved) return 'expired' as const;
+      if (timing !== 'active') return 'unavailable' as const;
+      return;
+    }
+    const time = authorizationTime();
+    if (time === undefined) return 'unavailable' as const;
+    if (time >= deadline) return 'expired' as const;
+  }
+  const openingStatus = deadlineStatus();
+  if (openingStatus) return { status: openingStatus };
 
   const slot = storageKey(scope);
   let raw: string | null;
@@ -274,7 +298,8 @@ export function openCheckpoint(
         return { status: 'denied' };
       }
       if (decoded.revision < grant.minimumRevision) return { status: 'conflict' };
-      if (now() >= deadline) return { status: 'expired' };
+      const status = deadlineStatus();
+      if (status) return { status };
       state = interruptOnRestore(decoded);
     } catch {
       return { status: 'invalid-checkpoint' };
@@ -290,7 +315,8 @@ export function openCheckpoint(
     const sealed = seal(state, initialGrant, serverKey);
     if (sealed.status !== 'sealed') return { status: sealed.status };
     try {
-      if (now() >= deadline) return { status: 'expired' };
+      const status = deadlineStatus();
+      if (status) return { status };
       storage.setItem(slot, sealed.raw);
       raw = sealed.raw;
     } catch {
@@ -307,6 +333,7 @@ export function openCheckpoint(
   let discardRequested = false;
   let revocationNeedsLookup = false;
   let unsentDraft: Snapshot['draft'] | undefined;
+  let expiredDraftRevision: number | undefined;
 
   function dropSnapshot() {
     snapshot = undefined;
@@ -330,13 +357,16 @@ export function openCheckpoint(
       return stored !== null;
     }
     if (stored !== null && raw === stored) {
-      if (retainLiveDraft && snapshot) unsentDraft = snapshot.draft;
+      if (retainLiveDraft && snapshot) {
+        unsentDraft = snapshot.draft;
+        if (liveClock && snapshot.kind === 'listing') expiredDraftRevision = snapshot.draftRevision;
+      }
       try {
         storage.removeItem(slot);
       } catch {
         return true;
       }
-    } else if (raw !== null) {
+    } else if (raw !== null || (liveClock && stored !== null)) {
       unsentDraft = undefined;
     }
     stored = null;
@@ -371,11 +401,12 @@ export function openCheckpoint(
     retire('expired');
     if (discardRequested) return { status: 'revoked', cleanupPending };
     return authorized && unsentDraft !== undefined
-      ? { status: 'expired', unsentDraft: structuredClone(unsentDraft), cleanupPending }
+      ? { status: 'expired', unsentDraft: structuredClone(unsentDraft), cleanupPending,
+        ...(expiredDraftRevision !== undefined && { draftRevision: expiredDraftRevision }) }
       : { status: 'expired', cleanupPending };
   }
 
-  function check(): Exclude<ReadResult, { status: 'active' }> | { status: 'active' } {
+  function check(writing = false): Exclude<ReadResult, { status: 'active' }> | { status: 'active' } {
     if (retirement === 'revoked') return { status: 'revoked', cleanupPending: cleanupRevokedCopy() };
     if (retirement === 'released') return { status: 'unavailable' };
     if (discardRequested && stored === null && (retirement === 'discarded' || retirement === 'expired')) {
@@ -386,7 +417,7 @@ export function openCheckpoint(
       && decision.credential === credential && decision.startedAt === initialGrant.startedAt;
     if (decision.status === 'revoked' || (decision.status === 'active' && matching
       && initialGrant.accountId !== null && decision.accountId !== initialGrant.accountId)) {
-      revocationNeedsLookup = true;
+      revocationNeedsLookup = !liveClock;
       retire('revoked');
       return { status: 'revoked', cleanupPending: cleanupRevokedCopy() };
     }
@@ -404,11 +435,52 @@ export function openCheckpoint(
       // A retry can wait for binding confirmation when revalidation is unresolved.
       return { status: 'revoked', cleanupPending: true };
     }
-    if (decision.status === 'expired' || now() >= deadline || retirement === 'expired') {
+    const timing = deadlineStatus();
+    if (liveClock && decision.status === 'expired') {
+      cutoffObserved = true;
+      bareExpiry = true;
+      unsentDraft = undefined;
+      dropSnapshot();
+    }
+    if (decision.status === 'expired' || timing === 'expired' || retirement === 'expired') {
+      if (liveClock) {
+        if (writing) return { status: 'expired', cleanupPending: stored !== null };
+        if (!authorized || bareExpiry || retirement === 'conflict') {
+          unsentDraft = undefined;
+          dropSnapshot();
+          return expire(false);
+        }
+        const result = expire(timingConfirmed);
+        if (result.status !== 'expired' || !result.unsentDraft) return result;
+        // Check the grant and clock again after touching storage, before disclosure.
+        const final = current();
+        if (final.status !== 'active' || !validGrant(final, scope, credential)
+          || final.startedAt !== initialGrant.startedAt || final.accountId !== initialGrant.accountId
+          || final.sessionGeneration !== initialGrant.sessionGeneration || final.minimumRevision > revision) {
+          unsentDraft = undefined;
+          if (final.status === 'expired') bareExpiry = true;
+          return { status: 'expired', cleanupPending: result.cleanupPending };
+        }
+        deadline = Math.min(deadline, grantDeadline(final));
+        try {
+          if (storage.getItem(slot) !== stored) unsentDraft = undefined;
+        } catch { unsentDraft = undefined; }
+        deadlineStatus();
+        return timingConfirmed && unsentDraft ? result : { status: 'expired', cleanupPending: result.cleanupPending };
+      }
       return expire(authorized);
     }
     if (retirement === 'conflict') return { status: 'conflict' };
-    if (!authorized) return { status: 'unavailable' };
+    if (!authorized || timing === 'unavailable') {
+      if (liveClock && authorized && !discardRequested && stored !== null) {
+        try {
+          if (storage.getItem(slot) === stored) return { status: 'unavailable', clockUnavailable: true };
+          retire('conflict');
+          return { status: 'conflict' };
+        } catch { /* Copy ownership is uncertain. */ }
+      }
+      return { status: 'unavailable' };
+    }
     if (discardRequested) {
       retire('discarded');
       return { status: 'revoked', cleanupPending: discardOwnedCopy() };
@@ -416,28 +488,41 @@ export function openCheckpoint(
     return { status: 'active' };
   }
 
-  function read(): ReadResult {
-    const result = check();
-    if (result.status !== 'active') return result;
-    if (!snapshot) return { status: 'conflict' };
+  function verifyReadCopy(expected: string): ReturnType<typeof check> {
     let raw: string | null | undefined;
     try {
       raw = storage.getItem(slot);
     } catch {
-      // Check the deadline even if retrieval fails.
+      // Recheck authority even if retrieval fails so retirement can still run.
     }
-    const published = raw === stored ? structuredClone(snapshot) : undefined;
-    if (now() >= deadline) return expire(true);
+    const result = check();
+    if (result.status !== 'active') return result;
+    if (retirement === 'released') return { status: 'unavailable' };
     if (raw === undefined) return { status: 'unavailable' };
-    if (published === undefined) {
+    if (stored !== expected) return { status: 'conflict' };
+    if (raw !== expected) {
       retire('conflict');
       return { status: 'conflict' };
     }
+    return result;
+  }
+
+  function read(): ReadResult {
+    const result = check();
+    if (result.status !== 'active') return result;
+    const live = snapshot;
+    const expected = stored;
+    if (!live || expected === null) return { status: 'conflict' };
+    const retrieved = verifyReadCopy(expected);
+    if (retrieved.status !== 'active') return retrieved;
+    const published = structuredClone(live);
+    const final = verifyReadCopy(expected);
+    if (final.status !== 'active') return final;
     return { status: 'active', snapshot: published, automaticSend: 'disarmed' };
   }
 
   function accept(action: Action): ReturnType<Checkpoint['accept']> {
-    const { status } = check();
+    const { status } = check(true);
     if (status !== 'active' || !snapshot) {
       return { status: status === 'active' ? 'conflict' : status };
     }
@@ -447,15 +532,17 @@ export function openCheckpoint(
     }
     const next = applyAction(snapshot, action);
     if (!next || !isSnapshot(next, scope.kind)) return { status: 'invalid-transition' };
+    let committed = false;
     try {
       if (storage.getItem(slot) !== stored) {
         retire('conflict');
         return { status: 'conflict' };
       }
       const sealed = next === snapshot ? undefined : seal(next, initialGrant, key);
-      if (now() >= deadline) {
-        expire(true);
-        return { status: 'expired' };
+      const timing = liveClock ? check(true).status : deadlineStatus();
+      if (timing && timing !== 'active') {
+        if (!liveClock && timing === 'expired') expire(true);
+        return { status: timing };
       }
       if (sealed) {
         if (sealed.status !== 'sealed') return { status: sealed.status };
@@ -464,14 +551,26 @@ export function openCheckpoint(
         stored = sealed.raw;
         snapshot = next;
         revision = next.revision;
+        committed = true;
       }
     } catch {
       return { status: 'storage-failed' };
     }
     const published = structuredClone(snapshot);
-    if (now() >= deadline) {
-      expire(true);
-      return { status: 'expired' };
+    if (liveClock) {
+      try {
+        if (storage.getItem(slot) !== stored) {
+          retire('conflict');
+          return { status: 'conflict' };
+        }
+      } catch {
+        return { status: 'unavailable', ...(committed && { committed: true }) };
+      }
+    }
+    const timing = liveClock ? check(true).status : deadlineStatus();
+    if (timing) {
+      if (!liveClock && timing === 'expired') expire(true);
+      if (timing !== 'active') return { status: timing, ...(liveClock && committed && { committed: true }) };
     }
     return { status: 'accepted', snapshot: published };
   }

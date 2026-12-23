@@ -91,3 +91,13 @@ it('server-renders the 1.2 payout claim and international exception in the payou
   expect(screen.queryByText(/90.day/)).toBeNull();
   expect(screen.queryByText('Sellers list free and pay nothing until a buyer pays. Stripe handles the payout.')).toBeNull();
 });
+
+it.each(['1.1', '1.2'])('states where Stripe pays sellers in the payout card (Terms %s)', async (version) => {
+  serverTerms.getPublicTermsVersion.mockResolvedValue(version);
+  render(await SellDataPage());
+  const card = screen.getByRole('heading', { level: 3, name: 'Stripe payouts.' }).parentElement!;
+  const line = within(card).getByText('Stripe pays sellers in the US, Canada, the UK, Switzerland, Norway, Liechtenstein, Australia, Singapore and the European Union. Sellers elsewhere can request an international payout.');
+  expect(line.tagName).toBe('P');
+  expect(card.querySelectorAll('p')).toHaveLength(2);
+  expect(card.textContent).not.toMatch(/approv|guarantee|within \d|days to review/i);
+});

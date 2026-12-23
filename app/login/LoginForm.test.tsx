@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+// @vitest-environment-options {"url":"https://market.example.test/"}
 import { StrictMode } from 'react';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -17,6 +18,10 @@ vi.mock('@/components/Toast', () => ({ useToast: () => ({ toast: vi.fn() }) }));
 vi.mock('@/api/auth', () => ({ oauthAuthorize: vi.fn(), requestMagicLink: vi.fn() }));
 
 vi.mock('@/api/aim-data-oauth', () => ({ getAuthorization: vi.fn() }));
+vi.mock('@/api/connector-oauth', async original => ({
+  ...await original<typeof import('@/api/connector-oauth')>(),
+  getConnectorStatus: async () => false,
+}));
 
 beforeEach(async () => {
   vi.resetModules();

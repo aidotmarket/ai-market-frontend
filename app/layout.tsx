@@ -25,9 +25,12 @@ export const metadata: Metadata = {
     siteName: 'ai.market',
     type: 'website',
     description: "Non-custodial B2B data marketplace. Data stays on the seller's infrastructure, only metadata is published. Search, post requests, and buy with peer-to-peer delivery. 5% commission, no listing fees.",
+    images: [{ url: '/og/home.png', width: 1200, height: 630, alt: 'ai.market - SEO for data' }],
   },
   twitter: {
+    card: 'summary_large_image',
     description: "Non-custodial B2B data marketplace. Data stays on the seller's infrastructure, only metadata is published. Search, post requests, and buy with peer-to-peer delivery. 5% commission, no listing fees.",
+    images: ['/og/home.png'],
   },
 };
 
