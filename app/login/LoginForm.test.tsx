@@ -303,3 +303,35 @@ it('returns a selected listing question from the normal password form as a draft
   expect(takeListingSellerDraft(scope)?.question).toBe(exact);
   expect(takeListingSellerDraft(scope)).toBeUndefined();
 });
+
+it.each([
+  'satellite imagery for agriculture',
+  '95% confidence interval, 99.5% uptime',
+  'similar to https://physionet.org: CSV/Parquet, 2023+ SKU & returns',
+  'a=b&c=d #tag @team ?q',
+])('returns the #q= request draft intact after real password sign-in: %s (HIGH-492-1)', async (query) => {
+  const { requestPrefillHref, readRequestPrefill, readRequestPrefillTarget } = await import('@/lib/request-prefill');
+  const target = requestPrefillHref(query);
+  // SignInInvitation links to /login?redirect=<encodeURIComponent(target)>;
+  // Next's useSearchParams hands LoginForm the once-decoded value.
+  const loginHref = `/login?redirect=${encodeURIComponent(target)}`;
+  navigation.query = new URL(loginHref, 'https://ai.market').searchParams;
+  vi.unstubAllGlobals();
+  const login = vi.fn(async () => {
+    useAuthStore.setState({
+      isAuthenticated: true, token: 'synthetic', user: { id: 'buyer-a' } as import('@/types').User,
+    });
+    return { requiresTwoFactor: false };
+  });
+  useAuthStore.setState({ login });
+  render(<LoginForm />);
+  fireEvent.change(screen.getByLabelText('Email'), { target: { value: 'buyer@example.test' } });
+  fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'synthetic-password' } });
+  fireEvent.submit(screen.getByLabelText('Password').closest('form')!);
+  await waitFor(() => expect(navigation.replace).toHaveBeenCalled());
+  const landed = navigation.replace.mock.calls.at(-1)![0] as string;
+  expect(landed).toBe(target);
+  expect(readRequestPrefillTarget(landed)).toBe(query);
+  const hashAt = landed.indexOf('#');
+  expect(readRequestPrefill(landed.slice(0, hashAt), landed.slice(hashAt))).toBe(query);
+});

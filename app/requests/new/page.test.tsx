@@ -4,6 +4,9 @@ import { renderToString } from 'react-dom/server';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { useAuthStore } from '@/store/auth';
 import fixture from '@/tests/fixtures/buyer-request-anonymization-chunk1.json';
+import { AxiosError } from 'axios';
+import { resumeAuthContinuation } from '@/lib/aim-data-continuation';
+import { readRequestPrefillTarget, requestPrefillHref } from '@/lib/request-prefill';
 import NewDataRequestPage from './page';
 import type { User } from '@/types';
 
@@ -154,4 +157,73 @@ it.each([
   expect(mocks.publishDataRequest).not.toHaveBeenCalled();
   act(() => useAuthStore.setState({ user: { id: 'buyer-2' } as User }));
   expect(screen.getByLabelText('Description')).toHaveProperty('value', '');
+});
+
+it.each([
+  'satellite imagery for agriculture',
+  `"quoted" & 'single' rows`,
+  'a=b&c=d #tag ?x=1',
+  '95% coverage, 100%25 sure',
+  'Données météo 東京 данные',
+])('keeps the search text in the sign-in and sign-up return as a same-site #q= fragment: %s (J3-04)', (query) => {
+  window.history.replaceState(null, '', requestPrefillHref(query));
+  render(<NewDataRequestPage />);
+  expect(screen.getByText(query)).toBeTruthy();
+  expect(screen.getByText("After you sign in, we'll start your draft with what you searched for:")).toBeTruthy();
+
+  for (const [name, path] of [['Sign in to post your request', '/login'], ['Create a free account', '/register']]) {
+    const href = new URL(screen.getByRole('link', { name }).getAttribute('href')!, 'https://ai.market');
+    expect(href.origin + href.pathname).toBe(`https://ai.market${path}`);
+    expect([...href.searchParams.keys()]).toEqual(['redirect']);
+    expect(href.hash).toBe('');
+    const redirect = href.searchParams.get('redirect')!;
+    expect(redirect).toBe(requestPrefillHref(query));
+    // The login page returns exactly this target, and the form reads the original text back.
+    const landed = resumeAuthContinuation(redirect, '/listings');
+    expect(landed).toBe(redirect);
+    expect(readRequestPrefillTarget(landed)).toBe(query);
+  }
+  expect(mocks.router.replace).not.toHaveBeenCalled();
+});
+
+function axiosFailure(status: number, data: unknown) {
+  const err = new AxiosError('Request failed', 'ERR_BAD_REQUEST', undefined, undefined, {
+    status, statusText: '', headers: {}, config: {} as never, data,
+  });
+  err.stack = 'AxiosError: Request failed\n    at settle (internal/server.py:42)';
+  return err;
+}
+
+const serverDetails = [
+  { detail: 'Email verification required to create a data request' },
+  { detail: [{ type: 'value_error', loc: ['body', 'price_range_max'], msg: 'Input should be greater than 0' }] },
+  { detail: { error: 'internal_code', message: 'Traceback (most recent call last): body.categories' } },
+  'Daily data request limit reached. Try again after midnight UTC.',
+];
+
+it.each([
+  [403, 'Confirm your email address with the link we sent you, then save your draft again. If it\'s already confirmed, contact ai.market support.'],
+  [422, 'Some details weren\'t accepted. Check the description, categories and budget, then save your draft again.'],
+  [429, 'You\'ve reached the limit for new data requests. Your details are still here, so save your draft again later.'],
+  [500, 'Could not save your draft. Try again.'],
+  [409, 'Could not save your draft. Try again.'],
+  [undefined, 'Could not save your draft. Try again.'],
+])('shows a customer sentence, never server text, when saving fails with %s (J3-04)', async (status, message) => {
+  for (const flag of ['true', 'false']) {
+    for (const data of serverDetails) {
+      cleanup();
+      mocks.toast.mockClear();
+      vi.stubEnv('NEXT_PUBLIC_BUYER_REQUEST_ANONYMIZATION_ENABLED', flag);
+      useAuthStore.setState({ user: { id: 'buyer-1' } as User, isAuthenticated: true });
+      mocks.createDataRequest.mockRejectedValueOnce(status === undefined ? new Error('Network Error at fetch.js:1') : axiosFailure(status, data));
+      render(<NewDataRequestPage />);
+      fireEvent.change(screen.getByLabelText('Description'), { target: { value: 'Licensed agricultural yield data for 2024' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Save draft' }));
+      await waitFor(() => expect(mocks.toast).toHaveBeenCalledExactlyOnceWith(message, 'error'));
+      expect(screen.getByRole('button', { name: 'Save draft' })).toHaveProperty('disabled', false);
+      expect(screen.getByLabelText('Description')).toHaveProperty('value', 'Licensed agricultural yield data for 2024');
+      expect(message).not.toMatch(/verification required|price_range|body\.|Traceback|internal|midnight|Network|\.py|\.js|\d{3}/);
+    }
+  }
+  vi.unstubAllEnvs();
 });
