@@ -19,6 +19,7 @@ import { headers } from 'next/headers';
 import { NextRequest, type NextFetchEvent } from 'next/server';
 import {middleware} from '@/middleware';
 import {LISTING_DATA_HEADER} from '@/lib/listing-http-status';
+import { listingMetaDescription } from '@/lib/listingSeo';
 import { LISTING_DETAILS_ID } from '@/lib/listing-details-anchor';
 
 vi.mock('next/headers', () => ({ headers: vi.fn(async () => new Headers()) }));
@@ -174,7 +175,7 @@ describe('corrected backend 1ad9300 real composed detail wire',()=>{
       expect(docs.previousElementSibling?.querySelector('h2')?.textContent).toBe('Approved coverage');
     }
     expect(document.body.textContent).toContain(CORRECTION_NOTICE_BUYER);
-    expect(await generateMetadata({params})).toMatchObject({title:wire.title,description:projectedSummary});
+    expect(await generateMetadata({params})).toMatchObject({title:wire.title,description:listingMetaDescription(projectedSummary)});
     for(const [,options] of fetch.mock.calls)expect(options).toEqual({cache:'no-store'});
     expect(JSON.stringify(wire)).toBe(before);
   });
@@ -257,7 +258,10 @@ describe('listing description metadata', () => {
     fetchPublicListing.mockResolvedValue(await Response.json(listing).json());
     const metadata = await generateMetadata({ params: Promise.resolve({ slug: listing.slug }) });
     const { metadata: root } = await import('../../layout');
-    const expected = summary === undefined ? conflictingShortDescription : summary;
+    const raw = summary === undefined ? conflictingShortDescription : summary;
+    // Approved copy is cut to 160 chars; nothing is added (S2179 C2).
+    const expected = raw ? listingMetaDescription(raw) : raw;
+    if (expected) expect(expected.length).toBeLessThanOrEqual(160);
 
     for (const fields of [metadata, metadata.openGraph, metadata.twitter]) {
       if (expected === null) expect(fields).not.toHaveProperty('description');
@@ -271,8 +275,33 @@ describe('listing description metadata', () => {
     const description = `${markdownDescription} ${'More details. '.repeat(20)}`;
     const listing = makeListing({ description, short_description: '' });
     fetchPublicListing.mockResolvedValue(await Response.json(listing).json());
-    expect(await generateMetadata({ params: Promise.resolve({ slug: listing.slug }) }))
-      .toHaveProperty('description', description.slice(0, 200));
+    const metadata = await generateMetadata({ params: Promise.resolve({ slug: listing.slug }) });
+    expect(metadata).toHaveProperty('description', listingMetaDescription(description));
+    expect(metadata.description).toMatch(/^Coverage Approved coverage and source notes\. More details\./);
+    expect((metadata.description as string).length).toBeLessThanOrEqual(160);
+    expect(metadata.description).toMatch(/…$/);
+  });
+
+  it('caps document title at 65 chars with template and emits canonical URL for legacy slug reads', async () => {
+    const canonicalSlug = 'global-maritime-ais-vessel-positions-d0ea196e';
+    const legacySlug = 'seller-d0ea196e-1234-4abc-8def-0123456789ab';
+    const longTitle = 'Global Maritime AIS Vessel Positions, Port Calls and Voyage Events Dataset 2019-2025';
+    const listing = makeListing({
+      slug: canonicalSlug,
+      title: longTitle,
+      short_description: 'Hourly vessel tracks',
+      summary: null as unknown as undefined,
+    });
+    delete (listing as Partial<ListingDetail>).summary;
+    fetchPublicListing.mockResolvedValueOnce(await Response.json(listing).json());
+    const metadata = await generateMetadata({ params: Promise.resolve({ slug: legacySlug }) });
+    const renderedTitle = `${metadata.title} | ai.market`;
+    expect(renderedTitle.length).toBeLessThanOrEqual(65);
+    expect(String(metadata.title)).toMatch(/…$/);
+    expect(metadata.alternates?.canonical).toBe(`https://ai.market/listings/${canonicalSlug}`);
+    expect(metadata.description).toBe('Hourly vessel tracks');
+    expect(metadata.openGraph).toMatchObject({title: metadata.title, images: [expect.objectContaining({alt: metadata.title})]});
+    expect(metadata.twitter).toMatchObject({title: metadata.title});
   });
 
   describe('hreflang alternates and canonical (J7-03)', () => {
@@ -351,6 +380,44 @@ describe('listing description metadata', () => {
         expect(fetchPublicListing).not.toHaveBeenCalled();
       } finally {
         vi.mocked(headers).mockResolvedValue(new Headers());
+        vi.unstubAllEnvs();
+        vi.unstubAllGlobals();
+      }
+    });
+
+    it('sends an old address with a listed ?lang= to the canonical slug in one redirect, keeping the language', async () => {
+      vi.stubEnv('API_URL', 'https://backend.example');
+      const base = makeListing({available_locales: ['es', 'zh'], active_locale: null});
+      const oldSlug = 'seller-edcae881-b66a-4d3e-abbe-1fb8984954ee';
+      const backend = vi.fn(async (url: string) => { // Any slug the listing ever had reads the same listing.
+        const lang = /[?&]lang=(es|zh)$/.exec(url)?.[1];
+        return Response.json(lang ? {...base, title: `Test Dataset ${lang}`, active_locale: lang} : base);
+      });
+      vi.stubGlobal('fetch', backend);
+      fetchListingVersions.mockResolvedValue([]);
+      permanentRedirect.mockClear();
+      const event = {waitUntil: vi.fn()} as unknown as NextFetchEvent;
+      try {
+        const first = await middleware(new NextRequest(`https://ai.market/listings/${oldSlug}?lang=es`), event);
+        expect(first.status).toBe(308);
+        const location = first.headers.get('location')!;
+        expect(location).toBe(`${plainUrl}?lang=es`);
+
+        const second = await middleware(new NextRequest(location), event);
+        expect(second.headers.get('location')).toBeNull();
+        const snapshot = second.headers.get(`x-middleware-request-${LISTING_DATA_HEADER}`)!;
+        vi.mocked(headers).mockResolvedValue(new Headers({[LISTING_DATA_HEADER]: snapshot}));
+        const params = Promise.resolve({slug: base.slug});
+        const searchParams = Promise.resolve({lang: 'es'} as {version?: string});
+        expect(await generateMetadata({params, searchParams}))
+          .toMatchObject({title: 'Test Dataset es', alternates: {canonical: `${plainUrl}?lang=es`, languages}});
+        await ListingDetailPage({params, searchParams});
+        expect(permanentRedirect).not.toHaveBeenCalled();
+        expect(backend.mock.calls.map(([url]) => url.split('/public/listings/')[1]))
+          .toEqual([`${oldSlug}?lang=es`, `${base.slug}?lang=es`]);
+      } finally {
+        vi.mocked(headers).mockResolvedValue(new Headers());
+        fetchListingVersions.mockReset();
         vi.unstubAllEnvs();
         vi.unstubAllGlobals();
       }
@@ -505,7 +572,8 @@ async function renderPage(listing: ListingDetail | null, versions: ListingVersio
   fetchPublicListing.mockResolvedValueOnce(listing);
   fetchListingVersions.mockResolvedValueOnce(versions);
   const element = await ListingDetailPage({
-    params: Promise.resolve({ slug: 'test-dataset' }),
+    // Request the canonical URL; legacy-slug redirects have their own tests.
+    params: Promise.resolve({ slug: listing?.slug ?? 'test-dataset' }),
     searchParams: Promise.resolve({}),
   });
   return renderToStaticMarkup(element);
@@ -605,6 +673,60 @@ describe('listing UUID canonical redirect', () => {
     expect(resolveListingUUID).not.toHaveBeenCalled();
     expect(permanentRedirect).not.toHaveBeenCalled();
     expect(redirect).not.toHaveBeenCalled();
+  });
+});
+
+describe('listing legacy seller-<uuid> and historical slug canonical redirect', () => {
+  const legacySlug = 'seller-d0ea196e-1234-4abc-8def-0123456789ab';
+  const canonicalSlug = 'us-county-business-patterns-2024-d0ea196e';
+
+  beforeEach(() => {
+    permanentRedirect.mockClear();
+    redirect.mockClear();
+    notFound.mockClear();
+    fetchPublicListing.mockReset();
+    fetchListingVersions.mockReset();
+  });
+
+  it('permanently redirects seller-<uuid> to the canonical keyword slug in ListingDetailPage', async () => {
+    fetchPublicListing.mockResolvedValueOnce(makeListing({ slug: canonicalSlug }));
+
+    await expect(ListingDetailPage({
+      params: Promise.resolve({ slug: legacySlug }),
+      searchParams: Promise.resolve({}),
+    })).rejects.toThrow('NEXT_PERMANENT_REDIRECT');
+
+    expect(permanentRedirect).toHaveBeenCalledExactlyOnceWith(`/listings/${canonicalSlug}`);
+  });
+
+  it('permanently redirects historical keyword slugs and preserves version query param', async () => {
+    fetchPublicListing.mockResolvedValueOnce(makeListing({ slug: canonicalSlug }));
+
+    await expect(ListingDetailPage({
+      params: Promise.resolve({ slug: 'old-title-d0ea196e' }),
+      searchParams: Promise.resolve({ version: 'v2' }),
+    })).rejects.toThrow('NEXT_PERMANENT_REDIRECT');
+
+    expect(permanentRedirect).toHaveBeenCalledExactlyOnceWith(`/listings/${canonicalSlug}?version=v2`);
+  });
+
+  it('308-redirects legacy seller-<uuid> in middleware before rendering', async () => {
+    vi.stubEnv('API_URL', 'https://backend.example');
+    const canonicalListing = makeListing({ slug: canonicalSlug });
+    const fetchMock = vi.fn(async () => Response.json(canonicalListing));
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const response = await middleware(
+        new NextRequest(`https://ai.market/listings/${legacySlug}`),
+        { waitUntil: vi.fn() } as unknown as NextFetchEvent,
+      );
+      expect(response.status).toBe(308);
+      expect(response.headers.get('location')).toBe(`https://ai.market/listings/${canonicalSlug}`);
+      expect(response.headers.get(`x-middleware-request-${LISTING_DATA_HEADER}`)).toBeNull();
+    } finally {
+      vi.unstubAllEnvs();
+      vi.unstubAllGlobals();
+    }
   });
 });
 
