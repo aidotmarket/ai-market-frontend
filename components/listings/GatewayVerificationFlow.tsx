@@ -287,8 +287,10 @@ export default function GatewayVerificationFlow({ listingId, sellerId, verifier,
       let response;
       try { response = await probeGatewayVerification(listingId, saved.probeCommand); }
       catch (cause) {
-        // The probe endpoint maps this refusal (backend #1511), but no backend
-        // raises it from a probe yet; the paid start below is the real guard.
+        // Backend #1511 refuses a probe with this code while a scan for the
+        // listing is unresolved, also when a probe key is repeated. Follow the
+        // running epoch. Today's backend answers the probe; its paid start
+        // below raises the same refusal, which is handled there.
         const refusal = gatewayVerificationError(cause);
         if (refusal.status === 409 && refusal.code === 'verification_in_progress' && refusal.epochId) {
           save({ ...saved, epochId: refusal.epochId });

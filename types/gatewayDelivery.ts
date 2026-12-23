@@ -8,6 +8,10 @@ export interface GatewayPermission {
   download_url: string;
   browser_url: string;
   resume_offset: number;
+  // Backend #1511 only. bound: the gateway reported this jti as bound.
+  // reusable_until: the server stops returning this link after this time.
+  bound?: boolean;
+  reusable_until?: string;
 }
 
 export interface GatewayDeliveryFile {
@@ -18,6 +22,8 @@ export interface GatewayDeliveryFile {
   state: 'not_started' | 'in_progress' | 'delivered';
   transmitted_bytes: number;
   permission: GatewayPermission | null;
+  // Backend #1511 only: the newest link's jti, null before the first link.
+  latest_jti?: string | null;
   reissue: { allowed: boolean; remaining_24h: number; blocked_code: GatewayBlockedCode | null };
 }
 
@@ -37,4 +43,6 @@ export interface GatewayDelivery {
   hold: { state: 'pending_confirmation' | 'held_until' | 'no_hold'; until: string | null; disputable: boolean };
   problem: GatewayProblem | null;
   files: GatewayDeliveryFile[];
+  // Backend #1511 only.
+  server_time?: string;
 }

@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { getGatewayDelivery, gatewayErrorCode, reissueGatewayPermission, reportGatewayProblem } from '@/api/gatewayDelivery';
+import { getGatewayDelivery, gatewayErrorCode, reissueGatewayPermission, reportGatewayProblem, supersededDetails } from '@/api/gatewayDelivery';
 import type { GatewayBlockedCode, GatewayDelivery, GatewayDeliveryFile, GatewayPermission } from '@/types/gatewayDelivery';
 
 export const BLOCKED_MESSAGES: Record<GatewayBlockedCode, string> = {
@@ -40,33 +40,61 @@ function shellQuote(value: string) {
 const START_WINDOW_MS = 15 * 60_000;
 // Small clock or network differences must not hide a link the server still honors.
 const START_GRACE_MS = 2 * 60_000;
+const QUOTA_NOTE = 'That uses one of the 5 new links you can get for this file in 24 hours.';
 
-// The server judges the start time with its own clock. A fresh permission tells us
-// roughly what that clock read when it was issued, so learn the buyer clock offset.
-function learnClockOffset(offset: { current: number }, permission: GatewayPermission) {
+// clock.current is the buyer clock minus the server clock in ms, or null while
+// no answer has told us the server time. Without it the buyer clock alone never
+// hides a link: the page shows the link and, after its start time, a quiet way
+// to get a new one.
+type Clock = { current: number | null };
+
+// When a link stops being usable (buyer clock), and whether the page may then
+// hide it (hide) or should keep it and add the quiet choice (hide false).
+function linkCloses(permission: GatewayPermission | null, file: GatewayDeliveryFile, offset: number | null): { at: number; hide: boolean } | null {
+  if (!permission || file.state === 'delivered') return null;
+  if (permission.reusable_until !== undefined) {
+    // Backend #1511 says whether this very jti was bound. A bound link works
+    // until its transfer deadline (= reusable_until). An unbound one stops at
+    // reusable_until, even when the file is in progress because of an earlier link.
+    if (permission.bound && offset === null) return null;
+    const at = Date.parse(permission.reusable_until);
+    if (!Number.isFinite(at)) return null;
+    return offset === null ? { at, hide: false } : { at: at + offset, hide: true };
+  }
+  // Today's backend returns a link until its transfer deadline and does not say
+  // whether it was bound. A file not started proves this link never ran (up to
+  // the grace), so with the server time the page may hide it. A file in progress
+  // may be running on this link, so the page keeps the link and only adds the
+  // quiet choice: one click can then replace it, and resume keeps the bytes.
   const start = Date.parse(permission.start_deadline);
-  if (Number.isFinite(start)) offset.current = Date.now() - (start - START_WINDOW_MS);
+  if (!Number.isFinite(start)) return null;
+  return { at: start + START_GRACE_MS + (offset ?? 0), hide: offset !== null && file.state === 'not_started' };
 }
 
-// Buyer clock time after which an unstarted link can no longer start, or null.
-function startClosesAt(permission: GatewayPermission | null, file: GatewayDeliveryFile, offset: number): number | null {
-  if (!permission || file.state !== 'not_started' || !permission.start_deadline) return null;
-  const start = Date.parse(permission.start_deadline);
-  return Number.isFinite(start) ? start + offset + START_GRACE_MS : null;
-}
-
-function FileRow({ file, orderId, reload, report, disputable, clockOffset }: { file: GatewayDeliveryFile; orderId: string; reload: () => void; report: (fileId: string) => void; disputable: boolean; clockOffset: { current: number } }) {
+function FileRow({ file, orderId, reload, report, disputable, clock }: { file: GatewayDeliveryFile; orderId: string; reload: () => void; report: (fileId: string) => void; disputable: boolean; clock: Clock }) {
   const [permission, setPermission] = useState<GatewayPermission | null>(file.permission);
+  const [latestJti, setLatestJti] = useState<string | null>(file.latest_jti ?? null);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
+  const [notice, setNotice] = useState('');
   const [resumeAvailable, setResumeAvailable] = useState(file.state === 'in_progress' || file.transmitted_bytes > 0);
   const [restartRejected, setRestartRejected] = useState(false);
   const [verification, setVerification] = useState('');
   const [now, setNow] = useState(() => Date.now());
   const worker = useRef<Worker | null>(null);
-  const closesAt = startClosesAt(permission, file, clockOffset.current);
+  // Every GET answer is the server's present view, also when it repeats null.
+  // Synced during render, so a stale link is never drawn next to the new answer.
+  const [seenFile, setSeenFile] = useState(file);
+  if (seenFile !== file) {
+    setSeenFile(file);
+    setPermission(file.permission);
+    setLatestJti(file.latest_jti ?? null);
+  }
+  const closes = linkCloses(permission, file, clock.current);
+  const closesAt = closes?.at ?? null;
+  // Only backend #1511 accepts replaces_jti; today's backend refuses the field.
+  const namesLink = file.latest_jti !== undefined;
 
-  useEffect(() => { setPermission(file.permission); }, [file.permission]);
   useEffect(() => {
     if (file.reissue.blocked_code || !file.reissue.allowed) {
       setResumeAvailable(false);
@@ -77,8 +105,8 @@ function FileRow({ file, orderId, reload, report, disputable, clockOffset }: { f
   }, [file.reissue.allowed, file.reissue.blocked_code, file.state, file.transmitted_bytes]);
   useEffect(() => () => worker.current?.terminate(), []);
   useEffect(() => {
-    // Hide the link once its start time passes while the page stays open, and ask
-    // the server again: it may report a started download or drop the link itself.
+    // Close the link once it stops being usable while the page stays open, and
+    // ask the server again: it may report a started download or drop the link.
     if (closesAt === null) return;
     const wait = closesAt - Date.now();
     const timer = setTimeout(() => { setNow(Date.now()); if (wait > 0) reload(); }, Math.min(Math.max(0, wait), 2_147_483_647));
@@ -88,20 +116,38 @@ function FileRow({ file, orderId, reload, report, disputable, clockOffset }: { f
   async function reissue(mode: 'restart' | 'resume') {
     setBusy(true);
     setMessage('');
+    setNotice('');
     try {
-      const next = await reissueGatewayPermission(orderId, file.file_id, mode);
-      learnClockOffset(clockOffset, next);
+      const { permission: next, offset } = await reissueGatewayPermission(orderId, file.file_id, mode, namesLink ? permission?.jti ?? latestJti : null);
+      if (offset !== null) clock.current = offset;
+      else {
+        // A fresh permission tells us roughly what the server clock read when
+        // it was issued: its start time minus the window.
+        const start = Date.parse(next.start_deadline);
+        if (Number.isFinite(start)) clock.current = Date.now() - (start - START_WINDOW_MS);
+      }
       setPermission(next);
+      setLatestJti(next.jti);
       setResumeAvailable(false);
       setRestartRejected(false);
       reload();
     } catch (error) {
       const code = gatewayErrorCode(error);
-      if (code === 'restart_unavailable') {
-        setResumeAvailable(true);
-        setRestartRejected(true);
+      if (code === 'permission_superseded' || code === 'permission_in_use') {
+        // Nothing was revoked and no new link was counted. Show the link the
+        // server has now, or none, and let the next GET fill in the rest.
+        const details = supersededDetails(error);
+        if (details.offset !== null) clock.current = details.offset;
+        setPermission(details.permission);
+        if (details.currentJti) setLatestJti(details.currentJti);
+        setNotice(`${code === 'permission_in_use' ? 'This link is in use by a download that is running.' : 'This file already has a newer link, maybe from another tab.'} No new link was used.${details.permission ? ' Use the link shown here.' : ''}`);
+      } else {
+        if (code === 'restart_unavailable') {
+          setResumeAvailable(true);
+          setRestartRejected(true);
+        }
+        setMessage(errorMessage(code));
       }
-      setMessage(errorMessage(code));
       reload();
     } finally { setBusy(false); }
   }
@@ -126,12 +172,14 @@ function FileRow({ file, orderId, reload, report, disputable, clockOffset }: { f
     next.postMessage({ file: picked, expected: file.sha256 });
   }
 
-  // Today's backend keeps returning an unstarted link after its start time, with
-  // reissue.allowed false. A re-issue still works then: the server revokes the old
-  // link and sends a new one. Rate limits arrive as blocked_code and win here.
-  const startClosed = closesAt !== null && now >= closesAt;
-  const activePermission = startClosed ? null : permission;
-  const canReissue = (file.reissue.allowed || startClosed) && !file.reissue.blocked_code;
+  // A link the page closed is gone; the server may still send it with
+  // reissue.allowed false for a moment, but a replacement works then. A link the
+  // page cannot judge stays, with a quiet way to replace it. Rate limits arrive
+  // as blocked_code and win here.
+  const passed = closes !== null && now >= closes.at;
+  const activePermission = passed && closes.hide ? null : permission;
+  const canReissue = (file.reissue.allowed || (passed && closes.hide)) && !file.reissue.blocked_code;
+  const offerNewLink = passed && !closes.hide && !file.reissue.blocked_code;
   const command = activePermission && `curl -C - -H ${shellQuote(`Authorization: Bearer ${activePermission.token}`)} -o ${shellQuote(file.display_name)} ${shellQuote(activePermission.download_url)}`;
   return <li className="border-t border-gray-200 py-4" data-testid="gateway-file">
     <p className="font-medium">{file.display_name}</p>
@@ -141,12 +189,17 @@ function FileRow({ file, orderId, reload, report, disputable, clockOffset }: { f
       <a href={activePermission.browser_url} referrerPolicy="no-referrer" className="rounded bg-indigo-700 px-3 py-2 text-sm text-white">Download file</a>
       {command && <button type="button" className="rounded border px-3 py-2 text-sm" onClick={() => { if (!navigator.clipboard) { setMessage('Could not copy command.'); return; } void navigator.clipboard.writeText(command).then(() => setMessage('Command copied.')).catch(() => setMessage('Could not copy command.')); }}>Copy resume command</button>}
     </div>}
+    {offerNewLink && activePermission && file.state !== 'delivered' && <p className="mt-2 text-sm text-gray-600">
+      {file.state === 'in_progress' ? 'If a download with this link is still running, let it finish. ' : ''}If this link does not work, get a new one. {QUOTA_NOTE}{' '}
+      <button type="button" disabled={busy} className="text-indigo-700 underline disabled:opacity-50" onClick={() => reissue('resume')}>Get a new link</button>
+    </p>}
     {file.reissue.blocked_code && <p className="mt-2 text-sm">{BLOCKED_MESSAGES[file.reissue.blocked_code]}</p>}
     {resumeAvailable && canReissue && !activePermission && <button type="button" disabled={busy} className="mt-2 mr-2 rounded border px-3 py-2 text-sm disabled:opacity-50" onClick={() => reissue('resume')}>Resume download</button>}
     {canReissue && !activePermission && !restartRejected && <button type="button" disabled={busy} className="mt-2 rounded border px-3 py-2 text-sm disabled:opacity-50" onClick={() => reissue('restart')}>Restart download</button>}
     {disputable && (file.reissue.blocked_code === 'coverage_exhausted' || resumeAvailable || file.reissue.blocked_code === 'gateway_revoked') && <button type="button" className="ml-2 text-sm text-indigo-700 underline" onClick={() => report(file.file_id)}>Report a problem</button>}
     <label className="mt-3 block text-sm">Verify file <input type="file" className="mt-1 block text-sm" onChange={(event) => { const picked = event.currentTarget.files?.[0]; event.currentTarget.value = ''; verify(picked); }} /></label>
     {verification && <p role="status" className="mt-1 text-sm">{verification}</p>}
+    {notice && <p role="status" className="mt-1 text-sm">{notice}</p>}
     {message && <p role="alert" className="mt-1 text-sm text-red-700">{message}</p>}
   </li>;
 }
@@ -163,7 +216,7 @@ export default function GatewayDeliverySection({ orderId, onPresenceChange }: { 
   const refresh = useRef<() => void>(() => {});
   // Stable, so a row's start-time timer is not reset on every render.
   const reload = useCallback(() => refresh.current(), []);
-  const clockOffset = useRef(0);
+  const clock = useRef<number | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -172,8 +225,10 @@ export default function GatewayDeliverySection({ orderId, onPresenceChange }: { 
     let lastDelivery: GatewayDelivery | null = null;
     async function load(current: number) {
       try {
-        const { delivery: next, retryAfter } = await getGatewayDelivery(orderId);
+        const { delivery: next, retryAfter, offset } = await getGatewayDelivery(orderId);
         if (!active || current !== generation) return;
+        // Keep a server time learned earlier when this answer has none.
+        if (offset != null) clock.current = offset;
         lastDelivery = next;
         setDelivery(next);
         const seconds = retryAfter ?? (next.files.some((file) => file.state === 'in_progress') ? 5 : 60);
@@ -224,7 +279,7 @@ export default function GatewayDeliverySection({ orderId, onPresenceChange }: { 
   return <section className="rounded-lg border border-gray-200 p-6" aria-label="Gateway delivery">
     <h2 className="text-lg font-semibold">Gateway delivery</h2>
     <p className="mt-1 text-sm text-gray-600">{allDelivered ? 'All files delivered.' : 'Download each file below.'}</p>
-    <ul>{delivery.files.map((file) => <FileRow key={file.file_id} file={file} orderId={orderId} reload={reload} report={(fileId) => { setSelected([fileId]); setFormOpen(true); }} disputable={delivery.hold.disputable} clockOffset={clockOffset} />)}</ul>
+    <ul>{delivery.files.map((file) => <FileRow key={file.file_id} file={file} orderId={orderId} reload={reload} report={(fileId) => { setSelected([fileId]); setFormOpen(true); }} disputable={delivery.hold.disputable} clock={clock} />)}</ul>
     {delivery.problem && <p className="mt-3 text-sm" role="status">Problem {delivery.problem.state.replace('_', ' ')}. {delivery.problem.file_ids.length} file(s) reported.</p>}
     {delivery.hold.state === 'held_until' && delivery.hold.until && <p className="mt-2 text-sm">Problem window ends {new Date(delivery.hold.until).toLocaleString()}.</p>}
     {delivery.hold.disputable && <button type="button" className="mt-3 text-sm text-indigo-700 underline" onClick={() => setFormOpen(!formOpen)}>Report a problem</button>}
