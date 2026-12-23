@@ -561,7 +561,7 @@ describe('DataRequestDetailClient authenticated fallback loading', () => {
     expect(await screen.findByText(/being checked/)).toBeTruthy();
   });
 
-  it.each(['false', 'true'])('keeps the existing signed-out draft behavior without a response ID when anonymization is %s', async (flag) => {
+  it.each(['false', 'true'])('offers sign-in recovery for signed-out draft UUIDs when anonymization is %s', async (flag) => {
     vi.stubEnv('NEXT_PUBLIC_BUYER_REQUEST_ANONYMIZATION_ENABLED', flag);
     mocks.auth.user = null;
     mocks.auth.isAuthenticated = false;
@@ -570,8 +570,33 @@ describe('DataRequestDetailClient authenticated fallback loading', () => {
     render(<DataRequestDetailClient slug={connectorDraftId} initialRequest={null} />);
     await screen.findByRole('heading', { name: 'Request not found' });
     const link = screen.queryByRole('link', { name: 'Sign in to continue' });
-    expect(link?.getAttribute('href') ?? null).toBe(flag === 'true' ? `/login?redirect=%2Frequests%2F${connectorDraftId}` : null);
+    expect(link?.getAttribute('href') ?? null).toBe(`/login?redirect=%2Frequests%2F${connectorDraftId}`);
     expect(screen.getByRole('link', { name: 'Browse Requests' }).getAttribute('href')).toBe('/requests');
+    expect(mocks.getDataRequestResponses).not.toHaveBeenCalled();
+  });
+
+  it.each(['false', 'true'])('shows a signed-out visitor the same draft UUID page whether the private request exists, with anonymization %s (J3-06)', async (flag) => {
+    vi.stubEnv('NEXT_PUBLIC_BUYER_REQUEST_ANONYMIZATION_ENABLED', flag);
+    mocks.auth.user = null;
+    mocks.auth.isAuthenticated = false;
+    const missingId = '00000000-0000-4000-8000-0000000000ff';
+    const pages: string[] = [];
+    for (const [id, read] of [
+      [missingId, () => mocks.getDataRequest.mockRejectedValue(responseFailure(404, 'Data request not found'))],
+      [connectorDraftId, () => mocks.getDataRequest.mockRejectedValue(responseFailure(404, 'Data request not found'))],
+      [connectorDraftId, () => mocks.getDataRequest.mockRejectedValue(responseFailure(403, 'Not the owner of this request'))],
+      [connectorDraftId, () => mocks.getDataRequest.mockResolvedValue(makeGatedDraft(makePreview('rev-1', [{ label: 'Dataset', value: 'Synthetic private preview' }])))],
+    ] as const) {
+      cleanup();
+      read();
+      window.history.replaceState(null, '', `/requests/${id}`);
+      const view = render(<DataRequestDetailClient slug={id} initialRequest={null} />);
+      await screen.findByRole('heading', { name: 'Request not found' });
+      expect(screen.getByText('If this is your private request, please sign in to continue. Otherwise, it was removed or does not exist.')).toBeTruthy();
+      expect(screen.queryByText(/Synthetic private preview|Not the owner|Data request not found/)).toBeNull();
+      pages.push(view.container.innerHTML.replaceAll(id, '<id>'));
+    }
+    expect(new Set(pages).size).toBe(1);
     expect(mocks.getDataRequestResponses).not.toHaveBeenCalled();
   });
 

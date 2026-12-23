@@ -26,8 +26,11 @@ vi.mock('@/components/legal/VersionedTermsCopy', () => ({ default: () => null })
 
 const form = '/requests/new';
 const signIn = '/login?redirect=%2Frequests%2Fnew';
-const register = '/register?redirect=%2Frequests%2Fnew';
 const text = '<img src=x> PRIVATE-PREFILL-MARKER %2F';
+// The return carries the search text only as the #q= fragment of the request form.
+const prefilled = requestPrefillHref(text);
+const prefillSignIn = `/login?redirect=${encodeURIComponent(prefilled)}`;
+const prefillRegister = `/register?redirect=${encodeURIComponent(prefilled)}`;
 const account: User = {
   id: 'buyer',
   email: 'buyer@example.test',
@@ -65,7 +68,7 @@ function startFromSearch() {
   expect(window.location.pathname + window.location.hash).toBe(form);
   act(() => useAuthStore.setState({ hydrated: true, isLoading: false }));
 
-  expect(screen.getByText('After signing in, you can paste or retype what you were looking for.')).toBeTruthy();
+  expect(screen.getByText("After you sign in, we'll start your draft with what you searched for:")).toBeTruthy();
   expect(screen.getByText(text)).toBeTruthy();
   expect(view.container.querySelector('img')).toBeNull();
   expect(navigation.replace).not.toHaveBeenCalled();
@@ -89,15 +92,19 @@ function submitPassword() {
   fireEvent.click(screen.getByRole('button', { name: 'Log in' }));
 }
 
-async function expectBlankRequest() {
-  await waitFor(() => expect(navigation.replace).toHaveBeenCalledWith(form));
+async function expectRequest(target: string, description: string) {
+  await waitFor(() => expect(navigation.replace).toHaveBeenCalledWith(target));
   mount(navigation.replace.mock.lastCall![0], <NewDataRequestPage />);
-  expect(await screen.findByLabelText('Description')).toHaveProperty('value', '');
+  expect(await screen.findByLabelText('Description')).toHaveProperty('value', description);
+  expect(window.location.hash).toBe('');
   expect(sessionStorage.getItem('request_prefill')).toBeNull();
   expect(Object.values(sessionStorage).join('')).not.toContain('PRIVATE-PREFILL-MARKER');
   expect(Object.values(localStorage).join('')).not.toContain('PRIVATE-PREFILL-MARKER');
   expect(document.cookie).not.toContain('PRIVATE-PREFILL-MARKER');
 }
+
+const expectPrefilledRequest = () => expectRequest(prefilled, text);
+const expectBlankRequest = () => expectRequest(form, '');
 
 let challengeLogin = false;
 const fixtureAdapter = async (config: InternalAxiosRequestConfig) => {
@@ -143,22 +150,23 @@ afterEach(() => {
   }
 });
 
-it('shows a guest the search text and returns to a blank request after password sign-in', async () => {
+it('shows a guest the search text and returns it to the draft after password sign-in', async () => {
   const { loginHref } = startFromSearch();
-  expect(loginHref).toBe(signIn);
+  expect(loginHref).toBe(prefillSignIn);
+  expect(new URL(loginHref, 'https://ai.market').searchParams.get('redirect')).toBe(prefilled);
   mount(loginHref, <LoginForm />);
   submitPassword();
-  await expectBlankRequest();
+  await expectPrefilledRequest();
 });
 
-it('returns to a blank request after OAuth sign-in using the existing return slot', async () => {
+it('returns the search text to the draft after OAuth sign-in using the existing return slot', async () => {
   const { loginHref } = startFromSearch();
   mount(loginHref, <LoginForm />);
   fireEvent.click(screen.getByRole('button', { name: 'Continue with Google' }));
   await waitFor(() => expect(window.location.hash).toBe('#provider-redirect'));
-  expect(JSON.parse(sessionStorage.getItem('request_auth_return')!).path).toBe(form);
+  expect(JSON.parse(sessionStorage.getItem('request_auth_return')!).path).toBe(prefilled);
   mount('/auth/oauth/google/callback?code=provider-code&state=provider-state', <OAuthCallbackPage />);
-  await expectBlankRequest();
+  await expectPrefilledRequest();
   expect(sessionStorage.getItem('request_auth_return')).toBeNull();
   expect(requests.find(({ url }) => url === '/auth/oauth/google/callback')?.data).toBe(JSON.stringify({
     code: 'provider-code', state: 'provider-state', nonce: 'browser-nonce',
@@ -166,17 +174,17 @@ it('returns to a blank request after OAuth sign-in using the existing return slo
 });
 
 it.each(['registration confirmation', 'email verification'])(
-  'returns to a blank request after signing in from the %s page',
+  'returns to the request form after signing in from the %s page',
   async (source) => {
     const { registerHref } = startFromSearch();
-    expect(registerHref).toBe(register);
+    expect(registerHref).toBe(prefillRegister);
     mount(registerHref, <RegisterForm />);
     credentials();
     fireEvent.change(screen.getByLabelText('Confirm password'), { target: { value: 'password123' } });
     fireEvent.click(screen.getByRole('button', { name: 'Create account' }));
     const confirmation = await screen.findByText(/We sent a verification link/);
     const confirmationHref = confirmation.querySelector('a')?.getAttribute('href');
-    expect(confirmationHref).toBe(signIn);
+    expect(confirmationHref).toBe(prefillSignIn);
 
     let loginHref = confirmationHref;
     if (source === 'email verification') {
@@ -188,15 +196,16 @@ it.each(['registration confirmation', 'email verification'])(
       expect(sessionStorage.length).toBe(0);
       expect(localStorage.length).toBe(0);
       loginHref = requestSignIn.getAttribute('href');
+      // The verification link opens without the guest's tab, so it has no search text to return.
+      expect(loginHref).toBe(signIn);
     }
-    expect(loginHref).toBe(signIn);
     mount(loginHref!, <LoginForm />);
     submitPassword();
-    await expectBlankRequest();
+    await (source === 'email verification' ? expectBlankRequest() : expectPrefilledRequest());
   },
 );
 
-it.each([false, true])('returns to a blank request by magic link with prior return slot = %s', async (hasPriorReturn) => {
+it.each([false, true])('returns the search text to the draft by magic link with prior return slot = %s', async (hasPriorReturn) => {
   const { loginHref } = startFromSearch();
   if (hasPriorReturn) saveRequestAuthReturn('email', '/requests/ordinary');
   mount(loginHref, <LoginForm />);
@@ -204,11 +213,11 @@ it.each([false, true])('returns to a blank request by magic link with prior retu
   fireEvent.change(screen.getByLabelText('Email'), { target: { value: account.email } });
   fireEvent.click(screen.getByRole('button', { name: 'Send email link' }));
   await screen.findByText(/Email link requested for/);
-  expect(JSON.parse(localStorage.getItem('request_auth_return')!).path).toBe(form);
+  expect(JSON.parse(localStorage.getItem('request_auth_return')!).path).toBe(prefilled);
 
   sessionStorage.clear(); // The email link can open in a fresh tab.
   mount('/auth/verify?token=magic-token', <VerifyMagicLinkPage />);
-  await expectBlankRequest();
+  await expectPrefilledRequest();
   expect(localStorage.getItem('request_auth_return')).toBeNull();
 });
 
