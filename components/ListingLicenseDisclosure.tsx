@@ -373,6 +373,7 @@ export default function ListingLicenseDisclosure({
             ))}
             <details>
               <summary className="cursor-pointer font-medium text-indigo-700">SHA-256 fingerprints</summary>
+              <p className="mt-3">These are the values of our licence records. They are different from the checksum of a downloaded file.</p>
               <dl className="mt-3 space-y-2">
                 {documents.map((document) => (
                   <div key={document.kind}>
