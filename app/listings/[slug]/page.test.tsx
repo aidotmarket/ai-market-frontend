@@ -283,7 +283,8 @@ describe('listing description metadata', () => {
     expect(metadata.description).toMatch(/^Coverage Approved coverage and source notes\. More details\./);
     expect((metadata.description as string).length).toBeGreaterThanOrEqual(140);
     expect((metadata.description as string).length).toBeLessThanOrEqual(160);
-    expect(metadata.description).toMatch(/details\.…$|details…$/);
+    // Whole sentences are kept, so the cut ends at a full stop rather than mid-sentence.
+    expect(metadata.description).toMatch(/details\.$/);
   });
 
   it('caps document title at 65 chars with template and emits canonical URL for legacy slug reads', async () => {

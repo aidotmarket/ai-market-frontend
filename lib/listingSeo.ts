@@ -17,10 +17,14 @@ export const META_DESCRIPTION_MIN_LENGTH = 140;
 export const META_DESCRIPTION_MAX_LENGTH = 160;
 const ELLIPSIS = '…';
 
+// Padding must be true for every ordinary listing page, including listings that
+// cannot be bought right now (pending terms, held, paused) or have no schema or
+// licence. Each page always shows the price, the question form and the
+// non-custodial notice; claims beyond that belong to the seller's own copy.
 const CONTEXT_SENTENCES = [
-  'Available on ai.market, the non-custodial data marketplace.',
-  'Preview the schema, check the licence terms and buy with peer-to-peer delivery.',
-  'Ask the seller a question before you buy.',
+  'Listed on ai.market, the non-custodial data marketplace.',
+  'See the price and the full listing details, and ask the seller a question.',
+  'View the listing on ai.market.',
 ];
 
 function collapse(value: string): string {
@@ -50,6 +54,16 @@ export function listingSeoTitle(title: string | null | undefined): string {
   return truncateOnWordBoundary(title ?? '', MAX_LISTING_TITLE_LENGTH) || 'Dataset';
 }
 
+/** The longest run of complete sentences from the start of `text` within `max` chars. */
+function wholeSentences(text: string, max: number): string {
+  let end = 0;
+  for (const match of text.matchAll(/[.!?](?=\s)/gu)) {
+    if (match.index + 1 > max) break;
+    end = match.index + 1;
+  }
+  return text.slice(0, end);
+}
+
 function endSentence(text: string): string {
   return /[.!?…]$/u.test(text) ? text : `${text}.`;
 }
@@ -64,14 +78,20 @@ export function listingMetaDescription(source: string | null | undefined,
   options: {category?: string | null, pad?: boolean} = {}): string {
   const base = collapse(plainTextExcerpt(source ?? ''));
   if (!base) return '';
+  let kept = base;
   if (base.length > META_DESCRIPTION_MAX_LENGTH) {
-    return truncateOnWordBoundary(base, META_DESCRIPTION_MAX_LENGTH);
+    // Keep whole sentences where one fits, so a cut never drops the end of a
+    // seller's sentence (for example "commercial use except resale").
+    const sentences = wholeSentences(base, META_DESCRIPTION_MAX_LENGTH);
+    if (sentences.length >= META_DESCRIPTION_MIN_LENGTH) return sentences;
+    if (!sentences || options.pad === false) return truncateOnWordBoundary(base, META_DESCRIPTION_MAX_LENGTH);
+    kept = sentences;
   }
-  if (base.length >= META_DESCRIPTION_MIN_LENGTH || options.pad === false) return base;
-  let text = endSentence(base);
+  if (kept.length >= META_DESCRIPTION_MIN_LENGTH || options.pad === false) return kept;
+  let text = endSentence(kept);
   const category = options.category ? collapse(options.category) : '';
   const context = category
-    ? [`${category} data available on ai.market, the non-custodial data marketplace.`, ...CONTEXT_SENTENCES.slice(1)]
+    ? [`${category} data listed on ai.market, the non-custodial data marketplace.`, ...CONTEXT_SENTENCES.slice(1)]
     : CONTEXT_SENTENCES;
   for (const sentence of context) {
     if (text.length >= META_DESCRIPTION_MIN_LENGTH) break;
@@ -99,7 +119,11 @@ export function isSafeCanonicalSlug(slug: unknown): slug is string {
  */
 export function canonicalListingRedirect(requestedSlug: string, canonicalSlug: string | null | undefined,
   version: string | null = null, lang: string | null = null): string | null {
-  if (!isSafeCanonicalSlug(canonicalSlug) || safeDecode(requestedSlug) === canonicalSlug) return null;
+  // The route param may arrive decoded or still encoded; either form matching
+  // means this is already the canonical URL (a slug with a literal "%41" would
+  // otherwise redirect to itself forever).
+  if (!isSafeCanonicalSlug(canonicalSlug) || requestedSlug === canonicalSlug
+    || safeDecode(requestedSlug) === canonicalSlug) return null;
   const params = new URLSearchParams();
   if (version !== null) params.set('version', version);
   if (lang !== null && /^[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8})*$/.test(lang)) params.set('lang', lang);

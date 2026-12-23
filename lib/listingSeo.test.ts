@@ -76,9 +76,44 @@ describe('listingMetaDescription', () => {
 
   it('pads short copy with marketplace context into the 140-160 range', () => {
     const result = listingMetaDescription('Approved coverage and source notes', {category: 'Business'});
-    expect(result.startsWith('Approved coverage and source notes. Business data available on ai.market')).toBe(true);
+    expect(result.startsWith('Approved coverage and source notes. Business data listed on ai.market')).toBe(true);
     expect(result.length).toBeGreaterThanOrEqual(META_DESCRIPTION_MIN_LENGTH);
     expect(result.length).toBeLessThanOrEqual(META_DESCRIPTION_MAX_LENGTH);
+  });
+
+  it('never pads with claims that are false for listings that cannot be bought or lack a schema or licence', () => {
+    // Pending-terms, held and paused listings use this padding too, and many have no schema or licence.
+    for (const source of ['x', 'Approved coverage and source notes', 'Hourly vessel tracks']) {
+      for (const category of [null, 'Business']) {
+        const result = listingMetaDescription(source, {category});
+        expect(result.length).toBeGreaterThanOrEqual(META_DESCRIPTION_MIN_LENGTH);
+        expect(result.length).toBeLessThanOrEqual(META_DESCRIPTION_MAX_LENGTH);
+        const padding = result.slice(source.length).toLowerCase();
+        for (const claim of ['buy', 'schema', 'licen', 'peer-to-peer', 'free', 'available']) {
+          expect(padding).not.toContain(claim);
+        }
+      }
+    }
+  });
+
+  it('keeps whole seller sentences rather than cutting off a licence limit', () => {
+    const first = 'Hourly air quality readings from 900 municipal sensors across Europe, with station metadata.';
+    const limit = 'Commercial use is permitted for internal analytics only and never for resale or redistribution.';
+    const result = listingMetaDescription(`${first} ${limit}`);
+    expect(result).not.toContain('Commercial use');
+    expect(result.startsWith(`${first} Listed on ai.market`)).toBe(true);
+    expect(result.length).toBeGreaterThanOrEqual(META_DESCRIPTION_MIN_LENGTH);
+    expect(result.length).toBeLessThanOrEqual(META_DESCRIPTION_MAX_LENGTH);
+    // Samples and public references are never padded; they fall back to the word-boundary cut.
+    expect(listingMetaDescription(`${first} ${limit}`, {pad: false}))
+      .toBe(truncateOnWordBoundary(`${first} ${limit}`, META_DESCRIPTION_MAX_LENGTH));
+  });
+
+  it('ends at a sentence when whole sentences already fill 140-160 chars', () => {
+    const first = 'Daily retail prices for 40,000 grocery products across 1,200 US stores, with promotions and unit sizes.';
+    const second = 'Brand, category and store geography are included.';
+    const result = listingMetaDescription(`${first} ${second} Commercial use excludes resale to data brokers.`);
+    expect(result).toBe(`${first} ${second}`);
   });
 
   it('keeps copy that is already 140-160 chars', () => {
@@ -111,6 +146,13 @@ describe('canonicalListingRedirect', () => {
     expect(canonicalListingRedirect(encodeURIComponent(canonical), canonical)).toBeNull();
     expect(canonicalListingRedirect(legacy, undefined)).toBeNull();
     expect(canonicalListingRedirect('%E0%A4%A', 'x')).toBe('/listings/x');
+  });
+
+  it('does not loop on a canonical slug that contains a percent sign', () => {
+    // The redirect target encodes "%" as "%25"; the next request may carry the param decoded or encoded.
+    expect(canonicalListingRedirect('x%41', 'x%41')).toBeNull();
+    expect(canonicalListingRedirect('x%2541', 'x%41')).toBeNull();
+    expect(canonicalListingRedirect('100%-data', '100%-data')).toBeNull();
   });
 
   it('rejects dot-segments, slashes and control characters in canonical slugs', () => {
