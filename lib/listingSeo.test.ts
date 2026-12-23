@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
   MAX_DOCUMENT_TITLE_LENGTH,
+  MAX_LISTING_TITLE_LENGTH,
   META_DESCRIPTION_MAX_LENGTH,
-  META_DESCRIPTION_MIN_LENGTH,
   TITLE_TEMPLATE_SUFFIX,
   canonicalListingRedirect,
   isSafeCanonicalSlug,
@@ -11,6 +11,8 @@ import {
   truncateOnWordBoundary,
 } from './listingSeo';
 
+// A high surrogate not followed by a low one, or a low one not preceded by a high one (non-unicode regex).
+const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
 const words = (text: string) => text.replace(/…$/u, '').split(' ');
 
 function expectWholeWords(result: string, source: string) {
@@ -65,67 +67,88 @@ describe('listingMetaDescription', () => {
   const long = 'Daily retail price observations for 40,000 grocery products across 1,200 stores in the United States, '
     + 'including promotions, unit sizes, brand, category hierarchy and store geography, updated every morning.';
 
-  it('truncates long copy to 140-160 chars on a word boundary', () => {
+  it('cuts long copy to 160 chars on a word boundary, ending in "…"', () => {
     const result = listingMetaDescription(long);
-    expect(result.length).toBeGreaterThanOrEqual(META_DESCRIPTION_MIN_LENGTH);
     expect(result.length).toBeLessThanOrEqual(META_DESCRIPTION_MAX_LENGTH);
     expect(result.endsWith('…')).toBe(true);
     expect(result).not.toMatch(/\.\.\.$/);
     expectWholeWords(result, long);
   });
 
-  it('pads short copy with marketplace context into the 140-160 range', () => {
-    const result = listingMetaDescription('Approved coverage and source notes', {category: 'Business'});
-    expect(result.startsWith('Approved coverage and source notes. Business data listed on ai.market')).toBe(true);
-    expect(result.length).toBeGreaterThanOrEqual(META_DESCRIPTION_MIN_LENGTH);
-    expect(result.length).toBeLessThanOrEqual(META_DESCRIPTION_MAX_LENGTH);
+  it('keeps short copy short and adds nothing the seller did not write', () => {
+    expect(listingMetaDescription('Approved coverage and source notes')).toBe('Approved coverage and source notes');
+    expect(listingMetaDescription('x')).toBe('x');
   });
 
-  it('never pads with claims that are false for listings that cannot be bought or lack a schema or licence', () => {
-    // Pending-terms, held and paused listings use this padding too, and many have no schema or licence.
-    for (const source of ['x', 'Approved coverage and source notes', 'Hourly vessel tracks']) {
-      for (const category of [null, 'Business']) {
-        const result = listingMetaDescription(source, {category});
-        expect(result.length).toBeGreaterThanOrEqual(META_DESCRIPTION_MIN_LENGTH);
-        expect(result.length).toBeLessThanOrEqual(META_DESCRIPTION_MAX_LENGTH);
-        const padding = result.slice(source.length).toLowerCase();
-        for (const claim of ['buy', 'schema', 'licen', 'peer-to-peer', 'free', 'available']) {
-          expect(padding).not.toContain(claim);
-        }
-      }
+  it('never drops a licence limit after an abbreviation without marking the cut', () => {
+    // Council MEDIUM 1 inputs: "U.S.", "e.g." and "approx." are not sentence ends.
+    const inputs = [
+      'Tick-level quotes for 4,000 equities listed on major exchanges. Commercial use is permitted in the U.S. '
+        + 'only for licensed broker-dealers and never for redistribution to any third party.',
+      'Licensed for use by U.S. persons only, e.g. registered investment advisers, and not for redistribution '
+        + 'to retail clients, data vendors or any affiliate outside the licensed entity.',
+      'Sensor readings, approx. 5 million rows of hourly temperature, humidity and pressure from industrial sites, '
+        + 'licensed for internal research only and never for resale.',
+    ];
+    for (const input of inputs) {
+      const result = listingMetaDescription(input);
+      expect(result.length).toBeLessThanOrEqual(META_DESCRIPTION_MAX_LENGTH);
+      if (result !== input) expect(result.endsWith('…')).toBe(true);
+      expect(input.startsWith(result.replace(/…$/u, ''))).toBe(true);
+      expect(result).not.toContain('ai.market');
     }
   });
 
-  it('keeps whole seller sentences rather than cutting off a licence limit', () => {
-    const first = 'Hourly air quality readings from 900 municipal sensors across Europe, with station metadata.';
-    const limit = 'Commercial use is permitted for internal analytics only and never for resale or redistribution.';
-    const result = listingMetaDescription(`${first} ${limit}`);
-    expect(result).not.toContain('Commercial use');
-    expect(result.startsWith(`${first} Listed on ai.market`)).toBe(true);
-    expect(result.length).toBeGreaterThanOrEqual(META_DESCRIPTION_MIN_LENGTH);
-    expect(result.length).toBeLessThanOrEqual(META_DESCRIPTION_MAX_LENGTH);
-    // Samples and public references are never padded; they fall back to the word-boundary cut.
-    expect(listingMetaDescription(`${first} ${limit}`, {pad: false}))
-      .toBe(truncateOnWordBoundary(`${first} ${limit}`, META_DESCRIPTION_MAX_LENGTH));
-  });
-
-  it('ends at a sentence when whole sentences already fill 140-160 chars', () => {
-    const first = 'Daily retail prices for 40,000 grocery products across 1,200 US stores, with promotions and unit sizes.';
-    const second = 'Brand, category and store geography are included.';
-    const result = listingMetaDescription(`${first} ${second} Commercial use excludes resale to data brokers.`);
-    expect(result).toBe(`${first} ${second}`);
-  });
-
-  it('keeps copy that is already 140-160 chars', () => {
-    const exact = 'x'.repeat(10) + ' ' + 'word '.repeat(27).trim();
-    expect(exact.length).toBeGreaterThanOrEqual(140);
-    expect(listingMetaDescription(exact)).toBe(exact);
-  });
-
   it('strips Markdown and keeps empty copy empty', () => {
-    expect(listingMetaDescription('## Coverage\n**Approved** [notes](https://example.org)')).toMatch(/^Coverage Approved notes\. /);
+    expect(listingMetaDescription('## Coverage\n**Approved** [notes](https://example.org)')).toBe('Coverage Approved notes');
     expect(listingMetaDescription('')).toBe('');
     expect(listingMetaDescription(null)).toBe('');
+  });
+});
+
+describe('text without word boundaries', () => {
+  const zh = '本数据集包含中国三十一个省级行政区二零一五年至二零二四年的逐日空气质量监测数据，涵盖细颗粒物、可吸入颗粒物、二氧化硫、二氧化氮、臭氧和一氧化碳等主要污染物浓度，以及监测站点的经纬度、海拔和所属城市信息。';
+
+  it('cuts a long zh-Hans description by characters within the limit and never empty', () => {
+    const source = zh.repeat(2);
+    expect(source.length).toBeGreaterThan(META_DESCRIPTION_MAX_LENGTH);
+    const result = listingMetaDescription(source);
+    expect(result.length).toBeLessThanOrEqual(META_DESCRIPTION_MAX_LENGTH);
+    expect(result.length).toBeGreaterThan(META_DESCRIPTION_MAX_LENGTH - 5);
+    expect(result.endsWith('…')).toBe(true);
+    expect(source.startsWith(result.slice(0, -1))).toBe(true);
+  });
+
+  it('cuts a long zh-Hans title within the limit and never to "Dataset"', () => {
+    const title = zh.slice(0, 60);
+    const seo = listingSeoTitle(title);
+    expect((seo + TITLE_TEMPLATE_SUFFIX).length).toBeLessThanOrEqual(MAX_DOCUMENT_TITLE_LENGTH);
+    expect(seo).not.toBe('Dataset');
+    expect(seo.length).toBeGreaterThan(MAX_LISTING_TITLE_LENGTH - 5);
+    expect(seo.endsWith('…')).toBe(true);
+    expect(title.startsWith(seo.slice(0, -1))).toBe(true);
+  });
+
+  it('cuts by characters after a short Latin prefix rather than keeping only the prefix', () => {
+    const result = listingMetaDescription(`2024 ${zh.repeat(2)}`);
+    expect(result.length).toBeGreaterThan(META_DESCRIPTION_MAX_LENGTH - 5);
+  });
+
+  it('cuts one very long token by characters', () => {
+    const result = truncateOnWordBoundary('a'.repeat(100), 20);
+    expect(result).toBe(`${'a'.repeat(19)}…`);
+  });
+
+  it('never splits a surrogate pair or a combined character', () => {
+    for (const unit of ['😀', '👩‍👩‍👧', 'e\u0301', '🇨🇳']) {
+      for (let max = 2; max < 30; max++) {
+        const result = truncateOnWordBoundary(unit.repeat(40), max);
+        expect(result.length).toBeLessThanOrEqual(max);
+        expect(result.endsWith('…')).toBe(true);
+        expect(result).not.toMatch(LONE_SURROGATE);
+        expect(result.slice(0, -1).split(unit).every(part => part === '')).toBe(true);
+      }
+    }
   });
 });
 
@@ -164,11 +187,5 @@ describe('canonicalListingRedirect', () => {
     expect(canonicalListingRedirect(legacy, '..')).toBeNull();
     expect(canonicalListingRedirect(legacy, '.')).toBeNull();
     expect(canonicalListingRedirect(legacy, '../admin')).toBeNull();
-  });
-
-  it('preserves valid BCP-47 lang alongside version and drops invalid lang values', () => {
-    expect(canonicalListingRedirect(legacy, canonical, null, 'es')).toBe(`/listings/${canonical}?lang=es`);
-    expect(canonicalListingRedirect(legacy, canonical, 'v2', 'zh-Hans')).toBe(`/listings/${canonical}?version=v2&lang=zh-Hans`);
-    expect(canonicalListingRedirect(legacy, canonical, 'v2', 'not valid!')).toBe(`/listings/${canonical}?version=v2`);
   });
 });

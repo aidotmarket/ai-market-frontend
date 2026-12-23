@@ -202,10 +202,6 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
           if (isSafeCanonicalSlug(slug) && slug !== decodedRef) {
             targetUrl = new URL(`/listings/${encodeURIComponent(slug)}`, request.url);
             if (version !== null) targetUrl.searchParams.set('version', version);
-            const lang = request.nextUrl.searchParams.get('lang')?.trim();
-            if (lang && /^[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8})*$/.test(lang)) {
-              targetUrl.searchParams.set('lang', lang);
-            }
             carryAIReferralTag(request, targetUrl);
             targetNoindex = 'noindex' in payload && payload.noindex === true;
           } else {

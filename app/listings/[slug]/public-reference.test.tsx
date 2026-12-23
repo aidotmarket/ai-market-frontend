@@ -284,8 +284,8 @@ describe('public-source reference route', () => {
     const metadata = await generateMetadata({ params: Promise.resolve({ slug: listing.slug }) });
     const { metadata: root } = await import('../../layout');
     const jsonld = JSON.parse(document.querySelector('script[type="application/ld+json"]')!.textContent!);
-    // References only get Markdown cleanup + word-boundary truncation (no purchase padding).
-    const expected = summary === undefined ? listingMetaDescription(listing.description, { pad: false }) : summary;
+    // References get the same Markdown cleanup and 160-char cut as every listing.
+    const expected = summary === undefined ? listingMetaDescription(listing.description) : summary;
 
     for (const fields of [metadata, metadata.openGraph, metadata.twitter]) {
       if (expected === null) expect(fields).not.toHaveProperty('description');

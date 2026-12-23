@@ -20,7 +20,6 @@ import { NextRequest, type NextFetchEvent } from 'next/server';
 import {middleware} from '@/middleware';
 import {LISTING_DATA_HEADER} from '@/lib/listing-http-status';
 import { listingMetaDescription } from '@/lib/listingSeo';
-import { formatMarketplaceCategoryName } from '@/lib/marketplaceCategories';
 import { LISTING_DETAILS_ID } from '@/lib/listing-details-anchor';
 
 vi.mock('next/headers', () => ({ headers: vi.fn(async () => new Headers()) }));
@@ -176,8 +175,7 @@ describe('corrected backend 1ad9300 real composed detail wire',()=>{
       expect(docs.previousElementSibling?.querySelector('h2')?.textContent).toBe('Approved coverage');
     }
     expect(document.body.textContent).toContain(CORRECTION_NOTICE_BUYER);
-    expect(await generateMetadata({params})).toMatchObject({title:wire.title,
-      description:listingMetaDescription(projectedSummary,{category:formatMarketplaceCategoryName(wire.category)})});
+    expect(await generateMetadata({params})).toMatchObject({title:wire.title,description:listingMetaDescription(projectedSummary)});
     for(const [,options] of fetch.mock.calls)expect(options).toEqual({cache:'no-store'});
     expect(JSON.stringify(wire)).toBe(before);
   });
@@ -261,9 +259,8 @@ describe('listing description metadata', () => {
     const metadata = await generateMetadata({ params: Promise.resolve({ slug: listing.slug }) });
     const { metadata: root } = await import('../../layout');
     const raw = summary === undefined ? conflictingShortDescription : summary;
-    // Approved copy is padded/truncated to a 140-160 char word-boundary description (S2179 C2).
-    const expected = raw ? listingMetaDescription(raw, { category: formatMarketplaceCategoryName(listing.category) }) : raw;
-    if (expected) expect(expected.length).toBeGreaterThanOrEqual(140);
+    // Approved copy is cut to 160 chars; nothing is added (S2179 C2).
+    const expected = raw ? listingMetaDescription(raw) : raw;
     if (expected) expect(expected.length).toBeLessThanOrEqual(160);
 
     for (const fields of [metadata, metadata.openGraph, metadata.twitter]) {
@@ -281,10 +278,8 @@ describe('listing description metadata', () => {
     const metadata = await generateMetadata({ params: Promise.resolve({ slug: listing.slug }) });
     expect(metadata).toHaveProperty('description', listingMetaDescription(description));
     expect(metadata.description).toMatch(/^Coverage Approved coverage and source notes\. More details\./);
-    expect((metadata.description as string).length).toBeGreaterThanOrEqual(140);
     expect((metadata.description as string).length).toBeLessThanOrEqual(160);
-    // Whole sentences are kept, so the cut ends at a full stop rather than mid-sentence.
-    expect(metadata.description).toMatch(/details\.$/);
+    expect(metadata.description).toMatch(/…$/);
   });
 
   it('caps document title at 65 chars with template and emits canonical URL for legacy slug reads', async () => {
@@ -304,8 +299,9 @@ describe('listing description metadata', () => {
     expect(renderedTitle.length).toBeLessThanOrEqual(65);
     expect(String(metadata.title)).toMatch(/…$/);
     expect(metadata.alternates?.canonical).toBe(`https://ai.market/listings/${canonicalSlug}`);
-    expect((metadata.description as string).length).toBeGreaterThanOrEqual(140);
-    expect((metadata.description as string).length).toBeLessThanOrEqual(160);
+    expect(metadata.description).toBe('Hourly vessel tracks');
+    expect(metadata.openGraph).toMatchObject({title: metadata.title, images: [expect.objectContaining({alt: metadata.title})]});
+    expect(metadata.twitter).toMatchObject({title: metadata.title});
   });
 
   it('wires listing.share_card_url into openGraph.images and twitter.images with /og/home.png fallback (J7-02)', async () => {

@@ -51,7 +51,7 @@ const DATASET_JSONLD_ENABLED = process.env.NEXT_PUBLIC_ENABLE_DATASET_JSONLD !==
 
 interface Props {
   params: Promise<{ slug: string }>;
-  searchParams?: Promise<{ version?: string | string[]; lang?: string | string[] }>;
+  searchParams?: Promise<{ version?: string | string[] }>;
 }
 
 export async function generateMetadata({ params }: Props): Promise<Metadata> {
@@ -75,18 +75,15 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
   }
 
   const sample = generatedSampleState(listing) !== 'ordinary' ? samplePresentation(listing) : null;
-  // <= 65-char document title (layout adds " | ai.market") and a 140-160 char
-  // word-boundary description; withheld (undefined) copy stays omitted.
+  // <= 65-char document title (layout adds " | ai.market"), shared by Open Graph,
+  // Twitter and the image alt text; the seller's description cut to 160 chars.
+  // Withheld (undefined) copy stays omitted.
   const title = listingSeoTitle(sample?.title ?? listing.title);
-  const reference = getListingAvailability(listing).kind === 'public-source-reference';
   const sourceDescription = sample ? sample.description
     : 'summary' in listing ? listing.summary ?? undefined
-    : reference ? listing.description || ''
+    : getListingAvailability(listing).kind === 'public-source-reference' ? listing.description || ''
     : listing.short_description || listing.description || '';
-  const description = sourceDescription === undefined ? undefined : listingMetaDescription(sourceDescription, {
-    pad: !sample && !reference,
-    category: listing.category ? formatMarketplaceCategoryName(listing.category) : null,
-  });
+  const description = sourceDescription === undefined ? undefined : listingMetaDescription(sourceDescription);
   const descriptionMetadata = description === undefined ? {} : { description };
   const ogImage = listing.share_card_url || '/og/home.png';
 
@@ -130,10 +127,7 @@ function listingsBreadcrumbHref(referrer: string | null): string {
 
 export default async function ListingDetailPage({ params, searchParams }: Props) {
   const { slug } = await params;
-  const resolvedSearchParams = await searchParams;
-  const version = resolvedSearchParams?.version;
-  const rawLang = Array.isArray(resolvedSearchParams?.lang) ? resolvedSearchParams?.lang[0] : resolvedSearchParams?.lang;
-  const requestedLang = rawLang && /^[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8})*$/.test(rawLang.trim()) ? rawLang.trim() : null;
+  const version = (await searchParams)?.version;
   const requestedVersionId = (Array.isArray(version) ? version[0] : version) ?? null;
 
   const requestHeaders = await headers();
@@ -156,7 +150,7 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
     notFound();
   }
   // Legacy seller-<uuid> or historical slug: send visitors and crawlers to the canonical keyword URL.
-  const canonicalRedirect = canonicalListingRedirect(slug, listing.slug, requestedVersionId, requestedLang);
+  const canonicalRedirect = canonicalListingRedirect(slug, listing.slug, requestedVersionId);
   if (canonicalRedirect) permanentRedirect(canonicalRedirect);
 
   const breadcrumbHref = listingsBreadcrumbHref(requestHeaders.get('referer'));
