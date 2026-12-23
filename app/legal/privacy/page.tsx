@@ -1,5 +1,6 @@
 import { buyerRequestAnonymizationEnabled } from '@/lib/buyer-request-publication';
 import type { Metadata } from 'next';
+import { VectoraizPrivacySection } from '@/components/vectoraiz/VectoraizLegalSections';
 
 export const metadata: Metadata = {
   alternates: { canonical: '/legal/privacy' },
@@ -102,6 +103,7 @@ export default function PrivacyNoticePage() {
           <a href="mailto:privacy@ai.market">privacy@ai.market</a>.
         </p>
       </div>
+      <VectoraizPrivacySection />
     </div>
   );
 }
