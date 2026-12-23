@@ -179,15 +179,17 @@ test('blank optional fields preserve the existing payload contract', async () =>
   } finally { await h.close(); }
 });
 
-for (const [detail, message] of [
-  ['Correct this draft', 'Correct this draft'],
-  [[{ loc: ['body', 'description'], msg: 'too short' }], 'description: too short'],
-  [{ reason: 'Synthetic rejection' }, '{"reason":"Synthetic rejection"}'],
-]) test(`ordinary rejection retains all fields: ${message}`, async () => {
+// The server's text, field paths and objects are never shown; a 422 always reads the same.
+const rejected = "Some details weren't accepted. Check the description, categories and budget, then save your draft again.";
+for (const [detail, label] of [
+  ['Correct this draft', 'text'],
+  [[{ loc: ['body', 'description'], msg: 'too short' }], 'field list'],
+  [{ reason: 'Synthetic rejection' }, 'object'],
+]) test(`ordinary rejection retains all fields: ${label}`, async () => {
   const h = await mounted();
   try {
     await h.fill(); await h.submit(); await h.settle(0, validationError(detail));
-    assert.deepEqual(h.toasts, [[message, 'error']]);
+    assert.deepEqual(h.toasts, [[rejected, 'error']]);
     assert.deepEqual(h.values(), fields);
     assert.deepEqual(h.pushes, []); assert.equal(h.button().disabled, false);
     await h.fill({ description: 'Corrected synthetic description' });

@@ -1189,16 +1189,18 @@ export default function DataRequestDetailClient({
 
   if (!request || readError === 'unavailable') {
     const loginHref = responseSignInHref ?? `/login?redirect=${encodeURIComponent(ownerRequestHref({ id: slug, slug: null }))}`;
+    // Signed out, a private draft and a missing request read the same, so the page never confirms that one exists.
+    const offerSignIn = !readError && !isAuthenticated && isRequestId(slug);
     return (
       <div className="mx-auto max-w-3xl px-4 sm:px-6 lg:px-8 py-16 text-center">
         <h1 className="text-2xl font-bold text-gray-900 mb-2">{readError === 'gone' ? 'Request no longer available' : readError === 'unavailable' ? 'Request could not be loaded' : 'Request not found'}</h1>
-        <p className="text-gray-500 mb-6">{readError === 'gone' ? 'This request is no longer available.' : readError === 'unavailable' ? 'This request is temporarily unavailable. Try loading it again.' : 'This data request was removed or does not exist.'}</p>
+        <p className="text-gray-500 mb-6">{readError === 'gone' ? 'This request is no longer available.' : readError === 'unavailable' ? 'This request is temporarily unavailable. Try loading it again.' : offerSignIn ? 'If this is your private request, please sign in to continue. Otherwise, it was removed or does not exist.' : 'This data request was removed or does not exist.'}</p>
         {readError === 'unavailable' && (
           <button type="button" onClick={retryRead} className="mr-3 rounded-lg border border-gray-300 px-6 py-2.5 text-sm font-medium text-gray-700 hover:bg-gray-50">
             Retry
           </button>
         )}
-        {!readError && !isAuthenticated && isRequestId(slug) && (
+        {offerSignIn && (
           <Link href={loginHref} className="mr-3 text-sm text-[#3F51B5] underline">
             Sign in to continue
           </Link>

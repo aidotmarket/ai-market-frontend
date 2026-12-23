@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { validateListingRedirect, validateRedirect } from './redirect';
+import { readRequestPrefillTarget, requestPrefillHref } from './request-prefill';
 
 describe('validateRedirect', () => {
   it('validates the payment-method return path with its query intact', () => {
@@ -116,23 +117,48 @@ describe('validateRedirect request prefill targets (HIGH-492-1)', () => {
     'similar to https://physionet.org',
     'CSV/Parquet, 2023+ SKU: daily & weekly',
     'a=b?c#d@e',
-  ])('returns a single-encoded /requests/new#q= target verbatim for %s', async (query) => {
-    const { requestPrefillHref, readRequestPrefillTarget } = await import('./request-prefill');
+    `"quoted" & 'single' #tag`,
+    'Données météo 東京 данные',
+  ])('returns a single-encoded /requests/new#q= target verbatim for %s', (query) => {
     const target = requestPrefillHref(query);
     expect(validateRedirect(target, '/listings')).toBe(target);
     expect(readRequestPrefillTarget(validateRedirect(target, '/listings'))).toBe(query);
   });
 
   it.each([
+    '//evil.example/requests/new#q=x',
+    'https://evil.example/requests/new#q=x',
+    '/\\evil.example/requests/new#q=x',
     '/requests/new#q=x//evil.example',
     '/requests/new#q=https://evil.example',
     '/requests/new#q=ok&next=//evil.example',
+    '/requests/new#q=a#q=b',
     '/requests/new#q=%ZZ',
+    '/requests/new#q=x%0d%0aLocation:%20https://evil.example',
     '/requests/newer#q=x',
-  ])('does not short-circuit malformed prefill target %s', (target) => {
+    '/requests/new/..//evil.example#q=x',
+    '%2F%2Fevil.example%2Frequests%2Fnew%23q%3Dx',
+    'javascript:alert(1)//requests/new#q=x',
+  ])('keeps a malformed prefill target %s on this site', (target) => {
     const result = validateRedirect(target, '/listings');
-    expect(result.includes('evil.example') && !result.startsWith('/requests/')).toBe(false);
+    const url = new URL(result, 'https://ai.market');
+    expect(url.origin).toBe('https://ai.market');
+    expect(result.startsWith('/')).toBe(true);
     expect(result.startsWith('//')).toBe(false);
-    expect(result.includes('://')).toBe(false);
+    expect(result).not.toMatch(/\\|:\/\//);
+    // None of these is an exact /requests/new#q=<one component> target, so none skips the decoding checks.
+    expect(readRequestPrefillTarget(target)).toBe('');
   });
+
+  it.each(['//evil.example', 'https://evil.example/x?y=1#z', '\\evil.example'])(
+    'keeps search text that looks like an address %s inside the fragment',
+    (query) => {
+      const target = requestPrefillHref(query);
+      const url = new URL(validateRedirect(target, '/listings'), 'https://ai.market');
+      expect(url.href).toBe(`https://ai.market${target}`);
+      expect(url.pathname).toBe('/requests/new');
+      expect(url.search).toBe('');
+      expect(readRequestPrefillTarget(url.pathname + url.hash)).toBe(query);
+    },
+  );
 });
