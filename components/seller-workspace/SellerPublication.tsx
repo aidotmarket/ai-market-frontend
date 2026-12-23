@@ -22,6 +22,7 @@ import {useEvaluationOnlyLicenceCapability,useEvaluationOnlyStockVerification} f
 import {EVALUATION_ONLY_SELLER_SUMMARY} from '@/lib/evaluationOnlyLicenceCopy';
 import {legalIdentityFailure,LEGAL_IDENTITY_SUPPORT_PATH} from '@/api/sellerLegalIdentity';
 import SellerTermsRefusalNotice from '@/components/legal/SellerTermsRefusalNotice';
+import AcceptedTermsCoverChange from '@/components/legal/AcceptedTermsCoverChange';
 import {currentSellerTermsReturnPath,sellerTermsRefusal,WORKSPACE_PUBLISH_RETURN,type SellerTermsRefusal} from '@/lib/seller-terms-refusal';
 export default function SellerPublication({approval,firstPublicationPrice,active,rendered,standalone=false,showSample,onPublished,onDisabled}:{approval:ApprovalReceipt;firstPublicationPrice?:string;active:boolean;rendered:boolean;standalone?:boolean;showSample?:boolean;onPublished?:(receipt:PublicationReceipt)=>void;onDisabled?:()=>void}) {
   const workspaceFlow=useListingFlow();
@@ -155,7 +156,9 @@ export default function SellerPublication({approval,firstPublicationPrice,active
       {evaluationOnly && !evaluationOnlyEnabled && <p role="alert" className="text-sm text-red-800">{LICENSE_SELECTION_INVALID}</p>}
       {stock.failed && <p role="alert" className="text-sm text-red-800">The licence documents could not be verified.</p>}
       {priceBlocked && <p role="status" className="text-sm text-amber-900">{priceCopy.publish} <DescribeListingAction/></p>}
-      {state.publication_available ? <button type="button" onClick={publish} disabled={busy || !active || !rendered || priceBlocked || stale || !!licenceRefusal || !licenseReady || !preparationReady || !stock.ready} className="rounded-lg bg-indigo-700 px-4 py-2.5 text-sm font-semibold text-white disabled:opacity-50">{busy?'Publishing…':amendment?'Publish sample change':'Publish this listing'}</button>:
+      {state.publication_available ? <><button type="button" onClick={publish} disabled={busy || !active || !rendered || priceBlocked || stale || !!licenceRefusal || !licenseReady || !preparationReady || !stock.ready} className="rounded-lg bg-indigo-700 px-4 py-2.5 text-sm font-semibold text-white disabled:opacity-50">{busy?'Publishing…':amendment?'Publish sample change':'Publish this listing'}</button>
+        {/* A sample change or a new version changes a listing published before; a first publication keeps its own Terms step. */}
+        {priceReadOnly&&<AcceptedTermsCoverChange/>}</>:
         <p className="text-sm text-gray-600">Publishing is not enabled in this workspace yet. Your approval is saved. Open Your listings to manage your listings. <Link href="/dashboard/listings" className="underline">Your listings</Link></p>}
       {state.publication_available && !amendment && requiresSignedPreparation && !signedPreparation && <p role="status" className="text-sm text-amber-900">
         {approval.license_selection ? 'Prepare and sign the licence for this approved change before publishing.'

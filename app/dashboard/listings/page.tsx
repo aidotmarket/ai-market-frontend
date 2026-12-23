@@ -9,7 +9,6 @@ import { getMyListings, getPendingSellerTermsListings, unpublishListing, deleteL
 import { getConnectStatus } from '@/api/connect';
 import { useToast } from '@/components/Toast';
 import SellerShareControls, { type ListingShareRequests } from '@/components/listings/SellerShareControls';
-import { useTermsGate } from '@/components/legal/TermsGate';
 import { useServedTermsVersion } from '@/components/legal/VersionedTermsCopy';
 import { formatMarketplaceCategoryName } from '@/lib/marketplaceCategories';
 import { formatPrice, formatDate } from '@/lib/format';
@@ -49,7 +48,6 @@ function OwnerListings({ userId }: { userId: string }) {
   const [payoutsStatus, setPayoutsStatus] = useState<PayoutsStatus>('unknown');
   const router = useRouter();
   const { toast } = useToast();
-  const { ensureTermsAccepted, TermsGatePrompt, checkingTerms } = useTermsGate('seller');
 
   const [offset, setOffset] = useState(0);
   const [hasNext, setHasNext] = useState(false);
@@ -141,14 +139,11 @@ function OwnerListings({ userId }: { userId: string }) {
     }
   };
 
+  // Opening the editor binds nothing, so it asks for no Terms. A first publication still
+  // needs them: the backend refuses it and the editor shows that refusal with the way to accept.
   const handleEdit = (id: string) => {
-    const request = sequence.current;
-    if (!isCurrent(request) || busy.current || mutating.current) return;
-    void ensureTermsAccepted(() => {
-      if (isCurrent(request) && !busy.current && !mutating.current) {
-        router.push(`/dashboard/listings/${id}/edit`);
-      }
-    });
+    if (!isCurrent(sequence.current) || busy.current || mutating.current) return;
+    router.push(`/dashboard/listings/${id}/edit`);
   };
 
   const termsCoveredOnPage = loading || error ? 0 : listings.filter(listing =>
@@ -158,7 +153,6 @@ function OwnerListings({ userId }: { userId: string }) {
 
   return (
     <div className="space-y-6">
-      <TermsGatePrompt />
       {setupHref && <p role="status" className="text-sm text-gray-700">
         <Link href={setupHref} className="font-semibold text-indigo-700 underline">Finish seller setup</Link>
       </p>}
@@ -224,7 +218,7 @@ function OwnerListings({ userId }: { userId: string }) {
                   <button
                     type="button"
                     onClick={() => handleEdit(listing.id)}
-                    disabled={checkingTerms || !!actionLoading}
+                    disabled={!!actionLoading}
                     className={rowButtonClass}
                   >
                     Edit

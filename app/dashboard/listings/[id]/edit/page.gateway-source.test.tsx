@@ -306,7 +306,10 @@ it.each([
   gatewayApi.getGatewayListingSource.mockResolvedValue({ type: 'gateway', gateway_id: gateway.gateway_id, file_ids: [file.file_id] });
   listingApi.publishListing.mockRejectedValueOnce({ response: { status, data: { detail: { code, web_path: '/legal/terms/accept?context=seller' } } } });
   render(<EditListingPage />);
-  fireEvent.click(await screen.findByRole('button', { name: 'Publish' }));
+  const publish = await screen.findByRole('button', { name: 'Publish' });
+  // The editor opens without asking for Terms; they are asked for only when Publish is refused.
+  expect(screen.queryByText(/Terms/, { selector: '[role="alert"] p' })).toBeNull();
+  fireEvent.click(publish);
   const message = await screen.findByText(text);
   const alert = message.closest('[role="alert"]') as HTMLElement;
   expect(alert).toBeTruthy();
