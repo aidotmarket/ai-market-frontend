@@ -3,7 +3,9 @@ import {act,cleanup,fireEvent,render,screen} from '@testing-library/react';
 import {afterEach,expect,it,vi} from 'vitest';
 const stream=vi.hoisted(() => vi.fn());
 const fileGrant=vi.hoisted(() => vi.fn());
-vi.mock('@/api/sellerWorkspaceDownload',async importOriginal => ({...await importOriginal<object>(),requestWorkspaceFile:fileGrant}));
+// Outcome reports have their own suite (WorkspaceDownload.outcome.test.tsx); keep them off the network here.
+const outcome=vi.hoisted(() => vi.fn(async () => ({state:'later' as const})));
+vi.mock('@/api/sellerWorkspaceDownload',async importOriginal => ({...await importOriginal<object>(),requestWorkspaceFile:fileGrant,reportWorkspaceDownloadOutcome:outcome}));
 vi.mock('./workspaceDownloadStream',async importOriginal => ({...await importOriginal<object>(),streamWorkspaceDownload:stream}));
 import WorkspaceDownload from './WorkspaceDownload';
 import {DELIVERY_NOTICES} from '@/lib/order-purchase-evidence';
@@ -31,7 +33,7 @@ it('aborts an in-progress download when delivery becomes restricted',async () =>
 });
 const bundle=()=>({delivery_type:'workspace_direct' as const,session_id:'00000000-0000-4000-8000-000000000001',download_number:1,downloads_remaining:2,files:[{index:0,filename:'retail.csv',size:3,
   url:'https://synthetic.s3.eu-west-1.amazonaws.com/file?X-Amz-SignedHeaders=host%3Bif-match',headers:{'If-Match':'"e"'},expires_at:new Date(Date.now()+60000).toISOString()}]});
-afterEach(() => {cleanup();vi.useRealTimers();Reflect.deleteProperty(window,'showDirectoryPicker');vi.unstubAllGlobals();vi.restoreAllMocks();vi.resetAllMocks();});
+afterEach(() => {cleanup();localStorage.clear();vi.useRealTimers();Reflect.deleteProperty(window,'showDirectoryPicker');vi.unstubAllGlobals();vi.restoreAllMocks();vi.resetAllMocks();});
 const returnedFile=()=>({filename:'retail.csv',size:3,url:'https://synthetic.s3.eu-west-1.amazonaws.com/file?X-Amz-SignedHeaders=host%3Bif-match',headers:{'If-Match':'"e"'},expires_at:new Date(Date.now()+60000).toISOString()});
 it('enables the browser download when the picker is absent and shows fallback copy',async () => {
   render(<WorkspaceDownload orderId="order-1" requestGrant={vi.fn()} />);

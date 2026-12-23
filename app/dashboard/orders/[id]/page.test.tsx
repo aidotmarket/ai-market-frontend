@@ -24,7 +24,7 @@ const ordersApi = vi.hoisted(() => ({
   getOrderAccess: vi.fn(),
   getOrderEvents: vi.fn(),
 }));
-const workspaceApi = vi.hoisted(() => ({ requestWorkspaceDownload: vi.fn(), requestWorkspaceFile: vi.fn() }));
+const workspaceApi = vi.hoisted(() => ({ requestWorkspaceDownload: vi.fn(), requestWorkspaceFile: vi.fn(), reportWorkspaceDownloadOutcome: vi.fn() }));
 vi.mock('@/api/sellerWorkspaceDownload', async (original) => ({
   ...await original<typeof import('@/api/sellerWorkspaceDownload')>(), ...workspaceApi,
 }));

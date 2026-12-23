@@ -80,3 +80,59 @@ export async function requestWorkspaceFile(orderId:string,sessionId:string,index
     }
   }
 }
+
+// Outcome of one granted download session (backend #1683). The server never
+// sees the bytes, so the browser says whether every file was written.
+export type WorkspaceDownloadOutcome='completed'|'failed';
+export interface WorkspaceOutcomeResult {
+  outcome:WorkspaceDownloadOutcome;counted:boolean|null;slot_returned:boolean|null;downloads_remaining:number|null;code:string|null;
+}
+// recorded: the server holds an outcome for this session (ours or an earlier one).
+// dropped: a final refusal; do not send this report again.
+// later: no answer; keep the report and send it at the next visit.
+export type WorkspaceOutcomeReport=
+  |{state:'recorded';result:WorkspaceOutcomeResult}
+  |{state:'dropped';downloads_remaining:number|null}
+  |{state:'later'};
+const remainingCount=(value:unknown) => Number.isSafeInteger(value) && (value as number)>=0 ? value as number : null;
+export function workspaceOutcomeResult(value:unknown):WorkspaceOutcomeResult|null {
+  const data=value as Record<string,unknown>|null;
+  if (!data || typeof data!=='object' || (data.outcome!=='completed' && data.outcome!=='failed')) return null;
+  return {outcome:data.outcome,counted:typeof data.counted==='boolean' ? data.counted : null,
+    slot_returned:typeof data.slot_returned==='boolean' ? data.slot_returned : null,
+    downloads_remaining:remainingCount(data.downloads_remaining),code:typeof data.code==='string' ? data.code : null};
+}
+function outcomeRetryDelay(value:unknown):number|null {
+  if (value===undefined || value===null) return 2000;
+  const text=String(value).trim();
+  const seconds=/^\d+$/.test(text) ? Number(text) : (Date.parse(text)-Date.now())/1000;
+  return Number.isFinite(seconds) && seconds>=0 && seconds<=10 ? Math.max(1000,Math.ceil(seconds*1000)) : null;
+}
+export async function reportWorkspaceDownloadOutcome(orderId:string,sessionId:string,outcome:WorkspaceDownloadOutcome,
+  wait:(milliseconds:number) => Promise<void>=milliseconds => new Promise(resolve => setTimeout(resolve,milliseconds))):Promise<WorkspaceOutcomeReport> {
+  for (let attempt=0;;attempt++) {
+    try {
+      const response=await api.post(`/seller-workspace/orders/${encodeURIComponent(orderId)}/download/${encodeURIComponent(sessionId)}/outcome`,{outcome},{timeout:20000});
+      const result=workspaceOutcomeResult(response.data);
+      return result ? {state:'recorded',result} : {state:'dropped',downloads_remaining:null};
+    } catch (failure) {
+      if (!axios.isAxiosError(failure) || !failure.response) return {state:'later'};
+      const {status,data,headers}=failure.response;
+      const detail=(data as {detail?:unknown}|undefined)?.detail as Record<string,unknown>|undefined;
+      if (status===409 && detail && typeof detail==='object') {
+        const recorded=detail.code==='DOWNLOAD_OUTCOME_ALREADY_RECORDED' ? workspaceOutcomeResult(detail) : null;
+        return recorded ? {state:'recorded',result:recorded} : {state:'dropped',downloads_remaining:remainingCount(detail.downloads_remaining)};
+      }
+      // 429 and 503 are safe to repeat: the report is idempotent.
+      if (status===429 || status>=500) {
+        const delay=outcomeRetryDelay(headers?.['retry-after']);
+        if (attempt>=2 || delay===null) return {state:'later'};
+        await wait(delay);continue;
+      }
+      // 401 may be a lapsed session: keep the report for a signed-in visit.
+      if (status===401) return {state:'later'};
+      // 403, 404 (also a backend without this route), 405, 409, 422: final.
+      return {state:'dropped',downloads_remaining:null};
+    }
+  }
+}
