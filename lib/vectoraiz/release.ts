@@ -8,6 +8,8 @@ export const VECTORAIZ_RELEASES_API = `https://api.github.com/repos/${VECTORAIZ_
 
 // Known-good native release, used only when GitHub cannot be reached.
 // It is a native-v* release page, never a v1.20 Docker release.
+// Each native release has to change this tag to the new native-vX.Y.Z,
+// or visitors who reach the fallback are sent to an old version.
 export const FALLBACK_NATIVE_TAG = 'native-v0.0.32';
 export const FALLBACK_RELEASE_URL = `https://github.com/${VECTORAIZ_REPO}/releases/tag/${FALLBACK_NATIVE_TAG}`;
 

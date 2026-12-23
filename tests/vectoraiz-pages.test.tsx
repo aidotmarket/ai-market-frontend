@@ -289,8 +289,21 @@ describe('legal sections sit outside the versioned texts', () => {
     const { container } = render(<PrivacyNoticePage />);
     const text = container.querySelector('#vectoraiz')!.textContent!;
     for (const fact of ['huggingface.co', 'github.com', 'api.anthropic.com', 'api.openai.com', 'keychain', 'local channel',
+      'When you save the key, vectorAIz checks it with that provider.',
+      'You can also connect another app on your Mac that runs a local MCP server.',
+      'That app can read whole documents in your library, and its provider handles what it reads.',
       'It sends nothing to ai.market.', 'We receive no information from the app.',
       'Preparing data for sale on ai.market is not part of the public download of vectorAIz.']) expect(text).toContain(fact);
+    // The overview and the docs show the same list, including other AI apps.
+    cleanup();
+    const overview = render(<VectoraizPage />).container.querySelector('#privacy')!.textContent!;
+    cleanup();
+    const docs = render(<VectoraizDocsPage />).container.querySelector('#network')!.textContent!;
+    for (const surface of [overview, docs]) {
+      expect(surface).toContain('AI apps (optional)');
+      expect(surface).toContain('You can also connect another app on your Mac that runs a local MCP server.');
+      expect(surface).toContain('When you save the key, vectorAIz checks it with that provider.');
+    }
   });
 
   it('leaves the versioned terms documents and their hashes unchanged', () => {

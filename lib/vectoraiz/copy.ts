@@ -34,16 +34,18 @@ export const NETWORK_ITEMS = [
     title: 'Your own API key (optional)',
     text: [
       'You can add your own Anthropic or OpenAI API key for written answers. The app shows you what it sends before you confirm.',
+      'When you save the key, vectorAIz checks it with that provider. This check contains none of your documents.',
       'When you then ask a question, vectorAIz sends your question and the matching passages from your documents to that provider (api.anthropic.com or api.openai.com). Usage is billed to your account with that provider.',
       'Your key is stored in your Mac’s keychain. You can stop this at any time in Settings. What was already sent can’t be taken back.',
     ],
   },
   {
-    id: 'claude-desktop',
-    title: 'Claude Desktop (optional)',
+    id: 'ai-apps',
+    title: 'AI apps (optional)',
     text: [
-      'If you connect Claude Desktop, Claude searches your library through a local channel on your Mac. vectorAIz opens no network port for it.',
-      'Claude can read whole documents in your library, and Anthropic handles what it reads.',
+      'If you connect Claude Desktop, Claude searches your library through a local channel on your Mac. Claude can read whole documents in your library, and Anthropic handles what it reads.',
+      'You can also connect another app on your Mac that runs a local MCP server. That app can read whole documents in your library, and its provider handles what it reads.',
+      'vectorAIz opens no network port for AI apps. You can remove a connection at any time in AI apps. What was already sent can’t be taken back.',
     ],
   },
 ] as const;

@@ -38,7 +38,7 @@ export default function VectoraizEstatesPage() {
           <h2 id="today-heading" className="text-xl font-semibold text-gray-900">What you can do today</h2>
           <p className={`mt-3 ${bodyClassName}`}>
             Download vectorAIz free on a Mac with Apple Silicon. Index a copy of the company’s documents and search them by meaning or keyword.
-            The files and the index stay on that Mac.
+            The files and the index stay on that Mac unless you connect an AI app or service.
           </p>
           <p className={`mt-3 ${bodyClassName}`}>
             <Link href="/vectoraiz#privacy" className={textLinkClassName}>See what leaves your Mac</Link>
@@ -68,7 +68,7 @@ export default function VectoraizEstatesPage() {
       <section id="windows" aria-labelledby="windows-heading" className="mt-6 scroll-mt-20 rounded-2xl bg-[#F7FCFA] p-6">
         <h2 id="windows-heading" className="text-xl font-semibold text-gray-900">Working on Windows?</h2>
         <p className={`mt-3 ${bodyClassName}`}>
-          Most insolvency and legal teams work on Windows. vectorAIz runs on Macs with Apple Silicon only.
+          Many insolvency and legal teams work on Windows. vectorAIz runs on Macs with Apple Silicon only.
           For a Windows estate, we can run the indexing with you as a managed pilot.
         </p>
         <p className={`mt-3 ${bodyClassName}`}>

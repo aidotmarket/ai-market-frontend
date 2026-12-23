@@ -2,7 +2,7 @@ import type { Metadata } from 'next';
 
 export const VECTORAIZ_TITLE = 'vectorAIz by ai.market | Private Local File Search for Mac';
 export const VECTORAIZ_DESCRIPTION =
-  'Search folders of PDFs, Office files, Markdown and HTML on your Mac. Your documents and the search index stay on your Mac. Free beta for Apple Silicon.';
+  'Search folders of PDFs, Office files, Markdown and HTML on your Mac. Your documents stay on your Mac unless you connect an AI app or service. Free beta for Apple Silicon.';
 
 export const vectoraizMetadata: Metadata = {
   alternates: { canonical: '/vectoraiz' },

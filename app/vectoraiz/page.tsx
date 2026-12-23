@@ -18,7 +18,7 @@ export default function VectoraizPage() {
       <p className="mt-6 text-lg leading-8 text-gray-600">
         Point vectorAIz at a folder of PDF, Word, Excel, PowerPoint, Markdown, HTML or text files.
         Search by meaning or by exact keyword, right on your Mac.
-        Your documents and the search index stay on your Mac.
+        Your documents and the search index stay on your Mac unless you connect an AI app or service.
       </p>
       <p className="mt-3 text-gray-600">Free beta for Macs with Apple Silicon and macOS 13 or later.</p>
       <div className="mt-8 flex flex-wrap gap-3">
