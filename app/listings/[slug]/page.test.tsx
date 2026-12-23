@@ -19,6 +19,7 @@ import { headers } from 'next/headers';
 import { NextRequest, type NextFetchEvent } from 'next/server';
 import {middleware} from '@/middleware';
 import {LISTING_DATA_HEADER} from '@/lib/listing-http-status';
+import { LISTING_DETAILS_ID } from '@/lib/listing-details-anchor';
 
 vi.mock('next/headers', () => ({ headers: vi.fn(async () => new Headers()) }));
 vi.mock('next/font/local', () => ({ default: () => ({ className: 'font' }) }));
@@ -845,6 +846,21 @@ describe('ListingDetailPage Dataset JSON-LD', () => {
     const html = await renderPage(makeListing({ noindex: true }));
 
     expect(extractJsonLdScripts(html)).toHaveLength(0);
+  });
+
+  it('offers visitor sharing only on discoverable listings, outside the purchase panel', async () => {
+    const shareButton = /<button type="button" aria-expanded="false"[^>]*>(?:(?!<\/button>).)*Share<\/button>/;
+    const listed = await renderPage(makeListing());
+    expect(listed.match(new RegExp(shareButton, 'g'))).toHaveLength(1);
+    const doc = new DOMParser().parseFromString(listed, 'text/html');
+    const share = [...doc.querySelectorAll('button')].find((button) => button.textContent === 'Share');
+    // In the title stats row of the listing details, not in the purchase or inquiry column.
+    expect(share?.closest(`[id="${LISTING_DETAILS_ID}"]`)).toBeTruthy();
+    expect(share?.parentElement?.parentElement?.textContent).toContain('0 inquiries');
+    // Unlisted and paused workspace listings are noindex and are not offered for sharing.
+    const unlisted = await renderPage(makeListing({ noindex: true }));
+    expect(unlisted).not.toMatch(shareButton);
+    expect(unlisted).toContain('Published Jun 1, 2026');
   });
 
   it('calls notFound and emits no script when the listing is missing', async () => {
