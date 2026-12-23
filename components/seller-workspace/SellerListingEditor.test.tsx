@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import SellerListingEditor from './SellerListingEditor';
 import { AxiosError } from 'axios';
 afterEach(cleanup);
@@ -461,4 +461,102 @@ it.each(['0', '249.99'])('preserves %s on private draft save with the public flo
     await act(async () => {});
     expect(save.mock.calls[0][0].price).toBe(price);
   } finally { vi.unstubAllEnvs(); }
+});
+
+describe('allAI review card placement', () => {
+  let width = 0;
+  let resize: (() => void) | undefined;
+  const scroll = vi.fn();
+  const originalScroll = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollIntoView');
+  beforeEach(() => {
+    scroll.mockClear();
+    resize = undefined;
+    Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', { configurable: true, value: scroll });
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(private callback: () => void) {}
+      observe(target: Element) { if (target.tagName === 'SECTION') resize = this.callback; }
+      disconnect() {}
+    });
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      return { width: this.tagName === 'SECTION' ? width : 0 } as DOMRect;
+    });
+  });
+  afterEach(() => {
+    if (originalScroll) Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', originalScroll);
+    else Reflect.deleteProperty(HTMLElement.prototype, 'scrollIntoView');
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+  const fieldBox = (name: string) => screen.getByText(name, { selector: 'label' }).parentElement!;
+  const content = { brief: '', title: 'Retail sales', description: 'Weekly sales by region', category: '', tags: '', price: '', license: '' };
+
+  it('keeps the card under the active field when allAI is below the form, so Looks good stays next to it', () => {
+    width = 800;
+    render(<SellerListingEditor initialContent={content} />);
+    const aside = screen.getByRole('complementary', { name: 'allAI listing assistant' });
+    expect(screen.getAllByRole('button', { name: 'Looks good' })).toHaveLength(1);
+    expect(within(fieldBox('Title')).getByText('Review title with allAI')).toBeTruthy();
+    expect(within(aside).queryByText(/Review .* with allAI/)).toBeNull();
+    expect(within(aside).getByLabelText('Message allAI about your listing')).toBeTruthy();
+
+    act(() => screen.getByRole('button', { name: 'Looks good' }).focus());
+    scroll.mockClear();
+    fireEvent.click(screen.getByRole('button', { name: 'Looks good' }));
+    const description = fieldBox('Description');
+    const button = within(description).getByRole('button', { name: 'Looks good' });
+    expect(screen.getAllByRole('button', { name: 'Looks good' })).toHaveLength(1);
+    expect(within(description).getByText('Review description with allAI')).toBeTruthy();
+    expect(scroll).toHaveBeenCalledOnce();
+    expect(scroll.mock.contexts[0]).toBe(description);
+    expect(document.activeElement).toBe(button);
+
+    // The next field is empty: the button is disabled, so focus stays on the card beside it.
+    fireEvent.click(button);
+    const category = fieldBox('Category');
+    expect(within(category).getByText('Review category with allAI')).toBeTruthy();
+    expect(document.activeElement).toBe(within(category).getByText('Review category with allAI').parentElement);
+    expect(document.activeElement?.getAttribute('tabindex')).toBe('-1');
+  });
+
+  it('keeps the card in the allAI panel when it sits beside the form', () => {
+    width = 1280;
+    render(<SellerListingEditor initialContent={content} />);
+    const aside = screen.getByRole('complementary', { name: 'allAI listing assistant' });
+    const button = within(aside).getByRole('button', { name: 'Looks good' });
+    expect(screen.getAllByRole('button', { name: 'Looks good' })).toHaveLength(1);
+    act(() => button.focus());
+    fireEvent.click(button);
+    expect(within(aside).getByText('Review description with allAI')).toBeTruthy();
+    expect(within(fieldBox('Description')).queryByRole('button', { name: 'Looks good' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Looks good' })).toBe(button);
+    expect(document.activeElement).toBe(button);
+  });
+
+  it('moves the card when the editor is resized across the breakpoint', () => {
+    width = 1280;
+    render(<SellerListingEditor initialContent={content} />);
+    const aside = screen.getByRole('complementary', { name: 'allAI listing assistant' });
+    expect(within(aside).getByText('Review title with allAI')).toBeTruthy();
+    width = 1000;
+    act(() => resize?.());
+    expect(within(fieldBox('Title')).getByText('Review title with allAI')).toBeTruthy();
+    expect(within(aside).queryByText(/Review .* with allAI/)).toBeNull();
+    width = 1040;
+    act(() => resize?.());
+    expect(within(aside).getByText('Review title with allAI')).toBeTruthy();
+  });
+
+  it('does not move focus later after Looks good on the last field', () => {
+    width = 800;
+    render(<SellerListingEditor initialContent={{ ...content, tags: 'sales' }} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Tags' }));
+    const button = within(fieldBox('Tags')).getByRole('button', { name: 'Looks good' });
+    act(() => button.focus());
+    fireEvent.click(button);
+    expect(screen.getByRole('button', { name: 'Tags ✓' }).getAttribute('aria-current')).toBe('step');
+    const nav = screen.getByRole('button', { name: 'Title' });
+    act(() => nav.focus());
+    fireEvent.click(nav);
+    expect(document.activeElement).toBe(nav);
+  });
 });

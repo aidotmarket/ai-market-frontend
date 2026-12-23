@@ -5,7 +5,7 @@ import ListingLanguageSelect from '@/components/listing/ListingLanguageSelect';
 import { parseListingLanguage, type ListingLanguage } from '@/lib/i18n/listing-language';
 import ListingDocumentsEditor from '@/components/listing/ListingDocumentsEditor';
 
-import { useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import axios from 'axios';
 import type { ListingDraftContent, SavedListingDraft } from '@/api/sellerListingDraft';
 import {EVALUATION_ONLY_SELLER_SUMMARY} from '@/lib/evaluationOnlyLicenceCopy';
@@ -88,6 +88,12 @@ export default function SellerListingEditor({ assistant: providedAssistant, acti
   const [activeField, setActiveField] = useState<DraftField>('title');
   const activeFieldEditor = useRef<HTMLDivElement>(null);
   const reviewHintId = useId();
+  const editorSection = useRef<HTMLElement>(null);
+  const looksGood = useRef<HTMLButtonElement>(null);
+  const reviewCard = useRef<HTMLDivElement>(null);
+  const refocusReview = useRef(false);
+  // Mirrors the @min-[65rem] container query: when allAI sits below the form, the review card follows the active field.
+  const [stacked, setStacked] = useState(false);
   const activeFieldEmpty = !(activeField === 'tags' ? tagsForSave : draft[activeField]).trim();
   const [brief, setBrief] = useState(initialContent?.brief ?? '');
   const [message, setMessage] = useState('');
@@ -209,6 +215,21 @@ export default function SellerListingEditor({ assistant: providedAssistant, acti
     const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
     activeFieldEditor.current?.scrollIntoView?.({ block: 'nearest', behavior: reducedMotion ? 'instant' : 'smooth' });
   }, [active, activeField, descriptionOnly]);
+  useLayoutEffect(() => {
+    const section = editorSection.current;
+    if (!section || descriptionOnly || typeof ResizeObserver === 'undefined') return;
+    const measure = () => setStacked(section.getBoundingClientRect().width < 65 * (parseFloat(getComputedStyle(document.documentElement).fontSize) || 16));
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(section);
+    return () => observer.disconnect();
+  }, [descriptionOnly]);
+  useEffect(() => {
+    if (!refocusReview.current) return;
+    refocusReview.current = false;
+    const target = looksGood.current && !looksGood.current.disabled ? looksGood.current : reviewCard.current;
+    target?.focus({ preventScroll: true });
+  }, [activeField]);
 
   useEffect(()=>{
     setProposals({});setMessages([]);completedHistory.current=[];setRequested(false);setProposalSourceVersion(null);
@@ -272,10 +293,29 @@ export default function SellerListingEditor({ assistant: providedAssistant, acti
   const messageId = `seller-allai-message${idSuffix}`;
   const previewId = `seller-listing-preview${idSuffix}`;
   const label = fields.find(([field]) => field === activeField)![1];
+  const reviewCardElement = (
+    <div ref={reviewCard} tabIndex={-1} className="rounded-xl border border-indigo-200 bg-indigo-50 p-4 focus:outline-none">
+      <p className="font-semibold text-indigo-950">Review {label.toLowerCase()} with allAI</p>
+      <p className="mt-2 text-sm text-indigo-900">Ask her to change the wording, refine the tags, or explain a suggestion.</p>
+      <div className="mt-3 flex flex-wrap gap-2">
+        <button ref={looksGood} type="button" disabled={activeFieldEmpty} aria-describedby={activeFieldEmpty ? reviewHintId : undefined}
+          onClick={(event) => {
+            setReviewed((current) => [...new Set([...current, activeField])]);
+            const index = fields.findIndex(([field]) => field === activeField);
+            const next = fields[Math.min(index + 1, fields.length - 1)][0];
+            // In the stacked layout the card remounts under the next field; keep keyboard focus with it.
+            refocusReview.current = stacked && next !== activeField && document.activeElement === event.currentTarget;
+            setActiveField(next);
+          }} className={buttonClass}>Looks good</button>
+        <button type="button" disabled={!assistant || isStreaming || !brief.trim()} onClick={() => ask(`Help me improve the ${label.toLowerCase()}. Ask what I would like changed if needed.`)} className={buttonClass}>Change it with allAI</button>
+      </div>
+      {activeFieldEmpty && <p id={reviewHintId} className="mt-2 text-xs text-indigo-900">Add or accept {label.toLowerCase()} text before marking it reviewed.</p>}
+    </div>
+  );
 
   return (
     <>
-    <section className="@container space-y-5" aria-labelledby={headingId}>
+    <section ref={editorSection} className="@container space-y-5" aria-labelledby={headingId}>
       <div><h2 id={headingId} className="text-xl font-semibold text-gray-900">Describe and price</h2><p className="mt-2 max-w-3xl text-sm leading-6 text-gray-600">{descriptionOnly ? polishCopy.successorDescription : "allAI, our assistant, can draft this for you from your files. Review her suggestions, ask for changes, and decide what buyers will see."}</p></div>
       {assistant && <p className="text-sm text-gray-600">allAI requests use your existing starter credits. Editing and saving your draft do not use credits.</p>}
       {polish.panel}
@@ -296,6 +336,7 @@ export default function SellerListingEditor({ assistant: providedAssistant, acti
             ) : <GrowingTextarea readOnly={descriptionOnly} id={`seller-listing-${field}${idSuffix}`} maxLength={limits[field]} value={draft[field]} onFocus={() => setActiveField(field)} onChange={(event) => update(field, event.target.value)} className={fieldClass} />}
             {field === 'description' && <p className="mt-2 text-xs text-gray-500">Anything you keep here, including file names, will be public.</p>}
             {proposals[field] && <div className="mt-3 rounded-lg border border-indigo-200 bg-white p-3"><p className="text-xs font-semibold text-indigo-800">allAI suggests</p>{field==='description'?<ListingMarkdown text={proposals[field]!.value}/>:<p className="mt-2 whitespace-pre-wrap break-words text-sm text-gray-800">{proposals[field]!.value}</p>}{proposals[field]!.reasoning && <p className="mt-2 text-xs text-gray-500">{proposals[field]!.reasoning}</p>}<div className="mt-3 flex gap-2"><button type="button" onClick={() => accept(field)} className={buttonClass}>Use suggestion</button><button type="button" onClick={() => setProposals((current) => { const next = { ...current }; delete next[field]; return next; })} className={buttonClass}>Keep mine</button></div></div>}
+            {stacked && !descriptionOnly && activeField === field && <div className="mt-3">{reviewCardElement}</div>}
           </div>)}
           <ListingLanguageSelect value={listingLanguage} allowUnknown={!isSavedCopy || !savedLanguage} disabled={saving || editorReadOnly} className={fieldClass}
             onChange={code => {
@@ -307,20 +348,7 @@ export default function SellerListingEditor({ assistant: providedAssistant, acti
           {onSave ? <div className="space-y-3">{snapshot!==savedSnapshot&&<button type="button" disabled={saving || priceInvalid || descriptionInvalid || tagsInvalid || snapshot === savedSnapshot} onClick={()=>requestSave("save")} className={buttonClass}>{saving ? 'Saving draft…' : 'Save private draft'}</button>}<p role="status" className="text-sm text-gray-600">{snapshot === savedSnapshot ? 'Draft saved to your account.' : 'You have unsaved changes.'} Saving does not publish your listing.</p>{saveError && <p role="alert" className="text-sm text-red-800">{saveError}{alreadyPublished&&<> <StartAnotherListingAction/></>}</p>}<p className="text-xs text-gray-500">{descriptionOnly ? "Saves your description to your private draft." : "Saves your listing fields, brief, price and license. Chat and unaccepted suggestions stay in this Workspace only. Save your file choices separately in Choose your files."}</p></div> : <p className="text-xs leading-5 text-gray-500">Your edits stay here when you switch Workspace sections. They are not saved to your account yet and will be lost if you reload or leave the Workspace. Save your draft and file choices before reviewing and publishing.</p>}
         </div>
         {!descriptionOnly && <aside className="min-w-0 space-y-4 @min-[65rem]:sticky @min-[65rem]:top-5" aria-label="allAI listing assistant">
-          <div className="rounded-xl border border-indigo-200 bg-indigo-50 p-4">
-            <p className="font-semibold text-indigo-950">Review {label.toLowerCase()} with allAI</p>
-            <p className="mt-2 text-sm text-indigo-900">Ask her to change the wording, refine the tags, or explain a suggestion.</p>
-            <div className="mt-3 flex flex-wrap gap-2">
-              <button type="button" disabled={activeFieldEmpty} aria-describedby={activeFieldEmpty ? reviewHintId : undefined}
-                onClick={() => {
-                  setReviewed((current) => [...new Set([...current, activeField])]);
-                  const index = fields.findIndex(([field]) => field === activeField);
-                  setActiveField(fields[Math.min(index + 1, fields.length - 1)][0]);
-                }} className={buttonClass}>Looks good</button>
-              <button type="button" disabled={!assistant || isStreaming || !brief.trim()} onClick={() => ask(`Help me improve the ${label.toLowerCase()}. Ask what I would like changed if needed.`)} className={buttonClass}>Change it with allAI</button>
-            </div>
-            {activeFieldEmpty && <p id={reviewHintId} className="mt-2 text-xs text-indigo-900">Add or accept {label.toLowerCase()} text before marking it reviewed.</p>}
-          </div>
+          {!stacked && reviewCardElement}
           <p className="text-sm text-gray-600">See allAI’s suggested changes in your listing form, under each field.</p><div className="overflow-hidden rounded-xl bg-[#18234B] text-white"><div className="border-b border-white/10 px-4 py-4"><h3 className="font-semibold">allAI</h3><p className="mt-1 text-xs text-indigo-200">Your listing assistant</p></div><div className="max-h-[480px] space-y-4 overflow-y-auto p-4" aria-live="polite">{!requested && <p className="text-sm leading-6 text-indigo-100">Tell me about your offering. I can draft the description and tags, then work through each field with you.</p>}{messages.map((item, index) => <p key={index} className={`whitespace-pre-wrap break-words rounded-lg p-3 text-sm leading-6 ${item.role === "user" ? "bg-indigo-500/30" : "border border-white/15"}`}>{item.content}</p>)}{isStreaming && <p role="status" className="text-sm text-indigo-200">allAI is preparing suggestions…</p>}{!assistant && <p className="text-sm leading-6 text-indigo-200">allAI listing assistance is not connected yet. You can edit the draft here while this is being completed.</p>}</div><form onSubmit={(event) => { event.preventDefault(); const text = message.trim(); if (text) { setMessage(''); void ask(text); } }} className="border-t border-white/10 p-4"><label htmlFor={messageId} className="sr-only">Message allAI about your listing</label><textarea id={messageId} rows={3} maxLength={4000} value={message} onChange={(event) => setMessage(event.target.value)} className="w-full rounded-lg border border-white/20 bg-white/5 p-3 text-sm text-white placeholder:text-indigo-200" placeholder="Make the description more concise…" /><button type="submit" disabled={!assistant || isStreaming || !message.trim()} className="mt-2 rounded-lg bg-white px-4 py-2 text-sm font-semibold text-[#18234B] disabled:opacity-50">Send to allAI</button></form></div>
           {error && <p role="alert" className="rounded-lg bg-red-50 p-3 text-sm text-red-800">{error}</p>}
         </aside>}
