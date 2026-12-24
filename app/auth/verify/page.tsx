@@ -8,6 +8,18 @@ import { consumeRequestAuthReturn } from '@/lib/request-auth-return';
 import TwoFactorChallenge from '@/components/TwoFactorChallenge';
 import { useAuthStore } from '@/store/auth';
 
+/**
+ * The address of the account signed in now. The store loads it from /auth/me
+ * before the link check or the second factor reports success. Unknown (for
+ * example under a store stand-in without getState) means no thread return.
+ */
+function signedInEmail(): string | undefined {
+  const store = useAuthStore as { getState?: () => { user?: { email?: string } | null } };
+  return store.getState?.().user?.email;
+}
+
+const emailReturn = () => consumeRequestAuthReturn('email', resumeAuthContinuation(), signedInEmail());
+
 function MagicLinkVerifyContent() {
   const searchParams = useSearchParams();
   const router = useRouter();
@@ -33,7 +45,7 @@ function MagicLinkVerifyContent() {
     magicLinkVerify(token)
       .then((result) => {
         if (!result.requiresTwoFactor) {
-          router.replace(consumeRequestAuthReturn('email', resumeAuthContinuation()));
+          router.replace(emailReturn());
         }
       })
       .catch(() => {
@@ -44,7 +56,7 @@ function MagicLinkVerifyContent() {
   if (pendingTwoFactor) {
     return (
       <div className="flex min-h-[calc(100vh-10rem)] items-center justify-center px-4">
-        <TwoFactorChallenge onVerified={() => router.replace(consumeRequestAuthReturn('email', resumeAuthContinuation()))} />
+        <TwoFactorChallenge onVerified={() => router.replace(emailReturn())} />
       </div>
     );
   }
