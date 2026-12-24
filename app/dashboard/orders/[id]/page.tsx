@@ -24,6 +24,7 @@ import { useAuthStore } from '@/store/auth';
 import WorkspaceDownload from '@/components/orders/WorkspaceDownload';
 import WorkspacePurchaseRecovery from '@/components/orders/WorkspacePurchaseRecovery';
 import OrderVersionAccessSummary from '@/components/orders/OrderVersionAccessSummary';
+import OrderProblemReport from '@/components/orders/OrderProblemReport';
 import { useTermsGate } from '@/components/legal/TermsGate';
 import type { BuyerOrderDetail, OrderAccessResponse, OrderEvent, Transaction, TransactionStatus, TransactionEvent } from '@/types';
 import { AxiosError } from 'axios';
@@ -322,17 +323,19 @@ function OrderDetailVisit({ orderId, txIdParam, userId, sessionGeneration, issue
           <OrderTransaction key={`transaction:${sessionGeneration}`} issueProposal={issueProposal} orderId={orderId} txIdParam={txIdParam}
             isBuyerOfRecord={isBuyerOfRecord} isSellerOfRecord={isSellerOfRecord} />
 
-          <div className="rounded-lg border border-gray-200 p-6">
+          {(party || renderFailed) && <div className="rounded-lg border border-gray-200 p-6">
             <h2 className="text-lg font-semibold text-gray-900 mb-3">Actions</h2>
             {party && <Link href={`/dashboard/${isBuyerOfRecord ? 'orders' : 'sales'}/${encodeURIComponent(order.id)}/license-record`} className="mb-3 block text-sm text-indigo-700 underline">Original licence record</Link>}
-            <button
+            {/* A display failure keeps its own report, which carries what failed. */}
+            {renderFailed && <button
               type="button"
-              onClick={() => renderFailed ? openReportIssue(orderId, undefined, 'order_detail:render_failed') : openReportIssue(orderId)}
+              onClick={() => openReportIssue(orderId, undefined, 'order_detail:render_failed')}
               className="block w-full rounded-lg border border-gray-300 px-4 py-2.5 text-sm font-medium text-gray-700 text-center hover:bg-gray-50 sm:w-auto"
             >
-              Report Issue
-            </button>
-          </div>
+              Report this display problem
+            </button>}
+          </div>}
+          {party && <OrderProblemReport key={`problem:${order.id}`} orderId={order.id} userId={userId} />}
           </div>
 
           {/* Licence bought */}

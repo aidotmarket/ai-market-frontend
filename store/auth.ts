@@ -8,6 +8,7 @@ import { clearConnectorContinuation, setConnectorStatus } from '@/lib/aim-data-c
 import { clearListingPasswordTwoFactorReturn } from '@/lib/continuity/listing-password-auth';
 import { retireReplyCheckpoints } from '@/lib/inquiry-reply-checkpoint';
 import { clearEnterpriseAttemptsOnLogout, retireEnterpriseAttemptsForAccount } from '@/lib/enterprise-settlement-attempts';
+import { clearProblemDraftsOnLogout } from '@/lib/order-problem-draft';
 
 export interface PendingTwoFactor {
   preAuthToken: string;
@@ -221,6 +222,7 @@ export const useAuthStore = create<AuthState>((set, get) => {
         clearConnectorContinuation();
         setConnectorStatus(false);
         clearEnterpriseAttemptsOnLogout();
+        clearProblemDraftsOnLogout();
         set({ user: null, token: null, isAuthenticated: false, pendingTwoFactor: null,
           isLoading: false, hydrated: true });
       };

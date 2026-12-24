@@ -75,8 +75,9 @@ describe('purchase notices and frozen evidence', () => {
     expect(screen.getByRole('link', { name: 'Original licence record' }).getAttribute('href')).toBe('/dashboard/orders/order-1/license-record');
     expect(screen.getByText('Amount Paid').nextElementSibling?.textContent).toBe('$25.00');
     expect(screen.getByText('Payment received')).toBeTruthy();
-    fireEvent.click(screen.getByRole('button', { name: 'Report Issue' }));
-    expect(ports.report).toHaveBeenCalledWith('order-1');
+    expect(screen.getByRole('region', { name: 'Report a problem' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Report Issue' })).toBeNull();
+    expect(ports.report).not.toHaveBeenCalled();
     expect(ports.get.mock.calls.every(([path]) => path.startsWith('/orders/'))).toBe(true);
   });
 
@@ -213,7 +214,7 @@ describe('delivery_access_state gates every delivery UI', () => {
       }
       expect(await screen.findByText('Accepted document A (retired)')).toBeTruthy();
       expect(screen.getByRole('link', { name: 'Original licence record' })).toBeTruthy();
-      expect(screen.getByRole('button', { name: 'Report Issue' })).toBeTruthy();
+      expect(screen.getByRole('region', { name: 'Report a problem' })).toBeTruthy();
     });
   }
   it.each(['restricted', 'destroyed', 'unavailable'])('does not mount pending Workspace recovery when %s', async state => {
@@ -305,7 +306,8 @@ describe('order page reading order', () => {
     before(screen.getByText('Completed'), download);
     before(title, download);
     before(download, screen.getByRole('heading', { name: 'Actions' }));
-    before(screen.getByRole('button', { name: 'Report Issue' }), licence);
+    before(screen.getByRole('heading', { name: 'Actions' }), screen.getByRole('region', { name: 'Report a problem' }));
+    before(screen.getByRole('region', { name: 'Report a problem' }), licence);
     before(licence, description);
     before(description, technical);
     const sections = Array.from(view.container.querySelectorAll('[data-order-section]'), (node) => node.getAttribute('data-order-section'));
