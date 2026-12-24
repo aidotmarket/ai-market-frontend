@@ -231,6 +231,9 @@ export default function OrderProblemReport({ orderId, userId, send = sendProblem
       // withShot stays true while an earlier attempt with a file is still unknown.
       if (file || (current.unknown && current.withShot)) current.withShot = true;
       else delete current.withShot;
+      // Sent without a file under an ID whose earlier attempt carried one (after
+      // a reload the file is gone): the server may or may not hold that picture.
+      const earlierShot = !file && !!current.withShot;
       attemptFiles.current.set(current, file);
       const onDispatch = () => {
         dispatched = true;
@@ -238,8 +241,10 @@ export default function OrderProblemReport({ orderId, userId, send = sendProblem
         // send repeats this request ID instead of filing the report again.
         writeDraft(draftKey, generation, owner, { ...current.report, pending: { ...current, unknown: true }, ...shotFlag(!!file || shotLost) });
       };
-      const result = file ? await send(orderId, current.report, current.requestId, onDispatch, file)
+      const answer = file ? await send(orderId, current.report, current.requestId, onDispatch, file)
         : await send(orderId, current.report, current.requestId, onDispatch);
+      // A receipt that says nothing about that picture leaves it unconfirmed.
+      const result: Receipt = earlierShot && !answer.screenshot ? { ...answer, screenshot: { status: 'unconfirmed' } } : answer;
       if (pending.current === current) pending.current = null;
       writeDraft(draftKey, generation, owner, null);
       if (mounted.current) { setReceipt(result); replaceShot(null); setShotLost(false); }

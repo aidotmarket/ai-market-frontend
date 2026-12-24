@@ -187,8 +187,9 @@ export const PROBLEM_REPORT_FAILURE_TEXT: Record<ProblemReportFailure, string> =
 export const REJECTED_WITH_SCREENSHOT = 'Your report was not sent because something in it was not accepted. Check the text, or remove the screenshot, then press Send again.';
 
 // unknown_outcome when a screenshot was part of the attempt: a large file on a
-// slow connection can run out of time on every attempt.
-export const UNKNOWN_OUTCOME_WITH_SCREENSHOT = `We could not confirm that your report arrived. Press Send again. It will not be filed twice. If this keeps happening, send it without the screenshot. If that does not help, write to ${SUPPORT_EMAIL}.`;
+// slow connection can run out of time on every attempt. The fields are locked
+// then, so the sentence names the way out, as the 422 text does.
+export const UNKNOWN_OUTCOME_WITH_SCREENSHOT = `We could not confirm that your report arrived. Press Send again. It will not be filed twice. If this keeps happening, choose "Change my report", remove the screenshot and press Send. If that does not help, write to ${SUPPORT_EMAIL}.`;
 
 // rejected (422) after an attempt whose outcome is unknown: this attempt was
 // refused, but the earlier one may still have arrived.

@@ -385,14 +385,19 @@ describe('after signing in again', () => {
     expect(screen.queryByText(/was not kept/)).toBeNull();
   });
 
-  it('after a reload with an unknown outcome, Send again repeats the text with the same request ID and without a file', async () => {
+  async function reloadAfterUnknown(withFile: boolean) {
     const first = vi.fn(afterDispatch(failure(503, 'Report outcome unknown; send again with the same request ID')));
     const view = render(<OrderProblemReport orderId="order-1" userId="user-1" send={first} />);
     fill();
-    await choose(png());
+    if (withFile) await choose(png());
     send();
     await settle();
     view.unmount();
+    return first;
+  }
+
+  it('after a reload with an unknown outcome, Send again repeats the text with the same request ID and without a file', async () => {
+    const first = await reloadAfterUnknown(true);
     const post = vi.fn().mockResolvedValue(base());
     render(<OrderProblemReport orderId="order-1" userId="user-1" send={post} />);
     // Not beside the locked field, and the server may have the first picture.
@@ -402,14 +407,40 @@ describe('after signing in again', () => {
     await settle();
     expect(post.mock.calls[0]).toHaveLength(4);
     expect(post.mock.calls[0][2]).toBe(first.mock.calls[0][2]);
-    await waitFor(() => expect(statusText()).toBe(THANKS));
+    // The first attempt carried a screenshot and this receipt says nothing about it.
+    await waitFor(() => expect(statusText()).toBe(THANKS + 'We could not confirm whether your screenshot was added.' + REPLY));
+  });
+
+  it('after a reload, when replies cannot show in the account, the unconfirmed screenshot points to writing to us', async () => {
+    await reloadAfterUnknown(true);
+    render(<OrderProblemReport orderId="order-1" userId="user-1" send={vi.fn().mockResolvedValue(base(false))} />);
+    send();
+    await settle();
+    expect(statusText()).toBe(THANKS + 'We can’t show replies in your account yet. Write to support@ai.market and quote T-2026-000123.'
+      + 'We could not confirm whether your screenshot was added.' + WRITE);
+  });
+
+  it('after a reload, a receipt that does say what happened to the screenshot is shown as it is', async () => {
+    await reloadAfterUnknown(true);
+    render(<OrderProblemReport orderId="order-1" userId="user-1" send={vi.fn().mockResolvedValue({ ...base(), screenshot: { status: 'attached' } })} />);
+    send();
+    await settle();
+    expect(statusText()).toBe(THANKS + 'Your screenshot was added.');
+  });
+
+  it('after a reload, says nothing about a screenshot when the first attempt had none', async () => {
+    await reloadAfterUnknown(false);
+    render(<OrderProblemReport orderId="order-1" userId="user-1" send={vi.fn().mockResolvedValue(base())} />);
+    send();
+    await settle();
+    expect(statusText()).toBe(THANKS);
     expect(within(screen.getByRole('region', { name: 'Report a problem' })).queryByText(/screenshot/)).toBeNull();
   });
 });
 
 describe('after an unknown outcome the screenshot is part of the report', () => {
   const lost = () => Object.assign(new Error('timeout of 60000ms exceeded'), { code: 'ECONNABORTED' });
-  const UNKNOWN_WITH_SHOT = 'We could not confirm that your report arrived. Press Send again. It will not be filed twice. If this keeps happening, send it without the screenshot. If that does not help, write to support@ai.market.';
+  const UNKNOWN_WITH_SHOT = 'We could not confirm that your report arrived. Press Send again. It will not be filed twice. If this keeps happening, choose "Change my report", remove the screenshot and press Send. If that does not help, write to support@ai.market.';
   const NOTE = 'Your first report may already have arrived, so if you send a changed one we may get both. '
     + 'A screenshot sent with your first report may already be with us, and it cannot be replaced here. '
     + 'Choosing a screenshot now, or removing one, also counts as a change.';
@@ -532,6 +563,7 @@ describe('after an unknown outcome the screenshot is part of the report', () => 
     await settle();
     expect(post.mock.calls[0]).toHaveLength(4);
     expect(post.mock.calls[0][2]).toBe(first.mock.calls[0][2]);
+    expect(statusText()).toBe(THANKS + 'We could not confirm whether your screenshot was added.' + REPLY);
   });
 
   it('without a screenshot in the first attempt the note does not claim one, but adding one is a change', async () => {

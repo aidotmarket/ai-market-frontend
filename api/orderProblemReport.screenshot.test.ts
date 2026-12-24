@@ -188,6 +188,6 @@ describe('413 and 422: nothing was filed', () => {
     for (const text of [REJECTED_AFTER_UNKNOWN, REJECTED_AFTER_UNKNOWN_WITH_SCREENSHOT]) expect(text).not.toMatch(/not sent/);
   });
   it('an unknown outcome with a screenshot offers sending it without one', () => {
-    expect(UNKNOWN_OUTCOME_WITH_SCREENSHOT).toBe('We could not confirm that your report arrived. Press Send again. It will not be filed twice. If this keeps happening, send it without the screenshot. If that does not help, write to support@ai.market.');
+    expect(UNKNOWN_OUTCOME_WITH_SCREENSHOT).toBe('We could not confirm that your report arrived. Press Send again. It will not be filed twice. If this keeps happening, choose "Change my report", remove the screenshot and press Send. If that does not help, write to support@ai.market.');
   });
 });
