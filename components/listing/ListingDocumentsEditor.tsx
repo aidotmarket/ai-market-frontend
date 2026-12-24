@@ -22,10 +22,13 @@ const unavailable = 'Data sheets become available when public business names are
 
 // The seller document routes answer 403 capability_required with the missing
 // seller setup steps until setup is finished. Reloading cannot help then.
+// With reason durable_signal_unavailable the payout status is only unknown, so
+// the general loading error with Reload is shown instead of setup steps.
 function missingSellerSetup(error: unknown): CapabilityStep[] {
   if (!axios.isAxiosError(error) || error.response?.status !== 403) return [];
   const detail = (error.response.data as {detail?: unknown} | undefined)?.detail as Record<string, unknown> | null | undefined;
   if (!detail || typeof detail !== 'object' || detail.error !== 'capability_required' || detail.capability !== 'seller') return [];
+  if (detail.reason === 'durable_signal_unavailable') return [];
   const missing = Array.isArray(detail.missing_steps) ? detail.missing_steps : [];
   return SELLER_SETUP_STEPS.map(step => step.id).filter(id => missing.includes(id));
 }
@@ -119,7 +122,7 @@ function DocumentsSession({listingId}: {listingId: string}) {
   };
 
   if (setup.length) return <div role="status" className="space-y-2 text-sm text-gray-700">
-    <p>Documents unlock after seller setup is complete. Then you can add technical documentation and a data sheet to this listing.</p>
+    <p>Documents unlock after seller setup is complete. Then you can add documents to this listing.</p>
     <ul className="space-y-1">
       {setup.map(step => <li key={step}><a href={SELLER_SETUP_STEP_ACTIONS[step].href} className="font-semibold text-indigo-700 underline">{SELLER_SETUP_STEP_ACTIONS[step].label}</a></li>)}
     </ul>

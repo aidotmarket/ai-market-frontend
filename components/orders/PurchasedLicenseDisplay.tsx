@@ -14,6 +14,7 @@ export const ORIGINAL_SNAPSHOT_KEPT='ai.market keeps a copy of the listing as it
 // instrument. Their summary uses plain buyer wording and leaves out lines that
 // would only say that an internal record is missing.
 export const LEGACY_HEADING='Your licence and the listing when you bought';
+export const LEGACY_HEADING_NO_LICENCE='The listing when you bought';
 export const LEGACY_RETAINED_NOTICE='ai.market also keeps the seller\'s published description of the version you bought. It is a record of the listing, not a receipt for your payment.';
 export const LEGACY_RETAINED_TITLE='Seller\'s description of the version you bought';
 export const TODAYS_LISTING='Today\'s listing page (it may have changed since you bought)';
@@ -52,8 +53,9 @@ function PurchasedDisplayVisit({orderId,listingId,omitOriginalEvidence,onTechnic
   if(!display)return <p role="status">Loading purchased licence evidence…</p>;
   if(!display.instrument_display){
     const label=legacyLicenceLabel(display.original_license);
-    return <section aria-label={LEGACY_HEADING} className="space-y-3 rounded-lg border border-gray-200 p-6">
-      <h2 className="font-semibold">{LEGACY_HEADING}</h2>
+    const heading=label?LEGACY_HEADING:LEGACY_HEADING_NO_LICENCE;
+    return <section aria-label={heading} className="space-y-3 rounded-lg border border-gray-200 p-6">
+      <h2 className="font-semibold">{heading}</h2>
       {label&&<p>Licence you accepted when you bought: {label}</p>}
       <p className="text-sm text-gray-700">{ORIGINAL_SNAPSHOT_KEPT}</p>
       {!onTechnicalDetails&&<TechnicalDetails items={[{label:'Listing snapshot at purchase SHA-256',value:display.original_snapshot_hash}]}/>}

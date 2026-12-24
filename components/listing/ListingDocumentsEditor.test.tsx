@@ -322,7 +322,7 @@ it('explains unfinished Stripe payouts calmly when the documents cannot open, wi
   vi.mocked(api.readListingDocuments).mockRejectedValue(capabilityRefusal(['stripe_payouts_live']));
   render(<ListingDocumentsEditor listingId="synthetic-listing"/>);
   const notice = await screen.findByText(/Documents unlock after seller setup is complete/);
-  expect(notice.textContent).toBe('Documents unlock after seller setup is complete. Then you can add technical documentation and a data sheet to this listing.');
+  expect(notice.textContent).toBe('Documents unlock after seller setup is complete. Then you can add documents to this listing.');
   expect(notice.closest('[role="status"]')?.className).not.toMatch(/red/);
   const link = screen.getByRole('link', {name: 'Finish Stripe payouts setup'});
   expect(link.getAttribute('href')).toBe('/dashboard');
@@ -352,6 +352,8 @@ it.each([
   ['suspended seller', capabilityRefusal([], 'suspended', 'suspended'), /We couldn't load your documents just now/],
   ['seller not requested', capabilityRefusal([], 'not_requested', 'not_requested'), /We couldn't load your documents just now/],
   ['unknown setup step', capabilityRefusal(['future_step']), /We couldn't load your documents just now/],
+  ['Stripe payout status unknown', capabilityRefusal(['stripe_payouts_live'], 'durable_signal_unavailable'), /We couldn't load your documents just now/],
+  ['payout status unknown with another missing step', capabilityRefusal(['stripe_payouts_live', 'totp_enabled'], 'durable_signal_unavailable'), /We couldn't load your documents just now/],
   ['server error', {isAxiosError: true, response: {status: 500}}, /We couldn't load your documents just now/],
   ['network error', new Error('Offline'), /We couldn't load your documents just now/],
   ['connector session', {isAxiosError: true, response: {status: 403, data: {detail: 'FIRST_PARTY_SESSION_REQUIRED'}}}, /Sign in on the ai.market website/],
@@ -362,6 +364,7 @@ it.each([
   expect(alert.textContent).toMatch(text);
   expect(alert.textContent).not.toMatch(/could not be updated/);
   expect(screen.queryByText(/Documents unlock after seller setup/)).toBeNull();
+  expect(screen.queryByRole('link', {name: 'Finish Stripe payouts setup'})).toBeNull();
   fireEvent.click(screen.getByRole('button', {name: 'Reload documents'}));
   await screen.findByRole('region', {name: 'Technical documentation'});
 });

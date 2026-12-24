@@ -17,7 +17,7 @@ export const SELLER_SETUP_STEP_ACTIONS: Record<CapabilityStep, { label: string; 
   stripe_payouts_live: { label: 'Finish Stripe payouts setup', href: '/dashboard' },
 };
 
-type SellerSetupStep =(typeof SELLER_SETUP_STEPS)[number];
+type SellerSetupStep = (typeof SELLER_SETUP_STEPS)[number];
 type StepLabelUser = { totp_enabled?: boolean; two_factor_setup_reason?: string | null } | null | undefined;
 
 // The server marks `totp_enabled` done when the current session is ready for

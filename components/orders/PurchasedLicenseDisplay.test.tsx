@@ -2,7 +2,7 @@
 import {render,screen,cleanup,waitFor,within} from '@testing-library/react';
 import {it,expect,vi,afterEach} from 'vitest';
 import wire from '@/tests/fixtures/s1922-backend-wire.json';
-import PurchasedLicenseDisplay,{LEGACY_HEADING,LEGACY_RETAINED_NOTICE,LEGACY_RETAINED_TITLE,ORIGINAL_SNAPSHOT_KEPT,TODAYS_LISTING} from './PurchasedLicenseDisplay';
+import PurchasedLicenseDisplay,{LEGACY_HEADING,LEGACY_HEADING_NO_LICENCE,LEGACY_RETAINED_NOTICE,LEGACY_RETAINED_TITLE,ORIGINAL_SNAPSHOT_KEPT,TODAYS_LISTING} from './PurchasedLicenseDisplay';
 import {AxiosError} from 'axios';
 const client=vi.hoisted(()=>({get:vi.fn()}));
 vi.mock('@/api/client',()=>({api:client}));
@@ -112,11 +112,14 @@ it.each([
  expect(sink).toHaveBeenLastCalledWith([{label:'Listing snapshot at purchase SHA-256',value:f.original_snapshot_hash}]);
  expectPlainLegacyWording(section.textContent!);
 });
-it.each([null,undefined,{},{code:'standard'},'  '])('leaves out the licence line when an old order kept no licence label: %j',async original=>{
+it.each([null,undefined,{},{code:'standard'},'  '])('leaves out the licence line and the licence heading when an old order kept no licence label: %j',async original=>{
  const f=legacy(original,false);
  client.get.mockResolvedValue({data:f,headers:{'cache-control':'private, no-store'}});
  render(<PurchasedLicenseDisplay orderId={f.order_id} listingId={f.listing_id} omitOriginalEvidence onTechnicalDetails={vi.fn()}/>);
- const section=await screen.findByRole('region',{name:LEGACY_HEADING});
+ const section=await screen.findByRole('region',{name:LEGACY_HEADING_NO_LICENCE});
+ expect(within(section).getByRole('heading',{level:2}).textContent).toBe('The listing when you bought');
+ expect(within(section).getByRole('heading',{level:2}).textContent).not.toMatch(/licen[cs]e/i);
+ expect(screen.queryByRole('region',{name:LEGACY_HEADING})).toBeNull();
  expect(within(section).queryByText(/Licence you accepted/)).toBeNull();
  expect(within(section).queryByText(LEGACY_RETAINED_NOTICE)).toBeNull();
  expect(within(section).getByText(ORIGINAL_SNAPSHOT_KEPT)).toBeTruthy();
