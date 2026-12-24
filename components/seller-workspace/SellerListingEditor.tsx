@@ -306,7 +306,7 @@ export default function SellerListingEditor({ assistant: providedAssistant, acti
   const startPress = (field: DraftField) => {
     endPress(false);
     const events = ['pointerup', 'pointercancel', 'keydown', 'contextmenu', 'change', 'pointerdown'] as const;
-    const end = (event: Event) => endPress(event.type !== 'pointerdown');
+    const end = (event: Event) => { if (event.type !== 'change' || press.current?.focused) endPress(event.type !== 'pointerdown'); };
     events.forEach(type => window.addEventListener(type, end, true));
     press.current = { field, focused: false, stop: () => events.forEach(type => window.removeEventListener(type, end, true)) };
   };

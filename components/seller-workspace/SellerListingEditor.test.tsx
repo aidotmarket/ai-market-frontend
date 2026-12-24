@@ -667,6 +667,25 @@ describe('allAI review card placement', () => {
     expect(cardIn('Tags')).toBeTruthy();
   });
 
+  it('ignores the change an edited field fires on blur while another field is pressed', () => {
+    width = 800;
+    render(<SellerListingEditor initialContent={content} />);
+    const title = screen.getByLabelText('Title');
+    act(() => title.focus());
+    fireEvent.change(title, { target: { value: 'Edited title' } });
+    const description = screen.getByLabelText('Description');
+    fireEvent.pointerDown(description);
+    // The edited Title fires its native change as it loses focus, before Description gets focus.
+    fireEvent(title, new Event('change', { bubbles: true }));
+    act(() => description.focus());
+    expect(document.activeElement).toBe(description);
+    expect(cardIn('Title')).toBeTruthy();
+    expect(cardIn('Description')).toBeNull();
+    fireEvent.pointerUp(description);
+    expect(cardIn('Title')).toBeNull();
+    expect(cardIn('Description')).toBeTruthy();
+  });
+
   it('moves the card at once on keyboard focus', () => {
     width = 800;
     render(<SellerListingEditor initialContent={content} />);
