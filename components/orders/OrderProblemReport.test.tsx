@@ -20,6 +20,19 @@ function fill(choice: string, text: string) {
   fireEvent.change(screen.getByRole('textbox', { name: 'Tell us what happened' }), { target: { value: text } });
 }
 const send = () => fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+const sendAgain = () => fireEvent.click(screen.getByRole('button', { name: 'Send again' }));
+const changeReport = () => fireEvent.click(screen.getByRole('button', { name: 'Change my report' }));
+const textbox = () => screen.getByRole('textbox') as HTMLTextAreaElement;
+const draft = (userId = 'user-1', orderId = 'order-1') => JSON.parse(window.sessionStorage.getItem(problemDraftKey(userId, orderId)) ?? 'null');
+const MAY_HAVE_ARRIVED = 'Your first report may already have arrived, so if you send a changed one we may get both.';
+// A send that leaves and waits until the test settles it.
+function controlled() {
+  const calls: Array<{ resolve: (value: ProblemReportReceipt) => void; reject: (error: unknown) => void }> = [];
+  const post = vi.fn((_order: string, _report: ProblemReport, _id: string, onDispatch?: () => void) => {
+    onDispatch?.(); return new Promise<ProblemReportReceipt>((resolve, reject) => { calls.push({ resolve, reject }); });
+  });
+  return { post, calls };
+}
 const settle = () => act(async () => { await Promise.resolve(); await Promise.resolve(); });
 
 describe('OrderProblemReport', () => {
@@ -95,7 +108,7 @@ describe('OrderProblemReport', () => {
     expect(await screen.findByText(/^We could not confirm that your report arrived\. Press Send again\. It will not be filed twice\./)).toBeTruthy();
     expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toBe('Stopped at file 2 of 5');
     expect((screen.getByRole('radio', { name: 'The download did not work' }) as HTMLInputElement).checked).toBe(true);
-    send();
+    sendAgain();
     expect(await screen.findByText(/too many reports were sent recently/)).toBeTruthy();
     expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toBe('Stopped at file 2 of 5');
     send();
@@ -188,27 +201,94 @@ describe('OrderProblemReport', () => {
     await vi.waitFor(() => expect(screen.getByRole('status').textContent).toBe('Your report was not sent. Press Send again.'));
   });
 
-  it('after an unknown outcome, an edit first repeats the earlier report with its request ID and sends the edit only on the next press', async () => {
-    const post = vi.fn().mockImplementationOnce(afterDispatch(timeout()))
-      .mockResolvedValueOnce(receipt()).mockResolvedValueOnce({ ...receipt(), ticket_number: 'T-2026-000124' });
+  it('after a time-out locks the fields on what was sent and offers Send again and Change my report', async () => {
+    const post = vi.fn(afterDispatch(timeout()));
     render(<OrderProblemReport orderId="order-1" send={post} />);
     fill('Something else', 'x');
     send();
-    await screen.findByText(/^We could not confirm/);
-    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'x.' } });
-    send();
-    await screen.findByText('Your earlier report arrived. Its ticket number is T-2026-000123. Your changes were not sent. Press Send to send them as a new report.');
-    expect(post.mock.calls[1][1]).toEqual({ category: 'other', description: 'x' });
-    expect(post.mock.calls[1][2]).toBe(post.mock.calls[0][2]);
-    expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toBe('x.');
-    send();
-    await vi.waitFor(() => expect(screen.getByRole('status').textContent).toContain('Your ticket number is T-2026-000124.'));
-    expect(post.mock.calls[2][1]).toEqual({ category: 'other', description: 'x.' });
-    expect(post.mock.calls[2][2]).not.toBe(post.mock.calls[0][2]);
-    expect(post).toHaveBeenCalledTimes(3);
+    const status = await screen.findByText(/^We could not confirm/);
+    expect(status.textContent).toBe('We could not confirm that your report arrived. Press Send again. It will not be filed twice. If this keeps happening, write to support@ai.market.');
+    const region = screen.getByRole('region', { name: 'Report a problem' });
+    expect(within(region).getAllByRole('button').map(button => button.textContent)).toEqual(['Send again', 'Change my report']);
+    expect(textbox().matches(':disabled')).toBe(true);
+    expect(screen.getAllByRole('radio').every(radio => radio.matches(':disabled'))).toBe(true);
+    expect(screen.queryByText(MAY_HAVE_ARRIVED)).toBeNull();
   });
 
-  it('keeps repeating the earlier request while its outcome stays unknown, and says so when another reason comes up', async () => {
+  it.each([
+    ['arrived', receipt()],
+    ['never arrived', { ...receipt(), ticket_number: 'T-2026-000200' }],
+  ] as const)('Send again repeats the exact report with the same request ID (first request %s)', async (_case, answer) => {
+    // The server answers a repeat with the first receipt if the first request
+    // arrived, and files it now if it never did. Either way: one report, the one shown.
+    const post = vi.fn().mockImplementationOnce(afterDispatch(timeout())).mockResolvedValueOnce(answer);
+    render(<OrderProblemReport orderId="order-1" send={post} />);
+    fill('Something is wrong with the payment', 'Charged twice');
+    send();
+    await screen.findByText(/^We could not confirm/);
+    sendAgain();
+    await vi.waitFor(() => expect(screen.getByRole('status').textContent).toContain(`Your ticket number is ${answer.ticket_number}.`));
+    expect(post).toHaveBeenCalledTimes(2);
+    expect(post.mock.calls[1][1]).toEqual({ category: 'payment', description: 'Charged twice' });
+    expect(post.mock.calls[1][2]).toBe(post.mock.calls[0][2]);
+  });
+
+  it.each([
+    ['arrived', receipt()],
+    ['never arrived', { ...receipt(), ticket_number: 'T-2026-000200' }],
+  ] as const)('Change my report says the first may have arrived and sends only the changed report, with a new request ID (first request %s)', async (_case, answer) => {
+    const post = vi.fn().mockImplementationOnce(afterDispatch(timeout())).mockResolvedValueOnce(answer);
+    render(<OrderProblemReport orderId="order-1" send={post} />);
+    fill('Something else', 'Old words');
+    send();
+    await screen.findByText(/^We could not confirm/);
+    changeReport();
+    expect(screen.getByText(MAY_HAVE_ARRIVED)).toBeTruthy();
+    expect(textbox().matches(':disabled')).toBe(false);
+    expect(screen.queryByRole('button', { name: 'Change my report' })).toBeNull();
+    fill('Something is wrong with the payment', 'Charged twice');
+    send();
+    await vi.waitFor(() => expect(screen.getByRole('status').textContent).toContain(`Your ticket number is ${answer.ticket_number}.`));
+    // The removed text is never sent again; the old request ID is not reused for new content.
+    expect(post).toHaveBeenCalledTimes(2);
+    expect(post.mock.calls[1][1]).toEqual({ category: 'payment', description: 'Charged twice' });
+    expect(post.mock.calls[1][2]).not.toBe(post.mock.calls[0][2]);
+    expect(post.mock.calls.filter(call => call[1].description === 'Old words')).toHaveLength(1);
+  });
+
+  it('after Change my report, an unchanged report keeps the first request ID', async () => {
+    const post = vi.fn().mockImplementationOnce(afterDispatch(timeout())).mockResolvedValueOnce(receipt());
+    render(<OrderProblemReport orderId="order-1" send={post} />);
+    fill('Something else', 'Same');
+    send();
+    await screen.findByText(/^We could not confirm/);
+    changeReport();
+    fireEvent.change(textbox(), { target: { value: 'Same!' } });
+    fireEvent.change(textbox(), { target: { value: 'Same' } });
+    send();
+    await screen.findByText(/Your ticket number is/);
+    expect(post.mock.calls[1][2]).toBe(post.mock.calls[0][2]);
+  });
+
+  it('keeps Change my report and its sentence across a reload', async () => {
+    const view = render(<OrderProblemReport orderId="order-1" userId="user-1" send={vi.fn(afterDispatch(timeout()))} />);
+    fill('Something else', 'Old words');
+    send();
+    await screen.findByText(/^We could not confirm/);
+    changeReport();
+    fireEvent.change(textbox(), { target: { value: 'New words' } });
+    view.unmount();
+    const post = vi.fn().mockResolvedValue(receipt());
+    render(<OrderProblemReport orderId="order-1" userId="user-1" send={post} />);
+    expect(textbox().value).toBe('New words');
+    expect(textbox().matches(':disabled')).toBe(false);
+    expect(screen.getByText(MAY_HAVE_ARRIVED)).toBeTruthy();
+    send();
+    await screen.findByText(/Your ticket number is/);
+    expect(post.mock.calls[0][1]).toEqual({ category: 'other', description: 'New words' });
+  });
+
+  it('stays locked while the outcome stays unknown, and says so when another reason comes up', async () => {
     const post = vi.fn().mockImplementationOnce(afterDispatch(timeout()))
       .mockImplementationOnce(afterDispatch(failure(503)))
       .mockImplementationOnce(afterDispatch(failure(403, 'CSRF_REQUIRED')));
@@ -216,15 +296,29 @@ describe('OrderProblemReport', () => {
     fill('Something else', 'x');
     send();
     await screen.findByText(/^We could not confirm/);
-    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'x.' } });
-    send();
+    sendAgain();
     await vi.waitFor(() => expect(post).toHaveBeenCalledTimes(2));
     await screen.findByText(/^We could not confirm/);
-    send();
+    sendAgain();
     await screen.findByText(/sign-in changed/);
     expect(screen.getByRole('status').textContent).toContain('We still cannot tell whether your earlier attempt arrived.');
+    expect(textbox().matches(':disabled')).toBe(true);
     expect(post.mock.calls.map(call => call[1].description)).toEqual(['x', 'x', 'x']);
     expect(new Set(post.mock.calls.map(call => call[2])).size).toBe(1);
+  });
+
+  it('unlocks once the server proves the report was not filed', async () => {
+    const post = vi.fn().mockImplementationOnce(afterDispatch(timeout()))
+      .mockImplementationOnce(afterDispatch(failure(429, 'Too many support requests right now. Please try again later.')));
+    render(<OrderProblemReport orderId="order-1" send={post} />);
+    fill('Something else', 'x');
+    send();
+    await screen.findByText(/^We could not confirm/);
+    sendAgain();
+    await screen.findByText(/too many reports were sent recently/);
+    expect(textbox().matches(':disabled')).toBe(false);
+    expect(screen.getByRole('button', { name: 'Send' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Change my report' })).toBeNull();
   });
 
   it('restores a draft for the same account and order from sessionStorage only, and removes it on success', async () => {
@@ -246,7 +340,7 @@ describe('OrderProblemReport', () => {
     render(<OrderProblemReport orderId="order-1" userId="user-1" send={post} />);
     expect((screen.getByRole('radio', { name: 'Something is wrong with the payment' }) as HTMLInputElement).checked).toBe(true);
     expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toBe('Charged twice');
-    send();
+    sendAgain();
     await screen.findByText(/Your ticket number is/);
     // The restored report repeats the unconfirmed request ID, so a reload does not file twice.
     expect(post.mock.calls[1][2]).toBe(post.mock.calls[0][2]);
@@ -267,13 +361,14 @@ describe('OrderProblemReport', () => {
     });
     view.unmount();
 
-    // The reloaded form repeats the same request, also when the text was edited first.
-    const post = vi.fn().mockResolvedValueOnce(receipt()).mockResolvedValueOnce({ ...receipt(), ticket_number: 'T-2026-000124' });
+    // The reloaded form is locked on that report and repeats the same request.
+    const post = vi.fn().mockResolvedValueOnce(receipt());
     render(<OrderProblemReport orderId="order-1" userId="user-1" send={post} />);
-    expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toBe('hello');
-    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'hello again' } });
-    send();
-    await screen.findByText(/^Your earlier report arrived\. Its ticket number is T-2026-000123\./);
+    expect(textbox().value).toBe('hello');
+    expect(textbox().matches(':disabled')).toBe(true);
+    expect(screen.getByRole('status').textContent).toMatch(/^We could not confirm that your report arrived\./);
+    sendAgain();
+    await vi.waitFor(() => expect(screen.getByRole('status').textContent).toContain('Your ticket number is T-2026-000123.'));
     expect(post.mock.calls[0][1]).toEqual({ category: 'other', description: 'hello' });
     expect(post.mock.calls[0][2]).toBe(requestId);
   });
@@ -315,24 +410,6 @@ describe('OrderProblemReport', () => {
     expect(window.sessionStorage.getItem(problemDraftKey('user-1', 'order-1'))).toContain('new words');
   });
 
-  it('shows a validation message in red after "Your earlier report arrived"', async () => {
-    const post = vi.fn().mockImplementationOnce(afterDispatch(timeout())).mockResolvedValueOnce(receipt());
-    render(<OrderProblemReport orderId="order-1" send={post} />);
-    fill('Something else', 'x');
-    send();
-    await screen.findByText(/^We could not confirm/);
-    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'x.' } });
-    send();
-    const arrived = await screen.findByText(/^Your earlier report arrived\./);
-    expect(arrived.className).toContain('text-gray-900');
-    fireEvent.change(screen.getByRole('textbox'), { target: { value: ' ' } });
-    send();
-    const message = screen.getByText('Write a few words about what happened.');
-    expect(message.className).toContain('text-red-800');
-    expect(message.className).not.toContain('text-gray-900');
-    expect(post).toHaveBeenCalledTimes(2);
-  });
-
   it('still works when sessionStorage throws', async () => {
     const get = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => { throw new Error('denied'); });
     const set = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('denied'); });
@@ -353,5 +430,77 @@ describe('OrderProblemReport', () => {
     const spy = vi.spyOn(console, 'error');
     await act(async () => reject(failure(500)));
     expect(spy).not.toHaveBeenCalled();
+  });
+
+  describe.each([
+    ['success', (call: { resolve: (value: ProblemReportReceipt) => void }) => call.resolve(receipt())],
+    ['failure', (call: { reject: (error: unknown) => void }) => call.reject(failure(500))],
+  ] as const)('a late %s from a form that was left and opened again', (_case, settleLate) => {
+    it('keeps the newer draft and its request ID, also after a reload', async () => {
+      const first = controlled();
+      const left = render(<OrderProblemReport orderId="order-1" userId="user-1" send={first.post} />);
+      fill('Something else', 'Old words');
+      send();
+      await settle();
+      const oldId = first.post.mock.calls[0][2];
+      left.unmount();
+
+      // Back on the order: locked on the unconfirmed report; the person changes it and sends.
+      const second = vi.fn(afterDispatch(timeout()));
+      const back = render(<OrderProblemReport orderId="order-1" userId="user-1" send={second} />);
+      expect(textbox().value).toBe('Old words');
+      changeReport();
+      fill('Something is wrong with the payment', 'Charged twice');
+      send();
+      await screen.findByText(/^We could not confirm/);
+      const newId = second.mock.calls[0][2];
+      expect(newId).not.toBe(oldId);
+      const stored = draft();
+
+      await act(async () => settleLate(first.calls[0] as never));
+      await settle();
+      expect(draft()).toEqual(stored);
+      expect(draft().pending.requestId).toBe(newId);
+      back.unmount();
+
+      // Reload: the newer report is still there, locked, and repeats its own request ID.
+      const post = vi.fn().mockResolvedValue(receipt());
+      render(<OrderProblemReport orderId="order-1" userId="user-1" send={post} />);
+      expect(textbox().value).toBe('Charged twice');
+      expect((screen.getByRole('radio', { name: 'Something is wrong with the payment' }) as HTMLInputElement).checked).toBe(true);
+      sendAgain();
+      await screen.findByText(/Your ticket number is/);
+      expect(post.mock.calls[0][1]).toEqual({ category: 'payment', description: 'Charged twice' });
+      expect(post.mock.calls[0][2]).toBe(newId);
+    });
+
+    it('keeps a newer unsent edit, also after a reload', async () => {
+      const first = controlled();
+      const left = render(<OrderProblemReport orderId="order-1" userId="user-1" send={first.post} />);
+      fill('Something else', 'Old words');
+      send();
+      await settle();
+      left.unmount();
+      render(<OrderProblemReport orderId="order-1" userId="user-1" send={vi.fn()} />);
+      changeReport();
+      fireEvent.change(textbox(), { target: { value: 'New words' } });
+      await act(async () => settleLate(first.calls[0] as never));
+      await settle();
+      cleanup();
+      render(<OrderProblemReport orderId="order-1" userId="user-1" send={vi.fn()} />);
+      expect(textbox().value).toBe('New words');
+      expect(screen.getByText(MAY_HAVE_ARRIVED)).toBeTruthy();
+    });
+  });
+
+  it('a late answer still updates the draft when the order was not opened again', async () => {
+    const first = controlled();
+    const view = render(<OrderProblemReport orderId="order-1" userId="user-1" send={first.post} />);
+    fill('Something else', 'Words');
+    send();
+    await settle();
+    view.unmount();
+    await act(async () => first.calls[0].resolve(receipt()));
+    expect(draft()).toBeNull();
   });
 });
