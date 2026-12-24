@@ -381,6 +381,24 @@ describe('order page reading order', () => {
     expect(screen.queryByRole('region', { name: 'Purchased listing evidence' })).toBeNull();
   });
 
+  it.each([
+    ['an unavailable record', { state: 'unavailable' as const, notice: UNAVAILABLE_NOTICE }, UNAVAILABLE_NOTICE],
+    ['an order with no entitlement', { state: 'unavailable' as const, notice: 'Listing description is unavailable for this order.' }, 'Listing description is unavailable for this order.'],
+    ['a response without a presentation', undefined, UNAVAILABLE_NOTICE],
+  ])('shows the notice for %s in amber, not in the red of a mismatch', async (_case, presentation, text) => {
+    install({ ...base, workspace_delivery: false, listing_notice: null, purchased_presentation: presentation });
+    render(<OrderDetailPage />);
+    await screen.findByText(text);
+    await screen.findByRole('button', { name: 'Download v1.csv' });
+    expect(screen.getAllByText(text)).toHaveLength(1);
+    const notice = screen.getByText(text).closest('[data-notice="evidence-unavailable"]')!;
+    expect(notice.getAttribute('role')).toBe('status');
+    expect(notice.closest('[data-order-section]')?.getAttribute('data-order-section')).toBe('notices');
+    expect(notice.className).toContain('bg-amber-50');
+    expect(notice.className).not.toContain('bg-red-50');
+    expect(notice.className).not.toContain('border-red-200');
+  });
+
   it.each([['buyer-1', WITHDRAWN_NOTICE], ['seller-1', 'Withdrawn']])('says the withdrawn listing once under the summary for %s, before Actions and the licence', async (user, text) => {
     ports.userId = user;
     install({ ...base, workspace_delivery: false });

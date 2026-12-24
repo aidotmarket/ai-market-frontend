@@ -266,8 +266,27 @@ describe('licence page', () => {
     expect(sha256(stored)).toBe(VECTORAIZ_LICENSE_SHA256);
     expect(VECTORAIZ_LICENSE_TEXT).toBe(stored.toString('utf8'));
     expect(VECTORAIZ_LICENSE_TEXT.startsWith('Elastic License 2.0 (ELv2)\n')).toBe(true);
+    // The only markdown marks in this LICENSE are headings, bold and italics: no links or lists.
+    expect(VECTORAIZ_LICENSE_TEXT).not.toMatch(/\[[^\]]*\]\(|^\s*([-+]|\d+\.)\s|^#{3,}\s|^>|`|_/m);
+    const withoutMarks = VECTORAIZ_LICENSE_TEXT.replace(/^## /gm, '').replace(/\*\*/g, '').replace(/\*/g, '');
     const { container } = render(<VectoraizLicensePage />);
-    expect(container.querySelector('#license-text')?.textContent).toBe(VECTORAIZ_LICENSE_TEXT);
+    const license = container.querySelector('#license-text')!;
+    const blocks = Array.from(license.children);
+    expect(blocks.map(block => block.textContent).join('\n\n') + '\n').toBe(withoutMarks);
+    expect(license.textContent).not.toMatch(/[#*]/);
+    expect(blocks.every(block => ['H2', 'P'].includes(block.tagName))).toBe(true);
+    expect(Array.from(license.querySelectorAll('h2'), heading => heading.textContent)).toEqual([
+      'Acceptance', 'Copyright License', 'Limitations', 'Patents', 'Notices', 'No Other Rights',
+      'Termination', 'No Liability', 'Definitions',
+    ]);
+    expect(blocks[0].tagName).toBe('P');
+    expect(blocks[0].textContent).toBe('Elastic License 2.0 (ELv2)');
+    expect(Array.from(license.querySelectorAll('strong'), term => term.textContent)).toEqual([
+      'licensor', 'software', 'you', 'your company', 'control', 'your licenses', 'use', 'trademark',
+    ]);
+    expect(license.querySelectorAll('em')).toHaveLength(1);
+    expect(license.querySelector('em')!.textContent).toMatch(/^As far as the law allows,[\s\S]*legal claim\.$/);
+    expect(license.querySelector('h2')!.closest('main')!.querySelectorAll('h1')).toHaveLength(1);
   });
 });
 
