@@ -332,10 +332,10 @@ function OrderDetailVisit({ orderId, txIdParam, userId, sessionGeneration, issue
               onClick={() => openReportIssue(orderId, undefined, 'order_detail:render_failed')}
               className="block w-full rounded-lg border border-gray-300 px-4 py-2.5 text-sm font-medium text-gray-700 text-center hover:bg-gray-50 sm:w-auto"
             >
-              Report Issue
+              Report this display problem
             </button>}
           </div>}
-          {party && <OrderProblemReport key={`problem:${order.id}`} orderId={order.id} />}
+          {party && <OrderProblemReport key={`problem:${order.id}`} orderId={order.id} userId={userId} />}
           </div>
 
           {/* Licence bought */}

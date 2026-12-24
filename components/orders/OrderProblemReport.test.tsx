@@ -1,13 +1,18 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import OrderProblemReport from './OrderProblemReport';
-import type { ProblemReportReceipt } from '@/api/orderProblemReport';
+import OrderProblemReport, { problemDraftKey } from './OrderProblemReport';
+import type { ProblemReport, ProblemReportReceipt } from '@/api/orderProblemReport';
 
 const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const receipt = (replies = true): ProblemReportReceipt => ({ ticket_number: 'T-2026-000123', received_at: '2026-12-23T21:20:51Z', replies_in_account: replies });
 const failure = (status: number, detail?: string) => Object.assign(new Error('Request failed'), { isAxiosError: true, response: { status, data: { detail } } });
-afterEach(cleanup);
+// A failure the server or the network gave after the request left.
+const afterDispatch = (error: unknown) => (_order: string, _report: ProblemReport, _id: string, onDispatch?: () => void) => {
+  onDispatch?.(); return Promise.reject(error);
+};
+const timeout = () => Object.assign(new Error('timeout of 30000ms exceeded'), { code: 'ECONNABORTED' });
+afterEach(() => { cleanup(); window.sessionStorage.clear(); });
 
 function fill(choice: string, text: string) {
   fireEvent.click(screen.getByRole('radio', { name: choice }));
@@ -37,7 +42,7 @@ describe('OrderProblemReport', () => {
     send();
     expect(screen.getByRole('status').textContent).toBe('Choose what went wrong.');
     fireEvent.click(screen.getByRole('radio', { name: 'Something else' }));
-    expect(screen.queryByRole('status')).toBeNull();
+    expect(screen.getByRole('status').textContent).toBe('');
     fireEvent.change(screen.getByRole('textbox'), { target: { value: '  \n ' } });
     send();
     expect(screen.getByRole('status').textContent).toBe('Write a few words about what happened.');
@@ -80,17 +85,17 @@ describe('OrderProblemReport', () => {
   });
 
   it('keeps the typed text and choice when sending fails, shows a plain reason and retries with the same request ID', async () => {
-    const post = vi.fn().mockRejectedValueOnce(failure(503, 'Report outcome unknown; send again with the same request ID'))
-      .mockRejectedValueOnce(Object.assign(new Error('Network Error'), { code: 'ERR_NETWORK' }))
+    const post = vi.fn().mockImplementationOnce(afterDispatch(failure(503, 'Report outcome unknown; send again with the same request ID')))
+      .mockImplementationOnce(afterDispatch(failure(429, 'Too many support requests right now. Please try again later.')))
       .mockResolvedValueOnce(receipt());
     render(<OrderProblemReport orderId="order-1" send={post} />);
     fill('The download did not work', 'Stopped at file 2 of 5');
     send();
-    expect(await screen.findByText('We could not confirm that your report arrived. Press Send again. It will not be filed twice.')).toBeTruthy();
+    expect(await screen.findByText(/^We could not confirm that your report arrived\. Press Send again\. It will not be filed twice\./)).toBeTruthy();
     expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toBe('Stopped at file 2 of 5');
     expect((screen.getByRole('radio', { name: 'The download did not work' }) as HTMLInputElement).checked).toBe(true);
     send();
-    expect(await screen.findByText('Your report was not sent because we could not reach ai.market. Check your connection and press Send again.')).toBeTruthy();
+    expect(await screen.findByText(/too many reports were sent recently/)).toBeTruthy();
     expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toBe('Stopped at file 2 of 5');
     send();
     expect((await screen.findByRole('status')).textContent).toContain('T-2026-000123');
@@ -101,11 +106,11 @@ describe('OrderProblemReport', () => {
   });
 
   it('uses a new request ID once the report was changed after a failure', async () => {
-    const post = vi.fn().mockRejectedValueOnce(failure(429, 'Too many support requests right now. Please try again later.')).mockResolvedValueOnce(receipt());
+    const post = vi.fn().mockImplementationOnce(afterDispatch(failure(429, 'Too many support requests right now. Please try again later.'))).mockResolvedValueOnce(receipt());
     render(<OrderProblemReport orderId="order-1" send={post} />);
     fill('Something else', 'First words');
     send();
-    expect(await screen.findByText(/too many reports were sent just now/)).toBeTruthy();
+    expect(await screen.findByText(/too many reports were sent recently/)).toBeTruthy();
     fireEvent.change(screen.getByRole('textbox'), { target: { value: 'First words, and more' } });
     send();
     await screen.findByText(/Your ticket number is/);
@@ -114,7 +119,7 @@ describe('OrderProblemReport', () => {
   });
 
   it('uses a new request ID after the server says the ID belongs to a different report', async () => {
-    const post = vi.fn().mockRejectedValueOnce(failure(409, 'This request ID was already used for a different report')).mockResolvedValueOnce(receipt());
+    const post = vi.fn().mockImplementationOnce(afterDispatch(failure(409, 'This request ID was already used for a different report'))).mockResolvedValueOnce(receipt());
     render(<OrderProblemReport orderId="order-1" send={post} />);
     fill('Something else', 'Same text');
     send();
@@ -141,11 +146,120 @@ describe('OrderProblemReport', () => {
   });
 
   it('shows the not-yet-available reason when the backend does not know the route', async () => {
-    render(<OrderProblemReport orderId="order-1" send={vi.fn().mockRejectedValue(failure(404, 'Not Found'))} />);
+    render(<OrderProblemReport orderId="order-1" send={vi.fn(afterDispatch(failure(404, 'Not Found')))} />);
     fill('Something else', 'Text');
     send();
-    expect(await screen.findByText('Reports cannot be sent from this page yet. Write to support@ai.market and include your order number.')).toBeTruthy();
+    const status = screen.getByRole('status');
+    await vi.waitFor(() => expect(status.textContent).toBe('Reports cannot be sent from this page yet. Write to support@ai.market and include your order number.'));
+    expect(within(status).getByRole('link', { name: 'support@ai.market' }).getAttribute('href')).toBe('mailto:support@ai.market');
     expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toBe('Text');
+  });
+
+  it('has one status container before any message and moves focus to the receipt on success', async () => {
+    render(<OrderProblemReport orderId="order-1" send={vi.fn().mockResolvedValue(receipt())} />);
+    const region = screen.getByRole('region', { name: 'Report a problem' });
+    const status = within(region).getByRole('status');
+    expect(status.textContent).toBe('');
+    fill('Something else', 'Text');
+    screen.getByRole('button', { name: 'Send' }).focus();
+    send();
+    await vi.waitFor(() => expect(status.textContent).toContain('T-2026-000123'));
+    expect(within(region).getAllByRole('status')).toEqual([status]);
+    expect(document.activeElement).toBe(status.firstElementChild);
+    expect(document.activeElement!.getAttribute('tabindex')).toBe('-1');
+  });
+
+  it('says outcome unknown, not "was not sent", for a time-out after the request left', async () => {
+    render(<OrderProblemReport orderId="order-1" send={vi.fn(afterDispatch(timeout()))} />);
+    fill('Something else', 'Text');
+    send();
+    const status = screen.getByRole('status');
+    await vi.waitFor(() => expect(status.textContent).toMatch(/^We could not confirm that your report arrived/));
+    expect(status.textContent).not.toMatch(/not sent/);
+    expect(status.textContent).toContain('support@ai.market');
+    expect(within(status).getByRole('link', { name: 'support@ai.market' }).getAttribute('href')).toBe('mailto:support@ai.market');
+  });
+
+  it('says "was not sent" for a failure before the request left', async () => {
+    render(<OrderProblemReport orderId="order-1" send={vi.fn().mockRejectedValue(new Error('Scoped session recovery in progress'))} />);
+    fill('Something else', 'Text');
+    send();
+    await vi.waitFor(() => expect(screen.getByRole('status').textContent).toBe('Your report was not sent. Press Send again.'));
+  });
+
+  it('after an unknown outcome, an edit first repeats the earlier report with its request ID and sends the edit only on the next press', async () => {
+    const post = vi.fn().mockImplementationOnce(afterDispatch(timeout()))
+      .mockResolvedValueOnce(receipt()).mockResolvedValueOnce({ ...receipt(), ticket_number: 'T-2026-000124' });
+    render(<OrderProblemReport orderId="order-1" send={post} />);
+    fill('Something else', 'x');
+    send();
+    await screen.findByText(/^We could not confirm/);
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'x.' } });
+    send();
+    await screen.findByText('Your earlier report arrived. Its ticket number is T-2026-000123. Your changes were not sent. Press Send to send them as a new report.');
+    expect(post.mock.calls[1][1]).toEqual({ category: 'other', description: 'x' });
+    expect(post.mock.calls[1][2]).toBe(post.mock.calls[0][2]);
+    expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toBe('x.');
+    send();
+    await vi.waitFor(() => expect(screen.getByRole('status').textContent).toContain('Your ticket number is T-2026-000124.'));
+    expect(post.mock.calls[2][1]).toEqual({ category: 'other', description: 'x.' });
+    expect(post.mock.calls[2][2]).not.toBe(post.mock.calls[0][2]);
+    expect(post).toHaveBeenCalledTimes(3);
+  });
+
+  it('keeps repeating the earlier request while its outcome stays unknown, and says so when another reason comes up', async () => {
+    const post = vi.fn().mockImplementationOnce(afterDispatch(timeout()))
+      .mockImplementationOnce(afterDispatch(failure(503)))
+      .mockImplementationOnce(afterDispatch(failure(403, 'CSRF_REQUIRED')));
+    render(<OrderProblemReport orderId="order-1" send={post} />);
+    fill('Something else', 'x');
+    send();
+    await screen.findByText(/^We could not confirm/);
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'x.' } });
+    send();
+    await vi.waitFor(() => expect(post).toHaveBeenCalledTimes(2));
+    await screen.findByText(/^We could not confirm/);
+    send();
+    await screen.findByText(/sign-in changed/);
+    expect(screen.getByRole('status').textContent).toContain('We still cannot tell whether your earlier attempt arrived.');
+    expect(post.mock.calls.map(call => call[1].description)).toEqual(['x', 'x', 'x']);
+    expect(new Set(post.mock.calls.map(call => call[2])).size).toBe(1);
+  });
+
+  it('restores a draft for the same account and order from sessionStorage only, and removes it on success', async () => {
+    const post = vi.fn().mockImplementationOnce(afterDispatch(timeout())).mockResolvedValueOnce(receipt());
+    const view = render(<OrderProblemReport orderId="order-1" userId="user-1" send={post} />);
+    fill('Something is wrong with the payment', 'Charged twice');
+    send();
+    await screen.findByText(/^We could not confirm/);
+    view.unmount();
+    expect(window.localStorage.length).toBe(0);
+    expect(window.sessionStorage.getItem(problemDraftKey('user-1', 'order-1'))).toContain('Charged twice');
+
+    for (const [userId, orderId] of [['user-2', 'order-1'], ['user-1', 'order-2'], [undefined, 'order-1']] as const) {
+      const other = render(<OrderProblemReport orderId={orderId} userId={userId} send={vi.fn()} />);
+      expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toBe('');
+      other.unmount();
+    }
+
+    render(<OrderProblemReport orderId="order-1" userId="user-1" send={post} />);
+    expect((screen.getByRole('radio', { name: 'Something is wrong with the payment' }) as HTMLInputElement).checked).toBe(true);
+    expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toBe('Charged twice');
+    send();
+    await screen.findByText(/Your ticket number is/);
+    // The restored report repeats the unconfirmed request ID, so a reload does not file twice.
+    expect(post.mock.calls[1][2]).toBe(post.mock.calls[0][2]);
+    expect(window.sessionStorage.getItem(problemDraftKey('user-1', 'order-1'))).toBeNull();
+  });
+
+  it('still works when sessionStorage throws', async () => {
+    const get = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => { throw new Error('denied'); });
+    const set = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('denied'); });
+    render(<OrderProblemReport orderId="order-1" userId="user-1" send={vi.fn().mockResolvedValue(receipt())} />);
+    fill('Something else', 'Text');
+    send();
+    await screen.findByText(/Your ticket number is/);
+    get.mockRestore(); set.mockRestore();
   });
 
   it('ignores a result that arrives after the form is gone', async () => {

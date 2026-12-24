@@ -39,6 +39,13 @@ vi.mock('next/navigation', () => ({
   useSearchParams: () => new URLSearchParams({ tx: navigation.txId, issue_report: navigation.issueProposal }),
 }));
 vi.mock('@/api/orders', () => ordersApi);
+// The problem report goes through the real session mutation unless a test replaces the post.
+const sessionMutation = vi.hoisted(() => ({ post: null as null | ((...args: unknown[]) => Promise<unknown>) }));
+vi.mock('@/api/session-mutation', async (original) => {
+  const actual = await original<typeof import('@/api/session-mutation')>();
+  return { ...actual, postSessionMutation: (...args: Parameters<typeof actual.postSessionMutation>) =>
+    sessionMutation.post ? sessionMutation.post(...args) : actual.postSessionMutation(...args) };
+});
 vi.mock('@/api/transactions', () => transactionsApi);
 vi.mock('@/store/auth', () => ({
   useAuthStore: <T,>(selector: (state: { user: { id: string; role: string } }) => T) => selector({
@@ -125,6 +132,8 @@ describe('OrderDetailPage viewer relationship gating', () => {
 
   afterEach(() => {
     cleanup();
+    sessionMutation.post = null;
+    window.sessionStorage.clear();
     vi.clearAllMocks();
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
@@ -142,6 +151,42 @@ describe('OrderDetailPage viewer relationship gating', () => {
     expect(within(form).getByRole('button', { name: 'Send' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Report Issue' })).toBeNull();
     expect(privateSupport.openReportIssue).not.toHaveBeenCalled();
+  });
+  it('keeps the choice and text across a forced sign-in when the refresh is refused with 401, for the same account only', async () => {
+    const refused = new AxiosError('Request failed with status code 401', 'ERR_BAD_REQUEST', undefined, undefined,
+      { status: 401, statusText: 'Unauthorized', data: { detail: 'Refresh token expired' }, headers: {}, config: {} as never });
+    let redirect!: () => void;
+    sessionMutation.post = () => new Promise((_, reject) => { redirect = () => reject(refused); });
+    const first = render(<OrderDetailPage />);
+    const form = await screen.findByRole('region', { name: 'Report a problem' });
+    fireEvent.click(within(form).getByRole('radio', { name: 'The download did not work' }));
+    fireEvent.change(within(form).getByRole('textbox', { name: 'Tell us what happened' }), { target: { value: 'Stopped at file 2 of 5' } });
+    fireEvent.click(within(form).getByRole('button', { name: 'Send' }));
+    // The refused refresh clears the session and the dashboard layout replaces the page with /login.
+    first.unmount();
+    await act(async () => redirect());
+    expect(window.localStorage.length).toBe(0);
+
+    auth.userId = 'someone-else';
+    ordersApi.getOrder.mockResolvedValue(order({ buyer_id: 'someone-else' }));
+    const other = render(<OrderDetailPage />);
+    const otherForm = await screen.findByRole('region', { name: 'Report a problem' });
+    expect((within(otherForm).getByRole('textbox') as HTMLTextAreaElement).value).toBe('');
+    expect(within(otherForm).getAllByRole('radio').some(radio => (radio as HTMLInputElement).checked)).toBe(false);
+    other.unmount();
+
+    auth.userId = 'viewer-1';
+    ordersApi.getOrder.mockResolvedValue(order());
+    const received = vi.fn().mockResolvedValue({ ticket_number: 'T-2026-000123', received_at: '2026-12-23T21:20:51Z', replies_in_account: true });
+    sessionMutation.post = received;
+    render(<OrderDetailPage />);
+    const again = await screen.findByRole('region', { name: 'Report a problem' });
+    expect((within(again).getByRole('radio', { name: 'The download did not work' }) as HTMLInputElement).checked).toBe(true);
+    expect((within(again).getByRole('textbox') as HTMLTextAreaElement).value).toBe('Stopped at file 2 of 5');
+    fireEvent.click(within(again).getByRole('button', { name: 'Send' }));
+    expect(await within(again).findByText(/Your ticket number is/)).toBeTruthy();
+    expect(received.mock.calls[0][1]).toEqual(expect.objectContaining({ category: 'download', description: 'Stopped at file 2 of 5' }));
+    expect(window.sessionStorage.length).toBe(0);
   });
   it('recovers the original linked proposal under the current session without a new report create', async () => {
     navigation.issueProposal = 'original-proposal';
