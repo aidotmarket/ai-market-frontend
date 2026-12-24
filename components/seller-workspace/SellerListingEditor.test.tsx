@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import SellerListingEditor from './SellerListingEditor';
 import { AxiosError } from 'axios';
 afterEach(cleanup);
@@ -461,4 +461,252 @@ it.each(['0', '249.99'])('preserves %s on private draft save with the public flo
     await act(async () => {});
     expect(save.mock.calls[0][0].price).toBe(price);
   } finally { vi.unstubAllEnvs(); }
+});
+
+describe('allAI review card placement', () => {
+  let width = 0;
+  let resize: (() => void) | undefined;
+  const scroll = vi.fn();
+  const originalScroll = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollIntoView');
+  beforeEach(() => {
+    scroll.mockClear();
+    resize = undefined;
+    Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', { configurable: true, value: scroll });
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(private callback: () => void) {}
+      observe(target: Element) { if (target.tagName === 'SECTION') resize = this.callback; }
+      disconnect() {}
+    });
+    vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockImplementation(function (this: HTMLElement) {
+      return this.tagName === 'SECTION' ? width : 0;
+    });
+  });
+  afterEach(() => {
+    if (originalScroll) Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', originalScroll);
+    else Reflect.deleteProperty(HTMLElement.prototype, 'scrollIntoView');
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+  const fieldBox = (name: string) => screen.getByText(name, { selector: 'label' }).parentElement!;
+  const content = { brief: '', title: 'Retail sales', description: 'Weekly sales by region', category: '', tags: '', price: '', license: '' };
+
+  it('keeps the card under the active field when allAI is below the form, so Looks good stays next to it', () => {
+    width = 800;
+    render(<SellerListingEditor initialContent={content} />);
+    const aside = screen.getByRole('complementary', { name: 'allAI listing assistant' });
+    expect(screen.getAllByRole('button', { name: 'Looks good' })).toHaveLength(1);
+    expect(within(fieldBox('Title')).getByText('Review title with allAI')).toBeTruthy();
+    expect(within(aside).queryByText(/Review .* with allAI/)).toBeNull();
+    expect(within(aside).getByLabelText('Message allAI about your listing')).toBeTruthy();
+
+    act(() => screen.getByRole('button', { name: 'Looks good' }).focus());
+    scroll.mockClear();
+    fireEvent.click(screen.getByRole('button', { name: 'Looks good' }));
+    const description = fieldBox('Description');
+    const button = within(description).getByRole('button', { name: 'Looks good' });
+    expect(screen.getAllByRole('button', { name: 'Looks good' })).toHaveLength(1);
+    expect(within(description).getByText('Review description with allAI')).toBeTruthy();
+    expect(scroll).toHaveBeenCalledOnce();
+    expect(scroll.mock.contexts[0]).toBe(description);
+    expect(document.activeElement).toBe(button);
+
+    // The next field is empty: the button is disabled, so focus stays on the card beside it.
+    fireEvent.click(button);
+    const category = fieldBox('Category');
+    expect(within(category).getByText('Review category with allAI')).toBeTruthy();
+    expect(document.activeElement).toBe(within(category).getByText('Review category with allAI').parentElement);
+    expect(document.activeElement?.getAttribute('tabindex')).toBe('-1');
+  });
+
+  it('keeps the card in the allAI panel when it sits beside the form', () => {
+    width = 1280;
+    render(<SellerListingEditor initialContent={content} />);
+    const aside = screen.getByRole('complementary', { name: 'allAI listing assistant' });
+    const button = within(aside).getByRole('button', { name: 'Looks good' });
+    expect(screen.getAllByRole('button', { name: 'Looks good' })).toHaveLength(1);
+    act(() => button.focus());
+    fireEvent.click(button);
+    expect(within(aside).getByText('Review description with allAI')).toBeTruthy();
+    expect(within(fieldBox('Description')).queryByRole('button', { name: 'Looks good' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Looks good' })).toBe(button);
+    expect(document.activeElement).toBe(button);
+  });
+
+  it('moves the card when the editor is resized across the breakpoint', () => {
+    width = 1280;
+    render(<SellerListingEditor initialContent={content} />);
+    const aside = screen.getByRole('complementary', { name: 'allAI listing assistant' });
+    expect(within(aside).getByText('Review title with allAI')).toBeTruthy();
+    width = 1000;
+    act(() => resize?.());
+    expect(within(fieldBox('Title')).getByText('Review title with allAI')).toBeTruthy();
+    expect(within(aside).queryByText(/Review .* with allAI/)).toBeNull();
+    width = 1040;
+    act(() => resize?.());
+    expect(within(aside).getByText('Review title with allAI')).toBeTruthy();
+  });
+
+  it('keeps keyboard focus on Looks good when a resize moves the card', () => {
+    width = 1280;
+    render(<SellerListingEditor initialContent={content} />);
+    act(() => screen.getByRole('button', { name: 'Looks good' }).focus());
+    width = 1000;
+    act(() => resize?.());
+    expect(document.activeElement).toBe(within(fieldBox('Title')).getByRole('button', { name: 'Looks good' }));
+    width = 1280;
+    act(() => resize?.());
+    const aside = screen.getByRole('complementary', { name: 'allAI listing assistant' });
+    expect(document.activeElement).toBe(within(aside).getByRole('button', { name: 'Looks good' }));
+    // Focus elsewhere is left alone.
+    const title = screen.getByLabelText('Title');
+    act(() => title.focus());
+    width = 1000;
+    act(() => resize?.());
+    expect(document.activeElement).toBe(title);
+  });
+
+  const cardIn = (name: string) => within(fieldBox(name)).queryByText(`Review ${name.toLowerCase()} with allAI`);
+  const press = (name: string, release = true) => {
+    const input = screen.getByLabelText(name);
+    fireEvent.pointerDown(input);
+    act(() => input.focus());
+    if (release) fireEvent.pointerUp(input);
+    return input;
+  };
+
+  it('moves nothing while a lower field is pressed and makes it active on release', () => {
+    width = 800;
+    const scrollBy = vi.fn();
+    vi.stubGlobal('scrollBy', scrollBy);
+    render(<SellerListingEditor initialContent={content} />);
+    scroll.mockClear();
+    const description = press('Description', false);
+    expect(document.activeElement).toBe(description);
+    expect(cardIn('Title')).toBeTruthy();
+    expect(cardIn('Description')).toBeNull();
+    expect(scroll).not.toHaveBeenCalled();
+    fireEvent.pointerUp(description);
+    expect(cardIn('Title')).toBeNull();
+    expect(cardIn('Description')).toBeTruthy();
+    expect(scroll).toHaveBeenCalledOnce();
+    expect(scroll.mock.contexts[0]).toBe(fieldBox('Description'));
+    expect(scroll.mock.calls[0][0]).toMatchObject({ block: 'nearest' });
+    expect(scrollBy).not.toHaveBeenCalled();
+  });
+
+  it('leaves no empty space behind after repeated presses and field buttons', () => {
+    width = 800;
+    const scrollBy = vi.fn();
+    vi.stubGlobal('scrollBy', scrollBy);
+    render(<SellerListingEditor initialContent={content} />);
+    const names = ['Title', 'Description', 'Category', 'Tags'];
+    const onlyCardIn = (name: string) => {
+      names.forEach(other => expect(!!cardIn(other)).toBe(other === name));
+      names.forEach(other => expect(fieldBox(other).querySelector('div[aria-hidden="true"]')).toBeNull());
+    };
+    // (a) Description, Tags, Description again, then the field buttons Tags and Description.
+    press('Description'); onlyCardIn('Description');
+    press('Tags'); onlyCardIn('Tags');
+    press('Description'); onlyCardIn('Description');
+    const nav = screen.getByRole('navigation', { name: 'Listing fields' });
+    fireEvent.click(within(nav).getByRole('button', { name: 'Tags' })); onlyCardIn('Tags');
+    fireEvent.click(within(nav).getByRole('button', { name: 'Description' })); onlyCardIn('Description');
+    // (b) Down the fields in order from the top.
+    for (const name of names) { press(name); onlyCardIn(name); }
+    expect(scrollBy).not.toHaveBeenCalled();
+  });
+
+  it('does not let a lost release block a later keyboard or mouse change', () => {
+    width = 800;
+    render(<SellerListingEditor initialContent={content} />);
+    // The native Category popup may swallow the release.
+    press('Category', false);
+    expect(cardIn('Title')).toBeTruthy();
+    scroll.mockClear();
+    fireEvent.keyDown(document.activeElement!, { key: 'Tab' });
+    act(() => screen.getByLabelText('Tags').focus());
+    expect(cardIn('Tags')).toBeTruthy();
+    expect(scroll).toHaveBeenLastCalledWith(expect.objectContaining({ block: 'nearest' }));
+    expect(scroll.mock.contexts.at(-1)).toBe(fieldBox('Tags'));
+
+    // Focus moved by script or assistive technology, without a key, also ends the lost press.
+    press('Category', false);
+    act(() => screen.getByLabelText('Title').focus());
+    expect(cardIn('Title')).toBeTruthy();
+    fireEvent.pointerUp(document.body);
+    expect(cardIn('Title')).toBeTruthy();
+
+    // A new press replaces the lost one; the card waits for this press's release and goes to its field only.
+    press('Category', false);
+    const description = press('Description', false);
+    expect(cardIn('Title')).toBeTruthy();
+    fireEvent.pointerUp(description);
+    expect(cardIn('Description')).toBeTruthy();
+    expect(cardIn('Category')).toBeNull();
+
+    // Choosing from the popup without a release activates Category.
+    const category = press('Category', false);
+    fireEvent.change(category, { target: { value: '' } });
+    expect(cardIn('Category')).toBeTruthy();
+
+    // A context menu takes the release too.
+    press('Title', false);
+    fireEvent.contextMenu(screen.getByLabelText('Title'));
+    expect(cardIn('Title')).toBeTruthy();
+  });
+
+  it('makes the pressed field active when the press is cancelled', () => {
+    width = 800;
+    render(<SellerListingEditor initialContent={content} />);
+    const description = press('Description', false);
+    fireEvent.pointerCancel(description);
+    expect(cardIn('Description')).toBeTruthy();
+    // The press is over: a later release elsewhere changes nothing.
+    act(() => screen.getByLabelText('Tags').focus());
+    fireEvent.pointerUp(document.body);
+    expect(cardIn('Tags')).toBeTruthy();
+  });
+
+  it('ignores the change an edited field fires on blur while another field is pressed', () => {
+    width = 800;
+    render(<SellerListingEditor initialContent={content} />);
+    const title = screen.getByLabelText('Title');
+    act(() => title.focus());
+    fireEvent.change(title, { target: { value: 'Edited title' } });
+    const description = screen.getByLabelText('Description');
+    fireEvent.pointerDown(description);
+    // The edited Title fires its native change as it loses focus, before Description gets focus.
+    fireEvent(title, new Event('change', { bubbles: true }));
+    act(() => description.focus());
+    expect(document.activeElement).toBe(description);
+    expect(cardIn('Title')).toBeTruthy();
+    expect(cardIn('Description')).toBeNull();
+    fireEvent.pointerUp(description);
+    expect(cardIn('Title')).toBeNull();
+    expect(cardIn('Description')).toBeTruthy();
+  });
+
+  it('moves the card at once on keyboard focus', () => {
+    width = 800;
+    render(<SellerListingEditor initialContent={content} />);
+    scroll.mockClear();
+    act(() => screen.getByLabelText('Category').focus());
+    expect(cardIn('Category')).toBeTruthy();
+    expect(scroll).toHaveBeenCalledOnce();
+    expect(scroll.mock.contexts[0]).toBe(fieldBox('Category'));
+  });
+
+  it('does not move focus later after Looks good on the last field', () => {
+    width = 800;
+    render(<SellerListingEditor initialContent={{ ...content, tags: 'sales' }} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Tags' }));
+    const button = within(fieldBox('Tags')).getByRole('button', { name: 'Looks good' });
+    act(() => button.focus());
+    fireEvent.click(button);
+    expect(screen.getByRole('button', { name: 'Tags ✓' }).getAttribute('aria-current')).toBe('step');
+    const nav = screen.getByRole('button', { name: 'Title' });
+    act(() => nav.focus());
+    fireEvent.click(nav);
+    expect(document.activeElement).toBe(nav);
+  });
 });
