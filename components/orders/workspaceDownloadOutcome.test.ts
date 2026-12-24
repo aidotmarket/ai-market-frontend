@@ -217,11 +217,40 @@ describe('a session waiting for the buyer',() => {
     expect(outcome.askedWorkspaceDownloads('order-1').map(item => item.sessionId)).toEqual(['s-1']);
     expect(outcome.askedWorkspaceDownloads('order-2')).toEqual([]);
   });
-  it('the answer is stored before it is sent, and removed once the server has it',async () => {
+  it('the question stays until the server has the answer; an answer with no reply, also a busy one, can be sent again',async () => {
     stored('order-1','s-1',{asked:true});
-    const report=vi.fn(async () => { expect(read('order-1','s-1')).toMatchObject({outcome:'completed'});return completed; });
+    for (const reply of [{state:'later'},{state:'later',busy:true},{state:'later',busy:true},{state:'later',busy:true}] as WorkspaceOutcomeReport[]) {
+      expect(await outcome.answerWorkspaceDownload('order-1','s-1','failed',async () => reply)).toEqual(reply);
+      expect(read('order-1','s-1')).toMatchObject({outcome:null,asked:true});
+      expect(outcome.askedWorkspaceDownloads('order-1').map(item => item.sessionId)).toEqual(['s-1']);
+    }
+    const report=vi.fn(async () => completed);
     expect(await outcome.answerWorkspaceDownload('order-1','s-1','completed',report)).toBe(completed);
+    expect(report).toHaveBeenCalledExactlyOnceWith('order-1','s-1','completed');
     expect(read('order-1','s-1')).toBeNull();
+    expect(outcome.askedWorkspaceDownloads('order-1')).toEqual([]);
+    // A final refusal also ends the question.
+    stored('order-1','s-2',{asked:true});
+    await outcome.answerWorkspaceDownload('order-1','s-2','completed',async () => ({state:'dropped',downloads_remaining:null}));
+    expect(outcome.askedWorkspaceDownloads('order-1')).toEqual([]);
+  });
+  it.each([
+    ['full',() => vi.spyOn(Storage.prototype,'setItem').mockImplementation(() => { throw new DOMException('full','QuotaExceededError'); })],
+    ['blocked',() => vi.spyOn(window,'localStorage','get').mockImplementation(() => { throw new DOMException('blocked','SecurityError'); })],
+  ])('storage %s: the question is kept in memory for this visit and ends once answered',async (_name,refuse) => {
+    refuse();
+    expect(() => window.localStorage.setItem('probe','1')).toThrow();
+    const report=vi.fn(async () => completed);
+    const tracker=await outcome.trackWorkspaceDownload('order-1','s-1',report);
+    tracker.ask();
+    expect(outcome.askedWorkspaceDownloads('order-1').map(item => item.sessionId)).toEqual(['s-1']);
+    expect(outcome.askedWorkspaceDownloads('order-2')).toEqual([]);
+    await outcome.reportUnfinishedWorkspaceDownloads('order-1',report);
+    expect(report).not.toHaveBeenCalled();
+    await outcome.answerWorkspaceDownload('order-1','s-1','completed',later);
+    expect(outcome.askedWorkspaceDownloads('order-1').map(item => item.sessionId)).toEqual(['s-1']);
+    expect(await outcome.answerWorkspaceDownload('order-1','s-1','completed',report)).toBe(completed);
+    expect(report).toHaveBeenCalledExactlyOnceWith('order-1','s-1','completed');
     expect(outcome.askedWorkspaceDownloads('order-1')).toEqual([]);
   });
   it('lists the waiting sessions oldest first, with the time each started',async () => {
@@ -258,10 +287,20 @@ describe('claimWorkspaceStart',() => {
     await vi.waitFor(() => expect(locks.held.has(`aim-workspace-download-start:${tabA.requestId}`)).toBe(false));
     expect((await outcome.claimWorkspaceStart('order-1')).requestId).toBe(tabA.requestId);
   });
-  it('forgets an ID after three busy answers, and month-old IDs',async () => {
+  it('keeps an ID through any number of busy answers, says from the third that a new start may be offered, and forgets it only when abandoned',async () => {
     const start=await outcome.claimWorkspaceStart('order-1');
-    expect(start.busy()).toBe(false);expect(start.busy()).toBe(false);expect(start.busy()).toBe(true);
+    expect(start.busy()).toBe(false);expect(start.busy()).toBe(false);expect(start.busy()).toBe(true);expect(start.busy()).toBe(true);
+    expect(JSON.parse(localStorage.getItem(`${START}order-1:${start.requestId}`)!)).toMatchObject({tries:4});
+    // A reload keeps the count.
+    start.release();vi.resetModules();outcome=await import('./workspaceDownloadOutcome');
+    const again=await outcome.claimWorkspaceStart('order-1');
+    expect(again.requestId).toBe(start.requestId);
+    expect(again.busy()).toBe(true);
+    again.abandon();
     expect(localStorage.getItem(`${START}order-1:${start.requestId}`)).toBeNull();
+    expect((await outcome.claimWorkspaceStart('order-1')).requestId).not.toBe(start.requestId);
+  });
+  it('forgets month-old IDs',async () => {
     localStorage.setItem(`${START}order-1:old`,JSON.stringify({order_id:'order-1',request_id:'old',started:Date.now()-31*24*60*60*1000,tries:0}));
     expect((await outcome.claimWorkspaceStart('order-1')).requestId).not.toBe('old');
     expect(localStorage.getItem(`${START}order-1:old`)).toBeNull();

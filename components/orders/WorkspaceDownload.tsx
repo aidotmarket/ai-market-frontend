@@ -30,13 +30,14 @@ export function countNote(report:WorkspaceOutcomeReport|null,which:'this'|'earli
 }
 // The question about a download other than the one this page just gave the browser names its date and time.
 export const earlierQuestion=(started:number) =>
-  `An earlier download from ${new Date(started).toLocaleString(undefined,{dateStyle:'medium',timeStyle:'short'})} has no answer yet. Did all of its files arrive?`;
+  `An earlier download from ${new Date(started).toLocaleString(undefined,{dateStyle:'medium',timeStyle:'medium'})} has no answer yet. Did all of its files arrive?`;
 // The session this page just gave the browser gets the plain question; any other gets its own words, one at a time, oldest first.
 function waitingQuestion(orderId:string,handed:string|null):(AskedDownload&{earlier:boolean})|null {
   const all=askedWorkspaceDownloads(orderId);
   const own=all.find(item => item.sessionId === handed);
   return own ? {...own,earlier:false} : all[0] ? {...all[0],earlier:true} : null;
 }
+export const STUCK_TEXT='Your download has not started after several tries. You can keep trying, or start a new download. A new download may use one more of your downloads if one of the earlier tries already counted.';
 const withoutCount=(note:CountNote|null):CountNote|null => note && note.uncounted ? {...note,text:note.uncounted} : null;
 export default function WorkspaceDownload({orderId,deliveryAccessState,requestGrant=requestWorkspaceDownload}: {
   orderId:string;deliveryAccessState?:string|null;requestGrant?: (orderId:string,signal:AbortSignal,requestId?:string) => Promise<DownloadBundle>;
@@ -51,6 +52,8 @@ export default function WorkspaceDownload({orderId,deliveryAccessState,requestGr
   // earlier: not the session this page just gave the browser, so the question names it.
   const [asked,setAsked]=useState<(AskedDownload&{earlier:boolean})|null>(null);
   const [answering,setAnswering]=useState(false);
+  // The start route answered 429 or 5xx three times for the stored request ID: the buyer may choose a new start.
+  const [stuck,setStuck]=useState(false);
   const attempt=useRef(0);
   const mounted=useRef(true);
   const controller=useRef<AbortController|null>(null);
@@ -84,24 +87,40 @@ export default function WorkspaceDownload({orderId,deliveryAccessState,requestGr
     window.addEventListener('storage',changed);
     return () => window.removeEventListener('storage',changed);
   },[orderId]);
+  // No new download starts while an answer is on its way or this page's own download waits for one.
+  const sending=useRef(false);
+  const blocked=answering ? 'Wait until your answer has been sent.'
+    : asked && !asked.earlier ? 'Answer “Did all files arrive?” before you download again.' : '';
   const answer=async (outcome:'completed'|'failed') => {
     const session=asked;
-    if (!session || answering || working.current) return;
-    setAnswering(true);
+    if (!session || sending.current || working.current) return;
+    sending.current=true;setAnswering(true);
+    const mine=attempt.current;
     const report=await answerWorkspaceDownload(orderId,session.sessionId,outcome);
+    sending.current=false;
+    // A late answer never overwrites a newer download's result.
     if (!mounted.current) return;
-    setAnswering(false);setError('');
+    setAnswering(false);
+    if (attempt.current !== mine) return;
+    setError('');
     const own=countNote(report,session.earlier ? 'earlier' : 'this');
-    setNotes(own ? [own] : []);
-    setMessage(report.state === 'later' ? 'Your answer could not be sent yet. It will be sent the next time you open this purchase.'
+    if (report.state !== 'later') setNotes(own ? [own] : []);
+    // Not received: the question stays, so the answer can be sent again.
+    setMessage(report.state === 'later' ? 'Your answer could not be sent. Please answer again.'
       : report.state === 'dropped' ? 'Your answer could not be recorded.' : '');
-    setRetry(outcome === 'failed' && !(report.state === 'recorded' && report.result.outcome === 'completed') ? 'Download again' : '');
+    setRetry(report.state !== 'later' && outcome === 'failed' && !(report.state === 'recorded' && report.result.outcome === 'completed') ? 'Download again' : '');
     setAsked(waitingQuestion(orderId,handed.current));
   };
+  // The buyer chose to give up the stored request ID after repeated busy answers.
+  const startNew=() => {
+    if (working.current || blocked) return;
+    start.current?.abandon();start.current=null;setStuck(false);
+    void download();
+  };
   const download=async () => {
-    if (working.current || !allowed) return;
+    if (working.current || !allowed || sending.current || (asked && !asked.earlier)) return;
     const picker=(window as PickerWindow).showDirectoryPicker;
-    working.current=true;setBusy(true);setError('');setNotes([]);setRetry('');
+    working.current=true;setBusy(true);setError('');setNotes([]);setRetry('');setStuck(false);
     const mine=++attempt.current;
     // A new press: an unanswered earlier session is asked with its own words from now on.
     handed.current=null;
@@ -200,10 +219,11 @@ export default function WorkspaceDownload({orderId,deliveryAccessState,requestGr
         if (mounted.current && attempt.current === mine) setNotes([earlierNote,own].filter((item):item is CountNote => item !== null));
       });
       // A refused start (for example a returned session's request ID) never retries that ID.
+      // Any other answer keeps it: 429 and 5xx never end it, but after three the buyer may choose a new start.
       const refusedStart=!tracker && axios.isAxiosError(failure) && failure.response?.status === 409;
       const startStatus=!tracker && axios.isAxiosError(failure) ? failure.response?.status ?? 0 : 0;
       if (refusedStart) { start.current?.done();start.current=null; }
-      else if ((startStatus === 429 || startStatus >= 500) && start.current?.busy()) start.current=null;
+      else if ((startStatus === 429 || startStatus >= 500) && start.current?.busy() && mounted.current) setStuck(true);
       const startCode=refusedStart ? ((failure.response?.data as {detail?:{code?:unknown}}|undefined)?.detail?.code) : undefined;
       if (mounted.current) {
         setMessage('');
@@ -240,15 +260,20 @@ export default function WorkspaceDownload({orderId,deliveryAccessState,requestGr
       <p className="mt-3 text-sm">If your browser says “Can’t open this folder”, click <strong>Choose a different folder</strong> and select the subfolder.</p>
     </div>}
     {supported === false && <p className="text-sm text-gray-700">Your browser will save each file to its usual Downloads location. Some browsers ask you to allow multiple downloads.</p>}
-    <div className="flex gap-3"><button type="button" onClick={download} disabled={busy || supported === null} className="rounded-lg bg-indigo-700 px-4 py-2 text-sm font-semibold text-white disabled:opacity-50">{busy ? 'Downloading…' : supported === false ? 'Download files' : 'Choose folder and download'}</button>
+    <div className="flex gap-3"><button type="button" onClick={download} disabled={busy || supported === null || Boolean(blocked)} className="rounded-lg bg-indigo-700 px-4 py-2 text-sm font-semibold text-white disabled:opacity-50">{busy ? 'Downloading…' : supported === false ? 'Download files' : 'Choose folder and download'}</button>
     {busy && <button type="button" onClick={() => controller.current?.abort()} className="rounded-lg border border-gray-300 px-4 py-2 text-sm">Cancel download</button>}</div>
+    {blocked && !busy && <p data-download-blocked className="text-sm text-gray-700">{blocked}</p>}
     {message && <p role="status" className="break-all text-sm text-gray-700">{message}</p>}
     {error && <p role="alert" className="text-sm text-red-800">{error}</p>}
     {asked && !asked.earlier && !busy && <div role="group" aria-label="Did all files arrive?" className="space-y-2">
       <p className="text-sm font-semibold text-gray-900">Did all files arrive?</p>
       {answerButtons}
     </div>}
-    {retry && !busy && <button type="button" onClick={download} className="rounded-lg border border-gray-300 px-4 py-2 text-sm">{retry}</button>}
+    {retry && !busy && <button type="button" onClick={download} disabled={Boolean(blocked)} className="rounded-lg border border-gray-300 px-4 py-2 text-sm disabled:opacity-50">{retry}</button>}
+    {stuck && !busy && <div className="space-y-2">
+      <p className="text-sm text-gray-900">{STUCK_TEXT}</p>
+      <button type="button" onClick={startNew} disabled={Boolean(blocked)} className="rounded-lg border border-gray-300 px-4 py-2 text-sm disabled:opacity-50">Start a new download</button>
+    </div>}
     {notes.map(note => <p key={note.text} role="status" data-download-count-note className="text-sm text-gray-900">{note.text}{note.support && <> <a href="/support" className="text-indigo-700 underline">Contact support</a></>}</p>)}
     {asked?.earlier && !busy && <div role="group" aria-label={earlierQuestion(asked.started)} className="space-y-2">
       <p className="text-sm font-semibold text-gray-900">{earlierQuestion(asked.started)}</p>

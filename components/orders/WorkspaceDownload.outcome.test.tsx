@@ -7,7 +7,7 @@ const fileGrant=vi.hoisted(() => vi.fn());
 const outcome=vi.hoisted(() => vi.fn());
 vi.mock('@/api/sellerWorkspaceDownload',async importOriginal => ({...await importOriginal<object>(),requestWorkspaceFile:fileGrant,reportWorkspaceDownloadOutcome:outcome}));
 vi.mock('./workspaceDownloadStream',async importOriginal => ({...await importOriginal<object>(),streamWorkspaceDownload:stream}));
-import WorkspaceDownload,{countNote,earlierQuestion} from './WorkspaceDownload';
+import WorkspaceDownload,{countNote,earlierQuestion,STUCK_TEXT} from './WorkspaceDownload';
 import {WorkspaceDownloadError} from './workspaceDownloadStream';
 
 const SESSION='00000000-0000-4000-8000-000000000001';
@@ -114,6 +114,11 @@ describe('reporting the outcome of a download',() => {
 });
 
 describe('what the buyer is told',() => {
+  it('names an earlier download with its seconds, so two in the same minute differ',() => {
+    const at=new Date(2026,11,24,13,5,7).getTime();
+    expect(earlierQuestion(at)).toContain(new Date(at).toLocaleTimeString(undefined,{timeStyle:'medium'}));
+    expect(earlierQuestion(at)).not.toBe(earlierQuestion(at+1000));
+  });
   it('says nothing about counting when the report fails, and the download works as today',async () => {
     folder();stream.mockRejectedValueOnce(new WorkspaceDownloadError('size_changed')).mockResolvedValueOnce('ai-market-y');
     outcome.mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce({state:'dropped',downloads_remaining:null});
@@ -394,55 +399,116 @@ describe('a save the page cannot see (browser fallback)',() => {
       await waitFor(() => expect(outcome).toHaveBeenCalledExactlyOnceWith('order-1',SESSION,'completed'));
     } finally { Reflect.deleteProperty(navigator,'locks'); }
   });
-  it('an answer the server did not receive is kept and sent at the next visit',async () => {
+  it('an answer the server did not receive leaves the question open: it can be sent again now, and the next visit asks again',async () => {
     const data=fallback(['retail.csv']);
     outcome.mockResolvedValue({state:'later'});
     const first=render(<WorkspaceDownload orderId="order-1" requestGrant={vi.fn(async () => data)}/>);
     await start();
     fireEvent.click(await screen.findByRole('button',{name:'No, something is missing'}));
-    await screen.findByText('Your answer could not be sent yet. It will be sent the next time you open this purchase.');
-    expect(question()).toBeNull();
-    expect(JSON.parse(localStorage.getItem(KEY)!)).toMatchObject({outcome:'failed'});
-    expect(JSON.parse(localStorage.getItem(KEY)!).asked).toBeUndefined();
+    await screen.findByText('Your answer could not be sent. Please answer again.');
+    expect(question()).toBeTruthy();
+    expect(screen.queryByRole('button',{name:'Download again'})).toBeNull();
+    expect(JSON.parse(localStorage.getItem(KEY)!)).toMatchObject({outcome:null,asked:true});
     first.unmount();
     outcome.mockReset();outcome.mockResolvedValue(given2);
     render(<WorkspaceDownload orderId="order-1" requestGrant={vi.fn()}/>);
+    await screen.findByRole('group',{name:earlierQuestion(JSON.parse(localStorage.getItem(KEY)!).started)});
+    expect(outcome).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button',{name:'No, something is missing'}));
     await waitFor(() => expect(note()?.textContent).toBe('An earlier download did not finish, so it did not count. You have 3 downloads remaining.'));
     expect(outcome).toHaveBeenCalledExactlyOnceWith('order-1',SESSION,'failed');
-    expect(question()).toBeNull();
+    expect(screen.queryAllByRole('group')).toHaveLength(0);
   });
-  it('two downloads without an answer between: the newest gets the plain question, the earlier one then its own words, and "Yes" never reports it',async () => {
+  it('an open question about this download keeps Download off with a short reason; at the next visit the earlier one is asked with its date and does not block',async () => {
     const second='00000000-0000-4000-8000-000000000002';
     const data=fallback(['retail.csv']);
-    const grant=vi.fn().mockResolvedValueOnce(data).mockResolvedValueOnce({...data,session_id:second});
-    render(<WorkspaceDownload orderId="order-1" requestGrant={grant}/>);
+    const grant=vi.fn().mockResolvedValueOnce(data);
+    const first=render(<WorkspaceDownload orderId="order-1" requestGrant={grant}/>);
     await start();
     await waitFor(() => expect(question()).toBeTruthy());
     const firstStarted=JSON.parse(localStorage.getItem(KEY)!).started as number;
-    // The buyer allows the blocked save and presses again without answering.
+    // The buyer allows the blocked save and presses again without answering: nothing starts.
+    expect((screen.getByRole('button',{name:'Download files'}) as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByText('Answer “Did all files arrive?” before you download again.')).toBeTruthy();
+    click();await act(async () => {});
+    expect(grant).toHaveBeenCalledOnce();
+    first.unmount();
+    // Next visit: the unanswered download is asked with its own words and Download works.
+    const nextGrant=vi.fn().mockResolvedValueOnce({...data,session_id:second});
+    render(<WorkspaceDownload orderId="order-1" requestGrant={nextGrant}/>);
+    const earlier=earlierQuestion(firstStarted);
+    expect(earlier).toMatch(/^An earlier download from .+ has no answer yet\. Did all of its files arrive\?$/);
+    await screen.findByRole('group',{name:earlier});
+    expect(document.querySelector('[data-download-blocked]')).toBeNull();
     click();
-    await waitFor(() => expect(grant).toHaveBeenCalledTimes(2));
-    await waitFor(() => expect(question()).toBeTruthy());
+    await waitFor(() => expect(nextGrant).toHaveBeenCalledOnce());
     // Only one question at a time: the newest, in plain words.
+    await waitFor(() => expect(question()).toBeTruthy());
     expect(screen.getAllByRole('group')).toHaveLength(1);
     outcome.mockResolvedValue(kept);
     fireEvent.click(screen.getByRole('button',{name:'Yes'}));
     await waitFor(() => expect(outcome).toHaveBeenCalledExactlyOnceWith('order-1',second,'completed'));
     await waitFor(() => expect(note()?.textContent).toBe('You have 2 downloads remaining.'));
     // The first download is still unanswered: asked with other words, below the result, never the plain question.
-    const earlier=earlierQuestion(firstStarted);
-    expect(earlier).toMatch(/^An earlier download from .+ has no answer yet\. Did all of its files arrive\?$/);
     const group=await screen.findByRole('group',{name:earlier});
-    expect(group.textContent).toContain(earlier);
     expect(question()).toBeNull();
     expect(note()!.compareDocumentPosition(group) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    // "Yes" to the newest sent nothing for the first one.
     expect(outcome).not.toHaveBeenCalledWith('order-1',SESSION,'completed');
+    expect((screen.getByRole('button',{name:'Download files'}) as HTMLButtonElement).disabled).toBe(false);
     outcome.mockResolvedValue(given2);
     fireEvent.click(screen.getByRole('button',{name:'No, something is missing'}));
     await waitFor(() => expect(outcome).toHaveBeenLastCalledWith('order-1',SESSION,'failed'));
     await waitFor(() => expect(note()?.textContent).toBe('An earlier download did not finish, so it did not count. You have 3 downloads remaining.'));
     expect(screen.queryAllByRole('group')).toHaveLength(0);
+  });
+  it('a delayed answer: no download starts until it arrives; then a new download shows only its own result',async () => {
+    const second='00000000-0000-4000-8000-000000000002';
+    const data=fallback(['retail.csv']);
+    const grant=vi.fn().mockResolvedValueOnce(data).mockResolvedValueOnce({...data,session_id:second,downloads_remaining:2});
+    let arrive!:(report:WorkspaceOutcomeReport) => void;
+    outcome.mockImplementationOnce(() => new Promise(resolve => { arrive=resolve; }));
+    render(<WorkspaceDownload orderId="order-1" requestGrant={grant}/>);
+    await start();
+    fireEvent.click(await screen.findByRole('button',{name:'No, something is missing'}));
+    await waitFor(() => expect(arrive).toBeTypeOf('function'));
+    await screen.findByText('Wait until your answer has been sent.');
+    expect((screen.getByRole('button',{name:'Download files'}) as HTMLButtonElement).disabled).toBe(true);
+    click();await act(async () => {});
+    expect(grant).toHaveBeenCalledOnce();
+    await act(async () => { arrive(given2); });
+    await waitFor(() => expect(note()?.textContent).toBe('This download did not finish, so it did not count. You have 3 downloads remaining.'));
+    expect(document.querySelector('[data-download-blocked]')).toBeNull();
+    fireEvent.click(screen.getByRole('button',{name:'Download again'}));
+    await waitFor(() => expect(grant).toHaveBeenCalledTimes(2));
+    await screen.findByText('Your browser was given 1 file to save in its Downloads location.');
+    await waitFor(() => expect(question()).toBeTruthy());
+    // The newer download shows no count from the earlier answer.
+    expect(note()).toBeNull();
+    outcome.mockResolvedValue(kept);
+    fireEvent.click(screen.getByRole('button',{name:'Yes'}));
+    await waitFor(() => expect(note()?.textContent).toBe('You have 2 downloads remaining.'));
+    expect(outcome).toHaveBeenLastCalledWith('order-1',second,'completed');
+  });
+  it.each([
+    ['full',() => vi.spyOn(Storage.prototype,'setItem').mockImplementation(() => { throw new DOMException('full','QuotaExceededError'); })],
+    ['blocked',() => vi.spyOn(window,'localStorage','get').mockImplementation(() => { throw new DOMException('blocked','SecurityError'); })],
+  ])('storage %s: the question still appears for this visit and "Yes" reports it',async (_name,refuse) => {
+    const data=fallback(['retail.csv']);
+    const spy=refuse();
+    try {
+      expect(() => window.localStorage.setItem('probe','1')).toThrow();
+      outcome.mockResolvedValue(kept);
+      const view=render(<WorkspaceDownload orderId="order-1" requestGrant={vi.fn(async () => data)}/>);
+      await start();
+      await screen.findByText('Your browser was given 1 file to save in its Downloads location.');
+      await waitFor(() => expect(question()).toBeTruthy());
+      expect(outcome).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole('button',{name:'Yes'}));
+      await waitFor(() => expect(note()?.textContent).toBe('You have 2 downloads remaining.'));
+      expect(outcome).toHaveBeenCalledExactlyOnceWith('order-1',SESSION,'completed');
+      expect(question()).toBeNull();
+      view.unmount();
+    } finally { spy.mockRestore(); }
   });
   it('several earlier downloads are asked one at a time, oldest first',async () => {
     const at=(minutes:number) => Date.now()-minutes*60000;
@@ -558,16 +624,35 @@ describe('a reload while the server books the try',() => {
     click();await screen.findByText(/Saved 1 file/);
     expect(grant.mock.calls[1][2]).not.toBe(grant.mock.calls[0][2]);
   });
-  it('forgets the stored ID after three busy answers of the start route',async () => {
+  it('three times 503: the stored ID stays, then a new start is offered in plain words; the buyer decides',async () => {
     folder();stream.mockResolvedValue('ai-market-z');
     const busy=Object.assign(new Error('503'),{isAxiosError:true,response:{status:503}});
-    const grant=vi.fn().mockRejectedValueOnce(busy).mockRejectedValueOnce(busy).mockRejectedValueOnce(busy).mockResolvedValueOnce(bundle());
+    const grant=vi.fn().mockRejectedValueOnce(busy).mockRejectedValueOnce(busy).mockRejectedValueOnce(busy).mockRejectedValueOnce(busy).mockResolvedValueOnce(bundle());
     render(<WorkspaceDownload orderId="order-1" requestGrant={grant}/>);
-    for (let press=0;press<3;press++) { click();await waitFor(() => expect(grant).toHaveBeenCalledTimes(press+1));await screen.findByRole('alert'); }
-    expect(grant.mock.calls[1][2]).toBe(grant.mock.calls[0][2]);
-    expect(grant.mock.calls[2][2]).toBe(grant.mock.calls[0][2]);
+    for (let press=0;press<3;press++) {
+      expect(screen.queryByText(STUCK_TEXT)).toBeNull();
+      click();await waitFor(() => expect(grant).toHaveBeenCalledTimes(press+1));await screen.findByRole('alert');
+    }
+    await screen.findByText(STUCK_TEXT);
+    expect(new Set(grant.mock.calls.map(call => call[2])).size).toBe(1);
+    expect(starts()).toEqual([`${START}${grant.mock.calls[0][2]}`]);
+    // Trying again still sends the same ID.
+    click();await waitFor(() => expect(grant).toHaveBeenCalledTimes(4));await screen.findByText(STUCK_TEXT);
+    expect(grant.mock.calls[3][2]).toBe(grant.mock.calls[0][2]);
+    fireEvent.click(screen.getByRole('button',{name:'Start a new download'}));
+    await screen.findByText(/Saved 1 file/);
+    expect(grant.mock.calls[4][2]).not.toBe(grant.mock.calls[0][2]);
     expect(starts()).toEqual([]);
-    click();await screen.findByText(/Saved 1 file/);
-    expect(grant.mock.calls[3][2]).not.toBe(grant.mock.calls[0][2]);
+    expect(screen.queryByText(STUCK_TEXT)).toBeNull();
+  });
+  it('a 429 or 5xx never ends the stored ID across reloads',async () => {
+    folder();
+    const busy=(status:number) => Object.assign(new Error(String(status)),{isAxiosError:true,response:{status}});
+    for (const status of [429,500,502,503,504]) {
+      const grant=vi.fn().mockRejectedValueOnce(busy(status));
+      const view=render(<WorkspaceDownload orderId="order-1" requestGrant={grant}/>);
+      click();await screen.findByRole('alert');view.unmount();
+      expect(starts()).toHaveLength(1);
+    }
   });
 });
