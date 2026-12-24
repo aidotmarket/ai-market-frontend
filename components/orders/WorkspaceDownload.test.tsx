@@ -55,7 +55,7 @@ it('saves each verified fallback file with a sanitized download name and revokes
   await screen.findByRole('button',{name:'Download files'});
   vi.useFakeTimers();
   await act(async () => {fireEvent.click(screen.getByRole('button',{name:'Download files'}));});
-  expect(screen.getByText(/Saved 2 files/)).toBeTruthy();
+  expect(screen.getByText('Your browser was given 2 files to save in its Downloads location.')).toBeTruthy();
   expect(clicks).toEqual(['001-.._retail.csv','002-second.csv']);
   expect(create).toHaveBeenCalledTimes(2);expect(revoke).toHaveBeenCalledOnce();
   expect(revoke.mock.invocationCallOrder[0]).toBeLessThan(create.mock.invocationCallOrder[1]);
@@ -212,7 +212,7 @@ it('keeps at most one fallback object URL alive across a multi-file download',as
   await screen.findByRole('button',{name:'Download files'});
   vi.useFakeTimers();
   await act(async () => {fireEvent.click(screen.getByRole('button',{name:'Download files'}));});
-  expect(screen.getByText(/Saved 5 files/)).toBeTruthy();
+  expect(screen.getByText('Your browser was given 5 files to save in its Downloads location.')).toBeTruthy();
   expect(n).toBe(5);expect(peak).toBe(1);
   await act(async () => {vi.advanceTimersByTime(30000);});
   expect(live.size).toBe(0);

@@ -160,11 +160,17 @@ describe('reportUnfinishedWorkspaceDownloads',() => {
     await expect(outcome.reportUnfinishedWorkspaceDownloads('order-1',report)).resolves.toBe(false);
     expect(report).toHaveBeenCalledTimes(2);
     expect(read('order-1','s-1')).toMatchObject({tries:1});expect(read('order-1','s-2')).toBeNull();
+    // One page load counts at most one busy try per session, however often it reports.
+    await outcome.reportUnfinishedWorkspaceDownloads('order-1',report);
+    await outcome.reportUnfinishedWorkspaceDownloads('order-1',report);
+    expect(read('order-1','s-1')).toMatchObject({tries:1});
+    vi.resetModules();outcome=await import('./workspaceDownloadOutcome');
     await outcome.reportUnfinishedWorkspaceDownloads('order-1',report);
     expect(read('order-1','s-1')).toMatchObject({tries:2});
+    vi.resetModules();outcome=await import('./workspaceDownloadOutcome');
     await outcome.reportUnfinishedWorkspaceDownloads('order-1',report);
     expect(read('order-1','s-1')).toBeNull();
-    expect(report).toHaveBeenCalledTimes(4);
+    expect(report).toHaveBeenCalledTimes(6);
   });
   it('says whether a download was given back',async () => {
     stored('order-1','s-1',{outcome:'completed'});
@@ -194,5 +200,67 @@ describe('reportUnfinishedWorkspaceDownloads',() => {
     await vi.waitFor(() => expect(report).toHaveBeenCalledOnce());
     finish(failedBack);await Promise.all([first,second]);
     expect(report).toHaveBeenCalledOnce();
+  });
+});
+
+describe('a session waiting for the buyer',() => {
+  it('ask() stores it, frees its lock and reports nothing; a later visit never reports it on its own',async () => {
+    const locks=withLocks();
+    const report=vi.fn(async () => failedBack);
+    const tracker=await outcome.trackWorkspaceDownload('order-1','s-1',report);
+    tracker.ask();
+    expect(read('order-1','s-1')).toMatchObject({outcome:null,asked:true});
+    await vi.waitFor(() => expect(locks.held.has('aim-workspace-download:s-1')).toBe(false));
+    await tracker.finish('completed');
+    await outcome.reportUnfinishedWorkspaceDownloads('order-1',report);
+    expect(report).not.toHaveBeenCalled();
+    expect(outcome.askedWorkspaceDownload('order-1')).toBe('s-1');
+    expect(outcome.askedWorkspaceDownload('order-2')).toBeNull();
+  });
+  it('the answer is stored before it is sent, and removed once the server has it',async () => {
+    stored('order-1','s-1',{asked:true});
+    const report=vi.fn(async () => { expect(read('order-1','s-1')).toMatchObject({outcome:'completed'});return completed; });
+    expect(await outcome.answerWorkspaceDownload('order-1','s-1','completed',report)).toBe(completed);
+    expect(read('order-1','s-1')).toBeNull();
+    expect(outcome.askedWorkspaceDownload('order-1')).toBeNull();
+  });
+  it('asks about the newest waiting session first',async () => {
+    stored('order-1','s-old',{asked:true,started:Date.now()-90000});stored('order-1','s-new',{asked:true});
+    expect(outcome.askedWorkspaceDownload('order-1')).toBe('s-new');
+  });
+});
+
+describe('claimWorkspaceStart',() => {
+  const START='aim.workspace-download-start.v1:';
+  it('stores a new ID before it is used, and forgets it when done',async () => {
+    const start=await outcome.claimWorkspaceStart('order-1');
+    expect(JSON.parse(localStorage.getItem(`${START}order-1:${start.requestId}`)!)).toMatchObject({request_id:start.requestId,tries:0});
+    start.done();
+    expect(localStorage.getItem(`${START}order-1:${start.requestId}`)).toBeNull();
+  });
+  it('a reloaded page takes over a stored ID; one released is taken again',async () => {
+    const first=await outcome.claimWorkspaceStart('order-1');first.release();
+    vi.resetModules();outcome=await import('./workspaceDownloadOutcome');
+    expect((await outcome.claimWorkspaceStart('order-1')).requestId).toBe(first.requestId);
+    expect((await outcome.claimWorkspaceStart('order-2')).requestId).not.toBe(first.requestId);
+  });
+  it('two tabs: an ID another tab is still sending is never sent here too',async () => {
+    const locks=withLocks();
+    const tabA=await outcome.claimWorkspaceStart('order-1');
+    expect(locks.held.has(`aim-workspace-download-start:${tabA.requestId}`)).toBe(true);
+    const tabB=await outcome.claimWorkspaceStart('order-1');
+    expect(tabB.requestId).not.toBe(tabA.requestId);
+    // Tab A reloads before its answer: its ID is free for the next press.
+    tabA.release();
+    await vi.waitFor(() => expect(locks.held.has(`aim-workspace-download-start:${tabA.requestId}`)).toBe(false));
+    expect((await outcome.claimWorkspaceStart('order-1')).requestId).toBe(tabA.requestId);
+  });
+  it('forgets an ID after three busy answers, and month-old IDs',async () => {
+    const start=await outcome.claimWorkspaceStart('order-1');
+    expect(start.busy()).toBe(false);expect(start.busy()).toBe(false);expect(start.busy()).toBe(true);
+    expect(localStorage.getItem(`${START}order-1:${start.requestId}`)).toBeNull();
+    localStorage.setItem(`${START}order-1:old`,JSON.stringify({order_id:'order-1',request_id:'old',started:Date.now()-31*24*60*60*1000,tries:0}));
+    expect((await outcome.claimWorkspaceStart('order-1')).requestId).not.toBe('old');
+    expect(localStorage.getItem(`${START}order-1:old`)).toBeNull();
   });
 });

@@ -302,7 +302,7 @@ for (const phase of ['transfer', 'file authorization'] as const) {
         if (phase === 'file authorization') authorization.resolve(grant(1));
       });
       await act(async () => { transfer.enqueue(new Uint8Array([2, 3])); transfer.close(); });
-      expect(within(screen.getByRole('region', { name: 'Download purchased files' })).getByRole('status').textContent).toContain('Saved 2 files');
+      expect(within(screen.getByRole('region', { name: 'Download purchased files' })).getByRole('status').textContent).toBe('Your browser was given 2 files to save in its Downloads location.');
       expect(screen.queryByRole('button', { name: 'Cancel download' })).toBeNull();
       expect(downloads.allocate).toHaveBeenCalledTimes(1);
       expect(downloads.file).toHaveBeenCalledTimes(2);
@@ -315,7 +315,7 @@ for (const phase of ['transfer', 'file authorization'] as const) {
       expect(revoke).toHaveBeenCalledTimes(2);
       state.token = 'test-session-3';
       await act(async () => { view.rerender(page()); });
-      expect(within(screen.getByRole('region', { name: 'Download purchased files' })).getByRole('status').textContent).toContain('Saved 2 files');
+      expect(within(screen.getByRole('region', { name: 'Download purchased files' })).getByRole('status').textContent).toBe('Your browser was given 2 files to save in its Downloads location.');
       expect(downloads.allocate).toHaveBeenCalledTimes(1);
       expect(click).toHaveBeenCalledTimes(2);
       expect(revoke).toHaveBeenCalledTimes(2);
