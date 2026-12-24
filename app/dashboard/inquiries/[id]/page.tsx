@@ -25,6 +25,31 @@ interface Props {
 const UNCONFIRMED_REPLY = 'Reply is unconfirmed. Check the reply before sending another.';
 const DUPLICATE_WARNING = 'The earlier reply may already have been sent. Sending a new reply could create a duplicate.';
 
+const CLOSED_STATUSES: ReadonlySet<ConversationDetail['status']> = new Set(['closed', 'resolved']);
+
+/** True when the person is already typing in another field, which must keep its focus. */
+function isEditingElsewhere(field: HTMLElement): boolean {
+  const current = document.activeElement;
+  if (!(current instanceof HTMLElement) || current === field || current === document.body) return false;
+  return current.isContentEditable || current instanceof HTMLTextAreaElement || current instanceof HTMLSelectElement
+    || current instanceof HTMLInputElement && !['button', 'submit', 'reset', 'checkbox', 'radio', 'image', 'file', 'range', 'color']
+      .includes(current.type);
+}
+
+/**
+ * Keep the newest message and the reply box visible without a jump: scroll the
+ * message list to its end, then scroll the page only when the box sits outside
+ * the visible area (on a phone that area shrinks when the keyboard opens).
+ */
+function revealReplyBox(field: HTMLElement, messageList: HTMLElement | null) {
+  if (messageList) messageList.scrollTop = messageList.scrollHeight;
+  const viewport = window.visualViewport;
+  const top = viewport?.offsetTop ?? 0;
+  const bottom = top + (viewport?.height ?? window.innerHeight);
+  const box = field.getBoundingClientRect();
+  if (box.top < top || box.bottom > bottom) field.scrollIntoView({ block: 'end', inline: 'nearest' });
+}
+
 function isInquiryBuyer(conversation: ConversationDetail, id: string, userId: string): boolean {
   return conversation.id === id && conversation.buyer_id === userId && conversation.seller_id !== userId;
 }
@@ -80,6 +105,10 @@ function ConversationView({ id, actor, isCurrent }: { id: string; actor: string;
   const statusVersion = useRef(0);
   const privateAccessVersion = useRef(0);
   const draftRevision = useRef(0);
+  const replyField = useRef<HTMLInputElement>(null);
+  const messageList = useRef<HTMLDivElement>(null);
+  const focusDecided = useRef(false);
+  const stopKeyboardWatch = useRef(() => {});
   const clearDraft = useCallback((revision?: number) => {
     if (revision === undefined || revision === draftRevision.current) setReplyText('');
   }, []);
@@ -181,6 +210,31 @@ function ConversationView({ id, actor, isCurrent }: { id: string; actor: string;
     if (needsOwnerSignals) return installAuthSessionOwnerSignals();
   }, [needsOwnerSignals]);
   const content = replyText.trim();
+  const mayReply = !!conversation && !CLOSED_STATUSES.has(conversation.status) && replyRole !== null
+    && recovery.ready && !recovery.status && !replying && !accepted;
+
+  // Once per opened thread, when it first shows: put the cursor in the reply box.
+  // Later reads, polls and sends never move focus again.
+  useEffect(() => {
+    if (focusDecided.current || loading || !conversation) return;
+    focusDecided.current = true;
+    const field = replyField.current;
+    if (!mayReply || !field || field.disabled || isEditingElsewhere(field)) return;
+    field.focus({ preventScroll: true });
+    revealReplyBox(field, messageList.current);
+    // A phone keyboard opens after focus and shrinks the visible area.
+    const viewport = window.visualViewport;
+    if (!viewport) return;
+    const onResize = () => { if (document.activeElement === field) revealReplyBox(field, messageList.current); };
+    viewport.addEventListener('resize', onResize);
+    const stop = window.setTimeout(() => stopKeyboardWatch.current(), 1000);
+    stopKeyboardWatch.current = () => {
+      window.clearTimeout(stop);
+      viewport.removeEventListener('resize', onResize);
+      stopKeyboardWatch.current = () => {};
+    };
+  }, [loading, conversation, mayReply]);
+  useEffect(() => () => stopKeyboardWatch.current(), []);
   const abandonRecovery = recovery.status && recovery.status !== 'sending' && (
     <div>
       <p>{DUPLICATE_WARNING}</p>
@@ -272,7 +326,7 @@ function ConversationView({ id, actor, isCurrent }: { id: string; actor: string;
       )}
 
       <div className="rounded-xl border border-gray-200 p-6">
-        <div className="max-h-[60vh] overflow-y-auto mb-4">
+        <div ref={messageList} className="max-h-[60vh] overflow-y-auto mb-4">
           <ConversationThread messages={messages} viewerRole={viewerRole} />
         </div>
 
@@ -307,6 +361,7 @@ function ConversationView({ id, actor, isCurrent }: { id: string; actor: string;
         {(replyError || recovery.feedback) && <p role="alert">{replyError || recovery.feedback}</p>}
         <div className="flex gap-2">
           <input
+            ref={replyField}
             type="text"
             disabled={replying || !!accepted}
             value={replyText}
