@@ -85,44 +85,6 @@ afterEach(() => {
   cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); vi.restoreAllMocks(); localStorage.clear();
 });
 
-describe('a Workspace download whose tab closed before it reported', () => {
-  const session = '00000000-0000-4000-8000-0000000000aa';
-  const key = `aim.workspace-download.v1:A:${session}`;
-  const store = (heartbeat = Date.now() - 120000) => localStorage.setItem(key, JSON.stringify({
-    order_id: 'A', session_id: session, request_id: 'request-old', outcome: null, started: Date.now() - 120000, heartbeat }));
-  const given = { state: 'recorded', result: { outcome: 'failed', counted: false, slot_returned: true, downloads_remaining: 3, code: null } };
-  it('is reported as failed at the next visit to that order, before the download is activated', async () => {
-    store(); downloads.outcome.mockResolvedValue(given);
-    render(<OrderDetailPage />);
-    await screen.findByRole('button', { name: 'Continue to download' });
-    await vi.waitFor(() => expect(downloads.outcome).toHaveBeenCalledExactlyOnceWith('A', session, 'failed'));
-    expect(localStorage.getItem(key)).toBeNull();
-    fireEvent.click(screen.getByRole('button', { name: 'Continue to download' }));
-    expect(await screen.findByText('Your last download did not finish, so it did not count. You have 3 downloads remaining.')).toBeTruthy();
-    expect(downloads.allocate).not.toHaveBeenCalled();
-  });
-  it('is not reported while another tab still downloads it', async () => {
-    store(Date.now() - 1000); downloads.outcome.mockResolvedValue(given);
-    render(<OrderDetailPage />);
-    fireEvent.click(await screen.findByRole('button', { name: 'Continue to download' }));
-    await screen.findByRole('button', { name: 'Download files' });
-    await act(async () => {});
-    expect(downloads.outcome).not.toHaveBeenCalled();
-    expect(localStorage.getItem(key)).not.toBeNull();
-  });
-  it.each(['seller', 'expired'] as const)('is not reported on a visit by the %s view', async (variant) => {
-    store(); downloads.outcome.mockResolvedValue(given);
-    if (variant === 'seller') state.seller = true;
-    else calls.getOrder.mockImplementation(async (id: string) => ({ id, buyer_id: 'buyer', seller_id: 'seller', listing_title: 'x', amount: 25,
-      status: 'fulfilled', workspace_delivery: true, created_at: '2026-10-19', access_expired: true }));
-    render(<OrderDetailPage />);
-    await screen.findByText(variant === 'seller' ? 'Downloads are available to the buyer of this order.' : 'Download window expired');
-    await act(async () => {});
-    expect(downloads.outcome).not.toHaveBeenCalled();
-    expect(localStorage.getItem(key)).not.toBeNull();
-  });
-});
-
 
 
 describe('Workspace transaction retirement before download activation', () => {
@@ -313,7 +275,7 @@ for (const reason of ['order', 'query', 'account', 'unmount'] as const) {
     const view = render(<StrictMode><OrderDetailPage /></StrictMode>);
     fireEvent.click(await screen.findByRole('button', { name: 'Continue to download' }));
     fireEvent.click(await screen.findByRole('button', { name: 'Download files' }));
-    expect(downloads.allocate).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(downloads.allocate).toHaveBeenCalledTimes(1));
     const signal: AbortSignal = downloads.allocate.mock.calls[0][1];
     expect(signal.aborted).toBe(false);
     if (reason === 'unmount') view.unmount();

@@ -16,7 +16,7 @@ export function countNote(report:WorkspaceOutcomeReport|null,which:'this'|'earli
   if (!report || report.state === 'later') return null;
   const remaining=report.state === 'recorded' ? report.result.downloads_remaining : report.downloads_remaining;
   const left=remaining === null ? '' : ` ${remainingText(remaining)}`;
-  const subject=which === 'this' ? 'This download' : 'Your last download';
+  const subject=which === 'this' ? 'This download' : 'An earlier download';
   if (report.state === 'recorded' && report.result.outcome === 'failed' && report.result.slot_returned === true)
     return {text:`${subject} did not finish, so it did not count.${left}`,support:false};
   if (report.state === 'recorded' && report.result.outcome === 'failed' && report.result.code === 'FAILED_DOWNLOAD_RETURN_LIMIT_REACHED')
@@ -32,7 +32,6 @@ export default function WorkspaceDownload({orderId,deliveryAccessState,requestGr
   const [error,setError]=useState('');
   const [note,setNote]=useState<CountNote|null>(null);
   const attempt=useRef(0);
-  const reporting=useRef<Promise<unknown>|null>(null);
   const mounted=useRef(true);
   const controller=useRef<AbortController|null>(null);
   const working=useRef(false);
@@ -72,14 +71,14 @@ export default function WorkspaceDownload({orderId,deliveryAccessState,requestGr
       choosingFolder=false;
       operation.signal.throwIfAborted();
       setMessage('Checking access to your purchase…');
-      // Let the report of the previous attempt land first, so a given-back download is free again.
-      if (reporting.current) await Promise.race([reporting.current,new Promise(resolve => setTimeout(resolve,10000))]);
+      // Unsent reports of this order go first, so a failed download is given back before this one asks.
+      await Promise.race([takeEarlierDownloadNotice(orderId),new Promise(resolve => setTimeout(resolve,10000))]);
       operation.signal.throwIfAborted();
-      const requestId=pendingStart.current ??= crypto.randomUUID();
-      const bundle=validateWorkspaceDownload(await requestGrant(orderId,operation.signal,requestId));
+      pendingStart.current ??= crypto.randomUUID();
+      const bundle=validateWorkspaceDownload(await requestGrant(orderId,operation.signal,pendingStart.current));
       // The next start, also after this session fails, uses a new request ID.
       pendingStart.current=null;
-      try { tracker=await trackWorkspaceDownload(orderId,bundle.session_id,requestId); } catch { tracker=null; }
+      tracker=await trackWorkspaceDownload(orderId,bundle.session_id);
       operation.signal.throwIfAborted();
       const progress=(file:string,bytes:number,size:number,fileNumber:number) => {
         if (mounted.current) setMessage(`File ${fileNumber.toLocaleString()} of ${bundle.files.length.toLocaleString()} — downloading ${file}: ${bytes.toLocaleString()} of ${size.toLocaleString()} bytes`);
@@ -92,7 +91,7 @@ export default function WorkspaceDownload({orderId,deliveryAccessState,requestGr
       if (directory) {
         const folder=await streamWorkspaceDownload(bundle,directory,operation.signal,progress,loadGrant);
         // Every file is written and closed.
-        reporting.current=tracker?.finish('completed') ?? null;
+        void tracker.finish('completed');
         if (mounted.current) setMessage(`Saved ${bundle.files.length} file${bundle.files.length === 1 ? '' : 's'} in ${folder}. ${bundle.downloads_remaining} download${bundle.downloads_remaining === 1 ? '' : 's'} remaining.`);
       } else {
         // Refuse before any file is fetched, so a later oversized file cannot leave a partial set.
@@ -126,15 +125,12 @@ export default function WorkspaceDownload({orderId,deliveryAccessState,requestGr
           }
         }
         // The last file's save was handed to the browser.
-        reporting.current=tracker?.finish('completed') ?? null;
+        void tracker.finish('completed');
         if (mounted.current) setMessage(`Saved ${bundle.files.length} file${bundle.files.length === 1 ? '' : 's'} to your browser’s Downloads location. ${bundle.downloads_remaining} download${bundle.downloads_remaining === 1 ? '' : 's'} remaining.`);
       }
     } catch (failure) {
       // Any end after the grant other than every file saved, cancel included, is a failure.
-      if (tracker) {
-        const report=tracker.finish('failed');reporting.current=report;
-        void report.then(result => { if (mounted.current && attempt.current === mine) setNote(countNote(result,'this')); });
-      }
+      if (tracker) void tracker.finish('failed').then(result => { if (mounted.current && attempt.current === mine) setNote(countNote(result,'this')); });
       // A refused start (for example a returned session's request ID) never retries that ID.
       const refusedStart=!tracker && axios.isAxiosError(failure) && failure.response?.status === 409;
       if (refusedStart) pendingStart.current=null;

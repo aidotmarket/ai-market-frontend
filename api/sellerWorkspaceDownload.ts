@@ -110,13 +110,15 @@ function outcomeRetryDelay(value:unknown):number|null {
 }
 export async function reportWorkspaceDownloadOutcome(orderId:string,sessionId:string,outcome:WorkspaceDownloadOutcome,
   wait:(milliseconds:number) => Promise<void>=milliseconds => new Promise(resolve => setTimeout(resolve,milliseconds))):Promise<WorkspaceOutcomeReport> {
+  const url=`/seller-workspace/orders/${encodeURIComponent(orderId)}/download/${encodeURIComponent(sessionId)}/outcome`;
   for (let attempt=0;;attempt++) {
     try {
-      const response=await api.post(`/seller-workspace/orders/${encodeURIComponent(orderId)}/download/${encodeURIComponent(sessionId)}/outcome`,{outcome},{timeout:20000});
+      const response=await api.post(url,{outcome},{timeout:20000});
       const result=workspaceOutcomeResult(response.data);
       return result ? {state:'recorded',result} : {state:'dropped',downloads_remaining:null};
     } catch (failure) {
-      if (!axios.isAxiosError(failure) || !failure.response) return {state:'later'};
+      // No answer, or an answer from another request (a failed token refresh): keep the report.
+      if (!axios.isAxiosError(failure) || !failure.response || failure.config?.url !== url) return {state:'later'};
       const {status,data,headers}=failure.response;
       const detail=(data as {detail?:unknown}|undefined)?.detail as Record<string,unknown>|undefined;
       if (status===409 && detail && typeof detail==='object') {

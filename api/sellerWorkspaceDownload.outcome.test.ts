@@ -6,7 +6,8 @@ import {reportWorkspaceDownloadOutcome,workspaceOutcomeResult} from './sellerWor
 const ok=(overrides:Record<string,unknown>={}) => ({delivery_type:'workspace_direct',session_id:'s-1',outcome:'failed',counted:false,slot_returned:true,
   already_recorded:false,download_number:1,downloads_used:0,downloads_remaining:3,failed_download_returns_remaining:9,code:null,
   message:'This download did not finish, so it does not count. You have 3 downloads remaining.',...overrides});
-const refused=(status:number,detail?:unknown,headers:Record<string,unknown>={}) => ({isAxiosError:true,response:{status,data:detail===undefined ? undefined : {detail},headers}});
+const refused=(status:number,detail?:unknown,headers:Record<string,unknown>={},url='/seller-workspace/orders/o/download/s/outcome') =>
+  ({isAxiosError:true,config:{url},response:{status,data:detail===undefined ? undefined : {detail},headers}});
 const noWait=vi.fn(async () => undefined);
 afterEach(() => {vi.resetAllMocks();});
 
@@ -77,6 +78,7 @@ describe('reportWorkspaceDownloadOutcome',() => {
     ['a network error',Object.assign(new Error('Network Error'),{isAxiosError:true,code:'ERR_NETWORK'})],
     ['a timeout',Object.assign(new Error('timeout'),{isAxiosError:true,code:'ECONNABORTED'})],
     ['a signed-out session',refused(401,'Token has expired')],
+    ['a refused token refresh',refused(403,'CSRF check failed',{},'https://api.example/api/v1/auth/refresh')],
     ['a non-HTTP failure',new Error('boom')],
   ])('keeps the report for later after %s',async (_name,error) => {
     client.post.mockRejectedValue(error);

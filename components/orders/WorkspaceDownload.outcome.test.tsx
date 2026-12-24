@@ -33,7 +33,8 @@ describe('reporting the outcome of a download',() => {
     click();
     await waitFor(() => expect(stream).toHaveBeenCalled());
     expect(outcome).not.toHaveBeenCalled();
-    expect(JSON.parse(localStorage.getItem(KEY)!)).toMatchObject({order_id:'order-1',session_id:SESSION,outcome:null});
+    // Without Web Locks nothing is stored before the page knows the outcome.
+    expect(localStorage.getItem(KEY)).toBeNull();
     await act(async () => written('ai-market-x'));
     expect(await screen.findByText('Saved 1 file in ai-market-x. 2 downloads remaining.')).toBeTruthy();
     expect(outcome).toHaveBeenCalledExactlyOnceWith('order-1',SESSION,'completed');
@@ -95,6 +96,20 @@ describe('reporting the outcome of a download',() => {
     await waitFor(() => expect(stream).toHaveBeenCalled());
     view.unmount();
     await waitFor(() => expect(outcome).toHaveBeenCalledExactlyOnceWith('order-1',SESSION,'failed'));
+  });
+  it('gives an unreported failed download back before the next grant',async () => {
+    folder();stream.mockRejectedValueOnce(new TypeError('Failed to fetch')).mockResolvedValueOnce('ai-market-z');
+    const steps:string[]=[];
+    outcome.mockImplementation(async (_order:string,session:string,result:string) => {
+      steps.push(`report ${session} ${result}`);return steps.length === 2 ? {state:'later'} : given;
+    });
+    const second='00000000-0000-4000-8000-000000000002';
+    const grant=vi.fn(async () => { steps.push('grant');return bundle(grant.mock.calls.length === 1 ? SESSION : second); });
+    render(<WorkspaceDownload orderId="order-1" requestGrant={grant}/>);
+    click();await screen.findByRole('alert');
+    await waitFor(() => expect(steps).toHaveLength(2));
+    click();await screen.findByText(/Saved 1 file/);
+    expect(steps).toEqual(['grant',`report ${SESSION} failed`,`report ${SESSION} failed`,'grant',`report ${second} completed`]);
   });
   it('reports nothing when no session was granted',async () => {
     Object.defineProperty(window,'showDirectoryPicker',{value:vi.fn(async () => {throw new DOMException('cancel','AbortError');}),configurable:true});
@@ -165,7 +180,7 @@ describe('what the buyer is told',() => {
     [{state:'later'} as WorkspaceOutcomeReport,'this',null],
     [{state:'dropped',downloads_remaining:4} as WorkspaceOutcomeReport,'this','You have 4 downloads remaining.'],
     [{state:'dropped',downloads_remaining:null} as WorkspaceOutcomeReport,'this',null],
-    [given,'earlier','Your last download did not finish, so it did not count. You have 3 downloads remaining.'],
+    [given,'earlier','An earlier download did not finish, so it did not count. You have 3 downloads remaining.'],
     [kept,'earlier',null],
     [{state:'recorded',result:{outcome:'failed',counted:false,slot_returned:true,downloads_remaining:1,code:null}} as WorkspaceOutcomeReport,'this','This download did not finish, so it did not count. You have 1 download remaining.'],
     [{state:'recorded',result:{outcome:'failed',counted:false,slot_returned:true,downloads_remaining:null,code:null}} as WorkspaceOutcomeReport,'this','This download did not finish, so it did not count.'],
@@ -217,16 +232,22 @@ describe('request IDs',() => {
 
 describe('a tab closed mid-download',() => {
   const old='00000000-0000-4000-8000-0000000000aa';
-  const store=(heartbeat:number) => localStorage.setItem(`aim.workspace-download.v1:order-1:${old}`,JSON.stringify({order_id:'order-1',session_id:old,request_id:'r-old',outcome:null,started:Date.now()-120000,heartbeat}));
+  const held=new Set<string>();
+  beforeEach(() => {
+    held.clear();
+    localStorage.setItem(`aim.workspace-download.v1:order-1:${old}`,JSON.stringify({order_id:'order-1',session_id:old,outcome:null,started:Date.now()-120000,tries:0}));
+    Object.defineProperty(navigator,'locks',{configurable:true,value:{request:async (name:string,_options:unknown,callback:(lock:unknown) => Promise<unknown>) => callback(held.has(name) ? null : {name})}});
+  });
+  afterEach(() => {Reflect.deleteProperty(navigator,'locks');});
   it('is reported as failed at the next visit and the buyer is told it did not count',async () => {
-    store(Date.now()-120000);outcome.mockResolvedValue(given);
+    outcome.mockResolvedValue(given);
     render(<WorkspaceDownload orderId="order-1" requestGrant={vi.fn()}/>);
-    await waitFor(() => expect(note()?.textContent).toBe('Your last download did not finish, so it did not count. You have 3 downloads remaining.'));
+    await waitFor(() => expect(note()?.textContent).toBe('An earlier download did not finish, so it did not count. You have 3 downloads remaining.'));
     expect(outcome).toHaveBeenCalledExactlyOnceWith('order-1',old,'failed');
     expect(localStorage.getItem(`aim.workspace-download.v1:order-1:${old}`)).toBeNull();
   });
-  it('is not reported while another tab still downloads it',async () => {
-    store(Date.now()-2000);outcome.mockResolvedValue(given);
+  it('is not reported while another tab still holds it',async () => {
+    held.add(`aim-workspace-download:${old}`);outcome.mockResolvedValue(given);
     render(<WorkspaceDownload orderId="order-1" requestGrant={vi.fn()}/>);
     await act(async () => {});await act(async () => {});
     expect(outcome).not.toHaveBeenCalled();

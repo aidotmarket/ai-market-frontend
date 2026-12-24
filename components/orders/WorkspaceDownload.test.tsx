@@ -25,7 +25,7 @@ it('aborts an in-progress download when delivery becomes restricted',async () =>
   const grant=vi.fn((_order:string,operation:AbortSignal) => {signal=operation;return new Promise<never>(() => {});});
   const view=render(<WorkspaceDownload orderId="order-1" deliveryAccessState="within_order_terms" requestGrant={grant}/>);
   fireEvent.click(await screen.findByRole('button',{name:'Download files'}));
-  expect(signal?.aborted).toBe(false);
+  await vi.waitFor(() => expect(signal?.aborted).toBe(false));
   view.rerender(<WorkspaceDownload orderId="order-1" deliveryAccessState="restricted" requestGrant={grant}/>);
   expect(signal?.aborted).toBe(true);
   expect(screen.getByRole('alert').textContent).toBe(DELIVERY_NOTICES.restricted);

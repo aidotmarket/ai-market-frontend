@@ -22,7 +22,6 @@ import { formatPrice, formatDate } from '@/lib/format';
 import { useToast } from '@/components/Toast';
 import { useAuthStore } from '@/store/auth';
 import WorkspaceDownload from '@/components/orders/WorkspaceDownload';
-import { reportUnfinishedWorkspaceDownloads } from '@/components/orders/workspaceDownloadOutcome';
 import WorkspacePurchaseRecovery from '@/components/orders/WorkspacePurchaseRecovery';
 import OrderVersionAccessSummary from '@/components/orders/OrderVersionAccessSummary';
 import { useTermsGate } from '@/components/legal/TermsGate';
@@ -189,13 +188,6 @@ function OrderDetailVisit({ orderId, txIdParam, userId, sessionGeneration, issue
       .finally(() => { if (!cancelled) setDownloadLoading(false); });
     return () => { cancelled = true; };
   }, [isBuyerOfRecord, order?.buyer_id, order?.workspace_delivery, order?.access_expired, order?.status, order?.delivery_access_state, orderId]);
-
-  // A Workspace download whose tab closed before it reported is reported at
-  // this visit, unless another tab is still downloading it.
-  const reportEarlierDownloads = isBuyerOfRecord && !!order?.workspace_delivery && !order.access_expired && deliveryPermitted(order.delivery_access_state);
-  useEffect(() => {
-    if (reportEarlierDownloads) void reportUnfinishedWorkspaceDownloads(orderId);
-  }, [reportEarlierDownloads, orderId]);
 
   if (loading || (order && order.id !== orderId)) {
     return (
