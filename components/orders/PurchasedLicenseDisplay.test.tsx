@@ -2,7 +2,7 @@
 import {render,screen,cleanup,waitFor,within} from '@testing-library/react';
 import {it,expect,vi,afterEach} from 'vitest';
 import wire from '@/tests/fixtures/s1922-backend-wire.json';
-import PurchasedLicenseDisplay,{ORIGINAL_SNAPSHOT_KEPT} from './PurchasedLicenseDisplay';
+import PurchasedLicenseDisplay,{LEGACY_HEADING,LEGACY_RETAINED_NOTICE,LEGACY_RETAINED_TITLE,ORIGINAL_SNAPSHOT_KEPT,TODAYS_LISTING} from './PurchasedLicenseDisplay';
 import {AxiosError} from 'axios';
 const client=vi.hoisted(()=>({get:vi.fn()}));
 vi.mock('@/api/client',()=>({api:client}));
@@ -79,4 +79,64 @@ it('does not install an old response after changing orders',async()=>{
  await screen.findByText(second.instrument_display!.license_label!);
  finish({data:first,headers:{'cache-control':'private, no-store'}});
  await waitFor(()=>expect(screen.queryByText(first.instrument_display!.license_label!)).toBeNull());
+});
+
+// Orders placed before licence acceptances were recorded: the backend sends no instrument and no licence record.
+const INTERNAL_WORDING=[/purchased instrument/i,/snapshot licence/i,/No original licence label/i,/seller evidence/i,/checkout receipt/i,/Current public display/i,/Purchased licence and original evidence/i,/Original seller presentation/i];
+const legacy=(original_license:unknown,retained=true)=>{
+ const f=wire.purchased[0];
+ return {...f,instrument_display:null,license_record_url:null,original_license,retained_presentation:retained?f.retained_presentation:null};
+};
+function expectPlainLegacyWording(text:string){for(const internal of INTERNAL_WORDING)expect(text).not.toMatch(internal);}
+it.each([
+ [wire.purchased[0].original_license,'ai.market Standard Data Licence v1.0'],
+ [{code:'standard',version:'1.1'},'ai.market Standard Data Licence v1.1'],
+ [{code:'custom-commercial',version:'2'},'custom-commercial 2'],
+ ['CC-BY-4.0','CC-BY-4.0'],
+])('shows an old order in plain wording on the order page: %j',async(original,label)=>{
+ const f=legacy(original);
+ client.get.mockResolvedValue({data:f,headers:{'cache-control':'private, no-store'}});
+ const sink=vi.fn();
+ render(<PurchasedLicenseDisplay orderId={f.order_id} listingId={f.listing_id} omitOriginalEvidence onTechnicalDetails={sink}/>);
+ const section=await screen.findByRole('region',{name:LEGACY_HEADING});
+ expect(within(section).getByRole('heading',{level:2}).textContent).toBe('Your licence and the listing when you bought');
+ expect(within(section).getByText(`Licence you accepted when you bought: ${label}`)).toBeTruthy();
+ expect(within(section).getByText(ORIGINAL_SNAPSHOT_KEPT)).toBeTruthy();
+ expect(within(section).getByText(LEGACY_RETAINED_NOTICE)).toBeTruthy();
+ const today=within(section).getByRole('link',{name:TODAYS_LISTING});
+ expect(today.textContent).toBe("Today's listing page (it may have changed since you bought)");
+ expect(today.getAttribute('href')).toBe(`/listings/${f.listing_id}`);
+ expect(today.getAttribute('data-prefetch')).toBe('false');
+ expect(within(section).getAllByRole('link')).toHaveLength(1);
+ expect(section.querySelector('iframe')).toBeNull();
+ expect(sink).toHaveBeenLastCalledWith([{label:'Listing snapshot at purchase SHA-256',value:f.original_snapshot_hash}]);
+ expectPlainLegacyWording(section.textContent!);
+});
+it.each([null,undefined,{},{code:'standard'},'  '])('leaves out the licence line when an old order kept no licence label: %j',async original=>{
+ const f=legacy(original,false);
+ client.get.mockResolvedValue({data:f,headers:{'cache-control':'private, no-store'}});
+ render(<PurchasedLicenseDisplay orderId={f.order_id} listingId={f.listing_id} omitOriginalEvidence onTechnicalDetails={vi.fn()}/>);
+ const section=await screen.findByRole('region',{name:LEGACY_HEADING});
+ expect(within(section).queryByText(/Licence you accepted/)).toBeNull();
+ expect(within(section).queryByText(LEGACY_RETAINED_NOTICE)).toBeNull();
+ expect(within(section).getByText(ORIGINAL_SNAPSHOT_KEPT)).toBeTruthy();
+ expect(within(section).getByRole('link',{name:TODAYS_LISTING})).toBeTruthy();
+ expectPlainLegacyWording(section.textContent!);
+});
+it('names the retained seller description in plain wording where it is shown',async()=>{
+ const f=legacy(wire.purchased[0].original_license,true);
+ client.get.mockResolvedValue({data:f,headers:{'cache-control':'private, no-store'}});
+ render(<PurchasedLicenseDisplay orderId={f.order_id} listingId={f.listing_id}/>);
+ const section=await screen.findByRole('region',{name:LEGACY_HEADING});
+ expect(screen.getByTitle(LEGACY_RETAINED_TITLE).getAttribute('srcdoc')).toContain('ai.market Standard Data Licence v1.0');
+ expect(LEGACY_RETAINED_TITLE).toBe("Seller's description of the version you bought");
+ expectPlainLegacyWording(section.textContent!);
+});
+it('omits the missing-presentation line for an old order without a retained description',async()=>{
+ const f={...legacy(wire.purchased[0].original_license,false),retained_presentation_status:'unavailable'};
+ client.get.mockResolvedValue({data:f,headers:{'cache-control':'private, no-store'}});
+ render(<PurchasedLicenseDisplay orderId={f.order_id} listingId={f.listing_id}/>);
+ const section=await screen.findByRole('region',{name:LEGACY_HEADING});
+ expectPlainLegacyWording(section.textContent!);
+ expect(section.textContent).not.toMatch(/unavailable|not retained/);
 });
