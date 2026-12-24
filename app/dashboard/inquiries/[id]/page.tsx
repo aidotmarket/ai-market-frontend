@@ -5,16 +5,15 @@ import { useEffect, useState, useCallback, useRef, useSyncExternalStore, use } f
 import { flushSync } from 'react-dom';
 import Link from 'next/link';
 import { getConversation, replyToConversation } from '@/api/conversations';
-import { useConversationPoll } from '@/hooks/useConversationPoll';
+import { useInquiryThreadState } from '@/hooks/useInquiryThreadState';
 import { authSessionIdentity, useAuthStore } from '@/store/auth';
 import {
   accessTokenSessionClaims, authSessionOwner, installAuthSessionOwnerSignals, subscribeAuthSessionOwner,
 } from '@/lib/auth-session-owner';
 import ConversationThread from '@/components/ConversationThread';
 import BuyerPrivateInquiryHistory from '@/components/BuyerPrivateInquiryHistory';
-import type { ConversationDetail, ConversationMessage } from '@/types';
+import type { ConversationDetail } from '@/types';
 import { isConversationAccessLoss } from '@/lib/conversationAccess';
-import { mergeConversationMessages } from '@/lib/conversationMessages';
 import { isInquiryCommandId, REPLY_MEDIATION_DISCLOSURE } from '@/api/inquiry-reply-command';
 import { inquiryReplyRole, useInquiryReplyRecovery } from '@/hooks/useInquiryReplyRecovery';
 
@@ -59,98 +58,78 @@ function ConversationView({ id, actor, isCurrent }: { id: string; actor: string;
   const keyedRepliesEnabled = process.env.NEXT_PUBLIC_INQUIRY_WEB_REPLY_COMMAND_ENABLED === 'true';
   const generation = useSyncExternalStore(subscribeAuthSessionOwner, authSessionOwner, authSessionOwner);
   const [verifiedOwner, setVerifiedOwner] = useState<number | null>(null);
-
-  const [conversation, setConversation] = useState<ConversationDetail | null>(null);
-  const [messages, setMessages] = useState<ConversationMessage[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState('');
-  const [replyText, setReplyText] = useState('');
-  const [replying, setReplying] = useState(false);
-
-  // Determine if viewer is buyer or seller
-  const viewerRole = user?.id === conversation?.seller_id ? 'seller' : 'buyer';
-
-  const [replyError, setReplyError] = useState('');
-  const [accepted, setAccepted] = useState<string | null>(null);
-  const [refreshing, setRefreshing] = useState(false);
   const [privateDetail, setPrivateDetail] = useState<{ version: number; owner: number } | null>(null);
-  const active = useRef(false);
-  const sending = useRef(false);
-  const readVersion = useRef(0);
-  const statusVersion = useRef(0);
   const privateAccessVersion = useRef(0);
   const draftRevision = useRef(0);
-  const clearDraft = useCallback((revision?: number) => {
-    if (revision === undefined || revision === draftRevision.current) setReplyText('');
-  }, []);
-
-  const handleNewMessages = useCallback((newMsgs: ConversationMessage[], status: ConversationDetail['status']) => {
-    if (!active.current || !isCurrent()) return;
-    statusVersion.current += 1;
-    setMessages((prev) => mergeConversationMessages(prev, newMsgs));
-    setConversation((prev) => prev ? { ...prev, status } : prev);
-  }, [isCurrent]);
-
-  const lastMsgTime = messages.length > 0 ? messages[messages.length - 1].created_at : null;
   const revokePrivateHistory = useCallback(() => {
     privateAccessVersion.current += 1;
     // Unmount the plaintext and abort its read before any other completion can commit.
     flushSync(() => setPrivateDetail(null));
   }, []);
-  const { updateSince } = useConversationPoll(conversation ? id : null, lastMsgTime, handleNewMessages,
-    isCurrent, privateHistoryEnabled ? revokePrivateHistory : undefined, keyedRepliesEnabled ? actor : undefined);
 
-  const refresh = useCallback(async (allowPrivateHistory = true, signal?: AbortSignal) => {
+  const threadActiveRef = useRef<{ current: boolean } | null>(null);
+  const prepareRefresh = useCallback((allowPrivateHistory: boolean, signal?: AbortSignal) => {
     const historyOwner = authSessionOwner();
     const scoped = keyedRepliesEnabled || !!signal;
-    const isCurrentRead = () => !signal?.aborted && active.current && isCurrent()
+    const isCurrentRead = () => !signal?.aborted && !!threadActiveRef.current?.current && isCurrent()
       && (!scoped || historyOwner === authSessionOwner());
-    if (!isCurrentRead()) return null;
-    const version = ++readVersion.current;
-    const statusAtStart = statusVersion.current;
     const accessAtStart = privateAccessVersion.current;
-    const isCurrentHistoryOwner = () => privateHistoryEnabled && active.current && isCurrent()
+    const isCurrentHistoryOwner = () => privateHistoryEnabled && !!threadActiveRef.current?.current && isCurrent()
       && authSessionOwner() === historyOwner;
-    setRefreshing(true);
-    try {
-      const data = scoped ? await getConversation(id, signal, { actor, isCurrent: isCurrentRead })
-        : await getConversation(id, signal);
-      if (!isCurrentRead() || version !== readVersion.current) return null;
-      if (scoped && (!inquiryReplyRole(data, id, actor) || !Array.isArray(data.messages))) return null;
-      if (keyedRepliesEnabled) setVerifiedOwner(historyOwner);
-      if (allowPrivateHistory && isCurrentHistoryOwner() && accessAtStart === privateAccessVersion.current) {
-        const { user, isAuthenticated } = useAuthStore.getState();
-        if (isAuthenticated && user?.id && isInquiryBuyer(data, id, user.id)) {
-          setPrivateDetail({ version, owner: historyOwner });
-        } else {
-          revokePrivateHistory();
+    return {
+      isCurrentRead,
+      load: () => (scoped ? getConversation(id, signal, { actor, isCurrent: isCurrentRead }) : getConversation(id, signal)),
+      onLoaded: (data: ConversationDetail, ctx: { version: number }) => {
+        if (scoped && (!inquiryReplyRole(data, id, actor) || !Array.isArray(data.messages))) return false;
+        if (keyedRepliesEnabled) setVerifiedOwner(historyOwner);
+        if (allowPrivateHistory && isCurrentHistoryOwner() && accessAtStart === privateAccessVersion.current) {
+          const { user: currentUser, isAuthenticated: currentAuth } = useAuthStore.getState();
+          if (currentAuth && currentUser?.id && isInquiryBuyer(data, id, currentUser.id)) {
+            setPrivateDetail({ version: ctx.version, owner: historyOwner });
+          } else {
+            revokePrivateHistory();
+          }
         }
-      }
-      setConversation((prev) => statusAtStart === statusVersion.current || !prev
-        ? data : { ...data, status: prev.status });
-      setMessages((prev) => mergeConversationMessages(prev, data.messages ?? []));
-      const latest = (data.messages ?? []).at(-1)?.created_at;
-      if (latest) updateSince(latest);
-      setError('');
-      setAccepted((pending) => pending && !(data.messages ?? []).some((msg) => msg.id === pending) ? pending : null);
-      return data;
-    } catch (err) {
-      if (isCurrentRead() && isCurrentHistoryOwner() && isConversationAccessLoss(err)) revokePrivateHistory();
-      if (isCurrentRead() && version === readVersion.current) setError(customerActionError("refresh your conversation"));
-      return null;
-    } finally {
-      if (active.current && isCurrent() && version === readVersion.current) {
-        setRefreshing(false);
-        setLoading(false);
-      }
-    }
-  }, [id, actor, updateSince, isCurrent, keyedRepliesEnabled, privateHistoryEnabled, revokePrivateHistory]);
+        return true;
+      },
+      onError: (err: unknown) => {
+        if (isCurrentRead() && isCurrentHistoryOwner() && isConversationAccessLoss(err)) revokePrivateHistory();
+      },
+    };
+  }, [id, actor, isCurrent, keyedRepliesEnabled, privateHistoryEnabled, revokePrivateHistory]);
 
-  useEffect(() => {
-    active.current = true;
-    void refresh();
-    return () => { active.current = false; readVersion.current += 1; };
-  }, [refresh]);
+  const {
+    conversation,
+    messages,
+    loading,
+    error,
+    replyText,
+    setReplyText,
+    replying,
+    setReplying,
+    replyError,
+    setReplyError,
+    accepted,
+    setAccepted,
+    refreshing,
+    active,
+    sending,
+    refresh,
+  } = useInquiryThreadState({
+    id,
+    isCurrent,
+    onAccessLost: privateHistoryEnabled ? revokePrivateHistory : undefined,
+    pollActor: keyedRepliesEnabled ? actor : undefined,
+    prepareRefresh,
+  });
+  threadActiveRef.current = active;
+
+  // Determine if viewer is buyer or seller
+  const viewerRole = user?.id === conversation?.seller_id ? 'seller' : 'buyer';
+
+  const clearDraft = useCallback((revision?: number) => {
+    if (revision === undefined || revision === draftRevision.current) setReplyText('');
+  }, [setReplyText]);
 
   const initialOwner = useRef(generation);
   useEffect(() => {
@@ -159,13 +138,6 @@ function ConversationView({ id, actor, isCurrent }: { id: string; actor: string;
       void refresh(false);
     }
   }, [generation, keyedRepliesEnabled, refresh]);
-
-  useEffect(() => {
-    if (accepted && messages.some((message) => message.id === accepted)) {
-      setAccepted(null);
-      setError('');
-    }
-  }, [accepted, messages]);
 
   const readReplyThread = useCallback((signal: AbortSignal) => refresh(false, signal), [refresh]);
   const hasVerifiedActor = verifiedOwner === generation && accessTokenSessionClaims(token)?.sub === actor;

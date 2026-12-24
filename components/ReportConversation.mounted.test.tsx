@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import '@/tests/support-network-trap';
-import axios, { AxiosError, type InternalAxiosRequestConfig } from 'axios';
+import { AxiosError, type InternalAxiosRequestConfig } from 'axios';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { Component, useSyncExternalStore, type ReactNode } from 'react';
@@ -28,102 +28,65 @@ import WalletFunding from '@/app/dashboard/settings/wallet/WalletFunding';
 import { useAuthStore } from '@/store/auth';
 import { advanceAuthSessionOwner } from '@/lib/auth-session-owner';
 import { confirmed, proposal, conversation } from '@/tests/support-fixtures';
+import {
+  currentSupportConversation,
+  installOrderSupportTransport,
+  ORDER_SUPPORT_IDS,
+  ORDER_SUPPORT_ROTATED_TOKEN as rotated,
+  ORDER_SUPPORT_SELECTION as selection,
+  ORDER_SUPPORT_TRANSACTIONS as transactions,
+  requestBody as body,
+  syntheticFail as fail,
+  syntheticResponse as response,
+} from '@/tests/fixtures/order-support-transport';
 import type { RecoveryContext, RecoveryKind } from '@/api/support-recovery';
 import type { User } from '@/types';
 
-const owner = '00000000-0000-4000-8000-000000000020', conv = '00000000-0000-4000-8000-000000000021';
-const responseId = '00000000-0000-4000-8000-000000000022', request = '00000000-0000-4000-8000-000000000023';
-const freshId = '00000000-0000-4000-8000-000000000028';
-const op = '00000000-0000-4000-8000-000000000024', read = '00000000-0000-4000-8000-000000000025';
-const token = 'synthetic.' + btoa(JSON.stringify({ exp: 4102444800 })) + '.original';
-const rotated = token + '-rotated';
-const currentConversation = () => conversation({ conversation_id: conv, messages: [{ id: 'actual-new-message', version: 'v2', direction: 'outbound', body: 'Exact restored conversation' }] });
-const selection = { contract: 'request-thread-v1', request_id: request, side: 'buyer', availability: 'enabled', threads: [{ response_id: responseId, can_send: true }] };
-const threadHistory = { contract: 'request-thread-v1', request_id: request, response_id: responseId, can_send: true, items: [{ id: 'returned-message', request_id: request, response_id: responseId, role: 'seller', content: 'Exact restored thread', state: 'sent' }], next_cursor: null };
-const balance = { user_id: owner, balance_cents: 1234, currency: 'USD' };
-const transactions = { transactions: [], total: 0, has_more: false };
+const { owner, conv, responseId, request, read, reportConv, freshId } = ORDER_SUPPORT_IDS;
 let kind: RecoveryKind, context: RecoveryContext | null, mode: string, session: OrderIssueSession;
 let failedRead = true;
-const reportConv = '00000000-0000-4000-8000-000000000026';
 let viewReport: any = null;
-const ownConv = () => kind === 'order_detail' ? conv : reportConv;
 const replies: string[] = [];
-function dataForView() {
-  if (kind === 'support_conversation') return mode === 'badReadScope' ? { ...currentConversation(), conversation_id: request } : currentConversation();
-  if (kind === 'request_thread') return { selection, history: threadHistory };
-  if (kind === 'wallet') return { balance, transactions };
-  return { id: nav.order, buyer_id: owner, seller_id: 'seller', listing_id: 'listing', amount_cents: 500,
-    listing_title: 'Exact restored order', status: 'pending_fulfillment', created_at: '2026-11-07T00:00:00Z', updated_at: null, workspace_delivery: false };
-}
-const body = (c: InternalAxiosRequestConfig) => typeof c.data === 'string' ? JSON.parse(c.data) : c.data;
 const calls = (suffix: string) => net.adapter.mock.calls.map(([c]) => c as InternalAxiosRequestConfig).filter(c => c.url?.endsWith(suffix));
-function fail(c: InternalAxiosRequestConfig, status = 503): never {
-  throw new AxiosError('synthetic refusal', 'ERR_BAD_RESPONSE', c, null, { config: c, status, statusText: 'Refused', headers: {}, data: {} });
-}
-function response(c: InternalAxiosRequestConfig, data: unknown) { return { config: c, data, status: 200, statusText: 'OK', headers: {} }; }
 beforeEach(() => {
   kind = 'support_conversation'; context = null; mode = ''; failedRead = true; viewReport = null; replies.length = 0;
-  advanceAuthSessionOwner();
-  useAuthStore.setState({ user: { id: owner, role: 'buyer' } as User, token, isAuthenticated: true, hydrated: true, isLoading: false });
-  vi.spyOn(HTMLElement.prototype, 'getClientRects').mockReturnValue([{}] as unknown as DOMRectList);
-  vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue({ width: 500, height: 100, top: 0, left: 0, bottom: 100, right: 500, x: 0, y: 0, toJSON: () => ({}) });
-  Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
-  window.history.replaceState(null, '', '/');
-  axios.defaults.adapter = net.adapter;
-  net.adapter.mockReset();
-  net.adapter.mockImplementation(async (c: InternalAxiosRequestConfig) => {
-    const url = c.url ?? '';
-    if (url.endsWith('/auth/refresh')) { if (mode === 'refresh429') fail(c, 429); return response(c, { access_token: rotated }); }
-    if (url.endsWith('/issue-reports/proposals')) return response(c, proposal({ conversation_id: conv, confirmation: confirmed({ conversation_id: conv, original: kind === 'order_detail' && mode !== 'unrelatedOrder' ? { category: 'other', description: 'Order view failed', failed_operation: mode === 'renderOrder' ? 'order_detail:render_failed' : 'order_detail:normal_read_failed' } : { category: 'download_delivery', description: 'My order file was not delivered' } }) }));
-    if (url.endsWith('/support/view-reports')) {
-      viewReport = body(c);
-      if (mode === 'lostReport' && calls('/support/view-reports').length === 1) throw new Error('lost report response');
-      return response(c, { public_ref: 'SUP-VIEW-42', conversation_id: reportConv, received_at: '2026-11-07T00:00:00Z', status: 'in_progress', next_action: 'Support is reviewing.',
-        original: { category: 'other', description: viewReport.description, failed_operation: viewReport.view + ':' + viewReport.failure }, email_state: 'pending',
-        acknowledgement: { id: 'view-ack', version: 'v1', direction: 'outbound', body: 'Your view report is saved with support.' } });
-    }
-    if (url.endsWith('/recovery/context')) { context = body(c); return response(c, { context_id: context!.context_id, state: 'context_retained', revision: context!.expected_revision }); }
-    if (url.endsWith('/recovery/current') && mode === 'route401') fail(c, 401);
-    if (url.endsWith('/recovery/current')) return response(c, { ticket_context: { expected_revision: context && mode === 'successor' ? 13 : 12, symptom_message_id: read, conversation_id: ownConv() },
-      action: context && mode !== 'waiting' ? { operation_id: op, state: 'admitted_waiting_client', execute_once: false, refresh_count: 1, reload_count: 1, view: kind } : null,
-      context_id: context && mode === 'successor' ? reportConv : context?.context_id, client_epoch: context?.client_epoch });
-    if (url.endsWith('/client')) {
-      if (mode === 'route401') fail(c, 401);
-      const s = body(c); replies.push(s.phase);
-      expect(c.headers.get('X-CSRF-Token')).toMatch(/^[a-f0-9]{64}$/);
-      expect(JSON.stringify(s)).not.toContain(token);
-      if (s.phase === 'start' && mode === 'lostStart') throw new Error('lost start');
-      const r = { operation_id: op, view: kind, refresh_count: 1, reload_count: 1, execute_once: s.phase === 'start',
-        state: s.phase === 'start' ? 'attempt_started' : s.phase === 'reload' ? 'read_observed' : s.phase === 'render' ? mode === 'unverified' ? 'view_loaded_original_unverified' : 'verified_view_loaded' : s.phase };
-      if (s.phase === 'reload') { failedRead = false; return response(c, { ...r, data: dataForView(), read_id: read, content_digest: 'c'.repeat(64) }); }
-      return response(c, { ...r, ...(s.phase === 'render' ? { evidence_ref: read } : {}) });
-    }
-    if (url.endsWith('/auth/me')) return response(c, { id: mode === 'wrongWalletOwner' && c.headers.get('Authorization') === `Bearer ${rotated}` ? 'other' : owner, status: 'active' });
-    if (url.endsWith('/wallet/balance')) return response(c, balance);
-    if (url.endsWith('/wallet/transactions')) {
-      if (mode === 'wallet401' && failedRead) fail(c, 401);
-      if (failedRead || (mode === 'paging20' && c.params.offset === 20)) fail(c);
-      return response(c, { ...transactions, has_more: mode === 'paging20', total: mode === 'paging20' ? 41 : 0 });
-    }
-    if (url.endsWith('/wallet/topup')) throw new Error('unknown checkout result');
-    if (url.endsWith('/customer-messages')) {
-      if (mode === 'lostReply' && calls('/customer-messages').length === 1) throw new Error('lost reply');
-      return response(c, ownConversation([{ id: 'reply-result', version: 'v1', direction: 'inbound', body: body(c).body }]));
-    }
-    if (url.endsWith('/customer-receipts')) return response(c, {});
-    if (url.endsWith('/threads')) return response(c, selection);
-    if (url.endsWith('/messages')) { if (failedRead) fail(c); return response(c, threadHistory); }
-    if (url.endsWith('/events')) return response(c, []);
-    if (url.endsWith('/orders/' + nav.order)) {
-      if (failedRead) fail(c);
-      return response(c, mode === 'renderOrder' ? { ...dataForView(), listing_title: { invalidReactChild: true } } : dataForView());
-    }
-    if (url.endsWith('/conversation')) {
-      if (url.includes('SUP-VIEW-42')) return response(c, mode === 'wrongConversation' ? currentConversation() : ownConversation(c.params?.cursor ? [{ id: 'page2', version: 'v1', direction: 'outbound', body: 'Own second page' }] : undefined, c.params?.cursor ? null : 'page2'));
-      if (failedRead) fail(c); return response(c, currentConversation());
-    }
-    throw new Error('Unexpected synthetic network route: ' + url);
-  });
+  installOrderSupportTransport(
+    net.adapter,
+    {
+      orderId: () => nav.order,
+      getKind: () => kind,
+      getContext: () => context,
+      setContext: (next) => { context = next; },
+      getMode: () => mode,
+      getFailedRead: () => failedRead,
+      setFailedRead: (next) => { failedRead = next; },
+      getViewReport: () => viewReport,
+      setViewReport: (next) => { viewReport = next; },
+      replies,
+    },
+    {
+      onCustomerMessages: (c) => {
+        if (mode === 'lostReply' && calls('/customer-messages').length === 1) throw new Error('lost reply');
+        return response(c, ownConversation([{ id: 'reply-result', version: 'v1', direction: 'inbound', body: body(c).body }]));
+      },
+      onCustomerReceipts: (c) => response(c, {}),
+      onConversation: (c) => {
+        if (c.url?.includes('SUP-VIEW-42')) {
+          return response(
+            c,
+            mode === 'wrongConversation'
+              ? currentSupportConversation()
+              : ownConversation(
+                  c.params?.cursor ? [{ id: 'page2', version: 'v1', direction: 'outbound', body: 'Own second page' }] : undefined,
+                  c.params?.cursor ? null : 'page2',
+                ),
+          );
+        }
+        if (failedRead) fail(c);
+        return response(c, currentSupportConversation());
+      },
+    },
+  );
 });
 afterEach(async () => { cleanup(); session?.retire(); await act(async () => { await Promise.resolve(); }); vi.restoreAllMocks(); });
 
