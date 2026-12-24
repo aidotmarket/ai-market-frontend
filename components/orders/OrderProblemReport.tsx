@@ -1,9 +1,11 @@
 'use client';
 
-import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { useEffect, useId, useRef, useState, type ChangeEvent, type FormEvent, type ReactNode } from 'react';
 import {
-  EARLIER_STILL_UNKNOWN, PROBLEM_CATEGORIES, PROBLEM_DESCRIPTION_MAX, PROBLEM_REPORT_FAILURE_TEXT, SETTLES_UNKNOWN, SUPPORT_EMAIL,
-  problemReportFailure, sendProblemReport, type ProblemCategory, type ProblemReport, type ProblemReportReceipt,
+  EARLIER_STILL_UNKNOWN, PROBLEM_CATEGORIES, PROBLEM_DESCRIPTION_MAX, PROBLEM_REPORT_FAILURE_TEXT, REJECTED_WITH_SCREENSHOT,
+  SCREENSHOT_PROBLEM_TEXT, SCREENSHOT_REASON_TEXT, SCREENSHOT_TYPES, SETTLES_UNKNOWN, SUPPORT_EMAIL,
+  problemReportFailure, screenshotProblem, sendProblemReport, supportScreenshotsEnabled,
+  type ProblemCategory, type ProblemReport, type ProblemReportReceipt, type ScreenshotResult,
 } from '@/api/orderProblemReport';
 import { problemDraftGeneration, problemDraftKey } from '@/lib/order-problem-draft';
 
@@ -16,12 +18,18 @@ export const PROBLEM_CHOICES: ReadonlyArray<{ value: ProblemCategory; label: str
   { value: 'other', label: 'Something else' },
 ];
 
-type Send = (orderId: string, report: ProblemReport, requestId: string, onDispatch?: () => void) => Promise<ProblemReportReceipt>;
+// screenshot is passed only when one was chosen; without it the call is exactly as before.
+type Receipt = ProblemReportReceipt & { screenshot?: ScreenshotResult };
+type Send = (orderId: string, report: ProblemReport, requestId: string, onDispatch?: () => void, screenshot?: Blob) => Promise<Receipt>;
 // The request ID belongs to one exact report. unknown: an attempt left
 // without an answer, so the server may already hold this report.
 type Pending = { report: ProblemReport; requestId: string; unknown: boolean };
 // unlocked: the person chose to change a report whose outcome is unknown.
-type Draft = { category: ProblemCategory | ''; description: string; pending: Pending | null; unlocked?: boolean };
+// screenshot: only that a file had been chosen, never the file itself, so the
+// form can say it must be chosen again. The request ID belongs to the text:
+// the server keeps at most one screenshot per request ID.
+type Draft = { category: ProblemCategory | ''; description: string; pending: Pending | null; unlocked?: boolean; screenshot?: true };
+const shotFlag = (on: boolean): { screenshot?: true } => on ? { screenshot: true } : {};
 
 // The draft survives a forced sign-in or a reload in this tab only, and only
 // for the same account and order. Never localStorage. An explicit sign-out
@@ -39,9 +47,10 @@ function readDraft(key: string | null): Draft {
       && typeof p.requestId === 'string' && typeof p.unknown === 'boolean'
       ? { report: { category: p.report.category, description: p.report.description }, requestId: p.requestId, unknown: p.unknown } : null;
     const unlocked = !!pending?.unknown && value.unlocked === true;
+    const screenshot = shotFlag(value.screenshot === true);
     // A locked form shows the unconfirmed report exactly as it was sent.
-    if (pending?.unknown && !unlocked) return { ...pending.report, pending };
-    return { category: isCategory(value.category) ? value.category : '', description: value.description, pending, unlocked };
+    if (pending?.unknown && !unlocked) return { ...pending.report, pending, ...screenshot };
+    return { category: isCategory(value.category) ? value.category : '', description: value.description, pending, unlocked, ...screenshot };
   } catch { return empty; }
 }
 
@@ -66,14 +75,28 @@ function withSupportLink(text: string): ReactNode {
     : [<a key={index} className="text-indigo-700 underline" href={'mailto:' + SUPPORT_EMAIL}>{SUPPORT_EMAIL}</a>, part]);
 }
 
-// One question, one text box, one Send button. Further fields (a screenshot,
-// for example) belong in ProblemReport and in the fieldset below.
+// One question, one text box, one Send button, and an optional screenshot
+// while NEXT_PUBLIC_SUPPORT_SCREENSHOTS_ENABLED is on. The screenshot is not
+// part of ProblemReport: the request ID belongs to the text, and the file is
+// kept in memory only (never in the draft, storage or logs).
 //
 // After a send whose outcome is unknown the fields stay locked on what was
 // sent. "Send again" repeats that exact report with its request ID, so it is
 // filed at most once. "Change my report" unlocks the fields and says the first
 // report may already have arrived; a changed report then gets a new request ID.
 export const MAY_HAVE_ARRIVED = 'Your first report may already have arrived, so if you send a changed one we may get both.';
+export const SCREENSHOT_NOT_KEPT = 'Your screenshot was not kept, so choose it again if you want to add it.';
+
+// What the person can do when the screenshot did not get through. No promise
+// that a picture can be sent another way: customer messages refuse files.
+function screenshotLines(result: ScreenshotResult | undefined, replies: boolean): string[] {
+  if (!result) return [];
+  if (result.status === 'attached') return ['Your screenshot was added.'];
+  const next = replies ? 'If the picture matters, reply to your ticket and describe what it shows.'
+    : 'If the picture matters, describe what it shows when you write to us.';
+  if (result.status === 'unconfirmed') return ['We could not confirm whether your screenshot was added.', next];
+  return [result.reason ? 'Your screenshot was not added because ' + SCREENSHOT_REASON_TEXT[result.reason] : 'Your screenshot was not added.', next];
+}
 
 export default function OrderProblemReport({ orderId, userId, send = sendProblemReport }: { orderId: string; userId?: string; send?: Send }) {
   const draftKey = userId ? problemDraftKey(userId, orderId) : null;
@@ -87,22 +110,56 @@ export default function OrderProblemReport({ orderId, userId, send = sendProblem
   const [locked, setLocked] = useState(!!initial.pending?.unknown && !initial.unlocked);
   const [unlocked, setUnlocked] = useState(!!initial.unlocked);
   const [problem, setProblem] = useState(locked ? PROBLEM_REPORT_FAILURE_TEXT.unknown_outcome : '');
-  const [receipt, setReceipt] = useState<ProblemReportReceipt | null>(null);
+  const [receipt, setReceipt] = useState<Receipt | null>(null);
+  // The chosen screenshot lives only in memory, with its local preview URL.
+  const [screenshotsOn] = useState(supportScreenshotsEnabled);
+  const [shot, setShot] = useState<{ file: File; url: string } | null>(null);
+  const [shotProblem, setShotProblem] = useState('');
+  const [shotLost, setShotLost] = useState(() => screenshotsOn && !!initial.screenshot);
+  const shotUrl = useRef<string | null>(null);
+  const shotCheck = useRef(0);
+  const fileInput = useRef<HTMLInputElement>(null);
   const pending = useRef<Pending | null>(initial.pending);
   const mounted = useRef(false);
   const sendingNow = useRef(false);
   const receiptRef = useRef<HTMLDivElement>(null);
   const ids = useId();
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
+  // Release the preview URL when the form goes away.
+  useEffect(() => () => { if (shotUrl.current) URL.revokeObjectURL(shotUrl.current); shotUrl.current = null; }, []);
   // Declared before the draft write below so this form owns the key first.
   useEffect(() => { if (draftKey) draftOwners.set(draftKey, owner); }, [draftKey, owner]);
   useEffect(() => {
-    if (!receipt) writeDraft(draftKey, generation, owner, { category, description, pending: pending.current, unlocked });
-  }, [draftKey, generation, owner, category, description, unlocked, receipt]);
+    if (!receipt) writeDraft(draftKey, generation, owner, { category, description, pending: pending.current, unlocked, ...shotFlag(!!shot || shotLost) });
+  }, [draftKey, generation, owner, category, description, unlocked, receipt, shot, shotLost]);
   useEffect(() => { if (receipt) receiptRef.current?.focus(); }, [receipt]);
 
   const changeReport = () => {
     setLocked(false); setUnlocked(true); setProblem('');
+  };
+
+  // Replaces the chosen screenshot and releases the old preview URL.
+  const replaceShot = (file: File | null) => {
+    if (shotUrl.current) URL.revokeObjectURL(shotUrl.current);
+    shotUrl.current = file ? URL.createObjectURL(file) : null;
+    setShot(file && shotUrl.current ? { file, url: shotUrl.current } : null);
+  };
+  const chooseShot = async (event: ChangeEvent<HTMLInputElement>) => {
+    const input = event.currentTarget;
+    const file = input.files?.[0];
+    if (!file) return; // the picker was closed without a choice
+    const check = ++shotCheck.current;
+    setProblem('');
+    const issue = await screenshotProblem(file);
+    if (check !== shotCheck.current || !mounted.current) return;
+    if (issue) { input.value = ''; replaceShot(null); setShotProblem(SCREENSHOT_PROBLEM_TEXT[issue]); return; }
+    replaceShot(file); setShotProblem(''); setShotLost(false);
+  };
+  const removeShot = () => {
+    shotCheck.current += 1;
+    if (fileInput.current) fileInput.current.value = '';
+    replaceShot(null); setShotProblem('');
+    fileInput.current?.focus();
   };
 
   const submit = async (event: FormEvent) => {
@@ -118,18 +175,21 @@ export default function OrderProblemReport({ orderId, userId, send = sendProblem
     }
     const attempt = pending.current;
     const wasUnknown = attempt.unknown;
+    const file = screenshotsOn ? shot?.file : undefined;
     let dispatched = false;
     sendingNow.current = true; setSending(true); setProblem('');
     try {
-      const result = await send(orderId, attempt.report, attempt.requestId, () => {
+      const onDispatch = () => {
         dispatched = true;
         // Stored as unknown before the request leaves: a reload during the
         // send repeats this request ID instead of filing the report again.
-        writeDraft(draftKey, generation, owner, { ...attempt.report, pending: { ...attempt, unknown: true } });
-      });
+        writeDraft(draftKey, generation, owner, { ...attempt.report, pending: { ...attempt, unknown: true }, ...shotFlag(!!file || shotLost) });
+      };
+      const result = file ? await send(orderId, attempt.report, attempt.requestId, onDispatch, file)
+        : await send(orderId, attempt.report, attempt.requestId, onDispatch);
       if (pending.current === attempt) pending.current = null;
       writeDraft(draftKey, generation, owner, null);
-      if (mounted.current) setReceipt(result);
+      if (mounted.current) { setReceipt(result); replaceShot(null); setShotLost(false); }
     } catch (error) {
       const reason = problemReportFailure(error, dispatched);
       if (reason === 'changed') pending.current = null;
@@ -137,10 +197,12 @@ export default function OrderProblemReport({ orderId, userId, send = sendProblem
       else if (SETTLES_UNKNOWN.has(reason)) attempt.unknown = false;
       const stillUnknown = wasUnknown && attempt.unknown && reason !== 'unknown_outcome';
       const lock = !!pending.current?.unknown;
-      writeDraft(draftKey, generation, owner, { ...attempt.report, pending: pending.current });
+      // The text and the chosen file stay; nothing was filed or the outcome is unknown.
+      writeDraft(draftKey, generation, owner, { ...attempt.report, pending: pending.current, ...shotFlag(!!file || shotLost) });
       if (mounted.current) {
         setLocked(lock); setUnlocked(false);
-        setProblem(PROBLEM_REPORT_FAILURE_TEXT[reason] + (stillUnknown ? ' ' + EARLIER_STILL_UNKNOWN : ''));
+        const text = reason === 'rejected' && file ? REJECTED_WITH_SCREENSHOT : PROBLEM_REPORT_FAILURE_TEXT[reason];
+        setProblem(text + (stillUnknown ? ' ' + EARLIER_STILL_UNKNOWN : ''));
       }
     } finally {
       sendingNow.current = false;
@@ -165,6 +227,30 @@ export default function OrderProblemReport({ orderId, userId, send = sendProblem
             onChange={event => { setDescription(event.target.value); setProblem(''); }}
             className="mt-1 block w-full rounded-lg border border-gray-300 px-3 py-2 text-sm font-normal text-gray-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600" />
         </label>
+        {screenshotsOn && <div className="space-y-2" data-problem-screenshot>
+          <label htmlFor={ids + 'shot'} className="block text-sm font-medium text-gray-900">Add a screenshot (optional)</label>
+          <input ref={fileInput} id={ids + 'shot'} type="file" accept={SCREENSHOT_TYPES.join(',')} onChange={chooseShot}
+            aria-invalid={shotProblem ? true : undefined}
+            aria-describedby={[ids + 'shot-limits', ids + 'shot-privacy', ids + 'shot-problem', shotLost ? ids + 'shot-lost' : ''].filter(Boolean).join(' ')}
+            className="block w-full text-sm text-gray-900 file:mr-3 file:min-h-11 file:rounded-lg file:border file:border-gray-300 file:bg-white file:px-4 file:py-2 file:text-sm file:font-semibold file:text-gray-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600" />
+          <p id={ids + 'shot-limits'} className="text-sm text-gray-700">One PNG, JPEG or WebP image, up to 5 MiB.</p>
+          <p id={ids + 'shot-privacy'} className="text-sm text-gray-700">Please hide card numbers and passwords.{' '}
+            <a href="/legal/privacy#support-screenshots" target="_blank" rel="noopener noreferrer" className="text-indigo-700 underline">
+              Privacy Notice{' '}<span className="sr-only">(opens in a new tab)</span>
+            </a>
+          </p>
+          {shotLost && <p id={ids + 'shot-lost'} className="text-sm text-gray-900">{SCREENSHOT_NOT_KEPT}</p>}
+          {/* Always mounted so a refused file is announced. */}
+          <p id={ids + 'shot-problem'} aria-live="polite" className="text-sm font-medium text-red-800">{shotProblem}</p>
+          {shot && <div className="flex flex-wrap items-center gap-3">
+            {/* eslint-disable-next-line @next/next/no-img-element -- a local blob URL, never sent anywhere */}
+            <img src={shot.url} alt="Preview of your screenshot" className="max-h-32 max-w-48 rounded border border-gray-200 object-contain" />
+            <button type="button" onClick={removeShot}
+              className="min-h-11 rounded-lg border border-gray-300 px-4 py-2 text-sm font-semibold text-gray-900 disabled:opacity-60">
+              Remove screenshot
+            </button>
+          </div>}
+        </div>}
       </fieldset>
       {unlocked && <p className="text-sm text-gray-900">{MAY_HAVE_ARRIVED}</p>}
       <div className="flex flex-wrap gap-3">
@@ -184,6 +270,7 @@ export default function OrderProblemReport({ orderId, userId, send = sendProblem
       {receipt ? <div ref={receiptRef} tabIndex={-1} className="space-y-2 text-sm text-gray-900 focus:outline-none">
         <p>Thanks — we’ve got it. Your ticket number is <strong>{receipt.ticket_number}</strong>.</p>
         {!receipt.replies_in_account && <p>We can’t show replies in your account yet. Write to {withSupportLink(SUPPORT_EMAIL)} and quote {receipt.ticket_number}.</p>}
+        {screenshotLines(receipt.screenshot, receipt.replies_in_account).map(line => <p key={line}>{line}</p>)}
       </div> : problem && <p className="text-sm font-medium text-red-800">{withSupportLink(problem)}</p>}
     </div>
   </section>;
