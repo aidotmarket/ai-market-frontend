@@ -9,6 +9,14 @@ export const SELLER_SETUP_STEPS: Array<{ id: CapabilityStep; label: string; href
   { id: 'stripe_payouts_live', label: 'Stripe payouts' },
 ];
 
+// The link that solves each missing step, worded as an action.
+export const SELLER_SETUP_STEP_ACTIONS: Record<CapabilityStep, { label: string; href: string }> = {
+  profile_name: { label: 'Add your name', href: '/dashboard/settings#profile' },
+  company_name: { label: 'Add your company name', href: '/dashboard/settings#company' },
+  totp_enabled: { label: 'Turn on two-step sign-in', href: '/dashboard/settings#security' },
+  stripe_payouts_live: { label: 'Finish Stripe payouts setup', href: '/dashboard' },
+};
+
 type SellerSetupStep = (typeof SELLER_SETUP_STEPS)[number];
 type StepLabelUser = { totp_enabled?: boolean; two_factor_setup_reason?: string | null } | null | undefined;
 
