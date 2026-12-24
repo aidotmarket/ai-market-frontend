@@ -189,6 +189,65 @@ describe('what the buyer is told',() => {
   });
 });
 
+describe('the step before a grant',() => {
+  const old='00000000-0000-4000-8000-0000000000bb';
+  const storeOld=() => localStorage.setItem(`aim.workspace-download.v1:order-1:${old}`,JSON.stringify({order_id:'order-1',session_id:old,outcome:'failed',started:Date.now()-120000,tries:0}));
+  const notes=() => [...document.querySelectorAll('[data-download-count-note]')].map(item => item.textContent);
+  const limitText='An earlier download did not finish, but it still counts: this purchase has reached the limit of unfinished downloads that are given back automatically. Contact support for help getting your files. You have 0 downloads remaining. Contact support';
+  it('keeps the notice that the buyer must contact support, beside the outcome of the new download',async () => {
+    folder();stream.mockRejectedValueOnce(new WorkspaceDownloadError('size_changed'));
+    outcome.mockImplementation(async (_order:string,session:string) => session === old ? limit : given);
+    render(<WorkspaceDownload orderId="order-1" requestGrant={vi.fn(async () => bundle())}/>);
+    await act(async () => {});
+    storeOld();
+    click();
+    await waitFor(() => expect(notes()).toEqual([limitText,'This download did not finish, so it did not count. You have 3 downloads remaining.']));
+    expect(outcome.mock.calls.map(call => call[1])).toEqual([old,SESSION]);
+  });
+  it('keeps that notice after the new download succeeds',async () => {
+    folder();stream.mockResolvedValue('ai-market-z');
+    outcome.mockImplementation(async (_order:string,session:string) => session === old ? limit : kept);
+    render(<WorkspaceDownload orderId="order-1" requestGrant={vi.fn(async () => bundle())}/>);
+    await act(async () => {});
+    storeOld();
+    click();await screen.findByText(/Saved 1 file/);
+    expect(notes()).toEqual([limitText]);
+    expect(screen.getByRole('link',{name:'Contact support'}).getAttribute('href')).toBe('/support');
+  });
+  it('shows no notice of a give-back it was not asked to act on',async () => {
+    folder();stream.mockResolvedValue('ai-market-z');
+    outcome.mockImplementation(async (_order:string,session:string) => session === old ? given : kept);
+    render(<WorkspaceDownload orderId="order-1" requestGrant={vi.fn(async () => bundle())}/>);
+    await act(async () => {});
+    storeOld();
+    click();await screen.findByText(/Saved 1 file/);
+    expect(notes()).toEqual([]);
+  });
+  it('says an earlier download is still being checked when the grant is refused while its report runs, and offers to try again',async () => {
+    vi.useFakeTimers({shouldAdvanceTime:true});
+    try {
+      folder();stream.mockResolvedValue('ai-market-z');
+      let land!:(value:WorkspaceOutcomeReport) => void;
+      outcome.mockImplementation((_order:string,session:string) => session === old ? new Promise<WorkspaceOutcomeReport>(done => { land=done; }) : Promise.resolve(kept));
+      const grant=vi.fn().mockRejectedValueOnce(Object.assign(new Error('403'),{isAxiosError:true,response:{status:403}})).mockResolvedValueOnce(bundle());
+      render(<WorkspaceDownload orderId="order-1" requestGrant={grant}/>);
+      await act(async () => {});
+      storeOld();
+      click();
+      await waitFor(() => expect(outcome).toHaveBeenCalledWith('order-1',old,'failed'));
+      expect(grant).not.toHaveBeenCalled();
+      await act(async () => { await vi.advanceTimersByTimeAsync(10000); });
+      expect((await screen.findByRole('alert')).textContent).toBe('An earlier download of this purchase is still being checked, so a new one could not start yet. Try again in a moment.');
+      expect(screen.queryByText(/does not currently include download access/)).toBeNull();
+      await act(async () => land(given));
+      fireEvent.click(screen.getByRole('button',{name:'Try again'}));
+      await screen.findByText(/Saved 1 file/);
+      expect(grant).toHaveBeenCalledTimes(2);
+      expect(screen.queryByRole('button',{name:'Try again'})).toBeNull();
+    } finally { vi.useRealTimers(); }
+  });
+});
+
 describe('request IDs',() => {
   it('uses a new request ID for the start after a failed session',async () => {
     folder();stream.mockRejectedValueOnce(new WorkspaceDownloadError('size_changed')).mockResolvedValueOnce('ai-market-z');

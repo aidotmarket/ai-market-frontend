@@ -30,7 +30,8 @@ export default function WorkspaceDownload({orderId,deliveryAccessState,requestGr
   const [busy,setBusy]=useState(false);
   const [message,setMessage]=useState('');
   const [error,setError]=useState('');
-  const [note,setNote]=useState<CountNote|null>(null);
+  const [notes,setNotes]=useState<CountNote[]>([]);
+  const [retry,setRetry]=useState(false);
   const attempt=useRef(0);
   const mounted=useRef(true);
   const controller=useRef<AbortController|null>(null);
@@ -52,15 +53,19 @@ export default function WorkspaceDownload({orderId,deliveryAccessState,requestGr
   // An earlier session of this order that never reported (closed tab) is reported now.
   useEffect(() => {
     void takeEarlierDownloadNotice(orderId).then(report => {
-      if (mounted.current && attempt.current === 0) setNote(countNote(report,'earlier'));
+      const earlier=countNote(report,'earlier');
+      if (mounted.current && attempt.current === 0) setNotes(earlier ? [earlier] : []);
     });
   },[orderId]);
   const download=async () => {
     if (working.current || !allowed) return;
     const picker=(window as PickerWindow).showDirectoryPicker;
-    working.current=true;setBusy(true);setError('');setNote(null);
+    working.current=true;setBusy(true);setError('');setNotes([]);setRetry(false);
     const mine=++attempt.current;
     let tracker:DownloadTracker|null=null;
+    // A notice of the step before the grant that the buyer must act on (contact support).
+    let earlierNote:CountNote|null=null;
+    let earlierRunning=false;
     setMessage(picker ? 'Choose a folder inside Downloads, or create one in the folder picker.' : 'Checking access to your purchase…');
     const operation=new AbortController();controller.current=operation;
     operation.signal.addEventListener('abort',revokePendingUrls,{once:true});
@@ -72,7 +77,12 @@ export default function WorkspaceDownload({orderId,deliveryAccessState,requestGr
       operation.signal.throwIfAborted();
       setMessage('Checking access to your purchase…');
       // Unsent reports of this order go first, so a failed download is given back before this one asks.
-      await Promise.race([takeEarlierDownloadNotice(orderId),new Promise(resolve => setTimeout(resolve,10000))]);
+      const step=await Promise.race([takeEarlierDownloadNotice(orderId).then(report => ({report})),
+        new Promise<null>(resolve => setTimeout(resolve,10000,null))]);
+      // Not answered in time: the notice stays for the next visit to the panel.
+      earlierRunning=step === null;
+      const earlier=step ? countNote(step.report,'earlier') : null;
+      if (earlier?.support) { earlierNote=earlier;if (mounted.current) setNotes([earlier]); }
       operation.signal.throwIfAborted();
       pendingStart.current ??= crypto.randomUUID();
       const bundle=validateWorkspaceDownload(await requestGrant(orderId,operation.signal,pendingStart.current));
@@ -130,7 +140,10 @@ export default function WorkspaceDownload({orderId,deliveryAccessState,requestGr
       }
     } catch (failure) {
       // Any end after the grant other than every file saved, cancel included, is a failure.
-      if (tracker) void tracker.finish('failed').then(result => { if (mounted.current && attempt.current === mine) setNote(countNote(result,'this')); });
+      if (tracker) void tracker.finish('failed').then(result => {
+        const own=countNote(result,'this');
+        if (mounted.current && attempt.current === mine) setNotes([earlierNote,own].filter((item):item is CountNote => item !== null));
+      });
       // A refused start (for example a returned session's request ID) never retries that ID.
       const refusedStart=!tracker && axios.isAxiosError(failure) && failure.response?.status === 409;
       if (refusedStart) pendingStart.current=null;
@@ -142,6 +155,10 @@ export default function WorkspaceDownload({orderId,deliveryAccessState,requestGr
         else if (failure instanceof WorkspaceDownloadError && failure.code === 'memory') setError('This file is too large for your browser to hold in memory. Use Chrome, Edge, or another browser that can save to a folder to download large files.');
         // The server closed that session after its failed report; the next press starts a new one.
         else if (startCode === 'DOWNLOAD_SESSION_RETURNED') setError('That download was closed because it did not finish. Start a new download.');
+        // The grant was asked while an earlier download's report was still on its way; once it lands, the next press may work.
+        else if (earlierRunning && axios.isAxiosError(failure) && failure.response?.status === 403) {
+          setError('An earlier download of this purchase is still being checked, so a new one could not start yet. Try again in a moment.');setRetry(true);
+        }
         else if (axios.isAxiosError(failure) && [403,404].includes(failure.response?.status ?? 0)) setError('This purchase does not currently include download access. Check your order details, or contact support for help.');
         else setError(`The download could not be completed. Any completed files remain in ${picker ? 'your selected folder' : 'your Downloads location'}. Check your purchase before trying again.`);
       }
@@ -168,6 +185,7 @@ export default function WorkspaceDownload({orderId,deliveryAccessState,requestGr
     {busy && <button type="button" onClick={() => controller.current?.abort()} className="rounded-lg border border-gray-300 px-4 py-2 text-sm">Cancel download</button>}</div>
     {message && <p role="status" className="break-all text-sm text-gray-700">{message}</p>}
     {error && <p role="alert" className="text-sm text-red-800">{error}</p>}
-    {note && <p role="status" data-download-count-note className="text-sm text-gray-900">{note.text}{note.support && <> <a href="/support" className="text-indigo-700 underline">Contact support</a></>}</p>}
+    {retry && !busy && <button type="button" onClick={download} className="rounded-lg border border-gray-300 px-4 py-2 text-sm">Try again</button>}
+    {notes.map(note => <p key={note.text} role="status" data-download-count-note className="text-sm text-gray-900">{note.text}{note.support && <> <a href="/support" className="text-indigo-700 underline">Contact support</a></>}</p>)}
   </section>;
 }

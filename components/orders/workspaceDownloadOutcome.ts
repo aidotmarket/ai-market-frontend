@@ -51,12 +51,14 @@ function sweep(orderId:string):string[] {
   });
 }
 
-// Sends the stored (or else failed) outcome. An unanswered report is kept for a few tries, then dropped.
+// Sends the stored (or else failed) outcome. A report is dropped after a few
+// tries the outcome route itself answered as busy (429 or 5xx). No answer, a
+// lapsed sign-in or another route's answer never counts: the server did not see it.
 async function send(value:StoredSession,report:Report):Promise<WorkspaceOutcomeReport> {
   let result:WorkspaceOutcomeReport;
   try { result=await report(value.order_id,value.session_id,value.outcome ?? 'failed'); } catch { result={state:'later'}; }
   if (!result || !['recorded','dropped','later'].includes(result.state)) result={state:'later'};
-  value.tries++;
+  if (result.state==='later' && result.busy===true) value.tries++;
   if (result.state!=='later' || value.tries>=MAX_TRIES || !writeSession(value)) removeSession(keyFor(value.order_id,value.session_id));
   return result;
 }
@@ -97,7 +99,7 @@ export async function trackWorkspaceDownload(orderId:string,sessionId:string,rep
 
 // A notice for the download panel about an earlier session of this order.
 const notices=new Map<string,WorkspaceOutcomeReport>();
-const reconciling=new Map<string,Promise<void>>();
+const reconciling=new Map<string,Promise<boolean>>();
 async function reconcileOne(key:string,report:Report):Promise<WorkspaceOutcomeReport|null> {
   const sessionId=readSession(key)?.session_id;
   if (!sessionId) return null;
@@ -119,16 +121,20 @@ async function reconcileOne(key:string,report:Report):Promise<WorkspaceOutcomeRe
     return current ? send(current,report) : null;
   }) as WorkspaceOutcomeReport|null;
 }
-// Reports earlier sessions of this order that never reported. Never rejects.
-export function reportUnfinishedWorkspaceDownloads(orderId:string,report:Report=reportWorkspaceDownloadOutcome):Promise<void> {
+// Reports earlier sessions of this order that never reported. Resolves true
+// when the server gave a download back, so access is worth reading again. Never rejects.
+export function reportUnfinishedWorkspaceDownloads(orderId:string,report:Report=reportWorkspaceDownloadOutcome):Promise<boolean> {
   const running=reconciling.get(orderId);
   if (running) return running;
   const work=(async () => {
+    let gaveBack=false;
     for (const key of sweep(orderId)) {
       const result=await reconcileOne(key,report).catch(() => null);
       if (result && result.state!=='later') notices.set(orderId,result);
+      if (result?.state==='recorded' && result.result.slot_returned===true) gaveBack=true;
     }
-  })().catch(() => undefined).finally(() => { reconciling.delete(orderId); });
+    return gaveBack;
+  })().catch(() => false).finally(() => { reconciling.delete(orderId); });
   reconciling.set(orderId,work);
   return work;
 }

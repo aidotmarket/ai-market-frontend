@@ -66,12 +66,12 @@ describe('reportWorkspaceDownloadOutcome',() => {
     expect(client.post.mock.calls[1]).toEqual(client.post.mock.calls[0]);
     expect(client.post.mock.calls[2]).toEqual(client.post.mock.calls[0]);
   });
-  it('keeps the report for later after three busy answers or a long wait',async () => {
+  it('keeps the report for later, marked busy, after three busy answers or a long wait',async () => {
     client.post.mockRejectedValue(refused(503,'busy'));
-    expect(await reportWorkspaceDownloadOutcome('o','s','failed',noWait)).toEqual({state:'later'});
+    expect(await reportWorkspaceDownloadOutcome('o','s','failed',noWait)).toEqual({state:'later',busy:true});
     expect(client.post).toHaveBeenCalledTimes(3);
     client.post.mockReset();client.post.mockRejectedValue(refused(429,'slow',{'retry-after':'120'}));
-    expect(await reportWorkspaceDownloadOutcome('o','s','failed',noWait)).toEqual({state:'later'});
+    expect(await reportWorkspaceDownloadOutcome('o','s','failed',noWait)).toEqual({state:'later',busy:true});
     expect(client.post).toHaveBeenCalledOnce();
   });
   it.each([
@@ -80,7 +80,8 @@ describe('reportWorkspaceDownloadOutcome',() => {
     ['a signed-out session',refused(401,'Token has expired')],
     ['a refused token refresh',refused(403,'CSRF check failed',{},'https://api.example/api/v1/auth/refresh')],
     ['a non-HTTP failure',new Error('boom')],
-  ])('keeps the report for later after %s',async (_name,error) => {
+    ['a busy answer from another route',refused(503,'busy',{},'https://api.example/api/v1/auth/refresh')],
+  ])('keeps the report for later, not marked busy, after %s',async (_name,error) => {
     client.post.mockRejectedValue(error);
     expect(await reportWorkspaceDownloadOutcome('o','s','failed',noWait)).toEqual({state:'later'});
     expect(client.post).toHaveBeenCalledOnce();

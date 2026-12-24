@@ -89,11 +89,12 @@ export interface WorkspaceOutcomeResult {
 }
 // recorded: the server holds an outcome for this session (ours or an earlier one).
 // dropped: a final refusal; do not send this report again.
-// later: no answer; keep the report and send it at the next visit.
+// later: no answer; keep the report and send it at the next visit. busy: the
+// outcome route itself answered 429 or 5xx (only such a try counts toward the limit).
 export type WorkspaceOutcomeReport=
   |{state:'recorded';result:WorkspaceOutcomeResult}
   |{state:'dropped';downloads_remaining:number|null}
-  |{state:'later'};
+  |{state:'later';busy?:true};
 const remainingCount=(value:unknown) => Number.isSafeInteger(value) && (value as number)>=0 ? value as number : null;
 export function workspaceOutcomeResult(value:unknown):WorkspaceOutcomeResult|null {
   const data=value as Record<string,unknown>|null;
@@ -128,7 +129,7 @@ export async function reportWorkspaceDownloadOutcome(orderId:string,sessionId:st
       // 429 and 503 are safe to repeat: the report is idempotent.
       if (status===429 || status>=500) {
         const delay=outcomeRetryDelay(headers?.['retry-after']);
-        if (attempt>=2 || delay===null) return {state:'later'};
+        if (attempt>=2 || delay===null) return {state:'later',busy:true};
         await wait(delay);continue;
       }
       // 401 may be a lapsed session: keep the report for a signed-in visit.

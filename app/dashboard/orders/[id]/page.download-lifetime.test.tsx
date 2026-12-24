@@ -85,7 +85,79 @@ afterEach(() => {
   cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); vi.restoreAllMocks(); localStorage.clear();
 });
 
-
+describe('a Workspace download whose tab closed before it reported', () => {
+  const session = '00000000-0000-4000-8000-0000000000aa';
+  const key = `aim.workspace-download.v1:A:${session}`;
+  const held = new Set<string>();
+  const store = () => localStorage.setItem(key, JSON.stringify({ order_id: 'A', session_id: session, outcome: null, started: Date.now() - 120000, tries: 0 }));
+  const given = { state: 'recorded', result: { outcome: 'failed', counted: false, slot_returned: true, downloads_remaining: 1, code: null } };
+  const partial = (id: string) => ({ id, buyer_id: 'buyer', seller_id: 'seller', listing_title: 'x', amount: 25,
+    status: 'partially_refunded', workspace_delivery: true, created_at: '2026-10-19', access_expired: false });
+  const access = (downloads_remaining: number) => ({ order_id: 'A', is_delivered: true, is_revoked: false, access_open: true, downloads_remaining });
+  beforeEach(() => {
+    held.clear(); store();
+    Object.defineProperty(navigator, 'locks', { configurable: true, value: {
+      request: async (name: string, _options: unknown, callback: (lock: unknown) => Promise<unknown>) => callback(held.has(name) ? null : { name }) } });
+  });
+  afterEach(() => { Reflect.deleteProperty(navigator, 'locks'); });
+  it('is reported as failed at the next visit to that order, before the download is activated', async () => {
+    downloads.outcome.mockResolvedValue(given);
+    render(<OrderDetailPage />);
+    await screen.findByRole('button', { name: 'Continue to download' });
+    await vi.waitFor(() => expect(downloads.outcome).toHaveBeenCalledExactlyOnceWith('A', session, 'failed'));
+    expect(localStorage.getItem(key)).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Continue to download' }));
+    expect(await screen.findByText('An earlier download did not finish, so it did not count. You have 1 download remaining.')).toBeTruthy();
+    expect(downloads.allocate).not.toHaveBeenCalled();
+  });
+  it('is given back for a partially refunded order with no downloads left, and the download section then appears', async () => {
+    calls.getOrder.mockImplementation(async (id: string) => partial(id));
+    calls.getOrderAccess.mockResolvedValueOnce(access(0)).mockResolvedValueOnce(access(1));
+    let land!: (value: unknown) => void;
+    downloads.outcome.mockImplementation(() => new Promise(done => { land = done; }));
+    render(<OrderDetailPage />);
+    await vi.waitFor(() => expect(downloads.outcome).toHaveBeenCalledExactlyOnceWith('A', session, 'failed'));
+    await vi.waitFor(() => expect(calls.getOrderAccess).toHaveBeenCalledTimes(1));
+    await act(async () => {});
+    expect(screen.queryByRole('button', { name: 'Continue to download' })).toBeNull();
+    await act(async () => land(given));
+    fireEvent.click(await screen.findByRole('button', { name: 'Continue to download' }));
+    expect(calls.getOrderAccess).toHaveBeenCalledTimes(2);
+    expect(localStorage.getItem(key)).toBeNull();
+    expect(await screen.findByText('An earlier download did not finish, so it did not count. You have 1 download remaining.')).toBeTruthy();
+  });
+  it('does not read access again when nothing was given back', async () => {
+    calls.getOrder.mockImplementation(async (id: string) => partial(id));
+    calls.getOrderAccess.mockResolvedValue(access(0));
+    downloads.outcome.mockResolvedValue({ state: 'later' });
+    render(<OrderDetailPage />);
+    await vi.waitFor(() => expect(downloads.outcome).toHaveBeenCalledOnce());
+    await act(async () => {});
+    expect(calls.getOrderAccess).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('button', { name: 'Continue to download' })).toBeNull();
+    expect(localStorage.getItem(key)).not.toBeNull();
+  });
+  it('is not reported while another tab still downloads it', async () => {
+    held.add(`aim-workspace-download:${session}`); downloads.outcome.mockResolvedValue(given);
+    render(<OrderDetailPage />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Continue to download' }));
+    await screen.findByRole('button', { name: 'Download files' });
+    await act(async () => {});
+    expect(downloads.outcome).not.toHaveBeenCalled();
+    expect(localStorage.getItem(key)).not.toBeNull();
+  });
+  it.each(['seller', 'expired'] as const)('is not reported on a visit by the %s view', async (variant) => {
+    downloads.outcome.mockResolvedValue(given);
+    if (variant === 'seller') state.seller = true;
+    else calls.getOrder.mockImplementation(async (id: string) => ({ id, buyer_id: 'buyer', seller_id: 'seller', listing_title: 'x', amount: 25,
+      status: 'fulfilled', workspace_delivery: true, created_at: '2026-10-19', access_expired: true }));
+    render(<OrderDetailPage />);
+    await screen.findByText(variant === 'seller' ? 'Downloads are available to the buyer of this order.' : 'Download window expired');
+    await act(async () => {});
+    expect(downloads.outcome).not.toHaveBeenCalled();
+    expect(localStorage.getItem(key)).not.toBeNull();
+  });
+});
 
 describe('Workspace transaction retirement before download activation', () => {
   for (const outcome of ['deferred Terms', 'success', 'error'] as const) {

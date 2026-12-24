@@ -63,7 +63,7 @@ describe('trackWorkspaceDownload',() => {
   it('keeps an unanswered report with its outcome, so the next visit sends that same outcome',async () => {
     const tracker=await outcome.trackWorkspaceDownload('order-1','s-1',vi.fn(later));
     expect(await tracker.finish('completed')).toEqual({state:'later'});
-    expect(read('order-1','s-1')).toMatchObject({outcome:'completed',tries:1});
+    expect(read('order-1','s-1')).toMatchObject({outcome:'completed',tries:0});
     const report=vi.fn(async () => completed);
     await outcome.reportUnfinishedWorkspaceDownloads('order-1',report);
     expect(report).toHaveBeenCalledExactlyOnceWith('order-1','s-1','completed');
@@ -89,7 +89,7 @@ describe('trackWorkspaceDownload',() => {
     const report=vi.fn(async () => failedBack);
     const tracker=await outcome.trackWorkspaceDownload('order-1','s-1',report);
     expect(await tracker.finish('failed')).toBe(failedBack);
-    await expect(outcome.reportUnfinishedWorkspaceDownloads('order-1',report)).resolves.toBeUndefined();
+    await expect(outcome.reportUnfinishedWorkspaceDownloads('order-1',report)).resolves.toBe(false);
     expect(report).toHaveBeenCalledOnce();
   });
   it('still reports when localStorage itself cannot be read',async () => {
@@ -97,7 +97,7 @@ describe('trackWorkspaceDownload',() => {
     const report=vi.fn(async () => failedBack);
     const tracker=await outcome.trackWorkspaceDownload('order-1','s-1',report);
     expect(await tracker.finish('failed')).toBe(failedBack);
-    await expect(outcome.reportUnfinishedWorkspaceDownloads('order-1',report)).resolves.toBeUndefined();
+    await expect(outcome.reportUnfinishedWorkspaceDownloads('order-1',report)).resolves.toBe(false);
   });
 });
 
@@ -143,10 +143,21 @@ describe('reportUnfinishedWorkspaceDownloads',() => {
     expect(report).toHaveBeenCalledExactlyOnceWith('order-1','s-1','failed');
     expect(read('order-1','s-1')).toBeNull();
   });
-  it('keeps a report with no answer for three tries, and forgets one after a final refusal',async () => {
+  it('keeps a report through any number of tries with no answer, and removes it only once one is answered',async () => {
+    stored('order-1','s-1',{outcome:'failed'});
+    const report=vi.fn(later);
+    for (let visit=0;visit<5;visit++) await outcome.reportUnfinishedWorkspaceDownloads('order-1',report);
+    expect(report).toHaveBeenCalledTimes(5);
+    expect(read('order-1','s-1')).toMatchObject({outcome:'failed',tries:0});
+    report.mockImplementation(async () => failedBack);
+    await expect(outcome.reportUnfinishedWorkspaceDownloads('order-1',report)).resolves.toBe(true);
+    expect(report).toHaveBeenLastCalledWith('order-1','s-1','failed');
+    expect(read('order-1','s-1')).toBeNull();
+  });
+  it('drops a report after three busy answers from the outcome route, and one after a final refusal at once',async () => {
     stored('order-1','s-1',{outcome:'failed'});stored('order-1','s-2',{outcome:'failed'});
-    const report=vi.fn(async (_order:string,session:string) => session === 's-1' ? {state:'later' as const} : {state:'dropped' as const,downloads_remaining:null});
-    await outcome.reportUnfinishedWorkspaceDownloads('order-1',report);
+    const report=vi.fn(async (_order:string,session:string):Promise<WorkspaceOutcomeReport> => session === 's-1' ? {state:'later',busy:true} : {state:'dropped',downloads_remaining:null});
+    await expect(outcome.reportUnfinishedWorkspaceDownloads('order-1',report)).resolves.toBe(false);
     expect(report).toHaveBeenCalledTimes(2);
     expect(read('order-1','s-1')).toMatchObject({tries:1});expect(read('order-1','s-2')).toBeNull();
     await outcome.reportUnfinishedWorkspaceDownloads('order-1',report);
@@ -154,6 +165,13 @@ describe('reportUnfinishedWorkspaceDownloads',() => {
     await outcome.reportUnfinishedWorkspaceDownloads('order-1',report);
     expect(read('order-1','s-1')).toBeNull();
     expect(report).toHaveBeenCalledTimes(4);
+  });
+  it('says whether a download was given back',async () => {
+    stored('order-1','s-1',{outcome:'completed'});
+    await expect(outcome.reportUnfinishedWorkspaceDownloads('order-1',vi.fn(async () => completed))).resolves.toBe(false);
+    await expect(outcome.reportUnfinishedWorkspaceDownloads('order-1',vi.fn(async () => failedBack))).resolves.toBe(false);
+    stored('order-1','s-2',{outcome:'failed'});
+    await expect(outcome.reportUnfinishedWorkspaceDownloads('order-1',vi.fn(async () => failedBack))).resolves.toBe(true);
   });
   it('leaves current records of other orders alone, and removes unreadable and month-old records of every order',async () => {
     stored('order-2','s-2',{outcome:'failed'});stored('order-10','s-3',{outcome:'failed'});
