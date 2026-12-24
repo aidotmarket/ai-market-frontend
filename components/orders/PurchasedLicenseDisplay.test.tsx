@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
-import {render,screen,cleanup,waitFor} from '@testing-library/react';
+import {render,screen,cleanup,waitFor,within} from '@testing-library/react';
 import {it,expect,vi,afterEach} from 'vitest';
 import wire from '@/tests/fixtures/s1922-backend-wire.json';
-import PurchasedLicenseDisplay from './PurchasedLicenseDisplay';
+import PurchasedLicenseDisplay,{ORIGINAL_SNAPSHOT_KEPT} from './PurchasedLicenseDisplay';
 import {AxiosError} from 'axios';
 const client=vi.hoisted(()=>({get:vi.fn()}));
 vi.mock('@/api/client',()=>({api:client}));
@@ -53,7 +53,10 @@ it.each(wire.purchased)('renders gated $retained_presentation.presentation.prese
  expect(screen.getByText(f.instrument_display!.license_label!)).toBeTruthy();
  expect(screen.getByText(f.instrument_display!.notice)).toBeTruthy();
  expect(screen.getByText(f.retained_presentation!.notice)).toBeTruthy();
- expect(screen.getByText(`Original snapshot digest: ${f.original_snapshot_hash}`)).toBeTruthy();
+ expect(screen.getByText(ORIGINAL_SNAPSHOT_KEPT)).toBeTruthy();
+ const technical=screen.getByText('Technical details').closest('details')!;
+ expect(technical.open).toBe(false);
+ expect(within(technical).getByText(f.original_snapshot_hash)).toBeTruthy();
  expect(view.container.querySelector('iframe')).toBeNull();
  expect(screen.queryByText('We could not load your purchased licence summary just now. Open the original licence record on this order for your terms.')).toBeNull();
 });

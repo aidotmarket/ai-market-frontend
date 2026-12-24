@@ -3,6 +3,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { authSessionIdentity, useAuthStore } from '@/store/auth';
 import Link from 'next/link';
+import TechnicalDetails from '@/components/TechnicalDetails';
 import { useParams } from 'next/navigation';
 import { confirmLicenseRecordDeletion, downloadLicenseRecordPdf, getLicenseRecord } from '@/api/licenseRecords';
 import { getOrder } from '@/api/orders';
@@ -31,11 +32,16 @@ function sellerPaymentStatus(order: BuyerOrderDetail): PaymentStatus | null {
   return order.status === 'created' ? { label: 'Payment pending' } : null;
 }
 
+// sha256 is the value stored with the licence acceptance for this order. This
+// page does not recompute it from the text, so the line claims no check.
+export const RECORDED_AT_ACCEPTANCE = 'This is the document recorded for this order when the licence was accepted.';
+
 function DocumentSection({ document, title }: { document: RecordDocument; title: string }) {
   return (
     <section className="rounded-lg border border-gray-200 p-4">
       <h2 className="font-semibold text-gray-900">{title}</h2>
-      <p className="mt-2 break-all font-mono text-xs text-gray-600">SHA-256: {document.sha256}</p>
+      <p className="mt-2 text-sm text-gray-700">{RECORDED_AT_ACCEPTANCE}</p>
+      <TechnicalDetails className="mt-2" items={[{ label: 'SHA-256', value: document.sha256 }]} />
       {document.text && <details className="mt-3"><summary className="cursor-pointer text-sm font-medium text-indigo-700">Read exact recorded text</summary><pre dir="auto" className="mt-3 max-h-96 overflow-auto whitespace-pre-wrap break-words [tab-size:4] text-xs leading-5 text-gray-800">{document.text}</pre></details>}
     </section>
   );

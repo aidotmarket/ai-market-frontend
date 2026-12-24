@@ -60,8 +60,8 @@ describe('mounted order detail through the real order adapter', () => {
     });
 
     render(<OrderDetailPage />);
-    await screen.findByRole('heading', { name: `Order #${navigation.id.slice(0, 8)}` });
-    expect.soft(screen.getByText('Listing').nextElementSibling?.textContent).toBe(title);
+    await screen.findByText(`Order #${navigation.id.slice(0, 8)}`);
+    expect.soft(screen.getByRole('heading', { level: 1 }).textContent).toBe(title);
     expect.soft(screen.getByText('Amount Paid').nextElementSibling?.textContent).toBe(price);
     expect.soft(screen.queryByText('$NaN')).toBeNull();
     expect(client.get.mock.calls.filter(([url]) => url === path)).toHaveLength(1);

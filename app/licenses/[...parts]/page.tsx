@@ -2,6 +2,7 @@ import type { Metadata } from 'next';
 import Link from 'next/link';
 import { notFound } from 'next/navigation';
 import PrePurchaseLicensor from '@/components/PrePurchaseLicensor';
+import TechnicalDetails from '@/components/TechnicalDetails';
 import {EVALUATION_ONLY_BUYER_SUMMARY, EVALUATION_ONLY_CUSTOM_ADDENDUM, EVALUATION_ONLY_CUSTOM_BUYER_SUMMARY} from '@/lib/evaluationOnlyLicenceCopy';
 import {AI_USE_MODE_EVALUATION_ONLY, LICENSE_HASHES_EVALUATION_ONLY, aiUseParams} from '@/lib/licenseStock';
 import {hashLicenseComponentBytes, sha256} from '@/lib/customLicenseVerification';
@@ -21,6 +22,9 @@ const hashPattern = /^[a-f0-9]{64}$/;
 const termsReference = 'ai.market marketplace terms';
 const FILE_HASH_EXPLANATION = 'This is the SHA-256 of the file you download. It is the value that shasum -a 256 gives for that file.';
 const RECORD_HASH_EXPLANATION = 'This is the value that ai.market stores when a buyer or seller accepts this licence. It also covers the licence version and options, so it is different from the file\'s value.';
+// The page computes the file value from the text it shows; it does not check a
+// copy on your computer, so the line only says how to check one.
+const CHECK_COPY_LINE = 'To check a copy you downloaded, compare it with the values under Technical details.';
 const stockPaths = new Set([
   'standard/1.1/ai-training',
   'standard/1.1/ai-evaluation-only',
@@ -136,7 +140,8 @@ export default async function LicencePage({ params }: Props) {
     return <main className="mx-auto max-w-3xl px-6 py-16">
       <h1 className="text-3xl font-bold text-gray-900">Seller&apos;s own licence</h1>
       <p className="mt-6 rounded-lg border border-amber-300 bg-amber-50 p-5 text-amber-950">{document.notice}</p>
-      <p className="mt-6 break-all text-sm text-gray-600">SHA-256: <code>{document.sha256}</code></p>
+      <p className="mt-6 text-sm text-gray-700">This notice is for one exact licence document.</p>
+      <TechnicalDetails className="mt-2" items={[{label: 'Licence SHA-256', value: document.sha256}]} />
       <p className="mt-4 text-sm text-gray-700">Read the full document from the listing, subject to its visibility and access rules.</p>
     </main>;
   }
@@ -156,17 +161,21 @@ export default async function LicencePage({ params }: Props) {
       <pre dir="auto" className="mt-4 whitespace-pre-wrap break-words [tab-size:4] font-sans leading-7 text-gray-700">{renderLicenceText(document)}</pre>
     </section>
     <a className="mt-8 inline-block text-indigo-700 underline" href={`${apiBase}/api/v1/licenses/${parts.join('/')}?download=1`}>Download exact document</a>
-    <dl className="mt-4 space-y-4 text-sm text-gray-600">
-      <div>
-        <dt className="font-medium text-gray-900">Downloaded file SHA-256</dt>
-        <dd className="break-all"><code>{fileSha256}</code></dd>
-        <dd>{FILE_HASH_EXPLANATION}</dd>
-      </div>
-      <div>
-        <dt className="font-medium text-gray-900">Licence record SHA-256</dt>
-        <dd className="break-all"><code>{document.sha256}</code></dd>
-        <dd>{RECORD_HASH_EXPLANATION}</dd>
-      </div>
-    </dl>
+    <p className="mt-4 text-sm text-gray-700">{CHECK_COPY_LINE}</p>
+    <details className="mt-2 text-sm text-gray-600">
+      <summary className="cursor-pointer font-medium text-gray-700">Technical details</summary>
+      <dl className="mt-2 space-y-4">
+        <div>
+          <dt className="font-medium text-gray-900">Downloaded file SHA-256</dt>
+          <dd className="break-all"><code>{fileSha256}</code></dd>
+          <dd>{FILE_HASH_EXPLANATION}</dd>
+        </div>
+        <div>
+          <dt className="font-medium text-gray-900">Licence record SHA-256</dt>
+          <dd className="break-all"><code>{document.sha256}</code></dd>
+          <dd>{RECORD_HASH_EXPLANATION}</dd>
+        </div>
+      </dl>
+    </details>
   </main>;
 }

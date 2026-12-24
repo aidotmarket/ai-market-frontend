@@ -5,6 +5,7 @@ import Link from 'next/link';
 import { getSellerActivity, getSellerCapability, retrySellerFailures, sellerAdmissionEnabled, type SellerActivity } from '@/api/pending-actions';
 import { PENDING_ACTION_CONTINUATION } from '@/lib/redirect';
 import SellerOperationReceipt from './SellerOperationReceipt';
+import TechnicalDetails from '@/components/TechnicalDetails';
 
 export default function SellerOperationActivity({ operationId, pendingId, token }: { operationId: string; pendingId: string; token: string }) {
   const [page, setPage] = useState<SellerActivity | null>(null);
@@ -98,7 +99,7 @@ export default function SellerOperationActivity({ operationId, pendingId, token 
         <p>{item.summary}</p>
         {item.error_code && <p>{item.error_code}</p>}
         {item.revision != null && <p>Revision {item.revision}</p>}
-        {item.listing_version_id && <p>Listing version {item.listing_version_id}</p>}
+        {item.listing_version_id && <TechnicalDetails items={[{ label: 'Listing version ID', value: item.listing_version_id }]} />}
         {item.status === 'failed' && <label><input type="checkbox" disabled={!enabled || busy || attempted} checked={selection.includes(item.target_id)} onChange={event => setSelection(selected => event.target.checked ? [...selected, item.target_id] : selected.filter(target => target !== item.target_id))} /> Select failed target {item.target_id}</label>}
       </li>)}</ol>
       {page.has_more && <button disabled={busy} onClick={() => setCursor(page.next_cursor || undefined)}>Next activity page</button>}

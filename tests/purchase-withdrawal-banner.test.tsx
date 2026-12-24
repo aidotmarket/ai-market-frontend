@@ -1,13 +1,14 @@
 // @vitest-environment jsdom
 import React, { useEffect } from 'react';
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { bytesToHex } from '@noble/hashes/utils.js';
 import { AxiosError } from 'axios';
 import wire from '@/tests/fixtures/s1922-backend-wire.json';
 import OrderDetailPage from '@/app/dashboard/orders/[id]/page';
-import PurchaseEvidence from '@/components/orders/PurchaseEvidence';
+import PurchaseEvidence, { PURCHASED_DESCRIPTION_CHECKED } from '@/components/orders/PurchaseEvidence';
+import { ORIGINAL_SNAPSHOT_KEPT } from '@/components/orders/PurchasedLicenseDisplay';
 import { DELIVERY_NOTICES, REDACTED_NOTICE, UNAVAILABLE_NOTICE, WITHDRAWN_NOTICE } from '@/lib/order-purchase-evidence';
 import type { BuyerOrderDetail } from '@/types';
 
@@ -123,7 +124,10 @@ describe('purchase notices and frozen evidence', () => {
     expect(await screen.findByText(f.instrument_display!.license_label!)).toBeTruthy();
     expect(screen.getByText(f.instrument_display!.notice)).toBeTruthy();
     expect(screen.getByText(f.retained_presentation!.notice)).toBeTruthy();
-    expect(screen.getByText(`Original snapshot digest: ${f.original_snapshot_hash}`)).toBeTruthy();
+    expect(screen.getByText(ORIGINAL_SNAPSHOT_KEPT)).toBeTruthy();
+    const snapshotValue = within(await screen.findByRole('region', { name: 'Order technical details' })).getByText(f.original_snapshot_hash);
+    expect(screen.getAllByText(f.original_snapshot_hash)).toEqual([snapshotValue]);
+    expect(snapshotValue.closest('details')?.open).toBe(false);
     expect(view.container.querySelector('iframe')).toBeNull();
     expect(screen.queryByText('Purchased licence display is unavailable. Your original licence record and purchase access remain available separately.')).toBeNull();
   });
@@ -157,7 +161,10 @@ describe('purchase notices and frozen evidence', () => {
     render(<OrderDetailPage />);
     expect(await screen.findByText(display.instrument_display!.license_label!)).toBeTruthy();
     expect(screen.getByText(display.instrument_display!.notice)).toBeTruthy();
-    expect(screen.getByText(`Original snapshot digest: ${display.original_snapshot_hash}`)).toBeTruthy();
+    expect(screen.getByText(ORIGINAL_SNAPSHOT_KEPT)).toBeTruthy();
+    const snapshotValue = within(await screen.findByRole('region', { name: 'Order technical details' })).getByText(display.original_snapshot_hash);
+    expect(screen.getAllByText(display.original_snapshot_hash)).toEqual([snapshotValue]);
+    expect(snapshotValue.closest('details')?.open).toBe(false);
     expect(screen.getAllByTitle('Listing description for the purchased version')).toHaveLength(1);
     expect(screen.queryByTitle('Original seller evidence for purchased version')).toBeNull();
     expect(screen.getAllByRole('link', { name: 'Original licence record' })).toHaveLength(1);
@@ -193,7 +200,7 @@ describe('delivery_access_state gates every delivery UI', () => {
       install({ ...base, workspace_delivery: workspace, delivery_access_state: state,
         listing_notice: state === 'restricted' || state === 'destroyed' ? DELIVERY_NOTICES[state] : null });
       render(<OrderDetailPage />);
-      await screen.findByRole('heading', { name: 'Order #order-1' });
+      await screen.findByText('Order #order-1');
       const allowed = state === 'within_order_terms';
       if (allowed) {
         expect(await screen.findByRole('button', { name: workspace ? 'Continue to download' : 'Download v1.csv' })).toBeTruthy();
@@ -278,5 +285,172 @@ describe('accepted document through the order', () => {
     await act(async () => finish(documentResponse('Private accepted text')));
     expect(signal.aborted).toBe(true);
     expect(screen.queryByText('Private accepted text')).toBeNull();
+  });
+});
+
+describe('order page reading order', () => {
+  const before = (first: Element, second: Element) =>
+    expect(first.compareDocumentPosition(second) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+  it('puts the summary, then the download, then actions, licence, description and technical details', async () => {
+    install({ ...base, workspace_delivery: false, listing_notice: null });
+    const view = render(<OrderDetailPage />);
+    const download = await screen.findByRole('button', { name: 'Download v1.csv' });
+    const description = await screen.findByTitle('Listing description for the purchased version');
+    const licence = await screen.findByText('Accepted document A (retired)');
+    const technical = await screen.findByRole('region', { name: 'Order technical details' });
+    const title = screen.getByRole('heading', { level: 1 });
+    expect(title.textContent).toBe('Purchased v1');
+    for (const label of ['Seller', 'Amount Paid', 'Purchase Date']) before(screen.getByText(label), download);
+    before(screen.getByText('Completed'), download);
+    before(title, download);
+    before(download, screen.getByRole('heading', { name: 'Actions' }));
+    before(screen.getByRole('button', { name: 'Report Issue' }), licence);
+    before(licence, description);
+    before(description, technical);
+    const sections = Array.from(view.container.querySelectorAll('[data-order-section]'), (node) => node.getAttribute('data-order-section'));
+    expect(sections).toEqual(['summary', 'download', 'actions', 'licence', 'description', 'technical']);
+  });
+
+  it.each(['restricted', 'destroyed', 'unavailable'] as const)('keeps a %s delivery notice prominent and first after the summary', async (state) => {
+    install({ ...base, workspace_delivery: false, delivery_access_state: state,
+      listing_notice: state === 'unavailable' ? null : DELIVERY_NOTICES[state] });
+    const view = render(<OrderDetailPage />);
+    const alert = (await screen.findByRole('heading', { name: 'Delivery unavailable' })).closest('[role="alert"]')!;
+    expect(alert).toBeTruthy();
+    expect(within(alert as HTMLElement).getByText(DELIVERY_NOTICES[state])).toBeTruthy();
+    expect(screen.getAllByText(DELIVERY_NOTICES[state])).toHaveLength(1);
+    expect(screen.getAllByRole('heading', { name: 'Delivery unavailable' })).toHaveLength(1);
+    const downloadArea = view.container.querySelector('[data-order-section="download"]')!;
+    expect(downloadArea.firstElementChild).toBe(alert);
+    before(screen.getByText('Amount Paid'), alert);
+    before(alert, screen.getByRole('heading', { name: 'Actions' }));
+    before(alert, await screen.findByText('Accepted document A (retired)'));
+    before(alert, await screen.findByTitle('Listing description for the purchased version'));
+    expect(screen.queryByRole('button', { name: /Continue to download|Download v1.csv/ })).toBeNull();
+  });
+
+  it('keeps the exact version and description values inside closed Technical details', async () => {
+    install({ ...base, listing_notice: null });
+    render(<OrderDetailPage />);
+    await screen.findByTitle('Listing description for the purchased version');
+    expect(screen.getByText(PURCHASED_DESCRIPTION_CHECKED)).toBeTruthy();
+    const technical = screen.getByRole('region', { name: 'Order technical details' });
+    const details = technical.querySelector('details')!;
+    expect(details.open).toBe(false);
+    expect(within(technical).getByText('Technical details').tagName).toBe('SUMMARY');
+    for (const value of [approved.render_hash, approved.listing_version_id]) {
+      expect(screen.getAllByText(value)).toEqual([within(details).getByText(value)]);
+    }
+    const visible = document.body.cloneNode(true) as HTMLElement;
+    visible.querySelectorAll('details').forEach((node) => node.remove());
+    expect(visible.textContent).not.toContain(approved.render_hash);
+    expect(visible.textContent).not.toMatch(/hash|digest|render/i);
+  });
+
+  it('keeps the unavailable warning and no technical values when the description does not match', async () => {
+    install({ ...base, listing_notice: null, purchased_presentation: { ...approved, render_hash: 'f'.repeat(64) } });
+    render(<OrderDetailPage />);
+    expect(await screen.findByText(UNAVAILABLE_NOTICE)).toBeTruthy();
+    expect(screen.queryByText(PURCHASED_DESCRIPTION_CHECKED)).toBeNull();
+    expect(screen.queryByTitle('Listing description for the purchased version')).toBeNull();
+    expect(screen.queryByText('f'.repeat(64))).toBeNull();
+    expect(screen.queryByRole('region', { name: 'Order technical details' })).toBeNull();
+  });
+
+  const licenceSection = (container: HTMLElement) => container.querySelector('[data-order-section="licence"]')!;
+
+  it('says a mismatched description once, as an alert under the summary and before Actions and the licence', async () => {
+    install({ ...base, workspace_delivery: false, listing_notice: null, purchased_presentation: { ...approved, render_hash: 'f'.repeat(64) } });
+    const view = render(<OrderDetailPage />);
+    await screen.findByRole('button', { name: 'Download v1.csv' });
+    await screen.findByText('Accepted document A (retired)');
+    const [notice] = screen.getAllByText(UNAVAILABLE_NOTICE);
+    expect(screen.getAllByText(UNAVAILABLE_NOTICE)).toHaveLength(1);
+    const alert = notice.closest('[data-notice="evidence-unavailable"]')!;
+    expect(alert.getAttribute('role')).toBe('status');
+    expect(alert.className).toContain('bg-red-50');
+    expect(alert.className).toContain('border-red-200');
+    expect(alert.closest('[data-order-section]')?.getAttribute('data-order-section')).toBe('notices');
+    before(screen.getByText('Amount Paid'), alert);
+    before(alert, screen.getByRole('button', { name: 'Download v1.csv' }));
+    before(alert, screen.getByRole('heading', { name: 'Actions' }));
+    before(alert, licenceSection(view.container));
+    const sections = Array.from(view.container.querySelectorAll('[data-order-section]'), (node) => node.getAttribute('data-order-section'));
+    expect(sections).toEqual(['summary', 'notices', 'download', 'actions', 'licence']);
+    expect(screen.queryByRole('region', { name: 'Purchased listing evidence' })).toBeNull();
+  });
+
+  it.each([
+    ['an unavailable record', { state: 'unavailable' as const, notice: UNAVAILABLE_NOTICE }, UNAVAILABLE_NOTICE],
+    ['an order with no entitlement', { state: 'unavailable' as const, notice: 'Listing description is unavailable for this order.' }, 'Listing description is unavailable for this order.'],
+    ['a response without a presentation', undefined, UNAVAILABLE_NOTICE],
+  ])('shows the notice for %s in amber, not in the red of a mismatch', async (_case, presentation, text) => {
+    install({ ...base, workspace_delivery: false, listing_notice: null, purchased_presentation: presentation });
+    render(<OrderDetailPage />);
+    await screen.findByText(text);
+    await screen.findByRole('button', { name: 'Download v1.csv' });
+    expect(screen.getAllByText(text)).toHaveLength(1);
+    const notice = screen.getByText(text).closest('[data-notice="evidence-unavailable"]')!;
+    expect(notice.getAttribute('role')).toBe('status');
+    expect(notice.closest('[data-order-section]')?.getAttribute('data-order-section')).toBe('notices');
+    expect(notice.className).toContain('bg-amber-50');
+    expect(notice.className).not.toContain('bg-red-50');
+    expect(notice.className).not.toContain('border-red-200');
+  });
+
+  it.each([['buyer-1', WITHDRAWN_NOTICE], ['seller-1', 'Withdrawn']])('says the withdrawn listing once under the summary for %s, before Actions and the licence', async (user, text) => {
+    ports.userId = user;
+    install({ ...base, workspace_delivery: false });
+    const view = render(<OrderDetailPage />);
+    await screen.findByTitle('Listing description for the purchased version');
+    await screen.findByText('Accepted document A (retired)');
+    expect(screen.getAllByText(text)).toHaveLength(1);
+    expect(screen.queryByText(user === 'buyer-1' ? 'Withdrawn' : WITHDRAWN_NOTICE)).toBeNull();
+    const notice = screen.getByText(text);
+    expect(notice.getAttribute('role')).toBe('status');
+    expect(notice.className).toContain('bg-amber-50');
+    expect(notice.closest('[data-order-section]')?.getAttribute('data-order-section')).toBe('notices');
+    before(screen.getByText('Amount Paid'), notice);
+    const downloadArea = view.container.querySelector('[data-order-section="download"]');
+    if (downloadArea) before(notice, downloadArea);
+    before(notice, screen.getByRole('heading', { name: 'Actions' }));
+    before(notice, licenceSection(view.container));
+    const description = view.container.querySelector('[data-order-section="description"]')!;
+    expect(description.textContent).not.toContain(text);
+  });
+
+  it('keeps the withdrawn notice and the unavailable alert together and once when both apply', async () => {
+    install({ ...base, purchased_presentation: { ...approved, render_hash: 'f'.repeat(64) } });
+    const view = render(<OrderDetailPage />);
+    await screen.findByText('Accepted document A (retired)');
+    expect(screen.getAllByText(WITHDRAWN_NOTICE)).toHaveLength(1);
+    expect(screen.getAllByText(UNAVAILABLE_NOTICE)).toHaveLength(1);
+    const notices = view.container.querySelector('[data-order-section="notices"]')!;
+    expect(within(notices as HTMLElement).getByText(WITHDRAWN_NOTICE)).toBeTruthy();
+    expect(within(notices as HTMLElement).getByText(UNAVAILABLE_NOTICE)).toBeTruthy();
+    expect(view.container.querySelector('[data-order-section="description"]')).toBeNull();
+  });
+
+  it('makes Actions an h2 after the h1 with no skipped level', async () => {
+    ports.userId = 'seller-1';
+    install({ ...base, status: 'created', listing_notice: null });
+    const view = render(<OrderDetailPage />);
+    await screen.findByText('Accepted document A (retired)');
+    expect(screen.getByRole('heading', { name: 'Actions' }).tagName).toBe('H2');
+    const levels = Array.from(view.container.querySelectorAll('h1, h2, h3, h4, h5, h6'), (node) => Number(node.tagName[1]));
+    expect(levels[0]).toBe(1);
+    levels.forEach((level, index) => { if (index > 0) expect(level).toBeLessThanOrEqual(levels[index - 1] + 1); });
+  });
+
+  it('renders no download area when there is nothing to download or say there', async () => {
+    ports.userId = 'seller-1';
+    install({ ...base, status: 'created', listing_notice: null });
+    const view = render(<OrderDetailPage />);
+    await screen.findByText('Accepted document A (retired)');
+    expect(view.container.querySelector('[data-order-section="download"]')).toBeNull();
+    expect(view.container.querySelector('[data-order-section="notices"]')).toBeNull();
+    const sections = Array.from(view.container.querySelectorAll('[data-order-section]'), (node) => node.getAttribute('data-order-section'));
+    expect(sections).toEqual(['summary', 'actions', 'licence', 'description', 'technical']);
   });
 });

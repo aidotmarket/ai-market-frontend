@@ -3,6 +3,7 @@
 import axios from 'axios';
 import {customerRefusal} from '@/lib/customerMessages';
 import {useEffect, useId, useRef, useState, useSyncExternalStore} from 'react';
+import TechnicalDetails from '@/components/TechnicalDetails';
 import BackendListingHtml from '@/components/BackendListingHtml';
 import {discardDocumentDraft, publishDocument, readListingDocuments, saveDocumentDraft, withdrawDocument} from '@/api/listingDocuments';
 import {hashDataSheet} from '@/lib/listingDocumentPdf';
@@ -171,10 +172,10 @@ function DocumentEditor({kind, state, listingId, available, busy, run, previewed
             }
           }}/>
         </label>
-        <p className="text-xs text-gray-500">The file stays in your browser. We check its PDF header, size (up to 10 MB) and SHA-256; we never upload it.</p>
+        <p className="text-xs text-gray-500">The file stays in your browser and we never upload it. We check that it is a PDF of up to 10 MB and record a reference buyers can use to check their copy.</p>
         {hashing && <p role="status">Checking PDF locally…</p>}
         {fileError && <p role="alert" className="text-sm text-red-800">{fileError}</p>}
-        {pdf && <div className="break-words text-xs text-gray-600"><p>{pdf.pdf_filename} · {pdf.pdf_size_bytes.toLocaleString()} bytes</p><p>SHA-256: {pdf.pdf_sha256}</p></div>}
+        {pdf && <div className="break-words text-xs text-gray-600"><p>{pdf.pdf_filename} · {pdf.pdf_size_bytes.toLocaleString()} bytes</p><TechnicalDetails items={[{label: 'SHA-256 of the chosen file', value: pdf.pdf_sha256}]}/></div>}
         <label htmlFor={`${uid}-url`} className="block text-sm font-medium">Public PDF address
           <input id={`${uid}-url`} type="url" className={fieldClass} aria-describedby={`${uid}-url-help`} value={url} onChange={event => {setUrl(event.target.value); invalidatePreview();}}/>
         </label>
@@ -188,7 +189,7 @@ function DocumentEditor({kind, state, listingId, available, busy, run, previewed
     {previewed && state.draft && available && <div aria-label={`${label} publication preview`} className="space-y-3 rounded-lg border border-indigo-200 p-4">
       <h4 className="font-semibold">{state.draft.title}</h4>
       {technical ? <BackendListingHtml description={state.draft.body_markdown ?? ''} descriptionHtml={state.draft.body_html}/> :
-        <div className="break-words text-sm"><p>{state.draft.pdf_filename} · {state.draft.pdf_size_bytes?.toLocaleString()} bytes</p><p>SHA-256: {state.draft.pdf_sha256}</p><p>{state.draft.pdf_url}</p><p>Hosted by the seller, not ai.market.</p></div>}
+        <div className="break-words text-sm"><p>{state.draft.pdf_filename} · {state.draft.pdf_size_bytes?.toLocaleString()} bytes</p><details><summary className="cursor-pointer font-medium">Check this file</summary><p className="mt-2 break-all">SHA-256: {state.draft.pdf_sha256}</p></details><p>{state.draft.pdf_url}</p><p>Hosted by the seller, not ai.market.</p></div>}
       <button type="button" disabled={disabled || (technical && !state.draft.body_markdown?.trim())} className={buttonClass} onClick={() => void run(signal => publishDocument(listingId, kind, state.draft!.revision, state.draft!.render_hash, signal))}>Publish {technical ? 'technical document' : 'data sheet'}</button>
     </div>}
     <div className="flex flex-wrap gap-2">

@@ -5,7 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import fixture from '@/tests/fixtures/s1735_license_record.json';
 import { useAuthStore } from '@/store/auth';
 import type { LicenseRecord, User } from '@/types';
-import LicenseRecordView from './LicenseRecordView';
+import LicenseRecordView, { RECORDED_AT_ACCEPTANCE } from './LicenseRecordView';
 
 const mocks = vi.hoisted(() => ({ id: 'order-a', getLicenseRecord: vi.fn(), downloadLicenseRecordPdf: vi.fn(), confirmLicenseRecordDeletion: vi.fn() }));
 vi.mock('@/api/licenseRecords', () => mocks);
@@ -183,6 +183,6 @@ it.each(['seller', 'active', 'confirmed'] as const)('preserves %s eligibility an
   if (mode === 'confirmed') value.lifecycle_events.push({ event_type: 'deletion_confirmed', occurred_at: ack.occurred_at, actor_type: 'buyer', reason: null, metadata: null, deletion_due_at: null });
   mocks.getLicenseRecord.mockResolvedValue(value); render(<LicenseRecordView party={mode === 'seller' ? 'seller' : 'buyer'} />); await screen.findByText('normal');
   expect(screen.queryByRole('button', { name: 'Confirm deletion' })).toBeNull(); expect(pdf()).toBeTruthy();
-  expect(screen.getByText(`SHA-256: ${fixture.license.sha256}`)).toBeTruthy(); expect(document.querySelector('pre')!.textContent).toBe(fixture.license.text);
+  expect(screen.getAllByText(RECORDED_AT_ACCEPTANCE).length).toBeGreaterThan(0); expect(screen.getByText(fixture.license.sha256).closest('details')?.open).toBe(false); expect(document.querySelector('pre')!.textContent).toBe(fixture.license.text);
   expect(screen.getByText(fixture.identity_notice)).toBeTruthy();
 });
