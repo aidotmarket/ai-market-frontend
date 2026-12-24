@@ -17,6 +17,7 @@ const afterDispatch = (error: unknown) => (_o: string, _r: ProblemReport, _id: s
 const THANKS = 'Thanks — we’ve got it. Your ticket number is T-2026-000123.';
 const REPLY = 'If the picture matters, reply to your ticket and describe what it shows.';
 const WRITE = 'If the picture matters, describe what it shows when you write to us.';
+const PROBLEM_UNKNOWN = 'We could not confirm that your report arrived. Press Send again. It will not be filed twice. If this keeps happening, write to support@ai.market.';
 
 let created: string[];
 let revoked: string[];
@@ -75,7 +76,7 @@ describe('screenshot field (setting on)', () => {
     expect(input.required).toBe(false);
     expect(input.accept).toBe('image/png,image/jpeg,image/webp');
     const described = input.getAttribute('aria-describedby')!.split(' ').map(id => document.getElementById(id)!.textContent);
-    expect(described).toEqual(['One PNG, JPEG or WebP image, up to 5 MiB.',
+    expect(described).toEqual(['One PNG, JPEG or WebP image, up to 5 MB.',
       'Please hide card numbers and passwords. Privacy Notice (opens in a new tab)', '']);
     const link = screen.getByRole('link', { name: 'Privacy Notice (opens in a new tab)' });
     expect(link.getAttribute('href')).toBe('/legal/privacy#support-screenshots');
@@ -107,7 +108,7 @@ describe('screenshot field (setting on)', () => {
   });
 
   it.each([
-    ['larger than 5 MiB', () => png(5 * MiB + 1), 'This file is larger than 5 MiB. Choose a smaller screenshot.'],
+    ['larger than 5 MiB', () => png(5 * MiB + 1), 'This file is larger than 5 MB. Choose a smaller screenshot.'],
     ['empty', () => new File([], 'a.png', { type: 'image/png' }), 'This file is empty. Choose a different file.'],
     ['a GIF', () => new File([new Uint8Array([0x47, 0x49, 0x46, 0x38])], 'a.gif', { type: 'image/gif' }), 'This file is not a PNG, JPEG or WebP image. Choose a different file.'],
     ['a GIF named .png', () => new File([new Uint8Array([0x47, 0x49, 0x46, 0x38])], 'a.png', { type: 'image/png' }), 'This file is not a PNG, JPEG or WebP image. Choose a different file.'],
@@ -141,7 +142,7 @@ describe('screenshot field (setting on)', () => {
     await choose(png(5 * MiB + 1));
     await choose(png());
     expect(fileInput().getAttribute('aria-invalid')).toBeNull();
-    expect(screen.queryByText(/larger than 5 MiB/)).toBeNull();
+    expect(screen.queryByText(/larger than 5 MB/)).toBeNull();
   });
 
   it('sends the chosen file with the text and a fresh request ID, then releases the preview', async () => {
@@ -177,15 +178,15 @@ describe('answer when the screenshot was not added (the report is filed in every
   const lines: Record<ScreenshotReason, string> = {
     unavailable: 'Your screenshot was not added because screenshots cannot be added right now.',
     account_not_ready: 'Your screenshot was not added because your account is not fully set up yet, so you would not be able to see or delete it.',
-    too_large: 'Your screenshot was not added because it was still larger than 5 MiB after we tried to make it smaller.',
+    too_large: 'Your screenshot was not added because it was still larger than 5 MB after we tried to make it smaller.',
     unsupported_type: 'Your screenshot was not added because it is not a PNG, JPEG or WebP image.',
     too_many_pixels: 'Your screenshot was not added because the image is too big. It can be at most 8,000 pixels wide or high and 16 million pixels in total.',
     animated: 'Your screenshot was not added because it is an animated image. Only still images can be added.',
     unreadable: 'Your screenshot was not added because the file seems to be damaged or incomplete.',
     busy: 'Your screenshot was not added because we were too busy to process it at that moment.',
     timeout: 'Your screenshot was not added because it took too long to process.',
-    storage_unavailable: 'Your screenshot was not added because our file storage was not available at that moment.',
-    already_received: 'Your screenshot was not added because an earlier attempt to send this report already included a screenshot that could not be saved.',
+    storage_unavailable: 'Your screenshot was not added because we could not save it at that moment.',
+    already_received: 'An earlier attempt to send this report already included a screenshot. We could not confirm whether it was added.',
     request_closed: 'Your screenshot was not added because this request is already closed.',
     too_many_attempts: 'Your screenshot was not added because too many screenshots were tried in the last hour.',
   };
@@ -198,8 +199,9 @@ describe('answer when the screenshot was not added (the report is filed in every
     send();
     await settle();
     const status = screen.getByRole('status');
-    expect(Array.from(status.querySelectorAll('p')).map(p => p.textContent)).toEqual([THANKS, lines[reason], REPLY]);
-    expect(status.textContent).not.toMatch(/not sent|failed|error/i);
+    expect(Array.from(status.querySelectorAll('p')).map(p => p.textContent)).toEqual([THANKS, lines[reason],
+      reason === 'request_closed' ? 'If the picture matters, you can still reply to your ticket and describe what it shows.' : REPLY]);
+    expect(status.textContent).not.toMatch(/not sent|failed|error|could not be saved/i);
     expect(document.activeElement).toBe(status.firstElementChild);
   });
 
@@ -234,7 +236,7 @@ describe('answer when the screenshot was not added (the report is filed in every
 
 describe('nothing filed: 413 and 422 keep the text and the file', () => {
   it.each([
-    [413, 'Your report was not sent because the request is larger than 6 MiB.', 'Your report was not sent because it was larger than 6 MiB. Choose a smaller screenshot (up to 5 MiB) or remove it, then press Send again.'],
+    [413, 'Your report was not sent because the request is larger than 6 MiB.', 'Your report was not sent because it was larger than 6 MB. Choose a smaller screenshot (up to 5 MB) or remove it, then press Send again.'],
     [422, 'Unexpected or repeated form field', 'Your report was not sent because something in it was not accepted. Check the text, or remove the screenshot, then press Send again.'],
   ])('%i: says it was not sent and keeps text, choice and file', async (status, detail, text) => {
     const post = vi.fn().mockImplementationOnce(afterDispatch(failure(status, detail))).mockResolvedValueOnce({ ...base(), screenshot: { status: 'attached' } });
@@ -261,6 +263,18 @@ describe('nothing filed: 413 and 422 keep the text and the file', () => {
     send();
     await settle();
     expect(statusText()).toBe('Your report was not sent because something in it was not accepted. Check the text, then press Send again.');
+  });
+
+  it('a 413 without a file keeps the sentence of #568, with the setting off or on', async () => {
+    for (const flag of ['', 'true']) {
+      vi.stubEnv(FLAG, flag);
+      render(<OrderProblemReport orderId="order-1" send={vi.fn(afterDispatch(failure(413, 'x')))} />);
+      fill();
+      send();
+      await settle();
+      expect(statusText()).toBe('Your report was not sent. Press Send again, or write to support@ai.market.');
+      cleanup();
+    }
   });
 });
 
@@ -381,12 +395,233 @@ describe('after signing in again', () => {
     view.unmount();
     const post = vi.fn().mockResolvedValue(base());
     render(<OrderProblemReport orderId="order-1" userId="user-1" send={post} />);
-    expect(screen.getByText('Your screenshot was not kept, so choose it again if you want to add it.')).toBeTruthy();
+    // Not beside the locked field, and the server may have the first picture.
+    expect(screen.queryByText(/was not kept/)).toBeNull();
+    expect(fileInput().getAttribute('aria-describedby')).not.toContain('shot-lost');
     send();
     await settle();
     expect(post.mock.calls[0]).toHaveLength(4);
     expect(post.mock.calls[0][2]).toBe(first.mock.calls[0][2]);
     await waitFor(() => expect(statusText()).toBe(THANKS));
     expect(within(screen.getByRole('region', { name: 'Report a problem' })).queryByText(/screenshot/)).toBeNull();
+  });
+});
+
+describe('after an unknown outcome the screenshot is part of the report', () => {
+  const lost = () => Object.assign(new Error('timeout of 60000ms exceeded'), { code: 'ECONNABORTED' });
+  const UNKNOWN_WITH_SHOT = 'We could not confirm that your report arrived. Press Send again. It will not be filed twice. If this keeps happening, send it without the screenshot. If that does not help, write to support@ai.market.';
+  const NOTE = 'Your first report may already have arrived, so if you send a changed one we may get both. '
+    + 'A screenshot sent with your first report may already be with us, and it cannot be replaced here. '
+    + 'Choosing a screenshot now, or removing one, also counts as a change.';
+  // The server keeps the first image under a request ID and answers "attached"
+  // for it on a retry, whatever file the retry carries.
+  function server() {
+    const first = new Map<string, Blob | undefined>();
+    return vi.fn((_o: string, _r: ProblemReport, id: string, onDispatch?: () => void, file?: Blob) => {
+      onDispatch?.();
+      if (!first.has(id)) { first.set(id, file); return Promise.reject(lost()); }
+      const kept = first.get(id);
+      return Promise.resolve(kept ? { ...base(), screenshot: { status: 'attached' as const } } : file ? notAttached('already_received') : base());
+    });
+  }
+  async function unknownWith(file: File, post: Mock) {
+    render(<OrderProblemReport orderId="order-1" userId="user-1" send={post} />);
+    fill();
+    await choose(file);
+    send();
+    await settle();
+    expect(statusText()).toBe(UNKNOWN_WITH_SHOT);
+  }
+  const change = () => fireEvent.click(screen.getByRole('button', { name: 'Change my report' }));
+
+  it('change, swap: a new request ID, and the note says the first screenshot may already be with us', async () => {
+    const post = server();
+    const a = png();
+    await unknownWith(a, post);
+    change();
+    expect(screen.getByText(NOTE)).toBeTruthy();
+    const b = png(4096, 'b.png');
+    await choose(b);
+    send();
+    await settle();
+    expect(post).toHaveBeenCalledTimes(2);
+    expect(post.mock.calls[1][2]).toMatch(UUID_V4);
+    expect(post.mock.calls[1][2]).not.toBe(post.mock.calls[0][2]);
+    expect(post.mock.calls[1][4]).toBe(b);
+    // The new ID was unknown to the server, so this answer is "unknown" again, not "added" for A.
+    expect(statusText()).toBe(UNKNOWN_WITH_SHOT);
+    expect(statusText()).not.toContain('Your screenshot was added.');
+  });
+
+  it('change, remove: a new request ID and the JSON request', async () => {
+    const post = vi.fn().mockImplementationOnce(afterDispatch(lost())).mockResolvedValueOnce(base());
+    await unknownWith(png(), post);
+    change();
+    fireEvent.click(screen.getByRole('button', { name: 'Remove screenshot' }));
+    send();
+    await settle();
+    expect(post.mock.calls[1]).toHaveLength(4);
+    expect(post.mock.calls[1][2]).not.toBe(post.mock.calls[0][2]);
+    expect(statusText()).toBe(THANKS);
+  });
+
+  it('change, then send it unchanged: the same request ID and the same file', async () => {
+    const post = server();
+    const a = png();
+    await unknownWith(a, post);
+    change();
+    send();
+    await settle();
+    expect(post.mock.calls[1][2]).toBe(post.mock.calls[0][2]);
+    expect(post.mock.calls[1][4]).toBe(a);
+    expect(statusText()).toBe(THANKS + 'Your screenshot was added.');
+  });
+
+  it('a swap under the old request ID never happens, so "Your screenshot was added." is never said for a swapped file', async () => {
+    const post = server();
+    await unknownWith(png(), post);
+    change();
+    for (let i = 0; i < 3; i++) {
+      await choose(png(1000 + i, 'n' + i + '.png'));
+      send();
+      await settle();
+      if (screen.queryByRole('button', { name: 'Change my report' })) change();
+    }
+    const seen = new Map<string, unknown>();
+    for (const call of post.mock.calls) {
+      if (seen.has(call[2])) expect(call[4]).toBe(seen.get(call[2]));
+      seen.set(call[2], call[4]);
+    }
+    expect(statusText()).not.toContain('Your screenshot was added.');
+  });
+
+  it('reload, then choose a file: counts as changed, as the page cannot tell it is the same file', async () => {
+    const first = vi.fn(afterDispatch(lost()));
+    const view = render(<OrderProblemReport orderId="order-1" userId="user-1" send={first} />);
+    fill();
+    await choose(png());
+    send();
+    await settle();
+    view.unmount();
+    const post = vi.fn().mockResolvedValue({ ...base(), screenshot: { status: 'attached' } });
+    render(<OrderProblemReport orderId="order-1" userId="user-1" send={post} />);
+    expect(screen.queryByText(/was not kept/)).toBeNull();
+    change();
+    expect(screen.getByText(NOTE)).toBeTruthy();
+    expect(screen.queryByText(/was not kept/)).toBeNull();
+    const again = png();
+    await choose(again);
+    send();
+    await settle();
+    expect(post.mock.calls[0][2]).not.toBe(first.mock.calls[0][2]);
+    expect(post.mock.calls[0][4]).toBe(again);
+  });
+
+  it('reload, change, send without a file: the same request ID', async () => {
+    const first = vi.fn(afterDispatch(lost()));
+    const view = render(<OrderProblemReport orderId="order-1" userId="user-1" send={first} />);
+    fill();
+    await choose(png());
+    send();
+    await settle();
+    view.unmount();
+    const post = vi.fn().mockResolvedValue(base());
+    render(<OrderProblemReport orderId="order-1" userId="user-1" send={post} />);
+    change();
+    send();
+    await settle();
+    expect(post.mock.calls[0]).toHaveLength(4);
+    expect(post.mock.calls[0][2]).toBe(first.mock.calls[0][2]);
+  });
+
+  it('without a screenshot in the first attempt the note does not claim one, but adding one is a change', async () => {
+    const post = vi.fn().mockImplementationOnce(afterDispatch(lost())).mockResolvedValueOnce(base());
+    render(<OrderProblemReport orderId="order-1" send={post} />);
+    fill();
+    send();
+    await settle();
+    expect(statusText()).toBe(PROBLEM_UNKNOWN);
+    change();
+    expect(screen.getByText('Your first report may already have arrived, so if you send a changed one we may get both. '
+      + 'Choosing a screenshot now, or removing one, also counts as a change.')).toBeTruthy();
+    await choose(png());
+    send();
+    await settle();
+    expect(post.mock.calls[1][2]).not.toBe(post.mock.calls[0][2]);
+  });
+
+  it('when nothing was filed (a known outcome), swapping keeps the request ID as before', async () => {
+    const post = vi.fn().mockImplementationOnce(afterDispatch(failure(413, 'x'))).mockResolvedValueOnce(base());
+    render(<OrderProblemReport orderId="order-1" send={post} />);
+    fill();
+    await choose(png(5 * MiB));
+    send();
+    await settle();
+    await choose(png());
+    send();
+    await settle();
+    expect(post.mock.calls[1][2]).toBe(post.mock.calls[0][2]);
+  });
+
+  it('a 422 after an unknown attempt does not say "not sent" and keeps it unconfirmed', async () => {
+    const post = vi.fn().mockImplementationOnce(afterDispatch(lost())).mockImplementationOnce(afterDispatch(failure(422, 'Unexpected or repeated form field')));
+    await unknownWith(png(), post);
+    send();
+    await settle();
+    expect(statusText()).toBe('This attempt was not accepted, but your earlier attempt may still have arrived. To send your report without the screenshot, choose "Change my report" and remove it.');
+    expect(screen.getByRole('button', { name: 'Send again' })).toBeTruthy();
+    expect(JSON.parse(draftText()!).pending).toMatchObject({ unknown: true, withShot: true });
+  });
+
+  it('a 422 after an unknown attempt without a file says the same without the screenshot part', async () => {
+    const post = vi.fn().mockImplementationOnce(afterDispatch(lost())).mockImplementationOnce(afterDispatch(failure(422, 'x')));
+    render(<OrderProblemReport orderId="order-1" send={post} />);
+    fill();
+    send();
+    await settle();
+    send();
+    await settle();
+    expect(statusText()).toBe('This attempt was not accepted, but your earlier attempt may still have arrived. Press Send again, or choose "Change my report" if you want to change it.');
+    expect(screen.getByRole('button', { name: 'Send again' })).toBeTruthy();
+  });
+});
+
+describe('Send while the file is still being checked', () => {
+  it('waits for the check and sends the file', async () => {
+    const post = vi.fn().mockResolvedValue({ ...base(), screenshot: { status: 'attached' } });
+    render(<OrderProblemReport orderId="order-1" send={post} />);
+    fill();
+    const file = png();
+    fireEvent.change(fileInput(), { target: { files: [file] } });
+    send();
+    await settle();
+    await waitFor(() => expect(post).toHaveBeenCalledOnce());
+    expect(post.mock.calls[0][4]).toBe(file);
+  });
+
+  it('sends nothing when the file is refused, and says why', async () => {
+    const post = vi.fn().mockResolvedValue(base());
+    render(<OrderProblemReport orderId="order-1" send={post} />);
+    fill();
+    fireEvent.change(fileInput(), { target: { files: [new File([new Uint8Array([0x47, 0x49, 0x46, 0x38])], 'a.png', { type: 'image/png' })] } });
+    send();
+    await settle();
+    await settle();
+    expect(post).not.toHaveBeenCalled();
+    expect(screen.getByText('This file is not a PNG, JPEG or WebP image. Choose a different file.')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Send' })).toBeTruthy();
+  });
+
+  it('accepts a real PNG whose browser type is empty', async () => {
+    const post = vi.fn().mockResolvedValue({ ...base(), screenshot: { status: 'attached' } });
+    render(<OrderProblemReport orderId="order-1" send={post} />);
+    fill();
+    const bytes = new Uint8Array(64); bytes.set(PNG);
+    const file = new File([bytes], 'shot', { type: '' });
+    await choose(file);
+    expect(fileInput().getAttribute('aria-invalid')).toBeNull();
+    send();
+    await settle();
+    expect(post.mock.calls[0][4]).toBe(file);
   });
 });

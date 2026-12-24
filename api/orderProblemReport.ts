@@ -35,7 +35,7 @@ export const SCREENSHOT_TYPES = ['image/png', 'image/jpeg', 'image/webp'] as con
 export type ScreenshotProblem = 'empty' | 'too_large' | 'wrong_type';
 export const SCREENSHOT_PROBLEM_TEXT: Record<ScreenshotProblem, string> = {
   empty: 'This file is empty. Choose a different file.',
-  too_large: 'This file is larger than 5 MiB. Choose a smaller screenshot.',
+  too_large: 'This file is larger than 5 MB. Choose a smaller screenshot.',
   wrong_type: 'This file is not a PNG, JPEG or WebP image. Choose a different file.',
 };
 
@@ -48,12 +48,12 @@ function imageKind(head: Uint8Array): typeof SCREENSHOT_TYPES[number] | null {
   return null;
 }
 
-// Checked in the browser before anything is sent: size, the browser's type
-// and the file's first bytes. The server checks the content again.
+// Checked in the browser before anything is sent: size and the file's first
+// bytes, as the server does. The browser's type is ignored: it is empty or
+// different for some real images. The server checks the content again.
 export async function screenshotProblem(file: Blob): Promise<ScreenshotProblem | null> {
   if (file.size === 0) return 'empty';
   if (file.size > SCREENSHOT_MAX_BYTES) return 'too_large';
-  if (!(SCREENSHOT_TYPES as readonly string[]).includes(file.type)) return 'wrong_type';
   try {
     return imageKind(new Uint8Array(await file.slice(0, 12).arrayBuffer())) ? null : 'wrong_type';
   } catch {
@@ -84,22 +84,33 @@ export function problemReportUploadReceipt(value: unknown): ProblemReportUploadR
 }
 
 // Why the screenshot was not added, in the customer's words. Shown after
-// "Your screenshot was not added because". Sizes follow backend #1696's code.
-export const SCREENSHOT_REASON_TEXT: Record<ScreenshotReason, string> = {
+// "Your screenshot was not added because". Sizes follow backend #1696's code
+// (5 MiB, so "5 MB" stays true).
+export const SCREENSHOT_REASON_TEXT: Record<Exclude<ScreenshotReason, 'already_received'>, string> = {
   unavailable: 'screenshots cannot be added right now.',
   account_not_ready: 'your account is not fully set up yet, so you would not be able to see or delete it.',
-  too_large: 'it was still larger than 5 MiB after we tried to make it smaller.',
+  too_large: 'it was still larger than 5 MB after we tried to make it smaller.',
   unsupported_type: 'it is not a PNG, JPEG or WebP image.',
   too_many_pixels: 'the image is too big. It can be at most 8,000 pixels wide or high and 16 million pixels in total.',
   animated: 'it is an animated image. Only still images can be added.',
   unreadable: 'the file seems to be damaged or incomplete.',
   busy: 'we were too busy to process it at that moment.',
   timeout: 'it took too long to process.',
-  storage_unavailable: 'our file storage was not available at that moment.',
-  already_received: 'an earlier attempt to send this report already included a screenshot that could not be saved.',
+  storage_unavailable: 'we could not save it at that moment.',
   request_closed: 'this request is already closed.',
   too_many_attempts: 'too many screenshots were tried in the last hour.',
 };
+
+// already_received: a retry under the same request ID found a screenshot from
+// an earlier attempt. That one may still be stored (the first attempt may
+// still be running), so the page claims neither way.
+export const SCREENSHOT_ALREADY_RECEIVED = 'An earlier attempt to send this report already included a screenshot. We could not confirm whether it was added.';
+
+// The line that says the screenshot was not added, and why when the code is known.
+export function screenshotNotAddedLine(reason: ScreenshotReason | null): string {
+  if (reason === 'already_received') return SCREENSHOT_ALREADY_RECEIVED;
+  return reason ? 'Your screenshot was not added because ' + SCREENSHOT_REASON_TEXT[reason] : 'Your screenshot was not added.';
+}
 
 // One requestId per submitted report. Sending the same report again with the
 // same requestId returns the first receipt; the server never files it twice,
@@ -152,8 +163,10 @@ export function problemReportFailure(error: unknown, dispatched: boolean): Probl
 }
 
 // Failures that prove the server holds no report under this request ID: it
-// looks up an earlier filing before it applies rate limits.
-export const SETTLES_UNKNOWN: ReadonlySet<ProblemReportFailure> = new Set(['changed', 'rejected', 'too_many']);
+// looks up an earlier filing before it applies rate limits. Not 422: it can
+// come from the form alone (for example a screenshot sent while the server's
+// setting is off), so an earlier attempt may still have arrived.
+export const SETTLES_UNKNOWN: ReadonlySet<ProblemReportFailure> = new Set(['changed', 'too_many']);
 
 export const PROBLEM_REPORT_FAILURE_TEXT: Record<ProblemReportFailure, string> = {
   not_sent: 'Your report was not sent. Press Send again.',
@@ -166,12 +179,21 @@ export const PROBLEM_REPORT_FAILURE_TEXT: Record<ProblemReportFailure, string> =
   unknown_outcome: `We could not confirm that your report arrived. Press Send again. It will not be filed twice. If this keeps happening, write to ${SUPPORT_EMAIL}.`,
   changed: 'Your report was not sent because it changed after an earlier attempt. Press Send again to send it as it is now.',
   rejected: 'Your report was not sent because something in it was not accepted. Check the text, then press Send again.',
-  too_large: 'Your report was not sent because it was larger than 6 MiB. Choose a smaller screenshot (up to 5 MiB) or remove it, then press Send again.',
+  too_large: 'Your report was not sent because it was larger than 6 MB. Choose a smaller screenshot (up to 5 MB) or remove it, then press Send again.',
   unexpected: `Your report was not sent. Press Send again, or write to ${SUPPORT_EMAIL}.`,
 };
 
 // rejected (422) when a screenshot was part of the request: nothing was filed.
 export const REJECTED_WITH_SCREENSHOT = 'Your report was not sent because something in it was not accepted. Check the text, or remove the screenshot, then press Send again.';
+
+// unknown_outcome when a screenshot was part of the attempt: a large file on a
+// slow connection can run out of time on every attempt.
+export const UNKNOWN_OUTCOME_WITH_SCREENSHOT = `We could not confirm that your report arrived. Press Send again. It will not be filed twice. If this keeps happening, send it without the screenshot. If that does not help, write to ${SUPPORT_EMAIL}.`;
+
+// rejected (422) after an attempt whose outcome is unknown: this attempt was
+// refused, but the earlier one may still have arrived.
+export const REJECTED_AFTER_UNKNOWN = 'This attempt was not accepted, but your earlier attempt may still have arrived. Press Send again, or choose "Change my report" if you want to change it.';
+export const REJECTED_AFTER_UNKNOWN_WITH_SCREENSHOT = 'This attempt was not accepted, but your earlier attempt may still have arrived. To send your report without the screenshot, choose "Change my report" and remove it.';
 
 // Added when an earlier attempt is still unconfirmed and this one failed for another reason.
 export const EARLIER_STILL_UNKNOWN = 'We still cannot tell whether your earlier attempt arrived. Pressing Send again will not file it twice.';

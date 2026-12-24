@@ -4,9 +4,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const mutation = vi.hoisted(() => ({ post: vi.fn() }));
 vi.mock('./session-mutation', () => ({ postSessionMutation: mutation.post }));
 import {
-  PROBLEM_REPORT_FAILURE_TEXT, REJECTED_WITH_SCREENSHOT, SCREENSHOT_MAX_BYTES, SCREENSHOT_PROBLEM_TEXT, SCREENSHOT_REASONS,
-  SCREENSHOT_REASON_TEXT, SETTLES_UNKNOWN, problemReportFailure, problemReportUploadReceipt, screenshotProblem, sendProblemReport,
-  supportScreenshotsEnabled,
+  PROBLEM_REPORT_FAILURE_TEXT, REJECTED_AFTER_UNKNOWN, REJECTED_AFTER_UNKNOWN_WITH_SCREENSHOT, REJECTED_WITH_SCREENSHOT,
+  SCREENSHOT_ALREADY_RECEIVED, SCREENSHOT_MAX_BYTES, SCREENSHOT_PROBLEM_TEXT, SCREENSHOT_REASONS, SCREENSHOT_REASON_TEXT,
+  SETTLES_UNKNOWN, UNKNOWN_OUTCOME_WITH_SCREENSHOT, problemReportFailure, problemReportUploadReceipt, screenshotNotAddedLine,
+  screenshotProblem, sendProblemReport, supportScreenshotsEnabled,
 } from './orderProblemReport';
 
 const receipt = { ticket_number: 'T-2026-000123', received_at: '2026-12-24T10:00:00+00:00', replies_in_account: true };
@@ -47,12 +48,17 @@ describe('screenshotProblem (checked in the browser before sending)', () => {
     ['a GIF', GIF, 'image/gif'],
     ['an SVG', [0x3c, 0x73, 0x76, 0x67], 'image/svg+xml'],
     ['a PDF', [0x25, 0x50, 0x44, 0x46], 'application/pdf'],
-    ['a file without a browser type', PNG, ''],
     ['a GIF named .png', GIF, 'image/png'],
     ['text named .jpg', [0x68, 0x69], 'image/jpeg'],
     ['a RIFF file that is not WebP', [0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x41, 0x56, 0x49, 0x20], 'image/webp'],
   ])('refuses %s', async (_name, head, type) => {
     expect(await screenshotProblem(image(head, 64, type))).toBe('wrong_type');
+  });
+  it.each([
+    ['a PNG without a browser type', PNG, ''], ['a JPEG reported as octet-stream', JPEG, 'application/octet-stream'],
+    ['a WebP reported as PNG', WEBP, 'image/png'], ['a PNG reported as image/x-png', PNG, 'image/x-png'],
+  ])('accepts %s: only the first bytes decide, as on the server', async (_name, head, type) => {
+    expect(await screenshotProblem(image(head, 64, type, 'shot'))).toBeNull();
   });
   it('checks the size before reading any bytes', async () => {
     const file = image(PNG, 5 * MiB + 1, 'image/png');
@@ -63,7 +69,7 @@ describe('screenshotProblem (checked in the browser before sending)', () => {
   it('gives each refusal a plain sentence', () => {
     expect(SCREENSHOT_PROBLEM_TEXT).toEqual({
       empty: 'This file is empty. Choose a different file.',
-      too_large: 'This file is larger than 5 MiB. Choose a smaller screenshot.',
+      too_large: 'This file is larger than 5 MB. Choose a smaller screenshot.',
       wrong_type: 'This file is not a PNG, JPEG or WebP image. Choose a different file.',
     });
   });
@@ -139,11 +145,23 @@ describe('problemReportUploadReceipt', () => {
 
 describe('screenshot reason texts', () => {
   it('has a plain sentence ending for every code and promises no reply time or other way to send the picture', () => {
-    for (const reason of SCREENSHOT_REASONS) {
-      const text = SCREENSHOT_REASON_TEXT[reason];
+    for (const reason of SCREENSHOT_REASONS.filter(code => code !== 'already_received')) {
+      const text = SCREENSHOT_REASON_TEXT[reason as Exclude<typeof reason, 'already_received'>];
       expect(text).toMatch(/^[a-z].*\.$/);
       expect(text).not.toMatch(/\b(days?|minutes?|soon|within|we will|we’ll|email|reply|send it|attach)\b/i);
     }
+  });
+  it('already_received claims neither that the earlier screenshot was added nor that it was not', () => {
+    expect(SCREENSHOT_ALREADY_RECEIVED).toBe('An earlier attempt to send this report already included a screenshot. We could not confirm whether it was added.');
+    expect(screenshotNotAddedLine('already_received')).toBe(SCREENSHOT_ALREADY_RECEIVED);
+    expect(SCREENSHOT_ALREADY_RECEIVED).not.toMatch(/could not be saved|was not added|not saved/);
+  });
+  it('storage_unavailable does not blame file storage alone', () => {
+    expect(SCREENSHOT_REASON_TEXT.storage_unavailable).toBe('we could not save it at that moment.');
+  });
+  it('writes MB for customers, never MiB', () => {
+    const texts = [...Object.values(SCREENSHOT_PROBLEM_TEXT), ...Object.values(SCREENSHOT_REASON_TEXT), ...Object.values(PROBLEM_REPORT_FAILURE_TEXT)];
+    for (const text of texts) expect(text).not.toMatch(/MiB/);
   });
   it('matches the server limits in code (16 million pixels, 8,000 per side), not the 40 MP in the PR description', () => {
     expect(SCREENSHOT_REASON_TEXT.too_many_pixels).toBe('the image is too big. It can be at most 8,000 pixels wide or high and 16 million pixels in total.');
@@ -154,7 +172,7 @@ describe('413 and 422: nothing was filed', () => {
   const response = (status: number, detail?: unknown) => ({ isAxiosError: true, response: { status, data: { detail } } });
   it('sorts 413 as too large, with a sentence that says it was not sent', () => {
     expect(problemReportFailure(response(413, 'Your report was not sent because the request is larger than 6 MiB. …'), true)).toBe('too_large');
-    expect(PROBLEM_REPORT_FAILURE_TEXT.too_large).toBe('Your report was not sent because it was larger than 6 MiB. Choose a smaller screenshot (up to 5 MiB) or remove it, then press Send again.');
+    expect(PROBLEM_REPORT_FAILURE_TEXT.too_large).toBe('Your report was not sent because it was larger than 6 MB. Choose a smaller screenshot (up to 5 MB) or remove it, then press Send again.');
   });
   it('keeps 422 as rejected, with a screenshot sentence for multipart', () => {
     expect(problemReportFailure(response(422, 'Unexpected or repeated form field'), true)).toBe('rejected');
@@ -162,5 +180,14 @@ describe('413 and 422: nothing was filed', () => {
   });
   it('413 does not settle an earlier unknown attempt: the server refuses it before looking up the request ID', () => {
     expect(SETTLES_UNKNOWN.has('too_large')).toBe(false);
+  });
+  it('422 does not settle an earlier unknown attempt either, and its sentences do not say "not sent"', () => {
+    expect(SETTLES_UNKNOWN.has('rejected')).toBe(false);
+    expect(REJECTED_AFTER_UNKNOWN).toBe('This attempt was not accepted, but your earlier attempt may still have arrived. Press Send again, or choose "Change my report" if you want to change it.');
+    expect(REJECTED_AFTER_UNKNOWN_WITH_SCREENSHOT).toBe('This attempt was not accepted, but your earlier attempt may still have arrived. To send your report without the screenshot, choose "Change my report" and remove it.');
+    for (const text of [REJECTED_AFTER_UNKNOWN, REJECTED_AFTER_UNKNOWN_WITH_SCREENSHOT]) expect(text).not.toMatch(/not sent/);
+  });
+  it('an unknown outcome with a screenshot offers sending it without one', () => {
+    expect(UNKNOWN_OUTCOME_WITH_SCREENSHOT).toBe('We could not confirm that your report arrived. Press Send again. It will not be filed twice. If this keeps happening, send it without the screenshot. If that does not help, write to support@ai.market.');
   });
 });
