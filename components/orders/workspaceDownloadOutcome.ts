@@ -6,7 +6,8 @@ import {reportWorkspaceDownloadOutcome, type WorkspaceDownloadOutcome, type Work
 // record is written only once the page knows the outcome. A browser save the
 // page cannot see (a link click) is stored as asked: it waits for the buyer's
 // answer and is never reported on its own. If storage refuses it, the question
-// is kept in memory for this visit.
+// is kept in memory for this visit. A write that fails removes the older record
+// it was replacing; if even that fails, this visit ignores the older record.
 const PREFIX='aim.workspace-download.v1:';
 const MAX_AGE_MS=30*24*60*60*1000;
 const MAX_TRIES=3;
@@ -31,11 +32,22 @@ function readSession(key:string):StoredSession|null {
     return value;
   } catch { return null; }
 }
+// Stored records that no longer say what this tab knows, because neither the
+// newer record nor removing the old one was possible. Ignored for this visit.
+const outdated=new Set<string>();
+function readCurrent(key:string):StoredSession|null {
+  return outdated.has(key) ? null : readSession(key);
+}
 function writeSession(value:StoredSession):boolean {
-  try { storage()!.setItem(keyFor(value.order_id,value.session_id),JSON.stringify(value));return true; } catch { return false; }
+  const key=keyFor(value.order_id,value.session_id);
+  try { storage()!.setItem(key,JSON.stringify(value));outdated.delete(key);return true; } catch { return false; }
 }
 function removeSession(key:string):void {
   try { storage()?.removeItem(key); } catch { /* storage blocked */ }
+}
+// Removes a record that no longer holds; if storage refuses, this visit ignores it.
+function forgetSession(key:string):void {
+  try { storage()?.removeItem(key); } catch { outdated.add(key); }
 }
 // Removes every record of this feature that is unreadable or past the limit; returns this order's keys.
 function sweep(orderId:string):string[] {
@@ -67,7 +79,7 @@ async function post(value:StoredSession,outcome:WorkspaceDownloadOutcome,report:
 async function send(value:StoredSession,report:Report):Promise<WorkspaceOutcomeReport> {
   const result=await post(value,value.outcome ?? 'failed',report);
   if (result.state==='later' && result.busy===true && !busyThisLoad.has(value.session_id)) { busyThisLoad.add(value.session_id);value.tries++; }
-  if (result.state!=='later' || value.tries>=MAX_TRIES || !writeSession(value)) removeSession(keyFor(value.order_id,value.session_id));
+  if (result.state!=='later' || value.tries>=MAX_TRIES || !writeSession(value)) forgetSession(keyFor(value.order_id,value.session_id));
   return result;
 }
 
@@ -103,13 +115,14 @@ export async function trackWorkspaceDownload(orderId:string,sessionId:string,rep
     if (finished) return;
     finished=Promise.resolve({state:'later'});
     value.asked=true;
-    if (!writeSession(value)) asking.set(keyFor(orderId,sessionId),value);
+    // The older record would read as a download to report as failed.
+    if (!writeSession(value)) { asking.set(keyFor(orderId,sessionId),value);forgetSession(keyFor(orderId,sessionId)); }
     release();here.delete(sessionId);
   },finish:outcome => finished ??= (() => {
     // A tab closed while reporting re-sends this same outcome next time. If
     // the outcome cannot be stored, no record may stay that would read as failed.
     value.outcome=outcome;
-    if (!writeSession(value)) removeSession(keyFor(orderId,sessionId));
+    if (!writeSession(value)) forgetSession(keyFor(orderId,sessionId));
     const done=send(value,report).finally(() => { release();here.delete(sessionId); });
     here.set(sessionId,done);
     return done;
@@ -120,7 +133,7 @@ export async function trackWorkspaceDownload(orderId:string,sessionId:string,rep
 const notices=new Map<string,WorkspaceOutcomeReport>();
 const reconciling=new Map<string,Promise<boolean>>();
 async function reconcileOne(key:string,report:Report):Promise<WorkspaceOutcomeReport|null> {
-  const sessionId=readSession(key)?.session_id;
+  const sessionId=readCurrent(key)?.session_id;
   if (!sessionId) return null;
   // This tab's own report goes first; a session still downloading here is left alone.
   if (here.has(sessionId)) {
@@ -128,7 +141,7 @@ async function reconcileOne(key:string,report:Report):Promise<WorkspaceOutcomeRe
     if (!reporting) return null;
     await reporting;
   }
-  const value=readSession(key);
+  const value=readCurrent(key);
   // A session waiting for the buyer's answer is never reported on its own.
   if (!value || value.asked) return null;
   if (value.outcome) return send(value,report);
@@ -137,7 +150,7 @@ async function reconcileOne(key:string,report:Report):Promise<WorkspaceOutcomeRe
   const manager=locks();
   if (!manager) return null;
   return await manager.request(lockFor(value.session_id),{ifAvailable:true},async lock => {
-    const current=lock ? readSession(key) : null;
+    const current=lock ? readCurrent(key) : null;
     return current && !current.asked ? send(current,report) : null;
   }) as WorkspaceOutcomeReport|null;
 }
@@ -172,7 +185,7 @@ export function askedWorkspaceDownloads(orderId:string):AskedDownload[] {
   const add=(value:StoredSession|null|undefined) => {
     if (value?.asked && !value.outcome && !here.has(value.session_id) && !waiting.some(item => item.sessionId === value.session_id)) waiting.push({sessionId:value.session_id,started:value.started});
   };
-  for (const key of sweep(orderId)) add(readSession(key));
+  for (const key of sweep(orderId)) add(readCurrent(key));
   for (const value of asking.values()) if (value.order_id === orderId) add(value);
   return waiting.sort((a,b) => a.started-b.started);
 }
@@ -182,9 +195,9 @@ export function askedWorkspaceDownloads(orderId:string):AskedDownload[] {
 export async function answerWorkspaceDownload(orderId:string,sessionId:string,outcome:WorkspaceDownloadOutcome,
   report:Report=reportWorkspaceDownloadOutcome):Promise<WorkspaceOutcomeReport> {
   const key=keyFor(orderId,sessionId);
-  const value=readSession(key) ?? asking.get(key) ?? {order_id:orderId,session_id:sessionId,outcome:null,started:Date.now(),tries:0};
+  const value=readCurrent(key) ?? asking.get(key) ?? {order_id:orderId,session_id:sessionId,outcome:null,started:Date.now(),tries:0};
   const result=await post(value,outcome,report);
-  if (result.state!=='later') { removeSession(key);asking.delete(key); }
+  if (result.state!=='later') { forgetSession(key);asking.delete(key); }
   return result;
 }
 
@@ -197,7 +210,12 @@ const START_PREFIX='aim.workspace-download-start.v1:';
 interface StoredStart {order_id:string;request_id:string;started:number;tries:number}
 const startKey=(orderId:string,requestId:string) => `${START_PREFIX}${orderId}:${requestId}`;
 const startLock=(requestId:string) => `aim-workspace-download-start:${requestId}`;
+// What this tab knows of an ID whose stored record could not be updated or
+// removed (null: ended). The ID is never removed for a failed update: a booked
+// ID sent again returns its own session, while a new one books another.
+const startsHere=new Map<string,StoredStart|null>();
 function readStart(key:string):StoredStart|null {
+  if (startsHere.has(key)) return startsHere.get(key)!;
   try {
     const value=JSON.parse(storage()?.getItem(key) ?? 'null') as StoredStart|null;
     if (!value || typeof value!=='object' || typeof value.order_id!=='string' || typeof value.request_id!=='string' ||
@@ -246,6 +264,9 @@ export interface WorkspaceStart {
   // This page is gone; the ID stays for the next press.
   release():void;
 }
+function endStart(key:string):void {
+  try { storage()?.removeItem(key);startsHere.delete(key); } catch { startsHere.set(key,null); }
+}
 export async function claimWorkspaceStart(orderId:string):Promise<WorkspaceStart> {
   let value:StoredStart|null=null;
   let lock={held:Promise.resolve(false),release:() => {}};
@@ -262,11 +283,11 @@ export async function claimWorkspaceStart(orderId:string):Promise<WorkspaceStart
   const key=startKey(orderId,current.request_id);
   try { storage()?.setItem(key,JSON.stringify(current)); } catch { /* storage blocked: the ID lives in memory only */ }
   return {requestId:current.request_id,release:lock.release,
-    done:() => { removeSession(key);lock.release(); },
-    abandon:() => { removeSession(key);lock.release(); },
+    done:() => { endStart(key);lock.release(); },
+    abandon:() => { endStart(key);lock.release(); },
     busy:() => {
       current.tries++;
-      try { storage()?.setItem(key,JSON.stringify(current)); } catch { /* storage blocked */ }
+      try { storage()?.setItem(key,JSON.stringify(current));startsHere.delete(key); } catch { startsHere.set(key,{...current}); }
       return current.tries>=MAX_TRIES;
     }};
 }

@@ -253,6 +253,55 @@ describe('a session waiting for the buyer',() => {
     expect(report).toHaveBeenCalledExactlyOnceWith('order-1','s-1','completed');
     expect(outcome.askedWorkspaceDownloads('order-1')).toEqual([]);
   });
+  it.each([
+    ['the older record is removed',false],
+    ['even removing it fails',true],
+  ])('storage fills after the first write and %s: the question is never reported on its own, in this tab or after a reload',async (_name,removeFails) => {
+    withLocks();
+    const report=vi.fn(async () => failedBack);
+    const tracker=await outcome.trackWorkspaceDownload('order-1','s-1',report);
+    expect(read('order-1','s-1')).toMatchObject({outcome:null});
+    vi.spyOn(Storage.prototype,'setItem').mockImplementation(() => { throw new DOMException('full','QuotaExceededError'); });
+    if (removeFails) vi.spyOn(Storage.prototype,'removeItem').mockImplementation(() => { throw new DOMException('blocked','SecurityError'); });
+    tracker.ask();
+    if (removeFails) expect(read('order-1','s-1')).toMatchObject({outcome:null});
+    else expect(read('order-1','s-1')).toBeNull();
+    await expect(outcome.reportUnfinishedWorkspaceDownloads('order-1',report)).resolves.toBe(false);
+    expect(await outcome.takeEarlierDownloadNotice('order-1')).toBeNull();
+    expect(report).not.toHaveBeenCalled();
+    expect(outcome.askedWorkspaceDownloads('order-1').map(item => item.sessionId)).toEqual(['s-1']);
+    if (!removeFails) {
+      // A reload: nothing stored is left to report.
+      vi.resetModules();outcome=await import('./workspaceDownloadOutcome');
+      await outcome.reportUnfinishedWorkspaceDownloads('order-1',report);
+      expect(report).not.toHaveBeenCalled();
+      return;
+    }
+    // The buyer's answer is sent, and the older record is still never reported in this visit.
+    expect(await outcome.answerWorkspaceDownload('order-1','s-1','completed',report)).toBe(failedBack);
+    expect(report).toHaveBeenCalledExactlyOnceWith('order-1','s-1','completed');
+    expect(outcome.askedWorkspaceDownloads('order-1')).toEqual([]);
+    await outcome.reportUnfinishedWorkspaceDownloads('order-1',report);
+    expect(report).toHaveBeenCalledOnce();
+  });
+  it('an outcome that can be neither stored nor have its older record removed is not reported again as failed in this visit',async () => {
+    withLocks();
+    const tracker=await outcome.trackWorkspaceDownload('order-1','s-1',vi.fn(later));
+    vi.spyOn(Storage.prototype,'setItem').mockImplementation(() => { throw new DOMException('full','QuotaExceededError'); });
+    vi.spyOn(Storage.prototype,'removeItem').mockImplementation(() => { throw new DOMException('blocked','SecurityError'); });
+    await tracker.finish('completed');
+    expect(read('order-1','s-1')).toMatchObject({outcome:null});
+    const report=vi.fn(async () => failedBack);
+    await outcome.reportUnfinishedWorkspaceDownloads('order-1',report);
+    expect(report).not.toHaveBeenCalled();
+  });
+  it('an answered question whose record cannot be removed is not asked again in this visit',async () => {
+    stored('order-1','s-1',{asked:true});
+    vi.spyOn(Storage.prototype,'removeItem').mockImplementation(() => { throw new DOMException('blocked','SecurityError'); });
+    await outcome.answerWorkspaceDownload('order-1','s-1','completed',async () => completed);
+    expect(read('order-1','s-1')).toMatchObject({asked:true});
+    expect(outcome.askedWorkspaceDownloads('order-1')).toEqual([]);
+  });
   it('lists the waiting sessions oldest first, with the time each started',async () => {
     const old=Date.now()-90000;
     stored('order-1','s-new',{asked:true});stored('order-1','s-old',{asked:true,started:old});
@@ -299,6 +348,23 @@ describe('claimWorkspaceStart',() => {
     again.abandon();
     expect(localStorage.getItem(`${START}order-1:${start.requestId}`)).toBeNull();
     expect((await outcome.claimWorkspaceStart('order-1')).requestId).not.toBe(start.requestId);
+  });
+  it('an ended ID whose record cannot be removed is not sent again in this visit',async () => {
+    const start=await outcome.claimWorkspaceStart('order-1');
+    vi.spyOn(Storage.prototype,'removeItem').mockImplementation(() => { throw new DOMException('blocked','SecurityError'); });
+    start.done();
+    expect(localStorage.getItem(`${START}order-1:${start.requestId}`)).not.toBeNull();
+    expect((await outcome.claimWorkspaceStart('order-1')).requestId).not.toBe(start.requestId);
+  });
+  it('a busy count that cannot be stored keeps the stored ID and the count of this visit',async () => {
+    const start=await outcome.claimWorkspaceStart('order-1');
+    vi.spyOn(Storage.prototype,'setItem').mockImplementation(() => { throw new DOMException('full','QuotaExceededError'); });
+    expect(start.busy()).toBe(false);expect(start.busy()).toBe(false);
+    expect(JSON.parse(localStorage.getItem(`${START}order-1:${start.requestId}`)!)).toMatchObject({tries:0});
+    start.release();
+    const again=await outcome.claimWorkspaceStart('order-1');
+    expect(again.requestId).toBe(start.requestId);
+    expect(again.busy()).toBe(true);
   });
   it('forgets month-old IDs',async () => {
     localStorage.setItem(`${START}order-1:old`,JSON.stringify({order_id:'order-1',request_id:'old',started:Date.now()-31*24*60*60*1000,tries:0}));
