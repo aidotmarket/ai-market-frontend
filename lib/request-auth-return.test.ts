@@ -175,3 +175,67 @@ describe('opt-in listing-local continuation', () => {
     expect(listingLoginContinuationHref(listing)).toBe('/login?redirect=%2Flistings%2Fretail-sales-2026&continuation=listing');
   });
 });
+
+describe('inquiry thread return from a message email', () => {
+  const uuid = '3f2c8a51-9b7e-4d10-a6c2-5e8f0b1d7a94';
+  const thread = `/dashboard/inquiries/${uuid}`;
+
+  it.each(['oauth', 'email'] as const)('keeps exactly /dashboard/inquiries/{uuid} for %s, once', (method) => {
+    saveRequestAuthReturn(method, thread);
+    expect(JSON.parse(storageFor(method).getItem('request_auth_return')!)).toEqual({ path: thread, deadline: expect.any(Number) });
+    expect(consumeRequestAuthReturn(method, '/listings')).toBe(thread);
+    expect(consumeRequestAuthReturn(method, '/listings')).toBe('/listings');
+  });
+
+  it('keeps an upper-case UUID verbatim', () => {
+    saveRequestAuthReturn('oauth', thread.toUpperCase().replace('/DASHBOARD/INQUIRIES/', '/dashboard/inquiries/'));
+    expect(consumeRequestAuthReturn('oauth', '/listings')).toBe(`/dashboard/inquiries/${uuid.toUpperCase()}`);
+  });
+
+  it('keeps the 30 minute limit', () => {
+    vi.useFakeTimers();
+    try {
+      saveRequestAuthReturn('email', thread);
+      vi.advanceTimersByTime(30 * 60_000 - 1);
+      expect(consumeRequestAuthReturn('email', '/listings')).toBe(thread);
+      saveRequestAuthReturn('email', thread);
+      vi.advanceTimersByTime(30 * 60_000);
+      expect(consumeRequestAuthReturn('email', '/listings')).toBe('/listings');
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each([
+    '/dashboard', '/dashboard/inquiries', '/dashboard/inquiries/', `/dashboard/orders/${uuid}`,
+    `/dashboard/seller/inquiries/${uuid}`, `/dashboard/inquiries/${uuid}/`, `/dashboard/inquiries/${uuid}/edit`,
+    `/dashboard/inquiries/${uuid}/../../orders`, `/dashboard/inquiries/../orders/${uuid}`,
+    `/dashboard/inquiries/${uuid}?x=1`, `/dashboard/inquiries/${uuid}?`, `/dashboard/inquiries/${uuid}#reply`,
+    '/dashboard/inquiries/not-a-uuid', '/dashboard/inquiries/3f2c8a51-9b7e-4d10-a6c2-5e8f0b1d7a9',
+    '/dashboard/inquiries/3f2c8a51-9b7e-4d10-a6c2-5e8f0b1d7a940', '/dashboard/inquiries/3f2c8a519b7e4d10a6c25e8f0b1d7a94',
+    '/dashboard/inquiries/3f2c8a51-9b7e-4d10-a6c2-5e8f0b1d7a9g', '/dashboard/inquiries/{3f2c8a51-9b7e-4d10-a6c2-5e8f0b1d7a94}',
+    '/dashboard/inquiries/%33f2c8a51-9b7e-4d10-a6c2-5e8f0b1d7a94', `/dashboard%2Finquiries%2F${uuid}`,
+    `%2Fdashboard%2Finquiries%2F${uuid}`, `/dashboard/inquiries/${uuid}%0A`, `/dashboard/inquiries/${uuid}%00`,
+    `/dashboard/inquiries/${uuid}\n`, `/dashboard/inquiries/${uuid}\r`, `/dashboard/inquiries/${uuid}\u0000`,
+    `/dashboard/inquiries/${uuid} `, `/dashboard/inquiries/${uuid}\t`, ` /dashboard/inquiries/${uuid}`,
+    `/dashboard/inquiries/${uuid} `, `https://evil.test/dashboard/inquiries/${uuid}`, `https://ai.market/dashboard/inquiries/${uuid}`,
+    `//evil.test/dashboard/inquiries/${uuid}`, `/\\evil.test/dashboard/inquiries/${uuid}`, `javascript:/dashboard/inquiries/${uuid}`,
+    `dashboard/inquiries/${uuid}`, `/DASHBOARD/inquiries/${uuid}`, `/dashboard/Inquiries/${uuid}`,
+  ])('refuses %j for both sign-in methods', (target) => {
+    for (const method of ['oauth', 'email'] as const) {
+      saveRequestAuthReturn(method, thread);
+      saveRequestAuthReturn(method, target);
+      expect(storageFor(method).getItem('request_auth_return')).toBeNull();
+      expect(consumeRequestAuthReturn(method, '/listings')).toBe('/listings');
+    }
+  });
+
+  it('refuses a tampered stored path even with a valid deadline', () => {
+    localStorage.setItem('request_auth_return', JSON.stringify({ path: `${thread}/x`, deadline: Date.now() + 1000 }));
+    expect(consumeRequestAuthReturn('email', '/listings')).toBe('/listings');
+    localStorage.setItem('request_auth_return', JSON.stringify({ path: thread, deadline: Date.now() + 31 * 60_000 }));
+    expect(consumeRequestAuthReturn('email', '/listings')).toBe('/listings');
+  });
+});
+
+function storageFor(method: 'oauth' | 'email') {
+  return method === 'email' ? localStorage : sessionStorage;
+}

@@ -60,8 +60,16 @@ export function isListingReauthLogin(params: { get(name: string): string | null 
 // Customer requests, plus the Terms acceptance page (whose own query is checked by validateRedirect).
 const RETURN_PATHNAME = /^\/(?:requests(?:\/|$)|legal\/terms\/accept$)/;
 
+/**
+ * The one dashboard page a sign-in may return to: an inquiry thread opened from
+ * a message email. Exactly `/dashboard/inquiries/{uuid}` as the backend builds
+ * it, with no query, hash, encoding, control character or extra segment.
+ */
+export const INQUIRY_THREAD_RETURN = /^\/dashboard\/inquiries\/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}(?![\s\S])/;
+
 function safeRequestPath(path?: string | null): string {
-  if (path && (PENDING_ACTION_CONTINUATION.test(path) || CHECKOUT_HANDOFF_PATH.test(path))) return path;
+  if (path && (PENDING_ACTION_CONTINUATION.test(path) || CHECKOUT_HANDOFF_PATH.test(path)
+    || INQUIRY_THREAD_RETURN.test(path))) return path;
   const validated = validateRedirect(path, '');
   if (!validated || !path?.startsWith('/') || /[\u0000-\u001f\u007f-\u009f]/u.test(validated)) return '';
   // Validate a decoded copy, but keep encoded query delimiters and values intact.
