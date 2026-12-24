@@ -107,7 +107,7 @@ export default function BuyButton({
   const [heldRefusal, setHeldRefusal] = useState<{ agreement: HeldAgreement | null; outcomeUnknown?: true } | null>(null);
   const [heldConfirmed, setHeldConfirmed] = useState(false);
   const inflightRef = useRef<string | null>(null);
-  const { ensureTermsAccepted, TermsGatePrompt, checkingTerms } = useTermsGate('buyer', { actionContextKey: visitContext });
+  const { ensureTermsAccepted, TermsGatePrompt, checkingTerms } = useTermsGate('buyer_checkout', { actionContextKey: visitContext });
   const agreement = heldRefusal ? heldRefusal.agreement : inspectedAgreement;
   const legacyOutcomeUnknown = heldRefusal?.outcomeUnknown === true;
   const heldUnavailable = !agreement && (!!heldRefusal || inspectionKey === 'invalid');

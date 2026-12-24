@@ -3,7 +3,7 @@
 import { useEffect, useState } from 'react';
 import { getTermsAcceptanceStatus, type TermsPartyContext } from '@/api/legal';
 import { useAllAILocale } from '@/components/allai/AllAIContext';
-import { getTermsPartyContext } from '@/components/legal/termsContext';
+import { getTermsPartyContext, isPurposeTermsStatus } from '@/components/legal/termsContext';
 import type { AnonymousAllAILocale } from '@/lib/i18n/anonymous-allai';
 import { useAuthStore } from '@/store/auth';
 import type { User } from '@/types';
@@ -14,12 +14,24 @@ export const ACCEPTED_TERMS_COVER_CHANGE_COPY = {
   'zh-Hans': { before: '你已接受的', terms: '条款', after: '也适用于此更改。' },
 } satisfies Record<AnonymousAllAILocale, { before: string; terms: string; after: string }>;
 
-// An acceptance in either scope counts: the seller's own, or their organization's when they have one.
+// A server that knows `purpose` answers the publication rule in the first call, whatever scope is sent.
+// An older server answers per scope, so then an acceptance in either scope counts, as before:
+// the seller's own, or their organization's when they have one.
 function acceptanceContexts(user: User | null | undefined): TermsPartyContext[] {
   const context = getTermsPartyContext(user);
   if (!context) return [];
   const individual: TermsPartyContext = { scope: 'individual', party_id: context.party_id };
   return context.scope === 'organization' ? [individual, context] : [individual];
+}
+
+async function sellerTermsAccepted(contexts: TermsPartyContext[]): Promise<boolean> {
+  for (const context of contexts) {
+    try {
+      const status = await getTermsAcceptanceStatus(context, 'seller_publication');
+      if (status.accepted || isPurposeTermsStatus(status)) return status.accepted;
+    } catch { /* An older server may still confirm the other scope. */ }
+  }
+  return false;
 }
 
 /**
@@ -37,9 +49,8 @@ export default function AcceptedTermsCoverChange({ className = 'text-xs text-gra
   useEffect(() => {
     if (!contextKey) return;
     let active = true;
-    const checks = (JSON.parse(contextKey) as TermsPartyContext[]).map((context) => getTermsAcceptanceStatus(context));
-    void Promise.allSettled(checks).then((results) => {
-      if (active && results.some((result) => result.status === 'fulfilled' && result.value.accepted)) setAcceptedKey(contextKey);
+    void sellerTermsAccepted(JSON.parse(contextKey) as TermsPartyContext[]).then((accepted) => {
+      if (active && accepted) setAcceptedKey(contextKey);
     });
     return () => { active = false; };
   }, [contextKey]);
