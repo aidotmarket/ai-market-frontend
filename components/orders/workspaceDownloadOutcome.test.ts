@@ -284,16 +284,18 @@ describe('a session waiting for the buyer',() => {
     await outcome.reportUnfinishedWorkspaceDownloads('order-1',report);
     expect(report).toHaveBeenCalledOnce();
   });
-  it('an outcome that can be neither stored nor have its older record removed is not reported again as failed in this visit',async () => {
+  it('an outcome that can be neither stored nor have its older record removed is sent again from memory in this visit, never as failed',async () => {
     withLocks();
     const tracker=await outcome.trackWorkspaceDownload('order-1','s-1',vi.fn(later));
     vi.spyOn(Storage.prototype,'setItem').mockImplementation(() => { throw new DOMException('full','QuotaExceededError'); });
     vi.spyOn(Storage.prototype,'removeItem').mockImplementation(() => { throw new DOMException('blocked','SecurityError'); });
     await tracker.finish('completed');
     expect(read('order-1','s-1')).toMatchObject({outcome:null});
-    const report=vi.fn(async () => failedBack);
+    const report=vi.fn(async () => completed);
     await outcome.reportUnfinishedWorkspaceDownloads('order-1',report);
-    expect(report).not.toHaveBeenCalled();
+    expect(report).toHaveBeenCalledExactlyOnceWith('order-1','s-1','completed');
+    await outcome.reportUnfinishedWorkspaceDownloads('order-1',report);
+    expect(report).toHaveBeenCalledOnce();
   });
   it('an answered question whose record cannot be removed is not asked again in this visit',async () => {
     stored('order-1','s-1',{asked:true});
@@ -309,6 +311,53 @@ describe('a session waiting for the buyer',() => {
     expect(waiting.map(item => item.sessionId)).toEqual(['s-old','s-new']);
     expect(waiting[0].started).toBe(old);
   });
+});
+
+// The life of a download the page could not see: granted, asked, reconciled,
+// answered. Each storage call of it fails once in turn, then storage comes back.
+type StorageCall='access'|'get'|'set'|'remove';
+function failOnce(fault:{call:StorageCall;at:number}|null) {
+  const calls:Record<StorageCall,number>={access:0,get:0,set:0,remove:0};
+  const count=(call:StorageCall) => {
+    calls[call]++;
+    if (fault?.call===call && fault.at===calls[call]) throw new DOMException('refused','SecurityError');
+  };
+  const real=window.localStorage;
+  const {getItem,setItem,removeItem}=Storage.prototype;
+  vi.spyOn(window,'localStorage','get').mockImplementation(() => { count('access');return real; });
+  vi.spyOn(Storage.prototype,'getItem').mockImplementation(function (this:Storage,key) { count('get');return getItem.call(this,key); });
+  vi.spyOn(Storage.prototype,'setItem').mockImplementation(function (this:Storage,key,value) { count('set');setItem.call(this,key,value); });
+  vi.spyOn(Storage.prototype,'removeItem').mockImplementation(function (this:Storage,key) { count('remove');removeItem.call(this,key); });
+  return calls;
+}
+async function lifeOfAnAskedDownload(fault:{call:StorageCall;at:number}|null) {
+  const locks=withLocks();
+  const calls=failOnce(fault);
+  const report=vi.fn(async (_order:string,_session:string,said:string):Promise<WorkspaceOutcomeReport> => said==='completed' ? completed : failedBack);
+  const tracker=await outcome.trackWorkspaceDownload('order-1','s-1',report);
+  tracker.ask();
+  await vi.waitFor(() => expect(locks.held.has('aim-workspace-download:s-1')).toBe(false));
+  for (let check=0;check<2;check++) {
+    await expect(outcome.reportUnfinishedWorkspaceDownloads('order-1',report)).resolves.toBe(false);
+    expect(await outcome.takeEarlierDownloadNotice('order-1')).toBeNull();
+    expect(outcome.askedWorkspaceDownloads('order-1').map(item => item.sessionId)).toEqual(['s-1']);
+  }
+  expect(report).not.toHaveBeenCalled();
+  expect(await outcome.answerWorkspaceDownload('order-1','s-1','completed',report)).toBe(completed);
+  for (let check=0;check<2;check++) await outcome.reportUnfinishedWorkspaceDownloads('order-1',report);
+  expect(outcome.askedWorkspaceDownloads('order-1')).toEqual([]);
+  expect(report.mock.calls).toEqual([['order-1','s-1','completed']]);
+  return calls;
+}
+const LIFE_CALLS:Record<StorageCall,number>={access:29,get:17,set:2,remove:1};
+describe('every storage call of an asked download failing once',() => {
+  it('the table below covers each call of the life',async () => {
+    expect(await lifeOfAnAskedDownload(null)).toEqual(LIFE_CALLS);
+  });
+  it.each((Object.keys(LIFE_CALLS) as StorageCall[]).flatMap(call => Array.from({length:LIFE_CALLS[call]},(_,index) => ({call,at:index+1}))))(
+    '$call call $at fails: never a report before the answer, only the answer after it',async fault => {
+      await lifeOfAnAskedDownload(fault);
+    });
 });
 
 describe('claimWorkspaceStart',() => {

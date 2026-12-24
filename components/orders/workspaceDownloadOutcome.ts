@@ -5,9 +5,10 @@ import {reportWorkspaceDownloadOutcome, type WorkspaceDownloadOutcome, type Work
 // when its tab is gone: that tab held a Web Lock for it. Without the lock the
 // record is written only once the page knows the outcome. A browser save the
 // page cannot see (a link click) is stored as asked: it waits for the buyer's
-// answer and is never reported on its own. If storage refuses it, the question
-// is kept in memory for this visit. A write that fails removes the older record
-// it was replacing; if even that fails, this visit ignores the older record.
+// answer and is never reported on its own. While this page holds a session in
+// memory (downloading, asked, reporting, or ended while its record may remain),
+// what it knows wins over any stored record of that session, so no failed
+// storage call (access, read, write or removal) matters in this visit.
 const PREFIX='aim.workspace-download.v1:';
 const MAX_AGE_MS=30*24*60*60*1000;
 const MAX_TRIES=3;
@@ -23,31 +24,54 @@ function storage():Storage|null {
 function locks():LockManagerLike|null {
   try { return (navigator as Navigator & {locks?:LockManagerLike}).locks ?? null; } catch { return null; }
 }
-function readSession(key:string):StoredSession|null {
+// The stored record, null if there is none (or it is malformed), undefined if storage could not be read.
+function readSession(key:string):StoredSession|null|undefined {
+  let text:string|null;
+  try { text=window.localStorage.getItem(key); } catch { return undefined; }
   try {
-    const value=JSON.parse(storage()?.getItem(key) ?? 'null') as StoredSession|null;
+    const value=JSON.parse(text ?? 'null') as StoredSession|null;
     if (!value || typeof value!=='object' || typeof value.order_id!=='string' || typeof value.session_id!=='string' ||
         key!==keyFor(value.order_id,value.session_id) || (value.outcome!==null && value.outcome!=='completed' && value.outcome!=='failed') ||
         !Number.isFinite(value.started) || !Number.isSafeInteger(value.tries) || (value.asked!==undefined && value.asked!==true)) return null;
     return value;
   } catch { return null; }
 }
-// Stored records that no longer say what this tab knows, because neither the
-// newer record nor removing the old one was possible. Ignored for this visit.
-const outdated=new Set<string>();
+// What this page knows of a session, which wins over its stored record for
+// this visit. stored: the page's last write of it succeeded, so a record found
+// missing later was removed by another tab that ended it. null: ended here, but
+// the stored record could not be removed.
+interface Known {value:StoredSession;stored:boolean}
+const known=new Map<string,Known|null>();
 function readCurrent(key:string):StoredSession|null {
-  return outdated.has(key) ? null : readSession(key);
+  const mine=known.get(key);
+  if (mine===null) return null;
+  if (!mine) return readSession(key) ?? null;
+  return mine.stored && readSession(key)===null ? null : mine.value;
+}
+// Keys of this order: stored ones (see sweep) and those this page knows.
+function keysOf(orderId:string):string[] {
+  const keys=new Set(sweep(orderId));
+  for (const [key,mine] of known) if (mine?.value.order_id===orderId) keys.add(key);
+  return [...keys];
 }
 function writeSession(value:StoredSession):boolean {
-  const key=keyFor(value.order_id,value.session_id);
-  try { storage()!.setItem(key,JSON.stringify(value));outdated.delete(key);return true; } catch { return false; }
+  try { window.localStorage.setItem(keyFor(value.order_id,value.session_id),JSON.stringify(value));return true; } catch { return false; }
 }
-function removeSession(key:string):void {
-  try { storage()?.removeItem(key); } catch { /* storage blocked */ }
+// True only once the record is surely gone.
+function removeSession(key:string):boolean {
+  try { window.localStorage.removeItem(key);return true; } catch { return false; }
 }
-// Removes a record that no longer holds; if storage refuses, this visit ignores it.
-function forgetSession(key:string):void {
-  try { storage()?.removeItem(key); } catch { outdated.add(key); }
+// Stores what this page knows; if that fails, removes the older record, which
+// could read as a download to report as failed on a later visit.
+function storeKnown(value:StoredSession):void {
+  const stored=writeSession(value);
+  if (!stored) removeSession(keyFor(value.order_id,value.session_id));
+  known.set(keyFor(value.order_id,value.session_id),{value,stored});
+}
+// The server has the outcome (or will never take it). A record that stays is ignored for this visit.
+function endSession(key:string):void {
+  if (removeSession(key)) known.delete(key);
+  else known.set(key,null);
 }
 // Removes every record of this feature that is unreadable or past the limit; returns this order's keys.
 function sweep(orderId:string):string[] {
@@ -61,6 +85,8 @@ function sweep(orderId:string):string[] {
   } catch { return []; }
   return keys.filter(key => {
     const value=readSession(key);
+    // Unreadable for now: leave it; what this page knows is added by keysOf.
+    if (value===undefined) return false;
     if (!value || Date.now()-value.started>MAX_AGE_MS) { removeSession(key);return false; }
     return value.order_id===orderId;
   });
@@ -79,14 +105,16 @@ async function post(value:StoredSession,outcome:WorkspaceDownloadOutcome,report:
 async function send(value:StoredSession,report:Report):Promise<WorkspaceOutcomeReport> {
   const result=await post(value,value.outcome ?? 'failed',report);
   if (result.state==='later' && result.busy===true && !busyThisLoad.has(value.session_id)) { busyThisLoad.add(value.session_id);value.tries++; }
-  if (result.state!=='later' || value.tries>=MAX_TRIES || !writeSession(value)) forgetSession(keyFor(value.order_id,value.session_id));
+  const key=keyFor(value.order_id,value.session_id);
+  if (result.state!=='later' || value.tries>=MAX_TRIES) endSession(key);
+  else if (known.has(key)) storeKnown(value);
+  // A record from an earlier visit or another tab: if it cannot be updated, this visit sends it again from memory.
+  else if (!writeSession(value)) { removeSession(key);known.set(key,{value,stored:false}); }
   return result;
 }
 
 // Sessions this tab is downloading (no promise yet) or reporting (its finish).
 const here=new Map<string,Promise<WorkspaceOutcomeReport>|null>();
-// Questions storage refused (blocked or full): kept for this visit only.
-const asking=new Map<string,StoredSession>();
 export interface DownloadTracker {
   // Records the outcome, then reports it. Never rejects.
   finish(outcome:WorkspaceDownloadOutcome):Promise<WorkspaceOutcomeReport>;
@@ -109,20 +137,18 @@ export async function trackWorkspaceDownload(orderId:string,sessionId:string,rep
     locked=await Promise.race([granted,new Promise<boolean>(resolve => setTimeout(resolve,2000,false))]).catch(() => false);
   }
   const value:StoredSession={order_id:orderId,session_id:sessionId,outcome:null,started:Date.now(),tries:0};
-  if (locked) writeSession(value);
+  known.set(keyFor(orderId,sessionId),{value,stored:locked && writeSession(value)});
   let finished:Promise<WorkspaceOutcomeReport>|null=null;
   return {ask:() => {
     if (finished) return;
     finished=Promise.resolve({state:'later'});
     value.asked=true;
-    // The older record would read as a download to report as failed.
-    if (!writeSession(value)) { asking.set(keyFor(orderId,sessionId),value);forgetSession(keyFor(orderId,sessionId)); }
+    storeKnown(value);
     release();here.delete(sessionId);
   },finish:outcome => finished ??= (() => {
-    // A tab closed while reporting re-sends this same outcome next time. If
-    // the outcome cannot be stored, no record may stay that would read as failed.
+    // A tab closed while reporting re-sends this same outcome next time.
     value.outcome=outcome;
-    if (!writeSession(value)) forgetSession(keyFor(orderId,sessionId));
+    storeKnown(value);
     const done=send(value,report).finally(() => { release();here.delete(sessionId); });
     here.set(sessionId,done);
     return done;
@@ -161,7 +187,7 @@ export function reportUnfinishedWorkspaceDownloads(orderId:string,report:Report=
   if (running) return running;
   const work=(async () => {
     let gaveBack=false;
-    for (const key of sweep(orderId)) {
+    for (const key of keysOf(orderId)) {
       const result=await reconcileOne(key,report).catch(() => null);
       if (result && result.state!=='later') notices.set(orderId,result);
       if (result?.state==='recorded' && result.result.slot_returned===true) gaveBack=true;
@@ -185,8 +211,7 @@ export function askedWorkspaceDownloads(orderId:string):AskedDownload[] {
   const add=(value:StoredSession|null|undefined) => {
     if (value?.asked && !value.outcome && !here.has(value.session_id) && !waiting.some(item => item.sessionId === value.session_id)) waiting.push({sessionId:value.session_id,started:value.started});
   };
-  for (const key of sweep(orderId)) add(readCurrent(key));
-  for (const value of asking.values()) if (value.order_id === orderId) add(value);
+  for (const key of keysOf(orderId)) add(readCurrent(key));
   return waiting.sort((a,b) => a.started-b.started);
 }
 // The buyer's answer to "Did all files arrive?". The question stays until the
@@ -195,9 +220,9 @@ export function askedWorkspaceDownloads(orderId:string):AskedDownload[] {
 export async function answerWorkspaceDownload(orderId:string,sessionId:string,outcome:WorkspaceDownloadOutcome,
   report:Report=reportWorkspaceDownloadOutcome):Promise<WorkspaceOutcomeReport> {
   const key=keyFor(orderId,sessionId);
-  const value=readCurrent(key) ?? asking.get(key) ?? {order_id:orderId,session_id:sessionId,outcome:null,started:Date.now(),tries:0};
+  const value=readCurrent(key) ?? {order_id:orderId,session_id:sessionId,outcome:null,started:Date.now(),tries:0};
   const result=await post(value,outcome,report);
-  if (result.state!=='later') { forgetSession(key);asking.delete(key); }
+  if (result.state!=='later') endSession(key);
   return result;
 }
 
