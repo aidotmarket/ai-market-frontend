@@ -180,11 +180,77 @@ describe('inquiry thread return from a message email', () => {
   const uuid = '3f2c8a51-9b7e-4d10-a6c2-5e8f0b1d7a94';
   const thread = `/dashboard/inquiries/${uuid}`;
 
-  it.each(['oauth', 'email'] as const)('keeps exactly /dashboard/inquiries/{uuid} for %s, once', (method) => {
-    saveRequestAuthReturn(method, thread);
-    expect(JSON.parse(storageFor(method).getItem('request_auth_return')!)).toEqual({ path: thread, deadline: expect.any(Number) });
-    expect(consumeRequestAuthReturn(method, '/listings')).toBe(thread);
-    expect(consumeRequestAuthReturn(method, '/listings')).toBe('/listings');
+  const alice = 'alice@example.test';
+  const bob = 'bob@example.test';
+  const inquirySlots = () => Object.keys(localStorage).filter((key) => key.startsWith('request_auth_return:inquiry:'));
+
+  it('keeps exactly /dashboard/inquiries/{uuid} for oauth, once', () => {
+    saveRequestAuthReturn('oauth', thread);
+    expect(JSON.parse(sessionStorage.getItem('request_auth_return')!)).toEqual({ path: thread, deadline: expect.any(Number) });
+    expect(consumeRequestAuthReturn('oauth', '/listings')).toBe(thread);
+    expect(consumeRequestAuthReturn('oauth', '/listings')).toBe('/listings');
+  });
+
+  it('keeps an email thread return only in the slot of the requesting address, with no readable address, once', () => {
+    saveRequestAuthReturn('email', thread, null, alice);
+    expect(localStorage.getItem('request_auth_return')).toBeNull();
+    expect(inquirySlots()).toHaveLength(1);
+    expect(JSON.parse(localStorage.getItem(inquirySlots()[0])!)).toEqual({ path: thread, deadline: expect.any(Number) });
+    expect(JSON.stringify(localStorage).toLowerCase()).not.toContain('alice');
+    expect(consumeRequestAuthReturn('email', '/listings', alice)).toBe(thread);
+    expect(inquirySlots()).toEqual([]);
+    expect(consumeRequestAuthReturn('email', '/listings', alice)).toBe('/listings');
+  });
+
+  it('compares the address without regard to case or surrounding spaces', () => {
+    saveRequestAuthReturn('email', thread, null, ' Alice@Example.TEST ');
+    expect(consumeRequestAuthReturn('email', '/listings', 'aLiCe@example.test')).toBe(thread);
+  });
+
+  it.each([
+    ['Alice confirms first', [alice, bob]], ['Bob confirms first', [bob, alice]],
+  ] as const)('two people in one browser each reach only their own thread: %s', (_, order) => {
+    const threadOf = { [alice]: thread, [bob]: `/dashboard/inquiries/${'b'.repeat(8)}-9b7e-4d10-a6c2-5e8f0b1d7a94` };
+    saveRequestAuthReturn('email', threadOf[alice], null, alice);
+    saveRequestAuthReturn('email', threadOf[bob], null, bob);
+    expect(inquirySlots()).toHaveLength(2);
+    expect(consumeRequestAuthReturn('email', '/listings', order[0])).toBe(threadOf[order[0]]);
+    expect(inquirySlots()).toHaveLength(1);
+    expect(consumeRequestAuthReturn('email', '/listings', order[1])).toBe(threadOf[order[1]]);
+    expect(inquirySlots()).toEqual([]);
+  });
+
+  it('another account, or an unknown one, gets the usual page and leaves the slot for its owner', () => {
+    saveRequestAuthReturn('email', thread, null, bob);
+    expect(consumeRequestAuthReturn('email', '/listings', alice)).toBe('/listings');
+    expect(consumeRequestAuthReturn('email', '/listings')).toBe('/listings');
+    expect(consumeRequestAuthReturn('email', '/listings', '')).toBe('/listings');
+    expect(inquirySlots()).toHaveLength(1);
+    expect(consumeRequestAuthReturn('email', '/listings', bob)).toBe(thread);
+  });
+
+  it('saves no email thread return without an address', () => {
+    saveRequestAuthReturn('email', thread);
+    expect(localStorage.length).toBe(0);
+    expect(consumeRequestAuthReturn('email', '/listings', alice)).toBe('/listings');
+  });
+
+  it('a newer request by the same address replaces only its own thread return', () => {
+    const other = `/dashboard/inquiries/${'c'.repeat(8)}-9b7e-4d10-a6c2-5e8f0b1d7a94`;
+    saveRequestAuthReturn('email', thread, null, bob);
+    saveRequestAuthReturn('email', thread, null, alice);
+    saveRequestAuthReturn('email', other, null, 'ALICE@example.test');
+    expect(inquirySlots()).toHaveLength(2);
+    saveRequestAuthReturn('email', path, null, alice);
+    expect(inquirySlots()).toHaveLength(1);
+    expect(consumeRequestAuthReturn('email', '/listings', alice)).toBe(path);
+    expect(consumeRequestAuthReturn('email', '/listings', bob)).toBe(thread);
+  });
+
+  it('the shared email slot never yields a thread return, even if one is written there', () => {
+    localStorage.setItem('request_auth_return', JSON.stringify({ path: thread, deadline: Date.now() + 1000 }));
+    expect(consumeRequestAuthReturn('email', '/listings', alice)).toBe('/listings');
+    expect(localStorage.getItem('request_auth_return')).toBeNull();
   });
 
   it('keeps an upper-case UUID verbatim', () => {
@@ -192,15 +258,21 @@ describe('inquiry thread return from a message email', () => {
     expect(consumeRequestAuthReturn('oauth', '/listings')).toBe(`/dashboard/inquiries/${uuid.toUpperCase()}`);
   });
 
-  it('keeps the 30 minute limit', () => {
+  it('keeps the 30 minute limit and removes expired slots of any address', () => {
     vi.useFakeTimers();
     try {
-      saveRequestAuthReturn('email', thread);
+      saveRequestAuthReturn('email', thread, null, alice);
       vi.advanceTimersByTime(30 * 60_000 - 1);
-      expect(consumeRequestAuthReturn('email', '/listings')).toBe(thread);
-      saveRequestAuthReturn('email', thread);
-      vi.advanceTimersByTime(30 * 60_000);
-      expect(consumeRequestAuthReturn('email', '/listings')).toBe('/listings');
+      expect(consumeRequestAuthReturn('email', '/listings', alice)).toBe(thread);
+      saveRequestAuthReturn('email', thread, null, alice);
+      vi.advanceTimersByTime(10 * 60_000);
+      saveRequestAuthReturn('email', thread, null, bob);
+      vi.advanceTimersByTime(20 * 60_000);
+      // Alice's slot expired: removed by Bob's sign-in, which still finds his own.
+      expect(inquirySlots()).toHaveLength(2);
+      expect(consumeRequestAuthReturn('email', '/listings', bob)).toBe(thread);
+      expect(inquirySlots()).toEqual([]);
+      expect(consumeRequestAuthReturn('email', '/listings', alice)).toBe('/listings');
     } finally { vi.useRealTimers(); }
   });
 
@@ -221,18 +293,22 @@ describe('inquiry thread return from a message email', () => {
     `dashboard/inquiries/${uuid}`, `/DASHBOARD/inquiries/${uuid}`, `/dashboard/Inquiries/${uuid}`,
   ])('refuses %j for both sign-in methods', (target) => {
     for (const method of ['oauth', 'email'] as const) {
-      saveRequestAuthReturn(method, thread);
-      saveRequestAuthReturn(method, target);
+      saveRequestAuthReturn(method, thread, null, alice);
+      saveRequestAuthReturn(method, target, null, alice);
       expect(storageFor(method).getItem('request_auth_return')).toBeNull();
-      expect(consumeRequestAuthReturn(method, '/listings')).toBe('/listings');
+      expect(inquirySlots()).toEqual([]);
+      expect(consumeRequestAuthReturn(method, '/listings', alice)).toBe('/listings');
     }
   });
 
   it('refuses a tampered stored path even with a valid deadline', () => {
-    localStorage.setItem('request_auth_return', JSON.stringify({ path: `${thread}/x`, deadline: Date.now() + 1000 }));
-    expect(consumeRequestAuthReturn('email', '/listings')).toBe('/listings');
-    localStorage.setItem('request_auth_return', JSON.stringify({ path: thread, deadline: Date.now() + 31 * 60_000 }));
-    expect(consumeRequestAuthReturn('email', '/listings')).toBe('/listings');
+    saveRequestAuthReturn('email', thread, null, alice);
+    const [slot] = inquirySlots();
+    localStorage.setItem(slot, JSON.stringify({ path: `${thread}/x`, deadline: Date.now() + 1000 }));
+    expect(consumeRequestAuthReturn('email', '/listings', alice)).toBe('/listings');
+    localStorage.setItem(slot, JSON.stringify({ path: thread, deadline: Date.now() + 31 * 60_000 }));
+    expect(consumeRequestAuthReturn('email', '/listings', alice)).toBe('/listings');
+    expect(inquirySlots()).toEqual([]);
   });
 });
 

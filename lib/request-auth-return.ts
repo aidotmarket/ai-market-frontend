@@ -83,10 +83,77 @@ function safeRequestPath(path?: string | null): string {
 // Email links may open in a new tab. Confirmation tokens still require the owner session.
 const storage = (method: Method) => method === 'email' ? localStorage : sessionStorage;
 
-export function saveRequestAuthReturn(method: Method, path?: string | null, continuation?: string | null): void {
+/*
+ * An inquiry thread return by email link is kept in localStorage, which every
+ * person using this browser shares. It is therefore tied to the address the
+ * link was requested for: one slot per address, keyed by a hash so no address
+ * is readable, and used only when the account signed in at the end has that
+ * address. Another person's slot stays for them until it expires.
+ */
+const INQUIRY_KEY_PREFIX = `${KEY}:inquiry:`;
+
+const normalisedAddress = (email?: string | null) => (typeof email === 'string' ? email.trim().toLowerCase() : '');
+
+/** 53-bit cyrb53 hash of the normalised address, as hex: a slot key, not a secret. */
+function addressHash(address: string): string {
+  let h1 = 0xdeadbeef;
+  let h2 = 0x41c6ce57;
+  for (let i = 0; i < address.length; i += 1) {
+    const ch = address.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 2654435761);
+    h2 = Math.imul(h2 ^ ch, 1597334677);
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(16);
+}
+
+const inquiryKey = (email?: string | null) => {
+  const address = normalisedAddress(email);
+  return address ? INQUIRY_KEY_PREFIX + addressHash(address) : '';
+};
+
+/** The stored path when the record is well formed and within its 30 minutes; '' otherwise. */
+function liveInquiryPath(raw: string | null): string {
+  try {
+    const saved = JSON.parse(raw || 'null');
+    return saved && Number.isFinite(saved.deadline) && saved.deadline > Date.now() && saved.deadline <= Date.now() + TTL
+      && typeof saved.path === 'string' && INQUIRY_THREAD_RETURN.test(saved.path) ? saved.path : '';
+  } catch { return ''; }
+}
+
+/** Remove every expired or malformed inquiry slot; live slots of other addresses stay. */
+function pruneInquiryReturns(): void {
+  const keys: string[] = [];
+  for (let i = 0; i < localStorage.length; i += 1) {
+    const key = localStorage.key(i);
+    if (key?.startsWith(INQUIRY_KEY_PREFIX)) keys.push(key);
+  }
+  for (const key of keys) if (!liveInquiryPath(localStorage.getItem(key))) localStorage.removeItem(key);
+}
+
+/**
+ * Remember where to return after sign-in. For an email link, `email` is the
+ * address the link is requested for; an inquiry thread return is kept only in
+ * that address's slot.
+ */
+export function saveRequestAuthReturn(
+  method: Method, path?: string | null, continuation?: string | null, email?: string | null,
+): void {
   try {
     const listing = continuation === LISTING_LOGIN_CONTINUATION_VALUE ? safeListingPath(path) : '';
-    const target = listing || safeRequestPath(path);
+    let target = listing || safeRequestPath(path);
+    if (method === 'email') {
+      pruneInquiryReturns();
+      const slot = inquiryKey(email);
+      const inquiry = !listing && INQUIRY_THREAD_RETURN.test(target);
+      // A new request by this address replaces its own earlier thread return, and only that one.
+      if (slot) {
+        if (inquiry) localStorage.setItem(slot, JSON.stringify({ path: target, deadline: Date.now() + TTL }));
+        else localStorage.removeItem(slot);
+      }
+      if (inquiry) target = '';
+    }
     if (target) {
       storage(method).setItem(KEY, JSON.stringify(listing
         ? { path: target, deadline: Date.now() + TTL, scope: LISTING_SCOPE }
@@ -95,14 +162,33 @@ export function saveRequestAuthReturn(method: Method, path?: string | null, cont
   } catch { /* Unavailable browser storage must not block sign-in. */ }
 }
 
-export function consumeRequestAuthReturn(method: Method, fallback: string): string {
+/**
+ * The return for a finished sign-in, used once. For an email link, pass the
+ * address of the account now signed in (after any second factor): an inquiry
+ * thread return is used only from that address's slot, compared without case.
+ */
+export function consumeRequestAuthReturn(method: Method, fallback: string, accountEmail?: string | null): string {
+  let inquiry = '';
+  if (method === 'email') {
+    try {
+      pruneInquiryReturns();
+      const slot = inquiryKey(accountEmail);
+      if (slot) {
+        inquiry = liveInquiryPath(localStorage.getItem(slot));
+        localStorage.removeItem(slot);
+      }
+    } catch { /* Unavailable storage uses the existing continuation. */ }
+  }
   try {
     const saved = JSON.parse(storage(method).getItem(KEY) || 'null');
     storage(method).removeItem(KEY);
+    if (inquiry) return inquiry;
     if (saved && Number.isFinite(saved.deadline) && saved.deadline > Date.now()
       && saved.deadline <= Date.now() + TTL) {
-      return (saved.scope === LISTING_SCOPE ? safeListingPath(saved.path) : safeRequestPath(saved.path)) || fallback;
+      const path = saved.scope === LISTING_SCOPE ? safeListingPath(saved.path) : safeRequestPath(saved.path);
+      // The shared email slot never carries a thread return: that needs the address binding above.
+      return (method === 'email' && INQUIRY_THREAD_RETURN.test(path) ? '' : path) || fallback;
     }
   } catch { /* Invalid or unavailable storage uses the existing continuation. */ }
-  return fallback;
+  return inquiry || fallback;
 }

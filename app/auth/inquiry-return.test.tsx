@@ -26,6 +26,9 @@ const account: User = {
 };
 const requests: InternalAxiosRequestConfig[] = [];
 let challengeLogin = false;
+// The account /auth/me reports: the one whose sign-in link was opened.
+let signedIn: User = account;
+const slotKeys = () => Object.keys(localStorage).filter((key) => key.startsWith(`${KEY}:inquiry:`));
 
 const fixtureAdapter = async (config: InternalAxiosRequestConfig) => {
   requests.push(config);
@@ -42,7 +45,7 @@ const fixtureAdapter = async (config: InternalAxiosRequestConfig) => {
       data = challengeLogin ? { requires_2fa: true, pre_auth_token: 'fixture-pre-auth', expires_in: 300 }
         : { access_token: 'fixture-token', token_type: 'bearer' }; break;
     case '/auth/2fa/verify': data = { access_token: 'fixture-token', token_type: 'bearer' }; break;
-    case '/auth/me': data = account; break;
+    case '/auth/me': data = signedIn; break;
     case '/connector-oauth/status': data = { enabled: false }; break;
     default: throw new Error('Unexpected request ' + config.url);
   }
@@ -70,6 +73,7 @@ beforeEach(async () => {
   localStorage.clear();
   requests.length = 0;
   challengeLogin = false;
+  signedIn = account;
   navigation.provider = 'google';
   (await import('@/api/client')).api.defaults.adapter = fixtureAdapter;
   (await import('@/store/auth')).useAuthStore.setState({
@@ -108,16 +112,26 @@ async function providerSignIn(provider: 'google' | 'github', loginHref: string, 
   if (twoFactor) await completeTwoFactor();
 }
 
-async function emailLinkSignIn(loginHref: string, twoFactor: boolean) {
+async function requestEmailLink(loginHref: string, email = account.email) {
   mount(loginHref, <pages.LoginForm />);
   fireEvent.click(screen.getByRole('button', { name: 'Use an email link' }));
-  fireEvent.change(screen.getByLabelText('Email'), { target: { value: account.email } });
+  fireEvent.change(screen.getByLabelText('Email'), { target: { value: email } });
   fireEvent.click(screen.getByRole('button', { name: 'Send email link' }));
   await screen.findByText(/Email link requested for/);
+}
+
+/** Open the sign-in link as `who`, in a fresh tab, with or without a second factor. */
+async function openEmailLink(twoFactor: boolean, who: User = account) {
   challengeLogin = twoFactor;
+  signedIn = who;
   sessionStorage.clear(); // The sign-in link can open in a fresh tab.
   mount('/auth/verify?token=magic-token', <pages.VerifyMagicLinkPage />);
   if (twoFactor) await completeTwoFactor();
+}
+
+async function emailLinkSignIn(loginHref: string, twoFactor: boolean) {
+  await requestEmailLink(loginHref);
+  await openEmailLink(twoFactor);
 }
 
 async function expectFinalRoute(target: string) {
@@ -143,7 +157,42 @@ describe.each([false, true])('from /login?redirect=/dashboard/inquiries/<uuid> w
   it('email sign-in link arrives at the thread, return used once', async () => {
     await emailLinkSignIn(threadLogin, twoFactor);
     await expectFinalRoute(thread);
+    expect(slotKeys()).toEqual([]);
     expect(requests.some(({ url }) => url === '/auth/2fa/verify')).toBe(twoFactor);
+  });
+});
+
+describe.each([false, true])('two people request email links in one browser, second factor = %s', (twoFactor) => {
+  const alice: User = { ...account, id: 'alice', email: 'alice@example.test' };
+  const bob: User = { ...account, id: 'bob', email: 'bob@example.test' };
+  const bobThread = `/dashboard/inquiries/${'b'.repeat(8)}-9b7e-4d10-a6c2-5e8f0b1d7a94`;
+  const threadOf = (who: User) => (who === alice ? thread : bobThread);
+
+  it.each([['Alice', 'Bob'], ['Bob', 'Alice']])('%s confirms first, then %s: each reaches only their own thread', async (first) => {
+    await requestEmailLink(threadLogin, alice.email);
+    await requestEmailLink(`/login?redirect=${encodeURIComponent(bobThread)}`, bob.email);
+    expect(JSON.stringify(localStorage)).not.toMatch(/alice|bob/);
+    const order = first === 'Alice' ? [alice, bob] : [bob, alice];
+    for (const [index, who] of order.entries()) {
+      await openEmailLink(twoFactor, who);
+      await expectFinalRoute(threadOf(who));
+      expect(slotKeys()).toHaveLength(1 - index);
+    }
+  });
+
+  it('the other account gets the usual page and the requester keeps their return', async () => {
+    await requestEmailLink(`/login?redirect=${encodeURIComponent(bobThread)}`, bob.email);
+    await openEmailLink(twoFactor, alice);
+    await expectFinalRoute('/listings');
+    expect(slotKeys()).toHaveLength(1);
+    await openEmailLink(twoFactor, bob);
+    await expectFinalRoute(bobThread);
+  });
+
+  it('matches the address without regard to upper or lower case', async () => {
+    await requestEmailLink(threadLogin, 'Alice@Example.TEST');
+    await openEmailLink(twoFactor, { ...alice, email: 'aLICE@example.test' });
+    await expectFinalRoute(thread);
   });
 });
 
@@ -165,16 +214,14 @@ describe('refused inquiry return shapes fall back to the usual landing page', ()
   });
 
   it('an expired email return (over 30 minutes) lands on /listings', async () => {
-    mount(threadLogin, <pages.LoginForm />);
-    fireEvent.click(screen.getByRole('button', { name: 'Use an email link' }));
-    fireEvent.change(screen.getByLabelText('Email'), { target: { value: account.email } });
-    fireEvent.click(screen.getByRole('button', { name: 'Send email link' }));
-    await screen.findByText(/Email link requested for/);
-    const saved = JSON.parse(localStorage.getItem(KEY)!);
+    await requestEmailLink(threadLogin);
+    const [slot] = slotKeys();
+    const saved = JSON.parse(localStorage.getItem(slot)!);
     expect(saved.path).toBe(thread);
-    localStorage.setItem(KEY, JSON.stringify({ ...saved, deadline: Date.now() - 1 }));
+    localStorage.setItem(slot, JSON.stringify({ ...saved, deadline: Date.now() - 1 }));
     mount('/auth/verify?token=magic-token', <pages.VerifyMagicLinkPage />);
     await expectFinalRoute('/listings');
+    expect(slotKeys()).toEqual([]);
   });
 
   it('a second OAuth callback does not reuse the thread return', async () => {

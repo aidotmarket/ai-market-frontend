@@ -27,13 +27,10 @@ const DUPLICATE_WARNING = 'The earlier reply may already have been sent. Sending
 
 const CLOSED_STATUSES: ReadonlySet<ConversationDetail['status']> = new Set(['closed', 'resolved']);
 
-/** True when the person is already typing in another field, which must keep its focus. */
-function isEditingElsewhere(field: HTMLElement): boolean {
+/** True when anything other than the page body (or the box itself) has focus: a field, button, link or open dialog keeps it. */
+function isFocusElsewhere(field: HTMLElement): boolean {
   const current = document.activeElement;
-  if (!(current instanceof HTMLElement) || current === field || current === document.body) return false;
-  return current.isContentEditable || current instanceof HTMLTextAreaElement || current instanceof HTMLSelectElement
-    || current instanceof HTMLInputElement && !['button', 'submit', 'reset', 'checkbox', 'radio', 'image', 'file', 'range', 'color']
-      .includes(current.type);
+  return !!current && current !== document.body && current !== field;
 }
 
 /**
@@ -219,7 +216,7 @@ function ConversationView({ id, actor, isCurrent }: { id: string; actor: string;
     if (focusDecided.current || loading || !conversation) return;
     focusDecided.current = true;
     const field = replyField.current;
-    if (!mayReply || !field || field.disabled || isEditingElsewhere(field)) return;
+    if (!mayReply || !field || field.disabled || isFocusElsewhere(field)) return;
     field.focus({ preventScroll: true });
     revealReplyBox(field, messageList.current);
     // A phone keyboard opens after focus and shrinks the visible area.
@@ -363,6 +360,7 @@ function ConversationView({ id, actor, isCurrent }: { id: string; actor: string;
           <input
             ref={replyField}
             type="text"
+            aria-label="Reply to this inquiry"
             disabled={replying || !!accepted}
             value={replyText}
             onChange={(e) => {

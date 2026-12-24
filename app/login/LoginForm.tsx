@@ -145,7 +145,7 @@ export default function LoginForm() {
     try {
       if (loginMode === 'magic-link') {
         setMagicLinkRequestedFor('');
-        saveRequestAuthReturn('email', searchParams.get('redirect'), searchParams.get(LISTING_LOGIN_CONTINUATION_PARAM));
+        saveRequestAuthReturn('email', searchParams.get('redirect'), searchParams.get(LISTING_LOGIN_CONTINUATION_PARAM), email);
         await requestMagicLink(email, 'register');
         setMagicLinkRequestedFor(email);
         toast('Email link requested', 'success');

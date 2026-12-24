@@ -131,6 +131,26 @@ it('does not take focus from another field the person is already using', async (
   expect(replyFocusCalls(input)).toHaveLength(0);
 });
 
+it.each([
+  ['a button in an open dialog', <div role="dialog" aria-modal="true" aria-label="Assistant" key="d"><button>Close assistant</button></div>, 'Close assistant'],
+  ['a link in the sidebar', <a href="#help" key="l">Help</a>, 'Help'],
+  ['a plain button', <button key="b">Filter</button>, 'Filter'],
+] as const)('does not take focus from %s', async (_, extra, name) => {
+  await openThread(extra);
+  const held = screen.getByText(name) as HTMLElement;
+  act(() => held.focus());
+  const input = await finishLoading();
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+  expect(document.activeElement).toBe(held);
+  expect(replyFocusCalls(input)).toHaveLength(0);
+});
+
+it('gives the reply box a name for screen readers', async () => {
+  await openThread();
+  const input = await finishLoading();
+  expect(screen.getByRole('textbox', { name: 'Reply to this inquiry' })).toBe(input);
+});
+
 it.each(['closed', 'resolved'] as const)('does nothing when the thread is %s', async (closed) => {
   status = closed;
   await openThread();
