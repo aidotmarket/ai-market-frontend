@@ -296,10 +296,16 @@ describe('legal sections sit outside the versioned texts', () => {
     const { container } = render(<PrivacyNoticePage />);
     const section = container.querySelector('section#vectoraiz')!;
     expect(section).not.toBeNull();
-    expect(container.textContent).toContain('Last Updated: December 11, 2026');
+    expect(container.textContent).toContain('Last Updated: December 24, 2026');
     expect(section.closest('.prose')).toBeNull();
     expect(section.textContent).toContain('It is separate from the Privacy Notice above.');
     section.remove();
+    // S2217 added only the screenshot section and the new date; take both back out.
+    const screenshots = container.querySelector('h2#support-screenshots')!;
+    screenshots.nextElementSibling!.remove();
+    screenshots.remove();
+    const dated = Array.from(container.querySelectorAll('p')).find(p => p.textContent === 'Last Updated: December 24, 2026')!;
+    dated.textContent = 'Last Updated: December 11, 2026';
     // Hash of the same render on main (51d692686) before this change.
     expect(sha256(container.firstElementChild!.innerHTML)).toBe('e4a52f02921688766a40a712e061cd9e1bbd5d867d54acfd1fe9e1b1cef05d32');
   });
