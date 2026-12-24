@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, screen, within } from '@testing-librar
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import OrderProblemReport, { problemDraftKey } from './OrderProblemReport';
 import type { ProblemReport, ProblemReportReceipt } from '@/api/orderProblemReport';
+import { clearProblemDraftsOnLogout } from '@/lib/order-problem-draft';
 
 const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const receipt = (replies = true): ProblemReportReceipt => ({ ticket_number: 'T-2026-000123', received_at: '2026-12-23T21:20:51Z', replies_in_account: replies });
@@ -250,6 +251,86 @@ describe('OrderProblemReport', () => {
     // The restored report repeats the unconfirmed request ID, so a reload does not file twice.
     expect(post.mock.calls[1][2]).toBe(post.mock.calls[0][2]);
     expect(window.sessionStorage.getItem(problemDraftKey('user-1', 'order-1'))).toBeNull();
+  });
+
+  it('stores the request ID as unknown when the send leaves, so a reload during the send repeats it', async () => {
+    const hanging = vi.fn((_order: string, _report: ProblemReport, _id: string, onDispatch?: () => void) => {
+      onDispatch?.(); return new Promise<ProblemReportReceipt>(() => {});
+    });
+    const view = render(<OrderProblemReport orderId="order-1" userId="user-1" send={hanging} />);
+    fill('Something else', 'hello');
+    send();
+    await settle();
+    const requestId = hanging.mock.calls[0][2];
+    expect(JSON.parse(window.sessionStorage.getItem(problemDraftKey('user-1', 'order-1'))!)).toEqual({
+      category: 'other', description: 'hello', pending: { report: { category: 'other', description: 'hello' }, requestId, unknown: true },
+    });
+    view.unmount();
+
+    // The reloaded form repeats the same request, also when the text was edited first.
+    const post = vi.fn().mockResolvedValueOnce(receipt()).mockResolvedValueOnce({ ...receipt(), ticket_number: 'T-2026-000124' });
+    render(<OrderProblemReport orderId="order-1" userId="user-1" send={post} />);
+    expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toBe('hello');
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'hello again' } });
+    send();
+    await screen.findByText(/^Your earlier report arrived\. Its ticket number is T-2026-000123\./);
+    expect(post.mock.calls[0][1]).toEqual({ category: 'other', description: 'hello' });
+    expect(post.mock.calls[0][2]).toBe(requestId);
+  });
+
+  it('does not store a pending request before the send leaves', async () => {
+    let reject!: (error: unknown) => void;
+    const post = vi.fn(() => new Promise<ProblemReportReceipt>((_, fail) => { reject = fail; }));
+    render(<OrderProblemReport orderId="order-1" userId="user-1" send={post} />);
+    fill('Something else', 'hello');
+    send();
+    await settle();
+    expect(JSON.parse(window.sessionStorage.getItem(problemDraftKey('user-1', 'order-1'))!).pending).toBeNull();
+    await act(async () => reject(new Error('Scoped session recovery in progress')));
+    expect(JSON.parse(window.sessionStorage.getItem(problemDraftKey('user-1', 'order-1'))!).pending.unknown).toBe(false);
+  });
+
+  it('writes nothing back after an explicit sign-out, even from a send still in flight', async () => {
+    let reject!: (error: unknown) => void;
+    const post = vi.fn((_order: string, _report: ProblemReport, _id: string, onDispatch?: () => void) => {
+      onDispatch?.(); return new Promise<ProblemReportReceipt>((_, fail) => { reject = fail; });
+    });
+    const view = render(<OrderProblemReport orderId="order-1" userId="user-1" send={post} />);
+    fill('Something else', 'private words');
+    send();
+    await settle();
+    expect(window.sessionStorage.getItem(problemDraftKey('user-1', 'order-1'))).toContain('private words');
+    clearProblemDraftsOnLogout();
+    expect(window.sessionStorage.getItem(problemDraftKey('user-1', 'order-1'))).toBeNull();
+    await act(async () => reject(timeout()));
+    expect(window.sessionStorage.getItem(problemDraftKey('user-1', 'order-1'))).toBeNull();
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'more private words' } });
+    expect(window.sessionStorage.getItem(problemDraftKey('user-1', 'order-1'))).toBeNull();
+    view.unmount();
+
+    // A form mounted after the sign-out keeps a draft again.
+    render(<OrderProblemReport orderId="order-1" userId="user-1" send={vi.fn()} />);
+    expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toBe('');
+    fill('Something else', 'new words');
+    expect(window.sessionStorage.getItem(problemDraftKey('user-1', 'order-1'))).toContain('new words');
+  });
+
+  it('shows a validation message in red after "Your earlier report arrived"', async () => {
+    const post = vi.fn().mockImplementationOnce(afterDispatch(timeout())).mockResolvedValueOnce(receipt());
+    render(<OrderProblemReport orderId="order-1" send={post} />);
+    fill('Something else', 'x');
+    send();
+    await screen.findByText(/^We could not confirm/);
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'x.' } });
+    send();
+    const arrived = await screen.findByText(/^Your earlier report arrived\./);
+    expect(arrived.className).toContain('text-gray-900');
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: ' ' } });
+    send();
+    const message = screen.getByText('Write a few words about what happened.');
+    expect(message.className).toContain('text-red-800');
+    expect(message.className).not.toContain('text-gray-900');
+    expect(post).toHaveBeenCalledTimes(2);
   });
 
   it('still works when sessionStorage throws', async () => {

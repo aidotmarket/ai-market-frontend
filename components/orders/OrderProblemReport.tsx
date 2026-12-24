@@ -5,6 +5,9 @@ import {
   EARLIER_STILL_UNKNOWN, PROBLEM_CATEGORIES, PROBLEM_DESCRIPTION_MAX, PROBLEM_REPORT_FAILURE_TEXT, SETTLES_UNKNOWN, SUPPORT_EMAIL,
   problemReportFailure, sendProblemReport, type ProblemCategory, type ProblemReport, type ProblemReportReceipt,
 } from '@/api/orderProblemReport';
+import { problemDraftGeneration, problemDraftKey } from '@/lib/order-problem-draft';
+
+export { problemDraftKey };
 
 export const PROBLEM_CHOICES: ReadonlyArray<{ value: ProblemCategory; label: string }> = [
   { value: 'download', label: 'The download did not work' },
@@ -20,8 +23,8 @@ type Pending = { report: ProblemReport; requestId: string; unknown: boolean };
 type Draft = { category: ProblemCategory | ''; description: string; pending: Pending | null };
 
 // The draft survives a forced sign-in or a reload in this tab only, and only
-// for the same account and order. Never localStorage.
-export const problemDraftKey = (userId: string, orderId: string) => 'aim.order-problem-report.v1:' + JSON.stringify([userId, orderId]);
+// for the same account and order. Never localStorage. An explicit sign-out
+// removes it (store/auth.ts logout); a lapsed session keeps it.
 const isCategory = (value: unknown): value is ProblemCategory => PROBLEM_CATEGORIES.includes(value as ProblemCategory);
 const sameReport = (a: ProblemReport, b: ProblemReport) => a.category === b.category && a.description === b.description;
 function readDraft(key: string | null): Draft {
@@ -37,8 +40,10 @@ function readDraft(key: string | null): Draft {
     return { category: isCategory(value.category) ? value.category : '', description: value.description, pending };
   } catch { return empty; }
 }
-function writeDraft(key: string | null, draft: Draft | null) {
-  if (!key) return;
+// generation: the sign-out generation the form was mounted in. After a later
+// sign-out this form writes nothing back.
+function writeDraft(key: string | null, generation: number, draft: Draft | null) {
+  if (!key || generation !== problemDraftGeneration()) return;
   try {
     if (!draft || (!draft.category && !draft.description && !draft.pending)) window.sessionStorage.removeItem(key);
     else window.sessionStorage.setItem(key, JSON.stringify(draft));
@@ -56,6 +61,7 @@ function withSupportLink(text: string): ReactNode {
 export default function OrderProblemReport({ orderId, userId, send = sendProblemReport }: { orderId: string; userId?: string; send?: Send }) {
   const draftKey = userId ? problemDraftKey(userId, orderId) : null;
   const [initial] = useState(() => readDraft(draftKey));
+  const [generation] = useState(problemDraftGeneration);
   const [category, setCategory] = useState<ProblemCategory | ''>(initial.category);
   const [description, setDescription] = useState(initial.description);
   const [sending, setSending] = useState(false);
@@ -68,14 +74,14 @@ export default function OrderProblemReport({ orderId, userId, send = sendProblem
   const receiptRef = useRef<HTMLDivElement>(null);
   const ids = useId();
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
-  useEffect(() => { if (!receipt) writeDraft(draftKey, { category, description, pending: pending.current }); }, [draftKey, category, description, receipt]);
+  useEffect(() => { if (!receipt) writeDraft(draftKey, generation, { category, description, pending: pending.current }); }, [draftKey, generation, category, description, receipt]);
   useEffect(() => { if (receipt) receiptRef.current?.focus(); }, [receipt]);
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
     if (sendingNow.current) return;
-    if (!category) { setProblem('Choose what went wrong.'); return; }
-    if (!description.trim()) { setProblem('Write a few words about what happened.'); return; }
+    if (!category) { setEarlierArrived(false); setProblem('Choose what went wrong.'); return; }
+    if (!description.trim()) { setEarlierArrived(false); setProblem('Write a few words about what happened.'); return; }
     const report: ProblemReport = { category, description };
     // After an unconfirmed attempt, an edited report first repeats that
     // attempt unchanged to learn whether it arrived; the edit is sent as a new
@@ -89,14 +95,19 @@ export default function OrderProblemReport({ orderId, userId, send = sendProblem
     let dispatched = false;
     sendingNow.current = true; setSending(true); setProblem(''); setEarlierArrived(false);
     try {
-      const result = await send(orderId, attempt.report, attempt.requestId, () => { dispatched = true; });
+      const result = await send(orderId, attempt.report, attempt.requestId, () => {
+        dispatched = true;
+        // Stored as unknown before the request leaves: a reload during the
+        // send repeats this request ID instead of filing the report again.
+        writeDraft(draftKey, generation, { category: report.category, description: report.description, pending: { ...attempt, unknown: true } });
+      });
       pending.current = null;
       if (repeating) {
-        writeDraft(draftKey, { category: report.category, description: report.description, pending: null });
+        writeDraft(draftKey, generation, { category: report.category, description: report.description, pending: null });
         if (mounted.current) setEarlierArrived(true);
         if (mounted.current) setProblem(`Your earlier report arrived. Its ticket number is ${result.ticket_number}. Your changes were not sent. Press Send to send them as a new report.`);
       } else {
-        writeDraft(draftKey, null);
+        writeDraft(draftKey, generation, null);
         if (mounted.current) setReceipt(result);
       }
     } catch (error) {
@@ -105,7 +116,7 @@ export default function OrderProblemReport({ orderId, userId, send = sendProblem
       else if (reason === 'unknown_outcome') attempt.unknown = true;
       else if (SETTLES_UNKNOWN.has(reason)) attempt.unknown = false;
       const stillUnknown = wasUnknown && attempt.unknown && reason !== 'unknown_outcome';
-      writeDraft(draftKey, { category: report.category, description: report.description, pending: pending.current });
+      writeDraft(draftKey, generation, { category: report.category, description: report.description, pending: pending.current });
       if (mounted.current) setProblem(PROBLEM_REPORT_FAILURE_TEXT[reason] + (stillUnknown ? ' ' + EARLIER_STILL_UNKNOWN : ''));
     } finally {
       sendingNow.current = false;
