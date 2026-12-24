@@ -159,14 +159,15 @@ export async function takeEarlierDownloadNotice(orderId:string):Promise<Workspac
   return notice;
 }
 
-// The newest session of this order whose save the page could not see, or null.
-export function askedWorkspaceDownload(orderId:string):string|null {
-  let newest:StoredSession|null=null;
+// Sessions of this order whose save the page could not see, oldest first.
+export interface AskedDownload {sessionId:string;started:number}
+export function askedWorkspaceDownloads(orderId:string):AskedDownload[] {
+  const waiting:AskedDownload[]=[];
   for (const key of sweep(orderId)) {
     const value=readSession(key);
-    if (value?.asked && !value.outcome && !here.has(value.session_id) && (!newest || value.started>newest.started)) newest=value;
+    if (value?.asked && !value.outcome && !here.has(value.session_id)) waiting.push({sessionId:value.session_id,started:value.started});
   }
-  return newest?.session_id ?? null;
+  return waiting.sort((a,b) => a.started-b.started);
 }
 // The buyer's answer to "Did all files arrive?". It is stored first, so an
 // unanswered report is sent again at the next visit. Never rejects.

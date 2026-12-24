@@ -214,19 +214,22 @@ describe('a session waiting for the buyer',() => {
     await tracker.finish('completed');
     await outcome.reportUnfinishedWorkspaceDownloads('order-1',report);
     expect(report).not.toHaveBeenCalled();
-    expect(outcome.askedWorkspaceDownload('order-1')).toBe('s-1');
-    expect(outcome.askedWorkspaceDownload('order-2')).toBeNull();
+    expect(outcome.askedWorkspaceDownloads('order-1').map(item => item.sessionId)).toEqual(['s-1']);
+    expect(outcome.askedWorkspaceDownloads('order-2')).toEqual([]);
   });
   it('the answer is stored before it is sent, and removed once the server has it',async () => {
     stored('order-1','s-1',{asked:true});
     const report=vi.fn(async () => { expect(read('order-1','s-1')).toMatchObject({outcome:'completed'});return completed; });
     expect(await outcome.answerWorkspaceDownload('order-1','s-1','completed',report)).toBe(completed);
     expect(read('order-1','s-1')).toBeNull();
-    expect(outcome.askedWorkspaceDownload('order-1')).toBeNull();
+    expect(outcome.askedWorkspaceDownloads('order-1')).toEqual([]);
   });
-  it('asks about the newest waiting session first',async () => {
-    stored('order-1','s-old',{asked:true,started:Date.now()-90000});stored('order-1','s-new',{asked:true});
-    expect(outcome.askedWorkspaceDownload('order-1')).toBe('s-new');
+  it('lists the waiting sessions oldest first, with the time each started',async () => {
+    const old=Date.now()-90000;
+    stored('order-1','s-new',{asked:true});stored('order-1','s-old',{asked:true,started:old});
+    const waiting=outcome.askedWorkspaceDownloads('order-1');
+    expect(waiting.map(item => item.sessionId)).toEqual(['s-old','s-new']);
+    expect(waiting[0].started).toBe(old);
   });
 });
 
