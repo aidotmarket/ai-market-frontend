@@ -25,6 +25,13 @@ describe('reportWorkspaceDownloadOutcome',() => {
     expect(await reportWorkspaceDownloadOutcome('o','s','completed',noWait)).toEqual({state:'recorded',
       result:{outcome:'completed',counted:true,slot_returned:false,downloads_remaining:2,code:null}});
   });
+  it("reads 'completed' past the limit (the resumed session finished) as recorded, with the current count",async () => {
+    client.post.mockResolvedValue({data:ok({outcome:'completed',counted:true,slot_returned:false,already_recorded:true,downloads_remaining:0,
+      failed_download_returns_remaining:0,code:null,message:'Download complete. You have 0 downloads remaining.'})});
+    expect(await reportWorkspaceDownloadOutcome('o','s','completed',noWait)).toEqual({state:'recorded',
+      result:{outcome:'completed',counted:true,slot_returned:false,downloads_remaining:0,code:null}});
+    expect(client.post).toHaveBeenCalledOnce();
+  });
   it('treats an already recorded different outcome as final and keeps the recorded one',async () => {
     client.post.mockRejectedValue(refused(409,{...ok({outcome:'completed',counted:true,slot_returned:false,already_recorded:true,downloads_remaining:2}),code:'DOWNLOAD_OUTCOME_ALREADY_RECORDED'}));
     expect(await reportWorkspaceDownloadOutcome('o','s','failed',noWait)).toEqual({state:'recorded',
@@ -32,8 +39,8 @@ describe('reportWorkspaceDownloadOutcome',() => {
     expect(client.post).toHaveBeenCalledOnce();
   });
   it.each([
-    ['DOWNLOAD_NOT_FINISHED',{code:'DOWNLOAD_NOT_FINISHED',message:'…',downloads_remaining:1},1],
-    ['another 409 code',{code:'SOME_FUTURE_CODE'},null],
+    ['an unknown code with a count',{code:'SOME_FUTURE_CODE',message:'…',downloads_remaining:1},1],
+    ['an unknown code without a count',{code:'SOME_FUTURE_CODE'},null],
   ])('drops the report on 409 %s',async (_name,detail,remaining) => {
     client.post.mockRejectedValue(refused(409,detail));
     expect(await reportWorkspaceDownloadOutcome('o','s','completed',noWait)).toEqual({state:'dropped',downloads_remaining:remaining});

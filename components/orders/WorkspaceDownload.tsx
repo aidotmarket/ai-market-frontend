@@ -136,12 +136,16 @@ export default function WorkspaceDownload({orderId,deliveryAccessState,requestGr
         void report.then(result => { if (mounted.current && attempt.current === mine) setNote(countNote(result,'this')); });
       }
       // A refused start (for example a returned session's request ID) never retries that ID.
-      if (!tracker && axios.isAxiosError(failure) && failure.response?.status === 409) pendingStart.current=null;
+      const refusedStart=!tracker && axios.isAxiosError(failure) && failure.response?.status === 409;
+      if (refusedStart) pendingStart.current=null;
+      const startCode=refusedStart ? ((failure.response?.data as {detail?:{code?:unknown}}|undefined)?.detail?.code) : undefined;
       if (mounted.current) {
         setMessage('');
         if (operation.signal.aborted || (choosingFolder && failure instanceof DOMException && failure.name === 'AbortError')) setMessage(`Download cancelled. Any completed files remain in ${picker ? 'your selected folder' : 'your Downloads location'}.`);
         else if (failure instanceof WorkspaceDownloadError && failure.code === 'file_changed') setError('The seller’s file has changed since approval. Contact the seller before downloading it again.');
         else if (failure instanceof WorkspaceDownloadError && failure.code === 'memory') setError('This file is too large for your browser to hold in memory. Use Chrome, Edge, or another browser that can save to a folder to download large files.');
+        // The server closed that session after its failed report; the next press starts a new one.
+        else if (startCode === 'DOWNLOAD_SESSION_RETURNED') setError('That download was closed because it did not finish. Start a new download.');
         else if (axios.isAxiosError(failure) && [403,404].includes(failure.response?.status ?? 0)) setError('This purchase does not currently include download access. Check your order details, or contact support for help.');
         else setError(`The download could not be completed. Any completed files remain in ${picker ? 'your selected folder' : 'your Downloads location'}. Check your purchase before trying again.`);
       }

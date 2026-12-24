@@ -185,12 +185,22 @@ describe('request IDs',() => {
     expect(grant.mock.calls[1][2]).not.toBe(grant.mock.calls[0][2]);
     expect(JSON.stringify(outcome.mock.calls)).not.toContain(String(grant.mock.calls[1][2]));
   });
-  it('drops a request ID the server refused with 409 at the start, such as a returned session',async () => {
+  it('says a returned session was closed, drops its request ID and starts a new download',async () => {
     folder();stream.mockResolvedValue('ai-market-z');
-    const grant=vi.fn().mockRejectedValueOnce(Object.assign(new Error('409'),{isAxiosError:true,response:{status:409,data:{detail:{code:'DOWNLOAD_SESSION_RETURNED'}}}}))
+    const grant=vi.fn().mockRejectedValueOnce(Object.assign(new Error('409'),{isAxiosError:true,response:{status:409,data:{detail:{code:'DOWNLOAD_SESSION_RETURNED',
+      message:'That download was closed because it did not finish. Start a new download.'}}}}))
       .mockResolvedValueOnce(bundle());
     render(<WorkspaceDownload orderId="order-1" requestGrant={grant}/>);
-    click();await screen.findByRole('alert');
+    click();expect((await screen.findByRole('alert')).textContent).toBe('That download was closed because it did not finish. Start a new download.');
+    click();await screen.findByText(/Saved 1 file/);
+    expect(grant.mock.calls[1][2]).not.toBe(grant.mock.calls[0][2]);
+  });
+  it('drops a request ID refused with another 409 at the start, with the usual text',async () => {
+    folder();stream.mockResolvedValue('ai-market-z');
+    const grant=vi.fn().mockRejectedValueOnce(Object.assign(new Error('409'),{isAxiosError:true,response:{status:409,data:{detail:'Conflict'}}}))
+      .mockResolvedValueOnce(bundle());
+    render(<WorkspaceDownload orderId="order-1" requestGrant={grant}/>);
+    click();expect((await screen.findByRole('alert')).textContent).toMatch(/^The download could not be completed\./);
     click();await screen.findByText(/Saved 1 file/);
     expect(grant.mock.calls[1][2]).not.toBe(grant.mock.calls[0][2]);
   });
