@@ -92,11 +92,8 @@ export default function SellerListingEditor({ assistant: providedAssistant, acti
   const looksGood = useRef<HTMLButtonElement>(null);
   const reviewCard = useRef<HTMLDivElement>(null);
   const refocusReview = useRef(false);
-  // Where the focused field sat before the card moved, so a press on a lower field does not move it under the pointer.
-  const focusAnchor = useRef<{ element: Element; top: number; from: DraftField } | null>(null);
-  const pointerHeld = useRef(false);
-  // Space kept where the card was when scrolling alone cannot hold the clicked field in place (the page is near its top).
-  const [cardSpace, setCardSpace] = useState<{ from: DraftField; to: DraftField; height: number } | null>(null);
+  // A press on a field makes it active when the button is released, so the review card does not move under the pointer.
+  const press = useRef<{ field: DraftField; focused: boolean; stop: () => void } | null>(null);
   // Mirrors the @min-[65rem] container query: when allAI sits below the form, the review card follows the active field.
   const [stacked, setStacked] = useState(false);
   const activeFieldEmpty = !(activeField === 'tags' ? tagsForSave : draft[activeField]).trim();
@@ -215,28 +212,11 @@ export default function SellerListingEditor({ assistant: providedAssistant, acti
     mounted.current = true;
     return () => { mounted.current = false; controller.current?.abort(); };
   }, []);
-  useEffect(() => {
-    const release = () => { pointerHeld.current = false; };
-    window.addEventListener('pointerup', release, true);
-    window.addEventListener('pointercancel', release, true);
-    return () => { window.removeEventListener('pointerup', release, true); window.removeEventListener('pointercancel', release, true); };
-  }, []);
-  useLayoutEffect(() => {
-    const anchor = focusAnchor.current;
-    focusAnchor.current = null;
-    const shift = () => anchor ? anchor.element.getBoundingClientRect().top - anchor.top : 0;
-    if (Math.abs(shift()) >= 0.5) window.scrollBy({ top: shift(), behavior: 'instant' });
-    const left = shift();
-    if (anchor && left <= -0.5) setCardSpace({ from: anchor.from, to: activeField, height: -left });
-  }, [activeField]);
+  useEffect(() => () => { press.current?.stop(); press.current = null; }, []);
   useEffect(() => {
     if (!active || descriptionOnly) return;
     const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-    const reveal = () => activeFieldEditor.current?.scrollIntoView?.({ block: 'nearest', behavior: reducedMotion ? 'instant' : 'smooth' });
-    if (!pointerHeld.current) { reveal(); return; }
-    // The field was focused by a press: reveal its card once the button is released, not under the pointer.
-    window.addEventListener('pointerup', reveal, { once: true });
-    return () => window.removeEventListener('pointerup', reveal);
+    activeFieldEditor.current?.scrollIntoView?.({ block: 'nearest', behavior: reducedMotion ? 'instant' : 'smooth' });
   }, [active, activeField, descriptionOnly]);
   useLayoutEffect(() => {
     const section = editorSection.current;
@@ -314,9 +294,25 @@ export default function SellerListingEditor({ assistant: providedAssistant, acti
     if(field==='description' && typeof sourceVersion==='number' && proposalSourceVersion===sourceVersion)setDescriptionSourceVersion(sourceVersion);
     setProposals((current) => { const next = { ...current }; delete next[field]; return next; });
   };
+  // The press ends at its release, or at a key, context menu or change when the release never comes (native select
+  // popup, context menu). A new press replaces it without activating it.
+  const endPress = (activate: boolean) => {
+    const current = press.current;
+    if (!current) return;
+    press.current = null;
+    current.stop();
+    if (activate && current.focused) setActiveField(current.field);
+  };
+  const startPress = (field: DraftField) => {
+    endPress(false);
+    const events = ['pointerup', 'pointercancel', 'keydown', 'contextmenu', 'change', 'pointerdown'] as const;
+    const end = (event: Event) => endPress(event.type !== 'pointerdown');
+    events.forEach(type => window.addEventListener(type, end, true));
+    press.current = { field, focused: false, stop: () => events.forEach(type => window.removeEventListener(type, end, true)) };
+  };
   const focusField = (field: DraftField) => {
-    const element = document.activeElement;
-    focusAnchor.current = stacked && field !== activeField && element ? { element, top: element.getBoundingClientRect().top, from: activeField } : null;
+    if (press.current?.field === field) { press.current.focused = true; return; }
+    endPress(false);
     setActiveField(field);
   };
   const EditorFields = listingPolish ? 'fieldset' : 'div';
@@ -354,11 +350,11 @@ export default function SellerListingEditor({ assistant: providedAssistant, acti
       {assistant && <p className="text-sm text-gray-600">allAI requests use your existing starter credits. Editing and saving your draft do not use credits.</p>}
       {polish.panel}
       <EditorFields disabled={listingPolish ? editorReadOnly : undefined} className={descriptionOnly ? "grid gap-5" : "grid items-start gap-5 @min-[65rem]:grid-cols-[minmax(0,1fr)_360px]"}>
-        <div onPointerDownCapture={() => { pointerHeld.current = true; }} className="min-w-0 space-y-5 rounded-xl border border-gray-200 bg-white p-4 sm:p-6 [&_:is(input,select,textarea)]:text-base">
+        <div className="min-w-0 space-y-5 rounded-xl border border-gray-200 bg-white p-4 sm:p-6 [&_:is(input,select,textarea)]:text-base">
           {!descriptionOnly && <div className="rounded-lg bg-indigo-50 p-4"><label htmlFor={briefId} className="text-sm font-semibold text-indigo-950">Give allAI a starting point</label><p className="mt-1 text-xs leading-5 text-indigo-900">Tell her what the data covers and who it helps. Share information you want her to use for the listing.</p><textarea id={briefId} rows={3} maxLength={4000} value={brief} onChange={(event) => { if (!editBlocked()) setBrief(event.target.value); }} className={`${fieldClass} min-h-44`} placeholder="For example: weekly retail sales by region, covering 2024–2026…" /><p className="mt-3 text-xs text-indigo-900">allAI reads your file names and sizes to write the draft. It never opens your files.</p><button type="button" disabled={!assistant || isStreaming || !brief.trim()} onClick={() => ask('Draft my listing title, description, category and tags.')} className="mt-3 rounded-lg bg-[#3F51B5] px-4 py-2 text-sm font-semibold text-white disabled:opacity-50">{isStreaming ? 'allAI is working…' : 'Ask allAI to draft my listing'}</button>{assistant&&!brief.trim()&&<p className="mt-2 text-xs text-indigo-900">Describe your data above to ask allAI for a draft.</p>}</div>}
           {!descriptionOnly && <nav aria-label="Listing fields" className="flex flex-wrap gap-2">{fields.map(([field, fieldLabel]) => <button key={field} type="button" onClick={() => setActiveField(field)} aria-current={activeField === field ? 'step' : undefined} className={`${buttonClass} ${activeField === field ? 'border-indigo-300 bg-indigo-50 text-indigo-800' : ''}`}>{fieldLabel}{reviewed.includes(field) ? ' ✓' : ''}</button>)}</nav>}
           {Object.keys(proposals).length > 0 && <button type="button" onClick={() => fields.forEach(([field]) => accept(field))} className={buttonClass}>Use all allAI suggestions</button>}
-          {fields.map(([field, fieldLabel]) => <div key={field} ref={activeField === field ? activeFieldEditor : undefined}
+          {fields.map(([field, fieldLabel]) => <div key={field} ref={activeField === field ? activeFieldEditor : undefined} onPointerDown={() => startPress(field)}
             className={`rounded-lg border p-4 ${activeField !== field ? 'border-gray-100' :
               activeFieldEmpty && !descriptionOnly ? 'border-amber-300 bg-amber-50' : 'border-indigo-200 bg-indigo-50/30'}`}>
             <label htmlFor={`seller-listing-${field}${idSuffix}`} className="text-sm font-semibold text-gray-900">{fieldLabel}</label>
@@ -371,7 +367,6 @@ export default function SellerListingEditor({ assistant: providedAssistant, acti
             {field === 'description' && <p className="mt-2 text-xs text-gray-500">Anything you keep here, including file names, will be public.</p>}
             {proposals[field] && <div className="mt-3 rounded-lg border border-indigo-200 bg-white p-3"><p className="text-xs font-semibold text-indigo-800">allAI suggests</p>{field==='description'?<ListingMarkdown text={proposals[field]!.value}/>:<p className="mt-2 whitespace-pre-wrap break-words text-sm text-gray-800">{proposals[field]!.value}</p>}{proposals[field]!.reasoning && <p className="mt-2 text-xs text-gray-500">{proposals[field]!.reasoning}</p>}<div className="mt-3 flex gap-2"><button type="button" onClick={() => accept(field)} className={buttonClass}>Use suggestion</button><button type="button" onClick={() => setProposals((current) => { const next = { ...current }; delete next[field]; return next; })} className={buttonClass}>Keep mine</button></div></div>}
             {stacked && !descriptionOnly && activeField === field && <div className="mt-3">{reviewCardElement}</div>}
-            {stacked && cardSpace?.from === field && cardSpace.to === activeField && <div aria-hidden="true" style={{ height: cardSpace.height }} />}
           </div>)}
           <ListingLanguageSelect value={listingLanguage} allowUnknown={!isSavedCopy || !savedLanguage} disabled={saving || editorReadOnly} className={fieldClass}
             onChange={code => {

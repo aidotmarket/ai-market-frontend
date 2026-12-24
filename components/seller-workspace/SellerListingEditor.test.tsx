@@ -565,38 +565,116 @@ describe('allAI review card placement', () => {
     expect(document.activeElement).toBe(title);
   });
 
-  it('keeps a clicked lower field where it was when the card leaves the field above it', () => {
+  const cardIn = (name: string) => within(fieldBox(name)).queryByText(`Review ${name.toLowerCase()} with allAI`);
+  const press = (name: string, release = true) => {
+    const input = screen.getByLabelText(name);
+    fireEvent.pointerDown(input);
+    act(() => input.focus());
+    if (release) fireEvent.pointerUp(input);
+    return input;
+  };
+
+  it('moves nothing while a lower field is pressed and makes it active on release', () => {
     width = 800;
-    // The page is scrolled 100 px; the card under Title is 170 px tall, so scrolling can take back only 100 px of it.
-    let scrollY = 100;
-    const scrollBy = vi.fn(({ top }: { top: number }) => { scrollY = Math.max(0, scrollY + top); });
+    const scrollBy = vi.fn();
     vi.stubGlobal('scrollBy', scrollBy);
     render(<SellerListingEditor initialContent={content} />);
-    const description = screen.getByLabelText('Description');
-    const space = () => fieldBox('Title').querySelector<HTMLElement>('div[aria-hidden="true"]');
-    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
-      const above = (within(fieldBox('Title')).queryByText('Review title with allAI') ? 170 : 0) + parseFloat(space()?.style.height ?? '0');
-      return { top: this === description ? 530 + above - scrollY : 0, width: 0 } as DOMRect;
-    });
-    expect(description.getBoundingClientRect().top).toBe(600);
     scroll.mockClear();
-    fireEvent.pointerDown(description);
-    act(() => description.focus());
-    expect(within(fieldBox('Description')).getByText('Review description with allAI')).toBeTruthy();
-    expect(scrollBy).toHaveBeenCalledExactlyOnceWith({ top: -170, behavior: 'instant' });
-    expect(space()?.style.height).toBe('70px');
-    expect(description.getBoundingClientRect().top).toBe(600);
+    const description = press('Description', false);
     expect(document.activeElement).toBe(description);
-    // The card is revealed only after the button is released, so the field does not move while it is pressed.
+    expect(cardIn('Title')).toBeTruthy();
+    expect(cardIn('Description')).toBeNull();
     expect(scroll).not.toHaveBeenCalled();
     fireEvent.pointerUp(description);
+    expect(cardIn('Title')).toBeNull();
+    expect(cardIn('Description')).toBeTruthy();
     expect(scroll).toHaveBeenCalledOnce();
     expect(scroll.mock.contexts[0]).toBe(fieldBox('Description'));
+    expect(scroll.mock.calls[0][0]).toMatchObject({ block: 'nearest' });
+    expect(scrollBy).not.toHaveBeenCalled();
+  });
 
-    // Keyboard focus reveals the next field and its card at once; the kept space goes with the move.
+  it('leaves no empty space behind after repeated presses and field buttons', () => {
+    width = 800;
+    const scrollBy = vi.fn();
+    vi.stubGlobal('scrollBy', scrollBy);
+    render(<SellerListingEditor initialContent={content} />);
+    const names = ['Title', 'Description', 'Category', 'Tags'];
+    const onlyCardIn = (name: string) => {
+      names.forEach(other => expect(!!cardIn(other)).toBe(other === name));
+      names.forEach(other => expect(fieldBox(other).querySelector('div[aria-hidden="true"]')).toBeNull());
+    };
+    // (a) Description, Tags, Description again, then the field buttons Tags and Description.
+    press('Description'); onlyCardIn('Description');
+    press('Tags'); onlyCardIn('Tags');
+    press('Description'); onlyCardIn('Description');
+    const nav = screen.getByRole('navigation', { name: 'Listing fields' });
+    fireEvent.click(within(nav).getByRole('button', { name: 'Tags' })); onlyCardIn('Tags');
+    fireEvent.click(within(nav).getByRole('button', { name: 'Description' })); onlyCardIn('Description');
+    // (b) Down the fields in order from the top.
+    for (const name of names) { press(name); onlyCardIn(name); }
+    expect(scrollBy).not.toHaveBeenCalled();
+  });
+
+  it('does not let a lost release block a later keyboard or mouse change', () => {
+    width = 800;
+    render(<SellerListingEditor initialContent={content} />);
+    // The native Category popup may swallow the release.
+    press('Category', false);
+    expect(cardIn('Title')).toBeTruthy();
+    scroll.mockClear();
+    fireEvent.keyDown(document.activeElement!, { key: 'Tab' });
     act(() => screen.getByLabelText('Tags').focus());
-    expect(scroll).toHaveBeenCalledTimes(2);
-    expect(space()).toBeNull();
+    expect(cardIn('Tags')).toBeTruthy();
+    expect(scroll).toHaveBeenLastCalledWith(expect.objectContaining({ block: 'nearest' }));
+    expect(scroll.mock.contexts.at(-1)).toBe(fieldBox('Tags'));
+
+    // Focus moved by script or assistive technology, without a key, also ends the lost press.
+    press('Category', false);
+    act(() => screen.getByLabelText('Title').focus());
+    expect(cardIn('Title')).toBeTruthy();
+    fireEvent.pointerUp(document.body);
+    expect(cardIn('Title')).toBeTruthy();
+
+    // A new press replaces the lost one; the card waits for this press's release and goes to its field only.
+    press('Category', false);
+    const description = press('Description', false);
+    expect(cardIn('Title')).toBeTruthy();
+    fireEvent.pointerUp(description);
+    expect(cardIn('Description')).toBeTruthy();
+    expect(cardIn('Category')).toBeNull();
+
+    // Choosing from the popup without a release activates Category.
+    const category = press('Category', false);
+    fireEvent.change(category, { target: { value: '' } });
+    expect(cardIn('Category')).toBeTruthy();
+
+    // A context menu takes the release too.
+    press('Title', false);
+    fireEvent.contextMenu(screen.getByLabelText('Title'));
+    expect(cardIn('Title')).toBeTruthy();
+  });
+
+  it('makes the pressed field active when the press is cancelled', () => {
+    width = 800;
+    render(<SellerListingEditor initialContent={content} />);
+    const description = press('Description', false);
+    fireEvent.pointerCancel(description);
+    expect(cardIn('Description')).toBeTruthy();
+    // The press is over: a later release elsewhere changes nothing.
+    act(() => screen.getByLabelText('Tags').focus());
+    fireEvent.pointerUp(document.body);
+    expect(cardIn('Tags')).toBeTruthy();
+  });
+
+  it('moves the card at once on keyboard focus', () => {
+    width = 800;
+    render(<SellerListingEditor initialContent={content} />);
+    scroll.mockClear();
+    act(() => screen.getByLabelText('Category').focus());
+    expect(cardIn('Category')).toBeTruthy();
+    expect(scroll).toHaveBeenCalledOnce();
+    expect(scroll.mock.contexts[0]).toBe(fieldBox('Category'));
   });
 
   it('does not move focus later after Looks good on the last field', () => {
