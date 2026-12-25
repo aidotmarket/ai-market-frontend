@@ -40,8 +40,8 @@ describe('PrivacyNoticePage', () => {
     const headings = screen.getAllByRole('heading', { level: 2 });
     const index = headings.indexOf(heading);
     expect(headings[index - 1].textContent).toBe('How We Use Your Information');
-    expect(headings[index + 1].textContent).toBe('How We Share Your Information');
-    expect(screen.getByText('Last Updated: December 11, 2026')).toBeTruthy();
+    expect(headings[index + 1].textContent).toBe('Screenshots in problem reports');
+    expect(screen.getByText('Last Updated: December 24, 2026')).toBeTruthy();
     expect(heading.nextElementSibling?.textContent?.trim()).toBe('You can connect your ai.market account to an AI assistant such as Claude. You sign in on ai.market and approve what the assistant may access. You can revoke that access at any time under Connected apps in your account settings, or in the assistant.');
     expect(heading.nextElementSibling?.nextElementSibling?.textContent?.trim()).toBe('When the assistant uses ai.market on your behalf, we process your account details, organization membership, marketplace listings, your activity notices and your data requests, to answer that request. We do not receive your conversation with the assistant.');
     const recordsParagraph = screen.getByText(/We keep these security records for 12 months, then delete them\./);
@@ -55,5 +55,26 @@ describe('PrivacyNoticePage', () => {
     const providerParagraph = headings[index + 1].previousElementSibling;
     expect(providerParagraph?.textContent?.trim()).toBe('The assistant provider handles your conversation under its own privacy terms. Questions: privacy@ai.market.');
     expect(providerParagraph?.querySelector('a')?.getAttribute('href')).toBe('mailto:privacy@ai.market');
+  });
+
+  // Approved by Max, Event Ledger 11be4f7a-0a64-4a9c-a38b-0f18645f4292. Word for word.
+  const SCREENSHOT_TEXT = 'If you report a problem, you can add a screenshot. It may show personal or order information. We use it only to solve your request. Only you and our support team can see it. We store it with Cloudflare and delete it 90 days after your request is closed. We do not use it to train or run AI. Please hide card numbers and passwords.';
+
+  it.each(['', 'true'])('publishes the approved screenshot section after the AI section, whatever the screenshot setting (%j)', flag => {
+    vi.stubEnv('NEXT_PUBLIC_SUPPORT_SCREENSHOTS_ENABLED', flag);
+    const { container } = render(<PrivacyNoticePage />);
+    const heading = screen.getByRole('heading', { level: 2, name: 'Screenshots in problem reports' });
+    expect(heading.id).toBe('support-screenshots');
+    const headings = screen.getAllByRole('heading', { level: 2 });
+    const index = headings.indexOf(heading);
+    expect(headings[index - 1].textContent).toBe('AI assistants and connectors');
+    expect(headings[index + 1].textContent).toBe('How We Share Your Information');
+    const paragraph = heading.nextElementSibling!;
+    expect(paragraph.tagName).toBe('P');
+    expect(paragraph.textContent!.trim()).toBe(SCREENSHOT_TEXT);
+    expect(createHash('sha256').update(paragraph.textContent!.trim(), 'utf8').digest('hex'))
+      .toBe('89c6c4ad96931c63d0eba7f90153aa4eb56bc634cd73329ea1dcc1360c3a2b8b');
+    expect(paragraph.nextElementSibling).toBe(headings[index + 1]);
+    expect(container.querySelectorAll('#support-screenshots')).toHaveLength(1);
   });
 });
