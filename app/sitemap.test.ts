@@ -1,5 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+const { getAllPosts } = vi.hoisted(() => ({ getAllPosts: vi.fn() }));
+vi.mock('@/lib/blog', () => ({ getAllPosts }));
+
 const listingUrl = 'https://api.example.test/api/v1/public/sitemap-entries';
 const requestUrl = 'https://api.example.test/api/v1/public/request-sitemap-entries';
 const now = new Date('2026-10-11T12:00:00Z');
@@ -21,6 +24,7 @@ const staticPages = [
   ['/verified', 'monthly', 0.7],
   ['/management-team', 'monthly', 0.7],
   ['/investors', 'monthly', 0.7],
+  ['/blog', 'weekly', 0.8],
 ].map(([path, changeFrequency, priority]) => ({
   url: `https://ai.market${path}`,
   lastModified: now,
@@ -64,6 +68,8 @@ describe('sitemap', () => {
     vi.setSystemTime(now);
     vi.spyOn(console, 'warn').mockImplementation(() => {});
     vi.spyOn(console, 'error').mockImplementation(() => {});
+    getAllPosts.mockReset();
+    getAllPosts.mockReturnValue([]);
   });
 
   afterEach(() => {
@@ -218,6 +224,68 @@ describe('sitemap', () => {
       'https://api.example.test/api/v1/public/request-sitemap-entries',
       { next: { revalidate: 3600 } },
     );
+  });
+
+  it('lists /blog and every published blog post even when API_URL is unset', async () => {
+    vi.stubEnv('API_URL', undefined);
+    vi.stubEnv('NEXT_PUBLIC_API_URL', undefined);
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    getAllPosts.mockReturnValue([
+      { slug: 'where-to-find-ai-evaluation-data', date: '2026-10-14' },
+      { slug: 'missing-date', date: '' },
+      { slug: 'bad-date', date: 'not-a-date' },
+    ]);
+    const { default: sitemap } = await import('./sitemap');
+
+    const result = await sitemap();
+    expect(result).toEqual([
+      ...staticPages,
+      {
+        url: 'https://ai.market/blog/where-to-find-ai-evaluation-data',
+        lastModified: new Date('2026-10-14'),
+        changeFrequency: 'monthly',
+        priority: 0.7,
+      },
+      { url: 'https://ai.market/blog/missing-date', changeFrequency: 'monthly', priority: 0.7 },
+      { url: 'https://ai.market/blog/bad-date', changeFrequency: 'monthly', priority: 0.7 },
+    ]);
+    expect(result.find((entry) => entry.url === 'https://ai.market/blog/missing-date'))
+      .not.toHaveProperty('lastModified');
+    expect(result.find((entry) => entry.url === 'https://ai.market/blog/bad-date'))
+      .not.toHaveProperty('lastModified');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('appends blog posts after API feeds and keeps the rest of the sitemap when the blog read fails', async () => {
+    vi.stubGlobal('fetch', vi.fn((url: string) => healthyResponse(url)));
+    getAllPosts.mockReturnValueOnce([{ slug: 'aws', date: '2026-09-01T00:00:00Z' }]);
+    const { default: sitemap } = await import('./sitemap');
+
+    expect(await sitemap()).toEqual([...staticPages, listingPage, requestPage, {
+      url: 'https://ai.market/blog/aws',
+      lastModified: new Date('2026-09-01T00:00:00Z'),
+      changeFrequency: 'monthly',
+      priority: 0.7,
+    }]);
+
+    getAllPosts.mockImplementationOnce(() => { throw new Error('EACCES content/blog'); });
+    expect(await sitemap()).toEqual([...staticPages, listingPage, requestPage]);
+    expect(console.error).toHaveBeenCalledWith('Failed to read blog posts for sitemap:', expect.any(Error));
+  });
+
+  it('includes real published posts from content/blog', async () => {
+    vi.stubEnv('API_URL', undefined);
+    vi.stubEnv('NEXT_PUBLIC_API_URL', undefined);
+    const actual = await vi.importActual<typeof import('@/lib/blog')>('@/lib/blog');
+    getAllPosts.mockImplementation(actual.getAllPosts);
+    const { default: sitemap } = await import('./sitemap');
+
+    const urls = (await sitemap()).map((entry) => entry.url);
+    expect(urls).toContain('https://ai.market/blog');
+    expect(urls).toContain('https://ai.market/blog/where-to-find-ai-evaluation-data');
+    expect(urls.filter((url) => url.startsWith('https://ai.market/blog/')))
+      .toHaveLength(actual.getAllPosts().length);
   });
 
   it('redirects legacy download root and suffix URLs to AIM Data without dropping attribution', async () => {
