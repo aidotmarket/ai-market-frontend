@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { readAnonymousMessageStream } from '@/api/anonymousChat';
 import { sessionCsrf } from '@/lib/session-csrf';
 import type { ListingReadbackFence, ListingReturnOperation } from './listing-admission-http';
 import {
@@ -268,20 +269,20 @@ describe('listing-password-http offline request assertions across all nine mount
       body: JSON.stringify(advancePayload),
     });
 
-    // 9. /listing-continuity/return/stream (held 403 case fails closed without touching anonymous stream)
+    // 9. /listing-continuity/return/stream (403 fails closed without touching anonymous stream, and needs a fresh key)
     await expect(
       streamBoundListingQuestion(
         fetcher,
         apiOrigin,
-        { listingId, destination },
+        selection,
         boundGrant,
         'Post-handoff bound question?',
         'en',
         accessToken,
         signal,
-        () => turnId,
+        turnId,
       ),
-    ).resolves.toEqual({ interrupted: true });
+    ).resolves.toEqual({ response: { interrupted: true }, keyConsumed: true });
     expect(fetcher).toHaveBeenNthCalledWith(5, apiOrigin + LISTING_RETURN_STREAM_PATH, {
       ...baseFetchInit,
       headers: {
@@ -292,6 +293,7 @@ describe('listing-password-http offline request assertions across all nine mount
         flowId,
         listingId,
         destination,
+        attemptId,
         question: 'Post-handoff bound question?',
         locale: 'en',
       }),
@@ -591,40 +593,145 @@ describe('listing-password-http offline request assertions across all nine mount
     await expect(revokeListingFlow(fetcher, 'http://api.example.test', { flowId, listingId, destination }, credential, signal))
       .resolves.toBe(false);
     await expect(streamBoundListingQuestion(
-      fetcher, apiOrigin, { listingId, destination }, boundGrant, 'x'.repeat(4001), 'en', accessToken, signal, () => turnId,
-    )).resolves.toEqual({ outcome: 'message_too_long' });
+      fetcher, apiOrigin, selection, boundGrant, 'x'.repeat(4001), 'en', accessToken, signal, turnId,
+    )).resolves.toEqual({ response: { outcome: 'message_too_long' }, keyConsumed: false });
     expect(fetcher).not.toHaveBeenCalled();
   });
+});
 
-  it('handles bound stream SSE 200 and 429 rate-limit responses when enabled on BE', async () => {
-    const sseBody = new ReadableStream<Uint8Array>({
-      start(controller) {
-        controller.enqueue(new TextEncoder().encode('event: done\ndata: {"outcome":"answer"}\n\n'));
-        controller.close();
-      },
-    });
-    const sseRes = new Response(sseBody, {
-      status: 200,
+describe('POST /listing-continuity/return/stream (S2208 signed-in listing answers)', () => {
+  const question = 'Does the schema include a region column?';
+  const sseFrames = [
+    'event: progress\ndata: {"type":"progress","stage":"working"}\n\n',
+    'event: answer\ndata: {"type":"answer","outcome":"answer","locale":"en","text":"Yes."}\n\n',
+    'event: usage\ndata: {"token_usage":{"total_tokens":3}}\n\n',
+    'event: done\ndata: {"outcome":"answer"}\n\n',
+  ].join('');
+  const sse = (options: { type?: string; url?: string; redirected?: boolean; cache?: string } = {}) =>
+    makeResponse(LISTING_RETURN_STREAM_PATH, sseFrames, { type: 'text/event-stream', ...options });
+  const json = (status: number, payload: unknown) =>
+    makeResponse(LISTING_RETURN_STREAM_PATH, JSON.stringify(payload), { status });
+  const ask = (fetcher: typeof fetch, options: {
+    signal?: AbortSignal; key?: string; selection?: ListingPasswordSelection; grant?: ListingBoundGrant; question?: string;
+  } = {}) => streamBoundListingQuestion(fetcher, apiOrigin, options.selection ?? selection, options.grant ?? boundGrant,
+    options.question ?? question, 'en', accessToken, options.signal ?? new AbortController().signal, options.key ?? turnId);
+
+  it('sends exactly the five headers and the six body keys with the caller key, on the exact origin', async () => {
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(sse());
+    await ask(fetcher);
+    expect(fetcher).toHaveBeenCalledExactlyOnceWith(apiOrigin + LISTING_RETURN_STREAM_PATH, {
+      ...baseFetchInit,
       headers: {
-        'Cache-Control': 'no-store',
-        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Content-Type': 'application/json',
+        'X-Listing-Flow-Grant': credential,
+        'Idempotency-Key': turnId,
+        Authorization: `Bearer ${accessToken}`,
+        'X-CSRF-Token': sessionCsrf(accessToken),
       },
+      body: JSON.stringify({ flowId, listingId, destination, attemptId, question, locale: 'en' }),
     });
-    Object.defineProperty(sseRes, 'url', { value: apiOrigin + LISTING_RETURN_STREAM_PATH });
+    const init = fetcher.mock.calls[0][1]!;
+    expect(Object.keys(init.headers as Record<string, string>)).toHaveLength(5);
+    expect(Object.keys(JSON.parse(init.body as string))).toEqual(
+      ['flowId', 'listingId', 'destination', 'attemptId', 'question', 'locale']);
+  });
 
-    const fetcher = vi.fn<typeof fetch>()
-      .mockResolvedValueOnce(sseRes)
-      .mockResolvedValueOnce(makeResponse(LISTING_RETURN_STREAM_PATH, JSON.stringify({ error: 'rate_limited' }), { status: 429 }));
-    const signal = new AbortController().signal;
+  it.each(['text/event-stream', 'text/event-stream; charset=utf-8'])(
+    'returns a managed %s body that reads as progress, answer, usage, done and consumes the key', async type => {
+      const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(sse({ type }));
+      const result = await ask(fetcher);
+      expect(result.keyConsumed).toBe(true);
+      expect('body' in result.response && result.response.managedSignal).toBeInstanceOf(AbortSignal);
+      const names: Array<string | undefined> = [];
+      await readAnonymousMessageStream((result.response as { body: ReadableStream<Uint8Array> }).body,
+        (_event, name) => { names.push(name); }, 1_000, undefined, { maxBytes: 4096, isCurrent: () => true });
+      expect(names).toEqual(['progress', 'answer', 'usage', 'done']);
+    });
 
-    const first = await streamBoundListingQuestion(
-      fetcher, apiOrigin, { listingId, destination }, boundGrant, 'Valid bound question?', 'en', accessToken, signal, () => turnId,
-    );
-    expect('body' in first).toBe(true);
+  it.each([
+    ['wrong final URL', () => sse({ url: apiOrigin + '/listing-continuity/stream' })],
+    ['redirected', () => sse({ redirected: true })],
+    ['missing no-store', () => sse({ cache: 'private' })],
+    ['JSON content-type on 200', () => sse({ type: 'application/json' })],
+    ['text/plain content-type on 200', () => sse({ type: 'text/plain' })],
+    ['404', () => json(404, { detail: 'Not Found' })],
+    ['500', () => json(500, { error: 'internal' })],
+    ['409 with extra fields', () => json(409, { error: 'turn_conflict', status: 'pending', retryAfter: 1 })],
+    ['409 with an unknown status', () => json(409, { error: 'turn_conflict', status: 'queued' })],
+    ['409 with another error', () => json(409, { error: 'conflict', status: 'pending' })],
+    ['409 that is not JSON', () => makeResponse(LISTING_RETURN_STREAM_PATH, 'turn_conflict', { status: 409, type: 'text/plain' })],
+  ])('maps %s to unavailable and keeps the key for an exact retry', async (_case, reply) => {
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(reply());
+    await expect(ask(fetcher)).resolves.toEqual({ response: { interrupted: true }, keyConsumed: false });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
 
-    const second = await streamBoundListingQuestion(
-      fetcher, apiOrigin, { listingId, destination }, boundGrant, 'Valid bound question?', 'en', accessToken, signal, () => turnId,
-    );
-    expect(second).toEqual({ outcome: 'rate_limited' });
+  it('maps 429 rate_limited to the rate_limited outcome and consumes the key the server closed', async () => {
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(json(429, { error: 'rate_limited' }));
+    await expect(ask(fetcher)).resolves.toEqual({ response: { outcome: 'rate_limited' }, keyConsumed: true });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['403 unavailable', () => json(403, { error: 'unavailable' })],
+    ['403 with another body', () => makeResponse(LISTING_RETURN_STREAM_PATH, 'denied', { status: 403, type: 'text/plain' })],
+    ['429 with another error', () => json(429, { error: 'busy' })],
+    ['429 that is not JSON', () => makeResponse(LISTING_RETURN_STREAM_PATH, 'slow down', { status: 429, type: 'text/plain' })],
+  ])('maps %s to unavailable and consumes the key, which the server may have closed as interrupted', async (_case, reply) => {
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(reply());
+    await expect(ask(fetcher)).resolves.toEqual({ response: { interrupted: true }, keyConsumed: true });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['pending', { response: { interrupted: true, turnConflict: 'pending' }, keyConsumed: false }],
+    ['busy', { response: { interrupted: true, turnConflict: 'busy' }, keyConsumed: false }],
+    ['completed', { response: { interrupted: true }, keyConsumed: true }],
+    ['interrupted', { response: { interrupted: true }, keyConsumed: true }],
+    ['mismatch', { response: { interrupted: true }, keyConsumed: true }],
+  ])('maps 409 turn_conflict %s without retrying', async (status, expected) => {
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(json(409, { error: 'turn_conflict', status }));
+    await expect(ask(fetcher)).resolves.toEqual(expected);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it('maps a transport failure and a cancellation to unavailable without leaking the reply', async () => {
+    const failed = vi.fn<typeof fetch>().mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    await expect(ask(failed)).resolves.toEqual({ response: { interrupted: true }, keyConsumed: false });
+
+    const controller = new AbortController();
+    let resolveReply!: (response: Response) => void;
+    const reply = sse();
+    const cancel = vi.spyOn(reply.body!, 'cancel');
+    const held = vi.fn<typeof fetch>().mockReturnValueOnce(new Promise(resolve => { resolveReply = resolve; }));
+    const asking = ask(held, { signal: controller.signal });
+    controller.abort();
+    await expect(asking).resolves.toEqual({ response: { interrupted: true }, keyConsumed: false });
+    resolveReply(reply);
+    await vi.waitFor(() => expect(cancel).toHaveBeenCalled());
+
+    const already = vi.fn<typeof fetch>();
+    await expect(ask(already, { signal: controller.signal }))
+      .resolves.toEqual({ response: { interrupted: true }, keyConsumed: false });
+    expect(already).not.toHaveBeenCalled();
+  });
+
+  it('refuses invalid keys, selections and grants with zero I/O', async () => {
+    const fetcher = vi.fn<typeof fetch>();
+    for (const options of [
+      { key: '0000000A-0000-4000-8000-00000000008B' },
+      { key: '00000000-0000-4000-8000-00000000008' },
+      { key: `{${turnId}}` },
+      { key: '' },
+      { selection: { ...selection, attemptId: 'not-hex' } },
+      { selection: { ...selection, flowId: '00000000-0000-4000-8000-0000000000ff' } },
+      { selection: { ...selection, extra: true } as ListingPasswordSelection },
+      { grant: { ...boundGrant, credential: 'not-hex' } },
+      { grant: { ...boundGrant, scope: { ...boundGrant.scope, destination: '/listings/other' } } },
+      { question: '   ' },
+    ]) {
+      await expect(ask(fetcher, options)).resolves.toEqual({ response: { interrupted: true }, keyConsumed: false });
+    }
+    expect(fetcher).not.toHaveBeenCalled();
   });
 });

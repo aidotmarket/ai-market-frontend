@@ -9,7 +9,8 @@ export type ListingScope = Extract<FlowScope, { kind: 'listing' }>;
 export type ListingQuestionResponse =
   | { body: ReadableStream<Uint8Array>; managedSignal?: AbortSignal }
   | { outcome: AnonymousSafeOutcome }
-  | { interrupted: true };
+  /** `turnConflict`: the server is still answering this question (`pending`) or another one (`busy`). */
+  | { interrupted: true; turnConflict?: 'pending' | 'busy' };
 
 export type ListingQuestionSelection = { kind: 'turn'; ordinal: number } | { kind: 'draft'; draftRevision: number };
 export type ListingReturnIntent = {

@@ -927,42 +927,54 @@ export async function advanceListingBoundCheckpoint(
   }
 }
 
+export type ListingBoundQuestionResult = Readonly<{
+  response: ListingQuestionResponse;
+  /**
+   * True once the server is finished with this Idempotency-Key: the answer stream opened, a 409 said the turn
+   * completed, was interrupted or did not match, or the server answered 429 or 403. Asking again then needs a fresh key. Otherwise the same question
+   * may be retried with the same key.
+   */
+  keyConsumed: boolean;
+}>;
+
+const turnConflictStatuses = new Set(['pending', 'busy', 'completed', 'interrupted', 'mismatch']);
+
 export async function streamBoundListingQuestion(
   fetcher: typeof fetch,
   apiOrigin: string,
-  resource: Pick<ListingAdmissionSelector, 'listingId' | 'destination'>,
+  selection: ListingPasswordSelection,
   grant: ListingBoundGrant,
   question: string,
   locale: AnonymousAllAILocale,
   accessToken: string,
   parent: AbortSignal,
-  newAttemptId: () => string,
-): Promise<ListingQuestionResponse> {
+  idempotencyKey: string,
+): Promise<ListingBoundQuestionResult> {
+  const unavailable = { response: { interrupted: true }, keyConsumed: false } as const;
   if (parent.aborted
     || !httpsOrigin(apiOrigin)
+    || !validListingPasswordSelection(selection)
     || !matches(grant.accountId, canonicalUUID)
     || !matches(grant.credential, hex64)
-    || !matches(grant.scope.flowId, uuid4)
-    || !matches(resource.listingId, canonicalUUID)
-    || !matches(resource.destination, listingDestination)
-    || grant.scope.resourceId !== resource.listingId
-    || grant.scope.destination !== resource.destination
+    || grant.scope.flowId !== selection.flowId
+    || grant.scope.resourceId !== selection.listingId
+    || grant.scope.destination !== selection.destination
+    || !matches(idempotencyKey, canonicalUUID)
     || !question.trim()
     || !['en', 'es', 'zh-Hans'].includes(locale)
     || !validBearer(accessToken)) {
-    return { interrupted: true };
+    return unavailable;
   }
   if (question.length > 8000 || (question.length > 4000 && [...question].length > 4000)) {
-    return { outcome: 'message_too_long' };
+    return { response: { outcome: 'message_too_long' }, keyConsumed: false };
   }
   const signal = AbortSignal.any([parent, AbortSignal.timeout(LISTING_TURN_TIMEOUT_MS)]);
   try {
-    const turnId = newAttemptId();
-    if (!matches(turnId, canonicalUUID)) return { interrupted: true };
     const body = {
-      flowId: grant.scope.flowId,
-      listingId: resource.listingId,
-      destination: resource.destination,
+      flowId: selection.flowId,
+      listingId: selection.listingId,
+      destination: selection.destination,
+      attemptId: selection.attemptId,
       question,
       locale,
     };
@@ -973,35 +985,53 @@ export async function streamBoundListingQuestion(
       {
         body,
         credential: grant.credential,
-        idempotencyKey: turnId,
+        idempotencyKey,
         accessToken,
         maxBytes: maxQuestionBytes,
       },
     ));
     if (signal.aborted || !response) {
       void response?.body?.cancel().catch(() => undefined);
-      return { interrupted: true };
+      return unavailable;
     }
     if (response.status === 200) {
       const type = response.headers.get('content-type');
       if (response.body && (type === 'text/event-stream' || type === 'text/event-stream; charset=utf-8')) {
-        return { body: response.body, managedSignal: signal };
+        return { response: { body: response.body, managedSignal: signal }, keyConsumed: true };
       }
       void response.body?.cancel().catch(() => undefined);
-      return { interrupted: true };
+      return unavailable;
     }
-    // BE currently holds post-handoff bound streaming (403 {"error": "unavailable"}).
-    // Fail closed explicitly without touching or recreating any retired anonymous source.
+    if (response.status === 409) {
+      const conflict = await untilAborted(signal, () => readBoundedJson(response, signal, 409));
+      if (!exact(conflict, ['error', 'status']) || conflict.error !== 'turn_conflict'
+        || typeof conflict.status !== 'string' || !turnConflictStatuses.has(conflict.status)) return unavailable;
+      // The same key is still running, or another question is: the customer may ask again later.
+      if (conflict.status === 'pending' || conflict.status === 'busy') {
+        return { response: { interrupted: true, turnConflict: conflict.status }, keyConsumed: false };
+      }
+      // completed / interrupted: the server keeps no replayable copy. mismatch: fail closed. Either way only a
+      // fresh question from the customer, under a fresh key, may follow.
+      return { response: { interrupted: true }, keyConsumed: true };
+    }
+    // The server claims the key before it can answer 429, and may answer 403 after the claim; either way it then
+    // closes the key as interrupted, so only a fresh key may follow. A 403 before the claim looks the same, and a
+    // fresh key is harmless there because the server never stored the old one.
+    if (response.status === 429) {
+      const refusal = await untilAborted(signal, () => readBoundedJson(response, signal, 429)).catch(() => undefined);
+      if (exact(refusal, ['error']) && refusal.error === 'rate_limited') {
+        return { response: { outcome: 'rate_limited' }, keyConsumed: true };
+      }
+      return { ...unavailable, keyConsumed: true };
+    }
     if (response.status === 403) {
-      await untilAborted(signal, () => readBoundedJson(response, signal, 403));
-      return { interrupted: true };
+      void response.body?.cancel().catch(() => undefined);
+      return { ...unavailable, keyConsumed: true };
     }
-    const refusal = await untilAborted(signal, () => readBoundedJson(response, signal, 429));
-    if (exact(refusal, ['error']) && refusal.error === 'rate_limited') {
-      return { outcome: 'rate_limited' };
-    }
+    // Any other status is unavailable.
+    void response.body?.cancel().catch(() => undefined);
   } catch {
-    // Transport failure or cancellation fails closed without touching anonymous sessions.
+    // Transport failure, parse failure or cancellation fails closed without touching anonymous sessions.
   }
-  return { interrupted: true };
+  return unavailable;
 }

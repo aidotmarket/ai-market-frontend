@@ -2140,6 +2140,8 @@ export function createMarketplaceListingContinuity(
       },
     };
 
+    /** The last question whose Idempotency-Key the server has not finished with, for an exact retry. */
+    let retainedTurn: { question: string; locale: string; key: string } | undefined;
     const admission: ListingAdmission = {
       operation: 'restore',
       authOwner: owner,
@@ -2180,17 +2182,23 @@ export function createMarketplaceListingContinuity(
         }
         const token = useAuthStore.getState().token;
         if (!token) throw new Error('Listing Q&A unavailable');
-        const response = await streamBoundListingQuestion(
+        // Retrying the exact question reuses its key until the server is finished with it; any other question,
+        // or one asked after its key was consumed, gets a fresh key.
+        const retry = retainedTurn?.question === question && retainedTurn.locale === locale ? retainedTurn : undefined;
+        const idempotencyKey = retry?.key ?? win!.crypto.randomUUID();
+        retainedTurn = undefined;
+        const { response, keyConsumed } = await streamBoundListingQuestion(
           fetcher,
           deployment.apiOrigin,
-          { listingId: scope.resourceId, destination: scope.destination },
+          session.selection,
           session.grant,
           question,
           locale,
           token,
           signal,
-          () => win!.crypto.randomUUID(),
+          idempotencyKey,
         );
+        if (!keyConsumed) retainedTurn = { question, locale, key: idempotencyKey };
         if (activeBound !== session || signal.aborted || !boundSessionStillCurrent(session)) {
           if ('body' in response) void response.body.cancel().catch(() => undefined);
           throw new Error('Listing Q&A unavailable');

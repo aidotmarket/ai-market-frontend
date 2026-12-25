@@ -190,6 +190,8 @@ function createServerHarness() {
    */
   let reportAcceptedEvent = true;
   let pendingStream: Promise<Response> | undefined;
+  /** Queued replies for the bound /return/stream; with none queued it refuses with 403 unavailable. */
+  const boundStreamReplies: Array<{ sse: string } | { status: number; payload: object }> = [];
   let nextStreamEvents = [
     'event: progress\ndata: {"type":"progress","stage":"working"}\n\n',
     'event: answer\ndata: {"type":"answer","outcome":"answer","locale":"en","text":"Verified schema answer."}\n\n',
@@ -704,9 +706,17 @@ function createServerHarness() {
           serverTime: serverTime(),
         });
       }
-      case LISTING_RETURN_STREAM_PATH:
-        // Matches BE listing_checkpoint_delivery.py:1321 while bound stream is held.
-        return jsonNoStore(path, { error: 'unavailable' }, 403);
+      case LISTING_RETURN_STREAM_PATH: {
+        const reply = boundStreamReplies.shift();
+        if (!reply) return jsonNoStore(path, { error: 'unavailable' }, 403);
+        if ('payload' in reply) return jsonNoStore(path, reply.payload, reply.status);
+        const res = new Response(reply.sse, {
+          status: 200,
+          headers: { 'Cache-Control': 'no-store', 'Content-Type': 'text/event-stream; charset=utf-8' },
+        });
+        Object.defineProperty(res, 'url', { value: apiOrigin + path });
+        return res;
+      }
       default:
         return jsonNoStore(path, { detail: 'Not Found' }, 404);
     }
@@ -776,6 +786,11 @@ function createServerHarness() {
     disposeAll: () => createdContinuities.forEach(c => c.dispose()),
     setStreamEvents: (events: string) => { nextStreamEvents = events; },
     holdNextStream: (promise: Promise<Response>) => { pendingStream = promise; },
+    queueBoundStream: (...replies: Array<{ sse: string } | { status: number; payload: object }>) => {
+      boundStreamReplies.push(...replies);
+    },
+    /** The SSE frames of a complete verified answer, as the anonymous stream default. */
+    answerFrames: () => nextStreamEvents,
     setHandoff: (opts: {
       accountId?: string;
       method?: ListingPasswordMethod;
@@ -1746,6 +1761,7 @@ describe('listing-marketplace-continuity return adapter, document owner and flag
       flowId,
       listingId,
       destination,
+      attemptId,
       question: 'Question carried across password handoff',
       locale: 'en',
     });
@@ -1781,6 +1797,145 @@ describe('listing-marketplace-continuity return adapter, document owner and flag
 
     view.unmount();
     server.disposeAll();
+  });
+
+  describe('signed-in listing answers over /return/stream (S2208)', () => {
+    async function signedInSurface(question: string) {
+      const server = createServerHarness();
+      server.setHandoff({ accountId: buyerA, method: 'password' });
+      vi.stubEnv('NEXT_PUBLIC_LISTING_CONTINUITY_ENABLED', 'true');
+      vi.stubEnv('NEXT_PUBLIC_LISTING_PASSWORD_RETURN_ENABLED', 'true');
+      const doc = server.makeDocumentContinuity();
+      const view = render(renderMarketplaceSurface(doc.continuity));
+      const textarea = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' });
+      await waitFor(() => expect(textarea.readOnly).toBe(false));
+      editQuestion(question);
+      await screen.findByRole('button', { name: 'Ask allAI' });
+      fireEvent.click(screen.getByRole('button', { name: copy.askSeller }));
+      fireEvent.click(screen.getByRole('button', { name: copy.sellerSignIn }));
+      await waitFor(() => expect(router.push).toHaveBeenCalledExactlyOnceWith(loginHref));
+      await act(async () => { setAuth(buyerA, true); });
+      view.rerender(renderMarketplaceSurface(doc.continuity, 'bound-answers'));
+      await waitFor(() => expect(currentQuestion()).toBe(question));
+      const streamCalls = () => server.calls.filter(c => c.path === LISTING_RETURN_STREAM_PATH);
+      const keyOf = (index: number) => new Headers(streamCalls()[index]!.headers).get('idempotency-key');
+      /** Asks the question in the box, or puts the latest refused question back in the box first. */
+      const ask = async (reuseLatest = false) => {
+        const before = streamCalls().length;
+        if (reuseLatest) {
+          fireEvent.click(screen.getAllByRole('button', { name: copy.useThisQuestion }).at(-1)!);
+          await waitFor(() => expect(currentQuestion()).toBe(question));
+        }
+        await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Ask allAI' })); });
+        await waitFor(() => expect(streamCalls()).toHaveLength(before + 1));
+      };
+      const latestTurnText = () => screen.getAllByRole('listitem').at(-1)!.textContent;
+      return { server, doc, view, streamCalls, keyOf, ask, latestTurnText };
+    }
+
+    it('streams a verified answer for the signed-in customer and stores it through /return/advance', async () => {
+      const question = 'Which columns does the signed-in answer cover?';
+      const s = await signedInSurface(question);
+      s.server.queueBoundStream({ sse: s.server.answerFrames() });
+      await s.ask();
+      const streamIndex = s.server.calls.findIndex(c => c.path === LISTING_RETURN_STREAM_PATH);
+      // The pending turn is synced before the question is sent.
+      const pendingTurnAdvance = s.server.calls.slice(0, streamIndex).filter(c => c.path === LISTING_RETURN_ADVANCE_PATH).at(-1);
+      const revisionAtStream = (pendingTurnAdvance?.body as { nextRevision: number }).nextRevision;
+
+      const call = s.streamCalls()[0]!;
+      expect(call.body).toEqual({ flowId, listingId, destination, attemptId, question, locale: 'en' });
+      expect(Object.keys(call.headers as Record<string, string>).sort()).toEqual(
+        ['Authorization', 'Content-Type', 'Idempotency-Key', 'X-CSRF-Token', LISTING_FLOW_GRANT_HEADER].sort());
+      expect(s.keyOf(0)).toMatch(/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/);
+
+      await waitFor(() => expect(screen.getByText('Verified schema answer.')).toBeTruthy());
+      // The answered turn is the next accepted edit, delivered on the bound owner-event path.
+      await waitFor(() => expect(s.server.getAcceptedEditRevision()).toBe(revisionAtStream + 1));
+      const advances = s.server.calls.slice(streamIndex + 1).filter(c => c.path === LISTING_RETURN_ADVANCE_PATH);
+      expect(advances.at(-1)?.body).toMatchObject({ attemptId, nextRevision: revisionAtStream + 1 });
+      expect(s.server.calls.slice(streamIndex + 1).some(c => c.path === LISTING_CHECKPOINT_EDIT_PATH)).toBe(false);
+
+      s.view.unmount();
+      s.server.disposeAll();
+    });
+
+    it('reuses the key only to retry the same question while the server holds it, and mints a fresh key after', async () => {
+      const question = 'Is the region column populated for every row?';
+      const s = await signedInSurface(question);
+      const conflict = (status: string) => ({ status: 409, payload: { error: 'turn_conflict', status } });
+
+      // pending: still running under this key. The customer sees that, and an exact retry reuses the key.
+      s.server.queueBoundStream(conflict('pending'));
+      await s.ask();
+      await waitFor(() => expect(s.latestTurnText()).toContain(copy.turnStillAnswering));
+      expect(s.streamCalls()).toHaveLength(1);
+
+      // busy: another question is running. Retryable, still the same key.
+      s.server.queueBoundStream(conflict('busy'));
+      await s.ask(true);
+      expect(s.keyOf(1)).toBe(s.keyOf(0));
+      await waitFor(() => expect(s.latestTurnText()).toContain(copy.turnBusy));
+
+      // completed: no replayable copy. Interrupted, and nothing is retried on its own.
+      s.server.queueBoundStream(conflict('completed'));
+      await s.ask(true);
+      expect(s.keyOf(2)).toBe(s.keyOf(0));
+      await waitFor(() => expect(s.latestTurnText()).toContain(copy.turnInterrupted));
+      await act(async () => {});
+      expect(s.streamCalls()).toHaveLength(3);
+
+      // The customer asks again: a fresh key. interrupted behaves the same way.
+      s.server.queueBoundStream(conflict('interrupted'));
+      await s.ask(true);
+      expect(s.keyOf(3)).not.toBe(s.keyOf(0));
+      await waitFor(() => expect(s.latestTurnText()).toContain(copy.turnInterrupted));
+
+      // mismatch fails closed, and the next question again needs a fresh key.
+      s.server.queueBoundStream(conflict('mismatch'));
+      await s.ask(true);
+      expect(s.keyOf(4)).not.toBe(s.keyOf(3));
+      await waitFor(() => expect(s.latestTurnText()).toContain(copy.turnInterrupted));
+
+      // An answer stream that ends without answer or safe_failure is interrupted; asking again uses a fresh key.
+      s.server.queueBoundStream({ sse: 'event: progress\ndata: {"type":"progress","stage":"working"}\n\n' });
+      await s.ask(true);
+      const eofKey = s.keyOf(5);
+      expect(eofKey).not.toBe(s.keyOf(4));
+      await waitFor(() => expect(s.latestTurnText()).toContain(copy.turnInterrupted));
+      s.server.queueBoundStream({ status: 429, payload: { error: 'rate_limited' } });
+      await s.ask(true);
+      expect(s.keyOf(6)).not.toBe(eofKey);
+      await waitFor(() => expect(s.latestTurnText()).toContain(
+        anonymousAllAIResources('en').safeOutcomes.rate_limited));
+
+      // The server closed the rate-limited key as interrupted, so asking again uses a fresh key, not a 409.
+      // With nothing queued the server answers 403 unavailable, which may also come after the claim.
+      await s.ask(true);
+      expect(s.keyOf(7)).not.toBe(s.keyOf(6));
+      await waitFor(() => expect(s.latestTurnText()).toContain(copy.turnInterrupted));
+      expect(s.server.calls.some(c => c.path === '/listing-continuity/stream')).toBe(false);
+
+      // After that 403 the next try again uses a fresh key.
+      s.server.queueBoundStream({ status: 500, payload: { error: 'internal' } });
+      await s.ask(true);
+      expect(s.keyOf(8)).not.toBe(s.keyOf(7));
+      await waitFor(() => expect(s.latestTurnText()).toContain(copy.turnInterrupted));
+
+      // A 500 says nothing about the key, so the exact retry still keeps it.
+      await s.ask(true);
+      expect(s.keyOf(9)).toBe(s.keyOf(8));
+      await waitFor(() => expect(s.latestTurnText()).toContain(copy.turnInterrupted));
+
+      // A different question never inherits a retained key.
+      editQuestion('A different question about the license');
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Ask allAI' })); });
+      await waitFor(() => expect(s.streamCalls()).toHaveLength(11));
+      expect(s.keyOf(10)).not.toBe(s.keyOf(9));
+
+      s.view.unmount();
+      s.server.disposeAll();
+    });
   });
 
   it('sends X-Listing-Return-* and X-Listing-Flow-Grant headers through real api/auth across login, 2FA and register while leaving normal auth unchanged', async () => {
