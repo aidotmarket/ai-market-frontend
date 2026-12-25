@@ -1,4 +1,6 @@
-import { api } from './client';
+import { api, type OwnedRequest } from './client';
+import { bindActorRequest, type ActorRequestScope } from './privateReads';
+import { sessionCsrf } from '@/lib/session-csrf';
 
 export interface NotificationItem {
   id: string;
@@ -44,4 +46,44 @@ export async function markNotificationRead(notificationId: string) {
 export async function markAllNotificationsRead() {
   const res = await api.patch<{ updated: number }>('/notifications/read-all');
   return res.data;
+}
+
+export type CareEmailPreference = 'onboarding_activation' | 'ongoing_digests';
+
+type CareEmailPreferences = Record<CareEmailPreference, boolean> & { transactional_enabled: true };
+
+const carePreferencePath = '/notifications/preferences/care';
+
+function effectiveCarePreferences(data: Partial<CareEmailPreferences> | null): CareEmailPreferences {
+  if (typeof data?.onboarding_activation !== 'boolean' || typeof data.ongoing_digests !== 'boolean'
+    || data.transactional_enabled !== true) {
+    throw new Error('Invalid email preferences response');
+  }
+  const { onboarding_activation, ongoing_digests, transactional_enabled } = data;
+  return { onboarding_activation, ongoing_digests, transactional_enabled };
+}
+
+export async function getCareEmailPreferences(scope: ActorRequestScope, signal: AbortSignal) {
+  const { assertActor, options } = bindActorRequest(scope, signal);
+  assertActor();
+  const { data } = await api.get<CareEmailPreferences>(carePreferencePath, options);
+  assertActor();
+  return effectiveCarePreferences(data);
+}
+
+export async function updateCareEmailPreference(
+  preference: CareEmailPreference, enabled: boolean, scope: ActorRequestScope, signal: AbortSignal,
+) {
+  const request = bindActorRequest(scope, signal);
+  const token = request.assertActor();
+  const options = {
+    ...request.options,
+    headers: { 'X-CSRF-Token': sessionCsrf(token) },
+    skipAuthReplay: true,
+    refreshAuthWithoutReplay: true,
+  } satisfies typeof request.options & Pick<OwnedRequest, 'skipAuthReplay' | 'refreshAuthWithoutReplay'> & { headers: Record<string, string> };
+  // Omitting the sibling preference preserves any changes made through unsubscribe.
+  const { data } = await api.put<CareEmailPreferences>(carePreferencePath, { [preference]: enabled }, options);
+  request.assertActor();
+  return effectiveCarePreferences(data);
 }
