@@ -220,6 +220,9 @@ export default async function BrowseRequestsPage({ searchParams }: Props) {
       ) : hasMatchingExamples && (
         <section aria-labelledby="fulfilled-examples-heading">
           <h2 id="fulfilled-examples-heading" className="mb-4 text-lg font-semibold text-gray-900">Fulfilled examples (not open)</h2>
+          <p className="-mt-2 mb-4 text-sm text-gray-600">
+            Illustrative examples of past fulfilled requests. They are not open requests and do not link to a thread.
+          </p>
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
             {exampleCards}
           </div>
@@ -284,7 +287,7 @@ function RequestCard(props: RequestCardProps) {
   const content = (
     <>
       <div className="flex flex-wrap items-start justify-between gap-y-2 mb-3">
-        <h3 className="font-semibold text-gray-900 line-clamp-2 flex-1 mr-2">{plainTextExcerpt(title) || 'Buyer data request'}</h3>
+        <h3 className={`font-semibold text-gray-900 flex-1 mr-2${props.example ? '' : ' line-clamp-2'}`}>{plainTextExcerpt(title) || 'Buyer data request'}</h3>
         {liveRequest?.is_sample === true && (
           <span className="inline-flex items-center rounded-full bg-amber-100 px-2.5 py-0.5 text-xs font-medium text-amber-800 shrink-0">
             (SAMPLE)

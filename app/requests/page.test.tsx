@@ -86,6 +86,11 @@ describe('public request browsing', () => {
     const examples = screen.getByRole('region', { name: 'Fulfilled examples (not open)' });
     expect(within(examples).getAllByRole('heading', { level: 3, name: /retail/i })).toHaveLength(4);
     expect(within(examples).getAllByText('Fulfilled')).toHaveLength(4);
+    expect(within(examples).getByText('Illustrative examples of past fulfilled requests. They are not open requests and do not link to a thread.')).toBeTruthy();
+    for (const heading of within(examples).getAllByRole('heading', { level: 3 })) {
+      expect(heading.classList.contains('line-clamp-2')).toBe(false);
+    }
+    expect(within(examples).queryByRole('link')).toBeNull();
   });
 
   it('shows the unavailable state when the board read times out', async () => {
@@ -167,7 +172,8 @@ describe('public request browsing', () => {
       const badges = fulfilled.parentElement!;
       expect(Array.from(badges.children)).toEqual([fulfilled]);
       expect(badges.parentElement).toBe(heading.parentElement);
-      expect(heading.className).toBe(within(liveLinks[0]).getByRole('heading').className);
+      expect(heading.classList.contains('line-clamp-2')).toBe(false);
+      expect(within(liveLinks[0]).getByRole('heading').classList.contains('line-clamp-2')).toBe(true);
       expect(card.querySelector('a, button, form, input, select, [tabindex], [role="button"]')).toBeNull();
       expect(Array.from(card.children)).toEqual([heading.parentElement]);
       expect(card.textContent).toBe(`${heading.textContent}Fulfilled`);

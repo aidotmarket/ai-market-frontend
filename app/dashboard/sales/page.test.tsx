@@ -519,9 +519,12 @@ describe('SalesPage', () => {
 
     expect(await screen.findAllByText('SALE-001')).toHaveLength(2);
     expect(screen.getByText(/gross amount less ai.market’s 5% commission.*If a card processing fee applies, it’s deducted from your payout.*amounts shown here exclude that fee/)).toBeTruthy();
-    for (const label of ['Sale', 'Listing', 'Gross (USD)', 'You receive before card fees (USD)', 'Status', 'Paid']) {
+    expect(screen.getByText(/“Buyer paid” is when the buyer completed payment, not when you were paid out; where available, Order details shows the confirmation date and, once a payout is transferred, the net payout amount\./)).toBeTruthy();
+    for (const label of ['Sale', 'Listing', 'Gross (USD)', 'You receive before card fees (USD)', 'Status', 'Buyer paid']) {
       expect(screen.getAllByText(label)).toHaveLength(2);
     }
+    expect(screen.queryByRole('columnheader', { name: 'Paid' })).toBeNull();
+    expect(screen.getByRole('columnheader', { name: 'Buyer paid' })).toBeTruthy();
     expect(screen.getAllByText('Seller dataset')).toHaveLength(2);
     expect(screen.queryByText('buyer@example.com')).toBeNull();
     expect(screen.queryByRole('columnheader', { name: 'Buyer' })).toBeNull();
