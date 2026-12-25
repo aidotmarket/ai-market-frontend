@@ -803,3 +803,121 @@ describe('Send while the file is still being checked', () => {
     expect(post.mock.calls[0][4]).toBe(file);
   });
 });
+
+// Every way a send gets a new request ID, with the setting on and off. At the
+// moment of the send a note must say so whenever an earlier report may have
+// arrived; it depends on the draft, not on the setting. The last rows are the
+// controls: unchanged text and file keep the ID.
+describe('a note is visible whenever a send gets a new request ID', () => {
+  const lost = () => Object.assign(new Error('timeout of 60000ms exceeded'), { code: 'ECONNABORTED' });
+  const REPORT = { category: 'download', description: 'Stopped at file 2' };
+  const MAY = 'Your first report may already have arrived, so if you send a changed one we may get both.';
+  const SHOT_MAY = 'A screenshot sent with your first report may already be with us, and it cannot be replaced here.';
+  const CHANGE = 'Choosing a screenshot now, or removing one, also counts as a change.';
+  const GONE_ON = 'Your screenshot was not kept, so sending now counts as a change, with or without a new screenshot.';
+  const GONE_OFF = 'The screenshot from your first report was not kept, so sending now counts as a change. We may get both reports.';
+  const CHANGED_409 = 'Your report was not sent because it changed after an earlier attempt. Press Send again to send it as it is now.';
+  const change = () => fireEvent.click(screen.getByRole('button', { name: 'Change my report' }));
+  const remove = () => fireEvent.click(screen.getByRole('button', { name: 'Remove screenshot' }));
+  const edit = () => fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Stopped at file 3' } });
+  const seed = (draft: object) => window.sessionStorage.setItem(problemDraftKey('user-1', 'order-1'), JSON.stringify(draft));
+  const pendingShot = { report: REPORT, requestId: 'r-1', unknown: true, withShot: true };
+  // Returns the request ID and report of the attempt before the send under test, if any.
+  type Before = { id: string; report: object } | null;
+  const mount = (post: Mock) => render(<OrderProblemReport orderId="order-1" userId="user-1" send={post} />);
+  const previous = (post: Mock): Before => ({ id: post.mock.calls[0][2], report: post.mock.calls[0][1] });
+  async function unknownFirst(post: Mock, withFile: boolean) {
+    post.mockImplementationOnce(afterDispatch(lost()));
+    mount(post);
+    fill();
+    if (withFile) await choose(png());
+    send();
+    await settle();
+    change();
+    return previous(post);
+  }
+  async function reloadAfterUnknownWithFile(post: Mock, unlockFirst: boolean) {
+    post.mockImplementationOnce(afterDispatch(lost()));
+    const view = mount(post);
+    fill();
+    await choose(png());
+    send();
+    await settle();
+    if (unlockFirst) change();
+    view.unmount();
+    mount(post);
+    if (!unlockFirst) change();
+    return previous(post);
+  }
+
+  type Row = [name: string, setting: 'on' | 'off', arrange: (post: Mock) => Promise<Before>, note: string | null, newId: boolean];
+  const rows: Row[] = [];
+  for (const setting of ['on', 'off'] as const) {
+    const on = setting === 'on';
+    rows.push(
+      ['first send: no earlier attempt, nothing to note', setting, async post => { mount(post); fill(); return null; }, null, true],
+      ['nothing filed (422), text changed: nothing may have arrived', setting, async post => {
+        post.mockImplementationOnce(afterDispatch(failure(422, 'x')));
+        mount(post); fill(); send(); await settle(); edit();
+        return previous(post);
+      }, null, true],
+      ['unknown outcome, Change my report, text changed', setting, async post => {
+        const before = await unknownFirst(post, false); edit(); return before;
+      }, on ? MAY + ' ' + CHANGE : MAY, true],
+      ['409 "changed", Send again with the text unchanged', setting, async post => {
+        post.mockImplementationOnce(afterDispatch(failure(409, 'x')));
+        mount(post); fill(); send(); await settle();
+        return previous(post);
+      }, CHANGED_409, true],
+      ['draft from the setting on: locked with a screenshot, Change my report, text unchanged', setting, async post => {
+        seed({ ...REPORT, pending: pendingShot, screenshot: true });
+        mount(post); change();
+        return { id: 'r-1', report: REPORT };
+      }, on ? [MAY, SHOT_MAY, GONE_ON].join(' ') : MAY + ' ' + GONE_OFF, true],
+      ['draft from the setting on: unlocked after an attempt with a screenshot, text unchanged', setting, async post => {
+        seed({ ...REPORT, pending: pendingShot, unlocked: true, screenshot: true, shotChanged: true });
+        mount(post);
+        return { id: 'r-1', report: REPORT };
+      }, on ? [MAY, SHOT_MAY, GONE_ON].join(' ') : MAY + ' ' + GONE_OFF, true],
+      // Controls: nothing makes the ID new.
+      ['control: unknown outcome without a screenshot, Change my report, text unchanged', setting, post => unknownFirst(post, false),
+        on ? MAY + ' ' + CHANGE : MAY, false],
+    );
+  }
+  rows.push(
+    ['unknown outcome without a file, Change my report, a file chosen', 'on', async post => {
+      const before = await unknownFirst(post, false); await choose(png()); return before;
+    }, MAY + ' ' + CHANGE, true],
+    ['unknown outcome with a file, Change my report, file removed', 'on', async post => {
+      const before = await unknownFirst(post, true); remove(); return before;
+    }, [MAY, SHOT_MAY, CHANGE].join(' '), true],
+    ['unknown outcome with a file, Change my report, file swapped', 'on', async post => {
+      const before = await unknownFirst(post, true); await choose(png(4096, 'b.png')); return before;
+    }, [MAY, SHOT_MAY, CHANGE].join(' '), true],
+    ['unknown outcome with a file, reload, Change my report, text unchanged', 'on', post => reloadAfterUnknownWithFile(post, false),
+      [MAY, SHOT_MAY, GONE_ON].join(' '), true],
+    ['unknown outcome with a file, Change my report, reload, text unchanged', 'on', post => reloadAfterUnknownWithFile(post, true),
+      [MAY, SHOT_MAY, GONE_ON].join(' '), true],
+    ['control: unknown outcome with a file, Change my report, text and file unchanged', 'on', post => unknownFirst(post, true),
+      [MAY, SHOT_MAY, CHANGE].join(' '), false],
+  );
+  it.each(rows)('%s (setting %s)', async (name, setting, arrange, note, newId) => {
+    vi.stubEnv(FLAG, setting === 'on' ? 'true' : 'false');
+    const post = vi.fn().mockResolvedValue(base());
+    const before = await arrange(post);
+    if (setting === 'off') expect(document.querySelector('input[type="file"]')).toBeNull();
+    // The moment of the send: the note is on screen.
+    if (note) {
+      expect(screen.getByText(note)).toBeTruthy();
+      if (setting === 'off') expect(note).not.toMatch(/choos/i);
+    } else expect(screen.queryByText(/may already have arrived|counts as a change/)).toBeNull();
+    const calls = post.mock.calls.length;
+    send();
+    await settle();
+    expect(post).toHaveBeenCalledTimes(calls + 1);
+    const [, report, id] = post.mock.calls[calls];
+    if (newId) expect(id).toMatch(UUID_V4);
+    if (before) expect(id === before.id).toBe(!newId);
+    if (before && /unchanged|409/.test(name)) expect(report).toEqual(before.report);
+  });
+});

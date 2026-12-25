@@ -111,6 +111,9 @@ export const SCREENSHOT_MAY_HAVE_ARRIVED = 'A screenshot sent with your first re
 export const SCREENSHOT_CHANGE = 'Choosing a screenshot now, or removing one, also counts as a change.';
 // In place of SCREENSHOT_CHANGE when the form no longer holds the first attempt's screenshot.
 export const SCREENSHOT_GONE_CHANGE = 'Your screenshot was not kept, so sending now counts as a change, with or without a new screenshot.';
+// In place of SCREENSHOT_GONE_CHANGE with the setting off: the note about the
+// new request ID depends on the draft only, but there is no file field to point to.
+export const SCREENSHOT_GONE_CHANGE_OFF = 'The screenshot from your first report was not kept, so sending now counts as a change. We may get both reports.';
 // Only while nothing may have been filed; after an unknown outcome the server may have the picture.
 export const SCREENSHOT_NOT_KEPT = 'Your screenshot was not kept, so choose it again if you want to add it.';
 
@@ -356,9 +359,14 @@ export default function OrderProblemReport({ orderId, userId, send = sendProblem
           </div>}
         </div>}
       </fieldset>
+      {/* Whenever the next send would get a new request ID for the unchanged text
+          (shotGone: the attempt's file is not in this form), the note says so,
+          with the setting on or off. With the setting off and no screenshot in
+          the draft it is the note of #568. */}
       {unlocked && <p className="text-sm text-gray-900">
         {[MAY_HAVE_ARRIVED, screenshotsOn && unknownShot && SCREENSHOT_MAY_HAVE_ARRIVED,
-          screenshotsOn && (shotGone ? SCREENSHOT_GONE_CHANGE : SCREENSHOT_CHANGE)].filter(Boolean).join(' ')}
+          shotGone ? (screenshotsOn ? SCREENSHOT_GONE_CHANGE : SCREENSHOT_GONE_CHANGE_OFF) : screenshotsOn && SCREENSHOT_CHANGE,
+        ].filter(Boolean).join(' ')}
       </p>}
       <div className="flex flex-wrap gap-3">
         <button type="submit" disabled={sending}
