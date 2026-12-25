@@ -26,7 +26,7 @@ it('routes account-required actions through registration', () => {
     />
   );
 
-  expect(screen.getByText('An account is required for this step.')).not.toBeNull();
+  expect(screen.getByText('You only need an account for the option below.')).not.toBeNull();
   expect(screen.getByRole('link', { name: 'Buy this listing' }).getAttribute('href')).toBe(
     '/register?redirect=%2Flistings%2Fexample'
   );
@@ -44,7 +44,7 @@ it('keeps public next steps ungated', () => {
     />
   );
 
-  expect(screen.queryByText('An account is required for this step.')).toBeNull();
+  expect(screen.queryByText('You only need an account for the option below.')).toBeNull();
   expect(screen.getByRole('link', { name: 'Browse listings' }).getAttribute('href')).toBe(
     '/listings'
   );

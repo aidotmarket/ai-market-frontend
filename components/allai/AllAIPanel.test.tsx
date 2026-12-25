@@ -159,6 +159,21 @@ describe('AllAIPanel accessibility and locale boundary', () => {
     expect(history.scrollTop).toBe(600);
   });
 
+  it('renders a 390 pixel viewport as a mobile dialog whose history and bubbles shrink to fit', () => {
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
+    mocks.context.messages = [
+      { id: 'question-1', role: 'user', content: 'https://ai.market/listings/a-very-long-unbroken-listing-slug', timestamp: 1 },
+    ] as never[];
+    render(<AllAIPanel />);
+
+    expect(screen.getByRole('dialog').getAttribute('aria-modal')).toBe('true');
+    const history = screen.getByRole('log', { name: 'Conversation history' });
+    expect(history.classList.contains('overflow-x-hidden')).toBe(true);
+    expect(history.classList.contains('min-w-0')).toBe(true);
+    const bubble = within(history).getByText('https://ai.market/listings/a-very-long-unbroken-listing-slug');
+    expect(bubble.classList.contains('min-w-0')).toBe(true);
+  });
+
   it('closes on Escape', () => {
     render(<AllAIPanel />);
     fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' });

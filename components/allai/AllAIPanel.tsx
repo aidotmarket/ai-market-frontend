@@ -1,6 +1,6 @@
 'use client';
 
-import { useRef, useEffect, useState, useCallback } from 'react';
+import { useRef, useEffect, useLayoutEffect, useState, useCallback } from 'react';
 import { useAllAI } from './AllAIContext';
 import OrderIssueReport, { SupportConversation } from './OrderIssueReport';
 import AllAIMessage from './AllAIMessage';
@@ -90,7 +90,8 @@ export default function AllAIPanel({ dockOnDesktop = false }: { dockOnDesktop?: 
     [close]
   );
 
-  useEffect(() => {
+  // Measure before paint so a phone viewport never shows a frame of the floating desktop panel.
+  useLayoutEffect(() => {
     const check = () => setIsMobile(window.innerWidth < MOBILE_BREAKPOINT);
     check();
     window.addEventListener('resize', check);
@@ -313,7 +314,7 @@ export default function AllAIPanel({ dockOnDesktop = false }: { dockOnDesktop?: 
         ref={scrollRef}
         role="log"
         aria-label="Conversation history"
-        className="flex-1 overflow-y-auto px-5 pb-2 space-y-3 scrollbar-thin"
+        className="flex-1 min-w-0 overflow-y-auto overflow-x-hidden px-5 pb-2 space-y-3 scrollbar-thin"
         aria-live="polite"
       >
         {messages.length === 0 && (
