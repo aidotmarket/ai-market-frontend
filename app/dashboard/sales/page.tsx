@@ -292,12 +292,13 @@ function SalesPageContent() {
         <>
           <p className="text-sm text-gray-600">
             The amount you receive before card fees is the gross amount less ai.market’s 5% commission. If a card processing fee applies, it’s deducted from your payout. The amounts shown here exclude that fee.
+            “Buyer paid” is when the buyer completed payment, not when you were paid out; where available, Order details shows the confirmation date and, once a payout is transferred, the net payout amount.
           </p>
           <div className="hidden md:block overflow-x-auto rounded-lg border border-gray-200">
             <table className="min-w-full text-sm">
               <thead className="bg-gray-50">
                 <tr>
-                  {['Sale', 'Listing', 'Gross (USD)', SELLER_AMOUNT_LABEL, 'Status', 'Paid'].map((label) => (
+                  {['Sale', 'Listing', 'Gross (USD)', SELLER_AMOUNT_LABEL, 'Status', 'Buyer paid'].map((label) => (
                     <th key={label} className="px-4 py-3 text-left font-medium text-gray-700">{label}</th>
                   ))}
                 </tr>
@@ -330,7 +331,7 @@ function SalesPageContent() {
                   <div><dt className="font-medium text-gray-500">Gross (USD)</dt><dd className="text-gray-900">{formatPrice(order.amount_cents / 100)}</dd></div>
                   <div><dt className="font-medium text-gray-500">{SELLER_AMOUNT_LABEL}</dt><dd className="text-gray-900">{formatPrice(order.seller_amount_cents / 100)}</dd></div>
                   <div><dt className="font-medium text-gray-500">Status</dt><dd>{renderStatus(order)}</dd></div>
-                  <div><dt className="font-medium text-gray-500">Paid</dt><dd className="text-gray-900">{renderPaid(order)}</dd></div>
+                  <div><dt className="font-medium text-gray-500">Buyer paid</dt><dd className="text-gray-900">{renderPaid(order)}</dd></div>
                 </dl>
                 <div className="mt-4"><SalesOrderDetails order={order} /></div>
                 {order.license_record_available && <Link href={recordHref(order)} className="mt-4 inline-block text-sm font-medium text-[#3F51B5] underline">License record</Link>}
