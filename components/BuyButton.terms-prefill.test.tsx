@@ -106,7 +106,7 @@ it.each([false, true])('preserves listing signer details in the real Terms promp
   expect((await prompt.findByLabelText(/^Country/) as HTMLSelectElement).value).toBe('GB');
   expect(prompt.getAllByRole('checkbox').every(box => !(box as HTMLInputElement).checked)).toBe(true);
   expect((sign as HTMLButtonElement).disabled).toBe(true);
-  expect(mocks.status).toHaveBeenCalledExactlyOnceWith({ scope: 'organization', party_id: mocks.state.user.id });
+  expect(mocks.status).toHaveBeenCalledExactlyOnceWith({ scope: 'organization', party_id: mocks.state.user.id }, 'buyer_checkout');
   expect(mocks.ownership).toHaveBeenCalledWith('synthetic-prefill-listing');
   expect(mocks.orders).toHaveBeenCalledOnce();
 

@@ -402,7 +402,7 @@ function OrderDetailVisit({ orderId, txIdParam, userId, sessionGeneration, issue
 // A pending activation belongs to its credential generation; an activated downloader
 // lives outside this boundary and keeps its operation and completed-file progress.
 function WorkspaceDownloadActivation({ onReady }: { onReady: () => void }) {
-  const { ensureTermsAccepted, TermsGatePrompt, checkingTerms } = useTermsGate('buyer');
+  const { ensureTermsAccepted, TermsGatePrompt, checkingTerms } = useTermsGate('order_download');
   const lifetime = useRef<object | null>(null);
   useLayoutEffect(() => {
     lifetime.current = {};
@@ -428,7 +428,10 @@ function OrderTransaction({ orderId, txIdParam, isBuyerOfRecord, isSellerOfRecor
     lifetime.current = {};
     return () => { lifetime.current = null; };
   }, []);
-  const { ensureTermsAccepted, TermsGatePrompt, checkingTerms } = useTermsGate('buyer');
+  // Confirm receipt is the buyer's action and Mark delivered the seller's: each asks its own question.
+  const confirmGate = useTermsGate('order_confirm_receipt');
+  const deliverGate = useTermsGate('order_mark_delivered');
+  const checkingTerms = confirmGate.checkingTerms || deliverGate.checkingTerms;
   const [tx, setTx] = useState<Transaction | null>(null);
   const [confirming, setConfirming] = useState(false);
   const [delivering, setDelivering] = useState(false);
@@ -445,7 +448,7 @@ function OrderTransaction({ orderId, txIdParam, isBuyerOfRecord, isSellerOfRecor
   const handleConfirm = async () => {
     const owner = lifetime.current;
     let dispatched = false;
-    await ensureTermsAccepted(async () => {
+    await confirmGate.ensureTermsAccepted(async () => {
       if (!owner || lifetime.current !== owner || dispatched || actionPending.current || !isBuyerOfRecord || !tx) return;
       dispatched = true;
       actionPending.current = true;
@@ -470,7 +473,7 @@ function OrderTransaction({ orderId, txIdParam, isBuyerOfRecord, isSellerOfRecor
   const handleDeliver = async () => {
     const owner = lifetime.current;
     let dispatched = false;
-    await ensureTermsAccepted(async () => {
+    await deliverGate.ensureTermsAccepted(async () => {
       if (!owner || lifetime.current !== owner || dispatched || actionPending.current || !isSellerOfRecord || !tx) return;
       dispatched = true;
       actionPending.current = true;
@@ -493,7 +496,8 @@ function OrderTransaction({ orderId, txIdParam, isBuyerOfRecord, isSellerOfRecor
   };
 
   return <>
-    <TermsGatePrompt />
+    <confirmGate.TermsGatePrompt />
+    <deliverGate.TermsGatePrompt />
           {/* Transaction detail */}
           {tx && (
             <div className="rounded-lg border border-gray-200 p-6">
@@ -543,7 +547,7 @@ function OrderTransaction({ orderId, txIdParam, isBuyerOfRecord, isSellerOfRecor
                     disabled={confirming || checkingTerms}
                     className="rounded-lg bg-green-600 px-6 py-2.5 text-sm font-medium text-white hover:bg-green-700 disabled:opacity-50 disabled:cursor-not-allowed"
                   >
-                    {confirming || checkingTerms ? 'Confirming…' : 'Confirm Receipt'}
+                    {confirming || confirmGate.checkingTerms ? 'Confirming…' : 'Confirm Receipt'}
                   </button>
                 )}
                 {tx.status === 'fulfilling' && isSellerOfRecord && (
@@ -552,7 +556,7 @@ function OrderTransaction({ orderId, txIdParam, isBuyerOfRecord, isSellerOfRecor
                     disabled={delivering || checkingTerms}
                     className="rounded-lg bg-[#3F51B5] px-6 py-2.5 text-sm font-medium text-white hover:bg-[#3545a0] disabled:opacity-50 disabled:cursor-not-allowed"
                   >
-                    {delivering || checkingTerms ? 'Marking…' : 'Mark Delivered'}
+                    {delivering || deliverGate.checkingTerms ? 'Marking…' : 'Mark Delivered'}
                   </button>
                 )}
               </div>
@@ -591,7 +595,7 @@ function OrderTransaction({ orderId, txIdParam, isBuyerOfRecord, isSellerOfRecor
 }
 
 function ReferenceDownload({ url, filename }: { url: string; filename?: string | null }) {
-  const { ensureTermsAccepted, TermsGatePrompt, checkingTerms, termsAccepted } = useTermsGate('buyer', {
+  const { ensureTermsAccepted, TermsGatePrompt, checkingTerms, termsAccepted } = useTermsGate('order_download', {
     preloadAcceptance: true,
     requireAcceptance: true,
   });

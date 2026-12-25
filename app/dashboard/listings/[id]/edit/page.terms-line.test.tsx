@@ -58,11 +58,15 @@ describe('EditListingPage accepted-Terms line', () => {
     useAuthStore.setState({ user: null });
   });
 
+  const individualCall = [{ scope: 'individual', party_id: 'seller-1' }, 'seller_publication'];
+  const organizationCall = [{ scope: 'organization', party_id: 'seller-1', org_id: 'org-1' }, 'seller_publication'];
+  // A server without `purpose` answers per scope: the organization is asked only when the individual check did not confirm.
   it.each([
-    ['an individual acceptance', individualSeller, { individual: true, organization: false }],
-    ['an organization acceptance', orgSeller, { individual: false, organization: true }],
-    ['an individual acceptance while the organization check fails', orgSeller, { individual: true, organization: new Error('down') }],
-  ] as const)('shows the line next to Save on a published listing with %s, and saving works', async (_name, user, accepted) => {
+    ['an individual acceptance', individualSeller, { individual: true, organization: false }, [individualCall]],
+    ['an organization acceptance', orgSeller, { individual: false, organization: true }, [individualCall, organizationCall]],
+    ['an individual acceptance while the organization check fails', orgSeller, { individual: true, organization: new Error('down') }, [individualCall]],
+    ['an organization acceptance while the individual check fails', orgSeller, { individual: new Error('down'), organization: true }, [individualCall, organizationCall]],
+  ] as const)('shows the line next to Save on a published listing with %s, and saving works', async (_name, user, accepted, calls) => {
     useAuthStore.setState({ user });
     legalApi.getTermsAcceptanceStatus.mockImplementation(statusFor(accepted));
     listingsApi.getListing.mockResolvedValue(listing('published'));
@@ -76,11 +80,33 @@ describe('EditListingPage accepted-Terms line', () => {
     expect(line.querySelector('input,button')).toBeNull();
     // The line sits in the same action group as the Save button.
     expect(line.parentElement?.contains(screen.getByRole('button', { name: 'Save Draft' }))).toBe(true);
-    const scopes = legalApi.getTermsAcceptanceStatus.mock.calls.map(([context]) => context);
-    expect(scopes).toEqual(user === orgSeller
-      ? [{ scope: 'individual', party_id: 'seller-1' }, { scope: 'organization', party_id: 'seller-1', org_id: 'org-1' }]
-      : [{ scope: 'individual', party_id: 'seller-1' }]);
+    expect(legalApi.getTermsAcceptanceStatus.mock.calls).toEqual(calls);
     await saveWorks();
+  });
+
+  // The six account states of backend PR #1687 as the seller_publication purpose answers them.
+  const companySeller = { ...individualSeller, company_name: 'Seller Ltd' } as User;
+  const memberSeller = { ...individualSeller, org_id: 'org-1' } as User;
+  it.each([
+    ['1: accepted as an individual, company name added later (old answer: no)', companySeller, true],
+    ['2: accepted for the organization before joining it (old answer: no)', memberSeller, true],
+    ['3: org member without company name, colleague accepted for the org (old answer: no)', memberSeller, true],
+    ['4: accepted for the org, company name removed (old answer: no)', individualSeller, true],
+    ['5: company name, colleague accepted for the org, never signed (old answer: yes)', companySeller, true],
+    ['6: membership suspended, colleague accepted for the org (old answer: yes)', memberSeller, false],
+  ] as const)('case %s: one seller_publication call decides the line', async (_name, user, serverAccepts) => {
+    useAuthStore.setState({ user });
+    legalApi.getTermsAcceptanceStatus.mockImplementation(async (_context: unknown, purpose: string) => ({ accepted: serverAccepts, purpose, terms_required: true }));
+    listingsApi.getListing.mockResolvedValue(listing('published'));
+    render(<EditListingPage />);
+    await screen.findByRole('button', { name: 'Unpublish' });
+    await waitFor(() => expect(legalApi.getTermsAcceptanceStatus).toHaveBeenCalledOnce());
+    expect(legalApi.getTermsAcceptanceStatus.mock.calls[0][1]).toBe('seller_publication');
+    const findLine = (_: string, element: Element | null) => element?.tagName === 'P' && element.textContent === LINE;
+    if (serverAccepts) await screen.findByText(findLine);
+    await saveWorks();
+    expect(legalApi.getTermsAcceptanceStatus).toHaveBeenCalledOnce();
+    expect(screen.queryByText(findLine) !== null).toBe(serverAccepts);
   });
 
   it('shows the line next to Publish on an unlisted listing that was published before', async () => {

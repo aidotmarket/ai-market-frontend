@@ -25,7 +25,7 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 function Gate({ requireAcceptance = false, auto = false, preloadAcceptance = false, actionContextKey = 'a' }) {
-  const { ensureTermsAccepted, TermsGatePrompt, checkingTerms, termsAccepted } = useTermsGate('buyer', { requireAcceptance, preloadAcceptance, actionContextKey });
+  const { ensureTermsAccepted, TermsGatePrompt, checkingTerms, termsAccepted } = useTermsGate('buyer_checkout', { requireAcceptance, preloadAcceptance, actionContextKey });
   useEffect(() => { if (auto) void ensureTermsAccepted(mocks.action); }, [auto]);
   return <><button disabled={checkingTerms} onClick={() => ensureTermsAccepted(mocks.action)}>Run</button><span>{termsAccepted ? 'Accepted' : 'Unverified'}</span><TermsGatePrompt /></>;
 }

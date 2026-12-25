@@ -338,6 +338,37 @@ describe('BuyButton licence acceptance', () => {
     await waitFor(() => expect(createCheckout).toHaveBeenCalledWith('listing-1', undefined, undefined));
   });
 
+  // The six account states of backend PR #1687 as the buyer_checkout purpose answers them.
+  // The old answer (scope query) differed in every case; Buy now asks exactly what checkout enforces.
+  it.each([
+    ['1: accepted as an individual, company name added later (old: asked again)', true],
+    ['2: accepted for the organization before joining it (old: asked again)', true],
+    ['3: org member, colleague accepted for the org (old: asked)', false],
+    ['4: accepted for the org, company name removed (old: asked again)', true],
+    ['5: company name, colleague accepted for the org, never signed (old: not asked, checkout refused)', false],
+    ['6: membership suspended, colleague accepted for the org (old: not asked, checkout refused)', false],
+  ])('case %s: Buy asks buyer_checkout and shows the Terms box only when checkout would refuse', async (_name, accepted) => {
+    vi.stubEnv('NEXT_PUBLIC_TERMS_GATE_ENFORCE', 'true');
+    useAuthStore.setState({ isAuthenticated: true, user: { id: 'buyer-1', company_name: 'Buyer Ltd' } as never });
+    legalApi.getCurrentTerms.mockResolvedValue({ terms_version: '1.3', terms_hash_sha256: 'hash-1.3' });
+    legalApi.getTermsAcceptanceStatus.mockResolvedValue({ accepted, current_version: '1.3', accepted_version: accepted ? '1.3' : null, purpose: 'buyer_checkout', terms_required: true });
+    vi.mocked(createCheckout).mockResolvedValue({ checkout_url: 'https://invalid.example/' } as never);
+    try {
+      await renderBuyer(<ToastProvider><BuyButton listingId="listing-1" slug="listing" price={20} pricingType="one_time" /></ToastProvider>);
+      await waitFor(() => expect((screen.getByRole('button', { name: 'Buy Now - $20.00' }) as HTMLButtonElement).disabled).toBe(false));
+      fireEvent.click(screen.getByRole('button', { name: 'Buy Now - $20.00' }));
+      if (accepted) await waitFor(() => expect(createCheckout).toHaveBeenCalledWith('listing-1', undefined, undefined));
+      else {
+        await screen.findByRole('heading', { name: 'Accept Terms and Conditions' });
+        expect(createCheckout).not.toHaveBeenCalled();
+      }
+      expect(legalApi.getTermsAcceptanceStatus).toHaveBeenCalledExactlyOnceWith({ scope: 'organization', party_id: 'buyer-1' }, 'buyer_checkout');
+      expect(screen.queryByRole('heading', { name: 'Accept Terms and Conditions' }) !== null).toBe(!accepted);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('keeps Buy acceptance disabled when the covenant version is missing and its hash is not pinned 1.0', async () => {
     legalApi.getTermsAcceptanceStatus.mockResolvedValue({accepted:true});
     vi.stubGlobal('fetch', vi.fn().mockImplementation(async (input: RequestInfo | URL) => documentResponse(
