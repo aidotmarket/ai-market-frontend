@@ -163,9 +163,12 @@ export function problemReportFailure(error: unknown, dispatched: boolean): Probl
 }
 
 // Failures that prove the server holds no report under this request ID: it
-// looks up an earlier filing before it applies rate limits. Not 422: it can
-// come from the form alone (for example a screenshot sent while the server's
-// setting is off), so an earlier attempt may still have arrived.
+// looks up an earlier filing before it applies rate limits. Not 422 in
+// general: with a screenshot it can come from the form alone (for example a
+// screenshot sent while the server's setting is off), so an earlier attempt
+// may still have arrived. The form settles on a 422 as #568 did when no
+// screenshot can be involved: the setting is off and no attempt under the
+// request ID carried one (OrderProblemReport, rejectedSettles).
 export const SETTLES_UNKNOWN: ReadonlySet<ProblemReportFailure> = new Set(['changed', 'too_many']);
 
 export const PROBLEM_REPORT_FAILURE_TEXT: Record<ProblemReportFailure, string> = {

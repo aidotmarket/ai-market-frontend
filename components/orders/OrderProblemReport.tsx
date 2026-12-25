@@ -33,8 +33,16 @@ type Pending = { report: ProblemReport; requestId: string; unknown: boolean; wit
 // form can say it must be chosen again. While nothing may have been filed
 // the request ID belongs to the text: the server keeps at most one screenshot
 // per request ID. After an unknown outcome the file is part of the report too.
-type Draft = { category: ProblemCategory | ''; description: string; pending: Pending | null; unlocked?: boolean; screenshot?: true };
+// shotChanged: the form was unlocked after an unanswered attempt that carried a
+// screenshot. The file is never stored, so once the draft is read back the form
+// cannot hold that file, and a retry from the unlocked form needs a new
+// request ID. Present only when true, and only with unlocked.
+type Draft = {
+  category: ProblemCategory | ''; description: string; pending: Pending | null; unlocked?: boolean; screenshot?: true; shotChanged?: true;
+};
 const shotFlag = (on: boolean): { screenshot?: true } => on ? { screenshot: true } : {};
+// The file of an unanswered attempt that this form no longer holds.
+const GONE = 'gone';
 
 // The draft survives a forced sign-in or a reload in this tab only, and only
 // for the same account and order. Never localStorage. An explicit sign-out
@@ -56,7 +64,8 @@ function readDraft(key: string | null): Draft {
     const screenshot = shotFlag(value.screenshot === true);
     // A locked form shows the unconfirmed report exactly as it was sent.
     if (pending?.unknown && !unlocked) return { ...pending.report, pending, ...screenshot };
-    return { category: isCategory(value.category) ? value.category : '', description: value.description, pending, unlocked, ...screenshot };
+    return { category: isCategory(value.category) ? value.category : '', description: value.description, pending, unlocked, ...screenshot,
+      ...(unlocked && value.shotChanged === true ? { shotChanged: true as const } : {}) };
   } catch { return empty; }
 }
 
@@ -92,11 +101,16 @@ function withSupportLink(text: string): ReactNode {
 // fields and says the first report may already have arrived; a changed report
 // then gets a new request ID. A chosen, swapped or removed screenshot is a
 // change too: under the old ID the server would keep the first picture and
-// drop the new one. After a reload the file is gone, so any file chosen then
-// counts as a change; sending without one repeats the report.
+// drop the new one. After a reload the file is gone. "Send again" on the
+// locked form still repeats the report under its request ID, without the file.
+// Once the form is unlocked, the old request ID is kept only when the text and
+// the file are certainly those of the unanswered attempt: a file chosen after
+// the reload, or none in place of the lost one, is a change.
 export const MAY_HAVE_ARRIVED = 'Your first report may already have arrived, so if you send a changed one we may get both.';
 export const SCREENSHOT_MAY_HAVE_ARRIVED = 'A screenshot sent with your first report may already be with us, and it cannot be replaced here.';
 export const SCREENSHOT_CHANGE = 'Choosing a screenshot now, or removing one, also counts as a change.';
+// In place of SCREENSHOT_CHANGE when the form no longer holds the first attempt's screenshot.
+export const SCREENSHOT_GONE_CHANGE = 'Your screenshot was not kept, so sending now counts as a change, with or without a new screenshot.';
 // Only while nothing may have been filed; after an unknown outcome the server may have the picture.
 export const SCREENSHOT_NOT_KEPT = 'Your screenshot was not kept, so choose it again if you want to add it.';
 
@@ -138,13 +152,20 @@ export default function OrderProblemReport({ orderId, userId, send = sendProblem
   // The chosen file for code that runs after an await; the check still running, if any.
   const shotNow = useRef<File | null>(null);
   const checking = useRef<Promise<boolean> | null>(null);
-  // The file each attempt carried, in memory only. No entry: the attempt came
-  // from a draft, so its file is unknown.
-  const attemptFiles = useRef(new WeakMap<Pending, File | null>());
+  // The file each attempt carried, in memory only. GONE: an unanswered attempt
+  // carried a file that this form does not hold (it came from a draft).
+  const restoredGone = !!initial.pending?.unknown && (!!initial.pending.withShot || !!initial.shotChanged);
+  const [attemptFiles] = useState(() => {
+    const files = new WeakMap<Pending, File | null | typeof GONE>();
+    if (initial.pending?.unknown) files.set(initial.pending, restoredGone ? GONE : null);
+    return files;
+  });
   const fileInput = useRef<HTMLInputElement>(null);
   const pending = useRef<Pending | null>(initial.pending);
   // Whether the unconfirmed attempt carried a screenshot, for the note under "Change my report".
   const [unknownShot, setUnknownShot] = useState(!!initial.pending?.withShot);
+  // Whether that screenshot is no longer in this form.
+  const [shotGone, setShotGone] = useState(restoredGone);
   const mounted = useRef(false);
   const sendingNow = useRef(false);
   const receiptRef = useRef<HTMLDivElement>(null);
@@ -155,7 +176,12 @@ export default function OrderProblemReport({ orderId, userId, send = sendProblem
   // Declared before the draft write below so this form owns the key first.
   useEffect(() => { if (draftKey) draftOwners.set(draftKey, owner); }, [draftKey, owner]);
   useEffect(() => {
-    if (!receipt) writeDraft(draftKey, generation, owner, { category, description, pending: pending.current, unlocked, ...shotFlag(!!shot || shotLost) });
+    if (receipt) return;
+    // Unlocked after an unanswered attempt with a screenshot: read back, the form will not hold that file.
+    const shotChanged = unlocked && !!pending.current?.unknown && !!pending.current.withShot;
+    writeDraft(draftKey, generation, owner, {
+      category, description, pending: pending.current, unlocked, ...shotFlag(!!shot || shotLost), ...(shotChanged ? { shotChanged: true } : {}),
+    });
   }, [draftKey, generation, owner, category, description, unlocked, receipt, shot, shotLost]);
   useEffect(() => { if (receipt) receiptRef.current?.focus(); }, [receipt]);
 
@@ -197,10 +223,11 @@ export default function OrderProblemReport({ orderId, userId, send = sendProblem
   };
 
   // After an unknown outcome a different file, or none in place of one, is a
-  // changed report. Without an earlier file (a draft) any chosen file is.
+  // changed report; so is any file when the attempt's file is GONE. Only for
+  // the unlocked form: the locked form repeats the attempt as it is.
   const fileChanged = (attempt: Pending, file: File | null) => {
     if (!attempt.unknown) return false;
-    const sent = attemptFiles.current.get(attempt);
+    const sent = attemptFiles.get(attempt);
     return sent === undefined ? !!file : sent !== file;
   };
 
@@ -214,6 +241,9 @@ export default function OrderProblemReport({ orderId, userId, send = sendProblem
     sendingNow.current = true; setSending(true); setProblem('');
     let attempt: Pending | null = null;
     let wasUnknown = false;
+    // A 422 settles an unknown attempt as in #568 when no screenshot can be
+    // involved: the setting is off and no attempt under this ID carried one.
+    let rejectedSettles = false;
     let file: File | null = null;
     let dispatched = false;
     try {
@@ -222,7 +252,7 @@ export default function OrderProblemReport({ orderId, userId, send = sendProblem
       if (!mounted.current) return;
       file = screenshotsOn ? shotNow.current : null;
       // The same report keeps its request ID; any change gets a new one.
-      if (!pending.current || !sameReport(pending.current.report, report) || fileChanged(pending.current, file)) {
+      if (!pending.current || !sameReport(pending.current.report, report) || (!locked && fileChanged(pending.current, file))) {
         pending.current = { report, requestId: crypto.randomUUID(), unknown: false };
       }
       const current: Pending = pending.current;
@@ -231,10 +261,12 @@ export default function OrderProblemReport({ orderId, userId, send = sendProblem
       // withShot stays true while an earlier attempt with a file is still unknown.
       if (file || (current.unknown && current.withShot)) current.withShot = true;
       else delete current.withShot;
+      rejectedSettles = !screenshotsOn && !current.withShot;
       // Sent without a file under an ID whose earlier attempt carried one (after
       // a reload the file is gone): the server may or may not hold that picture.
       const earlierShot = !file && !!current.withShot;
-      attemptFiles.current.set(current, file);
+      // A file this form no longer holds stays GONE while that attempt is unknown.
+      if (!(current.unknown && attemptFiles.get(current) === GONE)) attemptFiles.set(current, file);
       const onDispatch = () => {
         dispatched = true;
         // Stored as unknown before the request leaves: a reload during the
@@ -251,11 +283,12 @@ export default function OrderProblemReport({ orderId, userId, send = sendProblem
     } catch (error) {
       if (!attempt) throw error;
       const reason = problemReportFailure(error, dispatched);
-      // A 422 after an unknown attempt: this one was refused, the first may have arrived.
-      const rejectedAfterUnknown = reason === 'rejected' && wasUnknown;
+      // A 422 after an unknown attempt: this one was refused, the first may have
+      // arrived. Not when no screenshot can be involved: then it settles as in #568.
+      const rejectedAfterUnknown = reason === 'rejected' && wasUnknown && !rejectedSettles;
       if (reason === 'changed') pending.current = null;
       else if (reason === 'unknown_outcome') attempt.unknown = true;
-      else if (SETTLES_UNKNOWN.has(reason) || (reason === 'rejected' && !wasUnknown)) attempt.unknown = false;
+      else if (SETTLES_UNKNOWN.has(reason) || (reason === 'rejected' && !rejectedAfterUnknown)) attempt.unknown = false;
       if (!attempt.unknown) delete attempt.withShot;
       const stillUnknown = wasUnknown && attempt.unknown && reason !== 'unknown_outcome' && !rejectedAfterUnknown;
       const lock = !!pending.current?.unknown;
@@ -263,6 +296,7 @@ export default function OrderProblemReport({ orderId, userId, send = sendProblem
       writeDraft(draftKey, generation, owner, { ...attempt.report, pending: pending.current, ...shotFlag(!!file || shotLost) });
       if (mounted.current) {
         setLocked(lock); setUnlocked(false); setUnknownShot(!!pending.current?.withShot);
+        setShotGone(!!pending.current?.unknown && attemptFiles.get(pending.current) === GONE);
         const text = rejectedAfterUnknown ? (file ? REJECTED_AFTER_UNKNOWN_WITH_SCREENSHOT : REJECTED_AFTER_UNKNOWN)
           : reason === 'rejected' && file ? REJECTED_WITH_SCREENSHOT
           : reason === 'unknown_outcome' && file ? UNKNOWN_OUTCOME_WITH_SCREENSHOT
@@ -323,7 +357,8 @@ export default function OrderProblemReport({ orderId, userId, send = sendProblem
         </div>}
       </fieldset>
       {unlocked && <p className="text-sm text-gray-900">
-        {[MAY_HAVE_ARRIVED, screenshotsOn && unknownShot && SCREENSHOT_MAY_HAVE_ARRIVED, screenshotsOn && SCREENSHOT_CHANGE].filter(Boolean).join(' ')}
+        {[MAY_HAVE_ARRIVED, screenshotsOn && unknownShot && SCREENSHOT_MAY_HAVE_ARRIVED,
+          screenshotsOn && (shotGone ? SCREENSHOT_GONE_CHANGE : SCREENSHOT_CHANGE)].filter(Boolean).join(' ')}
       </p>}
       <div className="flex flex-wrap gap-3">
         <button type="submit" disabled={sending}

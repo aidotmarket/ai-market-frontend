@@ -65,6 +65,20 @@ describe('screenshot setting off (the default)', () => {
     render(<OrderProblemReport orderId="order-1" userId="user-1" send={vi.fn()} />);
     expect(screen.queryByText(/screenshot/i)).toBeNull();
   });
+
+  it('a 422 still leaves unconfirmed an earlier attempt that carried a screenshot (a draft from a build with the setting on)', async () => {
+    vi.stubEnv(FLAG, '');
+    const report = { category: 'other', description: 'x' };
+    window.sessionStorage.setItem(problemDraftKey('user-1', 'order-1'), JSON.stringify({ ...report,
+      pending: { report, requestId: 'r-1', unknown: true, withShot: true }, screenshot: true }));
+    const post = vi.fn(afterDispatch(failure(422, 'x')));
+    render(<OrderProblemReport orderId="order-1" userId="user-1" send={post} />);
+    send();
+    await settle();
+    expect(post.mock.calls[0][2]).toBe('r-1');
+    expect(statusText()).toBe('This attempt was not accepted, but your earlier attempt may still have arrived. Press Send again, or choose "Change my report" if you want to change it.');
+    expect(JSON.parse(draftText()!).pending).toMatchObject({ requestId: 'r-1', unknown: true, withShot: true });
+  });
 });
 
 describe('screenshot field (setting on)', () => {
@@ -444,6 +458,12 @@ describe('after an unknown outcome the screenshot is part of the report', () => 
   const NOTE = 'Your first report may already have arrived, so if you send a changed one we may get both. '
     + 'A screenshot sent with your first report may already be with us, and it cannot be replaced here. '
     + 'Choosing a screenshot now, or removing one, also counts as a change.';
+  const NOTE_GONE = 'Your first report may already have arrived, so if you send a changed one we may get both. '
+    + 'A screenshot sent with your first report may already be with us, and it cannot be replaced here. '
+    + 'Your screenshot was not kept, so sending now counts as a change, with or without a new screenshot.';
+  const NOTE_TEXT_ONLY = 'Your first report may already have arrived, so if you send a changed one we may get both. '
+    + 'Choosing a screenshot now, or removing one, also counts as a change.';
+  const SCREENSHOT_NOT_KEPT = 'Your screenshot was not kept, so choose it again if you want to add it.';
   // The server keeps the first image under a request ID and answers "attached"
   // for it on a retry, whatever file the retry carries.
   function server() {
@@ -538,8 +558,8 @@ describe('after an unknown outcome the screenshot is part of the report', () => 
     render(<OrderProblemReport orderId="order-1" userId="user-1" send={post} />);
     expect(screen.queryByText(/was not kept/)).toBeNull();
     change();
-    expect(screen.getByText(NOTE)).toBeTruthy();
-    expect(screen.queryByText(/was not kept/)).toBeNull();
+    expect(screen.getByText(NOTE_GONE)).toBeTruthy();
+    expect(screen.queryByText(SCREENSHOT_NOT_KEPT)).toBeNull();
     const again = png();
     await choose(again);
     send();
@@ -548,7 +568,7 @@ describe('after an unknown outcome the screenshot is part of the report', () => 
     expect(post.mock.calls[0][4]).toBe(again);
   });
 
-  it('reload, change, send without a file: the same request ID', async () => {
+  it('reload, change, send without a file: a new request ID, as the lost file is not certainly the one sent', async () => {
     const first = vi.fn(afterDispatch(lost()));
     const view = render(<OrderProblemReport orderId="order-1" userId="user-1" send={first} />);
     fill();
@@ -559,11 +579,137 @@ describe('after an unknown outcome the screenshot is part of the report', () => 
     const post = vi.fn().mockResolvedValue(base());
     render(<OrderProblemReport orderId="order-1" userId="user-1" send={post} />);
     change();
+    expect(screen.getByText(NOTE_GONE)).toBeTruthy();
     send();
     await settle();
     expect(post.mock.calls[0]).toHaveLength(4);
-    expect(post.mock.calls[0][2]).toBe(first.mock.calls[0][2]);
-    expect(statusText()).toBe(THANKS + 'We could not confirm whether your screenshot was added.' + REPLY);
+    expect(post.mock.calls[0][2]).not.toBe(first.mock.calls[0][2]);
+    expect(statusText()).toBe(THANKS);
+  });
+
+  // The cases where a reload used to drop the change: the old request ID
+  // would bring back the first report with its picture.
+  describe('a change made after "Change my report" survives a reload', () => {
+    async function unlockedThenReload(edit: () => Promise<void> | void) {
+      const post = server();
+      const view = render(<OrderProblemReport orderId="order-1" userId="user-1" send={post} />);
+      fill();
+      await choose(png());
+      send();
+      await settle();
+      expect(statusText()).toBe(UNKNOWN_WITH_SHOT);
+      change();
+      await edit();
+      const stored = JSON.parse(draftText()!);
+      expect(stored).toMatchObject({ unlocked: true, shotChanged: true, pending: { unknown: true, withShot: true } });
+      for (const leak of [FILE_NAME, 'b.png', 'blob:', 'image/png']) expect(draftText()).not.toContain(leak);
+      view.unmount();
+      render(<OrderProblemReport orderId="order-1" userId="user-1" send={post} />);
+      expect((screen.getByRole('textbox') as HTMLTextAreaElement).matches(':disabled')).toBe(false);
+      expect(screen.getByText(NOTE_GONE)).toBeTruthy();
+      send();
+      await settle();
+      return post;
+    }
+    const expectNewId = (post: Mock) => {
+      expect(post).toHaveBeenCalledTimes(2);
+      expect(post.mock.calls[1]).toHaveLength(4);
+      expect(post.mock.calls[1][1]).toEqual({ category: 'download', description: 'Stopped at file 2' });
+      expect(post.mock.calls[1][2]).toMatch(UUID_V4);
+      expect(post.mock.calls[1][2]).not.toBe(post.mock.calls[0][2]);
+      expect(statusText()).not.toContain('Your screenshot was added.');
+    };
+
+    it('remove, reload, send the unchanged text: a new request ID, without the first picture', async () => {
+      expectNewId(await unlockedThenReload(() => { fireEvent.click(screen.getByRole('button', { name: 'Remove screenshot' })); }));
+    });
+
+    it('swap, reload, send: a new request ID', async () => {
+      expectNewId(await unlockedThenReload(() => choose(png(4096, 'b.png'))));
+    });
+
+    it('text changed and changed back, reload, send: a new request ID', async () => {
+      expectNewId(await unlockedThenReload(() => {
+        fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Stopped at file 3' } });
+        fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Stopped at file 2' } });
+      }));
+    });
+
+    it('nothing changed, reload, send: a new request ID', async () => {
+      expectNewId(await unlockedThenReload(() => undefined));
+    });
+
+    it('a second reload keeps it, and a further unknown outcome locks on the new report', async () => {
+      const post = vi.fn().mockImplementationOnce(afterDispatch(lost())).mockImplementationOnce(afterDispatch(lost())).mockResolvedValueOnce(base());
+      const first = render(<OrderProblemReport orderId="order-1" userId="user-1" send={post} />);
+      fill();
+      await choose(png());
+      send();
+      await settle();
+      change();
+      fireEvent.click(screen.getByRole('button', { name: 'Remove screenshot' }));
+      first.unmount();
+      const second = render(<OrderProblemReport orderId="order-1" userId="user-1" send={post} />);
+      second.unmount();
+      render(<OrderProblemReport orderId="order-1" userId="user-1" send={post} />);
+      send();
+      await settle();
+      const newId = post.mock.calls[1][2];
+      expect(newId).not.toBe(post.mock.calls[0][2]);
+      // The new attempt had no file: Send again repeats it under its own ID.
+      expect(JSON.parse(draftText()!)).toEqual({ category: 'download', description: 'Stopped at file 2', unlocked: false,
+        pending: { report: { category: 'download', description: 'Stopped at file 2' }, requestId: newId, unknown: true } });
+      send();
+      await settle();
+      expect(post.mock.calls[2][2]).toBe(newId);
+      expect(statusText()).toBe(THANKS);
+    });
+  });
+
+  describe('the old request ID is kept when text and file are certainly those of the attempt, or the form stayed locked', () => {
+    it('locked after a reload: Send again repeats under the old ID without the file', async () => {
+      const post = server();
+      const view = render(<OrderProblemReport orderId="order-1" userId="user-1" send={post} />);
+      fill();
+      await choose(png());
+      send();
+      await settle();
+      view.unmount();
+      expect(JSON.parse(draftText()!).shotChanged).toBeUndefined();
+      render(<OrderProblemReport orderId="order-1" userId="user-1" send={post} />);
+      send();
+      await settle();
+      expect(post.mock.calls[1][2]).toBe(post.mock.calls[0][2]);
+      expect(post.mock.calls[1]).toHaveLength(4);
+    });
+
+    it.each([
+      ['nothing changed', () => undefined],
+      ['text changed and changed back', () => {
+        fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Stopped at file 3' } });
+        fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Stopped at file 2' } });
+      }],
+      ['a file chosen and removed', async () => {
+        await choose(png());
+        fireEvent.click(screen.getByRole('button', { name: 'Remove screenshot' }));
+      }],
+    ])('first attempt without a file, change, %s, reload, send: the old ID', async (_name, edit) => {
+      const post = vi.fn().mockImplementationOnce(afterDispatch(lost())).mockResolvedValueOnce(base());
+      const view = render(<OrderProblemReport orderId="order-1" userId="user-1" send={post} />);
+      fill();
+      send();
+      await settle();
+      change();
+      await edit();
+      expect(JSON.parse(draftText()!).shotChanged).toBeUndefined();
+      view.unmount();
+      render(<OrderProblemReport orderId="order-1" userId="user-1" send={post} />);
+      expect(screen.getByText(NOTE_TEXT_ONLY)).toBeTruthy();
+      send();
+      await settle();
+      expect(post.mock.calls[1][2]).toBe(post.mock.calls[0][2]);
+      expect(post.mock.calls[1]).toHaveLength(4);
+    });
   });
 
   it('without a screenshot in the first attempt the note does not claim one, but adding one is a change', async () => {
