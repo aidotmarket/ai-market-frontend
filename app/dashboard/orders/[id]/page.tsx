@@ -22,6 +22,7 @@ import { formatPrice, formatDate } from '@/lib/format';
 import { useToast } from '@/components/Toast';
 import { useAuthStore } from '@/store/auth';
 import WorkspaceDownload from '@/components/orders/WorkspaceDownload';
+import { reportUnfinishedWorkspaceDownloads } from '@/components/orders/workspaceDownloadOutcome';
 import WorkspacePurchaseRecovery from '@/components/orders/WorkspacePurchaseRecovery';
 import OrderVersionAccessSummary from '@/components/orders/OrderVersionAccessSummary';
 import OrderProblemReport from '@/components/orders/OrderProblemReport';
@@ -102,6 +103,9 @@ function OrderDetailVisit({ orderId, txIdParam, userId, sessionGeneration, issue
   const isSellerOfRecord = order !== null && order.id === orderId && userId === order.seller_id;
   const [events, setEvents] = useState<OrderEvent[]>([]);
   const [orderAccess, setOrderAccess] = useState<{ orderId: string; buyerId: string; status: string; data: OrderAccessResponse } | null>(null);
+  // Bumped after an earlier Workspace download was given back, to read access again.
+  const [accessRead, setAccessRead] = useState(0);
+  const accessReadSeen = useRef(0);
   // Keep legacy downloads hidden until the gateway check has completed for this order.
   const [nonGatewayOrderId, setNonGatewayOrderId] = useState<string | null>(null);
   const handleGatewayPresence = useCallback((present: boolean) => {
@@ -173,22 +177,40 @@ function OrderDetailVisit({ orderId, txIdParam, userId, sessionGeneration, issue
   }, [orderId, txIdParam, userId]);
 
   useEffect(() => {
-    setOrderAccess(null);
-    setDownloadError('');
-    setDownloadLoading(false);
+    // A re-read after a give-back keeps the shown access until the new answer,
+    // so a download panel already on screen stays mounted.
+    const reread = accessRead !== accessReadSeen.current;
+    accessReadSeen.current = accessRead;
+    if (!reread) {
+      setOrderAccess(null);
+      setDownloadError('');
+      setDownloadLoading(false);
+    }
     if (!isBuyerOfRecord || !order || order.access_expired || !deliveryPermitted(order.delivery_access_state)) return;
     const status = String(order.status);
     if (status !== 'partially_refunded' && (order.workspace_delivery || !['fulfilled', 'delivered', 'completed'].includes(status))) return;
     const buyerId = order.buyer_id;
 
     let cancelled = false;
-    setDownloadLoading(true);
+    if (!reread) setDownloadLoading(true);
     getOrderAccess(orderId)
       .then((data) => { if (!cancelled) setOrderAccess({ orderId, buyerId, status, data }); })
       .catch(error => { if (!cancelled) setDownloadError(isLegacyActionAuthError(error) ? ACTION_AUTH_REFRESH : 'We could not prepare your download access just now. Reload this order, or contact support if it keeps happening.'); })
       .finally(() => { if (!cancelled) setDownloadLoading(false); });
     return () => { cancelled = true; };
-  }, [isBuyerOfRecord, order?.buyer_id, order?.workspace_delivery, order?.access_expired, order?.status, order?.delivery_access_state, orderId]);
+  }, [isBuyerOfRecord, order?.buyer_id, order?.workspace_delivery, order?.access_expired, order?.status, order?.delivery_access_state, orderId, accessRead]);
+
+  // A Workspace download whose tab closed before it reported is reported at
+  // this visit, unless another tab is still downloading it. This runs before
+  // the panel decision: a partially refunded order with no downloads left shows
+  // no panel until the give-back, so access is read again after one.
+  const reportEarlierDownloads = isBuyerOfRecord && !!order?.workspace_delivery && !order.access_expired && deliveryPermitted(order.delivery_access_state);
+  useEffect(() => {
+    if (!reportEarlierDownloads) return;
+    let cancelled = false;
+    void reportUnfinishedWorkspaceDownloads(orderId).then(gaveBack => { if (gaveBack && !cancelled) setAccessRead(count => count + 1); });
+    return () => { cancelled = true; };
+  }, [reportEarlierDownloads, orderId]);
 
   if (loading || (order && order.id !== orderId)) {
     return (
