@@ -39,9 +39,9 @@ function sellerPayoutStatus(order: BuyerOrderDetail): string | null {
   switch (order.status) {
     case 'pending_delivery': return 'Pending delivery — released after delivery is confirmed (see Sales for payout details)';
     case 'delivered': return 'Awaiting delivery confirmation — released after confirmation (see Sales for payout details)';
-    case 'completed': return 'Delivery confirmed — see Sales for payout transfer details';
-    case 'refunded': return 'Not payable (order refunded)';
-    case 'disputed': return 'On hold while order is disputed';
+    case 'completed': return 'Order completed — see Sales for payout transfer details';
+    case 'refunded': return 'Order refunded — see Sales for payout details';
+    case 'disputed': return 'Order disputed — see Sales for payout details';
     case 'partially_refunded': return 'See Sales for adjusted payout details';
     default: return null;
   }

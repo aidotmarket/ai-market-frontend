@@ -209,9 +209,10 @@ describe('Sales order details', () => {
         + 'Claude. Orders can’t be marked as delivered from this dashboard page or from website chat.');
     expect(expanded.getByText(
       'Once the order is marked as delivered, its confirmation timing and net payout details will appear here. '
-        + 'Subject to checks under the Terms, standard Stripe payouts release 48 hours after delivery is confirmed by '
-        + 'the buyer or after the 7-day auto-confirmation window when scheduled (at least 30 days for international '
-        + 'USDC payouts), less any actual Stripe card processing fee.',
+        + 'Delivery is confirmed by the buyer (or automatically after the 7-day inspection window when scheduled); '
+        + 'subject to checks and any hold under the Terms, standard Stripe payouts release 48 hours after confirmation '
+        + '(at least 30 days after buyer confirmation for international USDC payouts), less any actual Stripe card '
+        + 'processing fee.',
     )).toBeTruthy();
     expect(expanded.queryByRole('button', { name: 'Try again' })).toBeNull();
     expect(client.get).not.toHaveBeenCalled();

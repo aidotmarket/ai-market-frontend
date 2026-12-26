@@ -115,9 +115,9 @@ describe('SellerLicenseRecordPage', () => {
   it.each([
     ['pending_delivery', 'Pending delivery — released after delivery is confirmed (see Sales for payout details)'],
     ['delivered', 'Awaiting delivery confirmation — released after confirmation (see Sales for payout details)'],
-    ['completed', 'Delivery confirmed — see Sales for payout transfer details'],
-    ['refunded', 'Not payable (order refunded)'],
-    ['disputed', 'On hold while order is disputed'],
+    ['completed', 'Order completed — see Sales for payout transfer details'],
+    ['refunded', 'Order refunded — see Sales for payout details'],
+    ['disputed', 'Order disputed — see Sales for payout details'],
     ['partially_refunded', 'See Sales for adjusted payout details'],
   ])('shows the %s payout status from the existing order response', async (status, label) => {
     const get = vi.spyOn(api, 'get').mockResolvedValue({
