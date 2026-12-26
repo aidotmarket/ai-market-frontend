@@ -43,7 +43,7 @@ it.each([[false,false],[true,false],[false,true],[true,true]])('buyer renders ve
  const dialog = screen.getByRole('dialog', {name: 'Read licence'});
  const reader = within(dialog);
  const content = reader.getByRole('region', {name: 'Read licence'});
- expect(content.classList.contains('overflow-auto')).toBe(true);
+ expect(content.classList.contains('overflow-y-auto')).toBe(true);
  expect(content.classList.contains('max-h-[75dvh]')).toBe(true);
  expect(content.tabIndex).toBe(0);
  expect(document.activeElement).toBe(content);
