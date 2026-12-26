@@ -57,14 +57,14 @@ it.each(['buyer','seller'] as const)('renders %s disclosures as styled expandabl
     for(const match of matches){
       const summary=match.closest('summary')!;
       expect(summary.parentElement!.tagName).toBe('DETAILS');
-      expect(summary.parentElement!.className).toContain('group');
+      expect(summary.parentElement!.className).toContain('group/disclosure');
       expect(summary.parentElement!.hasAttribute('open')).toBe(false);
       expect(summary.className).toMatch(/cursor-pointer/);
       expect(summary.className).toMatch(/rounded-md border/);
       expect(summary.textContent).toBe(label);
       const chevron=summary.querySelector('svg')!;
       expect(chevron.getAttribute('aria-hidden')).toBe('true');
-      expect(chevron.getAttribute('class')).toContain('group-open:rotate-90');
+      expect(chevron.getAttribute('class')).toContain('group-open/disclosure:rotate-90');
     }
   }
 });

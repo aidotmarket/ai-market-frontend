@@ -110,7 +110,7 @@ describe('order detail order reference', () => {
     serve({ ...retained, id: navigation.id, order_number: 'ORD-2026-E2EB01D1', amount_cents: 100, listing_title: '' });
     render(<OrderDetailPage />);
     await screen.findByText('Amount Paid');
-    expect(screen.getByRole('heading', { level: 1 }).textContent).not.toContain('#7d662d0e');
+    expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('Order ORD-2026-E2EB01D1');
   });
 
   it('falls back to the short UUID prefix when order_number is absent', async () => {
