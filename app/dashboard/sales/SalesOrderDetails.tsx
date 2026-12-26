@@ -11,6 +11,7 @@ export default function SalesOrderDetails({ order }: { order: SellerOrder }) {
   const [expanded, setExpanded] = useState(false);
   const panelId = useId();
   const pendingDelivery = order.status === 'pending_delivery';
+  const paidSale = Boolean(order.paid_at && order.amount_cents > 0);
   if (pendingDelivery && !order.needs_action) return null;
 
   return (
@@ -33,12 +34,14 @@ export default function SalesOrderDetails({ order }: { order: SellerOrder }) {
                 as <Link href="/docs/claude" className="font-medium text-[#3F51B5] underline">Claude</Link>. Orders
                 can’t be marked as delivered from this dashboard page or from website chat.
               </p>
-              <p>Once the order is marked as delivered, its confirmation timing and net payout details will appear here.</p>
+              <p>{paidSale
+                ? 'Once the order is marked as delivered, its confirmation timing and net payout details will appear here.'
+                : 'Once the order is marked as delivered, its confirmation timing will appear here.'}</p>
             </>
           ) : (
             <>
               <ConfirmationDate key={order.id} orderId={order.id} />
-              {order.paid_at && order.amount_cents > 0 && <CardFeeDetails key={`${order.id}-fee`} orderId={order.id} orderStatus={order.status} />}
+              {paidSale && <CardFeeDetails key={`${order.id}-fee`} orderId={order.id} orderStatus={order.status} />}
             </>
           )}
         </div>
@@ -116,15 +119,17 @@ function CardFeeDetails({ orderId, orderStatus }: { orderId: string; orderStatus
       <p>{recovery == null
         ? 'Any applicable card processing fee is deducted at payout.'
         : recovery > 0 ? 'A card processing fee applies to this sale’s payout.' : 'No card processing fee applies to this sale’s payout.'}</p>
-      {postedPayout == null ? (
-        <p>{orderStatus === 'delivered'
-          ? 'Net payout transfers after delivery is confirmed, and the transferred amount will appear here.'
-          : 'Net payout will appear here once your payout transfer is posted.'}</p>
-      ) : (
+      {postedPayout != null ? (
         <dl>
           <dt className="font-medium">Net payout transferred</dt>
           <dd>{formatPrice(postedPayout / 100)}</dd>
         </dl>
+      ) : statement !== null && orderStatus === 'delivered' ? (
+        <p>Net payout transfers after delivery is confirmed, and the transferred amount will appear here.</p>
+      ) : statement !== null && orderStatus === 'completed' ? (
+        <p>Net payout will appear here once your payout transfer is posted.</p>
+      ) : (
+        <p>Net payout amount unavailable.</p>
       )}
     </div>
   );

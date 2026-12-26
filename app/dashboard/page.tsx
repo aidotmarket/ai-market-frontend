@@ -754,7 +754,7 @@ function OverviewVisit({ identity, retireVisit }: {
                     <dt className="text-sm font-medium text-gray-500 leading-snug">Published Listing Purchases</dt>
                     <dd>
                       <div className="text-2xl font-semibold text-gray-900">{stats?.total_sales ?? 0}</div>
-                      <p className="text-sm text-gray-600">Completed purchases on currently published listings (excludes unpublished listings and sales awaiting delivery or confirmation)</p>
+                      <p className="text-sm text-gray-600">Purchases on currently published listings, across all time</p>
                       <Link href="/dashboard/sales?status=all" className="text-sm text-indigo-700 underline">
                         View sales by status
                       </Link>
