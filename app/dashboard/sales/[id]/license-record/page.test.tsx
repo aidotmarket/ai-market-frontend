@@ -82,7 +82,7 @@ describe('SellerLicenseRecordPage', () => {
   });
 
   it.each([
-    [{ status: 'completed', amount_cents: 1000, paid_at: '2026-11-23T12:00:00Z' }, 'Paid on Nov 23, 2026'],
+    [{ status: 'completed', amount_cents: 1000, paid_at: '2026-11-23T12:00:00Z' }, 'Buyer payment received on Nov 23, 2026'],
     [{ status: 'created', amount_cents: 1000, paid_at: null }, 'Payment pending'],
     [{ status: 'completed', amount_cents: 0, paid_at: '2026-11-23T12:00:00Z' }, 'No payment due'],
   ])('shows the payment state from the existing order response', async (data, label) => {
@@ -106,7 +106,41 @@ describe('SellerLicenseRecordPage', () => {
 
     const paymentStatus = within((await screen.findByText('Payment status')).parentElement!);
     expect(paymentStatus.getByText(label)).toBeTruthy();
-    expect(paymentStatus.getByText('Paid on Nov 23, 2026')).toBeTruthy();
+    expect(paymentStatus.getByText('Buyer payment received on Nov 23, 2026')).toBeTruthy();
+    expect(get).toHaveBeenCalledExactlyOnceWith(orderPath, {
+      ...privateReadOptions, signal: expect.any(AbortSignal),
+    });
+  });
+
+  it.each([
+    ['pending_delivery', 'Pending delivery — released after delivery is confirmed (see Sales for payout details)'],
+    ['delivered', 'Awaiting delivery confirmation — released after confirmation (see Sales for payout details)'],
+    ['completed', 'Delivery confirmed — see Sales for payout transfer details'],
+    ['refunded', 'Not payable (order refunded)'],
+    ['disputed', 'On hold while order is disputed'],
+    ['partially_refunded', 'See Sales for adjusted payout details'],
+  ])('shows the %s payout status from the existing order response', async (status, label) => {
+    const get = vi.spyOn(api, 'get').mockResolvedValue({
+      data: { status, amount_cents: 1000, paid_at: '2026-11-23T12:00:00Z' },
+    });
+    await renderRecord();
+
+    expect(await screen.findByText(label)).toBe(screen.getByText('Payout status').nextElementSibling);
+    expect(get).toHaveBeenCalledExactlyOnceWith(orderPath, {
+      ...privateReadOptions, signal: expect.any(AbortSignal),
+    });
+  });
+
+  it.each([
+    [{ status: 'completed', amount_cents: 0, paid_at: '2026-11-23T12:00:00Z' }, 'No payment due'],
+    [{ status: 'created', amount_cents: 1000, paid_at: null }, 'Payment pending'],
+    [{ status: 'pending_delivery', amount_cents: 1000, paid_at: null }, 'Awaiting delivery'],
+  ])('omits payout status for unpaid or free orders %j', async (data, loaded) => {
+    const get = vi.spyOn(api, 'get').mockResolvedValue({ data });
+    await renderRecord();
+
+    expect(await screen.findByText(loaded)).toBeTruthy();
+    expect(screen.queryByText('Payout status')).toBeNull();
     expect(get).toHaveBeenCalledExactlyOnceWith(orderPath, {
       ...privateReadOptions, signal: expect.any(AbortSignal),
     });

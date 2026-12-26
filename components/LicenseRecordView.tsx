@@ -24,12 +24,27 @@ function partyLabel(value: RecordParty, isViewer: boolean): string {
 function sellerPaymentStatus(order: BuyerOrderDetail): PaymentStatus | null {
   if (order.amount === 0) return { label: 'No payment due' };
   const paidOn = 'paid_at' in order && typeof order.paid_at === 'string' && order.paid_at
-    ? `Paid on ${formatDate(order.paid_at)}`
+    ? `Buyer payment received on ${formatDate(order.paid_at)}`
     : undefined;
   if (order.status === 'refunded') return { label: 'Refunded', detail: paidOn };
   if (order.status === 'partially_refunded') return { label: 'Partially refunded', detail: paidOn };
   if (paidOn) return { label: paidOn };
   return order.status === 'created' ? { label: 'Payment pending' } : null;
+}
+
+function sellerPayoutStatus(order: BuyerOrderDetail): string | null {
+  const paid = typeof order.amount === 'number' && order.amount > 0
+    && 'paid_at' in order && typeof order.paid_at === 'string' && Boolean(order.paid_at);
+  if (!paid) return null;
+  switch (order.status) {
+    case 'pending_delivery': return 'Pending delivery — released after delivery is confirmed (see Sales for payout details)';
+    case 'delivered': return 'Awaiting delivery confirmation — released after confirmation (see Sales for payout details)';
+    case 'completed': return 'Delivery confirmed — see Sales for payout transfer details';
+    case 'refunded': return 'Not payable (order refunded)';
+    case 'disputed': return 'On hold while order is disputed';
+    case 'partially_refunded': return 'See Sales for adjusted payout details';
+    default: return null;
+  }
 }
 
 // sha256 is the value stored with the licence acceptance for this order. This
@@ -65,6 +80,7 @@ function LicenseRecordVisit({ id, party, backHref }: { id: string; party: 'buyer
   const [readAttempt, setReadAttempt] = useState(0);
   const [deliveryStatus, setDeliveryStatus] = useState('Loading…');
   const [paymentStatus, setPaymentStatus] = useState<PaymentStatus | null>(null);
+  const [payoutStatus, setPayoutStatus] = useState<string | null>(null);
   const [actionPending, setActionPending] = useState(false);
   const [actionError, setActionError] = useState<'pdf' | 'confirmation' | null>(null);
   const live = useRef(false);
@@ -88,6 +104,7 @@ function LicenseRecordVisit({ id, party, backHref }: { id: string; party: 'buyer
     setRecord(null);
     setDeliveryStatus('Loading…');
     setPaymentStatus(null);
+    setPayoutStatus(null);
     async function read() {
       let value: LicenseRecord;
       try {
@@ -106,6 +123,7 @@ function LicenseRecordVisit({ id, party, backHref }: { id: string; party: 'buyer
           if (isCurrent()) {
             setDeliveryStatus(getSellerStatusPresentation(order.status).label);
             setPaymentStatus(sellerPaymentStatus(order));
+            setPayoutStatus(sellerPayoutStatus(order));
           }
         } catch {
           if (isCurrent()) setDeliveryStatus('Status unavailable');
@@ -202,6 +220,7 @@ function LicenseRecordVisit({ id, party, backHref }: { id: string; party: 'buyer
             </dd>
           </div>
         )}
+        {party === 'seller' && payoutStatus && <div><dt className="text-gray-500">Payout status</dt><dd className="mt-1 font-semibold text-gray-900">{payoutStatus}</dd></div>}
       </dl>
       <p className="text-sm text-gray-700">{record.identity_notice}</p>
       {record.status === 'terminated' && (

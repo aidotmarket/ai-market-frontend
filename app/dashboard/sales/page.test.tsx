@@ -519,7 +519,9 @@ describe('SalesPage', () => {
 
     expect(await screen.findAllByText('SALE-001')).toHaveLength(2);
     expect(screen.getByText(/gross amount less ai.market’s 5% commission.*If a card processing fee applies, it’s deducted from your payout.*amounts shown here exclude that fee/)).toBeTruthy();
-    expect(screen.getByText(/“Buyer paid” is when the buyer completed payment, not when you were paid out; where available, Order details shows the confirmation date and, once a payout is transferred, the net payout amount\./)).toBeTruthy();
+    expect(screen.getByText(/Stripe’s actual processing fee depends on the buyer’s card and billing region, so no fixed rate applies before payout/)).toBeTruthy();
+    expect(screen.getByText(/“Buyer paid” is when the buyer completed payment, not when you were paid out\. After you deliver and mark an order as delivered, delivery is confirmed by the buyer \(or automatically after the 7-day inspection window when scheduled\); subject to checks and any hold under the Terms, standard Stripe payouts release 48 hours after confirmation \(at least 30 days after buyer confirmation for international USDC payouts\)\. Where available, Order details shows the confirmation date and, once a payout is transferred, the net payout amount\./)).toBeTruthy();
+    expect(screen.queryByRole('link', { name: 'License record' })).toBeNull();
     for (const label of ['Sale', 'Listing', 'Gross (USD)', 'You receive before card fees (USD)', 'Status', 'Buyer paid']) {
       expect(screen.getAllByText(label)).toHaveLength(2);
     }
@@ -596,7 +598,7 @@ describe('SalesPage', () => {
     render(<SalesPage />);
 
     expect(screen.getByRole('button', { name: 'Completed' }).getAttribute('aria-pressed')).toBe('true');
-    const links = await screen.findAllByRole('link', { name: 'License record' });
+    const links = await screen.findAllByRole('link', { name: 'Licence record' });
     expect(links.map((link) => link.getAttribute('href'))).toEqual([
       '/dashboard/sales/sale-1/license-record?status=completed',
       '/dashboard/sales/sale-1/license-record?status=completed',
@@ -605,7 +607,7 @@ describe('SalesPage', () => {
       status_filter: 'completed', limit: 100, offset: 0,
     });
     fireEvent.click(screen.getByRole('button', { name: 'All' }));
-    for (const link of await screen.findAllByRole('link', { name: 'License record' })) {
+    for (const link of await screen.findAllByRole('link', { name: 'Licence record' })) {
       expect(link.getAttribute('href')).toBe('/dashboard/sales/sale-1/license-record?status=all');
     }
   });
