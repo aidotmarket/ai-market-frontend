@@ -11,7 +11,7 @@ import { ACTION_AUTH_REFRESH, isLegacyActionAuthError } from '@/lib/action-auth-
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import Link from 'next/link';
-import { orderStatusPresentation } from '@/lib/order-status';
+import { formatBuyerOrderRef, orderStatusPresentation } from '@/lib/order-status';
 import { useSessionGeneration } from '@/hooks/useSessionGeneration';
 import { useParams, useSearchParams } from 'next/navigation';
 import { getOrder, getOrderAccess, getOrderEvents, parseOrderDetail } from '@/api/orders';
@@ -267,8 +267,8 @@ function OrderDetailVisit({ orderId, txIdParam, userId, sessionGeneration, issue
           <div className="rounded-lg border border-gray-200 p-6" data-order-section="summary">
             <div className="flex flex-wrap items-start justify-between gap-3 mb-4">
               <div>
-                <h1 className="text-xl font-bold text-gray-900">{order.listing_title || `Order #${order.id.slice(0, 8)}`}</h1>
-                {order.listing_title && <p className="mt-1 text-sm text-gray-500">Order #{order.id.slice(0, 8)}</p>}
+                <h1 className="text-xl font-bold text-gray-900">{order.listing_title || `Order ${formatBuyerOrderRef(order)}`}</h1>
+                {order.listing_title && <p className="mt-1 text-sm text-gray-500">Order {formatBuyerOrderRef(order)}</p>}
               </div>
               <span className={`inline-flex items-center rounded-full px-3 py-1 text-sm font-medium ${statusCss}`}>
                 {statusLabel}

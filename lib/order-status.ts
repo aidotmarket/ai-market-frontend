@@ -43,3 +43,13 @@ export function isExistingPurchaseStatus(status: string): boolean {
 export function hasDeliveredOrderNavigation(status: string): boolean {
   return ['delivered', 'completed', 'fulfilled'].includes(status);
 }
+
+// Human-facing buyer order reference. Prefers the backend order_number
+// (e.g. ORD-2026-E2EB01D1, shown without a leading '#', matching seller
+// surfaces); falls back to the legacy short UUID prefix when absent.
+export function formatBuyerOrderRef(order: { id: string; order_number?: string | null }): string {
+  if (typeof order.order_number === 'string' && order.order_number.trim().length > 0) {
+    return order.order_number.trim();
+  }
+  return `#${order.id.slice(0, 8)}`;
+}

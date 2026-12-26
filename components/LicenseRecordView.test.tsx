@@ -7,7 +7,7 @@ import terminated11 from '@/tests/fixtures/s1735_license_record_1_1_terminated.j
 import seller10 from '@/tests/fixtures/s1735_license_record_seller.json';
 import terminated10 from '@/tests/fixtures/s1735_license_record_terminated.json';
 import record from '@/tests/fixtures/s1735_license_record.json';
-import LicenseRecordView from './LicenseRecordView';
+import LicenseRecordView, {COUNTERPARTY_IDENTITY_HELPER} from './LicenseRecordView';
 
 const records=vi.hoisted(()=>({getLicenseRecord:vi.fn(),downloadLicenseRecordPdf:vi.fn(),confirmLicenseRecordDeletion:vi.fn()}));
 vi.mock('@/api/licenseRecords',()=>records);
@@ -47,4 +47,40 @@ it.each([
   const texts=Array.from(document.querySelectorAll('details pre')).map(pre=>pre.textContent);
   expect(texts).toContain(fixture.license.text);
   expect(texts).toContain(fixture.covenant.text);
+});
+
+it.each(['buyer','seller'] as const)('renders %s disclosures as styled expandable summaries with a decorative chevron',async party=>{
+  records.getLicenseRecord.mockResolvedValue(party==='buyer'?record:seller10);
+  render(<LicenseRecordView party={party}/>);
+  for(const label of ['Read exact recorded text','Technical details']){
+    const matches=await screen.findAllByText(label);
+    for(const match of matches){
+      const summary=match.closest('summary')!;
+      expect(summary.parentElement!.tagName).toBe('DETAILS');
+      expect(summary.parentElement!.className).toContain('group');
+      expect(summary.parentElement!.hasAttribute('open')).toBe(false);
+      expect(summary.className).toMatch(/cursor-pointer/);
+      expect(summary.className).toMatch(/rounded-md border/);
+      expect(summary.textContent).toBe(label);
+      const chevron=summary.querySelector('svg')!;
+      expect(chevron.getAttribute('aria-hidden')).toBe('true');
+      expect(chevron.getAttribute('class')).toContain('group-open:rotate-90');
+    }
+  }
+});
+
+it('explains the withheld counterparty identity on the buyer view using only the licence record read',async()=>{
+  records.getLicenseRecord.mockResolvedValue({...record,seller:{reference:'seller-ref',role:'seller'}});
+  const fetchSpy=vi.fn(()=>{throw new Error('Unexpected network request');});
+  vi.stubGlobal('fetch',fetchSpy);
+  render(<LicenseRecordView party="buyer"/>);
+  const sellerRef=await screen.findByText('seller-ref');
+  const seller=sellerRef.closest('dd')!;
+  expect(seller.textContent).toBe('seller-ref'+COUNTERPARTY_IDENTITY_HELPER);
+  const buyer=screen.getByText('Buyer Ltd (GB)').closest('dd')!;
+  expect(buyer.textContent).not.toContain(COUNTERPARTY_IDENTITY_HELPER);
+  expect(screen.getAllByText(COUNTERPARTY_IDENTITY_HELPER)).toHaveLength(1);
+  expect(records.getLicenseRecord).toHaveBeenCalledTimes(1);
+  expect(records.getLicenseRecord).toHaveBeenCalledWith('order-1');
+  expect(fetchSpy).not.toHaveBeenCalled();
 });

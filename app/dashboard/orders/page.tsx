@@ -3,7 +3,7 @@
 import { customerLoadError } from '@/lib/customerMessages';
 import { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
-import { hasDeliveredOrderNavigation, orderStatusPresentation } from '@/lib/order-status';
+import { formatBuyerOrderRef, hasDeliveredOrderNavigation, orderStatusPresentation } from '@/lib/order-status';
 import { buyerLicenseRecordPath } from '@/lib/licenseRecordRoutes';
 import { getMyOrders } from '@/api/orders';
 import { getMyTransactions } from '@/api/transactions';
@@ -192,7 +192,7 @@ export default function OrdersListPage() {
                 <tr key={order.id} className="hover:bg-gray-50">
                   <td className="px-4 py-3">
                     <Link href={`/dashboard/orders/${order.id}`} className="text-[#3F51B5] hover:underline font-mono text-xs">
-                      #{order.id.slice(0, 8)}
+                      {formatBuyerOrderRef(order)}
                     </Link>
                   </td>
                   <td className="px-4 py-3 text-gray-900">
@@ -246,7 +246,7 @@ export default function OrdersListPage() {
             <div key={order.id}>
             <div className="block rounded-lg border border-gray-200 p-4 hover:bg-gray-50">
               <div className="flex items-center justify-between mb-2">
-                <span className="font-mono text-xs text-gray-500">#{order.id.slice(0, 8)}</span>
+                <span className="font-mono text-xs text-gray-500">{formatBuyerOrderRef(order)}</span>
                 <div className="flex items-center gap-2">
                   {statusBadge(order.status)}
                   {tx && txStatusBadge(tx.status)}

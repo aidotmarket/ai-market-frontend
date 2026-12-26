@@ -806,6 +806,7 @@ export type OrderStatus =
 
 export interface BuyerOrder {
   id: string;
+  order_number?: string | null;
   listing_id: string;
   listing_title: string;
   seller_name: string | null;
