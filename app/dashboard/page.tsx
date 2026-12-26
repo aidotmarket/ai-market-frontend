@@ -751,7 +751,7 @@ function OverviewVisit({ identity, retireVisit }: {
                 </div>
                 <div className="ml-5 w-0 flex-1">
                   <dl>
-                    <dt className="text-sm font-medium text-gray-500 leading-snug">Total Sales</dt>
+                    <dt className="text-sm font-medium text-gray-500 leading-snug">Published Listing Purchases</dt>
                     <dd>
                       <div className="text-2xl font-semibold text-gray-900">{stats?.total_sales ?? 0}</div>
                       <p className="text-sm text-gray-600">Purchases on currently published listings, across all time</p>

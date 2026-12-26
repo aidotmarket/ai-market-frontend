@@ -835,7 +835,7 @@ describe('DashboardOverview seller setup 2FA state', () => {
       period_revenue_display: '$23.75',
       pending_fulfillments: 1,
     },
-  ])('shows active seller stats with context when Total Sales is $total_sales', async (stats) => {
+  ])('shows active seller stats with context when Published Listing Purchases is $total_sales', async (stats) => {
     capabilitiesApi.getCapabilities.mockResolvedValue({
       buyer: { persisted_status: 'active', effective_status: 'active', missing_steps: [], reason: null },
       seller: {
@@ -861,7 +861,7 @@ describe('DashboardOverview seller setup 2FA state', () => {
     });
 
     expect(screen.getByText('12')).not.toBeNull();
-    const totalSales = within(screen.getByText('Total Sales').closest('dl')!);
+    const totalSales = within(screen.getByText('Published Listing Purchases').closest('dl')!);
     expect(totalSales.getByText(String(stats.total_sales))).not.toBeNull();
     expect(totalSales.getByText('Purchases on currently published listings, across all time')).not.toBeNull();
     expect(totalSales.getByRole('link', { name: 'View sales by status' }).getAttribute('href')).toBe('/dashboard/sales?status=all');
@@ -955,6 +955,7 @@ describe('DashboardOverview seller setup 2FA state', () => {
     expect(screen.queryByRole('region', { name: 'Payout account' })).toBeNull();
     expect(screen.queryByRole('region', { name: 'Sales summary and listings' })).toBeNull();
     expect(screen.queryByRole('link', { name: 'View listings' })).toBeNull();
+    expect(screen.queryByText('Published Listing Purchases')).toBeNull();
     expect(screen.queryByText('Total Sales')).toBeNull();
     expect(screen.queryByText('Revenue (30 days)')).toBeNull();
     expect(screen.queryByRole('link', { name: 'View sales by status' })).toBeNull();
