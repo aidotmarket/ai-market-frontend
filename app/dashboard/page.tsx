@@ -28,7 +28,7 @@ import { RespondSettingsDeparture } from '@/components/onboarding/RespondSetupRe
 import { useToast } from '@/components/Toast';
 import { formatDate, formatPrice } from '@/lib/format';
 import type { BuyerOrder, SellerStats } from '@/types';
-import { orderStatusPresentation } from '@/lib/order-status';
+import { formatBuyerOrderRef, orderStatusPresentation } from '@/lib/order-status';
 import { AxiosError } from 'axios';
 import TotpQrCode from '@/components/TotpQrCode';
 import InternationalPayoutRequest from './InternationalPayoutRequest';
@@ -449,7 +449,11 @@ function OverviewVisit({ identity, retireVisit }: {
                 >
                   <div>
                     <p className="font-medium text-gray-900">{order.listing_title}</p>
-                    <p className="mt-1 text-xs text-gray-500">Ordered {formatDate(order.created_at)}</p>
+                    <p className="mt-1 text-xs text-gray-500">
+                      <span className="font-mono">{formatBuyerOrderRef(order)}</span>
+                      <span aria-hidden="true"> · </span>
+                      <span>Ordered {formatDate(order.created_at)}</span>
+                    </p>
                   </div>
                   <div className="flex items-center gap-3 text-sm">
                     <span className="text-gray-600">{orderStatusPresentation(order.status).label}</span>

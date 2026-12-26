@@ -1336,6 +1336,24 @@ describe('dashboard purchase read recovery', () => {
     expect(screen.queryByText('Dataset 3')).toBeNull();
     expect(screen.getByRole('link', { name: 'View all orders' }).getAttribute('href')).toBe('/dashboard/orders');
   });
+
+  it('shows distinct order numbers beside the order date for orders sharing a UUID prefix', async () => {
+    ordersApi.getMyOrders.mockResolvedValue([
+      { ...buyerOrder, id: '7d662d0e-0000-4000-8000-00000000d1d1', order_number: 'ORD-2026-E2EB01D1', listing_title: 'Prefix A' },
+      { ...buyerOrder, id: '7d662d0e-0000-4000-8000-00000000c1c1', order_number: 'ORD-2026-E2EB01C1', listing_title: 'Prefix B' },
+      { ...buyerOrder, id: '7d662d0e-0000-4000-8000-00000000b1b1', listing_title: 'Prefix legacy' },
+    ]);
+    render(<DashboardOverview />);
+    await screen.findByText('Prefix A');
+    const a = screen.getByRole('link', { name: /Prefix A/ });
+    const b = screen.getByRole('link', { name: /Prefix B/ });
+    const legacy = screen.getByRole('link', { name: /Prefix legacy/ });
+    expect(within(a).getByText('ORD-2026-E2EB01D1')).toBeTruthy();
+    expect(within(b).getByText('ORD-2026-E2EB01C1')).toBeTruthy();
+    expect(within(legacy).getByText('#7d662d0e')).toBeTruthy();
+    expect(a.textContent).not.toContain('#7d662d0e');
+    expect(within(a).getByText(/^Ordered /)).toBeTruthy();
+  });
 });
 
 describe('payout country notice', () => {

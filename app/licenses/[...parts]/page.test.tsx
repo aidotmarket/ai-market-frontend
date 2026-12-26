@@ -54,7 +54,7 @@ it('shows only the backend custom notice and hash', async () => {
   const html = renderToStaticMarkup(await LicencePage({ params: Promise.resolve({ parts: ['custom', hash] }) }));
   expect(html).toContain('Backend amber notice');
   expect(html).toContain('This notice is for one exact licence document.');
-  const details = html.match(/<details[^>]*><summary[^>]*>Technical details<\/summary>[\s\S]*?<\/details>/)?.[0];
+  const details = html.match(/<details[^>]*><summary[^>]*>(?:<svg[\s\S]*?<\/svg>)?Technical details<\/summary>[\s\S]*?<\/details>/)?.[0];
   expect(details).toContain(hash);
   expect(details).not.toMatch(/<details[^>]*\sopen/);
   expect(html.replace(details!, '')).not.toContain(hash);

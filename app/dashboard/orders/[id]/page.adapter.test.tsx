@@ -76,3 +76,47 @@ describe('mounted order detail through the real order adapter', () => {
     expect(data).toEqual({ ...retained, ...fields, id: navigation.id });
   });
 });
+
+describe('order detail order reference', () => {
+  beforeEach(() => {
+    client.get.mockReset();
+    vi.stubGlobal('fetch', vi.fn(() => { throw new Error('Unexpected network request'); }));
+  });
+  afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
+
+  const serve = (data: Record<string, unknown>) => {
+    const path = `/orders/${encodeURIComponent(navigation.id)}`;
+    client.get.mockImplementation((url: string) => {
+      if (url === path) return Promise.resolve({ data });
+      if (url === `${path}/events`) return Promise.resolve({ data: [] });
+      if (url === `${path}/access`) return Promise.resolve({ data: { can_download: false } });
+      throw new Error(`Unexpected API request: ${url}`);
+    });
+  };
+
+  it.each([
+    ['7d662d0e-0000-4000-8000-00000000d1d1', 'ORD-2026-E2EB01D1'],
+    ['7d662d0e-0000-4000-8000-00000000c1c1', 'ORD-2026-E2EB01C1'],
+  ])('shows the backend order number for %s instead of the shared UUID prefix', async (id, orderNumber) => {
+    navigation.id = id;
+    serve({ ...retained, id, order_number: orderNumber, amount_cents: 100, listing_snapshot: { title: 'Shared prefix purchase' } });
+    render(<OrderDetailPage />);
+    expect(await screen.findByText(`Order ${orderNumber}`)).toBeTruthy();
+    expect(screen.queryByText('Order #7d662d0e')).toBeNull();
+  });
+
+  it('uses the order number in the heading when there is no listing title', async () => {
+    navigation.id = '7d662d0e-0000-4000-8000-00000000d1d1';
+    serve({ ...retained, id: navigation.id, order_number: 'ORD-2026-E2EB01D1', amount_cents: 100, listing_title: '' });
+    render(<OrderDetailPage />);
+    await screen.findByText('Amount Paid');
+    expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('Order ORD-2026-E2EB01D1');
+  });
+
+  it('falls back to the short UUID prefix when order_number is absent', async () => {
+    navigation.id = '7d662d0e-0000-4000-8000-00000000d1d1';
+    serve({ ...retained, id: navigation.id, amount_cents: 100, listing_snapshot: { title: 'Legacy purchase' } });
+    render(<OrderDetailPage />);
+    expect(await screen.findByText('Order #7d662d0e')).toBeTruthy();
+  });
+});
