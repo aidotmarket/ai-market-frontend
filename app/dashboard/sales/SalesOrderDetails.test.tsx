@@ -145,9 +145,25 @@ describe('Sales order details', () => {
       } } });
     const expanded = renderAndExpand(paidOrder);
     expect(await expanded.findByText('A card processing fee applies to this sale’s payout.')).toBeTruthy();
-    expect(expanded.getByText('Net payout amount unavailable.')).toBeTruthy();
+    expect(expanded.getByText('Net payout transfers after delivery is confirmed, and the transferred amount will appear here.')).toBeTruthy();
+    expect(expanded.queryByText('Net payout will appear here once your payout transfer is posted.')).toBeNull();
+    expect(expanded.queryByText('Net payout transferred')).toBeNull();
     expect(expanded.queryByText('$0.00')).toBeNull();
+    expect(expanded.queryByText('$23.75')).toBeNull();
     expect(expanded.getByText('Expected auto-confirmation')).toBeTruthy();
+  });
+
+  it('tells sellers a completed sale is waiting on its payout transfer instead of showing zero', async () => {
+    client.get.mockResolvedValueOnce({ data: { id: order.id, status: 'completed', confirmed_at: confirmed } })
+      .mockResolvedValueOnce({ data: { seller_statement: {
+        R: 109, fee_snapshot_state: 'frozen', net_transfer_cents: 0, provider_ids: { transfer_id: null },
+      } } });
+    const expanded = renderAndExpand({ ...paidOrder, status: 'completed' });
+    expect(await expanded.findByText('Net payout will appear here once your payout transfer is posted.')).toBeTruthy();
+    expect(expanded.queryByText('Net payout transfers after delivery is confirmed, and the transferred amount will appear here.')).toBeNull();
+    expect(expanded.queryByText('Net payout transferred')).toBeNull();
+    expect(expanded.queryByText('$0.00')).toBeNull();
+    expect(expanded.queryByText('$23.75')).toBeNull();
   });
 
   it('explains the deduction when the order has no money statement', async () => {
@@ -155,15 +171,33 @@ describe('Sales order details', () => {
       .mockRejectedValueOnce({ response: { status: 404 } });
     const expanded = renderAndExpand(paidOrder);
     expect(await expanded.findByText('Any applicable card processing fee is deducted at payout.')).toBeTruthy();
-    expect(expanded.getByText('Net payout amount unavailable.')).toBeTruthy();
+    expect(expanded.getByText('Net payout transfers after delivery is confirmed, and the transferred amount will appear here.')).toBeTruthy();
+    expect(expanded.queryByText('$0.00')).toBeNull();
+    expect(expanded.queryByText('$23.75')).toBeNull();
+  });
+
+  it('shows posted-transfer timing when a completed sale has no money statement yet', async () => {
+    client.get.mockResolvedValueOnce({ data: { id: order.id, status: 'completed', confirmed_at: confirmed } })
+      .mockRejectedValueOnce({ response: { status: 404 } });
+    const expanded = renderAndExpand({ ...paidOrder, status: 'completed' });
+    expect(await expanded.findByText('Any applicable card processing fee is deducted at payout.')).toBeTruthy();
+    expect(expanded.getByText('Net payout will appear here once your payout transfer is posted.')).toBeTruthy();
+    expect(expanded.queryByText('Net payout amount unavailable.')).toBeNull();
+    expect(expanded.queryByText('$0.00')).toBeNull();
     expect(expanded.queryByText('$23.75')).toBeNull();
   });
 
   it('shows the pending delivery instruction without fetching order or transaction data', () => {
     const expanded = renderAndExpand({ ...order, status: 'pending_delivery', needs_action: true });
     expect(expanded.getByRole('link', { name: 'Claude' }).getAttribute('href')).toBe('/docs/claude');
-    expect(expanded.getByText(/to mark this order as delivered/).textContent)
-      .toBe('Ask Claude to mark this order as delivered.');
+    expect(expanded.getAllByRole('link').map((link) => link.getAttribute('href'))).toEqual(['/docs/claude']);
+    expect(expanded.getByText(/mark this order as delivered through your connected AI assistant/).textContent)
+      .toBe('After you deliver the files, mark this order as delivered through your connected AI assistant, such as '
+        + 'Claude. Orders can’t be marked as delivered from this dashboard page or from website chat.');
+    expect(expanded.getByText(
+      'Once the order is marked as delivered, its confirmation timing and net payout details will appear here.',
+    )).toBeTruthy();
+    expect(expanded.queryByRole('button', { name: 'Try again' })).toBeNull();
     expect(client.get).not.toHaveBeenCalled();
   });
 
