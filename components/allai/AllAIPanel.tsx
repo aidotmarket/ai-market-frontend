@@ -62,6 +62,22 @@ export default function AllAIPanel({ dockOnDesktop = false }: { dockOnDesktop?: 
 
   const panelRef = useRef<HTMLDivElement>(null);
 
+  const onMobileDialogClick = useCallback(
+    (event: React.MouseEvent<HTMLDivElement>) => {
+      if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) {
+        return;
+      }
+      const anchor = (event.target as Element | null)?.closest?.('a[href]') as HTMLAnchorElement | null;
+      if (!anchor || !panelRef.current?.contains(anchor)) return;
+      if (anchor.hasAttribute('data-allai-guarded-nav')) return;
+      if ((anchor.target && anchor.target !== '_self') || anchor.hasAttribute('download')) return;
+      const rawHref = anchor.getAttribute('href')?.trim() ?? '';
+      if (!rawHref) return;
+      close();
+    },
+    [close]
+  );
+
   const onDialogKeyDown = useCallback(
     (event: React.KeyboardEvent<HTMLDivElement>) => {
       if (event.key === 'Escape') {
@@ -382,6 +398,7 @@ export default function AllAIPanel({ dockOnDesktop = false }: { dockOnDesktop?: 
         aria-labelledby="allai-assistant-title"
         data-testid="allai-dialog"
         onKeyDown={onDialogKeyDown}
+        onClick={onMobileDialogClick}
         className={`fixed inset-0 z-50 flex flex-col transition-opacity duration-200 ${
           visible ? 'opacity-100' : 'opacity-0'
         } motion-reduce:transition-none`}

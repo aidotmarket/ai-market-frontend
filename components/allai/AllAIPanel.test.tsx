@@ -174,6 +174,39 @@ describe('AllAIPanel accessibility and locale boundary', () => {
     expect(bubble.classList.contains('min-w-0')).toBe(true);
   });
 
+  it.each([
+    { width: 390, click: {}, calls: 1 },
+    { width: 390, click: { ctrlKey: true }, calls: 0 },
+    { width: 390, click: { metaKey: true }, calls: 0 },
+    { width: 1024, click: {}, calls: 0 },
+  ])('calls close $calls times for a search link click at $width px with $click', ({ width, click, calls }) => {
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: width });
+    mocks.context.messages = [{
+      id: 'fallback', role: 'assistant', timestamp: 1, content: 'Try searching',
+      fallbackDestinations: { search: '/search?q=datasets', request: '/requests/new' },
+    }] as never[];
+    render(<AllAIPanel />);
+
+    const link = screen.getByRole('link', { name: 'Search listings directly' });
+    // Simulate Next.js intercepting navigation before the click reaches the dialog.
+    link.addEventListener('click', event => event.preventDefault());
+    fireEvent.click(link, click);
+    expect(mocks.context.close).toHaveBeenCalledTimes(calls);
+  });
+
+  it('keeps the mobile dialog open when a Markdown listing link opens a new tab', () => {
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
+    mocks.context.messages = [{
+      id: 'listing', role: 'assistant', timestamp: 1, content: 'https://ai.market/listings/retail',
+    }] as never[];
+    render(<AllAIPanel />);
+
+    const link = screen.getByRole('link', { name: 'View listing' });
+    expect(link.getAttribute('target')).toBe('_blank');
+    fireEvent.click(link);
+    expect(mocks.context.close).not.toHaveBeenCalled();
+  });
+
   it('closes on Escape', () => {
     render(<AllAIPanel />);
     fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' });
