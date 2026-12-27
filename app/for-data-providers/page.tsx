@@ -127,6 +127,13 @@ export default function ForDataProvidersPage() {
       <section id="how-it-works" className="scroll-mt-16 bg-gray-50 py-12 sm:py-16" aria-labelledby="how-it-works-heading">
         <div className={containerClassName}>
           <h2 id="how-it-works-heading" className={sectionHeadingClassName}>How to get started</h2>
+          <p className="mt-6 max-w-3xl text-base leading-7 text-gray-600">
+            Want to see what’s in your folders before you choose files?{' '}
+            <Link href="/vectoraiz" className="font-semibold text-[#3F51B5] underline hover:text-[#303F9F]">
+              vectorAIz
+            </Link>{' '}
+            is a free beta for Macs with Apple Silicon. You can search folders of documents on your Mac without an account.
+          </p>
           <ol className="mt-6 grid gap-4 sm:grid-cols-2" role="list">
             {steps.map((step, index) => (
               <li key={step} className="flex items-start gap-4 rounded-2xl border border-gray-200 bg-white p-5 shadow-sm">

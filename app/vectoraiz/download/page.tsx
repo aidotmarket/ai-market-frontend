@@ -5,7 +5,7 @@ import {
 } from '@/components/vectoraiz/VectoraizShell';
 import { SEARCH_MODEL_SIZE } from '@/lib/vectoraiz/copy';
 import {
-  FALLBACK_RELEASE_URL, FIRST_APPLE_SIGNED_VERSION, formatDownloadSize, isAppleSigned, loadNativeRelease,
+  FALLBACK_NATIVE_VERSION, FALLBACK_RELEASE_URL, FIRST_APPLE_SIGNED_VERSION, formatDownloadSize, isAppleSigned, loadNativeRelease,
 } from '@/lib/vectoraiz/release';
 
 export const revalidate = 900;
@@ -24,7 +24,7 @@ export const metadata: Metadata = {
 
 export default async function VectoraizDownloadPage() {
   const release = await loadNativeRelease();
-  const signed = release && isAppleSigned(release.version);
+  const signed = isAppleSigned(release?.version ?? FALLBACK_NATIVE_VERSION);
   return (
     <VectoraizShell current="/vectoraiz/download">
       <Eyebrow>vectorAIz by ai.market</Eyebrow>
@@ -40,10 +40,8 @@ export default async function VectoraizDownloadPage() {
         <p className={`mt-3 ${bodyClassName}`}>
           {signed ? (
             'This beta is signed with an Apple Developer ID and notarized by Apple.'
-          ) : release ? (
-            'This beta is not yet signed with an Apple Developer ID or notarized by Apple. macOS will warn you the first time you open it. The steps below show how to open it.'
           ) : (
-            'If macOS says it can’t verify the developer, follow the steps below.'
+            'This beta is not yet signed with an Apple Developer ID or notarized by Apple. macOS will warn you the first time you open it. The steps below show how to open it.'
           )}
         </p>
       </section>
