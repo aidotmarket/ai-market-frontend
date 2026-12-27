@@ -1,5 +1,5 @@
 // Customer copy shared by the vectorAIz pages and the privacy section.
-// Every sentence is checked against aidotmarket/vectoraiz at native-v0.0.32.
+// Checked against aidotmarket/vectoraiz at native-v0.0.32. The app text is unchanged in native-v0.0.33.
 // The proof table lives in the pull request evidence. Keep the pages, the
 // privacy section and the in-app Network activity panel saying the same thing.
 

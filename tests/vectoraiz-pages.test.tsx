@@ -11,6 +11,8 @@ import { unstable_getResponseFromNextConfig } from 'next/experimental/testing/se
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import VectoraizPage, { metadata as homeMetadata } from '@/app/vectoraiz/page';
+import SellDataPage from '@/app/sell-data/page';
+import ForDataProvidersPage from '@/app/for-data-providers/page';
 import VectoraizDownloadPage, { metadata as downloadMetadata, revalidate } from '@/app/vectoraiz/download/page';
 import VectoraizDocsPage, { metadata as docsMetadata } from '@/app/vectoraiz/docs/page';
 import VectoraizEstatesPage, { metadata as estatesMetadata } from '@/app/vectoraiz/estates/page';
@@ -24,6 +26,7 @@ import {
 import { captureHandoff, clearHandoff, consumeHandoff } from '@/lib/vectoraizHandoff';
 
 vi.mock('next/font/local', () => ({ default: () => ({ className: 'font' }) }));
+vi.mock('@/lib/publicTermsVersion', () => ({ getPublicTermsVersion: async () => '1.3' }));
 vi.mock('@/components/SupportPrivateBoundary', () => ({ SupportPrivateBoundary: ({ children }: { children: React.ReactNode }) => children }));
 import RootLayout from '@/app/layout';
 
@@ -72,6 +75,18 @@ afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
+});
+
+describe('links to vectorAIz for data providers', () => {
+  it('links from Sell Data', async () => {
+    const page = await renderAsync(SellDataPage());
+    expect(page.querySelector('a[href="/vectoraiz"]')?.textContent).toBe('vectorAIz');
+  });
+
+  it('links from For data providers', async () => {
+    const page = await renderAsync(<ForDataProvidersPage />);
+    expect(page.querySelector('a[href="/vectoraiz"]')?.textContent).toBe('vectorAIz');
+  });
 });
 
 describe('vectorAIz routes are served on ai.market', () => {
@@ -212,15 +227,13 @@ describe('download link', () => {
     const link = container.querySelector('[data-testid="vectoraiz-release-page"]')!;
     expect(link.getAttribute('href')).toBe(FALLBACK_RELEASE_URL);
     expect(FALLBACK_RELEASE_URL).toBe(`https://github.com/aidotmarket/vectoraiz/releases/tag/${FALLBACK_NATIVE_TAG}`);
-    expect(FALLBACK_NATIVE_TAG).toBe('native-v0.0.32');
+    expect(FALLBACK_NATIVE_TAG).toBe('native-v0.0.33');
     expect(container.innerHTML).not.toMatch(/v1\.20|releases\/latest/);
     const text = container.textContent!;
     expect(text).toContain('This is a beta');
-    expect(text).not.toMatch(/signed|notariz|Developer ID|macOS will warn|Version 0\./i);
-    expect(text).toContain('If macOS says it can’t verify the developer, follow the steps for your version of macOS.');
-    expect(text).toContain('Open Anyway');
-    expect(text).toContain('Control-click vectorAIz');
-    expect(text).toContain('Only do this for a copy you downloaded from this page.');
+    expect(text).toContain('This beta is signed with an Apple Developer ID and notarized by Apple.');
+    expect(text).toContain('Open vectorAIz from Applications. macOS may ask once whether to open an app downloaded from the internet. Choose Open.');
+    expect(text).not.toMatch(/not yet signed|macOS will warn|verify the developer|Open Anyway|Privacy & Security|Control-click|Only do this|Version 0\./i);
   });
 
   it.each(['0.0.9', '0.0.32'])('keeps the unsigned beta instructions for %s', async version => {

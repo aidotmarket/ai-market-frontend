@@ -215,6 +215,14 @@ export default async function SellDataPage() {
             </h2>
           </div>
 
+          <p className="mt-6 max-w-3xl text-base leading-7 text-gray-600">
+            Not sure which documents you have?{' '}
+            <Link href="/vectoraiz" className="font-semibold text-[#3F51B5] underline hover:text-[#303F9F]">
+              vectorAIz
+            </Link>{' '}
+            lets you search folders of documents on your Mac. It’s a free beta for Macs with Apple Silicon.
+            You don’t need an account to search.
+          </p>
           <ol className="mt-10 grid gap-4 sm:grid-cols-2">
             {steps.map((step, index) => (
               <StepCard
