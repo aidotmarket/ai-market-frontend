@@ -58,7 +58,7 @@ it.each(['buyer','seller'] as const)('renders %s disclosures as styled expandabl
       const summary=match.closest('summary')!;
       expect(summary.parentElement!.tagName).toBe('DETAILS');
       expect(summary.parentElement!.className).toContain('group/disclosure');
-      expect(summary.parentElement!.hasAttribute('open')).toBe(false);
+      expect(summary.parentElement!.hasAttribute('open')).toBe(label==='Read exact recorded text');
       expect(summary.className).toMatch(/cursor-pointer/);
       expect(summary.className).toMatch(/rounded-md border/);
       expect(summary.textContent).toBe(label);

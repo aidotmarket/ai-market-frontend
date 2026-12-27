@@ -68,7 +68,7 @@ function DocumentSection({ document, title }: { document: RecordDocument; title:
       <h2 className="font-semibold text-gray-900">{title}</h2>
       <p className="mt-2 text-sm text-gray-700">{RECORDED_AT_ACCEPTANCE}</p>
       <TechnicalDetails className="mt-2" items={[{ label: 'SHA-256', value: document.sha256 }]} />
-      {document.text && <details className="group/disclosure mt-3"><summary className="list-none [&::-webkit-details-marker]:hidden inline-flex min-h-9 cursor-pointer select-none items-center gap-2 rounded-md border border-indigo-200 bg-indigo-50/70 px-3 py-1.5 text-sm font-medium text-indigo-800 hover:bg-indigo-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3F51B5]"><DisclosureChevron /><span>Read exact recorded text</span></summary><pre dir="auto" className="mt-3 max-h-96 overflow-auto whitespace-pre-wrap break-words [tab-size:4] text-xs leading-5 text-gray-800">{document.text}</pre></details>}
+      {document.text && <details open className="group/disclosure mt-3"><summary className="list-none [&::-webkit-details-marker]:hidden inline-flex min-h-9 cursor-pointer select-none items-center gap-2 rounded-md border border-indigo-200 bg-indigo-50/70 px-3 py-1.5 text-sm font-medium text-indigo-800 hover:bg-indigo-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3F51B5]"><DisclosureChevron /><span>Read exact recorded text</span></summary><pre dir="auto" className="mt-3 max-h-96 overflow-auto whitespace-pre-wrap break-words [tab-size:4] text-xs leading-5 text-gray-800">{document.text}</pre></details>}
     </section>
   );
 }
