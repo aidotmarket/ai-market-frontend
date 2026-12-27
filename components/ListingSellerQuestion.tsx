@@ -72,6 +72,7 @@ export function SellerQuestionChoice({ scope, question, independentQuestion, cop
           </button>
         ) : (
           <Link key={entry} href={`/${entry}?redirect=${redirect}`} prefetch={false}
+            data-allai-guarded-nav="true"
             onNavigate={event => {
               if (!current() || sellerQuestionLengthIssue(question)
                 || !(prepareReturn ? prepareReturn(entry)
