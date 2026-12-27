@@ -19,7 +19,7 @@ import PrivacyNoticePage from '@/app/legal/privacy/page';
 import TermsAndConditionsPage from '@/app/legal/terms/page';
 import { VECTORAIZ_LICENSE_SHA256, VECTORAIZ_LICENSE_TEXT } from '@/lib/vectoraiz/license';
 import {
-  FALLBACK_NATIVE_TAG, FALLBACK_RELEASE_URL, selectNativeRelease, VECTORAIZ_RELEASES_API,
+  FALLBACK_NATIVE_TAG, FALLBACK_RELEASE_URL, isAppleSigned, selectNativeRelease, VECTORAIZ_RELEASES_API,
 } from '@/lib/vectoraiz/release';
 import { captureHandoff, clearHandoff, consumeHandoff } from '@/lib/vectoraizHandoff';
 
@@ -161,6 +161,12 @@ describe('overview page', () => {
 });
 
 describe('download link', () => {
+  it.each([
+    ['0.0.9', false], ['0.0.32', false], ['0.0.33', true], ['0.0.34', true], ['0.1.0', true],
+  ] as const)('compares %s numerically against the first Apple-signed version', (version, signed) => {
+    expect(isAppleSigned(version)).toBe(signed);
+  });
+
   it('picks the native release and never an old v1.20 Docker release', () => {
     const release = selectNativeRelease(REAL_SHAPED_LIST)!;
     expect(release.tag).toBe('native-v0.0.32');
@@ -198,6 +204,7 @@ describe('download link', () => {
   it.each([
     ['GitHub is down', () => vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('offline')))],
     ['GitHub refuses', () => mockGitHub({}, false)],
+    ['no releases', () => mockGitHub([])],
     ['only Docker releases', () => mockGitHub([dockerRelease('v1.20.49')])],
   ])('falls back to a native release page when %s', async (_label, setup) => {
     setup();
@@ -205,12 +212,19 @@ describe('download link', () => {
     const link = container.querySelector('[data-testid="vectoraiz-release-page"]')!;
     expect(link.getAttribute('href')).toBe(FALLBACK_RELEASE_URL);
     expect(FALLBACK_RELEASE_URL).toBe(`https://github.com/aidotmarket/vectoraiz/releases/tag/${FALLBACK_NATIVE_TAG}`);
-    expect(FALLBACK_NATIVE_TAG).toMatch(/^native-v\d+\.\d+\.\d+$/);
+    expect(FALLBACK_NATIVE_TAG).toBe('native-v0.0.32');
     expect(container.innerHTML).not.toMatch(/v1\.20|releases\/latest/);
+    const text = container.textContent!;
+    expect(text).toContain('This is a beta');
+    expect(text).not.toMatch(/signed|notariz|Developer ID|macOS will warn|Version 0\./i);
+    expect(text).toContain('If macOS says it can’t verify the developer, follow the steps for your version of macOS.');
+    expect(text).toContain('Open Anyway');
+    expect(text).toContain('Control-click vectorAIz');
+    expect(text).toContain('Only do this for a copy you downloaded from this page.');
   });
 
-  it('says plainly that the app is an unsigned beta and how to open it', async () => {
-    mockGitHub(REAL_SHAPED_LIST);
+  it.each(['0.0.9', '0.0.32'])('keeps the unsigned beta instructions for %s', async version => {
+    mockGitHub([nativeRelease(version)]);
     const container = await renderAsync(VectoraizDownloadPage());
     const text = container.textContent!;
     expect(text).toContain('This is a beta');
@@ -218,8 +232,23 @@ describe('download link', () => {
     expect(text).toContain('macOS will warn you the first time you open it.');
     expect(text).toContain('Open Anyway');
     expect(text).toContain('Control-click vectorAIz');
+    expect(text).toContain('Only do this for a copy you downloaded from this page.');
+    expect(text).not.toMatch(/is signed|downloaded from the internet/i);
     expect(text.replace('not yet signed with an Apple Developer ID or notarized by Apple', '')).not.toMatch(/notari/i);
     expect(text).not.toMatch(/App Store/i);
+  });
+
+  it.each(['0.0.33', '0.0.34', '0.1.0'])('shows only the signed beta instructions for %s', async version => {
+    mockGitHub([...REAL_SHAPED_LIST, nativeRelease(version)]);
+    const container = await renderAsync(VectoraizDownloadPage());
+    const text = container.textContent!;
+    expect(text).toContain(`Version ${version} ·`);
+    expect(text).toContain('This is a beta');
+    expect(text.match(/This beta is signed with an Apple Developer ID and notarized by Apple\./g)).toHaveLength(1);
+    expect(text).toContain('Open the downloaded .dmg file and drag vectorAIz to Applications.');
+    expect(text).toContain('Open vectorAIz from Applications. macOS may ask once whether to open an app downloaded from the internet. Choose Open.');
+    expect(text).not.toMatch(/unsigned|not yet signed|macOS will warn|verify the developer|Open Anyway|Privacy & Security|Control-click|Only do this/i);
+    expect(text).toContain('If you update from a version before 0.0.33, macOS may ask whether vectorAIz can read its saved keys. Choose Always Allow.');
   });
 });
 

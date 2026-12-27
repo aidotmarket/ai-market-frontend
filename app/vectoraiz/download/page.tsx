@@ -4,7 +4,9 @@ import {
   bodyClassName, cardClassName, Eyebrow, primaryButtonClassName, textLinkClassName, VectoraizShell,
 } from '@/components/vectoraiz/VectoraizShell';
 import { SEARCH_MODEL_SIZE } from '@/lib/vectoraiz/copy';
-import { FALLBACK_RELEASE_URL, formatDownloadSize, loadNativeRelease } from '@/lib/vectoraiz/release';
+import {
+  FALLBACK_RELEASE_URL, FIRST_APPLE_SIGNED_VERSION, formatDownloadSize, isAppleSigned, loadNativeRelease,
+} from '@/lib/vectoraiz/release';
 
 export const revalidate = 900;
 
@@ -22,6 +24,7 @@ export const metadata: Metadata = {
 
 export default async function VectoraizDownloadPage() {
   const release = await loadNativeRelease();
+  const signed = release && isAppleSigned(release.version);
   return (
     <VectoraizShell current="/vectoraiz/download">
       <Eyebrow>vectorAIz by ai.market</Eyebrow>
@@ -35,8 +38,13 @@ export default async function VectoraizDownloadPage() {
       <section aria-labelledby="beta-heading" className="mt-8 rounded-2xl border border-amber-300 bg-amber-50 p-6">
         <h2 id="beta-heading" className="text-xl font-semibold text-gray-900">This is a beta</h2>
         <p className={`mt-3 ${bodyClassName}`}>
-          This beta is not yet signed with an Apple Developer ID or notarized by Apple.
-          macOS will warn you the first time you open it. The steps below show how to open it.
+          {signed ? (
+            'This beta is signed with an Apple Developer ID and notarized by Apple.'
+          ) : release ? (
+            'This beta is not yet signed with an Apple Developer ID or notarized by Apple. macOS will warn you the first time you open it. The steps below show how to open it.'
+          ) : (
+            'If macOS says it can’t verify the developer, follow the steps below.'
+          )}
         </p>
       </section>
 
@@ -71,22 +79,29 @@ export default async function VectoraizDownloadPage() {
         <ol className={`mt-3 list-decimal space-y-3 pl-5 ${bodyClassName}`}>
           <li>Open the downloaded .dmg file and drag vectorAIz to <strong>Applications</strong>.</li>
           <li>
-            Open vectorAIz from <strong>Applications</strong>. If macOS says it can’t verify the developer, follow the steps for your version of macOS.
-            <ul className="mt-2 list-disc space-y-2 pl-5">
-              <li>
-                <strong>macOS 15 Sequoia or later.</strong> Click <strong>Done</strong>. Open <strong>System Settings</strong>, then <strong>Privacy &amp; Security</strong>.
-                Scroll down and click <strong>Open Anyway</strong> next to the vectorAIz message.
-                Click <strong>Open Anyway</strong> again, then enter an administrator name and password.
-              </li>
-              <li>
-                <strong>macOS 13 or 14.</strong> Control-click vectorAIz in <strong>Applications</strong> and choose <strong>Open</strong>, then <strong>Open</strong> again.
-              </li>
-            </ul>
+            Open vectorAIz from <strong>Applications</strong>.{' '}
+            {signed ? (
+              <>macOS may ask once whether to open an app downloaded from the internet. Choose <strong>Open</strong>.</>
+            ) : (
+              <>
+                If macOS says it can’t verify the developer, follow the steps for your version of macOS.
+                <ul className="mt-2 list-disc space-y-2 pl-5">
+                  <li>
+                    <strong>macOS 15 Sequoia or later.</strong> Click <strong>Done</strong>. Open <strong>System Settings</strong>, then <strong>Privacy &amp; Security</strong>.
+                    Scroll down and click <strong>Open Anyway</strong> next to the vectorAIz message.
+                    Click <strong>Open Anyway</strong> again, then enter an administrator name and password.
+                  </li>
+                  <li>
+                    <strong>macOS 13 or 14.</strong> Control-click vectorAIz in <strong>Applications</strong> and choose <strong>Open</strong>, then <strong>Open</strong> again.
+                  </li>
+                </ul>
+              </>
+            )}
           </li>
           <li>In vectorAIz, download the search model ({SEARCH_MODEL_SIZE}) when asked.</li>
           <li>Go to <strong>Library</strong>, enter the folder you want to search and choose <strong>Index folder</strong>.</li>
         </ol>
-        <p className={`mt-4 ${bodyClassName}`}>Only do this for a copy you downloaded from this page.</p>
+        {!signed && <p className={`mt-4 ${bodyClassName}`}>Only do this for a copy you downloaded from this page.</p>}
       </section>
 
       <section id="updates" aria-labelledby="updates-heading" className={`mt-6 scroll-mt-20 ${cardClassName}`}>
@@ -96,7 +111,8 @@ export default async function VectoraizDownloadPage() {
           Nothing downloads or installs until you click. The app checks the update’s signature before it installs it.
         </p>
         <p className={`mt-3 ${bodyClassName}`}>
-          After an update, macOS may ask whether vectorAIz can read its saved keys. Choose <strong>Always Allow</strong>.
+          {signed ? `If you update from a version before ${FIRST_APPLE_SIGNED_VERSION},` : 'After an update,'}{' '}
+          macOS may ask whether vectorAIz can read its saved keys. Choose <strong>Always Allow</strong>.
         </p>
       </section>
 

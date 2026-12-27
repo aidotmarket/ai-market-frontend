@@ -14,6 +14,7 @@ export const FALLBACK_NATIVE_TAG = 'native-v0.0.32';
 export const FALLBACK_RELEASE_URL = `https://github.com/${VECTORAIZ_REPO}/releases/tag/${FALLBACK_NATIVE_TAG}`;
 
 const NATIVE_TAG = /^native-v(\d+)\.(\d+)\.(\d+)$/;
+export const FIRST_APPLE_SIGNED_VERSION = '0.0.33';
 
 export interface NativeRelease {
   version: string;
@@ -37,6 +38,12 @@ function versionParts(tag: string): [number, number, number] | null {
 
 function compareVersions(a: [number, number, number], b: [number, number, number]) {
   return a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
+}
+
+export function isAppleSigned(version: string): boolean {
+  const parts = versionParts(`native-v${version}`);
+  const firstSigned = versionParts(`native-v${FIRST_APPLE_SIGNED_VERSION}`);
+  return !!parts && !!firstSigned && compareVersions(parts, firstSigned) >= 0;
 }
 
 /** Pure selection over the GitHub releases list. Returns null when no release qualifies. */
