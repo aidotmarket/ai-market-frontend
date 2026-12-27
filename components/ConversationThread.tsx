@@ -17,17 +17,33 @@ interface Props<Message extends ConversationMessage> {
   renderContent?: (message: Message) => ReactNode;
 }
 
+function findScrollableContainer(start: HTMLElement | null): HTMLElement | null {
+  let el = start?.parentElement ?? null;
+  while (el && el !== document.body && el !== document.documentElement) {
+    const overflowY = window.getComputedStyle(el).overflowY;
+    if (
+      overflowY === 'auto' || overflowY === 'scroll' || overflowY === 'overlay'
+      || el.classList.contains('overflow-y-auto') || el.classList.contains('overflow-y-scroll')
+    ) {
+      return el;
+    }
+    el = el.parentElement;
+  }
+  return null;
+}
+
 export default function ConversationThread<Message extends ConversationMessage>({
   messages, viewerRole, showTypingIndicator, renderContent,
 }: Props<Message>) {
-  const bottomRef = useRef<HTMLDivElement>(null);
+  const threadRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
+    const container = findScrollableContainer(threadRef.current);
+    if (container) container.scrollTop = container.scrollHeight;
   }, [messages.length, showTypingIndicator]);
 
   return (
-    <div className="space-y-3">
+    <div ref={threadRef} className="space-y-3">
       {messages.map((msg) => {
         const isOwn = msg.role === viewerRole;
         const style = isOwn
@@ -62,8 +78,6 @@ export default function ConversationThread<Message extends ConversationMessage>(
           </div>
         </div>
       )}
-
-      <div ref={bottomRef} />
     </div>
   );
 }
