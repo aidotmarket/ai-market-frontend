@@ -292,7 +292,7 @@ function SalesPageContent() {
         <>
           <p className="text-sm text-gray-600">
             The amount you receive before card fees is the gross amount less ai.market’s 5% commission. If a card processing fee applies, it’s deducted from your payout (Stripe’s actual processing fee depends on the buyer’s card and billing region, so no fixed rate applies before payout). The amounts shown here exclude that fee.
-            “Buyer paid” is when the buyer completed payment, not when you were paid out. After you deliver and mark an order as delivered, delivery is confirmed by the buyer (or automatically after the 7-day inspection window when scheduled); subject to checks and any hold under the Terms, standard Stripe payouts release 48 hours after confirmation (at least 30 days after buyer confirmation for international USDC payouts). Where available, Order details shows the confirmation date and, once a payout is transferred, the net payout amount.
+            “Buyer paid” is when the buyer completed payment, not when you were paid out. After you deliver and mark an order as delivered, delivery is confirmed by the buyer (or automatically after the 7-day inspection window when scheduled); subject to checks and any hold under the Terms, standard Stripe payouts release 48 hours after confirmation (at least 30 days after buyer confirmation for international payouts). Where available, Order details shows the confirmation date and, once a payout is transferred, the net payout amount.
           </p>
           <div className="hidden md:block overflow-x-auto rounded-lg border border-gray-200">
             <table className="min-w-full text-sm">

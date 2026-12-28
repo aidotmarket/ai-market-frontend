@@ -211,7 +211,7 @@ describe('Sales order details', () => {
       'Once the order is marked as delivered, its confirmation timing and net payout details will appear here. '
         + 'Delivery is confirmed by the buyer (or automatically after the 7-day inspection window when scheduled); '
         + 'subject to checks and any hold under the Terms, standard Stripe payouts release 48 hours after confirmation '
-        + '(at least 30 days after buyer confirmation for international USDC payouts), less any actual Stripe card '
+        + '(at least 30 days after buyer confirmation for international payouts), less any actual Stripe card '
         + 'processing fee.',
     )).toBeTruthy();
     expect(expanded.queryByRole('button', { name: 'Try again' })).toBeNull();

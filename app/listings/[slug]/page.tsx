@@ -25,7 +25,6 @@ import BuyerAtAGlance, {BuyerSamplePreview} from '@/components/listings/BuyerAtA
 import BuyButton from '@/components/BuyButton';
 import ListingPurchaseAdvisory from '@/components/ListingPurchaseAdvisory';
 import ListingPurchasePanel from '@/components/ListingPurchasePanel';
-import UsdcLargePurchaseRequest from '@/components/UsdcLargePurchaseRequest';
 import EnterpriseSettlementRequest from '@/components/EnterpriseSettlementRequest';
 import { enterpriseSettlementDisplayable } from '@/lib/enterprise-settlement';
 import { listingLocales, syntheticListingFetchOptions } from '@/lib/public-listing-read';
@@ -414,14 +413,6 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
                 dataFormat={listing.data_format}
                 fulfillmentType={listing.fulfillment_type}
                 disabledReason={purchaseDisabledReason}
-              />
-            )}
-            {!pendingSellerTerms && !hidePurchasePanel && !listing.purchase_hold_reason && (
-              <UsdcLargePurchaseRequest
-                listingId={listing.id}
-                slug={listing.slug}
-                title={listing.title}
-                pricing={listing.pricing}
               />
             )}
             {showEnterpriseRequest && <EnterpriseSettlementRequest listingId={listing.id} slug={listing.slug} />}
