@@ -1763,7 +1763,7 @@ it('renders 14,140,000,000 bytes identically in every public listing size displa
 });
 
 
-describe('USDC request placement on the public listing', () => {
+describe('Public listing purchase controls', () => {
   beforeEach(() => {
     fetchPublicListing.mockReset();
     fetchListingVersions.mockReset();
@@ -1771,7 +1771,7 @@ describe('USDC request placement on the public listing', () => {
     usdcRequestProps.mockClear();
   });
 
-  it.each([false, true])('keeps existing Buy props unchanged with version panel=%s', async (versioned) => {
+  it.each([false, true])('keeps Buy without a USDC request at $10,000 with version panel=%s', async (versioned) => {
     const listing = makeListing({ pricing: { price: 10000, pricing_type: 'one_time', subscription_price_monthly: null } });
     const versions: ListingVersion[] = versioned ? [{ version_id: 'v1', version_label: 'v1', published_at: '2026-06-01T00:00:00Z', object_count: 1, total_size_bytes: 100, status: 'active' }] : [];
     fetchListingAccessWindowDays.mockResolvedValue(30);
@@ -1781,7 +1781,7 @@ describe('USDC request placement on the public listing', () => {
     expect(buyButtonProps).toHaveBeenCalledOnce();
     expect(buyButtonProps.mock.calls[0][0]).toMatchObject({ listingId: listing.id, slug: listing.slug, price: 10000, pricingType: 'one_time', disabledReason: undefined });
     if (versioned) expect(html).toContain('Download window: 30 days after purchase.');
-    expect(usdcRequestProps).toHaveBeenCalledWith({ listingId: listing.id, slug: listing.slug, title: listing.title, pricing: listing.pricing });
+    expect(usdcRequestProps).not.toHaveBeenCalled();
   });
 
   it.each(['listing_publication_unavailable', 'workspace_sales_paused'])('omits the request for hold %s', async (purchase_hold_reason) => {
@@ -1828,7 +1828,7 @@ describe('USDC request placement on the public listing', () => {
   });
 });
 
-describe('Enterprise Wire / Escrow.com placement beside USDC (S2199 AC7)', () => {
+describe('Enterprise Wire / Escrow.com placement on the public listing', () => {
   const FLAG = 'NEXT_PUBLIC_ENTERPRISE_SETTLEMENT_REQUESTS_ENABLED';
   const LABEL = 'Request Enterprise Wire / Escrow.com';
   const id = '11111111-1111-4111-8111-111111111111';
@@ -1856,16 +1856,15 @@ describe('Enterprise Wire / Escrow.com placement beside USDC (S2199 AC7)', () =>
     const html = await renderPage(eligible());
     expect(enterpriseRequestProps).not.toHaveBeenCalled();
     expect(html).not.toContain(LABEL);
-    expect(usdcRequestProps).toHaveBeenCalledOnce();
+    expect(usdcRequestProps).not.toHaveBeenCalled();
   });
 
-  it.each([false, true])('mounts one secondary control with only the listing and its canonical slug, versions=%s', async (versioned) => {
+  it.each([false, true])('mounts only the enterprise request with the listing and canonical slug, versions=%s', async (versioned) => {
     const listing = eligible();
     const html = await renderPage(listing, versioned ? [activeVersion, oldVersion] : []);
     expect(enterpriseRequestProps).toHaveBeenCalledExactlyOnceWith({ listingId: id, slug: listing.slug });
     expect(html.split(LABEL)).toHaveLength(2);
-    // Beside the USDC placement, inside the same price card.
-    expect(usdcRequestProps).toHaveBeenCalledOnce();
+    expect(usdcRequestProps).not.toHaveBeenCalled();
     expect(html.indexOf(LABEL)).toBeGreaterThan(html.indexOf('>Buy</button>'));
   });
 
@@ -1906,7 +1905,7 @@ describe('Enterprise Wire / Escrow.com placement beside USDC (S2199 AC7)', () =>
     vi.mocked(headers).mockResolvedValueOnce(new Headers({ 'user-agent': 'Mozilla/5.0 ai-market-e2e-harness' }));
     await renderPage(eligible());
     expect(enterpriseRequestProps).not.toHaveBeenCalled();
-    expect(usdcRequestProps).toHaveBeenCalledOnce();
+    expect(usdcRequestProps).not.toHaveBeenCalled();
   });
 });
 
