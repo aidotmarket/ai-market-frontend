@@ -1,0 +1,4 @@
+Contact: mailto:support@ai.market
+Expires: 2027-12-20T00:00:00.000Z
+Preferred-Languages: en, es, zh
+Canonical: https://ai.market/.well-known/security.txt
