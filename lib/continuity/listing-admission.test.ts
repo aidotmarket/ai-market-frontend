@@ -6,6 +6,7 @@ import { useAuthStore } from '@/store/auth';
 import { openCheckpoint } from './checkpoint';
 import { createHttpListingAdmissionProvider, createListingAdmissionProvider, type ListingAdmissionDependencies } from './listing-admission';
 import { LISTING_TAB_FENCE } from './listing-admission-discovery';
+import { bootstrapListingVisit, requestTimeout } from './listing-admission-http';
 import type { ListingAdmission } from './listing';
 import type { Action } from './state';
 
@@ -587,6 +588,29 @@ afterEach(() => {
 });
 
 describe('dormant listing admission', () => {
+  it.each([{ bytes: [] }, { bytes: [0] }])('checks network 204 bytes $bytes through EOF', async ({ bytes }) => {
+    const response = http(204);
+    Object.defineProperty(response, 'body', { value: new ReadableStream({
+      start(controller) {
+        controller.enqueue(new Uint8Array());
+        controller.enqueue(Uint8Array.from(bytes));
+        controller.close();
+      },
+    }) });
+    await expect(bootstrapListingVisit(async () => response, apiOrigin)).resolves.toBe(bytes.length === 0);
+  });
+
+  it('cancels a stalled 204 stream at the original request deadline', async () => {
+    vi.useFakeTimers();
+    const cancel = vi.fn();
+    const response = http(204);
+    Object.defineProperty(response, 'body', { value: new ReadableStream({ cancel }) });
+    const result = expect(bootstrapListingVisit(async () => response, apiOrigin)).rejects.toMatchObject({ name: 'AbortError' });
+    await vi.advanceTimersByTimeAsync(requestTimeout);
+    await result;
+    expect(cancel).toHaveBeenCalledOnce();
+  });
+
   it('uses the exact credentialed HTTP contract and seals the latest input before exposing an admission', async () => {
     const t = tab();
     expect(t.provider.snapshot()).toEqual({});

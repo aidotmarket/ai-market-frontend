@@ -60,12 +60,15 @@ export function SupportPrivateBoundary({ children, listingReturnAdapter, listing
       <AllAIProvider>
         <Layout>
           <PendingProfileChanges />
-          {activeReturnAdapter
+          {/* Keep the same Suspense boundary on the server, before a document owner exists. */}
+          {activeReturnAdapter || continuityFlagOn
             ? <Suspense fallback={null}>
-                <ListingReturnBoundary adapter={activeReturnAdapter} initialAdmission={listingAdmission}
-                  initialProvider={activeAdmissionProvider}>{children}</ListingReturnBoundary>
+                {activeReturnAdapter
+                  ? <ListingReturnBoundary adapter={activeReturnAdapter} initialAdmission={listingAdmission}
+                      initialProvider={activeAdmissionProvider}>{children}</ListingReturnBoundary>
+                  : <ListingContinuity.Provider value={null}>{children}</ListingContinuity.Provider>}
               </Suspense>
-            : (activeAdmissionProvider || continuityFlagOn)
+            : activeAdmissionProvider
               ? <ListingContinuity.Provider value={null}>{children}</ListingContinuity.Provider>
               : children}
         </Layout>
