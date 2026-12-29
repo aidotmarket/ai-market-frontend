@@ -140,3 +140,14 @@ The copy path is scoped to qualified live Listing admissions. Authenticated retu
 - Production wiring for Respond, Listing Q&A, the listing return adapter and seller setup. The listing adapter needs server proof tying each completed auth journey to the original document, attempt, final factor and exact checkpoint intent, including across provider navigation and document replacement. Server lifecycle must own abandonment, attempt supersession, sign-out and A→B→A revocation even when the document observes no route or account change. Qualify required onboarding routes and the behavior of interrupted replacements with the integration. Inquiry association, explicit send intent, delivery and rollout are separately gated.
 - Before activating the adapter, qualify OAuth, Magic Link, verified registration, password and password 2FA including disarmed fallback. Cover cross-tab session reconciliation, replacement-document readback, static-route Suspense and client route history. The marketplace shell lazy-loads the optional return boundary under Suspense. Vitest/jsdom exercises real login, registration and listing components with synthetic admissions, auth responses, completion decisions and navigation.
 - Browser lifecycle and device coverage beyond a same-tab Chrome reload belongs to the integration slice.
+
+## Open before the flag may be switched on
+
+Listing chat after sign-in was reversed in production on 29 December 2026. Keep the flag off until all six checks below pass and the walk in the operating page is complete.
+
+- `components/SealedListingQuestions.tsx` — A recovered conversation has no way to send the question to the seller. Recover a question and check that the buyer can send it to the seller.
+- `lib/continuity/listing-marketplace-continuity.ts` — After sign-in, open a second tab and ask another question in the first. It currently fails with four 403 responses from `/return/advance`. Check that the first tab gets an answer.
+- `lib/continuity/listing-admission.ts` — Reload after the one-hour visit ends. The box stays closed. Check that the visitor can start a new conversation.
+- `components/ListingReturnBoundary.tsx` — Sign in with Google and repeat with GitHub. Both lose the draft and leave the box closed. Check that the box reopens with the draft intact.
+- Backend `app/routers/listing_checkpoint_delivery.py` — A new visitor uses two of five hourly permits per address, one for the visit and one for the first checkpoint. Test six fresh visitors from one address. Only 2 of 6 get an answer today. Check that 5 of 6 do.
+- `lib/continuity/listing-admission.ts` — The 29 December 2026 review found that the clean-up branch for a surviving `pending` marker abandons the visit in the shared cookie. Recover in a second tab and check that the same person's active conversation in the first tab survives.

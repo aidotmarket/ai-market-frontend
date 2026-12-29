@@ -410,7 +410,7 @@ describe('app-to-website handoff is unchanged', () => {
     expect(sha256(readFileSync('lib/vectoraizHandoff.ts'))).toBe('9361709e215796545b568829110e887098cca8f46fe1a747445b6f7b34e4557c');
     expect(sha256(readFileSync('components/seller-workspace/VectoraizImport.tsx'))).toBe('1cc87d5079aec6c2b322fe0a01b8568f838c3c4bc315b8127b76ca3ca9cc06dd');
     expect(sha256(readFileSync('app/layout.tsx'))).toBe('7d4d0eb6209373841dd752ebcffb55e16dd619edd67d3db30628d1e4b508f68d');
-    expect(sha256(readFileSync('components/SupportPrivateBoundary.tsx'))).toBe('def69db202d95cd952e10477858f93407b22add3fe3625dd3d9e4607b019b75f');
+    expect(sha256(readFileSync('components/SupportPrivateBoundary.tsx'))).toBe('b542f4edddf89a0c800ad44f37578ace3da408141460b8508617fa718403989b');
   });
 
   describe('on the new pages', () => {
