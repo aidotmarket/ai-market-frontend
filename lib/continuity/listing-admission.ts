@@ -109,11 +109,12 @@ export type ListingAdmissionDependencies = {
   abandonBootstrap?: (origin: Origin) => Promise<boolean | void>;
 };
 
-type Entry = Readonly<Resource & { question: string; pending: boolean }>;
+type Entry = Readonly<Resource & { question: string; pending: boolean; refused?: true }>;
 type ReturnHold = Resource & { cancel: () => void; canceling: boolean };
 type View = Readonly<{ admission?: ListingAdmission; entry?: Entry; returnHold?: ReturnHold; closed?: true }>;
 type AuthorityWatch = { unsubscribe?: () => void };
 export const ListingAdmissionInput = createContext<{
+  canUseOrdinary?: (resource: Resource) => boolean;
   canEdit: (resource: Resource) => boolean;
   edit: (resource: Resource, question: string) => void;
   observeResource: (resource: Resource) => void;
@@ -124,6 +125,7 @@ export const ListingAdmissionInput = createContext<{
 } | null>(null);
 export const ListingAdmissionResourceOwner = createContext<((resource: Resource) => () => void) | undefined>(undefined);
 export type ListingAdmissionProvider = {
+  canUseOrdinary?: (resource: Resource) => boolean;
   subscribe: (listener: () => void) => () => void;
   snapshot: () => View;
   canEdit: (resource: Resource) => boolean;
@@ -1256,6 +1258,10 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
       const fetcher = win.fetch.bind(win);
       const tabStorage = win.sessionStorage;
       const sharedStorage = win.localStorage;
+      // Only a definitive refusal before a grant can release this tab's unsealed input.
+      const refused = () => {
+        if (marketplaceOwner && entry && !stopped && !issued && !sealed) entry = { ...entry, refused: true };
+      };
       const delivered = await win.navigator.locks.request(VISIT_FENCE, async () => {
         if (!stillStarting(expected) || tabStorage.getItem(LISTING_TAB_FENCE) !== null) return;
         // Hold the origin-wide lock until Set-Cookie processing and this admission have settled.
@@ -1270,7 +1276,7 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
         sharedStorage.setItem(VISIT_FENCE, 'pending');
         let acknowledged = false;
         try {
-          if (!await bootstrapListingVisit(fetcher, api) || !bindingIsCurrent(expected)
+          if (!await bootstrapListingVisit(fetcher, api, refused) || !bindingIsCurrent(expected)
             || (marketplaceOwner ? stopped || !eligibleToStart(expected) : stopped && !entry)) return;
           sharedStorage.removeItem(VISIT_FENCE);
           acknowledged = true;
@@ -1292,7 +1298,7 @@ function createProvider(document: Document, deps: ListingAdmissionDependencies,
         selector = candidate;
         delivering = true;
         try {
-          return await deliverListingCheckpoint(fetcher, api, candidate);
+          return await deliverListingCheckpoint(fetcher, api, candidate, refused);
         } finally {
           delivering = false;
           if (stopped) abandon();

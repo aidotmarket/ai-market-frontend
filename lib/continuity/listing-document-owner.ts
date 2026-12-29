@@ -29,6 +29,8 @@ type NavigationResolutionRequest = ListingAdmissionOrigin & {
 
 export type ListingDocumentDependencies = Required<Pick<HttpListingAdmissionDependencies,
   'deployment' | 'abandon' | 'abandonBootstrap'>> & {
+  /** A separate, empty question box may be used without opening a checkpoint. */
+  canUseOrdinary?: (resource: ListingAdmissionResource) => boolean;
   /** Independently establish visit, resource and operation authority. 'revoked' is a final scope decision. */
   decide: (request: ListingDocumentDecision) => 'active' | 'revoked' | undefined;
   /** Independently resolve this exact departure for the current visit, including after replacement. */
@@ -307,6 +309,15 @@ export function createMarketplaceListingDocumentOwner(document: Document, deps: 
 
   const owner: ListingAdmissionProvider = {
     ...provider, observeRoute, dispose,
+    canUseOrdinary(resource) {
+      const current = currentResource();
+      return !disposed && !!authority?.unsubscribe && authSessionOwnerSignalAvailable()
+        && win?.document === document
+        && win.location.origin === deps.deployment.marketplaceOrigin
+        && pathname === resource.destination && win.location.pathname === pathname
+        && current?.destination === pathname && current.listingId === resource.listingId
+        && deps.canUseOrdinary?.(resource) === true;
+    },
     requiresFreshDocument: () => restore === 'awaiting-visible' || restore === 'reloading' || restore === 'retired',
   };
   owners.set(document, owner);

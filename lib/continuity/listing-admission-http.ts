@@ -158,16 +158,19 @@ export async function emptyListingReply(response: Response | undefined, signal: 
   }
 }
 
-export function bootstrapListingVisit(fetcher: typeof fetch, origin: string) {
+export function bootstrapListingVisit(fetcher: typeof fetch, origin: string, onRefusal?: () => void) {
   return boundedRequest(async signal => {
     const response = await post(fetcher, origin + '/listing-continuity/visit', signal);
+    if (response?.status === 403) onRefusal?.();
     return emptyListingReply(response, signal);
   });
 }
 
-export function deliverListingCheckpoint(fetcher: typeof fetch, origin: string, selector: ListingAdmissionSelector) {
+export function deliverListingCheckpoint(fetcher: typeof fetch, origin: string, selector: ListingAdmissionSelector, onRefusal?: () => void) {
   return boundedRequest(async signal => {
-    const value = await readJson(await post(fetcher, origin + '/listing-continuity/checkpoint', signal, selector), signal);
+    const response = await post(fetcher, origin + '/listing-continuity/checkpoint', signal, selector);
+    if (response?.status === 403) onRefusal?.();
+    const value = await readJson(response, signal);
     signal.throwIfAborted();
     if (!exact(value, ['operation', 'authorization', 'key']) || value.operation !== 'start') return;
     const grant = parseGrant(value.authorization, selector);

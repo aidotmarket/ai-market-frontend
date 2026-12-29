@@ -15,7 +15,7 @@ import { validateListingRedirect } from '@/lib/redirect';
 import { authSessionIdentity, useAuthStore } from '@/store/auth';
 import { openCheckpoint, readRestoreCredential, scopeMatches } from './checkpoint';
 import type { ListingAdmission, ListingConflictTextValue, ListingReturnIntent, ListingScope } from './listing';
-import type { ListingAdmissionProvider, ListingAnonymousCheckpointWriter } from './listing-admission';
+import { settledAnonymousListingOwner, type ListingAdmissionProvider, type ListingAnonymousCheckpointWriter } from './listing-admission';
 import { LISTING_TAB_FENCE, readListingDiscovery } from './listing-admission-discovery';
 import { canonicalUUID, httpsOrigin, validListingReturnOperation } from './listing-admission-http';
 import { createMarketplaceListingDocumentOwner, type ListingDocumentDecision } from './listing-document-owner';
@@ -49,7 +49,7 @@ import {
   type ListingPasswordSelection,
   type ListingWriterProjection,
 } from './listing-password-http';
-import { loadListingReturnJournal } from './listing-return-journal';
+import { LISTING_RETURN_JOURNAL, loadListingReturnJournal } from './listing-return-journal';
 import { createListingServerClock } from './listing-server-clock';
 
 export type MarketplaceListingContinuity = Readonly<{
@@ -1674,6 +1674,27 @@ export function createMarketplaceListingContinuity(
   const admissionProvider = createMarketplaceListingDocumentOwner(document, {
     deployment,
     decide: decideDocumentAuthority,
+    canUseOrdinary(resource) {
+      if (!capable || disposed || !win || !isListingContinuityEnabled()
+        || !canonicalUUID.test(resource.listingId) || validateListingRedirect(resource.destination) !== resource.destination) return false;
+      const auth = useAuthStore.getState();
+      if (!auth.hydrated || auth.isLoading || auth.pendingTwoFactor) return false;
+      const signedIn = auth.isAuthenticated && !!authSessionIdentity(auth);
+      if (!signedIn && !settledAnonymousListingOwner(auth)) return false;
+      try {
+        const storage = win.sessionStorage;
+        const raw = storage.getItem(LISTING_TAB_FENCE);
+        if (raw === null) return signedIn && storage.getItem(LISTING_RETURN_JOURNAL) === null;
+        const discovery = readListingDiscovery(raw);
+        if (!discovery || loadListingReturnJournal(storage, discovery).status === 'unavailable') return false;
+        // A different listing has its own empty widget. A revoked flow can never supply content.
+        const { scope } = discovery;
+        if (scope.destination !== resource.destination && scope.resourceId !== resource.listingId) return true;
+        return !signedIn && scopeIsRevoked(scope) && storage.getItem(LISTING_RETURN_JOURNAL) === null;
+      } catch {
+        return false;
+      }
+    },
     checkpointWriter,
     async resolveNavigation(request, signal) {
       if (disposed || !capable || !isListingContinuityEnabled() || !win) return;

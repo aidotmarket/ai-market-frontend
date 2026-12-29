@@ -522,9 +522,11 @@ export function ListingReturnBoundary({ adapter, initialAdmission, initialProvid
   );
   const admission = delivery?.path === pathname && delivery.adapter === adapter ? delivery.admission : withholdInitial ? null : initial;
   return <ListingSignupNavigation.Provider value={observeSignup}>
-    <ListingAdmissionInput.Provider value={initialProvider && !admission && anonymousOwnerSettled
-      ? { canEdit: initialProvider.canEdit, edit: initialProvider.edit,
-        observeResource: initialProvider.observeResource, entry: providerView.entry, returnHold: providerView.returnHold,
+    <ListingAdmissionInput.Provider value={initialProvider && !admission && (anonymousOwnerSettled || initialProvider.canUseOrdinary)
+      ? { canUseOrdinary: initialProvider.canUseOrdinary,
+        canEdit: resource => anonymousOwnerSettled && initialProvider.canEdit(resource), edit: initialProvider.edit,
+        observeResource: initialProvider.observeResource, entry: anonymousOwnerSettled ? providerView.entry : undefined,
+        returnHold: anonymousOwnerSettled ? providerView.returnHold : undefined,
         entryCurrent: initialProvider.entryCurrent } : null}>
       <ListingAdmissionResourceOwner.Provider value={initialProvider?.bindResource}>
         <ListingContinuity.Provider value={admission}>

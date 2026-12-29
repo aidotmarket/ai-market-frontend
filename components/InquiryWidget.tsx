@@ -56,13 +56,14 @@ export default function InquiryWidget(props: Props) {
   const listingKey = JSON.stringify([props.listingId, props.listingSlug]);
   const [hadContinuityProvider, setHadContinuityProvider] = useState(false);
   if (admission !== undefined && !hadContinuityProvider) setHadContinuityProvider(true);
+  const ordinary = (initialQuestion?: string) => <ListingInquiryWidget key={listingKey} {...props} initialQuestion={initialQuestion} />;
   if (admission !== undefined || hadContinuityProvider) {
-    return <SealedListingQuestions key={listingKey} admission={admission ?? null} {...props} />;
+    return <SealedListingQuestions key={listingKey} admission={admission ?? null} ordinary={ordinary} {...props} />;
   }
-  return <ListingInquiryWidget key={listingKey} {...props} />;
+  return ordinary();
 }
 
-function ListingInquiryWidget({ listingId, listingSlug, listingTitle, schemaHref, documentationHref, sampleHref }: Props) {
+function ListingInquiryWidget({ listingId, listingSlug, listingTitle, schemaHref, documentationHref, sampleHref, initialQuestion }: Props & { initialQuestion?: string }) {
   const { isAuthenticated } = useAuthStore();
   const { toast } = useToast();
   const locale = useAllAILocale();
@@ -70,7 +71,7 @@ function ListingInquiryWidget({ listingId, listingSlug, listingTitle, schemaHref
   const recovery = resources.listingRecovery;
   const scope = { listingId, destination: `/listings/${encodeURIComponent(listingSlug)}` };
 
-  const [question, setQuestion] = useState('');
+  const [question, setQuestion] = useState(initialQuestion ?? '');
   const draftRevision = useRef(0);
   const [sellerChoice, setSellerChoice] = useState<string | null>(null);
   const [restoredQuestion, setRestoredQuestion] = useState<string | null>(null);
@@ -628,6 +629,7 @@ function ListingInquiryWidget({ listingId, listingSlug, listingTitle, schemaHref
   return (
     <div className="rounded-xl border border-gray-200 p-6">
       <h3 id="ask-a-question" tabIndex={-1} className="scroll-mt-24 font-semibold text-gray-900 mb-3">Ask a Question</h3>
+      {initialQuestion && <p role="status" className="mb-3 text-sm text-gray-700">{recovery.qaUnavailableWithText}</p>}
       <p id="listing-question-guidance" className="text-sm text-gray-500 mb-4">
         {recovery.sellerGuidance}
       </p>
