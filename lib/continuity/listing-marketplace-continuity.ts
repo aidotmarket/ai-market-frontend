@@ -1697,7 +1697,7 @@ export function createMarketplaceListingContinuity(
     },
     async abandonBootstrap() {
       if (capable && isListingContinuityEnabled()) {
-        await abandonListingVisitBootstrap(fetcher, deployment.apiOrigin);
+        return abandonListingVisitBootstrap(fetcher, deployment.apiOrigin);
       }
     },
     subscribe(invalidate) {

@@ -6,6 +6,7 @@ import type { ListingNavigationResolution } from './listing-admission';
 import {
   boundedRequest,
   canonicalUUID,
+  emptyListingReply,
   httpsOrigin,
   LISTING_TURN_TIMEOUT_MS,
   listingReturnMatchesFence,
@@ -374,9 +375,7 @@ export async function abandonListingVisitBootstrap(fetcher: typeof fetch, apiOri
   try {
     return await boundedRequest(async signal => {
       const response = await postNoStore(fetcher, apiOrigin + LISTING_VISIT_ABANDON_PATH, signal);
-      if (response?.status === 204 && response.body === null) return true;
-      void response?.body?.cancel().catch(() => undefined);
-      return false;
+      return emptyListingReply(response, signal);
     });
   } catch {
     return false;
@@ -397,9 +396,7 @@ export async function abandonListingCheckpointDelivery(
   try {
     return await boundedRequest(async signal => {
       const response = await postNoStore(fetcher, apiOrigin + LISTING_CHECKPOINT_ABANDON_PATH, signal, { body });
-      if (response?.status === 204 && response.body === null) return true;
-      void response?.body?.cancel().catch(() => undefined);
-      return false;
+      return emptyListingReply(response, signal);
     });
   } catch {
     return false;
@@ -425,9 +422,7 @@ export async function revokeListingFlow(
   try {
     return await boundedRequest(async signal => {
       const response = await postNoStore(fetcher, apiOrigin + LISTING_FLOW_REVOKE_PATH, signal, { body, credential });
-      if (response?.status === 204 && response.body === null) return true;
-      void response?.body?.cancel().catch(() => undefined);
-      return false;
+      return emptyListingReply(response, signal);
     }, parent);
   } catch {
     return false;

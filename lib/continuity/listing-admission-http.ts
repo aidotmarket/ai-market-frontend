@@ -132,10 +132,36 @@ export async function boundedRequest<T>(run: (signal: AbortSignal) => Promise<T>
   }
 }
 
+// Chrome can expose an empty stream for a network 204. Check EOF within boundedRequest.
+export async function emptyListingReply(response: Response | undefined, signal: AbortSignal) {
+  signal.throwIfAborted();
+  if (response?.status !== 204) {
+    void response?.body?.cancel().catch(() => undefined);
+    return false;
+  }
+  const reader = response.body?.getReader();
+  if (!reader) return true;
+  const cancel = () => { void reader.cancel().catch(() => undefined); };
+  signal.addEventListener('abort', cancel, { once: true });
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      signal.throwIfAborted();
+      if (done) return true;
+      if (value.byteLength) {
+        cancel();
+        return false;
+      }
+    }
+  } finally {
+    signal.removeEventListener('abort', cancel);
+  }
+}
+
 export function bootstrapListingVisit(fetcher: typeof fetch, origin: string) {
   return boundedRequest(async signal => {
     const response = await post(fetcher, origin + '/listing-continuity/visit', signal);
-    return response?.status === 204 && response.body === null;
+    return emptyListingReply(response, signal);
   });
 }
 
