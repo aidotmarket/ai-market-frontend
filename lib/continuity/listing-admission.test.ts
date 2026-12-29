@@ -6,6 +6,7 @@ import { useAuthStore } from '@/store/auth';
 import { openCheckpoint } from './checkpoint';
 import { createHttpListingAdmissionProvider, createListingAdmissionProvider, type ListingAdmissionDependencies } from './listing-admission';
 import { LISTING_TAB_FENCE } from './listing-admission-discovery';
+import { bootstrapListingVisit, requestTimeout } from './listing-admission-http';
 import type { ListingAdmission } from './listing';
 import type { Action } from './state';
 
@@ -587,6 +588,29 @@ afterEach(() => {
 });
 
 describe('dormant listing admission', () => {
+  it.each([{ bytes: [] }, { bytes: [0] }])('checks network 204 bytes $bytes through EOF', async ({ bytes }) => {
+    const response = http(204);
+    Object.defineProperty(response, 'body', { value: new ReadableStream({
+      start(controller) {
+        controller.enqueue(new Uint8Array());
+        controller.enqueue(Uint8Array.from(bytes));
+        controller.close();
+      },
+    }) });
+    await expect(bootstrapListingVisit(async () => response, apiOrigin)).resolves.toBe(bytes.length === 0);
+  });
+
+  it('cancels a stalled 204 stream at the original request deadline', async () => {
+    vi.useFakeTimers();
+    const cancel = vi.fn();
+    const response = http(204);
+    Object.defineProperty(response, 'body', { value: new ReadableStream({ cancel }) });
+    const result = expect(bootstrapListingVisit(async () => response, apiOrigin)).rejects.toMatchObject({ name: 'AbortError' });
+    await vi.advanceTimersByTimeAsync(requestTimeout);
+    await result;
+    expect(cancel).toHaveBeenCalledOnce();
+  });
+
   it('uses the exact credentialed HTTP contract and seals the latest input before exposing an admission', async () => {
     const t = tab();
     expect(t.provider.snapshot()).toEqual({});
@@ -845,7 +869,21 @@ describe('dormant listing admission', () => {
     b.provider.edit(resource, 'b');
     await flushUntil(() => b.provider.snapshot().entry?.pending === false);
     expect(a.fetch).toHaveBeenCalledTimes(1);
-    expect(b.fetch).not.toHaveBeenCalled();
+    expect(b.fetch).toHaveBeenCalledTimes(1);
+    expect(b.deps.abandonBootstrap).toHaveBeenCalledOnce();
+    expect([...shared.localStorage.entries.values()]).toEqual(['pending']);
+  });
+
+  it('retires the uncertain visit before admitting a new question with a legacy marker', async () => {
+    const shared = browser();
+    shared.localStorage.setItem('ai-market:listing-visit-bootstrap:v1', 'pending');
+    const t = tab(shared);
+    t.deps.abandonBootstrap.mockResolvedValueOnce(true);
+    t.provider.edit(resource, 'New question');
+    await flushUntil(() => !!t.provider.snapshot().admission);
+    expect(t.fetch.mock.calls.map(([url]) => url.split('/').pop())).toEqual(['visit', 'visit', 'checkpoint']);
+    expect(t.deps.abandonBootstrap.mock.invocationCallOrder[0]).toBeLessThan(t.fetch.mock.invocationCallOrder[1]);
+    expect(shared.localStorage.entries.size).toBe(0);
   });
 
   it.each(['bootstrap', 'checkpoint headers', 'checkpoint body'] as const)(
@@ -873,7 +911,7 @@ describe('dormant listing admission', () => {
       expect(t.fetch.mock.lastCall?.[1]?.signal?.aborted).toBe(true);
       expect(t.provider.snapshot()).toMatchObject({ closed: true, entry: { pending: false, question: 'Draft held for review' } });
       expect(blocked.provider.snapshot().entry?.pending).toBe(false);
-      expect(blocked.fetch).not.toHaveBeenCalled();
+      expect(blocked.fetch).toHaveBeenCalledTimes(phase === 'bootstrap' ? 1 : 0);
       if (phase === 'bootstrap') {
         expect([...shared.localStorage.entries.values()]).toEqual(['pending']);
         expect(t.deps.abandon).not.toHaveBeenCalled();

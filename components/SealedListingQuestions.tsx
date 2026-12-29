@@ -1,6 +1,6 @@
 'use client';
 
-import { useContext, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { useContext, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import Link from 'next/link';
 import { createInquiry } from '@/api/conversations';
 import { registerListingWidgetDraft, takeListingSellerDraft } from '@/lib/continuity/listing-seller-draft';
@@ -107,8 +107,9 @@ const serverVisibility = () => false;
 
 const subscribeNothing = () => () => {};
 
-export default function SealedListingQuestions({ admission, listingId, listingSlug, ...links }: ListingInformationLinks & {
+export default function SealedListingQuestions({ admission, listingId, listingSlug, ordinary, ...links }: ListingInformationLinks & {
   admission: ListingAdmission | null;
+  ordinary?: (initialQuestion?: string) => ReactNode;
   listingId: string;
   listingSlug: string;
 }) {
@@ -756,6 +757,12 @@ export default function SealedListingQuestions({ admission, listingId, listingSl
         }} />
     </>;
   };
+  if (ordinary && !admission && !snapshot && !initialEditable && !returnHold && !held && !expired && !sellerUnconfirmed) {
+    if (initialInput?.refused && !initialInput.pending && !entryWithdrawn
+      && admissionInput?.entryCurrent?.(resource, initialInput.question)) return ordinary(initialInput.question);
+    if (!initialInput && admissionInput?.canUseOrdinary?.(resource)) return ordinary();
+  }
+
   return (
     <section className="rounded-xl border border-gray-200 p-6">
       <h3 id="ask-a-question" tabIndex={-1} className="scroll-mt-24 font-semibold text-gray-900 mb-3">{copy.askQuestionTitle}</h3>

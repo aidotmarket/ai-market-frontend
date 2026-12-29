@@ -1017,6 +1017,72 @@ describe('listing-marketplace-continuity return adapter, document owner and flag
     incapable.dispose();
   });
 
+  it('offers fresh signed-in questions with no tab grant and fences an unresolved journal', async () => {
+    const server = createServerHarness();
+    vi.stubEnv('NEXT_PUBLIC_LISTING_CONTINUITY_ENABLED', 'true');
+    setAuth(buyerA);
+    const { continuity } = server.makeDocumentContinuity();
+    const view = render(renderMarketplaceSurface(continuity));
+    await screen.findByRole('button', { name: copy.askAllAI });
+    editQuestion('Which fields are included?');
+    expect(screen.getByRole('button', { name: copy.sendSeller })).toBeTruthy();
+    expect(server.calls).toEqual([]);
+    expect(sessionStorage.getItem(LISTING_TAB_FENCE)).toBeNull();
+    act(() => setAuth(buyerB));
+    expect(currentQuestion()).toBe('');
+    sessionStorage.setItem(LISTING_RETURN_JOURNAL, 'unresolved');
+    view.rerender(renderMarketplaceSurface(continuity, 'unresolved'));
+    expect(await screen.findByText(copy.qaUnavailable)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: copy.askAllAI })).toBeNull();
+    server.disposeAll();
+  });
+
+  it('keeps the first listing sealed while a second listing gets an empty ordinary question box', async () => {
+    const server = createServerHarness();
+    vi.stubEnv('NEXT_PUBLIC_LISTING_CONTINUITY_ENABLED', 'true');
+    const { continuity } = server.makeDocumentContinuity();
+    const view = render(renderMarketplaceSurface(continuity));
+    const field = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' });
+    await waitFor(() => expect(field.readOnly).toBe(false));
+    editQuestion('Private question for alpha');
+    await screen.findByRole('button', { name: copy.askAllAI });
+    const envelope = sessionStorage.getItem('ai-market:continuity:' + flowId);
+    expect(envelope).toBeTruthy();
+    route('/listings/beta');
+    view.rerender(<SupportPrivateBoundary listingAdmissionProvider={continuity.admissionProvider}
+      listingReturnAdapter={continuity.returnAdapter}>
+      <ListingInquiry listingId={buyerA} listingSlug="beta" listingTitle="Beta" showSample={false} />
+    </SupportPrivateBoundary>);
+    await screen.findByRole('button', { name: copy.askAllAI });
+    expect(currentQuestion()).toBe('');
+    editQuestion('Question for beta');
+    expect(screen.getByRole('button', { name: copy.askSeller })).toBeTruthy();
+    expect(sessionStorage.getItem('ai-market:continuity:' + flowId)).toBe(envelope);
+    server.disposeAll();
+  });
+
+  it.each(['/listing-continuity/visit', '/listing-continuity/checkpoint'])(
+    'keeps this tab’s first edit usable after %s refuses it, without sending automatically', async path => {
+      const server = createServerHarness();
+      vi.stubEnv('NEXT_PUBLIC_LISTING_CONTINUITY_ENABLED', 'true');
+      server.injectFailure(path, 403);
+      const { continuity } = server.makeDocumentContinuity();
+      render(renderMarketplaceSurface(continuity));
+      const field = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: 'Your question' });
+      await waitFor(() => expect(field.readOnly).toBe(false));
+      editQuestion('Can I see the schema?');
+      expect((await screen.findByRole<HTMLButtonElement>('button', { name: copy.askAllAI })).disabled).toBe(false);
+      expect(currentQuestion()).toBe('Can I see the schema?');
+      expect(screen.getByText(copy.qaUnavailableWithText)).toBeTruthy();
+      fireEvent.click(screen.getByRole('button', { name: copy.askSeller }));
+      expect(screen.getByRole('link', { name: copy.sellerSignIn })).toBeTruthy();
+      expect(writes.createInquiry).not.toHaveBeenCalled();
+      expect(server.calls.some(c => c.path.endsWith('/stream'))).toBe(false);
+      expect(sessionStorage.getItem('ai-market:continuity:' + flowId)).toBeNull();
+      server.disposeAll();
+    },
+  );
+
   it('wires both FE providers automatically in SupportPrivateBoundary when enabled', async () => {
     const server = createServerHarness();
     vi.stubGlobal('fetch', server.fetcher);

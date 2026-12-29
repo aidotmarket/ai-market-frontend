@@ -66,5 +66,5 @@ jobs:
           node --version
           google-chrome --version
       - run: npm ci
-      - name: Check offline continuity in Google Chrome
+      - name: Check offline and network continuity in Google Chrome
         run: npm exec --offline -- playwright test --config playwright.continuity.config.ts --reporter=list
