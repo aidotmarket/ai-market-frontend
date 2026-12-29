@@ -16,6 +16,7 @@ import { notifyCapabilitiesChanged } from '@/components/onboarding/SellerSetupPr
 import { useToast } from '@/components/Toast';
 import { AxiosError } from 'axios';
 import ConnectedApps from './ConnectedApps';
+import CareEmailSettings from './CareEmailSettings';
 import SellerAuthority from './SellerAuthority';
 import SellerPublicName from './SellerPublicName';
 import SellerOperationContinuation from './SellerOperationContinuation';
@@ -23,7 +24,7 @@ import { companySignInEnabled } from '@/lib/company-sign-in';
 import CompanyAuthenticator, { companyEnrollmentOffered } from '@/components/CompanyAuthenticator';
 import TotpQrCode from '@/components/TotpQrCode';
 
-import { authSessionOwner, subscribeAuthSessionOwner } from '@/lib/auth-session-owner';
+import { authSessionOwner, isAuthSessionOwner, subscribeAuthSessionOwner } from '@/lib/auth-session-owner';
 
 type TwoFactorFlow = 'idle' | 'showing_qr' | 'verifying' | 'showing_backup_codes';
 
@@ -48,10 +49,10 @@ function SettingsVisit({ accountId, retireVisit }: {
   const { user, refreshAuth } = useAuthStore();
   const { toast } = useToast();
 
-  const lifetime = useRef<{ active: boolean } | null>(null);
+  const lifetime = useRef<{ active: boolean; session: number } | null>(null);
   useLayoutEffect(() => {
     // Effect replay must create a fresh owner, never reactivate retired work.
-    const owner = { active: true };
+    const owner = { active: true, session: authSessionOwner() };
     lifetime.current = owner;
     const unsubscribe = useAuthStore.subscribe((state) => {
       if (owner.active && settingsIdentity(state) !== accountId) {
@@ -68,7 +69,7 @@ function SettingsVisit({ accountId, retireVisit }: {
 
   const ownOperation = useCallback(() => {
     const owner = lifetime.current;
-    return () => !!owner?.active && lifetime.current === owner && accountId !== null
+    return () => !!owner?.active && lifetime.current === owner && isAuthSessionOwner(owner.session) && accountId !== null
       && settingsIdentity(useAuthStore.getState()) === accountId;
   }, [accountId]);
 
@@ -512,6 +513,8 @@ function SettingsVisit({ accountId, retireVisit }: {
           </button>
         </div>
       </section>
+
+      <CareEmailSettings accountId={accountId} ownOperation={ownOperation} />
 
       <section id="security" className="scroll-mt-6 bg-white rounded-xl border border-gray-200 shadow-sm p-6 mt-6">
         <div className="flex items-start justify-between gap-4 mb-4">

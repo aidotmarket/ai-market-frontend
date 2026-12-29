@@ -37,6 +37,9 @@ vi.mock('next/navigation', () => ({ useRouter: () => navigation, usePathname: ()
 vi.mock('@/api/auth', async (importOriginal) => ({ ...await importOriginal<typeof import('@/api/auth')>(), ...authApi }));
 vi.mock('@/api/company-authenticator', async original => ({ ...await original<typeof import('@/api/company-authenticator')>(), setupCompanyAuthenticator: authApi.companySetup, verifyCompanyAuthenticator: authApi.companyVerify, recoverCompanyAuthenticator: authApi.companyRecover }));
 vi.mock('@/api/capabilities', () => capabilitiesApi);
+vi.mock('@/api/notifications', () => ({
+  getCareEmailPreferences: async () => ({ onboarding_activation: true, ongoing_digests: false, transactional_enabled: true }),
+}));
 vi.mock('@/api/connector-oauth', () => ({ getConnectorStatus: vi.fn(), getConnectorGrants: vi.fn(), revokeConnectorGrant: vi.fn() }));
 vi.mock('@/api/pending-actions', async original => ({
   ...await original<typeof import('@/api/pending-actions')>(),
