@@ -143,7 +143,7 @@ The copy path is scoped to qualified live Listing admissions. Authenticated retu
 
 ## Open before the flag may be switched on
 
-Listing chat after sign-in was reversed in production on 29 December 2026. Keep the flag off until all six checks below pass and the walk in the operating page is complete.
+Listing chat after sign-in was reversed in production on 29 December 2026. Keep the flag off until all seven checks below pass and the walk in the operating page is complete.
 
 - `components/SealedListingQuestions.tsx` — A recovered conversation has no way to send the question to the seller. Recover a question and check that the buyer can send it to the seller.
 - `lib/continuity/listing-marketplace-continuity.ts` — After sign-in, open a second tab and ask another question in the first. It currently fails with four 403 responses from `/return/advance`. Check that the first tab gets an answer.
@@ -151,3 +151,4 @@ Listing chat after sign-in was reversed in production on 29 December 2026. Keep 
 - `components/ListingReturnBoundary.tsx` — Sign in with Google and repeat with GitHub. Both lose the draft and leave the box closed. Check that the box reopens with the draft intact.
 - Backend `app/routers/listing_checkpoint_delivery.py` — A new visitor uses two of five hourly permits per address, one for the visit and one for the first checkpoint. Test six fresh visitors from one address. Only 2 of 6 get an answer today. Check that 5 of 6 do.
 - `lib/continuity/listing-admission.ts` — The 29 December 2026 review found that the clean-up branch for a surviving `pending` marker abandons the visit in the shared cookie. Recover in a second tab and check that the same person's active conversation in the first tab survives.
+- g) `components/SealedListingQuestions.tsx`, `components/InquiryWidget.tsx`, `lib/continuity/listing-admission.ts` — The 29 December 2026 review found that a 403 on the first visit or checkpoint request hands the refused first edit to the ordinary box. When the visitor switches tabs and comes back, the original text can reappear, overwriting later edits or undoing a clear. The box can also offer to send a question to the seller after a private response. Test both refusals separately on `/listing-continuity/visit` and `/listing-continuity/checkpoint`. For each, run three cases. Edit the text, clear it, or ask allAI and receive a private response. Hide and show the tab after each action. Check that the edit survives, the cleared box stays empty and the seller option stays hidden for the private question.
