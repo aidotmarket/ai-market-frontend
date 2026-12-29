@@ -154,7 +154,7 @@ describe('ScanFindingsBadge', () => {
       dt.textContent, dt.nextElementSibling?.textContent,
     ]));
 
-    expect(fields['Spec hash']).toBe('b'.repeat(64));
+    expect(fields['Spec SHA-256']).toBe('b'.repeat(64));
     expect(fields['Content SHA-256 reference']).toBe('c'.repeat(12));
   });
 
@@ -172,7 +172,7 @@ describe('ScanFindingsBadge', () => {
 
     expect(text).toContain('data-verification-public-artifact-v2');
     expect(text).toContain('Report provenance');
-    expect(text).not.toContain('Spec hash');
+    expect(text).not.toContain('Spec SHA-256');
     expect(text).not.toContain('Content SHA-256 reference');
     expect(text).not.toMatch(/\b(?:undefined|null)\b/);
   });
@@ -184,7 +184,7 @@ describe('ScanFindingsBadge', () => {
     Object.assign(findings.execution, { content_sha256_reference: value });
     const text = renderText(findings);
 
-    expect(text).not.toContain('Spec hash');
+    expect(text).not.toContain('Spec SHA-256');
     expect(text).not.toContain('Content SHA-256 reference');
     expect(text).not.toMatch(/\b(?:undefined|null)\b/);
   });
@@ -279,7 +279,7 @@ describe('S1791 immutable server-supplied provenance', () => {
     expect(container.textContent).toContain(provenance);
     expect(container.textContent).toContain(attestation);
     expect(container.textContent).toContain(disclaimer);
-    expect(container.textContent).toContain('Covered listing versionfrozen-listing-version');
+    expect(container.textContent).toContain('Covered listing version IDfrozen-listing-version');
     expect(container.textContent).toContain('Scanner version1.2.3');
   });
 });
@@ -367,7 +367,7 @@ describe.each(['PUBLISHED', 'NOT_PUBLISHED'] as const)('optional scan text in %s
     expect(document.body.textContent).not.toMatch(/\b(?:null|undefined)\b/);
     expect(rendered['Publication state']).toBe(publicationState === 'PUBLISHED' ? 'PUBLISHED' : 'Private — not published');
     expect(rendered['Published timestamp (UTC)']).toBe(publicationState === 'PUBLISHED' ? artifact.published_at_utc : 'Not published');
-    expect(rendered['Fingerprint hash']).toBe(artifact.fingerprint_hash);
+    expect(rendered['Epoch fingerprint']).toBe(artifact.fingerprint_hash);
     expect(rendered['Null rate']).toBe('0.125000');
     expect(rendered['Approximate distinct estimate']).toBe('7');
     expect(document.body.textContent).toContain(artifact.provenance_label);

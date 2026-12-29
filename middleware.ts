@@ -1,9 +1,10 @@
 import { NextRequest, NextResponse, type NextFetchEvent } from 'next/server';
 import { LISTING_DATA_HEADER, LISTING_UUID, listingHttpStatus, listingIsWithdrawn, listingUnavailableResponse } from './lib/listing-http-status';
-import { requestPublicListing } from './lib/public-listing-read';
+import { listingLocales, requestPublicListing, requestedLocale } from './lib/public-listing-read';
 import { detectAiBot } from './lib/aiBot';
 import { attributeAIVisit, carryAIReferralTag } from './lib/ai-referral';
 import { detectPreviewBot } from './lib/previewBot';
+import { isSafeCanonicalSlug } from './lib/listingSeo';
 import { trustedClientIp } from './lib/trustedClientIp';
 import { isSupportPrivatePath, supportAccountCsp, SUPPORT_ACCOUNT_PATH } from './lib/support-private-policy';
 
@@ -143,6 +144,7 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
   let listingData: string | undefined;
   let listingId: unknown;
   let targetUrl: URL | undefined;
+  let targetNoindex = false;
   if (listingRef) {
     // Both reads, their response bodies, and any retries share a worst-case wait of about 15 s.
     const deadline = performance.now() + LISTING_DEADLINE_MS;
@@ -186,8 +188,10 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
       if (listingStatus === 204) {
         // Resolve the page's full read before App Router can commit response headers.
         // Pass only a successful snapshot to the renderer so metadata uses the same read.
+        // One read per page load: a well-formed ?lang= rides on it (J7-03).
+        const lang = requestedLocale(request.nextUrl.searchParams.getAll('lang'));
         const {status, payload, withdrawn} = await readListingWithRetry(deadline, async signal => {
-          const response = await requestPublicListing(apiBase, decodedRef, userAgent, signal);
+          const response = await requestPublicListing(apiBase, decodedRef, userAgent, signal, lang);
           const {status} = response;
           const payload: unknown = status === 200 ? await response.json() : undefined;
           return {status, payload, withdrawn: status === 410 && await listingIsWithdrawn(response)};
@@ -195,11 +199,25 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
         if (status === 200) {
           if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return listingUnavailableResponse(503);
           const slug = 'slug' in payload ? payload.slug : undefined;
-          if (LISTING_UUID.test(decodedRef) && typeof slug === 'string' && slug && slug !== decodedRef) {
+          // Id-form and legacy/historical slugs (e.g. seller-<uuid> after the keyword-slug
+          // upgrade) 308 to the canonical slug before any streaming starts.
+          if (isSafeCanonicalSlug(slug) && slug !== decodedRef) {
             targetUrl = new URL(`/listings/${encodeURIComponent(slug)}`, request.url);
             if (version !== null) targetUrl.searchParams.set('version', version);
+            // J7-03: a full read lists the listing's own languages, and only one of those rides along.
+            // The UUID resolver answers with the slug alone, so there ?lang= is shape-checked only
+            // and the slug page's own read decides the language.
+            if (lang && (LISTING_UUID.test(decodedRef) || listingLocales(payload).includes(lang))) {
+              targetUrl.searchParams.set('lang', lang);
+            }
             carryAIReferralTag(request, targetUrl);
+            targetNoindex = 'noindex' in payload && payload.noindex === true;
           } else {
+            // Original content, or the requested translation that the listing itself lists.
+            const active = 'active_locale' in payload ? payload.active_locale : null;
+            if (active != null && !(typeof active === 'string' && active === lang && listingLocales(payload).includes(active))) {
+              return listingUnavailableResponse(503);
+            }
             listingData = encodeURIComponent(JSON.stringify(payload));
             listingId = 'id' in payload ? payload.id : undefined;
           }
@@ -239,7 +257,12 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
   }
 
   // Return the HTTP redirect before the listing loading boundary can start streaming.
-  if (targetUrl) return NextResponse.redirect(targetUrl, 308);
+  if (targetUrl) {
+    const redirectResponse = NextResponse.redirect(targetUrl, 308);
+    redirectResponse.headers.set('Cache-Control', targetNoindex ? 'private, no-store' : 'no-store');
+    if (targetNoindex) redirectResponse.headers.set('X-Robots-Tag', 'noindex');
+    return redirectResponse;
+  }
 
   if (listingRef) {
     // The framework's unmatched-route response sets 404 before rendering,

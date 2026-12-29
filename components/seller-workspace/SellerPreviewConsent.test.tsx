@@ -3,7 +3,7 @@ import {useState} from 'react';
 import type {SamplePreviewChoice} from '@/api/sellerListingReview';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import SellerPreviewConsent, { PREVIEW_CONSENT_WORDING, SampleAmendmentPreviewConsent } from './SellerPreviewConsent';
+import SellerPreviewConsent, { CONSENT_SCOPE, PREVIEW_CONSENT_WORDING, SampleAmendmentPreviewConsent } from './SellerPreviewConsent';
 import { readPreview, reviewRevokePreview, revokePreview } from '@/api/connector-seller-settings';
 import { useSellerSwitches } from '@/hooks/useSellerSwitches';
 import { useAuthStore } from '@/store/auth';
@@ -77,4 +77,16 @@ it('requires a new opt-in and explicit audience even when existing consent is on
   expect(onChange).toHaveBeenLastCalledWith({
     enabled: false, consent_revision: preview.version, grant_ids: [], profile: null,
   });
+});
+
+it('keeps publication and sample references inside closed Technical details', async () => {
+  render(<SellerPreviewConsent listingId={id(10)} />); await screen.findByText(/Saved consent/);
+  expect(screen.getByText(CONSENT_SCOPE)).toBeTruthy();
+  const details = screen.getByText('Technical details').closest('details')!;
+  expect(details.open).toBe(false);
+  for (const value of [preview.publication_version_id, preview.consent_sample_set_hash]) expect(details.textContent).toContain(value);
+  const visible = document.body.cloneNode(true) as HTMLElement;
+  visible.querySelectorAll('details').forEach(node => node.remove());
+  expect(visible.textContent).not.toMatch(/digest|hash/i);
+  expect(visible.textContent).not.toContain(preview.consent_sample_set_hash);
 });

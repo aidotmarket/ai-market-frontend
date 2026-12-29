@@ -364,11 +364,15 @@ export interface ListingVersion {
   status: ListingVersionStatus;
 }
 
+export type AiUseMode = 'ai_training_allowed' | 'ai_evaluation_only' | 'no_ai_training';
+
 export interface ListingLicenseDetails {
   code: 'standard' | 'custom';
   version: string;
+  variant?: string | null;
   params: {
     ai_training: boolean;
+    ai_use_mode?: 'ai_evaluation_only';
     source_sha256?: string;
   };
   summary: string[];
@@ -429,6 +433,8 @@ export interface SourcePublisher {
 export type PublisherPublicInfo = LegacyPublisher | MarketplacePublisher | SourcePublisher;
 
 export interface ListingDetail extends GeneratedSampleFields {
+  available_locales?: string[] | null;
+  active_locale?: string | null;
   verification_scope?: string | null;
   file_breakdown?: FileBreakdownGroup[] | null;
   public_reference?: PublicSourceReference | null;
@@ -800,6 +806,7 @@ export type OrderStatus =
 
 export interface BuyerOrder {
   id: string;
+  order_number?: string | null;
   listing_id: string;
   listing_title: string;
   seller_name: string | null;

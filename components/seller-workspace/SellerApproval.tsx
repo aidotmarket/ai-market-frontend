@@ -12,7 +12,8 @@ import {useAllAILocale} from '@/components/allai/AllAIContext';
 import SellerPublication from './SellerPublication';
 import { approveListingReview, canApproveReviewLicense, SAMPLE_AMENDMENT_CONFIRMATION, reviewConfirmationKeys, type ListingReview } from '@/api/sellerListingReview';
 import CovenantConfirmationStatus from './CovenantConfirmationStatus';
-import {isSignableLicenseSelection} from '@/api/listingLicenses';
+import {hasEvaluationOnlySelection,isSignableLicenseSelection,licenseSelectionInvalid,LICENSE_SELECTION_INVALID} from '@/api/listingLicenses';
+import {useEvaluationOnlyLicenceCapability,useEvaluationOnlyStockVerification} from '@/hooks/useEvaluationOnlyStockVerification';
 import { listingPolishEnabled, reviewError, reviewNetworkFailure, type ReviewError } from '@/api/listingPolish';
 import { listingPolish as polishCopy } from '@/lib/i18n/listing-polish';
 import { useOptionalSellerListingDraft } from './SellerListingDraftStore';
@@ -48,7 +49,12 @@ export default function SellerApproval({review, active, rendered,disabled=false,
   const signoffAtLicence=!!review.license_selection && !confirmationKeys.includes('covenant_authority_confirmed');
   const covenantConfirmed=!!review.license_selection&&isSignableLicenseSelection(review.license_selection);
   const amendment = review.confirmation_version === SAMPLE_AMENDMENT_CONFIRMATION;
-  const ready = active && rendered && !disabled && confirmed &&
+  const selection = review.license_selection;
+  const evaluationOnly = hasEvaluationOnlySelection(selection);
+  const standaloneCapability = useEvaluationOnlyLicenceCapability(active && evaluationOnly && !flow);
+  const evaluationOnlyEnabled = flow?.evaluationOnlyEnabled ?? standaloneCapability;
+  const stock = useEvaluationOnlyStockVerification(selection, active && !receipt && evaluationOnlyEnabled);
+  const ready = stock.ready && active && rendered && !disabled && confirmed &&
     (amendment || signoffAtLicence ? canApproveReviewLicense(review) : true) &&
     !stale && !receipt && !polishRefusal && !flow?.polishBusy && !pendingAccept;
   async function approve(event: React.FormEvent) {
@@ -76,7 +82,8 @@ export default function SellerApproval({review, active, rendered,disabled=false,
       if (!amendment && polishEnabled && !reviewNetworkFailure(failure)) identity.current = null;
       setAuthError(nativeAuthError(failure));
       const priceRefusal=publicPriceRefusal(failure,priceCopy);
-      if (priceRefusal) setError(priceRefusal);
+      if (licenseSelectionInvalid(failure)) setError(LICENSE_SELECTION_INVALID);
+      else if (priceRefusal) setError(priceRefusal);
       else if (axios.isAxiosError(failure) && failure.response?.status === 409) {
         const refusal = reviewError(failure);
         if (!amendment && polishEnabled && (refusal.code === 'REVIEW_CONFLICT' || refusal.stale_removals?.length || refusal.removals_required ||
@@ -106,6 +113,8 @@ export default function SellerApproval({review, active, rendered,disabled=false,
       <label className="flex items-start gap-3 text-sm font-medium leading-6 text-gray-900"><input type="checkbox" checked={confirmed} onChange={event => setConfirmed(event.target.checked)} className="mt-1 h-4 w-4 shrink-0 accent-indigo-700" /><span>I confirm all of the above.</span></label>
     </fieldset>
     {covenantStatus}
+    {evaluationOnly && !evaluationOnlyEnabled && <p role="alert" className="text-sm text-red-800">{LICENSE_SELECTION_INVALID}</p>}
+    {stock.failed && <p role="alert" className="text-sm text-red-800">The licence documents could not be verified.</p>}
     <button type="submit" disabled={!ready || busy} className="rounded-lg bg-indigo-700 px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo-800 disabled:cursor-not-allowed disabled:opacity-50">{busy ? 'Saving approval…' : 'Approve this review'}</button>
     {!ready&&!busy&&!polishRefusal&&<p role="status" className="text-sm text-amber-900">{stale?'Refresh the saved review before approving.':disabled?'Finish saving your file or sample choice in Choose your files, then refresh this review.':!rendered?'Wait for the saved listing and file preview to finish loading.':'Tick the confirmation box to continue.'}</p>}
     <p className="text-sm text-gray-600">Approval saves this exact review. It does not publish your listing.</p>

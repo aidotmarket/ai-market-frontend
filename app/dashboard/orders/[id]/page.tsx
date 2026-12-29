@@ -1,7 +1,8 @@
 'use client';
 import { customerLoadError, customerActionError } from '@/lib/customerMessages';
 import PurchasedLicenseDisplay from '@/components/orders/PurchasedLicenseDisplay';
-import PurchaseEvidence from '@/components/orders/PurchaseEvidence';
+import PurchaseEvidence, { DeliveryBlockedNotice, PurchaseNotices, purchasedDescriptionShown, purchaseEvidenceTechnicalDetails } from '@/components/orders/PurchaseEvidence';
+import TechnicalDetails, { type TechnicalDetail } from '@/components/TechnicalDetails';
 import AcceptedLicenseDocument from '@/components/orders/AcceptedLicenseDocument';
 import { deliveryPermitted } from '@/lib/order-purchase-evidence';
 
@@ -10,7 +11,7 @@ import { ACTION_AUTH_REFRESH, isLegacyActionAuthError } from '@/lib/action-auth-
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import Link from 'next/link';
-import { orderStatusPresentation } from '@/lib/order-status';
+import { formatBuyerOrderRef, orderStatusPresentation } from '@/lib/order-status';
 import { useSessionGeneration } from '@/hooks/useSessionGeneration';
 import { useParams, useSearchParams } from 'next/navigation';
 import { getOrder, getOrderAccess, getOrderEvents, parseOrderDetail } from '@/api/orders';
@@ -21,8 +22,10 @@ import { formatPrice, formatDate } from '@/lib/format';
 import { useToast } from '@/components/Toast';
 import { useAuthStore } from '@/store/auth';
 import WorkspaceDownload from '@/components/orders/WorkspaceDownload';
+import { reportUnfinishedWorkspaceDownloads } from '@/components/orders/workspaceDownloadOutcome';
 import WorkspacePurchaseRecovery from '@/components/orders/WorkspacePurchaseRecovery';
 import OrderVersionAccessSummary from '@/components/orders/OrderVersionAccessSummary';
+import OrderProblemReport from '@/components/orders/OrderProblemReport';
 import { useTermsGate } from '@/components/legal/TermsGate';
 import type { BuyerOrderDetail, OrderAccessResponse, OrderEvent, Transaction, TransactionStatus, TransactionEvent } from '@/types';
 import { AxiosError } from 'axios';
@@ -100,11 +103,15 @@ function OrderDetailVisit({ orderId, txIdParam, userId, sessionGeneration, issue
   const isSellerOfRecord = order !== null && order.id === orderId && userId === order.seller_id;
   const [events, setEvents] = useState<OrderEvent[]>([]);
   const [orderAccess, setOrderAccess] = useState<{ orderId: string; buyerId: string; status: string; data: OrderAccessResponse } | null>(null);
+  // Bumped after an earlier Workspace download was given back, to read access again.
+  const [accessRead, setAccessRead] = useState(0);
+  const accessReadSeen = useRef(0);
   // Keep legacy downloads hidden until the gateway check has completed for this order.
   const [nonGatewayOrderId, setNonGatewayOrderId] = useState<string | null>(null);
   const handleGatewayPresence = useCallback((present: boolean) => {
     setNonGatewayOrderId(present ? null : orderId);
   }, [orderId]);
+  const [licenceTechnicalDetails, setLicenceTechnicalDetails] = useState<TechnicalDetail[]>([]);
   const [downloadLoading, setDownloadLoading] = useState(false);
   const [workspaceDownloadReady, setWorkspaceDownloadReady] = useState<string | null>(null);
   useEffect(() => {setWorkspaceDownloadReady(null);}, [orderId]);
@@ -170,22 +177,40 @@ function OrderDetailVisit({ orderId, txIdParam, userId, sessionGeneration, issue
   }, [orderId, txIdParam, userId]);
 
   useEffect(() => {
-    setOrderAccess(null);
-    setDownloadError('');
-    setDownloadLoading(false);
+    // A re-read after a give-back keeps the shown access until the new answer,
+    // so a download panel already on screen stays mounted.
+    const reread = accessRead !== accessReadSeen.current;
+    accessReadSeen.current = accessRead;
+    if (!reread) {
+      setOrderAccess(null);
+      setDownloadError('');
+      setDownloadLoading(false);
+    }
     if (!isBuyerOfRecord || !order || order.access_expired || !deliveryPermitted(order.delivery_access_state)) return;
     const status = String(order.status);
     if (status !== 'partially_refunded' && (order.workspace_delivery || !['fulfilled', 'delivered', 'completed'].includes(status))) return;
     const buyerId = order.buyer_id;
 
     let cancelled = false;
-    setDownloadLoading(true);
+    if (!reread) setDownloadLoading(true);
     getOrderAccess(orderId)
       .then((data) => { if (!cancelled) setOrderAccess({ orderId, buyerId, status, data }); })
       .catch(error => { if (!cancelled) setDownloadError(isLegacyActionAuthError(error) ? ACTION_AUTH_REFRESH : 'We could not prepare your download access just now. Reload this order, or contact support if it keeps happening.'); })
       .finally(() => { if (!cancelled) setDownloadLoading(false); });
     return () => { cancelled = true; };
-  }, [isBuyerOfRecord, order?.buyer_id, order?.workspace_delivery, order?.access_expired, order?.status, order?.delivery_access_state, orderId]);
+  }, [isBuyerOfRecord, order?.buyer_id, order?.workspace_delivery, order?.access_expired, order?.status, order?.delivery_access_state, orderId, accessRead]);
+
+  // A Workspace download whose tab closed before it reported is reported at
+  // this visit, unless another tab is still downloading it. This runs before
+  // the panel decision: a partially refunded order with no downloads left shows
+  // no panel until the give-back, so access is read again after one.
+  const reportEarlierDownloads = isBuyerOfRecord && !!order?.workspace_delivery && !order.access_expired && deliveryPermitted(order.delivery_access_state);
+  useEffect(() => {
+    if (!reportEarlierDownloads) return;
+    let cancelled = false;
+    void reportUnfinishedWorkspaceDownloads(orderId).then(gaveBack => { if (gaveBack && !cancelled) setAccessRead(count => count + 1); });
+    return () => { cancelled = true; };
+  }, [reportEarlierDownloads, orderId]);
 
   if (loading || (order && order.id !== orderId)) {
     return (
@@ -220,33 +245,37 @@ function OrderDetailVisit({ orderId, txIdParam, userId, sessionGeneration, issue
 
   const { badge: statusCss, label: statusLabel } = orderStatusPresentation(order.status);
 
+  const party = isBuyerOfRecord || isSellerOfRecord;
+  const sellerDownloadNote = order.status === 'fulfilled' && isSellerOfRecord && !isBuyerOfRecord;
+  const downloadExpired = (['fulfilled', 'delivered', 'completed'].includes(String(order.status)) || order.workspace_delivery) && isBuyerOfRecord && order.access_expired;
+  // Every child of the download area is gated on one of these. The gateway
+  // section can still render nothing, so the wrapper also hides when empty.
+  const downloadArea = (party && !deliveryAllowed) || sellerDownloadNote || downloadExpired || (isBuyerOfRecord && deliveryAllowed);
+  const technicalDetails = party ? [...purchaseEvidenceTechnicalDetails(order), ...licenceTechnicalDetails] : [];
+
+  // Reading order: summary, listing and evidence notices, download (a delivery
+  // block leads it), actions, licence bought, description at purchase, history,
+  // then technical details.
   return (
     <RecoveryDisplayBoundary attempt={recovery.attempt} display={recovery.progress?.display} installed={order}><div>
       <Link href="/dashboard/orders" className="text-sm text-[#3F51B5] hover:underline mb-4 inline-block">
         &larr; Back to Purchases
       </Link>
 
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-        {/* Main info */}
-        <div className="lg:col-span-2 space-y-6">
-          {(isBuyerOfRecord || isSellerOfRecord) && <PurchaseEvidence order={order} isBuyerOfRecord={isBuyerOfRecord} />}
-          {(isBuyerOfRecord || isSellerOfRecord) && order.purchased_presentation !== undefined && <AcceptedLicenseDocument key={`accepted:${order.id}`} orderId={order.id} />}
-          {isBuyerOfRecord && <PurchasedLicenseDisplay orderId={order.id} listingId={order.listing_id} omitOriginalEvidence />}
-          {isBuyerOfRecord && deliveryAllowed && <GatewayDeliverySection key={`gateway:${order.id}`} orderId={order.id} onPresenceChange={handleGatewayPresence} />}
+      <div className="space-y-6">
           <RecoveryRenderBoundary resetKey={order} onFailure={() => { setRenderFailed(true); if (recovery.attempt) void recovery.attempt.stop('failed'); }}>
-          <div className="rounded-lg border border-gray-200 p-6">
-            <div className="flex items-center justify-between mb-4">
-              <h1 className="text-xl font-bold text-gray-900">Order #{order.id.slice(0, 8)}</h1>
+          <div className="rounded-lg border border-gray-200 p-6" data-order-section="summary">
+            <div className="flex flex-wrap items-start justify-between gap-3 mb-4">
+              <div>
+                <h1 className="text-xl font-bold text-gray-900">{order.listing_title || `Order ${formatBuyerOrderRef(order)}`}</h1>
+                {order.listing_title && <p className="mt-1 text-sm text-gray-500">Order {formatBuyerOrderRef(order)}</p>}
+              </div>
               <span className={`inline-flex items-center rounded-full px-3 py-1 text-sm font-medium ${statusCss}`}>
                 {statusLabel}
               </span>
             </div>
 
             <dl className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-sm">
-              <div>
-                <dt className="text-gray-500">Listing</dt>
-                <dd className="font-medium text-gray-900">{order.listing_title}</dd>
-              </div>
               <div>
                 <dt className="text-gray-500">Seller</dt>
                 <dd className="font-medium text-gray-900">Identified to ai.market for this order</dd>
@@ -266,15 +295,18 @@ function OrderDetailVisit({ orderId, txIdParam, userId, sessionGeneration, issue
           </div>
           </RecoveryRenderBoundary>
 
-          <OrderTransaction key={`transaction:${sessionGeneration}`} issueProposal={issueProposal} orderId={orderId} txIdParam={txIdParam}
-            isBuyerOfRecord={isBuyerOfRecord} isSellerOfRecord={isSellerOfRecord} />
+          {/* Listing notice and purchase evidence notice, once, before the download. */}
+          {party && <PurchaseNotices order={order} isBuyerOfRecord={isBuyerOfRecord} />}
 
-          {/* Access / Download section */}
-          {order.status === 'fulfilled' && isSellerOfRecord && !isBuyerOfRecord && (
+          {/* Access / Download section. A blocked delivery is said first. */}
+          {downloadArea && <div className="space-y-6 empty:hidden" data-order-section="download">
+          {party && <DeliveryBlockedNotice order={order} />}
+
+          {sellerDownloadNote && (
             <p>Downloads are available to the buyer of this order.</p>
           )}
 
-          {(['fulfilled', 'delivered', 'completed'].includes(String(order.status)) || order.workspace_delivery) && isBuyerOfRecord && order.access_expired && (
+          {downloadExpired && (
             <div className="rounded-lg border border-red-200 bg-red-50 p-6">
               <h2 className="text-lg font-semibold text-red-900">Download window expired</h2>
               <p className="mt-2 text-sm text-red-700">
@@ -282,6 +314,8 @@ function OrderDetailVisit({ orderId, txIdParam, userId, sessionGeneration, issue
               </p>
             </div>
           )}
+
+          {isBuyerOfRecord && deliveryAllowed && <GatewayDeliverySection key={`gateway:${order.id}`} orderId={order.id} onPresenceChange={handleGatewayPresence} />}
 
           {order.workspace_delivery && deliveryAllowed && isBuyerOfRecord && !order.access_expired && String(order.status)==='pending_delivery' && <WorkspacePurchaseRecovery key={`recovery:${order.id}`} orderId={order.id} onReady={setOrder} />}
           {order.workspace_delivery && isBuyerOfRecord && !order.access_expired && downloadEligible && (workspaceDownloadReady === `${orderId}:${userId}` ? <WorkspaceDownload key={`download:${order.id}`} orderId={order.id} deliveryAccessState={order.delivery_access_state} /> : <WorkspaceDownloadActivation key={`activation:${sessionGeneration}`} onReady={() => setWorkspaceDownloadReady(`${orderId}:${userId}`)} />)}
@@ -304,6 +338,36 @@ function OrderDetailVisit({ orderId, txIdParam, userId, sessionGeneration, issue
               )}
             </div>
           )}
+          </div>}
+
+          {/* Actions */}
+          <div className="space-y-6" data-order-section="actions">
+          <OrderTransaction key={`transaction:${sessionGeneration}`} issueProposal={issueProposal} orderId={orderId} txIdParam={txIdParam}
+            isBuyerOfRecord={isBuyerOfRecord} isSellerOfRecord={isSellerOfRecord} />
+
+          {(party || renderFailed) && <div className="rounded-lg border border-gray-200 p-6">
+            <h2 className="text-lg font-semibold text-gray-900 mb-3">Actions</h2>
+            {party && <Link href={`/dashboard/${isBuyerOfRecord ? 'orders' : 'sales'}/${encodeURIComponent(order.id)}/license-record`} className="mb-3 block text-sm text-indigo-700 underline">Original licence record</Link>}
+            {/* A display failure keeps its own report, which carries what failed. */}
+            {renderFailed && <button
+              type="button"
+              onClick={() => openReportIssue(orderId, undefined, 'order_detail:render_failed')}
+              className="block w-full rounded-lg border border-gray-300 px-4 py-2.5 text-sm font-medium text-gray-700 text-center hover:bg-gray-50 sm:w-auto"
+            >
+              Report this display problem
+            </button>}
+          </div>}
+          {party && <OrderProblemReport key={`problem:${order.id}`} orderId={order.id} userId={userId} />}
+          </div>
+
+          {/* Licence bought */}
+          {party && <div className="space-y-6" data-order-section="licence">
+            {order.purchased_presentation !== undefined && <AcceptedLicenseDocument key={`accepted:${order.id}`} orderId={order.id} />}
+            {isBuyerOfRecord && <PurchasedLicenseDisplay orderId={order.id} listingId={order.listing_id} omitOriginalEvidence onTechnicalDetails={setLicenceTechnicalDetails} />}
+          </div>}
+
+          {/* Description at purchase */}
+          {party && purchasedDescriptionShown(order) && <div data-order-section="description"><PurchaseEvidence order={order} isBuyerOfRecord={isBuyerOfRecord} withDeliveryNotice={false} withTechnicalDetails={false} withNotices={false} /></div>}
 
           {/* Event Timeline */}
           {events.length > 0 && (
@@ -325,22 +389,11 @@ function OrderDetailVisit({ orderId, txIdParam, userId, sessionGeneration, issue
               </div>
             </div>
           )}
-        </div>
 
-        {/* Sidebar actions */}
-        <div className="space-y-4">
-          <div className="rounded-lg border border-gray-200 p-6">
-            <h3 className="font-semibold text-gray-900 mb-3">Actions</h3>
-            {(isBuyerOfRecord || isSellerOfRecord) && <Link href={`/dashboard/${isBuyerOfRecord ? 'orders' : 'sales'}/${encodeURIComponent(order.id)}/license-record`} className="mb-3 block text-sm text-indigo-700 underline">Original licence record</Link>}
-            <button
-              type="button"
-              onClick={() => renderFailed ? openReportIssue(orderId, undefined, 'order_detail:render_failed') : openReportIssue(orderId)}
-              className="block w-full rounded-lg border border-gray-300 px-4 py-2.5 text-sm font-medium text-gray-700 text-center hover:bg-gray-50"
-            >
-              Report Issue
-            </button>
-          </div>
-        </div>
+          {/* Technical details: exact values for support or a lawyer. */}
+          {technicalDetails.length > 0 && <section aria-label="Order technical details" className="rounded-lg border border-gray-200 p-6" data-order-section="technical">
+            <TechnicalDetails items={technicalDetails} />
+          </section>}
       </div>
     </div></RecoveryDisplayBoundary>
   );
@@ -349,7 +402,7 @@ function OrderDetailVisit({ orderId, txIdParam, userId, sessionGeneration, issue
 // A pending activation belongs to its credential generation; an activated downloader
 // lives outside this boundary and keeps its operation and completed-file progress.
 function WorkspaceDownloadActivation({ onReady }: { onReady: () => void }) {
-  const { ensureTermsAccepted, TermsGatePrompt, checkingTerms } = useTermsGate('buyer');
+  const { ensureTermsAccepted, TermsGatePrompt, checkingTerms } = useTermsGate('order_download');
   const lifetime = useRef<object | null>(null);
   useLayoutEffect(() => {
     lifetime.current = {};
@@ -375,7 +428,10 @@ function OrderTransaction({ orderId, txIdParam, isBuyerOfRecord, isSellerOfRecor
     lifetime.current = {};
     return () => { lifetime.current = null; };
   }, []);
-  const { ensureTermsAccepted, TermsGatePrompt, checkingTerms } = useTermsGate('buyer');
+  // Confirm receipt is the buyer's action and Mark delivered the seller's: each asks its own question.
+  const confirmGate = useTermsGate('order_confirm_receipt');
+  const deliverGate = useTermsGate('order_mark_delivered');
+  const checkingTerms = confirmGate.checkingTerms || deliverGate.checkingTerms;
   const [tx, setTx] = useState<Transaction | null>(null);
   const [confirming, setConfirming] = useState(false);
   const [delivering, setDelivering] = useState(false);
@@ -392,7 +448,7 @@ function OrderTransaction({ orderId, txIdParam, isBuyerOfRecord, isSellerOfRecor
   const handleConfirm = async () => {
     const owner = lifetime.current;
     let dispatched = false;
-    await ensureTermsAccepted(async () => {
+    await confirmGate.ensureTermsAccepted(async () => {
       if (!owner || lifetime.current !== owner || dispatched || actionPending.current || !isBuyerOfRecord || !tx) return;
       dispatched = true;
       actionPending.current = true;
@@ -417,7 +473,7 @@ function OrderTransaction({ orderId, txIdParam, isBuyerOfRecord, isSellerOfRecor
   const handleDeliver = async () => {
     const owner = lifetime.current;
     let dispatched = false;
-    await ensureTermsAccepted(async () => {
+    await deliverGate.ensureTermsAccepted(async () => {
       if (!owner || lifetime.current !== owner || dispatched || actionPending.current || !isSellerOfRecord || !tx) return;
       dispatched = true;
       actionPending.current = true;
@@ -440,7 +496,8 @@ function OrderTransaction({ orderId, txIdParam, isBuyerOfRecord, isSellerOfRecor
   };
 
   return <>
-    <TermsGatePrompt />
+    <confirmGate.TermsGatePrompt />
+    <deliverGate.TermsGatePrompt />
           {/* Transaction detail */}
           {tx && (
             <div className="rounded-lg border border-gray-200 p-6">
@@ -490,7 +547,7 @@ function OrderTransaction({ orderId, txIdParam, isBuyerOfRecord, isSellerOfRecor
                     disabled={confirming || checkingTerms}
                     className="rounded-lg bg-green-600 px-6 py-2.5 text-sm font-medium text-white hover:bg-green-700 disabled:opacity-50 disabled:cursor-not-allowed"
                   >
-                    {confirming || checkingTerms ? 'Confirming…' : 'Confirm Receipt'}
+                    {confirming || confirmGate.checkingTerms ? 'Confirming…' : 'Confirm Receipt'}
                   </button>
                 )}
                 {tx.status === 'fulfilling' && isSellerOfRecord && (
@@ -499,7 +556,7 @@ function OrderTransaction({ orderId, txIdParam, isBuyerOfRecord, isSellerOfRecor
                     disabled={delivering || checkingTerms}
                     className="rounded-lg bg-[#3F51B5] px-6 py-2.5 text-sm font-medium text-white hover:bg-[#3545a0] disabled:opacity-50 disabled:cursor-not-allowed"
                   >
-                    {delivering || checkingTerms ? 'Marking…' : 'Mark Delivered'}
+                    {delivering || deliverGate.checkingTerms ? 'Marking…' : 'Mark Delivered'}
                   </button>
                 )}
               </div>
@@ -538,7 +595,7 @@ function OrderTransaction({ orderId, txIdParam, isBuyerOfRecord, isSellerOfRecor
 }
 
 function ReferenceDownload({ url, filename }: { url: string; filename?: string | null }) {
-  const { ensureTermsAccepted, TermsGatePrompt, checkingTerms, termsAccepted } = useTermsGate('buyer', {
+  const { ensureTermsAccepted, TermsGatePrompt, checkingTerms, termsAccepted } = useTermsGate('order_download', {
     preloadAcceptance: true,
     requireAcceptance: true,
   });

@@ -19,6 +19,8 @@ import { headers } from 'next/headers';
 import { NextRequest, type NextFetchEvent } from 'next/server';
 import {middleware} from '@/middleware';
 import {LISTING_DATA_HEADER} from '@/lib/listing-http-status';
+import { listingMetaDescription } from '@/lib/listingSeo';
+import { LISTING_DETAILS_ID } from '@/lib/listing-details-anchor';
 
 vi.mock('next/headers', () => ({ headers: vi.fn(async () => new Headers()) }));
 vi.mock('next/font/local', () => ({ default: () => ({ className: 'font' }) }));
@@ -42,7 +44,8 @@ const resolveListingUUID = vi.fn();
 const renderRequestCache = new AsyncLocalStorage<Map<() => unknown, unknown>>();
 const buyButtonProps = vi.hoisted(() => vi.fn());
 const usdcRequestProps = vi.hoisted(() => vi.fn());
-const inquiry = vi.hoisted(() => ({showLink: false}));
+const enterpriseRequestProps = vi.hoisted(() => vi.fn());
+const inquiry = vi.hoisted(() => ({showLink: false, showEmptyStateLinks: false}));
 const composition = vi.hoisted(() => ({
   enabled: false,
   atAGlanceProps: vi.fn(),
@@ -107,14 +110,34 @@ vi.mock('@/components/BuyButton', () => ({
   },
 }));
 
-vi.mock('@/components/InquiryWidget', () => ({
-  default: ({sampleHref}: {sampleHref?: string}) => <div><h3>Ask a Question</h3>{inquiry.showLink && sampleHref && <a href={sampleHref}>View sample</a>}</div>,
-}));
+vi.mock('@/components/InquiryWidget', async () => {
+  // The real links the ended or unavailable Q&A state offers when there is no text to copy.
+  const {ListingDetailsLink, PublicListingLinks} = await import('@/components/ListingSellerQuestion');
+  const {anonymousAllAIResources} = await import('@/lib/i18n/anonymous-allai');
+  return {
+    default: ({sampleHref, schemaHref, documentationHref}: {sampleHref?: string; schemaHref?: '#listing-schema' | '#listing-key-fields';
+      documentationHref?: '#technical-documentation' | '#listing-documentation'}) => <div><h3>Ask a Question</h3>
+      {inquiry.showLink && sampleHref && <a href={sampleHref}>View sample</a>}
+      {inquiry.showEmptyStateLinks && <div data-qa-empty-state-links="">
+        <ListingDetailsLink copy={anonymousAllAIResources('en').listingRecovery} />
+        <PublicListingLinks copy={anonymousAllAIResources('en').listingRecovery} {...{schemaHref, documentationHref}}
+          sampleHref={sampleHref as '#listing-sample-files' | '#listing-sample-preview' | undefined} />
+      </div>}
+    </div>,
+  };
+});
 
 vi.mock('@/components/UsdcLargePurchaseRequest', () => ({
   default: (props: Record<string, unknown>) => {
     usdcRequestProps(props);
     return null;
+  },
+}));
+
+vi.mock('@/components/EnterpriseSettlementRequest', () => ({
+  default: (props: Record<string, unknown>) => {
+    enterpriseRequestProps(props);
+    return <button type="button">Request Enterprise Wire / Escrow.com</button>;
   },
 }));
 
@@ -152,7 +175,7 @@ describe('corrected backend 1ad9300 real composed detail wire',()=>{
       expect(docs.previousElementSibling?.querySelector('h2')?.textContent).toBe('Approved coverage');
     }
     expect(document.body.textContent).toContain(CORRECTION_NOTICE_BUYER);
-    expect(await generateMetadata({params})).toMatchObject({title:wire.title,description:projectedSummary});
+    expect(await generateMetadata({params})).toMatchObject({title:wire.title,description:listingMetaDescription(projectedSummary)});
     for(const [,options] of fetch.mock.calls)expect(options).toEqual({cache:'no-store'});
     expect(JSON.stringify(wire)).toBe(before);
   });
@@ -235,7 +258,10 @@ describe('listing description metadata', () => {
     fetchPublicListing.mockResolvedValue(await Response.json(listing).json());
     const metadata = await generateMetadata({ params: Promise.resolve({ slug: listing.slug }) });
     const { metadata: root } = await import('../../layout');
-    const expected = summary === undefined ? conflictingShortDescription : summary;
+    const raw = summary === undefined ? conflictingShortDescription : summary;
+    // Approved copy is cut to 160 chars; nothing is added (S2179 C2).
+    const expected = raw ? listingMetaDescription(raw) : raw;
+    if (expected) expect(expected.length).toBeLessThanOrEqual(160);
 
     for (const fields of [metadata, metadata.openGraph, metadata.twitter]) {
       if (expected === null) expect(fields).not.toHaveProperty('description');
@@ -249,8 +275,153 @@ describe('listing description metadata', () => {
     const description = `${markdownDescription} ${'More details. '.repeat(20)}`;
     const listing = makeListing({ description, short_description: '' });
     fetchPublicListing.mockResolvedValue(await Response.json(listing).json());
-    expect(await generateMetadata({ params: Promise.resolve({ slug: listing.slug }) }))
-      .toHaveProperty('description', description.slice(0, 200));
+    const metadata = await generateMetadata({ params: Promise.resolve({ slug: listing.slug }) });
+    expect(metadata).toHaveProperty('description', listingMetaDescription(description));
+    expect(metadata.description).toMatch(/^Coverage Approved coverage and source notes\. More details\./);
+    expect((metadata.description as string).length).toBeLessThanOrEqual(160);
+    expect(metadata.description).toMatch(/…$/);
+  });
+
+  it('caps document title at 65 chars with template and emits canonical URL for legacy slug reads', async () => {
+    const canonicalSlug = 'global-maritime-ais-vessel-positions-d0ea196e';
+    const legacySlug = 'seller-d0ea196e-1234-4abc-8def-0123456789ab';
+    const longTitle = 'Global Maritime AIS Vessel Positions, Port Calls and Voyage Events Dataset 2019-2025';
+    const listing = makeListing({
+      slug: canonicalSlug,
+      title: longTitle,
+      short_description: 'Hourly vessel tracks',
+      summary: null as unknown as undefined,
+    });
+    delete (listing as Partial<ListingDetail>).summary;
+    fetchPublicListing.mockResolvedValueOnce(await Response.json(listing).json());
+    const metadata = await generateMetadata({ params: Promise.resolve({ slug: legacySlug }) });
+    const renderedTitle = `${metadata.title} | ai.market`;
+    expect(renderedTitle.length).toBeLessThanOrEqual(65);
+    expect(String(metadata.title)).toMatch(/…$/);
+    expect(metadata.alternates?.canonical).toBe(`https://ai.market/listings/${canonicalSlug}`);
+    expect(metadata.description).toBe('Hourly vessel tracks');
+    expect(metadata.openGraph).toMatchObject({title: metadata.title, images: [expect.objectContaining({alt: metadata.title})]});
+    expect(metadata.twitter).toMatchObject({title: metadata.title});
+  });
+
+  describe('hreflang alternates and canonical (J7-03)', () => {
+    const plainUrl = 'https://ai.market/listings/test-dataset';
+    const languages = {'x-default': plainUrl, es: `${plainUrl}?lang=es`, zh: `${plainUrl}?lang=zh`};
+    const metadataFor = async (overrides: Partial<ListingWithSamples>) => {
+      fetchPublicListing.mockResolvedValueOnce(await Response.json(makeListing(overrides)).json());
+      return generateMetadata({params: Promise.resolve({slug: 'test-dataset'})});
+    };
+
+    it.each([
+      ['the plain address', null, plainUrl],
+      ['a translated read', 'es', `${plainUrl}?lang=es`],
+    ])('agrees on canonical, x-default and every alternate for %s, each alternate listing itself', async (_, active, canonical) => {
+      const metadata = await metadataFor({available_locales: ['es', 'zh'], active_locale: active});
+      expect(metadata.alternates).toEqual({canonical, languages});
+      expect(metadata.openGraph?.url).toBe(canonical);
+      expect(Object.values(languages)).toContain(canonical);
+    });
+
+    it.each([[undefined], [null], [[]]])('gives no hreflang when available_locales is %j', async available_locales => {
+      const overrides = available_locales === undefined ? {} : {available_locales};
+      const metadata = await metadataFor({...overrides, active_locale: 'es'});
+      expect(metadata.alternates).toEqual({canonical: plainUrl});
+      expect(metadata.openGraph?.url).toBe(plainUrl);
+    });
+
+    it('gives hreflang only for the listing languages and ignores an unlisted active locale', async () => {
+      const metadata = await metadataFor({
+        available_locales: ['es', 'es', 'zh', 'fr"><x', '', 'x'.repeat(17), 42 as unknown as string],
+        active_locale: 'fr',
+      });
+      expect(metadata.alternates).toEqual({canonical: plainUrl, languages});
+    });
+
+    it.each([
+      ['an unknown', 'fr'], ['a malformed', 'es"><script>'], ['a repeated', ['es', 'zh']],
+    ])('keeps %s ?lang= out of the backend read and the page links', async (_, lang) => {
+      const listing = makeListing({available_locales: ['es', 'zh'], active_locale: null});
+      const searchParams = Promise.resolve({lang} as {version?: string});
+      fetchPublicListing.mockResolvedValue(await Response.json(listing).json());
+      fetchListingVersions.mockResolvedValue([]);
+      const metadata = await generateMetadata({params: Promise.resolve({slug: listing.slug}), searchParams});
+      const html = renderToStaticMarkup(await ListingDetailPage({params: Promise.resolve({slug: listing.slug}), searchParams}));
+      expect(metadata.alternates).toEqual({canonical: plainUrl, languages});
+      for (const [, ...args] of fetchPublicListing.mock.calls) expect(args).toEqual([null]);
+      expect(html).not.toMatch(/[?&;]lang=/);
+      fetchListingVersions.mockReset();
+    });
+
+    it('carries a listed ?lang= from the middleware read into the page head, per request', async () => {
+      vi.stubEnv('API_URL', 'https://backend.example');
+      const base = makeListing({available_locales: ['es', 'zh'], active_locale: null});
+      const backend = vi.fn(async (url: string) => { // As PR #1513: an unlisted language gets the original.
+        const lang = /[?&]lang=(es|zh)$/.exec(url)?.[1];
+        return Response.json(lang ? {...base, title: `Test Dataset ${lang}`, active_locale: lang} : base);
+      });
+      vi.stubGlobal('fetch', backend);
+      const params = Promise.resolve({slug: base.slug});
+      try {
+        for (const [query, title, canonical] of [
+          ['?lang=zh', 'Test Dataset zh', `${plainUrl}?lang=zh`],
+          ['?lang=es', 'Test Dataset es', `${plainUrl}?lang=es`],
+          ['', 'Test Dataset', plainUrl],
+          ['?lang=fr', 'Test Dataset', plainUrl],
+        ]) {
+          const result = await middleware(new NextRequest(`https://ai.market/listings/${base.slug}${query}`),
+            {waitUntil: vi.fn()} as unknown as NextFetchEvent);
+          expect(result.headers.get('cache-control')).toBe('no-store');
+          const snapshot = result.headers.get(`x-middleware-request-${LISTING_DATA_HEADER}`)!;
+          vi.mocked(headers).mockResolvedValue(new Headers({[LISTING_DATA_HEADER]: snapshot}));
+          expect(await generateMetadata({params})).toMatchObject({title, alternates: {canonical, languages}});
+        }
+        // One backend read per page load, with or without ?lang=.
+        expect(backend.mock.calls.map(([url]) => url.split(base.slug)[1])).toEqual(['?lang=zh', '?lang=es', '', '?lang=fr']);
+        expect(fetchPublicListing).not.toHaveBeenCalled();
+      } finally {
+        vi.mocked(headers).mockResolvedValue(new Headers());
+        vi.unstubAllEnvs();
+        vi.unstubAllGlobals();
+      }
+    });
+
+    it('sends an old address with a listed ?lang= to the canonical slug in one redirect, keeping the language', async () => {
+      vi.stubEnv('API_URL', 'https://backend.example');
+      const base = makeListing({available_locales: ['es', 'zh'], active_locale: null});
+      const oldSlug = 'seller-edcae881-b66a-4d3e-abbe-1fb8984954ee';
+      const backend = vi.fn(async (url: string) => { // Any slug the listing ever had reads the same listing.
+        const lang = /[?&]lang=(es|zh)$/.exec(url)?.[1];
+        return Response.json(lang ? {...base, title: `Test Dataset ${lang}`, active_locale: lang} : base);
+      });
+      vi.stubGlobal('fetch', backend);
+      fetchListingVersions.mockResolvedValue([]);
+      permanentRedirect.mockClear();
+      const event = {waitUntil: vi.fn()} as unknown as NextFetchEvent;
+      try {
+        const first = await middleware(new NextRequest(`https://ai.market/listings/${oldSlug}?lang=es`), event);
+        expect(first.status).toBe(308);
+        const location = first.headers.get('location')!;
+        expect(location).toBe(`${plainUrl}?lang=es`);
+
+        const second = await middleware(new NextRequest(location), event);
+        expect(second.headers.get('location')).toBeNull();
+        const snapshot = second.headers.get(`x-middleware-request-${LISTING_DATA_HEADER}`)!;
+        vi.mocked(headers).mockResolvedValue(new Headers({[LISTING_DATA_HEADER]: snapshot}));
+        const params = Promise.resolve({slug: base.slug});
+        const searchParams = Promise.resolve({lang: 'es'} as {version?: string});
+        expect(await generateMetadata({params, searchParams}))
+          .toMatchObject({title: 'Test Dataset es', alternates: {canonical: `${plainUrl}?lang=es`, languages}});
+        await ListingDetailPage({params, searchParams});
+        expect(permanentRedirect).not.toHaveBeenCalled();
+        expect(backend.mock.calls.map(([url]) => url.split('/public/listings/')[1]))
+          .toEqual([`${oldSlug}?lang=es`, `${base.slug}?lang=es`]);
+      } finally {
+        vi.mocked(headers).mockResolvedValue(new Headers());
+        fetchListingVersions.mockReset();
+        vi.unstubAllEnvs();
+        vi.unstubAllGlobals();
+      }
+    });
   });
 
   it('wires listing.share_card_url into openGraph.images and twitter.images with /og/home.png fallback (J7-02)', async () => {
@@ -401,7 +572,8 @@ async function renderPage(listing: ListingDetail | null, versions: ListingVersio
   fetchPublicListing.mockResolvedValueOnce(listing);
   fetchListingVersions.mockResolvedValueOnce(versions);
   const element = await ListingDetailPage({
-    params: Promise.resolve({ slug: 'test-dataset' }),
+    // Request the canonical URL; legacy-slug redirects have their own tests.
+    params: Promise.resolve({ slug: listing?.slug ?? 'test-dataset' }),
     searchParams: Promise.resolve({}),
   });
   return renderToStaticMarkup(element);
@@ -501,6 +673,60 @@ describe('listing UUID canonical redirect', () => {
     expect(resolveListingUUID).not.toHaveBeenCalled();
     expect(permanentRedirect).not.toHaveBeenCalled();
     expect(redirect).not.toHaveBeenCalled();
+  });
+});
+
+describe('listing legacy seller-<uuid> and historical slug canonical redirect', () => {
+  const legacySlug = 'seller-d0ea196e-1234-4abc-8def-0123456789ab';
+  const canonicalSlug = 'us-county-business-patterns-2024-d0ea196e';
+
+  beforeEach(() => {
+    permanentRedirect.mockClear();
+    redirect.mockClear();
+    notFound.mockClear();
+    fetchPublicListing.mockReset();
+    fetchListingVersions.mockReset();
+  });
+
+  it('permanently redirects seller-<uuid> to the canonical keyword slug in ListingDetailPage', async () => {
+    fetchPublicListing.mockResolvedValueOnce(makeListing({ slug: canonicalSlug }));
+
+    await expect(ListingDetailPage({
+      params: Promise.resolve({ slug: legacySlug }),
+      searchParams: Promise.resolve({}),
+    })).rejects.toThrow('NEXT_PERMANENT_REDIRECT');
+
+    expect(permanentRedirect).toHaveBeenCalledExactlyOnceWith(`/listings/${canonicalSlug}`);
+  });
+
+  it('permanently redirects historical keyword slugs and preserves version query param', async () => {
+    fetchPublicListing.mockResolvedValueOnce(makeListing({ slug: canonicalSlug }));
+
+    await expect(ListingDetailPage({
+      params: Promise.resolve({ slug: 'old-title-d0ea196e' }),
+      searchParams: Promise.resolve({ version: 'v2' }),
+    })).rejects.toThrow('NEXT_PERMANENT_REDIRECT');
+
+    expect(permanentRedirect).toHaveBeenCalledExactlyOnceWith(`/listings/${canonicalSlug}?version=v2`);
+  });
+
+  it('308-redirects legacy seller-<uuid> in middleware before rendering', async () => {
+    vi.stubEnv('API_URL', 'https://backend.example');
+    const canonicalListing = makeListing({ slug: canonicalSlug });
+    const fetchMock = vi.fn(async () => Response.json(canonicalListing));
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const response = await middleware(
+        new NextRequest(`https://ai.market/listings/${legacySlug}`),
+        { waitUntil: vi.fn() } as unknown as NextFetchEvent,
+      );
+      expect(response.status).toBe(308);
+      expect(response.headers.get('location')).toBe(`https://ai.market/listings/${canonicalSlug}`);
+      expect(response.headers.get(`x-middleware-request-${LISTING_DATA_HEADER}`)).toBeNull();
+    } finally {
+      vi.unstubAllEnvs();
+      vi.unstubAllGlobals();
+    }
   });
 });
 
@@ -824,6 +1050,21 @@ describe('ListingDetailPage Dataset JSON-LD', () => {
     const html = await renderPage(makeListing({ noindex: true }));
 
     expect(extractJsonLdScripts(html)).toHaveLength(0);
+  });
+
+  it('offers visitor sharing only on discoverable listings, outside the purchase panel', async () => {
+    const shareButton = /<button type="button" aria-expanded="false"[^>]*>(?:(?!<\/button>).)*Share<\/button>/;
+    const listed = await renderPage(makeListing());
+    expect(listed.match(new RegExp(shareButton, 'g'))).toHaveLength(1);
+    const doc = new DOMParser().parseFromString(listed, 'text/html');
+    const share = [...doc.querySelectorAll('button')].find((button) => button.textContent === 'Share');
+    // In the title stats row of the listing details, not in the purchase or inquiry column.
+    expect(share?.closest(`[id="${LISTING_DETAILS_ID}"]`)).toBeTruthy();
+    expect(share?.parentElement?.parentElement?.textContent).toContain('0 inquiries');
+    // Unlisted and paused workspace listings are noindex and are not offered for sharing.
+    const unlisted = await renderPage(makeListing({ noindex: true }));
+    expect(unlisted).not.toMatch(shareButton);
+    expect(unlisted).toContain('Published Jun 1, 2026');
   });
 
   it('calls notFound and emits no script when the listing is missing', async () => {
@@ -1522,7 +1763,7 @@ it('renders 14,140,000,000 bytes identically in every public listing size displa
 });
 
 
-describe('USDC request placement on the public listing', () => {
+describe('Public listing purchase controls', () => {
   beforeEach(() => {
     fetchPublicListing.mockReset();
     fetchListingVersions.mockReset();
@@ -1530,7 +1771,7 @@ describe('USDC request placement on the public listing', () => {
     usdcRequestProps.mockClear();
   });
 
-  it.each([false, true])('keeps existing Buy props unchanged with version panel=%s', async (versioned) => {
+  it.each([false, true])('keeps Buy without a USDC request at $10,000 with version panel=%s', async (versioned) => {
     const listing = makeListing({ pricing: { price: 10000, pricing_type: 'one_time', subscription_price_monthly: null } });
     const versions: ListingVersion[] = versioned ? [{ version_id: 'v1', version_label: 'v1', published_at: '2026-06-01T00:00:00Z', object_count: 1, total_size_bytes: 100, status: 'active' }] : [];
     fetchListingAccessWindowDays.mockResolvedValue(30);
@@ -1540,7 +1781,7 @@ describe('USDC request placement on the public listing', () => {
     expect(buyButtonProps).toHaveBeenCalledOnce();
     expect(buyButtonProps.mock.calls[0][0]).toMatchObject({ listingId: listing.id, slug: listing.slug, price: 10000, pricingType: 'one_time', disabledReason: undefined });
     if (versioned) expect(html).toContain('Download window: 30 days after purchase.');
-    expect(usdcRequestProps).toHaveBeenCalledWith({ listingId: listing.id, slug: listing.slug, title: listing.title, pricing: listing.pricing });
+    expect(usdcRequestProps).not.toHaveBeenCalled();
   });
 
   it.each(['listing_publication_unavailable', 'workspace_sales_paused'])('omits the request for hold %s', async (purchase_hold_reason) => {
@@ -1554,6 +1795,15 @@ describe('USDC request placement on the public listing', () => {
     await renderPage(listing, versions);
     expect(buyButtonProps).toHaveBeenCalledOnce();
     expect(buyButtonProps.mock.calls[0][0].disabledReason).toBe('This listing is currently unavailable for new purchases.');
+  });
+
+  it.each([false, true])('passes an invalid structured licence through checkout with version panel=%s', async versioned => {
+    const listing = makeListing({license: {code: 'standard', params: {ai_use_mode: 'ai_evaluation_only'}} as ListingDetail['license']});
+    const versions: ListingVersion[] = versioned ? [{ version_id: 'v1', version_label: 'v1', published_at: '2026-06-01T00:00:00Z', object_count: 1, total_size_bytes: 100, status: 'active' }] : [];
+    await renderPage(listing, versions);
+    expect(buyButtonProps).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      licenseDetails: null, disabledReason: 'The current licence could not be verified.',
+    }));
   });
 
   it('omits the request while seller terms are pending', async () => {
@@ -1575,6 +1825,87 @@ describe('USDC request placement on the public listing', () => {
     }));
     expect(usdcRequestProps).not.toHaveBeenCalled();
     expect(buyButtonProps).not.toHaveBeenCalled();
+  });
+});
+
+describe('Enterprise Wire / Escrow.com placement on the public listing', () => {
+  const FLAG = 'NEXT_PUBLIC_ENTERPRISE_SETTLEMENT_REQUESTS_ENABLED';
+  const LABEL = 'Request Enterprise Wire / Escrow.com';
+  const id = '11111111-1111-4111-8111-111111111111';
+  const oneTime = (price: number) => ({ price, pricing_type: 'one_time', subscription_price_monthly: null });
+  const eligible = (overrides: Record<string, unknown> = {}) => makeListing({
+    id, is_accessible_for_free: false, free: false, buyer_approval_required: false, fulfillment_type: 'file_download',
+    pricing: oneTime(10000), ...overrides,
+  } as Partial<ListingWithSamples>);
+  const activeVersion: ListingVersion = { version_id: 'v2', version_label: 'v2', published_at: '2026-07-01T00:00:00Z', object_count: 1, total_size_bytes: 100, status: 'active' };
+  const oldVersion: ListingVersion = { version_id: 'v1', version_label: 'v1', published_at: '2026-06-01T00:00:00Z', object_count: 1, total_size_bytes: 100, status: 'superseded' };
+
+  beforeEach(() => {
+    fetchPublicListing.mockReset();
+    fetchListingVersions.mockReset();
+    buyButtonProps.mockClear();
+    usdcRequestProps.mockClear();
+    enterpriseRequestProps.mockClear();
+    fetchListingAccessWindowDays.mockResolvedValue(30);
+    vi.stubEnv(FLAG, 'true');
+  });
+  afterEach(() => vi.unstubAllEnvs());
+
+  it.each([undefined, 'false', 'TRUE'])('mounts nothing with the build switch %s', async (value) => {
+    vi.stubEnv(FLAG, value);
+    const html = await renderPage(eligible());
+    expect(enterpriseRequestProps).not.toHaveBeenCalled();
+    expect(html).not.toContain(LABEL);
+    expect(usdcRequestProps).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])('mounts only the enterprise request with the listing and canonical slug, versions=%s', async (versioned) => {
+    const listing = eligible();
+    const html = await renderPage(listing, versioned ? [activeVersion, oldVersion] : []);
+    expect(enterpriseRequestProps).toHaveBeenCalledExactlyOnceWith({ listingId: id, slug: listing.slug });
+    expect(html.split(LABEL)).toHaveLength(2);
+    expect(usdcRequestProps).not.toHaveBeenCalled();
+    expect(html.indexOf(LABEL)).toBeGreaterThan(html.indexOf('>Buy</button>'));
+  });
+
+  it('carries no historical version from a deep link: the server reviews the active version', async () => {
+    const listing = eligible();
+    fetchPublicListing.mockResolvedValueOnce(listing);
+    fetchListingVersions.mockResolvedValueOnce([activeVersion, oldVersion]);
+    const element = await ListingDetailPage({
+      params: Promise.resolve({ slug: listing.slug }), searchParams: Promise.resolve({ version: 'v1' }),
+    });
+    renderToStaticMarkup(element);
+    expect(buyButtonProps.mock.calls[0][0]).toMatchObject({ disabledReason: 'This version has been superseded and is shown for provenance only.' });
+    expect(enterpriseRequestProps).toHaveBeenCalledExactlyOnceWith({ listingId: id, slug: listing.slug });
+  });
+
+  it.each([
+    ['a publication hold', { purchase_hold_reason: 'listing_publication_unavailable' }],
+    ['paused Workspace sales', { purchase_hold_reason: 'workspace_sales_paused' }],
+    ['pending seller terms', { license_status: 'pending_seller_terms' }],
+    ['an unverified licence', { license: { code: 'standard', params: { ai_use_mode: 'ai_evaluation_only' } } }],
+    ['an unavailable purchase panel', { purchasable: false }],
+    ['a price below $10,000', { pricing: oneTime(9999.99) }],
+    ['a fractional-cent price', { pricing: oneTime(10000.001) }],
+    ['a subscription', { pricing: { price: 10000, pricing_type: 'subscription', subscription_price_monthly: 10000 } }],
+    ['a non-USD price', { pricing: { ...oneTime(10000), currency: 'EUR' } }],
+    ['buyer approval', { buyer_approval_required: true }],
+    ['a test listing', { is_test: true }],
+    ['a test seller', { seller_is_test: true }],
+    ['free access', { is_accessible_for_free: true }],
+    ['a covered projection', { public_fields: { price: 10000 } }],
+    ['a non-UUID listing id', { id: 'listing-1' }],
+  ])('omits the control for %s', async (_label, overrides) => {
+    await renderPage(eligible(overrides));
+    expect(enterpriseRequestProps).not.toHaveBeenCalled();
+  });
+
+  it('omits the control for synthetic harness traffic', async () => {
+    vi.mocked(headers).mockResolvedValueOnce(new Headers({ 'user-agent': 'Mozilla/5.0 ai-market-e2e-harness' }));
+    await renderPage(eligible());
+    expect(enterpriseRequestProps).not.toHaveBeenCalled();
+    expect(usdcRequestProps).not.toHaveBeenCalled();
   });
 });
 
@@ -1743,5 +2074,80 @@ describe('S1950 approved description display', () => {
     } as ListingDetail['approved_presentation']}));
     expect(container.querySelector('img')).toBeNull();
     expect(container.querySelector('.prose')?.textContent).toBe('Visible dataset description.');
+  });
+});
+
+describe('the public listing details link offered when listing Q&A has ended or is unavailable', () => {
+  const sampleFile = {index: 0, key_basename: 'sample.csv', size: 12, state: 'available' as const,
+    url: 'https://sample.example/sample.csv'};
+  const cases = (['columns', 'none'] as const).flatMap(schema => (['technical', 'pdf', 'none'] as const).flatMap(docs =>
+    (['files', 'none'] as const).flatMap(sample => (['plain', 'approved without display HTML'] as const)
+      .map(route => ({schema, docs, sample, route})))));
+
+  beforeEach(() => {
+    inquiry.showEmptyStateLinks = true;
+    fetchPublicListing.mockReset();
+    fetchListingVersions.mockReset();
+  });
+  afterEach(() => {
+    inquiry.showEmptyStateLinks = false;
+    fetchPublicListingDocuments.mockReset().mockResolvedValue([]);
+    document.body.innerHTML = '';
+  });
+
+  it.each(cases)('always has a target on the rendered page: schema $schema, documents $docs, sample $sample, $route',
+    async ({schema, docs, sample, route}) => {
+      const {createHash} = await import('node:crypto');
+      const rendered_html = '<html><body><h1>Approved listing</h1></body></html>';
+      const approvedFiles = sample === 'files' ? [{...sampleFile, binding: 'etag_md5' as const}] : [];
+      const listing = makeListing({
+        schema_summary: schema === 'columns' ? {columns: ['region'], column_count: 1, sample_types: {region: 'string'}} : null,
+        row_count: schema === 'columns' ? 10 : null,
+        sample_files: route === 'plain' ? (sample === 'files' ? [{...sampleFile, binding: 'manifest' as const}] : []) : approvedFiles,
+        ...(route === 'approved without display HTML' && {approved_presentation: {
+          presentation_version: 'seller-listing-review-v2', rendered_html, sample_files: approvedFiles,
+          render_hash: createHash('sha256').update(rendered_html).digest('hex'),
+        }}),
+      });
+      fetchPublicListingDocuments.mockResolvedValue(docs === 'none' ? [] : [documentFixture(docs === 'pdf' ? 'data_sheet_pdf' : 'technical_markdown')]);
+      document.body.innerHTML = await renderPage(listing);
+
+      const offered = document.querySelector('[data-qa-empty-state-links]')!;
+      const links = [...offered.querySelectorAll('a')];
+      const details = within(offered as HTMLElement).getByRole('link', {name: 'Read the public listing details'});
+      expect(links[0]).toBe(details);
+      expect(details.getAttribute('href')).toBe('#listing-details');
+      // The target is always rendered, focusable for the link, and offset below the sticky site header.
+      const target = document.getElementById('listing-details')!;
+      expect(target).not.toBeNull();
+      expect(document.querySelectorAll('#listing-details')).toHaveLength(1);
+      expect(target.getAttribute('tabindex')).toBe('-1');
+      expect(target.className.split(' ')).toContain('scroll-mt-24');
+      expect(target.textContent).toContain('Published');
+      // Present even when the approved presentation hides the title heading.
+      expect(target.querySelector('h1')?.textContent).toBe(route === 'plain' ? 'Test Dataset' : undefined);
+      // Every other offered link points at a section that exists, or is hidden while its section is absent.
+      for (const link of links.slice(1)) {
+        const id = link.getAttribute('href')!.slice(1);
+        if (document.getElementById(id) === null) expect(link.className.split(' ')).toContain('hidden');
+      }
+      if (schema === 'none' && docs === 'none' && sample === 'none') {
+        expect(links.filter(link => !link.className.split(' ').includes('hidden'))).toEqual([details]);
+      }
+    });
+
+  it('moves keyboard focus to the details when the link is followed', async () => {
+    fetchPublicListingDocuments.mockResolvedValue([]);
+    document.body.innerHTML = await renderPage(makeListing({schema_summary: null, row_count: null, sample_files: []}));
+    const {ListingDetailsLink} = await import('@/components/ListingSellerQuestion');
+    const {anonymousAllAIResources} = await import('@/lib/i18n/anonymous-allai');
+    const host = document.createElement('div');
+    document.body.append(host);
+    const {getByRole, unmount} = render(<ListingDetailsLink copy={anonymousAllAIResources('en').listingRecovery} />, {container: host});
+    const link = getByRole('link', {name: 'Read the public listing details'});
+    link.focus();
+    fireEvent.click(link);
+    expect(document.activeElement).toBe(document.getElementById('listing-details'));
+    unmount();
   });
 });

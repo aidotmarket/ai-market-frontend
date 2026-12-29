@@ -160,7 +160,7 @@ it('hashes a selected PDF locally and saves only metadata and its public address
   const bytes = '%PDF-1.7\nSynthetic data sheet';
   const file = new NodeFile([bytes], 'local.pdf', {type: 'application/pdf'});
   fireEvent.change(pdf.getByLabelText('Choose PDF (local check only)'), {target: {files: [file]}});
-  await pdf.findByText(`SHA-256: ${createHash('sha256').update(bytes).digest('hex')}`);
+  expect((await pdf.findByText(createHash('sha256').update(bytes).digest('hex'))).closest('details')?.open).toBe(false);
   fireEvent.change(pdf.getByRole('textbox', {name: 'Data sheet title'}), {target: {value: 'Specs'}});
   fireEvent.change(pdf.getByRole('textbox', {name: 'Public PDF address'}), {target: {value: 'https://cdn.example.com/local.pdf'}});
   fireEvent.click(pdf.getByRole('button', {name: 'Preview exactly what buyers see'}));
@@ -309,4 +309,70 @@ it.each(['technical_markdown', 'data_sheet_pdf'] as const)('restores both editor
   expect(screen.queryByRole('alert')).toBeNull();
   expect(api.readListingDocuments).toHaveBeenCalledTimes(3);
   expect(api.discardDocumentDraft).toHaveBeenCalledWith('synthetic-listing', other, 1, expect.any(AbortSignal));
+});
+
+// GET /seller/listings/{id}/documents runs assert_user_capability(user, db, "seller"), which answers
+// 403 with this detail while seller setup is unfinished (backend app/api/deps.py, resolve_user_capability).
+const capabilityRefusal = (missing_steps: string[], reason = 'readiness_gap', effective_status = 'provisioning') => ({
+  isAxiosError: true,
+  response: {status: 403, data: {detail: {error: 'capability_required', capability: 'seller', persisted_status: 'active', effective_status, missing_steps, reason}}},
+});
+
+it('explains unfinished Stripe payouts calmly when the documents cannot open, without a reload or editor', async () => {
+  vi.mocked(api.readListingDocuments).mockRejectedValue(capabilityRefusal(['stripe_payouts_live']));
+  render(<ListingDocumentsEditor listingId="synthetic-listing"/>);
+  const notice = await screen.findByText(/Documents unlock after seller setup is complete/);
+  expect(notice.textContent).toBe('Documents unlock after seller setup is complete. Then you can add documents to this listing.');
+  expect(notice.closest('[role="status"]')?.className).not.toMatch(/red/);
+  const link = screen.getByRole('link', {name: 'Finish Stripe payouts setup'});
+  expect(link.getAttribute('href')).toBe('/dashboard');
+  expect(screen.getAllByRole('link')).toHaveLength(1);
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(screen.queryByRole('button', {name: 'Reload documents'})).toBeNull();
+  expect(screen.queryByText(/could not be updated/)).toBeNull();
+  expect(screen.queryByText(/Loading documents/)).toBeNull();
+  expect(screen.queryByRole('region', {name: 'Technical documentation'})).toBeNull();
+  expect(screen.queryByRole('region', {name: 'Data sheet'})).toBeNull();
+  expect(api.readListingDocuments).toHaveBeenCalledTimes(1);
+});
+
+it('links every missing seller setup step in setup order, including a missing second factor', async () => {
+  vi.mocked(api.readListingDocuments).mockRejectedValue(capabilityRefusal(['stripe_payouts_live', 'totp_enabled']));
+  render(<ListingDocumentsEditor listingId="synthetic-listing"/>);
+  await screen.findByText(/Documents unlock after seller setup is complete/);
+  expect(screen.getAllByRole('link').map(link => [link.textContent, link.getAttribute('href')])).toEqual([
+    ['Turn on two-step sign-in', '/dashboard/settings#security'],
+    ['Finish Stripe payouts setup', '/dashboard'],
+  ]);
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(screen.queryByRole('button', {name: 'Reload documents'})).toBeNull();
+});
+
+it.each([
+  ['suspended seller', capabilityRefusal([], 'suspended', 'suspended'), /We couldn't load your documents just now/],
+  ['seller not requested', capabilityRefusal([], 'not_requested', 'not_requested'), /We couldn't load your documents just now/],
+  ['unknown setup step', capabilityRefusal(['future_step']), /We couldn't load your documents just now/],
+  ['Stripe payout status unknown', capabilityRefusal(['stripe_payouts_live'], 'durable_signal_unavailable'), /We couldn't load your documents just now/],
+  ['payout status unknown with another missing step', capabilityRefusal(['stripe_payouts_live', 'totp_enabled'], 'durable_signal_unavailable'), /We couldn't load your documents just now/],
+  ['server error', {isAxiosError: true, response: {status: 500}}, /We couldn't load your documents just now/],
+  ['network error', new Error('Offline'), /We couldn't load your documents just now/],
+  ['connector session', {isAxiosError: true, response: {status: 403, data: {detail: 'FIRST_PARTY_SESSION_REQUIRED'}}}, /Sign in on the ai.market website/],
+] as const)('keeps other opening errors as a reloadable alert that never says "could not be updated": %s', async (_name, failure, text) => {
+  vi.mocked(api.readListingDocuments).mockRejectedValueOnce(failure);
+  render(<ListingDocumentsEditor listingId="synthetic-listing"/>);
+  const alert = await screen.findByRole('alert');
+  expect(alert.textContent).toMatch(text);
+  expect(alert.textContent).not.toMatch(/could not be updated/);
+  expect(screen.queryByText(/Documents unlock after seller setup/)).toBeNull();
+  expect(screen.queryByRole('link', {name: 'Finish Stripe payouts setup'})).toBeNull();
+  fireEvent.click(screen.getByRole('button', {name: 'Reload documents'}));
+  await screen.findByRole('region', {name: 'Technical documentation'});
+});
+
+it('keeps the update error for a seller setup refusal while saving', async () => {
+  await mount(); fillTechnical();
+  vi.mocked(api.saveDocumentDraft).mockRejectedValueOnce(capabilityRefusal(['stripe_payouts_live']));
+  fireEvent.click(region().getByRole('button', {name: 'Save document draft'}));
+  expect((await screen.findByRole('alert')).textContent).toContain('Documents could not be updated. Reload their current state and try again.');
+  expect(screen.queryByText(/Documents unlock after seller setup/)).toBeNull();
 });

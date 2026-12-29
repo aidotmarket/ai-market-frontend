@@ -13,9 +13,6 @@ const api = vi.hoisted(() => ({
 vi.mock('@/api/listings', () => api);
 vi.mock('@/api/connect', () => ({ getConnectStatus: async () => ({ data: { payouts_enabled: true } }) }));
 vi.mock('next/navigation', () => ({ useRouter: () => ({ push: vi.fn() }) }));
-vi.mock('@/components/legal/TermsGate', () => ({
-  useTermsGate: () => ({ TermsGatePrompt: () => null, checkingTerms: false, ensureTermsAccepted: vi.fn() }),
-}));
 vi.mock('@/components/listings/SellerShareControls', () => ({ default: () => null }));
 
 afterEach(() => { cleanup(); vi.clearAllMocks(); vi.restoreAllMocks(); });

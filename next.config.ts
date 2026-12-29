@@ -1,6 +1,9 @@
 import type { NextConfig } from 'next';
 import { supportRecoveryRewrites } from './lib/support-private-policy';
 
+// Support recovery and mailbox pages supply their own CSP and bypass www redirects.
+const outsideSupportRecovery = '/:path((?!support/mailbox-account(?:/|$)|api/v1/support/(?:mailbox-confirm|email-visit)(?:/|$)).*)';
+
 const nextConfig: NextConfig = {
   // Next substitutes a build-time literal, independent of runtime metadata.
   env: {
@@ -14,24 +17,32 @@ const nextConfig: NextConfig = {
     const privateHeaders = [
       { key: 'Cache-Control', value: 'no-store' },
       { key: 'Referrer-Policy', value: 'no-referrer' },
-      { key: 'Content-Security-Policy', value: "frame-ancestors 'none'" },
     ];
     return [
-      // Backend HTML retains its own nonce CSP and Set-Cookie headers.
-      ...['/support/mailbox-account', '/api/v1/support/mailbox-confirm/:path*', '/api/v1/support/email-visit/:path*'].map(source => ({ source, headers: [
-        { key: 'Cache-Control', value: 'private, no-store' },
-        { key: 'Referrer-Policy', value: 'no-referrer' },
-      ] })),
+      { source: '/:path*', headers: [
+        { key: 'X-Content-Type-Options', value: 'nosniff' },
+        { key: 'X-Frame-Options', value: 'DENY' },
+        { key: 'Referrer-Policy', value: 'strict-origin-when-cross-origin' },
+        { key: 'Permissions-Policy', value: 'camera=(), microphone=(), geolocation=()' },
+        { key: 'Strict-Transport-Security', value: 'max-age=31536000; includeSubDomains' },
+      ] },
+      { source: outsideSupportRecovery, headers: [
+        { key: 'Content-Security-Policy', value: "frame-ancestors 'none'" },
+      ] },
       ...['/confirm/:path*', '/checkout/h/:path*'].map(source => ({ source, headers: privateHeaders })),
       // Login and other auth pages can carry the private link in redirect.
       { source: '/:path*', has: [{ type: 'query' as const, key: 'redirect', value: '.*(?:/checkout/h/|/confirm/).*' }], headers: privateHeaders },
+      ...['/support/mailbox-account', '/api/v1/support/:path*'].map(source => ({ source, headers: [
+        { key: 'Cache-Control', value: 'private, no-store' },
+        { key: 'Referrer-Policy', value: 'no-referrer' },
+      ] })),
     ];
   },
   async redirects() {
     return [
       // Auth callbacks use apex; redirect before origin-scoped OAuth state is created.
       {
-        source: '/:path((?!support/mailbox-account(?:/|$)|api/v1/support/(?:mailbox-confirm|email-visit)(?:/|$)).*)',
+        source: outsideSupportRecovery,
         has: [{ type: 'host', value: 'www\\.ai\\.market' }],
         destination: 'https://ai.market/:path*',
         permanent: true,
@@ -45,7 +56,6 @@ const nextConfig: NextConfig = {
       { source: '/download/aim-channel/:path*', destination: '/aim-data', permanent: true },
       { source: '/download', destination: '/sell-data', permanent: true },
       { source: '/download/aim-node', destination: '/partner#technology-partner', permanent: true },
-      { source: '/vectoraiz', destination: 'https://vectoraiz.com', permanent: false },
       { source: '/aim-node', destination: '/aim-data', permanent: true },
     ];
   },

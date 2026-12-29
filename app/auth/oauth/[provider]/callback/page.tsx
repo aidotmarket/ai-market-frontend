@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useParams, useSearchParams, useRouter } from 'next/navigation';
 import { resumeAuthContinuation } from '@/lib/aim-data-continuation';
+import { clearListingPasswordTwoFactorReturn } from '@/lib/continuity/listing-password-auth';
 import { consumeRequestAuthReturn } from '@/lib/request-auth-return';
 import TwoFactorChallenge from '@/components/TwoFactorChallenge';
 import { useAuthStore } from '@/store/auth';
@@ -19,6 +20,7 @@ export default function OAuthCallbackPage() {
   useEffect(() => {
     if (calledRef.current) return;
     calledRef.current = true;
+    clearListingPasswordTwoFactorReturn();
 
     const provider = params.provider as string;
     const code = searchParams.get('code');

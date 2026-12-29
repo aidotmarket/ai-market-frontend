@@ -5,7 +5,7 @@ import {sampleAmendmentError, sampleAmendmentErrorCode, sampleAmendmentLicenceRe
 import {nativeAuthError} from '@/api/connector-seller-settings';
 import {authSessionIdentity,useAuthStore} from '@/store/auth';
 import type {ApprovalReceipt} from '@/api/sellerListingReview';
-import {isSignableLicenseSelection} from '@/api/listingLicenses';
+import {isSignableLicenseSelection,licenseSelectionInvalid,LICENSE_SELECTION_INVALID} from '@/api/listingLicenses';
 import {lookupPreparation,prepareListing,preparationRequest,preparationError,preparationErrorCode,preparationUnavailable,preparationStatus,type PreparationRequest,type PreparedListing} from '@/api/sellerListingPreparation';
 import type {SigningInstrument} from '@/api/seller-batch-signing';
 import NativeSellerAuth from '@/components/NativeSellerAuth';
@@ -66,7 +66,7 @@ export default function SellerPreparation({approval,active,onChange,onLoaded,pub
     {approval.sample_amendment && !published && value?.signing_required && <p className="text-sm text-gray-700">Sign the licence for the existing paid files before publishing the sample change.</p>}
     {!published&&justSigned&&<p role="status">Licence signed. Your listing is not published yet. Select Publish this listing when you’re ready.</p>}
     {!published&&allowPreparation&&loaded&&!value&&<button disabled={!active||busy||publicationBlocked} onClick={()=>void prepare()}>{busy?'Preparing…':'Prepare for publishing'}</button>}
-    {!!error&&!authError&&<p role="alert">{licenceRefusal ? <>{licenceRefusal} <Link href="/support" className="underline">Contact support</Link> for help with this listing.</> : approval.sample_amendment ? sampleAmendmentError(error, preparationError(error)) : preparationError(error)}</p>}
+    {!!error&&!authError&&<p role="alert">{licenseSelectionInvalid(error) ? LICENSE_SELECTION_INVALID : licenceRefusal ? <>{licenceRefusal} <Link href="/support" className="underline">Contact support</Link> for help with this listing.</> : approval.sample_amendment ? sampleAmendmentError(error, preparationError(error)) : preparationError(error)}</p>}
     {!!authError&&<NativeSellerAuth error={authError} />}
     {!busy&&<button disabled={!active} onClick={()=>setRetry(n=>n+1)}>Refresh preparation status</button>}
     {!published&&active&&value?.status==='prepared'&&value.license_selection&&<WorkspaceBatchSigning preparation={value as SigningInstrument} onSigned={rows=>{const signed=rows.find(row=>row.id===value.id);if(signed){const next={...value,...signed};setValue(next);setJustSigned(true);changed.current(next);}}}/>}

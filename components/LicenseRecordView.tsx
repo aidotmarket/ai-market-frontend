@@ -3,6 +3,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { authSessionIdentity, useAuthStore } from '@/store/auth';
 import Link from 'next/link';
+import TechnicalDetails, { DisclosureChevron } from '@/components/TechnicalDetails';
 import { useParams } from 'next/navigation';
 import { confirmLicenseRecordDeletion, downloadLicenseRecordPdf, getLicenseRecord } from '@/api/licenseRecords';
 import { getOrder } from '@/api/orders';
@@ -20,10 +21,21 @@ function partyLabel(value: RecordParty, isViewer: boolean): string {
   return 'Identified to ai.market for this order';
 }
 
+// Display-only: uses nothing beyond the record already loaded, and never
+// reveals the counterparty's identity — it only explains why it is withheld.
+export const COUNTERPARTY_IDENTITY_HELPER = 'Legal identity recorded at acceptance and held on file by ai.market (withheld from routine display).';
+
+function PartyValue({ value, isViewer }: { value: RecordParty; isViewer: boolean }) {
+  return <>
+    <span>{partyLabel(value, isViewer)}</span>
+    {!isViewer && !('legal_name' in value) && <span className="mt-0.5 block text-xs text-gray-500">{COUNTERPARTY_IDENTITY_HELPER}</span>}
+  </>;
+}
+
 function sellerPaymentStatus(order: BuyerOrderDetail): PaymentStatus | null {
   if (order.amount === 0) return { label: 'No payment due' };
   const paidOn = 'paid_at' in order && typeof order.paid_at === 'string' && order.paid_at
-    ? `Paid on ${formatDate(order.paid_at)}`
+    ? `Buyer payment received on ${formatDate(order.paid_at)}`
     : undefined;
   if (order.status === 'refunded') return { label: 'Refunded', detail: paidOn };
   if (order.status === 'partially_refunded') return { label: 'Partially refunded', detail: paidOn };
@@ -31,12 +43,32 @@ function sellerPaymentStatus(order: BuyerOrderDetail): PaymentStatus | null {
   return order.status === 'created' ? { label: 'Payment pending' } : null;
 }
 
+function sellerPayoutStatus(order: BuyerOrderDetail): string | null {
+  const paid = typeof order.amount === 'number' && order.amount > 0
+    && 'paid_at' in order && typeof order.paid_at === 'string' && Boolean(order.paid_at);
+  if (!paid) return null;
+  switch (order.status) {
+    case 'pending_delivery': return 'Pending delivery — released after delivery is confirmed (see Sales for payout details)';
+    case 'delivered': return 'Awaiting delivery confirmation — released after confirmation (see Sales for payout details)';
+    case 'completed': return 'Order completed — see Sales for payout transfer details';
+    case 'refunded': return 'Order refunded — see Sales for payout details';
+    case 'disputed': return 'Order disputed — see Sales for payout details';
+    case 'partially_refunded': return 'See Sales for adjusted payout details';
+    default: return null;
+  }
+}
+
+// sha256 is the value stored with the licence acceptance for this order. This
+// page does not recompute it from the text, so the line claims no check.
+export const RECORDED_AT_ACCEPTANCE = 'This is the document recorded for this order when the licence was accepted.';
+
 function DocumentSection({ document, title }: { document: RecordDocument; title: string }) {
   return (
     <section className="rounded-lg border border-gray-200 p-4">
       <h2 className="font-semibold text-gray-900">{title}</h2>
-      <p className="mt-2 break-all font-mono text-xs text-gray-600">SHA-256: {document.sha256}</p>
-      {document.text && <details className="mt-3"><summary className="cursor-pointer text-sm font-medium text-indigo-700">Read exact recorded text</summary><pre dir="auto" className="mt-3 max-h-96 overflow-auto whitespace-pre-wrap break-words [tab-size:4] text-xs leading-5 text-gray-800">{document.text}</pre></details>}
+      <p className="mt-2 text-sm text-gray-700">{RECORDED_AT_ACCEPTANCE}</p>
+      <TechnicalDetails className="mt-2" items={[{ label: 'SHA-256', value: document.sha256 }]} />
+      {document.text && <details open className="group/disclosure mt-3"><summary className="list-none [&::-webkit-details-marker]:hidden inline-flex min-h-9 cursor-pointer select-none items-center gap-2 rounded-md border border-indigo-200 bg-indigo-50/70 px-3 py-1.5 text-sm font-medium text-indigo-800 hover:bg-indigo-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3F51B5]"><DisclosureChevron /><span>Read exact recorded text</span></summary><pre dir="auto" className="mt-3 max-h-96 overflow-auto whitespace-pre-wrap break-words [tab-size:4] text-xs leading-5 text-gray-800">{document.text}</pre></details>}
     </section>
   );
 }
@@ -59,6 +91,7 @@ function LicenseRecordVisit({ id, party, backHref }: { id: string; party: 'buyer
   const [readAttempt, setReadAttempt] = useState(0);
   const [deliveryStatus, setDeliveryStatus] = useState('Loading…');
   const [paymentStatus, setPaymentStatus] = useState<PaymentStatus | null>(null);
+  const [payoutStatus, setPayoutStatus] = useState<string | null>(null);
   const [actionPending, setActionPending] = useState(false);
   const [actionError, setActionError] = useState<'pdf' | 'confirmation' | null>(null);
   const live = useRef(false);
@@ -82,6 +115,7 @@ function LicenseRecordVisit({ id, party, backHref }: { id: string; party: 'buyer
     setRecord(null);
     setDeliveryStatus('Loading…');
     setPaymentStatus(null);
+    setPayoutStatus(null);
     async function read() {
       let value: LicenseRecord;
       try {
@@ -100,6 +134,7 @@ function LicenseRecordVisit({ id, party, backHref }: { id: string; party: 'buyer
           if (isCurrent()) {
             setDeliveryStatus(getSellerStatusPresentation(order.status).label);
             setPaymentStatus(sellerPaymentStatus(order));
+            setPayoutStatus(sellerPayoutStatus(order));
           }
         } catch {
           if (isCurrent()) setDeliveryStatus('Status unavailable');
@@ -182,8 +217,8 @@ function LicenseRecordVisit({ id, party, backHref }: { id: string; party: 'buyer
       <dl className="grid gap-4 rounded-lg border border-gray-200 p-5 text-sm sm:grid-cols-2">
         <div><dt className="text-gray-500">Order</dt><dd className="mt-1 break-all font-mono text-gray-900">{record.order.number ?? record.order.id}</dd></div>
         <div><dt className="text-gray-500">Accepted</dt><dd className="mt-1 text-gray-900">{formatDate(record.signature.accepted_at)}</dd></div>
-        <div><dt className="text-gray-500">Buyer</dt><dd className="mt-1 text-gray-900">{partyLabel(record.buyer, party === 'buyer')}</dd></div>
-        <div><dt className="text-gray-500">Seller</dt><dd className="mt-1 text-gray-900">{partyLabel(record.seller, party === 'seller')}</dd></div>
+        <div><dt className="text-gray-500">Buyer</dt><dd className="mt-1 text-gray-900"><PartyValue value={record.buyer} isViewer={party === 'buyer'} /></dd></div>
+        <div><dt className="text-gray-500">Seller</dt><dd className="mt-1 text-gray-900"><PartyValue value={record.seller} isViewer={party === 'seller'} /></dd></div>
         <div className={party === 'seller' ? 'sm:col-span-2' : undefined}><dt className="text-gray-500">Signature</dt><dd className="mt-1 text-gray-900">{party === 'buyer' && 'typed_name' in record.signature ? (record.signature.typed_name ?? record.signature.principal_ref ?? record.signature.channel) : record.signature.channel}{party === 'buyer' && 'signer_title' in record.signature && record.signature.signer_title ? `, ${record.signature.signer_title}` : ''}</dd></div>
         <div><dt className="text-gray-500">Licence status</dt><dd className={`mt-1 font-semibold ${record.status === 'active' ? 'text-green-800' : 'text-red-800'}`}>{record.status === 'active' ? 'Active' : 'Terminated'}</dd></div>
         {party === 'seller' && <div><dt className="text-gray-500">Delivery status</dt><dd className="mt-1 font-semibold text-gray-900" aria-live="polite">{deliveryStatus}</dd></div>}
@@ -196,6 +231,7 @@ function LicenseRecordVisit({ id, party, backHref }: { id: string; party: 'buyer
             </dd>
           </div>
         )}
+        {party === 'seller' && payoutStatus && <div><dt className="text-gray-500">Payout status</dt><dd className="mt-1 font-semibold text-gray-900">{payoutStatus}</dd></div>}
       </dl>
       <p className="text-sm text-gray-700">{record.identity_notice}</p>
       {record.status === 'terminated' && (

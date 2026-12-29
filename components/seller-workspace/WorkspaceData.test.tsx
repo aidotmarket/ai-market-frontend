@@ -189,7 +189,8 @@ describe('Seller data browser', () => {
     render(<WorkspaceData enabled connections={[connection]} savedSource={savedSource} draftId={draftId} sampleFilesAvailable initialSampleIndices={[]} onSaveSampleSelection={saveSamples}/>);
     expect((await screen.findByText(/Tick up to 10 saved objects/)).textContent).toContain('64 MB');
     expect(screen.getByText(/Tick up to 10 saved objects/).textContent).toContain('256 MB');
-    fireEvent.click(screen.getByRole('checkbox',{name:/Offer one.csv.*free sample/}));
+    // The limits copy renders before the object list loads; the sample checkbox only exists once it has.
+    fireEvent.click(await screen.findByRole('checkbox',{name:/Offer one.csv.*free sample/}));
     const file=new File([new Uint8Array(1024)],'one.csv');
     fireEvent.change(screen.getByLabelText(/Upload sample one.csv/),{target:{files:[file]}});
     await waitFor(()=>expect(saveSamples).toHaveBeenCalledOnce());

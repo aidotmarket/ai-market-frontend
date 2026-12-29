@@ -2,29 +2,38 @@ import { webcrypto } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { describe, expect, it, vi } from 'vitest';
 import record11 from '@/tests/fixtures/s1735_license_record_1_1.json';
-import {LICENSE_HASHES} from '@/api/listingLicenses';
+import {LICENSE_HASHES, LICENSE_HASHES_1_0, LICENSE_HASHES_EVALUATION_ONLY} from '@/api/listingLicenses';
+import {AI_USE_MODE_EVALUATION_ONLY, covenantLicenseHash} from '@/lib/licenseStock';
+import {covenantText, riderEvaluationText, standardEvaluationText, standardTrainingClause as trueClause} from '@/tests/fixtures/i1-licence-vectors';
 import record from '@/tests/fixtures/s1735_license_record.json';
 import { fetchedBytesMatch, hashLicenseComponentBytes } from './ListingLicenseDisclosure';
 import {sha256} from '@/lib/customLicenseVerification';
 
-const trueClause = 'The Licensee may use the Data to train, fine-tune, test and evaluate artificial-intelligence and machine-learning systems, subject to every other restriction in this licence.';
 const falseClause = 'The Licensee must not use the Data to train, fine-tune, test or evaluate artificial-intelligence or machine-learning systems. This does not prohibit ordinary analysis that does not train, fine-tune, test or evaluate such a system.';
 
 describe('Gate 2 §3.2 frontend hash vectors', () => {
-  it('matches Standard true/false, rider permitted/not-permitted and covenant through the frontend hasher', async () => {
+  it('matches all nine legacy vectors and both approved evaluation-only pins through WebCrypto', async () => {
     vi.stubGlobal('crypto', webcrypto);
     try {
+      const evaluationParams = {ai_training: false, ai_use_mode: AI_USE_MODE_EVALUATION_ONLY};
       const vectors = [
-        [record.license.text, 'license', 'standard', '1.0', { ai_training: true }, 6557, '4b05dbcd0c186746d3deab6c68beaebba88610de8e85122efb4d527edb1263c6'],
-        [record.license.text.replace(trueClause, falseClause), 'license', 'standard', '1.0', { ai_training: false }, 6613, 'e83e03bb731fee832d108ef77689f7ff49e3409f88124b483b2ef34ca7ba3821'],
-        [readFileSync('tests/fixtures/s1735_rider_true.txt', 'utf8'), 'rider', 'ai-training', '1.0', { ai_training: true }, 438, 'f9785144dc4d48af6446512cbabd03431a35015d71b92260f4dcfab164084140'],
-        [readFileSync('tests/fixtures/s1735_rider_false.txt', 'utf8'), 'rider', 'ai-training', '1.0', { ai_training: false }, 317, '8878e2fb3327378e90a1d9206da9aa2b419255872cdfa6a883c0d2688f768416'],
-        [record.covenant.text, 'covenant', 'marketplace-listing', '1.0', {}, 1211, 'a91234b67bf7467a0c80f6e1caa47b563032e94751146901b796eaaf220431af'],
+        [record.license.text, 'license', 'standard', '1.0', {ai_training: true}, 6557, '4b05dbcd0c186746d3deab6c68beaebba88610de8e85122efb4d527edb1263c6', LICENSE_HASHES_1_0.standard.true],
+        [record.license.text.replace(trueClause, falseClause), 'license', 'standard', '1.0', {ai_training: false}, 6613, 'e83e03bb731fee832d108ef77689f7ff49e3409f88124b483b2ef34ca7ba3821', LICENSE_HASHES_1_0.standard.false],
+        [record11.license.text, 'license', 'standard', '1.1', {ai_training: true}, 7164, '881266a455d100e6b263ec121523001e5e53f6e3bf3bd97047e29ae39f8959fb', LICENSE_HASHES.standard.true],
+        [record11.license.text.replace(trueClause, falseClause), 'license', 'standard', '1.1', {ai_training: false}, 7220, '0bec503dac137e80fa405f47e9ecded8a424ca73f794f8eef54d01ff10d25317', LICENSE_HASHES.standard.false],
+        [readFileSync('tests/fixtures/s1735_rider_true.txt', 'utf8'), 'rider', 'ai-training', '1.0', {ai_training: true}, 438, 'f9785144dc4d48af6446512cbabd03431a35015d71b92260f4dcfab164084140', LICENSE_HASHES.rider.true],
+        [readFileSync('tests/fixtures/s1735_rider_false.txt', 'utf8'), 'rider', 'ai-training', '1.0', {ai_training: false}, 317, '8878e2fb3327378e90a1d9206da9aa2b419255872cdfa6a883c0d2688f768416', LICENSE_HASHES.rider.false],
+        [covenantText['1.0'], 'covenant', 'marketplace-listing', '1.0', {}, 1211, 'a91234b67bf7467a0c80f6e1caa47b563032e94751146901b796eaaf220431af', covenantLicenseHash('1.0')],
+        [covenantText['1.1'], 'covenant', 'marketplace-listing', '1.1', {}, 1483, '58eff1def7acb59db75920fe0da89a3f4f87bb12bd6765ec8eae231bbea118b5', covenantLicenseHash('1.1')],
+        [covenantText['1.2'], 'covenant', 'marketplace-listing', '1.2', {}, 1598, 'd34ea2144bb25e62ae04217fb7d4bdec72ec7b49d00521b7c0a7855c962de133', covenantLicenseHash('1.2')],
+        [standardEvaluationText, 'license', 'standard', '1.1', evaluationParams, 11877, 'c1a42cf26d6f46790b0c15328b359f9261604e759a9b79444a09ed17b907d579', LICENSE_HASHES_EVALUATION_ONLY.standard_1_1],
+        [riderEvaluationText, 'rider', 'ai-training', '1.0', evaluationParams, 5542, 'b05303d3eb8f50ade557e4c96aa1c37773d2515c9b3701f840a07c1e99cb6aaf', LICENSE_HASHES_EVALUATION_ONLY.rider_1_0],
       ] as const;
-      for (const [text, kind, code, version, params, length, digest] of vectors) {
+      for (const [text, kind, code, version, params, length, digest, pin] of vectors) {
         const bytes = new TextEncoder().encode(text);
         expect(bytes.length).toBe(length);
-        expect(await hashLicenseComponentBytes(bytes, { kind, code, version, params })).toBe(digest);
+        expect(pin).toBe(digest);
+        expect(await hashLicenseComponentBytes(bytes, {kind, code, version, params})).toBe(digest);
       }
     } finally { vi.unstubAllGlobals(); }
   });

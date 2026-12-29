@@ -17,7 +17,7 @@ import { useAuthStore } from '@/store/auth';
 import { setupRestriction, providerSecurityMessage } from '@/lib/two-factor-policy';
 import { useToast } from '@/components/Toast';
 import { RespondSettingsDeparture } from './RespondSetupReturn';
-import { CAPABILITIES_CHANGED_EVENT, SELLER_SETUP_STEPS } from '@/lib/seller-setup-steps';
+import { CAPABILITIES_CHANGED_EVENT, SELLER_SETUP_STEPS, sellerSetupStepLabel } from '@/lib/seller-setup-steps';
 export { SELLER_SETUP_STEPS } from '@/lib/seller-setup-steps';
 
 export function notifyCapabilitiesChanged() {
@@ -153,8 +153,7 @@ export default function SellerSetupProgressBar() {
           {SELLER_SETUP_STEPS.map((step) => {
             const done = !missingSteps.has(step.id);
             const isNext = nextStep === step.id;
-            const providerManaged = step.id === 'totp_enabled' && !user?.totp_enabled && user?.two_factor_setup_reason === 'two_factor_managed_by_provider';
-            const label = providerManaged ? 'Provider sign-in' : step.id === 'stripe_payouts_live' && stripeChecking ? 'Checking payouts...' : step.label;
+            const label = step.id === 'stripe_payouts_live' && stripeChecking ? 'Checking payouts...' : sellerSetupStepLabel(step, done, user);
 
             return (
               <button

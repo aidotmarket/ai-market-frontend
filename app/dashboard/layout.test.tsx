@@ -1067,6 +1067,14 @@ describe('DashboardLayout canonical capability ownership', () => {
         ({ trigger, initial, result }))))
   )('preserves local publish state during $trigger ($initial → $result), then applies the owned result', async ({ trigger, initial, result }) => {
     let mounts = 0;
+    // The capability read resolves outside act(), so the input can be in the DOM before React
+    // runs its passive mount effect. Wait for the effect, then flush once more so an extra
+    // remount would still be counted.
+    const expectMountsSettledAt = async (count: number) => {
+      await waitFor(() => expect(mounts).toBe(count));
+      await act(async () => {});
+      expect(mounts).toBe(count);
+    };
     function PublicationStep() {
       const [draft, setDraft] = useState('');
       useEffect(() => { mounts += 1; }, []);
@@ -1079,8 +1087,8 @@ describe('DashboardLayout canonical capability ownership', () => {
     try {
       render(<DashboardLayout><PublicationStep /></DashboardLayout>);
       const input = await screen.findByRole('textbox', { name: 'Unsaved publication' });
+      await expectMountsSettledAt(1);
       fireEvent.change(input, { target: { value: 'publish step: unsaved title' } });
-      expect(mounts).toBe(1);
       act(() => revalidate(trigger));
       expect(screen.getByRole('textbox', { name: 'Unsaved publication' })).toBe(input);
       expect((input as HTMLInputElement).value).toBe('publish step: unsaved title');
@@ -1104,9 +1112,11 @@ describe('DashboardLayout canonical capability ownership', () => {
           expect(capabilitiesApi.getCapabilities).toHaveBeenCalledTimes(2);
           capabilitiesApi.getCapabilities.mockResolvedValueOnce(capability('provisioning'));
           fireEvent.click(screen.getByRole('button', { name: 'Retry seller access' }));
-          await screen.findByRole('textbox');
+          const remounted = await screen.findByRole('textbox', { name: 'Unsaved publication' });
+          expect(remounted).not.toBe(input);
+          expect((remounted as HTMLInputElement).value).toBe('');
+          await expectMountsSettledAt(2);
           expect(capabilitiesApi.getCapabilities).toHaveBeenCalledTimes(3);
-          expect(mounts).toBe(2);
           return;
         }
         expect(navigation.replace).toHaveBeenCalledExactlyOnceWith(result === 'not_requested' ? '/dashboard' : '/dashboard/inquiries');

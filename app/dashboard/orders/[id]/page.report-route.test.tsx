@@ -28,19 +28,19 @@ beforeEach(() => {
     amount: 25, status: 'pending_fulfillment', created_at: '2026-11-07', updated_at: '2026-11-07', access_expired: false });
 });
 afterEach(cleanup);
-it.each([canonical, canonical.toUpperCase(), canonical.replaceAll('-', ''), canonical + '/'])('actual page button and issue_report recovery use real provider on %s', async spelling => {
+it.each([canonical, canonical.toUpperCase(), canonical.replaceAll('-', ''), canonical + '/'])('the page shows the plain report form, and issue_report recovery uses the real provider on %s', async spelling => {
   route.segment = spelling.replace(/\/$/, ''); route.path = '/dashboard/orders/' + spelling;
   const view = render(tree());
-  fireEvent.click(await screen.findByRole('button', { name: 'Report Issue' }));
-  await waitFor(() => expect(ports.open).toHaveBeenCalledTimes(1));
-  expect(ports.open.mock.calls[0][0]).toBe(canonical); const visit = context.reportSession!;
+  expect(await screen.findByRole('region', { name: 'Report a problem' })).toBeTruthy();
+  expect(screen.queryByRole('button', { name: 'Report Issue' })).toBeNull();
+  expect(ports.open).not.toHaveBeenCalled(); expect(context.reportSession).toBeFalsy();
+  route.recovery = 'proposal-one'; view.rerender(tree());
+  await waitFor(() => expect(ports.recover).toHaveBeenCalledWith(canonical, 'proposal-one'));
+  const visit = context.reportSession!;
   expect(visit.current()).toBe(true);
   route.segment = canonical.toUpperCase(); route.path = '/dashboard/orders/' + route.segment + '/'; view.rerender(tree());
   expect(context.reportSession).toBe(visit); expect(visit.current()).toBe(true);
-  await act(async () => context.leaveReportIssue());
-  route.recovery = 'proposal-one'; view.rerender(tree());
-  await waitFor(() => expect(ports.recover).toHaveBeenCalledWith(canonical, 'proposal-one'));
-  expect(context.reportSession?.current()).toBe(true); expect(ports.open).toHaveBeenCalledTimes(1);
+  expect(ports.open).not.toHaveBeenCalled();
   expect(ports.order.mock.calls.every(args => args[0] === canonical)).toBe(true);
 });
 it('the mounted failed order read opens an ordinary review draft with the captured operation; delivery complaints stay unchanged', async () => {

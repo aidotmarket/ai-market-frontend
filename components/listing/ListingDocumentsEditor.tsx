@@ -1,8 +1,11 @@
 'use client';
 
 import axios from 'axios';
-import {customerRefusal} from '@/lib/customerMessages';
+import {customerLoadError, customerRefusal} from '@/lib/customerMessages';
+import {SELLER_SETUP_STEPS, SELLER_SETUP_STEP_ACTIONS} from '@/lib/seller-setup-steps';
+import type {CapabilityStep} from '@/api/capabilities';
 import {useEffect, useId, useRef, useState, useSyncExternalStore} from 'react';
+import TechnicalDetails from '@/components/TechnicalDetails';
 import BackendListingHtml from '@/components/BackendListingHtml';
 import {discardDocumentDraft, publishDocument, readListingDocuments, saveDocumentDraft, withdrawDocument} from '@/api/listingDocuments';
 import {hashDataSheet} from '@/lib/listingDocumentPdf';
@@ -14,9 +17,23 @@ const DOCUMENT_LIMIT = 50_000;
 const buttonClass = 'rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm font-medium disabled:opacity-50';
 const fieldClass = 'mt-1 block w-full rounded-lg border border-gray-300 px-3 py-2 text-sm';
 const genericError = 'Documents could not be updated. Reload their current state and try again.';
+const loadError = customerLoadError('documents');
 const unavailable = 'Data sheets become available when public business names are switched on. Your listing must show a valid public business name.';
 
-function errorMessage(error: unknown): string {
+// The seller document routes answer 403 capability_required with the missing
+// seller setup steps until setup is finished. Reloading cannot help then.
+// With reason durable_signal_unavailable the payout status is only unknown, so
+// the general loading error with Reload is shown instead of setup steps.
+function missingSellerSetup(error: unknown): CapabilityStep[] {
+  if (!axios.isAxiosError(error) || error.response?.status !== 403) return [];
+  const detail = (error.response.data as {detail?: unknown} | undefined)?.detail as Record<string, unknown> | null | undefined;
+  if (!detail || typeof detail !== 'object' || detail.error !== 'capability_required' || detail.capability !== 'seller') return [];
+  if (detail.reason === 'durable_signal_unavailable') return [];
+  const missing = Array.isArray(detail.missing_steps) ? detail.missing_steps : [];
+  return SELLER_SETUP_STEPS.map(step => step.id).filter(id => missing.includes(id));
+}
+
+function errorMessage(error: unknown, fallback = genericError): string {
   return customerRefusal(error, {
     'Document is too complex to render safely. Simplify Markdown, especially large tables, deeply nested blocks, repeated unmatched markup, very long paragraphs or a very large number of lines, or split it into smaller sections.': 'This document is too complex to preview. Simplify its formatting and try again.',
     'Remove contact details and off-platform payment instructions.': 'Remove contact details and payment instructions from your document, then save it again.',
@@ -28,7 +45,7 @@ function errorMessage(error: unknown): string {
     DATA_SHEET_INVALID_URL: 'Use a stable, public, non-expiring https address for the PDF, without contact details or a fragment.',
     DATA_SHEET_INVALID_FILENAME: 'Choose a PDF with a simple filename without contact details.',
     DOCUMENT_KIND_CONTENT_MISMATCH: 'Use text for technical documentation or a PDF for a data sheet, then save again.',
-  }, genericError);
+  }, fallback);
 }
 
 export default function ListingDocumentsEditor({listingId}: {listingId?: string | null}) {
@@ -47,6 +64,7 @@ type Run = (action: Action, preview?: boolean) => Promise<void>;
 function DocumentsSession({listingId}: {listingId: string}) {
   const [state, setState] = useState<SellerDocuments | null>(null);
   const [error, setError] = useState('');
+  const [setup, setSetup] = useState<CapabilityStep[]>([]);
   const [busy, setBusy] = useState(false);
   const [retry, setRetry] = useState(0);
   const [invalidated, setInvalidated] = useState<Partial<Record<DocumentKind, boolean>>>({});
@@ -60,7 +78,10 @@ function DocumentsSession({listingId}: {listingId: string}) {
     readListingDocuments(listingId, request.signal).then(value => {
       if (!request.signal.aborted) {setState(value); setInvalidated({});}
     }).catch(error => {
-      if (!request.signal.aborted) setError(errorMessage(error));
+      if (request.signal.aborted) return;
+      const missing = missingSellerSetup(error);
+      if (missing.length) setSetup(missing);
+      else setError(errorMessage(error, loadError));
     }).finally(() => {if (!request.signal.aborted) setBusy(false);});
     return () => request.abort();
   }, [listingId, retry]);
@@ -99,6 +120,13 @@ function DocumentsSession({listingId}: {listingId: string}) {
       if (!signal.aborted) setBusy(false);
     }
   };
+
+  if (setup.length) return <div role="status" className="space-y-2 text-sm text-gray-700">
+    <p>Documents unlock after seller setup is complete. Then you can add documents to this listing.</p>
+    <ul className="space-y-1">
+      {setup.map(step => <li key={step}><a href={SELLER_SETUP_STEP_ACTIONS[step].href} className="font-semibold text-indigo-700 underline">{SELLER_SETUP_STEP_ACTIONS[step].label}</a></li>)}
+    </ul>
+  </div>;
 
   return <>
     {error && <p role="alert" className="text-sm text-red-800">{error} <button type="button" disabled={busy} onClick={() => {setError(''); setPreview({}); setRetry(value => value + 1);}} className="underline">Reload documents</button></p>}
@@ -171,10 +199,10 @@ function DocumentEditor({kind, state, listingId, available, busy, run, previewed
             }
           }}/>
         </label>
-        <p className="text-xs text-gray-500">The file stays in your browser. We check its PDF header, size (up to 10 MB) and SHA-256; we never upload it.</p>
+        <p className="text-xs text-gray-500">The file stays in your browser and we never upload it. We check that it is a PDF of up to 10 MB and record a reference buyers can use to check their copy.</p>
         {hashing && <p role="status">Checking PDF locally…</p>}
         {fileError && <p role="alert" className="text-sm text-red-800">{fileError}</p>}
-        {pdf && <div className="break-words text-xs text-gray-600"><p>{pdf.pdf_filename} · {pdf.pdf_size_bytes.toLocaleString()} bytes</p><p>SHA-256: {pdf.pdf_sha256}</p></div>}
+        {pdf && <div className="break-words text-xs text-gray-600"><p>{pdf.pdf_filename} · {pdf.pdf_size_bytes.toLocaleString()} bytes</p><TechnicalDetails items={[{label: 'SHA-256 of the chosen file', value: pdf.pdf_sha256}]}/></div>}
         <label htmlFor={`${uid}-url`} className="block text-sm font-medium">Public PDF address
           <input id={`${uid}-url`} type="url" className={fieldClass} aria-describedby={`${uid}-url-help`} value={url} onChange={event => {setUrl(event.target.value); invalidatePreview();}}/>
         </label>
@@ -188,7 +216,7 @@ function DocumentEditor({kind, state, listingId, available, busy, run, previewed
     {previewed && state.draft && available && <div aria-label={`${label} publication preview`} className="space-y-3 rounded-lg border border-indigo-200 p-4">
       <h4 className="font-semibold">{state.draft.title}</h4>
       {technical ? <BackendListingHtml description={state.draft.body_markdown ?? ''} descriptionHtml={state.draft.body_html}/> :
-        <div className="break-words text-sm"><p>{state.draft.pdf_filename} · {state.draft.pdf_size_bytes?.toLocaleString()} bytes</p><p>SHA-256: {state.draft.pdf_sha256}</p><p>{state.draft.pdf_url}</p><p>Hosted by the seller, not ai.market.</p></div>}
+        <div className="break-words text-sm"><p>{state.draft.pdf_filename} · {state.draft.pdf_size_bytes?.toLocaleString()} bytes</p><details><summary className="cursor-pointer font-medium">Check this file</summary><p className="mt-2 break-all">SHA-256: {state.draft.pdf_sha256}</p></details><p>{state.draft.pdf_url}</p><p>Hosted by the seller, not ai.market.</p></div>}
       <button type="button" disabled={disabled || (technical && !state.draft.body_markdown?.trim())} className={buttonClass} onClick={() => void run(signal => publishDocument(listingId, kind, state.draft!.revision, state.draft!.render_hash, signal))}>Publish {technical ? 'technical document' : 'data sheet'}</button>
     </div>}
     <div className="flex flex-wrap gap-2">

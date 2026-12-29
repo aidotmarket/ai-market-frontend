@@ -324,3 +324,37 @@ it('retries a failed conflict refresh without accepting until fresh acknowledgem
   expect(legal.acceptTerms).toHaveBeenLastCalledWith(expect.objectContaining({ terms_version: '1.2', terms_hash_sha256: 'hash-1.2', ack_box1: true, ack_box2: true, ack_box3: true, authority_ack: true }));
   expect(onAccepted).toHaveBeenCalledTimes(1);
 });
+
+const ADMINISTRATOR_HINT = "If you can't sign for your company, ask your account administrator to open this page.";
+
+it('tells a company signer who cannot bind the business to ask their account administrator', async () => {
+  legal.getCurrentTerms.mockResolvedValue({ terms_version: '1.1', terms_hash_sha256: 'hash-1.1' });
+  render(<TermsAcceptanceForm context={{ scope: 'organization', party_id: 'seller-1', org_id: 'org-1' }} acceptanceContext="seller" />);
+  expect(await screen.findByLabelText('I am authorized to bind this business')).toBeTruthy();
+  expect(screen.getByText(ADMINISTRATOR_HINT)).toBeTruthy();
+});
+
+it('keeps the administrator hint off individual forms, even where the authority box is shown', async () => {
+  legal.getCurrentTerms.mockResolvedValue({ terms_version: '1.1', terms_hash_sha256: 'hash-1.1' });
+  render(<TermsAcceptanceForm context={{ scope: 'individual', party_id: 'seller-1' }} />);
+  expect(await screen.findByLabelText('I am authorized to bind this business')).toBeTruthy();
+  expect(screen.queryByText(ADMINISTRATOR_HINT)).toBeNull();
+});
+
+it('shows the administrator hint with the company authority box while the terms load', async () => {
+  legal.getCurrentTerms.mockReturnValue(new Promise(() => {}));
+  render(<TermsAcceptanceForm context={{ scope: 'organization', party_id: 'seller-1' }} />);
+  expect(screen.getByRole('button', { name: 'Accept and sign' })).toBeTruthy();
+  expect(screen.getByLabelText('I am authorized to bind this business')).toBeTruthy();
+  expect(screen.getByText(ADMINISTRATOR_HINT)).toBeTruthy();
+});
+
+it('does not show the administrator hint on the international payout addendum', async () => {
+  legal.getCurrentTerms.mockResolvedValue({
+    terms_version: 'held-1', terms_hash_sha256: 'hash-held', text_url: '/api/v1/legal/terms/document?document_kind=held_seller',
+    checkbox_snapshot: { ack_box1: 'Box one', ack_box2: 'Box two', ack_box3: 'Box three' },
+  });
+  render(<TermsAcceptanceForm context={{ scope: 'organization', party_id: 'seller-1', org_id: 'org-1' }} acceptanceContext="seller" documentKind="held_seller" />);
+  expect(await screen.findByLabelText('I am authorized to bind this business')).toBeTruthy();
+  expect(screen.queryByText(ADMINISTRATOR_HINT)).toBeNull();
+});

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { InternalAxiosRequestConfig } from 'axios';
 import { api } from '@/api/client';
 import { useAuthStore } from '@/store/auth';
@@ -14,20 +14,23 @@ import OAuthCallbackPage from './oauth/[provider]/callback/page';
 import VerifyEmailPage from './verify-email/page';
 import VerifyMagicLinkPage from './verify/page';
 
-const navigation = vi.hoisted(() => ({ replace: vi.fn(), push: vi.fn(), params: new URLSearchParams() }));
+const navigation = vi.hoisted(() => ({ replace: vi.fn(), push: vi.fn(), params: new URLSearchParams(), provider: 'google' }));
 vi.mock('next/navigation', () => ({
   useSearchParams: () => navigation.params,
   useRouter: () => navigation,
   usePathname: () => location.pathname,
-  useParams: () => ({ provider: 'google' }),
+  useParams: () => ({ provider: navigation.provider }),
 }));
 vi.mock('@/components/Toast', () => ({ useToast: () => ({ toast: vi.fn() }) }));
 vi.mock('@/components/legal/VersionedTermsCopy', () => ({ default: () => null }));
 
 const form = '/requests/new';
 const signIn = '/login?redirect=%2Frequests%2Fnew';
-const register = '/register?redirect=%2Frequests%2Fnew';
 const text = '<img src=x> PRIVATE-PREFILL-MARKER %2F';
+// The return carries the search text only as the #q= fragment of the request form.
+const prefilled = requestPrefillHref(text);
+const prefillSignIn = `/login?redirect=${encodeURIComponent(prefilled)}`;
+const prefillRegister = `/register?redirect=${encodeURIComponent(prefilled)}`;
 const account: User = {
   id: 'buyer',
   email: 'buyer@example.test',
@@ -65,7 +68,7 @@ function startFromSearch() {
   expect(window.location.pathname + window.location.hash).toBe(form);
   act(() => useAuthStore.setState({ hydrated: true, isLoading: false }));
 
-  expect(screen.getByText('After signing in, you can paste or retype what you were looking for.')).toBeTruthy();
+  expect(screen.getByText("After you sign in, we'll start your draft with what you searched for:")).toBeTruthy();
   expect(screen.getByText(text)).toBeTruthy();
   expect(view.container.querySelector('img')).toBeNull();
   expect(navigation.replace).not.toHaveBeenCalled();
@@ -89,66 +92,81 @@ function submitPassword() {
   fireEvent.click(screen.getByRole('button', { name: 'Log in' }));
 }
 
-async function expectBlankRequest() {
-  await waitFor(() => expect(navigation.replace).toHaveBeenCalledWith(form));
+async function expectRequest(target: string, description: string) {
+  await waitFor(() => expect(navigation.replace).toHaveBeenCalledWith(target));
   mount(navigation.replace.mock.lastCall![0], <NewDataRequestPage />);
-  expect(await screen.findByLabelText('Description')).toHaveProperty('value', '');
+  expect(await screen.findByLabelText('Description')).toHaveProperty('value', description);
+  expect(window.location.hash).toBe('');
   expect(sessionStorage.getItem('request_prefill')).toBeNull();
   expect(Object.values(sessionStorage).join('')).not.toContain('PRIVATE-PREFILL-MARKER');
   expect(Object.values(localStorage).join('')).not.toContain('PRIVATE-PREFILL-MARKER');
   expect(document.cookie).not.toContain('PRIVATE-PREFILL-MARKER');
 }
 
+const expectPrefilledRequest = () => expectRequest(prefilled, text);
+const expectBlankRequest = () => expectRequest(form, '');
+
+let challengeLogin = false;
+const fixtureAdapter = async (config: InternalAxiosRequestConfig) => {
+  requests.push(config);
+  let data: unknown;
+  switch (config.url?.split('?')[0]) {
+    case '/auth/register': data = account; break;
+    case '/auth/verify-email': data = { message: 'Your email is verified.' }; break;
+    case '/auth/magic-link/request': data = { message: 'Magic link requested' }; break;
+    case '/auth/oauth/google/authorize':
+    case '/auth/oauth/github/authorize':
+      data = { nonce: 'browser-nonce', authorization_url: '#provider-redirect' }; break;
+    case '/auth/login':
+    case '/auth/magic-link/verify':
+    case '/auth/oauth/google/callback':
+    case '/auth/oauth/github/callback':
+      data = challengeLogin ? { requires_2fa: true, pre_auth_token: 'fixture-pre-auth', expires_in: 300 }
+        : { access_token: 'fixture-token', token_type: 'bearer' }; break;
+    case '/auth/2fa/verify': data = { access_token: 'fixture-token', token_type: 'bearer' }; break;
+    case '/auth/me': data = account; break;
+    case '/connector-oauth/status': data = { enabled: false }; break;
+    default: throw new Error('Unexpected request ' + config.url);
+  }
+  return { data, status: 200, statusText: 'OK', headers: {}, config };
+};
+
 beforeEach(() => {
   sessionStorage.clear();
   localStorage.clear();
   requests.length = 0;
+  challengeLogin = false;
+  navigation.provider = 'google';
   resetAuth();
-  api.defaults.adapter = async (config) => {
-    requests.push(config);
-    let data: unknown;
-    switch (config.url?.split('?')[0]) {
-      case '/auth/register': data = account; break;
-      case '/auth/verify-email': data = { message: 'Your email is verified.' }; break;
-      case '/auth/magic-link/request': data = { message: 'Magic link requested' }; break;
-      case '/auth/oauth/google/authorize':
-        data = { nonce: 'browser-nonce', authorization_url: '#provider-redirect' }; break;
-      case '/auth/login':
-      case '/auth/magic-link/verify':
-      case '/auth/oauth/google/callback':
-        data = { access_token: 'fixture-token', token_type: 'bearer' }; break;
-      case '/auth/me': data = account; break;
-      case '/connector-oauth/status': data = { enabled: false }; break;
-      default: throw new Error('Unexpected request ' + config.url);
-    }
-    return { data, status: 200, statusText: 'OK', headers: {}, config };
-  };
+  api.defaults.adapter = fixtureAdapter;
 });
 
 afterEach(() => {
   cleanup();
+  vi.unstubAllEnvs();
   api.defaults.adapter = originalAdapter;
   for (const { url, headers, data, params } of requests) {
     expect(JSON.stringify({ url, headers, data, params })).not.toContain('PRIVATE-PREFILL-MARKER');
   }
 });
 
-it('shows a guest the search text and returns to a blank request after password sign-in', async () => {
+it('shows a guest the search text and returns it to the draft after password sign-in', async () => {
   const { loginHref } = startFromSearch();
-  expect(loginHref).toBe(signIn);
+  expect(loginHref).toBe(prefillSignIn);
+  expect(new URL(loginHref, 'https://ai.market').searchParams.get('redirect')).toBe(prefilled);
   mount(loginHref, <LoginForm />);
   submitPassword();
-  await expectBlankRequest();
+  await expectPrefilledRequest();
 });
 
-it('returns to a blank request after OAuth sign-in using the existing return slot', async () => {
+it('returns the search text to the draft after OAuth sign-in using the existing return slot', async () => {
   const { loginHref } = startFromSearch();
   mount(loginHref, <LoginForm />);
   fireEvent.click(screen.getByRole('button', { name: 'Continue with Google' }));
   await waitFor(() => expect(window.location.hash).toBe('#provider-redirect'));
-  expect(JSON.parse(sessionStorage.getItem('request_auth_return')!).path).toBe(form);
+  expect(JSON.parse(sessionStorage.getItem('request_auth_return')!).path).toBe(prefilled);
   mount('/auth/oauth/google/callback?code=provider-code&state=provider-state', <OAuthCallbackPage />);
-  await expectBlankRequest();
+  await expectPrefilledRequest();
   expect(sessionStorage.getItem('request_auth_return')).toBeNull();
   expect(requests.find(({ url }) => url === '/auth/oauth/google/callback')?.data).toBe(JSON.stringify({
     code: 'provider-code', state: 'provider-state', nonce: 'browser-nonce',
@@ -156,17 +174,17 @@ it('returns to a blank request after OAuth sign-in using the existing return slo
 });
 
 it.each(['registration confirmation', 'email verification'])(
-  'returns to a blank request after signing in from the %s page',
+  'returns to the request form after signing in from the %s page',
   async (source) => {
     const { registerHref } = startFromSearch();
-    expect(registerHref).toBe(register);
+    expect(registerHref).toBe(prefillRegister);
     mount(registerHref, <RegisterForm />);
     credentials();
     fireEvent.change(screen.getByLabelText('Confirm password'), { target: { value: 'password123' } });
     fireEvent.click(screen.getByRole('button', { name: 'Create account' }));
     const confirmation = await screen.findByText(/We sent a verification link/);
     const confirmationHref = confirmation.querySelector('a')?.getAttribute('href');
-    expect(confirmationHref).toBe(signIn);
+    expect(confirmationHref).toBe(prefillSignIn);
 
     let loginHref = confirmationHref;
     if (source === 'email verification') {
@@ -178,15 +196,16 @@ it.each(['registration confirmation', 'email verification'])(
       expect(sessionStorage.length).toBe(0);
       expect(localStorage.length).toBe(0);
       loginHref = requestSignIn.getAttribute('href');
+      // The verification link opens without the guest's tab, so it has no search text to return.
+      expect(loginHref).toBe(signIn);
     }
-    expect(loginHref).toBe(signIn);
     mount(loginHref!, <LoginForm />);
     submitPassword();
-    await expectBlankRequest();
+    await (source === 'email verification' ? expectBlankRequest() : expectPrefilledRequest());
   },
 );
 
-it.each([false, true])('returns to a blank request by magic link with prior return slot = %s', async (hasPriorReturn) => {
+it.each([false, true])('returns the search text to the draft by magic link with prior return slot = %s', async (hasPriorReturn) => {
   const { loginHref } = startFromSearch();
   if (hasPriorReturn) saveRequestAuthReturn('email', '/requests/ordinary');
   mount(loginHref, <LoginForm />);
@@ -194,10 +213,161 @@ it.each([false, true])('returns to a blank request by magic link with prior retu
   fireEvent.change(screen.getByLabelText('Email'), { target: { value: account.email } });
   fireEvent.click(screen.getByRole('button', { name: 'Send email link' }));
   await screen.findByText(/Email link requested for/);
-  expect(JSON.parse(localStorage.getItem('request_auth_return')!).path).toBe(form);
+  expect(JSON.parse(localStorage.getItem('request_auth_return')!).path).toBe(prefilled);
 
   sessionStorage.clear(); // The email link can open in a fresh tab.
   mount('/auth/verify?token=magic-token', <VerifyMagicLinkPage />);
-  await expectBlankRequest();
+  await expectPrefilledRequest();
   expect(localStorage.getItem('request_auth_return')).toBeNull();
+});
+
+describe('opt-in listing-local login continuation', () => {
+  const listing = '/listings/retail-sales';
+  const listingLogin = `/login?redirect=${encodeURIComponent(listing)}&continuation=listing`;
+  const KEY = 'request_auth_return';
+  let fresh: {
+    LoginForm: typeof LoginForm; OAuthCallbackPage: typeof OAuthCallbackPage;
+    VerifyMagicLinkPage: typeof VerifyMagicLinkPage; useAuthStore: typeof useAuthStore;
+  };
+
+  // A successful provider start locks its module until the document unloads, so load fresh modules per case.
+  beforeEach(async () => {
+    vi.resetModules();
+    const client = await import('@/api/client');
+    client.api.defaults.adapter = fixtureAdapter;
+    fresh = {
+      LoginForm: (await import('@/app/login/LoginForm')).default,
+      OAuthCallbackPage: (await import('./oauth/[provider]/callback/page')).default,
+      VerifyMagicLinkPage: (await import('./verify/page')).default,
+      useAuthStore: (await import('@/store/auth')).useAuthStore,
+    };
+    fresh.useAuthStore.setState({
+      user: null, token: null, isAuthenticated: false, hydrated: true, isLoading: false, pendingTwoFactor: null,
+    });
+    vi.stubEnv('NEXT_PUBLIC_ENTERPRISE_SETTLEMENT_REQUESTS_ENABLED', 'true');
+  });
+
+  async function completeTwoFactor() {
+    fireEvent.change(await screen.findByLabelText('Verification code'), { target: { value: '123456' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Verify and continue' }));
+  }
+
+  async function startProvider(provider: 'google' | 'github', loginHref = listingLogin) {
+    mount(loginHref, <fresh.LoginForm />);
+    fireEvent.click(screen.getByRole('button', { name: provider === 'google' ? 'Continue with Google' : 'Continue with GitHub' }));
+    await waitFor(() => expect(window.location.hash).toBe('#provider-redirect'));
+  }
+
+  async function finishProvider(provider: 'google' | 'github', twoFactor: boolean) {
+    challengeLogin = twoFactor;
+    navigation.provider = provider;
+    mount(`/auth/oauth/${provider}/callback?code=provider-code&state=provider-state`, <fresh.OAuthCallbackPage />);
+    if (twoFactor) await completeTwoFactor();
+  }
+
+  async function requestEmailLink(loginHref = listingLogin) {
+    mount(loginHref, <fresh.LoginForm />);
+    fireEvent.click(screen.getByRole('button', { name: 'Use an email link' }));
+    fireEvent.change(screen.getByLabelText('Email'), { target: { value: account.email } });
+    fireEvent.click(screen.getByRole('button', { name: 'Send email link' }));
+    await screen.findByText(/Email link requested for/);
+  }
+
+  async function finishEmail(twoFactor: boolean) {
+    challengeLogin = twoFactor;
+    sessionStorage.clear(); // The email link can open in a fresh tab.
+    mount('/auth/verify?token=magic-token', <fresh.VerifyMagicLinkPage />);
+    if (twoFactor) await completeTwoFactor();
+  }
+
+  function expectOnlyAuthRequests() {
+    // No listing, order or settlement request is issued: the continuation only navigates.
+    for (const { url } of requests) expect(url).toMatch(/^\/(auth|connector-oauth)\//);
+  }
+
+  it.each([['google', false], ['google', true], ['github', false], ['github', true]] as const)(
+    'returns to the listing after %s OAuth with callback 2FA = %s, consumed once',
+    async (provider, twoFactor) => {
+      await startProvider(provider);
+      const saved = JSON.parse(sessionStorage.getItem(KEY)!);
+      expect(Object.keys(saved).sort()).toEqual(['deadline', 'path', 'scope']);
+      expect(saved).toMatchObject({ path: listing, scope: 'listing' });
+      expect(localStorage.getItem(KEY)).toBeNull();
+
+      await finishProvider(provider, twoFactor);
+      await waitFor(() => expect(navigation.replace).toHaveBeenCalledWith(listing));
+      expect(navigation.replace).toHaveBeenCalledTimes(1);
+      expect(sessionStorage.getItem(KEY)).toBeNull();
+      expect(requests.some(({ url }) => url === `/auth/oauth/${provider}/callback`)).toBe(true);
+      expect(requests.some(({ url }) => url === '/auth/2fa/verify')).toBe(twoFactor);
+      expectOnlyAuthRequests();
+    },
+  );
+
+  it.each([false, true])('returns to the listing from an email link in a new tab with 2FA = %s', async (twoFactor) => {
+    await requestEmailLink();
+    const saved = JSON.parse(localStorage.getItem(KEY)!);
+    expect(Object.keys(saved).sort()).toEqual(['deadline', 'path', 'scope']);
+    expect(saved).toMatchObject({ path: listing, scope: 'listing' });
+    expect(JSON.stringify(saved)).not.toContain(account.email);
+
+    await finishEmail(twoFactor);
+    await waitFor(() => expect(navigation.replace).toHaveBeenCalledWith(listing));
+    expect(navigation.replace).toHaveBeenCalledTimes(1);
+    expect(localStorage.getItem(KEY)).toBeNull();
+    expectOnlyAuthRequests();
+  });
+
+  it('keeps the existing password listing return without writing the continuation slot', async () => {
+    mount(listingLogin, <fresh.LoginForm />);
+    submitPassword();
+    await waitFor(() => expect(navigation.replace).toHaveBeenCalledWith(listing));
+    expect(sessionStorage.getItem(KEY)).toBeNull();
+    expect(localStorage.getItem(KEY)).toBeNull();
+  });
+
+  it.each(['false', 'TRUE', '1', ''])('uses the existing fallback when the flag is %j', async (flag) => {
+    vi.stubEnv('NEXT_PUBLIC_ENTERPRISE_SETTLEMENT_REQUESTS_ENABLED', flag);
+    await startProvider('github');
+    expect(sessionStorage.getItem(KEY)).toBeNull();
+    await finishProvider('github', false);
+    await waitFor(() => expect(navigation.replace).toHaveBeenCalledWith('/listings'));
+
+    fresh.useAuthStore.setState({ user: null, token: null, isAuthenticated: false, pendingTwoFactor: null });
+    await requestEmailLink();
+    expect(localStorage.getItem(KEY)).toBeNull();
+    await finishEmail(true);
+    await waitFor(() => expect(navigation.replace).toHaveBeenCalledWith('/listings'));
+  });
+
+  it('drops a saved listing continuation if the flag is off when it is consumed', async () => {
+    await requestEmailLink();
+    vi.stubEnv('NEXT_PUBLIC_ENTERPRISE_SETTLEMENT_REQUESTS_ENABLED', 'false');
+    await finishEmail(false);
+    await waitFor(() => expect(navigation.replace).toHaveBeenCalledWith('/listings'));
+    expect(localStorage.getItem(KEY)).toBeNull();
+  });
+
+  it.each([
+    `/login?redirect=${encodeURIComponent(listing)}`,
+    `/login?redirect=${encodeURIComponent(listing)}&continuation=Listing`,
+    `/login?redirect=${encodeURIComponent(`${listing}?tab=pricing`)}&continuation=listing`,
+    `/login?redirect=${encodeURIComponent(`${listing}#buy`)}&continuation=listing`,
+    `/login?redirect=${encodeURIComponent('/listings/retail%2Fsales')}&continuation=listing`,
+    `/login?redirect=${encodeURIComponent('/listings/retail-sales/files')}&continuation=listing`,
+    `/login?redirect=${encodeURIComponent('https://evil.test/listings/retail-sales')}&continuation=listing`,
+    `/login?redirect=${encodeURIComponent('/dashboard')}&continuation=listing`,
+  ])('does not save a malformed or unmarked listing continuation from %s', async (loginHref) => {
+    await requestEmailLink(loginHref);
+    expect(localStorage.getItem(KEY)).toBeNull();
+    await finishEmail(false);
+    await waitFor(() => expect(navigation.replace).toHaveBeenCalledWith('/listings'));
+  });
+
+  it('keeps an unrelated request return when the listing marker is present', async () => {
+    await requestEmailLink(`${signIn}&continuation=listing`);
+    expect(JSON.parse(localStorage.getItem(KEY)!)).toEqual({ path: form, deadline: expect.any(Number) });
+    await finishEmail(false);
+    await waitFor(() => expect(navigation.replace).toHaveBeenCalledWith(form));
+  });
 });

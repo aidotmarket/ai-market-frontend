@@ -1,11 +1,7 @@
 import Link from 'next/link';
+import { SELLER_SETUP_STEP_ACTIONS } from '@/lib/seller-setup-steps';
 
-const steps: Record<string, { label: string; href: string }> = {
-  profile_name: { label: 'Add your name', href: '/dashboard/settings#profile' },
-  company_name: { label: 'Add your company name', href: '/dashboard/settings#company' },
-  totp_enabled: { label: 'Turn on two-step sign-in', href: '/dashboard/settings#security' },
-  stripe_payouts_live: { label: 'Finish Stripe payouts setup', href: '/dashboard' },
-};
+const steps: Record<string, { label: string; href: string }> = SELLER_SETUP_STEP_ACTIONS;
 
 export default function SellerSetupPanel({ missingSteps }: { missingSteps: string[] }) {
   return <section id="gateway-seller-setup" aria-label="Seller setup" className="space-y-3 rounded border bg-white p-4">

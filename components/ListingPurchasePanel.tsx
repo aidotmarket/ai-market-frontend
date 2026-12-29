@@ -17,7 +17,7 @@ interface ListingPurchasePanelProps {
   versions: ListingVersion[];
   accessWindowDays: number | null;
   license?: string | null;
-  licenseDetails?: ListingLicenseDetails;
+  licenseDetails?: ListingLicenseDetails | null;
   dataFormat?: string | null;
   fulfillmentType?: string | null;
   fileBreakdown?: FileBreakdownGroup[] | null;

@@ -11,6 +11,7 @@ import {
   beginListingSellerRegistration, failListingSellerRegistration, noteListingSellerRegistration,
   observeListingSellerDraftRoute, switchListingSellerToLogin,
 } from '@/lib/continuity/listing-seller-draft';
+import { clearListingPasswordTwoFactorReturn } from '@/lib/continuity/listing-password-auth';
 import { AxiosError } from 'axios';
 import OAuthButtons from '@/components/OAuthButtons';
 import VersionedTermsCopy from '@/components/legal/VersionedTermsCopy';
@@ -56,11 +57,13 @@ export default function RegisterForm() {
   const pending = useRef<{ attempt?: symbol } | null>(null);
 
   useLayoutEffect(() => {
+    clearListingPasswordTwoFactorReturn();
     setLoading(false);
     setVerifySentTo('');
     setSellerQuestionDiscarded(false);
     observeListingSellerDraftRoute('/register', new URLSearchParams({ redirect: rawRedirect ?? '' }).toString());
     return () => {
+      clearListingPasswordTwoFactorReturn();
       failListingSellerRegistration(pending.current?.attempt, false);
       pending.current = null;
     };

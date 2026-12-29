@@ -3,7 +3,9 @@ import {act,cleanup,fireEvent,render,screen} from '@testing-library/react';
 import {afterEach,expect,it,vi} from 'vitest';
 const stream=vi.hoisted(() => vi.fn());
 const fileGrant=vi.hoisted(() => vi.fn());
-vi.mock('@/api/sellerWorkspaceDownload',async importOriginal => ({...await importOriginal<object>(),requestWorkspaceFile:fileGrant}));
+// Outcome reports have their own suite (WorkspaceDownload.outcome.test.tsx); keep them off the network here.
+const outcome=vi.hoisted(() => vi.fn(async () => ({state:'later' as const})));
+vi.mock('@/api/sellerWorkspaceDownload',async importOriginal => ({...await importOriginal<object>(),requestWorkspaceFile:fileGrant,reportWorkspaceDownloadOutcome:outcome}));
 vi.mock('./workspaceDownloadStream',async importOriginal => ({...await importOriginal<object>(),streamWorkspaceDownload:stream}));
 import WorkspaceDownload from './WorkspaceDownload';
 import {DELIVERY_NOTICES} from '@/lib/order-purchase-evidence';
@@ -23,7 +25,7 @@ it('aborts an in-progress download when delivery becomes restricted',async () =>
   const grant=vi.fn((_order:string,operation:AbortSignal) => {signal=operation;return new Promise<never>(() => {});});
   const view=render(<WorkspaceDownload orderId="order-1" deliveryAccessState="within_order_terms" requestGrant={grant}/>);
   fireEvent.click(await screen.findByRole('button',{name:'Download files'}));
-  expect(signal?.aborted).toBe(false);
+  await vi.waitFor(() => expect(signal?.aborted).toBe(false));
   view.rerender(<WorkspaceDownload orderId="order-1" deliveryAccessState="restricted" requestGrant={grant}/>);
   expect(signal?.aborted).toBe(true);
   expect(screen.getByRole('alert').textContent).toBe(DELIVERY_NOTICES.restricted);
@@ -31,7 +33,7 @@ it('aborts an in-progress download when delivery becomes restricted',async () =>
 });
 const bundle=()=>({delivery_type:'workspace_direct' as const,session_id:'00000000-0000-4000-8000-000000000001',download_number:1,downloads_remaining:2,files:[{index:0,filename:'retail.csv',size:3,
   url:'https://synthetic.s3.eu-west-1.amazonaws.com/file?X-Amz-SignedHeaders=host%3Bif-match',headers:{'If-Match':'"e"'},expires_at:new Date(Date.now()+60000).toISOString()}]});
-afterEach(() => {cleanup();vi.useRealTimers();Reflect.deleteProperty(window,'showDirectoryPicker');vi.unstubAllGlobals();vi.restoreAllMocks();vi.resetAllMocks();});
+afterEach(() => {cleanup();localStorage.clear();vi.useRealTimers();Reflect.deleteProperty(window,'showDirectoryPicker');vi.unstubAllGlobals();vi.restoreAllMocks();vi.resetAllMocks();});
 const returnedFile=()=>({filename:'retail.csv',size:3,url:'https://synthetic.s3.eu-west-1.amazonaws.com/file?X-Amz-SignedHeaders=host%3Bif-match',headers:{'If-Match':'"e"'},expires_at:new Date(Date.now()+60000).toISOString()});
 it('enables the browser download when the picker is absent and shows fallback copy',async () => {
   render(<WorkspaceDownload orderId="order-1" requestGrant={vi.fn()} />);
@@ -53,7 +55,7 @@ it('saves each verified fallback file with a sanitized download name and revokes
   await screen.findByRole('button',{name:'Download files'});
   vi.useFakeTimers();
   await act(async () => {fireEvent.click(screen.getByRole('button',{name:'Download files'}));});
-  expect(screen.getByText(/Saved 2 files/)).toBeTruthy();
+  expect(screen.getByText('Your browser was given 2 files to save in its Downloads location.')).toBeTruthy();
   expect(clicks).toEqual(['001-.._retail.csv','002-second.csv']);
   expect(create).toHaveBeenCalledTimes(2);expect(revoke).toHaveBeenCalledOnce();
   expect(revoke.mock.invocationCallOrder[0]).toBeLessThan(create.mock.invocationCallOrder[1]);
@@ -210,7 +212,7 @@ it('keeps at most one fallback object URL alive across a multi-file download',as
   await screen.findByRole('button',{name:'Download files'});
   vi.useFakeTimers();
   await act(async () => {fireEvent.click(screen.getByRole('button',{name:'Download files'}));});
-  expect(screen.getByText(/Saved 5 files/)).toBeTruthy();
+  expect(screen.getByText('Your browser was given 5 files to save in its Downloads location.')).toBeTruthy();
   expect(n).toBe(5);expect(peak).toBe(1);
   await act(async () => {vi.advanceTimersByTime(30000);});
   expect(live.size).toBe(0);

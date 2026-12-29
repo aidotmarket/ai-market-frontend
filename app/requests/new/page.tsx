@@ -6,28 +6,37 @@ import { useRouter } from 'next/navigation';
 import { useAuthStore } from '@/store/auth';
 import { useToast } from '@/components/Toast';
 import { createDataRequest } from '@/api/data-requests';
-import { buyerRequestAnonymizationEnabled, ownerRequestHref } from '@/lib/buyer-request-publication';
+import { ownerRequestHref } from '@/lib/buyer-request-publication';
 import { parseRequestCategories, REQUEST_CATEGORY_HINT } from '@/lib/marketplaceCategories';
-import { REQUEST_FORM_PATH, readRequestPrefill } from '@/lib/request-prefill';
+import { REQUEST_FORM_PATH, readRequestPrefill, requestPrefillHref } from '@/lib/request-prefill';
 import { AxiosError } from 'axios';
 import type { DataRequestUrgency } from '@/types';
 
 const SIGN_IN_HREF = '/login?redirect=%2Frequests%2Fnew';
+const CREATE_ERROR_FALLBACK = 'Could not save your draft. Try again.';
+// 403: unconfirmed email or no buyer access; 422: rejected field; 429: creation limit.
+const CREATE_ERRORS: Record<number, string> = {
+  403: 'Confirm your email address with the link we sent you, then save your draft again. If it\'s already confirmed, contact ai.market support.',
+  422: 'Some details weren\'t accepted. Check the description, categories and budget, then save your draft again.',
+  429: 'You\'ve reached the limit for new data requests. Your details are still here, so save your draft again later.',
+};
 
 function SignInInvitation({ query }: { query?: string }) {
+  // The search text travels only as the `#q=` fragment of a /requests/new return.
+  const encodedReturn = encodeURIComponent(query ? requestPrefillHref(query) : REQUEST_FORM_PATH);
   return (
     <div className="mx-auto max-w-2xl px-4 py-12 sm:px-6 lg:px-8">
       <h1 className="text-2xl font-bold text-gray-900">Post a data request</h1>
       <p className="mt-3 text-gray-600">Tell sellers what data you need. It's free, and sellers who have it come to you.</p>
       {query && (
         <>
-          <p className="mt-3 text-gray-600">After signing in, you can paste or retype what you were looking for.</p>
+          <p className="mt-3 text-gray-600">After you sign in, we'll start your draft with what you searched for:</p>
           <p className="mt-2 break-words text-gray-900">{query}</p>
         </>
       )}
       <div className="mt-6 flex flex-col items-start gap-4">
-        <Link href={SIGN_IN_HREF} className="rounded-lg bg-[#3F51B5] px-4 py-2.5 text-sm font-medium text-white hover:bg-[#3545a0]">Sign in to post your request</Link>
-        <Link href="/register?redirect=%2Frequests%2Fnew" className="text-sm font-medium text-[#3F51B5] underline">Create a free account</Link>
+        <Link href={`/login?redirect=${encodedReturn}`} className="rounded-lg bg-[#3F51B5] px-4 py-2.5 text-sm font-medium text-white hover:bg-[#3545a0]">Sign in to post your request</Link>
+        <Link href={`/register?redirect=${encodedReturn}`} className="text-sm font-medium text-[#3F51B5] underline">Create a free account</Link>
       </div>
     </div>
   );
@@ -177,28 +186,9 @@ function RequestForm({ accountId, retireVisit, pendingFragment }: {
       router.push(ownerRequestHref(result));
     } catch (err) {
       if (!isCurrent()) return;
-      if (buyerRequestAnonymizationEnabled()) {
-        toast('Could not save your draft. Try again.', 'error');
-      } else if (err instanceof AxiosError) {
-        const detail = err.response?.data?.detail;
-        let message = 'Failed to create data request.';
-        if (typeof detail === 'string') {
-          message = detail;
-        } else if (Array.isArray(detail) && detail.length > 0) {
-          // FastAPI validation 422 shape: [{type, loc, msg}, ...]
-          message = detail
-            .map((d: { msg?: string; loc?: (string | number)[] }) => {
-              const field = Array.isArray(d?.loc) ? d.loc.filter((x) => x !== 'body').join('.') : '';
-              return field ? `${field}: ${d?.msg ?? 'invalid'}` : (d?.msg ?? 'invalid');
-            })
-            .join('; ');
-        } else if (detail && typeof detail === 'object') {
-          message = JSON.stringify(detail);
-        }
-        toast(message, 'error');
-      } else {
-        toast('An unexpected error occurred.', 'error');
-      }
+      // Server text is never shown; only the status picks the sentence.
+      const status = err instanceof AxiosError ? err.response?.status : undefined;
+      toast((status && CREATE_ERRORS[status]) || CREATE_ERROR_FALLBACK, 'error');
     } finally {
       if (isCurrent()) setSubmitting(false);
     }

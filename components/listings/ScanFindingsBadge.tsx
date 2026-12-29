@@ -3,6 +3,7 @@ import type {
   ScanFindings,
   VerificationFactColumn,
 } from '@/types';
+import TechnicalDetails from '@/components/TechnicalDetails';
 
 interface ScanFindingsBadgeProps {
   scanFindings: ScanFindings | SellerScanFindings | null;
@@ -71,20 +72,12 @@ function ArtifactProvenance({ artifact }: { artifact: SellerScanFindings }) {
         <ReportField label="Listing ID">{artifact.listing_id}</ReportField>
         <ReportField label="Spec ID">{artifact.spec.id}</ReportField>
         <ReportField label="Spec version">{artifact.spec.version}</ReportField>
-        {typeof artifact.spec.hash === 'string' && artifact.spec.hash.length > 0 && (
-          <ReportField label="Spec hash">{artifact.spec.hash}</ReportField>
-        )}
         <ReportField label="Depth class">{artifact.spec.depth_class}</ReportField>
         <ReportField label="Canonicalization version">{artifact.spec.canonicalization_version}</ReportField>
-        {artifact.spec.listing_version_id && <ReportField label="Covered listing version">{artifact.spec.listing_version_id}</ReportField>}
         {artifact.execution.scanner_version && <ReportField label="Scanner version">{artifact.execution.scanner_version}</ReportField>}
         <ReportField label="Agent version">{artifact.execution.agent_version}</ReportField>
         <ReportField label="Connector type">{artifact.execution.connector_type}</ReportField>
         <ReportField label="Connector version">{artifact.execution.connector_version}</ReportField>
-        {typeof artifact.execution.content_sha256_reference === 'string' && artifact.execution.content_sha256_reference.length > 0 && (
-          <ReportField label="Content SHA-256 reference">{artifact.execution.content_sha256_reference}</ReportField>
-        )}
-        <ReportField label="Fingerprint hash">{artifact.fingerprint_hash}</ReportField>
         <ReportField label="Row-count algorithm">{artifact.methods.row_count_algorithm_version}</ReportField>
         <ReportField label="Distinct-count algorithm">{artifact.methods.distinct_algorithm_version}</ReportField>
         <ReportField label="Histogram method">{artifact.methods.histogram_version}</ReportField>
@@ -92,6 +85,14 @@ function ArtifactProvenance({ artifact }: { artifact: SellerScanFindings }) {
         <ReportField label="Seller context provided">{String(artifact.seller_context_provided)}</ReportField>
         <ReportField label="Schema preview requested">{String(artifact.preview_requested)}</ReportField>
       </dl>
+      <p className="mt-3">{artifact.spec.listing_version_id ? 'This report covers one exact listing version. ' : ''}Exact references for this report are under Technical details.</p>
+      <TechnicalDetails className="mt-2" items={[
+        ...(typeof artifact.spec.hash === 'string' && artifact.spec.hash.length > 0 ? [{ label: 'Spec SHA-256', value: artifact.spec.hash }] : []),
+        ...(artifact.spec.listing_version_id ? [{ label: 'Covered listing version ID', value: artifact.spec.listing_version_id }] : []),
+        ...(typeof artifact.execution.content_sha256_reference === 'string' && artifact.execution.content_sha256_reference.length > 0
+          ? [{ label: 'Content SHA-256 reference', value: artifact.execution.content_sha256_reference }] : []),
+        { label: 'Epoch fingerprint', value: String(artifact.fingerprint_hash) },
+      ]} />
     </section>
   );
 }

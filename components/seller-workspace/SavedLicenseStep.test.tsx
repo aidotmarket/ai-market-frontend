@@ -4,7 +4,7 @@ import {afterEach,beforeEach,describe,it,expect,vi} from 'vitest';
 import {AxiosError} from 'axios';
 import SavedLicenseStep from './SavedLicenseStep';
 import {SellerListingDraftProvider,resetSellerListingDraftOwnerForTests} from './SellerListingDraftStore';
-import {createStandardSelection,LICENSE_HASHES_1_0} from '@/api/listingLicenses';
+import {AI_USE_MODE_EVALUATION_ONLY,createStandardSelection,LICENSE_HASHES_1_0} from '@/api/listingLicenses';
 import {emptyGuidedDraft} from '@/tests/guidedListingFixture';
 const mocks=vi.hoisted(()=>({read:vi.fn(),save:vi.fn(),navigate:vi.fn(),dirty:vi.fn(),enabled:true}));
 vi.mock('@/api/sellerListingDraft',()=>({readListingDraft:mocks.read,saveListingDraft:mocks.save}));
@@ -51,4 +51,18 @@ it('loads a stored 1.0 choice but requires explicit re-selection and authority b
  await waitFor(()=>expect(mocks.save).toHaveBeenCalledOnce());
  expect(mocks.save.mock.calls[0][0].license_selection).toMatchObject({version:'1.1',covenant_version:'1.1',seller_acceptance:{authority_confirmed:true}});
  expect(old).toMatchObject({version:'1.0',covenant_version:'1.0'});
+});
+
+
+it('keeps a stale evaluation-only draft intact when the server omits the capability', async () => {
+  const evaluationOnly = {...selected, ...createStandardSelection(false, AI_USE_MODE_EVALUATION_ONLY),
+    identity_version: 1, seller_acceptance: selected.seller_acceptance};
+  mocks.read.mockResolvedValue({...saved, content: {...saved.content, license_selection: evaluationOnly}});
+  renderStep();
+  await screen.findByText(/LICENSE_SELECTION_INVALID/);
+  expect(screen.queryByRole('checkbox', {name: 'Allow AI/ML training'})).toBeNull();
+  expect(screen.getByRole<HTMLButtonElement>('button', {name: 'Next: Describe and price →'}).disabled).toBe(true);
+  expect(mocks.save).not.toHaveBeenCalled();
+  expect(mocks.navigate).not.toHaveBeenCalled();
+  expect(evaluationOnly.ai_use_mode).toBe(AI_USE_MODE_EVALUATION_ONLY);
 });

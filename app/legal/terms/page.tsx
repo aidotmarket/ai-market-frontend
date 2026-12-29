@@ -5,6 +5,7 @@ import rehypeSanitize from 'rehype-sanitize';
 import type { ReactNode } from 'react';
 import { MARKETPLACE_LISTING_COVENANT_PATH, STANDARD_DATA_LICENCE_PATH } from '@/lib/publicLegalDocuments';
 import { CARD_PAYOUT_EXAMPLE } from '@/components/legal/terms12Copy';
+import { VectoraizTermsSection } from '@/components/vectoraiz/VectoraizLegalSections';
 import { isTermsVersion, usesCardProceedsTerms, type TermsVersion } from '@/lib/termsVersion';
 
 const privacyUrl = 'https://ai.market/legal/privacy';
@@ -29,6 +30,7 @@ export default async function TermsAndConditionsPage() {
     return <main className="mx-auto max-w-3xl space-y-3 px-6 py-16 lg:py-24">
       <h1 className="text-3xl font-semibold text-gray-900">Terms and Conditions</h1>
       <p className="text-gray-700">Terms temporarily unavailable. Please reload this page to try again.</p>
+      <VectoraizTermsSection />
     </main>;
   }
   const { markdown, version } = terms;
@@ -83,6 +85,7 @@ export default async function TermsAndConditionsPage() {
         <p>{CARD_PAYOUT_EXAMPLE}</p>
       </aside>
     )}
+    <VectoraizTermsSection />
   </main>;
 }
 

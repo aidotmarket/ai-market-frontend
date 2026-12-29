@@ -228,6 +228,26 @@ describe('InquiryWidget', () => {
     expect(mocks.createInquiry).not.toHaveBeenCalled();
   });
 
+  it('scrolls only the live thread when an anonymous allAI answer arrives', async () => {
+    vi.stubGlobal('scrollTo', vi.fn());
+    const reply = deferred<Response>();
+    fetchMock.mockResolvedValueOnce(response(200, { session_id: 'anon-session' }))
+      .mockReturnValueOnce(reply.promise);
+    const { container } = renderWidget();
+    typeQuestion('How often is this updated?');
+    const thread = container.querySelector<HTMLElement>('[aria-live="polite"].overflow-y-auto')!;
+    expect(within(thread).getByText('How often is this updated?')).toBeTruthy();
+    Object.defineProperty(thread, 'scrollHeight', { value: 480 });
+    thread.scrollTop = 0;
+
+    reply.resolve(completedSseResponse('Updated daily.', { type: 'answer' }));
+    await within(thread).findByText('Updated daily.');
+    await within(thread).findByRole('button', { name: 'Ask the seller' });
+    expect(thread.scrollTop).toBe(thread.scrollHeight);
+    expect(Element.prototype.scrollIntoView).not.toHaveBeenCalled();
+    expect(window.scrollTo).not.toHaveBeenCalled();
+  });
+
   it('does not disclose an unbound legacy draft to a signed-in buyer', () => {
     mocks.auth.isAuthenticated = true;
     sessionStorage.setItem('inquiry_draft_listing-123', 'Unbound private draft');

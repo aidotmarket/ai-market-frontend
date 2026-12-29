@@ -1,6 +1,6 @@
 'use client';
 
-import { useRef, useEffect, useState, useCallback } from 'react';
+import { useRef, useEffect, useLayoutEffect, useState, useCallback } from 'react';
 import { useAllAI } from './AllAIContext';
 import OrderIssueReport, { SupportConversation } from './OrderIssueReport';
 import AllAIMessage from './AllAIMessage';
@@ -62,6 +62,22 @@ export default function AllAIPanel({ dockOnDesktop = false }: { dockOnDesktop?: 
 
   const panelRef = useRef<HTMLDivElement>(null);
 
+  const onMobileDialogClick = useCallback(
+    (event: React.MouseEvent<HTMLDivElement>) => {
+      if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) {
+        return;
+      }
+      const anchor = (event.target as Element | null)?.closest?.('a[href]') as HTMLAnchorElement | null;
+      if (!anchor || !panelRef.current?.contains(anchor)) return;
+      if (anchor.hasAttribute('data-allai-guarded-nav')) return;
+      if ((anchor.target && anchor.target !== '_self') || anchor.hasAttribute('download')) return;
+      const rawHref = anchor.getAttribute('href')?.trim() ?? '';
+      if (!rawHref) return;
+      close();
+    },
+    [close]
+  );
+
   const onDialogKeyDown = useCallback(
     (event: React.KeyboardEvent<HTMLDivElement>) => {
       if (event.key === 'Escape') {
@@ -90,7 +106,8 @@ export default function AllAIPanel({ dockOnDesktop = false }: { dockOnDesktop?: 
     [close]
   );
 
-  useEffect(() => {
+  // Measure before paint so a phone viewport never shows a frame of the floating desktop panel.
+  useLayoutEffect(() => {
     const check = () => setIsMobile(window.innerWidth < MOBILE_BREAKPOINT);
     check();
     window.addEventListener('resize', check);
@@ -313,7 +330,7 @@ export default function AllAIPanel({ dockOnDesktop = false }: { dockOnDesktop?: 
         ref={scrollRef}
         role="log"
         aria-label="Conversation history"
-        className="flex-1 overflow-y-auto px-5 pb-2 space-y-3 scrollbar-thin"
+        className="flex-1 min-w-0 overflow-y-auto overflow-x-hidden px-5 pb-2 space-y-3 scrollbar-thin"
         aria-live="polite"
       >
         {messages.length === 0 && (
@@ -381,6 +398,7 @@ export default function AllAIPanel({ dockOnDesktop = false }: { dockOnDesktop?: 
         aria-labelledby="allai-assistant-title"
         data-testid="allai-dialog"
         onKeyDown={onDialogKeyDown}
+        onClick={onMobileDialogClick}
         className={`fixed inset-0 z-50 flex flex-col transition-opacity duration-200 ${
           visible ? 'opacity-100' : 'opacity-0'
         } motion-reduce:transition-none`}

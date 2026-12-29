@@ -1,5 +1,6 @@
 import { buyerRequestAnonymizationEnabled } from '@/lib/buyer-request-publication';
 import type { Metadata } from 'next';
+import { VectoraizPrivacySection } from '@/components/vectoraiz/VectoraizLegalSections';
 
 export const metadata: Metadata = {
   alternates: { canonical: '/legal/privacy' },
@@ -11,7 +12,7 @@ export default function PrivacyNoticePage() {
   return (
     <div className="mx-auto max-w-3xl px-6 py-16 lg:py-24">
       <h1 className="text-3xl font-bold text-gray-900 mb-2">ai.market Privacy Notice</h1>
-      <p className="text-sm text-gray-500 mb-10">Last Updated: December 11, 2026</p>
+      <p className="text-sm text-gray-500 mb-10">Last Updated: December 24, 2026</p>
 
       <div className="prose prose-gray max-w-none prose-headings:text-gray-900 prose-p:text-gray-700 prose-a:text-[#3F51B5] [&>h2]:mb-4 [&>h2]:mt-10 [&>p]:mb-6">
         <p>
@@ -58,6 +59,11 @@ export default function PrivacyNoticePage() {
           The assistant provider handles your conversation under its own privacy terms. Questions: <a href="mailto:privacy@ai.market">privacy@ai.market</a>.
         </p>
 
+        <h2 id="support-screenshots">Screenshots in problem reports</h2>
+        <p>
+          If you report a problem, you can add a screenshot. It may show personal or order information. We use it only to solve your request. Only you and our support team can see it. We store it with Cloudflare and delete it 90 days after your request is closed. We do not use it to train or run AI. Please hide card numbers and passwords.
+        </p>
+
         <h2>How We Share Your Information</h2>
         <p>
           We may share personal information with vendors, consultants, and other service providers who need access to such information to carry out work on our behalf. We may share information in response to a request for information if we believe disclosure is in accordance with, or required by, any applicable law, regulation, or legal process. We may share information if we believe your actions are inconsistent with our user agreements or policies, if we believe you have violated the law, or if we believe it is necessary to protect the rights, property, and safety of ai.market, our users, the public, or others.
@@ -102,6 +108,7 @@ export default function PrivacyNoticePage() {
           <a href="mailto:privacy@ai.market">privacy@ai.market</a>.
         </p>
       </div>
+      <VectoraizPrivacySection />
     </div>
   );
 }

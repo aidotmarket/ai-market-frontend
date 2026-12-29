@@ -29,6 +29,7 @@ const { default: Page, generateMetadata } = await import('./page');
 import { sampleFixture, originalSampleIdentities } from '@/tests/generatedSampleFixture';
 import { listingSummaryCases } from '@/tests/listingSummaryFixture';
 import { SAMPLE_COPY, SAMPLE_DATA_COPY, SAMPLE_MODEL_COPY, SAMPLE_STANDARD_COPY, SAMPLE_UNAVAILABLE_COPY, STANDARD_DOCUMENTS } from '@/lib/generatedSample';
+import { listingSeoTitle } from '@/lib/listingSeo';
 
 async function render(listing = sampleFixture()) {
   api.fetchPublicListing.mockResolvedValue(listing);
@@ -109,7 +110,9 @@ describe('actual public sample detail SSR and metadata', () => {
       const listing = sampleFixture({generated_sample, description: '**RETAINED_UNSUPPORTED**', summary: 'Conflicting summary'});
       api.fetchPublicListing.mockResolvedValue(await Response.json(listing).json());
       const metadata = await generateMetadata({params: Promise.resolve({slug: listing.slug})});
-      expect(metadata.title).toBe(`${generated_sample ? 'SAMPLE' : 'Unavailable'} — ${listing.title}`);
+      // The sample/unavailable label always survives the <= 65-char title cut (S2179 C2).
+      expect(metadata.title).toBe(listingSeoTitle(`${generated_sample ? 'SAMPLE' : 'Unavailable'} — ${listing.title}`));
+      expect(metadata.title).toMatch(generated_sample ? /^SAMPLE — / : /^Unavailable — /);
       expect(metadata.description).toBe(generated_sample ? SAMPLE_COPY : SAMPLE_UNAVAILABLE_COPY);
       expect(metadata.openGraph).toMatchObject({title: metadata.title, description: metadata.description});
       expect(metadata.twitter).toMatchObject({title: metadata.title, description: metadata.description});
@@ -123,7 +126,7 @@ describe('actual public sample detail SSR and metadata', () => {
     });
     api.fetchPublicListing.mockResolvedValue(await Response.json(listing).json());
     const metadata = await generateMetadata({ params: Promise.resolve({ slug: listing.slug }) });
-    expect(metadata.title).toBe(`SAMPLE — ${listing.title}`);
+    expect(metadata.title).toBe(listingSeoTitle(`SAMPLE — ${listing.title}`));
     for (const fields of [metadata, metadata.openGraph, metadata.twitter]) {
       expect(fields).toHaveProperty('description', SAMPLE_COPY);
     }

@@ -19,6 +19,23 @@ describe('shared licence reading dialog',()=>{
   expect(screen.getByText('Exact full text')).toBeTruthy();fireEvent.keyDown(document,{key:'Escape'});
   expect(screen.queryByRole('dialog')).toBeNull();expect(document.activeElement).toBe(trigger);expect(document.body.style.overflow).toBe('');
  });
+ it('keeps background siblings non-inert while locking scroll, trapping focus and exposing a labelled scrollable region',()=>{
+  const multi='1. Licence grant\nThe licensor grants a licence.\n\n2. Restrictions\nNo AI training.\n\n3. Termination\nEnds on breach.';
+  render(<><button>Outside</button><LicenseReadingDialog label="Read licence" text={multi}/></>);
+  fireEvent.click(screen.getByRole('button',{name:'Read licence'}));
+  const dialog=screen.getByRole('dialog',{name:'Read licence'});
+  expect(dialog.getAttribute('aria-modal')).toBe('true');expect(dialog.getAttribute('aria-label')).toBe('Read licence');
+  expect(document.body.style.overflow).toBe('hidden');
+  const backdrop=dialog.parentElement;
+  const siblings=Array.from(document.body.children).filter((e):e is HTMLElement=>e instanceof HTMLElement&&e!==backdrop);
+  expect(siblings.length).toBeGreaterThan(0);
+  siblings.forEach(e=>{expect(e.inert).toBeFalsy();expect(e.hasAttribute('inert')).toBe(false);});
+  const region=screen.getByRole('region',{name:'Read licence'});
+  expect(region.getAttribute('aria-label')).toBe('Read licence');
+  ['flex-1','min-h-0','overflow-y-auto'].forEach(c=>expect(region.classList.contains(c)).toBe(true));
+  expect(region.textContent).toContain('3. Termination');
+  screen.getByRole('button',{name:'Outside'}).focus();expect(document.activeElement).toBe(region);
+ });
  it('loads the selected stock document and keeps an external reading link on failure',async()=>{
   get.mockResolvedValueOnce({data:{full_text:'Full covenant'}}).mockRejectedValueOnce(new Error('offline'));
   render(<LicenseReadingDialog label="Read covenant" href="/licenses/marketplace-listing/1.0"/>);

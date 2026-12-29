@@ -13,7 +13,7 @@ import { summaryLicenseDisplay } from '@/components/listings/AtAGlance';
 import { primaryButtonClass, secondaryButtonClass } from '@/components/ui/button-styles';
 import { formatDate, formatPrice } from '@/lib/format';
 import { formatBytes } from '@/lib/formatBytes';
-import { heldStatus, isPublicReference, ListingReadinessNote, listingReadiness, listingStatus, readPayoutsStatus, type PayoutsStatus } from '../listing-status';
+import { heldStatus, isPublicReference, ListingReadinessNote, listingNote, listingReadiness, listingStatus, readPayoutsStatus, type PayoutsStatus } from '../listing-status';
 
 type OwnedListing = Awaited<ReturnType<typeof getSellerListing>>;
 type VerifierStatus = { state: 'loading' | 'unavailable'; connectionId?: never } | { state: 'ready'; connectionId: string | null };
@@ -33,6 +33,7 @@ function ListingOverview({ listing, id, readiness }: {
   readiness: ReturnType<typeof listingReadiness>;
 }) {
   const status = readiness?.href ? heldStatus : listingStatus(listing.status);
+  const note = listingNote(listing.status, readiness);
   const nextStep = Object.hasOwn(nextSteps, listing.status) ? nextSteps[listing.status] : 'Open the editor to review your listing.';
   const summary = listing.at_a_glance;
   const count = listing.raw_metadata?.object_count;
@@ -48,7 +49,7 @@ function ListingOverview({ listing, id, readiness }: {
       <div>
         <h1 id="owner-listing-title" className="text-2xl font-semibold text-gray-900 [overflow-wrap:anywhere]">{listing.title || 'Listing title unavailable'}</h1>
         <span className={`mt-3 inline-block rounded-full px-2.5 py-1 text-xs font-semibold [overflow-wrap:anywhere] ${status.style}`}>{status.label}</span>
-        {readiness ? <ListingReadinessNote readiness={readiness} className="mt-2 text-sm text-gray-700" /> :
+        {note ? <ListingReadinessNote readiness={note} className="mt-2 text-sm text-gray-700" /> :
           <p className="mt-2 text-sm text-gray-700">{nextStep}</p>}
       </div>
       <dl className="grid gap-4 border-t border-gray-100 pt-4 text-sm [overflow-wrap:anywhere] sm:grid-cols-2 lg:grid-cols-3">

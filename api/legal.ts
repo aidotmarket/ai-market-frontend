@@ -4,6 +4,18 @@ export type TermsAcceptanceScope = 'individual' | 'organization';
 export type TermsAcceptanceContext = 'buyer' | 'seller';
 export type TermsDocumentKind = 'held_seller';
 
+/**
+ * The action the Terms status is asked for. The server answers with the same rule its gate for
+ * that action enforces; `scope` is then ignored and only matters when recording a new acceptance.
+ */
+export type TermsPurpose =
+  | 'seller_publication'
+  | 'seller_listing_create'
+  | 'buyer_checkout'
+  | 'order_download'
+  | 'order_confirm_receipt'
+  | 'order_mark_delivered';
+
 export interface TermsPartyContext {
   scope: TermsAcceptanceScope;
   party_id?: string;
@@ -16,6 +28,10 @@ export interface TermsAcceptanceStatus {
   terms_version?: string | null;
   current_version?: string | null;
   accepted_version?: string | null;
+  /** Echoed by a server that knows `purpose`; null from one that does not. */
+  purpose?: TermsPurpose | null;
+  /** False when the server checks no Terms for this action; null from a server that does not know `purpose`. */
+  terms_required?: boolean | null;
 }
 
 export interface TermsAcceptRequest extends TermsPartyContext {
@@ -63,13 +79,14 @@ export interface TermsAcceptResponse extends TermsAcceptanceStatus {
   id?: string;
 }
 
-export async function getTermsAcceptanceStatus(context: TermsPartyContext): Promise<TermsAcceptanceStatus> {
+// `scope` is still sent: a server that does not know `purpose` answers for that scope, exactly as before.
+export async function getTermsAcceptanceStatus(context: TermsPartyContext, purpose: TermsPurpose): Promise<TermsAcceptanceStatus> {
   const res = await api.get<Record<string, unknown>>('/legal/terms/acceptance-status', {
-    params: context,
+    params: { ...context, purpose },
     adapter: 'fetch',
     fetchOptions: { cache: 'no-store' },
   });
-  return normalizeTermsStatus(res.data);
+  return normalizeTermsStatus(res.data, purpose);
 }
 
 export async function acceptTerms(payload: TermsAcceptRequest): Promise<TermsAcceptResponse> {
@@ -77,22 +94,37 @@ export async function acceptTerms(payload: TermsAcceptRequest): Promise<TermsAcc
   return res.data;
 }
 
-function normalizeTermsStatus(data: Record<string, unknown>): TermsAcceptanceStatus {
+function normalizeTermsStatus(data: Record<string, unknown>, purpose: TermsPurpose): TermsAcceptanceStatus {
+  const informational = {
+    current_version: typeof data.current_version === 'string' ? data.current_version : null,
+    accepted_version: typeof data.accepted_version === 'string' ? data.accepted_version : null,
+    accepted_at: typeof data.accepted_at === 'string' ? data.accepted_at : null,
+    terms_version: typeof data.terms_version === 'string' ? data.terms_version : null,
+  };
+  // A purpose answer is the gate's own predicate (version and hash included): take it as it is.
+  // A missing field, or a different purpose echoed, means an older server: read it as before.
+  if (data.purpose === purpose && typeof data.terms_required === 'boolean') {
+    return {
+      ...informational,
+      accepted: data.terms_required === false || data.accepted === true,
+      purpose,
+      terms_required: data.terms_required,
+    };
+  }
+
   const accepted =
     data.accepted === true ||
     data.has_accepted === true ||
     data.terms_accepted === true ||
     data.is_accepted === true;
-  const currentVersion = typeof data.current_version === 'string' ? data.current_version : null;
-  const acceptedVersion = typeof data.accepted_version === 'string' ? data.accepted_version : null;
+  const { current_version: currentVersion, accepted_version: acceptedVersion } = informational;
   // The platform backend explicitly honors 1.2 acceptances when 1.3 is current.
   const acceptedUnderTransition = data.accepted === true && currentVersion === '1.3' && acceptedVersion === '1.2';
 
   return {
+    ...informational,
     accepted: accepted && (currentVersion === null || acceptedVersion === null || currentVersion === acceptedVersion || acceptedUnderTransition),
-    current_version: currentVersion,
-    accepted_version: acceptedVersion,
-    accepted_at: typeof data.accepted_at === 'string' ? data.accepted_at : null,
-    terms_version: typeof data.terms_version === 'string' ? data.terms_version : null,
+    purpose: null,
+    terms_required: null,
   };
 }

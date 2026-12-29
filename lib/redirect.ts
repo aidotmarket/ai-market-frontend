@@ -1,10 +1,13 @@
 import { isRequestId } from './buyer-request-publication';
+import { readRequestPrefillTarget } from './request-prefill';
 
 export const AIM_DATA_CONTINUATION = /^\/oauth\/authorize\?request=([A-Za-z0-9_-]{43})(?![\s\S])/;
 export const CONNECTOR_CONTINUATION = /^\/oauth\/connect\?request=([A-Za-z0-9_-]{43})(?![\s\S])/;
 export const PENDING_ACTION_CONTINUATION = /^\/confirm\/([a-fA-F0-9]{8}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12})\?t=([A-Za-z0-9_-]{42}[AEIMQUYcgkosw048])(?![\s\S])/;
 
 const ALLOWED_PREFIXES = ['/listings', '/dashboard', '/checkout', '/requests'];
+/** Exactly the Terms acceptance page, with an optional query and no fragment or control characters. */
+export const TERMS_ACCEPT_REDIRECT = /^\/legal\/terms\/accept(?:\?[^#\u0000-\u001F\u007F-\u009F\u2028\u2029]*)?$/u;
 const LISTING_DETAIL_REDIRECT = /^\/listings\/[a-z0-9](?:[a-z0-9._~-]*[a-z0-9])?(?:[?#][^\r\n]*)?$/i;
 const REDIRECT_CONTROL_CHARACTERS = /[\u0000-\u001F\u007F-\u009F\u2028\u2029]/u;
 
@@ -28,6 +31,11 @@ export function validateRedirect(
   if (AIM_DATA_CONTINUATION.test(redirect)) return redirect;
   if (CONNECTOR_CONTINUATION.test(redirect)) return redirect;
   if (PENDING_ACTION_CONTINUATION.test(redirect)) return redirect;
+  // A single-encoded `/requests/new#q=<component>` draft prefill is already
+  // strictly validated (fixed path, one URI component, byte cap). Return it
+  // verbatim: iterative decoding below would strip the encoding of `%`, `:`,
+  // `/`, `,`, `+`, `&` … and make readRequestPrefill() reject the fragment.
+  if (readRequestPrefillTarget(redirect)) return redirect;
   // Decode iteratively to handle double-encoding
   let decoded = redirect;
   let prev = '';
@@ -45,7 +53,7 @@ export function validateRedirect(
   if (!decoded.startsWith('/')) return fallback;
 
   // Allowlist prefixes
-  if (!ALLOWED_PREFIXES.some((p) => decoded.startsWith(p))) return fallback;
+  if (!ALLOWED_PREFIXES.some((p) => decoded.startsWith(p)) && !TERMS_ACCEPT_REDIRECT.test(decoded)) return fallback;
 
   // Reject decoded control characters in canonical request redirects with a query.
   const queryStart = redirect.indexOf('?');

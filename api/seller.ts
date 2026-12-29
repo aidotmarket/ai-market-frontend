@@ -1,6 +1,7 @@
 import { api } from './client';
 import { privateReadOptions } from './privateReads';
 import type { SellerOrder, SellerStats } from '@/types';
+import type { PayoutCountry } from '@/lib/payoutCountry';
 
 export interface SellerOrderListParams {
   status_filter?: 'pending_delivery' | 'delivered' | 'completed';
@@ -30,6 +31,8 @@ export const getSellerPayouts = (signal: AbortSignal) =>
     seller_payout_method: 'connect' | 'held';
     request_enabled: boolean;
     requests: { status: SellerPayoutRequestStatus }[];
+    // Seller-only; absent until the backend ships it.
+    payout_country?: PayoutCountry | null;
   }>(
     '/seller/payouts', { ...privateReadOptions, signal },
   );

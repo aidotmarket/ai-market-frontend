@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import {webcrypto} from 'node:crypto';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import WorkspaceBatchSigning from './WorkspaceBatchSigning';
@@ -7,8 +8,12 @@ import { nativeClient } from '@/api/connector-seller-settings';
 import { useSellerSwitches, workspaceSellerSwitchReport } from '@/hooks/useSellerSwitches';
 import { useAuthStore } from '@/store/auth';
 import type { User } from '@/types';
-import {COVENANT_CONFIRMATION,LICENSE_HASHES_1_0} from '@/api/listingLicenses';
+import {AI_USE_MODE_EVALUATION_ONLY, COVENANT_CONFIRMATION, createStandardSelection, LICENSE_HASHES_1_0, LICENSE_HASHES_EVALUATION_ONLY} from '@/api/listingLicenses';
 import { id, instrument, hash } from '@/tests/fixtures/seller-authority';
+import {api} from '@/api/client';
+import {hashLicenseComponentBytes, sha256} from '@/lib/customLicenseVerification';
+import {covenantLicenseHash} from '@/lib/licenseStock';
+import {covenantText, riderEvaluationText} from '@/tests/fixtures/i1-licence-vectors';
 vi.mock('@/hooks/useSellerSwitches', async original => ({ ...await original<typeof import('@/hooks/useSellerSwitches')>(), useSellerSwitches: vi.fn() }));
 vi.mock('@/api/seller-batch-signing', async original => ({ ...await original<typeof import('@/api/seller-batch-signing')>(), readSigningInstruments: vi.fn(), signInstruments: vi.fn() }));
 beforeEach(() => {
@@ -22,7 +27,7 @@ afterEach(() => {
   expect(screen.queryByRole('dialog', { name: 'Re-authenticate' })).toBeNull();
   expect(screen.queryByPlaceholderText('Enter code')).toBeNull();
 });
-afterEach(() => { cleanup(); vi.restoreAllMocks(); });
+afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 async function load() {
   render(<WorkspaceBatchSigning />);
   fireEvent.change(screen.getByLabelText(/Listing preparation IDs/), { target: { value: `${id(1)}\n${id(2)}` } });
@@ -297,4 +302,62 @@ it.each(['LOGIN_REQUIRED', 'SECOND_FACTOR_REQUIRED', 'TOTP_REQUIRED'])('never st
   await screen.findByRole('alert');
   expect(screen.queryByRole('button', { name: /sign in|verify|authenticate|code/i })).toBeNull();
   expect(signInstruments).toHaveBeenCalledTimes(1);
+});
+
+
+it('blocks a malformed evaluation-only selection while the capability is loading', async () => {
+  let resolveCapability!: (response: {data: {listing_licenses: boolean; license_ai_evaluation_only: boolean}}) => void;
+  vi.spyOn(api, 'get').mockImplementationOnce(() => new Promise(resolve => { resolveCapability = resolve; }));
+  const row = instrument(1);
+  row.license_selection = {
+    ...createStandardSelection(false, AI_USE_MODE_EVALUATION_ONLY),
+    ai_training: true,
+    seller_acceptance: row.license_selection.seller_acceptance,
+  };
+  render(<WorkspaceBatchSigning preparation={row} />);
+  const sign = screen.getByRole<HTMLButtonElement>('button', {name: 'Sign licence'});
+  expect(sign.disabled).toBe(true);
+  resolveCapability({data: {listing_licenses: true, license_ai_evaluation_only: true}});
+  expect(await screen.findByRole('alert')).toBeTruthy();
+  expect(sign.disabled).toBe(true);
+  expect(signInstruments).not.toHaveBeenCalled();
+});
+
+it('requires the exact saved Custom text and pinned evaluation-only Rider before signing', async () => {
+  vi.stubGlobal('crypto', webcrypto);
+  vi.spyOn(api, 'get').mockResolvedValue({data: {listing_licenses: true, license_ai_evaluation_only: true}});
+  const row = instrument(1);
+  const text = 'Custom terms allowing evaluation.\n';
+  const bytes = new TextEncoder().encode(text);
+  const source_sha256 = await sha256(bytes);
+  const params = {ai_training: false, ai_use_mode: AI_USE_MODE_EVALUATION_ONLY, source_sha256};
+  const license_sha256 = await hashLicenseComponentBytes(bytes, {kind: 'license', code: 'custom', version: '1', params});
+  row.license_selection = {
+    ...createStandardSelection(false, AI_USE_MODE_EVALUATION_ONLY),
+    kind: 'custom', version: '1', license_document_id: id(8), license_sha256,
+    rider_sha256: LICENSE_HASHES_EVALUATION_ONLY.rider_1_0,
+    seller_acceptance: row.license_selection.seller_acceptance,
+  };
+  vi.stubGlobal('fetch', vi.fn(async (path: string) => {
+    const rider = path === '/licenses/ai-training-rider/1.0/evaluation-only?download=1';
+    return new Response(rider ? riderEvaluationText : covenantText['1.1'], {
+      headers: {'Content-Type': 'text/plain', 'X-License-Sha256': rider
+        ? LICENSE_HASHES_EVALUATION_ONLY.rider_1_0 : covenantLicenseHash('1.1')!},
+    });
+  }));
+  render(<WorkspaceBatchSigning preparation={row} />);
+  const input = await screen.findByRole('textbox', {name: 'Paste the saved Custom licence text'});
+  const sign = screen.getByRole<HTMLButtonElement>('button', {name: 'Sign licence'});
+  expect(sign.disabled).toBe(true);
+  fireEvent.change(input, {target: {value: 'Different terms'}});
+  fireEvent.click(screen.getByRole('button', {name: 'Verify saved Custom licence text'}));
+  await screen.findByText('The text does not match the saved Custom licence.');
+  expect(sign.disabled).toBe(true);
+  fireEvent.change(input, {target: {value: text}});
+  fireEvent.click(screen.getByRole('button', {name: 'Verify saved Custom licence text'}));
+  expect((await screen.findByLabelText('Verified Custom licence text')).textContent).toContain(text.trim());
+  expect(sign.disabled).toBe(false);
+  fireEvent.click(sign);
+  await screen.findByText(/Licence signed. Your listing is not published yet/);
+  expect(vi.mocked(signInstruments).mock.calls[0][0].instruments[0].selection).toEqual(row.license_selection);
 });

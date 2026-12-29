@@ -28,7 +28,7 @@ import { RespondSettingsDeparture } from '@/components/onboarding/RespondSetupRe
 import { useToast } from '@/components/Toast';
 import { formatDate, formatPrice } from '@/lib/format';
 import type { BuyerOrder, SellerStats } from '@/types';
-import { orderStatusPresentation } from '@/lib/order-status';
+import { formatBuyerOrderRef, orderStatusPresentation } from '@/lib/order-status';
 import { AxiosError } from 'axios';
 import TotpQrCode from '@/components/TotpQrCode';
 import InternationalPayoutRequest from './InternationalPayoutRequest';
@@ -449,7 +449,11 @@ function OverviewVisit({ identity, retireVisit }: {
                 >
                   <div>
                     <p className="font-medium text-gray-900">{order.listing_title}</p>
-                    <p className="mt-1 text-xs text-gray-500">Ordered {formatDate(order.created_at)}</p>
+                    <p className="mt-1 text-xs text-gray-500">
+                      <span className="font-mono">{formatBuyerOrderRef(order)}</span>
+                      <span aria-hidden="true"> · </span>
+                      <span>Ordered {formatDate(order.created_at)}</span>
+                    </p>
                   </div>
                   <div className="flex items-center gap-3 text-sm">
                     <span className="text-gray-600">{orderStatusPresentation(order.status).label}</span>
@@ -663,11 +667,11 @@ function OverviewVisit({ identity, retireVisit }: {
                     </button>
                   )}
                   {sellerSecurityReady && !payoutsEnabled && (
-                    <section aria-labelledby="outside-stripe-countries" className="mt-4 border-t border-indigo-200 pt-4 text-sm">
-                      <h3 id="outside-stripe-countries" className="font-semibold text-gray-900">Outside Stripe-supported countries?</h3>
-                      <p className="mt-1 text-gray-600">You can publish now from your own cloud storage and set up payouts later. Published listings appear in search and can receive buyer inquiries. Checkout opens once payouts are set up.</p>
+                    <section aria-labelledby="where-stripe-pays" className="mt-4 border-t border-indigo-200 pt-4 text-sm">
+                      <h3 id="where-stripe-pays" className="font-semibold text-gray-900">Where Stripe can pay you</h3>
+                      <InternationalPayoutRequest isOwner={isOwner} className="mt-1" />
+                      <p className="mt-2 text-gray-600">You can publish now from your own cloud storage and set up payouts later. Published listings appear in search and can receive buyer inquiries. Checkout opens once payouts are set up.</p>
                       <Link href="/dashboard/seller-workspace" className="mt-1 inline-flex min-h-11 items-center text-indigo-700 underline">Connect cloud storage</Link>
-                      <InternationalPayoutRequest isOwner={isOwner} />
                     </section>
                   )}
                 </div>
@@ -675,6 +679,10 @@ function OverviewVisit({ identity, retireVisit }: {
             </div>
           </div>
         </div>
+      )}
+
+      {(isSellerActive || (isSellerProvisioning && !showSetupFlow)) && (
+        <InternationalPayoutRequest isOwner={isOwner} variant="notice" className="rounded-xl border border-amber-200 bg-white p-5 text-sm" />
       )}
 
       {isSellerActive && !listingsError && (
@@ -747,7 +755,7 @@ function OverviewVisit({ identity, retireVisit }: {
                 </div>
                 <div className="ml-5 w-0 flex-1">
                   <dl>
-                    <dt className="text-sm font-medium text-gray-500 leading-snug">Total Sales</dt>
+                    <dt className="text-sm font-medium text-gray-500 leading-snug">Published Listing Purchases</dt>
                     <dd>
                       <div className="text-2xl font-semibold text-gray-900">{stats?.total_sales ?? 0}</div>
                       <p className="text-sm text-gray-600">Purchases on currently published listings, across all time</p>

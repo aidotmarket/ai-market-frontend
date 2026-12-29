@@ -9,6 +9,7 @@ import { buildListingSummary } from '@/lib/listingSummary';
 import { resolveListingProvenance } from '@/lib/provenanceAttribution';
 import SchemaTable from '@/components/listings/SchemaTable';
 import PublisherCard from '@/components/listings/PublisherCard';
+import PublicListingShareButton from '@/components/listings/PublicListingShareButton';
 import {verifyCurrentListing, readPublicLicenseDisplay, CORRECTION_NOTICE} from '@/lib/publicPresentation';
 import { notFound, permanentRedirect } from 'next/navigation';
 import { headers } from 'next/headers';
@@ -24,7 +25,9 @@ import BuyerAtAGlance, {BuyerSamplePreview} from '@/components/listings/BuyerAtA
 import BuyButton from '@/components/BuyButton';
 import ListingPurchaseAdvisory from '@/components/ListingPurchaseAdvisory';
 import ListingPurchasePanel from '@/components/ListingPurchasePanel';
-import UsdcLargePurchaseRequest from '@/components/UsdcLargePurchaseRequest';
+import EnterpriseSettlementRequest from '@/components/EnterpriseSettlementRequest';
+import { enterpriseSettlementDisplayable } from '@/lib/enterprise-settlement';
+import { listingLocales, syntheticListingFetchOptions } from '@/lib/public-listing-read';
 import ScanFindingsBadge from '@/components/listings/ScanFindingsBadge';
 import BackendListingHtml from '@/components/BackendListingHtml';
 import { ListingTagPills } from '@/components/listing/ListingTagPill';
@@ -38,6 +41,8 @@ import ListingLicenseDisclosure from '@/components/ListingLicenseDisclosure';
 import PrePurchaseLicensor from '@/components/PrePurchaseLicensor';
 import { isListingLicenseDetails } from '@/lib/listingLicense';
 import { fetchListingForRequest, forwardedListing } from './listingRequest';
+import { canonicalListingRedirect, listingMetaDescription, listingSeoTitle } from '@/lib/listingSeo';
+import { LISTING_DETAILS_ID } from '@/lib/listing-details-anchor';
 
 export const dynamic = 'force-dynamic';
 
@@ -69,22 +74,36 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
   }
 
   const sample = generatedSampleState(listing) !== 'ordinary' ? samplePresentation(listing) : null;
-  const title = sample?.title ?? listing.title;
-  const description = sample ? sample.description
+  // <= 65-char document title (layout adds " | ai.market"), shared by Open Graph,
+  // Twitter and the image alt text; the seller's description cut to 160 chars.
+  // Withheld (undefined) copy stays omitted.
+  const title = listingSeoTitle(sample?.title ?? listing.title);
+  const sourceDescription = sample ? sample.description
     : 'summary' in listing ? listing.summary ?? undefined
-    : getListingAvailability(listing).kind === 'public-source-reference' ? listing.description?.slice(0, 200) || ''
-    : listing.short_description || listing.description?.slice(0, 200) || '';
+    : getListingAvailability(listing).kind === 'public-source-reference' ? listing.description || ''
+    : listing.short_description || listing.description || '';
+  const description = sourceDescription === undefined ? undefined : listingMetaDescription(sourceDescription);
   const descriptionMetadata = description === undefined ? {} : { description };
   const ogImage = listing.share_card_url || '/og/home.png';
+  // J7-03: a translated read (active_locale) is its own canonical; the plain address is x-default.
+  const plainUrl = `https://ai.market/listings/${listing.slug}`;
+  const locales = listingLocales(listing);
+  const localeUrl = (locale: string) => `${plainUrl}?${new URLSearchParams({lang: locale})}`;
+  const activeLocale = typeof listing.active_locale === 'string' && locales.includes(listing.active_locale)
+    ? listing.active_locale : undefined;
+  const canonical = activeLocale ? localeUrl(activeLocale) : plainUrl;
+  const languages = locales.length
+    ? {'x-default': plainUrl, ...Object.fromEntries(locales.map(locale => [locale, localeUrl(locale)]))}
+    : undefined;
 
   return {
     title,
     ...descriptionMetadata,
-    alternates: { canonical: `https://ai.market/listings/${listing.slug}` },
+    alternates: { canonical, ...(languages ? { languages } : {}) },
     openGraph: {
       title,
       ...descriptionMetadata,
-      url: `https://ai.market/listings/${listing.slug}`,
+      url: canonical,
       type: 'website',
       siteName: 'ai.market',
       images: [{ url: ogImage, width: 1200, height: 630, alt: title }],
@@ -139,6 +158,9 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
   if (!listing) {
     notFound();
   }
+  // Legacy seller-<uuid> or historical slug: send visitors and crawlers to the canonical keyword URL.
+  const canonicalRedirect = canonicalListingRedirect(slug, listing.slug, requestedVersionId);
+  if (canonicalRedirect) permanentRedirect(canonicalRedirect);
 
   const breadcrumbHref = listingsBreadcrumbHref(requestHeaders.get('referer'));
   if (generatedSampleState(listing) !== 'ordinary') {
@@ -161,14 +183,23 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
   const schemaColumns = Array.isArray(schemaSummary?.columns) ? schemaSummary.columns : [];
   const rowCount = listing.row_count;
   const shouldEmitJsonLd = shouldEmitDatasetJsonLd(listing);
-  const licenseDetails = isListingLicenseDetails(listing.license) ? listing.license : undefined;
+  const licenseDetails = isListingLicenseDetails(listing.license) ? listing.license :
+    listing.license != null && typeof listing.license !== 'string' ? null : undefined;
   const publicLicenseUrl = licenseDetails && typeof listing.jsonld?.license === 'string' &&
     listing.jsonld.license.startsWith('https://ai.market/licenses/')
     ? listing.jsonld.license : null;
   const legacyLicense = typeof listing.license === 'string' ? listing.license : null;
   const pendingSellerTerms = availability.kind === 'pending-seller-terms';
   const hidePurchasePanel = availability.kind === 'unavailable' && availability.hidePurchasePanel;
-  const purchaseDisabledReason = availability.kind === 'unavailable' ? availability.disabledReason : undefined;
+  const purchaseDisabledReason = availability.kind === 'unavailable' ? availability.disabledReason :
+    licenseDetails === null
+      ? 'The current licence could not be verified.' : undefined;
+  // Advisory placement only (default off): the server review and write decide every request.
+  const showEnterpriseRequest = !pendingSellerTerms && !hidePurchasePanel && !listing.purchase_hold_reason
+    && enterpriseSettlementDisplayable(listing, {
+      disabledReason: purchaseDisabledReason,
+      syntheticTraffic: syntheticListingFetchOptions(userAgent) !== undefined,
+    });
   const atAGlanceSummary = pendingSellerTerms && listing.at_a_glance
     ? {...listing.at_a_glance, sample_availability: undefined}
     : listing.at_a_glance;
@@ -222,7 +253,8 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
       <div className="group/listing grid grid-cols-1 lg:grid-cols-3 gap-8">
         {/* Main Content */}
         <div className="min-w-0 lg:col-span-2 space-y-8">
-          <div>
+          {/* Always rendered: the stable target for links to the public listing details. */}
+          <div id={LISTING_DETAILS_ID} tabIndex={-1} className="scroll-mt-24 focus:outline-none">
             {(!approved || approved.approved_display_html != null) && <h1 className="text-3xl font-bold text-gray-900 mb-2">{listing.title}</h1>}
             <div className="flex flex-wrap items-center gap-3 text-sm text-gray-500">
               {showHeaderProvenance && provenance && (
@@ -239,6 +271,8 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
               <span>{listing.view_count} views</span>
               <span>&middot;</span>
               <span>{listing.inquiry_count} inquiries</span>
+              {/* Unlisted and paused listings are noindex; only discoverable listings offer sharing. */}
+              {!listing.noindex && <PublicListingShareButton url={`https://ai.market/listings/${encodeURIComponent(listing.slug)}`} title={listing.title} />}
             </div>
             {(schemaHref || documentationHref) && (
               <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-sm font-medium text-indigo-700">
@@ -305,7 +339,7 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
             {licenseDetails?.code === 'standard' ? 'ai.market standard terms' : "Seller's own licence"}
           </Link>}
           {licenseDetails && !pendingSellerTerms && <PrePurchaseLicensor />}
-          {licenseDetails && (pendingSellerTerms || hidePurchasePanel) && <ListingLicenseDisclosure license={licenseDetails} />}
+          {licenseDetails && (pendingSellerTerms || hidePurchasePanel) && <ListingLicenseDisclosure license={licenseDetails} listingId={listing.id} />}
           {pendingSellerTerms && <div role="status" className="rounded-lg border border-amber-200 bg-amber-50 p-4 text-sm text-amber-950">
             <p className="font-medium">Not yet available to buy. The seller needs to accept the current terms.</p>
           </div>}
@@ -381,14 +415,7 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
                 disabledReason={purchaseDisabledReason}
               />
             )}
-            {!pendingSellerTerms && !hidePurchasePanel && !listing.purchase_hold_reason && (
-              <UsdcLargePurchaseRequest
-                listingId={listing.id}
-                slug={listing.slug}
-                title={listing.title}
-                pricing={listing.pricing}
-              />
-            )}
+            {showEnterpriseRequest && <EnterpriseSettlementRequest listingId={listing.id} slug={listing.slug} />}
           </div>
 
           {/* Legacy license */}

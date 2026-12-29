@@ -291,13 +291,14 @@ function SalesPageContent() {
       {pageState === 'active' && rows.length > 0 && (
         <>
           <p className="text-sm text-gray-600">
-            The amount you receive before card fees is the gross amount less ai.market’s 5% commission. If a card processing fee applies, it’s deducted from your payout. The amounts shown here exclude that fee.
+            The amount you receive before card fees is the gross amount less ai.market’s 5% commission. If a card processing fee applies, it’s deducted from your payout (Stripe’s actual processing fee depends on the buyer’s card and billing region, so no fixed rate applies before payout). The amounts shown here exclude that fee.
+            “Buyer paid” is when the buyer completed payment, not when you were paid out. After you deliver and mark an order as delivered, delivery is confirmed by the buyer (or automatically after the 7-day inspection window when scheduled); subject to checks and any hold under the Terms, standard Stripe payouts release 48 hours after confirmation (at least 30 days after buyer confirmation for international payouts). Where available, Order details shows the confirmation date and, once a payout is transferred, the net payout amount.
           </p>
           <div className="hidden md:block overflow-x-auto rounded-lg border border-gray-200">
             <table className="min-w-full text-sm">
               <thead className="bg-gray-50">
                 <tr>
-                  {['Sale', 'Listing', 'Gross (USD)', SELLER_AMOUNT_LABEL, 'Status', 'Paid'].map((label) => (
+                  {['Sale', 'Listing', 'Gross (USD)', SELLER_AMOUNT_LABEL, 'Status', 'Buyer paid'].map((label) => (
                     <th key={label} className="px-4 py-3 text-left font-medium text-gray-700">{label}</th>
                   ))}
                 </tr>
@@ -308,7 +309,7 @@ function SalesPageContent() {
                     <td className="px-4 py-3 font-mono text-xs text-gray-700">
                       <span>{order.order_number}</span>
                       <div className="mt-2"><SalesOrderDetails order={order} /></div>
-                      {order.license_record_available && <Link href={recordHref(order)} className="mt-2 block font-sans text-sm font-medium text-[#3F51B5] underline">License record</Link>}
+                      {order.license_record_available && <Link href={recordHref(order)} className="mt-2 block font-sans text-sm font-medium text-[#3F51B5] underline">Licence record</Link>}
                     </td>
                     <td className="px-4 py-3 text-gray-900">{order.listing_title}</td>
                     <td className="px-4 py-3 font-medium text-gray-900">{formatPrice(order.amount_cents / 100)}</td>
@@ -330,10 +331,10 @@ function SalesPageContent() {
                   <div><dt className="font-medium text-gray-500">Gross (USD)</dt><dd className="text-gray-900">{formatPrice(order.amount_cents / 100)}</dd></div>
                   <div><dt className="font-medium text-gray-500">{SELLER_AMOUNT_LABEL}</dt><dd className="text-gray-900">{formatPrice(order.seller_amount_cents / 100)}</dd></div>
                   <div><dt className="font-medium text-gray-500">Status</dt><dd>{renderStatus(order)}</dd></div>
-                  <div><dt className="font-medium text-gray-500">Paid</dt><dd className="text-gray-900">{renderPaid(order)}</dd></div>
+                  <div><dt className="font-medium text-gray-500">Buyer paid</dt><dd className="text-gray-900">{renderPaid(order)}</dd></div>
                 </dl>
                 <div className="mt-4"><SalesOrderDetails order={order} /></div>
-                {order.license_record_available && <Link href={recordHref(order)} className="mt-4 inline-block text-sm font-medium text-[#3F51B5] underline">License record</Link>}
+                {order.license_record_available && <Link href={recordHref(order)} className="mt-4 inline-block text-sm font-medium text-[#3F51B5] underline">Licence record</Link>}
               </article>
             ))}
           </div>

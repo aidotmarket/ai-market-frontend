@@ -3,7 +3,7 @@
 vi.mock('@/components/orders/PurchasedLicenseDisplay', () => ({default: () => <div data-purchased-evidence /> }));
 
 import { AxiosError } from 'axios';
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { BuyerOrderDetail, OrderEvent, Transaction } from '@/types';
 
@@ -14,7 +14,8 @@ const terms = vi.hoisted(() => ({ ensureTermsAccepted: vi.fn(), realGate: false 
 const legalApi = vi.hoisted(() => ({ getTermsAcceptanceStatus: vi.fn() }));
 vi.mock('@/api/legal', () => legalApi);
 vi.mock('@/components/legal/TermsAcceptanceForm', () => ({
-  default: ({ onAccepted }: { onAccepted: () => Promise<void> }) => <button onClick={() => void onAccepted()}>Accept terms</button>,
+  default: ({ onAccepted, acceptanceContext }: { onAccepted: () => Promise<void>; acceptanceContext?: string }) =>
+    <button data-acceptance-context={acceptanceContext} onClick={() => void onAccepted()}>Accept terms</button>,
 }));
 const auth = vi.hoisted(() => ({ userId: 'viewer-1', role: 'seller' }));
 const gatewayApi = vi.hoisted(() => ({ getGatewayDelivery: vi.fn(), reissueGatewayPermission: vi.fn(), reportGatewayProblem: vi.fn() }));
@@ -24,7 +25,7 @@ const ordersApi = vi.hoisted(() => ({
   getOrderAccess: vi.fn(),
   getOrderEvents: vi.fn(),
 }));
-const workspaceApi = vi.hoisted(() => ({ requestWorkspaceDownload: vi.fn(), requestWorkspaceFile: vi.fn() }));
+const workspaceApi = vi.hoisted(() => ({ requestWorkspaceDownload: vi.fn(), requestWorkspaceFile: vi.fn(), reportWorkspaceDownloadOutcome: vi.fn() }));
 vi.mock('@/api/sellerWorkspaceDownload', async (original) => ({
   ...await original<typeof import('@/api/sellerWorkspaceDownload')>(), ...workspaceApi,
 }));
@@ -39,14 +40,22 @@ vi.mock('next/navigation', () => ({
   useSearchParams: () => new URLSearchParams({ tx: navigation.txId, issue_report: navigation.issueProposal }),
 }));
 vi.mock('@/api/orders', () => ordersApi);
+// The problem report goes through the real session mutation unless a test replaces the post.
+const sessionMutation = vi.hoisted(() => ({ post: null as null | ((...args: unknown[]) => Promise<unknown>) }));
+vi.mock('@/api/session-mutation', async (original) => {
+  const actual = await original<typeof import('@/api/session-mutation')>();
+  return { ...actual, postSessionMutation: (...args: Parameters<typeof actual.postSessionMutation>) =>
+    sessionMutation.post ? sessionMutation.post(...args) : actual.postSessionMutation(...args) };
+});
 vi.mock('@/api/transactions', () => transactionsApi);
 vi.mock('@/store/auth', () => ({
   useAuthStore: <T,>(selector: (state: { user: { id: string; role: string } }) => T) => selector({
     user: { id: auth.userId, role: auth.role },
   }),
 }));
+const toast = vi.hoisted(() => vi.fn());
 vi.mock('@/components/Toast', () => ({
-  useToast: () => ({ toast: vi.fn() }),
+  useToast: () => ({ toast }),
 }));
 vi.mock('@/components/legal/TermsGate', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/components/legal/TermsGate')>();
@@ -125,19 +134,61 @@ describe('OrderDetailPage viewer relationship gating', () => {
 
   afterEach(() => {
     cleanup();
+    sessionMutation.post = null;
+    window.sessionStorage.clear();
     vi.clearAllMocks();
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
   });
 
-  it.each(['buyer', 'seller'] as const)('opens a private order report for the %s participant without a mail link', async role => {
+  it.each(['buyer', 'seller'] as const)('shows the plain problem report form to the %s participant instead of the allAI report', async role => {
     ordersApi.getOrder.mockResolvedValue(order(role === 'buyer'
       ? { buyer_id: auth.userId, seller_id: 'other' }
       : { seller_id: auth.userId, buyer_id: 'other' }));
     render(<OrderDetailPage />);
-    fireEvent.click(await screen.findByRole('button', { name: 'Report Issue' }));
-    expect(privateSupport.openReportIssue).toHaveBeenCalledWith('order-1');
-    expect(screen.queryByRole('link', { name: 'Report Issue' })).toBeNull();
+    const form = await screen.findByRole('region', { name: 'Report a problem' });
+    expect(within(form).getByRole('group', { name: 'What went wrong?' })).toBeTruthy();
+    expect(within(form).getAllByRole('radio')).toHaveLength(4);
+    expect(within(form).getByRole('textbox', { name: 'Tell us what happened' })).toBeTruthy();
+    expect(within(form).getByRole('button', { name: 'Send' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Report Issue' })).toBeNull();
+    expect(privateSupport.openReportIssue).not.toHaveBeenCalled();
+  });
+  it('keeps the choice and text across a forced sign-in when the refresh is refused with 401, for the same account only', async () => {
+    const refused = new AxiosError('Request failed with status code 401', 'ERR_BAD_REQUEST', undefined, undefined,
+      { status: 401, statusText: 'Unauthorized', data: { detail: 'Refresh token expired' }, headers: {}, config: {} as never });
+    let redirect!: () => void;
+    sessionMutation.post = () => new Promise((_, reject) => { redirect = () => reject(refused); });
+    const first = render(<OrderDetailPage />);
+    const form = await screen.findByRole('region', { name: 'Report a problem' });
+    fireEvent.click(within(form).getByRole('radio', { name: 'The download did not work' }));
+    fireEvent.change(within(form).getByRole('textbox', { name: 'Tell us what happened' }), { target: { value: 'Stopped at file 2 of 5' } });
+    fireEvent.click(within(form).getByRole('button', { name: 'Send' }));
+    // The refused refresh clears the session and the dashboard layout replaces the page with /login.
+    first.unmount();
+    await act(async () => redirect());
+    expect(window.localStorage.length).toBe(0);
+
+    auth.userId = 'someone-else';
+    ordersApi.getOrder.mockResolvedValue(order({ buyer_id: 'someone-else' }));
+    const other = render(<OrderDetailPage />);
+    const otherForm = await screen.findByRole('region', { name: 'Report a problem' });
+    expect((within(otherForm).getByRole('textbox') as HTMLTextAreaElement).value).toBe('');
+    expect(within(otherForm).getAllByRole('radio').some(radio => (radio as HTMLInputElement).checked)).toBe(false);
+    other.unmount();
+
+    auth.userId = 'viewer-1';
+    ordersApi.getOrder.mockResolvedValue(order());
+    const received = vi.fn().mockResolvedValue({ ticket_number: 'T-2026-000123', received_at: '2026-12-23T21:20:51Z', replies_in_account: true });
+    sessionMutation.post = received;
+    render(<OrderDetailPage />);
+    const again = await screen.findByRole('region', { name: 'Report a problem' });
+    expect((within(again).getByRole('radio', { name: 'The download did not work' }) as HTMLInputElement).checked).toBe(true);
+    expect((within(again).getByRole('textbox') as HTMLTextAreaElement).value).toBe('Stopped at file 2 of 5');
+    fireEvent.click(within(again).getByRole('button', { name: 'Send' }));
+    expect(await within(again).findByText(/Your ticket number is/)).toBeTruthy();
+    expect(received.mock.calls[0][1]).toEqual(expect.objectContaining({ category: 'download', description: 'Stopped at file 2 of 5' }));
+    expect(window.sessionStorage.length).toBe(0);
   });
   it('recovers the original linked proposal under the current session without a new report create', async () => {
     navigation.issueProposal = 'original-proposal';
@@ -386,7 +437,7 @@ describe('OrderDetailPage viewer relationship gating', () => {
     await waitFor(() => expect(screen.queryByText('Preparing download access...')).toBeNull());
     expect(screen.queryByRole('link', { name: /^Download/ })).toBeNull();
     expect(screen.queryByRole('button', { name: /Download|Refresh/ })).toBeNull();
-    expect(screen.getByRole('button', { name: 'Report Issue' })).toBeTruthy();
+    expect(screen.getByRole('region', { name: 'Report a problem' })).toBeTruthy();
   });
 
   it('keeps order details available when retained access is refused', async () => {
@@ -654,4 +705,139 @@ describe('OrderDetailPage viewer relationship gating', () => {
     }
   });
 
+});
+
+describe('OrderDetailPage Terms purposes', () => {
+  const ACCEPT_HEADING = { name: 'Accept Terms and Conditions' };
+  // What a server that knows `purpose` answers for every order action: no Terms check there.
+  const noTermsNeeded = async (_context: unknown, purpose: string) => ({ accepted: true, purpose, terms_required: false });
+  const referenceAccess = { delivery_type: 'reference', can_download: true, download_urls: [{ url: 'https://public.example.test/data.csv' }] };
+  const workspaceAccess = { order_id: 'order-1', is_delivered: true, is_revoked: false, access_open: true, downloads_remaining: 2, can_download: false };
+
+  beforeEach(() => {
+    terms.realGate = true;
+    vi.stubEnv('NEXT_PUBLIC_TERMS_GATE_ENFORCE', 'true');
+    navigation.orderId = 'order-1';
+    navigation.txId = 'tx-1';
+    navigation.issueProposal = '';
+    auth.userId = 'viewer-1';
+    auth.role = 'buyer';
+    gatewayApi.getGatewayDelivery.mockRejectedValue({ response: { status: 404, data: { error: { code: 'not_a_gateway_order' } } } });
+    ordersApi.getOrderEvents.mockResolvedValue([]);
+    ordersApi.getOrderAccess.mockResolvedValue({ can_download: false });
+  });
+  afterEach(() => {
+    cleanup();
+    vi.clearAllMocks();
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+  });
+
+  const actions = {
+    confirm: {
+      label: 'Confirm Receipt', purpose: 'order_confirm_receipt', signer: 'buyer', call: () => transactionsApi.confirmTransaction,
+      setup: () => {
+        ordersApi.getOrder.mockResolvedValue(order({ buyer_id: auth.userId, seller_id: 'seller-1' }));
+        transactionsApi.getTransaction.mockResolvedValue(transaction({ status: 'delivered' }));
+        transactionsApi.confirmTransaction.mockResolvedValue(transaction({ status: 'confirmed' }));
+      },
+    },
+    deliver: {
+      label: 'Mark Delivered', purpose: 'order_mark_delivered', signer: 'seller', call: () => transactionsApi.deliverTransaction,
+      setup: () => {
+        ordersApi.getOrder.mockResolvedValue(order({ buyer_id: 'buyer-1', seller_id: auth.userId }));
+        transactionsApi.getTransaction.mockResolvedValue(transaction({ status: 'fulfilling' }));
+        transactionsApi.deliverTransaction.mockResolvedValue(transaction({ status: 'delivered' }));
+      },
+    },
+  } as const;
+
+  for (const [mode, action] of Object.entries(actions)) {
+    it(`${mode}: asks ${action.purpose} and runs without a Terms box when the server needs none`, async () => {
+      action.setup();
+      legalApi.getTermsAcceptanceStatus.mockImplementation(noTermsNeeded);
+      render(<OrderDetailPage />);
+      fireEvent.click(await screen.findByRole('button', { name: action.label }));
+      await waitFor(() => expect(action.call()).toHaveBeenCalledOnce());
+      expect(legalApi.getTermsAcceptanceStatus).toHaveBeenCalledOnce();
+      expect(legalApi.getTermsAcceptanceStatus.mock.calls[0][1]).toBe(action.purpose);
+      expect(screen.queryByRole('heading', ACCEPT_HEADING)).toBeNull();
+    });
+
+    it(`${mode}: an older server's refusal still opens the Terms box, signed as the ${action.signer}`, async () => {
+      action.setup();
+      legalApi.getTermsAcceptanceStatus.mockResolvedValue({ accepted: false, purpose: null, terms_required: null });
+      render(<OrderDetailPage />);
+      fireEvent.click(await screen.findByRole('button', { name: action.label }));
+      await screen.findByRole('heading', ACCEPT_HEADING);
+      expect(action.call()).not.toHaveBeenCalled();
+      const accept = screen.getByRole('button', { name: 'Accept terms' });
+      expect(accept.getAttribute('data-acceptance-context')).toBe(action.signer);
+      fireEvent.click(accept);
+      await waitFor(() => expect(action.call()).toHaveBeenCalledOnce());
+    });
+
+    it(`${mode}: an unreadable status stops the action under enforcement, as before`, async () => {
+      action.setup();
+      legalApi.getTermsAcceptanceStatus.mockRejectedValue(new Error('status down'));
+      render(<OrderDetailPage />);
+      fireEvent.click(await screen.findByRole('button', { name: action.label }));
+      await waitFor(() => expect(toast).toHaveBeenCalledWith('Could not verify terms acceptance. Please try again.', 'error'));
+      expect(action.call()).not.toHaveBeenCalled();
+      expect(screen.queryByRole('heading', ACCEPT_HEADING)).toBeNull();
+    });
+
+    it.each([403, 503])(`${mode}: still reports a %s from the action itself`, async (status) => {
+      action.setup();
+      legalApi.getTermsAcceptanceStatus.mockImplementation(noTermsNeeded);
+      action.call().mockRejectedValue(new AxiosError('refused', 'ERR_BAD_REQUEST', undefined, undefined,
+        { status, data: { detail: { code: status === 403 ? 'TERMS_ACCEPTANCE_REQUIRED' : 'TERMS_CHECK_UNAVAILABLE' } } } as never));
+      render(<OrderDetailPage />);
+      const button = await screen.findByRole('button', { name: action.label });
+      fireEvent.click(button);
+      await waitFor(() => expect(toast).toHaveBeenCalledWith(expect.any(String), 'error'));
+      expect(toast).not.toHaveBeenCalledWith(expect.anything(), 'success');
+      await waitFor(() => expect((screen.getByRole('button', { name: action.label }) as HTMLButtonElement).disabled).toBe(false));
+    });
+  }
+
+  it('reference download: asks order_download and opens on the first click without a Terms box', async () => {
+    legalApi.getTermsAcceptanceStatus.mockImplementation(noTermsNeeded);
+    const open = vi.spyOn(window, 'open').mockReturnValue(null);
+    ordersApi.getOrder.mockResolvedValue({ ...order(), status: 'delivered' });
+    ordersApi.getOrderAccess.mockResolvedValue(referenceAccess);
+    render(<OrderDetailPage />);
+    const button = await screen.findByRole('button', { name: 'Download' });
+    await waitFor(() => expect(legalApi.getTermsAcceptanceStatus).toHaveBeenCalledOnce());
+    expect(legalApi.getTermsAcceptanceStatus.mock.calls[0][1]).toBe('order_download');
+    fireEvent.click(button);
+    expect(open).toHaveBeenCalledExactlyOnceWith('https://public.example.test/data.csv', '_blank', 'noopener,noreferrer');
+    expect(screen.queryByRole('heading', ACCEPT_HEADING)).toBeNull();
+  });
+
+  it('workspace download: asks order_download and continues without a Terms box', async () => {
+    legalApi.getTermsAcceptanceStatus.mockImplementation(noTermsNeeded);
+    ordersApi.getOrder.mockResolvedValue({ ...order(), status: 'partially_refunded', workspace_delivery: true });
+    ordersApi.getOrderAccess.mockResolvedValue(workspaceAccess);
+    render(<OrderDetailPage />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Continue to download' }));
+    expect(await screen.findByRole('button', { name: 'Download files' })).toBeTruthy();
+    expect(legalApi.getTermsAcceptanceStatus).toHaveBeenCalledOnce();
+    expect(legalApi.getTermsAcceptanceStatus.mock.calls[0][1]).toBe('order_download');
+    expect(screen.queryByRole('heading', ACCEPT_HEADING)).toBeNull();
+    // The licence gate stays on the server: the download itself is still refused or allowed there.
+    expect(workspaceApi.requestWorkspaceDownload).not.toHaveBeenCalled();
+  });
+
+  it.each(['reference', 'workspace'] as const)('%s download: an older server refusal still asks for Terms, as before', async (kind) => {
+    legalApi.getTermsAcceptanceStatus.mockResolvedValue({ accepted: false, purpose: null, terms_required: null });
+    ordersApi.getOrder.mockResolvedValue(kind === 'reference' ? { ...order(), status: 'delivered' } : { ...order(), status: 'partially_refunded', workspace_delivery: true });
+    ordersApi.getOrderAccess.mockResolvedValue(kind === 'reference' ? referenceAccess : workspaceAccess);
+    render(<OrderDetailPage />);
+    fireEvent.click(await screen.findByRole('button', { name: kind === 'reference' ? 'Download' : 'Continue to download' }));
+    await screen.findByRole('heading', ACCEPT_HEADING);
+    expect(screen.getByRole('button', { name: 'Accept terms' }).getAttribute('data-acceptance-context')).toBe('buyer');
+    expect(screen.queryByRole('button', { name: 'Download files' })).toBeNull();
+    expect(screen.queryByRole('link', { name: /Open download/ })).toBeNull();
+  });
 });

@@ -43,7 +43,7 @@ it.each([[false,false],[true,false],[false,true],[true,true]])('buyer renders ve
  const dialog = screen.getByRole('dialog', {name: 'Read licence'});
  const reader = within(dialog);
  const content = reader.getByRole('region', {name: 'Read licence'});
- expect(content.classList.contains('overflow-auto')).toBe(true);
+ expect(content.classList.contains('overflow-y-auto')).toBe(true);
  expect(content.classList.contains('max-h-[75dvh]')).toBe(true);
  expect(content.tabIndex).toBe(0);
  expect(document.activeElement).toBe(content);
@@ -68,7 +68,7 @@ it.each([[false,false],[true,false],[false,true],[true,true]])('buyer renders ve
   expect(blob.size).toBe(bytes.length);
   expect(Array.from(new Uint8Array(await blob.arrayBuffer()))).toEqual(Array.from(bytes));
  }
- const fingerprint = reader.getByText('SHA-256 fingerprints');
+ const fingerprint = reader.getByText('Technical details');
  const lastControl = tampered ? fingerprint : reader.getByRole('link', {name: 'Open in new tab'});
  const close = reader.getByRole('button', {name: 'Close'});
  close.focus();
@@ -166,11 +166,12 @@ it.each(['1.0','1.1'])('verifies and links the backend standard/covenant version
  const covenantReader = within(covenantDetails);
  expect(covenantReader.getByText(covenant)).toBeTruthy();
  expect(covenantReader.getByRole('link', {name: 'Open covenant in new tab'}).getAttribute('href')).toBe(`/licenses/marketplace-listing/${version}`);
- const fingerprint = reader.getByText('SHA-256 fingerprints');
+ const fingerprint = reader.getByText('Technical details');
  const fingerprints = fingerprint.closest('details')!;
  expect(fingerprints.open).toBe(false);
  fireEvent.click(fingerprint);
  expect(fingerprints.open).toBe(true);
+ expect(within(fingerprints).getByText('These are the SHA-256 values of our licence records. They are different from the checksum of a downloaded file.')).toBeTruthy();
  expect(within(fingerprints).getByText(hash)).toBeTruthy();
  expect(within(fingerprints).getByText(covenantHash)).toBeTruthy();
  expect(fetched).toHaveBeenCalledWith(`/licenses/marketplace-listing/${version}?download=1`,expect.anything());

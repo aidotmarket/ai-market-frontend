@@ -1,5 +1,56 @@
+import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { unstable_getResponseFromNextConfig } from 'next/experimental/testing/server';
+import { unstable_doesMiddlewareMatch, unstable_getResponseFromNextConfig } from 'next/experimental/testing/server';
+import { SUPPORT_ACCOUNT_PATH, SUPPORT_RECOVERY_PATHS } from './lib/support-private-policy';
+import { config as middlewareConfig } from './middleware';
+
+describe('outer security headers', () => {
+  it.each(['/', '/requests/example', '/.well-known/security.txt'])('protects public %s', async path => {
+    const { default: nextConfig } = await import('./next.config');
+    const response = await unstable_getResponseFromNextConfig({ url: `https://ai.market${path}`, nextConfig });
+    expect(response.status).toBe(200);
+    expect(response.headers.get('X-Content-Type-Options')).toBe('nosniff');
+    expect(response.headers.get('X-Frame-Options')).toBe('DENY');
+    expect(response.headers.get('Referrer-Policy')).toBe('strict-origin-when-cross-origin');
+    expect(response.headers.get('Permissions-Policy')).toBe('camera=(), microphone=(), geolocation=()');
+    expect(response.headers.get('Strict-Transport-Security')).toBe('max-age=31536000; includeSubDomains');
+    expect(response.headers.get('Content-Security-Policy')).toBe("frame-ancestors 'none'");
+  });
+
+  it('keeps other support API paths private', async () => {
+    const { default: nextConfig } = await import('./next.config');
+    const response = await unstable_getResponseFromNextConfig({ url: 'https://ai.market/api/v1/support/example', nextConfig });
+    expect(response.headers.get('Cache-Control')).toBe('private, no-store');
+    expect(response.headers.get('Referrer-Policy')).toBe('no-referrer');
+  });
+
+  it.each([SUPPORT_ACCOUNT_PATH, ...SUPPORT_RECOVERY_PATHS])('leaves CSP to the support handler for %s', async source => {
+    const { default: nextConfig } = await import('./next.config');
+    const path = source.replace(':ticket', '11111111-1111-4111-8111-111111111111');
+    for (const query of ['', '?redirect=%2Fconfirm%2Fexample']) {
+      const response = await unstable_getResponseFromNextConfig({ url: `https://ai.market${path}${query}`, nextConfig });
+      expect(response.headers.get('Cache-Control')).toBe('private, no-store');
+      expect(response.headers.get('Referrer-Policy')).toBe('no-referrer');
+      expect(response.headers.get('Content-Security-Policy')).toBeNull();
+    }
+  });
+});
+
+it('publishes a current security.txt outside middleware', () => {
+  const path = '/.well-known/security.txt';
+  expect(unstable_doesMiddlewareMatch({ config: middlewareConfig, nextConfig: {}, url: path })).toBe(false);
+  const lines = readFileSync(`public${path}`, 'utf8').trim().split(/\r?\n/);
+  expect(lines).toContain('Contact: mailto:support@ai.market');
+  expect(lines).toContain('Preferred-Languages: en, es, zh');
+  expect(lines).toContain(`Canonical: https://ai.market${path}`);
+  const expires = lines.find(line => line.startsWith('Expires: '))?.slice('Expires: '.length) ?? '';
+  expect(expires).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+  const expiry = new Date(expires);
+  expect(expiry.toISOString()).toBe(expires);
+  const now = new Date();
+  expect(expiry.getTime()).toBeGreaterThan(now.getTime());
+  expect(expiry.getTime()).toBeLessThan(now.setUTCFullYear(now.getUTCFullYear() + 1));
+});
 
 describe('canonical auth origin', () => {
   const request = '/requests/i-need-an-entirely-synthetic-retail-sales-dataset-to-test-a-sales-292929f3';
@@ -172,7 +223,8 @@ describe('next.config request discovery rewrites', () => {
 
 describe('checkout handoff token privacy', () => {
   it.each([`/checkout/h/${'a'.repeat(43)}`, `/confirm/11111111-1111-4111-8111-111111111111?t=${'a'.repeat(43)}`,
-    `/login?redirect=${encodeURIComponent('/checkout/h/' + 'a'.repeat(43))}`])('protects %s from cache, referrers and framing', async path => {
+    `/login?redirect=${encodeURIComponent('/checkout/h/' + 'a'.repeat(43))}`,
+    '/login?redirect=%2Fconfirm%2Fexample'])('protects %s from cache, referrers and framing', async path => {
     const { default: nextConfig } = await import('./next.config');
     const response = await unstable_getResponseFromNextConfig({ url: `https://ai.market${path}`, nextConfig });
     expect(response.headers.get('cache-control')).toBe('no-store');

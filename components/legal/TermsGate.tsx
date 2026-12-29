@@ -2,15 +2,22 @@
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import Link from 'next/link';
-import { getTermsAcceptanceStatus, type TermsAcceptanceContext, type TermsPartyContext } from '@/api/legal';
+import { getTermsAcceptanceStatus, type TermsPartyContext, type TermsPurpose } from '@/api/legal';
 import { useToast } from '@/components/Toast';
 import { useAuthStore } from '@/store/auth';
 import TermsAcceptanceForm, { type TermsAcceptancePrefill } from '@/components/legal/TermsAcceptanceForm';
-import { getTermsPartyContext, isTermsGateEnforced } from '@/components/legal/termsContext';
+import { getTermsPartyContext, isTermsGateEnforced, TERMS_PURPOSE_ACCEPTANCE_CONTEXT } from '@/components/legal/termsContext';
 
 type PendingAction = () => unknown | Promise<unknown>;
 
-export function useTermsGate(acceptanceContext: TermsAcceptanceContext = 'buyer', options: { preloadAcceptance?: boolean; requireAcceptance?: boolean; actionContextKey?: string } = {}) {
+/**
+ * Asks the server whether it would accept this user's Terms for `purpose` before running an action.
+ * An action the server checks no Terms for (`terms_required: false`) runs without a Terms box.
+ * The party scope is only used to record a new acceptance, signed for the purpose's side.
+ * The gated endpoint stays authoritative: callers still handle its own 403/503.
+ */
+export function useTermsGate(purpose: TermsPurpose, options: { preloadAcceptance?: boolean; requireAcceptance?: boolean; actionContextKey?: string } = {}) {
+  const acceptanceContext = TERMS_PURPOSE_ACCEPTANCE_CONTEXT[purpose];
   const user = useAuthStore((s) => s.user);
   const { toast } = useToast();
   const [promptContext, setPromptContext] = useState<TermsPartyContext | null>(null);
@@ -34,17 +41,17 @@ export function useTermsGate(acceptanceContext: TermsAcceptanceContext = 'buyer'
     setPromptVisit(null);
     setAcceptedContextKey(null);
     return () => { visitRef.current = null; };
-  }, [contextKey, acceptanceContext, actionContextKey]);
+  }, [contextKey, purpose, actionContextKey]);
 
   useEffect(() => {
     if (!preloadAcceptance || !contextKey) return;
     const visit = visitRef.current;
     let cancelled = false;
-    getTermsAcceptanceStatus(JSON.parse(contextKey) as TermsPartyContext).then((status) => {
+    getTermsAcceptanceStatus(JSON.parse(contextKey) as TermsPartyContext, purpose).then((status) => {
       if (!cancelled && visitRef.current === visit && status.accepted) setAcceptedContextKey(contextKey);
     }).catch(() => { /* Click-time verification can retry. */ });
     return () => { cancelled = true; };
-  }, [contextKey, preloadAcceptance, acceptanceContext, actionContextKey]);
+  }, [contextKey, preloadAcceptance, purpose, actionContextKey]);
 
   const ensureTermsAccepted = useCallback(async <T,>(action: () => T | Promise<T>, prefill?: TermsAcceptancePrefill): Promise<T | undefined> => {
     const visit = visitRef.current;
@@ -61,7 +68,7 @@ export function useTermsGate(acceptanceContext: TermsAcceptanceContext = 'buyer'
     setCheckingTerms(true);
     let accepted = false;
     try {
-      const status = await getTermsAcceptanceStatus(context);
+      const status = await getTermsAcceptanceStatus(context, purpose);
       accepted = status.accepted;
     } catch {
       if (!isCurrent()) return;
@@ -96,7 +103,7 @@ export function useTermsGate(acceptanceContext: TermsAcceptanceContext = 'buyer'
 
     toast('Please review and accept the ai.market Terms and Conditions.', 'info');
     return await action();
-  }, [contextKey, preloadAcceptance, requireAcceptance, termsAccepted, toast, user, actionContextKey, acceptanceContext]);
+  }, [contextKey, preloadAcceptance, requireAcceptance, termsAccepted, toast, user, actionContextKey, purpose]);
 
   const TermsGatePrompt = useCallback(() => {
     if (!promptContext || !promptVisit || visitRef.current !== promptVisit) return null;

@@ -1,3 +1,4 @@
+import {AI_USE_MODE_EVALUATION_ONLY, licenseDocumentPath} from '@/lib/licenseStock';
 import type { GeneratedSampleFields } from '@/types';
 
 export const SAMPLE_COPY = 'SAMPLE — generated marketplace example. Display only; not for sale. No dataset, model, download or live API service is supplied.';
@@ -52,8 +53,14 @@ export function samplePresentation(value: { title?: string | null } & GeneratedS
  * a contractual variant from retained JSON-LD. Saved tuple reconciliation and
  * hash validation remain backend responsibilities. */
 export function sampleStandardDocument(license: unknown): string | null {
-  if (!record(license) || license.code !== 'standard' || !['1.0', '1.1'].includes(String(license.version)) ||
-      !record(license.params) || Object.keys(license.params).length !== 1 || typeof license.params.ai_training !== 'boolean') return null;
-  const expected = `https://ai.market/licenses/standard/${license.version}/${license.params.ai_training ? 'ai-training' : 'no-ai-training'}`;
+  if (!record(license) || license.code !== 'standard' || (license.version !== '1.0' && license.version !== '1.1') ||
+      !record(license.params) || typeof license.params.ai_training !== 'boolean') return null;
+  const mode = license.params.ai_use_mode;
+  if (Object.hasOwn(license.params, 'ai_use_mode')) {
+    if (mode !== AI_USE_MODE_EVALUATION_ONLY || license.version !== '1.1' ||
+        license.params.ai_training !== false || Object.keys(license.params).length !== 2) return null;
+  } else if (Object.keys(license.params).length !== 1) return null;
+  const expected = `https://ai.market${licenseDocumentPath('standard', license.params.ai_training, license.version,
+    mode === AI_USE_MODE_EVALUATION_ONLY ? mode : undefined)}`;
   return license.full_text_url === expected || license.full_text_url === expected.replace('https://ai.market', '') ? expected : null;
 }

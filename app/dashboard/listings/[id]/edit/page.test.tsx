@@ -7,6 +7,7 @@ import { ToastProvider, useToast } from '@/components/Toast';
 import { ACTION_AUTH_REFRESH } from '@/lib/action-auth-error';
 import { LISTING_ACTION_FALLBACK } from '@/lib/listing-action-error';
 import { publicListingPriceCopy } from '@/lib/public-listing-price';
+import { useAuthStore } from '@/store/auth';
 
 const routerPush = vi.hoisted(() => vi.fn());
 const router = vi.hoisted(() => ({ push: routerPush }));
@@ -796,5 +797,200 @@ describe('EditListingPage', () => {
     expect(save.disabled).toBe(true);
     fireEvent.change(field, { target: { value: '😀'.repeat(10000) } });
     expect(save.disabled).toBe(false);
+  });
+
+  describe('seller Terms before a first publication', () => {
+    const required = { response: { status: 403, data: { detail: {
+      code: 'TERMS_ACCEPTANCE_REQUIRED', terms_url: 'https://evil.test/terms', acceptance_url: 'https://evil.test/accept',
+      web_path: '//evil.test/legal/terms/accept?context=seller',
+    } } } };
+    const unavailable = { response: { status: 503, data: { detail: { code: 'TERMS_CHECK_UNAVAILABLE', retryable: true } } } };
+    const acceptHref = '/legal/terms/accept?context=seller&redirect=%2Fdashboard%2Flistings%2Flisting-1%2Fedit';
+    const initialAuth = useAuthStore.getInitialState();
+    afterEach(() => { useAuthStore.setState(initialAuth, true); sessionStorage.clear(); });
+
+    async function publishRefused(error: unknown) {
+      listingsApi.getListing.mockResolvedValue({ ...baseListing, status: 'unlisted' });
+      listingsApi.publishListing.mockRejectedValueOnce(error);
+      render(<EditListingPage />);
+      fireEvent.click(await screen.findByRole('button', { name: 'Publish' }));
+      return screen.findByText(/Terms/, { selector: '[role="alert"] p' });
+    }
+
+    it('asks for Terms with a fixed acceptance link that returns to this editor', async () => {
+      const message = await publishRefused(required);
+      expect(message.textContent).toBe('Accept the current Terms to publish this listing. Your draft is saved.');
+      const alert = message.closest('[role="alert"]') as HTMLElement;
+      const link = within(alert).getByRole('link', { name: 'Review and accept Terms' });
+      expect(link.getAttribute('href')).toBe(acceptHref);
+      link.focus();
+      expect(document.activeElement).toBe(link);
+      expect(toast).not.toHaveBeenCalledWith(expect.anything(), 'error');
+      expect(screen.getByText('unlisted')).toBeTruthy();
+      expect(document.body.innerHTML).not.toContain('evil.test');
+    });
+
+    it('offers a retry when the Terms check is unavailable and publishes on retry', async () => {
+      const message = await publishRefused(unavailable);
+      expect(message.textContent).toBe("We couldn't check your Terms acceptance. Your draft is saved. Try again.");
+      const alert = message.closest('[role="alert"]') as HTMLElement;
+      expect(within(alert).queryByRole('link')).toBeNull();
+      fireEvent.click(within(alert).getByRole('button', { name: 'Try again' }));
+      await waitFor(() => expect(listingsApi.publishListing).toHaveBeenCalledTimes(2));
+      expect(await screen.findByText('published')).toBeTruthy();
+      expect(screen.queryByText(/Terms acceptance/)).toBeNull();
+    });
+
+    it.each([
+      ['Terms refusal', required, 'Accept the current Terms to publish this listing. Your draft is saved, but your latest changes are not. Save them before you review the Terms.'],
+      ['Terms check outage', unavailable, "We couldn't check your Terms acceptance. Your draft is saved, but your latest changes are not. Try again."],
+    ])('does not claim unsaved edits are saved on a %s, until they are saved', async (_name, error, unsavedText) => {
+      listingsApi.getListing.mockResolvedValue({ ...baseListing, status: 'unlisted' });
+      listingsApi.publishListing.mockRejectedValueOnce(error);
+      render(<EditListingPage />);
+      fireEvent.change(await screen.findByLabelText('Title'), { target: { value: 'Edited title' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Publish' }));
+      expect((await screen.findByText(unsavedText)).closest('[role="alert"]')).toBeTruthy();
+      fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
+      await waitFor(() => expect(toast).toHaveBeenCalledWith('Listing saved', 'success'));
+      expect(screen.queryByText(unsavedText)).toBeNull();
+      expect(screen.getByText(/Your draft is saved\./)).toBeTruthy();
+    });
+
+    it.each([
+      ['another 403', { response: { status: 403, data: { detail: { code: 'SELLER_SUSPENDED' } } } }],
+      ['a 403 string detail', { response: { status: 403, data: { detail: 'TERMS_ACCEPTANCE_REQUIRED' } } }],
+      ['the Terms code on a 503', { response: { status: 503, data: { detail: { code: 'TERMS_ACCEPTANCE_REQUIRED' } } } }],
+      ['another 503', { response: { status: 503, data: { detail: 'Listing publication is unavailable' } } }],
+      ['the outage code on a 403', { response: { status: 403, data: { detail: { code: 'TERMS_CHECK_UNAVAILABLE' } } } }],
+    ])('keeps the existing publish error for %s', async (_name, error) => {
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      listingsApi.getListing.mockResolvedValue({ ...baseListing, status: 'unlisted' });
+      listingsApi.publishListing.mockRejectedValueOnce(error);
+      render(<EditListingPage />);
+      fireEvent.click(await screen.findByRole('button', { name: 'Publish' }));
+      await waitFor(() => expect(toast).toHaveBeenCalledWith(expect.any(String), 'error'));
+      expect(screen.queryByText(/Terms acceptance|Accept the current Terms/)).toBeNull();
+      expect(screen.queryByRole('link', { name: 'Review and accept Terms' })).toBeNull();
+    });
+
+    it('keeps the licence choice through the acceptance round trip and publishes it after return', async () => {
+      useAuthStore.setState({ ...initialAuth, user: { id: 'seller-1' } as never, token: 'token', isAuthenticated: true, hydrated: true }, true);
+      listingsApi.getListing.mockResolvedValue({ ...baseListing, status: 'unlisted' });
+      capabilitiesApi.getSellerWorkspaceCapabilities.mockResolvedValue({ listing_licenses: true });
+      listingsApi.publishListing.mockRejectedValueOnce(required);
+      const first = render(<EditListingPage />);
+      await screen.findByRole('button', { name: 'Publish' });
+      fireEvent.click(screen.getByLabelText('Allow AI/ML training'));
+      const publish = await completeLicence();
+      fireEvent.click(publish);
+      expect((await screen.findByRole('link', { name: 'Review and accept Terms' })).getAttribute('href')).toBe(acceptHref);
+      const sent = listingsApi.publishListing.mock.calls[0][1];
+      expect(sent.ai_training).toBe(false);
+      first.unmount();
+
+      // The acceptance page sends the seller back to the same editor.
+      render(<EditListingPage />);
+      const again = await screen.findByRole('button', { name: 'Publish' }) as HTMLButtonElement;
+      expect((screen.getByLabelText('Allow AI/ML training') as HTMLInputElement).checked).toBe(false);
+      expect((screen.getByLabelText('Signer full name') as HTMLInputElement).value).toBe('Sam Seller');
+      await waitFor(() => expect(again.disabled).toBe(false));
+      fireEvent.click(again);
+      await waitFor(() => expect(listingsApi.publishListing).toHaveBeenCalledTimes(2));
+      expect(listingsApi.publishListing.mock.calls[1][1]).toEqual(sent);
+      expect(await screen.findByText('published')).toBeTruthy();
+      expect(sessionStorage.length).toBe(0);
+    });
+
+    const licenceKey = 'seller-terms-licence:seller-1:listing-1';
+    async function refusedWithLicence() {
+      useAuthStore.setState({ ...initialAuth, user: { id: 'seller-1' } as never, token: 'token', isAuthenticated: true, hydrated: true }, true);
+      listingsApi.getListing.mockResolvedValue({ ...baseListing, status: 'unlisted' });
+      capabilitiesApi.getSellerWorkspaceCapabilities.mockResolvedValue({ listing_licenses: true });
+      listingsApi.publishListing.mockRejectedValueOnce(required);
+      render(<EditListingPage />);
+      await screen.findByRole('button', { name: 'Publish' });
+      const publish = await completeLicence();
+      fireEvent.click(publish);
+      await screen.findByRole('link', { name: 'Review and accept Terms' });
+      expect(sessionStorage.getItem(licenceKey)).not.toBeNull();
+      return publish;
+    }
+
+    it('removes the kept licence choice once the listing is published in the same tab', async () => {
+      const publish = await refusedWithLicence();
+      // Terms accepted in another tab; the seller publishes here.
+      await waitFor(() => expect(publish.disabled).toBe(false));
+      fireEvent.click(publish);
+      expect(await screen.findByText('published')).toBeTruthy();
+      expect(sessionStorage.getItem(licenceKey)).toBeNull();
+    });
+
+    it('stores the licence choice the seller changes after a Terms refusal in place of the kept one', async () => {
+      await refusedWithLicence();
+      expect(JSON.parse(sessionStorage.getItem(licenceKey)!).ai_training).toBe(true);
+      fireEvent.click(screen.getByLabelText('Allow AI/ML training'));
+      expect(JSON.parse(sessionStorage.getItem(licenceKey)!).ai_training).toBe(false);
+    });
+
+    it('brings back the licence choice the seller changed after a Terms refusal', async () => {
+      await refusedWithLicence();
+      fireEvent.click(screen.getByLabelText('Allow AI/ML training'));
+      cleanup();
+
+      // The acceptance page sends the seller back to the same editor.
+      render(<EditListingPage />);
+      await screen.findByRole('button', { name: 'Publish' });
+      expect((screen.getByLabelText('Allow AI/ML training') as HTMLInputElement).checked).toBe(false);
+      expect((screen.getByLabelText('Signer full name') as HTMLInputElement).value).toBe('Sam Seller');
+    });
+
+    it('stores no licence choice when the seller changes it after a Terms check outage', async () => {
+      useAuthStore.setState({ ...initialAuth, user: { id: 'seller-1' } as never, token: 'token', isAuthenticated: true, hydrated: true }, true);
+      listingsApi.getListing.mockResolvedValue({ ...baseListing, status: 'unlisted' });
+      capabilitiesApi.getSellerWorkspaceCapabilities.mockResolvedValue({ listing_licenses: true });
+      listingsApi.publishListing.mockRejectedValueOnce(unavailable);
+      render(<EditListingPage />);
+      fireEvent.click(await completeLicence());
+      await screen.findByText("We couldn't check your Terms acceptance. Your draft is saved. Try again.");
+      fireEvent.click(screen.getByLabelText('Allow AI/ML training'));
+      expect(sessionStorage.length).toBe(0);
+    });
+
+    it.each([
+      ['an array', []],
+      ['a string', 'licence'],
+      ['a number', 7],
+    ])('ignores a kept licence choice that is %s, like a server value', async (_shape, kept) => {
+      useAuthStore.setState({ ...initialAuth, user: { id: 'seller-1' } as never, token: 'token', isAuthenticated: true, hydrated: true }, true);
+      sessionStorage.setItem(licenceKey, JSON.stringify(kept));
+      listingsApi.getListing.mockResolvedValue({ ...baseListing, status: 'unlisted' });
+      capabilitiesApi.getSellerWorkspaceCapabilities.mockResolvedValue({ listing_licenses: true });
+      render(<EditListingPage />);
+      await screen.findByRole('button', { name: 'Publish' });
+      expect((screen.getByLabelText('Allow AI/ML training') as HTMLInputElement).checked).toBe(true);
+      expect(sessionStorage.getItem(licenceKey)).toBeNull();
+      await completeLicence();
+      expect(screen.queryByText(/Terms acceptance|Accept the current Terms/)).toBeNull();
+    });
+
+    it('keeps the Terms notice and focus on its disabled retry while the retry runs', async () => {
+      let settle: (value: unknown) => void = () => {};
+      listingsApi.getListing.mockResolvedValue({ ...baseListing, status: 'unlisted' });
+      listingsApi.publishListing.mockRejectedValueOnce(unavailable).mockReturnValueOnce(new Promise(resolve => { settle = resolve; }));
+      render(<EditListingPage />);
+      fireEvent.click(await screen.findByRole('button', { name: 'Publish' }));
+      const alert = (await screen.findByText("We couldn't check your Terms acceptance. Your draft is saved. Try again.")).closest('[role="alert"]') as HTMLElement;
+      const retry = within(alert).getByRole('button', { name: 'Try again' }) as HTMLButtonElement;
+      retry.focus();
+      fireEvent.click(retry);
+      await waitFor(() => expect(listingsApi.publishListing).toHaveBeenCalledTimes(2));
+      expect(retry.isConnected).toBe(true);
+      expect(retry.disabled).toBe(true);
+      expect(document.activeElement).toBe(retry);
+      await act(async () => { settle({}); });
+      expect(await screen.findByText('published')).toBeTruthy();
+      expect(screen.queryByText(/Terms acceptance/)).toBeNull();
+    });
   });
 });

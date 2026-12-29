@@ -1,4 +1,5 @@
 import type { MetadataRoute } from 'next';
+import { getAllPosts } from '@/lib/blog';
 
 export const dynamic = 'force-dynamic';
 
@@ -23,6 +24,23 @@ function safeLastMod(value?: string | null): Date | undefined {
   if (!value) return undefined;
   const parsed = new Date(value);
   return Number.isNaN(parsed.getTime()) ? undefined : parsed;
+}
+
+function loadBlogPages(): MetadataRoute.Sitemap {
+  try {
+    return getAllPosts().map((post) => {
+      const lastModified = safeLastMod(post.date);
+      return {
+        url: `${SITE_URL}/blog/${post.slug}`,
+        ...(lastModified ? { lastModified } : {}),
+        changeFrequency: 'monthly' as const,
+        priority: 0.7,
+      };
+    });
+  } catch (error) {
+    console.error('Failed to read blog posts for sitemap:', error);
+    return [];
+  }
 }
 
 async function loadPages(
@@ -90,6 +108,36 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
       priority: 0.8,
     },
     {
+      url: `${SITE_URL}/vectoraiz`,
+      lastModified: new Date(),
+      changeFrequency: 'weekly',
+      priority: 0.8,
+    },
+    {
+      url: `${SITE_URL}/vectoraiz/download`,
+      lastModified: new Date(),
+      changeFrequency: 'weekly',
+      priority: 0.8,
+    },
+    {
+      url: `${SITE_URL}/vectoraiz/docs`,
+      lastModified: new Date(),
+      changeFrequency: 'monthly',
+      priority: 0.7,
+    },
+    {
+      url: `${SITE_URL}/vectoraiz/estates`,
+      lastModified: new Date(),
+      changeFrequency: 'monthly',
+      priority: 0.7,
+    },
+    {
+      url: `${SITE_URL}/legal/vectoraiz-license`,
+      lastModified: new Date(),
+      changeFrequency: 'yearly',
+      priority: 0.3,
+    },
+    {
       url: `${SITE_URL}/partner`,
       lastModified: new Date(),
       changeFrequency: 'weekly',
@@ -119,10 +167,17 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
       changeFrequency: 'monthly',
       priority: 0.7,
     },
+    {
+      url: `${SITE_URL}/blog`,
+      lastModified: new Date(),
+      changeFrequency: 'weekly',
+      priority: 0.8,
+    },
   ];
 
+  const blogPages = loadBlogPages();
   const apiUrl = getApiUrl();
-  if (!apiUrl) return staticPages;
+  if (!apiUrl) return [...staticPages, ...blogPages];
 
   const [listingPages, requestPages] = await Promise.all([
     loadPages(`${apiUrl}/api/v1/public/sitemap-entries`, 'listing', (entry) => {
@@ -145,5 +200,5 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
     }),
   ]);
 
-  return [...staticPages, ...listingPages, ...requestPages];
+  return [...staticPages, ...listingPages, ...requestPages, ...blogPages];
 }
