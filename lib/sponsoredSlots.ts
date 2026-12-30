@@ -56,6 +56,31 @@ export interface Checkout {
   url: string | null;
 }
 
+export interface SponsoredBooking extends SlotRequest {
+  booking_id: string;
+  seller_id: string;
+  scope_type: 'global' | 'category';
+  paid_seconds: number;
+  created_at: string;
+  net_cents: number;
+  tax_cents: number;
+  gross_cents: number;
+  currency: string;
+  rate_card_version: string;
+  terms_version: string;
+  disclosure_version: string;
+  quoted_start: string;
+  withdrawn_at: string | null;
+  closed_at: string | null;
+  override_at: string | null;
+  state: string;
+  range_seconds: Record<string, number>;
+  captured_cents: number;
+  refunded_cents: number;
+  disputed_cents: number;
+  metrics: { impressions: number; clicks: number; inquiries: number };
+}
+
 export function isStripeCheckoutUrl(value: string): boolean {
   if (!/^https:\/\//i.test(value)) return false;
   try {

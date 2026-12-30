@@ -35,7 +35,10 @@ function OwnedPromotion({ id }: { id: string }) {
   if (!listing) return <p role="status">Loading your listing…</p>;
   return (
     <div className="space-y-6">
-      <Link href={`/dashboard/listings/${encodeURIComponent(id)}`} className="text-indigo-700 underline">Back to listing</Link>
+      <div className="flex flex-wrap gap-4">
+        <Link href={`/dashboard/listings/${encodeURIComponent(id)}`} className="text-indigo-700 underline">Back to listing</Link>
+        <Link href="/dashboard/promotions" className="text-indigo-700 underline">Your promotions</Link>
+      </div>
       <PromoteListingFlow listing={listing} />
     </div>
   );

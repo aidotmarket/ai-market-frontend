@@ -78,6 +78,7 @@ function BookingStatus({ bookingId }: { bookingId: string }) {
           }}>Refresh</button>
         )}
         <Link href="/dashboard/listings" className="text-indigo-700 underline">Your listings</Link>
+        <Link href="/dashboard/promotions" className="text-indigo-700 underline">Your promotions</Link>
       </div>
     </div>
   );

@@ -560,7 +560,31 @@ export interface FacetInfo {
   formats?: Record<string, number>;
 }
 
+export type CoveredDiscoverySearchResult = ReviewedCatalogListing & {
+  listing_language?: import('@/lib/i18n/listing-language').ListingLanguage | null;
+};
+
+export type DiscoverySearchResultItem = SearchResultItem & {
+  listing_language?: import('@/lib/i18n/listing-language').ListingLanguage | null;
+};
+
+export interface SponsoredShelfItem {
+  slot_position: 1 | 2;
+  scope_type: 'global' | 'category';
+  scope_key: string;
+  disclosure_label: 'Sponsored';
+  approved_public_label: string;
+  approved_payer_label: string | null;
+  period_start: string;
+  period_end: string;
+  match_explanation: string;
+  why_seeing_this: { sponsor: string; payer: string; basis: string };
+  listing: CoveredDiscoverySearchResult | DiscoverySearchResultItem;
+  serve_token: string;
+}
+
 export interface SearchResponse {
+  sponsored?: SponsoredShelfItem[];
   has_more?: boolean;
   next_cursor?: string | null;
   results: (SearchResultItem | ReviewedCatalogListing)[];

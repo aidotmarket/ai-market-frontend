@@ -65,9 +65,11 @@ function ListingLanguageBadge({ value }: { value: unknown }) {
   );
 }
 
-export function MarketplaceListingCard({ listing }: { listing: CardListing }) {
+export function MarketplaceListingCard({ listing, onClick }: { listing: CardListing; onClick?: () => void }) {
   const reviewed = 'public_fields' in listing;
-  if (!reviewed && generatedSampleState(listing) !== 'ordinary') return <GeneratedSampleCard listing={listing} />;
+  if (!reviewed && generatedSampleState(listing) !== 'ordinary') {
+    return <GeneratedSampleCard listing={listing} onClick={onClick} />;
+  }
   let display;
   try {
     display = readPublicLicenseDisplay(!reviewed ? listing.license_display : null);
@@ -93,6 +95,7 @@ export function MarketplaceListingCard({ listing }: { listing: CardListing }) {
   return (
     <Link
       href={`/listings/${listing.slug}`}
+      onClick={onClick}
       prefetch={false}
       className="flex h-full min-w-0 touch-manipulation flex-col rounded-2xl border border-gray-200 bg-white p-6 transition-all hover:border-[#C5CAE9] hover:shadow-md [@media(hover:hover)]:hover:-translate-y-0.5"
     >

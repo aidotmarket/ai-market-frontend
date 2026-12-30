@@ -61,6 +61,7 @@ it.each(['bad-id', id + '/other', '00000000-0000-0000-0000-00000000000g'])('reje
 
 it('polls every four seconds for twelve attempts and permits manual refresh', async () => {
   await page();
+  expect(screen.getByRole('link', { name: 'Your promotions' }).getAttribute('href')).toBe('/dashboard/promotions');
   expect(get).toHaveBeenCalledWith(`/sponsored-slots/checkout/${id}`, {
     adapter: 'fetch', fetchOptions: { cache: 'no-store' }, signal: expect.any(AbortSignal),
   });

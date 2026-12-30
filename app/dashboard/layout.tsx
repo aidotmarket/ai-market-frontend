@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import Link from 'next/link';
-import { usePathname, useRouter } from 'next/navigation';
+import { notFound, usePathname, useRouter } from 'next/navigation';
 import { useAuthStore } from '@/store/auth';
 import { authSessionOwner, subscribeAuthSessionOwner } from '@/lib/auth-session-owner';
 import { SellerWorkspaceCrashAccess } from '@/lib/seller-workspace-crash';
@@ -19,6 +19,7 @@ import SellerSetupProgressBar from '@/components/onboarding/SellerSetupProgressB
 import { RespondSettingsDeparture, useRespondSetupReturn } from '@/components/onboarding/RespondSetupReturn';
 import { gatewayErrorCode } from '@/api/gatewayDelivery';
 import { listSellerGateways } from '@/api/sellerGateways';
+import { isSponsoredSlotsEnabled } from '@/lib/sponsoredSlots';
 
 const isBuyerActivityRoute = (pathname: string) =>
   pathname === '/dashboard/orders' || pathname.startsWith('/dashboard/orders/') ||
@@ -37,9 +38,16 @@ type CapabilitySnapshot = {
 const buyerAllowedRoutes = ['/dashboard', '/dashboard/inquiries', '/dashboard/orders', '/dashboard/requests', '/dashboard/settings'];
 
 export default function DashboardLayout({ children }: { children: React.ReactNode }) {
+  const pathname = usePathname();
+  if ((pathname === '/dashboard/promotions' || pathname === '/dashboard/promotions/') && !isSponsoredSlotsEnabled()) {
+    notFound();
+  }
+  return <Dashboard pathname={pathname}>{children}</Dashboard>;
+}
+
+function Dashboard({ children, pathname }: { children: React.ReactNode; pathname: string }) {
   const { user, token, isAuthenticated, isLoading, hydrated } = useAuthStore();
   const router = useRouter();
-  const pathname = usePathname();
   const { returnControl, notice, openSettings } = useRespondSetupReturn(pathname);
   const owner = user?.id;
   const request = useRef(0);

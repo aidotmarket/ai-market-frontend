@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const apiGet = vi.hoisted(() => vi.fn());
 const apiPost = vi.hoisted(() => vi.fn());
@@ -9,6 +9,51 @@ vi.mock('./client', () => ({
 }));
 
 const { createDraftListing, getMarketplaceCategoryFacets, getListingOwnership, getMyListings, getListingAccessWindow, updateListingAccessWindow, listListingsPage, searchListings } = await import('./listings');
+
+describe('sponsored search', () => {
+  beforeEach(() => {
+    vi.stubEnv('NEXT_PUBLIC_SPONSORED_SLOTS_ENABLED', 'true');
+    apiGet.mockReset().mockResolvedValue({ data: { results: [] } });
+  });
+  afterEach(() => vi.unstubAllEnvs());
+
+  it('requests a sponsored first page and keeps sponsored data through handoff cleanup', async () => {
+    const sponsored = [{ serve_token: 'token' }];
+    apiGet.mockResolvedValueOnce({ data: { results: [], sponsored, search_assessment: {}, suggested_action: {} } });
+    const params = {
+      category: 'financial-data', sort: 'relevance', offset: 0, limit: 12,
+      pagination: 'cursor_v2', output_version: 'confidence_v1',
+    } as const;
+    const result = await searchListings('prices', params);
+    expect(result).toEqual({ results: [], sponsored });
+    expect(result.sponsored).toBe(sponsored);
+    expect(apiGet).toHaveBeenCalledExactlyOnceWith('/search/listings', expect.objectContaining({
+      params: { q: 'prices', ...params, placement_format: 'shelf_v1' },
+      fetchOptions: { cache: 'no-store' },
+    }));
+    expect(apiGet.mock.calls[0][1]).not.toHaveProperty('withCredentials');
+  });
+
+  it('allows global searches with unset filters', async () => {
+    await searchListings('prices', { min_price: undefined, fulfillment_type: [], skip: 0 });
+    expect(apiGet.mock.calls[0][1].params.placement_format).toBe('shelf_v1');
+  });
+
+  it.each([
+    { offset: 12 }, { skip: 12 }, { cursor: 'next' }, { cursor: '' }, { sort: 'newest' },
+    { category: '' }, { category: '  ' }, { category: 'all' }, { min_price: 0 },
+    { fulfillment_type: ['reference'] }, { listing_language: 'es' }, { data_type: 'csv' },
+    { compliance_status: 'approved' }, { domain_tags: 'finance' }, { max_price: 10 }, { min_privacy_score: 1 },
+  ])('keeps the existing transport for %j', async params => {
+    await searchListings('prices', params as Parameters<typeof searchListings>[1]);
+    expect(apiGet).toHaveBeenCalledTimes(1);
+    const [url, options] = apiGet.mock.calls[0];
+    expect(url).toBe('/search/listings');
+    expect(options.params).not.toHaveProperty('placement_format');
+    expect(options).not.toHaveProperty('withCredentials');
+    expect(options.fetchOptions).toEqual({ cache: 'no-store' });
+  });
+});
 
 it.each([
   { suggested_query: 'climate data' },

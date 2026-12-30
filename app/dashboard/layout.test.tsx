@@ -28,6 +28,7 @@ const sellerWorkspaceApi = vi.hoisted(() => ({
 const gatewaysApi = vi.hoisted(() => ({ listSellerGateways: vi.fn() }));
 
 vi.mock('next/navigation', () => ({
+  notFound: () => { throw new Error('notFound'); },
   useRouter: () => ({
     push: navigation.push,
     replace: navigation.replace,
@@ -118,6 +119,15 @@ describe('DashboardLayout hydration guard', () => {
   afterEach(() => {
     cleanup();
     window.history.replaceState(null, '', '/');
+  });
+
+  it.each(['/dashboard/promotions', '/dashboard/promotions/'])('returns not found without reads for disabled %s', pathname => {
+    vi.stubEnv('NEXT_PUBLIC_SPONSORED_SLOTS_ENABLED', 'false');
+    navigation.pathname = pathname;
+    useAuthStore.setState({ user, token: 'token', isAuthenticated: true, hydrated: true });
+    expect(() => render(<DashboardLayout>dashboard child</DashboardLayout>)).toThrow('notFound');
+    expect(capabilitiesApi.getCapabilities).not.toHaveBeenCalled();
+    vi.unstubAllEnvs();
   });
 
   it.each([
