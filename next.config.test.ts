@@ -52,6 +52,35 @@ it('publishes a current security.txt outside middleware', () => {
   expect(expiry.getTime()).toBeLessThan(now.setUTCFullYear(now.getUTCFullYear() + 1));
 });
 
+describe('public AI catalog', () => {
+  const source = '/.well-known/ai-catalog.json';
+
+  it('publishes the ARD 1.0 catalog with an inline MCP server card', () => {
+    const catalog = JSON.parse(readFileSync(`public${source}`, 'utf8'));
+    expect(catalog.specVersion).toBe('1.0');
+    expect(catalog.host.identifier).toBe('did:web:ai.market');
+    expect(catalog.entries[0].identifier).toBe('urn:air:ai.market:mcp:connect');
+    expect(catalog.entries[0].type).toBe('application/mcp-server-card+json');
+    expect(catalog.entries[0].data.remotes[0].url).toBe('https://connect.ai.market');
+
+    const content = JSON.stringify(catalog);
+    expect(content).not.toMatch(/verified buyers/i);
+    expect(content).not.toMatch(/<[^>]+>|!\[|badge/i);
+  });
+
+  it('allows public caching and cross-origin reads without a rewrite', async () => {
+    const { default: nextConfig } = await import('./next.config');
+    expect(await nextConfig.headers!()).toContainEqual({
+      source,
+      headers: [
+        { key: 'Cache-Control', value: 'public, max-age=3600' },
+        { key: 'Access-Control-Allow-Origin', value: '*' },
+      ],
+    });
+    expect(await nextConfig.rewrites!()).not.toContainEqual(expect.objectContaining({ source }));
+  });
+});
+
 describe('canonical auth origin', () => {
   const request = '/requests/i-need-an-entirely-synthetic-retail-sales-dataset-to-test-a-sales-292929f3';
   it.each([`${request}?source=customer&campaign=t943`, `/login?redirect=${encodeURIComponent(request + '?reply=1')}`, '/auth/oauth/google/callback?code=test&state=test'])

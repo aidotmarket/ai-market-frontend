@@ -1,0 +1,62 @@
+{
+  "specVersion": "1.0",
+  "host": {
+    "identifier": "did:web:ai.market",
+    "displayName": "ai.market",
+    "documentationUrl": "https://ai.market/docs/claude"
+  },
+  "entries": [
+    {
+      "identifier": "urn:air:ai.market:mcp:connect",
+      "displayName": "ai.market Data Marketplace MCP Connector",
+      "type": "application/mcp-server-card+json",
+      "version": "1.0.0",
+      "description": "B2B data marketplace where organizations list datasets in their own storage and AI teams find and license them on the web or from Claude via MCP.",
+      "capabilities": [
+        "SearchDatasets",
+        "InspectDatasetSchema",
+        "PostDataRequest",
+        "ManageDatasetListings"
+      ],
+      "tags": [
+        "datasets",
+        "data-marketplace",
+        "training-data",
+        "b2b-data"
+      ],
+      "updatedAt": "2026-12-30",
+      "representativeQueries": [
+        "search for datasets I can license for AI model training",
+        "inspect a dataset listing's schema, row count, update frequency, and licence price",
+        "post an anonymized request for a dataset our AI team needs",
+        "create or update my organization's dataset listings on ai.market"
+      ],
+      "data": {
+        "$schema": "https://static.modelcontextprotocol.io/schemas/v1/server-card.schema.json",
+        "name": "io.github.aidotmarket/ai-market",
+        "title": "ai.market",
+        "description": "SEO for data: find and license AI training datasets on the web or via MCP.",
+        "version": "1.0.0",
+        "websiteUrl": "https://ai.market/docs/claude",
+        "icons": [
+          {
+            "src": "https://connect.ai.market/icon.png",
+            "mimeType": "image/png",
+            "sizes": [
+              "512x512"
+            ]
+          }
+        ],
+        "remotes": [
+          {
+            "type": "streamable-http",
+            "url": "https://connect.ai.market",
+            "supportedProtocolVersions": [
+              "2025-11-25"
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}
