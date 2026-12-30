@@ -32,6 +32,7 @@ import { formatBuyerOrderRef, orderStatusPresentation } from '@/lib/order-status
 import { AxiosError } from 'axios';
 import TotpQrCode from '@/components/TotpQrCode';
 import InternationalPayoutRequest from './InternationalPayoutRequest';
+import InstructYourAiPanel from '@/components/seller/InstructYourAiPanel';
 
 type TwoFactorFlow = 'idle' | 'showing_qr' | 'verifying' | 'showing_backup_codes';
 
@@ -684,6 +685,8 @@ function OverviewVisit({ identity, retireVisit }: {
       {(isSellerActive || (isSellerProvisioning && !showSetupFlow)) && (
         <InternationalPayoutRequest isOwner={isOwner} variant="notice" className="rounded-xl border border-amber-200 bg-white p-5 text-sm" />
       )}
+
+      {(isSellerActive || isSellerProvisioning) && <InstructYourAiPanel isOwner={isOwner} />}
 
       {isSellerActive && !listingsError && (
         <section aria-label="Your listings" className="rounded-xl border border-gray-200 bg-white p-5">
