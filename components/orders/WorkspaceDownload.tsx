@@ -5,7 +5,7 @@ import axios from 'axios';
 import {deliveryNotice,deliveryPermitted} from '@/lib/order-purchase-evidence';
 import {requestWorkspaceDownload,requestWorkspaceFile,validateWorkspaceDownload, type WorkspaceDownload as DownloadBundle,type WorkspaceOutcomeReport} from '@/api/sellerWorkspaceDownload';
 import {saveWorkspaceFile,streamWorkspaceDownload,WorkspaceDownloadError,type DownloadDirectory} from './workspaceDownloadStream';
-import {answerWorkspaceDownload,askedWorkspaceDownloads,claimWorkspaceStart,connectorSession,continuation,StaleWorkspaceSession,takeEarlierDownloadNotice,trackWorkspaceDownload,type AskedDownload,type DownloadTracker,type WorkspaceStart} from './workspaceDownloadOutcome';
+import {answerWorkspaceDownload,askedWorkspaceDownloads,claimWorkspaceStart,connectorSession,continuation,pendingWorkspaceStart,StaleWorkspaceSession,takeEarlierDownloadNotice,trackWorkspaceDownload,type AskedDownload,type DownloadTracker,type WorkspaceStart} from './workspaceDownloadOutcome';
 
 type PickerWindow = Window & {showDirectoryPicker?: (options:{mode:'readwrite'}) => Promise<DownloadDirectory>};
 const FALLBACK_MAX_BYTES=1_000_000_000;
@@ -70,7 +70,6 @@ export default function WorkspaceDownload({orderId,deliveryAccessState,requestGr
   const mounted=useRef(true);
   const controller=useRef<AbortController|null>(null);
   const working=useRef(false);
-  const start=useRef<WorkspaceStart|null>(null);
   const pendingUrls=useRef(new Map<number,string>());
   // The session the latest press of this page gave the browser to save, if it waits for an answer.
   const handed=useRef<string|null>(null);
@@ -84,7 +83,7 @@ export default function WorkspaceDownload({orderId,deliveryAccessState,requestGr
   };
   useEffect(() => {
     mounted.current=true;setSupported(typeof (window as PickerWindow).showDirectoryPicker === 'function');
-    return () => {mounted.current=false;controller.current?.abort();revokePendingUrls();start.current?.release();start.current=null;};
+    return () => {mounted.current=false;controller.current?.abort();revokePendingUrls();};
   },[]);
   // An earlier session of this order that never reported (closed tab) is reported now.
   useEffect(() => {
@@ -147,6 +146,7 @@ export default function WorkspaceDownload({orderId,deliveryAccessState,requestGr
     const mine=++attempt.current;
     // A new press: an unanswered earlier session is asked with its own words from now on.
     handed.current=null;
+    let start:WorkspaceStart|undefined;
     let tracker:DownloadTracker|null=null;
     let connector=false;
     let fileIndex:number|undefined;
@@ -160,13 +160,19 @@ export default function WorkspaceDownload({orderId,deliveryAccessState,requestGr
     try {
       const expected=session?.session_id;
       if (expected && continuation(orderId)?.session_id!==expected) throw new StaleWorkspaceSession();
+      const pending=!expected && !newStart ? pendingWorkspaceStart(orderId) : undefined;
       // The picker runs directly in the click gesture, before any network await.
-      const directory=picker ? await picker.call(window,{mode:'readwrite'}) : null;
+      const picking=picker?.call(window,{mode:'readwrite'});
+      // Authentication can outlast cancellation. Only the winner can track a grant.
+      const cancelled=new Promise<never>((_,reject) => {
+        operation.signal.addEventListener('abort',()=>reject(operation.signal.reason),{once:true});
+      });
+      const directory=picking ? await Promise.race([picking,cancelled]) : null;
       choosingFolder=false;
       operation.signal.throwIfAborted();
       setMessage('Checking access to your purchase…');
       // Unsent reports of this order go first, so a failed download is given back before this one asks.
-      const step=await Promise.race([takeEarlierDownloadNotice(orderId).then(report => ({report})),
+      const step=await Promise.race([cancelled,takeEarlierDownloadNotice(orderId).then(report => ({report})),
         new Promise<null>(resolve => setTimeout(resolve,10000,null))]);
       // Not answered in time: the notice stays for the next visit to the panel.
       earlierRunning=step === null;
@@ -174,20 +180,17 @@ export default function WorkspaceDownload({orderId,deliveryAccessState,requestGr
       if (earlier?.support && !connectorSession(orderId)?.request_id) { earlierNote=earlier;if (mounted.current) setNotes([earlier]); }
       operation.signal.throwIfAborted();
       // Stored before it is sent: a start left without an answer is sent again at the next press.
-      const claimed=await claimWorkspaceStart(orderId,newStart,expected);
-      // The page was left while the ID was claimed: free its lock; the ID stays for the next press.
-      if (!mounted.current) claimed.release();
-      else start.current=claimed;
+      start=await claimWorkspaceStart(orderId,newStart,expected,pending,operation.signal);
       operation.signal.throwIfAborted();
-      if (!start.current) throw new DOMException('The page was left.','AbortError');
-      const {requestId,sessionId}=start.current;
-      const bundle=validateWorkspaceDownload(await requestGrant(orderId,operation.signal,requestId));
+      const {requestId,sessionId}=start;
+      const grant=await Promise.race([cancelled,requestGrant(orderId,operation.signal,requestId)]);
+      operation.signal.throwIfAborted();
+      const bundle=validateWorkspaceDownload(grant);
       if (sessionId && (bundle.session_id!==sessionId || !bundle.provider)) throw new Error('Invalid download response');
       connector=!!bundle.provider;
-      tracker=await trackWorkspaceDownload(orderId,bundle.session_id,undefined,connector ? requestId : undefined);
-      if (!connector || tracker.stored) start.current?.done();
-      else start.current?.release();
-      start.current=null;
+      tracker=await trackWorkspaceDownload(orderId,bundle.session_id,undefined,connector ? requestId : undefined,operation.signal);
+      start.done(!connector || tracker.stored);
+      start=undefined;
       if (mounted.current) setSession(null);
       // The new download's count is the one shown; the support notice keeps its text.
       earlierNote=withoutCount(earlierNote);
@@ -254,7 +257,7 @@ export default function WorkspaceDownload({orderId,deliveryAccessState,requestGr
       // Any end after the grant other than every file saved, cancel included, is a failure.
       const status=axios.isAxiosError(failure) ? failure.response?.status : undefined;
       const exhausted=status===409 && axios.isAxiosError(failure) && failure.response?.data?.detail?.code==='DOWNLOAD_FILE_ATTEMPTS_EXHAUSTED';
-      const refused=(connector || !!start.current?.sessionId) && (status===409 || status===403 || status===404 || status===503);
+      const refused=(connector || !!start?.sessionId) && (status===409 || status===403 || status===404 || status===503);
       if (tracker) void tracker.finish('failed',fileIndex,refused).then(result => {
         const own=countNote(result,'this');
         if (mounted.current && attempt.current === mine) {
@@ -267,15 +270,14 @@ export default function WorkspaceDownload({orderId,deliveryAccessState,requestGr
       // booking outcome keeps the pending ID for the next press.
       const refusedStart=!tracker && status===409;
       const startStatus=!tracker ? status ?? 0 : 0;
-      const replacing=start.current?.replaces;
+      const replacing=start?.replaces;
       const refusedReplacement=replacing && (status===403 || status===404);
-      if (refused) start.current?.offerNewStart?.();
-      const abandon=refusedReplacement || (refusedStart && !start.current?.sessionId);
+      if (refused) start?.offerNewStart?.();
+      const abandon=refusedReplacement || (refusedStart && !start?.sessionId);
       const preflightTimeout=startStatus===504 && axios.isAxiosError(failure) && failure.response?.data?.detail?.code==='DOWNLOAD_PREFLIGHT_TIMEOUT';
-      if (!replacing && !preflightTimeout && (startStatus === 429 || startStatus >= 500) && start.current?.busy() && mounted.current) setStuck(true);
-      if (abandon) start.current?.abandon();
-      else start.current?.release();
-      start.current=null;
+      if (!replacing && !preflightTimeout && (startStatus === 429 || startStatus >= 500) && start?.busy() && mounted.current) setStuck(true);
+      if (abandon) start?.abandon();
+      else start?.release();
       const startCode=refusedStart && axios.isAxiosError(failure) ? failure.response?.data?.detail?.code : undefined;
       if (mounted.current) {
         setMessage('');

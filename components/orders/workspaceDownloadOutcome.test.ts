@@ -87,6 +87,21 @@ describe('trackWorkspaceDownload',() => {
     expect(read('order-1','s-1')).toMatchObject({request_id:requestId,tries:3});
     expect((await outcome.claimWorkspaceStart('order-1',false,'s-1')).requestId).toBe(requestId);
   });
+  it('shares the three automatic reports across continuations of a session and still accepts an explicit answer',async()=>{
+    const requestId=crypto.randomUUID();
+    const report=vi.fn(later);
+    for (let attempt=0;attempt<4;attempt++) {
+      const tracker=await outcome.trackWorkspaceDownload('order-1','s-1',report,requestId);
+      await tracker.finish('failed');
+    }
+    expect(report).toHaveBeenCalledTimes(3);
+    expect(read('order-1','s-1')).toMatchObject({request_id:requestId,tries:3,outcome:'failed'});
+    const tracker=await outcome.trackWorkspaceDownload('order-1','s-1',report,requestId);
+    tracker.ask(1);
+    await outcome.answerWorkspaceDownload('order-1','s-1','completed',report);
+    expect(report).toHaveBeenCalledTimes(4);
+    expect(report).toHaveBeenLastCalledWith('order-1','s-1','completed');
+  });
   it('with Web Locks, remembers the session from the grant and holds its lock until the server has the outcome',async () => {
     const locks=withLocks();
     const report=vi.fn(async () => completed);
@@ -421,6 +436,31 @@ describe('every storage call of an asked download failing once',() => {
 
 describe('claimWorkspaceStart',() => {
   const START='aim.workspace-download-start.v1:';
+  it.each(['throws','rejects','times out'])('starts without an order lock when the request %s',async failure=>{
+    vi.useFakeTimers();
+    let late!:()=>Promise<void>;
+    const request=(_name:string,_options:unknown,callback:(lock:unknown)=>Promise<void>)=>{
+      if (failure==='throws') throw new Error('blocked');
+      if (failure==='rejects') return Promise.reject(new Error('blocked'));
+      late=()=>callback({});
+      return new Promise<void>(()=>{});
+    };
+    Object.defineProperty(navigator,'locks',{value:{request},configurable:true});
+    const claim=outcome.claimWorkspaceStart('order-1');
+    await vi.advanceTimersByTimeAsync(2000);
+    const start=await claim;
+    expect(localStorage.getItem(`${START}order-1:${start.requestId}`)).not.toBeNull();
+    if (failure==='times out') await late();
+    start.done();
+  });
+  it('rejects a pending retry when another ID has taken its place',async()=>{
+    const first=await outcome.claimWorkspaceStart('order-1');
+    first.abandon();
+    const next=await outcome.claimWorkspaceStart('order-1');
+    next.release();
+    await expect(outcome.claimWorkspaceStart('order-1',false,undefined,first.requestId)).rejects.toBeInstanceOf(outcome.StaleWorkspaceSession);
+    expect(outcome.pendingWorkspaceStart('order-1')).toBe(next.requestId);
+  });
   it('stores a new ID before it is used, and forgets it when done',async () => {
     const start=await outcome.claimWorkspaceStart('order-1');
     expect(JSON.parse(localStorage.getItem(`${START}order-1:${start.requestId}`)!)).toMatchObject({request_id:start.requestId,tries:0});

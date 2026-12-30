@@ -113,8 +113,8 @@ export function connectorSession(orderId:string) {
 // A pending replacement must be retried under its own ID, not advertised as
 // continuing the previous session.
 export function continuation(orderId:string) {
-  const session=connectorSession(orderId);
-  if (!session || storedStarts(orderId).some(start=>start.replaces===session.session_id)) return null;
+  const {session,replacement}=startChoices(orderId);
+  if (!session || replacement) return null;
   return {
     session_id:session.session_id,
     unconfirmed:session.unconfirmed,
@@ -150,10 +150,14 @@ function keepRefusedReport(value:StoredSession,result:Extract<WorkspaceOutcomeRe
   storeKnown(value);
 }
 async function send(value:StoredSession,report:Report):Promise<WorkspaceOutcomeReport> {
-  // Reserve one HTTP attempt before sending, including across reloads. A
-  // fresh transfer gets its own report budget. Explicit answers can be retried.
+  // Reserve one HTTP attempt before sending, including across reloads and
+  // continuations of this session. Explicit answers can be retried.
   if (value.request_id) {
     value.outcome ??= 'failed';
+    if (value.tries>=MAX_TRIES) {
+      storeKnown(value);
+      return {state:'later'};
+    }
     value.tries++;
     storeKnown(value);
   }
@@ -179,8 +183,24 @@ export interface DownloadTracker {
   // keep the session for the buyer's answer and report nothing.
   ask(fileCount?:number):void;
 }
+// An unavailable lock is distinct from a callback reporting contention.
+async function waitForLock(granted:Promise<boolean>,signal?:AbortSignal):Promise<boolean|undefined> {
+  let unavailable!:()=>void;
+  const fallback=new Promise<undefined>(resolve => { unavailable=()=>resolve(undefined); });
+  const timer=setTimeout(unavailable,2000);
+  signal?.addEventListener('abort',unavailable,{once:true});
+  if (signal?.aborted) unavailable();
+  try {
+    return await Promise.race([granted,fallback]);
+  } catch {
+    return undefined;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort',unavailable);
+  }
+}
 // Call right after the server granted a session, before anything can abort.
-export async function trackWorkspaceDownload(orderId:string,sessionId:string,report:Report=reportWorkspaceDownloadOutcome,requestId?:string):Promise<DownloadTracker> {
+export async function trackWorkspaceDownload(orderId:string,sessionId:string,report:Report=reportWorkspaceDownloadOutcome,requestId?:string,signal?:AbortSignal):Promise<DownloadTracker> {
   here.set(sessionId,null);
   let release=() => {};
   let locked=false;
@@ -191,11 +211,11 @@ export async function trackWorkspaceDownload(orderId:string,sessionId:string,rep
       try { manager.request(lockFor(sessionId),{},async () => { resolve(true);await held; }).catch(refuse); } catch (error) { refuse(error); }
     });
     // A new session's lock is free at once; never hold the download for it.
-    locked=await Promise.race([granted,new Promise<boolean>(resolve => setTimeout(resolve,2000,false))]).catch(() => false);
+    locked=!!await waitForLock(granted,signal);
   }
   const key=keyFor(orderId,sessionId);
   const previous=requestId ? readCurrent(key) : null;
-  const value:StoredSession={order_id:orderId,session_id:sessionId,outcome:null,started:previous?.started ?? Date.now(),tries:0,
+  const value:StoredSession={order_id:orderId,session_id:sessionId,outcome:null,started:previous?.started ?? Date.now(),tries:previous?.tries ?? 0,
     ...(requestId && {request_id:requestId}),
     ...(previous?.asked && {asked:previous.asked,file_count:previous.file_count})};
   // Persist the start ID even without Web Locks, before forgetting the pending start.
@@ -336,19 +356,32 @@ function storedStarts(orderId:string):StoredStart[] {
     return value.order_id===orderId ? value : null;
   }).filter((value):value is StoredStart => value!==null).sort((a,b) => a.started-b.started);
 }
-async function holdStart(orderId:string):Promise<() => void> {
+function startChoices(orderId:string,newStart=false) {
+  const session=connectorSession(orderId);
+  const pending=storedStarts(orderId);
+  const replacement=session && pending.find(start=>start.replaces===session.session_id);
+  const retry=replacement ?? (session || newStart ? undefined : pending[0]);
+  return {session,pending,replacement,retry};
+}
+export function pendingWorkspaceStart(orderId:string) {
+  return startChoices(orderId).retry?.request_id;
+}
+async function holdStart(orderId:string,signal?:AbortSignal):Promise<() => void> {
   const manager=locks();
   if (!manager) return () => {};
   let release=() => {};
   const done=new Promise<void>(resolve => { release=resolve; });
-  const held=new Promise<boolean>(resolve => {
+  const held=new Promise<boolean>((resolve,reject) => {
     try {
-      manager.request(startLock(orderId),{ifAvailable:true},async lock => { resolve(lock!==null);if (lock!==null) await done; }).catch(() => resolve(false));
-    } catch { resolve(false); }
+      manager.request(startLock(orderId),{ifAvailable:true},async lock => { resolve(lock!==null);if (lock!==null) await done; }).catch(reject);
+    } catch (error) { reject(error); }
   });
-  if (await Promise.race([held,new Promise<boolean>(resolve => setTimeout(resolve,2000,false))])) return release;
+  const acquired=await waitForLock(held,signal);
+  if (acquired) return release;
+  // Settle even a late callback so it cannot hold the order after a timeout.
   release();
-  throw new Error('Download already in progress');
+  if (acquired===false) throw new Error('Download already in progress');
+  return release;
 }
 export class StaleWorkspaceSession extends Error {}
 export interface WorkspaceStart {
@@ -356,8 +389,8 @@ export interface WorkspaceStart {
   sessionId?:string;
   replaces?:string;
   offerNewStart?():void;
-  // The grant arrived and its session is tracked.
-  done():void;
+  // The grant arrived. Keep its ID for recovery if the session is only in memory.
+  done(stored?:boolean):void;
   // The start route answered 429 or 5xx: the ID stays. Returns true once it has
   // had three such answers, so the buyer may choose a new start.
   busy():boolean;
@@ -369,34 +402,33 @@ export interface WorkspaceStart {
 function endStart(key:string):void {
   try { storage()?.removeItem(key);startsHere.delete(key); } catch { startsHere.set(key,null); }
 }
-export async function claimWorkspaceStart(orderId:string,newStart=false,expectedSessionId?:string):Promise<WorkspaceStart> {
-  const release=await holdStart(orderId);
+export async function claimWorkspaceStart(orderId:string,newStart=false,expectedSessionId?:string,expectedRequestId?:string,signal?:AbortSignal):Promise<WorkspaceStart> {
+  const release=await holdStart(orderId,signal);
   try {
-    return selectStart(orderId,newStart,expectedSessionId,release);
+    return selectStart(orderId,newStart,expectedSessionId,expectedRequestId,release);
   } catch (error) {
     release();
     throw error;
   }
 }
-function selectStart(orderId:string,newStart:boolean,expectedSessionId:string|undefined,release:() => void):WorkspaceStart {
-  const session=connectorSession(orderId);
-  const pending=storedStarts(orderId);
+function selectStart(orderId:string,newStart:boolean,expectedSessionId:string|undefined,expectedRequestId:string|undefined,release:() => void):WorkspaceStart {
   // An explicit new start may itself lose its response. Retry that ID until the
   // new grant is stored, keeping the previous record in the meantime.
-  const replacement=session && pending.find(start=>start.replaces===session.session_id);
-  if (expectedSessionId && (session?.session_id!==expectedSessionId || replacement ||
-      !readSession(keyFor(orderId,expectedSessionId)))) throw new StaleWorkspaceSession();
+  const {session,pending,replacement,retry}=startChoices(orderId,newStart);
+  // connectorSession already checks storage and accepts a failed write held here.
+  if ((expectedSessionId && (session?.session_id!==expectedSessionId || replacement)) ||
+      (expectedRequestId && retry?.request_id!==expectedRequestId)) throw new StaleWorkspaceSession();
   if (session?.request_id && !newStart && !replacement) {
     const requestId=session.request_id;
     if (here.has(session.session_id)) throw new Error('Download already in progress');
     return {requestId,sessionId:session.session_id,release,
-      done:() => {endStart(startKey(orderId,requestId));release();},
+      done:(stored=true) => {if (stored) endStart(startKey(orderId,requestId));release();},
       offerNewStart:() => {session.needsChoice=true;storeKnown(session);},
       abandon:release,
       busy:() => false};
   }
   if (newStart && !session && pending[0]) endStart(startKey(orderId,pending[0].request_id));
-  const current=replacement ?? (session || newStart ? undefined : pending[0]) ?? {
+  const current=retry ?? {
     order_id:orderId,request_id:crypto.randomUUID(),started:Date.now(),tries:0,
     ...(session && {replaces:session.session_id}),
   };
@@ -407,9 +439,10 @@ function selectStart(orderId:string,newStart:boolean,expectedSessionId:string|un
   };
   save();
   return {requestId:current.request_id,replaces:current.replaces,release,
-    done:() => {
-      if (current.replaces) endSession(keyFor(orderId,current.replaces));
-      endStart(key);release();
+    done:(stored=true) => {
+      if (current.replaces) endSession(keyFor(orderId,current.replaces),session ?? undefined);
+      if (stored) endStart(key);
+      release();
     },
     abandon:() => { endStart(key);release(); },
     busy:() => {
