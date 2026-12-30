@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 import {afterEach,beforeEach,describe,expect,it,vi} from 'vitest';
 import type {WorkspaceOutcomeReport} from '@/api/sellerWorkspaceDownload';
+import {api} from '@/api/client';
+vi.mock('@/api/client',()=>({api:{post:vi.fn()}}));
 
 const KEY='aim.workspace-download.v1:';
 const failedBack:WorkspaceOutcomeReport={state:'recorded',result:{outcome:'failed',counted:false,slot_returned:true,downloads_remaining:3,code:null}};
@@ -66,8 +68,24 @@ describe('trackWorkspaceDownload',() => {
     stored('order-1','s-1',{request_id:crypto.randomUUID(),started:Date.now()-31*86400000,outcome:'failed',tries:2});
     await outcome.reportUnfinishedWorkspaceDownloads('order-1',async()=>({state:'later',busy:true}));
     expect(read('order-1','s-1')).toMatchObject({tries:3,outcome:'failed'});
-    await outcome.reportUnfinishedWorkspaceDownloads('order-1',async()=>failedBack);
-    expect(read('order-1','s-1')).toBeNull();
+    const report=vi.fn(async()=>failedBack);
+    await outcome.reportUnfinishedWorkspaceDownloads('order-1',report);
+    expect(report).not.toHaveBeenCalled();
+    expect((await outcome.claimWorkspaceStart('order-1')).requestId).toBe(read('order-1','s-1').request_id);
+  });
+  it('sends at most three automatic HTTP reports across visits and keeps the counted ID',async()=>{
+    const requestId=crypto.randomUUID();
+    stored('order-1','s-1',{request_id:requestId,outcome:'failed'});
+    const post=vi.mocked(api.post).mockRejectedValue({isAxiosError:true,
+      config:{url:'/seller-workspace/orders/order-1/download/s-1/outcome'},response:{status:503}});
+    for (let visit=0;visit<5;visit++) {
+      await outcome.reportUnfinishedWorkspaceDownloads('order-1');
+      vi.resetModules();
+      outcome=await import('./workspaceDownloadOutcome');
+    }
+    expect(post).toHaveBeenCalledTimes(3);
+    expect(read('order-1','s-1')).toMatchObject({request_id:requestId,tries:3});
+    expect((await outcome.claimWorkspaceStart('order-1',false,'s-1')).requestId).toBe(requestId);
   });
   it('with Web Locks, remembers the session from the grant and holds its lock until the server has the outcome',async () => {
     const locks=withLocks();
@@ -415,15 +433,16 @@ describe('claimWorkspaceStart',() => {
     expect((await outcome.claimWorkspaceStart('order-1')).requestId).toBe(first.requestId);
     expect((await outcome.claimWorkspaceStart('order-2')).requestId).not.toBe(first.requestId);
   });
-  it('two tabs: an ID another tab is still sending is never sent here too',async () => {
+  it('holds the order lock until the start finishes or is released',async () => {
     const locks=withLocks();
     const tabA=await outcome.claimWorkspaceStart('order-1');
-    expect(locks.held.has(`aim-workspace-download-start:${tabA.requestId}`)).toBe(true);
-    const tabB=await outcome.claimWorkspaceStart('order-1');
-    expect(tabB.requestId).not.toBe(tabA.requestId);
+    expect(locks.held.has('aim-workspace-download-start:order-1')).toBe(true);
+    await expect(outcome.claimWorkspaceStart('order-1')).rejects.toThrow('Download already in progress');
+    const other=await outcome.claimWorkspaceStart('order-2');
+    other.done();
     // Tab A reloads before its answer: its ID is free for the next press.
     tabA.release();
-    await vi.waitFor(() => expect(locks.held.has(`aim-workspace-download-start:${tabA.requestId}`)).toBe(false));
+    await vi.waitFor(() => expect(locks.held.has('aim-workspace-download-start:order-1')).toBe(false));
     expect((await outcome.claimWorkspaceStart('order-1')).requestId).toBe(tabA.requestId);
   });
   it('keeps an ID through any number of busy answers, says from the third that a new start may be offered, and forgets it only when abandoned',async () => {

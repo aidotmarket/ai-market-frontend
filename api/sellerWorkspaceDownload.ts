@@ -161,7 +161,7 @@ function outcomeRetryDelay(value:unknown):number|null {
   return Number.isFinite(seconds) && seconds>=0 && seconds<=10 ? Math.max(1000,Math.ceil(seconds*1000)) : null;
 }
 export async function reportWorkspaceDownloadOutcome(orderId:string,sessionId:string,outcome:WorkspaceDownloadOutcome,
-  wait:(milliseconds:number) => Promise<void>=milliseconds => new Promise(resolve => setTimeout(resolve,milliseconds)),fileIndex?:number):Promise<WorkspaceOutcomeReport> {
+  wait:(milliseconds:number) => Promise<void>=milliseconds => new Promise(resolve => setTimeout(resolve,milliseconds)),fileIndex?:number,maxAttempts=3):Promise<WorkspaceOutcomeReport> {
   const url=`/seller-workspace/orders/${encodeURIComponent(orderId)}/download/${encodeURIComponent(sessionId)}/outcome`;
   for (let attempt=0;;attempt++) {
     try {
@@ -181,7 +181,7 @@ export async function reportWorkspaceDownloadOutcome(orderId:string,sessionId:st
       // 429 and 503 are safe to repeat: the report is idempotent.
       if (status===429 || status>=500) {
         const delay=outcomeRetryDelay(headers?.['retry-after']);
-        if (attempt>=2 || delay===null) return {state:'later',busy:true};
+        if (attempt+1>=maxAttempts || delay===null) return {state:'later',busy:true};
         await wait(delay);continue;
       }
       // 401 may be a lapsed session: keep the report for a signed-in visit.
