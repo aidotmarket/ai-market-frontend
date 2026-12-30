@@ -18,7 +18,7 @@ export function SponsoredShelf({ items }: { items: SponsoredShelfItem[] }) {
       <h2 className="mb-4 text-lg font-semibold text-slate-900">Sponsored</h2>
       <div className="grid gap-4 sm:grid-cols-2">
         {items.map(item => (
-          <article key={item.serve_token} className="flex min-w-0 flex-col gap-3 text-sm text-slate-700">
+          <article key={`${item.slot_position}:${item.listing.id}`} className="flex min-w-0 flex-col gap-3 text-sm text-slate-700">
             <p className="wrap-anywhere">
               <strong className="mr-2 text-indigo-800">{item.disclosure_label}</strong>
               <span>{item.approved_public_label}</span>

@@ -188,12 +188,9 @@ export async function searchListings(
         return accepted;
       },
     };
+    // The shared client's withCredentials: true sends both auth cookies and __Host-sponsored_viewer.
     const res = await withMarketplaceCooldown(searchKey, () => api.get<SearchResponse>('/search/listings', {
       ...privateReadOptions,
-      ...(shelf ? {
-        withCredentials: true,
-        fetchOptions: { cache: 'no-store', credentials: 'include' },
-      } : {}),
       ...(signal && { signal }),
       ...firstAttempt,
       params: { q, ...requestParams, ...(shelf && { placement_format: 'shelf_v1' }) },

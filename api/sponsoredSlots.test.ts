@@ -1,9 +1,29 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { reportSponsoredEvent } from './sponsoredSlots';
+import { advanceAuthSessionOwner } from '@/lib/auth-session-owner';
+import { useAuthStore } from '@/store/auth';
+import type { User } from '@/types';
+import { getSponsoredBooking, getSponsoredBookings, reportSponsoredEvent } from './sponsoredSlots';
 
 afterEach(() => {
   vi.unstubAllEnvs();
   vi.unstubAllGlobals();
+});
+
+it.each(['list', 'detail'])('discards a late booking %s response after the session is retired', async read => {
+  const seller = 'seller';
+  useAuthStore.setState({
+    user: { id: seller } as User, isAuthenticated: true,
+    token: `e30.${btoa(JSON.stringify({ sub: seller }))}.fixture`,
+  });
+  const booking = { seller_id: seller, booking_id: 'booking' };
+  vi.stubGlobal('fetch', async () => {
+    advanceAuthSessionOwner(false);
+    return Response.json(read === 'list' ? [booking] : booking);
+  });
+  const response = read === 'list'
+    ? getSponsoredBookings(seller)
+    : getSponsoredBooking(seller, booking.booking_id, new AbortController().signal);
+  await expect(response).rejects.toThrow('Authentication operation superseded');
 });
 
 it('skips attribution when disabled', async () => {

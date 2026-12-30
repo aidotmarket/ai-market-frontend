@@ -5,6 +5,7 @@ import { cleanup, fireEvent, render, screen, within } from '@testing-library/rea
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { DiscoverySearchResultItem, SponsoredShelfItem } from '@/types';
 import { MarketplaceSearchExperience } from './MarketplaceSearchExperience';
+import { SponsoredShelf } from './SponsoredShelf';
 
 const api = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn() }));
 vi.mock('@/api/client', () => ({ api }));
@@ -85,7 +86,7 @@ it('separates sponsored cards, discloses the payer and records each token once i
   await search([first, second]);
   expect(api.get).toHaveBeenLastCalledWith('/search/listings', expect.objectContaining({
     params: expect.objectContaining({ placement_format: 'shelf_v1', offset: 0, sort: 'relevance' }),
-    withCredentials: true, fetchOptions: { credentials: 'include', cache: 'no-store' },
+    fetchOptions: { cache: 'no-store' },
   }));
   const shelf = screen.getByRole('region', { name: 'Sponsored' });
   const [paid, reviewed] = within(shelf).getAllByRole('article');
@@ -119,4 +120,16 @@ it('separates sponsored cards, discloses the payer and records each token once i
   expect(api.post).toHaveBeenLastCalledWith('/sponsored-slots/events', { serve_token: 'first', kind: 'click' }, {
     ...options, fetchOptions: { ...options.fetchOptions, keepalive: true },
   });
+});
+
+it('keeps the disclosure open and records the new impression when a serve token rotates', () => {
+  const { rerender } = render(<SponsoredShelf items={[first]} />);
+  fireEvent.click(screen.getByText('Why am I seeing this?'));
+  const refreshed = { ...first, serve_token: 'refreshed' };
+  rerender(<SponsoredShelf items={[refreshed]} />);
+  expect(screen.getByText('Why am I seeing this?').closest('details')?.open).toBe(true);
+  expect(api.post).toHaveBeenCalledTimes(2);
+  expect(api.post).toHaveBeenLastCalledWith('/sponsored-slots/events', {
+    serve_token: 'refreshed', kind: 'impression',
+  }, expect.anything());
 });

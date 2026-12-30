@@ -17,7 +17,7 @@ describe('sponsored search', () => {
   });
   afterEach(() => vi.unstubAllEnvs());
 
-  it('requests a credentialed first page and keeps sponsored data through handoff cleanup', async () => {
+  it('requests a sponsored first page and keeps sponsored data through handoff cleanup', async () => {
     const sponsored = [{ serve_token: 'token' }];
     apiGet.mockResolvedValueOnce({ data: { results: [], sponsored, search_assessment: {}, suggested_action: {} } });
     const params = {
@@ -29,9 +29,9 @@ describe('sponsored search', () => {
     expect(result.sponsored).toBe(sponsored);
     expect(apiGet).toHaveBeenCalledExactlyOnceWith('/search/listings', expect.objectContaining({
       params: { q: 'prices', ...params, placement_format: 'shelf_v1' },
-      withCredentials: true,
-      fetchOptions: { cache: 'no-store', credentials: 'include' },
+      fetchOptions: { cache: 'no-store' },
     }));
+    expect(apiGet.mock.calls[0][1]).not.toHaveProperty('withCredentials');
   });
 
   it('allows global searches with unset filters', async () => {

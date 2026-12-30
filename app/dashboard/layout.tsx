@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import Link from 'next/link';
-import { usePathname, useRouter } from 'next/navigation';
+import { notFound, usePathname, useRouter } from 'next/navigation';
 import { useAuthStore } from '@/store/auth';
 import { authSessionOwner, subscribeAuthSessionOwner } from '@/lib/auth-session-owner';
 import { SellerWorkspaceCrashAccess } from '@/lib/seller-workspace-crash';
@@ -40,7 +40,7 @@ const buyerAllowedRoutes = ['/dashboard', '/dashboard/inquiries', '/dashboard/or
 export default function DashboardLayout({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   if ((pathname === '/dashboard/promotions' || pathname === '/dashboard/promotions/') && !isSponsoredSlotsEnabled()) {
-    return null;
+    notFound();
   }
   return <Dashboard pathname={pathname}>{children}</Dashboard>;
 }

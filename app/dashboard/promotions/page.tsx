@@ -1,9 +1,11 @@
 'use client';
 
 import { useState } from 'react';
+import { notFound } from 'next/navigation';
 import { useQuery } from '@tanstack/react-query';
 import { getSponsoredBooking, getSponsoredBookings } from '@/api/sponsoredSlots';
 import SponsoredAccess from '@/components/listings/SponsoredAccess';
+import { accessTokenSessionClaims } from '@/lib/auth-session-owner';
 import { formatMarketplaceCategoryName } from '@/lib/marketplaceCategories';
 import { formatCents, isSponsoredSlotsEnabled, type SponsoredBooking } from '@/lib/sponsoredSlots';
 import { useAuthStore } from '@/store/auth';
@@ -43,7 +45,7 @@ function Breakdown({ title, values }: { title: string; values: Record<string, st
 function BookingDetail({ seller, id }: { seller: string; id: string }) {
   const { data: booking, isError, refetch } = useQuery({
     queryKey: ['sponsored-booking', seller, id],
-    queryFn: ({ signal }) => getSponsoredBooking(id, signal),
+    queryFn: ({ signal }) => getSponsoredBooking(seller, id, signal),
     ...readOptions,
   });
   if (isError) {
@@ -74,13 +76,12 @@ function BookingDetail({ seller, id }: { seller: string; id: string }) {
   );
 }
 
-function Bookings() {
-  const seller = useAuthStore(state => state.user?.id);
+function Bookings({ seller }: { seller: string }) {
   const [offset, setOffset] = useState(0);
   const [selected, setSelected] = useState<string>();
   const { data: bookings, isError, refetch } = useQuery({
     queryKey: ['sponsored-bookings', seller, offset],
-    queryFn: ({ signal }) => getSponsoredBookings({ limit: pageSize, offset, signal }),
+    queryFn: ({ signal }) => getSponsoredBookings(seller, { limit: pageSize, offset, signal }),
     ...readOptions,
   });
 
@@ -112,7 +113,7 @@ function Bookings() {
                     {new Date(booking.created_at).toLocaleDateString()} · Listing {booking.listing_id}
                   </span>
                 </button>
-                {seller && selected === booking.booking_id && <BookingDetail seller={seller} id={booking.booking_id} />}
+                {selected === booking.booking_id && <BookingDetail seller={seller} id={booking.booking_id} />}
               </li>
             ))}
           </ul>
@@ -127,6 +128,12 @@ function Bookings() {
 }
 
 export default function PromotionsPage() {
-  if (!isSponsoredSlotsEnabled()) return null;
-  return <SponsoredAccess returnPath="/dashboard/promotions"><Bookings /></SponsoredAccess>;
+  const seller = useAuthStore(({ user, token }) =>
+    user?.id === accessTokenSessionClaims(token)?.sub ? user?.id : undefined);
+  if (!isSponsoredSlotsEnabled()) notFound();
+  return (
+    <SponsoredAccess returnPath="/dashboard/promotions">
+      {seller ? <Bookings seller={seller} /> : <p role="alert">Could not verify your seller session.</p>}
+    </SponsoredAccess>
+  );
 }
