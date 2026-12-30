@@ -2,6 +2,7 @@ import { LISTING_UUID } from './listing-http-status';
 import type { CheckoutRequest } from './sponsoredSlots';
 
 export interface SavedCheckout extends CheckoutRequest {
+  submitted?: boolean;
   booking_id: string | null;
   expires_at: string;
 }
@@ -18,10 +19,11 @@ export function readCheckout(key: string): SavedCheckout | null | undefined {
     const raw = sessionStorage.getItem(key);
     if (!raw) return null;
     const saved: SavedCheckout = JSON.parse(raw);
+    const bookingId = saved?.booking_id ?? null;
     if (typeof saved?.token === 'string' && saved.token &&
       typeof saved.request_key === 'string' && LISTING_UUID.test(saved.request_key) &&
-      (saved.booking_id === null || (typeof saved.booking_id === 'string' && LISTING_UUID.test(saved.booking_id))) &&
-      Date.parse(saved.expires_at) > Date.now()) return saved;
+      (bookingId === null ? saved.submitted === true : typeof bookingId === 'string' && LISTING_UUID.test(bookingId)) &&
+      Date.parse(saved.expires_at) > Date.now()) return { ...saved, booking_id: bookingId };
     sessionStorage.removeItem(key);
   } catch {
     return undefined;

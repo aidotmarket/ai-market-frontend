@@ -163,15 +163,35 @@ it('disables checkout as the live timer runs out', async () => {
   expect(post).toHaveBeenCalledTimes(1);
 });
 
-it('removes an unconfirmed attempt when its quote expires', async () => {
+it('discards an unsent attempt on restore', async () => {
+  saveCheckout(storageKey, { token: 'first', request_key: crypto.randomUUID(), booking_id: null,
+    expires_at: quote.expires_at });
+  await page();
+  expect(sessionStorage.getItem(storageKey)).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Retry checkout link' })).toBeNull();
+  expect(post).not.toHaveBeenCalled();
+});
+
+it('restores a lost checkout response for manual retry until the original deadline', async () => {
   vi.useFakeTimers();
   vi.setSystemTime(new Date('2029-12-31T23:59:58Z'));
-  post.mockResolvedValueOnce({ data: quote }).mockRejectedValueOnce(failure(503, 'Checkout unavailable'));
+  post.mockResolvedValueOnce({ data: quote }).mockRejectedValueOnce(new Error('Network error'))
+    .mockResolvedValueOnce({ data: { ...booking, url: null } });
   await page();
   await act(async () => { click('Get quote'); });
   await act(async () => { click(checkout); });
-  expect(readCheckout(storageKey)?.booking_id).toBeNull();
+  expect(readCheckout(storageKey)).toEqual({ ...post.mock.calls[1][1] as object, submitted: true,
+    booking_id: null, expires_at: '2030-01-01T00:30:58.000Z' });
+  cleanup();
   await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+  await page();
+  expect(button('Retry checkout link').disabled).toBe(false);
+  expect(post).toHaveBeenCalledTimes(2);
+  await act(async () => { click('Retry checkout link'); });
+  expect(post).toHaveBeenCalledTimes(3);
+  expect(post.mock.calls[2]).toEqual(post.mock.calls[1]);
+  expect(readCheckout(storageKey)?.booking_id).toBe(booking.booking_id);
+  await act(async () => { await vi.advanceTimersByTimeAsync(31 * 60_000 - 2000); });
   expect(sessionStorage.getItem(storageKey)).toBeNull();
 });
 
@@ -215,7 +235,7 @@ it('restores a cancelled Stripe checkout and handles an open checkout conflict',
   post.mockResolvedValueOnce({ data: booking }).mockRejectedValueOnce(failure(409, 'Checkout already open'));
   await act(async () => { click(checkout); });
   const saved = readCheckout(storageKey);
-  expect(saved).toEqual({ ...post.mock.calls[1][1] as object, booking_id: booking.booking_id,
+  expect(saved).toEqual({ ...post.mock.calls[1][1] as object, submitted: true, booking_id: booking.booking_id,
     expires_at: '2030-01-01T00:30:58.000Z' });
   cleanup();
   vi.setSystemTime(new Date(quote.expires_at));
@@ -242,7 +262,23 @@ it('expires a saved checkout after 31 minutes and allows a fresh quote', async (
   expect(button('Get quote').disabled).toBe(false);
 });
 
-it('guards same-tick clicks and resets busy on pageshow', async () => {
+it('keeps checkout in flight through the initial pageshow', async () => {
+  await quoted();
+  let resolve!: (response: { data: typeof booking }) => void;
+  post.mockReturnValueOnce(new Promise(done => { resolve = done; }));
+  click(checkout);
+  act(() => { window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: false })); });
+  expect(button(checkout).disabled).toBe(true);
+  expect(button('Get quote').disabled).toBe(true);
+  expect(button('Retry checkout link').disabled).toBe(true);
+  await act(async () => { resolve({ data: booking }); });
+  expect(post).toHaveBeenCalledTimes(2);
+  expect(assign).toHaveBeenCalledTimes(1);
+  expect(assign).toHaveBeenCalledWith(url);
+  expect(readCheckout(storageKey)?.booking_id).toBe(booking.booking_id);
+});
+
+it.each([true, false])('guards same-tick clicks and resets after redirect on pageshow (persisted %s)', async persisted => {
   await quoted();
   post.mockResolvedValueOnce({ data: booking });
   const pay = button(checkout);
@@ -252,7 +288,7 @@ it('guards same-tick clicks and resets busy on pageshow', async () => {
   });
   expect(post).toHaveBeenCalledTimes(2);
   expect(button('Get quote').disabled).toBe(true);
-  act(() => { window.dispatchEvent(new Event('pageshow')); });
+  act(() => { window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted })); });
   expect(button('Get quote').disabled).toBe(false);
   expect(button('Resume open checkout').disabled).toBe(false);
   expect(post).toHaveBeenCalledTimes(2);
@@ -264,7 +300,7 @@ it('allows in-page recovery when session storage is restricted', async () => {
   try {
     post.mockResolvedValueOnce({ data: { ...booking, url: null } }).mockResolvedValueOnce({ data: booking });
     await act(async () => { click(checkout); });
-    act(() => { window.dispatchEvent(new Event('pageshow')); });
+    act(() => { window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })); });
     await act(async () => { click('Retry checkout link'); });
     expect(post.mock.calls[2]).toEqual(post.mock.calls[1]);
     expect(assign).toHaveBeenCalledWith(url);
@@ -305,6 +341,9 @@ it.each([
   post.mockRejectedValueOnce(failure(status, detail));
   click(checkout);
   expect((await screen.findByRole('alert')).textContent).toMatch(expected);
+  if (status === 429 || detail === 'Quote expired' || detail === 'Listing ineligible' || detail === 'Request key already used') {
+    expect(sessionStorage.getItem(storageKey)).toBeNull();
+  }
   expect(assign).not.toHaveBeenCalled();
   expect(push).not.toHaveBeenCalled();
 });

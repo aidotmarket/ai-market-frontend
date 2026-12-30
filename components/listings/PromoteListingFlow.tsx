@@ -17,6 +17,11 @@ const openCheckoutMessage = 'Checkout already open. An open checkout lapses afte
 const fieldClass = 'mt-1 block min-h-11 w-full rounded-lg border border-gray-300 bg-white px-3 text-gray-900 focus-visible:ring-2 focus-visible:ring-indigo-600';
 const panelClass = 'space-y-5 rounded-xl border border-gray-200 bg-white p-4 shadow-sm sm:p-6';
 
+function recoveryFor(attempt: SavedCheckout | null) {
+  if (attempt?.booking_id) return 'resume';
+  return attempt?.submitted ? 'retry' : null;
+}
+
 function utc(timestamp: number) {
   return new Date(timestamp).toISOString().slice(0, 19).replace('T', ' ') + ' UTC';
 }
@@ -123,14 +128,17 @@ export default function PromoteListingFlow({ listing }: { listing: SellerListing
   const [saved, setSaved] = useState<SavedCheckout | null>(null);
   const [recovery, setRecovery] = useState<'retry' | 'resume' | null>(null);
   const flight = useRef<symbol | null>(null);
+  const redirecting = useRef(false);
   const memoryOnly = useRef(false);
 
   useEffect(() => {
-    function restore() {
+    function restore(event?: PageTransitionEvent) {
+      if (event && event.persisted !== true && !redirecting.current) return;
+      redirecting.current = false;
       const restored = readCheckout(storageKey);
       if (restored !== undefined && !memoryOnly.current) {
         setSaved(restored);
-        setRecovery(restored?.booking_id ? 'resume' : null);
+        setRecovery(recoveryFor(restored));
       }
       flight.current = null;
       setBusy(false);
@@ -148,7 +156,7 @@ export default function PromoteListingFlow({ listing }: { listing: SellerListing
     const timer = setTimeout(() => {
       const remaining = readCheckout(storageKey);
       setSaved(remaining ?? null);
-      setRecovery(remaining?.booking_id ? 'resume' : null);
+      setRecovery(recoveryFor(remaining ?? null));
     }, Math.max(0, Date.parse(saved.expires_at) - Date.now()));
     return () => clearTimeout(timer);
   }, [saved, storageKey]);
@@ -164,7 +172,7 @@ export default function PromoteListingFlow({ listing }: { listing: SellerListing
   function remember(attempt: SavedCheckout | null) {
     memoryOnly.current = !saveCheckout(storageKey, attempt);
     setSaved(attempt);
-    setRecovery(attempt?.booking_id ? 'resume' : null);
+    setRecovery(recoveryFor(attempt));
   }
 
   function beginRequest() {
@@ -215,10 +223,10 @@ export default function PromoteListingFlow({ listing }: { listing: SellerListing
     if (flight.current) return;
     const previous = memoryOnly.current ? saved : readCheckout(storageKey) ?? saved;
     const startedAt = Date.now();
-    const open = previous?.booking_id && Date.parse(previous.expires_at) > startedAt;
-    if (acceptedQuote && open) {
+    const open = previous && Date.parse(previous.expires_at) > startedAt;
+    if (acceptedQuote && open && (previous.booking_id || previous.token !== acceptedQuote.token)) {
       setSaved(previous);
-      setRecovery('resume');
+      setRecovery(recoveryFor(previous));
       setError(openCheckoutMessage);
       return;
     }
@@ -231,10 +239,11 @@ export default function PromoteListingFlow({ listing }: { listing: SellerListing
     }
     const current = beginRequest();
     try {
-      const attempt = previous?.token === source.token ? previous : {
-        token: source.token, request_key: crypto.randomUUID(), booking_id: null, expires_at: source.expires_at,
+      const attempt = open && previous.token === source.token ? previous : {
+        token: source.token, request_key: crypto.randomUUID(), booking_id: null, submitted: true,
+        expires_at: new Date(startedAt + checkoutLifetime).toISOString(),
       };
-      if (!attempt.booking_id) remember(attempt);
+      remember(attempt);
       const { token, request_key } = attempt;
       const result = await startCheckout({ token, request_key });
       if (flight.current !== current) return;
@@ -242,15 +251,13 @@ export default function PromoteListingFlow({ listing }: { listing: SellerListing
         remember(null);
         router.push(`/promote/${encodeURIComponent(result.booking_id)}`);
       } else {
-        remember({
-          token, request_key, booking_id: result.booking_id,
-          expires_at: attempt.booking_id ? attempt.expires_at : new Date(startedAt + checkoutLifetime).toISOString(),
-        });
+        remember({ ...attempt, booking_id: result.booking_id });
         setQuote(null);
         if (result.url === null) {
           setRecovery('retry');
         } else if (isStripeCheckoutUrl(result.url)) {
           window.location.assign(result.url);
+          redirecting.current = true;
           return;
         } else {
           setError('Invalid Stripe Checkout URL. Please try again.');
@@ -262,7 +269,6 @@ export default function PromoteListingFlow({ listing }: { listing: SellerListing
       if (status === 409 && message === 'Checkout already open') {
         if (previous && Date.parse(previous.expires_at) > Date.now()) {
           remember(previous);
-          setRecovery('resume');
         } else {
           remember(null);
         }
@@ -274,11 +280,15 @@ export default function PromoteListingFlow({ listing }: { listing: SellerListing
         setSuggested(!!suggestion);
         if (!suggestion) setError('That window was taken. Check availability or get a new quote.');
       } else if (status === 429) {
+        remember(null);
         setError('Checkout limit reached. You can start up to 3 checkouts per hour. Please try again later.');
-      } else if (status === 404 || (status === 409 && message === 'Quote expired')) {
+      } else if (status === 404 || (status === 409 &&
+        (message === 'Quote expired' || message === 'Listing ineligible' || message === 'Request key already used'))) {
         remember(null);
         setQuote(null);
-        setError(status === 404 ? 'Promotion unavailable.' : 'Quote expired. Get a fresh quote to continue.');
+        if (status === 404) setError('Promotion unavailable.');
+        else if (message === 'Quote expired') setError('Quote expired. Get a fresh quote to continue.');
+        else setError(message || 'Checkout unavailable.');
       } else {
         setError(message || 'Checkout unavailable. Please try again.');
       }
