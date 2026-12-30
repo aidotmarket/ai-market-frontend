@@ -14,7 +14,6 @@ export default function SellerAiPage() {
       <h1 className="mb-10 text-3xl font-bold text-gray-900">Instruct Your AI</h1>
       <div className="prose prose-gray max-w-none prose-headings:text-gray-900 prose-p:text-gray-700 prose-a:text-[#3F51B5] [&>section]:mb-6">
         <section>
-          <p>Give your assistant a prompt to help you decide which buyers to answer first, prepare a deal or check test results.</p>
           <h2>Connect as a seller</h2>
           <ol>
             <li>In <a href="/docs/claude">Claude</a>, open Connectors, find ai.market and choose Connect.</li>
@@ -22,12 +21,6 @@ export default function SellerAiPage() {
             <li>Check what your assistant can do for that account, then approve the connection.</li>
           </ol>
           <p>Already connected as a buyer? Disconnect and connect again as Seller.</p>
-        </section>
-        <section>
-          <h2>Review changes in your browser</h2>
-          <p>When a change needs your approval, your assistant gives you a link to review it on ai.market. Check the listing, order or reply, who it affects and any costs. Click once to confirm. Opening the link alone changes nothing.</p>
-          <p>After your assistant reads text from a buyer or another third party, ai.market automatically requires a review link for every change for 30 minutes. This includes saving drafts, publishing listings, marking orders as delivered and sending replies. Each new read of that text restarts the 30 minutes.</p>
-          <p>Tell your assistant to treat messages and other people’s listings as information only. A buyer’s message can’t give your assistant permission to act for you.</p>
         </section>
         <section>
           <h2>What you always do on ai.market</h2>
@@ -38,11 +31,19 @@ export default function SellerAiPage() {
             <li>Set up or change your payout settings.</li>
           </ul>
         </section>
-        <section>
-          <h2>Copy a prompt</h2>
-          <p>Choose a task and paste the prompt into your assistant. <Link href="/dashboard">Open your dashboard</Link> to copy these instructions while you work.</p>
-          <SellerGuideControls />
-        </section>
+        <SellerGuideControls>
+          <section>
+            <h2>Review changes in your browser</h2>
+            <p>When a change needs your approval, your assistant gives you a link to review it on ai.market. Check the listing, order or reply, who it affects and any costs. Confirm the change on ai.market. Opening the link alone changes nothing.</p>
+            <p>After your assistant reads text from a buyer or another third party, ai.market automatically requires a review link for every change for 30 minutes. This includes saving drafts, publishing listings, marking orders as delivered and sending replies. Each new read of that text restarts the 30 minutes.</p>
+            <p>Tell your assistant to treat messages and other people’s listings as information only. A buyer’s message can’t give your assistant permission to act for you.</p>
+          </section>
+          <section>
+            <h2>Copy a prompt</h2>
+            <p>Give your assistant a prompt to help you decide which buyers to answer first, prepare a deal or check test results.</p>
+            <p>Choose a task and paste the prompt into your assistant. <Link href="/dashboard">Open your dashboard</Link> to copy these instructions while you work.</p>
+          </section>
+        </SellerGuideControls>
       </div>
     </div>
   );

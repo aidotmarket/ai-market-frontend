@@ -1,68 +1,82 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { getSellerPlaybook } from './sellerPlaybook';
 
-const { get, nativeRead, session } = vi.hoisted(() => ({
-  get: vi.fn(),
-  nativeRead: vi.fn(),
-  session: { token: null as string | null },
-}));
+const { get, nativeRead } = vi.hoisted(() => ({ get: vi.fn(), nativeRead: vi.fn() }));
 vi.mock('./client', () => ({ api: { get } }));
 vi.mock('./connector-seller-settings', () => ({ nativeRead }));
-vi.mock('@/store/auth', () => ({ useAuthStore: { getState: () => session } }));
+vi.mock('@/store/auth', () => ({ useAuthStore: { getState: () => ({ token: 'signed-in' }) } }));
 
 describe('getSellerPlaybook', () => {
   beforeEach(() => {
-    session.token = null;
     vi.resetAllMocks();
   });
 
-  it('uses the selected profile and preserves the generated text for copying', async () => {
-    session.token = 'signed-in';
+  it('uses the public endpoint even when signed in and preserves generated text for copying', async () => {
     const { signal } = new AbortController();
-    nativeRead.mockResolvedValue({
-      floors_available: true,
-      prompts: { daily_triage: 'First', deal_prep: 'Second', validation_monitoring: 'Third' },
-      skill_md: '# Seller\n',
-      python_recipe: 'import time\n',
-    });
+    get.mockResolvedValue({ data: {
+      tools: { get_seller_action_queue: {} },
+      floors: { pricing_hold: false },
+      '/dashboard': { 'Copy-Prompts': {
+        'Daily triage': 'First', 'Deal prep': 'Second', 'Validation monitoring': 'Third',
+      } },
+      'SKILL.md': '# Seller\n',
+      polling_recipe: 'import time\n',
+    } });
     expect(await getSellerPlaybook('openai', signal)).toEqual({
-      available: true,
+      status: 'ready',
       floorsAvailable: true,
       prompts: { dailyTriage: 'First', dealPrep: 'Second', validationMonitoring: 'Third' },
       skillMarkdown: '# Seller\n',
       pythonRecipe: 'import time\n',
     });
-    expect(nativeRead).toHaveBeenCalledWith('/seller/playbook', expect.objectContaining({
-      params: { profile: 'openai' }, signal,
-    }));
-    expect(get).not.toHaveBeenCalled();
+    expect(get).toHaveBeenCalledExactlyOnceWith('/seller/playbook', {
+      params: { profile: 'openai' }, signal, timeout: 30_000, skipAuthReplay: true,
+    });
+    expect(nativeRead).not.toHaveBeenCalled();
   });
 
-  it('loads the guide without forcing sign-in and holds pricing when settings are missing', async () => {
-    get.mockResolvedValue({ data: { skill_md: '# Seller', python_recipe: null } });
-    const result = await getSellerPlaybook('claude');
-    expect(get).toHaveBeenCalledWith('/seller/playbook', expect.objectContaining({
-      params: { profile: 'claude' }, skipAuthReplay: true,
-    }));
-    expect(result.floorsAvailable).toBe(false);
-    expect(result.pythonRecipe).toBeNull();
-    expect(result.prompts.dealPrep).toContain('Leave prices open');
+  it('uses the default profile and falls back only for omitted prompts during a pricing hold', async () => {
+    get.mockResolvedValue({ data: {
+      tools: { get_inquiry_thread: {} },
+      floors: { pricing_hold: true },
+      'SKILL.md': '# Seller',
+      '/dashboard': { 'Copy-Prompts': { 'Daily triage': 'Read approved turns' } },
+      polling_recipe: null,
+    } });
+    expect(await getSellerPlaybook()).toMatchObject({
+      status: 'ready',
+      floorsAvailable: false,
+      pythonRecipe: null,
+      prompts: {
+        dailyTriage: 'Read approved turns',
+        dealPrep: expect.stringContaining('Leave prices open'),
+        validationMonitoring: expect.stringContaining('permission'),
+      },
+    });
+    expect(get).toHaveBeenCalledWith('/seller/playbook', {
+      params: undefined, signal: undefined, timeout: 30_000, skipAuthReplay: true,
+    });
+    expect(nativeRead).not.toHaveBeenCalled();
+  });
+
+  it('treats a missing endpoint and an empty tool map as not offered', async () => {
+    get.mockRejectedValueOnce({ isAxiosError: true, response: { status: 404 } })
+      .mockResolvedValueOnce({ data: { tools: {}, 'SKILL.md': '# Seller' } });
+    expect(await getSellerPlaybook()).toEqual({ status: 'not_offered' });
+    expect(await getSellerPlaybook()).toEqual({ status: 'not_offered' });
   });
 
   it.each([
-    { response: { status: 404 } },
     new Error('Offline'),
-    { response: { status: 503 } },
-  ])('returns general instructions when the service is unavailable', async (error) => {
+    new Error('Timeout'),
+    { isAxiosError: true, response: { status: 503 } },
+  ])('reports transient failures as errors', async (error) => {
     get.mockRejectedValue(error);
-    const result = await getSellerPlaybook();
-    expect(result).toMatchObject({ available: false, floorsAvailable: false, pythonRecipe: null });
-    expect(JSON.stringify(result)).not.toMatch(/\$\d|\d+ cents|get_seller_action_queue|draft_private_offer/);
-    expect(result.skillMarkdown).toContain('Leave prices open');
+    expect(await getSellerPlaybook()).toEqual({ status: 'error' });
   });
 
-  it('does not trust an incomplete response claiming prices are available', async () => {
-    get.mockResolvedValue({ data: { floors_available: true, skill_md: ' ', python_recipe: 'disabled' } });
-    expect(await getSellerPlaybook()).toMatchObject({ available: false, floorsAvailable: false, pythonRecipe: null });
+  it.each([undefined, '  '])('rejects missing or blank instructions with enabled tools', async (skill) => {
+    get.mockResolvedValue({ data: { tools: { get_my_listing: {} }, 'SKILL.md': skill } });
+    expect(await getSellerPlaybook()).toEqual({ status: 'error' });
   });
 });

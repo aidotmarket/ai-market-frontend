@@ -93,6 +93,7 @@ vi.mock('@/api/connect', async original => ({
   ...await original<typeof import('@/api/connect')>(), getConnectOnboarding: api.getConnectOnboarding,
   getConnectStatus: async () => ({ data: { status: 'not_started' } }),
 }));
+vi.mock('@/api/sellerPlaybook', () => ({ getSellerPlaybook: async () => ({ status: 'not_offered' }) }));
 vi.mock('@/api/seller', () => ({ getSellerStats: async () => ({ data: {} }) }));
 vi.mock('@/api/listings', () => ({ getMyListings: async () => ({ data: [] }) }));
 vi.mock('@/api/sellerWorkspace', async original => ({

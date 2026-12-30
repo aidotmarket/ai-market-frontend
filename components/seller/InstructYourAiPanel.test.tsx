@@ -2,39 +2,43 @@
 
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { getSellerPlaybook } from '@/api/sellerPlaybook';
+import { api } from '@/api/client';
 import InstructYourAiPanel from './InstructYourAiPanel';
 
-vi.mock('@/api/sellerPlaybook', () => ({ getSellerPlaybook: vi.fn() }));
 const playbook = {
-  available: true,
-  floorsAvailable: true,
-  prompts: { dailyTriage: 'Triage', dealPrep: 'Deal', validationMonitoring: 'Check' },
-  skillMarkdown: '# Instructions\n',
-  pythonRecipe: 'import time\n',
+  tools: { get_seller_action_queue: {} },
+  floors: { pricing_hold: false },
+  '/dashboard': { 'Copy-Prompts': {
+    'Daily triage': 'Triage',
+    'Deal prep': 'Deal',
+    'Validation monitoring': 'Check',
+  } },
+  'SKILL.md': '# Instructions\n',
+  polling_recipe: 'import time\n',
 };
 const writeText = vi.fn();
 
 beforeEach(() => {
-  vi.mocked(getSellerPlaybook).mockResolvedValue(playbook);
+  vi.spyOn(api, 'get').mockResolvedValue({ data: playbook });
   vi.stubGlobal('navigator', { clipboard: { writeText } });
 });
 
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
-  vi.resetAllMocks();
+  vi.restoreAllMocks();
+  vi.clearAllMocks();
 });
 
 it('copies each server instruction in one click and confirms the selection', async () => {
   render(<InstructYourAiPanel isOwner={() => true} />);
-  await screen.findByText('Copy Daily triage');
+  await screen.findByText('Copy prompt to answer buyer questions');
   for (const [label, value] of [
-    ['Daily triage', 'Triage'],
-    ['Deal prep', 'Deal'],
-    ['Validation monitoring', 'Check'],
-    ['SKILL.md', playbook.skillMarkdown],
-    ['Python recipe', playbook.pythonRecipe],
+    ['prompt to answer buyer questions', 'Triage'],
+    ['prompt to prepare a deal', 'Deal'],
+    ['prompt to check test results', 'Check'],
+    ['SKILL.md', playbook['SKILL.md']],
+    ['Python recipe', playbook.polling_recipe],
   ]) {
     const button = screen.getByRole('button', { name: `Copy ${label}` });
     expect(button.className).toContain('min-h-11');
@@ -49,31 +53,55 @@ it('copies each server instruction in one click and confirms the selection', asy
 it('explains how to retry a refused clipboard write', async () => {
   writeText.mockRejectedValueOnce(new Error('Permission denied'));
   render(<InstructYourAiPanel isOwner={() => true} />);
-  fireEvent.click(await screen.findByText('Copy Deal prep'));
+  fireEvent.click(await screen.findByText('Copy prompt to prepare a deal'));
   await screen.findByText(/Allow clipboard access/);
 });
 
-it('holds pricing and disables the missing recipe until a successful retry', async () => {
-  vi.mocked(getSellerPlaybook).mockResolvedValueOnce({
-    ...playbook, available: false, floorsAvailable: false, pythonRecipe: null,
-  });
+it('renders nothing when the playbook endpoint returns 404', async () => {
+  vi.mocked(api.get).mockRejectedValueOnce({ isAxiosError: true, response: { status: 404 } });
+  const { container } = render(<InstructYourAiPanel isOwner={() => true} />);
+  await act(async () => {});
+  expect(api.get).toHaveBeenCalledOnce();
+  expect(container.firstChild).toBeNull();
+});
+
+it('shows the assistant pricing notice without a recipe, error or retry', async () => {
+  vi.mocked(api.get).mockResolvedValueOnce({ data: {
+    ...playbook, floors: { pricing_hold: true }, polling_recipe: null,
+  } });
   render(<InstructYourAiPanel isOwner={() => true} />);
-  await screen.findByText(/Wait to set prices/);
-  expect(screen.getByText('Copy Python recipe').hasAttribute('disabled')).toBe(true);
-  fireEvent.click(screen.getByText('Try again'));
-  expect((await screen.findByText('Copy Python recipe')).hasAttribute('disabled')).toBe(false);
-  expect(screen.queryByText(/Wait to set prices/)).toBeNull();
+  await screen.findByText('Minimum prices for new validation passes aren’t confirmed yet, so leave prices out of assistant drafts and check ai.market before quoting.');
+  expect(screen.getByRole('heading', { name: 'Technical details for your IT team' })).toBeTruthy();
+  expect(screen.getByText('Copy SKILL.md')).toBeTruthy();
+  expect(screen.queryByText(/Python recipe|couldn’t load|Try again/)).toBeNull();
+});
+
+it('keeps focus on the mounted disabled retry button until the request finishes', async () => {
+  let finish!: () => void;
+  vi.mocked(api.get).mockRejectedValueOnce(new Error('Offline'))
+    .mockReturnValueOnce(new Promise(resolve => { finish = () => resolve({ data: playbook }); }));
+  render(<InstructYourAiPanel isOwner={() => true} />);
+  const button = await screen.findByRole('button', { name: 'Try again' });
+  expect(screen.getByText('We couldn’t load the seller assistant instructions right now.')).toBeTruthy();
+  button.focus();
+  fireEvent.click(button);
+  expect(screen.getByRole('button', { name: 'Try again' })).toBe(button);
+  expect(document.activeElement).toBe(button);
+  expect(button.hasAttribute('disabled')).toBe(true);
+  await act(async () => finish());
+  expect(screen.queryByText('Try again')).toBeNull();
+  expect(screen.getByText('Copy SKILL.md')).toBeTruthy();
 });
 
 it('ignores a late response from a retired account and aborts on unmount', async () => {
-  let resolve!: (value: typeof playbook) => void;
-  vi.mocked(getSellerPlaybook).mockReturnValueOnce(new Promise(r => { resolve = r; }));
+  let finish!: () => void;
+  vi.mocked(api.get).mockReturnValueOnce(new Promise(resolve => { finish = () => resolve({ data: playbook }); }));
   let current = true;
   const { unmount } = render(<InstructYourAiPanel isOwner={() => current} />);
-  const signal = vi.mocked(getSellerPlaybook).mock.calls[0][1]!;
+  const signal = vi.mocked(api.get).mock.calls[0][1]!.signal!;
   current = false;
-  await act(async () => resolve(playbook));
-  expect(screen.queryByText('Copy Daily triage')).toBeNull();
+  await act(async () => finish());
+  expect(screen.queryByText('Copy prompt to answer buyer questions')).toBeNull();
   unmount();
   expect(signal.aborted).toBe(true);
 });
@@ -83,10 +111,10 @@ it('ignores late clipboard feedback and prevents copying after account retiremen
   writeText.mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve; }));
   let current = true;
   render(<InstructYourAiPanel isOwner={() => current} />);
-  fireEvent.click(await screen.findByText('Copy Deal prep'));
+  fireEvent.click(await screen.findByText('Copy prompt to prepare a deal'));
   current = false;
   await act(async () => finish());
-  expect(screen.queryByText('Copied Deal prep.')).toBeNull();
+  expect(screen.queryByText('Copied prompt to prepare a deal.')).toBeNull();
   fireEvent.click(screen.getByText('Copy SKILL.md'));
   expect(writeText).toHaveBeenCalledTimes(1);
 });
