@@ -5,12 +5,13 @@ import Link from 'next/link';
 import { getCheckoutStatus } from '@/api/sponsoredSlots';
 import SponsoredAccess from '@/components/listings/SponsoredAccess';
 import { secondaryButtonClass } from '@/components/ui/button-styles';
+import { LISTING_UUID } from '@/lib/listing-http-status';
+import { clearSponsoredBooking } from '@/lib/sponsoredCheckoutStorage';
 import { sponsoredError, type CheckoutStatus } from '@/lib/sponsoredSlots';
 
-const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 const labels = {
   checkout: 'Waiting for checkout confirmation',
-  active: 'Your promotion is active',
+  active: 'Your promotion is booked',
   closed: 'Your booking is closed',
   void: 'Your checkout was voided',
 };
@@ -39,6 +40,8 @@ function BookingStatus({ bookingId }: { bookingId: string }) {
           } else {
             setPaused(true);
           }
+        } else {
+          clearSponsoredBooking(bookingId);
         }
       } catch (cause) {
         if (signal.aborted) return;
@@ -83,8 +86,8 @@ function BookingStatus({ bookingId }: { bookingId: string }) {
 export default function PromoteReturnPage({ params }: { params: Promise<{ bookingId: string }> }) {
   const { bookingId } = use(params);
   return (
-    <SponsoredAccess>
-      {uuid.test(bookingId) ? <BookingStatus key={bookingId} bookingId={bookingId} /> : <p role="alert">Invalid booking link.</p>}
+    <SponsoredAccess returnPath={`/promote/${encodeURIComponent(bookingId)}`}>
+      {LISTING_UUID.test(bookingId) ? <BookingStatus key={bookingId} bookingId={bookingId} /> : <p role="alert">Invalid booking link.</p>}
     </SponsoredAccess>
   );
 }

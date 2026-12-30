@@ -9,6 +9,7 @@ import { clearListingPasswordTwoFactorReturn } from '@/lib/continuity/listing-pa
 import { retireReplyCheckpoints } from '@/lib/inquiry-reply-checkpoint';
 import { clearEnterpriseAttemptsOnLogout, retireEnterpriseAttemptsForAccount } from '@/lib/enterprise-settlement-attempts';
 import { clearProblemDraftsOnLogout } from '@/lib/order-problem-draft';
+import { clearSponsoredCheckouts } from '@/lib/sponsoredCheckoutStorage';
 
 export interface PendingTwoFactor {
   preAuthToken: string;
@@ -71,6 +72,7 @@ export const authSessionIdentity = (state: Pick<AuthState, 'user' | 'token'>): s
 // Inert while the enterprise build switch is off.
 function confirmAccount(user: User): User {
   retireEnterpriseAttemptsForAccount(user?.id);
+  clearSponsoredCheckouts(user?.id);
   return user;
 }
 
@@ -223,6 +225,7 @@ export const useAuthStore = create<AuthState>((set, get) => {
         setConnectorStatus(false);
         clearEnterpriseAttemptsOnLogout();
         clearProblemDraftsOnLogout();
+        clearSponsoredCheckouts();
         set({ user: null, token: null, isAuthenticated: false, pendingTwoFactor: null,
           isLoading: false, hydrated: true });
       };

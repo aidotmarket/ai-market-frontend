@@ -1,14 +1,19 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
+import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import type { SellerListingSummary } from '@/api/listings';
 import { checkAvailability, getQuote, startCheckout } from '@/api/sponsoredSlots';
 import { buttonRowClass, primaryButtonClass, secondaryButtonClass } from '@/components/ui/button-styles';
-import { formatCents, isStripeCheckoutUrl, referencePrice, sponsoredError, type Quote, type SlotRequest } from '@/lib/sponsoredSlots';
+import { formatCents, isStripeCheckoutUrl, referencePrice, sponsoredCategories, sponsoredCategoryKey, sponsoredError, type Quote, type SlotRequest } from '@/lib/sponsoredSlots';
+import { checkoutStorageKey, readCheckout, saveCheckout, type SavedCheckout } from '@/lib/sponsoredCheckoutStorage';
+import { useAuthStore } from '@/store/auth';
 
 const durations = [7, 14, 30] as const;
 const slots = [1, 2] as const;
+const checkoutLifetime = 31 * 60_000;
+const openCheckoutMessage = 'Checkout already open. An open checkout lapses after about 31 minutes and counts toward the limit of 3 checkouts per hour.';
 const fieldClass = 'mt-1 block min-h-11 w-full rounded-lg border border-gray-300 bg-white px-3 text-gray-900 focus-visible:ring-2 focus-visible:ring-indigo-600';
 const panelClass = 'space-y-5 rounded-xl border border-gray-200 bg-white p-4 shadow-sm sm:p-6';
 
@@ -105,9 +110,7 @@ function QuoteDetails({ quote, suggested, busy, onAccept, onCheckout }: {
 export default function PromoteListingFlow({ listing }: { listing: SellerListingSummary }) {
   const router = useRouter();
   const [scope, setScope] = useState('global');
-  const [category, setCategory] = useState(() =>
-    (listing.category ?? '').trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, ''),
-  );
+  const [category, setCategory] = useState(() => sponsoredCategoryKey(listing.category));
   const [slot, setSlot] = useState<SlotRequest['slot_position']>(1);
   const [days, setDays] = useState<SlotRequest['duration_days']>(7);
   const [availability, setAvailability] = useState('');
@@ -115,21 +118,67 @@ export default function PromoteListingFlow({ listing }: { listing: SellerListing
   const [suggested, setSuggested] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const requestKeys = useRef(new Map<string, string>());
-  const mounted = useRef(false);
+  const { user } = useAuthStore();
+  const storageKey = checkoutStorageKey(user!.id, listing.id);
+  const [saved, setSaved] = useState<SavedCheckout | null>(null);
+  const [recovery, setRecovery] = useState<'retry' | 'resume' | null>(null);
+  const flight = useRef<symbol | null>(null);
+  const memoryOnly = useRef(false);
 
   useEffect(() => {
-    mounted.current = true;
-    return () => { mounted.current = false; };
-  }, []);
+    function restore() {
+      const restored = readCheckout(storageKey);
+      if (restored !== undefined && !memoryOnly.current) {
+        setSaved(restored);
+        setRecovery(restored?.booking_id ? 'resume' : null);
+      }
+      flight.current = null;
+      setBusy(false);
+    }
+    restore();
+    window.addEventListener('pageshow', restore);
+    return () => {
+      window.removeEventListener('pageshow', restore);
+      flight.current = null;
+    };
+  }, [storageKey]);
+
+  useEffect(() => {
+    if (!saved) return;
+    const timer = setTimeout(() => {
+      const remaining = readCheckout(storageKey);
+      setSaved(remaining ?? null);
+      setRecovery(remaining?.booking_id ? 'resume' : null);
+    }, Math.max(0, Date.parse(saved.expires_at) - Date.now()));
+    return () => clearTimeout(timer);
+  }, [saved, storageKey]);
 
   const request: SlotRequest = {
     listing_id: listing.id,
-    scope_key: scope === 'global' ? 'all' : category.trim().toLowerCase(),
+    scope_key: scope === 'global' ? 'all' : category,
     slot_position: slot,
     duration_days: days,
   };
-  const invalid = scope === 'category' && (!request.scope_key || request.scope_key === 'all');
+  const invalid = scope === 'category' && !category;
+
+  function remember(attempt: SavedCheckout | null) {
+    memoryOnly.current = !saveCheckout(storageKey, attempt);
+    setSaved(attempt);
+    setRecovery(attempt?.booking_id ? 'resume' : null);
+  }
+
+  function beginRequest() {
+    if (flight.current) return;
+    flight.current = Symbol();
+    setBusy(true);
+    setError('');
+    return flight.current;
+  }
+
+  function finishRequest() {
+    flight.current = null;
+    setBusy(false);
+  }
 
   function resetResults() {
     setAvailability('');
@@ -139,63 +188,102 @@ export default function PromoteListingFlow({ listing }: { listing: SellerListing
   }
 
   async function lookup(action: 'availability' | 'quote') {
+    const current = beginRequest();
+    if (!current) return;
     resetResults();
-    setBusy(true);
     try {
       if (action === 'availability') {
         const { start } = await checkAvailability(request);
+        if (flight.current !== current) return;
         setAvailability(start ? `Earliest window ${windowLabel(start, days)}` : 'No window is available in the next 90 days.');
       } else {
         const fresh = await getQuote(request);
+        if (flight.current !== current) return;
         setQuote(fresh);
         if (!fresh) setAvailability('No window is available in the next 90 days.');
       }
     } catch (cause) {
+      if (flight.current !== current) return;
       const { status, message } = sponsoredError(cause);
       setError(status === 404 ? 'Promotion unavailable.' : message || 'Could not check this slot. Please try again.');
     } finally {
-      setBusy(false);
+      if (flight.current === current) finishRequest();
     }
   }
 
-  async function checkout() {
-    if (!quote || busy || suggested) return;
-    if (!(Date.parse(quote.expires_at) > Date.now())) {
-      setQuote(null);
-      setError('Quote expired. Get a fresh quote to continue.');
+  async function checkout(acceptedQuote?: Quote) {
+    if (flight.current) return;
+    const previous = memoryOnly.current ? saved : readCheckout(storageKey) ?? saved;
+    const startedAt = Date.now();
+    const open = previous?.booking_id && Date.parse(previous.expires_at) > startedAt;
+    if (acceptedQuote && open) {
+      setSaved(previous);
+      setRecovery('resume');
+      setError(openCheckoutMessage);
       return;
     }
-    setBusy(true);
-    setError('');
+    const source = acceptedQuote ?? previous;
+    if (!source || !(Date.parse(source.expires_at) > startedAt)) {
+      remember(null);
+      setQuote(null);
+      setError(`${acceptedQuote ? 'Quote' : 'Checkout'} expired. Get a fresh quote to continue.`);
+      return;
+    }
+    const current = beginRequest();
     try {
-      const request_key = requestKeys.current.get(quote.token) ?? crypto.randomUUID();
-      requestKeys.current.set(quote.token, request_key);
-      const result = await startCheckout({ token: quote.token, request_key });
-      if (!mounted.current) return;
-      if (result.url === null) {
+      const attempt = previous?.token === source.token ? previous : {
+        token: source.token, request_key: crypto.randomUUID(), booking_id: null, expires_at: source.expires_at,
+      };
+      if (!attempt.booking_id) remember(attempt);
+      const { token, request_key } = attempt;
+      const result = await startCheckout({ token, request_key });
+      if (flight.current !== current) return;
+      if (result.state !== 'checkout') {
+        remember(null);
         router.push(`/promote/${encodeURIComponent(result.booking_id)}`);
-      } else if (isStripeCheckoutUrl(result.url)) {
-        window.location.assign(result.url);
       } else {
-        setError('Invalid Stripe Checkout URL. Please try again.');
-        setBusy(false);
+        remember({
+          token, request_key, booking_id: result.booking_id,
+          expires_at: attempt.booking_id ? attempt.expires_at : new Date(startedAt + checkoutLifetime).toISOString(),
+        });
+        setQuote(null);
+        if (result.url === null) {
+          setRecovery('retry');
+        } else if (isStripeCheckoutUrl(result.url)) {
+          window.location.assign(result.url);
+          return;
+        } else {
+          setError('Invalid Stripe Checkout URL. Please try again.');
+        }
       }
     } catch (cause) {
+      if (flight.current !== current) return;
       const { status, message, suggestion } = sponsoredError(cause);
-      if (status === 409 && suggestion !== undefined) {
+      if (status === 409 && message === 'Checkout already open') {
+        if (previous && Date.parse(previous.expires_at) > Date.now()) {
+          remember(previous);
+          setRecovery('resume');
+        } else {
+          remember(null);
+        }
+        setQuote(null);
+        setError(openCheckoutMessage);
+      } else if (status === 409 && suggestion !== undefined) {
+        remember(null);
         setQuote(suggestion);
         setSuggested(!!suggestion);
         if (!suggestion) setError('That window was taken. Check availability or get a new quote.');
       } else if (status === 429) {
         setError('Checkout limit reached. You can start up to 3 checkouts per hour. Please try again later.');
       } else if (status === 404 || (status === 409 && message === 'Quote expired')) {
+        remember(null);
         setQuote(null);
         setError(status === 404 ? 'Promotion unavailable.' : 'Quote expired. Get a fresh quote to continue.');
       } else {
         setError(message || 'Checkout unavailable. Please try again.');
       }
-      setBusy(false);
     }
+    finishRequest();
   }
 
   return (
@@ -223,11 +311,13 @@ export default function PromoteListingFlow({ listing }: { listing: SellerListing
           </label>
           {scope === 'category' && (
             <div className="sm:col-span-3">
-              <label>Category key
-                <input className={fieldClass} value={category} onChange={event => setCategory(event.target.value)}
-                  aria-describedby="category-help" required aria-invalid={invalid} />
+              <label>Category
+                <select className={fieldClass} value={category} onChange={event => setCategory(event.target.value)}
+                  required aria-invalid={invalid}>
+                  <option value="" disabled>Select a category</option>
+                  {Object.entries(sponsoredCategories).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+                </select>
               </label>
-              <p id="category-help" className="mt-1 font-normal">Enter the exact approved category key for this listing in lowercase. The key “all” is reserved for Global.</p>
             </div>
           )}
         </fieldset>
@@ -240,8 +330,19 @@ export default function PromoteListingFlow({ listing }: { listing: SellerListing
           {busy ? 'Please wait…' : availability || (quote && !suggested ? 'Review your quote below.' : '')}
         </div>
       </section>
+      {saved && recovery && (
+        <section className={panelClass} aria-label="Open checkout">
+          {saved.booking_id && <p className="break-words">Pending booking {saved.booking_id}</p>}
+          <div className={buttonRowClass}>
+            <button className={primaryButtonClass} disabled={busy} onClick={() => checkout()}>
+              {recovery === 'retry' ? 'Retry checkout link' : 'Resume open checkout'}
+            </button>
+            {saved.booking_id && <Link className="text-indigo-700 underline" href={`/promote/${encodeURIComponent(saved.booking_id)}`}>View booking status</Link>}
+          </div>
+        </section>
+      )}
       {quote && <QuoteDetails key={quote.token} quote={quote} busy={busy} suggested={suggested}
-        onAccept={() => setSuggested(false)} onCheckout={checkout} />}
+        onAccept={() => setSuggested(false)} onCheckout={() => checkout(quote)} />}
       {error && <p role="alert" className="text-sm text-red-700">{error}</p>}
       <p className="text-sm text-gray-600">Post-purchase booking history, delivery metrics and search shelf placement will arrive in Phase 2B.</p>
     </div>

@@ -43,5 +43,6 @@ function OwnedPromotion({ id }: { id: string }) {
 
 export default function PromotePage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = use(params);
-  return <SponsoredAccess><OwnedPromotion key={id} id={id} /></SponsoredAccess>;
+  const returnPath = /^[a-z0-9_-]+$/i.test(id) ? `/dashboard/listings/${id}/promote` : '';
+  return <SponsoredAccess returnPath={returnPath}><OwnedPromotion key={id} id={id} /></SponsoredAccess>;
 }

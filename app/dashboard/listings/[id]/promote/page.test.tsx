@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { api } from '@/api/client';
 import { getListingOwnership, getSellerListing } from '@/api/listings';
 import type { Quote } from '@/lib/sponsoredSlots';
+import { checkoutStorageKey, readCheckout, saveCheckout } from '@/lib/sponsoredCheckoutStorage';
 import PromotePage from './page';
 
 const auth = { user: { id: 'seller' }, hydrated: true, isAuthenticated: true };
@@ -27,12 +28,13 @@ const url = 'https://checkout.stripe.com/c/pay/session';
 const booking = { booking_id: '7c1c23d9-d126-4a43-aef2-e4b7f582ee73', state: 'checkout', url };
 const post = vi.mocked(api.post);
 const checkout = 'Continue to Stripe Checkout';
+const storageKey = checkoutStorageKey('seller', 'listing');
 const button = (name: string) => screen.getByRole('button', { name }) as HTMLButtonElement;
 const click = (name: string) => fireEvent.click(button(name));
 const failure = (status: number, detail: unknown) => ({ response: { status, data: { detail } } });
 
-async function page() {
-  const params = Promise.resolve({ id: 'listing' });
+async function page(id = 'listing') {
+  const params = Promise.resolve({ id });
   await act(async () => {
     render(<Suspense><PromotePage params={params} /></Suspense>);
     await params;
@@ -54,11 +56,12 @@ beforeEach(() => {
   vi.setSystemTime(new Date('2029-12-31T23:59:58Z'));
   auth.hydrated = auth.isAuthenticated = true;
   vi.mocked(getListingOwnership).mockResolvedValue(true);
-  vi.mocked(getSellerListing).mockResolvedValue({ id: 'listing', title: 'Market data', status: 'published', category: '  Real Estate  ' });
+  vi.mocked(getSellerListing).mockResolvedValue({ id: 'listing', title: 'Market data', status: 'published', category: 'Healthcare and Life Sciences' });
 });
 
 afterEach(() => {
   cleanup();
+  sessionStorage.clear();
   vi.useRealTimers();
   vi.unstubAllEnvs();
   vi.unstubAllGlobals();
@@ -76,7 +79,16 @@ it.each(['hydrated', 'isAuthenticated'] as const)('waits for %s before reading t
   auth[key] = false;
   await page();
   expect(getListingOwnership).not.toHaveBeenCalled();
-  if (key === 'isAuthenticated') expect(screen.getByRole('link', { name: 'Sign in' })).toBeTruthy();
+  if (key === 'isAuthenticated') {
+    expect(screen.getByRole('link', { name: 'Sign in' }).getAttribute('href'))
+      .toBe('/login?redirect=%2Fdashboard%2Flistings%2Flisting%2Fpromote');
+  }
+});
+
+it('omits a return path for an unsafe listing ID', async () => {
+  auth.isAuthenticated = false;
+  await page('../%2F%2Fexample.com');
+  expect(screen.getByRole('link', { name: 'Sign in' }).getAttribute('href')).toBe('/login');
 });
 
 it('stops at the ownership check for another seller', async () => {
@@ -94,13 +106,19 @@ it('checks the earliest UTC window and resets it on selection changes', async ()
   expect(await screen.findByText(/2030-01-01 10:00:00 UTC – 2030-01-08 10:00:00 UTC/)).toBeTruthy();
   fireEvent.change(screen.getByLabelText('Scope'), { target: { value: 'category' } });
   expect(screen.queryByText(/Earliest window/)).toBeNull();
-  expect((screen.getByLabelText('Category key') as HTMLInputElement).value).toBe('real-estate');
-  fireEvent.change(screen.getByLabelText('Category key'), { target: { value: 'Housing' } });
+  const category = screen.getByLabelText('Category') as HTMLSelectElement;
+  expect(category.value).toBe('healthcare-life-sciences');
+  expect(Array.from(category.options, option => option.value).filter(Boolean)).toEqual([
+    'financial-data', 'alternative-data', 'consumer-retail', 'healthcare-life-sciences',
+    'geospatial-location', 'environmental-climate', 'technology-web', 'government-public',
+    'energy-utilities', 'transportation-logistics', 'real-estate-property', 'ai-machine-learning',
+  ]);
+  fireEvent.change(category, { target: { value: 'real-estate-property' } });
   fireEvent.change(screen.getByLabelText('Slot'), { target: { value: '2' } });
   fireEvent.change(screen.getByLabelText('Duration'), { target: { value: '30' } });
   click('Check availability');
   expect(post).toHaveBeenLastCalledWith('/sponsored-slots/availability', {
-    listing_id: 'listing', scope_key: 'housing', slot_position: 2, duration_days: 30,
+    listing_id: 'listing', scope_key: 'real-estate-property', slot_position: 2, duration_days: 30,
   });
   expect(await screen.findByText(/next 90 days/)).toBeTruthy();
 });
@@ -145,16 +163,114 @@ it('disables checkout as the live timer runs out', async () => {
   expect(post).toHaveBeenCalledTimes(1);
 });
 
-it('reuses the request key only on a user retry and opens the booking for a null URL', async () => {
+it('removes an unconfirmed attempt when its quote expires', async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date('2029-12-31T23:59:58Z'));
+  post.mockResolvedValueOnce({ data: quote }).mockRejectedValueOnce(failure(503, 'Checkout unavailable'));
+  await page();
+  await act(async () => { click('Get quote'); });
+  await act(async () => { click(checkout); });
+  expect(readCheckout(storageKey)?.booking_id).toBeNull();
+  await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+  expect(sessionStorage.getItem(storageKey)).toBeNull();
+});
+
+it('keeps a pending booking on the page and retries its link only on request', async () => {
   await quoted();
-  post.mockRejectedValueOnce(failure(503, 'Checkout unavailable')).mockResolvedValueOnce({ data: { ...booking, url: null } });
+  post.mockResolvedValueOnce({ data: { ...booking, url: null } }).mockResolvedValueOnce({ data: booking });
+  await act(async () => { click(checkout); });
+  expect(screen.getByText(`Pending booking ${booking.booking_id}`)).toBeTruthy();
+  expect(screen.getByRole('link', { name: 'View booking status' }).getAttribute('href')).toBe(`/promote/${booking.booking_id}`);
+  expect(push).not.toHaveBeenCalled();
+  expect(assign).not.toHaveBeenCalled();
+  expect(post).toHaveBeenCalledTimes(2);
+  vi.setSystemTime(new Date(quote.expires_at));
+  await act(async () => { click('Retry checkout link'); });
+  expect(post).toHaveBeenCalledTimes(3);
+  expect(post.mock.calls[2]).toEqual(post.mock.calls[1]);
+  expect(assign).toHaveBeenCalledWith(url);
+});
+
+it('reuses the request key after a transient checkout failure', async () => {
+  await quoted();
+  post.mockRejectedValueOnce(failure(503, 'Checkout unavailable')).mockResolvedValueOnce({ data: booking });
   click(checkout);
   await screen.findByText('Checkout unavailable');
   expect(post).toHaveBeenCalledTimes(2);
   click(checkout);
-  await waitFor(() => expect(push).toHaveBeenCalledWith(`/promote/${booking.booking_id}`));
+  await waitFor(() => expect(assign).toHaveBeenCalledWith(url));
   expect(post.mock.calls[2]).toEqual(post.mock.calls[1]);
-  expect(assign).not.toHaveBeenCalled();
+});
+
+it.each(['active', 'closed', 'void'])('clears recovery and routes to the booking for %s', async state => {
+  await quoted();
+  post.mockResolvedValueOnce({ data: { ...booking, state, url: null } });
+  await act(async () => { click(checkout); });
+  expect(push).toHaveBeenCalledWith(`/promote/${booking.booking_id}`);
+  expect(sessionStorage.getItem(storageKey)).toBeNull();
+});
+
+it('restores a cancelled Stripe checkout and handles an open checkout conflict', async () => {
+  await quoted();
+  post.mockResolvedValueOnce({ data: booking }).mockRejectedValueOnce(failure(409, 'Checkout already open'));
+  await act(async () => { click(checkout); });
+  const saved = readCheckout(storageKey);
+  expect(saved).toEqual({ ...post.mock.calls[1][1] as object, booking_id: booking.booking_id,
+    expires_at: '2030-01-01T00:30:58.000Z' });
+  cleanup();
+  vi.setSystemTime(new Date(quote.expires_at));
+  await page();
+  expect(post).toHaveBeenCalledTimes(2);
+  await act(async () => { click('Resume open checkout'); });
+  expect(post.mock.calls[2]).toEqual(post.mock.calls[1]);
+  expect(screen.getByRole('alert').textContent).toMatch(/already open.*31 minutes.*3 checkouts per hour/);
+  expect(button('Resume open checkout').disabled).toBe(false);
+  expect(screen.getByRole('link', { name: 'View booking status' }).getAttribute('href')).toBe(`/promote/${booking.booking_id}`);
+  expect(readCheckout(storageKey)).toEqual(saved);
+});
+
+it('expires a saved checkout after 31 minutes and allows a fresh quote', async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date('2029-12-31T23:59:58Z'));
+  saveCheckout(storageKey, { token: 'first', request_key: crypto.randomUUID(), booking_id: booking.booking_id,
+    expires_at: '2030-01-01T00:30:58Z' });
+  await page();
+  expect(button('Resume open checkout')).toBeTruthy();
+  await act(async () => { await vi.advanceTimersByTimeAsync(31 * 60_000); });
+  expect(sessionStorage.getItem(storageKey)).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Resume open checkout' })).toBeNull();
+  expect(button('Get quote').disabled).toBe(false);
+});
+
+it('guards same-tick clicks and resets busy on pageshow', async () => {
+  await quoted();
+  post.mockResolvedValueOnce({ data: booking });
+  const pay = button(checkout);
+  await act(async () => {
+    pay.click();
+    pay.click();
+  });
+  expect(post).toHaveBeenCalledTimes(2);
+  expect(button('Get quote').disabled).toBe(true);
+  act(() => { window.dispatchEvent(new Event('pageshow')); });
+  expect(button('Get quote').disabled).toBe(false);
+  expect(button('Resume open checkout').disabled).toBe(false);
+  expect(post).toHaveBeenCalledTimes(2);
+});
+
+it('allows in-page recovery when session storage is restricted', async () => {
+  await quoted();
+  const denied = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('Denied'); });
+  try {
+    post.mockResolvedValueOnce({ data: { ...booking, url: null } }).mockResolvedValueOnce({ data: booking });
+    await act(async () => { click(checkout); });
+    act(() => { window.dispatchEvent(new Event('pageshow')); });
+    await act(async () => { click('Retry checkout link'); });
+    expect(post.mock.calls[2]).toEqual(post.mock.calls[1]);
+    expect(assign).toHaveBeenCalledWith(url);
+  } finally {
+    denied.mockRestore();
+  }
 });
 
 it('requires explicit acceptance of a replacement quote and uses a fresh key', async () => {
@@ -177,7 +293,7 @@ it('requires explicit acceptance of a replacement quote and uses a fresh key', a
 it.each([
   [409, 'Listing ineligible', /Listing ineligible/],
   [409, 'Quote expired', /fresh quote/],
-  [409, 'Checkout already open', /Checkout already open/],
+  [409, 'Checkout already open', /Checkout already open.*31 minutes.*3 checkouts per hour/],
   [409, 'Request key already used', /Request key already used/],
   [409, 'Merchant unavailable', /Merchant unavailable/],
   [409, 'Listing unavailable', /Listing unavailable/],

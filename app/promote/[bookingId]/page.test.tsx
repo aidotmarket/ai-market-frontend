@@ -3,6 +3,7 @@ import { Suspense } from 'react';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { api } from '@/api/client';
+import { checkoutStorageKey, saveCheckout } from '@/lib/sponsoredCheckoutStorage';
 import PromoteReturnPage from './page';
 
 const auth = { user: { id: 'seller' }, hydrated: true, isAuthenticated: true };
@@ -31,6 +32,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  sessionStorage.clear();
   vi.useRealTimers();
   vi.unstubAllEnvs();
 });
@@ -46,6 +48,9 @@ it.each(['hydrated', 'isAuthenticated'] as const)('requires %s before checking t
   auth[key] = false;
   await page();
   expect(get).not.toHaveBeenCalled();
+  if (key === 'isAuthenticated') {
+    expect(screen.getByRole('link', { name: 'Sign in' }).getAttribute('href')).toBe(`/login?redirect=%2Fpromote%2F${id}`);
+  }
 });
 
 it.each(['bad-id', id + '/other', '00000000-0000-0000-0000-00000000000g'])('rejects invalid ID %s locally', async value => {
@@ -70,17 +75,22 @@ it('polls every four seconds for twelve attempts and permits manual refresh', as
   get.mockResolvedValueOnce({ data: { state: 'active', message: null } });
   await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Refresh' })); });
   expect(get).toHaveBeenCalledTimes(14);
-  expect(screen.getByText(/promotion is active/)).toBeTruthy();
+  expect(screen.getByText('Your promotion is booked')).toBeTruthy();
 });
 
 it.each([
-  ['active', null, /promotion is active/],
+  ['active', null, /Your promotion is booked/],
   ['closed', null, /booking is closed/],
   ['void', 'Checkout voided', /Checkout voided/],
 ] as const)('stops polling when the booking becomes %s', async (state, message, label) => {
+  const key = checkoutStorageKey('seller', 'listing');
+  saveCheckout(key, { token: 'token', request_key: crypto.randomUUID(), booking_id: id,
+    expires_at: new Date(Date.now() + 60_000).toISOString() });
   get.mockResolvedValueOnce(pending).mockResolvedValueOnce({ data: { state, message } });
   await page();
+  expect(sessionStorage.getItem(key)).toBeTruthy();
   await advance(4000);
+  expect(sessionStorage.getItem(key)).toBeNull();
   expect(screen.getByRole('status').textContent).toMatch(label);
   await advance(60_000);
   expect(get).toHaveBeenCalledTimes(2);

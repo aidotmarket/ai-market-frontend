@@ -1,3 +1,13 @@
+import { listingCategoryNames } from './marketplaceCategories';
+
+export const sponsoredCategories = listingCategoryNames;
+
+export function sponsoredCategoryKey(category?: string) {
+  const key = (category ?? '').toLowerCase().replace(/\band\b/g, ' ')
+    .replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+  return Object.hasOwn(sponsoredCategories, key) ? key : '';
+}
+
 export function isSponsoredSlotsEnabled(): boolean {
   return process.env.NEXT_PUBLIC_SPONSORED_SLOTS_ENABLED === 'true';
 }

@@ -3,6 +3,14 @@ import { validateListingRedirect, validateRedirect } from './redirect';
 import { readRequestPrefillTarget, requestPrefillHref } from './request-prefill';
 
 describe('validateRedirect', () => {
+  it('accepts only a booking UUID on the promotion return route', () => {
+    const path = '/promote/7c1c23d9-d126-4a43-aef2-e4b7f582ee73';
+    expect(validateRedirect(encodeURIComponent(path))).toBe(path);
+    for (const unsafe of ['//evil.example' + path, '/promote/../dashboard', path + '/other', path + '%0A']) {
+      expect(validateRedirect(unsafe, '')).toBe('');
+    }
+  });
+
   it('validates the payment-method return path with its query intact', () => {
     const target = '/dashboard/data-verification/payment-method/return?attempt=9bd1c6b2-1472-4a6c-9d6c-e61d14023163&session_id=cs_test_a1AbCdEf';
 

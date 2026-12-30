@@ -1,5 +1,15 @@
 import { expect, it } from 'vitest';
-import { isStripeCheckoutUrl, referencePrice } from './sponsoredSlots';
+import { isStripeCheckoutUrl, referencePrice, sponsoredCategoryKey } from './sponsoredSlots';
+
+it.each([
+  ['Healthcare and Life Sciences', 'healthcare-life-sciences'],
+  ['  Healthcare & Life Sciences  ', 'healthcare-life-sciences'],
+  ['AI & Machine Learning', 'ai-machine-learning'],
+  ['financial-data', 'financial-data'],
+  ['Unknown category', ''],
+])('prefills the sponsored category for %s', (category, expected) => {
+  expect(sponsoredCategoryKey(category)).toBe(expected);
+});
 
 it.each([
   'http://checkout.stripe.com',
