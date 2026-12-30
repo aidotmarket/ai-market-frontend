@@ -49,18 +49,18 @@ function readSession(key:string):StoredSession|null|undefined {
 // null: ended here, but the stored record could not be removed.
 interface Known {value:StoredSession;stored:boolean}
 const known=new Map<string,Known|null>();
-function readCurrent(key:string):StoredSession|null {
+function readCurrent(key:string):StoredSession|null|undefined {
   const mine=known.get(key);
   if (mine===null) return null;
-  if (!mine) return readSession(key) ?? null;
+  if (!mine) return readSession(key);
   if (!mine.stored) return mine.value;
   const stored=readSession(key);
   if (stored===null) return null;
-  return mine.value.request_id ? stored ?? mine.value : mine.value;
+  return mine.value.request_id ? stored : mine.value;
 }
 // Keys of this order: stored ones (see sweep) and those this page knows.
-function keysOf(orderId:string):string[] {
-  const keys=new Set(sweep(orderId));
+function keysOf(orderId:string,requireReadable=false):string[] {
+  const keys=new Set(sweep(orderId,requireReadable));
   for (const [key,mine] of known) if (mine?.value.order_id===orderId) keys.add(key);
   return [...keys];
 }
@@ -83,28 +83,42 @@ function endSession(key:string,session?:StoredSession):void {
   if (removeSession(key)) known.delete(key);
   else known.set(key,null);
 }
-// Only legacy sessions age out locally. The server decides when a counted session expires.
-function sweep(orderId:string):string[] {
+const retryError=() => new Error('This download could not be completed. Please try again.');
+function storedKeys(prefix:string):string[]|undefined {
   const keys:string[]=[];
   try {
-    const store=storage();if (!store) return [];
+    // A blocked browser uses the in-memory records. Retry a transient failure
+    // to obtain the store before falling back to those records alone.
+    const store=storage() ?? storage();
+    if (!store) return [];
     for (let index=0;index<store.length;index++) {
       const key=store.key(index);
-      if (key?.startsWith(PREFIX)) keys.push(key);
+      if (key?.startsWith(prefix)) keys.push(key);
     }
-  } catch { return []; }
+  } catch { return undefined; }
+  return keys;
+}
+// Only legacy sessions age out locally. The server decides when a counted session expires.
+function sweep(orderId:string,requireReadable:boolean):string[] {
+  const keys=storedKeys(PREFIX);
+  if (!keys && requireReadable) throw retryError();
+  if (!keys) return [];
   return keys.filter(key => {
     const value=readSession(key);
     // Unreadable for now: leave it; what this page knows is added by keysOf.
-    if (value===undefined) return false;
+    if (value===undefined) {
+      if (requireReadable && key.startsWith(`${PREFIX}${orderId}:`)) throw retryError();
+      return false;
+    }
     if (!value || (!value.request_id && Date.now()-value.started>MAX_AGE_MS)) { removeSession(key);return false; }
     return value.order_id===orderId;
   });
 }
 
-export function connectorSession(orderId:string) {
-  for (const key of keysOf(orderId)) {
+export function connectorSession(orderId:string,requireReadable=false) {
+  for (const key of keysOf(orderId,requireReadable)) {
     const value=readCurrent(key);
+    if (value===undefined && requireReadable) throw retryError();
     if (value?.request_id) return value;
   }
   return null;
@@ -113,8 +127,10 @@ export function connectorSession(orderId:string) {
 // A pending replacement must be retried under its own ID, not advertised as
 // continuing the previous session.
 export function continuation(orderId:string) {
-  const {session,replacement}=startChoices(orderId);
-  if (!session || replacement) return null;
+  const session=connectorSession(orderId);
+  if (!session) return null;
+  const pending=storedStarts(orderId);
+  if (!pending || pending.some(start=>start.replaces===session.session_id)) return null;
   return {
     session_id:session.session_id,
     unconfirmed:session.unconfirmed,
@@ -244,7 +260,7 @@ export async function trackWorkspaceDownload(orderId:string,sessionId:string,rep
 // A notice for the download panel about an earlier session of this order.
 const notices=new Map<string,WorkspaceOutcomeReport>();
 const reconciling=new Map<string,Promise<boolean>>();
-function reportable(value:StoredSession|null):value is StoredSession {
+function reportable(value:StoredSession|null|undefined):value is StoredSession {
   if (!value || value.unconfirmed || value.reportRefused || (value.request_id && value.tries>=MAX_TRIES)) return false;
   return !!value.outcome || (!value.asked && !value.needsChoice);
 }
@@ -312,7 +328,9 @@ export function askedWorkspaceDownloads(orderId:string):AskedDownload[] {
 export async function answerWorkspaceDownload(orderId:string,sessionId:string,outcome:WorkspaceDownloadOutcome,
   report:Report=reportWorkspaceDownloadOutcome,fileIndex?:number):Promise<WorkspaceOutcomeReport> {
   const key=keyFor(orderId,sessionId);
-  const value=readCurrent(key) ?? {order_id:orderId,session_id:sessionId,outcome:null,started:Date.now(),tries:0};
+  const current=readCurrent(key);
+  if (current===undefined) return {state:'later'};
+  const value=current ?? {order_id:orderId,session_id:sessionId,outcome:null,started:Date.now(),tries:0};
   const result=await post({...value,file_index:fileIndex},outcome,report);
   if (value.request_id && result.state==='dropped') keepRefusedReport(value,result);
   else if (result.state!=='later') endSession(key,value);
@@ -332,33 +350,36 @@ const startLock=(orderId:string) => `aim-workspace-download-start:${orderId}`;
 // removed (null: ended). The ID is never removed for a failed update: a booked
 // ID sent again returns its own session, while a new one books another.
 const startsHere=new Map<string,StoredStart|null>();
-function readStart(key:string):StoredStart|null {
+function readStart(key:string):StoredStart|null|undefined {
   if (startsHere.has(key)) return startsHere.get(key)!;
+  let text:string|null;
+  try { text=window.localStorage.getItem(key); } catch { return undefined; }
   try {
-    const value=JSON.parse(storage()?.getItem(key) ?? 'null') as StoredStart|null;
+    const value=JSON.parse(text ?? 'null') as StoredStart|null;
     if (!value || typeof value!=='object' || typeof value.order_id!=='string' || typeof value.request_id!=='string' ||
         key!==startKey(value.order_id,value.request_id) || !Number.isFinite(value.started) || !Number.isSafeInteger(value.tries)) return null;
     return value;
   } catch { return null; }
 }
-function storedStarts(orderId:string):StoredStart[] {
-  const keys=new Set(startsHere.keys());
-  try {
-    const store=storage();
-    for (let index=0;store && index<store.length;index++) {
-      const key=store.key(index);
-      if (key?.startsWith(START_PREFIX)) keys.add(key);
-    }
-  } catch { /* use the starts known to this page */ }
-  return [...keys].map(key => {
+function storedStarts(orderId:string):StoredStart[]|undefined {
+  const prefix=`${START_PREFIX}${orderId}:`;
+  const stored=storedKeys(prefix);
+  if (!stored) return undefined;
+  const keys=new Set(stored);
+  for (const key of startsHere.keys()) if (key.startsWith(prefix)) keys.add(key);
+  const pending:StoredStart[]=[];
+  for (const key of keys) {
     const value=readStart(key);
-    if (!value || (!value.replaces && Date.now()-value.started>MAX_AGE_MS)) { removeSession(key);return null; }
-    return value.order_id===orderId ? value : null;
-  }).filter((value):value is StoredStart => value!==null).sort((a,b) => a.started-b.started);
+    if (value===undefined) return undefined;
+    if (!value || (!value.replaces && Date.now()-value.started>MAX_AGE_MS)) removeSession(key);
+    else if (value.order_id===orderId) pending.push(value);
+  }
+  return pending.sort((a,b) => a.started-b.started);
 }
 function startChoices(orderId:string,newStart=false) {
-  const session=connectorSession(orderId);
+  const session=connectorSession(orderId,true);
   const pending=storedStarts(orderId);
+  if (!pending) throw retryError();
   const replacement=session && pending.find(start=>start.replaces===session.session_id);
   const retry=replacement ?? (session || newStart ? undefined : pending[0]);
   return {session,pending,replacement,retry};
@@ -400,11 +421,13 @@ export interface WorkspaceStart {
   release():void;
 }
 function endStart(key:string):void {
-  try { storage()?.removeItem(key);startsHere.delete(key); } catch { startsHere.set(key,null); }
+  if (removeSession(key)) startsHere.delete(key);
+  else startsHere.set(key,null);
 }
 export async function claimWorkspaceStart(orderId:string,newStart=false,expectedSessionId?:string,expectedRequestId?:string,signal?:AbortSignal):Promise<WorkspaceStart> {
   const release=await holdStart(orderId,signal);
   try {
+    signal?.throwIfAborted();
     return selectStart(orderId,newStart,expectedSessionId,expectedRequestId,release);
   } catch (error) {
     release();
@@ -427,17 +450,24 @@ function selectStart(orderId:string,newStart:boolean,expectedSessionId:string|un
       abandon:release,
       busy:() => false};
   }
-  if (newStart && !session && pending[0]) endStart(startKey(orderId,pending[0].request_id));
+  // The offer after busy answers is stale if another tab has since started a different download.
+  const previous=newStart && !session ? pending[0] : undefined;
+  if (previous && previous.tries<MAX_TRIES) throw new StaleWorkspaceSession();
   const current=retry ?? {
     order_id:orderId,request_id:crypto.randomUUID(),started:Date.now(),tries:0,
     ...(session && {replaces:session.session_id}),
   };
   const key=startKey(orderId,current.request_id);
   const save=() => {
-    try { window.localStorage.setItem(key,JSON.stringify(current));startsHere.delete(key); }
-    catch { startsHere.set(key,{...current}); }
+    try { window.localStorage.setItem(key,JSON.stringify(current));startsHere.delete(key);return true; }
+    catch { startsHere.set(key,{...current});return false; }
   };
-  save();
+  // A fresh ID has no durable copy yet. Retry a failed first write before sending it.
+  const saved=save() || (!retry && save());
+  if (previous) {
+    if (!saved) { startsHere.delete(key);throw retryError(); }
+    endStart(startKey(orderId,previous.request_id));
+  }
   return {requestId:current.request_id,replaces:current.replaces,release,
     done:(stored=true) => {
       if (current.replaces) endSession(keyFor(orderId,current.replaces),session ?? undefined);

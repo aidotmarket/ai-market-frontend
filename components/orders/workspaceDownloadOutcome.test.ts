@@ -436,6 +436,77 @@ describe('every storage call of an asked download failing once',() => {
 
 describe('claimWorkspaceStart',() => {
   const START='aim.workspace-download-start.v1:';
+  it('skips pending reads without a connector and preserves an unreadable replacement during refresh',async()=>{
+    const key=`${START}order-1:replacement`;
+    localStorage.setItem(key,JSON.stringify({order_id:'order-1',request_id:'replacement',replaces:'s-1',started:Date.now(),tries:0}));
+    const real=Storage.prototype.getItem;
+    const get=vi.spyOn(Storage.prototype,'getItem').mockImplementation(function(this:Storage,name){
+      if (name===key) throw new Error('unavailable');
+      return real.call(this,name);
+    });
+    expect(outcome.continuation('order-1')).toBeNull();
+    expect(get).not.toHaveBeenCalled();
+    stored('order-1','s-1',{request_id:'original',unconfirmed:true});
+    expect(outcome.continuation('order-1')).toBeNull();
+    expect(get).toHaveBeenCalledWith(key);
+    get.mockRestore();
+    expect(localStorage.getItem(key)).not.toBeNull();
+    const retry=await outcome.claimWorkspaceStart('order-1');
+    expect(retry.requestId).toBe('replacement');
+    retry.release();
+  });
+  it('stops under the order lock when a pending read fails, including on an explicit replacement',async()=>{
+    const locks=withLocks();
+    const first=await outcome.claimWorkspaceStart('order-1');
+    first.busy();first.busy();first.busy();first.release();
+    await vi.waitFor(()=>expect(locks.held.size).toBe(0));
+    const key=`${START}order-1:${first.requestId}`;
+    const before=localStorage.getItem(key);
+    for (const replace of [false,true]) {
+      vi.spyOn(Storage.prototype,'getItem').mockImplementationOnce(()=>{throw new Error('unavailable');});
+      await expect(outcome.claimWorkspaceStart('order-1',replace)).rejects.toThrow('Please try again');
+      expect(locks.held.size).toBe(0);
+      expect(Object.keys(localStorage)).toEqual([key]);
+      expect(localStorage.getItem(key)).toBe(before);
+    }
+    const retry=await outcome.claimWorkspaceStart('order-1');
+    expect(retry.requestId).toBe(first.requestId);
+    retry.release();
+  });
+  it('does not silently start a new download when a connector session cannot be read',async()=>{
+    stored('order-1','s-1',{request_id:'original'});
+    vi.spyOn(Storage.prototype,'getItem').mockImplementationOnce(()=>{throw new Error('unavailable');});
+    await expect(outcome.claimWorkspaceStart('order-1')).rejects.toThrow('Please try again');
+    expect(Object.keys(localStorage)).toEqual([`${KEY}order-1:s-1`]);
+    const retry=await outcome.claimWorkspaceStart('order-1');
+    expect(retry.requestId).toBe('original');
+    retry.release();
+  });
+  it('does not discard a connector ID when reading the session for an answer fails',async()=>{
+    stored('order-1','s-1',{request_id:'original',asked:true});
+    const report=vi.fn(async ():Promise<WorkspaceOutcomeReport> => ({state:'dropped',downloads_remaining:null,unconfirmed:true}));
+    vi.spyOn(Storage.prototype,'getItem').mockImplementationOnce(()=>{throw new Error('unavailable');});
+    expect(await outcome.answerWorkspaceDownload('order-1','s-1','failed',report)).toEqual({state:'later'});
+    expect(report).not.toHaveBeenCalled();
+    expect(read('order-1','s-1')).toMatchObject({request_id:'original',asked:true});
+  });
+  it('recovers the ID after a single failed initial write and a reload',async()=>{
+    vi.spyOn(Storage.prototype,'setItem').mockImplementationOnce(()=>{throw new Error('unavailable');});
+    const first=await outcome.claimWorkspaceStart('order-1');
+    first.release();
+    vi.resetModules();outcome=await import('./workspaceDownloadOutcome');
+    const retry=await outcome.claimWorkspaceStart('order-1');
+    expect(retry.requestId).toBe(first.requestId);
+    retry.release();
+  });
+  it('does not replace a different pending ID that appeared during the picker',async()=>{
+    const first=await outcome.claimWorkspaceStart('order-1');
+    first.busy();first.busy();first.busy();first.abandon();
+    const other=await outcome.claimWorkspaceStart('order-1');
+    other.release();
+    await expect(outcome.claimWorkspaceStart('order-1',true)).rejects.toBeInstanceOf(outcome.StaleWorkspaceSession);
+    expect(outcome.pendingWorkspaceStart('order-1')).toBe(other.requestId);
+  });
   it.each(['throws','rejects','times out'])('starts without an order lock when the request %s',async failure=>{
     vi.useFakeTimers();
     let late!:()=>Promise<void>;

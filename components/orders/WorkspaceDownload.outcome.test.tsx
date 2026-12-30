@@ -613,8 +613,7 @@ describe('a reload while the server books the try',() => {
       await waitFor(() => expect(released.filter(name => name.startsWith('aim-workspace-download-start:'))).toHaveLength(1));
       expect([...held]).toEqual([]);
       expect(grant).not.toHaveBeenCalled();
-      // The unsent ID stays for the next press.
-      expect(starts()).toHaveLength(1);
+      expect(starts()).toEqual([]);
     } finally { Reflect.deleteProperty(navigator,'locks'); }
   });
   it('after the grant arrived the stored ID is gone; the next start uses a new one',async () => {
@@ -685,6 +684,84 @@ function countedServer(provider:Provider,allowances=1) {
   const open=(Panel=WorkspaceDownload)=>render(<Panel orderId="order-1" requestGrant={grant}/>);
   return {grant,sessions,open};
 }
+
+describe.each(providers)('%s pending start recovery',provider=>{
+  const prefix='aim.workspace-download-start.v1:order-1:';
+  const failNextPendingRead=()=>{
+    const read=Storage.prototype.getItem;
+    let failed=false;
+    vi.spyOn(Storage.prototype,'getItem').mockImplementation(function(this:Storage,key){
+      if (!failed && key.startsWith(prefix)) {
+        failed=true;
+        throw new DOMException('refused','SecurityError');
+      }
+      return read.call(this,key);
+    });
+    return ()=>failed;
+  };
+  it('keeps the booked ID through the error refresh and stops an unreadable retry',async()=>{
+    const {open,grant,sessions}=countedServer(provider,2);
+    folder();stream.mockResolvedValue('ai-market-x');
+    const book=grant.getMockImplementation()!;
+    const failed=failNextPendingRead();
+    grant.mockImplementationOnce(async (...args)=>{
+      await book(...args);
+      throw new TypeError('Lost response');
+    });
+    open();click();
+    await screen.findByRole('alert');
+    const id=grant.mock.calls[0][2]!;
+    expect(failed()).toBe(false);
+    expect(Object.keys(localStorage)).toEqual([prefix+id]);
+    click();
+    await screen.findByRole('alert');
+    expect(failed()).toBe(true);
+    expect(grant).toHaveBeenCalledOnce();
+    expect(Object.keys(localStorage)).toEqual([prefix+id]);
+    click();
+    await screen.findByText('Saved 1 file in ai-market-x. 1 download remaining.');
+    expect(grant.mock.calls[1][2]).toBe(id);
+    expect(sessions.size).toBe(1);
+  });
+  it('cancels a replacement while waiting for the order lock and retries the original ID',async()=>{
+    const {open,grant,sessions}=countedServer(provider,2);
+    folder();stream.mockResolvedValue('ai-market-x');
+    const book=grant.getMockImplementation()!;
+    for (let press=0;press<3;press++) {
+      grant.mockImplementationOnce(async (...args)=>{
+        await book(...args);
+        throw {isAxiosError:true,response:{status:503}};
+      });
+    }
+    open();
+    for (let press=0;press<3;press++) {
+      click();
+      await screen.findByRole('alert');
+    }
+    const id=grant.mock.calls[0][2]!;
+    const original=localStorage.getItem(prefix+id);
+    let deliver!:()=>Promise<unknown>;
+    Object.defineProperty(navigator,'locks',{configurable:true,value:{
+      request:(_name:string,_options:unknown,callback:(lock:unknown)=>Promise<unknown>)=>new Promise(resolve=>{
+        deliver=async()=>{await callback({});resolve(undefined);};
+      }),
+    }});
+    try {
+      fireEvent.click(screen.getByText('Start a new download'));
+      await waitFor(()=>expect(deliver).toBeTypeOf('function'));
+      fireEvent.click(screen.getByText('Cancel download'));
+      await screen.findByText(/Download cancelled/);
+      await deliver();
+      expect(grant).toHaveBeenCalledTimes(3);
+      expect(Object.keys(localStorage)).toEqual([prefix+id]);
+      expect(localStorage.getItem(prefix+id)).toBe(original);
+    } finally {Reflect.deleteProperty(navigator,'locks');}
+    click();
+    await screen.findByText('Saved 1 file in ai-market-x. 1 download remaining.');
+    expect(grant.mock.calls[3][2]).toBe(id);
+    expect(sessions.size).toBe(1);
+  });
+});
 
 describe.each(['alibaba_oss','tencent_cos'] as const)('%s counted sessions',provider=>{
   it.each(['blocked','quota'])('continues and replaces a session held in memory when storage is %s',async failure=>{
