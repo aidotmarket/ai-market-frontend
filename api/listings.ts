@@ -9,6 +9,7 @@ import { privateReadOptions } from './privateReads';
 import type {LicenseSelection} from './listingLicenses';
 import type { ListingAuthorityReferences } from './listingAuthority';
 import type { CatalogSort } from '@/lib/marketplaceListings';
+import { isSponsoredSlotsEnabled } from '@/lib/sponsoredSlots';
 
 import type { FacetInfo, FulfillmentType, ListingListItem, ListingDetail, ListingVersion, ReviewedCatalogListing, SearchResponse, SellerListingItem } from '@/types';
 import type { TableFormat } from '@/components/gateways/fileMetadata';
@@ -136,25 +137,40 @@ function publicSearchPayload<T>(payload: T): T {
   return publicFields as T;
 }
 
+type SearchListingsParams = CatalogListingParams & {
+  category?: string;
+  min_price?: number;
+  max_price?: number;
+  min_privacy_score?: number;
+  compliance_status?: string;
+  fulfillment_type?: FulfillmentTypeParam;
+  limit?: number;
+  offset?: number;
+  skip?: number;
+  cursor?: string;
+  listing_language?: ListingLanguage;
+  output_version?: 'confidence_v1';
+};
+
+const shelfKeys = new Set(['q', 'category', 'limit', 'offset', 'sort', 'placement_format', 'pagination', 'output_version']);
+
+function eligibleForShelf(params: SearchListingsParams, skip: number) {
+  const category = params.category?.trim();
+  return skip === 0 && (params.offset ?? 0) === 0 && params.cursor == null
+    && (params.sort == null || params.sort === 'relevance')
+    && (params.category === undefined || (!!category && category !== 'all'))
+    && Object.entries(params).every(([key, value]) => value == null || shelfKeys.has(key));
+}
+
 export async function searchListings(
   q: string,
-  { signal, ...params }: CatalogListingParams & {
-    category?: string;
-    min_price?: number;
-    max_price?: number;
-    min_privacy_score?: number;
-    compliance_status?: string;
-    fulfillment_type?: FulfillmentTypeParam;
-    limit?: number;
-    offset?: number;
-    cursor?: string;
-    listing_language?: ListingLanguage;
-  } = {},
+  { signal, skip, ...params }: SearchListingsParams = {},
   refuseFirstAttempt?: () => void,
 ): Promise<SearchResponse> {
   const requestParams = params.fulfillment_type?.length === 0
     ? { ...params, fulfillment_type: undefined }
     : params;
+  const shelf = isSponsoredSlotsEnabled() && eligibleForShelf(requestParams, skip ?? 0);
   // A refetch starts at page zero. All pages of this filtered search share its cooldown.
   const searchKey = JSON.stringify([
     q, requestParams.category, requestParams.min_price, requestParams.max_price,
@@ -173,10 +189,14 @@ export async function searchListings(
       },
     };
     const res = await withMarketplaceCooldown(searchKey, () => api.get<SearchResponse>('/search/listings', {
-      adapter:'fetch', fetchOptions:{cache:'no-store'},
+      ...privateReadOptions,
+      ...(shelf ? {
+        withCredentials: true,
+        fetchOptions: { cache: 'no-store', credentials: 'include' },
+      } : {}),
       ...(signal && { signal }),
       ...firstAttempt,
-      params: { q, ...requestParams },
+      params: { q, ...requestParams, ...(shelf && { placement_format: 'shelf_v1' }) },
       paramsSerializer: { indexes: null },
     }));
     const data = publicSearchPayload(res.data);

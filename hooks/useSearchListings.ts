@@ -302,6 +302,7 @@ export function useSearchListings({
   return {
     ...query,
     items: rawItems,
+    sponsored: searchMetadata?.sponsored,
     isLoading: query.isLoading || query.isPlaceholderData || refreshingExpired || restarting,
     hasNextPage: !query.isPlaceholderData && !restarting && query.hasNextPage,
     isError: !refreshingExpired && !restarting && (query.isError || expired || !!pagingError),

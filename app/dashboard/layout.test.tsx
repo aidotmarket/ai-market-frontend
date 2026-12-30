@@ -120,6 +120,16 @@ describe('DashboardLayout hydration guard', () => {
     window.history.replaceState(null, '', '/');
   });
 
+  it('skips dashboard reads when the promotions route is disabled', () => {
+    vi.stubEnv('NEXT_PUBLIC_SPONSORED_SLOTS_ENABLED', 'false');
+    navigation.pathname = '/dashboard/promotions';
+    useAuthStore.setState({ user, token: 'token', isAuthenticated: true, hydrated: true });
+    const { container } = render(<DashboardLayout>dashboard child</DashboardLayout>);
+    expect(container.innerHTML).toBe('');
+    expect(capabilitiesApi.getCapabilities).not.toHaveBeenCalled();
+    vi.unstubAllEnvs();
+  });
+
   it.each([
     { hydrated: false, isLoading: false },
     { hydrated: true, isLoading: true },

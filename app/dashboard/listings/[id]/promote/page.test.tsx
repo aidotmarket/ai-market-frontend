@@ -101,6 +101,7 @@ it('stops at the ownership check for another seller', async () => {
 it('checks the earliest UTC window and resets it on selection changes', async () => {
   post.mockResolvedValueOnce({ data: { start: quote.quoted_start } }).mockResolvedValueOnce({ data: { start: null } });
   await page();
+  expect(screen.getByRole('link', { name: 'Your promotions' }).getAttribute('href')).toBe('/dashboard/promotions');
   click('Check availability');
   expect(post).toHaveBeenCalledWith('/sponsored-slots/availability', request);
   expect(await screen.findByText(/2030-01-01 10:00:00 UTC – 2030-01-08 10:00:00 UTC/)).toBeTruthy();

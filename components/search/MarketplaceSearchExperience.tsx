@@ -15,6 +15,8 @@ import {
   getMarketplaceCategories,
 } from '@/lib/marketplaceCategories';
 import { MarketplaceListingCard } from '@/components/search/MarketplaceListingCard';
+import { SponsoredShelf } from '@/components/search/SponsoredShelf';
+import { isSponsoredSlotsEnabled } from '@/lib/sponsoredSlots';
 import ListingLanguageSelect from '@/components/listing/ListingLanguageSelect';
 import { parseListingLanguage } from '@/lib/i18n/listing-language';
 import { SearchForm } from '@/components/search/SearchForm';
@@ -111,6 +113,7 @@ export function MarketplaceSearchExperience({
 
   const {
     items: rawItems,
+    sponsored,
     facets,
     total,
     matchState,
@@ -561,6 +564,10 @@ export function MarketplaceSearchExperience({
             )}
 
             {handoff.screen.kind !== 'idle' && <BuyerRequestHandoff {...handoff} />}
+
+            {isSponsoredSlotsEnabled() && resultsReady && !!sponsored?.length && (
+              <SponsoredShelf items={sponsored} />
+            )}
 
             {items.length > 0 && (
               <div className="mt-6">
