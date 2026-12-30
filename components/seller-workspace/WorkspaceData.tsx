@@ -1,4 +1,5 @@
 'use client';
+import {hasStorageConnectors} from '@/lib/workspaceStorage';
 import {DescribeListingAction} from './GuidedListingFlow';
 import {listingDraftError,sampleAmendmentError,sampleAmendmentErrorCode,LIVE_SAMPLE_UNCHANGED_MESSAGE,SAMPLE_DRAFT_COPY_REMOVED_MESSAGE} from '@/lib/listing-action-error';
 import {authorityCode} from '@/lib/vectoraizHandoff';
@@ -56,7 +57,7 @@ export function WorkspaceData({ connections, enabled, savedSource, onSaveSelecti
   const identityKnown=legalIdentityState.kind==='known';
   const selected = verified.find((connection) => connection.id === selectedId) ?? verified[0];
   if (!enabled) return <WorkspaceNotice title="Choose another way to prepare your listing">Your storage connections are saved, but browsing is not enabled for this account yet. Use Describe and price to prepare your listing. {describeAction}</WorkspaceNotice>;
-  if (!selected) return <WorkspaceNotice title="Connect storage to see your data">Add and verify an AWS connection in Connect your storage. Only files inside the folder or bucket you authorize will be available here.</WorkspaceNotice>;
+  if (!selected) return <WorkspaceNotice title="Connect storage to see your data">Add and verify {hasStorageConnectors(flow?.capabilities ?? null) ? 'a storage' : 'an AWS'} connection in Connect your storage. Only files inside the folder or bucket you authorize will be available here.</WorkspaceNotice>;
   const selectedSource=savedSource?.connection_current&&savedSource.content.connection_id===selected.id&&savedSource.content.connection_version===selected.version?savedSource:undefined;
   return (
     <section className="space-y-5" aria-label="Choose your files">

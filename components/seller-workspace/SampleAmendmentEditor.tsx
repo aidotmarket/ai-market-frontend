@@ -376,7 +376,7 @@ export default function SampleAmendmentEditor({draftId, connections, refreshConn
       {indices.length > 0 && consent && <SampleAmendmentPreviewConsent status={consent} choice={choice} onChange={setChoice} />}
       <button type="button" className={buttonClass} disabled={!reviewReady} onClick={prepareReview}>Review sample change</button>
     </fieldset>}
-    {review && canEdit && <SampleAmendmentConfirmation key={review.review_hash} review={review} source={source}
+    {review && canEdit && <SampleAmendmentConfirmation key={review.review_hash} review={review} source={source} connection={connection}
       onDisabled={onDisabled} onPublished={receipt => {
         if (receipt.listing_id === listingId) onReturn(listingId, true);
       }} />}

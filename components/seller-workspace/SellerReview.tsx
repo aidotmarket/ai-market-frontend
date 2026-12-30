@@ -11,6 +11,7 @@ import { useAllAILocale } from '@/components/allai/AllAIContext';
 import ApprovedListingPreview from '@/components/ApprovedListingPreview';
 import SellerApproval from './SellerApproval';
 import { listingReviewErrorReason, readListingReview, readReviewSourcePage, type ListingReview, type ReviewSourcePage, type SampleAmendmentReview } from '@/api/sellerListingReview';
+import type {SellerWorkspaceConnection} from '@/api/sellerWorkspace';
 import type {SourceRead} from "@/api/sellerListingSource";
 import type {PublicationReceipt} from "@/api/sellerListingPublication";
 import {formatBytes} from "@/lib/formatBytes";
@@ -148,7 +149,8 @@ function ReviewFiles({review, active, onReady}:{review:ListingReview; active:boo
   </section>;
 }
 
-export function SampleAmendmentConfirmation({review, source, onPublished, onDisabled}: {
+export function SampleAmendmentConfirmation({review, source, connection, onPublished, onDisabled}: {
+  connection?: SellerWorkspaceConnection;
   review: SampleAmendmentReview;
   source?: SourceRead | null;
   onPublished: (receipt: PublicationReceipt) => void;
@@ -180,7 +182,7 @@ export function SampleAmendmentConfirmation({review, source, onPublished, onDisa
     </section>
     <ApprovedListingPreview title="Saved sample change review" html={review.rendered_html} onLoad={() => setRendered(true)} />
     {review.approval_available && !review.missing_fields.length
-      ? <SellerApproval review={review} standalone active rendered={rendered} onPublished={onPublished} onDisabled={onDisabled} />
+      ? <SellerApproval review={review} connection={connection} standalone active rendered={rendered} onPublished={onPublished} onDisabled={onDisabled} />
       : <p role="alert">{reviewRefusal(review,locale)}</p>}
   </section>;
 }

@@ -66,3 +66,12 @@ it('distinguishes empty or flag-off admission from an uncertain owner read', asy
     useAuthStore.setState({token: null});
   }
 });
+
+it('sends the displayed cost acceptance with the publication binding',async()=>{
+  api.post.mockResolvedValue({data:receipt});
+  const signal=new AbortController().signal;
+  await publishListing(approval,id,signal,undefined,{bandwidth_cost_acknowledged:true,disclosure_version:'v1'});
+  expect(api.post).toHaveBeenCalledWith('/seller-workspace/listing-publication',{
+    request_id:id,approval_id:id,review_hash:approval.review_hash,render_hash:approval.render_hash,
+    bandwidth_cost_acknowledged:true,disclosure_version:'v1'},{signal});
+});

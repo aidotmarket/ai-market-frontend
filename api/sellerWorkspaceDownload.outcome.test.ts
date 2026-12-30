@@ -93,3 +93,9 @@ it('reads only the outcome fields it needs and ignores invalid counts',() => {
   expect(workspaceOutcomeResult(null)).toBeNull();
   expect(workspaceOutcomeResult({outcome:'done'})).toBeNull();
 });
+
+it('checks loss for the failed file and treats an unconfirmed loss as unrecorded',async()=>{
+  client.post.mockRejectedValue(refused(409,{code:'DOWNLOAD_STORAGE_LOSS_UNCONFIRMED'}));
+  expect(await reportWorkspaceDownloadOutcome('o','s','failed',noWait,0)).toEqual({state:'dropped',downloads_remaining:null,unconfirmed:true});
+  expect(client.post).toHaveBeenCalledExactlyOnceWith('/seller-workspace/orders/o/download/s/outcome',{outcome:'failed',file_index:0},{timeout:20000});
+});

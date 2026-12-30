@@ -1,3 +1,4 @@
+import {providerNames} from '@/lib/workspaceStorage';
 import type { SellerWorkspaceConnection } from '@/api/sellerWorkspace';
 
 export function connectionStatus(connection: SellerWorkspaceConnection) {
@@ -11,7 +12,7 @@ export function connectionStatus(connection: SellerWorkspaceConnection) {
 }
 
 export function connectionName(connection: SellerWorkspaceConnection) {
-  return connection.bucket || `${connection.provider === 'aws' ? 'AWS S3' : 'Cloudflare R2'} connection`;
+  return connection.bucket || `${providerNames[connection.provider]} connection`;
 }
 
 function connectionTime(connection: SellerWorkspaceConnection) {

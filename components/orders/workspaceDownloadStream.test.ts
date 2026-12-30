@@ -101,3 +101,31 @@ it('streams all 22,000 files in one bundle without overlapping open writers',asy
   expect(names.has('001-file-00000.csv')).toBe(true);
   expect(names.has('22000-file-21999.csv')).toBe(true);
 },20000);
+
+it('renews an expired GET within the same file and sends the original quoted match',async()=>{
+  const data={...bundle(),provider:'tencent_cos' as const,allowed_grant_host:'data-123.cos.ap-tokyo.myqcloud.com'};
+  const {directory,writer}=disk();
+  const file={...grant(),url:'https://'+data.allowed_grant_host+'/file?X-Amz-SignedHeaders=host%3Bif-match'};
+  const grants=vi.fn().mockResolvedValueOnce(file).mockResolvedValueOnce({...file,expires_at:new Date(Date.now()+300000).toISOString()});
+  const fetcher=network([1,2,3]).mockImplementationOnce(async()=>{
+    file.expires_at='2000-01-01';
+    return new Response(null,{status:403});
+  });
+  await streamWorkspaceDownload(data,directory,new AbortController().signal,vi.fn(),grants,fetcher as typeof fetch);
+  expect(grants.mock.calls).toEqual([[data.files[0]],[data.files[0]]]);
+  expect(fetcher).toHaveBeenCalledTimes(2);
+  expect(fetcher).toHaveBeenLastCalledWith(file.url,expect.objectContaining({headers:{'If-Match':'"e"'},redirect:'error'}));
+  expect(writer.close).toHaveBeenCalledOnce();
+});
+
+it.each([302,412])('never writes replacement bytes or follows redirects on a connector GET returning %s', async status => {
+  const data={...bundle(),provider:'alibaba_oss' as const,allowed_grant_host:'sales.oss-eu-central-1.aliyuncs.com'};
+  const {directory,handles}=disk();
+  const file={...grant(),url:'https://'+data.allowed_grant_host+'/file?X-Amz-SignedHeaders=host%3Bif-match'};
+  const fetcher=vi.fn(async () => new Response(new Uint8Array([9,9,9]),{status,headers:{Location:'https://other.invalid'}}));
+  await expect(streamWorkspaceDownload(data,directory,new AbortController().signal,vi.fn(),async()=>file,fetcher))
+    .rejects.toMatchObject({code:status===412?'file_changed':'unavailable'});
+  expect(fetcher).toHaveBeenCalledOnce();
+  expect(fetcher).toHaveBeenCalledWith(file.url,expect.objectContaining({redirect:'error'}));
+  expect(handles.getFileHandle).not.toHaveBeenCalled();
+});

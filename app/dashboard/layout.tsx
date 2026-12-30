@@ -1,5 +1,6 @@
 'use client';
 
+import {hasStorageConnectors} from '@/lib/workspaceStorage';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import Link from 'next/link';
 import { notFound, usePathname, useRouter } from 'next/navigation';
@@ -94,7 +95,8 @@ function Dashboard({ children, pathname }: { children: React.ReactNode; pathname
       if (!isCurrent()) return;
       setSnapshot({
         ...ready,
-        workspace: workspace.status === 'fulfilled' && workspace.value !== null && isAWSConnectionAvailable(workspace.value),
+        workspace: workspace.status === 'fulfilled' && workspace.value !== null && (isAWSConnectionAvailable(workspace.value) ||
+          hasStorageConnectors(workspace.value)),
         gateways: gateways.status === 'fulfilled' || gatewayErrorCode(gateways.reason) !== 'gateway_disabled',
       });
     } catch (err) {

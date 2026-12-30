@@ -656,3 +656,36 @@ describe('a reload while the server books the try',() => {
     }
   });
 });
+
+it('reports the failed file and offers support when loss cannot be confirmed',async()=>{
+  const manifest={...bundle(),provider:'alibaba_oss' as const,allowed_grant_host:'sales.oss-cn-hongkong.aliyuncs.com'};
+  outcome.mockResolvedValue({state:'dropped',downloads_remaining:null,unconfirmed:true});
+  fileGrant.mockRejectedValue({isAxiosError:true,response:{status:409,data:{detail:{code:'DOWNLOAD_FILE_ATTEMPTS_EXHAUSTED'}}}});
+  render(<WorkspaceDownload orderId="order-1" requestGrant={async()=>manifest}/>);
+  click();
+  expect((await screen.findByRole('link',{name:'Contact support'})).getAttribute('href')).toBe('/support');
+  expect(screen.getByRole('alert').textContent).toContain('download link limit');
+  expect(note()?.textContent).toContain('Your download still counts and the session stays open.');
+  expect(note()?.textContent).not.toContain('did not count');
+  expect(outcome).toHaveBeenCalledExactlyOnceWith('order-1',SESSION,'failed',undefined,0);
+  expect(fileGrant).toHaveBeenCalledOnce();
+});
+
+it('checks the file the buyer identifies after a browser save',async()=>{
+  const manifest={...bundle(),provider:'tencent_cos' as const,allowed_grant_host:'sales-123.cos.ap-singapore.myqcloud.com'};
+  manifest.files.push({index:1,filename:'another.csv',size:3});
+  fileGrant.mockImplementation(async (_order,_session,index)=>({...returnedFile(),url:'https://'+manifest.allowed_grant_host+'/file?X-Amz-SignedHeaders=host%3Bif-match',filename:manifest.files[index].filename}));
+  vi.stubGlobal('fetch',vi.fn(async()=>new Response(new Uint8Array([1,2,3]))));
+  vi.stubGlobal('URL',class extends URL {
+    static createObjectURL(){ return 'blob:synthetic'; }
+    static revokeObjectURL(){}
+  });
+  vi.spyOn(HTMLAnchorElement.prototype,'click').mockImplementation(()=>{});
+  outcome.mockResolvedValue(given);
+  render(<WorkspaceDownload orderId="order-1" requestGrant={async()=>manifest}/>);
+  click();
+  fireEvent.change(await screen.findByRole('spinbutton'),{target:{value:'2'}});
+  fireEvent.click(screen.getByText('No, something is missing'));
+  await waitFor(()=>expect(note()?.textContent).toContain('did not count'));
+  expect(outcome).toHaveBeenCalledExactlyOnceWith('order-1',SESSION,'failed',undefined,1);
+});

@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import * as storageTerms from '@/lib/workspaceStorage';
 import type { ReactNode } from 'react';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -7,7 +8,7 @@ import type { ConnectionMutationResponse, SellerWorkspaceConnection } from '@/ap
 
 const api = vi.hoisted(() => ({
   getSellerWorkspaceCapabilities: vi.fn(), listSellerWorkspaceConnections: vi.fn(),
-  saveR2Connection: vi.fn(), createIdempotencyKey: vi.fn(),
+  saveConnector: vi.fn(), saveR2Connection: vi.fn(), createIdempotencyKey: vi.fn(),
 }));
 vi.mock('@/api/sellerWorkspace', async importOriginal => ({
   ...await importOriginal<typeof import('@/api/sellerWorkspace')>(), ...api,
@@ -246,4 +247,108 @@ it.each(['older first', 'newer first'])('keeps the highest saved row version whe
   replace(); submit();
   expect(api.saveR2Connection.mock.calls[2][0].expected_version).toBe(3);
   expect(api.saveR2Connection.mock.calls[2][2]).toBe('r2-a');
+});
+
+const connectorStages = {connect: ready, discovery: ready, profile: off, publish: ready, delivery: ready};
+const withConnectors = {
+  master: ready, whole_bucket_confirmation: {text:'Confirm entire bucket', version:'v1'},
+  providers: {
+    aws: capabilities.providers.aws, r2: {...capabilities.providers.r2, connect: off},
+    alibaba_oss: {...connectorStages, regions:['oss-cn-hongkong', 'oss-cn-beijing', 'OSS-US-WEST-1']},
+    tencent_cos: {...connectorStages, regions:['ap-singapore', 'ap-shanghai']},
+  },
+};
+const cost = 'I confirm ownership and accept these charges to my cloud account.';
+const check = () => screen.getByLabelText(cost) as HTMLInputElement;
+
+it('hides setup, help and rotation with disabled or empty capabilities', async () => {
+  api.getSellerWorkspaceCapabilities.mockResolvedValue({...capabilities, providers:{...capabilities.providers,
+    alibaba_oss:{...connectorStages,connect:off,regions:['oss-cn-hongkong']},
+    tencent_cos:{...connectorStages,regions:[]}}});
+  api.listSellerWorkspaceConnections.mockResolvedValue([{...connection, provider:'alibaba_oss', region:'oss-cn-hongkong'}]);
+  render(<SellerWorkspacePage/>);
+  await screen.findByText('Cloudflare R2');
+  expect(document.body.textContent).not.toMatch(/Alibaba|Tencent|Replace access keys/);
+});
+
+it.each([
+  ['Alibaba Cloud OSS','Alibaba Cloud UID','oss-cn-hongkong','sales','AccessKey ID','AccessKey Secret'],
+  ['Tencent Cloud COS','Tencent Cloud APPID','ap-singapore','sales-0012','SecretId','SecretKey'],
+])('connects %s with fresh, scoped consent and clears both keys', async (name, account, region, bucket, id, secret) => {
+  api.getSellerWorkspaceCapabilities.mockResolvedValue(withConnectors);
+  api.listSellerWorkspaceConnections.mockResolvedValue([]);
+  const provider = name.startsWith('Alibaba') ? 'alibaba_oss' : 'tencent_cos';
+  api.saveConnector.mockResolvedValue({connection:{...connection, provider, bucket, region, provider_account_id:'0012'}});
+  render(<SellerWorkspacePage/>);
+  fireEvent.click(await screen.findByText('Add ' + name + ' connection'));
+  expect(screen.getAllByRole('option').map(option => option.textContent)).toEqual([region]);
+  expect(check().checked).toBe(false);
+  expect(check().required).toBe(true);
+  change(account,'0012');
+  fireEvent.change(screen.getByLabelText(/bucket name/i),{target:{value:bucket}});
+  change('Folder inside the bucket','sale');
+  const first = input(id), second = input(secret);
+  expect(first.type).toBe('password');
+  expect(second.type).toBe('password');
+  change(id,'Private01');
+  change(secret,'Private02');
+  expect(document.querySelector('pre')?.textContent).not.toContain('Private');
+  fireEvent.click(check());
+  change('Folder inside the bucket','other');
+  expect(check().checked).toBe(false);
+  fireEvent.click(check());
+  fireEvent.click(screen.getByText('The whole bucket'));
+  expect(check().checked).toBe(false);
+  expect(document.querySelector('pre')).toBeNull();
+  fireEvent.click(screen.getByText('Confirm entire bucket'));
+  expect(document.querySelector('pre')?.textContent).toContain(bucket + '/*');
+  fireEvent.click(screen.getByText('A folder in the bucket'));
+  change('Folder inside the bucket','sale');
+  fireEvent.click(screen.getByText(/These keys have read-only/));
+  fireEvent.click(check());
+  await act(async () => fireEvent.click(screen.getByText('Verify and connect')));
+  const keys = provider==='alibaba_oss' ? {access_key_id:'Private01',access_key_secret:'Private02'} : {secret_id:'Private01',secret_key:'Private02'};
+  expect(api.saveConnector).toHaveBeenCalledExactlyOnceWith({provider,bucket,region,account_id:'0012',scope:'prefix',prefix:'sale',
+    expected_version:0,dedicated_bucket_readonly:true,bandwidth_cost_acknowledged:true,disclosure_version:'v1',...keys},expect.any(String),undefined);
+  expect([first.value,second.value]).toEqual(['','']);
+  expect(document.body.textContent).not.toContain('Private0');
+  replace();
+  expect(check().checked).toBe(false);
+  expect(input(id).value).toBe('');
+  expect(input(account).matches(':disabled')).toBe(true);
+  change(id,'Private03');
+  change(secret,'Private04');
+  fireEvent.click(screen.getByText(/These keys have read-only/));
+  fireEvent.click(check());
+  await act(async () => fireEvent.click(screen.getByText('Verify and replace keys')));
+  expect(api.saveConnector).toHaveBeenLastCalledWith(expect.objectContaining({provider,expected_version:1,bandwidth_cost_acknowledged:true}),expect.any(String),connection.id);
+});
+
+it('clears secrets on provider switch, cancel and navigation', async () => {
+  api.getSellerWorkspaceCapabilities.mockResolvedValue(withConnectors);
+  const page = render(<SellerWorkspacePage/>);
+  const open = () => fireEvent.click(screen.getByText('Add Alibaba Cloud OSS connection'));
+  await screen.findByText('Add Alibaba Cloud OSS connection');
+  open();
+  fireEvent.click(check());
+  const version = vi.spyOn<{disclosureVersion:string},'disclosureVersion'>(storageTerms,'disclosureVersion','get').mockReturnValue('v2');
+  page.rerender(<SellerWorkspacePage/>);
+  expect(check().checked).toBe(false);
+  version.mockRestore();
+  page.rerender(<SellerWorkspacePage/>);
+  fireEvent.click(check());
+  const first = input('AccessKey ID');
+  change('AccessKey ID','Private01');
+  fireEvent.click(screen.getByText('Add Tencent Cloud COS connection'));
+  expect(first.value).toBe('');
+  expect(check().checked).toBe(false);
+  const second = input('SecretKey');
+  change('SecretKey','Private02');
+  fireEvent.click(screen.getByText('Cancel'));
+  expect(second.value).toBe('');
+  open();
+  const third = input('AccessKey Secret');
+  change('AccessKey Secret','Private03');
+  fireEvent.click(screen.getByText('Checklist files'));
+  expect(third.value).toBe('');
 });

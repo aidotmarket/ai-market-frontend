@@ -29,3 +29,17 @@ describe('storage setup guidance', () => {
     expect(screen.queryByText('Continue to AWS connection')).toBeNull();
   });
 });
+
+it.each(['alibaba_oss','tencent_cos'] as const)('shows a private bucket CORS rule and billing help for %s', provider => {
+  render(<StorageSetupGuide provider={provider} canConnectAWS={false} onConnectAWS={vi.fn()} onClose={vi.fn()}/>);
+  expect(screen.getByText(/export compliance/).textContent).toContain(provider==='alibaba_oss' ? 'UID' : 'APPID');
+  fireEvent.click(screen.getByText('I already have storage and files'));
+  expect(screen.getByText(/public internet/)).toBeTruthy();
+  expect(screen.getByText(/Cloudflare R2’s \$0 egress/)).toBeTruthy();
+  expect(screen.getByLabelText(/browser download settings/).textContent).toBe(`<CORSRule>
+  <AllowedOrigin>https://ai.market</AllowedOrigin>
+  <AllowedMethod>GET</AllowedMethod>
+  <AllowedHeader>If-Match</AllowedHeader>
+  <ExposeHeader>ETag</ExposeHeader>
+</CORSRule>`);
+});

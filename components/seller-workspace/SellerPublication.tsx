@@ -1,4 +1,7 @@
 'use client';
+import type {SellerWorkspaceConnection} from '@/api/sellerWorkspace';
+import {costConsent, disclosureVersion} from '@/lib/workspaceStorage';
+import StorageDisclosure from './StorageDisclosure';
 import Link from 'next/link';
 import {authSessionIdentity,useAuthStore} from '@/store/auth';
 import SellerListingPriceSupport from './SellerListingPriceSupport';
@@ -24,9 +27,20 @@ import {legalIdentityFailure,LEGAL_IDENTITY_SUPPORT_PATH} from '@/api/sellerLega
 import SellerTermsRefusalNotice from '@/components/legal/SellerTermsRefusalNotice';
 import AcceptedTermsCoverChange from '@/components/legal/AcceptedTermsCoverChange';
 import {currentSellerTermsReturnPath,sellerTermsRefusal,WORKSPACE_PUBLISH_RETURN,type SellerTermsRefusal} from '@/lib/seller-terms-refusal';
-export default function SellerPublication({approval,firstPublicationPrice,active,rendered,standalone=false,showSample,onPublished,onDisabled}:{approval:ApprovalReceipt;firstPublicationPrice?:string;active:boolean;rendered:boolean;standalone?:boolean;showSample?:boolean;onPublished?:(receipt:PublicationReceipt)=>void;onDisabled?:()=>void}) {
+export default function SellerPublication({connection,approval,firstPublicationPrice,active,rendered,standalone=false,showSample,onPublished,onDisabled}:{connection?:SellerWorkspaceConnection;approval:ApprovalReceipt;firstPublicationPrice?:string;active:boolean;rendered:boolean;standalone?:boolean;showSample?:boolean;onPublished?:(receipt:PublicationReceipt)=>void;onDisabled?:()=>void}) {
   const workspaceFlow=useListingFlow();
   const flow=standalone ? null : workspaceFlow;
+  const sessionIdentity=useAuthStore(authSessionIdentity);
+  const storage = flow?.publicationConnection ?? connection;
+  const provider = storage?.provider;
+  const requiresConsent = provider === 'alibaba_oss' || provider === 'tencent_cos';
+  const stage = requiresConsent && flow ? flow.capabilities?.providers[provider]?.publish : null;
+  const paused = requiresConsent && !!flow && !(stage?.enabled && stage.status === 'available');
+  const binding = requiresConsent && active && !paused ? JSON.stringify([sessionIdentity, approval.id, provider,
+    storage?.id, storage?.version, storage?.bucket, storage?.region, storage?.scope, storage?.prefix, disclosureVersion]) : null;
+  const [accepted, setAccepted] = useState(false);
+  useEffect(() => { setAccepted(false); }, [binding]);
+  const consentMissing = requiresConsent && (!accepted || paused);
   const amendment = !!approval.sample_amendment;
   const priceCopy=publicListingPriceCopy[useAllAILocale()];
   const priceReadOnly=amendment || !!approval.base_listing_version_id;
@@ -36,7 +50,6 @@ export default function SellerPublication({approval,firstPublicationPrice,active
   const unsignedSuccessor = !approval.license_selection &&
     (amendment || uuid(approval.authority_version_id));
   const requiresSignedPreparation = !!approval.base_listing_version_id && !unsignedSuccessor;
-  const sessionIdentity=useAuthStore(authSessionIdentity);
   const [preparationResolved,setPreparationResolved]=useState(false);
   const [preparation,setPreparation]=useState<PreparedListing|null>(null);
   const [localState,setState]=useState<PublicationState|null>(null);
@@ -89,7 +102,7 @@ export default function SellerPublication({approval,firstPublicationPrice,active
   useEffect(()=>()=>{action.current?.abort();action.current=null;setBusy(false);setTermsRefusal(null);setShareListingId(null);},[sessionIdentity]);
   useEffect(()=>{if (!active) {action.current?.abort();action.current=null;setBusy(false);}},[active]);
   async function publish() {
-    if (!stock.ready || !active || !rendered || !state?.publication_available || state.publication || priceBlocked || stale || licenceRefusal || action.current || !preparationReady ||
+    if (consentMissing || !stock.ready || !active || !rendered || !state?.publication_available || state.publication || priceBlocked || stale || licenceRefusal || action.current || !preparationReady ||
       (approval.license_selection && (!isCompleteLicenseSelection(approval.license_selection)||!Number.isSafeInteger(approval.license_selection.identity_version)))) return;
     const request=new AbortController();action.current=request;
     if (!identity.current) {
@@ -107,7 +120,9 @@ export default function SellerPublication({approval,firstPublicationPrice,active
     // A Terms notice stays mounted, its retry disabled, until this attempt settles, so focus is kept.
     setBusy(true);setPublicationUnresolved(true);setError('');setPriceError(undefined);setAuthError(null);
     try {
-      const publication=await publishListing(approval,identity.current,request.signal,signedPreparation?.id);
+      const publication=requiresConsent
+        ? await publishListing(approval,identity.current,request.signal,signedPreparation?.id,costConsent)
+        : await publishListing(approval,identity.current,request.signal,signedPreparation?.id);
       if (!request.signal.aborted) {setTermsRefusal(null);if (!amendment && publication.status==='published' && publication.is_listed && publication.listing_id) setShareListingId(publication.listing_id);const saved={publication_available:state.publication_available,publication};setState(saved);flow?.published(saved);notifyCapabilitiesChanged();}
     } catch (failure) {
       if (request.signal.aborted) return;
@@ -156,7 +171,12 @@ export default function SellerPublication({approval,firstPublicationPrice,active
       {evaluationOnly && !evaluationOnlyEnabled && <p role="alert" className="text-sm text-red-800">{LICENSE_SELECTION_INVALID}</p>}
       {stock.failed && <p role="alert" className="text-sm text-red-800">The licence documents could not be verified.</p>}
       {priceBlocked && <p role="status" className="text-sm text-amber-900">{priceCopy.publish} <DescribeListingAction/></p>}
-      {state.publication_available ? <><button type="button" onClick={publish} disabled={busy || !active || !rendered || priceBlocked || stale || !!licenceRefusal || !licenseReady || !preparationReady || !stock.ready} className="rounded-lg bg-indigo-700 px-4 py-2.5 text-sm font-semibold text-white disabled:opacity-50">{busy?'Publishing…':amendment?'Publish sample change':'Publish this listing'}</button>
+      {paused && <p role="status" className="text-sm text-gray-700">Publishing from this storage is paused.</p>}
+      {state.publication_available && requiresConsent && !paused && <>
+        <p className="text-sm break-all whitespace-pre-wrap">{storage?.bucket} / {storage?.scope === 'whole_bucket' ? 'Whole bucket' : storage?.prefix + '/'}</p>
+        <StorageDisclosure provider={provider} checked={accepted} onChange={setAccepted}/>
+      </>}
+      {state.publication_available ? <><button type="button" onClick={publish} disabled={consentMissing || busy || !active || !rendered || priceBlocked || stale || !!licenceRefusal || !licenseReady || !preparationReady || !stock.ready} className="rounded-lg bg-indigo-700 px-4 py-2.5 text-sm font-semibold text-white disabled:opacity-50">{busy?'Publishing…':amendment?'Publish sample change':'Publish this listing'}</button>
         {/* A sample change or a new version changes a listing published before; a first publication keeps its own Terms step. */}
         {priceReadOnly&&<AcceptedTermsCoverChange/>}</>:
         <p className="text-sm text-gray-600">Publishing is not enabled in this workspace yet. Your approval is saved. Open Your listings to manage your listings. <Link href="/dashboard/listings" className="underline">Your listings</Link></p>}
@@ -166,7 +186,7 @@ export default function SellerPublication({approval,firstPublicationPrice,active
       </p>}
       {state.publication_available&&!busy&&!licenceRefusal&&(!rendered||stale||!licenseReady)&&<p role="status" className="text-sm text-amber-900">{stale?'Refresh the saved review and approve it again before publishing.':!licenseReady?(approval.license_selection&&!isCompleteLicenseSelection(approval.license_selection)?'Complete and save the licence choice in Choose a licence before publishing.':'Your legal identity and licence choice are not yet saved together. Return to Choose a licence before publishing.'):'Wait for the saved review to finish loading before publishing.'}</p>}
     </>}
-    {termsRefusal && !state?.publication && <SellerTermsRefusalNotice refusal={termsRefusal.kind} returnPath={termsRefusal.returnPath} onRetry={()=>void publish()} retryDisabled={busy||!active} className="text-sm text-red-800" />}
+    {termsRefusal && !state?.publication && <SellerTermsRefusalNotice refusal={termsRefusal.kind} returnPath={termsRefusal.returnPath} onRetry={()=>void publish()} retryDisabled={consentMissing||busy||!active} className="text-sm text-red-800" />}
     {!!authError&&<NativeSellerAuth error={authError} />}
     {error && !authError && <p role="alert" className="text-sm text-red-800">{error}{priceError && priceReadOnly && <SellerListingPriceSupport/>}{canCorrectPrice && <> <DescribeListingAction/></>}{error===displayedLicenceRefusal&&<> <Link href="/support" className="underline">Contact support</Link> for help with this listing.</>}{error.startsWith('Your legal details need')&&<> <a className="underline" href={LEGAL_IDENTITY_SUPPORT_PATH}>Contact support</a></>}</p>}
     {!busy && <button type="button" disabled={!active} onClick={()=>flow?flow.refreshPublication():setRetry(value=>value+1)} className="block w-fit pt-2 text-sm text-indigo-700 underline">Refresh publication status</button>}

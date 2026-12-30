@@ -12,8 +12,8 @@ import {reportWorkspaceDownloadOutcome, type WorkspaceDownloadOutcome, type Work
 const PREFIX='aim.workspace-download.v1:';
 const MAX_AGE_MS=30*24*60*60*1000;
 const MAX_TRIES=3;
-interface StoredSession {order_id:string;session_id:string;outcome:WorkspaceDownloadOutcome|null;started:number;tries:number;asked?:true}
-type Report=(orderId:string,sessionId:string,outcome:WorkspaceDownloadOutcome) => Promise<WorkspaceOutcomeReport>;
+interface StoredSession {order_id:string;session_id:string;outcome:WorkspaceDownloadOutcome|null;started:number;tries:number;asked?:true;file_index?:number;file_count?:number}
+type Report=(orderId:string,sessionId:string,outcome:WorkspaceDownloadOutcome,wait?:undefined,fileIndex?:number) => Promise<WorkspaceOutcomeReport>;
 type LockManagerLike={request(name:string,options:{ifAvailable?:boolean},callback:(lock:unknown) => Promise<unknown>):Promise<unknown>};
 
 const keyFor=(orderId:string,sessionId:string) => `${PREFIX}${orderId}:${sessionId}`;
@@ -32,6 +32,8 @@ function readSession(key:string):StoredSession|null|undefined {
     const value=JSON.parse(text ?? 'null') as StoredSession|null;
     if (!value || typeof value!=='object' || typeof value.order_id!=='string' || typeof value.session_id!=='string' ||
         key!==keyFor(value.order_id,value.session_id) || (value.outcome!==null && value.outcome!=='completed' && value.outcome!=='failed') ||
+        (value.file_count !== undefined && (!Number.isSafeInteger(value.file_count) || value.file_count < 1 || value.file_count > 50000)) ||
+        (value.file_index !== undefined && (!Number.isSafeInteger(value.file_index) || value.file_index < 0 || value.file_index >= 50000)) ||
         !Number.isFinite(value.started) || !Number.isSafeInteger(value.tries) || (value.asked!==undefined && value.asked!==true)) return null;
     return value;
   } catch { return null; }
@@ -99,7 +101,11 @@ function sweep(orderId:string):string[] {
 const busyThisLoad=new Set<string>();
 async function post(value:StoredSession,outcome:WorkspaceDownloadOutcome,report:Report):Promise<WorkspaceOutcomeReport> {
   let result:WorkspaceOutcomeReport;
-  try { result=await report(value.order_id,value.session_id,outcome); } catch { result={state:'later'}; }
+  try {
+    result = outcome==='failed' && value.file_index!==undefined
+      ? await report(value.order_id,value.session_id,outcome,undefined,value.file_index)
+      : await report(value.order_id,value.session_id,outcome);
+  } catch { result={state:'later'}; }
   return result && ['recorded','dropped','later'].includes(result.state) ? result : {state:'later'};
 }
 async function send(value:StoredSession,report:Report):Promise<WorkspaceOutcomeReport> {
@@ -117,10 +123,10 @@ async function send(value:StoredSession,report:Report):Promise<WorkspaceOutcomeR
 const here=new Map<string,Promise<WorkspaceOutcomeReport>|null>();
 export interface DownloadTracker {
   // Records the outcome, then reports it. Never rejects.
-  finish(outcome:WorkspaceDownloadOutcome):Promise<WorkspaceOutcomeReport>;
+  finish(outcome:WorkspaceDownloadOutcome,fileIndex?:number):Promise<WorkspaceOutcomeReport>;
   // The browser took the files but the page cannot see whether they arrived:
   // keep the session for the buyer's answer and report nothing.
-  ask():void;
+  ask(fileCount?:number):void;
 }
 // Call right after the server granted a session, before anything can abort.
 export async function trackWorkspaceDownload(orderId:string,sessionId:string,report:Report=reportWorkspaceDownloadOutcome):Promise<DownloadTracker> {
@@ -139,15 +145,17 @@ export async function trackWorkspaceDownload(orderId:string,sessionId:string,rep
   const value:StoredSession={order_id:orderId,session_id:sessionId,outcome:null,started:Date.now(),tries:0};
   known.set(keyFor(orderId,sessionId),{value,stored:locked && writeSession(value)});
   let finished:Promise<WorkspaceOutcomeReport>|null=null;
-  return {ask:() => {
+  return {ask:(fileCount) => {
     if (finished) return;
     finished=Promise.resolve({state:'later'});
     value.asked=true;
+    if (fileCount!==undefined) value.file_count=fileCount;
     storeKnown(value);
     release();here.delete(sessionId);
-  },finish:outcome => finished ??= (() => {
+  },finish:(outcome,fileIndex) => finished ??= (() => {
     // A tab closed while reporting re-sends this same outcome next time.
     value.outcome=outcome;
+    if (fileIndex!==undefined) value.file_index=fileIndex;
     storeKnown(value);
     const done=send(value,report).finally(() => { release();here.delete(sessionId); });
     here.set(sessionId,done);
@@ -205,11 +213,11 @@ export async function takeEarlierDownloadNotice(orderId:string):Promise<Workspac
 }
 
 // Sessions of this order whose save the page could not see, oldest first.
-export interface AskedDownload {sessionId:string;started:number}
+export interface AskedDownload {sessionId:string;started:number;fileCount?:number}
 export function askedWorkspaceDownloads(orderId:string):AskedDownload[] {
   const waiting:AskedDownload[]=[];
   const add=(value:StoredSession|null|undefined) => {
-    if (value?.asked && !value.outcome && !here.has(value.session_id) && !waiting.some(item => item.sessionId === value.session_id)) waiting.push({sessionId:value.session_id,started:value.started});
+    if (value?.asked && !value.outcome && !here.has(value.session_id) && !waiting.some(item => item.sessionId === value.session_id)) waiting.push({sessionId:value.session_id,started:value.started,...(value.file_count && {fileCount:value.file_count})});
   };
   for (const key of keysOf(orderId)) add(readCurrent(key));
   return waiting.sort((a,b) => a.started-b.started);
@@ -218,10 +226,10 @@ export function askedWorkspaceDownloads(orderId:string):AskedDownload[] {
 // server has recorded or refused the answer, so an unanswered one can be sent
 // again. Never rejects.
 export async function answerWorkspaceDownload(orderId:string,sessionId:string,outcome:WorkspaceDownloadOutcome,
-  report:Report=reportWorkspaceDownloadOutcome):Promise<WorkspaceOutcomeReport> {
+  report:Report=reportWorkspaceDownloadOutcome,fileIndex?:number):Promise<WorkspaceOutcomeReport> {
   const key=keyFor(orderId,sessionId);
   const value=readCurrent(key) ?? {order_id:orderId,session_id:sessionId,outcome:null,started:Date.now(),tries:0};
-  const result=await post(value,outcome,report);
+  const result=await post({...value,file_index:fileIndex},outcome,report);
   if (result.state!=='later') endSession(key);
   return result;
 }

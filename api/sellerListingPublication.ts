@@ -1,3 +1,4 @@
+import type {costConsent} from '@/lib/workspaceStorage';
 import axios from 'axios';
 import {nativeRead,nativeWrite,sessionLifecycle,uuid} from './connector-seller-settings';
 import {api} from './client';
@@ -62,9 +63,9 @@ export async function readPublication(approval:ApprovalReceipt,signal:AbortSigna
     throw new Error('Publication status could not be verified');
   return {...state,publication:state.publication===null?null:validateReceipt(state.publication,approval)};
 }
-export async function publishListing(approval:ApprovalReceipt,request_id:string,signal:AbortSignal,preparation_id?:string):Promise<PublicationReceipt> {
+export async function publishListing(approval:ApprovalReceipt,request_id:string,signal:AbortSignal,preparation_id?:string,consent?:typeof costConsent):Promise<PublicationReceipt> {
   const body={
-    request_id,approval_id:approval.id,...(preparation_id?{preparation_id}:{}),review_hash:approval.review_hash,render_hash:approval.render_hash,
+    ...consent,request_id,approval_id:approval.id,...(preparation_id?{preparation_id}:{}),review_hash:approval.review_hash,render_hash:approval.render_hash,
     ...(approval.license_selection ? {license_selection:approval.license_selection} : {}),
   };
   const receipt=preparation_id || approval.base_listing_version_id || approval.sample_amendment ? await nativeWrite<PublicationReceipt>('/seller-workspace/listing-publication',body,signal) : (await api.post('/seller-workspace/listing-publication',body,{signal})).data;
