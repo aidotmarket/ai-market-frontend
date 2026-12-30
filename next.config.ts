@@ -29,6 +29,10 @@ const nextConfig: NextConfig = {
       { source: outsideSupportRecovery, headers: [
         { key: 'Content-Security-Policy', value: "frame-ancestors 'none'" },
       ] },
+      { source: '/.well-known/ai-catalog.json', headers: [
+        { key: 'Cache-Control', value: 'public, max-age=3600' },
+        { key: 'Access-Control-Allow-Origin', value: '*' },
+      ] },
       ...['/confirm/:path*', '/checkout/h/:path*'].map(source => ({ source, headers: privateHeaders })),
       // Login and other auth pages can carry the private link in redirect.
       { source: '/:path*', has: [{ type: 'query' as const, key: 'redirect', value: '.*(?:/checkout/h/|/confirm/).*' }], headers: privateHeaders },
