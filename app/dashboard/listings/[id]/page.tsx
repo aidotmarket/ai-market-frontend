@@ -13,6 +13,7 @@ import { summaryLicenseDisplay } from '@/components/listings/AtAGlance';
 import { primaryButtonClass, secondaryButtonClass } from '@/components/ui/button-styles';
 import { formatDate, formatPrice } from '@/lib/format';
 import { formatBytes } from '@/lib/formatBytes';
+import { isSponsoredSlotsEnabled } from '@/lib/sponsoredSlots';
 import { heldStatus, isPublicReference, ListingReadinessNote, listingNote, listingReadiness, listingStatus, readPayoutsStatus, type PayoutsStatus } from '../listing-status';
 
 type OwnedListing = Awaited<ReturnType<typeof getSellerListing>>;
@@ -75,6 +76,8 @@ function ListingOverview({ listing, id, readiness }: {
         </div>
       </dl>
       <Link href={`/dashboard/listings/${encodeURIComponent(id)}/edit`} className={primaryButtonClass}>Edit listing</Link>
+      {isSponsoredSlotsEnabled() && listing.status === 'published' &&
+        <Link href={`/dashboard/listings/${encodeURIComponent(id)}/promote`} className={`${secondaryButtonClass} sm:ml-3`}>Promote listing</Link>}
     </section>
   );
 }
