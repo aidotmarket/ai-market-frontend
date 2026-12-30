@@ -220,6 +220,23 @@ describe('seller listing verification entry', () => {
     vi.mocked(setupAwsVerifier).mockResolvedValue({ connection_id: 'verified-aws-connection', quick_create_url: 'https://console.aws.amazon.com/cloudformation/', expires_at_utc: '2026-10-05T12:30:00Z', scanner_version: '1.2.3', image_digest: 'sha256:hash' });
   });
   afterEach(() => { cleanup(); vi.useRealTimers(); vi.restoreAllMocks(); Object.defineProperty(window, 'localStorage', originalStorage); });
+  it.each([
+    [undefined, 'published', false],
+    ['false', 'published', false],
+    ['true', 'draft', false],
+    ['true', 'published', true],
+  ] as const)('gates promotion with flag %s and listing status %s', async (flag, status, visible) => {
+    vi.stubEnv('NEXT_PUBLIC_SPONSORED_SLOTS_ENABLED', flag);
+    try {
+      vi.mocked(getSellerListing).mockResolvedValue({ id: 'listing', title: 'My data', status });
+      await page();
+      await screen.findByRole('heading', { name: 'My data' });
+      const link = screen.queryByRole('link', { name: 'Promote listing' });
+      expect(link?.getAttribute('href')).toBe(visible ? '/dashboard/listings/listing/promote' : undefined);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
   it('offers verification for an owned published gateway listing absent from the inventory', async () => {
     await page(); await screen.findByRole('heading', { name: 'Check verification availability' });
     expect(screen.getByText(/Check your data in your own gateway/)).toBeTruthy();

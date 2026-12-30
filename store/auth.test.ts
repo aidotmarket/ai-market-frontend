@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { User } from '@/types';
 import { saveConnectorContinuation, setConnectorStatus } from '@/lib/aim-data-continuation';
+import { checkoutStorageKey, saveCheckout } from '@/lib/sponsoredCheckoutStorage';
 
 const authApi = vi.hoisted(() => ({
   login: vi.fn(),
@@ -83,6 +84,32 @@ describe('auth store login-time 2FA', () => {
     });
     authApi.getMe.mockResolvedValue(user);
     clientApi.refreshAccessToken.mockResolvedValue('access-token');
+  });
+
+  it('keeps only the confirmed seller’s checkout and clears it on logout', async () => {
+    const session = new Map<string, string>();
+    vi.stubGlobal('sessionStorage', {
+      get length() { return session.size; },
+      key: (index: number) => Array.from(session.keys())[index],
+      getItem: (key: string) => session.get(key) ?? null,
+      setItem: (key: string, value: string) => session.set(key, value),
+      removeItem: (key: string) => session.delete(key),
+    });
+    try {
+      const current = checkoutStorageKey(user.id, 'listing');
+      const other = checkoutStorageKey('other', 'listing');
+      const attempt = { token: 'token', request_key: crypto.randomUUID(), booking_id: crypto.randomUUID(),
+        expires_at: new Date(Date.now() + 60_000).toISOString() };
+      saveCheckout(current, attempt);
+      saveCheckout(other, attempt);
+      await useAuthStore.getState().completeSession({ access_token: 'access-token', token_type: 'bearer' });
+      expect(session.has(current)).toBe(true);
+      expect(session.has(other)).toBe(false);
+      await useAuthStore.getState().logout();
+      expect(session.has(current)).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it('detects a challenge, stores only pending 2FA state, and withholds auth', async () => {

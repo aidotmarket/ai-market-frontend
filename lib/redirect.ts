@@ -1,5 +1,6 @@
 import { isRequestId } from './buyer-request-publication';
 import { readRequestPrefillTarget } from './request-prefill';
+import { LISTING_UUID } from './listing-http-status';
 
 export const AIM_DATA_CONTINUATION = /^\/oauth\/authorize\?request=([A-Za-z0-9_-]{43})(?![\s\S])/;
 export const CONNECTOR_CONTINUATION = /^\/oauth\/connect\?request=([A-Za-z0-9_-]{43})(?![\s\S])/;
@@ -51,6 +52,7 @@ export function validateRedirect(
 
   // Must start with /
   if (!decoded.startsWith('/')) return fallback;
+  if (decoded.startsWith('/promote/') && LISTING_UUID.test(decoded.slice('/promote/'.length))) return decoded;
 
   // Allowlist prefixes
   if (!ALLOWED_PREFIXES.some((p) => decoded.startsWith(p)) && !TERMS_ACCEPT_REDIRECT.test(decoded)) return fallback;

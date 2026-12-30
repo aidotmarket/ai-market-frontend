@@ -4,7 +4,8 @@ import axios, { type AxiosAdapter, type AxiosError, type AxiosInstance, type Int
 import { useAuthStore } from '@/store/auth';
 import { authSessionOwner, advanceAuthSessionOwner, assertAuthSessionOwner, isAuthSessionOwner } from '@/lib/auth-session-owner';
 import { sessionCsrf } from '@/lib/session-csrf';
-import { PENDING_ACTION_CONTINUATION } from '@/lib/redirect';
+import { PENDING_ACTION_CONTINUATION, validateRedirect } from '@/lib/redirect';
+import { clearSponsoredCheckouts } from '@/lib/sponsoredCheckoutStorage';
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000';
 
@@ -158,6 +159,7 @@ function redirectToLogin(): void {
     // These route guards handle auth loss with a history replacement and
     // preserve the return URL. A second redirect here can push another entry.
     if (/^\/(?:dashboard(?:\/|$)|requests\/new\/?$)/.test(pathname)) return;
+    if (pathname.startsWith('/promote/') && validateRedirect(pathname, '')) return;
     // Private mailbox consumption never starts a second sign-in flow.
     if (pathname.replace(/\/$/, '') === '/support/mailbox-account') return;
     // Confirmation owns API admission: a flag-off 404 must stay inert, and an
@@ -169,6 +171,7 @@ function redirectToLogin(): void {
 
 function clearAuthState(): number {
   const { isAuthenticated, token, user, pendingTwoFactor } = useAuthStore.getState();
+  if (user) clearSponsoredCheckouts();
   // An anonymous refresh refusal does not establish a change of session.
   const owner = isAuthenticated || token || user || pendingTwoFactor
     ? advanceAuthSessionOwner()

@@ -72,7 +72,7 @@ export function parseRequestCategories(raw: string): string[] {
 }
 
 // Public listing payloads carry slugs; the category-name endpoint is seller-only.
-const listingCategoryNames: Readonly<Record<string, string>> = {
+export const listingCategoryNames: Readonly<Record<string, string>> = {
   'financial-data': 'Financial data',
   'alternative-data': 'Alternative data',
   'consumer-retail': 'Consumer & retail',

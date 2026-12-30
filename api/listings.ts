@@ -14,6 +14,7 @@ import type { FacetInfo, FulfillmentType, ListingListItem, ListingDetail, Listin
 import type { TableFormat } from '@/components/gateways/fileMetadata';
 
 export type SellerListingSummary = Pick<SellerListingItem, 'id' | 'title'> & ListingAuthorityReferences & {
+  category?: SellerListingItem['category'];
   status: SellerListingItem['status'] | 'hidden' | 'withdrawn' | 'held';
   price?: number | null;
   updated_at?: ListingDetail['updated_at'];
