@@ -12,6 +12,9 @@ export default function ClaudeDocsPage() {
   return (
     <div className="mx-auto max-w-3xl px-6 py-16 lg:py-24">
       <h1 className="text-3xl font-bold text-gray-900 mb-10">Use ai.market in Claude</h1>
+      <p className="mb-6 text-sm text-gray-700">
+        Selling on ai.market? <a className="text-[#3F51B5] underline" href="/docs/seller-ai">Instruct Your AI</a>
+      </p>
 
       <div className="prose prose-gray max-w-none prose-headings:text-gray-900 prose-p:text-gray-700 prose-a:text-[#3F51B5] [&>section]:mb-6">
         <section>

@@ -13,6 +13,12 @@ const grant = { id: 'grant-1', client: { name: '<img src=x onerror=alert(1)>', h
 beforeEach(() => { vi.resetAllMocks(); vi.mocked(getConnectorStatus).mockResolvedValue(true); vi.mocked(getConnectorGrants).mockResolvedValue([grant]); });
 afterEach(cleanup);
 
+it('links to the seller assistant guide when connected apps are enabled', async () => {
+  render(<ConnectedApps />);
+  const guide = await screen.findByRole('link', { name: 'Instruct Your AI for sellers' });
+  expect(guide.getAttribute('href')).toBe('/docs/seller-ai');
+});
+
 it('renders grant details as text and a verified badge', async () => {
   render(<ConnectedApps />);
   expect(await screen.findByText(grant.client.name)).toBeTruthy();

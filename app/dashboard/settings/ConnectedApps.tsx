@@ -37,6 +37,7 @@ export default function ConnectedApps() {
   if (!enabled && !error) return null;
   return <section id="connected-apps" className="scroll-mt-6 bg-white rounded-xl border border-gray-200 shadow-sm p-6 mt-6">
     <h2 className="text-lg font-semibold text-gray-900">Connected apps</h2>
+    {enabled && <Link className="inline-flex min-h-11 items-center text-sm text-[#3F51B5] underline" href="/docs/seller-ai">Instruct Your AI for sellers</Link>}
     {error && <p role="alert">{error}</p>}
     {grants?.length === 0 && <p>To connect ai.market, choose it in <Link className="text-[#3F51B5] underline" href="/docs/claude">Claude</Link>.</p>}
     {grants?.map((grant) => <div key={grant.id} className="border-t border-gray-200 py-4">

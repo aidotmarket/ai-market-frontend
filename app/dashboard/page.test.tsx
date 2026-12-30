@@ -7,6 +7,7 @@ import { StrictMode } from 'react';
 import axios from 'axios';
 import DashboardOverview from './page';
 import { api, refreshAccessToken } from '@/api/client';
+import { getSellerPlaybook } from '@/api/sellerPlaybook';
 import type { getSellerPayouts } from '@/api/seller';
 import { installAuthSessionOwnerSignals } from '@/lib/auth-session-owner';
 import { useAuthStore } from '@/store/auth';
@@ -48,6 +49,7 @@ const capabilitiesApi = vi.hoisted(() => ({
   requestSellerCapability: vi.fn(),
 }));
 
+vi.mock('@/api/sellerPlaybook', () => ({ getSellerPlaybook: vi.fn(async () => ({ status: 'not_offered' })) }));
 vi.mock('@/api/connect', () => connectApi);
 vi.mock('@/api/auth', async (importOriginal) => ({ ...await importOriginal<typeof import('@/api/auth')>(), ...authApi }));
 vi.mock('@/api/seller', async (importOriginal) => ({ ...await importOriginal<typeof import('@/api/seller')>(), ...sellerApi }));
@@ -1111,6 +1113,13 @@ describe('dashboard purchase read recovery', () => {
     cleanup();
     vi.restoreAllMocks();
     useAuthStore.setState(originalAuth);
+  });
+
+  it('hides seller assistant instructions for a buyer-only account', async () => {
+    render(<DashboardOverview />);
+    await screen.findByRole('button', { name: 'Start selling' });
+    expect(screen.queryByRole('heading', { name: 'Instruct Your AI' })).toBeNull();
+    expect(getSellerPlaybook).not.toHaveBeenCalled();
   });
 
   it('keeps buyer welcome and selling entry usable and persists the error across a failed read-only retry', async () => {
