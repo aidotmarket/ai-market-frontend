@@ -269,16 +269,18 @@ export default function SellerWorkspacePage() {
     return listed;
   }, [sessionIdentity]);
   const hasConnectors = hasStorageConnectors(capabilities);
-  const visibleConnections = useMemo(() => connections.filter(item => item.provider === 'aws' || item.provider === 'r2' ||
+  const availableConnections = useMemo(() => connections.filter(item => item.provider === 'aws' || item.provider === 'r2' ||
     connectorRegions(capabilities, item.provider).includes(item.region ?? '')), [capabilities, connections]);
-  const browsable = useMemo(() => visibleConnections.filter(({provider}) => {
+  const browsable = useMemo(() => availableConnections.filter(({provider}) => {
     if (provider === 'aws' || provider === 'r2') return true;
     const stage = capabilities?.providers[provider]?.discovery;
     return stage?.enabled === true && stage.status === 'available';
-  }), [visibleConnections, capabilities]);
+  }), [availableConnections, capabilities]);
   const target = connections.find(connection => connection.id === keyForm?.connection?.id) ?? keyForm?.connection;
   const [previousExpanded, setPreviousExpanded] = useState(false);
-  const { current: currentConnections, previous: previousConnections, groups: previousGroups } = partitionConnections(visibleConnections);
+  // Owners can disconnect a saved connection even after its provider or region is withdrawn.
+  const { current: currentConnections, previous: previousConnections, groups: previousGroups } = partitionConnections(connections);
+  const availableCurrent = currentConnections.filter(item => availableConnections.some(saved => saved.id === item.id));
   const [authorizationSession, setAuthorizationSession] =
     useState<AuthorizationSession | null>(null);
   const authorizationRef = useRef<AuthorizationSession | null>(null);
@@ -750,16 +752,16 @@ export default function SellerWorkspacePage() {
   return (
     <div className="space-y-6">
     {showAmendment && sampleDraftId && <SampleAmendmentEditor key={`${sessionIdentity}:${sampleDraftId}`} draftId={sampleDraftId}
-      connections={visibleConnections} refreshConnections={refreshConnections} onReturn={returnFromAmendment} onDisabled={hideSampleAmendments} />}
+      connections={availableConnections} refreshConnections={refreshConnections} onReturn={returnFromAmendment} onDisabled={hideSampleAmendments} />}
     <div hidden={showAmendment} className="space-y-6">
     {workspaceFallback ?? (
     <SellerListingDraftProvider
       enabled={capabilities?.master.enabled===true&&capabilities?.drafts?.enabled===true&&capabilities.drafts.status==='available'}
       sampleCapability={capabilities?.master.enabled===true&&capabilities?.drafts?.enabled===true&&capabilities.drafts.status==='available'&&capabilities?.samples?.enabled===true&&capabilities.samples.status==='available'}>
     <VectoraizImport />
-    <GuidedListingFlow connections={currentConnections} capabilities={capabilities} view={view} navigate={navigate}>
+    <GuidedListingFlow connections={availableCurrent} capabilities={capabilities} view={view} navigate={navigate}>
     <div className="space-y-6">
-      <WorkspaceOverview connections={currentConnections} view={view} onViewChange={navigate} />
+      <WorkspaceOverview connections={availableCurrent} view={view} onViewChange={navigate} />
       <WorkspacePanel active={view === 'data'} showReloadOnError crashPanel={showSavedData ? 'SavedWorkspaceData' : 'WorkspaceData'}>{showSavedData ? <SavedWorkspaceData connections={browsable} enabled={isStorageDiscoveryAvailable(capabilities)} sampleLimits={DEFAULT_SAMPLE_LIMITS} /> : <WorkspaceData connections={browsable} enabled={capabilities !== null && isStorageDiscoveryAvailable(capabilities)} />}</WorkspacePanel>
       <WorkspacePanel active={view === 'license'} showReloadOnError crashPanel="SavedLicenseStep"><SavedLicenseStep /></WorkspacePanel>
       <WorkspacePanel active={view === 'publish'}><GuidedPublishStep active={view === 'publish'} showSample={sampleFilesAvailable} /></WorkspacePanel>
@@ -785,7 +787,7 @@ export default function SellerWorkspacePage() {
         onConnect={provider => {clearSensitive();setKeyTarget(null, provider);}} onConnectAWS={handleCreate} onConnectR2={() => {clearSensitive();setKeyTarget(partitionConnections(connections).current.find(connection => connection.provider === 'r2' && connection.status === 'pending_authorization') ?? null);}} />
       {view === 'storage' && keyForm && keyFormProps && (keyForm.provider === 'r2'
         ? <R2ConnectionForm key={keyForm.visit} {...keyFormProps}/>
-        : !showAmendment && regions.length > 0 && <ConnectorForm {...keyFormProps} provider={keyForm.provider} regions={regions}
+        : !showAmendment && regions.length > 0 && (!target || regions.includes(target.region ?? '')) && <ConnectorForm {...keyFormProps} provider={keyForm.provider} regions={regions}
           key={JSON.stringify([sessionIdentity, keyForm.visit, target?.version, target?.scope, target?.prefix,
             disclosureVersion, keyFormProps.wholeBucketConfirmation?.version])}/>)}
 
@@ -971,7 +973,7 @@ export default function SellerWorkspacePage() {
                         Resume reconnect / rotation
                       </button>
                     )}
-                    {connection.status === 'verified' && !rotationPending && (
+                    {connection.status === 'verified' && !rotationPending && availableCurrent.includes(connection) && (
                       <button
                         type="button"
                         onClick={() => connection.provider === 'aws' ? handleStartRotation(connection) : setKeyTarget(connection, connection.provider)}

@@ -5,10 +5,12 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 vi.mock('@/components/seller-workspace/VectoraizImport',()=>({default:()=>null}));
 import type { ConnectionMutationResponse, SellerWorkspaceConnection } from '@/api/sellerWorkspace';
+import { connectorPolicy } from '@/components/seller-workspace/connectorPolicy';
 
 const api = vi.hoisted(() => ({
   getSellerWorkspaceCapabilities: vi.fn(), listSellerWorkspaceConnections: vi.fn(),
   saveConnector: vi.fn(), saveR2Connection: vi.fn(), createIdempotencyKey: vi.fn(),
+  disconnectSellerWorkspaceConnection: vi.fn(),
 }));
 vi.mock('@/api/sellerWorkspace', async importOriginal => ({
   ...await importOriginal<typeof import('@/api/sellerWorkspace')>(), ...api,
@@ -261,14 +263,76 @@ const withConnectors = {
 const cost = 'I confirm ownership and accept these charges to my cloud account.';
 const check = () => screen.getByLabelText(cost) as HTMLInputElement;
 
-it('hides setup, help and rotation with disabled or empty capabilities', async () => {
+it('hides disabled providers without a saved connection', async () => {
   api.getSellerWorkspaceCapabilities.mockResolvedValue({...capabilities, providers:{...capabilities.providers,
     alibaba_oss:{...connectorStages,connect:off,regions:['oss-cn-hongkong']},
     tencent_cos:{...connectorStages,regions:[]}}});
-  api.listSellerWorkspaceConnections.mockResolvedValue([{...connection, provider:'alibaba_oss', region:'oss-cn-hongkong'}]);
+  api.listSellerWorkspaceConnections.mockResolvedValue([]);
   render(<SellerWorkspacePage/>);
   await screen.findByText('Cloudflare R2');
   expect(document.body.textContent).not.toMatch(/Alibaba|Tencent|Replace access keys/);
+});
+
+it.each([
+  ['alibaba_oss','oss-cn-hongkong','sales'],
+  ['tencent_cos','ap-singapore','sales-0012'],
+] as const)('allows disconnect of saved %s when connect is off or its region is withdrawn', async (provider,region,bucket) => {
+  const saved = {...connection, provider, region, bucket, provider_account_id:'0012'};
+  api.listSellerWorkspaceConnections.mockResolvedValue([saved]);
+  api.disconnectSellerWorkspaceConnection.mockResolvedValue({connection:{...saved,status:'revoked'}});
+  for (const stage of [{...connectorStages,connect:off,regions:[region]}, {...connectorStages,regions:[]}]) {
+    api.getSellerWorkspaceCapabilities.mockResolvedValue({...capabilities, providers:{...capabilities.providers,[provider]:stage}});
+    const view=render(<SellerWorkspacePage/>);
+    await screen.findByText(bucket);
+    expect(document.body.textContent).not.toMatch(/Add (Alibaba|Tencent)|Help me set up (Alibaba|Tencent)|Replace access keys/);
+    fireEvent.click(screen.getByRole('button',{name:'Disconnect'}));
+    await act(async () => fireEvent.click(screen.getByText('Confirm disconnect')));
+    expect(api.disconnectSellerWorkspaceConnection).toHaveBeenLastCalledWith(saved.id,expect.any(String));
+    expect(screen.getByText('Previous connections (1)')).toBeTruthy();
+    view.unmount();
+  }
+});
+
+it.each([
+  ['alibaba_oss','oss-cn-hongkong','sales'],
+  ['tencent_cos','ap-singapore','sales-0012'],
+] as const)('locks the saved %s binding and requires fresh consent on replacement', async (provider,region,bucket) => {
+  const [id,secret]=storageTerms.storageProfiles[provider].keys;
+  api.getSellerWorkspaceCapabilities.mockResolvedValue(withConnectors);
+  for (const scope of ['prefix','whole_bucket'] as const) {
+    const whole=scope==='whole_bucket';
+    const prefix=whole ? '' : 'sales';
+    const saved={...connection,provider,region,bucket,provider_account_id:'0012',scope,prefix};
+    api.listSellerWorkspaceConnections.mockResolvedValue([saved]);
+    api.saveConnector.mockResolvedValue({connection:saved});
+    const view=render(<SellerWorkspacePage/>);
+    await screen.findByText('Replace access keys');
+    replace();
+    expect(screen.queryByRole('radio')).toBeNull();
+    expect(input(id).value).toBe('');
+    expect(input(secret).value).toBe('');
+    expect(check().checked).toBe(false);
+    if (whole) {
+      expect(document.querySelector('pre')).toBeNull();
+      fireEvent.click(screen.getByText('Confirm entire bucket'));
+    } else {
+      expect(input('Folder inside the bucket').matches(':disabled')).toBe(true);
+      expect(screen.queryByText('Confirm entire bucket')).toBeNull();
+    }
+    expect(document.querySelector('pre')?.textContent).toBe(connectorPolicy(provider,'0012',region,bucket,prefix,whole));
+    change(id,'Private01');
+    change(secret,'Private02');
+    fireEvent.click(screen.getByText(/These keys have read-only/));
+    const submit=screen.getByRole('button',{name:'Verify and replace keys'}) as HTMLButtonElement;
+    expect(submit.disabled).toBe(true);
+    fireEvent.click(check());
+    await act(async () => fireEvent.click(submit));
+    const keys=provider==='alibaba_oss' ? {access_key_id:'Private01',access_key_secret:'Private02'} : {secret_id:'Private01',secret_key:'Private02'};
+    expect(api.saveConnector).toHaveBeenLastCalledWith({provider,account_id:'0012',region,bucket,prefix,scope,expected_version:1,
+      ...keys,dedicated_bucket_readonly:true,...storageTerms.costConsent,
+      ...(whole && {whole_bucket_confirmed:true,confirmation_version:'v1'})},expect.any(String),saved.id);
+    view.unmount();
+  }
 });
 
 it.each([

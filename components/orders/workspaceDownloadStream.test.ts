@@ -102,6 +102,26 @@ it('streams all 22,000 files in one bundle without overlapping open writers',asy
   expect(names.has('22000-file-21999.csv')).toBe(true);
 },20000);
 
+it.each(['valid','changed','expired'])('renews a grant that expires before fetch, with a %s replacement',async renewal=>{
+  const data={...bundle(),provider:'alibaba_oss' as const,allowed_grant_host:'sales.oss-eu-central-1.aliyuncs.com'};
+  const {directory,writer}=disk();
+  const file={...grant(),url:'https://'+data.allowed_grant_host+'/file?X-Amz-SignedHeaders=host%3Bif-match'};
+  const stale={...file,expires_at:'2000-01-01'};
+  const grants=vi.fn().mockResolvedValueOnce(stale).mockResolvedValue(renewal==='expired' ? stale :
+    renewal==='changed' ? {...file,headers:{'If-Match':'"other"'}} : file);
+  const fetcher=network([1,2,3]);
+  const task=streamWorkspaceDownload(data,directory,new AbortController().signal,vi.fn(),grants,fetcher as typeof fetch);
+  if (renewal==='valid') {
+    await task;
+    expect(fetcher).toHaveBeenCalledOnce();
+    expect(writer.close).toHaveBeenCalledOnce();
+  } else {
+    await expect(task).rejects.toMatchObject({code:renewal==='changed' ? 'file_changed' : 'unavailable'});
+    expect(fetcher).not.toHaveBeenCalled();
+  }
+  expect(grants).toHaveBeenCalledTimes(renewal==='expired' ? 3 : 2);
+});
+
 it('renews an expired GET within the same file and sends the original quoted match',async()=>{
   const data={...bundle(),provider:'tencent_cos' as const,allowed_grant_host:'data-123.cos.ap-tokyo.myqcloud.com'};
   const {directory,writer}=disk();

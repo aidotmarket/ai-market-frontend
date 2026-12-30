@@ -34,11 +34,7 @@ export function validateWorkspaceDownload(value:unknown):WorkspaceDownload {
   });
   return data;
 }
-export function validateWorkspaceFileGrant(value:unknown, manifest?:WorkspaceDownload):WorkspaceFileGrant {
-  return checkedGrant(value, manifest, false);
-}
-
-function checkedGrant(value:unknown, manifest:WorkspaceDownload|undefined, allowExpired:boolean):WorkspaceFileGrant {
+export function validateWorkspaceFileGrant(value:unknown, manifest?:WorkspaceDownload, allowExpired=false):WorkspaceFileGrant {
   const file=value as WorkspaceFileGrant;
     if (!file || typeof file.filename !== 'string' || !file.filename || file.filename.length > 1024 || !Number.isSafeInteger(file.size) || file.size < 0 ||
         typeof file.url !== 'string' || file.url.length > 20000 || typeof file.headers?.['If-Match'] !== 'string' ||
@@ -93,7 +89,8 @@ function deliveryRetryDelay(value:unknown):number | null {
   return Number.isFinite(seconds) && seconds>=0 && seconds<=60 ? Math.max(1000,Math.ceil(seconds*1000)) : null;
 }
 // JSON.parse would silently discard a repeated key. Inspect the wire keys before Axios parses the grant.
-function parseConnectorGrant(raw: string) {
+function parseConnectorGrant(raw: string, _headers: unknown, status?: number) {
+  if (status === undefined || status < 200 || status >= 300) return raw;
   const keys = new Set<string>();
   for (const token of raw.matchAll(/"(?:[^"\\]|\\.)*"(?=\s*:)/g)) {
     const name = JSON.parse(token[0]).toLowerCase();
@@ -104,21 +101,23 @@ function parseConnectorGrant(raw: string) {
 }
 
 export async function requestWorkspaceFile(orderId:string,sessionId:string,index:number,signal:AbortSignal,
-  waiting:(seconds:number | null) => void=() => undefined, manifest?:WorkspaceDownload):Promise<WorkspaceFileGrant> {
+  waiting:(seconds:number | null) => void=() => undefined, manifest?:WorkspaceDownload, budget={remaining:3}):Promise<WorkspaceFileGrant> {
   if (manifest && manifest.session_id !== sessionId) throw new Error('Invalid download response');
-  const options = manifest?.provider ? {signal, transformResponse: parseConnectorGrant} : {signal};
+  const options = manifest?.provider
+    ? {signal, transformResponse: [parseConnectorGrant, ...[axios.defaults.transformResponse ?? []].flat()]}
+    : {signal};
   let expired: WorkspaceFileGrant | undefined;
-  let renewals = 0;
   for (let attempt=0;;) {
     signal.throwIfAborted();
+    if (budget.remaining<=0) throw new Error('Download link expired');
     try {
       const response=await api.post(`/seller-workspace/orders/${encodeURIComponent(orderId)}/download/${encodeURIComponent(sessionId)}/files/${index}`,undefined,options);
       signal.throwIfAborted();
-      const grant = checkedGrant(response.data, manifest, !!manifest?.provider);
+      const grant = validateWorkspaceFileGrant(response.data, manifest, !!manifest?.provider);
+      budget.remaining--;
       if (expired && (grant.headers['If-Match'] !== expired.headers['If-Match'] ||
           grant.filename !== expired.filename || grant.size !== expired.size)) throw new Error('Invalid download response');
       if (Date.parse(grant.expires_at) > Date.now()) return grant;
-      if (renewals++ >= 2) throw new Error('Download link expired');
       expired = grant;
     } catch (failure) {
       signal.throwIfAborted();

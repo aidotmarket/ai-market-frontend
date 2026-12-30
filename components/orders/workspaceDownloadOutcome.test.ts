@@ -28,6 +28,47 @@ beforeEach(async () => {vi.resetModules();localStorage.clear();outcome=await imp
 afterEach(() => {vi.useRealTimers();vi.unstubAllGlobals();vi.restoreAllMocks();Reflect.deleteProperty(navigator,'locks');localStorage.clear();});
 
 describe('trackWorkspaceDownload',() => {
+  it.each(['mid-transfer','failed report'])('recovers the counted ID after a tab closed with a %s',async phase=>{
+    const requestId=crypto.randomUUID();
+    const report=vi.fn(async ():Promise<WorkspaceOutcomeReport> => ({state:'dropped',downloads_remaining:null,unconfirmed:true}));
+    if (phase==='mid-transfer') {
+      await outcome.trackWorkspaceDownload('order-1','s-1',report,requestId);
+      expect(read('order-1','s-1')).toMatchObject({request_id:requestId,outcome:null});
+    } else {
+      stored('order-1','s-1',{request_id:requestId,outcome:'failed',file_index:0});
+    }
+    withLocks();
+    vi.resetModules();
+    outcome=await import('./workspaceDownloadOutcome');
+    await outcome.reportUnfinishedWorkspaceDownloads('order-1',report);
+    expect(read('order-1','s-1')).toMatchObject({request_id:requestId,outcome:null,unconfirmed:true});
+    vi.resetModules();
+    outcome=await import('./workspaceDownloadOutcome');
+    await outcome.reportUnfinishedWorkspaceDownloads('order-1',report);
+    expect(report).toHaveBeenCalledOnce();
+    const start=await outcome.claimWorkspaceStart('order-1');
+    expect(start.requestId).toBe(requestId);
+    expect(start.sessionId).toBe('s-1');
+    start.release();
+  });
+  it('keeps the original start when writing a connector session fails',async()=>{
+    const start=await outcome.claimWorkspaceStart('order-1');
+    const fail=vi.spyOn(Storage.prototype,'setItem').mockImplementationOnce(()=>{throw new Error('full');});
+    const tracker=await outcome.trackWorkspaceDownload('order-1','s-1',later,start.requestId);
+    expect(tracker.stored).toBe(false);
+    start.release();
+    fail.mockRestore();
+    vi.resetModules();
+    outcome=await import('./workspaceDownloadOutcome');
+    expect((await outcome.claimWorkspaceStart('order-1')).requestId).toBe(start.requestId);
+  });
+  it('keeps a connector session through busy reports and the legacy age limit',async()=>{
+    stored('order-1','s-1',{request_id:crypto.randomUUID(),started:Date.now()-31*86400000,outcome:'failed',tries:2});
+    await outcome.reportUnfinishedWorkspaceDownloads('order-1',async()=>({state:'later',busy:true}));
+    expect(read('order-1','s-1')).toMatchObject({tries:3,outcome:'failed'});
+    await outcome.reportUnfinishedWorkspaceDownloads('order-1',async()=>failedBack);
+    expect(read('order-1','s-1')).toBeNull();
+  });
   it('with Web Locks, remembers the session from the grant and holds its lock until the server has the outcome',async () => {
     const locks=withLocks();
     const report=vi.fn(async () => completed);

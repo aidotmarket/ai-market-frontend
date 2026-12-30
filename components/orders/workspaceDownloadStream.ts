@@ -19,22 +19,21 @@ export async function saveWorkspaceFile(entry: WorkspaceFileEntry, index: number
   signal.throwIfAborted();
   if (file.size!==entry.size || file.filename!==entry.filename) throw new WorkspaceDownloadError('size_changed');
   const expires = () => Date.parse(file.expires_at) <= Date.now();
-  const fetchGrant = () => {
-    if (manifest?.provider || manifest?.allowed_grant_host) validateWorkspaceFileGrant(file, manifest);
-    if (expires()) throw new WorkspaceDownloadError('unavailable');
-    return fetchFile(file.url, {method:'GET',headers:{'If-Match':file.headers['If-Match']},
-      signal,mode:'cors',credentials:'omit',redirect:'error',referrerPolicy:'no-referrer',cache:'no-store'});
-  };
-  let response = await fetchGrant();
-  for (let renewal=0; manifest?.provider && renewal<2 && [400,403].includes(response.status) && expires(); renewal++) {
-    await response.body?.cancel().catch(() => undefined);
+  let response:Response;
+  for (let renewal=0;;renewal++) {
+    if (manifest?.provider || manifest?.allowed_grant_host) validateWorkspaceFileGrant(file, manifest, true);
+    if (!expires()) {
+      response = await fetchFile(file.url, {method:'GET',headers:{'If-Match':file.headers['If-Match']},
+        signal,mode:'cors',credentials:'omit',redirect:'error',referrerPolicy:'no-referrer',cache:'no-store'});
+      if (!manifest?.provider || renewal>=2 || ![400,403].includes(response.status) || !expires()) break;
+      await response.body?.cancel().catch(() => undefined);
+    } else if (!manifest?.provider || renewal>=2) throw new WorkspaceDownloadError('unavailable');
     signal.throwIfAborted();
     const next = await loadGrant(entry);
     signal.throwIfAborted();
     if (next.size !== entry.size || next.filename !== entry.filename || next.headers['If-Match'] !== file.headers['If-Match'])
       throw new WorkspaceDownloadError('file_changed');
     file = next;
-    response = await fetchGrant();
   }
   if (response.status !== 200 || !response.body) {
     await response.body?.cancel().catch(() => undefined);

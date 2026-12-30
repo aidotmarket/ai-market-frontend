@@ -1,4 +1,5 @@
 import {afterEach,describe,expect,it,vi} from 'vitest';
+import axios, {AxiosError, type AxiosResponse} from 'axios';
 const client=vi.hoisted(() => ({post:vi.fn()}));
 vi.mock('./client',() => ({api:client}));
 import {requestWorkspaceDownload,requestWorkspaceFile,validateWorkspaceDownload,validateWorkspaceFileGrant} from './sellerWorkspaceDownload';
@@ -88,10 +89,35 @@ describe.each([
     {'if-match':'"e"'}, {'If-Match':'"a", "b"'}])('rejects invalid grant headers %j',headers=>{
     expect(()=>validateWorkspaceFileGrant({...file(),headers},bundle)).toThrow();
   });
+  // Exercise Axios's real success and error transforms with raw response bodies.
+  function respond(status:number,data:string) {
+    const transport=axios.create({adapter:async config => {
+      const response:AxiosResponse={config,status,data,statusText:'',headers:{'retry-after':'1'}};
+      if (status>=400) throw new AxiosError('Refused',undefined,config,undefined,response);
+      return response;
+    }});
+    client.post.mockImplementationOnce((url,body,options) => transport.post(url,body,options));
+  }
   it('rejects duplicate wire keys before JSON parsing, including escaped names',async()=>{
-    client.post.mockImplementation((_url,_body,{transformResponse})=>({data:transformResponse(
-      JSON.stringify(file()).replace('"If-Match":','"If-\\u004datch":"other","If-Match":'))}));
+    respond(200,JSON.stringify(file()).replace('"If-Match":','"If-\\u004datch":"other","If-Match":'));
     await expect(request()).rejects.toThrow('Invalid download response');
+  });
+  it.each(['','<html>Busy</html>'])('retries a 429 with body %j',async body=>{
+    vi.useFakeTimers();
+    respond(429,body);
+    respond(200,JSON.stringify(file()));
+    const task=request();
+    await vi.advanceTimersByTimeAsync(1000);
+    await expect(task).resolves.toMatchObject({filename:'file.csv'});
+    expect(client.post).toHaveBeenCalledTimes(2);
+  });
+  it.each([[503,''],[503,'<html>Busy</html>'],[422,'[{"loc":"a"},{"loc":"b"}]']] as const)('preserves the Axios error for %s %j',async (status,body)=>{
+    respond(status,body);
+    await expect(request()).rejects.toMatchObject({isAxiosError:true,response:{status}});
+  });
+  it('preserves the file attempt error code',async()=>{
+    respond(409,'{"detail":{"code":"DOWNLOAD_FILE_ATTEMPTS_EXHAUSTED"}}');
+    await expect(request()).rejects.toMatchObject({response:{status:409,data:{detail:{code:'DOWNLOAD_FILE_ATTEMPTS_EXHAUSTED'}}}});
   });
   it('renews a stale link once with the same file and session, preserving the match',async()=>{
     const stale={...file(),expires_at:'2000-01-01'};
@@ -107,6 +133,15 @@ describe.each([
     client.post.mockRejectedValue(error);
     await expect(request()).rejects.toBe(error);
     expect(client.post).toHaveBeenCalledOnce();
+  });
+  it('shares the three-grant limit across API expiry and pre-fetch renewal',async()=>{
+    const budget={remaining:3};
+    const load=()=>requestWorkspaceFile('order',session,0,signal,undefined,bundle,budget);
+    client.post.mockResolvedValueOnce({data:{...file(),expires_at:'2000-01-01'}}).mockResolvedValue({data:file()});
+    await load();
+    await load();
+    await expect(load()).rejects.toThrow('Download link expired');
+    expect(client.post).toHaveBeenCalledTimes(3);
   });
 });
 

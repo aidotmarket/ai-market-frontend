@@ -22,7 +22,7 @@ const browserDownloads = `<CORSRule>
 function connectorGuide(provider: StorageConnector) {
   const profile = storageProfiles[provider];
   const oss = provider === 'alibaba_oss';
-  const consoleUrl = oss ? 'https://oss.console.aliyun.com/' : 'https://console.tencentcloud.com/cos';
+  const consoleUrl = oss ? 'https://home.console.alibabacloud.com/' : 'https://console.tencentcloud.com/cos';
   return {
     ...profile, console: consoleUrl, start: consoleUrl, docs: profile.policy,
     account: (oss ? 'Use the UID of your Alibaba Cloud account.' : 'Use the APPID from your Tencent Cloud account. It also appears at the end of your bucket name.') +

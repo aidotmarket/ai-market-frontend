@@ -13,11 +13,16 @@ export default function ConnectorForm({provider, regions, connection, wholeBucke
   onSaved: (connection: SellerWorkspaceConnection) => void; onClose: () => void;
 }) {
   const profile = storageProfiles[provider];
-  const [account, setAccount] = useState(connection?.provider_account_id ?? '');
-  const [region, setRegion] = useState(connection?.region ?? regions[0]);
-  const [bucket, setBucket] = useState(connection?.bucket ?? '');
-  const [folder, setFolder] = useState(connection?.prefix ?? '');
-  const [scope, setScope] = useState<ConnectionScope>(connection?.scope ?? 'prefix');
+  const [newAccount, setAccount] = useState('');
+  const [newRegion, setRegion] = useState(regions[0]);
+  const [newBucket, setBucket] = useState('');
+  const [newFolder, setFolder] = useState('');
+  const [newScope, setScope] = useState<ConnectionScope>('prefix');
+  const account = connection ? connection.provider_account_id ?? '' : newAccount;
+  const region = connection ? connection.region ?? '' : newRegion;
+  const bucket = connection ? connection.bucket ?? '' : newBucket;
+  const folder = connection ? connection.prefix ?? '' : newFolder;
+  const scope = connection ? connection.scope ?? 'prefix' : newScope;
   const [wholeConfirmed, setWholeConfirmed] = useState(false);
   const [readOnly, setReadOnly] = useState(false);
   const [accepted, setAccepted] = useState(false);
@@ -28,7 +33,7 @@ export default function ConnectorForm({provider, regions, connection, wholeBucke
   const submitting = useRef(false);
   const whole = scope === 'whole_bucket';
   const prefix = whole ? '' : folder;
-  const policy = regions.includes(region) && (!whole || wholeBucketConfirmation)
+  const policy = (!connection || connection.provider === provider) && regions.includes(region) && (!whole || wholeBucketConfirmation)
     ? connectorPolicy(provider, account, region, bucket, prefix, whole && wholeConfirmed) : null;
 
   const reset = () => {
@@ -102,8 +107,8 @@ export default function ConnectorForm({provider, regions, connection, wholeBucke
             <input className={input} required value={folder} onChange={event => setFolder(event.target.value)} placeholder="files-for-sale" spellCheck={false}/>
           </label>}
         </fieldset>
-        <ConnectionScopeChoice value={scope} confirmation={wholeBucketConfirmation} confirmed={wholeConfirmed}
-          onChange={value => { reset(); setScope(value); }} onConfirm={checked => { reset(); setWholeConfirmed(checked); }}/>
+        {(!connection || whole) && <ConnectionScopeChoice value={scope} confirmation={wholeBucketConfirmation} confirmed={wholeConfirmed}
+          onChange={connection ? undefined : value => { reset(); setScope(value); }} onConfirm={checked => { reset(); setWholeConfirmed(checked); }}/>}
         {policy ? <details open>
           <summary className="cursor-pointer text-sm font-medium">{provider === 'alibaba_oss' ? 'RAM' : 'CAM'} read-only policy</summary>
           <p className="my-2 break-all whitespace-pre-wrap text-sm">Copy this policy to the sub-user. Access covers {whole ? 'the whole bucket' : prefix + '/'}.</p>
