@@ -28,21 +28,8 @@ export function plain(value: string | null | undefined, fallback: string) {
   return result;
 }
 
-export function Destination({ organizations, selected, onChange, disabled }: {
-  organizations: { id: string; name: string }[];
-  selected: string;
-  onChange: (id: string) => void;
-  disabled: boolean;
-}) {
-  return (
-    <label className="block font-medium">
-      Destination
-      <select className={field} disabled={disabled} value={selected} onChange={event => onChange(event.target.value)}>
-        <option value="">My account</option>
-        {organizations.map(org => <option key={org.id} value={org.id}>{plain(org.name, 'Organization')}</option>)}
-      </select>
-    </label>
-  );
+export function focusHeading(node: HTMLHeadingElement | null) {
+  node?.focus();
 }
 
 export function SignInAgain({ path, verification = false, children }: {
@@ -68,11 +55,13 @@ export function WorkspaceLink() {
   return <Link prefetch={false} className="text-[#3F51B5] underline" href="/dashboard/agents">Attached agent workspaces</Link>;
 }
 
-export function RequestFailure({ failure, path, action, onReload }: {
+export function RequestFailure({ failure, path, action, onReload, approval, mayBeAttached }: {
   failure: Failure;
   path: string;
   action: 'review' | 'confirm' | 'undo' | 'attachments' | 'invitations';
   onReload?: () => void;
+  approval?: boolean;
+  mayBeAttached?: boolean;
 }) {
   const workspace = action === 'confirm' || action === 'undo';
   const refused = failure !== 'unknown' && failure !== 'error';
@@ -82,10 +71,12 @@ export function RequestFailure({ failure, path, action, onReload }: {
     'rate-limited': 'Too many attempts, try again later.',
     offline: 'This service is not available right now.',
     unknown: 'We couldn’t tell whether your request went through.',
-    error: 'We couldn’t load your ' + action + '. Please try again.',
+    error: workspace ? 'We couldn’t send your request. Please try again.' : 'We couldn’t load your ' + action + '. Please try again.',
   }[failure];
   const text = <>
-    {action === 'confirm' && refused && 'Nothing was attached. The review may have changed or ended. '}
+    {action === 'confirm' && refused && !mayBeAttached && 'Nothing was attached. The review may have changed or ended. '}
+    {approval && failure === 'unavailable' &&
+      'The approval code may be wrong or may have expired. Ask your agent for a new review link. '}
     {message}
     {action === 'undo' && (failure === 'unavailable' || failure === 'sign-in') &&
       ' After signing in again, you can find the workspace on your dashboard.'}
@@ -95,7 +86,8 @@ export function RequestFailure({ failure, path, action, onReload }: {
       {failure === 'sign-in' || failure === 'unavailable'
         ? <SignInAgain path={path}>{text}</SignInAgain>
         : <p role="alert">{text}</p>}
-      {workspace && <p>Check <WorkspaceLink /> before taking another action.</p>}
+      {mayBeAttached && <p>The workspace may already be attached. Check <WorkspaceLink /> before taking another action.</p>}
+      {workspace && !mayBeAttached && <p>Check <WorkspaceLink /> before taking another action.</p>}
       {failure === 'unknown' && !workspace && <p>Reload the list to check before taking another action.</p>}
       {onReload && failure !== 'sign-in' && <button className={secondary} onClick={onReload}>
         {action === 'review' || action === 'confirm' ? 'Load review again' : 'Reload ' + action}
@@ -139,7 +131,10 @@ export function AgentSession({ path, children }: SessionProps) {
     return <a className={button} href={'/login?redirect=' + encodeURIComponent(path)}>Sign in to continue</a>;
   }
   if (!user.email_verified_at) {
-    return <div className={card}><SignInAgain path={path} verification /></div>;
+    return <div className={card}>
+      <h1 className={heading}>Verify your email</h1>
+      <SignInAgain path={path} verification />
+    </div>;
   }
   return <Visit key={path + ':' + user.id + ':' + generation + ':' + owner}>{children}</Visit>;
 }
@@ -180,11 +175,12 @@ export function useSubmit(signal: AbortSignal) {
   return { busy, submit };
 }
 
-export function useClock() {
+export function useClock(enabled = true) {
   const [now, setNow] = useState(() => Date.now());
   useLayoutEffect(() => {
+    if (!enabled) return;
     const timer = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(timer);
-  }, []);
+  }, [enabled]);
   return now;
 }

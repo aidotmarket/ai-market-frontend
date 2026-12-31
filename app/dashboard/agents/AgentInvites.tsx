@@ -1,12 +1,12 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   createInvite, getAttachments, getInvites, reverseAttachment, revokeInvite,
   type Attachment, type Failure, type Invite,
 } from '@/api/provisional';
 import {
-  AgentSession, RequestFailure, UndoAttachment, button, card, field, formatDate, heading, plain,
+  AgentSession, RequestFailure, UndoAttachment, button, card, field, focusHeading, formatDate, heading, plain,
   secondary, useClock, useSubmit,
 } from '@/components/agents/AgentSession';
 
@@ -19,6 +19,7 @@ export default function AgentInvites() {
       <AgentSession path={path}>
         {signal => <>
           <h1 className="text-2xl font-bold text-gray-900">AI agents</h1>
+          <p>You need a verified buyer account to use AI agents here.</p>
           <Workspaces signal={signal} />
           <Invitations signal={signal} />
         </>}
@@ -63,6 +64,7 @@ const attachmentStatus: Record<string, string> = {
 function Workspaces({ signal }: { signal: AbortSignal }) {
   const { rows, setRows, failure, setFailure, refresh } = useRows(getAttachments, signal);
   const { busy, submit } = useSubmit(signal);
+  const [undoneId, setUndoneId] = useState<string>();
 
   async function undo(item: Attachment) {
     if (!rows || Date.now() >= Date.parse(item.until)) return;
@@ -70,6 +72,7 @@ function Workspaces({ signal }: { signal: AbortSignal }) {
       await reverseAttachment(item.id, signal);
       if (!signal.aborted) {
         setRows(rows.map(row => row.id === item.id ? { ...row, status: 'reversed' } : row));
+        setUndoneId(item.id);
       }
     } catch (error) {
       if (!signal.aborted) setFailure(error as Failure);
@@ -87,7 +90,9 @@ function Workspaces({ signal }: { signal: AbortSignal }) {
             <li className="space-y-3 py-4 last:pb-0" key={item.id}>
               <div className="flex flex-wrap items-start justify-between gap-2">
                 <h3 className="font-semibold text-gray-900"><bdi>{plain(item.label, 'Research workspace')}</bdi></h3>
-                <span className="font-medium">{attachmentStatus[item.status]}</span>
+                {item.id === undoneId && item.status === 'reversed'
+                  ? <h3 className="font-medium" tabIndex={-1} ref={focusHeading}>Attachment undone</h3>
+                  : <span className="font-medium">{attachmentStatus[item.status]}</span>}
               </div>
               <p className="font-medium text-amber-900">Unverified AI agent content</p>
               <p>Attached {formatDate(item.attached)} · {item.organization ? 'Organization ' + item.organization : 'My account'}</p>
@@ -106,10 +111,21 @@ function Invitations({ signal }: { signal: AbortSignal }) {
   const [label, setLabel] = useState('');
   const [created, setCreated] = useState<Created>();
   const [pendingRevoke, setPendingRevoke] = useState<string>();
+  const createButton = useRef<HTMLButtonElement>(null);
+  const restoreFocus = useRef(false);
   const now = useClock();
+  useLayoutEffect(() => {
+    if (!created && restoreFocus.current) {
+      createButton.current?.focus();
+      restoreFocus.current = false;
+    }
+  }, [created]);
   useEffect(() => {
     if (created && now >= Date.parse(created.expires)) setCreated(undefined);
-  }, [created, now]);
+    if (pendingRevoke && invites?.some(item => item.id === pendingRevoke && now >= Date.parse(item.expires))) {
+      setPendingRevoke(undefined);
+    }
+  }, [created, invites, now, pendingRevoke]);
   function failed(error: unknown) {
     if (signal.aborted) return;
     setCreated(undefined);
@@ -148,6 +164,7 @@ function Invitations({ signal }: { signal: AbortSignal }) {
   }
 
   if (failure) return <div className={card}>
+    <h2 className={heading}>Invitations unavailable</h2>
     <RequestFailure path={path} action="invitations" failure={failure} onReload={refresh} />
   </div>;
   if (!invites) return <p role="status">Loading your invitations…</p>;
@@ -155,7 +172,10 @@ function Invitations({ signal }: { signal: AbortSignal }) {
   return (
     <>
       {created && now < Date.parse(created.expires) ? (
-        <InviteToken token={created.token} expires={created.expires} onClose={() => setCreated(undefined)} />
+        <InviteToken token={created.token} expires={created.expires} onClose={() => {
+          restoreFocus.current = true;
+          setCreated(undefined);
+        }} />
       ) : (
         <section className={card}>
           <h2 className={heading}>Invite your agent</h2>
@@ -166,7 +186,7 @@ function Invitations({ signal }: { signal: AbortSignal }) {
               onChange={event => setLabel(event.target.value)} />
           </label>
           <p>Destination <strong>My account</strong></p>
-          <button className={button} disabled={busy || !!pendingRevoke} onClick={() => void submit(create)}>
+          <button ref={createButton} className={button} disabled={busy || !!pendingRevoke} onClick={() => void submit(create)}>
             {busy ? 'Creating…' : 'Create invitation'}
           </button>
         </section>
@@ -188,6 +208,8 @@ function Invitations({ signal }: { signal: AbortSignal }) {
                     </div>
                     <span className={status === 'Open' ? 'font-medium text-green-800' : 'font-medium text-gray-600'}>{status}</span>
                   </div>
+                  {status === 'Open' && created?.id !== item.id &&
+                    <p>You can’t see this code again. If you didn’t copy it, revoke this invitation and create a new one.</p>}
                   {status === 'Open' && (pendingRevoke === item.id ? (
                     <div className="space-y-3">
                       <p>Revoke this invitation? Your agent won’t be able to use it.</p>
@@ -222,7 +244,7 @@ function InviteToken({ token, expires, onClose }: { token: string; expires: stri
   }
   return (
     <section className={card}>
-      <h2 className={heading}>Your invitation code</h2>
+      <h2 className={heading} tabIndex={-1} ref={focusHeading}>Your invitation code</h2>
       <p className="text-amber-900">Copy this code now. You can’t see it again after you close it or leave this page.</p>
       <p>Share it only with your agent. It expires {formatDate(expires)}.</p>
       <code className="block select-all rounded-lg bg-gray-100 p-3 text-gray-900" dir="ltr"

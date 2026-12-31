@@ -68,7 +68,7 @@ function review(value: unknown, claimId: string, buyerId: string) {
     const org = record(entry);
     return { id: id(org.id), name: text(org.name) };
   });
-  if (new Set(organizations.map(org => org.id)).size !== organizations.length) invalid();
+  if (organizations.length > 1) invalid();
   const listings = list(data.listings, entry => {
     const listing = record(entry);
     revision(listing.listing_revision);
@@ -94,7 +94,7 @@ function review(value: unknown, claimId: string, buyerId: string) {
     }),
     digest: text(data.review_digest),
     buyer: id(options.buyer_id),
-    organizations,
+    organization: organizations[0] ?? null,
   };
 }
 
@@ -177,13 +177,21 @@ async function request<T>(
   }
 }
 
+const claimCode = /^[A-Za-z0-9_-]{43}$/;
+// The backend decodes and re-encodes the 64-byte signature. Only two bits
+// of the final base64url character carry data.
+export const approvalCode = /^[A-Za-z0-9_-]{85}[AQgw]$/;
+
 export function getReview(claimId: string, ticket: string, signal: AbortSignal) {
-  if (!LISTING_UUID.test(claimId) || (ticket && !/^[a-zA-Z0-9_-]{43}$/.test(ticket))) throw 'unavailable';
+  if (!LISTING_UUID.test(claimId) || (ticket && !claimCode.test(ticket))) throw 'unavailable';
   return request('/claims/' + claimId, signal, (value, buyerId) => review(value, claimId, buyerId), undefined, ticket);
 }
 
-export function confirmReview(claimId: string, summary: Review, organization: string | null, ticket: string, signal: AbortSignal) {
-  if (!LISTING_UUID.test(claimId) || (organization && !summary.organizations.some(org => org.id === organization))) throw 'error';
+export function confirmReview(claimId: string, summary: Review, ticket: string, assertion: string, signal: AbortSignal) {
+  if (!LISTING_UUID.test(claimId) || (ticket ? !claimCode.test(ticket) || assertion : !approvalCode.test(assertion))) {
+    throw 'error';
+  }
+  const organization = summary.organization?.id ?? null;
   return request('/claims/' + claimId + '/confirm', signal, value => {
     const data = record(value);
     if (data.destination_buyer_id !== summary.buyer || data.destination_organization_id !== organization) invalid();
@@ -199,6 +207,7 @@ export function confirmReview(claimId: string, summary: Review, organization: st
     destination_organization_id: organization,
     confirm_untrusted_content: true,
     ticket: ticket || null,
+    ...(ticket ? {} : { assertion }),
   });
 }
 

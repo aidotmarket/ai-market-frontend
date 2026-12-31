@@ -1,5 +1,7 @@
 import type { NextConfig } from 'next';
 import { supportRecoveryRewrites } from './lib/support-private-policy';
+import { agentPagesEnabled } from './lib/agent-pages';
+import { LISTING_UUID } from './lib/listing-http-status';
 
 // Support recovery and mailbox pages supply their own CSP and bypass www redirects.
 const outsideSupportRecovery = '/:path((?!support/mailbox-account(?:/|$)|api/v1/support/(?:mailbox-confirm|email-visit)(?:/|$)).*)';
@@ -35,7 +37,12 @@ const nextConfig: NextConfig = {
       ] },
       ...['/confirm/:path*', '/checkout/h/:path*', '/agent-claims/:path*', '/dashboard/agents'].map(source => ({ source, headers: privateHeaders })),
       // Login and other auth pages can carry the private link in redirect.
-      { source: '/:path*', has: [{ type: 'query' as const, key: 'redirect', value: '.*(?:/checkout/h/|/confirm/|/agent-claims/|/dashboard/agents).*' }], headers: privateHeaders },
+      { source: '/:path*', has: [{ type: 'query' as const, key: 'redirect', value: '.*(?:/checkout/h/|/confirm/).*' }], headers: privateHeaders },
+      ...(agentPagesEnabled() ? [{
+        source: '/:path*',
+        has: [{ type: 'query' as const, key: 'redirect', value: `^(?:/dashboard/agents|/agent-claims/${LISTING_UUID.source.slice(1, -1)})$` }],
+        headers: privateHeaders,
+      }] : []),
       ...['/support/mailbox-account', '/api/v1/support/:path*'].map(source => ({ source, headers: [
         { key: 'Cache-Control', value: 'private, no-store' },
         { key: 'Referrer-Policy', value: 'no-referrer' },

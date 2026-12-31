@@ -1,6 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { NextRequest, type NextFetchEvent } from 'next/server';
-import { unstable_doesMiddlewareMatch } from 'next/experimental/testing/server';
+import { unstable_doesMiddlewareMatch, unstable_getResponseFromNextConfig } from 'next/experimental/testing/server';
+import nextConfig from '@/next.config';
 import { middleware, config } from '@/middleware';
 import * as agents from './agent-pages';
 import { validateRedirect } from './redirect';
@@ -9,6 +10,21 @@ const claim = '/agent-claims/11111111-1111-4111-8111-111111111111';
 afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
+});
+
+it.each([undefined, 'false', 'true'])('limits private redirect headers to exact agent routes with switch %s', async value => {
+  vi.stubEnv('NEXT_PUBLIC_PROVISIONAL_AGENTS_UI_ENABLED', value);
+  const targets = [claim, claim.toUpperCase().replace('/AGENT-CLAIMS/', '/agent-claims/'), '/dashboard/agents'];
+  const unrelated = ['/dashboard/agents-extra', '/dashboard/agents/extra', '/other/dashboard/agents',
+    claim + '?extra=1', claim + '#fragment', claim + '/extra', '/agent-claims/wrong', '/other' + claim];
+  for (const target of [...targets, ...unrelated, '/checkout/h/example', '/confirm/example']) {
+    const url = 'https://ai.market/login?redirect=' + encodeURIComponent(target);
+    const response = await unstable_getResponseFromNextConfig({ url, nextConfig });
+    const privateTarget = (value === 'true' && targets.includes(target)) || target.startsWith('/checkout/h/') || target.startsWith('/confirm/');
+    expect(response.headers.get('Cache-Control')).toBe(privateTarget ? 'no-store' : null);
+    expect(response.headers.get('Referrer-Policy')).toBe(privateTarget ? 'no-referrer' : 'strict-origin-when-cross-origin');
+  }
 });
 
 it('only enables the exact string true', () => {
