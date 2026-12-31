@@ -13,6 +13,7 @@ vi.mock('axios',async original=>{
     {create:(config:Parameters<typeof actual.create>[0])=>actual.create({...config,adapter:transport.adapter})})};
 });
 import { SupportPrivateBoundary } from './SupportPrivateBoundary';
+import * as agents from '@/lib/agent-pages';
 import { useAuthStore } from '@/store/auth';
 import { principal } from '@/tests/support-fixtures';
 import { profileRecovery, pendingProfileChanges } from '@/api/support';
@@ -39,6 +40,19 @@ it.each(['/support/mailbox-account', '/support/mailbox-account/', null])('never 
   expect(ports.history).not.toHaveBeenCalled(); expect(ports.list).not.toHaveBeenCalled(); expect(ports.count).not.toHaveBeenCalled();
   expect(recoveryRead).not.toHaveBeenCalled();expect(screen.queryByLabelText('Pending account changes')).toBeNull();
 });
+it.each(['/dashboard/agents', '/agent-claims/123'])('isolates private agent page %s from history and tracking', async path => {
+  ports.path = path;
+  vi.spyOn(agents, 'agentPagesEnabled').mockReturnValue(true);
+  render(<SupportPrivateBoundary><main>Private workspace</main></SupportPrivateBoundary>);
+  await act(async () => {});
+  expect(ports.hydrate).toHaveBeenCalledOnce();
+  expect(ports.history).not.toHaveBeenCalled();
+  expect(ports.list).not.toHaveBeenCalled();
+  expect(recoveryRead).not.toHaveBeenCalled();
+  expect(document.getElementById('allai-launcher')).toBeNull();
+  expect(document.querySelector('header')).toBeNull();
+});
+
 it.each([
   ['/dashboard', false],
   ['/support', true],

@@ -20,6 +20,7 @@ import { RespondSettingsDeparture, useRespondSetupReturn } from '@/components/on
 import { gatewayErrorCode } from '@/api/gatewayDelivery';
 import { listSellerGateways } from '@/api/sellerGateways';
 import { isSponsoredSlotsEnabled } from '@/lib/sponsoredSlots';
+import { agentPagesEnabled } from '@/lib/agent-pages';
 
 const isBuyerActivityRoute = (pathname: string) =>
   pathname === '/dashboard/orders' || pathname.startsWith('/dashboard/orders/') ||
@@ -39,6 +40,7 @@ const buyerAllowedRoutes = ['/dashboard', '/dashboard/inquiries', '/dashboard/or
 
 export default function DashboardLayout({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
+  if (pathname?.replace(/\/$/, '') === '/dashboard/agents' && !agentPagesEnabled()) notFound();
   if ((pathname === '/dashboard/promotions' || pathname === '/dashboard/promotions/') && !isSponsoredSlotsEnabled()) {
     notFound();
   }
@@ -50,6 +52,7 @@ function Dashboard({ children, pathname }: { children: React.ReactNode; pathname
   const router = useRouter();
   const { returnControl, notice, openSettings } = useRespondSetupReturn(pathname);
   const owner = user?.id;
+  const agents = pathname.replace(/\/$/, '') === '/dashboard/agents';
   const request = useRef(0);
   const [snapshot, setSnapshot] = useState<CapabilitySnapshot | null>(null);
 
@@ -57,7 +60,7 @@ function Dashboard({ children, pathname }: { children: React.ReactNode; pathname
     // Invalidate in-flight reads even when authentication is no longer usable.
     const version = ++request.current;
     retireRootSellerCrashAccess();
-    if (isLoading || !hydrated || !isAuthenticated || !owner || !token) {
+    if (agents || isLoading || !hydrated || !isAuthenticated || !owner || !token) {
       setSnapshot(null);
       return;
     }
@@ -102,7 +105,7 @@ function Dashboard({ children, pathname }: { children: React.ReactNode; pathname
       console.error('Failed to fetch dashboard capabilities', err);
       setSnapshot({ ...pending, phase: 'error' });
     }
-  }, [hydrated, isAuthenticated, isLoading, owner, token]);
+  }, [agents, hydrated, isAuthenticated, isLoading, owner, token]);
 
   useEffect(() => {
     void refreshCapabilities();
@@ -131,7 +134,7 @@ function Dashboard({ children, pathname }: { children: React.ReactNode; pathname
   const sellerWorkspaceAvailable = current?.workspace === true;
   const gatewaysAvailable = current?.gateways === true;
   // The licence-record endpoint authorizes the recorded buyer and seller.
-  const allowsSignedInUsers = /^\/dashboard\/sales\/[^/]+\/license-record\/?$/.test(pathname) ||
+  const allowsSignedInUsers = agents || /^\/dashboard\/sales\/[^/]+\/license-record\/?$/.test(pathname) ||
     buyerAllowedRoutes.some((p) => pathname === p || (p !== '/dashboard' && pathname.startsWith(`${p}/`)));
   const authenticated = !isLoading && hydrated && isAuthenticated && !!owner && !!token;
   const checkOwnerListings = authenticated && pathname === '/dashboard/seller-workspace' &&
@@ -170,11 +173,11 @@ function Dashboard({ children, pathname }: { children: React.ReactNode; pathname
   useEffect(() => {
     if (isLoading || !hydrated) return;
     if (!isAuthenticated) {
-      router.replace(`/login?redirect=${encodeURIComponent(pathname + (typeof window !== 'undefined' ? window.location.search : ''))}`);
+      router.replace(`/login?redirect=${encodeURIComponent(pathname + (!agents && typeof window !== 'undefined' ? window.location.search : ''))}`);
     } else if (owner && !allowsSignedInUsers && capabilitiesResolved && !isSeller && (!checkOwnerListings || ownerAccess === 'denied')) {
       router.replace(current?.sellerStatus === 'not_requested' ? '/dashboard' : '/dashboard/inquiries');
     }
-  }, [allowsSignedInUsers, capabilitiesResolved, checkOwnerListings, ownerAccess, current?.sellerStatus, hydrated, isAuthenticated, isLoading, isSeller, owner, pathname, router]);
+  }, [agents, allowsSignedInUsers, capabilitiesResolved, checkOwnerListings, ownerAccess, current?.sellerStatus, hydrated, isAuthenticated, isLoading, isSeller, owner, pathname, router]);
 
   if (ownerAccess === 'error') {
     return (
@@ -237,6 +240,7 @@ function Dashboard({ children, pathname }: { children: React.ReactNode; pathname
         { name: 'My Requests', href: '/dashboard/requests' },
         { name: 'Settings', href: '/dashboard/settings' },
       ]),
+    ...(agentPagesEnabled() ? [{ name: 'AI agents', href: '/dashboard/agents' }] : []),
     ...(isAdminEmail ? [{ name: 'Blog Admin', href: '/keystatic' }] : []),
   ];
 
@@ -291,7 +295,7 @@ function Dashboard({ children, pathname }: { children: React.ReactNode; pathname
             </div>
           </div>
         </main>
-        {!usesBuyerActivityContext && isSeller && <SellerSetupProgressBar />}
+        {!agents && !usesBuyerActivityContext && isSeller && <SellerSetupProgressBar />}
         {notice}
       </RespondSettingsDeparture.Provider>
     </div>

@@ -6,6 +6,7 @@ import { useContext, useEffect, useState, type ReactNode } from 'react';
 import type { User } from '@/types';
 import { sellerLicenseRecordPath } from '@/lib/licenseRecordRoutes';
 import DashboardLayout from './layout';
+import * as agents from '@/lib/agent-pages';
 import { useAuthStore } from '@/store/auth';
 import { advanceAuthSessionOwner } from '@/lib/auth-session-owner';
 import { reportSellerWorkspaceCrash, SellerWorkspaceCrashAccess } from '@/lib/seller-workspace-crash';
@@ -119,6 +120,25 @@ describe('DashboardLayout hydration guard', () => {
   afterEach(() => {
     cleanup();
     window.history.replaceState(null, '', '/');
+  });
+
+  it.each([false, true])('shows the agent link only when enabled (%s)', enabled => {
+    const gate = vi.spyOn(agents, 'agentPagesEnabled').mockReturnValue(enabled);
+    try {
+      navigation.pathname = '/dashboard';
+      useAuthStore.setState({ user, token: 'token', isAuthenticated: true, hydrated: true });
+      const tree = render(<DashboardLayout>dashboard child</DashboardLayout>);
+      expect(screen.queryByRole('link', { name: 'AI agents' })?.getAttribute('href')).toBe(enabled ? '/dashboard/agents' : undefined);
+      navigation.pathname = '/dashboard/agents';
+      if (enabled) {
+        tree.rerender(<DashboardLayout>agent child</DashboardLayout>);
+        expect(screen.getByText('agent child')).toBeTruthy();
+      } else {
+        expect(() => tree.rerender(<DashboardLayout>agent child</DashboardLayout>)).toThrow('notFound');
+      }
+    } finally {
+      gate.mockRestore();
+    }
   });
 
   it.each(['/dashboard/promotions', '/dashboard/promotions/'])('returns not found without reads for disabled %s', pathname => {
@@ -340,6 +360,7 @@ describe('DashboardLayout hydration guard', () => {
         ['My Requests', '/dashboard/requests'],
         ['Inquiries', '/dashboard/seller/inquiries'],
         ['Settings', '/dashboard/settings'],
+        ...(agents.agentPagesEnabled() ? [['AI agents', '/dashboard/agents']] : []),
       ]);
     });
   });
@@ -369,6 +390,7 @@ describe('DashboardLayout hydration guard', () => {
         ['My Requests', '/dashboard/requests'],
         ['Inquiries', '/dashboard/seller/inquiries'],
         ['Settings', '/dashboard/settings'],
+        ...(agents.agentPagesEnabled() ? [['AI agents', '/dashboard/agents']] : []),
       ]);
     });
     expect(screen.queryByRole('link', { name: 'Sales' })).toBeNull();
@@ -471,6 +493,7 @@ describe('DashboardLayout hydration guard', () => {
         ['Purchases', '/dashboard/orders'],
         ['My Requests', '/dashboard/requests'],
         ['Settings', '/dashboard/settings'],
+        ...(agents.agentPagesEnabled() ? [['AI agents', '/dashboard/agents']] : []),
       ]);
     });
     expect(sellerWorkspaceApi.getSellerWorkspaceCapabilities).not.toHaveBeenCalled();

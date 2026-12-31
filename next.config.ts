@@ -33,9 +33,9 @@ const nextConfig: NextConfig = {
         { key: 'Cache-Control', value: 'public, max-age=3600' },
         { key: 'Access-Control-Allow-Origin', value: '*' },
       ] },
-      ...['/confirm/:path*', '/checkout/h/:path*'].map(source => ({ source, headers: privateHeaders })),
+      ...['/confirm/:path*', '/checkout/h/:path*', '/agent-claims/:path*', '/dashboard/agents'].map(source => ({ source, headers: privateHeaders })),
       // Login and other auth pages can carry the private link in redirect.
-      { source: '/:path*', has: [{ type: 'query' as const, key: 'redirect', value: '.*(?:/checkout/h/|/confirm/).*' }], headers: privateHeaders },
+      { source: '/:path*', has: [{ type: 'query' as const, key: 'redirect', value: '.*(?:/checkout/h/|/confirm/|/agent-claims/|/dashboard/agents).*' }], headers: privateHeaders },
       ...['/support/mailbox-account', '/api/v1/support/:path*'].map(source => ({ source, headers: [
         { key: 'Cache-Control', value: 'private, no-store' },
         { key: 'Referrer-Policy', value: 'no-referrer' },

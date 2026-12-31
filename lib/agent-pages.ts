@@ -1,0 +1,7 @@
+export function agentPagesEnabled(value = process.env.NEXT_PUBLIC_PROVISIONAL_AGENTS_UI_ENABLED) {
+  return value === 'true';
+}
+
+export function isAgentPage(path: string | null) {
+  return !!path && /^\/(?:agent-claims\/[^/]+|dashboard\/agents)\/?$/.test(path);
+}

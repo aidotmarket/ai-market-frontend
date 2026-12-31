@@ -3,6 +3,7 @@
 import {DRAFT_SUPERSEDED_MESSAGE} from './listing-action-error';
 
 import {useEffect} from 'react';
+import {isAgentPage} from './agent-pages';
 import {useAuthStore} from '@/store/auth';
 import {customerRefusal} from '@/lib/customerMessages';
 import type {SourceContent} from '@/api/sellerListingSource';
@@ -91,7 +92,7 @@ export const HANDOFF_CAPTURED='vectoraiz-handoff-captured';
 declare global { interface Window { __vectoraizEntry?: {fragment:string;route:string}; } }
 export function clearHandoff(){++captureGeneration;try{sessionStorage.removeItem(STASH);}catch{/* Storage may be unavailable. */}}
 export function captureHandoff():Promise<void>{
-  if(typeof window==='undefined')return capturing;
+  if(typeof window==='undefined'||isAgentPage(window.location.pathname))return capturing;
   const entry=window.__vectoraizEntry;delete window.__vectoraizEntry;
   const fragment=entry?.fragment??window.location.hash;
   if(!/(?:^#|&)vz(?:=|&|$)/.test(fragment))return capturing;

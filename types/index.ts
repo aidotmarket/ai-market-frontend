@@ -11,6 +11,8 @@ export interface User {
   first_name: string | null;
   last_name: string | null;
   company_name: string | null;
+  /** Memberships supplied with the signed-in user, when available. */
+  organizations?: { id: string; name: string; current_user_role: string }[];
   conversation_locale?: string | null;
   role: UserRole;
   status: UserStatus;
