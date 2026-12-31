@@ -154,7 +154,7 @@ it('uses a code only in the review header and confirm body, once per explicit cl
   expect(screen.queryByRole('combobox')).toBeNull();
   expect(screen.queryByLabelText(approval)).toBeNull();
   expect(screen.queryByText('My account')).toBeNull();
-  expect(screen.getByRole('checkbox', { name: /attach this workspace to Research team/ })).toBeTruthy();
+  expect(screen.getByRole('checkbox', { name: /attach this workspace to Organization “Research team”/ })).toBeTruthy();
   const button = screen.getByRole('button', { name: 'Attach workspace' }) as HTMLButtonElement;
   expect(button.disabled).toBe(true);
   fireEvent.click(button);
@@ -162,7 +162,7 @@ it('uses a code only in the review header and confirm body, once per explicit cl
   fireEvent.click(screen.getByRole('checkbox'));
   act(() => { button.click(); button.click(); });
   await screen.findByText('Workspace attached');
-  expect(screen.getByText('Research team')).toBeTruthy();
+  expect(screen.getByText('Organization “Research team”')).toBeTruthy();
   expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Workspace attached' }));
   expect(fetch).toHaveBeenCalledTimes(3);
   checkPost(2, '/claims/' + id + '/confirm', {
@@ -177,7 +177,10 @@ it('uses a code only in the review header and confirm body, once per explicit cl
 
 it.each([
   { kind: 'personal grant', summary: review, destination: null, proof: { ticket: code } },
-  { kind: 'organization grant', summary: orgReview, destination: organization, proof: { ticket: code } },
+  { kind: 'organization grant', summary: {
+    ...orgReview,
+    destination_options: { buyer_id: user.id, organizations: [{ id: organization, name: 'My account' }] },
+  }, destination: organization, proof: { ticket: code } },
   { kind: 'online fallback', summary: onlineReview, destination: null, proof: { ticket: null, assertion } },
 ])('sends the exact Confirm body and handles success and refusal for $kind', async ({ summary, destination, proof }) => {
   for (const refused of [false, true]) {
@@ -193,7 +196,8 @@ it.each([
     }
     await screen.findByText(review.label);
     expect(screen.queryByRole('combobox')).toBeNull();
-    const name = destination ? 'Research team' : 'My account';
+    const name = destination ? 'Organization “My account”' : 'My account';
+    expect(screen.getAllByText(name)).toHaveLength(2);
     expect(screen.getByRole('checkbox', { name: new RegExp('attach this workspace to ' + name) })).toBeTruthy();
     confirm();
     await screen.findByRole('heading', { name: refused ? 'Attachment could not be confirmed' : 'Workspace attached' });
@@ -207,7 +211,10 @@ it.each([
       const message = screen.getByRole('alert').textContent;
       expect(message).toContain('Nothing was attached');
       if (proof.ticket) expect(message).not.toContain('approval code');
-      else expect(message).toContain('The approval code may be wrong or may have expired. Ask your agent for a new review link.');
+      else {
+        expect(message).toContain('The approval code may be wrong or may have expired. Ask your agent for a new review link.');
+        expect(screen.queryByLabelText('I have a claim code')).toBeNull();
+      }
     } else {
       expect(screen.getByText(name)).toBeTruthy();
     }
@@ -232,32 +239,32 @@ it('requires a canonical 64-byte approval code and keeps it out of URLs, logs an
   for (const value of ['', assertion.slice(1), assertion + '=', '+' + assertion.slice(1), assertion.slice(0, -1) + 'B']) {
     enter(approval, value);
     expect(attach.disabled).toBe(true);
+    if (value) expect(screen.getByRole('alert').textContent).toContain('approval code has the wrong format');
     fireEvent.click(attach);
   }
   expect(fetch).toHaveBeenCalledOnce();
-  enter(approval, assertion);
+  enter(approval, '  ' + assertion + ' ');
   expect(attach.disabled).toBe(false);
+  expect(screen.queryByRole('alert')).toBeNull();
   click('Attach workspace');
   await screen.findByText('Workspace attached');
+  expect(JSON.parse(fetch.mock.calls[1][1].body).assertion).toBe(assertion);
   expect(window.location.href).not.toContain(assertion);
   expect(fetch.mock.calls.every(([url]) => !url.includes(assertion))).toBe(true);
   expect(JSON.stringify(storage.mock.calls)).not.toContain(assertion);
   for (const log of logs) expect(JSON.stringify(log.mock.calls)).not.toContain(assertion);
 });
 
-it('clears the approval code and blocks Attach at the review deadline', async () => {
-  vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
-  vi.setSystemTime(new Date(onlineReview.expires_at).getTime() - 1000);
+it('shows the deadline and lets the server decide when the buyer’s clock runs fast', async () => {
+  vi.setSystemTime(new Date(onlineReview.expires_at).getTime() + 300_000);
   respond(onlineReview);
-  await act(async () => { claim(); });
-  enter(approval, assertion);
-  fireEvent.click(screen.getByRole('checkbox'));
-  const attach = screen.getByRole('button', { name: 'Attach workspace' }) as HTMLButtonElement;
-  expect(attach.disabled).toBe(false);
-  act(() => vi.advanceTimersByTime(1000));
-  expect(attach.disabled).toBe(true);
-  expect(screen.queryByLabelText(approval)).toBeNull();
-  expect(fetch).toHaveBeenCalledOnce();
+  respond({ detail: { code: 'claim_unavailable' } }, 404);
+  claim();
+  await screen.findByLabelText(approval);
+  expect(screen.getByText(/review ends at/).textContent).toContain('2099');
+  confirm();
+  expect((await screen.findByRole('alert')).textContent).toContain('may have expired');
+  expect(fetch).toHaveBeenCalledTimes(2);
 });
 
 it.each(['confirm', 'undo'])('explains a %s blocked before sending', async action => {
@@ -303,6 +310,22 @@ it('keeps the workspace link after an uncertain confirm and an unavailable reloa
   expect(screen.getByText(/The workspace may already be attached/)).toBeTruthy();
   expect(screen.getByRole('link', { name: 'Attached agent workspaces' }).getAttribute('href')).toBe('/dashboard/agents');
   expect(fetch.mock.calls.map(([, options]) => options.method)).toEqual(['GET', 'POST', 'GET']);
+});
+
+it('clears the uncertain attachment note after a successful reload and a later refusal', async () => {
+  respond(onlineReview);
+  fetch.mockRejectedValueOnce(new Error('Lost reply'));
+  respond(onlineReview);
+  respond({ detail: { code: 'claim_unavailable' } }, 404);
+  claim();
+  await screen.findByLabelText(approval);
+  confirm();
+  await screen.findByText(/The workspace may already be attached/);
+  click('Load review again');
+  await screen.findByLabelText(approval);
+  confirm();
+  expect((await screen.findByRole('alert')).textContent).toContain('Nothing was attached');
+  expect(screen.queryByText(/The workspace may already be attached/)).toBeNull();
 });
 
 it('renders only the unpaid review and keeps untrusted strings inert and bounded', async () => {
@@ -373,7 +396,7 @@ it('replaces a stale review and requires fresh consent', async () => {
   await screen.findByText(review.label);
   confirm();
   await screen.findByText(/Nothing was attached. The review may have changed or ended/);
-  expect(screen.getByLabelText('I have a claim code')).toBeTruthy();
+  expect(screen.queryByLabelText('I have a claim code')).toBeNull();
   click('Load review again');
   await screen.findByText('Updated research');
   expect((screen.getByRole('checkbox') as HTMLInputElement).checked).toBe(false);

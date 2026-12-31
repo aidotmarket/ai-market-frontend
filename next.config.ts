@@ -6,6 +6,9 @@ import { LISTING_UUID } from './lib/listing-http-status';
 // Support recovery and mailbox pages supply their own CSP and bypass www redirects.
 const outsideSupportRecovery = '/:path((?!support/mailbox-account(?:/|$)|api/v1/support/(?:mailbox-confirm|email-visit)(?:/|$)).*)';
 
+// Next matches query values without the UUID regex's case-insensitive flag.
+const claimUuid = LISTING_UUID.source.slice(1, -1).replaceAll('a-f', 'a-fA-F');
+
 const nextConfig: NextConfig = {
   // Next substitutes a build-time literal, independent of runtime metadata.
   env: {
@@ -40,7 +43,7 @@ const nextConfig: NextConfig = {
       { source: '/:path*', has: [{ type: 'query' as const, key: 'redirect', value: '.*(?:/checkout/h/|/confirm/).*' }], headers: privateHeaders },
       ...(agentPagesEnabled() ? [{
         source: '/:path*',
-        has: [{ type: 'query' as const, key: 'redirect', value: `^(?:/dashboard/agents|/agent-claims/${LISTING_UUID.source.slice(1, -1)})$` }],
+        has: [{ type: 'query' as const, key: 'redirect', value: `^(?:/dashboard/agents|/agent-claims/${claimUuid})$` }],
         headers: privateHeaders,
       }] : []),
       ...['/support/mailbox-account', '/api/v1/support/:path*'].map(source => ({ source, headers: [

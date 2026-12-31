@@ -4,7 +4,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { approvalCode, confirmReview, getReview, reverseAttachment, type Failure, type Review } from '@/api/provisional';
 import {
   AgentSession, RequestFailure, UndoAttachment, WorkspaceLink, button, card, field, focusHeading, formatDate, heading, plain,
-  useClock, useSubmit,
+  useSubmit,
 } from '@/components/agents/AgentSession';
 import { LISTING_UUID } from '@/lib/listing-http-status';
 
@@ -39,7 +39,9 @@ function Claim({ claimId, path, signal }: { claimId: string; path: string; signa
     setTicket(code);
     try {
       const summary = await getReview(claimId, code, signal);
-      if (!signal.aborted) setView({ kind: 'review', summary });
+      if (signal.aborted) return;
+      setMayBeAttached(false);
+      setView({ kind: 'review', summary });
     } catch (failure) {
       if (signal.aborted) return;
       if (failure === 'unavailable') setTicket('');
@@ -81,16 +83,20 @@ function Claim({ claimId, path, signal }: { claimId: string; path: string; signa
 
   switch (view.kind) {
     case 'loading': return <p role="status">Loading your review…</p>;
-    case 'failed': return <div className={card}>
-      <h1 className={heading}>{view.action === 'confirm' ? 'Attachment could not be confirmed'
-        : view.action === 'undo' ? 'Undo could not be confirmed'
-        : view.failure === 'unavailable' ? 'This review is unavailable' : 'Review could not be loaded'}</h1>
-      <RequestFailure path={path} action={view.action} failure={view.failure}
-        approval={view.action === 'confirm' && !ticket} mayBeAttached={mayBeAttached}
-        onReload={view.action !== 'undo' && (view.action === 'confirm' || view.failure !== 'unavailable')
-          ? () => void load(ticket) : undefined} />
-      {view.failure === 'unavailable' && view.action !== 'undo' && <ClaimCode onCheck={code => void load(code)} />}
-    </div>;
+    case 'failed': {
+      const approval = view.action === 'confirm' && !ticket;
+      return <div className={card}>
+        <h1 className={heading}>{view.action === 'confirm' ? 'Attachment could not be confirmed'
+          : view.action === 'undo' ? 'Undo could not be confirmed'
+          : view.failure === 'unavailable' ? 'This review is unavailable' : 'Review could not be loaded'}</h1>
+        <RequestFailure path={path} action={view.action} failure={view.failure}
+          approval={approval} mayBeAttached={mayBeAttached}
+          onReload={view.action !== 'undo' && (view.action === 'confirm' || view.failure !== 'unavailable')
+            ? () => void load(ticket) : undefined} />
+        {view.failure === 'unavailable' && view.action !== 'undo' && !approval &&
+          <ClaimCode onCheck={code => void load(code)} />}
+      </div>;
+    }
     case 'review': return <Summary summary={view.summary} busy={busy} needsApproval={!ticket}
       onAttach={assertion => void submit(() => attach(view.summary, assertion))} />;
     case 'attached': return <Attached receipt={view.receipt} busy={busy}
@@ -135,7 +141,9 @@ function Listing({ listing }: { listing: Review['listings'][number] }) {
 }
 
 function destinationName(summary: Review) {
-  return summary.organization ? plain(summary.organization.name, 'Organization') : 'My account';
+  if (!summary.organization) return 'My account';
+  const name = plain(summary.organization.name, '');
+  return name ? `Organization “${name}”` : 'Organization';
 }
 
 const approvalDeadline = new Intl.DateTimeFormat('en', { dateStyle: 'medium', timeStyle: 'medium' });
@@ -172,44 +180,40 @@ function Summary({ summary, busy, needsApproval, onAttach }: {
           </ul> : <p>No sellers to show.</p>}
         </div>
       </section>
-      <AttachForm destination={destinationName(summary)} deadline={needsApproval ? summary.expires : null}
+      <AttachForm destination={destinationName(summary)} needsApproval={needsApproval}
         end={end} busy={busy} onAttach={onAttach} />
     </>
   );
 }
 
-function AttachForm({ destination, deadline, end, busy, onAttach }: {
-  destination: string; deadline: string | null; end: string; busy: boolean; onAttach: (assertion: string) => void;
+function AttachForm({ destination, needsApproval, end, busy, onAttach }: {
+  destination: string; needsApproval: boolean; end: string; busy: boolean; onAttach: (assertion: string) => void;
 }) {
   const [assertion, setAssertion] = useState('');
   const [accepted, setAccepted] = useState(false);
-  const now = useClock(!!deadline);
-  const expired = deadline !== null && now >= Date.parse(deadline);
-  useEffect(() => {
-    if (expired) setAssertion('');
-  }, [expired]);
-  const valid = !deadline || (!expired && approvalCode.test(assertion));
+  const code = assertion.trim();
+  const valid = !needsApproval || approvalCode.test(code);
   return (
     <section className={card}>
       <h2 className={heading}>Attach this workspace</h2>
       <p>Only unpaid research history will be imported. Payment details are not shown here.</p>
       <p>Destination <strong><bdi>{destination}</bdi></strong></p>
-      {deadline && (expired ? <p role="alert">This review has ended. Ask your agent for a new review link.</p> : <>
+      {needsApproval && <>
         <label className="block font-medium">
           Approval code from your agent
           <CodeInput value={assertion} onChange={setAssertion} disabled={busy} required />
         </label>
         <p>Ask your agent for this code. It’s valid only until the review ends at {end}.</p>
-      </>)}
+        {assertion && !valid && <p role="alert">Attach is disabled because the approval code has the wrong format.
+          Copy all 86 characters from your agent, including any hyphens or underscores.</p>}
+      </>}
       <label className="flex items-start gap-3">
         <input type="checkbox" className="mt-1 size-5 shrink-0 accent-[#3F51B5]" checked={accepted}
           disabled={busy} onChange={event => setAccepted(event.target.checked)} />
         <span>I agree to attach this workspace to <strong><bdi>{destination}</bdi></strong>. I understand this content
           comes from an unverified AI agent and may be wrong or try to mislead you.</span>
       </label>
-      <button className={button} disabled={!accepted || !valid || busy} onClick={() => {
-        if (!deadline || Date.now() < Date.parse(deadline)) onAttach(assertion);
-      }}>
+      <button className={button} disabled={!accepted || !valid || busy} onClick={() => onAttach(code)}>
         {busy ? 'Attaching…' : 'Attach workspace'}
       </button>
     </section>

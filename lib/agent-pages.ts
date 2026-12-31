@@ -1,4 +1,6 @@
-export function agentPagesEnabled(value = process.env.NEXT_PUBLIC_PROVISIONAL_AGENTS_UI_ENABLED) {
+export function agentPagesEnabled(
+  value = typeof process === 'undefined' ? undefined : process.env.NEXT_PUBLIC_PROVISIONAL_AGENTS_UI_ENABLED,
+) {
   return value === 'true';
 }
 
