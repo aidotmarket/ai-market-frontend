@@ -1,10 +1,11 @@
 'use client';
 
+import Link from 'next/link';
 import { useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { authSessionOwner, installAuthSessionOwnerSignals, subscribeAuthSessionOwner } from '@/lib/auth-session-owner';
 import { useSessionGeneration } from '@/hooks/useSessionGeneration';
 import { useAuthStore } from '@/store/auth';
-import type { User } from '@/types';
+import type { Failure } from '@/api/provisional';
 
 export const card = 'space-y-4 rounded-xl border border-gray-200 bg-white p-5 sm:p-6';
 export const button = 'inline-flex min-h-11 items-center justify-center rounded-lg bg-[#3F51B5] px-4 py-2 text-sm font-semibold text-white hover:bg-[#3545a0] disabled:opacity-50';
@@ -44,13 +45,15 @@ export function Destination({ organizations, selected, onChange, disabled }: {
   );
 }
 
-export function SignInAgain({ path, verification = false }: { path: string; verification?: boolean }) {
+export function SignInAgain({ path, verification = false, children }: {
+  path: string; verification?: boolean; children?: ReactNode;
+}) {
   const [busy, setBusy] = useState(false);
   return (
-    <div className={card}>
-      <p role="alert">{verification
+    <div className="space-y-3">
+      <p role="alert">{children ?? (verification
         ? 'Check your inbox and open the email verification link we sent you. Once you’ve verified your email, sign in again.'
-        : 'Please sign in again to continue. Signing in again clears this page’s confirmation.'}</p>
+        : 'Please sign in again to continue. Signing in again clears this page’s confirmation.')}</p>
       <button className={button} disabled={busy} onClick={() => {
         setBusy(true);
         void useAuthStore.getState().logout().catch(() => {}).finally(() => {
@@ -61,9 +64,67 @@ export function SignInAgain({ path, verification = false }: { path: string; veri
   );
 }
 
+export function WorkspaceLink() {
+  return <Link prefetch={false} className="text-[#3F51B5] underline" href="/dashboard/agents">Attached agent workspaces</Link>;
+}
+
+export function RequestFailure({ failure, path, action, onReload }: {
+  failure: Failure;
+  path: string;
+  action: 'review' | 'confirm' | 'undo' | 'attachments' | 'invitations';
+  onReload?: () => void;
+}) {
+  const workspace = action === 'confirm' || action === 'undo';
+  const refused = failure !== 'unknown' && failure !== 'error';
+  const message = {
+    unavailable: 'For your security, you must have signed in within the last 15 minutes with the right account.',
+    'sign-in': 'Please sign in again to continue.',
+    'rate-limited': 'Too many attempts, try again later.',
+    offline: 'This service is not available right now.',
+    unknown: 'We couldn’t tell whether your request went through.',
+    error: 'We couldn’t load your ' + action + '. Please try again.',
+  }[failure];
+  const text = <>
+    {action === 'confirm' && refused && 'Nothing was attached. The review may have changed or ended. '}
+    {message}
+    {action === 'undo' && (failure === 'unavailable' || failure === 'sign-in') &&
+      ' After signing in again, you can find the workspace on your dashboard.'}
+  </>;
+  return (
+    <div className="space-y-3">
+      {failure === 'sign-in' || failure === 'unavailable'
+        ? <SignInAgain path={path}>{text}</SignInAgain>
+        : <p role="alert">{text}</p>}
+      {workspace && <p>Check <WorkspaceLink /> before taking another action.</p>}
+      {failure === 'unknown' && !workspace && <p>Reload the list to check before taking another action.</p>}
+      {onReload && failure !== 'sign-in' && <button className={secondary} onClick={onReload}>
+        {action === 'review' || action === 'confirm' ? 'Load review again' : 'Reload ' + action}
+      </button>}
+    </div>
+  );
+}
+
+export function UndoAttachment({ until, busy, onUndo }: { until: string; busy: boolean; onUndo: () => void }) {
+  const now = useClock();
+  const [confirm, setConfirm] = useState(false);
+  if (now >= Date.parse(until)) return <p>The time to undo this attachment has passed.</p>;
+  return (
+    <div className="space-y-3 border-t border-gray-200 pt-4">
+      <p>You can undo this attachment until {formatDate(until)}.</p>
+      {confirm ? <>
+        <p>Remove the workspace from this account? The agent’s earlier access will stay closed.</p>
+        <div className="flex flex-wrap gap-3">
+          <button className={button} disabled={busy} onClick={onUndo}>{busy ? 'Removing…' : 'Confirm undo'}</button>
+          <button className={secondary} disabled={busy} onClick={() => setConfirm(false)}>Cancel</button>
+        </div>
+      </> : <button className={secondary} disabled={busy} onClick={() => setConfirm(true)}>Undo attachment</button>}
+    </div>
+  );
+}
+
 type SessionProps = {
   path: string;
-  children: (signal: AbortSignal, user: User) => ReactNode;
+  children: (signal: AbortSignal) => ReactNode;
 };
 
 // A visit owns the entire subtree, including secrets and in-flight work.
@@ -78,12 +139,12 @@ export function AgentSession({ path, children }: SessionProps) {
     return <a className={button} href={'/login?redirect=' + encodeURIComponent(path)}>Sign in to continue</a>;
   }
   if (!user.email_verified_at) {
-    return <SignInAgain path={path} verification />;
+    return <div className={card}><SignInAgain path={path} verification /></div>;
   }
-  return <Visit key={path + ':' + user.id + ':' + generation + ':' + owner} user={user}>{children}</Visit>;
+  return <Visit key={path + ':' + user.id + ':' + generation + ':' + owner}>{children}</Visit>;
 }
 
-function Visit({ user, children }: Pick<SessionProps, 'children'> & { user: User }) {
+function Visit({ children }: Pick<SessionProps, 'children'>) {
   const [controller, setController] = useState<AbortController>();
   useLayoutEffect(() => {
     const visit = new AbortController();
@@ -98,7 +159,7 @@ function Visit({ user, children }: Pick<SessionProps, 'children'> & { user: User
       window.removeEventListener('pagehide', hide);
     };
   }, []);
-  return controller ? children(controller.signal, user) : null;
+  return controller ? children(controller.signal) : null;
 }
 
 // A synchronous lock also covers two clicks before React commits disabled controls.

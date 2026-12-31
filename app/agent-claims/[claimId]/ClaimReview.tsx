@@ -1,17 +1,18 @@
 'use client';
 
 import { useCallback, useEffect, useState } from 'react';
-import { confirmReview, getReview, reverseAttachment, type Review } from '@/api/provisional';
+import { confirmReview, getReview, reverseAttachment, type Failure, type Review } from '@/api/provisional';
 import {
-  AgentSession, Destination, SignInAgain, button, card, field, formatDate, heading, plain,
-  secondary, useClock, useSubmit,
+  AgentSession, Destination, RequestFailure, UndoAttachment, WorkspaceLink, button, card, field, formatDate, heading, plain,
+  useSubmit,
 } from '@/components/agents/AgentSession';
 import { LISTING_UUID } from '@/lib/listing-http-status';
 
 type Receipt = { id: string; until: string; destination: string };
 type View =
-  | { kind: 'loading' | 'unavailable' | 'error' | 'sign-in' | 'unknown' | 'reversed' }
-  | { kind: 'review'; summary: Review; changed: boolean }
+  | { kind: 'loading' | 'reversed' }
+  | { kind: 'failed'; failure: Failure; action: 'review' | 'confirm' | 'undo' }
+  | { kind: 'review'; summary: Review }
   | { kind: 'attached'; receipt: Receipt };
 
 export default function ClaimReview({ claimId }: { claimId: string }) {
@@ -30,24 +31,18 @@ export default function ClaimReview({ claimId }: { claimId: string }) {
 function Claim({ claimId, path, signal }: { claimId: string; path: string; signal: AbortSignal }) {
   const [view, setView] = useState<View>({ kind: 'loading' });
   const [ticket, setTicket] = useState('');
-  const [revision, setRevision] = useState(0);
   const { busy, submit } = useSubmit(signal);
 
-  const load = useCallback(async (code: string, changed = false) => {
-    setRevision(previous => previous + 1);
+  const load = useCallback(async (code: string) => {
     setView({ kind: 'loading' });
     setTicket(code);
     try {
       const summary = await getReview(claimId, code, signal);
-      if (!signal.aborted) setView({ kind: 'review', summary, changed });
+      if (!signal.aborted) setView({ kind: 'review', summary });
     } catch (failure) {
       if (signal.aborted) return;
-      if (failure === 'unavailable') {
-        setTicket('');
-        setView({ kind: 'unavailable' });
-      } else {
-        setView({ kind: failure === 'sign-in' || failure === 'recent' ? 'sign-in' : 'error' });
-      }
+      if (failure === 'unavailable') setTicket('');
+      setView({ kind: 'failed', failure: failure as Failure, action: 'review' });
     }
   }, [claimId, signal]);
 
@@ -67,10 +62,7 @@ function Claim({ claimId, path, signal }: { claimId: string; path: string; signa
       setView({ kind: 'attached', receipt: { ...result, destination: org ? plain(org.name, 'Organization') : 'My account' } });
     } catch (failure) {
       if (signal.aborted) return;
-      if (failure === 'changed') return load(ticket, true);
-      if (failure === 'unavailable') setTicket('');
-      if (failure === 'recent' || failure === 'sign-in') setView({ kind: 'sign-in' });
-      else setView({ kind: failure === 'unavailable' ? 'unavailable' : 'unknown' });
+      setView({ kind: 'failed', failure: failure as Failure, action: 'confirm' });
     }
   }
 
@@ -81,15 +73,20 @@ function Claim({ claimId, path, signal }: { claimId: string; path: string; signa
       if (!signal.aborted) setView({ kind: 'reversed' });
     } catch (failure) {
       if (signal.aborted) return;
-      setView({ kind: failure === 'recent' || failure === 'sign-in' ? 'sign-in' : 'unknown' });
+      setView({ kind: 'failed', failure: failure as Failure, action: 'undo' });
     }
   }
 
   switch (view.kind) {
     case 'loading': return <p role="status">Loading your review…</p>;
-    case 'sign-in': return <SignInAgain path={path} />;
-    case 'unavailable': return <ClaimCode onCheck={code => void load(code)} />;
-    case 'review': return <Summary key={revision} summary={view.summary} changed={view.changed} busy={busy}
+    case 'failed': return <div className={card}>
+      {view.failure === 'unavailable' && view.action === 'review' && <h1 className={heading}>This review is unavailable</h1>}
+      <RequestFailure path={path} action={view.action} failure={view.failure}
+        onReload={view.action !== 'undo' && (view.action === 'confirm' || view.failure !== 'unavailable')
+          ? () => void load(ticket) : undefined} />
+      {view.failure === 'unavailable' && view.action !== 'undo' && <ClaimCode onCheck={code => void load(code)} />}
+    </div>;
+    case 'review': return <Summary summary={view.summary} busy={busy}
       onAttach={org => void submit(() => attach(view.summary, org))} />;
     case 'attached': return <Attached receipt={view.receipt} busy={busy}
       onUndo={() => void submit(() => undo(view.receipt))} />;
@@ -97,22 +94,14 @@ function Claim({ claimId, path, signal }: { claimId: string; path: string; signa
       <h1 className={heading}>Workspace removed</h1>
       <p>The workspace is no longer attached. The agent’s earlier access stays closed.</p>
     </div>;
-    default: return <div className={card}>
-      <p role="alert">{view.kind === 'unknown'
-        ? 'We couldn’t tell whether your request went through. Load the review again to check before taking another action.'
-        : 'We couldn’t load the review. Please try again.'}</p>
-      <button className={button} disabled={busy} onClick={() => void load(ticket)}>Load review again</button>
-    </div>;
   }
 }
 
 function ClaimCode({ onCheck }: { onCheck: (code: string) => void }) {
   const [code, setCode] = useState('');
-  const valid = /^[!-~]+$/.test(code.trim());
+  const valid = /^[A-Za-z0-9_-]{43}$/.test(code.trim());
   return (
-    <div className={card}>
-      <h1 className={heading}>This review is unavailable</h1>
-      <p>Check that you’re signed in to the right account. If you have a claim code, enter it below.</p>
+    <div className="space-y-3">
       <label className="block font-medium">
         I have a claim code
         <input className={field} type="password" autoComplete="off" spellCheck={false} value={code}
@@ -126,23 +115,23 @@ function ClaimCode({ onCheck }: { onCheck: (code: string) => void }) {
 
 function Listing({ listing }: { listing: Review['listings'][number] }) {
   const slug = listing.slug;
+  if (!slug && !listing.title) return <bdi>Saved listing</bdi>;
   const ref = slug && /^[a-z0-9][a-z0-9-]{0,199}$/i.test(slug) ? slug : LISTING_UUID.test(listing.id) ? listing.id : null;
   const title = plain(listing.title, 'Saved listing');
   return <bdi>{ref ? <a className="text-[#3F51B5] underline" href={'/listings/' + ref} rel="noreferrer">{title}</a> : title}</bdi>;
 }
 
-function Summary({ summary, changed, busy, onAttach }: {
-  summary: Review; changed: boolean; busy: boolean; onAttach: (organization: string) => void;
+function Summary({ summary, busy, onAttach }: {
+  summary: Review; busy: boolean; onAttach: (organization: string) => void;
 }) {
   const [organization, setOrganization] = useState('');
   const [accepted, setAccepted] = useState(false);
   return (
     <>
       <h1 className="text-2xl font-bold text-gray-900">Review a research workspace</h1>
-      {changed && <p role="alert">This review has changed. Please read it again and confirm the new details.</p>}
       <aside className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-amber-950">
         <h2 className="font-semibold">Unverified AI agent content</h2>
-        <p>This information may be wrong or hostile. Check it carefully before attaching the workspace.</p>
+        <p>This information may be wrong or try to mislead you. Check it carefully before attaching the workspace.</p>
       </aside>
       <section className={card}>
         <h2 className={heading}><bdi>{plain(summary.label, 'Research workspace')}</bdi></h2>
@@ -173,7 +162,7 @@ function Summary({ summary, changed, busy, onAttach }: {
         <label className="flex items-start gap-3">
           <input type="checkbox" className="mt-1 size-5 shrink-0 accent-[#3F51B5]" checked={accepted}
             disabled={busy} onChange={event => setAccepted(event.target.checked)} />
-          I understand this content comes from an unverified AI agent and may be wrong or hostile.
+          I understand this content comes from an unverified AI agent and may be wrong or try to mislead you.
         </label>
         <button className={button} disabled={!accepted || busy} onClick={() => onAttach(organization)}>
           {busy ? 'Attaching…' : 'Attach workspace'}
@@ -184,26 +173,14 @@ function Summary({ summary, changed, busy, onAttach }: {
 }
 
 function Attached({ receipt, busy, onUndo }: { receipt: Receipt; busy: boolean; onUndo: () => void }) {
-  const now = useClock();
-  const [confirm, setConfirm] = useState(false);
   return (
     <section className={card}>
       <h1 className={heading}>Workspace attached</h1>
       <p>Attached to <strong><bdi>{receipt.destination}</bdi></strong>.</p>
       <p>The agent’s earlier access has ended. It needs your permission to access the workspace again.</p>
-      <p className="text-amber-900">Content from an unverified AI agent may be wrong or hostile.</p>
-      {now >= Date.parse(receipt.until) ? <p>The time to undo this attachment has passed.</p> : (
-        <div className="space-y-3 border-t border-gray-200 pt-4">
-          <p>You can undo this attachment until {formatDate(receipt.until)}.</p>
-          {confirm ? <>
-            <p>Remove the workspace from this account? The agent’s earlier access will stay closed.</p>
-            <div className="flex flex-wrap gap-3">
-              <button className={button} disabled={busy} onClick={onUndo}>{busy ? 'Removing…' : 'Confirm undo'}</button>
-              <button className={secondary} disabled={busy} onClick={() => setConfirm(false)}>Cancel</button>
-            </div>
-          </> : <button className={secondary} onClick={() => setConfirm(true)}>Undo attachment</button>}
-        </div>
-      )}
+      <p className="text-amber-900">Content from an unverified AI agent may be wrong or try to mislead you.</p>
+      <p>Find this workspace in <WorkspaceLink /> after signing in again.</p>
+      <UndoAttachment until={receipt.until} busy={busy} onUndo={onUndo} />
     </section>
   );
 }
