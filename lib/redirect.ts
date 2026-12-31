@@ -4,7 +4,15 @@ import { LISTING_UUID } from './listing-http-status';
 import { agentPagesEnabled } from './agent-pages';
 
 export const AIM_DATA_CONTINUATION = /^\/oauth\/authorize\?request=([A-Za-z0-9_-]{43})(?![\s\S])/;
-export const CONNECTOR_CONTINUATION = /^\/oauth\/connect\?request=([A-Za-z0-9_-]{43})(?![\s\S])/;
+export const CONNECTOR_REQUEST_ID = /^[A-Za-z0-9_-]{43}(?![\s\S])/;
+export const CONNECTOR_CONTINUATION = /^\/oauth\/connect\?request=([A-Za-z0-9_-]{43})(?:&provisional_guest=1)?(?![\s\S])/;
+export const connectorRequestPath = (request: string) => `/oauth/connect?request=${request}`;
+
+export function connectorReturnPath(path: string | null | undefined) {
+  const request = CONNECTOR_CONTINUATION.exec(path ?? '')?.[1];
+  return request ? connectorRequestPath(request) : null;
+}
+
 export const PENDING_ACTION_CONTINUATION = /^\/confirm\/([a-fA-F0-9]{8}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12})\?t=([A-Za-z0-9_-]{42}[AEIMQUYcgkosw048])(?![\s\S])/;
 
 const ALLOWED_PREFIXES = ['/listings', '/dashboard', '/checkout', '/requests'];
@@ -31,7 +39,8 @@ export function validateRedirect(
   if (!redirect || typeof redirect !== 'string') return fallback;
 
   if (AIM_DATA_CONTINUATION.test(redirect)) return redirect;
-  if (CONNECTOR_CONTINUATION.test(redirect)) return redirect;
+  const connector = connectorReturnPath(redirect);
+  if (connector) return connector;
   if (PENDING_ACTION_CONTINUATION.test(redirect)) return redirect;
   // A single-encoded `/requests/new#q=<component>` draft prefill is already
   // strictly validated (fixed path, one URI component, byte cap). Return it

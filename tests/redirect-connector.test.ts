@@ -5,6 +5,7 @@ import { clearConnectorContinuation, connectorRequestPath, initiateConnectorCont
 import { validateConnectorContinueUrl } from '@/api/connector-oauth';
 
 const path = connectorRequestPath('a'.repeat(43));
+const guest = path + '&provisional_guest=1';
 beforeEach(() => { sessionStorage.clear(); localStorage.clear(); });
 
 it.each([path, connectorRequestPath('_'.repeat(43)), connectorRequestPath('-'.repeat(43))])('accepts only an exact connector path %s', (value) => {
@@ -12,13 +13,37 @@ it.each([path, connectorRequestPath('_'.repeat(43)), connectorRequestPath('-'.re
   expect(validateRedirect(value)).toBe(value);
 });
 
+it('keeps only the request ID across validation, storage and sign-in', () => {
+  expect(CONNECTOR_CONTINUATION.exec(guest)?.[1]).toBe('a'.repeat(43));
+  expect(validateRedirect(guest)).toBe(path);
+  setConnectorStatus(true);
+  expect(saveConnectorContinuation(guest)).toBe(true);
+  expect(readConnectorContinuation()?.request).toBe('a'.repeat(43));
+  expect(initiateConnectorContinuation(guest)).toBe(true);
+  expect(resumeAuthContinuation(guest)).toBe(path);
+  expect(resumeAuthContinuation()).toBe(path);
+  expect(resumeAuthContinuation(guest.replace('a'.repeat(43), 'b'.repeat(43)))).toBe('/listings');
+  localStorage.setItem('connector_authorization_request', JSON.stringify({
+    request: 'a'.repeat(43) + '&provisional_guest=1', deadline: Date.now() + 600_000,
+  }));
+  expect(readConnectorContinuation()).toBeNull();
+});
+
 it.each([
+  ...['', '0', 'true', '01', '2', '%31', '1&provisional_guest=1', '1&request=x', '1&x=1', '1#x', '1\n']
+    .map(value => path + '&provisional_guest=' + value),
+  path + '&provisional_guest', path + '&request=' + 'a'.repeat(43), path + '%26provisional_guest=1',
+  path.replace('?request=', '?provisional_guest=1&request='),
   connectorRequestPath('a'.repeat(42)), connectorRequestPath('a'.repeat(44)), `${path}&x=1`, `${path}#x`, `${path}\n`,
   path.replace('request=', '%72equest='), path.replace('/oauth', '/%6fauth'), encodeURIComponent(path),
   `https://evil.example${path}`, `//evil.example${path}`, `${path}%26x=1`,
 ])('rejects malformed or external path %s', (value) => {
   expect(CONNECTOR_CONTINUATION.test(value)).toBe(false);
   expect(validateRedirect(value)).toBe('/dashboard');
+  setConnectorStatus(true);
+  expect(saveConnectorContinuation(value)).toBe(false);
+  expect(initiateConnectorContinuation(value)).toBe(false);
+  expect(resumeAuthContinuation(value)).toBe('/listings');
 });
 
 it('keeps a status-gated same-browser continuation for thirty minutes', () => {

@@ -5,7 +5,7 @@ import { useEffect, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { useAuthStore } from '@/store/auth';
 import { CONNECTOR_CONTINUATION } from '@/lib/redirect';
-import { clearConnectorContinuation, readConnectorContinuation, saveConnectorContinuation } from '@/lib/aim-data-continuation';
+import { clearConnectorContinuation, connectorRequestPath, readConnectorContinuation, saveConnectorContinuation } from '@/lib/aim-data-continuation';
 import { decideConnectorRequest, getConnectorRequest, getConnectorStatus, type ConnectorRequest } from '@/api/connector-oauth';
 
 const expiredMessage = 'This connection request expired. Go back to the app and connect again.';
@@ -44,16 +44,17 @@ export default function ConnectorConsentPage() {
       setEnabled(status);
       if (!status) return;
       if (!request) { setError('invalid'); return; }
-      saveConnectorContinuation(path);
+      const returnPath = connectorRequestPath(request);
+      saveConnectorContinuation(returnPath);
       if (!isAuthenticated) {
-        router.replace(`/login?redirect=${encodeURIComponent(path)}`);
+        router.replace(`/login?redirect=${encodeURIComponent(returnPath)}`);
         return;
       }
       try {
         const data = await getConnectorRequest(request);
         if (!active) return;
         if (Date.parse(data.expires_at) <= Date.now()) { clearConnectorContinuation(); setError('expired'); return; }
-        saveConnectorContinuation(path);
+        saveConnectorContinuation(returnPath);
         setOrganizationId(data.accounts.find((account) => account.kind === 'personal')?.organization_id ?? data.accounts[0]?.organization_id ?? null);
         setError('');
         setToolSet('buyer');
