@@ -2,6 +2,7 @@ import { NextRequest, NextResponse, type NextFetchEvent } from 'next/server';
 import { LISTING_DATA_HEADER, LISTING_UUID, listingHttpStatus, listingIsWithdrawn, listingUnavailableResponse } from './lib/listing-http-status';
 import { listingLocales, requestPublicListing, requestedLocale } from './lib/public-listing-read';
 import { detectAiBot } from './lib/aiBot';
+import { agentPagesEnabled, isAgentPage } from './lib/agent-pages';
 import { attributeAIVisit, carryAIReferralTag } from './lib/ai-referral';
 import { detectPreviewBot } from './lib/previewBot';
 import { isSafeCanonicalSlug } from './lib/listingSeo';
@@ -84,6 +85,17 @@ async function readListingWithRetry<T>(deadline: number, read: (signal: AbortSig
 }
 
 export async function middleware(request: NextRequest, event: NextFetchEvent) {
+  // Return a real 404 before a streaming layout or the auth hydrator can run.
+  if (isAgentPage(request.nextUrl.pathname)) {
+    const response = agentPagesEnabled() ? NextResponse.next() : new NextResponse(
+      '<!doctype html><html lang="en"><title>Page not found</title><h1>Page not found</h1></html>',
+      { status: 404, headers: { 'Content-Type': 'text/html; charset=utf-8' } },
+    );
+    response.headers.set('Cache-Control', 'private, no-store');
+    response.headers.set('Referrer-Policy', 'no-referrer');
+    response.headers.set('X-Robots-Tag', 'noindex, nofollow');
+    return response;
+  }
   if (/^\/dashboard(?:\/|$)/.test(request.nextUrl.pathname)) {
     const response = NextResponse.next();
     response.headers.set('Cache-Control', 'private, no-store');
@@ -286,6 +298,7 @@ export async function middleware(request: NextRequest, event: NextFetchEvent) {
 
 export const config = {
   matcher: [
+    '/agent-claims/:path*',
     '/dashboard/:path*',
     '/support/mailbox-account',
     '/api/v1/support/mailbox-confirm/:path*',

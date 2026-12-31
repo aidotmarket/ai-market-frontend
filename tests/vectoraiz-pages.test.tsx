@@ -405,12 +405,12 @@ describe('legal sections sit outside the versioned texts', () => {
   });
 });
 
-describe('app-to-website handoff is unchanged', () => {
-  it('leaves the handoff code byte-identical to main', () => {
-    expect(sha256(readFileSync('lib/vectoraizHandoff.ts'))).toBe('9361709e215796545b568829110e887098cca8f46fe1a747445b6f7b34e4557c');
+describe('app-to-website handoff', () => {
+  it('pins the handoff code including the private agent route exclusions', () => {
+    expect(sha256(readFileSync('lib/vectoraizHandoff.ts'))).toBe('3481ab22fd2028372c933ca7d9698ade0b5898a3295146b8cf0bffe88eca4892');
     expect(sha256(readFileSync('components/seller-workspace/VectoraizImport.tsx'))).toBe('1cc87d5079aec6c2b322fe0a01b8568f838c3c4bc315b8127b76ca3ca9cc06dd');
-    expect(sha256(readFileSync('app/layout.tsx'))).toBe('7d4d0eb6209373841dd752ebcffb55e16dd619edd67d3db30628d1e4b508f68d');
-    expect(sha256(readFileSync('components/SupportPrivateBoundary.tsx'))).toBe('b542f4edddf89a0c800ad44f37578ace3da408141460b8508617fa718403989b');
+    expect(sha256(readFileSync('app/layout.tsx'))).toBe('dac8f6ac984d85549472408d772d53c438a176aa5d684838268973cfb13d9a3b');
+    expect(sha256(readFileSync('components/SupportPrivateBoundary.tsx'))).toBe('d31ec131a6245deddfe6864d38a8e8c39bf564289012216d8ecb3e69466016bc');
   });
 
   describe('on the new pages', () => {
@@ -422,6 +422,18 @@ describe('app-to-website handoff is unchanged', () => {
       vi.stubGlobal('Blob', NodeBlob); vi.stubGlobal('DecompressionStream', NodeDecompressionStream);
     });
     afterEach(() => { delete window.__vectoraizEntry; });
+
+    it.each(['/agent-claims/' + id, '/dashboard/agents'])('ignores the query and fragment on %s', async path => {
+      const html = renderToStaticMarkup(RootLayout({ children: <p>Page</p> }));
+      const script = new DOMParser().parseFromString(html, 'text/html').querySelector('head script')!;
+      const location = path + '?keep=yes#vz=' + encoded;
+      window.history.replaceState(null, '', location);
+      new Function('window', 'location', 'history', script.textContent!)(window, window.location, window.history);
+      await captureHandoff();
+      expect(window.__vectoraizEntry).toBeUndefined();
+      expect(window.location.pathname + window.location.search + window.location.hash).toBe(location);
+      expect(sessionStorage.length).toBe(0);
+    });
 
     it.each(['/vectoraiz', '/vectoraiz/download', '/vectoraiz/docs', '/vectoraiz/estates'])(
       'strips a #vz= fragment on %s and keeps nothing, as on any other public page', async (path) => {
