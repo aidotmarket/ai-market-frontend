@@ -148,6 +148,7 @@ export function AgentSession({ path, children }: SessionProps) {
 
 function Visit({ children, userId, sessionId }: Pick<SessionProps, 'children'> & { userId: string; sessionId: string }) {
   const [controller, setController] = useState<AbortController>();
+  const [generation, setGeneration] = useState(0);
   useLayoutEffect(() => {
     const visit = new AbortController();
     setController(visit);
@@ -157,7 +158,12 @@ function Visit({ children, userId, sessionId }: Pick<SessionProps, 'children'> &
     };
     // Abort immediately, even if React batches several credential changes.
     const unsubscribe = useAuthStore.subscribe(({ token, user }) => {
-      if (!token || user?.id !== userId || agentSessionId(token, userId) !== sessionId) hide();
+      if (visit.signal.aborted) return;
+      if (!token || user?.id !== userId || agentSessionId(token, userId) !== sessionId) {
+        hide();
+        // A batched return to the same session leaves the Visit key unchanged.
+        setGeneration(previous => previous + 1);
+      }
     });
     window.addEventListener('pagehide', hide);
     return () => {
@@ -165,7 +171,7 @@ function Visit({ children, userId, sessionId }: Pick<SessionProps, 'children'> &
       visit.abort();
       window.removeEventListener('pagehide', hide);
     };
-  }, [userId, sessionId]);
+  }, [userId, sessionId, generation]);
   return controller ? children(controller.signal) : null;
 }
 

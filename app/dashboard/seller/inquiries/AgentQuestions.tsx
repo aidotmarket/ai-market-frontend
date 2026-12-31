@@ -197,8 +197,12 @@ function Questions({ signal, userId, memory }: { signal: AbortSignal; userId: st
     const reply = memory.current.reply;
     if (!reply || selected || inbox.loading || inbox.failure || !inbox.value || signal.aborted) return;
     const row = inbox.value.threads.find(item => item.id === reply.threadId);
-    if (row && reply.userId === userId) setSelection({ row, restored: reply });
-    else memory.current.reply = undefined;
+    if (row && reply.userId === userId) {
+      setSelection({ row, restored: reply });
+    } else {
+      memory.current.reply = undefined;
+      if (reply.userId === userId) setNotice('We couldn’t keep your unsent reply.');
+    }
   }, [memory, userId, selected, inbox.loading, inbox.failure, inbox.value, signal]);
 
   function submit(action: () => Promise<void>) {
@@ -286,7 +290,9 @@ function Questions({ signal, userId, memory }: { signal: AbortSignal; userId: st
                 Turn on questions
               </button>}
           </div>}
-        <p role={error ? 'alert' : 'status'} tabIndex={-1} className="scroll-mt-24 empty:sr-only" ref={result}>{error ? failureText[error] : notice}</p>
+        <p role={error ? 'alert' : 'status'} tabIndex={-1} className="scroll-mt-24 empty:sr-only" ref={result}>
+          {error && failureText[error]}{error && notice && ' '}{notice}
+        </p>
         {inbox.loading && <p role="status">Loading questions…</p>}
         {inbox.failure ? <ReadError failure={inbox.failure} retry={inbox.reload} />
           : inbox.loading && !selected ? null
@@ -403,7 +409,7 @@ function History({ row, restored, userId, memory, latest, blocked, signal, disab
         memory.current.reply = { userId, threadId: row.id, body: draft, attempt: attempt.current };
         const receipt = await replyToThread(row, draft, attempt.current.key, signal);
         if (signal.aborted) return;
-        if (receipt.state !== 'answered' && previous.has(receipt.message)) {
+        if (receipt.state !== 'answered') {
           markDelivered();
           refresh();
           thread.reload();

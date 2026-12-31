@@ -354,6 +354,31 @@ it('waits for the new question in history after a delivered reply loses its resp
   expect(payload(1).body).toBe('Only weekends.');
 });
 
+it('reloads history for a pending replay whose message was missing from the last read', async () => {
+  const input = await open();
+  fireEvent.change(input, { target: { value: 'Yes.' } });
+  fetch.mockRejectedValueOnce(new Error('Lost response'));
+  respond(history);
+  respond(inbox);
+  click('Send reply');
+  await screen.findByText(/couldn’t confirm/);
+  await waitFor(() => expect(button('Send reply').disabled).toBe(false));
+
+  // The first write commits after the read, then the agent asks again.
+  const answer = { ...message, id: receipt.message_id, author_role: 'seller', body_sanitized: 'Yes.' };
+  const followup = { ...message, id: summary.listing_id, body_sanitized: 'Even on holidays?' };
+  respond({ ...receipt, mediation_state: 'pending' });
+  respond({ ...history, messages: [message, answer, followup] });
+  respond({ ...inbox, threads: [{ ...item, latest_message: followup }] });
+  click('Send reply');
+  await waitFor(() => expect(fetch.mock.calls.length).toBeGreaterThanOrEqual(8));
+  expect(payload(1)).toEqual(payload(0));
+  expect(screen.queryByText('Reply sent.')).toBeNull();
+  await screen.findByText(/Your earlier reply was delivered/);
+  await waitFor(() => expect(screen.getAllByText(followup.body_sanitized)).toHaveLength(2));
+  expect(button('Send reply').disabled).toBe(true);
+});
+
 it('recognizes a delivered reply without a follow-up and keeps the draft', async () => {
   const input = await open();
   fireEvent.change(input, { target: { value: 'Yes.' } });
@@ -625,6 +650,19 @@ it.each(['pending', 'closed'])('reopens the fresh %s thread with the unsent repl
   expect(writes()).toHaveLength(0);
 });
 
+it('announces a discarded draft when the refreshed first page omits its thread', async () => {
+  const input = await open();
+  fireEvent.change(input, { target: { value: 'Private draft' } });
+  respond({ opt_in: true });
+  respond({ ...inbox, has_more: true, threads: [{ ...item, thread_id: receipt.message_id }] });
+  await act(() => refreshWith(nextSession));
+  await screen.findByText('View question');
+  expect(screen.queryByText('Question history')).toBeNull();
+  expect(document.body.textContent).not.toContain('Private draft');
+  expect(screen.getByText('We couldn’t keep your unsent reply.').getAttribute('role')).toBe('status');
+  expect(fetch).toHaveBeenCalledTimes(5);
+});
+
 it.each([true, false])('checks fresh history after refresh during a send (arrived: %s)', async arrived => {
   const answer = { ...message, id: receipt.message_id, author_role: 'seller', body_sanitized: 'Yes.' };
   const earlier = { ...history, messages: [message, answer, { ...message, id: summary.listing_id }] };
@@ -692,17 +730,24 @@ it.each(['sign out', 'account', 'owner', 'pagehide', 'leave'])('clears the selle
   expect(screen.queryByText('Question history')).toBeNull();
 });
 
-it.each(['bad.token.signature', accessToken('other-user')])('forgets a draft even when React batches an invalid refresh and a return', async invalid => {
+it.each([
+  ['same session', 'bad.token.signature', token],
+  ['new session', 'bad.token.signature', nextSession],
+  ['new session after another account', accessToken('other-user'), nextSession],
+])('forgets a draft after a batched invalid refresh and return to the %s', async (_, invalid, restored) => {
   const input = await open();
   fireEvent.change(input, { target: { value: 'Private draft' } });
   respond({ opt_in: false });
   respond(inbox);
   act(() => {
     useAuthStore.setState({ token: invalid });
-    useAuthStore.setState({ token: nextSession });
+    useAuthStore.setState({ token: restored });
   });
+  expect(fetch.mock.calls[2][1].signal?.aborted).toBe(true);
   await screen.findByRole('button', { name: /View question/ });
   expect(screen.queryByText('Question history')).toBeNull();
+  expect(screen.queryByText(kept)).toBeNull();
+  expect(document.body.textContent).not.toContain('Private draft');
   expect(fetch).toHaveBeenCalledTimes(5);
 });
 

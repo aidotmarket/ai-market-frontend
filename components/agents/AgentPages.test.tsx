@@ -306,6 +306,41 @@ it.each(['sign out', 'account change', 'session change', 'leave', 'pagehide'])('
   expect(fetch).toHaveBeenCalledTimes(action.endsWith('change') ? 2 : 1);
 });
 
+function restoreSameSession() {
+  act(() => {
+    useAuthStore.setState({ token: 'bad.token.signature' });
+    useAuthStore.setState({ token: session });
+  });
+  expect(fetch.mock.calls[0][1].signal.aborted).toBe(true);
+}
+
+it('restarts claim review without the approval code after a batched invalid token and same-session return', async () => {
+  respond(onlineReview);
+  claim();
+  await screen.findByLabelText(approval);
+  enter(approval, assertion);
+  respond(onlineReview);
+  restoreSameSession();
+  expect(await screen.findByLabelText(approval)).toHaveProperty('value', '');
+  expect(fetch).toHaveBeenCalledTimes(2);
+});
+
+it('reloads invitations without the secret after a batched invalid token and same-session return', async () => {
+  respond([]);
+  respond([]);
+  respond(issued);
+  render(<AgentInvites />);
+  await screen.findByText('You haven’t created any invitations yet.');
+  click('Create invitation');
+  await screen.findByText(token);
+  respond([]);
+  respond([invite]);
+  restoreSameSession();
+  await screen.findByText('My agent');
+  expect(screen.queryByText(token)).toBeNull();
+  expect(fetch).toHaveBeenCalledTimes(5);
+});
+
 it.each(rotationCases(user.id))(
   'discards the claim and approval on a silent refresh with %s', async (_, next, newSession) => {
     respond(onlineReview);
