@@ -3,7 +3,6 @@ import {afterEach,beforeEach,expect,it,vi} from 'vitest';
 import {act,cleanup,fireEvent,render,screen,waitFor} from '@testing-library/react';
 import axios from 'axios';
 import SellerPreparation from './SellerPreparation';
-vi.mock('@/components/CompanySignIn',()=>({default:()=> <button>Company sign-in</button>}));
 import {nativeClient,nativeSession} from '@/api/connector-seller-settings';
 import {lookupPreparation, preparationRequest, prepareListing} from '@/api/sellerListingPreparation';
 import {useAuthStore} from '@/store/auth';

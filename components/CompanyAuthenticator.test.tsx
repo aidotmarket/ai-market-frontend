@@ -4,10 +4,9 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { useAuthStore } from '@/store/auth';
 import * as authApi from '@/api/auth';
 import type { User } from '@/types';
-const mocks = vi.hoisted(() => ({ setup: vi.fn(), verify: vi.fn(), recover: vi.fn(), push: vi.fn(), refresh: vi.fn(), signIn: vi.fn() }));
+const mocks = vi.hoisted(() => ({ setup: vi.fn(), verify: vi.fn(), recover: vi.fn(), push: vi.fn(), refresh: vi.fn() }));
 vi.mock('next/navigation', () => ({ useRouter: () => ({ push: mocks.push }) }));
 vi.mock('@/api/company-authenticator', async original => ({ ...await original<typeof import('@/api/company-authenticator')>(), setupCompanyAuthenticator: mocks.setup, verifyCompanyAuthenticator: mocks.verify, recoverCompanyAuthenticator: mocks.recover }));
-vi.mock('@/lib/company-sign-in', async original => ({ ...await original<typeof import('@/lib/company-sign-in')>(), startCompanySignIn: mocks.signIn }));
 vi.mock('qrcode', () => ({ default: { toDataURL: async () => 'data:image/png;base64,cG5n' } }));
 import CompanyAuthenticator, { companyEnrollmentOffered } from './CompanyAuthenticator';
 const user = { id: 'owner', sso_enforced: true, auth_methods: ['oidc'], totp_enabled: false,
@@ -78,7 +77,6 @@ it.each(['true', 'false'])('starts company enrollment without sign-in when the r
   vi.stubEnv('NEXT_PUBLIC_ORG_SSO_WEB_RETURN_ENABLED', enabled);
   await start();
   expect(mocks.setup).toHaveBeenCalledExactlyOnceWith();
-  expect(mocks.signIn).not.toHaveBeenCalled();
   expect(screen.queryByLabelText('Company sign-in ID')).toBeNull();
 });
 it('shows a failed recovery and allows retry without requesting proof', async () => {
@@ -92,7 +90,6 @@ it('shows a failed recovery and allows retry without requesting proof', async ()
   await screen.findByText(/Authenticator disabled/);
   expect(mocks.recover).toHaveBeenNthCalledWith(1);
   expect(mocks.recover).toHaveBeenNthCalledWith(2);
-  expect(mocks.signIn).not.toHaveBeenCalled();
 });
 
 it('keeps a successful setup after preflight rotates the access token', async () => {

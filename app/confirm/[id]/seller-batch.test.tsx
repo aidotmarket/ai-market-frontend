@@ -5,7 +5,7 @@ import type { User } from '@/types';
 import type { PendingAction, SellerBatchSummary } from '@/api/pending-actions';
 
 const mocks = vi.hoisted(() => ({
-  capability: vi.fn(), activity: vi.fn(), retry: vi.fn(), signIn: vi.fn(), checkSignIn: vi.fn(), get: vi.fn(), decide: vi.fn(), push: vi.fn(), replace: vi.fn(), reauth: vi.fn(), provider: vi.fn(),
+  capability: vi.fn(), activity: vi.fn(), retry: vi.fn(), get: vi.fn(), decide: vi.fn(), push: vi.fn(), replace: vi.fn(), reauth: vi.fn(), provider: vi.fn(),
   id: '11111111-1111-4111-8111-111111111111', query: new URLSearchParams(),
   auth: { hydrated: true, isLoading: false, user: { id: 'owner', totp_enabled: true }, token: 'session' } as { hydrated: boolean; isLoading: boolean; user: Partial<User> | null; token: string | null },
 }));
@@ -13,7 +13,6 @@ vi.mock('next/navigation', () => ({ useRouter: () => ({ push: mocks.push, replac
 vi.mock('@/store/auth', () => ({ useAuthStore: () => mocks.auth }));
 vi.mock('@/api/pending-actions', async original => ({ ...await original<typeof import('@/api/pending-actions')>(), getPendingAction: mocks.get, decidePendingAction: mocks.decide, getSellerCapability: mocks.capability, getSellerActivity: mocks.activity, retrySellerFailures: mocks.retry }));
 vi.mock('@/components/OAuthButtons', () => ({ startProviderOAuth: mocks.provider }));
-vi.mock('@/lib/company-sign-in', async original => ({ ...await original<typeof import('@/lib/company-sign-in')>(), startCompanySignIn: mocks.signIn, checkCompanySignIn: mocks.checkSignIn }));
 import PendingActionPage from './page';
 import SellerOperationContinuation from '@/app/dashboard/settings/SellerOperationContinuation';
 import { publicListingPriceCopy } from '@/lib/public-listing-price';

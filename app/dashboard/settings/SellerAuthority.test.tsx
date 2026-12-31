@@ -6,11 +6,9 @@ import { useSellerSwitches } from '@/hooks/useSellerSwitches';
 import { useAuthStore } from '@/store/auth';
 import { readAuthority, reviewAuthority, setAuthority, reviewStopAuthority, stopAuthority } from '@/api/connector-seller-settings';
 import { authority, hash, id, limits } from '@/tests/fixtures/seller-authority';
-import { checkCompanySignIn } from '@/lib/company-sign-in';
 import type { User } from '@/types';
 vi.mock('@/hooks/useSellerSwitches', async original => ({ ...await original<typeof import('@/hooks/useSellerSwitches')>(), useSellerSwitches: vi.fn() }));
 vi.mock('@/api/connector-seller-settings', async original => ({ ...await original<typeof import('@/api/connector-seller-settings')>(), readAuthority: vi.fn(), reviewAuthority: vi.fn(), setAuthority: vi.fn(), reviewStopAuthority: vi.fn(), stopAuthority: vi.fn() }));
-vi.mock('@/lib/company-sign-in', async original => ({ ...await original<typeof import('@/lib/company-sign-in')>(), checkCompanySignIn: vi.fn() }));
 beforeEach(() => {
   vi.resetAllMocks(); useAuthStore.setState({ user: { id: id(99), totp_enabled: true } as User, token: 'retained-session' });
   vi.mocked(useSellerSwitches).mockReturnValue({ seller: true, effects: true, bulk: true });
@@ -103,7 +101,7 @@ it.each(['RECENT_LOGIN_REQUIRED', 'SECOND_FACTOR_REQUIRED', 'SECOND_FACTOR_ENROL
   render(<SellerAuthority />); await screen.findByText(/Authority version 4/);
   fireEvent.click(screen.getByRole('button', { name: 'Review permissions' }));
   await screen.findByText('Please refresh the page and try again.');
-  expect(screen.queryByRole('dialog')).toBeNull(); expect(checkCompanySignIn).not.toHaveBeenCalled();
+  expect(screen.queryByRole('dialog')).toBeNull();
 });
 
 it('keeps every budget row and value inside a closed native Details disclosure', async () => {
