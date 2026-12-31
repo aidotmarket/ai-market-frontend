@@ -14,11 +14,10 @@ import {isSignableLicenseSelection,type LicenseSelection} from '@/api/listingLic
 import {sameLicenseSelection} from '@/api/sellerListingReview';
 import SellerLicenseSelection,{type IdentityState} from './SellerLicenseSelection';
 import {
-  cancelWorkspaceProfileJob, createIdempotencyKey, getWorkspaceProfileEvidence,
-  listWorkspaceObjects, listWorkspaceProfileJobs,
+  createIdempotencyKey, listWorkspaceObjects,
   SAMPLE_MAX_FILE_BYTES,SAMPLE_MAX_FILES,SAMPLE_MAX_TOTAL_BYTES,uploadWorkspaceSample,
   type SellerWorkspaceConnection, type WorkspaceObject,
-  type SampleLimits,type WorkspaceProfileEvidence, type WorkspaceProfileJob,
+  type SampleLimits,
 } from '@/api/sellerWorkspace';
 
 const buttonClass = 'rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3F51B5] disabled:cursor-not-allowed disabled:opacity-50';
@@ -652,104 +651,5 @@ function ObjectBrowser({ connection, initialSelection, onSaveSelection,sourceVer
       }} className="rounded-lg bg-indigo-700 px-4 py-2 text-sm font-semibold text-white">Next: {flow.licensesEnabled?'Choose a licence':'Describe and price'} →</button>
       {(resolving||savingSelection||selected.length===0||(selectionSnapshot===savedSelection&&flow.samplesBlocked))&&<p className="mt-2 text-sm text-amber-900">{resolving||savingSelection?'Wait for your file selection to finish saving.':selected.length===0?'Choose at least one file before continuing.':'Finish saving your sample choice or clear it before continuing.'}</p>}</div>}
     </div>
-  );
-}
-
-const JOB_LABELS: Record<WorkspaceProfileJob['state'], string> = {
-  queued: 'Queued', starting: 'Starting', running: 'Profiling', validating_result: 'Checking results',
-  cancel_requested: 'Cancellation requested', succeeded: 'Completed', failed: 'Failed', cancelled: 'Cancelled', expired: 'Expired',
-};
-const CANCELLABLE = new Set(['queued', 'starting', 'running', 'validating_result']);
-
-export function WorkspaceActivity({ enabled, connections }: { enabled: boolean; connections: SellerWorkspaceConnection[] }) {
-  if (!enabled) return <WorkspaceNotice title="Data analysis is not enabled yet">You can prepare your listing without a data analysis. Open Describe and price to continue. <DescribeListingAction/></WorkspaceNotice>;
-  return <ProfileActivity connections={connections} />;
-}
-
-function ProfileActivity({ connections }: { connections: SellerWorkspaceConnection[] }) {
-  const [jobs, setJobs] = useState<WorkspaceProfileJob[]>([]);
-  const [cursor, setCursor] = useState<string | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [retry, setRetry] = useState(0);
-  const [busy, setBusy] = useState<string | null>(null);
-  const [confirmId, setConfirmId] = useState<string | null>(null);
-  const [evidence, setEvidence] = useState<WorkspaceProfileEvidence | null>(null);
-  const mounted = useRef(true);
-  const actionPending = useRef(false);
-  const cancelKeys = useRef(new Map<string, string>());
-  useEffect(() => {
-    let cancelled = false;
-    mounted.current = true;
-    setLoading(true); setError(null); setJobs([]); setCursor(null); setEvidence(null); setConfirmId(null);
-    listWorkspaceProfileJobs().then((result) => {
-      if (!cancelled) { setJobs(result.jobs); setCursor(result.next_cursor); }
-    }).catch(() => { if (!cancelled) setError('Profiling activity could not be loaded. Try refreshing.'); })
-      .finally(() => { if (!cancelled) setLoading(false); });
-    return () => { cancelled = true; mounted.current = false; };
-  }, [retry]);
-
-  const act = async (job: WorkspaceProfileJob, cancel: boolean) => {
-    if (actionPending.current) return;
-    actionPending.current = true;
-    setBusy(job.id); setError(null); setEvidence(null);
-    try {
-      if (cancel) {
-        const fingerprint = `${job.id}:${job.version}`;
-        const key = cancelKeys.current.get(fingerprint) ?? createIdempotencyKey('cancel-profile');
-        cancelKeys.current.set(fingerprint, key);
-        const result = await cancelWorkspaceProfileJob(job, key);
-        if (mounted.current) { setJobs((current) => current.map((item) => item.id === result.id ? result : item)); setConfirmId(null); }
-        cancelKeys.current.delete(fingerprint);
-      } else if (job.evidence_ref) {
-        const result = await getWorkspaceProfileEvidence(job.evidence_ref);
-        if (mounted.current) setEvidence(result);
-      }
-    } catch { if (mounted.current) setError(cancel ? 'Cancellation could not be confirmed. Refresh the activity before trying again.' : 'This result could not be loaded. Try again.'); }
-    finally { actionPending.current = false; if (mounted.current) setBusy(null); }
-  };
-  const more = async () => {
-    if (!cursor || actionPending.current) return;
-    actionPending.current = true; setLoading(true); setError(null);
-    try {
-      const result = await listWorkspaceProfileJobs(cursor);
-      if (mounted.current) {
-        setJobs((current) => [...new Map([...current, ...result.jobs].map((job) => [job.id, job])).values()]);
-        setCursor(result.next_cursor);
-      }
-    } catch { if (mounted.current) setError('More activity could not be loaded. Try again.'); }
-    finally { actionPending.current = false; if (mounted.current) setLoading(false); }
-  };
-  return (
-    <section className="space-y-5" aria-label="Profiling activity">
-      <div className="flex items-start justify-between gap-4"><div><h2 className="text-xl font-semibold text-gray-900">Profiling activity</h2><p className="mt-1 text-sm text-gray-600">Review progress and results. Refresh to see the latest status.</p></div><button type="button" disabled={loading || busy !== null} onClick={() => setRetry((value) => value + 1)} className={buttonClass}>Refresh</button></div>
-      {error && <p role="alert" className="rounded-lg bg-red-50 p-4 text-sm text-red-800">{error}</p>}
-      {jobs.map((job, index) => <article key={job.id} className="rounded-xl border border-gray-200 bg-white p-5">
-        <div className="flex flex-wrap items-start justify-between gap-4"><div><h3 className="break-all font-semibold text-gray-900">{connections.find((connection) => connection.id === job.connection_id)?.bucket ?? `Data profile ${index + 1}`}</h3><p className="mt-1 text-xs text-gray-500">Attempt {job.attempt}</p></div><span className={`rounded-full px-3 py-1 text-xs font-medium ${job.state === 'succeeded' ? 'bg-green-100 text-green-800' : job.state === 'failed' ? 'bg-red-100 text-red-800' : 'bg-indigo-50 text-indigo-800'}`}>{JOB_LABELS[job.state]}</span></div>
-        <dl className="my-5 grid grid-cols-2 gap-4 sm:grid-cols-4">{[['Files examined', job.objects_completed], ['Rows examined', job.rows_examined.toLocaleString('en')], ['Data read', formatBytes(job.source_bytes_read)], ['Fields reported', job.field_records_emitted]].map(([label, value]) => <div key={label}><dt className="text-xs text-gray-500">{label}</dt><dd className="mt-1 text-lg font-semibold text-gray-900">{value}</dd></div>)}</dl>
-        {job.state === 'failed' && <p className="mb-4 text-sm text-red-800">This profile did not complete. No listing was published.</p>}
-        {job.state === 'succeeded' && job.evidence_ref && <button type="button" disabled={busy !== null || loading} onClick={() => act(job, false)} className={buttonClass}>{busy === job.id ? 'Loading result…' : 'View result'}</button>}
-        {CANCELLABLE.has(job.state) && (confirmId === job.id ? <div className="rounded-lg bg-amber-50 p-4"><p className="text-sm text-amber-900">Request cancellation of this profile? Work already performed may still incur AWS charges.</p><div className="mt-3 flex flex-wrap gap-2"><button type="button" disabled={busy !== null || loading} onClick={() => act(job, true)} className={buttonClass}>{busy === job.id ? 'Requesting…' : 'Confirm cancellation'}</button><button type="button" disabled={busy !== null} onClick={() => setConfirmId(null)} className={buttonClass}>Keep running</button></div></div> : <button type="button" disabled={busy !== null || loading} onClick={() => setConfirmId(job.id)} className={buttonClass}>Cancel profile</button>)}
-      </article>)}
-      {loading && <p role="status" className="p-5 text-sm text-gray-600">Loading activity…</p>}
-      {!loading && !error && jobs.length === 0 && <WorkspaceNotice title="No profiles yet">Your profiling jobs will appear here once started. Your data remains private until you explicitly approve a public sample and listing.</WorkspaceNotice>}
-      {cursor && <button type="button" disabled={loading || busy !== null} onClick={more} className={buttonClass}>Load more activity</button>}
-      {evidence && <ProfileResult evidence={evidence} onClose={() => setEvidence(null)} />}
-    </section>
-  );
-}
-
-function ProfileResult({ evidence, onClose }: { evidence: WorkspaceProfileEvidence; onClose: () => void }) {
-  const semantics = evidence.result.semantic_evidence;
-  const heading = useRef<HTMLHeadingElement>(null);
-  useEffect(() => { heading.current?.focus(); }, [evidence.id]);
-  return (
-    <section aria-label="Profile result" className="rounded-xl border border-indigo-200 bg-white p-5 sm:p-6">
-      <div className="flex items-center justify-between gap-4"><h2 ref={heading} tabIndex={-1} className="text-xl font-semibold text-gray-900">Profile result</h2><button type="button" className={buttonClass} onClick={onClose}>Close result</button></div>
-      <p className="mt-2 text-sm leading-6 text-gray-600">{semantics.observed.rows_examined.toLocaleString('en')} rows examined across {semantics.observed.objects_completed} files. These observations describe the data examined, not necessarily every row in the source.</p>
-      <p className="mt-2 text-sm text-gray-600">Original field names and cell values stay in your cloud account. Fields are identified by position here.</p>
-      {semantics.observed.truncated && <p className="mt-4 rounded-lg bg-amber-50 p-3 text-sm text-amber-900">This result is partial because a profiling limit was reached.</p>}
-      {semantics.objects.map((object, index) => <div key={object.object_ref} className="mt-6"><h3 className="font-semibold text-gray-900">File {index + 1} <span className="ml-2 text-xs font-normal uppercase text-gray-500">{object.format} · {formatBytes(object.size)}</span></h3>{object.warning_codes.length > 0 && <p className="mt-2 text-sm text-amber-800">This file has {object.warning_codes.length} profiling warnings.</p>}<div className="mt-3 overflow-x-auto"><table className="w-full text-left text-sm"><caption className="sr-only">Observed fields for file {index + 1}</caption><thead className="bg-gray-50 text-xs text-gray-500"><tr>{['Field position', 'Type', 'Present', 'Missing', 'Findings'].map((label) => <th key={label} scope="col" className="px-3 py-3">{label}</th>)}</tr></thead><tbody className="divide-y divide-gray-100">{object.fields.map((field) => <tr key={field.position}><th scope="row" className="px-3 py-3 font-medium text-gray-900">{field.position}</th><td className="px-3 py-3 text-gray-700">{field.physical_type}</td><td className="px-3 py-3 text-gray-700">{field.non_null_count.toLocaleString('en')}</td><td className="px-3 py-3 text-gray-700">{field.null_count.toLocaleString('en')}</td><td className="px-3 py-3 text-gray-700">{[...field.pii_classes.map((value) => `Possible ${value.replaceAll('_', ' ')}`), ...field.quality_flags.map((value) => value.replaceAll('_', ' '))].join(', ') || 'None reported'}</td></tr>)}</tbody></table></div></div>)}
-    </section>
   );
 }
