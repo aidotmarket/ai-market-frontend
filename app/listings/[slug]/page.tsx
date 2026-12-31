@@ -36,7 +36,7 @@ import { selectListingDocumentation } from '@/lib/listingDocumentation';
 import FileBreakdown from './FileBreakdown';
 import type { ListingWithSamples } from './SampleFiles';
 import BuyerListingDisplay from '@/components/listings/BuyerListingDisplay';
-import {CurrentSampleFiles, ListingInquiry} from './CurrentSampleFiles';
+import {CurrentSampleFiles, EvaluationButton, ListingInquiry} from './CurrentSampleFiles';
 import ListingLicenseDisclosure from '@/components/ListingLicenseDisclosure';
 import PrePurchaseLicensor from '@/components/PrePurchaseLicensor';
 import { isListingLicenseDetails } from '@/lib/listingLicense';
@@ -194,6 +194,12 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
   const purchaseDisabledReason = availability.kind === 'unavailable' ? availability.disabledReason :
     licenseDetails === null
       ? 'The current licence could not be verified.' : undefined;
+  const {price, pricing_type: pricingType, subscription_price_monthly: monthly} = listing.pricing;
+  const currency = 'currency' in listing.pricing ? listing.pricing.currency : 'USD';
+  const evaluationEligible = availability.kind === 'purchasable' && !listing.purchase_hold_reason
+    && !purchaseDisabledReason && listing.availability !== 'unavailable' && currency === 'USD'
+    && (((pricingType === 'one_time' || pricingType === 'both') && price >= 3000)
+      || ((pricingType === 'subscription' || pricingType === 'both') && (monthly ?? price) >= 3000));
   // Advisory placement only (default off): the server review and write decide every request.
   const showEnterpriseRequest = !pendingSellerTerms && !hidePurchasePanel && !listing.purchase_hold_reason
     && enterpriseSettlementDisplayable(listing, {
@@ -249,7 +255,7 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
       </nav>
 
       <BuyerListingDisplay key={listing.id} slug={listing.slug} initialSummary={atAGlanceSummary} licenseDisplay={currentDisplay}
-        sampleFiles={pendingSellerTerms ? undefined : sampleFiles}>
+        evaluationEligible={evaluationEligible} sampleFiles={pendingSellerTerms ? undefined : sampleFiles}>
       <div className="group/listing grid grid-cols-1 lg:grid-cols-3 gap-8">
         {/* Main Content */}
         <div className="min-w-0 lg:col-span-2 space-y-8">
@@ -415,6 +421,7 @@ export default async function ListingDetailPage({ params, searchParams }: Props)
                 disabledReason={purchaseDisabledReason}
               />
             )}
+            {evaluationEligible && <EvaluationButton />}
             {showEnterpriseRequest && <EnterpriseSettlementRequest listingId={listing.id} slug={listing.slug} />}
           </div>
 

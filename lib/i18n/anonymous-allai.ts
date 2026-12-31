@@ -26,6 +26,7 @@ interface AnonymousAllAIResources {
   homepageFallbackGuidance: string;
   pricingRecoveryGuidance: string;
   aimDataSetupGuide: string;
+  evaluation: { button: string; notice: string; draft: string };
   listingRecovery: {
     error: string;
     timeout: string;
@@ -119,6 +120,11 @@ export const ANONYMOUS_ALLAI_RESOURCES: Record<
     homepageFallbackGuidance: "I couldn't verify that answer against current listings. Try asking about a specific sector.",
     pricingRecoveryGuidance: 'General guidance for forecasting seasonal demand. Look for historical weather data, holiday or local event calendars, and weekly sales data or public retail sales indices. Listing prices are one-time payments. Check the individual listing for its displayed price and terms.',
     aimDataSetupGuide: 'AIM Data setup guide',
+    evaluation: {
+      button: "Ask about an evaluation",
+      notice: "No public sample. You can ask the seller about an evaluation.",
+      draft: "I'm considering this dataset and would like to evaluate it before buying. Could you tell me what evaluation or sample you can offer, in which format, and on what terms?",
+    },
     listingRecovery: {
       error: "We couldn't get an answer.",
       timeout: 'This is taking longer than expected.',
@@ -215,6 +221,11 @@ export const ANONYMOUS_ALLAI_RESOURCES: Record<
     homepageFallbackGuidance: 'No pude contrastar esa respuesta con los anuncios actuales. Prueba a preguntar por un sector concreto.',
     pricingRecoveryGuidance: 'Orientación general para prever la demanda estacional. Busca datos históricos del tiempo, calendarios de festivos o eventos locales y datos de ventas semanales o índices públicos de ventas minoristas. Los precios de los anuncios se abonan en un único pago. Consulta el precio indicado y las condiciones en la ficha de cada anuncio.',
     aimDataSetupGuide: 'Guía de configuración de AIM Data',
+    evaluation: {
+      button: "Preguntar por una evaluación",
+      notice: "No hay una muestra pública. Puedes preguntar al vendedor por una evaluación.",
+      draft: "Me interesa este conjunto de datos y quisiera evaluarlo antes de comprarlo. ¿Qué opciones de evaluación o muestras puede ofrecerme, en qué formato y bajo qué condiciones?",
+    },
     listingRecovery: {
       error: 'No pudimos obtener una respuesta.',
       timeout: 'La respuesta está tardando más de lo esperado.',
@@ -311,6 +322,11 @@ export const ANONYMOUS_ALLAI_RESOURCES: Record<
     homepageFallbackGuidance: '无法根据当前商品核实该回答。请尝试询问具体行业。',
     pricingRecoveryGuidance: '预测季节性需求的一般建议。可以查找历史天气数据、节假日或本地活动日历，以及每周销售数据或公开的零售销售指数。商品标价为一次性付款。请在具体商品页面查看所显示的价格和条款。',
     aimDataSetupGuide: 'AIM Data 设置指南',
+    evaluation: {
+      button: "咨询评估事宜",
+      notice: "没有公开样本。你可以向卖家咨询评估事宜。",
+      draft: "我对这个数据集感兴趣，想在购买前进行评估。请问您能提供哪些评估方式或样本？有哪些格式和条件？",
+    },
     listingRecovery: {
       error: '暂时无法获取答案。',
       timeout: '回答所需的时间比预期更长。',

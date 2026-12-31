@@ -12,7 +12,9 @@ import { ListingContinuity, type ListingAdmission } from '@/lib/continuity/listi
 import { LISTING_TURN_TIMEOUT_MS } from '@/lib/continuity/listing-admission-http';
 import { anonymousAllAIResources } from '@/lib/i18n/anonymous-allai';
 import { useAuthStore } from '@/store/auth';
-import { ListingInquiry } from '@/app/listings/[slug]/CurrentSampleFiles';
+import BuyerListingDisplay from './listings/BuyerListingDisplay';
+import { BuyerSamplePreview } from './listings/BuyerAtAGlance';
+import { EvaluationButton, ListingInquiry } from '@/app/listings/[slug]/CurrentSampleFiles';
 import type { User } from '@/types';
 import InquiryWidget from './InquiryWidget';
 
@@ -119,6 +121,27 @@ afterEach(() => {
   expect(conversations.replyToConversation).not.toHaveBeenCalled();
   expect(fetch).not.toHaveBeenCalled();
   vi.unstubAllGlobals();
+});
+
+it('uses the sealed question editor and its existing draft when asking about an evaluation', async () => {
+  const f = fixture();
+  vi.mocked(fetch).mockResolvedValueOnce(Response.json({detail: 'Preview unavailable'}, {status: 404}));
+  render(<BuyerListingDisplay slug="alpha" evaluationEligible>
+    {widget(f.admission)}
+    <BuyerSamplePreview slug="alpha" listingId="listing-a" />
+    <EvaluationButton />
+  </BuyerListingDisplay>);
+  const button = await screen.findByRole('button', {name: 'Ask about an evaluation'});
+  fireEvent.click(button);
+  expect(document.activeElement).toBe(screen.getByRole('textbox'));
+  expect(f.snapshot().draft.question).toBe(anonymousAllAIResources('en').evaluation.draft);
+  edit('My own question');
+  fireEvent.click(button);
+  expect(f.snapshot().draft.question).toBe('My own question');
+  expect(f.streamQuestion).not.toHaveBeenCalled();
+  expect(conversations.createInquiry).not.toHaveBeenCalled();
+  expect(fetch).toHaveBeenCalledTimes(1);
+  vi.mocked(fetch).mockClear();
 });
 
 describe('qualified mounted Listing', () => {

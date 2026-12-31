@@ -8,6 +8,8 @@ import { act, cleanup, fireEvent, render, screen, within } from '@testing-librar
 
 import type { ListingDetail, ListingVersion } from '@/types';
 import type {ListingDocument} from '@/types/listingDocuments';
+import {summary, field} from '@/tests/summaryFixture';
+import {makePreview} from '@/tests/previewFixture';
 import {documentFixture} from '@/tests/listingDocumentsFixture';
 import { renderListingMetadataHead } from '@/tests/listingMetadataHead';
 import { conflictingShortDescription, listingSummaryCases, markdownDescription, projectedSummary } from '@/tests/listingSummaryFixture';
@@ -37,6 +39,8 @@ const router = { refresh };
 
 const fetchPublicListing = vi.fn();
 const fetchBuyerSummary = vi.fn();
+const readPreviewManifest = vi.fn();
+const fetchPreviewKeys = vi.fn();
 const fetchPublicListingDocuments = vi.fn<(listingId: string) => Promise<ListingDocument[]>>().mockResolvedValue([]);
 const fetchListingVersions = vi.fn();
 const fetchListingAccessWindowDays = vi.fn();
@@ -80,6 +84,9 @@ vi.mock('next/navigation', () => ({
 vi.mock('@/lib/api', () => ({
   fetchPublicListing,
   fetchBuyerSummary,
+  readPreviewManifest,
+  fetchPreviewManifest: vi.fn(),
+  fetchPreviewKeys,
   fetchPublicListingDocuments,
   fetchListingVersions,
   fetchListingAccessWindowDays,
@@ -798,6 +805,134 @@ describe('seller presentation on the real listing route', () => {
     const page = within(document.body);
     expect(page.queryByRole('heading', { name: 'Trust Metrics' })).toBeNull();
     expect(page.queryByRole('heading', { name: 'License' })).toBeNull();
+  });
+});
+
+describe('evaluation on the public listing', () => {
+  const button = () => screen.queryByRole('button', {name: 'Ask about an evaluation'});
+  const notice = 'No public sample. You can ask the seller about an evaluation.';
+  const pricing = {price: 3000, pricing_type: 'one_time', subscription_price_monthly: null} as const;
+  const file = {index: 0, key_basename: 'sample.csv', size: 12, binding: 'manifest', state: 'available', url: '/sample/0'} as const;
+
+  async function mount(overrides: Partial<ListingWithSamples> = {}) {
+    const listing = makeListing({pricing, at_a_glance: summary, ...overrides});
+    fetchPublicListing.mockResolvedValueOnce(listing);
+    fetchListingVersions.mockResolvedValueOnce([]);
+    const page = await ListingDetailPage({params: Promise.resolve({slug: listing.slug})});
+    render(page);
+    await act(async () => {});
+  }
+
+  beforeEach(() => {
+    document.body.innerHTML = '';
+    readPreviewManifest.mockResolvedValue('missing');
+  });
+
+  afterEach(() => {
+    cleanup();
+    fetchBuyerSummary.mockReset();
+    readPreviewManifest.mockReset();
+    fetchPreviewKeys.mockReset();
+  });
+
+  it.each([
+    ['one-time', pricing],
+    ['subscription', {...pricing, pricing_type: 'subscription', price: 0, subscription_price_monthly: 3000}],
+    ['both', {...pricing, pricing_type: 'both', subscription_price_monthly: 10}],
+  ] as const)('shows a single secondary action for %s pricing at 3000 USD', async (_, pricing) => {
+    await mount({pricing});
+    const buy = screen.getByRole('button', {name: 'Buy'});
+    expect(buy.compareDocumentPosition(button()!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(within(screen.getByRole('region', {name: 'At a glance'})).getByText(notice)).toBeTruthy();
+    expect(screen.queryByText('No sample offered')).toBeNull();
+    expect(summary.sample_availability?.value).toBe('No sample offered');
+  });
+
+  it('keeps the original summary at $2999.99', async () => {
+    await mount({pricing: {...pricing, price: 2999.99}});
+    expect(button()).toBeNull();
+    expect(screen.getByText('No sample offered')).toBeTruthy();
+  });
+
+  it.each([
+    ['pending terms', {license_status: 'pending_seller_terms'}],
+    ['a hold', {purchase_hold_reason: 'workspace_sales_paused'}],
+    ['a publication hold', {purchase_hold_reason: 'listing_publication_unavailable'}],
+    ['unavailable', {purchasable: false}],
+    ['a public reference', {purchase_hold_reason: 'public_source_reference'}],
+    ['a generated sample', {generated_sample: {label: 'SAMPLE', display_only: true}, purchasable: false, purchase_hold_reason: 'generated_sample_display_only'}],
+    ['an invalid licence', {license: {code: 'standard'}}],
+    ['a different currency', {pricing: {...pricing, currency: 'EUR'}}],
+  ])('hides the action for %s', async (_, overrides) => {
+    await mount(overrides as Partial<ListingWithSamples>);
+    expect(button()).toBeNull();
+    expect(screen.queryByText(notice)).toBeNull();
+  });
+
+  it('waits for the current files and shows the notice even without a summary', async () => {
+    const refresh = deferred<{at_a_glance: null; license_display: null}>();
+    fetchBuyerSummary.mockReturnValue(refresh.promise);
+    await mount();
+    expect(button()).toBeTruthy();
+    fireEvent(window, Object.assign(new Event('pageshow'), {persisted: true}));
+    expect(button()).toBeNull();
+    expect(screen.queryByText(notice)).toBeNull();
+    await act(async () => refresh.resolve({at_a_glance: null, license_display: null}));
+    expect(button()).toBeTruthy();
+    expect(screen.getByText(notice)).toBeTruthy();
+    fetchBuyerSummary.mockResolvedValue({at_a_glance: null, license_display: null, sample_files: [file]});
+    await act(async () => fireEvent(window, Object.assign(new Event('pageshow'), {persisted: true})));
+    expect(screen.getByRole('link', {name: 'sample.csv'})).toBeTruthy();
+    expect(button()).toBeNull();
+    expect(screen.queryByText(notice)).toBeNull();
+  });
+
+  it('hides the action beside a public file on the initial page', async () => {
+    await mount({sample_files: [file]});
+    expect(screen.getByRole('link', {name: 'sample.csv'})).toBeTruthy();
+    expect(button()).toBeNull();
+    expect(screen.queryByText(notice)).toBeNull();
+  });
+
+  it('respects the listed sample availability', async () => {
+    await mount({at_a_glance: {...summary, sample_availability: field('View sample')}});
+    expect(screen.getByText('View sample')).toBeTruthy();
+    expect(button()).toBeNull();
+  });
+
+  it('never offers an evaluation while approved rows are loading or after they arrive', async () => {
+    const preview = await makePreview();
+    const pending = deferred<typeof preview.manifest>();
+    readPreviewManifest.mockReturnValue(pending.promise);
+    fetchPreviewKeys.mockResolvedValue(preview.keys);
+    await mount({id: preview.manifest.listing_id});
+    expect(button()).toBeNull();
+    expect(screen.queryByText(notice)).toBeNull();
+    await act(async () => pending.resolve(preview.manifest));
+    expect(screen.getByRole('button', {name: 'View sample'})).toBeTruthy();
+    expect(button()).toBeNull();
+    expect(screen.queryByText(notice)).toBeNull();
+  });
+
+  it.each([
+    ['es', 'Preguntar por una evaluación', 'No hay una muestra pública. Puedes preguntar al vendedor por una evaluación.'],
+    ['zh-CN', '咨询评估事宜', '没有公开样本。你可以向卖家咨询评估事宜。'],
+  ])('uses the question language for %s', async (language, label, sentence) => {
+    const locale = vi.spyOn(navigator, 'language', 'get').mockReturnValue(language);
+    try {
+      await mount({at_a_glance: null});
+      expect(screen.getByRole('button', {name: label})).toBeTruthy();
+      expect(screen.getByText(sentence)).toBeTruthy();
+    } finally {
+      locale.mockRestore();
+    }
+  });
+
+  it('keeps the offer hidden when preview availability is unknown', async () => {
+    readPreviewManifest.mockResolvedValue(null);
+    await mount();
+    expect(button()).toBeNull();
+    expect(screen.queryByText(notice)).toBeNull();
   });
 });
 
@@ -1738,7 +1873,7 @@ it('renders human category labels for primary, secondary and unknown categories'
     secondary_categories: ['ai-machine-learning', 'consumer-retail', 'future-category'],
   }));
   const page = within(document.body);
-  for (const label of ['Technology & web', 'AI & machine learning', 'Consumer & retail', 'Future category']) {
+  for (const label of ['Technology & Web', 'AI & Machine Learning', 'Consumer & Retail', 'Future category']) {
     expect(page.getByText(label, {exact: true})).toBeTruthy();
   }
   expect(document.body.textContent).not.toMatch(/technology-web|ai-machine-learning|consumer-retail|future-category/);

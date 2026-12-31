@@ -59,11 +59,11 @@ it('reads private booking details on selection and displays current payments, ti
   send.mockResolvedValueOnce(Response.json([booking]))
     .mockResolvedValueOnce(Response.json({ ...booking, metrics: { ...booking.metrics, clicks: 9 } }));
   page();
-  const row = await screen.findByRole('button', { name: /Financial data · Slot 2 · active.*listing-1/ });
+  const row = await screen.findByRole('button', { name: /Financial Data · Slot 2 · active.*listing-1/ });
   expect(send).toHaveBeenCalledTimes(1);
   expect(new URL(send.mock.calls[0][0].url).search).toBe('?limit=20&offset=0');
   fireEvent.click(row);
-  const heading = await screen.findByRole('heading', { name: /Financial data/ });
+  const heading = await screen.findByRole('heading', { name: /Financial Data/ });
   const detail = within(heading.closest('section')!);
   expect(new URL(send.mock.calls[1][0].url).pathname).toBe('/api/v1/sponsored-slots/bookings/a%2Fb');
   for (const [request] of send.mock.calls) {

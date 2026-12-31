@@ -8,7 +8,9 @@ import {
   beginListingSellerLogin, beginListingSellerRegistration, completeListingSellerAuth, noteListingSellerRegistration,
 } from '@/lib/continuity/listing-seller-draft';
 import { anonymousAllAIResources } from '@/lib/i18n/anonymous-allai';
-import { ListingInquiry } from '@/app/listings/[slug]/CurrentSampleFiles';
+import BuyerListingDisplay from './listings/BuyerListingDisplay';
+import { BuyerSamplePreview } from './listings/BuyerAtAGlance';
+import { EvaluationButton, ListingInquiry } from '@/app/listings/[slug]/CurrentSampleFiles';
 import type { User } from '@/types';
 
 const mocks = vi.hoisted(() => ({
@@ -225,6 +227,38 @@ describe('InquiryWidget', () => {
     expect(question.value).toBe('');
     expect(screen.getByRole('button', { name: 'Ask allAI' })).toBeTruthy();
     expect(fetchMock).not.toHaveBeenCalled();
+    expect(mocks.createInquiry).not.toHaveBeenCalled();
+  });
+
+  it('focuses an editable evaluation draft, preserves edits and hands the exact text to sign-in', async () => {
+    fetchMock.mockResolvedValueOnce(Response.json({detail: 'Preview unavailable'}, {status: 404}));
+    const listing = render(<BuyerListingDisplay slug="weather-observations" evaluationEligible>
+      <BuyerSamplePreview slug="weather-observations" listingId="listing-123" />
+      <ListingInquiry listingId="listing-123" listingSlug="weather-observations" listingTitle="Weather" showSample />
+      <EvaluationButton />
+    </BuyerListingDisplay>);
+    const button = await screen.findByRole('button', {name: 'Ask about an evaluation'});
+    const question = screen.getByRole('textbox', {name: 'Your question'}) as HTMLTextAreaElement;
+    fireEvent.click(button);
+    expect(document.activeElement).toBe(question);
+    expect(question.value).toBe(anonymousAllAIResources('en').evaluation.draft);
+    const edited = 'Can I evaluate the hourly observations in CSV?';
+    fireEvent.change(question, {target: {value: edited}});
+    button.focus();
+    fireEvent.click(button);
+    expect(document.activeElement).toBe(question);
+    expect(question.value).toBe(edited);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(mocks.createInquiry).not.toHaveBeenCalled();
+
+    fireEvent.click(within(openSellerChoice()).getByRole('link', {name: 'Sign in'}));
+    listing.unmount();
+    const attempt = beginListingSellerLogin(destination);
+    expect(attempt).toBeDefined();
+    mocks.auth.isAuthenticated = true;
+    completeListingSellerAuth(attempt);
+    renderWidget();
+    expect(screen.getByText('Question for the seller').parentElement?.textContent).toContain(edited);
     expect(mocks.createInquiry).not.toHaveBeenCalled();
   });
 

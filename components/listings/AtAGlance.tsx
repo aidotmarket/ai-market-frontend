@@ -67,13 +67,14 @@ export function summaryLicenseDisplay(value: unknown): LicenseDisplay | null {
 
 // A public display overlay never changes the original seller-approved evidence.
 // Seller previews omit licenseDisplay and retain the original summary.
-export default function AtAGlance({summary, licenseDisplay, listingSummaryText}: {
+export default function AtAGlance({summary, licenseDisplay, listingSummaryText, sampleNotice}: {
+  sampleNotice?: string;
   summary?: ListingSummary | null;
   licenseDisplay?: LicenseDisplay | null;
   listingSummaryText?: string;
 }) {
   const currentDisplay = summaryLicenseDisplay(licenseDisplay);
-  if (!listingSummaryText && !hasSupportedSummaryFields(summary) && !currentDisplay) return null;
+  if (!sampleNotice && !listingSummaryText && !hasSupportedSummaryFields(summary) && !currentDisplay) return null;
   const rawDescriptions = summary?.field_descriptions?.provenance === 'absent' ? [] : summary?.field_descriptions?.value;
   const descriptions = (Array.isArray(rawDescriptions) ? rawDescriptions : []).map(detail => ({
     name: typeof detail?.name === 'string' || typeof detail?.name === 'number' ? String(detail.name) : '',
@@ -84,6 +85,10 @@ export default function AtAGlance({summary, licenseDisplay, listingSummaryText}:
     <h2 className="text-lg font-semibold text-gray-900">At a glance</h2>
     {listingSummaryText && <p id="listing-summary" className="max-w-prose text-sm leading-6 text-gray-600">{listingSummaryText}</p>}
     {summaryFields.map(([key, label]) => {
+      if (key === 'sample_availability' && sampleNotice) return <div key={key}>
+        <h3 className="text-sm font-medium text-gray-900">{label}</h3>
+        <p className="text-sm text-gray-700">{sampleNotice}</p>
+      </div>;
       const field = summary?.[key] as SummaryField<unknown> | null | undefined;
       const correction = key === 'license' ? currentDisplay : null;
       if ((!field || field.provenance === 'absent') && !correction) return null;
