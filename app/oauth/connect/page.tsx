@@ -5,7 +5,7 @@ import { useEffect, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { useAuthStore } from '@/store/auth';
 import { CONNECTOR_CONTINUATION } from '@/lib/redirect';
-import { clearConnectorContinuation, readConnectorContinuation, saveConnectorContinuation } from '@/lib/aim-data-continuation';
+import { clearConnectorContinuation, connectorRequestPath, readConnectorContinuation, saveConnectorContinuation } from '@/lib/aim-data-continuation';
 import { decideConnectorRequest, getConnectorRequest, getConnectorStatus, type ConnectorRequest } from '@/api/connector-oauth';
 
 const expiredMessage = 'This connection request expired. Go back to the app and connect again.';
@@ -32,28 +32,32 @@ export default function ConnectorConsentPage() {
   const [busy, setBusy] = useState(false);
   const [revision, setRevision] = useState(0);
   const submitting = useRef(false);
+  // Next.js rewrites the URL during hydration, dropping an empty fragment.
+  const initialFragment = useRef(typeof window !== 'undefined' &&
+    window.location.pathname === '/oauth/connect' && window.location.href.includes('#'));
 
   useEffect(() => {
     if (!hydrated || isLoading) return;
     let active = true;
-    const path = window.location.pathname + window.location.search + window.location.hash;
-    const request = CONNECTOR_CONTINUATION.exec(path)?.[1];
+    const { href, pathname, search } = window.location;
+    const request = initialFragment.current || href.includes('#') ? null : CONNECTOR_CONTINUATION.exec(pathname + search)?.[1];
     setMetadata(null);
     getConnectorStatus().then(async (status) => {
       if (!active) return;
       setEnabled(status);
       if (!status) return;
       if (!request) { setError('invalid'); return; }
-      saveConnectorContinuation(path);
+      const returnPath = connectorRequestPath(request);
+      saveConnectorContinuation(returnPath);
       if (!isAuthenticated) {
-        router.replace(`/login?redirect=${encodeURIComponent(path)}`);
+        router.replace(`/login?redirect=${encodeURIComponent(returnPath)}`);
         return;
       }
       try {
         const data = await getConnectorRequest(request);
         if (!active) return;
         if (Date.parse(data.expires_at) <= Date.now()) { clearConnectorContinuation(); setError('expired'); return; }
-        saveConnectorContinuation(path);
+        saveConnectorContinuation(returnPath);
         setOrganizationId(data.accounts.find((account) => account.kind === 'personal')?.organization_id ?? data.accounts[0]?.organization_id ?? null);
         setError('');
         setToolSet('buyer');

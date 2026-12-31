@@ -3,9 +3,9 @@
 import Link from 'next/link';
 import { useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { authSessionOwner, installAuthSessionOwnerSignals, subscribeAuthSessionOwner } from '@/lib/auth-session-owner';
-import { useSessionGeneration } from '@/hooks/useSessionGeneration';
 import { useAuthStore } from '@/store/auth';
 import type { Failure } from '@/api/provisional';
+import { agentSessionId } from '@/api/provisional-request';
 
 export const card = 'space-y-4 rounded-xl border border-gray-200 bg-white p-5 sm:p-6';
 export const button = 'inline-flex min-h-11 items-center justify-center rounded-lg bg-[#3F51B5] px-4 py-2 text-sm font-semibold text-white hover:bg-[#3545a0] disabled:opacity-50';
@@ -16,8 +16,12 @@ export const heading = 'text-xl font-semibold text-gray-900';
 const dateFormat = new Intl.DateTimeFormat('en', { dateStyle: 'medium', timeStyle: 'short' });
 export const formatDate = (date: string) => dateFormat.format(new Date(date));
 
+export function inertText(value: string) {
+  return value.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ' ').trim();
+}
+
 export function plain(value: string | null | undefined, fallback: string) {
-  const clean = value?.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ' ').trim();
+  const clean = inertText(value ?? '');
   if (!clean) return fallback;
   const segments = new Intl.Segmenter('en', { granularity: 'grapheme' }).segment(clean);
   let result = '';
@@ -123,7 +127,6 @@ type SessionProps = {
 // Discard it on logout, account changes, navigation and browser restoration.
 export function AgentSession({ path, children }: SessionProps) {
   const { hydrated, isLoading, user, token, isAuthenticated } = useAuthStore();
-  const generation = useSessionGeneration(token);
   const owner = useSyncExternalStore(subscribeAuthSessionOwner, authSessionOwner, authSessionOwner);
   useLayoutEffect(installAuthSessionOwnerSignals, []);
   if (!hydrated || isLoading) return <p role="status">Loading your account…</p>;
@@ -136,11 +139,16 @@ export function AgentSession({ path, children }: SessionProps) {
       <SignInAgain path={path} verification />
     </div>;
   }
-  return <Visit key={path + ':' + user.id + ':' + generation + ':' + owner}>{children}</Visit>;
+  const sessionId = agentSessionId(token, user.id);
+  if (!sessionId) return <SignInAgain path={path} />;
+  return <Visit key={JSON.stringify([path, user.id, owner, sessionId])} userId={user.id} sessionId={sessionId}>
+    {children}
+  </Visit>;
 }
 
-function Visit({ children }: Pick<SessionProps, 'children'>) {
+function Visit({ children, userId, sessionId }: Pick<SessionProps, 'children'> & { userId: string; sessionId: string }) {
   const [controller, setController] = useState<AbortController>();
+  const [generation, setGeneration] = useState(0);
   useLayoutEffect(() => {
     const visit = new AbortController();
     setController(visit);
@@ -148,12 +156,22 @@ function Visit({ children }: Pick<SessionProps, 'children'>) {
       visit.abort();
       setController(undefined);
     };
+    // Abort immediately, even if React batches several credential changes.
+    const unsubscribe = useAuthStore.subscribe(({ token, user }) => {
+      if (visit.signal.aborted) return;
+      if (!token || user?.id !== userId || agentSessionId(token, userId) !== sessionId) {
+        hide();
+        // A batched return to the same session leaves the Visit key unchanged.
+        setGeneration(previous => previous + 1);
+      }
+    });
     window.addEventListener('pagehide', hide);
     return () => {
+      unsubscribe();
       visit.abort();
       window.removeEventListener('pagehide', hide);
     };
-  }, []);
+  }, [userId, sessionId, generation]);
   return controller ? children(controller.signal) : null;
 }
 

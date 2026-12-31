@@ -1,4 +1,4 @@
-import { AIM_DATA_CONTINUATION, CONNECTOR_CONTINUATION, validateRedirect } from '@/lib/redirect';
+import { AIM_DATA_CONTINUATION, CONNECTOR_CONTINUATION, CONNECTOR_REQUEST_ID, connectorRequestPath, connectorReturnPath, validateRedirect } from '@/lib/redirect';
 
 export const CONTINUATION_KEY = 'aim_data_authorization_request';
 const TTL = 600_000;
@@ -47,7 +47,7 @@ export function resumeContinuation(redirect?: string | null, fallback = '/listin
 const CONNECTOR_KEY = 'connector_authorization_request';
 const CONNECTOR_STATUS_KEY = 'connector_oauth_enabled';
 const CONNECTOR_TTL = 1_800_000;
-export const connectorRequestPath = (request: string) => `/oauth/connect?request=${request}`;
+export { connectorRequestPath };
 
 export function setConnectorStatus(enabled: boolean) {
   try {
@@ -82,7 +82,7 @@ export function readConnectorContinuation(): ConnectorContinuation | null {
     const value = JSON.parse(localStorage.getItem(CONNECTOR_KEY) || 'null');
     const keys = value && Object.keys(value).sort().join(',');
     if (value && (keys === 'deadline,request' || keys === 'deadline,initiated,request' && value.initiated === true)
-      && typeof value.request === 'string' && CONNECTOR_CONTINUATION.test(connectorRequestPath(value.request))
+      && typeof value.request === 'string' && CONNECTOR_REQUEST_ID.test(value.request)
       && Number.isFinite(value.deadline) && value.deadline > Date.now()
       && value.deadline <= Date.now() + CONNECTOR_TTL) return value;
   } catch { /* Invalid or unavailable storage fails closed. */ }
@@ -105,7 +105,7 @@ export function saveConnectorContinuation(path: string): boolean {
 
 export function initiateConnectorContinuation(redirect?: string | null): boolean {
   const saved = readConnectorContinuation();
-  if (!saved || redirect !== connectorRequestPath(saved.request)) return false;
+  if (!saved || connectorReturnPath(redirect) !== connectorRequestPath(saved.request)) return false;
   try {
     localStorage.setItem(CONNECTOR_KEY, JSON.stringify({ ...saved, initiated: true }));
     return true;
@@ -114,7 +114,7 @@ export function initiateConnectorContinuation(redirect?: string | null): boolean
 
 export function resumeAuthContinuation(redirect?: string | null, fallback = '/listings'): string {
   const connector = readConnectorContinuation();
-  if (connector && (redirect === connectorRequestPath(connector.request) || redirect == null && connector.initiated === true)) {
+  if (connector && (connectorReturnPath(redirect) === connectorRequestPath(connector.request) || redirect == null && connector.initiated === true)) {
     return connectorRequestPath(connector.request);
   }
   if (CONNECTOR_CONTINUATION.test(redirect || '')) return fallback;

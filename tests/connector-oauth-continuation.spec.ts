@@ -34,29 +34,43 @@ async function mockBackend(context: BrowserContext, expired = false, firstDecisi
   return calls;
 }
 
-test('same-device continuation resumes after password login', async ({ page, context }) => {
-  await mockBackend(context);
-  await page.goto(path);
-  await expect(page).toHaveURL(/\/login\?redirect=/);
-  await page.getByRole('main').last().getByLabel('Email', { exact: true }).fill('user@example.com');
-  await page.getByLabel('Password').fill('password123');
-  await page.getByRole('button', { name: 'Log in', exact: true }).click();
-  await expect(page).toHaveURL(new RegExp(`/oauth/connect\\?request=${id}`));
-  await expect(page.getByRole('heading', { name: 'Connect Claude to ai.market' })).toBeVisible();
-  await expect(page.getByRole('radio', { name: 'Buyer' })).toBeChecked();
-  await expect(page.getByRole('main').last().getByRole('listitem')).toHaveCount(3);
-});
+for (const suffix of ['', '&provisional_guest=1']) {
+  test('refuses a trailing fragment delimiter before login ' + suffix, async ({ page, context }) => {
+    const calls = await mockBackend(context);
+    await page.goto(path + suffix + '#');
+    await expect(page.getByText('This connection request is invalid.')).toBeVisible();
+    expect(calls.metadataGets).toBe(0);
+    expect(await page.evaluate(() => localStorage.getItem('connector_authorization_request'))).toBeNull();
+  });
 
-test('consent resumes after a social callback without a redirect parameter', async ({ page, context }) => {
-  await mockBackend(context);
-  await page.goto(path);
-  await expect(page).toHaveURL(/\/login\?redirect=/);
-  await expect.poll(async () => page.evaluate(() => JSON.parse(localStorage.getItem('connector_authorization_request') || 'null')?.initiated)).toBe(true);
-  await page.evaluate(() => sessionStorage.setItem('oauth_nonce', 'nonce'));
-  await page.goto('/auth/oauth/google/callback?code=code&state=state');
-  await expect(page).toHaveURL(new RegExp(`/oauth/connect\\?request=${id}`));
-  await expect(page.getByRole('heading', { name: 'Connect Claude to ai.market' })).toBeVisible();
-});
+  test('same-device continuation resumes after password login ' + suffix, async ({ page, context }) => {
+    await mockBackend(context);
+    await page.goto(path + suffix);
+    await expect(page).toHaveURL('/login?redirect=' + encodeURIComponent(path));
+    await page.getByRole('main').last().getByLabel('Email', { exact: true }).fill('user@example.com');
+    await page.getByLabel('Password').fill('password123');
+    await page.getByRole('button', { name: 'Log in', exact: true }).click();
+    await expect(page).toHaveURL(path);
+    await expect(page.getByRole('heading', { name: 'Connect Claude to ai.market' })).toBeVisible();
+    await expect(page.getByRole('radio', { name: 'Buyer' })).toBeChecked();
+    await expect(page.getByRole('main').last().getByRole('listitem')).toHaveCount(3);
+    await page.getByRole('button', { name: 'Approve' }).click();
+    await expect(page).toHaveURL('https://auth.ai.market/oauth/authorize/complete?request=' + id);
+  });
+}
+
+for (const fragment of ['#', '#x']) {
+  test('consent resumes after a social callback without a redirect parameter ' + fragment, async ({ page, context }) => {
+    await mockBackend(context);
+    await page.goto(path);
+    await expect(page).toHaveURL(/\/login\?redirect=/);
+    await expect.poll(async () => page.evaluate(() => JSON.parse(localStorage.getItem('connector_authorization_request') || 'null')?.initiated)).toBe(true);
+    await page.evaluate(() => sessionStorage.setItem('oauth_nonce', 'nonce'));
+    await page.goto('/auth/oauth/google/callback?code=code&state=state' + fragment);
+    await expect(page).toHaveURL(path);
+    await expect(page.getByRole('heading', { name: 'Connect Claude to ai.market' })).toBeVisible();
+  });
+}
 
 test('same-device continuation survives register and email verify', async ({ page, context }) => {
   await mockBackend(context);
@@ -75,7 +89,7 @@ test('same-device continuation survives register and email verify', async ({ pag
   const verificationPage = await context.newPage();
   await verificationPage.goto('/auth/verify-email?token=mail-token');
   await expect(verificationPage.getByText("You're verified")).toBeVisible();
-  await verificationPage.getByRole('main').last().getByRole('link', { name: 'Sign in' }).click();
+  await verificationPage.getByRole('main').last().getByRole('link', { name: 'Sign in', exact: true }).click();
   await verificationPage.getByRole('main').last().getByLabel('Email', { exact: true }).fill('user@example.com');
   await verificationPage.getByLabel('Password').fill('password123');
   await verificationPage.getByRole('button', { name: 'Log in', exact: true }).click();
@@ -94,8 +108,8 @@ test('continuation older than 30 minutes does not resume in a new tab', async ({
   });
   const verificationPage = await context.newPage();
   await verificationPage.goto('/auth/verify-email?token=mail-token');
-  await expect(verificationPage.getByText('Return to the app you were connecting and start again.')).toBeVisible();
-  await expect(verificationPage.getByRole('main').last().getByRole('link', { name: 'Sign in' })).toHaveAttribute('href', '/login');
+  await expect(verificationPage.getByText('If you started in another tab, return to that tab to sign in.')).toBeVisible();
+  await expect(verificationPage.getByRole('main').last().getByRole('link', { name: 'Sign in', exact: true })).toHaveAttribute('href', '/login');
   expect(await verificationPage.evaluate(() => localStorage.getItem('connector_authorization_request'))).toBeNull();
 });
 
@@ -104,8 +118,8 @@ test('verification in another browser asks for a fresh connection', async ({ bro
   await mockBackend(context);
   const page = await context.newPage();
   await page.goto('/auth/verify-email?token=mail-token');
-  await expect(page.getByText('Return to the app you were connecting and start again.')).toBeVisible();
-  await expect(page.getByRole('main').last().getByRole('link', { name: 'Sign in' })).toHaveAttribute('href', '/login');
+  await expect(page.getByText('If you started in another tab, return to that tab to sign in.')).toBeVisible();
+  await expect(page.getByRole('main').last().getByRole('link', { name: 'Sign in', exact: true })).toHaveAttribute('href', '/login');
   await context.close();
 });
 
@@ -160,11 +174,11 @@ for (const failure of ['seller_permissions_stale', 'recent_login_required']) {
     await page.getByRole('radio', { name: 'Seller' }).check();
     await page.getByRole('button', { name: 'Approve' }).click();
     if (failure === 'recent_login_required') {
-      await page.getByRole('button', { name: 'Sign in to continue' }).click();
-      await expect(page).toHaveURL(/\/login\?reauth=connector/);
-      await page.getByRole('main').last().getByLabel('Email', { exact: true }).fill('user@example.com');
-      await page.getByLabel('Password').fill('password123');
-      await page.getByRole('button', { name: 'Log in', exact: true }).click();
+      await expect(page.getByRole('main').last().getByRole('alert')).toHaveText('Please refresh the page and try again.');
+      await context.route('**/api/v1/auth/refresh', route => route.fulfill({
+        json: { access_token: 'test-token', token_type: 'bearer' },
+      }));
+      await page.reload();
     } else {
       await expect(page.getByRole('main').last().getByRole('status')).toHaveText('Connection permissions changed. Review them and approve again.');
     }

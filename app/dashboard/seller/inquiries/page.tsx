@@ -3,6 +3,8 @@
 import { customerRefusal, INQUIRY_REFUSALS, customerActionError } from '@/lib/customerMessages';
 import { useState, useEffect, useRef, useCallback } from 'react';
 import Link from 'next/link';
+import dynamic from 'next/dynamic';
+import { sellerQuestionsEnabled } from '@/lib/agent-pages';
 import InquiryListPager from '@/components/InquiryListPager';
 import { useInquiryList } from '@/hooks/useInquiryList';
 import { replyToConversation, getConversation } from '@/api/conversations';
@@ -42,7 +44,19 @@ function sortInquiries(items: ConversationListItem[]): ConversationListItem[] {
   });
 }
 
+const AgentQuestions = sellerQuestionsEnabled() ? dynamic(() => import('./AgentQuestions')) : null;
+
 export default function SellerInquiriesPage() {
+  if (!AgentQuestions) return <BuyerInquiries />;
+  return (
+    <div className="space-y-8">
+      <BuyerInquiries />
+      <AgentQuestions />
+    </div>
+  );
+}
+
+function BuyerInquiries() {
   const { inquiries, loading, error, refetch, page, changePage, hasNext, visit, isCurrent } = useInquiryList('seller');
   const [expanded, setExpanded] = useState<{ visit: typeof visit; id: string } | null>(null);
   const expandedId = expanded && expanded.visit === visit ? expanded.id : null;

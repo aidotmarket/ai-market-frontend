@@ -1,6 +1,6 @@
 import type { NextConfig } from 'next';
 import { supportRecoveryRewrites } from './lib/support-private-policy';
-import { agentPagesEnabled } from './lib/agent-pages';
+import { agentPagesEnabled, sellerQuestionsEnabled } from './lib/agent-pages';
 import { LISTING_UUID } from './lib/listing-http-status';
 
 // Support recovery and mailbox pages supply their own CSP and bypass www redirects.
@@ -39,6 +39,7 @@ const nextConfig: NextConfig = {
         { key: 'Access-Control-Allow-Origin', value: '*' },
       ] },
       ...['/confirm/:path*', '/checkout/h/:path*', '/agent-claims/:path*', '/dashboard/agents'].map(source => ({ source, headers: privateHeaders })),
+      ...(sellerQuestionsEnabled() ? [{ source: '/dashboard/seller/inquiries', headers: privateHeaders }] : []),
       // Login and other auth pages can carry the private link in redirect.
       { source: '/:path*', has: [{ type: 'query' as const, key: 'redirect', value: '.*(?:/checkout/h/|/confirm/).*' }], headers: privateHeaders },
       ...(agentPagesEnabled() ? [{

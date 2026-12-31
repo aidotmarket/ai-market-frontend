@@ -1,6 +1,6 @@
 import { api } from '@/api/client';
-import { CONNECTOR_CONTINUATION } from '@/lib/redirect';
-import { connectorRequestPath, setConnectorStatus } from '@/lib/aim-data-continuation';
+import { CONNECTOR_REQUEST_ID } from '@/lib/redirect';
+import { setConnectorStatus } from '@/lib/aim-data-continuation';
 
 export interface ConnectorClient { client_id: string; name: string; host: string; verified: boolean }
 export interface ConnectorScope { scope: string; description: string }
@@ -41,7 +41,7 @@ export async function getConnectorStatus(): Promise<boolean> {
 }
 
 function requireRequest(request: string) {
-  if (!CONNECTOR_CONTINUATION.test(connectorRequestPath(request))) throw new Error('invalid_request');
+  if (!CONNECTOR_REQUEST_ID.test(request)) throw new Error('invalid_request');
 }
 
 function isScopeList(value: unknown): value is ConnectorScope[] {

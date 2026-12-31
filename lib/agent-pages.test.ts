@@ -35,13 +35,27 @@ it('only enables the exact string true', () => {
   expect(agents.agentPagesEnabled('true')).toBe(true);
 });
 
+it.each([undefined, 'false', 'true', 'true '])('only applies private headers to seller inquiries when enabled with %s', async value => {
+  vi.stubEnv('NEXT_PUBLIC_PROVISIONAL_AGENTS_UI_ENABLED', value === 'true' ? 'false' : 'true');
+  vi.stubEnv('NEXT_PUBLIC_PROVISIONAL_RELAY_UI_ENABLED', value);
+  expect(agents.sellerQuestionsEnabled()).toBe(value === 'true');
+  for (const path of ['/dashboard/seller/inquiries', '/dashboard/inquiries']) {
+    const response = await unstable_getResponseFromNextConfig({ url: 'https://ai.market' + path, nextConfig });
+    const enabled = value === 'true' && path === '/dashboard/seller/inquiries';
+    expect(response.headers.get('Cache-Control')).toBe(enabled ? 'no-store' : null);
+    expect(response.headers.get('Referrer-Policy')).toBe(enabled ? 'no-referrer' : 'strict-origin-when-cross-origin');
+  }
+});
+
 it('defaults to off in a browser bundle without process', () => {
   vi.stubGlobal('process', undefined);
   const enabled = agents.agentPagesEnabled();
+  const questions = agents.sellerQuestionsEnabled();
   const listing = validateRedirect('/listings/alpha', '');
   const redirect = validateRedirect(claim, '');
   vi.unstubAllGlobals();
   expect(enabled).toBe(false);
+  expect(questions).toBe(false);
   expect(listing).toBe('/listings/alpha');
   expect(redirect).toBe('');
 });

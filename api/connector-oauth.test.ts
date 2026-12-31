@@ -6,6 +6,11 @@ import { buyerPermissions, requestedBuyerPermissions, invalidBuyerMetadata, cons
 vi.mock('./client', () => ({ api: { get: vi.fn(), post: vi.fn() } }));
 beforeEach(() => vi.resetAllMocks());
 
+it('rejects a path suffix in a bare API request ID', async () => {
+  await expect(getConnectorRequest(consentId + '&provisional_guest=1')).rejects.toThrow('invalid_request');
+  expect(api.get).not.toHaveBeenCalled();
+});
+
 it('parses effective Buyer permissions and both versions while retaining requested scopes', async () => {
   vi.mocked(api.get).mockResolvedValue({ data: consentMetadata() });
   const result = await getConnectorRequest(consentId);

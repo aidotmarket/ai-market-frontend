@@ -18,7 +18,7 @@ import {
 } from '@/lib/continuity/listing-seller-draft';
 import { clearListingPasswordTwoFactorReturn } from '@/lib/continuity/listing-password-auth';
 import { authSessionOwner, isAuthSessionOwner } from '@/lib/auth-session-owner';
-import { PENDING_ACTION_CONTINUATION } from '@/lib/redirect';
+import { connectorReturnPath, PENDING_ACTION_CONTINUATION } from '@/lib/redirect';
 import { ListingSignupNavigation } from '@/lib/continuity/listing-auth-navigation';
 
 export default function LoginForm() {
@@ -46,7 +46,8 @@ export default function LoginForm() {
   const formVisit = useRef<symbol | null>(null);
   const submitting = useRef(false);
   const redirecting = useRef(false);
-  const rawRedirect = searchParams.get('redirect');
+  const redirect = searchParams.get('redirect');
+  const rawRedirect = connectorReturnPath(redirect) ?? redirect;
   const providerHint = searchParams.get('provider');
   const awaitingProviderHydration = !hydrated && (providerHint === 'google' || providerHint === 'github');
 
@@ -75,15 +76,15 @@ export default function LoginForm() {
   useEffect(() => {
     const provider = searchParams.get('provider');
     const connector = connectorStatusLoaded && connectorEnabled() && readConnectorContinuation();
-    const connectorLogin = connector && searchParams.get('redirect') === connectorRequestPath(connector.request);
+    const connectorLogin = connector && rawRedirect === connectorRequestPath(connector.request);
     if (!(aimDataEnabled() && readContinuation() || connectorLogin) || !hydrated || isAuthenticated || autoStarted.current
       || (provider !== 'google' && provider !== 'github')
       ) return;
     autoStarted.current = true;
-    startProviderOAuth(provider, searchParams.get('redirect')).catch(() => {
+    startProviderOAuth(provider, rawRedirect).catch(() => {
       setError(`Failed to connect to ${provider === 'google' ? 'Google' : 'GitHub'}. Please try again.`);
     });
-  }, [connectorStatusLoaded, hydrated, isAuthenticated, searchParams]);
+  }, [connectorStatusLoaded, hydrated, isAuthenticated, rawRedirect, searchParams]);
 
   useEffect(() => {
     if (!hydrated || !isAuthenticated || (!connectorStatusLoaded && !(aimDataEnabled() && readContinuation()))) return;
@@ -105,7 +106,7 @@ export default function LoginForm() {
       const aimSaved = aimDataEnabled() && readContinuation();
       if (!aimSaved) await getConnectorStatus().catch(() => false);
       const connector = connectorEnabled() && readConnectorContinuation();
-      const connectorLogin = connector && searchParams.get('redirect') === connectorRequestPath(connector.request);
+      const connectorLogin = connector && rawRedirect === connectorRequestPath(connector.request);
       if (!aimSaved && !connectorLogin) return;
       await useAuthStore.getState().hydrate();
       if (aimSaved && useAuthStore.getState().isAuthenticated) router.replace(requestPath(aimSaved.request));
@@ -113,7 +114,7 @@ export default function LoginForm() {
     };
     document.addEventListener('visibilitychange', visible);
     return () => document.removeEventListener('visibilitychange', visible);
-  }, [router, searchParams]);
+  }, [router, rawRedirect]);
 
   const handleResendVerification = async () => {
     setResendNote('');
@@ -250,7 +251,7 @@ export default function LoginForm() {
           </div>
         )}
 
-        {awaitingProviderHydration ? <p role="status">Preparing sign-in…</p> : <OAuthButtons mode="login" redirect={searchParams.get('redirect')} continuation={searchParams.get(LISTING_LOGIN_CONTINUATION_PARAM)} />}
+        {awaitingProviderHydration ? <p role="status">Preparing sign-in…</p> : <OAuthButtons mode="login" redirect={rawRedirect} continuation={searchParams.get(LISTING_LOGIN_CONTINUATION_PARAM)} />}
 
         <form onSubmit={handleSubmit} noValidate className="space-y-4">
           {error && (
