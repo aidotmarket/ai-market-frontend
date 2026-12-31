@@ -97,8 +97,9 @@ export async function request<T>(
   }
   const data = await response.json().catch(() => undefined);
   const current = useAuthStore.getState();
-  if (signal.aborted || current.token !== token || current.user?.id !== user.id ||
+  if (signal.aborted || current.user?.id !== user.id ||
       authSessionOwner() !== owner || (seller && current.user.role !== 'seller')) throw 'error';
+  if (current.token !== token) throw write ? 'unknown' : 'error';
   if (!response.ok) {
     if (response.status === 404) throw 'unavailable';
     if (response.status === 401) throw 'sign-in';

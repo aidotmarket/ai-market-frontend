@@ -27,7 +27,10 @@ beforeEach(() => {
     removeItem: (key: string) => { values.delete(key); },
   });
   setConnectorStatus(true);
-  vi.stubGlobal('window', { document, sessionStorage: window.sessionStorage, location: { pathname: '/oauth/connect', search: `?request=${id}`, hash: '', assign } });
+  vi.stubGlobal('window', { document, sessionStorage: window.sessionStorage, location: {
+    pathname: '/oauth/connect', search: `?request=${id}`, hash: '', assign,
+    get href() { return 'https://ai.market' + this.pathname + this.search + this.hash; },
+  } });
   vi.mocked(getConnectorStatus).mockResolvedValue(true);
   vi.mocked(getConnectorRequest).mockResolvedValue(metadata);
   vi.mocked(decideConnectorRequest).mockResolvedValue(`https://auth.ai.market/oauth/authorize/complete?request=${id}`);
@@ -43,11 +46,14 @@ it.each(['', '&provisional_guest=1'])('redirects a signed-out browser to login w
   expect(getConnectorRequest).not.toHaveBeenCalled();
 });
 
-it.each(['&provisional_guest=0', '&provisional_guest=1&provisional_guest=1', '&other=1', '&provisional_guest=1#x'])(
+it.each(['&provisional_guest=0', '&provisional_guest=1&provisional_guest=1', '&other=1', '&provisional_guest=1#x',
+  '#', '&provisional_guest=1#'])(
   'refuses a malformed suffix %s before login or metadata', async suffix => {
     const [query, fragment] = suffix.split('#');
     window.location.search += query;
-    if (fragment) window.location.hash = '#' + fragment;
+    if (fragment !== undefined) {
+      Object.defineProperty(window.location, 'href', { value: 'https://ai.market' + path + suffix });
+    }
     useAuthStore.setState({ isAuthenticated: false, user: null });
     render(<ConnectorConsentPage />);
     expect((await screen.findByRole('alert')).textContent).toContain('invalid');

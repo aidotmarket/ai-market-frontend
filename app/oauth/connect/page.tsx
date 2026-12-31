@@ -32,12 +32,14 @@ export default function ConnectorConsentPage() {
   const [busy, setBusy] = useState(false);
   const [revision, setRevision] = useState(0);
   const submitting = useRef(false);
+  // Next.js rewrites the URL during hydration, dropping an empty fragment.
+  const initialFragment = useRef(typeof window !== 'undefined' && window.location.href.includes('#'));
 
   useEffect(() => {
     if (!hydrated || isLoading) return;
     let active = true;
-    const path = window.location.pathname + window.location.search + window.location.hash;
-    const request = CONNECTOR_CONTINUATION.exec(path)?.[1];
+    const { href, pathname, search } = window.location;
+    const request = initialFragment.current || href.includes('#') ? null : CONNECTOR_CONTINUATION.exec(pathname + search)?.[1];
     setMetadata(null);
     getConnectorStatus().then(async (status) => {
       if (!active) return;

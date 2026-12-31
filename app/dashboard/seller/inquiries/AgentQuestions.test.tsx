@@ -128,7 +128,7 @@ it('rejects malformed or mismatched server data without exposing it', async () =
     { ...inbox, cursor: null, has_more: true }, { ...inbox, threads: [item, item] },
     ...[{ thread_id: 'bad' }, { principal_id: null }, { listing_revision: 'bad value' },
       { provenance_class: 'trusted' }, { warnings: [] }, { updated_at: 'yesterday' },
-      { mediation_state: 'other' }, { latest_message: { ...latest_message, author_role: 'admin' } },
+      { mediation_state: 'other' }, { latest_message: { ...latest_message, body_sanitized: null } },
     ].map(patch => ({ ...inbox, threads: [{ ...item, ...patch }] })),
   ]) {
     respond(bad);
@@ -150,6 +150,43 @@ it('rejects malformed or mismatched server data without exposing it', async () =
   await expect(setPreference(true, signal)).rejects.toBe('unknown');
 });
 
+it('explains the verified email requirement without signing out or fetching', () => {
+  useAuthStore.setState({ user: { ...user, email_verified_at: null } });
+  const { container } = render(<AgentQuestions />);
+  expect(container.querySelector('section')?.textContent).toBe('Questions from AI agents require a verified email address.');
+  expect(screen.queryByRole('button')).toBeNull();
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it('shows one unavailable message when both routes return 404', async () => {
+  respond({}, 404);
+  respond({}, 404);
+  const { container } = render(<AgentQuestions />);
+  const copy = 'Questions from AI agents are not available right now.';
+  await screen.findByText(copy);
+  expect(container.querySelectorAll('p')).toHaveLength(1);
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(screen.queryByRole('button')).toBeNull();
+});
+
+it.each([401, 403])('offers sign-in with a return to the seller inbox on %i', async status => {
+  respond({}, status);
+  respond({}, status);
+  const logout = vi.spyOn(useAuthStore.getState(), 'logout').mockResolvedValue(undefined);
+  const assign = vi.fn();
+  vi.stubGlobal('window', Object.create(window, { location: { value: { assign } } }));
+  try {
+    render(<AgentQuestions />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Sign in again' }));
+    await waitFor(() => expect(assign).toHaveBeenCalledWith('/login?redirect=%2Fdashboard%2Fseller%2Finquiries'));
+    expect(logout).toHaveBeenCalledOnce();
+    expect(screen.queryByText('Try again')).toBeNull();
+  } finally {
+    logout.mockRestore();
+    vi.unstubAllGlobals();
+  }
+});
+
 it('keeps the inbox usable but offers no toggle when preference GET returns 404', async () => {
   respond({ detail: 'Not Found' }, 404);
   respond(inbox);
@@ -161,25 +198,29 @@ it('keeps the inbox usable but offers no toggle when preference GET returns 404'
 });
 
 it('uses the returned setting and confirms opt-out before closing questions', async () => {
+  const answered = { ...item, thread_id: receipt.message_id, mediation_state: 'answered' };
+  const mixed = { ...inbox, threads: [item, answered] };
   respond({ opt_in: false });
-  respond(inbox);
+  respond(mixed);
   render(<AgentQuestions />);
   await screen.findByText('Questions are off');
   respond({ opt_in: true });
-  respond(inbox);
+  respond(mixed);
   click('Turn on questions');
   await screen.findByText('Questions are on');
   await waitFor(() => expect(button('Turn off questions').disabled).toBe(false));
   click('Turn off questions');
-  expect(screen.getByText(/closes all open questions/)).toBeTruthy();
+  expect(screen.getByText(/waiting for your reply will close/).textContent).toContain('new questions or follow-ups');
   expect(document.activeElement).toBe(button('Cancel'));
   click('Cancel');
   expect(writes()).toHaveLength(1);
   click('Turn off questions');
   respond({ opt_in: false });
-  respond({ threads: [], has_more: false, cursor: null });
+  respond({ ...mixed, threads: [{ ...item, mediation_state: 'closed' }, answered] });
   click('Confirm turn off questions');
-  await screen.findByText('No questions from AI agents yet.');
+  await screen.findByText('Closed');
+  expect(screen.getByText('Replied')).toBeTruthy();
+  expect(screen.getByText(/waiting for your reply have been closed/).textContent).toContain('new questions or follow-ups');
   expect(payload(1)).toEqual({ opt_in: false });
   expect(fetch).toHaveBeenCalledTimes(6);
 });
@@ -189,8 +230,8 @@ it('renders hostile previews and both authors as inert text, with warnings and e
   const preview = { ...latest_message, body_sanitized: hostile };
   respond({ opt_in: true });
   respond({ ...inbox, threads: [
-    { ...item, agent_label: 'unknown', title: '<script>\u2066title', latest_message: preview },
-    { ...item, thread_id: receipt.message_id, agent_label: 'agent with verified payer', slug: 'other-listing' },
+    { ...item, agent_label: 'unknown', listing_title: '<script>\u2066title', latest_message: preview },
+    { ...item, thread_id: receipt.message_id, agent_label: 'agent with verified payer', listing_slug: 'other-listing' },
   ] });
   respond({ ...history, agent_label: 'unknown', messages: [
     { ...message, ...preview }, { ...message, id: receipt.message_id, author_role: 'seller', template_id: null, body_sanitized: 'Yes.' },
@@ -199,7 +240,7 @@ it('renders hostile previews and both authors as inert text, with warnings and e
   await screen.findByText('Unverified agent');
   expect(screen.getByText('Agent with verified payer')).toBeTruthy();
   expect(screen.getByText('other-listing')).toBeTruthy();
-  click(/Unverified agent/);
+  click('View question 1');
   await screen.findByText('You');
   expect(screen.getAllByText('Untrusted agent content. Check it before acting.')).toHaveLength(3);
   expect(screen.getAllByText('<img src=x> https://example.test/ abc end')).toHaveLength(2);
@@ -209,6 +250,30 @@ it('renders hostile previews and both authors as inert text, with warnings and e
   expect(container.textContent).not.toMatch(/provisional|principal|relay|mediation/i);
 });
 
+it('uses only listing fields and labels system and unknown messages individually', async () => {
+  const facts = { author_role: 'system_facts', body_sanitized: 'Updated yesterday' };
+  const other = { author_role: 'admin', body_sanitized: 'x'.repeat(500) };
+  respond({ opt_in: true });
+  respond({ ...inbox, threads: [
+    { ...item, title: 'Alias', slug: 'alias', latest_message: facts },
+    { ...item, thread_id: receipt.message_id, listing_title: 'Sales', latest_message: other },
+  ] });
+  respond({ ...history, messages: [message, { ...message, ...facts, id: receipt.message_id },
+    { ...message, ...other, id: summary.listing_id }] });
+  render(<AgentQuestions />);
+  await screen.findByText('Listing question');
+  expect(screen.queryByText(/alias/i)).toBeNull();
+  expect(screen.getByText('ai.market')).toBeTruthy();
+  expect(screen.getByText('Unknown sender')).toBeTruthy();
+  expect(button('View question 2').textContent).toContain(other.body_sanitized);
+  click('View question 1');
+  await screen.findByText('Question history');
+  await screen.findByRole('textbox');
+  expect(screen.getAllByText('ai.market')).toHaveLength(2);
+  expect(screen.getAllByText('Unknown sender')).toHaveLength(2);
+  expect(screen.getByText('AI agent')).toBeTruthy();
+});
+
 it('limits replies to 500 characters and keeps one key per unchanged draft after an unknown result', async () => {
   const input = await open();
   expect(screen.getByText(/Web addresses and contact details/)).toBeTruthy();
@@ -216,23 +281,27 @@ it('limits replies to 500 characters and keeps one key per unchanged draft after
   expect(screen.getByText('500 of 500 characters')).toBeTruthy();
   fireEvent.change(input, { target: { value: 'x'.repeat(501) } });
   expect(input.value).toBe('💬'.repeat(500));
+  expect(screen.getByText(/text was too long/)).toBeTruthy();
   fireEvent.change(input, { target: { value: 'Yes.' } });
+  expect(screen.queryByText(/text was too long/)).toBeNull();
   fetch.mockRejectedValueOnce(new Error('Lost response'));
+  respond(history);
   respond(inbox);
   click('Send reply');
   await screen.findByText(/couldn’t confirm/);
   await waitFor(() => expect(button('Send reply').disabled).toBe(false));
   expect(writes()).toHaveLength(1);
-  expect(input.value).toBe('Yes.');
+  expect(screen.getByRole('textbox')).toHaveProperty('value', 'Yes.');
   expect(payload(0).idempotency_key).toMatch(/^[a-zA-Z0-9_-]{1,128}$/);
   respond({ detail: { code: 'relay_conflict' } }, 409);
+  respond(history);
   respond(inbox);
   click('Send reply');
   await screen.findByText(/question or listing may have changed/);
   await waitFor(() => expect(button('Send reply').disabled).toBe(false));
   expect(payload(1)).toEqual(payload(0));
-  expect(input.value).toBe('Yes.');
-  fireEvent.change(input, { target: { value: 'No.' } });
+  expect(screen.getByRole('textbox')).toHaveProperty('value', 'Yes.');
+  fireEvent.change(screen.getByRole('textbox'), { target: { value: 'No.' } });
   respond(receipt);
   respond({ ...inbox, threads: [{ ...item, mediation_state: 'answered' }] });
   click('Send reply');
@@ -244,17 +313,80 @@ it('limits replies to 500 characters and keeps one key per unchanged draft after
   expect(writes()).toHaveLength(3);
 });
 
+it('waits for the new question in history after a delivered reply loses its response', async () => {
+  const input = await open();
+  fireEvent.change(input, { target: { value: 'Yes.' } });
+  const followup = { author_role: 'agent', body_sanitized: 'Does that include holidays?' };
+  const updated_at = '2026-12-01T10:03:00Z';
+  const latest = { ...inbox, threads: [{ ...item, updated_at, latest_message: followup }] };
+  const refreshed = { ...history, updated_at, messages: [
+    message, { ...message, id: receipt.message_id, author_role: 'seller', body_sanitized: 'Yes.' },
+    { ...message, ...followup, id: summary.listing_id, created_at: updated_at },
+  ] };
+  fetch.mockRejectedValueOnce(new Error('Lost response'));
+  let finish!: (value: Response) => void;
+  fetch.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+  respond(latest);
+  click('Send reply');
+  await screen.findByText(followup.body_sanitized);
+  expect(screen.queryByRole('button', { name: 'Send reply' })).toBeNull();
+  expect(screen.getByText('Your draft')).toBeTruthy();
+  await act(async () => finish(Response.json(refreshed)));
+  expect(screen.getAllByText(followup.body_sanitized)).toHaveLength(2);
+  expect(screen.getByRole('textbox')).toHaveProperty('value', 'Yes.');
+  expect(button('Send reply').disabled).toBe(false);
+  respond(receipt);
+  respond(latest);
+  click('Send reply');
+  await screen.findByText('Reply sent.');
+  expect(payload(1)).toEqual(payload(0));
+});
+
+it.each(['Close question', 'Block agent'])('guards the draft on a failed %s and a failed history reload', async action => {
+  const input = await open();
+  fireEvent.change(input, { target: { value: 'My draft' } });
+  click(action);
+  respond({}, 422);
+  respond({}, 500);
+  respond(inbox);
+  click('Confirm ' + action.toLowerCase());
+  await screen.findByText('Try again');
+  expect(screen.queryByRole('button', { name: 'Send reply' })).toBeNull();
+  expect(screen.getByText('My draft')).toBeTruthy();
+  const copy = action === 'Block agent' ? 'We couldn’t block this agent. Please contact support.'
+    : 'We couldn’t close this question. Please try again.';
+  expect(screen.getByText(copy)).toBeTruthy();
+  expect(document.body.textContent).not.toContain('contact details');
+  respond(history);
+  click('Try again');
+  expect(await screen.findByRole('textbox')).toHaveProperty('value', 'My draft');
+  expect(screen.getByText(copy)).toBeTruthy();
+});
+
+it.each([401, 403])('offers sign-in after a refused reply with status %i', async status => {
+  const input = await open();
+  fireEvent.change(input, { target: { value: 'My draft' } });
+  respond({}, status);
+  respond(history);
+  respond(inbox);
+  click('Send reply');
+  await screen.findByRole('button', { name: 'Sign in again' });
+  expect(screen.queryByRole('button', { name: 'Send reply' })).toBeNull();
+  expect(screen.getByText('My draft')).toBeTruthy();
+});
+
 it.each([
-  [404, /no longer available/], [409, /may have changed/], [422, /couldn’t accept/],
+  [404, /no longer available/], [409, /may have changed/], [422, /couldn’t accept your reply/],
   [429, /Too many requests/], [503, /temporarily unavailable/],
 ] as const)('keeps the reply and shows a safe message on %i', async (status, copy) => {
   const input = await open();
   fireEvent.change(input, { target: { value: 'My draft' } });
   respond({ detail: { code: 'server-only' } }, status);
+  respond(history);
   respond(inbox);
   click('Send reply');
   await screen.findByText(copy);
-  expect(input.value).toBe('My draft');
+  expect(await screen.findByRole('textbox')).toHaveProperty('value', 'My draft');
   expect(document.body.textContent).not.toContain('server-only');
   expect(writes()).toHaveLength(1);
 });
@@ -279,6 +411,27 @@ it.each([
   expect(fetch).toHaveBeenCalledTimes(5);
 });
 
+it('marks a blocked agent across pages while keeping answered threads replied', async () => {
+  await open();
+  click('Block agent');
+  expect(screen.getByText(/waiting for your reply will be blocked/).textContent).toContain('Answered questions stay');
+  respond(blocked);
+  respond({ ...inbox, has_more: true, threads: [{ ...item, mediation_state: 'blocked' }] });
+  click('Confirm block agent');
+  await screen.findByText('Agent blocked.');
+  await screen.findByText('Blocked');
+  const answered = { ...item, thread_id: receipt.message_id, mediation_state: 'answered' };
+  respond({ ...inbox, threads: [answered, { ...answered, thread_id: summary.listing_id, principal_id: summary.listing_id }] });
+  click('Next');
+  await screen.findByText('Agent blocked');
+  expect(screen.getAllByText('Replied')).toHaveLength(2);
+  respond({ ...answered, messages: [message] });
+  click('View question 1');
+  await screen.findByText('Close question');
+  expect(screen.getAllByText('Agent blocked')).toHaveLength(2);
+  expect(screen.queryByText('Block agent')).toBeNull();
+});
+
 it('pages with opaque cursors and only permits replies to a pending question', async () => {
   respond({ opt_in: true });
   respond({ ...inbox, has_more: true });
@@ -298,6 +451,53 @@ it('pages with opaque cursors and only permits replies to a pending question', a
   click('Previous');
   await screen.findByText('Awaiting your reply');
   expect(screen.queryByText('Question history')).toBeNull();
+});
+
+it('keeps the selection, draft and key across rotation and shows an uncertain write', async () => {
+  const input = await open();
+  fireEvent.change(input, { target: { value: 'Private draft' } });
+  let finish!: (value: Response) => void;
+  fetch.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+  click('Send reply');
+  act(() => useAuthStore.setState({ token: 'rotated' }));
+  expect(screen.getByRole('textbox')).toBe(input);
+  expect(input.value).toBe('Private draft');
+  expect(fetch).toHaveBeenCalledTimes(4);
+  respond(history);
+  respond(inbox);
+  await act(async () => finish(Response.json(receipt)));
+  await screen.findByText(/couldn’t confirm/);
+  await waitFor(() => expect(button('Send reply').disabled).toBe(false));
+  expect(screen.getByRole('textbox')).toHaveProperty('value', 'Private draft');
+  respond(receipt);
+  respond(inbox);
+  click('Send reply');
+  await screen.findByText('Reply sent.');
+  expect(payload(1)).toEqual(payload(0));
+  expect(writes()[1][1].headers).toMatchObject({ Authorization: 'Bearer rotated', 'X-CSRF-Token': sessionCsrf('rotated') });
+});
+
+it.each(['sign out', 'account', 'owner'])('clears the seller draft on %s', async change => {
+  const input = await open();
+  fireEvent.change(input, { target: { value: 'Private draft' } });
+  respond({ opt_in: false });
+  respond(inbox);
+  act(() => {
+    if (change === 'sign out') useAuthStore.setState({ user: null, token: null, isAuthenticated: false });
+    if (change === 'account') useAuthStore.setState({ user: { ...user, id: summary.listing_id }, token: 'new' });
+    if (change === 'owner') advanceAuthSessionOwner(false);
+  });
+  expect(screen.queryByText('Question history')).toBeNull();
+  expect(screen.queryByRole('textbox')).toBeNull();
+});
+
+it('rejects reads issued under an earlier token', async () => {
+  let finish!: (value: Response) => void;
+  fetch.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+  const read = getPreference(signal);
+  useAuthStore.setState({ token: 'rotated' });
+  finish(Response.json({ opt_in: true }));
+  await expect(read).rejects.toBe('error');
 });
 
 it('drops stale reads and clears a draft on session change', async () => {

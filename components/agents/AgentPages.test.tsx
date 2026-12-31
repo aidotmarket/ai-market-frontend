@@ -9,6 +9,7 @@ import AgentInvites from '@/app/dashboard/agents/AgentInvites';
 import { useAuthStore } from '@/store/auth';
 import * as agents from '@/lib/agent-pages';
 import { sessionCsrf } from '@/lib/session-csrf';
+import { advanceAuthSessionOwner } from '@/lib/auth-session-owner';
 import { validateRedirect } from '@/lib/redirect';
 import type { User } from '@/types';
 
@@ -285,16 +286,43 @@ it.each(['confirm', 'undo'])('explains a %s blocked before sending', async actio
   expect(fetch).toHaveBeenCalledTimes(action === 'confirm' ? 1 : 2);
 });
 
-it.each(['sign out', 'leave', 'pagehide'])('discards the approval code on %s', async action => {
+it.each(['sign out', 'account change', 'session change', 'leave', 'pagehide'])('keeps approval on rotation and discards it on %s', async action => {
   respond(onlineReview);
   const tree = claim();
   await screen.findByLabelText(approval);
   enter(approval, assertion);
+  act(() => useAuthStore.setState({ token: 'refreshed' }));
+  expect(screen.getByLabelText(approval)).toHaveProperty('value', assertion);
+  if (action === 'account change' || action === 'session change') respond({}, 404);
+  if (action === 'account change') act(() => useAuthStore.setState({ user: { ...user, id: uuid(10) }, token: 'new' }));
+  if (action === 'session change') act(() => advanceAuthSessionOwner(false));
   if (action === 'sign out') act(() => useAuthStore.setState({ user: null, token: null, isAuthenticated: false }));
   if (action === 'leave') tree.unmount();
   if (action === 'pagehide') act(() => { window.dispatchEvent(new Event('pagehide')); });
   expect(screen.queryByLabelText(approval)).toBeNull();
-  expect(fetch).toHaveBeenCalledOnce();
+  if (action.endsWith('change')) await screen.findByLabelText('I have a claim code');
+  expect(fetch).toHaveBeenCalledTimes(action.endsWith('change') ? 2 : 1);
+});
+
+it('retains the claim code across rotation and reports an uncertain attachment on a second rotation', async () => {
+  respond({}, 404);
+  claim();
+  await screen.findByLabelText('I have a claim code');
+  enter('I have a claim code', code);
+  act(() => useAuthStore.setState({ token: 'refreshed' }));
+  expect(screen.getByLabelText('I have a claim code')).toHaveProperty('value', code);
+  respond(review);
+  click('Check code');
+  await screen.findByText('Attach workspace');
+  let release!: (value: Response) => void;
+  fetch.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+  confirm();
+  expect(JSON.parse(fetch.mock.calls[2][1].body).ticket).toBe(code);
+  act(() => useAuthStore.setState({ token: 'refreshed-again' }));
+  await act(async () => release(Response.json(attachment)));
+  await screen.findByText(/couldn’t tell whether/);
+  expect(screen.getByText(/may already be attached/)).toBeTruthy();
+  expect(fetch).toHaveBeenCalledTimes(3);
 });
 
 it('keeps the workspace link after an uncertain confirm and an unavailable reload', async () => {
@@ -465,7 +493,7 @@ it('lists each status and revokes an open invitation only after confirmation', a
   checkPost(2, '/invites/' + invite.invite_id + '/revoke', {});
 });
 
-it.each(['close', 'sign out', 'leave', 'pagehide'])('shows a single copyable token and clears it on %s', async action => {
+it.each(['close', 'sign out', 'account change', 'session change', 'leave', 'pagehide'])('keeps the invitation on rotation and clears it on %s', async action => {
   const storage = vi.spyOn(Storage.prototype, 'setItem');
   respond([]);
   respond([]);
@@ -481,6 +509,9 @@ it.each(['close', 'sign out', 'leave', 'pagehide'])('shows a single copyable tok
   expect(screen.queryByText(/You can’t see this code again/)).toBeNull();
   expect(document.querySelector('[role=status]')?.textContent).not.toContain(token);
   checkPost(2, '/invites', { scopes: ['workspace.read'], organization_id: null, label: null, ttl_seconds: 3600 });
+  act(() => useAuthStore.setState({ token: 'refreshed' }));
+  expect(screen.getByText(token)).toBeTruthy();
+  expect(fetch).toHaveBeenCalledTimes(3);
   click('Copy code');
   await screen.findByText('Copied.');
   expect(copy).toHaveBeenCalledWith(token);
@@ -492,8 +523,30 @@ it.each(['close', 'sign out', 'leave', 'pagehide'])('shows a single copyable tok
     expect(screen.getByText(/You can’t see this code again/)).toBeTruthy();
   }
   if (action === 'sign out') act(() => useAuthStore.setState({ user: null, token: null, isAuthenticated: false }));
+  if (action.endsWith('change')) {
+    respond([]);
+    respond([]);
+  }
+  if (action === 'account change') act(() => useAuthStore.setState({ user: { ...user, id: uuid(10) }, token: 'new' }));
+  if (action === 'session change') act(() => advanceAuthSessionOwner(false));
   if (action === 'leave') tree.unmount();
   if (action === 'pagehide') act(() => { window.dispatchEvent(new Event('pagehide')); });
+  expect(screen.queryByText(token)).toBeNull();
+  if (action.endsWith('change')) await screen.findByText('Create invitation');
+  expect(fetch).toHaveBeenCalledTimes(action.endsWith('change') ? 5 : 3);
+});
+
+it('reports an uncertain invitation when the token rotates during creation', async () => {
+  respond([]);
+  respond([]);
+  let release!: (value: Response) => void;
+  fetch.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+  render(<AgentInvites />);
+  await screen.findByText('Create invitation');
+  click('Create invitation');
+  act(() => useAuthStore.setState({ token: 'refreshed' }));
+  await act(async () => release(Response.json(issued)));
+  await screen.findByText(/couldn’t tell whether/);
   expect(screen.queryByText(token)).toBeNull();
   expect(fetch).toHaveBeenCalledTimes(3);
 });

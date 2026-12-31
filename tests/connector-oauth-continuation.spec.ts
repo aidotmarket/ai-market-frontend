@@ -35,6 +35,14 @@ async function mockBackend(context: BrowserContext, expired = false, firstDecisi
 }
 
 for (const suffix of ['', '&provisional_guest=1']) {
+  test('refuses a trailing fragment delimiter before login ' + suffix, async ({ page, context }) => {
+    const calls = await mockBackend(context);
+    await page.goto(path + suffix + '#');
+    await expect(page.getByText('This connection request is invalid.')).toBeVisible();
+    expect(calls.metadataGets).toBe(0);
+    expect(await page.evaluate(() => localStorage.getItem('connector_authorization_request'))).toBeNull();
+  });
+
   test('same-device continuation resumes after password login ' + suffix, async ({ page, context }) => {
     await mockBackend(context);
     await page.goto(path + suffix);
@@ -57,8 +65,8 @@ test('consent resumes after a social callback without a redirect parameter', asy
   await expect(page).toHaveURL(/\/login\?redirect=/);
   await expect.poll(async () => page.evaluate(() => JSON.parse(localStorage.getItem('connector_authorization_request') || 'null')?.initiated)).toBe(true);
   await page.evaluate(() => sessionStorage.setItem('oauth_nonce', 'nonce'));
-  await page.goto('/auth/oauth/google/callback?code=code&state=state');
-  await expect(page).toHaveURL(new RegExp(`/oauth/connect\\?request=${id}`));
+  await page.goto('/auth/oauth/google/callback?code=code&state=state#');
+  await expect(page).toHaveURL(path);
   await expect(page.getByRole('heading', { name: 'Connect Claude to ai.market' })).toBeVisible();
 });
 

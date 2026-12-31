@@ -3,7 +3,6 @@
 import Link from 'next/link';
 import { useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { authSessionOwner, installAuthSessionOwnerSignals, subscribeAuthSessionOwner } from '@/lib/auth-session-owner';
-import { useSessionGeneration } from '@/hooks/useSessionGeneration';
 import { useAuthStore } from '@/store/auth';
 import type { Failure } from '@/api/provisional';
 
@@ -127,7 +126,6 @@ type SessionProps = {
 // Discard it on logout, account changes, navigation and browser restoration.
 export function AgentSession({ path, children }: SessionProps) {
   const { hydrated, isLoading, user, token, isAuthenticated } = useAuthStore();
-  const generation = useSessionGeneration(token);
   const owner = useSyncExternalStore(subscribeAuthSessionOwner, authSessionOwner, authSessionOwner);
   useLayoutEffect(installAuthSessionOwnerSignals, []);
   if (!hydrated || isLoading) return <p role="status">Loading your account…</p>;
@@ -140,7 +138,7 @@ export function AgentSession({ path, children }: SessionProps) {
       <SignInAgain path={path} verification />
     </div>;
   }
-  return <Visit key={path + ':' + user.id + ':' + generation + ':' + owner}>{children}</Visit>;
+  return <Visit key={path + ':' + user.id + ':' + owner}>{children}</Visit>;
 }
 
 function Visit({ children }: Pick<SessionProps, 'children'>) {

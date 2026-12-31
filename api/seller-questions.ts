@@ -43,8 +43,9 @@ function summary(data: Record<string, unknown>) {
 
 function preview(value: unknown) {
   const data = record(value);
-  const author = data.author_role;
-  if (author !== 'agent' && author !== 'seller') return invalid();
+  const role = data.author_role;
+  const author: 'agent' | 'seller' | 'system_facts' | 'unknown' =
+    role === 'agent' || role === 'seller' || role === 'system_facts' ? role : 'unknown';
   return { author, body: text(data.body_sanitized) };
 }
 
@@ -52,8 +53,8 @@ function item(value: unknown) {
   const data = record(value);
   return {
     ...summary(data),
-    title: nullable(data.title ?? data.listing_title ?? null, text),
-    slug: nullable(data.slug ?? data.listing_slug ?? null, text),
+    title: nullable(data.listing_title ?? null, text),
+    slug: nullable(data.listing_slug ?? null, text),
     latest: nullable(data.latest_message, preview),
   };
 }

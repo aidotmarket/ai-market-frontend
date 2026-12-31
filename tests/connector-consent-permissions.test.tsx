@@ -17,7 +17,10 @@ const postPath = `/connector-oauth/requests/${consentId}/decision`;
 beforeEach(() => {
   vi.resetAllMocks(); localStorage.clear(); sessionStorage.clear();
   metadata = consentMetadata();
-  vi.stubGlobal('window', { document, location: { pathname: '/oauth/connect', search: `?request=${consentId}`, hash: '', assign } });
+  vi.stubGlobal('window', { document, location: {
+    href: `https://ai.market/oauth/connect?request=${consentId}`,
+    pathname: '/oauth/connect', search: `?request=${consentId}`, hash: '', assign,
+  } });
   vi.mocked(api.get).mockImplementation(async url => ({ data: url === '/connector-oauth/status' ? { enabled: true } : metadata }));
   vi.mocked(api.post).mockResolvedValue({ data: { continue_url: `https://auth.ai.market/oauth/authorize/complete?request=${consentId}` } });
   useAuthStore.setState({ hydrated: true, isLoading: false, isAuthenticated: true, user: { id: 'user', email: 'user@example.com' } as never });
