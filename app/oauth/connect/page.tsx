@@ -33,7 +33,8 @@ export default function ConnectorConsentPage() {
   const [revision, setRevision] = useState(0);
   const submitting = useRef(false);
   // Next.js rewrites the URL during hydration, dropping an empty fragment.
-  const initialFragment = useRef(typeof window !== 'undefined' && window.location.href.includes('#'));
+  const initialFragment = useRef(typeof window !== 'undefined' &&
+    window.location.pathname === '/oauth/connect' && window.location.href.includes('#'));
 
   useEffect(() => {
     if (!hydrated || isLoading) return;

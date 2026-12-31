@@ -59,16 +59,18 @@ for (const suffix of ['', '&provisional_guest=1']) {
   });
 }
 
-test('consent resumes after a social callback without a redirect parameter', async ({ page, context }) => {
-  await mockBackend(context);
-  await page.goto(path);
-  await expect(page).toHaveURL(/\/login\?redirect=/);
-  await expect.poll(async () => page.evaluate(() => JSON.parse(localStorage.getItem('connector_authorization_request') || 'null')?.initiated)).toBe(true);
-  await page.evaluate(() => sessionStorage.setItem('oauth_nonce', 'nonce'));
-  await page.goto('/auth/oauth/google/callback?code=code&state=state#');
-  await expect(page).toHaveURL(path);
-  await expect(page.getByRole('heading', { name: 'Connect Claude to ai.market' })).toBeVisible();
-});
+for (const fragment of ['#', '#x']) {
+  test('consent resumes after a social callback without a redirect parameter ' + fragment, async ({ page, context }) => {
+    await mockBackend(context);
+    await page.goto(path);
+    await expect(page).toHaveURL(/\/login\?redirect=/);
+    await expect.poll(async () => page.evaluate(() => JSON.parse(localStorage.getItem('connector_authorization_request') || 'null')?.initiated)).toBe(true);
+    await page.evaluate(() => sessionStorage.setItem('oauth_nonce', 'nonce'));
+    await page.goto('/auth/oauth/google/callback?code=code&state=state' + fragment);
+    await expect(page).toHaveURL(path);
+    await expect(page.getByRole('heading', { name: 'Connect Claude to ai.market' })).toBeVisible();
+  });
+}
 
 test('same-device continuation survives register and email verify', async ({ page, context }) => {
   await mockBackend(context);

@@ -5,6 +5,7 @@ import { useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode
 import { authSessionOwner, installAuthSessionOwnerSignals, subscribeAuthSessionOwner } from '@/lib/auth-session-owner';
 import { useAuthStore } from '@/store/auth';
 import type { Failure } from '@/api/provisional';
+import { agentSessionId } from '@/api/provisional-request';
 
 export const card = 'space-y-4 rounded-xl border border-gray-200 bg-white p-5 sm:p-6';
 export const button = 'inline-flex min-h-11 items-center justify-center rounded-lg bg-[#3F51B5] px-4 py-2 text-sm font-semibold text-white hover:bg-[#3545a0] disabled:opacity-50';
@@ -138,10 +139,14 @@ export function AgentSession({ path, children }: SessionProps) {
       <SignInAgain path={path} verification />
     </div>;
   }
-  return <Visit key={path + ':' + user.id + ':' + owner}>{children}</Visit>;
+  const sessionId = agentSessionId(token, user.id);
+  if (!sessionId) return <SignInAgain path={path} />;
+  return <Visit key={JSON.stringify([path, user.id, owner, sessionId])} userId={user.id} sessionId={sessionId}>
+    {children}
+  </Visit>;
 }
 
-function Visit({ children }: Pick<SessionProps, 'children'>) {
+function Visit({ children, userId, sessionId }: Pick<SessionProps, 'children'> & { userId: string; sessionId: string }) {
   const [controller, setController] = useState<AbortController>();
   useLayoutEffect(() => {
     const visit = new AbortController();
@@ -150,12 +155,17 @@ function Visit({ children }: Pick<SessionProps, 'children'>) {
       visit.abort();
       setController(undefined);
     };
+    // Abort immediately, even if React batches several credential changes.
+    const unsubscribe = useAuthStore.subscribe(({ token, user }) => {
+      if (!token || user?.id !== userId || agentSessionId(token, userId) !== sessionId) hide();
+    });
     window.addEventListener('pagehide', hide);
     return () => {
+      unsubscribe();
       visit.abort();
       window.removeEventListener('pagehide', hide);
     };
-  }, []);
+  }, [userId, sessionId]);
   return controller ? children(controller.signal) : null;
 }
 

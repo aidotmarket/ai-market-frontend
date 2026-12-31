@@ -4,6 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { useAuthStore } from '@/store/auth';
 import { sessionCsrf } from '@/lib/session-csrf';
 import { advanceAuthSessionOwner } from '@/lib/auth-session-owner';
+import { accessToken, refreshWith, rotationCases } from '@/tests/fixtures/agent-session';
 import type { User } from '@/types';
 import { getPreference, getThreads, getThread, replyToThread, setPreference, closeThread, blockAgent } from '@/api/seller-questions';
 import AgentQuestions from './AgentQuestions';
@@ -12,7 +13,8 @@ vi.mock('@/api/conversations', () => ({ getMyConversations: vi.fn().mockResolved
 
 const created = '2026-12-01T10:00:00Z';
 const user = { id: '00000000-0000-4000-8000-000000000001', role: 'seller', status: 'active', email_verified_at: created } as User;
-const token = 'seller-test-token';
+const token = accessToken(user.id);
+const rotated = accessToken(user.id, 'session-1', 'rotated');
 const provenance_class = 'untrusted_agent_origin';
 const summary = {
   thread_id: '00000000-0000-4000-8000-000000000002',
@@ -52,14 +54,15 @@ beforeEach(() => {
 });
 afterEach(() => {
   cleanup();
+  vi.restoreAllMocks();
   vi.unstubAllEnvs();
   vi.unstubAllGlobals();
 });
 
-async function open() {
+async function open(thread = history) {
   respond({ opt_in: false });
   respond(inbox);
-  respond(history);
+  respond(thread);
   render(<AgentQuestions />);
   fireEvent.click(await screen.findByRole('button', { name: /View question/ }));
   return await screen.findByRole('textbox') as HTMLTextAreaElement;
@@ -180,7 +183,7 @@ it.each([401, 403])('offers sign-in with a return to the seller inbox on %i', as
     fireEvent.click(await screen.findByRole('button', { name: 'Sign in again' }));
     await waitFor(() => expect(assign).toHaveBeenCalledWith('/login?redirect=%2Fdashboard%2Fseller%2Finquiries'));
     expect(logout).toHaveBeenCalledOnce();
-    expect(screen.queryByText('Try again')).toBeNull();
+    expect(!!screen.queryByText('Try again')).toBe(status === 401);
   } finally {
     logout.mockRestore();
     vi.unstubAllGlobals();
@@ -240,7 +243,10 @@ it('renders hostile previews and both authors as inert text, with warnings and e
   await screen.findByText('Unverified agent');
   expect(screen.getByText('Agent with verified payer')).toBeTruthy();
   expect(screen.getByText('other-listing')).toBeTruthy();
-  click('View question 1');
+  const first = button('View question 1 <script> title Awaiting your reply');
+  expect(first.contains(screen.getByText('<img src=x> https://example.test/ abc end'))).toBe(false);
+  expect(first.contains(screen.getAllByText('Untrusted agent content. Check it before acting.')[0])).toBe(false);
+  fireEvent.click(first);
   await screen.findByText('You');
   expect(screen.getAllByText('Untrusted agent content. Check it before acting.')).toHaveLength(3);
   expect(screen.getAllByText('<img src=x> https://example.test/ abc end')).toHaveLength(2);
@@ -265,8 +271,8 @@ it('uses only listing fields and labels system and unknown messages individually
   expect(screen.queryByText(/alias/i)).toBeNull();
   expect(screen.getByText('ai.market')).toBeTruthy();
   expect(screen.getByText('Unknown sender')).toBeTruthy();
-  expect(button('View question 2').textContent).toContain(other.body_sanitized);
-  click('View question 1');
+  expect(button('View question 2 Sales Awaiting your reply').closest('li')?.textContent).toContain(other.body_sanitized);
+  click('View question 1 Listing question Awaiting your reply');
   await screen.findByText('Question history');
   await screen.findByRole('textbox');
   expect(screen.getAllByText('ai.market')).toHaveLength(2);
@@ -315,12 +321,13 @@ it('limits replies to 500 characters and keeps one key per unchanged draft after
 
 it('waits for the new question in history after a delivered reply loses its response', async () => {
   const input = await open();
-  fireEvent.change(input, { target: { value: 'Yes.' } });
+  const body = '  Yes.\n';
+  fireEvent.change(input, { target: { value: body } });
   const followup = { author_role: 'agent', body_sanitized: 'Does that include holidays?' };
   const updated_at = '2026-12-01T10:03:00Z';
   const latest = { ...inbox, threads: [{ ...item, updated_at, latest_message: followup }] };
   const refreshed = { ...history, updated_at, messages: [
-    message, { ...message, id: receipt.message_id, author_role: 'seller', body_sanitized: 'Yes.' },
+    message, { ...message, id: receipt.message_id, author_role: 'seller', body_sanitized: body },
     { ...message, ...followup, id: summary.listing_id, created_at: updated_at },
   ] };
   fetch.mockRejectedValueOnce(new Error('Lost response'));
@@ -333,13 +340,54 @@ it('waits for the new question in history after a delivered reply loses its resp
   expect(screen.getByText('Your draft')).toBeTruthy();
   await act(async () => finish(Response.json(refreshed)));
   expect(screen.getAllByText(followup.body_sanitized)).toHaveLength(2);
-  expect(screen.getByRole('textbox')).toHaveProperty('value', 'Yes.');
-  expect(button('Send reply').disabled).toBe(false);
-  respond(receipt);
-  respond(latest);
+  expect(screen.getByRole('textbox')).toHaveProperty('value', body);
+  expect(screen.getByText(/Your earlier reply was delivered/)).toBeTruthy();
+  expect(button('Send reply').disabled).toBe(true);
+  click('Send reply');
+  expect(writes()).toHaveLength(1);
+  fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Only weekends.' } });
+  respond({ ...receipt, message_id: summary.principal_id });
+  respond({ ...inbox, threads: [{ ...item, mediation_state: 'answered' }] });
   click('Send reply');
   await screen.findByText('Reply sent.');
+  expect(payload(1).idempotency_key).not.toBe(payload(0).idempotency_key);
+  expect(payload(1).body).toBe('Only weekends.');
+});
+
+it('recognizes a delivered reply without a follow-up and keeps the draft', async () => {
+  const input = await open();
+  fireEvent.change(input, { target: { value: 'Yes.' } });
+  fetch.mockRejectedValueOnce(new Error('Lost response'));
+  const answer = { ...message, id: receipt.message_id, author_role: 'seller', body_sanitized: 'Yes.' };
+  respond({ ...history, mediation_state: 'answered', messages: [message, answer] });
+  respond({ ...inbox, threads: [{ ...item, mediation_state: 'answered', latest_message: answer }] });
+  click('Send reply');
+  await screen.findByText('Your earlier reply was delivered.');
+  expect(screen.getByText('Your draft')).toBeTruthy();
+  expect(screen.queryByText('Send reply')).toBeNull();
+  expect(screen.queryByText('Reply sent.')).toBeNull();
+  expect(writes()).toHaveLength(1);
+});
+
+it('retries an undelivered reply despite identical earlier text and rejects a pending replay of the old message', async () => {
+  const answer = { ...message, id: receipt.message_id, author_role: 'seller', body_sanitized: 'Yes.' };
+  const earlier = { ...history, messages: [message, answer, { ...message, id: summary.listing_id }] };
+  const input = await open(earlier);
+  fireEvent.change(input, { target: { value: 'Yes.' } });
+  fetch.mockRejectedValueOnce(new Error('Lost response'));
+  respond(earlier);
+  respond(inbox);
+  click('Send reply');
+  await screen.findByText(/couldn’t confirm/);
+  await waitFor(() => expect(button('Send reply').disabled).toBe(false));
+  respond({ ...receipt, mediation_state: 'pending' });
+  respond(earlier);
+  respond(inbox);
+  click('Send reply');
+  await screen.findByText(/Your earlier reply was delivered/);
   expect(payload(1)).toEqual(payload(0));
+  expect(screen.queryByText('Reply sent.')).toBeNull();
+  expect(await screen.findByRole('button', { name: 'Send reply' })).toHaveProperty('disabled', true);
 });
 
 it.each(['Close question', 'Block agent'])('guards the draft on a failed %s and a failed history reload', async action => {
@@ -367,12 +415,79 @@ it.each([401, 403])('offers sign-in after a refused reply with status %i', async
   const input = await open();
   fireEvent.change(input, { target: { value: 'My draft' } });
   respond({}, status);
-  respond(history);
-  respond(inbox);
+  if (status === 403) {
+    respond(history);
+    respond(inbox);
+  }
   click('Send reply');
   await screen.findByRole('button', { name: 'Sign in again' });
   expect(screen.queryByRole('button', { name: 'Send reply' })).toBeNull();
-  expect(screen.getByText('My draft')).toBeTruthy();
+  if (status === 403) {
+    expect(screen.getByText('My draft')).toBeTruthy();
+    return;
+  }
+  const draft = screen.getByRole('textbox');
+  fireEvent.change(draft, { target: { value: 'Edited draft' } });
+  respond(history);
+  click('Try again');
+  expect(await screen.findByRole('textbox')).toHaveProperty('value', 'Edited draft');
+  await screen.findByText('Send reply');
+  expect(writes()).toHaveLength(1);
+});
+
+it.each(['opening', 'replying'])('reads the thread once after refreshing the same session after a 401 while %s', async action => {
+  if (action === 'opening') {
+    respond({ opt_in: true });
+    respond(inbox);
+    respond({}, 401);
+    render(<AgentQuestions />);
+    fireEvent.click(await screen.findByRole('button', { name: /View question/ }));
+  } else {
+    const input = await open();
+    fireEvent.change(input, { target: { value: 'My draft' } });
+    respond({}, 401);
+    click('Send reply');
+  }
+  await screen.findByRole('button', { name: 'Try again' });
+  const count = fetch.mock.calls.length;
+  respond(history);
+  await act(() => refreshWith(rotated));
+  const draft = await screen.findByRole('textbox');
+  expect(draft).toHaveProperty('value', action === 'replying' ? 'My draft' : '');
+  expect(fetch).toHaveBeenCalledTimes(count + 1);
+  expect(fetch.mock.calls[count][1].headers).toMatchObject({ Authorization: 'Bearer ' + rotated });
+  expect(writes()).toHaveLength(action === 'replying' ? 1 : 0);
+  expect(screen.queryByText('Sign in again')).toBeNull();
+});
+
+it('reads with the refreshed token when the reply 401 arrives after rotation', async () => {
+  const input = await open();
+  fireEvent.change(input, { target: { value: 'My draft' } });
+  let finish!: (value: Response) => void;
+  fetch.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+  click('Send reply');
+  await act(() => refreshWith(rotated));
+  respond(history);
+  await act(async () => finish(Response.json({}, { status: 401 })));
+  expect(await screen.findByRole('textbox')).toHaveProperty('value', 'My draft');
+  expect(fetch).toHaveBeenCalledTimes(5);
+  expect(fetch.mock.calls[4][1].headers).toMatchObject({ Authorization: 'Bearer ' + rotated });
+  expect(writes()).toHaveLength(1);
+});
+
+it('retries failed inbox reads once per new token, including when the new token also gets a 401', async () => {
+  respond({ opt_in: true });
+  respond({}, 401);
+  render(<AgentQuestions />);
+  await screen.findByText('Try again');
+  respond({}, 401);
+  await act(() => refreshWith(rotated));
+  await screen.findByText('Try again');
+  expect(fetch).toHaveBeenCalledTimes(3);
+  respond(inbox);
+  click('Try again');
+  await screen.findByText('View question');
+  expect(fetch).toHaveBeenCalledTimes(4);
 });
 
 it.each([
@@ -426,7 +541,7 @@ it('marks a blocked agent across pages while keeping answered threads replied', 
   await screen.findByText('Agent blocked');
   expect(screen.getAllByText('Replied')).toHaveLength(2);
   respond({ ...answered, messages: [message] });
-  click('View question 1');
+  click('View question 1 Listing question Replied');
   await screen.findByText('Close question');
   expect(screen.getAllByText('Agent blocked')).toHaveLength(2);
   expect(screen.queryByText('Block agent')).toBeNull();
@@ -459,7 +574,7 @@ it('keeps the selection, draft and key across rotation and shows an uncertain wr
   let finish!: (value: Response) => void;
   fetch.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
   click('Send reply');
-  act(() => useAuthStore.setState({ token: 'rotated' }));
+  await act(() => refreshWith(rotated));
   expect(screen.getByRole('textbox')).toBe(input);
   expect(input.value).toBe('Private draft');
   expect(fetch).toHaveBeenCalledTimes(4);
@@ -474,7 +589,7 @@ it('keeps the selection, draft and key across rotation and shows an uncertain wr
   click('Send reply');
   await screen.findByText('Reply sent.');
   expect(payload(1)).toEqual(payload(0));
-  expect(writes()[1][1].headers).toMatchObject({ Authorization: 'Bearer rotated', 'X-CSRF-Token': sessionCsrf('rotated') });
+  expect(writes()[1][1].headers).toMatchObject({ Authorization: 'Bearer ' + rotated, 'X-CSRF-Token': sessionCsrf(rotated) });
 });
 
 it.each(['sign out', 'account', 'owner'])('clears the seller draft on %s', async change => {
@@ -484,18 +599,34 @@ it.each(['sign out', 'account', 'owner'])('clears the seller draft on %s', async
   respond(inbox);
   act(() => {
     if (change === 'sign out') useAuthStore.setState({ user: null, token: null, isAuthenticated: false });
-    if (change === 'account') useAuthStore.setState({ user: { ...user, id: summary.listing_id }, token: 'new' });
+    if (change === 'account') useAuthStore.setState({ user: { ...user, id: summary.listing_id }, token: accessToken(summary.listing_id) });
     if (change === 'owner') advanceAuthSessionOwner(false);
   });
   expect(screen.queryByText('Question history')).toBeNull();
   expect(screen.queryByRole('textbox')).toBeNull();
 });
 
+it.each(rotationCases(user.id))('discards the seller visit on a silent refresh with %s', async (_, next, newSession) => {
+  const input = await open();
+  fireEvent.change(input, { target: { value: 'Private draft' } });
+  if (newSession) {
+    respond({ opt_in: false });
+    respond({ ...inbox, threads: [] });
+  }
+  await act(() => refreshWith(next));
+  expect(screen.queryByText('Question history')).toBeNull();
+  expect(document.body.textContent).not.toContain('Private draft');
+  expect(document.body.textContent).not.toContain(latest_message.body_sanitized);
+  expect(fetch.mock.calls[2][1].signal?.aborted).toBe(true);
+  if (!newSession) await expect(getPreference(signal)).rejects.toBe('error');
+  expect(fetch).toHaveBeenCalledTimes(newSession ? 5 : 3);
+});
+
 it('rejects reads issued under an earlier token', async () => {
   let finish!: (value: Response) => void;
   fetch.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
   const read = getPreference(signal);
-  useAuthStore.setState({ token: 'rotated' });
+  useAuthStore.setState({ token: rotated });
   finish(Response.json({ opt_in: true }));
   await expect(read).rejects.toBe('error');
 });

@@ -1,6 +1,6 @@
 import { agentPagesEnabled, sellerQuestionsEnabled } from '@/lib/agent-pages';
 import { isLegacyActionAuthError } from '@/lib/action-auth-error';
-import { authSessionOwner } from '@/lib/auth-session-owner';
+import { accessTokenSessionClaims, authSessionOwner } from '@/lib/auth-session-owner';
 import { LISTING_UUID } from '@/lib/listing-http-status';
 import { sessionCsrf } from '@/lib/session-csrf';
 import { useAuthStore } from '@/store/auth';
@@ -59,7 +59,15 @@ export function only(value: unknown, expected: string) {
 }
 
 export type Failure = 'unavailable' | 'sign-in' | 'rate-limited' | 'offline' | 'unknown' | 'error';
-export type SellerFailure = Failure | 'conflict' | 'invalid';
+export type SellerFailure = Failure | 'conflict' | 'invalid' | 'unauthorized';
+
+// Browser consistency check only. The backend authenticates the bearer.
+export function agentSessionId(token: string, userId: string) {
+  if (!userId || !/^[\w-]+\.[\w-]+\.[\w-]+$/.test(token)) return null;
+  const claims = accessTokenSessionClaims(token);
+  return claims?.sub === userId && typeof claims.session_id === 'string' && claims.session_id.trim()
+    ? claims.session_id : null;
+}
 
 type Options = {
   seller?: boolean;
@@ -77,7 +85,7 @@ export async function request<T>(
   const enabled = seller ? sellerQuestionsEnabled() && user?.role === 'seller' && user.status === 'active'
     : agentPagesEnabled();
   if (!enabled || !token || !user?.email_verified_at || !hydrated ||
-      isLoading || !isAuthenticated || signal.aborted) throw 'error';
+      isLoading || !isAuthenticated || signal.aborted || !agentSessionId(token, user.id)) throw 'error';
   const write = method !== 'GET';
   const headers: Record<string, string> = { Authorization: 'Bearer ' + token };
   if (ticket) headers['X-Claim-Ticket'] = ticket;
@@ -99,6 +107,9 @@ export async function request<T>(
   const current = useAuthStore.getState();
   if (signal.aborted || current.user?.id !== user.id ||
       authSessionOwner() !== owner || (seller && current.user.role !== 'seller')) throw 'error';
+  // A refresh may have finished while the 401 was in flight. Let the seller
+  // retry the read with the new credential, even for a refused write.
+  if (seller && response.status === 401) throw 'unauthorized';
   if (current.token !== token) throw write ? 'unknown' : 'error';
   if (!response.ok) {
     if (response.status === 404) throw 'unavailable';

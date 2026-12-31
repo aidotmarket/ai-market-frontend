@@ -12,6 +12,7 @@ import { sessionCsrf } from '@/lib/session-csrf';
 import { advanceAuthSessionOwner } from '@/lib/auth-session-owner';
 import { validateRedirect } from '@/lib/redirect';
 import type { User } from '@/types';
+import { accessToken, rotationCases, refreshWith } from '@/tests/fixtures/agent-session';
 
 vi.mock('next/navigation', () => ({ notFound: () => { throw new Error('notFound'); } }));
 
@@ -20,11 +21,12 @@ const path = '/agent-claims/' + id;
 const code = 'private-code-123' + 'a'.repeat(27);
 const assertion = 'private-approval_' + 'b'.repeat(68) + 'Q';
 const token = 'private-token-456' + 'b'.repeat(26);
-const session = 'session-1';
 const created = '2026-01-10T12:00:00Z';
 const expires = '2099-01-10T12:00:00Z';
 const uuid = (number: number) => '11111111-1111-4111-8111-' + String(number).padStart(12, '0');
 const user = { id: uuid(2), role: 'buyer', status: 'active', email_verified_at: created } as User;
+const session = accessToken(user.id);
+const refreshed = accessToken(user.id, 'session-1', 'refreshed');
 const organization = uuid(3);
 
 // ReviewResult, AttachmentResult and the other buyer endpoints at backend 504fd770.
@@ -291,10 +293,10 @@ it.each(['sign out', 'account change', 'session change', 'leave', 'pagehide'])('
   const tree = claim();
   await screen.findByLabelText(approval);
   enter(approval, assertion);
-  act(() => useAuthStore.setState({ token: 'refreshed' }));
+  await act(() => refreshWith(refreshed));
   expect(screen.getByLabelText(approval)).toHaveProperty('value', assertion);
   if (action === 'account change' || action === 'session change') respond({}, 404);
-  if (action === 'account change') act(() => useAuthStore.setState({ user: { ...user, id: uuid(10) }, token: 'new' }));
+  if (action === 'account change') act(() => useAuthStore.setState({ user: { ...user, id: uuid(10) }, token: accessToken(uuid(10)) }));
   if (action === 'session change') act(() => advanceAuthSessionOwner(false));
   if (action === 'sign out') act(() => useAuthStore.setState({ user: null, token: null, isAuthenticated: false }));
   if (action === 'leave') tree.unmount();
@@ -304,12 +306,27 @@ it.each(['sign out', 'account change', 'session change', 'leave', 'pagehide'])('
   expect(fetch).toHaveBeenCalledTimes(action.endsWith('change') ? 2 : 1);
 });
 
+it.each(rotationCases(user.id))(
+  'discards the claim and approval on a silent refresh with %s', async (_, next, newSession) => {
+    respond(onlineReview);
+    claim();
+    await screen.findByLabelText(approval);
+    enter(approval, assertion);
+    if (newSession) respond({}, 404);
+    await act(() => refreshWith(next));
+    expect(screen.queryByLabelText(approval)).toBeNull();
+    expect(screen.queryByText('Climate research')).toBeNull();
+    expect(fetch.mock.calls[0][1].signal.aborted).toBe(true);
+    expect(fetch).toHaveBeenCalledTimes(newSession ? 2 : 1);
+  },
+);
+
 it('retains the claim code across rotation and reports an uncertain attachment on a second rotation', async () => {
   respond({}, 404);
   claim();
   await screen.findByLabelText('I have a claim code');
   enter('I have a claim code', code);
-  act(() => useAuthStore.setState({ token: 'refreshed' }));
+  act(() => useAuthStore.setState({ token: refreshed }));
   expect(screen.getByLabelText('I have a claim code')).toHaveProperty('value', code);
   respond(review);
   click('Check code');
@@ -318,7 +335,7 @@ it('retains the claim code across rotation and reports an uncertain attachment o
   fetch.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
   confirm();
   expect(JSON.parse(fetch.mock.calls[2][1].body).ticket).toBe(code);
-  act(() => useAuthStore.setState({ token: 'refreshed-again' }));
+  act(() => useAuthStore.setState({ token: accessToken(user.id, 'session-1', 'again') }));
   await act(async () => release(Response.json(attachment)));
   await screen.findByText(/couldn’t tell whether/);
   expect(screen.getByText(/may already be attached/)).toBeTruthy();
@@ -509,7 +526,7 @@ it.each(['close', 'sign out', 'account change', 'session change', 'leave', 'page
   expect(screen.queryByText(/You can’t see this code again/)).toBeNull();
   expect(document.querySelector('[role=status]')?.textContent).not.toContain(token);
   checkPost(2, '/invites', { scopes: ['workspace.read'], organization_id: null, label: null, ttl_seconds: 3600 });
-  act(() => useAuthStore.setState({ token: 'refreshed' }));
+  await act(() => refreshWith(refreshed));
   expect(screen.getByText(token)).toBeTruthy();
   expect(fetch).toHaveBeenCalledTimes(3);
   click('Copy code');
@@ -527,7 +544,7 @@ it.each(['close', 'sign out', 'account change', 'session change', 'leave', 'page
     respond([]);
     respond([]);
   }
-  if (action === 'account change') act(() => useAuthStore.setState({ user: { ...user, id: uuid(10) }, token: 'new' }));
+  if (action === 'account change') act(() => useAuthStore.setState({ user: { ...user, id: uuid(10) }, token: accessToken(uuid(10)) }));
   if (action === 'session change') act(() => advanceAuthSessionOwner(false));
   if (action === 'leave') tree.unmount();
   if (action === 'pagehide') act(() => { window.dispatchEvent(new Event('pagehide')); });
@@ -535,6 +552,26 @@ it.each(['close', 'sign out', 'account change', 'session change', 'leave', 'page
   if (action.endsWith('change')) await screen.findByText('Create invitation');
   expect(fetch).toHaveBeenCalledTimes(action.endsWith('change') ? 5 : 3);
 });
+
+it.each(rotationCases(user.id))(
+  'discards the invitation and workspace list on a silent refresh with %s', async (_, next, newSession) => {
+    respond([listed]);
+    respond([]);
+    respond(issued);
+    render(<AgentsPage />);
+    await screen.findByText('Climate research');
+    click('Create invitation');
+    await screen.findByText(token);
+    if (newSession) {
+      respond([]);
+      respond([]);
+    }
+    await act(() => refreshWith(next));
+    expect(screen.queryByText(token)).toBeNull();
+    expect(screen.queryByText('Climate research')).toBeNull();
+    expect(fetch).toHaveBeenCalledTimes(newSession ? 5 : 3);
+  },
+);
 
 it('reports an uncertain invitation when the token rotates during creation', async () => {
   respond([]);
@@ -544,7 +581,7 @@ it('reports an uncertain invitation when the token rotates during creation', asy
   render(<AgentInvites />);
   await screen.findByText('Create invitation');
   click('Create invitation');
-  act(() => useAuthStore.setState({ token: 'refreshed' }));
+  act(() => useAuthStore.setState({ token: refreshed }));
   await act(async () => release(Response.json(issued)));
   await screen.findByText(/couldn’t tell whether/);
   expect(screen.queryByText(token)).toBeNull();

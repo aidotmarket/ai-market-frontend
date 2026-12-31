@@ -16,6 +16,7 @@ const path = '/dashboard/seller/inquiries';
 const failureText: Record<SellerFailure, string> = {
   unavailable: 'This question or setting is no longer available.',
   'sign-in': 'Please sign in again with your seller account.',
+  unauthorized: 'Try again or sign in again with your seller account.',
   'rate-limited': 'Too many requests. Please wait a moment and try again.',
   offline: 'Questions from AI agents are temporarily unavailable. Please try again later.',
   conflict: 'This question or listing may have changed. Check the latest details before trying again.',
@@ -51,8 +52,10 @@ export default function AgentQuestions() {
 }
 
 function useRead<T>(signal: AbortSignal, read: (signal: AbortSignal) => Promise<T>) {
+  const token = useAuthStore(s => s.token);
   const [value, setValue] = useState<T>();
   const [failure, setFailure] = useState<SellerFailure>();
+  const [refusedToken, setRefusedToken] = useState<string | null>(null);
   const [version, setVersion] = useState(0);
   const [loading, setLoading] = useState(true);
 
@@ -60,10 +63,13 @@ function useRead<T>(signal: AbortSignal, read: (signal: AbortSignal) => Promise<
     let current = true;
     queueMicrotask(() => {
       if (!current || signal.aborted) return;
+      const credential = useAuthStore.getState().token;
       read(signal).then(result => {
         if (current && !signal.aborted) setValue(result);
       }).catch(error => {
-        if (current && !signal.aborted) setFailure(error);
+        if (!current || signal.aborted) return;
+        if (error === 'unauthorized') requireRetry(credential);
+        else setFailure(error);
       }).finally(() => {
         if (current && !signal.aborted) setLoading(false);
       });
@@ -71,12 +77,32 @@ function useRead<T>(signal: AbortSignal, read: (signal: AbortSignal) => Promise<
     return () => { current = false; };
   }, [read, signal, version]);
 
-  function reload() {
+  function requireRetry(credential: string | null) {
+    setRefusedToken(credential);
+    setFailure('unauthorized');
+  }
+
+  const reload = useCallback(() => {
     setLoading(true);
     setFailure(undefined);
+    setRefusedToken(null);
     setVersion(previous => previous + 1);
-  }
-  return { value, setValue, loading, failure, reload };
+  }, []);
+
+  useEffect(() => {
+    if (refusedToken && token !== refusedToken && !signal.aborted) reload();
+  }, [refusedToken, token, signal, reload]);
+
+  return { value, setValue, loading, failure, reload, requireRetry };
+}
+
+function SignInPrompt({ retry }: { retry?: () => void }) {
+  return (
+    <div className="flex flex-wrap items-end gap-3">
+      <SignInAgain path={path}>{failureText[retry ? 'unauthorized' : 'sign-in']}</SignInAgain>
+      {retry && <button className={secondary} onClick={retry}>Try again</button>}
+    </div>
+  );
 }
 
 function ReadError({ failure, retry }: { failure: SellerFailure; retry: () => void }) {
@@ -146,6 +172,7 @@ function Questions({ signal }: { signal: AbortSignal }) {
   }
 
   async function changePreference(optIn: boolean) {
+    const credential = useAuthStore.getState().token;
     setNotice('');
     setError(undefined);
     try {
@@ -158,6 +185,10 @@ function Questions({ signal }: { signal: AbortSignal }) {
         'Agents can’t send new questions or follow-ups while questions are off. Answered questions stay in the list.');
     } catch (failure) {
       if (signal.aborted) return;
+      if (failure === 'unauthorized') {
+        preference.requireRetry(credential);
+        return;
+      }
       setError(failure as SellerFailure);
       preference.reload();
       inbox.reload();
@@ -173,7 +204,12 @@ function Questions({ signal }: { signal: AbortSignal }) {
   }
 
   const unavailable = preference.failure === 'unavailable' && inbox.failure === 'unavailable';
-  const signIn = error === 'sign-in' || preference.failure === 'sign-in' || inbox.failure === 'sign-in';
+  const unauthorized = preference.failure === 'unauthorized' || inbox.failure === 'unauthorized';
+  const signIn = unauthorized || error === 'sign-in' || preference.failure === 'sign-in' || inbox.failure === 'sign-in';
+  function retryReads() {
+    if (preference.failure === 'unauthorized') preference.reload();
+    if (inbox.failure === 'unauthorized') inbox.reload();
+  }
   const disabled = busy || inbox.loading;
   const currentRow = inbox.value?.threads.find(row => row.id === selected?.id);
   return (
@@ -181,7 +217,7 @@ function Questions({ signal }: { signal: AbortSignal }) {
       <h2 className={heading + ' scroll-mt-24'} id="agent-questions" ref={listHeading} tabIndex={-1}>Questions from AI agents</h2>
       {signIn || unavailable ? <>
         {error === 'unknown' && <p role="alert">{failureText[error]}</p>}
-        {signIn ? <SignInAgain path={path}>{failureText['sign-in']}</SignInAgain>
+        {signIn ? <SignInPrompt retry={unauthorized ? retryReads : undefined} />
           : <p role="status">Questions from AI agents are not available right now.</p>}
       </> : <>
         <p>AI agents that haven’t proved who they are may send you short, screened questions about your listings, and you decide whether to allow them.</p>
@@ -208,12 +244,13 @@ function Questions({ signal }: { signal: AbortSignal }) {
             {inbox.value.threads.map((row, index) => (
               <li key={row.id} className="rounded-lg border border-gray-200 p-3">
                 <button className={'block w-full text-left ' + focus} disabled={disabled} aria-expanded={selected?.id === row.id}
-                  aria-label={(selected?.id === row.id ? 'Hide question ' : 'View question ') + (index + 1)}
+                  aria-label={`${selected?.id === row.id ? 'Hide' : 'View'} question ${index + 1} ${listingTitle(row)} ${states[row.state]}`}
                   onClick={() => { setSelected(selected?.id === row.id ? undefined : row); setNotice(''); setError(undefined); }}>
                   <Summary row={row} blocked={blocked.has(row.principal)} />
-                  {row.latest && <Message message={row.latest} />}
                   <span className="font-semibold text-[#3F51B5]">{selected?.id === row.id ? 'Hide question' : 'View question'}</span>
                 </button>
+                <span className="block font-medium text-amber-900">{warning}</span>
+                {row.latest && <Message message={row.latest} />}
               </li>
             ))}
           </ul>}
@@ -226,22 +263,26 @@ function Questions({ signal }: { signal: AbortSignal }) {
         </nav>}
       </>}
       {selected && <History key={selected.id} row={selected} latest={currentRow} blocked={blocked.has(selected.principal)}
-        signal={signal} disabled={disabled} unavailable={signIn || unavailable} submit={submit} complete={complete} refresh={inbox.reload} />}
+        signal={signal} disabled={disabled} unavailable={signIn || unavailable} retryable={unauthorized}
+        submit={submit} complete={complete} refresh={inbox.reload} />}
     </section>
   );
+}
+
+function listingTitle(row: Question) {
+  return plain(row.title, plain(row.slug, 'Listing question'));
 }
 
 function Summary({ row, blocked }: { row: Question; blocked: boolean }) {
   return (
     <>
-      <span className="block font-semibold text-gray-900"><bdi>{plain(row.title, plain(row.slug, 'Listing question'))}</bdi></span>
+      <span className="block font-semibold text-gray-900"><bdi>{listingTitle(row)}</bdi></span>
       <span className="flex flex-wrap gap-x-3">
         <span className="rounded-full bg-indigo-50 px-2 font-medium text-indigo-900">{row.verifiedPayer ? 'Agent with verified payer' : 'Unverified agent'}</span>
         <span>{states[row.state]}</span>
         {blocked && <span className="font-semibold">Agent blocked</span>}
         <span>{formatDate(row.updated)}</span>
       </span>
-      <span className="block font-medium text-amber-900">{warning}</span>
     </>
   );
 }
@@ -255,30 +296,59 @@ function Message({ message }: { message: Thread['messages'][number] | NonNullabl
   );
 }
 
-function History({ row, latest, blocked, signal, disabled, unavailable, submit, complete, refresh }: {
+function History({ row, latest, blocked, signal, disabled, unavailable, retryable, submit, complete, refresh }: {
   row: Question; latest?: Question; blocked: boolean; signal: AbortSignal; disabled: boolean; unavailable: boolean;
+  retryable: boolean;
   submit: ReturnType<typeof useSubmit>['submit']; complete: (message: string, blockedPrincipal?: string) => void; refresh: () => void;
 }) {
   const read = useCallback((signal: AbortSignal) => getThread(row, signal), [row]);
   const thread = useRead(signal, read);
   const [draft, setDraft] = useState('');
-  const key = useRef<string | undefined>(undefined);
+  const attempt = useRef<{ key: string; previous: Set<string> } | undefined>(undefined);
+  const [delivered, setDelivered] = useState(false);
   const [failure, setFailure] = useState<{ code: SellerFailure; action: keyof typeof refusal }>();
   const [tooLong, setTooLong] = useState(false);
   const title = useRef<HTMLHeadingElement>(null);
   const length = [...draft].length;
   const state = thread.value?.state;
   const stale = latest && thread.value && Date.parse(latest.updated) > Date.parse(thread.value.updated);
-  const signIn = failure?.code === 'sign-in' || thread.failure === 'sign-in';
+  const unauthorized = thread.failure === 'unauthorized';
+  const signIn = unauthorized || failure?.code === 'sign-in' || thread.failure === 'sign-in';
+  const canReply = !unavailable && !signIn && !thread.loading && !thread.failure && !stale && state === 'pending' && !blocked;
   useLayoutEffect(() => { title.current?.focus(); }, []);
+
+  function markDelivered() {
+    attempt.current = undefined;
+    setFailure(undefined);
+    setDelivered(true);
+  }
+
+  useLayoutEffect(() => {
+    const sent = attempt.current;
+    // The relay stores the exact body. An identical reply from an earlier turn
+    // cannot establish delivery of this attempt.
+    if (sent && thread.value?.messages.some(message =>
+      message.author === 'seller' && message.body === draft && !sent.previous.has(message.id))) {
+      markDelivered();
+    }
+  }, [thread.value, draft]);
 
   async function act(action: keyof typeof refusal) {
     if (!thread.value) return;
+    const credential = useAuthStore.getState().token;
     setFailure(undefined);
     try {
       if (action === 'reply') {
-        key.current ??= crypto.randomUUID();
-        await replyToThread(row, draft, key.current, signal);
+        const previous = new Set(thread.value.messages.map(message => message.id));
+        attempt.current ??= { key: crypto.randomUUID(), previous };
+        const receipt = await replyToThread(row, draft, attempt.current.key, signal);
+        if (signal.aborted) return;
+        if (receipt.state !== 'answered' && previous.has(receipt.message)) {
+          markDelivered();
+          refresh();
+          thread.reload();
+          return;
+        }
       } else if (action === 'close') {
         await closeThread(row, signal);
       } else {
@@ -288,6 +358,10 @@ function History({ row, latest, blocked, signal, disabled, unavailable, submit, 
         action === 'block' ? row.principal : undefined);
     } catch (error) {
       if (signal.aborted) return;
+      if (error === 'unauthorized') {
+        thread.requireRetry(credential);
+        return;
+      }
       setFailure({ code: error as SellerFailure, action });
       title.current?.focus();
       refresh();
@@ -295,45 +369,53 @@ function History({ row, latest, blocked, signal, disabled, unavailable, submit, 
     }
   }
 
+  const canSend = canReply && !disabled && !delivered && !!draft.trim() && length <= 500;
+  const replyForm = (
+    <form className="space-y-2" onSubmit={event => {
+      event.preventDefault();
+      if (canSend) void submit(() => act('reply'));
+    }}>
+      <label htmlFor="agent-reply" className="font-semibold text-gray-900">Reply to the agent</label>
+      <p id="reply-rules">Web addresses and contact details are not allowed.</p>
+      <textarea id="agent-reply" className={field + ' ' + focus} rows={3} value={draft}
+        aria-describedby="reply-rules reply-count" readOnly={disabled}
+        onChange={event => {
+          const exceedsLimit = [...event.target.value].length > 500;
+          setTooLong(exceedsLimit);
+          if (exceedsLimit) return;
+          setDraft(event.target.value);
+          attempt.current = undefined;
+          setDelivered(false);
+          setFailure(undefined);
+        }} />
+      <p id="reply-count" aria-live="polite">{length} of 500 characters</p>
+      {tooLong && <p role="alert">That text was too long. Your reply still has a limit of 500 characters.</p>}
+      {canReply && <button type="submit" className={button + ' ' + focus} disabled={!canSend}>Send reply</button>}
+    </form>
+  );
+
   return (
     <div className="mt-4 space-y-3 border-t border-gray-200 pt-4">
       <h3 className="scroll-mt-24 font-semibold text-gray-900" ref={title} tabIndex={-1}>Question history</h3>
+      {delivered && <p role="status">Your earlier reply was delivered. {canReply && 'Edit your draft to answer the new question.'}</p>}
       {failure && failure.code !== 'sign-in' && <p role="alert">
         {failure.code === 'invalid' ? refusal[failure.action] : failureText[failure.code]}
       </p>}
       {unavailable ? null
-        : signIn ? <SignInAgain path={path}>{failureText['sign-in']}</SignInAgain>
+        : signIn ? <SignInPrompt retry={unauthorized ? thread.reload : undefined} />
         : thread.loading ? <p role="status">Loading this question…</p>
         : thread.failure ? <ReadError failure={thread.failure} retry={thread.reload} />
         : stale ? <ReadError failure="conflict" retry={thread.reload} />
         : thread.value && <>
           <Summary row={{ ...row, ...thread.value }} blocked={blocked} />
+          <span className="block font-medium text-amber-900">{warning}</span>
           <ol className="divide-y divide-gray-200">
             {thread.value.messages.map(message => <li key={message.id} className="py-2">
               <Message message={message} />
               <time dateTime={message.created}>{formatDate(message.created)}</time>
             </li>)}
           </ol>
-          {state === 'pending' && !blocked && <form className="space-y-2" onSubmit={event => {
-            event.preventDefault();
-            if (!disabled && draft.trim() && length <= 500) void submit(() => act('reply'));
-          }}>
-            <label htmlFor="agent-reply" className="font-semibold text-gray-900">Reply to the agent</label>
-            <p id="reply-rules">Web addresses and contact details are not allowed.</p>
-            <textarea id="agent-reply" className={field + ' ' + focus} rows={3} value={draft}
-              aria-describedby="reply-rules reply-count" readOnly={disabled}
-              onChange={event => {
-                const exceedsLimit = [...event.target.value].length > 500;
-                setTooLong(exceedsLimit);
-                if (exceedsLimit) return;
-                setDraft(event.target.value);
-                key.current = undefined;
-                setFailure(undefined);
-              }} />
-            <p id="reply-count" aria-live="polite">{length} of 500 characters</p>
-            {tooLong && <p role="alert">That text was too long. Your reply still has a limit of 500 characters.</p>}
-            <button type="submit" className={button + ' ' + focus} disabled={disabled || !draft.trim()}>Send reply</button>
-          </form>}
+          {canReply && replyForm}
           <div className="flex flex-wrap gap-3">
             {(state === 'pending' || state === 'answered') &&
               <Confirm label="Close question" disabled={disabled} onConfirm={() => void submit(() => act('close'))}>
@@ -346,10 +428,10 @@ function History({ row, latest, blocked, signal, disabled, unavailable, submit, 
               </Confirm>}
           </div>
         </>}
-      {draft && (unavailable || signIn || thread.loading || thread.failure || stale || state !== 'pending' || blocked) && <div>
+      {draft && !canReply && (unauthorized || retryable ? replyForm : <div>
         <p className="font-medium">Your draft</p>
         <bdi>{inertText(draft)}</bdi>
-      </div>}
+      </div>)}
     </div>
   );
 }
